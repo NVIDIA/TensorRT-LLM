@@ -123,6 +123,39 @@ _GDN_VEC = os.environ.get("TRTLLM_QWEN4_EXP_GDN_VEC", "0") == "1"
 _PROMOTE_VEC = os.environ.get("TRTLLM_QWEN4_EXP_PROMOTE_VEC", "1") != "0"
 
 
+def _conv_v4_plan(
+    c: int, n: int, x_stride: int, cs_stride: int, x_ptr: int, cs_ptr: int, w_ptr: int, xs_ptr: int
+) -> tuple[int, int] | None:
+    """Choose `(TH, CPTH)` for `_conv_lean_v4_kernel`, or None if alignment/divisibility forbids it."""
+    override = os.environ.get("TRTLLM_QWEN4_EXP_CONV_V4_CFG", "").strip()
+    if override and "x" in override:
+        a, _, b = override.partition("x")
+        cands = [(int(a), int(b))]
+    elif n <= 4 and c <= 2560:
+        # 128 threads x 1 channel/thread: minimal per-thread critical path and <= 80 CTAs
+        # (TEP8: 10..40 CTAs, TEP4: 20..80 CTAs), keeping conv + replay inside one SM103 PDL wave.
+        cands = [(128, 1), (64, 1), (32, 2), (32, 4), (32, 8)]
+    elif c % 512 == 0:
+        cands = [(64, 8), (32, 8), (32, 4), (32, 2)]
+    else:
+        cands = [(32, 8), (32, 4), (32, 2)]
+    for th, cpth in cands:
+        if cpth not in (1, 2, 4, 8) or c % (th * cpth) != 0:
+            continue
+        align_b = cpth * 2
+        w_align_b = 8 if cpth == 1 else 16
+        if (
+            w_ptr % w_align_b == 0
+            and x_stride % cpth == 0
+            and cs_stride % cpth == 0
+            and x_ptr % align_b == 0
+            and cs_ptr % align_b == 0
+            and xs_ptr % align_b == 0
+        ):
+            return th, cpth
+    return None
+
+
 def _conv_lean(x, weight, conv_state, slots, xrows, xsave, seqlen, pad_slot_id, block_n,
                num_warps, wait, release) -> torch.Tensor:  # fmt: skip
     rows = x.shape[0]
@@ -134,21 +167,40 @@ def _conv_lean(x, weight, conv_state, slots, xrows, xsave, seqlen, pad_slot_id, 
     if (
         _CONV_V4
         and x.dtype == torch.bfloat16
-        and c % 256 == 0
-        and int(seqlen) == 4
+        and 1 <= int(seqlen) <= 8
         and x.stride(1) == 1
-        and x.stride(0) % 8 == 0
-        and conv_state.stride(0) % 8 == 0
         and conv_state.stride(1) == 3
         and conv_state.stride(2) == 1
-        and x.data_ptr() % 16 == 0
-        and conv_state.data_ptr() % 16 == 0
-        and weight.data_ptr() % 16 == 0
-        and xsave.data_ptr() % 16 == 0
+        and slots.dtype == torch.int32
+        and xrows.dtype == torch.int32
+        and slots.is_contiguous()
+        and xrows.is_contiguous()
     ):
-        return _conv_lean_v4_dispatch(
-            x, weight, conv_state, slots, xrows, xsave, seqlen, pad_slot_id, wait, release
+        plan = _conv_v4_plan(
+            c,
+            n,
+            x.stride(0),
+            conv_state.stride(0),
+            x.data_ptr(),
+            conv_state.data_ptr(),
+            weight.data_ptr(),
+            xsave.data_ptr(),
         )
+        if plan is not None:
+            return _conv_lean_v4_dispatch(
+                x,
+                weight,
+                conv_state,
+                slots,
+                xrows,
+                xsave,
+                seqlen,
+                pad_slot_id,
+                wait,
+                release,
+                plan=plan,
+                out=out,
+            )
     if (
         _GDN_VEC
         and x.dtype == torch.bfloat16
@@ -162,6 +214,10 @@ def _conv_lean(x, weight, conv_state, slots, xrows, xsave, seqlen, pad_slot_id, 
         and conv_state.data_ptr() % 16 == 0
         and weight.data_ptr() % 16 == 0
         and xsave.data_ptr() % 16 == 0
+        and slots.dtype == torch.int32
+        and xrows.dtype == torch.int32
+        and slots.is_contiguous()
+        and xrows.is_contiguous()
     ):
         return _conv_lean_vec_dispatch(
             x, weight, conv_state, slots, xrows, xsave, seqlen, pad_slot_id, wait, release
@@ -433,7 +489,7 @@ def _promote_x(pool_stack, xsave, src_rows, slots, accepted, dummy, pnat, cbi, r
     if (
         _PROMOTE_VEC
         and pool_stack.dtype == torch.bfloat16
-        and c % 2048 == 0
+        and c % 256 == 0
         and pool_stack.stride(2) == 3
         and pool_stack.stride(3) == 1
         and pool_stack.stride(0) % 8 == 0
@@ -445,6 +501,11 @@ def _promote_x(pool_stack, xsave, src_rows, slots, accepted, dummy, pnat, cbi, r
         and slots.dtype == torch.int32
         and src_rows.dtype == torch.int32
         and ridx.dtype == torch.int32
+        and accepted.is_contiguous()
+        and slots.is_contiguous()
+        and src_rows.is_contiguous()
+        and ridx.is_contiguous()
+        and dummy.is_contiguous()
     ):
         _promote_x_vec_dispatch(
             pool_stack,
@@ -659,26 +720,40 @@ def precompile(
     buffers, so that no serving step or graph capture meets the compile. Returns the number of
     launches."""
     bf16 = torch.bfloat16
-    x = torch.zeros((2 * seqlen, x_row_stride), dtype=bf16, device=device)
+    max_n = 5
+    x = torch.zeros((max_n * seqlen, x_row_stride), dtype=bf16, device=device)
     w = torch.zeros((c, WIDTH), dtype=bf16, device=device)
-    pool = torch.zeros((2, 2, c, WIDTH - 1), dtype=bf16, device=device)  # [slots, layers, C, 3]
+    pool = torch.zeros((max_n, 2, c, WIDTH - 1), dtype=bf16, device=device)  # [slots, layers, C, 3]
     stack = pool.permute(1, 0, 2, 3)
-    xsave = torch.zeros((2, 2, seqlen, c), dtype=bf16, device=device)
-    meta = torch.zeros((2, 2), dtype=torch.int32, device=device)  # strided bookkeeping
-    dummy = torch.zeros(2, dtype=torch.bool, device=device)
+    xsave = torch.zeros((2, max_n, seqlen, c), dtype=bf16, device=device)
+    meta = torch.zeros((max_n, 2), dtype=torch.int32, device=device)  # strided bookkeeping
+    dummy = torch.zeros(max_n, dtype=torch.bool, device=device)
     launches = 0
     for it in index_dtypes:
+        for n_pre in (2, max_n):
+            idx = torch.arange(n_pre, dtype=it, device=device)
+            conv_lean(
+                x[: n_pre * seqlen, :c],
+                w,
+                pool[:, 1],
+                idx,
+                idx,
+                xsave[1],
+                seqlen,
+                pad_slot_id=pad_slot_id,
+            )
+            launches += 1
         idx = torch.arange(2, dtype=it, device=device)
-        conv_lean(x[:, :c], w, pool[:, 1], idx, idx, xsave[1], seqlen, pad_slot_id=pad_slot_id)
-        launches += 1
+        idx_hi = torch.arange(max_n, dtype=it, device=device)
         for at in accepted_dtypes:
-            acc = torch.ones(2, dtype=at, device=device)
-            for replay in (None, idx):
-                promote_x(
-                    stack, xsave, idx, idx, acc, dummy, meta[:, 0], meta[:, 1], seqlen, history,
-                    replay_slots=replay, pad_slot_id=pad_slot_id,
-                )  # fmt: skip
-                launches += 1
+            for n_pre, cur_idx in ((2, idx), (max_n, idx_hi)):
+                acc = torch.ones(n_pre, dtype=at, device=device)
+                for replay in (None, cur_idx):
+                    promote_x(
+                        stack, xsave, cur_idx, cur_idx, acc, dummy[:n_pre], meta[:, 0], meta[:, 1],
+                        seqlen, history, replay_slots=replay, pad_slot_id=pad_slot_id,
+                    )  # fmt: skip
+                    launches += 1
     torch.cuda.synchronize(device)
     return launches
 
@@ -1001,6 +1076,7 @@ def _build_gdn_vec_kernels():
         C: cutlass.Constexpr[int],
         T_STEP: cutlass.Constexpr[int],
         HIST: cutlass.Constexpr[int],
+        TH_PROM: cutlass.Constexpr[int],
     ):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, bidy, _ = cute.arch.block_idx()
@@ -1027,7 +1103,7 @@ def _build_gdn_vec_kernels():
                                 (Int32(1) - old_cbi) if wrote else old_cbi,
                             )
             if k > 0:
-                c0 = bidy * Int32(256 * 8) + tidx * Int32(8)
+                c0 = bidy * Int32(TH_PROM * 8) + tidx * Int32(8)
                 sr = _ldg_u32(src_base + Int64(g) * 4)
                 p_addr = (
                     pool_base + (Int64(ly) * pool_l_st + Int64(sl) * pool_s_st + Int64(c0) * 3) * 2
@@ -1108,6 +1184,7 @@ def _build_gdn_vec_kernels():
         C: cutlass.Constexpr[int],
         T_STEP: cutlass.Constexpr[int],
         HIST: cutlass.Constexpr[int],
+        TH_PROM: cutlass.Constexpr[int],
     ):
         _prom_vec_k(
             xs_base,
@@ -1129,7 +1206,10 @@ def _build_gdn_vec_kernels():
             C,
             T_STEP,
             HIST,
-        ).launch(grid=(n_layers * n_gens, C // (8 * 256), 1), block=(256, 1, 1), stream=stream)
+            TH_PROM,
+        ).launch(
+            grid=(n_layers * n_gens, C // (8 * TH_PROM), 1), block=(TH_PROM, 1, 1), stream=stream
+        )
 
     _GDN_VEC_CACHE["built"] = (_conv_vec_entry, _prom_vec_entry, cuda, cute, Int32, Int64)
     return _GDN_VEC_CACHE["built"]
@@ -1209,7 +1289,8 @@ def _promote_x_vec_dispatch(
         return
     ridx = slots if replay_slots is None else replay_slots
     _, _prom_vec_entry, cuda, cute, Int32, Int64 = _build_gdn_vec_kernels()
-    key = ("prom", pool_stack.device.index, c, step_width, history)
+    th_prom = 32 if (c % 2048 != 0 or n <= 4) else 256
+    key = ("prom", pool_stack.device.index, c, step_width, history, th_prom)
     fn = _GDN_VEC_CACHE.get(key)
     st = cuda.CUstream(torch.cuda.current_stream(pool_stack.device).cuda_stream)
     if fn is None:
@@ -1236,6 +1317,7 @@ def _promote_x_vec_dispatch(
             c,
             step_width,
             history,
+            th_prom,
             options="--enable-tvm-ffi",
         )
         _GDN_VEC_CACHE[key] = fn
@@ -1265,7 +1347,19 @@ _CONV_V4_COMPILED = {}
 
 
 def _conv_lean_v4_dispatch(
-    x, weight, conv_state, slots, xrows, xsave, seqlen, pad_slot_id, wait, release
+    x,
+    weight,
+    conv_state,
+    slots,
+    xrows,
+    xsave,
+    seqlen,
+    pad_slot_id,
+    wait,
+    release,
+    *,
+    plan: tuple[int, int] | None = None,
+    out: torch.Tensor | None = None,
 ):
     import cuda.bindings.driver as _cu_v4
     import cutlass as _cl_v4
@@ -1276,11 +1370,16 @@ def _conv_lean_v4_dispatch(
     rows = int(x.shape[0])
     n = rows // int(seqlen)
     c = int(weight.shape[0])
-    out = torch.empty((rows, c), dtype=x.dtype, device=x.device)
+    if out is None:
+        out = torch.empty((rows, c), dtype=x.dtype, device=x.device)
     dev_idx = x.device.index
-    pdl = bool(wait or release)
-    th = 64 if c % 512 == 0 else 32
-    key = (dev_idx, c, int(seqlen), th, pdl)
+    w_flag = bool(wait)
+    r_flag = bool(release)
+    if plan is None:
+        th, cpth = (64, 8) if c % 512 == 0 else (32, 8)
+    else:
+        th, cpth = plan
+    key = (dev_idx, c, int(seqlen), th, cpth, w_flag, r_flag)
     fn = _CONV_V4_COMPILED.get(key)
     if fn is None:
         _cl_v4.cuda.initialize_cuda_context(dev_idx)
@@ -1294,7 +1393,9 @@ def _conv_lean_v4_dispatch(
             c,
             int(seqlen),
             th,
-            pdl,
+            cpth,
+            w_flag,
+            r_flag,
             options="--enable-tvm-ffi",
         )
         _CONV_V4_COMPILED[key] = fn

@@ -1,24 +1,127 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU1: 128-bit `v4` REGISTER-RESIDENT `_conv_lean_v4` (ZERO smem, ZERO sync_threads, 3x `v4` loads
- for 8 channels x 3 taps = 48 B!)
-targeting `0.313 ms -> ~0.11-0.13 ms` (-0.19 ms FREE, bit_mism=0!) on exact D16b96 (N=96, T=4, C=102
-40, x_stride=16480)!"""
+"""Vectorized register-resident `_conv_lean_v4` (zero smem, zero sync_threads).
 
-import json
-import statistics
+Supports `CPTH` in `(2, 4, 8)` contiguous BF16 channels per thread across `T_LEN` verify tokens:
+- `CPTH=8`: 128-bit `v4` loads/stores (3x `v4` state, 4x `v4` weight, 1x `v4` x/out/xsave per tok).
+- `CPTH=4`: 64-bit `v2` loads/stores for x/state/out/xsave, 2x `v4` weight (2x more CTAs at low n).
+- `CPTH=2`: 32-bit `b32` loads/stores for x/state/out/xsave, 1x `v4` weight (4x more CTAs at low n,
+  100% coalesced 128B warp transactions, low register pressure).
+
+Arithmetic matches Triton `causal_conv1d_triton_update` / `_conv_lean_kernel` bit for bit:
+each tap product rounded in `bf16` (`mul.rn.bf16x2`), widened to `fp32`, accumulated in tap order,
+and passed through `acc / (1 + ex2(-log2(e) * acc))` with one `cvt.rn.bf16.f32` rounding.
+"""
+
+from __future__ import annotations
 
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-import torch
-from cutlass import Float32, Int32, Int64
+from cutlass import Int32, Int64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T as _T
 from cutlass.cutlass_dsl import dsl_user_op
 
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_conv_lean import gdn_conv_lean
+
+@dsl_user_op
+def _ldg_u16(addr: Int64, *, loc=None, ip=None) -> Int32:
+    return Int32(
+        llvm.inline_asm(
+            _T.i32(),
+            [addr.ir_value(loc=loc, ip=ip)],
+            "{ .reg .u16 h; ld.global.u16 h, [$1]; cvt.u32.u16 $0, h; }",
+            "=r,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _stg_u16(addr: Int64, w0: Int32, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [addr.ir_value(loc=loc, ip=ip), w0.ir_value(loc=loc, ip=ip)],
+        "{ .reg .u16 h; cvt.u16.u32 h, $1; st.global.u16 [$0], h; }",
+        "l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _ldg_u32(addr: Int64, *, loc=None, ip=None) -> Int32:
+    return Int32(
+        llvm.inline_asm(
+            _T.i32(),
+            [addr.ir_value(loc=loc, ip=ip)],
+            "ld.global.b32 $0, [$1];",
+            "=r,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _stg_u32(addr: Int64, w0: Int32, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [addr.ir_value(loc=loc, ip=ip), w0.ir_value(loc=loc, ip=ip)],
+        "st.global.b32 [$0], $1;",
+        "l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _ldg_v2(addr: Int64, *, loc=None, ip=None):
+    st = llvm.inline_asm(
+        llvm.StructType.get_literal([_T.i32(), _T.i32()]),
+        [addr.ir_value(loc=loc, ip=ip)],
+        "ld.global.v2.b32 {$0,$1}, [$2];",
+        "=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Int32(llvm.extractvalue(_T.i32(), st, [i], loc=loc, ip=ip)) for i in range(2))
+
+
+@dsl_user_op
+def _stg_v2(addr: Int64, w0: Int32, w1: Int32, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [
+            addr.ir_value(loc=loc, ip=ip),
+            w0.ir_value(loc=loc, ip=ip),
+            w1.ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.v2.b32 [$0], {$1,$2};",
+        "l,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
 
 
 @dsl_user_op
@@ -76,66 +179,47 @@ def _ldg_i32(addr: Int64, *, loc=None, ip=None) -> Int32:
 
 
 @dsl_user_op
-def _bf16x2_to_f32x2(w: Int32, *, loc=None, ip=None):
-    st = llvm.inline_asm(
-        llvm.StructType.get_literal([_T.f32(), _T.f32()]),
-        [w.ir_value(loc=loc, ip=ip)],
-        "{ .reg .b16 h0, h1; mov.b32 {h0, h1}, $2; cvt.f32.bf16 $0, h0; cvt.f32.bf16 $1, h1; }",
-        "=f,=f,r",
-        has_side_effects=False,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return Float32(llvm.extractvalue(_T.f32(), st, [0], loc=loc, ip=ip)), Float32(
-        llvm.extractvalue(_T.f32(), st, [1], loc=loc, ip=ip)
-    )
-
-
-@dsl_user_op
-def _f32x2_to_bf16x2(a: Float32, b: Float32, *, loc=None, ip=None) -> Int32:
+def _conv4_silu_bf16(
+    c0: Int32, c1: Int32, c2: Int32, c3: Int32, w01: Int32, w23: Int32, *, loc=None, ip=None
+) -> Int32:
+    """Bitwise-exact width-4 conv + SiLU in BF16-product / FP32-accum / single-rounding order."""
     return Int32(
         llvm.inline_asm(
             _T.i32(),
-            [a.ir_value(loc=loc, ip=ip), b.ir_value(loc=loc, ip=ip)],
-            "cvt.rn.bf16x2.f32 $0, $2, $1;",
-            "=r,f,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def _bf16_mul_f32(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
-    """Exact Triton `a.to(bf16) * b.to(bf16)` -> rounded to bf16 then widened to f32!"""
-    return Float32(
-        llvm.inline_asm(
-            _T.f32(),
-            [a.ir_value(loc=loc, ip=ip), b.ir_value(loc=loc, ip=ip)],
-            "{ .reg .b16 ah, bh, ch; cvt.rn.bf16.f32 ah, $1; cvt.rn.bf16.f32 bh, $2; mul.rn.bf16 ch, ah, bh; cvt.f32.bf16 $0, ch; }",  # noqa: E501
-            "=f,f,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def _silu_f32(x: Float32, *, loc=None, ip=None) -> Float32:
-    return Float32(
-        llvm.inline_asm(
-            _T.f32(),
-            [x.ir_value(loc=loc, ip=ip)],
-            "{ .reg .f32 nx, e, d, r; neg.f32 nx, $1; mul.f32 nx, nx, 0f3FB8AA3B; ex2.approx.ftz.f32 e, nx; add.f32 d, 0f3F800000, e; div.approx.f32 r, $1, d; mov.f32 $0, r; }",  # noqa: E501
-            "=f,f",
+            [
+                c0.ir_value(loc=loc, ip=ip),
+                c1.ir_value(loc=loc, ip=ip),
+                c2.ir_value(loc=loc, ip=ip),
+                c3.ir_value(loc=loc, ip=ip),
+                w01.ir_value(loc=loc, ip=ip),
+                w23.ir_value(loc=loc, ip=ip),
+            ],
+            """{
+                .reg .b32 p01, p23, m0, m1;
+                .reg .f32 f0, f1, f2, f3, acc, neg, ex, den, y;
+                .reg .b16 h0, h1, h2, h3, yh;
+                prmt.b32 p01, $1, $2, 0x5410;
+                prmt.b32 p23, $3, $4, 0x5410;
+                mul.rn.bf16x2 m0, p01, $5;
+                mul.rn.bf16x2 m1, p23, $6;
+                mov.b32 {h0, h1}, m0;
+                mov.b32 {h2, h3}, m1;
+                cvt.f32.bf16 f0, h0;
+                cvt.f32.bf16 f1, h1;
+                cvt.f32.bf16 f2, h2;
+                cvt.f32.bf16 f3, h3;
+                add.rn.f32 acc, f0, 0f00000000;
+                add.rn.f32 acc, acc, f1;
+                add.rn.f32 acc, acc, f2;
+                add.rn.f32 acc, acc, f3;
+                mul.rn.f32 neg, acc, 0fBFB8AA3B;
+                ex2.approx.ftz.f32 ex, neg;
+                add.rn.f32 den, ex, 0f3F800000;
+                div.approx.f32 y, acc, den;
+                cvt.rn.bf16.f32 yh, y;
+                mov.b32 $0, {yh, 0};
+            }""",
+            "=r,r,r,r,r,r,r",
             has_side_effects=False,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -160,87 +244,166 @@ def _conv_lean_v4_kernel(
     C: cutlass.Constexpr[int],
     T_LEN: cutlass.Constexpr[int],
     TH: cutlass.Constexpr[int],
-    PDL: cutlass.Constexpr[bool],
+    CPTH: cutlass.Constexpr[int],
+    WAIT: cutlass.Constexpr[bool],
+    RELEASE: cutlass.Constexpr[bool],
 ):
-    """1 thread = 8 contiguous BF16 channels (`v4`) across ALL `T_LEN=4` verify tokens!
-    Matches exact stock Triton PDL ordering: early `griddepcontrol_launch_dependents()` at TOP so
-    `gdn_cached_replay` prefetches `h0` immediately, and deferred `griddepcontrol_wait()` AFTER
-    `conv_state` & `weight` loads (right before reading `x` from `gdn_in`)!"""
-    if cutlass.const_expr(PDL):
+    """Register-resident `conv_lean`: 1 thread owns `CPTH` (2, 4, or 8) contiguous BF16 channels
+    across all `T_LEN` verify tokens. Early `griddepcontrol_launch_dependents()` at kernel top when
+    `RELEASE`, and `griddepcontrol_wait()` deferred after `conv_state` & `weight` loads when `WAIT`.
+    All `T_LEN` rows of `x` are loaded in flight before the first store."""
+    if cutlass.const_expr(RELEASE):
         cute.arch.griddepcontrol_launch_dependents()
     tidx, _, _ = cute.arch.thread_idx()
     b, cb, _ = cute.arch.block_idx()
     slot = _ldg_i32(sl_base + Int64(b) * 4)
     if slot != pad_slot:
         xrow = _ldg_i32(xr_base + Int64(b) * 4)
-        c0 = (cb * Int32(TH) + tidx) * Int32(8)
+        c0 = (cb * Int32(TH) + tidx) * Int32(CPTH)
         c0_64 = Int64(c0)
 
         cs_addr = cs_base + (Int64(slot) * cs_stride + c0_64 * 3) * 2
-        sv0 = _ldg_v4(cs_addr)
-        sv1 = _ldg_v4(cs_addr + 16)
-        sv2 = _ldg_v4(cs_addr + 32)
-        s_flat = []
-        for sv in (sv0, sv1, sv2):
-            for w in sv:
-                a, bb = _bf16x2_to_f32x2(w)
-                s_flat.append(a)
-                s_flat.append(bb)
-        col0 = [s_flat[3 * e + 0] for e in range(8)]
-        col1 = [s_flat[3 * e + 1] for e in range(8)]
-        col2 = [s_flat[3 * e + 2] for e in range(8)]
-
         w_addr = w_base + c0_64 * 8
-        wv0 = _ldg_v4(w_addr)
-        wv1 = _ldg_v4(w_addr + 16)
-        wv2 = _ldg_v4(w_addr + 32)
-        wv3 = _ldg_v4(w_addr + 48)
-        w_flat = []
-        for wv in (wv0, wv1, wv2, wv3):
-            for w in wv:
-                a, bb = _bf16x2_to_f32x2(w)
-                w_flat.append(a)
-                w_flat.append(bb)
-        w0 = [w_flat[4 * e + 0] for e in range(8)]
-        w1 = [w_flat[4 * e + 1] for e in range(8)]
-        w2 = [w_flat[4 * e + 2] for e in range(8)]
-        w3 = [w_flat[4 * e + 3] for e in range(8)]
 
-        if cutlass.const_expr(PDL):
+        if cutlass.const_expr(CPTH == 8):
+            sv0 = _ldg_v4(cs_addr)
+            sv1 = _ldg_v4(cs_addr + 16)
+            sv2 = _ldg_v4(cs_addr + 32)
+            pw = [
+                sv0[0],
+                sv0[1],
+                sv0[2],
+                sv0[3],
+                sv1[0],
+                sv1[1],
+                sv1[2],
+                sv1[3],
+                sv2[0],
+                sv2[1],
+                sv2[2],
+                sv2[3],
+            ]
+            wv0 = _ldg_v4(w_addr)
+            wv1 = _ldg_v4(w_addr + 16)
+            wv2 = _ldg_v4(w_addr + 32)
+            wv3 = _ldg_v4(w_addr + 48)
+            tw = [
+                wv0[0],
+                wv0[1],
+                wv0[2],
+                wv0[3],
+                wv1[0],
+                wv1[1],
+                wv1[2],
+                wv1[3],
+                wv2[0],
+                wv2[1],
+                wv2[2],
+                wv2[3],
+                wv3[0],
+                wv3[1],
+                wv3[2],
+                wv3[3],
+            ]
+        elif cutlass.const_expr(CPTH == 4):
+            sv0 = _ldg_v2(cs_addr)
+            sv1 = _ldg_v2(cs_addr + 8)
+            sv2 = _ldg_v2(cs_addr + 16)
+            pw = [sv0[0], sv0[1], sv1[0], sv1[1], sv2[0], sv2[1]]
+            wv0 = _ldg_v4(w_addr)
+            wv1 = _ldg_v4(w_addr + 16)
+            tw = [wv0[0], wv0[1], wv0[2], wv0[3], wv1[0], wv1[1], wv1[2], wv1[3]]
+        elif cutlass.const_expr(CPTH == 2):
+            # CPTH == 2: 6 bf16 state (3 x b32), 8 bf16 weights (1 x v4)
+            pw = [_ldg_u32(cs_addr), _ldg_u32(cs_addr + 4), _ldg_u32(cs_addr + 8)]
+            wv0 = _ldg_v4(w_addr)
+            tw = [wv0[0], wv0[1], wv0[2], wv0[3]]
+        else:
+            # CPTH == 1: 3 bf16 state (3 x u16), 4 bf16 weights (1 x v2)
+            pw = [_ldg_u16(cs_addr), _ldg_u16(cs_addr + 2), _ldg_u16(cs_addr + 4)]
+            wv0 = _ldg_v2(w_addr)
+            tw = [wv0[0], wv0[1]]
+
+        if cutlass.const_expr(WAIT):
             cute.arch.griddepcontrol_wait()
 
-        # Stream T_LEN=4 tokens: 1 v4 read from x, compute exact bf16-product conv+silu, 1 v4 write to out + 1 v4 write to xsave!  # noqa: E501
+        # Issue all T_LEN global loads of x before any global store.
+        xs = []
         for t in cutlass.range_constexpr(T_LEN):
             row_in = Int64(b * Int32(T_LEN) + Int32(t))
-            xw = _ldg_v4(x_base + (row_in * x_stride + c0_64) * 2)
+            xa = x_base + (row_in * x_stride + c0_64) * 2
+            if cutlass.const_expr(CPTH == 8):
+                xs.append(_ldg_v4(xa))
+            elif cutlass.const_expr(CPTH == 4):
+                xs.append(_ldg_v2(xa))
+            elif cutlass.const_expr(CPTH == 2):
+                xs.append((_ldg_u32(xa),))
+            else:
+                xs.append((_ldg_u16(xa),))
+
+        # Store raw x rows to xsave.
+        for t in cutlass.range_constexpr(T_LEN):
             xs_row = Int64(xrow * Int32(T_LEN) + Int32(t))
-            _stg_v4(xs_base + (xs_row * Int64(C) + c0_64) * 2, xw[0], xw[1], xw[2], xw[3])
-            xv = []
-            for w in xw:
-                a, bb = _bf16x2_to_f32x2(w)
-                xv.append(a)
-                xv.append(bb)
-            ov = []
-            for e in cutlass.range_constexpr(8):
-                acc = (
-                    _bf16_mul_f32(col0[e], w0[e])
-                    + _bf16_mul_f32(col1[e], w1[e])
-                    + _bf16_mul_f32(col2[e], w2[e])
-                    + _bf16_mul_f32(xv[e], w3[e])
-                )
-                col0[e] = col1[e]
-                col1[e] = col2[e]
-                col2[e] = xv[e]
-                ov.append(_silu_f32(acc))
-            _stg_v4(
-                o_base + (row_in * Int64(C) + c0_64) * 2,
-                _f32x2_to_bf16x2(ov[0], ov[1]),
-                _f32x2_to_bf16x2(ov[2], ov[3]),
-                _f32x2_to_bf16x2(ov[4], ov[5]),
-                _f32x2_to_bf16x2(ov[6], ov[7]),
-            )
+            xsa = xs_base + (xs_row * Int64(C) + c0_64) * 2
+            v = xs[t]
+            if cutlass.const_expr(CPTH == 8):
+                _stg_v4(xsa, v[0], v[1], v[2], v[3])
+            elif cutlass.const_expr(CPTH == 4):
+                _stg_v2(xsa, v[0], v[1])
+            elif cutlass.const_expr(CPTH == 2):
+                _stg_u32(xsa, v[0])
+            else:
+                _stg_u16(xsa, v[0])
+
+        # Compute exact width-4 conv + SiLU per channel across all T_LEN tokens.
+        mask16 = Int32(0xFFFF)
+        out_r = [[] for _ in range(T_LEN)]
+        if cutlass.const_expr(CPTH == 1):
+            cc0, cc1, cc2 = pw[0], pw[1], pw[2]
+            w01, w23 = tw[0], tw[1]
+            for t in cutlass.range_constexpr(T_LEN):
+                xv = xs[t][0]
+                y = _conv4_silu_bf16(cc0, cc1, cc2, xv, w01, w23)
+                out_r[t].append(y)
+                cc0 = cc1
+                cc1 = cc2
+                cc2 = xv
+        else:
+            for j in cutlass.range_constexpr(CPTH):
+                h0: cutlass.Constexpr = 3 * j
+                h1: cutlass.Constexpr = 3 * j + 1
+                h2: cutlass.Constexpr = 3 * j + 2
+                cc0 = (pw[h0 // 2] >> Int32(16 * (h0 % 2))) & mask16
+                cc1 = (pw[h1 // 2] >> Int32(16 * (h1 % 2))) & mask16
+                cc2 = (pw[h2 // 2] >> Int32(16 * (h2 % 2))) & mask16
+                w01 = tw[2 * j]
+                w23 = tw[2 * j + 1]
+                for t in cutlass.range_constexpr(T_LEN):
+                    xv = (xs[t][j // 2] >> Int32(16 * (j % 2))) & mask16
+                    y = _conv4_silu_bf16(cc0, cc1, cc2, xv, w01, w23)
+                    out_r[t].append(y)
+                    cc0 = cc1
+                    cc1 = cc2
+                    cc2 = xv
+
+        # Store packed bf16 outputs.
+        for t in cutlass.range_constexpr(T_LEN):
+            row_in = Int64(b * Int32(T_LEN) + Int32(t))
+            oa = o_base + (row_in * Int64(C) + c0_64) * 2
+            if cutlass.const_expr(CPTH == 8):
+                ow = [out_r[t][2 * i] | (out_r[t][2 * i + 1] << Int32(16)) for i in range(4)]
+                _stg_v4(oa, ow[0], ow[1], ow[2], ow[3])
+            elif cutlass.const_expr(CPTH == 4):
+                ow0 = out_r[t][0] | (out_r[t][1] << Int32(16))
+                ow1 = out_r[t][2] | (out_r[t][3] << Int32(16))
+                _stg_v2(oa, ow0, ow1)
+            elif cutlass.const_expr(CPTH == 2):
+                ow0 = out_r[t][0] | (out_r[t][1] << Int32(16))
+                _stg_u32(oa, ow0)
+            else:
+                _stg_u16(oa, out_r[t][0])
     else:
-        if cutlass.const_expr(PDL):
+        if cutlass.const_expr(WAIT):
             cute.arch.griddepcontrol_wait()
 
 
@@ -261,133 +424,15 @@ def _conv_v4_entry(
     C: cutlass.Constexpr[int],
     T_LEN: cutlass.Constexpr[int],
     TH: cutlass.Constexpr[int],
-    PDL: cutlass.Constexpr[bool],
+    CPTH: cutlass.Constexpr[int],
+    WAIT: cutlass.Constexpr[bool],
+    RELEASE: cutlass.Constexpr[bool],
 ):
-    _conv_lean_v4_kernel(xb, wb, csb, slb, xrb, ob, xsb, xst, csst, pad, C, T_LEN, TH, PDL).launch(
-        grid=(n, C // (TH * 8), 1), block=(TH, 1, 1), stream=st, use_pdl=PDL
+    _conv_lean_v4_kernel(
+        xb, wb, csb, slb, xrb, ob, xsb, xst, csst, pad, C, T_LEN, TH, CPTH, WAIT, RELEASE
+    ).launch(
+        grid=(n, C // (TH * CPTH), 1),
+        block=(TH, 1, 1),
+        stream=st,
+        use_pdl=(WAIT or RELEASE),
     )
-
-
-if __name__ == "__main__":
-    DEV = "cuda"
-    N, T_L, C, X_ST, NL = 96, 4, 10240, 16480, 36
-    g = torch.Generator(device=DEV).manual_seed(111)
-    xs = [
-        torch.randn((N * T_L, X_ST), generator=g, device=DEV, dtype=torch.bfloat16) * 0.5
-        for _ in range(NL)
-    ]
-    ws = [
-        torch.randn((C, 4), generator=g, device=DEV, dtype=torch.bfloat16) * 0.2 for _ in range(NL)
-    ]
-    cs = [
-        torch.randn((N + 4, C, 3), generator=g, device=DEV, dtype=torch.bfloat16) * 0.5
-        for _ in range(NL)
-    ]
-    slots = torch.arange(N, device=DEV, dtype=torch.int32)
-    xrows = torch.arange(N, device=DEV, dtype=torch.int32)
-    xsave_r = [torch.empty((N, T_L, C), device=DEV, dtype=torch.bfloat16) for _ in range(NL)]
-    xsave_v = [torch.empty((N, T_L, C), device=DEV, dtype=torch.bfloat16) for _ in range(NL)]
-    outs_v = [torch.empty((N * T_L, C), device=DEV, dtype=torch.bfloat16) for _ in range(NL)]
-
-    def time_36(fn):
-        fn()
-        torch.cuda.synchronize()
-        gr = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(gr):
-            fn()
-        for _ in range(4):
-            gr.replay()
-        torch.cuda.synchronize()
-        ts = []
-        for _ in range(25):
-            e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-            e0.record()
-            gr.replay()
-            e1.record()
-            e1.synchronize()
-            ts.append(e0.elapsed_time(e1) * 1e3)
-        return statistics.median(ts)
-
-    ref_o = gdn_conv_lean(
-        xs[0][:, :C], ws[0], cs[0], slots, xrows, xsave_r[0], T_L, -1, wait=False, release=False
-    )
-    t_ref = time_36(
-        lambda: [
-            gdn_conv_lean(
-                xs[i][:, :C],
-                ws[i],
-                cs[i],
-                slots,
-                xrows,
-                xsave_r[i],
-                T_L,
-                -1,
-                wait=False,
-                release=False,
-            )
-            for i in range(NL)
-        ]
-    )
-    print(
-        "[conv_v4]",
-        json.dumps(
-            {"cfg": "REF_triton_36L", "ms36": round(t_ref / 1e3, 4), "us_L": round(t_ref / 36, 3)}
-        ),
-        flush=True,
-    )
-
-    for th in (64, 128, 256):
-        if C % (th * 8) != 0:
-            continue
-        st0 = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-        fn = cute.compile(
-            _conv_v4_entry,
-            *([Int64(1 << 20)] * 9),
-            Int32(-1),
-            Int32(N),
-            st0,
-            C,
-            T_L,
-            th,
-            True,
-            options="--enable-tvm-ffi",
-        )
-
-        def run_one(i, fn=fn):
-            st = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-            fn(
-                xs[i].data_ptr(),
-                ws[i].data_ptr(),
-                cs[i].data_ptr(),
-                slots.data_ptr(),
-                xrows.data_ptr(),
-                outs_v[i].data_ptr(),
-                xsave_v[i].data_ptr(),
-                xs[i].stride(0),
-                cs[i].stride(0),
-                -1,
-                N,
-                st,
-            )
-
-        run_one(0)
-        torch.cuda.synchronize()
-        md = float((outs_v[0] - ref_o).abs().max().item())
-        bm = int((outs_v[0].view(torch.int16) != ref_o.view(torch.int16)).sum().item())
-        xm = int((xsave_v[0].view(torch.int16) != xsave_r[0].view(torch.int16)).sum().item())
-        t_v = time_36(lambda: [run_one(i) for i in range(NL)])
-        print(
-            "[conv_v4]",
-            json.dumps(
-                {
-                    "cfg": f"v4_th{th}_cta{N * (C // (th * 8))}",
-                    "ms36": round(t_v / 1e3, 4),
-                    "us_L": round(t_v / 36, 3),
-                    "delta_ms36": round((t_v - t_ref) / 1e3, 4),
-                    "max_diff": round(md, 6),
-                    "bit_mism": bm,
-                    "xs_mism": xm,
-                }
-            ),
-            flush=True,
-        )
