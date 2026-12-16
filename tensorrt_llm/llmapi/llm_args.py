@@ -10681,10 +10681,10 @@ class TorchLlmArgs(BaseLlmArgs):
             return
 
         from tensorrt_llm._torch.pyexecutor.runtime_hooks import \
-            runtime_hooks_of
+            class_runtime_hooks
 
         target = config.modeling_v2_target
-        dflash_policy = runtime_hooks_of(target).dflash_policy
+        dflash_policy = class_runtime_hooks(target).dflash_policy
         if isinstance(spec, DSparkDecodingConfig):
             if spec.context_kv_only:
                 from tensorrt_llm._torch.pyexecutor._util import _disagg_role

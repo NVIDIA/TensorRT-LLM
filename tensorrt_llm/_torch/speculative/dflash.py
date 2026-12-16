@@ -727,7 +727,11 @@ class DFlashSpecMetadata(SpecMetadata):
 
         # Set up hidden state capture buffer
         if self.layers_to_capture is not None and len(self.layers_to_capture) > 0:
-            self.layers_to_capture = sorted(list(self.layers_to_capture))
+            # Projection blocks follow checkpoint order. The target runs layers in ascending order.
+            self.layers_to_capture = list(self.layers_to_capture)
+            if not self.project_captures:
+                self.layers_to_capture.sort()
+            self._first_capture_layer = min(self.layers_to_capture)
             self.num_capture_layers = len(self.layers_to_capture)
             # O(1) lookups for is_layer_capture() and maybe_capture_hidden_states()
             self._capture_layer_set = frozenset(self.layers_to_capture)
@@ -915,7 +919,7 @@ class DFlashSpecMetadata(SpecMetadata):
             if i is None:
                 return
             to_save = hidden_states + residual if residual is not None else hidden_states
-            first = i == 0
+            first = layer_id == self._first_capture_layer
             block = self._capture_projection[i]
             out = self.projected_captures[: to_save.shape[0]]
             if self._project_capture_tap is not None:

@@ -16,6 +16,7 @@
 
 from collections import deque
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -31,19 +32,24 @@ HIDDEN = 4
 OUT = 2
 
 
-def _metadata(*, project: bool = True) -> DFlashSpecMetadata:
-    # Supply CPU storage in place of the CUDA buffers allocated by __post_init__.
-    metadata = object.__new__(DFlashSpecMetadata)
-    metadata.project_captures = project
-    metadata.layers_to_capture = list(LAYERS)
-    metadata.num_capture_layers = len(LAYERS)
-    metadata._layer_to_idx = {layer: i for i, layer in enumerate(LAYERS)}
-    metadata.hidden_size = HIDDEN
-    metadata.max_num_tokens = 8
-    metadata._capture_projection = None
-    metadata._capture_buffers = {}
-    metadata.batch_indices_cuda = torch.empty(2, dtype=torch.int)
-    return metadata
+def _metadata(*, project: bool = True, layers: tuple[int, ...] = LAYERS) -> DFlashSpecMetadata:
+    empty = torch.empty
+
+    def cpu_empty(*args, **kwargs) -> torch.Tensor:
+        kwargs["device"] = "cpu"
+        return empty(*args, **kwargs)
+
+    with patch.object(torch, "empty", cpu_empty):
+        return DFlashSpecMetadata(
+            max_num_requests=2,
+            max_num_tokens=8,
+            max_draft_len=3,
+            max_total_draft_tokens=3,
+            layers_to_capture=list(layers),
+            hidden_size=HIDDEN,
+            dtype=torch.float32,
+            project_captures=project,
+        )
 
 
 class _Drafter:
@@ -72,7 +78,7 @@ def _worker() -> DFlashWorker:
 
 
 def test_capture_uses_current_weights_and_reuses_the_accumulator() -> None:
-    worker, metadata, draft = _worker(), _metadata(), _Drafter()
+    worker, metadata, draft = _worker(), _metadata(layers=(7, 3)), _Drafter()
     hidden = torch.arange(3 * HIDDEN, dtype=torch.float32).view(3, HIDDEN)
     residual = torch.ones_like(hidden)
     buffer = None
@@ -83,9 +89,9 @@ def test_capture_uses_current_weights_and_reuses_the_accumulator() -> None:
         buffer = metadata.projected_captures
         assert buffer is not None and buffer.shape == (metadata.max_num_tokens, OUT)
         assert buffer.dtype == torch.float32 and metadata.captured_hidden_states is None
-        metadata.maybe_capture_hidden_states(LAYERS[0], hidden, residual)
-        metadata.maybe_capture_hidden_states(LAYERS[1], hidden * 2)
-        expected = torch.cat([hidden + residual, hidden * 2], dim=1) @ draft.weight.t()
+        metadata.maybe_capture_hidden_states(3, hidden, residual)
+        metadata.maybe_capture_hidden_states(7, hidden * 2)
+        expected = torch.cat([hidden * 2, hidden + residual], dim=1) @ draft.weight.t()
         torch.testing.assert_close(metadata.get_projected_captures(3), expected)
         draft.weight = -draft.weight
 

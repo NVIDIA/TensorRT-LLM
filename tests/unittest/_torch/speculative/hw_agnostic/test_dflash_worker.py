@@ -102,7 +102,7 @@ def test_projected_capture_and_plain_fallback_across_graph_buckets() -> None:
         max_draft_len=3,
         max_total_draft_tokens=3,
         hidden_size=16,
-        layers_to_capture=[3, 7],
+        layers_to_capture=[3, 1, 2],
         project_captures=True,
     )
     bucket = metadata.create_cuda_graph_metadata(1)
@@ -110,16 +110,20 @@ def test_projected_capture_and_plain_fallback_across_graph_buckets() -> None:
     hidden = torch.arange(64, dtype=torch.bfloat16, device="cuda").reshape(4, 16)
     identity = torch.eye(16, device="cuda", dtype=torch.bfloat16)
     for view in (bucket, metadata):
-        view.bind_capture_projection([2 * identity, identity])
-        view.maybe_capture_hidden_states(3, hidden)
-        view.maybe_capture_hidden_states(7, -hidden)
-        torch.testing.assert_close(view.get_projected_captures(4), hidden.float())
+        view.bind_capture_projection([2 * identity, identity, 3 * identity])
+        view.maybe_capture_hidden_states(1, hidden)
+        view.maybe_capture_hidden_states(2, -hidden)
+        view.maybe_capture_hidden_states(3, 2 * hidden)
+        torch.testing.assert_close(view.get_projected_captures(4), 2 * hidden.float())
     assert metadata.projected_captures is bucket.projected_captures
     for view in (bucket, metadata):
         view.bind_capture_projection(None)
-        view.maybe_capture_hidden_states(3, hidden)
-        view.maybe_capture_hidden_states(7, -hidden)
-        torch.testing.assert_close(view.get_hidden_states(4), torch.cat([hidden, -hidden], dim=1))
+        view.maybe_capture_hidden_states(1, hidden)
+        view.maybe_capture_hidden_states(2, -hidden)
+        view.maybe_capture_hidden_states(3, 2 * hidden)
+        torch.testing.assert_close(
+            view.get_hidden_states(4), torch.cat([2 * hidden, hidden, -hidden], dim=1)
+        )
     assert metadata.captured_hidden_states is bucket.captured_hidden_states
 
 

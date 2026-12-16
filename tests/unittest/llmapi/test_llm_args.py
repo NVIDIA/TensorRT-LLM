@@ -33,6 +33,8 @@ from tensorrt_llm._torch.models.modeling_gemma3 import Gemma3ForCausalLM
 from tensorrt_llm._torch.models.modeling_llama import LlamaForCausalLM
 from tensorrt_llm._torch.models.modeling_qwen3 import Qwen3ForCausalLM
 from tensorrt_llm._torch.peft.lora.config import LoraConfig
+from tensorrt_llm._torch.pyexecutor.runtime_hooks import (DFlashRuntimePolicy,
+                                                          RuntimeHooks)
 from tensorrt_llm._torch.virtual_memory import RestoreMode
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.commands.serve import get_llm_args, is_non_default_or_required
@@ -1715,11 +1717,18 @@ def test_dspark_context_kv_only_requires_standalone_checkpoint(tmp_path):
         spec_cfg.resolve_from_checkpoint()
 
 
+class _InstanceHooksTarget:
+
+    @property
+    def runtime_hooks(self) -> RuntimeHooks:
+        return RuntimeHooks(dflash_policy=DFlashRuntimePolicy(
+            supports_context_kv_only=True,
+            supports_helix_rejection_sampling=True))
+
+
 @pytest.mark.cpu_only
 def test_dspark_context_projection_requires_target_and_server_support(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from tensorrt_llm._torch.pyexecutor.runtime_hooks import (
-        DFlashRuntimePolicy, RuntimeHooks)
 
     class SupportedTarget:
         runtime_hooks = RuntimeHooks(dflash_policy=DFlashRuntimePolicy(
@@ -1734,12 +1743,14 @@ def test_dspark_context_projection_requires_target_and_server_support(
                         skip_tokenizer_init=True,
                         speculative_config=spec)
     config = SimpleNamespace(spec_config=args.speculative_config,
-                             modeling_v2_target=UnsupportedTarget)
+                             modeling_v2_target=_InstanceHooksTarget)
     monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
     args._validate_dflash_target(config)
     config.spec_config.context_kv_only = True
-    with pytest.raises(ValueError, match="UnsupportedTarget.*Unset"):
-        args._validate_dflash_target(config)
+    for target in (UnsupportedTarget, _InstanceHooksTarget):
+        config.modeling_v2_target = target
+        with pytest.raises(ValueError, match=f"{target.__name__}.*Unset"):
+            args._validate_dflash_target(config)
     config.modeling_v2_target = SupportedTarget
     args._validate_dflash_target(config)
     monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "generation")
@@ -1753,12 +1764,10 @@ def test_dspark_context_projection_requires_target_and_server_support(
 def test_dspark_helix_sampling_follows_resolved_target(tmp_path: Path,
                                                        supported: bool,
                                                        explicit: bool) -> None:
-    from tensorrt_llm._torch.pyexecutor.runtime_hooks import (
-        DFlashRuntimePolicy, RuntimeHooks)
 
-    class Target:
+    class SupportedTarget:
         runtime_hooks = RuntimeHooks(dflash_policy=DFlashRuntimePolicy(
-            supports_helix_rejection_sampling=supported))
+            supports_helix_rejection_sampling=True))
 
     (tmp_path / "config.json").write_text('{"dspark_block_size": 3}')
     spec = DSparkDecodingConfig(max_draft_len=3,
@@ -1771,8 +1780,9 @@ def test_dspark_helix_sampling_follows_resolved_target(tmp_path: Path,
                         context_parallel_size=2,
                         cp_config=CpConfig(cp_type="HELIX"),
                         speculative_config=spec)
+    target = SupportedTarget if supported else _InstanceHooksTarget
     config = SimpleNamespace(spec_config=args.speculative_config,
-                             modeling_v2_target=Target)
+                             modeling_v2_target=target)
     assert config.spec_config.use_rejection_sampling
     if explicit and not supported:
         with pytest.raises(ValueError, match="sampled DSpark"):
