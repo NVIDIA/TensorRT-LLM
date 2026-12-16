@@ -7445,31 +7445,46 @@ class KVCacheManagerV2(BaseResourceManager):
         the warmup chunk and model constraints, structural window floors, fixed
         groups) need not cover one such request. The tuner could then shrink a pool
         group below it, and the V2 scheduler deadlocks once a request needs more than
-        the group holds. The floor added here is one request at its last prefill
-        chunk, at the configured beam width: ``max_seq_len`` blocks in full-attention
-        groups, window + one chunk + one block in sliding-window groups. The manager
-        caps each floor at the group's current slot count, so nothing moves now, and
-        a capped floor covers less than the request.
+        the group holds. The floor added here is the larger of two points of one such
+        request:
+
+        * its last prefill chunk, at one beam (a request has one beam until its
+          context finishes): ``max_seq_len`` blocks in full-attention groups,
+          window + one chunk + one block in sliding-window groups;
+        * its last decode step, at the configured beam width, with the generation
+          headroom the page table reserves (``_generation_kv_capacity_headroom``):
+          per beam, ``max_seq_len`` plus headroom in full-attention groups, window
+          plus headroom and one block in sliding-window groups.
+
+        Both carry one block of margin: a chunk that starts inside a block (after a
+        partial prefix reuse) needs one more window block, and so does a decode step
+        at the low point of the window's block count. The manager caps each floor at
+        the group's current slot count, so nothing moves now, and a capped floor
+        covers less than the request.
 
         Not covered: pages the CUDA-graph padding dummies hold, which the
         ``1 / max_util_for_resume`` scaling of the floors absorbs only while
         ``max_util_for_resume`` stays below about 0.99.
         """
         # The same extra tokens the max_seq_len clamp counts (get_num_available_tokens).
-        capacity = self.max_seq_len + self._kv_alloc_extra_tokens
-        chunk = self.max_num_tokens if self.max_num_tokens is not None else capacity
+        prefill_capacity = self.max_seq_len + self._kv_alloc_extra_tokens
+        chunk = self.max_num_tokens if self.max_num_tokens is not None else prefill_capacity
         # The last chunk starts at max_seq_len - chunk; the extra tokens extend the
-        # capacity, not the chunk start. One block of margin covers a chunk that
-        # starts inside a block (after a partial prefix reuse), which needs one more
-        # window block.
-        history = max(0, self.max_seq_len - chunk - self.tokens_per_block)
+        # capacity, not the chunk start. The block of margin is explained above.
+        prefill_history = max(0, self.max_seq_len - chunk - self.tokens_per_block)
+        # The floors never drop, so raising them twice leaves the larger of the two.
+        self.impl.raise_hot_min_slots(
+            BatchDesc([KVCacheDesc(capacity=prefill_capacity, history_length=prefill_history)])
+        )
+        decode_capacity = self.max_seq_len + self._generation_kv_capacity_headroom
+        decode_history = max(0, self.max_seq_len - 1 - self.tokens_per_block)
         floors = list(
             self.impl.raise_hot_min_slots(
                 BatchDesc(
                     [
                         KVCacheDesc(
-                            capacity=capacity,
-                            history_length=history,
+                            capacity=decode_capacity,
+                            history_length=decode_history,
                             beam_width=self.max_beam_width,
                         )
                     ]

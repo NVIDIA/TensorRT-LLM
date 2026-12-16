@@ -4,9 +4,11 @@
 
 The construction constraints only floor each pool group at one fresh warmup chunk. A tuner target
 can then shrink a group below one long request, and the V2 scheduler deadlocks once a request
-needs more than the group holds. ``raise_hot_min_slots`` raises the floors to one request at its last
-prefill chunk -- max_seq_len blocks for full attention, window + chunk for a sliding window --
-capped at the current slot counts. Checked here for VMM rebalancing (adjust()): a target that starves
+needs more than the group holds. ``raise_hot_min_slots`` raises the floors to the batch it is given,
+capped at the current slot counts. KVCacheManagerV2._raise_rebalance_floors gives it one request at its
+last prefill chunk (one beam) and then at its last decode step (the configured beam width); the
+tests here use the first -- max_seq_len blocks for full attention, window + chunk for a sliding
+window. Checked here for VMM rebalancing (adjust()): a target that starves
 a group stops at the raised floor, and without the raise it goes below it.
 
 Run (the repo root must be first on PYTHONPATH, or a stale installed wheel is imported):
@@ -35,7 +37,8 @@ NUM_LAYERS = 6  # layer 5 full attention, layers 0-4 sliding window (Gemma-3 pat
 FULL_LAYER, SWA_LAYER = 5, 0
 QUOTA = 256 << 20
 
-# One request at its last prefill chunk (what the executor passes after clamping max_seq_len).
+# One request at its last prefill chunk: the first of the two requests the executor passes after
+# clamping max_seq_len (without its one block of margin; the second is its last decode step).
 FULL_NEED = MAX_SEQ_LEN // TPB  # 256 blocks
 SWA_NEED = (WINDOW + CHUNK) // TPB  # 96 blocks (aligned chunk boundary)
 

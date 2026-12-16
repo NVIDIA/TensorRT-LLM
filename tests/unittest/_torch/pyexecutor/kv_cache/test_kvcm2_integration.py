@@ -9903,42 +9903,64 @@ def _hot_floors(manager: KVCacheManagerV2) -> list[int]:
     )
 
 
+def _raise(manager: KVCacheManagerV2, *descs: KVCacheDesc) -> list[int]:
+    floors: list[int] = []
+    for desc in descs:
+        floors = list(manager.impl.raise_hot_min_slots(BatchDesc([desc])))
+    return floors
+
+
 @pytest.mark.parametrize("beam_width", [1, 2])
 def test_rebalance_floors_cover_one_max_seq_len_request(beam_width: int) -> None:
-    """With pool rebalancing, construction floors every pool group at one max_seq_len request
-    at its last prefill chunk, at the configured beam width, with the extra KV tokens, and with
-    one block of margin for a chunk that starts inside a block."""
+    """With pool rebalancing, construction floors every pool group at the larger of two points of
+    one max_seq_len request, each with one block of margin:
+    - its last prefill chunk, at one beam, with the extra KV tokens;
+    - its last decode step, at the configured beam width, with the generation headroom.
+    The floors are compared for equality, so a lost margin or a wrong beam width in either point
+    fails, and they must also cover a last chunk that starts inside a block."""
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
     torch.cuda.init()
     manager = _rebalance_floor_manager(rebalance=True, beam_width=beam_width)
     plain = _rebalance_floor_manager(rebalance=False, beam_width=beam_width)
+    unaligned = _rebalance_floor_manager(rebalance=False, beam_width=beam_width)
     try:
         floors = _hot_floors(manager)
         before = _hot_floors(plain)
-        slots = {d.pool_group_index: d.num_slots for d in manager.impl.pool_group_descs}
         assert floors != before, "rebalancing must raise the construction floors"
-        chunk = manager.max_num_tokens
-        capacity = manager.max_seq_len + manager._kv_alloc_extra_tokens
-        # What the last chunk itself needs: starting at max_seq_len - chunk, the full capacity.
-        need = list(
-            plain.impl.raise_hot_min_slots(
-                BatchDesc(
-                    [
-                        KVCacheDesc(
-                            capacity=capacity,
-                            history_length=manager.max_seq_len - chunk,
-                            beam_width=beam_width,
-                        )
-                    ]
-                )
-            )
+        max_seq_len, tpb, chunk = (
+            manager.max_seq_len,
+            manager.tokens_per_block,
+            manager.max_num_tokens,
         )
-        for pg, floor in enumerate(floors):
-            assert floor >= min(need[pg], slots[pg]), (pg, floors, need)
+        prefill_capacity = max_seq_len + manager._kv_alloc_extra_tokens
+        decode_capacity = max_seq_len + manager._generation_kv_capacity_headroom
+        # Raised on a manager without rebalancing, from the construction floors, capped like the
+        # floors under test.
+        expected = _raise(
+            plain,
+            KVCacheDesc(capacity=prefill_capacity, history_length=max_seq_len - chunk - tpb),
+            KVCacheDesc(
+                capacity=decode_capacity,
+                history_length=max_seq_len - 1 - tpb,
+                beam_width=beam_width,
+            ),
+        )
+        assert floors == expected, (floors, expected)
+        # A last chunk that starts inside a block, after a partial prefix reuse, needs one more
+        # window block than an aligned one; the margin must cover every such start.
+        need = _raise(
+            unaligned,
+            *(
+                KVCacheDesc(capacity=prefill_capacity, history_length=max_seq_len - chunk - offset)
+                for offset in range(1, tpb)
+            ),
+        )
+        assert all(f >= n for f, n in zip(floors, need)), (floors, need)
     finally:
         manager.shutdown()
         plain.shutdown()
+        unaligned.shutdown()
 
 
 def test_rebalance_floors_follow_the_beam_width() -> None:
