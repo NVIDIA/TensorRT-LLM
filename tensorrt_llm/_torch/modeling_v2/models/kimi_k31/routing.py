@@ -73,12 +73,18 @@ from __future__ import annotations
 import copy
 import json
 import os
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Optional, Tuple
 
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-from ..._router_index import NoTarget, engine_kv_cache_quant_algo, input_processor_for, routes
+from ..._router_index import (
+    NoTarget,
+    engine_kv_cache_quant_algo,
+    input_processor_for,
+    recurrent_state_dtypes,
+    routes,
+)
 from .ops.spec.dspark_config import (
     dspark_backbone_config,
     dspark_checkpoint_config,
@@ -89,6 +95,8 @@ from .ops.spec.dspark_config import (
 )
 
 if TYPE_CHECKING:
+    import torch
+
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
@@ -1508,6 +1516,30 @@ def _modelopt_target(
             raise NoTarget(refusal)
         raise NoTarget(f"{refusal}; {_NVFP4_DEFAULT}: {mismatch}")
     return "default"
+
+
+@recurrent_state_dtypes("kimi_k31", "kimi_k3", "kimi_linear")
+def recurrent_state_dtype(
+    pretrained_config: Any, requested_dtype: torch.dtype | None, stochastic_rounding: bool
+) -> torch.dtype | None:
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import get_kimi_state_dtype
+
+    return get_kimi_state_dtype(pretrained_config, requested_dtype, stochastic_rounding)
+
+
+@recurrent_state_dtypes(architectures=("KimiK31ForConditionalGeneration",))
+def recurrent_state_dtype_from_architecture(
+    pretrained_config: Any, requested_dtype: torch.dtype | None, stochastic_rounding: bool
+) -> torch.dtype | None:
+    """A custom K3.1 config without model_type must still describe KDA layers."""
+    text = getattr(pretrained_config, "text_config", None) or pretrained_config
+    linear = getattr(text, "linear_attn_config", None) or {}
+    model_type = getattr(text, "model_type", None)
+    if (model_type and model_type != "kimi_linear") or not linear.get("kda_layers"):
+        return requested_dtype
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import resolve_kda_state_dtype
+
+    return resolve_kda_state_dtype(pretrained_config, requested_dtype, stochastic_rounding)
 
 
 @routes("KimiK31ForConditionalGeneration", has_builtin=False)

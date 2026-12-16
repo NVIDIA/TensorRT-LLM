@@ -5690,9 +5690,12 @@ def test_update_request_states_uses_common_dummy_cleanup():
     stub._terminate_attention_dp_dummy_requests.assert_called_once_with()
 
 
-@pytest.mark.parametrize("cp_type", [CpType.ULYSSES, CpType.RING, CpType.HELIX])
-def test_update_request_states_single_cp_rank_takes_tp_path(cp_type):
-    stub = Mock(dist=Mock(cp_config={"cp_type": cp_type}, cp_size=1))
+@pytest.mark.parametrize(
+    "cp_type,cp_size",
+    [(CpType.ULYSSES, 1), (CpType.RING, 1), (CpType.HELIX, 1), (CpType.ULYSSES, 2)],
+)
+def test_update_request_states_takes_tp_path(cp_type, cp_size):
+    stub = Mock(dist=Mock(cp_config={"cp_type": cp_type}, cp_size=cp_size))
     scheduled_requests = Mock(context_requests=[])
 
     PyExecutor._update_request_states(stub, scheduled_requests)
@@ -5701,9 +5704,9 @@ def test_update_request_states_single_cp_rank_takes_tp_path(cp_type):
 
 
 def test_update_request_states_rejects_unsupported_cp_type_with_context_parallelism():
-    stub = Mock(dist=Mock(cp_config={"cp_type": CpType.ULYSSES}, cp_size=2))
+    stub = Mock(dist=Mock(cp_config={"cp_type": CpType.RING}, cp_size=2))
 
-    with pytest.raises(NotImplementedError, match="Unsupported cp type ULYSSES"):
+    with pytest.raises(NotImplementedError, match="Unsupported cp type RING"):
         PyExecutor._update_request_states(stub, Mock(context_requests=[]))
 
     stub._update_request_states_tp.assert_not_called()

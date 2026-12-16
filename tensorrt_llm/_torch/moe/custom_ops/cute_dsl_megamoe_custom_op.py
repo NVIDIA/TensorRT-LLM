@@ -1279,6 +1279,7 @@ def _default_megamoe_tactic_for_problem(
     shape_tuned_tactic: Optional[Tuple] = None,
     genphase_shape_tactic: Optional[Tuple] = None,
 ) -> Tuple:
+    """Resolve a launch default, or the format-specific autotune seed without shape overrides."""
     if combine_format != "bf16":
         if sm_version == 107:
             return _unpack_tactic(_MEGAMOE_NONBULK_STANDALONE_TACTIC)
@@ -1305,21 +1306,53 @@ def _default_megamoe_tactic_for_problem(
     return default_megamoe_tactic(num_tokens)
 
 
+# Bulk FC2 stores from epilogue warps avoid materializing the worst-case
+# per-route FC2 output in local memory for a large prefill bucket.
+_SM107_LARGE_PREFILL_TACTIC: Tuple = (
+    [256, 256, 256],
+    [4, 1, 1],
+    [2, 1, 1],
+    ("phase_interleave", 4),
+    "atomic_counter",
+    "epi_warps",
+    True,
+    2,
+    1,
+    (1, 4),
+)
+
+
 def _default_megamoe_tactic_for_key(
     problem_key: Tuple, *, num_tokens: int, combine_dedup: bool = True
 ) -> Tuple:
     """Default tactic for ``problem_key``; ``combine_dedup=False`` returns it without the dedup rule."""
+    sm, world_size, top_k = problem_key[:3]
+    capacity = problem_key[7]
+    shape_tactic = _shape_tuned_megamoe_tactic(problem_key)
+    dedup = _sm107_default_combine_dedup(problem_key)
+    # Preserve measured shapes and both layouts throughout each dedup range.
+    # For other large buckets prefer bounded FC2 workspace over grouped dispatch.
+    # Use the shared capacity even for short TP decode launches without a bucket hint.
+    if (
+        shape_tactic is None
+        and not dedup
+        and sm == 107
+        and 8192 < capacity <= 32768
+        and world_size in (4, 8, 16)
+        and top_k in (4, 6, 8)
+    ):
+        shape_tactic = _SM107_LARGE_PREFILL_TACTIC
     tactic = _default_megamoe_tactic_for_problem(
-        sm_version=problem_key[0],
-        max_tokens_per_rank=problem_key[7],
+        sm_version=sm,
+        max_tokens_per_rank=capacity,
         num_tokens=num_tokens,
         apply_topk_in_fc1=problem_key[9],
         in_kernel_fc2_reduce=problem_key[13],
         combine_format=problem_key[14],
-        shape_tuned_tactic=_shape_tuned_megamoe_tactic(problem_key),
+        shape_tuned_tactic=shape_tactic,
         genphase_shape_tactic=_sm107_genphase_shape_tactic(problem_key),
     )
-    if combine_dedup and _sm107_default_combine_dedup(problem_key):
+    if combine_dedup and dedup:
         return _with_combine_dedup(tactic)
     return tactic
 
@@ -1902,6 +1935,8 @@ class MegaMoeKernelProperties:
     # The kernel's dispatch router can map and count an adaptive balancer's routes
     # (``megamoe_kernel_routes_adaptive``); without it the balancer's route op stages the slots.
     routes_adaptive: bool = False
+    # The actual sizing kernel, including any build fallback, for pre-launch calibration.
+    resolved_tactic: Optional[Tuple] = None
 
 
 def megamoe_activation_sf_bytes_per_row(hidden_size: int) -> int:
@@ -3388,6 +3423,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
             supports_direct_inputs=isinstance(probe, RubinInferenceGenphaseMegaMoE),
             masks_invalid_routes=bool(getattr(probe, "masks_invalid_combine_slots", False)),
             routes_adaptive=megamoe_kernel_routes_adaptive(probe),
+            resolved_tactic=_unpack_tactic(resolved),
         )
 
     def _megamoe_autotune_num_tokens(shapes: List[torch.Size]) -> int:
@@ -3633,9 +3669,11 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 in_kernel_fc2_reduce=self.in_kernel_fc2_reduce,
                 combine_format=self.combine_format,
             )
-            defaults = [default_tactic]
+            # Keep the format-specific seed as well as the runner's static choice.
+            selected = _unpack_tactic(self._default_tactic(num_tokens))
+            defaults = [default_tactic, selected]
             if self.helper_expert_count > 0 and self.sm_version in _ATOMIC_COUNTER_TWIN_SM_VERSIONS:
-                defaults.append(_atomic_counter_twin(default_tactic, self.sm_version))
+                defaults.append(_atomic_counter_twin(selected, self.sm_version))
             candidates.extend(tactic for tactic in defaults if tactic not in candidates)
             # The static defaults are recorded without helper slots, so a runner with
             # helper slots also looks its shape up under the helper-free key.
@@ -3651,14 +3689,6 @@ if IS_MEGAMOE_OP_AVAILABLE:
                         default_tactic = _unpack_tactic(default_tactic)
                         if default_tactic not in candidates:
                             candidates.append(default_tactic)
-            # The provider fits a dedup default and its non-dedup base (see
-            # query_megamoe_kernel_properties); no other dedup tactic is sized for.
-            if _sm107_default_combine_dedup(self.unique_id()):
-                default_tactic = _default_megamoe_tactic_for_key(
-                    self.unique_id(), num_tokens=num_tokens
-                )
-                if default_tactic not in candidates:
-                    candidates.append(default_tactic)
             choices = _token_back_ready_granularity_choices(
                 load_balance=self.helper_expert_count > 0
             )
@@ -3956,7 +3986,10 @@ if IS_MEGAMOE_OP_AVAILABLE:
 
         def _default_tactic(self, num_tokens: int) -> Tuple:
             """Default tactic of this runner; a subclass with its own kernels overrides it."""
-            return _default_megamoe_tactic_for_key(self._tactic_lookup_key(), num_tokens=num_tokens)
+            tactic = _default_megamoe_tactic_for_key(
+                self._tactic_lookup_key(), num_tokens=num_tokens
+            )
+            return tactic if len(tactic) == _TACTIC_LEN else _unpack_tactic(tactic)
 
         def _resolve_kernel_descriptor(
             self, tactic: Tuple, *, allow_fallback: bool

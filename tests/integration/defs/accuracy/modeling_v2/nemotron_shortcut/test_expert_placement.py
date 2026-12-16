@@ -10,7 +10,7 @@ from tensorrt_llm import SamplingParams
 from tensorrt_llm.llmapi import KvCacheConfig
 from tensorrt_llm.llmapi.llm_args import MoeConfig, MoeLoadBalancerConfig
 
-from ._engine import shortcut_text_engine
+from ._engine import BF16_MEMORY_MIB, shortcut_text_engine
 
 _PROMPTS = ("The capital of France is", "Continue this sequence: one, two, three,")
 
@@ -48,7 +48,11 @@ def baseline_tokens():
 @pytest.mark.skip_less_device(4)
 @pytest.mark.parametrize(
     "checkpoint",
-    ["bf16", "mxfp8", "nvfp4"],
+    [
+        pytest.param("bf16", marks=pytest.mark.skip_less_device_memory(BF16_MEMORY_MIB)),
+        "mxfp8",
+        "nvfp4",
+    ],
     indirect=["checkpoint"],
     ids=["bf16-static", "mxfp8-static", "nvfp4-static"],
 )
