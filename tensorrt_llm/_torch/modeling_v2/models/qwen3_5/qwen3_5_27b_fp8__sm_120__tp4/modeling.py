@@ -336,6 +336,13 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
             else functools.partial(host_mailbox_allreduce, mailbox=mailbox)
         )
 
+    def release_runtime(self) -> None:
+        """Release what `finalize_load` registered (the host mailbox's pinned mapping). Idempotent; call it when
+        a load fails after `finalize_load` and once the GPU work that uses the runtime has finished."""
+        runtime, self.runtime = getattr(self, "runtime", None), None
+        if runtime is not None:
+            runtime.close()
+
     # ------------------------------------------------------------- binding ---
 
     def _bind_cache_manager(self, md) -> None:
@@ -778,6 +785,15 @@ class _Qwen3527BShell:
             all_gather=lambda t: allgather(t, mapping, dim=0),
         )
 
+    def _finalize_and_attach(self, attach) -> None:
+        """`_finalize_core`, then ``attach()`` (the drafter steps). A failure in either releases the runtime."""
+        try:
+            self._finalize_core()
+            attach()
+        except BaseException:
+            self.model.release_runtime()  # a failed load must not leave the host registration behind
+            raise
+
     def load_weights(self, weights, *args, **kwargs):
         self.model.load_weights(weights)
 
@@ -827,9 +843,11 @@ class ModelingV2Qwen3527BFp8Sm120Tp4(
     def post_load_weights(self):
         self._alias_head_weight()
         super().post_load_weights()
-        self._finalize_core()
-        if self.spec_worker is not None:
-            self.model.attach_drafter(self.draft_model, self.spec_worker)
+        self._finalize_and_attach(
+            lambda: self.model.attach_drafter(self.draft_model, self.spec_worker)
+            if self.spec_worker is not None
+            else None
+        )
 
 
 @disable_v2_by_default
@@ -932,5 +950,6 @@ class ModelingV2Qwen3527BFp8Sm120Tp4DFlash(
     def post_load_weights(self):
         self._alias_head_weight()
         super().post_load_weights()
-        self._finalize_core()
-        self.spec_worker.install_reduced_draft_head(self.model.runtime.draft_head)
+        self._finalize_and_attach(
+            lambda: self.spec_worker.install_reduced_draft_head(self.model.runtime.draft_head)
+        )

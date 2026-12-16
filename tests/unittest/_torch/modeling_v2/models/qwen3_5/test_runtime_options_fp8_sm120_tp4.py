@@ -113,6 +113,52 @@ def test_bad_draft_vocab_is_refused_before_the_mailbox_registers_memory(tmp_path
     assert created == []
 
 
+def test_every_rank_takes_the_draft_vocabulary_rank_zero_read(tmp_path):
+    """Rank 1 does not open the file: it uses what rank 0 broadcast, so two ranks cannot hold two versions."""
+    f = tmp_path / "v.json"
+    f.write_text(json.dumps([9, 8, 7, 6]))  # what a replaced file would hold on this rank
+    sent = []
+
+    def broadcast(obj):
+        sent.append(obj)
+        return ([3, 5, 7, 11], None)  # rank 0's read
+
+    rt = _build(
+        Sm120Tp4Options(draft_vocab_file=str(f)),
+        mapping=SimpleNamespace(tp_rank=1, tp_size=4, pp_size=1, cp_size=1, world_size=4),
+        vocab_size=64,
+        lm_head_weight=torch.randn(16, 16, dtype=torch.bfloat16),
+        speculative=True,
+        broadcast=broadcast,
+        all_gather=lambda t: t.repeat(4, *[1] * (t.dim() - 1)),
+    )
+    assert sent == [(None, None)]  # a non-zero rank reads nothing
+    assert rt.draft_head.m == 1  # ids[k] with k % 4 == 1 of rank 0's four ids
+
+
+def test_a_bad_draft_vocabulary_raises_on_every_rank(tmp_path):
+    f = tmp_path / "v.json"
+    f.write_text("[3, 3]")
+    seen = []
+
+    def broadcast(obj):  # rank 0's result, shared by all ranks
+        seen.append(obj)
+        return obj if obj[1] is not None else (None, "draft vocabulary ids must be unique")
+
+    for rank in (0, 1):
+        with pytest.raises(ValueError, match="unique"):
+            _build(
+                Sm120Tp4Options(draft_vocab_file=str(f)),
+                mapping=SimpleNamespace(
+                    tp_rank=rank, tp_size=4, pp_size=1, cp_size=1, world_size=4
+                ),
+                vocab_size=64,
+                lm_head_weight=torch.zeros(16, 16, dtype=torch.bfloat16),
+                speculative=True,
+                broadcast=broadcast,
+            )
+
+
 def test_all_five_options_are_reflected_in_the_runtime(tmp_path, monkeypatch):
     """Every option set through `sm120_tp4_options` shows up in the built objects and the log line."""
     created = []
@@ -180,3 +226,45 @@ def test_no_options_selects_the_default_path():
 @pytest.mark.parametrize("name", ["ba_kernel", "keep_fp8_qkvz"])
 def test_each_projection_option_unfuses_the_in_projection(name):
     assert not parse_options({name: True}).fuse_projections
+
+
+def _shell_failure_case(fail_in):
+    from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.modeling import (
+        Qwen3527BTp4ModelingV2,
+        _Qwen3527BShell,
+    )
+
+    closed = []
+    core = SimpleNamespace(runtime=SimpleNamespace(close=lambda: closed.append(1)))
+    core.release_runtime = lambda: Qwen3527BTp4ModelingV2.release_runtime(core)
+
+    def finalize():
+        if fail_in == "finalize":
+            raise RuntimeError("finalize failed")
+
+    def attach():
+        if fail_in == "attach":
+            raise RuntimeError("attach failed")
+
+    shell = SimpleNamespace(model=core, _finalize_core=finalize)
+    return _Qwen3527BShell._finalize_and_attach, shell, attach, core, closed
+
+
+def test_a_failure_after_finalize_load_releases_the_runtime():
+    run, shell, attach, core, closed = _shell_failure_case("attach")
+    with pytest.raises(RuntimeError, match="attach failed"):
+        run(shell, attach)
+    assert closed == [1] and core.runtime is None
+
+
+def test_a_successful_load_keeps_the_runtime_until_it_is_released():
+    from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.modeling import (
+        Qwen3527BTp4ModelingV2,
+    )
+
+    run, shell, attach, core, closed = _shell_failure_case(None)
+    run(shell, attach)
+    assert closed == [] and core.runtime is not None
+    Qwen3527BTp4ModelingV2.release_runtime(core)
+    Qwen3527BTp4ModelingV2.release_runtime(core)  # idempotent
+    assert closed == [1] and core.runtime is None

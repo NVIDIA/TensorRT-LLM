@@ -73,6 +73,22 @@ def describe_active(
     )
 
 
+def _shared_draft_vocab(path: str, vocab_size: int, mapping, broadcast) -> list[int]:
+    """Rank 0 reads and validates the draft vocabulary file and every rank takes that one result, so the ranks
+    cannot hold different versions of a file that changes during startup (a shard's token ids and the
+    all-gathered weight rows must come from the same list). A bad file raises the same error on every rank."""
+    ids, error = None, None
+    if mapping.tp_rank == 0:
+        try:
+            ids = load_draft_vocab(path, vocab_size)
+        except ValueError as exc:
+            error = str(exc)
+    ids, error = broadcast((ids, error))
+    if error is not None:
+        raise ValueError(error)
+    return ids
+
+
 def build_runtime(
     options: Sm120Tp4Options,
     *,
@@ -104,7 +120,7 @@ def build_runtime(
             )
         if lm_head_weight is None:
             raise ValueError("draft_vocab_file needs the lm_head weight shard")
-        draft_ids = load_draft_vocab(options.draft_vocab_file, vocab_size)
+        draft_ids = _shared_draft_vocab(options.draft_vocab_file, vocab_size, mapping, broadcast)
     runtime = Sm120Tp4Runtime()
     try:
         if options.ba_kernel:
