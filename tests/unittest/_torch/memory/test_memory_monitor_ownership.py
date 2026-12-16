@@ -622,6 +622,9 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
     fmha_plan_addr = 0x7400_0000
     fmha_bs_route_addr = 0x7440_0000
     fmha_bs_offsets_addr = 0x7480_0000
+    fmha_bs_dummy_addr = 0x74A0_0000
+    fmha_bs_sage_addr = 0x74C0_0000
+    fmha_bs_cap_route_addr = 0x74E0_0000
     beam_ws_addr = 0x7600_0000
     gqa_split_addr = 0x7800_0000
     gqa_rep_addr = 0x7A00_0000
@@ -684,8 +687,14 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
         plan_state=SimpleNamespace(
             route_workspace=_fake_cuda(fmha_bs_route_addr, nbytes=size),
             row_route_offsets=_fake_cuda(fmha_bs_offsets_addr, nbytes=size),
+            dummy_kv_valid_bits=_fake_cuda(fmha_bs_dummy_addr, nbytes=size),
+            sage_scales=_fake_cuda(fmha_bs_sage_addr, nbytes=size),
         ),
-        captured_plan_states={},
+        captured_plan_states={
+            1: SimpleNamespace(
+                route_workspace=_fake_cuda(fmha_bs_cap_route_addr, nbytes=size),
+            )
+        },
     )
     csa2_md = _WeakObj(
         _csa2_query_tiles={
@@ -710,6 +719,9 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
     assert (fmha_plan_addr, ATTENTION_WORKSPACE) in backend_claims
     assert (fmha_bs_route_addr, ATTENTION_WORKSPACE) in backend_claims
     assert (fmha_bs_offsets_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (fmha_bs_dummy_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (fmha_bs_sage_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (fmha_bs_cap_route_addr, ATTENTION_WORKSPACE) in backend_claims
     assert (beam_ws_addr, ATTENTION_WORKSPACE) in backend_claims
     assert (gqa_split_addr, ATTENTION_WORKSPACE) in backend_claims
     assert (gqa_rep_addr, ATTENTION_WORKSPACE) in backend_claims
