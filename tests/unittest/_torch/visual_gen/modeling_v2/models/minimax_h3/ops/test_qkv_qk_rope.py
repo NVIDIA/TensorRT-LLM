@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from collections.abc import Callable
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -61,6 +62,60 @@ def test_h3_qkv_qk_norm_rope_guards_reject_ineligible_module_or_cpu(monkeypatch)
         hidden_states=x,
         rotary_emb=(cos, cos),
     )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("module", "kernel_name", "group_args"),
+    [
+        (qkv_qk_rope_cute_module, "FusedQKVNormRope", ()),
+        (push_module, "FusedQKVNormRopePush", (4,)),
+    ],
+    ids=["local", "push"],
+)
+def test_h3_qkv_compile_targets_selected_device(monkeypatch, module, kernel_name, group_args):
+    device = torch.device("cuda:1")
+    capabilities = {torch.device("cuda:0"): (10, 0)}
+    monkeypatch.setattr(torch.cuda, "get_device_capability", capabilities.__getitem__)
+    monkeypatch.setattr(torch.cuda, "device", nullcontext)
+    monkeypatch.setattr(module, "_cache", {})
+
+    options_seen = []
+
+    def compile_kernel(op, *args, options):
+        options_seen.append((op.exact, options))
+        return object()
+
+    monkeypatch.setattr(module, "cute", SimpleNamespace(sym_int=lambda: 16, compile=compile_kernel))
+    monkeypatch.setattr(module, kernel_name, SimpleNamespace, raising=False)
+    monkeypatch.setattr(module, "make_fake_compact_tensor", lambda *a, **kw: None, raising=False)
+    monkeypatch.setattr(module, "make_fake_stream", lambda **kw: None, raising=False)
+    monkeypatch.setattr(module, "BF16", torch.bfloat16, raising=False)
+    monkeypatch.setattr(module, "F32", torch.float32, raising=False)
+    if module is push_module:
+        monkeypatch.setattr(module, "make_fake_tensor", lambda *a, **kw: None, raising=False)
+    else:
+        monkeypatch.setattr(
+            module,
+            "utils",
+            SimpleNamespace(
+                HardwareInfo=lambda: SimpleNamespace(get_max_active_clusters=lambda _: 1)
+            ),
+            raising=False,
+        )
+
+    capabilities[device] = (10, 3)
+    sm103 = module._get_compiled(device, *group_args)
+    assert module._get_compiled(device, *group_args) is sm103
+    # The simulated device index stays the same to exercise the architecture cache key.
+    capabilities[device] = (10, 7)
+    sm107 = module._get_compiled(device, *group_args)
+    assert module._get_compiled(device, *group_args) is sm107
+    assert sm107 is not sm103
+    assert options_seen == [
+        (True, "--enable-tvm-ffi --gpu-arch sm_103a"),
+        (True, "--enable-tvm-ffi --gpu-arch sm_107a"),
+    ]
 
 
 @pytest.mark.cpu_only

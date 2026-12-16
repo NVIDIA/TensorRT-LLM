@@ -999,8 +999,8 @@ def _ensure_aligned_contiguous(tensor: torch.Tensor) -> torch.Tensor:
 
 
 def _get_compiled(device: torch.device):
-    exact = torch.cuda.get_device_capability(device) in _EXACT_CAPABILITIES
-    key = (device.index, exact)
+    capability = torch.cuda.get_device_capability(device)
+    key = (device.index, capability)
     fn = _cache.get(key)
     if fn is None:
         with torch.cuda.device(device):
@@ -1010,7 +1010,10 @@ def _get_compiled(device: torch.device):
             except Exception:
                 pass
             op = FusedQKVNormRope(
-                max_active_clusters=mac, cluster_m=CLUSTER_M, group_m=GROUP_M, exact=exact
+                max_active_clusters=mac,
+                cluster_m=CLUSTER_M,
+                group_m=GROUP_M,
+                exact=capability in _EXACT_CAPABILITIES,
             )
             s_sym = cute.sym_int()
             x_f = make_fake_compact_tensor(
@@ -1031,6 +1034,8 @@ def _get_compiled(device: torch.device):
             k_f = make_fake_compact_tensor(BF16, (s_sym, HD), stride_order=(1, 0), assumed_align=16)
             v_f = make_fake_compact_tensor(BF16, (s_sym, HD), stride_order=(1, 0), assumed_align=16)
             stream = make_fake_stream(use_tvm_ffi_env_stream=True)
+            major, minor = capability
+            # CuTe DSL otherwise targets visible device 0, which may be another architecture.
             fn = cute.compile(
                 op,
                 x_f,
@@ -1043,7 +1048,7 @@ def _get_compiled(device: torch.device):
                 k_f,
                 v_f,
                 stream,
-                options="--enable-tvm-ffi",
+                options=f"--enable-tvm-ffi --gpu-arch sm_{major}{minor}a",
             )
             _cache[key] = fn
     return fn

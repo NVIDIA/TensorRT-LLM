@@ -888,12 +888,15 @@ def _fake_destinations(rows, group_size: int) -> list:
     ]
 
 
-def _compile_push(group_size: int, *, exact: bool = False) -> Callable[..., None]:
-    """Compile the PUSH kernel for one group size. Needs no GPU."""
+def _compile_push(group_size: int, capability: tuple[int, int]) -> Callable[..., None]:
+    """Compile the PUSH kernel for one group size and target architecture."""
     if NUM_HEADS % group_size:
         raise ValueError(f"No PUSH kernel for {group_size} ranks")
     op = FusedQKVNormRopePush(
-        cluster_m=CLUSTER_M, group_m=GROUP_M, num_dest=group_size, exact=exact
+        cluster_m=CLUSTER_M,
+        group_m=GROUP_M,
+        num_dest=group_size,
+        exact=capability in _EXACT_CAPABILITIES,
     )
     s_sym = cute.sym_int()
     x_f = make_fake_compact_tensor(BF16, (s_sym, K_DIM), stride_order=(1, 0), assumed_align=16)
@@ -903,6 +906,7 @@ def _compile_push(group_size: int, *, exact: bool = False) -> Callable[..., None
     cos_f = make_fake_compact_tensor(F32, (s_sym, ROT), stride_order=(1, 0), assumed_align=16)
     sin_f = make_fake_compact_tensor(F32, (s_sym, ROT), stride_order=(1, 0), assumed_align=16)
     stream = make_fake_stream(use_tvm_ffi_env_stream=True)
+    major, minor = capability
     return cute.compile(
         op,
         x_f,
@@ -913,17 +917,17 @@ def _compile_push(group_size: int, *, exact: bool = False) -> Callable[..., None
         sin_f,
         _fake_destinations(s_sym, group_size),
         stream,
-        options="--enable-tvm-ffi",
+        options=f"--enable-tvm-ffi --gpu-arch sm_{major}{minor}a",
     )
 
 
 def _get_compiled(device: torch.device, group_size: int) -> Callable[..., None]:
-    exact = torch.cuda.get_device_capability(device) in _EXACT_CAPABILITIES
-    key = (device.index, group_size, exact)
+    capability = torch.cuda.get_device_capability(device)
+    key = (device.index, group_size, capability)
     fn = _cache.get(key)
     if fn is None:
         with torch.cuda.device(device):
-            fn = _compile_push(group_size, exact=exact)
+            fn = _compile_push(group_size, capability)
             _cache[key] = fn
     return fn
 
@@ -934,7 +938,7 @@ def warm_push_kernel(group_size: int) -> bool:
     Call it at load time, once the group's exchange is available: ``prepare`` has then checked
     that the exchange runs on the current device. The first exchange would compile the kernel
     between a store and a barrier, where an error leaves the peers waiting. Returns False when
-    the kernel cannot run here (no SM100 device or no CuTe DSL): the caller then does not
+    the kernel cannot run here (unsupported device or no CuTe DSL): the caller then does not
     push. A compile error propagates.
     """
     if not qkv_qk_rope_push_available():
