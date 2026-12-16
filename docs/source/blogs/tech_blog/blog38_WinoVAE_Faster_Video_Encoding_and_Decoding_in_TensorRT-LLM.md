@@ -1,3 +1,10 @@
+<!-- sphinx-only
+---
+myst:
+  enable_extensions: [deflist, substitution, dollarmath, amsmath, html_image]
+---
+-->
+
 <!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
@@ -29,15 +36,15 @@ For the released checkpoint on one B300, the BF16 Wan VAE decoder and its output
 
 <a id="figure-1"></a>
 
-<div align="center" style="max-width: 570px; margin: 0 auto;">
+<div align="center">
 
-![GPU activity for the baseline Sim-Bimanual generation run, split into decode and handoff, conditioning encode, and other activity](../media/winovae/motivation.png)
+<img src="../media/winovae/motivation.png" alt="GPU activity for the baseline Sim-Bimanual generation run, split into decode and handoff, conditioning encode, and other activity" width="490">
 
 </div>
 
-<div align="center" style="max-width: 570px; margin: 0 auto;">
+<div align="center">
 
-![Baseline decoder activity by operation. Convolution takes 3.93 seconds and RMSNorm takes 2.39 seconds.](../media/winovae/decoder_breakdown.png)
+<img src="../media/winovae/decoder_breakdown.png" alt="Baseline decoder activity by operation. Convolution takes 3.93 seconds and RMSNorm takes 2.39 seconds." width="490">
 
 </div>
 
@@ -57,9 +64,9 @@ WinoVAE retains the trained weights and preserves these convolutions in exact ar
 
 <a id="figure-2"></a>
 
-<div align="center" style="max-width: 480px; margin: 0 auto;">
+<div align="center">
 
-![Decoder graph showing the mid block, four up blocks, channel counts, and frame dimensions](../media/winovae/decoder_graph.png)
+<img src="../media/winovae/decoder_graph.png" alt="Decoder graph showing the mid block, four up blocks, channel counts, and frame dimensions" width="390">
 
 </div>
 
@@ -96,9 +103,9 @@ Memory traffic also arises between convolutions. Bias addition, residual additio
 
 <a id="figure-3"></a>
 
-<div align="center" style="max-width: 480px; margin: 0 auto;">
+<div align="center">
 
-![Separate kernels write and reread two intermediate tensors; a fused kernel keeps those values on chip](../media/winovae/fusion.png)
+<img src="../media/winovae/fusion.png" alt="Separate kernels write and reread two intermediate tensors; a fused kernel keeps those values on chip" width="340">
 
 </div>
 
@@ -174,9 +181,9 @@ where $\ast$ denotes spatial convolution with summation over input channels. The
 
 <a id="figure-4"></a>
 
-<div align="center" style="max-width: 450px; margin: 0 auto;">
+<div align="center">
 
-![Temporal slices each contribute a spatial convolution. At the first frame, the earlier inputs are zero and only the current frame contributes.](../media/winovae/causal_first_frame.png)
+<img src="../media/winovae/causal_first_frame.png" alt="Temporal slices each contribute a spatial convolution. At the first frame, the earlier inputs are zero and only the current frame contributes." width="390">
 
 </div>
 
@@ -201,9 +208,9 @@ Nearest-neighbor 2× upsampling repeats each source pixel in a 2 × 2 block. A s
 
 <a id="figure-5"></a>
 
-<div align="center" style="max-width: 505px; margin: 0 auto;">
+<div align="center">
 
-![The same low-resolution input follows two paths: upsample then convolve with a 3 by 3 filter, or convolve with a folded 2 by 2 filter. The highlighted window contains four distinct pixel values.](../media/winovae/upsample_fold.png)
+<img src="../media/winovae/upsample_fold.png" alt="The same low-resolution input follows two paths: upsample then convolve with a 3 by 3 filter, or convolve with a folded 2 by 2 filter. The highlighted window contains four distinct pixel values." width="420">
 
 </div>
 
@@ -249,9 +256,9 @@ In $F(m,r)$, $m$ is the number of outputs and $r$ the filter length. The constru
 
 <a id="figure-6"></a>
 
-<div align="center" style="max-width: 425px; margin: 0 auto;">
+<div align="center">
 
-![Winograd input and filter transforms feed products, then an output transform reconstructs the tile](../media/winovae/transform_stages.png)
+<img src="../media/winovae/transform_stages.png" alt="Winograd input and filter transforms feed products, then an output transform reconstructs the tile" width="360">
 
 </div>
 
@@ -276,9 +283,9 @@ The subscript 0 in $V_0$ selects the input combination for $m_0$ in <a href="#eq
 
 <a id="figure-7"></a>
 
-<div align="center" style="max-width: 480px; margin: 0 auto;">
+<div align="center">
 
-![Tile A places weights +1 and −1 at positions 0 and 2. Tile B shifts the same weights to positions 2 and 4. These differences form rows of V₀.](../media/winovae/channel_flow.png)
+<img src="../media/winovae/channel_flow.png" alt="Tile A places weights +1 and −1 at positions 0 and 2. Tile B shifts the same weights to positions 2 and 4. These differences form rows of V₀." width="430">
 
 </div>
 
@@ -288,9 +295,9 @@ The important reuse is across outputs within a tile. Overlapping tiles still rea
 
 <a id="figure-8"></a>
 
-<div align="center" style="max-width: 465px; margin: 0 auto;">
+<div align="center">
 
-![Two-dimensional Winograd notation for the input patch, filter and output tile dimensions](../media/winovae/spatial_tiles.png)
+<img src="../media/winovae/spatial_tiles.png" alt="Two-dimensional Winograd notation for the input patch, filter and output tile dimensions" width="390">
 
 </div>
 
@@ -302,9 +309,9 @@ For a 360 × 640 feature frame with 256 input and output channels, spatial F2 pr
 
 <a id="figure-9"></a>
 
-<div align="center" style="max-width: 820px; margin: 0 auto;">
+<div align="center">
 
-![Input and filter transforms produce 16 pairs of coordinate matrices for GEMMs; the output transform reconstructs tile A from one row of every product](../media/winovae/coordinate_gemm.png)
+<img src="../media/winovae/coordinate_gemm.png" alt="Input and filter transforms produce 16 pairs of coordinate matrices for GEMMs; the output transform reconstructs tile A from one row of every product" width="680">
 
 </div>
 
@@ -350,15 +357,15 @@ Figure 10 compares these costs for 1024 input and output channels. The arithmeti
 
 <a id="figure-10"></a>
 
-<div align="center" style="max-width: 520px; margin: 0 auto;">
+<div align="center">
 
-![GEMM arithmetic falls with tile size while transform work grows](../media/winovae/cost_flops.png)
+<img src="../media/winovae/cost_flops.png" alt="GEMM arithmetic falls with tile size while transform work grows" width="460">
 
 </div>
 
-<div align="center" style="max-width: 520px; margin: 0 auto;">
+<div align="center">
 
-![Extra transformed-input and product workspace per output pixel](../media/winovae/cost_workspace.png)
+<img src="../media/winovae/cost_workspace.png" alt="Extra transformed-input and product workspace per output pixel" width="460">
 
 </div>
 
@@ -378,9 +385,9 @@ cuDNN's Winograd algorithms apply within a convolution. Folding upsampling and w
 
 <a id="figure-11"></a>
 
-<div align="center" style="max-width: 545px; margin: 0 auto;">
+<div align="center">
 
-![Speedup over cuDNN for two-dimensional Winograd and fused width-only Winograd with direct height filtering](../media/winovae/cudnn_sweep.png)
+<img src="../media/winovae/cudnn_sweep.png" alt="Speedup over cuDNN for two-dimensional Winograd and fused width-only Winograd with direct height filtering" width="470">
 
 </div>
 
@@ -409,9 +416,9 @@ On the encoder, the final step fused padding and shortcut averaging alongside bl
 
 <a id="figure-12"></a>
 
-<div align="center" style="max-width: 705px; margin: 0 auto;">
+<div align="center">
 
-![GB200 encode and decode latency across successive optimization stages, with decode falling from 5.96 to 2.36 seconds](../media/winovae/incremental_latency.png)
+<img src="../media/winovae/incremental_latency.png" alt="GB200 encode and decode latency across successive optimization stages, with decode falling from 5.96 to 2.36 seconds" width="610">
 
 </div>
 
@@ -441,9 +448,9 @@ A separate GPU profile of the same workload shows decoder activity falling from 
 
 <a id="figure-13"></a>
 
-<div align="center" style="max-width: 620px; margin: 0 auto;">
+<div align="center">
 
-![Matched BF16 and WinoVAE decoder GPU activity. Total activity falls from 9.63 to 2.41 seconds.](../media/winovae/final_profile.png)
+<img src="../media/winovae/final_profile.png" alt="Matched BF16 and WinoVAE decoder GPU activity. Total activity falls from 9.63 to 2.41 seconds." width="540">
 
 </div>
 
@@ -465,9 +472,9 @@ We tested three public 121-frame excerpts at 1280 × 720 using the released Sim-
 
 <a id="figure-14"></a>
 
-<div align="center" style="max-width: 785px; margin: 0 auto;">
+<div align="center">
 
-![The same Big Buck Bunny frame reconstructed by FP32 Wan VAE, BF16 Wan VAE, and WinoVAE.](../media/winovae/accuracy_comparison.png)
+<img src="../media/winovae/accuracy_comparison.png" alt="The same Big Buck Bunny frame reconstructed by FP32 Wan VAE, BF16 Wan VAE, and WinoVAE." width="690">
 
 </div>
 
