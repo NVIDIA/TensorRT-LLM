@@ -425,6 +425,11 @@ _OVER_LENGTH = context_length_exceeded_message(max_context_length=8, num_prompt_
     [
         (RequestError("request failed"), "engine_error", "RequestError: request failed"),
         (RequestError(_OVER_LENGTH), "context_length_exceeded", _OVER_LENGTH),
+        (
+            RequestError(f"{_OVER_LENGTH} encoded_opaque_state='SECRET'"),
+            "context_length_exceeded",
+            "[REDACTED]",
+        ),
         (EngineDeadError(), "engine_error", "EngineDeadError: Engine has died"),
         (ValueError("at 10.0.0.7:8001"), "internal_error", "ValueError"),
         (ValueError(_OVER_LENGTH), "context_length_exceeded", _OVER_LENGTH),

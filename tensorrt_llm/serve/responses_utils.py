@@ -3659,7 +3659,7 @@ def describe_stream_termination(exc: Exception, cause: str) -> str:
     alone, the text a non-streamed request is rejected with.
     """
     if cause == STREAM_TERMINATION_CONTEXT_LENGTH_EXCEEDED:
-        return str(exc)
+        return sanitize_opaque_state_text(str(exc))
     if cause == STREAM_TERMINATION_ENGINE_ERROR and str(exc):
         return f"{type(exc).__name__}: {sanitize_opaque_state_text(str(exc))}"
     return type(exc).__name__
