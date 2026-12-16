@@ -15,24 +15,10 @@ N = 128. New contiguous output of ``x``'s shape and dtype.
 from __future__ import annotations
 
 import torch
-import triton
-import triton.language as tl
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
-
-@triton.jit
-def _kernel(X, Z, W, Y, stride_x, stride_z_tok, stride_y, HV, eps, N: tl.constexpr):
-    row = tl.program_id(0)
-    tok = row // HV
-    head = row % HV
-    cols = tl.arange(0, N)
-    x = tl.load(X + row * stride_x + cols).to(tl.float32)
-    z = tl.load(Z + tok * stride_z_tok + head * N + cols).to(tl.float32)
-    w = tl.load(W + cols).to(tl.float32)
-    rstd = 1.0 / tl.sqrt(tl.sum(x * x, axis=0) / N + eps)
-    y = x * rstd * w * (z * tl.sigmoid(z))
-    tl.store(Y + row * stride_y + cols, y.to(Y.dtype.element_ty))
+from ...kernels.rms_norm_gated import rms_norm_gated_kernel
 
 
 class RmsNormGated(OpWrapper):
@@ -59,7 +45,7 @@ class RmsNormGated(OpWrapper):
     ) -> torch.Tensor:
         M, N = x.shape
         out = torch.empty(M, N, dtype=x.dtype, device=x.device)
-        _kernel[(M,)](
+        rms_norm_gated_kernel[(M,)](
             x,
             z,
             weight,

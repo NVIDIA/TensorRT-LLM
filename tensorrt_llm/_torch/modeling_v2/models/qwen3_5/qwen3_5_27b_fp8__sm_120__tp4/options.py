@@ -66,6 +66,12 @@ class Sm120Tp4Options:
     def any_enabled(self) -> bool:
         return self != Sm120Tp4Options()
 
+    @property
+    def fuse_projections(self) -> bool:
+        """The default path fuses the Gated-DeltaNet in-projections into one GEMM. The fused weight has no
+        separate b/a or FP8 q/k/v/z tensor, which `ba_kernel` and `keep_fp8_qkvz` need."""
+        return not (self.keep_fp8_qkvz or self.ba_kernel)
+
 
 def parse_options(raw: Any) -> Sm120Tp4Options:
     """Validate the `sm120_tp4_options` mapping. Raises `ValueError` on anything unexpected."""

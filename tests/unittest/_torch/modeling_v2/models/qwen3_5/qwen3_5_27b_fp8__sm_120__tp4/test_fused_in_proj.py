@@ -18,14 +18,19 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a G
 CONV, VALUE, HEADS, HIDDEN = 640, 256, 12, 128
 
 
+def _generator() -> torch.Generator:
+    """A local generator: the tests never touch (or depend on) the default CUDA random stream."""
+    return torch.Generator(device="cuda").manual_seed(0)
+
+
 def _fuse():
-    torch.manual_seed(0)
+    g = _generator()
     w = {
         "layers.0.linear_attn.in_proj_qkvz.weight": torch.randn(
-            CONV + VALUE, HIDDEN, dtype=torch.bfloat16, device="cuda"
+            CONV + VALUE, HIDDEN, dtype=torch.bfloat16, device="cuda", generator=g
         ),
         "layers.0.linear_attn.in_proj_ba.weight": torch.randn(
-            2 * HEADS, HIDDEN, dtype=torch.bfloat16, device="cuda"
+            2 * HEADS, HIDDEN, dtype=torch.bfloat16, device="cuda", generator=g
         ),
     }
     ref = {k: v.clone() for k, v in w.items()}
@@ -45,7 +50,7 @@ def test_gate_columns_are_32_byte_aligned_and_match_the_separate_projections():
     assert qkvz_cols == CONV + VALUE
     # 16 bf16 columns per 32 bytes: the b and a slabs start on those boundaries.
     assert b_col % 16 == 0 and a_col % 16 == 0 and a_col >= b_col + HEADS
-    x = torch.randn(8, HIDDEN, dtype=torch.bfloat16, device="cuda")
+    x = torch.randn(8, HIDDEN, dtype=torch.bfloat16, device="cuda", generator=_generator())
     proj = F.linear(x, core.w["layers.0.linear_attn.in_proj.weight"])
     want_qkvz = F.linear(x, ref["layers.0.linear_attn.in_proj_qkvz.weight"])
     want_ba = F.linear(x, ref["layers.0.linear_attn.in_proj_ba.weight"])
@@ -58,3 +63,5 @@ def test_gate_columns_are_32_byte_aligned_and_match_the_separate_projections():
     )
     for view in (proj[:, b_col : b_col + HEADS], proj[:, a_col : a_col + HEADS]):
         assert view.data_ptr() % 32 == 0
+        # The second row starts on a 32-byte boundary too: the row stride is padded to a multiple of 32 bytes.
+        assert (view.stride(0) * view.element_size()) % 32 == 0

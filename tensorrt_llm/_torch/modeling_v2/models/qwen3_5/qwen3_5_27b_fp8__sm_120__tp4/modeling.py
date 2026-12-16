@@ -78,8 +78,6 @@ _RUNTIME_HOOKS = RuntimeHooks(kv_cache_manager_cls=Qwen3527BSm120Tp4CacheManager
 
 #: Recurrent-state slot id the conv kernels skip.
 _PAD_SLOT_ID = -1
-#: in_proj_ba runs the split-K kernel up to this many rows (when the option is on).
-_BA_MAX_ROWS = 64
 
 
 def _carries_media(data) -> bool:
@@ -181,7 +179,7 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         self.eps = cfg.rms_norm_eps
         self.options: Sm120Tp4Options = options_of(cfg) or Sm120Tp4Options()
         # The fused projection has no separate b/a or FP8 q/k/v/z weight, which these two options need.
-        self._fuse_projections = not (self.options.keep_fp8_qkvz or self.options.ba_kernel)
+        self._fuse_projections = self.options.fuse_projections
         self.spec_config = getattr(model_config, "spec_config", None)
         self.dims = _weights.Qwen35Dims.from_config(cfg, mapping.tp_size)
         d = self.dims
@@ -507,8 +505,8 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         """The Gated-DeltaNet input projections of layer ``i``: ``(mixed, z, b, a)`` of ``x``.
 
         Fused (the default): one GEMM, with ``b`` and ``a`` read in place. Unfused (``keep_fp8_qkvz`` or
-        ``ba_kernel``): the q/k/v/z projection (FP8 or bf16) and the b/a projection (split-K kernel for up to
-        ``_BA_MAX_ROWS`` rows with ``ba_kernel``, otherwise a bf16 GEMM).
+        ``ba_kernel``): the q/k/v/z projection (FP8 or bf16) and the b/a projection (with ``ba_kernel`` the op runs its
+        split-K kernel up to its row cutoff and a bf16 GEMM above it, otherwise a bf16 GEMM).
         """
         p = f"layers.{i}.linear_attn"
         rows = x.shape[0]
@@ -526,7 +524,7 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
                 proj = F.linear(x, self.w[f"{name}.weight"])
             w_ba = self.w[f"{p}.in_proj_ba.weight"]
             rt = self.runtime
-            if rt.ba_workspace is not None and rows <= _BA_MAX_ROWS:
+            if rt.ba_workspace is not None:  # the op runs its kernel up to its row cutoff, a GEMM above it
                 ba = sm120_inproj_ba(x, w_ba, rt.ba_workspace)
             else:
                 ba = F.linear(x, w_ba)

@@ -16,23 +16,10 @@ from __future__ import annotations
 
 import torch
 import triton
-import triton.language as tl
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
-
-@triton.jit
-def _kernel(X, R, W, Y, RO, N, eps, BLOCK: tl.constexpr):
-    row = tl.program_id(0)
-    cols = tl.arange(0, BLOCK)
-    mask = cols < N
-    h = tl.load(X + row * N + cols, mask=mask, other=0.0).to(tl.float32) + tl.load(
-        R + row * N + cols, mask=mask, other=0.0
-    ).to(tl.float32)
-    rstd = tl.rsqrt(tl.sum(h * h, axis=0) / N + eps)
-    w = tl.load(W + cols, mask=mask, other=0.0).to(tl.float32)
-    tl.store(Y + row * N + cols, (h * rstd * w).to(Y.dtype.element_ty), mask=mask)
-    tl.store(RO + row * N + cols, h.to(RO.dtype.element_ty), mask=mask)
+from ...kernels.add_rmsnorm import add_rmsnorm_kernel
 
 
 class AddRmsnorm(OpWrapper):
@@ -56,7 +43,7 @@ class AddRmsnorm(OpWrapper):
         rows, n = x.shape
         normed = torch.empty_like(x)
         new_residual = torch.empty_like(x)
-        _kernel[(rows,)](
+        add_rmsnorm_kernel[(rows,)](
             x,
             residual,
             weight,

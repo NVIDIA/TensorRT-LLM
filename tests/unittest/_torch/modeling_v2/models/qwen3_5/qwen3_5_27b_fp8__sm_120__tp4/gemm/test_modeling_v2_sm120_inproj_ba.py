@@ -65,13 +65,27 @@ def test_repeatable_and_counters_reset() -> None:
     assert all(int(c.sum()) == 0 for _, c in ws._buckets.values())
 
 
+def test_workspace_reuse_with_other_inputs() -> None:
+    """One workspace across calls with different operands: no partial sum of an earlier call survives."""
+    x, w = _build(4, 24, 5120, seed=3)
+    ws = BaWorkspace(24, DEV)
+    first = op(x, w, ws)
+    flipped = op(-x, w, ws)
+    assert_within_ulp(flipped, op.reference(-x, w, ws), element_ulp=4.0, rms_ulp=2.0)
+    assert torch.equal(flipped, -first)  # the split order is fixed, so negating the input negates the sum
+    x2, w2 = _build(17, 24, 5120, seed=11)
+    assert_within_ulp(op(x2, w2, ws), op.reference(x2, w2, ws), element_ulp=4.0, rms_ulp=2.0)
+    assert torch.equal(op(x, w, ws), first)
+
+
 def test_guard_refuses_a_workspace_for_another_n() -> None:
     x, w = _build(4, 24, 5120, seed=2)
     with validating(op), pytest.raises(AssertionError, match="another N"):
         op(x, w, BaWorkspace(128, DEV))
 
 
-def test_guard_refuses_more_than_64_rows() -> None:
+def test_more_than_64_rows_run_the_bf16_gemm() -> None:
     x, w = _build(65, 24, 5120, seed=2)
-    with validating(op), pytest.raises(AssertionError, match="M <= 64"):
-        op(x, w, BaWorkspace(24, DEV))
+    with validating(op):
+        out = op(x, w, BaWorkspace(24, DEV))
+    assert torch.equal(out, torch.nn.functional.linear(x, w))
