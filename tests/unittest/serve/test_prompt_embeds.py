@@ -3,6 +3,7 @@
 """``prompt_embeds`` on /v1/completions and as a chat content part (CPU, fake generator)."""
 
 import base64
+import dataclasses
 import gc
 import io
 import json
@@ -64,9 +65,13 @@ def serve_env(tmp_path: Path) -> Iterator[ServeTestEnv]:
         yield env
 
 
-def _client(env: ServeTestEnv, enabled: bool = True) -> tuple[OpenAIServer, TestClient]:
+def _client(
+    env: ServeTestEnv, enabled: bool = True, *, env_vars: tuple = ()
+) -> tuple[OpenAIServer, TestClient]:
     """Return (server, client) for a fake LLM server."""
-    server = env.build_openai_server(AggConfig(enable_prompt_embeds=enabled, hidden_size=HIDDEN))
+    server = env.build_openai_server(
+        AggConfig(enable_prompt_embeds=enabled, hidden_size=HIDDEN, env=env_vars)
+    )
     return server, env.client(server.app, lifespan=False)
 
 
@@ -222,15 +227,15 @@ def test_completion_byte_limit_counts_whole_archive(
         assert len(_generator(server).generate_calls) == (2 if status == 200 else 0)
 
 
-@pytest.mark.parametrize("env", [PROMPT_EMBEDS_MAX_BYTES_ENV, MM_EMBEDS_MAX_BYTES_ENV])
-@pytest.mark.parametrize("value", ["256MiB", "", "0", "-1", str(2**64)])
-def test_bad_byte_limit_fails_startup(
-    serve_env: ServeTestEnv, monkeypatch: pytest.MonkeyPatch, env: str, value: str
-) -> None:
+@pytest.mark.parametrize(
+    ("env", "value"),
+    [(PROMPT_EMBEDS_MAX_BYTES_ENV, v) for v in ("256MiB", "", "0", "-1", str(2**64))]
+    + [(MM_EMBEDS_MAX_BYTES_ENV, "256MiB")],
+)
+def test_bad_byte_limit_fails_startup(serve_env: ServeTestEnv, env: str, value: str) -> None:
     """A bad embeddings byte limit stops the server at startup."""
-    monkeypatch.setenv(env, value)
     with pytest.raises(ValueError, match=env):
-        _client(serve_env)
+        _client(serve_env, env_vars=((env, value),))
     if env == PROMPT_EMBEDS_MAX_BYTES_ENV:
         # The variable is not read when prompt_embeds are disabled.
         _client(serve_env, enabled=False)
@@ -239,26 +244,32 @@ def test_bad_byte_limit_fails_startup(
             _client(serve_env, enabled=False)
 
 
-def test_mm_byte_limit_is_read_at_startup(
-    serve_env: ServeTestEnv, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A valid multimodal embeddings limit set at startup holds for the server's life."""
-    shared = MultimodalServerConfig()
+@pytest.mark.parametrize("source", ["env", "config"])
+def test_mm_byte_limit_is_read_at_startup(serve_env: ServeTestEnv, source: str) -> None:
+    """The multimodal embeddings limit set at startup holds for the server's life."""
+    with pytest.raises(ValueError, match="embeds_max_bytes"):
+        MultimodalServerConfig(embeds_max_bytes=0)
+    # The environment variable, when set, wins over the configured limit.
+    configured = 8 << 20 if source == "env" else 100000
+    shared = MultimodalServerConfig(embeds_max_bytes=configured)
     config = AggConfig(hidden_size=HIDDEN, governor_queue=True, multimodal_server_config=shared)
-    monkeypatch.setenv(MM_EMBEDS_MAX_BYTES_ENV, "100000")
+    if source == "env":
+        config = dataclasses.replace(config, env=((MM_EMBEDS_MAX_BYTES_ENV, "100000"),))
     server = serve_env.build_openai_server(config)
     client = serve_env.client(server.app, lifespan=False)
     assert server.resource_governor.multimodal_server_config is server.multimodal_server_config
     # Neither a later environment nor another server built from the same
     # config changes this server's limit.
-    monkeypatch.setenv(MM_EMBEDS_MAX_BYTES_ENV, str(2**30))
-    serve_env.build_openai_server(config)
+    serve_env.build_openai_server(
+        dataclasses.replace(config, env=((MM_EMBEDS_MAX_BYTES_ENV, str(2**30)),))
+    )
     part = {"type": "image_embeds", "image_embeds": {"data": _b64(torch.zeros(512, HIDDEN))}}
     with client:
         response = _chat(client, [{"role": "user", "content": [part]}])
     assert response.status_code == 400
-    assert f"100000-byte limit set by {MM_EMBEDS_MAX_BYTES_ENV}" in response.text
+    assert "100000-byte limit" in response.text
     assert not _generator(server).generate_calls
+    assert shared.embeds_max_bytes == configured
 
 
 @pytest.mark.parametrize("prompt", ["", None])

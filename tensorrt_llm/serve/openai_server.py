@@ -932,7 +932,10 @@ class OpenAIServer(_VideoRoutesMixin):
         self.metadata_server = (create_metadata_server(metadata_server_cfg)
                                 if self._registers_server else None)
         self.disagg_cluster_config = disagg_cluster_config
-        self.multimodal_server_config = multimodal_server_config
+        # A copy, so neither the media-IO defaults nor the embeddings limit
+        # below reach another server built from the same config.
+        self.multimodal_server_config = copy.copy(multimodal_server_config
+                                                  or MultimodalServerConfig())
         # Seed media-IO decode defaults from the model's input processor, then
         # let the server's --media_io_kwargs win (per-request kwargs still
         # override at request time).
@@ -941,26 +944,22 @@ class OpenAIServer(_VideoRoutesMixin):
             model_pref = ip.get_preferred_media_io_kwargs() or {}
             _validate_media_io_kwargs(model_pref)
             if model_pref:
-                cfg = self.multimodal_server_config or MultimodalServerConfig()
+                cfg = self.multimodal_server_config
                 merged = {m: dict(kw) for m, kw in model_pref.items()}
                 for modality, kw in (cfg.media_io_kwargs or {}).items():
                     merged.setdefault(modality, {}).update(kw)
                 cfg.media_io_kwargs = merged
-                self.multimodal_server_config = cfg
         if self._is_visual_gen:
             check_path_response_policy()
 
         self.allow_request_chat_template = allow_request_chat_template
         # Clients may send tensor payloads (prompt_embeds) only when enabled.
         self.enable_prompt_embeds = enable_prompt_embeds
-        # Read at startup so a bad TRTLLM_PROMPT_EMBEDS_MAX_BYTES or
-        # TRTLLM_MM_EMBEDS_MAX_BYTES fails here.
+        # Read at startup so a bad TRTLLM_PROMPT_EMBEDS_MAX_BYTES fails here.
         self._prompt_embeds_max_bytes = (prompt_embeds_max_bytes()
                                          if enable_prompt_embeds else None)
-        # A copy, so the limit stays this server's when another one is built
-        # from the same config.
-        self.multimodal_server_config = copy.copy(self.multimodal_server_config
-                                                  or MultimodalServerConfig())
+        # TRTLLM_MM_EMBEDS_MAX_BYTES, if set, replaces the configured limit;
+        # every server reads it at startup, so a bad value fails here.
         self.multimodal_server_config.embeds_max_bytes = byte_limit_from_env(
             envs.TRTLLM_MM_EMBEDS_MAX_BYTES, MM_EMBEDS_MAX_BYTES_ENV,
             self.multimodal_server_config.embeds_max_bytes)

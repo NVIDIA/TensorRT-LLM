@@ -15,11 +15,7 @@ from tensorrt_llm.inputs import MultimodalDataTracker, media_io
 from tensorrt_llm.inputs.media_io import AudioMediaIO, VideoMediaIO
 from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY
-from tensorrt_llm.inputs.utils import (
-    base64_char_limit,
-    load_base64_tensor_sized,
-    retrieve_multimodal_placeholder,
-)
+from tensorrt_llm.inputs.utils import load_base64_tensor_sized, retrieve_multimodal_placeholder
 from tensorrt_llm.serve import chat_utils as _chat_utils
 from tensorrt_llm.serve.chat_utils import (
     _make_media_io,
@@ -1257,6 +1253,14 @@ def _b64_tensor(tensor: torch.Tensor) -> str:
     return base64.b64encode(buffer.getvalue()).decode()
 
 
+def _limited_tracker(embeds_max_bytes: int) -> MultimodalDataTracker:
+    """Return a tracker whose server limits embeddings to ``embeds_max_bytes``."""
+    return MultimodalDataTracker(
+        model_type="dummy",
+        multimodal_server_config=MultimodalServerConfig(embeds_max_bytes=embeds_max_bytes),
+    )
+
+
 class TestEmbedsParts:
     """image_embeds / video_embeds parts: metadata, validation and byte limits."""
 
@@ -1383,12 +1387,12 @@ class TestEmbedsParts:
         with pytest.raises(ValueError, match="unsupported pickle opcode"):
             await result["data"]
 
-    def test_request_byte_limit_spans_parts(self, mm_tracker):
+    def test_request_byte_limit_spans_parts(self):
         import torch
 
         data = _b64_tensor(torch.zeros(16, 16))
         min_part = _chat_utils._MM_EMBEDS_MIN_PART_BYTES
-        mm_tracker._multimodal_server_config.embeds_max_bytes = min_part * 3 // 2
+        mm_tracker = _limited_tracker(min_part * 3 // 2)
         part = {"type": "image_embeds", "image_embeds": {"data": data}}
         first = parse_chat_message_content_part(part, mm_tracker)
         first["data"].close()
@@ -1397,11 +1401,11 @@ class TestEmbedsParts:
         ):
             parse_chat_message_content_part(part, mm_tracker)
 
-    def test_each_part_is_charged_at_least_the_minimum(self, mm_tracker):
+    def test_each_part_is_charged_at_least_the_minimum(self):
         import torch
 
         min_part = _chat_utils._MM_EMBEDS_MIN_PART_BYTES
-        mm_tracker._multimodal_server_config.embeds_max_bytes = 100 * min_part
+        mm_tracker = _limited_tracker(100 * min_part)
         # Parts just under the minimum, whose line-break allowance must not
         # bring their charge below it.
         data = _b64_tensor(torch.zeros(16, 980))
@@ -1412,11 +1416,11 @@ class TestEmbedsParts:
         with pytest.raises(ValueError, match=f"exceed the .*at least {min_part} bytes"):
             parse_chat_message_content_part(part, mm_tracker)
 
-    def test_part_above_the_minimum_is_charged_its_length(self, mm_tracker):
+    def test_part_above_the_minimum_is_charged_its_length(self):
         import torch
 
         min_part = _chat_utils._MM_EMBEDS_MIN_PART_BYTES
-        mm_tracker._multimodal_server_config.embeds_max_bytes = 3 * min_part
+        mm_tracker = _limited_tracker(3 * min_part)
         data = _b64_tensor(torch.zeros(128, 256))
         assert len(data) > 2 * min_part * 4 // 3
         part = {"type": "image_embeds", "image_embeds": {"data": data}}
@@ -1425,21 +1429,21 @@ class TestEmbedsParts:
             parse_chat_message_content_part(part, mm_tracker)
 
     @pytest.mark.asyncio
-    async def test_line_breaks_are_not_charged(self, mm_tracker):
+    async def test_line_breaks_are_not_charged(self) -> None:
         import torch
 
         embedding = torch.zeros(128, 256)
         raw = base64.b64decode(_b64_tensor(embedding))
         wrapped = base64.encodebytes(raw).decode("ascii").replace("\n", "\r\n")
         assert len(wrapped) > 4 * ((len(raw) + 2) // 3)
-        mm_tracker._multimodal_server_config.embeds_max_bytes = len(raw)
+        mm_tracker = _limited_tracker(len(raw))
         part = {"type": "image_embeds", "image_embeds": {"data": wrapped}}
         loaded = await parse_chat_message_content_part(part, mm_tracker)["data"]
         assert torch.equal(loaded, embedding)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("small", [False, True], ids=["archives", "minimum"])
-    async def test_decoded_bytes_are_charged(self, mm_tracker, small):
+    async def test_decoded_bytes_are_charged(self, small: bool) -> None:
         import torch
 
         data = _b64_tensor(torch.zeros(1, 1) if small else torch.zeros(128, 256))
@@ -1450,8 +1454,7 @@ class TestEmbedsParts:
         # pass the base64 check's rounded minimum, but each decoded one
         # counts as the whole minimum.
         limit = 2 * (_chat_utils._MM_EMBEDS_MIN_PART_BYTES if small else archive) - 1
-        assert 2 * len(data) <= base64_char_limit(limit, 2 * len(data), 2)
-        mm_tracker._multimodal_server_config.embeds_max_bytes = limit
+        mm_tracker = _limited_tracker(limit)
         part = {"type": "image_embeds", "image_embeds": {"data": data}}
         loads = [parse_chat_message_content_part(part, mm_tracker)["data"] for _ in range(2)]
         with pytest.raises(ValueError, match="exceed the"):

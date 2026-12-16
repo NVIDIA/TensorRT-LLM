@@ -767,7 +767,9 @@ class TestServingChatTemplateGather:
             # (mm_data, mm_embeddings).
             return ({"image": ["data"]}, None)
 
-        def fake_parse(messages, model_config, multimodal_server_config):
+        def fake_parse(
+            messages: list, model_config: object, multimodal_server_config: object
+        ) -> tuple:
             parsed_with.append(multimodal_server_config)
             return [], fake_mm_coroutine(), [{}], None
 

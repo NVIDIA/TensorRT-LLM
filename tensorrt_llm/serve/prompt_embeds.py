@@ -57,20 +57,18 @@ def byte_limit_from_env(value: Optional[str], env: str, default: int) -> int:
     Servers call this at startup, so a bad value fails the launch.
 
     Raises:
-        ValueError: The limit is not a positive integer of at most
+        ValueError: ``value`` is set but is not a positive integer of at most
             ``sys.maxsize``.
     """
-    limit = default
-    if value is not None:
-        try:
-            limit = int(value)
-        except ValueError:
-            limit = 0
-    if type(limit) is not int or not 0 < limit <= sys.maxsize:
-        source = env if value is not None else f"The default for {env}"
+    if value is None:
+        return default
+    try:
+        limit = int(value)
+    except ValueError:
+        limit = 0
+    if not 0 < limit <= sys.maxsize:
         raise ValueError(
-            f"{source} must be a positive integer byte count of at most {sys.maxsize}, "
-            f"got {value if value is not None else limit!r}."
+            f"{env} must be a positive integer byte count of at most {sys.maxsize}, got {value!r}."
         )
     return limit
 
@@ -117,7 +115,7 @@ def decode_prompt_embeds(
         The tensors, in payload order.
     """
     num_chars = sum(len(p) for p in payloads)
-    if num_chars > base64_char_limit(max_bytes, num_chars, len(payloads)):
+    if num_chars > base64_char_limit(max_bytes, len(payloads)):
         raise ValueError(
             f"prompt_embeds payloads exceed the {max_bytes}-byte request limit "
             f"({PROMPT_EMBEDS_MAX_BYTES_ENV})."

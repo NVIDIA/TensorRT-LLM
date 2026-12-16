@@ -159,7 +159,7 @@ def _parse_embeds_part(
     Every embeddings part in the request is charged against the server's
     `embeds_max_bytes`, at least 64 KiB a part. Its base64 length, less line
     breaks, is an estimate checked before decoding. Its decoded archive is
-    then charged exactly. Decoding runs off the event loop, at most 8 parts
+    then charged. Decoding runs off the event loop, at most 8 parts
     of a request at once. A part with metadata
     yields the `{"mm_embeddings": tensor, **metadata}` item the LLM API takes
     in `multi_modal_embeddings`; a part without metadata yields the tensor.
@@ -181,7 +181,7 @@ def _parse_embeds_part(
         key: value
         for key, value in content.items() if key != "data" and value is not None
     }
-    max_bytes = mm_data_tracker._multimodal_server_config.embeds_max_bytes
+    max_bytes = mm_data_tracker.multimodal_server_config.embeds_max_bytes
     mm_data_tracker.charge_embedding_payload(
         len(data),
         max_bytes,
@@ -194,11 +194,12 @@ def _parse_embeds_part(
             tensor, archive_bytes = await async_load_base64_tensor_sized(
                 data, max_bytes=max_bytes, max_abs=_MM_EMBEDS_MAX_ABS)
         # The whole decoded archive, which holds the whole storage even under
-        # a smaller view of it, and at least the per-part minimum.
+        # a smaller view of it.
         mm_data_tracker.charge_decoded_embedding(
-            max(archive_bytes, _MM_EMBEDS_MIN_PART_BYTES),
+            archive_bytes,
             max_bytes,
-            setting=MM_EMBEDS_MAX_BYTES_ENV)
+            setting=MM_EMBEDS_MAX_BYTES_ENV,
+            min_part_bytes=_MM_EMBEDS_MIN_PART_BYTES)
         if not metadata:
             return tensor
         return {"mm_embeddings": tensor, **metadata}
@@ -631,8 +632,9 @@ def parse_chat_messages_coroutines(
         messages: Chat messages with text or multimodal parts.
         model_config: HF `AutoConfig`; selects the model's placeholder
             strategy via `MULTIMODAL_PLACEHOLDER_REGISTRY`.
-        multimodal_server_config: Server-level multimodal config
-            (e.g. `--media_io_kwargs`); defaults to empty.
+        multimodal_server_config: Server-level multimodal config: the
+            `--media_io_kwargs` decode options and the embeddings byte limit.
+            None means no decode options and the default 256 MiB limit.
         request_media_io_kwargs: Per-request override merged per
             modality with the server default via `BaseMediaIO.create`.
         model_type_override: The model type to parse for, for a caller that
