@@ -230,12 +230,12 @@ and `TRTLLM_TEST_KV_SCALES_RELATIVE_PATH`. Relative paths are resolved below the
 When selected on four GB300s, the test uses the staged paths by default and fails if required
 inputs are missing. Set `TRTLLM_RUN_NVFP4_SERVING_GSM8K100=0` to skip it explicitly.
 
-The test renders the recipe and runs the same evaluator with 100 questions and the recipe's `max_batch_size`
-as concurrency. The 45-minute timeout includes a cleanup reserve. Its criterion is at least
-95 correct answers, defined in `test_nvfp4_serving_gsm8k.py`
-and bound to the protocol manifest. On the same server load, the optimized QA case also
-checks DFlash acceptance against its entry in `tests/integration/defs/accuracy/references/acceptance_length.yaml`.
-It reads the speculative counters from each of the 100 scored replies and computes
+The test uses the recipe's `max_batch_size` as the concurrency for 100 questions.
+The 45-minute timeout includes a cleanup reserve. The test checks the protocol manifest
+and requires at least 95 correct answers, as specified in `test_nvfp4_serving_gsm8k.py`.
+The minimum mean DFlash acceptance length is 4.75 tokens per verification step.
+See `tests/integration/defs/accuracy/references/acceptance_length.yaml` for this threshold.
+The test reads the speculative counters from each of the 100 scored replies and computes
 `1 + sum(accepted draft tokens) / sum(verification steps)`. Warmup and retried failures
 are excluded. A scored reply without valid counters fails the acceptance check. Results go to
 `<--output-dir>/nvfp4_serving_gsm8k_first100`.
