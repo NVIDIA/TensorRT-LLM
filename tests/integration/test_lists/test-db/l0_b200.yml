@@ -419,6 +419,7 @@ l0_b200:
   - unittest/_torch/visual_gen/test_attention_cudnn.py
   - unittest/_torch/visual_gen/test_wan_fp8.py
   - unittest/_torch/visual_gen/test_block_causal_attention.py
+  - unittest/_torch/visual_gen/test_paged_rollout_kv_cache.py
   - unittest/_torch/visual_gen/test_session_result.py
   - unittest/_torch/visual_gen/test_attention_integration.py
   - unittest/_torch/visual_gen/test_wino_vae.py
@@ -723,12 +724,8 @@ l0_b200:
   - unittest/_torch/flashinfer/test_trtllm_flashinfer_symbol_collision.py
   - unittest/kv_cache_manager_v2_tests -k "not RemoteInPlaceOfDisk"
   - unittest/_torch/compilation
-  - unittest/_torch/kernels/parallel_hw_agnostic/test_block_causal_layout.py
-  - unittest/_torch/kernels/parallel_hw_agnostic/test_copy_kv_slots.py
   - unittest/_torch/kernels/parallel_hw_agnostic/test_minimax_m3_fp8_horizontal_producer.py
   - unittest/_torch/kernels/parallel_hw_agnostic/test_minimax_m3_fp8_indexer.py
   - unittest/_torch/kernels/parallel_hw_agnostic/test_minimax_m3_fp8_main_kv_insert.py
-  - unittest/_torch/kernels/parallel_hw_agnostic/test_rotate_rows.py
-  - unittest/_torch/kernels/parallel_hw_agnostic/test_scatter_kv_slots.py
   - kv_cache/test_prefix_aware_scheduling.py::TestServePrefixAwareScheduling::test_multi_round_qa_shared_prefix_smoke
   - disaggregated/test_workers.py::test_workers_kv_cache_aware_router_eviction
