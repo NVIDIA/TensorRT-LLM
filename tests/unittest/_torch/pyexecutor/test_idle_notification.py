@@ -1991,120 +1991,18 @@ def _fake_zmq_queue(monkeypatch, fake) -> None:
     monkeypatch.setattr(ipc, "ZeroMqQueue", fake)
 
 
-@pytest.mark.parametrize("phase", ["hello", "notice", "silent", "flood"])
-def test_a_follower_drops_frames_that_fail_its_queue_hmac_check(monkeypatch, phase) -> None:
-    """A frame that fails the follower's ZeroMqQueue HMAC check, at setup or in a parked
-    follower's wait, is dropped and logged at the first drop and each power of two, and the wait
-    goes on to the leader's frame; a setup that never gets the hello names the drops. A peer that
-    keeps such a frame ready does not hold the setup past the hello's bound ("flood"). The drop
-    goes by FrameAuthError, the check's error: any other error, a plain RuntimeError with the
-    same message among them, still ends the wait. Every phase runs on a fake clock that only the
-    flood's reads move, so no pause of the test's process can end a wait early. Fail-before:
-    the check's error kept every rank on the existing wait at setup and ended a parked follower's
-    loop; with a forged frame always ready, the wait read again with no time left, which takes a
-    ready frame, so it outlived its bound; and a wait that matched the error's message dropped the
-    plain RuntimeError too."""
-    from queue import Empty
-
-    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
-    from tensorrt_llm.executor.zmq_wire.transport import FrameAuthError
-    from tensorrt_llm.logger import logger
-
-    forged = FrameAuthError("HMAC verification failed")
-    clock = [100.0]
-    frames = {
-        "hello": [forged] * 3 + [runtime._ZMQ_HELLO, (0, True, 2)],
-        "notice": [runtime._ZMQ_HELLO] + [forged] * 4 + [(0, True, 2)],
-        "silent": [forged] * 2,
-        "flood": [],
-    }[phase] + [RuntimeError("HMAC verification failed")]
-
-    class Queue:
-        def __init__(self, **kwargs):
-            _check_queue_limits(kwargs["socket_options"])
-            self.address = ("tcp://192.0.2.1:1234", b"test-only-authentication")
-            self.socket = Mock()
-
-        def get(self, timeout=None):
-            if phase == "flood":
-                # Each read takes a forged frame that arrives as its time runs out; a read with no
-                # time left would take one too.
-                if timeout is None or timeout <= 0:
-                    raise AssertionError("read past the hello deadline")
-                clock[0] += timeout + 0.001
-                raise forged
-            frame = frames.pop(0)
-            if phase == "silent" and frame is not forged:
-                raise Empty  # past the forged frames, the hello never comes
-            if isinstance(frame, Exception):
-                raise frame
-            return frame
-
-        def close(self) -> None:
-            pass
-
-    _fake_zmq_queue(monkeypatch, Queue)
-    monkeypatch.setattr(runtime, "_REMOTE_HELLO_S", 0.2)
-    monkeypatch.setattr(
-        runtime, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=time.sleep)
-    )
-    warning, info = Mock(), Mock()
-    monkeypatch.setattr(logger, "warning", warning)
-    monkeypatch.setattr(logger, "info", info)
-    comm = SimpleNamespace(
-        allgather=Mock(side_effect=lambda failure: [None, failure]),
-        gather=Mock(return_value=None),
-        Free=Mock(),
-        Ibarrier=Mock(return_value=SimpleNamespace(Test=Mock(return_value=True))),
-    )
-    executor = SimpleNamespace(
-        dist=SimpleNamespace(rank=1),
-        request_broadcaster=SimpleNamespace(idle_notification=None),
-        _event_loop_completed=True,
-    )
-    with IdleNotificationRuntime(comm, "192.0.2.1").worker(executor):
-        notification = executor.request_broadcaster.idle_notification
-        if phase in ("silent", "flood"):
-            assert notification is None
-        else:
-            assert notification.count(1, [], Mock(return_value=-1), None) == ([], 2)
-            with pytest.raises(RuntimeError, match="^HMAC verification failed$") as ended:
-                notification.count(1, [], Mock(return_value=-1), None)
-            assert type(ended.value) is RuntimeError
-
-    drops = {"hello": 3, "notice": 4, "silent": 2, "flood": 1}[phase]
-    assert [call.args[0] for call in warning.call_args_list] == [
-        f"MPI idle notification: remote follower 1 dropped {count} frame(s) that failed its "
-        "ZeroMqQueue's HMAC check"
-        for count in (1, 2, 4)
-        if count <= drops
-    ]
-    hello_outcome = comm.allgather.call_args.args[0]
-    if phase in ("silent", "flood"):
-        assert hello_outcome == (
-            f"remote follower 1 got no ZeroMqQueue hello within 0.2 s; it dropped {drops} "
-            "frame(s) that failed the HMAC check"
-        )
-        assert [call.args[0] for call in info.call_args_list] == [
-            f"MPI idle notification inactive (auto): {hello_outcome}; keeping existing wait"
-        ]
-    else:
-        assert hello_outcome is None
-
-
-def test_a_follower_drops_a_frame_that_fails_a_real_queues_hmac_check(monkeypatch) -> None:
+def test_a_frame_that_fails_the_hmac_check_does_not_end_a_followers_wait(monkeypatch) -> None:
     """Over real ZeroMqQueues, a frame whose HMAC does not match, ahead of the leader's hello,
-    is dropped where the follower waits for the hello, and the follower then takes the hello and
-    a notice. The other drop tests raise FrameAuthError themselves; this one gets the error from
-    ZeroMqQueue, so a queue that raised another error for such a frame fails here. The runtime
-    waits for a notice without a bound; here each wait has one, so a notice that never arrives
-    fails the test with queue.Empty instead of holding it. Every send is bounded too: a client
-    that never connects to its peer fails its send instead of holding the test."""
+    does not end the follower's wait: its bound queue drops the frame, and the follower then
+    takes the hello and a notice. Fail-before: with a queue that raised for such a frame, the
+    hello wait ended with that error. The runtime waits for a notice without a bound; here each
+    wait has one, so a notice that never arrives fails the test with queue.Empty instead of
+    holding it. Every send is bounded too: a client that never connects to its peer fails its
+    send instead of holding the test."""
     import zmq
 
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
     from tensorrt_llm.executor import ipc
-    from tensorrt_llm.logger import logger
 
     get = ipc.ZeroMqQueue.get
 
@@ -2132,8 +2030,6 @@ def test_a_follower_drops_a_frame_that_fails_a_real_queues_hmac_check(monkeypatc
             leader.put((0, True, 2))
         return None
 
-    warning = Mock()
-    monkeypatch.setattr(logger, "warning", warning)
     comm = SimpleNamespace(
         allgather=Mock(side_effect=lambda failure: [None, failure]),
         gather=Mock(side_effect=gather),
@@ -2155,10 +2051,6 @@ def test_a_follower_drops_a_frame_that_fails_a_real_queues_hmac_check(monkeypatc
             leader.close()
     assert len(leaders) == 1
     assert comm.allgather.call_args.args[0] is None  # the follower took the hello
-    assert [call.args[0] for call in warning.call_args_list] == [
-        "MPI idle notification: remote follower 1 dropped 1 frame(s) that failed its "
-        "ZeroMqQueue's HMAC check"
-    ]
 
 
 def test_queue_limits_follow_the_queues_own_encoding(monkeypatch) -> None:
@@ -2199,13 +2091,16 @@ def test_queue_limits_pass_the_largest_frames_and_refuse_one_byte_more(monkeypat
     from tensorrt_llm.executor import ipc
 
     if grown:
-        # ZeroMqQueue's encoding grows: each frame gains a trailer, which the parse drops again.
-        encode, parse = ipc.ZeroMqQueue._prepare_data, ipc.ZeroMqQueue._parse_data
+        # ZeroMqQueue's encoding grows: each frame gains a trailer, which the receive drops again
+        # before it checks the frame's HMAC and parses it.
+        encode, receive = ipc.ZeroMqQueue._prepare_data, ipc.ZeroMqQueue._verify_and_parse
         monkeypatch.setattr(
             ipc.ZeroMqQueue, "_prepare_data", lambda self, obj: encode(self, obj) + bytes(grown)
         )
         monkeypatch.setattr(
-            ipc.ZeroMqQueue, "_parse_data", lambda self, data: parse(self, data[:-grown])
+            ipc.ZeroMqQueue,
+            "_verify_and_parse",
+            lambda self, data, *args, **kwargs: receive(self, data[:-grown], *args, **kwargs),
         )
 
     def close_at_once(end) -> None:

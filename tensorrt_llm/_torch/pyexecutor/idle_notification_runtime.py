@@ -16,7 +16,7 @@ import urllib.parse
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, NamedTuple, cast
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 from . import remote_wake
 from .cpu_wake import NodeWakeGroup, WakeTier, node_wake_supported
@@ -2147,7 +2147,6 @@ class IdleNotificationRuntime:
         import zmq
 
         from tensorrt_llm.executor.ipc import ZeroMqQueue
-        from tensorrt_llm.executor.zmq_wire.transport import FrameAuthError
 
         owner = threading.get_ident()
         rank = executor.dist.rank
@@ -2170,8 +2169,6 @@ class IdleNotificationRuntime:
         fanout: remote_wake.NoticeFanout | None = None
         notification: IdleRequestNotification | None = None
         last_value = 0
-        # The frames this follower's queue dropped because they failed its HMAC check.
-        rejected = 0
         # Whether a completed loop's ranks meet before any closes: in a group
         # with RDMA or ZeroMqQueue followers, which every rank knows from the
         # agreed setups.
@@ -2210,38 +2207,6 @@ class IdleNotificationRuntime:
                     [remote_wake.notice_record(epoch, True, count) for count in _PRESEALED_COUNTS]
                 )
 
-        def take(queue: ZeroMqQueue, timeout: float | None) -> Any:
-            """The next frame on this follower's queue that passes its HMAC check.
-
-            A frame that fails the check (ZeroMqQueue raises FrameAuthError) is
-            dropped before it is parsed, and the wait goes on, so a peer without
-            the key cannot end the follower's loop. Any other error ends the
-            wait. Raises ``queue.Empty`` once ``timeout`` seconds have passed,
-            also while such frames keep arriving: the deadline is checked before
-            each read.
-            """
-            nonlocal rejected
-            until = None if timeout is None else time.monotonic() + timeout
-            while True:
-                remaining = None
-                if until is not None:
-                    remaining = until - time.monotonic()
-                    if remaining <= 0:
-                        from queue import Empty
-
-                        raise Empty
-                try:
-                    return queue.get(timeout=remaining)
-                except FrameAuthError:
-                    rejected += 1
-                if rejected & (rejected - 1) == 0:  # the first drop, then at each power of two
-                    from tensorrt_llm.logger import logger
-
-                    logger.warning(
-                        f"MPI idle notification: remote follower {rank} dropped {rejected} "
-                        "frame(s) that failed its ZeroMqQueue's HMAC check"
-                    )
-
         def receive() -> Notice:
             nonlocal last_value
             check_owner()
@@ -2253,7 +2218,10 @@ class IdleNotificationRuntime:
                 return remote_wake.open_notice(key, channel.receive(), notification.epoch)
             if receiver is None:
                 raise RuntimeError("The leader has no follower notification receiver")
-            return take(receiver, None)
+            # The follower's queue is bound, so ZeroMqQueue drops a frame that
+            # fails its HMAC check and keeps waiting: a peer without the key
+            # cannot end this wait.
+            return receiver.get()
 
         try:
             # Remote followers' transports (:meth:`_connect_followers`): RDMA on
@@ -2412,7 +2380,9 @@ class IdleNotificationRuntime:
                             )
                 elif receiver is not None:
                     try:
-                        hello = take(receiver, _REMOTE_HELLO_S)
+                        # Raises queue.Empty at the bound also while frames that
+                        # fail the HMAC check, which the queue drops, keep coming.
+                        hello = receiver.get(timeout=_REMOTE_HELLO_S)
                     except Empty:
                         hello = None
                     if hello != _ZMQ_HELLO:
@@ -2420,11 +2390,6 @@ class IdleNotificationRuntime:
                             f"remote follower {rank} got no ZeroMqQueue hello within "
                             f"{_REMOTE_HELLO_S:g} s"
                             + ("" if hello is None else f" ({hello!r} came instead)")
-                            + (
-                                f"; it dropped {rejected} frame(s) that failed the HMAC check"
-                                if rejected
-                                else ""
-                            )
                         )
                 if followers is None or followers:
                     inactive = next((why for why in self._comm.allgather(zmq_failure) if why), None)
