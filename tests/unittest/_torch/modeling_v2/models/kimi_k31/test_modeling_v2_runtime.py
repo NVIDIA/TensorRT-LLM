@@ -82,19 +82,25 @@ def test_dsa_on_the_hybrid_model_needs_the_declared_manager(monkeypatch):
     monkeypatch.delenv("TLLM_MAMBA_MANAGER_PREFERENCE", raising=False)
     kv_cache_config = KvCacheConfig(use_kv_cache_manager_v2=True)
     resolved = get_kv_cache_manager_cls(
-        _kimi_dsa_model_config(), kv_cache_config, model_declares_manager=True
+        _kimi_dsa_model_config(),
+        kv_cache_config,
+        declared_manager_cls=K31_RUNTIME_HOOKS.kv_cache_manager_cls,
     )
     assert resolved is KimiK3HybridCacheManager
     assert issubclass(K31_RUNTIME_HOOKS.kv_cache_manager_cls, resolved)
     with pytest.raises(ValueError, match="'dsa' is not supported with hybrid"):
         get_kv_cache_manager_cls(_kimi_dsa_model_config(), kv_cache_config)
+    with pytest.raises(ValueError, match="'dsa' is not supported with hybrid"):
+        get_kv_cache_manager_cls(
+            _kimi_dsa_model_config(), kv_cache_config, declared_manager_cls=KimiK3HybridCacheManager
+        )
     with pytest.raises(
         ValueError, match="DSA with hybrid .* requires use_kv_cache_manager_v2=True"
     ):
         get_kv_cache_manager_cls(
             _kimi_dsa_model_config(),
             KvCacheConfig(use_kv_cache_manager_v2=False),
-            model_declares_manager=True,
+            declared_manager_cls=K31_RUNTIME_HOOKS.kv_cache_manager_cls,
         )
 
 

@@ -1536,6 +1536,19 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
     manager after the target layers.
     """
 
+    prefer_mixed_cache_without_reuse = True
+
+    @staticmethod
+    def validate_recurrent_transfer(backend: str | None, runtime: str | None) -> None:
+        """Only the Python NIXL transceiver can transfer KDA state."""
+        if runtime != "PYTHON" or backend != "NIXL":
+            raise ValueError(
+                "Kimi K3 disaggregated serving requires the Python transceiver. "
+                "Set backend='NIXL' with transceiver_runtime='PYTHON'. "
+                "The C++ transceiver cannot transfer KDA recurrent state "
+                f"(got backend={backend!r}, transceiver_runtime={runtime!r})."
+            )
+
     kda_context_only = False
     _kda_replay_region: KDAReplayRegion | None = None
     # Draft-owned attention layers kept after the target layers (layer_specs).

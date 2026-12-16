@@ -718,12 +718,64 @@ def _create_manager(model_config: ModelConfig, manager_cls: type):
     )
 
 
+@pytest.mark.cpu_only
+def test_snapshots_follow_the_wrapper_declaration() -> None:
+    from tensorrt_llm._torch.pyexecutor.model_loader import (
+        _validate_and_adjust_mamba_snapshot_config,
+    )
+
+    config = _wrapper_config("MiniCPMV4_6ForConditionalGeneration", mirrored=False)
+    args = SimpleNamespace(kv_cache_config=KvCacheConfig(enable_block_reuse=True))
+    _validate_and_adjust_mamba_snapshot_config(ModelConfig(pretrained_config=config), args)
+    assert not args.kv_cache_config.enable_block_reuse
+
+
+@pytest.mark.cpu_only
+def test_state_without_a_manager_cannot_fall_back_to_dense(monkeypatch) -> None:
+    class StateOnly:
+        @staticmethod
+        def get_recurrent_state_spec(config, *, quant_config=None):
+            return resolve_recurrent_state_spec(_text_config("nemotron"), quant_config=quant_config)
+
+    monkeypatch.setitem(MODEL_CLASS_MAPPING, "StateOnly", StateOnly)
+    config = SimpleNamespace(architectures=["StateOnly"])
+    with pytest.raises(ValueError, match="StateOnly declares no recurrent cache manager"):
+        get_kv_cache_manager_cls(ModelConfig(pretrained_config=config), _kv_cache_config())
+
+
+@pytest.mark.cpu_only
+def test_pp_rank_without_local_state_keeps_the_global_manager(monkeypatch) -> None:
+    monkeypatch.delenv("TRTLLM_USE_PY_MAMBA", raising=False)
+    monkeypatch.delenv("TLLM_MAMBA_MANAGER_PREFERENCE", raising=False)
+    config = _text_config("nemotron")
+    config.hybrid_override_pattern = "MM**"
+    mapping = Mapping(world_size=2, pp_size=2, rank=1)
+    model = ModelConfig(pretrained_config=config, mapping=mapping, quant_config=QuantConfig())
+    assert model.get_num_mamba_layers() == 2
+    assert get_kv_cache_manager_cls(model, _kv_cache_config()) is NemotronHybridCacheManager
+    spec = model.get_recurrent_state_spec()
+    assert spec is not None
+    layout = resolve_mamba_state_layout(
+        spec,
+        mapping,
+        mamba_layer_mask=spec.recurrent_layer_mask,
+        full_attention_layer_mask=spec.attention_layer_mask,
+        max_batch_size=1,
+    )
+    assert layout.pp_layers == (2, 3)
+    assert layout.mamba_pp_layers == ()
+    assert layout.conv_state_shape == layout.ssm_state_shape == ()
+
+
 def test_construction_rejects_a_model_without_a_recurrent_layer():
     """The class selection gives such a model a manager that holds no recurrent state."""
     model_config = ModelConfig(
         pretrained_config=_text_config("nemotron", recurrent=False), quant_config=QuantConfig()
     )
 
+    assert model_config.declares_recurrent_state()
+    assert model_config.get_num_mamba_layers() == 0
+    assert get_kv_cache_manager_cls(model_config, _kv_cache_config()) is KVCacheManagerV2
     with pytest.raises(ValueError, match="without a recurrent layer is not supported"):
         _create_manager(model_config, KVCacheManagerV2)
 

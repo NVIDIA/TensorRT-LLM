@@ -69,8 +69,8 @@ from ..modules.low_m_gemm import LOW_M_GEMM_ACTIVE, prepare_low_m_gemm
 from ..moe.fused_moe.moe_load_balancer import (BaseMoeLoadBalancer,
                                                maybe_create_moe_load_balancer)
 from ..virtual_memory import RestoreMode
-from .config_utils import (is_hybrid_linear, is_minimax_m3, is_mla,
-                           supports_fp4_mla_attention, uses_fp4_mla_attention)
+from .config_utils import (is_minimax_m3, is_mla, supports_fp4_mla_attention,
+                           uses_fp4_mla_attention)
 from .runtime_hooks import RuntimeHooks
 
 _KV_CACHE_MAP = {
@@ -126,7 +126,7 @@ def _validate_multimodal_encoder_parallelism(config: ModelConfig) -> None:
 def _validate_and_adjust_mamba_snapshot_config(config: ModelConfig,
                                                llm_args: TorchLlmArgs) -> None:
     """Validate snapshot reuse after the model and V2 setting are resolved."""
-    if not is_hybrid_linear(config.pretrained_config):
+    if not config.declares_recurrent_state():
         return
 
     kv_cache_config = llm_args.kv_cache_config

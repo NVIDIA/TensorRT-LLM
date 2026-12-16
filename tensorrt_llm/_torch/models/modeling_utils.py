@@ -1599,6 +1599,26 @@ def declares_recurrent_state(config: Any) -> bool:
     return resolve_recurrent_state_spec(config) is not None
 
 
+def validate_missing_recurrent_manager(model_config: ModelConfig) -> None:
+    """Reject incomplete registrations, including checkpoints with an explicit hybrid schedule."""
+    config = model_config.pretrained_config
+    if not declares_recurrent_state(model_config) and not (
+            getattr(config, "hybrid_override_pattern", None)
+            or getattr(config, "linear_attn_config", None)):
+        return
+    architectures = getattr(config, "architectures", None)
+    model_cls = resolve_model_class(config)
+    if model_cls is None:
+        raise ValueError(
+            "No model class is registered for this hybrid Mamba / "
+            f"linear-attention config (architectures={architectures!r}). "
+            "Register the recurrent state and its cache manager.")
+    raise ValueError(
+        f"{model_cls.__name__} declares no recurrent cache manager "
+        f"for this hybrid Mamba / linear-attention config (architectures={architectures!r}). "
+        "Declare it with get_recurrent_kv_cache_manager_cls.")
+
+
 def resolve_recurrent_kv_cache_manager_cls(
         pretrained_config: Any) -> Optional[type]:
     """Return the V2 cache manager class of the recurrent family of a config.
