@@ -2293,11 +2293,16 @@ def test_interrupted_shutdown_abort_releases_detached_pool_manager_exit_join(
     monkeypatch.setitem(sys.modules, "mpi4py.futures._core", fake_core_mod)
 
     main_thread = _threading.current_thread()
+    concurrent_entered_shutdown = _threading.Event()
+    pool_detached = _threading.Event()
     concurrent_finished = _threading.Event()
 
     def _concurrent_blocking_shutdown() -> None:
-        session.shutdown(wait=True)
-        concurrent_finished.set()
+        try:
+            session.shutdown(wait=True)
+        finally:
+            concurrent_entered_shutdown.set()
+            concurrent_finished.set()
 
     concurrent_thread = _threading.Thread(
         target=_concurrent_blocking_shutdown,
@@ -2334,12 +2339,16 @@ def test_interrupted_shutdown_abort_releases_detached_pool_manager_exit_join(
     def _on_primary_shutdown(pool_inst: _DetachingPool, wait: bool) -> None:
         if _threading.current_thread() is main_thread:
             # Start a concurrent blocking shutdown(wait=True) while _pool is still
-            # attached so both callers read manager_thread; the second returns
-            # without joining before this call clears _pool and is interrupted.
+            # attached so both callers read manager_thread; detach _pool before the
+            # second caller returns so a detached-only clear would erase the handle.
             concurrent_thread.start()
-            assert concurrent_finished.wait(timeout=5.0)
+            assert concurrent_entered_shutdown.wait(timeout=5.0)
             pool_inst._pool = None
+            pool_detached.set()
+            assert concurrent_finished.wait(timeout=5.0)
             raise KeyboardInterrupt("Ctrl-C during blocked pool join")
+        concurrent_entered_shutdown.set()
+        assert pool_detached.wait(timeout=5.0)
 
     monkeypatch.setattr(
         mpi_session_module,
@@ -2444,6 +2453,8 @@ def test_interrupted_shutdown_abort_releases_detached_pool_manager_exit_join(
             manager_thread2.join(timeout=2.0)
             session2.mpi_pool = None
     finally:
+        concurrent_entered_shutdown.set()
+        pool_detached.set()
         concurrent_finished.set()
         if concurrent_thread.is_alive():
             concurrent_thread.join(timeout=2.0)
@@ -2718,3 +2729,90 @@ def test_supplied_comm_session_stays_borrowed_even_with_owns_mpi_session(
     assert ipc_calls[0]["owns_mpi_session"] is True
     shutdown_abort_spy.assert_not_called()
     release_spy.assert_not_called()
+
+
+def test_shutdown_abort_disarms_watchdog_before_success_log(
+    monkeypatch, _fake_mpi_pool_factory
+) -> None:
+    """A delayed success log after shutdown() must not fire local termination or MPI_Abort."""
+    from tensorrt_llm.executor import mpi_session as mpi_session_module
+    from tensorrt_llm.executor.mpi_session import MpiPoolSession
+
+    _fake_mpi_pool_factory(identities=[])
+    session = MpiPoolSession(n_workers=1)
+    mock_comm = _Mock()
+    session.comm = mock_comm
+    monitor = _Mock()
+    monitor.terminate_workers.return_value = 0
+    monitor.signalable_process_keys.return_value = set()
+    session.attach_worker_process_monitor(monitor)
+
+    orig_abort_on_timeout = session._abort_on_timeout
+
+    def _controlled_abort_on_timeout(fut, timeout, reason=None, abort_action=None):
+        return orig_abort_on_timeout(
+            _DisarmWaitFutureProxy(fut),
+            timeout,
+            reason=reason,
+            abort_action=abort_action,
+        )
+
+    monkeypatch.setattr(session, "_abort_on_timeout", _controlled_abort_on_timeout)
+    captured = _observe_session_watchdogs(monkeypatch, mpi_session_module, session)
+    log_called = _threading.Event()
+    orig_info = mpi_session_module.logger.info
+
+    def _check_disarmed_at_clean_exit_log(msg, *args, **kwargs):
+        if isinstance(msg, str) and "workers exited cleanly" in msg:
+            log_called.set()
+            assert len(captured) == 1
+            watchdog, completion_future = captured[0]
+            assert completion_future.done()
+            assert not watchdog.is_alive()
+        return orig_info(msg, *args, **kwargs)
+
+    monkeypatch.setattr(mpi_session_module.logger, "info", _check_disarmed_at_clean_exit_log)
+    session.shutdown_abort(grace=5.0)
+
+    assert log_called.is_set()
+    monitor.terminate_workers.assert_not_called()
+    mock_comm.Abort.assert_not_called()
+
+
+def test_pool_session_shutdown_captures_pool_locally_across_concurrent_clear(
+    monkeypatch,
+) -> None:
+    """MpiPoolSession.shutdown() must keep one local pool reference if another caller clears self.mpi_pool."""
+    import types
+
+    from tensorrt_llm.executor import mpi_session as mpi_session_module
+    from tensorrt_llm.executor.mpi_session import MpiPoolSession
+
+    session_ref: list[MpiPoolSession] = []
+
+    class _RaceClearingPool:
+        def __init__(self) -> None:
+            self._shutdown = False
+            self.shutdown_calls: list[bool] = []
+            self._cleared = False
+
+        @property
+        def _pool(self):
+            if not self._cleared and session_ref:
+                self._cleared = True
+                session_ref[0].mpi_pool = None
+            return types.SimpleNamespace(thread=None)
+
+        def shutdown(self, wait: bool = True) -> None:
+            self._shutdown = True
+            self.shutdown_calls.append(wait)
+
+    pool = _RaceClearingPool()
+    monkeypatch.setattr(mpi_session_module, "MPIPoolExecutor", lambda **kwargs: pool)
+    session = MpiPoolSession(n_workers=1)
+    session_ref.append(session)
+
+    session.shutdown(wait=True)
+
+    assert pool.shutdown_calls == [True]
+    assert session.mpi_pool is None

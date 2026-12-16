@@ -977,12 +977,33 @@ def test_patched_library_seam_survives_isinstance(reuse_cache):
     assert issubclass(type(object()), proxy.MpiPoolSession) in (False, True)
 
 
-@pytest.mark.parametrize("method", ["shutdown_abort", "abandon"])
+@pytest.mark.parametrize(
+    ("method", "shutdown_blocks"),
+    [
+        ("shutdown_abort", False),
+        ("abandon", True),
+    ],
+)
 def test_shutdown_abort_and_abandon_skip_numeric_os_kill_without_pidfd(
-    reuse_cache, monkeypatch: pytest.MonkeyPatch, method: str
+    reuse_cache, monkeypatch: pytest.MonkeyPatch, method: str, shutdown_blocks: bool
 ):
-    """New broken-pool retirement routes must stay on pinned pidfd handles through escalation."""
-    s1 = reuse_cache.acquire(_FakePool, 1)
+    """Broken-pool retirement stays pidfd-only across both returned-lingering and blocked escalation paths."""
+    unblock_shutdown = threading.Event()
+    release_calls = [0]
+
+    class _ControlledPool(_FakePool):
+        def shutdown(self) -> None:
+            if shutdown_blocks:
+                unblock_shutdown.wait(timeout=5.0)
+            super().shutdown()
+
+        def release_exit_joins(self) -> None:
+            super().release_exit_joins()
+            release_calls[0] += 1
+            if shutdown_blocks and release_calls[0] >= 2:
+                unblock_shutdown.set()
+
+    s1 = reuse_cache.acquire(_ControlledPool, 1)
     real = s1._real
     real._reuse_worker_pids = ((12345, b"owned"),)
 
@@ -992,7 +1013,13 @@ def test_shutdown_abort_and_abandon_skip_numeric_os_kill_without_pidfd(
     monkeypatch.delattr(session_reuse.os, "pidfd_open", raising=False)
     monkeypatch.setattr(session_reuse.os, "kill", lambda pid, sig: kills.append((pid, sig)))
 
-    getattr(s1, method)()
-    session_reuse._reap_retires()
-    assert real.shut and real.exit_joins_released
-    assert kills == []
+    try:
+        getattr(s1, method)()
+        session_reuse._reap_retires()
+        assert real.shut and real.exit_joins_released
+        if shutdown_blocks:
+            assert release_calls[0] >= 2
+        assert kills == []
+    finally:
+        unblock_shutdown.set()
+        session_reuse._reap_retires()

@@ -350,13 +350,13 @@ class MpiSession(abc.ABC):
         try:
             killer.start()
             self.shutdown()
-            logger.info("MpiSession.shutdown_abort: workers exited cleanly")
         finally:
             fut.set_result(None)
             try:
                 killer.join()
             except RuntimeError:
                 pass
+        logger.info("MpiSession.shutdown_abort: workers exited cleanly")
 
     def release_exit_joins(self):
         """Mark the worker world dead and release anything that would join it.
@@ -616,15 +616,16 @@ class MpiPoolSession(MpiSession):
             # A dead pool can never be joined; never block on it, no matter
             # what the caller asked for.
             wait = False
-        if self.mpi_pool is not None:
-            manager_thread = getattr(getattr(self.mpi_pool, '_pool', None),
-                                     'thread', None)
+        pool = self.mpi_pool
+        if pool is not None:
+            manager_thread = getattr(getattr(pool, '_pool', None), 'thread',
+                                     None)
             if manager_thread is not None:
                 self._pool_manager_thread = manager_thread
             logger.info(
                 f"MpiPoolSession.shutdown: joining {self.n_workers} worker(s) "
                 f"(wait={wait})")
-            self.mpi_pool.shutdown(wait=wait)
+            pool.shutdown(wait=wait)
             logger.info("MpiPoolSession.shutdown: done")
             self.mpi_pool = None
             if self._wait_shutdown:
