@@ -1053,9 +1053,13 @@ def run_diffusion_worker(
         try:
             executor.serve_forever()
         except Exception as e:
-            if in_client_process and world_size > 1:
+            if (
+                isinstance(e, CeTransportUnrecoverableError)
+                and in_client_process
+                and world_size > 1
+            ):
                 # This worker is a thread in external rank 0. Fail the process
-                # before monitor cleanup can mask or delay the terminal error.
+                # before monitor cleanup can mask or delay a fatal CE error.
                 exit_process = True
                 _exit_external_worker(e)
             raise
@@ -1067,7 +1071,7 @@ def run_diffusion_worker(
         dist.destroy_process_group()
 
     except Exception as e:
-        if in_client_process and world_size > 1:
+        if isinstance(e, CeTransportUnrecoverableError) and in_client_process and world_size > 1:
             _exit_external_worker(e)
         logger.error(f"Worker failed: {e}")
         traceback.print_exc()

@@ -527,12 +527,13 @@ def test_worker_failure_propagates_to_external_launcher() -> None:
         (0, True, executor_module.CeTransportUnrecoverableError, "setup", True),
         (0, False, executor_module.CeTransportUnrecoverableError, "serve", False),
         (1, False, executor_module.CeTransportUnrecoverableError, "serve", False),
-        (0, True, RuntimeError, "serve", True),
-        (0, True, RuntimeError, "setup", True),
+        (0, True, RuntimeError, "serve", False),
+        (0, True, RuntimeError, "setup", False),
+        (0, True, RuntimeError, "cleanup", False),
         (0, False, RuntimeError, "serve", False),
     ],
 )
-def test_external_rank_zero_failure_terminates_process(
+def test_external_worker_failure_exit_policy(
     rank: int,
     in_client_process: bool,
     error_type: type[Exception],
@@ -547,8 +548,11 @@ def test_external_rank_zero_failure_terminates_process(
     events = []
     failure = error_type("inference failed")
     worker = SimpleNamespace(
-        serve_forever=MagicMock(side_effect=failure),
+        serve_forever=MagicMock(side_effect=failure if failure_stage == "serve" else None),
         memory_monitor=SimpleNamespace(release=lambda: events.append("release")),
+        pipeline=SimpleNamespace(
+            cleanup=MagicMock(side_effect=failure if failure_stage == "cleanup" else None)
+        ),
     )
     executor_factory = (
         MagicMock(side_effect=failure) if failure_stage == "setup" else lambda **_: worker
@@ -588,7 +592,10 @@ def test_external_rank_zero_failure_terminates_process(
         assert events == ["log", "traceback", "exit"]
         exit_mock.assert_called_once_with(1)
     else:
-        assert events == ["release", "log", "traceback"]
+        assert events == ([] if failure_stage == "setup" else ["release"]) + [
+            "log",
+            "traceback",
+        ]
         exit_mock.assert_not_called()
 
 
