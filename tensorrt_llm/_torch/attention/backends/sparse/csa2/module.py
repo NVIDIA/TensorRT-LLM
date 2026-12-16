@@ -125,6 +125,7 @@ def _o_a_input_buffers(
 
         with release_guard():
             _O_A_INPUT_WORKSPACES.pop(key, None)
+            del data, scale
         data = torch.empty(data_size, dtype=torch.float8_e4m3fn, device=device)
         scale = torch.empty(scale_size, dtype=torch.float32, device=device)
         _O_A_INPUT_WORKSPACES[key] = (data, scale)

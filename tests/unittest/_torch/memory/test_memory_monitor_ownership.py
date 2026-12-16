@@ -661,7 +661,7 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
     csa2_mod.release_o_a_input_workspaces()
     assert csa2_mod._O_A_INPUT_WORKSPACES == {}
 
-    # FA4 split-KV workspace high-water reuse, capture isolation, and explicit release.
+    # FA4 split-KV workspace high-water reuse, growth release, capture isolation, and explicit release.
     capturing = [False]
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing[0])
     fa4_mgr_cpu = _WeakObj()
@@ -678,6 +678,44 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
         a.untyped_storage().data_ptr() == b.untyped_storage().data_ptr()
         for a, b in zip(big, small, strict=True)
     )
+    # Capture with an existing eager workspace allocates fresh capture storage and leaves eager intact.
+    capturing[0] = True
+    cap_warm = fa4_gen_mod._split_workspace(
+        fa4_mgr_cpu, rows=2, splits=2, q_len=1, num_heads=4, head_dim=64, q=q_cpu
+    )
+    assert all(
+        a.untyped_storage().data_ptr() != b.untyped_storage().data_ptr()
+        for a, b in zip(big, cap_warm, strict=True)
+    )
+    capturing[0] = False
+    reused_after_cap = fa4_gen_mod._split_workspace(
+        fa4_mgr_cpu, rows=2, splits=2, q_len=1, num_heads=4, head_dim=64, q=q_cpu
+    )
+    assert all(
+        a.untyped_storage().data_ptr() == b.untyped_storage().data_ptr()
+        for a, b in zip(big, reused_after_cap, strict=True)
+    )
+    # Growing an existing workspace drops the old cache-owned backing before allocating the replacement.
+    old_backing_ref = fa4_gen_mod.weakref.ref(
+        fa4_gen_mod._split_workspaces[fa4_mgr_cpu][
+            next(iter(fa4_gen_mod._split_workspaces[fa4_mgr_cpu]))
+        ][0][0]
+    )
+    del big, small, reused_after_cap
+    orig_empty = torch.empty
+    old_alive_during_alloc: list[bool] = []
+
+    def _checked_empty(*args, **kwargs):
+        old_alive_during_alloc.append(old_backing_ref() is not None)
+        return orig_empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", _checked_empty)
+    grown = fa4_gen_mod._split_workspace(
+        fa4_mgr_cpu, rows=8, splits=4, q_len=2, num_heads=4, head_dim=64, q=q_cpu
+    )
+    monkeypatch.setattr(torch, "empty", orig_empty)
+    assert old_alive_during_alloc and not any(old_alive_during_alloc)
+    assert grown[0].shape == (32, 2, 4, 64)
     capturing[0] = True
     fa4_mgr_cap = _WeakObj()
     cap1 = fa4_gen_mod._split_workspace(

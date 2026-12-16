@@ -179,7 +179,7 @@ def _split_workspace(
         alloc_r_lse = max(need_r_lse, prev[4].numel() if prev is not None else 0)
         with release_guard():
             workspaces.pop(backing_key, None)
-            prev = None
+            del prev, entry
         with torch.inference_mode(False):
             backing = (
                 torch.empty(alloc_n_elems, dtype=q.dtype, device=q.device),
