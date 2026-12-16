@@ -87,6 +87,20 @@ def set_allreduce_autotuner_tuning_mode(is_tuning_mode: bool) -> None:
     _ALLREDUCE_AUTOTUNER_TUNING_MODE = is_tuning_mode
 
 
+# Whether AllReduce with the AUTO strategy takes the native size and world-size
+# heuristic instead of the autotuned tactic in this process
+# (RuntimeHooks.allreduce_size_heuristic, armed by the executor).
+_ALLREDUCE_SIZE_HEURISTIC = False
+
+
+def use_allreduce_size_heuristic() -> None:
+    """Make every AUTO-strategy AllReduce in this process take the native size and
+    world-size heuristic, as ``TLLM_DISABLE_ALLREDUCE_AUTOTUNE=1`` does, so every
+    rank and every start picks the same strategy for a shape."""
+    global _ALLREDUCE_SIZE_HEURISTIC
+    _ALLREDUCE_SIZE_HEURISTIC = True
+
+
 class _MpiCommProtocol(Protocol):
 
     def py2f(self) -> int:
@@ -1701,7 +1715,7 @@ class AllReduce(nn.Module):
 
         # In case that AutoTuner brings potential perf regression
         # TODO: Remove this if no perf regression is observed.
-        disable_allreduce_autotune = os.environ.get(
+        disable_allreduce_autotune = _ALLREDUCE_SIZE_HEURISTIC or os.environ.get(
             "TLLM_DISABLE_ALLREDUCE_AUTOTUNE", "0") == "1"
 
         if allreduce_strategy == AllReduceStrategy.AUTO and not disable_allreduce_autotune and not self._disable_mpi:

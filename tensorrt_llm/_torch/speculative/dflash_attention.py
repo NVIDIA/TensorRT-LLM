@@ -55,6 +55,20 @@ def get_dflash_flash_attention() -> Callable[..., torch.Tensor]:
     return flash_attn_with_kvcache
 
 
+def dflash_kv_for_pool(x: torch.Tensor, pool_dtype: torch.dtype) -> torch.Tensor:
+    """`x` (K or V in the drafter's activation dtype) as a draft KV pool of `pool_dtype` stores it.
+
+    The same tensor when the dtypes match. For an FP8 E4M3 pool, the values at unit scale (the scale the trtllm-gen
+    decode is given), saturated to the format's finite range instead of cast to NaN.
+    """
+    if x.dtype == pool_dtype:
+        return x
+    if pool_dtype == torch.float8_e4m3fn:
+        fp8_max = torch.finfo(torch.float8_e4m3fn).max
+        return x.clamp(min=-fp8_max, max=fp8_max).to(pool_dtype)
+    return x.to(pool_dtype)
+
+
 @lru_cache(maxsize=1)
 def get_dflash_paged_append() -> Callable[..., None]:
     """Load flashinfer's paged K/V append, shared by the paged backends.

@@ -1398,9 +1398,39 @@ def _derive_request_windows_from_layer_types(
     return normalized
 
 
+# Exponent of the largest GPU physical piece (2 MiB << exponent) this process's managers map, or None for the native
+# default (32 MiB). Set by the KV cache creator from the model's RuntimeHooks.kv_gpu_phys_piece_max_mib before any
+# sizing (set_gpu_phys_piece_max_mib).
+_GPU_PHYS_PIECE_MAX_EXPONENT: Optional[int] = None
+
+
+def set_gpu_phys_piece_max_mib(mib: Optional[int]) -> None:
+    """Cap this process's GPU physical pieces at ``mib`` (a power of two from 2 to 512), or restore the native
+    default with None."""
+    global _GPU_PHYS_PIECE_MAX_EXPONENT
+    if mib is None:
+        _GPU_PHYS_PIECE_MAX_EXPONENT = None
+        return
+    if not (2 <= mib <= 512 and mib & (mib - 1) == 0):
+        raise ValueError(
+            f"kv_gpu_phys_piece_max_mib must be a power of two from 2 to 512, got {mib}"
+        )
+    _GPU_PHYS_PIECE_MAX_EXPONENT = mib.bit_length() - 2
+
+
+def _gpu_tier_config(quota: int, **kwargs) -> GpuCacheTierConfig:
+    """``GpuCacheTierConfig(quota, **kwargs)`` with this process's piece cap when one is set."""
+    if _GPU_PHYS_PIECE_MAX_EXPONENT is not None:
+        kwargs["max_phys_piece_exponent"] = _GPU_PHYS_PIECE_MAX_EXPONENT
+    return GpuCacheTierConfig(quota=quota, **kwargs)
+
+
 def _gpu_alloc_granularity(quota: int) -> int:
-    """Return the native GPU pool allocation unit for ``quota`` bytes."""
-    return _introspection.tier_allocation_granularity(CacheTier.GPU_MEM, quota)
+    """Return the native GPU pool allocation unit for ``quota`` bytes, under this process's piece cap
+    (``set_gpu_phys_piece_max_mib``) when one is set."""
+    return _introspection.tier_allocation_granularity(
+        CacheTier.GPU_MEM, quota, _GPU_PHYS_PIECE_MAX_EXPONENT
+    )
 
 
 def _get_static_cache_size_layer_components(
@@ -2613,6 +2643,9 @@ class KVCacheManagerV2(BaseResourceManager):
     # Standalone-drafter opt-ins (DRAFT_KV_OPT_IN_KWARGS); off for instances built without __init__.
     _draft_kv_reserve_guard: bool = False
     _draft_pool_fixes: bool = False
+    # Generation resize guard (enable_generation_resize_guard, RuntimeHooks.adp_resize_guard): None when off, else
+    # the guard's counts by outcome ("clamped", "skipped", "dummy").
+    _resize_guard_counts: Optional[dict[str, int]] = None
 
     @classmethod
     def accepts_appended_draft_layers(cls) -> bool:
@@ -3557,7 +3590,7 @@ class KVCacheManagerV2(BaseResourceManager):
         logger.info(f"KV cache manager v2 device quota set to {quota / (1 << 30)}GiB")
 
         cache_tiers: List[CacheTierConfig] = [
-            GpuCacheTierConfig(quota=int(quota), enable_locality_domains=enable_locality_domains)
+            _gpu_tier_config(int(quota), enable_locality_domains=enable_locality_domains)
         ]
         # A remote-tier failure on one rank, raised once every rank has agreed on the init status.
         remote_init_error: Optional[Exception] = None
@@ -3864,7 +3897,7 @@ class KVCacheManagerV2(BaseResourceManager):
             config = replace(
                 config,
                 cache_tiers=[
-                    GpuCacheTierConfig(quota=candidate.get_quota(GPU_LEVEL)),
+                    _gpu_tier_config(candidate.get_quota(GPU_LEVEL)),
                     *config.cache_tiers[1:],
                 ],
             )
@@ -6019,8 +6052,8 @@ class KVCacheManagerV2(BaseResourceManager):
         )
 
         tiers = list(self.kv_cache_manager_py_config.cache_tiers)
-        tiers[0] = GpuCacheTierConfig(
-            quota=final_gpu_quota,
+        tiers[0] = _gpu_tier_config(
+            final_gpu_quota,
             enable_locality_domains=getattr(tiers[0], "enable_locality_domains", False),
         )
 
@@ -6378,7 +6411,7 @@ class KVCacheManagerV2(BaseResourceManager):
             config = self._build_manager_config(
                 kv_cache_config,
                 tokens_per_block=tokens_per_block,
-                cache_tiers=[GpuCacheTierConfig(quota=sys.maxsize)],
+                cache_tiers=[_gpu_tier_config(sys.maxsize)],
             )
             error: Optional[ValueError] = None
             try:
@@ -13253,6 +13286,70 @@ class KVCacheManagerV2(BaseResourceManager):
         """Return the cached prompt length after which allocations count as generation."""
         return req.total_input_len_cp if self._has_cp_helix else req.prompt_len
 
+    def enable_generation_resize_guard(self) -> None:
+        """Let a generation update that no longer fits its cache be clamped or skipped instead of raising
+        (a model opt-in, RuntimeHooks.adp_resize_guard; see ``_guard_generation_resize``)."""
+        if self._resize_guard_counts is None:
+            self._resize_guard_counts = {"clamped": 0, "skipped": 0, "dummy": 0}
+
+    def _guard_generation_resize(
+        self, req: LlmRequest, kv_cache, new_capacity: Optional[int], history_length: int
+    ) -> tuple[Optional[int], int, bool]:
+        """Fit one generation update to the cache it resizes: ``(new_capacity, history_length, skip)``.
+
+        The update was computed when its batch was scheduled. Under attention DP a vetoed iteration can revert the
+        capacity growth (``revert_allocate_generation``) or recycle the pad dummy's cache before the held batch is
+        processed, so the history the update carries can exceed the cache's capacity, which ``resize`` refuses.
+
+        * A history behind the live cache's (``resize`` never moves history back) is raised to the live one.
+        * A cache at least ``history_length`` long whose shrink would go below it is not shrunk (capacity None; the
+          history still moves). Growth is relative to the capacity, so shrinking to the history could leave the
+          request one slot short; not shrinking keeps at most the draft width of slack.
+        * A cache shorter than ``history_length`` skips the update: the request keeps up to the draft width of
+          extra slots (slack, never a shortfall).
+
+        Target and draft managers decide independently, each from its own cache. Only the bookkeeping of this one
+        update changes; no token, sampling or ordering path is touched.
+        """
+        effective_cap = kv_cache.capacity if new_capacity is None else new_capacity
+        live_history = kv_cache.history_length
+        if live_history <= history_length <= effective_cap:
+            return new_capacity, history_length, False
+        counts = self._resize_guard_counts
+        if history_length < live_history:
+            history_length = live_history
+            if history_length <= effective_cap:
+                counts["clamped"] += 1
+                return new_capacity, history_length, False
+        if history_length <= kv_cache.capacity:
+            counts["clamped"] += 1
+            self._log_resize_guard("clamped", req, kv_cache, new_capacity, history_length)
+            return None, history_length, False
+        if getattr(req, "is_dummy_request", False):
+            counts["dummy"] += 1
+        counts["skipped"] += 1
+        self._log_resize_guard("skipped", req, kv_cache, new_capacity, history_length)
+        return new_capacity, history_length, True
+
+    def _log_resize_guard(
+        self,
+        action: str,
+        req: LlmRequest,
+        kv_cache,
+        new_capacity: Optional[int],
+        history_length: int,
+    ) -> None:
+        counts = self._resize_guard_counts
+        total = counts["clamped"] + counts["skipped"]
+        # The first few, then at powers of two.
+        if total <= 3 or (total & (total - 1)) == 0:
+            logger.warning(
+                f"Generation resize guard {action} the update of request {req.py_request_id} "
+                f"(draft pool {self.is_draft}, dummy {getattr(req, 'is_dummy_request', None)}): "
+                f"capacity {kv_cache.capacity}, history {kv_cache.history_length}, "
+                f"requested capacity {new_capacity}, requested history {history_length}; counts {counts}"
+            )
+
     def _generation_history_length(self, req: LlmRequest) -> int | None:
         """Return the history length a generation update records, or None to keep it."""
         # Under helix, reuse advances history itself through commit(), and
@@ -13358,6 +13455,13 @@ class KVCacheManagerV2(BaseResourceManager):
             else:
                 new_capacity = kv_cache.capacity - rewind_len
             history_length = self._generation_history_length(req)
+            if self._resize_guard_counts is not None and history_length is not None:
+                new_capacity, history_length, skip = self._guard_generation_resize(
+                    req, kv_cache, new_capacity, history_length
+                )
+                if skip:
+                    self._allocated_draft_lens.pop(req.py_request_id, None)
+                    continue
             batch_reqs.append(req)
             batch_caches.append(kv_cache)
             batch_caps.append(new_capacity)
