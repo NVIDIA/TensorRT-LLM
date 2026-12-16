@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612150008';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612160007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612150008" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612160007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -1255,9 +1255,10 @@ donor-readiness wait; increase it for slow model storage or startup. The tied
 Qwen3 profile rows <code class="docutils literal notranslate"><span class="pre">qwen3-tied-bf16-tp1</span></code> / <code class="docutils literal notranslate"><span class="pre">qwen3-tied-bf16-tp2</span></code> load the tied
 Qwen3-4B checkpoint, with an optional model path override in
 <code class="docutils literal notranslate"><span class="pre">TRTLLM_MX_QWEN3_TIED_MODEL</span></code>.</p>
-<p>The dedicated H100 CI stages own isolated Redis and ModelExpress 0.5.1
-sidecars. Coverage is tiered so that pull requests pay for one lightweight
-end-to-end canary while every qualified family still runs on each main commit:</p>
+<p>The H100 stages run isolated Redis and ModelExpress 0.5.1 servers as pod
+sidecars; the Blackwell stage runs them as Slurm job steps (below). Coverage is
+tiered so that pull requests pay for one lightweight end-to-end canary while
+every qualified family still runs on each main commit:</p>
 <div class="pst-scrollable-table-container"><table class="table">
 <thead>
 <tr class="row-odd"><th class="head"><p>Stage</p></th>
@@ -1278,11 +1279,15 @@ end-to-end canary while every qualified family still runs on each main commit:</
 <td><p>On demand only</p></td>
 <td><p>Every TP=2 row</p></td>
 </tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">DGX_B200-2_GPUs-PyTorch-ModelExpress-OnDemand-1</span></code></p></td>
+<td><p>On demand only</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">llama-bf16-tp1</span></code> and <code class="docutils literal notranslate"><span class="pre">qwen3-bf16-tp1</span></code> on Blackwell</p></td>
+</tr>
 </tbody>
 </table>
 </div>
-<p>The two-GPU stages are classified as multi-GPU, so running either of them on a
-pull request requires the <code class="docutils literal notranslate"><span class="pre">ci:</span> <span class="pre">full</span> <span class="pre">pre-merge</span> <span class="pre">approved</span></code> label; the pre-merge
+<p>Every ModelExpress stage is multi-GPU, so running any of them on a pull
+request requires the <code class="docutils literal notranslate"><span class="pre">ci:</span> <span class="pre">full</span> <span class="pre">pre-merge</span> <span class="pre">approved</span></code> label; the pre-merge
 stage is also selected automatically when a multi-GPU file changes. Trigger
 them directly with:</p>
 <div class="highlight-text notranslate"><div class="highlight"><pre><span></span>/bot run --stage-list "DGX_H100-2_GPUs-PyTorch-ModelExpress-1"
@@ -1295,7 +1300,15 @@ multi-GPU runs:</p>
 <div class="highlight-text notranslate"><div class="highlight"><pre><span></span>/bot run --stage-list "DGX_H100-4_GPUs-PyTorch-ModelExpress-OnDemand-1"
 </pre></div>
 </div>
-<p>All three stages set <code class="docutils literal notranslate"><span class="pre">TRTLLM_MX_E2E_REQUIRED=1</span></code>, so missing service, model,
+<p>The Blackwell stage runs under Slurm, where there are no Kubernetes sidecars:
+the job starts Redis and the ModelExpress server as extra steps from the same
+images, on ports chosen per job (see
+<code class="docutils literal notranslate"><span class="pre">jenkins/scripts/slurm_model_express_services.sh</span></code>), and keeps their logs in the
+<code class="docutils literal notranslate"><span class="pre">model_express_services/</span></code> folder of the stage results. Trigger it with:</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>/bot run --stage-list "DGX_B200-2_GPUs-PyTorch-ModelExpress-OnDemand-1"
+</pre></div>
+</div>
+<p>All stages set <code class="docutils literal notranslate"><span class="pre">TRTLLM_MX_E2E_REQUIRED=1</span></code>, so missing service, model,
 client, or NIXL prerequisites fail instead of skipping. Do not grow pre-merge
 coverage with each new family: its TP=1 row belongs in the <code class="docutils literal notranslate"><span class="pre">post_merge</span></code> block of
 <code class="docutils literal notranslate"><span class="pre">tests/integration/test_lists/test-db/l0_model_express.yml</span></code> and its TP=2 row
@@ -1711,9 +1724,9 @@ is already registered.</p></li>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 15, 2026.</p>
+  <p>Last updated on December 16, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/5c3a6db">5c3a6db</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/fbfe881">fbfe881</a>.</p>
   
 </div></div>
       

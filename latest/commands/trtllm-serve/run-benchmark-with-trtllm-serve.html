@@ -64,7 +64,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612150008';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612160007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -81,7 +81,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612150008" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612160007" />
   
     
     <script src="../../_static/searchtools.js"></script>
@@ -796,7 +796,7 @@ A complete reference for the API is available in the <a class="reference externa
 <h3><a class="toc-backref" href="#id4" role="doc-backlink">Launch the NGC container</a><a class="headerlink" href="#launch-the-ngc-container" title="Link to this heading">#</a></h3>
 <p>TensorRT LLM distributes the pre-built container on <a class="reference external" href="https://catalog.ngc.nvidia.com/orgs/nvidia/teams/tensorrt-llm/containers/release/tags">NGC Catalog</a>.</p>
 <p>You can launch the container using the following command:</p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>docker<span class="w"> </span>run<span class="w"> </span>--rm<span class="w"> </span>-it<span class="w"> </span>--ipc<span class="w"> </span>host<span class="w"> </span>-p<span class="w"> </span><span class="m">8000</span>:8000<span class="w"> </span>--gpus<span class="w"> </span>all<span class="w"> </span>--ulimit<span class="w"> </span><span class="nv">memlock</span><span class="o">=</span>-1<span class="w"> </span>--ulimit<span class="w"> </span><span class="nv">stack</span><span class="o">=</span><span class="m">67108864</span><span class="w"> </span>nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc8.dev202612150008
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>docker<span class="w"> </span>run<span class="w"> </span>--rm<span class="w"> </span>-it<span class="w"> </span>--ipc<span class="w"> </span>host<span class="w"> </span>-p<span class="w"> </span><span class="m">8000</span>:8000<span class="w"> </span>--gpus<span class="w"> </span>all<span class="w"> </span>--ulimit<span class="w"> </span><span class="nv">memlock</span><span class="o">=</span>-1<span class="w"> </span>--ulimit<span class="w"> </span><span class="nv">stack</span><span class="o">=</span><span class="m">67108864</span><span class="w"> </span>nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc8.dev202612160007
 </pre></div>
 </div>
 </section>
@@ -979,7 +979,7 @@ INFO:<span class="w">     </span>Uvicorn<span class="w"> </span>running<span cla
 <blockquote>
 <div><p><strong>Beta.</strong> Applies to the PyTorch executor (<code class="docutils literal notranslate"><span class="pre">PyExecutor</span></code>).</p>
 </div></blockquote>
-<p><code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code> exposes two HTTP endpoints that control iteration-scoped profiling of the backend engine at runtime — no restart and no env vars required:</p>
+<p><code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code> exposes two HTTP endpoints that control iteration-scoped profiling of the backend engine at runtime without restarting the server (set <code class="docutils literal notranslate"><span class="pre">TLLM_TORCH_PROFILER_DIR</span></code>, or enable runtime-control request signing, when passing an explicit <code class="docutils literal notranslate"><span class="pre">output_dir</span></code>):</p>
 <ul class="simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">POST</span> <span class="pre">/start_profile</span></code> — start a window, optionally bounded by <code class="docutils literal notranslate"><span class="pre">num_steps</span></code>.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">POST</span> <span class="pre">/stop_profile</span></code> — flush the window. Only needed if <code class="docutils literal notranslate"><span class="pre">/start_profile</span></code> was called without <code class="docutils literal notranslate"><span class="pre">num_steps</span></code>.</p></li>
@@ -989,7 +989,7 @@ INFO:<span class="w">     </span>Uvicorn<span class="w"> </span>running<span cla
 <section id="typical-workflow-capture-steady-state-decode">
 <h3><a class="toc-backref" href="#id15" role="doc-backlink">Typical workflow: capture steady-state decode</a><a class="headerlink" href="#typical-workflow-capture-steady-state-decode" title="Link to this heading">#</a></h3>
 <ol class="arabic">
-<li><p><strong>Start the server</strong> as usual (e.g. <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span> <span class="pre">$MODEL</span> <span class="pre">--tp_size</span> <span class="pre">2</span> <span class="pre">...</span></code>). The endpoints are registered automatically.</p></li>
+<li><p><strong>Start the server</strong> with <code class="docutils literal notranslate"><span class="pre">TLLM_TORCH_PROFILER_DIR=/tmp/traces</span> <span class="pre">trtllm-serve</span> <span class="pre">$MODEL</span> <span class="pre">--tp_size</span> <span class="pre">2</span> <span class="pre">...</span></code> to use <code class="docutils literal notranslate"><span class="pre">/tmp/traces</span></code> as the default trace directory. The endpoints are registered automatically.</p></li>
 <li><p><strong>Warm up and ramp to steady state</strong> — send enough concurrent requests that the engine is consistently at or near <code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code>. A short burst from <code class="docutils literal notranslate"><span class="pre">benchmark_serving.py</span></code> works well:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>-m<span class="w"> </span>tensorrt_llm.serve.scripts.benchmark_serving<span class="w"> </span><span class="se">\</span>
 <span class="w">    </span>--model<span class="w"> </span><span class="nv">$MODEL</span><span class="w"> </span>--host<span class="w"> </span><span class="m">127</span>.0.0.1<span class="w"> </span>--port<span class="w"> </span><span class="m">8000</span><span class="w"> </span><span class="se">\</span>
@@ -1049,6 +1049,9 @@ curl<span class="w"> </span>-s<span class="w"> </span>-X<span class="w"> </span>
 </section>
 <section id="troubleshooting">
 <h3><a class="toc-backref" href="#id18" role="doc-backlink">Troubleshooting</a><a class="headerlink" href="#troubleshooting" title="Link to this heading">#</a></h3>
+<blockquote>
+<div><p><code class="docutils literal notranslate"><span class="pre">output_dir</span></code> is a server-side filesystem path created and written by every rank. For multi-node jobs, use a shared directory visible to all ranks. Without runtime-control request signing, an explicit <code class="docutils literal notranslate"><span class="pre">output_dir</span></code> requires a nonempty <code class="docutils literal notranslate"><span class="pre">TLLM_TORCH_PROFILER_DIR</span></code>, must be written under <code class="docutils literal notranslate"><span class="pre">TLLM_TORCH_PROFILER_DIR</span></code> or its real path, and must resolve within it (relative paths resolve from <code class="docutils literal notranslate"><span class="pre">TLLM_TORCH_PROFILER_DIR</span></code>; the server forwards the configured-root spelling so each rank resolves <code class="docutils literal notranslate"><span class="pre">TLLM_TORCH_PROFILER_DIR</span></code> through its own mounts). If you omit <code class="docutils literal notranslate"><span class="pre">output_dir</span></code>, the server uses <code class="docutils literal notranslate"><span class="pre">TLLM_TORCH_PROFILER_DIR</span></code> when configured. Otherwise rank 0 creates a temporary directory, and peers use a local temporary directory if the rank 0 path is inaccessible. When <code class="docutils literal notranslate"><span class="pre">TRTLLM_RUNTIME_CONTROL_API_KEY</span></code> (or the server’s <code class="docutils literal notranslate"><span class="pre">runtime_control_api_key</span></code>) is configured, both profiling endpoints require signed requests, and <code class="docutils literal notranslate"><span class="pre">/start_profile</span></code> may specify any server-side path (signed relative paths resolve from the worker’s current working directory).</p>
+</div></blockquote>
 <div class="pst-scrollable-table-container"><table class="table">
 <thead>
 <tr class="row-odd"><th class="head"><p>Symptom</p></th>
@@ -1059,8 +1062,8 @@ curl<span class="w"> </span>-s<span class="w"> </span>-X<span class="w"> </span>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">/start_profile</span></code> returns <strong>409</strong></p></td>
 <td><p>A profile window is already active or pending. Call <code class="docutils literal notranslate"><span class="pre">/stop_profile</span></code> first or wait for <code class="docutils literal notranslate"><span class="pre">num_steps</span></code> to elapse.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">/stop_profile</span></code> returns 200 but takes up to ~30 s</p></td>
-<td><p>The engine was idle and the wake had to cycle the executor loop to reach the flush point. Send any small completion to keep the loop warm, or pass <code class="docutils literal notranslate"><span class="pre">num_steps</span></code> so the engine self-terminates.</p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">/stop_profile</span></code> returns <strong>504</strong></p></td>
+<td><p>The profile window did not finish flushing within the 30 s budget (for example, an idle engine or a large <code class="docutils literal notranslate"><span class="pre">with_stack</span></code>/<code class="docutils literal notranslate"><span class="pre">profile_memory</span></code> trace). Traces may still finish writing on disk; retry <code class="docutils literal notranslate"><span class="pre">/stop_profile</span></code>, and consider passing a smaller <code class="docutils literal notranslate"><span class="pre">num_steps</span></code> for subsequent captures.</p></td>
 </tr>
 <tr class="row-even"><td><p>Trace file missing on non-zero ranks</p></td>
 <td><p>The engine is not running the PyTorch backend, or you built the server with <code class="docutils literal notranslate"><span class="pre">--disable-overlap-scheduler</span></code> against an older code path that lacks the broadcast plumbing. Verify with <code class="docutils literal notranslate"><span class="pre">POST</span> <span class="pre">/version</span></code> and with the server log line <code class="docutils literal notranslate"><span class="pre">_apply_profile_start_config[rank=N]:</span></code> appearing on every rank when <code class="docutils literal notranslate"><span class="pre">TLLM_LOG_LEVEL=info</span></code>.</p></td>
@@ -1460,9 +1463,9 @@ the profile command in AIPerf.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 15, 2026.</p>
+  <p>Last updated on December 16, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/5c3a6db">5c3a6db</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/fbfe881">fbfe881</a>.</p>
   
 </div></div>
       

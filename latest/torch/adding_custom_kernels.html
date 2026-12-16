@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612150008';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612160007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -77,7 +77,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612150008" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612160007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -707,7 +707,9 @@
 <div id="searchbox"></div>
                 <article class="bd-article">
                   
-  <section class="tex2jax_ignore mathjax_ignore" id="integrating-custom-kernels-in-tensorrt-llm">
+  <!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<section class="tex2jax_ignore mathjax_ignore" id="integrating-custom-kernels-in-tensorrt-llm">
 <h1>Integrating Custom Kernels in TensorRT-LLM<a class="headerlink" href="#integrating-custom-kernels-in-tensorrt-llm" title="Link to this heading">#</a></h1>
 <p>This guide walks through adding or modifying GPU kernels and exposing them through the TensorRT-LLM PyTorch path. It covers source/JIT integration flows: <strong>CUDA C++</strong> kernels, <strong>CuTe DSL</strong> kernels, and <strong>cuTile</strong> (<code class="docutils literal notranslate"><span class="pre">cuda.tile</span></code>) kernels. The <strong>trtllm-gen</strong> path (with pre-built CUBIN integration) is <strong>not</strong> covered here.</p>
 <section id="table-of-contents">
@@ -812,7 +814,18 @@
 <span class="n">TRTLLM_NAMESPACE_END</span>
 </pre></div>
 </div>
-<p>The top-level kernels <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/main/cpp/tensorrt_llm/kernels/CMakeLists.txt"><code class="docutils literal notranslate"><span class="pre">CMakeLists.txt</span></code></a> already globs <code class="docutils literal notranslate"><span class="pre">*.cu</span></code> and <code class="docutils literal notranslate"><span class="pre">*.cpp</span></code> in this directory, so a new file is picked up automatically. (Subdirectories with their own <code class="docutils literal notranslate"><span class="pre">add_subdirectory(...)</span></code> are excluded from the glob — if you create one, register it in the parent <code class="docutils literal notranslate"><span class="pre">CMakeLists.txt</span></code> like the existing entries.)</p>
+<p>List each new kernel in a component’s <code class="docutils literal notranslate"><span class="pre">SOURCES</span></code> in
+<code class="docutils literal notranslate"><span class="pre">cpp/tensorrt_llm/kernels/kernelComponents.cmake</span></code> or
+<code class="docutils literal notranslate"><span class="pre">residualKernelComponents.cmake</span></code>. Declare implementation dependencies with
+<code class="docutils literal notranslate"><span class="pre">LINK_LIBRARIES</span></code> and dependencies exposed by public headers with
+<code class="docutils literal notranslate"><span class="pre">PUBLIC_LINK_LIBRARIES</span></code>. Use <code class="docutils literal notranslate"><span class="pre">ON_DEMAND</span></code> to select only referenced archive
+members; otherwise the component’s symbols are retained in <code class="docutils literal notranslate"><span class="pre">libtensorrt_llm.so</span></code>.
+The source-ownership audit checks <code class="docutils literal notranslate"><span class="pre">.cu</span></code> and <code class="docutils literal notranslate"><span class="pre">.cpp</span></code> files during configuration.</p>
+<p>For a new backend directory, add its <code class="docutils literal notranslate"><span class="pre">add_subdirectory(...)</span></code> to the kernels
+<code class="docutils literal notranslate"><span class="pre">CMakeLists.txt</span></code>. The audit discovers its targets recursively. A backend with
+its own source-selection rules must also appear in <code class="docutils literal notranslate"><span class="pre">DELEGATED_DIRECTORIES</span></code>;
+use <code class="docutils literal notranslate"><span class="pre">source_dir=build_dir</span></code> when its CMake file lives elsewhere. List intentionally
+inactive sources in <code class="docutils literal notranslate"><span class="pre">DISABLED_SOURCES</span></code>, rather than silently omitting them.</p>
 </section>
 <section id="torch-op-binding">
 <span id="32-torch-op-binding"></span><h3>3.2 Torch op binding<a class="headerlink" href="#torch-op-binding" title="Link to this heading">#</a></h3>
@@ -855,7 +868,12 @@
 <span class="p">}</span>
 </pre></div>
 </div>
-<p>Then add the new file to the <code class="docutils literal notranslate"><span class="pre">th_common</span></code> library in <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/main/cpp/tensorrt_llm/thop/CMakeLists.txt"><code class="docutils literal notranslate"><span class="pre">cpp/tensorrt_llm/thop/CMakeLists.txt</span></code></a> (it is <strong>not</strong> globbed; new entries are listed explicitly).</p>
+<p>Then add the new file to its operator family’s <code class="docutils literal notranslate"><span class="pre">SOURCES</span></code> and its kernel component
+to that family’s <code class="docutils literal notranslate"><span class="pre">LINK_LIBRARIES</span></code> in <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/main/cpp/tensorrt_llm/thop/CMakeLists.txt"><code class="docutils literal notranslate"><span class="pre">cpp/tensorrt_llm/thop/CMakeLists.txt</span></code></a> (top-level operator sources are listed explicitly).
+Update <code class="docutils literal notranslate"><span class="pre">cpp/tests/unit_tests/thop/torch&lt;Family&gt;RegistrationTest.cpp</span></code> with the
+operator schema, overload, and dispatch key. The exact inventories reject
+unexpected cross-family registrations. Rebuild <code class="docutils literal notranslate"><span class="pre">thop-tests</span></code>, then run
+<code class="docutils literal notranslate"><span class="pre">ctest</span> <span class="pre">--test-dir</span> <span class="pre">cpp/build_RelWithDebInfo/tests/unit_tests/thop</span> <span class="pre">-R</span> <span class="pre">&quot;^Torch.*Registration\\.&quot;</span> <span class="pre">--output-on-failure</span></code>.</p>
 <p>After rebuilding the wheel, the op is callable from Python as:</p>
 <div class="highlight-py notranslate"><div class="highlight"><pre><span></span><span class="n">torch</span><span class="o">.</span><span class="n">ops</span><span class="o">.</span><span class="n">trtllm</span><span class="o">.</span><span class="n">my_kernel_op</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">out</span><span class="p">)</span>
 </pre></div>
@@ -1009,8 +1027,8 @@
 <span id="5-example-walkthrough-indexer_k_cache_scatter_op"></span><h2>5. Example walkthrough: <code class="docutils literal notranslate"><span class="pre">indexer_k_cache_scatter_op</span></code><a class="headerlink" href="#example-walkthrough-indexer-k-cache-scatter-op" title="Link to this heading">#</a></h2>
 <p><code class="docutils literal notranslate"><span class="pre">indexer_k_cache_scatter_op</span></code> scatters DeepSeek FP8 indexer K-cache entries — per-token quantized keys plus per-block scales — into a paged K-cache in a single CUDA kernel launch.</p>
 <ul class="simple">
-<li><p><strong>The kernel.</strong> <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/main/cpp/tensorrt_llm/kernels/IndexerKCacheScatter.h"><code class="docutils literal notranslate"><span class="pre">cpp/tensorrt_llm/kernels/IndexerKCacheScatter.h</span></code></a> declares <code class="docutils literal notranslate"><span class="pre">invokeIndexerKCacheScatter(...)</span></code>; <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/main/cpp/tensorrt_llm/kernels/indexerKCacheScatter.cu"><code class="docutils literal notranslate"><span class="pre">cpp/tensorrt_llm/kernels/indexerKCacheScatter.cu</span></code></a> defines the <code class="docutils literal notranslate"><span class="pre">__global__</span></code> kernel and the host launcher. Picked up automatically by the <code class="docutils literal notranslate"><span class="pre">*.cu</span></code> glob in <code class="docutils literal notranslate"><span class="pre">cpp/tensorrt_llm/kernels/CMakeLists.txt</span></code>.</p></li>
-<li><p><strong>The binding.</strong> <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/main/cpp/tensorrt_llm/thop/IndexerKCacheScatterOp.cpp"><code class="docutils literal notranslate"><span class="pre">cpp/tensorrt_llm/thop/IndexerKCacheScatterOp.cpp</span></code></a> validates inputs, fetches the stream, and calls the launcher; registers the op via <code class="docutils literal notranslate"><span class="pre">TORCH_LIBRARY_FRAGMENT(trtllm,</span> <span class="pre">m)</span></code> and <code class="docutils literal notranslate"><span class="pre">TORCH_LIBRARY_IMPL(trtllm,</span> <span class="pre">CUDA,</span> <span class="pre">m)</span></code>. A one-line addition to <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/main/cpp/tensorrt_llm/thop/CMakeLists.txt"><code class="docutils literal notranslate"><span class="pre">cpp/tensorrt_llm/thop/CMakeLists.txt</span></code></a> wires it into <code class="docutils literal notranslate"><span class="pre">th_common</span></code> (this directory is not globbed).</p></li>
+<li><p><strong>The kernel.</strong> <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/main/cpp/tensorrt_llm/kernels/IndexerKCacheScatter.h"><code class="docutils literal notranslate"><span class="pre">cpp/tensorrt_llm/kernels/IndexerKCacheScatter.h</span></code></a> declares <code class="docutils literal notranslate"><span class="pre">invokeIndexerKCacheScatter(...)</span></code>; <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/main/cpp/tensorrt_llm/kernels/indexerKCacheScatter.cu"><code class="docutils literal notranslate"><span class="pre">cpp/tensorrt_llm/kernels/indexerKCacheScatter.cu</span></code></a> defines the <code class="docutils literal notranslate"><span class="pre">__global__</span></code> kernel and the host launcher. Listed explicitly in <code class="docutils literal notranslate"><span class="pre">tllm_kernel_cache_indexing</span></code> in <code class="docutils literal notranslate"><span class="pre">residualKernelComponents.cmake</span></code>.</p></li>
+<li><p><strong>The binding.</strong> <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/main/cpp/tensorrt_llm/thop/IndexerKCacheScatterOp.cpp"><code class="docutils literal notranslate"><span class="pre">cpp/tensorrt_llm/thop/IndexerKCacheScatterOp.cpp</span></code></a> validates inputs, fetches the stream, and calls the launcher; registers the op via <code class="docutils literal notranslate"><span class="pre">TORCH_LIBRARY_FRAGMENT(trtllm,</span> <span class="pre">m)</span></code> and <code class="docutils literal notranslate"><span class="pre">TORCH_LIBRARY_IMPL(trtllm,</span> <span class="pre">CUDA,</span> <span class="pre">m)</span></code>. A one-line addition to <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/main/cpp/tensorrt_llm/thop/CMakeLists.txt"><code class="docutils literal notranslate"><span class="pre">cpp/tensorrt_llm/thop/CMakeLists.txt</span></code></a> wires it into <code class="docutils literal notranslate"><span class="pre">th_common_attention</span></code>; its component dependencies and registration inventory must also be declared.</p></li>
 <li><p><strong>The integration.</strong> In <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/_torch/attention/backends/sparse/dsa/indexer.py"><code class="docutils literal notranslate"><span class="pre">tensorrt_llm/_torch/attention/backends/sparse/dsa/indexer.py</span></code></a>, <code class="docutils literal notranslate"><span class="pre">_update_k_cache</span></code> calls <code class="docutils literal notranslate"><span class="pre">torch.ops.trtllm.indexer_k_cache_scatter_op(...)</span></code> in place of the prior Python scatter loop.</p></li>
 <li><p><strong>The tests.</strong> <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/main/tests/unittest/_torch/attention/sparse/dsa/test_dsa_indexer.py"><code class="docutils literal notranslate"><span class="pre">tests/unittest/_torch/attention/sparse/dsa/test_dsa_indexer.py</span></code></a> — <code class="docutils literal notranslate"><span class="pre">test_indexer_k_cache_scatter_custom_op</span></code> runs the CUDA op against a PyTorch reference on two layers of the same cache pool and asserts the outputs match.</p></li>
 </ul>
@@ -1216,9 +1234,9 @@
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 15, 2026.</p>
+  <p>Last updated on December 16, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/5c3a6db">5c3a6db</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/fbfe881">fbfe881</a>.</p>
   
 </div></div>
       

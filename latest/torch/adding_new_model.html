@@ -8,7 +8,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
-    <title>Adding a New Model in PyTorch Backend &#8212; TensorRT LLM</title>
+    <title>Adding a New Model &#8212; TensorRT LLM</title>
   
   
   
@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612150008';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612160007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -77,7 +77,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612150008" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612160007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -690,7 +690,7 @@
         <i class="fa-solid fa-house"></i>
       </a>
     </li>
-    <li class="breadcrumb-item active" aria-current="page"><span class="ellipsis">Adding a New Model in PyTorch Backend</span></li>
+    <li class="breadcrumb-item active" aria-current="page"><span class="ellipsis">Adding a New Model</span></li>
   </ul>
 </nav>
 </div>
@@ -711,8 +711,8 @@
 SPDX-License-Identifier: Apache-2.0
 Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 -->
-<section class="tex2jax_ignore mathjax_ignore" id="adding-a-new-model-in-pytorch-backend">
-<h1>Adding a New Model in PyTorch Backend<a class="headerlink" href="#adding-a-new-model-in-pytorch-backend" title="Link to this heading">#</a></h1>
+<section class="tex2jax_ignore mathjax_ignore" id="adding-a-new-model">
+<h1>Adding a New Model<a class="headerlink" href="#adding-a-new-model" title="Link to this heading">#</a></h1>
 <section id="table-of-contents">
 <h2>Table of Contents<a class="headerlink" href="#table-of-contents" title="Link to this heading">#</a></h2>
 <ol class="arabic simple">
@@ -844,6 +844,15 @@ for processor metadata, payload selection, encoder scheduling, and E/P handoff.<
 <li><p><code class="docutils literal notranslate"><span class="pre">RMSNorm</span></code> (in <code class="docutils literal notranslate"><span class="pre">tensorrt_llm/_torch/modules/rms_norm.py</span></code>): Enables performant RMS norm.</p></li>
 </ul>
 <p>For a concrete reference, check out <code class="docutils literal notranslate"><span class="pre">tensorrt_llm/_torch/models/modeling_llama.py</span></code>.</p>
+<section id="multimodal-models">
+<h4>Multimodal Models<a class="headerlink" href="#multimodal-models" title="Link to this heading">#</a></h4>
+<p>For a Modeling V2 vision-language target, subclass <code class="docutils literal notranslate"><span class="pre">MultimodalModelForCausalLM</span></code>
+and name the concrete class <code class="docutils literal notranslate"><span class="pre">&lt;Target&gt;ForConditionalGenerationV2</span></code>.
+Set <code class="docutils literal notranslate"><span class="pre">llm_class</span></code> to the decoder and declare each tower in the <code class="docutils literal notranslate"><span class="pre">mm_encoder_specs</span></code>
+dictionary with its checkpoint prefix and supported modalities. See the
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/fbfe881/tensorrt_llm/_torch/modeling_v2/README.md">modeling guide</a>
+for the tower and decoder interfaces.</p>
+</section>
 <section id="multimodal-encoder-parallelism">
 <h4>Multimodal Encoder Parallelism<a class="headerlink" href="#multimodal-encoder-parallelism" title="Link to this heading">#</a></h4>
 <p>Set <code class="docutils literal notranslate"><span class="pre">supports_mm_encoder_data_parallel</span> <span class="pre">=</span> <span class="pre">True</span></code> on a <code class="docutils literal notranslate"><span class="pre">MultimodalModelMixin</span></code>
@@ -977,6 +986,7 @@ See <a class="reference internal" href="../features/parallel-strategy.html#multi
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#step-by-step-guide">Step-by-Step Guide</a><ul class="nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#model-configuration">Model Configuration</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#model-definition">Model Definition</a><ul class="nav section-nav flex-column">
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#multimodal-models">Multimodal Models</a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#multimodal-encoder-parallelism">Multimodal Encoder Parallelism</a></li>
 </ul>
 </li>
@@ -1079,9 +1089,9 @@ See <a class="reference internal" href="../features/parallel-strategy.html#multi
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 15, 2026.</p>
+  <p>Last updated on December 16, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/5c3a6db">5c3a6db</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/fbfe881">fbfe881</a>.</p>
   
 </div></div>
       

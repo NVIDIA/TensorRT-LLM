@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612150008';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612160007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612150008" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612160007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -1045,7 +1045,14 @@
 </tbody>
 </table>
 </div>
-<p>A configuration written for an earlier release maps onto these fields as follows: a recipe with nonzero <code class="docutils literal notranslate"><span class="pre">q_block_size</span></code>/<code class="docutils literal notranslate"><span class="pre">k_block_size</span></code> adds <code class="docutils literal notranslate"><span class="pre">algorithm:</span> <span class="pre">sage_attention</span></code>; <code class="docutils literal notranslate"><span class="pre">v_block_size:</span> <span class="pre">1</span></code> becomes <code class="docutils literal notranslate"><span class="pre">v_scale_granularity:</span> <span class="pre">per_channel</span></code> and <code class="docutils literal notranslate"><span class="pre">v_block_size:</span> <span class="pre">0</span></code> is dropped; <code class="docutils literal notranslate"><span class="pre">vc_attention:</span> <span class="pre">true</span></code> becomes <code class="docutils literal notranslate"><span class="pre">algorithm:</span> <span class="pre">vc_attention</span></code> and <code class="docutils literal notranslate"><span class="pre">vc_repair_budget</span></code> becomes <code class="docutils literal notranslate"><span class="pre">repair_budget</span></code>; <code class="docutils literal notranslate"><span class="pre">deco_attention:</span> <span class="pre">true</span></code> becomes <code class="docutils literal notranslate"><span class="pre">algorithm:</span> <span class="pre">deco_attention</span></code>.</p>
+<p>To migrate a configuration from an earlier release:</p>
+<ul class="simple">
+<li><p>For VC-Attention, replace <code class="docutils literal notranslate"><span class="pre">vc_attention:</span> <span class="pre">true</span></code> with <code class="docutils literal notranslate"><span class="pre">algorithm:</span> <span class="pre">vc_attention</span></code> (<code class="docutils literal notranslate"><span class="pre">VCQuantAttentionConfig</span></code> in Python) and rename <code class="docutils literal notranslate"><span class="pre">vc_repair_budget</span></code> to <code class="docutils literal notranslate"><span class="pre">repair_budget</span></code>. Remove any explicit block-size fields because the algorithm fixes their values.</p></li>
+<li><p>For DeCo-Attention, replace <code class="docutils literal notranslate"><span class="pre">deco_attention:</span> <span class="pre">true</span></code> with <code class="docutils literal notranslate"><span class="pre">algorithm:</span> <span class="pre">deco_attention</span></code> (<code class="docutils literal notranslate"><span class="pre">DeCoQuantAttentionConfig</span></code> in Python) and remove any explicit block-size fields.</p></li>
+<li><p>On <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code>, a recipe with nonzero <code class="docutils literal notranslate"><span class="pre">q_block_size</span></code> and <code class="docutils literal notranslate"><span class="pre">k_block_size</span></code> and neither legacy flag enabled uses SageAttention. Add <code class="docutils literal notranslate"><span class="pre">algorithm:</span> <span class="pre">sage_attention</span></code> (<code class="docutils literal notranslate"><span class="pre">SageQuantAttentionConfig</span></code> in Python) and keep the Q and K block sizes. Remove <code class="docutils literal notranslate"><span class="pre">v_block_size</span></code> because SageAttention always uses per-channel V scaling.</p></li>
+<li><p>For other recipes, use the default recipe (<code class="docutils literal notranslate"><span class="pre">QuantAttentionConfig</span></code> in Python). For <code class="docutils literal notranslate"><span class="pre">CUTEDSL</span></code> MXFP8 and NVFP4 recipes, first replace <code class="docutils literal notranslate"><span class="pre">v_block_size:</span> <span class="pre">1</span></code> with <code class="docutils literal notranslate"><span class="pre">v_scale_granularity:</span> <span class="pre">per_channel</span></code>. Then remove any remaining legacy block-size fields.</p></li>
+</ul>
+<p>Remove any remaining <code class="docutils literal notranslate"><span class="pre">vc_attention</span></code>, <code class="docutils literal notranslate"><span class="pre">deco_attention</span></code>, and <code class="docutils literal notranslate"><span class="pre">vc_repair_budget</span></code> fields, including values set to <code class="docutils literal notranslate"><span class="pre">false</span></code> or <code class="docutils literal notranslate"><span class="pre">0.0</span></code>. Keep <code class="docutils literal notranslate"><span class="pre">smooth_k</span></code> and <code class="docutils literal notranslate"><span class="pre">smooth_v</span></code> only for SageAttention.</p>
 <p>Routing (<code class="docutils literal notranslate"><span class="pre">tensorrt_llm/_torch/visual_gen/attention/backends/utils.py</span></code>) forwards the validated <code class="docutils literal notranslate"><span class="pre">quant_attention_config</span></code> into the backend constructor: <code class="docutils literal notranslate"><span class="pre">TrtllmAttention</span></code> for <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code>, <code class="docutils literal notranslate"><span class="pre">CuDNNAttention</span></code> for <code class="docutils literal notranslate"><span class="pre">CUDNN</span></code>, <code class="docutils literal notranslate"><span class="pre">FlashInferAttention</span></code> for <code class="docutils literal notranslate"><span class="pre">FLASHINFER</span></code>, and for <code class="docutils literal notranslate"><span class="pre">CUTEDSL</span></code> the dense <code class="docutils literal notranslate"><span class="pre">CuTeDSLAttention</span></code> FMHA backend, or <code class="docutils literal notranslate"><span class="pre">DeCoAttention</span></code> for a <code class="docutils literal notranslate"><span class="pre">DeCoQuantAttentionConfig</span></code>.</p>
 </section>
 </section>
@@ -1607,9 +1614,9 @@ may still use BF16 sparse attention rather than dense attention.</p></li>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 15, 2026.</p>
+  <p>Last updated on December 16, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/5c3a6db">5c3a6db</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/fbfe881">fbfe881</a>.</p>
   
 </div></div>
       

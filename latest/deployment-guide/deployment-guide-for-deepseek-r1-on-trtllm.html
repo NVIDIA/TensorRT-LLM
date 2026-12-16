@@ -64,7 +64,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612150008';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612160007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612150008" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612160007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -780,7 +780,7 @@
 -p<span class="w"> </span><span class="m">8000</span>:8000<span class="w"> </span><span class="se">\</span>
 -v<span class="w"> </span>~/.cache:/root/.cache:rw<span class="w"> </span><span class="se">\</span>
 --name<span class="w"> </span>tensorrt_llm<span class="w"> </span><span class="se">\</span>
-nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc8.dev202612150008<span class="w"> </span><span class="se">\</span>
+nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc8.dev202612160007<span class="w"> </span><span class="se">\</span>
 /bin/bash
 </pre></div>
 </div>
@@ -963,6 +963,29 @@ cat<span class="w"> </span><span class="s">&lt;&lt; EOF &gt; ${EXTRA_LLM_API_FIL
 </ul>
 </li>
 </ul>
+</section>
+<section id="attention-dp-config">
+<span id="attention_dp_config"></span><h4><code class="docutils literal notranslate"><span class="pre">attention_dp_config</span></code><a class="headerlink" href="#attention-dp-config" title="Link to this heading">#</a></h4>
+<ul>
+<li><p><strong>Description</strong>: Controls how requests are scheduled across ranks when <code class="docutils literal notranslate"><span class="pre">enable_attention_dp:</span> <span class="pre">true</span></code>. See <a class="reference internal" href="../blogs/tech_blog/blog10_ADP_Balance_Strategy.html"><span class="std std-doc">ADP Balance Strategy</span></a> for how it works.</p></li>
+<li><p><strong>Options</strong>:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">enable_balance</span></code>: If <code class="docutils literal notranslate"><span class="pre">true</span></code>, ranks briefly hold new context requests so that they run their context (prefill) phases together, instead of one rank’s mixed context-and-generation iteration stalling the others.
+<strong>Default</strong>: <code class="docutils literal notranslate"><span class="pre">false</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">batching_wait_iters</span></code>: When every rank has context requests, a free context slot and generation work, the number of iterations the ranks wait to accumulate more context requests before scheduling them together. If any rank has no generation work, context requests are scheduled immediately instead.
+<strong>Default</strong>: <code class="docutils literal notranslate"><span class="pre">10</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">timeout_iters</span></code>: When some rank has no context request or no free context slot, the other ranks hold back their context requests until every rank is ready; after this many iterations they schedule them anyway. If any rank has no generation work, they are scheduled immediately. It does not limit the <code class="docutils literal notranslate"><span class="pre">batching_wait_iters</span></code> wait. A shorter timeout for under-occupied ranks is off by default. It applies only to this hold-back wait, never to the <code class="docutils literal notranslate"><span class="pre">batching_wait_iters</span></code> wait. Setting <code class="docutils literal notranslate"><span class="pre">TLLM_ADP_BALANCE_MIN_GENERATION_REQUESTS</span></code> to a value from 1 to <code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code> turns it on; while some rank has fewer real generation requests than that value, <code class="docutils literal notranslate"><span class="pre">TLLM_ADP_BALANCE_LOW_OCCUPANCY_TIMEOUT_ITERS</span></code> replaces <code class="docutils literal notranslate"><span class="pre">timeout_iters</span></code>. That timeout defaults to <code class="docutils literal notranslate"><span class="pre">0</span></code>, which releases context requests immediately, and must be between 0 and <code class="docutils literal notranslate"><span class="pre">timeout_iters</span></code>. Values outside these ranges raise an error at startup.
+<strong>Default</strong>: <code class="docutils literal notranslate"><span class="pre">50</span></code></p></li>
+</ul>
+<p><strong>Recommendation</strong>: For throughput deployments that combine attention DP with MTP speculative decoding, as the throughput configuration above does, try <code class="docutils literal notranslate"><span class="pre">enable_balance:</span> <span class="pre">true</span></code>. With MTP, ranks that land on a mixed context-and-generation iteration slow down every other rank. In one GB200 throughput test (DeepSeek-R1 FP4, 8 GPUs, ISL/OSL 128/2048, MTP with <code class="docutils literal notranslate"><span class="pre">max_draft_len:</span> <span class="pre">3</span></code>, TensorRT-LLM 1.4.0rc4) balancing raised output throughput by about 45% at the same concurrency. The throughput configuration above uses <code class="docutils literal notranslate"><span class="pre">max_draft_len:</span> <span class="pre">1</span></code>, so this figure is not representative of it; measure the gain for your own configuration. Balancing can increase time to first token at low concurrency, so measure it before enabling it for latency-sensitive deployments.</p>
+</li>
+</ul>
+<div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">attention_dp_config</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">enable_balance</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+<span class="w">  </span><span class="nt">batching_wait_iters</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">10</span>
+<span class="w">  </span><span class="nt">timeout_iters</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">50</span>
+</pre></div>
+</div>
 </section>
 <section id="attn-backend">
 <span id="attn_backend"></span><h4><code class="docutils literal notranslate"><span class="pre">attn_backend</span></code><a class="headerlink" href="#attn-backend" title="Link to this heading">#</a></h4>
@@ -1261,6 +1284,7 @@ does <strong>not</strong> guarantee optimal performance—these configs are tune
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#kv-cache-config"><code class="docutils literal notranslate"><span class="pre">kv_cache_config</span></code></a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#cuda-graph-config"><code class="docutils literal notranslate"><span class="pre">cuda_graph_config</span></code></a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#moe-config"><code class="docutils literal notranslate"><span class="pre">moe_config</span></code></a></li>
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#attention-dp-config"><code class="docutils literal notranslate"><span class="pre">attention_dp_config</span></code></a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#attn-backend"><code class="docutils literal notranslate"><span class="pre">attn_backend</span></code></a></li>
 </ul>
 </li>
@@ -1379,9 +1403,9 @@ does <strong>not</strong> guarantee optimal performance—these configs are tune
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 15, 2026.</p>
+  <p>Last updated on December 16, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/5c3a6db">5c3a6db</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/fbfe881">fbfe881</a>.</p>
   
 </div></div>
       

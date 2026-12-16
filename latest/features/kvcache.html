@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612150008';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612160007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612150008" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612160007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -878,6 +878,54 @@ applies.</p>
 <p>For the native V2 cold-storage representation and codec extension contract, see
 <a class="reference internal" href="../developer-guide/kv-cache-cold-page-codec.html"><span class="std std-doc">KVCacheManagerV2 Cold-Page Codec Design</span></a>.</p>
 </section>
+<section id="capacity-scheduling-policy-with-kv-cache-manager-v2">
+<h3>Capacity Scheduling Policy with KV Cache Manager V2<a class="headerlink" href="#capacity-scheduling-policy-with-kv-cache-manager-v2" title="Link to this heading">#</a></h3>
+<p>The V2 scheduler runs <code class="docutils literal notranslate"><span class="pre">MAX_UTILIZATION</span></code> unless
+<code class="docutils literal notranslate"><span class="pre">scheduler_config.capacity_scheduler_policy</span></code> sets <code class="docutils literal notranslate"><span class="pre">GUARANTEED_NO_EVICT</span></code>
+explicitly. The field’s declared default is also <code class="docutils literal notranslate"><span class="pre">GUARANTEED_NO_EVICT</span></code>, but the
+V2 scheduler has always run that default as <code class="docutils literal notranslate"><span class="pre">MAX_UTILIZATION</span></code>. Honouring it
+would move every V2 deployment that never chose the policy to
+reservation-based admission, with fewer requests running at once, so an unset
+field keeps <code class="docutils literal notranslate"><span class="pre">MAX_UTILIZATION</span></code>.</p>
+<p>With <code class="docutils literal notranslate"><span class="pre">GUARANTEED_NO_EVICT</span></code>, a request is admitted only while every admitted
+request can still finish on the GPU: its prompt, its output up to
+<code class="docutils literal notranslate"><span class="pre">max_new_tokens</span></code>, and speculative padding. Admitted requests are then never
+suspended or preempted for pages. A request that does not fit waits. Requests
+that arrived after it wait behind it even when they would fit, so that smaller
+requests cannot starve it, whatever the <code class="docutils literal notranslate"><span class="pre">context_scheduling_policy</span></code>; requests
+that arrived before it are not held back. A request that can never fit fails
+alone, and the LLM API raises <code class="docutils literal notranslate"><span class="pre">RequestError</span></code> for it. On arrival the error names
+the blocks it needs, for example <code class="docutils literal notranslate"><span class="pre">KV_CACHE_MANAGER</span> <span class="pre">requires</span> <span class="pre">300</span> <span class="pre">KV</span> <span class="pre">cache</span> <span class="pre">blocks</span> <span class="pre">to</span> <span class="pre">complete</span> <span class="pre">the</span> <span class="pre">request,</span> <span class="pre">which</span> <span class="pre">exceeds</span> <span class="pre">its</span> <span class="pre">capacity</span> <span class="pre">of</span> <span class="pre">256</span> <span class="pre">blocks</span> <span class="pre">(prompt_len=...,</span> <span class="pre">max_new_tokens=...,</span> <span class="pre">beam_width=1).</span></code> A request that passed
+that check but no longer fits once CUDA graph padding caches hold part of the
+pool fails at admission with <code class="docutils literal notranslate"><span class="pre">Request</span> <span class="pre">&lt;id&gt;</span> <span class="pre">needs</span> <span class="pre">300</span> <span class="pre">KV</span> <span class="pre">cache</span> <span class="pre">blocks</span> <span class="pre">to</span> <span class="pre">complete</span> <span class="pre">(...),</span> <span class="pre">but</span> <span class="pre">at</span> <span class="pre">most</span> <span class="pre">256</span> <span class="pre">are</span> <span class="pre">idle</span> <span class="pre">beside</span> <span class="pre">the</span> <span class="pre">CUDA</span> <span class="pre">graph</span> <span class="pre">padding</span> <span class="pre">and</span> <span class="pre">attention</span> <span class="pre">DP</span> <span class="pre">dummy</span> <span class="pre">caches;</span> <span class="pre">...</span></code>. Admission leaves the GPU headroom above
+<code class="docutils literal notranslate"><span class="pre">kv_cache_config.max_util_for_resume</span></code> free. Cache tiers below GPU still take
+reusable pages of finished requests. On a disaggregated generation server the
+policy supersedes the completion reservation enabled by
+<code class="docutils literal notranslate"><span class="pre">TRTLLM_DISAGG_GEN_COMPLETION_RESERVATION</span></code> or the model’s opt-in, and logs a
+warning when both apply.</p>
+<p>The V2 scheduler logs a warning and runs <code class="docutils literal notranslate"><span class="pre">MAX_UTILIZATION</span></code> instead when the
+deployment has any of the following:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">max_beam_width</span></code> above 1, or pipeline parallelism.</p></li>
+<li><p>Windowed layers, including the windowed pools of mixed-precision KV and some
+sparse attention layouts, or recurrent (Mamba) layers.</p></li>
+<li><p>A separate draft KV cache or a cross-attention KV cache.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">enable_kv_pool_rebalance</span></code>.</p></li>
+</ul>
+<section id="choosing-between-the-policies">
+<h4>Choosing Between the Policies<a class="headerlink" href="#choosing-between-the-policies" title="Link to this heading">#</a></h4>
+<p><code class="docutils literal notranslate"><span class="pre">GUARANTEED_NO_EVICT</span></code> trades concurrency for predictability. Every admitted
+request runs to completion without being suspended or recomputed, but each one
+holds room for its full <code class="docutils literal notranslate"><span class="pre">max_new_tokens</span></code>, so fewer requests run at once when
+outputs end well before that limit. <code class="docutils literal notranslate"><span class="pre">MAX_UTILIZATION</span></code> admits more requests and
+suspends or recomputes some of them when the pool fills.</p>
+<p>To compare the two, run both policies on the same request trace and KV cache
+budget, with an arrival rate, output caps and early stopping that match
+production. First check the startup log for a fallback to <code class="docutils literal notranslate"><span class="pre">MAX_UTILIZATION</span></code>.
+Then compare output tokens per second and p95 time to first token, alongside
+the decode batch size and the number of paused requests.</p>
+</section>
+</section>
 <section id="mixed-precision-kv-cache-prototype">
 <h3>Mixed-Precision KV Cache (Prototype)<a class="headerlink" href="#mixed-precision-kv-cache-prototype" title="Link to this heading">#</a></h3>
 <p>The V2 manager can store the full KV history of every full-attention layer in
@@ -1096,7 +1144,7 @@ snapshots the recurrent state at the fork. The deprecated
 provides the routing format version and token-ID offset. The extension can accompany
 video and audio keys as well as image keys; the OpenEngine capability flag advertises
 only the currently validated image-routing support. See the
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/5c3a6db/tensorrt_llm/grpc/openengine/README.md">OpenEngine image routing contract</a>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/fbfe881/tensorrt_llm/grpc/openengine/README.md">OpenEngine image routing contract</a>
 for capability requirements and consumer handling.</p>
 </section>
 <section id="deepseek-v4-1-swa-cache-dtype">
@@ -1651,6 +1699,10 @@ dropped before reaching the executor.</p>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#how-much-memory-is-allocated-to-kv-cache">How Much Memory is Allocated to KV Cache</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#enable-disable-cross-request-reuse">Enable/Disable Cross Request Reuse</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#selecting-the-kv-cache-manager">Selecting the KV Cache Manager</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#capacity-scheduling-policy-with-kv-cache-manager-v2">Capacity Scheduling Policy with KV Cache Manager V2</a><ul class="nav section-nav flex-column">
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#choosing-between-the-policies">Choosing Between the Policies</a></li>
+</ul>
+</li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mixed-precision-kv-cache-prototype">Mixed-Precision KV Cache (Prototype)</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#swa-endpoint-retention">SWA Endpoint Retention</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#branch-snapshots">Branch Snapshots</a></li>
@@ -1764,9 +1816,9 @@ dropped before reaching the executor.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 15, 2026.</p>
+  <p>Last updated on December 16, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/5c3a6db">5c3a6db</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/fbfe881">fbfe881</a>.</p>
   
 </div></div>
       

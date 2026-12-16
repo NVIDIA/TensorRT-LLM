@@ -4,22 +4,10 @@ Executor
 .. Here are files in the cpp/include/executor
 .. We manually add subsection to enable detailed description in the future
 .. It is also doable to automatically generate this file and list all the modules in the conf.py
-transferAgent.h
-_______________
+executor.h
+__________
 
-.. doxygenfile:: transferAgent.h
-   :project: TensorRT-LLM
-
-types.h
-_______
-
-.. doxygenfile:: types.h
-   :project: TensorRT-LLM
-
-cacheCommunicator.h
-___________________
-
-.. doxygenfile:: cacheCommunicator.h
+.. doxygenfile:: executor.h
    :project: TensorRT-LLM
 
 tensor.h
@@ -28,10 +16,22 @@ ________
 .. doxygenfile:: tensor.h
    :project: TensorRT-LLM
 
-executor.h
-__________
+transferAgent.h
+_______________
 
-.. doxygenfile:: executor.h
+.. doxygenfile:: transferAgent.h
+   :project: TensorRT-LLM
+
+serialization.h
+_______________
+
+.. doxygenfile:: serialization.h
+   :project: TensorRT-LLM
+
+cacheCommunicator.h
+___________________
+
+.. doxygenfile:: cacheCommunicator.h
    :project: TensorRT-LLM
 
 dataTransceiverState.h
@@ -40,9 +40,9 @@ ______________________
 .. doxygenfile:: dataTransceiverState.h
    :project: TensorRT-LLM
 
-serialization.h
-_______________
+types.h
+_______
 
-.. doxygenfile:: serialization.h
+.. doxygenfile:: types.h
    :project: TensorRT-LLM
 
