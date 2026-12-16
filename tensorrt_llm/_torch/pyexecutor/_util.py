@@ -1452,6 +1452,10 @@ class KvCacheCreator:
             kv_cache_config.remote_cache_config is not None,
             "defer_generation_only_release":
             kv_cache_config.defer_generation_only_release,
+            "defer_decode_resize":
+            kv_cache_config.defer_decode_resize,
+            "disagg_gen_prealloc_tokens":
+            kv_cache_config.disagg_gen_prealloc_tokens > 0,
         }
         for field, is_set in used_fields.items():
             if is_set and not self._is_kv_cache_manager_v2:

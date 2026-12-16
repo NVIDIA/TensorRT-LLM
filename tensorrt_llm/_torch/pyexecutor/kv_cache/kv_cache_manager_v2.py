@@ -8568,10 +8568,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 self._logical_cap[request_id] = new_logical
                 self._record_gen_draft_slots(request_id, draft_slots)
                 return True
-            if (
-                not (self.enable_swa_scratch_reuse and kv_cache.has_scratch_slots)
-                and kv_cache.batch_row is None
-            ):
+            if kv_cache.batch_row is None:
                 if not kv_cache.is_active:
                     if not kv_cache.resume(self._stream.cuda_stream):
                         return False
@@ -8590,6 +8587,9 @@ class KVCacheManagerV2(BaseResourceManager):
                     self._prealloc_floor_cpp[request_id] = pre_capacity
                 self._logical_cap[request_id] = new_logical
                 self._cpp_cap[request_id] = target_cpp
+                self._next_swa_sync_hist[request_id] = self._next_swa_stale_history(
+                    kv_cache.history_length
+                )
                 self._record_gen_draft_slots(request_id, draft_slots)
                 return True
 
@@ -8768,6 +8768,18 @@ class KVCacheManagerV2(BaseResourceManager):
         self.free_resources(req)
         rewind_context_after_cache_drop(req, self.tokens_per_block)
 
+    def _deduct_disagg_prealloc_credit(self, request_id: int, reclaimed: int) -> None:
+        if reclaimed <= 0:
+            return
+        credit = self._disagg_prealloc_credit.get(request_id, 0)
+        if credit > 0:
+            rem = credit - reclaimed
+            if rem > 0:
+                self._disagg_prealloc_credit[request_id] = rem
+            else:
+                self._disagg_prealloc_credit.pop(request_id, None)
+        self._disagg_prealloc_inflight_used.pop(request_id, None)
+
     def revert_allocate_context(self, req: LlmRequest) -> bool:
         """Undo this iteration's context resize. False means the cache was dropped,
         not shrunk (history outran pre-resize capacity); the caller drops any draft pool.
@@ -8782,8 +8794,6 @@ class KVCacheManagerV2(BaseResourceManager):
             if self.kv_connector_manager.get_prefix_reservation(req) is not None:
                 self.drop_context_allocation(req)
                 return False
-        self._disagg_prealloc_credit.pop(req.py_request_id, None)
-        self._disagg_prealloc_inflight_used.pop(req.py_request_id, None)
         pre_cap = getattr(req, "py_ctx_pre_resize_cap", None)
         if pre_cap is None:
             return True
@@ -8791,7 +8801,8 @@ class KVCacheManagerV2(BaseResourceManager):
         kv_cache = self.kv_cache_map.get(req.py_request_id)
         if kv_cache is None or not kv_cache.is_active:
             return True
-        if pre_cap >= kv_cache.capacity:
+        old_cap = kv_cache.capacity
+        if pre_cap >= old_cap:
             return True
         if kv_cache.history_length > pre_cap:
             self.drop_context_allocation(req)
@@ -8800,9 +8811,10 @@ class KVCacheManagerV2(BaseResourceManager):
         if not kv_cache.resize(pre_cap, history_length):
             raise RuntimeError(
                 f"Failed to revert KV cache capacity for context "
-                f"request {req.py_request_id} from {kv_cache.capacity} "
+                f"request {req.py_request_id} from {old_cap} "
                 f"to {pre_cap}"
             )
+        self._deduct_disagg_prealloc_credit(req.py_request_id, old_cap - kv_cache.capacity)
         self._after_shrink(req.py_request_id, kv_cache)
         if pre_cap > 0:
             kv_cache.suspend()
@@ -8824,20 +8836,21 @@ class KVCacheManagerV2(BaseResourceManager):
             self._release_unconsumed_context_reservation(req)
             pre_cap = req.py_ctx_pre_resize_cap
             req.py_ctx_pre_resize_cap = None
-            self._disagg_prealloc_credit.pop(req.py_request_id, None)
-            self._disagg_prealloc_inflight_used.pop(req.py_request_id, None)
         kv_cache = self.kv_cache_map.get(req.py_request_id)
         if pre_cap is None or kv_cache is None or not kv_cache.is_active:
             return
         history = kv_cache.history_length
         capacity = max(pre_cap, history)
-        if capacity >= kv_cache.capacity:
+        old_cap = kv_cache.capacity
+        if capacity >= old_cap:
             return
         if not kv_cache.resize(capacity, history):
             raise RuntimeError(
                 f"Failed to revert KV cache capacity for context request "
-                f"{req.py_request_id} from {kv_cache.capacity} to {capacity}"
+                f"{req.py_request_id} from {old_cap} to {capacity}"
             )
+        if not self.is_draft:
+            self._deduct_disagg_prealloc_credit(req.py_request_id, old_cap - kv_cache.capacity)
         self._after_shrink(req.py_request_id, kv_cache)
 
     def keep_context_allocation(self, req: LlmRequest) -> None:
@@ -10444,6 +10457,19 @@ class KVCacheManagerV2(BaseResourceManager):
         """
         return self._disagg_receive_ready.pop(req.py_request_id, None)
 
+    def get_history_length_by_id(self, request_id: int) -> int | None:
+        """Return the request's logical history_length (including any deferred SWA sync),
+        or None if no cache exists.
+        """
+        kv_cache = self.kv_cache_map.get(request_id)
+        if kv_cache is None:
+            return None
+        if self._deferred_hist_len:
+            deferred = self._deferred_hist_len.get(request_id)
+            if deferred is not None:
+                return deferred
+        return kv_cache.history_length
+
     def get_history_length(self, req: LlmRequest) -> int | None:
         """Return the request's logical history_length (including any deferred SWA sync),
         or None if no cache exists.
@@ -10452,14 +10478,7 @@ class KVCacheManagerV2(BaseResourceManager):
         (e.g., the disagg transceiver) can verify scheduler/cache contracts
         without reaching into ``kv_cache_map`` directly.
         """
-        kv_cache = self.kv_cache_map.get(req.py_request_id)
-        if kv_cache is None:
-            return None
-        if self._deferred_hist_len:
-            deferred = self._deferred_hist_len.get(req.py_request_id)
-            if deferred is not None:
-                return deferred
-        return kv_cache.history_length
+        return self.get_history_length_by_id(req.py_request_id)
 
     def extend_capacity_for_tokens(self, request: LlmRequest) -> None:
         """Extend KV cache capacity for the CUDA-graph padding delta.

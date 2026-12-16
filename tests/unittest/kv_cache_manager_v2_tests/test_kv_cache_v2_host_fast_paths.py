@@ -266,7 +266,12 @@ def test_swa_lazy_sync_reduces_resizes_and_preserves_invariants() -> None:
         cur_tokens += 1 + accepted
         req.max_beam_num_tokens, req.py_num_accepted_draft_tokens = cur_tokens, accepted
         req.py_rewind_len = 3 - accepted
+        resizes_before_update = len(kv.resize_calls)
         mgr.update_resources(types.SimpleNamespace(generation_requests=[req]))
+        if step == 0:
+            # _next_swa_sync_hist is seeded from native history_length on lazy-mode entry,
+            # avoiding a redundant first-step history-only native resize.
+            assert len(kv.resize_calls) == resizes_before_update
         assert mgr.get_history_length(req) == cur_tokens - 1
     assert len(kv.resize_calls) < 25
 
@@ -402,6 +407,85 @@ def test_disagg_prealloc_credit_consumption_revert_fallback_and_exclusions(
     mgr_comp.kv_cache_map[21] = kv_comp
     assert mgr_comp._prepare_disagg_gen_init_cache(_make_req(21, 128, 128))
     assert kv_comp.capacity == 128 and 21 not in mgr_comp._disagg_prealloc_credit
+
+
+@pytest.mark.cpu_only
+def test_context_reverts_preserve_or_deduct_disagg_prealloc_credit() -> None:
+    # CSA2 remote-tail scenario: preallocated capacity already covers prompt_len, so resize_context
+    # leaves py_ctx_pre_resize_cap=None. No-op reverts must preserve credit (and logical capacity).
+    for defer in (False, True):
+        mgr = _make_stub_manager(
+            tpb=128,
+            max_seq_len=2048,
+            defer_decode_resize=defer,
+            disagg_gen_prealloc_tokens=96,
+        )
+        kv = _FakeKvCache(capacity=1120, history_length=512, tokens_per_block=128)
+        mgr.kv_cache_map[1] = kv
+        mgr._disagg_prealloc_credit[1] = 96
+        req = _make_req(1, 1024, 1024)
+        req.py_ctx_pre_resize_cap = None
+        mgr.revert_unexecuted_context_chunk(req)
+        assert mgr._disagg_prealloc_credit[1] == 96 and kv.capacity == 1120
+        assert mgr.revert_allocate_context(req)
+        assert mgr._disagg_prealloc_credit[1] == 96 and kv.capacity == 1120
+        assert mgr.try_allocate_generation(req)
+        if defer:
+            # Logical capacity advances from 1024 to 1025 (not 1121); lazy target rounds to the
+            # same 9-block boundary (1152) without spilling into a 10th physical block.
+            assert mgr._logical_cap[1] == 1025 and kv.capacity == 1152 and kv.num_blocks == 9
+        else:
+            assert mgr._disagg_prealloc_credit[1] == 95 and kv.capacity == 1120
+
+    # No-op reverts on a suspended cache or with pre_cap >= capacity keep credit intact.
+    mgr = _make_stub_manager(tpb=128, max_seq_len=2048, disagg_gen_prealloc_tokens=96)
+    kv_noop = _FakeKvCache(capacity=1120, history_length=512, tokens_per_block=128)
+    mgr.kv_cache_map[2] = kv_noop
+    mgr._disagg_prealloc_credit[2] = 96
+    req_noop = _make_req(2, 1024, 1024)
+    kv_noop.suspend()
+    req_noop.py_ctx_pre_resize_cap = 1024
+    mgr.revert_unexecuted_context_chunk(req_noop)
+    assert mgr._disagg_prealloc_credit[2] == 96
+    req_noop.py_ctx_pre_resize_cap = 1024
+    assert mgr.revert_allocate_context(req_noop)
+    assert mgr._disagg_prealloc_credit[2] == 96
+    assert kv_noop.resume(0)
+    req_noop.py_ctx_pre_resize_cap = 1120
+    mgr.revert_unexecuted_context_chunk(req_noop)
+    assert mgr._disagg_prealloc_credit[2] == 96
+    req_noop.py_ctx_pre_resize_cap = 1120
+    assert mgr.revert_allocate_context(req_noop)
+    assert mgr._disagg_prealloc_credit[2] == 96
+
+    # Partial shrink deducts exactly old_cap - new_cap so capacity - credit == logical_capacity.
+    kv_part = _FakeKvCache(capacity=1120, history_length=512, tokens_per_block=128)
+    mgr.kv_cache_map[3] = kv_part
+    mgr._disagg_prealloc_credit[3] = 96
+    req_part = _make_req(3, 1024, 1024)
+    req_part.py_ctx_pre_resize_cap = 1050
+    mgr.revert_unexecuted_context_chunk(req_part)
+    assert kv_part.capacity == 1050 and mgr._disagg_prealloc_credit[3] == 26
+    req_part.py_ctx_pre_resize_cap = 1024
+    assert mgr.revert_allocate_context(req_part)
+    assert kv_part.capacity == 1024 and 3 not in mgr._disagg_prealloc_credit
+
+    # Drop path (history_length > pre_cap) clears credit via drop_context_allocation.
+    kv_drop = _FakeKvCache(capacity=1120, history_length=1024, tokens_per_block=128)
+    mgr.kv_cache_map[4] = kv_drop
+    mgr._disagg_prealloc_credit[4] = 96
+    dropped: list[int] = []
+
+    def _drop(r) -> None:
+        dropped.append(r.py_request_id)
+        mgr._clear_deferred_tracking(r.py_request_id)
+        mgr.kv_cache_map.pop(r.py_request_id, None)
+
+    mgr.drop_context_allocation = _drop
+    req_drop = _make_req(4, 1024, 1024)
+    req_drop.py_ctx_pre_resize_cap = 512
+    assert not mgr.revert_allocate_context(req_drop)
+    assert dropped == [4] and 4 not in mgr._disagg_prealloc_credit
 
 
 @pytest.mark.cpu_only
