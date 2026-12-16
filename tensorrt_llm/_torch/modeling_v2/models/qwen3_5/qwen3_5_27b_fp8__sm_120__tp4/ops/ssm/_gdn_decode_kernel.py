@@ -13,6 +13,7 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 from ._fla.utils import custom_device_ctx
 
@@ -132,7 +133,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
             # Apply softplus with numerical stability
             softplus_x = tl.where(
                 beta_x <= softplus_threshold,
-                (1.0 / softplus_beta) * tl.log(1.0 + tl.exp(beta_x)),
+                (1.0 / softplus_beta) * libdevice.log1p(tl.exp(beta_x)),
                 x,
             )
             b_g = -tl.exp(b_A_log) * softplus_x

@@ -108,28 +108,73 @@ class CachedReplay(OpWrapper):
         prev_num_accepted_tokens: torch.Tensor,
         history_size: int,
         replay_value_tile: Optional[int] = None,
+        *,
+        scale: Optional[float] = None,
+        use_qk_l2norm_in_kernel: bool = False,
+        replay_indices: Optional[torch.Tensor] = None,
         **launch_kwargs,
     ) -> torch.Tensor:
-        """The stock launch with the widest value tile (``block_v=128``); ``replay_value_tile`` is ignored. The caller
-        passes the same ``ssm_states`` copy it gave `__call__`, since the call commits into it."""
-        return fused_recurrent_gated_delta_rule_cached_replay_update(
-            q,
-            k,
-            v,
-            g,
-            beta,
-            ssm_states,
-            state_indices,
-            old_u,
-            old_k,
-            old_G,
-            None,
-            cache_buf_idx,
-            prev_num_accepted_tokens,
-            history_size,
-            replay_value_tile=None,
-            **{**launch_kwargs, "block_v": 128},
-        )
+        """Plain PyTorch in fp64, independent of the fused kernel. Per request: the state at the current position is
+        the checkpoint decayed by the history's total gate plus the history's rank-one updates
+        (``exp(G_last - G_j) * u_j k_j^T``); the ``T`` new tokens then run the gated delta rule recurrence from it.
+        Like `__call__` it writes the new updates, keys and cumulative gates into the history (a step that overflows
+        ``history_size`` starts the other buffer and commits the replayed state into ``ssm_states``) and returns
+        the output. The caller passes the same copies it gave `__call__`. ``replay_value_tile`` and the launch
+        keywords do not change the result and are ignored; fused gating (``A_log``) is not supported here."""
+        assert launch_kwargs.get("A_log") is None, "the reference takes explicit gates"
+        N, T, H, K = k.shape
+        HV, V = v.shape[2], v.shape[3]
+        group = HV // H
+        scale = K**-0.5 if scale is None else scale
+        replay = state_indices if replay_indices is None else replay_indices
+        out = torch.zeros(N, T, HV, V, dtype=torch.float64, device=q.device)
+        for n in range(N):
+            slot = int(state_indices[n])
+            if slot < 0:
+                continue
+            r = int(replay[n])
+            pnat = int(prev_num_accepted_tokens[r])
+            buf = int(cache_buf_idx[r])
+            is_write = pnat + T > history_size
+            w_buf, w_off = (1 - buf, 0) if is_write else (buf, pnat)
+            # The kernel rounds the normalized keys and scaled queries to the input dtype; the history keeps them.
+            if use_qk_l2norm_in_kernel:
+                kn = k[n].float() * (k[n].float().pow(2).sum(-1, keepdim=True) + 1e-6).rsqrt()
+                qn = q[n].float() * (q[n].float().pow(2).sum(-1, keepdim=True) + 1e-6).rsqrt() * scale
+            else:
+                kn, qn = k[n].float(), q[n].float() * scale
+            kn, qn = kn.to(k.dtype), qn.to(q.dtype)
+            kt_all = kn.double().repeat_interleave(group, dim=1)  # [T, HV, K]
+            qt_all = qn.double().repeat_interleave(group, dim=1)
+            gates, betas, vals = g[n].double(), beta[n].double(), v[n].double()
+
+            hist_G = old_G[r, buf, :, :pnat].double()  # [HV, pnat]
+            g_start = hist_G[:, pnat - 1] if pnat > 0 else torch.zeros(HV, dtype=torch.float64, device=q.device)
+            state = ssm_states[slot].double() * g_start.exp()[:, None, None]  # [HV, V, K]
+            if pnat > 0:
+                hist_u = old_u[r, buf, :pnat].double()  # [pnat, HV, V]
+                hist_k = old_k[r, buf, :pnat].double().repeat_interleave(group, dim=1)  # [pnat, HV, K]
+                decay = (g_start[:, None] - hist_G).exp()  # [HV, pnat]
+                state = state + torch.einsum("hj,jhv,jhk->hvk", decay, hist_u, hist_k)
+            replayed = state.clone()
+
+            updates = torch.empty(T, HV, V, dtype=torch.float64, device=q.device)
+            for t in range(T):
+                state = state * gates[t].exp()[:, None, None]
+                kt = kt_all[t]
+                update = betas[t][:, None] * (vals[t] - torch.einsum("hvk,hk->hv", state, kt))
+                state = state + update[:, :, None] * kt[:, None, :]
+                out[n, t] = torch.einsum("hvk,hk->hv", state, qt_all[t])
+                updates[t] = update
+            local_G = gates.cumsum(0).t()  # [HV, T]
+            old_u[r, w_buf, w_off : w_off + T] = updates.to(old_u.dtype)
+            old_k[r, w_buf, w_off : w_off + T] = kn.to(old_k.dtype)
+            old_G[r, w_buf, :, w_off : w_off + T] = (local_G if is_write else g_start[:, None] + local_G).to(
+                old_G.dtype
+            )
+            if is_write:
+                ssm_states[slot] = replayed.to(ssm_states.dtype)
+        return out.to(q.dtype)
 
     def is_valid(self, q, k, v, g, beta, ssm_states, *args, replay_value_tile=None, **kw) -> None:
         assert q.shape[-1] == 128 and v.shape[-1] == 128, (

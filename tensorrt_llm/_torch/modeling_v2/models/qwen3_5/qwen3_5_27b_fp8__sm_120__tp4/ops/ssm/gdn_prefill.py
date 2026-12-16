@@ -76,7 +76,8 @@ class GdnPrefill(OpWrapper):
             initial_state=state_pool,
             initial_state_indices=state_indices,
             inplace_indexed_state_update=True,
-            output_final_state=True,
+            # The indexed kernel updates the pool in place; gathering the slots back would copy them for nothing.
+            output_final_state=False,
             cu_seqlens=cu_seqlens,
             use_qk_l2norm_in_kernel=use_qk_l2norm,
         )

@@ -25,7 +25,9 @@ _SEEDED = {}
 def _chunk_indices_from_lens(lens, chunk_size: int, like: torch.Tensor) -> torch.Tensor:
     n_chunks = [-(-n // chunk_size) for n in lens]
     indices = torch.cat([torch.arange(n) for n in n_chunks])
-    host = torch.stack([indices.eq(0).cumsum(0) - 1, indices], 1).to(torch.int64)
+    # Each chunk carries the index of its own sequence; an empty sequence owns no chunk but keeps its index.
+    seq = torch.repeat_interleave(torch.arange(len(n_chunks)), torch.tensor(n_chunks))
+    host = torch.stack([seq, indices], 1).to(torch.int64)
     if like.is_cuda:
         host = maybe_pin_memory(host)
     return host.to(like.device, non_blocking=True).to(like.dtype)
@@ -38,7 +40,7 @@ def _chunk_offsets_from_lens(lens, chunk_size: int, like: torch.Tensor) -> torch
     return host.to(like.device, non_blocking=True).to(like.dtype)
 
 
-def seed_chunk_plan(cu_seqlens: torch.Tensor, lens, chunk_sizes=(16, 64)) -> None:
+def seed_chunk_plan(cu_seqlens: torch.Tensor, lens, chunk_sizes=(16, 32, 64)) -> None:
     """Precompute ``prepare_chunk_indices`` and ``prepare_chunk_offsets`` of ``cu_seqlens`` for ``bt`` in
     ``chunk_sizes`` from the host lengths ``lens`` (one int per sequence). Keeps only the latest step's plan."""
     _SEEDED.clear()
@@ -54,10 +56,10 @@ def prepare_chunk_indices(cu_seqlens: torch.LongTensor, chunk_size: int) -> torc
     seeded = _SEEDED.get(id(cu_seqlens))
     if seeded is not None and seeded[0] is cu_seqlens and chunk_size in seeded[1]:
         return seeded[1][chunk_size]
-    indices = torch.cat(
-        [torch.arange(n) for n in triton.cdiv(prepare_lens(cu_seqlens), chunk_size).tolist()]
-    )
-    return torch.stack([indices.eq(0).cumsum(0) - 1, indices], 1).to(cu_seqlens)
+    n_chunks = triton.cdiv(prepare_lens(cu_seqlens), chunk_size).tolist()
+    indices = torch.cat([torch.arange(n) for n in n_chunks])
+    seq = torch.repeat_interleave(torch.arange(len(n_chunks)), torch.tensor(n_chunks))
+    return torch.stack([seq, indices], 1).to(cu_seqlens)
 
 
 @tensor_cache

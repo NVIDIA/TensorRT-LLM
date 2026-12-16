@@ -5,6 +5,7 @@
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 
 @triton.jit
@@ -26,7 +27,7 @@ def _gating_kernel(
     blk_a = tl.load(a + i_b * stride_a_row + head_off, mask=mask)
     blk_bias = tl.load(dt_bias + head_off, mask=mask)
     x = blk_a.to(tl.float32) + blk_bias.to(tl.float32)
-    softplus_x = tl.where(beta * x <= threshold, (1 / beta) * tl.log(1 + tl.exp(beta * x)), x)
+    softplus_x = tl.where(beta * x <= threshold, (1 / beta) * libdevice.log1p(tl.exp(beta * x)), x)
     blk_g = -tl.exp(blk_A_log.to(tl.float32)) * softplus_x
     tl.store(g + i_b * NUM_HEADS + head_off, blk_g.to(g.dtype.element_ty), mask=mask)
 

@@ -43,19 +43,27 @@ def test_update_matches_reference(cell):
     want_x, want_pool = causal_conv1d_update.reference(
         x.clone(), pool, weight, None, True, None, idx, -1
     )
-    got_x = x.clone()
+    # The kernel reads and writes the projection in place, with the projection's row stride.
+    got_proj = proj.clone()
+    got_x = got_proj[:, :DIM]
+    assert got_x.stride(0) == QKVZ_DIM
     got_pool = pool.clone()
     causal_conv1d_update(got_x, got_pool, weight, None, True, None, idx, -1)
     torch.testing.assert_close(got_x, want_x)
     assert torch.equal(got_pool, want_pool)
+    assert torch.equal(got_proj[:, DIM:], proj[:, DIM:]), "the unused projection suffix was written"
 
 
+@pytest.mark.parametrize("strided", [False, True], ids=["dense", "projection-slice"])
 @pytest.mark.parametrize("cell", causal_conv1d_fwd.CELLS, ids=lambda c: c.why)
-def test_fwd_matches_reference(cell):
+def test_fwd_matches_reference(cell, strided):
     seqlens, init = cell.spec["seqlens"], cell.spec["init"]
     T, n = sum(seqlens), len(seqlens)
-    x = _rnd(T, DIM, seed=4)
-    x_t = x.t()  # channel-last [dim, T]
+    # The production input is `proj[:, :DIM].t()` of a wider projection: token stride QKVZ_DIM, not DIM.
+    proj = _rnd(T, QKVZ_DIM if strided else DIM, seed=4)
+    proj_before = proj.clone()
+    x_t = proj[:, :DIM].t()  # channel-last [dim, T]
+    assert (x_t.stride(1) == QKVZ_DIM) == strided
     weight = _rnd(DIM, W, seed=5, scale=0.5)
     states = _rnd(16, DIM, W - 1, seed=6)
     qsl = torch.tensor(
@@ -72,3 +80,4 @@ def test_fwd_matches_reference(cell):
     causal_conv1d_fwd(x_t, weight, None, got_states, qsl, cache, has_init, True, -1, out_t)
     torch.testing.assert_close(out_t, want_out)
     assert torch.equal(got_states, want_states)
+    assert torch.equal(proj, proj_before), "the input projection was written"

@@ -57,6 +57,36 @@ def test_gating_matches_reference():
     )
 
 
+def test_gating_keeps_the_negative_softplus_tail():
+    """1 + exp(-20) rounds to 1 in fp32, which a naive log(1 + exp(x)) turns into no decay at all."""
+    d = _make(0, (4,), 4, 12, 128, 128)
+    d["a"].fill_(-20.0)
+    d["dt_bias"].zero_()
+    d["A_log"].fill_(18.0)
+    got = gdn_gating(d["A_log"], d["a"], d["dt_bias"]).double()
+    want = gdn_gating_reference(d["A_log"], d["a"], d["dt_bias"])
+    assert want.abs().min() > 0.1  # about -0.1353
+    torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-6)
+
+
+def test_decode_decays_the_state_at_a_large_negative_gate_input():
+    """a + dt_bias = -18, A_log = 16: the decay is exp(-0.134); a zero key and value isolate it."""
+    d = _make(5, (2, 1), 4, 12, 128, 128, state=False)
+    d["a"].fill_(-18.0)
+    d["dt_bias"].zero_()
+    d["A_log"].fill_(16.0)
+    d["k"].zero_()
+    d["v"].zero_()
+    d["pool"].fill_(1.0)
+    idx = torch.tensor([3, 9], dtype=torch.int32, device=DEV)
+    args = (d["A_log"], d["a"], d["dt_bias"], d["q"], d["k"], d["v"], d["b"])
+    _, want_pool = gdn_decode.reference(*args, d["pool"], idx)
+    pool = d["pool"].clone()
+    gdn_decode(*args, pool, idx)
+    assert want_pool[3].max() < 0.9  # the reference decays
+    torch.testing.assert_close(pool.double(), want_pool, rtol=1e-3, atol=1e-3)
+
+
 @pytest.mark.parametrize("cell", gdn_decode.CELLS, ids=lambda c: c.why)
 def test_decode_matches_reference(cell):
     s = cell.spec
