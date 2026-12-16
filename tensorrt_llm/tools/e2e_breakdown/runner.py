@@ -1150,9 +1150,13 @@ class BreakdownRunner:
         factory, config, rm = self._factory, self._config, self.resource_manager
         size = case.batch_size
         add_kwargs = {}
+        # With SWA scratch reuse, the manager cannot add the draft tokens to a materialized
+        # history. The requests then declare their history, as the decoder's CUDA graph warmup
+        # does, and a sliding-window pool keeps only the window of each request.
         if (
             "materialize_history"
             in inspect.signature(self.kv_cache_manager.add_dummy_requests).parameters
+            and not self.kv_cache_manager.enable_swa_scratch_reuse
         ):
             add_kwargs["materialize_history"] = True
         # The history is cached; the request's one input token comes on top of it.
