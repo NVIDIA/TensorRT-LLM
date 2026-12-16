@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-import pickle
+import pickle  # nosec B403 - only trusted MPI peers and their postprocessing workers
 import struct
 from typing import TYPE_CHECKING, NamedTuple, Protocol
 
