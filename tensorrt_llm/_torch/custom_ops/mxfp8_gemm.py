@@ -366,7 +366,10 @@ class MXFP8GemmUnifiedRunner(TunableRunner):
 
     def tactic_space_key(self) -> tuple[str, ...] | None:
         keys = []
-        if self.runners.keys() & {"cutedsl_splitk", "cutedsl_sm103_ob"} and is_force_deterministic():
+        if (
+            self.runners.keys() & {"cutedsl_splitk", "cutedsl_sm103_ob"}
+            and is_force_deterministic()
+        ):
             keys.append("force_deterministic")
         if "cublaslt" in self.runners:
             keys.extend((str(torch.__version__), str(torch.version.cuda)))
@@ -414,15 +417,13 @@ class MXFP8GemmUnifiedRunner(TunableRunner):
             # A profiling cache written without determinism must not launch non-deterministic
             # Split-K under FORCE_DETERMINISTIC=1; fall back to a deterministic backend.
             return self.forward(inputs, tactic=-1)
-        runner = self.runners[backend]
-        if backend == "cublaslt" and not runner.get_valid_tactics(inputs, None):
+        if backend == "cublaslt" and not self.runners[backend].get_valid_tactics(inputs, None):
             return self.forward(inputs, tactic=-1)
-        if backend == "cutedsl_sm103_ob" and sub_tactic not in runner.get_valid_tactics(
-            inputs, None
-        ):
-            # Revalidate the cached tactic against this GPU allocation and determinism mode.
-            return self.forward(inputs, tactic=-1)
-        return runner(inputs, tactic=sub_tactic)
+        if backend == "cutedsl_sm103_ob":
+            valid = self.runners[backend].get_valid_tactics(inputs, None)
+            if sub_tactic not in valid:
+                return self.forward(inputs, tactic=-1)
+        return self.runners[backend](inputs, tactic=sub_tactic)
 
 
 class CSA2QbMXFP8GemmRunner(MXFP8GemmUnifiedRunner):

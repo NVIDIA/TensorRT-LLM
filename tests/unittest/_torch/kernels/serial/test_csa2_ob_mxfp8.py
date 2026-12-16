@@ -117,8 +117,7 @@ def test_ob_streamk_accuracy_and_graph(ob_inputs, monkeypatch):
     with torch.cuda.graph(graph):
         assert tactic in runner.get_valid_tactics(ob_inputs, None)
         captured = project()
-    row = act[:1].clone()
-    act.copy_(row.expand_as(act))
+    act.copy_(act[:1].clone().expand_as(act))
     ref = runner(ob_inputs)
     graph.replay()
     torch.testing.assert_close(captured, ref, atol=0.02, rtol=0.02)
@@ -132,8 +131,8 @@ def test_ob_streamk_accuracy_and_graph(ob_inputs, monkeypatch):
 
 
 @pytest.mark.parametrize("ob_inputs", [64], indirect=True)
-@pytest.mark.parametrize("nvfp4", [False, True])
-def test_csa2_ob_split_mhc_replay(ob_inputs, nvfp4, monkeypatch):
+@pytest.mark.parametrize("nvfp4,residual_after_wait", [(False, False), (False, True), (True, True)])
+def test_csa2_ob_split_mhc_replay(ob_inputs, nvfp4, residual_after_wait, monkeypatch):
     from tensorrt_llm._torch.attention.backends.sparse.csa2.module import DeepseekV41Attention
     from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
     from tensorrt_llm._torch.modules.mhc.hyper_connection import mHC
@@ -150,7 +149,7 @@ def test_csa2_ob_split_mhc_replay(ob_inputs, nvfp4, monkeypatch):
     ):
         pytest.skip("Requires PDL and a full GB300 launch")
     monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
-    request = Csa2ObMhc(1e-6, residual_after_wait=nvfp4, nvfp4=nvfp4)
+    request = Csa2ObMhc(1e-6, residual_after_wait, nvfp4)
     linear = SimpleNamespace(
         weight=weight,
         weight_scale=weight_scale,
@@ -180,7 +179,7 @@ def test_csa2_ob_split_mhc_replay(ob_inputs, nvfp4, monkeypatch):
             norm,
             norm_eps,
             nvfp4_scale=scale,
-            residual_after_wait=nvfp4,
+            residual_after_wait=residual_after_wait,
         )
         out = result[4]
         return (
@@ -196,7 +195,7 @@ def test_csa2_ob_split_mhc_replay(ob_inputs, nvfp4, monkeypatch):
 
     fused()
     project = DeepseekV41Attention._quantized_o_b
-    cold = Csa2ObMhc(3e-6, nvfp4, nvfp4)
+    cold = Csa2ObMhc(3e-6, residual_after_wait, nvfp4)
     operands = (act, scales.view(torch.uint8), weight, weight_scale.view(torch.uint8))
     if not nvfp4:
         split(project(attn, act, scales), cold.norm_eps)

@@ -3543,7 +3543,7 @@ def test_sm103_h8_module_forward_mxfp8_and_cuda_graph(monkeypatch: pytest.Monkey
             attention_heads=8,
             num_groups=1,
             kv_cache_dtype="fp8_ds_mla",
-            max_positions=64,
+            max_positions=128,
         )
         # Share one cos/sin table as ModelEngine extra_attrs does in production.
         model.inverse_rotary_emb.rotary_cos_sin = model.rotary_emb.rotary_cos_sin
