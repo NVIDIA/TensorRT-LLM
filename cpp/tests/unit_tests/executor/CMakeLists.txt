@@ -152,6 +152,10 @@ endif()
 # NIXL_ROOT, so it is safe to descend unconditionally.
 add_subdirectory(bounce)
 
+# Direct peer copy (nixl_utils/direct/): host tests on a fake CUDA driver and a
+# two-process GPU test.
+add_subdirectory(directPeerCopy)
+
 # Skip MOONCAKE related tests on Rocky8
 set(IS_ROCKY8 FALSE)
 if(EXISTS "/etc/redhat-release")
@@ -182,7 +186,9 @@ if(NIXL_ROOT OR (MOONCAKE_ROOT AND NOT IS_ROCKY8))
     "unit;executor;transfer;gpu")
 
   if(NIXL_ROOT)
-    target_link_libraries(transferAgentTest PRIVATE tensorrt_llm_nixl_wrapper)
+    # NIXL::nixl: the direct peer copy test uses NixlTransferAgent itself.
+    target_link_libraries(transferAgentTest PRIVATE tensorrt_llm_nixl_wrapper
+                                                    NIXL::nixl)
     target_link_libraries(agentCommTest PRIVATE tensorrt_llm_nixl_wrapper)
     target_compile_definitions(transferAgentTest PRIVATE TEST_NIXL_BACKEND=1)
     target_compile_definitions(agentCommTest PRIVATE TEST_NIXL_BACKEND=1)
