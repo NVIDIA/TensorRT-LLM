@@ -583,11 +583,30 @@ public:
             }
         }
 
+        CUresult multicastResult = CUDA_SUCCESS;
+        if (groupRank == 0)
+        {
+            CUmemGenericAllocationHandle multicastAllocationHandle{};
+            multicastResult = cuMulticastCreate(&multicastAllocationHandle, &multicastProp);
+            if (multicastResult == CUDA_SUCCESS)
+            {
+                nvlsHandle->mc_handle = multicastAllocationHandle;
+            }
+        }
+        if (rendezvous)
+        {
+            // Agree on rank 0's allocation before entering the handle broadcast.
+            rendezvous->checkAllocationResult(multicastResult);
+        }
+        else
+        {
+            CUCHECK(multicastResult);
+        }
+
         ScopedShareableHandle multicastHandle(handleType);
         auto& ipcHandle = multicastHandle.value;
         if (groupRank == 0)
         {
-            CUCHECK(cuMulticastCreate(&nvlsHandle->mc_handle, &multicastProp));
             CUCHECK(cuMemExportToShareableHandle(&ipcHandle, nvlsHandle->mc_handle, handleType, 0));
             communicator->bcastMemHandle(&ipcHandle, 0);
         }

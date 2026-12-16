@@ -91,12 +91,12 @@ enum class IpcNvlsRendezvousKind
     kTorchDist,
 };
 
-//! A cuMemCreate failure agreed by every rank before exchanging allocation handles.
+//! An NVLS allocation failure agreed by every rank before exchanging allocation handles.
 class IpcNvlsAllocationError : public std::runtime_error
 {
 public:
     IpcNvlsAllocationError(CUresult result, size_t rank)
-        : std::runtime_error("NVLS cuMemCreate failed on group rank " + std::to_string(rank) + " with CUDA result "
+        : std::runtime_error("NVLS allocation failed on group rank " + std::to_string(rank) + " with CUDA result "
             + std::to_string(static_cast<int>(result)))
         , mResult(result)
     {
