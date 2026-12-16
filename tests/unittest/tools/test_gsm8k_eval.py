@@ -791,9 +791,44 @@ def test_failed_append_does_not_complete_or_corrupt_previous_record(tmp_path, mo
     assert set(ledger.load().completed) == {p.id for p in problems}
 
 
+def test_beam_scale_identity_uses_the_effective_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = "TRTLLM_MODELING_V2_KV_CACHE_SCALES"
+    monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(tmp_path)
+    recipe = tmp_path / "recipe"
+    recipe.mkdir()
+    config = recipe / "config.yaml"
+    config.write_text("max_seq_len: 69632\nbeam_kv_cache_scale_file: scales.json\n")
+    bundled = recipe / "scales.json"
+    override = tmp_path / "scales.json"
+    bundled.write_text('{"draft": 2}')
+    override.write_text('{"draft": 4}')
+    args = eval_gsm8k.build_parser().parse_args(
+        ["--model", "model", "--config", str(config), "--output-dir", "out", "--dataset-dir", "."]
+    )
+    first = eval_gsm8k._managed(args)[0].settings
+    assert first["kv_scales_sha256"] == protocol.sha256_file(bundled)
+    monkeypatch.setenv(key, "scales.json")
+    inherited = eval_gsm8k._managed(args)[0].settings
+    assert inherited["kv_scales_sha256"] == protocol.sha256_file(override)
+    args.server_env = [(key, "recipe/scales.json")]
+    explicit = eval_gsm8k._managed(args)[0].settings
+    assert explicit["kv_scales_sha256"] == first["kv_scales_sha256"]
+    assert "recipe/scales.json" not in json.dumps(explicit)
+    bundled.unlink()
+    with pytest.raises(runner.EvaluationError, match="cannot read KV-cache scales") as exc:
+        eval_gsm8k._managed(args)
+    assert "recipe/scales.json" not in str(exc.value)
+
+
 def test_managed_environment_values_are_private_and_rotation_resumes(tmp_path, monkeypatch, capfd):
     config = tmp_path / "config.yaml"
-    config.write_text("max_batch_size: 1\nmax_seq_len: 69632\n")
+    monkeypatch.delenv("TRTLLM_MODELING_V2_KV_CACHE_SCALES", raising=False)
+    config.write_text("max_batch_size: 1\nmax_seq_len: 69632\nbeam_kv_cache_scale_file: kv.json\n")
+    scales = tmp_path / "kv.json"
+    scales.write_text('{"draft": 2}')
     output = tmp_path / "results"
     problems = [_problem(0), _problem(1)]
     monkeypatch.setattr(protocol, "load_problems", lambda *args: (problems, {}))
@@ -856,13 +891,14 @@ def test_managed_environment_values_are_private_and_rotation_resumes(tmp_path, m
         )
         == 2
     )
+    # Reject a calibration change before launching another server or reusing replies.
+    scales.write_text('{"draft": 4}')
+    rotated = ["--server-env", "MODE=second", "--server-env", "HF_TOKEN=fake-new-secret"]
+    assert eval_gsm8k.main(common + rotated) == 2
+    assert len(launches) == 1
+    scales.write_text('{"draft": 2}')
     # Reordering overrides and rotating their values preserve the resume identity.
-    assert (
-        eval_gsm8k.main(
-            common + ["--server-env", "MODE=second", "--server-env", "HF_TOKEN=fake-new-secret"]
-        )
-        == 0
-    )
+    assert eval_gsm8k.main(common + rotated) == 0
     manifest = json.loads((output / "run_manifest.json").read_text())
     assert manifest["identity_sha256"] == first["identity_sha256"]
     assert manifest["attempts"][1]["already_completed"] == 1
@@ -875,6 +911,7 @@ def test_managed_environment_values_are_private_and_rotation_resumes(tmp_path, m
     assert all(item["server_env_names"] == ["HF_TOKEN", "MODE"] for item in settings)
     assert all("server_env" not in item for item in settings)
     captured = capfd.readouterr()
+    assert "use a fresh output directory" in captured.err
     persisted = "".join(path.read_text() for path in output.iterdir()) + captured.out + captured.err
     for secret in (
         "fake-old-secret",
