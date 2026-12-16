@@ -4329,6 +4329,10 @@ void StorageManager::shrinkPoolGroup(CacheLevel level, PoolGroupIndex pgIdx, Slo
 
     // Mark the allocator for shrink.
     allocator.prepareForShrink(newNumSlots);
+    // Eviction and free-slot preparation below throw OutOfPagesError when the held pages have nowhere to
+    // go, and the executor only logs that. Roll the allocator back on any throw so the group keeps its
+    // full size and a later shrink to another target can finish (https://nvbugs/6962922).
+    auto rollbackShrink = FuncGuard([&allocator]() { allocator.abortShrink(); });
 
     // Calculate minimum number of lowest-priority pages to evict.
     // Need numEvictedOverflowSlots because evicted overflow pages won't become free,
@@ -4378,6 +4382,7 @@ void StorageManager::shrinkPoolGroup(CacheLevel level, PoolGroupIndex pgIdx, Slo
 
     // Finalize shrink and resize pools.
     allocator.finishShrink();
+    rollbackShrink.cancel();
     pg.resizePools(newNumSlots, localityDomainId);
 }
 

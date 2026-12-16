@@ -226,6 +226,9 @@ public:
     void expand(SlotCount newNumSlots);
     void prepareForShrink(SlotCount newNumSlots);
     bool finishShrink();
+    //! Undo prepareForShrink() when the shrink cannot be finished: the capacity stays, the target goes
+    //! back to it, and the free slots parked in overflow become usable again. No-op without a shrink.
+    void abortShrink();
 
     [[nodiscard]] bool shrinkInProgress() const noexcept
     {

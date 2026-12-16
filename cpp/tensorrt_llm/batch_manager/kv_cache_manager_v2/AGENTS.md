@@ -458,7 +458,11 @@ physically duplicate the whole prompt; ownership splits at the prompt tail:
   construction gave each group. Floors never drop. `needAdjustment()` allows one
   `adjust()` per target-ratio generation, which `tryUpdateTargetRatios()` and
   setting the targets bump; `adjust()` records its attempt even when it throws, so
-  a target the pools cannot reach waits for the next recompute.
+  a target the pools cannot reach waits for the next recompute. A shrink that
+  throws after `SlotAllocator::prepareForShrink()` (eviction under pressure raises
+  `OutOfPagesError`) rolls the allocator back with `abortShrink()`: left
+  mid-shrink, the group handed out only ids below the failed target and the next
+  shrink to a higher one failed `finishShrink()` (https://nvbugs/6962922).
 - `NodeRef` is a stable `std::list` iterator, but only within the exact
   `LRUEvictionPolicy` that issued it. Iterators from different lists are not
   comparable or interchangeable.

@@ -319,6 +319,23 @@ bool SlotAllocator::finishShrink()
     throw std::runtime_error("SlotAllocator::finishShrink: cannot finish shrink yet");
 }
 
+void SlotAllocator::abortShrink()
+{
+    TLLM_CHECK_DEBUG(check());
+    // A shrink left in progress keeps the target below the capacity: allocate() then issues only ids
+    // below the target while numSlots() reports the capacity, and the slots parked in overflow are
+    // free but unusable. A later shrink to a target above this one counts those parked slots against
+    // its own overflow and fails finishShrink(). So the parked slots go back to the recycle queue, after
+    // the ready prefix: scrubEvents() checks their release events like those of any recycled slot.
+    for (auto& s : mOverflowSlots)
+    {
+        mRecycledSlots.push_back(std::move(s));
+    }
+    mOverflowSlots.clear();
+    mTargetCapacity = mCapacity;
+    TLLM_CHECK_DEBUG(check());
+}
+
 std::vector<SlotId> SlotAllocator::getSlotsBlockingShrink() const
 {
     std::vector<SlotId> result;
