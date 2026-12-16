@@ -47,9 +47,9 @@ def test_mxfp8_decode_replay(monkeypatch: pytest.MonkeyPatch) -> None:
     # A 2048-entry physical stride must not change the logical SWA boundary.
     for tokens, width, expected, dynamic in (
         (257, 128, kernels.SparseMlaSwa128SM103, False),
-        (511, 129, kernels.SparseMlaAttentionSM103V4, False),
-        (512, 512, kernels.SparseMlaAttentionSM103V4, True),
-        (513, 640, kernels.SparseMlaAttentionSM103V4, True),
+        (511, 129, kernels.SparseMlaGlobalSM103, False),
+        (512, 512, kernels.SparseMlaGlobalSM103, True),
+        (513, 640, kernels.SparseMlaGlobalSM103, True),
     ):
         q = randn(tokens, 64, 512).to(fp8)
         indices = torch.randint(
