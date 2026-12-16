@@ -79,10 +79,10 @@ from tensorrt_llm._torch.speculative.utils import (
 from tensorrt_llm._utils import global_mpi_rank, global_mpi_size, mpi_barrier, mpi_comm
 from tensorrt_llm.executor._load_balance_env import LAUNCH_QUEUES_ENV, configure_moe_launch_queues
 from tensorrt_llm.executor.base_worker import _init_hf_modules
+from tensorrt_llm.executor.mpi_session import MpiPoolSession, set_mpi_session_cpp
 from tensorrt_llm.executor.utils import create_mpi_comm_session, get_spawn_proxy_process_env
 from tensorrt_llm.llmapi.llm_args import LoadFormat, TorchLlmArgs, update_llm_args_with_extra_dict
 from tensorrt_llm.llmapi.llm_utils import ModelLoader
-from tensorrt_llm.llmapi.mpi_session import MpiPoolSession, set_mpi_session_cpp
 from tensorrt_llm.llmapi.utils import configure_cpu_affinity
 from tensorrt_llm.logger import logger
 from tensorrt_llm.sampling_params import SamplingParams
