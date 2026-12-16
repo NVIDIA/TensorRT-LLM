@@ -3863,17 +3863,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
 
     def _sparse_schedule_inputs(
         self, owner: int, sparse_block: int
-    ) -> (
-        tuple[
-            torch.Tensor,
-            torch.Tensor,
-            torch.Tensor,
-            torch.Tensor,
-            torch.Tensor,
-            tuple[int, int, int, int, int, int, bool, bool],
-        ]
-        | None
-    ):
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, tuple] | None:
         """``(pages, table, counts, row_requests, blocks, serial)`` of ``owner``'s sparse
         logits schedule for this forward, or None when the paged sparse path is unavailable."""
         from tensorrt_llm.deep_gemm import get_num_sms

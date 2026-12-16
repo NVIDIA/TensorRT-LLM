@@ -15,6 +15,7 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2 import (
     decode_select,
     fp4_paged_sparse_mqa_logits,
 )
+from tensorrt_llm._torch.attention.backends.sparse.csa2 import metadata as csa2_metadata
 from tensorrt_llm._torch.attention.backends.sparse.csa2.decode_select import fused_decode_select_
 from tensorrt_llm._torch.attention.backends.sparse.csa2.indexer import CSA2Indexer
 from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Layout
@@ -53,10 +54,7 @@ def test_sparse_mqa_dispatch_guard(
     monkeypatch: pytest.MonkeyPatch, rows: int, blocks: int, block_size: int, sms: int, native: bool
 ) -> None:
     q = torch.empty((rows, 32, 64), dtype=torch.int8, device="meta")
-    scales = torch.empty((rows, 32), dtype=torch.int32, device="meta")
-    weights = torch.empty((rows, 32), dtype=torch.bfloat16, device="meta")
     pages = torch.empty((1, 64, 1, 68), dtype=torch.uint8, device="meta")
-    schedule = torch.empty(16, dtype=torch.uint8, device="meta")
     op = Mock(return_value=q)
     monkeypatch.setattr(
         torch.ops.trtllm, "csa2_fp4_paged_sparse_mqa_logits_sm103", op, raising=False
@@ -67,7 +65,7 @@ def test_sparse_mqa_dispatch_guard(
         sys.modules, "tensorrt_llm.deep_gemm", SimpleNamespace(get_num_sms=lambda: sms)
     )
     result = fp4_paged_sparse_mqa_logits.try_fp4_paged_sparse_mqa_logits(
-        q, scales, pages, weights, schedule, blocks, block_size
+        q, q, pages, q, q, blocks, block_size
     )
     assert result is (q if native else None)
     assert op.call_count == int(native)
@@ -100,16 +98,16 @@ def test_candidate_bucketed_topk_graph(
 
     monkeypatch.setattr(cand_bucketed_topk, "try_cand_bucketed_topk_", dispatch)
     if (width, k) == (4096, 512):
-        # Compile each CuTe fallback only once.
         short_visible = torch.full_like(visible[:1], 64)
-        fused_decode_select_(logits[:1], valid[:1, :1], short_visible, out[:1], 64)
-        assert calls.pop() is False
-        torch.testing.assert_close(out[0, :64], torch.arange(64, device=device, dtype=torch.int32))
-        assert (out[0, 64:] == -1).all()
-        fused_decode_select_(
-            logits[:1].repeat(1, 2), valid[:1].repeat(1, 2), short_visible, out[:1], 64
-        )
-        assert calls.pop() is False
+        for scores, backed in (
+            (logits[:1], valid[:1, :1]),
+            (logits[:1].repeat(1, 2), valid[:1].repeat(1, 2)),
+        ):
+            out[:1].fill_(-2)
+            fused_decode_select_(scores, backed, short_visible, out[:1], 64)
+            assert calls.pop() is False
+            assert out[0, :64].tolist() == list(range(64))
+            assert (out[0, 64:] == -1).all()
     fused_decode_select_(logits, valid, visible, out, 64)
     assert calls == [True]
     graph = torch.cuda.CUDAGraph()
@@ -137,11 +135,7 @@ def test_candidate_bucketed_topk_graph(
 def test_fp4_paged_sparse_mqa_logits_graph(
     sm103: None, monkeypatch: pytest.MonkeyPatch, enable_pdl: str
 ) -> None:
-    from tensorrt_llm.deep_gemm import get_num_sms, get_paged_sparse_mqa_logits_metadata
-
     monkeypatch.setenv("TRTLLM_ENABLE_PDL", enable_pdl)
-    num_sms = get_num_sms()
-    assert num_sms in (148, 152)
     torch.manual_seed(103)
     device = "cuda"
     rows, blocks, page_rows, sparse_block = 1025, 2048, 64, 8
@@ -171,6 +165,16 @@ def test_fp4_paged_sparse_mqa_logits_graph(
     positions = (ids[..., None] * sparse_block + cols[:sparse_block].to(torch.int32)).flatten(1)
     layout = CSA2Layout((1, 1), (0,), (0, 1), 0, candidate_topk_blocks=blocks)
     indexer = CSA2Indexer(layout, 1, 32, 128)
+    metadata = object.__new__(csa2_metadata.CSA2TrtllmMetadata)
+    metadata.kv_cache_manager = None
+    metadata.is_cuda_graph = enable_pdl == "1"
+    metadata.csa2_kv_sources = {1: 0}
+    metadata.csa2_indexer_k_cache = pages
+    metadata.csa2_indexer_block_table = table
+    metadata.csa2_decode_row_requests = requests
+    metadata.csa2_candidate_blocks = {0: ids}
+    metadata.csa2_candidate_counts = {0: counts}
+    csa2_metadata.csa2_side_stream(q.device)
     native_calls = []
     mapped_calls = []
     native_score = fp4_paged_sparse_mqa_logits.try_fp4_paged_sparse_mqa_logits
@@ -190,12 +194,14 @@ def test_fp4_paged_sparse_mqa_logits_graph(
     monkeypatch.setattr(decode_select, "sm103_sparse_topk_blocks_", mapped_topk)
 
     def score() -> tuple[torch.Tensor, torch.Tensor]:
-        schedule = get_paged_sparse_mqa_logits_metadata(
-            counts, table, requests, page_rows, ids, q.dtype, sparse_block
-        )
-        logits = indexer._sparse_candidate_logits(
-            q, scales, weights, ids, paged=(pages, table, counts, requests, schedule)
-        )
+        metadata.__dict__["_csa2_sparse_schedules"] = {}
+        prebuilt = enable_pdl == "1" and torch.cuda.is_current_stream_capturing()
+        if prebuilt:
+            metadata.prebuild_sparse_schedule(0, sparse_block)
+        paged = metadata.prepare_sparse_indexer(1, sparse_block)
+        assert paged is not None
+        assert not prebuilt or metadata.__dict__["_csa2_sparse_schedules"][0][2] is not None
+        logits = indexer._sparse_candidate_logits(q, scales, weights, ids, paged=paged)
         output = torch.empty((rows, layout.index_topk), device=device, dtype=torch.int32)
         return logits, indexer._select_mapped_logits(
             logits, positions, output, counts, False, sparse_blocks=ids
