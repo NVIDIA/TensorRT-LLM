@@ -8,23 +8,21 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from tensorrt_llm._torch.attention.backends.sparse.csa2 import block_select
+from tensorrt_llm._torch.attention.backends.sparse.csa2 import block_select, sm103_support
 from tensorrt_llm._torch.attention.backends.sparse.csa2 import indexer as csa2_indexer
 from tensorrt_llm._torch.attention.backends.sparse.csa2 import metadata as csa2_metadata
 from tensorrt_llm._torch.attention.backends.sparse.csa2.indexer import CSA2Indexer
 from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Layout, CSA2Params
-from tensorrt_llm._torch.attention.backends.sparse.csa2.sm103_support import (
-    DISABLE_SM103_INDEXER_ENV,
-    sm103_indexer_disabled,
-)
 
 from . import _utils
 from ._utils import _paged_decode_batch, _replay_paged_decode
 
-requires_sm103 = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
-    reason="Native CSA2 BlockSelect requires SM103",
-)
+
+def _prepare_sm103(monkeypatch: pytest.MonkeyPatch, *, require_native: bool = True) -> None:
+    monkeypatch.delenv(sm103_support.DISABLE_SM103_INDEXER_ENV, raising=False)
+    monkeypatch.setattr(block_select, "_SM103_AT_LOAD", {})
+    if require_native and not block_select.sm103_block_select_available(torch.device("cuda")):
+        pytest.skip("Native BlockSelect requires SM103 and an sm_103a build")
 
 
 def _tie_only(old, new, scores):
@@ -59,6 +57,8 @@ def test_block_select_matches_topk_decode(monkeypatch, next_n, graph_width):
         pytest.skip("SM103 mid-batch graph dispatch requires SM103")
     torch.manual_seed(4401 + next_n)
     # The 128K graph hits the native 64-row boundary. At 1M, use a batch above the CuTe minimum.
+    if graph_width:
+        _prepare_sm103(monkeypatch, require_native=graph_width == 1 << 17)
     if graph_width == 1 << 17:
         monkeypatch.setattr(_utils, "_DECODE_REQUESTS", 16)
     batch = _paged_decode_batch(next_n, (4100, 1000))
@@ -66,8 +66,6 @@ def test_block_select_matches_topk_decode(monkeypatch, next_n, graph_width):
     rows, width = batch.rows, batch.width
     native_launches = []
     if graph_width:
-        monkeypatch.delenv(DISABLE_SM103_INDEXER_ENV, raising=False)
-        monkeypatch.setattr(block_select, "_SM103_AT_LOAD", {})
         # A graph can reserve a long context while the current visible rows are short.
         metadata.csa2_global_max_positions[0] = graph_width
         op = torch.ops.trtllm.csa2_block_select_sm103
@@ -173,10 +171,12 @@ def test_block_select_dispatch_uses_tensor_device(monkeypatch):
     sm103, sm100, sm90 = (torch.device(f"cuda:{i}") for i in range(3))
     capabilities = {sm103: (10, 3), sm100: (10, 0), sm90: (9, 0)}
     monkeypatch.setattr(torch.ops.trtllm, "csa2_block_select_sm103", object(), raising=False)
-    monkeypatch.setattr(block_select, "_SM103_AT_LOAD", {})
-    probe = Mock(side_effect=lambda index: index == sm103.index and not sm103_indexer_disabled())
+    _prepare_sm103(monkeypatch, require_native=False)
+    probe = Mock(
+        side_effect=lambda index: index == sm103.index
+        and not sm103_support.sm103_indexer_disabled()
+    )
     monkeypatch.setattr(block_select, "sm103_indexer_supported", probe)
-    monkeypatch.delenv(DISABLE_SM103_INDEXER_ENV, raising=False)
     monkeypatch.setattr(torch.cuda, "get_device_capability", capabilities.__getitem__)
     # At this width a non-publishing selector requires its native implementation.
     args = (512, 786440, 512, 0)
@@ -189,14 +189,13 @@ def test_block_select_dispatch_uses_tensor_device(monkeypatch):
     assert block_select.block_select_backend(1280, 498304, 512, 0, sm103) == "cute"
     assert block_select.sm103_block_select_available(sm103, at_load=True)
     probe.reset_mock()
-    monkeypatch.setenv(DISABLE_SM103_INDEXER_ENV, "1")
+    monkeypatch.setenv(sm103_support.DISABLE_SM103_INDEXER_ENV, "1")
     assert block_select.block_select_backend(256, 786440, 512, 0, sm103) == "sm103"
     probe.assert_not_called()
     monkeypatch.setattr(block_select, "_SM103_AT_LOAD", {})
     assert block_select.block_select_backend(*args, sm103) is None
 
 
-@requires_sm103
 @pytest.mark.parametrize(
     "rows,width,publish_k",
     [(64, 131061, 2048), (192, 16421, 0), (1024, 4133, 0)],
@@ -204,9 +203,8 @@ def test_block_select_dispatch_uses_tensor_device(monkeypatch):
 )
 @torch.inference_mode()
 def test_sm103_block_select_exact_with_fallback(monkeypatch, rows, width, publish_k):
-    monkeypatch.setattr(block_select, "_SM103_AT_LOAD", {})
+    _prepare_sm103(monkeypatch)
     device = torch.device("cuda")
-    monkeypatch.delenv(DISABLE_SM103_INDEXER_ENV, raising=False)
     monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
     assert block_select.sm103_block_select_supported(rows, width, 512, publish_k, device)
     native_op = Mock(wraps=torch.ops.trtllm.csa2_block_select_sm103)
@@ -254,7 +252,7 @@ def test_sm103_block_select_exact_with_fallback(monkeypatch, rows, width, publis
     def check_exact():
         native = [t.clone() for t in results]
         with monkeypatch.context() as patch:
-            patch.setenv(DISABLE_SM103_INDEXER_ENV, "1")
+            patch.setenv(sm103_support.DISABLE_SM103_INDEXER_ENV, "1")
             launch(expect_native=False)  # A fallback layer overwrites the same buffers.
         for actual, expected in zip(results, native):
             assert torch.equal(actual, expected)
@@ -285,9 +283,9 @@ def test_sm103_block_select_exact_with_fallback(monkeypatch, rows, width, publis
         check_exact()
 
 
-@requires_sm103
 @torch.inference_mode()
-def test_sm103_block_select_coarse_visible_tail():
+def test_sm103_block_select_coarse_visible_tail(monkeypatch):
+    _prepare_sm103(monkeypatch)
     device = "cuda"
     width = (1 << 18) + 1  # The last visible position starts a new 128-position group.
     storage = torch.full((1, width + 127), -torch.inf, dtype=torch.float32, device=device)
@@ -322,11 +320,9 @@ def test_sm103_block_select_coarse_visible_tail():
     assert torch.equal(output[0], expected)
 
 
-@requires_sm103
 @torch.inference_mode()
 def test_sm103_block_select_zero_publication_budget(monkeypatch):
-    monkeypatch.setattr(block_select, "_SM103_AT_LOAD", {})
-    monkeypatch.delenv(DISABLE_SM103_INDEXER_ENV, raising=False)
+    _prepare_sm103(monkeypatch)
     native_op = Mock(wraps=torch.ops.trtllm.csa2_block_select_sm103)
     monkeypatch.setattr(torch.ops.trtllm, "csa2_block_select_sm103", native_op)
     rows, width, device = 64, 512, "cuda"
