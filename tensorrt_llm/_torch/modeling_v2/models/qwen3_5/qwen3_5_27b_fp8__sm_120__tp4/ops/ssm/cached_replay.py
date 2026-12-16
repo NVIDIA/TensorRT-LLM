@@ -120,8 +120,9 @@ class CachedReplay(OpWrapper):
         Like `__call__` it writes the new updates, keys and cumulative gates into the history (a step that overflows
         ``history_size`` starts the other buffer and commits the replayed state into ``ssm_states``) and returns
         the output. The caller passes the same copies it gave `__call__`. ``replay_value_tile`` and the launch
-        keywords do not change the result and are ignored; fused gating (``A_log``) is not supported here."""
-        assert launch_kwargs.get("A_log") is None, "the reference takes explicit gates"
+        keywords do not change the result and are ignored, except ``A_log`` and ``dt_bias``: with them ``g`` and
+        ``beta`` are the raw projections and the reference applies the gating itself."""
+        A_log, dt_bias = launch_kwargs.get("A_log"), launch_kwargs.get("dt_bias")
         N, T, H, K = k.shape
         HV, V = v.shape[2], v.shape[3]
         group = HV // H
@@ -151,6 +152,13 @@ class CachedReplay(OpWrapper):
             kt_all = kn.double().repeat_interleave(group, dim=1)  # [T, HV, K]
             qt_all = qn.double().repeat_interleave(group, dim=1)
             gates, betas, vals = g[n].double(), beta[n].double(), v[n].double()
+            if (
+                A_log is not None
+            ):  # raw projections: g = -exp(A_log) * softplus(a + dt_bias), beta = sigmoid(b)
+                gates = -A_log.double().exp() * torch.nn.functional.softplus(
+                    gates + dt_bias.double()
+                )
+                betas = betas.sigmoid()
 
             hist_G = old_G[r, buf, :, :pnat].double()  # [HV, pnat]
             g_start = (
@@ -186,7 +194,24 @@ class CachedReplay(OpWrapper):
                 ssm_states[slot] = replayed.to(ssm_states.dtype)
         return out.to(q.dtype)
 
-    def is_valid(self, q, k, v, g, beta, ssm_states, *args, replay_value_tile=None, **kw) -> None:
+    def is_valid(
+        self,
+        q,
+        k,
+        v,
+        g,
+        beta,
+        ssm_states,
+        state_indices=None,
+        old_u=None,
+        old_k=None,
+        old_G=None,
+        cache_buf_idx=None,
+        prev_num_accepted_tokens=None,
+        history_size=None,
+        replay_value_tile=None,
+        **kw,
+    ) -> None:
         assert q.shape[-1] == 128 and v.shape[-1] == 128, (
             "the value tile is certified for K = V = 128"
         )

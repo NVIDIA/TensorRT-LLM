@@ -290,7 +290,7 @@ def _cached_replay_kernel(
             x = b_g + g_dt_bias
             softplus = tl.where(
                 x <= 20.0,
-                0.6931471805599453 * tldevice.fast_log2f(1.0 + tldevice.fast_expf(x)),
+                tldevice.log1p(tl.exp(x)),
                 x,
             )
             b_g = tl.where(mask_t, -g_A_exp * softplus, 0.0)

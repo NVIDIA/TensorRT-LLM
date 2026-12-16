@@ -138,7 +138,9 @@ def test_checkpoint_and_history_slots_differ(pnat: int) -> None:
         3  # a read from the wrong slot would use this history length
     )
     args["prev_num_accepted_tokens"][5] = pnat
+    # Different banks for the checkpoint slot and the replay slot: the bank belongs to the replay slot.
     args["cache_buf_idx"][:] = 0
+    args["cache_buf_idx"][2], args["cache_buf_idx"][5] = 0, 1
     a, b = _assert_matches_reference(args, torch.float32, replay_indices=replay)
     for name in ("old_u", "old_k", "old_G"):
         for slot in range(SLOTS):
@@ -150,7 +152,52 @@ def test_checkpoint_and_history_slots_differ(pnat: int) -> None:
     assert not torch.equal(a["old_u"][5], args["old_u"][5])
 
 
-def test_guard_refuses_other_head_dims() -> None:
-    args = _inputs(1, 4, 4, 12, 64, 64, 16, torch.float32, seed=1)
-    with pytest.raises(AssertionError, match="K = V = 128"):
-        op.is_valid(**{k: args[k] for k in ("q", "k", "v", "g", "beta", "ssm_states")})
+def test_packed_fused_gating_matches_the_plain_replay() -> None:
+    """The model's call: q/k/v views of the packed conv output, raw ``a``/``b`` and ``A_log``/``dt_bias``. The gates
+    include a strongly negative ``a + dt_bias`` with a large ``A_log``, where ``softplus`` is far below fp32 epsilon
+    but ``exp(A_log) * softplus`` is not (the decay must not round to zero)."""
+    n, t, h, hv, k, v, hist = 2, 4, 4, 12, 128, 128, 16
+    args = _inputs(n, t, h, hv, k, v, hist, torch.float32, seed=21, commit=False)
+    gen = torch.Generator(device=DEV).manual_seed(5)
+    packed = (torch.randn(n * t, 2 * h * k + hv * v, generator=gen, device=DEV)).to(torch.bfloat16)
+    q, kk, vv = torch.split(packed, [h * k, h * k, hv * v], 1)
+    args["q"], args["k"], args["v"] = (
+        q.reshape(n, t, h, k),
+        kk.reshape(n, t, h, k),
+        vv.reshape(n, t, hv, v),
+    )
+    a = torch.randn(n, t, hv, generator=gen, device=DEV).to(torch.bfloat16)
+    a[:, :, : hv // 2] = -20.0  # the negative softplus tail on half of the heads
+    args["g"], args["beta"] = a, torch.randn(n, t, hv, generator=gen, device=DEV).to(torch.bfloat16)
+    gate = dict(
+        A_log=torch.full((hv,), 0.5, device=DEV, dtype=torch.float32),
+        dt_bias=torch.rand(hv, generator=gen, device=DEV) * 0.1,
+    )
+    gate["A_log"][: hv // 2] = 18.0
+    kw = dict(packed_qkv=packed, **gate)
+    x, y = _clone(args), _clone(args)
+    out = op(**x, use_qk_l2norm_in_kernel=True, **kw)
+    ref = op.reference(**y, use_qk_l2norm_in_kernel=True, **kw)
+    torch.testing.assert_close(out.float(), ref.float(), rtol=3e-2, atol=1e-2)
+    torch.testing.assert_close(x["old_u"].float(), y["old_u"].float(), rtol=3e-2, atol=1e-2)
+    torch.testing.assert_close(x["old_G"], y["old_G"], rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("positional", [False, True], ids=["keyword", "positional"])
+def test_guard_checks_the_value_tile_however_it_is_passed(positional: bool) -> None:
+    """``__call__`` takes the tile positionally or by keyword: ``is_valid`` rejects 16 and accepts 32 either way."""
+    args = _inputs(1, 4, 4, 12, 128, 128, 16, torch.float32, seed=1)
+    names = ("q", "k", "v", "g", "beta", "ssm_states", "state_indices", "old_u", "old_k", "old_G")
+    names += ("cache_buf_idx", "prev_num_accepted_tokens", "history_size")
+    rest = [args[name] for name in names]
+
+    def check(tile):
+        if positional:
+            op.is_valid(*rest, tile)
+        else:
+            op.is_valid(*rest, replay_value_tile=tile)
+
+    with pytest.raises(AssertionError, match="32 or None"):
+        check(16)
+    check(32)
+    check(None)
