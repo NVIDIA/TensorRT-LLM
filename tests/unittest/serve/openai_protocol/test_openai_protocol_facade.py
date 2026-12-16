@@ -216,7 +216,6 @@ _ALLOWED_SIBLING_IMPORTS = {
     "tokenize": frozenset({"common"}),
     "embeddings": frozenset({"common"}),
     "rerank": frozenset({"common"}),
-    "visual_gen": frozenset({"common"}),
     "control": frozenset({"common"}),
     "completions": frozenset({"common", "sampling"}),
     "responses": frozenset({"common", "sampling"}),

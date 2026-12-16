@@ -96,7 +96,6 @@ from tensorrt_llm.serve.multi_frontend import (LAUNCHER_UDS_ENV,
 from tensorrt_llm.serve.tool_parser import ToolParserFactory
 from tensorrt_llm.serve.tool_parser.tool_parser_factory import (
     MODEL_TYPE_TO_TOOL_PARSER, resolve_auto_tool_parser)
-from tensorrt_llm.serve.visual_gen_utils import check_path_response_policy
 from tensorrt_llm.tools.importlib_utils import import_custom_module_from_dir
 from tensorrt_llm.usage import TerminalOutcome, apply_usage_session_config
 from tensorrt_llm.usage import config as _telemetry_config
@@ -1230,6 +1229,9 @@ def launch_visual_gen_server(
         media_load_workers: Size of the pool that reads uploads and
             ``format='path'`` references.
     """
+    from tensorrt_llm.serve.api.visual_gen.utils import \
+        check_path_response_policy
+
     # Refuse a misconfigured path-response switch before the model loads.
     check_path_response_policy()
 
@@ -1267,13 +1269,14 @@ def launch_visual_gen_server(
             logger.info("Ulysses size: "
                         f"{visual_gen_model.args.parallel_config.ulysses_size}")
 
-            server = OpenAIServer(generator=visual_gen_model,
-                                  model=model,
-                                  server_role=ServerRole.VISUAL_GEN,
-                                  metadata_server_cfg=metadata_server_cfg,
-                                  tool_parser=None,
-                                  media_load_workers=media_load_workers)
-            _apply_fastapi_middlewares(server.app, middleware)
+            from tensorrt_llm.serve.api.visual_gen.server import (
+                VisualGenServer, apply_user_middlewares)
+
+            server = VisualGenServer(generator=visual_gen_model,
+                                     model=model,
+                                     metadata_server_cfg=metadata_server_cfg,
+                                     media_load_workers=media_load_workers)
+            apply_user_middlewares(server.app, middleware)
             uvloop.run(server(host, port, sockets=[s]))
         except _VisualGenStartupTermination as e:
             if visual_gen_model is not None:

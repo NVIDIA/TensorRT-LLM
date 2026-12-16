@@ -49,6 +49,7 @@ from test_common.serve.app_factory import (
     AggConfig,
     CoordinatorConfig,
     DisaggConfig,
+    VisualGenConfig,
     isolated_serve_env,
 )
 
@@ -149,8 +150,8 @@ def snapshot_routes(app: FastAPI) -> List[str]:
 @dataclass(frozen=True)
 class SnapshotConfig:
     name: str
-    kind: Literal["openai_server", "disagg_server", "coordinator_server"]
-    build: Union[AggConfig, DisaggConfig, CoordinatorConfig]
+    kind: Literal["openai_server", "visual_gen_server", "disagg_server", "coordinator_server"]
+    build: Union[AggConfig, VisualGenConfig, DisaggConfig, CoordinatorConfig]
 
 
 CONFIGS: Tuple[SnapshotConfig, ...] = (
@@ -240,8 +241,8 @@ CONFIGS: Tuple[SnapshotConfig, ...] = (
 VISUAL_GEN_CONFIGS: Tuple[SnapshotConfig, ...] = (
     SnapshotConfig(
         "visual_gen",
-        "openai_server",
-        AggConfig(role=ServerRole.VISUAL_GEN, model_name="fake-visual-gen"),
+        "visual_gen_server",
+        VisualGenConfig(model_name="fake-visual-gen"),
     ),
 )
 
@@ -252,6 +253,8 @@ def snapshot_config(config: SnapshotConfig, tmp_dir: Path) -> Dict:
         try:
             if config.kind == "openai_server":
                 app = env.build_openai_server(config.build).app
+            elif config.kind == "visual_gen_server":
+                app = env.build_visual_gen_server(config.build).app
             elif config.kind == "disagg_server":
                 app = env.build_disagg_server(config.build).app
             else:
