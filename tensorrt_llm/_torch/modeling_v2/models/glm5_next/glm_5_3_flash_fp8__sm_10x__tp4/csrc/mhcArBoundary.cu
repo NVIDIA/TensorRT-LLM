@@ -38,7 +38,8 @@
 // the collapsed row, which comes from the Gram matrix (pre^T G pre) instead of a second reduction. The coefficients
 // follow the unfused BigFuse kernel's fast-math arithmetic: the mixer's RMS (the sum of squares is the Gram matrix's
 // trace), the sigmoid gates, the Sinkhorn normalization (by the owner, or deferred to the next boundary, whose aux warp
-// runs it while its all-reduce is in flight) and the collapsed row rounded to BF16 before its RMSNorm.
+// runs it while its all-reduce is in flight) and the collapsed row rounded to BF16 before its RMSNorm. A warp whose
+// weights are all BF16 values multiplies their roundings alone, which is the same arithmetic.
 #include "glm5_next/glm_5_3_flash_fp8__sm_10x__tp4/csrc/mhcArBoundary.h"
 
 #include <cooperative_groups.h>
@@ -46,6 +47,15 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#if MHC_AR_BOUNDARY_PHASES
+#include <cstdio>
+#endif
+
+// MHC_AR_BOUNDARY_PHASES=1 (a profiling build only) stamps the phases of one call in every
+// kMhcArPhaseEvery with the global timer and prints them for a few CTAs of the first and the last cluster.
+#ifndef MHC_AR_BOUNDARY_PHASES
+#define MHC_AR_BOUNDARY_PHASES 0
+#endif
 
 TRTLLM_MV2_NAMESPACE_BEGIN
 
@@ -55,6 +65,46 @@ namespace
 {
 
 namespace cg = cooperative_groups;
+
+#if MHC_AR_BOUNDARY_PHASES
+constexpr unsigned kMhcArPhaseEvery = 61;
+constexpr int kColPhases = 22;
+constexpr int kAuxPhases = 6;
+__device__ unsigned gMhcArPhaseCalls;
+
+__device__ __forceinline__ unsigned long long globalNs()
+{
+    unsigned long long t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)::"memory");
+    return t;
+}
+
+#define MHC_AR_COL_PHASE(i)                                                                                            \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (phaseOn && t == 0)                                                                                         \
+        {                                                                                                              \
+            colStamp[i] = globalNs();                                                                                  \
+        }                                                                                                              \
+    } while (0)
+#define MHC_AR_AUX_PHASE(i)                                                                                            \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (phaseOn && t == kColThreads)                                                                               \
+        {                                                                                                              \
+            auxStamp[i] = globalNs();                                                                                  \
+        }                                                                                                              \
+    } while (0)
+#else
+#define MHC_AR_COL_PHASE(i)                                                                                            \
+    do                                                                                                                 \
+    {                                                                                                                  \
+    } while (0)
+#define MHC_AR_AUX_PHASE(i)                                                                                            \
+    do                                                                                                                 \
+    {                                                                                                                  \
+    } while (0)
+#endif
 
 constexpr int kN = kMhcArBoundaryMult;
 constexpr int kMix = kMhcArBoundaryMix;
@@ -73,6 +123,8 @@ constexpr int kRec = 16;                    // a row's sums: 4 pre-mixes, 10 Gra
 constexpr int kPart = kRec + kMix - kN;     // 4 post-mixes and 16 comb-mixes
 constexpr int kCoef = 8;                    // a row's coefficients sent to every CTA: pre_j, the RMSNorm scale, 3 zeros
 constexpr int kColBarrier = 1;              // named barrier of the column warps
+constexpr int kOwnerBarrier = 2;            // named barrier of the owner warps 0 and 1
+constexpr int kConsts = kMix + 3;           // the mixer's base [24] and scale [3], read before the PDL wait
 
 //! The Lamport state of TensorRT-LLM's all-reduce workspace, which this kernel shares with the library's one-shot
 //! all-reduce. The library keeps the layout private: LamportComm in
@@ -265,6 +317,15 @@ __device__ __forceinline__ void colBarrier()
     asm volatile("bar.sync %0, %1;" ::"r"(kColBarrier), "r"(kColThreads) : "memory");
 }
 
+//! A read-only global load issued where it stands (the asm keeps it before the PDL wait); its register is only
+//! waited for where it is used.
+__device__ __forceinline__ float ldConst(float const* p)
+{
+    float v;
+    asm volatile("ld.global.nc.f32 %0, [%1];" : "=f"(v) : "l"(p));
+    return v;
+}
+
 // The unfused post-mapping and BigFuse kernels are compiled with --use_fast_math; these are the instructions it gives
 // their arithmetic, so that equal sums give equal streams and coefficients.
 __device__ __forceinline__ float mulFtz(float a, float b)
@@ -451,6 +512,7 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
     __shared__ __align__(16) float sOwnTot[L::kOwnRows][kPart];  // the owned rows' totals
     __shared__ __align__(16) float sCoefOut[L::kOwnRows][kCoef]; // the owned rows' coefficients, sent to all
     __shared__ __align__(16) float sCoef[kRows][kCoef];          // pre_j and the RMSNorm scale, DSMEM stores
+    __shared__ float sConst[kConsts];                            // base [24], then scale [3]
     __shared__ __align__(8) uint64_t fnBar, redBar, coefBar;
 
     cg::cluster_group cluster = cg::this_cluster();
@@ -464,9 +526,16 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
     bool const colThread = t < kColThreads;
     int const cp = t % (kCols / 2), quarter = (t / (kCols / 2)) % 4; // columns 2 cp, 2 cp + 1; rows 4 k + quarter
     int const g = lane >> 2, tig = lane & 3;
+#if MHC_AR_BOUNDARY_PHASES
+    unsigned long long colStamp[kColPhases] = {};
+    unsigned long long auxStamp[kAuxPhases] = {};
+    unsigned long long const entryNs = globalNs();
+    bool phaseOn = false;
+    unsigned phaseCall = 0;
+#endif
 
-    // before the PDL wait: weights (this CTA's 96 KB slice of the mixer weights, the column pair's norm weights) and
-    // the all-reduce workspace's pointer table and buffer size, which never change
+    // before the PDL wait: weights (this CTA's 96 KB slice of the mixer weights, the column pair's norm weights, the
+    // mixer's base and scale) and the all-reduce workspace's pointer table and buffer size, which never change
     float2 const w2
         = colThread ? bf2ToF2(*reinterpret_cast<uint32_t const*>(p.w + c0 + 2 * cp)) : make_float2(0.f, 0.f);
     void** ws = p.workspace;
@@ -480,6 +549,9 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
         bufs[r] = static_cast<uint8_t*>(ws[lamport::kBufferSlot + r]);
     }
     uint8_t* const ownBufs = static_cast<uint8_t*>(ws[lamport::kBufferSlot + p.rank]);
+    // the mixer's base and scale, which the owners' coefficients need, into registers now and into shared memory once
+    // the all-reduce has landed
+    float const constVal = t < kMix ? ldConst(p.base + t) : (t < kConsts ? ldConst(p.scale + t - kMix) : 0.f);
     if (t == 0)
     {
         // the weights' copies, the owned rows' sums from the 16 CTAs and the coefficients of every row from its owner
@@ -501,10 +573,30 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
                 sFn + o * kFnRow + j * kCols, p.fn + static_cast<size_t>(o) * kNH + j * kH + c0, kCols * 4, &fnBar);
         }
     }
-    asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory"); // started; its barriers are initialized
+    // started; its barriers are initialized (fence.mbarrier_init above orders the inits before this arrive)
+    asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+#if MHC_AR_BOUNDARY_PHASES
+    unsigned long long const preWaitNs = globalNs();
+#endif
 
     // the producer of the partial rows (and the previous user of the Lamport state) has completed
     cudaGridDependencySynchronize();
+#if MHC_AR_BOUNDARY_PHASES
+    {
+        unsigned long long const waitNs = globalNs();
+        phaseCall = *static_cast<unsigned volatile*>(&gMhcArPhaseCalls);
+        int const cluster0 = static_cast<int>(blockIdx.x / kCtas);
+        int const lastCluster = static_cast<int>(gridDim.x / kCtas) - 1;
+        phaseOn = phaseCall % kMhcArPhaseEvery == 0
+            && ((cluster0 == 0 && (cta == 0 || cta == 7 || cta == kCtas - 1))
+                || (cluster0 == lastCluster && cluster0 > 0 && cta == 0));
+        colStamp[0] = entryNs;
+        colStamp[1] = preWaitNs;
+        colStamp[2] = waitNs;
+        auxStamp[0] = entryNs;
+        auxStamp[1] = waitNs;
+    }
+#endif
 
     // Lamport state (TensorRT-LLM LamportComm): the receive buffers rotate with the flag, and the previous call's is
     // cleared. The clear size is the bytes that call wrote, whatever kernel or dtype it was; it is cleared in whole
@@ -552,6 +644,7 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
                 }
             }
         }
+        MHC_AR_COL_PHASE(3);
         // this thread's column pair of its rows' streams, in flight during the exchange
 #pragma unroll
         for (int k = 0; k < kQ; k++)
@@ -573,6 +666,7 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
             int const idx = ((row0 + m) * kH + c0) / 8 + q;
             uint4 x[kRanks];
             bool done;
+            MHC_AR_COL_PHASE(4);
             do
             {
                 done = true;
@@ -583,6 +677,7 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
                     done &= !(isNegZero(x[r].x) || isNegZero(x[r].y) || isNegZero(x[r].z) || isNegZero(x[r].w));
                 }
             } while (!done);
+            MHC_AR_COL_PHASE(5);
             float acc[8];
             __nv_bfloat16 const* b0 = reinterpret_cast<__nv_bfloat16 const*>(&x[0]);
 #pragma unroll
@@ -637,10 +732,38 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
             reinterpret_cast<float4*>(sComb)[m * kN + i] = make_float4(c[i][0], c[i][1], c[i][2], c[i][3]);
         }
     }
+    MHC_AR_AUX_PHASE(2);
+    if (t < kConsts)
+    {
+        sConst[t] = constVal;
+    }
     // every thread of this CTA has read the flag; the all-reduced rows, post and comb are in place
     __syncthreads();
+    MHC_AR_COL_PHASE(6);
     // the next kernel may start its prologue; its PDL wait still waits for this grid to complete
     cudaTriggerProgrammaticLaunchCompletion();
+    MHC_AR_COL_PHASE(19);
+#if MHC_AR_BOUNDARY_PHASES
+    if (phaseOn && t == 0)
+    {
+        // when thread 0's streams have arrived (its registers are waited for here)
+        uint32_t sink = 0;
+#pragma unroll
+        for (int k = 0; k < kQ; k++)
+        {
+#pragma unroll
+            for (int j = 0; j < kN; j++)
+            {
+                sink ^= res2[k][j];
+            }
+        }
+        asm volatile("" ::"r"(sink) : "memory");
+        colStamp[20] = globalNs();
+        float4 const pv = reinterpret_cast<float4 const*>(sPost)[0];
+        asm volatile("" ::"f"(pv.x) : "memory");
+        colStamp[21] = globalNs();
+    }
+#endif
     if (!colThread)
     {
         // aux warp, off the column threads' path: the Lamport rotation (LamportComm::update) by the CTA that counts
@@ -653,7 +776,11 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
             // bytes, as LamportComm
             *clearPtr = static_cast<long long>(numRows) * kH * kRanks * static_cast<long long>(sizeof(__nv_bfloat16));
             flagWords[lamport::kCounterWord] = 0;
+#if MHC_AR_BOUNDARY_PHASES
+            atomicAdd(&gMhcArPhaseCalls, 1u);
+#endif
         }
+        MHC_AR_AUX_PHASE(3);
         uint4* clearBuf = reinterpret_cast<uint4*>(ownBufs + lamport::clearBuffer(flag) * commSize);
         uint4 const sentinel = make_uint4(0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u);
         for (long long i = static_cast<long long>(blockIdx.x) * 32 + lane; i < (clearSize + 15) / 16;
@@ -661,7 +788,21 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
         {
             clearBuf[i] = sentinel;
         }
+        MHC_AR_AUX_PHASE(4);
         asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
+        MHC_AR_AUX_PHASE(5);
+#if MHC_AR_BOUNDARY_PHASES
+        if (phaseOn && t == kColThreads)
+        {
+            printf(
+                "MHCPHA rank %d rows %d k %d cl %d cta %d call %u t0 %llu | wait %lld auxload %lld rot %lld clear %lld "
+                "cwait %lld\n",
+                p.rank, numRows, kRows, static_cast<int>(blockIdx.x / kCtas), cta, phaseCall, auxStamp[0],
+                static_cast<long long>(auxStamp[1] - auxStamp[0]), static_cast<long long>(auxStamp[2] - auxStamp[0]),
+                static_cast<long long>(auxStamp[3] - auxStamp[0]), static_cast<long long>(auxStamp[4] - auxStamp[0]),
+                static_cast<long long>(auxStamp[5] - auxStamp[0]));
+        }
+#endif
         return;
     }
     // post-mapping of the column pair: new_j = post_j x + sum_i comb_ij r_i (the unfused kernels' order), stored at
@@ -707,12 +848,17 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
             }
         }
     }
+    MHC_AR_COL_PHASE(16);
     colBarrier();
+    MHC_AR_COL_PHASE(7);
     // this warp's partial mixer outputs over stream mj, columns [kb, kb + 64): 4 k-steps of 16 on the BF16 tensor
-    // cores, each weight as it is loaded split into its BF16 rounding and the BF16 rounding of the remainder, whose
-    // product runs only where the warp's fragment holds a remainder (the checkpoint's weights are BF16 values)
+    // cores, each weight split into its BF16 rounding and the BF16 rounding of the remainder, whose product runs only
+    // where the warp's fragment holds a remainder. The checkpoint's weights are BF16 values: the warp first multiplies
+    // the BF16 roundings alone, noting whether any weight it read has low-order bits, which is the same arithmetic
+    // when every remainder is zero; only a warp that read such a weight runs the split form below.
     int const mj = warp >> 2, kb = (warp & 3) * 64;
     waitParity0(&fnBar);
+    MHC_AR_COL_PHASE(8);
     // the BF16 pair (x) and BF16 remainder pair (y) of the weights fn[o][kc], fn[o][kc + 1] of stream mj
     auto weightPair = [&](int o, int kc) -> uint2
     {
@@ -720,9 +866,17 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
         splitBf16(*reinterpret_cast<float2 const*>(sFn + o * kFnRow + mj * kCols + kc), w.x, w.y);
         return w;
     };
+    // the BF16 rounding of the same pair, its bit patterns or-ed into `low`
+    auto hiPair = [&](int o, int kc, uint32_t& low) -> uint32_t
+    {
+        float2 const v = *reinterpret_cast<float2 const*>(sFn + o * kFnRow + mj * kCols + kc);
+        low |= __float_as_uint(v.x) | __float_as_uint(v.y);
+        return f2ToBf2(v);
+    };
     auto anyLo = [](uint32_t lo) { return __any_sync(0xffffffffu, lo != 0u); };
     float accT[2][4] = {};
     float acc[kTiles][3][4] = {};
+    uint32_t low = 0u;
     if constexpr (kTransposed)
     {
         // A: the weights, outputs 16 mt + g (+ 8); B: the streams of row g
@@ -744,21 +898,13 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
             for (int mt = 0; mt < 2; mt++)
             {
                 int const o = 16 * mt + g;
-                uint2 const w0 = weightPair(o, kc), w2 = weightPair(o, kc + 8);
-                uint2 w1 = make_uint2(0u, 0u), w3 = make_uint2(0u, 0u);
-                if (mt == 0)
-                {
-                    w1 = weightPair(o + 8, kc);
-                    w3 = weightPair(o + 8, kc + 8);
-                }
-                mmaBf16(accT[mt], w0.x, w1.x, w2.x, w3.x, b0, b1);
-                if (anyLo(w0.y | w1.y | w2.y | w3.y))
-                {
-                    mmaBf16(accT[mt], w0.y, w1.y, w2.y, w3.y, b0, b1);
-                }
+                uint32_t const w0 = hiPair(o, kc, low), w2 = hiPair(o, kc + 8, low);
+                uint32_t const w1 = mt == 0 ? hiPair(o + 8, kc, low) : 0u;
+                uint32_t const w3 = mt == 0 ? hiPair(o + 8, kc + 8, low) : 0u;
+                mmaBf16(accT[mt], w0, w1, w2, w3, b0, b1);
                 if constexpr (kUnrounded)
                 {
-                    mmaBf16(accT[mt], w0.x, w1.x, w2.x, w3.x, bl0, bl1);
+                    mmaBf16(accT[mt], w0, w1, w2, w3, bl0, bl1);
                 }
             }
         }
@@ -786,21 +932,128 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
             for (int nt = 0; nt < 3; nt++)
             {
                 int const o = nt * 8 + g;
-                uint2 const w0 = weightPair(o, kc), w1 = weightPair(o, kc + 8);
-                bool const lo = anyLo(w0.y | w1.y);
+                uint32_t const w0 = hiPair(o, kc, low), w1 = hiPair(o, kc + 8, low);
 #pragma unroll
                 for (int mt = 0; mt < kTiles; mt++)
                 {
-                    mmaBf16(acc[mt][nt], a[mt][0], a[mt][1], a[mt][2], a[mt][3], w0.x, w1.x);
-                    if (lo)
+                    mmaBf16(acc[mt][nt], a[mt][0], a[mt][1], a[mt][2], a[mt][3], w0, w1);
+                }
+            }
+        }
+    }
+    // a warp that read a weight with low-order bits runs the split form from zero accumulators; the asm makes it
+    // reload its operands, so nothing of the first pass stays live across it
+    if (__any_sync(0xffffffffu, (low & 0xffffu) != 0u))
+    {
+        asm volatile("" ::: "memory");
+        if constexpr (kTransposed)
+        {
+#pragma unroll
+            for (int mt = 0; mt < 2; mt++)
+            {
+#pragma unroll
+                for (int e = 0; e < 4; e++)
+                {
+                    accT[mt][e] = 0.f;
+                }
+            }
+        }
+        else
+        {
+#pragma unroll
+            for (int mt = 0; mt < kTiles; mt++)
+            {
+#pragma unroll
+                for (int nt = 0; nt < 3; nt++)
+                {
+#pragma unroll
+                    for (int e = 0; e < 4; e++)
                     {
-                        mmaBf16(acc[mt][nt], a[mt][0], a[mt][1], a[mt][2], a[mt][3], w0.y, w1.y);
+                        acc[mt][nt][e] = 0.f;
+                    }
+                }
+            }
+        }
+        if constexpr (kTransposed)
+        {
+            // A: the weights, outputs 16 mt + g (+ 8); B: the streams of row g
+            bool const rowOk = g < rows;
+#pragma unroll 1
+            for (int st = 0; st < 4; st++)
+            {
+                int const kc = kb + 16 * st + 2 * tig;
+                __nv_bfloat16 const* sp = sRes + g * kTok + mj * kSlice + kc;
+                uint32_t const b0 = rowOk ? ld32(sp) : 0u, b1 = rowOk ? ld32(sp + 8) : 0u;
+                uint32_t bl0 = 0u, bl1 = 0u;
+                if constexpr (kUnrounded)
+                {
+                    __nv_bfloat16 const* lp = sLo + g * kTok + mj * kSlice + kc;
+                    bl0 = rowOk ? ld32(lp) : 0u;
+                    bl1 = rowOk ? ld32(lp + 8) : 0u;
+                }
+#pragma unroll
+                for (int mt = 0; mt < 2; mt++)
+                {
+                    int const o = 16 * mt + g;
+                    uint2 const w0 = weightPair(o, kc), w2 = weightPair(o, kc + 8);
+                    uint2 w1 = make_uint2(0u, 0u), w3 = make_uint2(0u, 0u);
+                    if (mt == 0)
+                    {
+                        w1 = weightPair(o + 8, kc);
+                        w3 = weightPair(o + 8, kc + 8);
+                    }
+                    mmaBf16(accT[mt], w0.x, w1.x, w2.x, w3.x, b0, b1);
+                    if (anyLo(w0.y | w1.y | w2.y | w3.y))
+                    {
+                        mmaBf16(accT[mt], w0.y, w1.y, w2.y, w3.y, b0, b1);
+                    }
+                    if constexpr (kUnrounded)
+                    {
+                        mmaBf16(accT[mt], w0.x, w1.x, w2.x, w3.x, bl0, bl1);
+                    }
+                }
+            }
+        }
+        else
+        {
+            // A: the streams of rows 16 mt + g (+ 8); B: the weights, outputs 8 nt + g
+#pragma unroll 1
+            for (int st = 0; st < 4; st++)
+            {
+                int const kc = kb + 16 * st + 2 * tig;
+                uint32_t a[kTiles][4];
+#pragma unroll
+                for (int mt = 0; mt < kTiles; mt++)
+                {
+                    int const r0 = 16 * mt + g, r1 = r0 + 8;
+                    __nv_bfloat16 const* p0 = sRes + r0 * kTok + mj * kSlice + kc;
+                    __nv_bfloat16 const* p1 = sRes + r1 * kTok + mj * kSlice + kc;
+                    a[mt][0] = r0 < rows ? ld32(p0) : 0u;
+                    a[mt][2] = r0 < rows ? ld32(p0 + 8) : 0u;
+                    a[mt][1] = r1 < rows ? ld32(p1) : 0u;
+                    a[mt][3] = r1 < rows ? ld32(p1 + 8) : 0u;
+                }
+#pragma unroll
+                for (int nt = 0; nt < 3; nt++)
+                {
+                    int const o = nt * 8 + g;
+                    uint2 const w0 = weightPair(o, kc), w1 = weightPair(o, kc + 8);
+                    bool const lo = anyLo(w0.y | w1.y);
+#pragma unroll
+                    for (int mt = 0; mt < kTiles; mt++)
+                    {
+                        mmaBf16(acc[mt][nt], a[mt][0], a[mt][1], a[mt][2], a[mt][3], w0.x, w1.x);
+                        if (lo)
+                        {
+                            mmaBf16(acc[mt][nt], a[mt][0], a[mt][1], a[mt][2], a[mt][3], w0.y, w1.y);
+                        }
                     }
                 }
             }
         }
     }
     colBarrier(); // the weights are no longer read: their space takes the partial sums
+    MHC_AR_COL_PHASE(9);
     float* const part = sWarp + warp * kRows * kPart;
     if constexpr (kTransposed)
     {
@@ -900,6 +1153,7 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
         }
     }
     colBarrier();
+    MHC_AR_COL_PHASE(10);
     // this CTA's sums (its warps' in warp order), then each row's to its owner, CTA m % 16
     for (int i = t; i < rows * (kPart / 4); i += kColThreads)
     {
@@ -917,18 +1171,23 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
         reinterpret_cast<float4*>(sPart + m * kPart + off)[0] = s;
     }
     colBarrier();
+    MHC_AR_COL_PHASE(11);
     asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory"); // every CTA of the cluster has started
+    MHC_AR_COL_PHASE(12);
     for (int i = t; i < rows * (kPart / 4); i += kColThreads)
     {
         int const m = i / (kPart / 4), off = 4 * (i % (kPart / 4));
         stAsync4(sRed + (cta * L::kOwnRows + m / kCtas) * kPart + off, m % kCtas, &redBar,
             reinterpret_cast<float4 const*>(sPart + m * kPart + off)[0]);
     }
+    MHC_AR_COL_PHASE(13);
     if (warp == 0 && owned > 0)
     {
-        // owner: the owned rows' totals (the 16 CTAs' sums in CTA order, nine lanes per row), their coefficients to
-        // every CTA (pre_j and the RMSNorm scale of the collapsed row from the Gram matrix), then their post and comb
+        // owner: the owned rows' totals (the 16 CTAs' sums in CTA order, nine lanes per row), then their coefficients
+        // to every CTA (pre_j and the RMSNorm scale of the collapsed row from the Gram matrix); warp 1 writes their
+        // post and comb meanwhile
         waitParity0Cluster(&redBar);
+        MHC_AR_COL_PHASE(14);
         int const s = lane / 16, piece = lane % 16;
         if (s < owned && piece < kPart / 4)
         {
@@ -945,6 +1204,7 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
             reinterpret_cast<float4*>(sOwnTot[s])[piece] = v;
         }
         __syncwarp();
+        asm volatile("bar.arrive %0, %1;" ::"r"(kOwnerBarrier), "r"(64) : "memory"); // the totals, for warp 1
         if (piece == 0 && s < owned)
         {
             float const* a = sOwnTot[s];
@@ -961,12 +1221,12 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
                 }
             }
             float const rstd = mixerRstd(a, p.normEps);
-            float const s0 = p.scale[0];
+            float const s0 = sConst[kMix];
             float pre[kN];
 #pragma unroll
             for (int j = 0; j < kN; j++)
             {
-                pre[j] = addFtz(sigmoidFast(fmaFtz(mulFtz(a[j], rstd), s0, p.base[j])), p.hcEps);
+                pre[j] = addFtz(sigmoidFast(fmaFtz(mulFtz(a[j], rstd), s0, sConst[j])), p.hcEps);
             }
             float q = 0.f;
 #pragma unroll
@@ -995,17 +1255,24 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
             stAsync4(&sCoef[m][0], piece, &coefBar, reinterpret_cast<float4 const*>(sCoefOut[s])[0]);
             stAsync4(&sCoef[m][4], piece, &coefBar, reinterpret_cast<float4 const*>(sCoefOut[s])[1]);
         }
-        if (piece == 0 && s < owned)
+        MHC_AR_COL_PHASE(15);
+    }
+    else if (warp == 1 && owned > 0)
+    {
+        // the owned rows' post and comb, one lane per row, from warp 0's totals
+        asm volatile("bar.sync %0, %1;" ::"r"(kOwnerBarrier), "r"(64) : "memory");
+        int const s = lane;
+        if (s < owned)
         {
             int const m = cta + kCtas * s;
             float const* a = sOwnTot[s];
             float const rstd = mixerRstd(a, p.normEps);
-            float const s1 = p.scale[1], s2 = p.scale[2];
+            float const s1 = sConst[kMix + 1], s2 = sConst[kMix + 2];
             float pv[kN];
 #pragma unroll
             for (int j = 0; j < kN; j++)
             {
-                pv[j] = mulFtz(sigmoidFast(fmaFtz(mulFtz(a[mixSlot(kN + j)], rstd), s1, p.base[kN + j])), p.postMult);
+                pv[j] = mulFtz(sigmoidFast(fmaFtz(mulFtz(a[mixSlot(kN + j)], rstd), s1, sConst[kN + j])), p.postMult);
             }
             float c[kN][kN];
 #pragma unroll
@@ -1015,7 +1282,7 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
                 for (int j = 0; j < kN; j++)
                 {
                     int const n = 2 * kN + i * kN + j;
-                    c[i][j] = fmaFtz(mulFtz(a[mixSlot(n)], rstd), s2, p.base[n]);
+                    c[i][j] = fmaFtz(mulFtz(a[mixSlot(n)], rstd), s2, sConst[n]);
                 }
             }
             if (!p.combLogitsOut)
@@ -1033,6 +1300,7 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
     }
     // the layer input of the column pair: the collapsed row rounded to BF16 (BigFuse's FMA order), then its RMSNorm
     waitParity0Cluster(&coefBar);
+    MHC_AR_COL_PHASE(17);
 #pragma unroll
     for (int k = 0; k < kQ; k++)
     {
@@ -1054,6 +1322,24 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
                 = f2ToBf2(mulFtz2(mulFtz2(yb, make_float2(rs, rs)), w2));
         }
     }
+    MHC_AR_COL_PHASE(18);
+#if MHC_AR_BOUNDARY_PHASES
+    if (phaseOn && t == 0)
+    {
+        long long d[kColPhases];
+        for (int i = 0; i < kColPhases; i++)
+        {
+            d[i] = colStamp[i] ? static_cast<long long>(colStamp[i] - colStamp[0]) : -1;
+        }
+        printf(
+            "MHCPHC rank %d rows %d k %d cl %d cta %d call %u t0 %llu | prewait %lld wait %lld push %lld poll0 %lld "
+            "poll1 %lld ar %lld pmap %lld fn %lld mix %lld gram %lld csum %lld cwait %lld sent %lld own %lld "
+            "coefs %lld pmap0 %lld coef %lld end %lld trig %lld resv %lld spost %lld\n",
+            p.rank, numRows, kRows, static_cast<int>(blockIdx.x / kCtas), cta, phaseCall, colStamp[0], d[1], d[2], d[3],
+            d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15], d[16], d[17], d[18], d[19],
+            d[20], d[21]);
+    }
+#endif
 }
 
 //! How many clusters of the configuration `dev` holds at once, queried once per device.
