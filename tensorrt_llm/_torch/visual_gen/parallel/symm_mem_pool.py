@@ -64,7 +64,8 @@ Rules
   reason on every rank (the probe returns it). What the caller may do next depends on the
   reason. ``symm_mem.empty failed`` (typically out of device memory) was agreed before any
   rank entered the rendezvous: ``reserve`` may be retried, for a smaller size or after memory
-  was freed. After any other reason, fall back to the path that does not need the pool. One
+  was freed (:class:`SymmMemAllocationError` with ``retryable`` set). After any other reason,
+  fall back to the path that does not need the pool. One
   case cannot be aligned from here: when torch's ``rendezvous`` fails on one rank only before
   its exchanges are complete (a driver error while exporting or mapping a block), the other
   ranks stay inside it until the group store's timeout (the ``timeout`` of
@@ -148,6 +149,7 @@ __all__ = [
     "DEFAULT_ALIGN",
     "DEFAULT_TIMEOUT_MS",
     "PoolLayout",
+    "SymmMemAllocationError",
     "SymmMemPool",
     "probe_symmetric_memory",
 ]
@@ -385,6 +387,20 @@ def _local_preconditions(group: dist.ProcessGroup, device: torch.device) -> list
 # =============================================================================
 
 
+class SymmMemAllocationError(RuntimeError):
+    """The ranks of a pool agreed that its allocation failed; no rank holds or maps a block.
+
+    Attributes:
+        retryable: Whether ``symm_mem.empty`` is what failed, the same on every rank. The
+            ranks agree on that failure before any of them enters the rendezvous, so
+            ``reserve`` may be called again, for a smaller size or after memory was freed.
+    """
+
+    def __init__(self, message: str, *, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+
+
 class SymmMemPool:
     """A symmetric-memory allocation shared by the ranks of a process group, carved by a
     :class:`PoolLayout`.
@@ -538,7 +554,8 @@ class SymmMemPool:
                 that is too small or whose size differs across ranks, the addressing check).
                 Whatever a group collective raises
                 after the rendezvous propagates as well, with the allocation dropped without a
-                fence.
+                fence. The agreed failure of an allocation is a
+                :class:`SymmMemAllocationError`.
             ValueError: On a non-positive request or when the ranks disagree on the alignment.
         """
         if _is_capturing():
@@ -590,9 +607,9 @@ class SymmMemPool:
             # The device memory of a block is returned only once every rank has unmapped it,
             # which each rank does after the fence: wait for all before any rank allocates.
             dist.barrier(group=self.group)
-        ok, reason = self._allocate(agreed, min_channels)
+        ok, reason, retryable = self._allocate(agreed, min_channels)
         if not ok:
-            raise RuntimeError(f"SymmMemPool.reserve: {reason}")
+            raise SymmMemAllocationError(f"SymmMemPool.reserve: {reason}", retryable=retryable)
         logger.info(
             f"SymmMemPool[{self.group_name}]: reserved {agreed.slots} slot(s) x "
             f"{agreed.world_size} regions x {agreed.region_nbytes} B = "
@@ -602,12 +619,13 @@ class SymmMemPool:
         )
         return True
 
-    def _allocate(self, layout: PoolLayout, min_channels: int) -> tuple[bool, str]:
+    def _allocate(self, layout: PoolLayout, min_channels: int) -> tuple[bool, str, bool]:
         """Collective: allocate, rendezvous and check ``layout``. The one allocation path of
         :meth:`reserve` and :func:`probe_symmetric_memory`.
 
-        Returns ``(True, "")`` with the pool reserved on every rank, or ``(False, reason)`` with
-        nothing reserved or mapped on any rank. Every rank issues the same collectives in the
+        Returns ``(True, "", False)`` with the pool reserved on every rank, or ``(False, reason,
+        retryable)`` with nothing reserved or mapped on any rank, ``retryable`` telling that
+        step 1 is what failed. Every rank issues the same collectives in the
         same order whatever fails locally, because each local step is caught and its verdict
         agreed before the next collective:
 
@@ -634,7 +652,7 @@ class SymmMemPool:
             detail = f"symm_mem.empty failed: {type(e).__name__}: {e}"
         ok, reason = _agree(self.group, not detail, detail)
         if not ok:
-            return False, reason
+            return False, reason, True
         try:
             handle = _symm_mem().rendezvous(buf, self.group)
             pad_nbytes = int(handle.signal_pad_size)  # the one read of this allocation
@@ -652,7 +670,7 @@ class SymmMemPool:
             self.group, not detail, detail, same=("the signal pad size in bytes", pad_nbytes)
         )
         if not ok:
-            return False, reason
+            return False, reason, False
         self._buf, self._handle, self._layout = buf, handle, layout
         self._base_offset, self._pad_nbytes = int(handle.offset), pad_nbytes
         self._peer_buffers.clear()
@@ -668,8 +686,8 @@ class SymmMemPool:
             raise
         if not ok:
             self._free(fence=True)
-            return False, f"peer views do not address the peers' regions: {reason}"
-        return True, ""
+            return False, f"peer views do not address the peers' regions: {reason}", False
+        return True, "", False
 
     def _handle_defect(
         self, handle: object, layout: PoolLayout, pad_nbytes: int, min_channels: int
@@ -822,6 +840,19 @@ class SymmMemPool:
         if peer == self.rank:
             return self._buf[start:stop]
         return self._peer_buffer(peer)[start:stop]
+
+    def peer_slot(self, peer: int, slot: int) -> torch.Tensor:
+        """A whole slot on ``peer`` for collectives with rank-interleaved writes.
+
+        The caller assigns disjoint byte ranges to senders and synchronizes all reads and
+        writes. The view has the same lifetime and base offset as ``peer_region``.
+        """
+        self._require_reserved("peer_slot")
+        assert self._layout is not None and self._buf is not None
+        self._check_peer(peer, "peer_slot")
+        start = self._layout.region_start(slot, 0)
+        buf = self._buf if peer == self.rank else self._peer_buffer(peer)
+        return buf.narrow(0, start, self._layout.slot_nbytes)
 
     def _peer_buffer(self, peer: int) -> torch.Tensor:
         view = self._peer_buffers.get(peer)
@@ -1001,7 +1032,7 @@ def probe_symmetric_memory(
         return False, reason
     pool = SymmMemPool(group, device)
     tiny = PoolLayout(pool.world_size, 1, pool.align, pool.align)
-    ok, reason = pool._allocate(tiny, min_channels)
+    ok, reason, _ = pool._allocate(tiny, min_channels)
     if ok:
         pool.release()
     else:
