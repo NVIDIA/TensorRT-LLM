@@ -34,6 +34,12 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 pytestmark = pytest.mark.cpu_only
 
 
+@pytest.fixture(autouse=True)
+def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for var in ("TLLM_DISABLE_MPI", "RAY_LOCAL_WORLD_SIZE", "FORCE_DETERMINISTIC"):
+        monkeypatch.delenv(var, raising=False)
+
+
 def _route(
     quant,
     world,
@@ -56,6 +62,9 @@ def _route(
     attn_backend: str = "TRTLLM",
     torch_compile_config: TorchCompileConfig | None = None,
     prefill_cuda_graph_backend: PrefillCudaGraphBackend = PrefillCudaGraphBackend.DISABLED,
+    gpus_per_node: int = 8,
+    orchestrator_type: str | None = None,
+    enable_return_routed_experts: bool = False,
     mutate=None,
     load_format=None,
     checkpoint_format=None,
@@ -89,6 +98,7 @@ def _route(
             moe_tp_size=moe_tp,
             moe_ep_size=world // moe_tp,
             enable_attention_dp=attn_dp,
+            gpus_per_node=gpus_per_node,
         ),
         quant_config=QuantConfig(quant_algo=quant, **recipe),
     )
@@ -120,6 +130,8 @@ def _route(
         torch_compile_config=torch_compile_config,
         prefill_cuda_graph_backend=prefill_cuda_graph_backend,
         allreduce_strategy=allreduce_strategy,
+        orchestrator_type=orchestrator_type,
+        enable_return_routed_experts=enable_return_routed_experts,
         kv_cache_config=KvCacheConfig(
             mamba_ssm_cache_dtype=state,
             mamba_ssm_stochastic_rounding=stochastic,
@@ -164,6 +176,101 @@ def _route(
 def test_qualified_mapping_uses_default(quant, kv, state, world, capability, target):
     cls = _route(quant, world, 2, state=state, kv_cache_quant_algo=kv, capability=capability)
     assert cls.__module__.split(".")[-2] == target
+
+
+@pytest.mark.parametrize("cap,gpn", [((10, 0), 4), ((10, 3), 4), ((10, 3), 8)])
+@pytest.mark.parametrize("attn_dp", [False, True])
+@pytest.mark.parametrize("moe_tp", [1, 2, 4, 8])
+def test_8gpu_bf16_24_layouts_route(cap: tuple[int, int], gpn: int, attn_dp: bool, moe_tp: int):
+    cls = _route(None, 8, moe_tp, attn_dp=attn_dp, capability=cap, gpus_per_node=gpn)
+    assert cls.__module__.split(".")[-2] == "bf16__sm_103__default"
+
+
+@pytest.mark.parametrize(
+    "quant,world,cap,gpn,match",
+    [
+        (None, 8, (10, 0), 8, "supports only 2x4"),
+        (None, 8, (10, 0), 2, "supports only 2x4"),
+        (None, 8, (10, 3), 1, "supports only 2x4"),
+        (None, 8, (10, 3), 3, "supports only 2x4"),
+        (None, 8, (9, 0), 4, "requires SM100 or SM103"),
+        (None, 4, (10, 0), 4, "requires eight GPUs"),
+        (None, 4, (10, 3), 2, "2x4 eight-rank BF16"),
+        (QuantAlgo.MXFP8, 4, (10, 3), 2, "2x4 eight-rank BF16"),
+        (QuantAlgo.MXFP8, 8, (10, 3), 4, "2x4 eight-rank BF16"),
+    ],
+)
+def test_rejects_unvalidated_8gpu_and_multinode_layouts(quant, world, cap, gpn, match):
+    with pytest.raises(NoTarget, match=match):
+        _route(quant, world, 2, capability=cap, gpus_per_node=gpn)
+
+
+@pytest.mark.parametrize("orch", ["ray", "rpc"], ids=["orchestrator_ray", "orchestrator_rpc"])
+def test_rejects_8gpu_bf16_non_mpi_orchestrator(monkeypatch, orch):
+    with pytest.raises(NoTarget, match="default MPI orchestrator"):
+        _route(None, 8, 1, capability=(10, 0), gpus_per_node=4, orchestrator_type=orch)
+    monkeypatch.setenv("TLLM_DISABLE_MPI", "1")
+    with pytest.raises(NoTarget, match="default MPI orchestrator"):
+        _route(None, 8, 1, capability=(10, 3), gpus_per_node=8)
+
+
+def _mtp(k=None, s=None, c=None, **kw):
+    return MTPDecodingConfig(max_draft_len=k, draft_len_schedule=s, max_concurrency=c, **kw)
+
+
+def _gate(w: int):
+    return _mtp(1, acceptance_rate_window_size=w, acceptance_rate_threshold=0.5)
+
+
+def _lb(n: int | None = None):
+    return MoeLoadBalancerConfig(num_slots=n, layer_updates_per_iter=0)
+
+
+_RELAXED = _mtp(1, use_relaxed_acceptance_for_thinking=True, relaxed_topk=2, relaxed_delta=0.5)
+
+
+@pytest.mark.parametrize(
+    "cap,gpn,kw,match",
+    [
+        ((10, 0), 4, {"spec": _mtp(1, {1: 1})}, "fixed draft"),
+        ((10, 3), 8, {"spec": _mtp(2, {2: 2, 4: 0})}, "fixed draft"),
+        ((10, 0), 4, {"spec": _mtp(2, {2: 2, 3: 1})}, "fixed draft"),
+        ((10, 3), 8, {"spec": _mtp(1, c=1)}, "fixed draft"),
+        ((10, 0), 4, {"spec": _mtp(c=1)}, "fixed draft"),
+        ((10, 0), 4, {"attn_dp": True, "spec": _mtp(1, {1: 1})}, "fixed draft"),
+        ((10, 3), 8, {"attn_dp": True, "spec": _mtp(c=4)}, "fixed draft"),
+        ((10, 0), 4, {"attn_dp": True, "spec": _gate(1)}, "acceptance-rate"),
+        ((10, 3), 8, {"spec": _RELAXED}, "use_relaxed_acceptance_for_thinking"),
+        ((10, 0), 4, {"enable_return_routed_experts": True}, "enable_return_routed_experts=True"),
+        ((10, 0), 4, {"moe_load_balancer": _lb()}, "explicit num_slots"),
+        ((10, 3), 8, {"attn_dp": True, "moe_load_balancer": _lb()}, "explicit num_slots"),
+    ],
+)
+def test_rejects_8gpu_bf16_unsupported_options(cap, gpn, kw, match):
+    args = {k: v.model_copy(deep=True) if k == "spec" else v for k, v in kw.items()}
+    with pytest.raises(NoTarget, match=match):
+        _route(None, 8, 1, capability=cap, gpus_per_node=gpn, **args)
+
+
+@pytest.mark.parametrize(
+    "world,moe_tp,cap,gpn,kw",
+    [
+        (8, 1, (10, 0), 4, {"spec": _mtp(1)}),
+        (8, 1, (10, 3), 8, {"attn_dp": True, "spec": _mtp(1)}),
+        (8, 1, (10, 3), 8, {"spec": _gate(1)}),
+        (8, 1, (10, 0), 4, {"attn_dp": True, "spec": _gate(0)}),
+        (8, 1, (10, 0), 4, {"moe_load_balancer": _lb(16)}),
+        (8, 8, (10, 3), 8, {"moe_load_balancer": _lb()}),
+        (4, 2, (10, 3), 8, {"spec": _mtp(2, {2: 2, 3: 1})}),
+        (4, 2, (10, 3), 8, {"spec": _mtp(1, c=1)}),
+        (4, 2, (10, 3), 8, {"attn_dp": True, "spec": _mtp(1, {1: 1})}),
+        (4, 2, (10, 3), 8, {"spec": _RELAXED, "enable_return_routed_experts": True}),
+    ],
+)
+def test_admits_8gpu_fixed_and_4gpu_preserved_options(world, moe_tp, cap, gpn, kw):
+    args = {k: v.model_copy(deep=True) if k == "spec" else v for k, v in kw.items()}
+    cls = _route(None, world, moe_tp, capability=cap, gpus_per_node=gpn, **args)
+    assert cls.__module__.split(".")[-2] == "bf16__sm_103__default"
 
 
 @pytest.mark.parametrize("backend", ["VANILLA", "FLASHINFER"])

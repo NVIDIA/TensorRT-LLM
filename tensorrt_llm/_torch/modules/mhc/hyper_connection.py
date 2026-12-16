@@ -976,6 +976,7 @@ class mHC(nn.Module):
         early = (
             x_prev is None and coeff_stream is not None and res_in.shape[0] > MMA_SYNC_MAX_TOKENS
         )
+        early_coeffs = None
         if early:
             fork, done = events
             fork.record()
@@ -983,6 +984,7 @@ class mHC(nn.Module):
                 fork.wait()
                 pre, post, comb = self.lagged_coefficients(res_in)
                 done.record()
+            early_coeffs = (pre, post, comb, done)
         if allreduce is not None and x_prev is not None:
             assert not residual_after_wait, "the all-reduce boundary reads its residual early"
             residual, layer_input, *quantized = mhc_allreduce_post_collapse_norm(
@@ -1018,7 +1020,8 @@ class mHC(nn.Module):
             layer_input = Fp4QuantizedTensor(
                 fp4, scales, is_sf_swizzled=False, unquantized_hidden_states=layer_input
             )
-        if early:
+        if early_coeffs is not None:
+            pre, post, comb, done = early_coeffs
             return residual, pre, post, comb, layer_input, done, *quantized
         if coeff_stream is None:
             pre, post, comb = self.lagged_coefficients(residual)
