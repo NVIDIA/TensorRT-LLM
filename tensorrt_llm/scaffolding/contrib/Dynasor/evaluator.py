@@ -379,7 +379,8 @@ def strip_string(string: str, skip_unit: bool = False) -> str:
     string = re.sub(r"\\mbox{.*?}", "", string)
 
     # quote
-    string = string.replace("'", "")
+    if len(string) >= 2 and string[0] == string[-1] and string[0] in ("'", '"'):
+        string = string[1:-1]
     string = string.replace('"', "")
 
     # i, j
