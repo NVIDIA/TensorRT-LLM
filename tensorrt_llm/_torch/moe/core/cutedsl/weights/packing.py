@@ -1,0 +1,48 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""FC1 row order of CuTe DSL expert weights and their per-block scales."""
+
+import torch
+
+
+def _interleave(x: torch.Tensor, group_size: int, dim: int, *, gate_first: bool) -> torch.Tensor:
+    dim %= x.ndim
+    assert x.size(dim) % (2 * group_size) == 0
+    halves = x.unflatten(dim, (2, -1, group_size))
+    if gate_first:
+        halves = halves.flip((dim,))
+    return halves.transpose(dim, dim + 1).contiguous().view(x.shape)
+
+
+def interleave_linear_and_gate(
+    x: torch.Tensor, group_size: int = 64, dim: int = -1
+) -> torch.Tensor:
+    """Interleave the up and gate halves along dim, up group first."""
+    return _interleave(x, group_size, dim, gate_first=False)
+
+
+def interleave_gate_and_linear(
+    x: torch.Tensor, group_size: int = 16, dim: int = -1
+) -> torch.Tensor:
+    """Interleave the up and gate halves along dim, gate group first."""
+    return _interleave(x, group_size, dim, gate_first=True)
+
+
+def pack_nvfp4_fc1_rows(x: torch.Tensor, *, sm: int) -> torch.Tensor:
+    """Pack one expert's concatenated up/gate rows for grouped GEMM or fused FC12."""
+    if sm == 107:
+        return interleave_gate_and_linear(x, group_size=16, dim=0)
+    return interleave_linear_and_gate(x, group_size=64, dim=0)

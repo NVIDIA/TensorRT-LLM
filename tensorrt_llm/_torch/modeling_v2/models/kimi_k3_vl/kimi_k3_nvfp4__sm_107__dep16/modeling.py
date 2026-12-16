@@ -4661,10 +4661,12 @@ class K3MoERuntime(nn.Module):
                 )
             self.routed_experts = K3RoutedExperts(
                 kernels=self._moe_backend,
-                num_experts=self.num_experts,
-                top_k=self.top_k,
+                make_weights_spec=moe_weights_spec,
                 hidden_size=self.moe_hidden_size,
                 intermediate_size=cfg.moe_intermediate_size,
+                launch_sm=107,
+                num_experts=self.num_experts,
+                top_k=self.top_k,
                 mapping=routed_mapping,
                 layer_idx=layer_idx,
                 situ_beta=situ_beta,
@@ -5460,7 +5462,7 @@ class KimiK3DefaultModelingV2(DecoderModel):
 
 
 # The weight mixins: weights.py imports the blocks above from this module.
-from .weights import KimiK3DefaultTextWeights, KimiK3DefaultWeights  # noqa: E402
+from .weights import KimiK3DefaultTextWeights, KimiK3DefaultWeights, moe_weights_spec  # noqa: E402
 
 
 class KimiK3DefaultForCausalLM(

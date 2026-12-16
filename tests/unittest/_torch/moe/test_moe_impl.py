@@ -62,6 +62,7 @@ from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
 from tensorrt_llm._torch.locality_domain.policy import LocalityDomainPolicy
 from tensorrt_llm._torch.locality_domain_utils import is_locality_domain_enabled
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.moe.core.cutedsl.autotune.runners import nvfp4 as nvfp4_runners
 from tensorrt_llm._torch.moe.fused_moe import (
     DeepSeekV3MoeRoutingMethod,
     DeepSeekV4MoeRoutingMethod,
@@ -899,9 +900,7 @@ def test_fp8_block_scale_moe_fallback_tactic_is_explicit_and_deterministic():
 def test_cutedsl_count_native_runner_keeps_both_tactics_and_threads_counts(
     monkeypatch: pytest.MonkeyPatch, use_direct_expert_metadata: bool
 ) -> None:
-    monkeypatch.setattr(
-        "tensorrt_llm._torch.moe.fused_moe.cutedsl.runners.get_sm_version", lambda: 100
-    )
+    monkeypatch.setattr(nvfp4_runners, "get_sm_version", lambda: 100)
     forward_impl = MagicMock(return_value=torch.empty(1))
     runner = CuteDslFusedMoENvfp4Runner(
         forward_impl=forward_impl,
@@ -1543,7 +1542,6 @@ def _setup_cutedsl_nvfp4_fc1_zero_env(
 ) -> _Fc1ZeroEnv:
     """Build a GPU-free TrtllmCutedslGroupedGemmNvfp4Impl with stubbed FC1/FC2/memset ops."""
     import tensorrt_llm._torch.moe.fused_moe.cutedsl.grouped_gemm.nvfp4 as nvfp4_mod
-    import tensorrt_llm._torch.moe.fused_moe.cutedsl.runners as runners_mod
 
     class _DummyEvent:
         def record(self, stream: object | None = None) -> None:
@@ -1559,7 +1557,7 @@ def _setup_cutedsl_nvfp4_fc1_zero_env(
     _record_streams(monkeypatch)
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, _stream: None)
     monkeypatch.setattr(nvfp4_mod, "get_sm_version", lambda: 103)
-    monkeypatch.setattr(runners_mod, "get_sm_version", lambda: 103)
+    monkeypatch.setattr(nvfp4_runners, "get_sm_version", lambda: 103)
     tuner = AutoTuner()
     monkeypatch.setattr(AutoTuner, "get", classmethod(lambda cls: tuner))
 
@@ -5254,6 +5252,58 @@ def test_megamoe_cutedsl_quantize_input_applies_pre_quant_scale(
     expected = x * backend.fc31_act_scale if has_pre_quant_scale else x
     torch.testing.assert_close(quantized, expected, rtol=0, atol=0)
     assert global_scale is backend.fc31_input_scale
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "leaf_cls, quant_algo",
+    [
+        (TrtllmCutedslGroupedGemmNvfp4Impl, QuantAlgo.NVFP4),
+        (TrtllmCutedslGroupedGemmNvfp4PlusImpl, QuantAlgo.NVFP4_PLUS),
+        (CuteDslFc12FusedMoE, QuantAlgo.NVFP4),
+    ],
+)
+def test_cutedsl_weight_view_binds_reloaded_parameters(
+    leaf_cls: type, quant_algo: QuantAlgo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The runner must see every new Parameter after pre_reload_weights recreates its storage."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from tensorrt_llm._torch.moe.fused_moe.cutedsl.grouped_gemm import nvfp4
+
+    monkeypatch.setattr(nvfp4, "get_sm_version", lambda: 107)
+    backend = leaf_cls.__new__(leaf_cls)
+    torch.nn.Module.__init__(backend)
+    backend.quant_config = QuantConfig(quant_algo=quant_algo)
+    backend.quant_method = backend._get_quant_method()
+    backend.layer_load_balancer = None
+    backend._locality_domain_runtime = None
+    backend._weights_created = True
+    backend.expert_size_per_partition = 2
+    backend.slot_start = 1
+    names = {
+        "w3_w1_weight": "w3_w1_weight",
+        "fc1_weight_scale": "w3_w1_weight_scale",
+        "fc1_global_scale": "fc31_alpha",
+        "w2_weight": "w2_weight",
+        "fc2_weight_scale": "w2_weight_scale",
+        "fc2_global_scale": "fc2_alpha",
+    }
+    # Only binding is under test. Fake CUDA tensors exercise the real reload allocator and hooks.
+    with FakeTensorMode():
+        backend.rebuild_tensor_metadata = {}
+        for name in (*names.values(), "fc31_input_scale", "fc2_input_scale"):
+            parameter = torch.nn.Parameter(torch.ones(2, device="cuda"), requires_grad=False)
+            backend.register_parameter(name, parameter)
+            backend.rebuild_tensor_metadata[name] = {"meta": parameter.to("meta")}
+        backend.post_load_weights()
+        before = backend._build_local_weight_view()
+        backend.pre_reload_weights()
+        backend.post_load_weights()
+        after = backend._build_local_weight_view()
+        for field, name in names.items():
+            assert getattr(after, field) is getattr(backend, name)
+            assert getattr(after, field) is not getattr(before, field)
 
 
 def _make_cutedsl_sibling_for_quantize_input_test(
@@ -9553,7 +9603,7 @@ def test_cutedsl_fc12_run_moe_sort_tables(
     backend.routing_method = None
     weights = MagicMock(expert_size_per_partition=8, slot_start=0)
     backend._build_local_weight_view = lambda: weights
-    sort_outputs = (None,) * 6
+    sort_outputs = tuple(torch.tensor([i], dtype=torch.int32) for i in range(6))
     sort_tables = (
         MoESortTables(tile_size=sort_tile_size, outputs=sort_outputs)
         if sort_tile_size is not None
@@ -9564,6 +9614,14 @@ def test_cutedsl_fc12_run_moe_sort_tables(
 
     def fused_op(**kwargs) -> None:
         assert kwargs["reserved_sms"] == 0
+        assert kwargs["tile_idx_to_group_idx"] is sort_outputs[0]
+        assert kwargs["tile_idx_to_mn_limit"] is sort_outputs[1]
+        assert kwargs["expanded_idx_to_permuted_idx"] is sort_outputs[2]
+        assert kwargs["permuted_idx_to_expanded_idx"] is sort_outputs[3]
+        assert kwargs["num_non_exiting_tiles"] is sort_outputs[5]
+        assert kwargs["global_sf"] is backend.fc2_input_scale
+        assert kwargs["fc1_alpha"] is weights.fc1_global_scale
+        assert kwargs["fc2_alpha"] is weights.fc2_global_scale
         calls.append("kernel")
 
     monkeypatch.setattr(torch.ops.trtllm, "moe_sort", sort, raising=False)

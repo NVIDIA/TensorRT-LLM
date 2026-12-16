@@ -21,6 +21,8 @@ from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
 import torch
 
+from ..core.cutedsl.routing import MoESortTables
+
 if TYPE_CHECKING:
     from tensorrt_llm._torch.utils import ActivationType
     from tensorrt_llm.models.modeling_utils import QuantAlgo
@@ -858,19 +860,6 @@ class MoEReplicaPlan:
     def wait_for_routes(self) -> None:
         """Order the first route consumer after the plan producer on device."""
         self._wait_for_routes()
-
-
-@dataclass(frozen=True)
-class MoESortTables:
-    """This rank's ``moe_sort`` outputs, produced by the routing kernel itself.
-
-    ``outputs`` are the six tensors ``torch.ops.trtllm.moe_sort`` returns, in
-    its order, for the routed expert ids, the rank's expert range and
-    ``tile_size``.
-    """
-
-    tile_size: int
-    outputs: Tuple[torch.Tensor, ...]
 
 
 @dataclass(frozen=True)

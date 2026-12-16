@@ -9,10 +9,38 @@ The kernel performs: C = alpha_post * SwiGLU(alpha * (A @ B.T))
 import pytest
 import torch
 
+from tensorrt_llm._torch.moe.core.cutedsl.experts.dense_gemm.nvfp4 import (
+    pack_dense_gemm_fc2_scales,
+    pack_dense_gemm_fc2_weight,
+)
 from tensorrt_llm._torch.moe.fused_moe.quantization import interleave_linear_and_gate
 from tensorrt_llm._torch.utils import swizzle_sf, unswizzle_sf
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.math_utils import pad_up
+
+
+@pytest.mark.cpu_only
+def test_dense_fc2_packs_experts_across_k() -> None:
+    """Each hidden row contains the K slice of every local expert, for weights and scales."""
+    num_experts, hidden, intermediate = 2, 128, 256
+    generator = torch.Generator().manual_seed(42)
+    weights = torch.randint(
+        256, (num_experts, hidden, intermediate // 2), dtype=torch.uint8, generator=generator
+    )
+    scales = torch.randint(
+        256, (num_experts, hidden, intermediate // 16), dtype=torch.uint8, generator=generator
+    )
+    expected_weights = torch.cat(weights.unbind(), dim=1)
+    expected_scales = swizzle_sf(
+        torch.cat(scales.unbind(), dim=1), hidden, num_experts * intermediate
+    )
+    swizzled = swizzle_sf(scales, hidden, intermediate).view_as(scales)
+
+    packed = pack_dense_gemm_fc2_weight(weights)
+    packed_scales = pack_dense_gemm_fc2_scales(swizzled, num_experts, hidden, intermediate, 16)
+    assert packed.shape == weights.shape and packed_scales.shape == swizzled.shape
+    assert torch.equal(packed.view_as(expected_weights), expected_weights)
+    assert torch.equal(packed_scales.flatten(), expected_scales.flatten())
 
 
 def swiglu_ref(x: torch.Tensor) -> torch.Tensor:

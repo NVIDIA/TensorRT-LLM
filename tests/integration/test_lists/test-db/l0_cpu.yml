@@ -457,6 +457,10 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3r_moe/test_k3r_fc12_layout.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/test_kimi_k3_no_env_switches.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/common/test_k3_common.py
+  - unittest/_torch/modeling_v2/models/kimi_k3_vl/common/test_k3_engine_probes.py::test_fc12_rejects_invalid_expert_storage
+  - unittest/_torch/modeling_v2/models/kimi_k3_vl/common/test_k3_engine_probes.py::test_fc12_capture_keeps_each_outer_tile
+  - unittest/_torch/modeling_v2/models/kimi_k3_vl/common/test_k3_engine_probes.py::test_k3_bind_rejects_wrong_producer_recipe
+  - unittest/_torch/modeling_v2/models/kimi_k3_vl/ops/moe/test_k3r_weight_binding.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/common/test_k3_kda_metadata.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3r_mla_decode/test_k3r_mla_helpers.py
   # MiniMax-M3 sm_107 tp2 target: its device-free (cpu_only) tests.

@@ -130,6 +130,26 @@ RUNTIME_INTERFACE_HOMES: Dict[str, str] = {
 
 #: Kernels under ``_torch/moe/`` (not the fused MoE layer): module -> (symbols, reason).
 MOE_KERNELS: Dict[str, Tuple[object, str]] = {
+    "tensorrt_llm._torch.moe.core.cutedsl.autotune.runners.nvfp4": (
+        {"CuteDslFusedMoENvfp4Runner", "CuteDslFc12FusedMoENvfp4Runner"},
+        "the outer routing tile runners used by Kimi's NVFP4 experts",
+    ),
+    "tensorrt_llm._torch.moe.core.cutedsl.experts.fused_fc12.nvfp4": (
+        {"FC12_TILE_SIZES", "fused_fc12_nvfp4_experts"},
+        "the fused FC12 launch and its routing tile sizes",
+    ),
+    "tensorrt_llm._torch.moe.core.cutedsl.routing": (
+        {"MoESortTables", "MoeSortOutputs"},
+        "the routing tables consumed by grouped GEMM and FC12",
+    ),
+    "tensorrt_llm._torch.moe.core.cutedsl.weights": (
+        {"NvFp4WeightView"},
+        "the packed weight operands passed from the loader to the expert kernels",
+    ),
+    "tensorrt_llm._torch.moe.core.cutedsl.weights.packing": (
+        {"pack_nvfp4_fc1_rows"},
+        "the FC1 weight and block-scale row order of the NVFP4 kernels",
+    ),
     "tensorrt_llm._torch.moe.kernels.rubin": (
         {"manual_mma_128dp"},
         "the 128-datapath MMA helpers of the Rubin MoE kernels, which the family's copy of the "
@@ -338,6 +358,21 @@ def test_resolver_reads_relative_and_string_imports(tmp_path, monkeypatch):
     assert (f"{_FAMILY_PACKAGE}.common", "multi_stream") in got
     outside = {m for m, _ in got if not m.startswith(_FAMILY_PACKAGE)} - {"importlib"}
     assert all(_is_forbidden(m) for m in outside), outside
+
+
+def test_moe_kernel_imports_are_symbol_specific(tmp_path, monkeypatch):
+    runners = "tensorrt_llm._torch.moe.core.cutedsl.autotune.runners.nvfp4"
+    (tmp_path / "modeling.py").write_text(
+        f"from {runners} import CuteDslFusedMoENvfp4Runner\n"
+        f"from {runners} import _runner_tactics_match_tile_size\n"
+        "from tensorrt_llm._torch.moe.fused_moe.impl_base import MoEImplBase\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys.modules[__name__], "_FAMILY_DIR", tmp_path)
+    assert {(item.module, item.symbol) for item in scan().violations} == {
+        (runners, "_runner_tactics_match_tile_size"),
+        ("tensorrt_llm._torch.moe.fused_moe.impl_base", "MoEImplBase"),
+    }
 
 
 def test_no_v1_imports():

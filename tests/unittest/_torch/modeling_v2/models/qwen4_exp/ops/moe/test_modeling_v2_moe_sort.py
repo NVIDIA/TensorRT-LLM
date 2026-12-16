@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU test for the moe_sort entry of the Qwen3.8-Flash-Next target.
+"""GPU test for the catalog moe_sort entry used by Qwen3.8 and Kimi K3.
 
 The entry owns the contract. This file turns a cell into expert ids and holds
 the claims no cell carries: CUDA-graph replay on new ids at the largest captured
@@ -12,9 +12,7 @@ import zlib
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.moe_sort import (  # noqa: E501
-    moe_sort as op,
-)
+from tensorrt_llm._torch.modeling_v2.catalog.moe.moe_sort import moe_sort as op
 
 __extra_import_path__ = ["../../../.."]
 from _validating import certifying, validating  # noqa: E402,F401 — path above; fixture by name
@@ -135,10 +133,10 @@ def test_certified_cells(cell, certifying):  # noqa: F811 — pytest resolves th
     certifying(op)
     s = cell.spec
     seed = zlib.crc32(cell.why.encode())
-    ids = _ids(s["dist"], s["tokens"], s["tile_tokens_dim"], seed)
+    ids = _ids(s["dist"], s["tokens"], s["tile_tokens_dim"], seed, s["num_experts"], s["top_k"])
     args = _args(ids, s["tile_tokens_dim"], seed, s["scales_dtype"])
-    assert (s["num_experts"], s["top_k"]) == (args["num_experts"], args["top_k"])
-    assert (s["local_expert_offset"], s["local_num_experts"]) == (0, E)
+    for key in ("num_experts", "top_k", "local_expert_offset", "local_num_experts"):
+        args[key] = s[key]
     ids_before = ids.clone()
     scales_before = args["token_final_scales"].clone()
     out, ref = _check(args)

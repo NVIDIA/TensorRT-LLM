@@ -3415,6 +3415,16 @@ def test_a_clamped_bf16_swiglu_leaves_the_cutedsl_literal_for_cutlass_and_fails_
 
 _DENSEGEMM_IMPL_ID = "trtllm.cutedsl.dense_gemm.nvfp4"
 
+
+def test_densegemm_literal_selects_the_nvfp4_leaf_on_blackwell() -> None:
+    config = _cutedsl_model_config(QuantAlgo.NVFP4)
+    config.moe_backend = "DENSEGEMM"
+    with override_moe_environment(_cutedsl_environment(103)):
+        report = resolve_moe_impl(config)
+    assert impl_class_for(report) is TrtllmCutedslDenseGemmNvfp4Impl
+    assert not report.degraded
+
+
 # The legacy alias, the class that carries the identity, the id it publishes,
 # and the scheduler kind that class declares.
 _SINGLE_FORMAT_IMPLS = (

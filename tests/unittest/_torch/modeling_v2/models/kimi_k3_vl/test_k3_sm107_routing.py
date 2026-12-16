@@ -82,6 +82,8 @@ _MLA_LAYERS = (*range(3, 91, 4), 91, 92)
 def _text_config():
     return SimpleNamespace(
         model_type="kimi_k3",
+        routed_expert_hidden_size=3584,
+        moe_intermediate_size=3072,
         mla_use_output_gate=True,
         attn_res_block_size=12,
         linear_attn_config={"full_attn_layers": [i + 1 for i in _MLA_LAYERS]},
@@ -206,6 +208,38 @@ _FC12 = SimpleNamespace(
     dwdp_config=None,
     kv_cache_config=SimpleNamespace(dtype="nvfp4"),
 )
+
+
+@pytest.mark.parametrize(
+    "tp, hidden, intermediate, reason",
+    [
+        (2, 3584, 3056, "16 .* MoE TP"),
+        (2, 3584, 3200, "padded intermediate=1600"),
+        (1, 3456, 3072, "hidden_size=3456"),
+        (2, 3584, 448, None),
+        (1, 3584, 3056, None),
+    ],
+)
+def test_helix8_cutedsl_expert_widths(
+    tp: int, hidden: int, intermediate: int, reason: str | None
+) -> None:
+    config = _model_config(_helix8(tp, 8 // tp))
+    text = config.pretrained_config.text_config
+    text.routed_expert_hidden_size = hidden
+    text.moe_intermediate_size = intermediate
+    if reason:
+        with pytest.raises(NoTarget, match=reason):
+            _route_name(config, _FC12)
+    else:
+        assert "helix8" in _route_name(config, _FC12)
+
+
+def test_tp1_declines_partial_rubin_activation_scale_rows() -> None:
+    worker = _worker(_HELIX8_TP2EP4_RECIPE, "ctx")
+    config = _model_config(_mapping(worker))
+    config.pretrained_config.text_config.routed_expert_hidden_size = 3456
+    with pytest.raises(NoTarget, match="256-aligned hidden_size"):
+        _route_name(config, _llm_args(worker))
 
 
 @pytest.mark.parametrize(

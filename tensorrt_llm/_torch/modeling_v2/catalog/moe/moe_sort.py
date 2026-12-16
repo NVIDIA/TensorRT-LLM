@@ -8,8 +8,8 @@ from __future__ import annotations
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.moe.core.cutedsl.routing import moe_sort as sort_expert_ids
 
 
 def _ckpt(tokens: int, tile_tokens_dim: int, dist: str = "router") -> dict:
@@ -68,7 +68,7 @@ class MoeSort(OpWrapper):
     any output.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     # One cell per kernel path the target reaches at its tile, 128: block (T <= 4),
     # cluster (T 5..8192) and cooperative (T >= 8193).
@@ -84,6 +84,26 @@ class MoeSort(OpWrapper):
         Cell(
             why="tile 128: 8193 rows; first cooperative-kernel T (prefill)",
             spec=_ckpt(8193, 128),
+        ),
+        Cell(
+            why="Kimi helix8 EP8 final rank, 112 local experts and a 128-row tile",
+            spec=dict(
+                _ckpt(16, 128),
+                num_experts=896,
+                top_k=16,
+                local_expert_offset=784,
+                local_num_experts=112,
+            ),
+        ),
+        Cell(
+            why="Kimi helix8 TP2 EP4 final rank, 224 local experts and a 256-row FC12 tile",
+            spec=dict(
+                _ckpt(16, 256),
+                num_experts=896,
+                top_k=16,
+                local_expert_offset=672,
+                local_num_experts=224,
+            ),
         ),
     )
 
@@ -141,13 +161,11 @@ class MoeSort(OpWrapper):
     and silently sorts only the wrapped remainder from 2^32); `tile_tokens_dim`
     <= 0 (the host divides by it).
 
-    Certified only at the checkpoint's values: num_experts 512, top_k 10, all
-    experts local (offset 0), tile 128 (the target's), fp32 scales, and T 1,
-    300 and 8193 (block, cluster and the first cooperative T); CUDA-graph replay
-    on new ids at T = 128; the contiguity guard. The order, unwritten-region,
-    data-hazard and loud-rejection statements above were measured at bring-up
-    and are not re-driven by the test. Expert parallelism, tile 256 and other
-    tiles, other expert counts and the histogram path are uncertified.
+    Qwen3.8 cells cover 512 local experts, top-10, tile 128 and the block,
+    cluster and cooperative paths. Kimi K3 helix8 cells cover nonzero local
+    expert offsets at top-16 for EP8 and TP2 EP4. Replay on new ids at 128
+    rows and the contiguity guard have separate tests. The histogram path and
+    value-dependent hazards above were checked at bring-up.
 
     Hard limits (sm_103)
       T * top_k         boundary 2^31 pairs (int32 product)
@@ -165,14 +183,16 @@ class MoeSort(OpWrapper):
         local_num_experts: int,
         tile_tokens_dim: int,
     ) -> list[torch.Tensor]:
-        return torch.ops.trtllm.moe_sort(
-            token_selected_experts=token_selected_experts,
-            token_final_scales=token_final_scales,
-            num_experts=num_experts,
-            top_k=top_k,
-            local_expert_offset=local_expert_offset,
-            local_num_experts=local_num_experts,
-            tile_tokens_dim=tile_tokens_dim,
+        return list(
+            sort_expert_ids(
+                token_selected_experts=token_selected_experts,
+                token_final_scales=token_final_scales,
+                num_experts=num_experts,
+                top_k=top_k,
+                local_expert_offset=local_expert_offset,
+                local_num_experts=local_num_experts,
+                tile_tokens_dim=tile_tokens_dim,
+            )
         )
 
     def reference(

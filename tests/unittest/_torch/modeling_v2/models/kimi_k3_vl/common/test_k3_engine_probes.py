@@ -137,10 +137,7 @@ def test_spec_decode_head_reads_main_names():
 
 
 def test_routed_experts_tune_the_routing_tile_like_mains_runners():
-    """The routed experts (every target but dep16) run their own kernel chains; the AutoTuner picks
-    the routing tile through the family's copies of main's two CuteDSL outer runners
-    (``ops/moe/k3r_experts``). The copies keep main's AutoTuner keys, ``unique_id``, routing tiles
-    and tuning config, so a tactic cache written by either serves the other."""
+    """Kimi shares V1's tile tuner and preserves its model-specific persisted cache keys."""
     from tensorrt_llm._torch.moe.fused_moe.cutedsl.fused_fc12.nvfp4 import (
         CuteDslFc12FusedMoENvfp4Runner,
     )
@@ -167,6 +164,8 @@ def test_routed_experts_tune_the_routing_tile_like_mains_runners():
             workload_identity=identity,
             **geometry,
         )
+        assert type(ours).__name__ == ("_TileRunner" if kernels == "CUTEDSL" else "_Fc12TileRunner")
+        assert isinstance(ours, mains)
         assert ours.unique_id() == theirs.unique_id(), kernels
         assert ours.tile_size_of(-1) == theirs.tile_size_of(-1) == 128
         assert ours.tile_size_of(256) == theirs.tile_size_of(256) == 256
@@ -179,7 +178,7 @@ def test_routed_experts_tune_the_routing_tile_like_mains_runners():
             (c.input_idx, c.dim_idx) for c in b.constraint_specs
         ]
         assert a.use_cold_l2_cache == b.use_cold_l2_cache
-    assert kx._tile_runner_class("CUTEDSL_FC12").tile_sizes() == (
+    assert kx._tile_runner_class("CUTEDSL_FC12")._tile_sizes() == (
         CuteDslFc12FusedMoENvfp4Runner._tile_sizes()
     )
 
@@ -629,3 +628,263 @@ def test_fp8_weight_read_linear_serves_the_k3_projection_reads(glue):
         if attr not in _OPTIONAL_PROJECTION_READS and not hasattr(projection, attr)
     )
     assert not missing, missing
+
+
+@pytest.mark.cpu_only
+def test_fc12_rejects_invalid_expert_storage() -> None:
+    """The native launch reinterprets packed weights and assumes a 32-byte-aligned TMA base."""
+    from dataclasses import replace
+
+    import torch
+
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.moe.k3_fc12_experts import (
+        k3_fc12_experts,
+    )
+    from tensorrt_llm._torch.modeling_v2.weight_layout.moe.cutedsl import (
+        build_cutedsl_nvfp4_launch_layout,
+    )
+    from tensorrt_llm._torch.moe.core.cutedsl.routing import MoeSortOutputs
+    from tensorrt_llm._torch.moe.core.cutedsl.weights import NvFp4WeightView
+
+    experts, h, inter = 1, 256, 256
+    fc1 = torch.empty(experts, 2 * inter, h // 16, dtype=torch.int64)
+    fc2 = torch.empty(experts, h, inter // 16, dtype=torch.int64)
+    alpha = torch.ones(experts)
+    weights = NvFp4WeightView(
+        fc1,
+        torch.empty(experts, 2 * inter, h // 64, dtype=torch.int32),
+        alpha,
+        fc2,
+        torch.empty(experts, h, inter // 64, dtype=torch.int32),
+        alpha,
+        experts,
+        0,
+        layout=build_cutedsl_nvfp4_launch_layout(h, inter, sm=107, impl_id=k3_fc12_experts.impl_id),
+    )
+    pairs = torch.zeros(1, 1, dtype=torch.int32)
+    scalar = torch.ones(1, dtype=torch.int32)
+    tables = MoeSortOutputs(
+        scalar, scalar, pairs, torch.zeros(128, dtype=torch.int32), scalar, scalar
+    )
+    x = torch.empty(1, h // 2, dtype=torch.uint8)
+    sf = torch.empty(1, h // 16, dtype=torch.uint8)
+    out = torch.empty(1, h, dtype=torch.bfloat16)
+
+    def validate(
+        w: NvFp4WeightView,
+        routes: MoeSortOutputs = tables,
+        tile: int = 128,
+        counters: torch.Tensor | None = None,
+        output: torch.Tensor = out,
+    ) -> None:
+        k3_fc12_experts.is_valid(
+            x,
+            sf,
+            w,
+            torch.tensor(1.0),
+            routes,
+            pairs.float(),
+            output,
+            num_experts=experts,
+            tile_size=tile,
+            zeroed_counters=counters,
+        )
+
+    validate(weights)
+    validate(weights, counters=torch.zeros(96, dtype=torch.int32))
+    with pytest.raises(AssertionError, match="FC1 K"):
+        validate(weights, output=out[:, :128])
+    with pytest.raises(AssertionError, match="FC2 K"):
+        validate(replace(weights, w3_w1_weight=fc1[:, :128]))
+    with pytest.raises(AssertionError):
+        validate(weights, tile=512)
+    with pytest.raises(AssertionError):
+        validate(weights, tile=256)  # the inverse table was sized for tile 128
+    for index, table in enumerate(tables):
+        invalid = tables._replace(**{tables._fields[index]: table[:0]})
+        with pytest.raises(AssertionError):
+            validate(weights, routes=invalid)
+    for counters in (
+        torch.zeros(96, dtype=torch.uint8),
+        torch.zeros(192, dtype=torch.int32)[::2],
+        torch.zeros((2, 48), dtype=torch.int32),
+        torch.empty(96, dtype=torch.int32, device="meta"),
+    ):
+        with pytest.raises(AssertionError):
+            validate(weights, counters=counters)
+    with pytest.raises(ValueError, match="bound launch layout"):
+        validate(replace(weights, layout=None))
+    # Blackwell and Rubin use the same storage shapes but interleave the gated rows differently.
+    blackwell = build_cutedsl_nvfp4_launch_layout(
+        h, inter, sm=103, impl_id="trtllm.cutedsl.grouped_gemm.nvfp4"
+    )
+    with pytest.raises(ValueError, match="layout fingerprint"):
+        validate(replace(weights, layout=blackwell))
+    wrong_width = build_cutedsl_nvfp4_launch_layout(
+        h, 2 * inter, sm=107, impl_id=k3_fc12_experts.impl_id
+    )
+    with pytest.raises(ValueError, match="layout fingerprint"):
+        validate(replace(weights, layout=wrong_width))
+    # PyTorch ignores the leading stride when there is a single expert. The kernel layout
+    # describes an explicit expert stride for each of its packed tensor maps.
+    for name in ("w3_w1_weight", "fc1_weight_scale", "w2_weight", "fc2_weight_scale"):
+        operand = getattr(weights, name)
+        wrong_stride = operand.as_strided(operand.shape, (0, *operand.stride()[1:]))
+        assert wrong_stride.is_contiguous() and wrong_stride.stride() != operand.stride()
+        with pytest.raises(ValueError, match="stride"):
+            validate(replace(weights, **{name: wrong_stride}))
+
+    unaligned = fc1.new_empty(fc1.numel() + 1)[1:].view_as(fc1)
+    for invalid in (
+        replace(weights, w3_w1_weight=fc1.float()),
+        replace(weights, fc1_weight_scale=weights.fc1_weight_scale[:, :-1]),
+        replace(weights, w2_weight=fc2.transpose(1, 2).contiguous().transpose(1, 2)),
+        replace(weights, w3_w1_weight=unaligned),
+        replace(weights, fc2_global_scale=alpha[:0]),
+    ):
+        with pytest.raises(ValueError):
+            validate(invalid)
+
+
+@pytest.mark.cpu_only
+def test_k3_bind_rejects_wrong_producer_recipe(monkeypatch):
+    """A Blackwell producer and Rubin launcher have equal tensor extents but different FC1 rows."""
+    from functools import partial
+
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.common.weights import (
+        K3CuteDslNvfp4WeightsSpec,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.moe import k3r_experts
+    from tensorrt_llm.mapping import Mapping
+
+    monkeypatch.setattr(k3r_experts, "get_sm_version", lambda: 107)
+    monkeypatch.setattr(k3r_experts, "IS_CUTLASS_DSL_RUBIN_AVAILABLE", True)
+    blackwell = partial(
+        K3CuteDslNvfp4WeightsSpec,
+        sm=103,
+        impl_id=k3r_experts.cute_dsl_grouped_gemm_nvfp4_experts.impl_id,
+    )
+    rubin = partial(K3CuteDslNvfp4WeightsSpec, sm=107, impl_id=k3r_experts.k3_fc12_experts.impl_id)
+
+    def layer(producer, hidden=256, intermediate=448):
+        return k3r_experts.K3RoutedExperts(
+            kernels="CUTEDSL_FC12",
+            make_weights_spec=producer,
+            hidden_size=hidden,
+            intermediate_size=intermediate,
+            launch_sm=107,
+            num_experts=1,
+            top_k=1,
+            mapping=Mapping(world_size=2, tp_size=2, moe_tp_size=2, rank=0),
+            layer_idx=0,
+            situ_beta=4.0,
+            situ_linear_beta=25.0,
+            aux_stream=None,
+            max_chunk_tokens=1,
+        )
+
+    mismatch = layer(blackwell)
+    with pytest.raises(ValueError, match="layout fingerprint"):
+        mismatch.post_load_weights()
+
+    # I=448 on TP2 leaves 224 columns, which are packed into the FC12 K tile of 256.
+    matched = layer(rubin)
+    matched.post_load_weights()
+    assert matched.backend.bound_weights.layout.inter_part == 256
+    with pytest.raises(ValueError, match="16 .* MoE TP"):
+        layer(rubin, hidden=3584, intermediate=3056)
+    with pytest.raises(ValueError, match="padded intermediate=1600"):
+        layer(rubin, hidden=3584, intermediate=3200)
+    with pytest.raises(ValueError, match="hidden_size=128"):
+        layer(rubin, hidden=128)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("mixed", [True, False], ids=["mixed", "chunks"])
+def test_fc12_capture_keeps_each_outer_tile(monkeypatch: pytest.MonkeyPatch, mixed: bool) -> None:
+    """Capture and replay the real outer and inner runners, without compiling an SM107 kernel."""
+    import torch
+
+    from tensorrt_llm._torch.autotuner import AutoTuner, OptimizationProfile, TuningConfig
+    from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
+    from tensorrt_llm._torch.moe.core.cutedsl.autotune import runners
+
+    if not IS_CUTLASS_DSL_RUBIN_AVAILABLE:
+        pytest.skip("K3Fc12Runner requires the Rubin CuTe DSL")
+
+    kx = _k3_module("ops.moe.k3r_experts")
+    fc12 = _k3_module("kernels.k3r_moe.fc12_runner")
+    monkeypatch.setattr(fc12, "get_sm_version", lambda: 107)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "SM107")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 7))
+    monkeypatch.setenv("TLLM_PROFILING_TIMER", "cuda_event")
+    tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "get", staticmethod(lambda: tuner))
+
+    tiles = [128] if mixed else [128, 256, 128]
+    cached = iter(tiles)
+    outer_op = kx.TILE_TUNER_KEYS["CUTEDSL_FC12"]
+
+    def cache_entry(op, *args, **kwargs):
+        return (True, 0, next(cached), 0.0) if op == outer_op else (False, 0, -1, 0.0)
+
+    monkeypatch.setattr(tuner.profiling_cache, "search_cache", cache_entry)
+    x = torch.empty(1, 128)
+    ids = torch.zeros(1, 1, dtype=torch.int32)
+    scales = torch.ones(1, 1)
+    chosen_inner_tiles = []
+
+    def launch(x, ids, scales, x_sf, output, weights, *, tile_size, **kwargs):
+        inner = fc12.K3Fc12Runner(1, 1, 1, 0, tile_size)
+        # Only shapes enter can_implement: hidden 256, intermediate 256,
+        # one local expert and a tile-padded permutation.
+        w1 = torch.empty(1, 512, 128, device="meta")
+        w2 = torch.empty(1, 256, 128, device="meta")
+        permutation = torch.empty(tile_size, device="meta")
+        inputs = [x, w1, x_sf, x_sf, scales, ids, ids, permutation, ids, scales, w2]
+        _, tactic = tuner.choose_one(fc12.TUNER_KEY, [inner], TuningConfig(), inputs)
+        if tactic != -1:
+            assert tactic[0][0] == tile_size
+            chosen_inner_tiles.append(tile_size)
+        return output
+
+    layer = _bare(kx.K3RoutedExperts)
+    layer.backend = SimpleNamespace(
+        bound_weights=None, num_slots=1, expert_size_per_partition=1, slot_start=0
+    )
+    layer.hidden_size = 256
+    layer.kernels = "CUTEDSL_FC12"
+    layer.situ_beta, layer.situ_linear_beta = 4.0, 4.0
+    layer._run = launch
+
+    def run():
+        for _ in tiles:
+            layer._run_tuned(x, x, ids, scales, None, None)
+        if mixed:
+            launch(x, ids, scales, x, x, None, tile_size=256)
+
+    with tuner.capture() as capture:
+        run()
+    combinations = list(capture)
+    assert len(combinations) == (4 if mixed else 8)
+    if mixed:
+        # A standalone grouped launch has no outer runner to reset the preceding
+        # FC12 tile. Its MMA candidates still belong to its own 256-row tables.
+        from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import (
+            Sm107BlockScaledContiguousGroupedGemmFinalizeFusionRunner,
+        )
+
+        cls = Sm107BlockScaledContiguousGroupedGemmFinalizeFusionRunner
+        grouped = cls.__new__(cls)
+        for outer, inner, standalone in combinations:
+            assert runners.CuteDslFusedMoENvfp4Runner.runner_tactic_comb_checker(
+                [outer, inner, (grouped, standalone[1])]
+            )
+    for runner, _ in combinations[0]:
+        if isinstance(runner, kx._tile_runner_class("CUTEDSL_FC12")):
+            assert runner.get_valid_tactics([], OptimizationProfile()) == [128, 256]
+    for combination in combinations:
+        chosen_inner_tiles.clear()
+        with tuner.replay(combination):
+            run()
+        assert chosen_inner_tiles == ([128, 256] if mixed else tiles)

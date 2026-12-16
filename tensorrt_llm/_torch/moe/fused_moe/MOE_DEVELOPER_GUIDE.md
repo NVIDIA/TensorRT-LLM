@@ -596,6 +596,34 @@ Keep siblings on one axis. [`cutedsl/`](cutedsl/) follows
 `cutlass/` separates formats directly. The two fused-communication implementations
 live in `mega_moe/` regardless of the language used to write their kernels.
 
+In [`moe/core/cutedsl/`](../core/cutedsl/), put expert computation in
+`experts/<kernel>/<format>.py`. Keep kernel-specific packing there, such as
+the dense GEMM FC2 layout. Use `weights/` for shared packing and weight views,
+and `autotune/` for profiling inputs, routing tile runners and capture checks.
+
+The V1 leaves choose tactics and pass their current weights to the expert
+functions in `moe/core/cutedsl/`. Grouped NVFP4, NVFP4_PLUS and fused FC12
+NVFP4 bind a fresh `NvFp4WeightView` on each forward so a reload or DWDP
+rebind is visible to the next call. The other leaves pass their parameters
+directly. The grouped and FC12 paths can consume the six outputs of
+`moe_sort`; dense GEMM routes by expert IDs.
+
+Kimi K3's CuTe DSL grouped GEMM and fused FC12 paths share
+`K3CuteDslNvfp4WeightsSpec` in `kimi_k3_vl/common/weights.py`. Both register
+`w3_w1_weight` as `int64`. MegaMoE registers `mega_fc1_weight` as `uint8`.
+
+The loader pads each local FC1 half, applies the same gate/up order to
+weights and block scales, then swizzles the scales once per expert. After
+the last slot arrives, `K3Nvfp4Experts` binds the packed parameters and
+launch layout in an `NvFp4WeightView`. Ordinary forwards reuse it. DWDP
+binds the full window after `wait_and_bind`. Further storage swaps remain
+visible through the same Parameters.
+
+Routing checks the unpadded NVFP4 shard width and the kernel's padded K
+dimensions before selecting TP1 or Helix8. The FC12 op validates the
+layout, routing tile extents and prezeroed counter storage. The model
+schedules the side-stream clear and owns the reduction across ranks.
+
 ### Tests
 
 Use the smallest test that observes the behavior. A physical layout check

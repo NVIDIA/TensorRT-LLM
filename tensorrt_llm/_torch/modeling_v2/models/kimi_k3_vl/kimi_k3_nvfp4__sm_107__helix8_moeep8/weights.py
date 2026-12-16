@@ -27,6 +27,7 @@ import os
 import threading
 import weakref
 from contextlib import ExitStack
+from functools import partial
 from typing import Dict, List, Optional, Set, Tuple
 
 import torch
@@ -38,7 +39,12 @@ from tensorrt_llm.logger import logger
 
 from ..common.parallel import TensorParallelMode
 from ..common.weight_io import run_concurrently, text_model_weights
+from ..common.weights import K3CuteDslNvfp4WeightsSpec
 from ..ops.gemm.sm107_linear import Bf16Linear, Fp8BlockScaleLinear, shard_range
+
+moe_weights_spec = partial(
+    K3CuteDslNvfp4WeightsSpec, sm=107, impl_id="trtllm.cutedsl.fused_fc12.nvfp4"
+)
 
 _KIMI_K3_MLA_DERIVED_PARAM_SUFFIXES = (
     ".self_attn.mixer.k_b_proj_trans",

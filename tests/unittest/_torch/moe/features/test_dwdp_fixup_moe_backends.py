@@ -33,6 +33,7 @@ from tensorrt_llm._torch.modules.dwdp.setup import (
     fixup_moe_backends,
 )
 from tensorrt_llm._torch.modules.dwdp.specs import ExpertPartition
+from tensorrt_llm._torch.moe.fused_moe.cutedsl import TrtllmCutedslFusedFc12Nvfp4Impl
 from tensorrt_llm._torch.moe.fused_moe.quantization import NVFP4CuteDslFusedMoEMethod
 
 pytestmark = pytest.mark.cpu_only
@@ -487,18 +488,45 @@ class TestFixupConfigurableMoE(unittest.TestCase):
             params = dict(fc31_alpha=alpha, fc2_alpha=alpha + 0.5, w3_w1_weight_scale=block)
             params.update(w2_weight_scale=block.clone(), fc31_input_scale=torch.tensor(1.0))
             params.update(fc2_input_scale=torch.tensor(1.0))
-            backend = _Experts(partition.num_experts, end - start, params)
+            # Bypass the GPU constructor to run this leaf's ordinary binding on CPU weights.
+            backend = TrtllmCutedslFusedFc12Nvfp4Impl.__new__(TrtllmCutedslFusedFc12Nvfp4Impl)
+            nn.Module.__init__(backend)
+            backend.num_experts = partition.num_experts
+            backend.slot_start = start
+            backend.expert_size_per_partition = end - start
+            params.update(w3_w1_weight=block.clone(), w2_weight=block.clone())
+            for name, tensor in params.items():
+                backend.register_parameter(name, nn.Parameter(tensor, requires_grad=False))
             NVFP4CuteDslFusedMoEMethod().setup_quant_scales(backend)
             models.append(_make_model(_ConfigurableMoE(backend), bias.clone()))
 
+        local_view = models[1].layers[LAYER].mlp.experts.backend._build_local_weight_view()
+        self.assertEqual((local_view.slot_start, local_view.expert_size_per_partition), (4, 3))
         _, model = _exchange_and_fixup(models, 1, partition)
 
         wrapper = model.layers[LAYER].mlp.experts
         self.assertEqual(wrapper.expert_size_per_partition, 7)
         self.assertEqual(wrapper.backend.expert_size_per_partition, 7)
-        scales = wrapper.backend.quant_scales
-        torch.testing.assert_close(scales.fc1_global, torch.arange(7.0))
-        torch.testing.assert_close(scales.fc2_global, torch.arange(7.0) + 0.5)
+        # wait_and_bind replaces the underlying storage of the four transported Parameters.
+        transported = {
+            "w3_w1_weight": "w3_w1_weight",
+            "fc1_weight_scale": "w3_w1_weight_scale",
+            "w2_weight": "w2_weight",
+            "fc2_weight_scale": "w2_weight_scale",
+        }
+        full_weights = {name: torch.zeros(7, 1) for name in transported.values()}
+        for name, full in full_weights.items():
+            getattr(wrapper.backend, name).data = full
+        view = wrapper.backend._build_local_weight_view()
+        for field, name in transported.items():
+            self.assertEqual(getattr(view, field).data_ptr(), full_weights[name].data_ptr())
+        self.assertEqual((view.slot_start, view.expert_size_per_partition), (0, 7))
+        self.assertIsNot(view.fc1_global_scale, local_view.fc1_global_scale)
+        self.assertIsNot(view.fc2_global_scale, local_view.fc2_global_scale)
+        self.assertIs(view.fc1_global_scale, wrapper.backend.fc31_alpha)
+        self.assertIs(view.fc2_global_scale, wrapper.backend.fc2_alpha)
+        torch.testing.assert_close(view.fc1_global_scale, torch.arange(7.0))
+        torch.testing.assert_close(view.fc2_global_scale, torch.arange(7.0) + 0.5)
         torch.testing.assert_close(model.layers[LAYER].mlp.gate.e_score_correction_bias.data, bias)
 
 
