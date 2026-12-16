@@ -55,7 +55,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"beam-nvfp4","messages":[{"role":"user","content":"What is 12 plus 7?"}],"temperature":0,"max_tokens":4096,"stream":false,"chat_template_kwargs":{"reasoning_effort":128}}'
 ```
 
-The curated recipes specify an explicit `kv_cache_config.max_tokens` budget.
+The DFlash2 recipes set `kv_cache_config.max_tokens: 4456448` for the shared FP8 cache.
 Aggregated serving can use the default startup estimator. The deployment guide reports
 the observed pool sizes and the settings used for serving and GSM8K. Baseline
 BF16 KV startup and DFlash2/FP8 KV startup are distinct qualification cases.
@@ -92,9 +92,9 @@ capacity from batch size alone.
 
 For ordinary decoding with the default BF16 KV cache, use the curated
 `beam-nvfp4-bf16kv-baseline.yaml` recipe and leave the scale override unset.
-That recipe omits both `speculative_config` and `beam_kv_cache_scale_file`. The
-GSM8K evaluation below used that configuration with `max_batch_size: 128` and
-`kv_cache_config.max_tokens: 1048576`, with workload-specific memory budgeting.
+This recipe sets `max_batch_size: 1` and omits `kv_cache_config.max_tokens`,
+`speculative_config` and `beam_kv_cache_scale_file`. The full GSM8K evaluation below
+used `max_batch_size: 128` and `kv_cache_config.max_tokens: 1048576`.
 `enable_iter_perf_stats: true` enables native iteration statistics.
 
 ## Optional DFlash2 speculative decoding
@@ -188,8 +188,9 @@ These unit tests do not reproduce the full 52-layer accuracy evaluation.
 The first-100 integration test is
 `tests/integration/defs/accuracy/modeling_v2/beam/full_model_nvfp4__sm_103__tp4/test_nvfp4_serving_gsm8k.py`, listed with a
 45-minute timeout in `tests/integration/test_lists/qa/functional/llm_function_core.txt`.
-It uses the checked-in criterion, staged checkpoints and dataset, and the bundled
-scale file unless QA stages or configures an override. See the [evaluator README](../../../../../examples/llm-api/gsm8k_eval/README.md).
+It requires at least 95 correct answers and a mean DFlash acceptance length of at least 4.75.
+It uses the staged checkpoints and dataset. QA can override the bundled scale file.
+See the [evaluator README](../../../../../examples/llm-api/gsm8k_eval/README.md).
 A test-list entry does not establish that a CI run selected or passed the test.
 
 For a generated-data four-rank load-error and collective check, with four GPUs
