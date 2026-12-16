@@ -1089,6 +1089,9 @@ class DecoderInputPreparer:
             stage_rng = False
             if self.runtime_hooks.pack_spec_rng_uploads:
                 stage_rng = True
+            numa_local_pinned_buffers = False
+            if self.runtime_hooks.numa_local_pinned_buffers:
+                numa_local_pinned_buffers = True
             self._steady_mtp = SteadyMtpPrepare(
                 max_batch_size=self._config.max_batch_size,
                 max_num_tokens=self._config.max_num_tokens,
@@ -1104,6 +1107,7 @@ class DecoderInputPreparer:
                 ),
                 steady_decode_prepare=self._config.steady_decode_prepare,
                 stage_rng=stage_rng,
+                numa_local_pinned_buffers=numa_local_pinned_buffers,
             )
 
     @property

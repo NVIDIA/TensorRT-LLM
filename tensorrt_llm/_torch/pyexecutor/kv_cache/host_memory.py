@@ -12,8 +12,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Host memory placement for KV cache donations (``remote_donor.py``): fault-in, NUMA binding and topology, and the
-chunk placement of a fabric donation over the host's NUMA nodes.
+"""Host memory placement for pinned buffers and KV cache donations.
+
+These helpers query NUMA topology, apply memory policies, populate pages, and place fabric chunks.
 
 A fabric chunk the driver refuses is retried; with reclaim-and-compact passes on
 (``RemoteFabricTransportConfig.compact_host_memory``), the node is then compacted for it under a per-node flock that
@@ -67,6 +68,143 @@ def populate(region: mmap.mmap, address: int, nbytes: int) -> None:
             view[offset:end] = zeros[: end - offset]
     finally:
         view.release()
+
+
+# Linux policy modes and flags from <linux/mempolicy.h>.
+_MPOL_DEFAULT = 0
+MPOL_PREFERRED = 1
+MPOL_BIND = 2
+_MPOL_PREFERRED_MANY = 5
+_MPOL_MODE_FLAGS_MASK = 0x1FFF  # mode flags start at bit 13 (MPOL_F_NUMA_BALANCING)
+_MPOL_F_RELATIVE_NODES = 1 << 14
+_MPOL_F_MEMS_ALLOWED = 1 << 2
+_BITS_PER_LONG = ctypes.sizeof(ctypes.c_ulong) * 8
+
+
+def _mask_node_set(mask: ctypes.Array[ctypes.c_ulong]) -> set[int]:
+    """Decode a Linux ``get_mempolicy`` unsigned-long bitmask into NUMA node IDs."""
+    nodes: set[int] = set()
+    for word_idx in range(len(mask)):
+        word = int(mask[word_idx])
+        base = word_idx * _BITS_PER_LONG
+        while word:
+            lsb = word & -word
+            nodes.add(base + lsb.bit_length() - 1)
+            word ^= lsb
+    return nodes
+
+
+def launcher_allows_auto_numa(
+    node: int, host_nodes: list[int], *, allow_full_mask: bool = True
+) -> bool | None:
+    """Check the calling thread's memory policy and cpuset before automatic NUMA placement.
+
+    Args:
+        node: Target NUMA node.
+        host_nodes: NUMA nodes with host memory.
+        allow_full_mask: Accept MPOL_BIND or MPOL_PREFERRED_MANY if the mask covers all
+            cpuset-allowed host nodes and includes at least two such nodes.
+            Set this to False to require MPOL_DEFAULT.
+
+    Returns:
+        True if the policy and cpuset permit placement, False if they prohibit it,
+        or None if libnuma cannot query them.
+    """
+    if node < 0:
+        return False
+    try:
+        libnuma = ctypes.CDLL("libnuma.so.1", use_errno=True)
+        if libnuma.numa_available() < 0:
+            return None
+        get_mempolicy = libnuma.get_mempolicy
+    except (AttributeError, OSError):
+        return None
+    max_possible_fn = getattr(libnuma, "numa_max_possible_node", None)
+    max_possible = int(max_possible_fn()) if callable(max_possible_fn) else 1023
+    max_node_id = max(node, max_possible, *host_nodes)
+    n_words = max(16, max_node_id // _BITS_PER_LONG + 1)
+    maxnode = ctypes.c_ulong(n_words * _BITS_PER_LONG)
+    get_mempolicy.argtypes = [
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.c_ulong,
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+    ]
+    get_mempolicy.restype = ctypes.c_long
+
+    mode = ctypes.c_int(-1)
+    policy_mask = (ctypes.c_ulong * n_words)()
+    if get_mempolicy(ctypes.pointer(mode), policy_mask, maxnode, None, ctypes.c_ulong(0)) != 0:
+        return None
+    if not allow_full_mask and mode.value != _MPOL_DEFAULT:
+        return False
+    if mode.value & _MPOL_F_RELATIVE_NODES:
+        return False
+    allowed_mask = (ctypes.c_ulong * n_words)()
+    if get_mempolicy(None, allowed_mask, maxnode, None, ctypes.c_ulong(_MPOL_F_MEMS_ALLOWED)) != 0:
+        return None
+    allowed_nodes = _mask_node_set(allowed_mask)
+    if node not in allowed_nodes:
+        return False
+
+    policy_mode = mode.value & _MPOL_MODE_FLAGS_MASK
+    if policy_mode == _MPOL_DEFAULT:
+        return True
+    if policy_mode in (MPOL_BIND, _MPOL_PREFERRED_MANY):
+        policy_nodes = _mask_node_set(policy_mask)
+        if node not in policy_nodes or len(policy_nodes) <= 1:
+            return False
+        effective_host_nodes = set(host_nodes) & allowed_nodes
+        return len(effective_host_nodes) > 1 and effective_host_nodes.issubset(policy_nodes)
+    return False
+
+
+def mbind_numa_node(address: int, nbytes: int, node: int, mode: int) -> bool:
+    """Set the NUMA policy for a memory range before the first access.
+
+    Args:
+        address: Page-aligned start of the memory range.
+        nbytes: Length of the range in bytes.
+        node: Target NUMA node.
+        mode: MPOL_BIND to restrict placement or MPOL_PREFERRED to allow fallback.
+
+    Returns:
+        True only if Linux mbind succeeds.
+    """
+    if node < 0:
+        return False
+    try:
+        libnuma = ctypes.CDLL("libnuma.so.1", use_errno=True)
+        if libnuma.numa_available() < 0:
+            return False
+        mbind = libnuma.mbind
+    except (AttributeError, OSError):
+        return False
+    n_words = node // _BITS_PER_LONG + 1
+    mask = (ctypes.c_ulong * n_words)()
+    mask[node // _BITS_PER_LONG] = 1 << (node % _BITS_PER_LONG)
+    mbind.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.c_ulong,
+        ctypes.c_uint,
+    ]
+    mbind.restype = ctypes.c_long
+    return (
+        mbind(
+            ctypes.c_void_p(address),
+            ctypes.c_ulong(nbytes),
+            ctypes.c_int(mode),
+            mask,
+            # Linux subtracts one from maxnode when it reads the mbind mask.
+            ctypes.c_ulong(n_words * _BITS_PER_LONG + 1),
+            ctypes.c_uint(0),
+        )
+        == 0
+    )
 
 
 def bind_to_numa_node(address: int, nbytes: int, node: int) -> bool:

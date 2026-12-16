@@ -261,8 +261,8 @@ class TestAgentDonorPlacement(unittest.TestCase):
                 mock.patch.object(
                     remote_donor, "_resolve_donor_numa_node", return_value=resolved_node
                 ),
-                mock.patch.object(remote_donor, "_launcher_allows_auto_numa", return_value=True),
-                mock.patch.object(remote_donor, "_mbind_numa_node", side_effect=record_mbind),
+                mock.patch.object(remote_donor, "launcher_allows_auto_numa", return_value=True),
+                mock.patch.object(remote_donor, "mbind_numa_node", side_effect=record_mbind),
                 mock.patch.object(remote_donor, "populate", side_effect=record_populate),
             ):
                 donor.start()
@@ -275,7 +275,7 @@ class TestAgentDonorPlacement(unittest.TestCase):
                 expected.insert(0, ("mbind", mapped_address, size, node, mode))
             self.assertEqual(calls, expected)
 
-        self.assertFalse(remote_donor._mbind_numa_node(0, size, -1, mpol_preferred))
+        self.assertFalse(host_memory.mbind_numa_node(0, size, -1, mpol_preferred))
         bits_per_long = ctypes.sizeof(ctypes.c_ulong) * 8
 
         def make_fake_libnuma(
@@ -286,7 +286,8 @@ class TestAgentDonorPlacement(unittest.TestCase):
             mbind_rc: int = 0,
             mbind_log: list | None = None,
         ):
-            def fake_get_mempolicy(mode_ptr, mask, _maxnode, _addr, flags):
+            def fake_get_mempolicy(mode_ptr, mask, maxnode, _addr, flags):
+                self.assertEqual(maxnode.value, len(mask) * bits_per_long)
                 if flags.value == mpol_f_mems_allowed:
                     if allowed_rc != 0:
                         return allowed_rc
@@ -359,7 +360,7 @@ class TestAgentDonorPlacement(unittest.TestCase):
                 mock.patch.object(remote_donor, "_donor_thread_cuda", contextlib.nullcontext),
                 mock.patch.object(remote_donor, "host_numa_nodes", return_value=[0, 1]),
                 mock.patch.object(remote_donor, "_resolve_donor_numa_node", return_value=1),
-                mock.patch.object(remote_donor.ctypes, "CDLL", return_value=fake_libnuma),
+                mock.patch.object(host_memory.ctypes, "CDLL", return_value=fake_libnuma),
                 mock.patch.object(
                     remote_donor,
                     "populate",
@@ -390,6 +391,8 @@ class TestAgentDonorPlacement(unittest.TestCase):
         # relative masks are preserved; --membind / --preferred-many covering all cpuset-allowed
         # host nodes (full host or multi-tenant cpuset.mems=0,1 on a 4-node host) allow auto-NUMA.
         for policy_mode, policy_bits, allowed_bits, host_nodes, expected_allow in (
+            (mpol_default, 0, 0b11, [0, 1], True),
+            (mpol_default, 0, 0b01, [0, 1], False),
             (mpol_bind, 0b11, 0b1111, [0, 1, 2, 3], False),
             (mpol_bind, 0b11, 0b11, [0, 1, 2, 3], True),
             (mpol_bind | mpol_f_relative_nodes, 0b11, 0b11, [0, 1], False),
@@ -402,9 +405,11 @@ class TestAgentDonorPlacement(unittest.TestCase):
             (mpol_preferred, 0, 0b11, [0, 1], False),
         ):
             fake_libnuma = make_fake_libnuma(policy_mode, policy_bits, allowed_bits=allowed_bits)
-            with mock.patch.object(remote_donor.ctypes, "CDLL", return_value=fake_libnuma):
+            with mock.patch.object(host_memory.ctypes, "CDLL", return_value=fake_libnuma):
+                self.assertIs(host_memory.launcher_allows_auto_numa(1, host_nodes), expected_allow)
                 self.assertIs(
-                    remote_donor._launcher_allows_auto_numa(1, host_nodes), expected_allow
+                    host_memory.launcher_allows_auto_numa(1, host_nodes, allow_full_mask=False),
+                    policy_mode == mpol_default and expected_allow,
                 )
 
         # Disabled auto-NUMA preference skips lookup, policy check, and mbind entirely.
@@ -423,8 +428,8 @@ class TestAgentDonorPlacement(unittest.TestCase):
             mock.patch.dict(sys.modules, {binding.__name__: binding}),
             mock.patch.object(remote_donor, "_donor_thread_cuda", contextlib.nullcontext),
             mock.patch.object(remote_donor, "_resolve_donor_numa_node") as mock_resolve,
-            mock.patch.object(remote_donor, "_launcher_allows_auto_numa") as mock_allow,
-            mock.patch.object(remote_donor, "_mbind_numa_node") as mock_mbind,
+            mock.patch.object(remote_donor, "launcher_allows_auto_numa") as mock_allow,
+            mock.patch.object(remote_donor, "mbind_numa_node") as mock_mbind,
             mock.patch.object(
                 remote_donor,
                 "populate",

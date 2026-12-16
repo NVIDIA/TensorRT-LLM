@@ -177,6 +177,8 @@ class StepInputPack:
         step_epoch: bool = False,
         prologue_op: Optional[Callable[[torch.Tensor, Optional[torch.Tensor], int], None]] = None,
         cpp_scatter: bool = False,
+        *,
+        numa_local_pinned_buffers: bool = False,
     ) -> None:
         self.parallel_scatter = parallel_scatter
         # No Triton launch: every eager flush takes the native serial scatter, and the in-graph prologue runs only as
@@ -206,14 +208,20 @@ class StepInputPack:
             # would then leave the prologue's wait out of the graph. Create both now.
             self.staged_ready.record(self.copy_stream)
             self.prologue_done.record(self.copy_stream)
+        if numa_local_pinned_buffers:
+            from .numa_pinned import pinned_buffer_factories
+
+            host_empty, host_zeros = pinned_buffer_factories(device)
+        else:
+            host_empty, host_zeros = torch.empty, torch.zeros
         if self.in_graph:
-            self.ghost = torch.zeros(
+            self.ghost = host_zeros(
                 self.GRAPH_WINDOW, dtype=torch.uint8, pin_memory=prefer_pinned()
             )
             # Recorded by every replayed prologue right after it copied the window (an event node).
             self.ghost_free = torch.cuda.Event(external=True)
         self.host = [
-            torch.empty(self.CAPACITY, dtype=torch.uint8, pin_memory=prefer_pinned())
+            host_empty(self.CAPACITY, dtype=torch.uint8, pin_memory=prefer_pinned())
             for _ in range(self.RING)
         ]
         self.events: list[Optional[torch.cuda.Event]] = [None] * self.RING
