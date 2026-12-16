@@ -250,7 +250,7 @@ m_3&=(d_1-d_3)g_2.
 \qquad (9)
 $$
 
-The outputs are recovered with $y_0=m_0+m_1+m_2$ and $y_1=m_1-m_2-m_3$. Substituting the products from <a href="#eq-winograd-f23">Eq. 9</a> into these expressions recovers <a href="#eq-direct-f23">Eq. 8</a>. The filter combinations can be prepared once when loading the weights, while the input combinations and reconstruction must be evaluated for each tile.
+The outputs are recovered with $y_0=m_0+m_1+m_2$ and $y_1=m_1-m_2-m_3$. Substituting the products from <a href="#eq-winograd-f23">Eq. 9</a> into these expressions recovers <a href="#eq-direct-f23">Eq. 8</a>. WinoVAE computes each transformed filter variant on first use and caches it for reuse. If the weights change, the next use rebuilds the transform. Input combinations and reconstruction are evaluated for each tile.
 
 In $F(m,r)$, $m$ is the number of outputs and $r$ the filter length. The construction replaces $mr$ direct products with $m+r-1$ transformed products. “Direct” below means ordinary convolution without the Winograd transforms.
 
@@ -262,7 +262,7 @@ In $F(m,r)$, $m$ is the number of outputs and $r$ the filter length. The constru
 
 </div>
 
-*Figure 6. The one-dimensional construction. The fixed matrices B, G, and A implement input transformation, filter transformation, and reconstruction. Filter preparation runs once at weight loading. Input and output transforms run per tile on ordinary GPU execution units. With multiple channels, the product stage can use batched GEMMs on Tensor Cores. Each product index identifies one transform coordinate.*
+*Figure 6. The one-dimensional construction. The fixed matrices B, G, and A implement input transformation, filter transformation, and reconstruction. WinoVAE transforms filters on first use and caches them for reuse. Input and output transforms run per tile on ordinary GPU execution units. With multiple channels, the product stage can use batched GEMMs on Tensor Cores. Each product index identifies one transform coordinate.*
 
 #### Batched GEMMs across Winograd tiles
 
@@ -315,7 +315,7 @@ For a 360 × 640 feature frame with 256 input and output channels, spatial F2 pr
 
 </div>
 
-*Figure 9. Follow tile A (green) through the 16 coordinate GEMMs for spatial F2. Its 4 × 4 input patch supplies one row to each $V_i$. Each $U_i$ holds the corresponding coefficients of the 3 × 3 filters, transformed once at weight loading. The green lines gather tile A’s row from every product $M_i = V_iU_i$. The output transform combines those 16 rows into a 2 × 2 tile for each output channel. Tile B (orange) and the tiles below it use the same filters and occupy their own rows.*
+*Figure 9. Follow tile A (green) through the 16 coordinate GEMMs for spatial F2. Its 4 × 4 input patch supplies one row to each $V_i$. Each $U_i$ holds the corresponding coefficients of the 3 × 3 filters. WinoVAE transforms these filters on first use and caches them for reuse. The green lines gather tile A’s row from every product $M_i = V_iU_i$. The output transform combines those 16 rows into a 2 × 2 tile for each output channel. Tile B (orange) and the tiles below it use the same filters and occupy their own rows.*
 
 The same idea applies along time. Temporal F4 combines four current frames and two history frames into six spatial-convolution problems, replacing twelve direct temporal contributions. Combined with spatial F4, the product count is $6\times36/(4\times16)=3.375$ per output and input/output-channel pair, compared with 27 for direct 3D convolution. This eightfold arithmetic reduction applies to that convolution. A complete decoder still includes transforms and other layers, and some levels have too few frames available to use temporal F4.
 
