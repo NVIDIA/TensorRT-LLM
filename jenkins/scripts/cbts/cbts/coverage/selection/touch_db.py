@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Optional
 
@@ -49,20 +50,6 @@ _MIN_FUNCS = 30
 _SCHEMA_VERSION = "5"
 _STORAGE_SCHEMA = "compact-v1"
 
-# These implement shared loading/execution wrappers rather than concrete models.
-_SHARED_MODEL_FILES = {
-    f"tensorrt_llm/_torch/models/{name}.py"
-    for name in (
-        "modeling_auto",
-        "modeling_multimodal_encoder",
-        "modeling_multimodal_mixin",
-        "modeling_multimodal_utils",
-        "modeling_speculative",
-        "modeling_utils",
-    )
-}
-_MODEL_RUNTIME_METHODS = {"__init__", "forward", "load_weights"}
-
 _QUALIFIED_TEST_SQL = (
     "CASE WHEN case_stage.test='' THEN '' "
     "WHEN stage.name='' THEN case_stage.test "
@@ -84,6 +71,16 @@ def split_stage(test: str) -> tuple[str, str]:
 def stage_family(stage: str) -> str:
     """Collapse a pytest-split shard name to its family (`A10-PyTorch-2` -> `A10-PyTorch`)."""
     return _SPLIT_SUFFIX_RE.sub("", stage)
+
+
+def tests_by_family(tests: Iterable[str]) -> dict[str, set[str]]:
+    """Group stage-prefixed tests by family, ignoring unattributed rows."""
+    result: dict[str, set[str]] = {}
+    for test in tests:
+        stage, nodeid = split_stage(test)
+        if stage:
+            result.setdefault(stage_family(stage), set()).add(nodeid)
+    return result
 
 
 def unwrap_unittest(nodeid: str) -> Optional[str]:
@@ -282,24 +279,26 @@ class TouchDB:
         return out
 
     def known_by_family(self) -> dict[str, set[str]]:
-        """`{stage family -> {bare nodeid, ...}}` — a stage's shards unioned."""
-        out: dict[str, set[str]] = {}
-        for test in self.known_tests():
-            stage, nodeid = split_stage(test)
-            if stage:
-                out.setdefault(stage_family(stage), set()).add(nodeid)
-        return out
+        """Union all known test IDs across the shards of each family."""
+        return tests_by_family(self.known_tests())
 
-    # -- forward lookup (debug / explain-why) --
+    def model_classes_by_family(
+        self,
+        paths: tuple[str, ...],
+        methods: tuple[str, ...],
+        excluded: frozenset[tuple[str, str]],
+    ) -> dict[tuple[str, str], frozenset[tuple[str, str]]]:
+        """Collect executed classes per family and node across all shards.
 
-    def model_classes_by_family(self) -> dict[tuple[str, str], frozenset[tuple[str, str]]]:
-        """Model implementation classes executed by each (family, nodeid).
-
-        Union shard observations and composite models. Module/class-body import
-        rows do not identify a running model: require a direct constructor,
-        forward, or weight-loading method in a model implementation. This is an
-        implementation identity, not a checkpoint, model-size, or quantization ID.
+        Args:
+            paths: Model implementation file globs.
+            methods: Runtime method names that identify a class.
+            excluded: Shared (file, class) pairs that do not identify a model.
         """
+        if not paths or not methods:
+            return {}
+        files = " OR ".join("file.path GLOB ?" for _ in paths)
+        calls = " OR ".join("symbol.qualname GLOB ?" for _ in methods)
         classes: dict[tuple[str, str], set[tuple[str, str]]] = {}
         rows = self._conn.execute(
             "SELECT DISTINCT stage.name, case_stage.test, file.path, symbol.qualname "
@@ -307,25 +306,17 @@ class TouchDB:
             "JOIN touch ON touch.symbol_id=symbol.id "
             "JOIN case_stage ON case_stage.id=touch.case_stage_id "
             "JOIN stage ON stage.id=case_stage.stage_id "
-            "WHERE case_stage.test!='' AND ("
-            "file.path GLOB 'tensorrt_llm/_torch/models/modeling_*.py' OR "
-            "file.path GLOB 'tensorrt_llm/_torch/modeling_v2/models/*' OR "
-            "file.path GLOB 'tensorrt_llm/models/*/model.py') "
-            "AND (symbol.qualname GLOB '*.__init__' OR "
-            "symbol.qualname GLOB '*.forward' OR symbol.qualname GLOB '*.load_weights')"
+            f"WHERE case_stage.test!='' AND ({files}) AND ({calls})",
+            (*paths, *(f"*.{method}" for method in methods)),
         )
         for stage, nodeid, path, qualname in rows:
-            owner, _, method = qualname.rpartition(".")
-            if (
-                not stage
-                or path in _SHARED_MODEL_FILES
-                or method not in _MODEL_RUNTIME_METHODS
-                or not owner
-                or "<locals>" in owner
-            ):
+            owner = qualname.rpartition(".")[0]
+            if not stage or not owner or "<locals>" in owner or (path, owner) in excluded:
                 continue
             classes.setdefault((stage_family(stage), nodeid), set()).add((path, owner))
         return {key: frozenset(value) for key, value in classes.items()}
+
+    # -- forward lookup (debug / explain-why) --
 
     def files_touched_by(self, test: str) -> list[tuple[str, str]]:
         """`(file, qualname)` rows for a stage-prefixed `test`."""

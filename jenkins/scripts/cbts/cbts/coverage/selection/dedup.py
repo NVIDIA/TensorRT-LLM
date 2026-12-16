@@ -1,72 +1,146 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Deduplicate trusted GPU entries by changed functions and runtime binding consumers."""
+"""Plan GPU deduplication by models, changed functions, consumers and declarations."""
 
 from __future__ import annotations
 
+import json
 import math
+import re
 from collections import defaultdict
+from pathlib import Path
+from typing import Any
 
-from cbts.blocks import ALWAYS_RUN_STAGE_PREFIX, Stage, YAMLIndex, block_matches_stage
-from cbts.coverage.selection.touch_db import db_key, split_stage, stage_family
+from cbts.blocks import (
+    Stage,
+    YAMLIndex,
+    _iter_parent_ids,
+    _normalize_target_path,
+    _strip_pytest_options,
+    is_never_pruned,
+    normalize_test_id,
+    served_stage_names,
+)
+from cbts.coverage.selection.touch_db import TouchDB, db_key, stage_family, tests_by_family
+from cbts.rules.waives import WAIVES_FILE
 
-DEFAULT_DEDUP_KEEP_RATIO = 0.2
+DEFAULT_DEDUP_KEEP_RATIO = 0.5
+_MODEL_FILES = (
+    "tensorrt_llm/_torch/models/modeling_*.py",
+    "tensorrt_llm/_torch/modeling_v2/models/*",
+)
+_MODEL_METHODS = ("__init__", "forward", "load_weights")
+_SHARED_CLASSES = frozenset(
+    (f"tensorrt_llm/_torch/models/modeling_{module}.py", owner)
+    for module, owners in {
+        "auto": ("AutoModelForCausalLM",),
+        "multimodal_encoder": (
+            "MultimodalEncoderMixin",
+            "VisionTower",
+            "VisionTowerS2",
+            "VisionTowerDynamicS2",
+        ),
+        "multimodal_mixin": ("MultimodalModelMixin", "_PropertyConfigAllocator"),
+        "speculative": ("SpecDecOneEngineForCausalLM",),
+        "utils": ("MetaInitMode", "DecoderModel", "DecoderModelForCausalLM"),
+    }.items()
+    for owner in owners
+)
+_SKIP = re.compile(r"\sSKIP\b")
+
+
+def model_identities(db: TouchDB) -> dict[tuple[str, str], frozenset[tuple[str, str]]]:
+    """Collect concrete model and drafter classes from the coverage database."""
+    return db.model_classes_by_family(_MODEL_FILES, _MODEL_METHODS, _SHARED_CLASSES)
+
+
+def _target(entry: str) -> str:
+    return _normalize_target_path(_strip_pytest_options(normalize_test_id(entry)))
+
+
+def read_waives(repo_root: Path, merged: Path | None) -> tuple[set[str], list[str]]:
+    """Read SKIP targets without restricting them to one GPU.
+
+    Args:
+        repo_root: Source checkout that contains the PR waive list.
+        merged: Optional path to the list that Jenkins prepared for this run.
+    """
+    paths = {"checkout": repo_root / WAIVES_FILE}
+    if merged is not None:
+        paths["merged"] = merged
+    ids: set[str] = set()
+    sources = []
+    for name, path in paths.items():
+        if name == "checkout" and not path.exists():
+            continue
+        sources.append(name)
+        for line in path.read_text().splitlines():
+            if _SKIP.search(line.partition("#")[0]) and (target := _target(line)):
+                ids.add(target)
+    return ids, sources
 
 
 def deduplicate_gpu_entries(
     projection: dict[tuple[str, str], set[str]],
     stages: dict[str, Stage],
     yaml_index: YAMLIndex,
-    removed: dict[tuple[str, int], set[str]],
     tier2_entries: dict[tuple[str, int], set[str]],
     untrusted: set[str],
     *,
     models: dict[tuple[str, str], frozenset[tuple[str, str]]],
+    waive_ids: set[str] | None = None,
     keep_ratio: float = DEFAULT_DEDUP_KEEP_RATIO,
-) -> dict[str, object]:
-    """Keep ceil(20% * group size) entries per family/model-set/function-set.
+) -> tuple[dict[tuple[str, int], set[str]], dict[str, Any]]:
+    """Plan GPU removals without changing the caller's selection.
 
-    Shared blocks are removable only when redundant in every served family.
-    Representatives are pinned globally before removing anything, so two shared
-    blocks cannot remove each other's only representative. CPU, multi-node,
-    always-run, explicit rule selections, unknown models and empty captures stay intact.
+    Args:
+        projection: Changed functions, binding consumers and declarations by test.
+        stages: Stage definitions, including all shards of each family.
+        yaml_index: Test blocks and their runtime conditions.
+        tier2_entries: Impacted entries after Tier-1 and dependency protection.
+        untrusted: Family-prefixed IDs with unreliable coverage.
+        models: Observed model class sets keyed by family and test ID.
+        waive_ids: Normalized SKIP targets from both waive lists.
+        keep_ratio: Minimum fraction to keep in each exact group, rounded up.
+
+    Returns:
+        Proposed removals by block and a JSON audit record. The caller decides
+        whether to apply them. All families must agree before an entry can go.
     """
     if not 0 < keep_ratio <= 1:
         raise ValueError("dedup keep ratio must be in (0, 1]")
-    if not projection:
-        return {
-            "keep_ratio": keep_ratio,
-            "removed_cases": 0,
-            "unknown_model_entries": 0,
-            "groups": [],
-        }
     signatures: dict[tuple[str, str], set[tuple[str, str]]] = defaultdict(set)
     for function, tests in projection.items():
-        for test in tests:
-            stage, nodeid = split_stage(test)
-            signatures[(stage_family(stage), nodeid)].add(function)
+        for family, nodes in tests_by_family(tests).items():
+            for node in nodes:
+                signatures[family, node].add(function)
 
+    waived = waive_ids or set()
+    ancestors = {parent for target in waived for parent in _iter_parent_ids(target)}
+    waived_entries = set()
     # Occurrences match the writer's per-block, raw-entry removal identity.
     groups: dict[tuple, set[tuple[str, int, str]]] = defaultdict(set)
     candidates: set[tuple[str, int, str]] = set()
     unknown_models: set[tuple[str, int, str]] = set()
     for block in yaml_index.blocks:
         key = (block.yaml_stem, block.block_index)
-        served = [
-            stage.name
-            for stage in stages.values()
-            if stage.yaml_stem == block.yaml_stem and block_matches_stage(block, stage)
-        ]
-        if not served or any(
-            name.startswith(ALWAYS_RUN_STAGE_PREFIX)
-            or "PackageSanityCheck" in name
-            or "_Nodes" in name
-            for name in served
-        ):
+        if not tier2_entries.get(key):
+            continue
+        served = served_stage_names(block, stages)
+        if not served or any(map(is_never_pruned, served)):
             continue
         families = {stage_family(name) for name in served}
-        for entry in block.tests:
-            if entry in removed.get(key, set()) or entry not in tier2_entries.get(key, set()):
+        # A stage can match two blocks whose runtime conditions never coincide.
+        condition = json.dumps(block.condition, sort_keys=True)
+        for entry in tier2_entries[key]:
+            target = _target(entry)
+            if (
+                _SKIP.search(entry)
+                or target in waived
+                or target in ancestors
+                or any(parent in waived for parent in _iter_parent_ids(target))
+            ):
+                waived_entries.add((*key, entry))
                 continue
             nodeid = db_key(entry)
             if nodeid is None or any(
@@ -81,7 +155,7 @@ def deduplicate_gpu_entries(
             candidates.add(occurrence)
             for family in families:
                 signature = frozenset(signatures[(family, nodeid)])
-                groups[(family, models[(family, nodeid)], signature)].add(occurrence)
+                groups[(family, models[(family, nodeid)], signature, condition)].add(occurrence)
 
     def rank(occurrence: tuple[str, int, str]) -> tuple[str, str, int]:
         stem, block, entry = occurrence
@@ -92,12 +166,14 @@ def deduplicate_gpu_entries(
         for key, members in groups.items()
     }
     redundant = candidates - {member for kept in representatives.values() for member in kept}
+    removed: dict[tuple[str, int], set[str]] = {}
     for stem, block, entry in redundant:
         removed.setdefault((stem, block), set()).add(entry)
 
     details = []
-    for (family, model_set, signature), members in sorted(
-        groups.items(), key=lambda item: (item[0][0], sorted(item[0][1]), sorted(item[0][2]))
+    for (family, model_set, signature, condition), members in sorted(
+        groups.items(),
+        key=lambda item: (item[0][0], sorted(item[0][1]), sorted(item[0][2]), item[0][3]),
     ):
         duplicates = members & redundant
         if duplicates:
@@ -108,14 +184,18 @@ def deduplicate_gpu_entries(
                     "functions": [f"{path}::{qualname}" for path, qualname in sorted(signature)],
                     "group_size": len(members),
                     "representatives": [
-                        entry for _, _, entry in representatives[(family, model_set, signature)]
+                        entry
+                        for _, _, entry in representatives[
+                            (family, model_set, signature, condition)
+                        ]
                     ],
                     "removed": [entry for _, _, entry in sorted(duplicates, key=rank)],
                 }
             )
-    return {
+    return removed, {
         "keep_ratio": keep_ratio,
-        "removed_cases": len(redundant),
+        "proposed_cases": len(redundant),
+        "waived_entries": len(waived_entries),
         "unknown_model_entries": len(unknown_models),
         "groups": details,
     }

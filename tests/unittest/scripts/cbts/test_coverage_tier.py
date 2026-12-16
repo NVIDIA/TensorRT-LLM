@@ -79,7 +79,9 @@ def test_projection_distinguishes_file_bounds_from_runtime_consumers(
         def untrusted_tests(self, *_args) -> set[str]:
             return set()
 
-        def model_classes_by_family(self) -> dict[tuple[str, str], frozenset[tuple[str, str]]]:
+        def model_classes_by_family(
+            self, *_args
+        ) -> dict[tuple[str, str], frozenset[tuple[str, str]]]:
             return {
                 (family, entry): frozenset({("modeling_x.py", "Model")})
                 for entry in [a, b, overlap, fallback, twin]
@@ -104,12 +106,13 @@ def test_projection_distinguishes_file_bounds_from_runtime_consumers(
         SimpleNamespace(blocks=[block_utils.Block("gpu", 0, {}, [a, b, overlap, fallback, twin])]),
         tmp_path,
         db,
+        apply_gpu_dedup=True,
     )
     assert result is not None
     if bound == "consumer_only":
-        assert result.detail["dedup"]["groups"][0]["group_size"] == 3
-        assert result.detail["dedup"]["groups"][0]["representatives"] == [fallback]
-        assert result.removed == {("gpu", 0): {a, b, overlap, twin}}
+        assert result.coverage_dedup["groups"][0]["group_size"] == 3
+        assert result.coverage_dedup["groups"][0]["representatives"] == [fallback, overlap]
+        assert result.removed == {("gpu", 0): {a, b, twin}}
         return
     # The overlap has its own two-function signature, or is pinned by the file bound.
     if bound == "consumer":
@@ -120,7 +123,7 @@ def test_projection_distinguishes_file_bounds_from_runtime_consumers(
         assert result.removed == {("gpu", 0): {b}}
         assert result.must_run_reasons["dependency_bound"] == 3
         assert result.detail["dependency_protected_tests"] == 3
-    assert result.detail["dedup"]["groups"][0]["group_size"] == 2
+    assert result.coverage_dedup["groups"][0]["group_size"] == 2
 
 
 def test_dependency_overlap_in_later_shared_family_is_not_a_direct_only_hit() -> None:
@@ -144,13 +147,13 @@ def test_dependency_overlap_in_later_shared_family_is_not_a_direct_only_hit() ->
     )
 
 
-@pytest.mark.parametrize("tier1_mode", ["filtered", "whole_stage"])
+@pytest.mark.parametrize("tier1_mode", ["filtered", "whole_stage", "unmatched_filter"])
 def test_dedup_only_removes_tier2_only_hits(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, tier1_mode: str
 ) -> None:
     name = "H100-PyTorch-1"
     family = "H100-PyTorch"
-    tier1, a, b = [f"test_x.py::test_{suffix}" for suffix in ["aaa_tier1", "a", "b"]]
+    tier1, a, b = [f"test_x.py::test_{suffix}" for suffix in ["0_tier1", "a", "b"]]
     entries = {tier1, a, b}
     cov = selector.CoverageResult(
         ok=True,
@@ -176,6 +179,8 @@ def test_dedup_only_removes_tier2_only_hits(
         reason="explicit Tier-1 selection",
         block_filters={("gpu", 0): {tier1: {tier1}}} if tier1_mode == "filtered" else {},
     )
+    if tier1_mode == "unmatched_filter":
+        rule.block_filters[("gpu", 0)] = {"missing": {"missing"}}
     result, _ = tier.apply_coverage_tier(
         PRInputs(["tensorrt_llm/example.py", "tests/unittest/test_x.py"], {}),
         [(None, rule)],
@@ -185,17 +190,18 @@ def test_dedup_only_removes_tier2_only_hits(
         tmp_path,
         SimpleNamespace(
             known_by_family=lambda: {family: entries},
-            model_classes_by_family=lambda: {
+            model_classes_by_family=lambda *_args: {
                 (family, entry): frozenset({("tensorrt_llm/_torch/models/modeling_x.py", "Model")})
                 for entry in entries
             },
         ),
+        apply_gpu_dedup=True,
     )
     assert result is not None
     assert result.removed == ({("gpu", 0): {b}} if tier1_mode == "filtered" else {})
     assert result.detail["dedup"]["removed_cases"] == (1 if tier1_mode == "filtered" else 0)
     if tier1_mode == "filtered":
-        assert result.detail["dedup"]["groups"][0]["representatives"] == [a]
+        assert result.coverage_dedup["groups"][0]["representatives"] == [a]
 
 
 def test_single_node_multi_gpu_selection(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -277,9 +283,10 @@ def test_shared_block_requires_all_served_stages_supported(other: str) -> None:
         known[other.rsplit("-", 1)[0]] = {"test_x.py::test_safe"}
     cov = selector.CoverageResult(ok=True, reason="", skippable=known)
     index = SimpleNamespace(blocks=[block_utils.Block("shared", 0, {}, ["test_x.py::test_safe"])])
-    removed, dropped, _ = tier._build_narrowing(cov, stages, index, {}, known, set())
+    removed, candidates, _ = tier._build_narrowing(cov, stages, index, [], known, set())
     assert removed == {}
-    assert dropped == set()
+    assert not candidates
+    assert not tier._empty_stages(stages, index, removed)
 
 
 def test_main_does_not_force_dropped_multi_gpu_back_to_baseline(
@@ -324,3 +331,101 @@ def test_main_does_not_force_dropped_multi_gpu_back_to_baseline(
     assert decision["affected_stages"] == [single]
     assert decision["coverage_dropped_stages"] == [multi]
     assert decision["enable_multi_gpu"] is False
+
+
+@pytest.mark.parametrize(("apply", "merged"), [(False, False), (True, False), (True, True)])
+def test_main_separates_declaration_evidence_and_reports_proposals(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capfd: pytest.CaptureFixture[str],
+    apply: bool,
+    merged: bool,
+) -> None:
+    stage = "H100-1"
+    entries = ["x.py::test_a", "x.py::test_b", "x.py::test_c", "x.py::test_d"]
+    a, b, c, d = entries
+    test_db = tmp_path / "test-db"
+    test_db.mkdir()
+    (test_db / "l0_gpu.yml").write_text(yaml.safe_dump({"l0_gpu": [{"tests": entries}]}))
+    groovy = tmp_path / "test.groovy"
+    groovy.touch()
+    repo_waives = tmp_path / "tests/integration/test_lists/waives.txt"
+    repo_waives.parent.mkdir(parents=True)
+    repo_waives.write_text(f"{d} SKIP (bug)\n")
+    merged_path = tmp_path / "merged.txt"
+    merged_path.write_text(f"full:H100/{a} SKIP (new bug)\n")
+    config, helper = "tensorrt_llm/config.py", "tensorrt_llm/helper.py"
+    inputs = tmp_path / "input.json"
+    inputs.write_text(json.dumps({"changed_files": [config, helper]}))
+    cov = selector.CoverageResult(
+        ok=True,
+        reason="",
+        impacted={"H100": set(entries)},
+        skippable={"H100": set()},
+        changed_function_tests={(helper, "f"): {f"{stage}/{e}" for e in entries}},
+        declaration_function_tests={(config, "Config"): {f"{stage}/{a}", f"{stage}/{b}"}},
+    )
+    monkeypatch.setattr(
+        tier,
+        "CoverageSelector",
+        lambda *a, **kw: SimpleNamespace(
+            decide=lambda *a, **kw: cov, untrusted_families=lambda: set()
+        ),
+    )
+    monkeypatch.setattr(
+        main_module,
+        "parse_stages_from_groovy",
+        lambda *args, **kw: {stage: block_utils.Stage(stage, "l0_gpu", "x86", 1, 1)},
+    )
+    monkeypatch.setattr(main_module, "build_rules", lambda *a: [])
+    monkeypatch.setattr(
+        main_module,
+        "open_db",
+        lambda *args: SimpleNamespace(
+            known_by_family=lambda: {"H100": set(entries)},
+            model_classes_by_family=lambda *args: {
+                ("H100", e): frozenset({("model.py", "Model")}) for e in entries
+            },
+        ),
+    )
+    assert (
+        main_module._run(
+            main_module._Args(
+                input_json=str(inputs),
+                repo_root=str(tmp_path),
+                test_db=str(test_db),
+                groovy_file=str(groovy),
+                coverage_db="test.sqlite",
+                coverage_db_meta=None,
+                list_needed_diffs=False,
+                no_data_policy="file",
+                apply_gpu_dedup=apply,
+                merged_waives=merged_path if merged else None,
+            )
+        )
+        == 0
+    )
+    output = capfd.readouterr()
+    decision = json.loads(output.out)
+    record = decision["coverage_dedup"]
+    summary = decision["reasons"][-1]["dedup"]
+    assert "coverage_dedup" in output.err
+    assert all(not isinstance(v, (list, dict)) for v in summary.values())
+    assert record["applied"] is apply
+    assert record["waive_sources"] == (["checkout", "merged"] if merged else ["checkout"])
+    assert record["waived_entries"] == (2 if merged else 1)
+    assert record["proposed_cases"] == (0 if merged else 1)
+    assert record["removed_cases"] == (1 if apply and not merged else 0)
+    if merged:
+        assert not record["groups"]
+    else:
+        (group,) = record["groups"]
+        assert group["representatives"] == [a]
+        assert group["removed"] == [b]
+        assert group["group_size"] == 2
+        assert group["functions"] == [f"{config}::Config", f"{helper}::f"]
+    if apply and not merged:
+        rendered = yaml.safe_load((tmp_path / "cbts_test_db/l0_gpu.yml").read_text())
+        assert rendered["l0_gpu"][0]["tests"] == [a, c, d]
+    else:
+        assert not decision["test_db_dir_override"]
