@@ -86,8 +86,6 @@ l0_gb200_multi_gpus:
   - unittest/_torch/moe/communication/test_moe_comm.py::TestMoEComm::test_mnnvl_checkpoint_failure_is_collective_and_bounded
   - disaggregated/test_disaggregated.py::test_disaggregated_overlap_transceiver_runtime_python_fabric_memory
   - disaggregated/test_disaggregated.py::test_disaggregated_overlap_transceiver_runtime_python_bounce
-  # Direct peer copy through FABRIC handles, from the Python transceiver to the KV output.
-  - disaggregated/test_disaggregated.py::test_disaggregated_python_direct_peer_copy[auto]
 
 - condition:
     ranges:
@@ -152,8 +150,8 @@ l0_gb200_multi_gpus:
   - unittest/_torch/moe/features/test_halo_r_breakable_graph.py TIMEOUT (10) ISOLATION
   # Pre-merge runs it on DGX B200 only.
   - unittest/_torch/moe/models/deepseek_v41/test_parallel_moe.py::test_deepseek_v41_shared_moe
-  # Direct peer copy through FABRIC handles; pre-merge runs it on DGX B200 through POSIX_FD.
-  - unittest/disaggregated/test_direct_peer_copy.py
+  # Direct peer copy through FABRIC handles, from the Python transceiver to the KV output.
+  - disaggregated/test_disaggregated.py::test_disaggregated_python_direct_peer_copy[auto]
   # MNNVL all-reduce + residual RMSNorm kernels (slot / two-shot / MoE fold / GEMM).
   - unittest/_torch/multi_gpu/test_mnnvl_fused_allreduce_norm.py
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4_4gpus[moe_tactic=cutlass-mtp_nextn=2-pp4-fp8kv=True-attention_dp=True-cuda_graph=True-overlap_scheduler=True-low_precision_combine=False-torch_compile=False]
