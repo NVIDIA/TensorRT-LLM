@@ -46,26 +46,16 @@ changes to the vendor key set, and ambiguous mappings leave metadata unclaimed.
 
 ## ImportSanityRule
 
-Uses old/new AST scopes to identify import/definition edits. The original AST binding,
-consumer, local-caller and external-reference analysis takes precedence: supported edits
-remain in the coverage residual until their complete impact bound is validated. A successful
-bound retains the affected tests and does not request package sanity by itself.
+The rule examines unclaimed package modules under `tensorrt_llm/` after the other rules run.
+It excludes test infrastructure, unreadable files, and repeated rename patches.
+An unsupported pure import edit can use `importsanityonly` without a touch DB.
+Supported imports and mixed edits remain in the coverage residual.
+Changes to signatures, defaults, decorators, and method bodies retain runtime tests.
+The selector keeps known consumers even if another reference has no reliable bound.
 
-The rule claims unsupported pure import edits with `importsanityonly` without a touch DB. Unsupported mixed files retain runtime coverage. If a statically supported import cannot
-be bounded during reference/coverage resolution, only its import obligation falls back to
-sanity. The runtime retry keeps previously identified tests and checks runtime qualnames,
-including old bodies of deleted functions. Changing an existing parameter's default keeps
-the function's runtime tests alongside sanity even if the body is unchanged.
-Files without test-attributed rows contribute no local cases only inside collection scope.
-Outside that scope the missing rows trigger fallback. Tier 2 retains
-direct coverage and requests the same full sanity suite for shared pytest state, even
-without an import edit. Standalone callers must opt in to scheduling each sanity fallback.
-
-Sanity fallback sets `sanity_required=True`. Existing PackageSanityCheck stages run the full
-`tests/integration/test_lists/test-db/l0_sanity_check.yml`, even when another rule edits that
-list. Import sanity also keeps the full `l0_cpu` list, including API stability tests, on each eligible architecture.
-Other rules cannot narrow either list. There is no independent import inventory. Sanity is
-basic functionality coverage, not a complete functional bound for unresolved import effects.
+Every coverage decision keeps all eligible CPU and package sanity tests.
+Ordinary shared fixtures retain direct hits. Changes reaching global pytest hooks require a full run.
+See [selection policy](../coverage/selection/SELECTION.md#4-import-and-definition-time-sanity-policy) for the limits of this analysis.
 
 ## PythonFormattingRule
 

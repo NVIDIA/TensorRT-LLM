@@ -240,7 +240,6 @@ def test_shared_session_fixture_requires_sanity_with_first_consumer_rows(
     stages = {"A10-PyTorch-1": Stage("A10-PyTorch-1", "l0_a10", "x86", 1, 1)}
     tier, tier_note = apply_coverage_tier(pr, [], set(), stages, index, tmp_path, SharedFixtureDB())
     assert tier is not None, tier_note
-    assert tier.sanity_required
     assert tier.detail["shared_state_sanity"] == {path: f"{path}::shared (shared fixture)"}
     assert tier.detail["impacted"] == 1
     assert tier.removed == {("l0_a10", 0): {"test_second"}}
@@ -925,7 +924,7 @@ def test_uncovered_consumer_keeps_import_target_coverage(tmp_path: Path) -> None
     assert result.impacted == {"A10-PyTorch": {"test_new"}}
 
 
-def test_import_retry_preserves_target_and_runtime_consumer(tmp_path: Path) -> None:
+def test_unresolved_import_preserves_target_and_runtime_consumer(tmp_path: Path) -> None:
     path, diff = _write_import_replacement_files(tmp_path)
     selector = CoverageSelector(
         _ImportReplacementDB(),
@@ -1160,7 +1159,7 @@ def test_selector_ignores_external_reference_for_pure_new_function() -> None:
     result = selector.decide([path], {path: diff})
 
     assert result.ok
-    assert checked_bindings == [set()]
+    assert not checked_bindings
 
 
 def test_selector_uses_file_fallback_when_consumer_escapes() -> None:
@@ -1567,7 +1566,6 @@ def _assert_shared_dependency_requires_sanity(
     pr = PRInputs(changed_files=[path], diffs={path: diff})
     tier, note = apply_coverage_tier(pr, [], set(), {}, YAMLIndex(), tmp_path, FirstConsumerDB())
     assert tier is not None, note
-    assert tier.sanity_required
     assert reason in tier.detail["shared_state_sanity"][path]
     assert tier.detail["impacted"] == 1
 
@@ -1680,3 +1678,37 @@ def test_shared_fixture_using_imported_base_requires_sanity(tmp_path: Path) -> N
     )
     source = "class Base:\n    def build(self):\n        return 2\n"
     _assert_shared_dependency_requires_sanity(tmp_path, source, "Base.build", "shared fixture")
+
+
+def test_unresolved_production_reference_keeps_registered_tests() -> None:
+    path = "tensorrt_llm/example.py"
+    result = CoverageSelector(
+        _ExternalTestReferenceDB(),
+        REPO_ROOT,
+        read_source=lambda _: "VALUE = 2\n",
+        external_reference_paths=lambda _path, names: {
+            name: {"tensorrt_llm/consumer.py", "tests/unittest/pkg/test_consumer.py"}
+            for name in names
+        },
+        import_sanity_files={path},
+    ).decide([path], {path: "@@ -1 +1 @@\n-VALUE = 1\n+VALUE = 2\n"})
+    assert result.ok
+    assert result.import_sanity_files == {path}
+    assert len(result.impacted["B300-PyTorch"]) == 2
+    assert result.impacted["CPU-Generic-x86"] == {
+        "test_unittests.py::test_unittests_v2[unittest/pkg]"
+    }
+
+
+@pytest.mark.parametrize("old_present", [False, True])
+def test_missing_import_target_keeps_independent_hits(tmp_path: Path, old_present: bool) -> None:
+    path, diff = _write_import_replacement_files(
+        tmp_path, include_old_binding=old_present, include_new_helper=not old_present
+    )
+    result = CoverageSelector(_ImportReplacementDB(), tmp_path, import_sanity_files={path}).decide(
+        [path], {path: diff}
+    )
+    assert result.ok
+    assert result.import_sanity_files == {path}
+    expected = {"test_consumer"} if old_present else {"test_consumer", "test_new"}
+    assert result.impacted == {"A10-PyTorch": expected}

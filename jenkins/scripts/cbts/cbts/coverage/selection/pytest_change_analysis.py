@@ -74,9 +74,12 @@ def _references(
     return refs
 
 
+_GLOBAL_HOOK = "pytest session/collection hook"
+
+
 def _shared_reason(node: ast.FunctionDef | ast.AsyncFunctionDef, aliases: dict[str, str]) -> str:
     if node.name.startswith("pytest_") and node.name not in _PER_TEST_HOOKS:
-        return "pytest session/collection hook"
+        return _GLOBAL_HOOK
     for decorator in node.decorator_list:
         target = decorator.func if isinstance(decorator, ast.Call) else decorator
         name = aliases.get(_leaf(target), _leaf(target))
@@ -201,6 +204,26 @@ def _facts(source: str) -> tuple[dict[str, set[str]], dict[str, str]]:
     return graph, shared
 
 
+def is_pytest_module(path: str, source: str) -> bool:
+    """Exclude package test support, including aliased pytest imports."""
+    if Path(path).name == "conftest.py" or "/testing/" in path or "/tests/" in path:
+        return True
+    if "pytest" not in source:
+        return False
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return True
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == "pytest":
+            return True
+        if isinstance(node, ast.Import) and any(
+            alias.name.split(".")[0] == "pytest" for alias in node.names
+        ):
+            return True
+    return False
+
+
 class PytestDependencyError(Exception):
     """A dependency could not be inspected for shared pytest state."""
 
@@ -219,15 +242,17 @@ class PytestImpactIndex:
         """Check both source images so removing a decorator cannot hide shared scope."""
         # Product functions already use the existing coverage policy. The added
         # repository-wide eligibility needs these extra test-infrastructure bounds.
-        if path.startswith("tensorrt_llm/"):
+        if path.startswith("tensorrt_llm/") and not any(
+            is_pytest_module(path, image) for image in (source, pre_source) if image is not None
+        ):
             return ""
+        shared = ""
         for image in (source, pre_source):
             if image is None:
                 continue
-            reason = self._check(path, image, changed - {"<module>"}, set())
-            if reason:
-                return reason
-        return ""
+            reason = self._check(path, image, changed, set())
+            shared = shared or reason
+        return shared
 
     def _check(
         self, path: str, source: str, changed: set[str], visited: set[tuple[str, str]]
@@ -251,11 +276,16 @@ class PytestImpactIndex:
             if wider == affected:
                 break
             affected = wider
-        for name in sorted(affected & shared.keys()):
-            return f"{path}::{name} ({shared[name]})"
-        top = {name for name in affected if "." not in name}
+        # A global hook can change collection before any per-test context exists.
+        reason = ""
+        for name, kind in sorted(shared.items()):
+            if kind == _GLOBAL_HOOK and (name in affected or "<module>" in affected):
+                raise PytestDependencyError(f"{path}::{name} ({kind})")
+            if name in affected and not reason:
+                reason = f"{path}::{name} ({kind})"
+        top = {name for name in affected if "." not in name and name != "<module>"}
         if not top or not (self.repo_root / path).is_file():
-            return ""
+            return reason
         external = self.references.external_reference_paths(path, top)
         for consumer in sorted({p for paths in external.values() for p in paths}):
             if consumer.startswith("tensorrt_llm/"):
@@ -284,7 +314,6 @@ class PytestImpactIndex:
                             "."
                         ):
                             names.add(alias.asname or alias.name.split(".")[0])
-            reason = self._check(consumer, consumer_source, names, visited)
-            if reason:
-                return reason
-        return ""
+            dependency = self._check(consumer, consumer_source, names, visited)
+            reason = reason or dependency
+        return reason

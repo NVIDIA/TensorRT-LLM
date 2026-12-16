@@ -137,8 +137,7 @@ class SelectionResult:
     affected_stage_test_counts: dict[str, int] = field(default_factory=dict)
     # Per-stage duration-sized pytest-split count (Groovy cbtsResizeSplits slices to it).
     affected_stage_split_counts: dict[str, int] = field(default_factory=dict)
-    # Aggregated `any(rule.sanity_relevant)` across fired rules. Default
-    # True is safe; Groovy Layer 2 keeps PackageSanityCheck only when True.
+    # Tier 1 combines rule flags. Coverage decisions keep all eligible package sanity jobs.
     sanity_required: bool = True
     # Legacy perf-relevance signal kept in decision JSON for diagnostics.
     perfsanity_required: bool = True
@@ -234,6 +233,7 @@ def _rule_reason(rule, r) -> dict:
     return {
         "source": rule.name,
         "blocks": len(r.block_filters),
+        **({"reason": r.reason} if r.scope is None else {}),
         "stages": len(r.affected_stages),
         **({"files": sorted(r.import_sanity_files)} if r.import_sanity_files else {}),
         **({"coverage_files": sorted(r.import_coverage_files)} if r.import_coverage_files else {}),
@@ -294,14 +294,17 @@ class Selector:
             ],
         )
         pairs: list[tuple[Rule, RuleResult]] = []
-        for rule in rules:
-            result = rule.apply(pr if rule.handles_docstrings else code_pr)
+        handled: set[str] = set()
+        for rule in sorted(rules, key=lambda item: isinstance(item, ImportSanityRule)):
+            inputs = pr if rule.handles_docstrings else code_pr
+            if isinstance(rule, ImportSanityRule):
+                inputs = replace(
+                    inputs, changed_files=[p for p in inputs.changed_files if p not in handled]
+                )
+            result = rule.apply(inputs)
             if result is not None:
                 pairs.append((rule, result))
-
-        handled: set[str] = set()
-        for _, r in pairs:
-            handled |= r.handled_files
+                handled.update(result.handled_files)
         # Keep vendor metadata in the compatibility check even if another rule claims it.
         for _, r in pairs:
             handled.difference_update(r.vendor_metadata)
@@ -404,7 +407,9 @@ def _load_pr_inputs(input_json_path: Path, repo_root: Path) -> PRInputs:
             continue
         # Forge APIs repeat a renamed file's patch for its old and new paths.
         # Content equivalence alone cannot prove that such a move has no impact.
-        if raw_diff_counts[raw_diff] == 1 and is_formatting_only_change(source, raw_diff):
+        if raw_diff_counts[raw_diff] != 1:
+            continue
+        if is_formatting_only_change(source, raw_diff):
             formatting_only_files.add(path)
             continue
         executable, changed = split_docstring_diff(source, raw_diff)
@@ -588,13 +593,13 @@ def _run(args: _Args) -> int:
                 repo_root,
                 db,
                 no_data_policy=args.no_data_policy,
+                coverage_commit=result.coverage_db_commit,
             )
         except Exception as e:  # noqa: BLE001 — CBTS must never break CI
             note = f"coverage tier errored: {e}"
             tier = None
         if tier is not None:
-            if tier.sanity_required is not None:
-                result.sanity_required = tier.sanity_required
+            result.sanity_required = True
             result.scope = "coverage"
             result.scopes = sorted(
                 {r.scope for _, r in selector.pairs if r.scope and r.scope != "noop"} | {"coverage"}

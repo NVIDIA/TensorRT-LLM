@@ -15,8 +15,10 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from pathlib import Path
 
+from cbts.coverage.selection.pytest_change_analysis import is_pytest_module
 from cbts.coverage.selection.python_change_analysis import (
     analyze_execution_phases,
     analyze_python_changes,
@@ -43,15 +45,25 @@ class ImportSanityRule(Rule):
         files: set[str] = set()
         handled: set[str] = set()
         coverage: set[str] = set()
+        raw = pr.raw_diffs or pr.diffs
+        counts = Counter(raw.values())
         for path in pr.changed_files:
-            diff = (pr.raw_diffs or pr.diffs).get(path)
-            if not path.endswith(".py") or not diff:
+            diff = raw.get(path)
+            if (
+                not path.startswith("tensorrt_llm/")
+                or not path.endswith(".py")
+                or not diff
+                or counts[diff] != 1
+            ):
                 continue
             try:
                 source = (self.repo_root / path).read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError):
-                source = ""
-            phases = analyze_execution_phases(source, reconstruct_diff_pre_image(source, diff))
+                continue
+            previous = reconstruct_diff_pre_image(source, diff)
+            if is_pytest_module(path, source) or (previous and is_pytest_module(path, previous)):
+                continue
+            phases = analyze_execution_phases(source, previous)
             if phases.limitation:
                 return RuleResult(
                     set(), set(), None, f"import phase unknown: {path}: {phases.limitation}"
@@ -62,9 +74,9 @@ class ImportSanityRule(Rule):
                     source,
                     iter_diff_post_line_numbers(selection_diff),
                     iter_diff_deleted_post_lines(selection_diff),
-                    pre_source=reconstruct_diff_pre_image(source, diff),
+                    pre_source=previous,
                 )
-                if facts.limitation or phases.changed_default:
+                if facts.limitation or phases.changed_signature:
                     files.add(path)
                     if not phases.runtime_qualnames:
                         handled.add(path)

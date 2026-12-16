@@ -271,3 +271,30 @@ def test_vendor_does_not_claim_unrelated_non_python_changes(tmp_path: Path) -> N
     assert selector.run(pr, [VendorRule(tmp_path)]).scope is None
     _, decline = coverage_preflight(pr, selector.pairs, selector.handled)
     assert "non-Python residual file: src/other.cpp" in decline
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    ["schema", "key", "anchor", "alias", "missing_field", "symlink", "duplicate"],
+)
+def test_malformed_vendor_lock_leaves_patch_unclaimed(
+    tmp_path: Path, invalid: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    _vendor_pr(tmp_path)
+    lock = tmp_path / _LOCK
+    text = lock.read_text()
+    if invalid == "symlink":
+        target = lock.rename(tmp_path / "other.yaml")
+        lock.symlink_to(target)
+    else:
+        changes = {
+            "schema": text.replace("schema_version: 1", "schema_version: 2"),
+            "key": text + "unexpected: true\n",
+            "anchor": text.replace("example:", "example: &ref"),
+            "alias": text + "  other: *ref\n",
+            "missing_field": text.replace("url:", "other:"),
+            "duplicate": "schema_version: 1\n" + text,
+        }
+        lock.write_text(changes[invalid])
+    assert VendorRule(tmp_path).apply(PRInputs([_PATCH], {})) is None
+    assert "Cannot resolve vendor lock" in caplog.text
