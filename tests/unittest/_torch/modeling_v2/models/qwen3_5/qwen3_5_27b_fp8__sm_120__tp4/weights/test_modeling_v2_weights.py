@@ -296,7 +296,10 @@ def test_resmoothed_weights_stay_close(reader, dims):
             )
         )
 
-    for layer, names in ((3, ("layers.3.self_attn.qkv_proj", "layers.3.mlp.gate_up")), (0, ("layers.0.mlp.down",))):
+    for layer, names in (
+        (3, ("layers.3.self_attn.qkv_proj", "layers.3.mlp.gate_up")),
+        (0, ("layers.0.mlp.down",)),
+    ):
         raw, fin = load(layer, False), load(layer, True)
         for name in names:
             w0, s0 = raw[f"{name}.weight"], raw[f"{name}.weight_scale"]

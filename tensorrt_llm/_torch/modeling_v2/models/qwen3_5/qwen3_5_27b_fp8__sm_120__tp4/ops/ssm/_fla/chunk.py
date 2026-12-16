@@ -207,9 +207,7 @@ def chunk_gated_delta_rule(
     assert q.dtype != torch.float32, (
         "ChunkGatedDeltaRuleFunction does not support float32. Please use bfloat16."
     )
-    assert len(beta.shape) == 3, (
-        "beta must be of shape [B, T, H]."
-    )
+    assert len(beta.shape) == 3, "beta must be of shape [B, T, H]."
 
     if head_first:
         raise ValueError("head_first=True is not supported; pass token-first [B, T, H, ...] inputs")

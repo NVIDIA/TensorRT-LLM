@@ -524,7 +524,9 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
                 proj = F.linear(x, self.w[f"{name}.weight"])
             w_ba = self.w[f"{p}.in_proj_ba.weight"]
             rt = self.runtime
-            if rt.ba_workspace is not None:  # the op runs its kernel up to its row cutoff, a GEMM above it
+            if (
+                rt.ba_workspace is not None
+            ):  # the op runs its kernel up to its row cutoff, a GEMM above it
                 ba = sm120_inproj_ba(x, w_ba, rt.ba_workspace)
             else:
                 ba = F.linear(x, w_ba)

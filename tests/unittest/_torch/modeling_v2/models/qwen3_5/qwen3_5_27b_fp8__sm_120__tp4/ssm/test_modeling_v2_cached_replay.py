@@ -71,7 +71,9 @@ def _assert_matches_reference(args: dict, state_dtype, **kw) -> tuple[dict, dict
     assert torch.isfinite(out.float()).all()
     torch.testing.assert_close(out.float(), ref.float(), rtol=3e-2, atol=1e-2)
     # The committed checkpoint (the state after the history replays) and the history written for the new tokens.
-    state_tol = dict(rtol=1e-3, atol=1e-3) if state_dtype == torch.float32 else dict(rtol=2e-2, atol=2e-2)
+    state_tol = (
+        dict(rtol=1e-3, atol=1e-3) if state_dtype == torch.float32 else dict(rtol=2e-2, atol=2e-2)
+    )
     torch.testing.assert_close(a["ssm_states"].float(), b["ssm_states"].float(), **state_tol)
     torch.testing.assert_close(a["old_u"].float(), b["old_u"].float(), rtol=3e-2, atol=1e-2)
     # The normalized keys, rounded to bf16 (one-ulp flips from the normalization arithmetic).
@@ -100,9 +102,15 @@ def test_exact_fill_appends_without_a_commit() -> None:
     assert torch.equal(a["ssm_states"], args["ssm_states"])
     for slot in range(2):
         buf = int(args["cache_buf_idx"][slot])
-        assert torch.equal(a["old_u"][slot, 1 - buf], args["old_u"][slot, 1 - buf])  # inactive bank untouched
-        assert torch.equal(a["old_u"][slot, buf, :12], args["old_u"][slot, buf, :12])  # the history prefix
-        assert not torch.equal(a["old_u"][slot, buf, 12:], args["old_u"][slot, buf, 12:])  # the candidates
+        assert torch.equal(
+            a["old_u"][slot, 1 - buf], args["old_u"][slot, 1 - buf]
+        )  # inactive bank untouched
+        assert torch.equal(
+            a["old_u"][slot, buf, :12], args["old_u"][slot, buf, :12]
+        )  # the history prefix
+        assert not torch.equal(
+            a["old_u"][slot, buf, 12:], args["old_u"][slot, buf, 12:]
+        )  # the candidates
 
 
 def test_one_past_fill_commits_and_rotates() -> None:
@@ -113,7 +121,9 @@ def test_one_past_fill_commits_and_rotates() -> None:
     for slot in range(2):
         buf = int(args["cache_buf_idx"][slot])
         assert not torch.equal(a["ssm_states"][slot], args["ssm_states"][slot])
-        assert torch.equal(a["old_u"][slot, buf], args["old_u"][slot, buf])  # the replayed bank is kept
+        assert torch.equal(
+            a["old_u"][slot, buf], args["old_u"][slot, buf]
+        )  # the replayed bank is kept
         assert not torch.equal(a["old_u"][slot, 1 - buf, :4], args["old_u"][slot, 1 - buf, :4])
 
 
@@ -124,7 +134,9 @@ def test_checkpoint_and_history_slots_differ(pnat: int) -> None:
     args = _inputs(1, 4, 4, 12, 128, 128, 16, torch.float32, seed=9, commit=False)
     args["state_indices"] = torch.tensor([2], dtype=torch.int32, device=DEV)
     replay = torch.tensor([5], dtype=torch.int32, device=DEV)
-    args["prev_num_accepted_tokens"][:] = 3  # a read from the wrong slot would use this history length
+    args["prev_num_accepted_tokens"][:] = (
+        3  # a read from the wrong slot would use this history length
+    )
     args["prev_num_accepted_tokens"][5] = pnat
     args["cache_buf_idx"][:] = 0
     a, b = _assert_matches_reference(args, torch.float32, replay_indices=replay)

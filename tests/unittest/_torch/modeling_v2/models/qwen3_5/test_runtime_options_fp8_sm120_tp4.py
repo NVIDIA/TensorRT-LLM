@@ -60,7 +60,9 @@ def test_host_allreduce_refused_for_unsupported_topology():
 
 def test_host_allreduce_refused_on_unsupported_hardware(monkeypatch):
     """A valid TP4 mapping on a device the kernel is not built for must raise, not fall back."""
-    import tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.ops.comm.host_mailbox_allreduce as mb
+    from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.ops.comm import (
+        host_mailbox_allreduce as mb,
+    )
 
     mapping = SimpleNamespace(tp_rank=0, tp_size=4, pp_size=1, cp_size=1, world_size=4)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)

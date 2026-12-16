@@ -72,7 +72,9 @@ def test_workspace_reuse_with_other_inputs() -> None:
     first = op(x, w, ws)
     flipped = op(-x, w, ws)
     assert_within_ulp(flipped, op.reference(-x, w, ws), element_ulp=4.0, rms_ulp=2.0)
-    assert torch.equal(flipped, -first)  # the split order is fixed, so negating the input negates the sum
+    assert torch.equal(
+        flipped, -first
+    )  # the split order is fixed, so negating the input negates the sum
     x2, w2 = _build(17, 24, 5120, seed=11)
     assert_within_ulp(op(x2, w2, ws), op.reference(x2, w2, ws), element_ulp=4.0, rms_ulp=2.0)
     assert torch.equal(op(x, w, ws), first)

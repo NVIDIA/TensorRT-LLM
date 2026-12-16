@@ -102,9 +102,9 @@ class Sm120InprojBa(OpWrapper):
     note = """
     Metadata consumed: none.
 
-    Preconditions: SM120, BF16 operands, dense row-major `x` and `weight`, M >= 1 (M > 64 runs the BF16 GEMM), K a multiple of
-    `splits * block_k` (2560 for N <= 128, 256 otherwise; 5120 satisfies both), `workspace` built for this N.
-    `supports` states them for the kernel rows; the op does not check them.
+    Preconditions: SM120, BF16 operands, dense row-major `x` and `weight`, M >= 1 (M > 64 runs the BF16 GEMM),
+    K a multiple of `splits * block_k` (2560 for N <= 128, 256 otherwise; 5120 satisfies both),
+    `workspace` built for this N. `supports` states them for the kernel rows; the op does not check them.
 
     Numerics: products exact in fp32, fp32 sums in split order, one BF16 rounding. Bitwise repeatable; not
     bit-identical to cuBLAS (summation order only).
@@ -114,7 +114,9 @@ class Sm120InprojBa(OpWrapper):
         self, x: torch.Tensor, weight: torch.Tensor, workspace: BaWorkspace
     ) -> torch.Tensor:
         m, k = x.shape
-        if m > MAX_ROWS:  # the split-K kernel is for decode batches; a larger batch is a plain BF16 GEMM
+        if (
+            m > MAX_ROWS
+        ):  # the split-K kernel is for decode batches; a larger batch is a plain BF16 GEMM
             return F.linear(x, weight)
         n = weight.shape[0]
         bn, splits, bk, nw, ns = _cfg(n)

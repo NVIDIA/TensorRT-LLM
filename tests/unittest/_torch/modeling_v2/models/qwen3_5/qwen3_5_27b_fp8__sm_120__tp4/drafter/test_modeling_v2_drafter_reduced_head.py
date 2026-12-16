@@ -115,7 +115,9 @@ def test_unserved_steps_sample_through_the_stock_sampler(advanced, max_rows):
     worker._refine_block_logits = lambda draft_model, logits, inputs, metadata: logits
     worker.sample_draft_tokens = stock_sample
     draft_model = SimpleNamespace(config=SimpleNamespace(vocab_size=VOCAB))
-    fused = worker._try_fused_draft_head_and_refine(draft_model, hidden, None, {}, spec, NUM_GENS, K)
+    fused = worker._try_fused_draft_head_and_refine(
+        draft_model, hidden, None, {}, spec, NUM_GENS, K
+    )
     assert fused is None  # the head does not serve this step
     logits = (hidden.float() @ weight.float().t()).view(NUM_GENS, K, VOCAB)
     tokens, vocab = worker._sample_block_draft_tokens(
@@ -124,4 +126,6 @@ def test_unserved_steps_sample_through_the_stock_sampler(advanced, max_rows):
     assert len(calls) == 1 and calls[0][1] is spec and calls[0][2] == NUM_GENS
     assert vocab == VOCAB
     assert torch.equal(tokens.long(), logits.argmax(dim=-1))
-    assert not set(tokens.flatten().tolist()) <= set(ids), "a winner outside the subset must survive"
+    assert not set(tokens.flatten().tolist()) <= set(ids), (
+        "a winner outside the subset must survive"
+    )
