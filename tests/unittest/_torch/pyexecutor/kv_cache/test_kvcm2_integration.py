@@ -1182,6 +1182,8 @@ def test_k3_region_stats_name_each_region(monkeypatch) -> None:
         )
     try:
         report = manager.get_iteration_stats()
+        # K3 has no layer-owned recurrent buffers. Its checkpoint still triggers the status log.
+        assert manager._recurrent_status_logged
         groups = {
             name: manager.get_region_group_ids(name)[0]
             for name in (

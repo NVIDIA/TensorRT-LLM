@@ -5572,6 +5572,7 @@ def test_v2_hybrid_logs_aggregated_recurrent_cache_status_only_on_rank_zero(
     rank: int,
     expected_log_count: int,
 ) -> None:
+    """Count each recurrent pool once, including checkpoints and excluding private replay."""
     first_stats = SimpleNamespace(
         iter_offload_blocks=3,
         iter_offload_bytes=300,
@@ -5602,6 +5603,7 @@ def test_v2_hybrid_logs_aggregated_recurrent_cache_status_only_on_rank_zero(
         by_pool_group={
             6: SimpleNamespace(stats=first_stats),
             7: SimpleNamespace(stats=second_stats),
+            8: SimpleNamespace(stats=first_stats),
         },
     )
 
@@ -5622,6 +5624,20 @@ def test_v2_hybrid_logs_aggregated_recurrent_cache_status_only_on_rank_zero(
     mgr.kv_connector_manager = None
     mgr.is_estimating_kv_cache = False
     mgr.mapping = SimpleNamespace(rank=rank)
+    mgr._region_layout = RegionLayout(
+        regions=(
+            Region(
+                RECURRENT_STATE_REGION,
+                RegionLifeCycle(AllocationUnit.REQUEST, HandOff.DECLARED_POINTS),
+                (RegionLayer(0, (Plane(MambaRole.SSM_STATE, 64),)),),
+            ),
+            Region(
+                REPLAY_STATE_REGION,
+                RegionLifeCycle(AllocationUnit.REQUEST, HandOff.NEVER),
+                (RegionLayer(0, (Plane(DataRole("kda_state_tok"), 64),)),),
+            ),
+        )
+    )
     mgr._stats_life_cycle_metadata = MagicMock(
         return_value={
             life_cycle_id: KVCacheV2LifeCycleDesc(
@@ -5629,9 +5645,16 @@ def test_v2_hybrid_logs_aggregated_recurrent_cache_status_only_on_rank_zero(
                 pool_group_id=pool_group_id,
                 window_size=window_size,
                 kind=kind,
+                region=region,
             )
-            for life_cycle_id, (pool_group_id, window_size, kind) in enumerate(
-                [(4, 4096, "attention"), (6, None, "ssm"), (7, None, "ssm"), (6, None, "ssm")]
+            for life_cycle_id, (pool_group_id, window_size, kind, region) in enumerate(
+                [
+                    (4, 4096, "attention", None),
+                    (6, None, "ssm", None),
+                    (7, None, "ssm", RECURRENT_STATE_REGION),
+                    (6, None, "ssm", None),
+                    (8, None, "ssm", REPLAY_STATE_REGION),
+                ]
             )
         }
     )
