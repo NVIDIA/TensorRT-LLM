@@ -32,7 +32,6 @@ from tensorrt_llm.bench.dataclasses.configuration import RuntimeConfig
 from tensorrt_llm.bench.dataclasses.general import BenchmarkEnvironment
 from tensorrt_llm.bench.dataclasses.reporting import ReportUtility
 from tensorrt_llm.commands._telemetry import TelemetryCommand
-from tensorrt_llm.llmapi import CapacitySchedulerPolicy
 from tensorrt_llm.models.modeling_utils import SpeculativeDecodingMode
 
 # isort: off
@@ -266,8 +265,6 @@ def latency_command(
     exec_settings["settings_config"]["max_num_tokens"] = engine_tokens
     exec_settings["settings_config"]["beam_width"] = options.beam_width
     exec_settings["settings_config"]["chunking"] = False
-    exec_settings["settings_config"][
-        "scheduler_policy"] = CapacitySchedulerPolicy.GUARANTEED_NO_EVICT
 
     exec_settings["extra_llm_api_options"] = params.get("extra_llm_api_options")
     exec_settings["iteration_log"] = options.iteration_log

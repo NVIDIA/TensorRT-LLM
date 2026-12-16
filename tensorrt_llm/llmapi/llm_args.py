@@ -9883,14 +9883,13 @@ class TorchLlmArgs(BaseLlmArgs):
     disable_mm_encoder: bool = Field(
         default=False,
         description=
-        "Skip instantiating and loading the multimodal (e.g. vision) encoder "
-        "of a multimodal checkpoint and serve it text-only. Saves the "
-        "encoder's GPU memory (enlarging the KV cache pool) for workloads "
-        "that never send image/video/audio inputs; such requests are "
-        "rejected. Only takes effect for model implementations that support "
-        "it (currently Mistral3 and the Qwen3-VL / Qwen3.5-VL family); a "
-        "no-op otherwise. "
-        "Defaults to False.",
+        "Run no multimodal (e.g. vision) encoder on this worker. Prefill "
+        "requests with raw image, video or audio input are rejected; "
+        "attached embeddings are accepted when the model supports them. "
+        "Many multimodal models also skip building and loading the encoder, "
+        "which saves its GPU memory for the KV cache pool. "
+        "TLLM_MULTIMODAL_DISAGGREGATED=1 sets this on every worker except "
+        "the encoder worker (mm_encoder_only). Defaults to False.",
         status="prototype")
 
     encode_only: bool = Field(
@@ -10212,6 +10211,12 @@ class TorchLlmArgs(BaseLlmArgs):
                 "disable_mm_encoder and mm_encoder_only are mutually "
                 "exclusive: one skips the multimodal encoder, the other runs "
                 "only the multimodal encoder.")
+        # Encoder/prefill disaggregation: only the encoder worker encodes media.
+        if (not self.mm_encoder_only and not self.disable_mm_encoder
+                and os.getenv("TLLM_MULTIMODAL_DISAGGREGATED", "0") == "1"):
+            logger.info("Setting disable_mm_encoder=True because "
+                        "TLLM_MULTIMODAL_DISAGGREGATED=1.")
+            self.disable_mm_encoder = True
         return self
 
     @model_validator(mode="after")
@@ -10575,7 +10580,7 @@ class TorchLlmArgs(BaseLlmArgs):
         Mirrors the config-time-knowable conditions of
         ``KvCacheCreator.try_prepare_estimation``: the
         ``TRTLLM_SKIP_KV_CACHE_ESTIMATION`` env var, a VANILLA target
-        attention backend, and context parallelism other than aggregated
+        attention backend, and context parallelism other than Ulysses or aggregated
         Helix all skip estimation.
         Encoder-decoder targets also skip it but are only known from the
         model config at load time; they are treated as estimating here,
@@ -10586,6 +10591,8 @@ class TorchLlmArgs(BaseLlmArgs):
         if self.attn_backend == "VANILLA":
             return False
         if self.context_parallel_size > 1 and self.cp_config is not None:
+            if self.cp_config.cp_type == CpType.ULYSSES:
+                return True
             # Estimation profiles aggregated Helix only; disaggregated Helix
             # sizes the pool by fraction.
             is_disagg = (self.cache_transceiver_config is not None
@@ -11324,24 +11331,15 @@ class TorchLlmArgs(BaseLlmArgs):
 
     @model_validator(mode='after')
     def validate_cp_type_with_context_parallelism(self) -> 'TorchLlmArgs':
-        """Require a HELIX cp_config when context parallelism is on.
-
-        The PyTorch executor implements context parallelism only with HELIX:
-        with context_parallel_size > 1, the attention modules and the request
-        path reject any other cp_type, and a missing cp_config.
-        """
+        """Check the CP layout. Model selection determines which models implement Ulysses."""
         if self.context_parallel_size <= 1:
             return self
-        if self.cp_config is None:
-            got = "no cp_config"
-        elif self.cp_config.cp_type != CpType.HELIX:
-            got = f"cp_config.cp_type {self.cp_config.cp_type.name}"
-        else:
-            return self
-        raise ValueError(
-            f"context_parallel_size {self.context_parallel_size} requires "
-            f"cp_config.cp_type HELIX, got {got}: the PyTorch backend "
-            "supports context parallelism only with cp_type HELIX.")
+        cp_type = self.cp_config.cp_type if self.cp_config is not None else None
+        if cp_type not in (CpType.HELIX, CpType.ULYSSES):
+            raise ValueError(
+                f"context_parallel_size {self.context_parallel_size} requires "
+                f"cp_config.cp_type HELIX or ULYSSES, got {cp_type!r}.")
+        return self
 
     def warn_on_unstable_feature_usage(self) -> 'TorchLlmArgs':
         """Warn on unstable feature usage."""

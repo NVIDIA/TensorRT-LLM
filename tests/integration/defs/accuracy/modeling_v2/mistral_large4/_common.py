@@ -52,6 +52,7 @@ from ...accuracy_core import (
     assert_acceptance_length,
 )
 from .._env import scoped_env_overrides
+from .._peer_memory import skip_unsupported_peer_placement
 from . import llguidance_panel, multimodal
 
 # Certification is per GPU architecture, and a receipt from another one says nothing here:
@@ -69,9 +70,7 @@ skip_not_sm107 = pytest.mark.skipif(
 REASONING_PARSER = "mistral_large_4"
 
 
-# The eight-rank deployments: eight ranks over two nodes of four (one NVL72 segment). Each node
-# sees four devices, so the gate is the MPI world the launcher started (one node of eight,
-# unlaunched, counts its devices); the tests' four-device gate holds on every node.
+# Count launched ranks when each tray only sees its four local GPUs.
 _EIGHT_RANKS = pytest.mark.skip_less_mpi_world_size(8)
 
 # The engine bounds every target serves (per rank under attention DP): 16 sequences, unchunked
@@ -203,7 +202,10 @@ class _Nvfp4Target(LlmapiAccuracyTestHarness):
     def serving(cls, deployment):
         """A deployment's parallel arguments and engine bounds."""
         name, _, ctx = deployment.partition("_")
-        layout = cls.LAYOUTS[int(name.removeprefix(cls.LAYOUT))]
+        ranks = int(name.removeprefix(cls.LAYOUT))
+        if ranks == 8 and cls.LAYOUT in ("tp", "tep"):
+            skip_unsupported_peer_placement(ranks, "Mistral Large 4 Lamport")
+        layout = cls.LAYOUTS[ranks]
         return layout, (_BOUNDS_1M if ctx == "1m" else _BOUNDS)
 
     def _test_gsm8k(self, deployment):

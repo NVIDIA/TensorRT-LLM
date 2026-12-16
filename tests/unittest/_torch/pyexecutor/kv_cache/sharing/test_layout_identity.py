@@ -20,6 +20,7 @@ import dataclasses
 import enum
 import hashlib
 import json
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Sequence
 
@@ -333,6 +334,9 @@ class Manager:
     """One layer group per entry of ``groups``: ``(layer config class, [internal layer ids],
     [(role, size, override)])``; group ``i`` draws from pool group ``pool_group_of[i]`` (its own by
     default), one pool per role, and has window ``windows[i]`` and ``sinks[i]`` sink tokens."""
+
+    _layer_attn_to_layer_id: dict[tuple[int, enum.Enum], int]
+    get_disagg_global_layer_ids: Callable[[int], list[int]]
 
     def __init__(
         self,

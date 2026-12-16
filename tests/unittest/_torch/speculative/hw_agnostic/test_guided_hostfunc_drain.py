@@ -50,6 +50,8 @@ from tensorrt_llm._torch.pyexecutor.guided_decoder import (
 from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 
+pytestmark = pytest.mark.cpu_only
+
 
 class _Worker(SpecWorkerBase):
     """Bare carrier for the method under test.
@@ -286,7 +288,7 @@ def test_skip_drafting_routes_through_the_guided_helper():
     ``guided_decoder.execute`` directly) so every guard in the helper covers it."""
     worker = _Worker(MagicMock(name="guided_decoder"))
     batch_size = 3
-    attn_metadata = MagicMock(num_seqs=batch_size, num_contexts=1)
+    attn_metadata = MagicMock(num_seqs=batch_size, num_contexts=1, kv_cache_manager=None)
     logits = torch.zeros((batch_size, 8))
     with (
         patch.object(_Worker, "_execute_guided_decoder_if_present") as helper,
