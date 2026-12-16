@@ -1190,10 +1190,12 @@ def kda_mtp_verify(
     onorm_weight,
     onorm_eps,
     replay_state_indices=None,
+    out=None,
 ):
-    """Launch the kernel on the current stream and return its new bf16 ``[1, T, H, 128]`` output, or None when
-    it does not take the call (see ``_supported``). The first call per operand layout compiles (CuTe DSL);
-    later calls with the same argument signature launch the compiled kernel without checks."""
+    """Launch the kernel on the current stream and return its bf16 ``[1, T, H, 128]`` output (``out`` when given,
+    which must be contiguous; a new tensor otherwise), or None when it does not take the call (see
+    ``_supported``). The first call per operand layout compiles (CuTe DSL); later calls with the same argument
+    signature launch the compiled kernel without checks."""
     replay = ssm_state_indices if replay_state_indices is None else replay_state_indices
     operands = (
         recurrent_state,
@@ -1260,8 +1262,11 @@ def kda_mtp_verify(
         _plans[signature] = plan
     if plan is None:
         return None
-    heads = A_log.shape[0]
-    out = torch.empty((1, x_q.shape[1], heads, HEAD_DIM), dtype=torch.bfloat16, device=x_q.device)
+    if out is None:
+        heads = A_log.shape[0]
+        out = torch.empty(
+            (1, x_q.shape[1], heads, HEAD_DIM), dtype=torch.bfloat16, device=x_q.device
+        )
     t = operands
     plan(*t[:16], out, *t[16:], ssm_state_indices.shape[0])
     return out

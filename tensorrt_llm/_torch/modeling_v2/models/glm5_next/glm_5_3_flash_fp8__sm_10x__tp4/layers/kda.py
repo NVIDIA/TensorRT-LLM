@@ -41,25 +41,50 @@ which the runtime records after sampling) tells the verify kernel how many cache
 replay. The replay caches and the accepted counts are indexed by the requests' replay slots
 (``mamba_metadata.replay_state_indices``), which are the state slots unless the cache manager
 keeps the replay caches in a pool of their own.
+
+In a breakable prefill CUDA graph (steps with context rows) a layer's core is split around one
+graph break: inside the graph, ``graph_prologue`` zeroes the fresh requests' state rows and
+``graph_epilogue`` writes the context rows' gated output norm, zeroes the padding rows and seeds
+the replay conv windows, all reading the step's counts and slots on the device (``KdaGraphState``);
+in the break, ``mixed_core`` runs the prefill convolution and recurrence of the context rows and
+the generation rows' decode or verify, on launch plans and scratch the step's layers share
+(``KdaMixedStep``, made once per step). Together they compute ``recurrent_core``'s rows and cache
+writes.
 """
 
 from __future__ import annotations
 
+import weakref
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
 
+<<<<<<< HEAD
 from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAReplayLayerCache, KDAVerifyMode
+=======
+from tensorrt_llm._torch.pyexecutor import device_copy
+from tensorrt_llm._utils import prefer_pinned
+>>>>>>> 3c671e4c5d ([None][perf] Shrink the KDA graph breaks of GLM-5.3-Flash FP8 steps with context rows)
 
 from ..checkpoint import Checkpoint, Cut, cols, rows, share
 from ..dims import Dims
 from ..ops.gemm.low_m_bf16_gemm import low_m_bf16_gemm
 from ..ops.norm.rms_norm_gated_token_major import rms_norm_gated_token_major
 from ..ops.ssm.kda_decode import kda_decode
+from ..ops.ssm.kda_mixed_graph import (
+    bounds_values,
+    kda_commit_conv_windows,
+    kda_mixed_epilogue,
+    kda_reset_fresh_rows,
+)
 from ..ops.ssm.kda_mtp_decode import kda_mtp_decode
-from ..ops.ssm.kda_prefill import kda_prefill
-from ..ops.ssm.kda_prefill_conv import kda_prefill_conv
+from ..ops.ssm.kda_prefill import kda_prefill, kda_prefill_planned, plan_kda_prefill
+from ..ops.ssm.kda_prefill_conv import (
+    kda_prefill_conv,
+    kda_prefill_conv_planned,
+    plan_kda_prefill_conv,
+)
 from ..ops.ssm.reset_recurrent_state_rows import reset_recurrent_state_rows
 from ..schedule import StepSchedule
 from .streams import AuxStream
@@ -201,6 +226,159 @@ class KdaProjections(NamedTuple):
         )
 
 
+class KdaLayerCaches:
+    """Each KDA layer's cache view (``kv_cache_manager.mamba_layer_cache``), kept across steps.
+
+    The views address one manager's pools: a call with another manager (the engine replaces the one it sized
+    the cache with) drops them, and ``refresh`` also drops them when the first KDA layer's pools moved.
+    """
+
+    def __init__(self) -> None:
+        self._manager: Optional[weakref.ref] = None
+        self._probe: Optional[tuple[int, int]] = None
+        self._caches: dict[int, MambaLayerCache] = {}
+
+    def _bind(self, manager) -> None:
+        if self._manager is None or self._manager() is not manager:
+            self._caches = {}
+            self._manager = weakref.ref(manager)
+            self._probe = None
+
+    def refresh(self, manager, first_layer: int) -> None:
+        """Drop the kept views unless they still address ``manager``'s pools."""
+        self._bind(manager)
+        current = manager.mamba_layer_cache(first_layer)
+        probe = (current.temporal.data_ptr(), current.conv.data_ptr())
+        if self._probe != probe:
+            self._caches = {first_layer: current}
+            self._probe = probe
+
+    def get(self, manager, layer_idx: int) -> MambaLayerCache:
+        self._bind(manager)
+        cache = self._caches.get(layer_idx)
+        if cache is None:
+            cache = self._caches[layer_idx] = manager.mamba_layer_cache(layer_idx)
+        return cache
+
+
+class _GraphSite(device_copy.CopySiteEnum):
+    BOUNDS = ("glm53_fp8.kda_graph_bounds", device_copy.Direction.H2D)
+    SLOTS = ("glm53_fp8.kda_graph_slots", device_copy.Direction.D2D)
+
+
+class KdaGraphState:
+    """What the in-graph parts of the KDA layers read in a breakable-graph step: the step's counts
+    (``bounds``: context rows, live rows, context requests) and the context requests' slots, replay
+    slots and fresh flags, in buffers of the target's own that keep their addresses for the graphs'
+    life. ``prepare`` refreshes them before every forward or replay of a step.
+
+    Args:
+        max_batch: the requests a step can hold (the hybrid metadata's slot buffer length).
+        device: the buffers' device.
+    """
+
+    def __init__(self, max_batch: int, device: torch.device) -> None:
+        self.bounds = torch.zeros(4, dtype=torch.int32, device=device)
+        self.slots = torch.zeros(max_batch, dtype=torch.int32, device=device)
+        self.replay_slots = torch.zeros(max_batch, dtype=torch.int32, device=device)
+        self.has_init = torch.ones(max_batch, dtype=torch.bool, device=device)
+
+    def prepare(self, step: StepSchedule) -> None:
+        hybrid = step.metadata.mamba_metadata
+        num_contexts = step.num_contexts
+        assert num_contexts <= self.slots.shape[0], (
+            f"{num_contexts} context requests exceed the {self.slots.shape[0]} slots the graphs read"
+        )
+        counts = bounds_values(
+            step.num_ctx_tokens,
+            step.num_ctx_tokens + step.num_generation_tokens,
+            num_contexts,
+        )
+        host = torch.tensor(counts, dtype=torch.int32, pin_memory=prefer_pinned())
+        device_copy.copy(_GraphSite.BOUNDS, self.bounds, host)
+        device_copy.copy(
+            _GraphSite.SLOTS, self.slots[:num_contexts], hybrid.state_indices[:num_contexts]
+        )
+        device_copy.copy(
+            _GraphSite.SLOTS,
+            self.replay_slots[:num_contexts],
+            hybrid.replay_state_indices[:num_contexts],
+        )
+        device_copy.copy(
+            _GraphSite.SLOTS, self.has_init[:num_contexts], hybrid.has_initial_states[:num_contexts]
+        )
+
+
+class KdaMixedStep:
+    """What the KDA layers of one step with context rows share in their ``mixed_core``: made once, by the first
+    layer, and read by every layer of the step.
+
+    It holds the context and generation slots the layers' kernels take, the launch plans of the prefill
+    convolution and recurrence (``plan_kda_prefill_conv``, ``plan_kda_prefill``), the layer caches, and scratch
+    for the convolution's outputs. The layers run one after another on one stream, so a layer's kernels have
+    read the scratch before the next layer's write it.
+
+    Args:
+        step: the step's schedule.
+        layer: the step's first KDA layer.
+        beta: its ``[T, H]`` beta logits view (the layout every layer's view shares).
+        caches: the layer caches the target keeps across steps.
+    """
+
+    def __init__(
+        self, step: StepSchedule, layer: KdaLayer, beta: torch.Tensor, caches: KdaLayerCaches
+    ) -> None:
+        hybrid = step.metadata.mamba_metadata
+        manager = step.metadata.kv_cache_manager
+        caches.refresh(manager, layer.layer_idx)
+        self.manager = manager
+        self.caches = caches
+        num_contexts = step.num_contexts
+        batch = num_contexts + step.num_generations
+        c = step.num_ctx_tokens
+        self.num_ctx_tokens = c
+        self.num_rows = c + step.num_generation_tokens
+        self.num_generations = step.num_generations
+        self.tokens_per_request = step.gen_tokens_per_request
+        slots = hybrid.state_indices[:batch]
+        replay_slots = hybrid.replay_state_indices[:batch]
+        self.slots = slots[:num_contexts]
+        has_init = hybrid.has_initial_states[:num_contexts]
+        self.generation_slots = hybrid.generation_state_indices
+        if self.generation_slots is None:
+            self.generation_slots = slots[num_contexts:]
+        self.generation_replay_slots = hybrid.generation_replay_state_indices
+        if self.generation_replay_slots is None:
+            self.generation_replay_slots = replay_slots[num_contexts:]
+        heads, hd = layer.heads, layer.head_dim
+        state_dtype = caches.get(manager, layer.layer_idx).temporal.dtype
+        self.conv = plan_kda_prefill_conv(
+            tokens=c,
+            heads=heads,
+            starts=hybrid.query_start_loc[: num_contexts + 1],
+            slots=self.slots,
+            has_init=has_init,
+            max_seqlen=hybrid.kda_max_seqlen,
+        )
+        self.prefill = plan_kda_prefill(
+            tokens=c,
+            heads=heads,
+            state_dtype=state_dtype,
+            cu_seqlens=hybrid.query_start_loc_long[: num_contexts + 1],
+            state_indices=self.slots,
+            seq_order=hybrid.kda_seq_order,
+            cu_chunks=hybrid.kda_cu_chunks,
+            scale=layer.scale,
+            lower_bound=layer.lower_bound,
+            beta_row_stride=beta.stride(0),
+        )
+        # Scratch for the convolution's q, k and v, [1, c, H, 128] each.
+        self.q, self.k, self.v = beta.new_empty((3, 1, c, heads, hd)).unbind(0)
+
+    def cache(self, layer_idx: int) -> MambaLayerCache:
+        return self.caches.get(self.manager, layer_idx)
+
+
 class KdaLayer:
     """One KDA layer's forward: the unreduced ``o_proj`` partial of every row of a step.
 
@@ -290,6 +468,91 @@ class KdaLayer:
                     )
                 )
         return cores[0] if len(cores) == 1 else torch.cat(cores)
+
+    def graph_prologue(self, state: KdaGraphState, cache: MambaLayerCache) -> None:
+        """Inside the graph, before the break: zero the state rows of the step's fresh context requests
+        (the recurrence reads every slot as its initial state)."""
+        kda_reset_fresh_rows(cache.temporal, state.slots, state.has_init, state.bounds)
+
+    def mixed_core(
+        self,
+        plan: KdaMixedStep,
+        qkv: torch.Tensor,
+        beta: torch.Tensor,
+        forget: torch.Tensor,
+        gate: torch.Tensor,
+        raw: torch.Tensor,
+        out: torch.Tensor,
+    ) -> None:
+        """In the break: the prefill convolution and recurrence of the step's context rows into rows
+        ``[0, c)`` of ``raw``, and the generation rows' decode or verify (output norm fused) into rows
+        ``[c, n)`` of ``out`` (``c = plan.num_ctx_tokens``, ``n = plan.num_rows``), with
+        ``recurrent_core``'s kernels and arguments on the step's ``plan``.
+
+        Args:
+            plan: the step's ``KdaMixedStep``.
+            qkv, beta, forget, gate: ``[T, ...]`` projections of the step's packed rows and their padding
+                (``KdaProjections``'s fields), ``T >= n``.
+            raw: ``[T, D]`` bf16, contiguous: the context rows' raw recurrence output.
+            out: ``[T, D]`` bf16, contiguous: the gated core.
+        """
+        c, n = plan.num_ctx_tokens, plan.num_rows
+        w = self.w
+        hd = self.head_dim
+        cache = plan.cache(self.layer_idx)
+        conv_pool, state_pool = cache.conv, cache.temporal
+        q, k, v = plan.q, plan.k, plan.v
+        kda_prefill_conv_planned(plan.conv, qkv[:c], w.conv, conv_pool, q, k, v)
+        kda_prefill_planned(
+            plan.prefill,
+            q,
+            k,
+            v,
+            self._heads(forget[:c]),
+            beta[:c].unsqueeze(0),
+            state_pool,
+            w.a_log,
+            w.dt_bias.view(self.heads, hd),
+            raw[:c].view(1, c, self.heads, hd),
+        )
+        if plan.num_generations:
+            generation = KdaProjections(qkv[c:n], beta[c:n], forget[c:n], gate[c:n])
+            slots, replay_slots = plan.generation_slots, plan.generation_replay_slots
+            tokens = plan.tokens_per_request
+            if tokens == 1:
+                self._decode(generation, cache, slots, replay_slots, out=out[c:n])
+            else:
+                self._verify(generation, tokens, cache, slots, replay_slots, out=out[c:n])
+
+    def graph_epilogue(
+        self,
+        state: KdaGraphState,
+        cache: MambaLayerCache,
+        raw: torch.Tensor,
+        gate: torch.Tensor,
+        out: torch.Tensor,
+    ) -> None:
+        """Inside the graph, after the break: the context rows' gated output norm into ``out``, zero
+        padding rows, and the context requests' conv windows into the verify replay caches."""
+        tokens = out.shape[0]
+        kda_mixed_epilogue(
+            raw.view(-1, self.head_dim),
+            gate.view(tokens, self.heads, self.head_dim),
+            self.w.o_norm,
+            self.norm_eps,
+            state.bounds,
+            out.view(-1, self.head_dim),
+        )
+        if getattr(cache, "has_kda_replay_caches", False):
+            kda_commit_conv_windows(
+                cache.conv,
+                cache.kda_conv_q,
+                cache.kda_conv_k,
+                cache.kda_conv_v,
+                state.slots,
+                state.replay_slots,
+                state.bounds,
+            )
 
     # -- projections ----------------------------------------------------------------------
 
@@ -386,17 +649,22 @@ class KdaLayer:
         cache: MambaLayerCache,
         slots: torch.Tensor,
         replay_slots: torch.Tensor,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """The gated core ``[B, D]`` of one new row per request (``slots``
         int32 ``[B]``); the requests' conv windows and FP32 state rows advance in place, and
-        their replay-cache rows ``replay_slots`` take the new conv windows."""
+        their replay-cache rows ``replay_slots`` take the new conv windows. Written to ``out``
+        (contiguous ``[B, D]``) when given."""
         w = self.w
         d, batch = self.channels, inputs.qkv.shape[0]
         conv_pool, state_pool = cache.conv, cache.temporal
         assert state_pool.dtype == torch.float32, f"KDA state pool {state_pool.dtype}, not FP32"
         qkv, beta, forget, out_gate = inputs
-        # Allocated per call: inside a CUDA graph capture this is the graph pool's stable buffer.
-        out = qkv.new_empty((batch, 1, self.heads, self.head_dim))
+        if out is None:
+            # Allocated per call: inside a CUDA graph capture this is the graph pool's stable buffer.
+            out = qkv.new_empty((batch, 1, self.heads, self.head_dim))
+        else:
+            out = out.view(batch, 1, self.heads, self.head_dim)
         kda_decode(
             x_q=self._heads(qkv[:, :d]),
             x_k=self._heads(qkv[:, d : 2 * d]),
@@ -433,14 +701,21 @@ class KdaLayer:
         cache: MambaLayerCache,
         slots: torch.Tensor,
         replay_slots: torch.Tensor,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """The gated core ``[B * T, D]`` of ``T = tokens_per_request`` rows per request (the
         golden row, then ``T - 1`` drafts; ``slots`` and their replay-cache
+<<<<<<< HEAD
         slots ``replay_slots`` int32 ``[B]``)."""
         if (
             not isinstance(cache, KDAReplayLayerCache)
             or cache.kda_verify_mode is not KDAVerifyMode.FUSED_REPLAY
         ):
+=======
+        slots ``replay_slots`` int32 ``[B]``). Written to ``out`` (contiguous ``[B * T, D]``) when
+        given."""
+        if not getattr(cache, "has_kda_replay_caches", False):
+>>>>>>> 3c671e4c5d ([None][perf] Shrink the KDA graph breaks of GLM-5.3-Flash FP8 steps with context rows)
             raise RuntimeError(
                 f"KDA layer {self.layer_idx}: a verify step needs the KDA replay caches, which the "
                 "cache manager allocates for speculative decoding the fused verify kernel supports"
@@ -476,5 +751,6 @@ class KdaLayer:
             onorm_weight=w.o_norm_f32,
             onorm_eps=self.norm_eps,
             replay_state_indices=replay_slots,
+            out=None if out is None else out.view(1, qkv.shape[0], self.heads, self.head_dim),
         )
         return out.view(qkv.shape[0], d)

@@ -7,13 +7,21 @@ Copied from kimi_k3_vl's entry (``models/kimi_k3_vl/ops/ssm/kda_prefill.py``), w
 ``trtllm::kda_prefill`` op. This entry adds the op's ``sm_reserve`` argument, and its reference returns the state
 pool as the call leaves it (each final state rounded once to the pool dtype) where kimi_k3_vl's writes the pool in
 place.
+
+``KdaPrefillPlanned`` runs the same kernels on the same arguments for the layers of one step: ``plan_kda_prefill``
+prepares, once per step, what the op otherwise derives on every call (the compiled entry, the route, the chunk
+capacity, the workspace, the beta layout), and each layer's call then passes only its operands to the compiled entry,
+without the op's argument checks.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from typing import Callable
+
 import torch
 
-import tensorrt_llm._torch.custom_ops.cute_dsl_kimi_k3_custom_ops  # noqa: F401 -- registers trtllm::kda_prefill
+import tensorrt_llm._torch.custom_ops.cute_dsl_kimi_k3_custom_ops as _kimi_ops  # registers trtllm::kda_prefill
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 #: KDA's K = V.
@@ -241,3 +249,234 @@ class KdaPrefill(OpWrapper):
 
 
 kda_prefill = KdaPrefill()
+
+
+@dataclass(frozen=True)
+class KdaPrefillPlan:
+    """One step's ``kda_prefill`` launch, for every KDA layer of the step (``plan_kda_prefill``).
+
+    The compiled entry, chunk capacity, workspace and beta layout are those ``trtllm::kda_prefill`` derives for the
+    step's context rows with the auto route and planned metadata; ``workspace`` serves the layers one after another
+    (each layer's kernels finish on the stream before the next layer's start).
+    """
+
+    #: The compiled BT16 entry the op's auto route calls (``kda_chunked_bt16.compile``).
+    compiled: Callable[..., None]
+    #: The chunk decomposition (``2 * B * H`` fits the SMs); the persistent engine otherwise.
+    decomp: bool
+    tokens: int
+    heads: int
+    cu_seqlens: torch.Tensor
+    seq_order: torch.Tensor
+    state_indices: torch.Tensor
+    cu_chunks: torch.Tensor
+    #: The op's chunk capacity, ``planned_total_chunks``.
+    capacity: int
+    #: The decomposition's workspace, or None (the engine needs none).
+    workspace: torch.Tensor | None
+    scale: float
+    lower_bound: float
+    stream: int
+    #: The compact beta the engine route reads (each call copies its beta into it), or None when calls pass
+    #: their head-contiguous beta views as they are.
+    compact_beta: torch.Tensor | None
+
+
+def plan_kda_prefill(
+    *,
+    tokens: int,
+    heads: int,
+    state_dtype: torch.dtype,
+    cu_seqlens: torch.Tensor,
+    state_indices: torch.Tensor,
+    seq_order: torch.Tensor,
+    cu_chunks: torch.Tensor,
+    scale: float,
+    lower_bound: float,
+    beta_row_stride: int,
+) -> KdaPrefillPlan:
+    """The launch ``kda_prefill(..., mode="auto", seq_order, cu_chunks, sm_reserve=0)`` makes for ``tokens``
+    packed rows of ``state_indices.numel()`` sequences: the compiled entry, the route by occupancy, the chunk
+    capacity and the workspace it sizes, and whether its beta (bf16, unit head stride, ``beta_row_stride`` elements
+    per row) is read as a view or copied compact. Host values only; allocates the workspace."""
+    device = cu_seqlens.device
+    n = state_indices.numel()
+    sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+    compiled = _kimi_ops._compile_prefill(device, state_dtype, lower_bound, "auto")
+    decomp = 2 * n * heads <= sm_count
+    # The op's chunk capacity: every non-empty sequence's partial chunk plus the whole chunks of the rest.
+    nonempty = min(tokens, n)
+    capacity = nonempty + (tokens - nonempty) // _CHUNK
+    size = compiled.workspace_size_from_total_chunks(n, heads, capacity, device)
+    workspace = torch.empty(size, dtype=torch.uint8, device=device) if size else None
+    strided = decomp and beta_row_stride >= heads and beta_row_stride * 2 % 16 == 0
+    compact = (
+        None if strided else torch.empty((1, tokens, heads), dtype=torch.bfloat16, device=device)
+    )
+    return KdaPrefillPlan(
+        compiled=compiled,
+        decomp=decomp,
+        tokens=tokens,
+        heads=heads,
+        cu_seqlens=cu_seqlens,
+        seq_order=seq_order,
+        state_indices=state_indices,
+        cu_chunks=cu_chunks,
+        capacity=capacity,
+        workspace=workspace,
+        scale=scale,
+        lower_bound=lower_bound,
+        stream=torch.cuda.current_stream(device).cuda_stream,
+        compact_beta=compact,
+    )
+
+
+class KdaPrefillPlanned(OpWrapper):
+    """``kda_prefill`` of one KDA layer's context rows on the step's plan: the auto route's kernels and arguments
+    (``trtllm::kda_prefill`` with the planned ``seq_order`` / ``cu_chunks``), the output written to ``out``.
+
+    Args:
+        plan: the step's ``plan_kda_prefill``.
+        q, k, v, g: contiguous bf16 ``[1, T, H, 128]`` (``T = plan.tokens``), as ``kda_prefill``'s.
+        beta: bf16 ``[1, T, H]`` beta logits with a unit head stride and the plan's row stride.
+        state_pool: the layer's ``[slots, H, 128, 128]`` V-first pool (``plan``'s state dtype), updated in place.
+        A_log: contiguous fp32 ``[H]``; dt_bias: contiguous fp32 ``[H, 128]``.
+        out: contiguous bf16 ``[1, T, H, 128]``, written.
+    """
+
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    # Both routes of the auto rule on GLM-5.3-Flash's KDA at TP4 (16 heads): the decomposition up to four
+    # sequences, the engine above.
+    CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="decomposition route: three sequences, one fresh, ragged lengths",
+            spec=dict(
+                heads=16,
+                seq_lens=(700, 37, 1300),
+                slots=(4, 0, 6),
+                fresh=(False, True, False),
+                pool=8,
+            ),
+        ),
+        Cell(
+            why="engine route: seven sequences (2 * 7 * 16 heads exceed the SMs), compact beta copy",
+            spec=dict(
+                heads=16,
+                seq_lens=(300, 17, 64, 1, 900, 33, 128),
+                slots=(9, 2, 5, 0, 7, 11, 3),
+                fresh=(True, False, False, True, False, False, True),
+                pool=12,
+            ),
+        ),
+    )
+    note = """
+    The kernels, their arguments and so their results are kda_prefill's for the
+    same operands (mode "auto", the planned seq_order and cu_chunks, no
+    sm_reserve): bit for bit, including the state rows. The plan holds the step's
+    metadata, so it is valid for the step it was made for; the operands of every
+    call must match its row count, head count and beta layout. The decomposition
+    workspace is shared by the calls of a plan, which the stream orders.
+
+    The op checks nothing; plan_kda_prefill makes the route and layout decisions
+    trtllm::kda_prefill makes.
+    """
+
+    def __call__(
+        self,
+        plan: KdaPrefillPlan,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        state_pool: torch.Tensor,
+        A_log: torch.Tensor,
+        dt_bias: torch.Tensor,
+        out: torch.Tensor,
+    ) -> None:
+        if plan.compact_beta is not None:
+            beta = plan.compact_beta.copy_(beta)
+        elif beta.data_ptr() % 16:
+            beta = beta.clone(memory_format=torch.contiguous_format)
+        plan.compiled(
+            q,
+            k,
+            v,
+            g,
+            A_log,
+            dt_bias,
+            beta,
+            plan.cu_seqlens,
+            state_pool,
+            out,
+            state_pool,
+            plan.workspace,
+            plan.stream,
+            scale=plan.scale,
+            seq_order=plan.seq_order,
+            planned_cu_chunks=plan.cu_chunks,
+            planned_total_chunks=plan.capacity,
+            generate_planned_metadata=False,
+            state_indices=plan.state_indices,
+        )
+
+    def reference(
+        self,
+        plan: KdaPrefillPlan,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        state_pool: torch.Tensor,
+        A_log: torch.Tensor,
+        dt_bias: torch.Tensor,
+        out: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``(o, state_pool as the call leaves it)``; mutates nothing. ``KdaPrefill.reference`` on the plan's
+        offsets and slots (``out`` is ignored)."""
+        return kda_prefill.reference(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            state_pool,
+            plan.state_indices,
+            plan.cu_seqlens,
+            A_log,
+            dt_bias.reshape(-1),
+            plan.scale,
+            plan.lower_bound,
+            "auto",
+            0,
+            plan.seq_order,
+            plan.cu_chunks,
+            0,
+        )
+
+    def is_valid(
+        self,
+        plan: KdaPrefillPlan,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        state_pool: torch.Tensor,
+        A_log: torch.Tensor,
+        dt_bias: torch.Tensor,
+        out: torch.Tensor,
+    ) -> None:
+        # The compiled entry reads the shapes the plan was made for: a call of another row or head count runs
+        # with the plan's chunk capacity and workspace.
+        assert q.shape == (1, plan.tokens, plan.heads, _HEAD_DIM), (
+            f"q {tuple(q.shape)} does not match the plan's {plan.tokens} rows of {plan.heads} heads"
+        )
+        assert out.shape == q.shape and out.is_contiguous(), "out must be contiguous like q"
+        assert dt_bias.shape == (plan.heads, _HEAD_DIM) and dt_bias.is_contiguous(), (
+            "dt_bias must be the contiguous [H, 128] view the compiled entry reads"
+        )
+
+
+kda_prefill_planned = KdaPrefillPlanned()

@@ -68,9 +68,10 @@ class KdaMtpDecode(OpWrapper):
         replay_state_indices: int32 ``[B]`` unique replay slots, when the replay caches (conv caches, k / g / v /
             beta caches and the accepted counts) are a pool of their own; ``None`` when they share the state slots,
             which the replay pools must then cover.
+        out: optional contiguous bf16 ``[1, B * (1 + num_spec), H, 128]`` the output is written to.
 
     Returns:
-        A new contiguous bf16 ``[1, B * (1 + num_spec), H, 128]`` output.
+        The bf16 ``[1, B * (1 + num_spec), H, 128]`` output: ``out`` when given, a new contiguous tensor otherwise.
     """
 
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
@@ -163,8 +164,9 @@ class KdaMtpDecode(OpWrapper):
         onorm_weight: torch.Tensor,
         onorm_eps: float,
         replay_state_indices: torch.Tensor | None = None,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        out = kda_mtp_verify(
+        result = kda_mtp_verify(
             x_q=x_q,
             x_k=x_k,
             x_v=x_v,
@@ -192,10 +194,11 @@ class KdaMtpDecode(OpWrapper):
             onorm_weight=onorm_weight,
             onorm_eps=onorm_eps,
             replay_state_indices=replay_state_indices,
+            out=out,
         )
-        if out is not None:
-            return out
-        return torch.ops.trtllm.kda_mtp_decode(
+        if result is not None:
+            return result
+        result = torch.ops.trtllm.kda_mtp_decode(
             x_q=x_q,
             x_k=x_k,
             x_v=x_v,
@@ -229,6 +232,7 @@ class KdaMtpDecode(OpWrapper):
             fuse_output_norm=True,
             replay_state_indices=replay_state_indices,
         )
+        return result if out is None else out.copy_(result)
 
     def reference(
         self,
@@ -259,9 +263,10 @@ class KdaMtpDecode(OpWrapper):
         onorm_weight: torch.Tensor,
         onorm_eps: float,
         replay_state_indices: torch.Tensor | None = None,
+        out: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, ...]:
         """``(out, recurrent_state, cs_q, cs_k, cs_v, k_cache, g_cache, v_cache, beta_cache)`` as the call leaves
-        them; mutates nothing.
+        them; mutates nothing (``out`` is ignored).
 
         Token by token in fp32 (elementwise products and sums, no matmul). Every store rounds once to its buffer's
         dtype; ``out`` is normalized from the fp32 raw output (the kernel rounds that to bf16 first, a
@@ -371,6 +376,7 @@ class KdaMtpDecode(OpWrapper):
         onorm_weight: torch.Tensor,
         onorm_eps: float,
         replay_state_indices: torch.Tensor | None = None,
+        out: torch.Tensor | None = None,
     ) -> None:
         # The op checks shapes, dtypes, unit strides and the vectorized layouts itself; it never reads the
         # metadata on the host and takes the operand alignment on trust.

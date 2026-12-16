@@ -186,8 +186,13 @@ first call per operand layout, in the engine's warmup.
 ## Breakable prefill CUDA graphs
 
 The decoder captures row-local work and TP collectives at fixed token counts.
-With MTP rejection sampling, the graph also includes the KDA projections. The
-recurrence sees the real context lengths and verification windows between segments.
+With MTP rejection sampling, the graph also includes the KDA projections, the reset
+of fresh recurrent states, the output norm of the context rows, the zeroing of padding
+rows and the seeding of the verify replay windows; these read the step's row and request
+counts and its context slots from device buffers refreshed before every replay. Between
+segments, each KDA layer runs only the context rows' prefill convolution and recurrence
+and the verification windows' fused verify, on launch plans the step's layers share,
+with the same kernels and arguments as an eager step.
 
 For short buckets of up to 4,096 tokens split evenly over TP ranks, the graph can
 run sparse MLA on the context and verification rows together. It uses the BF16

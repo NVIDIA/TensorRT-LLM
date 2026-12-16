@@ -17,7 +17,7 @@ request (1 for plain decode, 1 + the draft length while MTP verifies drafts).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Optional, Sequence
+from typing import Any, Optional, Sequence
 
 import torch
 from transformers import PretrainedConfig
@@ -159,6 +159,9 @@ class StepSchedule:
     metadata: AttentionMetadata
     _context_rows: dict[int, ContextRows] = field(default_factory=dict)
     _generation_rows: Optional[GenerationRows] = None
+    #: What the KDA layers of a breakable-graph step share between the graph's segments
+    #: (``layers.kda.KdaMixedStep``), made by the step's first KDA layer.
+    kda_mixed: Optional[Any] = None
 
     @property
     def num_generation_tokens(self) -> int:

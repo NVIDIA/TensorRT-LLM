@@ -66,7 +66,7 @@ from ..routing import fp8_model_refused
 from . import weights as _weights
 from .dims import Dims
 from .layers.ffn import DenseMlp, MoeLayer
-from .layers.kda import KdaLayer, KdaProjections
+from .layers.kda import KdaGraphState, KdaLayer, KdaLayerCaches, KdaMixedStep
 from .layers.mhc import Mhc
 from .layers.mla import MlaLayer, SparseAttentionScratch
 from .layers.streams import AuxStream
@@ -275,6 +275,8 @@ class PrefillTarget:
         self.comm = core.comm
         self.moe_workspace = PrefillMoeWorkspace()
         self._mixed: Optional[MixedRows] = None
+        self._kda_caches = KdaLayerCaches()
+        self._kda_graph: Optional[KdaGraphState] = None
 
     def _capture_mla(self, step: StepSchedule, physical: int) -> bool:
         if not self.core.use_rejection_sampling or physical > _MIXED_GRAPH_MAX_ROWS:
@@ -283,7 +285,15 @@ class PrefillTarget:
         return remainder == 0 and MlaLayer.fits_mixed_graph(step, rows, self.core.dims.index_kpool)
 
     def prepare_graph(self, step: StepSchedule, physical: int) -> None:
-        """Refresh the packed attention layout even when the body will replay from a graph."""
+        """Refresh the KDA layers' device counts and slots and the packed attention layout even when
+        the body will replay from a graph."""
+        if self.core.use_rejection_sampling:
+            if self._kda_graph is None:
+                hybrid = step.metadata.mamba_metadata
+                self._kda_graph = KdaGraphState(
+                    hybrid.state_indices.shape[0], hybrid.state_indices.device
+                )
+            self._kda_graph.prepare(step)
         if not self._capture_mla(step, physical):
             return
         if self._mixed is None:
@@ -318,12 +328,16 @@ class PrefillTarget:
             full = comm.gather(x, num_tokens)
             if graph and layer.is_kda and core.use_rejection_sampling:
                 attention = layer.attention
-                assert isinstance(attention, KdaLayer)
+                assert isinstance(attention, KdaLayer) and self._kda_graph is not None
+                cache = self._kda_caches.get(step.metadata.kv_cache_manager, attention.layer_idx)
                 projected = attention.project(full)
+                raw = full.new_empty((num_tokens, attention.channels))
                 recurrent = full.new_empty((num_tokens, attention.channels))
-                eager_on_graph(*projected, recurrent, i, inner=self._live_kda)
+                attention.graph_prologue(self._kda_graph, cache)
+                eager_on_graph(*projected, raw, recurrent, i, inner=self._live_kda)
+                attention.graph_epilogue(self._kda_graph, cache, raw, projected.out_gate, recurrent)
                 partial = low_m_bf16_gemm(recurrent, attention.w.o_proj)
-                del projected, recurrent
+                del projected, raw, recurrent
             elif mixed is not None:
                 assert isinstance(layer.attention, MlaLayer)
                 partial = torch.zeros_like(full)
@@ -359,21 +373,21 @@ class PrefillTarget:
         beta: torch.Tensor,
         forget: torch.Tensor,
         gate: torch.Tensor,
+        raw: torch.Tensor,
         out: torch.Tensor,
         index: int,
     ) -> None:
-        """Run the recurrence with real lengths, keeping the projections inside the graph."""
+        """Run the recurrence with real lengths, keeping the projections, the output norm and the
+        replay seeding inside the graph. The step's first KDA layer makes the plan the step's layers
+        share (``KdaMixedStep``)."""
         step = self.core._graph_step
         assert step is not None
         layer = self.core.layers[index].attention
         assert isinstance(layer, KdaLayer)
-        c = step.num_ctx_tokens
-        n = c + step.num_generation_tokens
-        projected = KdaProjections(qkv, beta, forget, gate)
-        generation = projected.rows(c, n) if step.num_generations else None
-        cores = layer.recurrent_core(step, step.metadata, projected.rows(0, c), generation)
-        out[:n].copy_(cores)
-        out[n:].zero_()
+        plan = step.kda_mixed
+        if plan is None:
+            plan = step.kda_mixed = KdaMixedStep(step, layer, beta, self._kda_caches)
+        layer.mixed_core(plan, qkv, beta, forget, gate, raw, out)
 
     def _live_attention(self, full: torch.Tensor, out: torch.Tensor, index: int) -> None:
         """Use only real tokens for KDA, MLA and cache writes, then initialize every graph row."""
