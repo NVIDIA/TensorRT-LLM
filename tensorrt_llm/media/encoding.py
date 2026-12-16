@@ -107,10 +107,7 @@ def _x264_preset() -> str:
 _PIPE_MODE_ENV = "TRTLLM_VIDEO_ENCODING_PIPE"
 _PIPE_MODES = ("serial", "chunked")
 
-# Chunked mode: bytes of frames per group, and the kernel buffer asked for on the pipe to
-# ffmpeg (Linux gives 64 KiB by default and allows 1 MiB). A group is one download, and a
-# download waits its turn when other work keeps the GPU busy, so small groups cost time on a
-# GPU that is shared.
+# One download per chunked group. Small groups cost time when the GPU is shared.
 _PIPE_GROUP_BYTES = 16 * 1024 * 1024
 _PIPE_CAPACITY_BYTES = 1024 * 1024
 
@@ -190,6 +187,14 @@ def _drain_pipe(pipe: IO[bytes], data: List[bytes]) -> None:
         data.append(pipe.read())
 
 
+def _try_resize_ffmpeg_stdin(stdin: IO[bytes]) -> None:
+    """Reduce writer and reader hand-overs when the host allows a larger pipe."""
+    set_pipe_size = getattr(fcntl, "F_SETPIPE_SZ", None)
+    if set_pipe_size is not None:
+        with contextlib.suppress(OSError):
+            fcntl.fcntl(stdin.fileno(), set_pipe_size, _PIPE_CAPACITY_BYTES)
+
+
 def _pipe_frames_chunked(process: "subprocess.Popen[bytes]", video: torch.Tensor) -> bytes:
     """Feed ``video`` to ffmpeg's stdin one group of frames at a time, then wait for ffmpeg.
 
@@ -224,11 +229,7 @@ def _pipe_frames_chunked(process: "subprocess.Popen[bytes]", video: torch.Tensor
     frames_per_group = max(1, _PIPE_GROUP_BYTES // math.prod(video.shape[1:]))
     frames_per_group = min(frames_per_group, num_frames)
 
-    # A larger pipe costs fewer writer/reader hand-overs per frame. Linux only; best effort.
-    set_pipe_size = getattr(fcntl, "F_SETPIPE_SZ", None)
-    if set_pipe_size is not None:
-        with contextlib.suppress(OSError):
-            fcntl.fcntl(stdin.fileno(), set_pipe_size, _PIPE_CAPACITY_BYTES)
+    _try_resize_ffmpeg_stdin(stdin)
 
     on_host = video.device.type == "cpu"
     buffers: List[Optional[torch.Tensor]] = [None, None]

@@ -36,7 +36,12 @@ import psutil
 import torch
 
 from tensorrt_llm.logger import logger
-from tensorrt_llm.media.encoding import _check_ffmpeg_available, _FfmpegCliEncoder, batch_item_audio
+from tensorrt_llm.media.encoding import (
+    _check_ffmpeg_available,
+    _FfmpegCliEncoder,
+    _try_resize_ffmpeg_stdin,
+    batch_item_audio,
+)
 
 _STALL_TIMEOUT_SECONDS = 120.0
 _FLUSH_LIMIT_SECONDS = 600.0
@@ -311,6 +316,7 @@ class StreamingMp4Encoder:
                         # below kills and reaps the child.
                         return
                 spawned = time.monotonic()
+                _try_resize_ffmpeg_stdin(self._process.stdin)
                 while (item := self._chunks.get()) is not None:
                     host, ready = item
                     writing = host

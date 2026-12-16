@@ -75,13 +75,26 @@ def test_streamed_decode_matches_whole_clip(
     vae = _vae(*geometry)
     generator = torch.Generator().manual_seed(num_latent_frames)
     z = torch.randn(1, 2, num_latent_frames, 3, 4, generator=generator).to(dtype)
+    decode_clip = vae._decode_clip
+    clip_inputs: list[torch.Tensor] = []
+
+    def record_decode_clip(latents: torch.Tensor) -> torch.Tensor:
+        clip_inputs.append(latents.clone())
+        return decode_clip(latents)
+
+    vae._decode_clip = record_decode_clip
     expected = AutoencoderKLMiniMaxH3._decode(vae, z)
+    whole_clip_inputs = clip_inputs
+    clip_inputs = []
 
     chunks: list[torch.Tensor] = []
     vae.decoded_chunk_sink = chunks.append
     assert vae._decode(z).numel() == 0
     streamed = torch.cat(chunks, dim=2)
 
+    assert len(clip_inputs) == len(whole_clip_inputs)
+    for streamed_input, whole_clip_input in zip(clip_inputs, whole_clip_inputs, strict=True):
+        assert torch.equal(streamed_input, whole_clip_input)
     assert streamed.dtype == expected.dtype
     assert streamed.shape == expected.shape
     assert torch.equal(streamed, expected)
