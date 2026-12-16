@@ -187,3 +187,27 @@ def test_failed_binding_falls_back_to_torch() -> None:
         register.assert_not_called()
         empty.assert_called_once_with((32,), dtype=torch.int32, device="cpu", pin_memory=True)
         assert result is empty.return_value
+
+
+@pytest.mark.usefixtures("two_nodes")
+def test_registered_range_with_a_different_device_address_is_released() -> None:
+    """A zero-copy kernel receives the CPU pointer, so a device-only alias is unsafe."""
+    driver = host_numa.cuda
+    ok = driver.CUresult.CUDA_SUCCESS
+    with (
+        patch.object(numa_pinned, "_vmm_slice", return_value=None),
+        patch.object(host_memory, "mbind_numa_node", return_value=True),
+        patch.object(driver, "cuMemHostRegister", return_value=(ok,)) as register,
+        patch.object(
+            driver, "cuMemHostGetDevicePointer", side_effect=lambda addr, flags: (ok, addr + 4096)
+        ),
+        patch.object(driver, "cuMemHostUnregister", return_value=(ok,)) as unregister,
+        patch.object(torch.cuda, "synchronize") as synchronize,
+        patch.object(torch.Tensor, "is_pinned", return_value=True),
+        patch.object(torch, "zeros") as zeros,
+    ):
+        result = numa_pinned.numa_pinned_zeros(32, device=0, dtype=torch.int32, enabled=True)
+        zeros.assert_called_once_with((32,), dtype=torch.int32, device="cpu", pin_memory=True)
+        assert result is zeros.return_value
+        synchronize.assert_called_once_with(0)
+        unregister.assert_called_once_with(register.call_args.args[0])
