@@ -18,9 +18,8 @@ copy per call, L2 flushed per replay), CUDA-graph replay, PDL on, each call time
 producer kernel. A kernel took an M when the mean of the two times beat cuBLAS by at least 4% and its
 producer-behind time was no more than 5% above cuBLAS's (its prologue is exposed there); a run of M kept its kernel
 when it won by 5% on average. The M between two measured points takes the larger point's choice. Measured and left
-on cuBLAS: the 7168 x 384 TEP16 shared-expert down projection (faster back to back, slower behind a producer) and
-the TEP32 shared-expert down projection (K 192, which no low-M kernel tiles). The TEP32 / TEP16 ``o_proj`` is not
-planned: those layouts run it with its all-reduce in one kernel.
+on cuBLAS: the TEP32 shared-expert down projection (K 192, which no low-M kernel tiles). The TEP32 / TEP16 ``o_proj``
+is not planned: those layouts run it with its all-reduce in one kernel.
 
 Shapes (per rank): KDA ``[q|k|v|g]`` 4 x 12288 / tp x 7168; KDA / MLA ``o_proj`` 7168 x 12288 / tp; the packed
 DSA hidden projection ``[q_a | kv_a | wk | weights_proj | g_proj]`` 2272 + 12288 / tp x 7168 (2272 without the
@@ -34,6 +33,9 @@ from __future__ import annotations
 from typing import Optional
 
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.gemm.low_m_gemm import LowMPlan
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_prefill_share import (
+    disagg_role,
+)
 
 
 def _d(block_size: int, outputs_per_block: int) -> tuple:
@@ -87,12 +89,13 @@ _D_CTX_KV = (
 )
 
 K31_LOW_M_PLAN_TEP32: LowMPlan = {
-    # KDA [q | k | v | g]
+    # KDA [q | k | v | g]: 24 64-row weight tiles x 4 even K chunks = 96 CTAs (24 <= 36 maxActiveClusters),
+    # dynamic SMEM <= 158 KiB so all 42 CTAs of K3KdaFab and PDL kda_verify_rec co-reside in 1 wave.
     (1536, 7168): (
         (1, _d(128, 1)),
-        (8, _s(64, 8, 4, 10)),
-        (16, _s(64, 16, 4, 10)),
-        (32, _s(64, 32, 4, 8)),
+        (8, _sc(64, 8, 4, 8)),
+        (16, _sc(64, 16, 4, 7)),
+        (32, _sc(64, 32, 4, 6)),
         (64, _t(64, 16, 12, True)),
     ),
     # packed DSA hidden projection with the output gate
@@ -112,10 +115,16 @@ K31_LOW_M_PLAN_TEP32: LowMPlan = {
         (32, _s(64, 32, 2, 9)),
         (64, _t(64, 32, 11, True)),
     ),
-    # MLA g_proj and the shared-expert gate_up. At 33-64 rows cuBLAS splits K in 4 even chunks with its reduce, which
-    # the chunked split-K kernel gives bit for bit in one launch (the shared expert runs outside the MoE front above 16
-    # rows). GB300, cold weights, us back to back / behind a producer: 5.6 / 5.5-5.6 -> 4.0-4.2 / 5.1-5.3.
-    (384, 7168): ((1, _d(128, 1)), (5, _d(64, 1)), (32, _s(64, 8, 4, 10)), (64, _sc(64, 16, 4, 8))),
+    # MLA g_proj and the shared-expert gate_up. At 6-32 rows, 8-way even split-K gives 7 K tiles/CTA across
+    # 48-96 CTAs (6-12 clusters of 8 across 8 GPCs). At 33-64 rows cuBLAS splits K in 4 even chunks with its
+    # reduce, which the chunked split-K kernel reproduces bit for bit in one launch.
+    (384, 7168): (
+        (1, _d(128, 1)),
+        (5, _d(64, 1)),
+        (16, _s(64, 8, 8, 7)),
+        (32, _s(64, 16, 8, 7)),
+        (64, _sc(64, 16, 4, 8)),
+    ),
     # MLA q_b
     (576, 1536): (
         (1, _d(192, 2)),
@@ -138,13 +147,32 @@ K31_LOW_M_PLAN_TEP32: LowMPlan = {
     # drafter block-convolution kernel projection
     (1792, 7168): _D_CONVPROJ,
     # drafter packed [q_a | kv_a], and the dense layer-0 gate / up (2 x 33792 / 32): the same shape
-    (2112, 7168): _D_QA_KVA,
+    (2112, 7168): (
+        (1, _d(128, 1)),
+        (8, _sc(64, 8, 4, 6)),
+        (16, _sc(64, 16, 4, 6)),
+        (32, _s(64, 32, 4, 8)),
+    ),
+    # DSpark Markov w2 vocab shard (163840 / 32 x 512): 80 64-row weight tiles, split-K = 1, 4 K tiles
+    (5120, 512): (
+        (8, _sc(64, 8, 1, 4)),
+        (16, _sc(64, 16, 1, 4)),
+    ),
     # drafter gate / up (2 x 14336 / 32)
     (896, 7168): (
         (1, _d(128, 1)),
         (8, _s(64, 8, 4, 10)),
         (16, _s(64, 16, 4, 10)),
         (32, _s(64, 16, 4, 8)),
+    ),
+    # DSpark GQA drafter qkv_proj (320 x 7168) and context KV projection (640 x 7168)
+    (320, 7168): (
+        (8, _sc(64, 8, 8, 6)),
+        (16, _sc(64, 16, 8, 6)),
+    ),
+    (640, 7168): (
+        (8, _sc(64, 8, 8, 6)),
+        (16, _sc(64, 16, 8, 6)),
     ),
     # drafter context latents of all 5 layers
     (2880, 7168): _D_CTX_KV,
@@ -168,9 +196,9 @@ K31_LOW_M_PLAN_TEP16: LowMPlan = {
     # 14.6-14.8 (64 x 32) -> 13.0-13.2 (64 x 64); 113-128 14.9-15.0 (cuBLAS) -> 13.6-13.9; 129-160 15.0-15.3 (64 x 128)
     # -> 13.8-14.1 (64 x 80); 161-192 15.4-15.9 -> 15.1-15.6 (64 x 96).
     (3072, 7168): (
-        (8, _sc(128, 8, 3, 6)),
-        (16, _sc(128, 16, 3, 5)),
-        (32, _sc(128, 32, 3, 4)),
+        (8, _sc(128, 8, 4, 6)),
+        (16, _sc(128, 16, 4, 5)),
+        (32, _sc(128, 32, 4, 4)),
         (64, _t(64, 32, 11, True)),
         (96, _t(64, 64, 9, True)),
         (112, _DEFAULT),
@@ -178,12 +206,12 @@ K31_LOW_M_PLAN_TEP16: LowMPlan = {
         (160, _t(64, 80, 8, True)),
         (192, _t(64, 96, 8, True)),
     ),
-    # packed DSA hidden projection with the output gate
+    # packed DSA hidden projection with the output gate: ChunkedSplitK avoids TRYWAIT and keeps
+    # single-wave CTA geometry (M <= 8: 24 x 3 = 72 CTAs; M = 9..16: 48 x 2 = 96 CTAs).
     (3040, 7168): (
         (1, _d(128, 1)),
-        (8, _s(128, 8, 4, 6)),
-        (10, _s(64, 16, 2, 9)),
-        (16, _s(64, 16, 2, 11)),
+        (8, _sc(128, 8, 3, 6)),
+        (16, _sc(64, 16, 2, 11)),
         (32, _s(64, 32, 2, 9)),
         (40, _t(64, 32, 11, True)),
         (48, _t(64, 16, 12, True)),
@@ -208,13 +236,21 @@ K31_LOW_M_PLAN_TEP16: LowMPlan = {
         (64, _DEFAULT),
         (80, _t(64, 16, 12, True)),
     ),
-    # MLA q_b
+    # MLA q_b (1152 x 1536): 18 64-row weight tiles x 4 even K chunks = 72 CTAs (3 K tiles/CTA)
     (1152, 1536): (
+        (8, _sc(64, 8, 4, 3)),
+        (16, _sc(64, 16, 4, 3)),
+        (32, _sc(64, 32, 4, 3)),
+        (64, _sc(64, 64, 4, 3)),
         (80, _t(64, 16, 12, True)),
         (96, _t(64, 16, 8, True)),
     ),
-    # indexer wq_b
-    (4096, 1536): ((8, _t(64, 16, 12, True)), (16, _DEFAULT), (32, _t(64, 32, 11, True))),
+    # indexer wq_b (4096 x 1536): 64 64-row tiles x 4 even K chunks = 256 CTAs (3 K tiles/CTA, all resident)
+    (4096, 1536): (
+        (8, _sc(64, 8, 4, 3)),
+        (16, _sc(64, 16, 4, 3)),
+        (32, _t(64, 32, 11, True)),
+    ),
     # MoE latent down / up
     (3584, 7168): ((8, _s(64, 8, 2, 12)),) + _LATENT_DOWN[2:],
     (7168, 3584): (
@@ -225,18 +261,42 @@ K31_LOW_M_PLAN_TEP16: LowMPlan = {
         (80, _t(64, 128, 7, True)),
     ),
     # drafter block-convolution kernel projection, and the drafter gate / up (2 x 14336 / 16): the same shape
-    (1792, 7168): _D_CONVPROJ + ((80, _t(64, 16, 12, True)),),
+    (1792, 7168): (
+        (1, _d(128, 1)),
+        (8, _sc(64, 8, 8, 4)),
+        (16, _sc(64, 16, 4, 8)),
+        (32, _s(64, 32, 4, 8)),
+        (80, _t(64, 16, 12, True)),
+    ),
+    # DSpark GQA drafter qkv_proj (512 x 7168): 8 weight tiles x 8 K chunks = 64 CTAs
+    (512, 7168): (
+        (8, _sc(64, 8, 8, 6)),
+        (16, _sc(64, 16, 8, 6)),
+    ),
+    # DSpark GQA drafter context KV projection (640 x 7168): 10 weight tiles x 8 K chunks = 80 CTAs
+    (640, 7168): (
+        (8, _sc(64, 8, 8, 6)),
+        (16, _sc(64, 16, 8, 6)),
+    ),
+    # target and drafter vocab-sharded LM head (163840 / 16 x 7168): 80 128-row weight tiles, split-K = 1
+    (10240, 7168): (
+        (8, _sc(128, 8, 1, 6)),
+        (16, _sc(128, 16, 1, 6)),
+    ),
+    # DSpark Markov w2 vocab shard (163840 / 16 x 512): 160 64-row weight tiles, split-K = 1, 4 K tiles
+    (10240, 512): (
+        (8, _sc(64, 8, 1, 4)),
+        (16, _sc(64, 16, 1, 4)),
+    ),
     # drafter packed [q_a | kv_a]
     (2112, 7168): _D_QA_KVA + ((48, _t(64, 16, 12, True)), (80, _t(64, 32, 11, True))),
     # drafter context latents of all 5 layers
     (2880, 7168): _D_CTX_KV
     + ((48, _t(64, 16, 12, True)), (64, _DEFAULT), (80, _t(64, 32, 11, True))),
-    # dense layer-0 gate / up (2 x 33792 / 16)
+    # dense layer-0 gate / up (2 x 33792 / 16): 66 64-row weight tiles x 2 split-K = 132 CTAs
     (4224, 7168): (
-        (5, _s(64, 8, 2, 12)),
-        (8, _s(64, 8, 2, 10)),
-        (10, _s(64, 16, 2, 11)),
-        (16, _s(64, 16, 2, 9)),
+        (8, _sc(64, 8, 2, 8)),
+        (16, _sc(64, 16, 2, 8)),
         (32, _s(64, 32, 2, 9)),
     ),
     # KDA gate pair [f_a | b] (128 + 6 heads, padded to 136 rows), beside [q | k | v | g] on the verify's aux stream
@@ -257,57 +317,111 @@ K31_LOW_M_PLAN_TEP16: LowMPlan = {
     ),
 }
 
-# TEP16 shared expert: the TEP16 plan with its own gate_up rows. At 33-64 rows cuBLAS splits the 768 x 7168 gate_up's K
-# (K tiles (19, 38) at 33-48 rows, (14, 28, 42) at 49-64) into a split-K GEMM and a reduce kernel; the chunked TGV sums
-# K in the same chunks in one launch, so it gives the same bits. Alone it is 0.6-1.7 us slower than cuBLAS's two
-# kernels, but on the shared expert's stream, beside the routed experts, the shorter chain of launches ends sooner
-# (GB300 TEP16, 120k context, 5 verify rows, ms per decode step: 50 rows -0.21, 60 rows -0.24, 35 / 40 rows 0). MLA
-# g_proj, the same shape on the attention path, keeps the TEP16 plan's cuBLAS rows.
+# TEP16 shared expert: the TEP16 plan with its own gate_up and down rows. At 33-64 rows cuBLAS splits the
+# 768 x 7168 gate_up's K (K tiles (19, 38) at 33-48 rows, (14, 28, 42) at 49-64) into a split-K GEMM and a reduce
+# kernel; the chunked TGV sums K in the same chunks in one launch, so it gives the same bits. Alone it is 0.6-1.7 us
+# slower than cuBLAS's two kernels, but on the shared expert's stream, beside the routed experts, the shorter chain of
+# launches ends sooner (GB300 TEP16, 120k context, 5 verify rows, ms per decode step: 50 rows -0.21, 60 rows -0.24,
+# 35 / 40 rows 0). MLA g_proj, the same shape on the attention path, keeps the TEP16 plan's cuBLAS rows.
+# Shared-expert down (7168 x 384, 3 K tiles) uses split_k=1 chunked split-K at M <= 16 (54-60 KiB SMEM, 112 CTAs,
+# bitwise with cuBLAS) so it co-resides cleanly on the high-priority shared stream beside routed experts.
+_TEP16_SHARED_GATE_UP_ABOVE_FRONT = (
+    (48, _c(16, 10, 19, 38)),
+    (64, _c(16, 10, 14, 28, 42)),
+    (80, _t(64, 16, 12, True)),
+)
+
 K31_LOW_M_PLAN_TEP16_SHARED: LowMPlan = {
     **K31_LOW_M_PLAN_TEP16,
     (768, 7168): (
         (16, _s(64, 8, 4, 10)),
         (32, _s(64, 16, 4, 8)),
-        (48, _c(16, 10, 19, 38)),
-        (64, _c(16, 10, 14, 28, 42)),
-        (80, _t(64, 16, 12, True)),
+        *_TEP16_SHARED_GATE_UP_ABOVE_FRONT,
+    ),
+    (7168, 384): (
+        (8, _sc(64, 8, 1, 3)),
+        (16, _sc(64, 16, 1, 3)),
     ),
 }
 
-# TEP8 up to 32 rows: only the shapes where a kernel gives the bits of the op TEP8 runs without a plan (F.linear, or
-# k31_fused_a_gemm for the MoE latent down) and beats it cold: a split-K kernel with cuBLAS's split (the chunked one
-# where cuBLAS chunks K front-heavy). Every row 1-32 was checked for bits. GB300, cold weights, us per call, cuBLAS ->
-# plan at 1-8 / 9-16 / 17-32 rows: MLA g_proj and shared gate_up 9.2-9.4 -> 6.7, 8.1-9.4 -> 7.0, 7.8 -> 7.1; packed DSA
-# hidden 12.0-12.8 -> 11.0-11.2, 12.2-12.4 -> 11.3-11.4, 12.6 -> 11.7-11.9; MoE latent down 11.6-11.9 -> 10.6-10.7,
-# 11.7-12.0 -> 10.8-11.0, 12.0-12.1 -> 11.3-11.5. MLA q_b and the indexer wq_b at 2-8 rows (TGV / split-K kernels that
-# accumulate K as cuBLAS does there): q_b 5.2-5.8 -> 3.8-3.9, wq_b 5.4-6.1 -> 4.3-4.4. At 1 row and above 8 rows, and
-# for the latent up and the shared down, cuBLAS stays (no bitwise kernel is faster). KDA [q|k|v|g] takes one TGV launch
-# in place of cuBLAS's split-K GEMM and reduce, not bitwise (cuBLAS splits K): 16.6-17.3 -> 15.4-15.8 us at 5-30 rows.
-# At 33-64 rows it takes the chunked TGV with cuBLAS's own split there (3 chunks of 19 / 19 / 18 K tiles), bitwise to
-# cuBLAS: beside the gate pair as the verify issues them, 34.7-38.0 -> 19.2-20.0 us per layer (alone 18.9-21.7 ->
-# 17.6-18.7). The DFlash2 drafter has its own plan at TEP8 (K31_LOW_M_DRAFT_PLAN_TEP8).
+
+def _tep16e2_verify_projection(columns: int) -> tuple:
+    # Both projections occupy 48 column tiles. Two 24-row tiles cover a
+    # 33..48-row verify in one wave, with one CTA accumulating the entire K.
+    plan = K31_LOW_M_PLAN_TEP16[(columns, 7168)]
+    return (
+        *(entry for entry in plan if entry[0] <= 32),
+        (48, _sc(64, 24, 1, 9)),
+        *(entry for entry in plan if entry[0] > 48),
+    )
+
+
+K31_LOW_M_PLAN_NVFP4_TEP16E2: LowMPlan = {
+    **K31_LOW_M_PLAN_TEP16,
+    (3072, 7168): _tep16e2_verify_projection(3072),
+    (3040, 7168): _tep16e2_verify_projection(3040),
+}
+
+# At MoE TP8 x EP2 the shared MLP runs beside the routed experts. From 17 through 32
+# rows the gate/up projection uses four K partitions and the down projection uses one.
+K31_LOW_M_PLAN_TEP16E2_SHARED: LowMPlan = {
+    **K31_LOW_M_PLAN_TEP16_SHARED,
+    (768, 7168): (
+        (16, _s(64, 8, 4, 10)),
+        (24, _sc(64, 24, 4, 8)),
+        (32, _sc(64, 32, 4, 8)),
+        *_TEP16_SHARED_GATE_UP_ABOVE_FRONT,
+    ),
+    (7168, 384): (
+        *K31_LOW_M_PLAN_TEP16_SHARED[(7168, 384)],
+        (24, _sc(64, 24, 1, 3)),
+        (32, _sc(64, 32, 1, 3)),
+    ),
+}
+
+# TEP8 low-M plan covering target and shared-expert projections across M = 1..96 on GB300 cold HBM.
+# The DFlash2 / DSpark drafter reads K31_LOW_M_DRAFT_PLAN_TEP8 at TEP8.
 K31_LOW_M_PLAN_TEP8: LowMPlan = {
-    # KDA [q | k | v | g] (49152 / 8 x 7168)
+    # KDA [q | k | v | g] (49152 / 8 x 7168): 2-CTA TGV across M <= 64.
     (6144, 7168): (
         (8, _t(64, 16, 12, True)),
         (32, _t(64, 32, 11, True)),
-        (48, _c(64, 7, 19, 38)),
-        (64, _c(64, 6, 19, 38)),
+        (64, _t(64, 64, 9, True)),
     ),
-    # MLA g_proj and the shared-expert gate_up (12288 / 8 x 7168): cuBLAS splits K in 3 front-heavy chunks
-    (1536, 7168): ((8, _sc(64, 8, 3, 10)), (16, _sc(64, 16, 3, 10)), (32, _sc(64, 32, 3, 8))),
-    # packed DSA hidden projection with the output gate (2272 + 12288 / 8)
-    (3808, 7168): ((8, _s(64, 8, 2, 10)), (16, _s(64, 16, 2, 9)), (32, _s(64, 32, 2, 9))),
+    # MLA g_proj and shared-expert gate_up (12288 / 8 x 7168): 3-chunk split-K up to M=64, 2-CTA TGV at M=65..96.
+    (1536, 7168): (
+        (8, _sc(64, 8, 3, 8)),
+        (16, _sc(64, 16, 3, 7)),
+        (32, _sc(64, 32, 3, 6)),
+        (64, _sc(64, 64, 3, 5)),
+        (96, _t(64, 32, 11, True)),
+    ),
+    # Shared-expert down (7168 x 6144 / 8 = 768, 6 K tiles): single-split chunked split-K across M <= 64.
+    (7168, 768): (
+        (8, _sc(128, 8, 1, 6)),
+        (16, _sc(128, 16, 1, 6)),
+        (32, _sc(64, 32, 1, 6)),
+        (64, _sc(64, 64, 1, 6)),
+    ),
+    # Packed DSA hidden projection with the output gate (2272 + 12288 / 8)
+    (3808, 7168): (
+        (8, _s(64, 8, 2, 10)),
+        (16, _s(64, 16, 2, 9)),
+        (32, _s(64, 32, 2, 9)),
+        (64, _t(64, 64, 9, True)),
+    ),
     # MoE latent down
     (3584, 7168): ((8, _s(64, 8, 2, 10)), (16, _s(64, 16, 2, 9)), (32, _s(64, 32, 2, 9))),
-    # MLA q_b (12 heads x 192 per rank)
+    # MLA q_b (12 heads x 192 per rank): 36 weight tiles x 4 K chunks = 144 CTAs for M=9..32.
     (2304, 1536): (
         (1, _DEFAULT),
         (2, _t(64, 8, 12, False)),
         (7, _t(64, 8, 10, False)),
         (8, _t(64, 8, 8, False)),
+        (16, _sc(64, 16, 4, 3)),
+        (32, _sc(64, 32, 4, 3)),
     ),
-    # DSA indexer wq_b (64 heads x 64, replicated)
+    # DSA indexer wq_b (64 heads x 64, replicated): 4-way split-K at M=9..16, 2-CTA TGV at M=17..64.
     (4096, 1536): (
         (1, _DEFAULT),
         (2, _s(64, 8, 1, 12)),
@@ -316,15 +430,57 @@ K31_LOW_M_PLAN_TEP8: LowMPlan = {
         (5, _t(64, 8, 12, False)),
         (6, _s(64, 8, 1, 12)),
         (8, _t(64, 8, 12, False)),
+        (16, _sc(64, 16, 4, 3)),
+        (32, _t(64, 32, 11, True)),
+        (64, _t(64, 64, 9, True)),
+    ),
+    # Dense layer-0 gate / up (2 x 33792 / 8 = 8448): 66 128-row tiles x 2 split-K = 132 CTAs for M <= 16.
+    (8448, 7168): (
+        (8, _sc(128, 8, 2, 6)),
+        (16, _sc(128, 16, 2, 6)),
+        (32, _t(64, 32, 11, True)),
+    ),
+    # DSpark GQA drafter qkv_proj (1024 x 7168): 16 weight tiles x 4 K chunks = 64 CTAs.
+    (1024, 7168): (
+        (8, _sc(64, 8, 4, 8)),
+        (16, _sc(64, 16, 4, 8)),
+        (32, _sc(64, 32, 4, 7)),
+    ),
+    # DSpark GQA drafter context KV projection (1280 x 7168): 20 weight tiles x 4 K chunks = 80 CTAs.
+    (1280, 7168): (
+        (8, _sc(64, 8, 4, 8)),
+        (16, _sc(64, 16, 4, 8)),
+        (32, _sc(64, 32, 4, 7)),
     ),
 }
 
-# The DFlash2 drafter's plan at TEP8. The drafter is not held to the planless bits, so every row takes the fastest
-# kernel, including its gate / up and q_b, whose shapes the target also runs (the MoE latent down, the MLA q_b): the
-# target's lookups read K31_LOW_M_PLAN_TEP8 only. GB300, cold weights, us per call at 5 / 10 / 20-30 rows, cuBLAS ->
-# plan: kernel projection 8.1 -> 6.9 / 8.1 -> 7.2 / 8.9-9.0 -> 8.1-8.3; [q_a | kv_a] 8.7 -> 7.7 / 8.6 -> 7.8 /
-# 9.7 -> 8.5-8.6; context latents 10.1 -> 9.2 / 10.2 -> 9.4 / 10.4 -> 9.9; gate / up 11.7 -> 10.6 / 11.8 -> 10.9 /
-# 12.0-12.2 -> 11.4-11.5; q_b 5.3 -> 3.9 at 5 rows. Above 32 rows the other TEP layouts' rows (the same shapes).
+
+def _tep8_verify_projection(shape: tuple[int, int], splits: int, stages: int) -> tuple:
+    """Keep the original K partitions. Change the token tile and pipeline only for 24 and 30 rows."""
+    plan = K31_LOW_M_PLAN_TEP8[shape]
+    default = next(choice for bound, choice in plan if bound == 32)
+    return (
+        *(entry for entry in plan if entry[0] <= 16),
+        (23, default),
+        (24, _sc(64, 24, splits, stages)),
+        (29, default),
+        (30, _sc(64, 32, splits, stages)),
+        *(entry for entry in plan if entry[0] >= 32),
+    )
+
+
+K31_LOW_M_PLAN_NVFP4_TEP8: LowMPlan = {
+    **K31_LOW_M_PLAN_TEP8,
+    (3808, 7168): _tep8_verify_projection((3808, 7168), 2, 9),
+}
+
+K31_LOW_M_PLAN_NVFP4_TEP8_SHARED: LowMPlan = {
+    **K31_LOW_M_PLAN_TEP8,
+    (1536, 7168): _tep8_verify_projection((1536, 7168), 3, 3),
+    (7168, 768): _tep8_verify_projection((7168, 768), 1, 4),
+}
+
+# The DFlash2 / DSpark drafter has its own plan at TEP8.
 K31_LOW_M_DRAFT_PLAN_TEP8: LowMPlan = {
     # block-convolution kernel projection (2 sides x 2 taps x 448 groups)
     (1792, 7168): (
@@ -363,8 +519,26 @@ K31_LOW_M_DRAFT_PLAN_TEP8: LowMPlan = {
         (16, _s(64, 16, 2, 9)),
         (32, _s(64, 32, 2, 9)),
     ),
-    # q_b (12 heads x 192 per rank): cuBLAS is the fastest from 9 rows
-    (2304, 1536): ((3, _d(64, 1)), (5, _d(64, 2)), (8, _t(64, 8, 8, False))),
+    # DSpark GQA drafter qkv_proj (1024 x 7168): 16 weight tiles x 4 K chunks = 64 CTAs.
+    (1024, 7168): (
+        (8, _sc(64, 8, 4, 8)),
+        (16, _sc(64, 16, 4, 8)),
+        (32, _sc(64, 32, 4, 7)),
+    ),
+    # DSpark GQA drafter context KV projection (1280 x 7168): 20 weight tiles x 4 K chunks = 80 CTAs.
+    (1280, 7168): (
+        (8, _sc(64, 8, 4, 8)),
+        (16, _sc(64, 16, 4, 8)),
+        (32, _sc(64, 32, 4, 7)),
+    ),
+    # q_b (12 heads x 192 per rank)
+    (2304, 1536): (
+        (3, _d(64, 1)),
+        (5, _d(64, 2)),
+        (8, _t(64, 8, 8, False)),
+        (16, _sc(64, 16, 4, 3)),
+        (32, _sc(64, 32, 4, 3)),
+    ),
 }
 
 # DEP16 (attention DP, every projection replicated), held to the general target's bits: up to 80 rows, every projection
@@ -390,12 +564,18 @@ K31_LOW_M_PLAN_DEP16: LowMPlan = {
     # KDA / MLA o_proj
     (7168, 12288): (
         (16, _c(16, 10, 24, 48, 72)),
-        (32, _c(32, 10, 24, 48, 72)),
+        (32, _sc(128, 32, 4, 4)),
         (64, _c(64, 8, 24, 48, 72)),
-        (80, _c(80, 8, 48)),
+        (80, _sc(128, 80, 2, 3)),
     ),
     # packed DSA hidden projection with the output gate
-    (14560, 7168): ((1, _d(128, 2)), (16, _t(128, 16, 6, True))),
+    (14560, 7168): (
+        (1, _d(128, 2)),
+        (16, _t(128, 16, 6, True)),
+        (32, _sc(64, 32, 1, 8)),
+        (64, _DEFAULT),
+        (80, _sc(128, 80, 1, 3)),
+    ),
     # packed DSA hidden projection without the gate
     (2272, 7168): (
         (1, _d(128, 1)),
@@ -420,15 +600,20 @@ K31_LOW_M_PLAN_DEP16: LowMPlan = {
     (4096, 1536): (
         (1, _t(64, 8, 12, False)),
         (8, _t(64, 16, 12, True)),
-        (16, _DEFAULT),
+        (32, _DEFAULT),
         (64, _t(64, 32, 11, True)),
     ),
     # MoE latent down (k31_fused_a_gemm's 2-way split from 1 row) / up
-    (3584, 7168): ((8, _s(64, 8, 2, 12)),) + _LATENT_DOWN[2:],
+    (3584, 7168): (
+        (8, _sc(64, 8, 2, 12)),
+        (16, _sc(64, 16, 2, 11)),
+        (32, _sc(64, 32, 2, 9)),
+    ),
     (7168, 3584): (
         (1, _s(64, 8, 1, 12)),
-        (8, _DEFAULT),
-        (16, _t(64, 16, 12, True)),
+        (8, _sc(64, 8, 1, 10)),
+        (16, _sc(64, 16, 1, 10)),
+        (32, _sc(64, 32, 1, 8)),
         (64, _DEFAULT),
         (80, _t(64, 128, 7, True)),
     ),
@@ -450,36 +635,80 @@ K31_LOW_M_PLAN_DEP16: LowMPlan = {
         (112, _t(64, 128, 7, True)),
     ),
     # dense layer-0 gate / up (2 x 33792, replicated)
-    (67584, 7168): ((16, _DEFAULT), (32, _t(64, 32, 11, True)), (64, _t(64, 64, 9, True))),
+    (67584, 7168): ((16, _DEFAULT), (32, _sc(64, 32, 1, 8)), (64, _t(64, 64, 9, True))),
 }
+
+# At these row counts the BF16 latent-down GEMM sums two 28-tile K partitions.
+# Cluster reduction reproduces that order while keeping the partials on chip.
+K31_LOW_M_PLAN_DEP_D1: LowMPlan = {
+    **K31_LOW_M_PLAN_DEP16,
+    (3584, 7168): K31_LOW_M_PLAN_DEP16[(3584, 7168)]
+    + (
+        (64, _DEFAULT),
+        (80, _sc(64, 80, 2, 5)),
+        (88, _sc(64, 88, 2, 5)),
+        (96, _sc(64, 96, 2, 5)),
+    ),
+}
+
+# The output GEMMs are rank-local. Each CTA pair accumulates the full K range,
+# then drains its BF16 result with TMA into the original contiguous output.
+_GB300_OUTPUT_PLAN: LowMPlan = {
+    **K31_LOW_M_PLAN_DEP16,
+    (7168, 12288): K31_LOW_M_PLAN_DEP16[(7168, 12288)]
+    + (
+        (131, _DEFAULT),
+        (144, ("tgv_tma", 144, 12, False)),
+        (160, ("tgv_tma", 160, 12, False)),
+        (176, ("tgv_tma", 176, 11, False)),
+        (192, ("tgv_tma", 192, 10, False)),
+    ),
+    (7168, 3584): K31_LOW_M_PLAN_DEP16[(7168, 3584)]
+    + (
+        (161, _DEFAULT),
+        (174, ("tgv_tma", 176, 11, False)),
+        (197, _DEFAULT),
+        (208, ("tgv_tma", 208, 10, True)),
+        (222, ("tgv_tma", 224, 9, True)),
+    ),
+}
+
 
 #: The plans by layout name.
 K31_LOW_M_PLANS: dict[str, LowMPlan] = {
     "tep32": K31_LOW_M_PLAN_TEP32,
     "tep16": K31_LOW_M_PLAN_TEP16,
     "tep16_shared": K31_LOW_M_PLAN_TEP16_SHARED,
+    "tep16e2_shared": K31_LOW_M_PLAN_TEP16E2_SHARED,
     "tep8": K31_LOW_M_PLAN_TEP8,
     "tep8_draft": K31_LOW_M_DRAFT_PLAN_TEP8,
     "dep16": K31_LOW_M_PLAN_DEP16,
+    "gb300_dep_output": _GB300_OUTPUT_PLAN,
 }
 
 
 def k31_low_m_plan(tp_size: int, enable_attention_dp: bool) -> Optional[LowMPlan]:
     """The plan of a generation layout: attention DP (any size), attention TP 32, 16 or 8; None otherwise."""
     if enable_attention_dp:
+        if tp_size in (24, 28) and disagg_role() == "generation":
+            return _GB300_OUTPUT_PLAN
         return K31_LOW_M_PLAN_DEP16
     return {32: K31_LOW_M_PLAN_TEP32, 16: K31_LOW_M_PLAN_TEP16, 8: K31_LOW_M_PLAN_TEP8}.get(tp_size)
 
 
 def k31_low_m_shared_expert_plan(tp_size: int, enable_attention_dp: bool) -> Optional[LowMPlan]:
     """The shared expert's plan: its own at attention TP 16, elsewhere the layout's plan."""
-    if not enable_attention_dp and tp_size == 16:
+    if enable_attention_dp:
+        return K31_LOW_M_PLAN_DEP16
+    if tp_size == 16:
         return K31_LOW_M_PLAN_TEP16_SHARED
     return k31_low_m_plan(tp_size, enable_attention_dp)
 
 
 def k31_low_m_draft_plan(tp_size: int, enable_attention_dp: bool) -> Optional[LowMPlan]:
     """The DFlash2 drafter's plan: its own at attention TP 8, elsewhere the layout's plan."""
-    if not enable_attention_dp and tp_size == 8:
+    if enable_attention_dp:
+        return K31_LOW_M_PLAN_DEP16
+    if tp_size == 8:
         return K31_LOW_M_DRAFT_PLAN_TEP8
     return k31_low_m_plan(tp_size, enable_attention_dp)

@@ -540,7 +540,7 @@
         },
         "policy": {
           "default": "all_reusable",
-          "description": "KV cache manager v2 block reuse policy. 'all_reusable' commits reusable blocks after every context chunk; 'per_request' commits them only after the final context chunk; 'per_conversation' uses 'per_request' commits and retains committed SWA-window blocks and Mamba stable-boundary state for up to `max_num_turns` completed turns. Periodic Mamba state snapshots are disabled with 'per_conversation'. All reusable blocks remain subject to normal cache eviction. Requests without conversation params use 'per_request' behavior. When 'all_reusable' and SWA scratch reuse are both enabled, only non-scratch blocks are committed for reuse.",
+          "description": "KV cache manager v2 block reuse policy. 'all_reusable' commits reusable blocks after every context chunk; 'per_request' commits them only after the final context chunk; 'per_conversation' uses 'per_request' commits and retains committed SWA-window blocks and Mamba stable-boundary state for up to `max_num_turns` completed turns. All reusable blocks remain subject to normal cache eviction. Requests without conversation params use 'per_request' behavior. When 'all_reusable' and SWA scratch reuse are both enabled, only non-scratch blocks are committed for reuse.",
           "enum": [
             "all_reusable",
             "per_request",

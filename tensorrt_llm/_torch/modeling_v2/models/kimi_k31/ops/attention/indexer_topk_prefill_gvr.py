@@ -36,7 +36,10 @@ class IndexerTopkPrefillGvr(OpWrapper):
     column. A window of at most ``index_topk`` columns yields ``0 .. len - 1``, then -1. The order
     within a row is unspecified (the caller orders the rows). Columns outside the windows are
     never read. ``tier_rows`` (GVR windows only): the engine plan of a ``tier_rows``-row launch, so
-    a slice of a larger tile gets the tile's per-row output bit for bit.
+    a slice of a larger tile gets the tile's per-row output bit for bit. On SM103,
+    ``prefetch_long_rows`` enables L2 lookahead for long Top-2048 tiles. The MXFP4 DEP context
+    target sets ``use_sfac128`` to enlarge the pivot sample on long, large-row tiles. This can
+    reorder the temporary indices. Sorting them gives the same columns, including boundary ties.
     """
 
     ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
@@ -81,6 +84,19 @@ class IndexerTopkPrefillGvr(OpWrapper):
             why="a padded logits row stride (DeepGEMM's aligned prefill rows)",
             spec=_spec([(50_000, 256)], logits_pad=448),
         ),
+        *(
+            Cell(
+                why=f"MXFP4 DEP partial tile with SFAC 128, cutoff ties and {columns} keys",
+                spec=_spec(
+                    [(0, 3), (columns - 7, 4)],
+                    data="ties",
+                    logits_pad=(-columns) % 4,
+                    tier_rows=512,
+                    use_sfac128=True,
+                ),
+            )
+            for columns in (65_536, 131_073, 262_144)
+        ),
     )
     note = """
     ARCHS lists what was driven: sm_103 (GB300) and sm_107 (VR200).
@@ -106,6 +122,9 @@ class IndexerTopkPrefillGvr(OpWrapper):
         indices: torch.Tensor,
         index_topk: int,
         tier_rows: int | None = None,
+        prefetch_long_rows: bool = False,
+        use_sfac128: bool = False,
+        balance_page_samples: bool = False,
     ) -> None:
         n = logits.shape[1]
         if n > index_topk:
@@ -120,6 +139,9 @@ class IndexerTopkPrefillGvr(OpWrapper):
                 indices,
                 max_row_len=n,
                 tier_rows=tier_rows,
+                prefetch_long_rows=prefetch_long_rows,
+                use_sfac128=use_sfac128,
+                balance_page_samples=balance_page_samples,
             )
             return
         indexer_topk_prefill(logits, row_starts, row_ends, indices, index_topk)
@@ -132,6 +154,9 @@ class IndexerTopkPrefillGvr(OpWrapper):
         indices: torch.Tensor,
         index_topk: int,
         tier_rows: int | None = None,
+        prefetch_long_rows: bool = False,
+        use_sfac128: bool = False,
+        balance_page_samples: bool = False,
     ) -> None:
         """Per row: a stable descending sort of the window, first index_topk offsets (``tier_rows``
         only picks the engine plan and is ignored)."""
@@ -152,6 +177,9 @@ class IndexerTopkPrefillGvr(OpWrapper):
         indices: torch.Tensor,
         index_topk: int,
         tier_rows: int | None = None,
+        prefetch_long_rows: bool = False,
+        use_sfac128: bool = False,
+        balance_page_samples: bool = False,
     ) -> None:
         assert logits.dtype == torch.float32 and logits.stride(1) == 1
         assert indices.dtype == torch.int32 and indices.is_contiguous()

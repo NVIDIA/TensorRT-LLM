@@ -10,15 +10,21 @@ and DSA metadata use them.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Iterator
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 
 import torch
+import triton
+import triton.language as tl
 
 from tensorrt_llm._torch.attention.backends.sparse.params import (
     get_indexer_mqa_logits_workspace_bytes,
 )
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention.gvr_topk_decode_host import (
+    _prefill_tier,
+)
 from tensorrt_llm._utils import is_sm_100f
 
 if TYPE_CHECKING:
@@ -54,6 +60,146 @@ _INDEXER_PACKED_LOGITS_ELEM_BUDGET = 1 << 28
 
 
 _DG_SCHEDULE_BLOCK_KV = 64
+
+
+def local_prefill_query_tiles(
+    rows: int, keys: int, budget_rows: int, topk: int, wave_rows: int
+) -> Iterator[tuple[int, int, Optional[int]]]:
+    """Local score tiles and the original GVR row tier to use for each tile."""
+    tile, end, tier_rows = budget_rows, rows, None
+    wave_tile = 2 * wave_rows
+    if rows == 12_288 and wave_tile < budget_rows <= wave_tile + wave_rows // 4:
+        tail = rows % budget_rows
+        split_tail = tail > 0 and _prefill_tier(tail, keys, topk) != _prefill_tier(
+            budget_rows, keys, topk
+        )
+        # Preserve the original partial tile when its GVR tier orders indices differently.
+        # Splitting inside the last wave tile would cost a separate score and Top-K launch.
+        last_wave_tile = 1 + (rows - 1) % wave_tile
+        if not split_tail or tail >= last_wave_tile:
+            tile, tier_rows = wave_tile, budget_rows
+            if split_tail:
+                end -= tail
+
+    for lo in range(0, end, tile):
+        yield lo, min(lo + tile, end), tier_rows
+    if end < rows:
+        yield end, rows, rows - end
+
+
+FP4_PREFILL_MAX_ROWS = 16_384
+
+
+@triton.jit(
+    do_not_specialize=["rows", "keys"],
+    do_not_specialize_on_alignment=["starts", "ends", "rows", "keys"],
+)
+def _fp4_prefill_schedule(
+    starts,
+    ends,
+    out,
+    rows,
+    keys,
+    NUM_SMS: tl.constexpr,
+    BLOCKS_LOG2: tl.constexpr,
+):
+    BLOCKS: tl.constexpr = 1 << BLOCKS_LOG2
+    block = tl.arange(0, BLOCKS)
+    num_blocks = tl.cdiv(rows, 4)
+    # One MMA Q block covers four queries. Its key span starts on a float4 boundary.
+    row = tl.minimum(block[:, None] * 4 + tl.arange(0, 4)[None, :], rows - 1)
+    first = tl.min(tl.minimum(tl.load(starts + row), keys), 1) // 4 * 4
+    end = tl.max(tl.minimum(tl.load(ends + row), keys), 1)
+    splits = tl.where(block < num_blocks, tl.cdiv(end - first, 256), 0)
+    span_offset: tl.constexpr = triton.cdiv(3 * NUM_SMS, 2) * 2
+    tl.store(out + span_offset + 2 * block, first, block < num_blocks)
+    tl.store(out + span_offset + 2 * block + 1, splits, block < num_blocks)
+
+    work_prefix = tl.cumsum(splits)
+    sm = tl.arange(0, triton.next_power_of_2(NUM_SMS + 1))
+    aligned = False
+    # At 128K keys or more a 1 GiB logits workspace holds at most 512 four-query blocks.
+    if BLOCKS >= NUM_SMS and BLOCKS <= 512:
+        min_splits = tl.min(tl.where(block < num_blocks, splits, 0x7FFFFFFF), 0)
+        same_start = tl.min(first, 0) == tl.max(first, 0)
+        whole_waves = num_blocks % NUM_SMS == 0
+        aligned = (
+            whole_waves
+            & same_start
+            & (min_splits >= 512)
+            & (tl.max(splits, 0) - min_splits <= min_splits // 32)
+        )
+    if aligned:
+        # SMs traversing the same long prefix can reuse its keys in L2. Give each SM
+        # whole Q blocks so they start at the same key, even as the causal ends grow.
+        lo = tl.minimum(sm, NUM_SMS) * (num_blocks // NUM_SMS)
+        offset = tl.full((triton.next_power_of_2(NUM_SMS + 1),), 0, tl.int32)
+    else:
+        # DeepGEMM charges one unit per 256 keys and one per nonempty Q block.
+        cost_prefix = work_prefix + tl.cumsum((splits > 0).to(tl.int32))
+        total = tl.max(cost_prefix, 0)
+        target = sm * (total // NUM_SMS) + tl.minimum(sm, total % NUM_SMS)
+        # Find the first Q block whose cumulative cost exceeds the SM's starting cost.
+        lo = tl.full((triton.next_power_of_2(NUM_SMS + 1),), 0, tl.int32)
+        for bit in tl.static_range(BLOCKS_LOG2, -1, -1):
+            mid = lo + (1 << bit)
+            prefix = tl.gather(cost_prefix, tl.minimum(mid - 1, BLOCKS - 1), 0)
+            lo = tl.where((mid <= num_blocks) & (prefix <= target), mid, lo)
+        prev_cost = tl.where(lo > 0, tl.gather(cost_prefix, tl.maximum(lo - 1, 0), 0), 0)
+        offset = tl.where(lo < num_blocks, tl.maximum(target - prev_cost - 1, 0), 0)
+    prev = tl.maximum(lo - 1, 0)
+    prev_work = tl.where(lo > 0, tl.gather(work_prefix, prev, 0), 0)
+    coord = prev_work + offset
+    next_coord = tl.gather(coord, tl.minimum(sm + 1, NUM_SMS), 0)
+    tl.store(out + 2 * sm, lo, sm < NUM_SMS)
+    tl.store(out + 2 * sm + 1, offset, sm < NUM_SMS)
+    tl.store(out + 2 * NUM_SMS + sm, next_coord - coord, sm < NUM_SMS)
+
+
+_PREFILL_SCHEDULE_WARMED: set[tuple[int, int]] = set()
+
+
+def fp4_prefill_schedule(
+    starts: torch.Tensor, ends: torch.Tensor, keys: int, num_sms: int
+) -> torch.Tensor:
+    """Per-SM (Q block, split offset), work counts, then per-block (first key, split count)."""
+    if (
+        starts.ndim != 1
+        or ends.shape != starts.shape
+        or not starts.is_cuda
+        or ends.device != starts.device
+        or starts.dtype != torch.int32
+        or ends.dtype != torch.int32
+        or not starts.is_contiguous()
+        or not ends.is_contiguous()
+    ):
+        raise ValueError("FP4 prefill bounds must be equal-length contiguous CUDA int32 vectors")
+    rows = starts.numel()
+    if not 0 < rows <= FP4_PREFILL_MAX_ROWS:
+        raise ValueError(f"FP4 split schedule requires 1..{FP4_PREFILL_MAX_ROWS} query rows")
+    blocks = triton.cdiv(rows, 4)
+    span_offset = triton.cdiv(3 * num_sms, 2) * 2
+    out = torch.empty(span_offset + 2 * blocks, dtype=torch.int32, device=starts.device)
+    block_log2 = max(7, (blocks - 1).bit_length())
+    _fp4_prefill_schedule[(1,)](
+        starts, ends, out, rows, keys, num_sms, block_log2, num_warps=8 if blocks > 1024 else 4
+    )
+    return out
+
+
+def prewarm_fp4_prefill_schedule(device: torch.device, num_sms: int) -> None:
+    """Precompile all Triton specializations (block_log2 7..12, rows <= 16384) once per device."""
+    if device.type != "cuda":
+        return
+    key = (device.index if device.index is not None else torch.cuda.current_device(), num_sms)
+    if key in _PREFILL_SCHEDULE_WARMED:
+        return
+    starts = torch.zeros(FP4_PREFILL_MAX_ROWS, dtype=torch.int32, device=device)
+    ends = torch.full_like(starts, 131_072)
+    for block_log2 in range(7, 13):
+        rows = (1 << block_log2) * 4
+        fp4_prefill_schedule(starts[:rows], ends[:rows], 131_072, num_sms)
+    _PREFILL_SCHEDULE_WARMED.add(key)
 
 
 def use_cute_dsl_paged_mqa_logits(requested: bool) -> bool:
@@ -169,8 +315,9 @@ def _compute_slot_mappings(
     head_dim: int,
     tokens_per_block: int,
     quant_block_size: int,
+    use_fp4: bool = False,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-    """Compute flat byte indices for FP8 data and scales from global token positions.
+    """Compute flat byte indices for FP8/FP4 data and scales from global token positions.
 
     Shared by K31Indexer.prepare() (CPU) and on_update_kv_lens() (GPU) to avoid
     duplicating the slot mapping arithmetic.
@@ -182,11 +329,12 @@ def _compute_slot_mappings(
         head_dim: Indexer head dimension (logical element count).
         tokens_per_block: Tokens stored per cache block.
         quant_block_size: Quantization block size.
+        use_fp4: Whether index keys are packed 2 codes per byte (MXFP4).
 
     Returns:
         (fp8_indices, scale_indices): Flat byte offsets into the cache pool.
     """
-    data_bytes_per_token = head_dim  # one FP8 byte per element
+    data_bytes_per_token = head_dim // 2 if use_fp4 else head_dim
     scale_size = head_dim // quant_block_size * 4  # float32 = 4 bytes
     block_stride = tokens_per_block * (data_bytes_per_token + scale_size)
     scale_base_offset = tokens_per_block * data_bytes_per_token
@@ -486,6 +634,8 @@ class K31IndexerPrefillChunkMetadata:
     token_end: int  # Q token end index in batch
     k_token_start: int  # K token start index in batch
     k_token_end: int  # K token end index in batch
+    kv_prefix_len: Optional[int] = None
+    throwaway_plans: dict = field(default_factory=dict)
 
 
 def _split_prefill_queries(
@@ -541,6 +691,7 @@ class K31IndexerParams:
     request_ids: List[int]
     num_past_tokens: List[int]
     seq_lens: torch.Tensor
+    use_fp4: bool = False
 
     def __post_init__(self):
         # One index key per token: the cached keys are the cached tokens.

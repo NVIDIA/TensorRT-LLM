@@ -19,7 +19,7 @@ def _reset_recurrent_state_rows_kernel(
     has_initial_states,
     recurrent_state_stride,
     conv_state_stride,
-    NUM_CACHE_LINES: tl.constexpr,
+    num_cache_lines,
     RECURRENT_STATE_SIZE: tl.constexpr,
     CONV_STATE_SIZE: tl.constexpr,
     RESET_CONV: tl.constexpr,
@@ -29,7 +29,7 @@ def _reset_recurrent_state_rows_kernel(
     offsets = tl.program_id(1) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     state_idx = tl.load(state_indices + request_idx).to(tl.int64)
     needs_reset = ~tl.load(has_initial_states + request_idx).to(tl.int1)
-    valid_state = (state_idx >= 0) & (state_idx < NUM_CACHE_LINES)
+    valid_state = (state_idx >= 0) & (state_idx < num_cache_lines)
     recurrent_row_offset = state_idx * recurrent_state_stride.to(tl.int64)
     tl.store(
         recurrent_states + recurrent_row_offset + offsets,
@@ -50,6 +50,8 @@ def reset_recurrent_state_rows(
     state_indices: torch.Tensor,
     has_initial_states: torch.Tensor,
     conv_states: Optional[torch.Tensor] = None,
+    *,
+    large_context: bool = False,
 ) -> None:
     """Zero fresh-request rows in recurrent and optional convolution pools.
 
@@ -77,7 +79,16 @@ def reset_recurrent_state_rows(
     if conv_states is not None and conv_states.stride(0) < conv_state_size:
         raise ValueError("convolution state rows must not overlap")
 
-    block_size = 256
+    # Reset work follows the FP32 state-row size, independent of the prompt length.
+    large_tiles = large_context or (
+        num_requests <= 5
+        and conv_states is None
+        and recurrent_states.shape[1:] == (96, 128, 128)
+        and recurrent_states.dtype == torch.float32
+        and recurrent_states.is_cuda
+        and torch.cuda.get_device_capability(recurrent_states.device) == (10, 3)
+    )
+    block_size = 8192 if large_tiles else 256
     grid = (
         num_requests,
         triton.cdiv(max(recurrent_state_size, conv_state_size), block_size),

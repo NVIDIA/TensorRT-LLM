@@ -838,6 +838,7 @@ class AttnResPersistentXKernel:
         f32_out: bool,
         mx_out: bool,
         use_pdl: bool,
+        release_after_inputs: bool = False,
     ):
         if not MIN_CANDIDATES <= n <= MAX_CANDIDATES:
             raise ValueError(f"n={n} not in [{MIN_CANDIDATES}, {MAX_CANDIDATES}]")
@@ -849,6 +850,7 @@ class AttnResPersistentXKernel:
         self.f32_out = f32_out
         self.mx_out = mx_out
         self.use_pdl = use_pdl
+        self.release_after_inputs = release_after_inputs
         self.n_delta = (2 if delta2 else 1) if has_delta else 0
         self.num_chunks = (n + _NC - 1) // _NC
         self.v_bytes = _CD * _NC * _ROW_BYTES
@@ -953,11 +955,13 @@ class AttnResPersistentXKernel:
                 _mbar_init(bar_out_w, 1)
                 _fence_mbar_init()
 
-        _griddepcontrol_wait()
-
+        if cutlass.const_expr(not self.release_after_inputs):
+            _griddepcontrol_wait()
         if warp == 1:
             _tmem_alloc(tmem_slot)
         _bar_sync_all()
+        if cutlass.const_expr(self.release_after_inputs):
+            _griddepcontrol_wait()
 
         if warp == 0:
             if _elect_one() != 0:
@@ -1005,6 +1009,16 @@ class AttnResPersistentXKernel:
                                     _ROW_BYTES,
                                     ready,
                                 )
+                        if cutlass.const_expr(
+                            self.release_after_inputs and ci + 1 == self.num_chunks
+                        ):
+                            if tb + num_ctas >= rows:
+                                # Every consumer warp has read the last input tile into TMEM.
+                                # The downstream grid can preload weights during the remaining
+                                # softmax and epilogue. Its dependency wait protects both outputs.
+                                _mbar_wait(bar_consumed + slot * 8, (gci >> 1) & 1)
+                                _mbar_wait(bar_out_w, 0)
+                                _griddepcontrol_launch_dependents()
                         gci = gci + 1
         else:
             self._consumer(
@@ -1034,7 +1048,8 @@ class AttnResPersistentXKernel:
             )
 
         _bar_sync_all()
-        _griddepcontrol_launch_dependents()
+        if cutlass.const_expr(not self.release_after_inputs):
+            _griddepcontrol_launch_dependents()
         if warp == 1:
             _tmem_dealloc(_lds_words(tmem_slot, 1)[0])
 
@@ -1263,6 +1278,11 @@ class AttnResPersistentXKernel:
                 )
 
 
+AttnResPersistentXKernel.kernel.set_name_prefix(
+    AttnResPersistentXKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 # ---------------------------------------------------------------------------
 # Host side
 # ---------------------------------------------------------------------------
@@ -1287,14 +1307,11 @@ def supported(device: torch.device | int | None = None) -> bool:
 
 
 def flag_set_supported(addend: bool, addend2: bool, f32: bool, mx: bool) -> bool:
-    """The flag sets the kernel is built for (the C++ op's instantiations): none, addend, addend + addend2, FP32
-    copy with or without the addend, addend + addend2 + MXFP8 form."""
+    """The second addend requires the first. The FP32 copy excludes MXFP8 and the second addend."""
     if addend2 and not addend:
         return False
-    if mx:
-        return addend and addend2 and not f32
     if f32:
-        return not addend2
+        return not (addend2 or mx)
     return True
 
 
@@ -1313,13 +1330,23 @@ def _default_pdl() -> bool:
 
 
 @functools.cache
-def _compiled(n: int, has_delta: bool, delta2: bool, f32_out: bool, mx_out: bool, use_pdl: bool):
+def _compiled(
+    n: int,
+    has_delta: bool,
+    delta2: bool,
+    f32_out: bool,
+    mx_out: bool,
+    use_pdl: bool,
+    release_after_inputs: bool = False,
+):
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError(
             "rubin_attn_res_persistent_x compiles on the first call of a variant; make that call before CUDA "
             "graph capture"
         )
-    kernel = AttnResPersistentXKernel(n, has_delta, delta2, f32_out, mx_out, use_pdl)
+    kernel = AttnResPersistentXKernel(
+        n, has_delta, delta2, f32_out, mx_out, use_pdl, release_after_inputs
+    )
     addr = Int64(1 << 20)
     output = cute.runtime.make_fake_compact_tensor(
         cutlass.BFloat16, (cute.sym_int(), HIDDEN_SIZE), stride_order=(1, 0)
@@ -1336,6 +1363,82 @@ def _compiled(n: int, has_delta: bool, delta2: bool, f32_out: bool, mx_out: bool
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--enable-tvm-ffi",
     )
+
+
+_POST_ADD_CTAS = 128
+# A cold CUDA graph capture can still use the native op without JIT compilation.
+_warm_post_adds: set[tuple[int, int]] = set()
+
+
+@functools.cache
+def _full_sm103(device_index: int) -> bool:
+    return (
+        torch.cuda.get_device_capability(device_index) == (10, 3) and _num_sms(device_index) == 152
+    )
+
+
+def try_verify_post_add(
+    prefix: torch.Tensor,
+    addend: torch.Tensor,
+    block: torch.Tensor,
+    res_weight: torch.Tensor,
+    rms_weight: torch.Tensor,
+    out_weight: torch.Tensor,
+    rms_eps: float,
+    out_eps: float,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Run an upper-width verify mix on aligned full-SM103 BF16 inputs when PDL is enabled."""
+    if (
+        prefix.ndim != 2
+        or prefix.shape[1] != HIDDEN_SIZE
+        or addend.shape != prefix.shape
+        or block.ndim != 3
+        or block.shape[1:] != prefix.shape
+        or not MIN_CANDIDATES <= block.shape[0] + 1 <= MAX_CANDIDATES
+    ):
+        return None
+    device = prefix.get_device()
+    if device < 0 or not _full_sm103(device) or not _default_pdl():
+        return None
+    rows = prefix.shape[0]
+    operands = (prefix, addend, block, res_weight, rms_weight, out_weight)
+    counts = (
+        rows * HIDDEN_SIZE,
+        rows * HIDDEN_SIZE,
+        block.numel(),
+        HIDDEN_SIZE,
+        HIDDEN_SIZE,
+        HIDDEN_SIZE,
+    )
+    if not all(
+        _fits(t, torch.bfloat16, count, device) for t, count in zip(operands, counts, strict=True)
+    ):
+        return None
+    if torch.is_grad_enabled() and any(t.requires_grad for t in operands):
+        return None
+    key = (device, block.shape[0] + 1)
+    if key not in _warm_post_adds and torch.cuda.is_current_stream_capturing():
+        return None
+    output = torch.empty_like(prefix)
+    updated = torch.empty_like(prefix)
+    run_persistent_x(
+        prefix,
+        addend,
+        None,
+        block,
+        res_weight,
+        rms_weight,
+        out_weight,
+        rms_eps,
+        out_eps,
+        output=output,
+        updated=updated,
+        use_pdl=True,
+        release_after_inputs=True,
+    )
+    if key not in _warm_post_adds:
+        _warm_post_adds.add(key)
+    return updated, output
 
 
 def _bad(name: str, t: torch.Tensor, what: str) -> ValueError:
@@ -1373,6 +1476,8 @@ def run_persistent_x(
     mx_scales: torch.Tensor | None = None,
     grid_cap: bool = False,
     use_pdl: bool | None = None,
+    release_after_inputs: bool = False,
+    two_row_ctas: bool = False,
 ) -> None:
     """Launch on the current stream into the given outputs.
 
@@ -1384,6 +1489,8 @@ def run_persistent_x(
     MXFP8 form. The flag set must be one of :func:`flag_set_supported`'s. ``grid_cap``: ``min(SMs, T)`` CTAs
     instead of one per SM. ``use_pdl``: default ``TRTLLM_ENABLE_PDL``. Compiles once per variant (``N`` and
     flag set) on its first call, which must not be under CUDA graph capture.
+    ``release_after_inputs`` runs up to 128 CTAs and releases dependents once every input transfer and read completes.
+    With PDL at 192 rows, two_row_ctas gives each CTA two rows and uses the same early release.
     """
     if prefix.dim() != 2 or prefix.shape[1] != HIDDEN_SIZE or prefix.shape[0] < 1:
         raise ValueError(
@@ -1449,7 +1556,15 @@ def run_persistent_x(
     if use_pdl is None:
         use_pdl = _default_pdl()
     num_sms = _num_sms(dev)
-    _compiled(n, addend is not None, addend2 is not None, f32, mx, bool(use_pdl))(
+    grid = min(num_sms, rows) if grid_cap else num_sms
+    if two_row_ctas and use_pdl and rows == 192:
+        grid = rows // 2
+        release_after_inputs = True
+    elif release_after_inputs:
+        grid = min(grid, _POST_ADD_CTAS)
+    _compiled(
+        n, addend is not None, addend2 is not None, f32, mx, bool(use_pdl), release_after_inputs
+    )(
         block.data_ptr(),
         prefix.data_ptr(),
         updated.data_ptr() if addend is not None else 0,
@@ -1463,7 +1578,7 @@ def run_persistent_x(
         mx_codes.data_ptr() if mx else 0,
         mx_scales.data_ptr() if mx else 0,
         rows,
-        min(num_sms, rows) if grid_cap else num_sms,
+        grid,
         float(rms_eps),
         float(out_eps),
     )
@@ -1482,6 +1597,7 @@ def attn_res_add_rmsnorm_persistent_x(
     f32: bool = False,
     mx: bool = False,
     grid_cap: bool = False,
+    two_row_ctas: bool = False,
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None
 ]:
@@ -1517,6 +1633,7 @@ def attn_res_add_rmsnorm_persistent_x(
         mx_codes=codes,
         mx_scales=scales,
         grid_cap=grid_cap,
+        two_row_ctas=two_row_ctas,
     )
     return (prefix if updated is None else updated), output, output_f32, codes, scales
 

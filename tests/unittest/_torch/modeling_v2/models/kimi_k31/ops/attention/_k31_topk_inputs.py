@@ -55,6 +55,12 @@ def assert_same_sets(out: torch.Tensor, ref: torch.Tensor) -> None:
 def schedule_lengths(spec, seed: int) -> torch.Tensor:
     """int32 CUDA [rows, next_n]: each row's KV length repeated over its query tokens, as the
     metadata's 2D length buffer holds it; atom rows staggered as the DSL split's are."""
+    if "key_counts" in spec:
+        lens = torch.empty((spec["rows"], spec["row_stride"]), dtype=torch.int32, device="cuda")[
+            :, :1
+        ]
+        lens[:, 0] = torch.tensor(spec["key_counts"], dtype=torch.int32, device="cuda")
+        return lens
     gen = torch.Generator().manual_seed(seed)
     lo, hi = spec["lens"]
     atoms = spec["stagger"]

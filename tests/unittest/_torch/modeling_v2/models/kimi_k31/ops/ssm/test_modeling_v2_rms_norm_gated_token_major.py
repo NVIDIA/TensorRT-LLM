@@ -17,7 +17,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.rms_norm_gated_toke
 from ._kda_ops_util import generator, requires_sm103
 
 __extra_import_path__ = ["../../../..", "../.."]
-from _k31_utils import sample_cells  # noqa: E402
+from _k31_utils import on_sm, sample_cells  # noqa: E402
 from _validating import certifying  # noqa: E402,F401 — path above; fixture by name
 
 pytestmark = requires_sm103
@@ -48,3 +48,16 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
     # fp32 statistics in both; one rounding to bf16 at the end (plus the kernel's rsqrt): one bf16 ulp
     # of the output's scale, relative and absolute.
     torch.testing.assert_close(out, ref, rtol=2**-7, atol=2**-7)
+
+
+@on_sm(103)
+def test_large_context_gate_preserves_four_row_reduction():
+    gen = torch.Generator(device="cuda").manual_seed(6521)
+    tokens, heads, width = 257, 96, 128
+    x = torch.randn((tokens * heads, width), generator=gen, device="cuda", dtype=torch.bfloat16)
+    z = torch.randn((tokens, 4 * heads, width), generator=gen, device="cuda", dtype=x.dtype)
+    gate = z[:, 3 * heads :]
+    weight = torch.randn(width, generator=gen, device="cuda", dtype=x.dtype)
+    base = op(x, gate, weight, 1e-5, gate_activation="sigmoid")
+    wide = op(x, gate, weight, 1e-5, gate_activation="sigmoid", large_context=True)
+    assert torch.equal(wide.view(torch.int16), base.view(torch.int16))

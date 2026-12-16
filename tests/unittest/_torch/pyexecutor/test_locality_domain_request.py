@@ -144,3 +144,78 @@ def test_draft_manager_with_a_different_domain_count_gets_a_valid_domain(
         else:
             assert 0 <= draft_domain < draft_domains
             assert draft._request_locality_domain_id(request) == draft_domain
+
+
+def test_fetch_new_requests_avoids_input_token_ids_list_materialization():
+    """Single-domain V2 never materializes request.input_token_ids; multi-domain uses int32 array."""
+    import types
+    from unittest.mock import patch
+
+    import numpy as np
+
+    from tensorrt_llm._torch.pyexecutor.py_executor import KvLoadTracker, PyExecutor
+
+    class _StrictRequest:
+        lora_config = None
+        cache_salt = None
+
+        def __init__(self, tokens: np.ndarray) -> None:
+            self._tokens = tokens
+            self.array_calls = 0
+
+        @property
+        def input_token_ids(self):
+            raise AssertionError("O(ISL) PyLong input_token_ids must not be materialized")
+
+        def get_input_token_ids_array(self) -> np.ndarray:
+            self.array_calls += 1
+            return self._tokens
+
+    def _run(num_domains: int):
+        req = _StrictRequest(np.arange(128, dtype=np.int32))
+        item = SimpleNamespace(is_normal_request=True, request=req, locality_domain_id=None)
+        picked = []
+
+        class _Mgr:
+            num_locality_domains = num_domains
+            enable_block_reuse = True
+
+            def pick_locality_domain(self, input_tokens, lora_task_id, cache_salt):
+                picked.append(input_tokens)
+                return 1 if num_domains > 1 else None
+
+        stub = types.SimpleNamespace(
+            enable_attention_dp=False,
+            adp_router=SimpleNamespace(exclude_retiring_requests=False),
+            max_num_active_requests=1,
+            canceled_req_ids=[],
+            enable_iter_perf_stats=False,
+            num_fetch_requests=0,
+            dist=SimpleNamespace(cp_config={}, cp_rank=0, cp_size=1, rank=0),
+            kv_cache_transceiver=None,
+            _should_exclude_last_generation_logits=lambda: False,
+            _kv_load_tracker=KvLoadTracker(None, rank=0, enabled=False),
+            _kv_cache_capacity={},
+            track_unique_tokens=False,
+            _is_kv_manager_v2=True,
+            kv_cache_manager=_Mgr(),
+            _num_embeddings=1024,
+        )
+        stub._cancel_queued_context_requests = lambda _wq: None
+        stub._cancel_queued_requests = lambda _wq: None
+        stub._fetch_and_enqueue_requests = lambda _wq, _live, **kw: None
+        stub._pop_from_waiting_queue = lambda _wq, _active, _states: ([item], {})
+        stub._stage_postlaunch_items = lambda items: items
+        with patch("tensorrt_llm._torch.pyexecutor.py_executor.merge_requests", return_value=[]):
+            PyExecutor._fetch_new_requests(stub, SimpleNamespace(), [])
+        return req, item, picked
+
+    req1, item1, picked1 = _run(num_domains=1)
+    assert req1.array_calls == 0
+    assert picked1 == [None]
+    assert item1.locality_domain_id is None
+
+    req2, item2, picked2 = _run(num_domains=2)
+    assert req2.array_calls == 1
+    assert len(picked2) == 1 and isinstance(picked2[0], np.ndarray)
+    assert item2.locality_domain_id == 1

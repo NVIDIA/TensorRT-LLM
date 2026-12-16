@@ -34,6 +34,8 @@ WorkTileInfo = _tgv.WorkTileInfo
 class TgvGemmKernel(_tgv.TgvGemmCuteExtKernel):
     """FlashInfer's TGV GEMM with the 2-CTA TMEM dealloc and exit synchronized across the CTA pair."""
 
+    tma_output: bool = False
+
     @cute.experimental.kernel
     def kernel(
         self,
@@ -282,6 +284,10 @@ class TgvGemmKernel(_tgv.TgvGemmCuteExtKernel):
                 k_tile_count,
             )
         elif warp_idx == 1:
+            # The weight producer can stream before its input is ready. Delay the following
+            # grid until this CTA finishes when the residual mix competes for its SM.
+            if cutlass.const_expr(self.tma_output and self.pdl_launch and not self.use_pdl):
+                cute.arch.griddepcontrol_wait()
             self.dma_b_warp(
                 bar_full,
                 bar_empty,
@@ -310,21 +316,67 @@ class TgvGemmKernel(_tgv.TgvGemmCuteExtKernel):
         elif warp_idx >= 4:
             # Epilog tid is 128..255 in the CTA; offset to 0..127 for partition.
             epi_tid = tidx - 128
-            self.epilog_warp(
-                bar_tma_epilog,
-                bar_mma_epilog,
-                bar_tmem_alloc,
-                tmem_base_ptr,
-                acc_layout,
-                gD_tile,
-                gBias_tile,
-                epi_tid,
-                c_dtype,
-                d_layout,
-            )
+            if cutlass.const_expr(self.tma_output):
+                self.tma_epilogue(
+                    bar_tmem_alloc,
+                    bar_mma_epilog,
+                    tmem_base_ptr,
+                    acc_layout,
+                    mC,
+                    (bidx, bidy, bidz),
+                    d_layout,
+                    epi_tid,
+                )
+            else:
+                self.epilog_warp(
+                    bar_tma_epilog,
+                    bar_mma_epilog,
+                    bar_tmem_alloc,
+                    tmem_base_ptr,
+                    acc_layout,
+                    gD_tile,
+                    gBias_tile,
+                    epi_tid,
+                    c_dtype,
+                    d_layout,
+                )
 
         # ---- Pair teardown (2-CTA): both CTAs of the pair meet before the TMEM dealloc and again before exit ----
         self.pair_teardown(warp_idx, tmem_base_ptr)
+
+    @cute.experimental.jit
+    def tma_epilogue(
+        self,
+        alloc_bar: cute.Pointer,
+        mma_done: cute.Pointer,
+        base: cute.Pointer,
+        acc_layout: cutlass.Constexpr,
+        output: cute.Tensor,
+        tile: cute.Coord,
+        d_layout: cutlass.Constexpr,
+        epilogue_tid: cutlass.Int32,
+    ) -> None:
+        """Drain the accumulators through shared memory and issue a coalesced TMA output store."""
+        cute.arch.mbarrier_arrive(alloc_bar)
+        cute.arch.mbarrier_wait(alloc_bar, 0)
+        ptr = cute.arch.retrieve_tmem_ptr(self.acc_dtype, 16, base)
+        acc = cute.make_tensor(ptr, acc_layout)[((None, None), 0, 0, 0)]
+        cute.arch.mbarrier_wait(mma_done, 0)
+        pipeline = cute_ext.TMAStorePipeline(stages=1, arv_count=128, barrier_id=5, tma_warp_id=4)
+        cute_ext.epilogue_tma_store(
+            (self.cta_m, self.cta_n, self.cta_k),
+            self.use_2cta,
+            acc,
+            output,
+            tile,
+            pipeline,
+            4,
+            lambda value: value,
+            d_layout,
+            epilogue_tid,
+        )
+        cute.arch.fence_view_async_tmem_load()
+        cute.arch.mbarrier_arrive(alloc_bar)
 
     @cute.experimental.jit
     def mma_warp(
@@ -453,6 +505,11 @@ class TgvGemmKernel(_tgv.TgvGemmCuteExtKernel):
             cute.arch.cluster_wait()
 
 
+TgvGemmKernel.kernel.set_name_prefix(
+    TgvGemmKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 TgvConfig = Tuple[int, int, int, bool]
 
 #: Compiled kernels by (device, config, PDL, operand layout).
@@ -473,14 +530,24 @@ def validate_config(cta_m: int, cta_n: int, ab_stages: int, use_2cta: bool) -> N
 
 
 def run_tgv(
-    a: torch.Tensor, w_t: torch.Tensor, out: torch.Tensor, pdl: bool, cfg: TgvConfig
+    a: torch.Tensor,
+    w_t: torch.Tensor,
+    out: torch.Tensor,
+    pdl: bool,
+    cfg: TgvConfig,
+    *,
+    tma_output: bool = False,
+    defer_successor: bool = False,
 ) -> torch.Tensor:
     """``out = a @ w_t`` (``a [M, K]`` row-major, ``w_t [K, N]`` a row-major weight's transpose, BF16) with the TGV
     config ``cfg = (cta_m, cta_n, ab_stages, use_2cta)``: FlashInfer's TGV GEMM, pair-synchronized at 2-CTA. The
-    kernel compiles on the first call per (config, PDL, layout), which must not be under CUDA-graph capture."""
+    kernel compiles on the first call per (config, PDL, layout), which must not be under CUDA-graph capture.
+    The TMA output path uses K64 staging. It optionally defers the next PDL grid until this call completes,
+    while allowing this GEMM's weight loads to overlap its own activation producer.
+    """
     cta_m, cta_n, ab_stages, use_2cta = cfg
     a_, b_, c_, _, layout = _tgv._to_cute_swap(a, w_t, out, None)
-    key = (a.device.index, tuple(cfg), bool(pdl), layout)
+    key = (a.device.index, tuple(cfg), bool(pdl), layout, tma_output, defer_successor)
     compiled = _COMPILED.get(key)
     if compiled is None:
         validate_config(*cfg)
@@ -488,12 +555,14 @@ def run_tgv(
             acc_dtype=cutlass.Float32,
             cta_m=cta_m,
             cta_n=cta_n,
-            cta_k=_tgv._TGV_CUTE_EXT_CTA_K,
+            cta_k=64 if tma_output else _tgv._TGV_CUTE_EXT_CTA_K,
             num_ab_stage=ab_stages,
             use_2cta=use_2cta,
-            use_pdl=bool(pdl),
+            use_pdl=bool(pdl) and not (tma_output and defer_successor),
+            pdl_launch=bool(pdl),
             has_bias=False,
         )
+        gemm.tma_output = tma_output
         ra, rb, rc, _ = _tgv._make_compile_repr_tensors(torch.bfloat16, False, *layout)
         compiled = cute_ext.compile(_tgv._bmm_no_bias, gemm, ra, rb, rc, _tgv.make_fake_stream())
         _COMPILED[key] = compiled

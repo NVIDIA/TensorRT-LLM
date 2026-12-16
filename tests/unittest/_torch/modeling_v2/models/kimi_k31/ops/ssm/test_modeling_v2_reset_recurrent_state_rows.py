@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU test for the Kimi K3.1 reset_recurrent_state_rows entry: every pool row, bit for bit, against the
-reference on a same-layout copy."""
+"""Verify recurrent-state reset across every pool row against a same-layout reference."""
 
 import pytest
 import torch
@@ -21,13 +20,12 @@ from ._kda_ops_util import (
 )
 
 __extra_import_path__ = ["../../../..", "../.."]
-from _k31_utils import sample_cells  # noqa: E402
 from _validating import certifying  # noqa: E402,F401 — path above; fixture by name
 
 pytestmark = requires_sm103
 
-#: A boundary and a typical cell of ``reset_recurrent_state_rows.CELLS``.
-_CELLS = sample_cells(reset_recurrent_state_rows.CELLS, size_key="pool_slots")[:2]
+# The field recipe and each general pool layout share the same zeroing contract.
+_CELLS = reset_recurrent_state_rows.CELLS
 
 
 def _pools(spec, gen):
@@ -54,8 +52,12 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
     has_init = torch.tensor([not f for f in spec["fresh"]], dtype=torch.bool, device="cuda")
     ref_state = clone_strided(state)
     ref_conv = clone_strided(conv) if conv is not None else None
-    reset_recurrent_state_rows(state, indices, has_init, conv)
     reset_recurrent_state_rows.reference(ref_state, indices, has_init, ref_conv)
+    if conv is None and torch.cuda.get_device_capability() == (10, 3):
+        wide = clone_strided(state)
+        reset_recurrent_state_rows(wide, indices, has_init, large_context=True)
+        assert torch.equal(bits(wide), bits(ref_state))
+    reset_recurrent_state_rows(state, indices, has_init, conv)
     assert torch.equal(bits(state), bits(ref_state)), "recurrent pool differs"
     if conv is not None:
         assert torch.equal(bits(conv), bits(ref_conv)), "convolution pool differs"

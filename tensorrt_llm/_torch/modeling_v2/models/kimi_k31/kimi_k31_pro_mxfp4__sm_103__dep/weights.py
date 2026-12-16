@@ -48,8 +48,12 @@ from torch import nn
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization import QuantAlgo
 
+from ..kernels.host_embedding import HostEmbedding
 from ..ops.attention.dsa_packed_proj import pack_dsa_hidden_projection
+from ..ops.common.checkpoint_io import read_safetensors_slices
 from ..ops.moe.mxfp4_expert_pack import load_packed_mxfp4_expert
+from ..ops.moe.shared_gate_situ import ContextSharedMLP
+from .ops.gemm.tray_weights import GROUP_SIZE, TrayWeights
 
 #: Threads of the per-expert loader.
 _EXPERT_LOAD_THREADS = 4
@@ -201,8 +205,8 @@ def load(model, weights) -> None:
 
 
 _MLA_DERIVED_PARAM_SUFFIXES = (
-    ".self_attn.mixer.k_b_proj_trans",
-    ".self_attn.mixer.v_b_proj",
+    ".self_attn.k_b_proj_trans",
+    ".self_attn.v_b_proj",
 )
 
 
@@ -350,84 +354,6 @@ def _materialize(value) -> torch.Tensor:
     return value[:]
 
 
-_SAFETENSORS_DTYPES = {
-    "U8": torch.uint8,
-    "I8": torch.int8,
-    "I32": torch.int32,
-    "I64": torch.int64,
-    "F16": torch.float16,
-    "BF16": torch.bfloat16,
-    "F32": torch.float32,
-    "F8_E4M3": torch.float8_e4m3fn,
-}
-
-
-def read_safetensors_slices(
-    path: str, names: Iterable[str], get_buffer: Callable[[int], torch.Tensor]
-) -> Optional[Dict[str, torch.Tensor]]:
-    """Read the named tensors of one safetensors file with a few large preadv calls.
-
-    The tensors' byte ranges are merged across gaps under 1 MiB and read into the
-    uint8 tensor ``get_buffer(nbytes)`` returns (at least ``nbytes`` long). The result
-    maps every name found in the file to a view of that buffer, valid until the buffer
-    is reused. Each range starts at a buffer offset congruent to its file offset mod
-    64, so the views keep the file's alignment. Returns None when a requested tensor
-    has a dtype this reader does not map or the file ends early.
-    """
-    with open(path, "rb") as fh:
-        header_len = int.from_bytes(fh.read(8), "little")
-        header = json.loads(fh.read(header_len))
-    data_start = 8 + header_len
-    entries = []
-    for name in names:
-        meta = header.get(name)
-        if meta is None:
-            continue
-        dtype = _SAFETENSORS_DTYPES.get(meta["dtype"])
-        if dtype is None:
-            return None
-        start, end = meta["data_offsets"]
-        entries.append((start, end, name, dtype, meta["shape"]))
-    entries.sort()
-    ranges = []
-    for start, end, *_ in entries:
-        if ranges and start - ranges[-1][1] < (1 << 20):
-            ranges[-1][1] = max(ranges[-1][1], end)
-        else:
-            ranges.append([start, end])
-    placements = []
-    buf_size = 0
-    for start, end in ranges:
-        buf_off = (buf_size + 63) // 64 * 64 + start % 64
-        placements.append(buf_off)
-        buf_size = buf_off + end - start
-    buf = get_buffer(buf_size)
-    view = memoryview(buf.numpy())
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        for (start, end), buf_off in zip(ranges, placements):
-            done = 0
-            while done < end - start:
-                got = os.preadv(
-                    fd,
-                    [view[buf_off + done : buf_off + end - start]],
-                    data_start + start + done,
-                )
-                if got <= 0:
-                    return None
-                done += got
-    finally:
-        os.close(fd)
-    tensors = {}
-    range_idx = 0
-    for start, end, name, dtype, shape in entries:
-        while end > ranges[range_idx][1]:
-            range_idx += 1
-        buf_off = placements[range_idx] + start - ranges[range_idx][0]
-        tensors[name] = buf[buf_off : buf_off + end - start].view(dtype).view(shape)
-    return tensors
-
-
 # ------------------------------------------------------------------
 # Weight loading (streams the 1.5TB checkpoint; only the rank-local
 # expert slice of each MoE layer is kept: whole experts under MoE EP,
@@ -483,9 +409,7 @@ def checkpoint_name_plan(
                 # has no intermediate ``mixer`` scope. The DSA indexer is the
                 # MLA attention's ``mqa.indexer`` but sits directly under
                 # ``self_attn`` in the checkpoint.
-                ckpt_key = prefix + name.replace(".self_attn.mixer.", ".self_attn.").replace(
-                    ".self_attn.mqa.indexer.", ".self_attn.indexer."
-                )
+                ckpt_key = prefix + name.replace(".self_attn.mqa.indexer.", ".self_attn.indexer.")
         name_map[name] = ckpt_key
         if name.endswith(_GATE_UP_FUSED_SUFFIX):
             # Fused [gate | up] MLP layout (dense mlp / shared_experts):
@@ -592,7 +516,7 @@ def _load_trunk_params(
     # instead, so context can project directly into the FMHA layout and
     # absorbed decode can take zero-copy K/V views.
     mla_mixers = [
-        layer.self_attn.mixer
+        layer.self_attn
         for layer in llm.model.layers
         if not getattr(layer, "is_kda", True) and _has_weights(layer)
     ]
@@ -613,9 +537,65 @@ def _load_trunk_params(
     # shard rank is model tp_rank modulo the parameter's shard count.
     model_tp_rank = llm.model_config.mapping.tp_rank
 
+    # Prepare owner-local storage before the loader threads start. A row specification also
+    # records the full checkpoint shape so a malformed shard cannot silently fit.
+    tray_rows = {}
+    for layer in llm.model.layers:
+        if not _has_weights(layer):
+            continue
+        kda = getattr(layer, "linear_attn", None)
+        inter = getattr(layer, "_tray_dense_width", 0)
+        if not (getattr(kda, "_tray_free", False) or inter):
+            continue
+        tray = TrayWeights.get(
+            llm.model_config.mapping,
+            llm.model_config.extra_attrs,
+            online_eplb=getattr(llm.model_config, "moe_load_balancer", None) is not None,
+        )
+        llm.model._tray_weights = tray
+        if getattr(kda, "_tray_free", False):
+            kda.prepare_tray_weights(tray)
+            width = kda.hidden_size // GROUP_SIZE
+            tray_rows[id(kda.o_proj.weight)] = (kda.hidden_size, tray.rank * width, None)
+            group = kda._k31_projection_mapping
+            start = 0 if kda._tray_qkvg else group.tp_rank * (kda.proj_size // group.tp_size)
+            for proj in (kda.q_proj, kda.k_proj, kda.v_proj, kda.g_proj):
+                tray_rows[id(proj.weight)] = (kda.proj_size, start, None)
+        if inter:
+            layer.mlp.prepare(tray, layer.hidden_size, inter)
+            tray_rows[id(layer.mlp.gate_up_proj.weight)] = (
+                inter,
+                (tray.rank % 2) * (inter // 2),
+                tray.rank // 2,
+            )
+            tray_rows[id(layer.mlp.down_proj.weight)] = (
+                layer.hidden_size,
+                tray.rank * (layer.hidden_size // GROUP_SIZE),
+                None,
+            )
+
     def load_param(name: str, param: torch.nn.Parameter) -> None:
         if device.type == "cuda":
             torch.cuda.set_device(device)
+        if name == "model.embed_tokens.weight" and isinstance(
+            llm.model.embed_tokens, HostEmbedding
+        ):
+            llm.model.embed_tokens.load(_read_unquantized(weights, name_map[name]))
+            return
+        if id(param) in tray_rows:
+            rows, start, gate_or_up = tray_rows[id(param)]
+            key = name_map[name]
+            if gate_or_up is not None:
+                key = _gate_up_ckpt_keys(key)[gate_or_up]
+            value = weights[key]
+            shape = value.shape if isinstance(value, torch.Tensor) else value.get_shape()
+            if tuple(shape) != (rows, param.shape[1]):
+                raise ValueError(f"{key}: expected {(rows, param.shape[1])}, got {tuple(shape)}")
+            owned = value[start : start + param.shape[0]]
+            if owned.dtype != torch.bfloat16:
+                raise ValueError(f"{key}: expected BF16, got {owned.dtype}")
+            param.data.copy_(owned)
+            return
         if name.endswith(_GATE_UP_FUSED_SUFFIX):
             # Row-concat the checkpoint's separate gate_proj / up_proj
             # tensors into the fused [gate | up] parameter.
@@ -735,7 +715,7 @@ def _load_expert_slices(
     expert_jobs: List[Tuple[nn.Module, str]],
 ) -> None:
     """Load the rank-local MXFP4 expert slices of every MoE layer into
-    the routed-expert slots, then verify every slot was filled."""
+    the routed-expert slots, then verify every real expert and clear any padding."""
     device = next(llm.parameters()).device
     # Startup accounting, logged once below: checkpoint reads (bytes and
     # thread-summed time) and the per-expert loader (reads, H2D
@@ -948,17 +928,28 @@ def _load_expert_slices(
             )
         run_in_threads(load_experts_from_weights, expert_jobs, num_workers=load_threads)
 
-    for moe, _ in expert_jobs:
+    for moe, base in expert_jobs:
         spec = moe.expert_ckpt_spec
         experts = moe.routed_experts
         loaded_slots = getattr(experts, spec.loaded_slots_attr, set())
-        expected_slots = set(range(experts.expert_size_per_partition))
+        real_slots = experts.expert_size_per_partition
+        if getattr(experts, "_padded_ep_size", 0):
+            real_slots = len(experts.initial_local_expert_ids)
+        expected_slots = set(range(real_slots))
         if loaded_slots != expected_slots:
             missing_slots = sorted(expected_slots - loaded_slots)
             raise RuntimeError(
                 "Kimi K3.1 streaming expert loading did not fill all routed-expert "
                 f"slots; missing {missing_slots[:10]}."
             )
+        if real_slots < experts.expert_size_per_partition:
+            for plane in experts.parameters(recurse=False):
+                plane.detach()[real_slots:].zero_()
+        if (
+            getattr(experts, "share_expert_weights", None)
+            and experts.layer_load_balancer is not None
+        ):
+            experts.share_expert_weights()
     wall = time.perf_counter() - load_start
     logger.info(
         f"Kimi K3.1: expert slices: {load_stats['experts']} experts, "
@@ -973,14 +964,23 @@ def _finalize_weight_load(llm, num_params: int, num_moe_layers: int) -> None:
     """Build the KDA layers' derived decode weights and pack each MLA layer's input projections
     [q_a | kv_a | wk | weights_proj | g_proj] into one GEMM weight (the modules keep row views of it), once the
     checkpoint values are in place."""
+    shared_tables = {}
     for layer in llm.model.layers:
         if not _has_weights(layer):
             continue
+        if getattr(layer, "is_moe", False):
+            if isinstance(layer.block_sparse_moe.shared_experts, ContextSharedMLP):
+                layer.block_sparse_moe.shared_experts.prepare(shared_tables)
+            cache_derived = getattr(
+                layer.block_sparse_moe.routed_experts, "cache_derived_state", None
+            )
+            if cache_derived is not None:
+                cache_derived()
         if getattr(layer, "is_kda", False):
             attention = layer.linear_attn
             attention.finalize_decode_weights()
         elif getattr(layer, "self_attn", None) is not None:
-            pack_dsa_hidden_projection(layer.self_attn.mixer)
+            pack_dsa_hidden_projection(layer.self_attn)
     logger.info(
         f"Kimi K3.1: loaded {num_params} parameters and expert slices of {num_moe_layers} layers"
     )
