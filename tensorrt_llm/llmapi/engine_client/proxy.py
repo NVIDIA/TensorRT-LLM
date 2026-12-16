@@ -365,6 +365,7 @@ class GenerationExecutorProxy(GenerationExecutor):
     # Total wait for the worker futures in an orderly shutdown. Generous
     # enough for the teardown of a large engine.
     _WORKER_SHUTDOWN_TIMEOUT_S = 180.0
+    _FAILED_WORKER_GRACE_S = 5.0
     _RESULT_RECV_TIMEOUT_S = 0.5
     _DISPATCH_DRAIN_TIMEOUT_S = 5.0
     _DISPATCH_STOP_TIMEOUT_S = 5.0
@@ -782,7 +783,10 @@ class GenerationExecutorProxy(GenerationExecutor):
 
         return True
 
-    def _set_fatal_error(self, error: BaseException) -> None:
+    def _set_fatal_error(self,
+                         error: BaseException,
+                         *,
+                         retire_session: bool = True) -> None:
         """Record the fatal error, then unblock every pending request.
 
         Extends the base behavior so that the instant a worker death is
@@ -791,9 +795,12 @@ class GenerationExecutorProxy(GenerationExecutor):
         blocking forever on a response queue whose producer is gone.
         """
         super()._set_fatal_error(error)
-        self._mark_engine_dead(error)
+        self._mark_engine_dead(error, retire_session=retire_session)
 
-    def _mark_engine_dead(self, error: Optional[BaseException] = None) -> None:
+    def _mark_engine_dead(self,
+                          error: Optional[BaseException] = None,
+                          *,
+                          retire_session: bool = True) -> None:
         """Set the sticky flag and push EngineDeadError onto pending results."""
         with self._get_admission_lock():
             if self._engine_dead:
@@ -817,9 +824,11 @@ class GenerationExecutorProxy(GenerationExecutor):
         # Release the session's exit joins here, not at teardown: interpreter
         # exit joins non-daemon threads before any teardown code runs, so a
         # wedged pool manager thread must be deregistered while user code is
-        # still alive. Non-destructive, hence safe for unowned sessions.
-        release = getattr(getattr(self, 'mpi_session', None),
-                          'release_exit_joins', None)
+        # still alive. Only a failed worker world precludes a new engine.
+        session = getattr(self, "mpi_session", None)
+        release = getattr(session, "release_exit_joins", None)
+        if retire_session:
+            release = getattr(session, "retire", release)
         if release is not None:
             try:
                 release()
@@ -1634,7 +1643,9 @@ class GenerationExecutorProxy(GenerationExecutor):
 
     def _fail_initialization(self,
                              error: BaseException,
-                             cause: Optional[BaseException] = None):
+                             cause: Optional[BaseException] = None,
+                             *,
+                             reported: bool = False) -> None:
         """Ordered teardown for every initialization-failure path.
 
         Abort strictly before marking: shutdown_abort() escalates to
@@ -1658,10 +1669,26 @@ class GenerationExecutorProxy(GenerationExecutor):
             logger.error(f"Session abort failed during initialization "
                          f"teardown (continuing): {abort_error!r}")
         finally:
-            self._set_fatal_error(root_cause)
+            returned = (reported and not self._owns_mpi_session
+                        and self._startup_workers_returned())
+            self._set_fatal_error(root_cause, retire_session=not returned)
             if not self.doing_shutdown:
                 self.pre_shutdown()
         raise error from cause
+
+    def _startup_workers_returned(self) -> bool:
+        """Check for a reported rejection, not recovery of the failed model."""
+        # The leader returns only after our status ACK. Peers report the
+        # same construction failure through their futures instead.
+        if len(set(self.mpi_futures)) != self.model_world_size:
+            return False
+        done, pending = concurrent.futures.wait(
+            self.mpi_futures, timeout=self._FAILED_WORKER_GRACE_S)
+        if pending or any(f.cancelled() for f in done):
+            return False
+        errors = [f.exception() for f in done]
+        return errors.count(None) == 1 and all(
+            e is None or is_worker_startup_error(e) for e in errors)
 
     def _detect_worker_death_during_init(self) -> Optional[BaseException]:
         """Detect a worker death without recording or tearing anything down.
@@ -1700,11 +1727,10 @@ class GenerationExecutorProxy(GenerationExecutor):
         self_ref = weakref.ref(self)
 
         def mpi_done_callback(future: concurrent.futures.Future):
-            # This is called when the MPI worker is done, so future.exception()
-            # will not block.
-            if future.exception() is not None:
-                if self_ := self_ref():
-                    self_._handle_worker_death(future.exception())
+            error = (concurrent.futures.CancelledError("MPI worker cancelled")
+                     if future.cancelled() else future.exception())
+            if error is not None and (self_ := self_ref()):
+                self_._handle_worker_death(error)
 
         tracer_init_kwargs = get_tracer().init_kwargs if enable_llm_tracer(
         ) else None
@@ -1757,9 +1783,10 @@ class GenerationExecutorProxy(GenerationExecutor):
                 # cause chain; carry that onto the error raised here.
                 info = status[2] if len(status) > 2 and isinstance(
                     status[2], StartupErrorInfo) else None
-                self._fail_initialization(
-                    wrap_worker_startup_error("Executor worker returned error",
-                                              info), ready_signal)
+                self._fail_initialization(wrap_worker_startup_error(
+                    "Executor worker returned error", info),
+                                          ready_signal,
+                                          reported=True)
             if len(status) >= 4 and isinstance(status[3], str) and status[3]:
                 self._worker_response_shm_token = status[3]
 
@@ -1810,7 +1837,15 @@ class GenerationExecutorProxy(GenerationExecutor):
                 # reporting this failure.
                 if is_worker_startup_error(death):
                     # The rank raised its classified error, which already names
-                    # the rank, stage and root cause.
+                    # the rank, stage and root cause. A peer can beat the
+                    # leader's status message; give the leader its ACK.
+                    if (not self._owns_mpi_session
+                            and self.worker_init_status_queue.poll(
+                                self._FAILED_WORKER_GRACE_S)):
+                        status = self.worker_init_status_queue.get()
+                        self.worker_init_status_queue.put("ACK")
+                        if isinstance(status[0], BaseException):
+                            return status
                     self._fail_initialization(death)
                 message = f"Executor worker died during initialization: {death}"
                 logger.error(message)
@@ -2063,7 +2098,8 @@ class GenerationExecutorProxy(GenerationExecutor):
         # completes its mpi4py futures: give them one short collective grace
         # instead of blocking on each, and skip the ones still pending.
         if self._engine_dead:
-            concurrent.futures.wait(self.mpi_futures, timeout=5.0)
+            concurrent.futures.wait(self.mpi_futures,
+                                    timeout=self._FAILED_WORKER_GRACE_S)
         else:
             # A worker that dies *after* delivering its results (e.g. a segfault
             # in its own teardown) queues no error, so _engine_dead is still
@@ -2087,15 +2123,18 @@ class GenerationExecutorProxy(GenerationExecutor):
                     TimeoutError(
                         f"MPI worker future(s) {stuck} timed out on shutdown"))
 
+        worker_error = None
         for f in self.mpi_futures:
             if self._engine_dead and not f.done():
                 continue
             try:
                 f.result()
-            except:
-                # The errors are already captured in mpi_done_callback, ignored
-                # here
-                pass
+            except BaseException as error:
+                # wait() can return before the done callback runs. A failed
+                # cleanup must retire a shared pool before its owner resumes.
+                if not self._engine_dead:
+                    worker_error = error
+                    self._set_fatal_error(error)
 
         # step2: notify the background threads to quit
         if (hasattr(self, '_error_monitor_thread')
@@ -2185,6 +2224,8 @@ class GenerationExecutorProxy(GenerationExecutor):
         if sentinel_err is not None:
             self._shutdown_sentinel_error = None
             raise sentinel_err
+        if worker_error is not None:
+            raise worker_error
 
     def submit(self, request: GenerationRequest) -> GenerationResult:
         """Low-level API to the executor.

@@ -308,6 +308,7 @@ def test_worker_publishes_identities_before_backend_construction(monkeypatch):
     monkeypatch.setattr(worker_module, "set_mpi_session_cpp", lambda comm: None)
     monkeypatch.setattr(worker_module, "IpcQueue", make_ipc_queue)
     monkeypatch.setattr(worker_module, "FusedIpcQueue", lambda *args, **kwargs: _Mock())
+    monkeypatch.setattr(worker_module, "_has_megamoe_symm_buffers", lambda: False)
 
     worker_queues = _Mock(
         frontend_result_queue_addrs=None,
@@ -328,6 +329,16 @@ def test_worker_publishes_identities_before_backend_construction(monkeypatch):
         ("notify", GenerationExecutorProxy.WORKER_PROCESS_IDENTITIES_SIGNAL),
         ("construct", None),
     ]
+
+    monkeypatch.setattr(worker_module, "_has_megamoe_symm_buffers", lambda: True)
+    with pytest.raises(RuntimeError, match="Unreleased MegaMoE buffers"):
+        worker_module.worker_main(
+            worker_queues=worker_queues,
+            log_level=worker_module.logger.level,
+            worker_cls=_FailingWorker,
+            ready_signal=GenerationExecutorProxy.READY_SIGNAL,
+        )
+    assert str(events[-1][1]) == "expected construction failure"
 
     events.clear()
     init_status_queue.succeeds = False
@@ -361,6 +372,7 @@ def test_non_leader_worker_raises_its_classified_error(monkeypatch):
 
     monkeypatch.setattr(worker_module, "mpi_comm", lambda: _FakeComm())
     monkeypatch.setattr(worker_module, "mpi_rank", lambda: 1)
+    monkeypatch.setattr(worker_module, "_has_megamoe_symm_buffers", lambda: False)
     monkeypatch.setattr(worker_module, "capture_worker_process_identity", lambda rank: None)
     monkeypatch.setattr(worker_module, "set_mpi_session_cpp", lambda comm: None)
 
@@ -671,6 +683,20 @@ def test_shutdown_keeps_blocking_semantics_when_engine_alive():
     proxy.mpi_session.shutdown.assert_called_once_with()
     proxy.mpi_session.abandon.assert_not_called()
     assert proxy.workers_started is False
+
+
+def test_worker_cleanup_error_precedes_done_callback() -> None:
+    proxy = _teardown_proxy(engine_dead=False)
+    proxy._owns_mpi_session = False
+    failed = _Future()
+    failed.set_exception(RuntimeError("failed to close model transport"))
+    proxy.mpi_futures = [failed]
+    proxy._stop_dispatch_thread = _Mock(return_value=True)
+    with pytest.raises(RuntimeError, match="failed to close model transport"):
+        proxy.shutdown()
+    proxy.mpi_session.retire.assert_called_once_with()
+    proxy.mpi_session.shutdown.assert_not_called()
+    proxy.result_queue.close.assert_called_once_with()
 
 
 def test_shutdown_bounds_wait_on_worker_that_never_finishes(monkeypatch):
@@ -1075,7 +1101,7 @@ def test_pool_session_reports_dead_manager_thread():
     session.mpi_pool = None  # keep __del__ from shutting down the fake pool
 
 
-def test_mark_engine_dead_releases_exit_joins_immediately():
+def test_mark_engine_dead_retires_session_immediately():
     """Exit-join release must happen at detection time, not at teardown.
 
     CPython's exit sequence joins non-daemon threads before atexit/GC can
@@ -1086,11 +1112,11 @@ def test_mark_engine_dead_releases_exit_joins_immediately():
     proxy.mpi_session = _Mock()
 
     proxy._mark_engine_dead(RuntimeError("worker died"))
-    proxy.mpi_session.release_exit_joins.assert_called_once_with()
+    proxy.mpi_session.retire.assert_called_once_with()
 
     # Sticky: a second death report must not re-release.
     proxy._mark_engine_dead(RuntimeError("again"))
-    proxy.mpi_session.release_exit_joins.assert_called_once_with()
+    proxy.mpi_session.retire.assert_called_once_with()
 
 
 def test_mark_engine_dead_releases_external_sessions_too():
@@ -1102,7 +1128,7 @@ def test_mark_engine_dead_releases_external_sessions_too():
     """
     proxy = _bare_proxy()
     proxy._owns_mpi_session = False
-    proxy.mpi_session = _Mock()
+    proxy.mpi_session = _Mock(spec=["release_exit_joins", "abandon", "shutdown"])
 
     proxy._mark_engine_dead(RuntimeError("worker died"))
     proxy.mpi_session.release_exit_joins.assert_called_once_with()
@@ -1214,8 +1240,7 @@ def test_worker_death_during_init_aborts_the_wedged_world():
     # The world is recorded dead and forcibly torn down, not merely abandoned.
     assert proxy._engine_dead is True
     proxy.mpi_session.shutdown_abort.assert_called_once()
-    # Exit joins are released, so a later join cannot block on the dead pool.
-    proxy.mpi_session.release_exit_joins.assert_called_once_with()
+    proxy.mpi_session.retire.assert_called_once_with()
     # Pending work fails fast rather than waiting on a gone producer.
     assert isinstance(r.queue.get_nowait(), EngineDeadError)
 
@@ -1233,8 +1258,7 @@ def test_worker_death_during_init_does_not_abort_borrowed_session():
 
     assert proxy._engine_dead is True
     proxy.mpi_session.shutdown_abort.assert_not_called()
-    # The non-destructive part still has to happen for the borrowed session.
-    proxy.mpi_session.release_exit_joins.assert_called_once_with()
+    proxy.mpi_session.retire.assert_called_once_with()
 
 
 def test_worker_death_during_init_aborts_before_marking_dead():
@@ -1253,7 +1277,7 @@ def test_worker_death_during_init_aborts_before_marking_dead():
 
     # Mock records child calls in order, so read the ordering off the session.
     called = [c[0] for c in proxy.mpi_session.mock_calls]
-    assert called.index("shutdown_abort") < called.index("release_exit_joins")
+    assert called.index("shutdown_abort") < called.index("retire")
 
 
 def test_worker_death_during_init_marks_dead_even_if_abort_raises():
@@ -1272,7 +1296,7 @@ def test_worker_death_during_init_marks_dead_even_if_abort_raises():
         proxy._start_executor_workers({})
 
     assert proxy._engine_dead is True
-    proxy.mpi_session.release_exit_joins.assert_called_once_with()
+    proxy.mpi_session.retire.assert_called_once_with()
     assert isinstance(r.queue.get_nowait(), EngineDeadError)
 
 
@@ -1298,7 +1322,7 @@ def test_worker_exception_death_during_init_aborts_before_marking_dead():
     assert proxy._engine_dead is True
     proxy.mpi_session.shutdown_abort.assert_called_once()
     called = [c[0] for c in proxy.mpi_session.mock_calls]
-    assert called.index("shutdown_abort") < called.index("release_exit_joins")
+    assert called.index("shutdown_abort") < called.index("retire")
 
 
 def test_worker_exception_death_during_init_does_not_abort_borrowed_session():
@@ -1311,7 +1335,7 @@ def test_worker_exception_death_during_init_does_not_abort_borrowed_session():
 
     assert proxy._engine_dead is True
     proxy.mpi_session.shutdown_abort.assert_not_called()
-    proxy.mpi_session.release_exit_joins.assert_called_once_with()
+    proxy.mpi_session.retire.assert_called_once_with()
 
 
 def test_cancelled_worker_future_during_init_is_treated_as_death():
@@ -1333,7 +1357,7 @@ def test_cancelled_worker_future_during_init_is_treated_as_death():
     assert proxy._engine_dead is True
     proxy.mpi_session.shutdown_abort.assert_called_once()
     called = [c[0] for c in proxy.mpi_session.mock_calls]
-    assert called.index("shutdown_abort") < called.index("release_exit_joins")
+    assert called.index("shutdown_abort") < called.index("retire")
 
 
 def test_non_ready_status_during_init_aborts_then_marks_dead():
@@ -1355,7 +1379,7 @@ def test_non_ready_status_during_init_aborts_then_marks_dead():
     assert proxy._engine_dead is True
     proxy.mpi_session.shutdown_abort.assert_called_once()
     called = [c[0] for c in proxy.mpi_session.mock_calls]
-    assert called.index("shutdown_abort") < called.index("release_exit_joins")
+    assert called.index("shutdown_abort") < called.index("retire")
     # Pending work fails fast on this path too.
     assert isinstance(r.queue.get_nowait(), EngineDeadError)
 
@@ -1389,17 +1413,49 @@ def test_non_ready_status_reports_worker_rank_stage_and_root_cause():
     assert log_startup_error(excinfo.value, "LLM initialization failed") is None
 
 
-def test_non_ready_status_during_init_does_not_abort_borrowed_session():
-    proxy = _proxy_awaiting_worker_init(
-        owns_session=False, ready_status=(ValueError("worker init failed"), "trace")
-    )
+@pytest.mark.parametrize("peer", ["reported", "pending", "failed", "reported-first", "missing"])
+def test_reported_startup_failure_on_borrowed_pool(
+    monkeypatch: pytest.MonkeyPatch, peer: str
+) -> None:
+    from tensorrt_llm.executor.mpi_session import MpiPoolSession
 
-    with pytest.raises(RuntimeError, match="returned error"):
-        proxy._start_executor_workers({})
+    status = (ValueError("worker init failed"), "trace")
+    proxy = _proxy_awaiting_worker_init(owns_session=False, ready_status=status)
+    proxy.model_world_size = 3 if peer == "missing" else 2
+    proxy._FAILED_WORKER_GRACE_S = 0
+    monkeypatch.setattr(MpiPoolSession, "_start_mpi_pool", lambda self: None)
+    session = MpiPoolSession(n_workers=2)
+    pool = _Mock()
+    pool._pool.thread = None
+    session.mpi_pool = pool
+    proxy.mpi_session = session
+    leader, follower = _Future(), _Future()
+    pool.submit.side_effect = [leader, follower, _Future(), _Future()]
+    if peer == "reported-first":
+        proxy.worker_init_status_queue.poll.side_effect = [False, True]
+    if peer.startswith("reported") or peer == "missing":
+        info = StartupErrorInfo("unsupported", "unsupported configuration", rank=1)
+        follower.set_exception(wrap_worker_startup_error("Rejected", info))
+    elif peer == "failed":
+        follower.set_exception(RuntimeError("worker lost"))
+    proxy.worker_init_status_queue.put.side_effect = lambda ack: leader.set_result(None)
 
-    assert proxy._engine_dead is True
-    proxy.mpi_session.shutdown_abort.assert_not_called()
-    proxy.mpi_session.release_exit_joins.assert_called_once_with()
+    try:
+        with pytest.raises(RuntimeError, match="returned error"):
+            proxy._start_executor_workers({})
+        proxy.worker_init_status_queue.put.assert_called_once_with("ACK")
+        assert proxy._engine_dead is True
+        pool.shutdown.assert_not_called()
+        if peer.startswith("reported"):
+            assert len(session.submit(dict)) == 2
+        else:
+            with pytest.raises(RuntimeError, match="failed MPI pool"):
+                session.submit(dict)
+            assert pool.submit.call_count == 2
+    finally:
+        proxy.workers_started = False
+        session.shutdown()
+    pool.shutdown.assert_called_once_with(wait=False)
 
 
 def test_finish_pending_requests_isolates_per_result_queue_error() -> None:

@@ -208,6 +208,7 @@ def test_mpi_pool_session_concurrent_submits_keep_copies_contiguous():
     session = types.SimpleNamespace(
         n_workers=n_workers,
         mpi_pool=types.SimpleNamespace(submit=fake_submit),
+        _retired=False,
         _submit_lock=threading.Lock(),
     )
     tasks = [f"task{i}" for i in range(8)]
@@ -541,6 +542,122 @@ def _forbid_client_sends(monkeypatch: pytest.MonkeyPatch,
         side_effect=AssertionError("unexpected send after worker death"))
     monkeypatch.setattr(client.queue, "put", fail_send)
     monkeypatch.setattr(client.queue, "send_raw", fail_send)
+
+
+@pytest.mark.cpu_only
+def test_only_retirement_blocks_other_comm_sessions(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm.executor import mpi_session as mpi
+
+    dispatcher = mpi._Rank0Dispatcher()
+    pool = Mock()
+    manager = pool._pool.thread
+    registry = {manager: object()}
+    monkeypatch.setitem(sys.modules, "mpi4py.futures._lib",
+                        Mock(THREADS_QUEUES=registry))
+
+    def start(session: mpi.MpiCommSession) -> None:
+        session.mpi_pool = pool
+        session._rank0_dispatcher = dispatcher
+
+    monkeypatch.setattr(mpi, "ENABLE_MULTI_DEVICE", False)
+    monkeypatch.setattr(mpi.MpiCommSession, "_start_mpi_pool", start)
+    monkeypatch.setattr(mpi, "_run_on_each_rank", lambda fn: fn())
+    first = mpi.MpiCommSession(n_workers=2)
+    alias = mpi.MpiCommSession(n_workers=2)
+    try:
+        first.release_exit_joins()
+        assert alias.submit(dict)[0].result(timeout=2) == {}
+        pool.submit.assert_called_once()
+        first.retire()
+        first.shutdown()
+        # mpi4py sends the stop sentinel only to registered managers.
+        assert manager in registry
+        pool.shutdown.assert_not_called()
+        with pytest.raises(RuntimeError, match="failed MPI pool"):
+            alias.submit(dict)
+        pool.submit.assert_called_once()
+    finally:
+        alias.shutdown()
+        dispatcher.executor.shutdown()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("outcome",
+                         ["ok", "death", "timeout", "sync-error", "other"])
+def test_remote_cleanup_requires_ordered_confirmation(
+        monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
+    from tensorrt_llm.executor.mpi_session import RemoteWorkerDeath
+    from tensorrt_llm.executor.worker import _release_megamoe_symm_buffers
+
+    def peer(server: ZeroMqQueue, release: threading.Event) -> None:
+        # Establish the PAIR connection before cleanup, like a running worker.
+        assert server.get(timeout=10).task is abs
+        server.put([1, 1])
+        if outcome == "ok":
+            earlier = server.get(timeout=10)
+            assert earlier.sync and earlier.args == (-5, )
+        cleanup = server.get(timeout=10)
+        assert cleanup.task is _release_megamoe_symm_buffers
+        assert not cleanup.sync
+        ack = server.get(timeout=10)
+        assert ack.sync
+        if outcome == "ok":
+            # Both replies arrive before the earlier caller resumes polling.
+            server.put([5, 5])
+            server.put([ack.task(*ack.args)] * 2)
+            assert server.get(timeout=10).task is dict
+            server.put([{}, {}])
+        elif outcome == "death":
+            server.put(RemoteWorkerDeath("RuntimeError", "release failed"))
+        elif outcome == "sync-error":
+            server.put(RuntimeError("ack failed"))
+        elif outcome == "other":
+            server.put([41, 42])
+        assert release.wait(10)
+        assert not server.poll(0.05)
+
+    with _remote_mpi_pair_session(monkeypatch, peer) as (client, _):
+        _bound_client_poll(monkeypatch, client)
+        assert client.submit_sync(abs, -1) == [1, 1]
+        if outcome == "ok":
+            client.submit(abs, -5, sync=True)
+        receive = client._receive_locked
+
+        def receive_during_cleanup() -> None:
+            assert client._io_lock.locked()
+            assert client.check_worker_error() is None
+            with pytest.raises(RuntimeError, match="cleanup is pending"):
+                client._check_submission_locked()
+            receive()
+
+        monkeypatch.setattr(client, "_receive_locked", receive_during_cleanup)
+        if outcome == "ok":
+            client.submit_cleanup(_release_megamoe_symm_buffers,
+                                  n_workers=2,
+                                  timeout=3)
+            monkeypatch.setattr(client, "_receive_locked", receive)
+            assert client.poll() == [5, 5]
+            assert client.submit_sync(dict) == [{}, {}]
+            return
+        expected = {
+            "death": "release failed",
+            "timeout": "Timed out",
+            "sync-error": "ack failed",
+            "other": "Invalid remote MPI cleanup acknowledgment"
+        }[outcome]
+        error = TimeoutError if outcome == "timeout" else RuntimeError
+        with pytest.raises(error, match=expected):
+            client.submit_cleanup(_release_megamoe_symm_buffers,
+                                  n_workers=2,
+                                  timeout=0.1 if outcome == "timeout" else 3)
+        if outcome == "death":
+            assert "release failed" in str(client.check_worker_error())
+            assert client.check_worker_error() is None
+        elif outcome == "other":
+            assert client.poll() == [41, 42]
+        with pytest.raises(RuntimeError, match="release failed|cleanup"):
+            client.submit(dict)
 
 
 @pytest.mark.cpu_only
@@ -1533,6 +1650,7 @@ def _collect_identities(monkeypatch,
         mpi_pool=types.SimpleNamespace(submit=lambda *args, **kwargs: next(it),
                                        shutdown=lambda wait=True: None),
         submit=lambda task: MpiPoolSession.submit(stand_in, task),
+        _retired=False,
         _submit_lock=threading.Lock(),
         _teardown_unidentified_pool=lambda ids: MpiPoolSession.
         _teardown_unidentified_pool(stand_in, ids),

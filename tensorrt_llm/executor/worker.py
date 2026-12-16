@@ -962,16 +962,23 @@ def worker_main(
         # Classify here: the cause chain and traceback are lost once the
         # exception is pickled to the proxy.
         info = _classify_and_log_startup_error(e)
+        if is_leader:
+            error_msg = (e, traceback.format_exc(), info)
+            if not worker_init_status_queue.notify_with_retry(error_msg):
+                logger.error("Failed to deliver error message to proxy")
+        # A constructor can fail after symmetric allocation but before it
+        # returns a worker that can quiesce the group. Report the original
+        # error above, but do not signal ordinary task completion in that case.
+        if _has_megamoe_symm_buffers():
+            raise RuntimeError(
+                f"Unreleased MegaMoE buffers after rank {mpi_rank()} "
+                f"startup failure: {info.summary}") from e
         if not is_leader:
             # Only the leader has a status queue. The proxy sees a non-leader's
             # failure through the rank's MPI future, or through the launcher,
             # which forwards only the type and message of a raised exception.
             raise wrap_worker_startup_error("Executor worker returned error",
                                             info) from None
-        # Send error message with confirmation
-        error_msg = (e, traceback.format_exc(), info)
-        if not worker_init_status_queue.notify_with_retry(error_msg):
-            logger.error("Failed to deliver error message to proxy")
         return
 
     # The leader sends responses straight to the proxy unless it post-processes

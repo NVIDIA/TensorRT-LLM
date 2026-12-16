@@ -340,18 +340,20 @@ class MpiSession(abc.ABC):
         fut.set_result(None)
         killer.join()
 
-    def release_exit_joins(self):
-        """Mark the worker world dead and release anything that would join it.
+    def release_exit_joins(self) -> None:
+        """Avoid blocking at exit without revoking the owner's right to submit.
 
-        Non-destructive, so it may be called by a component that does not
-        own the session. Must not tear the session down -- only ensure that
-        nothing (interpreter exit, a later blocking ``shutdown()`` by the
-        owner) waits forever on the dead world. Default: no-op.
+        A failed engine need not mean the MPI workers died. Only the owner
+        may shut down the session.
         """
+
+    def retire(self) -> None:
+        """Prevent reuse of a failed worker world without taking ownership."""
+        self.release_exit_joins()
 
     def abandon(self):
         """Tear the session down without waiting on a dead worker world."""
-        self.release_exit_joins()
+        self.retire()
         self.shutdown(wait=False)
 
 
@@ -498,6 +500,7 @@ class _Rank0Dispatcher:
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
+        self.pool_dead = False
         self.executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="MpiCommSessionRank0")
 
@@ -543,6 +546,8 @@ class MpiPoolSession(MpiSession):
         self._env_overrides = dict(env_overrides) if env_overrides else {}
         self._mpi_info = mpi_info
         self._worker_identities: Tuple = ()
+        self._pool_dead = False
+        self._retired = False
         # Keeps the copies of one submission contiguous in the pool's queue.
         self._submit_lock = threading.Lock()
         self.mpi_pool: Optional[MPIPoolExecutor] = None
@@ -566,6 +571,8 @@ class MpiPoolSession(MpiSession):
             One future per worker, in arbitrary order.
         """
         with self._submit_lock:
+            if self._retired:
+                raise RuntimeError("Cannot reuse a failed MPI pool")
             return [
                 self.mpi_pool.submit(_run_on_each_worker, task, *args, **kwargs)
                 for i in range(self.n_workers)
@@ -686,10 +693,14 @@ class MpiPoolSession(MpiSession):
         return RuntimeError(
             "MPI pool manager thread died (worker spawn failed?)")
 
-    def release_exit_joins(self):
+    def release_exit_joins(self) -> None:
+        self._pool_dead = True
         if self.mpi_pool is not None:
             _abandon_mpi_pool_threads(self.mpi_pool)
-        self._pool_dead = True
+
+    def retire(self) -> None:
+        self._retired = True
+        self.release_exit_joins()
 
     def abort(self):
         self.get_comm().Abort(1)
@@ -805,6 +816,8 @@ class MpiCommSession(MpiSession):
         assert self.mpi_pool is not None, 'MPI session not started'
         dispatcher = self._rank0_dispatcher
         with dispatcher.lock:
+            if dispatcher.pool_dead:
+                raise RuntimeError("Cannot reuse a failed MPI pool")
             worker_futures = [
                 self.mpi_pool.submit(_run_on_each_rank, task, *args, **kwargs)
                 for i in range(self.n_workers - 1)
@@ -824,7 +837,26 @@ class MpiCommSession(MpiSession):
         futures = self.submit(task, *args, **kwargs)
         return [future.result() for future in futures]
 
+    @property
+    def _pool_dead(self) -> bool:
+        return (self._rank0_dispatcher is not None
+                and self._rank0_dispatcher.pool_dead)
+
+    def retire(self) -> None:
+        # All COMM_WORLD handles share the dispatcher, including new ones.
+        if self._rank0_dispatcher is not None:
+            self._rank0_dispatcher.pool_dead = True
+        self.release_exit_joins()
+
+    def release_exit_joins(self) -> None:
+        # A borrowed COMM_WORLD pool still needs mpi4py's exit hook to
+        # send the stop sentinel to peers after a task raises.
+        if self.mpi_pool is not None and self.owns_mpi_pool:
+            _abandon_mpi_pool_threads(self.mpi_pool)
+
     def shutdown(self, wait=True):
+        if self._pool_dead:
+            wait = False
         # Only shutdown the mpi_pool if this instance created it
         # For shared global mpi_pool, we don't shut it down
         if self.mpi_pool is not None and self.owns_mpi_pool:
@@ -926,6 +958,9 @@ class RemoteMpiCommSessionClient(MpiSession):
     _global_instance_lock = threading.Lock()
     _worker_death: Optional[RemoteWorkerDeath] = None
     _worker_death_unreported: bool = False
+    _cleanup_pending: bool = False
+    _cleanup_response: object | None = None
+    _sync_replies_due: int = 0
 
     def __new__(cls, addr: str, hmac_key: bytes):
         # Implement singleton pattern to reuse the same client connection
@@ -974,6 +1009,68 @@ class RemoteMpiCommSessionClient(MpiSession):
             self._worker_death = death
             self._worker_death_unreported = True
 
+    def _check_submission_locked(self) -> None:
+        if self._worker_death is not None:
+            raise self._worker_death.to_exception()
+        if self._cleanup_pending:
+            raise RuntimeError("Remote MPI cleanup is pending or failed")
+
+    def retire(self) -> None:
+        # A failed drain may never get far enough to submit the cleanup task.
+        with self._io_lock:
+            self._cleanup_pending = True
+
+    def _receive_locked(self) -> None:
+        """Route one frame in the order the server ran the batches."""
+        msg = self.queue.get()
+        if isinstance(msg, RemoteWorkerDeath):
+            self._record_worker_death_locked(msg)
+        elif self._sync_replies_due:
+            self._sync_replies_due -= 1
+            self._pending_responses.append(msg)
+        elif self._cleanup_pending:
+            self._cleanup_response = msg
+        else:
+            self._pending_responses.append(msg)
+
+    def submit_cleanup(self, task: Callable[[], None], *, n_workers: int,
+                       timeout: float) -> None:
+        """Confirm that every rank finished an asynchronous cleanup task.
+
+        The server runs batches in order. Only a successful cleanup lets
+        the next batch echo the token. On failure, record the worker
+        death for the monitor. Keep the client blocked on any other error.
+        """
+        token = os.urandom(16)
+        deadline = time.monotonic() + timeout
+        with self._io_lock:
+            self._check_submission_locked()
+            self._cleanup_pending = True
+            self.queue.put_nowait(RemoteTask(task, (), {}))
+            self.queue.put_nowait(RemoteTask(bytes, (token, ), {}, sync=True))
+
+        while time.monotonic() < deadline:
+            with self._io_lock:
+                if (self._cleanup_response is None
+                        and self._worker_death is None
+                        and self.queue.poll(0.1)):
+                    self._receive_locked()
+                if self._worker_death is not None:
+                    raise self._worker_death.to_exception()
+                response = self._cleanup_response
+                if response is None:
+                    continue
+                self._cleanup_response = None
+                if isinstance(response, BaseException):
+                    raise response
+                if response != [token] * n_workers:
+                    self._pending_responses.append(response)
+                    raise RuntimeError(
+                        "Invalid remote MPI cleanup acknowledgment")
+                self._cleanup_pending = False
+                return
+        raise TimeoutError("Timed out waiting for remote MPI cleanup")
+
     def submit(self,
                task: Callable[..., T],
                *args,
@@ -1007,13 +1104,13 @@ class RemoteMpiCommSessionClient(MpiSession):
                                  sync=sync,
                                  sys_path=client_sys_path)
         with self._io_lock:
-            if self._worker_death is not None:
-                raise self._worker_death.to_exception()
+            self._check_submission_locked()
         frame = self.queue._prepare_data(remote_task)
         with self._io_lock:
-            if self._worker_death is not None:
-                raise self._worker_death.to_exception()
+            self._check_submission_locked()
             self.queue.send_raw(frame)
+            if sync:
+                self._sync_replies_due += 1
         return []
 
     def submit_sync(self, task, *args, **kwargs) -> List[T]:
@@ -1047,17 +1144,14 @@ class RemoteMpiCommSessionClient(MpiSession):
         if self._is_shutdown:
             return False
         with self._io_lock:
+            if (not self._pending_responses and self._worker_death is None
+                    and self.queue.poll(0.1)):
+                self._receive_locked()
             if self._pending_responses:
                 return self._pending_responses.pop(0)
             if self._worker_death is not None:
                 raise self._worker_death.to_exception()
-            if not self.queue.poll(0.1):
-                return False
-            msg = self.queue.get()
-            if isinstance(msg, RemoteWorkerDeath):
-                self._record_worker_death_locked(msg)
-                raise self._worker_death.to_exception()
-            return msg
+            return False
 
     def check_worker_error(self) -> Optional[BaseException]:
         """Non-blockingly fetch a worker-death notification, if any.
@@ -1072,13 +1166,8 @@ class RemoteMpiCommSessionClient(MpiSession):
         if not self._io_lock.acquire(blocking=False):
             return None
         try:
-            if self._worker_death is None:
-                while self.queue.poll(0):
-                    msg = self.queue.get()
-                    if isinstance(msg, RemoteWorkerDeath):
-                        self._record_worker_death_locked(msg)
-                        break
-                    self._pending_responses.append(msg)
+            while self._worker_death is None and self.queue.poll(0):
+                self._receive_locked()
             if self._worker_death_unreported:
                 self._worker_death_unreported = False
                 return self._worker_death.to_exception()
