@@ -158,7 +158,6 @@ def test_h3_peer_write_multi_host() -> None:
     )
 
 
-@pytest.mark.cpu_only
 def test_gather_query_reports_failing_rank():
     def device_uuid():
         raise RuntimeError("device unavailable")
