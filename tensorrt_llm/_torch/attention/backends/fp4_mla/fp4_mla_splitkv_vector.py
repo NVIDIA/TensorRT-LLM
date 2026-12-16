@@ -73,6 +73,7 @@ def reduce_splitkv_vector(
     assert maxima.shape == sums.shape == (splits * queries, 128)
     assert output.shape[0] == queries and output.shape[2] == 512
     assert tile_columns in (64, 128, 256, 512)
+    query_stride, head_stride, column_stride = output.stride()
     _reduce_splitkv_vector_kernel[(queries * output.shape[1], triton.cdiv(512, tile_columns))](
         partial,
         maxima,
@@ -83,7 +84,9 @@ def reduce_splitkv_vector(
         queries,
         output.shape[1],
         splits,
-        *output.stride(),
+        query_stride,
+        head_stride,
+        column_stride,
         softmax_scale_log2,
         output_scale,
         triton.next_power_of_2(splits),
