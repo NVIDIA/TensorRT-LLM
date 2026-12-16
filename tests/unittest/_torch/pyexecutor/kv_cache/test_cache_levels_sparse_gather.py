@@ -206,10 +206,12 @@ def test_dsv4_selected_rows_come_from_the_level_of_their_block(generation):
         rows_per_page=rows_per_page,
         row_offsets={layer_id: row_offset},
         rows_per_block={layer_id: rows},
+        num_pool_rows=num_slots * rows_per_page,
     )
     batch = object.__new__(sparse.Dsv4CacheLevelsBatch)
     batch.reader = SimpleNamespace(layout=layout, views={}, pool_bytes=lambda: pool)
     batch.block_table = table1.cuda()
+    batch._generation_scratches = {}
     batch.gen_has_level1 = batch.ctx_has_level1 = True
     raw_tokens = 2 * blocks * rows * ratio
     metadata = SimpleNamespace(

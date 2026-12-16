@@ -141,9 +141,9 @@ class CacheLevelsRuntime:
             if dst_idx == 0:
                 peer_cache.pop(rid, None)
             else:
-                c_lv, c_slot = peer_cache[rid]
-                c_lv[moved_blocks] = dst_idx
-                c_slot[moved_blocks] = -1
+                cached_levels, cached_slots = peer_cache[rid]
+                cached_levels[moved_blocks] = dst_idx
+                cached_slots[moved_blocks] = -1
 
         if not shared:
             moved, retry = manager.impl.transfer_blocks([kv_cache], [list(blocks)], dst_level)[0]
@@ -154,7 +154,7 @@ class CacheLevelsRuntime:
         if peer_cache is not None and request_id not in peer_cache:
             peer_cache[request_id] = (own_lv.copy(), own_slot.copy())
         shared_arr = np.asarray(shared, dtype=np.intp)
-        own_lv_s, own_slot_s = own_lv[shared_arr], own_slot[shared_arr]
+        shared_levels, shared_slots = own_lv[shared_arr], own_slot[shared_arr]
         shared_min = int(shared_arr.min())
         busy: set = set()
         others: Dict[int, List[int]] = {}
@@ -165,39 +165,42 @@ class CacheLevelsRuntime:
             cached = peer_cache.get(other_id) if peer_cache is not None else None
             if cached is None:
                 theirs = other.get_page_info(group)
-                t_lv = np.array(theirs["level"], copy=True)
-                t_slot = np.array(theirs["slot"], copy=True)
+                peer_levels = np.array(theirs["level"], copy=True)
+                peer_slots = np.array(theirs["slot"], copy=True)
                 if peer_cache is not None:
-                    peer_cache[other_id] = (t_lv, t_slot)
+                    peer_cache[other_id] = (peer_levels, peer_slots)
             else:
-                t_lv, t_slot = cached
-            n_t = len(t_lv)
-            if n_t <= shared_min:
+                peer_levels, peer_slots = cached
+            peer_block_count = len(peer_levels)
+            if peer_block_count <= shared_min:
                 continue
-            in_bounds = shared_arr < n_t
-            sb = shared_arr[in_bounds]
-            matched = sb[(t_lv[sb] == own_lv_s[in_bounds]) & (t_slot[sb] == own_slot_s[in_bounds])]
+            in_bounds = shared_arr < peer_block_count
+            shared_blocks = shared_arr[in_bounds]
+            matched = shared_blocks[
+                (peer_levels[shared_blocks] == shared_levels[in_bounds])
+                & (peer_slots[shared_blocks] == shared_slots[in_bounds])
+            ]
             if matched.size:
                 if other_id in held:
                     busy.update(matched.tolist())
                 else:
                     others[int(other_id)] = matched.tolist()
-        handed = [b for b in blocks if b not in busy]
-        if not handed:
+        movable_blocks = [b for b in blocks if b not in busy]
+        if not movable_blocks:
             return [], True
-        caches, cache_ids, lists = [kv_cache], [request_id], [handed]
-        for other_id, named in others.items():
-            clean = [b for b in named if b not in busy] if busy else named
-            if clean:
+        caches, cache_ids, lists = [kv_cache], [request_id], [movable_blocks]
+        for other_id, peer_blocks in others.items():
+            unblocked_blocks = [b for b in peer_blocks if b not in busy] if busy else peer_blocks
+            if unblocked_blocks:
                 caches.append(manager.kv_cache_map[other_id])
                 cache_ids.append(other_id)
-                lists.append(clean)
+                lists.append(unblocked_blocks)
         all_results = manager.impl.transfer_blocks(caches, lists, dst_level)
-        moved0, retry0 = all_results[0]
+        owner_moves, owner_retry = all_results[0]
         if peer_cache is not None:
             for rid, (moved_r, _) in zip(cache_ids, all_results):
                 _update_peer_cache(rid, moved_r)
-        return list(moved0), bool(retry0 or busy)
+        return list(owner_moves), bool(owner_retry or busy)
 
     def set_pressure_target(
         self, request: object, blocks: Sequence[int], level: Optional[str], layer_groups

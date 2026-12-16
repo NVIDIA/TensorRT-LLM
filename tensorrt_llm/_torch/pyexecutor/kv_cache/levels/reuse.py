@@ -51,11 +51,11 @@ def _gpu_lo_cut(
         demand = [0] * blocks
         for g in groups:
             info = kv_cache.get_page_info(g)
-            for b, (lv, res) in enumerate(
+            for block_idx, (level, restore_level) in enumerate(
                 zip(info["level"][:blocks].tolist(), info["restore_level"][:blocks].tolist())
             ):
-                if lv > 0 and res == enc_level:
-                    demand[b] += 1
+                if level > 0 and restore_level == enc_level:
+                    demand[block_idx] += 1
         cut_block = _prefix_cut_block(demand, limit)
         if cut_block is not None:
             cut_tokens = cut_block * per_block
@@ -92,13 +92,13 @@ def reuse_fit_cut(
         incoming = [0] * blocks
         for g in groups:
             info = kv_cache.get_page_info(g)
-            for b, (lv, res) in enumerate(
+            for block_idx, (level, restore_level) in enumerate(
                 zip(info["level"][:blocks].tolist(), info["restore_level"][:blocks].tolist())
             ):
-                if lv == enc_level:
+                if level == enc_level:
                     in_level1 += 1
-                elif lv > 0 and res == enc_level:
-                    incoming[b] += 1
+                elif level > 0 and restore_level == enc_level:
+                    incoming[block_idx] += 1
         cut_block = (
             _prefix_cut_block(incoming, max(0, avail1 - in_level1)) if sum(incoming) else None
         )
@@ -138,11 +138,11 @@ def reuse_cut(manager: "KVCacheManagerV2", kv_cache: object) -> Optional[int]:
         info = kv_cache.get_page_info(g)
         if block >= len(info["level"]):
             continue
-        lv = int(info["level"][block])
+        level = int(info["level"][block])
         if (
-            lv > 0
+            level > 0
             and bool(info["committed"][block])
-            and cfg_levels[lv].codec_index is not None
+            and cfg_levels[level].codec_index is not None
             and int(info["restore_level"][block]) != 0
         ):
             return block * per_block

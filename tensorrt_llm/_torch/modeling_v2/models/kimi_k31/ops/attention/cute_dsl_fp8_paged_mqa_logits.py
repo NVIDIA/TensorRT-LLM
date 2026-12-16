@@ -488,10 +488,9 @@ def cute_dsl_fp8_paged_mqa_logits_dual(
         and resolved_atom == next_n
         and next_n * num_heads <= MAX_N_TILE
     )
-    return _dsl_ops.CuteDSLPagedMQALogitsDualRunner.forward(
+    return _dsl_ops.CuteDSLPagedMQALogitsRunner.forward(
         q,
         kv_cache_hi,
-        kv_cache_lo,
         weights,
         context_lens,
         block_table,
@@ -499,6 +498,7 @@ def cute_dsl_fp8_paged_mqa_logits_dual(
         max_context_len,
         num_next_n_atoms=num_next_n_atoms,
         atom=None if use_pdl else resolved_atom,
+        kv_fused_lo=kv_cache_lo,
         out=out,
         pdl=use_pdl,
     )

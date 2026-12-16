@@ -44,6 +44,9 @@ _GATHER_BLOCKS_PER_SM = 8
 _GATHER_COOP_TILE_PAIRS = 8
 _FMHA_SELECTION_PAD_ROWS = 4
 _FALLBACK_CHUNK_ROWS = 8192
+_SOURCE_NONE = 0
+_SOURCE_LEVEL0 = 1
+_SOURCE_LEVEL1 = 2
 
 _cutlass: Any = None
 _cute: Any = None
@@ -292,12 +295,14 @@ def _load_sparse_gather_kernel_class() -> Optional[type]:
             compact_addr,
             index_row_stride,
             index_col_stride,
+            level0_table_rows,
             level0_table_row_stride,
             level0_table_col_stride,
             level0_table_cols,
             level0_page_row_stride,
             level0_layer_row_offset,
             level0_pool_rows,
+            level1_table_rows,
             level1_table_row_stride,
             level1_table_col_stride,
             level1_table_cols,
@@ -320,7 +325,7 @@ def _load_sparse_gather_kernel_class() -> Optional[type]:
                 + (Int64(query_row) * index_row_stride + Int64(col) * index_col_stride) * Int64(4)
             )
             req_idx = load_global_int32(requests_addr + Int64(query_row) * Int64(4))
-            source_level, global_row, compact_value = Int32(0), Int64(0), Int32(-1)
+            source_level, global_row, compact_value = Int32(_SOURCE_NONE), Int64(0), Int32(-1)
             if (token_pos >= Int32(0)) & (req_idx >= Int32(0)):
                 block_idx = token_pos // rows_per_block
                 block_offset = token_pos - block_idx * rows_per_block
@@ -333,12 +338,12 @@ def _load_sparse_gather_kernel_class() -> Optional[type]:
                         )
                         * Int64(4)
                     )
-                    if block_idx < level0_table_cols
+                    if (req_idx < level0_table_rows) & (block_idx < level0_table_cols)
                     else Int32(-1)
                 )
                 slot1 = Int32(-1)
                 if cutlass.const_expr(self.has_level1):
-                    if block_idx < level1_table_cols:
+                    if (req_idx < level1_table_rows) & (block_idx < level1_table_cols):
                         slot1 = load_global_int32(
                             level1_table_addr
                             + (
@@ -354,7 +359,11 @@ def _load_sparse_gather_kernel_class() -> Optional[type]:
                         + Int64(block_offset)
                     )
                     if row0 < level0_pool_rows:
-                        source_level, global_row, compact_value = Int32(1), row0, pair_idx
+                        source_level, global_row, compact_value = (
+                            Int32(_SOURCE_LEVEL0),
+                            row0,
+                            pair_idx,
+                        )
                 elif cutlass.const_expr(self.has_level1):
                     if slot1 >= Int32(0):
                         row1 = (
@@ -363,7 +372,11 @@ def _load_sparse_gather_kernel_class() -> Optional[type]:
                             + Int64(block_offset)
                         )
                         if row1 < level1_pool_rows:
-                            source_level, global_row, compact_value = Int32(2), row1, pair_idx
+                            source_level, global_row, compact_value = (
+                                Int32(_SOURCE_LEVEL1),
+                                row1,
+                                pair_idx,
+                            )
             store_global_int32(out_compact_addr, compact_value)
             return source_level, Int32(global_row), Int32(global_row >> Int64(32))
 
@@ -481,12 +494,14 @@ def _load_sparse_gather_kernel_class() -> Optional[type]:
                             compact_addr,
                             index_row_stride,
                             index_col_stride,
+                            Int32(level0_table.shape[0]),
                             level0_table_row_stride,
                             level0_table_col_stride,
                             level0_table_cols,
                             level0_page_row_stride,
                             level0_layer_row_offset,
                             level0_pool_rows,
+                            Int32(level1_table.shape[0]),
                             level1_table_row_stride,
                             level1_table_col_stride,
                             level1_table_cols,
@@ -506,7 +521,7 @@ def _load_sparse_gather_kernel_class() -> Optional[type]:
                         Int64(row_low) & Int64(0xFFFFFFFF)
                     )
                     pair_idx = tile_start + Int32(offset_in_tile)
-                    if source_level == Int32(1):
+                    if source_level == Int32(_SOURCE_LEVEL0):
                         self._copy_or_dequantize_row(
                             False,
                             level0_pool_addr,
@@ -518,7 +533,7 @@ def _load_sparse_gather_kernel_class() -> Optional[type]:
                             lane_byte_offset_16,
                             scale_byte_offset,
                         )
-                    elif source_level == Int32(2):
+                    elif source_level == Int32(_SOURCE_LEVEL1):
                         if cutlass.const_expr(self.has_level1):
                             self._copy_or_dequantize_row(
                                 True,
@@ -707,14 +722,6 @@ class CacheLevelsBatch:
     def needs_gather(self, is_generation: bool) -> bool:
         return self._reads_level1(self.gen_has_level1 if is_generation else self.ctx_has_level1)
 
-    def _level1_pool_rows(self) -> int:
-        return getattr(
-            self.reader.layout,
-            "num_pool_rows",
-            self.reader.pool_bytes().numel()
-            // getattr(self.reader.layout, "record_bytes", DSV4_RECORD_BYTES),
-        )
-
     def _gather_generation_rows(
         self,
         requests: torch.Tensor,
@@ -746,12 +753,16 @@ class CacheLevelsBatch:
             and scratch_bytes.is_contiguous()
             and compact_indices.stride(1) == 1
         ):
-            from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import _get_num_sms
-
-            tile_pairs = _GATHER_COOP_TILE_PAIRS if num_pairs >= _GATHER_MIN_COOP_PAIRS else 1
-            compiled = _compile_sparse_gather_kernel(
-                record_format, has_level1, tile_pairs, _get_num_sms()
-            )
+            if _load_sparse_gather_kernel_class() is not None:
+                device_sms = int(
+                    torch.cuda.get_device_properties(indices.device).multi_processor_count
+                )
+                tile_pairs = _GATHER_COOP_TILE_PAIRS if num_pairs >= _GATHER_MIN_COOP_PAIRS else 1
+                compiled = _compile_sparse_gather_kernel(
+                    record_format, has_level1, tile_pairs, device_sms
+                )
+            else:
+                compiled = None
             if compiled is not None:
                 compiled(
                     requests,
@@ -803,7 +814,7 @@ class CacheLevelsBatch:
             valid |= (
                 (indices.reshape(-1) >= 0)
                 & (flat_rows1 >= 0)
-                & (flat_rows1 < self._level1_pool_rows())
+                & (flat_rows1 < self.reader.layout.num_pool_rows)
             )
         _copy_rows_by_index(flat_rows0, level0_pool, scratch)
         pair_ids = torch.arange(num_pairs, dtype=torch.int32, device=indices.device).view(
@@ -916,8 +927,9 @@ class CacheLevelsBatch:
         if not self._reads_level1(has_level1):
             return rows0, None
         table1, row_offset = level1_spec
+        invalid_level1_request = ((requests < 0) | (requests >= table1.shape[0])).unsqueeze(1)
         rows1 = convert(
-            safe_requests.clamp(0, max(0, table1.shape[0] - 1)),
+            requests.clamp(0, max(0, table1.shape[0] - 1)),
             table1,
             indices,
             rows_per_block,
@@ -925,7 +937,7 @@ class CacheLevelsBatch:
             self.reader.layout.rows_per_page,
             row_offset // rows_per_block,
         )
-        return rows0, torch.where(invalid_request, -1, rows1)
+        return rows0, torch.where(invalid_level1_request, -1, rows1)
 
     def _fill_selected(
         self,
@@ -975,7 +987,7 @@ class CacheLevelsBatch:
             src1 = torch.full_like(src0, -1)
             src1.scatter_(0, scratch_row, rows1.view(-1))
             self._decode_level1(src1[:capacity].view(capacity, 1), scratch)
-            found |= (src1 >= 0) & (src1 < self._level1_pool_rows())
+            found |= (src1 >= 0) & (src1 < self.reader.layout.num_pool_rows)
         _copy_rows_by_index(src0[:capacity], level0_pool, scratch)
         return torch.where(found[scratch_row].view_as(valid), compact, -1), scratch
 
@@ -1205,7 +1217,7 @@ class Dsv4CacheLevelsBatch(CacheLevelsBatch):
                 NVFP4_SCRATCH_TAIL_ROWS,
             )
 
-            scratches = self.__dict__.setdefault("_generation_scratches", {})
+            scratches = self._generation_scratches
             scratch = scratches.get(compress_ratio)
             if (
                 scratch is None

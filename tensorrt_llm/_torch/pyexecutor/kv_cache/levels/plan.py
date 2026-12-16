@@ -251,15 +251,16 @@ def _mixed_gpu_share(manager: object, choice: LevelChoice) -> Tuple[float, Optio
 def _shares(
     manager: object, choice: LevelChoice, method: Optional[object]
 ) -> Tuple[Dict[str, Tuple[float, bool]], Optional[int]]:
-    written = getattr(manager._cache_levels_kv_cache_config, "cache_levels", None)
-    given = {
-        k: float(getattr(written, SHARE_FIELD.format(k)))
+    configured_shares = getattr(manager._cache_levels_kv_cache_config, "cache_levels", None)
+    explicit_shares = {
+        k: float(getattr(configured_shares, SHARE_FIELD.format(k)))
         for k in TIER_KEYS
-        if written is not None and getattr(written, SHARE_FIELD.format(k), None) is not None
+        if configured_shares is not None
+        and getattr(configured_shares, SHARE_FIELD.format(k), None) is not None
     }
-    if not choice.gpu_lo and given.get("gpu"):
+    if not choice.gpu_lo and explicit_shares.get("gpu"):
         raise ValueError(
-            f"{SHARE_FIELD.format('gpu')}={given['gpu']:g} requires an encoded GPU level"
+            f"{SHARE_FIELD.format('gpu')}={explicit_shares['gpu']:g} requires an encoded GPU level"
         )
     method_shares = (
         {
@@ -269,13 +270,13 @@ def _shares(
         if method is not None and hasattr(method, "level_shares")
         else {}
     )
-    if choice.feature == COLD_PAGE and "host" in given and "disk" not in given:
-        method_shares["disk"] = given["host"]
+    if choice.feature == COLD_PAGE and "host" in explicit_shares and "disk" not in explicit_shares:
+        method_shares["disk"] = explicit_shares["host"]
     shares: Dict[str, Tuple[float, bool]] = {}
     hot_window_blocks: Optional[int] = None
     for idx, key in enumerate(TIER_KEYS):
-        if key in given:
-            val, explicit = given[key], True
+        if key in explicit_shares:
+            val, explicit = explicit_shares[key], True
         elif key in method_shares:
             val, explicit = method_shares[key], False
         elif key == "gpu":
@@ -343,34 +344,34 @@ def _populate_routes(
 ) -> list:
     n = len(tiers)
     keys = [_tier_key(t.tier) for t in tiers]
-    enc = [t.codec_index is not None for t in tiers]
-    gpu_lo = next((i for i in range(1, n) if keys[i] == "gpu" and enc[i]), None)
-    host_hi = next((i for i in range(1, n) if keys[i] == "host" and not enc[i]), None)
-    host_lo = next((i for i in range(1, n) if keys[i] == "host" and enc[i]), None)
-    disk_lo = next((i for i in range(1, n) if keys[i] == "disk" and enc[i]), None)
+    is_encoded = [t.codec_index is not None for t in tiers]
+    gpu_lo = next((i for i in range(1, n) if keys[i] == "gpu" and is_encoded[i]), None)
+    host_hi = next((i for i in range(1, n) if keys[i] == "host" and not is_encoded[i]), None)
+    host_lo = next((i for i in range(1, n) if keys[i] == "host" and is_encoded[i]), None)
+    disk_lo = next((i for i in range(1, n) if keys[i] == "disk" and is_encoded[i]), None)
 
     for s in range(n):
         tiers[s].evict = (
-            [next(d for d in range(s + 1, n) if enc[d] == enc[s])]
-            if any(enc[d] == enc[s] for d in range(s + 1, n))
+            [next(d for d in range(s + 1, n) if is_encoded[d] == is_encoded[s])]
+            if any(is_encoded[d] == is_encoded[s] for d in range(s + 1, n))
             else []
         )
         restore, transfer = [], []
         for d in range(s):
-            if d == 0 and not enc[s]:
+            if d == 0 and not is_encoded[s]:
                 restore.append(0)
-            elif enc[s] == enc[d]:
-                if keys[d] == "gpu" and enc[d]:
+            elif is_encoded[s] == is_encoded[d]:
+                if keys[d] == "gpu" and is_encoded[d]:
                     restore.insert(0, d)
                 elif keys[s] != "gpu" and keys[d] != "gpu":
                     transfer.append(d)
         tiers[s].restore, tiers[s].transfer = restore, transfer
 
-    high_below = [i for i in range(1, n) if not enc[i]]
+    high_below = [i for i in range(1, n) if not is_encoded[i]]
     if choice.feature == MIXED_DTYPE:
         if gpu_lo is not None:
             tiers[0].transfer = [gpu_lo]
-            if any(enc[i] and keys[i] != "gpu" for i in range(1, n)) and not high_below:
+            if any(is_encoded[i] and keys[i] != "gpu" for i in range(1, n)) and not high_below:
                 tiers[0].evict = [gpu_lo]
     elif choice.gpu_lo:
         tiers[0].evict = [i for i in (gpu_lo, host_hi) if i is not None]
@@ -392,7 +393,7 @@ def _populate_routes(
         if not any(
             dst in tiers[src].evict or dst in tiers[src].transfer for src in range(n) if src != dst
         ):
-            suffix = "lo" if enc[dst] else "hi"
+            suffix = "lo" if is_encoded[dst] else "hi"
             raise ValueError(
                 f"{choice.configuration}: cache level {dst} ({keys[dst]}.{suffix}) has no incoming route"
             )
@@ -495,7 +496,7 @@ def plan_layer_group_skips(manager: object, config: object, main_tiers: Sequence
         ),
         None,
     )
-    unread: List[int] = []
+    native_only_groups: List[int] = []
     skipped: Optional[List[List[int]]] = None
 
     if gpu_lo is not None:
@@ -508,7 +509,7 @@ def plan_layer_group_skips(manager: object, config: object, main_tiers: Sequence
                     f"Cache levels: groups {skip} keep slots at level {gpu_lo} (no host/disk below)"
                 )
             else:
-                unread = skip
+                native_only_groups = skip
                 skipped = [
                     list(skip)
                     if (i == gpu_lo or (i > 0 and _tier_key(t.tier) != "gpu" and i not in chain))
@@ -540,7 +541,9 @@ def plan_layer_group_skips(manager: object, config: object, main_tiers: Sequence
         return
 
     count = len(group_layouts)
-    unquantized = bool(unread) and choice.feature == COLD_PAGE and (choice.gpu_lo or has_window)
+    needs_native_host = (
+        bool(native_only_groups) and choice.feature == COLD_PAGE and (choice.gpu_lo or has_window)
+    )
     extra_restore = (
         [
             i
@@ -550,7 +553,7 @@ def plan_layer_group_skips(manager: object, config: object, main_tiers: Sequence
             and 0 not in tiers[i].restore
         ]
         if (
-            unread
+            native_only_groups
             and gpu_lo is not None
             and tiers[0].evict
             and tiers[0].evict[0] == gpu_lo
@@ -566,15 +569,17 @@ def plan_layer_group_skips(manager: object, config: object, main_tiers: Sequence
         )
         is not None
     )
-    if unquantized and not pinned and getattr(method, "cold_page_v2", False):
+    if needs_native_host and not pinned and getattr(method, "cold_page_v2", False):
         typical = int(method._typical_request(manager)[0]) if method is not None else 0
         blocks = max(1, -(-typical // max(1, int(manager.tokens_per_block))))
         weights = [
             (blocks if info.full_history else 1) * int(info.native_page_bytes)
             for info in group_layouts
         ]
-        hi_w = sum(weights[g] for g in unread)
-        lo_w = LOW_PAGE_PER_HIGH_PAGE * sum(w for g, w in enumerate(weights) if g not in unread)
+        hi_w = sum(weights[g] for g in native_only_groups)
+        lo_w = LOW_PAGE_PER_HIGH_PAGE * sum(
+            w for g, w in enumerate(weights) if g not in native_only_groups
+        )
         share = hi_w / (hi_w + lo_w) if hi_w + lo_w > 0 else None
         if share:
             new_shares = {
@@ -592,11 +597,13 @@ def plan_layer_group_skips(manager: object, config: object, main_tiers: Sequence
             if any(_tier_key(t.tier) == "host" and t.codec_index is None for t in tiers):
                 extra_restore = []
 
-    if unquantized and any(_tier_key(t.tier) == "host" and t.codec_index is None for t in tiers):
+    if needs_native_host and any(
+        _tier_key(t.tier) == "host" and t.codec_index is None for t in tiers
+    ):
         keep_read_high = bool(getattr(manager, "_has_recurrent_state", False))
-        read_groups = [g for g in range(count) if g not in unread]
+        read_groups = [g for g in range(count) if g not in native_only_groups]
         skipped = [
-            list(unread)
+            list(native_only_groups)
             if (lv and t.codec_index is not None)
             else (read_groups if (lv and _tier_key(t.tier) != "gpu" and not keep_read_high) else [])
             for lv, t in enumerate(tiers)

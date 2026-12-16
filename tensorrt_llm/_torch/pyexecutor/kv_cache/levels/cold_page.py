@@ -47,7 +47,7 @@ class ColdPage(KVCacheCompressionManager):
         self.first_blocks = 0
         self.keep_last = self.last_n
         self._marked_groups: List[int] = []
-        self._tail: Dict[int, Tuple[range, range]] = {}
+        self._marked_windows: Dict[int, Tuple[range, range]] = {}
         self._synced: Dict[int, Tuple[range, range, range, int]] = {}
 
     def _typical_request(self, manager: "KVCacheManagerV2") -> Tuple[int, str]:
@@ -178,7 +178,7 @@ class ColdPage(KVCacheCompressionManager):
             )
 
     def forget_request(self, request_id: int) -> None:
-        self._tail.pop(int(request_id), None)
+        self._marked_windows.pop(int(request_id), None)
         self._synced.pop(int(request_id), None)
 
     def _sync(self, request: object, computed_tokens: int = 0) -> None:
@@ -197,12 +197,12 @@ class ColdPage(KVCacheCompressionManager):
             commit = range(c_start, max(c_start, min(tail_start, -(-committed // per_block))))
         else:
             commit = range(tail_start, tail_start)
-        ver = int(kv_cache.page_storage_version)
-        sig = (head, commit, tail, ver)
-        if ver >= 0 and self._synced.get(request_id) == sig:
+        storage_version = int(kv_cache.page_storage_version)
+        window_signature = (head, commit, tail, storage_version)
+        if storage_version >= 0 and self._synced.get(request_id) == window_signature:
             return
         first = commit.start if len(commit) else tail.start
-        seen = self._tail.get(request_id)
+        seen = self._marked_windows.get(request_id)
         if seen is None:
             stale = [b for b in range(head_stop, tail_start) if b not in commit]
         else:
@@ -217,12 +217,12 @@ class ColdPage(KVCacheCompressionManager):
         kept = [*head, *commit, *tail]
         if kept:
             levels.set_pressure_target(request_id, kept, HOST_HI, self._marked_groups)
-        self._tail[request_id] = (commit, tail)
-        if ver >= 0:
-            self._synced[request_id] = sig
+        self._marked_windows[request_id] = (commit, tail)
+        if storage_version >= 0:
+            self._synced[request_id] = window_signature
         if stale:
             cleared = set(stale)
-            for other, (o_commit, o_tail) in self._tail.items():
+            for other, (o_commit, o_tail) in self._marked_windows.items():
                 if other == request_id:
                     continue
                 needed = [

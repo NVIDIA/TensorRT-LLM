@@ -463,24 +463,24 @@ class ColdPageCodecProvider:
         self, cold_pages: np.ndarray, hot_slots: np.ndarray, device: torch.device
     ) -> tuple[torch.Tensor, torch.Tensor]:
         n = len(cold_pages)
-        buf = ev = None
+        pinned_indices = copy_done = None
         for i, (cached_buf, cached_event) in enumerate(self._pinned_pool):
             if cached_buf.shape[1] >= n and cached_event.query():
-                buf, ev = self._pinned_pool.pop(i)
+                pinned_indices, copy_done = self._pinned_pool.pop(i)
                 break
-        if buf is None:
-            buf, ev = (
+        if pinned_indices is None:
+            pinned_indices, copy_done = (
                 torch.empty((2, max(n, 256)), dtype=torch.int64, pin_memory=prefer_pinned()),
                 torch.cuda.Event(),
             )
-        view = buf[:, :n]
+        view = pinned_indices[:, :n]
         view[0].copy_(torch.from_numpy(cold_pages))
         view[1].copy_(torch.from_numpy(hot_slots))
-        dev = view.to(device, non_blocking=True)
-        ev.record(torch.cuda.current_stream(device))
+        device_indices = view.to(device, non_blocking=True)
+        copy_done.record(torch.cuda.current_stream(device))
         if len(self._pinned_pool) < 8:
-            self._pinned_pool.append((buf, ev))
-        return dev[0], dev[1]
+            self._pinned_pool.append((pinned_indices, copy_done))
+        return device_indices[0], device_indices[1]
 
     def _copy_regions_parallel(
         self,

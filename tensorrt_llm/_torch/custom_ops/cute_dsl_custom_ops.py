@@ -10025,17 +10025,15 @@ if IS_CUTLASS_DSL_AVAILABLE:
             logits_fake = cute.runtime.make_fake_tensor(
                 to_cutlass[output_dtype], (cute.sym_int(), cute.sym_int()),
                 stride=(cute.sym_int64(), 1))
-            bt_fake = cute.runtime.make_fake_compact_tensor(
+            block_table_fake = cute.runtime.make_fake_compact_tensor(
                 cutlass.Int32, (sym_batch, cute.sym_int()), stride_order=(1, 0))
-            cl_fake = cute.runtime.make_fake_compact_tensor(cutlass.Int32,
-                                                            (sym_batch, ),
-                                                            stride_order=(0, ))
-            sm_fake = cute.runtime.make_fake_compact_tensor(cutlass.Int32,
-                                                            (cute.sym_int(), 2),
-                                                            stride_order=(1, 0))
+            context_lens_fake = cute.runtime.make_fake_compact_tensor(
+                cutlass.Int32, (sym_batch, ), stride_order=(0, ))
+            schedule_fake = cute.runtime.make_fake_compact_tensor(
+                cutlass.Int32, (cute.sym_int(), 2), stride_order=(1, 0))
             fake_stream = cute.runtime.make_fake_stream(
                 use_tvm_ffi_env_stream=True)
-            k_kwargs = dict(
+            kernel_kwargs = dict(
                 block_kv=compute_block_kv,
                 phys_block_kv=phys_block_kv,
                 num_heads=num_heads,
@@ -10055,16 +10053,18 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 kv_lo_fake = cute.runtime.make_fake_tensor(
                     cutlass.Uint8, (cute.sym_int(), block_bytes),
                     stride=(cute.sym_int64(), 1))
-                kernel = FP8MQALogitsDualPoolKernel(**k_kwargs, pdl=pdl)
+                kernel = FP8MQALogitsDualPoolKernel(**kernel_kwargs, pdl=pdl)
                 compile_args = (kv_fake, kv_lo_fake, q_fake, w_fake,
-                                logits_fake, bt_fake, cl_fake, sm_fake,
+                                logits_fake, block_table_fake,
+                                context_lens_fake, schedule_fake,
                                 cutlass.Int32(1), cutlass.Int32(1),
                                 cutlass.Int32(1), fake_stream)
             else:
-                kernel = FP8MQALogitsKernel(**k_kwargs)
-                compile_args = (kv_fake, q_fake, w_fake, logits_fake, bt_fake,
-                                cl_fake, sm_fake, cutlass.Int32(1),
-                                cutlass.Int32(1), fake_stream)
+                kernel = FP8MQALogitsKernel(**kernel_kwargs)
+                compile_args = (kv_fake, q_fake, w_fake, logits_fake,
+                                block_table_fake,
+                                context_lens_fake, schedule_fake,
+                                cutlass.Int32(1), cutlass.Int32(1), fake_stream)
             cls.kernel_cache[key] = cute.compile(kernel,
                                                  *compile_args,
                                                  options="--enable-tvm-ffi")
@@ -10170,46 +10170,6 @@ if IS_CUTLASS_DSL_AVAILABLE:
                          context_lens, schedule_meta, num_phys_hi, exp_B)
             return logits
 
-    class CuteDSLPagedMQALogitsDualRunner:
-        """Dual-pool single-pass entry point delegating to ``CuteDSLPagedMQALogitsRunner``."""
-
-        @classmethod
-        def forward(cls,
-                    q,
-                    kv_fused_hi,
-                    kv_fused_lo,
-                    weights,
-                    context_lens,
-                    block_table,
-                    schedule_meta,
-                    max_context_len,
-                    num_epi_subtiles=1,
-                    epi_dtype=torch.float32,
-                    acc_dtype=torch.float32,
-                    output_dtype=torch.float32,
-                    num_next_n_atoms=1,
-                    atom=None,
-                    out=None,
-                    pdl=False):
-            return CuteDSLPagedMQALogitsRunner.forward(
-                q,
-                kv_fused_hi,
-                weights,
-                context_lens,
-                block_table,
-                schedule_meta,
-                max_context_len,
-                num_epi_subtiles=num_epi_subtiles,
-                epi_dtype=epi_dtype,
-                acc_dtype=acc_dtype,
-                output_dtype=output_dtype,
-                num_next_n_atoms=num_next_n_atoms,
-                atom=atom,
-                kv_fused_lo=kv_fused_lo,
-                out=out,
-                pdl=pdl,
-            )
-
     @fast_custom_op("trtllm::cute_dsl_fp8_paged_mqa_logits", mutates_args=())
     def cute_dsl_fp8_paged_mqa_logits(
         q: torch.Tensor,
@@ -10307,10 +10267,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 f"CuteDSL: SM version {get_sm_version()} is not supported. "
                 f"CuteDSL FP8 Dual-Pool Paged MQA Logits only supports SM 100 family."
             )
-        return CuteDSLPagedMQALogitsDualRunner.forward(
+        return CuteDSLPagedMQALogitsRunner.forward(
             q,
             kv_fused_hi,
-            kv_fused_lo,
             weights,
             context_lens,
             block_table,
@@ -10321,7 +10280,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             acc_dtype=acc_dtype,
             output_dtype=output_dtype,
             num_next_n_atoms=num_next_n_atoms,
-            atom=atom)
+            atom=atom,
+            kv_fused_lo=kv_fused_lo)
 
     @torch.library.register_fake("trtllm::cute_dsl_fp8_paged_mqa_logits_dual")
     def _(
@@ -10423,7 +10383,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 cute_dtype, (cute.sym_int(), page_size, head_dim),
                 stride=(_sym_stride(), _sym_stride(), 1))
 
-            bt_fake = cute.runtime.make_fake_compact_tensor(
+            block_table_fake = cute.runtime.make_fake_compact_tensor(
                 cutlass.Int32, (sym_batch, cute.sym_int()), stride_order=(1, 0))
 
             # Every stride is symbolic because production passes a transposed
@@ -10451,7 +10411,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 kernel,
                 q_fake,
                 k_fake,
-                bt_fake,
+                block_table_fake,
                 score_fake,
                 sl_fake,
                 fake_stream,
@@ -13550,21 +13510,19 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
             if row_heads:
                 # Split rows read each request's first-row page table in place.
-                bt_fake = cute.runtime.make_fake_tensor(
+                block_table_fake = cute.runtime.make_fake_tensor(
                     cutlass.Int32, (sym_batch, max_blocks_per_seq),
                     stride=(cute.sym_int64(), 1))
             else:
-                bt_fake = cute.runtime.make_fake_compact_tensor(
+                block_table_fake = cute.runtime.make_fake_compact_tensor(
                     cutlass.Int32, (sym_batch, max_blocks_per_seq),
                     stride_order=(1, 0))
 
-            cl_fake = cute.runtime.make_fake_compact_tensor(cutlass.Int32,
-                                                            (sym_batch, ),
-                                                            stride_order=(0, ))
+            context_lens_fake = cute.runtime.make_fake_compact_tensor(
+                cutlass.Int32, (sym_batch, ), stride_order=(0, ))
 
-            sm_fake = cute.runtime.make_fake_compact_tensor(cutlass.Int32,
-                                                            (num_ctas, 2),
-                                                            stride_order=(1, 0))
+            schedule_fake = cute.runtime.make_fake_compact_tensor(
+                cutlass.Int32, (num_ctas, 2), stride_order=(1, 0))
 
             # Block-meta tensors (fused-GVR support): nb_pad*4 records.
             block_max_fake = None
@@ -13685,9 +13643,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 sf_q_fake,
                 w_fake,
                 logits_fake,
-                bt_fake,
-                cl_fake,
-                sm_fake,
+                block_table_fake,
+                context_lens_fake,
+                schedule_fake,
                 cutlass.Int32(1),
                 cutlass.Int32(1),
                 # keep __call__'s argument order: stream, then emission

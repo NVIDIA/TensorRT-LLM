@@ -170,42 +170,42 @@ def attach_cache_levels_read(
     from ..plan import first_read_in_place_level
 
     native = manager.impl
-    rip_level = first_read_in_place_level(native)
-    if rip_level is None:
+    read_level = first_read_in_place_level(native)
+    if read_level is None:
         return None
-    by_size, by_address = [], []
+    size_matches, address_matches = [], []
     for state in getattr(codec_provider, "states", None) or ():
         for layout in state.layouts:
             try:
                 layer_id, hot_base, _ = layout.hot_buffers[0]
                 group = int(native.get_layer_group_id(layer_id))
-                _, page_bytes = native.get_level_pool(CacheLevel(rip_level), group)
+                _, page_bytes = native.get_level_pool(CacheLevel(read_level), group)
                 if int(page_bytes) != layout.cold_page_bytes:
                     continue
-                by_size.append(layout)
+                size_matches.append(layout)
                 addr = native.get_mem_pool_base_address(
                     layer_id, layout.format.role, PageIndexMode.SHARED
                 )
                 if hot_base == int(addr):
-                    by_address.append(layout)
+                    address_matches.append(layout)
             except (RuntimeError, ValueError, IndexError, KeyError):
                 continue
-    matches = by_address or by_size
+    matches = address_matches or size_matches
     if not matches:
         raise ValueError(
             "Record codec provider has no matching page layout for read-in-place level"
         )
-    rec: RecordPageLayout = matches[-1]
-    record_bytes = rec.format.record_bytes
-    groups = {int(native.get_layer_group_id(lid)) for lid in rec.layer_ids}
+    record_layout: RecordPageLayout = matches[-1]
+    record_bytes = record_layout.format.record_bytes
+    groups = {int(native.get_layer_group_id(lid)) for lid in record_layout.layer_ids}
     if len(groups) != 1:
         raise ValueError(f"Record layers span multiple layer groups: {sorted(groups)}")
     layer_group = groups.pop()
     pool_base, page_bytes = (
-        int(x) for x in native.get_level_pool(CacheLevel(rip_level), layer_group)
+        int(x) for x in native.get_level_pool(CacheLevel(read_level), layer_group)
     )
     if (
-        page_bytes != rec.cold_page_bytes
+        page_bytes != record_layout.cold_page_bytes
         or page_bytes % record_bytes
         or page_bytes % 16
         or pool_base % 16
@@ -213,24 +213,25 @@ def attach_cache_levels_read(
         raise ValueError(
             f"Invalid read-in-place pool ({page_bytes} B at {pool_base:#x}) for {record_bytes} B records"
         )
-    pool_group = native.get_life_cycle_pool_group_indices(CacheLevel(rip_level))[layer_group]
-    num_slots = int(native.get_storage_statistics(CacheLevel(rip_level))[pool_group].total)
+    pool_group = native.get_life_cycle_pool_group_indices(CacheLevel(read_level))[layer_group]
+    num_slots = int(native.get_storage_statistics(CacheLevel(read_level))[pool_group].total)
     rows_per_page = page_bytes // record_bytes
     if num_slots * rows_per_page >= 2**31 - 1:
         raise ValueError(f"Pool row count {num_slots * rows_per_page} overflows int32")
     read_layout = CacheLevelsReadLayout(
-        level=int(rip_level),
+        level=int(read_level),
         layer_group_id=layer_group,
-        tokens_per_block=rec.tokens_per_block,
+        tokens_per_block=record_layout.tokens_per_block,
         pool_base=pool_base,
         page_bytes=page_bytes,
         num_slots=num_slots,
         record_bytes=record_bytes,
         rows_per_page=rows_per_page,
-        row_offsets={int(lid): off // record_bytes for lid, _, off in rec.record_layers},
-        rows_per_block={int(lid): int(r) for lid, r, _ in rec.record_layers},
+        row_offsets={int(lid): off // record_bytes for lid, _, off in record_layout.record_layers},
+        rows_per_block={int(lid): int(r) for lid, r, _ in record_layout.record_layers},
         buffer_offsets={
-            (int(lid), str(role)): (int(off), int(nb)) for lid, role, off, nb in rec.other_buffers
+            (int(lid), str(role)): (int(off), int(nb))
+            for lid, role, off, nb in record_layout.other_buffers
         },
     )
     return CacheLevelsReader(read_layout, manager=manager).attach(manager)

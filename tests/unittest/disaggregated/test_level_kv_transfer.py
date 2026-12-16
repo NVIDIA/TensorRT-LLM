@@ -378,3 +378,31 @@ def test_malformed_level_list_runs_raise_value_error():
     )
     with pytest.raises(ValueError, match="Malformed KV level list range"):
         incoming_in_place_blocks(mgr, bad_overlap, 0, 128)
+
+
+def test_asymmetric_low_level_tables_are_rejected_in_both_directions():
+    with pytest.raises(ValueError, match="asymmetric low-level block tables"):
+        _fragments(_chunk([4, -1], [-1, 30]), _recv([1, 2], None), _pools(), _pools())
+    with pytest.raises(ValueError, match="asymmetric low-level block tables"):
+        _fragments(_chunk([4, 5], None), _recv([1, -1], [-1, 5]), _pools(), _pools())
+
+
+def test_zmq_encode_result_handoff_preserves_kv_level_list():
+    pytest.importorskip("tensorrt_llm.contracts.engine.v1._generated")
+    from tensorrt_llm.executor.zmq_wire.disagg_codec import encode_result_handoff
+
+    blob = lv.encode_level_list({0: {0: [2, 10]}})
+    result = SimpleNamespace(
+        signed_handoff=None,
+        context_phase_params=SimpleNamespace(
+            req_id=42,
+            disagg_info_endpoint="tcp://127.0.0.1:9",
+            ctx_dp_rank=None,
+            opaque_state=b"",
+            first_gen_tokens=[7],
+        ),
+        kv_level_list=blob,
+        first_gen_log_probs=None,
+    )
+    signed = encode_result_handoff(result, 42)
+    assert bytes(signed.handoff.opaque_state) == blob

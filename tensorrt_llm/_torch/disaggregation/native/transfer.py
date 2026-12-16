@@ -2921,8 +2921,12 @@ class Sender(SenderBase):
         request; it is never skipped."""
         src = (task._chunk.block_ids_per_layer_groups, task._chunk.low_block_ids_per_layer_groups)
         dst = (req_info.block_ids_per_layer_groups, req_info.low_block_ids_per_layer_groups)
-        if src[1] is None or dst[1] is None:
+        if src[1] is None and dst[1] is None:
             return []
+        if (src[1] is None) != (dst[1] is None):
+            raise ValueError(
+                f"request {task._unique_rid}: asymmetric low-level block tables between context and generation peers"
+            )
         tpb = self._registrar.self_extractor.page_table.tokens_per_block
         start = req_info.dst_start_token // tpb if req_info.dst_start_token is not None else 0
         peer_pools = {low.layer_group_id: low.pool for low in peer_ri.low_pools}
@@ -3083,7 +3087,10 @@ class Sender(SenderBase):
                     (rp.src.memory.ptrs.size, rp.src.memory.bytes_per_region)
                 )
 
-        if getattr(task._chunk, "low_block_ids_per_layer_groups", None) is not None:
+        if (
+            getattr(task._chunk, "low_block_ids_per_layer_groups", None) is not None
+            or getattr(req_info, "low_block_ids_per_layer_groups", None) is not None
+        ):
             # The pages of the low-precision GPU level go into the receiver's gpu.lo, whole.
             for src_ptrs, dst_ptrs, page_bytes, memory_types in self._low_level_fragments(
                 task, req_info, peer_ri
