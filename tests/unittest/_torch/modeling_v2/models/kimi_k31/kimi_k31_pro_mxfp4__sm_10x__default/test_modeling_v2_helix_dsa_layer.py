@@ -567,6 +567,18 @@ def _check_owner_writes_on_rank(scenario: _Scenario) -> dict:
                 assert torch.equal(scales, k_scale[tokens].view(torch.uint8).reshape(-1)), (
                     f"{where}: indexer key scales differ"
                 )
+                # A partly owned page keeps its rows past the request's end untouched.
+                tails = {
+                    "latent KV": latent_pool[block].reshape(_PAGE, -1)[valid:].view(torch.uint8),
+                    "indexer keys": page_bytes[valid * _INDEX_DIM : _PAGE * _INDEX_DIM],
+                    "indexer key scales": page_bytes[
+                        _PAGE * _INDEX_DIM + valid * 4 : _PAGE * (_INDEX_DIM + 4)
+                    ],
+                }
+                for what, tail in tails.items():
+                    assert bool((tail == _SENTINEL).all()), (
+                        f"{where}: {what} written past the request's end"
+                    )
             # The request's other local pages hold no token: another rank owns the rest.
             reserved = _num_pages(length * cp_size)
             blocks = metadata.kv_cache_block_offsets[0, request, 0, len(owned) : reserved].long()
@@ -711,6 +723,8 @@ def _check_dsa_layer_on_rank(scenario: _Scenario) -> dict:
             # Aggregated serving: the last prompt's prefill shares a step with the first decode tokens of the others.
             run_step(everyone[:-1], [], "prefill")
             run_step(everyone[-1:], everyone[:-1], "mixed prefill + decode")
+            # The last prompt's first decode token catches it up with the others.
+            run_step([], everyone[-1:], "mixed decode of the last prompt")
             decode_steps -= 1
 
         for step in range(decode_steps):
