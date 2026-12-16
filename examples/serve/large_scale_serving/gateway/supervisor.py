@@ -376,6 +376,7 @@ async def stop_server(fleet):
 
     inflight = sum(fleet.inflight.get(job_id, 0) for job_id, _ in targets)
     fleet.draining.clear()
+    fleet.quitting.clear()
     fleet.reclaim_retry.clear()
     fleet.superseded.clear()
     # Stop routing before the servers go down: a clean 503 beats a truncated
@@ -1394,15 +1395,18 @@ async def _supervise_pool(fleet):
         if job_id == fleet.active:
             LOG.warning("%scancelled stale drain of active backend %s", tag, job_id)
             fleet.draining.pop(job_id, None)
+            fleet.quitting.discard(job_id)
             reclaim_retry.pop(job_id, None)
             continue
         backend = fleet.backends.get(job_id)
         if backend is None:
             fleet.draining.pop(job_id, None)
+            fleet.quitting.discard(job_id)
             reclaim_retry.pop(job_id, None)
             continue
         if getattr(backend, "manual", False):
             fleet.draining.pop(job_id, None)
+            fleet.quitting.discard(job_id)
             reclaim_retry.pop(job_id, None)
             continue
         inflight = fleet.inflight.get(job_id, 0)
@@ -1415,16 +1419,43 @@ async def _supervise_pool(fleet):
         LOG.info("%sreclaiming %s (%s, inflight=%d)", tag, job_id, why, inflight)
         run_dir = trusted_run_dir(fleet, backend)
         if run_dir:
-            code, out = await run_serve_sh(fleet, "quit", run_dir)
+            was_quitting = job_id in fleet.quitting
+            fleet.quitting.add(job_id)
+            try:
+                code, out = await run_serve_sh(fleet, "quit", run_dir)
+            except BaseException:
+                if not was_quitting:
+                    fleet.quitting.discard(job_id)
+                raise
+            if code != 0 and not was_quitting:
+                fleet.quitting.discard(job_id)
             if _supervisor_lock_retired(fleet):
+                if (
+                    code == 0
+                    and job_id in fleet.backends
+                    and fleet.draining.get(job_id) == deadline
+                    and job_id != fleet.active
+                ):
+                    fleet.draining[job_id] = min(deadline, now) if deadline > 0 else now
+                elif not was_quitting:
+                    fleet.quitting.discard(job_id)
                 return
-            if fleet.draining.get(job_id) != deadline or job_id == fleet.active:
+            if (
+                fleet.draining.get(job_id) != deadline
+                or job_id == fleet.active
+                or job_id not in fleet.backends
+            ):
+                if (
+                    job_id not in fleet.backends
+                    or job_id == fleet.active
+                    or fleet.draining.get(job_id) is None
+                ):
+                    fleet.quitting.discard(job_id)
                 continue
             if code == 0:
-                fleet.draining.pop(job_id, None)
-                reclaim_retry.pop(job_id, None)
-                continue
-            LOG.error("%squit %s failed (rc=%s): %s", tag, job_id, code, out)
+                fleet.draining[job_id] = min(deadline, now) if deadline > 0 else now
+            else:
+                LOG.error("%squit %s failed (rc=%s): %s", tag, job_id, code, out)
         else:
             LOG.warning("%sskipping quit for %s: no trusted run_dir", tag, job_id)
         delay = min(300.0, 30.0 * (2 ** min(attempts, 10)))

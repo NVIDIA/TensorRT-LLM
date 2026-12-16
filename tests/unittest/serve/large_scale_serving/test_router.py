@@ -4715,11 +4715,120 @@ class ReviewHardeningTests(PoolFixture):
                 clock[0] += 30.0
                 asyncio.run(gateway.supervise(fleet))
                 self.assertEqual(1, len(quit_calls))
-                # After second backoff expires -> retries and succeeds rc=0 -> draining entry cleared.
+                # After second backoff expires -> retries and succeeds rc=0.
+                # `serve.sh quit` returns right after touching the marker, so the
+                # draining entry stays in place (keeping the backend out of new
+                # placement and marking it expiring) until discovery retires it.
                 clock[0] += 35.0
+                fleet.backends["600"].healthy = True
+                fleet.backends["600"].end_time = clock[0] + 7200.0
+                fleet.backends["601"].healthy = True
                 asyncio.run(gateway.supervise(fleet))
                 self.assertEqual(2, len(quit_calls))
+                self.assertIn("600", fleet.draining)
+                self.assertIn("600", fleet.quitting)
+                self.assertLessEqual(fleet.draining["600"], clock[0])
+                # A subsequent election must not re-elect a quitting backend or
+                # clear its draining state, even if it has a longer end_time.
+                fleet.elect()
+                self.assertEqual("601", fleet.active)
+                self.assertIn("600", fleet.draining)
+                self.assertNotIn("600", fleet.accepting())
+                self.assertNotIn("600", fleet.last_resort())
+                self.assertIn("600", fleet.expiring(now=clock[0]))
+                # Inside post-quit backoff -> no duplicate quit while awaiting shutdown.
+                clock[0] += 30.0
+                asyncio.run(gateway.supervise(fleet))
+                self.assertEqual(2, len(quit_calls))
+                self.assertIn("600", fleet.draining)
+                # Once the backend disappears from discovery -> draining, quitting, and retry state clear.
+                os.unlink(os.path.join(self.fleet_dir, "600.json"))
+                fleet.discover()
                 self.assertNotIn("600", fleet.draining)
+                self.assertNotIn("600", fleet.quitting)
+                self.assertNotIn("600", fleet.reclaim_retry)
+        finally:
+            gateway.run_serve_sh = saved
+
+    def test_reclaim_early_drain_keeps_backend_out_of_placement_and_expiring_after_quit(self):
+        import gateway.supervisor as sup_mod
+
+        fleet = self.fleet()
+        fleet.args.no_relay = False
+        fleet.args.reclaim_after = 0.0
+        self.register(self.fleet_dir, "610")
+        self.register(self.fleet_dir, "611")
+        fleet.discover()
+        fleet.active = "611"
+        fleet.backends["610"].healthy = True
+        fleet.backends["611"].healthy = True
+        fleet.backends["611"].end_time = 0
+        clock = [2000.0]
+        fleet.backends["610"].end_time = clock[0] + 7200.0
+        fleet.draining["610"] = clock[0] + 3000.0  # drained early, well before deadline
+
+        quit_calls = []
+
+        async def fake_serve_sh(_view, *argv):
+            quit_calls.append(argv)
+            # Simulate a concurrent health_loop election while `serve.sh quit` is in flight.
+            fleet.elect()
+            return 0, "ok"
+
+        saved = gateway.run_serve_sh
+        gateway.run_serve_sh = fake_serve_sh
+        try:
+            with mock.patch.object(sup_mod.time, "time", side_effect=lambda: clock[0]):
+                asyncio.run(gateway.supervise(fleet))
+                self.assertEqual(1, len(quit_calls))
+                self.assertEqual("611", fleet.active)
+                self.assertIn("610", fleet.draining)
+                self.assertIn("610", fleet.quitting)
+                self.assertLessEqual(fleet.draining["610"], clock[0])
+                fleet.elect()
+                self.assertEqual("611", fleet.active)
+                self.assertIn("610", fleet.draining)
+                self.assertNotIn("610", fleet.accepting())
+                self.assertNotIn("610", fleet.last_resort())
+                self.assertIn("610", fleet.expiring(now=clock[0]))
+        finally:
+            gateway.run_serve_sh = saved
+
+    def test_reclaim_failed_quit_rolls_back_quitting_flag(self):
+        import gateway.supervisor as sup_mod
+
+        fleet = self.fleet()
+        fleet.args.no_relay = False
+        fleet.args.reclaim_after = 0.0
+        self.register(self.fleet_dir, "620")
+        self.register(self.fleet_dir, "621")
+        fleet.discover()
+        fleet.active = "621"
+        fleet.backends["620"].healthy = True
+        fleet.backends["621"].healthy = True
+        fleet.backends["621"].end_time = 0
+        clock = [3000.0]
+        fleet.backends["620"].end_time = clock[0] + 7200.0
+        fleet.draining["620"] = clock[0] - 10.0
+
+        async def failing_serve_sh(_view, *argv):
+            # While quit is in flight, 620 must not be re-elected.
+            fleet.elect()
+            self.assertEqual("621", fleet.active)
+            return 1, "busy"
+
+        saved = gateway.run_serve_sh
+        gateway.run_serve_sh = failing_serve_sh
+        try:
+            with mock.patch.object(sup_mod.time, "time", side_effect=lambda: clock[0]):
+                asyncio.run(gateway.supervise(fleet))
+                self.assertIn("620", fleet.draining)
+                self.assertNotIn("620", fleet.quitting)
+                # After failed quit rollback, fallback re-election works if 621 goes unhealthy.
+                fleet.backends["621"].healthy = False
+                fleet.elect()
+                self.assertEqual("620", fleet.active)
+                self.assertNotIn("620", fleet.draining)
         finally:
             gateway.run_serve_sh = saved
 

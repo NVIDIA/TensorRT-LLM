@@ -209,6 +209,7 @@ class Pool:
         self.seen_running = set()
         self.superseded = set()
         self.draining = {}
+        self.quitting = set()
         self.reclaim_retry = {}
         self.relaying = {}
         self.relay_jobs = {}
@@ -250,6 +251,7 @@ class Fleet:
         self.backends = {}  # job_id -> Backend
         self.active = None  # job_id currently taking new requests
         self.draining = {}  # job_id -> reclaim deadline (unix ts)
+        self.quitting = set()  # job_ids already sent `serve.sh quit` (rc=0)
         self.reclaim_retry = {}  # job_id -> (attempts, next_retry_ts)
         # A default dict on purpose. Requests outlive their backend's entry --
         # discovery can retire a job while its streams are still draining -- and
@@ -655,6 +657,7 @@ class Fleet:
             state.lost.setdefault(job_id, (backend.run_dir, now))
             self.backends.pop(job_id, None)
             state.draining.pop(job_id, None)
+            state.quitting.discard(job_id)
             state.reclaim_retry.pop(job_id, None)
             state.superseded.discard(job_id)
             # Keep the counter while anything is still streaming off this
@@ -852,7 +855,8 @@ class Fleet:
         so the moment it passes /health it wins the election on its own.
         """
         tag = pool_tag(self)
-        candidates = [j for j, b in self.backends.items() if b.healthy]
+        quitting = getattr(self, "quitting", ())
+        candidates = [j for j, b in self.backends.items() if b.healthy and j not in quitting]
         if self.pending and self.pending[0] in candidates:
             LOG.info("%ssuccessor %s is healthy", tag, self.pending[0])
             self.pending = None
@@ -935,6 +939,7 @@ class PoolView:
         "seen_running",
         "superseded",
         "draining",
+        "quitting",
         "reclaim_retry",
         "relaying",
         "relay_jobs",
