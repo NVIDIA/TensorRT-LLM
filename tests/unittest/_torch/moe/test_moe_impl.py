@@ -4489,7 +4489,9 @@ def test_megamoe_deepgemm_primes_each_geometry_once_per_process(monkeypatch):
     assert all(layer._kernels_primed for layer in (first, same_geometry, other_geometry))
 
 
-def test_megamoe_deepgemm_mpi_bootstrap_replaces_outer_launcher_world(monkeypatch):
+def test_megamoe_deepgemm_mpi_bootstrap_replaces_outer_launcher_world(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A launcher env describing another world must not seed this MPI world.
 
     A disaggregated launcher can export its outer RANK/WORLD_SIZE into each
@@ -4500,10 +4502,7 @@ def test_megamoe_deepgemm_mpi_bootstrap_replaces_outer_launcher_world(monkeypatc
     mpi_comm.Get_rank.return_value = 2
     mpi_comm.Get_size.return_value = 4
     mpi_comm.bcast.return_value = ("model-host", 29501)
-    local_mpi_comm = MagicMock()
-    local_mpi_comm.Get_rank.return_value = 2
-    mpi_comm.Split_type.return_value = local_mpi_comm
-    mpi = SimpleNamespace(COMM_WORLD=mpi_comm, COMM_TYPE_SHARED=1)
+    mpi = SimpleNamespace(COMM_WORLD=mpi_comm)
     init_process_group = MagicMock()
 
     monkeypatch.setitem(sys.modules, "mpi4py", SimpleNamespace(MPI=mpi))

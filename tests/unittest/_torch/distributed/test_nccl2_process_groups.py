@@ -3,6 +3,7 @@
 
 import os
 import sys
+import warnings
 from datetime import timedelta
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -78,8 +79,13 @@ def mesh_startup(
 class TestProcessGroupInitialization:
     @pytest.mark.parametrize("assigned", [False, True])
     def test_mesh_selects_only_cold_launcher_device(
-        self, monkeypatch, process_group_init, mesh_startup, assigned, visual_mapping_module
-    ):
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        process_group_init: Mock,
+        mesh_startup: tuple[Mock, Mock, Mock, Mock],
+        assigned: bool,
+        visual_mapping_module: ModuleType,
+    ) -> None:
         current_device, set_device, initialized, create_groups = mesh_startup
         monkeypatch.setenv("LOCAL_RANK", "1")
         monkeypatch.setenv("RANK", "1")
@@ -105,13 +111,13 @@ class TestProcessGroupInitialization:
     @pytest.mark.parametrize(("mesh_size", "launch_world_size"), [(3, 4), (2, 3)])
     def test_cold_mesh_preserves_topology_validation(
         self,
-        monkeypatch,
-        process_group_init,
-        mesh_startup,
-        visual_mapping_module,
-        mesh_size,
-        launch_world_size,
-    ):
+        monkeypatch: pytest.MonkeyPatch,
+        process_group_init: Mock,
+        mesh_startup: tuple[Mock, Mock, Mock, Mock],
+        visual_mapping_module: ModuleType,
+        mesh_size: int,
+        launch_world_size: int,
+    ) -> None:
         current_device, set_device, _, create_groups = mesh_startup
         monkeypatch.delenv("LOCAL_RANK", raising=False)
         monkeypatch.setenv("RANK", "2")
@@ -138,7 +144,9 @@ class TestProcessGroupInitialization:
         assert process_group_init.call_args.kwargs["pg_options"].lazy_init
 
     @pytest.mark.parametrize("backend", ["cuda:nccl,cpu:gloo", dist.Backend.UNDEFINED])
-    def test_implicit_binding_uses_selected_device(self, process_group_init, backend):
+    def test_implicit_binding_uses_selected_device(
+        self, process_group_init: Mock, backend: str
+    ) -> None:
         timeout = timedelta(seconds=180)
         initialization.init_torch_distributed(
             backend=backend, rank=1, world_size=2, timeout=timeout
@@ -151,13 +159,23 @@ class TestProcessGroupInitialization:
 
     @pytest.mark.parametrize("selector", ["0", "1"])
     def test_cached_creator_not_environment_decides_options(
-        self, monkeypatch, process_group_init, selector
-    ):
+        self, monkeypatch: pytest.MonkeyPatch, process_group_init: Mock, selector: str
+    ) -> None:
         monkeypatch.setenv("TORCH_DIST_USE_NCCL2", selector)
         dist.BackendConfig("nccl")
         monkeypatch.setenv("TORCH_DIST_USE_NCCL2", "1" if selector == "0" else "0")
 
-        initialization.init_torch_distributed(backend="nccl", rank=1, world_size=2)
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("default", RuntimeWarning)
+            for _attempt in range(2):
+                initialization.init_torch_distributed(backend="nccl", rank=1, world_size=2)
+
+        notices = [entry for entry in recorded if "PyTorch NCCL2" in str(entry.message)]
+        assert len(notices) == (1 if selector == "1" else 0)
+        if notices:
+            assert "pytorch/pytorch#201791" in str(notices[0].message)
+            assert "TORCH_DIST_USE_NCCL2=0" in str(notices[0].message)
+        assert process_group_init.call_count == 2
 
         arguments = process_group_init.call_args.kwargs
         if selector == "1":
@@ -169,8 +187,12 @@ class TestProcessGroupInitialization:
 
     @pytest.mark.parametrize("parent_device", [None, torch.device("cuda", 1)])
     def test_subgroup_uses_parent_binding_before_current_context(
-        self, monkeypatch, fresh_nccl_backend, tmp_path, parent_device
-    ):
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        fresh_nccl_backend: None,
+        tmp_path: Path,
+        parent_device: torch.device | None,
+    ) -> None:
         monkeypatch.setattr(
             torch.accelerator, "current_accelerator", lambda **kwargs: torch.device("cuda")
         )
@@ -201,7 +223,9 @@ class TestProcessGroupInitialization:
         finally:
             dist.destroy_process_group()
 
-    def test_deepgemm_keeps_selected_device_on_retry(self, monkeypatch, process_group_init):
+    def test_deepgemm_keeps_selected_device_on_retry(
+        self, monkeypatch: pytest.MonkeyPatch, process_group_init: Mock
+    ) -> None:
         comm = SimpleNamespace(
             Get_rank=lambda: 1,
             Get_size=lambda: 2,
@@ -246,7 +270,7 @@ def _cuda_group_worker(rank: int, store_path: str, mode: str) -> None:
     )
     try:
         mesh_groups = []
-        if mode == "assigned":
+        if mode in ("assigned", "eager"):
             from tensorrt_llm._torch.device_mesh import DeviceMeshTopologyImpl
             from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
 
@@ -257,10 +281,10 @@ def _cuda_group_worker(rank: int, store_path: str, mode: str) -> None:
             flat = pg_utils.flatten_device_mesh(mesh["cfg", "cp"], mesh_dim_name="flat")
             mesh_groups = [mesh["cfg"].get_group(), mesh["cp"].get_group(), flat.get_group()]
             for group in mesh_groups:
-                backend = group._get_backend(device)
+                backend: Any = group._get_backend(device)
                 assert group.bound_device_id == backend.bound_device_id == device
-                assert backend.options.lazy_init
-                assert not backend.supports_splitting
+                assert backend.options.lazy_init == (mode == "assigned")
+                assert backend.supports_splitting == (mode == "eager")
         world = dist.group.WORLD
         assert torch.cuda.current_device() == device.index
         if mode != "gloo-parent":

@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 """Unified multi-dimensional communicator mesh for visual generation models.
 
 VisualGenMapping subclasses DeviceMeshTopologyImpl and overrides build_mesh()

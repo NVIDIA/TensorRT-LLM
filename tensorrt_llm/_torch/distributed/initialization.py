@@ -47,11 +47,12 @@ def init_torch_distributed(
         world_size: Number of ranks in the default group.
         store: Launcher-provided rendezvous store, mutually exclusive with init_method.
         init_method: Rendezvous URL; PyTorch defaults to ``env://`` without a store.
-        device_id: CUDA device already assigned by the worker, when eager NCCL setup is needed.
+        device_id: Assigned CUDA device for eager NCCL setup. When unset, implicit
+            NCCL2 uses the current CUDA device with lazy options. The worker
+            must select its assigned device before this call.
         timeout: Process-group operation timeout; PyTorch's backend default when unset.
     """
-    # Pass only the rendezvous arguments that the caller set, so that each
-    # caller makes the same init_process_group() call as it would directly.
+    # Preserve caller-provided rendezvous arguments.
     rendezvous = {}
     if store is not None:
         rendezvous["store"] = store

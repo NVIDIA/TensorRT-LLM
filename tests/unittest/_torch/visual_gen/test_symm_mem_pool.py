@@ -154,7 +154,7 @@ def gloo_world():
         dist.destroy_process_group()
 
 
-def test_debug_wrapped_gloo_remains_unsupported(gloo_world):
+def test_debug_wrapped_gloo_remains_unsupported(gloo_world: dist.ProcessGroup) -> None:
     previous_level = dist.get_debug_level()
     group = None
     try:
@@ -166,7 +166,7 @@ def test_debug_wrapped_gloo_remains_unsupported(gloo_world):
         backend = group._get_backend(device)
         assert isinstance(backend, dist.distributed_c10d._ProcessGroupWrapper)
         assert backend.name() == "gloo"
-        assert symm_mem_pool._nccl_backend_reasons(group, device)
+        assert "gloo" in " ".join(symm_mem_pool._nccl_backend_reasons(group, device))
     finally:
         if group is not None:
             dist.destroy_process_group(group)

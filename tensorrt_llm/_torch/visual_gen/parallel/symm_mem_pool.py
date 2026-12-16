@@ -332,9 +332,10 @@ def _nccl_backend_reasons(group: dist.ProcessGroup, device: torch.device) -> lis
         backend = group._get_backend(device)
     except RuntimeError as e:
         return [f"the group has no backend for {device} ({e})"]
-    if backend.name() not in ("nccl", "nccl2"):
+    backend_name = backend.name()
+    if backend_name not in ("nccl", "nccl2"):
         return [
-            f"{type(backend).__name__} serves {device} in the group; the pool supports only a "
+            f"{backend_name} serves {device} in the group; the pool supports only a "
             "ProcessGroupNCCL or ProcessGroupNCCL2 (a CUDA NCCL group)"
         ]
     return []

@@ -34,8 +34,8 @@ Failure contract
   re-checked at every later shutdown.
 - Ranks die with the parent: ``PR_SET_PDEATHSIG`` at rank start (kernel
   delivered SIGKILL, works even when the rank is wedged in a collective) and,
-  when ``preload`` brought ``tensorrt_llm`` in, the library's native
-  coordinator watchdog on top.
+  when the rank imports ``tensorrt_llm``, the library's native coordinator
+  watchdog on top.
 
 Deadline
 --------
@@ -303,7 +303,7 @@ def _rank_main(
         result_conn.send((_ERROR, traceback.format_exc()))
         return
     env_snapshot = dict(os.environ)
-    if "tensorrt_llm" in sys.modules:  # brought in by preload
+    if "tensorrt_llm" in sys.modules:
         _try_start_native_watchdog(parent_pid)
     result_conn.send((_READY, None))
 

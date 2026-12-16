@@ -470,7 +470,7 @@ def verify_skipped_device_copies(monkeypatch) -> None:
 
 @pytest.fixture
 def fresh_nccl_backend(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Isolate NCCL creator selection and flight-recorder registration."""
+    """Force NCCL2 selection and restore creator and flight-recorder registration."""
     distributed = torch.distributed
     distributed_state: Any = distributed.distributed_c10d
     monkeypatch.setenv("TORCH_DIST_USE_NCCL2", "1")

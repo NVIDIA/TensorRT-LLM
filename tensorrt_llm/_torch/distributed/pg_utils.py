@@ -1,10 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import Any
+import warnings
+from typing import Any, cast
 
 import torch
 import torch.distributed as dist
+from torch.distributed.device_mesh import DeviceMesh
 
 __all__ = [
     "device_mesh_backend_options", "flatten_device_mesh",
@@ -13,6 +15,7 @@ __all__ = [
 
 
 def _uses_nccl2(backend: str) -> bool:
+    """Resolve backend registration before checking the active CUDA creator."""
     if not dist.is_nccl_available():
         return False
     cuda_backend = dist.BackendConfig(backend).get_device_backend_map().get(
@@ -30,9 +33,29 @@ def _uses_nccl2(backend: str) -> bool:
 
 
 def nccl_process_group_options(backend: str = "nccl") -> Any:
-    """Create fresh NCCL options while retaining the parent's initialization policy."""
+    """Create NCCL2 options with the parent's communicator initialization policy.
+
+    DeviceMesh also uses the options timeout when it creates child groups.
+
+    Args:
+        backend: PyTorch backend specification whose CUDA creator is inspected.
+
+    Returns:
+        Fresh NCCL2 options, or None for other registered CUDA creators.
+        An unbound parent selects lazy initialization. A bound CUDA parent
+        supplies its own lazy initialization policy.
+    """
     if not _uses_nccl2(backend):
         return None
+    warnings.warn(
+        "PyTorch NCCL2 is selected. Some PyTorch 2.15 builds report coalesced "
+        "work complete before it finishes, which can produce incorrect collective "
+        "results. Validate a build containing pytorch/pytorch#201791 before using "
+        "NCCL2. To use legacy NCCL, set TORCH_DIST_USE_NCCL2=0 before creating "
+        "process groups and do not request an nccl2 or nccl-lazy backend.",
+        RuntimeWarning,
+        stacklevel=1,
+    )
     options: Any = dist.ProcessGroupNCCL.Options()
     options.lazy_init = True
     if dist.is_initialized():
@@ -52,7 +75,19 @@ def new_process_group(
     pg_options: Any = None,
     **kwargs: Any,
 ) -> dist.ProcessGroup | int:
-    """Create a subgroup with the default group's CUDA binding and startup policy."""
+    """Create a subgroup with the default group's CUDA binding and startup policy.
+
+    Args:
+        ranks: Global ranks in the subgroup, or None for all ranks.
+        backend: Backend specification, or None to use the default group's backend.
+        pg_options: Caller options, forwarded without replacing their policy.
+        **kwargs: Other torch.distributed.new_group arguments. Implicit NCCL2
+            groups without an inherited binding use the current CUDA device.
+            The worker must select that device before this call.
+
+    Returns:
+        The process group, or PyTorch's nonmember sentinel on excluded ranks.
+    """
     options = (nccl_process_group_options(
         backend if backend is not None else dist.get_backend())
                if kwargs.get("device_id") is None else None)
@@ -61,8 +96,7 @@ def new_process_group(
             pg_options = options
             if kwargs.get("timeout") is not None:
                 pg_options._timeout = kwargs["timeout"]
-        if (kwargs.get("device_id") is None and dist.is_initialized()
-                and dist.group.WORLD.bound_device_id is None
+        if (dist.is_initialized() and dist.group.WORLD.bound_device_id is None
                 and torch.cuda.is_available()):
             kwargs["device_id"] = torch.device("cuda",
                                                torch.cuda.current_device())
@@ -76,7 +110,20 @@ def new_process_group(
 
 
 def device_mesh_backend_options(mesh_shape: tuple[int, ...]) -> dict[str, Any]:
-    """Retain deferred communicator creation without DeviceMesh's eager split path."""
+    """Select device/backend overrides for deferred NCCL2 mesh groups.
+
+    A lazy WORLD cannot split before its first operation. An explicit backend
+    configuration keeps DeviceMesh on its new-group path instead of matching
+    the parent's backend name and selecting split_group.
+
+    Args:
+        mesh_shape: Size of each mesh dimension.
+
+    Returns:
+        Per-dimension backend overrides for lazy NCCL2 groups. Returns an empty
+        dictionary before WORLD initialization, for other backends, or when
+        the parent supports eager splitting.
+    """
     if not dist.is_initialized():
         return {}
     backend = dist.get_backend()
@@ -88,9 +135,7 @@ def device_mesh_backend_options(mesh_shape: tuple[int, ...]) -> dict[str, Any]:
     if not options.lazy_init and device is not None:
         if parent._get_backend(device).supports_splitting:
             return {}
-    backend_map = dist.BackendConfig(backend).get_device_backend_map()
-    backend_spec = ",".join(f"{device_type}:{name}"
-                            for device_type, name in backend_map.items())
+    backend_spec = dist.get_backend_config()
     world_size = dist.get_world_size()
     overrides = {
         dimension: (backend_spec, nccl_process_group_options(backend))
@@ -99,8 +144,17 @@ def device_mesh_backend_options(mesh_shape: tuple[int, ...]) -> dict[str, Any]:
     return {"backend_override": overrides} if overrides else {}
 
 
-def flatten_device_mesh(mesh: Any, mesh_dim_name: str | None = None) -> Any:
-    """Flatten a mesh with the same communicator initialization policy."""
+def flatten_device_mesh(mesh: DeviceMesh,
+                        mesh_dim_name: str | None = None) -> DeviceMesh:
+    """Flatten a mesh with the same communicator initialization policy.
+
+    Args:
+        mesh: PyTorch mesh whose dimensions are flattened.
+        mesh_dim_name: Name of the resulting dimension, or PyTorch's default.
+
+    Returns:
+        The flattened PyTorch device mesh.
+    """
     arguments = device_mesh_backend_options((mesh.size(), ))
     if arguments:
         arguments["backend_override"] = arguments["backend_override"][0]
@@ -113,7 +167,7 @@ def split(color: int, key: int,
 
     This gathers (color, key) from all ranks, selects members with matching color,
     sorts them by key to determine rank ordering, and creates a new ProcessGroup
-    for those ranks using torch.distributed.new_group, inheriting backend from
+    for those ranks using new_process_group, inheriting backend from
     the global ProcessGroup.
     """
     if not dist.is_initialized():
@@ -145,4 +199,4 @@ def split(color: int, key: int,
     # Create subgroup under the provided pg; ranks are global ranks
     sub_pg = new_process_group(ranks=ranks, use_local_synchronization=True)
     # Return TorchScript boxed ProcessGroup so C++ can unwrap it
-    return sub_pg.boxed()
+    return cast(dist.ProcessGroup, sub_pg).boxed()

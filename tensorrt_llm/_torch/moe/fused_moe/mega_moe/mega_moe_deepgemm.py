@@ -629,8 +629,7 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
         ``__init__`` synchronously during model build. Rank 0 picks a
         free port and bcasts (host, port) so single- and multi-node both
         work; the retry on RuntimeError absorbs the close()→bind() race
-        on busy hosts. ``device_id`` uses intra-node local rank because
-        ``global_rank % device_count`` is wrong on multi-node launches.
+        on busy hosts. ``device_id`` uses the CUDA device selected by the worker.
         """
         from tensorrt_llm._torch.distributed.initialization import ensure_deepgemm_torch_distributed
 
