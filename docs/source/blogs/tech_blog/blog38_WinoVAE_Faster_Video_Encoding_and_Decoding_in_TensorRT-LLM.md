@@ -504,13 +504,15 @@ On the matched 189-frame 720p workload in Table 3, peak allocation on the first 
 
 Run the standalone benchmark from the TensorRT LLM repository root on an NVIDIA Blackwell GPU with a CUDA-enabled build. It generates random weights and inputs and compares the BF16 Wan VAE and WinoVAE without downloading a checkpoint.
 
+Timing requires the `cupti-python` and `nvidia-cuda-cupti` packages even with `--skip-accuracy`. Use the versions specified in the development requirements. [Development requirements](https://github.com/NVIDIA/TensorRT-LLM/blob/main/requirements-dev.txt)
+
 ```bash
 python tests/microbenchmarks/bench_wan_vae.py \
   --label wino --out-dir /tmp/wan_vae \
   --shapes t2v_720p_189f --ops decode --skip-accuracy
 ```
 
-To test trained weights on a clip, pass `--checkpoint /path/to/vae --video /path/to/clip.mp4` and omit `--skip-accuracy`. The benchmark uses FP32 Wan VAE as its accuracy reference by default. The chosen frame count must fit the clip. [Wan VAE benchmark](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tests/microbenchmarks/bench_wan_vae.py)
+To test trained weights on a clip, install PyAV (`av`), pass `--checkpoint /path/to/vae --video /path/to/clip.mp4`, and omit `--skip-accuracy`. The benchmark uses FP32 Wan VAE as its accuracy reference by default. The chosen frame count must fit the clip. [Wan VAE benchmark](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tests/microbenchmarks/bench_wan_vae.py)
 
 The released Cosmos3-Nano-Sim-Bimanual pipeline uses BF16 WinoVAE automatically for encoding and decoding. The fused and Winograd paths covered here use batch size 1 and require the CuTe DSL package (`nvidia-cutlass-dsl`). The kernels compile on first use. The model guide gives the checkpoint, configuration, and full-generation command. [Sim-Bimanual forward-dynamics example](https://github.com/NVIDIA/TensorRT-LLM/blob/94bb5e0b166faf1ac690138e1a8b6dc9c0dad726/examples/visual_gen/models/cosmos3/README.md#L293-L313)
 
