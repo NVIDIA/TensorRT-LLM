@@ -106,8 +106,8 @@ _TABLE_RE = re.compile(r"^\s*(\[\[?)([\w.-]+)(\]\]?)\s*(?:#.*)?$")
 #   pytest-xdist parallel_factor table consumed by test_unittests.py;
 #   tunes worker count only, no impact on which tests run or their
 #   results.
-# - tests/microbenchmarks/             : benchmarking scripts, not run
-#   by any L0 stage.
+# - tests/microbenchmarks/ and cpp/micro_benchmarks/ : benchmarking
+#   targets/scripts compiled in build (`--micro_benchmarks`), not run by L0.
 # - jenkins/scripts/cbts/              : CBTS infrastructure, validated by
 #   the CPU scripts suite rather than product test stages.
 OUT_OF_SCOPE_PREFIXES: tuple[str, ...] = (
@@ -120,6 +120,7 @@ OUT_OF_SCOPE_PREFIXES: tuple[str, ...] = (
     "tests/integration/defs/.test_durations",
     "tests/integration/defs/agg_unit_mem_df.csv",
     "tests/microbenchmarks/",
+    "cpp/micro_benchmarks/",
     "jenkins/scripts/cbts/",
 )
 

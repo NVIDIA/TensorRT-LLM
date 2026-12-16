@@ -60,6 +60,7 @@ from cbts.python_docstring_analysis import split_docstring_diff
 from cbts.rules._helpers import iter_diff_changes, strip_noop_diff_lines
 from cbts.rules.agent_flow import AgentFlowRule
 from cbts.rules.base import PRInputs, Rule, RuleResult, format_reason
+from cbts.rules.cpp_tests import CppTestsRule
 from cbts.rules.docs import DocsRule
 from cbts.rules.modeling_v2 import ModelingV2Rule
 from cbts.rules.openengine import OpenEngineRule
@@ -81,6 +82,7 @@ RULE_CLASSES: list[type[Rule]] = [
     PythonFormattingRule,
     WaivesRule,
     TestsDefRule,
+    CppTestsRule,
     TestListRule,
     VisualGenRule,
     SpecDecRule,
@@ -101,6 +103,7 @@ def build_rules(
         PythonFormattingRule(),
         WaivesRule(yaml_index, stages),
         TestsDefRule(yaml_index, stages, repo_root=repo_root),
+        CppTestsRule(yaml_index, stages),
         TestListRule(yaml_index, stages, repo_root=repo_root),
         VisualGenRule(yaml_index, stages, repo_root=repo_root),
         SpecDecRule(yaml_index, stages),
@@ -239,6 +242,7 @@ _TESTSONLY_FAMILY: frozenset[str] = frozenset(
         "testsonly",
         "waiveonly",
         "testdefonly",
+        "cpptestsonly",
         "testlistonly",
         "visualgenonly",
         "specdeconly",
