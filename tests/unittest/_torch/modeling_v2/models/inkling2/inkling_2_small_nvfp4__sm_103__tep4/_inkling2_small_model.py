@@ -173,7 +173,7 @@ class SmallModel:
 
     def conv_slot(self, request: LlmRequest) -> int:
         """The convolution-window slot the request holds."""
-        return int(self.manager.conv_slots([request.py_request_id]).item())
+        return self.manager._conv_slots.lookup([request.py_request_id])[0]
 
     def release(self, request: LlmRequest) -> None:
         torch.cuda.synchronize()

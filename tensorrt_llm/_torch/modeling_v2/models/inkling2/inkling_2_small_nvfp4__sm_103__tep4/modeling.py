@@ -29,21 +29,24 @@ window on the 40 sliding layers) extended with each request's short-convolution 
 (`Inkling2KVCacheManager`, `cache.py`). A context may arrive in chunks: a chunk's requests have
 cached tokens, so the step reads their convolution windows and the KV pages the previous chunk
 left, as a decode step does. A decode step plans on the device, from the engine's KV lengths and
-the manager's step buffers, so the engine may capture it in a CUDA graph and run it under the
-overlap scheduler; a step with context requests runs eagerly. No KV cache reuse and no
-speculative decoding; routing admits only that.
+the manager's step buffers, so the engine may capture it in a CUDA graph. The engine runs a final
+one-token context (a one-token prompt or last chunk) as a decode row, which a graph may replay too.
+Any other step with context requests runs eagerly. Every step may run under the overlap scheduler.
+The target serves no KV cache block reuse (`KvCacheBlockReuse.unsupported`), and routing refuses
+speculative decoding.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
 import torch
 from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._features import KvCacheBlockReuse
 from tensorrt_llm._torch.modeling_v2.catalog._op import true_fp32_matmul
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allreduce import allreduce, allreduce_group_args
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
@@ -67,6 +70,10 @@ from ..ops.residual.inkling2_residual_mix import (
 from ..routing import MAX_SEQ_LEN
 from . import weights as _weights
 from .cache import Inkling2KVCacheManager
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner, KeyType
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
 _NO_FUSION = int(AllReduceFusionOp.NONE)
 
@@ -127,11 +134,12 @@ class Inkling2SmallCore(DecoderModel):
     def _plan(self, md: AttentionMetadata, position_ids: torch.Tensor, num_tokens: int) -> _Step:
         """The step's views of the attention metadata.
 
-        A decode step (one token per request) derives everything on the device, from the
-        engine's KV lengths and the manager's step buffers, so that a captured CUDA graph replays
-        it; its slots and page tables are staged before the forward, here on an eager step and by
-        the pre-replay hook (`register_cuda_graph_pre_replay_hooks`) before a replay. A step with
-        context requests runs eagerly and plans its tiles on the host.
+        A decode step (one token per request) derives everything on the device, from the engine's
+        KV lengths and the manager's step buffers. A captured CUDA graph can therefore replay it.
+        `stage_step` writes the step's slots and page tables before the forward. On an eager step,
+        this method calls it. Before a replay, the pre-replay hook calls it
+        (`register_cuda_graph_pre_replay_hooks`). A step with context requests runs eagerly and
+        plans its tiles on the host.
         """
         manager: Inkling2KVCacheManager = md.kv_cache_manager
         num_seqs = md.num_seqs
@@ -356,6 +364,7 @@ class Inkling2SmallCore(DecoderModel):
         return inkling2_residual_mix(blocks, partial, w.final_query, (w.final_norm,), self.eps)[0]
 
 
+@KvCacheBlockReuse.unsupported()
 class ModelingV2Inkling2SmallNvfp4Sm103Tep4(
     DecoderModelForCausalLM[Inkling2SmallCore, PretrainedConfig]
 ):
@@ -385,24 +394,34 @@ class ModelingV2Inkling2SmallNvfp4Sm103Tep4(
     runtime_hooks = RuntimeHooks(kv_cache_manager_cls=Inkling2KVCacheManager)
 
     @classmethod
-    def get_model_defaults(cls, llm_args) -> dict:
-        # The settings routing requires, for a deployment that leaves them unset:
-        # - no block reuse: a reused prefix would come without its convolution windows;
-        # - a `max_seq_len` of `MAX_SEQ_LEN`; unset, the engine would take the config's
-        #   1,048,576-token context.
+    def get_model_defaults(cls, llm_args: TorchLlmArgs) -> dict:
+        # For a deployment that leaves them unset:
+        # - no block reuse, which the target does not serve: a reused prefix would come without its
+        #   convolution windows;
+        # - a `max_seq_len` of `MAX_SEQ_LEN`, the longest context routing admits. An explicit
+        #   `None` keeps this default out; `infer_max_seq_len` then caps the inferred length.
         return {"kv_cache_config": {"enable_block_reuse": False}, "max_seq_len": MAX_SEQ_LEN}
+
+    def infer_max_seq_len(self) -> int:
+        """The config's context, capped at the one-tray limit routing admits."""
+        return min(super().infer_max_seq_len(), MAX_SEQ_LEN)
 
     @classmethod
     def requires_kv_cache_manager_v2(cls, pretrained_config: Any = None) -> bool:
         """The convolution windows live in a `KVCacheManagerV2` subclass."""
         return True
 
-    def register_cuda_graph_pre_replay_hooks(self, runner) -> None:
+    def register_cuda_graph_pre_replay_hooks(self, runner: CUDAGraphRunner) -> None:
         """Stage every replayed decode step's slots and page tables (`stage_step`): a replay runs
         no Python, and the captured forward reads them from the KV cache manager's step buffers.
         Padded rows repeat the engine's padding request, which holds a slot and pages too."""
 
-        def stage(key, num_tokens, static_tensors, current_inputs) -> None:
+        def stage(
+            key: KeyType,
+            num_tokens: int,
+            static_tensors: Dict[str, Any],
+            current_inputs: Dict[str, Any],
+        ) -> None:
             md = current_inputs["attn_metadata"]
             rows = md.num_seqs
             md.kv_cache_manager.stage_step(

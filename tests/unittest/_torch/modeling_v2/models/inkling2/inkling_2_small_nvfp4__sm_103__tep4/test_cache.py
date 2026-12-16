@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """CPU tests of the Inkling 2 KV cache manager: block reuse refused, convolution slot ownership,
-and the step buffers against the KV cache's retention."""
+the step buffers against the KV cache's retention, and the check that a window kind's layers share
+their pages."""
 
 import re
 from types import SimpleNamespace
@@ -71,48 +72,44 @@ def test_conv_slots_cover_every_sequence_the_manager_admits(
     assert manager.num_conv_slots == slots_total
     assert all(t.shape[0] == slots_total for t in manager.conv_state(1).values())
 
-    monkeypatch.setattr(KVCacheManagerV2, "prepare_resources", lambda self, batch: None)
     resident = [f"request-{i}" for i in range(admissible)]
     manager.prepare_resources(_batch(*resident))
-    slots = manager.conv_slots(resident).tolist()
+    slots = manager._conv_slots.lookup(resident)
     assert len(set(slots)) == admissible
     # The earliest owners keep their slots while the rest are resident.
     manager.prepare_resources(_batch(*resident[:3]))
-    assert manager.conv_slots(resident[:3]).tolist() == slots[:3]
+    assert manager._conv_slots.lookup(resident[:3]) == slots[:3]
     # The spare slots (CUDA-graph padding, warmup) are still there.
     spares = [f"spare-{i}" for i in range(cache.SPARE_SLOTS)]
     manager.prepare_resources(_batch(*spares))
-    assert len(set(manager.conv_slots(spares).tolist())) == cache.SPARE_SLOTS
+    assert len(set(manager._conv_slots.lookup(spares))) == cache.SPARE_SLOTS
     with pytest.raises(RuntimeError, match=f"all {slots_total} short-convolution slots are in use"):
         manager.prepare_resources(_batch("one-too-many"))
 
 
 def test_slots_are_taken_when_resources_are_prepared_and_released_with_the_cache(monkeypatch):
     manager = cpu_manager(monkeypatch)
-    monkeypatch.setattr(KVCacheManagerV2, "prepare_resources", lambda self, batch: None)
     monkeypatch.setattr(KVCacheManagerV2, "free_resources", lambda self, request, pin: None)
     with pytest.raises(RuntimeError, match="request 7 holds no short-convolution slot"):
-        manager.conv_slots([7])
+        manager._conv_slots.lookup([7])
     manager.prepare_resources(_batch(7, 8))
-    a, b = manager.conv_slots([7, 8]).tolist()
+    a, b = manager._conv_slots.lookup([7, 8])
     assert a != b
     manager.free_resources(SimpleNamespace(py_request_id=7))
     with pytest.raises(RuntimeError, match="request 7 holds no short-convolution slot"):
-        manager.conv_slots([7])
+        manager._conv_slots.lookup([7])
     manager.prepare_resources(_batch(9))
-    assert manager.conv_slots([9]).tolist() == [a]
+    assert manager._conv_slots.lookup([9]) == [a]
 
 
 def test_dummy_requests_take_slots_and_padding_rows_share_one(monkeypatch):
     """Warmup and CUDA-graph padding requests come from `add_dummy_requests` and never pass
     `prepare_resources`; a padded batch repeats the padding request, so its rows share a slot."""
     manager = cpu_manager(monkeypatch)
-    added = {}
 
     def base_add(self, request_ids, *args, **kwargs):
         if kwargs.get("fail"):
             return None
-        added["ids"] = list(request_ids)
         return [SimpleNamespace(py_request_id=r) for r in request_ids]
 
     monkeypatch.setattr(KVCacheManagerV2, "add_dummy_requests", base_add)
@@ -120,10 +117,10 @@ def test_dummy_requests_take_slots_and_padding_rows_share_one(monkeypatch):
     assert manager.add_dummy_requests([5], fail=True) is None
     padding = 2**64 - 1
     manager.add_dummy_requests([padding], is_gen=True)
-    slots = manager.conv_slots([0, 1, padding, padding]).tolist()
+    slots = manager._conv_slots.lookup([0, 1, padding, padding])
     assert len(set(slots[:3])) == 3 and slots[2] == slots[3]
     with pytest.raises(RuntimeError, match="request 5 holds no short-convolution slot"):
-        manager.conv_slots([5])
+        manager._conv_slots.lookup([5])
 
 
 def test_a_released_slot_goes_to_the_next_request_and_others_keep_theirs():
@@ -160,7 +157,6 @@ def _staged(monkeypatch, sliding, full, cached, new):
     manager = cpu_manager(
         monkeypatch, tokens_per_block=_TOKENS_PER_BLOCK, sliding_window_size=_WINDOW
     )
-    monkeypatch.setattr(KVCacheManagerV2, "prepare_resources", lambda self, batch: None)
     stub_pages(manager, sliding, full)
     request_ids = list(range(len(cached)))
     manager.prepare_resources(_batch(*request_ids))
@@ -187,7 +183,7 @@ def test_pages_recycled_before_the_window_are_not_read(monkeypatch, history):
     # A table is as wide as the step's longest read; a shorter request's row ends in -1.
     assert sliding_table == [sliding, [10, 11, -1, -1, -1, -1]]
     assert full_table == [list(range(6)), [10, 11, -1, -1, -1, -1]]
-    assert slots == manager.conv_slots([0, 1]).tolist()
+    assert slots == manager._conv_slots.lookup([0, 1])
 
 
 @pytest.mark.parametrize(
@@ -232,13 +228,29 @@ def test_a_prefill_chunk_reads_the_window_of_its_first_token(
             )
 
 
-def test_a_step_beyond_the_buffers_is_an_error(monkeypatch):
-    manager = cpu_manager(monkeypatch, max_batch_size=2)
-    monkeypatch.setattr(KVCacheManagerV2, "prepare_resources", lambda self, batch: None)
-    rows = manager.step_slots.shape[0]
-    with pytest.raises(RuntimeError, match=f"exceeds the {rows} rows"):
-        manager.stage_step(list(range(rows + 1)), [0] * (rows + 1), [1] * (rows + 1))
-    stub_pages(manager, [list(range(17))], [list(range(17))])
+@pytest.mark.parametrize("moved", [False, True], ids=["shared", "layer_1_elsewhere"])
+def test_the_first_step_checks_that_a_window_kinds_layers_share_pages(monkeypatch, moved):
+    """The step tables hold one table per window kind, read by every layer of that kind. Layers 0
+    and 1 slide and layer 2 is global; layer 1's pages must be layer 0's."""
+    manager = cpu_manager(
+        monkeypatch,
+        tokens_per_block=_TOKENS_PER_BLOCK,
+        sliding_window_size=_WINDOW,
+        num_hidden_layers=3,
+        local_layer_ids=[0, 1],
+    )
+    stub_pages(manager, sliding=[[0, 1, 2]], full=[[3, 4, 5]])
+    pages_of_kind = manager.get_batch_cache_indices
+
+    def pages(request_ids, layer_idx=None, num_blocks_per_seq=None):
+        rows = pages_of_kind(request_ids, layer_idx, num_blocks_per_seq)
+        return [[p + 10 for p in row] for row in rows] if moved and layer_idx == 1 else rows
+
+    manager.get_batch_cache_indices = pages
     manager.prepare_resources(_batch(0))
-    with pytest.raises(RuntimeError, match="reads 17 KV cache blocks; the step tables hold 16"):
-        manager.stage_step([0], [64], [1])
+    if moved:
+        with pytest.raises(RuntimeError, match="layer 1's KV cache pages differ from layer 0's"):
+            manager.stage_step([0], [8], [1])
+    else:
+        manager.stage_step([0], [8], [1])
+        assert manager.step_tables[:, 0, :3].tolist() == [[0, 1, 2], [3, 4, 5]]

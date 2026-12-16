@@ -3,7 +3,9 @@
 """Where an Inkling2ForConditionalGeneration config lands. Read this file and you know.
 
 There is no built-in implementation of this architecture, so a deployment this route declines
-fails in `auto` and `require` alike, with the reason `NoTarget` states.
+fails in `auto` and `require` alike, with the reason `NoTarget` states. KV cache block reuse is not
+a fact here: the target declares it unsupported (`@KvCacheBlockReuse.unsupported()`), so
+`modeling_v2_resolve` refuses it with a `ValueError`.
 """
 
 from __future__ import annotations
@@ -148,11 +150,6 @@ def route(
         "KV cache manager V2 (use_kv_cache_manager_v2 true or auto)": (
             kv_cache_config.use_kv_cache_manager_v2 is not False
         ),
-        # Read only where the arguments set it: the target's model defaults turn it off.
-        "no KV cache block reuse (the convolution windows are not cached)": not (
-            "enable_block_reuse" in kv_cache_config.model_fields_set
-            and kv_cache_config.enable_block_reuse
-        ),
         "no SWA scratch reuse (the page tables do not map scratch slots)": not kv_cache_config.enable_swa_scratch_reuse,
         windows_fact: released_windows,
         # Otherwise the manager keeps the whole context on every layer instead of the windows.
@@ -167,7 +164,9 @@ def route(
         "no KV cache connector (kv_connector_config unset)": llm_args.kv_connector_config is None,
         # Decode steps read the TRTLLM backend's device KV lengths and may be captured; a step
         # with context requests plans its tiles on the host, so it must run eagerly.
-        "the TRTLLM attention backend (attn_backend TRTLLM)": llm_args.attn_backend == "TRTLLM",
+        "the TRTLLM attention backend (attn_backend TRTLLM)": (
+            str(llm_args.attn_backend).upper() == "TRTLLM"
+        ),
         "no prefill CUDA graphs (prefill_cuda_graph_backend disabled)": (
             llm_args.prefill_cuda_graph_backend == "disabled"
         ),
@@ -183,7 +182,8 @@ def route(
         "no routed experts in the output (enable_return_routed_experts off)": (
             not llm_args.enable_return_routed_experts
         ),
-        # Unset, the target's model defaults set it to MAX_SEQ_LEN.
+        # Unset, the target's model defaults set it to MAX_SEQ_LEN. An explicit None keeps it None,
+        # and the target's `infer_max_seq_len` caps the length the engine infers at MAX_SEQ_LEN.
         f"a max_seq_len of at most {MAX_SEQ_LEN}, if set": llm_args.max_seq_len is None
         or 0 < llm_args.max_seq_len <= MAX_SEQ_LEN,
     }
