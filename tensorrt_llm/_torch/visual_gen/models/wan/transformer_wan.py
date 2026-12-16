@@ -47,15 +47,6 @@ from tensorrt_llm._torch.visual_gen.utils import SequenceSharder
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
-try:
-    # Available in transformers<5
-    from transformers.modeling_utils import get_parameter_device
-except ImportError:
-    # Removed in transformers>=5
-    def get_parameter_device(module):
-        return next(module.parameters()).device
-
-
 # =========================================================================
 # 1. Rotary Positional Embeddings
 # =========================================================================
@@ -628,6 +619,8 @@ class WanBlock(nn.Module):
         timestep=None,
     ):
         pertoken_adaln = self._pertoken_adaln.prepare(x, temb, self.scale_shift_table)
+        shift_msa = scale_msa = gate_msa = None
+        c_shift_msa = c_scale_msa = c_gate_msa = None
         if pertoken_adaln is None:
             if temb.ndim == 4:
                 # temb: batch_size, seq_len, 6, hidden_size
@@ -1021,7 +1014,7 @@ class WanTransformer3DModel(BaseDiffusionModel):
     def forward(
         self,
         hidden_states,
-        timestep=None,
+        timestep: Optional[torch.Tensor] = None,
         encoder_hidden_states=None,
         encoder_hidden_states_image=None,
         **kwargs,

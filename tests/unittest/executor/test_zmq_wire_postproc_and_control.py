@@ -12,7 +12,7 @@ import os
 import pickle
 import struct
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -80,6 +80,10 @@ pytestmark = pytest.mark.cpu_only
 
 
 class _Worker:
+    mapping: SimpleNamespace
+    dropped_event_count: int
+    _fetch_stats_with_raw_entries: Callable[[], tuple[list[object], list[object], bool]]
+
     def __init__(self) -> None:
         self.engine = SimpleNamespace(_num_embeddings=256, enable_iter_perf_stats=True)
         self.llm_args = SimpleNamespace(max_beam_width=4, model="test")
@@ -133,6 +137,8 @@ class _Worker:
         return b"\x00opaque\xff"
 
     def start_profile(self, **profile: object) -> None:
+        if profile.get("activities") == ["XPU"]:
+            raise ValueError("start_profile: XPU profiling is unsupported on CUDA-only worker.")
         if self.profile is not None:
             raise RequestError("A profile is already in progress")
         self.profile = profile
@@ -174,6 +180,7 @@ def test_control_round_trip(
     reset_global_wire_stats()
     worker, _, _, client = live_control
     info = client.call(ControlMethod.GET_INFO, control_pb2.GetInfoRequest())
+    assert isinstance(info, control_pb2.GetInfoResponse)
     stats_after = get_global_wire_stats()
     assert stats_after["control_frames_sent"] >= 2 and stats_after["control_frames_recv"] >= 2
     assert (info.server.version.major, info.server.version.minor) == (1, 2)
@@ -187,15 +194,18 @@ def test_control_round_trip(
     assert not info.capabilities.admin.sleep_wakeup
     worker.engine.enable_kv_cache_events = True
     info = client.call(ControlMethod.GET_INFO, control_pb2.GetInfoRequest())
+    assert isinstance(info, control_pb2.GetInfoResponse)
     assert info.capabilities.kv.events.mode == capabilities_pb2.KV_EVENTS_MODE_NONE
     worker.llm_args.sleep_config = object()
     worker.get_kv_cache_capacity = lambda: {"maxNumBlocks": 18, "tokensPerBlock": 32}
     info = client.call(ControlMethod.GET_INFO, control_pb2.GetInfoRequest())
+    assert isinstance(info, control_pb2.GetInfoResponse)
     assert info.capabilities.admin.sleep_wakeup
     assert info.capabilities.kv.events.mode == capabilities_pb2.KV_EVENTS_MODE_PULL
     worker.get_kv_cache_capacity = _Worker.get_kv_cache_capacity.__get__(worker)
 
     health = client.call(ControlMethod.HEALTH, control_pb2.HealthRequest())
+    assert isinstance(health, control_pb2.HealthResponse)
     assert health.state == control_pb2.HEALTH_STATE_SERVING
     assert {check.name: check.ok for check in health.checks} == {
         "executor_loop": True,
@@ -203,17 +213,21 @@ def test_control_round_trip(
     }
     worker.engine.kv_cache_transceiver = object()
     health = client.call(ControlMethod.HEALTH, control_pb2.HealthRequest())
+    assert isinstance(health, control_pb2.HealthResponse)
     assert {check.name: check.ok for check in health.checks}["transceiver"]
     worker.engine.execution_error = RuntimeError("backend died")
     health = client.call(ControlMethod.HEALTH, control_pb2.HealthRequest())
+    assert isinstance(health, control_pb2.HealthResponse)
     assert health.state == control_pb2.HEALTH_STATE_DEAD
     assert not health.checks[0].ok
 
     capacity = client.call(ControlMethod.GET_KV_CAPACITY, control_pb2.GetKvCapacityRequest())
+    assert isinstance(capacity, control_pb2.KvCapacityResponse)
     assert (capacity.max_blocks, capacity.tokens_per_block, capacity.max_tokens) == (18, 32, 576)
     assert capacity.kv_events_enabled
 
     load = client.call(ControlMethod.GET_LOAD, control_pb2.GetLoadRequest())
+    assert isinstance(load, control_pb2.LoadInfo)
     assert load.HasField("sampled_at_unix_nanos")
     assert load.sampled_at_unix_nanos == 11101
     assert (load.kv_blocks_used, load.kv_blocks_total, load.inflight_handles) == (7, 18, 2)
@@ -225,6 +239,7 @@ def test_control_round_trip(
     response = client.call(
         ControlMethod.GET_TRANSCEIVER_STATE, control_pb2.GetTransceiverStateRequest()
     )
+    assert isinstance(response, control_pb2.GetTransceiverStateResponse)
     assert response.state == b"\x00opaque\xff"
 
 
@@ -244,6 +259,7 @@ def test_control_stats_and_events(
         ControlMethod.GET_ITERATION_STATS,
         control_pb2.GetIterationStatsRequest(since_iter=8),
     )
+    assert isinstance(delta, control_pb2.GetIterationStatsResponse)
     assert [stat.iter for stat in delta.stats] == [9]
     assert delta.stats[0].kv.free_num_blocks == 11
     assert delta.stats[0].wall_time_unix_ms == int(
@@ -254,11 +270,14 @@ def test_control_stats_and_events(
             ControlMethod.GET_ITERATION_STATS,
             control_pb2.GetIterationStatsRequest(consume=True, max_count=1),
         )
+        assert isinstance(result, control_pb2.GetIterationStatsResponse)
         assert [stat.iter for stat in result.stats] == [expected]
-    assert not client.call(
+    empty = client.call(
         ControlMethod.GET_ITERATION_STATS,
         control_pb2.GetIterationStatsRequest(consume=True),
-    ).stats
+    )
+    assert isinstance(empty, control_pb2.GetIterationStatsResponse)
+    assert not empty.stats
 
     worker.events = [
         {
@@ -274,7 +293,9 @@ def test_control_stats_and_events(
         },
     ]
     first = client.call(ControlMethod.GET_KV_EVENTS, control_pb2.GetKvEventsRequest(max_count=1))
+    assert isinstance(first, stats_pb2.KvEventBatch)
     second = client.call(ControlMethod.GET_KV_EVENTS, control_pb2.GetKvEventsRequest())
+    assert isinstance(second, stats_pb2.KvEventBatch)
     assert first.events[0].kind == stats_pb2.KV_EVENT_KIND_CREATED
     assert list(first.events[0].created.num_blocks_per_cache_level) == [18, 3]
     assert second.events[0].event_id == 2
@@ -299,8 +320,10 @@ def test_control_stats_retention(configured_limit: int | None) -> None:
                 ControlMethod.GET_ITERATION_STATS,
                 control_pb2.GetIterationStatsRequest(consume=consume),
             )
+            assert isinstance(response, control_pb2.GetIterationStatsResponse)
             assert [stat.iter for stat in response.stats] == list(range(start, 1002))
         info = client.call(ControlMethod.GET_INFO, control_pb2.GetInfoRequest())
+        assert isinstance(info, control_pb2.GetInfoResponse)
         assert info.capabilities.metrics.iteration_stats_max == (
             0 if configured_limit == -1 else 1001
         )
@@ -314,6 +337,7 @@ def test_control_stats_retention(configured_limit: int | None) -> None:
                     ControlMethod.GET_ITERATION_STATS,
                     control_pb2.GetIterationStatsRequest(consume=False),
                 )
+                assert isinstance(history, control_pb2.GetIterationStatsResponse)
                 assert len(history.stats) == 1001
             # Single-rank PyExecutor retains max_stats_len + 1 rows (checks len > max before append).
             assert len(server._unread_stats) == 1002
@@ -322,6 +346,7 @@ def test_control_stats_retention(configured_limit: int | None) -> None:
                 ControlMethod.GET_ITERATION_STATS,
                 control_pb2.GetIterationStatsRequest(consume=True),
             )
+            assert isinstance(drained, control_pb2.GetIterationStatsResponse)
             assert [stat.iter for stat in drained.stats] == list(range(2498, 3500))
     finally:
         client.close()
@@ -1068,6 +1093,7 @@ def test_control_late_reply_does_not_satisfy_next_call(
     finally:
         release.set()
     reply = fresh.result(timeout=2)
+    assert isinstance(reply, control_pb2.KvCapacityResponse)
     assert (reply.max_blocks, reply.tokens_per_block, reply.max_tokens) == (64, 64, 4096)
 
 
@@ -1162,7 +1188,9 @@ def test_control_admin_is_fifo_while_reads_remain_responsive(
             assert worker.admin_calls == ["stop started"] and not first.done()
 
             release.set()
-            assert first.result(timeout=2).message == "ok"
+            reply = first.result(timeout=2)
+            assert isinstance(reply, control_pb2.AdminResponse)
+            assert reply.message == "ok"
             for expected_admin_id in (1, 2):
                 assert socket.poll(1000)
                 method, call_id, body = control._unpack_control(socket.recv(), key)
@@ -1238,6 +1266,12 @@ class _RequestFrames:
         self.legacy.append(request)
 
 
+def _request_frames(proxy: GenerationExecutorProxy) -> _RequestFrames:
+    queue = proxy.request_queue
+    assert isinstance(queue, _RequestFrames)
+    return queue
+
+
 def _proxy(mode: str, key: bytes) -> GenerationExecutorProxy:
     proxy = GenerationExecutorProxy.__new__(GenerationExecutorProxy)
     proxy.workers_started = False
@@ -1276,15 +1310,47 @@ def test_proxy_control_and_admin(
         assert load["freeKvBlocks"] == 11
         assert load["ranks"][0]["runningRequests"] == 1
         assert proxy.get_data_transceiver_state() == b"\x00opaque\xff"
-        proxy.start_profile(output_dir="/profiles", num_steps=3, start_step=2, activities=["cpu"])
+        proxy.start_profile(
+            output_dir=Path("/profiles"),
+            num_steps=3,
+            start_step=2,
+            activities=["cpu"],
+            with_stack=True,
+            record_shapes=False,
+            profile_memory=True,
+            profile_prefix="capture",
+        )
         assert worker.profile == {
             "output_dir": "/profiles",
             "num_steps": 3,
             "start_step": 2,
             "activities": ["cpu"],
+            "with_stack": True,
+            "record_shapes": False,
+            "profile_memory": True,
+            "profile_prefix": "capture",
         }
         with pytest.raises(RequestError, match="already in progress"):
             proxy.start_profile()
+        proxy.stop_profile()
+        assert worker.profile is None
+        with pytest.raises(ValueError, match="non-empty"):
+            proxy.start_profile(activities=[])
+        assert worker.profile is None
+        with pytest.raises(ValueError, match="XPU"):
+            proxy.start_profile(activities=["XPU"])
+        assert worker.profile is None
+        proxy.start_profile()
+        assert worker.profile == {
+            "output_dir": None,
+            "num_steps": None,
+            "start_step": 0,
+            "activities": None,
+            "with_stack": False,
+            "record_shapes": True,
+            "profile_memory": False,
+            "profile_prefix": None,
+        }
         proxy.stop_profile()
         assert worker.profile is None
         assert proxy.collective_rpc("sleep", args=(["kv_cache"],)) == [None]
@@ -1328,6 +1394,181 @@ def test_proxy_control_and_admin(
         asyncio.run(read_queues())
     finally:
         proxy.shutdown()
+
+
+def test_zmq_admin_retains_late_stop_profile_export_failure(
+    live_control: tuple[_Worker, str, bytes, ZmqControlClient],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A late trace-export failure from a timed-out ZMQ Admin stop_profile is reported on retry."""
+    import time
+
+    from tensorrt_llm.executor.request import PROFILE_EXPORT_FAILED, PROFILE_STOP_TIMEOUT
+    from tensorrt_llm.executor.zmq_wire.control import _PROFILE_EXPORT_FAILED_PREFIX
+
+    assert _PROFILE_EXPORT_FAILED_PREFIX == PROFILE_EXPORT_FAILED
+    worker, _addr, _key, client = live_control
+    stop_req = control_pb2.AdminRequest(stop_profile=control_pb2.StopProfileCommand())
+    start_req = control_pb2.AdminRequest(start_profile=control_pb2.StartProfileCommand())
+
+    # 1. Timed-out stop_profile whose late reply reports PROFILE_EXPORT_FAILED is retained
+    #    even if another RPC drains the stale reply first, and surfaces on the next stop_profile.
+    release_first_stop = threading.Event()
+    first_stop_entered = threading.Event()
+    first_stop_finished = threading.Event()
+    call_count = 0
+
+    def slow_export_fail_stop() -> None:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            first_stop_entered.set()
+            release_first_stop.wait(timeout=5.0)
+            try:
+                raise RequestError(f"{PROFILE_EXPORT_FAILED}: disk full")
+            finally:
+                first_stop_finished.set()
+
+    monkeypatch.setattr(worker, "stop_profile", slow_export_fail_stop)
+    with pytest.raises(TimeoutError):
+        client.call(ControlMethod.ADMIN, stop_req, timeout=0.05)
+    assert first_stop_entered.wait(timeout=2.0)
+    # Wait for the client socket thread to record the timed-out call ID before releasing
+    # the worker so the late error frame is definitely drained by the subsequent HEALTH RPC.
+    timeout_deadline = time.monotonic() + 2.0
+    while not client._timed_out_stop_profile_ids and time.monotonic() < timeout_deadline:
+        time.sleep(0.01)
+    assert client._timed_out_stop_profile_ids
+    release_first_stop.set()
+    assert first_stop_finished.wait(timeout=2.0)
+
+    # An intervening non-profile RPC drains the stale error frame without dropping it.
+    deadline = time.monotonic() + 2.0
+    health_calls = 0
+    while client._late_stop_profile_error is None and time.monotonic() < deadline:
+        health = client.call(ControlMethod.HEALTH, control_pb2.HealthRequest(), timeout=2.0)
+        assert health.state == control_pb2.HEALTH_STATE_SERVING
+        health_calls += 1
+        if client._late_stop_profile_error is None:
+            time.sleep(0.01)
+    assert health_calls >= 1
+    assert client._late_stop_profile_error == f"{PROFILE_EXPORT_FAILED}: disk full"
+
+    # A cancelled async submit() retry must not consume the retained export failure,
+    # and both queued and in-flight cancelled futures must still wake wait()/as_completed().
+    from concurrent.futures import as_completed, wait
+
+    cancel_entered = threading.Event()
+    cancel_release = threading.Event()
+
+    def slow_retry_stop() -> None:
+        cancel_entered.set()
+        cancel_release.wait(timeout=5.0)
+
+    monkeypatch.setattr(worker, "stop_profile", slow_retry_stop)
+    cancelled_retry = client.submit(ControlMethod.ADMIN, stop_req, timeout=2.0)
+    assert cancel_entered.wait(timeout=2.0)
+    queued_cancelled = client.submit(ControlMethod.HEALTH, control_pb2.HealthRequest(), timeout=2.0)
+    assert queued_cancelled.cancel()
+    done_queued, pending_queued = wait([queued_cancelled], timeout=2.0)
+    assert done_queued == {queued_cancelled} and not pending_queued
+    assert list(as_completed([queued_cancelled], timeout=2.0)) == [queued_cancelled]
+
+    assert cancelled_retry.cancel()
+    cancel_release.set()
+    done_inflight, pending_inflight = wait([cancelled_retry], timeout=2.0)
+    assert done_inflight == {cancelled_retry} and not pending_inflight
+    assert list(as_completed([cancelled_retry], timeout=2.0)) == [cancelled_retry]
+
+    monkeypatch.setattr(worker, "stop_profile", lambda: None)
+    with pytest.raises(RequestError, match=f"{PROFILE_EXPORT_FAILED}: disk full"):
+        client.call(ControlMethod.ADMIN, stop_req, timeout=2.0)
+    # Consumed once reported: subsequent stop succeeds cleanly.
+    client.call(ControlMethod.ADMIN, stop_req, timeout=2.0)
+
+    # Cancelling a queued future while the completion thread is blocked inside another
+    # future's done callback must still wake wait() and as_completed() inside that callback.
+    first_release = threading.Event()
+    blocker_release = threading.Event()
+    cb_entered = threading.Event()
+    cb_ok = threading.Event()
+    cb_calls = 0
+
+    def gated_stop_profile() -> None:
+        nonlocal cb_calls
+        cb_calls += 1
+        if cb_calls == 1:
+            first_release.wait(timeout=5.0)
+        elif cb_calls == 2:
+            blocker_release.wait(timeout=5.0)
+
+    monkeypatch.setattr(worker, "stop_profile", gated_stop_profile)
+    first_done = client.submit(ControlMethod.ADMIN, stop_req, timeout=2.0)
+    blocker = client.submit(ControlMethod.ADMIN, stop_req, timeout=2.0)
+    queued_for_cb = client.submit(ControlMethod.HEALTH, control_pb2.HealthRequest(), timeout=2.0)
+
+    def wait_inside_callback(_fut: object) -> None:
+        if threading.current_thread() is not client._completion_thread:
+            return
+        cb_entered.set()
+        done_cb, pending_cb = wait([queued_for_cb], timeout=2.0)
+        if (
+            done_cb == {queued_for_cb}
+            and not pending_cb
+            and list(as_completed([queued_for_cb], timeout=2.0)) == [queued_for_cb]
+        ):
+            cb_ok.set()
+
+    first_done.add_done_callback(wait_inside_callback)
+    first_release.set()
+    assert cb_entered.wait(timeout=2.0)
+    assert queued_for_cb.cancel()
+    assert cb_ok.wait(timeout=2.0)
+    blocker_release.set()
+    blocker.result(timeout=2.0)
+
+    # 2. A subsequent successful start_profile supersedes any retained export failure.
+    release_second_stop = threading.Event()
+    second_stop_entered = threading.Event()
+    second_count = 0
+
+    def slow_fail_then_clear() -> None:
+        nonlocal second_count
+        second_count += 1
+        if second_count == 1:
+            second_stop_entered.set()
+            release_second_stop.wait(timeout=5.0)
+            raise RequestError(f"{PROFILE_EXPORT_FAILED}: stale failure")
+
+    monkeypatch.setattr(worker, "stop_profile", slow_fail_then_clear)
+    with pytest.raises(TimeoutError):
+        client.call(ControlMethod.ADMIN, stop_req, timeout=0.05)
+    assert second_stop_entered.wait(timeout=2.0)
+    release_second_stop.set()
+
+    client.call(ControlMethod.ADMIN, start_req, timeout=2.0)
+    client.call(ControlMethod.ADMIN, stop_req, timeout=2.0)
+
+    # 3. A late PROFILE_STOP_TIMEOUT (not an export failure) does not poison the retry stop.
+    release_third_stop = threading.Event()
+    third_stop_entered = threading.Event()
+    third_count = 0
+
+    def slow_timeout_then_ok() -> None:
+        nonlocal third_count
+        third_count += 1
+        if third_count == 1:
+            third_stop_entered.set()
+            release_third_stop.wait(timeout=5.0)
+            raise RequestError(PROFILE_STOP_TIMEOUT)
+
+    monkeypatch.setattr(worker, "stop_profile", slow_timeout_then_ok)
+    with pytest.raises(TimeoutError):
+        client.call(ControlMethod.ADMIN, stop_req, timeout=0.05)
+    assert third_stop_entered.wait(timeout=2.0)
+    release_third_stop.set()
+
+    client.call(ControlMethod.ADMIN, stop_req, timeout=2.0)
 
 
 def worker_event(event_id: int) -> list[dict]:
@@ -1456,12 +1697,12 @@ def test_proxy_handshake_guards_v12_fields(
                 assert proxy._results == {}
             else:
                 proxy.submit(request)
-                assert proxy.request_queue.legacy[-1] is request
-        assert proxy.request_queue.frames == []
+                assert _request_frames(proxy).legacy[-1] is request
+        assert _request_frames(proxy).frames == []
         proxy.submit(GenerationRequest([1], SamplingParams(max_tokens=8)))
         proxy.submit(GenerationRequest([1], SamplingParams(max_tokens=8, use_beam_search=True)))
-        assert len(proxy.request_queue.frames) == 2
-        (beam,) = worker_decode_raw_frame(proxy.request_queue.frames[-1], key)
+        assert len(_request_frames(proxy).frames) == 2
+        (beam,) = worker_decode_raw_frame(_request_frames(proxy).frames[-1], key)
         assert beam.sampling_params.use_beam_search
     finally:
         proxy.shutdown()
@@ -1560,7 +1801,7 @@ def test_frontend_postprocessing_order_isolation_and_cancellation(
             [80, 81], SamplingParams(max_tokens=8), postproc_params=params, streaming=streaming
         )
         result = proxy.submit(req)
-        (decoded,) = worker_decode_raw_frame(proxy.request_queue.frames[-1], key)
+        (decoded,) = worker_decode_raw_frame(_request_frames(proxy).frames[-1], key)
         assert decoded.postproc_params is None
         assert req.postproc_params is result.postproc_params is params
         return result
@@ -1608,12 +1849,12 @@ def test_frontend_postprocessing_order_isolation_and_cancellation(
                 failed.result(timeout=2)
         assert proxy._results == {}
         cancelled = []
-        for frame in proxy.request_queue.frames[4:]:
+        for frame in _request_frames(proxy).frames[4:]:
             (request,) = worker_decode_raw_frame(frame, key)
             assert isinstance(request, CancellingRequest)
             cancelled.append(request.id)
         assert sorted(cancelled) == sorted([streaming.id, formatter_error.id, hook_error.id])
-        assert proxy.request_queue.legacy == []
+        assert _request_frames(proxy).legacy == []
     finally:
         release_stream.set()
         proxy.shutdown()
@@ -1636,7 +1877,7 @@ def test_frontend_preserves_prompt_echo_for_pickled_response_batch(
     )
     try:
         result = proxy.submit(request)
-        assert len(proxy.request_queue.frames) == 1
+        assert len(_request_frames(proxy).frames) == 1
         # A mixed batch can deliver a native response for a protobuf request.
         response = LlmResponse(
             request_id=request.id,
@@ -1665,7 +1906,7 @@ def test_frontend_snapshots_streaming_formatter_containers(
     ChunkRow = namedtuple("ChunkRow", ["ids"])
 
     class TokenHistory(list):
-        pass
+        metadata: MappingProxyType[str, list[int]]
 
     @dataclass(slots=True)
     class SlottedWrap:
@@ -2059,13 +2300,13 @@ def test_non_streaming_formatter_waits_for_thinking_budget_terminal_step(
     )
     try:
         result = proxy.submit(request)
-        (initial,) = worker_decode_raw_frame(proxy.request_queue.frames[-1], key)
+        (initial,) = worker_decode_raw_frame(_request_frames(proxy).frames[-1], key)
         assert initial.streaming
         _dispatch(proxy, request.id, "ab")
-        (cancel,) = worker_decode_raw_frame(proxy.request_queue.frames[-1], key)
+        (cancel,) = worker_decode_raw_frame(_request_frames(proxy).frames[-1], key)
         assert isinstance(cancel, CancellingRequest)
         _dispatch(proxy, request.id, "", final=True, reason=FinishReason.CANCELLED)
-        (continuation,) = worker_decode_raw_frame(proxy.request_queue.frames[-1], key)
+        (continuation,) = worker_decode_raw_frame(_request_frames(proxy).frames[-1], key)
         assert continuation.id != request.id
         _dispatch(proxy, continuation.id, "c", final=True)
         assert result.result(timeout=2).outputs[0]._postprocess_result == [97, 30, 31, 99]

@@ -39,7 +39,6 @@
 #include "kv_cache_manager_v2/utils/cudaContextScope.h"
 #include "kv_cache_manager_v2/utils/optionalGilRelease.h"
 #include "tensorrt_llm/common/envUtils.h"
-#include "tensorrt_llm/common/logger.h"
 
 #include <algorithm>
 #include <cassert>
@@ -717,39 +716,6 @@ public:
     {
         nb::gil_scoped_acquire acquire;
         return nb::cast<std::vector<std::vector<kv::KVCacheEvent>>>(nb::borrow<nb::object>(mCallback)(events));
-    }
-
-private:
-    PyObject* mCallback;
-};
-
-//! Owns a reference to the host-drop hook's Python callable and drops it under the GIL, wherever the last copy of the
-//! hook is destroyed (removal, replacement or manager teardown).
-class PythonHostDropCallback
-{
-public:
-    explicit PythonHostDropCallback(nb::handle callback)
-        : mCallback(callback.ptr())
-    {
-        Py_INCREF(mCallback);
-    }
-
-    ~PythonHostDropCallback()
-    {
-        if (Py_IsInitialized())
-        {
-            nb::gil_scoped_acquire acquire;
-            Py_DECREF(mCallback);
-        }
-    }
-
-    PythonHostDropCallback(PythonHostDropCallback const&) = delete;
-    PythonHostDropCallback& operator=(PythonHostDropCallback const&) = delete;
-
-    //! The caller must hold the GIL.
-    [[nodiscard]] nb::handle get() const noexcept
-    {
-        return nb::handle(mCallback);
     }
 
 private:
@@ -4109,65 +4075,13 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 return self.poolGroupDescs().raw();
             })
         .def(
-            "set_host_drop_hook",
-            [](kv::KvCacheManager& self, nb::object callback)
-            {
-                kv::HostDropHook hook;
-                if (!callback.is_none())
-                {
-                    KVCM2_REJECT_IF_POISONED();
-                    TLLM_CHECK_WITH_INFO(
-                        PyCallable_Check(callback.ptr()), "set_host_drop_hook: callback must be callable or None");
-                    auto holder = std::make_shared<PythonHostDropCallback>(callback);
-                    hook = [holder = std::move(holder)](std::vector<kv::HostDropRecord> const& records)
-                    {
-                        // Keeps the callable alive for this call even if the closure that holds it is destroyed.
-                        auto const callable = holder;
-                        nb::gil_scoped_acquire gil;
-                        // ~CommittedPage can get here from tp_dealloc while an exception is in flight: park it, so
-                        // the hook starts with a clean error indicator and the caller gets its exception back.
-                        nb::error_scope const pendingError;
-                        try
-                        {
-                            nb::list items;
-                            for (auto const& r : records)
-                            {
-                                items.append(nb::make_tuple(nb::bytes(r.key.data(), r.key.size()), r.lifeCycle,
-                                    r.numTokens, r.address, r.bytes));
-                            }
-                            callable->get()(items);
-                        }
-                        catch (std::exception const& error) // nb::python_error included
-                        {
-                            // Rethrown as a plain C++ exception while the GIL is held (a python_error must not leave
-                            // it), so the storage manager counts and logs the failed hand-off as for a C++ hook.
-                            throw std::runtime_error(error.what());
-                        }
-                    };
-                }
-                // Never wait for the API lock with the GIL held: an evicting thread holds that lock while it waits
-                // for the GIL inside the hook. The replaced hook is destroyed after the lock is released (its
-                // callable takes the GIL to drop its reference), but before the GIL is taken back.
-                nb::gil_scoped_release release;
-                kv::HostDropHook previous;
-                {
-                    auto const apiLock = self.lockExclusive();
-                    // A hook runs under this lock: a nested call would replace, and destroy, the running hook.
-                    TLLM_CHECK_WITH_INFO(
-                        apiLock.owns(), "set_host_drop_hook cannot be called from inside a KVCacheManager callback");
-                    previous = self.storage().setHostDropHook(std::move(hook));
-                }
-            },
-            nb::arg("callback").none())
-        .def(
             "host_drop_ring",
-            [](kv::KvCacheManager& self, size_t ringBytes, bool preferKernel, bool lossless, double losslessMaxWaitS,
-                size_t losslessChunk)
+            [](kv::KvCacheManager& self, size_t ringBytes)
             {
                 kv::HostDropRingInfo info{};
                 {
                     // Setup shares the storage with eviction and shutdown, so it takes the exclusive API lock (after
-                    // the GIL is released, as in set_host_drop_hook) and runs in the manager's CUDA context.
+                    // the GIL is released) and runs in the manager's CUDA context.
                     KVCM2_REJECT_IF_POISONED();
                     nb::gil_scoped_release release;
                     kv::CudaContextScope const context(self.cudaContext());
@@ -4175,14 +4089,11 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                     auto const apiLock = self.lockExclusive();
                     TLLM_CHECK_WITH_INFO(
                         apiLock.owns(), "host_drop_ring cannot be called from inside a KVCacheManager callback");
-                    info = self.storage().setUpHostDropRing(ringBytes, preferKernel,
-                        kv::HostDropLosslessConfig{
-                            .enabled = lossless, .maxWaitS = losslessMaxWaitS, .minChunk = losslessChunk});
+                    info = self.storage().setUpHostDropRing(ringBytes);
                 }
                 return nb::make_tuple(info.address, info.slotBytes, info.numSlots, info.kernelCopy);
             },
-            nb::arg("ring_bytes"), nb::arg("prefer_kernel") = true, nb::arg("lossless") = false,
-            nb::arg("lossless_max_wait_s") = 2.0, nb::arg("lossless_chunk") = 64)
+            nb::arg("ring_bytes"))
         .def(
             "drain_host_drops",
             [](kv::KvCacheManager& self, size_t maxRecords)
@@ -4227,9 +4138,6 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 out["handed"] = c.handed.load();
                 out["ring_full"] = c.ringFull.load();
                 out["errors"] = c.errors.load();
-                out["waits"] = c.waits.load();
-                out["wait_ns"] = c.waitNs.load();
-                out["timeouts"] = c.timeouts.load();
                 return out;
             })
         // The cold-page codec, run against caller-owned memory for a KV connector's store; see

@@ -64,6 +64,106 @@ _REMOTE_METADATA_PATTERNS: list[str] = [
 ]
 
 
+def tokenizer_source(spec: object) -> Path | str | None:
+    """Normalize a tokenizer or model specification for source comparison.
+
+    Args:
+        spec: Local directory path, HuggingFace Hub repo identifier, or other value.
+
+    Returns:
+        Resolved ``Path`` when ``spec`` points to an existing local directory, a
+        trimmed Hub identifier string with trailing slashes removed, or ``None``
+        when ``spec`` is empty or not a ``str``/``Path``.
+    """
+    if not isinstance(spec, (str, Path)) or not (raw := str(spec).strip()):
+        return None
+    path = Path(os.path.expanduser(raw))
+    return path.resolve() if path.is_dir() else raw.rstrip("/")
+
+
+def resolve_remote_tokenizer_dir(
+    tokenizer_spec: str | Path,
+    *,
+    model_spec: object,
+    revision: str | None,
+    tokenizer_revision: str | None,
+    trust_remote_code: bool,
+    strict_revision: bool = True,
+) -> Path | None:
+    """Resolve a tokenizer directory by downloading metadata files without weights.
+
+    Args:
+        tokenizer_spec: Local tokenizer directory or HuggingFace Hub repo ID.
+        model_spec: Associated model directory or Hub repo ID; used to inherit
+            ``revision`` when ``tokenizer_spec`` refers to the same source.
+        revision: Optional model revision pin inherited when ``tokenizer_revision``
+            is unset and ``tokenizer_spec`` matches ``model_spec``.
+        tokenizer_revision: Explicit tokenizer revision pin (takes precedence over
+            ``revision``).
+        trust_remote_code: Whether to also download ``*.py`` files for custom
+            tokenizers.
+        strict_revision: When ``True`` and a revision pin is active, raise
+            ``ValueError`` if downloading or resolving the pinned snapshot fails;
+            when ``False`` (or unpinned), log a warning and return ``None``.
+
+    Returns:
+        Local directory ``Path`` containing tokenizer metadata, or ``None`` when
+        ``tokenizer_spec`` is a non-existent local-looking path or metadata
+        download fails in non-strict/unpinned mode.
+
+    Raises:
+        ValueError: If ``strict_revision`` is ``True``, an effective revision pin is
+            present, and the Hub metadata snapshot cannot be resolved to a directory.
+    """
+    source = tokenizer_source(tokenizer_spec)
+    if isinstance(source, Path):
+        return source
+    if not source or source.startswith((".", "/", "~")):
+        return None
+
+    from huggingface_hub.errors import HfHubHTTPError
+
+    from .utils import download_hf_partial as download_metadata
+
+    download_errors: tuple[type[Exception], ...] = (
+        OSError,
+        RuntimeError,
+        ValueError,
+        HfHubHTTPError,
+    )
+    try:
+        from httpx import HTTPError as HttpxError
+    except ImportError:
+        pass
+    else:
+        download_errors = (*download_errors, HttpxError)
+
+    same_as_model = source == tokenizer_source(model_spec)
+    pin = tokenizer_revision or (revision if same_as_model else None)
+    patterns = list(_REMOTE_METADATA_PATTERNS)
+    if trust_remote_code:
+        patterns.append("*.py")
+    try:
+        snapshot = download_metadata(source,
+                                     allow_patterns=patterns,
+                                     revision=pin)
+    except download_errors as exc:
+        if strict_revision and pin is not None:
+            raise ValueError(
+                f"Failed to resolve tokenizer snapshot for {source!r} "
+                f"at revision {pin!r}: {exc}") from exc
+        logger.warning(
+            f"Failed to download tokenizer metadata for {source!r}: {exc}")
+        return None
+    if snapshot.is_dir():
+        return snapshot
+    if strict_revision and pin is not None:
+        raise ValueError(
+            f"Tokenizer snapshot for {source!r} at revision {pin!r} "
+            f"did not resolve to a local directory: {snapshot}")
+    return None
+
+
 class ModelLoader:
     """The ModelLoader is used to build an end-to-end model for a single-gpu.
 
@@ -556,6 +656,8 @@ __all__ = [
     'update_llm_args_with_extra_dict',
     'update_llm_args_with_extra_options',
     'apply_model_defaults_to_llm_args',
+    'tokenizer_source',
+    'resolve_remote_tokenizer_dir',
 ]
 
 

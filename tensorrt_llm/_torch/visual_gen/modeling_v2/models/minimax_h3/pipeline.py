@@ -41,6 +41,7 @@ from .components.attention_adapters import resolve_h3_attention_cls
 from .components.attention_adapters.runtime import H3AttentionRuntime
 from .components.text_encoder import encode_text_tokens
 from .components.tiled_vae import TiledAutoencoderKLMiniMaxH3
+from .components.ulysses_peer_write_attention import H3UlyssesPeerWriteExchanges
 from .components.vae import (
     _prepare_audio_vae_decoder,
     _prepare_vae_decoder,
@@ -55,15 +56,17 @@ from .packing import (
     MINIMAX_H3_KEYFRAME_ENCODE_SEED,
     MINIMAX_H3_KEYFRAME_NOISE_AUG,
     MINIMAX_H3_MAX_DURATION,
+    MINIMAX_H3_MAX_PIXELS,
     MINIMAX_H3_MIN_DURATION,
     MINIMAX_H3_PIXEL_MEAN,
     MINIMAX_H3_PIXEL_STD,
     MINIMAX_H3_TEXT_TAG,
     MINIMAX_H3_VIDEO_TAG,
+    MiniMaxH3PackedSequence,
     align_num_frames,
     audio_latent_num_frames,
     build_packed_sequence,
-    build_row_timesteps,
+    build_row_timestep_plan,
     keyframe_condition_noise,
     patchify_video_latents,
     prepare_keyframe_image,
@@ -73,6 +76,20 @@ from .packing import (
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.visual_gen.sleep import PipelineSleepManager, SleepRestoreMode
+
+
+# Media rows have a fixed bound for standard requests. Reserve extra room for prompt
+# and vision tokens without making this an input limit.
+_CROSS_HOST_CONTEXT_ROWS = 4096
+
+
+def _cross_host_packed_rows() -> int:
+    """Packed row budget for a maximum-size clip and two conditioning keyframes."""
+    num_frames = align_num_frames(int(MINIMAX_H3_MAX_DURATION * MINIMAX_H3_FPS))
+    rows_per_frame = MINIMAX_H3_MAX_PIXELS // MINIMAX_H3_CANVAS_MULTIPLE**2
+    video_rows = (video_latent_num_frames(num_frames) + 2) * rows_per_frame
+    audio_rows = audio_latent_num_frames(num_frames) * MINIMAX_H3_AUDIO_CHANNELS
+    return video_rows + audio_rows + _CROSS_HOST_CONTEXT_ROWS
 
 
 def _component_skipped(
@@ -101,6 +118,46 @@ def _check_denoise_step(velocity: torch.Tensor, name: str, step: int) -> None:
             f"MiniMax-H3 {name} velocity is all zeros at denoising step {step}; "
             "this decodes to a blank output, so the result is rejected."
         )
+
+
+def _build_row_timestep_plans(
+    layout: MiniMaxH3PackedSequence,
+    video_timesteps: torch.Tensor,
+    audio_timesteps: torch.Tensor,
+    device: torch.device,
+) -> tuple[list[tuple[torch.Tensor, torch.Tensor]], list[tuple[torch.Tensor, torch.Tensor]]]:
+    """Build the row-timestep plan of a request on the host and its copy on ``device``.
+
+    Args:
+        layout: Packed sequence of the request.
+        video_timesteps: ``[num_steps]`` video schedule in H3 time (1 is clean).
+        audio_timesteps: ``[num_steps]`` audio schedule in H3 time.
+        device: Device the transformer runs on.
+
+    Returns:
+        ``(host_plan, device_plan)``. Entry ``i`` of each is the ``(values, indices)`` pair
+        ``build_row_timesteps`` yields for step ``i``: float32 ``[num_values]`` and int64
+        ``[sequence_length]``.
+    """
+    # The schedules live on the device: read each back once instead of once per step.
+    video_times = video_timesteps.tolist()
+    audio_times = audio_timesteps.tolist()
+    host_plan = build_row_timestep_plan(
+        layout,
+        video_times,
+        audio_times,
+        [max(video_time, MINIMAX_H3_KEYFRAME_NOISE_AUG) for video_time in video_times],
+        1.0,
+    )
+    # Steps that share a host index tensor share its device copy as well.
+    device_indices: dict[int, torch.Tensor] = {}
+    device_plan = []
+    for values, indices in host_plan:
+        indices_device = device_indices.get(id(indices))
+        if indices_device is None:
+            indices_device = device_indices[id(indices)] = indices.to(device)
+        device_plan.append((values.to(device), indices_device))
+    return host_plan, device_plan
 
 
 class H3PipelineBase(BasePipeline):
@@ -367,6 +424,20 @@ class H3PipelineBase(BasePipeline):
 
     def post_load_weights(self) -> None:
         super().post_load_weights()
+        # Collective: every rank decides here whether its attention layers use the peer-write
+        # Ulysses exchange, once the weights are on the GPU and before the blocks are compiled.
+        # wake_up() does not repeat it: sleep needs a single rank, which has no Ulysses exchange.
+        for runtime in self._iter_attention_runtimes():
+            exchanges = runtime.find_resource(H3UlyssesPeerWriteExchanges)
+            if exchanges is not None:
+                config = self.transformer.config
+                exchanges.prepare(
+                    (
+                        _cross_host_packed_rows(),
+                        config.num_attention_heads,
+                        config.attention_head_dim,
+                    )
+                )
         self._configure_scheduler_shifts()
         if self.vae is not None and self.device.type == "cuda":
             offloaded = (
@@ -858,6 +929,13 @@ class H3PipelineBase(BasePipeline):
         keyframe_anchors: Optional[tuple[str, ...]] = None,
         references: Optional[list] = None,
     ) -> PipelineOutput:
+        # Collective: every rank starts a request here, also after a request that failed. An
+        # attention call that the last request abandoned on every rank is closed now, so that
+        # request does not cost this one; ranks that cannot be realigned raise here alike.
+        for runtime in self._iter_attention_runtimes():
+            exchanges = runtime.find_resource(H3UlyssesPeerWriteExchanges)
+            if exchanges is not None:
+                exchanges.recover()
         manager = getattr(self, "_sleep_manager", None)
         with manager.generation() if manager is not None else nullcontext():
             return self._forward(
@@ -969,23 +1047,12 @@ class H3PipelineBase(BasePipeline):
                 f"{len(self.scheduler.timesteps)} vs "
                 f"{len(self.audio_scheduler.timesteps)} steps."
             )
-        row_timestep_plan_cpu = [
-            build_row_timesteps(
-                layout,
-                float(video_timestep),
-                float(audio_timestep),
-                max(float(video_timestep), MINIMAX_H3_KEYFRAME_NOISE_AUG),
-                1.0,
-            )
-            for video_timestep, audio_timestep in zip(
-                self.scheduler.timesteps,
-                self.audio_scheduler.timesteps,
-            )
-        ]
-        row_timestep_plan = [
-            (unique_ts.to(self.device), ts_idx.to(self.device))
-            for unique_ts, ts_idx in row_timestep_plan_cpu
-        ]
+        row_timestep_plan_cpu, row_timestep_plan = _build_row_timestep_plans(
+            layout,
+            self.scheduler.timesteps,
+            self.audio_scheduler.timesteps,
+            self.device,
+        )
         attach_layout_info = getattr(self.transformer, "attach_layout_info", None)
         adaln_plan = None
         prepare_adaln_plan = getattr(self.transformer, "prepare_adaln_plan", None)

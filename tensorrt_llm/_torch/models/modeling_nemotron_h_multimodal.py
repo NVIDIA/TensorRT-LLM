@@ -79,7 +79,11 @@ from .modeling_multimodal_utils import (
 from .modeling_nemotron_h import NemotronHForCausalLM
 from .modeling_parakeet import ParakeetExtractor, ProjectedParakeet
 from .modeling_radio import RADIOVisionModel, calc_seq_len, calc_seq_lens, radio_prefix_token_counts
-from .modeling_utils import register_auto_model, register_vision_encoder
+from .modeling_utils import (
+    register_auto_model,
+    register_vision_encoder,
+    resolve_text_recurrent_state_dtype,
+)
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.recurrent_state_spec import RecurrentStateSpec
@@ -3109,6 +3113,10 @@ class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedMode
         """Match the NemotronH backbone's Python disaggregated route."""
         return NemotronHForCausalLM.get_preferred_transceiver_runtime(pretrained_config)
 
+    get_recurrent_state_dtype = staticmethod(
+        partial(resolve_text_recurrent_state_dtype, text_field="llm_config")
+    )
+
     @staticmethod
     def get_recurrent_state_spec(
         pretrained_config: Any,
@@ -3256,6 +3264,12 @@ class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedMode
         )
         if needs_sound_encoder and self.sound_encoder is None:
             raise ValueError("Raw audio inputs require a local Nemotron sound encoder.")
+
+    @property
+    def slices_attached_embeddings(self) -> bool:
+        """EVS refreshes raw videos' row counts only in the forward, so with a
+        vision encoder a batch must not mix chunk-local attachments with them."""
+        return self.video_pruning_rate <= 0 or self.vision_encoder is None
 
     def merge_evs_mm_embeds(
         self,

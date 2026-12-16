@@ -176,14 +176,18 @@ def _landed_bits(t):
 # the blocks of the softmax (softmax.py), down to packed_pv_needed; n ULP has the f32 bits n, TO_GRID 2^-139
 ULP = 2.0**-149
 TO_GRID = f32_literal(SUBNORMAL_ULPS * ULP)
+# An anchor of this magnitude or more, in log2 units, takes the two-FMA landing of land_pack (expcast_guard).
+ONE_FMA_ANCHOR_LIMIT = 2.0**16
 
 
 @dsl_user_op
 def expcast_guard(sc, anchor0, anchor1, *, loc=None, ip=None):
     """Return the warp-uniform landing path of land_pack, valid until either anchor changes.
 
-    * 1, the exact two-FMA path: on some lane sc * 2^-139 is not exact on the subnormal grid or an anchor is not finite.
-    * 0, one FMA per pair: it needs the multiplier exact (sc a multiple of 2^-10, as the scales of the preparation are).
+    * 1, the exact two-FMA path: on some lane sc * 2^-139 is not exact on the subnormal grid, or an anchor is
+      ONE_FMA_ANCHOR_LIMIT or more in magnitude or not a number.
+    * 0, one FMA per pair: it needs the multiplier exact (sc a multiple of 2^-10, as the scales of the preparation
+      are) and the offset of each row on the grid (an anchor below the limit).
     """
     sci, m0i, m1i = 1, 2, 3
     return asm(
@@ -193,8 +197,8 @@ def expcast_guard(sc, anchor0, anchor1, *, loc=None, ip=None):
         f"mul.rn.f32 r, r, {f32_literal(2.0**69)};\n"
         f"setp.neu.f32 bad, r, ${sci};\n"
         f"abs.f32 a0, ${m0i};\nabs.f32 a1, ${m1i};\n"
-        "setp.eq.f32 b0, a0, 0f7F800000;\n"
-        "setp.eq.f32 b1, a1, 0f7F800000;\n"
+        f"setp.ge.f32 b0, a0, {f32_literal(ONE_FMA_ANCHOR_LIMIT)};\n"
+        f"setp.ge.f32 b1, a1, {f32_literal(ONE_FMA_ANCHOR_LIMIT)};\n"
         "or.pred bad, bad, b0;\nor.pred bad, bad, b1;\n"
         "setp.nan.f32 b0, a0, a1;\n"
         "or.pred bad, bad, b0;\n"

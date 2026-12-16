@@ -616,6 +616,7 @@ class Step3p7VisionEncoder(nn.Module, MultimodalEncoderMixin):
         if self.posemb_grid_size == grid_h and self.posemb_grid_size == grid_w:
             return self.positional_embedding[None, ...]
         pos_embed = self.positional_embedding
+        cls_token_embed = None
         if self.use_cls_token:
             cls_token_embed, pos_embed = pos_embed[:1], pos_embed[1:]
         pos_embed = (

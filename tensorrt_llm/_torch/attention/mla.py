@@ -66,6 +66,7 @@ from .backends.interface import AttentionBackend, PositionalEmbeddingParams, Pre
 from .backends.sparse.hooks import get_sparse_mla_hooks
 from .backends.sparse.mixed_precision_high_rows import store_mixed_precision_high_rows
 from .backends.utils import create_attention
+from .mla_rope_hadamard import mla_rope_hadamard_enabled, reject_mla_rope_hadamard
 from .rotary_embedding import RotaryEmbedding
 
 _MIN_STRIDED_KV_EXPAND_TOKENS = 4096
@@ -876,6 +877,18 @@ class MLA(nn.Module):
         self.rope_fusion = self.mqa.support_fused_rope()
         self.rotary_emb = None
         self.apply_rotary_emb = not self.rope_fusion
+        # TRTLLM_MLA_ROPE_HADAMARD=1 takes effect in the MLA RoPE kernels of the TRTLLM backend; a
+        # latent without a RoPE part has nothing to mix.
+        if mla_rope_hadamard_enabled() and self.qk_rope_head_dim > 0:
+            if self.kv_cache_dtype == "fp8_ds_mla":
+                reject_mla_rope_hadamard("MLA with the fp8_ds_mla KV cache")
+            for backend in (self.mha, self.mqa):
+                if backend is not None and not backend.supports_mla_rope_mixing():
+                    reject_mla_rope_hadamard(
+                        f"MLA on the {type(backend).__name__} attention backend"
+                    )
+            if self.apply_rotary_emb:
+                reject_mla_rope_hadamard("MLA with the RoPE applied by the module")
         if self.apply_rotary_emb:
             self.rotary_emb = RotaryEmbedding(
                 pos_embd_params.rope,
@@ -920,6 +933,8 @@ class MLA(nn.Module):
         )
         mla_weight_dtype = torch.float8_e4m3fn if has_fp8_block_scales else self.dtype
         if _uses_dense_fp4_mla(self):
+            # Its cache updates apply the RoPE in kernels of their own.
+            reject_mla_rope_hadamard("dense FP4 MLA (an NVFP4 KV cache without sparse attention)")
             # The absorption weights follow kv_b_proj: BF16, or FP8 with
             # 128x128 block scales. Generation has a BMM for each that writes
             # into the same fused Q slice, and the context path expands KV
@@ -1123,7 +1138,6 @@ class MLA(nn.Module):
         """Resolve whether q_a_layernorm can fuse q_b_proj NVFP4 input quantization."""
         if self._qa_fused_scale is not None:
             return self._qa_fused_scale if self._qa_fused_scale is not False else None
-        eligible = False
         if (
             not self.is_lite
             and getattr(self, "q_a_layernorm", None) is not None
@@ -1132,12 +1146,12 @@ class MLA(nn.Module):
             qb = self.q_b_proj
             qa = self.q_a_layernorm
             if is_static_nvfp4_input_eligible(qb) and not qa.use_gemma and not qa.is_nvfp4:
-                eligible = True
-        if eligible:
-            self.q_a_layernorm.is_nvfp4 = True
-            self.q_a_layernorm.nvfp4_scale = qb.input_scale
-        self._qa_fused_scale = qb.input_scale if eligible else False
-        return self._qa_fused_scale if eligible else None
+                qa.is_nvfp4 = True
+                qa.nvfp4_scale = qb.input_scale
+                self._qa_fused_scale = qb.input_scale
+                return self._qa_fused_scale
+        self._qa_fused_scale = False
+        return None
 
     def _q_a_layernorm_maybe_fused(self, q: torch.Tensor, return_norm_out: bool = False):
         """Apply q_a_layernorm and fuse static NVFP4 input quantization when eligible."""

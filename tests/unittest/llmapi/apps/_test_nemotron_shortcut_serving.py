@@ -12,6 +12,7 @@ from PIL import Image
 from test_common.llm_data import llm_models_root
 
 from tensorrt_llm._torch.modeling_v2 import MODELING_V2_VALIDATE_ENV
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import archs
 from tensorrt_llm._utils import get_sm_version
 
 from .openai_server import RemoteOpenAIServer
@@ -23,8 +24,7 @@ LABEL_PROMPT = 'Return the label "violet" as a compact JSON object with the key 
 @pytest.fixture(scope="class")
 def server(request):
     precision, _, mode = request.param.partition("-")
-    # Only the quantized Super checkpoints fit on four GB200 GPUs.
-    supported_sms = (103,) if precision == "bf16" else (100, 103)
+    supported_sms = archs.SERVED_SMS
     if get_sm_version() not in supported_sms:
         pytest.skip(f"{precision} serving requires SM {supported_sms}")
     root = llm_models_root()

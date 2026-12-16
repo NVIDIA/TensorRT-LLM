@@ -12,6 +12,7 @@ import pytest
 import torch
 from transformers import PretrainedConfig
 
+from tensorrt_llm._torch.attention import mla_rope_hadamard
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2 import _router_index
 from tensorrt_llm._torch.modeling_v2._router_index import modeling_v2_resolve
@@ -54,6 +55,17 @@ def _on_sm103(monkeypatch):
     monkeypatch.setitem(sys.modules, module.__name__, module)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: _SM103)
+
+
+@pytest.fixture(autouse=True)
+def _mla_rope_mixing_off(monkeypatch):
+    """Route with ``TRTLLM_MLA_ROPE_HADAMARD`` off, as the kernels of this process read it once;
+    a test sets the value the route asks for, not the environment."""
+    _set_mla_rope_mixing(monkeypatch, False)
+
+
+def _set_mla_rope_mixing(monkeypatch, on: bool) -> None:
+    monkeypatch.setattr(mla_rope_hadamard, "mla_rope_hadamard_enabled", lambda: on)
 
 
 def _llm_args(mode="auto", **kwargs) -> TorchLlmArgs:
@@ -816,3 +828,69 @@ def test_tp8_declines_other_mixed_precision(monkeypatch, changes, missed):
     _stub_target(monkeypatch, _TP8_TARGET)
     with pytest.raises(ValueError, match=missed):
         modeling_v2_resolve(_glm53_tp8_config(**changes), _llm_args("require"))
+
+
+def _sm107_low_latency(monkeypatch, tmp_path: Path):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 7))
+    return _model_config(_glm52_config(), **_TP16), {}, _GLM52_TARGET
+
+
+def _sm107_high_throughput(monkeypatch, tmp_path: Path):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 7))
+    _stub_target(monkeypatch, _GLM52_HIGH_THROUGHPUT_TARGET)
+    config = _model_config(_glm52_config(index_n_heads=32), **_DEP16)
+    config.moe_backend = "MEGAMOE_CUTEDSL"
+    return config, {"kv_cache_config": KvCacheConfig(dtype="nvfp4")}, _GLM52_HIGH_THROUGHPUT_TARGET
+
+
+def _sm103_tep4(monkeypatch, tmp_path: Path):
+    _stub_target(monkeypatch, _TEP4_TARGET)
+    quant_config, quant_config_dict = _load_tep4_quantization(tmp_path, [], {})
+    config = ModelConfig(
+        pretrained_config=_glm52_config(
+            first_k_dense_replace=3, indexer_types=["full"] + ["shared"] * 77
+        ),
+        mapping=Mapping(**_TEP4),
+        sparse_attention_config=DeepSeekSparseAttentionConfig(
+            index_n_heads=32, index_head_dim=128, index_topk=2048
+        ),
+        quant_config=quant_config,
+        quant_config_dict=quant_config_dict,
+    )
+    return config, {}, _TEP4_TARGET
+
+
+def _sm103_tp8(monkeypatch, tmp_path: Path):
+    _stub_target(monkeypatch, _TP8_TARGET)
+    return _glm53_tp8_config(), {}, _TP8_TARGET
+
+
+# The targets that also apply the MLA RoPE with kernels of their own, which do not mix it.
+_UNMIXED_MLA_ROPE_DEPLOYMENTS = {
+    "sm107-low-latency": _sm107_low_latency,
+    "sm103-tep4": _sm103_tep4,
+    "sm103-tp8": _sm103_tp8,
+}
+
+
+@pytest.mark.parametrize("deployment", list(_UNMIXED_MLA_ROPE_DEPLOYMENTS))
+def test_mla_rope_mixing_declines_targets_with_their_own_rope(monkeypatch, tmp_path, deployment):
+    """``TRTLLM_MLA_ROPE_HADAMARD=1`` mixes the MLA RoPE in the built-in kernels only, and these
+    targets also apply it with kernels of their own, so their KV cache would hold keys in two bases:
+    while it is on, ``auto`` builds the built-in model and ``require`` says why."""
+    config, kwargs, target = _UNMIXED_MLA_ROPE_DEPLOYMENTS[deployment](monkeypatch, tmp_path)
+    assert _qualified(modeling_v2_resolve(config, _llm_args("require", **kwargs))) == target
+    _set_mla_rope_mixing(monkeypatch, True)
+    assert modeling_v2_resolve(config, _llm_args("auto", **kwargs)) is None
+    target_class = target.rsplit(".", 1)[1]
+    with pytest.raises(ValueError, match=rf"TRTLLM_MLA_ROPE_HADAMARD=1 .*{target_class}"):
+        modeling_v2_resolve(config, _llm_args("require", **kwargs))
+
+
+@pytest.mark.parametrize("mode", ["auto", "require"])
+def test_mla_rope_mixing_keeps_the_high_throughput_target(monkeypatch, tmp_path, mode):
+    """The sm107 high-throughput target applies the MLA RoPE only with the built-in kernels, so it
+    follows the switch and stays routed."""
+    config, kwargs, target = _sm107_high_throughput(monkeypatch, tmp_path)
+    _set_mla_rope_mixing(monkeypatch, True)
+    assert _qualified(modeling_v2_resolve(config, _llm_args(mode, **kwargs))) == target

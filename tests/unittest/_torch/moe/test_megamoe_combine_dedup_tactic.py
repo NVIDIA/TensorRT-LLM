@@ -31,8 +31,11 @@ import types
 import weakref
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Protocol
 
 import pytest
+
+pytestmark = pytest.mark.cpu_only
 
 _ROOT = Path(__file__).resolve().parents[4]
 _OP = _ROOT / "tensorrt_llm/_torch/moe/custom_ops/cute_dsl_megamoe_custom_op.py"
@@ -62,6 +65,10 @@ class _KernelMetadata:
     def get_workspace_sizes(self) -> tuple[int, int]:
         return 384, 1024 if self.implementation.get("combine_dedup") else 768
 
+    @classmethod
+    def impl_desc_require(cls) -> dict:
+        return {}
+
 
 class _GenphaseMetadata(_KernelMetadata):
     @classmethod
@@ -73,6 +80,16 @@ class _GenericMetadata(_KernelMetadata):
     @classmethod
     def problem_desc_require(cls) -> dict:
         return {}
+
+
+class _AdaptiveRouteMetadata(_GenericMetadata):
+    """A kernel whose dispatch router has the adaptive route, as the Blackwell kernel's does."""
+
+    token_comm: types.SimpleNamespace
+
+    @classmethod
+    def impl_desc_require(cls) -> dict:
+        return {"adaptive_route_experts": int}
 
 
 @pytest.fixture
@@ -106,6 +123,7 @@ def op(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
         functools=functools,
         inspect=inspect,
         weakref=weakref,
+        Protocol=Protocol,
         torch=SimpleNamespace(bfloat16="torch.bfloat16"),
         cutlass=SimpleNamespace(BFloat16="torch.bfloat16", Int32="int32", Int64="int64"),
         TunableRunner=object,
@@ -123,7 +141,7 @@ def op(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     imports = {
         "cutlass.cute.nvgpu": {"OperandMajorMode": SimpleNamespace(K="K")},
         "tensorrt_llm._torch.moe.kernels.megamoe_kernels": {
-            "BlackwellInferenceMegaMoE": _GenericMetadata,
+            "BlackwellInferenceMegaMoE": _AdaptiveRouteMetadata,
             "RubinInferenceMegaMoE": _GenericMetadata,
             "RubinInferenceGenphaseMegaMoE": _GenphaseMetadata,
         },
@@ -220,11 +238,31 @@ def test_query_and_runner_build_the_same_dedup_kernel(
     assert runner._tactic_cache_key(_DEDUP) != runner._tactic_cache_key(plain)
 
 
-@pytest.mark.parametrize("sm_version, capacity", [(107, 256), (100, 8192)])
-def test_dedup_never_reaches_a_kernel_without_the_option(
-    op: types.ModuleType, sm_version: int, capacity: int
+def test_runner_passes_an_adaptive_route_only_when_it_has_one(
+    op: types.ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    common = dict(
+    """A runner without an adaptive route builds its kernel from the same arguments as the
+    properties query: it passes no adaptive_route_experts at all."""
+    calls = []
+    original = op._construct_megamoe_kernel
+    monkeypatch.setattr(
+        op, "_construct_megamoe_kernel", lambda **kw: calls.append(kw["common"]) or original(**kw)
+    )
+    # The generic kernel of this bucket stands in for one with the adaptive route.
+    kernels = sys.modules["tensorrt_llm._torch.moe.kernels.megamoe_kernels"]
+    monkeypatch.setattr(kernels, "RubinInferenceMegaMoE", _AdaptiveRouteMetadata)
+    for experts in (0, 3):
+        op.Sm100MegaMoENvfp4Runner(**_problem(), adaptive_route_experts=experts)._build_kernel_once(
+            _DEDUP
+        )
+    assert "adaptive_route_experts" not in calls[0]
+    assert calls[1].pop("adaptive_route_experts") == 3
+    assert calls[0] == calls[1]
+
+
+def _kernel_common(capacity: int, **options: object) -> dict:
+    """The kernel builder's arguments of a bucket of ``capacity`` tokens per rank."""
+    return dict(
         static_expert_shape=(96, 6144, 7168),
         world_size=4,
         num_topk=6,
@@ -253,11 +291,70 @@ def test_dedup_never_reaches_a_kernel_without_the_option(
         in_kernel_fc2_reduce=False,
         fc2_tma_stages=2,
         weight_evict_first=False,
-        combine_dedup=True,
+        **options,
     )
+
+
+@pytest.mark.parametrize("sm_version, capacity", [(107, 256), (100, 8192)])
+def test_dedup_never_reaches_a_kernel_without_the_option(
+    op: types.ModuleType, sm_version: int, capacity: int
+) -> None:
+    common = _kernel_common(capacity, combine_dedup=True)
     # A gen-phase bucket and the Blackwell kernel would drop the undeclared option.
     with pytest.raises(ValueError, match="SM107 generic MegaMoE kernel only"):
         op._construct_megamoe_kernel(sm_version=sm_version, common=common, combine_format="bf16")
+
+
+@pytest.mark.parametrize("capacity", [256, 8192], ids=["genphase", "generic"])
+def test_an_adaptive_route_never_reaches_a_kernel_without_it(
+    op: types.ModuleType, capacity: int
+) -> None:
+    """A kernel class that declares no adaptive route (the stubs here) may still forward the option
+    to a router that then maps expert ids while the kernel passes it no route table, or refuse it
+    in a gen-phase bucket, which would fall back to the generic kernel. Both are refused at
+    construction."""
+    common = _kernel_common(capacity, adaptive_route_experts=384)
+    with pytest.raises(NotImplementedError, match="no adaptive route in its dispatch router"):
+        op._construct_megamoe_kernel(sm_version=107, common=common, combine_format="bf16")
+    kernel = op._construct_megamoe_kernel(sm_version=100, common=common, combine_format="bf16")
+    assert kernel.implementation["adaptive_route_experts"] == 384
+
+
+def test_a_built_kernel_routes_adaptively_only_through_a_router_that_declares_it(
+    op: types.ModuleType,
+) -> None:
+    """A kernel class that declares the adaptive route still routes a bucket adaptively only when
+    the router its token comm built for that bucket declares it too."""
+
+    def built(router_cls):
+        kernel = _AdaptiveRouteMetadata()
+        kernel.token_comm = types.SimpleNamespace(_router=router_cls())
+        return kernel
+
+    class _Router:
+        @classmethod
+        def impl_desc_require(cls) -> dict:
+            return {}
+
+    class _AdaptiveRouter(_Router):
+        @classmethod
+        def impl_desc_require(cls) -> dict:
+            return {"adaptive_route_experts": int}
+
+    assert op.megamoe_kernel_routes_adaptive(_AdaptiveRouteMetadata)
+    assert op.megamoe_kernel_routes_adaptive(built(_AdaptiveRouter))
+    assert not op.megamoe_kernel_routes_adaptive(built(_Router))
+    assert not any(map(op.megamoe_kernel_routes_adaptive, (_GenphaseMetadata, _GenericMetadata)))
+
+
+def test_the_properties_tell_whether_a_bucket_routes_adaptively(op: types.ModuleType) -> None:
+    query = _problem()
+    for key in ("local_rank", "output_dtype"):
+        query.pop(key)
+    assert not op.query_megamoe_kernel_properties(**query).routes_adaptive
+    kernels = sys.modules["tensorrt_llm._torch.moe.kernels.megamoe_kernels"]
+    kernels.RubinInferenceMegaMoE = _AdaptiveRouteMetadata
+    assert op.query_megamoe_kernel_properties(**query).routes_adaptive
 
 
 def test_shape_defaults_and_autotune_space_never_select_dedup(op: types.ModuleType) -> None:
@@ -374,3 +471,77 @@ def test_query_sizes_the_provider_for_dedup_and_its_base(
         inputs = [SimpleNamespace(shape=(tokens, 7168))]
         tactics = runner.get_valid_tactics(inputs, None)
         assert [t for t in tactics if op._unpack_tactic(t)[11]] == [default]
+
+
+def test_legacy_default_reaches_the_runner_and_helper_candidates(
+    op: types.ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(op, "get_sm_version", lambda: 100)
+    legacy = op._MEGAMOE_NONBULK_STANDALONE_TACTIC[:10]
+    monkeypatch.setattr(op, "_default_megamoe_tactic_for_key", lambda key, *, num_tokens: legacy)
+    for helpers in (0, 2):
+        runner = op.Sm100MegaMoENvfp4Runner(**_problem(helper_expert_count=helpers))
+        selected = runner._default_tactic(8192)
+        assert selected == op._unpack_tactic(legacy)
+        candidates = runner.get_valid_tactics([SimpleNamespace(shape=(8192, 7168))], None)
+        assert selected in candidates
+        if helpers:
+            assert op._atomic_counter_twin(selected, 100) in candidates
+
+
+def test_large_prefill_unmeasured_buckets(op: types.ModuleType) -> None:
+    mini = op.Sm100MegaMoENvfp4Runner(
+        **_problem(
+            world_size=8,
+            num_topk=4,
+            num_experts_per_rank=16,
+            hidden_size=6144,
+            max_tokens_per_rank=32768,
+            apply_topk_in_fc1=False,
+            gate_up_clamp=7.0,
+            swiglu_alpha=1.702,
+            swiglu_beta=1.0,
+        )
+    )
+    expected = op._unpack_tactic(op._SM107_LARGE_PREFILL_TACTIC)
+    assert mini._default_tactic(32768) == expected
+    for key in (
+        op._sm107_dsv4_pro_problem_key(4, 100, 16384),
+        op._sm107_dsv4_pro_problem_key(8, 48, 32768),
+        op._sm107_dsv4_pro_problem_key(16, 24, 16384),
+        op._sm107_dsv41_flash_problem_key(8, 12288, None),
+        op._sm107_glm52_problem_key(16, 16, 16384),
+    ):
+        assert op._default_megamoe_tactic_for_key(key, num_tokens=key[7]) == expected
+
+
+def test_large_prefill_preserves_measured_and_out_of_range_defaults(op: types.ModuleType) -> None:
+    for capacity in (2048, 4096, 8192, 16384):
+        for slots, helpers in ((56, 0), (58, 0), (58, 2)):
+            key = (*op._sm107_kimi_k3_problem_key(16, capacity, slots)[:17], helpers)
+            assert op._default_megamoe_tactic_for_key(
+                key, num_tokens=capacity
+            ) == op.default_megamoe_tactic(capacity)
+    for capacity in (8192, 8193, 16384, 32768, 32769):
+        key = op._sm107_dsv4_pro_problem_key(4, 128, capacity)
+        selected = op._default_megamoe_tactic_for_key(key, num_tokens=capacity)
+        if 8192 < capacity <= 32768:
+            assert selected[3:8] == (
+                ("phase_interleave", 4),
+                "atomic_counter",
+                "epi_warps",
+                True,
+                2,
+            )
+            assert not selected[11]
+        else:
+            assert selected == op.default_megamoe_tactic(capacity)
+    flash = op._sm107_dsv41_flash_problem_key(16, 16384, None)
+    assert op._default_megamoe_tactic_for_key(flash, num_tokens=16384) == op._unpack_tactic(
+        op._SM107_DSV41_FLASH_DEFAULT_TACTICS[flash]
+    )
+    # A capacity between measured entries still uses the original dedup and plain pair.
+    key = op._sm107_dsv4_pro_problem_key(4, 96, 12288)
+    assert op._default_megamoe_tactic_for_key(
+        key, num_tokens=12288, combine_dedup=False
+    ) == op.default_megamoe_tactic(12288)
