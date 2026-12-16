@@ -423,9 +423,10 @@ class BasePipeline(nn.Module):
 
     def __init__(self, pipeline_config: "DiffusionPipelineConfig"):
         super().__init__()
+        parallel = getattr(pipeline_config, "parallel", None)
         self._ulysses_ce_context = (
             _PipelineUlyssesCEContext(torch.device(getattr(pipeline_config, "device", "cuda")))
-            if pipeline_config.parallel.ulysses_head_plan is not None
+            if getattr(parallel, "ulysses_head_plan", None) is not None
             else None
         )
         self.pipeline_config = pipeline_config
@@ -1270,8 +1271,9 @@ class BasePipeline(nn.Module):
                 model.post_load_weights()
         # Model construction occurs under MetaInitMode. Initialize collectives and
         # side streams only after all weights have been materialized on the GPU.
-        if self._ulysses_ce_context is not None:
-            self._ulysses_ce_context.prepare()
+        context = getattr(self, "_ulysses_ce_context", None)
+        if context is not None:
+            context.prepare()
 
     def default_offload_stages(self) -> tuple[OffloadPipelineStage, ...]:
         """Return model-specific offload stages requested by shorthand config.
