@@ -31,6 +31,7 @@ from tensorrt_llm._torch.custom_ops.torch_custom_ops import (
 from tensorrt_llm._torch.peft.lora.layer import LoraLayer
 from tensorrt_llm._utils import is_device_integrated, mpi_disabled
 from tensorrt_llm.bindings import ipc_nvls_supported
+from tensorrt_llm.bindings.BuildInfo import ENABLE_TORCH_DIST_NVLS
 from tensorrt_llm.functional import (AllReduceFusionOp, AllReduceParams,
                                      AllReduceStrategy)
 from tensorrt_llm.logger import logger
@@ -5479,6 +5480,8 @@ class Linear(nn.Module):
                 self.quant_config) and get_sm_version() >= 100
                         and self.in_features % 128 == 0)
         else:
+            if not ENABLE_TORCH_DIST_NVLS:
+                return
             if not getattr(self.mapping, "_supports_torch_dist_gemm_allreduce",
                            False):
                 return
