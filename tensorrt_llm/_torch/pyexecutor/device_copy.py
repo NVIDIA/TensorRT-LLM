@@ -76,6 +76,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Callable, Iterator, Optional, Protocol
 
+import numpy as np
 import torch
 import triton
 import triton.language as tl
@@ -198,7 +199,9 @@ class CopyPlan:
     uploads may stage only each row's changed span (see there). ``parallel_scatter``: a segment whose copies are
     order-free is scattered with one program per copy instead of the serial one-CTA scatter. ``final_flush``: ``None``
     issues the step's last segment eagerly before the replay; ``InGraph(...)`` lets the replayed graph issue it (needs
-    ``parallel_scatter``).
+    ``parallel_scatter``). ``lean_host_staging``: a staged host copy whose source already has its destination's dtype,
+    and a dtype numpy can view, is snapshotted into the pinned staging buffer with one numpy byte copy instead of torch
+    calls (the same bytes in the same places, less host time per copy).
     """
 
     merge: frozenset[CopySiteEnum] = frozenset()
@@ -206,6 +209,7 @@ class CopyPlan:
     changed_span: frozenset[CopySiteEnum] = frozenset()
     parallel_scatter: bool = False
     final_flush: Optional[InGraph] = None
+    lean_host_staging: bool = False
 
     def __post_init__(self) -> None:
         for name in ("merge", "flush_after", "changed_span"):
@@ -362,6 +366,22 @@ def _parallel_ok(h2d: list[tuple[int, int, int]], d2d: list[tuple[int, int, int]
     return all(_disjoint(dsts + [(src, n)]) for _, src, n in d2d)
 
 
+# Host dtypes numpy views without conversion (bfloat16 and the float8 types have no numpy dtype).
+_NUMPY_VIEW_DTYPES = frozenset(
+    (
+        torch.uint8,
+        torch.int8,
+        torch.int16,
+        torch.int32,
+        torch.int64,
+        torch.float16,
+        torch.float32,
+        torch.float64,
+        torch.bool,
+    )
+)
+
+
 class _Pack:
     """One engine's pack of merged copies (see the module docstring).
 
@@ -396,6 +416,7 @@ class _Pack:
         in_graph: Optional[InGraph] = None,
         *,
         numa_local_pinned_buffers: bool = False,
+        lean_host_staging: bool = False,
     ) -> None:
         if numa_local_pinned_buffers:
             from tensorrt_llm._torch.pyexecutor.numa_pinned import pinned_buffer_factories
@@ -408,6 +429,10 @@ class _Pack:
             host_empty(self.CAPACITY, dtype=torch.uint8, pin_memory=prefer_pinned())
             for _ in range(self.RING)
         ]
+        # CopyPlan.lean_host_staging: numpy views of the staging slots, or None.
+        self.host_np: Optional[list[np.ndarray]] = (
+            [buf.numpy() for buf in self.host] if lean_host_staging else None
+        )
         self.events: list[Optional[torch.cuda.Event]] = [None] * self.RING
         self.dev = torch.empty(self.CAPACITY, dtype=torch.uint8, device=device)
         # A segment's data starts after its header and descriptor area.
@@ -639,9 +664,19 @@ class _Pack:
                 or len(self.h2d) + len(self.d2d) + rows > self.MAX_DESC
             ):
                 return False
-            # A dtype change converts on the host, as copy_ would on the device.
-            src = src.to(dst.dtype).contiguous()
-            self.host[self.slot][offset : offset + nbytes].copy_(src.view(-1).view(torch.uint8))
+            if (
+                self.host_np is not None
+                and src.dtype == dst.dtype
+                and src.dtype in _NUMPY_VIEW_DTYPES
+                and src.is_contiguous()
+            ):
+                self.host_np[self.slot][offset : offset + nbytes] = (
+                    src.numpy().reshape(-1).view(np.uint8)
+                )
+            else:
+                # A dtype change converts on the host, as copy_ would on the device.
+                src = src.to(dst.dtype).contiguous()
+                self.host[self.slot][offset : offset + nbytes].copy_(src.view(-1).view(torch.uint8))
             base = dst.data_ptr()
             # The scatter reads a host copy's bytes at an offset from its segment's start.
             rel = offset - self.seg
@@ -798,6 +833,7 @@ class DeviceCopier:
                 plan.parallel_scatter,
                 plan.final_flush,
                 numa_local_pinned_buffers=numa_local_pinned_buffers,
+                lean_host_staging=plan.lean_host_staging,
             )
             if plan.merge
             else None

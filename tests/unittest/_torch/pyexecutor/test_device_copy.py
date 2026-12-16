@@ -309,6 +309,32 @@ def test_merged_host_copy_converts_dtype_on_the_host(copier):
     assert dst.tolist() == [7, -8, 9]
 
 
+def test_lean_host_staging_writes_the_same_bytes():
+    """CopyPlan.lean_host_staging snapshots same-dtype numpy-viewable host sources with a numpy byte copy; other
+    sources (a dtype change, bfloat16) keep the torch path. The device ends with the same values either way."""
+    active = _new_copier(CopyPlan(merge={_Site.H2D, _Site.D2D, _Site.SKIP}, lean_host_staging=True))
+    assert active._pack.host_np is not None
+    ints, table, halves, widened = (
+        _zeros(4),
+        _zeros(2, 3),
+        _zeros(3, dtype=torch.bfloat16),
+        _zeros(3),
+    )
+    with device_copy.active(active):
+        device_copy.begin()
+        _copy(ints, _host([1, -2, 3, 4]))
+        _copy(table[:, 1:], _host([[5, 6], [7, 8]]))
+        _copy(halves, _host([0.5, 1.5, -2.0], dtype=torch.bfloat16))
+        _copy(widened, _host([9, 10, 11], dtype=torch.int64))
+        device_copy.flush()
+    torch.cuda.synchronize()
+
+    assert ints.tolist() == [1, -2, 3, 4]
+    assert table.tolist() == [[0, 5, 6], [0, 7, 8]]
+    assert halves.float().tolist() == [0.5, 1.5, -2.0]
+    assert widened.tolist() == [9, 10, 11]
+
+
 def test_merged_device_copy_lands_only_at_flush(copier):
     dst = _zeros(5)
     src = torch.arange(5, dtype=torch.int32, device="cuda")

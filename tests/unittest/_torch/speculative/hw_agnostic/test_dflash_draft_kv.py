@@ -574,3 +574,38 @@ def test_dflash_unreachable_reused_prefix_raises_under_helix(
     else:
         worker._check_ctx_reuse_addressable(joins_reuse)
     assert bool(warnings) == warns
+
+
+def test_dflash_batched_slot_writes_match_the_default_writes(monkeypatch) -> None:
+    """With enable_batch_slot_writes, one upload per call leaves the device buffers and the host mirrors exactly as
+    the default per-buffer uploads do: two different length and base maps, a base-only update, and a zero-length
+    reset that wins over a conflicting base for the same slot."""
+    import torch
+
+    from tensorrt_llm._torch.speculative import dflash as dflash_module
+    from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+
+    monkeypatch.setattr(dflash_module, "prefer_pinned", lambda: False)
+    calls = [
+        ({1: 64, 3: 512}, {1: 2, 2: 7}),
+        ({}, {3: 4}),
+        ({2: 0, 4: 96}, {2: 128, 4: 3}),
+    ]
+    workers = []
+    for batched in (False, True):
+        worker = object.__new__(DFlashWorker)
+        worker._ctx_len_host = [0, 512, 64, 8, 0]
+        worker._ctx_base_host = [0, 8, 1, 0, 5]
+        worker._ctx_len = torch.tensor(worker._ctx_len_host)
+        worker._ctx_base_pages = torch.tensor(worker._ctx_base_host)
+        if batched:
+            assert worker.enable_batch_slot_writes() is True
+        for updates, bases in calls:
+            worker._write_ctx_len(updates, bases)
+        workers.append(worker)
+
+    default, batched = workers
+    assert batched._ctx_len_host == default._ctx_len_host == [0, 64, 0, 512, 96]
+    assert batched._ctx_base_host == default._ctx_base_host == [0, 2, 0, 4, 3]
+    assert batched._ctx_len.tolist() == default._ctx_len.tolist() == [0, 64, 0, 512, 96]
+    assert batched._ctx_base_pages.tolist() == default._ctx_base_pages.tolist() == [0, 2, 0, 4, 3]

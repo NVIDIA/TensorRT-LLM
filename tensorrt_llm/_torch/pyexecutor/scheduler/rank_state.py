@@ -438,6 +438,10 @@ class RankState:
     num_generation_requests: int = 0
     num_connector_transfers: int = 0
     connector_poll_failed: bool = False
+    planner_payload: list[int] = field(default_factory=list)
+    """The model's KV-balanced admission planner's per-rank ints
+    (`KvBalancedAdmissionPlanner.rank_payload`), carried by the router after
+    the serialized state; empty without such a planner."""
 
     def copy_iter_stats_from(self, iter_stats_payload: RankIterStatsPayload | None) -> None:
         if iter_stats_payload is not None:
