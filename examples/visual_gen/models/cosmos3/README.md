@@ -302,7 +302,8 @@ python cosmos3.py --model nvidia/Cosmos3-Nano \
 # them against the checkpoint's embodiment table, and they replace --domain_name.
 # --action_chunk_size is the number of rows to use (900 here: a 901-frame video)
 # and --frame_rate the rate they were recorded at (30 fps here). Left out, the
-# rollout uses every row sent and the frame rate falls back to the domain preset.
+# rollout uses every row sent and runs at 15 fps for every embodiment: send
+# --frame_rate when the rows were recorded at another rate.
 # With per-row names, the rows the rollout uses must equal the number of names.
 # --num_frames, when sent, sets the length instead: the rollout uses the first
 # num_frames - 1 rows.

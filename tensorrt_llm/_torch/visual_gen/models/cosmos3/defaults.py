@@ -895,8 +895,8 @@ COSMOS3_EXTRA_SPECS: Dict[str, ExtraParamSchema] = {
             "returned as requested: the video VAE produces one frame plus a multiple of "
             "its temporal compression, so a request of another length is generated at "
             "the next such length and cut back to the frames and rows requested. An "
-            "inverse_dynamics reference clip of another length is extended to that "
-            "length by repeating its last frame."
+            "inverse_dynamics reference clip must supply the frames requested; the "
+            "frames generated past them repeat its last frame."
         ),
         validator=_validate_action_chunk_size,
     ),
