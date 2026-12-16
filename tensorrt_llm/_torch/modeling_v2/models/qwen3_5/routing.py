@@ -338,7 +338,11 @@ def route(
         # deployment the target declines below raises instead of falling back.
         try:
             _fp8_tp4_claim.check_topology(model_config)
-            _fp8_tp4_claim.check_speculative(spec_config, llm_args.max_batch_size)
+            _fp8_tp4_claim.check_speculative(
+                spec_config,
+                llm_args.max_batch_size,
+                mtp_layers=int(getattr(text, "mtp_num_hidden_layers", 0) or 0),
+            )
             _check_layer_pattern(text)
             _check_text_config(text)
             _check_rope(text)

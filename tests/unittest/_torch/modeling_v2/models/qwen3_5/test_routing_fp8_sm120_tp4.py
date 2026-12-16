@@ -6,6 +6,7 @@ The target claims exactly one deployment; every other configuration must resolve
 before it existed (the NVFP4 tp1 target or the built-in implementation).
 """
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -60,7 +61,8 @@ _TP4 = dict(world_size=4, tp_size=4, rank=0, gpus_per_node=4)
 
 
 def _fp8_config(**kwargs):
-    """The Qwen3.6-27B-FP8 checkpoint: same text tower, 128x128 block-scale FP8 export."""
+    """The Qwen3.6-27B-FP8 checkpoint: same text tower, 128x128 block-scale FP8 export, one MTP layer."""
+    kwargs.setdefault("mtp_num_hidden_layers", 1)
     return _qwen38_config(**kwargs)
 
 
@@ -159,6 +161,54 @@ def test_engine_choices_the_target_would_refuse_are_declined(args, missed):
     assert modeling_v2_resolve(config, args()) is None
     with pytest.raises(ValueError, match=missed):
         modeling_v2_resolve(config, args().model_copy(update={"modeling_v2": "require"}))
+
+
+def test_a_model_dtype_the_target_does_not_run_is_declined():
+    config = _config(pretrained=_fp8_config(torch_dtype=torch.float16))
+    assert modeling_v2_resolve(config, _args("auto")) is None
+    with pytest.raises(ValueError, match="the target is bf16"):
+        modeling_v2_resolve(config, _args("require"))
+
+
+@pytest.mark.parametrize("backend", ["piecewise", "breakable"])
+def test_prefill_cuda_graphs_are_declined(backend):
+    """The target runs prefill eagerly: an enabled prefill CUDA-graph backend falls back under auto and is
+    named under require."""
+    args = _args("auto", prefill_cuda_graph_backend=backend)
+    assert modeling_v2_resolve(_config(), args) is None
+    with pytest.raises(ValueError, match=f"prefill_cuda_graph_backend='{backend}'"):
+        modeling_v2_resolve(_config(), args.model_copy(update={"modeling_v2": "require"}))
+
+
+def test_mtp_needs_the_checkpoints_mtp_layer():
+    """A checkpoint with no MTP layer would fail at the first draft weight, after the target weights loaded."""
+    spec = MTPDecodingConfig(max_draft_len=3)
+    config = _config(pretrained=_fp8_config(mtp_num_hidden_layers=0), spec_config=spec)
+    assert modeling_v2_resolve(config, _args("auto")) is None
+    with pytest.raises(ValueError, match="no MTP layer"):
+        modeling_v2_resolve(config, _args("require"))
+    # Without speculation the same checkpoint is served.
+    plain = _config(pretrained=_fp8_config(mtp_num_hidden_layers=0))
+    assert _qualified(modeling_v2_resolve(plain, _args("auto"))) == _TARGET
+
+
+@pytest.mark.parametrize(
+    "block, draft_len, declined", [(4, 7, True), (8, 7, False), (None, 7, False)]
+)
+def test_dflash_drafter_block_size_bounds_the_draft_length(tmp_path, block, draft_len, declined):
+    """The worker refuses `max_draft_len + 1 > block_size` while it is built, too late to fall back: routing
+    reads the drafter's `config.json` (16 when the key is absent) and declines before any weight loads."""
+    (tmp_path / "config.json").write_text(
+        json.dumps({} if block is None else {"block_size": block})
+    )
+    spec = DFlashDecodingConfig(max_draft_len=draft_len, speculative_model=str(tmp_path))
+    config = _config(spec_config=spec)
+    if declined:
+        assert modeling_v2_resolve(config, _args("auto")) is None
+        with pytest.raises(ValueError, match=f"blocks of {block}"):
+            modeling_v2_resolve(config, _args("require"))
+    else:
+        assert _qualified(modeling_v2_resolve(config, _args("auto"))) == _TARGET + "DFlash"
 
 
 def test_other_spec_mode_does_not_match():

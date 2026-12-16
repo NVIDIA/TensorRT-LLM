@@ -8,6 +8,8 @@ falls back to the built-in implementation. Light imports only: no modeling code.
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
@@ -15,6 +17,7 @@ import torch
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ...._router_index import NoTarget, engine_kv_cache_quant_algo
+from .drafter.config import DEFAULT_BLOCK_SIZE
 from .head.reduced_draft_head import load_draft_vocab
 from .options import Sm120Tp4Options
 
@@ -57,9 +60,30 @@ def check_topology(model_config: ModelConfig) -> None:
         raise NoTarget("a multi-node mapping; the target's all-reduce path is single node")
 
 
-def check_speculative(spec_config, max_batch_size: int | None = None) -> None:
+def _drafter_block_size(spec_config) -> int | None:
+    """The block size the DFlash drafter was trained with, from the `config.json` of a local `speculative_model`
+    (`DEFAULT_BLOCK_SIZE` when the key is absent, as `DrafterDims.from_config` does); None when it cannot be read
+    here (a hub id): the worker's own check then stays the backstop."""
+    path = getattr(spec_config, "speculative_model", None)
+    if path is None:
+        return None
+    config = Path(path) / "config.json"
+    if not config.is_file():
+        return None
+    try:
+        with open(config) as f:
+            return int(json.load(f).get("block_size", DEFAULT_BLOCK_SIZE))
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+
+
+def check_speculative(
+    spec_config, max_batch_size: int | None = None, mtp_layers: int | None = None
+) -> None:
     """No speculation, or one-model MTP or DFlash with up to `MAX_DRAFT_LEN` draft tokens, linear draft
-    chains, and an engine that cannot reach `MAX_SPECULATIVE_BATCH` + 1 generation requests."""
+    chains, and an engine that cannot reach `MAX_SPECULATIVE_BATCH` + 1 generation requests. MTP needs the
+    checkpoint's MTP layer (`mtp_layers`, its `mtp_num_hidden_layers`; None skips the check); DFlash needs a
+    drafter trained with a block of at least `max_draft_len + 1`."""
     if spec_config is None:
         return
     mode = spec_config.spec_dec_mode
@@ -80,7 +104,17 @@ def check_speculative(spec_config, max_batch_size: int | None = None) -> None:
         raise NoTarget(
             f"max_draft_len={draft_len}; the target runs 1..{MAX_DRAFT_LEN} draft tokens"
         )
+    if mode.is_mtp_eagle_one_model() and mtp_layers is not None and mtp_layers < 1:
+        raise NoTarget(
+            f"mtp_num_hidden_layers={mtp_layers}; the checkpoint has no MTP layer for one-model MTP"
+        )
     if mode.is_dflash():
+        block = _drafter_block_size(spec_config)
+        if block is not None and draft_len + 1 > block:
+            raise NoTarget(
+                f"max_draft_len={draft_len} with a drafter trained for blocks of {block}; "
+                f"the target runs at most {block - 1} draft tokens with it"
+            )
         backend = getattr(spec_config, "attention_backend", "VANILLA")
         if backend != "VANILLA":
             raise NoTarget(

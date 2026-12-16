@@ -24,6 +24,10 @@ def _get(cfg: Any, name: str, default: Any = None) -> Any:
     return getattr(cfg, name, default)
 
 
+#: The block size a drafter checkpoint is taken to be trained with when its config.json has no `block_size`.
+DEFAULT_BLOCK_SIZE = 16
+
+
 @dataclass(frozen=True)
 class DrafterDims:
     hidden: int
@@ -101,7 +105,7 @@ class DrafterDims:
             else:
                 windows.append((-1, -1))
                 causal.append(False)
-        trained_block = int(_get(cfg, "block_size", 16))
+        trained_block = int(_get(cfg, "block_size", DEFAULT_BLOCK_SIZE))
         return cls(
             hidden=int(_get(cfg, "hidden_size")),
             inter=inter,
