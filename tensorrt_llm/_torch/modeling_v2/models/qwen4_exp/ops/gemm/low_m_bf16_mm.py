@@ -159,13 +159,46 @@ _WIDE32: dict[tuple[int, int], tuple[tuple[int, tuple], ...]] = {
 }
 
 
+#: Opt-in (`tep8_low_m=True`, gated in `modeling.py` by `TRTLLM_QWEN4_EXP_TEP8_GEMV_K768`) M <= 8
+#: table entries for a tp8/tep8 rank's exact decode projections so M <= 8 stop falling into `_WIDE`'s
+#: `mma_n=16` (4x row waste at M=4, 2x at M=8) and `_WIDE`'s 2-wave overflow on (2816, 2560):
+#: - (2064, 2560) GDN in_proj: 2064 = 16*129 (n_tiles=33 @ mma_m=64), K=2560 = 20*128; direct at
+#:   M<=2 (2560 % (64*8) == 0), split-K (64, 8, 4, 10) at M<=8 -> 33*4 = 132 CTAs (1 wave on 152 SMs,
+#:   33 <= 36 max 4-CTA clusters, 5 k-tiles/CTA, 190,728 B SMEM).
+#: - (2816, 2560) attention in_proj: 2816 = 44*64, K=2560 = 20*128; direct at M<=2, split-K
+#:   (64, 8, 2, 10) at M<=8 -> 44*2 = 88 CTAs (1 wave on 152 SMs; split_k=4 would be 176 > 152 CTAs,
+#:   10 k-tiles/CTA, 186,632 B SMEM).
+#: - (2560, 768) attention o / GDN out: 2560 = 40*64, K=768 = 6*128; direct (32, 2) at M<=4
+#:   (768 % (32*8) == 0, 3 k-tiles/thread; modeling.py routes M<=4 to `bf16_gemv_pdl`), split-K
+#:   (64, 8, 3, 10) at M<=8 -> 40*3 = 120 CTAs (1 wave on 152 SMs, 40 <= 48 max 3-CTA clusters,
+#:   2 k-tiles/CTA, 188,680 B SMEM).
+_TEP8_TABLE: dict[tuple[int, int], tuple[tuple[int, tuple], ...]] = {
+    (2064, 2560): ((1, _d(64, 1)), (2, _d(64, 2)), (8, _s(64, 8, 4, 10))),
+    (2816, 2560): ((1, _d(64, 1)), (2, _d(64, 2)), (8, _s(64, 8, 2, 10))),
+    (2560, 768): ((4, _d(32, 2)), (8, _s(64, 8, 3, 10))),
+}
+
+#: Opt-in (`tep8_low_m=True` with `wide >= 1`) M = 9..16 overrides ahead of `_WIDE` for a tp8/tep8
+#: rank on 152-SM GB300:
+#: - (2816, 2560): split-K (64, 16, 2, 9) -> 44*2 = 88 CTAs (1 wave, eliminating `_WIDE`'s 176-CTA
+#:   2-wave tail, 188,680 B SMEM).
+#: - (2560, 768): split-K (64, 16, 3, 8) -> 40*3 = 120 CTAs (1 wave, 79% SM fill vs 80 CTAs = 53%
+#:   in `_WIDE`, 172,296 B SMEM).
+#: (2064, 2560) at M=9..16 keeps `_WIDE`'s (64, 16, 4, 9) (132 CTAs, 1 wave), and M=17..32 keep `_WIDE`.
+_TEP8_WIDE: dict[tuple[int, int], tuple[tuple[int, tuple], ...]] = {
+    (2816, 2560): ((16, _s(64, 16, 2, 9)),),
+    (2560, 768): ((16, _s(64, 16, 3, 8)),),
+}
+
+
 @functools.lru_cache(maxsize=None)
-def plan(m: int, n: int, k: int, wide: int = 0) -> _Plan:
+def plan(m: int, n: int, k: int, wide: int = 0, tep8_low_m: bool = False) -> _Plan:
     """The kernel and tactic `LowMBf16Mm` launches for an [M, K] x [K, N] product. `wide` 1 adds
     `_WIDE`'s rows past the table; 2 also runs any other shape of up to `WIDE_MAX_ROWS` rows on
     split-K's own default tactic where that tactic takes it (the shared expert, the PLE
     projections), cuBLAS where it does not, and `_WIDE_DEFAULT_FIRST`'s shapes on that tactic
-    ahead of the table. `wide` 3 / 4 override `_WIDE` at 17..`WIDE32_MAX_ROWS` with `_WIDE32`."""
+    ahead of the table. `wide` 3 / 4 override `_WIDE` at 17..`WIDE32_MAX_ROWS` with `_WIDE32`.
+    `tep8_low_m=True` enables `_TEP8_TABLE` (M <= 8) and `_TEP8_WIDE` (M = 9..16 under `wide`)."""
     if wide >= 3:
         if _WIDE32_MIN_ROWS < m <= WIDE32_MAX_ROWS:
             for bound, choice in _WIDE32.get((n, k), ()):
@@ -180,7 +213,10 @@ def plan(m: int, n: int, k: int, wide: int = 0) -> _Plan:
             return _Plan("splitk", t)
         except Exception:  # noqa: BLE001 — a refused shape takes the table's rows below
             pass
-    for bound, choice in _TABLE.get((n, k), ()):
+    table_rows = _TABLE.get((n, k), ())
+    if not table_rows and tep8_low_m:
+        table_rows = _TEP8_TABLE.get((n, k), ())
+    for bound, choice in table_rows:
         if m <= bound:
             if choice[0] == "direct":
                 t = _fi_direct.DirectTactic(
@@ -191,6 +227,11 @@ def plan(m: int, n: int, k: int, wide: int = 0) -> _Plan:
             _fi_splitk.validate_tactic(_fi_splitk.SplitKTactic(*choice[1:]), m, n, k)
             return _Plan("splitk", tuple(choice[1:]))
     if wide and m <= WIDE_MAX_ROWS:
+        if tep8_low_m:
+            for bound, choice in _TEP8_WIDE.get((n, k), ()):
+                if m <= bound:
+                    _fi_splitk.validate_tactic(_fi_splitk.SplitKTactic(*choice[1:]), m, n, k)
+                    return _Plan("splitk", tuple(choice[1:]))
         for bound, choice in _WIDE.get((n, k), ()):
             if m <= bound:
                 try:
@@ -342,11 +383,16 @@ class LowMBf16Mm(OpWrapper):
     """
 
     def __call__(
-        self, mat_a: torch.Tensor, mat_b: torch.Tensor, pdl: bool = False, wide: int = 0
+        self,
+        mat_a: torch.Tensor,
+        mat_b: torch.Tensor,
+        pdl: bool = False,
+        wide: int = 0,
+        tep8_low_m: bool = False,
     ) -> torch.Tensor:
         m, k = mat_a.shape
         n = mat_b.shape[1]
-        p = plan(m, n, k, wide)
+        p = plan(m, n, k, wide, tep8_low_m)
         # `TRTLLM_ENABLE_PDL=0` turns programmatic dependent launch off, as for every PDL op.
         pdl = bool(pdl and get_env_enable_pdl())
         if p.kind == "direct":
@@ -363,15 +409,25 @@ class LowMBf16Mm(OpWrapper):
         return torch.ops.trtllm.cublas_mm(mat_a, mat_b, None, None, 0, None)
 
     def reference(
-        self, mat_a: torch.Tensor, mat_b: torch.Tensor, pdl: bool = False, wide: int = 0
+        self,
+        mat_a: torch.Tensor,
+        mat_b: torch.Tensor,
+        pdl: bool = False,
+        wide: int = 0,
+        tep8_low_m: bool = False,
     ) -> torch.Tensor:
-        """fp32-accumulated, TF32 off; `pdl` is a launch attribute and `wide` a branch choice,
-        both ignored."""
+        """fp32-accumulated, TF32 off; `pdl` is a launch attribute and `wide`/`tep8_low_m` are
+        branch choices, all ignored."""
         with true_fp32_matmul():
             return (mat_a.float() @ mat_b.float()).to(mat_a.dtype)
 
     def is_valid(
-        self, mat_a: torch.Tensor, mat_b: torch.Tensor, pdl: bool = False, wide: int = 0
+        self,
+        mat_a: torch.Tensor,
+        mat_b: torch.Tensor,
+        pdl: bool = False,
+        wide: int = 0,
+        tep8_low_m: bool = False,
     ) -> None:
         # The cuBLAS branch ignores both leading dimensions: a row-padded
         # mat_a or a column-padded mat_b (a slice of a wider tensor) is read as

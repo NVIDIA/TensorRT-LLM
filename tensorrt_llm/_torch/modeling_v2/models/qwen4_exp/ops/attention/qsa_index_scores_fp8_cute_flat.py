@@ -1,11 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Flat-grid high-occupancy CuTe DSL FP8 index scorer (opt-in via TRTLLM_QWEN4_EXP_INDEX_CUTE_FLAT=1).
+"""Flat-grid high-occupancy CuTe DSL FP8 index scorer (opt-in via TRTLLM_QWEN4_EXP_INDEX_CUTE_FLAT=1
+for rpr=4 and TRTLLM_QWEN4_EXP_QSA_INDEX_RPR56=1 for rpr=5,6).
 
-Bitwise-identical (max_diff = 0.0) replacement for the flat Triton index scorer at rpr=4:
+Bitwise-identical (max_diff = 0.0) replacement for the flat Triton index scorer at rpr=4, 5, 6:
 - Coalesced page-table loads (`s_pg[8]`) and 3-stage `cp.async.cg.shared.global` L2-streaming ring.
 - Optional early PDL anchor prefetch before `griddepcontrol_wait()`.
-- Serves up to 128 request groups at rpr=4.
+- Serves up to 128 request groups (`rpr` consecutive rows of one request each) at rpr=4, 5, 6;
+  rpr=5, 6 reuse the exact same shared-memory key ring and single B-fragment load across a second
+  `m16n8k32` MMA tile (top half only; bottom half zeroed and never stored).
 """
 
 from __future__ import annotations
@@ -202,8 +205,9 @@ class IdxFp8CuteFlatV2:
         cr: int = 4,
         pdl: bool = True,
         compact_cache: bool = False,
+        rpr: int = 4,
     ):
-        assert bn in (64, 128) and tpb % cr == 0
+        assert bn in (64, 128) and tpb % cr == 0 and rpr in (4, 5, 6)
         self.bn = bn
         self.stages = stages
         self.warps = warps
@@ -212,12 +216,14 @@ class IdxFp8CuteFlatV2:
         self.pf_tiles = pf_tiles
         self.tpb = tpb
         self.cr = cr
+        self.rpr = rpr
         self.compact_cache = bool(compact_cache)
         self.b_per_page = tpb // cr
         self.pages_per_tile = bn // self.b_per_page
+        assert bn % self.b_per_page == 0 and 1 <= self.pages_per_tile <= self.threads
         self.pdl = pdl
         self.o_cum = 0
-        self.o_pg = 640  # supports up to 64 groups (260 B)
+        self.o_pg = 640  # supports up to 128 groups (516 B)
         self.o_ring = -(-(self.o_pg + self.pages_per_tile * 4) // 128) * 128
         self.smem = self.o_ring + stages * bn * K_LD + 128
 
@@ -350,6 +356,7 @@ class IdxFp8CuteFlatV2:
         stages: cutlass.Constexpr = self.stages
         warps: cutlass.Constexpr = self.warps
         ntw: cutlass.Constexpr = bn // (8 * warps)
+        rpr: cutlass.Constexpr = self.rpr
 
         smem = cutlass.utils.SmemAllocator()
         base_t = smem.allocate_tensor(
@@ -370,8 +377,8 @@ class IdxFp8CuteFlatV2:
                 gt = Int32(0)
                 if g_i < groups:
                     mv = Int32(0)
-                    r0_l = g_i * 4
-                    for t in cutlass.range_constexpr(4):
+                    r0_l = g_i * rpr
+                    for t in cutlass.range_constexpr(rpr):
                         r_l = r0_l + t
                         if r_l < rows:
                             p32 = _ldg1(pos_base + Int64(r_l) * Int64(pos_elem_bytes))
@@ -405,7 +412,7 @@ class IdxFp8CuteFlatV2:
                                 gk = gk + 1
                         bef_p = _lds1(s_cum + gk * 4)
                         tile_p = gt_p - bef_p
-                        req_p = Int64(_ldg1(req_base + Int64(cutlass.min(gk * 4, rows - 1)) * 4))
+                        req_p = Int64(_ldg1(req_base + Int64(cutlass.min(gk * rpr, rows - 1)) * 4))
                         sreq_p = cutlass.min(cutlass.max(req_p, Int64(0)), Int64(num_requests - 1))
                         # 64 threads prefetch 64 anchor lines (1 line per thread!)
                         if tidx < bn:
@@ -440,8 +447,10 @@ class IdxFp8CuteFlatV2:
 
             scale = Float32(HEAD_DIM**-0.5)
             zero = Float32(0.0)
+            zero_i32 = Int32(0)
             ta = g >> 2
             tb = (g + 8) >> 2
+            tc = ta + 4
             ha = g & 3
 
             for grp in cutlass.range(g_first, g_last + 1, unroll=1):
@@ -451,20 +460,22 @@ class IdxFp8CuteFlatV2:
                 last = cutlass.min(end - before, ntiles)
                 n_t = last - first
                 if n_t > 0:
-                    r0 = grp * 4
+                    r0 = grp * rpr
                     lead = Int64(_ldg1(req_base + Int64(cutlass.min(r0, rows - 1)) * 4))
                     safe_req = cutlass.min(cutlass.max(lead, Int64(0)), Int64(num_requests - 1))
                     vis = []
                     max_vis = Int32(0)
-                    for t in cutlass.range_constexpr(4):
+                    for t in cutlass.range_constexpr(rpr):
                         r = r0 + t
                         p32 = _ldg1(
                             pos_base + Int64(cutlass.min(r, rows - 1)) * Int64(pos_elem_bytes)
                         )
-                        v = Int32(cutlass.select_(r < rows, (p32 + 1) // self.cr, Int32(0)))
+                        v_raw = cutlass.min(
+                            cutlass.max((p32 + 1) // self.cr, Int32(0)), max_blocks
+                        )
+                        v = Int32(cutlass.select_(r < rows, v_raw, Int32(0)))
                         vis.append(v)
                         max_vis = cutlass.max(max_vis, v)
-                    max_vis = cutlass.min(max_vis, max_blocks)
 
                     ra = cutlass.min(r0 + ta, rows - 1)
                     rb = cutlass.min(r0 + tb, rows - 1)
@@ -474,15 +485,31 @@ class IdxFp8CuteFlatV2:
                     qa1 = cute.make_rmem_tensor(cute.make_layout((4,)), Int32)
                     qa2 = cute.make_rmem_tensor(cute.make_layout((4,)), Int32)
                     qa3 = cute.make_rmem_tensor(cute.make_layout((4,)), Int32)
+                    if const_expr(rpr > 4):
+                        rc = cutlass.min(r0 + cutlass.min(tc, Int32(rpr - 1)), rows - 1)
+                        okc = (tc < rpr) & ((r0 + tc) < rows)
+                        qc0 = cute.make_rmem_tensor(cute.make_layout((4,)), Int32)
+                        qc2 = cute.make_rmem_tensor(cute.make_layout((4,)), Int32)
+                    else:
+                        rc = ra
+                        okc = oka
+                        qc0 = qa0
+                        qc2 = qa2
+                    qa_row = (
+                        q_base + (Int64(ra) * Int64(q_stride_row) + Int64(ha * HEAD_DIM)) * 2
+                    )
+                    qb_row = (
+                        q_base + (Int64(rb) * Int64(q_stride_row) + Int64(ha * HEAD_DIM)) * 2
+                    )
+                    if const_expr(rpr > 4):
+                        qc_row = (
+                            q_base + (Int64(rc) * Int64(q_stride_row) + Int64(ha * HEAD_DIM)) * 2
+                        )
+                    else:
+                        qc_row = qa_row
                     for m4 in cutlass.range_constexpr(4):
                         off0 = Int64((32 * m4 + 4 * c) * 2)
                         off1 = Int64((32 * m4 + 16 + 4 * c) * 2)
-                        qa_row = (
-                            q_base + (Int64(ra) * Int64(q_stride_row) + Int64(ha * HEAD_DIM)) * 2
-                        )
-                        qb_row = (
-                            q_base + (Int64(rb) * Int64(q_stride_row) + Int64(ha * HEAD_DIM)) * 2
-                        )
                         qa0[m4] = Int32(
                             cutlass.select_(
                                 oka,
@@ -519,6 +546,25 @@ class IdxFp8CuteFlatV2:
                                 Int32(0),
                             )
                         )
+                        if const_expr(rpr > 4):
+                            qc0[m4] = Int32(
+                                cutlass.select_(
+                                    okc,
+                                    _cvt_bf16x4_to_e4m3x4(
+                                        _ldg1(qc_row + off0), _ldg1(qc_row + off0 + 4)
+                                    ),
+                                    Int32(0),
+                                )
+                            )
+                            qc2[m4] = Int32(
+                                cutlass.select_(
+                                    okc,
+                                    _cvt_bf16x4_to_e4m3x4(
+                                        _ldg1(qc_row + off1), _ldg1(qc_row + off1 + 4)
+                                    ),
+                                    Int32(0),
+                                )
+                            )
 
                     for s in cutlass.range_constexpr(stages - 1):
                         if s < n_t:
@@ -543,6 +589,15 @@ class IdxFp8CuteFlatV2:
                     out_b = out_base + Int64(rb) * Int64(out_stride) * 4
                     vis_a = Int32(cutlass.select_(ta == 0, vis[0], vis[1]))
                     vis_b = Int32(cutlass.select_(tb == 2, vis[2], vis[3]))
+                    if const_expr(rpr > 4):
+                        out_c = out_base + Int64(rc) * Int64(out_stride) * 4
+                        if const_expr(rpr == 5):
+                            vis_c = vis[4]
+                        else:
+                            vis_c = Int32(cutlass.select_(ta == 0, vis[4], vis[5]))
+                    else:
+                        out_c = out_a
+                        vis_c = vis_a
 
                     for j in cutlass.range(n_t):
                         buf = j % stages
@@ -572,6 +627,7 @@ class IdxFp8CuteFlatV2:
                         for tw in cutlass.range_constexpr(ntw):
                             n_local = (warp * ntw + tw) * 8
                             d0, d1, d2, d3 = zero, zero, zero, zero
+                            e0, e1, e2, e3 = zero, zero, zero, zero
                             k_row = n_local + g
                             k_swz = k_row & 7
                             row_s = tile_base + k_row * K_LD
@@ -583,6 +639,19 @@ class IdxFp8CuteFlatV2:
                                 d0, d1, d2, d3 = _mma_e4m3_m16n8k32(
                                     qa0[m4], qa1[m4], qa2[m4], qa3[m4], b0, b1, d0, d1, d2, d3
                                 )
+                                if const_expr(rpr > 4):
+                                    e0, e1, e2, e3 = _mma_e4m3_m16n8k32(
+                                        qc0[m4],
+                                        zero_i32,
+                                        qc2[m4],
+                                        zero_i32,
+                                        b0,
+                                        b1,
+                                        e0,
+                                        e1,
+                                        e2,
+                                        e3,
+                                    )
                             s0 = cutlass.max(d0, zero)
                             s1 = cutlass.max(d1, zero)
                             s2 = cutlass.max(d2, zero)
@@ -592,12 +661,24 @@ class IdxFp8CuteFlatV2:
                                 s1 = s1 + cute.arch.shuffle_sync_bfly(s1, off)
                                 s2 = s2 + cute.arch.shuffle_sync_bfly(s2, off)
                                 s3 = s3 + cute.arch.shuffle_sync_bfly(s3, off)
+                            if const_expr(rpr > 4):
+                                t0 = cutlass.max(e0, zero)
+                                t1 = cutlass.max(e1, zero)
+                                for off in (4, 8):
+                                    t0 = t0 + cute.arch.shuffle_sync_bfly(t0, off)
+                                    t1 = t1 + cute.arch.shuffle_sync_bfly(t1, off)
+                            else:
+                                t0 = zero
+                                t1 = zero
                             if (g & 3) == 0:
                                 col = col0_tile + n_local + 2 * c
                                 if oka & (col < vis_a):
                                     _stg2f(out_a + Int64(col) * 4, s0 * scale, s1 * scale)
                                 if okb & (col < vis_b):
                                     _stg2f(out_b + Int64(col) * 4, s2 * scale, s3 * scale)
+                                if const_expr(rpr > 4):
+                                    if okc & (col < vis_c):
+                                        _stg2f(out_c + Int64(col) * 4, t0 * scale, t1 * scale)
                     cute.arch.cp_async_wait_group(0)
                     cute.arch.sync_threads()
 
@@ -612,6 +693,19 @@ _CUTE_FLAT_PDL_ENV = os.environ.get("TRTLLM_QWEN4_EXP_INDEX_CUTE_FLAT_PDL", "").
 _CUTE_FLAT_PF = int(os.environ.get("TRTLLM_QWEN4_EXP_INDEX_CUTE_FLAT_PF", "0"))
 _CUTE_FLAT_STAGES = int(os.environ.get("TRTLLM_QWEN4_EXP_INDEX_CUTE_FLAT_STAGES", "3"))
 
+#: Default-off opt-in switch enabling rpr=5 (k=4) and rpr=6 (k=5) flat CuTe DSL specialization.
+_QSA_INDEX_RPR56_ENV = "TRTLLM_QWEN4_EXP_QSA_INDEX_RPR56"
+
+
+def qsa_index_rpr56_enabled() -> bool:
+    """Return True when opt-in `TRTLLM_QWEN4_EXP_QSA_INDEX_RPR56=1` is enabled (default OFF = 0)."""
+    return os.environ.get(_QSA_INDEX_RPR56_ENV, "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
 
 def qsa_index_scores_fp8_cute_flat(
     q: torch.Tensor,
@@ -625,16 +719,47 @@ def qsa_index_scores_fp8_cute_flat(
     early: bool = False,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Drop-in bitwise-exact (`max_diff=0.0`) flat CuTe DSL FP8 index scorer for decode `rpr == 4`."""
+    """Drop-in bitwise-exact (`max_diff=0.0`) flat CuTe DSL FP8 index scorer for decode `rpr == 4`
+    (and `rpr in (5, 6)` when `TRTLLM_QWEN4_EXP_QSA_INDEX_RPR56=1`).
+
+    Precondition: each group of `rows_per_request` consecutive rows belongs to one request
+    (`request_indices[grp * rpr + t] == request_indices[grp * rpr]`).
+    """
     rows, num_heads, head_dim = q.shape
-    assert rows_per_request == 4 and num_heads == 4 and head_dim == HEAD_DIM and compress_ratio == 4
-    groups = (rows + 3) // 4
-    assert groups <= 128
+    rpr = int(rows_per_request)
+    if rpr in (5, 6):
+        assert qsa_index_rpr56_enabled(), (
+            f"rows_per_request={rpr} requires {_QSA_INDEX_RPR56_ENV}=1"
+        )
+    else:
+        assert rpr == 4
+    assert num_heads == 4 and head_dim == HEAD_DIM and compress_ratio == 4
+    assert q.dtype == torch.bfloat16 and q.stride(1) == HEAD_DIM and q.stride(2) == 1
     bt_width = block_table.shape[1]
     num_requests = block_table.shape[0]
+    assert block_table.dtype == torch.int32 and block_table.stride(1) == 1
+    assert block_table.stride(0) == bt_width
+    assert query_positions.dtype in (torch.int32, torch.int64) and (
+        rows <= 1 or query_positions.stride(0) == 1
+    )
+    assert request_indices.dtype == torch.int32 and (rows <= 1 or request_indices.stride(0) == 1)
+    assert tokens_per_block > 0 and tokens_per_block % compress_ratio == 0
+    assert 64 % (tokens_per_block // compress_ratio) == 0
+    groups = (rows + rpr - 1) // rpr
+    assert groups <= 128
     max_blocks = (bt_width * tokens_per_block) // compress_ratio
+    assert max_blocks % 2 == 0
     if out is None:
         out = torch.empty((rows, max_blocks), dtype=torch.float32, device=q.device)
+    else:
+        assert (
+            out.dtype == torch.float32
+            and out.stride(1) == 1
+            and out.stride(0) % 2 == 0
+            and out.data_ptr() % 8 == 0
+        )
+    if rows == 0:
+        return out
     compact = (
         index_cache.dtype == torch.float8_e4m3fn
         and index_cache.shape[1] == tokens_per_block // compress_ratio
@@ -649,7 +774,7 @@ def qsa_index_scores_fp8_cute_flat(
     )
     pf_t = _CUTE_FLAT_PF if use_pdl else 0
     stg = _CUTE_FLAT_STAGES
-    key = (tokens_per_block, progs, pf_t, stg, bool(use_pdl), bool(compact))
+    key = (rpr, tokens_per_block, progs, pf_t, stg, bool(use_pdl), bool(compact))
     fn = _COMPILED_FLAT.get(key)
     if fn is None:
         kern = IdxFp8CuteFlatV2(
@@ -662,6 +787,7 @@ def qsa_index_scores_fp8_cute_flat(
             cr=compress_ratio,
             pdl=bool(use_pdl),
             compact_cache=bool(compact),
+            rpr=rpr,
         )
         fn = cute.compile(
             kern,
@@ -723,66 +849,73 @@ if __name__ == "__main__":
         .view(torch.bfloat16)
         for _ in range(12)
     ]
-    for N_REQ, lens_list in [
-        (
-            16,
-            [
-                4800,
-                21323,
-                35043,
-                46571,
-                59021,
-                70662,
-                81936,
-                95168,
-                110437,
-                126691,
-                140462,
-                155093,
-                172178,
-                187694,
-                205603,
-                220800,
-            ],
-        ),
-        (8, [9038, 35043, 65837, 95168, 126691, 155093, 187694, 220800]),
-    ]:
-        ROWS = N_REQ * 4
-        req_lens = torch.tensor(lens_list, device=DEV, dtype=torch.int32)
-        pos = torch.cat(
-            [torch.arange(int(l) - 4, int(l), device=DEV, dtype=torch.int32) for l in req_lens]  # noqa: E741
-        )
-        req_idx = torch.arange(N_REQ, device=DEV, dtype=torch.int32).repeat_interleave(4)
-        iq = torch.randn((ROWS, 4, 128), generator=g, device=DEV, dtype=torch.bfloat16)
-        bt = torch.randint(0, NUM_PAGES, (N_REQ, BT_W), generator=g, device=DEV, dtype=torch.int32)
+    rpr_list = (4, 5, 6) if qsa_index_rpr56_enabled() else (4,)
+    for rpr_v in rpr_list:
+        for N_REQ, lens_list in [
+            (
+                16,
+                [
+                    4800,
+                    21323,
+                    35043,
+                    46571,
+                    59021,
+                    70662,
+                    81936,
+                    95168,
+                    110437,
+                    126691,
+                    140462,
+                    155093,
+                    172178,
+                    187694,
+                    205603,
+                    220800,
+                ],
+            ),
+            (8, [9038, 35043, 65837, 95168, 126691, 155093, 187694, 220800]),
+        ]:
+            ROWS = N_REQ * rpr_v
+            req_lens = torch.tensor(lens_list, device=DEV, dtype=torch.int32)
+            pos = torch.cat(
+                [
+                    torch.arange(int(l) - rpr_v, int(l), device=DEV, dtype=torch.int64)  # noqa: E741
+                    for l in req_lens
+                ]
+            )
+            req_idx = torch.arange(N_REQ, device=DEV, dtype=torch.int32).repeat_interleave(rpr_v)
+            iq = torch.randn((ROWS, 4, 128), generator=g, device=DEV, dtype=torch.bfloat16)
+            bt = torch.randint(0, NUM_PAGES, (N_REQ, BT_W), generator=g, device=DEV, dtype=torch.int32)
 
-        def time_12(fn):
-            fn(0)
-            torch.cuda.synchronize()
-            gr = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(gr):
-                for l in range(12):  # noqa: E741
-                    fn(l)  # noqa: E741
-            for _ in range(5):
-                gr.replay()
-            torch.cuda.synchronize()
-            ts = []
-            for _ in range(25):
-                e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-                e0.record()
-                gr.replay()
-                e1.record()
-                e1.synchronize()
-                ts.append(e0.elapsed_time(e1) * 1e3 / 12)
-            return statistics.median(ts)
+            def time_12(fn):
+                fn(0)
+                torch.cuda.synchronize()
+                gr = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(gr):
+                    for l in range(12):  # noqa: E741
+                        fn(l)  # noqa: E741
+                for _ in range(5):
+                    gr.replay()
+                torch.cuda.synchronize()
+                ts = []
+                for _ in range(25):
+                    e0, e1 = (
+                        torch.cuda.Event(enable_timing=True),
+                        torch.cuda.Event(enable_timing=True),
+                    )
+                    e0.record()
+                    gr.replay()
+                    e1.record()
+                    e1.synchronize()
+                    ts.append(e0.elapsed_time(e1) * 1e3 / 12)
+                return statistics.median(ts)
 
-        ref_s = IDX.qsa_index_scores_fp8(
-            iq, icaches[0], bt, pos, req_idx, TPB, 4, True, False, rows_per_request=4, early=True
-        ).clone()
-        t_ref = time_12(
-            lambda l: IDX.qsa_index_scores_fp8(  # noqa: E741
+            # Compare against the baseline Triton path (with rpr56 disabled for ref).
+            prev_rpr56 = os.environ.get(_QSA_INDEX_RPR56_ENV)
+            os.environ[_QSA_INDEX_RPR56_ENV] = "0"
+            ref_s = IDX.qsa_index_scores_fp8(
                 iq,
-                icaches[l],
+                icaches[0],
                 bt,
                 pos,
                 req_idx,
@@ -790,43 +923,11 @@ if __name__ == "__main__":
                 4,
                 True,
                 False,
-                rows_per_request=4,
+                rows_per_request=rpr_v,
                 early=True,
-            )
-        )
-        out_b = torch.zeros_like(ref_s)
-        for pf_v in (0, 1, 2):
-            os.environ["TRTLLM_QWEN4_EXP_INDEX_CUTE_FLAT_PF"] = str(pf_v)
-            out_b.zero_()
-            qsa_index_scores_fp8_cute_flat(
-                iq, icaches[0], bt, pos, req_idx, TPB, 4, 4, early=True, out=out_b
-            )
-            torch.cuda.synchronize()
-            md = max(
-                float(
-                    (
-                        out_b[r, : min((int(pos[r]) + 1) // 4, ref_s.shape[1])]
-                        - ref_s[r, : min((int(pos[r]) + 1) // 4, ref_s.shape[1])]
-                    )
-                    .abs()
-                    .max()
-                    .item()
-                )
-                for r in range(ROWS)
-            )
-            bm = sum(
-                int(
-                    (
-                        out_b[r, : min((int(pos[r]) + 1) // 4, ref_s.shape[1])].view(torch.int32)
-                        != ref_s[r, : min((int(pos[r]) + 1) // 4, ref_s.shape[1])].view(torch.int32)
-                    )
-                    .sum()
-                    .item()
-                )
-                for r in range(ROWS)
-            )
-            t = time_12(
-                lambda l: qsa_index_scores_fp8_cute_flat(  # noqa: E741
+            ).clone()
+            t_ref = time_12(
+                lambda l: IDX.qsa_index_scores_fp8(  # noqa: E741
                     iq,
                     icaches[l],
                     bt,
@@ -834,24 +935,79 @@ if __name__ == "__main__":
                     req_idx,
                     TPB,
                     4,
-                    4,
+                    True,
+                    False,
+                    rows_per_request=rpr_v,
                     early=True,
-                    out=out_b,  # noqa: E741
                 )
             )
-            print(
-                "[prod_idx_flat]",
-                json.dumps(
-                    {
-                        "n_req": N_REQ,
-                        "pf": pf_v,
-                        "us": round(t, 3),
-                        "ref": round(t_ref, 3),
-                        "delta": round(t - t_ref, 3),
-                        "ms12": round((t - t_ref) * 12 / 1e3, 3),
-                        "max_diff": round(md, 6),
-                        "bit_mism": bm,
-                    }
-                ),
-                flush=True,
-            )
+            if prev_rpr56 is None:
+                os.environ.pop(_QSA_INDEX_RPR56_ENV, None)
+            else:
+                os.environ[_QSA_INDEX_RPR56_ENV] = prev_rpr56
+            out_b = torch.zeros_like(ref_s)
+            for pf_v in (0, 1, 2):
+                os.environ["TRTLLM_QWEN4_EXP_INDEX_CUTE_FLAT_PF"] = str(pf_v)
+                out_b.zero_()
+                qsa_index_scores_fp8_cute_flat(
+                    iq, icaches[0], bt, pos, req_idx, TPB, 4, rpr_v, early=True, out=out_b
+                )
+                torch.cuda.synchronize()
+                md = max(
+                    float(
+                        (
+                            out_b[r, : min((int(pos[r]) + 1) // 4, ref_s.shape[1])]
+                            - ref_s[r, : min((int(pos[r]) + 1) // 4, ref_s.shape[1])]
+                        )
+                        .abs()
+                        .max()
+                        .item()
+                    )
+                    for r in range(ROWS)
+                )
+                bm = sum(
+                    int(
+                        (
+                            out_b[r, : min((int(pos[r]) + 1) // 4, ref_s.shape[1])].view(
+                                torch.int32
+                            )
+                            != ref_s[r, : min((int(pos[r]) + 1) // 4, ref_s.shape[1])].view(
+                                torch.int32
+                            )
+                        )
+                        .sum()
+                        .item()
+                    )
+                    for r in range(ROWS)
+                )
+                t = time_12(
+                    lambda l: qsa_index_scores_fp8_cute_flat(  # noqa: E741
+                        iq,
+                        icaches[l],
+                        bt,
+                        pos,
+                        req_idx,
+                        TPB,
+                        4,
+                        rpr_v,
+                        early=True,
+                        out=out_b,  # noqa: E741
+                    )
+                )
+                print(
+                    "[prod_idx_flat]",
+                    json.dumps(
+                        {
+                            "rpr": rpr_v,
+                            "n_req": N_REQ,
+                            "pf": pf_v,
+                            "us": round(t, 3),
+                            "ref": round(t_ref, 3),
+                            "delta": round(t - t_ref, 3),
+                            "ms12": round((t - t_ref) * 12 / 1e3, 3),
+                            "max_diff": round(md, 6),
+                            "bit_mism": bm,
+                        }
+                    ),
+                    flush=True,
+                )

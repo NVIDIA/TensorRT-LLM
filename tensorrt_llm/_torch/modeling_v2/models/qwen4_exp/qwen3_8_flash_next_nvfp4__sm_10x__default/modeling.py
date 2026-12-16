@@ -235,6 +235,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_expand_b
     qsa_expand_block_indices,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_index_scores_fp8 import (
+    _qsa_index_rpr56_enabled,
     _takes_ctx_tile,
     index_anchors_to_fp8,
     qsa_index_scores_fp8,
@@ -1324,8 +1325,13 @@ _PAD_SLOT_ID = -1
 #: activation's producer; the cuBLAS branch ignores it): `TRTLLM_ENABLE_PDL`, on by default.
 _DECODE_PROJ_PDL = get_env_enable_pdl()
 #: The K at which `_decode_projection` runs `bf16_gemv_pdl` up to `_GEMV_MAX_ROWS` rows: a
-#: tp4/tep4 rank's o and GDN out projections.
+#: tp4/tep4 rank's o and GDN out projections (and a tp8/tep8 rank's K=768 under `TEP8_GEMV_K768_ENV`).
 _GEMV_TP4_K = 1536
+_GEMV_TP8_K = 768
+#: Opt-in (`=1`, default off): at a tp8/tep8 rank, route `M <= _GEMV_MAX_ROWS` of K=768
+#: (`o_proj` / `out_proj`) to `bf16_gemv_pdl` and route TEP8 dense shapes `(2064, 2560)`,
+#: `(2816, 2560)`, `(2560, 768)` to `low_m_bf16_mm`'s `_TEP8_TABLE` (M<=8) / `_TEP8_WIDE` (M=9..16).
+TEP8_GEMV_K768_ENV = "TRTLLM_QWEN4_EXP_TEP8_GEMV_K768"
 #: Widest decode projection that `_one_rank_projection` sends to `bf16_gemv_pdl` at 2..
 #: `_GEMV_MAX_ROWS` rows: the shared expert's one-column gate logit (~3 us a layer at 4 rows
 #: under `low_m_bf16_mm`).
@@ -3098,6 +3104,21 @@ def _tep_proj(core) -> bool:
         logger.warning(
             f"{TEP_PROJ_ENV} is set but ignored: it serves a tep4 rank with {TEP_FAST_DECODE_ENV} on"
         )
+    return False
+
+
+def _tep8_gemv_k768(core) -> bool:
+    """`TEP8_GEMV_K768_ENV` at this core: default off (`=0`); when `=1`, serves a tp8/tep8 rank
+    (attention TP 8 without attention DP). Explicitly set elsewhere, one warning."""
+    if not _switch(TEP8_GEMV_K768_ENV, default=False):
+        return False
+    if not core.one_rank and core.dp_size == 1 and core.attn_tp_size == 8:
+        return True
+    logger.warning(
+        f"{TEP8_GEMV_K768_ENV} is set but ignored: it serves a tp8/tep8 rank "
+        f"(attention TP 8 without attention DP); this rank has attention TP {core.attn_tp_size}, "
+        f"attention DP {core.dp_size}"
+    )
     return False
 
 
@@ -7051,13 +7072,20 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         self.tep_draft_prologue = False
         # ... and projections past 16 rows (`TEP_PROJ_ROWS32_ENV`).
         self.tep_proj_rows32 = _tep_proj_rows32(self)
+        # Opt-in TEP8 K=768 `bf16_gemv_pdl` + M<=8/16 `low_m_bf16_mm` table (`TEP8_GEMV_K768_ENV`).
+        self.tep8_gemv_k768 = _tep8_gemv_k768(self)
+        in_wide = (3 if self.tep_proj_rows32 else 1) if self.tep_proj else 0
         self.decode_mm = (
             _one_rank_projection
             if one_rank
             else (
-                (_tep_wide32_projection if self.tep_proj_rows32 else _tep_wide_projection)
-                if self.tep_proj
-                else _decode_projection
+                _tep8_projection_fn(in_wide)
+                if self.tep8_gemv_k768
+                else (
+                    (_tep_wide32_projection if self.tep_proj_rows32 else _tep_wide_projection)
+                    if self.tep_proj
+                    else _decode_projection
+                )
             )
         )
         # At one rank a trtllm-gen decode MoE leaves its finalize to the next site
@@ -7071,11 +7099,18 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         self.hc_decode_pairs = one_rank or self.tep_fast
         # A tep4 rank's rows pairs past 16 rows in the two-group/tile form (`TEP_HC_ROWS32_ENV`).
         self.tep_hc_rows32 = _tep_hc_rows32(self)
-        in_wide = (3 if self.tep_proj_rows32 else 1) if self.tep_proj else 0
         self.decode_in_mm = (
             _one_rank_projection
             if one_rank
-            else (lambda mat_a, mat_b: low_m_bf16_mm(mat_a, mat_b, _DECODE_PROJ_PDL, in_wide))
+            else (
+                (
+                    lambda mat_a, mat_b: low_m_bf16_mm(
+                        mat_a, mat_b, _DECODE_PROJ_PDL, in_wide, tep8_low_m=True
+                    )
+                )
+                if self.tep8_gemv_k768
+                else (lambda mat_a, mat_b: low_m_bf16_mm(mat_a, mat_b, _DECODE_PROJ_PDL, in_wide))
+            )
         )
         self._prefill = PrefillTarget(self)
         self._decode = DecodeTarget(self)
@@ -9088,21 +9123,38 @@ def _combine_inject_fits(x, routed, shared, inject) -> bool:
     )
 
 
-def _decode_projection(mat_a: torch.Tensor, mat_b: torch.Tensor, wide: int = 0) -> torch.Tensor:
+def _decode_projection(
+    mat_a: torch.Tensor, mat_b: torch.Tensor, wide: int = 0, tep8_k768: bool = False
+) -> torch.Tensor:
     """A generation-only step's dense bf16 projection at every layout but tp1 (the attention
     input and output projections and the GDN output projection of `DecodeTarget`, which the
     engine captures in CUDA graphs; tp1 takes `_one_rank_projection`).
 
-    Up to `_GEMV_MAX_ROWS` rows of the o / GDN out projection at a tp4/tep4 rank (K=1536) run
-    `bf16_gemv_pdl`: its weight streams into registers before it waits on the producer.
-    Everything else runs `low_m_bf16_mm`, whose table picks FlashInfer's low-M kernels at the
-    rows and shapes it names (a tp4/tep4 rank's, and the whole layer's that a dep4 / dep2 rank
-    holds; with `wide` its rows past the table, `TEP_PROJ_ENV`) and cuBLAS elsewhere. Both
-    launch with PDL per `_DECODE_PROJ_PDL` and read the activation only after
+    Up to `_GEMV_MAX_ROWS` rows of the o / GDN out projection at a tp4/tep4 rank (K=1536), and
+    at a tp8/tep8 rank (K=768) when `tep8_k768=True` (`TEP8_GEMV_K768_ENV=1`), run `bf16_gemv_pdl`:
+    its weight streams into registers before it waits on the producer. Everything else runs
+    `low_m_bf16_mm`, whose table picks FlashInfer's low-M kernels at the rows and shapes it names
+    (a tp4/tep4 rank's, a tp8/tep8 rank's under `tep8_k768`, and the whole layer's that a dep4 /
+    dep2 rank holds; with `wide` its rows past the table, `TEP_PROJ_ENV`) and cuBLAS elsewhere.
+    Both launch with PDL per `_DECODE_PROJ_PDL` and read the activation only after
     `griddepcontrol.wait`."""
-    if mat_a.shape[0] <= _GEMV_MAX_ROWS and mat_b.shape[0] == _GEMV_TP4_K:
+    k = mat_b.shape[0]
+    if mat_a.shape[0] <= _GEMV_MAX_ROWS and (
+        k == _GEMV_TP4_K or (tep8_k768 and k == _GEMV_TP8_K)
+    ):
         return bf16_gemv_pdl(mat_a, mat_b, _DECODE_PROJ_PDL)
+    if tep8_k768:
+        return low_m_bf16_mm(mat_a, mat_b, _DECODE_PROJ_PDL, wide, tep8_low_m=True)
     return low_m_bf16_mm(mat_a, mat_b, _DECODE_PROJ_PDL, wide)
+
+
+def _tep8_projection_fn(wide: int):
+    """`_decode_projection` bound to `wide` with `TEP8_GEMV_K768_ENV=1`."""
+
+    def _proj(mat_a: torch.Tensor, mat_b: torch.Tensor) -> torch.Tensor:
+        return _decode_projection(mat_a, mat_b, wide, tep8_k768=True)
+
+    return _proj
 
 
 def _tep_wide_projection(mat_a: torch.Tensor, mat_b: torch.Tensor) -> torch.Tensor:
@@ -14795,12 +14847,13 @@ def _decode_index_scores(
     (`TEP_INDEX_PREFETCH_ENV`; not under `INDEX_KEY_FP8_ENV`, whose e4m3 anchors only the fp8
     kernel reads)."""
     rows = q.shape[0]
+    rpr56 = p in (5, 6) and _qsa_index_rpr56_enabled()
     if (
         behind_prologue
         and getattr(core, "tep_index_prefetch", False)
         and not getattr(core, "index_key_fp8", False)
         and p > 1
-        and rows in _TEP_INDEX_PREFETCH_ROWS
+        and (rows in _TEP_INDEX_PREFETCH_ROWS or (rpr56 and rows in (p, 2 * p)))
         and rows % p == 0
         and torch.cuda.is_current_stream_capturing()
     ):
@@ -14818,8 +14871,10 @@ def _decode_index_scores(
             prefetch=True,
             rows_per_request=p,
         )
-    grouped = (rows >= _INDEX_GROUP_MIN_ROWS and not _tep_index_rows32_serves(core, rows, p)) or (
-        core.tep_fast and rows in _TEP_INDEX_GROUP_ROWS
+    grouped = (
+        (rows >= _INDEX_GROUP_MIN_ROWS and not _tep_index_rows32_serves(core, rows, p))
+        or (core.tep_fast and rows in _TEP_INDEX_GROUP_ROWS)
+        or (rpr56 and rows % p == 0)
     )
     rpr = p if p > 1 and grouped else 1
     if getattr(core, "index_key_fp8", False):
@@ -19506,13 +19561,15 @@ def _dp_head_shard_group() -> str:
 
 
 class _ShardVerifyLogits(VocabShardedLogits):
-    """What the spec worker gets as `logits` in a step `DP_HEAD_SHARD_ENV`'s verify head served:
-    the step's target tokens, already drawn (`_sample_tokens_for_batch` takes them through
-    `select_tokens`). It holds no logits; the worker reads `dim()` and `device` besides, and the
-    shell swaps the object for a placeholder in the outputs it returns."""
+    """What the spec worker gets as `logits` in a step whose verify head already drew the step's
+    target tokens (`DP_HEAD_SHARD_ENV` or `VERIFY_BF16_HEAD_ENV`): `_sample_tokens_for_batch` takes
+    them through `select_tokens`. It holds no logits; the worker reads `dim()` and `device` besides,
+    and the shell swaps the object for a placeholder in the outputs it returns."""
 
-    def __init__(self, tokens: torch.Tensor, vocab: int) -> None:
-        self.tokens, self.vocab = tokens, vocab
+    def __init__(
+        self, tokens: torch.Tensor, vocab: int, source: str = DP_HEAD_SHARD_ENV
+    ) -> None:
+        self.tokens, self.vocab, self.source = tokens, vocab, source
 
     @property
     def device(self) -> torch.device:
@@ -19531,7 +19588,7 @@ class _ShardVerifyLogits(VocabShardedLogits):
 
     def gather(self) -> torch.Tensor:
         raise RuntimeError(
-            f"{DP_HEAD_SHARD_ENV}: this step's target logits are vocabulary slices on the ranks "
+            f"{self.source}: this step's target logits are vocabulary slices on the ranks "
             "of a group; a consumer of the whole distribution cannot be served"
         )
 
@@ -19680,6 +19737,166 @@ def _build_mtp_bf16_draft_head(core, lm_head, worker) -> _MtpBf16DraftHead | Non
     if bf16_head is None:
         return None
     return _MtpBf16DraftHead(core, bf16_head)
+
+
+#: Opt-in (`=1`, default off): run `trtllm::lm_head_argmax` on the speculative verify step for
+#: strictly greedy batches (`spec_metadata.is_all_greedy_sample == True`, `1 <= rows <= max_rows`)
+#: using TPKeyExchange channel 1 (separate from the draft head's channel 0). Never engages on
+#: temperature-only (e.g. AgentX default temperature=1.0) or non-greedy requests.
+VERIFY_BF16_HEAD_ENV = "TRTLLM_QWEN4_EXP_VERIFY_BF16_HEAD"
+_VERIFY_KEY_EXCHANGE_CHANNEL = 1
+
+
+class _VerifyBf16Head:
+    """Fused greedy verify head (`trtllm::lm_head_argmax`) over a BF16/FP16 `LMHead` on
+    TPKeyExchange channel 1 (matching `_sharded_argmax` and isolated from the draft head's
+    channel 0), with its own scratch buffer and output placeholder tensor.
+
+    Engages ONLY when ALL safety invariants hold: strictly greedy (`is_all_greedy_sample == True`),
+    no penalties / logprobs / guided decoding / relaxed acceptance, plain `LogitsProcessor`,
+    `1 <= rows <= max_rows` (8 for hidden=2560 on SM90+), and `serves(lm_head)`.
+    """
+
+    def __init__(self, lm_head, key_exchange, rows: int) -> None:
+        from tensorrt_llm._torch.modules.bf16_draft_head import SCRATCH_WORDS
+
+        weight = lm_head.weight
+        self.lm_head = lm_head
+        self.hidden_size = weight.shape[1]
+        self.weight_dtype = weight.dtype
+        self.max_rows = rows
+        tp_size = lm_head.tp_size
+        self.rank = lm_head.tp_rank if tp_size > 1 else 0
+        self.vocab_offset = self.rank * lm_head.out_features
+        self.round_logits = lm_head.output_dtype in (None, weight.dtype)
+        self.scratch = torch.zeros(SCRATCH_WORDS, dtype=torch.int64, device=weight.device)
+        self.placeholder = torch.full(
+            (rows, 1), float("nan"), dtype=torch.float32, device=weight.device
+        )
+        self.exchange_epoch: torch.Tensor | None = None
+        self.peer_buffers: list[int] = []
+        self.exchange_words = 0
+        if tp_size > 1:
+            self.exchange_epoch, self.peer_buffers, self.exchange_words = (
+                key_exchange.channel_protocol_args(_VERIFY_KEY_EXCHANGE_CHANNEL)
+            )
+        logger.info(
+            f"BF16 fused verify head ({weight.dtype}, {VERIFY_BF16_HEAD_ENV}=1): "
+            f"shard {lm_head.out_features} x {self.hidden_size} "
+            f"(offset {self.vocab_offset}, tp {tp_size}, ch {_VERIFY_KEY_EXCHANGE_CHANNEL}), "
+            f"up to {rows} greedy rows per launch"
+        )
+
+    def supports(self, rows: int) -> bool:
+        return 1 <= rows <= self.max_rows
+
+    def serves(self, lm_head) -> bool:
+        weight = lm_head.weight
+        return (
+            lm_head is self.lm_head
+            and weight.shape[1] == self.hidden_size
+            and weight.dtype == self.weight_dtype
+        )
+
+    def sample(self, x: torch.Tensor) -> torch.Tensor:
+        if x.stride(-1) != 1 or x.data_ptr() % 16 or (x.stride(0) * x.element_size()) % 16:
+            x = x.clone(memory_format=torch.contiguous_format)
+        out = torch.empty(x.shape[0], dtype=torch.int32, device=x.device)
+        torch.ops.trtllm.lm_head_argmax(
+            x,
+            self.lm_head.weight,
+            self.vocab_offset,
+            self.round_logits,
+            self.scratch,
+            self.exchange_epoch,
+            self.peer_buffers,
+            self.exchange_words,
+            self.rank,
+            out,
+        )
+        return out
+
+    def verify_tokens(
+        self, worker, lm_head, logits_processor, spec_metadata, head_rows: torch.Tensor
+    ) -> torch.Tensor | None:
+        """Greedy verify tokens (int32 `[rows]`) when ALL invariants hold, else None."""
+        if spec_metadata is None or not getattr(spec_metadata, "is_all_greedy_sample", False):
+            return None
+        if (
+            getattr(spec_metadata, "enable_penalty", False)
+            or getattr(spec_metadata, "can_hold_logprob_request", False)
+            or getattr(spec_metadata, "has_logprob_request", False)
+            or getattr(worker, "guided_decoder", None) is not None
+            or not getattr(worker, "verifies_on_target_shard", False)
+            or not getattr(worker, "_verifies_target_by_argmax", lambda: False)()
+            or type(logits_processor) is not LogitsProcessor
+        ):
+            return None
+        if not (
+            head_rows.dim() == 2
+            and self.supports(head_rows.shape[0])
+            and head_rows.shape[1] == self.hidden_size
+            and head_rows.dtype == self.weight_dtype
+            and self.serves(lm_head)
+        ):
+            return None
+        return self.sample(head_rows)
+
+
+def _build_verify_bf16_head(lm_head, worker, logits_processor) -> _VerifyBf16Head | None:
+    """Build `_VerifyBf16Head` when `VERIFY_BF16_HEAD_ENV=1` and the LM head, worker, logits
+    processor and device allow it; otherwise None. Non-collective: every rank reaches the same
+    decision from configuration and device capability."""
+    if not _switch(VERIFY_BF16_HEAD_ENV, default=False):
+        return None
+    from tensorrt_llm._torch.modules.bf16_draft_head import (
+        MIN_SHARD_BYTES,
+        fused_draft_head_enabled,
+        max_rows,
+    )
+    from tensorrt_llm._torch.speculative.vocab_parallel import is_vocab_sharded_lm_head
+
+    if not fused_draft_head_enabled():
+        return None
+    if (
+        worker is None
+        or not getattr(worker, "verifies_on_target_shard", False)
+        or not getattr(worker, "_verifies_target_by_argmax", lambda: False)()
+        or type(logits_processor) is not LogitsProcessor
+        or type(lm_head) is not LMHead
+    ):
+        return None
+    weight = lm_head.weight
+    if (
+        weight.dim() != 2
+        or not weight.is_cuda
+        or lm_head.has_any_quant
+        or weight.dtype not in (torch.bfloat16, torch.float16)
+        or lm_head.bias is not None
+        or weight.stride(-1) != 1
+        or weight.data_ptr() % 16 != 0
+        or (weight.stride(0) * weight.element_size()) % 16 != 0
+        or weight.numel() * weight.element_size() < MIN_SHARD_BYTES
+    ):
+        return None
+    rows = max_rows(weight.shape[1], weight.device.index)
+    if rows <= 0:
+        return None
+    key_exchange = getattr(worker, "key_exchange", None)
+    if lm_head.tp_size > 1:
+        if (
+            not is_vocab_sharded_lm_head(lm_head)
+            or key_exchange is None
+            or key_exchange.nranks != lm_head.tp_size
+            or getattr(key_exchange, "num_channels", 0) <= _VERIFY_KEY_EXCHANGE_CHANNEL
+        ):
+            return None
+        _, _, exchange_words = key_exchange.channel_protocol_args(_VERIFY_KEY_EXCHANGE_CHANNEL)
+        if exchange_words < 2 * rows:
+            return None
+    elif getattr(lm_head, "padding_size", 0) != 0:
+        return None
+    return _VerifyBf16Head(lm_head, key_exchange, rows)
 
 
 @torch.no_grad()
@@ -21052,6 +21269,9 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
         # `DP_HEAD_SHARD_ENV` (opt-in): the attention-DP heads over vocabulary slices, built
         # after load.
         self._dp_head_shard: _DpHeadShard | None = None
+        # `VERIFY_BF16_HEAD_ENV` (opt-in): fused `trtllm::lm_head_argmax` verify head for strictly
+        # greedy batches (rows <= max_rows), on TPKeyExchange channel 1, built after load.
+        self._verify_bf16_head: _VerifyBf16Head | None = None
 
     @property
     def samples_from_vocab_shards(self) -> bool:
@@ -21164,13 +21384,33 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
         head_rows = _head_rows(self.model, spec_metadata.gather_ids, final)
         shard = self._dp_head_shard
         shard_tokens = None
+        verify_placeholder = None
+        verify_source = DP_HEAD_SHARD_ENV
         if shard is not None:
             shard.begin_step(spec_metadata)
             shard_tokens = shard.verify_tokens(
                 self.spec_worker, spec_metadata, attn_metadata, head_rows
             )
+            if shard_tokens is not None:
+                verify_placeholder = shard.placeholder
+        if shard_tokens is None and not return_context_logits:
+            verify_head = getattr(self, "_verify_bf16_head", None)
+            if verify_head is not None:
+                shard_tokens = verify_head.verify_tokens(
+                    self.spec_worker,
+                    self.lm_head,
+                    self.logits_processor,
+                    spec_metadata,
+                    head_rows,
+                )
+                if shard_tokens is not None:
+                    # Bypassing `target_logits`: clear any stale shard flag from a previous step
+                    # so `SpecWorkerBase.forward` does not mark the placeholder as a vocab shard.
+                    spec_metadata.sharded_target_logits = False
+                    verify_placeholder = verify_head.placeholder
+                    verify_source = VERIFY_BF16_HEAD_ENV
         if shard_tokens is not None:
-            logits = _ShardVerifyLogits(shard_tokens, self.model.vocab)
+            logits = _ShardVerifyLogits(shard_tokens, self.model.vocab, source=verify_source)
         elif isinstance(self.logits_processor, _WideningLogitsProcessor):
             verify_argmax_only, self.logits_processor.draft_argmax_only = _spec_argmax_only(
                 self.spec_worker, spec_metadata
@@ -21222,7 +21462,7 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
             # The engine keeps the step's `logits` output (and slices it on an idle rank); nothing
             # reads its values, since the one-model sampler admits no request asking for logits.
             if isinstance(outputs.get("logits"), _ShardVerifyLogits):
-                outputs["logits"] = shard.placeholder[: shard_tokens.shape[0]]
+                outputs["logits"] = verify_placeholder[: shard_tokens.shape[0]]
         return outputs
 
     def load_weights(self, weights, *args, **kwargs):
@@ -21245,6 +21485,11 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
             ):
                 self.spec_worker.draft_head = _build_mtp_bf16_draft_head(
                     self.model, self.lm_head, self.spec_worker
+                )
+            verify_head = getattr(self, "_verify_bf16_head", None)
+            if verify_head is None or not verify_head.serves(self.lm_head):
+                self._verify_bf16_head = _build_verify_bf16_head(
+                    self.lm_head, self.spec_worker, getattr(self, "logits_processor", None)
                 )
 
     def _build_heads(self, weight: torch.Tensor) -> None:

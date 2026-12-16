@@ -49,8 +49,10 @@ MAX_ROWS = 4
 #: (threads, outputs per CTA, elements per vector load) per K. Swept on GB300 at one row,
 #: graph replay over per-layer weights: K=2560 64 threads x 2 outputs; K=640 (80 16-byte
 #: vectors, which no warp multiple divides) 32 threads x 4 outputs on 8-byte vectors;
-#: K=1536 (a tp4/tep4 rank's o / GDN out projection) as K=2560.
-TILING = {2560: (64, 2, 8), 6144: (128, 2, 8), 640: (32, 4, 4), 1536: (64, 2, 8)}
+#: K=1536 (a tp4/tep4 rank's o / GDN out projection) as K=2560;
+#: K=768 (a tp8/tep8 rank's o / GDN out projection: 96 16-byte vectors = 32 threads x 3 k-tiles)
+#: 32 threads (1 warp) x 2 outputs on 16-byte vectors (same 1280-CTA grid and 44-reg footprint as K=1536).
+TILING = {2560: (64, 2, 8), 6144: (128, 2, 8), 640: (32, 4, 4), 1536: (64, 2, 8), 768: (32, 2, 8)}
 #: Outputs per CTA whose weight rows sit in shared memory (beside the `TILING` ones in
 #: registers). K=6144 swept behind the GDN recurrence and the sparse-attention merge
 #: (one row, graph replay): 2 + 2 a CTA beat 2 + 0, 2 + 6, 4 + 4 and 1 + 3.
@@ -330,6 +332,9 @@ class Bf16GemvPdl(OpWrapper):
         _cell("tp4 o / GDN out M=4 (MTP-3 verify, 1 request), PDL on", 4, 2560, 1536),
         _cell("tp4 o / GDN out M=1 (decode without MTP), PDL on", 1, 2560, 1536),
         _cell("tp4 o / GDN out M=4, PDL off", 4, 2560, 1536, pdl=False),
+        _cell("tp8 o / GDN out M=4 (MTP-3 verify, 1 request), PDL on", 4, 2560, 768),
+        _cell("tp8 o / GDN out M=1 (decode without MTP), PDL on", 1, 2560, 768),
+        _cell("tp8 o / GDN out M=4, PDL off", 4, 2560, 768, pdl=False),
     )
 
     note = """
@@ -352,13 +357,13 @@ class Bf16GemvPdl(OpWrapper):
 
     Hard limits
       M     rows per launch          boundary MAX_ROWS=4      driven at 1 and 4 (cells)
-      K     a TILING key             2560, 6144, 640, 1536    all driven
+      K     a TILING key             2560, 6144, 640, 1536, 768  all driven
       N     any; the outputs per CTA halve until they divide N    N=1 driven
 
     The test also replays a PDL chain of these GEMVs under a CUDA graph, each
     reading the one before it, and pins the guard's refusal of a row-major `mat_b`.
 
-    Not certified: M = 2..4 at K other than 1536; PDL disabled in the environment (the
+    Not certified: M = 2..4 at K other than 1536 and 768; PDL disabled in the environment (the
     PDL-off cell is the same kernel without the attribute).
     """
 
