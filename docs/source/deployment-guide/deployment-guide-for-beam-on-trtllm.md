@@ -6,7 +6,7 @@ SPDX-License-Identifier: Apache-2.0
 # Deployment Guide for Beam on TensorRT LLM
 
 This guide serves the complete 52-layer Beam model with NVFP4 weights through the standard
-`trtllm-serve` command, using TensorRT LLM's experimental ModelingV2 implementation. The same
+`trtllm-serve` command, using TensorRT LLM's ModelingV2 implementation. The same
 configuration is available to the Python `LLM` API.
 
 One node with four GB300 GPUs serves prefill and decode.
@@ -32,8 +32,7 @@ or pass an empty list for text-only requests.
   TP4; single-GPU execution and other parallel layouts are not supported.
 - **TensorRT LLM**: an installation containing the Beam ModelingV2 target and matching native
   libraries. Follow the [source build instructions](../installation/build-from-source.md) for
-  the checkout containing this guide. An older release image may not contain this experimental
-  target.
+  the checkout containing this guide. An older release image may not contain this target.
 - **Two checkpoints and the bundled scale file** must be readable by every rank of every worker.
 
   | Placeholder | Input |
