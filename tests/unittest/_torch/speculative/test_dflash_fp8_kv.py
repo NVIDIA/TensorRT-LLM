@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """CUDA tests of the DFlash draft context cache in FP8 (E4M3 codes with per-layer scales).
 
-The drafter writes ``e4m3(clamp(x / s, +-448))`` through ``modeling_dflash.dflash_store_fp8_kv``
-(the worker's context writes and the block append alike) and its non-causal windowed attention
+The context and block writes store ``e4m3(clamp(x / s, +-448))`` with the same per-layer scales.
+The worker appends the quantized context through FlashInfer. Non-causal windowed attention
 uses scaled TRTLLM-Gen decode plus the future-block merge. The DFlash 2 Beam drafter
 has five such layers, a 4096-token window, eight-row blocks and 10 query / 2 KV heads of 128
 per TP4 rank on 32-token pages.
@@ -218,6 +218,11 @@ def _bare_worker(tables, pool_layers, scales):
     worker._ctx_page_size = PAGE
     worker._ctx_kv_buf = pool_layers
     worker._ctx_kv_scales = tuple(scales)
+    rows, width = tables.shape
+    worker._ctx_block_indptr = (
+        torch.arange(rows + 1, dtype=torch.int32, device=tables.device) * width
+    )
+    worker._ctx_kv_last_page_len = tables.new_full((rows,), PAGE)
     worker._ctx_paged_append = None
     return worker
 
@@ -229,7 +234,7 @@ def test_worker_context_write_quantizes_each_layer_with_its_scale():
     layers = len(DRAFT_SCALES)
     n = 40
     _, tables = _fp8_pool([64, 64])
-    pool_layers = [_fp8_pool([64, 64])[0] for _ in range(layers)]
+    pool_layers = [_fp8_pool([64, 64], poison=0x7F)[0] for _ in range(layers)]
     worker = _bare_worker(tables, pool_layers, DRAFT_SCALES)
     k = (torch.randn(n, layers, HKV, D, device="cuda") * 100).to(torch.bfloat16)
     v = (torch.randn(n, layers, HKV, D, device="cuda") * 100).to(torch.bfloat16)
@@ -243,6 +248,8 @@ def test_worker_context_write_quantizes_each_layer_with_its_scale():
         got_v = raw[pages, 1, :, positions % PAGE]
         assert torch.equal(got_k, encode(k[:, layer], scale)), f"layer {layer} K"
         assert torch.equal(got_v, encode(v[:, layer], scale)), f"layer {layer} V"
+        # The append for the second request must preserve the rows before position 30.
+        assert (raw[tables[1, 0], :, :, :30] == 0x7F).all()
     # Wrong-layer ownership would differ: layers 3 (s=8) and 4 (s=4) codes are not layer 0's.
     raw3 = pool_layers[3].view(torch.uint8)
     pages = tables[rows, positions // PAGE].long()

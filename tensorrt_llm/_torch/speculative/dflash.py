@@ -2574,31 +2574,7 @@ class DFlashWorker(SpecWorkerBase):
             for layer_idx in range(k.size(1)):
                 self._ctx_kv_buf[layer_idx][pages, 0, 0, offsets] = k[:, layer_idx, 0]
             return
-        if self._ctx_kv_scales is not None:
-            # The drafter's module, imported here: it imports this package.
-            from ..models.modeling_dflash import dflash_store_fp8_kv
 
-            # FP8 pool: each layer's K/V quantized with that layer's scale, stored at the
-            # page and slot the paged append addresses (block table row, position).
-            table = (
-                self._ctx_block_tables
-                if self._ctx_block_tables is not None
-                else self._ctx_page_table
-            )
-            pages = table[
-                rows.long(), torch.div(positions.long(), self._ctx_page_size, rounding_mode="floor")
-            ]
-            offsets = positions.long() % self._ctx_page_size
-            for layer_idx in range(k.size(1)):
-                dflash_store_fp8_kv(
-                    self._ctx_kv_buf[layer_idx],
-                    pages,
-                    offsets,
-                    k[:, layer_idx],
-                    v[:, layer_idx],
-                    self._ctx_kv_scales[layer_idx],
-                )
-            return
         append_paged_kv_cache = self._get_ctx_paged_append()
 
         # Convert at most once and reuse for every layer. Calling ``.to()`` in
@@ -2607,12 +2583,19 @@ class DFlashWorker(SpecWorkerBase):
         rows_i32 = rows.to(torch.int32)
         positions_i32 = positions.to(torch.int32)
         kv_indices, kv_indptr = self._ctx_paged_index_args()
-        for layer_idx in range(k.size(1)):
-            # Lean glue: flashinfer's append is stride-aware (last dim contiguous), so the per-layer slices go
-            # in as views; the values written are bitwise the same.
+        layers = zip(k.unbind(1), v.unbind(1), strict=True)
+        for layer_idx, (key, value) in enumerate(layers):
+            if self._ctx_kv_scales is not None:
+                from ..models.modeling_dflash import dflash_quantize_kv
+
+                # The paged append copies the codes directly into the FP8 pool.
+                scale = self._ctx_kv_scales[layer_idx]
+                key, value = dflash_quantize_kv(key, scale), dflash_quantize_kv(value, scale)
+            elif not self._lean_glue:
+                key, value = key.contiguous(), value.contiguous()
             append_paged_kv_cache(
-                append_key=k[:, layer_idx] if self._lean_glue else k[:, layer_idx].contiguous(),
-                append_value=v[:, layer_idx] if self._lean_glue else v[:, layer_idx].contiguous(),
+                append_key=key,
+                append_value=value,
                 batch_indices=rows_i32,
                 positions=positions_i32,
                 paged_kv_cache=self._ctx_kv_buf[layer_idx],
