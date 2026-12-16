@@ -1029,6 +1029,7 @@ def test_pp_first_chunk_persistent_refusal_recovers_and_nominates_terminal_failu
         _DEADLOCK_STALL_ITERS = 4
         has_cp_helix = False
         enable_recompute_pause = False
+        _lost_kv_requests = ()
         _async_transfer_manager = None
         _retiring_gen_receives_probe = staticmethod(lambda: False)
         _TRANSFER_HOLDING_STATE_VALUES = KVCacheV2Scheduler._TRANSFER_HOLDING_STATE_VALUES
@@ -2138,6 +2139,7 @@ def test_pp_agent_recovery_preserves_group_agreement_and_reopens_admission():
                     agent_available=True,
                     sweep_stale_req_infos=lambda: sweeps.append(1),
                     has_all_peer_req_infos_for_send=lambda rid: True,
+                    drain_rank_info_replies=lambda: None,
                 ),
                 _agent_recovery=True,
                 _ctx_need_tp_sync=False,
