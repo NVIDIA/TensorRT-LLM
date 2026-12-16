@@ -5,6 +5,7 @@ import itertools
 import json
 import re
 from json import JSONDecodeError, JSONDecoder
+# pyrefly: ignore [missing-module-attribute]
 from json.decoder import WHITESPACE
 from typing import Any, Dict, Iterator, Optional
 from urllib.parse import unquote

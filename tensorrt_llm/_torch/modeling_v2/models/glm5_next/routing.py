@@ -38,6 +38,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Iterable, Optional, Tuple
 
+from tensorrt_llm._torch.configs.glm5_next import get_glm5_next_state_dtype
 from tensorrt_llm.llmapi.llm_args import (
     DecodingBaseConfig,
     LoadFormat,
@@ -48,7 +49,7 @@ from tensorrt_llm.llmapi.llm_args import (
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes
+from ..._router_index import NoTarget, engine_kv_cache_quant_algo, recurrent_state_dtypes, routes
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
@@ -327,6 +328,9 @@ def _split_refused(model_config: ModelConfig, spec_config: Any) -> list[str]:
         ),
     }
     return [name for name, present in refused.items() if present]
+
+
+recurrent_state_dtypes("glm5_next", "glm5_next_text")(get_glm5_next_state_dtype)
 
 
 @routes("Glm5NextForConditionalGeneration")

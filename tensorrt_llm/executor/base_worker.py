@@ -548,11 +548,15 @@ class BaseWorker(GenerationExecutor):
     def _max_seq_len_counts_whole_sequence(self) -> bool:
         """Whether max_seq_len bounds the whole sequence, not a rank's share.
 
-        Helix on KVCacheManagerV2 sizes the cache in global tokens; the other
-        context-parallel layouts hold up to max_seq_len tokens on each rank.
+        Ulysses keeps the full prompt on each rank. Helix on KVCacheManagerV2
+        also sizes the cache in global tokens.
         """
         mapping = getattr(self, "mapping", None)
-        if mapping is None or not mapping.has_cp_helix():
+        if mapping is None:
+            return False
+        if mapping.has_cp_ulysses():
+            return True
+        if not mapping.has_cp_helix():
             return False
         from .._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import \
             KVCacheManagerV2
@@ -617,7 +621,8 @@ class BaseWorker(GenerationExecutor):
 
         assert request.id is not None
 
-        def _deduce_max_tokens(request: GenerationRequest) -> int:
+        def _deduce_max_tokens(request: GenerationRequest,
+                               request_type: tllm.RequestType) -> int:
             # deduce max_tokens when it's not set by user
             max_tokens = request.sampling_params.max_tokens
             output_prefix_len = len(
@@ -628,6 +633,17 @@ class BaseWorker(GenerationExecutor):
             cp_size = 1
             if hasattr(self, "mapping") and self.mapping.cp_size is not None:
                 cp_size = self.mapping.cp_size
+            # Remote clients can report the CP size without the CP type.
+            # Check the full Ulysses prompt here before scheduling prefill.
+            if (cp_size > 1 and self.mapping.has_cp_ulysses() and request_type
+                    != tllm.RequestType.REQUEST_TYPE_GENERATION_ONLY
+                    and self.llm_args is not None
+                    and not self.llm_args.enable_chunked_prefill):
+                limit = self.llm_args.max_num_tokens
+                if limit and prompt_len > limit:
+                    raise RequestError(
+                        f"The prompt length ({prompt_len}) should not exceed "
+                        f"max_num_tokens ({limit})")
             max_seq_len = getattr(self, "max_seq_len", None)
             if max_seq_len is None:
                 logger.warning("`default_max_tokens` cannot be deduced")
@@ -731,7 +747,7 @@ class BaseWorker(GenerationExecutor):
                 else:
                     raise ValueError("Unsupported embedding bias type")
 
-            deduced_max_tokens = _deduce_max_tokens(request)
+            deduced_max_tokens = _deduce_max_tokens(request, request_type)
             request._wire_effective_max_tokens = deduced_max_tokens
             if request._decoded_from_proto_wire:
                 from .zmq_wire.worker_bridge import \
@@ -1697,15 +1713,21 @@ class BaseWorker(GenerationExecutor):
             "quantization": None if quant_algo is None else str(quant_algo),
         }
 
-    def start_profile(self,
-                      output_dir: Optional[str] = None,
-                      num_steps: Optional[int] = None,
-                      start_step: int = 0,
-                      activities: Optional[List[str]] = None) -> None:
-        """Forward profiling request to the underlying PyExecutor engine.
+    def start_engine_profile(self,
+                             output_dir: Optional[str] = None,
+                             num_steps: Optional[int] = None,
+                             start_step: int = 0,
+                             activities: Optional[List[str]] = None,
+                             *,
+                             with_stack: bool = False,
+                             record_shapes: bool = True,
+                             profile_memory: bool = False,
+                             profile_prefix: Optional[str] = None) -> None:
+        """Forward profiling request directly to the underlying PyExecutor engine.
 
-        Logs a warning if the engine is uninitialized or does not expose
-        the profiling API.
+        Unlike ``start_profile``, this method is never overridden by Ray
+        ``WorkerExtension`` classes so ``LLM.start_profile`` and HTTP
+        ``/start_profile`` keep a single consistent engine contract.
         """
         if self.engine is None:
             logger.warning(
@@ -1719,10 +1741,14 @@ class BaseWorker(GenerationExecutor):
         start_fn(output_dir=output_dir,
                  num_steps=num_steps,
                  start_step=start_step,
-                 activities=activities)
+                 activities=activities,
+                 with_stack=with_stack,
+                 record_shapes=record_shapes,
+                 profile_memory=profile_memory,
+                 profile_prefix=profile_prefix)
 
-    def stop_profile(self) -> None:
-        """Forward stop_profile request to the underlying PyExecutor engine."""
+    def stop_engine_profile(self) -> None:
+        """Forward stop_profile directly to the underlying PyExecutor engine."""
         if self.engine is None:
             logger.warning("stop_profile called but engine is not initialized.")
             return
@@ -1732,6 +1758,30 @@ class BaseWorker(GenerationExecutor):
                            "this API requires the PyTorch PyExecutor backend.")
             return
         stop_fn()
+
+    def start_profile(self,
+                      output_dir: Optional[str] = None,
+                      num_steps: Optional[int] = None,
+                      start_step: int = 0,
+                      activities: Optional[List[str]] = None,
+                      *,
+                      with_stack: bool = False,
+                      record_shapes: bool = True,
+                      profile_memory: bool = False,
+                      profile_prefix: Optional[str] = None) -> None:
+        """Forward profiling request to the underlying PyExecutor engine."""
+        self.start_engine_profile(output_dir=output_dir,
+                                  num_steps=num_steps,
+                                  start_step=start_step,
+                                  activities=activities,
+                                  with_stack=with_stack,
+                                  record_shapes=record_shapes,
+                                  profile_memory=profile_memory,
+                                  profile_prefix=profile_prefix)
+
+    def stop_profile(self) -> None:
+        """Forward stop_profile request to the underlying PyExecutor engine."""
+        self.stop_engine_profile()
 
     @staticmethod
     def _stats_serializer(stats) -> str:

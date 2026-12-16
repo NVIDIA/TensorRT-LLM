@@ -30,7 +30,7 @@ The reason is a key of ``ERROR_HINTS`` naming the specific cause, e.g.
 standard hint by passing its reason.
 """
 
-from typing import ClassVar, Literal, get_args
+from typing import Callable, ClassVar, Literal, cast, get_args
 
 # Usage telemetry reports the category of a startup failure as the exit report's
 # ``errorCategory`` (see tensorrt_llm/usage/schemas/README.md). The names are a
@@ -136,7 +136,8 @@ class _CategorizedError:
     category: ClassVar[ErrorCategory]
 
     def __init__(self, message: str = "", *, reason: str = "", hint: str = ""):
-        super().__init__(message)
+        # Each concrete class places its builtin exception after this mixin in the MRO.
+        cast(Callable[[str], None], super().__init__)(message)
         self.reason = reason or DEFAULT_REASONS[self.category]
         self.hint = hint or ERROR_HINTS.get(self.reason, "")
 

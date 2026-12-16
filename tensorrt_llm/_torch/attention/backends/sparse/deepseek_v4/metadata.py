@@ -588,18 +588,17 @@ class DeepseekV4TrtllmAttentionMetadata(DSAtrtllmAttentionMetadata):
         swa_lens_buf[:num_tokens] = kv_lens.clamp(max=window_size).to(torch.int32)
         for compress_ratio in compress_ratios:
             if compress_ratio == 1:
-                total_count = kv_lens.clamp(max=window_size)
-            elif compress_ratio == 4:
+                sparse_mla_topk_lens_bufs[compress_ratio][:num_tokens] = swa_lens_buf[:num_tokens]
+                continue
+            if compress_ratio == 4:
                 compressed_count = (kv_lens // compress_ratio).clamp(max=sparse_mla_topk)
-                total_count = window_size + compressed_count
             elif compress_ratio == 128:
                 compressed_count = kv_lens // compress_ratio
-                total_count = window_size + compressed_count
             else:
                 raise ValueError(f"Unsupported compress_ratio: {compress_ratio}")
+            total_count = window_size + compressed_count
             sparse_mla_topk_lens_bufs[compress_ratio][:num_tokens] = total_count.to(torch.int32)
-            if compress_ratio > 1:
-                extra_lens_bufs[compress_ratio][:num_tokens] = compressed_count.to(torch.int32)
+            extra_lens_bufs[compress_ratio][:num_tokens] = compressed_count.to(torch.int32)
 
     def _build_cache_buffer_data_pointers(
         self, manager: "DeepseekV4CacheManager", compress_ratios_by_layer: list[int]
