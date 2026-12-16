@@ -22,6 +22,8 @@ and answers the internal coordination API that the forked worker processes call:
          ("server" is null, and nothing is reserved, when the router needs
          more routing input, e.g. info["routing_content_required"])
     POST /finish   {"role", "req_id", "success"}  -> {}
+                   {"role", "items": [[req_id, success], ...]}  -> {}
+                   (at most COORDINATOR_FINISH_BATCH_MAX items, non-pooled roles only)
     POST /renew    {"role", "req_id"}  -> {}
     GET  /cluster_info -> {...}
     GET  /health   -> 200 when ready
@@ -37,7 +39,7 @@ the ZMQ ingest bind for centralized mode.
 import asyncio
 import socket
 from contextlib import asynccontextmanager
-from typing import Awaitable, Optional, TypeVar
+from typing import Any, Awaitable, Optional, TypeVar
 
 import msgpack
 import uvicorn
@@ -45,8 +47,9 @@ from fastapi import FastAPI, Request
 from fastapi.responses import Response
 
 from tensorrt_llm.logger import logger
-from tensorrt_llm.serve._telemetry import create_uvicorn_server
+from tensorrt_llm.serve._telemetry import create_uvicorn_server, serve_uvicorn
 from tensorrt_llm.serve.cluster_storage import HttpClusterStorageServer
+from tensorrt_llm.serve.coordinator_auth import CoordinatorAuthMiddleware
 from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinatorService
 from tensorrt_llm.serve.output_length_predictor import MAX_TOKENS, RECORD_BATCH_MAX, is_token_count
 from tensorrt_llm.serve.router import ReservationNotFoundError
@@ -61,6 +64,8 @@ COORDINATOR_UDS_BACKLOG = 16384
 # uvicorn's default accept queue: a cap at or above it is only logged, not warned about.
 UVICORN_DEFAULT_BACKLOG = 2048
 MSGPACK_MEDIA_TYPE = "application/msgpack"
+# Maximum number of items accepted in a single batched POST /finish payload.
+COORDINATOR_FINISH_BATCH_MAX = 256
 # How often serving checks whether a uvicorn server began its shutdown (uvicorn's own tick).
 SHUTDOWN_POLL_S = 0.1
 _T = TypeVar("_T")
@@ -108,10 +113,23 @@ def _effective_uds_backlog() -> int:
         return COORDINATOR_UDS_BACKLOG
 
 
-class CoordinatorServer:
-    """Serve a :class:`DisaggCoordinatorService`'s coordination API over HTTP."""
+_UNSET: Any = object()
 
-    def __init__(self, coordinator: DisaggCoordinatorService) -> None:
+
+class CoordinatorServer:
+    """Serve a :class:`DisaggCoordinatorService`'s coordination API over HTTP.
+
+    Args:
+        coordinator: The coordinator service.
+        request_auth_key: The ``internal_request_auth_key`` of the coordinator and its
+            fleets. Defaults to ``coordinator.request_auth_key``; pass ``None`` explicitly
+            to disable request signing. When set, every listener answers only requests
+            signed with it (see ``coordinator_auth``).
+    """
+
+    def __init__(
+        self, coordinator: DisaggCoordinatorService, request_auth_key: Optional[str] = _UNSET
+    ) -> None:
         self._coordinator = coordinator
         # The uvicorn servers of the running __call__.
         self.servers: list[uvicorn.Server] = []
@@ -123,6 +141,15 @@ class CoordinatorServer:
             await self._coordinator.stop()
 
         self.app = FastAPI(lifespan=lifespan)
+        if request_auth_key is _UNSET:
+            candidate = getattr(coordinator, "request_auth_key", None)
+            effective_auth_key = candidate if isinstance(candidate, str) else None
+        else:
+            effective_auth_key = request_auth_key
+        if effective_auth_key is not None:
+            self.app.add_middleware(
+                CoordinatorAuthMiddleware, internal_request_auth_key=effective_auth_key
+            )
         self.app.add_api_route("/select", self.select, methods=["POST"])
         self.app.add_api_route("/finish", self.finish, methods=["POST"])
         self.app.add_api_route("/renew", self.renew, methods=["POST"])
@@ -203,13 +230,50 @@ class CoordinatorServer:
             body = msgpack.unpackb(await raw_req.body(), raw=False)
         except Exception as e:
             return self._response({"error": f"invalid MessagePack body: {e}"}, status_code=400)
-        if not isinstance(body, dict) or "role" not in body or "req_id" not in body:
+        if not isinstance(body, dict) or "role" not in body:
             return self._response(
-                {"error": "body must include 'role' and 'req_id'"}, status_code=400
+                {"error": "body must include 'role' and either 'req_id' or 'items'"},
+                status_code=400,
             )
         role = body["role"]
         if role not in ("context", "ctx", "generation", "gen"):
             return self._response({"error": f"invalid role: {role}"}, status_code=400)
+        if "items" in body:
+            if self._pooled(role):
+                return self._response(
+                    {"error": "batched finish is not supported for pooled routers"},
+                    status_code=400,
+                )
+            raw_items = body["items"]
+            if not isinstance(raw_items, list) or len(raw_items) > COORDINATOR_FINISH_BATCH_MAX:
+                return self._response(
+                    {
+                        "error": (
+                            f"items must be a list of at most "
+                            f"{COORDINATOR_FINISH_BATCH_MAX} entries"
+                        )
+                    },
+                    status_code=400,
+                )
+            items: list[tuple[int, bool]] = []
+            for entry in raw_items:
+                if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                    return self._response(
+                        {"error": "each item must be [req_id, success]"}, status_code=400
+                    )
+                req_id, success = entry
+                if not isinstance(req_id, int) or isinstance(req_id, bool):
+                    return self._response({"error": "req_id must be an integer"}, status_code=400)
+                if not isinstance(success, bool):
+                    return self._response({"error": "success must be a boolean"}, status_code=400)
+                items.append((req_id, success))
+            if items:
+                await self._coordinator.finish_batch(role, items)
+            return self._response({})
+        if "req_id" not in body:
+            return self._response(
+                {"error": "body must include 'role' and 'req_id'"}, status_code=400
+            )
         req_id = body["req_id"]
         if not isinstance(req_id, int) or isinstance(req_id, bool):
             return self._response({"error": "req_id must be an integer"}, status_code=400)
@@ -336,7 +400,15 @@ class CoordinatorServer:
         # link-local resolves to fe80:: with scope id 0 -- an address the kernel
         # always refuses ("invalid argument"), since the scope id can only come
         # from an interface name.
-        kwargs = dict(workers=1, log_level="info", timeout_keep_alive=keep_alive_timeout)
+        # uvicorn.Config configures the process-global ``uvicorn.access`` logger
+        # via dictConfig, so every listener must pass the same ``access_log``
+        # flag to keep UDS requests silent outside debug mode.
+        kwargs = dict(
+            workers=1,
+            log_level="info",
+            timeout_keep_alive=keep_alive_timeout,
+            access_log=logger.is_debug_enabled(),
+        )
         if uds:
             # uvicorn.Config binds uds XOR host:port, so run two Servers: UDS for
             # the fleet (hot path) and TCP for health/external clients.
@@ -351,7 +423,11 @@ class CoordinatorServer:
                 )
             try:
                 uds_cfg = uvicorn.Config(
-                    self.app, uds=uds, lifespan="off", backlog=COORDINATOR_UDS_BACKLOG, **kwargs
+                    self.app,
+                    uds=uds,
+                    lifespan="off",
+                    backlog=COORDINATOR_UDS_BACKLOG,
+                    **kwargs,
                 )
                 tcp_cfg = uvicorn.Config(self.app, host=host, port=port, lifespan="off", **kwargs)
                 await self._serve(
@@ -381,7 +457,7 @@ class CoordinatorServer:
             # A listener without sockets (UDS) binds its own.
             await asyncio.gather(
                 *(
-                    server.serve() if socks is None else server.serve(sockets=socks)
+                    serve_uvicorn(server, socks, "Coordinator failed to start")
                     for server, socks in servers
                 )
             )
@@ -396,4 +472,5 @@ class CoordinatorServer:
 
 
 def serve_coordinator(host: str, port: int, coordinator: DisaggCoordinatorService) -> None:
-    asyncio.run(CoordinatorServer(coordinator)(host, port))
+    server = CoordinatorServer(coordinator, request_auth_key=coordinator.request_auth_key)
+    asyncio.run(server(host, port))

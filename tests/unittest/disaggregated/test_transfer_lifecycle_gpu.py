@@ -21,8 +21,9 @@ The cancellation/cleanup seam uses real PyExecutor methods on a model-free shell
 The context-first profile uses BF16 K/V storage with every TP rank active.
 Generic V2 NVFP4 key/scale storage isolates lifecycle coverage from the unfinished
 dense FP4 MLA manager/serving integration and its extra high-precision-tail roles.
-FP4 transport settings stay unchanged; context-first explicitly selects its required
-UCX backend. No replacement starts after fail-stop.
+UCX_TLS and FP4 NIXL backend selection stay unchanged; context-first explicitly selects
+its required UCX backend, and both profiles pin UCX_NET_DEVICES=lo for same-host MPI
+workers. No replacement starts after fail-stop.
 """
 
 from __future__ import annotations
@@ -461,6 +462,7 @@ def _regions(transceiver: KvCacheTransceiverV2, request: LlmRequest) -> list[tor
     """
     import torch
 
+    from tensorrt_llm._torch.disaggregation.base.region import MemRegionGroup
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import Role
     from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor
 
@@ -472,6 +474,7 @@ def _regions(transceiver: KvCacheTransceiverV2, request: LlmRequest) -> list[tor
     for group, blocks in enumerate(chunk.block_ids_per_layer_groups):
         for pool in range(len(extractor.page_table.layer_groups[group].pool_views)):
             memory = extractor.extract(blocks, group, pool).memory
+            assert isinstance(memory, MemRegionGroup)
             view = extractor.page_table.layer_groups[group].pool_views[pool]
             assert len(memory.ptrs) > 0 and len(view.buffer_entries) > 0
             roles.update(view.pool_role)
@@ -631,6 +634,8 @@ def _worker(args: argparse.Namespace) -> None:
     executor._is_kv_manager_v2 = True
     executor.gather_all_responses = False
     executor._disagg_pp_termination_handler = None
+    executor._pending_transfer_responses = []
+    executor._pending_response_terminations = []
     executor._response_channel = ResponseChannel()
     world.Barrier()
     if rank == 1 and not context_first:
@@ -870,6 +875,7 @@ def _exercise_live_session(
     import torch
 
     from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus
+    from tensorrt_llm._torch.disaggregation.native.transfer import RxSession, TxSession
     from tensorrt_llm._torch.disaggregation.orchestration.cancellation import ReceiveCancellation
     from tensorrt_llm.bindings import LlmRequestState
 
@@ -911,6 +917,7 @@ def _exercise_live_session(
         assert worker._agent.deregister_memory.call_count == 0
         assert worker._registered_mem and not session.resources_drained()
         if role == "ctx" and masked:
+            assert isinstance(session, TxSession)
             task = session.kv_tasks[0] if kv_masked else session.aux_task
             operation = task._physical_operations[peer_rank]
             assert operation.status is masked[0] and operation.request is not None
@@ -1056,12 +1063,14 @@ def _exercise_live_session(
             "supervisor commits software ambiguity injection",
         )
         if role == "ctx":
+            assert isinstance(session, TxSession)
             task = session.kv_tasks[0] if kv_masked else session.aux_task
             _wait(
                 lambda: task._physical_operations[peer_rank].state.name == "IN_DOUBT",
                 "retained native handle enters IN_DOUBT",
             )
         else:
+            assert isinstance(session, RxSession)
             owner = (
                 session._kv_tasks[0]._physical_owner if kv_masked else session._aux_physical_owner
             )
@@ -1189,11 +1198,12 @@ def _exercise_live_session(
     replacement_slots = [aux.alloc_slot().id for _ in range(len(aux._free_slots))]
     assert slot in replacement_slots
     aux._first_tokens_buffer[slot].fill_(77)
-    report = (
-        (session.process_kv_agent_result if context_first else session.process_aux_agent_result)
-        if role == "gen"
-        else None
-    )
+    report = None
+    if role == "gen":
+        assert isinstance(session, RxSession)
+        report = (
+            session.process_kv_agent_result if context_first else session.process_aux_agent_result
+        )
     duplicate_result = report.call_args if report is not None else None
     for _ in range(3):
         assert session.close()
@@ -1203,6 +1213,7 @@ def _exercise_live_session(
             report(*duplicate_result.args, **duplicate_result.kwargs)
         elif masked:
             assert masked[0].is_completed()
+            assert isinstance(session, TxSession)
             task = session.kv_tasks[0] if kv_masked else session.aux_task
             assert not task.poll_in_doubt_physical_operation(peer_rank)
     assert worker._aux_buffer.free_slot.call_count == 1
@@ -1271,6 +1282,7 @@ def _run_transfer_lifecycle_gpu(
         TRTLLM_USE_PY_NIXL_KVCACHE="0",
         TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP="0",
         TRTLLM_DISAGG_LAYERWISE="0",
+        UCX_NET_DEVICES="lo",
     )
     if context_first:
         environment["TRTLLM_ENABLE_KV_TRANSFER_LIFECYCLE_ENFORCEMENT"] = "1"

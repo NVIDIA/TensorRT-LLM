@@ -25,6 +25,7 @@ from transformers.models.qwen3_vl.modeling_qwen3_vl import (
 from tensorrt_llm._torch.models.modeling_multimodal_utils import (
     VisionNormalization,
     _is_mm_disagg,
+    _qwen3vl_build_batched_input,
     filter_mm_token_from_input_ids,
     normalize_vision_pixels,
     vision_normalization_from_processor,
@@ -80,7 +81,6 @@ from .modeling_qwen2vl import (
     _pad_qwen_vl_mrope_deltas,
     _prepare_qwen_vl_mrope_config,
     _qwen_processor_for_media,
-    _qwen_vision_batch,
     _qwen_vision_groups,
     _qwen_vision_item_partitions,
 )
@@ -89,6 +89,7 @@ from .modeling_utils import (
     QuantConfig,
     _load_weights_impl,
     filter_weights,
+    prompt_embeds_unsupported_reason,
     register_auto_model,
     register_vision_encoder,
 )
@@ -464,9 +465,11 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
 
     def _preprocess(
         self,
-        text: Dict[str, Any],
+        text: Optional[Any],
         mm_data: Dict[str, Any],
         mm_processor_kwargs: Dict[str, Any],
+        *,
+        input_ids: Optional[List[int]] = None,
     ):
         images = mm_data.get("image")
         video_datas = mm_data.get("video")
@@ -475,6 +478,10 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
         else:
             videos = None
         do_sample_frames = _decide_do_sample_frames(video_datas, mm_processor_kwargs)
+
+        reserved = {"text", "input_ids"} & mm_processor_kwargs.keys()
+        if reserved:
+            raise ValueError(f"mm_processor_kwargs cannot set reserved key(s): {sorted(reserved)}")
 
         # Pass `do_sample_frames` plus, when sampling is needed, the
         # caller's `num_frames` / `fps` target. Everything else the caller
@@ -514,7 +521,6 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
         processor = _qwen_processor_for_media(self.processor, proc_kwargs, images, videos)
         normalization = self._get_vision_normalization(mm_data, mm_processor_kwargs)
         processor_kwargs = dict(
-            text=[text],
             images=images,
             videos=videos,
             padding=True,
@@ -522,6 +528,10 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
             video_metadata=video_metadata,
             **proc_kwargs,
         )
+        if input_ids is not None:
+            processor_kwargs["input_ids"] = [input_ids]
+        else:
+            processor_kwargs["text"] = [text]
         if normalization:
             processor_kwargs.update(do_rescale=False, do_normalize=False)
         processed = processor(**processor_kwargs)
@@ -1519,24 +1529,6 @@ class _Qwen3VisionEncoderMetadataProvider(EncoderMetadataProvider[AttentionMetad
         self._vision.prepare_attn_metadata(list(padded_seq_lengths), metadata)
 
 
-def _qwen3vl_prepare_pixels(value: torch.Tensor, bucket: dict[str, Any]) -> torch.Tensor:
-    if value.dtype == torch.uint8:
-        shape = value.shape
-        return normalize_vision_pixels(
-            value.view(-1, 3, shape[-1] // 3), bucket["vision_normalization"]
-        ).view(shape)
-    if value.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-        raise ValueError(f"Unsupported pixel dtype: {value.dtype}")
-    return value
-
-
-def _qwen3vl_build_batched_input(
-    multimodal_params: list[MultimodalParams],
-) -> dict[str, Any]:
-    """Pack image patches and grids first, followed by video."""
-    return _qwen_vision_batch(multimodal_params, _qwen3vl_prepare_pixels)
-
-
 class Qwen3VisionModelBase(nn.Module):
     def __init__(
         self,
@@ -1629,6 +1621,13 @@ class Qwen3VisionModelBase(nn.Module):
 
 
 class Qwen3VLModelBase(MultimodalModelMixin, PreTrainedModel):
+    # mRoPE positions of prompt-embedding rows are text positions.
+    supports_prompt_embeds = True
+
+    def prompt_embeds_config_unsupported_reason(self) -> Optional[str]:
+        """Refuse what the language model refuses."""
+        return prompt_embeds_unsupported_reason(self.llm)
+
     supported_encoder_attention_backends = {
         "vision": frozenset({"VANILLA", "TRTLLM", "FLASHINFER"})
     }

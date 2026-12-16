@@ -9,10 +9,11 @@ unchanged from the retired Triton reference copies.
 
 import pytest
 import torch
-from conftest import launch_split_scores as _launch_split_scores
-from conftest import make_cute_buffers as _make_cute_buffers
-from conftest import stage_score_metadata as _stage_score_metadata
-from conftest import write_block_offsets as _write_block_offsets
+
+from .conftest import launch_split_scores as _launch_split_scores
+from .conftest import make_cute_buffers as _make_cute_buffers
+from .conftest import stage_score_metadata as _stage_score_metadata
+from .conftest import write_block_offsets as _write_block_offsets
 
 _SM100_ONLY = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0),

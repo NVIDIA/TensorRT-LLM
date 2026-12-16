@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import os
+import uuid
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -23,6 +24,7 @@ import numpy as np
 import torch
 
 from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.inputs.prompt_embeds import PromptEmbeds
 from tensorrt_llm.kv_hints import KvHintsInput
 from tensorrt_llm.kv_hints.protocol import snapshot_kv_hints
 
@@ -33,8 +35,8 @@ from ..sampling_params import SamplingParams
 from ..scheduling_params import SchedulingParams
 
 if TYPE_CHECKING:
+    from ..llmapi.engine_client.result import GenerationResultBase
     from ..tokenizer import TransformersTokenizer
-    from .result import GenerationResultBase
 
 __all__ = [
     "DEFAULT_REQUEST_PRIORITY",
@@ -47,10 +49,43 @@ __all__ = [
     "StopProfileRequest",
     "PostprocArgs",
     "PostprocParams",
+    "PROFILE_EXPORT_FAILED",
 ]
 
 # Mirrors C++ executor.h Request::kDefaultPriority
 DEFAULT_REQUEST_PRIORITY: float = 0.5
+
+PROFILE_ALREADY_IN_PROGRESS = "Profiling is already in progress"
+PROFILE_START_TIMEOUT = ("start_profile: timed out waiting for worker ack")
+PROFILE_STOP_TIMEOUT_S = 30.0
+PROFILE_STOP_TIMEOUT = (
+    "stop_profile: the profile window did not finish in time; "
+    "its trace may still be written")
+PROFILE_EXPORT_FAILED = "stop_profile: trace export failed"
+
+
+def profile_trace_filename(profile_id: str, rank: int,
+                           prefix: str | None) -> str:
+    filename = f"trtllm-trace-{profile_id}-rank-{rank}.json"
+    return f"{prefix}-{filename}" if prefix else filename
+
+
+def validate_profile_prefix(prefix: str | None) -> str | None:
+    if prefix is None:
+        return None
+    if not isinstance(prefix, str) or not prefix or any(
+            part in prefix for part in ("/", "\\", "..", "\0")):
+        raise ValueError(
+            "profile_prefix must be a non-empty string without path separators, "
+            "'..', or NUL bytes.")
+
+    # Reserve space for the timestamp, random ID and a rank up to INT32_MAX.
+    filename = profile_trace_filename("0000000000-00000000", 2147483647, prefix)
+    if len(filename.encode("utf-8")) > 240:
+        raise ValueError(
+            "profile_prefix must keep the trace basename within 240 UTF-8 bytes."
+        )
+    return prefix
 
 
 @dataclass(kw_only=True)
@@ -167,6 +202,7 @@ class GenerationRequest:
                                                 list]] = None,
         priority: float = DEFAULT_REQUEST_PRIORITY,
         kv_hints: Optional[KvHintsInput] = None,
+        prompt_embeds: Optional[PromptEmbeds] = None,
     ):
         if prompt_adapter_request is not None:
             warnings.warn(
@@ -212,6 +248,7 @@ class GenerationRequest:
         self.scheduling_params = scheduling_params
         self.conversation_params = conversation_params
         self.kv_hints = snapshot_kv_hints(kv_hints)
+        self.prompt_embeds = prompt_embeds
         self._checkpoint_validation_token: str | None = None
         if cache_salt is not None:
             if not isinstance(cache_salt, str):
@@ -274,10 +311,13 @@ class GenerationRequest:
     # zero blast radius on any other attribute.
     _I32 = "\x00i32be"
 
-    # Prompt-tail transport (executor/prompt_tail.py): a frontend sets
+    # Prompt-tail transport (llmapi/engine_client/prompt_tail.py): a frontend sets
     # ``_prompt_tail_tokens`` on an eligible request so that ``__getstate__``
     # ships only that many trailing ids; the receiving side records the number
     # of ids left out in ``_prompt_trimmed_prefix``.
+    _wire_generated_only: bool = False
+    _decoded_from_proto_wire: bool = False
+    _wire_effective_max_tokens: Optional[int] = None
     _prompt_tail_tokens: int = 0
     _prompt_trimmed_prefix: int = 0
 
@@ -323,9 +363,9 @@ class GenerationRequest:
         """
         ptids = self.__dict__.get("_prompt_token_ids")
         if ptids is not None:
-            return len(ptids)
+            return self._prompt_trimmed_prefix + len(ptids)
         buf = self.__dict__.get("_prompt_token_ids_i32")
-        return 0 if buf is None else len(buf)
+        return self._prompt_trimmed_prefix + (0 if buf is None else len(buf))
 
     @staticmethod
     def _enc_tokens(v):
@@ -335,6 +375,13 @@ class GenerationRequest:
             return (GenerationRequest._I32,
                     np.asarray(v, dtype=np.int32).tobytes())
         return v
+
+    def __copy__(self) -> "GenerationRequest":
+        # Copying locally must retain the full prompt and wire hints. The
+        # serialization hooks deliberately trim and encode the prompt.
+        request = object.__new__(type(self))
+        request.__dict__ = self.__dict__.copy()
+        return request
 
     def __getstate__(self):
         state = self.__dict__.copy()
@@ -357,6 +404,7 @@ class GenerationRequest:
 
     def __setstate__(self, state):
         state.setdefault("kv_hints", None)
+        state.setdefault("prompt_embeds", None)
         state.setdefault("_checkpoint_validation_token", None)
         buf = None
         pt = state.get("_prompt_token_ids")
@@ -395,21 +443,33 @@ class StartProfileRequest:
                  num_steps=None,
                  start_step: int = 0,
                  activities=None,
-                 ack_addr=None):
+                 ack_addr=None,
+                 *,
+                 with_stack: bool = False,
+                 record_shapes: bool = True,
+                 profile_memory: bool = False,
+                 profile_prefix: Optional[str] = None,
+                 request_id: str | None = None):
         self.output_dir = output_dir
         self.num_steps = num_steps
         self.start_step = start_step
         self.activities = activities
+        self.with_stack = with_stack
+        self.record_shapes = record_shapes
+        self.profile_memory = profile_memory
+        self.profile_prefix = profile_prefix
         # (endpoint, hmac_key) of the proxy's ack channel. The proxy only
         # binds that socket when profiling is first requested, so the
         # address travels with the request rather than being handed to the
         # worker at startup.
         self.ack_addr = ack_addr
+        self.request_id = uuid.uuid4().hex if request_id is None else request_id
 
 
 class StopProfileRequest:
     """Request the IPC worker to stop runtime profiling."""
 
-    def __init__(self, ack_addr=None):
+    def __init__(self, ack_addr=None, *, request_id: str | None = None):
         # See StartProfileRequest.ack_addr.
         self.ack_addr = ack_addr
+        self.request_id = uuid.uuid4().hex if request_id is None else request_id

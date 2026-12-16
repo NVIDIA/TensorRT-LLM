@@ -47,7 +47,10 @@ class NodeLocalNvlinkBarrier(NvlinkBarrier):
         *,
         prologue_grid_sync: bool,
         epilogue_grid_sync: bool,
+        arrive_only_gather: bool = False,
     ) -> None:
+        if cutlass.const_expr(arrive_only_gather):
+            raise ValueError("NodeLocalNvlinkBarrier does not support arrive_only_gather.")
         if cutlass.const_expr(prologue_grid_sync):
             self.sync(participating_threads, actual_cta_count, linear_cta_idx, thread_idx_in_group)
         if linear_cta_idx == Int32(0):

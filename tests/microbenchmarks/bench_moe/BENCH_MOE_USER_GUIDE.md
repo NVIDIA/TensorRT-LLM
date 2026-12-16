@@ -681,6 +681,7 @@ includes full requested and observed dispatch/expert matrices.
 | `deepseek_v4_1_flash` | 384 | 6 | 5120 | 2304 | pass `--quant` | `DEEPSEEK_V4` |
 | `ergo` | 256 | 8 | 8192 | 4096 | `NVFP4` | `ERGO` |
 | `qwen3_8` | 512 | 10 | 8192 | 2048 | pass `--quant` | `RENORMALIZE` |
+| `qwen4_35b_a3b` | 256 | 8 | 2048 | 512 | pass `--quant` | `RENORMALIZE` |
 | `gpt_oss_120b` | 128 | 4 | 2880 | 2880 | `W4A8_MXFP4_MXFP8` | `RENORMALIZE` |
 
 † **Latent / pooled MoE.** Some models project tokens down to a smaller latent
@@ -689,6 +690,9 @@ never see the model's `hidden_size`. For those, `Hidden` is the expert input
 width — that is what both the expert GEMMs and the all-to-all payload actually
 run at. The outer
 down/up projections sit outside the MoE layer and are not benchmarked.
+
+`qwen4_35b_a3b` measures the routed SwiGLU experts only. The checkpoint also has
+a separate gated shared expert. [Qwen4-35B-A3B configuration](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/c93e56b88723044caa5fb44d752795e41f7a0cc8/config.json)
 
 `deepseek_v4_1_flash` uses the learned sqrt-softplus gate with zero synthetic
 score-correction bias, routed scaling factor 1.5, and SwiGLU clamp 10. It benchmarks

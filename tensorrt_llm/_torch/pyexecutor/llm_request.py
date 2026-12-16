@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Python extensions for executor requests."""
 
+import itertools
+import operator
 from copy import copy, deepcopy
 from dataclasses import dataclass, field
 from typing import (TYPE_CHECKING, Any, Dict, Iterable, List, Literal, Optional,
@@ -18,6 +20,7 @@ from tensorrt_llm.executor.logprobs import SimpleTokenLogprobs, TokenLogprobs
 from tensorrt_llm.inputs.multimodal import (MultimodalEncoderRequestState,
                                             MultimodalParams,
                                             get_multimodal_item_metadata)
+from tensorrt_llm.inputs.prompt_embeds import PromptEmbeds
 from tensorrt_llm.kv_hints.protocol import KvHintsSnapshot
 from tensorrt_llm.logger import logger
 from tensorrt_llm.sampling_params import EmbeddingBias, LogprobMode
@@ -882,6 +885,9 @@ def release_undelivered_response(response: Any) -> None:
 
 class LlmResult:
     """LlmResult wraps `bindings.executor.Result` but detour some features to Python implementation"""
+    if TYPE_CHECKING:
+        generation_logits: torch.Tensor | None
+
     py_result_properties = frozenset(
         ('context_logits', 'context_prompt_logprob_rows',
          'context_prompt_last_logprobs', 'generation_logits', 'log_probs',
@@ -946,11 +952,36 @@ class LlmResult:
 
 
 @dataclass
+class SequenceGroupState:
+    """State shared by the sequences of one request, parent and children."""
+
+    # The group's client result ends with its first error response.
+    error_sent: bool = False
+    # Sequences in the group, and the request ids of those already retired.
+    size: int = 1
+    retired: set[int] = field(default_factory=set)
+
+    def retire(self, request_id: int) -> bool:
+        """Record that a sequence retired.
+
+        Args:
+            request_id: The retired sequence's request id.
+
+        Returns:
+            Whether every sequence of the group has retired.
+        """
+        self.retired.add(request_id)
+        return len(self.retired) == self.size
+
+
+@dataclass
 class LlmResponse:
     request_id: int
     error_msg: Optional[str] = None
     result: Optional[LlmResult] = None
     client_id: Optional[int] = None
+    # An error that ends an n>1 group, whose other sequences may still publish.
+    ends_sequence_group: bool = False
 
     def has_error(self):
         return self.error_msg is not None
@@ -967,13 +998,35 @@ class LlmResponse:
                 py_result._context_logits = None
 
 
+# Creation order of requests, which is the order they arrive in.
+_ARRIVAL_SEQ = itertools.count()
+
+
 class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
     """LlmRequest wraps `bindings.internal.batch_manager.LlmRequest`
     but detour some features to Python implementation"""
 
-    # Read-only property exposed by the native base class.
     if TYPE_CHECKING:
+        py_first_gen_tokens: list[int]
+        py_helix_prompt_tail: list[int]
+        py_kv_reuse_poisoned: bool
+        py_mrope_delta_cache_slot: int | None
+        py_mrope_position_delta: torch.Tensor | None
+        py_verify_len: int | None
 
+        # Exposed by the native base class.
+        def _register_child_request(
+            self, child: tensorrt_llm.bindings.internal.batch_manager.LlmRequest
+        ) -> None:
+            ...
+
+        @property
+        def _native_child_requests(
+            self
+        ) -> list[tensorrt_llm.bindings.internal.batch_manager.LlmRequest]:
+            ...
+
+        # Read-only property exposed by the native base class.
         @property
         def kv_cache_retention_config(
                 self) -> "tllm_executor.KvCacheRetentionConfig | None":
@@ -1079,8 +1132,10 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
                 encoder_input_tokens, "tolist") else list(encoder_input_tokens))
             self.encoder_tokens = encoder_tokens
         self.py_return_encoder_output = return_encoder_output
+        self.reset_teardown_state(clear_terminal_intent=True)
         self.py_client_id = client_id
         self.py_request_id = self.request_id
+        self.py_arrival_seq = next(_ARRIVAL_SEQ)
         self.py_llm_request_type = self.llm_request_type
         self.py_min_length = self.sampling_config.min_tokens
         # Whether the sampler's in-graph fast tier can sample this request;
@@ -1101,6 +1156,9 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.is_cuda_graph_dummy = False
         self.py_kv_transfer_start_time = None
         self.py_kv_transfer_timed_out = False
+        # Set when the request's logits held NaN or +inf; it is failing and
+        # must not hand off or save its KV.
+        self.py_nonfinite_logits = False
         # Transfer evidence for accounting, never permission to release KV.
         # A peer cancellation counts as an error only without a matching client abort.
         self.py_kv_transfer_committed_cause: Optional[Literal[
@@ -1181,12 +1239,21 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.py_uncached_prefill_tokens: int | None = None
         # Set once the V2 scheduler has checked that estimate against the prefix cache.
         self.py_uncached_prefill_probed = False
+        # Held batch-wait iterations; set past limit on release.
+        self.py_batch_wait_iters = 0
         self.py_original_end_id = self.py_end_id
         self.py_bad_words = None
         self.py_no_repeat_ngram_size = None
         self.py_kv_hints: Optional[KvHintsSnapshot] = None
+        # Precomputed rows for some prompt positions; read-only and shared
+        # with child requests.
+        self.py_prompt_embeds: Optional[PromptEmbeds] = None
+        # The V2 KV cache manager's per-row block keys, filled on first use:
+        # (row positions, per-row keys or None).
+        self.py_prompt_embeds_key_memo: Optional[tuple[
+            list[int], list[Optional[bytes]]]] = None
         # The largest id of a prompt the prompt-tail transport restored
-        # (executor/prompt_tail.py) when recorded; None: admission scans it.
+        # (llmapi/engine_client/prompt_tail.py) when recorded; None: admission scans it.
         self.py_prompt_token_bound: Optional[int] = None
         # Set once decoder-tail batching has held this context's final window for a pass.
         self.py_ctx_decoder_held = False
@@ -1229,6 +1296,7 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
             chunk_size=self.py_logits_chunk_size,
             additional_outputs=additional_outputs)
         self.child_requests = []
+        self.py_sequence_group = SequenceGroupState()
 
         self._validation_error = _validation_error
 
@@ -1292,11 +1360,26 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
             self._cached_tokens = value
             self._cached_tokens_set = True
 
+    def reset_teardown_state(self, *, clear_terminal_intent: bool) -> None:
+        """Start an allocation lifetime with fresh release and PP-vote state.
+
+        Resource release and PP agreement apply to one allocation and reset on
+        every replay. Terminal intent and completed teardown belong to the
+        request: recompute preserves them so a failed victim cannot replay.
+        Construction and legacy pause explicitly start a nonterminal lifetime.
+        """
+        self.py_request_resources_released = False
+        self.py_request_pp_termination_agreed = False
+        if clear_terminal_intent:
+            self.py_request_termination_requested = False
+            self.py_request_terminated = False
+
     def _initialize_execution_state(self,
                                     *,
                                     seq_slot: Optional[int],
                                     orig_prompt_len: int,
                                     clear_draft_tokens: bool = False) -> None:
+        self.reset_teardown_state(clear_terminal_intent=False)
         self.py_prompt_len = self.prompt_len
         self.py_orig_prompt_len = orig_prompt_len
         self.py_max_new_tokens = self.max_new_tokens
@@ -1577,7 +1660,9 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
             py_logits_post_processors=(self.py_logits_post_processors.copy()
                                        if self.py_logits_post_processors
                                        is not None else None),
-            py_multimodal_data=deepcopy(self.py_multimodal_data),
+            py_multimodal_data=deepcopy(
+                self.py_multimodal_data,
+                _shared_attachment_memo(self.py_multimodal_data)),
             encoder_input_features=self.py_encoder_input_features,
             locality_domain_id=self.py_locality_domain_id,
             _validation_error=self._validation_error,
@@ -1588,14 +1673,17 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         child.py_disaggregated_params = deepcopy(self.py_disaggregated_params)
         child.py_conversation_params = deepcopy(self.py_conversation_params)
         child.py_kv_hints = self.py_kv_hints
+        child.py_prompt_embeds = self.py_prompt_embeds
         child.py_uncached_prefill_tokens = self.py_uncached_prefill_tokens
         child.py_disable_speculative_decoding = self.py_disable_speculative_decoding
         child.is_attention_dp_dummy = self.is_attention_dp_dummy
         child.is_cuda_graph_dummy = self.is_cuda_graph_dummy
+        child.py_sequence_group = self.py_sequence_group
 
         # Register only after all input copies and Python initialization succeed.
         self._register_child_request(child)
         self.child_requests.append(child)
+        self.py_sequence_group.size += 1
 
 
 def _validate_optional_int_sequence(values: Any,
@@ -1681,6 +1769,22 @@ def format_multimodal_encoder_output_budget_error(
         f"{chunking_hint}")
 
 
+def _shared_attachment_memo(
+        mm_data: Optional[Dict[str, Any]]) -> Dict[int, torch.Tensor]:
+    """Return a deepcopy memo that shares attached embedding tensors.
+
+    Prefill only reads the attachment, so the sequences of an n>1 request can
+    share it instead of each holding a copy.
+    """
+    embedding = (mm_data.get("multimodal_embedding") if isinstance(
+        mm_data, dict) else None)
+    tensors = embedding if isinstance(embedding, (list, tuple)) else [embedding]
+    return {
+        id(tensor): tensor
+        for tensor in tensors if isinstance(tensor, torch.Tensor)
+    }
+
+
 def get_mm_max_resident_embeddings(
         request: LlmRequest, embedding_lengths: List[int],
         context_chunk_unit_size: Optional[int]) -> int:
@@ -1747,9 +1851,13 @@ def initialize_multimodal_encoder_request(
     effective encoder token budget, the items' embedding rows do not match
     the prompt's embedding slots, or — when the encoder-output budget is
     supplied — the outputs that must be resident at once could never fit
-    (see `get_mm_max_resident_embeddings`).
+    (see `get_mm_max_resident_embeddings`), or attached precomputed
+    embeddings do not fill exactly the prompt's embedding slots, which
+    prefill slices them by.
     """
     mm_data = request.py_multimodal_data
+    has_full_embedding = (isinstance(mm_data, dict)
+                          and mm_data.get("multimodal_embedding") is not None)
     needs_item_encoding = needs_multimodal_item_encoding(mm_data)
     token_lengths = (get_multimodal_encoder_token_lengths(request)
                      if needs_item_encoding else None)
@@ -1767,6 +1875,21 @@ def initialize_multimodal_encoder_request(
             raise ValueError(
                 f"Multimodal item requires {largest} encoder tokens, exceeding "
                 f"the effective startup maximum {max_num_tokens}")
+
+    if has_full_embedding:
+        assert isinstance(mm_data, dict)
+        cumsum = mm_data.get("multimodal_embed_mask_cumsum")
+        embedding = mm_data["multimodal_embedding"]
+        tensors = (embedding if isinstance(embedding,
+                                           (list, tuple)) else [embedding])
+        if cumsum is not None and all(
+                isinstance(tensor, torch.Tensor) for tensor in tensors):
+            rows = sum(tensor.shape[0] for tensor in tensors)
+            slots = int(cumsum[-1]) if len(cumsum) else 0
+            if rows != slots:
+                raise ValueError(
+                    f"Attached multimodal embeddings have {rows} rows but the "
+                    f"prompt has {slots} multimodal embedding slots")
 
     request.py_mm_encoder_state = None
     if token_lengths is not None:
@@ -1841,18 +1964,31 @@ def get_mm_items_for_chunk(request: LlmRequest, chunk_start: int,
     return item_indices
 
 
-def get_mm_pending_items(request: LlmRequest) -> List[int]:
-    """Return items the remaining prefill uses whose outputs are not ready.
+def get_mm_pending_items(
+        request: LlmRequest,
+        context_chunk_unit_size: Optional[int] = None) -> List[int]:
+    """Return unready items during local prefill and an empty list otherwise.
 
-    Items wholly inside a confirmed reusable KV prefix or behind completed
-    prefill progress are not pending. Estimated reuse cannot skip encoder work.
+    The search starts at the confirmed prefill position, including reused KV
+    tokens. Estimated reuse cannot skip encoder work.
+
+    Args:
+        request: The request whose encoder items are checked.
+        context_chunk_unit_size: With None, search the remaining prompt.
+            Otherwise use the current chunk size, falling back to one unit
+            when that size is zero after a chunk completes.
     """
     state = request.py_mm_encoder_state
-    if state is None:
+    if state is None or not request.is_context_init_state:
         return []
+    begin = get_mm_context_chunk_start(request)
+    if context_chunk_unit_size is None:
+        end = request.prompt_len
+    else:
+        # A completed chunk resets its size before the next scheduling pass.
+        end = begin + (request.context_chunk_size or context_chunk_unit_size)
     return [
-        item_idx for item_idx in get_mm_items_for_chunk(
-            request, get_mm_context_chunk_start(request), request.prompt_len)
+        item_idx for item_idx in get_mm_items_for_chunk(request, begin, end)
         if not state.item_ready[item_idx]
     ]
 
@@ -1891,13 +2027,9 @@ def release_consumed_mm_items(
 
 
 def is_multimodal_encoder_ready(request: LlmRequest) -> bool:
-    """Return whether this request needs no further MM encoder work.
+    """Return whether all items needed for the current local prefill are ready.
 
-    Readiness is purely a function of the request's encoder item state: a
-    request without one (text-only, precomputed embedding, or a model
-    outside item scheduling) needs no encoder work; otherwise the request
-    is ready once every item its remaining prefill uses has an output
-    (finer-grained progress lives on `MultimodalEncoderRequestState.progress`).
+    Requests outside local prefill or without encoder item state report ready.
     """
     return not get_mm_pending_items(request)
 
@@ -1954,7 +2086,7 @@ def executor_request_to_llm_request(
     # The int32 array skips a Python int per prompt token.
     input_tokens = (input_token_ids if input_token_ids is not None else
                     executor_request.get_input_token_ids_array())
-    # A frontend may have sent only the prompt tail (executor/prompt_tail.py); the
+    # A frontend may have sent only the prompt tail (llmapi/engine_client/prompt_tail.py); the
     # ids delivered to an attention-DP owner rank are that same tail.
     trimmed_prefix = inputs.prompt_trimmed_prefix
     prompt_token_bound = None
@@ -2155,6 +2287,7 @@ def executor_request_to_llm_request(
     # Published by the attention-DP router before this conversion, if at all.
     llm_request.py_uncached_prefill_tokens = inputs.uncached_prefill_tokens
     llm_request.py_kv_hints = inputs.kv_hints
+    llm_request.py_prompt_embeds = inputs.prompt_embeds
     llm_request.py_prompt_token_bound = prompt_token_bound
     if child_req_ids:
         for child_id in child_req_ids:
@@ -2192,6 +2325,30 @@ def get_draft_token_length(request: LlmRequest) -> int:
     return 0
 
 
+def get_effective_draft_token_length(request: LlmRequest,
+                                     actual_draft_len: Optional[int] = None
+                                     ) -> int:
+    """Get the pre-padding draft token count for a request, clamped to its buffer.
+
+    Drafter-fed flows may pad ``py_draft_tokens`` to the static max for CUDA
+    graphs and record the real proposal count in
+    ``py_draft_tokens_effective_len``. Clamping to ``actual_draft_len`` guards
+    against a stale count when the draft buffer was cleared.
+
+    Args:
+        request: The LlmRequest to inspect.
+        actual_draft_len: Optional precomputed ``get_draft_token_length(request)``.
+
+    Returns:
+        The effective draft token count for this step.
+    """
+    draft_len = (get_draft_token_length(request)
+                 if actual_draft_len is None else actual_draft_len)
+    effective_len = request.py_draft_tokens_effective_len
+    return (min(effective_len, draft_len)
+            if effective_len is not None else draft_len)
+
+
 def get_request_tokens_per_gen_step(request: LlmRequest,
                                     runtime_tokens_per_gen_step: int) -> int:
     """How many tokens this request contributes to one generation step.
@@ -2209,3 +2366,37 @@ def get_request_tokens_per_gen_step(request: LlmRequest,
     if verify_len is None:
         return runtime_tokens_per_gen_step
     return 1 + int(verify_len)
+
+
+# The request fields generation_progress reads, fetched together.
+_GENERATION_PROGRESS_FIELDS = operator.attrgetter(
+    "is_attention_dp_dummy", "is_cuda_graph_dummy",
+    "py_num_accepted_draft_tokens", "py_max_new_tokens", "py_orig_prompt_len",
+    "max_beam_num_tokens")
+
+
+def generation_progress(requests: List[LlmRequest], start: int,
+                        stop: int) -> tuple[int, int, int]:
+    """Progress of the generation requests ``requests[start:stop]``.
+
+    Returns their unused max-new-token budget, the number of real requests
+    (the padding dummies left out) and the tokens they accept per
+    step (one plus the draft tokens accepted at their last step), each summed.
+    The budget remaining uses confirmed host token lengths, with the same
+    prompt boundary as the sampler's max-token stop condition. In overlap
+    execution this does not include an in-flight step not yet consumed on host.
+    """
+    remaining = 0
+    count = 0
+    accepted_tokens = 0
+    for dp_dummy, graph_dummy, drafts, max_new, prompt_len, num_tokens in map(
+            _GENERATION_PROGRESS_FIELDS, requests[start:stop]):
+        if dp_dummy or graph_dummy:
+            continue
+        accepted = 1 + drafts
+        left = max_new - (num_tokens - prompt_len)
+        if left > 0:
+            remaining += left
+        accepted_tokens += accepted
+        count += 1
+    return remaining, count, accepted_tokens

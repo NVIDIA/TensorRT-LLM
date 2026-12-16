@@ -34,6 +34,7 @@ from typing import Dict, List, Optional, Tuple, Type, Union
 
 import torch
 
+from tensorrt_llm._torch.moe.core.trtllm_gen import launcher
 from tensorrt_llm._torch.utils import ActType_TrtllmGen
 
 from .impl_contract import EngineRouting, MoERoutingTables, PreroutedRouting
@@ -176,6 +177,7 @@ class MoEOpBackend:
         routing_tables: Optional[MoERoutingTables] = None,
         cute_fc2_rows: int = 0,
         dynamic_experts: int = 0,
+        sm103_lowm_moe_rows: int = 0,
     ) -> List[torch.Tensor]:
         """Run FP4 block scale MoE computation. ``prerouted``: routing the caller
         computed (native op backend only). ``decode_tuning``: the native NVFP4 op
@@ -185,7 +187,8 @@ class MoEOpBackend:
         ``decode_spare_sms``: see ``fp4_block_scale_moe_decode_runner``.
         ``routing_tables`` replace the kernel's routing pass for tactics of their tiles
         (calls without the decode kernels only). ``cute_fc2_rows``: the model's
-        ``MoEDecodeOptions.cute_fc2_rows`` for the native NVFP4 op.
+        ``MoEDecodeOptions.cute_fc2_rows`` for the native NVFP4 op and the MXFP4 x MXFP8
+        ``_ext`` op.
         ``dynamic_experts`` > 0: the per-expert inputs hold that many experts, of which
         ``[local_expert_offset, local_expert_offset + local_num_experts)`` is this rank's static
         slot range, and ``routing_tables`` assign this call's share of all of them.
@@ -368,6 +371,7 @@ class TRTLLMOpBackend(MoEOpBackend):
         routing_tables=None,
         cute_fc2_rows=0,
         dynamic_experts=0,
+        sm103_lowm_moe_rows=0,
     ):
         # The native runners take the block scales as one flat linear-layout
         # tensor (``fp4BlockScaleMoe.cpp`` checks ``dim() == 1``); the
@@ -449,47 +453,38 @@ class TRTLLMOpBackend(MoEOpBackend):
                     or lamport_fc2_out is not None
                     or isinstance(prerouted, EngineRouting)
                 )
-                if decode_call:
-                    if routing_tables is not None or dynamic_experts:
-                        raise ValueError(
-                            "routing tables and dynamic experts do not combine with the decode kernels"
-                        )
-                    fp4_op = torch.ops.trtllm.fp4_block_scale_moe_decode_runner
-                    op_kwargs = dict(
-                        prerouted_candidates=(
-                            prerouted.candidates if isinstance(prerouted, EngineRouting) else None
-                        ),
-                        decode_engine_state=decode_engine_state,
-                        lamport_fc2_out=lamport_fc2_out,
-                        decode_early_release_rows=decode_early_release_rows,
-                        decode_spare_sms=decode_spare_sms,
+                hs_scale = (
+                    None
+                    if hidden_states_scale is None
+                    else (
+                        hidden_states_scale
+                        if hidden_states_scale.dtype is torch.float8_e4m3fn
+                        else hidden_states_scale.view(torch.float8_e4m3fn)
                     )
-                else:
-                    fp4_op = torch.ops.trtllm.fp4_block_scale_moe_runner
-                    op_kwargs = dict(
-                        routing_tables=None if routing_tables is None else routing_tables.tables,
-                        routing_tiles=None
-                        if routing_tables is None
-                        else list(routing_tables.tiles),
-                        routing_max_ctas=0 if routing_tables is None else routing_tables.max_ctas,
-                        cute_fc2_rows=cute_fc2_rows,
-                        dynamic_experts=dynamic_experts,
-                    )
-                outputs = fp4_op(
+                )
+                w1_scale = (
+                    gemm1_weights_scale
+                    if gemm1_weights_scale.dtype is torch.float8_e4m3fn
+                    else gemm1_weights_scale.view(torch.float8_e4m3fn)
+                )
+                w2_scale = (
+                    gemm2_weights_scale
+                    if gemm2_weights_scale.dtype is torch.float8_e4m3fn
+                    else gemm2_weights_scale.view(torch.float8_e4m3fn)
+                )
+                base_args = (
                     router_logits,
                     routing_bias,
                     hidden_states,
-                    hidden_states_scale.view(torch.float8_e4m3fn)
-                    if hidden_states_scale is not None
-                    else None,
+                    hs_scale,
                     gemm1_weights,
-                    gemm1_weights_scale.view(torch.float8_e4m3fn),
+                    w1_scale,
                     gemm1_bias,
                     gemm1_alpha,
                     gemm1_beta,
                     gemm1_clamp_limit,
                     gemm2_weights,
-                    gemm2_weights_scale.view(torch.float8_e4m3fn),
+                    w2_scale,
                     gemm2_bias,
                     output1_scale_scalar,
                     output1_scale_gate_scalar,
@@ -503,20 +498,51 @@ class TRTLLMOpBackend(MoEOpBackend):
                     local_num_experts,
                     routed_scaling_factor,
                     routing_method_type,
-                    do_finalize=do_finalize,
-                    act_type=gated_act_type,
-                    topk_weights=topk_weights,
-                    topk_ids=topk_ids,
-                    output=output,
-                    tune_max_num_tokens=tune_max_num_tokens,
-                    use_dp=use_dp,
-                    prerouted_tables=None if prerouted is None else prerouted.tables,
-                    prerouted_ids=None if prerouted is None else prerouted.topk_ids,
-                    prerouted_weights=None if prerouted is None else prerouted.topk_weights,
-                    prerouted_tactic=None if prerouted is None else prerouted.tactic,
-                    decode_tuning=decode_tuning,
-                    **op_kwargs,
+                    do_finalize,
+                    gated_act_type,
+                    topk_weights,
+                    topk_ids,
+                    output,
+                    tune_max_num_tokens,
+                    use_dp,
                 )
+                if decode_call:
+                    if routing_tables is not None or dynamic_experts:
+                        raise ValueError(
+                            "routing tables and dynamic experts do not combine with the decode kernels"
+                        )
+                    outputs = torch.ops.trtllm.fp4_block_scale_moe_decode_runner(
+                        *base_args,
+                        prerouted_tables=None if prerouted is None else prerouted.tables,
+                        prerouted_ids=None if prerouted is None else prerouted.topk_ids,
+                        prerouted_weights=None if prerouted is None else prerouted.topk_weights,
+                        prerouted_tactic=None if prerouted is None else prerouted.tactic,
+                        prerouted_candidates=(
+                            prerouted.candidates if isinstance(prerouted, EngineRouting) else None
+                        ),
+                        decode_tuning=decode_tuning,
+                        decode_engine_state=decode_engine_state,
+                        lamport_fc2_out=lamport_fc2_out,
+                        decode_early_release_rows=decode_early_release_rows,
+                        decode_spare_sms=decode_spare_sms,
+                        sm103_lowm_moe_rows=sm103_lowm_moe_rows,
+                    )
+                else:
+                    outputs = launcher.run_fp4_block_scale_moe(
+                        *base_args,
+                        prerouted_tables=None if prerouted is None else prerouted.tables,
+                        prerouted_ids=None if prerouted is None else prerouted.topk_ids,
+                        prerouted_weights=None if prerouted is None else prerouted.topk_weights,
+                        prerouted_tactic=None if prerouted is None else prerouted.tactic,
+                        routing_tables=None if routing_tables is None else routing_tables.tables,
+                        routing_tiles=None
+                        if routing_tables is None
+                        else list(routing_tables.tiles),
+                        routing_max_ctas=0 if routing_tables is None else routing_tables.max_ctas,
+                        cute_fc2_rows=cute_fc2_rows,
+                        sm103_lowm_moe_rows=sm103_lowm_moe_rows,
+                        dynamic_experts=dynamic_experts,
+                    )
                 if not do_finalize:
                     if lamport_fc2_out is not None and outputs[0].numel() == 0:
                         # The op's ABI for rows it wrote into the Lamport buffer
@@ -540,6 +566,46 @@ class TRTLLMOpBackend(MoEOpBackend):
                 and gemm1_weights_scale.shape[-1] == hidden_size // 32
             ):
                 # mxfp4
+                if not do_finalize or routing_tables is not None:
+                    outputs = torch.ops.trtllm.mxe4m3_mxe2m1_block_scale_moe_runner_ext(
+                        router_logits,
+                        routing_bias,
+                        hidden_states,
+                        hidden_states_scale,
+                        gemm1_weights,
+                        gemm1_weights_scale,
+                        gemm1_bias,
+                        gemm1_alpha,
+                        gemm1_beta,
+                        gemm1_clamp_limit,
+                        gemm2_weights,
+                        gemm2_weights_scale,
+                        gemm2_bias,
+                        num_experts,
+                        top_k,
+                        n_group,
+                        topk_group,
+                        intermediate_size,
+                        valid_hidden_size,
+                        valid_intermediate_size,
+                        local_expert_offset,
+                        local_num_experts,
+                        routed_scaling_factor,
+                        routing_method_type,
+                        gated_act_type,
+                        do_finalize,
+                        topk_weights=topk_weights,
+                        topk_ids=topk_ids,
+                        output=output,
+                        tune_max_num_tokens=tune_max_num_tokens,
+                        use_dp=use_dp,
+                        routing_tables=None if routing_tables is None else routing_tables.tables,
+                        routing_tiles=None
+                        if routing_tables is None
+                        else list(routing_tables.tiles),
+                        cute_fc2_rows=cute_fc2_rows,
+                    )
+                    return outputs if not do_finalize else outputs[0]
                 return torch.ops.trtllm.mxe4m3_mxe2m1_block_scale_moe_runner(
                     router_logits,
                     routing_bias,

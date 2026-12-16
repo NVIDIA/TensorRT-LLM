@@ -55,7 +55,9 @@ class MistralLarge4DSparkWorker(DSparkWorker):
         spec_metadata: SpecMetadata,
         num_contexts: int,
         batch_size: int,
+        logits_refined: bool = False,
     ) -> tuple[torch.Tensor, int]:
+        # This worker has no fused draft head, so ``logits_refined`` is always False here.
         num_gens, block_len = gen_logits.shape[:2]
         draft_hidden = (
             None

@@ -35,7 +35,7 @@ import tqdm
 from mpi4py.futures import MPIPoolExecutor
 from packaging.version import Version
 from utils.cpp_paths import llm_root  # noqa: F401
-from utils.util import get_current_process_gpu_memory
+from utils.util import get_current_process_gpu_memory, skip_num_gpus_less_than
 
 from tensorrt_llm._utils import print_all_stacks
 
@@ -53,6 +53,8 @@ from integration.defs.utils import periodic_junit
 from test_common import s3_output
 from test_common import session_prefetcher_hooks as _prefetch_hooks
 from test_common import xdist_phase
+from test_common.pre_merge_cells import pytest_make_collect_report  # noqa: F401
+from test_common.waive import waive_candidates
 
 
 def dump_threads(signum, frame):
@@ -307,7 +309,7 @@ def pytest_ignore_collect(collection_path, config):
         return None
 
     try:
-        return "pytest.mark.cpu_only" not in path.read_text()
+        return True if "pytest.mark.cpu_only" not in path.read_text() else None
     except OSError:
         return None
 
@@ -345,28 +347,11 @@ def apply_waives_ut(waives_file, items: list[pytest.Item], config):
         else:
             filtered_dict[waiver] = test_name_to_marker_dict[waiver]
 
-    # Fuzzy match is supported in the following order:
-    # 1. exact match
-    # 2. remove parameterization part in square brackets and try again (function level)
-    # 3. remove the last part after '::' and try again, until no '::' left (file level)
-    # Note: directory level match is not supported.
-    def match_waiver(id: str):
-        if id in filtered_dict:
-            return filtered_dict[id]
-        if id.endswith("]"):
-            id = id.split("[")[0]
-            if id in filtered_dict:
-                return filtered_dict[id]
-        while "::" in id:
-            id = id.rsplit("::", 1)[0]
-            if id in filtered_dict:
-                return filtered_dict[id]
-
-        return None
-
     # For each item in the list, apply waives if a waive entry exists
     for item in items:
-        waiver = match_waiver(item.nodeid)
+        waiver = next((filtered_dict[name]
+                       for name in waive_candidates(item.nodeid)
+                       if name in filtered_dict), None)
         if waiver:
             marker, reason, _ = waiver
             if marker:
@@ -379,6 +364,12 @@ def apply_waives_ut(waives_file, items: list[pytest.Item], config):
 def pytest_collection_modifyitems(session, config, items):
     test_prefix = config.getoption("--test-prefix")
     waives_file = config.getoption("--waives-file")
+
+    gpu_marks = {f"gpu{n}": skip_num_gpus_less_than(n) for n in (2, 4)}
+    for item in items:
+        for name, skip in gpu_marks.items():
+            if item.get_closest_marker(name) is not None:
+                item.add_marker(skip)
 
     yield
 
@@ -475,6 +466,12 @@ def verify_skipped_device_copies(monkeypatch) -> None:
     module = sys.modules.get("tensorrt_llm._torch.pyexecutor.device_copy")
     if module is not None:
         monkeypatch.setattr(module, "CHECK_MODE", True)
+
+
+@pytest.fixture
+def mpi_pool_size(request, mpi_pool_executor) -> int:
+    """The pool size validated by the parametrized mpi_pool_executor fixture."""
+    return request.node.callspec.params["mpi_pool_executor"]
 
 
 @pytest.fixture(scope="module")

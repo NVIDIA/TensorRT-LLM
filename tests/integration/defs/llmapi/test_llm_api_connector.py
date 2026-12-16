@@ -40,13 +40,13 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import \
     KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm.bindings.executor import KvCacheTransferMode
+from tensorrt_llm.executor.mpi_session import split_mpi_env
 from tensorrt_llm.llmapi import RequestError
 from tensorrt_llm.llmapi.llm_args import (CacheTransceiverConfig,
                                           CapacitySchedulerPolicy,
                                           KvCacheConfig, KvCacheConnectorConfig,
                                           NGramDecodingConfig, SchedulerConfig)
 from tensorrt_llm.llmapi.llm_utils import KvCacheRetentionConfig
-from tensorrt_llm.llmapi.mpi_session import split_mpi_env
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX
 
 from ..conftest import get_sm_version, llm_models_root
@@ -178,6 +178,7 @@ def model_with_connector(use_kv_cache_manager_v2):
             # degrades into a second V1 run.
             kv_cache_config = merged_kwargs.get("kv_cache_config")
             if kv_cache_config is not None:
+                assert isinstance(kv_cache_config, KvCacheConfig)
                 kv_cache_config.use_kv_cache_manager_v2 = use_kv_cache_manager_v2
 
             model = LLM(*args, **merged_kwargs)
@@ -1497,9 +1498,8 @@ def test_connector_max_utilization_is_rejected_on_v1_only(
     keeps the delta and would measure it against pages that are gone.
 
     V2 accepting is the load-bearing half. `KVCacheV2Scheduler` runs
-    `MAX_UTILIZATION` whatever policy is configured, so a guard that still
-    refused here would reject the policy V2 actually uses while admitting the
-    one it discards.
+    `MAX_UTILIZATION` unless `GUARANTEED_NO_EVICT` is set explicitly, so a
+    guard that still refused here would reject the policy V2 runs by default.
     """
     model_fn, _, _ = model_with_connector
     llm_kwargs = dict(scheduler_config=SchedulerConfig(

@@ -15,45 +15,132 @@
 """Constants of the DeCo-Attention kernels that the host code and the kernel families share. What one family alone
 uses (thread counts, ring depths, tilers, schedule constants) stays in its modules."""
 
+import math
+
 # The releases of nvidia-cutlass-dsl the kernels are validated with
 VALIDATED_DSL_VERSIONS = ("4.8.0", "4.8.1")
 # The alignment the launches assume of their pointers: of the address of a workspace and of every buffer offset in it
 ALIGN = 256
-# The default draw of the rows of the compensation basis takes one token in SAMPLE_FRAC, and at least twice the rank
+# The default draw of the rows of a compensation basis takes one token in SAMPLE_FRAC, and at least twice the
+# channels of the larger compensation term (never fewer than MIN_SAMPLE_ROWS)
 SAMPLE_FRAC = 256
+MIN_SAMPLE_ROWS = 64
+# A Gram matrix of the rows of a compensation basis whose trace is below this counts as zero, like the one of zero
+# rows: the squares of its tokens are too close to the smallest FP32 to hold its directions
+MIN_GRAM_TRACE = 2.0**-100
+# Visual weight of the Gram matrices of a tagged sequence. The mean outer product of the sampled visual rows takes
+# this weight. The mean outer product of the text and audio rows takes the remaining weight.
+VISUAL_WEIGHT = 0.7
 
 HEAD_DIM = 128  # channels of q, k, v and o per head
 KEY_TILE = 128  # keys of a KV tile of the attention, and of a block of the preparation passes
 INV_SQRT_HEAD_DIM = HEAD_DIM**-0.5
-# The ranks of the compensation basis a kernel may be built for; a family's ranks() names those a target offers. Q'
-# and K' carry 2 x rank compensation channels after the rotated head channels
-RANKS = (32, 64)
-# The rank every target has, and the default of the rank arguments
-DEFAULT_RANK = 32
-QK_ROW_BYTES = 128  # a packed token row of Q' / K': room for 256 E2M1 codes, the first qk_channels(rank) of them used
+QK_BLOCK = 16  # channels of an NVFP4 block of Q' / K', which has one scale: a compensation term fills whole blocks
+MXFP8_BLOCK = 32  # channels of an MXFP8 scale block (one UE8M0 scale per 32 E4M3 values)
+# Supported QK quantization formats; "nvfp4" is the default.
+QK_FORMATS = ("nvfp4", "mxfp8")
+DEFAULT_QK = "nvfp4"
+# Compensation: Q' and K' carry, after the rotated head channels, the r_q channels of the Q-residual term, the r_k
+# channels of the K-residual term (multiples of QK_BLOCK; the rank of a call is the pair (r_q, r_k)) and zero blocks
+# up to the compensation channels of the QK build.
+COMP_CHANNELS = 64
+MXFP8_COMP_CHANNELS = 64
+# Fused Q/K smoothing (prepare: qk_smoothing=True): K is centered by its sampled mean m, then channel c of Q is
+# multiplied and channel c of (K - m) divided by d_c = clamp(sqrt(rms(K_c - m_c) / rms(Q_c)), 1 / MAX_FACTOR,
+# MAX_FACTOR). Dead channels where both RMS magnitudes are below MIN_RMS keep d_c = 1.
+QK_SMOOTHING_MIN_RMS = 1.0e-6
+QK_SMOOTHING_MAX_FACTOR = 32.0
+# Per-(batch, head) record of fused Q/K smoothing: d and 1 / d as BF16 [128] each, then rotated center c as FP32 [128].
+TRANSFORM_BYTES = 1024
+TRANSFORM_D, TRANSFORM_INV_D, TRANSFORM_CENTER = 0, 256, 512
+QK_ROW_BYTES = 128  # a packed token row of NVFP4 Q' / K': room for 256 E2M1 codes
+# The bases kinds of the two compensation terms: "shared", the leading eigenvectors of one weighted sum of the Gram
+# matrices of Q and K; "separate", each term on the leading eigenvectors of the other operand's Gram matrix
+BASES = ("shared", "separate")
 
 
 def key_tiles(s: int) -> int:
     return (s + KEY_TILE - 1) // KEY_TILE
 
 
-def qk_channels(rank: int) -> int:
-    """Return the channels of Q' and K' at a rank: the rotated head channels, then the compensation channels."""
-    return HEAD_DIM + 2 * rank
+def qk_channels(
+    rank: tuple[int, int],
+    qk: str = DEFAULT_QK,
+    *,
+    mxfp8_k: int = MXFP8_BLOCK,
+) -> int:
+    """Return the channels of Q' and K' of the QK build for `rank` and format `qk`.
+
+    * "nvfp4": 192 (up to 64 compensation channels) or 256 (up to 128 compensation channels).
+    * "mxfp8": 128 (uncompensated), 160 (up to 32 compensation channels on K=32 targets), or 192 (up to 64
+      compensation channels, or any compensated rank on K=64 targets). mxfp8_k is the K of the MXFP8 QK MMA of the
+      target (target.mxfp8_mma_k).
+    """
+    comp = rank[0] + rank[1]
+    if qk == "mxfp8":
+        if comp == 0:
+            return HEAD_DIM
+        if mxfp8_k == 64 or comp > MXFP8_BLOCK:
+            return HEAD_DIM + MXFP8_COMP_CHANNELS
+        return HEAD_DIM + MXFP8_BLOCK
+    if qk == "nvfp4":
+        wide = comp > COMP_CHANNELS
+        return HEAD_DIM + (2 * COMP_CHANNELS if wide else COMP_CHANNELS)
+    raise ValueError(f"unsupported QK format {qk!r}; expected one of {QK_FORMATS}")
 
 
-def qk_scale_atoms(rank: int) -> int:
-    """Return the 512-byte atoms of the Q' / K' scale factors of a tile at a rank, one per 64 channels."""
-    return qk_channels(rank) // 64
+def qk_row_bytes(channels: int, qk: str = DEFAULT_QK) -> int:
+    """Return the byte stride per head of a Q' / K' token row in global memory.
+
+    MXFP8 rows round up to a multiple of 64 bytes (128 or 192) so TMA and SMEM stay on 128B/64B swizzling
+    (K_SW128/K_SW64). Trailing bytes past `channels` are neither written nor read.
+    """
+    if qk == "mxfp8":
+        return ((channels + 63) // 64) * 64
+    if qk == "nvfp4":
+        return QK_ROW_BYTES
+    raise ValueError(f"unsupported QK format {qk!r}; expected one of {QK_FORMATS}")
 
 
-# The channels and the scale atoms at the default rank: the kernels of the sm120 family have that rank only
-QK_CHANNELS = qk_channels(DEFAULT_RANK)
-QK_SCALE_ATOMS = qk_scale_atoms(DEFAULT_RANK)
+def qk_scale_atoms(channels: int, qk: str = DEFAULT_QK) -> int:
+    """Return the 512-byte atoms of the Q' / K' scale factors of a tile of `channels` channels: one per 64 channels
+    for NVFP4 (sf_vec_size=16) and one per 128 channels for MXFP8 (sf_vec_size=32)."""
+    if qk == "mxfp8":
+        return (channels + 127) // 128
+    if qk == "nvfp4":
+        return channels // 64
+    raise ValueError(f"unsupported QK format {qk!r}; expected one of {QK_FORMATS}")
+
+
+# The channels and the scale atoms of the QK build of COMP_CHANNELS compensation channels, the one build of the sm120
+# family
+QK_CHANNELS = HEAD_DIM + COMP_CHANNELS
+QK_SCALE_ATOMS = qk_scale_atoms(QK_CHANNELS)
 # T: the anchor of a softmax row (its running maximum) only moves, and O is only rescaled, when the maximum of a key
-# tile exceeds it by more than T binades
+# tile exceeds it by more than T binades. The default of the attention's rescale threshold
 RESCALE_THRESHOLD = 4.0
 E4M3_MAX = 448.0  # the largest finite E4M3 value
+# The rescale thresholds that the attention offers per PV format, the default first:
+#   * "fp8": the thresholds up to the default. Its E4M3 P reaches 2^-(18 - T) of a row's anchor: a threshold above
+#     the default would cut weights that the default keeps
+#   * "nvfp4": thresholds above the default as well. Its P has a scale per block of keys
+RESCALE_THRESHOLDS = {
+    "fp8": (RESCALE_THRESHOLD, 0.0, 2.0),
+    "nvfp4": (RESCALE_THRESHOLD, 0.0, 2.0, 6.0, 8.0),
+}
+
+
+def p_prescale_log2(rescale_threshold: float) -> int:
+    """Return log2 of the E4M3 P of a score at the anchor of its row, floor(log2(448) - T) at the rescale threshold T:
+    the P of a score T binades above the anchor is then within the E4M3 range. ValueError, while a kernel is traced,
+    unless 0 <= T <= log2(448)."""
+    if not 0.0 <= rescale_threshold <= math.log2(E4M3_MAX):
+        raise ValueError(
+            f"an E4M3 P takes a rescale threshold from 0 to log2({E4M3_MAX:g}), got {rescale_threshold!r}"
+        )
+    return int(math.log2(E4M3_MAX) - rescale_threshold)
+
+
 E2M1_MAX = 6.0  # the largest E2M1 value
 # the V scale is a power of two at or above the largest deviation from the block means over the code range; the block
 # means are stored divided by that scale too, so the deviation maximum also takes |mean| times this factor, which
