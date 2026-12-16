@@ -346,11 +346,6 @@ class CtxSplitPrefillPolicy:
     stash: int = 512
     # KV of other ranks' requests a rank holds, in GiB (0: no bound).
     max_copy_gib: float = 12.0
-    # Each rank reports the pages its copies may still take before one of its GPU pool groups passes
-    # ``kv_pressure_util`` of its slots in use (None: ``max_util_for_resume`` - 0.03). Copies then never grow past a
-    # rank's room, and a rank past it frees the copies it holds at its next step.
-    kv_pressure: bool = False
-    kv_pressure_util: Optional[float] = None
 
 
 @dataclass(frozen=True)

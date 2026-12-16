@@ -30,13 +30,11 @@ KIND_CANDIDATE = 1
 # A registered request, announced by its owner every step while its prompt runs.
 KIND_REGISTERED = 2
 
-# A rank's all-gather row: load, flags, room, then entries of (kind, request id, position, chunk, prompt length).
-ROW_HEAD = 3
+# A rank's all-gather row: load, flags, then entries of (kind, request id, position, chunk, prompt length).
+ROW_HEAD = 2
 ENTRY_INTS = 5
 # The rank can take helper slices this step (its batch, sequence slots and logits allow extra rows).
 FLAG_HELPER = 1
-# The room of a rank that does not report its KV pool.
-NO_ROOM_LIMIT = 1 << 62
 
 
 @dataclass(frozen=True)
@@ -238,12 +236,10 @@ def pack_row(
     entries: Sequence[Announcement],
     width: int,
     flags: int = FLAG_HELPER,
-    room: int = NO_ROOM_LIMIT,
 ) -> List[int]:
-    """One rank's all-gather row: ``load``, ``flags``, ``room`` (KV pages copies may still take on this rank; negative:
-    its pool is past the copies' ceiling), then ``width`` entries of (kind, request id, position, chunk, prompt
-    length); unused entries are KIND_NONE."""
-    row = [int(load), int(flags), int(room)]
+    """One rank's all-gather row: ``load``, ``flags``, then ``width`` entries of (kind, request id, position, chunk,
+    prompt length); unused entries are KIND_NONE."""
+    row = [int(load), int(flags)]
     for e in list(entries)[:width]:
         row += [e.kind, e.request_id, e.position, e.chunk, e.prompt_len]
     row += [KIND_NONE, -1, 0, 0, 0] * (width - min(len(entries), width))
@@ -281,11 +277,7 @@ def decide_many(
 
     ``max_copy_pages`` bounds the KV pages a rank holds for copies of other ranks' requests: a copy holds its
     request's pages up to ``Registration.held_end``, on every rank but the owner. A registered request whose next
-    split would take some rank past the bound ends its registration; a candidate that would is passed over.
-
-    A row also carries its rank's room: the KV pages copies may still take there (``NO_ROOM_LIMIT``: not reported). A
-    registration whose next split would grow some rank's copies past its room ends, a candidate that would is passed
-    over, and a rank with negative room ends every registration it holds a copy of, which frees those copies."""
+    split would take some rank past the bound ends its registration; a candidate that would is passed over."""
     world = len(rows)
     loads, entries = [], []
     for row in rows:
@@ -307,14 +299,11 @@ def decide_many(
             ended.append(reg.request_id)
         else:
             kept.append((reg, e))
-    room = [int(row[2]) for row in rows]
-    bound = NO_ROOM_LIMIT if max_copy_pages is None else max_copy_pages
-    limited = max_copy_pages is not None or any(x < NO_ROOM_LIMIT for x in room)
+    limited = max_copy_pages is not None
     copy_pages = [0] * world  # pages each rank holds for copies, after this step's splits
-    grown = [0] * world  # pages this step's splits add to each rank's copies
 
     def fits(others: Sequence[int], n: int) -> bool:
-        return all(copy_pages[r] + n <= bound and grown[r] + n <= room[r] for r in others)
+        return all(copy_pages[r] + n <= max_copy_pages for r in others)
 
     if limited:
         for reg, _ in kept:
@@ -328,14 +317,13 @@ def decide_many(
                 else 0
             )
             others = [r for r in range(world) if r != reg.owner]
-            if any(room[r] < 0 for r in others) or (grow > 0 and not fits(others, grow)):
+            if grow > 0 and not fits(others, grow):
                 ended.append(reg.request_id)
                 for r in others:
                     copy_pages[r] -= _pages(reg.held_end, page)
                 continue
             for r in others:
                 copy_pages[r] += max(0, grow)
-                grown[r] += max(0, grow)
             within.append((reg, e))
         kept = within
     # (owner, entry, sync_from, registers)
@@ -364,7 +352,6 @@ def decide_many(
                     continue
                 for r in others:
                     copy_pages[r] += need
-                    grown[r] += need
             work.append((owner, e, 0, True))
             free -= 1
     if not work:

@@ -11046,22 +11046,6 @@ class KVCacheManagerV2(BaseResourceManager):
         pages = np.frombuffer(kv_cache.get_base_page_indices(0), dtype=np.int32, count=need)
         return not bool(np.any(pages == BAD_PAGE_INDEX)) and not bool(np.any(pages < 0))
 
-    def split_copy_headroom(self, max_util: float) -> int:
-        """Pages a split copy (:meth:`create_split_copy_cache`) can still take while every GPU pool group stays at or
-        below ``max_util`` of its slots in use. Negative when some pool group is already past it. A page takes one
-        slot per life cycle mapped to the pool group."""
-        counts: dict[int, int] = defaultdict(int)
-        for pool_id in self.impl.get_life_cycle_pool_group_indices(GPU_LEVEL):
-            counts[int(pool_id)] += 1
-        stats = self._get_storage_statistics(GPU_LEVEL)
-        room = None
-        for pool_id, count in counts.items():
-            total = int(stats[pool_id].total)
-            used = total - int(stats[pool_id].available)
-            pages = (int(max_util * total) - used) // count
-            room = pages if room is None else min(room, pages)
-        return 0 if room is None else room
-
     def _add_remote_level(self, remote_config: RemoteCacheConfig, cache_tiers: list) -> None:
         """Start this rank's donation, unless it was started before, and append the remote cache level to
         `cache_tiers`.

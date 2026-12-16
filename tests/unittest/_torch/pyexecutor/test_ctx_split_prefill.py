@@ -17,7 +17,6 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from tensorrt_llm._torch.pyexecutor import ctx_split_plan as plan
 from tensorrt_llm._torch.pyexecutor.ctx_split_prefill import CtxSplitPrefill
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import CtxSplitPageMove, CtxSplitPrefillPolicy
 
@@ -115,7 +114,6 @@ class Cache:
     def __init__(self):
         self.kv = {}
         self.refuse_copies = False
-        self.room = plan.NO_ROOM_LIMIT
         self.copies_made = 0
 
     def allocate(self, rid, num_tokens):
@@ -139,9 +137,6 @@ class Cache:
 
     def split_cache_holds(self, rid, num_tokens):
         return rid in self.kv and self.kv[rid].size >= num_tokens
-
-    def split_copy_headroom(self, max_util):
-        return self.room
 
     def write(self, rid, start, n):
         self.kv[rid][start : start + n] = rid * 1_000_000 + np.arange(start, start + n)
@@ -200,7 +195,7 @@ class HostPageExchange:
 
 
 class Rank:
-    def __init__(self, group, rank):
+    def __init__(self, group, rank, policy):
         self.rank = rank
         self.cache = Cache()
         self.exchange = HostPageExchange(group, rank, self.cache)
@@ -212,14 +207,13 @@ class Rank:
             dist=Dist(group, rank),
             kv_cache_manager=self.cache,
             exchange=self.exchange,
-            policy=CtxSplitPrefillPolicy(exchange=self.exchange, **POLICY),
+            policy=CtxSplitPrefillPolicy(exchange=self.exchange, **policy),
             budget=BUDGET,
             page=PAGE,
             batch_cap=8,
             slot_manager=self.slots,
             make_copy=lambda item: Req(item.id, item.request.prompt_len),
             page_bytes=self.exchange.setup(None, None),
-            kv_ceiling=0.9,
         )
         self.split_steps = 0
 
@@ -301,10 +295,10 @@ def run(ranks, steps, before_step=None):
         raise errors[0]
 
 
-def make_ranks(prompts):
+def make_ranks(prompts, **policy):
     """``prompts``: (owner rank, request id, prompt length). Every rank stashes every other rank's queue items."""
     group = Group(WORLD)
-    ranks = [Rank(group, r) for r in range(WORLD)]
+    ranks = [Rank(group, r, {**POLICY, **policy}) for r in range(WORLD)]
     routed = {r: [] for r in range(WORLD)}
     for owner, rid, plen in prompts:
         ranks[owner].own.append(Req(rid, plen))
@@ -375,18 +369,13 @@ def test_a_rank_that_cannot_copy_leaves_the_request_unsplit_on_every_rank():
         assert 400 not in r.cache.kv
 
 
-def test_a_rank_past_its_kv_ceiling_ends_the_registrations_it_holds_copies_of():
-    ranks = make_ranks([(0, 500, 400)])
-
-    def before_step(rank, i):
-        if rank.rank == 3 and i == 2:
-            rank.cache.room = -1
-
-    run(ranks, steps_for(400), before_step)
+def test_the_copy_bound_ends_the_registration_and_frees_the_copies():
+    # 40 pages of 8 bytes per rank: the copies reach 16 and 32 pages, then the next split would need 48
+    ranks = make_ranks([(0, 500, 400)], max_copy_gib=40 * 8 / (1 << 30))
+    run(ranks, steps_for(400))
     assert ranks[0].cache.complete(500, 400)
-    # split on the first two steps, then the copies were freed and the request ran unsplit
+    # split on the first two steps; then the copies are freed and the request runs unsplit
     assert {r.split_steps for r in ranks} == {2}
-    assert ranks[3].ctl.stats.copies_freed_past_ceiling == 1
     for r in ranks[1:]:
         assert 500 not in r.cache.kv
 
@@ -418,7 +407,6 @@ def _executor(**overrides):
         _enable_remote_tail_adp=False,
         model_engine=SimpleNamespace(enable_in_graph_sampling=False, batch_size=96),
         request_broadcaster=SimpleNamespace(prompts_to_owners=False),
-        llm_args=SimpleNamespace(kv_cache_config=SimpleNamespace(max_util_for_resume=0.98)),
         resource_manager=SimpleNamespace(resource_managers={}),
         max_num_tokens=16384,
         max_num_active_requests=96,
@@ -431,15 +419,12 @@ def _executor(**overrides):
 
 def test_create_reads_the_policy_and_the_executor():
     executor, exchange = _executor()
-    ctl = CtxSplitPrefill.create(
-        executor, CtxSplitPrefillPolicy(exchange=exchange, kv_pressure=True)
-    )
+    ctl = CtxSplitPrefill.create(executor, CtxSplitPrefillPolicy(exchange=exchange))
     assert ctl is not None
-    assert ctl.kv_ceiling == pytest.approx(0.95)
     assert ctl.page == 128 and ctl.budget == 16384 and ctl.batch_cap == 96
     assert ctl.max_copy_pages == (12 << 30) // 4096
     ctl = CtxSplitPrefill.create(executor, CtxSplitPrefillPolicy(exchange=exchange, max_copy_gib=0))
-    assert ctl.kv_ceiling is None and ctl.max_copy_pages is None
+    assert ctl.max_copy_pages is None
 
 
 @pytest.mark.parametrize(

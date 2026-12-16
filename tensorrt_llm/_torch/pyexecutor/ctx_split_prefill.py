@@ -11,7 +11,7 @@ before attention reads it (``CtxSplitExchange``). The owner computes the tail sl
 before; its scheduler, KV allocation, transfer and reuse see the request unchanged.
 
 Per step, inside ``PyExecutor._forward_step`` (every rank runs it in lockstep):
-  1. one int64 all-gather of each rank's load, helper flag, KV room, registered requests and candidate
+  1. one int64 all-gather of each rank's load, helper flag, registered requests and candidate
      (``ctx_split_plan.pack_row``);
   2. every rank runs ``ctx_split_plan.decide_many`` on the same rows;
   3. the ranks without a split request create or grow their copy's cache to the chunk's end, a copy with a slice
@@ -28,10 +28,8 @@ in its batch returns context logits (a batch that does neither helps nor splits)
 Up to ``max_requests`` requests are registered at once. A request's copies are freed when its prompt ends, when its
 owner stops announcing it, when an unsplit chunk leaves them more than ``max_sync_tokens`` behind, or when its next
 split would take some rank's copies past ``max_copy_gib``. Copy pages come from the rank's own KV pool, outside the
-scheduler's page budget. With ``kv_pressure`` each rank also reports its room: the pages copies may still take before
-one of its GPU pool groups passes the policy's utilization ceiling. Copies then never grow past a rank's room, and a
-rank whose own requests take it past that ceiling frees every copy it holds at its next step. Copies are freed only
-inside the forward step, so without it a rank whose last pages hold copies may be unable to schedule.
+scheduler's page budget. Only ``max_copy_gib`` limits them. The split frees copies only in a forward step. Thus a rank
+whose own requests need the pages that its copies hold cannot schedule them until a forward step frees those copies.
 
 Candidates: a context chunk of at least ``2 * min_slice`` tokens of a request with at least ``min_tokens`` prompt
 tokens left to compute and at most ``max_sync_tokens`` earlier positions (the owner sends them to the copies once,
@@ -92,16 +90,13 @@ class CtxSplitStats:
     tokens_split: int = 0  # chunk tokens computed by ranks other than their owner
     slices_run: int = 0  # slices this rank computed for another rank's request
     copy_pages_peak: int = 0
-    room_min: int = plan.NO_ROOM_LIMIT  # the least room this rank reported
-    steps_past_ceiling: int = 0  # steps this rank reported negative room
-    copies_freed_past_ceiling: int = 0
 
 
 class CtxSplitPrefill:
     """Executor-side half of the split: announcements, decisions, copies and the batch edits around the forward.
 
     ``dist`` provides ``tp_allgather_int64``. ``kv_cache_manager`` provides ``create_split_copy_cache``,
-    ``free_split_copy_cache``, ``split_cache_holds`` and (with a ceiling) ``split_copy_headroom``. ``slot_manager``
+    ``free_split_copy_cache`` and ``split_cache_holds``. ``slot_manager``
     is the sequence-slot ``SlotManager`` (None: copies take no slot). ``make_copy(item)`` builds this rank's request
     copy from a queue item routed to another rank.
     """
@@ -121,7 +116,6 @@ class CtxSplitPrefill:
         slot_manager: Any,
         make_copy: Callable[[Any], Any],
         page_bytes: int,
-        kv_ceiling: Optional[float],
     ):
         self.rank = int(rank)
         self.world = int(world)
@@ -142,14 +136,12 @@ class CtxSplitPrefill:
         self.max_copy_pages: Optional[int] = None
         if policy.max_copy_gib > 0 and self.page_bytes > 0:
             self.max_copy_pages = int(policy.max_copy_gib * (1 << 30)) // self.page_bytes
-        self.kv_ceiling = kv_ceiling
         self._stash: "OrderedDict[int, Any]" = OrderedDict()
         self._refused: "OrderedDict[int, None]" = OrderedDict()
         self._regs: Dict[int, plan.Registration] = {}  # every rank: the registered requests
         self._own: Dict[int, Any] = {}  # owner: its registered requests
         self._copies: Dict[int, Any] = {}  # others: this rank's copies of them
         self._copy_pages: Dict[int, int] = {}  # this rank's copies: KV pages each holds
-        self._warned_room = False
         self.stats = CtxSplitStats()
 
     # ------------------------------------------------------------------ setup
@@ -188,16 +180,6 @@ class CtxSplitPrefill:
             reason = "needs the KV cache manager V2"
         elif int(getattr(mgr, "num_locality_domains", 1)) > 1:
             reason = "KV cache locality domains are not supported"
-        kv_ceiling = None
-        if reason is None and policy.kv_pressure:
-            kv_config = executor.llm_args.kv_cache_config
-            ceiling = policy.kv_pressure_util
-            if ceiling is None:
-                ceiling = float(kv_config.max_util_for_resume) - 0.03
-            if not 0.0 < ceiling < 1.0:
-                reason = f"the copies' KV ceiling {ceiling} is outside (0, 1)"
-            else:
-                kv_ceiling = float(ceiling)
         page_bytes = 0
         if reason is None:
             try:
@@ -207,9 +189,6 @@ class CtxSplitPrefill:
         if reason is not None:
             logger.warning(f"{_LOG} off on rank {dist.rank}: {reason}")
             return None
-        if kv_ceiling is not None:
-            # read once here so a cache that cannot report its pools fails at startup, not mid-run
-            mgr.split_copy_headroom(kv_ceiling)
         seq_slots = executor.resource_manager.resource_managers.get(
             ResourceManagerType.SEQ_SLOT_MANAGER
         )
@@ -234,18 +213,16 @@ class CtxSplitPrefill:
             slot_manager=None if seq_slots is None else seq_slots.slot_manager,
             make_copy=make_copy,
             page_bytes=page_bytes,
-            kv_ceiling=kv_ceiling,
         )
         bound = (
             "no bound"
             if ctl.max_copy_pages is None
             else f"{policy.max_copy_gib:g} GiB = {ctl.max_copy_pages} pages of {ctl.page_bytes} bytes"
         )
-        ceiling = "none" if kv_ceiling is None else f"util {kv_ceiling:g}"
         logger.info(
             f"{_LOG} on (rank {ctl.rank} of {ctl.world}): min tokens left {ctl.min_tokens}, min slice "
             f"{ctl.min_slice}, max synced prefix {ctl.max_sync}, up to {ctl.max_requests} requests at once, per-rank "
-            f"budget {ctl.budget}, copies per rank: {bound}, batch cap {ctl.batch_cap}, copies' KV ceiling: {ceiling}"
+            f"budget {ctl.budget}, copies per rank: {bound}, batch cap {ctl.batch_cap}"
         )
         return ctl
 
@@ -336,36 +313,11 @@ class CtxSplitPrefill:
             )
         return load, flags, entries
 
-    def _room(self) -> int:
-        """This step's room for copies on this rank (``plan.NO_ROOM_LIMIT`` without a ceiling)."""
-        if self.kv_ceiling is None:
-            return plan.NO_ROOM_LIMIT
-        try:
-            room = int(self._mgr.split_copy_headroom(self.kv_ceiling))
-        except (RuntimeError, ValueError, KeyError) as e:
-            # the others wait in the all-gather: report no room instead
-            if not self._warned_room:
-                self._warned_room = True
-                logger.warning(
-                    f"{_LOG} rank {self.rank} could not read its KV pool use: {e!r}; its copies do not grow"
-                )
-            room = 0
-        self.stats.room_min = min(self.stats.room_min, room)
-        if room < 0:
-            self.stats.steps_past_ceiling += 1
-            if self.stats.steps_past_ceiling == 1:
-                logger.info(
-                    f"{_LOG} rank {self.rank} is past the copies' KV ceiling (util {self.kv_ceiling:g}, room {room} "
-                    "pages): the registrations it holds copies of end"
-                )
-        return room
-
     def begin_step(self, batch) -> Optional[CtxSplitStep]:
         """Collective: every rank calls this once per forward. Returns the armed step, or None (no split)."""
         load, flags, entries = self._announce(batch)
-        room = self._room()
         rows = self._dist.tp_allgather_int64(
-            plan.pack_row(load, entries, self.max_requests + 1, flags, room)
+            plan.pack_row(load, entries, self.max_requests + 1, flags)
         )
         ended, decisions = plan.decide_many(
             np.asarray(rows).tolist(),
@@ -378,8 +330,6 @@ class CtxSplitPrefill:
             self.max_copy_pages,
         )
         for rid in ended:
-            if room < 0 and rid in self._copies:
-                self.stats.copies_freed_past_ceiling += 1
             self._deregister(rid)
         if not decisions:
             return None
@@ -599,14 +549,8 @@ class CtxSplitPrefill:
     def log_stats(self) -> None:
         st = self.stats
         held = sum(self._copy_pages.values())
-        ceiling = (
-            ""
-            if self.kv_ceiling is None
-            else f", past the copies' KV ceiling: {st.steps_past_ceiling} steps, {st.copies_freed_past_ceiling} "
-            f"copies freed, least room {st.room_min} pages"
-        )
         logger.info(
             f"{_LOG} stats rank {self.rank}: split steps {st.steps_split} ({st.steps_multi} with several requests), "
             f"tokens moved off their owner {st.tokens_split}, slices run here {st.slices_run}, copy pages held {held} "
-            f"(peak {st.copy_pages_peak}, {st.copy_pages_peak * self.page_bytes / (1 << 30):.2f} GiB){ceiling}"
+            f"(peak {st.copy_pages_peak}, {st.copy_pages_peak * self.page_bytes / (1 << 30):.2f} GiB)"
         )

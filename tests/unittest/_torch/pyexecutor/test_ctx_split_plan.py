@@ -29,8 +29,8 @@ def check_plan(slices, chunk_start, chunk_len, owner, page=PAGE):
         assert e0 <= s1
 
 
-def row(load, entries=(), flags=plan.FLAG_HELPER, room=plan.NO_ROOM_LIMIT, width=3):
-    return plan.pack_row(load, list(entries), width, flags, room)
+def row(load, entries=(), flags=plan.FLAG_HELPER, width=3):
+    return plan.pack_row(load, list(entries), width, flags)
 
 
 def cand(load, rid, pos, chunk, plen):
@@ -105,11 +105,11 @@ def test_multi_split_only_non_helpers_keep_their_own_load():
 
 def test_pack_and_unpack_row_round_trip():
     entries = [regd(9, 7, 1024, 4096, 20000), cand(9, 8, 0, 8192, 30000)]
-    r = plan.pack_row(9, entries, 3, plan.FLAG_HELPER, 77)
+    r = plan.pack_row(9, entries, 3, plan.FLAG_HELPER)
     assert len(r) == plan.ROW_HEAD + 3 * plan.ENTRY_INTS
     load, got = plan.unpack_row(r)
     assert load == 9 and got == entries
-    assert r[1] == plan.FLAG_HELPER and r[2] == 77
+    assert r[1] == plan.FLAG_HELPER
 
 
 def test_decide_picks_the_busiest_ranks_candidate_and_registers_it():
@@ -184,22 +184,6 @@ def test_copy_bound_passes_over_a_candidate_and_ends_a_registration():
         [11],
         [],
     )
-
-
-def test_kv_room_limits_growth_and_negative_room_frees_the_copies():
-    rows = [row(1, room=100), row(16384, [cand(16384, 11, 0, 16384, 40000)]), row(1), row(1)]
-    assert plan.decide_many(rows, [], BUDGET, 131072, MIN_SLICE, 2, PAGE)[1] == []
-    reg = plan.Registration(11, 1, 40000, 16384)
-    rows = [
-        row(1, room=-1),
-        row(1, [regd(1, 11, 16384, 0, 40000)]),
-        row(1),
-        row(1),
-    ]
-    assert plan.decide_many(rows, [reg], BUDGET, 131072, MIN_SLICE, 2, PAGE) == ([11], [])
-    # the owner's own room does not count against its request
-    rows = [row(1), row(16384, [regd(16384, 11, 16384, 16384, 40000)], room=-5), row(1), row(1)]
-    assert plan.decide_many(rows, [reg], BUDGET, 131072, MIN_SLICE, 2, PAGE)[1]
 
 
 def test_two_requests_split_in_one_step():
