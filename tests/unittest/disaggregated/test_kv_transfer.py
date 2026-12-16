@@ -769,8 +769,13 @@ def create_transfer_worker_setup(
 
 
 def _shutdown_transfer_worker_setup(setup: dict) -> None:
-    """Close cache managers on their CUDA device after stopping transfer workers."""
-    for side in ("ctx", "gen"):
+    """Close cache managers on their CUDA device after stopping transfer workers.
+
+    The generation workers stop first, so that live context workers receive their
+    DEREGISTER_RANK_INFO. A stopped context worker makes each generation shutdown wait the full
+    deregistration deadline.
+    """
+    for side in ("gen", "ctx"):
         for worker in setup[f"{side}_transfer_workers"]:
             worker.shutdown()
     torch.cuda.set_device(setup["device_id"])
@@ -1922,10 +1927,7 @@ def test_receive_without_context_session_fails_after_sweep(schedule_style):
         # The same workers keep serving ordinary transfers.
         add_and_verify_request(setup, 0, 1, setup["request_len"], send_first=True)
     finally:
-        for worker in setup["ctx_transfer_workers"]:
-            worker.shutdown()
-        for worker in setup["gen_transfer_workers"]:
-            worker.shutdown()
+        _shutdown_transfer_worker_setup(setup)
 
 
 @pytest.mark.timeout(120)
