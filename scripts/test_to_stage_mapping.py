@@ -26,7 +26,7 @@ For every stage family, the number of generated shards ("<name>-<k>") is
 sized from ``tests/integration/defs/.test_durations`` (~1h/shard) instead of
 the JSON's hardcoded ``splits`` value whenever durations are available; see
 ``_dynamic_split_counts``. Sizing reuses ``block_matches_stage`` /
-``derive_mako_from_stage`` from ``jenkins/scripts/cbts/blocks.py`` to
+``stage_mako`` from ``jenkins/scripts/cbts/blocks.py`` to
 determine each family's actual (mako-filtered) test set -- the same matching
 ``trt-test-db`` performs at runtime via
 ``jenkins/L0_Test.groovy::getMakoArgsFromStageName`` -- so families that
@@ -65,8 +65,8 @@ sys.path.insert(
         'cbts'))
 from cbts.blocks import block_matches_stage  # noqa: E402
 from cbts.blocks import (TARGET_SHARD_SECONDS, Stage, YAMLIndex,
-                         derive_mako_from_stage, estimate_entries_duration,
-                         load_durations, stage_key_for_split)
+                         estimate_entries_duration, load_durations,
+                         stage_key_for_split, stage_mako)
 
 # Safety ceiling against a corrupted/stale .test_durations blowing up shard
 # counts. The per-shard target (TARGET_SHARD_SECONDS) and the duration
@@ -131,7 +131,9 @@ def _dynamic_split_counts(specs, yaml_index, durations):
             # The -k_of_N suffix ties each shard to a build slot, so the split
             # count is part of the stage's schedule and is never resized.
             continue
-        mako = derive_mako_from_stage(f"{spec['name']}-1")
+        # Same mako CBTS gives the family's shards, `cpu` included: a block
+        # conditioned on `cpu` must count only toward the arch it runs on.
+        mako = stage_mako(f"{spec['name']}-1", spec['arch'])
         stage = Stage(name=spec['name'],
                       yaml_stem=spec['testDB'],
                       cpu_arch='',
