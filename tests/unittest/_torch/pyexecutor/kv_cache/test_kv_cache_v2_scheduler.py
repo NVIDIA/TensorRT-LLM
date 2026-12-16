@@ -1901,6 +1901,31 @@ class TestKVPagesLostToAFailedRemoteLevel:
         assert failed is lost and "failed remote cache level" in message
         assert sched.take_lost_kv_requests() == []
 
+    @pytest.mark.parametrize("enabled", [False, True], ids=["python", "native"])
+    def test_generation_prefix_preserves_lost_kv_error(self, monkeypatch, enabled: bool) -> None:
+        monkeypatch.setenv("TLLM_V2_GEN_HOST_CPP", str(int(enabled)))
+        manager = make_kv_cache_manager(try_allocate_generation_fn=self._lose_pages_of(2))
+        manager.max_beam_width = 1
+        scheduler = make_scheduler(
+            manager, max_batch_size=4, max_num_tokens=6, enable_recompute_pause=False
+        )
+        results = _observe_native_prefix(scheduler, enabled)
+        requests = [_make_native_prefix_request(rid, 1) for rid in range(4)]
+
+        output = scheduler.schedule_request(requests, set())
+
+        assert results == ([(1, 2, 2)] if enabled else [])
+        assert ids(output.generation_requests) == [0, 1, 3]
+        assert not output.paused_requests
+        assert not output.recompute_paused_requests
+        [(failed, message)] = scheduler.take_lost_kv_requests()
+        assert failed is requests[2] and "failed remote cache level" in message
+        assert not scheduler.take_lost_kv_requests()
+        assert manager.try_allocate_generation.call_args_list == [call(req) for req in requests]
+        manager.flush_deferred_closes.assert_not_called()
+        manager.suspend_request.assert_not_called()
+        manager.preempt_request.assert_not_called()
+
     def test_no_further_victim_is_taken_once_the_pages_are_known_lost(self):
         """The first resume found no room; the one after a victim made room read the dead level."""
         calls = []
