@@ -1556,14 +1556,15 @@ def dsv4_route_nvfp4_quant(
     ):
         return ids, weights, x_fp4.view(torch.uint8), x_sf, tables
     if num_tokens > 0:
-        # High-M V4 uses a separate quantization CTA. Four-way Split-K uses the CuTe path.
+        # High-M V4 uses a separate quantization CTA. CuTe is faster for the combined
+        # M=1280 two-partial gate and RouteQuant when it also writes shared-expert MXFP8.
         split_stride = logits.stride(0) if logits.ndim == 3 else 0
         row_stride = logits.stride(-2)
         high_sm103 = (
             native_sm103
             and 1280 <= num_tokens <= 1536
             and (num_experts, hidden_size, top_k) == (384, 5120, 6)
-            and splits in (1, 2)
+            and (splits == 1 or (splits == 2 and mxfp8 is None))
             and logits.stride(-1) == 1
             and split_stride % 4 == row_stride % 4 == 0
             and logits.data_ptr() % 16 == 0

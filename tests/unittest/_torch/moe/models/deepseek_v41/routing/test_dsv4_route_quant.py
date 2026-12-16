@@ -72,18 +72,24 @@ def _assert_equal(actual, expected):
 
 
 @pytest.mark.parametrize(
-    ("num_tokens", "use_partials", "with_mx", "pdl"),
+    ("num_tokens", "use_partials", "with_mx", "pdl", "expect_native"),
     [
-        (768, True, True, True),
-        (768, False, True, True),
-        (1024, True, True, True),
-        (1280, True, False, False),
-        (1536, False, True, True),
+        (768, True, True, True, False),
+        (768, False, True, True, False),
+        (1024, True, False, False, False),
+        (1280, True, False, False, True),
+        (1280, True, True, True, False),
+        (1536, False, True, True, True),
     ],
 )
 @torch.inference_mode()
 def test_sm103_high_m_route_quant_v4_bitwise_and_graph(
-    num_tokens: int, use_partials: bool, with_mx: bool, pdl: bool, monkeypatch: pytest.MonkeyPatch
+    num_tokens: int,
+    use_partials: bool,
+    with_mx: bool,
+    pdl: bool,
+    expect_native: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Check opt-in dispatch, CuTe fallback and bitwise parity after CUDA Graph replay."""
     from tensorrt_llm._torch.custom_ops.router_logit_partials import (
@@ -169,7 +175,7 @@ def test_sm103_high_m_route_quant_v4_bitwise_and_graph(
     x[2, :32] = 1
     graph.replay()
     expected = run(native=False)
-    assert native_calls == ([True, True] if num_tokens >= 1280 else [])
+    assert native_calls == ([True, True] if expect_native else [])
 
     _assert_equal(actual, expected)
     assert torch.equal(actual[1].view(torch.int32), expected[1].view(torch.int32))
@@ -187,7 +193,7 @@ def test_sm103_high_m_route_quant_v4_bitwise_and_graph(
         )
         assert not native_calls
 
-    if num_tokens == 1280:
+    if num_tokens == 1280 and not with_mx:
         # Isolate the split guard from the row guard. Only the last two partials carry logits.
         parts = torch.zeros((4, *logits.shape), device=x.device, dtype=torch.float32)
         parts[2:].normal_()
