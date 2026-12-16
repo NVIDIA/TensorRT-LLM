@@ -31,6 +31,7 @@ MegaMoE quant method builds); the block scales are viewed flat per expert.
 from __future__ import annotations
 
 import time
+import weakref
 from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
 import torch
@@ -42,8 +43,10 @@ SM107_RUNGS = (32, 64, 128, 192, 256, 384, 512, 1024, 4096)
 #: The SM107 kernel's expert-id dtype.
 TOPK_DTYPE = torch.int32
 
-# Workspace variant sets already primed in this process (see ``_prime``).
-_PRIMED: set = set()
+# A new workspace may reuse a retired buffer's address. Only live storage shares primed variants.
+_PRIMED: weakref.WeakKeyDictionary[
+    torch.UntypedStorage, set[tuple[tuple[int, ...], int, int, tuple[int, ...]]]
+] = weakref.WeakKeyDictionary()
 
 
 class MegaMoeBucket(NamedTuple):
@@ -412,19 +415,20 @@ def _prime(
     staged steps launch the router-mapped MegaMoE variant: every ``routes_adaptive`` bucket builds
     both MegaMoE variants (derived from ``ws``, leaving ``live``'s staged buffers intact).
     """
+    storage = ws.buckets[0].shared_workspace.untyped_storage()
+    primed = _PRIMED.setdefault(storage, set())
     has_adaptive = int(ws.adaptive_route_experts) > 0
     num_slots = int(ws.ep_size * ws.num_local_experts) if has_adaptive else 0
     primed_adaptive = tuple(
         bucket.max_tokens for bucket in ws.buckets if has_adaptive and bucket.routes_adaptive
     )
     key = (
-        int(ws.buckets[0].shared_workspace.data_ptr()),
         tuple(bucket.max_tokens for bucket in ws.buckets),
         int(ws.adaptive_route_experts),
         num_slots,
         primed_adaptive,
     )
-    if key in _PRIMED:
+    if key in primed:
         return
     t0 = time.perf_counter()
     device = ws.buckets[0].combine_output.device
@@ -461,7 +465,7 @@ def _prime(
             launched += 1
     if route_kwargs is not None and not adaptive_kwargs and device.type == "cuda":
         torch.cuda.synchronize(device)
-    _PRIMED.add(key)
+    primed.add(key)
     if ws.ep_rank == 0:
         logger.info(f"MegaMoE primed {launched} bucket variants in {time.perf_counter() - t0:.1f}s")
 
