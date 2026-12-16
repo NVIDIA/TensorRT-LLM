@@ -76,32 +76,118 @@ SUPPORTED_WORLDS = (4, 8)
 #:   24 -> 107 CTAs (1 tail CTA of 16 cols, v4.b32 16B Lamport, 3 vecs/CTA/row)
 #:   32 ->  80 CTAs (uniform, v4.b32 16B Lamport, 4 vecs/CTA/row)
 #:   40 ->  64 CTAs (uniform, v4.b32 16B Lamport, 5 vecs/CTA/row)
-SUPPORTED_COLS_PER_CTA = (20, 24, 32, 40)
+#:   48 ->  54 CTAs (1 tail CTA of 16 cols, v4.b32 16B Lamport, 6 vecs/CTA/row)
+#:   56 ->  46 CTAs (1 tail CTA of 40 cols, v4.b32 16B Lamport, 7 vecs/CTA/row)
+#:   64 ->  40 CTAs (uniform, v4.b32 16B Lamport, 8 vecs/CTA/row)
+SUPPORTED_COLS_PER_CTA = (20, 24, 32, 40, 48, 56, 64)
 DEFAULT_COLS_PER_CTA = {768: 20, 1536: 20}
 DEFAULT_COLS_PER_GROUP = {
     (768, 20): 2,   # 128 CTAs x 320 threads (10 warps), 1 reg + 1 smem col
     (768, 24): 2,
     (768, 32): 2,
     (768, 40): 2,
+    (768, 48): 6,   # 54 CTAs x 256 threads (8 warps)
+    (768, 56): 7,   # 46 CTAs x 256 threads (8 warps)
+    (768, 64): 8,   # 40 CTAs x 256 threads (8 warps)
     (1536, 20): 4,  # 128 CTAs x 320 threads (10 warps), 2 reg + 2 smem cols
     (1536, 24): 3,
     (1536, 32): 4,
     (1536, 40): 4,
+    (1536, 48): 6,  # 54 CTAs x 512 threads (16 warps)
+    (1536, 56): 7,  # 46 CTAs x 512 threads (16 warps)
+    (1536, 64): 8,  # 40 CTAs x 512 threads (16 warps)
 }
 DEFAULT_SMEM_COLS = {
     (768, 20): 1,   # 15 KB SMEM/CTA -> 30 KB at 2 CTAs/SM
     (768, 24): 0,
     (768, 32): 0,
     (768, 40): 0,
+    (768, 48): 0,
+    (768, 56): 0,
+    (768, 64): 0,
     (1536, 20): 2,  # 30 KB SMEM/CTA -> 60 KB at 2 CTAs/SM
     (1536, 24): 0,
     (1536, 32): 2,
     (1536, 40): 2,
+    (1536, 48): 0,
+    (1536, 56): 0,
+    (1536, 64): 0,
 }
 DEFAULT_EARLY = {768: False, 1536: True}
 DEFAULT_MIN_BLOCKS = {768: 2, 1536: 2}
 #: Default-off modeling.py integration switch name (documented for Main Session wiring).
 TEP_GEMV_AR_ENV = "TRTLLM_QWEN4_EXP_TEP_GEMV_AR"
+#: Default-off Wave-4 Track W4-C2 fast geometry switch (`=1` opts into low-SM-footprint zero-SMEM
+#: 4-warp/8-warp geometry so W2-A First2ClusterV8 co-schedules directly alongside polling CTAs).
+TEP_GEMV_AR_FAST_ENV = "TRTLLM_QWEN4_EXP_TEP_GEMV_AR_FAST"
+#: Silicon-tuned W4-C2 fast profiles per K:
+#:   `(cols_per_cta, cols_per_group, smem_cols, early, min_blocks, m1_early)`
+#:   - K=768  (TEP8): C=20 (128 CTAs), cpg=5 (4 warps=128 thr), sm=0, post-scatter (M>=2) / early (M=1), mb=1
+#:   - K=1536 (TEP4): C=20 (128 CTAs), cpg=5 (8 warps=256 thr), sm=0, post-scatter (M>=2) / early (M=1), mb=1
+#: Preserves full 128-CTA HBM bandwidth (no isolated GEMV starvation) while cutting per-CTA SM
+#: footprint from 10 warps + 15-30 KB SMEM + mb=2 down to 4-8 warps + 0 KB weight SMEM + mb=1.
+FAST_PROFILES = {
+    768: (20, 5, 0, False, 1, True),
+    1536: (20, 5, 0, False, 1, True),
+}
+
+
+def tep_gemv_ar_fast_enabled() -> bool:
+    """Whether `TRTLLM_QWEN4_EXP_TEP_GEMV_AR_FAST=1` is opted in (default OFF)."""
+    return os.environ.get(TEP_GEMV_AR_FAST_ENV, "0").strip().lower() not in (
+        "",
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def resolve_gemv_ar_config(
+    k: int,
+    *,
+    use_pdl: bool,
+    early: bool | None = None,
+    cols_per_cta: int | None = None,
+    cols_per_group: int | None = None,
+    smem_cols: int | None = None,
+    min_blocks: int | None = None,
+    fast: bool | None = None,
+) -> tuple[int, int, int, bool, int, bool]:
+    """Resolve `(cols_per_cta, cols_per_group, smem_cols, early, min_blocks, m1_early)`.
+
+    When `TRTLLM_QWEN4_EXP_TEP_GEMV_AR_FAST` is unset/0 (`fast=False`), preserves the exact legacy
+    defaults byte-for-byte. When `fast=True` and `cols_per_cta` is not explicitly overridden, uses
+    `FAST_PROFILES[k]` while still honoring any explicit kwarg overrides.
+    """
+    use_fast = tep_gemv_ar_fast_enabled() if fast is None else bool(fast)
+    env_c = os.environ.get("TRTLLM_QWEN4_EXP_TEP_GEMV_AR_COLS", "").strip()
+    if use_fast and cols_per_cta is None and not env_c:
+        f_cols, f_cpg, f_sm, f_early, f_mb, f_m1_early = FAST_PROFILES[k]
+        res_cols = f_cols
+        res_cpg = f_cpg if cols_per_group is None else int(cols_per_group)
+        res_sm = f_sm if smem_cols is None else int(smem_cols)
+        res_early = use_pdl and (f_early if early is None else bool(early))
+        res_mb = max(1, f_mb if min_blocks is None else int(min_blocks))
+        res_m1_early = use_pdl and (f_m1_early if early is None else bool(early))
+        return res_cols, res_cpg, res_sm, res_early, res_mb, res_m1_early
+
+    res_early = use_pdl and (DEFAULT_EARLY[k] if early is None else bool(early))
+    if cols_per_cta is None:
+        res_cols = int(env_c) if env_c else DEFAULT_COLS_PER_CTA[k]
+    else:
+        res_cols = int(cols_per_cta)
+    assert res_cols in SUPPORTED_COLS_PER_CTA, (
+        f"unsupported cols_per_cta={res_cols}, expected {SUPPORTED_COLS_PER_CTA}"
+    )
+    res_cpg = DEFAULT_COLS_PER_GROUP[(k, res_cols)] if cols_per_group is None else int(cols_per_group)
+    res_sm = DEFAULT_SMEM_COLS[(k, res_cols)] if smem_cols is None else int(smem_cols)
+    if min_blocks is None:
+        res_mb = DEFAULT_MIN_BLOCKS[k] if res_cols == DEFAULT_COLS_PER_CTA[k] else 1
+    else:
+        res_mb = int(min_blocks)
+    res_mb = max(1, res_mb)
+    return res_cols, res_cpg, res_sm, res_early, res_mb, res_early
 
 
 def _lamport_vec_for_cols(cols_per_cta: int) -> int:
@@ -988,6 +1074,7 @@ class TepGemvLamportAr:
     state: torch.Tensor
     fns: dict
     mnnvl_mem: object = None
+    m1_early: bool = False
 
     @property
     def grid_ctas(self) -> int:
@@ -1061,29 +1148,15 @@ def build(
     assert dist.is_initialized() and dist.get_world_size() == world and dist.get_rank() == rank
 
     use_pdl = bool(use_pdl) and get_env_enable_pdl()
-    if early is None:
-        early = DEFAULT_EARLY[k]
-    early = use_pdl and bool(early)
-
-    if cols_per_cta is None:
-        env_c = os.environ.get("TRTLLM_QWEN4_EXP_TEP_GEMV_AR_COLS", "").strip()
-        cols_per_cta = int(env_c) if env_c else DEFAULT_COLS_PER_CTA[k]
-    cols_per_cta = int(cols_per_cta)
-    assert cols_per_cta in SUPPORTED_COLS_PER_CTA, (
-        f"unsupported cols_per_cta={cols_per_cta}, expected {SUPPORTED_COLS_PER_CTA}"
+    cols_per_cta, cols_per_group, smem_cols, early, min_blocks, m1_early = resolve_gemv_ar_config(
+        k,
+        use_pdl=use_pdl,
+        early=early,
+        cols_per_cta=cols_per_cta,
+        cols_per_group=cols_per_group,
+        smem_cols=smem_cols,
+        min_blocks=min_blocks,
     )
-
-    if cols_per_group is None:
-        cols_per_group = DEFAULT_COLS_PER_GROUP[(k, cols_per_cta)]
-    cols_per_group = int(cols_per_group)
-
-    if smem_cols is None:
-        smem_cols = DEFAULT_SMEM_COLS[(k, cols_per_cta)]
-    smem_cols = int(smem_cols)
-
-    if min_blocks is None:
-        min_blocks = DEFAULT_MIN_BLOCKS[k] if cols_per_cta == DEFAULT_COLS_PER_CTA[k] else 1
-    min_blocks = max(1, int(min_blocks))
 
     dev = torch.device("cuda", torch.cuda.current_device())
     sms = int(torch.cuda.get_device_properties(dev).multi_processor_count)
@@ -1096,7 +1169,7 @@ def build(
         )
 
     _check_rank_config_agreement(
-        (k, world, cols_per_cta, cols_per_group, smem_cols, use_pdl, early, min_blocks, sms),
+        (k, world, cols_per_cta, cols_per_group, smem_cols, use_pdl, early, m1_early, min_blocks, sms),
         world,
         "bf16_gemv_lamport_ar",
     )
@@ -1126,7 +1199,7 @@ def build(
                 cols_per_group=cols_per_group,
                 smem_cols=smem_cols,
                 use_pdl=use_pdl,
-                early=early,
+                early=m1_early if m == 1 else early,
                 min_blocks=min_blocks,
             )
         torch.cuda.synchronize(dev)
@@ -1158,6 +1231,7 @@ def build(
         state=state,
         fns=fns,
         mnnvl_mem=mnnvl_mem,
+        m1_early=m1_early,
     )
 
 

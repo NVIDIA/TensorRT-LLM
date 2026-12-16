@@ -1083,6 +1083,10 @@ class TepNvlsGemvAr:
     m1_counters: torch.Tensor | None = None
     m1_cols_per_cta: int = 0
     workspace_bytes: int = 0
+    cols_per_group: int = 0
+    smem_cols: int = 0
+    min_blocks: int = 1
+    m1_early: bool = False
 
     @property
     def grid_ctas(self) -> int:
@@ -1356,18 +1360,20 @@ def build_gemv_ar(
     assert dist.is_initialized() and dist.get_world_size() == world and dist.get_rank() == rank
 
     use_pdl = bool(use_pdl) and get_env_enable_pdl()
-    if early is None:
-        early = _t5.DEFAULT_EARLY[k]
-    early = use_pdl and bool(early)
-    if cols_per_cta is None:
-        cols_per_cta = _t5.DEFAULT_COLS_PER_CTA[k]
-    cols_per_cta = int(cols_per_cta)
-    assert cols_per_cta in _t5.SUPPORTED_COLS_PER_CTA, cols_per_cta
-    cpg = _t5.DEFAULT_COLS_PER_GROUP[(k, cols_per_cta)]
-    sc = _t5.DEFAULT_SMEM_COLS[(k, cols_per_cta)]
-    mb = _t5.DEFAULT_MIN_BLOCKS[k] if cols_per_cta == _t5.DEFAULT_COLS_PER_CTA[k] else 1
+    use_fast = _t5.tep_gemv_ar_fast_enabled() and cols_per_cta is None and not os.environ.get(
+        "TRTLLM_QWEN4_EXP_TEP_GEMV_AR_COLS", ""
+    ).strip()
+    cols_per_cta, cpg, sc, early, mb, m1_early = _t5.resolve_gemv_ar_config(
+        k,
+        use_pdl=use_pdl,
+        early=early,
+        cols_per_cta=cols_per_cta,
+        fast=use_fast,
+    )
     if use_m1_c24 is None:
-        use_m1_c24 = (k == 1536) and (cols_per_cta == 20)
+        # In W4-C2 fast mode, the single low-footprint C=20 cpg=5 sm=0 (early=True at M=1) slice
+        # beats the disjoint C=24 M=1 slice on TEP4 (+3.2 us / 48L) while avoiding a 2nd arena slice.
+        use_m1_c24 = (not use_fast) and (k == 1536) and (cols_per_cta == 20)
 
     dev = torch.device("cuda", torch.cuda.current_device())
     sms = int(torch.cuda.get_device_properties(dev).multi_processor_count)
@@ -1379,7 +1385,7 @@ def build_gemv_ar(
         )
 
     _finar._check_rank_config_agreement(
-        (k, world, cols_per_cta, cpg, sc, use_pdl, early, mb, bool(use_m1_c24), sms),
+        (k, world, cols_per_cta, cpg, sc, use_pdl, early, m1_early, mb, bool(use_m1_c24), sms),
         world,
         "nvls_gemv_ar",
     )
@@ -1432,7 +1438,7 @@ def build_gemv_ar(
                     cols_per_group=cpg,
                     smem_cols=sc,
                     use_pdl=use_pdl,
-                    early=early,
+                    early=m1_early if m == 1 else early,
                     min_blocks=mb,
                 )
         torch.cuda.synchronize(dev)
@@ -1464,6 +1470,10 @@ def build_gemv_ar(
         m1_counters=m1_counters,
         m1_cols_per_cta=24 if use_m1_c24 else 0,
         workspace_bytes=total_bytes,
+        cols_per_group=cpg,
+        smem_cols=sc,
+        min_blocks=mb,
+        m1_early=m1_early,
     )
 
 
