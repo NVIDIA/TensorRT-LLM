@@ -15,6 +15,7 @@
 
 import inspect
 from dataclasses import replace
+from weakref import WeakValueDictionary
 
 import torch
 from packaging.version import Version
@@ -95,7 +96,12 @@ def _b12x_descriptor(quant: str, doc: str) -> MoEImplDescriptor:
 # scheduler runs the chunks of a multi-chunk forward on one stream and copies
 # every chunk but the last out of it -- the trailing ``torch.cat`` copies that
 # one -- because the leaves declare ``run_moe_reuses_buffers``.
-_SHARED_MOE_OUTPUT_BUF: dict = {}
+# Weak values let live wrappers and any retained output views keep each shared
+# tensor alive, so the pool drops an entry automatically once all strong
+# references are gone.
+_SHARED_MOE_OUTPUT_BUF: WeakValueDictionary[tuple[int, int, torch.dtype, str], torch.Tensor] = (
+    WeakValueDictionary()
+)
 
 # ActivationType -> b12x activation string. b12x currently exposes "relu2"
 # (Nemotron-style x * relu(x)) and "silu" (SwiGLU-style x * silu(gate)).

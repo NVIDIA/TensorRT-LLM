@@ -458,6 +458,8 @@ class _FP8QueryTactic(NamedTuple):
     max_rows: int | None = None
 
 
+QB_OUT_FEATURES, QB_IN_FEATURES = 32768, 1280
+
 # Curated Low-M / Mid-M / High-M FP8 Q-B persistent CuTe DSL tactics.
 # Indices are stable for AutoTuner JSON cache serialization (append-only).
 _FP8_QUERY_TACTICS: tuple[_FP8QueryTactic, ...] = (
@@ -474,7 +476,10 @@ _FP8_QUERY_TACTICS: tuple[_FP8QueryTactic, ...] = (
     _FP8QueryTactic((256, 256), (2, 1), 4, True, False, 0, 0, min_rows=1024),
     _FP8QueryTactic((256, 256), (2, 1), 8, False, False, 0, 0, min_rows=4096),
     _FP8QueryTactic((256, 192), (4, 1), 32, False, False, 0, 0, min_rows=4096),
+    _FP8QueryTactic((256, 192), (2, 2), b_evict_first=True, min_rows=1024, max_rows=2048),
 )
+_HIGH_QUERY_TACTIC_INDEX = 11
+_TMEM_A_TACTIC_INDEX = -2
 
 
 def _zero_positions_pre_hook(inputs: list[torch.Tensor]) -> list[torch.Tensor]:
@@ -654,12 +659,26 @@ class FP8QueryGemmRunner(TunableRunner):
     kernel_cache: ClassVar[dict] = _COMPILED
     primes_cached_tactics: ClassVar[bool] = True
 
-    def __init__(self, with_amax: bool, positions_dtype: torch.dtype) -> None:
+    def __init__(
+        self,
+        with_amax: bool,
+        positions_dtype: torch.dtype,
+        *,
+        high_tactic: bool = False,
+        tmem_a: bool = False,
+    ) -> None:
         self.with_amax = with_amax
         self.positions_dtype = positions_dtype
+        self.high_tactic = high_tactic and not with_amax
+        self.tmem_a = tmem_a and not with_amax
 
     def unique_id(self) -> tuple[bool, torch.dtype]:
         return (self.with_amax, self.positions_dtype)
+
+    def tactic_space_key(self) -> tuple[str, ...] | None:
+        if self.tmem_a:
+            return ("sm103_tmem_a_qb",)
+        return ("sm103_high_qb",) if self.high_tactic else None
 
     def get_valid_tactics(
         self, inputs: list[torch.Tensor], profile: OptimizationProfile | None, **kwargs
@@ -675,8 +694,10 @@ class FP8QueryGemmRunner(TunableRunner):
                 continue
             if tactic.tile == (128, 256) and not is_blackwell_datacenter():
                 continue
+            if idx == _HIGH_QUERY_TACTIC_INDEX and not self.high_tactic:
+                continue
             valid.append(idx)
-        return valid
+        return valid + [_TMEM_A_TACTIC_INDEX] if self.tmem_a else valid
 
     def forward(
         self,
@@ -696,6 +717,14 @@ class FP8QueryGemmRunner(TunableRunner):
             )
             if self.with_amax and amax is None:
                 amax = torch.zeros(1, dtype=torch.int32, device=activation.device)
+        if tactic == _TMEM_A_TACTIC_INDEX:
+            from .qb_tmem_a_sm103 import run_qb_tmem_a_sm103
+
+            if self.tmem_a and amax is None and run_qb_tmem_a_sm103(inputs, quant_q):
+                return True
+            tactic = -1
+        if tactic == _HIGH_QUERY_TACTIC_INDEX and (not self.high_tactic or amax is not None):
+            tactic = -1
         if tactic == -1:
             tile = _fp8_query_tile(m, n)
             cluster = (tile[0] // 128, 1)
@@ -791,11 +820,28 @@ def fp8_query_gemm(
             use_sm107_mma=use_sm107_mma,
             output_padded_rows=output_padded_rows,
         )
+    sm103_qb = (
+        amax is None
+        and (n, k) == (QB_OUT_FEATURES, QB_IN_FEATURES)
+        and torch.cuda.get_device_capability(activation.device) == (10, 3)
+    )
+    # Every multicast cluster needs two live M tiles.
+    tmem_a = (
+        sm103_qb
+        and m >= 16384
+        and triton.cdiv(m, 128) % 2 == 0
+        and all(
+            t.data_ptr() % 16 == 0
+            for t in (activation, activation_scale, weight, weight_scale, quant_q, cos_sin)
+        )
+    )
+    runner = FP8QueryGemmRunner(
+        amax is not None, positions.dtype, high_tactic=sm103_qb and 1024 <= m <= 2048, tmem_a=tmem_a
+    )
     if tune is None:
         from tensorrt_llm._torch.modules.linear import _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE
 
         tune = _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE.get() or AutoTuner.get().is_tuning_mode
-    runner = FP8QueryGemmRunner(amax is not None, positions.dtype)
     inputs = [activation, activation_scale, weight, weight_scale, alpha, positions, cos_sin]
     tuner = AutoTuner.get()
     if tune:
@@ -804,9 +850,12 @@ def fp8_query_gemm(
                 CSA2_FP8_QUERY_AUTOTUNED_OP, [runner], runner.tuning_config, inputs
             )
     else:
+        cached_runners: list[TunableRunner] = (
+            [runner, FP8QueryGemmRunner(False, positions.dtype)] if tmem_a else [runner]
+        )
         hit, _, tactic, _ = tuner.profiling_cache.search_cache(
             CSA2_FP8_QUERY_AUTOTUNED_OP,
-            [runner],
+            cached_runners,
             tuple(t.shape for t in inputs),
             runner.tuning_config,
             apply_map_to_tuning_buckets=False,

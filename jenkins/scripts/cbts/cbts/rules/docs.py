@@ -17,7 +17,13 @@ from __future__ import annotations
 
 from typing import Optional
 
-from cbts.blocks import Stage, YAMLIndex, _entry_target, _target_in_filter_subtree
+from cbts.blocks import (
+    Stage,
+    YAMLIndex,
+    _entry_ignores_path,
+    _entry_target,
+    _target_in_filter_subtree,
+)
 
 from ._helpers import resolve_affected_stages, stages_by_yaml_stem
 from .base import PRInputs, Rule, RuleResult
@@ -70,7 +76,10 @@ class DocsRule(Rule):
                 target = _entry_target(raw)
                 if any(
                     _target_in_filter_subtree(target, path)
-                    or _target_in_filter_subtree(path, target)
+                    or (
+                        _target_in_filter_subtree(path, target)
+                        and not _entry_ignores_path(raw, path)
+                    )
                     for path in _DOCS_CPU_TEST_PATHS
                 ):
                     entries.setdefault(target, set()).add(raw)
