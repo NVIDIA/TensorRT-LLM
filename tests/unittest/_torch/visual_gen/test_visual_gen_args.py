@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from pydantic import ValidationError
 
-from tensorrt_llm.visual_gen import DeCoQuantAttentionConfig
+from tensorrt_llm.visual_gen import DeCoQuantAttentionConfig, PlpQuantAttentionConfig
 from tensorrt_llm.visual_gen.args import (
     AttentionConfig,
     CacheDiTConfig,
@@ -467,6 +467,48 @@ class TestAttentionConfigQuantValidation:
                 None,
                 "does not support qk_dtype='mxfp8' with v_dtype='nvfp4'",
             ),
+            (
+                "TRTLLM",
+                100,
+                dict(algorithm="plpa_attention", qk_dtype="nvfp4"),
+                None,
+                "PLPA attention .* is a CUTEDSL backend option",
+            ),
+            (
+                "CUTEDSL",
+                100,
+                dict(algorithm="plpa_attention"),
+                None,
+                r"plpa_attention\.qk_dtype\s+Field required",
+            ),
+            (
+                "CUTEDSL",
+                100,
+                dict(algorithm="plpa_attention", qk_dtype="mxfp8"),
+                None,
+                "Input should be 'nvfp4' or 'fp8'",
+            ),
+            (
+                "CUTEDSL",
+                100,
+                dict(algorithm="plpa_attention", qk_dtype="fp8", v_dtype="nvfp4"),
+                None,
+                "Input should be 'fp8'",
+            ),
+            (
+                "CUTEDSL",
+                100,
+                dict(algorithm="plpa_attention", qk_dtype="fp8", long=True),
+                None,
+                r"plpa_attention\.long\s+Extra inputs are not permitted",
+            ),
+            (
+                "CUTEDSL",
+                100,
+                dict(algorithm="plpa_attention", qk_dtype="nvfp4"),
+                SkipSoftmaxAttentionConfig(threshold_scale_factor=0.3),
+                "PLPA attention does not compose with sparse_attention",
+            ),
         ],
         ids=[
             "sage_int8_on_sm103",
@@ -503,6 +545,12 @@ class TestAttentionConfigQuantValidation:
             "deco_mxfp8_too_many_channels",
             "deco_mxfp8_wide_term_with_unset_partner",
             "deco_mxfp8_with_nvfp4_v",
+            "plpa_other_backend",
+            "plpa_without_qk_dtype",
+            "plpa_other_qk_dtype",
+            "plpa_other_v_dtype",
+            "plpa_other_field",
+            "plpa_sparse_attention",
         ],
     )
     def test_algorithm_config_rejections(self, backend, sm_ver, quant, sparse, match):
@@ -510,7 +558,8 @@ class TestAttentionConfigQuantValidation:
         backend of its kernels: SageAttention int8 or fp8 Q/K with block sizes of at least 1 on
         TRTLLM; VC-Attention bf16 or fp8 Q/K with fp8 V and the repair budget on TRTLLM and
         Blackwell, never with a sparse algorithm; DeCo-Attention nvfp4 Q/K with fp8 or nvfp4 V
-        on CUTEDSL, never with a sparse algorithm."""
+        on CUTEDSL, never with a sparse algorithm; PLPA attention a named nvfp4 or fp8 Q/K
+        format with fp8 V on CUTEDSL, never with a sparse algorithm."""
         with patch("tensorrt_llm.visual_gen.args.get_sm_version", return_value=sm_ver):
             with pytest.raises(ValidationError, match=match):
                 AttentionConfig(
@@ -595,6 +644,37 @@ class TestAttentionConfigQuantValidation:
         assert (
             VisualGenArgs.model_validate_json(args.model_dump_json()).attention_config == attention
         )
+
+    @pytest.mark.parametrize(
+        "recipe",
+        [
+            pytest.param(dict(qk_dtype="nvfp4"), id="nvfp4"),
+            pytest.param(dict(qk_dtype="fp8", v_dtype="fp8", ignore=["*.self_attn"]), id="fp8"),
+        ],
+    )
+    def test_supported_quant_config_plpa_attention(self, recipe: dict) -> None:
+        """PLPA attention takes its Q/K format, which has no default, and the exclusions; both
+        round-trip through the YAML mapping."""
+        attention = AttentionConfig(
+            backend="CUTEDSL", quant_attention_config=PlpQuantAttentionConfig(**recipe)
+        )
+        from_mapping = AttentionConfig(
+            backend="CUTEDSL", quant_attention_config=dict(algorithm="plpa_attention", **recipe)
+        )
+
+        q_config = attention.quant_attention_config
+        assert type(q_config) is PlpQuantAttentionConfig
+        assert (q_config.qk_dtype, q_config.v_dtype) == (recipe["qk_dtype"], "fp8")
+        assert from_mapping == attention
+        assert AttentionConfig(**attention.model_dump()) == attention
+        assert AttentionConfig(**attention.model_dump(exclude_defaults=True)) == attention
+        assert AttentionConfig(**attention.model_dump(exclude_unset=True)) == attention
+        args = VisualGenArgs(attention_config=attention)
+        assert (
+            VisualGenArgs.model_validate_json(args.model_dump_json()).attention_config == attention
+        )
+        with pytest.raises(ValidationError, match=r"qk_dtype\s+Field required"):
+            PlpQuantAttentionConfig()
 
     @pytest.mark.parametrize("smoothing", ["smooth_k", "smooth_v"])
     @pytest.mark.parametrize("backend", ["TRTLLM", "CUTEDSL", "CUDNN", "FLASHINFER", "VANILLA"])

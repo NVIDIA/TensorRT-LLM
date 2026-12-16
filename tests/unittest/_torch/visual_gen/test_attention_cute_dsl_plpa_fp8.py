@@ -13,13 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """FP8 PLPA attention, short and long kernel: the CuTe DSL kernels against FP64 attention on the
-same BF16 operands."""
+same BF16 operands, and the choice between the two kernels."""
 
 import math
 
 import pytest
 import torch
 
+from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plpa import fp8 as plpa_fp8
 from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plpa.fp8 import (
     cute_dsl_fmha_plpa_fp8_fwd,
 )
@@ -176,6 +177,59 @@ def test_batch_entries_are_independent(long) -> None:
         cute_dsl_fmha_plpa_fp8_fwd(q[b : b + 1], k[b : b + 1], v[b : b + 1], single, long=long)
         torch.cuda.synchronize()
         assert torch.equal(single[0], out[b])
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "arch, min_work",
+    [
+        ("sm_103a", plpa_fp8.LONG_MIN_WORK_SM103),
+        ("sm_100a", plpa_fp8.LONG_MIN_WORK),
+        ("sm_107a", plpa_fp8.LONG_MIN_WORK),
+    ],
+)
+def test_long_kernel_starts_at_the_work_of_the_architecture(monkeypatch, arch, min_work) -> None:
+    """The work from which the long kernel runs follows the GPU architecture, which is read
+    once per device."""
+    queried = []
+
+    def gpu_arch(device):
+        queried.append(device)
+        return arch
+
+    monkeypatch.setattr(plpa_fp8, "_get_gpu_arch", gpu_arch)
+    monkeypatch.setattr(plpa_fp8, "_LONG_MIN_WORK", {})
+    device = torch.device("cuda", 0)
+    assert plpa_fp8._long_min_work(device) == min_work
+    assert plpa_fp8._long_min_work(device) == min_work
+    assert queried == [device]
+
+
+@pytest.mark.parametrize("long", KERNELS, ids=_kernel_id)
+def test_unnamed_kernel_follows_the_work(long, monkeypatch) -> None:
+    """A call that names no kernel runs the long one when the work of a batch entry (query
+    heads x queries x keys) reaches the start of the long kernel on its GPU, and the short one
+    below that."""
+    _require_blackwell()
+    q, k, v = _inputs("gaussian", 3, 257, 129, 6, 2, seed=11)
+    work = q.shape[2] * q.shape[1] * k.shape[1]
+    monkeypatch.setattr(plpa_fp8, "_LONG_MIN_WORK", {q.device: work if long else work + 1})
+    picked = []
+    kernel = plpa_fp8._kernel
+
+    def recording(long):
+        picked.append(long)
+        return kernel(long)
+
+    monkeypatch.setattr(plpa_fp8, "_kernel", recording)
+    outputs = []
+    for named in (None, long):
+        out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
+        cute_dsl_fmha_plpa_fp8_fwd(q, k, v, out, long=named)
+        torch.cuda.synchronize()
+        outputs.append(out)
+    assert picked == [long, long]
+    assert torch.equal(outputs[0], outputs[1])
 
 
 def test_runs_inside_a_compiled_function() -> None:

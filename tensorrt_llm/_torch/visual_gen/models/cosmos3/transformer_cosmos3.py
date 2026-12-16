@@ -14,7 +14,6 @@
 # limitations under the License.
 
 import math
-import os
 from contextlib import nullcontext
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -88,29 +87,6 @@ def _cosmos3_cute_dsl_backend(quant_attention_config: Optional[Any]) -> str:
             "attention backend VANILLA."
         )
     return "CUTEDSL"
-
-
-COSMOS3_ATTENTION_ENV = "TRTLLM_COSMOS3_ATTENTION"
-# Query heads x queries x keys of one batch entry from which the long FP8 PLPA kernel is the
-# faster of the two: on a B300, and on the other boards.
-PLPA_FP8_LONG_WORK_B300 = 4.0e9
-PLPA_FP8_LONG_WORK = 1.65e10
-
-
-def _plpa_attention_requested() -> str:
-    """The PLPA Attention kernels the environment opts the generation attention into: "PLPA"
-    (NVFP4 operands), "PLPA_FP8" (FP8 operands), or "" for none."""
-    value = os.environ.get(COSMOS3_ATTENTION_ENV, "").strip().upper()
-    if value not in ("", "PLPA", "PLPA_FP8"):
-        raise ValueError(f"{COSMOS3_ATTENTION_ENV} must be unset, PLPA or PLPA_FP8, got {value!r}.")
-    return value
-
-
-def _plpa_fp8_long(device: torch.device, heads: int, queries: int, keys: int) -> bool:
-    """Whether the long FP8 PLPA kernel runs a batch entry of this size on `device`."""
-    on_b300 = "B300" in torch.cuda.get_device_name(device)
-    long_work = PLPA_FP8_LONG_WORK_B300 if on_b300 else PLPA_FP8_LONG_WORK
-    return heads * queries * keys >= long_work
 
 
 def _resolve_cosmos3_cross_attention_backend(
@@ -898,50 +874,9 @@ class Cosmos3CrossAttention(Attention):
             getattr(self.attn, "inner_backend", None), TrtllmAttention
         )
 
-        self._plpa_attention = _plpa_attention_requested()
-        if self._plpa_attention:
-            if self._sequence_parallel or static_fp8 or head_dim != 128:
-                raise ValueError(
-                    f"{COSMOS3_ATTENTION_ENV}={self._plpa_attention} needs unsharded BF16 "
-                    f"attention with head "
-                    f"dimension 128 (sequence parallel: {self._sequence_parallel}, static FP8: "
-                    f"{static_fp8}, head dimension: {head_dim})."
-                )
-
     def apply_qk_norm(self, q: torch.Tensor, k: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """Per-head RMSNorm on 4D tensors [B, S, H, D]."""
         return self.norm_q(q), self.norm_k(k)
-
-    def _full_attention(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        timestep: Optional[torch.Tensor],
-    ) -> torch.Tensor:
-        """Unsharded full attention of [B, S_q, H, D] queries over [B, S_k, H_kv, D] keys and
-        values; returns [B, S_q, H * D]."""
-        if not self._plpa_attention:
-            return self._attn_impl(
-                q, k, v, attention_mask=PredefinedAttentionMask.FULL, timestep=timestep
-            )
-        out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
-        if self._plpa_attention == "PLPA_FP8":
-            from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plpa.fp8 import (
-                cute_dsl_fmha_plpa_fp8_fwd,
-            )
-
-            long = _plpa_fp8_long(q.device, q.shape[2], q.shape[1], k.shape[1])
-            cute_dsl_fmha_plpa_fp8_fwd(q, k, v, out, long)
-            return out.flatten(2)
-        from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plpa.nvfp4 import (
-            cute_dsl_fmha_plpa_fwd,
-            plpa_prepare,
-        )
-
-        inputs = plpa_prepare(q, k, v)
-        cute_dsl_fmha_plpa_fwd(inputs, out)
-        return out.flatten(2)
 
     def _forward_with_text_prefixes(
         self,
@@ -966,11 +901,12 @@ class Cosmos3CrossAttention(Attention):
 
         if all(length == text_lens[0] for length in text_lens):
             text_len = text_lens[0]
-            return self._full_attention(
+            return self._attn_impl(
                 q,
                 torch.cat([k_und[:, :text_len], k], dim=1),
                 torch.cat([v_und[:, :text_len], v], dim=1),
-                timestep,
+                attention_mask=PredefinedAttentionMask.FULL,
+                timestep=timestep,
             )
 
         outputs = []
@@ -983,7 +919,7 @@ class Cosmos3CrossAttention(Attention):
                 else timestep
             )
             outputs.append(
-                self._full_attention(
+                self._attn_impl(
                     q[batch_idx : batch_idx + 1],
                     torch.cat(
                         [
@@ -999,7 +935,8 @@ class Cosmos3CrossAttention(Attention):
                         ],
                         dim=1,
                     ),
-                    timestep_batch,
+                    attention_mask=PredefinedAttentionMask.FULL,
+                    timestep=timestep_batch,
                 )
             )
         return torch.cat(outputs, dim=0)
@@ -1073,7 +1010,13 @@ class Cosmos3CrossAttention(Attention):
             k_all = torch.cat([k_und, k], dim=1).contiguous()
             v_all = torch.cat([v_und, v], dim=1).contiguous()
 
-            out = self._full_attention(q, k_all, v_all, timestep)
+            out = self._attn_impl(
+                q,
+                k_all,
+                v_all,
+                attention_mask=PredefinedAttentionMask.FULL,
+                timestep=timestep,
+            )
 
         return self.to_out[0](out)
 

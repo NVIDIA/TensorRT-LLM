@@ -84,12 +84,16 @@ def get_visual_gen_attention_backend(
             ("vsa") and SOL ("sol_attn") have their own TRTLLM and CUTEDSL classes;
             other algorithms, such as skip-softmax, run in the dense class.
         quant_algorithm: Algorithm of the quantized attention config, if any
-            (``get_quant_algorithm``). DeCo-Attention ("deco_attention") has its own
-            CUTEDSL class; the other recipes, such as VC-Attention, run in the class of
-            their backend.
+            (``get_quant_algorithm``). DeCo-Attention ("deco_attention") and PLPA attention
+            ("plpa_attention") have their own CUTEDSL classes; the other recipes, such as
+            VC-Attention, run in the class of their backend.
 
     Returns:
         Diffusion attention backend class
+
+    Raises:
+        ValueError: for PLPA attention on a backend other than CUTEDSL or with a sparse
+            algorithm, which no class serves.
 
     Backend Selection Guide:
         - "VANILLA": Full support for cross-attention (different Q/KV seq lengths)
@@ -101,13 +105,24 @@ def get_visual_gen_attention_backend(
                  Requires flash-attn package with cute interface
         - "CUTEDSL": CuTe DSL kernels: dense/SkipSoftmax FMHA, VSA or SOL depending on
                      ``sparse_algorithm``. A DeCoQuantAttentionConfig as quant_attention_config
-                     selects DeCo-Attention (NVFP4 Q/K, FP8 or NVFP4 PV).
+                     selects DeCo-Attention (NVFP4 Q/K, FP8 or NVFP4 PV), a
+                     PlpQuantAttentionConfig PLPA attention (NVFP4 or FP8 Q/K, FP8 PV).
         - "CUDNN": cuDNN fused SDPA. Unquantized by default; quant_attention_config
                    selects per-tensor FP8 or block-scaled MXFP8 (Blackwell).
     """
 
     backend_name = backend_name.upper()
 
+    if quant_algorithm == "plpa_attention":
+        if backend_name != "CUTEDSL" or sparse_algorithm is not None:
+            sparse = f" with sparse algorithm '{sparse_algorithm}'" if sparse_algorithm else ""
+            raise ValueError(
+                "PLPA attention (algorithm='plpa_attention') runs on the CUTEDSL backend without "
+                f"a sparse algorithm only, got backend '{backend_name}'{sparse}."
+            )
+        from .cute_dsl import PlpaAttention
+
+        return PlpaAttention
     if sparse_algorithm == "vsa" and backend_name == "TRTLLM":
         from .sparse.vsa.backend import VSATrtllmAttention
 
@@ -302,7 +317,7 @@ def create_attention(
         kwargs["sparse_params"] = sparse_config.to_sparse_params()
 
     # Forward the validated quantization recipe to TRTLLM, cuDNN, FlashInfer, or the dense CuTe DSL
-    # FMHA or DeCo-Attention backend.
+    # FMHA, DeCo-Attention or PLPA attention backend.
     if recipe is not None:
         kwargs["quant_attention_config"] = recipe
     if backend_name == "TRTLLM":

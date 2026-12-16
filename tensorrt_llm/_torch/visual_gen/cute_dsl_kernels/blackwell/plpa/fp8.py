@@ -22,6 +22,9 @@ long   E2M3 (6-bit) queries and keys with a 128-channel rotation, FP16 scores, 1
 Both quantize the operands inside the call: statistics of K and V, packing of Q on the caller's
 stream and of K and V on a second stream, then the attention kernel and, when the last wave of
 work tiles is split among the CTAs, the merge of its partial rows.
+
+A call that names no kernel runs the short one below a work (query heads x queries x keys of a
+batch entry) that depends on the GPU architecture, and the long one from there on.
 """
 
 from dataclasses import dataclass
@@ -32,6 +35,7 @@ import torch
 from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl.fmha import (
     _check_cute_runtime_available,
     _cute_dsl_import_error,
+    _get_gpu_arch,
 )
 from tensorrt_llm.logger import logger
 
@@ -44,6 +48,11 @@ if _cute_dsl_import_error is None:
     from .kernels import fp8_long, fp8_long_prepare, fp8_short, fp8_short_prepare
 
 HEAD_DIM = 128
+# Query heads x queries x keys of one batch entry from which the long kernel is the faster of
+# the two: on SM103_ARCH, and on the other architectures.
+SM103_ARCH = "sm_103a"
+LONG_MIN_WORK_SM103 = 4.0e9
+LONG_MIN_WORK = 1.65e10
 
 
 @dataclass(frozen=True)
@@ -64,12 +73,23 @@ class _Kernel:
 
 _COMPILED: dict[tuple, tuple] = {}
 _SIDE_STREAMS: dict[torch.device, torch.cuda.Stream] = {}
+_LONG_MIN_WORK: dict[torch.device, float] = {}
 
 
 def _kernel(long: bool) -> "_Kernel":
     if long:
         return _Kernel(fp8_long, fp8_long_prepare, True, True, True, True, 4)
     return _Kernel(fp8_short, fp8_short_prepare, True, False, False, False, 6)
+
+
+def _long_min_work(device: torch.device) -> float:
+    """Query heads x queries x keys of one batch entry from which the long kernel runs on
+    `device`; its GPU architecture is read once."""
+    work = _LONG_MIN_WORK.get(device)
+    if work is None:
+        work = LONG_MIN_WORK_SM103 if _get_gpu_arch(device) == SM103_ARCH else LONG_MIN_WORK
+        _LONG_MIN_WORK[device] = work
+    return work
 
 
 def _view(tensor: torch.Tensor, dtype=None):
@@ -211,11 +231,17 @@ def _run(kernel: "_Kernel", q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, o
 
 @torch.compiler.disable
 def cute_dsl_fmha_plpa_fp8_fwd(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, out: torch.Tensor, long: bool
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    long: bool | None = None,
 ) -> None:
     """Full attention of q [B, S_q, H, 128] over k, v [B, S_k, H_kv, 128] into out (the shape of
     q), all contiguous BF16 on one CUDA device; query head h reads K/V head h // (H / H_kv).
-    `long` picks the long kernel, otherwise the short one runs."""
+    `long` names the kernel: True the long one, False the short one. None runs the long kernel
+    when H x S_q x S_k reaches the work from which it is the faster one on the GPU of `q`, and
+    the short kernel below that."""
     _check_cute_runtime_available()
     if q.dim() != 4 or k.dim() != 4 or v.shape != k.shape or out.shape != q.shape:
         raise ValueError(
@@ -232,6 +258,8 @@ def cute_dsl_fmha_plpa_fp8_fwd(
     for name, tensor in (("q", q), ("k", k), ("v", v), ("out", out)):
         if tensor.dtype != torch.bfloat16 or not tensor.is_contiguous():
             raise ValueError(f"{name} must be a contiguous BF16 tensor, got {tensor.dtype}.")
+    if long is None:
+        long = q.shape[2] * q.shape[1] * k.shape[1] >= _long_min_work(q.device)
     kernel = _kernel(long)
     for b in range(q.shape[0]):
         _run(kernel, q[b], k[b], v[b], out[b])

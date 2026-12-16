@@ -24,15 +24,23 @@ import torch
 from utils.llm_data import get_checkpoint
 
 from tensorrt_llm._torch.modules.linear import Linear
+from tensorrt_llm._torch.visual_gen.attention.backends import CuTeDSLAttention
+from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl import PlpaAttention
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig, DiffusionPipelineConfig
-from tensorrt_llm._torch.visual_gen.models.cosmos3 import transformer_cosmos3
+from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plpa import fp8 as plpa_fp8
+from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plpa import nvfp4 as plpa_nvfp4
 from tensorrt_llm._torch.visual_gen.models.cosmos3.parameter_resolver import fill_pretrained_config
 from tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 import (
     Cosmos3VFMTransformer,
     Qwen3VLTextRotaryEmbedding,
 )
 from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineComponent, PipelineLoader
-from tensorrt_llm.visual_gen.args import TorchCompileConfig, VisualGenArgs
+from tensorrt_llm.visual_gen.args import (
+    AttentionConfig,
+    PlpQuantAttentionConfig,
+    TorchCompileConfig,
+    VisualGenArgs,
+)
 
 pytestmark = [pytest.mark.cosmos3, pytest.mark.usefixtures("disable_cosmos3_guardrails")]
 
@@ -83,11 +91,13 @@ def _require_checkpoint() -> str:
     return checkpoint_dir
 
 
-def _load_model_config(checkpoint_dir: str) -> DiffusionModelConfig:
-    """Build DiffusionModelConfig from ``checkpoint_dir/transformer/config.json``."""
+def _load_model_config(checkpoint_dir: str, **visual_gen_args) -> DiffusionModelConfig:
+    """Build DiffusionModelConfig from ``checkpoint_dir/transformer/config.json``;
+    ``visual_gen_args`` are further fields of ``VisualGenArgs``."""
     args = VisualGenArgs(
         model=checkpoint_dir,
         torch_compile_config=TorchCompileConfig(enable=False),
+        **visual_gen_args,
     )
     return DiffusionPipelineConfig.from_pretrained(checkpoint_dir, args=args).primary_model_config
 
@@ -761,45 +771,74 @@ class TestCosmos3TransformerCheckpoint:
             torch.cuda.empty_cache()
 
 
+@pytest.mark.integration
+class TestCosmos3PlpaAttention:
+    """PLPA attention reaches Cosmos3 through ``attention_config`` alone: the generation tower
+    runs on its kernels, and the causal attention of the understanding tower, which the recipe
+    excludes, on the dense CUTEDSL kernels."""
+
+    @pytest.fixture(autouse=True)
+    def _require_plpa_kernels(self):
+        if not torch.cuda.is_available():
+            pytest.skip("CUDA not available")
+        if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+            pytest.skip("The PLPA attention kernels require an SM100 or SM103 GPU.")
+
+    @pytest.mark.high_cuda_memory
+    @pytest.mark.parametrize("qk_dtype", ["nvfp4", "fp8"])
+    def test_generation_attention_runs_on_plpa(self, qk_dtype, monkeypatch):
+        recipe = PlpQuantAttentionConfig(qk_dtype=qk_dtype, ignore=["*.self_attn"])
+        model_config = _load_model_config(
+            _require_checkpoint(),
+            attention_config=AttentionConfig(backend="CUTEDSL", quant_attention_config=recipe),
+        )
+        cfg = model_config.pretrained_config
+        model = _build_random_weight_model(model_config)
+        assert all(type(layer.cross_attention.attn) is PlpaAttention for layer in model.gen_layers)
+        assert all(
+            type(layer.self_attn.attn) is CuTeDSLAttention for layer in model.language_model.layers
+        )
+
+        # The first launcher of a generation attention call, recorded with its Q and K shapes.
+        kernels, name = (
+            (plpa_nvfp4, "plpa_prepare")
+            if qk_dtype == "nvfp4"
+            else (plpa_fp8, "cute_dsl_fmha_plpa_fp8_fwd")
+        )
+        launcher = getattr(kernels, name)
+        launched = []
+
+        def recording(q, k, v, *args, **kwargs):
+            launched.append((tuple(q.shape), tuple(k.shape)))
+            return launcher(q, k, v, *args, **kwargs)
+
+        monkeypatch.setattr(kernels, name, recording)
+        hs, ts, text_ids, text_mask, video_shape = _cosmos3_inputs(
+            DEVICE, channels=cfg.latent_channel
+        )
+        with torch.inference_mode():
+            out = model(
+                hidden_states=hs,
+                timestep=ts / _NUM_TRAIN_TIMESTEPS,
+                raw_timestep=ts,
+                text_ids=text_ids,
+                text_mask=text_mask,
+                video_shape=video_shape,
+            )
+        _assert_finite_output(out.video, hs.shape)
+        # One call per generation layer: the generated tokens attend the text and themselves.
+        assert len(launched) == len(model.gen_layers)
+        assert len(set(launched)) == 1
+        (batch, queries, heads, head_dim), (_, keys, _, _) = launched[0]
+        assert (batch, heads, head_dim) == (1, cfg.num_attention_heads, cfg.head_dim)
+        assert keys > queries
+
+
 # --- CPU-only coverage: checkpoint config schema compatibility ---
 
 
 # Distinguishes "attribute absent" from "attribute present and None".
 _OMITTED = object()
-
-
-class TestPlpaAttentionSwitch:
-    @pytest.mark.parametrize(
-        "value, expected",
-        [(None, ""), ("", ""), ("plpa", "PLPA"), (" PLPA_FP8 ", "PLPA_FP8")],
-    )
-    def test_accepted_values(self, monkeypatch, value, expected):
-        if value is None:
-            monkeypatch.delenv(transformer_cosmos3.COSMOS3_ATTENTION_ENV, raising=False)
-        else:
-            monkeypatch.setenv(transformer_cosmos3.COSMOS3_ATTENTION_ENV, value)
-        assert transformer_cosmos3._plpa_attention_requested() == expected
-
-    def test_rejects_an_unknown_value(self, monkeypatch):
-        monkeypatch.setenv(transformer_cosmos3.COSMOS3_ATTENTION_ENV, "FP8")
-        with pytest.raises(ValueError, match="PLPA_FP8"):
-            transformer_cosmos3._plpa_attention_requested()
-
-    @pytest.mark.parametrize(
-        "board, long_work",
-        [
-            ("NVIDIA B300 SXM6 AC", transformer_cosmos3.PLPA_FP8_LONG_WORK_B300),
-            ("NVIDIA GB200", transformer_cosmos3.PLPA_FP8_LONG_WORK),
-        ],
-    )
-    def test_fp8_long_kernel_starts_at_the_work_of_the_board(self, monkeypatch, board, long_work):
-        monkeypatch.setattr(torch.cuda, "get_device_name", lambda device: board)
-        heads, keys = 64, 50000
-        queries = -(-int(long_work) // (heads * keys))
-        assert transformer_cosmos3._plpa_fp8_long(torch.device("cuda"), heads, queries, keys)
-        assert not transformer_cosmos3._plpa_fp8_long(
-            torch.device("cuda"), heads, queries - 1, keys
-        )
 
 
 class TestConfigCompatDefaults:
