@@ -415,7 +415,10 @@ def check_shared_selection(shared, slots, layer: int, block_topk: int) -> None:
 
 class KvPlanes(NamedTuple):
     """One layer's paged K/V views, and under an NVFP4 pool its e4m3 block-scale views:
-    `[slots, H_kv, tokens_per_block, kv_width]` and `[slots, H_kv, tokens_per_block, D / 16]`."""
+    `[slots, H_kv, tokens_per_block, kv_width]` and `[slots, H_kv, tokens_per_block, D / 16]`.
+    `scale_orig_quant` and `scale_quant_orig` carry optional per-layer `[1, k, v]` calibration
+    scales for NVFP4 pools only (FP8 pools consume paired scales at load and keep unit scales;
+    bf16 pools use no KV scales)."""
 
     k: torch.Tensor
     v: torch.Tensor

@@ -1273,8 +1273,8 @@ def test_eplb544_two_loads_at_same_path_and_rank_agreement(configs, tmp_path, mo
     for name, suffix in WT._EXPERT_SCALARS:
         entries = m_mtp[f"l{mtp_layer}_mtp_{name}"]
         assert len(entries) == num_experts == 512
-        for e, (key_name, _) in enumerate(entries):
+        for e, (key_name, *_) in enumerate(entries):
             assert key_name.endswith(f".experts.{e}.{suffix}")
     assert len(m_mtp[f"l{mtp_layer}_mtp_fc2_w"]) == 32
-    assert len(m_mtp["l0_fc2_s_g"]) == 544
+    assert len(m_mtp["l0_e_isc1"]) == 544
     assert M is not None

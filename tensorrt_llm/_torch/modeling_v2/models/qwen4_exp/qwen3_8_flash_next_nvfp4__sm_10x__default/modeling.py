@@ -95,9 +95,11 @@ at its row table: request-grouped index scores, the cluster top-k, and the CuTe 
 a bf16 or e4m3 pool with the output gate in its store (`_decode_index_scores`, `_selection`,
 `_sparse_gqa_decode`).
 
-**KV storage.** The paged K/V pool holds the checkpoint's bf16, fp8-e4m3 under
-`kv_cache_config.dtype: fp8` (`QM_FP8_KV_CACHE`) or NVFP4 under `nvfp4` (`QM_NVFP4_KV_CACHE`,
-e2m1 pairs with e4m3 block scales in a second pool, second-level scales 1.0). The NVFP4
+**KV storage.** The paged K/V pool holds the checkpoint's bf16 (no KV scales), fp8-e4m3 under
+`kv_cache_config.dtype: fp8` (`QM_FP8_KV_CACHE`, consuming optional paired `k_scale`/`v_scale` at
+load while keeping unit scales) or NVFP4 under `nvfp4` (`QM_NVFP4_KV_CACHE`, e2m1 pairs with e4m3
+block scales in a second pool, second-level scales `[1, k, v]` per calibrated layer or 1.0 when
+absent). The NVFP4
 attention kernels exist for the paged-context path only. Over an fp8 pool the rows of a verify
 or draft-extend step, several a request, take the request-grouped sparse GQA kernel
 (`_grouped_takes`). The QSA index and position planes keep their own types under all three.
@@ -6677,9 +6679,10 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         self._gdn_gating: dict | None = None
         self._cos_sin: torch.Tensor | None = None
         self._hc_first: dict | None = None
-        # The attention op's KV scales: fp32 [1] ones over an fp8 pool, fp32 [3] ones (q, K,
-        # V) over an NVFP4 one, None over bf16; per-layer calibrated overrides live in
-        # `_layer_kv_scales` when the checkpoint supplies paired `k_scale` / `v_scale`.
+        # The attention op's KV scales: fp32 [1] ones over an fp8 pool (paired checkpoint scales
+        # are consumed at load and kept at unit scale), fp32 [3] ones (q, K, V) over an NVFP4
+        # pool with optional per-layer `[1, k, v]` calibrated overrides in `_layer_kv_scales`,
+        # and None over bf16.
         self.kv_scale_orig_quant: torch.Tensor | None = None
         self.kv_scale_quant_orig: torch.Tensor | None = None
         self._kv_calib_scales: dict[int, tuple[float, float]] = {}
@@ -6933,13 +6936,9 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
             scales = 3 if self.quant_mode == QM_NVFP4_KV_CACHE else 1
             self.kv_scale_quant_orig = torch.ones(scales, dtype=torch.float32, device=device)
             self.kv_scale_orig_quant = 1.0 / self.kv_scale_quant_orig
-            self._layer_kv_scales = {}
-            for layer_idx, (k_s, v_s) in getattr(self, "_kv_calib_scales", {}).items():
-                if self.quant_mode == QM_NVFP4_KV_CACHE:
-                    q_orig = torch.tensor([1.0, k_s, v_s], dtype=torch.float32, device=device)
-                else:
-                    q_orig = torch.tensor([max(k_s, v_s)], dtype=torch.float32, device=device)
-                self._layer_kv_scales[layer_idx] = (q_orig.reciprocal(), q_orig)
+            self._layer_kv_scales = _build_layer_kv_scales(
+                self.quant_mode, getattr(self, "_kv_calib_scales", {}), device
+            )
         self._build_dense_copies(device)
         # The CPU-only load checks build the targets over host weights; they launch nothing.
         if device.type == "cuda":
@@ -10264,25 +10263,12 @@ def _tep_finar_quarter_weights(core, L, rank: int) -> tuple:
     return gu_q.t(), dn[:, rank * q : (rank + 1) * q].contiguous().t()
 
 
-def _tep_finar_shared_build(core, rows: tuple, device) -> "_TepFinarShared | None":
-    """`TEP_FINAR_SHARED_ENV` at the fused finalize all-reduce's build (`rows` the row counts it
-    serves on every rank): None where it is off or cannot apply (one warning, alike on every
-    rank), else every MoE layer's shard. Checks cross-rank agreement BEFORE any early return, and
-    precompiles the stack-final `combine=False` rows-pair kernel so CUDA graph capture never JITs."""
-    on = _switch(TEP_FINAR_SHARED_ENV, default=True)
-    n_shards = getattr(core, "attn_tp_size", _TEP_FINAR_QUARTERS)
-    served = tuple(r for r in _TEP_FINAR_SHARED_ROWS if r in rows) if on else None
-    import torch.distributed as _dist_sh
-
-    if _dist_sh.is_initialized() and _dist_sh.get_world_size() == n_shards:
-        _all_served = [None] * n_shards
-        _dist_sh.all_gather_object(_all_served, served)
-        if len(set(_all_served)) != 1:
-            raise RuntimeError(
-                f"{TEP_FINAR_SHARED_ENV}: rank disagreement on served rows: {_all_served}"
-            )
-    if not on:
+def _tep_finar_shared_served(core, rows: tuple) -> tuple | None:
+    """Host-only row selection for `TEP_FINAR_SHARED_ENV` (no collective)."""
+    if not _switch(TEP_FINAR_SHARED_ENV, default=True):
         return None
+    n_shards = getattr(core, "attn_tp_size", _TEP_FINAR_QUARTERS)
+    served = tuple(r for r in _TEP_FINAR_SHARED_ROWS if r in rows)
     q = core.shared_inter // n_shards
     why = None
     if q * n_shards != core.shared_inter or q % 8:
@@ -10293,6 +10279,19 @@ def _tep_finar_shared_build(core, rows: tuple, device) -> "_TepFinarShared | Non
         if os.environ.get(TEP_FINAR_SHARED_ENV, "").strip():
             logger.warning(f"{TEP_FINAR_SHARED_ENV} is set but ignored: {why}")
         return None
+    return served
+
+
+def _tep_finar_shared_build(core, rows: tuple, device) -> "_TepFinarShared | None":
+    """`TEP_FINAR_SHARED_ENV` at the fused finalize all-reduce's build (`rows` the row counts it
+    serves on every rank): None where it is off or cannot apply (one warning, alike on every
+    rank), else every MoE layer's shard. Collective-free so `_tep_finar_build` agrees on `served`
+    before transport setup and prepares quarters inside Phase 1."""
+    served = _tep_finar_shared_served(core, rows)
+    if served is None:
+        return None
+    n_shards = getattr(core, "attn_tp_size", _TEP_FINAR_QUARTERS)
+    q = core.shared_inter // n_shards
     rank = core.mapping.tp_rank
     quarters = {
         L.sh_gug.data_ptr(): _tep_finar_quarter_weights(core, L, rank) for L in core._decode._layers
@@ -11028,60 +11027,77 @@ def _tep_tpsum_build(core, device):
 
     rank = core.mapping.tp_rank
     dist_comm = Distributed.get(core.mapping)
+    # Phase 1: transport setup, deterministic inputs/references, distinct BF16 destinations, and
+    # synchronize BEFORE the collective readiness vote. Any failure here falls back cleanly on
+    # every rank together.
+    op = None
+    check_bufs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+    prep_err = ""
     try:
-        op = None
-        check_bufs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
-        prep_err = ""
-        try:
-            ensure_cutedsl_torch_distributed(world)
-            if not dist.is_initialized() or dist.get_world_size() != world:
-                raise RuntimeError(f"{TEP_TPSUM_LAMPORT_ENV} found no {world}-rank torch group")
-            if dist.get_rank() != rank:
-                raise RuntimeError(
-                    f"{TEP_TPSUM_LAMPORT_ENV}: the torch WORLD rank order differs from TP's"
-                )
-            with torch.cuda.device(device):
-                op = tep_tp_sum_build(
-                    rank, get_env_enable_pdl(), early=True, world=world, mapping=core.mapping
-                )
-                # Build deterministic per-rank inputs, local reference, and distinct BF16
-                # destinations BEFORE collective entry so no allocation runs inside `op(x)`.
-                gens = [torch.Generator(device=device).manual_seed(4242 + r) for r in range(world)]
-                for rows in _TEP_TPSUM_CHECK_ROWS:
-                    all_x = []
-                    for r in range(world):
-                        xr = torch.randn(rows, core.hidden, generator=gens[r], device=device).to(
-                            torch.bfloat16
-                        )
-                        xr[:, r::37] = -0.0
-                        all_x.append(xr)
-                    x = all_x[rank]
-                    out_buf = torch.empty_like(x)
-                    want = _TEP_FINAR.tp_sum_reference(all_x)
-                    check_bufs.append((x, out_buf, want))
-        except Exception as exc:  # noqa: BLE001 - collective readiness vote exits every rank together
-            check_bufs.clear()
-            prep_err = f"{type(exc).__name__}: {exc}"
-        prep_errs = [e for e in dist_comm.tp_allgather(prep_err) if e]
-        if prep_errs:
-            check_bufs.clear()
-            raise RuntimeError(f"{TEP_TPSUM_LAMPORT_ENV}: preparation failed: {prep_errs[0]}")
-        with torch.cuda.device(device):
-            diffs = []
-            for x, out_buf, want in check_bufs:
-                got = op(x, out=out_buf)
-                diffs.append(int((got.view(torch.int16) != want.view(torch.int16)).sum()))
-            torch.cuda.synchronize(device)
-        ok_all = dist_comm.tp_allgather(not any(diffs))
-        if not all(ok_all):
+        ensure_cutedsl_torch_distributed(world)
+        if not dist.is_initialized() or dist.get_world_size() != world:
+            raise RuntimeError(f"{TEP_TPSUM_LAMPORT_ENV} found no {world}-rank torch group")
+        if dist.get_rank() != rank:
             raise RuntimeError(
-                f"{TEP_TPSUM_LAMPORT_ENV}: the plain Lamport sum differs from tp_sum_reference "
-                f"(this rank, rows {list(_TEP_TPSUM_CHECK_ROWS)}: lanes that differ {diffs}); "
-                f"set {TEP_TPSUM_LAMPORT_ENV}=0 to opt out"
+                f"{TEP_TPSUM_LAMPORT_ENV}: the torch WORLD rank order differs from TP's"
             )
-    except Exception as exc:  # noqa: BLE001 - fall back to stock core.tp_sum cleanly
-        logger.warning(f"{TEP_TPSUM_LAMPORT_ENV}: falling back to stock tp_sum ({exc})")
+        with torch.cuda.device(device):
+            op = tep_tp_sum_build(
+                rank, get_env_enable_pdl(), early=True, world=world, mapping=core.mapping
+            )
+            gens = [torch.Generator(device=device).manual_seed(4242 + r) for r in range(world)]
+            for rows in _TEP_TPSUM_CHECK_ROWS:
+                all_x = []
+                for r in range(world):
+                    xr = torch.randn(rows, core.hidden, generator=gens[r], device=device).to(
+                        torch.bfloat16
+                    )
+                    xr[:, r::37] = -0.0
+                    all_x.append(xr)
+                x = all_x[rank]
+                out_buf = torch.empty_like(x)
+                want = _TEP_FINAR.tp_sum_reference(all_x)
+                check_bufs.append((x, out_buf, want))
+            if isinstance(device, torch.device) and device.type == "cuda":
+                torch.cuda.synchronize(device)
+    except Exception as exc:  # noqa: BLE001 - collective readiness vote exits every rank together
+        check_bufs.clear()
+        prep_err = f"{type(exc).__name__}: {exc}"
+    prep_errs = [e for e in dist_comm.tp_allgather(prep_err) if e]
+    if prep_errs:
+        check_bufs.clear()
+        logger.warning(f"{TEP_TPSUM_LAMPORT_ENV}: falling back to stock tp_sum ({prep_errs[0]})")
         return None
+
+    # Phase 2: launch every check back to back into its pre-allocated destination, then one
+    # synchronize and all comparisons in one `try` so every rank reaches the post-launch vote.
+    run_err = ""
+    diffs: list[int] = []
+    try:
+        with torch.cuda.device(device):
+            for x, out_buf, _ in check_bufs:
+                op(x, out=out_buf)
+            if isinstance(device, torch.device) and device.type == "cuda":
+                torch.cuda.synchronize(device)
+            for _, out_buf, want in check_bufs:
+                diffs.append(int((out_buf.view(torch.int16) != want.view(torch.int16)).sum()))
+    except Exception as exc:  # noqa: BLE001 - every rank must reach the post-launch vote
+        run_err = f"{type(exc).__name__}: {exc}"
+    votes = dist_comm.tp_allgather((run_err, not run_err and not any(diffs)))
+
+    # Phase 3: once Lamport launches have started, every rank takes the same terminal decision
+    # (no rank-local fallback, since a peer's kernel may already have trapped).
+    run_errs = [e for e, _ in votes if e]
+    if run_errs or not all(ok for _, ok in votes):
+        detail = (
+            run_errs[0]
+            if run_errs
+            else f"rows {list(_TEP_TPSUM_CHECK_ROWS)}: lanes that differ {diffs}"
+        )
+        raise RuntimeError(
+            f"{TEP_TPSUM_LAMPORT_ENV}: post-launch build check failed ({detail}); "
+            f"set {TEP_TPSUM_LAMPORT_ENV}=0 to opt out"
+        )
     _tep_tpsum_bind(core, op)
     logger.info(
         f"TP sum on the plain Lamport launch ({TEP_TPSUM_LAMPORT_ENV}=1): rank {rank} of "
@@ -11140,35 +11156,47 @@ def _tep_finar_build(core, device) -> "_TepFinar | None":
 
     rank = core.mapping.tp_rank
     dist_comm = Distributed.get(core.mapping)
+
+    # Agree on shared-expert eligibility before transport build (which runs torch collectives).
+    served_sh = _tep_finar_shared_served(core, rows)
+    all_served = dist_comm.tp_allgather(served_sh)
+    if len(set(all_served)) != 1:
+        raise RuntimeError(
+            f"{TEP_FINAR_SHARED_ENV}: rank disagreement on served rows: {all_served}"
+        )
+    ensure_cutedsl_torch_distributed(world)
+    if not dist.is_initialized() or dist.get_world_size() != world:
+        raise RuntimeError(f"{TEP_FINAR_ENV} found no {world}-rank torch group")
+    if dist.get_rank() != rank:
+        raise RuntimeError(f"{TEP_FINAR_ENV}: the torch WORLD rank order differs from the TP one")
+    with torch.cuda.device(device):
+        op = tep_finar_build(
+            rank,
+            get_env_enable_pdl(),
+            early=mode == "early",
+            with_shared=served_sh is not None,
+            max_rows=_tep_finar_max_rows(core),
+            world=world,
+            mapping=core.mapping,
+        )
+
+    # Phase 1: local preparation (shared quarters + precompile + operands/references/out_bufs)
+    # ending with synchronize, followed by a collective readiness vote.
     shared = None
-    op = None
     prepared_checks: list[tuple[int, int, tuple, torch.Tensor, torch.Tensor]] = []
     prep_err = ""
     try:
-        ensure_cutedsl_torch_distributed(world)
-        if not dist.is_initialized() or dist.get_world_size() != world:
-            raise RuntimeError(f"{TEP_FINAR_ENV} found no {world}-rank torch group")
-        if dist.get_rank() != rank:
-            raise RuntimeError(
-                f"{TEP_FINAR_ENV}: the torch WORLD rank order differs from the TP one"
-            )
         with torch.cuda.device(device):
-            shared = _tep_finar_shared_build(core, rows, device)
-            op = tep_finar_build(
-                rank,
-                get_env_enable_pdl(),
-                early=mode == "early",
-                with_shared=shared is not None,
-                max_rows=_tep_finar_max_rows(core),
-                world=world,
-                mapping=core.mapping,
-            )
+            if served_sh is not None:
+                shared = _tep_finar_shared_build(core, rows, device)
             checks = [(r, False) for r in rows] + [
                 (r, True) for r in (shared.rows if shared else ())
             ]
             for i, (r, quarter) in enumerate(checks):
                 mine_ops, out_buf, want = _tep_finar_prepare_check(core, device, r, quarter)
                 prepared_checks.append((r, i % _TEP_FINAR.SLOTS, mine_ops, out_buf, want))
+            if isinstance(device, torch.device) and device.type == "cuda":
+                torch.cuda.synchronize(device)
     except Exception as exc:  # noqa: BLE001 - collective readiness vote exits every rank together
         prepared_checks.clear()
         prep_err = f"{type(exc).__name__}: {exc}"
@@ -11176,17 +11204,32 @@ def _tep_finar_build(core, device) -> "_TepFinar | None":
     if prep_errs:
         prepared_checks.clear()
         raise RuntimeError(f"{TEP_FINAR_ENV}: preparation failed: {prep_errs[0]}")
-    with torch.cuda.device(device):
-        verdicts: list[bool] = []
-        for r, slot, mine_ops, out_buf, want in prepared_checks:
-            got = op(*mine_ops[:3], r, slot, *mine_ops[3:], out=out_buf)
-            verdicts.append(tuple(got.shape) == (r, core.hidden) and torch.equal(got, want))
-        torch.cuda.synchronize(device)
-    ok_all = dist_comm.tp_allgather(all(verdicts))
-    if not all(ok_all):
+
+    # Phase 2: launch all checks back to back into pre-allocated destinations, then one
+    # synchronize and all comparisons in one `try`, followed by one `(error, verdict)` vote.
+    run_err = ""
+    verdicts: list[bool] = []
+    try:
+        with torch.cuda.device(device):
+            for r, slot, mine_ops, out_buf, _ in prepared_checks:
+                op(*mine_ops[:3], r, slot, *mine_ops[3:], out=out_buf)
+            if isinstance(device, torch.device) and device.type == "cuda":
+                torch.cuda.synchronize(device)
+            for r, _, _, out_buf, want in prepared_checks:
+                verdicts.append(
+                    tuple(out_buf.shape) == (r, core.hidden) and torch.equal(out_buf, want)
+                )
+    except Exception as exc:  # noqa: BLE001 - every rank must reach the post-launch vote
+        run_err = f"{type(exc).__name__}: {exc}"
+    votes = dist_comm.tp_allgather((run_err, not run_err and all(verdicts)))
+
+    # Phase 3: agreed raise across all ranks on any post-launch error or mismatch.
+    run_errs = [e for e, _ in votes if e]
+    if run_errs or not all(ok for _, ok in votes):
+        detail = run_errs[0] if run_errs else f"rows {list(rows)}: {verdicts}"
         raise RuntimeError(
             f"{TEP_FINAR_ENV}: the fused finalize all-reduce failed its build check on a rank "
-            f"(this rank, rows {list(rows)}: {verdicts}); set {TEP_FINAR_ENV}=0"
+            f"({detail}); set {TEP_FINAR_ENV}=0"
         )
     logger.info(
         f"MoE finalize all-reduce ({TEP_FINAR_ENV}={mode}): rank {rank} of {world}, "
@@ -14195,6 +14238,20 @@ def _score_and_select(
                 live_cols,
                 context=(_TOPK_WIDE_CTX and context_rows),
             )
+
+
+def _build_layer_kv_scales(
+    quant_mode: int, kv_calib_scales: dict[int, tuple[float, float]], device
+) -> dict[int, tuple[torch.Tensor, torch.Tensor]]:
+    """Build per-layer `(orig_quant, quant_orig)` calibration tensors for NVFP4 KV pools only.
+    FP8 pools keep unit scales so dense and sparse paths always agree."""
+    if quant_mode != QM_NVFP4_KV_CACHE or not kv_calib_scales:
+        return {}
+    out: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+    for layer_idx, (k_s, v_s) in kv_calib_scales.items():
+        q_orig = torch.tensor([1.0, k_s, v_s], dtype=torch.float32, device=device)
+        out[layer_idx] = (q_orig.reciprocal(), q_orig)
+    return out
 
 
 def _kv_orig_quant(core, kv):
@@ -18187,6 +18244,7 @@ class DecodeTarget:
             )
         qkv = torch.empty([rows, core.qkv_width], dtype=proj.dtype, device=proj.device)
         qkv.copy_(head[:, : core.qkv_width])
+        draft_kv = getattr(draft, "kv", None)
         out = thop_attention(
             q=qkv,
             output=torch.empty([rows, core.q_width], dtype=proj.dtype, device=proj.device),
@@ -18195,8 +18253,8 @@ class DecodeTarget:
             num_kv_heads=core.heads_kv,
             head_size=core.head_dim,
             quant_mode=core.quant_mode,
-            kv_scale_orig_quant=_kv_orig_quant(core, draft.kv),
-            kv_scale_quant_orig=_kv_quant_orig(core, draft.kv),
+            kv_scale_orig_quant=_kv_orig_quant(core, draft_kv),
+            kv_scale_quant_orig=_kv_quant_orig(core, draft_kv),
             **step,
             **_CALL_CONSTANTS,
         )
@@ -19536,6 +19594,8 @@ class _DpHeadShard:
         if spec_metadata.is_ragged_verify or getattr(worker, "guided_decoder", None) is not None:
             return None
         greedy = spec_metadata.is_all_greedy_sample
+        if not greedy and getattr(spec_metadata, "watermark_ready", False) is True:
+            return None
         if not (greedy or spec_metadata.is_all_temperature_only):
             return None
         tokens = getattr(attn_metadata, "all_rank_num_tokens", None)

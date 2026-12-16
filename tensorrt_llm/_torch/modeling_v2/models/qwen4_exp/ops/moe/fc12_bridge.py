@@ -50,9 +50,6 @@ def fc12_max_m() -> int:
 
 def select_fc12_mma_n(m: int) -> int:
     """MMA N tile for gathered row count `m` (shared by preload sizing and execution)."""
-    raw = os.environ.get("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12_N", "").strip()
-    if raw:
-        return int(raw)
     if _FC12_N_ENV:
         return int(_FC12_N_ENV)
     return 128 if int(m) <= 1280 else 256

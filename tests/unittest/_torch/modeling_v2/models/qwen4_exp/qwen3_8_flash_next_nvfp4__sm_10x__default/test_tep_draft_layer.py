@@ -386,7 +386,7 @@ def test_tp_attention_dense_keeps_the_continuing_rows(monkeypatch):
     target = M.DecodeTarget.__new__(M.DecodeTarget)
     target.core = core
     out = target._mtp_attention_tp(
-        _md(rows), {}, None, 0, proj, None, rows, 2, 4, False, False, False,
+        _md(rows), {}, SimpleNamespace(kv=None), 0, proj, None, rows, 2, 4, False, False, False,
         SimpleNamespace(rows=keep),
     )  # fmt: skip
     assert gated == [(rows, 1)] and out[:, 0].tolist() == [2.0, 5.0]

@@ -1099,11 +1099,11 @@ def test_xlayer_pf_build_rejects_site_b_only_dep_target(monkeypatch):
         dp_rank=0,
         _rs_inject=None,
     )
-    monkeypatch.setenv(M.XLAYER_PF_ENV, "dep_ld:denseB")
+    monkeypatch.setenv(M.XLAYER_PF_ENV, "dep_evl:denseB")
     with pytest.raises(ValueError, match="DEP prefetch supports Site A only"):
         M._xlayer_pf_build(core, torch.device("cpu"))
 
-    monkeypatch.setenv(M.XLAYER_PF_ENV, "dep_ld:optAB")
+    monkeypatch.setenv(M.XLAYER_PF_ENV, "dep_evl:optAB")
     assert M._xlayer_pf_build(core, torch.device("cpu")) is None
 
 
@@ -1112,6 +1112,7 @@ def test_fuse_hc_first_projections_reuses_packed_addresses_on_repeat_call():
     """Repeat visits to `_fuse_hc_first_projections` reuse the packed buffer in place so captured
     HC prefetch addresses stay stable."""
     core = object.__new__(M.Qwen4ExpDefaultModelingV2)
+    torch.nn.Module.__init__(core)
     core.num_layers = 1
     core.stream = 16
     core.mtp_enabled = False
@@ -1177,3 +1178,52 @@ def test_kv_scale_helpers_prefer_per_layer_calibrated_scales():
     assert M._kv_quant_orig(core, kv_unit) is unit
     assert M._kv_orig_quant(core, kv_cal) is cal_oq
     assert M._kv_quant_orig(core, kv_cal) is cal_qo
+
+
+@pytest.mark.cpu_only
+def test_kv_calib_scales_loading_and_nvfp4_only_application(monkeypatch):
+    """Paired `k_scale`/`v_scale` fills `_kv_calib_scales`, half pair raises ValueError,
+    `TRTLLM_LOAD_KV_SCALES=0` consumes the pair while keeping none, FP8 keeps unit scales,
+    and NVFP4 builds `(1 / [1, k, v], [1, k, v])`."""
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default import (  # noqa: E501
+        weights as WT,
+    )
+
+    d = SimpleNamespace(is_attn=(False, True), num_layers=2, mtp_enabled=True)
+    k0 = "model.language_model.layers.1.self_attn.k_proj.k_scale"
+    v0 = "model.language_model.layers.1.self_attn.v_proj.v_scale"
+    km = "mtp.layers.0.self_attn.k_proj.k_scale"
+    vm = "mtp.layers.0.self_attn.v_proj.v_scale"
+    weights = {
+        k0: torch.tensor(2.0, dtype=torch.float32),
+        v0: torch.tensor(4.0, dtype=torch.float32),
+        km: torch.tensor(8.0, dtype=torch.float32),
+        vm: torch.tensor(16.0, dtype=torch.float32),
+    }
+
+    # 1. Default TRTLLM_LOAD_KV_SCALES=1 consumes and loads paired scales.
+    monkeypatch.delenv("TRTLLM_LOAD_KV_SCALES", raising=False)
+    consumed: set[str] = set()
+    calib = WT._load_kv_calib_scales(d, weights, consumed)
+    assert consumed == {k0, v0, km, vm}
+    assert calib == {1: (2.0, 4.0), 2: (8.0, 16.0)}
+
+    # 2. Half pair raises ValueError naming both keys.
+    with pytest.raises(ValueError, match="k_scale.*v_scale"):
+        WT._load_kv_calib_scales(d, {k0: weights[k0]}, set())
+
+    # 3. TRTLLM_LOAD_KV_SCALES=0 still consumes the pair but keeps no calibrated overrides.
+    monkeypatch.setenv("TRTLLM_LOAD_KV_SCALES", "0")
+    consumed_off: set[str] = set()
+    assert WT._load_kv_calib_scales(d, weights, consumed_off) == {}
+    assert consumed_off == {k0, v0, km, vm}
+
+    # 4. FP8 core keeps unit scales (empty `_layer_kv_scales`); NVFP4 core builds `(1/[1,k,v], [1,k,v])`.
+    assert M._build_layer_kv_scales(M.QM_FP8_KV_CACHE, calib, torch.device("cpu")) == {}
+    nvfp4_scales = M._build_layer_kv_scales(M.QM_NVFP4_KV_CACHE, calib, torch.device("cpu"))
+    oq, qo = nvfp4_scales[1]
+    assert torch.equal(qo, torch.tensor([1.0, 2.0, 4.0], dtype=torch.float32))
+    assert torch.equal(oq, torch.tensor([1.0, 0.5, 0.25], dtype=torch.float32))
+    oq_m, qo_m = nvfp4_scales[2]
+    assert torch.equal(qo_m, torch.tensor([1.0, 8.0, 16.0], dtype=torch.float32))
+    assert torch.equal(oq_m, torch.tensor([1.0, 0.125, 0.0625], dtype=torch.float32))

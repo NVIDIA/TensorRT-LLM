@@ -1752,32 +1752,11 @@ class Qwen4ExpDefaultWeights:
         shell = {n for n, _ in model.named_parameters() if not n.startswith("model.w.")}
         assert shell == {"lm_head.weight"}, f"unfed shell parameters: {sorted(shell)}"
 
-        # Optional per-layer paired KV calibration scales (k_scale / v_scale) on active
-        # full-attention layers and the MTP layer; absent checkpoints keep unit scales.
-        kv_calib: dict[int, tuple[float, float]] = {}
-        attn_calib_targets = [(i, f"{_LM}.layers.{i}.self_attn") for i in d.attn_layers]
-        if d.mtp_enabled:
-            attn_calib_targets.append((d.num_layers, f"{_MTP_LAYER}.self_attn"))
-        for layer_idx, prefix in attn_calib_targets:
-            for k_key, v_key in (
-                (f"{prefix}.k_proj.k_scale", f"{prefix}.v_proj.v_scale"),
-                (f"{prefix}.k_scale", f"{prefix}.v_scale"),
-            ):
-                has_k = k_key in weights
-                has_v = v_key in weights
-                if not has_k and not has_v:
-                    continue
-                assert has_k and has_v, (
-                    f"KV calibration requires paired k_scale and v_scale for {prefix} "
-                    f"(found k={has_k}, v={has_v})"
-                )
-                k_val = float(_read(weights[k_key], None).to(torch.float32).reshape([]).item())
-                v_val = float(_read(weights[v_key], None).to(torch.float32).reshape([]).item())
-                consumed.add(k_key)
-                consumed.add(v_key)
-                kv_calib[layer_idx] = (k_val, v_val)
-                break
-        core._kv_calib_scales = kv_calib
+        # Optional paired KV calibration scales (k_scale / v_scale) on active full-attention
+        # layers and the MTP layer: consumed on all dtypes (so leftover check stays strict),
+        # applied only to NVFP4 pools when TRTLLM_LOAD_KV_SCALES=1 (FP8 keeps unit scales; bf16
+        # uses no KV scales).
+        core._kv_calib_scales = _load_kv_calib_scales(d, weights, consumed)
 
         torch.cuda.synchronize()
         leftover = set(weights.keys()) - consumed
@@ -1787,6 +1766,46 @@ class Qwen4ExpDefaultWeights:
             f"experts{'' if d.mtp_enabled else ', the MTP module'} and the vision tower; unexpected "
             f"{sorted(leftover - expected)[:8]}, missed {sorted(expected - leftover)[:8]}"
         )
+
+
+def _load_kv_calib_scales(
+    d: SimpleNamespace, weights, consumed: set
+) -> dict[int, tuple[float, float]]:
+    """Consume optional paired KV calibration scales (`k_scale` / `v_scale`) on active
+    full-attention layers and the MTP layer.
+
+    An FP8 pool consumes any pair and keeps unit scales, a bf16 pool has no KV scales, and an
+    NVFP4 pool applies `[1, k_scale, v_scale]` per calibrated layer when `TRTLLM_LOAD_KV_SCALES=1`
+    (the default). When `TRTLLM_LOAD_KV_SCALES != "1"`, pairs are still consumed so the strict
+    leftover-key check succeeds while unit scales are kept. A half pair raises `ValueError`.
+    """
+    load_scales = os.environ.get("TRTLLM_LOAD_KV_SCALES", "1") == "1"
+    kv_calib: dict[int, tuple[float, float]] = {}
+    attn_calib_targets = [(i, f"{_LM}.layers.{i}.self_attn") for i in _attn_layers(d)]
+    if d.mtp_enabled:
+        attn_calib_targets.append((d.num_layers, f"{_MTP_LAYER}.self_attn"))
+    for layer_idx, prefix in attn_calib_targets:
+        for k_key, v_key in (
+            (f"{prefix}.k_proj.k_scale", f"{prefix}.v_proj.v_scale"),
+            (f"{prefix}.k_scale", f"{prefix}.v_scale"),
+        ):
+            has_k = k_key in weights
+            has_v = v_key in weights
+            if not has_k and not has_v:
+                continue
+            if not (has_k and has_v):
+                raise ValueError(
+                    f"KV calibration requires paired {k_key!r} and {v_key!r} "
+                    f"(found k={has_k}, v={has_v})"
+                )
+            consumed.add(k_key)
+            consumed.add(v_key)
+            if load_scales:
+                k_val = float(_read(weights[k_key], None).to(torch.float32).reshape([]).item())
+                v_val = float(_read(weights[v_key], None).to(torch.float32).reshape([]).item())
+                kv_calib[layer_idx] = (k_val, v_val)
+            break
+    return kv_calib
 
 
 MODEL_WEIGHTS = Qwen4ExpDefaultWeights()

@@ -182,7 +182,10 @@ def test_check_covers_every_placement(monkeypatch):
     monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
     monkeypatch.setattr(M, "_TOPK_COWRITE_CHECK_WIDTH", 4100)
 
-    def placement(scores, draft):
+    seen_c4 = []
+
+    def placement(scores, draft, c4_rows=None):
+        seen_c4.append(c4_rows)
         rows = scores.shape[0]
         if rows <= 37:
             return {}
@@ -202,9 +205,11 @@ def test_check_covers_every_placement(monkeypatch):
     core = _core(
         dp_size=8,
         dp_topk_cluster_rows=256,
+        dp_topk_c4_rows=(40, 64),
         model_config=SimpleNamespace(cuda_graph_batch_sizes=[2, 12, 20, 40]),
     )
     assert M._topk_cowrite_check(core, torch.device("cpu")) == ""
+    assert seen_c4 and set(seen_c4) == {(40, 64)}
     plans = {(r, p) for r, c, p in calls if c}
     assert {(r, p) for r, c, p in calls if not c} == plans
     trunk_solo = (("pairs", 0), ("solo_blocks", 8192))

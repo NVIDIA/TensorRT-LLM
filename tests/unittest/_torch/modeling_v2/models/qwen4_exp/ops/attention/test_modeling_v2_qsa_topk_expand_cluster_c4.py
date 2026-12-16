@@ -150,8 +150,8 @@ def test_the_switch_places_trunk_rows_only_inside_its_range(monkeypatch):
             monkeypatch.delenv(m.DP_TOPK_C4_ENV, raising=False)
         else:
             monkeypatch.setenv(m.DP_TOPK_C4_ENV, raw)
-        m._topk_c4_rows.cache_clear()
-        return m._topk_placement(_S(rows), draft) if rows <= 76 else m._topk_c4_rows()
+        c4_rows = m._topk_c4_rows()
+        return m._topk_placement(_S(rows), draft, c4_rows=c4_rows) if rows <= 76 else c4_rows
 
     assert place(None, 48) == dict(cluster=4)
     assert place("0", 64) == dict(solo_blocks=8192, pairs=0)
@@ -164,7 +164,5 @@ def test_the_switch_places_trunk_rows_only_inside_its_range(monkeypatch):
     assert place("40:64", 64) == dict(cluster=4)
     for bad in ("12:40", "40:300", "x", "64:40"):
         monkeypatch.setenv(m.DP_TOPK_C4_ENV, bad)
-        m._topk_c4_rows.cache_clear()
         with pytest.raises(ValueError):
             m._topk_c4_rows()
-    m._topk_c4_rows.cache_clear()

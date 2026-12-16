@@ -382,3 +382,25 @@ def test_shell_hands_the_worker_the_drawn_tokens(monkeypatch):
     assert shell.samples_from_vocab_shards
     shell._dp_head_shard = None
     assert not shell.samples_from_vocab_shards
+
+
+def test_verify_tokens_declines_watermarked_temperature_only_but_keeps_greedy():
+    """Watermarked temperature-only steps fall back to the full head (so `_ShardVerifyLogits`
+    never hits `.gather()`), while watermarked greedy steps keep the sharded verify head."""
+    shard = _shard()
+    worker = SimpleNamespace(guided_decoder=None)
+    attn = SimpleNamespace(all_rank_num_tokens=[8, 8, 8, 8])
+    rows = torch.zeros(8, 4)
+
+    # Temperature-only + watermark_ready=True -> declined (returns None).
+    md_temp = _spec_md(counts=(2, 2, 2, 2), graph=True, greedy=False, temp=True)
+    md_temp.watermark_ready = True
+    shard.begin_step(md_temp)
+    assert shard.verify_tokens(worker, md_temp, attn, rows) is None
+
+    # Greedy + watermark_ready=True -> still engages the sharded verify head.
+    md_greedy = _spec_md(counts=(2, 2, 2, 2), graph=True, greedy=True, temp=False)
+    md_greedy.watermark_ready = True
+    shard.begin_step(md_greedy)
+    out = shard.verify_tokens(worker, md_greedy, attn, rows)
+    assert out is not None and out.shape == (8,)
