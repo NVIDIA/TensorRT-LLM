@@ -593,21 +593,28 @@ def test_fp4_mla_kv_transfer_from_context_only_cache(
 def test_k3_mla_regions_kv_transfer(monkeypatch, ctx_speculative: bool) -> None:
     """Kimi K3 keeps its MLA state in token-block regions, the HP ring on the FP4 layer itself.
 
-    The FP4 and FP8 latents and the HP positions of prompts ending inside a 16-token tile (65,
-    129 and 383 tokens) reach a generation worker with speculation, whose ring is as large as or
-    larger than the context worker's, as the context worker wrote them.
+    The generation worker receives FP4 and FP8 latents and HP positions for prompts of 65, 129
+    and 383 tokens. Each prompt ends inside a 16-token tile.
+    Without context speculation, only the generation worker rebuilds V scales from K and K scales.
+    With speculation on both sides, the test compares the V scales that both workers rebuild.
     """
     _requires_fp4_mla_backend("triton")
     monkeypatch.setenv(FP4_MLA_ATTENTION_BACKEND_ENV, "triton")
     monkeypatch.delenv(KIMI_K3_FP8_KV_LAYERS_ENV, raising=False)
-    calls = []
+    # The harness builds the context managers first.
+    roles = iter(("context", "generation"))
 
     def factory(tp: int, pp: int, enable_dp: bool) -> list[KimiK3HybridCacheManager]:
-        calls.append((tp, pp, enable_dp))
+        role = next(roles)
+        if ctx_speculative:
+            monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
+        else:
+            monkeypatch.setenv("TRTLLM_DISAGG_ROLE", role)
         managers = _create_k3_managers(
-            tp, pp, enable_dp, speculative=ctx_speculative or len(calls) > 1
+            tp, pp, enable_dp, speculative=ctx_speculative or role == "generation"
         )
         for manager in managers:
+            assert manager.fp4_mla_context_only_cache == (role == "context" and not ctx_speculative)
             assert manager.fp4_mla_layout._hp_manager_layer_ids == [LayerId(1)]
             assert _fp8_layers(manager) == {3}
         return managers
