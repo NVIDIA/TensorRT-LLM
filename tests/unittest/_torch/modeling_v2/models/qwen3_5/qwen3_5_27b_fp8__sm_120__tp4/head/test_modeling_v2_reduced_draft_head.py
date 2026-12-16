@@ -20,13 +20,14 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a C
 
 DEV = "cuda"
 VOCAB, HIDDEN = 4096, 256
+_WAIT_S = 60  # protective timeout of every simulated collective and join
 
 
 class _Group:
     """An all-gather over `n` threads (one per simulated rank): dim-0 concatenation in rank order."""
 
     def __init__(self, n: int) -> None:
-        self.n, self.slots, self.barrier = n, [None] * n, threading.Barrier(n)
+        self.n, self.slots, self.barrier = n, [None] * n, threading.Barrier(n, timeout=_WAIT_S)
 
     def gather_for(self, rank: int):
         def gather(x: torch.Tensor) -> torch.Tensor:
@@ -89,9 +90,13 @@ def test_tp4_matches_subset_argmax(skew: bool) -> None:
             errors.append(e)
             group.barrier.abort()
 
-    threads = [threading.Thread(target=run, args=(r,)) for r in range(4)]
-    [t.start() for t in threads]
-    [t.join() for t in threads]
+    threads = [threading.Thread(target=run, args=(r,), daemon=True) for r in range(4)]
+    try:
+        [t.start() for t in threads]
+        [t.join(timeout=2 * _WAIT_S) for t in threads]
+    finally:
+        group.barrier.abort()  # releases a rank still waiting in a collective
+    assert not any(t.is_alive() for t in threads), "a rank never left its collective"
     assert not errors, errors
     assert len({hd.m for hd in heads}) <= 2 and sum(hd.m for hd in heads) == len(ids)
     for o in outs:
@@ -122,6 +127,19 @@ def test_load_rejects_missing_file_and_accepts_good_file(tmp_path) -> None:
     p = tmp_path / "ids.json"
     p.write_text(json.dumps([3, 1, 2]))
     assert load_draft_vocab(str(p), VOCAB) == [3, 1, 2]
+
+
+def test_fewer_ids_than_ranks_is_refused() -> None:
+    w, _, _ = _problem(4)
+    with pytest.raises(ValueError, match="3 draft ids cannot cover 4"):
+        ReducedVocabDraftHead(
+            w[: VOCAB // 4],
+            [5, 9, 1000],
+            tp_rank=3,
+            tp_size=4,
+            vocab_size=VOCAB,
+            all_gather=lambda x: x,
+        )
 
 
 def test_rejects_non_plain_head_and_missing_gather() -> None:

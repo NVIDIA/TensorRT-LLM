@@ -79,6 +79,10 @@ class ReducedVocabDraftHead:
         all_gather: Optional[AllGather] = None,
     ) -> None:
         ids = validate_draft_vocab(list(ids), vocab_size)
+        if len(ids) < tp_size:
+            # Rank r serves ids[k] for k % tp == r; a rank without ids fails its first greedy step while the
+            # other ranks wait in the all-gather.
+            raise ValueError(f"{len(ids)} draft ids cannot cover {tp_size} tensor-parallel ranks")
         check_head_weight(weight, tp_size, vocab_size)
         if tp_size > 1 and all_gather is None:
             raise ValueError("tp_size > 1 needs an all_gather")

@@ -81,6 +81,8 @@ def _config(
 def _args(mode="auto", kv=None, **kwargs) -> TorchLlmArgs:
     kv = dict(mamba_ssm_cache_dtype="float32") if kv is None else kv
     extra = {} if mode is None else dict(modeling_v2=mode)
+    # The target serves speculative batches below 16 requests; the default engine batch is far above.
+    kwargs.setdefault("max_batch_size", 8)
     return TorchLlmArgs(
         model="/tmp/dummy_model", kv_cache_config=KvCacheConfig(**kv), **extra, **kwargs
     )
@@ -263,7 +265,7 @@ def test_host_allreduce_blocks_above_sm_count_is_an_error(monkeypatch):
 def test_speculative_options_without_speculation_are_an_error(option, tmp_path):
     if option == "draft_vocab_file":
         ids = tmp_path / "ids.json"
-        ids.write_text("[0, 1, 2]")
+        ids.write_text("[0, 1, 2, 3]")
         option = dict(draft_vocab_file=str(ids))
     config = _config(**{OPTIONS_KEY: option})
     with pytest.raises(ValueError, match="needs speculative decoding"):
@@ -297,7 +299,7 @@ def test_draft_vocab_file_contents_are_checked_at_routing(tmp_path, text, why):
 )
 def test_every_option_is_honored_by_both_speculative_modes(spec, target, tmp_path):
     ids = tmp_path / "ids.json"
-    ids.write_text("[0, 1, 2]")
+    ids.write_text("[0, 1, 2, 3, 4, 5, 6, 7]")
     options = dict(
         replay_value_tile=32,
         ba_kernel=True,
@@ -307,3 +309,57 @@ def test_every_option_is_honored_by_both_speculative_modes(spec, target, tmp_pat
     )
     config = _config(spec_config=spec, **{OPTIONS_KEY: options})
     assert _qualified(modeling_v2_resolve(config, _args("require"))) == target
+
+
+def test_draft_vocab_smaller_than_tp_size_is_an_error(tmp_path):
+    """Rank r serves ids[k] for k % tp == r: three ids leave rank 3 with none."""
+    spec = MTPDecodingConfig(max_draft_len=3)
+
+    def resolve(text):
+        ids = tmp_path / "ids.json"
+        ids.write_text(text)
+        config = _config(spec_config=spec, **{OPTIONS_KEY: dict(draft_vocab_file=str(ids))})
+        return modeling_v2_resolve(config, _args("auto"))
+
+    with pytest.raises(ValueError, match="holds 3 ids; it needs at least 4"):
+        resolve("[10, 20, 30]")
+    assert _qualified(resolve("[10, 20, 30, 40, 50, 60, 70, 80]")) == _TARGET
+
+
+@pytest.mark.parametrize("mode", ["auto", "require"])
+@pytest.mark.parametrize("kind", ["mtp", "dflash"])
+def test_speculative_engine_batch_limit(mode, kind):
+    """A verify step of 16 requests takes the partitioned replay, which the target lacks."""
+    spec = (
+        MTPDecodingConfig(max_draft_len=3)
+        if kind == "mtp"
+        else DFlashDecodingConfig(max_draft_len=7, speculative_model="/tmp/dummy_drafter")
+    )
+    config = _config(spec_config=spec)
+    assert modeling_v2_resolve(config, _args(mode, max_batch_size=15)) is not None
+    if mode == "auto":
+        assert modeling_v2_resolve(config, _args(mode, max_batch_size=16)) is None
+    else:
+        with pytest.raises(Exception, match="15 requests"):
+            modeling_v2_resolve(config, _args(mode, max_batch_size=16))
+
+
+def test_large_batches_without_speculation_still_route():
+    assert modeling_v2_resolve(_config(), _args("auto", max_batch_size=256)) is not None
+
+
+def test_dynamic_tree_mtp_is_declined():
+    spec = MTPDecodingConfig(max_draft_len=3, use_dynamic_tree=True, dynamic_tree_max_topK=2)
+    assert modeling_v2_resolve(_config(spec_config=spec), _args("auto")) is None
+    config = _config(spec_config=spec, **{OPTIONS_KEY: dict(ba_kernel=True)})
+    with pytest.raises(ValueError, match="dynamic draft tree"):
+        modeling_v2_resolve(config, _args("auto"))
+
+
+def test_explicit_options_are_not_dropped_on_unclaimed_hardware(monkeypatch):
+    """`auto` on another GPU generation must raise for an explicit option, not fall back silently."""
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 3))
+    config = _config(**{OPTIONS_KEY: dict(ba_kernel=True)})
+    with pytest.raises(ValueError, match="no target claims this deployment"):
+        modeling_v2_resolve(config, _args("auto"))
+    assert modeling_v2_resolve(_config(), _args("auto")) is None

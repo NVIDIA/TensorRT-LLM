@@ -294,6 +294,9 @@ def route(
         text.vocab_size,
     )
     recipe = _mixed_precision_recipe(model_config)
+    # Read (and validate) the explicit options first: a deployment no target claims must not
+    # silently drop them.
+    options = _fp8_tp4_options_of(pretrained_config)
 
     # Qwen3.8-27B-NVFP4 on one RTX PRO 6000 Blackwell (sm120), no speculative decoding.
     if (
@@ -304,6 +307,11 @@ def route(
         and spec_config is None
     ):
         # Decline before the import: importing the target loads its native library.
+        if options is not None:
+            raise ValueError(
+                f"{_FP8_TP4_OPTIONS_KEY} is set but the Qwen3.8-27B-NVFP4 target takes no options; "
+                "they apply to the qwen3_5_27b_fp8__sm_120__tp4 target only"
+            )
         _check_layer_pattern(text)
         _check_text_config(text)
         _check_rope(text)
@@ -328,10 +336,9 @@ def route(
     ):
         # An explicit request is never dropped silently: bad options raise ValueError, and a
         # deployment the target declines below raises instead of falling back.
-        options = _fp8_tp4_options_of(pretrained_config)
         try:
             _fp8_tp4_claim.check_topology(model_config)
-            _fp8_tp4_claim.check_speculative(spec_config)
+            _fp8_tp4_claim.check_speculative(spec_config, llm_args.max_batch_size)
             _check_layer_pattern(text)
             _check_text_config(text)
             _check_rope(text)
@@ -363,6 +370,13 @@ def route(
             return ModelingV2Qwen3527BFp8Sm120Tp4DFlash
         return ModelingV2Qwen3527BFp8Sm120Tp4
 
+    if options is not None:
+        raise ValueError(
+            f"{_FP8_TP4_OPTIONS_KEY} is set but no target claims this deployment (compute "
+            f"capability {compute_capability}, {mapping.world_size} ranks, "
+            f"{'the' if recipe else 'not the'} FP8/NVFP4 MIXED_PRECISION recipe); the options "
+            "apply to the qwen3_5_27b_fp8__sm_120__tp4 target only"
+        )
     raise NoTarget(
         f"compute capability {compute_capability}, text shape {shape}, "
         f"{'the' if recipe else 'not the'} FP8/NVFP4 MIXED_PRECISION recipe, "

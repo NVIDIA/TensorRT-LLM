@@ -24,6 +24,9 @@ if TYPE_CHECKING:
 
 TP_SIZE = 4
 MAX_DRAFT_LEN = 7
+# The cache manager (no fused verify) switches a verify step to the partitioned replay at 16 generation
+# requests (`CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE`), which the target does not implement.
+MAX_SPECULATIVE_BATCH = 15
 
 
 def fp8_block_scales_recipe(model_config: ModelConfig) -> bool:
@@ -54,14 +57,23 @@ def check_topology(model_config: ModelConfig) -> None:
         raise NoTarget("a multi-node mapping; the target's all-reduce path is single node")
 
 
-def check_speculative(spec_config) -> None:
-    """No speculation, or one-model MTP or DFlash with up to `MAX_DRAFT_LEN` draft tokens."""
+def check_speculative(spec_config, max_batch_size: int | None = None) -> None:
+    """No speculation, or one-model MTP or DFlash with up to `MAX_DRAFT_LEN` draft tokens, linear draft
+    chains, and an engine that cannot reach `MAX_SPECULATIVE_BATCH` + 1 generation requests."""
     if spec_config is None:
         return
     mode = spec_config.spec_dec_mode
     if not (mode.is_mtp_eagle_one_model() or mode.is_dflash()):
         raise NoTarget(
             f"speculative decoding {mode.name}; the target runs MTP and DFlash one-model"
+        )
+    if getattr(spec_config, "use_dynamic_tree", False):
+        raise NoTarget("a dynamic draft tree; the target verifies linear draft chains only")
+    if max_batch_size is not None and max_batch_size > MAX_SPECULATIVE_BATCH:
+        raise NoTarget(
+            f"max_batch_size={max_batch_size} with speculative decoding; a verify step of "
+            f"{MAX_SPECULATIVE_BATCH + 1} or more generation requests takes the partitioned cached "
+            f"replay the target does not implement, so it serves at most {MAX_SPECULATIVE_BATCH} requests"
         )
     draft_len = getattr(spec_config, "max_draft_len", None)
     if not draft_len or not 1 <= draft_len <= MAX_DRAFT_LEN:
@@ -117,7 +129,14 @@ def check_options(options: Sm120Tp4Options | None, spec_config, vocab_size: int)
                     "speculative-decoding step, and none runs"
                 )
     if options.draft_vocab_file is not None:
-        load_draft_vocab(options.draft_vocab_file, vocab_size)
+        ids = load_draft_vocab(options.draft_vocab_file, vocab_size)
+        if len(ids) < TP_SIZE:
+            # Rank r serves ids[k] for k % tp == r: fewer ids than ranks leaves a rank with none, and the
+            # first greedy draft step fails there while the other ranks wait in the all-gather.
+            raise ValueError(
+                f"draft_vocab_file holds {len(ids)} ids; it needs at least {TP_SIZE} (one per "
+                "tensor-parallel rank)"
+            )
     if options.host_allreduce:
         sm_count = _sm_count()
         if options.host_allreduce_num_blocks > sm_count:
