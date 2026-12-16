@@ -129,6 +129,24 @@ accumulator, so the logits that the log probabilities come from are never rounde
 BF16. On 4x GB300 it leaves the step times unchanged within noise, and greedy outputs
 of a set of long prompts match the BF16 head token for token.
 
+With rejection sampling, the MTP worker samples and verifies with this target's kernels:
+
+- Each draft token is drawn from `softmax(logits / T)` of the draft head, and that
+  proposal is stored for the next step's acceptance. The request's top-k, top-p and
+  min-p filters shape the target distribution but not the proposal. Rejection sampling
+  emits tokens from the target distribution for any proposal, so with filters only the
+  share of accepted drafts changes.
+- The acceptance makes the built-in kernel's decisions from the same random numbers.
+  After a rejection it draws from the residual distribution on many programs per
+  request; a drawn token can differ from the built-in kernel's where the random
+  threshold falls within rounding of a running sum.
+- The first draft pass runs its FFN and norms only on the rows the later passes read
+  (`TLLM_SPEC_DISABLE_DRAFT_ROW_PICK=1` runs them on every row).
+
+The target distribution and the target log probabilities stay the built-in ones, and a
+greedy row's draft is the argmax of its logits. `TRTLLM_GLM53_SPEC_TAIL=0` keeps the
+built-in draft sampler, acceptance and draft-loop bookkeeping.
+
 ## Decode all-reduce and mHC boundary
 
 Decode steps of up to 128 rows (32 requests at MTP-3) run each sublayer's TP all-reduce
@@ -180,7 +198,9 @@ over NVLink rather than NCCL. The results are NCCL's bit for bit: the reduce-sca
 in the order of the NCCL ring on four GPUs. The kernels need peer access between the four
 GPUs and a workspace on each of 16 KiB per token of the engine's token budget (512 MiB at
 `--max_num_tokens 32768`). Without peer access, and for blocks the workspace does not hold,
-the target uses NCCL. `TRTLLM_GLM53_SP_PUSH=0` keeps every step on NCCL.
+the target uses NCCL. The target and draft heads all-gather their vocabulary shards with
+the same kind of kernel and workspace, the target's straight into FP32, bit for bit NCCL's
+gather and the widening after it. `TRTLLM_GLM53_SP_PUSH=0` keeps every step on NCCL.
 
 ## Updating the rollout policy
 

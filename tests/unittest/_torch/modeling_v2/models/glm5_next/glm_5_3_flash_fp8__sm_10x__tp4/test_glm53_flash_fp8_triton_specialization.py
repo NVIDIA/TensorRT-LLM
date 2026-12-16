@@ -12,6 +12,7 @@ its KV-length and request-id rows, which context steps slice at token offsets.
 import pytest
 
 from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.ops.attention import (  # noqa: E501
+    generation_rows,
     head_major,
     kpool_select,
     latent_values,
@@ -21,6 +22,15 @@ from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x_
 )
 from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.ops.norm import (  # noqa: E501
     rms_norm_gated_token_major,
+)
+from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.ops.sampling import (  # noqa: E501
+    chain_accept,
+    draft_sample,
+    padding_rows,
+)
+from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.ops.spec import (  # noqa: E501
+    draft_rows,
+    window_embedding,
 )
 
 pytestmark = pytest.mark.cpu_only
@@ -35,6 +45,40 @@ _KERNELS = (
     (latent_values._latent_values_kernel, {"R"}, set()),
     (rms_norm_gated_token_major._rms_norm_gated_fwd_multirow_kernel, {"M"}, set()),
     (kpool_select._kpool_select_kernel, set(), {"KV_LENS", "REQUEST_IDS"}),
+    (sp_collectives._vocab_gather_kernel, {"rows"}, set()),
+    (draft_sample._draft_stats_kernel, {"vocab", "nsplit", "dummy_row"}, {"temps", "slots"}),
+    (
+        draft_sample._draft_write_kernel,
+        {"vocab", "nsplit", "dummy_row", "step_offset", "slot_offset"},
+        {"temps", "seeds", "offsets", "slots"},
+    ),
+    (
+        chain_accept._chain_tiles_kernel,
+        {"num_draft", "vocab", "num_tiles"},
+        {"tokens", "slots", "seeds", "offsets"},
+    ),
+    (
+        chain_accept._chain_finish_kernel,
+        {"num_draft", "vocab", "num_tiles"},
+        {"tokens", "slots", "seeds", "offsets"},
+    ),
+    (
+        padding_rows._zero_padding_rows_kernel,
+        {"first_request", "rows_per_request", "dummy_row", "vocab"},
+        {"slots"},
+    ),
+    (
+        draft_rows._step0_rows_kernel,
+        {"num_contexts", "num_gens", "width", "num_ctx_tokens"},
+        {"seq_lens", "num_accepted", "batch_indices"},
+    ),
+    (
+        draft_rows._next_new_tokens_kernel,
+        {"batch", "num_draft", "accepted_stride", "drafts_stride"},
+        {"accepted", "batch_indices", "num_accepted", "drafts"},
+    ),
+    (generation_rows._generation_rows_kernel, {"pages", "table_stride"}, {"kv_lens", "tables"}),
+    (window_embedding._window_embedding_kernel, {"hidden"}, {"ids"}),
 )
 
 

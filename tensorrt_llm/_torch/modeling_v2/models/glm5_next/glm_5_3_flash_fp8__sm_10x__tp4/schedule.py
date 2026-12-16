@@ -26,6 +26,8 @@ from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._utils import async_tensor_h2d
 
+from .ops.attention.generation_rows import generation_rows
+
 LINEAR_ATTENTION = "linear_attention"
 SPARSE_ATTENTION = "deepseek_sparse_attention"
 DENSE_MLP = "dense"
@@ -129,6 +131,9 @@ class GenerationRows:
     def build(
         cls, kv_lens: torch.Tensor, block_tables: torch.Tensor, tokens: int
     ) -> "GenerationRows":
+        if kv_lens.is_cuda and block_tables.stride(-1) == 1:
+            # One launch; with one row per request the tables are the block tables themselves.
+            return cls(*generation_rows(kv_lens, block_tables, tokens))
         steps = torch.arange(tokens, device=kv_lens.device)
         positions = (kv_lens - tokens).unsqueeze(1) + steps
         visible = (positions + 1).reshape(-1)

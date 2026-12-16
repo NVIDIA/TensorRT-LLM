@@ -47,12 +47,13 @@ from tensorrt_llm._torch.modeling_v2._router_index import (
     disable_v2_by_default,
     step_contract_enabled,
 )
-from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allreduce import allreduce, allreduce_group_args
 from tensorrt_llm._torch.modeling_v2.catalog.graph.eager_on_graph import eager_on_graph
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
+from tensorrt_llm._torch.modules.logits_cast import widen_logits_to_fp32
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
+from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.speculative import get_spec_worker, should_use_separate_draft_kv_cache
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
@@ -78,10 +79,12 @@ from .ops.comm.sp_collectives import (
     sp_allgather,
     sp_gather_ffn_inputs,
     sp_reducescatter,
+    sp_vocab_allgather,
 )
 from .ops.gemm.low_m_bf16_gemm import low_m_bf16_gemm
 from .ops.moe.prefill_moe import PrefillMoeWorkspace
 from .ops.quantization.fp8_quantize_1x128 import fp8_quantize_1x128
+from .ops.spec.window_embedding import window_embedding
 from .refit import WeightRefit
 from .schedule import DENSE_MLP, LINEAR_ATTENTION, MixedRows, StepSchedule
 from .spec_worker import GENERATION_GRAPHS_KEY, PassGraphs, build_spec_worker
@@ -195,11 +198,14 @@ class _Comm:
         step's, the padding of the last blocks, sum to zero)."""
         return sp_reducescatter(partial, rows, self.sp, self.group, self.process_group)
 
-    def gather_vocab(self, local: torch.Tensor) -> torch.Tensor:
-        """``[rows, vocab / tp]`` shards -> ``[rows, vocab]``, rank-major along the vocabulary."""
-        rows = local.shape[0]
-        stacked = allgather(local.contiguous(), None, self.group, self.process_group)
-        return stacked.view(self.tp_size, rows, -1).transpose(0, 1).reshape(rows, -1)
+    def gather_vocab(
+        self, local: torch.Tensor, out_dtype: Optional[torch.dtype] = None
+    ) -> torch.Tensor:
+        """``[rows, vocab / tp]`` shards -> ``[rows, vocab]``, rank-major along the vocabulary, in
+        ``out_dtype`` (``local``'s by default; FP32 widens BF16 shards). Peer-store kernels on the
+        sequence-parallel workspace where it holds the shards, NCCL otherwise."""
+        out_dtype = local.dtype if out_dtype is None else out_dtype
+        return sp_vocab_allgather(local, out_dtype, self.sp, self.group, self.process_group)
 
 
 def _expand_streams(x: torch.Tensor, mult: int) -> torch.Tensor:
@@ -386,12 +392,15 @@ class PrefillTarget:
         input_ids: torch.Tensor,
         hidden_states: torch.Tensor,
         generation_graphs: Optional[PassGraphs] = None,
+        pick_rows: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """The MTP layer over a step with context rows, sequence parallel like the decoder:
         its row-parallel eh_proj reduce-scatters to the owned rows, the attention and the FFN
         are all-gather, sublayer, reduce-scatter, and the head-normalized output is gathered
         back to every row. With ``generation_graphs`` the generation rows' attention replays
-        from those graphs (``generation_partial_from_graph``)."""
+        from those graphs (``generation_partial_from_graph``). With ``pick_rows`` the rows after
+        the attention are gathered, those rows picked, and the FFN and the head norm run on them
+        under TP, as in a decode step: the output is those rows only."""
         core = self.core
         comm = self.comm
         mtp = core.mtp
@@ -404,6 +413,11 @@ class PrefillTarget:
         partial = self._mla_partial(mtp.attention, full, step, rows, generation_graphs)
         del full
         residual = residual + comm.scatter(partial, rows)
+        if pick_rows is not None:
+            picked = comm.gather(residual, num_tokens)[pick_rows]
+            x = flashinfer_rmsnorm(picked, mtp.w.post_norm, eps)
+            picked = picked + comm.allreduce(mtp.mlp.partial(x))
+            return flashinfer_rmsnorm(picked, mtp.w.head_norm, eps)
         x = flashinfer_rmsnorm(residual, mtp.w.post_norm, eps)
         residual = residual + comm.scatter(self._ffn_partial(mtp.mlp, x, num_tokens), rows)
         return comm.gather(flashinfer_rmsnorm(residual, mtp.w.head_norm, eps), num_tokens)
@@ -585,10 +599,15 @@ class DecodeTarget:
         return _collapse_streams(residual, core.w.final_norm, eps)
 
     def mtp_forward(
-        self, step: StepSchedule, input_ids: torch.Tensor, hidden_states: torch.Tensor
+        self,
+        step: StepSchedule,
+        input_ids: torch.Tensor,
+        hidden_states: torch.Tensor,
+        pick_rows: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """The MTP layer over generation rows under TP: eh_proj's row-parallel partial, then
-        attention and FFN with plain residuals, each reduced once."""
+        attention and FFN with plain residuals, each reduced once. With ``pick_rows`` everything
+        after the attention runs on those rows only, and the output is those rows."""
         core = self.core
         comm = self.comm
         mtp = core.mtp
@@ -597,6 +616,8 @@ class DecodeTarget:
         residual = comm.allreduce(_linear(own_cols, mtp.w.eh_proj))
         x = flashinfer_rmsnorm(residual, mtp.w.input_norm, eps)
         residual = residual + comm.allreduce(mtp.attention.generation_partial(x, step))
+        if pick_rows is not None:
+            residual = residual[pick_rows]
         x = flashinfer_rmsnorm(residual, mtp.w.post_norm, eps)
         residual = residual + comm.allreduce(mtp.mlp.partial(x))
         return flashinfer_rmsnorm(residual, mtp.w.head_norm, eps)
@@ -661,11 +682,19 @@ def _mtp_own_columns(
     # columns. RMSNorm still reduces over all 4096 features of the selected half.
     half, shard = divmod(core.comm.tp_rank, core.comm.tp_size // 2)
     if half == 0:
-        if core.use_rejection_sampling:
-            # The worker leaves -1 in the unused tail of each verification window.
-            # Keep the original accepted-token buffer intact for the sampler.
-            input_ids = input_ids.masked_fill(input_ids == -1, 0)
-        inputs = torch.nn.functional.embedding(input_ids, core.w.embed)
+        if (
+            core.use_rejection_sampling
+            and input_ids.is_cuda
+            and input_ids.dim() == 1
+            and core.w.embed.is_contiguous()
+        ):
+            # The worker leaves -1 in the unused tail of each verification window: those rows
+            # embed token 0, and the sampler's accepted-token buffer is only read.
+            inputs = window_embedding(input_ids.contiguous(), core.w.embed)
+        else:
+            if core.use_rejection_sampling:
+                input_ids = input_ids.masked_fill(input_ids == -1, 0)
+            inputs = torch.nn.functional.embedding(input_ids, core.w.embed)
         normalized = flashinfer_rmsnorm(inputs, mtp.w.enorm, eps)
     else:
         normalized = flashinfer_rmsnorm(hidden_states, mtp.w.hnorm, eps)
@@ -809,15 +838,18 @@ class Glm53FlashFp8Sm10xTp4Core(DecoderModel):
         hidden_states: torch.Tensor,
         attn_metadata: AttentionMetadata,
         generation_graphs: Optional[PassGraphs] = None,
+        pick_rows: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """The MTP layer on the metadata of this draft call: the worker rewrites the metadata
         in place between draft steps, so the target is chosen per call. ``generation_graphs``
-        (a step with context rows) replay the generation rows' attention."""
+        (a step with context rows) replay the generation rows' attention; ``pick_rows`` (the
+        draft loop's first step) are the rows the layer returns, the part after the attention
+        running on them only."""
         step = StepSchedule.build(attn_metadata)
         target = self.select_target(attn_metadata)
-        if generation_graphs is not None and target is self._prefill:
-            return target.mtp_forward(step, input_ids, hidden_states, generation_graphs)
-        return target.mtp_forward(step, input_ids, hidden_states)
+        if target is self._prefill:
+            return target.mtp_forward(step, input_ids, hidden_states, generation_graphs, pick_rows)
+        return target.mtp_forward(step, input_ids, hidden_states, pick_rows)
 
     def mtp_cache_state(self, attn_metadata: AttentionMetadata) -> tuple:
         """The addresses of the cache state the MTP layer's generation forward reads besides its
@@ -865,13 +897,29 @@ class _VocabParallelHead:
         # The last rank's shard is padded to the shard size; the padding is no vocabulary entry.
         return logits[..., : -self.padding_size] if self.padding_size else logits
 
+    def widened(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """``widen_logits_to_fp32(self(hidden_states))``, what the logits processor returns for this
+        head, bit for bit: the gather writes the FP32 logits itself."""
+        local = _head_logits(hidden_states, self.lm_head)
+        if self.padding_size or local.dtype not in (torch.bfloat16, torch.float32):
+            logits = self.comm.gather_vocab(local)
+            return widen_logits_to_fp32(
+                logits[..., : -self.padding_size] if self.padding_size else logits
+            )
+        return self.comm.gather_vocab(local, torch.float32)
+
 
 class MTPLayer:
     """The checkpoint's MTP layer as the speculative worker drives it: ``__call__`` runs the
     layer (whose output is already ``shared_head.norm``-ed, unlike DeepSeek's) and
     ``shared_head`` projects it, without another norm, to this rank's vocabulary shard of
     the draft logits. The worker gathers the vocabulary for rejection sampling and only
-    the local maxima for greedy drafts."""
+    the local maxima for greedy drafts. The draft loop's first step hands the rows it reads
+    as ``pick_rows`` (``draft_layer_picks_rows``): the attention runs on every row, the FFN and
+    the norms on those rows."""
+
+    #: The layer takes ``pick_rows`` (``speculative.interface.draft_layer_picks_rows``).
+    supports_pick_rows = True
 
     def __init__(self, core: Glm53FlashFp8Sm10xTp4Core) -> None:
         self.core = core
@@ -885,11 +933,14 @@ class MTPLayer:
         hidden_states: Optional[torch.Tensor] = None,
         attn_metadata: Optional[AttentionMetadata] = None,
         spec_metadata: Optional[SpecMetadata] = None,
+        pick_rows: Optional[torch.Tensor] = None,
         **kwargs: Any,
     ) -> torch.Tensor:
         graphs = kwargs.get(GENERATION_GRAPHS_KEY)
         del embed_tokens, all_rank_num_tokens, position_ids, kwargs  # NoPE; own embedding
-        hidden_states = self.core.mtp_forward(input_ids, hidden_states, attn_metadata, graphs)
+        hidden_states = self.core.mtp_forward(
+            input_ids, hidden_states, attn_metadata, graphs, pick_rows
+        )
         if spec_metadata is not None:
             spec_metadata.maybe_capture_hidden_states(0, hidden_states, None)
         return hidden_states
@@ -949,6 +1000,10 @@ class ModelingV2Glm53FlashFp8Sm10xTp4(
     #: The KDA layers reset a fresh request's recurrent state and conv window in their prefill
     #: only, so the engine must not run a one-token prompt as a decode row.
     resets_recurrent_state_in_context = True
+
+    #: The engine's step-loop hooks: the one-model speculative sampler's tail bookkeeping without
+    #: its no-op launches (a generation-only step's acceptance outputs are the result as they are).
+    runtime_hooks = RuntimeHooks(spec_tail_bookkeep=True)
 
     def __init__(self, model_config: ModelConfig, *args: Any, **kwargs: Any) -> None:
         # ``route`` declines the same facts; this covers a direct construction.
@@ -1114,8 +1169,15 @@ class ModelingV2Glm53FlashFp8Sm10xTp4(
             if return_context_logits:
                 head = self.lm_head
             return self.logits_processor.forward(hidden, head, attn_metadata, return_context_logits)
+        gather_ids = spec_metadata.gather_ids
+        # A generation-only step verifies every row, in order (each request's window).
+        verify = (
+            hidden
+            if attn_metadata.num_contexts == 0 and gather_ids.shape[0] == hidden.shape[0]
+            else hidden[gather_ids]
+        )
         logits = self.spec_worker.target_logits(
-            hidden[spec_metadata.gather_ids],
+            verify,
             head,
             self.logits_processor,
             attn_metadata,

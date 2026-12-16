@@ -32,6 +32,7 @@ def _worker(rows: int = 8) -> _Worker:
     worker._pass_graphs = spec_worker.PassGraphs()
     worker._pass_graphs.rows = rows
     worker._forward_state_key = lambda md: (md.kv_lens_cuda.data_ptr(),)
+    worker._own_tail = False
     worker._graph_passes = False
     worker._probs_last_dim = {}
     worker.guided_decoder = None

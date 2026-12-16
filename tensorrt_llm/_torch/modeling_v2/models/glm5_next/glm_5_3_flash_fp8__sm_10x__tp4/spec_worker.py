@@ -1,12 +1,32 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The one-model MTP-Eagle worker of this target: the built-in worker, with the later draft passes
-of steps with context rows replayed from CUDA graphs.
+"""The one-model MTP-Eagle worker of this target: the built-in worker, with this target's sampling
+kernels and with the later draft passes of steps with context rows replayed from CUDA graphs.
 
-The engine replays a generation-only step, worker included, from one CUDA graph per batch size; a
-step with context rows runs the worker eagerly. Its first draft pass covers every row of the step.
-Before the second pass the built-in loop switches the attention metadata to one generation row per
-request, so every later pass launches the same kernels for a given request count. This worker
+Sampling and bookkeeping (``TRTLLM_GLM53_SPEC_TAIL=0`` keeps the built-in ones):
+
+- the target logits are gathered over the vocabulary straight into FP32 (``_VocabParallelHead.widened``),
+  bit for bit the logits processor's gather and widening;
+- an advanced draft step (rejection sampling, a non-greedy batch) draws its tokens with
+  ``ops/sampling/draft_sample``: inverse CDF of ``softmax(logits / T)``, the proposal stored in place
+  in the slot-indexed draft probabilities. The request's top-k / top-p / min-p filters do not shape the
+  proposal; the acceptance below keeps the emitted tokens on the target distribution for any proposal;
+- the rejection acceptance reads those slots in place (``ops/sampling/chain_accept``, installed as the
+  speculative interface's slot-indexed chain sampling while this worker runs): the stock kernel's
+  acceptance decisions bit for bit, its draw after a rejection on many programs per request;
+- the logits rows of CUDA-graph padding requests are zeroed in place (``ops/sampling/padding_rows``)
+  rather than in a copy of every row;
+- the first draft step's rows and the next step's input tokens come from one launch each
+  (``ops/spec/draft_rows``), and a generation-only first pass reads the accepted tokens in place
+  instead of a concatenation with no context tokens.
+
+The target's distribution itself (``_compute_probs_from_logits``, with the request's filters) and the
+target logprobs stay the built-in ones.
+
+Draft pass graphs: the engine replays a generation-only step, worker included, from one CUDA graph per
+batch size; a step with context rows runs the worker eagerly. Its first draft pass covers every row of
+the step. Before the second pass the built-in loop switches the attention metadata to one generation row
+per request, so every later pass launches the same kernels for a given request count. This worker
 records them per request count and replays them in each later pass:
 
 - the MTP layer's forward, one graph for all later passes;
@@ -17,9 +37,9 @@ In the first pass the generation rows (each request's verified window) attend as
 step too; the MTP layer replays that attention from a graph per request count
 (``PrefillTarget``), the context rows' attention stays eager.
 
-The acceptance, the rest of the first pass, the LM head GEMM and the bookkeeping between passes
-stay the built-in worker's, so a replayed step launches what the eager step launches. The first
-step at a request count runs its passes eagerly, then records them.
+The rest of the first pass, the LM head GEMM and the bookkeeping between passes stay the built-in
+worker's, so a replayed step launches what the eager step launches. The first step at a request count
+runs its passes eagerly, then records them.
 """
 
 from __future__ import annotations
@@ -31,16 +51,33 @@ import torch
 
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.attention.backends.sparse.params import MTPIndexShareMetadata
+from tensorrt_llm._torch.modules import logits_processor as _logits_processor
+from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
 from tensorrt_llm._torch.nccl_window_graph import (
     defer_capture_gc,
     nccl_window_graph_owner,
     release_nccl_window_graph_owner,
 )
 from tensorrt_llm._torch.speculative import MTPEagleWorker
-from tensorrt_llm._torch.speculative.interface import SpecMetadata, _watermark_active
+from tensorrt_llm._torch.speculative import interface as _spec_interface
+from tensorrt_llm._torch.speculative.interface import (
+    _RNG_SLOT_SPAN,
+    SpecMetadata,
+    _watermark_active,
+    set_chain_speculative_sampling_slot_override,
+)
+
+from .ops.sampling import chain_accept as _chain
+from .ops.sampling import draft_sample as _draft
+from .ops.sampling.padding_rows import zero_padding_rows
+from .ops.spec import draft_rows as _draft_rows
 
 #: ``TRTLLM_GLM53_DRAFT_PASS_GRAPHS=0`` keeps every draft pass of a step with context rows eager.
 PASS_GRAPHS_ENV = "TRTLLM_GLM53_DRAFT_PASS_GRAPHS"
+
+#: ``TRTLLM_GLM53_SPEC_TAIL=0`` keeps the built-in target-logits widening, draft sampler, padding-row
+#: fill, rejection kernel and draft-loop row bookkeeping.
+SPEC_TAIL_ENV = "TRTLLM_GLM53_SPEC_TAIL"
 
 #: The first draft pass's input key that hands the MTP layer the graphs of its generation rows.
 GENERATION_GRAPHS_KEY = "generation_graphs"
@@ -123,8 +160,8 @@ class PassGraphs:
 
 
 class Glm53MTPEagleWorker(MTPEagleWorker):
-    """The built-in one-model MTP-Eagle worker; in a step with context rows, the draft passes after
-    the first replay CUDA graphs (see the module docstring).
+    """The built-in one-model MTP-Eagle worker with this target's sampling kernels; in a step with
+    context rows, the draft passes after the first replay CUDA graphs (see the module docstring).
 
     Args:
         forward_state_key: the addresses of the cache state the MTP layer's generation forward
@@ -144,6 +181,7 @@ class Glm53MTPEagleWorker(MTPEagleWorker):
         super().__init__(spec_config, model_config, use_separate_draft_kv_cache, mapping=mapping)
         self._pass_graphs = PassGraphs() if os.environ.get(PASS_GRAPHS_ENV, "1") == "1" else None
         self._forward_state_key = forward_state_key
+        self._own_tail = os.environ.get(SPEC_TAIL_ENV, "1") == "1"
         # Whether the running step's later passes replay graphs (set by _forward_impl).
         self._graph_passes = False
         # The draft-probability width each sampling graph's eager run published.
@@ -168,6 +206,11 @@ class Glm53MTPEagleWorker(MTPEagleWorker):
         self._graph_passes = self._replays_later_passes(
             attn_metadata, spec_metadata, resource_manager
         )
+        # The slot-indexed rejection kernel is a hook of the speculative interface; this worker's
+        # stands in only while the worker runs.
+        previous = getattr(_spec_interface, "_CHAIN_SPEC_SLOT_OVERRIDE", None)
+        if self._own_tail:
+            set_chain_speculative_sampling_slot_override(self._chain_accept)
         try:
             return super()._forward_impl(
                 input_ids,
@@ -181,6 +224,153 @@ class Glm53MTPEagleWorker(MTPEagleWorker):
             )
         finally:
             self._graph_passes = False
+            if self._own_tail:
+                set_chain_speculative_sampling_slot_override(previous)
+
+    # -- sampling ---------------------------------------------------------------------------------
+
+    def target_logits(
+        self, hidden_states, lm_head, logits_processor, attn_metadata, spec_metadata, draft_model
+    ) -> torch.Tensor:
+        """The built-in worker's FP32 target logits; where they are the plain logits processor's
+        over this target's vocabulary-parallel head, the head's gather writes them in FP32 itself."""
+        widened = getattr(lm_head, "widened", None)
+        if (
+            self._own_tail
+            and widened is not None
+            and type(logits_processor) is LogitsProcessor
+            and getattr(_logits_processor, "_LOGITS_WIDEN_OVERRIDE", None) is None
+            and (
+                spec_metadata is None
+                or not self.verifies_on_target_shard
+                or not (self._vocab_parallel_argmax or self._samples_sharded_temperature)
+            )
+        ):
+            return widened(hidden_states)
+        return super().target_logits(
+            hidden_states, lm_head, logits_processor, attn_metadata, spec_metadata, draft_model
+        )
+
+    def _takes_draft_sample(self, logits, spec_metadata, batch_size: int, draft_step) -> bool:
+        """Whether ``ops/sampling/draft_sample`` serves this advanced draft step: the rejection
+        path's per-step form with one row per request, no watermark and no d2t map. Shapes and host
+        state only, so a captured graph keeps the decision it was captured with."""
+        if not self._own_tail or draft_step is None or not spec_metadata.use_rejection_sampling:
+            return False
+        if _watermark_active(spec_metadata) or self._d2t is not None:
+            return False
+        probs = spec_metadata.draft_probs
+        slots = spec_metadata.batch_slot_ids
+        if probs is None or slots is None or probs.dim() != 3 or probs.stride(2) != 1:
+            return False
+        if (
+            logits.dim() != 2
+            or logits.shape[0] != batch_size
+            or logits.stride(-1) != 1
+            or logits.dtype not in (torch.bfloat16, torch.float32)
+        ):
+            return False
+        vocab = logits.shape[1]
+        if vocab > _draft.CHUNK * _draft.MAX_SPLITS or probs.shape[2] < vocab:
+            return False
+        if not 0 <= draft_step < probs.shape[1] or slots.shape[0] < batch_size:
+            return False
+        for name, dtype in (
+            ("request_temperatures", torch.float32),
+            ("request_seeds", torch.int64),
+            ("request_offsets", torch.int64),
+        ):
+            buffer = getattr(spec_metadata, name, None)
+            if buffer is None or buffer.dtype != dtype or buffer.shape[0] < batch_size:
+                return False
+        return slots.dtype == torch.int64
+
+    def advanced_sample_draft(self, logits, spec_metadata, batch_size, draft_step=None):
+        if not self._takes_draft_sample(logits, spec_metadata, batch_size, draft_step):
+            return super().advanced_sample_draft(
+                logits, spec_metadata, batch_size, draft_step=draft_step
+            )
+        # Before the buffers mark padding requests (dummy row 0, a live request's slot), no row is one.
+        dummy_row = spec_metadata.dummy_slot_row if spec_metadata.dummy_slot_row > 0 else -1
+        tokens = _draft.draft_sample(
+            logits,
+            spec_metadata.request_temperatures,
+            spec_metadata.request_seeds,
+            spec_metadata.request_offsets,
+            spec_metadata.rng_draft_slot(draft_step) * _RNG_SLOT_SPAN,
+            spec_metadata.batch_slot_ids,
+            dummy_row,
+            spec_metadata.draft_probs,
+            draft_step,
+        )
+        spec_metadata.draft_probs_last_dim = logits.shape[1]
+        return tokens
+
+    def _chain_accept(
+        self, draft_buf, slot_ids, num_draft, draft_token_ids, target_probs, seed, offset
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        """The slot-indexed rejection kernel (``ops/sampling/chain_accept``), or None (the stock
+        gather and kernel) for operands it does not take."""
+        if not (
+            1 <= num_draft <= _chain.MAX_DRAFT
+            and target_probs.dim() == 3
+            and target_probs.dtype == torch.float32
+            and target_probs.is_contiguous()
+            and target_probs.shape[1] == num_draft + 1
+            and target_probs.shape[2] <= _chain.TILE * _chain.MAX_TILES
+            and draft_buf.dim() == 3
+            and draft_buf.dtype == torch.float32
+            and draft_buf.stride(2) == 1
+            and draft_token_ids.dtype == torch.int32
+            and draft_token_ids.is_contiguous()
+            and all(t.dtype == torch.int64 and t.is_contiguous() for t in (slot_ids, seed, offset))
+        ):
+            return None
+        return _chain.chain_accept(
+            draft_buf, slot_ids, num_draft, draft_token_ids, target_probs, seed, offset
+        )
+
+    def _zero_padding_rows(
+        self,
+        logits,
+        spec_metadata,
+        num_contexts: int,
+        batch_size: int,
+        rows_per_request: int,
+        *,
+        packed_verify: bool = False,
+    ):
+        """The built-in zeroing of the CUDA-graph padding requests' logits rows, in place: only
+        those rows are written. Their logits feed nothing kept (the padding requests' outputs are
+        discarded), so the caller's tensor may hold the zeroed rows."""
+        slot_ids = getattr(spec_metadata, "batch_slot_ids", None)
+        dummy_slot_row = getattr(spec_metadata, "dummy_slot_row", 0)
+        num_gens = batch_size - num_contexts
+        if (
+            not self._own_tail
+            or getattr(_spec_interface, "_CHEAP_PADDING_ROWS", False)
+            or getattr(_spec_interface, "_PADDING_FILL_OVERRIDE", None) is not None
+            or (packed_verify and spec_metadata.is_ragged_verify)
+            or logits.dim() != 2
+            or logits.stride(-1) != 1
+        ):
+            return super()._zero_padding_rows(
+                logits,
+                spec_metadata,
+                num_contexts,
+                batch_size,
+                rows_per_request,
+                packed_verify=packed_verify,
+            )
+        # The built-in fill's no-op cases: no slots or padding marker yet, or another row layout.
+        if (
+            slot_ids is None
+            or dummy_slot_row <= 0
+            or num_gens <= 0
+            or logits.shape[0] != num_gens * rows_per_request
+        ):
+            return logits
+        return zero_padding_rows(logits, slot_ids, num_contexts, rows_per_request, dummy_slot_row)
 
     def _replays_later_passes(
         self, attn_metadata: AttentionMetadata, spec_metadata: SpecMetadata, resource_manager
@@ -234,20 +424,111 @@ class Glm53MTPEagleWorker(MTPEagleWorker):
         spec_metadata,
         draft_model,
     ):
-        inputs = super().prepare_1st_drafter_inputs(
-            input_ids,
-            position_ids,
-            hidden_states,
-            accepted_tokens,
-            attn_metadata,
-            spec_metadata,
-            draft_model,
-        )
+        if self._own_tail and self.is_mtp_eagle and attn_metadata.num_contexts == 0:
+            # Without context rows the built-in inputs are the accepted tokens behind an empty
+            # concatenation; the draft loop and the MTP layer only read them.
+            inputs = {
+                "input_ids": accepted_tokens[:, : spec_metadata.runtime_draft_len + 1].flatten(),
+                "position_ids": position_ids,
+                "hidden_states": hidden_states,
+                "attn_metadata": attn_metadata,
+                "spec_metadata": spec_metadata,
+            }
+        else:
+            inputs = super().prepare_1st_drafter_inputs(
+                input_ids,
+                position_ids,
+                hidden_states,
+                accepted_tokens,
+                attn_metadata,
+                spec_metadata,
+                draft_model,
+            )
         if self._graph_passes:
             # The first pass's generation rows (the verified windows) replay their attention from
             # these graphs too (the MTP layer reads the key).
             inputs[GENERATION_GRAPHS_KEY] = self._pass_graphs
         return inputs
+
+    def _step0_gather_ids(
+        self,
+        seq_lens,
+        num_accepted_tokens,
+        spec_metadata,
+        num_contexts: int,
+        num_gens: int,
+        runtime_draft_len: int,
+        num_ctx_tokens: int,
+    ) -> torch.Tensor:
+        """The built-in worker's first-step rows (a context request's last prompt row, a
+        generation request's last accepted row) from one launch."""
+        block = _draft_rows.lanes(spec_metadata.max_num_requests)
+        batch_indices = spec_metadata.batch_indices_cuda
+        if not (
+            self._own_tail
+            and num_contexts + num_gens <= block
+            and all(
+                t.is_cuda and t.dtype == torch.int32 and t.is_contiguous()
+                for t in (seq_lens, num_accepted_tokens, batch_indices)
+            )
+        ):
+            return super()._step0_gather_ids(
+                seq_lens,
+                num_accepted_tokens,
+                spec_metadata,
+                num_contexts,
+                num_gens,
+                runtime_draft_len,
+                num_ctx_tokens,
+            )
+        return _draft_rows.step0_rows(
+            seq_lens,
+            num_accepted_tokens,
+            batch_indices,
+            num_contexts,
+            num_gens,
+            runtime_draft_len + 1,
+            num_ctx_tokens,
+            block,
+        )
+
+    def _prepare_next_new_tokens(
+        self,
+        accepted_tokens,
+        next_draft_tokens,
+        batch_indices_cuda,
+        batch_size,
+        num_accepted_tokens,
+    ):
+        """The built-in worker's next-step input tokens (the last accepted token, then the drafts)
+        from one launch."""
+        block = _draft_rows.lanes(batch_indices_cuda.shape[0])
+        if not (
+            self._own_tail
+            and batch_size <= block
+            and accepted_tokens.dtype == next_draft_tokens.dtype == torch.int32
+            and accepted_tokens.dim() == next_draft_tokens.dim() == 2
+            and accepted_tokens.stride(1) == 1
+            and next_draft_tokens.stride(1) == 1
+            and next_draft_tokens.shape[0] == batch_size
+            and batch_indices_cuda.dtype == num_accepted_tokens.dtype == torch.int32
+            and tuple(num_accepted_tokens.shape) == (batch_size,)
+        ):
+            return super()._prepare_next_new_tokens(
+                accepted_tokens,
+                next_draft_tokens,
+                batch_indices_cuda,
+                batch_size,
+                num_accepted_tokens,
+            )
+        return _draft_rows.next_new_tokens(
+            accepted_tokens,
+            next_draft_tokens,
+            batch_indices_cuda,
+            batch_size,
+            num_accepted_tokens,
+            block,
+        )
 
     def _run_draft_forward(self, draft_model, inputs, spec_metadata, step_idx: int):
         if not self._graph_passes or step_idx == 0:
