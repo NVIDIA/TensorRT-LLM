@@ -588,7 +588,8 @@ def _run_on_each_worker(task: Callable[..., T], *args, **kwargs) -> T:
     return task(*args, **kwargs)
 
 
-def _run_on_each_rank(task: Callable[..., T], *args, **kwargs) -> T:
+def _run_on_each_rank(task: Callable[..., T], args: Tuple[Any, ...],
+                      kwargs: Dict[str, Any]) -> T:
     """``MpiCommSession`` counterpart of ``_run_on_each_worker``.
 
     Runs on every rank of the session communicator, rank 0 included, so the
@@ -619,18 +620,25 @@ class _Rank0Executor:
         self._shutdown = False
         self._sentinel_sent = False
 
-    def submit(self, fn: Callable[..., T], *args, **kwargs) -> Future[T]:
+    def _ensure_started_locked(self) -> None:
+        if self._shutdown:
+            raise RuntimeError("cannot schedule new futures after shutdown")
+        if self._thread is None:
+            thread = threading.Thread(
+                target=self._run,
+                name=f"{self._thread_name_prefix}_0",
+                daemon=True,
+            )
+            thread.start()
+            self._thread = thread
+
+    def ensure_started(self) -> None:
         with self._lock:
-            if self._shutdown:
-                raise RuntimeError("cannot schedule new futures after shutdown")
-            if self._thread is None:
-                thread = threading.Thread(
-                    target=self._run,
-                    name=f"{self._thread_name_prefix}_0",
-                    daemon=True,
-                )
-                thread.start()
-                self._thread = thread
+            self._ensure_started_locked()
+
+    def submit(self, fn: Callable[..., T], /, *args, **kwargs) -> Future[T]:
+        with self._lock:
+            self._ensure_started_locked()
             fut: Future[T] = Future()
             self._queue.put((fut, fn, args, kwargs))
             return fut
@@ -1172,19 +1180,22 @@ class MpiCommSession(MpiSession):
                     or self._rank0_dispatcher is not dispatcher):
                 raise RuntimeError("MpiCommSession is already shut down")
             try:
+                ensure_started = getattr(dispatcher.executor, 'ensure_started',
+                                         None)
+                if callable(ensure_started):
+                    ensure_started()
                 worker_futures = [
-                    pool.submit(_run_on_each_rank, task, *args, **kwargs)
+                    pool.submit(_run_on_each_rank, task, args, kwargs)
                     for i in range(self.n_workers - 1)
                 ]
                 rank0_future = dispatcher.executor.submit(
-                    _run_on_each_rank, task, *args, **kwargs)
+                    _run_on_each_rank, task, args, kwargs)
                 self._rank0_futures.add(rank0_future)
                 rank0_future.add_done_callback(self._rank0_futures.discard)
                 return [rank0_future] + worker_futures
             finally:
                 if getattr(self, '_abandoned', False):
-                    if getattr(self, 'owns_mpi_pool', False):
-                        _abandon_mpi_pool_threads(pool)
+                    _abandon_mpi_pool_threads(pool)
                     _abandon_thread_pool_threads(
                         getattr(dispatcher, 'executor', None))
 
@@ -1245,14 +1256,13 @@ class MpiCommSession(MpiSession):
         with self._get_abort_lock():
             self._abandoned = True
         self._notify_abandoned()
+        pool = self.mpi_pool or getattr(self, '_shutdown_pool', None)
+        if pool is not None:
+            _abandon_mpi_pool_threads(pool)
+        saved_thread = getattr(self, '_shutdown_pool_thread', None)
+        if saved_thread is not None:
+            _abandon_mpi_thread(saved_thread)
         owns_pool = getattr(self, 'owns_mpi_pool', False)
-        if owns_pool:
-            pool = self.mpi_pool or getattr(self, '_shutdown_pool', None)
-            if pool is not None:
-                _abandon_mpi_pool_threads(pool)
-            saved_thread = getattr(self, '_shutdown_pool_thread', None)
-            if saved_thread is not None:
-                _abandon_mpi_thread(saved_thread)
         dispatcher = (getattr(self, '_rank0_dispatcher', None)
                       or getattr(self, '_shutdown_dispatcher', None))
         if dispatcher is not None and (owns_pool
@@ -1303,7 +1313,7 @@ class MpiCommSession(MpiSession):
                     self._shutdown_wait_claimed = True
                     wait_done.set()
                     owns_pool = getattr(self, 'owns_mpi_pool', False)
-                    if pool is not None and owns_pool:
+                    if pool is not None:
                         _abandon_mpi_pool_threads(pool)
                         _abandon_mpi_thread(pool_thread)
                     if dispatcher is not None and (owns_pool or any(
@@ -1322,7 +1332,7 @@ class MpiCommSession(MpiSession):
                 if getattr(self, '_abandoned', False):
                     wait = False
                     owns_pool = getattr(self, 'owns_mpi_pool', False)
-                    if pool is not None and owns_pool:
+                    if pool is not None:
                         _abandon_mpi_pool_threads(pool)
                         _abandon_mpi_thread(
                             getattr(self, '_shutdown_pool_thread', None))

@@ -3361,6 +3361,8 @@ def test_mpi_comm_concurrent_shutdown_wait_blocks_until_rank0_futures_done():
     t1 = threading.Thread(
         target=lambda: (comm_session.shutdown(wait=True), caller1_done.set()), daemon=True
     )
+    nowait_done = threading.Event()
+    t_nowait: threading.Thread | None = None
     t2: threading.Thread | None = None
     try:
         t1.start()
@@ -3370,8 +3372,14 @@ def test_mpi_comm_concurrent_shutdown_wait_blocks_until_rank0_futures_done():
             time.sleep(0.005)
         assert comm_session._shutting_down
 
-        # wait=False returns immediately.
-        comm_session.shutdown(wait=False)
+        # wait=False returns immediately without blocking on caller 1 or rank0_future.
+        t_nowait = threading.Thread(
+            target=lambda: (comm_session.shutdown(wait=False), nowait_done.set()), daemon=True
+        )
+        t_nowait.start()
+        assert nowait_done.wait(3)
+        t_nowait.join(timeout=3)
+        assert not t_nowait.is_alive()
 
         # Concurrent wait=True blocks until rank0_future completes.
         t2 = threading.Thread(
@@ -3390,6 +3398,8 @@ def test_mpi_comm_concurrent_shutdown_wait_blocks_until_rank0_futures_done():
     finally:
         if not rank0_future.done():
             rank0_future.set_result(None)
+        if t_nowait is not None and t_nowait.ident is not None:
+            t_nowait.join(timeout=3)
         if t1.ident is not None:
             t1.join(timeout=3)
         if t2 is not None and t2.ident is not None:
@@ -3447,18 +3457,20 @@ def test_supervised_dead_marker_uses_full_epoch_digest():
         worker_b.supervised_config = cfg_b
         server_b = ZmqControlServer(worker_b, cfg_b.control_addr, cfg_b.rpc_hmac_key)
         server_b.prepare_metadata()
-        server_b.start()
         proxy_b: GenerationExecutorFrontendProxy | None = None
         try:
-            proxy_b = GenerationExecutorFrontendProxy(attach_b, frontend_id=0)
-            assert proxy_b._engine_dead_marker == ctrl_b._dead_marker_path()
-            assert proxy_b.check_health() is True
-            assert proxy_b._fatal_error is None
-            assert ctrl_b._write_dead_marker(1, b"engine B stopped")
-            assert proxy_b.check_health() is False
+            server_b.start()
+            try:
+                proxy_b = GenerationExecutorFrontendProxy(attach_b, frontend_id=0)
+                assert proxy_b._engine_dead_marker == ctrl_b._dead_marker_path()
+                assert proxy_b.check_health() is True
+                assert proxy_b._fatal_error is None
+                assert ctrl_b._write_dead_marker(1, b"engine B stopped")
+                assert proxy_b.check_health() is False
+            finally:
+                if proxy_b is not None:
+                    proxy_b.shutdown()
         finally:
-            if proxy_b is not None:
-                proxy_b.shutdown()
             server_b.close()
 
 
@@ -3859,6 +3871,8 @@ def test_mpi_sessions_abandon_during_join_deregisters_saved_manager_thread(
     )
     join_entered = threading.Event()
     join_release = threading.Event()
+    join_exited = threading.Event()
+    join_timed_out = threading.Event()
     shutdown_returned = threading.Event()
     watchdog_entered = threading.Event()
     release_watchdog = threading.Event()
@@ -3876,7 +3890,11 @@ def test_mpi_sessions_abandon_during_join_deregisters_saved_manager_thread(
             # Match mpi4py: clear self._pool BEFORE blocking in pool.join().
             self._pool = None
             join_entered.set()
-            join_release.wait(10)
+            try:
+                if not join_release.wait(10):
+                    join_timed_out.set()
+            finally:
+                join_exited.set()
 
     session: Any = cls.__new__(cls)
     session.n_workers = 2
@@ -3928,12 +3946,16 @@ def test_mpi_sessions_abandon_during_join_deregisters_saved_manager_thread(
         # wake shutdown_abort() immediately, deregister fake_thread, and never call abort().
         session.abandon()
         assert shutdown_returned.wait(3)
+        assert not join_exited.is_set()
         assert fake_thread not in fake_reg
         release_watchdog.set()
         assert watchdog_done.wait(3)
         t.join(timeout=3)
         assert not t.is_alive()
         assert not abort_called.is_set()
+        join_release.set()
+        assert join_exited.wait(3)
+        assert not join_timed_out.is_set()
     finally:
         release_watchdog.set()
         join_release.set()
@@ -4290,17 +4312,50 @@ def test_mpi_sessions_abandon_before_join_still_stops_owned_resources():
 
 @pytest.mark.parametrize("owns_mpi_pool", [True, False])
 def test_mpi_comm_abandon_unblocks_interpreter_exit_with_wedged_rank0_worker(owns_mpi_pool):
-    """Real _Rank0Dispatcher worker blocked indefinitely must not hang interpreter exit after abandon()."""
+    """Blocked _Rank0Dispatcher worker and registered MPI pool manager must not hang exit after abandon()."""
     import subprocess
     import sys
 
     script = f"""
+import atexit
+import sys
 import threading
+from types import SimpleNamespace
 from tensorrt_llm.executor.mpi_session import MpiCommSession, _Rank0Dispatcher
 
 started = threading.Event()
+mgr_started = threading.Event()
 never_set = threading.Event()
 
+# Register a real wedged daemon pool manager thread in mpi4py's exit registry
+# with an atexit handler mirroring mpi4py.futures._core._python_exit (works across Python 3.12-3.14+).
+threads_queues = {{}}
+sys.modules["mpi4py.futures._core"] = SimpleNamespace(THREADS_QUEUES=threads_queues)
+
+def _wedged_pool_manager():
+    mgr_started.set()
+    never_set.wait()
+
+mgr_thread = threading.Thread(target=_wedged_pool_manager, daemon=True)
+threads_queues[mgr_thread] = object()
+mgr_thread.start()
+assert mgr_started.wait(5), "pool manager thread did not start"
+
+def _fake_mpi4py_exit():
+    for th in list(threads_queues):
+        th.join()
+
+atexit.register(_fake_mpi4py_exit)
+
+class _RecordingSharedPool:
+    def __init__(self, thread):
+        self._pool = SimpleNamespace(thread=thread)
+        self.shutdown_calls = []
+
+    def shutdown(self, wait=True):
+        self.shutdown_calls.append(wait)
+
+pool = _RecordingSharedPool(mgr_thread)
 dispatcher = _Rank0Dispatcher()
 session = MpiCommSession.__new__(MpiCommSession)
 session.n_workers = 2
@@ -4309,7 +4364,7 @@ session._shutting_down = False
 session._abandoned = False
 session._rank0_dispatcher = dispatcher
 session._rank0_futures = set()
-session.mpi_pool = None
+session.mpi_pool = pool
 
 def _wedged_rank0():
     started.set()
@@ -4321,7 +4376,11 @@ assert started.wait(5), "rank0 worker did not start"
 
 session.abandon()
 session.shutdown(wait=True)
-if not {owns_mpi_pool!r}:
+assert mgr_thread not in threads_queues, "dead communicator pool manager remained registered for exit"
+if {owns_mpi_pool!r}:
+    assert pool.shutdown_calls == [False], f"owned pool must receive wait=False: {{pool.shutdown_calls}}"
+else:
+    assert pool.shutdown_calls == [], f"shared pool must stay open: {{pool.shutdown_calls}}"
     assert not getattr(dispatcher.executor, "_shutdown", False), "shared dispatcher must stay open"
 """
     proc = subprocess.run(
@@ -4349,7 +4408,9 @@ def test_mpi_comm_release_exit_joins_during_first_submit_deregisters_late_thread
     monkeypatch.setitem(
         sys.modules, "mpi4py.futures._lib", SimpleNamespace(THREADS_QUEUES=fake_reg)
     )
-    monkeypatch.setattr(mpi_session_mod, "_run_on_each_rank", lambda task, *a, **kw: task(*a, **kw))
+    monkeypatch.setattr(
+        mpi_session_mod, "_run_on_each_rank", lambda task, args, kwargs: task(*args, **kwargs)
+    )
 
     pool_submit_entered = threading.Event()
     release_pool_submit = threading.Event()
@@ -4405,10 +4466,7 @@ def test_mpi_comm_release_exit_joins_during_first_submit_deregisters_late_thread
         threads_queues = getattr(cft, "_threads_queues", {})
         for th in list(tpe._threads):
             assert th not in threads_queues
-        if owns_mpi_pool:
-            assert fake_pool_thread not in fake_reg
-        else:
-            assert fake_pool_thread in fake_reg
+        assert fake_pool_thread not in fake_reg
     finally:
         release_pool_submit.set()
         rank0_release.set()
@@ -4460,12 +4518,101 @@ def test_rank0_executor_releases_result_and_recovers_from_start_failure(monkeypa
     assert failed_then_shutdown._thread is None
     failed_then_shutdown.shutdown(wait=True)
 
-    # 2b. Failed start followed by a retry submit must start the worker and succeed.
+    # 2b. Failed start followed by a retry submit must start the worker and run only the retry.
+    executed: list[str] = []
     failing_exec = _Rank0Executor()
     try:
         with pytest.raises(RuntimeError, match="transient thread start failure"):
-            failing_exec.submit(lambda: 42)
+            failing_exec.submit(lambda: (executed.append("rejected"), 1)[1])
         assert failing_exec._thread is None
-        assert failing_exec.submit(lambda: 42).result(timeout=3) == 42
+        assert (
+            failing_exec.submit(lambda: (executed.append("retry"), 42)[1]).result(timeout=3) == 42
+        )
+        assert executed == ["retry"]
     finally:
         failing_exec.shutdown(wait=True)
+
+
+def test_mpi_comm_submit_forwards_fn_kwarg_and_avoids_peer_desync_on_rank0_start_failure(
+    monkeypatch,
+):
+    """Submit must forward keyword-only `fn` to rank 0 and never queue peer work if rank 0 fails to start."""
+    from tensorrt_llm.executor import mpi_session as mpi_session_mod
+    from tensorrt_llm.executor.mpi_session import MpiCommSession, _Rank0Dispatcher
+
+    monkeypatch.setattr(
+        mpi_session_mod, "_run_on_each_rank", lambda task, args, kwargs: task(*args, **kwargs)
+    )
+
+    peer_calls: list[tuple[Any, tuple[Any, ...], dict[str, Any]]] = []
+
+    class _FakePeerPool:
+        # Match mpi4py 3.1.5 MPIPoolExecutor.submit(self, fn, *args, **kwargs) where
+        # `fn` is NOT positional-only, so forwarding raw **kwargs with `fn=` would fail.
+        def submit(self, fn, *args, **kwargs):
+            peer_calls.append((fn, args, kwargs))
+            f: Future = Future()
+            f.set_result(fn(*args, **kwargs))
+            return f
+
+        def shutdown(self, wait: bool = True) -> None:
+            pass
+
+    # 1. Keyword-only `fn` reaches both rank 0 and peer tasks without TypeError,
+    # and direct _Rank0Executor.submit(..., fn=...) also accepts `fn` as a keyword arg.
+    def _kw_only_fn(*, fn: int) -> int:
+        return fn * 10
+
+    disp1 = _Rank0Dispatcher()
+    session1: Any = MpiCommSession.__new__(MpiCommSession)
+    session1.n_workers = 2
+    session1.owns_mpi_pool = True
+    session1._shutting_down = False
+    session1._abandoned = False
+    session1._rank0_futures = set()
+    session1._rank0_dispatcher = disp1
+    session1.mpi_pool = _FakePeerPool()
+    try:
+        results = session1.submit_sync(_kw_only_fn, fn=7)
+        assert results == [70, 70]
+        assert len(peer_calls) == 1
+        assert disp1.executor.submit(_kw_only_fn, fn=7).result(timeout=3) == 70
+    finally:
+        session1.shutdown(wait=True)
+
+    # 2. Failed rank-0 thread start must raise before queuing any peer copies so retry stays paired.
+    peer_calls.clear()
+    orig_start = threading.Thread.start
+    fail_once = True
+
+    def _fail_first_start(self):
+        nonlocal fail_once
+        if fail_once:
+            fail_once = False
+            raise RuntimeError("rank0 thread start failed")
+        return orig_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", _fail_first_start)
+
+    disp2 = _Rank0Dispatcher()
+    session2: Any = MpiCommSession.__new__(MpiCommSession)
+    session2.n_workers = 2
+    session2.owns_mpi_pool = True
+    session2._shutting_down = False
+    session2._abandoned = False
+    session2._rank0_futures = set()
+    session2._rank0_dispatcher = disp2
+    session2.mpi_pool = _FakePeerPool()
+    try:
+        with pytest.raises(RuntimeError, match="rank0 thread start failed"):
+            session2.submit(lambda tag: f"task-{tag}", "A")
+        assert peer_calls == []
+        assert disp2.executor._thread is None
+
+        retry_results = session2.submit_sync(lambda tag: f"task-{tag}", "B")
+        assert retry_results == ["task-B", "task-B"]
+        assert len(peer_calls) == 1
+        assert peer_calls[0][1][1] == ("B",)
+        assert peer_calls[0][1][2] == {}
+    finally:
+        session2.shutdown(wait=True)
