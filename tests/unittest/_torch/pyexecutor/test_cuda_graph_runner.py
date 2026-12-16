@@ -1585,13 +1585,13 @@ def test_capture_failure_rollback_in_encoder_and_breakable_runners(
     assert abandoned == [(31, 1)]
     assert enc.memory_pool == (31, 2)
 
-    # 2. MultimodalEncoderCudaGraphRunner.capture_all() failure on the second bucket resets
+    # 2. MultimodalEncoderGraphRunner.capture_all() failure on the second bucket resets
     #    the first bucket's graph and abandons the newly created pool.
     mm_abandoned: list[object] = []
     mm_resets: list[object] = []
     monkeypatch.setattr(mm_graph_mod, "abandon_nccl_window_graph_owner", mm_abandoned.append)
-    mm_runner = mm_graph_mod.MultimodalEncoderCudaGraphRunner.__new__(
-        mm_graph_mod.MultimodalEncoderCudaGraphRunner
+    mm_runner = mm_graph_mod.MultimodalEncoderGraphRunner.__new__(
+        mm_graph_mod.MultimodalEncoderGraphRunner
     )
     bucket_1 = mm_graph_mod.EncoderGraphKey(total_tokens=16, num_contexts=1)
     bucket_2 = mm_graph_mod.EncoderGraphKey(total_tokens=32, num_contexts=1)
