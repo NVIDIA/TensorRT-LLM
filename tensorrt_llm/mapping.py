@@ -24,8 +24,8 @@ from tensorrt_llm._utils import mpi_disabled
 
 
 class CpType(StrEnum):
-    # Ulysses models split token-wise work across CP ranks. Each rank holds
-    # the full sequence for its share of the attention heads.
+    # Ulysses splits token-wise work across CP ranks. During attention,
+    # each rank processes the full sequence for its share of the heads.
     ULYSSES = "ULYSSES"
     # CP type for ring attention
     RING = "RING"
