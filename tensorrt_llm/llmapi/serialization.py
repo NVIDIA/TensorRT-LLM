@@ -161,12 +161,12 @@ class Unpickler(pickle.Unpickler):
 
     def __init__(self,
                  *args,
-                 approved_imports={},
+                 approved_imports=None,
                  approved_module_patterns=None,
                  disallowed_imports=None,
                  **kwargs):
         super().__init__(*args, **kwargs)
-        self.approved_imports = approved_imports
+        self.approved_imports = approved_imports or {}
         self.approved_module_patterns = approved_module_patterns or []
         self.disallowed_imports = disallowed_imports or {}
 
@@ -216,7 +216,7 @@ def load(file,
          encoding="ASCII",
          errors="strict",
          buffers=None,
-         approved_imports={},
+         approved_imports=None,
          approved_module_patterns=None,
          disallowed_imports=None):
     return Unpickler(file,
@@ -236,7 +236,7 @@ def loads(s,
           encoding="ASCII",
           errors="strict",
           buffers=None,
-          approved_imports={},
+          approved_imports=None,
           approved_module_patterns=None,
           disallowed_imports=None):
     if isinstance(s, str):
