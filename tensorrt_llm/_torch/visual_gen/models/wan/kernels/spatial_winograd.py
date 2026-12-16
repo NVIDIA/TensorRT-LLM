@@ -57,7 +57,7 @@ def native_f32x2_pairs(device: int) -> bool:
     """Whether ``device`` executes packed fp32 pair instructions (FADD2, FFMA2, FMUL2) natively:
     the sm_100 family (compute capability 10.x: sm_100, sm_103, sm_107). Older architectures
     reject them at compile time; sm_110 and sm_12x compile each one into two scalar
-    instructions, so the scalar transform is used there."""
+    instructions, so this module uses the scalar transform there."""
     return torch.cuda.get_device_capability(device)[0] == 10
 
 
@@ -190,7 +190,7 @@ class InputTransformKernel(_SpatialTransformKernel):
         self.window_cols = m * STAGED_TILES + 2
         # The staged m = 4 window (26 KB) fits 4 blocks per SM; ask ptxas for a register count
         # that fits 4 as well (64 registers), so shared memory stays the only occupancy limit.
-        # The scalar transform spills at 64 registers: 3 blocks (85) for it.
+        # The scalar transform spills at 64 registers, so it asks for 3 blocks per SM.
         if staged and m == 4:
             self.min_blocks = 4 if self.use_f32x2 else 3
         else:
@@ -406,8 +406,8 @@ class InputTransformKernel(_SpatialTransformKernel):
                 )
                 halves = [[(o.lo, o.hi) for o in row] for row in out]
             else:
-                # One channel at a time: F(2x2) is a few adds per value, and scalar code keeps
-                # fewer registers live and measures faster there; F(4x4) takes this path on
+                # One channel at a time. F(2x2) needs only a few adds per value, and scalar code
+                # keeps fewer registers live and is faster there. F(4x4) uses this path on
                 # targets without native fp32 pairs.
                 out_lo = _separable_transform(
                     bt_row, m, size, [[vals[a][b][lo] for b in range(size)] for a in range(size)]
