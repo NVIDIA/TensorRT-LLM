@@ -12,12 +12,6 @@ soupsieve>=2.8.4
 tornado>=6.5.6
 # WAR against https://github.com/advisories/GHSA-
 gitpython>=3.1.55
-# WAR against https://github.com/advisories/GHSA-6966-vjj6-99xv
-jupyterlab>=4.6.4
-# WAR against https://github.com/advisories/GHSA-c3mw-737p-c7g2
-jupyter_server>=2.21.0
-# WAR against https://github.com/advisories/GHSA-6966-vjj6-99xv
-notebook>=7.6.3
 # WAR against https://github.com/advisories/GHSA-vxq7-64xx-v4gw
 urllib3>=2.8.0
 # WAR against https://github.com/advisories/GHSA-6q48-6c7w-9gw2
