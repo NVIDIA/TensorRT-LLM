@@ -16,60 +16,6 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
 def _register_fake():
 
-    @torch.library.register_fake("trtllm::rotate_rows_")
-    def rotate_rows_(self: torch.Tensor, shift: int) -> None:
-        return None
-
-    @torch.library.register_fake("trtllm::scatter_kv_slots_")
-    def scatter_kv_slots_(
-        pool: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        dst: torch.Tensor,
-        dst2: Optional[torch.Tensor] = None,
-        src: Optional[torch.Tensor] = None,
-    ) -> None:
-        return None
-
-    @torch.library.register_fake("trtllm::block_causal_layout_")
-    def block_causal_layout_(
-        table: torch.Tensor,
-        private_pages: torch.Tensor,
-        causal_block_pages: torch.Tensor,
-        causal_block_offsets: torch.Tensor,
-        seq_len_kv: torch.Tensor,
-        own_slots: torch.Tensor,
-        current_private_src: torch.Tensor,
-        current_private_dst: torch.Tensor,
-        committed_private_src: torch.Tensor,
-        committed_private_dst: torch.Tensor,
-        staged_slots: Optional[torch.Tensor],
-        refill_src: Optional[torch.Tensor],
-        refill_dst: Optional[torch.Tensor],
-        causal_block_size: int,
-        tokens_per_page: int,
-        past: int,
-        fixed_tokens: int,
-        window_tokens: int,
-        num_pages: int,
-        drop_pages: int,
-        kv_factor: int,
-        kv_offset: int,
-        rows_per_page: int,
-    ) -> None:
-        return None
-
-    @torch.library.register_fake("trtllm::copy_kv_slots_")
-    def copy_kv_slots_(
-        pool: torch.Tensor,
-        src: torch.Tensor,
-        dst: torch.Tensor,
-        num_layers: int,
-        num_heads: int,
-        tokens_per_page: int,
-    ) -> None:
-        return None
-
     @torch.library.register_fake("trtllm::moe_rebalance_halo_r_submit_fused")
     def _(handle: int, routes: torch.Tensor, spin_cycles: int) -> None:
         return None
@@ -556,6 +502,12 @@ def _register_fake():
           rope_cos_sin: Optional[torch.Tensor] = None) -> None:
         # Writes ``output`` (and ``output_scale``) in place and uses ``workspace`` as scratch.
         return None
+
+    @torch.library.register_fake("trtllm::csa2_gather_rmsnorm_bf16_d512_sm103")
+    def _(src: torch.Tensor, indices: torch.Tensor, weight: torch.Tensor,
+          eps: float) -> torch.Tensor:
+        del weight, eps
+        return src.new_empty((indices.numel(), 512))
 
     @torch.library.register_fake("trtllm::minimax_m3_fp8_indexer_qk_norm_rope")
     def minimax_m3_fp8_indexer_qk_norm_rope_fake(
@@ -1227,6 +1179,18 @@ def _register_fake():
             draft_token_ids.new_empty((batch_size, )),
         )
 
+    if hasattr(torch.ops.trtllm, "dspark_markov_chain_sm103"):
+
+        @torch.library.register_fake("trtllm::dspark_markov_chain_sm103")
+        def _(base: torch.Tensor, w2: torch.Tensor, w1: torch.Tensor,
+              bonus: torch.Tensor,
+              next_tokens: bool) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+            batch, hops, _ = base.shape
+            tokens = base.new_empty((batch, hops), dtype=torch.int32)
+            next_inputs = (base.new_empty(
+                (batch, hops + 1), dtype=torch.int32) if next_tokens else None)
+            return tokens, next_inputs
+
     @torch.library.register_fake(
         "trtllm::mtp_sampling_and_accepted_draft_tokens_op")
     def _(logits: torch.Tensor, draft_tokens: torch.Tensor,
@@ -1776,10 +1740,9 @@ def _register_fake():
     @torch.library.register_fake("trtllm::alltoall_helix")
     def _(input_list, group, num_lists):
         num_ranks = len(group)
-        len(input_list) // num_ranks
         return [
-            input_list[i].new_empty((num_ranks, ) + i.shape)
-            for i in range(0, len(input_list), num_ranks)
+            tensor.new_empty((num_ranks, *tensor.shape))
+            for tensor in input_list[::num_ranks]
         ]
 
     @torch.library.register_fake("trtllm::alltoall_helix_native")

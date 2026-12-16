@@ -33,8 +33,10 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     _augment_tokens_with_prompt_embeds,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache_events import (
+    BlockStored,
     KVEventBatch,
     StreamingKVCacheEventManager,
+    ZmqEventPublisher,
 )
 from tensorrt_llm._utils import KVCacheEventSerializer
 from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
@@ -323,6 +325,7 @@ def test_native_streaming_sink_to_python_wire_structs(real_block_factory, lora_i
         assert stored[0].lora_id == lora_id
         assert stored[0].lora_name is None
         wire_batch = msgspec.msgpack.decode(msgspec.msgpack.encode(published[0]), type=KVEventBatch)
+        assert isinstance(wire_batch.events[0], BlockStored)
         assert wire_batch.events[0].lora_id == lora_id
 
         # Descendants retain the scope after their parent's event has been drained.
@@ -533,7 +536,7 @@ def test_streaming_cache_clear_is_published_while_idle_and_replayed(populated, o
             batches = []
             while True:
                 _, _, seq, payload = replay.recv_multipart()
-                if seq == events._publisher.END_SEQ:
+                if seq == ZmqEventPublisher.END_SEQ:
                     break
                 batches.append((int.from_bytes(seq, "big"), msgspec.msgpack.decode(payload)))
             if len(batches) >= expected_batches:
@@ -945,7 +948,9 @@ def test_native_streaming_sink_reports_prompt_embeds_rows_as_text(
             tokens, prompt_embeds, 0, prompt_embeds.chunk_rows(0, len(ids))
         )
         rows = [tokens[3], tokens[6]] if vlm else [tokens[1], tokens[5]]
-        assert all(row.prompt_embed and row.uuid is None for row in rows)
+        assert all(
+            isinstance(row, MmItemContext) and row.prompt_embed and row.uuid is None for row in rows
+        )
         assert pickle.loads(pickle.dumps(rows[0])).prompt_embed
 
         first = make_block(tokens[:4], [4])
@@ -1258,6 +1263,7 @@ def test_v2_kv_cache_event_manager_default_get_latest_events_waits():
 
     assert not thread.is_alive()
     assert len(events) == 1
+    assert isinstance(events[0].data, KVCacheCreatedData)
     assert events[0].data.num_blocks_per_cache_level == [1]
 
 

@@ -8,14 +8,14 @@ import asyncio
 import concurrent.futures
 import copy
 import dataclasses
-import ipaddress
 import math
+import operator
 import os
 import queue as stdlib_queue
-import re
 import struct
 import threading
 import time
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TypeVar, cast
@@ -24,6 +24,7 @@ import grpc
 from google.protobuf.message import DecodeError
 from google.protobuf.message import Message as ProtoMessage
 
+from tensorrt_llm._utils import get_steady_clock_now_in_seconds
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import wire_codec
 from tensorrt_llm.executor.request import DEFAULT_REQUEST_PRIORITY, GenerationRequest
@@ -32,6 +33,8 @@ from tensorrt_llm.executor.utils import (
     ErrorResponse,
     PostprocWorkerConfig,
     ResponseWrapper,
+    context_length_exceeded_message,
+    is_context_length_exceeded_message,
 )
 from tensorrt_llm.executor.zmq_wire.codec import (
     ZmqFinishReason,
@@ -39,13 +42,24 @@ from tensorrt_llm.executor.zmq_wire.codec import (
     ZmqStepResult,
     _decode_frame_rows,
 )
+from tensorrt_llm.llmapi.engine_client._endpoint_config import (
+    ENGINE_CONTROL_TIMEOUT_ENV,
+    ENGINE_READY_TIMEOUT_ENV,
+    ENGINE_SERVER_INFO_DEBUG_ENV,
+    is_truthy_env_flag,
+    parse_engine_timeout_env,
+    validate_engine_endpoint,
+)
 from tensorrt_llm.llmapi.engine_client._error_policy import (
     PUBLIC_DECODE_ERROR_MESSAGE,
     PUBLIC_ENGINE_FATAL_MESSAGE,
     PUBLIC_INTERNAL_ERROR_MESSAGE,
 )
 from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
-from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
+from tensorrt_llm.llmapi.engine_client.grpc.capabilities import (
+    CapabilityCache,
+    LocalTokenizerFingerprint,
+)
 from tensorrt_llm.llmapi.engine_client.grpc.control import (
     ControlClient,
     iteration_stats_proto_to_native,
@@ -73,9 +87,13 @@ from tensorrt_llm.llmapi.engine_client.grpc.session import (
     retry_scope_for_phase,
 )
 from tensorrt_llm.llmapi.engine_client.result import GenerationResult
-from tensorrt_llm.llmapi.engine_client.zmq_wire import finalize_step_responses
+from tensorrt_llm.llmapi.engine_client.zmq_wire import (
+    _is_not_finished_reason,
+    finalize_step_responses,
+)
 from tensorrt_llm.llmapi.utils import AsyncQueue, _SyncQueue
 from tensorrt_llm.logger import logger
+from tensorrt_llm.metrics.enums import RequestEventTiming
 
 if TYPE_CHECKING:
 
@@ -116,6 +134,7 @@ if TYPE_CHECKING:
     class _ModelCapsProto(_ProtoMessageLike, Protocol):
         eos_token_ids: Sequence[int]
         max_batch_size: int
+        max_seq_len: int
         engine_name: str
         engine_build: str
 
@@ -184,10 +203,12 @@ if TYPE_CHECKING:
         is_final: bool
         sequence_index: int
         row_flags: int
+        output_token_ids: Sequence[Sequence[int]]
         finish_reasons: Sequence[ZmqFinishReason] | None
 
 
 _DEFAULT_MAX_QUEUED_RESPONSES = 16384
+_PENDING_STATS_MAXLEN = 1024
 _UINT64_MAX = (1 << 64) - 1
 
 __all__ = [
@@ -206,7 +227,6 @@ DEFAULT_ENGINE_LOST_TIMEOUT_S = 30.0
 HEALTH_POLL_SECONDS = 5.0
 
 _T = TypeVar("_T")
-_HOST_RE = re.compile(r"[A-Za-z0-9._-]+")
 _DEFAULT_CHANNEL_OPTIONS: tuple[tuple[str, int], ...] = (
     ("grpc.max_send_message_length", 64 << 20),
     ("grpc.max_receive_message_length", 64 << 20),
@@ -217,97 +237,6 @@ _DEFAULT_CHANNEL_OPTIONS: tuple[tuple[str, int], ...] = (
     ("grpc.http2.bdp_probe", 1),
     ("grpc.http2.lookahead_bytes", 4 * 1024 * 1024),
 )
-
-
-def _is_valid_port(port_str: str) -> bool:
-    return port_str.isascii() and port_str.isdigit() and 0 < int(port_str) < 65536
-
-
-def _is_valid_host_port(host_port: str) -> bool:
-    host, sep, port = host_port.rpartition(":")
-    if not sep or not host:
-        return False
-    if host.startswith("[") and host.endswith("]"):
-        try:
-            ipaddress.IPv6Address(host[1:-1])
-            valid_host = True
-        except ValueError:
-            valid_host = False
-    else:
-        valid_host = _HOST_RE.fullmatch(host) is not None
-    return valid_host and _is_valid_port(port)
-
-
-def _is_valid_ipv4_port(host_port: str) -> bool:
-    host, sep, port = host_port.rpartition(":")
-    if not sep or not host or not _is_valid_port(port):
-        return False
-    try:
-        ipaddress.IPv4Address(host)
-    except ValueError:
-        return False
-    return True
-
-
-def _is_valid_ipv6_port(host_port: str) -> bool:
-    host, sep, port = host_port.rpartition(":")
-    if not sep or not host.startswith("[") or not host.endswith("]") or not _is_valid_port(port):
-        return False
-    try:
-        ipaddress.IPv6Address(host[1:-1])
-    except ValueError:
-        return False
-    return True
-
-
-def validate_engine_endpoint(raw_endpoint: str) -> str:
-    """Validate and return a normalized ``TLLM_ENGINE_ENDPOINT`` target string."""
-    endpoint = raw_endpoint.strip()
-    if not endpoint:
-        raise ValueError("TLLM_ENGINE_ENDPOINT must not be empty")
-    if any(ch.isspace() for ch in endpoint):
-        valid = False
-    elif endpoint.startswith("unix:///"):
-        valid = len(endpoint[len("unix:///") :].lstrip("/")) > 0
-    elif endpoint.startswith("unix:"):
-        rest = endpoint[len("unix:") :]
-        valid = len(rest) > 0 and not rest.startswith("//")
-    elif endpoint.startswith("unix-abstract:"):
-        valid = len(endpoint[len("unix-abstract:") :]) > 0
-    elif endpoint.startswith("dns:///"):
-        valid = _is_valid_host_port(endpoint[len("dns:///") :])
-    elif endpoint.startswith("ipv4:"):
-        parts = endpoint[len("ipv4:") :].split(",")
-        valid = bool(parts) and all(_is_valid_ipv4_port(p) for p in parts)
-    elif endpoint.startswith("ipv6:"):
-        parts = endpoint[len("ipv6:") :].split(",")
-        valid = bool(parts) and all(_is_valid_ipv6_port(p) for p in parts)
-    else:
-        valid = _is_valid_host_port(endpoint)
-    if not valid:
-        raise ValueError(
-            "TLLM_ENGINE_ENDPOINT must be host:port (with an IPv6 host in brackets "
-            "as in [::1]:8000), dns:///host:port, ipv4:/ipv6: or unix:///path, got "
-            f"{endpoint!r}"
-        )
-    return endpoint
-
-
-def parse_engine_timeout_env(env_name: str, default: float) -> float:
-    """Parse a positive finite timeout from an environment variable, or return ``default``."""
-    raw = os.getenv(env_name)
-    if raw is None:
-        return default
-    stripped = raw.strip()
-    if not stripped:
-        raise ValueError(f"{env_name} must be a finite number greater than 0, got {raw!r}")
-    try:
-        value = float(stripped)
-    except ValueError as exc:
-        raise ValueError(f"{env_name} must be a finite number greater than 0, got {raw!r}") from exc
-    if not (0.0 < value < float("inf")):
-        raise ValueError(f"{env_name} must be a finite number greater than 0, got {raw!r}")
-    return value
 
 
 def _sanitize_non_finite(value: object) -> object:
@@ -542,8 +471,8 @@ class _GrpcStatsAsyncIterable:
             yield entry
 
 
-def _arrival_time_to_ns(arrival_time: object) -> int | None:
-    """Convert a GenerationRequest ``arrival_time`` (timedelta or seconds) to uint64 nanoseconds."""
+def _arrival_time_to_seconds(arrival_time: object) -> float | None:
+    """Convert a GenerationRequest ``arrival_time`` (timedelta or seconds) to seconds."""
     if arrival_time is None:
         return None
     if hasattr(arrival_time, "total_seconds"):
@@ -557,6 +486,14 @@ def _arrival_time_to_ns(arrival_time: object) -> int | None:
             f"arrival_time must be finite, got {arrival_time!r}",
             field="arrival_time_ns",
         )
+    return secs
+
+
+def _arrival_time_to_ns(arrival_time: object) -> int | None:
+    """Convert a GenerationRequest ``arrival_time`` (timedelta or seconds) to uint64 nanoseconds."""
+    secs = _arrival_time_to_seconds(arrival_time)
+    if secs is None:
+        return None
     if secs <= 0.0:
         return 0
     ns = int(round(secs * 1e9))
@@ -605,8 +542,14 @@ def _put_front(queue: object, item: object) -> None:
         put(item)
 
 
-# Bounded wait for the pending-result sweep at shutdown.
-_SHUTDOWN_SWEEP_TIMEOUT_S = 5.0
+_FRAME_ROW_VALUES = operator.attrgetter(
+    *(field.name for field in dataclasses.fields(wire_codec.FrameRow) if field.init)
+)
+
+
+def _copy_frame_row(row: wire_codec.FrameRow) -> wire_codec.FrameRow:
+    """Shallow-copy a FrameRow preserving every dataclass field without per-call introspection."""
+    return wire_codec.FrameRow(*_FRAME_ROW_VALUES(row))
 
 
 def _engine_fatal_message(row: wire_codec.FrameRow) -> str | None:
@@ -628,34 +571,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
     ``call_soon_threadsafe`` and deliver responses into each ``GenerationResult.queue``.
     """
 
-    @staticmethod
-    def _resolve_hub_tokenizer_dir(
-        tokenizer_spec: str,
-        *,
-        llm_args: object = None,
-    ) -> Path | None:
-        """Download metadata files for a Hub tokenizer repo spec without fetching weights."""
-        if "/" not in tokenizer_spec or tokenizer_spec.startswith((".", "/")):
-            return None
-        from tensorrt_llm.llmapi.llm_utils import _REMOTE_METADATA_PATTERNS
-        from tensorrt_llm.llmapi.utils import download_hf_partial
-
-        patterns = list(_REMOTE_METADATA_PATTERNS)
-        if bool(getattr(llm_args, "trust_remote_code", False)):
-            patterns.append("*.py")
-        revision = getattr(llm_args, "tokenizer_revision", None) or getattr(
-            llm_args, "revision", None
-        )
-        try:
-            cached = download_hf_partial(
-                tokenizer_spec,
-                allow_patterns=patterns,
-                revision=revision,
-            )
-            return cached if cached.is_dir() else None
-        except Exception as exc:
-            logger.warning(f"Failed to download tokenizer metadata for {tokenizer_spec!r}: {exc}")
-            return None
+    is_external_grpc_engine: bool = True
 
     def __init__(
         self,
@@ -674,6 +590,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         want_iteration_stats: bool = False,
         check_tokenizer_fingerprint: bool = True,
         verify_tokenizer_files: bool = True,
+        generation_eos_token_ids: tuple[int, ...] = (),
         grpc_options: Sequence[tuple[str, object]] = (),
         wait_ready: bool = True,
         start_health_watcher: bool = True,
@@ -708,6 +625,8 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 CAP-02 fingerprint at startup and after each reconnect.
             verify_tokenizer_files: Include tokenizer file hashes in that comparison; when
                 False only vocab size and the EOS and BOS ids are compared.
+            generation_eos_token_ids: EOS IDs from the loaded generation config for fingerprint
+                checks when local tokenizer files are unavailable.
             grpc_options: Extra ``grpc.aio`` channel options.
             wait_ready: Block until the engine is ready before returning.
             start_health_watcher: Start the background health watch.
@@ -719,6 +638,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         # is safe even when __init__ raises early.
         self._closing = False
         self._shutdown_lock = threading.Lock()
+        self._retry_shutdown_sweep = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._channel: grpc.aio.Channel | None = None
@@ -752,6 +672,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         self._capabilities = CapabilityCache()
         self._last_iter_seen_by_rank: dict[int | None, int] = {}
         self._last_load_stat_key: tuple[int, int, int, int] | None = None
+        self._pending_stats_deque: deque[dict[str, object]] = deque()
         self.doing_shutdown = False
         self._fatal_error: BaseException | None = None
 
@@ -770,12 +691,12 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         self._ready_timeout = (
             float(ready_timeout)
             if ready_timeout is not None
-            else parse_engine_timeout_env("TLLM_ENGINE_READY_TIMEOUT", DEFAULT_READY_TIMEOUT_S)
+            else parse_engine_timeout_env(ENGINE_READY_TIMEOUT_ENV, DEFAULT_READY_TIMEOUT_S)
         )
         self._control_timeout = (
             float(control_timeout)
             if control_timeout is not None
-            else parse_engine_timeout_env("TLLM_ENGINE_CONTROL_TIMEOUT", DEFAULT_CONTROL_TIMEOUT_S)
+            else parse_engine_timeout_env(ENGINE_CONTROL_TIMEOUT_ENV, DEFAULT_CONTROL_TIMEOUT_S)
         )
         if not (0.0 < self._ready_timeout < float("inf")):
             raise ValueError(
@@ -809,6 +730,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         self._want_iteration_stats = bool(want_iteration_stats)
         self._check_fingerprint = bool(check_tokenizer_fingerprint)
         self._verify_tokenizer_files = bool(verify_tokenizer_files)
+        self._generation_eos_token_ids = generation_eos_token_ids
         self._grpc_options: list[tuple[str, object]] = list(grpc_options)
         self._on_engine_lost = on_engine_lost
 
@@ -985,7 +907,9 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 timeout=min(self._ready_timeout, max(self._control_timeout, 10.0))
             )
             self._session_gen += 1
-            self._verify_tokenizer_fingerprint()
+            await self._verify_session_tokenizer()
+            if self._closing or self._engine_is_lost() or not self._session.connected:
+                raise EngineStartupError("Engine session closed during tokenizer verification")
         except BaseException:
             if self._session is not None:
                 try:
@@ -1013,35 +937,46 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 self._watch_health(), name="grpc-proxy-health-watcher"
             )
 
-    def _verify_tokenizer_fingerprint(self) -> None:
-        """Check the local tokenizer against the engine's CAP-02 fingerprint.
-
-        Without local tokenizer files (``verify_tokenizer_files=False``) only the
-        in-memory fields (vocab size, EOS and BOS ids) are compared.
-        """
+    async def _verify_session_tokenizer(self) -> None:
+        """Compute local tokenizer fingerprint off the event loop and compare with live caps."""
         if not self._check_fingerprint or self._tokenizer is None:
             return
-        if self._verify_tokenizer_files:
-            self._capabilities.check_tokenizer_fingerprint(
-                self._tokenizer,
-                self._hf_model_dir or None,
-                tokenizer_dir=self._tokenizer_dir or None,
-                strict=True,
-            )
+        if not self._capabilities.has_tokenizer_fingerprint(
+            verify_files=self._verify_tokenizer_files
+        ):
             return
-        mismatches = [
-            mismatch
-            for mismatch in self._capabilities.check_tokenizer_fingerprint(
-                self._tokenizer, self._hf_model_dir or None, strict=False
-            )
-            if mismatch.item != "files_sha256"
-        ]
-        if mismatches:
-            detail = "; ".join(str(m) for m in mismatches)
-            raise EngineStartupError(
-                f"Tokenizer fingerprint mismatch with engine "
-                f"{self._capabilities.engine_name!r}: {detail}"
-            )
+        local_fp = await asyncio.to_thread(self._compute_local_tokenizer_fingerprint)
+        if local_fp is None:
+            return
+        # A live refresh that drops the advertised fingerprint mid-check must not bypass CAP-02.
+        if not self._capabilities.has_tokenizer_fingerprint(
+            verify_files=self._verify_tokenizer_files
+        ):
+            raise EngineStartupError("Engine tokenizer fingerprint disappeared during verification")
+        # Compare against the latest capability snapshot so equivalent refreshes (e.g. reordered
+        # EOS IDs or updated file hashes in memory-only mode) pass while real mismatches fail.
+        self._capabilities.verify_local_tokenizer_fingerprint(
+            local_fp,
+            strict=True,
+            verify_files=self._verify_tokenizer_files,
+        )
+
+    def _compute_local_tokenizer_fingerprint(self) -> LocalTokenizerFingerprint | None:
+        """Compute the local CAP-02 tokenizer fingerprint without touching event-loop state.
+
+        Without local tokenizer files (``verify_tokenizer_files=False``) only the
+        in-memory fields (vocab size, EOS and BOS ids) are collected.
+        """
+        if self._tokenizer is None:
+            return None
+        return CapabilityCache.fingerprint_local_tokenizer(
+            self._tokenizer,
+            self._hf_model_dir or None,
+            tokenizer_dir=self._tokenizer_dir or None,
+            strict=True,
+            verify_files=self._verify_tokenizer_files,
+            generation_eos_token_ids=self._generation_eos_token_ids,
+        )
 
     def _build_request_mapper(self) -> None:
         return_perf_metrics_default = self._return_perf_metrics_default()
@@ -1094,6 +1029,13 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             await asyncio.sleep(min(0.1, remaining))
 
     async def _on_session_reconnected(self) -> None:
+        # Reset per-session stats state immediately because the reader can already push new rows
+        # while GetInfo or verification yields. Without a protocol-level engine/stats epoch ID,
+        # reconnect conservatively isolates sessions (same-engine reconnects may re-read retained
+        # ring records or drop an in-flight timed-out batch from the prior session).
+        self._last_iter_seen_by_rank.clear()
+        self._last_load_stat_key = None
+        self._pending_stats_deque = deque()
         if self._control is not None:
             cap_gen_before = self._cap_notice_gen
             try:
@@ -1109,10 +1051,10 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 self._server_info_cache = None
         if self._closing:
             return
-        self._verify_tokenizer_fingerprint()
+        await self._verify_session_tokenizer()
+        if self._closing:
+            return
         self._build_request_mapper()
-        self._last_iter_seen_by_rank.clear()
-        self._last_load_stat_key = None
 
     def _on_session_notice(self, notice: ProtoMessage) -> None:
         typed_notice = cast("_SessionNoticeProto", notice)
@@ -1148,10 +1090,20 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         for key in [k for k in list(self._frag_states) if k[0] == client_id]:
             self._frag_states.pop(key, None)
 
-    def _fail_all_pending_results(self, error: BaseException | str) -> None:
-        """Deliver a terminal error to every pending GenerationResult so none hangs."""
+    def _fail_all_pending_results(
+        self, error: BaseException | str, *, blocking: bool = True
+    ) -> bool:
+        """Fail all pending results. Return False if a lock prevents an immediate sweep."""
         async_queues_by_loop: dict[asyncio.AbstractEventLoop, list[_SyncQueue]] = {}
-        with self._results_lock:
+        if not self._results_lock.acquire(blocking=blocking):
+            return False
+        try:
+            # A GC finalizer can run while the caller holds a result queue's mutex.
+            if not blocking and any(
+                isinstance(result.queue, stdlib_queue.Queue) and result.queue.mutex.locked()
+                for result in self._results.values()
+            ):
+                return False
             pending = list(self._results.items())
             self._results.clear()
             self._client_to_handle.clear()
@@ -1174,7 +1126,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 )
             for client_id, result in pending:
                 item: EngineDeadError | ErrorResponse = (
-                    payload
+                    EngineDeadError(payload.root_cause)
                     if isinstance(payload, EngineDeadError)
                     else ErrorResponse(client_id, copy.copy(payload), client_id)
                 )
@@ -1190,6 +1142,8 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                         f"Failed to enqueue terminal error for request {client_id} "
                         f"(ignored): {queue_exc!r}"
                     )
+        finally:
+            self._results_lock.release()
 
         for ev_loop, queues in async_queues_by_loop.items():
             try:
@@ -1198,6 +1152,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 logger.warning(
                     "grpc_proxy: EventLoopShutdownError because caller event loop is not running"
                 )
+        return True
 
     def _set_fatal_error(self, error: BaseException) -> None:
         super()._set_fatal_error(error)
@@ -1276,19 +1231,37 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             except RuntimeError:
                 pass
 
+    def set_on_engine_lost(
+        self,
+        callback: Callable[[GenerationExecutorGrpcProxy], None] | None,
+    ) -> None:
+        """Atomically register the callback invoked when the remote engine is declared lost.
+
+        Raises ``EngineDeadError`` if the engine was already declared lost before registration.
+        """
+        with self._shutdown_lock:
+            if self._engine_lost_notified:
+                raise EngineDeadError(
+                    self._fatal_error
+                    or RuntimeError("External trtllm.engine.v1 engine was lost during startup")
+                )
+            self._on_engine_lost = callback
+
     def _mark_engine_lost(self, reason: str, *, log_detail: str | None = None) -> None:
-        if self._engine_lost_notified:
-            return
-        self._engine_lost_notified = True
+        with self._shutdown_lock:
+            if self._engine_lost_notified:
+                return
+            self._engine_lost_notified = True
+            callback = self._on_engine_lost
         detail = log_detail if log_detail is not None else reason
         logger.error(f"GenerationExecutorGrpcProxy lost engine {self.endpoint}: {detail}")
         self._healthy = False
         self._verified_ready = False
         self._set_fatal_error(RuntimeError(reason))
         self._stop_background_after_engine_lost()
-        if self._on_engine_lost is not None:
+        if callback is not None:
             try:
-                self._on_engine_lost(self)
+                callback(self)
             except Exception as cb_exc:
                 logger.warning(f"on_engine_lost callback failed (ignored): {cb_exc!r}")
 
@@ -1430,6 +1403,46 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         with self._results_lock:
             return self._clear_client_state_locked(client_id)
 
+    def _normalize_request_error(
+        self, client_id: int, error: EngineRequestError
+    ) -> EngineRequestError:
+        """Normalize ``ERROR_CODE_CONTEXT_TOO_LONG`` errors into the standard context-length text."""
+        if error.code != pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG:
+            return error
+        if is_context_length_exceeded_message(str(error)):
+            return error
+        prompt_len: int | None = None
+        with self._results_lock:
+            res = self._results.get(client_id)
+            if res is not None:
+                req_tokens = getattr(
+                    getattr(res, "_generation_request", None), "prompt_token_ids", None
+                )
+                if isinstance(req_tokens, Sequence):
+                    prompt_len = len(req_tokens)
+        caps = self._caps_proto()
+        cap_max_seq = int(caps.model.max_seq_len) if caps.HasField("model") else 0
+        if prompt_len is None or prompt_len <= 0:
+            return error
+        max_ctx = cap_max_seq if cap_max_seq > 0 else prompt_len
+        if max_ctx <= 0:
+            return error
+        msg = context_length_exceeded_message(
+            max_context_length=max_ctx,
+            num_prompt_tokens=prompt_len,
+        )
+        detail = error.engine_message.strip()
+        if detail:
+            msg = f"{msg} ({detail})"
+        return EngineRequestError(
+            error.code,
+            msg,
+            retry_scope=error.retry_scope,
+            field=error.field,
+            engine_fatal=error.engine_fatal,
+            http_status=error.http_status,
+        )
+
     def _typed_row_errors(
         self,
         finalized: list[ZmqStepResponse | ErrorResponse | ResponseWrapper],
@@ -1515,7 +1528,10 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             field = info.get("field")
             if isinstance(field, str) and field:
                 proto_info.field = field
-            typed = error_info_to_exception(proto_info, target=self.endpoint)
+            typed = self._normalize_request_error(
+                int(item.client_id),
+                error_info_to_exception(proto_info, target=self.endpoint),
+            )
             out.append(ErrorResponse(item.client_id, typed, item.request_id))
         return out
 
@@ -1552,6 +1568,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                             pb.common_pb2.ERROR_CODE_SLOW_CONSUMER,
                             f"Slow consumer queue overflow: {self._max_queued_responses} "
                             "unread responses buffered",
+                            retry_scope=retry_scope_for_phase(pb.common_pb2.PHASE_AGGREGATED),
                         ),
                         client_id,
                     )
@@ -1743,23 +1760,10 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             return row
         label, _seq_tokens = entries[idx]
         if isinstance(label, int) and label not in user_stop_token_ids:
-            return wire_codec.FrameRow(
-                handle=row.handle,
-                seq=row.seq,
-                tokens=row.tokens,
-                finish=pb.common_pb2.FINISH_REASON_END_ID,
-                row_flags=row.row_flags,
-                stop_index=wire_codec.NO_STOP_INDEX,
-                replace_from=row.replace_from,
-                cum_logprob=row.cum_logprob,
-                decoding_iter=row.decoding_iter,
-                cached_tokens=row.cached_tokens,
-                avg_decoded_tokens_per_iter=row.avg_decoded_tokens_per_iter,
-                lp_sampled=row.lp_sampled,
-                lp_rank=row.lp_rank,
-                lp_topk=row.lp_topk,
-                extra=row.extra,
-            )
+            remapped = _copy_frame_row(row)
+            remapped.finish = pb.common_pb2.FINISH_REASON_END_ID
+            remapped.stop_index = wire_codec.NO_STOP_INDEX
+            return remapped
         return row
 
     def _on_frame_rows(self, frame_seq: int, rows: list[wire_codec.FrameRow]) -> None:
@@ -1780,23 +1784,9 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 )
                 stop_meta = self._stop_entries_by_client.get(client_id)
                 if client_id != int(row.handle):
-                    row = wire_codec.FrameRow(
-                        handle=client_id,
-                        seq=row.seq,
-                        tokens=row.tokens,
-                        finish=row.finish,
-                        row_flags=row.row_flags,
-                        stop_index=row.stop_index,
-                        replace_from=row.replace_from,
-                        cum_logprob=row.cum_logprob,
-                        decoding_iter=row.decoding_iter,
-                        cached_tokens=row.cached_tokens,
-                        avg_decoded_tokens_per_iter=row.avg_decoded_tokens_per_iter,
-                        lp_sampled=row.lp_sampled,
-                        lp_rank=row.lp_rank,
-                        lp_topk=row.lp_topk,
-                        extra=row.extra,
-                    )
+                    remapped = _copy_frame_row(row)
+                    remapped.handle = client_id
+                    row = remapped
                 row = self._resolve_stop_sequence_row(row, stop_meta)
                 remapped_rows.append(row)
 
@@ -1888,6 +1878,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             preserve_prompt_logprobs_start=True,
             preserve_logprobs_dict_format=True,
         )
+        finalized = self._attach_frontend_perf_metrics(finalized, results_snapshot)
 
         if row_errors:
             handles_to_abort: list[tuple[int, bool]] = []
@@ -1929,6 +1920,78 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         if fatal_row is not None:
             self._mark_engine_fatal_row(fatal_row)
 
+    def _attach_frontend_perf_metrics(
+        self,
+        items: list[ZmqStepResponse | ErrorResponse | ResponseWrapper],
+        results_snapshot: dict[int, GenerationResult],
+    ) -> list[ZmqStepResponse | ErrorResponse | ResponseWrapper]:
+        """Fill frontend steady-clock event timings when the engine omits ``metrics.perf``.
+
+        Leaves ``sr.result.request_perf_metrics`` untouched (None) so ``/perf_metrics`` still
+        reflects engine-side timing while ``GenerationResult.record_stats`` can populate
+        Prometheus request counters, token counts, and E2E/TTFT histograms.
+        """
+        now_s: float | None = None
+
+        def _maybe_wrap(
+            item: ZmqStepResponse | ErrorResponse | ResponseWrapper,
+        ) -> ZmqStepResponse | ErrorResponse | ResponseWrapper:
+            nonlocal now_s
+            if isinstance(item, ResponseWrapper):
+                inner = item._response
+                existing_lp = item.logprobs
+                existing_perf = item.request_perf_metrics
+            else:
+                inner = item
+                existing_lp = None
+                existing_perf = None
+            if (
+                existing_perf
+                or not isinstance(inner, ZmqStepResponse)
+                or inner.has_error()
+                or inner.result is None
+            ):
+                return item
+            gen_res = results_snapshot.get(inner.client_id)
+            gen_req = getattr(gen_res, "_generation_request", None)
+            try:
+                arrival_s = _arrival_time_to_seconds(getattr(gen_req, "arrival_time", None))
+            except (TypeError, ValueError):
+                return item
+            if gen_res is None or arrival_s is None or arrival_s <= 0.0:
+                return item
+
+            res = cast("_StepResultLike", inner.result)
+            seq_idx = res.sequence_index
+            if now_s is None:
+                now_s = get_steady_clock_now_in_seconds()
+
+            ft_by_seq = gen_res.__dict__.setdefault("_grpc_first_token_time_by_seq", {})
+            if (
+                isinstance(ft_by_seq, dict)
+                and any(res.output_token_ids)
+                and seq_idx not in ft_by_seq
+            ):
+                ft_by_seq[seq_idx] = now_s
+
+            finish_reasons = res.finish_reasons or ()
+            is_seq_final = bool(res.is_final) or any(
+                not _is_not_finished_reason(fr) and not _is_cancelled_reason(fr)
+                for fr in finish_reasons
+            )
+            if not is_seq_final:
+                return item
+
+            synth: dict[RequestEventTiming, float] = {
+                RequestEventTiming.ARRIVAL_TIME: arrival_s,
+                RequestEventTiming.LAST_TOKEN_TIME: now_s,
+            }
+            if isinstance(ft_by_seq, dict) and seq_idx in ft_by_seq:
+                synth[RequestEventTiming.FIRST_TOKEN_TIME] = float(ft_by_seq[seq_idx])
+            return ResponseWrapper(inner, existing_lp, synth)
+
+        return [_maybe_wrap(item) for item in items]
+
     def _mark_engine_fatal_row(self, row: wire_codec.FrameRow) -> None:
         """Fail every pending request and stop admitting new ones after an engine_fatal row."""
         message = _engine_fatal_message(row) or ""
@@ -1952,8 +2015,8 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 error: EngineRequestError
                 if isinstance(exc, EngineRequestError):
                     # SessionClient already translated ErrorInfo through the public error policy;
-                    # forward the typed EngineRequestError verbatim without rewriting its fields.
-                    error = exc
+                    # only normalize ERROR_CODE_CONTEXT_TOO_LONG into standard context-length text.
+                    error = self._normalize_request_error(client_id, exc)
                 else:
                     logger.error(
                         "Unexpected wait_accepted error for request %d on %s: %r",
@@ -2295,19 +2358,55 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             last_seen = self._last_iter_seen_by_rank.get(dp_rank)
             if last_seen is not None and iter_val <= last_seen:
                 continue
-            self._last_iter_seen_by_rank[dp_rank] = iter_val
             raw_dict = iteration_stats_proto_to_native(st)
             sanitized = _sanitize_non_finite(raw_dict)
+            self._last_iter_seen_by_rank[dp_rank] = iter_val
             if isinstance(sanitized, dict):
                 out.append(sanitized)
         return out
 
-    async def _fetch_stats(self, *, rpc_timeout: float | None = None) -> list[dict[str, object]]:
+    def _pending_stats_buf(self) -> deque[dict[str, object]]:
+        buf = getattr(self, "_pending_stats_deque", None)
+        if not isinstance(buf, deque):
+            buf = deque()
+            self._pending_stats_deque = buf
+        return buf
+
+    def _enqueue_pending_stats(
+        self, entries: Sequence[dict[str, object]], *, session_gen: int
+    ) -> None:
+        buf = self._pending_stats_buf()
+        if self._session_gen != session_gen:
+            return
+        buf.extend(entries)
+        # Keep salvage memory bounded across consecutive timed-out reads without evicting a
+        # single in-flight batch larger than _PENDING_STATS_MAXLEN.
+        cap = max(_PENDING_STATS_MAXLEN, len(entries))
+        while len(buf) > cap:
+            try:
+                buf.popleft()
+            except IndexError:
+                break
+
+    def _drain_pending_stats(self) -> list[dict[str, object]]:
+        buf = self._pending_stats_buf()
         out: list[dict[str, object]] = []
+        while True:
+            try:
+                out.append(buf.popleft())
+            except IndexError:
+                break
+        return out
+
+    async def _fetch_stats(self, *, rpc_timeout: float | None = None) -> list[dict[str, object]]:
         if self._session is not None:
-            out.extend(self._collect_new_iteration_stats(self._session.drain_iteration_stats()))
-        if out:
-            return out
+            session_entries = self._collect_new_iteration_stats(
+                self._session.drain_iteration_stats()
+            )
+            if session_entries:
+                return session_entries
+        if self._pending_stats_buf():
+            return []
         if self._control is None:
             return []
         eff_rpc_timeout = (
@@ -2315,25 +2414,31 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             if rpc_timeout is None
             else min(self._control_timeout, max(float(rpc_timeout), 0.0))
         )
+        if eff_rpc_timeout <= 0.0:
+            return []
         caps = self._caps_proto()
         gen_before = self._session_gen
         if caps.HasField("metrics") and caps.metrics.iteration_stats:
             since_iter: int | None = None
-            if len(self._last_iter_seen_by_rank) == 1 and None in self._last_iter_seen_by_rank:
-                since_iter = self._last_iter_seen_by_rank[None]
-            elif len(self._last_iter_seen_by_rank) > 1:
-                since_iter = min(self._last_iter_seen_by_rank.values())
+            seen = self._last_iter_seen_by_rank
+            dp_size = self._capabilities.parallelism.attention_dp_size
+            # A single cursor must not skip early records from ranks we have yet to see, while a
+            # rank-unset stream (no attention DP or aggregated over ranks) advances as one stream.
+            if len(seen) == 1 and None in seen:
+                since_iter = seen[None]
+            elif dp_size and len(seen) >= dp_size and all(rank in seen for rank in range(dp_size)):
+                since_iter = min(seen.values())
             try:
                 resp = cast(
                     "_GetIterationStatsRespProto",
                     await self._control.get_iteration_stats(
-                        since_iter=since_iter, timeout=eff_rpc_timeout
+                        since_iter=since_iter,
+                        timeout=eff_rpc_timeout,
                     ),
                 )
                 if self._session_gen != gen_before:
                     return []
-                out.extend(self._collect_new_iteration_stats(resp.stats))
-                return out
+                return self._collect_new_iteration_stats(resp.stats)
             except grpc.aio.AioRpcError:
                 return []
         try:
@@ -2355,39 +2460,108 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         except grpc.aio.AioRpcError:
             return []
 
-    def get_stats(self, timeout: float | None = 2.0) -> list[dict[str, object]]:
-        if self._loop is None or self._closing or self._loop.is_closed():
-            return []
-        eff_timeout = self._control_timeout if timeout is None else max(float(timeout), 0.0)
+    def _submit_fetch_stats(
+        self, loop: asyncio.AbstractEventLoop, *, rpc_timeout: float
+    ) -> tuple[concurrent.futures.Future[list[dict[str, object]]], Callable[[], None]] | None:
+        """Schedule ``_fetch_stats`` so any completed batch is salvaged into the pending buffer on timeout/cancel."""
+        handoff_lock = threading.Lock()
+        gen_before = self._session_gen
+        abandoned = False
+        delivered: list[dict[str, object]] | None = None
+
+        async def _run() -> list[dict[str, object]]:
+            nonlocal delivered
+            if self._session_gen != gen_before:
+                return []
+            entries = await self._fetch_stats(rpc_timeout=rpc_timeout)
+            if not entries:
+                return []
+            with handoff_lock:
+                if abandoned:
+                    self._enqueue_pending_stats(entries, session_gen=gen_before)
+                    return []
+                delivered = entries
+                return entries
+
+        coro = _run()
         try:
-            return self._run_coro_sync(
-                self._fetch_stats(rpc_timeout=eff_timeout),
-                timeout=eff_timeout,
+            cfut: concurrent.futures.Future[list[dict[str, object]]] = (
+                asyncio.run_coroutine_threadsafe(coro, loop)
             )
+        except RuntimeError:
+            coro.close()
+            return None
+
+        def _abandon() -> None:
+            nonlocal abandoned, delivered
+            with handoff_lock:
+                abandoned = True
+                salvaged = delivered
+                delivered = None
+            if salvaged:
+                self._enqueue_pending_stats(salvaged, session_gen=gen_before)
+            cfut.cancel()
+
+        return cfut, _abandon
+
+    def _stats_wait_timeout(self, eff_timeout: float) -> float:
+        # Zero-timeout polls still need a cross-thread wakeup to read pushed session stats.
+        # Positive timeouts include a margin for delivering replies received by the RPC deadline.
+        return (
+            eff_timeout + min(self._control_timeout, 1.0)
+            if eff_timeout > 0.0
+            else min(self._control_timeout, 0.25)
+        )
+
+    def get_stats(self, timeout: float | None = 2.0) -> list[dict[str, object]]:
+        loop = self._loop
+        if loop is None or self._closing or loop.is_closed():
+            return self._drain_pending_stats()
+        if self._thread is not None and threading.current_thread() is self._thread:
+            return self._drain_pending_stats()
+        eff_timeout = self._control_timeout if timeout is None else max(float(timeout), 0.0)
+        wait_timeout = self._stats_wait_timeout(eff_timeout)
+        submitted = self._submit_fetch_stats(loop, rpc_timeout=eff_timeout)
+        if submitted is None:
+            return self._drain_pending_stats()
+        cfut, abandon = submitted
+        direct: list[dict[str, object]] = []
+        try:
+            direct = cfut.result(timeout=wait_timeout)
         except (
             TimeoutError,
             concurrent.futures.TimeoutError,
             EngineUnavailableError,
             RuntimeError,
         ):
-            return []
+            abandon()
+        drained = self._drain_pending_stats()
+        if direct:
+            drained.extend(direct)
+        return drained
 
     async def _aget_stats_entries(self, timeout: float | None) -> list[dict[str, object]]:
         loop = self._loop
         if loop is None or self._closing or loop.is_closed():
-            return []
+            return self._drain_pending_stats()
         eff_timeout = self._control_timeout if timeout is None else max(float(timeout), 0.0)
+        wait_timeout = self._stats_wait_timeout(eff_timeout)
+        submitted = self._submit_fetch_stats(loop, rpc_timeout=eff_timeout)
+        if submitted is None:
+            return self._drain_pending_stats()
+        cfut, abandon = submitted
+        direct: list[dict[str, object]] = []
         try:
-            cfut = asyncio.run_coroutine_threadsafe(
-                self._fetch_stats(rpc_timeout=eff_timeout), loop
-            )
-        except RuntimeError:
-            return []
-        try:
-            return await asyncio.wait_for(asyncio.wrap_future(cfut), timeout=eff_timeout)
+            direct = await asyncio.wait_for(asyncio.wrap_future(cfut), timeout=wait_timeout)
         except (asyncio.TimeoutError, TimeoutError, RuntimeError):
-            cfut.cancel()
-            return []
+            abandon()
+        except asyncio.CancelledError:
+            abandon()
+            raise
+        drained = self._drain_pending_stats()
+        if direct:
+            drained.extend(direct)
+        return drained
 
     def aget_stats(self, timeout: float | None = 2.0) -> _GrpcStatsAsyncIterable:
         """Return an async iterable yielding iteration stats dicts from the remote engine."""
@@ -2444,8 +2618,22 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         num_steps: int | None = None,
         start_step: int = 0,
         activities: list[str] | None = None,
+        *,
+        with_stack: bool = False,
+        record_shapes: bool = True,
+        profile_memory: bool = False,
+        profile_prefix: str | None = None,
     ) -> None:
-        del output_dir, num_steps, start_step, activities
+        del (
+            output_dir,
+            num_steps,
+            start_step,
+            activities,
+            with_stack,
+            record_shapes,
+            profile_memory,
+            profile_prefix,
+        )
         raise EngineUnsupportedError(
             "/start_profile is not supported on external trtllm.engine.v1 frontends"
         )
@@ -2453,6 +2641,24 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
     def stop_profile(self) -> None:
         raise EngineUnsupportedError(
             "/stop_profile is not supported on external trtllm.engine.v1 frontends"
+        )
+
+    def collective_rpc(
+        self,
+        method: str,
+        args: tuple[object, ...] = (),
+        kwargs: dict[str, object] | None = None,
+        non_block: bool = False,
+        unique_reply_rank: int | None = None,
+        target_ranks: int | list[int] | None = None,
+    ) -> list[object]:
+        del args, kwargs, non_block, unique_reply_rank, target_ranks
+        if method == "get_memory_report":
+            raise EngineUnsupportedError(
+                "/memory_report is not supported on external trtllm.engine.v1 frontends"
+            )
+        raise EngineUnsupportedError(
+            f"collective_rpc({method!r}) is not supported on external trtllm.engine.v1 frontends"
         )
 
     def engine_server_info(self) -> dict[str, object]:
@@ -2482,8 +2688,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             "host_build": host_build,
             "instance_id": caps.disagg.instance_id if caps.HasField("disagg") else "",
         }
-        debug_val = os.getenv("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", "").strip().lower()
-        if debug_val in ("1", "true", "yes", "on"):
+        if is_truthy_env_flag(os.getenv(ENGINE_SERVER_INFO_DEBUG_ENV, "")):
             block["endpoint"] = self.endpoint
             block["session_id"] = int(self._session.session_id) if self._session else 0
         return block
@@ -2550,10 +2755,31 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         return self.endpoint.startswith(("unix:", "unix-abstract:"))
 
     def shutdown(self) -> None:
-        """Idempotently close session/channel, stop the event loop thread, and fail pending results."""
+        """Close the session/channel, stop the event-loop thread, and fail pending results.
+
+        Safe to call repeatedly once teardown succeeds. When both ``_results_lock`` and
+        every pending result queue mutex are free, pending results are failed inline before
+        returning; if either lock is held concurrently (for example during a GC finalizer
+        or an active consumer ``Queue.get``), the sweep is handed off to a daemon thread
+        and may complete shortly after ``shutdown()`` returns.
+
+        Raises:
+            RuntimeError: If a lock prevents an inline sweep and starting the background
+                cleanup thread fails; the proxy marks itself for retry so an explicit
+                ``shutdown()`` caller can retry after releasing the lock. The ``__del__``
+                finalizer suppresses this exception and has no subsequent caller to retry,
+                so pending results can remain unfailed if finalization hits thread-creation
+                failure (for example during interpreter shutdown).
+        """
         with self._shutdown_lock:
-            if self._closing and self._loop is None and self._thread is None:
+            if (
+                self._closing
+                and self._loop is None
+                and self._thread is None
+                and not self._retry_shutdown_sweep
+            ):
                 return
+            self._retry_shutdown_sweep = False
             self._closing = True
             self.doing_shutdown = True
             self._healthy = False
@@ -2636,13 +2862,9 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         )
 
     def _fail_pending_on_shutdown(self, error: EngineDeadError) -> None:
-        """Fail pending results without blocking on locks the calling thread may hold.
-
-        ``shutdown()`` can run from a GC finalizer on a thread that already holds
-        ``_results_lock`` or a result queue's mutex (the event-loop thread while it
-        delivers rows, or a caller inside ``abort_request``), so the sweep runs on a
-        short-lived thread and the caller waits for it only for a bounded time.
-        """
+        """Sweep inline when both locks are free, or defer to a daemon thread if busy."""
+        if self._fail_all_pending_results(error, blocking=False):
+            return
         sweeper = threading.Thread(
             target=self._fail_all_pending_results,
             args=(error,),
@@ -2652,10 +2874,12 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         try:
             sweeper.start()
         except RuntimeError:
-            # New threads cannot start during interpreter shutdown.
-            self._fail_all_pending_results(error)
-            return
-        sweeper.join(timeout=_SHUTDOWN_SWEEP_TIMEOUT_S)
+            # Never wait on a lock the finalizer may hold. Explicit shutdown() callers
+            # can retry after releasing the lock; __del__ suppresses this exception.
+            if not self._fail_all_pending_results(error, blocking=False):
+                with self._shutdown_lock:
+                    self._retry_shutdown_sweep = True
+                raise
 
     def __del__(self) -> None:
         try:

@@ -36,6 +36,8 @@ MAX_DRAFT_LEN = 3
 WINDOW = ((MAX_DRAFT_LEN + 1) + MAX_DRAFT_LEN + 1) * _RNG_SLOT_SPAN
 BASE = UNSEEDED_OFFSET_BASE
 
+pytestmark = pytest.mark.cpu_only
+
 
 def _meta(max_num_requests: int = 8) -> SpecMetadata:
     return SpecMetadata(

@@ -6,7 +6,8 @@ import json
 import os
 from collections import defaultdict
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -173,6 +174,18 @@ def sum_all_kernel_times(timings):
 # ---------------------------------------------------------------------------
 
 
+class _PreData(TypedDict):
+    residual: torch.Tensor
+    fn: torch.Tensor
+    hc_scale: torch.Tensor
+    hc_base: torch.Tensor
+    rms_eps: float
+    hc_pre_eps: float
+    hc_sinkhorn_eps: float
+    hc_post_mult_value: float
+    sinkhorn_repeat: int
+
+
 def generate_pre_data(
     n: int,
     hc_mult: int,
@@ -182,7 +195,7 @@ def generate_pre_data(
     hc_sinkhorn_eps: float = 1e-6,
     hc_post_mult_value: float = 1.0,
     sinkhorn_repeat: int = 20,
-) -> dict[str, torch.Tensor | float]:
+) -> _PreData:
     """Generate test data for big fuse operator."""
     torch.random.manual_seed(42)
 
@@ -229,7 +242,7 @@ def generate_realistic_pre_data(
     hc_post_mult_value: float = 1.0,
     sinkhorn_repeat: int = 20,
     seed: int = 123,
-) -> dict[str, torch.Tensor | float]:
+) -> _PreData:
     """Generate real-scale mHC data to catch RMS denominator regressions."""
     torch.random.manual_seed(seed)
 
@@ -4047,18 +4060,121 @@ def _call_pcn_sm103(
 def test_sm103_fail_closed_on_non_sm103(monkeypatch: pytest.MonkeyPatch):
     """Non-SM103 devices fail closed and never dispatch into SM103-only kernels."""
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection as csa2_proj
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import sm103_support
     from tensorrt_llm._torch.modules.mhc import mhc_lowm
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **kw: (10, 0))
     mhc_lowm._sm103_mhc_supported.cache_clear()
-    csa2_proj._sm103_norm_quant_supported.cache_clear()
+    monkeypatch.setattr(sm103_support, "_SM103_DEVICE_CACHE", {})
     try:
         assert not mhc_lowm._sm103_mhc_supported()
-        assert not csa2_proj._sm103_norm_quant_supported()
+        assert not csa2_proj._sm103_norm_quant_supported(torch.device("cuda:0"))
     finally:
         mhc_lowm._sm103_mhc_supported.cache_clear()
-        csa2_proj._sm103_norm_quant_supported.cache_clear()
+
+
+@requires_cuda
+def test_sm103_mhc_coef_v2(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both grids and changed-input graph replay must preserve every FP32 coefficient."""
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("tcgen05 mHC V2 targets SM103")
+    from tensorrt_llm._torch.autotuner import AutoTuner, autotune
+    from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
+    from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc_v2 as v2
+
+    # Nine tiles need 36 work items, so only the smaller grid loops. The last warp is partial.
+    m = 1025
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
+    module = _build_mhc(V41_REAL_HIDDEN_SIZE, single_pass=True)
+    tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", tuner)
+    assert not module._use_tc_v2(511) and module._use_tc_v2(512)
+    assert module._use_tc_v2(2048) and not module._use_tc_v2(2049)
+    with monkeypatch.context() as guard:
+        guard.setenv("FORCE_DETERMINISTIC", "1")
+        assert not module._use_tc_v2(m)
+    with monkeypatch.context() as guard:
+        guard.setattr(torch.cuda, "get_device_capability", lambda *args: (10, 0))
+        assert not module._use_tc_v2(m)
+    with autotune(), monkeypatch.context() as guard:
+        module.tune_split_coefficients(1024)
+        guard.setattr(module, "replicated", True)
+        assert not module._use_tc_v2(m)
+        module.tune_split_coefficients(2048)
+        assert not tuner.profiling_cache.get_specific_custom_op(v2._OP)
+    assert module.coefficient_kernel_ready(m)
+    assert module._tc_weight is not None and module._tc_counters is not None
+    residual = _residual(m, V41_REAL_HIDDEN_SIZE)
+    args = (
+        residual,
+        module._tc_weight,
+        module.scale,
+        module.base,
+        module.norm_eps,
+        module.eps,
+        module.sinkhorn_eps,
+        module.post_mult_value,
+        module.sinkhorn_iters,
+        module._tc_counters,
+    )
+    expected = tc.mhc_coefficients_tc(*args)
+    # Independently round the mixer to TF32, including the bits below the BF16 high part.
+    tf32 = ((module.fn.view(torch.int32) + 0x1000) & -0x2000).view(torch.float32)
+    flat = residual.flatten(1).double()
+    mixes = (flat @ tf32.double().T) * torch.rsqrt(
+        flat.square().mean(1, keepdim=True) + module.norm_eps
+    )
+    for got, want in zip(expected, module.split_sinkhorn(mixes)):
+        torch.testing.assert_close(got.double(), want.view_as(got), rtol=1e-5, atol=1e-6)
+    for cap, deferred in ((32, False), (64, False), (64, True)):
+        actual = v2.mhc_coefficients_tc_v2(*args, max_ctas=cap, deferred_sinkhorn=deferred)
+        for got, want in zip(actual, expected):
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+    # A partial cache can hit the first bucket while a later bucket still needs profiling.
+    cache = tuner.profiling_cache
+    with with_multi_stream(False), autotune():
+        module.tune_split_coefficients(2048)
+        entries = cache.get_specific_custom_op(v2._OP)
+        keys = {key[3][0][0]: key for key in entries}
+        assert set(keys) == {1152, 1536, 2048}
+        cache.drop_entry(keys[1536])
+        module.tune_split_coefficients(2048)
+        assert keys[1536] in cache.get_specific_custom_op(v2._OP)
+
+    # Force a non-default hit. Equal outputs alone cannot distinguish a cache miss.
+    key = keys[1152]
+    cache[key] = (0, 32, entries[key][2])
+    launch = tc.mhc_coefficients_tc
+    recorded = Mock(wraps=launch)
+    monkeypatch.setattr(tc, "mhc_coefficients_tc", recorded)
+    graph = torch.cuda.CUDAGraph()
+    with with_multi_stream(True):
+        module.lagged_coefficients(residual)
+        with torch.cuda.graph(graph):
+            # Hide readiness entries locally so prior JIT cache hits cannot mask a cold capture.
+            fused = (v2.MhcCoefficientTcV2Kernel, module.hidden_size, module.sinkhorn_iters)
+            with monkeypatch.context() as cold:
+                cold.setattr(tc, "_COMPILED", tc._COMPILED - {fused})
+                assert not module.coefficient_kernel_ready(m)
+                with pytest.raises(RuntimeError, match="Warm up mHC coefficients"):
+                    v2.mhc_coefficients_tc_v2(*args)
+            with monkeypatch.context() as partial:
+                partial.setattr(v2.mhc_boundary, "_COMPILED", set())
+                assert module.coefficient_kernel_ready(m)
+                with pytest.raises(RuntimeError, match="Warm up mHC coefficients"):
+                    v2.mhc_coefficients_tc_v2(*args, deferred_sinkhorn=True)
+            deferred_outputs = v2.mhc_coefficients_tc_v2(*args, deferred_sinkhorn=True)
+            outputs = module.lagged_coefficients(residual, release_after_wait=True)
+    assert [call.kwargs["max_ctas"] for call in recorded.call_args_list] == [32, 64, 32]
+    for _ in range(2):
+        residual.normal_()
+        graph.replay()
+        for got, deferred_got, want in zip(outputs, deferred_outputs, launch(*args)):
+            assert torch.equal(got.view_as(want), want)
+            assert torch.equal(deferred_got, want)
+        assert not module._tc_counters.any()
 
 
 @requires_cuda
@@ -4514,7 +4630,13 @@ def test_sm103_v256_quant_and_fused_qnorm_swa_exact(monkeypatch):
     x_q_8k = torch.randn(8200, 1280, device="cuda", dtype=torch.bfloat16)
     rn8k_bf16, rn8k_q8, rn8k_sf8 = csa2_proj.rms_norm_mxfp8(x_q_8k, w_q, 1e-6, normalized=True)
     with monkeypatch.context() as mp:
-        mp.setattr(csa2_proj, "_sm103_norm_quant_supported", lambda: False)
+        mp.setenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", "1")
+        assert not csa2_proj._sm103_norm_quant_supported(x_q_8k.device)
+        mp.setattr(
+            torch.ops.trtllm,
+            "mhc_rms_norm_mxfp8_1280_sm103",
+            lambda *args: pytest.fail("SM103 RMSNorm must be disabled"),
+        )
         triton_q8, triton_sf8 = csa2_proj.mxfp8_quantize_rows(x_h)
         triton_rn_bf16, triton_rn_q8, triton_rn_sf8 = csa2_proj.rms_norm_mxfp8(
             x_q, w_q, 1e-6, normalized=True
@@ -4537,6 +4659,12 @@ def test_sm103_v256_quant_and_fused_qnorm_swa_exact(monkeypatch):
     assert torch.equal(rn8k_bf16.view(torch.uint8), triton_8k_bf16.view(torch.uint8))
     assert torch.equal(rn8k_q8.view(torch.uint8), triton_8k_q8.view(torch.uint8))
     assert torch.equal(rn8k_sf8.view(torch.uint8), triton_8k_sf8.view(torch.uint8))
+
+    for source in (x_q_8k, _offset_16b_contiguous(x_q_8k)):
+        omitted, values, scales = csa2_proj.rms_norm_mxfp8(source, w_q, 1e-6, normalized=False)
+        assert omitted is None and values is not None and scales is not None
+        assert torch.equal(values.view(torch.uint8), triton_8k_q8.view(torch.uint8))
+        assert torch.equal(scales.view(torch.uint8), triton_8k_sf8.view(torch.uint8))
 
     # 4. Misaligned / undersized direct-op checks and fallback routing.
     x_mis = torch.randn(128, 256 + 8, device="cuda", dtype=torch.bfloat16)[:, 8:]

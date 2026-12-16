@@ -88,10 +88,10 @@ def prims_ts_available() -> bool:
 
 @functools.cache
 def _metadata_module_reason() -> str | None:
-    from ...prims_ts import q_token_kv_block_sparse_metadata as metadata
+    from ...prims_ts.variants.q_token_kv_block_sparse_metadata import metadata
 
     try:
-        module = metadata._get_prims_ts_q_token_kv_block_sparse_metadata_module()
+        module = metadata.get_metadata_module()
     except Exception as error:
         return f"the metadata module is unavailable: {error}"
     try:
@@ -279,9 +279,9 @@ class _PrimsTSSparseCore:
                 stream = torch.cuda.current_stream(ws.device)
                 ws.record_stream(stream)
                 for plan in self._plans.values():
-                    prepared = plan.wrapper._prepared_plan
+                    prepared = plan.wrapper.prepared_plan
                     if prepared is not None:
-                        offsets = prepared._attention_plan._qo_indptr
+                        offsets = prepared.attention_plan.qo_indptr
                         if offsets is not None:
                             offsets.record_stream(stream)
             ws = torch.zeros(nbytes, dtype=torch.uint8, device=device)
@@ -484,7 +484,7 @@ class _PrimsTSSparseCore:
                 resources = _graph_resources.get()
                 if resources is not None or torch.cuda.is_current_stream_capturing():
                     # Retain the prepared state itself since the wrapper can replace it.
-                    prepared = plan.wrapper._prepared_plan
+                    prepared = plan.wrapper.prepared_plan
                     workspace = self._workspace
                     assert workspace is not None
                     if prepared is not None:

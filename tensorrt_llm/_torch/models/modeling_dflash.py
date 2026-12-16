@@ -1953,12 +1953,7 @@ class DFlashForCausalLM(nn.Module):
                     "DFlash paged KV cache must use the draft activation dtype; "
                     "quantized context-cache writes are not supported."
                 )
-            trtllm_gen_ops = self._dflash_trtllm_gen_ops
-            fa4_fwd = self._dflash_fa4_fwd
-            paged_append = self._dflash_paged_append
-        elif self.dflash_attention_backend == "VANILLA":
-            flash_attention = self._dflash_flash_attention
-        else:
+        elif self.dflash_attention_backend != "VANILLA":
             raise ValueError(
                 "DFlash attention backend must be VANILLA, TRTLLM or FA4, got "
                 f"{self.dflash_attention_backend!r}."
@@ -1994,8 +1989,9 @@ class DFlashForCausalLM(nn.Module):
         # Precompute RoPE cos/sin for the pure-PyTorch fallback path only.
         # The fused flashinfer path reads self._get_cos_sin_cache() inline.
         rope_dtype = hidden_states.dtype
-        if not use_fused_rope:
-            q_rope_cos, q_rope_sin = self._get_rope_cos_sin(query_positions, dtype=rope_dtype)
+        q_rope = (
+            None if use_fused_rope else self._get_rope_cos_sin(query_positions, dtype=rope_dtype)
+        )
         _rope = RotaryEmbedding.apply_rotary_pos_emb
 
         # cache_seqlens BEFORE the block's K/V are stored.
@@ -2011,6 +2007,7 @@ class DFlashForCausalLM(nn.Module):
             if is_paged and self._dflash_fused_indices is not None
             else None
         )
+        paged_layout = None
         if is_paged:
             max_batch_size = ctx_page_table.size(0)
             if self.dflash_attention_backend == "TRTLLM":
@@ -2055,6 +2052,14 @@ class DFlashForCausalLM(nn.Module):
             # cache manager's pool. page_size sits at -2 either way.
             page_size = ctx_kv_cache[0].size(-2)
             kv_indices = block_tables.flatten()
+            paged_layout = (
+                block_tables,
+                pages_per_slot,
+                page_size,
+                kv_indices,
+                kv_indptr,
+                kv_last_page_len,
+            )
             batch_indices = self._dflash_batch_indices
             append_batch_indices = batch_indices[:B].reshape(-1)
         else:  # VANILLA
@@ -2137,8 +2142,14 @@ class DFlashForCausalLM(nn.Module):
                 k_noise_bshd = k_noise_2d.reshape(B, block_size, num_kv_heads_per_rank, head_dim)
                 v_noise_bshd = v_noise_2d.reshape(B, block_size, num_kv_heads_per_rank, head_dim)
             elif use_fused_rope:
-                fused_qk = (
-                    self._dflash_fused_qk_norm_rope_append(
+                fused_qk = None
+                if (
+                    self._dflash_fused_qk_norm_rope_append is not None
+                    and self.dflash_attention_backend == "TRTLLM"
+                ):
+                    assert paged_layout is not None
+                    _, _, _, kv_indices, kv_indptr, _ = paged_layout
+                    fused_qk = self._dflash_fused_qk_norm_rope_append(
                         qkv_query,
                         q_size,
                         kv_size,
@@ -2154,10 +2165,6 @@ class DFlashForCausalLM(nn.Module):
                         kv_indices,
                         kv_indptr,
                     )
-                    if self._dflash_fused_qk_norm_rope_append is not None
-                    and self.dflash_attention_backend == "TRTLLM"
-                    else None
-                )
                 kv_appended = fused_qk is not None
                 if fused_qk is None and self._dflash_fused_qk_norm_rope is not None:
                     fused_qk = self._dflash_fused_qk_norm_rope(
@@ -2205,6 +2212,8 @@ class DFlashForCausalLM(nn.Module):
                 else:
                     q_for_rope = q_all
                     k_noise_for_rope = k_noise_all
+                assert q_rope is not None
+                q_rope_cos, q_rope_sin = q_rope
                 Q = _rope(
                     q_for_rope.reshape(B, block_size, num_heads_per_rank, head_dim).transpose(1, 2),
                     q_rope_cos,
@@ -2228,6 +2237,12 @@ class DFlashForCausalLM(nn.Module):
             # Per-layer view into the pooled ctx cache.
             causal, window_size = self._resolve_block_attention(layer_idx)
             if self.dflash_attention_backend == "TRTLLM":
+                assert paged_layout is not None
+                trtllm_gen_ops = self._dflash_trtllm_gen_ops
+                assert trtllm_gen_ops is not None
+                block_tables, pages_per_slot, page_size, kv_indices, kv_indptr, kv_last_page_len = (
+                    paged_layout
+                )
                 layer_cache = ctx_kv_cache[layer_idx]
                 if not kv_appended:
                     v_rows = v_noise_bshd.reshape(-1, num_kv_heads_per_rank, head_dim)
@@ -2282,9 +2297,13 @@ class DFlashForCausalLM(nn.Module):
                         enable_pdl=self._dflash_attn_pdl,
                     )
             elif self.dflash_attention_backend == "FA4":
+                assert paged_layout is not None
+                block_tables, pages_per_slot, page_size, kv_indices, kv_indptr, kv_last_page_len = (
+                    paged_layout
+                )
                 layer_cache = ctx_kv_cache[layer_idx]
                 v_rows = v_noise_bshd.reshape(-1, num_kv_heads_per_rank, head_dim)
-                paged_append(
+                self._dflash_paged_append(
                     append_key=k_noise_bshd.reshape(
                         -1, num_kv_heads_per_rank, head_dim
                     ).contiguous(),
@@ -2304,7 +2323,7 @@ class DFlashForCausalLM(nn.Module):
                 window_left, window_right = window_size
                 # pack_gqa=None lets FA4 enable packing itself whenever
                 # q_heads > kv_heads, including on windowed layers.
-                out, *_ = fa4_fwd(
+                out, *_ = self._dflash_fa4_fwd(
                     Q_bshd,
                     k_pages,
                     v_pages,
@@ -2348,7 +2367,7 @@ class DFlashForCausalLM(nn.Module):
                     )
                 else:
                     q_in = Q_bshd
-                out = flash_attention(
+                out = self._dflash_flash_attention(
                     q=q_in,
                     k_cache=layer_k_cache,
                     v_cache=layer_v_cache,
@@ -2395,6 +2414,7 @@ class DFlashForCausalLM(nn.Module):
                 )
             else:
                 hidden_out, res_flat = layer.post_attention_layernorm(hidden_out, res_flat)
+            mlp_conv_coefficients = None
             if has_block_conv:
                 hidden_out, mlp_conv_coefficients = self.mlp_convs[layer_idx].prepare(
                     hidden_out, block_size

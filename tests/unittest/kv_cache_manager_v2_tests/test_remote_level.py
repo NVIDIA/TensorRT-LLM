@@ -33,7 +33,7 @@ import threading
 import time
 import unittest
 from dataclasses import replace
-from typing import cast
+from typing import TYPE_CHECKING, cast
 from unittest import mock
 
 import cuda.bindings.driver as drv
@@ -205,6 +205,9 @@ def tearDownModule() -> None:
 
 class _Transport:
     """A test class's transport (set per class by _per_transport), its module directory and its remote tier."""
+
+    if TYPE_CHECKING:
+        skipTest = unittest.TestCase.skipTest
 
     transport: str = "nixl"
 
@@ -1414,13 +1417,8 @@ class TestRemoteTierCombinations(_Transport, unittest.TestCase):
             shutil.rmtree(disk_dir, ignore_errors=True)
 
 
-class TestRemoteInPlaceOfDisk(_Transport, base.TestKVCacheManagerV2):
+class TestRemoteInPlaceOfDisk(_Transport, base._NoBatchingWorkload):
     """The suite's cache-reuse tests and one shrink case, with the remote level in the disk level's place."""
-
-    Request = base.TestNoBatching.Request
-    new_request = base.TestNoBatching.new_request
-    run_request = base.TestNoBatching.run_request
-    run_naive = base.TestNoBatching.run_naive
 
     def prepare(
         self,

@@ -19,6 +19,7 @@ from PIL import Image
 from transformers import AutoProcessor
 
 from tensorrt_llm import LLM
+from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.py_executor_creator import \
     create_py_executor
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
@@ -181,6 +182,7 @@ def test_pyexecutor_and_kvcache_share_execution_stream():
                                      checkpoint_dir=MODEL_PATH)
 
     # Get the KVCacheManager from the resource manager
+    assert isinstance(py_executor, PyExecutor)
     kv_cache_manager = py_executor.resource_manager.get_resource_manager(
         ResourceManagerType.KV_CACHE_MANAGER)
 

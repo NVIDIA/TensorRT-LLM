@@ -179,8 +179,11 @@ integration conftest, helper modules in dirs no YAML mentions).
 CBTS activates for `/bot run` with any stage-selection or orthogonal flags.
 The command first determines the eligible stage scope (`--stage-list`,
 `--extra-stage`, GPU/backend filters, multi-GPU flags, and `--skip-test`).
-CBTS then selects affected cases and stages within that scope. Sanity and
-coverage-tier multi-GPU stages are retained only if they are in that scope.
+CBTS then selects affected cases and stages within that scope. Stages named
+by `--extra-stage` run with the source test-db, their original stage names,
+and their original shard assignments. Other stages in the scope still use
+CBTS. Sanity and coverage-tier multi-GPU stages are retained only if they
+are in that scope.
 Explicitly selected OnDemand and Post-Merge stages are eligible as well.
 
 `--disable-cbts` remains the explicit kill switch. Official post-merge jobs
@@ -193,10 +196,11 @@ failures likewise use the source test-db within the selected stages.
 
 Stage patterns match original stage names even when narrowed stages have a
 `-cbts` suffix. With `--stage-list` or `--extra-stage`, stages retain their
-original shard IDs and split counts. Pytest collects and splits the full source
-test list using the original durations, then intersects each shard with CBTS's
-selected cases. A successful collection that removes every case from a nonempty
-original shard is a successful no-op. The ordinary/agent runner records a skipped
+original shard IDs and split counts. For stages still subject to CBTS, pytest
+collects and splits the full source test list using the original durations,
+then intersects each shard with CBTS's selected cases. A successful collection
+that removes every case from a nonempty original shard is a successful no-op.
+The ordinary/agent runner records a skipped
 CBTS control testcase so normal JUnit reporting still has a result; unexpected
 empty collections and collection failures remain errors. Cases never move
 from an unselected shard into a selected shard.

@@ -26,7 +26,11 @@ from tensorrt_llm._torch.distributed import Distributed, allgather
 from tensorrt_llm._torch.host_staging import HostUploader
 from tensorrt_llm._torch.kernels.spec_step_copies import op as spec_step_copies
 from tensorrt_llm._torch.metadata import KVCacheParams
-from tensorrt_llm._torch.models.modeling_multimodal_mixin import _build_request_multimodal_input
+from tensorrt_llm._torch.models.modeling_multimodal_mixin import (
+    MultimodalModelMixin,
+    _build_request_multimodal_input,
+)
+from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
 from tensorrt_llm._torch.pyexecutor import device_copy, step_inputs
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import enable_breakable_cuda_graph
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph_runner import BreakableCUDAGraphRunner
@@ -91,7 +95,7 @@ from tensorrt_llm.mapping import CpType, Mapping
 
 from ...input_buffers import InputBuffers
 from ...lora import LoraParamBuilder
-from ...multimodal import MultimodalItemScheduler
+from ...multimodal import MultimodalItemScheduler, slice_attached_embedding
 from ..common import (
     apply_position_id_offset,
     get_all_rank_num_tokens,
@@ -457,6 +461,12 @@ class DecoderInputPreparer:
         self._pinned_host_cache = {}
         self._pinned_host_active = {}
         self._mm_item_scheduler = mm_item_scheduler
+        # Mixin models gather attached embeddings chunk-aware, so they can
+        # take a forward's rows unless they opt out; other models read the
+        # attachment whole. Whole-model torch.compile wraps the model first.
+        self._slices_attached_embeddings = isinstance(
+            getattr(model, "_orig_mod", model), MultimodalModelMixin
+        )
         self._config = config
         self.mapping = mapping
         self.dist = dist
@@ -1030,10 +1040,6 @@ class DecoderInputPreparer:
             attn_metadata.num_chunked_ctx_requests = 0
             attn_metadata.kv_cache_params = kv_cache_params
             attn_metadata.kv_cache_manager = kv_cache_manager
-            if hasattr(self.model.model_config.pretrained_config, "chunk_size"):
-                attn_metadata.mamba_chunk_size = (
-                    self.model.model_config.pretrained_config.chunk_size
-                )
             with nvtx_range("steady_gen_metadata_prepare"):
                 attn_metadata.prepare()
 
@@ -1231,8 +1237,6 @@ class DecoderInputPreparer:
             use_full_generation_page_table=record.use_full_generation_page_table,
         )
         attn_metadata.kv_cache_manager = kv_cache_manager
-        if hasattr(self.model.model_config.pretrained_config, "chunk_size"):
-            attn_metadata.mamba_chunk_size = self.model.model_config.pretrained_config.chunk_size
         if steady_mtp.steady_decode_prepare:
             prepare_context_replay = getattr(attn_metadata, "prepare_context_replay", None)
             if prepare_context_replay is not None:
@@ -1350,10 +1354,12 @@ class DecoderInputPreparer:
         request: LlmRequest,
         runtime: MultimodalRuntimeData | None = None,
     ) -> dict[str, Any] | None:
-        """Attach cached item outputs when item scheduling owns the request."""
-        if self._mm_item_scheduler is None:
-            return request.py_multimodal_data
-        return self._mm_item_scheduler.build_multimodal_data_for_llm(request, runtime)
+        """Attach this forward's item outputs or rows of precomputed embeddings."""
+        if self._mm_item_scheduler is not None:
+            return self._mm_item_scheduler.build_multimodal_data_for_llm(request, runtime)
+        if self._slices_attached_embeddings and self.model.slices_attached_embeddings:
+            return slice_attached_embedding(request.py_multimodal_data, runtime)
+        return request.py_multimodal_data
 
     @nvtx_range("_prepare_inputs")
     @record_workflow_scope("trtllm::prepare_inputs")
@@ -1927,11 +1933,13 @@ class DecoderInputPreparer:
                     mrope_delta_write_seq_slots.append(request.py_seq_slot)
                     request.py_mrope_delta_cache_slot = request.py_seq_slot
 
-            # Item scheduling builds a per-forward prompt-window copy with this chunk's
-            # joined rows. Keep it off the request so chunked prefill does not retain rows
-            # outside the encoder-cache budget, and keeps its full CPU payload for later
-            # items and a restarted prefill. Legacy requests keep their generation payload.
-            if request.py_mm_encoder_state is None:
+            # A per-forward copy with this chunk's rows (item outputs or attached
+            # embeddings) stays off the request, so chunked prefill does not retain
+            # rows outside one forward and keeps the full payload for later chunks
+            # and a restarted prefill. Legacy requests keep their generation payload.
+            if request.py_mm_encoder_state is None and not (
+                multimodal_params.multimodal_data or {}
+            ).get("multimodal_embedding_is_chunk", False):
                 request.py_multimodal_data = multimodal_params.multimodal_data
             multimodal_params_list.append(multimodal_params)
 
@@ -2170,7 +2178,11 @@ class DecoderInputPreparer:
                 # no need to copy the token ids.
                 if not (request.is_attention_dp_dummy or request.is_cuda_graph_dummy):
                     if is_promoted_context:
-                        input_ids.append(request.get_tokens(0)[request.context_current_position])
+                        input_ids.append(
+                            request.get_token(0, request.context_current_position)
+                            if isinstance(request, LlmRequest)
+                            else request.get_tokens(0)[request.context_current_position]
+                        )
                     else:
                         input_ids.append(request.get_last_tokens(0))
                     submitted_draft_tokens = (
@@ -2435,6 +2447,7 @@ class DecoderInputPreparer:
         _has_any_multimodal_request = any(
             r.py_multimodal_data is not None for r in generation_requests
         )
+        beam_width = 1
         if _n_gen > 0:
             # The whole batch is laid out with request 0's beam width: every
             # generation request contributes exactly this many rows to
@@ -2485,7 +2498,11 @@ class DecoderInputPreparer:
                 request_ids.append(request.py_request_id)
                 is_promoted_context = request.py_request_id in promoted_context_request_ids
                 if is_promoted_context:
-                    input_ids.append(request.get_tokens(0)[request.context_current_position])
+                    input_ids.append(
+                        request.get_token(0, request.context_current_position)
+                        if isinstance(request, LlmRequest)
+                        else request.get_tokens(0)[request.context_current_position]
+                    )
                     past_seen_token_num = request.context_current_position
                     request_has_previous_tensor = False
                 # The request has no previous tensor:
@@ -2573,6 +2590,7 @@ class DecoderInputPreparer:
                             and mrope_position_delta.device == mrope_position_buffer.device
                             and mrope_position_delta.dtype == mrope_position_buffer.dtype
                         )
+                        gen_mrope_position_ids = None
                         if not can_batch_mrope:
                             gen_mrope_position_ids = (
                                 past_seen_token_num + mrope_position_delta
@@ -2600,7 +2618,8 @@ class DecoderInputPreparer:
                         for beam in range(beam_width):
                             # Locate this beam's single token in the flat array.
                             token_start = len(position_ids) - beam_width + beam
-                            if can_batch_mrope and batched_mrope_generation_updates is not None:
+                            if gen_mrope_position_ids is None:
+                                assert batched_mrope_generation_updates is not None
                                 batched_mrope_generation_updates.append(
                                     (token_start, past_seen_token_num, mrope_position_delta)
                                 )
@@ -3254,8 +3273,6 @@ class DecoderInputPreparer:
                 host, scheduled_requests, kv_cache_manager, attn_metadata
             )
 
-        if hasattr(self.model.model_config.pretrained_config, "chunk_size"):
-            attn_metadata.mamba_chunk_size = self.model.model_config.pretrained_config.chunk_size
         # Some sparse backends (RocketKV) clamp
         # kv_cache_params.num_cached_tokens_per_seq in place during prepare(),
         # and KVCacheParams holds the list by reference. Snapshot the true
@@ -3397,9 +3414,17 @@ class DecoderInputPreparer:
             supports_mixed_breakable = getattr(
                 layer_model, "disagg_remote_tail_replay", False
             ) and not getattr(layer_model, "disagg_context_only", False)
+            # A wrapper that replays its text model's body (no encoder) builds the cached mRoPE
+            # deltas outside that body. The Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen3-VL-MoE,
+            # Cosmos3 and Cosmos3 Edge bodies read them, so a replay would miss them. A decoder
+            # model's position buffer already includes them.
+            needs_fresh_inputs = host.lists.multimodal_params_list or (
+                host.lists.mrope_delta_read_seq_slots
+                and not isinstance(self.model, DecoderModelForCausalLM)
+            )
             breakable_eligible = (
                 replay_plan is None
-                and (not host.lists.multimodal_params_list or breakable_runner.stages_inputs)
+                and (not needs_fresh_inputs or breakable_runner.stages_inputs)
                 and not host.lists.prompt_embeds_src_rows
                 and (
                     not host.remote_tail_modes

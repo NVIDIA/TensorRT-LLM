@@ -108,7 +108,12 @@ def _assert_allgathered_state(dist, expected_values):
     assert list(payload) == list(expected_values)
 
 
-def create_mock_request_with_py_schedule_params(attention_dp_rank=None, attention_dp_relax=False):
+def create_mock_request_with_py_schedule_params(
+    attention_dp_rank=None,
+    attention_dp_relax=False,
+    *,
+    input_token_ids: list[int] | None = None,
+) -> _MockRequest:
     mock_request = _MockRequest()
     if attention_dp_rank is not None:
         mock_schedule_params = Mock()
@@ -122,7 +127,7 @@ def create_mock_request_with_py_schedule_params(attention_dp_rank=None, attentio
     else:
         mock_request.py_scheduling_params = None
     mock_request.py_conversation_params = None
-    mock_request.input_token_ids = [1, 2, 3]
+    mock_request.input_token_ids = [1, 2, 3] if input_token_ids is None else input_token_ids
     return mock_request
 
 
@@ -613,12 +618,15 @@ class TestDefaultADPRouter:
         assert expected >= 0
 
     def test_balanced_distribution(self):
-        router = DefaultADPRouter(dist=_mock_dist())
+        dist = _mock_dist()
+        router = DefaultADPRouter(dist=dist)
         states = [
             RankState(rank=0, num_active_requests=0, num_active_tokens=0),
             RankState(rank=1, num_active_requests=0, num_active_tokens=0),
         ]
         reqs = [_make_request_item(i, num_tokens=10) for i in range(4)]
+        router.gather_prefix_matches(reqs)
+        dist.tp_allgather.assert_not_called()
         result, _ = router.route_requests(states, reqs, max_num_active_requests=10)
         total_assigned = sum(len(v) for v in result.values())
         assert total_assigned == 4
@@ -1306,14 +1314,20 @@ def test_filter_and_schedule_integration(
 ):
     req_schedulable = RequestQueueItem(
         1,
-        create_mock_request_with_py_schedule_params(attention_dp_rank=0, attention_dp_relax=False),
+        create_mock_request_with_py_schedule_params(
+            attention_dp_rank=0,
+            attention_dp_relax=False,
+            input_token_ids=[1, 2, 3, 4],
+        ),
     )
-    req_schedulable.request.input_token_ids = [1, 2, 3, 4]
     req_relax = RequestQueueItem(
         2,
-        create_mock_request_with_py_schedule_params(attention_dp_rank=0, attention_dp_relax=True),
+        create_mock_request_with_py_schedule_params(
+            attention_dp_rank=0,
+            attention_dp_relax=True,
+            input_token_ids=[1, 2],
+        ),
     )
-    req_relax.request.input_token_ids = [1, 2]
     req_no_params = RequestQueueItem(
         3,
         create_mock_request_with_py_schedule_params(attention_dp_rank=None),
@@ -1338,14 +1352,20 @@ def test_filter_and_schedule_with_capacity_limits(
     all_ranks_num_active_requests[0] = 7
     req1 = RequestQueueItem(
         1,
-        create_mock_request_with_py_schedule_params(attention_dp_rank=0, attention_dp_relax=False),
+        create_mock_request_with_py_schedule_params(
+            attention_dp_rank=0,
+            attention_dp_relax=False,
+            input_token_ids=[1, 2, 3, 4],
+        ),
     )
-    req1.request.input_token_ids = [1, 2, 3, 4]
     req2 = RequestQueueItem(
         2,
-        create_mock_request_with_py_schedule_params(attention_dp_rank=0, attention_dp_relax=False),
+        create_mock_request_with_py_schedule_params(
+            attention_dp_rank=0,
+            attention_dp_relax=False,
+            input_token_ids=[1, 2, 3],
+        ),
     )
-    req2.request.input_token_ids = [1, 2, 3]
     new_requests = [req1, req2]
 
     all_ranks_new_requests, _ = _assign(
@@ -1473,9 +1493,11 @@ def test_balance_requests_across_ranks_single_request():
     """Test balance_requests_across_ranks with a single request."""
     req = RequestQueueItem(
         1,
-        create_mock_request_with_py_schedule_params(attention_dp_rank=None),
+        create_mock_request_with_py_schedule_params(
+            attention_dp_rank=None,
+            input_token_ids=[1, 2, 3, 4, 5],  # 5 tokens
+        ),
     )
-    req.request.input_token_ids = [1, 2, 3, 4, 5]  # 5 tokens
     all_ranks_new_requests = {0: [], 1: [], 2: [], 3: []}
     all_ranks_num_active_requests = [1, 2, 0, 1]  # Rank 2 has lowest count
     all_ranks_num_active_tokens = [10, 20, 5, 15]
@@ -1502,21 +1524,27 @@ def test_balance_requests_across_ranks_multiple_requests():
     """Test balance_requests_across_ranks with multiple requests."""
     req1 = RequestQueueItem(
         1,
-        create_mock_request_with_py_schedule_params(attention_dp_rank=None),
+        create_mock_request_with_py_schedule_params(
+            attention_dp_rank=None,
+            input_token_ids=[1, 2, 3],  # 3 tokens
+        ),
     )
-    req1.request.input_token_ids = [1, 2, 3]  # 3 tokens
 
     req2 = RequestQueueItem(
         2,
-        create_mock_request_with_py_schedule_params(attention_dp_rank=None),
+        create_mock_request_with_py_schedule_params(
+            attention_dp_rank=None,
+            input_token_ids=[1, 2, 3, 4, 5, 6],  # 6 tokens
+        ),
     )
-    req2.request.input_token_ids = [1, 2, 3, 4, 5, 6]  # 6 tokens
 
     req3 = RequestQueueItem(
         3,
-        create_mock_request_with_py_schedule_params(attention_dp_rank=None),
+        create_mock_request_with_py_schedule_params(
+            attention_dp_rank=None,
+            input_token_ids=[1, 2],  # 2 tokens
+        ),
     )
-    req3.request.input_token_ids = [1, 2]  # 2 tokens
 
     all_ranks_new_requests = {0: [], 1: [], 2: [], 3: []}
     all_ranks_num_active_requests = [0, 1, 2, 1]
@@ -1552,9 +1580,11 @@ def test_balance_requests_across_ranks_capacity_limits():
     for i in range(4):
         req = RequestQueueItem(
             i,
-            create_mock_request_with_py_schedule_params(attention_dp_rank=None),
+            create_mock_request_with_py_schedule_params(
+                attention_dp_rank=None,
+                input_token_ids=[1] * (i + 1),  # Variable token counts
+            ),
         )
-        req.request.input_token_ids = [1] * (i + 1)  # Variable token counts
         requests.append(req)
 
     all_ranks_new_requests = {0: [], 1: [], 2: [], 3: []}
@@ -1583,21 +1613,27 @@ def test_balance_requests_across_ranks_heap_ordering():
     """Test that balance_requests_across_ranks uses heap ordering correctly."""
     req1 = RequestQueueItem(
         1,
-        create_mock_request_with_py_schedule_params(attention_dp_rank=None),
+        create_mock_request_with_py_schedule_params(
+            attention_dp_rank=None,
+            input_token_ids=[1, 2, 3],  # 3 tokens
+        ),
     )
-    req1.request.input_token_ids = [1, 2, 3]  # 3 tokens
 
     req2 = RequestQueueItem(
         2,
-        create_mock_request_with_py_schedule_params(attention_dp_rank=None),
+        create_mock_request_with_py_schedule_params(
+            attention_dp_rank=None,
+            input_token_ids=[1, 2, 3],  # 3 tokens
+        ),
     )
-    req2.request.input_token_ids = [1, 2, 3]  # 3 tokens
 
     req3 = RequestQueueItem(
         3,
-        create_mock_request_with_py_schedule_params(attention_dp_rank=None),
+        create_mock_request_with_py_schedule_params(
+            attention_dp_rank=None,
+            input_token_ids=[1, 2, 3],  # 3 tokens
+        ),
     )
-    req3.request.input_token_ids = [1, 2, 3]  # 3 tokens
 
     all_ranks_new_requests = {0: [], 1: [], 2: [], 3: []}
     # Rank 0 has highest active count, should get requests last
@@ -1632,21 +1668,27 @@ def test_balance_requests_across_ranks_heap_ordering():
 def test_balance_requests_across_ranks_token_count_sorting():
     req1 = RequestQueueItem(
         1,
-        create_mock_request_with_py_schedule_params(attention_dp_rank=None),
+        create_mock_request_with_py_schedule_params(
+            attention_dp_rank=None,
+            input_token_ids=[1],
+        ),
     )
-    req1.request.input_token_ids = [1]
 
     req2 = RequestQueueItem(
         2,
-        create_mock_request_with_py_schedule_params(attention_dp_rank=None),
+        create_mock_request_with_py_schedule_params(
+            attention_dp_rank=None,
+            input_token_ids=[1, 2, 3, 4, 5],
+        ),
     )
-    req2.request.input_token_ids = [1, 2, 3, 4, 5]
 
     req3 = RequestQueueItem(
         3,
-        create_mock_request_with_py_schedule_params(attention_dp_rank=None),
+        create_mock_request_with_py_schedule_params(
+            attention_dp_rank=None,
+            input_token_ids=[1, 2, 3],
+        ),
     )
-    req3.request.input_token_ids = [1, 2, 3]
 
     all_ranks_new_requests = {0: [], 1: [], 2: [], 3: []}
 
@@ -2305,7 +2347,8 @@ class TestStrictConversationAffinity:
         for router, queue in ranks:
             for req_id, conv_id in arrivals:
                 request = trtllm.Request(input_token_ids=[1, 2, 3], max_tokens=1)
-                request.py_scheduling_params = None
+                request.py_scheduling_params = None  # pyrefly: ignore [missing-attribute]
+                # pyrefly: ignore [missing-attribute]
                 request.py_conversation_params = ConversationParams(conversation_id=conv_id)
                 queue.add_request(RequestQueueItem(req_id, request))
             admitted = get_from_waiting_queue(
@@ -2501,6 +2544,7 @@ class TestDefaultADPRouterKVBalance:
             candidate_groups=calls["plan"]["candidate_groups"],
         )
         assert len(calls["plan"]["candidate_groups"]) == 2
+        assert isinstance(router, DefaultADPRouter)
         assert router._kv_balance_skipped_rounds == {0: 1}
 
     def test_request_passed_over_too_often_is_admitted_next(self):

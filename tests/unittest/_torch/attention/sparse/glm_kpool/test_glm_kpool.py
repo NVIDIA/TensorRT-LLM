@@ -180,7 +180,6 @@ def test_indexer_runtime_cache_cost_matches_registered_buffers(fp8, snapshot_int
     manager._generation_kv_capacity_headroom = 0
     manager._has_cp_helix = False
     manager._num_reserved_dummy_slots = 1
-    manager._ple_layer_ids = []
     manager.ssm_bytes, manager.conv_bytes = 256, 144
     manager.kv_cache_config = KvCacheConfig(
         enable_block_reuse=bool(snapshot_interval),

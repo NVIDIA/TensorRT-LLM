@@ -56,6 +56,7 @@
 #include "tensorrt_llm/nanobind/kvCacheCompression/bindings.h"
 #include "tensorrt_llm/nanobind/process_group/bindings.h"
 #include "tensorrt_llm/nanobind/runtime/bindings.h"
+#include "tensorrt_llm/nanobind/specHost/specHost.h"
 #include "tensorrt_llm/nanobind/suffixAutomaton/bindings.h"
 #include "tensorrt_llm/nanobind/testing/kvCacheManagerTestUtilBinding.h"
 #include "tensorrt_llm/nanobind/thop/bindings.h"
@@ -109,6 +110,8 @@ NB_MODULE(TRTLLM_NB_MODULE, m)
                     name, option);
             }
         };
+        warnUnavailable(tc::ProfilerRegion::kNanobind, TRTLLM_ENABLE_NANOBIND_PROFILING != 0, "nanobind",
+            "ENABLE_NANOBIND_PROFILING");
         warnUnavailable(tc::ProfilerRegion::kNccl, TRTLLM_ENABLE_NCCL_PROFILING != 0, "nccl", "ENABLE_NCCL_PROFILING");
     }
 #endif
@@ -205,6 +208,7 @@ NB_MODULE(TRTLLM_NB_MODULE, m)
     auto buildInfo = m.def_submodule("BuildInfo");
     buildInfo.attr("ENABLE_MULTI_DEVICE") = nb::int_(ENABLE_MULTI_DEVICE);
     buildInfo.attr("ENABLE_NCCL_PROFILING") = nb::bool_(TRTLLM_ENABLE_NCCL_PROFILING);
+    buildInfo.attr("ENABLE_NANOBIND_PROFILING") = nb::bool_(TRTLLM_ENABLE_NANOBIND_PROFILING != 0);
 
     auto const toTuple = [](std::vector<int> const& architectures)
     {
@@ -566,6 +570,9 @@ NB_MODULE(TRTLLM_NB_MODULE, m)
 
     auto mSuffixAutomaton = mInternal.def_submodule("suffix_automaton", "Suffix automaton internal bindings");
     tensorrt_llm::nanobind::suffix_automaton::initBindings(mSuffixAutomaton);
+
+    auto mSpecHost = mInternal.def_submodule("spec_host", "Speculative sampler and PyExecutor host loop bindings");
+    tensorrt_llm::nanobind::spec_host::initBindings(mSpecHost);
 
     auto mEngineWire = mInternal.def_submodule("engine_wire", "Native codec of the trtllm.engine.v1 wire");
     tensorrt_llm::nanobind::engine_wire::initBindings(mEngineWire);

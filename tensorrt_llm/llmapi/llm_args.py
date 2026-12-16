@@ -3799,6 +3799,32 @@ class MooncakeStoreConfig(StrictBaseModel):
         "master to accept connections. Raise it when the wait spans a "
         "container start on another node. Expiring fails the server at "
         "startup.")
+    host_tier_chain: bool = Field(
+        False,
+        telemetry=False,
+        description="Put the pool behind this server's host cache tier: "
+        "nothing is written to the pool on compute, and a page the host tier "
+        "drops is put to the pool instead. Covers prompt blocks only. Needs a "
+        "host tier with no tier below it, a role that writes to the pool, and "
+        "no cold-page codec. Multimodal requests are not put.")
+    exclusive_pool: bool = Field(
+        False,
+        telemetry=False,
+        description="With host_tier_chain, keep each block in one tier: a "
+        "pool hit loaded into GPU pages has its pool copy removed 12 s after "
+        "the load, retried until 16.5 s. A server that finds a block relies on "
+        "the read lease its lookup takes (the master's --default_kv_lease_ttl, "
+        "10 s by default) to keep the block until it loads, and a removal the "
+        "lease still refuses keeps the copy, so the lease must outlast that "
+        "lookup-to-load gap and stay below 16.5 s.")
+
+    @model_validator(mode="after")
+    def _check_host_tier_chain(self) -> "MooncakeStoreConfig":
+        """An exclusive pool removes the copies of what the chain puts back."""
+        if self.exclusive_pool and not self.host_tier_chain:
+            raise ValueError(
+                "mooncake_store.exclusive_pool needs host_tier_chain: true")
+        return self
 
     @field_validator("segment_size", mode="after")
     @classmethod
@@ -4806,6 +4832,24 @@ def is_speculators_dspark_config(config_dict: dict) -> bool:
             and isinstance(config_dict.get("transformer_layer_config"), dict))
 
 
+def _resolve_speculators_dspark_layer_types(layer: dict, num_layers: int,
+                                            causal_swa: bool) -> list[str]:
+    """Derive per-layer attention types for a translated speculators DSpark config."""
+    if not causal_swa:
+        return ["full_attention"] * num_layers
+    explicit = layer.get("layer_types")
+    if explicit:
+        return list(explicit)
+    max_window_layers = layer.get("max_window_layers")
+    if max_window_layers is not None:
+        boundary = int(max_window_layers)
+        return [
+            "full_attention" if i < boundary else "sliding_attention"
+            for i in range(num_layers)
+        ]
+    return ["sliding_attention"] * num_layers
+
+
 def translate_speculators_dspark_config(config_dict: dict) -> dict:
     """Translate a speculators-format DSpark ``config.json`` for TRT-LLM.
 
@@ -4816,9 +4860,12 @@ def translate_speculators_dspark_config(config_dict: dict) -> dict:
     - ``aux_hidden_state_layer_ids`` name the layer whose input is captured;
       ``target_layer_ids`` name the 0-indexed layer whose output is, so each id
       is one less.
-    - The sliding window is dropped, because the drafter attention backends
-      reject non-causal windows. That is exact while the context fits in the
-      trained window (2048 tokens for the Kimi K3 drafter).
+    - Non-causal sliding windows are dropped (the drafter attention backends
+      reject them); causal windows (explicit ``is_causal=True``, or
+      ``sliding_window_non_causal is False`` when ``is_causal`` is not set,
+      with ``use_sliding_window`` and ``sliding_window``) are preserved.
+      An explicit ``is_causal`` takes precedence over ``sliding_window_non_causal``
+      and is forwarded on the translated config.
     - The checkpoint's ``block_size`` is not carried over: the runtime block
       follows ``max_draft_len``.
 
@@ -4852,18 +4899,36 @@ def translate_speculators_dspark_config(config_dict: dict) -> dict:
         key: layer[key]
         for key in _SPECULATORS_BACKBONE_KEYS if key in layer
     }
+    explicit_is_causal = config_dict.get("is_causal")
+    if explicit_is_causal is None:
+        explicit_is_causal = layer.get("is_causal")
+    if explicit_is_causal is not None:
+        declares_causal_window = bool(explicit_is_causal)
+    else:
+        declares_causal_window = (config_dict.get("sliding_window_non_causal")
+                                  is False)
+    causal_swa = (declares_causal_window
+                  and bool(layer.get("use_sliding_window"))
+                  and layer.get("sliding_window") is not None)
     translated.update(
         architectures=["Qwen3ForCausalLM"],
         model_type="qwen3",
         tie_word_embeddings=bool(config_dict.get("tie_word_embeddings", False)),
         torch_dtype=(config_dict.get("dtype") or config_dict.get("torch_dtype")
                      or "bfloat16"),
-        use_sliding_window=False,
-        sliding_window=None,
-        max_window_layers=num_layers,
-        layer_types=["full_attention"] * num_layers,
+        use_sliding_window=causal_swa,
+        sliding_window=int(layer["sliding_window"]) if causal_swa else None,
+        max_window_layers=(int(layer["max_window_layers"]) if causal_swa
+                           and layer.get("max_window_layers") is not None else
+                           num_layers),
+        layer_types=_resolve_speculators_dspark_layer_types(
+            layer, num_layers, causal_swa),
         dflash_config=dflash_config,
     )
+    if explicit_is_causal is not None:
+        translated["is_causal"] = bool(explicit_is_causal)
+    if causal_swa:
+        translated["sliding_window_non_causal"] = False
     rope_theta = (layer.get("rope_parameters") or {}).get("rope_theta")
     if rope_theta is not None:
         translated["rope_theta"] = rope_theta
@@ -6262,6 +6327,20 @@ class GenPreemptionConfig(StrictBaseModel):
         return self.tpot_budget is not None or self.target_output_tps is not None
 
 
+class ContextChunkCapConfig(StrictBaseModel):
+    """Per-request cap on prompt tokens computed per step in KVCacheV2Scheduler."""
+    max_tokens_per_request: PositiveInt = Field(
+        description="Prompt tokens one context request computes at most per "
+        "step while the cap applies. A capped chunk that ends before a forced "
+        "snapshot point or the prompt end is rounded down to the chunk unit.")
+
+    min_waiting_requests: NonNegativeInt = Field(
+        default=24,
+        description="The cap applies only in steps where at least this many "
+        "context requests wait to be scheduled, so a request that runs alone "
+        "still gets the whole step budget. 0 applies it in every step.")
+
+
 @PybindMirror.mirror_pybind_fields(_SchedulerConfig)
 class SchedulerConfig(StrictBaseModel, PybindMirror):
     capacity_scheduler_policy: CapacitySchedulerPolicy = Field(
@@ -6359,6 +6438,14 @@ class SchedulerConfig(StrictBaseModel, PybindMirror):
                 "context_starvation_iterations requires "
                 "context_scheduling_policy='shortest_uncached_first'")
         return self
+
+    context_chunk_cap: Optional[ContextChunkCapConfig] = Field(
+        default=None,
+        status="prototype",
+        description="Cap the prompt tokens each context request computes per "
+        "step while enough context requests wait. KV cache manager V2 "
+        "scheduler with chunked prefill only; ignored otherwise. Disabled when "
+        "unset.")
 
     def _to_pybind(self) -> _SchedulerConfig:
         return _SchedulerConfig(
@@ -6864,8 +6951,7 @@ class BlockReuseConfig(StrictBaseModel):
         "'per_request' commits them only after the final context chunk; "
         "'per_conversation' uses 'per_request' commits and retains committed "
         "SWA-window blocks and Mamba stable-boundary state for up to "
-        "`max_num_turns` completed turns. Periodic Mamba state snapshots "
-        "are disabled with 'per_conversation'. All reusable blocks remain "
+        "`max_num_turns` completed turns. All reusable blocks remain "
         "subject to normal cache eviction. "
         "Requests without conversation params use 'per_request' behavior. When "
         "'all_reusable' and SWA scratch reuse are both enabled, only non-scratch "
@@ -7750,22 +7836,6 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
                 raise ValueError(
                     "block_reuse_config.enable_branch_snapshot requires "
                     "kv_cache_config.use_kv_cache_manager_v2=True.")
-        return self
-
-    @model_validator(mode='after')
-    def disable_periodic_mamba_snapshots_for_conversations(
-            self) -> 'KvCacheConfig':
-        """Use only explicit stable boundaries for conversation reuse."""
-        if (self.block_reuse_config.policy == "per_conversation"
-                and self.mamba_state_config.periodic_snapshot_interval != 0):
-            interval = self.mamba_state_config.periodic_snapshot_interval
-            logger.warning(
-                f"'kv_cache_config.mamba_state_config.periodic_snapshot_interval={interval}' "
-                "is ignored because "
-                "'kv_cache_config.block_reuse_config.policy=per_conversation' disables "
-                "periodic Mamba snapshots; setting it to 0.")
-            self.mamba_state_config = self.mamba_state_config.model_copy(
-                update={"periodic_snapshot_interval": 0})
         return self
 
     @model_validator(mode='after')
@@ -9874,14 +9944,13 @@ class TorchLlmArgs(BaseLlmArgs):
     disable_mm_encoder: bool = Field(
         default=False,
         description=
-        "Skip instantiating and loading the multimodal (e.g. vision) encoder "
-        "of a multimodal checkpoint and serve it text-only. Saves the "
-        "encoder's GPU memory (enlarging the KV cache pool) for workloads "
-        "that never send image/video/audio inputs; such requests are "
-        "rejected. Only takes effect for model implementations that support "
-        "it (currently Mistral3 and the Qwen3-VL / Qwen3.5-VL family); a "
-        "no-op otherwise. "
-        "Defaults to False.",
+        "Run no multimodal (e.g. vision) encoder on this worker. Prefill "
+        "requests with raw image, video or audio input are rejected; "
+        "attached embeddings are accepted when the model supports them. "
+        "Many multimodal models also skip building and loading the encoder, "
+        "which saves its GPU memory for the KV cache pool. "
+        "TLLM_MULTIMODAL_DISAGGREGATED=1 sets this on every worker except "
+        "the encoder worker (mm_encoder_only). Defaults to False.",
         status="prototype")
 
     encode_only: bool = Field(
@@ -10203,6 +10272,12 @@ class TorchLlmArgs(BaseLlmArgs):
                 "disable_mm_encoder and mm_encoder_only are mutually "
                 "exclusive: one skips the multimodal encoder, the other runs "
                 "only the multimodal encoder.")
+        # Encoder/prefill disaggregation: only the encoder worker encodes media.
+        if (not self.mm_encoder_only and not self.disable_mm_encoder
+                and os.getenv("TLLM_MULTIMODAL_DISAGGREGATED", "0") == "1"):
+            logger.info("Setting disable_mm_encoder=True because "
+                        "TLLM_MULTIMODAL_DISAGGREGATED=1.")
+            self.disable_mm_encoder = True
         return self
 
     @model_validator(mode="after")
@@ -10566,7 +10641,7 @@ class TorchLlmArgs(BaseLlmArgs):
         Mirrors the config-time-knowable conditions of
         ``KvCacheCreator.try_prepare_estimation``: the
         ``TRTLLM_SKIP_KV_CACHE_ESTIMATION`` env var, a VANILLA target
-        attention backend, and context parallelism other than aggregated
+        attention backend, and context parallelism other than Ulysses or aggregated
         Helix all skip estimation.
         Encoder-decoder targets also skip it but are only known from the
         model config at load time; they are treated as estimating here,
@@ -10577,6 +10652,8 @@ class TorchLlmArgs(BaseLlmArgs):
         if self.attn_backend == "VANILLA":
             return False
         if self.context_parallel_size > 1 and self.cp_config is not None:
+            if self.cp_config.cp_type == CpType.ULYSSES:
+                return True
             # Estimation profiles aggregated Helix only; disaggregated Helix
             # sizes the pool by fraction.
             is_disagg = (self.cache_transceiver_config is not None
@@ -11315,24 +11392,15 @@ class TorchLlmArgs(BaseLlmArgs):
 
     @model_validator(mode='after')
     def validate_cp_type_with_context_parallelism(self) -> 'TorchLlmArgs':
-        """Require a HELIX cp_config when context parallelism is on.
-
-        The PyTorch executor implements context parallelism only with HELIX:
-        with context_parallel_size > 1, the attention modules and the request
-        path reject any other cp_type, and a missing cp_config.
-        """
+        """Check the CP layout. Model selection determines which models implement Ulysses."""
         if self.context_parallel_size <= 1:
             return self
-        if self.cp_config is None:
-            got = "no cp_config"
-        elif self.cp_config.cp_type != CpType.HELIX:
-            got = f"cp_config.cp_type {self.cp_config.cp_type.name}"
-        else:
-            return self
-        raise ValueError(
-            f"context_parallel_size {self.context_parallel_size} requires "
-            f"cp_config.cp_type HELIX, got {got}: the PyTorch backend "
-            "supports context parallelism only with cp_type HELIX.")
+        cp_type = self.cp_config.cp_type if self.cp_config is not None else None
+        if cp_type not in (CpType.HELIX, CpType.ULYSSES):
+            raise ValueError(
+                f"context_parallel_size {self.context_parallel_size} requires "
+                f"cp_config.cp_type HELIX or ULYSSES, got {cp_type!r}.")
+        return self
 
     def warn_on_unstable_feature_usage(self) -> 'TorchLlmArgs':
         """Warn on unstable feature usage."""
