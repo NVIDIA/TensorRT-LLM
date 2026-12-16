@@ -143,8 +143,10 @@ _RANK_INFO_NONCE_BYTES = 32
 _RANK_INFO_AUTH_TAG_BYTES = 32
 _RANK_INFO_CHALLENGE_CACHE_SIZE = 4096
 _RANK_INFO_CHALLENGE_TTL_S = 10.0
-# Receiver.shutdown: total time to queue and flush DEREGISTER_RANK_INFO to the context ranks.
-_DEREGISTER_RANK_INFO_DEADLINE_S = 2.0
+# Receiver.shutdown: total time to queue and flush DEREGISTER_RANK_INFO to the context ranks. A live
+# context rank receives it in milliseconds. A context rank that has stopped never receives it, and the
+# shutdown waits the full deadline, so keep it short.
+_DEREGISTER_RANK_INFO_DEADLINE_S = 0.25
 # TransferWorker.prepare_shutdown: time for in-flight direct peer copies to end before the KV pool
 # is released.
 _DIRECT_PEER_COPY_QUIESCE_TIMEOUT_MS = 5000
