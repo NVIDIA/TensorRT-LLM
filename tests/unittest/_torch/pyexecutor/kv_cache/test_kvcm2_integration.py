@@ -2862,15 +2862,16 @@ def test_swa_branch_snapshot_point(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    ("record", "is_dummy_request", "num_lookup_tokens", "points", "expected"),
+    ("record", "is_dummy_request", "num_lookup_tokens", "points", "expected", "block", "fork"),
     [
-        (True, False, 999, [], [512]),
+        (True, False, 999, [], [512], 64, 512),
+        (True, False, 999, [], [128], 128, 200),
         # A later lookup that matches in full clears the earlier point.
-        (True, False, 512, [256], []),
+        (True, False, 512, [256], [], 64, 512),
         # A resumed cache does no lookup and keeps the point.
-        (True, False, None, [256], [256]),
-        (False, False, 999, [], []),
-        (True, True, 999, [], []),
+        (True, False, None, [256], [256], 64, 512),
+        (False, False, 999, [], [], 64, 512),
+        (True, True, 999, [], [], 64, 512),
     ],
 )
 def test_record_branch_snapshot_point(
@@ -2879,10 +2880,13 @@ def test_record_branch_snapshot_point(
     num_lookup_tokens: int | None,
     points: list[int],
     expected: list[int],
+    block: int,
+    fork: int,
 ) -> None:
     manager = make_host_cache_manager()
     manager._record_branch_snapshots = record
     manager.tokens_per_block = 64
+    manager._ledger_tokens_per_block = block
     request = LlmRequest(
         request_id=1,
         max_new_tokens=1,
@@ -2893,8 +2897,8 @@ def test_record_branch_snapshot_point(
     request.is_dummy_request = is_dummy_request
     request.expect_snapshot_points = points
     kv_cache = Mock(num_committed_tokens=0)
-    kv_cache._get_num_reusable_tokens_before_pruning.return_value = 512
-    kv_cache._get_num_reusable_tokens_before_hybrid_pruning.return_value = 512
+    kv_cache._get_num_reusable_tokens_before_pruning.return_value = fork
+    kv_cache._get_num_reusable_tokens_before_hybrid_pruning.return_value = fork
 
     manager._record_branch_snapshot_point(
         request,
@@ -7959,6 +7963,7 @@ def _make_fresh_fill_manager(
     manager._fresh_fill_announced = True
     manager.kv_cache_map = {1: kv_cache}
     manager.tokens_per_block = TOKENS_PER_BLOCK
+    manager._ledger_tokens_per_block = TOKENS_PER_BLOCK
     manager.num_pools = 1
     manager.pp_layers = [0]
     manager.layer_offsets = {0: 0}
@@ -8017,12 +8022,14 @@ def test_fresh_fill_covers_pages_on_allocation(monkeypatch: pytest.MonkeyPatch) 
     ]
 
 
-def test_fresh_fill_skips_committed_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("ranks", [1, 2])
+def test_fresh_fill_skips_committed_prefix(monkeypatch: pytest.MonkeyPatch, ranks: int) -> None:
     """Pages holding the reused prefix carry a correct answer; writing the
     pattern over them would corrupt it rather than diagnose anything."""
     buffer = torch.zeros(8, 2)
-    kv_cache = _FreshFillKVCache([2, 5], num_committed_tokens=TOKENS_PER_BLOCK)
+    kv_cache = _FreshFillKVCache([2, 5], num_committed_tokens=TOKENS_PER_BLOCK * ranks)
     manager = _make_fresh_fill_manager(buffer, kv_cache, monkeypatch)
+    manager._ledger_tokens_per_block = TOKENS_PER_BLOCK * ranks
 
     manager._fill_fresh_kv_pages(1)
     assert torch.equal(buffer[2], torch.zeros(2))

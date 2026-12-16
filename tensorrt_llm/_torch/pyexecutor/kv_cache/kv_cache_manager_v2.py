@@ -20,6 +20,7 @@ import os
 import sys
 import weakref
 from collections import OrderedDict, defaultdict, deque
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
 from enum import IntEnum
 from functools import cached_property
@@ -176,7 +177,7 @@ from ..resource_manager import (
     scan_kv_buffer_for_invalid_values,
 )
 from ..scheduler import ScheduledRequests
-from .dkv import Dkv, check_dkv_snapshot_interval, make_dkv
+from .dkv import Dkv, PeerRegion, make_dkv, map_peer_regions
 from .page_table import ByHead, PageTableSpec, Replicated, explicit_layer_specs, kv_dtype_name
 from .regions import RegionLayout, RegionProvider, lay_out_regions
 from .sparse_offload_memory import (
@@ -2144,7 +2145,7 @@ def _swa_branch_snapshot_point(
     num_lookup_tokens: int,
     reused: int,
     prompt_len: int,
-    tokens_per_block: int,
+    alignment: int,
 ) -> Optional[int]:
     """Return the fork to commit, or None when committing there gains nothing.
 
@@ -2157,7 +2158,7 @@ def _swa_branch_snapshot_point(
     # Align down: tokens past a block boundary come from a partial-match child
     # rather than a confirmed shared prefix, and an unaligned commit takes the
     # partial-block snapshot path.
-    point = divergence // tokens_per_block * tokens_per_block
+    point = divergence // alignment * alignment
     # Nothing to share, or reuse already reached the fork and its window is in
     # the tree, or the point is the prompt end, which is committed anyway.
     if point == 0 or point <= reused or point >= prompt_len:
@@ -2842,7 +2843,7 @@ class KVCacheManagerV2(BaseResourceManager):
         draft_pool_fixes: bool = False,
         gen_completion_reservation: bool = False,
         guaranteed_no_evict: bool = False,
-        dkv: bool = False,
+        enable_dkv: bool = False,
         **kwargs,
     ) -> None:
         # A donation started before this manager (remote_donor.start_donation) is owned from here and closed by
@@ -2853,6 +2854,19 @@ class KVCacheManagerV2(BaseResourceManager):
             if remote_config is not None and remote_config.donor is not None:
                 self._planned_donation = remote_config
         self.mapping = mapping
+        if enable_dkv:
+            if is_disagg:
+                raise ValueError("DKV does not support disaggregated KV transfer")
+            if kv_cache_config.enable_kv_pool_rebalance:
+                raise ValueError("DKV requires fixed GPU pools. Disable KV pool rebalance.")
+            if kv_cache_config.mixed_precision_kv is not None:
+                raise ValueError("DKV does not support mixed-precision KV")
+            if kv_connector_manager is not None:
+                raise ValueError("DKV does not support KV cache connectors")
+            if kv_cache_config.disk_cache_size or (remote_config and remote_config.level):
+                raise ValueError("DKV does not support disk or remote cache levels")
+            if sparse_kv_offload_config is not None:
+                raise ValueError("DKV requires GPU-backed attention pools")
         # Standalone-drafter opt-ins of this manager (see DRAFT_KV_OPT_IN_KWARGS).
         self._draft_kv_reserve_guard = draft_kv_reserve_guard
         self._draft_pool_fixes = draft_pool_fixes
@@ -3046,9 +3060,12 @@ class KVCacheManagerV2(BaseResourceManager):
         self._has_cp_helix = mapping.has_cp_helix()
         self._helix_cp_rank = mapping.cp_rank if self._has_cp_helix else 0
         self._helix_cp_size = mapping.cp_size if self._has_cp_helix else 1
-        # DKV ranks process the same batch and keep request lengths global.
-        self.dkv = make_dkv(mapping, tokens_per_block) if dkv else None
-        # Helix and DKV store one physical block per rank in each logical ledger block.
+        if enable_dkv:
+            if is_draft or self.draft_layer_ids:
+                raise ValueError("DKV does not support draft managers or draft-owned layers")
+            self.dkv = make_dkv(mapping, tokens_per_block)
+        # tokens_per_block stays the physical page size. Each Helix or DKV
+        # ledger block covers one physical page per rank.
         kv_shard_size = self.dkv.size if self.dkv is not None else self._helix_cp_size
         self._ledger_tokens_per_block = tokens_per_block * kv_shard_size
         if self._has_cp_helix:
@@ -3200,8 +3217,6 @@ class KVCacheManagerV2(BaseResourceManager):
                 "KV connector requires block-aligned reuse; disabling enable_partial_reuse"
             )
             self.enable_partial_reuse = False
-        if self.dkv is not None and not self.enable_partial_reuse:
-            check_dkv_snapshot_interval(kv_cache_config, self._ledger_tokens_per_block)
         # Mirror V1's KV reserve sizing (see V1 __init__ for rationale).
         self._kv_reserve_draft_tokens, self._generation_kv_capacity_headroom = (
             _get_generation_kv_capacity(
@@ -3880,13 +3895,11 @@ class KVCacheManagerV2(BaseResourceManager):
                 "evicted pages a host tier."
             )
         if self.dkv is not None:
-            # A model can append draft layers after virtual target layers.
-            draft_layers = {self.layer_offsets[layer] for layer in self.draft_layer_ids}
             target_layers = {
                 int(layer.layer_id)
                 for layer in config.layers
                 if isinstance(layer, AttentionLayerConfig)
-            } - draft_layers
+            }
             self.dkv.life_cycles = tuple(
                 group
                 for group, layers in enumerate(self._layer_ids_by_group)
@@ -4364,7 +4377,7 @@ class KVCacheManagerV2(BaseResourceManager):
         if kv_cache is None:
             return
         committed = int(getattr(kv_cache, "num_committed_tokens", 0) or 0)
-        protected = (committed + self.tokens_per_block - 1) // self.tokens_per_block
+        protected = ceil_div(committed, self._ledger_tokens_per_block)
         num_blocks = int(kv_cache.num_blocks)
         state = self._fresh_pages_filled.setdefault(request_id, {})
         filled = 0
@@ -4869,18 +4882,25 @@ class KVCacheManagerV2(BaseResourceManager):
         return self._get_max_tokens_from_quota(int(ratio_sized_quota * max_util_for_resume))
 
     @property
-    def _fork_alignment(self) -> int:
-        """Align DKV fork snapshots to whole ledger blocks even with partial reuse.
-
-        The radix tree skips partial matches at nodes with 32 or more children.
-        """
+    def capacity_tokens_per_block(self) -> int:
+        """Report global DKV capacity and preserve the per-rank page size for Helix."""
         return self._ledger_tokens_per_block if self.dkv is not None else self.tokens_per_block
+
+    def map_dkv_pools(self, *, verify: bool = False) -> AbstractContextManager[list[PeerRegion]]:
+        """Map peer attention pools after the manager finishes sizing the cache.
+
+        Args:
+            verify: Test each mapping before the cache stores any requests.
+        """
+        if self.dkv is None or self.is_estimating_kv_cache:
+            raise ValueError("Peer mapping requires a DKV manager with final pool sizes")
+        return map_peer_regions(self.dkv, self.impl, verify=verify)
 
     def _get_max_tokens_from_quota(self, quota: int) -> float:
         """Convert the rank-local byte quota to global token capacity."""
         tokens = self._get_max_tokens_from_quota_impl(quota)
-        if (self._has_cp_helix or self.dkv is not None) and not math.isinf(tokens):
-            # Only whole physical blocks can contribute to the shared ledger.
+        if self._ledger_tokens_per_block != self.tokens_per_block and not math.isinf(tokens):
+            # Only whole physical pages can contribute to the shared ledger.
             tokens = int(tokens) // self.tokens_per_block * self._ledger_tokens_per_block
         return tokens
 
@@ -4914,9 +4934,9 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def _get_quota_from_max_tokens(self, max_tokens: int) -> int:
         """Convert global token capacity to the rank-local byte quota."""
-        if self._has_cp_helix or self.dkv is not None:
-            # Every ledger block costs one full physical block on each rank.
-            blocks = -(-int(max_tokens) // self._ledger_tokens_per_block)
+        if self._ledger_tokens_per_block != self.tokens_per_block:
+            # Every ledger block costs one physical page on each rank.
+            blocks = ceil_div(int(max_tokens), self._ledger_tokens_per_block)
             max_tokens = blocks * self.tokens_per_block
         return self._get_quota_from_max_tokens_impl(max_tokens)
 
@@ -6982,6 +7002,8 @@ class KVCacheManagerV2(BaseResourceManager):
         with some fields replaced (``dataclasses.replace``); a role that moves and that its spec
         does not lay out makes ``get_page_table`` fail rather than guess. Under mixed-precision
         KV it names the layers (``_mixed_precision_layer_ids``)."""
+        if self.dkv is not None:
+            raise ValueError("KV sharing and transfer cannot describe DKV page ownership")
         latent = self.kv_factor == 1 and all(
             int(layer.kv_factor) == 1 for layer in explicit_layer_specs(self).values()
         )
@@ -8147,7 +8169,7 @@ class KVCacheManagerV2(BaseResourceManager):
         divergence = kv_cache._get_num_reusable_tokens_before_pruning()
         reused = kv_cache.num_committed_tokens
         point = _swa_branch_snapshot_point(
-            divergence, num_lookup_tokens, reused, req.prompt_len, self._fork_alignment
+            divergence, num_lookup_tokens, reused, req.prompt_len, self._ledger_tokens_per_block
         )
         # A fresh lookup replaces the point of an earlier lookup of this request.
         # Points requested by waiting requests (request_prefix_snapshot) may
@@ -8214,7 +8236,7 @@ class KVCacheManagerV2(BaseResourceManager):
         chunk, or one grown under SWA scratch reuse whose forward was skipped)
         cannot end at the point any more.
         """
-        unit = self._fork_alignment
+        unit = self._ledger_tokens_per_block
         point = point // unit * unit
         allocated_end = owner.context_current_position
         kv_cache = self.kv_cache_map.get(owner.py_request_id)
@@ -13678,9 +13700,9 @@ class KVCacheManagerV2(BaseResourceManager):
           ``_context_reuse_tokens``, which owns the last-token exclusion and the
           draft lookahead that ``reuse_match_backoff`` adds as match evidence.
 
-        Returns None without a full reusable block. DKV ranks can have
-        different local matches, so a local key cannot safely defer a request
-        for the group.
+        Return None when reuse is off, the lookup has no tokens, or the
+        request would contribute no full block. DKV also returns None.
+        A rank-local key cannot decide which requests the group should defer.
         """
         if not self.enable_block_reuse or self.dkv is not None:
             return None
@@ -13736,6 +13758,8 @@ class KVCacheManagerV2(BaseResourceManager):
         Raises:
             ValueError: Unsupported locality domains, an attached lender, or no backup tier.
         """
+        if self.dkv is not None:
+            raise ValueError("KV_CACHE sleep cannot preserve DKV peer mappings")
         if self.num_locality_domains > 1:
             raise ValueError(
                 "KV_CACHE sleep with multiple locality domains is not supported. "

@@ -539,6 +539,7 @@ def make_kv_cache_manager(
 ) -> Mock:
     mgr = Mock()
     mgr.kv_connector_manager = None
+    mgr.dkv = None
     mgr.tokens_per_block = tokens_per_block
     # A real policy, not an auto-created Mock attribute: the prefix-aware skip
     # is gated on ALL_REUSABLE (see _skip_pays_off_under_reuse_policy).

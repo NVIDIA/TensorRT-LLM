@@ -3598,6 +3598,7 @@ def test_v2_hybrid_fp4_invalid_iterator_scans_physical_pools() -> None:
 
 def _install_default_v2_state(mgr):
     """Populate local layer IDs and declare the recurrent-layer regions for tests of V2 config building alone."""
+    mgr._ledger_tokens_per_block = mgr.tokens_per_block
     mgr.mamba_pp_layers = [
         layer_id for layer_id in mgr.pp_layers if mgr._mamba_layer_mask[layer_id]
     ]
@@ -5710,9 +5711,9 @@ def _branch_snapshot_manager(
     mgr.is_estimating_kv_cache = False
     mgr.enable_block_reuse = enable_block_reuse
     mgr.tokens_per_block = tokens_per_block
+    mgr._ledger_tokens_per_block = tokens_per_block * dkv_size
     if dkv_size > 1:
         mgr.dkv = Dkv(dkv_size, 0, tokens_per_block, lambda obj: [obj] * dkv_size)
-        mgr._ledger_tokens_per_block = tokens_per_block * dkv_size
     mgr.local_num_mamba_layers = local_num_mamba_layers
     mgr.kv_cache_config = KvCacheConfig(
         enable_block_reuse=enable_block_reuse,
@@ -5781,17 +5782,17 @@ def test_branch_snapshot_uses_divergence_depth_not_page_pruned_depth():
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "ranks, fork, reused, expected",
+    "ranks, fork, reused, expected, skip_reason",
     [
-        (1, 200, 0, [192, 512]),
-        (2, 200, 0, [128, 512]),
-        (2, 256, 0, [256, 512]),
-        (2, 100, 0, []),  # No whole block before the fork.
-        (2, 200, 128, []),  # The shared block was already reused.
+        (1, 200, 0, [192, 512], None),
+        (2, 200, 0, [128, 512], None),
+        (2, 256, 0, [256, 512], None),
+        (2, 100, 0, [], "aligned_to_zero"),
+        (2, 200, 128, [], "already_reused"),
     ],
 )
 def test_branch_snapshot_point_is_aligned_down_to_tokens_per_block(
-    ranks: int, fork: int, reused: int, expected: list[int]
+    ranks: int, fork: int, reused: int, expected: list[int], skip_reason: str | None
 ) -> None:
     mgr = _branch_snapshot_manager(tokens_per_block=64, dkv_size=ranks)
     request = _fake_context_request(prompt_len=512)
@@ -5800,6 +5801,16 @@ def test_branch_snapshot_point_is_aligned_down_to_tokens_per_block(
     mgr._record_branch_snapshot_point(request, kv_cache, num_lookup_tokens=511)
 
     assert request.expect_snapshot_points == expected
+    assert mgr._branch_snapshot_points == ({1: expected[0]} if expected else {})
+    assert mgr._branch_snapshots_skipped_total == ({skip_reason: 1} if skip_reason else {})
+
+
+@pytest.mark.cpu_only
+def test_dkv_periodic_snapshots_use_whole_ledger_blocks() -> None:
+    mgr = _branch_snapshot_manager(tokens_per_block=64, dkv_size=2, periodic_snapshot_interval=96)
+    request = _fake_context_request(prompt_len=512)
+    mgr.prepare_expect_snapshot_points([request])
+    assert request.expect_snapshot_points == [128, 256, 384]
 
 
 @pytest.mark.cpu_only
@@ -6717,6 +6728,7 @@ def _v2_kda_draft_record_manager(kda_draft_records, enable_block_reuse):
     mgr.max_seq_len = 128
     mgr.max_num_tokens = 128
     mgr.tokens_per_block = 32
+    mgr._ledger_tokens_per_block = mgr.tokens_per_block
     mgr.num_local_layers = 2
     mgr.local_num_mamba_layers = 1
     mgr._num_reserved_dummy_slots = 1

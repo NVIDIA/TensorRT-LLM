@@ -3209,7 +3209,7 @@ def test_idle_entry_refreshes_load_before_waiting():
 def test_capacity_and_load_use_the_same_pool_group_units():
     class Manager:
         tokens_per_block = 32
-        _ledger_tokens_per_block = 128
+        capacity_tokens_per_block = 128
         blocks_in_primary_pool = 100
 
         def get_primary_block_counts(self):
@@ -3231,7 +3231,7 @@ def test_capacity_and_load_use_the_same_pool_group_units():
 def test_kv_pool_rebalance_refreshes_capacity_without_mixing_discovery_metadata():
     class Manager:
         tokens_per_block = 32
-        _ledger_tokens_per_block = tokens_per_block
+        capacity_tokens_per_block = tokens_per_block
 
         def __init__(self):
             self.total_blocks = 100

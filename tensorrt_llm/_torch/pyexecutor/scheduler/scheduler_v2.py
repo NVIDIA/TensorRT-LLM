@@ -967,6 +967,25 @@ class KVCacheV2Scheduler(RequestScheduler):
         scheduled_encoder.sort(key=_get_lora_task_id)
         self._sort_requests(scheduled_ctx, scheduled_gen, has_chunking)
 
+        # A rank can skip a request before it reaches a cache claim.
+        # Compare complete schedules once, including empty batches.
+        dkv = self.kv_cache_manager.dkv
+        if dkv is not None:
+            decision = (
+                [r.py_request_id for r in scheduled_encoder],
+                [
+                    (r.py_request_id, r.context_current_position, r.context_chunk_size)
+                    for r in scheduled_ctx
+                ],
+                [r.py_request_id for r in scheduled_gen],
+                [r.py_request_id for r in evicted],
+                [r.py_request_id for r in recompute_paused],
+                [r.py_request_id for r in self._failed_requests],
+            )
+            decisions = dkv.all_gather(decision)
+            if any(other != decision for other in decisions):
+                raise RuntimeError(f"DKV ranks disagree on the schedule: {decisions}")
+
         return SchedulerOutput(
             encoder_requests=scheduled_encoder,
             context_requests=scheduled_ctx,

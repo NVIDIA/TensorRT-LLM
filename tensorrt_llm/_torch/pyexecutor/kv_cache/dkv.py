@@ -12,266 +12,281 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Distributed KV (DKV): one copy of each KV page, shared by a group of ranks that run the same batch.
+"""Distributed KV (DKV) stores each target attention page once across ranks that run the same batch.
 
-Every rank of the group holds every request and computes every token's KV, but the group stores
-each physical page once. Its layout is ``page_split``, Helix's super-block layout: a DKV block is ``group size``
-physical pages of ``tokens_per_block`` tokens, and global page ``g`` lives on rank ``g % size``.
-Each rank's KV cache manager therefore allocates one slot per DKV block, which holds its own
-page of the block (``KVCacheManagerV2(dkv=True)``).
-
-A rank that reads another rank's page needs that rank's slot ids, which need not equal its own:
-the native slot allocator prefers recycled slots whose GPU work has completed, and that differs
-between ranks. The model exchanges live physical slot IDs from device metadata on the execution stream.
-Receiving an owner's table also orders peer reads after that owner's cache restores and copies.
-The host collective is used only to set up and verify the fabric mappings.
+Each rank stores one physical page per logical block, as in Helix. Rank
+``g % size`` owns global page ``g``. Every rank uses global request lengths.
+The allocator can recycle different slots on each rank. A model must exchange
+live slot IDs on the execution stream before it reads a peer's pages.
 """
 
+from __future__ import annotations
+
 import math
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Callable, List, Optional, Sequence, Tuple
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, TypeVar, cast
 
 from tensorrt_llm._torch.distributed.communicator import Distributed
 from tensorrt_llm._torch.utils import helix_local_len
+from tensorrt_llm.math_utils import pad_up
 
 if TYPE_CHECKING:
-    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+    import torch
+
     from tensorrt_llm.mapping import Mapping
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheManager
 
 
 @dataclass
 class Dkv:
-    """The group that shares DKV.
+    """Ranks that share one set of target attention pages.
 
-    Args:
-        size: Ranks of the group; a DKV block is ``size`` physical pages.
-        rank: This rank's index in the group: it holds global page ``g`` when
-            ``g % size == rank``.
-        tokens_per_block: Tokens of one physical page.
-        all_gather: Exchanges one picklable object per rank: every rank of the group calls it at
-            the same point and gets the objects of all ranks, in group-rank order.
-        life_cycles: Target attention group IDs sharded across these ranks. The cache manager
-            fills these in once the native layer grouping is available.
+    Attributes:
+        size: Number of ranks in the group.
+        rank: Local index in TP-major, CP-minor order.
+        tokens_per_block: Number of tokens in one physical page.
+        all_gather: Exchange Python objects in group rank order.
+        life_cycles: Native attention group IDs that use the shared layout.
     """
 
     size: int
     rank: int
     tokens_per_block: int
-    all_gather: Callable[[object], List[object]]
-    life_cycles: Tuple[int, ...] = ()
+    all_gather: Callable[[object], list[object]]
+    life_cycles: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
-        if self.size < 2 or not 0 <= self.rank < self.size:
-            raise ValueError(f"DKV rank {self.rank} is not in a group of {self.size}")
+        if self.size < 2:
+            raise ValueError("DKV requires at least two ranks in the TP × CP group")
+        if not 0 <= self.rank < self.size:
+            raise ValueError(f"DKV rank {self.rank} is outside a group of {self.size}")
 
-    def local_len(self, global_len: int, rank: Optional[int] = None) -> int:
-        """Tokens of the first ``global_len`` that ``rank`` (default: this rank) stores.
+    def local_len(self, global_len: int, rank: int | None = None) -> int:
+        """Count tokens that one rank stores in a prefix.
 
-        For a token owned by this rank, ``divmod(local_len(position), tokens_per_block)``
-        gives its local block index and row.
+        Args:
+            global_len: Number of tokens in the prefix across all ranks.
+            rank: Owner rank. The default is this rank.
         """
         return helix_local_len(
             global_len, self.tokens_per_block, self.size, self.rank if rank is None else rank
         )
 
 
-def make_dkv(mapping: "Mapping", tokens_per_block: int) -> Dkv:
-    """Build the DKV group in TP × Ulysses CP rank order."""
-    if mapping.has_cp_helix() or mapping.enable_attention_dp or mapping.pp_size != 1:
-        raise ValueError(
-            "dkv needs one attention TP group that runs the same batch: no Helix CP, "
-            "attention DP or pipeline parallelism"
-        )
-    size = mapping.tp_size * mapping.cp_size
-    rank = mapping.tp_rank * mapping.cp_size + mapping.cp_rank
+def make_dkv(mapping: Mapping, tokens_per_block: int) -> Dkv:
+    """Build a DKV group from ranks that process the same batch.
+
+    Args:
+        mapping: Tensor parallel layout with optional Ulysses context parallelism.
+        tokens_per_block: Number of tokens in one physical page.
+    """
+    if mapping.cp_size > 1 and not mapping.has_cp_ulysses():
+        raise ValueError("DKV requires explicit Ulysses context parallelism when cp_size > 1")
+    if mapping.enable_attention_dp or mapping.pp_size != 1:
+        raise ValueError("DKV does not support attention DP or pipeline parallelism")
     dist = Distributed.get(mapping)
     return Dkv(
-        size,
-        rank,
+        mapping.tp_size * mapping.cp_size,
+        mapping.tp_rank * mapping.cp_size + mapping.cp_rank,
         tokens_per_block,
-        lambda obj: dist.tp_cp_allgather(obj, small_payload=True),
+        dist.tp_cp_allgather,
     )
 
 
-def check_dkv_snapshot_interval(
-    kv_cache_config: "KvCacheConfig", ledger_tokens_per_block: int
-) -> None:
-    """Require reusable snapshots to align with the radix tree's whole DKV blocks."""
-    interval = getattr(
-        getattr(kv_cache_config, "mamba_state_config", None), "periodic_snapshot_interval", 0
-    )
-    if kv_cache_config.enable_block_reuse and interval and interval % ledger_tokens_per_block:
-        raise ValueError(
-            "kv_cache_config.mamba_state_config.periodic_snapshot_interval "
-            f"({interval}) must be a multiple of DKV block (tokens_per_block x the "
-            f"DKV group = {ledger_tokens_per_block} tokens)"
-        )
-
-
-def gpu_tier_chunk_bytes(quota: int) -> int:
-    """The physical chunk the native GPU tier maps its pools from, for a tier of ``quota`` bytes.
-
-    Mirrors ``tierAllocationGranularity`` (storage/core.cpp): 2 MiB, doubled per doubling of the
-    quota past 1 GiB, up to 32 MiB. A pool is mapped from whole chunks, one allocation each, from
-    its base address on.
-    """
-    page = 2 << 20
-    ratio = int(quota) // (page * 512)
-    exponent = 0 if ratio == 0 else min(4, ratio.bit_length() - 1)
-    return page << exponent
-
-
-@dataclass
+@dataclass(frozen=True)
 class PeerRegion:
-    """Every rank's copy of one GPU pool, mapped into one virtual range of this rank.
+    """One GPU pool across all ranks, with one stride per rank.
 
-    Rank ``r``'s pool starts at ``base + r * stride``; ``stride`` is a multiple of ``row_bytes``, so
-    a page of ``row_bytes`` is row ``r * stride // row_bytes + i`` of the whole range.
+    Attributes:
+        base: Start of the local virtual address range.
+        stride: Byte distance between ranks, including alignment padding.
+        ranks: Number of ranks in the mapping.
+        slot_bytes: Size of one native slot in bytes.
     """
 
     base: int
     stride: int
-    size: int
-    row_bytes: int
-    reserved: int = 0  # bytes of the virtual range
-    # (address, size) of every chunk this rank mapped, for unmap.
-    _mapped: List[Tuple[int, int]] = field(default_factory=list)
-    _handles: List[object] = field(default_factory=list)
+    ranks: int
+    slot_bytes: int
 
     @property
     def rows_per_rank(self) -> int:
-        return self.stride // self.row_bytes
+        """Return the distance between ranks in native slots."""
+        return self.stride // self.slot_bytes
+
+    def tensor(self) -> torch.Tensor:
+        """Expose the virtual range as a flat uint8 tensor on the reader's GPU."""
+        import torch
+
+        from tensorrt_llm._dlpack_utils import pack_strided_memory
+
+        # Imported pointers name the owner's device. DLPack lets us specify the reader.
+        return pack_strided_memory(
+            self.base,
+            self.stride,
+            self.stride,
+            self.ranks,
+            torch.uint8,
+            torch.cuda.current_device(),
+        ).view(-1)
 
 
-def map_peer_regions(
-    dkv: Dkv, regions: Sequence[Tuple[int, int]], chunk_bytes: int, row_bytes: int
-) -> List[PeerRegion]:
-    """Map every rank's copy of some GPU pools into this rank's address space (a collective).
+_T = TypeVar("_T")
 
-    Args:
-        DKV: The group; its ``all_gather`` exchanges the handles once.
-        regions: This rank's ``(base, size)`` of each pool to share. Every rank passes the same
-            sizes (the managers are built from the same config), and the pools never move or grow
-            afterwards (no pool rebalancing).
-        chunk_bytes: The native chunk the pools are mapped from (``gpu_tier_chunk_bytes``).
-        row_bytes: The unit a reader addresses (a page of one layer).
 
-    The pools' chunks are allocated with fabric handles where the device offers them
-    (``PooledPhysMemAllocator``); each is exported, imported by every peer and mapped read-write.
-    This rank's own chunks are mapped a second time too, so one index addresses any rank's page.
-    """
+def _collective(dkv: Dkv, phase: str, operation: Callable[[], _T]) -> list[_T]:
+    """Exchange either the result or the failure before any rank proceeds."""
+    result = error = None
     try:
-        from cuda.bindings import driver as cuda
-    except ImportError:
-        from cuda import cuda
+        result = operation()
+    except Exception as exc:
+        # Every local failure must reach the same collective as a successful result.
+        error = f"{type(exc).__name__}: {exc}"
+    replies = cast(list[tuple[_T, str | None]], dkv.all_gather((result, error)))
+    for rank, (_, failure) in enumerate(replies):
+        if failure is not None:
+            raise RuntimeError(f"DKV {phase} failed on rank {rank}: {failure}")
+    return [value for value, _ in replies]
 
-    def check(ret):
-        err, *rest = ret if isinstance(ret, tuple) else (ret,)
-        if err != cuda.CUresult.CUDA_SUCCESS:
-            raise RuntimeError(f"DKV peer mapping: {err}")
-        return rest[0] if len(rest) == 1 else rest
+
+@dataclass(frozen=True)
+class _Pool:
+    base: int
+    size: int
+    slot_bytes: int
+
+
+def _pools(dkv: Dkv, manager: KVCacheManager) -> list[_Pool]:
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheTier
+
+    return [
+        _Pool(int(pool.base_address), int(group.num_slots) * pool.slot_bytes, pool.slot_bytes)
+        for group in manager.pool_group_descs
+        if any(v.layer_group_id in dkv.life_cycles for v in group.slot_desc.variants)
+        for pool in group.pools
+        if pool.storage_medium == CacheTier.GPU_MEM
+    ]
+
+
+def _export(pool: _Pool) -> list[tuple[int, bytes]]:
+    from tensorrt_llm._torch.modules.dwdp.vmm import check_cu_result, cuda
 
     fabric = cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
-    device = int(check(cuda.cuCtxGetDevice()))
-    access = cuda.CUmemAccessDesc()
-    access.location.type = cuda.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
-    access.location.id = device
-    access.flags = cuda.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
-    unit = math.lcm(chunk_bytes, row_bytes)
-    out = []
-    for base, size in regions:
-        chunks = -(-int(size) // chunk_bytes)
-        mine = []
-        for c in range(chunks):
-            handle = check(cuda.cuMemRetainAllocationHandle(int(base) + c * chunk_bytes))
-            mine.append(bytes(check(cuda.cuMemExportToShareableHandle(handle, fabric, 0)).data))
-            check(cuda.cuMemRelease(handle))
-        everyone = dkv.all_gather(mine)
-        if any(len(h) != chunks for h in everyone):
-            raise RuntimeError("DKV peer mapping: the ranks' pools differ in size")
-        stride = -(-chunks * chunk_bytes // unit) * unit
-        va = int(check(cuda.cuMemAddressReserve(stride * dkv.size, chunk_bytes, 0, 0)))
-        region = PeerRegion(va, stride, int(size), row_bytes, stride * dkv.size)
-        for rank, handles in enumerate(everyone):
-            for c, data in enumerate(handles):
-                handle = check(cuda.cuMemImportFromShareableHandle(data, fabric))
-                address = va + rank * stride + c * chunk_bytes
-                check(cuda.cuMemMap(address, chunk_bytes, 0, handle, 0))
-                check(cuda.cuMemSetAccess(address, chunk_bytes, [access], 1))
-                region._mapped.append((address, chunk_bytes))
-                region._handles.append(handle)
-        out.append(region)
-    return out
+    chunks = []
+    address = pool.base
+    while address < pool.base + pool.size:
+        # Read the actual allocation boundaries, including the rounded final chunk.
+        base, length = check_cu_result(cuda.cuMemGetAddressRange(address))
+        if int(base) != address or length <= 0:
+            raise RuntimeError("Expected a GPU pool of contiguous CUDA allocations")
+        handle = check_cu_result(cuda.cuMemRetainAllocationHandle(address))
+        try:
+            prop = check_cu_result(cuda.cuMemGetAllocationPropertiesFromHandle(handle))
+            if not int(prop.requestedHandleTypes) & int(fabric):
+                raise RuntimeError("The pool requires CUDA FABRIC handles and IMEX")
+            last = check_cu_result(cuda.cuMemRetainAllocationHandle(address + length - 1))
+            try:
+                if int(last) != int(handle):
+                    raise RuntimeError("CUDA address range spans multiple allocations")
+            finally:
+                check_cu_result(cuda.cuMemRelease(last))
+            exported = check_cu_result(cuda.cuMemExportToShareableHandle(handle, fabric, 0))
+            chunks.append((length, bytes(exported.data)))
+        finally:
+            check_cu_result(cuda.cuMemRelease(handle))
+        address += length
+    return chunks
 
 
-def peer_region_tensor(region: PeerRegion):
-    """The whole mapped range of ``region`` as a uint8 tensor on this rank's device.
+def _map_pool(stack: ExitStack, pool: _Pool, exports: list[list[tuple[int, bytes]]]) -> PeerRegion:
+    from tensorrt_llm._torch.modules.dwdp import vmm
 
-    Built through DLPack with the device named: ``torch.as_tensor`` would take the device from the
-    pointer's attributes, which for imported memory name the owner's GPU.
-    """
-    import torch
-
-    from tensorrt_llm._dlpack_utils import pack_strided_memory
-
-    count = region.reserved // region.stride
-    return pack_strided_memory(
-        region.base, region.stride, region.stride, count, torch.uint8, torch.cuda.current_device()
-    ).view(-1)
-
-
-def unmap_peer_regions(regions: Sequence[PeerRegion]) -> None:
-    """Unmap ``map_peer_regions``' ranges and release the imported chunks (the owners' memory is
-    freed once every rank released it)."""
-    try:
-        from cuda.bindings import driver as cuda
-    except ImportError:
-        from cuda import cuda
-    for region in regions:
-        for address, size in region._mapped:
-            cuda.cuMemUnmap(address, size)
-        for handle in region._handles:
-            cuda.cuMemRelease(handle)
-        if region.base:
-            cuda.cuMemAddressFree(region.base, region.reserved)
-        region._mapped.clear()
-        region._handles.clear()
-        region.base = 0
+    cuda = vmm.cuda
+    fabric = cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
+    device = int(vmm.check_cu_result(cuda.cuCtxGetDevice()))
+    lengths = [length for length, _ in exports[0]]
+    stride = pad_up(sum(lengths), math.lcm(pool.slot_bytes, vmm.get_allocation_granularity(device)))
+    reserved = stride * len(exports)
+    base = vmm.reserve_va(reserved, 0)
+    stack.callback(vmm.free_va, base, reserved)
+    for rank, chunks in enumerate(exports):
+        if [length for length, _ in chunks] != lengths:
+            raise RuntimeError("DKV ranks have different GPU pool layouts")
+        address = base + rank * stride
+        for length, data in chunks:
+            handle = vmm.check_cu_result(cuda.cuMemImportFromShareableHandle(data, fabric))
+            stack.callback(vmm.release_handle, handle)
+            vmm.map_handle(address, length, handle)
+            stack.callback(vmm.unmap_va, address, length)
+            vmm.set_access(address, length, device)
+            address += length
+    return PeerRegion(base, stride, len(exports), pool.slot_bytes)
 
 
-def verify_peer_regions(
-    dkv: Dkv,
-    regions: Sequence[Tuple[int, int]],
-    peers: Sequence[PeerRegion],
-    chunk_bytes: int,
-) -> None:
-    """Check ``map_peer_regions`` end to end (a collective, before the pools hold data).
-
-    Every rank writes a pattern of its rank and chunk at the start of each chunk of its pools, and
-    then reads every rank's patterns through the mapping: a wrong chunk size or a handle mapped at
-    the wrong place reads another pattern. The written bytes are zeroed again.
-    """
+def _verify(dkv: Dkv, pool: _Pool, peer: PeerRegion, lengths: list[int]) -> None:
+    """Check each chunk before the model uses the pool."""
     import torch
 
     from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor
 
-    window = 64
-    for (base, size), peer in zip(regions, peers):
-        chunks = -(-int(size) // chunk_bytes)
-        starts = torch.arange(chunks, dtype=torch.int64, device="cuda") * chunk_bytes
-        offsets = (starts[:, None] + torch.arange(window, device="cuda")).reshape(-1)
-        offsets = offsets[offsets < size]
-        own = convert_to_torch_tensor(TensorWrapper(int(base), torch.uint8, [int(size)]))
-        expect = lambda rank: ((offsets // chunk_bytes) * 31 + rank * 7) % 251 + 1  # noqa: E731
-        own[offsets] = expect(dkv.rank).to(torch.uint8)
+    def write() -> None:
+        nonlocal own, offsets
+        starts = torch.tensor([0, *lengths[:-1]], device="cuda").cumsum(0)
+        offsets = (starts[:, None] + torch.arange(64, device="cuda")).reshape(-1)
+        offsets = offsets[offsets < pool.size]
+        own = convert_to_torch_tensor(TensorWrapper(pool.base, torch.uint8, [pool.size]))
+        own[offsets] = pattern(dkv.rank)
         torch.cuda.synchronize()
-        dkv.all_gather(0)
-        everyone = peer_region_tensor(peer)
+
+    def pattern(rank: int) -> torch.Tensor:
+        return ((torch.arange(len(offsets), device="cuda") * 31 + rank * 7) % 251 + 1).byte()
+
+    def read() -> None:
+        everyone = peer.tensor()
         for rank in range(dkv.size):
-            got = everyone[offsets + rank * peer.stride]
-            if not torch.equal(got, expect(rank).to(torch.uint8)):
-                raise RuntimeError(f"DKV peer mapping: rank {rank}'s pool reads wrong here")
-        torch.cuda.synchronize()
-        dkv.all_gather(0)
-        own[offsets] = 0
-        torch.cuda.synchronize()
+            if not torch.equal(everyone[offsets + rank * peer.stride], pattern(rank)):
+                raise RuntimeError(f"Incorrect data from rank {rank}")
+
+    def clear() -> None:
+        if own is not None:
+            own[offsets] = 0
+            torch.cuda.synchronize()
+
+    own = offsets = None
+    try:
+        _collective(dkv, "verification write", write)
+        _collective(dkv, "verification read", read)
+    finally:
+        _collective(dkv, "verification cleanup", clear)
+
+
+@contextmanager
+def map_peer_regions(
+    dkv: Dkv, manager: KVCacheManager, *, verify: bool = False
+) -> Iterator[list[PeerRegion]]:
+    """Map the native attention pools on every rank until the caller leaves the context.
+
+    Args:
+        dkv: Group that owns the target attention pages.
+        manager: Native cache manager with fixed GPU pools.
+        verify: Write and clear test patterns. Use only before the pools hold data.
+    """
+    layouts = _collective(dkv, "pool discovery", lambda: _pools(dkv, manager))
+    geometry = [[(p.size, p.slot_bytes) for p in pools] for pools in layouts]
+    if not geometry[0] or any(layout != geometry[0] for layout in geometry[1:]):
+        raise RuntimeError("DKV requires matching, nonempty attention pools on all ranks")
+
+    with ExitStack() as stack:
+        regions = []
+        for pool in layouts[dkv.rank]:
+            exports = _collective(dkv, "CUDA FABRIC export (requires IMEX)", lambda: _export(pool))
+
+            def install() -> None:
+                regions.append(_map_pool(stack, pool, exports))
+
+            _collective(dkv, "CUDA peer import, mapping and access", install)
+            if verify:
+                _verify(dkv, pool, regions[-1], [length for length, _ in exports[dkv.rank]])
+        yield regions

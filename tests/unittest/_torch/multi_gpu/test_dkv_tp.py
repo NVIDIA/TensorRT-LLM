@@ -18,6 +18,8 @@ import pickle
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
+from functools import cache
+from unittest.mock import patch
 
 import cloudpickle
 import pytest
@@ -26,15 +28,7 @@ from mpi4py import MPI
 from mpi4py.futures import MPIPoolExecutor
 
 from tensorrt_llm._torch.distributed import allgather
-from tensorrt_llm._torch.pyexecutor.kv_cache.dkv import (
-    Dkv,
-    PeerRegion,
-    gpu_tier_chunk_bytes,
-    map_peer_regions,
-    peer_region_tensor,
-    unmap_peer_regions,
-    verify_peer_regions,
-)
+from tensorrt_llm._torch.pyexecutor.kv_cache.dkv import PeerRegion
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import (
     LlmRequest,
@@ -45,6 +39,7 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
 from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor
+from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.internal.batch_manager import CacheType
 from tensorrt_llm.conversation_params import ConversationParams
 from tensorrt_llm.llmapi.llm_args import (
@@ -52,15 +47,10 @@ from tensorrt_llm.llmapi.llm_args import (
     ContextChunkingPolicy,
     KvCacheConfig,
 )
-from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.mapping import CpType, Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
-    AttentionLayerConfig,
-    BufferConfig,
     DataRole,
-    GpuCacheTierConfig,
-    HostCacheTierConfig,
     KVCacheManager,
-    KVCacheManagerConfig,
     LayerId,
     TokenId,
     _KVCache,
@@ -117,11 +107,12 @@ def _schedule(mapping: Mapping) -> None:
         max_batch_size=3,
         mapping=mapping,
         vocab_size=32000,
-        dkv=True,
+        enable_dkv=True,
     )
     try:
         dkv = manager.dkv
         assert dkv is not None and dkv.tokens_per_block == PAGE_TOKENS
+        assert dkv.all_gather(dkv.rank) == list(range(RANKS))
         prefix = list(range(100))
         _commit(manager.impl, prefix)
         # With a single child every rank can reuse a partial last block.
@@ -178,6 +169,13 @@ def _schedule(mapping: Mapping) -> None:
                     manager.free_resources(req)
                     active.remove(req)
         assert positions == {1: 192, 2: 96, 3: 90}
+
+        # A prefix on only one rank must never reach a shared forward.
+        divergent = [1234] * BLOCK
+        if mapping.rank == 0:
+            _commit(manager.impl, divergent)
+        with pytest.raises(RuntimeError, match="DKV ranks disagree"):
+            scheduler.schedule_request([_request(4, divergent + [56])], set())
     finally:
         manager.shutdown()
 
@@ -188,36 +186,37 @@ def _mapped_pool(
 ) -> Iterator[tuple[KVCacheManager, PeerRegion, torch.Tensor]]:
     # Two GPU chunks exercise the mapping stride. A single chunk suffices for eviction.
     quota = (2 if host else 4) << 20
-    dkv = Dkv(RANKS, mapping.rank, PAGE_TOKENS, MPI.COMM_WORLD.allgather)
     key = DataRole("key")
-    config = KVCacheManagerConfig(
-        tokens_per_block=BLOCK,
-        cache_tiers=[GpuCacheTierConfig(quota=quota)]
-        + ([HostCacheTierConfig(quota=8 << 20)] if host else []),
-        layers=[
-            AttentionLayerConfig(
-                layer_id=LayerId(0),
-                buffers=[BufferConfig(key, PAGE_BYTES)],
-                sliding_window_size=None,
-            )
-        ],
-        enable_partial_reuse=not host,
+    cache_manager = KVCacheManagerV2(
+        kv_cache_config=KvCacheConfig(
+            max_gpu_total_bytes=quota,
+            host_cache_size=8 << 20 if host else 0,
+            enable_block_reuse=True,
+            enable_partial_reuse=not host,
+        ),
+        kv_cache_type=CacheType.SELFKONLY,
+        num_layers=1,
+        num_kv_heads=1,
+        head_dim=ROW,
+        dtype=DataType.FP8,
+        tokens_per_block=PAGE_TOKENS,
+        max_seq_len=512,
+        max_batch_size=2,
+        mapping=mapping,
+        enable_dkv=True,
     )
-    manager = KVCacheManager(config)
-    regions = []
+    manager = cache_manager.impl
     try:
         (group,) = manager.pool_group_descs
         base = int(manager.get_mem_pool_base_address(LayerId(0), key))
         size = int(group.num_slots) * PAGE_BYTES
-        chunk = gpu_tier_chunk_bytes(quota)
-        pools = [(base, -(-size // chunk) * chunk)]
-        regions = map_peer_regions(dkv, pools, chunk, PAGE_BYTES)
-        verify_peer_regions(dkv, pools, regions, chunk)
-        own = convert_to_torch_tensor(TensorWrapper(base, torch.uint8, [size]))
-        yield manager, regions[0], own.view(-1, PAGE_TOKENS, ROW)
+        with cache_manager.map_dkv_pools(verify=True) as regions:
+            (region,) = regions
+            assert region.slot_bytes == PAGE_BYTES
+            own = convert_to_torch_tensor(TensorWrapper(base, torch.uint8, [size]))
+            yield manager, region, own.view(-1, PAGE_TOKENS, ROW)
     finally:
-        unmap_peer_regions(regions)
-        manager.shutdown()
+        cache_manager.shutdown()
 
 
 def _rows(rid: int, length: int) -> torch.Tensor:
@@ -250,7 +249,7 @@ def _check_rows(
     owner = pos // PAGE_TOKENS % RANKS
     page = owner * peers.rows_per_rank + tables[owner, pos // BLOCK]
     src = page * PAGE_TOKENS + pos % PAGE_TOKENS
-    actual = peer_region_tensor(peers).view(-1, ROW).index_select(0, src)
+    actual = peers.tensor().view(-1, ROW).index_select(0, src)
     # Keep every reader's mapping alive until all peers finish checking the rows.
     assert MPI.COMM_WORLD.allgather(torch.equal(actual, expected)) == [True] * RANKS
 
@@ -324,24 +323,83 @@ def _host_restore(mapping: Mapping) -> None:
             _check_rows(mapping, restored, peers, original)
 
 
-def _run(check: Callable[[Mapping], None]) -> int:
+def _verification_failure(mapping: Mapping) -> None:
+    """A bad read on just one rank must stop both ranks before they use the pool."""
+    tensor = PeerRegion.tensor
+
+    def read(region: PeerRegion) -> torch.Tensor:
+        data = tensor(region)
+        return torch.zeros_like(data) if mapping.rank == 1 else data
+
+    with (
+        patch.object(PeerRegion, "tensor", read),
+        pytest.raises(RuntimeError, match="verification read failed on rank 1.*Incorrect data"),
+        _mapped_pool(mapping, host=False),
+    ):
+        pytest.fail("A failed verification cannot expose the pool")
+
+
+@cache
+def _device_fabric_available() -> bool:
+    """Check device memory export in the parent before either worker enters a collective."""
+    from tensorrt_llm._torch.modules.dwdp import vmm
+
+    cuda = vmm.cuda
+    attr = cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED
+    fabric = cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
+    for rank in range(RANKS):
+        with torch.cuda.device(rank):
+            if not vmm.check_cu_result(cuda.cuDeviceGetAttribute(attr, rank)):
+                return False
+            try:
+                granularity = vmm.get_allocation_granularity(rank)
+                prop = vmm.get_allocation_prop(rank)
+                handle = vmm.check_cu_result(cuda.cuMemCreate(granularity, prop, 0))
+            except RuntimeError:
+                return False
+            try:
+                if (
+                    cuda.cuMemExportToShareableHandle(handle, fabric, 0)[0]
+                    != cuda.CUresult.CUDA_SUCCESS
+                ):
+                    return False
+            finally:
+                vmm.release_handle(handle)
+    return True
+
+
+def _run(check: Callable[[Mapping], None], cp_size: int) -> int:
     rank = MPI.COMM_WORLD.Get_rank()
     torch.cuda.set_device(rank)
-    check(Mapping(world_size=RANKS, rank=rank, tp_size=RANKS))
+    check(
+        Mapping(
+            world_size=RANKS,
+            rank=rank,
+            tp_size=RANKS // cp_size,
+            cp_size=cp_size,
+            cp_config={"cp_type": CpType.ULYSSES} if cp_size > 1 else {},
+        )
+    )
     return rank
 
 
 @pytest.mark.gpu2
 @pytest.mark.parametrize(
-    "check",
+    "check, cp_size",
     [
-        pytest.param(_schedule, id="scheduler"),
-        pytest.param(_partial_reuse, id="peer-reads", marks=pytest.mark.post_merge),
-        pytest.param(_host_restore, id="host-restore", marks=pytest.mark.post_merge),
+        pytest.param(_schedule, 1, id="scheduler"),
+        pytest.param(_schedule, 2, id="scheduler-ulysses"),
+        pytest.param(_partial_reuse, 1, id="peer-reads", marks=pytest.mark.post_merge),
+        pytest.param(_host_restore, 1, id="host-restore", marks=pytest.mark.post_merge),
+        pytest.param(
+            _verification_failure, 1, id="verification-failure", marks=pytest.mark.post_merge
+        ),
     ],
 )
 def test_dkv_across_ranks(
-    mpi_pool_executor: MPIPoolExecutor, check: Callable[[Mapping], None]
+    mpi_pool_executor: MPIPoolExecutor, check: Callable[[Mapping], None], cp_size: int
 ) -> None:
-    ranks = mpi_pool_executor.map(_run, [check] * RANKS)
+    if check is not _schedule and not _device_fabric_available():
+        pytest.skip("Peer reads require device FABRIC memory export and IMEX")
+    ranks = mpi_pool_executor.map(_run, [check] * RANKS, [cp_size] * RANKS)
     assert sorted(ranks) == list(range(RANKS))
