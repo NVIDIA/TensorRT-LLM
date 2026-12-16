@@ -20,6 +20,7 @@ from ..._router_index import (
     input_processor_for,
     moe_eplb_mode,
     recurrent_kv_cache_managers,
+    recurrent_state_dtypes,
     recurrent_state_specs,
     routes,
 )
@@ -383,6 +384,16 @@ def input_processor(config: Any) -> type | None:
     from .multimodal import ShortcutInputProcessor
 
     return ShortcutInputProcessor
+
+
+@recurrent_state_dtypes(NemotronShortcutTextConfig.causal_lm_architecture)
+def recurrent_state_dtype(
+    config: Any, requested_dtype: torch.dtype | None, stochastic_rounding: bool
+) -> torch.dtype:
+    """GDP accumulates in FP32 by default, including with quantized weights."""
+    from tensorrt_llm._torch.pyexecutor.config_utils import resolve_ssm_cache_dtype
+
+    return requested_dtype or resolve_ssm_cache_dtype(config) or torch.float32
 
 
 @recurrent_state_specs(NemotronShortcutTextConfig.causal_lm_architecture)

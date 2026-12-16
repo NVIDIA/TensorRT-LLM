@@ -1447,6 +1447,41 @@ def resolve_model_class(pretrained_config: Any) -> Optional[type]:
     return get_registered_model_class(architectures[0])
 
 
+def resolve_recurrent_state_dtype(
+    pretrained_config: Any,
+    requested_dtype: torch.dtype | str | None = None,
+    stochastic_rounding: bool = False,
+    *,
+    fallback: torch.dtype | str | None = None,
+    target: type | None = None,
+) -> torch.dtype:
+    """Resolve the SSM cache dtype before the model declares its state planes.
+
+    A provider receives a concrete dtype or None for an automatic request.
+    It must not read the state spec because the spec builder calls this function.
+    """
+    from ..pyexecutor.config_utils import (_coerce_torch_dtype,
+                                           resolve_hf_torch_dtype,
+                                           resolve_ssm_cache_dtype)
+
+    dtype = _coerce_torch_dtype(requested_dtype)
+    resolve = (getattr(target, "resolve_recurrent_state_dtype", None)
+               if isinstance(target, type) else None)
+    if resolve is None:
+        model_cls = resolve_model_class(pretrained_config)
+        if model_cls is not None:
+            resolve = getattr(model_cls, "resolve_recurrent_state_dtype", None)
+        else:
+            from ..modeling_v2._router_index import \
+                _get_recurrent_state_dtype_provider
+            resolve = _get_recurrent_state_dtype_provider(pretrained_config)
+    if resolve is not None:
+        return resolve(pretrained_config, dtype, stochastic_rounding)
+    return (dtype or resolve_ssm_cache_dtype(pretrained_config)
+            or resolve_hf_torch_dtype(pretrained_config)
+            or _coerce_torch_dtype(fallback) or torch.bfloat16)
+
+
 def _resolve_recurrent_state_spec_provider(
     pretrained_config: Any
 ) -> Optional[Callable[..., Optional['RecurrentStateSpec']]]:

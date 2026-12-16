@@ -73,12 +73,18 @@ from __future__ import annotations
 import copy
 import json
 import os
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Optional, Tuple
 
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-from ..._router_index import NoTarget, engine_kv_cache_quant_algo, input_processor_for, routes
+from ..._router_index import (
+    NoTarget,
+    engine_kv_cache_quant_algo,
+    input_processor_for,
+    recurrent_state_dtypes,
+    routes,
+)
 from .ops.spec.dspark_config import (
     dspark_backbone_config,
     dspark_checkpoint_config,
@@ -89,6 +95,8 @@ from .ops.spec.dspark_config import (
 )
 
 if TYPE_CHECKING:
+    import torch
+
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
@@ -1508,6 +1516,16 @@ def _modelopt_target(
             raise NoTarget(refusal)
         raise NoTarget(f"{refusal}; {_NVFP4_DEFAULT}: {mismatch}")
     return "default"
+
+
+@recurrent_state_dtypes("KimiK31ForConditionalGeneration")
+def recurrent_state_dtype(
+    config: Any, requested_dtype: torch.dtype | None, stochastic_rounding: bool
+) -> torch.dtype:
+    """Use the KDA state policy for the composite checkpoint."""
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import resolve_kimi_state_dtype
+
+    return resolve_kimi_state_dtype(config, requested_dtype, stochastic_rounding)
 
 
 @routes("KimiK31ForConditionalGeneration", has_builtin=False)

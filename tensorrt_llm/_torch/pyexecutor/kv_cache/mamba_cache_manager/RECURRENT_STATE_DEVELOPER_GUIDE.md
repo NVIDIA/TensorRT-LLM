@@ -107,10 +107,16 @@ Rules:
   the base declaration with `spec.with_plane_storage(...)`.
   `StatePlaneSpec.shape` and `local_shape` stay the real buffer geometry while
   `effective_logical_shape` retains the unpacked dimensions for group/section checks.
-- **Dtypes follow the quantization config.** The SSM dtype comes from
-  `quant_config.mamba_ssm_cache_dtype`, which `validate_and_set_mamba_ssm_cache_dtype` sets from
-  the KV cache configuration while the model config is loaded. A reader that runs before that
-  gets the family's default dtype, so it uses the layer kinds only.
+- **Resolve the dtype before building the declaration.** The loader and `build_mamba_kv_cache_params`
+  call `resolve_recurrent_state_dtype`. The resolver checks the target first, then the built-in
+  model class. For architectures without a built-in class, it checks the Modeling V2
+  `@recurrent_state_dtypes` registry. A provider receives the checkpoint config, the requested
+  torch dtype (`None` for automatic selection), and the stochastic rounding flag. It returns a
+  dtype or raises `ValueError`. Do not read the state declaration in this hook.
+  Without a provider, an explicit request takes precedence over the checkpoint cache dtype,
+  the model dtype, and the caller's fallback, in that order.
+  The loader checks the final planes before it updates `quant_config`. INT8 requires an
+  encoding on every SSM plane after the target applies its storage transform.
 - **`None` is not "no recurrent layers".** The hook returns `None` for an architecture that has no
   recurrent layers at all. A recurrent architecture whose configuration selects none returns a
   declaration without `RECURRENT` layers; it has no plane, so it carries no geometry.

@@ -615,6 +615,27 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
         return "PYTHON"
 
     @staticmethod
+    def resolve_recurrent_state_dtype(
+        pretrained_config: Any, requested_dtype: torch.dtype | None, stochastic_rounding: bool
+    ) -> torch.dtype:
+        """Accept legacy floating-point requests and store KDA state in FP32."""
+        if requested_dtype in (None, torch.float32):
+            return torch.float32
+        if requested_dtype in (torch.float16, torch.bfloat16):
+            logger.warning_once(
+                "GLM5-Next KDA recurrent state requires float32. "
+                f"Using float32 for mamba_ssm_cache_dtype={requested_dtype}. "
+                "Set mamba_ssm_cache_dtype to 'auto' or 'float32'.",
+                key=f"glm5_next_kda_ssm_cache_dtype_{requested_dtype}",
+            )
+            return torch.float32
+        raise ValueError(
+            "GLM5-next KDA recurrent-state cache supports float32 only; "
+            f"got mamba_ssm_cache_dtype={requested_dtype}. "
+            "Use 'auto' or 'float32'."
+        )
+
+    @staticmethod
     def get_recurrent_state_spec(
         pretrained_config: Any,
         *,

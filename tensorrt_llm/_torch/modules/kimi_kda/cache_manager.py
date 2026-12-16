@@ -2324,6 +2324,15 @@ def validate_kimi_state_cache_dtype(
         )
 
 
+def resolve_kimi_state_dtype(
+    config: Any, requested_dtype: torch.dtype | None, stochastic_rounding: bool
+) -> torch.dtype:
+    """Resolve the KDA state dtype and check the kernel rounding mode."""
+    dtype = requested_dtype or resolve_kimi_ssm_cache_dtype(config)
+    validate_kimi_state_cache_dtype(dtype, stochastic_rounding)
+    return dtype
+
+
 def resolve_kda_spec_options(
     spec_config: object,
     model: torch.nn.Module | None,
@@ -2392,6 +2401,7 @@ __all__ = [
     "kda_mtp_replay_unsupported_reason",
     "resolve_kda_spec_options",
     "resolve_kimi_ssm_cache_dtype",
+    "resolve_kimi_state_dtype",
     "select_kda_replay_state",
     "uses_kda_mtp_replay",
     "validate_kda_replay_sleep",
