@@ -10539,8 +10539,11 @@ class PyExecutor:
             if not 0 <= idx < vocab_size:
                 raise ValueError(
                     f"Embedding bias index must be in [0, {vocab_size - 1}]")
-            if not math.isfinite(val):
-                raise ValueError("Embedding bias values must be finite")
+            # The bias tables hold float32, where a larger finite value becomes inf.
+            if not math.isfinite(val) or abs(val) > torch.finfo(
+                    torch.float32).max:
+                raise ValueError(
+                    "Embedding bias values must be finite in float32")
 
     def _validate_encoder_output_len(self, request: LlmRequest) -> None:
         """Reject an encoder input that no iteration can serve.

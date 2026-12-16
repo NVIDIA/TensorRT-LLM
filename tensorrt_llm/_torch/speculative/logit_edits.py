@@ -49,6 +49,10 @@ import torch
 
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.logger import logger
+from tensorrt_llm.sampling_params import EmbeddingBias
+
+# The forms SamplingParams.embedding_bias takes; LlmRequest.py_embedding_bias is always sparse.
+_EmbeddingBiasInput = EmbeddingBias | torch.Tensor | list[float]
 
 __all__ = [
     "MAX_BAD_WORDS",
@@ -76,23 +80,30 @@ _ANY_TOKEN = -1
 _NO_TOKEN = -2
 
 
-def _nonzero_bias_count(embedding_bias: Optional[torch.Tensor]) -> int:
+def _bias_pairs(embedding_bias: Optional[_EmbeddingBiasInput]) -> list[tuple[int, float]]:
+    """The nonzero ``(token_id, bias)`` entries of a sparse (``EmbeddingBias``) or dense bias."""
     if embedding_bias is None:
-        return 0
-    return int(torch.count_nonzero(embedding_bias))
+        return []
+    if isinstance(embedding_bias, tuple):
+        # A repeated token takes its last value, as in the OpenAI frontend's logit_bias.
+        entries = {int(token): float(value) for token, value in embedding_bias}
+        return [(token, value) for token, value in entries.items() if value != 0]
+    dense = torch.as_tensor(embedding_bias).detach().reshape(-1).to("cpu", torch.float32)
+    ids = torch.nonzero(dense).reshape(-1)
+    return list(zip(ids.tolist(), dense[ids].tolist()))
 
 
 def rejection_reason(
-    embedding_bias: Optional[torch.Tensor],
+    embedding_bias: Optional[_EmbeddingBiasInput],
     bad_words: Optional[Sequence[Sequence[int]]],
 ) -> Optional[str]:
     """Why a request's edits do not fit the per-slot tables, or None when they do.
 
     Args:
-        embedding_bias: the request's ``[vocab_size]`` bias, or None.
+        embedding_bias: the request's bias, sparse or ``[vocab_size]`` dense, or None.
         bad_words: the request's bad words as token sequences, or None.
     """
-    num_biased = _nonzero_bias_count(embedding_bias)
+    num_biased = len(_bias_pairs(embedding_bias))
     if num_biased > MAX_BIAS_TOKENS:
         return (
             f"embedding_bias sets {num_biased} tokens, but one-model speculative decoding "
@@ -194,21 +205,17 @@ class LogitEditState:
 
     def _bias_entries(self, request) -> tuple[list[int], list[float]]:
         """The nonzero entries of the request's bias that address a token of the vocabulary."""
-        bias = getattr(request, "py_embedding_bias", None)
-        if bias is None:
-            return [], []
-        bias = bias.detach().reshape(-1).to(device="cpu", dtype=torch.float32)
-        ids = torch.nonzero(bias, as_tuple=False).reshape(-1)
-        if ids.numel() and int(ids[-1]) >= self.vocab_size:
+        pairs = _bias_pairs(getattr(request, "py_embedding_bias", None))
+        in_vocab = [(token, value) for token, value in pairs if 0 <= token < self.vocab_size]
+        if len(in_vocab) < len(pairs):
             logger.warning_once(
-                f"embedding_bias has {bias.numel()} entries but the vocabulary has "
-                f"{self.vocab_size} tokens; the entries past the vocabulary are ignored.",
+                f"embedding_bias addresses tokens outside the vocabulary of {self.vocab_size} "
+                "tokens; those entries are ignored.",
                 key="spec_embedding_bias_past_vocab",
             )
-            ids = ids[ids < self.vocab_size]
         # Admission rejects a request with more entries (see rejection_reason).
-        assert ids.numel() <= MAX_BIAS_TOKENS, "embedding_bias exceeds the per-slot bias table"
-        return ids.tolist(), bias[ids].tolist()
+        assert len(in_vocab) <= MAX_BIAS_TOKENS, "embedding_bias exceeds the per-slot bias table"
+        return [token for token, _ in in_vocab], [value for _, value in in_vocab]
 
     def _ban_rules(self, request) -> tuple[list[list[int]], list[int]]:
         """The request's bad words as ``(prefixes, tokens)`` rows of the rule table."""

@@ -45,7 +45,7 @@ class _Request:
         slot: Optional[int],
         tokens: list[int],
         *,
-        bias: Optional[torch.Tensor] = None,
+        bias: Optional[torch.Tensor | tuple[tuple[int, float], ...]] = None,
         bad_words: Optional[list[list[int]]] = None,
         last_chunk: bool = True,
     ):
@@ -88,6 +88,11 @@ def _bias(entries: dict[int, float], size: int = VOCAB) -> torch.Tensor:
     return bias
 
 
+def _sparse(entries: dict[int, float]) -> tuple[tuple[int, float], ...]:
+    """The sparse form LlmRequest.py_embedding_bias holds on the executor."""
+    return tuple(sorted(entries.items()))
+
+
 def _no_drafts(rows: int) -> tuple[torch.Tensor, torch.Tensor]:
     return (
         torch.zeros((rows, 0), dtype=torch.int64),
@@ -99,10 +104,12 @@ def _banned(logits: torch.Tensor) -> list[list[int]]:
     return [torch.nonzero(torch.isneginf(row)).reshape(-1).tolist() for row in logits]
 
 
-def test_embedding_bias_is_added_to_the_rows_of_its_slot():
+@pytest.mark.parametrize("form", [_bias, _sparse], ids=["dense", "sparse"])
+def test_embedding_bias_is_added_to_the_rows_of_its_slot(form):
     state = _state()
-    bias = _bias({0: 1.5, 5: -2.0, VOCAB - 1: 4.0})
-    state.observe([_Request(2, [1], bias=bias), _Request(0, [1])])
+    entries = {0: 1.5, 5: -2.0, VOCAB - 1: 4.0}
+    bias = _bias(entries)
+    state.observe([_Request(2, [1], bias=form(entries)), _Request(0, [1])])
 
     logits = torch.arange(4 * VOCAB, dtype=torch.float32).reshape(4, VOCAB)
     expected = logits.clone()
@@ -115,9 +122,18 @@ def test_embedding_bias_is_added_to_the_rows_of_its_slot():
     assert torch.equal(logits, expected)
 
 
-def test_embedding_bias_past_the_vocabulary_is_ignored():
+@pytest.mark.parametrize(
+    "bias",
+    [
+        _bias({3: 1.0, VOCAB + 2: 9.0}, size=VOCAB + 4),
+        # A repeated token keeps its last value; zero and negative-id entries drop out.
+        ((3, 0.5), (4, 0.0), (5, 2.0), (-1, 2.0), (3, 1.0), (5, 0.0), (VOCAB + 2, 9.0)),
+    ],
+    ids=["dense", "sparse"],
+)
+def test_embedding_bias_past_the_vocabulary_is_ignored(bias):
     state = _state()
-    state.observe([_Request(1, [1], bias=_bias({3: 1.0, VOCAB + 2: 9.0}, size=VOCAB + 4))])
+    state.observe([_Request(1, [1], bias=bias)])
 
     logits = torch.zeros((1, VOCAB))
     logit_edits.apply_embedding_bias(logits, state, torch.tensor([1]))
