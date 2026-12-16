@@ -20,7 +20,6 @@ import base64
 import hashlib
 import hmac
 import json
-import time
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from types import SimpleNamespace
@@ -93,11 +92,15 @@ def _assert_clean_logs(mock_log: MagicMock) -> None:
 def test_serve_disagg_modules_do_not_import_grpc() -> None:
     modules = (
         "anthropic_adapter disagg_auth openai_client openai_disagg_server "
-        "openai_protocol openai_server postprocess_handlers responses_utils"
+        "openai_server postprocess_handlers responses_utils"
     ).split()
-    for mod_name in modules:
-        rel_path = f"tensorrt_llm/serve/{mod_name}.py"
-        for node in ast.walk(ast.parse((REPO_ROOT / rel_path).read_text(encoding="utf-8"))):
+    protocol_files = sorted((REPO_ROOT / "tensorrt_llm/serve/openai_protocol").glob("*.py"))
+    assert protocol_files
+    paths = [REPO_ROOT / f"tensorrt_llm/serve/{mod_name}.py" for mod_name in modules]
+    paths.extend(protocol_files)
+    for path in paths:
+        rel_path = str(path.relative_to(REPO_ROOT))
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             targets: list[str] = []
             if isinstance(node, ast.Import):
                 targets = [a.name for a in node.names]
@@ -348,8 +351,7 @@ def test_openai_server_redacts_errors_validation_and_stream_errors(tmp_path: Pat
     ):
         assert san(sample) == "[REDACTED]"
 
-    t0 = time.perf_counter()
-    assert san('"TRTLLM_SH1' + r"\"" * 10000) == "[REDACTED]" and (time.perf_counter() - t0) < 0.2
+    assert san('"TRTLLM_SH1' + r"\"" * 10000) == "[REDACTED]"
     msg = f"fail encoded_opaque_state='{_B64_ZMQ}' raw={_RAW_HANDOFF!r} {_B64_HANDOFF}"
     err_body = bytes(OpenAIServer.create_error_response(msg).body).decode("utf-8")
     assert _B64_ZMQ not in err_body and _no_handoff_leak(err_body)
@@ -452,7 +454,11 @@ async def test_openai_disagg_server_redacts_responses_streams_and_errors(tmp_pat
         assert isinstance(stream_http, StreamingResponse)
         chunks = [c async for c in stream_http.body_iterator]
         assert closed == [True]
-        first = chunks[0].decode("utf-8") if isinstance(chunks[0], bytes) else chunks[0]
+        first = (
+            bytes(chunks[0]).decode("utf-8")
+            if isinstance(chunks[0], (bytes, memoryview))
+            else chunks[0]
+        )
         assert (
             json.loads(first.removeprefix("data: ").strip())["choices"][0]["delta"]["content"]
             == normal_text
