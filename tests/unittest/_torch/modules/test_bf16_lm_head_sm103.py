@@ -157,3 +157,37 @@ def test_sm103_bf16_lm_head_verify_graph(monkeypatch: pytest.MonkeyPatch) -> Non
     spec.is_all_temperature_only = True
     verify()
     assert len(calls) == 2
+
+    # A native refusal during capture must leave full logits for strict acceptance.
+    spec.is_all_greedy_sample = True
+    spec.is_all_temperature_only = False
+    spec.draft_tokens = torch.zeros(5, device="cuda", dtype=torch.int32)
+    refusals = []
+
+    def decline(*args) -> bool:
+        refusals.append(True)
+        return False
+
+    def accept() -> tuple[torch.Tensor, torch.Tensor]:
+        logits, sharded = SpecDecOneEngineForCausalLM._verify_logits(model, x, attn, spec)
+        assert not sharded and logits.shape == (6, _TP8_VOCAB)
+        assert worker._fused_target_tokens is None
+        result = worker._fused_accept(logits, attn, spec)
+        assert result is not None
+        return result
+
+    fallback = torch.cuda.CUDAGraph()
+    with monkeypatch.context() as patch:
+        patch.setattr(bf16_argmax_head, "try_bf16_head_keys", try_bf16_head_keys)
+        patch.setattr(argmax_epilogue, "is_bf16_argmax_ready", lambda *a, **kw: False)
+        patch.setattr(torch.ops.trtllm, "bf16_head_argmax_keys_sm103", decline)
+        accept()
+        with torch.cuda.graph(fallback):
+            accepted, count = accept()
+    assert len(refusals) == 2
+    x.random_(-3, 4, generator=rng)
+    expected = head(x).argmax(-1)
+    spec.draft_tokens.copy_(expected[:5])
+    fallback.replay()
+    assert count.item() == 6
+    assert torch.equal(accepted[0], expected)
