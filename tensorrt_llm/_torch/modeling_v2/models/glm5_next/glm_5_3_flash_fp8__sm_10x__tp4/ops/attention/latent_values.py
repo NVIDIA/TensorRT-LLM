@@ -17,7 +17,7 @@ import triton.language as tl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["R"])
 def _latent_values_kernel(
     lat_ptr,
     w_ptr,

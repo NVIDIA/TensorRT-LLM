@@ -106,7 +106,7 @@ def _select_chunked(srow, sel_row, num_cand, SELECT_K: tl.constexpr, CHUNK: tl.c
     return n_sel
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["KV_LENS", "REQUEST_IDS"])
 def _kpool_select_kernel(
     SCORES,
     KV_LENS,

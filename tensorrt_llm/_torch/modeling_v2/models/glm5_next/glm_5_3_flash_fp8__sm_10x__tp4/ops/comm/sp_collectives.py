@@ -201,7 +201,7 @@ def _pack_pair(lo, hi):
     return w_lo | (w_hi << 16)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows", "num_rows"])
 def _allgather_kernel(
     src,  # int32 words of this rank's block, [rows, row_words]
     out,  # int32 words of the result, [num_rows, row_words]
@@ -239,7 +239,7 @@ def _allgather_kernel(
     _finish(ctrl, epoch, grid)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows", "num_rows"])
 def _reducescatter_kernel(
     inp,  # int32 words (BF16 pairs) of this rank's partial, [num_rows, row_words]
     out,  # int32 words of this rank's block of the sum, [rows, row_words]
@@ -332,7 +332,7 @@ def _copy_columns(src, out, lo, hi, rows, live, num_rows, col, WB: tl.constexpr)
         tl.store(out + (j // rows) * num_rows + col + r, v, mask=m)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows", "num_rows"])
 def _ffn_gather_kernel(
     fp8,  # int32 words of this rank's FP8 rows, [rows, fp8_words]
     scale,  # this rank's FP32 scales, K-block-major [blocks, rows]
