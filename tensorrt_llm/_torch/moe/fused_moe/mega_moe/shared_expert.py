@@ -196,4 +196,9 @@ def build_shared_expert_weights(shared_experts, hidden_size: int) -> Optional[di
     }
 
 
-__all__ = ["build_shared_expert_weights", "mxfp8_quantize_megamoe", "shared_activation_buffers"]
+__all__ = [
+    "build_shared_expert_weights",
+    "mxfp8_quantize_megamoe",
+    "release_shared_activation_buffers",
+    "shared_activation_buffers",
+]

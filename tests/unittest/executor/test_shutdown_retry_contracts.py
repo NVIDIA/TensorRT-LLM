@@ -493,6 +493,8 @@ def test_mpi_worker_retries_symm_release_before_destroying_process_group():
                 "mpi_comm": lambda: SimpleNamespace(allgather=lambda value: [value]),
                 "sys": sys,
                 "_MEGA_MOE_DEEPGEMM_MODULE": module_name,
+                "_MEGA_MOE_CUTEDSL_MODULE": "missing_symm_retry_cutedsl",
+                "_PY_EXECUTOR_MODULE": "missing_symm_retry_py_exec",
                 "gc": SimpleNamespace(collect=lambda: events.append("gc")),
             },
         )
@@ -575,6 +577,8 @@ def test_mpi_worker_peer_cleanup_failure_blocks_later_collectives():
                 "mpi_comm": lambda: Comm(),
                 "sys": sys,
                 "_MEGA_MOE_DEEPGEMM_MODULE": "missing_peer_failure_megamoe",
+                "_MEGA_MOE_CUTEDSL_MODULE": "missing_peer_failure_cutedsl",
+                "_PY_EXECUTOR_MODULE": "missing_peer_failure_py_exec",
                 "gc": SimpleNamespace(collect=lambda: events.append("gc")),
             },
         )
@@ -645,6 +649,8 @@ def test_mpi_worker_background_error_keeps_shutdown_committed(monkeypatch):
             "mpi_comm": lambda: SimpleNamespace(allgather=lambda value: [value]),
             "sys": sys,
             "_MEGA_MOE_DEEPGEMM_MODULE": "missing_background_error_megamoe",
+            "_MEGA_MOE_CUTEDSL_MODULE": "missing_background_error_cutedsl",
+            "_PY_EXECUTOR_MODULE": "missing_background_error_py_exec",
             "gc": SimpleNamespace(collect=lambda: None),
         },
     )
@@ -706,6 +712,8 @@ def test_mpi_worker_without_per_layer_eplb_keeps_best_effort_teardown(monkeypatc
             "mpi_comm": no_collectives,
             "sys": sys,
             "_MEGA_MOE_DEEPGEMM_MODULE": module_name,
+            "_MEGA_MOE_CUTEDSL_MODULE": "missing_best_effort_cutedsl",
+            "_PY_EXECUTOR_MODULE": "missing_best_effort_py_exec",
             "gc": SimpleNamespace(collect=lambda: events.append("gc")),
         },
     )
@@ -801,6 +809,8 @@ def test_mpi_worker_teardown_frees_engine_before_empty_cache(
             "mpi_comm": lambda: SimpleNamespace(allgather=lambda value: [value]),
             "sys": sys,
             "_MEGA_MOE_DEEPGEMM_MODULE": "missing_teardown_gc_megamoe",
+            "_MEGA_MOE_CUTEDSL_MODULE": "missing_teardown_gc_cutedsl",
+            "_PY_EXECUTOR_MODULE": "missing_teardown_gc_py_exec",
             "gc": gc,
         },
     )
@@ -844,12 +854,17 @@ def test_finalizer_does_not_retry_a_failed_collective_shutdown():
     worker.shutdown = lambda: None
 
 
-def test_mpi_worker_releases_cutedsl_megamoe_caches_before_destroying_process_group(monkeypatch):
-    events = []
-    cutedsl_module_name = "tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op"
+def test_mpi_worker_releases_cutedsl_megamoe_caches_before_destroying_process_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[object] = []
+    allgather_votes: list[object] = []
+    cutedsl_module_name = "test_cutedsl_megamoe_custom_op_module"
+    py_executor_module_name = "test_cutedsl_py_executor_module"
     release_attempts = 0
+    other_executor_live = [False]
 
-    def release_megamoe_caches():
+    def release_megamoe_caches() -> None:
         nonlocal release_attempts
         release_attempts += 1
         events.append("release_cutedsl_megamoe")
@@ -858,6 +873,8 @@ def test_mpi_worker_releases_cutedsl_megamoe_caches_before_destroying_process_gr
 
     fake_cutedsl = types.ModuleType(cutedsl_module_name)
     fake_cutedsl.release_megamoe_caches = release_megamoe_caches
+    fake_py_exec = types.ModuleType(py_executor_module_name)
+    fake_py_exec.has_live_py_executors = lambda: other_executor_live[0]
     fake_distributed = types.ModuleType("torch.distributed")
     fake_distributed.is_initialized = lambda: True
     fake_distributed.destroy_process_group = lambda: events.append("destroy_pg")
@@ -865,8 +882,13 @@ def test_mpi_worker_releases_cutedsl_megamoe_caches_before_destroying_process_gr
     fake_torch.distributed = fake_distributed
     fake_torch.cuda = SimpleNamespace(empty_cache=lambda: events.append("empty_cache"))
     monkeypatch.setitem(sys.modules, cutedsl_module_name, fake_cutedsl)
+    monkeypatch.setitem(sys.modules, py_executor_module_name, fake_py_exec)
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
     monkeypatch.setitem(sys.modules, "torch.distributed", fake_distributed)
+
+    def record_allgather(value: object) -> list[object]:
+        allgather_votes.append(value)
+        return [value]
 
     # 1. Collective shutdown retries CuteDSL MegaMoE release before destroying the process group.
     worker_cls = _extract_class(
@@ -878,9 +900,11 @@ def test_mpi_worker_releases_cutedsl_megamoe_caches_before_destroying_process_gr
             "logger_debug": lambda *args, **kwargs: None,
             "logger": SimpleNamespace(error=lambda *args, **kwargs: events.append("logged")),
             "mpi_rank": lambda: 0,
-            "mpi_comm": lambda: SimpleNamespace(allgather=lambda value: [value]),
+            "mpi_comm": lambda: SimpleNamespace(allgather=record_allgather),
             "sys": sys,
             "_MEGA_MOE_DEEPGEMM_MODULE": "missing_cutedsl_test_dg_module",
+            "_MEGA_MOE_CUTEDSL_MODULE": cutedsl_module_name,
+            "_PY_EXECUTOR_MODULE": py_executor_module_name,
             "gc": SimpleNamespace(collect=lambda: events.append("gc")),
         },
     )
@@ -900,6 +924,7 @@ def test_mpi_worker_releases_cutedsl_megamoe_caches_before_destroying_process_gr
     with pytest.raises(RuntimeError, match="cutedsl release failed"):
         worker.shutdown()
     assert events == ["engine_shutdown", ("terminal_cleanup", True), "release_cutedsl_megamoe"]
+    assert allgather_votes == [None, "RuntimeError: cutedsl release failed"]
     assert worker.engine is engine
 
     worker.shutdown()
@@ -941,3 +966,44 @@ def test_mpi_worker_releases_cutedsl_megamoe_caches_before_destroying_process_gr
         "empty_cache",
         "background",
     ]
+
+    # 3. When another open PyExecutor remains in the process, worker shutdown skips process-wide
+    #    CuteDSL cache eviction so the sibling executor's captured graphs stay intact.
+    events.clear()
+    other_executor_live[0] = True
+    worker3 = worker_cls()
+    worker3.doing_shutdown = False
+    worker3.rpc_server = None
+    worker3.engine = SimpleNamespace(
+        shutdown_all_ranks=False,
+        can_enqueue_requests=lambda: False,
+        shutdown=lambda: events.append("engine_shutdown"),
+        local_cleanup=lambda: events.append("local_cleanup"),
+    )
+    worker3.llm_args = _llm_args(per_layer_dynamic=False, backend="pytorch")
+    worker3._handle_background_error = lambda: events.append("background")
+    worker3.shutdown()
+    assert events == [
+        "engine_shutdown",
+        "local_cleanup",
+        "destroy_pg",
+        "gc",
+        "empty_cache",
+        "background",
+    ]
+
+    # 4. Verify the live PyExecutor helper tracks open vs closed executors.
+    live_set: weakref.WeakSet[object] = weakref.WeakSet()
+    has_live = _extract_function(
+        _ROOT / "tensorrt_llm/_torch/pyexecutor/py_executor.py",
+        "has_live_py_executors",
+        {"_LIVE_EXECUTORS": live_set},
+    )
+    open_ex = SimpleNamespace(_closed=False)
+    closed_ex = SimpleNamespace(_closed=True)
+    live_set.add(closed_ex)
+    assert not has_live()
+    live_set.add(open_ex)
+    assert has_live()
+    open_ex._closed = True
+    assert not has_live()

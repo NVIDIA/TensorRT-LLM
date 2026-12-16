@@ -11162,9 +11162,16 @@ def test_megamoe_symm_provider_separates_distinct_expert_counts(monkeypatch) -> 
     assert len(created) == 2
 
     # Reusing the same group_name with a new ProcessGroup instance must evict and release the
-    # stale provider rather than handing back dead peer mappings.
+    # stale provider and prune its fence/captured-pointer entries.
     released_stale = []
+    stale_sw = torch.empty(16, dtype=torch.uint8)
+    stale_ptr = int(stale_sw.data_ptr())
+    p_96._regions = {True: SimpleNamespace(shared_workspace=stale_sw)}
     p_96.release = lambda: released_stale.append("p_96") or 0
+    monkeypatch.setattr(
+        megamoe, "_MEGAMOE_FENCED_KEYS", {(1, stale_ptr, 4, "std"), (1, 999, 4, "std")}
+    )
+    monkeypatch.setattr(megamoe, "_MEGAMOE_CAPTURED_SHARED_PTRS", {stale_ptr, 999})
     pg_new = SimpleNamespace(group_name="ep_test")
     p_96_rebuilt = megamoe.get_megamoe_symm_provider(
         **{**base, "process_group": pg_new}, num_experts_per_rank=96
@@ -11172,6 +11179,8 @@ def test_megamoe_symm_provider_separates_distinct_expert_counts(monkeypatch) -> 
     assert released_stale == ["p_96"]
     assert p_96_rebuilt is not p_96
     assert len(created) == 3
+    assert megamoe._MEGAMOE_FENCED_KEYS == {(1, 999, 4, "std")}
+    assert megamoe._MEGAMOE_CAPTURED_SHARED_PTRS == {999}
 
 
 @pytest.mark.cpu_only
@@ -11191,22 +11200,17 @@ def test_release_megamoe_caches_drops_providers_workspaces_and_capture_state(
     released_calls = []
 
     class _FakeProvider:
-        def __init__(self, tag: str, fail_once: bool = False) -> None:
+        def __init__(self, tag: str) -> None:
             self.tag = tag
-            self.fail_once = fail_once
             self._buf = torch.empty(16, dtype=torch.uint8)
 
         def release(self) -> int:
             released_calls.append(self.tag)
-            if self.fail_once:
-                self.fail_once = False
-                raise RuntimeError(f"{self.tag} release failed")
             nbytes = int(self._buf.nbytes) if self._buf is not None else 0
             self._buf = None
             return nbytes
 
     good_provider = _FakeProvider("good")
-    flaky_provider = _FakeProvider("flaky", fail_once=True)
     scratch_provider = _FakeProvider("scratch")
     runner = SimpleNamespace(
         _profiling_scratch=object(),
@@ -11217,16 +11221,12 @@ def test_release_megamoe_caches_drops_providers_workspaces_and_capture_state(
         _adaptive_route=object(),
     )
 
-    monkeypatch.setattr(
-        megamoe,
-        "_MEGAMOE_SYMM_PROVIDER_CACHE",
-        {"good": good_provider, "flaky": flaky_provider},
-    )
-    monkeypatch.setattr(
-        megamoe,
-        "_MEGAMOE_PROFILING_SCRATCH_CACHE",
-        {"scratch": scratch_provider},
-    )
+    monkeypatch.setattr(megamoe, "_ACTIVE_MEGAMOE_PROFILING_SCRATCH", object())
+    monkeypatch.setattr(megamoe, "_ACTIVE_MEGAMOE_PROFILING_SCRATCH_FACTORY", object())
+    monkeypatch.setattr(megamoe, "_ACTIVE_MEGAMOE_CUTE_WEIGHT_CACHE", object())
+    monkeypatch.setattr(megamoe, "_ACTIVE_MEGAMOE_CUTE_BUFFER_CACHE", object())
+    monkeypatch.setattr(megamoe, "_MEGAMOE_SYMM_PROVIDER_CACHE", {"good": good_provider})
+    monkeypatch.setattr(megamoe, "_MEGAMOE_PROFILING_SCRATCH_CACHE", {"scratch": scratch_provider})
     monkeypatch.setattr(
         megamoe,
         "_MEGAMOE_LOCAL_WORKSPACE_CACHE",
@@ -11242,11 +11242,12 @@ def test_release_megamoe_caches_drops_providers_workspaces_and_capture_state(
     monkeypatch.setattr(megamoe, "_MEGAMOE_LAUNCH_EPOCH", {1: 7})
     monkeypatch.setattr(megamoe, "_MEGAMOE_GRAPH_CAPTURE_SEEN", True)
 
-    # First call fails on flaky_provider, retains only flaky_provider for retry, and still clears
-    # local workspaces and capture/fence state.
-    with pytest.raises(RuntimeError, match="flaky release failed"):
-        megamoe.release_megamoe_caches()
-    assert list(megamoe._MEGAMOE_SYMM_PROVIDER_CACHE) == ["flaky"]
+    megamoe.release_megamoe_caches()
+    assert megamoe._ACTIVE_MEGAMOE_PROFILING_SCRATCH is None
+    assert megamoe._ACTIVE_MEGAMOE_PROFILING_SCRATCH_FACTORY is None
+    assert megamoe._ACTIVE_MEGAMOE_CUTE_WEIGHT_CACHE is None
+    assert megamoe._ACTIVE_MEGAMOE_CUTE_BUFFER_CACHE is None
+    assert megamoe._MEGAMOE_SYMM_PROVIDER_CACHE == {}
     assert megamoe._MEGAMOE_PROFILING_SCRATCH_CACHE == {}
     assert megamoe._MEGAMOE_LOCAL_WORKSPACE_CACHE == {}
     assert megamoe._MEGAMOE_TUNING_WORKSPACE_KEYS == set()
@@ -11258,13 +11259,12 @@ def test_release_megamoe_caches_drops_providers_workspaces_and_capture_state(
     assert megamoe._MEGAMOE_LAUNCH_EPOCH == {}
     assert megamoe._MEGAMOE_GRAPH_CAPTURE_SEEN is False
     assert runner._profiling_scratch is None
+    assert runner._profiling_scratch_factory is None
     assert runner._helper_ready_flags is None
+    assert runner._helper_ready_generation_tensor is None
+    assert runner._shared_live_row_word is None
     assert runner._adaptive_route is None
-
-    # Retry succeeds and empties the remaining provider entry.
-    megamoe.release_megamoe_caches()
-    assert megamoe._MEGAMOE_SYMM_PROVIDER_CACHE == {}
-    assert released_calls == ["good", "flaky", "scratch", "flaky"]
+    assert released_calls == ["good", "scratch"]
 
     # Real MegaMoeSymmMemProvider.release() must drop buffer/handle/views/group and be idempotent.
     raw_provider = object.__new__(megamoe.MegaMoeSymmMemProvider)

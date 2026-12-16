@@ -224,7 +224,8 @@ _MEGAMOE_CAPTURED_SHARED_PTRS: set = set()
 
 # True once ANY MegaMoE launch was captured into a CUDA graph. Before that
 # the whole local-workspace cache is safely evictable; afterwards only
-# tuning-latched entries may go. See ``release_megamoe_profiling_scratch``.
+# tuning-latched entries may go. Reset by ``release_megamoe_caches`` when no
+# open executor remains.
 _MEGAMOE_GRAPH_CAPTURE_SEEN: bool = False
 
 
@@ -2940,27 +2941,22 @@ if IS_MEGAMOE_OP_AVAILABLE:
             self.process_group = None
             return nbytes
 
-    def _evict_stale_symm_provider(cache: dict, cache_key: Tuple, cached) -> None:
+    def _evict_stale_symm_provider(
+        cache: dict[Tuple, MegaMoeSymmMemProvider],
+        cache_key: Tuple,
+        cached: MegaMoeSymmMemProvider,
+    ) -> None:
         """Drop and release a cached provider bound to a dead EP process group."""
         del cache[cache_key]
         dead_shared = set()
-        for regions in getattr(cached, "_regions", {}).values():
-            sw = getattr(regions, "shared_workspace", None)
+        for regions in cached._regions.values():
+            sw = regions.shared_workspace
             if isinstance(sw, torch.Tensor):
                 dead_shared.add(int(sw.data_ptr()))
         if dead_shared:
             _megamoe_prune_fenced_keys({k for k in _MEGAMOE_FENCED_KEYS if k[1] in dead_shared})
             _MEGAMOE_CAPTURED_SHARED_PTRS.difference_update(dead_shared)
-        release_fn = getattr(cached, "release", None)
-        if callable(release_fn):
-            try:
-                release_fn()
-            except Exception as error:
-                logger.error(
-                    "[MegaMoE-CuteDSL] failed to release stale symmetric provider from a "
-                    "previous EP group, allocating fresh: %s",
-                    error,
-                )
+        cached.release()
 
     def _register_megamoe_symm_buffer(buf: torch.Tensor) -> None:
         from tensorrt_llm._torch.memory.monitor import providers
@@ -3031,9 +3027,8 @@ if IS_MEGAMOE_OP_AVAILABLE:
             if cached.process_group is process_group:
                 _register_megamoe_symm_buffer(cached._buf)
                 return cached
-            # Stale entry from a previous EP process group whose group_name was
-            # reused in a long-lived worker without explicit teardown: drop and
-            # release it before allocating a fresh provider on the new group.
+            # Stale entry from a previous EP group whose name was reused.
+            # Evict and release it before allocating a fresh provider.
             _evict_stale_symm_provider(_MEGAMOE_SYMM_PROVIDER_CACHE, cache_key, cached)
         provider = MegaMoeSymmMemProvider(
             process_group=process_group,
@@ -3243,9 +3238,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
             _megamoe_prune_fenced_keys({k for k in _MEGAMOE_FENCED_KEYS if k[1] in _dead_shared})
             _MEGAMOE_CAPTURED_SHARED_PTRS.difference_update(_dead_shared)
         for _provider in list(_MEGAMOE_PROFILING_SCRATCH_CACHE.values()):
-            _release_fn = getattr(_provider, "release", None)
-            if callable(_release_fn):
-                _release_fn()
+            _provider.release()
         _MEGAMOE_PROFILING_SCRATCH_CACHE.clear()
         # EVICT stale local workspaces -- do not merely clear the latch: the
         # latch may hold the LAST LOSER, and a losing default's multi-GiB
@@ -3262,13 +3255,14 @@ if IS_MEGAMOE_OP_AVAILABLE:
             _evict_latched_tuning_workspaces()
 
     def release_megamoe_caches() -> None:
-        """Release all process-cached CuteDSL MegaMoE symmetric and local GPU buffers.
+        """Drop module-cached CuteDSL MegaMoE symmetric providers and local workspaces.
 
-        Call on executor teardown after CUDA graphs have been reset and before
-        ``torch.distributed.destroy_process_group()`` destroys the EP process
-        group over which symmetric providers were rendezvoused. Re-allocation
-        happens lazily if another engine is constructed in the same worker
-        process.
+        Call this function at MPI worker teardown once no open executor remains.
+        Call it after CUDA graph reset and before ``destroy_process_group()``.
+        It drops cache references to symmetric providers and local workspaces,
+        and resets fence keys, captured pointers, launch epochs, and the capture
+        latch. Layer-held references finalize on the subsequent ``gc.collect()``.
+        RPC and Ray workers do not call this function today.
         """
         global _ACTIVE_MEGAMOE_PROFILING_SCRATCH
         global _ACTIVE_MEGAMOE_PROFILING_SCRATCH_FACTORY
@@ -3283,29 +3277,12 @@ if IS_MEGAMOE_OP_AVAILABLE:
 
         released_providers = 0
         total_symm_bytes = 0
-        first_error = None
         for cache in (_MEGAMOE_SYMM_PROVIDER_CACHE, _MEGAMOE_PROFILING_SCRATCH_CACHE):
-            entries = list(cache.items())
+            entries = list(cache.values())
             cache.clear()
-            for key, provider in entries:
-                try:
-                    release_fn = getattr(provider, "release", None)
-                    if callable(release_fn):
-                        total_symm_bytes += int(release_fn())
-                    else:
-                        buf = getattr(provider, "_buf", None)
-                        if isinstance(buf, torch.Tensor):
-                            total_symm_bytes += int(buf.nbytes)
-                    released_providers += 1
-                except Exception as error:
-                    cache[key] = provider
-                    if first_error is None:
-                        first_error = error
-                    logger.error(
-                        "[MegaMoE-CuteDSL] failed to release a symmetric provider during "
-                        "executor teardown, retaining it for retry: %s",
-                        error,
-                    )
+            for provider in entries:
+                total_symm_bytes += int(provider.release())
+                released_providers += 1
 
         released_local = len(_MEGAMOE_LOCAL_WORKSPACE_CACHE)
         _MEGAMOE_LOCAL_WORKSPACE_CACHE.clear()
@@ -3327,16 +3304,12 @@ if IS_MEGAMOE_OP_AVAILABLE:
 
         if released_providers or released_local:
             logger.info(
-                "[MegaMoE-CuteDSL] released %d symmetric provider(s) (%.2f GiB) and "
-                "%d local workspace(s) on executor teardown",
+                "[MegaMoE-CuteDSL] dropped cache references to %d symmetric provider(s) "
+                "(%.2f GiB) and %d local workspace(s) on executor teardown",
                 released_providers,
                 total_symm_bytes / (1 << 30),
                 released_local,
             )
-        if first_error is not None:
-            raise RuntimeError(
-                f"MegaMoE-CuteDSL: failed to release symmetric provider cache: {first_error}"
-            ) from first_error
 
     def query_megamoe_kernel_properties(
         *,

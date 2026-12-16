@@ -451,6 +451,17 @@ def _fill_stall_timeout_sec() -> float:
 # Environment variable to control which ranks print step logging.
 # Format: comma-separated rank IDs, e.g. "0,1,3", or "all" for all ranks.
 # Default: "0" (only rank 0 prints, matching existing behavior).
+# Track live PyExecutor instances so process-wide caches (e.g. MegaMoE) are
+# cleared on teardown only when no other open executor in the process remains.
+_LIVE_EXECUTORS: "weakref.WeakSet[PyExecutor]" = weakref.WeakSet()
+
+
+def has_live_py_executors() -> bool:
+    """Return whether any open PyExecutor instance is still live in this process."""
+    return any(not getattr(executor, "_closed", True)
+               for executor in list(_LIVE_EXECUTORS))
+
+
 PROFILE_LOG_RANKS_ENV_VAR_NAME = "TLLM_PROFILE_LOG_RANKS"
 
 # C++ LlmRequest.pause() requires a prompt-length cap. Recompute pause should
@@ -1270,6 +1281,7 @@ class PyExecutor:
         self._resources_released = False
         self._kv_cache_managers_preserved = False
         self._closed = False
+        _LIVE_EXECUTORS.add(self)
         self._gen_preemption_settings = gen_preemption
         self._initialize_execution(
             PyExecutorResources(
@@ -3991,7 +4003,7 @@ class PyExecutor:
             self._terminal_model_engines = ()
 
     def release_rank_local_caches(self) -> None:
-        """Release rank-local process-cached MoE scratch buffers for this executor."""
+        """Release stream-scoped FC12 caches and process-wide MegaMoE scratch buffers."""
         shared_fc12 = sys.modules.get(
             "tensorrt_llm._torch.moe.kernels.megamoe_shared_fc12")
         if shared_fc12 is not None:
@@ -4002,13 +4014,11 @@ class PyExecutor:
                 device_index,
                 stream_handle=int(self.execution_stream.cuda_stream),
             )
-        shared_expert = sys.modules.get(
-            "tensorrt_llm._torch.moe.fused_moe.mega_moe.shared_expert")
-        if shared_expert is not None:
-            release_act = getattr(shared_expert,
-                                  "release_shared_activation_buffers", None)
-            if callable(release_act):
-                release_act()
+        if not has_live_py_executors():
+            shared_expert = sys.modules.get(
+                "tensorrt_llm._torch.moe.fused_moe.mega_moe.shared_expert")
+            if shared_expert is not None:
+                shared_expert.release_shared_activation_buffers()
 
     def can_enqueue_requests(self) -> bool:
         """
