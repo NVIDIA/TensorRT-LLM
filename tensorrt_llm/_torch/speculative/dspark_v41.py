@@ -208,9 +208,22 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
             tp_heads=tp_heads,
         )
 
-    def _page_indices(self, cache, is_context: bool) -> tuple[int, tuple[int, ...]]:
+    def _cache_history_length(self, rid: int, cache) -> int:
         manager = self._draft_kv_manager
-        first = max(0, cache.history_length - self._win) // manager.tokens_per_block
+        getter = getattr(manager, "get_history_length_by_id", None)
+        if getter is not None:
+            history = getter(rid)
+            if isinstance(history, int):
+                return history
+        return cache.history_length
+
+    def _page_indices(
+        self, cache, is_context: bool, history_length: int | None = None
+    ) -> tuple[int, tuple[int, ...]]:
+        manager = self._draft_kv_manager
+        if history_length is None:
+            history_length = cache.history_length
+        first = max(0, history_length - self._win) // manager.tokens_per_block
         count = cache.num_blocks
         if count > manager.max_blocks_per_seq:
             raise ValueError("DSpark page table exceeds its allocated width")
@@ -327,6 +340,7 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
                 previous = self._draft_page_versions.get(slot)
                 page_indices = self._draft_page_indices.get(slot)
                 page_version = cache.page_storage_version
+                cache_hist: int | None = None
                 # A page-sized window moves only at a history-block boundary,
                 # which the native storage version tracks alongside page changes.
                 if (
@@ -338,11 +352,12 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
                 ):
                     version = previous
                 else:
-                    first = max(0, cache.history_length - self._win) // manager.tokens_per_block
+                    cache_hist = self._cache_history_length(rid, cache)
+                    first = max(0, cache_hist - self._win) // manager.tokens_per_block
                     version = (cache, page_version, first, cache.num_blocks, row < num_contexts)
                 if previous != version:
                     old_indices = page_indices
-                    page_indices = self._page_indices(cache, row < num_contexts)
+                    page_indices = self._page_indices(cache, row < num_contexts, cache_hist)
                     if old_indices != page_indices:
                         first, indices = page_indices
                         if old_indices is not None:
@@ -374,11 +389,11 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
                 first, indices = page_indices
                 capacities[row] = (first + len(indices)) * manager.tokens_per_block
             if self._managed_residency.get(rid) is not cache:
+                position = self._cache_history_length(rid, cache)
                 if managed:
                     # Validate a new/resumed cache once. Later page changes are
                     # published by the same native batch conversion as target KV.
-                    self._page_indices(cache, False)
-                position = cache.history_length
+                    self._page_indices(cache, False, position)
                 length = min(position, self._win)
                 if row < num_contexts and self._draft_reuse_policy == ReusePolicy.PRIVATE:
                     length = history.get(rid, (cache, 0))[1]
