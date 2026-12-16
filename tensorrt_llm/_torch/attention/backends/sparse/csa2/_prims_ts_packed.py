@@ -1689,7 +1689,7 @@ class PackedSparseMLA:
         out: torch.Tensor | None,
         validate: bool = False,
         query_ready: torch.cuda.Event | None = None,
-        output_quant: tuple[torch.Tensor, ...] | None = None,
+        output_quant: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
         main_mapping: tuple | None = None,
     ) -> torch.Tensor:
         """Launch joint sparse attention without compilation or device allocation.
@@ -1809,7 +1809,7 @@ class PackedSparseMLA:
             self._own_query(state, q8).run(q, q8)
         query = q8.as_strided(kernel_shape, kernel_stride)
         quant_args = None
-        if quantized:
+        if output_quant is not None:
             if any(
                 not isinstance(tensor, torch.Tensor) or tensor.device != state.device
                 for tensor in output_quant

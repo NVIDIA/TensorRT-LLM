@@ -2550,6 +2550,8 @@ def resolve_fork_join_attn(
 
 class KVCacheManagerV2(BaseResourceManager):
     gen_preemption_headroom: int = 0
+    # kv_cache_config.enable_kv_pool_rebalance; on the class for instances built without __init__.
+    enable_kv_pool_rebalance: bool = False
     # The model's generation-init completion reservation opt-in
     # (RuntimeHooks.disagg_gen_completion_reservation, passed by the KV cache creator).
     gen_completion_reservation: bool = False
@@ -3932,6 +3934,9 @@ class KVCacheManagerV2(BaseResourceManager):
         self.max_blocks_per_seq = self._get_max_blocks_per_seq(self.max_seq_len)
 
         self.enable_block_reuse = kv_cache_config.enable_block_reuse
+        # Rebalancing grows pools in place after startup; attention sizes the KV pool
+        # extents it keeps across steps by it.
+        self.enable_kv_pool_rebalance = bool(kv_cache_config.enable_kv_pool_rebalance)
         # With no eviction tier, an admitted full-attention request must keep
         # the pages it needs to finish its output growth. Bounds are logical;
         # no page is allocated early.
@@ -8728,9 +8733,10 @@ class KVCacheManagerV2(BaseResourceManager):
     def reserve_context_completion(self, req: LlmRequest) -> bool:
         """Bound a first context chunk's completion before allocating its pages.
 
-        A context-only request reserves its prompt; any other also reserves its
-        output growth. A failed reservation holds later arrivals behind this
-        request while admitted work continues and releases capacity.
+        A context-only request reserves its prompt and speculative padding.
+        A decoding request also reserves its output growth and generation lead.
+        If the reservation fails, later arrivals wait while admitted work
+        continues and releases capacity.
 
         Raises:
             CompletionCapacityError: The request can never fit.
@@ -8742,7 +8748,7 @@ class KVCacheManagerV2(BaseResourceManager):
         if self.completion_admission_blocked(req):
             return False
         self.validate_completion_capacity(req)
-        limit = self._completion_limit(req)
+        limit = self._completion_blocks_required(req)
         if not self._can_reserve_completion(req.py_request_id, limit):
             self._wait_for_completion_headroom(req)
             return False
@@ -8779,14 +8785,15 @@ class KVCacheManagerV2(BaseResourceManager):
     def _completion_lead(self, req: LlmRequest) -> int:
         """Tokens past the completion end that the allocator can still reach.
 
-        One generation step of lead always. With one-model speculative decoding,
-        the overlap scheduler allocates the next step before this one's drafts
-        are rewound, and a generation-only request carries placeholder drafts
-        from disaggregated admission.
+        Decoding reserves one generation step. With one-model speculative decoding,
+        the overlap scheduler allocates the next step before it rewinds the current
+        drafts. A generation-only request carries placeholder drafts from admission.
         """
+        if req.is_context_only_request:
+            return 0
         lead = self._generation_kv_capacity_headroom
         tokens_per_step = self._generation_kv_capacity_headroom - self._kv_alloc_extra_tokens
-        if tokens_per_step > 1 and not req.is_context_only_request:
+        if tokens_per_step > 1:
             if not self._disable_overlap_scheduler:
                 lead += tokens_per_step
             if req.is_generation_only_request:
@@ -8861,17 +8868,13 @@ class KVCacheManagerV2(BaseResourceManager):
                 "prompt or output length, or increase the KV cache capacity"
             )
 
-    def _completion_limit(self, req: LlmRequest) -> int:
-        """Blocks `req` needs plus a private copy of a shared tail page, capped at idle capacity."""
-        bound = self._completion_blocks_required(req) + int(self.enable_block_reuse)
-        idle_capacity = self.completion_capacity()
-        return min(bound, idle_capacity) if idle_capacity is not None else bound
-
     def _can_reserve_completion(self, request_id: int, limit: int) -> bool:
         """Whether `limit` fits beside every admitted bound, without allocating pages.
 
         `available` already excludes allocated pages and counts droppable reusable
         pages as free, so only the unallocated part of each bound is added.
+        Resume replaces a shared tail with a private copy at the same block
+        index. The cache already counts that copy in `num_blocks`.
         """
         candidate = self.kv_cache_map.get(request_id)
         needed = max(0, limit - (candidate.num_blocks if candidate is not None else 0))
@@ -9036,7 +9039,7 @@ class KVCacheManagerV2(BaseResourceManager):
         prompt_len = req.total_input_len_cp if self._has_cp_helix else req.prompt_len
         limit = None
         if self._reserves_completion:
-            limit = self._completion_limit(req)
+            limit = self._completion_blocks_required(req)
             if not self._can_reserve_completion(req.py_request_id, limit):
                 # No transfer has started; release a newly matched prefix too.
                 self.free_resources(req)

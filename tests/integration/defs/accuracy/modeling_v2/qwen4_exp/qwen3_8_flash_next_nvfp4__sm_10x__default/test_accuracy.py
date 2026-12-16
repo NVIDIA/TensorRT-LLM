@@ -1330,6 +1330,36 @@ class TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault(LlmapiAccuracyTestHarness):
             self._video_checks(llm)
 
     @skip_unserved_gpu
+    def test_tp1_mtp3_gsm8k_mmmu_video_long_context(self, mocker):
+        """One GPU at tp1: MTP3, IndexShare, chunked prefill, fp32 state; GSM8K + MMMU + video + pass keys."""
+        engine = dict(
+            self.TP1_ENGINE,
+            sparse_attention_config=QSASparseAttentionConfig(index_share_for_mtp_iteration=True),
+        )
+        with (
+            scoped_env_overrides(_VALIDATE) as rank_env,
+            LLM(
+                self.MODEL_PATH,
+                speculative_config=self.MTP3,
+                enable_iter_perf_stats=True,
+                max_stats_len=-1,
+                **engine,
+                modeling_v2="require",
+                env_overrides=rank_env,
+            ) as llm,
+        ):
+            self._gsm8k(mocker, llm, "tp1 mtp3", self.ACCEPTANCE_KEY_MTP3)
+            _mmmu(llm, self.MODEL_NAME)
+            self._video_checks(llm)
+            self._passkeys(
+                llm,
+                _PASSKEY_LENGTHS,
+                self.MTP3.max_draft_len,
+                self.TP1_ACCEPTANCE_KEY_LONG_CONTEXT,
+                "tp1 mtp3 long context",
+            )
+
+    @skip_unserved_gpu
     @skip_without_cute_dsl_moe
     def test_tp1_mtp3_cutedsl_fp8_kv_bf16_state(self, mocker):
         """gsm8k and 3k-6k-token pass keys with three drafts over the opt-in choices.

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The target's attention plumbing around its kernels.
+"""The q strides of the target's request-grouped sparse GQA calls.
 
 * **The FP8 KV range probe** (`TRTLLM_MODELING_V2_VALIDATE` over an fp8 pool). The pool stores
   K/V at the unit scale, so a magnitude past the e4m3 maximum saturates. The probe reports the
@@ -41,7 +41,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp import archs
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_mtp_reuse_topk import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_mtp_reuse_topk import (
     qsa_mtp_reuse_topk as reuse,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default import (  # noqa: E501

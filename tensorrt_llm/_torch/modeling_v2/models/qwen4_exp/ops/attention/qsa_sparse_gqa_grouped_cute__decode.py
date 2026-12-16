@@ -72,6 +72,8 @@ try:
 except ImportError:  # DSL releases before the memory namespace split
     from cutlass.utils import SmemAllocator
 
+_PDL = bool(get_env_enable_pdl())
+
 F16 = cutlass.Float16
 LOG2E = 1.4426950408889634
 HEAD_DIM = 256
@@ -2533,7 +2535,7 @@ def sparse_gqa_grouped(
     assert _layout(rpr, group, width, 1 if (tail or bal) else n_splits) is not None, (
         "no shared-memory plan for this geometry: see `takes_grouped`"
     )
-    use_pdl = bool(get_env_enable_pdl())
+    use_pdl = _PDL
     gated = output_gate is not None
     gate_hs = head_dim
     if gated:

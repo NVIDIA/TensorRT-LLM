@@ -36,6 +36,8 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_sp
     qsa_paged_sparse_gqa as _composition,
 )
 
+_PDL = bool(get_env_enable_pdl())
+
 TILE = 64
 WARPS = 8
 THREADS = WARPS * 32
@@ -1220,7 +1222,7 @@ def sparse_gqa_decode(
     if rows == 0:
         return out
     n_splits, tps = plan_splits(rows, num_kv_heads, width, elem)
-    use_pdl = bool(get_env_enable_pdl())
+    use_pdl = _PDL
     gated = output_gate is not None
     gate_hs = head_dim
     if gated:

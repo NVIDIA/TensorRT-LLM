@@ -46,6 +46,8 @@ from .qsa_sparse_gqa_splitk_cute__decode import (
     _sts1,
 )
 
+_PDL = bool(get_env_enable_pdl())
+
 HEADS = 4
 HEAD_DIM = 128
 #: Keys a tile: 64 keeps a 2-stage ring small enough for several CTAs an SM.
@@ -387,7 +389,7 @@ def _index_scores_groups(
         return out
     groups = rows // rows_per_request
     col_progs = -(-max_blocks // (BN * TILES))
-    pdl = bool(use_pdl and get_env_enable_pdl())
+    pdl = bool(use_pdl and _PDL)
     key = (rows_per_request, tokens_per_block, compress_ratio, tuple(block_table.shape), pdl)
     args = (
         _ptr(q, cutlass.BFloat16),
