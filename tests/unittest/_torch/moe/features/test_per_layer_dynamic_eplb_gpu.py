@@ -465,10 +465,8 @@ def _run_live_planes_rank(
             self.ep_process_group = None
             self.mapping = mapping
             self.layer_idx = 0
-            # A Parameter and buffers: bind_live_weight_planes re-points both kinds.
-            self.w_plane = torch.nn.Parameter(full["w_plane"][mine].cuda(), requires_grad=False)
-            self.register_buffer("s_plane", full["s_plane"][mine].cuda())
-            self.register_buffer("a_plane", full["a_plane"][mine].cuda())
+            for name, rows in full.items():
+                setattr(self, name, torch.nn.Parameter(rows[mine].cuda(), requires_grad=False))
 
     errors: list[str] = []
     main = torch.cuda.Stream()

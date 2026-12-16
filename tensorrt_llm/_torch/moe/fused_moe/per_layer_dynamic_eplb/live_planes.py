@@ -86,17 +86,6 @@ def live_weight_bundle(
     )
 
 
-def _rebind(module: torch.nn.Module, name: str, view: torch.Tensor) -> None:
-    current = getattr(module, name)
-    if isinstance(current, torch.nn.Parameter):
-        # Keep the Parameter object; only its storage moves to the arena.
-        current.data = view
-    elif name in module._buffers:
-        module._buffers[name] = view
-    else:
-        setattr(module, name, view)
-
-
 def bind_live_weight_planes(
     module: torch.nn.Module,
     plane_names: Sequence[str],
@@ -105,12 +94,14 @@ def bind_live_weight_planes(
     intermediate: int,
     ep_process_group: Optional[Any] = None,
 ) -> Any:
-    """Move ``module``'s tensors ``plane_names`` onto its layer's ``H + S`` arena; return the arena.
+    """Move ``module``'s Parameters ``plane_names`` onto its layer's ``H + S`` arena; return the arena.
 
     Collective over the EP group: every rank binds the same layers in the same order. ``module``
     carries ``layer_load_balancer`` (the layer handle), ``mapping``, ``layer_idx`` and
-    ``expert_size_per_partition`` (``H``). Each named tensor becomes an ``[H + S, ...]`` arena
-    view whose first ``H`` rows equal the tensor it replaced.
+    ``expert_size_per_partition`` (``H``). Each Parameter keeps its object and gets an
+    ``[H + S, ...]`` arena view as its data, whose first ``H`` rows equal its old data. Views, data
+    pointers and operands taken from a plane before the bind keep reading the old rows: bind
+    first, then build them.
     """
     layer = module.layer_load_balancer
     resident = int(module.expert_size_per_partition)
@@ -120,22 +111,29 @@ def bind_live_weight_planes(
             f"{layer.resident_experts_per_rank}"
         )
     planes = [(name, getattr(module, name)) for name in plane_names]
+    for name, tensor in planes:
+        # Only a Parameter that owns its storage moves with every holder of it; a plain tensor, or
+        # one sharing storage with others, would leave them reading the old rows.
+        if not isinstance(tensor, torch.nn.Parameter):
+            raise ValueError(f"live-weight plane {name!r} must be a Parameter")
+        if tensor.untyped_storage().nbytes() != tensor.numel() * tensor.element_size():
+            raise ValueError(f"live-weight plane {name!r} must own its whole storage")
     bundle = live_weight_bundle(planes, hidden=hidden, intermediate=intermediate)
-    device = planes[0][1].device
+    # The layer's planner builds its buffers and copy stream on mapping.local_rank: so does the arena.
+    device = torch.device("cuda", int(module.mapping.local_rank))
     if (
-        device.type != "cuda"
-        or any(tensor.device != device for _, tensor in planes)
+        any(tensor.device != device for _, tensor in planes)
         or int(planes[0][1].shape[0]) != resident
     ):
         raise ValueError(
-            f"live-weight planes must be [{resident}, ...] tensors on one CUDA device; got "
+            f"live-weight planes must be [{resident}, ...] tensors on {device}; got "
             f"{[(name, tuple(tensor.shape), str(tensor.device)) for name, tensor in planes]}"
         )
     arena = layer.allocate_arena(
         bundle=bundle,
         ep_process_group=ep_process_group,
         mapping=module.mapping,
-        device=device.index if device.index is not None else torch.cuda.current_device(),
+        device=device.index,
         layer_idx=module.layer_idx,
     )
     with torch.no_grad():
@@ -145,8 +143,8 @@ def bind_live_weight_planes(
             alias[:resident].copy_(source)
             for helper in range(int(arena.helper_slots)):
                 alias[resident + helper].copy_(source[helper % resident])
-    # The sources are released below, after their copies have read them.
+    # The old data is released below, after the copies have read it.
     torch.cuda.current_stream(device).synchronize()
-    for (name, _), alias in zip(planes, arena.tekit_alias_views, strict=True):
-        _rebind(module, name, alias)
+    for (_, param), alias in zip(planes, arena.tekit_alias_views, strict=True):
+        param.data = alias
     return arena

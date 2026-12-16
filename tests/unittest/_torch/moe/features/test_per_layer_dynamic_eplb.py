@@ -680,6 +680,35 @@ def test_live_weight_bundle_layout_and_rejections():
         )
 
 
+def test_bind_live_weight_planes_needs_whole_parameters_on_the_local_rank():
+    from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.live_planes import (
+        bind_live_weight_planes,
+    )
+
+    layer = SimpleNamespace(resident_experts_per_rank=4, allocate_arena=MagicMock())
+
+    def bind(plane):
+        module = SimpleNamespace(
+            layer_load_balancer=layer,
+            expert_size_per_partition=4,
+            mapping=SimpleNamespace(local_rank=1),
+            layer_idx=0,
+            w=plane,
+        )
+        bind_live_weight_planes(module, ["w"], hidden=16, intermediate=16)
+
+    rows = torch.zeros((4, 16), dtype=torch.uint8)
+    # A plain tensor or a Parameter sharing its storage would leave other holders on the old rows.
+    with pytest.raises(ValueError, match="must be a Parameter"):
+        bind(rows)
+    with pytest.raises(ValueError, match="own its whole storage"):
+        bind(torch.nn.Parameter(torch.zeros((8, 16), dtype=torch.uint8)[:4], requires_grad=False))
+    # The layer's planner runs on mapping.local_rank; an arena elsewhere would be on another GPU.
+    with pytest.raises(ValueError, match="cuda:1"):
+        bind(torch.nn.Parameter(rows, requires_grad=False))
+    layer.allocate_arena.assert_not_called()
+
+
 def test_moe_ep_process_group_resolves_or_bootstraps(monkeypatch):
     from tensorrt_llm._torch.distributed import initialization as init_mod
 
