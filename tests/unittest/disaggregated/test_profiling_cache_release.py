@@ -142,3 +142,41 @@ def test_receiver_refusal_retries_after_real_sender_shutdown(worker: TransferWor
     assert worker._shutdown_prepared
     sender._messenger.stop.assert_called_once_with()
     agent.deregister_memory.assert_not_called()
+
+
+@pytest.mark.parametrize("quiesced", [True, False])
+def test_worker_drain_quiesces_direct_peer_copy_before_pool_release(
+    worker: TransferWorker, monkeypatch: pytest.MonkeyPatch, quiesced: bool
+) -> None:
+    from tensorrt_llm._torch.disaggregation.native import transfer
+
+    agent = worker._agent
+    agent.direct_peer_copy_enabled = True
+    agent.direct_peer_copy_stats.return_value = {"copy_engine_submits": 2}
+    calls: list[str] = []
+    worker._sender.shutdown.side_effect = lambda: calls.append("sender")
+    worker._receiver.shutdown.side_effect = lambda: calls.append("receiver")
+
+    def quiesce(timeout_ms: int) -> bool:
+        calls.append("quiesce")
+        return quiesced
+
+    agent.direct_peer_copy_quiesce.side_effect = quiesce
+    errors: list[str] = []
+    infos: list[str] = []
+    monkeypatch.setattr(transfer.logger, "error", lambda *msg: errors.append(" ".join(msg)))
+    monkeypatch.setattr(transfer.logger, "info", lambda *msg: infos.append(" ".join(msg)))
+
+    worker.prepare_shutdown()
+    # Copies end (or the wait times out) after the sender stops submitting and before the
+    # caller releases the KV pool; registrations stay until shutdown.
+    assert calls == ["sender", "receiver", "quiesce"]
+    agent.direct_peer_copy_quiesce.assert_called_once_with(
+        transfer._DIRECT_PEER_COPY_QUIESCE_TIMEOUT_MS
+    )
+    assert len(errors) == (0 if quiesced else 1)
+    agent.deregister_memory.assert_not_called()
+
+    worker.shutdown()
+    assert any("direct_peer_copy_stats" in msg and "copy_engine_submits" in msg for msg in infos)
+    agent.direct_peer_copy_quiesce.assert_called_once()

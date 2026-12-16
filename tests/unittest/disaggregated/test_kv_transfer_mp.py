@@ -54,7 +54,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheM
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestType
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
-from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig, KvCacheConfig
+from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig, DirectPeerCopyConfig, KvCacheConfig
 from tensorrt_llm.mapping import MpiTopology as Mapping
 
 
@@ -183,6 +183,17 @@ def _assert_owned_session_settled(session: TxSession | RxSession) -> None:
     assert session.close()
 
 
+def _wait_until_peers_mapped(transfer_worker: TransferWorker) -> None:
+    """Wait until the context agent maps the KV pool of every generation rank that it loaded."""
+    agent = transfer_worker._agent
+    peers = list(transfer_worker._sender._loaded_remote_agents)
+    assert peers, "the context rank loaded no generation rank"
+    deadline = time.monotonic() + 60
+    while not all(agent.direct_peer_copy_peer_ready(peer) for peer in peers):
+        assert time.monotonic() < deadline, agent.direct_peer_copy_stats()
+        time.sleep(0.01)
+
+
 def worker_fn(
     rank: int,
     world_size: int,
@@ -193,6 +204,7 @@ def worker_fn(
     gen_tp: int,
     gen_pp: int,
     context_first_ownership: bool = False,
+    direct_peer_copy: bool = False,
 ):
     """Worker function for each process."""
     # Set environment variables for distributed
@@ -240,6 +252,11 @@ def worker_fn(
     ownership_config = CacheTransceiverConfig(
         backend="NIXL", transceiver_runtime="PYTHON", kv_transfer_timeout_ms=60_000
     )
+    # Generation ranks that share a GPU replace each other's mappings on the context side, so
+    # direct copies are expected only when every generation rank has its own GPU.
+    expect_direct_copy = (
+        direct_peer_copy and is_ctx and gen_instance_num <= torch.cuda.device_count()
+    )
 
     def create_worker(manager: KVCacheManagerV2, instance_name: str) -> TransferWorker:
         """Use real eligibility checks while keeping this test below executor orchestration.
@@ -264,6 +281,7 @@ def worker_fn(
                 tx_overall_timeout_s=60 if context_first_ownership else None,
                 rx_timeout_s=60 if context_first_ownership else None,
                 quiescence_fatal_callback=fatal_events.append if context_first_ownership else None,
+                direct_peer_copy=DirectPeerCopyConfig(enable=True) if direct_peer_copy else None,
             )
         )
 
@@ -670,11 +688,18 @@ def worker_fn(
         ctx_request_id=0, gen_request_id=1, req_len=request_len, unique_rid=unique_rid_1
     )
 
+    # Request 1 starts the mapping of the generation KV pools; its writes can fall back to NIXL.
+    if expect_direct_copy:
+        _wait_until_peers_mapped(transfer_worker)
+
     # Request 2 (with different length)
     unique_rid_2 = broadcast_int(random.getrandbits(63) if rank == 0 else None, src=0)
     process_and_verify_request(
         ctx_request_id=2, gen_request_id=3, req_len=request_len * 2, unique_rid=unique_rid_2
     )
+    if expect_direct_copy:
+        stats = transfer_worker._agent.direct_peer_copy_stats()
+        assert stats["sm_kernel_submits"] + stats["copy_engine_submits"] > 0, stats
 
     if rank == 0:
         print(f"\n[Rank {rank}] All requests verified successfully!")
@@ -699,6 +724,7 @@ def run_transfer_worker_mp(
     max_port_retries: int = 5,
     *,
     context_first_ownership: bool = False,
+    direct_peer_copy: bool = False,
 ):
     """Multi-process test for TransferWorker using mp.spawn."""
     world_size = ctx_tp * ctx_pp + gen_tp * gen_pp
@@ -727,6 +753,7 @@ def run_transfer_worker_mp(
                     gen_tp,
                     gen_pp,
                     context_first_ownership,
+                    direct_peer_copy,
                 ),
                 nprocs=world_size,
                 join=True,
@@ -746,23 +773,29 @@ def run_transfer_worker_mp(
 
 # Test configurations as pytest parameters
 MP_TEST_CONFIGS = [
-    # (ctx_tp, ctx_pp, gen_tp, gen_pp, test_id)
-    (1, 1, 1, 1, "mp_tp1_pp1_to_tp1_pp1"),
-    (1, 1, 1, 2, "mp_tp1_pp1_to_tp1_pp2"),
-    (2, 1, 1, 2, "mp_tp2_pp1_to_tp1_pp2"),
+    # (ctx_tp, ctx_pp, gen_tp, gen_pp, direct_peer_copy, test_id)
+    (1, 1, 1, 1, False, "mp_tp1_pp1_to_tp1_pp1"),
+    (1, 1, 1, 2, False, "mp_tp1_pp1_to_tp1_pp2"),
+    (2, 1, 1, 2, False, "mp_tp2_pp1_to_tp1_pp2"),
+    # Direct peer copy: one generation rank, and head slices written to two generation ranks.
+    (1, 1, 1, 1, True, "mp_tp1_pp1_to_tp1_pp1_direct_peer_copy"),
+    (2, 1, 1, 2, True, "mp_tp2_pp1_to_tp1_pp2_direct_peer_copy"),
 ]
 
 
 @pytest.mark.timeout(120)
 @pytest.mark.parametrize(
-    "ctx_tp,ctx_pp,gen_tp,gen_pp",
-    [(c[0], c[1], c[2], c[3]) for c in MP_TEST_CONFIGS],
-    ids=[c[4] for c in MP_TEST_CONFIGS],
+    "ctx_tp,ctx_pp,gen_tp,gen_pp,direct_peer_copy",
+    [c[:5] for c in MP_TEST_CONFIGS],
+    ids=[c[5] for c in MP_TEST_CONFIGS],
 )
-def test_transfer_worker_mp(ctx_tp, ctx_pp, gen_tp, gen_pp, monkeypatch):
+def test_transfer_worker_mp(ctx_tp, ctx_pp, gen_tp, gen_pp, direct_peer_copy, monkeypatch):
     """Test transfer worker with multi-process configurations."""
     # Gloo workers own their rank identities and must not inherit the enclosing MPI job.
     monkeypatch.setenv("TLLM_DISABLE_MPI", "1")
+    if direct_peer_copy:
+        # Direct peer copy needs the C++ NIXL agent.
+        monkeypatch.setenv("TRTLLM_USE_PY_NIXL_KVCACHE", "0")
     for name in list(os.environ):
         if name.startswith(("SLURM_", "PMIX_", "PMI_", "OMPI_", "I_MPI_", "HYDRA_", "MPI_")):
             monkeypatch.delenv(name)
@@ -772,13 +805,25 @@ def test_transfer_worker_mp(ctx_tp, ctx_pp, gen_tp, gen_pp, monkeypatch):
     except RuntimeError:
         pass  # Already set
 
-    run_transfer_worker_mp(ctx_tp=ctx_tp, ctx_pp=ctx_pp, gen_tp=gen_tp, gen_pp=gen_pp)
+    run_transfer_worker_mp(
+        ctx_tp=ctx_tp,
+        ctx_pp=ctx_pp,
+        gen_tp=gen_tp,
+        gen_pp=gen_pp,
+        direct_peer_copy=direct_peer_copy,
+    )
 
 
 @pytest.mark.gpu4
 @pytest.mark.timeout(180)
-@pytest.mark.parametrize("tp_size", [1, 2], ids=["tp1", "tp2"])
-def test_context_first_bf16_owned_transfer(monkeypatch: pytest.MonkeyPatch, tp_size: int) -> None:
+@pytest.mark.parametrize(
+    "tp_size,direct_peer_copy",
+    [(1, False), (2, False), (2, True)],
+    ids=["tp1", "tp2", "tp2_direct_peer_copy"],
+)
+def test_context_first_bf16_owned_transfer(
+    monkeypatch: pytest.MonkeyPatch, tp_size: int, direct_peer_copy: bool
+) -> None:
     """Transfer both BF16 K/V pools and settle native owners on symmetric TP1/TP2.
 
     This covers real manager/NIXL transfer, not executor MPI failure containment.
@@ -786,6 +831,7 @@ def test_context_first_bf16_owned_transfer(monkeypatch: pytest.MonkeyPatch, tp_s
     Args:
         monkeypatch: Isolates the no-retry/direct-transfer environment for spawned ranks.
         tp_size: Tensor-parallel ranks in each endpoint.
+        direct_peer_copy: Whether the owned writes use direct peer copy.
     """
     if torch.cuda.device_count() < 4:
         pytest.skip("context-first TP2 ownership qualification requires four GPUs")
@@ -807,4 +853,5 @@ def test_context_first_bf16_owned_transfer(monkeypatch: pytest.MonkeyPatch, tp_s
         gen_pp=1,
         max_port_retries=1,
         context_first_ownership=True,
+        direct_peer_copy=direct_peer_copy,
     )

@@ -210,6 +210,8 @@ def _sender_and_meta(
     sender._enforce_physical_ownership = True
     sender._ownership_poisoned = None
     sender._ownership_poison_lock = threading.Lock()
+    sender._loaded_remote_agents_lock = threading.Lock()
+    sender._peer_transfer_counts = {}
     return sender, meta
 
 

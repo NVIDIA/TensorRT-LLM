@@ -61,6 +61,7 @@ def worker(monkeypatch):
             agent_progress_thread_delay_us=2000,
             agent_num_workers=2,
             agent_enable_numa_affinity=True,
+            direct_peer_copy=None,
             kv_cache_manager=SimpleNamespace(mapping=SimpleNamespace(rank=0, world_size=1)),
         ),
         _rank_info=SimpleNamespace(
@@ -127,6 +128,7 @@ def test_peer_error_recovers_only_when_native_retirement_fails(worker, task, rel
             progress_thread_delay_us=2000,
             num_workers=2,
             enable_numa_affinity=True,
+            direct_peer_copy=None,
         )
         assert replacement.register_memory.call_args_list == [
             call(desc) for desc in worker._registered_mem
@@ -166,9 +168,12 @@ def test_new_agent_gates_nixl_numa_on_worker_affinity_policy(
     warnings: list[str] = []
     monkeypatch.setattr(transfer.logger, "warning_once", lambda msg, *a, **kw: warnings.append(msg))
 
+    worker._config.direct_peer_copy = direct_peer_copy = object()
     worker._new_agent()
     assert create_agent.call_args.kwargs["enable_numa_affinity"] is expected_enable_numa
     assert bool(warnings) is expect_warn
+    # An agent built by recovery keeps the direct peer copy settings.
+    assert create_agent.call_args.kwargs["direct_peer_copy"] is direct_peer_copy
 
 
 @pytest.mark.parametrize("owner", ["receive", "write"])

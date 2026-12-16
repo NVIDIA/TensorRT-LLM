@@ -349,3 +349,34 @@ def test_resource_factory_names_a_recurrent_cache_as_the_mamba_manager(
     )
     assert bound.arguments["kv_cache_manager"] is manager
     assert bound.arguments["mamba_cache_manager"] is (manager if keeps_recurrent_state else None)
+
+
+@pytest.mark.parametrize(
+    ("direct_peer_copy", "model_default", "enabled"),
+    [
+        # No block: the model default creates one only when it turns the feature on.
+        (None, False, False),
+        (None, True, True),
+        # An unset enable takes the model default; an explicit one wins.
+        ({}, False, False),
+        ({}, True, True),
+        ({"enable": False}, True, False),
+        ({"enable": True}, False, True),
+    ],
+)
+def test_direct_peer_copy_is_decided_once_from_the_config_and_the_model(
+    direct_peer_copy: dict | None, model_default: bool, enabled: bool
+) -> None:
+    from tensorrt_llm._torch.pyexecutor.config_utils import resolve_direct_peer_copy
+
+    config = CacheTransceiverConfig(backend="NIXL", direct_peer_copy=direct_peer_copy)
+    settings = config.direct_peer_copy
+    resolve_direct_peer_copy(config, model_default)
+
+    # The consumers read one result: None is off, a config is on.
+    if not enabled:
+        assert config.direct_peer_copy is None
+        return
+    assert config.direct_peer_copy.enable is True
+    if settings is not None:
+        assert config.direct_peer_copy is settings  # Resolved in place, other fields kept.
