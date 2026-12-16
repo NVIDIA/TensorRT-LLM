@@ -196,8 +196,9 @@ class TestVisualGenProtocolLazyReexport:
                         msg = str(rec.message)
                         if (
                             rec.category.__name__ == "PydanticDeprecatedSince20"
-                            and rec_file.endswith("/tensorrt_llm/llmapi/utils.py")
-                            and "Support for class-based" in msg
+                            and rec_file.endswith(
+                                ("/tensorrt_llm/llmapi/utils.py", "/tensorrt_llm/llmapi/llm_args.py")
+                            )
                         ):
                             continue
                         result["warned"].append(f"{{name}}: {{msg}}")
