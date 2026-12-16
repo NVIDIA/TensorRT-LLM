@@ -84,10 +84,11 @@ _X264_PRESETS = (
 def _x264_threads(height: int) -> int:
     """libx264 thread count from the frame height alone.
 
-    libx264's bitstream depends on its thread count, and by default it takes that count from the
-    CPUs the process may use, capped at this value. Passing the cap itself makes the bytes
-    independent of those CPUs, for a given ffmpeg build and settings, and equal to the default on a
-    host with enough CPUs.
+    libx264's bitstream depends on its thread count; by default it runs 1.5 threads per CPU the
+    process may use, capped at this value. Passing the cap makes the bytes independent of those
+    CPUs, for a given ffmpeg build and settings, and equal to a default encode in a process that
+    may use at least about this value / 1.5 CPUs; a process with fewer runs more threads than the
+    default, with other bytes and more peak memory.
     """
     return max(1, (height + 15) // 16 // 2)
 

@@ -311,6 +311,14 @@ def test_save_videos_path_list_no_extension_appends(tmp_path):
 _PRESET_ENV = "TRTLLM_VIDEO_ENCODING_X264_PRESET"
 
 
+@pytest.mark.parametrize(
+    ("height", "threads"), [(1, 1), (32, 1), (64, 2), (720, 22), (768, 24), (1088, 34)]
+)
+def test_x264_threads_is_libx264s_cap_for_the_frame_height(height, threads):
+    # Half the macroblock rows, at least one.
+    assert encoding._x264_threads(height) == threads
+
+
 def test_x264_preset_default_is_medium(monkeypatch):
     monkeypatch.delenv(_PRESET_ENV, raising=False)
     assert encoding._x264_preset() == "medium"
