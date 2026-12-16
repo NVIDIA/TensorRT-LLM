@@ -43,10 +43,14 @@ def _lines(info, prefix):
 class _Pipeline(torch.nn.Module):
     transformer_components = ["transformer"]
 
-    def __init__(self, dtype):
+    def __init__(self, dtype, quant_config=None, model_configs=None):
         super().__init__()
         self.transformer = torch.nn.Linear(2, 2).to(dtype)
         self.denoise_progress = None
+        # The loaded configs: the quantization the server config and the checkpoint resolve to.
+        self.pipeline_config = SimpleNamespace(
+            quant_config=quant_config or QuantConfig(), model_configs=model_configs or {}
+        )
 
 
 def _executor(args, pipeline):
@@ -70,11 +74,32 @@ def test_engine_line_records_the_loaded_dtypes_and_resolved_settings():
     assert engine["attention_backend"] == "FA4"
     assert (engine["world_size"], engine["ulysses_size"], engine["tp_size"]) == (4, 4, 1)
     assert engine["quant_algo"] is None
+    assert engine["quant_algos"] == {"transformer": None}
     assert not any(
         engine[key]
         for key in ("quant_attention", "sparse_attention", "step_cache", "lora", "cpu_offload")
     )
     assert engine["cuda_graphs"] is False
+
+
+def test_engine_line_shows_the_quantization_a_checkpoint_declares():
+    # The server config leaves quant_config unset; the checkpoint declares NVFP4 for the first
+    # transformer and FP8 for the second.
+    pipeline = _Pipeline(
+        torch.bfloat16,
+        quant_config=QuantConfig(quant_algo=QuantAlgo.NVFP4),
+        model_configs={
+            "transformer": SimpleNamespace(quant_config=QuantConfig(quant_algo=QuantAlgo.NVFP4)),
+            "transformer_2": SimpleNamespace(quant_config=QuantConfig(quant_algo=QuantAlgo.FP8)),
+        },
+    )
+    pipeline.transformer_components = ["transformer", "transformer_2"]
+    pipeline.transformer_2 = torch.nn.Linear(2, 2).to(torch.bfloat16)
+    with patch.object(executor_module.logger, "info") as info:
+        _executor(VisualGenArgs(), pipeline)._log_engine()
+    [engine] = _lines(info, "visual_gen_engine: ")
+    assert engine["quant_algo"] == "NVFP4"
+    assert engine["quant_algos"] == {"transformer": "NVFP4", "transformer_2": "FP8"}
 
 
 def test_engine_line_shows_a_cast_checkpoint():
@@ -184,3 +209,26 @@ def test_args_record_without_lora():
     record = executor_module.visual_gen_args_log_record(VisualGenArgs())
     assert record["runtime_lora_enabled"] is False
     assert record["pipeline_config"] == 0
+
+
+def test_args_record_keeps_free_text_of_typed_configs_out():
+    sentinel = "/sentinel/checkpoint-dir/blocks.0.attn"
+    args = VisualGenArgs(
+        quant_config=QuantConfig(
+            quant_algo=QuantAlgo.FP8,
+            exclude_modules=[sentinel, "*.proj_out"],
+            mamba_ssm_cache_dtype=sentinel,
+            clamp_val=[-1.0, 1.0],
+        ),
+        compilation_config={"resolutions": [[768, 1344]], "num_frames": [124]},
+    )
+    record = executor_module.visual_gen_args_log_record(args)
+    assert "sentinel" not in json.dumps(record, sort_keys=True)
+    quant = record["quant_config"]
+    # Values from a fixed set and numbers show as they are.
+    assert (quant["quant_algo"], quant["clamp_val"]) == ("FP8", [-1.0, 1.0])
+    # A list of free-form patterns shows as its length, and free-form text as hidden.
+    assert quant["exclude_modules"] == 2
+    assert quant["mamba_ssm_cache_dtype"] == executor_module._LOG_HIDDEN
+    assert record["compilation_config"]["resolutions"] == [[768, 1344]]
+    assert record["compilation_config"]["num_frames"] == [124]

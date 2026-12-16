@@ -10,11 +10,27 @@ import socket
 import threading
 import time
 import traceback
+import types
 import weakref
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple, Union
+from enum import Enum
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    Callable,
+    Dict,
+    List,
+    Literal,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+    get_args,
+    get_origin,
+)
 
 import torch
 import torch.distributed as dist
@@ -321,30 +337,68 @@ _LOGGED_ARGS_FIELDS = (
 )
 
 
-def _log_fields(model: BaseModel, names: Any) -> Dict[str, Any]:
-    """JSON values of ``model``'s fields ``names`` for the startup line: nested typed models field
-    by field, and a free-form dict as its number of entries, since its keys and values can be
-    paths."""
-    record = {}
-    for name in names:
-        value = getattr(model, name)
-        if isinstance(value, BaseModel):
-            record[name] = _log_fields(value, type(value).model_fields)
-        elif isinstance(value, dict):
-            record[name] = len(value)
-        else:
-            record[name] = model.model_dump(mode="json", include={name})[name]
-    return record
+# What the startup line shows in place of a value that is not from a fixed set.
+_LOG_HIDDEN = "<hidden>"
+
+
+def _is_closed(annotation: Any) -> bool:
+    """Whether every value of ``annotation`` comes from a fixed set: a ``Literal``, an ``Enum``,
+    or a number or ``bool``, also inside ``Optional`` or ``Union``."""
+    origin = get_origin(annotation)
+    if origin is Literal:
+        return True
+    if origin is Annotated:
+        return _is_closed(get_args(annotation)[0])
+    if origin in (Union, types.UnionType):
+        return all(_is_closed(arg) for arg in get_args(annotation) if arg is not type(None))
+    return isinstance(annotation, type) and issubclass(annotation, (Enum, bool, int, float))
+
+
+def _is_numeric(value: Any) -> bool:
+    """Whether ``value`` holds only numbers, ``bool`` and ``None``, also in nested lists."""
+    if isinstance(value, (list, tuple)):
+        return all(_is_numeric(item) for item in value)
+    return value is None or isinstance(value, (bool, int, float))
+
+
+def _log_value(value: Any, annotation: Any) -> Any:
+    """The startup line's JSON value of one setting.
+
+    A typed model shows field by field. A number, ``bool``, ``None`` or a list of them shows as
+    it is, and so does a value of a ``Literal`` or an ``Enum``. A dict or any other list shows
+    as its number of entries, and any other value as ``_LOG_HIDDEN``: those can hold paths and
+    other free-form text.
+    """
+    if isinstance(value, BaseModel):
+        return {
+            name: _log_value(getattr(value, name), info.annotation)
+            for name, info in type(value).model_fields.items()
+        }
+    if isinstance(value, dict):
+        return len(value)
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return list(value) if _is_numeric(list(value)) else len(value)
+    if isinstance(value, Enum) and isinstance(value.value, (str, int, float)):
+        return value.value
+    if isinstance(value, str) and _is_closed(annotation):
+        return value
+    if _is_numeric(value):
+        return value
+    return _LOG_HIDDEN
 
 
 def visual_gen_args_log_record(args: VisualGenArgs) -> Dict[str, Any]:
     """The settings that the ``visual_gen_args`` startup line records.
 
-    The record holds the fields in ``_LOGGED_ARGS_FIELDS``. A free-form dict in them, at any
-    depth, shows as its number of entries. A LoRA adapter shows as enabled, without its
-    location.
+    The record holds the fields in ``_LOGGED_ARGS_FIELDS``, each shown as ``_log_value`` gives
+    it: free-form text, at any depth, does not appear. A LoRA adapter shows as enabled, without
+    its location.
     """
-    record = _log_fields(args, _LOGGED_ARGS_FIELDS)
+    fields = type(args).model_fields
+    record = {
+        name: _log_value(getattr(args, name), fields[name].annotation)
+        for name in _LOGGED_ARGS_FIELDS
+    }
     record["runtime_lora_enabled"] = args.runtime_lora_config is not None
     return record
 
@@ -739,14 +793,21 @@ class DiffusionExecutor:
 
         ``dit_dtypes`` are the dtypes of the transformers' floating-point parameters as loaded,
         so a quantized or cast checkpoint shows here whatever the config asked for.
+        ``quant_algo`` and ``quant_algos`` come from the loaded pipeline's configs, which include
+        the quantization a checkpoint declares when the server config leaves it unset.
         """
         args = self.visual_gen_args
         pipeline = self.pipeline
         attention = args.attention_config
-        quant = args.quant_config
-        quant_algo = quant.get("quant_algo") if isinstance(quant, dict) else quant.quant_algo
+        pipeline_config = pipeline.pipeline_config
+        components = list(getattr(pipeline, "transformer_components", None) or ())
+        quant_algos = {}
+        for name in components:
+            model_config = pipeline_config.model_configs.get(name)
+            quant = (model_config or pipeline_config).quant_config
+            quant_algos[name] = _log_value(quant.quant_algo, None)
         dtypes = set()
-        for name in getattr(pipeline, "transformer_components", None) or ():
+        for name in components:
             module = getattr(pipeline, name, None)
             if isinstance(module, torch.nn.Module):
                 dtypes.update(
@@ -762,7 +823,8 @@ class DiffusionExecutor:
             "cfg_size": args.parallel_config.cfg_size,
             "dit_dtypes": sorted(dtypes),
             "attention_backend": attention.backend,
-            "quant_algo": quant_algo,
+            "quant_algo": _log_value(pipeline_config.quant_config.quant_algo, None),
+            "quant_algos": quant_algos,
             "quant_attention": attention.quant_attention_config is not None,
             "sparse_attention": attention.sparse_attention_config is not None,
             "step_cache": args.cache_config is not None,
