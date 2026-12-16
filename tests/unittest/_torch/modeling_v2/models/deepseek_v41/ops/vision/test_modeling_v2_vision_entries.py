@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """The image encoder's entries (`ops/vision`): every certified cell against its reference.
 
-Gates: the bit-moving entries (`vision_patch_merge`, `image_span`) are exact; `vision_rms_norm` and `vision_rope_2d`
-compute in fp32 and round once, so they sit within one bf16 step of their float64 references; `vision_linear`
-(cuBLAS, fp32 accumulation) and `vision_attention` (SDPA) are gated by relative RMS against fp32 references.
+`vision_patch_merge` and `image_span` must match exactly. Check `vision_rms_norm` and `vision_rope_2d`
+within one bf16 step of their float64 references. Compare `vision_linear` and `vision_attention`
+(SDPA or varlen) with their fp32 references by relative RMS error.
 """
+
+from collections.abc import Callable
 
 import pytest
 import torch
@@ -14,8 +16,10 @@ from _v41_util import DEV, gen_for
 __extra_import_path__ = ["../../../.."]
 from _validating import certifying  # noqa: E402,F401
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.vision.image_span import image_span
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.vision.vision_attention import (
+    VisionSegments,
     vision_attention,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.vision.vision_linear import (
@@ -50,35 +54,42 @@ def _ids(entry):
 
 
 @pytest.mark.parametrize("cell", vision_linear.CELLS, ids=_ids(vision_linear))
-def test_vision_linear(cell, certifying):  # noqa: F811
+def test_vision_linear(cell: Cell, certifying: Callable[[OpWrapper], None]) -> None:  # noqa: F811
     certifying(vision_linear)
     s, gen = cell.spec, gen_for(cell)
-    x = torch.randn(s["m"], s["k"], generator=gen, device=DEV).bfloat16()
+    batch = (1,) if s.get("packed") else ()
+    x = torch.randn(*batch, s["m"], s["k"], generator=gen, device=DEV).bfloat16()
     w = (torch.randn(s["n"], s["k"], generator=gen, device=DEV) * s["k"] ** -0.5).bfloat16()
     b = torch.randn(s["n"], generator=gen, device=DEV).bfloat16() if s["bias"] else None
     out = vision_linear(x, w, b)
-    assert out.dtype == torch.bfloat16 and out.shape == (s["m"], s["n"])
+    assert out.dtype == torch.bfloat16 and out.shape == (*batch, s["m"], s["n"])
     assert torch.equal(out, torch.nn.functional.linear(x, w, b)), "the GEMM stock's nn.Linear runs"
     assert _rel_rms(out, vision_linear.reference(x, w, b)) < 4e-3
 
 
 @pytest.mark.parametrize("cell", vision_rms_norm.CELLS, ids=_ids(vision_rms_norm))
-def test_vision_rms_norm(cell, certifying):  # noqa: F811
+def test_vision_rms_norm(cell: Cell, certifying: Callable[[OpWrapper], None]) -> None:  # noqa: F811
     certifying(vision_rms_norm)
     s, gen = cell.spec, gen_for(cell)
     x = (torch.randn(s["m"], s["d"], generator=gen, device=DEV) * 3).bfloat16()
+    if s.get("packed"):
+        x = x.unsqueeze(0)
     w = torch.rand(s["d"], generator=gen, device=DEV) + 0.5
     out, ref = vision_rms_norm(x, w, 1e-6), vision_rms_norm.reference(x, w, 1e-6)
     torch.testing.assert_close(out.float(), ref.float(), rtol=_BF16_STEP, atol=0)
 
 
 @pytest.mark.parametrize("cell", vision_rope_2d.CELLS, ids=_ids(vision_rope_2d))
-def test_vision_rope_2d(cell, certifying):  # noqa: F811
+def test_vision_rope_2d(cell: Cell, certifying: Callable[[OpWrapper], None]) -> None:  # noqa: F811
     certifying(vision_rope_2d)
     s, gen = cell.spec, gen_for(cell)
-    n = s["n_h"] * s["n_w"]
+    grids = (*s.get("prefix", ()), (s["n_h"], s["n_w"]))
+    n = sum(h * w for h, w in grids)
     x = torch.randn(n, s["heads"], s["head_dim"], generator=gen, device=DEV).bfloat16()
-    cos, sin = vision_rope_tables(s["n_h"], s["n_w"], s["head_dim"] // 2, 10000.0, DEV)
+    if len(grids) > 1:
+        x = torch.cat((x, x, x), dim=1)[:, : s["heads"]]
+    tables = [vision_rope_tables(h, w, s["head_dim"] // 2, 10000.0, DEV) for h, w in grids]
+    cos, sin = (torch.cat(parts) for parts in zip(*tables))
     assert cos.shape == (n, 1, s["head_dim"] // 2)
     out, ref = vision_rope_2d(x, cos, sin), vision_rope_2d.reference(x, cos, sin)
     torch.testing.assert_close(out.float(), ref.float(), rtol=_BF16_STEP, atol=_BF16_STEP * 2**-6)
@@ -97,16 +108,21 @@ def test_vision_rope_2d(cell, certifying):  # noqa: F811
 
 
 @pytest.mark.parametrize("cell", vision_attention.CELLS, ids=_ids(vision_attention))
-def test_vision_attention(cell, certifying):  # noqa: F811
+def test_vision_attention(cell: Cell, certifying: Callable[[OpWrapper], None]) -> None:  # noqa: F811
     certifying(vision_attention)
     s, gen = cell.spec, gen_for(cell)
     q, k, v = (
         torch.randn(s["n"], s["heads"], s["head_dim"], generator=gen, device=DEV).bfloat16()
         for _ in range(3)
     )
-    out = vision_attention(q, k, v)
+    segments = None
+    if lengths := s.get("lengths"):
+        segments = VisionSegments(lengths, q)
+        assert segments.cu_seqlens.diff().tolist() == list(lengths)
+        v = torch.cat((q, k, v), dim=1)[:, 2 * s["heads"] :]
+    out = vision_attention(q, k, v, segments)
     assert out.shape == (s["n"], s["heads"] * s["head_dim"]) and out.dtype == torch.bfloat16
-    assert _rel_rms(out, vision_attention.reference(q, k, v)) < 1e-2
+    assert _rel_rms(out, vision_attention.reference(q, k, v, segments)) < 1e-2
 
 
 @pytest.mark.parametrize("cell", vision_patch_merge.CELLS, ids=_ids(vision_patch_merge))

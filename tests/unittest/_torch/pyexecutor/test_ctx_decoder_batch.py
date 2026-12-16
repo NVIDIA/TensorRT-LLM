@@ -47,3 +47,22 @@ def test_context_decoder_batching_requires_a_complete_final_window_draft(
     )
     batcher = install_ctx_decoder_batch(executor)
     assert (batcher is not None) == eligible
+
+
+@pytest.mark.parametrize(
+    "consumer,expected",
+    [
+        ({}, True),
+        ({"py_multimodal_data": {"image": {}}}, True),
+        ({"py_return_context_logits": True}, False),
+        ({"py_additional_outputs": ["hidden_states"]}, False),
+    ],
+    ids=["text", "multimodal", "context-logits", "additional-outputs"],
+)
+def test_only_requests_that_need_every_context_row_are_never_held(
+    consumer: dict[str, object], expected: bool
+) -> None:
+    from tensorrt_llm._torch.pyexecutor.scheduler.ctx_decoder_batch import holdable
+
+    request = SimpleNamespace(py_ctx_decoder_held=False, py_csa2_remote_tail_mode=None, **consumer)
+    assert holdable(request) is expected

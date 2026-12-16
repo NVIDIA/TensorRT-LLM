@@ -25,6 +25,7 @@ from tensorrt_llm.kv_hints.protocol import KvHintsSnapshot
 from tensorrt_llm.logger import logger
 from tensorrt_llm.sampling_params import EmbeddingBias, LogprobMode
 
+from .ced_replay import encoder_replay_tokens
 from .request_inputs import ExecutorRequest
 
 SamplingConfig = tllm_executor.SamplingConfig
@@ -1785,17 +1786,14 @@ def _shared_attachment_memo(
     }
 
 
-def get_mm_max_resident_embeddings(
-        request: LlmRequest, embedding_lengths: List[int],
-        context_chunk_unit_size: Optional[int]) -> int:
-    """Return the most encoder output rows that prefill needs resident at once.
+def get_mm_max_resident_embeddings(request: LlmRequest,
+                                   embedding_lengths: Sequence[int],
+                                   context_chunk_unit_size: Optional[int],
+                                   replay_tokens: int = 0) -> int:
+    """Count the most embeddings needed for one chunk unit and its preceding replay.
 
-    Without context chunking, or without `multimodal_embed_mask_cumsum` to
-    place item rows in the prompt, prefill uses every item at once. Otherwise
-    prefill holds only the items of its current chunk and releases each item
-    after consuming it. A chunk can end at any multiple of
-    `context_chunk_unit_size`, so the items that share one unit of the prompt
-    are the ones that must be resident together.
+    Without chunking or a prompt mask, count all items. Otherwise, each
+    item remains necessary through the last unit that can replay it.
     """
     mm_data = request.py_multimodal_data
     cumsum = (mm_data.get("multimodal_embed_mask_cumsum") if isinstance(
@@ -1815,8 +1813,9 @@ def get_mm_max_resident_embeddings(
         cumsum, torch.tensor(first_rows + last_rows,
                              dtype=cumsum.dtype)).tolist()
     unit_ranges = [(first // context_chunk_unit_size,
-                    last // context_chunk_unit_size) for first, last in zip(
-                        positions[:len(lengths)], positions[len(lengths):])]
+                    (last + replay_tokens) // context_chunk_unit_size)
+                   for first, last in zip(positions[:len(lengths)],
+                                          positions[len(lengths):])]
     # A unit shared by several items is the last unit of the first of them.
     return max((sum(length
                     for (first, last), length in zip(unit_ranges, lengths)
@@ -1843,17 +1842,15 @@ def initialize_multimodal_encoder_request(
         *,
         max_output_bytes: Optional[int] = None,
         bytes_per_encoder_embedding: int = 0,
-        context_chunk_unit_size: Optional[int] = None) -> None:
+        context_chunk_unit_size: Optional[int] = None,
+        max_replay_tokens: int = 0,
+        encoder_cache_bytes: Optional[int] = None) -> None:
     """Initialize immutable request kind and mutable per-item encoder state.
 
-    Raises `ValueError` (failing only this request) when raw encoder inputs
-    have missing or empty item metadata, an atomic item is larger than the
-    effective encoder token budget, the items' embedding rows do not match
-    the prompt's embedding slots, or — when the encoder-output budget is
-    supplied — the outputs that must be resident at once could never fit
-    (see `get_mm_max_resident_embeddings`), or attached precomputed
-    embeddings do not fill exactly the prompt's embedding slots, which
-    prefill slices them by.
+    Raise `ValueError` for invalid metadata, oversized items or embeddings
+    that do not match the prompt slots. One chunk unit must fit the output
+    budget. Its items and any replayed items must fit the encoder cache.
+    Without chunking, the whole request must fit the output budget.
     """
     mm_data = request.py_multimodal_data
     has_full_embedding = (isinstance(mm_data, dict)
@@ -1921,14 +1918,27 @@ def initialize_multimodal_encoder_request(
                         whole_request_output_resident=(context_chunk_unit_size
                                                        is None),
                     ))
+            if (max_replay_tokens and encoder_cache_bytes is not None
+                    and sum(embedding_lengths) * bytes_per_encoder_embedding
+                    > encoder_cache_bytes):
+                replay_bytes = get_mm_max_resident_embeddings(
+                    request, embedding_lengths, context_chunk_unit_size,
+                    max_replay_tokens) * bytes_per_encoder_embedding
+                if replay_bytes > encoder_cache_bytes:
+                    raise ValueError(
+                        f"Multimodal request {request.py_request_id} may need "
+                        f"{replay_bytes} bytes of encoder output with replay, "
+                        f"but the cache holds {encoder_cache_bytes} bytes. "
+                        "Increase multimodal_config.encoder_cache_max_bytes "
+                        "or reduce the replay window.")
         request.py_mm_encoder_state = MultimodalEncoderRequestState(
             item_metadata=get_multimodal_item_metadata(mm_data),
             item_ready=[False] * len(embedding_lengths))
 
 
 def get_mm_context_chunk_start(request: LlmRequest) -> int:
-    """Return confirmed prefill progress, including actually reused KV tokens."""
-    return request.context_current_position
+    """Return the first position the runner computes, including pending replay."""
+    return request.context_current_position - encoder_replay_tokens(request)
 
 
 def get_mm_items_for_chunk(request: LlmRequest, chunk_start: int,
@@ -1969,8 +1979,8 @@ def get_mm_pending_items(
         context_chunk_unit_size: Optional[int] = None) -> List[int]:
     """Return unready items during local prefill and an empty list otherwise.
 
-    The search starts at the confirmed prefill position, including reused KV
-    tokens. Estimated reuse cannot skip encoder work.
+    Replay extends the chunk to the left of the confirmed KV position.
+    Only new tokens count toward the chunk size.
 
     Args:
         request: The request whose encoder items are checked.
@@ -1986,37 +1996,33 @@ def get_mm_pending_items(
         end = request.prompt_len
     else:
         # A completed chunk resets its size before the next scheduling pass.
-        end = begin + (request.context_chunk_size or context_chunk_unit_size)
+        end = request.context_current_position + (request.context_chunk_size
+                                                  or context_chunk_unit_size)
     return [
         item_idx for item_idx in get_mm_items_for_chunk(request, begin, end)
         if not state.item_ready[item_idx]
     ]
 
 
-def is_mm_context_chunk_ready(request: LlmRequest,
-                              begin: Optional[int] = None) -> bool:
-    """Return whether the MM outputs the next context chunk uses are ready.
-
-    The chunk starts at `begin`, or at the request's confirmed KV position.
-    """
+def is_mm_context_chunk_ready(request: LlmRequest) -> bool:
+    """Check readiness for the next context chunk, including pending replay."""
     state = request.py_mm_encoder_state
     if state is None:
         return True
-    if begin is None:
-        begin = get_mm_context_chunk_start(request)
+    begin = get_mm_context_chunk_start(request)
+    end = request.context_current_position + request.context_chunk_size
     return all(state.item_ready[item_idx]
-               for item_idx in get_mm_items_for_chunk(
-                   request, begin, begin + request.context_chunk_size))
+               for item_idx in get_mm_items_for_chunk(request, begin, end))
 
 
 def release_consumed_mm_items(
         request: LlmRequest, encoder_cache: Optional["TensorLRUCache"]) -> None:
-    """Release the cache entries of items behind confirmed prefill progress."""
+    """Release items that neither replay nor the remaining prompt uses."""
     state = request.py_mm_encoder_state
     if state is None:
         return
     unconsumed_items = set(
-        get_mm_items_for_chunk(request, request.context_current_position,
+        get_mm_items_for_chunk(request, get_mm_context_chunk_start(request),
                                request.prompt_len))
     for item_idx, cache_key in enumerate(state.item_cache_keys):
         if cache_key is None or item_idx in unconsumed_items:

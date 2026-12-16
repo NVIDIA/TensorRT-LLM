@@ -2,17 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """An image prompt with `bounded_replay_on_generation` on the DeepSeek-V4.1 targets, as stock declines it.
 
-Stock does not run disaggregated remote-tail replay for a request with image input: the executor's admission
-(`PyExecutor._configure_csa2_remote_tail`) fails such a request on either side, the context-only source and the
-generation-side destination whose tail replay could contain image tokens ("CSA2 disaggregated remote-tail replay
-currently supports text prompts only"). The check reads the model's remote-tail switches through
-`model_engine.model.model`; the targets' text classes and their image classes (which hand the engine the text target's
-attributes) expose the same switches, so the same per-request error reaches every target. Text requests are attached
-their remote-tail contract as before. Served with `disable_mm_encoder`, a request carries no image input at all (the
-text classes refuse an image context request themselves: test_modeling_v2_deepseek_v41_image_input.py)."""
+`PyExecutor._configure_csa2_remote_tail` rejects image requests on both the context and generation
+servers. It reads the replay switches through `model_engine.model.model`. The text and image classes
+expose the same switches, so the same check applies to both. Text requests retain their replay contract.
+"""
 
 import importlib
 from types import SimpleNamespace as NS
+from typing import Any
 
 import pytest
 from torch import nn
@@ -24,11 +21,14 @@ pytestmark = pytest.mark.cpu_only
 
 _PKG = "tensorrt_llm._torch.modeling_v2.models.deepseek_v41"
 _IMAGE_CLASSES = {
-    "dep2": ("flash_nvfp4__sm_103__dep2", "ModelingV2DeepseekV41FlashNvfp4Sm103Dep2Images"),
-    "dep": ("flash_nvfp4__sm_103__dep", "ModelingV2DeepseekV41FlashNvfp4Sm103DepImages"),
+    "dep2": (
+        "flash_nvfp4__sm_103__dep2",
+        "DeepseekV41FlashNvfp4Sm103Dep2ForConditionalGenerationV2",
+    ),
+    "dep": ("flash_nvfp4__sm_103__dep", "DeepseekV41FlashNvfp4Sm103DepForConditionalGenerationV2"),
     "tep8": (
         "flash_nvfp4__sm_103__tep8_moe_tp4_ep2",
-        "ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2Images",
+        "DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2ForConditionalGenerationV2",
     ),
 }
 _WINDOW, _PROMPT = 140, 1000
@@ -43,7 +43,7 @@ def _core(context_only: bool) -> nn.Module:
 
 
 def _image_model(name: str, core: nn.Module) -> nn.Module:
-    """The target's image class around a text target whose core is `core` (no weights: only attribute delegation)."""
+    """The target's image class around a text target whose core is `core` (no weights: only the forwards)."""
     mod, cls = _IMAGE_CLASSES[name]
     images = object.__new__(getattr(importlib.import_module(f"{_PKG}.{mod}.modeling"), cls))
     nn.Module.__init__(images)
@@ -51,6 +51,28 @@ def _image_model(name: str, core: nn.Module) -> nn.Module:
     llm.model = core
     images.llm = llm
     return images
+
+
+@pytest.mark.parametrize("name", list(_IMAGE_CLASSES))
+def test_the_engine_reads_the_text_target_through_the_image_class(name: str) -> None:
+    """The image class exposes the core, step hooks, draft loader and sampling mode.
+
+    Missing hooks stay absent. Module traversal finds each weight setup hook only on the text target.
+    """
+    images = _image_model(name, _core(context_only=False))
+    llm: Any = images.llm
+    llm.samples_from_vocab_shards = True
+    for hook in ("prepare_request_inputs", "prepare_adp_inputs", "release_request_state"):
+        setattr(llm, hook, lambda *args, hook=hook, **kwargs: hook)
+        assert getattr(images, hook)() == hook
+    assert images.model is llm.model and images.samples_from_vocab_shards is True
+    # A text target without a draft checkpoint: the name stays absent.
+    assert getattr(images, "load_draft_weights", None) is None
+    llm.load_draft_weights = lambda weights: weights
+    assert images.load_draft_weights("draft") == "draft"
+    llm.post_load_weights = llm.setup_aliases = llm.cache_derived_state = lambda: None
+    for hook in ("post_load_weights", "setup_aliases", "cache_derived_state"):
+        assert not hasattr(images, hook)
 
 
 def _executor(model) -> NS:
@@ -82,13 +104,9 @@ def _request(source: bool, image: bool) -> NS:
 
 @pytest.mark.parametrize("name", list(_IMAGE_CLASSES))
 @pytest.mark.parametrize("source", [True, False], ids=["source", "destination"])
-def test_an_image_request_is_declined_per_request(name, source):
-    """An image request is failed at admission on the context-only source (dep2's role) and on the generation side
-    (the tail replay); a text request gets its remote-tail contract, through the image class as through the text one."""
+def test_an_image_request_is_declined_per_request(name: str, source: bool) -> None:
+    """Both servers reject an image request and set the replay contract for a text request."""
     images = _image_model(name, _core(context_only=source and name == "dep2"))
-    assert (
-        images.model is images.llm.model
-    )  # the engine reads the text target's switches through the image class
     ex = _executor(images)
     with pytest.raises(ValueError, match="supports text prompts only"):
         PyExecutor._configure_csa2_remote_tail(ex, _request(source, image=True))

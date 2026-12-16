@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # Sparse Attention
 
 - [Overview](#overview)
@@ -427,8 +430,12 @@ second. When Encoder replay and prefix block reuse are enabled, its window must 
 `kv_cache_config.tokens_per_block`; smaller combinations are rejected during
 cache initialization and sizing. With 256-token blocks, set
 `TRTLLM_V41_BOUNDED_REPLAY_TOKENS` to at least 256. Set these consistently for
-all workers. Replay eligibility and output
-requirements can retain full prefill, as described in the [CSA2 implementation guide](../../../tensorrt_llm/_torch/attention/backends/sparse/csa2/README.md).
+all workers.
+
+Both Modeling V2 and the built-in `DeepseekV41ForConditionalGeneration` use
+approximate final-window Decoder replay by default for eligible image prompts.
+Image KV cache reuse remains **Untested**. Requests that need all Decoder
+outputs retain full prefill. See the [CSA2 implementation guide](../../../tensorrt_llm/_torch/attention/backends/sparse/csa2/README.md).
 
 Validate task accuracy against full prefill on the intended checkpoint before
 deploying bounded replay or optional packed/approximate selector paths. Include
@@ -449,20 +456,73 @@ model, at three parallel layouts:
 | `flash_nvfp4__sm_103__dep` | 8 or 32 ranks, attention DP, MoE EP over every rank; DSpark or no speculation |
 | `flash_nvfp4__sm_103__tep8_moe_tp4_ep2` | 8 ranks, tensor-parallel attention, MoE TP4 x EP2; DSpark or no speculation |
 
-They need an FP8 KV cache of 528-byte scaled SWA records
-(`kv_cache_config.dtype: fp8_ds_mla`) with 128-token blocks,
-and a checkpoint with a vision tower only with `disable_mm_encoder: true`
-(image requests are then refused). A deployment with a setting a target does
-not implement runs the built-in model instead, with a log line naming the
-setting: other MoE backends (each target runs AUTO and the backend it
-implements: CUTEDSL for `dep2`, TRTLLM or MEGAMOE_CUTEDSL for `dep`, TRTLLM
-for `tep8_moe_tp4_ep2`), expert load balancers other than MegaMoE's static and
-warmup placement, low-precision MoE combine where a target combines in bf16,
-the CSA2 options `use_fp8_staging: false`, `use_cute_dsl_paged_mqa_logits`,
-`use_gvr_emission` and the temporal-hint GVR engine, `FORCE_DETERMINISTIC`,
-LoRA, `torch_compile_config`, piecewise prefill CUDA graphs, dummy weights, the
-Ray orchestrator, `bounded_replay_on_generation`, and more than 13 DSpark
-drafts per step. The full list is `limits.py` of that family.
+These targets require an FP8 KV cache with 528-byte scaled SWA records
+(`kv_cache_config.dtype: fp8_ds_mla`) and 128-token blocks. With a vision
+checkpoint and the encoder enabled, all three targets serve image requests.
+With `disable_mm_encoder: true`, they accept only text for prefill.
+Workers with an image encoder enable item scheduling and encoder caching
+by default. Each call can batch uncached images from several requests.
+For side-stream prefetch, set `multimodal_config.encoder_scheduling_policy`
+to `DISABLED`.
+
+Item scheduling disables the execution-stream loop on `dep` and `tep8` with
+DSpark, even for text-only decode. It also disables packed attention-DP
+synchronization and the disaggregated cancellation fast path. The latter
+remains available when generation ranks must agree on cancellation.
+
+At the default budget of 9,189 patches, the per-request output limit is
+6,144 embeddings (60 MiB) for BF16 at width 5,120. This limit applies to
+one context chunk unit or, without chunked prefill, to the whole request.
+Enable chunked prefill or increase `encoder_max_num_tokens` for larger requests.
+
+With item scheduling, the KV cache estimate reserves the encoder cache capacity
+minus the profiled output. It adds `2 × max_num_tokens × bytes per embedding`
+for chunk assembly. Each BF16 embedding at width 5,120 uses 10,240 bytes.
+At `max_num_tokens: 8192`, one profiled image produces 1,024 embeddings
+(10 MiB), and chunk assembly needs 160 MiB.
+The default reserve per rank is `128 − 10 + 160 = 278 MiB`.
+Disabling item scheduling leaves the default 128 MiB cache reserve per rank.
+Set `multimodal_config.encoder_cache_max_bytes` to `0` to disable encoder
+output reuse across requests. The cache still holds one call's output, so
+the reserve becomes `60 − 10 + 160 = 210 MiB` per rank.
+
+With prefix reuse and Encoder replay, the encoder cache must hold all image
+outputs for one context chunk unit and the preceding replay window.
+Admission checks this capacity even on the first turn.
+If admission fails this check, increase `multimodal_config.encoder_cache_max_bytes`
+or reduce `TRTLLM_V41_BOUNDED_REPLAY_TOKENS`.
+
+For disaggregated image serving, leave `bounded_replay_on_generation` off.
+Remote-tail replay supports only text prompts. Without
+`conditional_disagg_config`, context servers handle all prefill.
+You can then set `disable_mm_encoder: true` under `generation_servers`.
+Omit this setting at the top level because context servers inherit it.
+Generation servers then skip tower construction and encoder profiling.
+They reserve no memory for the encoder cache.
+They still accept generation-only requests for image prompts. With
+`conditional_disagg_config`, keep the encoder enabled because generation
+servers can prefill image prompts locally.
+
+With `modeling_v2: auto`, the router logs the reason for a refusal and
+selects the built-in model. For image deployments, the shared router
+declines `vision_gpu_normalize`, `encoder_cuda_graph` and
+`encoder_attention_backend` under `multimodal_config`. The built-in model
+also rejects an `encoder_attention_backend` override.
+
+The family's `limits.py` checks other settings, including the following.
+
+- Each target accepts `AUTO` for the MoE backend. `dep2` also accepts
+  `CUTEDSL`, `dep` accepts `TRTLLM` or `MEGAMOE_CUTEDSL`, and
+  `tep8_moe_tp4_ep2` accepts `TRTLLM`.
+- Only MegaMoE supports expert load balancing, with static or warmup placement.
+  `dep2` and the `TRTLLM` backend on `dep` decline low-precision MoE combine.
+- The targets decline the CSA2 options `use_fp8_staging: false`,
+  `use_cute_dsl_paged_mqa_logits`, `use_gvr_emission` and the temporal-hint
+  GVR engine.
+- They also decline `FORCE_DETERMINISTIC=1`, LoRA, `torch_compile_config`,
+  piecewise prefill CUDA graphs, dummy weights and the Ray orchestrator.
+  The released checkpoint allows at most 13 DSpark drafts per step on `dep`
+  and `tep8_moe_tp4_ep2`.
 
 Set `modeling_v2: off` to serve these layouts with the built-in model, or
 `modeling_v2: require` to fail instead of falling back.

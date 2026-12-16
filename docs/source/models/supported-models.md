@@ -283,6 +283,7 @@ mutually exclusive.
 
 | Model Architecture | Multimodal Encoder Side Stream | Multimodal Embeddings Cache |
 | ------------------ | ------------------------------ | --------------------------- |
+| `DeepseekV41ForConditionalGeneration` (Modeling V2 image targets) | Untested | Untested |
 | `Gemma4ForConditionalGeneration` | Yes | Yes |
 | `Gemma4UnifiedForConditionalGeneration` | Yes | Yes |
 | `Mistral3ForConditionalGeneration` | Yes | Yes |
@@ -311,13 +312,14 @@ mutually exclusive.
     encoder work is selected, so they use none of the per-iteration encoder item or token budget.
     Only missing items are encoded, mixed-modality requests are cached per item, and newly encoded
     items populate the cache for later requests. With KV cache manager V2, items covered by confirmed
-    KV reuse are not encoded. With chunked prefill, each chunk waits only for its required items
-    and releases encoder outputs after use. KV cache manager V1 keeps whole-request encoder
-    scheduling. The cache is never smaller than the output of one encoder iteration, even when
-    `encoder_cache_max_bytes` is `0`. Item scheduling does not
-    support side-stream prefetch or pipeline parallelism yet. With `pipeline_parallel_size > 1`,
-    the `DEFAULT` policy, explicit or unset, logs a warning and falls back to the inline path, and
-    the `EAGER` policy raises an error.
+    KV reuse are skipped unless replay needs them. With chunked prefill, each chunk waits only
+    for its required items and releases encoder outputs after use. KV cache manager V1 keeps
+    whole-request encoder scheduling. The cache holds at least one encoder iteration's output,
+    even when `encoder_cache_max_bytes` is `0`. The KV cache estimate reserves the unprofiled
+    part of this cache plus `2 × max_num_tokens × bytes per embedding` per rank for chunk assembly.
+    Item scheduling does not support side-stream prefetch or pipeline parallelism yet.
+    With `pipeline_parallel_size > 1`, the `DEFAULT` policy, explicit or unset, logs a warning and
+    falls back to the inline path. The `EAGER` policy raises an error.
 
 # Visual Generation Models
 

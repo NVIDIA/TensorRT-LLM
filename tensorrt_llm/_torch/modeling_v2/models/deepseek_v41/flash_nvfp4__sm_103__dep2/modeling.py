@@ -54,7 +54,7 @@ Engram look-back and speculative decoding:
 import contextlib
 import dataclasses
 from dataclasses import dataclass
-from typing import Optional, Sequence
+from typing import Any, Optional, Sequence
 
 import numpy as np
 import torch
@@ -62,6 +62,7 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
 
+from tensorrt_llm._torch.attention.backends import AttentionMetadata
 from tensorrt_llm._torch.distributed import AllReduceStrategy
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
@@ -168,6 +169,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.vision.image_model impo
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import eager_on_graph
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
+from tensorrt_llm._torch.speculative import SpecMetadata
 from tensorrt_llm._torch.utils import AuxStreamType
 from tensorrt_llm._utils import maybe_pin_memory
 from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
@@ -1566,14 +1568,14 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Dep2(
 
     def forward(
         self,
-        attn_metadata,
-        input_ids=None,
-        position_ids=None,
-        inputs_embeds=None,
+        attn_metadata: AttentionMetadata,
+        input_ids: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
         return_context_logits: bool = False,
-        spec_metadata=None,
-        lora_params=None,
-        **kwargs,
+        spec_metadata: SpecMetadata | None = None,
+        lora_params: dict | None = None,
+        **kwargs: Any,
     ) -> torch.Tensor:
         """The engine's `DecoderModelForCausalLM.forward`, plus the step's context requests handed to the core, as
         stock's `DeepseekV41ForCausalLM.forward` takes them: the engine passes `context_requests` (attention DP, a
@@ -1582,6 +1584,8 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Dep2(
         keyword, so without this the core never saw a recovery and a replay was never consumed: the request's next
         chunk then failed the metadata's Global-claim check."""
         refuse_image_step(kwargs.get("multimodal_params"), self.model.serves_images)
+        if input_ids is None:  # a fused image step: the core hashes the raw ids
+            input_ids = kwargs.get("orig_input_ids")
         output = self.model(
             input_ids=input_ids,
             attn_metadata=attn_metadata,
@@ -1635,8 +1639,8 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Dep2(
         self.model.post_load()
 
 
-class ModelingV2DeepseekV41FlashNvfp4Sm103Dep2Images(DeepseekV41ImageModel):
+class DeepseekV41FlashNvfp4Sm103Dep2ForConditionalGenerationV2(DeepseekV41ImageModel):
     """Image + text requests on the dep2 target: the family's image encoder in front of
     `ModelingV2DeepseekV41FlashNvfp4Sm103Dep2` (`vision/image_model.py`)."""
 
-    TEXT_TARGET = ModelingV2DeepseekV41FlashNvfp4Sm103Dep2
+    llm_class = ModelingV2DeepseekV41FlashNvfp4Sm103Dep2

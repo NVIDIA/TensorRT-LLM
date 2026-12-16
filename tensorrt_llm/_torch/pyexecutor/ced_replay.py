@@ -56,9 +56,8 @@ def uses_private_decoder_cache(model, cache_manager) -> bool:
 
 
 def requires_full_decoder_prefill(request: "LlmRequest") -> bool:
-    """Requests whose consumers need every context row."""
+    """Check whether the request needs decoder outputs at every context position."""
     return bool(
         getattr(request, "py_return_context_logits", False)
         or getattr(request, "py_additional_outputs", None)
-        or getattr(request, "py_multimodal_data", None) is not None
     )

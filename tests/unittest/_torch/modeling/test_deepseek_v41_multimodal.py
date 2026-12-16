@@ -25,9 +25,17 @@ from tensorrt_llm._torch.models.modeling_deepseekv41 import DeepseekV41ForCausal
 from tensorrt_llm._torch.models.modeling_deepseekv41_multimodal import (
     DeepseekV41ForConditionalGeneration,
 )
-from tensorrt_llm._torch.models.modeling_multimodal_mixin import PreparedLlmInputs
+from tensorrt_llm._torch.models.modeling_multimodal_mixin import (
+    MultimodalModelMixin,
+    PreparedLlmInputs,
+)
 from tensorrt_llm._torch.pyexecutor.engine.multimodal import setup_mm_encoder_attn_metadata
 from tensorrt_llm.inputs import create_input_processor_with_hash
+from tensorrt_llm.inputs.multimodal import (
+    MultimodalItemPartition,
+    MultimodalParams,
+    validate_multimodal_output_lengths,
+)
 from tensorrt_llm.inputs.shared_prompt_store import SharedPromptStore
 
 pytestmark = pytest.mark.cpu_only
@@ -181,6 +189,51 @@ def test_processor_preserves_interleaved_text_and_image_payload() -> None:
     assert extra["multimodal_input"] is not None
     tokenizer.encode.assert_not_called()
     tokenizer.decode.assert_not_called()
+
+
+def test_processor_attaches_item_record_to_real_and_dummy_images() -> None:
+    """Without the hashing wrapper too (the path after a failed hashing probe), and on the profiler's dummy."""
+    config = PretrainedConfig.from_dict(
+        {
+            "text_config": {"vocab_size": 129280},
+            "vision_config": {"num_hidden_layers": 1, "patch_size": 2, "downsample_ratio": 3},
+            "image_token_id": _IMAGE_ID,
+        }
+    )
+    tokenizer = Mock(unk_token_id=None, all_special_tokens=[], all_special_ids=[])
+    tokenizer.convert_tokens_to_ids.return_value = _IMAGE_ID
+    processor = DeepseekV41InputProcessor("unused", config, tokenizer)
+    images = [Image.new("RGB", (6, 6)), Image.new("RGB", (14, 8))]
+    request = {"prompt_token_ids": [_IMAGE_ID, 8, _IMAGE_ID], "multi_modal_data": {"image": images}}
+    _, extra = processor(request, None)
+    _, hashed = create_input_processor_with_hash(processor)(request, None)
+    dummy = processor.get_dummy_mm_data(max_num_encoder_tokens=64, mm_counts={"image": 1})
+    for data, count in ((extra["multimodal_data"], 2), (hashed["multimodal_data"], 2), (dummy, 1)):
+        validate_multimodal_output_lengths(data)  # what admission and grouped encoding require
+        param, image = MultimodalParams(multimodal_data=data), data["image"]
+        assert param.get_item_layout() == (
+            tuple(("image", index) for index in range(count)),
+            tuple(image["num_tokens"]),
+        )
+        # An image costs the encoder its patches, and each of the six lists holds one entry per image.
+        record = param.item_metadata
+        assert record is not None
+        assert record.encoder_token_lengths == tuple(len(p) for p in image["pixel_values"])
+        assert len(image) == 6 and record.input_partitions == {
+            "image": dict.fromkeys(image, MultimodalItemPartition.batched())
+        }
+    # Select the second image alone when the request exceeds the encoder budget.
+    param = MultimodalParams(multimodal_data=extra["multimodal_data"])
+    ((view, lengths, _),) = MultimodalModelMixin().prepare_multimodal_encoder_inputs([(param, 1)])
+    image, selected = param.multimodal_data["image"], view.multimodal_data["image"]
+    assert view.item_metadata is not None
+    assert lengths == (image["num_tokens"][1],) and view.item_metadata.item_refs == (("image", 0),)
+    for key, values in image.items():
+        (value,) = selected[key]
+        if isinstance(value, torch.Tensor):
+            torch.testing.assert_close(value, values[1], rtol=0, atol=0)
+        else:
+            assert value == values[1]
 
 
 def test_complete_vision_and_aligner_match_reference(

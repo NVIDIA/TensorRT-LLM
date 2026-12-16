@@ -3,10 +3,9 @@
 """The DeepSeek-V4.1 image encoder, shared by the family's targets: the vision transformer, the projector to the text
 width and the image-span separators, built from the family's `ops/vision` entries.
 
-It computes what stock's `DeepseekV41VisionModel`, `DeepseekV41Aligner` and
-`DeepseekV41ForConditionalGeneration.encode_multimodal_inputs` compute, with the same torch calls in the same order,
-so an image's rows are stock's bit for bit. The checkpoint keys are stock's: `vision.*`, `aligner.*` and the three
-separator embeddings `image_start`, `image_newline`, `image_end`.
+For one image it matches stock's torch calls bit for bit. For several images it packs the patches
+through the vision blocks and splits them before projection. The checkpoint keys are `vision.*`,
+`aligner.*` and the three separator embeddings `image_start`, `image_newline`, `image_end`.
 """
 
 from __future__ import annotations
@@ -19,6 +18,7 @@ from torch import nn
 
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.vision.image_span import image_span
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.vision.vision_attention import (
+    VisionSegments,
     vision_attention,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.vision.vision_linear import (
@@ -82,7 +82,7 @@ def image_weight_specs(
 
 
 class DeepseekV41ImageEncoder(nn.Module):
-    """Pixels of one image -> its `rows * (columns + 1) + 2` rows of the token stream, at the text width.
+    """Encode image patches into per-image spans at the text width.
 
     `vision_config`: the checkpoint's `vision_config`; `text_hidden`: the text model's width; `dtype`: the text
     embedding's dtype (bf16). Holds no state but its weights."""
@@ -142,17 +142,33 @@ class DeepseekV41ImageEncoder(nn.Module):
     def vision(self, pixels: torch.Tensor, n_h: int, n_w: int) -> torch.Tensor:
         """`[n_h * n_w, 3 * P * P]` (or `[n_h * n_w, 3, P, P]`) patches -> `[n_h * n_w, hidden]` (stock's
         `DeepseekV41VisionModel.forward`)."""
-        if n_h <= 0 or n_w <= 0 or pixels.ndim < 2 or pixels.shape[0] != n_h * n_w:
-            raise ValueError("Vision patches must match a positive n_h by n_w grid")
+        return self._vision([(pixels, n_h, n_w)])[0]
+
+    def _vision(self, images: list[tuple[torch.Tensor, int, int]]) -> tuple[torch.Tensor, ...]:
+        patches = []
+        for pixels, n_h, n_w in images:
+            if n_h <= 0 or n_w <= 0 or pixels.ndim < 2 or pixels.shape[0] != n_h * n_w:
+                raise ValueError("Vision patches must match a positive n_h by n_w grid")
+            patches.append(pixels.flatten(1))
+        pixels = patches[0] if len(images) == 1 else torch.cat(patches)
         w, n = self.w, pixels.shape[0]
-        # Keep the leading batch dimension (1) through the vision blocks so every `F.linear` / SDPA call matches
-        # stock `DeepseekV41VisionModel.forward` (3D `F.linear` uses matmul + bias instead of 2D `addmm`).
+        # Preserve stock's leading dimension of one (3D `F.linear` uses matmul + bias instead of 2D `addmm`).
         x = vision_linear(
-            pixels.flatten(1).unsqueeze(0),
+            pixels.unsqueeze(0),
             w["vision.patch_embed.proj.weight"],
             w["vision.patch_embed.proj.bias"],
         )
-        cos, sin = vision_rope_tables(n_h, n_w, self.head_dim // 2, self.theta, pixels.device)
+        tables = [
+            vision_rope_tables(h, width, self.head_dim // 2, self.theta, pixels.device)
+            for _, h, width in images
+        ]
+        segments = None
+        lengths = [p.shape[0] for p in patches]
+        if len(images) == 1:
+            cos, sin = tables[0]
+        else:
+            cos, sin = (torch.cat(parts) for parts in zip(*tables))
+            segments = VisionSegments(lengths, pixels)
         for i in range(self.layers):
             p = f"vision.blocks.{i}."
             y = vision_rms_norm(x, w[p + "norm1.weight"], self.eps)
@@ -163,14 +179,15 @@ class DeepseekV41ImageEncoder(nn.Module):
                 ).chunk(3, dim=-1)
             )
             attended = vision_attention(
-                vision_rope_2d(q, cos, sin), vision_rope_2d(k, cos, sin), v
+                vision_rope_2d(q, cos, sin), vision_rope_2d(k, cos, sin), v, segments
             ).unsqueeze(0)
             x = x + vision_linear(attended, w[p + "attn.wo.weight"], w[p + "attn.wo.bias"])
             gate, up = vision_linear(
                 vision_rms_norm(x, w[p + "norm2.weight"], self.eps), w[p + "mlp.w1.weight"]
             ).chunk(2, dim=-1)
             x = x + vision_linear(F.silu(gate) * up, w[p + "mlp.w2.weight"])
-        return vision_rms_norm(x, w["vision.norm.weight"], self.eps).squeeze(0)
+        features = vision_rms_norm(x, w["vision.norm.weight"], self.eps).squeeze(0)
+        return (features,) if segments is None else features.split(lengths)
 
     def project(self, features: torch.Tensor, n_h: int, n_w: int) -> torch.Tensor:
         """`[n_h * n_w, hidden]` -> `[ceil(n_h / r) * ceil(n_w / r), text_hidden]` (stock's `DeepseekV41Aligner`)."""
@@ -185,7 +202,20 @@ class DeepseekV41ImageEncoder(nn.Module):
         self, pixels: torch.Tensor, n_h: int, n_w: int, rows: int, columns: int, length: int
     ) -> torch.Tensor:
         """One image -> its span of `length` rows: start, each projected row then a newline, end."""
-        features = self.project(self.vision(pixels, n_h, n_w), n_h, n_w)
+        return self._span(self.vision(pixels, n_h, n_w), n_h, n_w, rows, columns, length)
+
+    def forward_batch(
+        self, images: list[tuple[torch.Tensor, int, int, int, int, int]]
+    ) -> torch.Tensor:
+        """Encode several images. Each tuple holds the arguments of a single-image call."""
+        features = self._vision([(pixels, h, w) for pixels, h, w, *_ in images])
+        spans = [self._span(x, *image[1:]) for x, image in zip(features, images, strict=True)]
+        return torch.cat(spans)
+
+    def _span(
+        self, features: torch.Tensor, n_h: int, n_w: int, rows: int, columns: int, length: int
+    ) -> torch.Tensor:
+        features = self.project(features, n_h, n_w)
         if features.shape[0] != rows * columns or length != rows * (columns + 1) + 2:
             raise ValueError("DeepSeek-V4.1 image grid does not match its placeholder span")
         w = self.w

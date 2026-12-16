@@ -33,6 +33,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     _fill_kv_pages,
     _get_generation_kv_capacity,
     get_scratch_entry,
+    keyed_by_placeholders,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import (
     PageTableSpec,
@@ -546,9 +547,21 @@ class CSA2CacheManager(KVCacheManagerV2):
             cache_salt = "deepseek-v41-csa2-encoder:approximate:" + repr(cache_salt)
         return super()._derive_reuse_salt(cache_salt)
 
-    def _context_reuse_tokens(self, req, reuse_limit: int | None = None):
+    @staticmethod
+    def _requires_full_context(req: LlmRequest) -> bool:
         from .....pyexecutor.ced_replay import requires_full_decoder_prefill
 
+        # Private Decoder pages cannot supply every output. Placeholders alone cannot identify images.
+        return requires_full_decoder_prefill(req) or (
+            req.py_multimodal_data is not None and keyed_by_placeholders(req)
+        )
+
+    def max_context_lookback_tokens(self, req: LlmRequest) -> int:
+        if not self.enable_block_reuse or not self._encoder_replay_enabled:
+            return 0
+        return 0 if self._requires_full_context(req) else self._decoder_replay_window
+
+    def _context_reuse_tokens(self, req, reuse_limit: int | None = None):
         remote_tail_start = getattr(req, "py_csa2_remote_tail_start", None)
         if remote_tail_start is not None:
             # The destination may reuse the whole transferred prefix. The
@@ -562,9 +575,7 @@ class CSA2CacheManager(KVCacheManagerV2):
             # The context worker supplies missing working pages, including the
             # private Decoder window. No local prefill/HC replay is needed.
             return super()._context_reuse_tokens(req, reuse_limit)
-        if self._decoder_replay_window and requires_full_decoder_prefill(req):
-            # Decoder pages are private in this lifecycle. Full-row consumers
-            # must run from the beginning instead of resuming only Encoder KV.
+        if self._decoder_replay_window and self._requires_full_context(req):
             reuse_limit = 0
         if self._decoder_replay_window and not self._encoder_replay_enabled:
             # Required Encoder state resumes without historical recomputation.

@@ -97,3 +97,83 @@ def test_a_rank_without_rows_publishes_nothing():
         e[0] == "publish" for e in log
     )
     assert out.shape == (0, DIM)
+
+
+class _MaskLayer(_Layer):
+    def __call__(
+        self,
+        x: torch.Tensor,
+        pre_mix: torch.Tensor,
+        *args: object,
+        image: torch.Tensor | None = None,
+        **kwargs: object,
+    ) -> tuple[torch.Tensor, torch.Tensor, None]:
+        assert image is not None
+        self.log.append((self.idx, image.tolist()))
+        return x, pre_mix, None
+
+
+@pytest.mark.cpu_only
+def test_image_mask_follows_the_replay_plan_in_a_mixed_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Decoder layers receive the image mask for the final window of each request."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.decoder_replay import (
+        plan_decoder_replay,
+    )
+
+    window, lens = 3, [6, 8]
+    n, seq = sum(lens), torch.tensor(lens, dtype=torch.int32)
+    md = NS(
+        is_cuda_graph=False,
+        mapping=None,
+        num_tokens=n,
+        num_contexts=2,
+        num_seqs=2,
+        seq_lens=seq,
+        seq_lens_cuda=seq,
+        kv_cache_params=NS(num_cached_tokens_per_seq=[0, 0]),
+        prompt_lens=list(lens),
+        all_rank_num_tokens=[n, 0],
+    )
+    requests = [NS(prompt_len=6), NS(prompt_len=8, py_multimodal_data={"image": {}})]
+    plan = plan_decoder_replay(md, window, requests, private_decoder=True)
+    plan.replay_all_rank_num_tokens = [plan.num_replay_tokens, 0]
+    md.decoder_replay_plan = plan
+    monkeypatch.setattr(modeling, "maybe_pin_memory", lambda tensor: tensor)
+    monkeypatch.setattr(modeling, "hc_pre", lambda x, pre_mix: x[:, 0])
+    monkeypatch.setattr(modeling, "flashinfer_rmsnorm", lambda h, norm, eps: h)
+    log = []
+    core = _core(log)
+    core.layers = [_MaskLayer(i, log) for i in range(LAYERS)]
+    core.norm, core.norm_eps = None, 0.0
+    rid = torch.repeat_interleave(torch.arange(2), seq)
+    pos = torch.cat([torch.arange(k) for k in lens]).to(torch.int32)
+    ctx = modeling.StepCtx(
+        pos=pos,
+        rid=rid,
+        cs=torch.zeros(n, dtype=torch.int32),
+        ce=seq[rid],
+        segs=[(0, 6, 0, 0), (6, 14, 1, 0)],
+        kvm=None,
+        rope={},
+        nreq=2,
+    )
+    mask = torch.zeros(n, dtype=torch.bool)
+    # Text tokens at positions 6 and 13 surround six image tokens.
+    mask[7:13] = True
+    out = core._run_layers(
+        NS(positions=pos, n=n, tok_req=rid),
+        ctx,
+        md,
+        torch.zeros(n, dtype=torch.int32),
+        image_mask=mask,
+    )
+    final_windows = [3, 4, 5, 11, 12, 13]
+    assert plan.rows.tolist() == final_windows
+    assert log[:SPLIT] == [(i, mask.tolist()) for i in range(SPLIT)]
+    assert log[SPLIT] == ("publish", SPLIT, n, ctx)
+    assert log[SPLIT + 1 :] == [
+        (i, [False, False, False, True, True, False]) for i in range(SPLIT, LAYERS)
+    ]
+    assert out.any(dim=-1).nonzero().flatten().tolist() == final_windows

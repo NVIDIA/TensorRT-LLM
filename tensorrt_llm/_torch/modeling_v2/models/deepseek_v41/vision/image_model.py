@@ -1,57 +1,59 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Image + text requests on a DeepSeek-V4.1 target: the family's image encoder in front of one of its text targets.
+"""Serve DeepSeek-V4.1 image prompts with a vision tower and a text target.
 
-Each target declares its image class as a subclass of `DeepseekV41ImageModel` naming its text class
-(`TEXT_TARGET`), and the family's `route` returns that class for a vision checkpoint served with the image encoder
-on (`disable_mm_encoder` off). The flow is stock's (`DeepseekV41ForConditionalGeneration`):
+Each target defines a composite that names its decoder in `llm_class`.
+Routing selects that composite when the checkpoint has a vision tower and the encoder is on.
 
-* The input processor is the engine's for the checkpoint (stock's `DeepseekV41InputProcessor`): each image becomes
-  `rows * (columns + 1) + 2` copies of `image_token_id` in the prompt, plus its patches.
-* `MultimodalModelMixin` (the engine's contract for a multimodal model, as `DecoderModelForCausalLM` is for a text
-  model) gathers each context request's image rows -- from the encoder cache, or by calling
-  `encode_multimodal_inputs` (`DeepseekV41ImageEncoder`, the family's) -- keeps the rows of the current chunk, and
-  writes them over the text embeddings of the image tokens.
-* The text target runs on those embeddings with the raw token ids and the step's image-row mask, which select stock's
-  three image behaviours: image rows route their experts with the vision bias (`ffn.gate.bias_vl`), take no Engram
-  delta, and break the Engram n-grams of the text that follows them.
+* The processor replaces each image placeholder with a span of image tokens and supplies patches.
+* The base reuses embeddings from earlier chunks or the encoder cache.
+  `DeepseekV41ImageTower` encodes the remaining images.
+  The base replaces the current chunk's image token embeddings with the corresponding image features.
+* The text target receives the raw token IDs and an image mask. Image tokens use the vision
+  routing bias, skip the Engram delta and interrupt the following text's Engram n-grams.
 
-Text-only steps run the text target unchanged (no mask, no extra launch); generation steps are text. With
-`disable_mm_encoder` the family routes to the text class itself, which refuses a step that carries image input.
+Generation steps need no mask. With `disable_mm_encoder`, the text target refuses image prefill.
 """
 
 from __future__ import annotations
 
-from typing import Any, Optional, Sequence
+import math
+from collections.abc import Mapping, Sequence
+from itertools import zip_longest
+from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 from torch import nn
+from transformers import PretrainedConfig
 
-from tensorrt_llm._torch.models.modeling_multimodal_mixin import (
-    MultimodalModelMixin,
-    PreparedLlmInputs,
+from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2.multimodal import (
+    MultimodalEncoderSpec,
+    MultimodalModelForCausalLM,
 )
-from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
-from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm._torch.models.deepseek_v41_processor import image_item_record
+from tensorrt_llm._torch.models.modeling_multimodal_mixin import PreparedLlmInputs
+from tensorrt_llm.inputs.multimodal import MultimodalParams, get_multimodal_item_metadata
 
 from ..image_input import (  # noqa: F401 (re-exported to the targets)
     refuse_image_request,
     refuse_image_step,
 )
-from ..loaders import release_consumed
-from .encoder import DeepseekV41ImageEncoder
+from .encoder import DeepseekV41ImageEncoder, _field
 
-# Forward keywords the mixin consumes or adds for itself, never handed to the text target.
-_MM_ONLY = frozenset(
-    {"mm_token_indices", "text_token_indices", "num_generation_requests", "multimodal_params"}
-)
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+
+_Image = tuple[torch.Tensor, tuple[int, int], tuple[int, int], int]
 
 
 def image_rows_mask(
-    input_ids: torch.Tensor, mm_token_indices: Optional[torch.Tensor], image_token_id: int, device
+    input_ids: torch.Tensor,
+    mm_token_indices: Optional[torch.Tensor],
+    image_token_id: int,
+    device: torch.device | str,
 ) -> torch.Tensor:
-    """bool `[len(input_ids)]`, True at the step's image-token rows: the executor's precomputed `mm_token_indices` (as
-    stock builds its mask), else the rows whose raw id is the image token (the same rows, without the index list)."""
+    """Mark image tokens with the executor's indices, or use the raw token IDs if absent."""
     if mm_token_indices is None:
         return input_ids.to(device) == image_token_id
     mask = torch.zeros(input_ids.shape[0], dtype=torch.bool, device=device)
@@ -60,179 +62,169 @@ def image_rows_mask(
     return mask
 
 
-class DeepseekV41ImageModel(MultimodalModelMixin, nn.Module):
-    """A text target (`TEXT_TARGET`, the subclass sets it) behind the family's image encoder."""
+def _images(data: dict[str, Any]) -> list[_Image]:
+    """`(patches, patch grid, LLM grid, span length)` of each image in one request's payload."""
+    image = data["image"]
+    # Item selection slices every list, including the fields the encoder does not read.
+    for name, values in image.items():
+        if not isinstance(values, (list, tuple)):
+            raise ValueError(
+                f"DeepSeek-V4.1 image 0: {name} is {type(values).__name__}, expected a list or tuple"
+            )
+    count = len(image["pixel_values"])
+    for name, values in image.items():
+        if len(values) != count:
+            raise ValueError(
+                f"DeepSeek-V4.1 image {min(count, len(values))}: {name} length is {len(values)}, "
+                f"expected {count} to match pixel_values"
+            )
+    return list(
+        zip(*(image[key] for key in ("pixel_values", "image_grid_hw", "llm_grid_hw", "num_tokens")))
+    )
 
-    TEXT_TARGET: type = None
-    # The vision encoder calls SDPA directly (matches stock `DeepseekV41ForConditionalGeneration`).
-    supported_encoder_attention_backends = {"vision": frozenset()}
-    step_targets: tuple = ()
 
-    def __init_subclass__(cls, **kwargs):
-        super().__init_subclass__(**kwargs)
-        if cls.TEXT_TARGET is not None and "step_targets" not in cls.__dict__:
-            cls.step_targets = getattr(cls.TEXT_TARGET, "step_targets", ())
+class DeepseekV41ImageTower(nn.Module):
+    """Encode all images of a tower call in one pass, with one attention segment per image."""
 
-    def __init__(self, model_config):
-        nn.Module.__init__(self)
-        assert self.TEXT_TARGET is not None, "an image class names its text target"
-        config = model_config.pretrained_config
-        self.model_config = model_config
-        self.config = config
-        self.image_token_id = int(config.image_token_id)
-        if (
-            issubclass(self.TEXT_TARGET, DecoderModelForCausalLM)
-            and not model_config.skip_create_weights_in_init
-        ):
-            # What `AutoModelForCausalLM.from_config` sets for a text target built directly: its modules create their
-            # weights after its constructor (`__post_init__`), once it has configured them.
-            model_config._frozen = False
-            model_config.skip_create_weights_in_init = True
-            model_config._frozen = True
-        self.llm = self.TEXT_TARGET(model_config)
-        # Before the weights load: the text target then loads the vision routing bias and takes image steps eagerly.
-        self.llm.model.serve_images()
-        enc_dev = self.text_embedding_layer.weight.device
-        if enc_dev.type == "meta":
-            enc_dev = None
-        self.encoder = DeepseekV41ImageEncoder(
-            config.vision_config, self.embedding_dim, self.embedding_dtype, device=enc_dev
+    multimodal_data_device_paths = ("image.pixel_values", "multimodal_embedding")
+    # The cache key includes the media hash and the image token count.
+    supports_encoder_cache = True
+    supports_mm_encoder_item_scheduling = True
+
+    def __init__(
+        self,
+        vision_config: PretrainedConfig | dict[str, Any],
+        dtype: torch.dtype,
+        *,
+        text_hidden: int,
+    ) -> None:
+        super().__init__()
+        self.encoder = DeepseekV41ImageEncoder(vision_config, text_hidden, dtype)
+        # The widest image spans one line with two separators and one line break.
+        # Each remaining token covers a square of ratio by ratio patches.
+        self.max_call_tokens = self.encoder.ratio**2 * (
+            _field(vision_config, "max_image_tokens", 1024) - 3
         )
 
-    # ---- the text target, as the engine reads it -------------------------------------------------------------
-    def __getattr__(self, name: str):
-        """What the image model does not define is the text target's (its engine hooks, draft model, lm_head, ...),
-        so the engine drives the text target exactly as when it is the model itself."""
-        try:
-            return super().__getattr__(name)
-        except AttributeError:
-            if name in ("llm", "encoder") or name.startswith("__"):
-                raise
-            return getattr(super().__getattr__("llm"), name)
+    def load_weights(self, weights: Mapping[str, torch.Tensor]) -> None:
+        self.encoder.load(weights, torch.device("cuda", torch.cuda.current_device()))
+
+    def validate_request(self, request: LlmRequest) -> None:
+        """Check the patch geometry, placeholder span and item record before scheduling the request."""
+        data = request.py_multimodal_data or {}
+        if data.get("image") is None:
+            return
+        images, ratio = _images(data), self.encoder.ratio
+        patch_values = self.encoder.w["vision.patch_embed.proj.weight"].shape[1]
+        for i, (pixels, (height, width), grid, length) in enumerate(images):
+            prefix = f"DeepSeek-V4.1 image {i}"
+            if height <= 0 or width <= 0:
+                raise ValueError(
+                    f"{prefix}: image_grid_hw is {height}x{width}, expected positive dimensions"
+                )
+            if pixels.ndim < 2 or pixels.shape[0] != height * width:
+                raise ValueError(
+                    f"{prefix}: pixel_values has shape {tuple(pixels.shape)}, "
+                    f"expected {height * width} patches for image_grid_hw {height}x{width}"
+                )
+            values = math.prod(pixels.shape[1:])
+            if values != patch_values:
+                raise ValueError(
+                    f"{prefix}: pixel_values has {values} values per patch, expected {patch_values}"
+                )
+            merged = (math.ceil(height / ratio), math.ceil(width / ratio))
+            if tuple(grid) != merged:
+                raise ValueError(f"{prefix}: llm_grid_hw is {grid}, expected {merged}")
+            span = merged[0] * (merged[1] + 1) + 2
+            if length != span:
+                raise ValueError(f"{prefix}: num_tokens is {length}, expected {span}")
+
+        record = get_multimodal_item_metadata(data)
+        if record is None or record.output_embedding_lengths is None:
+            return  # The shared admission check requires the record and output lengths.
+        expected = image_item_record(data["image"])
+        for name in ("item_refs", "encoder_token_lengths", "output_embedding_lengths"):
+            actual, required = getattr(record, name), getattr(expected, name)
+            if actual != required:
+                for i, (got, want) in enumerate(zip_longest(actual or (), required)):
+                    if got != want:
+                        raise ValueError(
+                            f"DeepSeek-V4.1 image {i}: {name} is {got}, expected {want}"
+                        )
+        if record.input_partitions != expected.input_partitions:
+            raise ValueError(
+                f"DeepSeek-V4.1 images 0 to {len(images) - 1}: input_partitions is "
+                f"{record.input_partitions}, expected {expected.input_partitions}"
+            )
+
+    def build_batched_input(self, params: Sequence[MultimodalParams]) -> dict[str, Any]:
+        """The images of `params`, request after request, image after image (stock's order)."""
+        return {"images": [image for param in params for image in _images(param.multimodal_data)]}
+
+    def forward(self, images: Sequence[_Image]) -> torch.Tensor:
+        """Return one span per image in input order."""
+        if not images:
+            raise ValueError("No images supplied to DeepSeek-V4.1 encoder")
+        encoder = self.encoder
+        device = encoder.w["image_start"].device
+        inputs = [
+            (pixels.to(device=device, dtype=encoder.dtype), *map(int, (*grid, *llm_grid, length)))
+            for pixels, grid, llm_grid, length in images
+        ]
+        return encoder(*inputs[0]) if len(inputs) == 1 else encoder.forward_batch(inputs)
+
+
+class DeepseekV41ImageModel(MultimodalModelForCausalLM):
+    """A text target (`llm_class`, the subclass sets it) behind the family's image encoder."""
+
+    # The checkpoint's image keys: the vision transformer, the projector and the three separator embeddings.
+    mm_encoder_specs = {
+        "vision": MultimodalEncoderSpec(
+            DeepseekV41ImageTower,
+            ("vision.", "aligner.", "image_start", "image_newline", "image_end"),
+            ("image",),
+        )
+    }
+
+    def __init__(self, model_config: ModelConfig) -> None:
+        # The base replaces the composite config with the text config.
+        composite = model_config.pretrained_config
+        super().__init__(model_config)
+        assert composite is not None
+        self.image_token_id = int(composite.image_token_id)
+        # Enable the vision routing bias before the decoder loads its weights.
+        self.llm.model.serve_images()
+
+    def mm_encoder_kwargs(self, name: str) -> dict[str, Any]:
+        # The projector maps to the text model's width, which the checkpoint's vision config does not carry.
+        return {**super().mm_encoder_kwargs(name), "text_hidden": self.config.hidden_size}
 
     @property
-    def language_model(self):
-        return self.llm
+    def model(self) -> nn.Module:
+        """Expose the decoder core so the executor can read its CSA2 replay settings."""
+        return self.llm.model
 
     @property
-    def samples_from_vocab_shards(self) -> bool:
-        return self.llm.samples_from_vocab_shards
-
-    @property
-    def text_embedding_layer(self):
-        return self.llm.model.embed_tokens
-
-    @property
-    def embedding_dim(self) -> int:
-        return self.llm.model.cfg.hidden_size
-
-    @property
-    def embedding_dtype(self) -> torch.dtype:
-        return self.text_embedding_layer.weight.dtype
-
-    @property
-    def dtype(self) -> torch.dtype:
-        """The model's dtype as the engine reads it off a multimodal model (stock's wrapper is a `PreTrainedModel`),
-        e.g. for the encoder's dummy inputs of the memory estimate: the text embedding's."""
-        return self.embedding_dtype
-
-    @property
-    def device(self) -> torch.device:
-        return self.text_embedding_layer.weight.device
-
-    @property
-    def multimodal_token_ids(self):
+    def multimodal_token_ids(self) -> torch.Tensor:
         return torch.tensor([self.image_token_id], dtype=torch.int32, device="cpu")
 
-    @property
-    def mm_token_ids(self):
-        return self.multimodal_token_ids
-
-    @property
-    def multimodal_data_device_paths(self) -> list[str]:
-        return ["image.pixel_values", "multimodal_embedding"]
-
-    @classmethod
-    def get_model_defaults(cls, llm_args) -> dict:
-        return cls.TEXT_TARGET.get_model_defaults(llm_args)
-
-    @classmethod
-    def get_preferred_kv_cache_manager_version(cls, pretrained_config=None):
-        return cls.TEXT_TARGET.get_preferred_kv_cache_manager_version(pretrained_config)
-
-    @classmethod
-    def get_preferred_transceiver_runtime(cls, pretrained_config=None):
-        return cls.TEXT_TARGET.get_preferred_transceiver_runtime(pretrained_config)
-
-    # ---- weights --------------------------------------------------------------------------------------------
-    def load_weights(self, weights, weight_mapper=None) -> None:
-        device = torch.device("cuda", torch.cuda.current_device())
-        self.encoder.load(weights, device)
-        for prefix in ("vision", "aligner", "image_start", "image_newline", "image_end"):
-            release_consumed(weights, prefix)
-        self.llm.load_weights(weights)
-
-    def post_load_weights(self) -> None:
-        self.llm.post_load_weights()
-
-    # ---- images ---------------------------------------------------------------------------------------------
-    @torch.inference_mode()
-    def encode_multimodal_inputs(
-        self, multimodal_params: Sequence[MultimodalParams]
-    ) -> torch.Tensor:
-        """The image rows of `multimodal_params`, request after request, image after image (stock's)."""
-        spans = []
-        device = self.text_embedding_layer.weight.device
-        for param in multimodal_params:
-            images = param.multimodal_data["image"]
-            patches, grids = images["pixel_values"], images["image_grid_hw"]
-            llm_grids, lengths = images["llm_grid_hw"], images["num_tokens"]
-            if not (len(patches) == len(grids) == len(llm_grids) == len(lengths)):
-                raise ValueError("DeepSeek-V4.1 image metadata lengths disagree")
-            for pixels, (height, width), (rows, columns), length in zip(
-                patches, grids, llm_grids, lengths
-            ):
-                pixels = pixels.to(device=device, dtype=self.embedding_dtype)
-                spans.append(
-                    self.encoder(
-                        pixels, int(height), int(width), int(rows), int(columns), int(length)
-                    )
-                )
-        if not spans:
-            raise ValueError("No images supplied to DeepSeek-V4.1 encoder")
-        return torch.cat(spans)
-
-    def get_language_model_forward_kwargs(
+    def get_language_model_extra_forward_kwargs(
         self,
         *,
-        attn_metadata: Any,
-        input_ids: Optional[torch.Tensor],
         raw_input_ids: Optional[torch.Tensor],
-        position_ids: Optional[torch.Tensor],
-        inputs_embeds: Optional[torch.Tensor],
         mm_inputs: PreparedLlmInputs,
-        return_context_logits: bool,
         **forward_kwargs: Any,
     ) -> dict[str, Any]:
-        """The text target's forward arguments: the engine's own, with the raw token ids kept (the Engram hashes them
-        and the draft reads them, as stock's `orig_input_ids`), plus, on a step with image rows, their embeddings
-        and the image-row mask."""
-        kwargs = {k: v for k, v in forward_kwargs.items() if k not in _MM_ONLY}
-        kwargs.update(
-            attn_metadata=attn_metadata,
-            input_ids=raw_input_ids,
-            position_ids=position_ids,
-            inputs_embeds=inputs_embeds,
-            return_context_logits=return_context_logits,
-        )
-        if inputs_embeds is not None:
-            if raw_input_ids is None or raw_input_ids.shape[0] != inputs_embeds.shape[0]:
-                raise ValueError(
-                    "DeepSeek-V4.1 image steps need one raw token id per input embedding"
-                )
-            mm_indices = forward_kwargs.get("mm_token_indices")
-            if mm_indices is None or mm_indices.numel() > 0:
-                kwargs["image_mask"] = image_rows_mask(
-                    raw_input_ids, mm_indices, self.image_token_id, inputs_embeds.device
-                )
-        return kwargs
+        """Give Engram and the draft model the raw token IDs. Mark image positions for the decoder."""
+        embeds = mm_inputs.inputs_embeds
+        if embeds is None:
+            return {}
+        if raw_input_ids is None or raw_input_ids.shape[0] != embeds.shape[0]:
+            raise ValueError("DeepSeek-V4.1 image steps need one raw token id per input embedding")
+        extra: dict[str, Any] = {"orig_input_ids": raw_input_ids}
+        indices = forward_kwargs.get("mm_token_indices")
+        if indices is None or indices.numel() > 0:
+            extra["image_mask"] = image_rows_mask(
+                raw_input_ids, indices, self.image_token_id, embeds.device
+            )
+        return extra

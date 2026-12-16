@@ -39,6 +39,11 @@ _LANGUAGE_MODEL_CLASS_ATTRIBUTES = {
 }
 
 
+def _text_target(name: str) -> property:
+    """Expose a decoder attribute only when the decoder supplies it."""
+    return property(lambda self: getattr(self.llm, name))
+
+
 @dataclass(frozen=True)
 class MultimodalEncoderSpec:
     """A logical tower, its checkpoint key prefixes, and the modalities it encodes."""
@@ -182,12 +187,9 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
                 tower_config = getattr(composite, f"{name}_config")
                 if tower_config is None:
                     continue
-                kwargs = {}
-                if self.supported_encoder_attention_backends[name]:
-                    kwargs["model_config"] = (
-                        model_config.copy_with().with_encoder_attention_backend(name)
-                    )
-                tower = spec.cls(tower_config, self.llm.model_config.torch_dtype, **kwargs)
+                tower = spec.cls(
+                    tower_config, self.llm.model_config.torch_dtype, **self.mm_encoder_kwargs(name)
+                )
                 self.mm_encoders[name] = tower
                 groups.append(EncoderGroup(spec.modalities, tower, tower.build_batched_input))
         self.mm_encoder_groups = tuple(groups)
@@ -196,6 +198,13 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
         if layer_specs is not None:
             model_config.set_kv_cache_layer_specs(layer_specs)
         model_config.pretrained_config = self.config
+
+    def mm_encoder_kwargs(self, name: str) -> dict[str, Any]:
+        """Tower constructor keywords after its config and the decoder dtype. A composite
+        extends this for a value the tower config lacks; ``self.llm`` is already built."""
+        if not self.supported_encoder_attention_backends[name]:
+            return {}
+        return {"model_config": self.model_config.copy_with().with_encoder_attention_backend(name)}
 
     @property
     def language_model(self) -> DecoderModelForCausalLM:
@@ -212,6 +221,12 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
         return self.model_config.torch_dtype
 
     # What the engine reads off the routed model is the language model's.
+
+    prepare_request_inputs = _text_target("prepare_request_inputs")
+    prepare_adp_inputs = _text_target("prepare_adp_inputs")
+    release_request_state = _text_target("release_request_state")
+    load_draft_weights = _text_target("load_draft_weights")
+    samples_from_vocab_shards = _text_target("samples_from_vocab_shards")
 
     @property
     def multimodal_token_ids(self) -> torch.Tensor | None:

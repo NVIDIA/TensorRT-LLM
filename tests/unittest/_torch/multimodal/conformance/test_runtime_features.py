@@ -14,7 +14,9 @@ import pytest
 import torch
 from _torch.modeling_v2.test_modeling_v2_multimodal import IMAGE_TOKEN, _model, _TinyLlm, _TinyModel
 from torch import nn
+from transformers import PretrainedConfig
 
+from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget, registered_routes
 from tensorrt_llm._torch.modeling_v2.multimodal import MultimodalModelForCausalLM
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import PreparedLlmInputs
@@ -67,8 +69,9 @@ def _v2_composites():
 
 
 class _RecordingDecoder(_TinyLlm):
-    def __init__(self, model_config):
+    def __init__(self, model_config: ModelConfig) -> None:
         super().__init__(model_config)
+        self.model.serve_images = lambda: None
         self.inputs = []
         self.output = torch.tensor([[3.0, 7.0]])
 
@@ -101,14 +104,20 @@ class _RecordingTower(nn.Module):
         )
 
 
-def _recording_model(cls, monkeypatch):
+def _recording_model(
+    cls: type[MultimodalModelForCausalLM], monkeypatch: pytest.MonkeyPatch
+) -> MultimodalModelForCausalLM:
     monkeypatch.setattr(cls, "llm_class", _RecordingDecoder)
     monkeypatch.setattr(
         cls,
         "mm_encoder_specs",
         {name: replace(spec, cls=_RecordingTower) for name, spec in cls.mm_encoder_specs.items()},
     )
-    model = _model(cls)
+    model = _model(
+        cls,
+        image_token_id=IMAGE_TOKEN,
+        vision_config=PretrainedConfig.from_dict({"num_hidden_layers": 1}),
+    )
     for name, tower in model.mm_encoders.items():
         tower.modalities = cls.mm_encoder_specs[name].modalities
     return model

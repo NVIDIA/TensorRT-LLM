@@ -16,10 +16,14 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.vision.encoder import (
     DeepseekV41ImageEncoder,
     image_weight_specs,
 )
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.vision.image_model import (
+    DeepseekV41ImageTower,
+)
 from tensorrt_llm._torch.models.deepseek_v41_vision import (
     DeepseekV41Aligner,
     DeepseekV41VisionModel,
 )
+from tensorrt_llm.inputs.multimodal import MultimodalParams
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
@@ -81,6 +85,32 @@ def test_image_rows_match_stock_bit_for_bit(grid):
         got = ours(pixels, h, w, rows, cols, rows * (cols + 1) + 2)
     assert got.shape == ref.shape == (rows * (cols + 1) + 2, _TEXT)
     assert torch.equal(got, ref)
+
+
+@torch.inference_mode()
+def test_packed_spans_match_single_images() -> None:
+    """Compare the CUDA tower with stock and check that attention stays within each image."""
+    vc, vision, aligner, weights = _stock_and_weights(layers=2)
+    tower = DeepseekV41ImageTower(vc, torch.bfloat16, text_hidden=_TEXT)
+    tower.load_weights(weights)
+    images, spans = [], []
+    for h, w in ((36, 36), (3, 3), (25, 31)):
+        pixels = torch.randn(h * w, 3 * 14 * 14, device="cpu")
+        r, c = -(-h // 3), -(-w // 3)
+        images.append((pixels, (h, w), (r, c), r * (c + 1) + 2))
+        spans.append(_stock_span(vision, aligner, weights, pixels.to(DEV, torch.bfloat16), h, w))
+    fields = ("pixel_values", "image_grid_hw", "llm_grid_hw", "num_tokens")
+    image = dict(zip(fields, map(list, zip(*images))))
+    params = MultimodalParams(multimodal_data={"image": image})
+    inputs = tower.build_batched_input([params])
+    got = tower(**inputs)
+    # SDPA and varlen can round bf16 differently. Unchanged images in the same batch must be exact.
+    torch.testing.assert_close(got, torch.cat(spans), rtol=2e-2, atol=2e-2)
+    first, *_, end = images[0]
+    first.neg_()
+    changed = tower(**inputs)
+    assert not torch.equal(got[:end], changed[:end])
+    assert torch.equal(got[end:], changed[end:])
 
 
 def test_specs_cover_the_checkpoint_keys():

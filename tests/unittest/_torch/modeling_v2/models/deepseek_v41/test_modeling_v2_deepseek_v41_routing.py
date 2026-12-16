@@ -17,6 +17,7 @@ the Engram ring, LoRA, and image input with the encoder on.
 import ast
 import tempfile
 from pathlib import Path
+from typing import Any
 
 import pytest
 import torch
@@ -30,6 +31,7 @@ from tensorrt_llm.llmapi.llm_args import (
     KvCacheConfig,
     MoeLoadBalancerConfig,
     MTPDecodingConfig,
+    MultimodalConfig,
     TorchLlmArgs,
 )
 from tensorrt_llm.mapping import Mapping
@@ -40,11 +42,18 @@ pytestmark = pytest.mark.cpu_only
 
 _DUMMY_MODEL = "/tmp/dummy_model"
 _DSPARK = DSparkDecodingConfig(max_draft_len=5)
+
+
+def _images(text_target: str) -> str:
+    """The target's image class: a composite of the shared multimodal base, named after its text class."""
+    return text_target.replace("ModelingV2", "") + "ForConditionalGenerationV2"
+
+
 _DEP2_TARGET = (
     "models.deepseek_v41.flash_nvfp4__sm_103__dep2.modeling."
     "ModelingV2DeepseekV41FlashNvfp4Sm103Dep2"
 )
-_DEP2_IMAGES = _DEP2_TARGET + "Images"
+_DEP2_IMAGES = _images(_DEP2_TARGET)
 _TEP8_TARGET = (
     "models.deepseek_v41.flash_nvfp4__sm_103__tep8_moe_tp4_ep2.modeling."
     "ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2"
@@ -54,12 +63,12 @@ _SM120_TARGET = (
     "ModelingV2DeepseekV41FlashMxfp4Sm120Tp4MoeTp2Ep2"
 )
 _SM120 = (12, 0)
-_TEP8_IMAGES = _TEP8_TARGET + "Images"
+_TEP8_IMAGES = _images(_TEP8_TARGET)
 # One attention-DP generation target serves both worlds.
 _DEP_TARGET = (
     "models.deepseek_v41.flash_nvfp4__sm_103__dep.modeling.ModelingV2DeepseekV41FlashNvfp4Sm103Dep"
 )
-_DEP_IMAGES = _DEP_TARGET + "Images"
+_DEP_IMAGES = _images(_DEP_TARGET)
 _DEFAULT_TARGET = (
     "models.deepseek_v41.flash_nvfp4__sm_103__default.modeling."
     "ModelingV2DeepseekV41FlashNvfp4Sm103Default"
@@ -392,6 +401,16 @@ CASES = [
     _case("vision-mm-encoder-dp1-refused", "tep8", "encoder_data_parallel_size=1",
           pretrained=lambda: _vision_config(True),
           args=dict(tensor_parallel_size=8, multimodal_config={"encoder_data_parallel_size": 1})),
+    # Encoder settings the image tower does not implement: the shared base's router check declines them.
+    _case("vision-gpu-normalize-refused", "dep2", "vision_gpu_normalize",
+          pretrained=lambda: _vision_config(True),
+          model=dict(multimodal_config=MultimodalConfig(vision_gpu_normalize=True))),
+    _case("vision-encoder-cuda-graph-refused", "dep8", r"encoder_cuda_graph for \['image'\]",
+          pretrained=lambda: _vision_config(True),
+          model=dict(multimodal_config=MultimodalConfig(encoder_cuda_graph={"image": {"max_batch_size": 1}}))),
+    _case("vision-encoder-attention-backend-refused", "tep8", "attention backend cannot be changed",
+          pretrained=lambda: _vision_config(True),
+          model=dict(multimodal_config=MultimodalConfig(encoder_attention_backend={"vision": "TRTLLM"}))),
 ]  # fmt: skip
 
 
@@ -450,6 +469,45 @@ def test_routing(case, monkeypatch):
             assert got is None
         else:
             assert got is not None and _qualified(got) == want, mode
+
+
+# Text targets without an image class: an image deployment of their layouts runs the built-in model. Remove an entry
+# when its image class lands; add none.
+_NO_IMAGE_CLASS = {_DEFAULT_TARGET, _SM120_TARGET}
+
+
+def _image_deployment(case: dict[str, Any]) -> dict[str, Any]:
+    """`case`, a deployment a text target serves, with the checkpoint's vision tower and the image encoder on."""
+    text_only = case["pretrained"]
+
+    def with_vision_tower() -> PretrainedConfig:
+        text = text_only()
+        config = _vision_config(composite=True)
+        config.text_config = getattr(text, "text_config", text)
+        return config
+
+    target = case["target"] or _LAYOUTS[case["layout"]][2]
+    if target in _NO_IMAGE_CLASS:
+        return dict(case, pretrained=with_vision_tower, refuse="no image class")
+    return dict(case, pretrained=with_vision_tower, target=_images(target))
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(_image_deployment(param.values[0]), id=param.id)
+        for param in CASES
+        if param.values[0]["refuse"] is None
+        and "off" not in param.values[0]["modes"]
+        and not param.values[0]["args"].get("disable_mm_encoder")
+        and not hasattr(param.values[0]["pretrained"](), "vision_config")
+    ],
+)
+def test_image_deployment_of_every_served_text_deployment(
+    case: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each text deployment with the encoder on routes to its image class or reports why it cannot."""
+    test_routing(case, monkeypatch)
 
 
 def test_direct_constructor_limits_fallbacks(monkeypatch):

@@ -1,14 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Image input on the DeepSeek-V4.1 targets (text only), on CPU: each target refuses a context request that carries
-image input with a per-request error, admits a generation-only request of an image prompt and every text request,
-and reads the image token of a vision checkpoint for its Engram hash."""
+"""Test the DeepSeek-V4.1 text targets on CPU.
+
+Each target rejects image context requests and accepts generation-only requests and text.
+Check the image token for the Engram hash and the raw IDs on fused image steps.
+"""
 
 import importlib
 from types import SimpleNamespace
 
 import pytest
 import torch
+from torch import nn
 from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.model_config import ModelConfig
@@ -74,6 +77,41 @@ def test_each_target_refuses_image_context_requests_at_admission(name):
     if name != "default":
         with_encoder = SimpleNamespace(model=SimpleNamespace(serves_images=True))
         target.validate_request(with_encoder, _request(_IMAGE))
+
+
+class _RecordingCore(nn.Module):
+    serves_images = True
+
+    def forward(self, **kwargs: object) -> torch.Tensor:
+        self.seen = kwargs
+        return torch.zeros(1, 2)
+
+
+@pytest.mark.parametrize("name", ["dep2", "dep", "tep8"])
+def test_text_target_restores_the_raw_ids_of_a_fused_image_step(name: str) -> None:
+    """A fused step supplies `orig_input_ids` with `input_ids=None`.
+
+    The core needs the raw IDs for Engram. The dep and tep8 targets also pass them to DSpark.
+    """
+    target = object.__new__(getattr(_module(name), _TARGETS[name][1]))
+    nn.Module.__init__(target)
+    target.model, target.lm_head = _RecordingCore(), None
+    target.logits_processor = SimpleNamespace(forward=lambda *args, **kwargs: "logits")
+    drafted = {}
+    if name != "dep2":
+        target.draft_model = None
+        target.spec_worker = lambda **kwargs: drafted.update(kwargs)
+        target._verify_logits = lambda *args: (None, False)
+    md = SimpleNamespace(seq_lens=[3], num_contexts=1, padded_num_tokens=None)
+    ids, embeds = torch.tensor([5, _IMG, 9]), torch.zeros(3, 2)
+    mask = ids == _IMG
+    target.forward(md, input_ids=None, orig_input_ids=ids, inputs_embeds=embeds, image_mask=mask)
+    seen = target.model.seen
+    assert seen["input_ids"] is ids and seen["inputs_embeds"] is embeds
+    assert seen["image_mask"] is mask and "orig_input_ids" not in seen
+    assert name == "dep2" or drafted["input_ids"] is ids
+    target.forward(md, ids)  # a text step, ids positional: unchanged
+    assert target.model.seen["input_ids"] is ids and target.model.seen["inputs_embeds"] is None
 
 
 @pytest.mark.parametrize(

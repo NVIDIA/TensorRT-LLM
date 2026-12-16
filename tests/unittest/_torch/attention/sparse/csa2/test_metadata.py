@@ -1789,6 +1789,36 @@ def test_replay_preserves_live_speculative_kv_lifecycle(
     torch.testing.assert_close(metadata.kv_lens_cuda, expected_kv, atol=0, rtol=0)
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "consumer,every_row",
+    [
+        ({}, False),
+        ({"py_multimodal_data": {"image": {}}}, False),
+        ({"py_return_context_logits": True}, True),
+        ({"py_additional_outputs": ["hidden_states"]}, True),
+    ],
+    ids=["text", "multimodal", "context-logits", "additional-outputs"],
+)
+def test_replay_keeps_every_row_only_for_full_row_consumers(
+    consumer: dict[str, object], every_row: bool
+) -> None:
+    """Only requests for context logits or additional outputs keep every position.
+
+    The adjacent text request always replays its final window.
+    """
+    metadata = _FakeMetadata([400, 300], 2)
+    requests = [
+        SimpleNamespace(prompt_len=400, py_ced_replay=None, **consumer),
+        SimpleNamespace(prompt_len=300, py_ced_replay=None),
+    ]
+    plan = plan_decoder_replay(metadata, WINDOW, requests, private_decoder=True)
+    kept = 400 if every_row else WINDOW
+    assert plan.replay_seq_lens.tolist() == [kept, WINDOW]
+    assert plan.swa_floors == [400 - kept, 300 - WINDOW]
+    assert plan.rows.tolist() == [*range(400 - kept, 400), *range(700 - WINDOW, 700)]
+
+
 def test_remote_tail_decoder_masks_only_pre_handoff_context_swa() -> None:
     metadata = _LifecycleMetadata([4, 3], 1, [100, 200])
     metadata.prepare()

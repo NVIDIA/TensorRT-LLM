@@ -60,7 +60,7 @@ import contextlib
 import dataclasses
 import math
 from dataclasses import dataclass
-from typing import Callable, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
 import torch
@@ -2035,7 +2035,9 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(
         )
         opt_into_small_m_gemm(self)
 
-    def forward(self, *args, return_context_logits: bool = False, **kwargs) -> torch.Tensor:
+    def forward(
+        self, *args: Any, return_context_logits: bool = False, **kwargs: Any
+    ) -> torch.Tensor:
         """Tell the core whether anything downstream reads non-final rows (stock's `DeepseekV41ForCausalLM.forward`):
         context logits, or the explicit full-context demand of a DSpark gather. The engine's forward consumes
         `return_context_logits` itself, so the core gets it as `all_token_states_required`; a bounded replay is refused
@@ -2050,6 +2052,10 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(
             required = spec_metadata._requires_all_context_logits
         kwargs["all_token_states_required"] = required
         refuse_image_step(kwargs.get("multimodal_params"), self.model.serves_images)
+        # A fused image step arrives without `input_ids`: the core and the draft read the raw ids.
+        raw_ids = kwargs.pop("orig_input_ids", None)
+        if len(args) < 2 and kwargs.get("input_ids") is None:
+            kwargs["input_ids"] = raw_ids
         return super().forward(*args, return_context_logits=return_context_logits, **kwargs)
 
     def validate_request(self, request) -> None:
@@ -2090,8 +2096,8 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(
         self.model.post_load()
 
 
-class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2Images(DeepseekV41ImageModel):
+class DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2ForConditionalGenerationV2(DeepseekV41ImageModel):
     """Image + text requests on the tep8 target: the family's image encoder in front of
     `ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2` (`vision/image_model.py`)."""
 
-    TEXT_TARGET = ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2
+    llm_class = ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2

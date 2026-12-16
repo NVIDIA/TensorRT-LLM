@@ -247,6 +247,51 @@ def test_pack_context_requests_orders_by_locality_domain(chunked_prefill: bool) 
         scheduled.reset_context_requests.assert_called_once_with([requests[1], requests[0]])
 
 
+@pytest.mark.cpu_only
+def test_encoder_recovery_inside_an_image_packs_the_recomputed_image_tokens() -> None:
+    """The chunk starts inside a cached image. Its embedding count includes the replayed tokens."""
+    from tensorrt_llm._torch.pyexecutor.ced_replay import EncoderReplay
+
+    tokens = [1, 2] + [7] * 6 + [3, 4, 5, 6]  # Image tokens occupy [2, 8).
+    request = _make_request_stub(11)
+    vars(request).update(
+        context_current_position=10,
+        context_chunk_size=2,
+        py_ced_replay=EncoderReplay(11, 0, global_end=10, start=5),
+        py_multimodal_data={"multimodal_embed_mask_cumsum": torch.tensor(tokens).eq(7).cumsum(0)},
+        py_seq_slot=0,
+        py_num_compressed_tokens=0,
+        py_mm_encoder_state=None,
+        get_tokens_range=lambda _, begin, end: tokens[begin:end],
+        get_num_tokens=lambda _: len(tokens),
+    )
+    model = SimpleNamespace(
+        config=SimpleNamespace(vocab_size=100),
+        multimodal_token_ids=torch.tensor([7]),
+        multimodal_data_device_paths=[],
+    )
+    host = SimpleNamespace(
+        lists=HostLists(),
+        extra_inputs=_NO_EXTRA_INPUTS,
+        context_prompt_lookahead=None,
+        locality_domain_reorder=False,
+        use_mrope=False,
+    )
+
+    input_preparer(decoder_config(), model=model)._pack_context_requests(
+        host, Mock(num_context_requests=1, context_requests=[request])
+    )
+
+    assert host.lists.input_ids == tokens[5:12]
+    assert host.lists.position_ids == list(range(5, 12))
+    assert host.lists.num_cached_tokens_per_seq == [5]
+    runtime = host.lists.multimodal_params_list[0].multimodal_runtime
+    assert (runtime.past_seen_token_num, runtime.chunk_end_pos) == (5, 12)
+    assert (runtime.num_cached_mm_tokens, runtime.num_mm_tokens_in_chunk) == (3, 3)
+    assert host.mm_token_indices.tolist() == [0, 1, 2]
+    assert (request.cached_tokens, request.py_ctx_first_begin) == (10, 5)
+
+
 @contextlib.contextmanager
 def input_preparer_and_kv_cache(
     config: DecoderRunnerConfig | None = None,

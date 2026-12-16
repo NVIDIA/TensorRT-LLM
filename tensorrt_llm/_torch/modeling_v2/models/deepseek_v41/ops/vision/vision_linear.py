@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The dense bf16 projections of the DeepSeek-V4.1 image encoder and its projector: torch's cuBLAS linear, the GEMM
-stock's `nn.Linear` layers run (`DeepseekV41VisionModel`, `DeepseekV41Aligner`), so the encoder's rows match stock's."""
+"""Dense bf16 projections using the same cuBLAS linear as the stock image encoder and projector."""
 
 from __future__ import annotations
 
@@ -14,8 +13,8 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, t
 class VisionLinear(OpWrapper):
     """`x [m, k] @ weight[n, k].T (+ bias [n])` -> `[m, n]` in `x`'s dtype, fp32-accumulated (`F.linear`).
 
-    The image encoder's projections run once per image at prefill, on a few thousand patch rows; their weights are
-    bf16 in the checkpoint and stay bf16 (stock casts the encoder to the text embedding's dtype)."""
+    The vision blocks preserve a leading dimension of one across all patches in a call.
+    The projector runs per image. Both use bf16 weights."""
 
     ARCHS = frozenset({Arch.SM_103})
     CELLS = (
@@ -29,6 +28,19 @@ class VisionLinear(OpWrapper):
         ),
         Cell(why="vision MLP gate | up, no bias", spec=dict(m=1296, k=1024, n=5632, bias=False)),
         Cell(why="vision MLP down, no bias", spec=dict(m=1296, k=2816, n=1024, bias=False)),
+        *(
+            Cell(
+                why=f"packed {name} on 36x36, 3x3 and 24x45 grids",
+                spec=dict(m=2385, k=k, n=n, bias=bias, packed=True),
+            )
+            for name, k, n, bias in (
+                ("patch embedding", 588, 1024, True),
+                ("QKV", 1024, 3072, True),
+                ("attention output", 1024, 1024, True),
+                ("MLP gate and up", 1024, 5632, False),
+                ("MLP down", 2816, 1024, False),
+            )
+        ),
         Cell(
             why="projector: 3 x 3 patch neighbourhood (9216) -> text width 5120",
             spec=dict(m=144, k=9216, n=5120, bias=True),

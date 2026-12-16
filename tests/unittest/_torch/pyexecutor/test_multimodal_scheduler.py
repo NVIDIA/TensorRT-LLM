@@ -24,6 +24,7 @@ from tensorrt_llm._torch.models.modeling_multimodal_mixin import (
     MultimodalEncoderContractError,
     MultimodalModelMixin,
 )
+from tensorrt_llm._torch.pyexecutor.ced_replay import EncoderReplay
 from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheManagerV2,
@@ -35,6 +36,7 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (
     MultimodalEncoderRequestState,
     executor_request_to_llm_request,
     get_mm_items_for_chunk,
+    get_mm_pending_items,
     get_multimodal_encoder_token_lengths,
     initialize_multimodal_encoder_request,
     is_mm_context_chunk_ready,
@@ -60,6 +62,7 @@ from tensorrt_llm.inputs.multimodal import (
     MultimodalEncoderProgress,
     MultimodalItemMetadata,
     MultimodalParams,
+    MultimodalRuntimeData,
     strip_mm_encoder_inputs,
 )
 from tensorrt_llm.llmapi.llm_args import (
@@ -642,6 +645,81 @@ def test_scheduler_encodes_only_the_items_of_the_prompt_window(
     assert bound_items == [item_idx in expected_items for item_idx in range(2)]
 
 
+@pytest.mark.parametrize(
+    ("start", "cached"),
+    [(372, False), (404, True), (None, False)],
+    ids=["cold", "warm", "no-replay"],
+)
+def test_replay_inside_a_cached_image(start: int | None, cached: bool) -> None:
+    embeddings = torch.arange(184, dtype=torch.float32)[:, None]
+
+    class _Model(MultimodalModelMixin):
+        embedding_dtype = torch.float32
+        multimodal_data_device_paths = []
+        forward_multimodal_encoder_items = Mock(return_value=[embeddings])
+
+    scheduler = _scheduler(max_batch_size=1, max_num_tokens=1521)
+    scheduler.retain_cache_entries = True
+    model = _Model()
+    model._multimodal_encoder_cache = scheduler.encoder_cache
+    encoder = bare_mm_item_scheduler(model)
+    encoder.bytes_per_embedding = 4
+    request = make_mm_request(1, [1521], embedding_lengths=[184], prompt_len=544)
+    mask = torch.zeros(544, dtype=torch.int64)
+    mask[296:480] = 1
+    assert request.py_multimodal_data is not None
+    request.py_multimodal_data["image"]["image_sizes"] = [(39, 39)]
+    cumsum = mask.cumsum(0)
+    request.py_multimodal_data["multimodal_embed_mask_cumsum"] = cumsum
+    _settle_context_cursor(request, 512, 128)
+    if start is not None:
+        request.py_ced_replay = EncoderReplay(1, 0, global_end=512, start=start)
+    if cached:
+        assert scheduler.encoder_cache.put(_item_cache_keys(request)[0], embeddings)
+
+    output = scheduler.schedule_request([request], set())
+
+    assert output.context_requests == [request]
+    encode = start is not None and not cached
+    assert output.scheduled_mm_encoder_items == ({1: [0]} if encode else None)
+    assert is_mm_context_chunk_ready(request) == (not encode)
+    encoder.forward_items([request], output.scheduled_mm_encoder_items or {})
+    assert model.forward_multimodal_encoder_items.call_count == int(encode)
+    assert scheduler.encoder_cache.stats().hits == int(cached)
+    if start is not None:
+        release_consumed_mm_items(request, scheduler.encoder_cache)
+        runtime = MultimodalRuntimeData(start, 544, cumsum)
+        data = encoder.build_multimodal_data_for_llm(request, runtime)
+        assert data is not None
+        torch.testing.assert_close(data["multimodal_embedding"], embeddings[start - 296 :])
+        request.py_ced_replay.consumed = True
+        release_consumed_mm_items(request, scheduler.encoder_cache)
+        assert scheduler.encoder_cache.stats().in_use_bytes == 0
+
+
+def test_replay_keeps_the_new_tokens_of_a_blocked_chunk() -> None:
+    # Replay item 0 at position 1. The next two new tokens also need item 1 at position 3.
+    scheduler = _scheduler(max_batch_size=1, max_num_tokens=1, context_chunk_unit_size=2)
+    request = make_mm_request(1, [1, 1], interleaved=True)
+    _settle_context_cursor(request, 2, 2)
+    request.py_ced_replay = EncoderReplay(1, 0, global_end=2, start=1)
+    output = scheduler.schedule_request([request], set())
+
+    assert output.scheduled_mm_encoder_items == {1: [0]}
+    assert output.context_requests == []
+    assert request.context_chunk_size == 0
+    assert get_mm_pending_items(request, context_chunk_unit_size=2) == [0, 1]
+    state = request.py_mm_encoder_state
+    assert state is not None and state.item_cache_keys == _item_cache_keys(request)
+    scheduler.encoder_cache.commit(state.item_cache_keys[0], torch.zeros(1))
+    state.mark_cache_key_ready(state.item_cache_keys[0])
+    request.context_chunk_size = 2
+    assert not is_mm_context_chunk_ready(request)
+    output = scheduler.schedule_request([request], set())
+    assert output.scheduled_mm_encoder_items == {1: [1]}
+    assert output.context_requests == [request]
+
+
 def test_first_chunk_reclaims_an_output_another_request_is_consuming():
     # Each request holds the item at its chunk start and needs the next item
     # in the same chunk; with the cache full, neither could progress unless
@@ -749,6 +827,36 @@ def test_admission_checks_only_outputs_resident_at_once(context_chunk_unit_size,
         with pytest.raises(ValueError, match="raise encoder_max_num_tokens") as error:
             initialize_multimodal_encoder_request(request, **budget)
         assert ("enable chunked prefill" in str(error.value)) == (context_chunk_unit_size is None)
+
+
+def test_admission_checks_replayed_items_against_cache_capacity() -> None:
+    # Item 0 ends at position 3. A one-token replay keeps it for the unit of item 1 at position 5.
+    request = make_mm_request(1, [1, 1, 1], interleaved=True, embedding_lengths=[3, 1, 1])
+    manager = Mock(spec=KVCacheManagerV2)
+    manager.max_context_lookback_tokens.return_value = 1
+    engine = SimpleNamespace(
+        encoder_max_num_tokens=1,
+        mm_encoder_output_budget_bytes=12,
+        bytes_per_mm_encoder_embedding=4,
+        mm_encoder_cache=TensorLRUCache(12),
+    )
+    errors = Mock()
+    executor = make_partial_executor(
+        _mm_encoder_item_scheduling_enabled=True,
+        kv_cache_manager=manager,
+        model_engine=engine,
+        scheduler=SimpleNamespace(context_chunk_unit_size=2),
+        _validate_request=Mock(),
+        _handle_errors=errors,
+    )
+    assert executor._respond_if_invalid(request, set())
+    assert "encoder_cache_max_bytes" in errors.call_args.args[0]
+    assert errors.call_args.kwargs == {"requests": [request], "charge_budget": False}
+    assert request.py_mm_encoder_state is None
+
+    engine.mm_encoder_cache = TensorLRUCache(16)
+    assert not executor._respond_if_invalid(request, set())
+    assert request.py_mm_encoder_state is not None
 
 
 def test_completed_context_chunk_releases_only_consumed_items():

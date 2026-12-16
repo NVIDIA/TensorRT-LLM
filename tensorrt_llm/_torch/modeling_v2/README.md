@@ -278,8 +278,10 @@ class MyTargetForConditionalGenerationV2(MultimodalModelForCausalLM):
 ```
 
 Each spec constructs a tower with its checkpoint subconfig (for example,
-`vision_config`) and the decoder activation dtype. Construction fails when the
-checkpoint config has no subconfig for a declared tower.
+`vision_config`) and the decoder activation dtype. Override
+`mm_encoder_kwargs(name)` to pass extra keyword arguments to the tower
+constructor. Construction fails when the checkpoint config has no subconfig
+for a declared tower.
 A named subconfig set to `None` disables that tower.
 `weight_prefix` accepts one prefix or a tuple of disjoint prefixes for a tower
 and its projector. With `disable_mm_encoder`, the base skips tower construction
@@ -342,6 +344,7 @@ target that refuses there leaves the user's setting to the built-in fallback.
 | Media architecture | Composite | Existing encoder | Text-only targets |
 | --- | --- | --- | --- |
 | Qwen3.8-Flash-Next (sm103, sm107) | FP8 and NVFP4 | — | — |
+| DeepSeek-V4.1-Flash | NVFP4 DEP2, DEP and TEP8 on sm103 (images) | — | NVFP4 default on sm103, MXFP4 TP4 on sm120 |
 | GLM-5.3-Flash | — | — | FP8 and NVFP4 TP4 on sm100/sm103, NVFP4 default and default MTP-fused on sm100 |
 | Kimi K3 | — | — | Both sm100 MXFP4 TP16 targets and the sm107 NVFP4 TP1, DEP16 and both Helix8 targets |
 | Kimi K3.1 Pro | — | MXFP4 TEP/DEP on sm103, MXFP4 and NVFP4 default on sm10x, NVFP4 DEP16/TEP8 on sm107 | NVFP4 helix8 on sm107 |
@@ -357,6 +360,25 @@ item scheduling nor encoder CUDA graphs. A composite with `disable_mm_encoder`,
 such as a prefill worker with `TLLM_MULTIMODAL_DISAGGREGATED=1`, builds no
 tower and serves text only. Admission refuses media and attached
 embeddings one request at a time.
+
+The DeepSeek-V4.1 processor supplies encoder costs and item partitions. Its
+image tower declares its largest image in `max_call_tokens`.
+Item scheduling and the encoder cache are on by default. The scheduler
+selects images for the current chunk, including any replayed positions.
+The tower packs uncached images across requests into one encoder pass.
+Attention stays within each image. The tower does not support GPU vision
+normalization or encoder CUDA graphs.
+
+For disaggregated image serving, leave `bounded_replay_on_generation` off.
+Remote-tail replay supports only text prompts. Without
+`conditional_disagg_config`, context servers handle all prefill.
+You can then set `disable_mm_encoder: true` under `generation_servers`.
+Omit this setting at the top level because context servers inherit it.
+Generation servers then skip tower construction and encoder profiling.
+They reserve no memory for the encoder cache.
+They still accept generation-only requests for image prompts. With
+`conditional_disagg_config`, keep the encoder enabled because generation
+servers can prefill image prompts locally.
 
 Name a new composite `<Target>ForConditionalGenerationV2`. Its decoder
 keeps the name `ModelingV2<Target>`.

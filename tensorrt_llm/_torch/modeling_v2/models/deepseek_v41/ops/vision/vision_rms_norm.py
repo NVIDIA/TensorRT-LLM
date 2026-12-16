@@ -20,6 +20,7 @@ class VisionRmsNorm(OpWrapper):
             why="a vision block's pre-norm: 1296 patches of width 1024", spec=dict(m=1296, d=1024)
         ),
         Cell(why="the encoder's final norm on a 3 x 3 grid", spec=dict(m=9, d=1024)),
+        Cell(why="packed vision blocks", spec=dict(m=2385, d=1024, packed=True)),
     )
 
     def __call__(self, x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
