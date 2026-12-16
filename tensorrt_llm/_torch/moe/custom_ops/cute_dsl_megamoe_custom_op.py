@@ -688,10 +688,10 @@ def _sm103_schedules(key: Optional[Tuple], shared: bool = False) -> Optional[Tup
         return None
     plain = _unpack_tactic(plain)
     # The full policy keys the descriptor, JIT and workspace caches.
-    baseline = (*plain[:3], (*plain[3], "baseline"), *plain[4:])
-    if placement:
-        return baseline, (*plain[:3], (*plain[3], "sm103"), *plain[4:])
-    return (baseline, plain) if shared else (baseline, plain, _with_combine_dedup(plain))
+    optimized = (*plain[:3], (*plain[3], "sm103"), *plain[4:])
+    if placement or shared:
+        return plain, optimized
+    return plain, optimized, _with_combine_dedup(plain)
 
 
 def _with_combine_dedup(tactic: Tuple) -> Tuple:
@@ -1766,7 +1766,9 @@ def _construct_megamoe_kernel(
         impl_values["sm_arch"] = f"sm_{sm_version}"
         policy = impl_values["schedule_policy"]
         impl_values["sm103_flash"] = (
-            policy[2] == "sm103" if len(policy) == 3 else common.get("sm103_flash", False)
+            policy[-1] == "sm103"
+            or common.get("sm103_flash", False)
+            and (common["max_tokens_per_rank"] <= 256 or common.get("combine_dedup", False))
         )
         impl_values["schedule_policy"] = policy[:2]
     bucket = _sm107_tactic_bucket(int(common["max_tokens_per_rank"])) if sm_version == 107 else None
@@ -2130,7 +2132,7 @@ def validate_megamoe_tactic(tactic: Tuple, sm_version: int = 100) -> None:
             )
 
     if sm_version == 103 and not combine_dedup and isinstance(schedule_policy, (tuple, list)):
-        if len(schedule_policy) == 3 and schedule_policy[2] in ("baseline", "sm103"):
+        if len(schedule_policy) == 3 and schedule_policy[2] == "sm103":
             schedule_policy = schedule_policy[:2]
     if (not isinstance(schedule_policy, (tuple, list))) or len(schedule_policy) != 2:
         raise ValueError(f"schedule_policy must be a (mode, hint) pair, got {schedule_policy!r}.")
@@ -3656,13 +3658,10 @@ if IS_MEGAMOE_OP_AVAILABLE:
             self.adaptive_route_experts = int(adaptive_route_experts)
             # Per-launch adaptive route bundle (tensors, token rows, first call); set by the op per call.
             self._adaptive_route = None
-            self.schedule_candidates = (
-                None
-                if tactic_autotune or adaptive_route_experts
-                else _sm103_schedules(
-                    self._tactic_lookup_key(), shared_intermediate_size is not None
-                )
-            )
+            self.schedule_candidates = None
+            if not tactic_autotune and not adaptive_route_experts:
+                shared = shared_intermediate_size is not None
+                self.schedule_candidates = _sm103_schedules(self._tactic_lookup_key(), shared)
 
         def unique_id(self):
             # local_rank is intentionally excluded: every EP rank must run the
@@ -3729,7 +3728,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
 
         def tactic_space_key(self) -> Optional[Tuple]:
             if self.schedule_candidates is not None:
-                return ("sm103_bf16_schedule_v3",)
+                return ("sm103_bf16_schedule_v4",)
             return None
 
         def get_valid_tactics(
@@ -3906,9 +3905,9 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 # The backend pads all inputs to the launch bucket.
                 config = self._tuning_config = TuningConfig(
                     inputs_pre_hook=self._prepare_return_profile,
-                    collective_graph=True,
                     use_cuda_graph=True,
                     use_cold_l2_cache=False,
+                    collective_graph=True,
                     distributed_tuning_strategy=DistributedTuningStrategy.MERGE,
                 )
                 return config
@@ -3951,11 +3950,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
 
         def _build_kernel_once(self, tactic: Tuple):
             validate_megamoe_tactic(tactic, sm_version=self.sm_version)
-            if (
-                len(tactic) >= _TACTIC_LEN_V4
-                and len(tactic[3]) == 3
-                and not self.schedule_candidates
-            ):
+            if len(_unpack_tactic(tactic)[3]) == 3 and not self.schedule_candidates:
                 raise ValueError("SM103 schedule requires an eligible Flash bucket")
             cached = self.__class__.kernel_cache.get(self._tactic_cache_key(tactic))
             if cached is not None:
@@ -5111,8 +5106,6 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 and torch.cuda.is_current_stream_capturing()
             ):
                 raise RuntimeError("Parent MegaMoE graph must select its tactic before capture")
-            # Key the bounded comparison by the bucket even on partially
-            # filled ranks. The real TopkReduce still uses the live view.
             tuning_inputs = inputs
             if tune_sm103_combine:
                 tuning_inputs = inputs.copy()

@@ -926,8 +926,6 @@ class _OneRoundRouter(AdaptiveRouteMixin, KernelComponent):
         cute.arch.sync_warp()
         cute.arch.sync_threads()
 
-        sizes = device_workspace.tensor(self.sizes_region)
-        pool_expert_base = device_workspace.tensor(self.pool_expert_base_region)
         if cutlass.const_expr(self.mid_fast_prefix):
             if warp_idx == Int32(0):
                 count = Int32(0)
@@ -937,30 +935,27 @@ class _OneRoundRouter(AdaptiveRouteMixin, KernelComponent):
                 total = _warp_inclusive_sum(rows, lane_idx)
                 if lane_idx < Int32(self.local_expert_count_padded):
                     prefix[lane_idx] = total - rows
-                    sizes[lane_idx] = count
-                    pool_expert_base[lane_idx] = total - rows
         else:
             for expert_round in cutlass.range_constexpr(
                 ceil_div(self.local_expert_count_padded, self.threads_per_cta)
             ):
                 expert = Int32(expert_round * self.threads_per_cta) + thread_idx
                 if expert < Int32(self.local_expert_count_padded):
-                    padded[expert] = (
-                        (histogram[expert] + Int32(self.token_padding_block - 1))
-                        // Int32(self.token_padding_block)
-                    ) * Int32(self.token_padding_block)
+                    padded[expert] = padded_expert_rows(histogram[expert], self.token_padding_block)
             cute.arch.sync_threads()
             smem_exclusive_prefix(
                 padded, prefix, warp_totals, self.threads_per_cta, thread_idx, lane_idx, warp_idx
             )
 
-            for expert_round in cutlass.range_constexpr(
-                ceil_div(self.local_expert_count_padded, self.threads_per_cta)
-            ):
-                expert = Int32(expert_round * self.threads_per_cta) + thread_idx
-                if expert < Int32(self.local_expert_count_padded):
-                    sizes[expert] = histogram[expert]
-                    pool_expert_base[expert] = prefix[expert]
+        sizes = device_workspace.tensor(self.sizes_region)
+        pool_expert_base = device_workspace.tensor(self.pool_expert_base_region)
+        for expert_round in cutlass.range_constexpr(
+            ceil_div(self.local_expert_count_padded, self.threads_per_cta)
+        ):
+            expert = Int32(expert_round * self.threads_per_cta) + thread_idx
+            if expert < Int32(self.local_expert_count_padded):
+                sizes[expert] = histogram[expert]
+                pool_expert_base[expert] = prefix[expert]
         cute.arch.sync_threads()
         if thread_idx == Int32(0):
             st_release_gpu_s32(device_workspace.ptr(self.sizes_ready_region).toint(), Int32(1))

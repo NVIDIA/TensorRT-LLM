@@ -535,7 +535,9 @@ def _run(one_round: bool) -> list:
                     with pytest.MonkeyPatch.context() as fault, autotune():
                         fault.setattr(op, "_get_or_alloc_local_workspace", fail_optimized)
                         check()
-                    assert sum(mpi_allgather(bool(failures))) == 1 and winner()[3][-1] == "baseline"
+                    selected = winner()
+                    assert sum(mpi_allgather(bool(failures))) == 1
+                    assert len(selected[3]) == 2 and not selected[11]
                     tuner.clear_cache()
 
                     # Reject baseline on short capture and optimized on full capture (after two calls).

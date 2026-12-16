@@ -600,9 +600,8 @@ def test_sm103_flash_dedup_candidate_and_workspace(
     )
     inputs = [SimpleNamespace(shape=(768, 5120))]
     runner = op.Sm100MegaMoENvfp4Runner(**problem)
-    candidates = runner.get_valid_tactics(inputs, None)
-    baseline, plain, dedup = candidates
-    assert plain == runner._default_tactic(768)
+    baseline, plain, dedup = runner.get_valid_tactics(inputs, None)
+    assert baseline == runner._default_tactic(768)
     assert runner._tactic_cache_key(baseline) != runner._tactic_cache_key(plain)
     assert not runner._build_kernel_once(baseline).implementation["sm103_flash"]
     assert runner._build_kernel_once(plain).implementation["sm103_flash"]

@@ -323,6 +323,7 @@ The full sweep uses eager timing. V1 warmup compares baseline and SM103 Flash sc
 on temporary graphs with symmetric scratch. The 384-slot layout at EP4, EP16 and EP32 also
 tests dedup at 512 to 1536 rows without shared fusion. Static placement at EP32 with 416 slots
 and EP16 with 432 slots compares only plain BF16 returns.
+High buckets use the baseline schedule unless tuning selects an optimized tactic.
 Each extra bucket consumes staging memory and can add a kernel compilation.
 Ranks vote before eager enqueue and replay. They skip a failed candidate together.
 An eager or replay submission failure stops tuning. After serving capture, the comparison only reads the cache.

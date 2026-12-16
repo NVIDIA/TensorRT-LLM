@@ -2638,26 +2638,8 @@ class AutoTuner:
         def pure_profile(stream: torch.cuda.Stream, repeat: int):
             if not tuning_config.collective_graph:
                 return measure(stream, repeat)
-            # On a local error, join the same host vote as successful peers.
-            with contextlib.ExitStack() as pending:
-
-                def checkpoint(stage: int, ok: bool = True) -> None:
-                    pending.pop_all()
-                    votes = self.profile_votes(stage if ok else 0)
-                    if not ok or any(v != stage for v in votes):
-                        if stage == 2:
-                            raise _CollectiveReplayError(
-                                "Collective graph submission failed")
-                        raise RuntimeError(
-                            f"Collective graph profiling failed at stage {stage}"
-                        )
-                    if stage < 3:
-                        pending.callback(checkpoint, stage + 1, False)
-
-                pending.callback(checkpoint, 1, False)
-                result = measure(stream, repeat, checkpoint)
-                checkpoint(3)
-                return result
+            with self._collective_profile(self.profile_votes) as checkpoint:
+                return measure(stream, repeat, checkpoint)
 
         def measure(stream, repeat, checkpoint=None):
             graph = torch.cuda.CUDAGraph()
@@ -3274,6 +3256,28 @@ class AutoTuner:
 
     def tuning_group_size(self) -> int:
         return self._tuning_group()[0] if self._dist is not None else 1
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _collective_profile(gather: Callable[[int], List[int]]):
+        """Vote once after capture, submission and timing, even on local failure."""
+        with contextlib.ExitStack() as pending:
+
+            def checkpoint(stage: int, ok: bool = True) -> None:
+                pending.pop_all()
+                votes = gather(stage if ok else 0)
+                if not ok or any(v != stage for v in votes):
+                    if stage == 2:
+                        raise _CollectiveReplayError(
+                            "Collective graph submission failed")
+                    raise RuntimeError(
+                        f"Collective graph profiling failed at stage {stage}")
+                if stage < 3:
+                    pending.callback(checkpoint, stage + 1, False)
+
+            pending.callback(checkpoint, 1, False)
+            yield checkpoint
+            checkpoint(3)
 
     def profile_votes(self, code: int) -> List[int]:
         """Gather a host status even when one worker cannot allocate CUDA memory."""

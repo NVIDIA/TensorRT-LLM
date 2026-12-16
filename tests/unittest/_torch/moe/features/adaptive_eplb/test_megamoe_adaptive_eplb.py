@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """MegaMoE adaptive EPLB execution and staged routing."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pynvml
@@ -20,6 +21,28 @@ from tensorrt_llm._torch.moe.kernels.megamoe_scheduler.sami.geometry import Bund
 pytestmark = pytest.mark.cpu_only
 
 IMPL = mm.TrtllmCutedslMegaMoeNvfp4Impl
+
+
+@pytest.mark.parametrize("fail,expected", [(0, [1, 2, 3]), (1, [0]), (2, [1, 2]), (3, [1, 2, 0])])
+def test_megamoe_collective_profile(fail: int, expected: list[int]) -> None:
+    from tensorrt_llm._torch.autotuner import AutoTuner, _CollectiveReplayError
+
+    votes = []
+
+    def gather(stage: int) -> list[int]:
+        votes.append(stage)
+        return [stage, 0 if fail == stage == 2 else stage]
+
+    error = _CollectiveReplayError if fail == 2 else RuntimeError
+    with pytest.raises(error) if fail else nullcontext():
+        with AutoTuner._collective_profile(gather) as checkpoint:
+            if fail == 1:
+                raise MemoryError
+            checkpoint(1)
+            checkpoint(2)
+            if fail == 3:
+                raise MemoryError
+    assert votes == expected
 
 
 @pytest.mark.parametrize("world", [8, 16])
@@ -46,7 +69,8 @@ def test_megamoe_reserves_both_helper_layouts(monkeypatch: pytest.MonkeyPatch, w
     layer._use_in_kernel_fc2_reduce = lambda _: False
     assert IMPL._kernel_properties(layer, 256, world).shared_workspace_bytes == 2048
     monkeypatch.setattr(mm, "get_sm_version", lambda: 103)
-    assert sum(IMPL._resolve_maxt_buckets(4096, flash_decode=True)) == 6368
+    flash = IMPL._resolve_maxt_buckets(4096, flash_decode=True)
+    assert flash == [64, 96, 128, 192, 256, 512, 1024, 4096]
     assert IMPL._resolve_maxt_buckets(4096) == [256, 1024, 4096]
 
 
