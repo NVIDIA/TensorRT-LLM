@@ -21,6 +21,7 @@ import zmq
 from _torch.pyexecutor.llm_request_factory import make_llm_request
 from coordinator_harness import CoordinatorHarness
 from fake_dist import FakeDistGroup, FakeDistRank
+from profiler_test_utils import capture_cpu_event_names, mock_kv_transport, select_kv
 from test_common.interface_checks import verify_instance
 
 from tensorrt_llm._torch.disaggregation import diagnostics as disagg_diagnostics
@@ -44,6 +45,7 @@ from tensorrt_llm._torch.disaggregation.orchestration.cancellation import (
     ReceiveCancellationVote,
 )
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
+from tensorrt_llm._torch.disaggregation.profiler import KvTransferProfiler
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 from tensorrt_llm._torch.pyexecutor.disagg_adapter import (
     PyExecutorEffects,
@@ -4636,6 +4638,86 @@ def test_fp4_reaped_receive_keeps_first_outcome(
     aux.free_slot.assert_called_once_with(0)
     executor.resource_manager.free_resources.assert_called_once_with(request)
     tc._gen_allgather.assert_not_called()
+
+
+def _profile_receive(
+    monkeypatch: pytest.MonkeyPatch, executor: PyExecutor, req: LlmRequest
+) -> tuple[KvCacheTransceiverV2, RxSession, Mock]:
+    """Observe a receive on its owner during the active profiler window."""
+    owner = _require_v2_transceiver(executor)
+    published = []
+
+    def admit(request: LlmRequest) -> None:
+        published.append(_published_receive(executor, request))
+
+    mock_kv_transport(monkeypatch, owner, "request_and_receive_async", admit)
+    select_kv(monkeypatch)
+    owner._kv_profiler = KvTransferProfiler(owner, "NIXL", 0)
+    owner.request_and_receive_async(req)
+    ((session, aux),) = published
+    return owner, session, aux
+
+
+@pytest.mark.parametrize("order", ["peer-only", "peer-first", "client-first"])
+def test_default_receive_traces_transport_cancel(
+    executor: PyExecutor, monkeypatch: pytest.MonkeyPatch, order: str
+) -> None:
+    """A default-profile peer cancel can fail the request after transport retirement."""
+    req = _request(1)
+    executor._fatal_error = None
+    executor.active_requests = [req]
+    owner = _require_v2_transceiver(executor)
+    owner._fp4_mla_bridge_enabled = False
+    with capture_cpu_event_names("trtllm::kv_transfer_") as names:
+        endpoint, session, aux = _profile_receive(monkeypatch, executor, req)
+        assert endpoint is owner
+        if order == "client-first":
+            _abort(executor, req)
+            executor._handle_canceled_requests()
+        assert session.cancel_local(by_peer=True) is (order != "client-first")
+        if order == "peer-first":
+            _abort(executor, req)
+        session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
+        session.process_aux_agent_result(0, AgentResult.SUCCESS)
+        executor.disagg.reap_gen_receives()
+        executor._handle_canceled_requests()
+        executor._flush_pending_transfer_responses()
+    if order == "peer-only":
+        (response,) = executor.await_responses(timeout=timedelta(0))
+        assert response.error_msg is not None
+    assert req.is_finished_due_to_cancellation is (order != "peer-only")
+    aux.free_slot.assert_called_once_with(0)
+    assert names == ["trtllm::kv_transfer_submit", "trtllm::kv_transfer_cancelled"]
+
+
+@pytest.mark.parametrize("peer_first", [True, False], ids=["peer-first", "client-first"])
+def test_profiled_fp4_receive_waits_for_both_writers(
+    executor: PyExecutor, monkeypatch: pytest.MonkeyPatch, peer_first: bool
+) -> None:
+    """Report a peer failure or clean cancellation only after KV and AUX have both drained."""
+    req = _request(1)
+    with capture_cpu_event_names("trtllm::kv_transfer_", "test::") as names:
+        owner, session, aux = _profile_receive(monkeypatch, executor, req)
+        assert session.cancel_local(by_peer=peer_first)
+        session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
+        assert owner.check_gen_transfer_status(0).cancelled_requests == []
+        aux.free_slot.assert_not_called()
+        with torch.profiler.record_function("test::last_writer"):
+            session.process_aux_agent_result(0, AgentResult.SUCCESS)
+        status = owner.check_gen_transfer_status(0)
+        assert status.cancelled_requests == [req]
+        assert status.completed_request_ids == status.error_request_ids == []
+        assert status.backend_failed_request_ids == ()
+        assert req.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+        assert owner.check_gen_transfer_status(0).cancelled_requests == []
+        aux.free_slot.assert_called_once_with(0)
+
+    terminal = "failed" if peer_first else "cancelled"
+    assert names == [
+        "trtllm::kv_transfer_submit",
+        "test::last_writer",
+        f"trtllm::kv_transfer_{terminal}",
+    ]
 
 
 @pytest.mark.parametrize("source", ["fail_admission", "record_recovery_failure"])

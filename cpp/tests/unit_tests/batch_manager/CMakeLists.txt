@@ -13,6 +13,21 @@
 # License for the specific language governing permissions and limitations under
 # the License.
 
+if(BUILD_PYT)
+  add_tllm_gtest(
+    kvOffloadProfilerTest
+    OWNER
+    batch-manager
+    SOURCES
+    kvOffloadProfilerTest.cpp
+    LINK_LIBRARIES
+    tllm::kv_cache
+    tllm::kv_cache_legacy
+    tllm::common_profiler_metadata
+    LABELS
+    "unit;batch-manager;gpu")
+endif()
+
 # Whole-archive keeps the poison listener's static registration in each test.
 add_library(tllm_kv_cache_test_support STATIC EXCLUDE_FROM_ALL
             kvCacheManagerV2PoisonCheck.cpp)
