@@ -209,6 +209,13 @@ class SymmetricMemoryAllGather(nn.Module):
                 self._symm_mem = None
                 return
 
+            from tensorrt_llm._torch.memory.monitor import providers
+
+            providers.register_component(
+                providers.SymmMemProvider,
+                self._symm_mem,
+                torch.cuda.current_device(),
+            )
             self.disabled = False
             logger.info(
                 f"SymmetricMemoryAllGather (MULTIMEM) initialized: "
