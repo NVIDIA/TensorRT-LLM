@@ -9,7 +9,7 @@ import torch
 from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._features import AdvancedFeature, MoeLoadBalancer
-from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+from tensorrt_llm._torch.modeling_v2._router_index import NoTarget, _check_encoder_features
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import archs
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import routing as routing_module
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.manifest import (
@@ -25,6 +25,7 @@ from tensorrt_llm.llmapi.llm_args import (
     LoraConfig,
     MoeLoadBalancerConfig,
     MTPDecodingConfig,
+    MultimodalConfig,
     PrefillCudaGraphBackend,
     TorchCompileConfig,
     TorchLlmArgs,
@@ -711,7 +712,35 @@ def test_allreduce_strategy_and_disabled_mm_encoder() -> None:
         settings={"media_config": {"vision_config": {}, "image_token_id": 1}},
         disable_mm_encoder=True,
     )
-    assert vlm_cls.__name__.endswith("ForConditionalGeneration")
+    assert vlm_cls.__name__.endswith("ForConditionalGenerationV2")
+
+
+def test_routed_v2_target_declares_multimodal_feature_gates() -> None:
+    target = _route(
+        QuantAlgo.MIXED_PRECISION,
+        4,
+        2,
+        settings={"media_config": {"vision_config": {}, "image_token_id": 1}},
+        disable_mm_encoder=True,
+    )
+    cases = [
+        (
+            MultimodalConfig(encoder_data_parallel_size=2),
+            "does not support encoder_data_parallel_size",
+        ),
+        (MultimodalConfig(vision_gpu_normalize=True), "vision_gpu_normalize"),
+        (
+            MultimodalConfig(encoder_attention_backend={"vision": "TRTLLM"}),
+            "attention backend cannot be changed",
+        ),
+    ]
+    for multimodal_config, match in cases:
+        config = ModelConfig(
+            pretrained_config=NemotronShortcutTextConfig(dtype=torch.bfloat16),
+            multimodal_config=multimodal_config,
+        )
+        with pytest.raises(NoTarget, match=match):
+            _check_encoder_features(config, target)
 
 
 @pytest.mark.parametrize(
