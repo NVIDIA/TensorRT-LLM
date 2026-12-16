@@ -6557,6 +6557,7 @@ class TestLongContextDemotionExact:
             mgr.kv_cache_map[req.py_request_id]  # the request now holds a cache
             if req.py_request_id in prepared_remaining:
                 req.context_remaining_length = prepared_remaining[req.py_request_id]
+                req.context_current_position = req.prompt_len - req.context_remaining_length
             return True
 
         mgr.prepare_context.side_effect = prepare
@@ -6615,12 +6616,12 @@ class TestLongContextDemotionExact:
 
     def test_probe_releases_a_request_over_a_cached_prefix(self):
         """A forked sub-agent: unseen conversation, so the router estimates the
-        whole prompt, but 9800 of its 10000 tokens are cached."""
-        sched, mgr = self._make(reused={0: 0, 1: 9_800}, prepared_remaining={1: 200})
+        whole prompt. The probe finds 9700 cached tokens and the claim gets 9800."""
+        sched, mgr = self._make(reused={0: 0, 1: 9_700}, prepared_remaining={1: 200})
         long_req, forked = self._req(0, 10_000, 10_000), self._req(1, 10_000, 10_000)
         out = sched.schedule_request([long_req, forked], set())
         assert ids(out.context_requests) == [1, 0]
-        assert forked.py_uncached_prefill_tokens == 200
+        assert forked.py_uncached_prefill_tokens == 300
         assert forked.context_chunk_size == 200
         assert long_req.context_chunk_size == 768  # leftover 824, rounded to the chunk unit
         # One probe per request: the second iteration reuses the refined estimates.
@@ -6726,13 +6727,22 @@ class TestLongContextDemotionExact:
         """context_demote_max_iters=0 sets no bound: the request stays demoted
         while short requests fill the budget, demoted at the door after its
         first prepare."""
-        sched, mgr = self._make(prepared_remaining={0: 10_000})
+        remaining = {0: 2000}
+        sched, mgr = self._make(prepared_remaining=remaining)
         lost = self._req(0, 10_000, 256)
         assert self._run_behind_full_budgets(sched, mgr, lost, 5) is None
-        assert lost.py_uncached_prefill_tokens == 10_000
+        assert lost.py_uncached_prefill_tokens == 2000
         assert sched._ctx_demote_skips == {0: 5}
         prepared = [c.args[0] for c in mgr.prepare_context.call_args_list]
         assert prepared.count(lost) == 1
+
+        # The deferred claim must be released so a retry can reuse a deeper prefix.
+        assert lost.py_request_id not in mgr.kv_cache_map
+        assert lost.context_current_position == 0
+        remaining[0] = 128
+        out = sched.schedule_request([lost], set())
+        assert ids(out.context_requests) == [0]
+        assert lost.context_chunk_size == 128
 
     def test_request_found_short_is_not_deferred(self):
         sched, _ = self._make(prepared_remaining={0: 512})

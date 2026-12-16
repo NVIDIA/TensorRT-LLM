@@ -119,6 +119,7 @@ from tensorrt_llm._torch.pyexecutor.config_utils import (
 from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_layout import has_state_layers
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDA_GRAPH_DUMMY_REQUEST_ID
 from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, DeviceCopyBuffer
+from tensorrt_llm._torch.pyexecutor.kv_cache.dkv import Dkv
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     PAGE_PRIORITY_DEFAULT,
     PAGE_PRIORITY_MIN,
@@ -5701,6 +5702,7 @@ def _branch_snapshot_manager(
     local_num_mamba_layers=1,
     periodic_snapshot_interval=0,
     additional_snapshot_offsets_from_end=None,
+    dkv_size: int = 1,
 ):
     """Bare V2 hybrid manager carrying only what branch snapshotting reads."""
     mgr = object.__new__(MambaHybridCacheManagerV2)
@@ -5708,6 +5710,9 @@ def _branch_snapshot_manager(
     mgr.is_estimating_kv_cache = False
     mgr.enable_block_reuse = enable_block_reuse
     mgr.tokens_per_block = tokens_per_block
+    if dkv_size > 1:
+        mgr.dkv = Dkv(dkv_size, 0, tokens_per_block, lambda obj: [obj] * dkv_size)
+        mgr._ledger_tokens_per_block = tokens_per_block * dkv_size
     mgr.local_num_mamba_layers = local_num_mamba_layers
     mgr.kv_cache_config = KvCacheConfig(
         enable_block_reuse=enable_block_reuse,
@@ -5774,15 +5779,39 @@ def test_branch_snapshot_uses_divergence_depth_not_page_pruned_depth():
     assert mgr._branch_snapshots_skipped_total == {}
 
 
-def test_branch_snapshot_point_is_aligned_down_to_tokens_per_block():
-    mgr = _branch_snapshot_manager(tokens_per_block=64)
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "ranks, fork, reused, expected",
+    [
+        (1, 200, 0, [192, 512]),
+        (2, 200, 0, [128, 512]),
+        (2, 256, 0, [256, 512]),
+        (2, 100, 0, []),  # No whole block before the fork.
+        (2, 200, 128, []),  # The shared block was already reused.
+    ],
+)
+def test_branch_snapshot_point_is_aligned_down_to_tokens_per_block(
+    ranks: int, fork: int, reused: int, expected: list[int]
+) -> None:
+    mgr = _branch_snapshot_manager(tokens_per_block=64, dkv_size=ranks)
     request = _fake_context_request(prompt_len=512)
-    kv_cache = _fake_reuse_match(divergence=200)
+    kv_cache = _fake_reuse_match(divergence=fork, reused=reused)
 
     mgr._record_branch_snapshot_point(request, kv_cache, num_lookup_tokens=511)
 
-    assert mgr._branch_snapshot_points == {1: 192}
-    assert request.expect_snapshot_points == [192, 512]
+    assert request.expect_snapshot_points == expected
+
+
+@pytest.mark.cpu_only
+def test_dkv_waiter_needs_a_complete_block_ahead_of_the_owner() -> None:
+    mgr = _branch_snapshot_manager(tokens_per_block=64, dkv_size=2)
+    mgr.kv_cache_map = {}
+    owner = _fake_context_request(prompt_len=512)
+    assert not mgr.request_prefix_snapshot(owner, 100)
+    assert mgr.request_prefix_snapshot(owner, 200)
+    assert owner.expect_snapshot_points == [128]
+    owner.context_current_position = 140
+    assert not mgr.request_prefix_snapshot(owner, 200)
 
 
 def test_branch_snapshot_skipped_when_whole_lookup_matched():

@@ -197,6 +197,7 @@ def test_quota_converters_scale_by_cp() -> None:
     assert KVCacheManagerV2._get_quota_from_max_tokens(m, 401) == 128 * 7
     # cp == 1 (non-helix) is the identity: no page rounding is applied.
     m1 = SimpleNamespace(
+        dkv=None,
         _has_cp_helix=False,
         _helix_cp_size=1,
         tokens_per_block=32,

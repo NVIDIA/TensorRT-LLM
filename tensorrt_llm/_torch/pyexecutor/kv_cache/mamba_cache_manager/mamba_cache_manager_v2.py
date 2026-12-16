@@ -2087,7 +2087,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         # Align down: tokens past a block boundary come from a partial-match
         # child rather than a confirmed shared prefix, and an unaligned commit
         # takes the partial-block snapshot path.
-        point = (divergence // self.tokens_per_block) * self.tokens_per_block
+        point = divergence - divergence % self._fork_alignment
         if point == 0:
             self._skip_branch_snapshot("aligned_to_zero")
             return

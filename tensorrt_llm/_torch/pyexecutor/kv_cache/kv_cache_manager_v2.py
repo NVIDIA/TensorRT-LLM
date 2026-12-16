@@ -176,6 +176,7 @@ from ..resource_manager import (
     scan_kv_buffer_for_invalid_values,
 )
 from ..scheduler import ScheduledRequests
+from .dkv import Dkv, check_dkv_snapshot_interval, make_dkv
 from .page_table import ByHead, PageTableSpec, Replicated, explicit_layer_specs, kv_dtype_name
 from .regions import RegionLayout, RegionProvider, lay_out_regions
 from .sparse_offload_memory import (
@@ -2590,6 +2591,8 @@ class KVCacheManagerV2(BaseResourceManager):
     # Staging rows per batch for recurrent-state snapshots taken inside the
     # forward (the GDN cache manager's in-forward snapshots); 0 = none.
     inforward_snapshot_rows: int = 0
+    # The group sharing this manager's target attention blocks.
+    dkv: Optional[Dkv] = None
     # Block width of a drafter whose layers share this manager, else 0.
     _shared_draft_block_width: int = 0
     # Deferred KvCache closes of finished generation-only requests (enable_deferred_close);
@@ -2839,6 +2842,7 @@ class KVCacheManagerV2(BaseResourceManager):
         draft_pool_fixes: bool = False,
         gen_completion_reservation: bool = False,
         guaranteed_no_evict: bool = False,
+        dkv: bool = False,
         **kwargs,
     ) -> None:
         # A donation started before this manager (remote_donor.start_donation) is owned from here and closed by
@@ -3039,13 +3043,14 @@ class KVCacheManagerV2(BaseResourceManager):
         self.num_kv_heads = num_kv_heads
         self.head_dim = head_dim
         self.tokens_per_block = tokens_per_block
-        # Helix super-block ledger: bookkeeping runs in GLOBAL tokens, one
-        # ledger block = cp_size physical pages (one per rank), while
-        # self.tokens_per_block stays the PHYSICAL kernel page size.
         self._has_cp_helix = mapping.has_cp_helix()
         self._helix_cp_rank = mapping.cp_rank if self._has_cp_helix else 0
         self._helix_cp_size = mapping.cp_size if self._has_cp_helix else 1
-        self._ledger_tokens_per_block = tokens_per_block * self._helix_cp_size
+        # DKV ranks process the same batch and keep request lengths global.
+        self.dkv = make_dkv(mapping, tokens_per_block) if dkv else None
+        # Helix and DKV store one physical block per rank in each logical ledger block.
+        kv_shard_size = self.dkv.size if self.dkv is not None else self._helix_cp_size
+        self._ledger_tokens_per_block = tokens_per_block * kv_shard_size
         if self._has_cp_helix:
             if kv_cache_config.enable_block_reuse and is_disagg:
                 raise ValueError(
@@ -3195,6 +3200,8 @@ class KVCacheManagerV2(BaseResourceManager):
                 "KV connector requires block-aligned reuse; disabling enable_partial_reuse"
             )
             self.enable_partial_reuse = False
+        if self.dkv is not None and not self.enable_partial_reuse:
+            check_dkv_snapshot_interval(kv_cache_config, self._ledger_tokens_per_block)
         # Mirror V1's KV reserve sizing (see V1 __init__ for rationale).
         self._kv_reserve_draft_tokens, self._generation_kv_capacity_headroom = (
             _get_generation_kv_capacity(
@@ -3291,7 +3298,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 self.event_manager = StreamingKVCacheEventManager(
                     kv_events_config,
                     data_parallel_rank=event_rank,
-                    block_size=self.tokens_per_block,
+                    block_size=self._ledger_tokens_per_block,
                     max_window_size=event_window_size,
                     mm_token_id_offset=vocab_size,
                 )
@@ -3871,6 +3878,19 @@ class KVCacheManagerV2(BaseResourceManager):
                 "Admission therefore reserves each request's offloaded history through its last "
                 "token, which admits fewer requests. Set kv_cache_config.host_cache_size to give "
                 "evicted pages a host tier."
+            )
+        if self.dkv is not None:
+            # A model can append draft layers after virtual target layers.
+            draft_layers = {self.layer_offsets[layer] for layer in self.draft_layer_ids}
+            target_layers = {
+                int(layer.layer_id)
+                for layer in config.layers
+                if isinstance(layer, AttentionLayerConfig)
+            } - draft_layers
+            self.dkv.life_cycles = tuple(
+                group
+                for group, layers in enumerate(self._layer_ids_by_group)
+                if not target_layers.isdisjoint(layers)
             )
         if self.event_manager is not None:
             self.event_manager.set_layer_group_window_sizes(
@@ -4848,15 +4868,20 @@ class KVCacheManagerV2(BaseResourceManager):
         ratio_sized_quota = max(quota - self._fixed_region_quota(), 0)
         return self._get_max_tokens_from_quota(int(ratio_sized_quota * max_util_for_resume))
 
+    @property
+    def _fork_alignment(self) -> int:
+        """Align DKV fork snapshots to whole ledger blocks even with partial reuse.
+
+        The radix tree skips partial matches at nodes with 32 or more children.
+        """
+        return self._ledger_tokens_per_block if self.dkv is not None else self.tokens_per_block
+
     def _get_max_tokens_from_quota(self, quota: int) -> float:
-        """Rank-local byte quota -> token capacity (GLOBAL tokens under helix)."""
+        """Convert the rank-local byte quota to global token capacity."""
         tokens = self._get_max_tokens_from_quota_impl(quota)
-        if self._has_cp_helix and not math.isinf(tokens):
-            # Floor to whole physical pages before scaling: a ledger block
-            # allocates one full page on every CP rank, so a partial
-            # trailing page in the rank-local budget is never usable.
-            tokens = int(tokens) // self.tokens_per_block * self.tokens_per_block
-            tokens *= self._helix_cp_size
+        if (self._has_cp_helix or self.dkv is not None) and not math.isinf(tokens):
+            # Only whole physical blocks can contribute to the shared ledger.
+            tokens = int(tokens) // self.tokens_per_block * self._ledger_tokens_per_block
         return tokens
 
     def _get_max_tokens_from_quota_impl(self, quota: int) -> float:
@@ -4888,11 +4913,9 @@ class KVCacheManagerV2(BaseResourceManager):
         return self.max_num_tokens + (quota - context_limit_quota) / generation_size_per_token
 
     def _get_quota_from_max_tokens(self, max_tokens: int) -> int:
-        """Token capacity (GLOBAL tokens under helix) -> rank-local byte quota."""
-        if self._has_cp_helix:
-            # Round up to whole ledger blocks first: allocation is page-
-            # granular on every rank, so a request of N global tokens costs
-            # ceil(N / ledger_tpb) full physical pages per rank.
+        """Convert global token capacity to the rank-local byte quota."""
+        if self._has_cp_helix or self.dkv is not None:
+            # Every ledger block costs one full physical block on each rank.
             blocks = -(-int(max_tokens) // self._ledger_tokens_per_block)
             max_tokens = blocks * self.tokens_per_block
         return self._get_quota_from_max_tokens_impl(max_tokens)
@@ -8124,7 +8147,7 @@ class KVCacheManagerV2(BaseResourceManager):
         divergence = kv_cache._get_num_reusable_tokens_before_pruning()
         reused = kv_cache.num_committed_tokens
         point = _swa_branch_snapshot_point(
-            divergence, num_lookup_tokens, reused, req.prompt_len, self.tokens_per_block
+            divergence, num_lookup_tokens, reused, req.prompt_len, self._fork_alignment
         )
         # A fresh lookup replaces the point of an earlier lookup of this request.
         # Points requested by waiting requests (request_prefix_snapshot) may
@@ -8191,7 +8214,8 @@ class KVCacheManagerV2(BaseResourceManager):
         chunk, or one grown under SWA scratch reuse whose forward was skipped)
         cannot end at the point any more.
         """
-        point = point // self.tokens_per_block * self.tokens_per_block
+        unit = self._fork_alignment
+        point = point // unit * unit
         allocated_end = owner.context_current_position
         kv_cache = self.kv_cache_map.get(owner.py_request_id)
         if kv_cache is not None:
@@ -13654,11 +13678,11 @@ class KVCacheManagerV2(BaseResourceManager):
           ``_context_reuse_tokens``, which owns the last-token exclusion and the
           draft lookahead that ``reuse_match_backoff`` adds as match evidence.
 
-        Returns None when block reuse is off, when the request has no tokens, or
-        when the first contributed block is not full -- there is no committed
-        block to key on yet.
+        Returns None without a full reusable block. DKV ranks can have
+        different local matches, so a local key cannot safely defer a request
+        for the group.
         """
-        if not self.enable_block_reuse:
+        if not self.enable_block_reuse or self.dkv is not None:
             return None
         tokens = self._context_reuse_tokens(req)
         # Length test rather than truthiness: on the C++ backend this is the
