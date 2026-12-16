@@ -129,18 +129,34 @@ def _manager(num_locality_domains, is_draft):
     return manager
 
 
-@pytest.mark.parametrize("target_domains, draft_domains", [(2, 1), (1, 2)])
-def test_draft_manager_with_a_different_domain_count_gets_a_valid_domain(
-    target_domains, draft_domains
-):
-    target = _manager(target_domains, is_draft=False)
-    draft = _manager(draft_domains, is_draft=True)
-    for request_id in range(4):
+@pytest.mark.parametrize("num_domains", [1, 2])
+def test_draft_manager_keeps_the_target_domain(num_domains):
+    target = _manager(num_domains, is_draft=False)
+    draft = _manager(num_domains, is_draft=True)
+    # Even ids: a placement keyed on the request id would put every request on domain 0.
+    for request_id, expected in zip((0, 2, 4, 6), (0, 1, 0, 1)):
         request = _request(request_id, target.pick_locality_domain())
-        assert target._request_locality_domain_id(request) == request.py_locality_domain_id
-        draft_domain = draft._request_locality_domain_id(request)
-        if draft_domains == 1:
-            assert draft_domain is None
-        else:
-            assert 0 <= draft_domain < draft_domains
-            assert draft._request_locality_domain_id(request) == draft_domain
+        target_domain = target._request_locality_domain_id(request)
+        assert target_domain == (expected if num_domains > 1 else None)
+        assert draft._request_locality_domain_id(request) == target_domain
+
+
+def test_localized_draft_manager_rejects_an_unplaced_request():
+    draft = _manager(2, is_draft=True)
+    with pytest.raises(AssertionError, match="must carry py_locality_domain_id"):
+        draft._request_locality_domain_id(_request(4, None))
+
+
+def test_draft_kv_cache_must_have_the_target_domain_count():
+    from tensorrt_llm._torch.pyexecutor._util import _require_draft_locality_domains
+
+    target = _manager(2, is_draft=False)
+    _require_draft_locality_domains(target, None)
+    _require_draft_locality_domains(target, _manager(2, is_draft=True))
+    _require_draft_locality_domains(Mock(), Mock())
+
+    # A manager other than KVCacheManagerV2 has one domain.
+    draft = Mock()
+    with pytest.raises(ValueError, match="1 locality domain"):
+        _require_draft_locality_domains(target, draft)
+    draft.shutdown.assert_called_once()

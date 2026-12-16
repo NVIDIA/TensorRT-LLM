@@ -34,6 +34,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace
@@ -218,6 +219,24 @@ protected:
         return config;
     }
 
+    static KVCacheManagerConfig makeLayersConfig(
+        int numLayers, std::vector<BufferConfig> const& buffers, size_t quota, bool enableLocalityDomains = true)
+    {
+        KVCacheManagerConfig config;
+        config.tokensPerBlock = 32;
+        GpuCacheTierConfig gpu{quota};
+        gpu.enableLocalityDomains = enableLocalityDomains;
+        config.cacheTiers.emplace_back(gpu);
+        for (int layerId = 0; layerId < numLayers; ++layerId)
+        {
+            AttentionLayerConfig layer;
+            layer.layerId = layerId;
+            layer.buffers = buffers;
+            config.layers.emplace_back(std::move(layer));
+        }
+        return config;
+    }
+
     static std::shared_ptr<KvCache> createOn(
         KvCacheManager& manager, std::optional<int> localityDomainId, TokenSpan inputTokens = {})
     {
@@ -375,25 +394,95 @@ TEST_F(KvCacheManagerV2MockLocalityTest, SlotIdDeterminesTheLocalityDomain)
     EXPECT_EQ(freeSlotsPerDomain(storage), freeBefore);
 }
 
-// A slot size with only a 16-byte power-of-two factor needs 2 MiB / 16 slots per chunk, about 16 GiB, so the
-// manager keeps one domain instead of stranding that much memory per domain.
-TEST_F(KvCacheManagerV2MockLocalityTest, OversizedChunkFallsBackToOneDomain)
+// A slot size with only a 16-byte power-of-two factor needs 2 MiB / 16 slots per chunk, about 16 GiB. Backing grows a
+// granule at a time, so the manager still keeps both domains.
+TEST_F(KvCacheManagerV2MockLocalityTest, LargeChunksKeepTwoDomains)
 {
-    auto makeConfig = [](size_t slotSize)
+    for (size_t const slotSize : {size_t{16384}, size_t{8191 * 16}})
     {
-        KVCacheManagerConfig config;
-        config.tokensPerBlock = 32;
-        GpuCacheTierConfig gpu{256ULL << 20};
-        gpu.enableLocalityDomains = true;
-        config.cacheTiers.emplace_back(gpu);
-        AttentionLayerConfig layer;
-        layer.layerId = 0;
-        layer.buffers.push_back(BufferConfig{"key", slotSize, std::nullopt});
-        config.layers.emplace_back(std::move(layer));
-        return config;
-    };
-    EXPECT_EQ(std::make_shared<KvCacheManager>(makeConfig(16384))->numLocalityDomains(), 2);
-    EXPECT_EQ(std::make_shared<KvCacheManager>(makeConfig(8191 * 16))->numLocalityDomains(), 1);
+        std::vector<BufferConfig> const buffers{BufferConfig{"key", slotSize, std::nullopt}};
+        EXPECT_EQ(std::make_shared<KvCacheManager>(makeLayersConfig(1, buffers, 256ULL << 20))->numLocalityDomains(), 2)
+            << slotSize;
+    }
+}
+
+// The chunks of a 61-layer target and its 1-layer draft are 1.1 GiB and 18 MiB. Both managers localize, so the draft
+// can keep the domain the target places each request on.
+TEST_F(KvCacheManagerV2MockLocalityTest, TargetAndDraftLayoutsGetTheSameDomainCount)
+{
+    std::vector<BufferConfig> const buffers{BufferConfig{"key", 36864, std::nullopt}};
+    auto target = std::make_shared<KvCacheManager>(makeLayersConfig(61, buffers, 1ULL << 30));
+    auto draft = std::make_shared<KvCacheManager>(makeLayersConfig(1, buffers, 64ULL << 20));
+    EXPECT_EQ(target->numLocalityDomains(), 2);
+    EXPECT_EQ(draft->numLocalityDomains(), 2);
+}
+
+// Small scale buffers beside the KV pool make the chunk 8192 slots, about 19 GiB, against a 1 GiB quota. Backing
+// grows a granule at a time, so the device gives up about the quota and not a chunk per domain.
+TEST_F(KvCacheManagerV2MockLocalityTest, LargeChunkBacksOnlyTheQuota)
+{
+    constexpr size_t kQuota = 1ULL << 30;
+    std::vector<BufferConfig> const buffers{
+        BufferConfig{"key", 36864, std::nullopt}, BufferConfig{"key_scale", 2304, std::nullopt}};
+    size_t freeBefore = 0;
+    size_t freeAfter = 0;
+    size_t total = 0;
+    ASSERT_EQ(cudaMemGetInfo(&freeBefore, &total), cudaSuccess);
+    auto manager = std::make_shared<KvCacheManager>(makeLayersConfig(61, buffers, kQuota));
+    ASSERT_EQ(cudaMemGetInfo(&freeAfter, &total), cudaSuccess);
+    ASSERT_EQ(manager->numLocalityDomains(), 2);
+
+    auto const& slotSizes = manager->storage().slotSize(PoolGroupIndex{0});
+    size_t const slotBytes = std::accumulate(slotSizes.begin(), slotSizes.end(), size_t{0});
+    ASSERT_GT(localityDomainChunkSlots(slotSizes, 2ULL << 20) * slotBytes, 16 * kQuota);
+    size_t const used = freeBefore > freeAfter ? freeBefore - freeAfter : 0;
+    EXPECT_LE(used, kQuota + (256ULL << 20));
+}
+
+// The 61-layer pool's chunk is 512 slots and each domain starts inside its first one. Growing a domain past the chunk
+// boundary and back keeps every slot on its domain.
+TEST_F(KvCacheManagerV2MockLocalityTest, DomainGrowsAndShrinksAcrossAChunkBoundary)
+{
+    auto manager = std::make_shared<KvCacheManager>(
+        makeLayersConfig(61, {BufferConfig{"key", 36864, std::nullopt}}, 1ULL << 30));
+    auto& storage = manager->storage();
+    PoolGroupIndex const pg{0};
+    LifeCycleId const lc{0};
+    auto const chunkSlots = static_cast<SlotCount>(localityDomainChunkSlots(storage.slotSize(pg), 2ULL << 20));
+    auto const initial = freeSlotsPerDomain(storage);
+    ASSERT_LT(initial[0], chunkSlots);
+    storage.expandPoolGroup(kHotLevel, pg, chunkSlots + initial[0], LocalityDomainId{0});
+
+    auto const grown = freeSlotsPerDomain(storage);
+    ASSERT_EQ(grown[0], chunkSlots + initial[0]);
+    for (LocalityDomainId domain{0}; domain < storage.numLocalityDomains(); ++domain)
+    {
+        auto slots = storage.newSlotsForPoolGroup(kHotLevel, pg, grown[domain.value()], {}, {}, domain);
+        for (auto& slot : slots)
+        {
+            ASSERT_EQ(storage.localityDomainOf(kHotLevel, lc, slot.slotId()), std::optional<LocalityDomainId>{domain});
+            storage.releaseSlot(lc, kHotLevel, std::move(slot));
+        }
+    }
+    storage.shrinkPoolGroup(kHotLevel, pg, initial[0], {}, LocalityDomainId{0});
+    EXPECT_EQ(freeSlotsPerDomain(storage), initial);
+}
+
+// An odd slot size makes a chunk 2^21 slots. A 4 MiB + 1 slot then pads the address space by about 24 TiB, and 343
+// layers of 4097 bytes pad page indices past the int32 range. Each fails construction with locality domains on and
+// builds with them off.
+TEST_F(KvCacheManagerV2MockLocalityTest, LayoutsThatCannotBeLocalizedFailConstruction)
+{
+    for (auto const& [numLayers, bufferSize] : std::vector<std::pair<int, size_t>>{{1, (4ULL << 20) + 1}, {343, 4097}})
+    {
+        std::vector<BufferConfig> const buffers{BufferConfig{"key", bufferSize, std::nullopt}};
+        EXPECT_THROW(
+            std::make_shared<KvCacheManager>(makeLayersConfig(numLayers, buffers, 256ULL << 20)), std::exception)
+            << numLayers << " layers";
+        EXPECT_EQ(std::make_shared<KvCacheManager>(makeLayersConfig(numLayers, buffers, 256ULL << 20, false))
+                      ->numLocalityDomains(),
+            1);
+    }
 }
 
 // One 16 KiB-slot pool, 2 MiB physical grains, two domains: the per-domain share is the raw

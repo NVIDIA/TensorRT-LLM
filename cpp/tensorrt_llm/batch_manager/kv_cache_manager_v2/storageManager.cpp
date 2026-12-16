@@ -145,6 +145,9 @@ bool isRemoteTier(CacheTierConfig const& tier) noexcept
     return std::holds_alternative<RemoteCacheTierConfig>(tier);
 }
 
+// Bound on the address space that localizing the GPU tier may add, a small share of the 47-bit user address range.
+constexpr size_t kMaxLocalityDomainAddressPadding = 16ULL << 40;
+
 //! A remote level's own split of its quota across layer groups (RemoteCacheTierConfig::poolRatio), normalized;
 //! nullopt where the level follows the hot level's ratio. Throws when the entry count is not one per layer group.
 std::optional<TypedVec<LifeCycleId, float>> remotePoolRatioOf(CacheTierConfig const& tier, LifeCycleId numLifeCycles)
@@ -394,25 +397,38 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     auto const& gpuTierConfig = std::get<GpuCacheTierConfig>(config.cacheTiers[kHotLevel]);
     size_t const gpuQuota = cacheTierQuota(config.cacheTiers[kHotLevel]);
     size_t const gpuTierGranularity = tierAllocationGranularity(CacheTier::GPU_MEM, gpuQuota);
+    // The count depends only on the device and the flag, so a target manager and its draft always agree on it.
     mNumLocalityDomains = resolveNumLocalityDomains(gpuTierConfig.enableLocalityDomains);
     if (mNumLocalityDomains > 1)
     {
-        // Each domain can strand up to one partial chunk per pool group. A slot size with a small power-of-two
-        // factor makes that chunk large; past this bound the split wastes more memory than locality is worth.
-        size_t chunkBytes = 0;
+        // A localized pool group hands each domain whole chunks of slot ids, a chunk being the fewest slots that fill
+        // whole granules in every pool. Backing still grows a granule at a time, so a large chunk costs no memory,
+        // but slot ids and address space are padded by one partial chunk per domain plus the round-up to whole
+        // chunks. A slot size with a small power-of-two factor makes that chunk large.
+        size_t const paddingChunks = static_cast<size_t>(mNumLocalityDomains) + 1;
+        size_t paddingBytes = 0;
+        TypedVec<PoolGroupIndex, size_t> slotIdBounds;
+        slotIdBounds.reserve(slotSizeLists.size());
         for (auto const& slotSizeList : slotSizeLists)
         {
-            chunkBytes += localityDomainChunkSlots(slotSizeList, gpuTierGranularity)
-                * std::accumulate(slotSizeList.begin(), slotSizeList.end(), size_t{0});
+            size_t const paddingSlots = paddingChunks * localityDomainChunkSlots(slotSizeList, gpuTierGranularity);
+            size_t const slotBytes = std::accumulate(slotSizeList.begin(), slotSizeList.end(), size_t{0});
+            paddingBytes += paddingSlots * slotBytes;
+            slotIdBounds.push_back(gpuQuota / slotBytes + paddingSlots);
         }
-        size_t const maxChunkBytes = std::max(gpuQuota / mNumLocalityDomains / 16, 64 * gpuTierGranularity);
-        if (chunkBytes > maxChunkBytes)
+        TLLM_CHECK_WITH_INFO(paddingBytes <= kMaxLocalityDomainAddressPadding,
+            "KVCacheManagerV2: locality domains need %zu GiB of address space padding for these slot sizes, above the "
+            "%zu GiB limit; disable enable_locality_domains for this model",
+            paddingBytes >> 30, kMaxLocalityDomainAddressPadding >> 30);
+        for (auto const& [bufferId, attr] : mBufferAttr)
         {
-            TLLM_LOG_WARNING(
-                "KVCacheManagerV2: locality domains disabled; the slot sizes need %zu MiB chunks per domain, above "
-                "the %zu MiB limit",
-                chunkBytes >> 20, maxChunkBytes >> 20);
-            mNumLocalityDomains = 1;
+            PoolGroupIndex const pg = hotLifeCycleGrouping[attr.lifeCycleId];
+            size_t const pagesPerSlot = slotSizeLists[pg].at(attr.poolIndex) / (attr.size / attr.expansion);
+            TLLM_CHECK_WITH_INFO(
+                slotIdBounds[pg] * pagesPerSlot <= static_cast<size_t>(std::numeric_limits<int>::max()),
+                "KVCacheManagerV2: locality domains pad layer %d's page indices past the int32 range (%zu slots of "
+                "%zu pages); disable enable_locality_domains for this model",
+                bufferId.layerId, slotIdBounds[pg], pagesPerSlot);
         }
     }
     mGpuPhysMemAllocator = std::make_unique<PooledPhysMemAllocator>(gpuTierGranularity, mNumLocalityDomains);

@@ -8,7 +8,8 @@ and is off by default.
 Consider enabling it for dense attention variants such as GQA and MLA at high batch sizes or high
 concurrency, where decode attention is bandwidth-bound. Leave it off for low concurrency or small decode
 batches, where splitting each step across the two domains costs more than it saves. Sparse attention models
-are not supported.
+are not supported, and a model whose KV cache layout cannot be split across the domains fails at startup
+with an error naming the limit.
 
 ```yaml
 enable_locality_domains: true
