@@ -20,9 +20,11 @@ from ..._router_index import (
     input_processor_for,
     moe_eplb_mode,
     recurrent_kv_cache_managers,
+    recurrent_state_dtypes,
     recurrent_state_specs,
     routes,
 )
+from . import archs
 from .deployment import check_vision_config
 from .expert_placement import placement_slots
 
@@ -59,14 +61,24 @@ _ONLINE_EPLB_LAYOUTS: dict[
 }
 
 
+def _device_memory_gib() -> float:
+    return torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory / 2**30
+
+
+def _fits_full_layouts(capability: tuple[int, int]) -> bool:
+    return capability != archs.SM_100 and (
+        capability != archs.SM_107 or _device_memory_gib() >= archs.MIN_FULL_LAYOUT_GIB
+    )
+
+
 @routes(NemotronShortcutTextConfig.causal_lm_architecture, has_builtin=False)
 def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int]) -> type:
     from tensorrt_llm._torch.pyexecutor.model_loader import effective_mamba_ssm_cache_dtype
 
     cfg = model_config.pretrained_config
     mapping = model_config.mapping
-    if compute_capability not in ((10, 0), (10, 3)):
-        raise NoTarget("The text decoder requires SM100 or SM103.")
+    if not archs.served(compute_capability):
+        raise NoTarget(f"The text decoder requires {archs.served_names()}.")
     if llm_args.attn_backend != "TRTLLM":
         raise NoTarget("Nemotron Shortcut requires attn_backend='TRTLLM'.")
     if llm_args.torch_compile_config is not None:
@@ -103,15 +115,31 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
     if model_config.torch_dtype != torch.bfloat16:
         raise NoTarget("The text decoder requires BF16 activations.")
     quant = model_config.quant_config.quant_algo
-    if compute_capability == (10, 0):
-        # With GB200 HBM weights need 2 ranks for NVFP4, 4 for MXFP8, and 8 (2x4) for BF16.
-        if quant is None and mapping.world_size < 8:
-            raise NoTarget("BF16 Nemotron Shortcut checkpoint requires eight GPUs (2x4) on SM100.")
+    if not _fits_full_layouts(compute_capability):
+        # With GB200 HBM, or on SM107 parts with less than MIN_FULL_LAYOUT_GIB, the
+        # checkpoint weights need two ranks for NVFP4 and four for MXFP8; SM100 runs
+        # BF16 only on eight GPUs (2x4).
+        min_gib = archs.MIN_FULL_LAYOUT_GIB
+        if quant is None:
+            if compute_capability == archs.SM_100:
+                if mapping.world_size < 8:
+                    raise NoTarget(
+                        "BF16 Nemotron Shortcut checkpoint requires eight GPUs (2x4) on SM100."
+                    )
+            else:
+                raise NoTarget(
+                    f"The BF16 Nemotron Shortcut checkpoint requires four SM103 or SM107 GPUs "
+                    f"with at least {min_gib} GiB of memory each."
+                )
         if quant == QuantAlgo.MXFP8 and mapping.world_size < 4:
-            raise NoTarget("The MXFP8 Nemotron Shortcut checkpoint requires four GPUs on SM100.")
+            raise NoTarget(
+                f"The MXFP8 Nemotron Shortcut checkpoint requires four GPUs on SM100 or on "
+                f"SM107 parts with less than {min_gib} GiB of memory."
+            )
         if quant == QuantAlgo.MIXED_PRECISION and mapping.world_size < 2:
             raise NoTarget(
-                "The NVFP4 Nemotron Shortcut checkpoint requires at least two GPUs on SM100."
+                f"The NVFP4 Nemotron Shortcut checkpoint requires at least two GPUs on SM100 or "
+                f"on SM107 parts with less than {min_gib} GiB of memory."
             )
     kv_quant = engine_kv_cache_quant_algo(model_config, llm_args)
     if kv_quant is not None and (
@@ -331,10 +359,10 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         if layout not in allowed:
             raise NoTarget(f"Unsupported BF16 text decoder mapping: {layout}.")
         if media:
-            from .bf16__sm_103__default.multimodal import ShortcutBf16ForConditionalGeneration
+            from .bf16__sm_10x__default.multimodal import ShortcutBf16ForConditionalGeneration
 
             return ShortcutBf16ForConditionalGeneration
-        from .bf16__sm_103__default.modeling import ShortcutBf16ForCausalLM
+        from .bf16__sm_10x__default.modeling import ShortcutBf16ForCausalLM
 
         return ShortcutBf16ForCausalLM
     if quant == QuantAlgo.MXFP8:
@@ -383,6 +411,20 @@ def input_processor(config: Any) -> type | None:
     from .multimodal import ShortcutInputProcessor
 
     return ShortcutInputProcessor
+
+
+@recurrent_state_dtypes(
+    NemotronShortcutTextConfig.model_type,
+    NemotronShortcutTextConfig.media_model_type,
+    architectures=(NemotronShortcutTextConfig.causal_lm_architecture,),
+)
+def recurrent_state_dtype(
+    pretrained_config: Any, requested_dtype: torch.dtype | None, stochastic_rounding: bool
+) -> torch.dtype:
+    """Use the requested or checkpoint cache dtype, defaulting to GDP's FP32 accumulation dtype."""
+    from tensorrt_llm._torch.pyexecutor.config_utils import resolve_ssm_cache_dtype
+
+    return requested_dtype or resolve_ssm_cache_dtype(pretrained_config) or torch.float32
 
 
 @recurrent_state_specs(NemotronShortcutTextConfig.causal_lm_architecture)

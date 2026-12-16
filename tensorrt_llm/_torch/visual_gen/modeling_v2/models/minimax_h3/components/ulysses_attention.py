@@ -168,6 +168,7 @@ def wrap_parallel_attention(
     async_ulysses: bool,
     runtime: H3AttentionRuntime | None = None,
     fused_qkv_epilogue: bool = False,
+    peer_write: bool = True,
 ) -> _TInner | H3UlyssesAttention:
     """Wrap an H3 attention adapter with Ulysses parallelism when ``ulysses_size > 1``.
 
@@ -179,6 +180,8 @@ def wrap_parallel_attention(
         runtime: Optional shared ``H3AttentionRuntime`` owning the async-Ulysses CUDA stream
             and the peer-write exchange of sync Ulysses.
         fused_qkv_epilogue: Whether the layer runs the fused QKV projection kernel.
+        peer_write: Whether a sync-Ulysses layer may use the peer-write exchange
+            (``pipeline_config["ulysses_peer_write"]``). False keeps the all-to-all exchange.
     """
     if visual_gen_mapping is None or visual_gen_mapping.ulysses_size == 1:
         return inner
@@ -191,7 +194,7 @@ def wrap_parallel_attention(
         return H3UlyssesAttention(
             inner, visual_gen_mapping.ulysses_group, stream=stream, async_ulysses=True
         )
-    if runtime is not None:
+    if runtime is not None and peer_write:
         # Imported here: the peer-write wrapper subclasses H3UlyssesAttention.
         from .ulysses_peer_write_attention import wrap_peer_write_attention
 

@@ -53,12 +53,20 @@ STAGED_TILES = 8
 STAGED_CHANNELS = 64
 
 
+def native_f32x2_pairs(device: int) -> bool:
+    """Whether ``device`` executes packed fp32 pair instructions (FADD2, FFMA2, FMUL2) natively:
+    the sm_100 family (compute capability 10.x: sm_100, sm_103, sm_107). Older architectures
+    reject them at compile time; sm_110 and sm_12x compile each one into two scalar
+    instructions, so this module uses the scalar transform there."""
+    return torch.cuda.get_device_capability(device)[0] == 10
+
+
 class _Pair:
     """The fp32 values of two channels in one 64-bit register pair. ``+`` and ``-`` are single
     packed instructions (FADD2) for both channels; ``k * pair`` with a Python constant ``k``
     stays pending (:class:`_Scaled`) until it meets a ``+`` or ``-``, which then emits one
     packed fma (FFMA2). :func:`bt_row` and :func:`at_row` are written with plain operators and run
-    on pairs unchanged."""
+    on pairs unchanged. Only for targets where :func:`native_f32x2_pairs` holds."""
 
     def __init__(self, v: Vector) -> None:
         self.v = v
@@ -171,14 +179,22 @@ class _SpatialTransformKernel:
 
 
 class InputTransformKernel(_SpatialTransformKernel):
-    def __init__(self, m: int, fp16_frames: bool, stacked: bool, staged: bool) -> None:
+    """The input transform for ``device``: F(4x4) runs on packed fp32 pairs where the device has
+    them natively, one channel at a time elsewhere."""
+
+    def __init__(self, device: int, m: int, fp16_frames: bool, stacked: bool, staged: bool) -> None:
         super().__init__(m, fp16_frames)
         self.stacked = stacked
         self.staged = staged
+        self.use_f32x2 = m == 4 and native_f32x2_pairs(device)
         self.window_cols = m * STAGED_TILES + 2
         # The staged m = 4 window (26 KB) fits 4 blocks per SM; ask ptxas for a register count
         # that fits 4 as well (64 registers), so shared memory stays the only occupancy limit.
-        self.min_blocks = 4 if staged and m == 4 else 0
+        # The scalar transform spills at 64 registers, so it asks for 3 blocks per SM.
+        if staged and m == 4:
+            self.min_blocks = 4 if self.use_f32x2 else 3
+        else:
+            self.min_blocks = 0
 
     @cute.jit
     def wrapper(
@@ -377,7 +393,7 @@ class InputTransformKernel(_SpatialTransformKernel):
         m, size = self.m, self.window_size
         for e2 in range(npairs):
             lo, hi = 2 * e2, 2 * e2 + 1
-            if m == 4:
+            if self.use_f32x2:
                 # The 6x6 transform on packed pairs: half the fp32 instructions (FFMA2, FADD2).
                 out = _separable_transform(
                     bt_row,
@@ -390,8 +406,9 @@ class InputTransformKernel(_SpatialTransformKernel):
                 )
                 halves = [[(o.lo, o.hi) for o in row] for row in out]
             else:
-                # F(2x2) is a few adds per value; scalar code keeps fewer registers live and
-                # measures faster.
+                # One channel at a time. F(2x2) needs only a few adds per value, and scalar code
+                # keeps fewer registers live and is faster there. F(4x4) uses this path on
+                # targets without native fp32 pairs.
                 out_lo = _separable_transform(
                     bt_row, m, size, [[vals[a][b][lo] for b in range(size)] for a in range(size)]
                 )
@@ -547,7 +564,7 @@ class OutputTransformKernel(_SpatialTransformKernel):
 def _input_kernel(device: int, m: int, fp16: bool, stacked: bool, staged: bool):
     from cutlass.cute.runtime import make_ptr
 
-    kernel = InputTransformKernel(m, fp16, stacked, staged)
+    kernel = InputTransformKernel(device, m, fp16, stacked, staged)
 
     def compile_fn():
         return cute.compile(

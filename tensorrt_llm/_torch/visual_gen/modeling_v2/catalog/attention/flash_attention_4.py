@@ -20,50 +20,10 @@ from tensorrt_llm.logger import logger
 
 from ._key_padding import KeyPadding
 
-
-def _install_flash_attn_tile_scheduler_compatibility() -> None:
-    """Preserve FA4's four-axis tile coordinates when CUTLASS replaces the base scheduler's three-axis accessor."""
-    try:
-        from flash_attn.cute import tile_scheduler
-    except (ImportError, OSError):
-        return
-    import cutlass.cute as cute
-    from cutlass.cutlass_dsl import Boolean, extract_mlir_values
-
-    work_tile_info = tile_scheduler.WorkTileInfo
-    if "__init__" in vars(work_tile_info):
-        return
-
-    def __init__(self, tile_idx: cute.Coord, is_valid_tile: Boolean) -> None:
-        self._tile_idx = tile_idx
-        self._is_valid_tile = Boolean(is_valid_tile)
-        self._tile_idx_num_values = None
-
-    def __extract_mlir_values__(self) -> list:
-        tile_idx_values = extract_mlir_values(self._tile_idx)
-        valid_values = extract_mlir_values(self._is_valid_tile)
-        self._tile_idx_num_values = len(tile_idx_values)
-        return tile_idx_values + valid_values
-
-    @cute.jit
-    def tile_idx(self) -> cute.Coord:
-        return self._tile_idx
-
-    @cute.jit
-    def is_valid_tile(self) -> Boolean:
-        return self._is_valid_tile
-
-    work_tile_info.__init__ = __init__
-    work_tile_info.__extract_mlir_values__ = __extract_mlir_values__
-    work_tile_info.tile_idx = property(tile_idx)
-    work_tile_info.is_valid_tile = property(is_valid_tile)
-
-
 _flash_attn_fwd_import_error = None
 try:
     with fa4_import_with_2cta_off():
         _flash_attn_fwd = load_flash_attn_cute_forward()
-    _install_flash_attn_tile_scheduler_compatibility()
 except (AttributeError, ImportError, OSError) as e:
     _flash_attn_fwd = None
     _flash_attn_fwd_import_error = e
@@ -91,7 +51,7 @@ def _install_fa4_2cta_hook() -> bool:
     with _fa4_hook_lock:
         if _fa4_hook_state:
             return _fa4_hook_state[0]
-        installed = False
+        reason = None
         try:
             version = importlib.metadata.version("flash-attn-4")
         except importlib.metadata.PackageNotFoundError:
@@ -122,12 +82,12 @@ def _install_fa4_2cta_hook() -> bool:
                     return original(is_fwd)
 
                 fa_utils._get_disable_2cta_default = _get_disable_2cta_default
-                installed = True
-        if not installed:
+        if reason is not None:
             logger.warning(
                 f"{reason}: two_cta=True has no effect, and every FA4 forward keeps the 2-CTA "
                 f"setting FA4 read at import ({FA_DISABLE_2CTA_ENV})."
             )
+        installed = reason is None
         _fa4_hook_state.append(installed)
         return installed
 
