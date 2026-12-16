@@ -502,9 +502,13 @@ def moe_eplb_mode(config: "ModelConfig") -> Optional[str]:
 
 def _check_encoder_features(config: "ModelConfig", target: type) -> None:
     """Match the requested multimodal features to the routed encoder declarations."""
+    from ..models.modeling_multimodal_mixin import MultimodalModelMixin
     from .multimodal import MultimodalModelForCausalLM
 
-    if not issubclass(target, MultimodalModelForCausalLM) or config.mm_encoder_only:
+    is_composite = issubclass(target, MultimodalModelForCausalLM)
+    if (
+        not is_composite and not issubclass(target, MultimodalModelMixin)
+    ) or config.mm_encoder_only:
         return
     mm_config = config.multimodal_config
     if mm_config is None:
@@ -517,12 +521,17 @@ def _check_encoder_features(config: "ModelConfig", target: type) -> None:
     if config.disable_mm_encoder:
         return
     if mm_config.encoder_cuda_graph:
-        unsupported = mm_config.encoder_cuda_graph.keys() - {
-            getattr(spec.cls, "encoder_cuda_graph_modality", None)
-            for name, spec in target.mm_encoder_specs.items()
-            if getattr(config.pretrained_config, f"{name}_config", config.pretrained_config)
-            is not None
-        }
+        supported_modalities = (
+            {
+                getattr(spec.cls, "encoder_cuda_graph_modality", None)
+                for name, spec in target.mm_encoder_specs.items()
+                if getattr(config.pretrained_config, f"{name}_config", config.pretrained_config)
+                is not None
+            }
+            if is_composite
+            else {getattr(target, "encoder_cuda_graph_modality", None)}
+        )
+        unsupported = mm_config.encoder_cuda_graph.keys() - supported_modalities
         if unsupported:
             raise NoTarget(
                 f"{target.__name__} does not support encoder_cuda_graph for {sorted(unsupported)}"
@@ -536,15 +545,21 @@ def _check_encoder_features(config: "ModelConfig", target: type) -> None:
             raise NoTarget(str(error)) from error
     if mm_config.vision_gpu_normalize and not target.supports_vision_gpu_normalize:
         raise NoTarget(f"{target.__name__} does not support multimodal_config.vision_gpu_normalize")
-    if mm_config.encoder_side_stream_max_ahead > 0 and any(
-        getattr(spec.cls, "multimodal_data_device_paths", None) is None
-        for spec in target.mm_encoder_specs.values()
-    ):
-        raise NoTarget(
-            "multimodal_config.encoder_side_stream_max_ahead="
-            f"{mm_config.encoder_side_stream_max_ahead}; {target.__name__} has an encoder without "
-            "multimodal_data_device_paths for side-stream prefetch"
+    if mm_config.encoder_side_stream_max_ahead > 0:
+        missing_device_paths = (
+            any(
+                getattr(spec.cls, "multimodal_data_device_paths", None) is None
+                for spec in target.mm_encoder_specs.values()
+            )
+            if is_composite
+            else getattr(target, "multimodal_data_device_paths", None) is None
         )
+        if missing_device_paths:
+            raise NoTarget(
+                "multimodal_config.encoder_side_stream_max_ahead="
+                f"{mm_config.encoder_side_stream_max_ahead}; {target.__name__} has an encoder without "
+                "multimodal_data_device_paths for side-stream prefetch"
+            )
 
 
 def modeling_v2_resolve(config: "ModelConfig", llm_args: "TorchLlmArgs") -> Optional[type]:

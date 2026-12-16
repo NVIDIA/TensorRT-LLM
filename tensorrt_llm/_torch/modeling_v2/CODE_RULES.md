@@ -10,10 +10,11 @@ Modeling V2 works and how to add a family or a ModelCore.
 Modeling V2 implements models for specific deployments. Its goals are
 performance, flexibility and isolation between models. Performance comes first.
 The rules are the design patterns that serve these goals, written so that a pull
-request can be checked against them. They cover five code layers (routing,
-ModelCore, Target, op and kernel), two kinds of tests (unit tests and accuracy
-tests), and the user-facing support matrix. Each layer section names where its
-code is. The README's [Code layout](README.md#code-layout) shows the directories.
+request can be checked against them. They cover six code layers (routing,
+ModelCore, Target, op, kernel and multimodal composite), two kinds of tests
+(unit tests and accuracy tests), and the user-facing support matrix. Each layer
+section names where its code is. The README's [Code layout](README.md#code-layout)
+shows the directories.
 
 ## When the rules apply
 
@@ -86,7 +87,11 @@ A rule break falls into one of three cases:
   `_WAIVED_ACCURACY_TARGETS` for ModelCores without accuracy tests,
   `_NO_CI_STAGE` for unit tests that no CI stage can run, and
   `_CONFINED_DYNAMIC_IMPORTS` for dynamic imports that CI test selection cannot
-  read but that stay inside one ModelCore.
+  read but that stay inside one ModelCore. A fourth table,
+  `_LEGACY_MULTIMODAL_MIXIN_TARGETS` in
+  `tests/unittest/_torch/multimodal/conformance/test_runtime_features.py`, holds
+  pre-existing routed `MultimodalModelMixin` targets not yet migrated to
+  `MultimodalModelForCausalLM`.
 - For any other rule break, the pull request description names the break and
   gives the reason. The model owner decides.
 
@@ -98,8 +103,8 @@ comments easy to find:
 # MV2-EXCEPTION(<layer>): <why the code is written this way>
 ```
 
-`<layer>` is one of `routing`, `modelcore`, `target`, `op`, `kernel`,
-`unit-test` and `accuracy-test`. Do not mark every exception. A mark explains
+`<layer>` is one of `routing`, `modelcore`, `multimodal`, `target`, `op`,
+`kernel`, `unit-test` and `accuracy-test`. Do not mark every exception. A mark explains
 the reason for a choice; it does not make an unlisted rule break allowed.
 
 Two things are never allowed:
@@ -434,6 +439,67 @@ and needs no `MV2-EXCEPTION` comment. The cases seen so far:
   says why they are not merged. When the original gets a bug fix, the copy does
   not.
 
+## Multimodal composite
+
+**Code.** Routed multimodal composites (`*ForConditionalGenerationV2`), their
+encoder towers under `models/<family>/`, and their input processors.
+
+**Purpose.** Keep every routed multimodal target wired into the shared mixin
+runtime, router feature validation, and CPU conformance suite. Prevent silent
+encoder slow paths and unrecorded P0 feature gaps.
+
+**Rules**
+
+- A routed multimodal target inherits `MultimodalModelForCausalLM` instead of
+  inheriting `MultimodalModelMixin` directly. Direct inheritance skips
+  `MultimodalModelForCausalLM.__init_subclass__` registration checks and
+  `test_v2_runtime_features` conformance. Any base that defines `__setattr__`
+  (such as `nn.Module` or a decoder class) before `MultimodalModelMixin` also
+  shadows `MultimodalModelMixin.__setattr__` and breaks
+  `_encoder_dp_configured`.
+- Every routed multimodal composite appears in `_v2_composites()` and passes
+  `tests/unittest/_torch/multimodal/conformance/test_runtime_features.py`.
+- The input processor declares exact per-item output lengths
+  (`output_embedding_lengths` and `input_partitions`), placeholder positions,
+  and stable media hashes. Without them, media KV reuse, encoder caching, and
+  item scheduling stay off even when the composite passes all class rules.
+- `text_embedding_layer` exposes `.weight` so encoder data parallelism and
+  embedding dtype queries work without crashing.
+- Encoder towers follow the Target, Op, and Kernel rules. Pack images and video
+  frames into ragged fused attention rather than per-item Python loops with
+  manual eager softmax.
+- Enabling an encoder tower does not disable the decoder's fast paths on
+  text-only steps, for example prefill CUDA graphs. When a target cannot keep
+  those fast paths, record the exception and reason in the pull request
+  description. Record them also in the model's row of the table in
+  `README.md#multimodal-targets`.
+- List every tensor moved with `.to(device)` inside `encode_multimodal_inputs`
+  in `multimodal_data_device_paths` so side-stream prefetch avoids pageable H2D
+  syncs.
+- Record every disabled P0 multimodal feature from the P0 table in
+  `README.md#multimodal-targets` on the composite, its towers, or its
+  processor. Include both flagged features (`supports_encoder_cache`,
+  `supports_mm_encoder_item_scheduling`, `supports_mm_encoder_data_parallel`,
+  `supports_multimodal_breakable_cuda_graph`) and unflagged features (such as
+  uint8 media, media KV-cache reuse, or M-RoPE prefill-to-decode handoff).
+  Record each reason in the pull request description and in the composite's
+  row of the per-model table in `README.md#multimodal-targets`.
+
+**Allowed exceptions**
+
+- Pre-existing targets listed in `_LEGACY_MULTIMODAL_MIXIN_TARGETS` in
+  `tests/unittest/_torch/multimodal/conformance/test_runtime_features.py` until
+  migrated to `MultimodalModelForCausalLM`. Do not add new targets to that
+  table.
+
+**Not an exception**
+
+- Setting `supports_encoder_cache = False` when media hashing,
+  `input_partitions`, and exact `output_embedding_lengths` are already wired,
+  without naming the reason in the pull request description.
+- Keeping a per-frame Python loop with manual eager attention in a merged V2
+  encoder tower without an explicit reason in the pull request description.
+
 ## Unit tests
 
 **Code.** `tests/unittest/_torch/modeling_v2/`.
@@ -529,6 +595,10 @@ in the stage that fits its cost and its value.
   and GPU architectures are not features. Each ModelCore's case covers its own
   parallel layout and GPU architecture. If a ModelCore serves several layouts
   or architectures, the model owner decides which get a case.
+- A newly routed multimodal target commits an accuracy reference for each
+  modality it serves before merge, for example `references/mmmu.yaml` for
+  image. Backfilling existing targets without a reference is out of scope for
+  unrelated pull requests.
 - Each case appears in only one CI stage.
 
 **Suggestions**
