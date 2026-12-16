@@ -14,7 +14,7 @@ By NVIDIA TensorRT LLM Team
 
 ## Abstract
 
-In a 901-frame Cosmos3-Nano-Sim-Bimanual generation run on one NVIDIA B300, the Wan variational autoencoder (VAE) decoder accounted for nearly half of the measured GPU activity. WinoVAE accelerates the Wan 2.2 TI2V-5B VAE used by Cosmos3 in TensorRT LLM VisualGen by fusing memory passes and applying Winograd filtering to suitable layers. It also folds nearest-neighbor upsampling followed by a 3 × 3 convolution into phase-specific 2 × 2 filters. FP16 intermediates and optimized interpolation points control rounding error. With the released four-step checkpoint, WinoVAE reduced median end-to-end generation time from **20.49 to 14.09 seconds (31.2%)** on the same GPU.
+In a 901-frame Cosmos3-Nano-Sim-Bimanual generation run on one NVIDIA B300, the Wan variational autoencoder (VAE) decoder accounted for nearly half of the measured GPU activity. WinoVAE accelerates the Wan 2.2 TI2V-5B VAE used by Cosmos3 in TensorRT LLM VisualGen by fusing memory passes and applying Winograd filtering to suitable layers. It also folds nearest-neighbor upsampling followed by a 3 × 3 convolution into phase-specific 2 × 2 filters. FP16 intermediates and optimized interpolation points control rounding error. With the released four-step checkpoint and guardrails disabled in both runs, WinoVAE reduced median end-to-end generation time from **20.49 to 14.09 seconds (31.2%)** on the same GPU.
 
 ## Contents
 
@@ -442,7 +442,7 @@ On B300, WinoVAE is **3.53× faster for decode** and **3.24× faster for encode*
 
 ### End-to-end generation latency on B300
 
-On one B300, WinoVAE reduced the median time to generate 901 frames at 832 × 480 from **20.49 to 14.09 seconds**, a **31.2% reduction**. Both runs used the released Cosmos3-Nano-Sim-Bimanual checkpoint and four-step schedule, identical inputs, and transformer CUDA graphs. The baseline streamed the stock BF16 Wan VAE through a benchmark adapter with the same chunk boundaries and output handoff as WinoVAE. For each backend, we timed five generation runs after two warmups. [Measurement notes](../media/winovae/measurement_notes.md#sim-bimanual-generation)
+On one B300, WinoVAE reduced the median time to generate 901 frames at 832 × 480 from **20.49 to 14.09 seconds**, a **31.2% reduction**. Both runs used the released Cosmos3-Nano-Sim-Bimanual checkpoint and four-step schedule, identical inputs, and transformer CUDA graphs. Guardrails were disabled in both runs. The baseline streamed the stock BF16 Wan VAE through a benchmark adapter with the same chunk boundaries and output handoff as WinoVAE. For each backend, we timed five generation runs after two warmups. [End-to-end benchmark script](../media/winovae/bench_sim_bimanual.py) · [Measurement notes](../media/winovae/measurement_notes.md#run-the-paired-benchmark)
 
 A separate GPU profile of the same workload shows decoder activity falling from **9.63 to 2.41 seconds** over 114 calls. Convolution and its transforms fell from 3.93 to 1.75 seconds while their share of decoder activity rose from 40.8% to 72.6%. One conditioning-frame encode took 5.07 ms with BF16 Wan VAE and 2.16 ms with WinoVAE. The decode savings account for most of the end-to-end improvement.
 

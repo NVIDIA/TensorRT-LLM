@@ -21,6 +21,25 @@ For BF16 Wan VAE the benchmark adapted the stock encoder and decoder to the same
 
 On one B300 SXM6 AC on Mon 14 Dec 2026, the benchmark ran two warmup and five timed `VisualGen.generate` calls per backend. Timing includes output transfer to the caller and excludes model loading and video-file encoding. BF16 Wan VAE samples ranged from 20.466 to 20.513 s and WinoVAE samples from 14.069 to 14.133 s. Median busy SM clocks were 1530 and 1492 MHz respectively under a 1100 W cap. The power cap engaged for more than 99% of busy samples in each run.
 
+### Run the paired benchmark
+
+Download the benchmark script and run it from a CUDA-enabled checkout at the revision above with one B300 visible. Use a local copy of the pinned checkpoint and the checkout's `cosmos3-nano-sim-1gpu.yaml` configuration. The BF16 adapter is installed only in the benchmark's worker process. [End-to-end benchmark script](bench_sim_bimanual.py)
+
+To run the comparison on a public 901-frame clip, use `agibot_mixed_028_bulk_seed2026` from the model card's mixed-action example. Save that manifest row as `request.json`, resize the initial image to 832 × 480 as `first_frame.png`, and save the supplied action trajectory as `actions.json`. The published timings above used a different AgiBot clip with the same resolution and frame count. [Public mixed-action example](https://huggingface.co/nvidia/Cosmos3-Nano-Sim-Bimanual/blob/4c7a39edfaca8f5572286690d78a093238745c26/README.md#usage-example)
+
+```bash
+for backend in winovae bf16_wan; do
+  TRTLLM_DISABLE_COSMOS3_GUARDRAILS=1 python /path/to/bench_sim_bimanual.py \
+    --backend "$backend" \
+    --checkpoint /path/to/Cosmos3-Nano-Sim-Bimanual \
+    --config examples/visual_gen/configs/cosmos3-nano-sim-1gpu.yaml \
+    --request request.json --image first_frame.png --actions actions.json \
+    --output "sim-bimanual-$backend"
+done
+```
+
+Each process writes per-run wall times to `samples.jsonl` and prints the median over five timed runs after two warmups.
+
 ### GPU profile
 
 One separate matched capture per backend ran on a second B300 SXM6 AC on Tue 15 Dec 2026 using the same inputs, source, and checkpoint. Decoder totals sum CUPTI kernel and memory activity within 114 decoder calls and end before pixel formatting and host handoff. The total includes overlapping activity, which accounts for less than 3 ms per decode. The generation run profile includes decode, output handoff, the conditioning encode, and remaining GPU activity. These sums have a different denominator from the unprofiled wall-time measurements.
