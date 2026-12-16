@@ -496,11 +496,6 @@ class NVLinkOneSided(Communication):
                 hidden_size and dtype.
         """
         super().__init__(mapping)
-        if mapping.has_cp_helix():
-            raise ValueError(
-                "NVLinkOneSided does not support Helix context parallelism because "
-                "its MNNVL communicator covers only the tensor-parallel group"
-            )
 
         if self.mapping.world_size != self.ep_size:
             raise RuntimeError("Currently NVLinkOneSided only supports pure EP for MoE.")
