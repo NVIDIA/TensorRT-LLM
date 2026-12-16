@@ -20,7 +20,6 @@ from dataclasses import dataclass
 
 import pytest
 import torch
-import yaml
 from defs import conftest
 from defs.common import venv_check_call
 from defs.conftest import skip_pre_blackwell
@@ -451,15 +450,17 @@ def test_visual_gen_api_walkthrough(_visual_gen_deps, llm_root, llm_venv):
 
 
 @skip_pre_blackwell
-def test_wan_t2v_example(_visual_gen_deps, llm_root, llm_venv, tmp_path):
+def test_wan_t2v_example(_visual_gen_deps, llm_root, llm_venv):
     """Run examples/visual_gen/models/wan_t2v.py with NVFP4 config end-to-end.
 
-    Reuse the shared ``configs/wan2.2-t2v-fp4-1gpu.yaml`` configuration. Require
-    the pre-quantized checkpoint instead of dynamically quantizing the
-    original checkpoint.
+    Reuse the shared ``configs/wan2.2-t2v-fp4-1gpu.yaml`` configuration. Prefer
+    the pre-quantized checkpoint, falling back to dynamic quantization of the
+    original checkpoint when it is unavailable.
     """
     scratch_space = conftest.llm_models_root()
     model_subpath = WAN22_A14B_NVFP4_MODEL_SUBPATH
+    if not os.path.isdir(os.path.join(scratch_space, model_subpath)):
+        model_subpath = WAN22_T2V_MODEL_SUBPATH
     model_path = os.path.join(scratch_space, model_subpath)
     assert os.path.isdir(model_path), (
         f"Model not found: {model_path} "
@@ -476,14 +477,6 @@ def test_wan_t2v_example(_visual_gen_deps, llm_root, llm_venv, tmp_path):
     )
     assert os.path.isfile(script_path), f"Example script not found: {script_path}"
     assert os.path.isfile(config_path), f"Config not found: {config_path}"
-
-    # Let the static checkpoint supply its quantization metadata.
-    with open(config_path) as config_file:
-        config = yaml.safe_load(config_file)
-    config.pop("quant_config", None)
-    config_path = str(tmp_path / "wan-t2v-static.yaml")
-    with open(config_path, "w") as config_file:
-        yaml.safe_dump(config, config_file)
 
     venv_check_call(
         llm_venv,

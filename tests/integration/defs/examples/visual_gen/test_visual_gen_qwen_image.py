@@ -361,6 +361,47 @@ def test_qwen_image_layered_lpips_against_golden(tmp_path):
     _assert_lpips_below_threshold(score, QWEN_IMAGE_LAYERED_LPIPS_THRESHOLD)
 
 
+def test_qwen_image_example(_visual_gen_deps, llm_root, llm_venv):
+    """Run examples/visual_gen/models/qwen_image.py with FP8 config end-to-end.
+
+    Validates that the Qwen-Image example script and
+    ``configs/qwen-image-fp8-1gpu.yaml`` work together as documented. Uses the
+    local Qwen-Image checkpoint and the shared FP8 blockwise dynamic-quant config.
+    """
+    model_path = get_checkpoint(QWEN_IMAGE_MODEL_SUBPATH)
+    model_index_path = os.path.join(model_path, "model_index.json")
+    assert os.path.isfile(model_index_path), (
+        f"Qwen-Image checkpoint is incomplete: {model_path} (missing {model_index_path})"
+    )
+
+    out_dir = os.path.join(
+        llm_venv.get_working_directory(), "visual_gen_output", "qwen_image_example"
+    )
+    os.makedirs(out_dir, exist_ok=True)
+    output_path = os.path.join(out_dir, "qwen_image_output.png")
+
+    script_path = os.path.join(llm_root, "examples", "visual_gen", "models", "qwen_image.py")
+    config_path = os.path.join(
+        llm_root, "examples", "visual_gen", "configs", "qwen-image-fp8-1gpu.yaml"
+    )
+    assert os.path.isfile(script_path), f"Example script not found: {script_path}"
+    assert os.path.isfile(config_path), f"Config not found: {config_path}"
+
+    venv_check_call(
+        llm_venv,
+        [
+            script_path,
+            "--model",
+            model_path,
+            "--visual_gen_args",
+            config_path,
+            "--output_path",
+            output_path,
+        ],
+    )
+    assert os.path.isfile(output_path), f"Example did not produce output at {output_path}"
+
+
 def test_qwen_image_layered_example(_visual_gen_deps, tmp_path, llm_root, llm_venv):
     """Run examples/visual_gen/models/qwen_image_layered.py end-to-end."""
     model_path = get_checkpoint(QWEN_IMAGE_LAYERED_MODEL_SUBPATH)
@@ -433,47 +474,6 @@ def test_qwen_image_layered_example(_visual_gen_deps, tmp_path, llm_root, llm_ve
             output_path,
         ],
     )
-
-
-def test_qwen_image_example(_visual_gen_deps, llm_root, llm_venv):
-    """Run examples/visual_gen/models/qwen_image.py with FP8 config end-to-end.
-
-    Validates that the Qwen-Image example script and
-    ``configs/qwen-image-fp8-1gpu.yaml`` work together as documented. Uses the
-    local Qwen-Image checkpoint and the shared FP8 blockwise dynamic-quant config.
-    """
-    model_path = get_checkpoint(QWEN_IMAGE_MODEL_SUBPATH)
-    model_index_path = os.path.join(model_path, "model_index.json")
-    assert os.path.isfile(model_index_path), (
-        f"Qwen-Image checkpoint is incomplete: {model_path} (missing {model_index_path})"
-    )
-
-    out_dir = os.path.join(
-        llm_venv.get_working_directory(), "visual_gen_output", "qwen_image_example"
-    )
-    os.makedirs(out_dir, exist_ok=True)
-    output_path = os.path.join(out_dir, "qwen_image_output.png")
-
-    script_path = os.path.join(llm_root, "examples", "visual_gen", "models", "qwen_image.py")
-    config_path = os.path.join(
-        llm_root, "examples", "visual_gen", "configs", "qwen-image-fp8-1gpu.yaml"
-    )
-    assert os.path.isfile(script_path), f"Example script not found: {script_path}"
-    assert os.path.isfile(config_path), f"Config not found: {config_path}"
-
-    venv_check_call(
-        llm_venv,
-        [
-            script_path,
-            "--model",
-            model_path,
-            "--visual_gen_args",
-            config_path,
-            "--output_path",
-            output_path,
-        ],
-    )
-    assert os.path.isfile(output_path), f"Example did not produce output at {output_path}"
 
 
 def test_qwen_image_edit_example(_visual_gen_deps: Any, llm_root: str, llm_venv: Any) -> None:
