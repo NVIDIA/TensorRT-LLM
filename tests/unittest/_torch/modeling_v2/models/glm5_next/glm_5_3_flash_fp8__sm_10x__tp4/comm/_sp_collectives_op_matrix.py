@@ -331,6 +331,95 @@ def check_is_valid_rejects_what_the_kernels_cannot_take() -> None:
         raise AssertionError("is_valid accepted a step larger than its blocks")
 
 
+def _vocab_shard(rank: int, spec: dict, seed: int) -> torch.Tensor:
+    """Rank ``rank``'s ``[rows, shard]`` vocabulary shard: BF16 over 20 binades, or FP32 with every bit pattern's
+    worth of mantissa."""
+    gen = torch.Generator(device="cuda").manual_seed(seed * 6007 + rank + 1)
+    shape = (spec["rows"], spec["shard"])
+    if spec["dtype"] == torch.bfloat16:
+        return _wide(shape, gen)
+    return torch.randn(shape, generator=gen, device="cuda") * 7.0
+
+
+def _vocab(spec: dict, seed: int) -> None:
+    op = entries.sp_vocab_allgather
+    local = _vocab_shard(RANK, spec, seed)
+    with validating(op):
+        out = op(local, spec["out_dtype"], WORKSPACE, GROUP, PG)
+    ref = op.reference([_vocab_shard(r, spec, seed) for r in range(WORLD)], spec["out_dtype"])
+    _bitwise(out, ref, f"vocabulary gather {spec} seed {seed} vs reference")
+    nccl = op(local, spec["out_dtype"], None, GROUP, PG)
+    _bitwise(out, nccl, f"vocabulary gather {spec} seed {seed} vs NCCL")
+
+
+def check_vocab_gather_cells() -> None:
+    """Every vocabulary-gather cell, two seeds, bitwise against the column concatenation and the NCCL path."""
+    for cell in entries.sp_vocab_allgather.CELLS:
+        for seed in (0, 1):
+            _vocab(cell.spec, seed)
+
+
+def check_vocab_gather_row_counts() -> None:
+    """Decode steps of 1 to 9 requests' draft rows and MTP-3 target rows, and a block past the workspace (NCCL)."""
+    for rows in (*range(1, 10), 64, 96):
+        _vocab(dict(rows=rows, shard=38720, dtype=torch.bfloat16, out_dtype=torch.bfloat16), rows)
+        _vocab(
+            dict(rows=4 * rows, shard=38720, dtype=torch.bfloat16, out_dtype=torch.float32), rows
+        )
+    too_big = WORKSPACE.region_words * 4 // (WORLD * 38720 * 2) + 1
+    _vocab(dict(rows=too_big, shard=38720, dtype=torch.bfloat16, out_dtype=torch.float32), 5)
+
+
+def check_vocab_gather_cuda_graph_replay() -> None:
+    """A decode step's gathers (the widened target logits, then three draft gathers) captured once beside a
+    sequence-parallel all-gather and replayed on new inputs, eager calls of other shapes between the replays."""
+    op = entries.sp_vocab_allgather
+    target = dict(rows=8, shard=38720, dtype=torch.bfloat16, out_dtype=torch.float32)
+    draft = dict(rows=2, shard=38720, dtype=torch.bfloat16, out_dtype=torch.bfloat16)
+    hidden = dict(rows=2, num_rows=8, row_shape=(4096,), dtype=torch.bfloat16)
+    t = _vocab_shard(RANK, target, 60)
+    d = _vocab_shard(RANK, draft, 60)
+    x = _block(RANK, hidden, 60)
+
+    def body():
+        return (
+            op(t, torch.float32, WORKSPACE, GROUP, PG),
+            entries.sp_allgather(x, 8, WORKSPACE, GROUP, PG),
+            *(op(d, torch.bfloat16, WORKSPACE, GROUP, PG) for _ in range(3)),
+        )
+
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        body()
+    torch.cuda.current_stream().wait_stream(side)
+    torch.cuda.synchronize()
+    dist.barrier(group=HOST_GROUP)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        outs = body()
+    for seed in (61, 62, 63):
+        t.copy_(_vocab_shard(RANK, target, seed))
+        d.copy_(_vocab_shard(RANK, draft, seed))
+        x.copy_(_block(RANK, hidden, seed))
+        graph.replay()
+        _vocab(dict(rows=3, shard=38720, dtype=torch.bfloat16, out_dtype=torch.float32), seed)
+        torch.cuda.synchronize()
+        _bitwise(
+            outs[0],
+            op.reference([_vocab_shard(r, target, seed) for r in range(WORLD)], torch.float32),
+            f"replayed target gather seed {seed}",
+        )
+        _bitwise(
+            outs[1],
+            entries.sp_allgather.reference([_block(r, hidden, seed) for r in range(WORLD)], 8),
+            f"replayed all-gather seed {seed}",
+        )
+        ref_d = op.reference([_vocab_shard(r, draft, seed) for r in range(WORLD)], torch.bfloat16)
+        for k in range(3):
+            _bitwise(outs[2 + k], ref_d, f"replayed draft gather {k} seed {seed}")
+
+
 CHECKS = (
     check_allgather_cells,
     check_reducescatter_cells,
@@ -341,6 +430,9 @@ CHECKS = (
     check_interleaves_with_nccl,
     check_inputs_the_workspace_does_not_hold_take_nccl,
     check_is_valid_rejects_what_the_kernels_cannot_take,
+    check_vocab_gather_cells,
+    check_vocab_gather_row_counts,
+    check_vocab_gather_cuda_graph_replay,
 )
 
 

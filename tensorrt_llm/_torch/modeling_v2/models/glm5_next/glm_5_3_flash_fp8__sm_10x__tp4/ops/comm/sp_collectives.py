@@ -16,6 +16,9 @@ the flags of its share and finishes it locally.
   ring reduce-scatter (ring ``0 1 2 3``).
 * FFN-input gather: the all-gather of a rank's FP8 rows, their K-block-major 1 x 128 scales and its router logits,
   each pushed from where the quantizer and the router wrote it and copied out into the layout the GEMMs read.
+* vocabulary gather: the all-gather of every rank's vocabulary shard of the same rows (the LM head's logits), copied
+  out side by side in rank order, ``[rows, 4 * shard]``, BF16 or widened to FP32 on the way. A copy: bitwise the
+  NCCL all-gather followed by the rank-major interleave (and ``.float()``).
 
 Flags and epochs: CTA ``c`` of rank ``s`` publishes by storing the call's epoch + 1 into flag ``[s][c]`` of each
 peer after a system-scope fence; CTA ``c`` of the peer waits until its flags ``[q][c]`` reach that value. The epoch
@@ -72,6 +75,20 @@ def _grid(rows: int, block_bytes: int) -> int:
     if block_bytes <= SMALL_BLOCK_BYTES:
         return SMALL_GRID
     return ODD3_GRID if rows // (rows & -rows) == 3 else GRID
+
+
+#: The vocabulary gather's 16-byte vectors per CTA loop iteration and warps, and the bytes of a block per CTA: the
+#: decode steps' blocks are 77 KB per row of BF16 logits, so a few CTAs carry one row and the flags they exchange
+#: stay few.
+VOCAB_VECTORS = 512
+VOCAB_WARPS = 8
+VOCAB_CTA_BYTES = 16 << 10
+VOCAB_MIN_GRID = 8
+
+
+def _vocab_grid(block_bytes: int) -> int:
+    """CTAs of a vocabulary gather: a function of the block's bytes only, the same on every rank."""
+    return max(VOCAB_MIN_GRID, min(GRID, block_bytes // VOCAB_CTA_BYTES))
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -430,6 +447,88 @@ def _ffn_gather_kernel(
     _finish(ctrl, epoch, grid)
 
 
+@triton.jit
+def _place(
+    src,
+    out,
+    d1,
+    d2,
+    d3,
+    lo,
+    hi,
+    col,
+    SHARD: tl.constexpr,
+    VB: tl.constexpr,
+    WIDEN: tl.constexpr,
+    PEER_WRITTEN: tl.constexpr,
+    PUSH: tl.constexpr,
+):
+    """Words ``[lo, hi)`` of a ``[rows, SHARD]`` word block into columns ``[col * SHARD, (col + 1) * SHARD)`` of the
+    ``[rows, WORLD * SHARD]`` result ``out``: the words themselves, or with ``WIDEN`` each word's two BF16 as two FP32
+    (``out`` is then FP32). With ``PUSH`` the words also go to ``d1``, ``d2`` and ``d3`` at their block offsets.
+    ``SHARD`` is a multiple of 4, so no 16-byte vector straddles two rows."""
+    lane = tl.arange(0, 4)[None, :]
+    for off in range(lo, hi, VB * 4):
+        word0 = off + tl.arange(0, VB) * 4
+        valid = word0 < hi
+        o = word0[:, None] + lane
+        m = valid[:, None] & (lane < 4)
+        if PEER_WRITTEN:
+            v = tl.load(src + o, mask=m, cache_modifier=".cg")
+        else:
+            v = tl.load(src + o, mask=m)
+        if PUSH:
+            tl.store(d1 + o, v, mask=m)
+            tl.store(d2 + o, v, mask=m)
+            tl.store(d3 + o, v, mask=m)
+        row = word0 // SHARD
+        dst0 = tl.multiple_of(word0 + row * ((_WORLD - 1) * SHARD) + col * SHARD, 4)
+        if WIDEN:
+            w_lo, w_hi = _bf16_pair(v)
+            values = tl.reshape(tl.join(w_lo, w_hi), [VB, 8])
+            eight = tl.arange(0, 8)[None, :]
+            tl.store(out + (2 * dst0[:, None] + eight), values, mask=valid[:, None] & (eight < 8))
+        else:
+            tl.store(out + (dst0[:, None] + lane), v, mask=m)
+
+
+@triton.jit(do_not_specialize=["rows"])
+def _vocab_gather_kernel(
+    src,  # int32 words of this rank's shard, [rows, SHARD]
+    out,  # the result: [rows, WORLD * SHARD] int32 words, or with WIDEN [rows, 2 * WORLD * SHARD] FP32
+    base,
+    p1,
+    p2,
+    p3,
+    ctrl,
+    rank,
+    rows,
+    region_words,
+    SHARD: tl.constexpr,
+    WIDEN: tl.constexpr,
+    VB: tl.constexpr,
+    NT: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    grid = tl.num_programs(0)
+    epoch = tl.load(ctrl, volatile=True)
+    region = _DATA_OFFSET + (epoch & 1) * region_words
+    target = epoch + 1
+    n = rows * SHARD
+    lo, hi = _share(pid, n, grid)
+    slot = region + rank * n
+    _place(src, out, p1 + slot, p2 + slot, p3 + slot, lo, hi, rank, SHARD, VB, WIDEN, False, True)
+    tl.debug_barrier()
+    flag = rank * _MAX_GRID + pid
+    _publish(p1 + flag, p2 + flag, p3 + flag, target, NT)
+    _wait_peers(base, rank, pid, target)
+    for k in tl.static_range(1, 4):
+        s = (rank + k) % _WORLD
+        peer = base + region + s * n
+        _place(peer, out, peer, peer, peer, lo, hi, s, SHARD, VB, WIDEN, True, False)
+    _finish(ctrl, epoch, grid)
+
+
 # --------------------------------------------------------------------------------------------------------------------
 # Workspace
 # --------------------------------------------------------------------------------------------------------------------
@@ -491,6 +590,14 @@ class SpWorkspace:
             0 < rows <= self.max_rows
             and 0 < row_bytes <= self.max_row_bytes
             and row_bytes % 16 == 0
+        )
+
+    def holds(self, block_bytes: int) -> bool:
+        """Whether every rank's block of ``block_bytes`` bytes, whatever its rows, fits a region."""
+        return (
+            0 < block_bytes
+            and block_bytes % 16 == 0
+            and WORLD * block_bytes <= 4 * self.region_words
         )
 
     def args(self) -> tuple:
@@ -859,6 +966,118 @@ class SpGatherFfnInputs(OpWrapper):
         assert logits is None or logits.shape[0] == rows
 
 
+def _nccl_vocab_gather(
+    local: torch.Tensor, group: List[int], process_group: Optional[object]
+) -> torch.Tensor:
+    rows = local.shape[0]
+    stacked = allgather(local.contiguous(), None, group, process_group)
+    return stacked.view(WORLD, rows, -1).transpose(0, 1).reshape(rows, -1)
+
+
+class SpVocabAllgather(OpWrapper):
+    """Every rank's vocabulary shard of the same rows, side by side in rank order: ``local`` is this rank's
+    ``[rows, shard]`` block (columns ``[rank * shard, (rank + 1) * shard)`` of the vocabulary), the result is a new
+    ``[rows, 4 * shard]`` tensor in ``out_dtype``, the same on every rank. ``out_dtype`` is ``local``'s dtype, or
+    FP32 for a BF16 ``local`` (the widened logits). The same collective rules as ``SpAllgather``. Blocks the
+    workspace does not hold (or no workspace, or shard rows that are no whole 16-byte vectors) take the NCCL
+    all-gather, the rank-major interleave and the cast.
+    """
+
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="one decode request's draft logits: one BF16 row of the 38720-entry shard",
+            spec=dict(rows=1, shard=38720, dtype=torch.bfloat16, out_dtype=torch.bfloat16),
+        ),
+        Cell(
+            why="one decode request's MTP-3 target logits, widened: four rows",
+            spec=dict(rows=4, shard=38720, dtype=torch.bfloat16, out_dtype=torch.float32),
+        ),
+        Cell(
+            why="28 decode requests' target logits, widened: 112 rows, the CTAs' shares cross rows",
+            spec=dict(rows=112, shard=38720, dtype=torch.bfloat16, out_dtype=torch.float32),
+        ),
+        Cell(
+            why="16 requests' draft logits, BF16",
+            spec=dict(rows=16, shard=38720, dtype=torch.bfloat16, out_dtype=torch.bfloat16),
+        ),
+        Cell(
+            why="the FP32 head (lm_head_output_dtype float32): FP32 shards",
+            spec=dict(rows=8, shard=38720, dtype=torch.float32, out_dtype=torch.float32),
+        ),
+        Cell(
+            why="a shard of 8 entries, the narrowest whole vector",
+            spec=dict(rows=3, shard=8, dtype=torch.bfloat16, out_dtype=torch.float32),
+        ),
+    )
+
+    note = """
+    A copy: bitwise against the rank-order column concatenation, which is the NCCL all-gather followed by the
+    rank-major interleave (and the exact BF16 -> FP32 cast). CUDA-graph behavior as ``SpAllgather``; the launch
+    configuration depends on the block's bytes only.
+    """
+
+    def __call__(
+        self,
+        local: torch.Tensor,
+        out_dtype: torch.dtype,
+        workspace: Optional[SpWorkspace],
+        group: List[int],
+        process_group: Optional[object] = None,
+    ) -> torch.Tensor:
+        rows, shard = local.shape
+        widen = out_dtype != local.dtype
+        block_bytes = rows * shard * local.element_size()
+        if not (
+            workspace is not None
+            and local.is_cuda
+            and local.is_contiguous()
+            and local.data_ptr() % 16 == 0
+            and (shard * local.element_size()) % 16 == 0
+            and local.element_size() in (2, 4)
+            and (not widen or (local.dtype == torch.bfloat16 and out_dtype == torch.float32))
+            and workspace.holds(block_bytes)
+        ):
+            return _nccl_vocab_gather(local, group, process_group).to(out_dtype)
+        out = local.new_empty((rows, WORLD * shard), dtype=out_dtype)
+        _vocab_gather_kernel[(_vocab_grid(block_bytes),)](
+            local.view(-1).view(torch.int32),
+            out if widen else out.view(-1).view(torch.int32),
+            *workspace.args(),
+            rows,
+            workspace.region_words,
+            SHARD=shard * local.element_size() // 4,
+            WIDEN=widen,
+            VB=VOCAB_VECTORS,
+            NT=32 * VOCAB_WARPS,
+            num_warps=VOCAB_WARPS,
+        )
+        return out
+
+    def reference(
+        self,
+        local: Sequence[torch.Tensor],
+        out_dtype: torch.dtype,
+        workspace: Optional[SpWorkspace] = None,
+        group: Optional[List[int]] = None,
+        process_group: Optional[object] = None,
+    ) -> torch.Tensor:
+        """The rank-order concatenation along the columns, cast. The collective exception: ``local`` is every
+        rank's shard in rank order; the other arguments are ignored."""
+        return torch.cat(list(local), dim=1).to(out_dtype)
+
+    def is_valid(
+        self,
+        local: torch.Tensor,
+        out_dtype: torch.dtype,
+        workspace: Optional[SpWorkspace],
+        group: List[int],
+        process_group: Optional[object] = None,
+    ) -> None:
+        assert len(group) == WORLD, f"the op serves {WORLD} ranks, got {len(group)}"
+
+
 sp_allgather = SpAllgather()
 sp_reducescatter = SpReducescatter()
 sp_gather_ffn_inputs = SpGatherFfnInputs()
+sp_vocab_allgather = SpVocabAllgather()
