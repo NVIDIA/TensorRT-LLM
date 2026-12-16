@@ -16,6 +16,7 @@ l0_cpu:
   tests:
   - unittest/_torch/sampler
   - unittest/_torch/modeling_v2/models/minimax_m3/test_collective_launcher_cleanup.py
+  - unittest/_torch/pyexecutor/test_pp_paused_requests.py
   # MiniMax-M3.1-Flash Rubin tp2ctx target: its device-free (cpu_only) tests.
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp2ctx
   - disaggregated/test_aiperf_gate.py::test_fires_on_error_storm
