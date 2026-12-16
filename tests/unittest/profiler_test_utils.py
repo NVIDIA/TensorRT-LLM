@@ -17,7 +17,7 @@
 import ast
 import json
 import math
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -34,6 +34,29 @@ def select_regions(monkeypatch: pytest.MonkeyPatch, *regions: "ProfilerRegion") 
     from tensorrt_llm import _profiler
 
     monkeypatch.setattr(_profiler, "_CUSTOM_REGIONS", frozenset(regions))
+
+
+def mock_profiler(monkeypatch: pytest.MonkeyPatch, on_record: Callable[[str, str], None]) -> None:
+    """Report each scope name and its encoded arguments to the test callback."""
+
+    @contextmanager
+    def record(name: str, args: str = "") -> Iterator[None]:
+        on_record(name, args)
+        yield
+
+    monkeypatch.setattr(torch.autograd, "_profiler_enabled", lambda: True)
+    monkeypatch.setattr(torch.profiler, "record_function", record)
+
+
+@contextmanager
+def capture_cpu_event_names(*prefixes: str) -> Iterator[list[str]]:
+    """Populate the list with matching CPU event names when the profiler stops."""
+    names: list[str] = []
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+        yield names
+    names.extend(
+        event.name for event in profile.events() if not prefixes or event.name.startswith(prefixes)
+    )
 
 
 @contextmanager

@@ -14,11 +14,15 @@ limitations under the License. -->
 
 # Correlated KV transfer profiler events
 
-Select `kv` in `TLLM_PROFILE_CUSTOM_REGIONS` before starting a process, and
-start a PyTorch profiler session on the emitting thread with an execution-trace
-observer and shape recording. An observer alone does not enable custom scopes;
-the metadata fields appear in the execution trace, not the Chrome export. KV profiling
-does not start a profiler or change runtime profiling endpoints. See the
+Set `TLLM_PROFILE_CUSTOM_REGIONS` before starting the process.
+The value `kv` replaces the default selection. Use
+`workflow,mpi,nccl,nanobind,kv` to keep the defaults and add KV events.
+
+Start a PyTorch profiler session on each thread that emits events.
+Attach an `ExecutionTraceObserver` to retain `kv.*` fields in the execution
+trace. Shape recording is optional. The observer alone cannot enable custom
+scopes. The built-in profiling windows export marker names and CPU durations
+to Chrome traces without the `kv.*` fields. See the
 [shared metadata contract](profiler-metadata.md) for process-start selection,
 supported metadata types, `TRTLLM1` framing, and observational error behavior.
 
@@ -33,13 +37,13 @@ When KV is disabled, the factory returns the original transceiver unchanged.
 | `trtllm::kv_transfer_sync` | CPU scope around a blocking receive call. |
 | `trtllm::kv_transfer_complete` | Correlated observation of a completed transfer. |
 | `trtllm::kv_transfer_failed` | Correlated observation of failure or authoritative admission rejection. |
-| `trtllm::kv_transfer_cancelled` | Correlated observation of safe cancellation or successful transceiver shutdown. |
+| `trtllm::kv_transfer_cancelled` | Correlated observation of safe cancellation. |
 
 Submit scopes measure CPU admission, not asynchronous fabric duration. The
 zero-work terminal markers indicate when a caller observes retirement; the
 gap from submit to terminal can include scheduling and polling delays. It is
-not a GPU-kernel interval or precise network-transfer timer. A blocking
-receive scope includes waiting, followed by its observed terminal marker.
+not a GPU-kernel interval or precise network-transfer timer. A synchronous
+receive call can return without waiting if a sibling owns the receive.
 
 ## Identity and metadata
 
@@ -51,26 +55,37 @@ different domains do not imply the same observation.
 
 `kv.transfer_id` is the disaggregated request ID when present, otherwise the
 peer context request ID, otherwise the local request ID. Zero is valid.
-The status ID follows the existing owner: Python uses its disaggregated
-local handle; C++ uses the native request ID. A peer context ID is not a
-replacement local status ID. Correlate terminal and submit payloads using
-the identity fields together with role, direction, rank and event order;
-request reuse begins a new local observation.
+`kv.request_id_scope` is `run` for an explicit disaggregated ID and `process`
+for either fallback. Only join events across workers when they belong to
+the same run and use a run-scoped ID. Python V2 also reports the local
+instance UUID in `kv.instance`. The C++ binding does not expose this UUID.
 
-Terminal event names distinguish `complete`, `failed`, and `cancelled`;
-there is no separate outcome field in the payload.
-The transceiver owns its status-ID domain through `status_request_id`;
-new backends supply that method rather than inheriting a type-based guess.
+The default `status_request_id` returns `req.request_id`, which the C++
+runtime uses. Python V2 overrides it to return its disaggregated handle.
+A peer context ID cannot replace a local status ID. Correlate events by
+identity, role, direction, rank and event order. Request reuse starts a new
+observation.
 
-Metadata is encoded lazily only for an active scope, then cached for that
-observation's terminal. Prompt length reflects the first active metadata
-extraction, not necessarily factory construction or submission when the
-profiler was inactive. Submissions made without an active profiler are not admitted to correlation
-bookkeeping. A later profiling window therefore does not invent submit events
-for transfers admitted before that window. Later chunks of an open V2
-send produce no new submit marker. Candidates that share one V2 receive
-share one event pair, including while rank information is pending. Both
-events use the first candidate's metadata, even if a sibling retires the receive.
+Terminal event names distinguish `complete`, `failed`, and `cancelled`.
+The payload has no separate outcome field.
+
+A successful receive completion includes `kv.transfer_bytes` when the
+runtime exposes the rank-local KV byte count. Zero is a valid size.
+Sum these counts across receiving ranks. Submit, send, failed and cancelled
+events omit the field.
+
+The profiler caches the common metadata when an active scope first needs it.
+`kv.prompt_tokens` records `req.prompt_len` at that time. With Helix context
+parallelism, each generation rank counts only its local prompt slice.
+KV admission diagnostics use the request total from `total_input_len_cp`
+when available.
+
+The profiler ignores submissions outside an active window. Opening
+a window cannot create a submit event for an earlier admission. Later
+chunks of an open V2 send produce no new submit marker. Candidates that
+share an asynchronous V2 receive share one event pair, even while rank
+information is pending. Both events use the first candidate's metadata,
+even if a sibling retires the receive.
 Changing the environment does not reconfigure a running process.
 
 ## Ownership, cancellation and limits
@@ -83,44 +98,55 @@ reuse, diagnostics, and shutdown behavior.
 
 Python sends expose precise opt-in terminal outcomes at their existing safe
 retirement boundary, including cancellations omitted from ordinary status
-lists or folded into bridge errors. This bounded table contains no request
-references and is removed as observations retire. A retired boolean alone
-does not identify an outcome. A deadline that forces send cancellation
-produces `failed` when the send retires.
+lists or folded into bridge errors. The bounded table stores no request
+references. The profiler removes entries as observations retire.
+A retired boolean alone does not identify an outcome. A deadline that
+forces send cancellation produces `failed` when the send retires.
 
-Python receives use the transport outcome in `cancelled_requests`.
+For Python receives, `cancel_request` can emit the terminal marker when
+direct or group cancellation completes. Group cancellation requires
+agreement across ranks. Polling can also report the transport outcome
+through `cancelled_requests`.
 On the default profile, a peer cancellation without failure evidence
 produces `cancelled`. The coordinator can still fail the request if the
 client did not cancel it.
 
-With C++ in-flight cancellation, the profiler waits for terminal status.
-A native error status produces `cancelled` for an accepted send cancellation
+When `TRTLLM_DISAGG_ENABLE_INFLIGHT_CANCEL` is enabled and the runtime
+advertises in-flight cancellation support, the profiler waits for terminal
+status after an accepted cancellation.
+A C++ error status produces `cancelled` for an accepted send cancellation
 or a requested receive cancellation. A peer can accept a receive cancellation
 even when the local rank refuses it. Explicit failures and timeouts take
 precedence over cancellation. A completed transfer still produces `complete`.
-The native send status cannot distinguish a peer-only cancellation from a
+The C++ send status cannot distinguish a peer-only cancellation from a
 failure when the local rank refused cancellation. The profiler reports
-`failed` in that case. Without in-flight cancellation, a successful
-cancellation retires immediately.
+`failed` in that case. In the default C++ mode, a successful
+`cancel_request` emits the terminal marker immediately.
 
 A refused cancellation emits no terminal by itself.
 Duplicate submissions still reach the backend but do not duplicate an
-existing observation. Terminal records are removed independently by
-direction; stale status IDs cannot re-emit a retired marker.
+existing observation. The profiler removes each direction's terminal
+record independently. Stale status IDs cannot trigger a second marker.
 
 Admission exceptions are not automatically safe-release evidence. Python's
 authoritative ownership predicate keeps partially admitted observations
-pending until retirement. Native admission can be unknown; after an
-exception the adapter holds only a weak request observation. Its expiry
+pending until retirement. If C++ admission remains unknown after an
+exception, the adapter holds only a weak request observation. Its expiry
 removes profiling bookkeeping without emitting a terminal or releasing
-native resources. Non-weak-referenceable unknown requests lose observation
+C++ resources. Non-weak-referenceable unknown requests lose observation
 immediately. A distinct request reusing the same direction/status ID also
 discards the older uncertain observation: numeric outcomes cannot distinguish
 those generations. This does not release resources or emit a terminal marker.
 These cases may therefore have a submit marker without a
 terminal. The original exception always remains the caller's outcome.
-Refused or raising shutdown retains pending observations for retry;
-successful shutdown emits cancellation and clears them.
+
+If shutdown raises, the profiler retains pending observations for retry.
+After successful shutdown, it preserves known send outcomes. When V2 confirms
+release, the profiler reports pending send failures as `failed` and other
+unsettled transfers as `cancelled`. The C++ runtime cannot confirm release
+at shutdown, so the profiler drops pending observations without a marker.
+Shutdown markers require an active profiler on the calling thread. The
+executor does not start one for shutdown.
 
 Profiling costs include admitted-transfer bookkeeping, status lookup, callbacks, and
 active encoding. These CPU markers do not promise per-replay Python events
