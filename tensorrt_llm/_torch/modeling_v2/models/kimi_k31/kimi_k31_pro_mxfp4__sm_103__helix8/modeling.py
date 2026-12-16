@@ -3715,17 +3715,25 @@ class K31MoE(nn.Module):
                 routed_in = self._routed_projection(hidden_states, self.routed_expert_down_proj)
             return self.routed_experts(routed_in, router_logits)
 
+        shared_reduce = self.shared_experts.down_proj.all_reduce
+
         def _shared_output():
-            """The shared expert's (reduced) output."""
-            return self.shared_experts.low_m_forward(identity)
+            """The shared expert's output: this rank's partial where it reduces (the all-reduce runs below, after
+            the routed one), else the whole output."""
+            if shared_reduce is None:
+                return self.shared_experts.low_m_forward(identity)
+            return self.shared_experts.down_proj(
+                self.shared_experts.low_m_gate_up_act(identity), reduce=False
+            )
 
         # Shared experts depend only on the block input, so overlap their GEMMs
         # with the routed dispatch/expert/combine chain. Multi-stream engages
         # only under CUDA graphs; otherwise both branches run in order on the
-        # default stream. The shared-expert MLP includes its output all-reduce on
-        # the auxiliary stream. The final join includes the shared all-reduce, so it
-        # precedes the routed all-reduce: concurrent collectives on different
-        # streams can corrupt SYMM_MEM all-reduce state.
+        # default stream. The shared all-reduce is not issued on the auxiliary
+        # stream: there it races the routed experts' first GEMM for the SMs, so
+        # the ranks push at different times. A rank that pushes early spins in
+        # the collective beside its own expert GEMM until the last rank pushes,
+        # falls behind, and every rank then waits for it at the routed all-reduce.
         routed_out, shared_out = maybe_execute_in_parallel(
             _routed_output,
             _shared_output,
@@ -3743,8 +3751,20 @@ class K31MoE(nn.Module):
             self.routed_expert_norm.weight,
             float(self.routed_expert_norm.variance_epsilon),
         )
-        routed_out = self._routed_projection(routed_latent, self.routed_expert_up_proj)
-        return routed_out, shared_out
+        if shared_reduce is None:
+            return self._routed_projection(routed_latent, self.routed_expert_up_proj), shared_out
+        # The shared all-reduce (the same GEMM and collective as ``low_m_forward``'s) beside the up projection. Every
+        # rank enters it in step, right after the routed all-reduce, and the fork waits for that one: the two
+        # collectives never run at once (concurrent collectives on different streams can corrupt SYMM_MEM all-reduce
+        # state).
+        return maybe_execute_in_parallel(
+            lambda: self._routed_projection(routed_latent, self.routed_expert_up_proj),
+            lambda: allreduce_module(shared_out, shared_reduce, FUSION_NONE, None, None),
+            self.moe_main_event,
+            self.moe_shared_event,
+            self.shared_expert_stream,
+            disable_on_compile=True,
+        )
 
     @property
     def supports_seq_parallel(self) -> bool:
