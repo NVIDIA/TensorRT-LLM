@@ -587,6 +587,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 ),
                 agent_num_workers=cache_transceiver_config.nixl_num_workers,
                 agent_enable_numa_affinity=cache_transceiver_config.enable_nixl_numa_affinity,
+                direct_peer_copy=cache_transceiver_config.direct_peer_copy,
                 rank_info_auth_key=cache_transceiver_config._rank_info_auth_key,
                 recovery_fatal_callback=(
                     self._fail_unproven_transfer if recovery_enabled else None

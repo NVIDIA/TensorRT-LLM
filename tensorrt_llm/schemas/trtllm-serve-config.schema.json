@@ -753,6 +753,19 @@
           "description": "The communication backend type to use for the cache transceiver.",
           "title": "Backend"
         },
+        "direct_peer_copy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DirectPeerCopyConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Direct peer copy of KV cache in the C++ NIXL transfer agent. It applies to VRAM-to-VRAM writes between ranks that can map each other's KV pool. FABRIC handles serve GPUs in one NVLink domain and IMEX channel, for example GB200/GB300 NVL72. POSIX file descriptors serve GPUs that NVLink connects on one host, in one network namespace and under one user. Other peers and requests use the bounce buffer or standard NIXL. None uses the default of the model. It requires the Python (v2) transceiver with the C++ NIXL agent. The C++ transceiver ignores it, and the pure-Python NIXL agent ignores it with a warning.",
+          "status": "prototype"
+        },
         "enable_nixl_numa_affinity": {
           "default": false,
           "description": "Opt-in NUMA pinning for NIXL agent and backend initialization (spawned NIXL progress, listener, and UCX threads) to the host NUMA node local to the rank's GPU, intersected with the calling thread's existing CPU affinity mask (fail-closed if disjoint). Applies to the Python (v2) transceiver with the C++ NIXL bindings agent only when worker-level NUMA affinity is opted out (TLLM_NUMA_AWARE_WORKER_AFFINITY=0); when worker-level affinity is active (unset or 1), the worker policy already governs thread placement and setting this flag to True logs a one-time warning and has no effect.",
@@ -2370,6 +2383,118 @@
         }
       },
       "title": "DeepSeekV4SparseAttentionConfig",
+      "type": "object"
+    },
+    "DirectPeerCopyConfig": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "copy_method": {
+                "enum": [
+                  "copy_engine",
+                  "sm_kernel"
+                ]
+              }
+            },
+            "required": [
+              "copy_method"
+            ]
+          },
+          "then": {
+            "not": {
+              "required": [
+                "copy_engine_min_bytes"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "copy_method": {
+                "const": "copy_engine"
+              }
+            },
+            "required": [
+              "copy_method"
+            ]
+          },
+          "then": {
+            "properties": {
+              "sm_kernel_max_ctas": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ],
+      "description": "Direct peer copy of KV cache in the C++ NIXL transfer agent.\n\nThe writing rank maps the KV pool that a peer exports into its own address\nspace. It then writes each request with an SM kernel or the copy engine,\ninstead of one NIXL operation for each KV fragment. Peers that it cannot\nmap, and requests that do not qualify, use the transfer-agent bounce buffer\nor standard NIXL.",
+      "properties": {
+        "copy_engine_min_bytes": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "pattern": "^[\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*[0-9]+[\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*([kKmMgGtT][iI]?[bB]|[bB])?[\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*$",
+              "type": "string"
+            }
+          ],
+          "default": 131072,
+          "description": "With copy_method 'auto', the smallest average descriptor size, after merge, that uses the copy engine. An integer byte count or a string with a binary unit, such as '64KiB' or '1MiB' (KB and KiB both mean 1024 bytes). Set it only with copy_method 'auto'.",
+          "title": "Copy Engine Min Bytes"
+        },
+        "copy_method": {
+          "default": "auto",
+          "description": "How the writing side copies. 'auto' uses the copy engine when the average descriptor size of a request, after adjacent descriptors are merged, is at least copy_engine_min_bytes, and the SM kernel otherwise. 'copy_engine' and 'sm_kernel' use only that method.",
+          "enum": [
+            "auto",
+            "copy_engine",
+            "sm_kernel"
+          ],
+          "title": "Copy Method",
+          "type": "string"
+        },
+        "enable": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Turn on direct peer copy. None uses the default of the model, which is on only for MiniMax-M3.1-Flash NVFP4 on SM107 (the DEP and DEP2CTX targets). Set it on both the context and the generation servers: each side exports its KV pool, and the side that writes maps the pools of its peers. A peer that cannot be mapped (no shared NVLink domain or IMEX channel, no exportable memory, or direct peer copy off) uses the bounce buffer or standard NIXL.",
+          "title": "Enable"
+        },
+        "idle_unmap_timeout_s": {
+          "default": 300.0,
+          "description": "Unmap the mapping of a peer that no copy used for this many seconds, so that a peer that stopped without notice does not keep its GPU memory allocated. The next copy to that peer maps it again. 0 keeps each mapping until the peer leaves. The largest value is one year (31536000 seconds).",
+          "maximum": 31536000,
+          "minimum": 0,
+          "title": "Idle Unmap Timeout S",
+          "type": "number"
+        },
+        "sm_kernel_max_ctas": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The maximum number of CTAs that the SM kernel uses in this process. Each CTA usually occupies one SM. None uses the built-in default of 8 CTAs. On GB200/GB300, 8 CTAs write about 400 GB/s and slow a concurrent GEMM by about 3%. More CTAs give more bandwidth (about 700 GB/s with 32 CTAs) and slow the GEMM more (up to about 14% with 32 CTAs). Do not set it with copy_method 'copy_engine'.",
+          "title": "Sm Kernel Max Ctas"
+        }
+      },
+      "title": "DirectPeerCopyConfig",
       "type": "object"
     },
     "DraftTargetDecodingConfig": {

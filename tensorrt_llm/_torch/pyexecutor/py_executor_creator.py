@@ -78,7 +78,8 @@ from ._util import (KvCacheCreator, _adjust_torch_mem_fraction,
                     is_mla, kv_cache_manager_v2_incompatible_features)
 from .config_utils import (is_decode_only, is_minimax_m3,
                            resolve_cache_transceiver_config,
-                           uses_fp4_mla_attention, uses_vswa_kv_cache_layout)
+                           resolve_direct_peer_copy, uses_fp4_mla_attention,
+                           uses_vswa_kv_cache_layout)
 from .connectors.kv_cache_connector import (KvCacheConnectorManager,
                                             KvCacheConnectorScheduler)
 from .connectors.registry import uses_connector
@@ -1488,6 +1489,12 @@ def _create_py_executor(
 
     # Resolve this before cache reuse and cache manager selection consume it.
     resolve_cache_transceiver_config(cache_transceiver_config)
+    if is_disagg_enabled(cache_transceiver_config):
+        # Both disaggregated sides must decide before the transceiver exports
+        # its pools and creates its transfer agent.
+        resolve_direct_peer_copy(
+            cache_transceiver_config,
+            runtime_hooks_of(model_engine.model).kv_direct_peer_copy)
 
     if is_agg_helix(mapping, cache_transceiver_config):
         if not is_mla(model_engine.model.model_config.pretrained_config):

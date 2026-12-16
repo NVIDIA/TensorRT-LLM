@@ -8352,6 +8352,86 @@ _CACHE_TRANSCEIVER_BACKEND_ENV_VARS = (
 )
 
 
+class DirectPeerCopyConfig(StrictBaseModel):
+    """Direct peer copy of KV cache in the C++ NIXL transfer agent.
+
+    The writing rank maps the KV pool that a peer exports into its own address
+    space. It then writes each request with an SM kernel or the copy engine,
+    instead of one NIXL operation for each KV fragment. Peers that it cannot
+    map, and requests that do not qualify, use the transfer-agent bounce buffer
+    or standard NIXL.
+    """
+
+    enable: Optional[bool] = Field(
+        default=None,
+        description=
+        "Turn on direct peer copy. None uses the default of the model, which "
+        "is on only for MiniMax-M3.1-Flash NVFP4 on SM107 (the DEP and DEP2CTX "
+        "targets). Set it on both the context and the "
+        "generation servers: each side exports its KV pool, and the side "
+        "that writes maps the pools of its peers. A peer that cannot be "
+        "mapped (no shared NVLink domain or IMEX channel, no exportable "
+        "memory, or direct peer copy off) uses the bounce buffer or standard "
+        "NIXL.")
+
+    copy_method: Literal["auto", "copy_engine", "sm_kernel"] = Field(
+        default="auto",
+        description=
+        "How the writing side copies. 'auto' uses the copy engine when the "
+        "average descriptor size of a request, after adjacent descriptors are "
+        "merged, is at least copy_engine_min_bytes, and the SM kernel "
+        "otherwise. 'copy_engine' and 'sm_kernel' use only that method.")
+
+    copy_engine_min_bytes: NonNegativeInt = Field(
+        default=131_072,  # 128 KiB.
+        description=
+        "With copy_method 'auto', the smallest average descriptor size, after "
+        "merge, that uses the copy engine. An integer byte count or a string "
+        "with a binary unit, such as '64KiB' or '1MiB' (KB and KiB both mean "
+        "1024 bytes). Set it only with copy_method 'auto'.")
+
+    sm_kernel_max_ctas: Optional[PositiveInt] = Field(
+        default=None,
+        description=
+        "The maximum number of CTAs that the SM kernel uses in this process. "
+        "Each CTA usually occupies one SM. None uses the built-in default of 8 "
+        "CTAs. On GB200/GB300, 8 CTAs write about 400 GB/s and slow a "
+        "concurrent GEMM by about 3%. More CTAs give more bandwidth (about "
+        "700 GB/s with 32 CTAs) and slow the GEMM more (up to about 14% with "
+        "32 CTAs). Do not set it with copy_method 'copy_engine'.")
+
+    idle_unmap_timeout_s: NonNegativeFloat = Field(
+        default=300.0,
+        le=365 * 24 * 3600,
+        allow_inf_nan=False,
+        description="Unmap the mapping of a peer that no copy used for this many "
+        "seconds, so that a peer that stopped without notice does not keep "
+        "its GPU memory allocated. The next copy to that peer maps it again. "
+        "0 keeps each mapping until the peer leaves. The largest value is one "
+        "year (31536000 seconds).")
+
+    @field_validator('copy_engine_min_bytes', mode='before')
+    @classmethod
+    def parse_copy_engine_min_bytes(cls, value):
+        return _parse_binary_byte_string(value)
+
+    @model_validator(mode='after')
+    def validate_copy_method_options(self) -> 'DirectPeerCopyConfig':
+        if (self.copy_method != "auto"
+                and "copy_engine_min_bytes" in self.model_fields_set):
+            raise ValueError(
+                "direct_peer_copy.copy_engine_min_bytes applies only to "
+                f"copy_method 'auto'; remove it or set copy_method 'auto' "
+                f"(got copy_method {self.copy_method!r}).")
+        if (self.copy_method == "copy_engine"
+                and self.sm_kernel_max_ctas is not None):
+            raise ValueError(
+                "direct_peer_copy.sm_kernel_max_ctas does not apply to "
+                "copy_method 'copy_engine'; remove it or select another "
+                "copy_method.")
+        return self
+
+
 @PybindMirror.mirror_pybind_fields(_CacheTransceiverConfig)
 class CacheTransceiverConfig(StrictBaseModel, PybindMirror):
     """Configuration for the cache transceiver."""
@@ -8510,6 +8590,21 @@ class CacheTransceiverConfig(StrictBaseModel, PybindMirror):
         "active (unset or 1), the worker policy already governs thread "
         "placement and setting this flag to True logs a one-time warning and "
         "has no effect.")
+
+    direct_peer_copy: Optional[DirectPeerCopyConfig] = Field(
+        default=None,
+        status="prototype",
+        description=
+        "Direct peer copy of KV cache in the C++ NIXL transfer agent. It "
+        "applies to VRAM-to-VRAM writes between ranks that can map each "
+        "other's KV pool. FABRIC handles serve GPUs in one NVLink domain and "
+        "IMEX channel, for example GB200/GB300 NVL72. POSIX file descriptors "
+        "serve GPUs that NVLink connects on one host, in one network "
+        "namespace and under one user. Other peers and requests use the "
+        "bounce buffer or standard NIXL. None uses the default of the model. "
+        "It requires the Python (v2) transceiver with the C++ NIXL agent. The "
+        "C++ transceiver ignores it, and the pure-Python NIXL agent ignores it "
+        "with a warning.")
 
     @field_validator('agent_bounce_params', mode='before')
     @classmethod

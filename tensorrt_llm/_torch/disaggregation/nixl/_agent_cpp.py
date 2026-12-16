@@ -16,15 +16,20 @@
 import os
 import time
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 from tensorrt_llm._utils import nvtx_range
 from tensorrt_llm.logger import logger
 from tensorrt_llm.tensorrt_llm_transfer_agent_binding import (  # noqa: E402
     AgentDesc,
     BaseAgentConfig,
+    DirectPeerCopyMethod,
     MemoryDescs,
     MemoryType,
     TransferState,
+)
+from tensorrt_llm.tensorrt_llm_transfer_agent_binding import (
+    DirectPeerCopyConfig as CppDirectPeerCopyConfig,
 )
 from tensorrt_llm.tensorrt_llm_transfer_agent_binding import (
     NixlTransferAgent as CppNixlTransferAgent,
@@ -34,10 +39,32 @@ from tensorrt_llm.tensorrt_llm_transfer_agent_binding import TransferStatus as C
 from ..base.agent import BaseTransferAgent, RegMemoryDescs, TransferRequest, TransferStatus
 from .bounce_knobs import effective_agent_bounce_params
 
+if TYPE_CHECKING:
+    from tensorrt_llm.llmapi.llm_args import DirectPeerCopyConfig
+
 # NIXL's UCX progress thread (nixlUcxSharedThread) casts pthrDelay to int before poll(), so
 # values above INT_MAX would turn negative and block indefinitely.
 _MAX_PROGRESS_THREAD_DELAY_US = (1 << 31) - 1
 _MAX_UINT32 = (1 << 32) - 1
+_DIRECT_PEER_COPY_METHODS = {
+    "auto": DirectPeerCopyMethod.AUTO,
+    "copy_engine": DirectPeerCopyMethod.COPY_ENGINE,
+    "sm_kernel": DirectPeerCopyMethod.SM_KERNEL,
+}
+
+
+def _direct_peer_copy_config(config: "DirectPeerCopyConfig | None") -> CppDirectPeerCopyConfig:
+    """The agent settings for an enabled ``config``; off when ``config`` is None."""
+    if config is None:
+        return CppDirectPeerCopyConfig()
+    return CppDirectPeerCopyConfig(
+        enable=True,
+        copy_method=_DIRECT_PEER_COPY_METHODS[config.copy_method],
+        copy_engine_min_bytes=config.copy_engine_min_bytes,
+        # 0 selects the built-in CTA count.
+        sm_kernel_max_ctas=config.sm_kernel_max_ctas or 0,
+        idle_unmap_timeout_s=config.idle_unmap_timeout_s,
+    )
 
 
 class BindingsNixlTransferStatus(TransferStatus):
@@ -152,6 +179,7 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
         num_workers: int | str | None = None,
         enable_numa_affinity: bool = False,
         numa_node: int | None = None,
+        direct_peer_copy: "DirectPeerCopyConfig | None" = None,
         **kwargs,
     ):
         """Initialize a C++ NIXL transfer agent via nanobind bindings.
@@ -169,6 +197,8 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
                 to ``False``.
             numa_node: Optional explicit host NUMA node override used when
                 ``enable_numa_affinity`` is ``True``; ``None`` auto-detects from the active GPU.
+            direct_peer_copy: Enabled direct peer copy settings, or ``None`` to keep direct peer
+                copy off.
         """
         if (
             isinstance(progress_thread_delay_us, bool)
@@ -245,6 +275,7 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
             num_workers=resolved_num_workers,
             enable_numa_affinity=enable_numa_affinity,
             numa_node=numa_node,
+            direct_peer_copy=_direct_peer_copy_config(direct_peer_copy),
         )
         self._cpp_agent = CppNixlTransferAgent(config)
         self.name = name
@@ -258,6 +289,7 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
             f"num_workers={resolved_num_workers or 'default'} "
             f"enable_numa_affinity={enable_numa_affinity} "
             f"numa_node={self.numa_node} "
+            f"direct_peer_copy_enabled={self.direct_peer_copy_enabled} "
             f"UCX_TLS={os.environ.get('UCX_TLS', '<unset>')} "
             f"UCX_LOG_LEVEL={os.environ.get('UCX_LOG_LEVEL', '<unset>')}"
         )
@@ -326,6 +358,31 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
     def bounce_reject_counts(self) -> dict[str, int]:
         """Per-reason rejection counts, keyed by the C++ BounceRejectReason snake_case name."""
         return self._cpp_agent.bounce_reject_counts
+
+    @property
+    def direct_peer_copy_enabled(self) -> bool:
+        """Whether direct peer copy is active on this agent (False after shutdown)."""
+        cpp_agent = getattr(self, "_cpp_agent", None)
+        return cpp_agent is not None and cpp_agent.direct_peer_copy_enabled
+
+    def direct_peer_copy_stats(self) -> dict:
+        """Direct peer copy counters: submits and bytes for each copy method, fallbacks and
+        import failures by reason, mapped peers and bytes, and mappings that wait for unmap."""
+        return self._cpp_agent.direct_peer_copy_stats()
+
+    def direct_peer_copy_peer_ready(self, name: str) -> bool:
+        """Whether every region that peer ``name`` exports is mapped for direct peer copy."""
+        return self._cpp_agent.direct_peer_copy_peer_ready(name)
+
+    def direct_peer_copy_quiesce(self, timeout_ms: int) -> bool:
+        """Turn direct peer copy off for the rest of this agent's life.
+
+        Waits up to ``timeout_ms`` for in-flight copies. Later requests use bounce or NIXL.
+
+        Returns:
+            True when no direct peer copy is in flight, or when direct peer copy is off.
+        """
+        return self._cpp_agent.direct_peer_copy_quiesce(int(timeout_ms))
 
     @property
     def progress_thread_delay_us(self) -> int:
