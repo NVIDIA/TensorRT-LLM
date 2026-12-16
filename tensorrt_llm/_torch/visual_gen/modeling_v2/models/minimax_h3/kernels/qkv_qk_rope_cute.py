@@ -22,7 +22,7 @@ Tensor contracts:
 import torch
 import torch.nn.functional as F
 
-from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE, cute_dsl_target_matches
 from tensorrt_llm._utils import get_sm_version
 
 from .fused_rope import apply_minimax_h3_qk_norm_rope_bf16
@@ -987,7 +987,11 @@ def _is_supported_device(device: torch.device | None = None) -> bool:
 
 def qkv_qk_rope_cute_available(device: torch.device | None = None) -> bool:
     """Return True when the CuTe-DSL fused QKV+QK-Norm+RoPE kernel can run on ``device``."""
-    return bool(_CUTE_DSL_AVAILABLE and _is_supported_device(device))
+    return (
+        _CUTE_DSL_AVAILABLE
+        and _is_supported_device(device)
+        and cute_dsl_target_matches(torch.cuda.get_device_capability(device))
+    )
 
 
 def _ensure_aligned_contiguous(tensor: torch.Tensor) -> torch.Tensor:
@@ -1034,8 +1038,7 @@ def _get_compiled(device: torch.device):
             k_f = make_fake_compact_tensor(BF16, (s_sym, HD), stride_order=(1, 0), assumed_align=16)
             v_f = make_fake_compact_tensor(BF16, (s_sym, HD), stride_order=(1, 0), assumed_align=16)
             stream = make_fake_stream(use_tvm_ffi_env_stream=True)
-            major, minor = capability
-            # CuTe DSL otherwise targets visible device 0, which may be another architecture.
+            # CuTe DSL JITs for its process target. Availability checks it against the device.
             fn = cute.compile(
                 op,
                 x_f,
@@ -1048,7 +1051,7 @@ def _get_compiled(device: torch.device):
                 k_f,
                 v_f,
                 stream,
-                options=f"--enable-tvm-ffi --gpu-arch sm_{major}{minor}a",
+                options="--enable-tvm-ffi",
             )
             _cache[key] = fn
     return fn

@@ -73,7 +73,9 @@ def test_h3_qkv_qk_norm_rope_guards_reject_ineligible_module_or_cpu(monkeypatch)
     ],
     ids=["local", "push"],
 )
-def test_h3_qkv_compile_targets_selected_device(monkeypatch, module, kernel_name, group_args):
+def test_h3_qkv_compile_uses_process_target_and_selects_exact_reduction(
+    monkeypatch, module, kernel_name, group_args
+):
     device = torch.device("cuda:1")
     capabilities = {torch.device("cuda:0"): (10, 0)}
     monkeypatch.setattr(torch.cuda, "get_device_capability", capabilities.__getitem__)
@@ -104,6 +106,8 @@ def test_h3_qkv_compile_targets_selected_device(monkeypatch, module, kernel_name
             raising=False,
         )
 
+    capabilities[device] = (10, 0)
+    sm100 = module._get_compiled(device, *group_args)
     capabilities[device] = (10, 3)
     sm103 = module._get_compiled(device, *group_args)
     assert module._get_compiled(device, *group_args) is sm103
@@ -111,11 +115,32 @@ def test_h3_qkv_compile_targets_selected_device(monkeypatch, module, kernel_name
     capabilities[device] = (10, 7)
     sm107 = module._get_compiled(device, *group_args)
     assert module._get_compiled(device, *group_args) is sm107
-    assert sm107 is not sm103
+    assert sm107 is not sm103 and sm103 is not sm100
     assert options_seen == [
-        (True, "--enable-tvm-ffi --gpu-arch sm_103a"),
-        (True, "--enable-tvm-ffi --gpu-arch sm_107a"),
+        (False, "--enable-tvm-ffi"),
+        (True, "--enable-tvm-ffi"),
+        (True, "--enable-tvm-ffi"),
     ]
+
+
+@pytest.mark.cpu_only
+def test_h3_qkv_local_and_push_require_matching_process_target(monkeypatch) -> None:
+    sm103 = torch.device("cuda", 0)
+    sm107 = torch.device("cuda", 1)
+    capabilities = {sm103: (10, 3), sm107: (10, 7)}
+    monkeypatch.setattr(qkv_qk_rope_cute_module, "_CUTE_DSL_AVAILABLE", True)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", capabilities.__getitem__)
+    monkeypatch.setattr(
+        qkv_qk_rope_cute_module, "cute_dsl_target_matches", lambda cap: cap == (10, 3)
+    )
+
+    for available in (
+        qkv_qk_rope_cute_module.qkv_qk_rope_cute_available,
+        push_module.qkv_qk_rope_push_available,
+    ):
+        assert available(sm103)
+        assert not available(sm107)
 
 
 @pytest.mark.cpu_only
@@ -144,6 +169,7 @@ def test_h3_qkv_qk_rope_cute_compile_failure_propagates_and_recovers(
     )
 
     monkeypatch.setattr(qkv_qk_rope_cute_module, "_CUTE_DSL_AVAILABLE", True)
+    monkeypatch.setattr(qkv_qk_rope_cute_module, "cute_dsl_target_matches", lambda _: True)
     monkeypatch.setattr(qkv_qk_rope_cute_module.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(
         qkv_qk_rope_cute_module.torch.cuda, "get_device_capability", lambda _dev=None: (10, 0)

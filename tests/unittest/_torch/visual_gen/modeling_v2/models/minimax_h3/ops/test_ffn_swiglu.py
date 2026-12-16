@@ -62,6 +62,7 @@ def test_rubin_compile_failure_stays_with_the_projection_that_saw_it(
     the device stays eligible, and the next projection compiles again."""
     monkeypatch.setattr(rubin_gate_up_module, "AVAILABLE", True)
     monkeypatch.setattr(ffn_swiglu_op_module, "_is_sm107_device", lambda device=None: True)
+    monkeypatch.setattr(ffn_swiglu_op_module, "cute_dsl_target_matches", lambda _: True)
     monkeypatch.setattr(ffn_swiglu_op_module.torch.cuda, "current_device", lambda: 0)
     calls = []
 
@@ -79,6 +80,21 @@ def test_rubin_compile_failure_stays_with_the_projection_that_saw_it(
     assert ffn_swiglu_op_module.ffn_swiglu_rubin_available()
     assert h3_gate_up_swiglu.supports_projection(proj)
     assert calls == [0, 0]
+
+
+@pytest.mark.cpu_only
+def test_rubin_projection_declines_a_different_cute_dsl_target(monkeypatch) -> None:
+    monkeypatch.setattr(rubin_gate_up_module, "AVAILABLE", True)
+    monkeypatch.setattr(ffn_swiglu_op_module, "_is_sm107_device", lambda device=None: True)
+    monkeypatch.setattr(ffn_swiglu_op_module, "cute_dsl_target_matches", lambda _: False)
+    monkeypatch.setattr(
+        rubin_gate_up_module, "get_compiled", lambda _: pytest.fail("unexpected compilation")
+    )
+    proj = SimpleNamespace(
+        has_any_quant=False, tp_size=1, has_bias=False, in_features=K_DIM, out_features=2 * I_DIM
+    )
+    assert not ffn_swiglu_op_module.ffn_swiglu_rubin_available()
+    h3_gate_up_swiglu.supports_projection(proj)
 
 
 @pytest.mark.cpu_only
@@ -431,6 +447,7 @@ def test_sm107_compile_failure_takes_the_stock_path(monkeypatch):
     device = torch.device("cuda", torch.cuda.current_device())
     monkeypatch.setattr(rubin_gate_up_module, "AVAILABLE", True)
     monkeypatch.setattr(ffn_swiglu_op_module, "_is_sm107_device", lambda device=None: True)
+    monkeypatch.setattr(ffn_swiglu_op_module, "cute_dsl_target_matches", lambda _: True)
     attempts = []
 
     def _no_compile(dev_idx):

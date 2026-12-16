@@ -9,6 +9,7 @@ from collections.abc import Callable
 import torch
 import torch.nn.functional as F
 
+from tensorrt_llm._torch.cute_dsl_utils import cute_dsl_target_matches
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 from tensorrt_llm.logger import logger
 
@@ -49,7 +50,11 @@ def _is_sm107_device(device: torch.device | None = None) -> bool:
 
 def ffn_swiglu_rubin_available(device: torch.device | None = None) -> bool:
     """Return True when the SM107 Rubin CuTe-DSL BF16 Gate+Up+SwiGLU kernel can run."""
-    return _rubin_gate_up_swiglu.AVAILABLE and _is_sm107_device(device)
+    return (
+        _rubin_gate_up_swiglu.AVAILABLE
+        and _is_sm107_device(device)
+        and cute_dsl_target_matches((10, 7))
+    )
 
 
 def ffn_swiglu_rubin_projection_ok(weight_shape: tuple[int, ...], in_features: int) -> bool:

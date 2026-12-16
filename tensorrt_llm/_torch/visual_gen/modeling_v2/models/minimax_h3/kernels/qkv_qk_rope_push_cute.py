@@ -889,7 +889,7 @@ def _fake_destinations(rows, group_size: int) -> list:
 
 
 def _compile_push(group_size: int, capability: tuple[int, int]) -> Callable[..., None]:
-    """Compile the PUSH kernel for one group size and target architecture."""
+    """Compile for the process's CuTe DSL target, which availability matches to the device."""
     if NUM_HEADS % group_size:
         raise ValueError(f"No PUSH kernel for {group_size} ranks")
     op = FusedQKVNormRopePush(
@@ -906,7 +906,6 @@ def _compile_push(group_size: int, capability: tuple[int, int]) -> Callable[...,
     cos_f = make_fake_compact_tensor(F32, (s_sym, ROT), stride_order=(1, 0), assumed_align=16)
     sin_f = make_fake_compact_tensor(F32, (s_sym, ROT), stride_order=(1, 0), assumed_align=16)
     stream = make_fake_stream(use_tvm_ffi_env_stream=True)
-    major, minor = capability
     return cute.compile(
         op,
         x_f,
@@ -917,7 +916,7 @@ def _compile_push(group_size: int, capability: tuple[int, int]) -> Callable[...,
         sin_f,
         _fake_destinations(s_sym, group_size),
         stream,
-        options=f"--enable-tvm-ffi --gpu-arch sm_{major}{minor}a",
+        options="--enable-tvm-ffi",
     )
 
 

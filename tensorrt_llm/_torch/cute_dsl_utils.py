@@ -79,6 +79,7 @@ MXFP8_FUSED_FC12_RESET_MAX_ELEMENTS = 2**31 - 1
 if platform.system() != "Windows":
     try:
         from cutlass import cute  # noqa
+        from cutlass.cutlass_dsl import BaseDSL
         _skip_legacy_cutlass_mlir_helpers()
         logger.info("cutlass dsl is available")
         IS_CUTLASS_DSL_AVAILABLE = True
@@ -126,6 +127,14 @@ if platform.system() != "Windows":
 
 if IS_CUTLASS_DSL_AVAILABLE:
     install_cute_dsl_file_cache()
+
+
+@functools.cache
+def cute_dsl_target_matches(capability: tuple[int, int]) -> bool:
+    """Whether the process's CuTe DSL target is the device's architecture-specific target."""
+    major, minor = capability
+    return IS_CUTLASS_DSL_AVAILABLE and (BaseDSL._get_dsl().get_arch_enum().name
+                                         == f"sm_{major}{minor}a")
 
 
 class _GraphSafeDlpack:
