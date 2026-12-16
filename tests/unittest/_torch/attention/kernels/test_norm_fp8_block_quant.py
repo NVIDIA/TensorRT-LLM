@@ -97,8 +97,10 @@ class _RecordingMLP(nn.Module):
             has_fp8_block_scales=True, use_cute_dsl_blockscaling_mm=False, disable_deep_gemm=False
         )
         self.received = None
+        self.calls = 0
 
     def forward(self, value, **kwargs):
+        self.calls += 1
         self.received = value
         tensor = value[0] if isinstance(value, tuple) else value
         return torch.zeros(tensor.shape, device=tensor.device, dtype=torch.bfloat16)
@@ -145,9 +147,16 @@ def test_dense_decoder_forwards_tuple_once_and_preserves_fallback() -> None:
             layer, None, x.clone(), None, residual.clone(), lora_params=lora_params
         )
 
+    norm = layer.post_attention_layernorm
+    expected_q, expected_sf = gemma_residual_norm_fp8_block_quant(
+        x.clone(), residual.clone(), norm.weight, norm.variance_epsilon
+    )
     _, residual_out = forward()
+    assert mlp.calls == 1
     assert isinstance(mlp.received, tuple)
     q, sf = mlp.received
+    assert torch.equal(q.view(torch.uint8), expected_q.view(torch.uint8))
+    assert torch.equal(sf, expected_sf)
     native, native_residual = layer.post_attention_layernorm(x.clone(), residual.clone())
     torch.testing.assert_close(residual_out, native_residual, rtol=0, atol=0)
     assert q.shape == (1025, 5120) and sf.stride() == (1, 1028)

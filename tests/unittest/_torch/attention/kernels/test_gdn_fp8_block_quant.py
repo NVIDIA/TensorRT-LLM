@@ -117,8 +117,12 @@ def test_gdn_postprocess_boundary_and_native_fallback() -> None:
     projection.use_cute_dsl_blockscaling_mm = True
     torch.testing.assert_close(module._postprocess_gdn_output(x, z), expected, atol=0, rtol=0)
     projection.use_cute_dsl_blockscaling_mm = False
-    projection.fp8_low_m_gemm = Fp8BlockScaleLowMGemmRange(max_m=1024)
-    torch.testing.assert_close(module._postprocess_gdn_output(x, z), expected, atol=0, rtol=0)
+    for low_m in (
+        Fp8BlockScaleLowMGemmRange(max_m=1024),
+        Fp8BlockScaleLowMGemmRange(max_m=0, kernel_max_m=769),
+    ):
+        projection.fp8_low_m_gemm = low_m
+        torch.testing.assert_close(module._postprocess_gdn_output(x, z), expected, atol=0, rtol=0)
     projection.fp8_low_m_gemm = Fp8BlockScaleLowMGemmRange()
     projection.lora = object()
     torch.testing.assert_close(module._postprocess_gdn_output(x, z), expected, atol=0, rtol=0)

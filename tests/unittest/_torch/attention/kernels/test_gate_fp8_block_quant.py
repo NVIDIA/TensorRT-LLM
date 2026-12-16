@@ -15,6 +15,8 @@
 
 """Gate/block quantization values, layout and projection-boundary fallback."""
 
+from unittest.mock import Mock
+
 import pytest
 import torch
 from torch import nn
@@ -143,6 +145,31 @@ def test_projection_boundary_preserves_fusion_and_lora_backend_lowm_fallback() -
     module.o_proj.use_cute_dsl_blockscaling_mm = False
     module.o_proj.fp8_low_m_gemm = Fp8BlockScaleLowMGemmRange(max_m=2048)
     torch.testing.assert_close(_forward(module, x, gate), expected, atol=0, rtol=0)
+
+
+@torch.inference_mode()
+def test_attention_forward_passes_block_quant_to_output_projection() -> None:
+    x = torch.randn((1025, 6144), device="cuda", dtype=torch.bfloat16)
+    gate = torch.randn((1025, 24, 256), device="cuda", dtype=torch.bfloat16)
+    module = _attention(x)
+    module.layer_idx = 0
+    module.mapping_o = module.mapping
+    module.rope_fusion = True
+    module.qkv_proj = nn.Identity()
+    module.preprocess_qkv = Mock(return_value=(x, None, None, gate, None))
+    module.convert_qkv = Mock(return_value=(x, None, None))
+    project = Mock(return_value=x)
+    module.o_proj.forward = project
+
+    assert module(None, x, None) is x
+    project.assert_called_once()
+    (value,) = project.call_args.args
+    assert isinstance(value, tuple)
+    quant, scales = value
+    assert quant.dtype == torch.float8_e4m3fn and scales.dtype == torch.int32
+    expected, expected_sf = sigmoid_mul_fp8_block_quant(x, gate)
+    assert torch.equal(quant.view(torch.uint8), expected.view(torch.uint8))
+    assert torch.equal(scales, expected_sf)
 
 
 @torch.inference_mode()
