@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""PLPA attention for Blackwell: full attention on quantized operands.
+"""PLP attention for Blackwell: full attention on quantized operands.
 
 nvfp4.py — operand preparation and launch of the NVFP4 kernel
 fp8.py   — launch of the short and long FP8 kernels

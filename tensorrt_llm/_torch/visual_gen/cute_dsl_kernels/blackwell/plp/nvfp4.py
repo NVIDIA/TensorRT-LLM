@@ -12,11 +12,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""PLPA attention on NVFP4 queries and keys: producers and launcher of the CuTe DSL kernels.
+"""PLP attention on NVFP4 queries and keys: producers and launcher of the CuTe DSL kernels.
 
-`plpa_prepare` turns BF16 (B, S, H, D) queries, keys and values into the operands of the
-attention kernel with GPU kernels, and `cute_dsl_fmha_plpa_fwd` compiles the attention kernel
-once per problem and launches it. `plpa_quantize`, `plpa_pack` and `plpa_repack` produce the
+`plp_prepare` turns BF16 (B, S, H, D) queries, keys and values into the operands of the
+attention kernel with GPU kernels, and `cute_dsl_fmha_plp_fwd` compiles the attention kernel
+once per problem and launches it. `plp_quantize`, `plp_pack` and `plp_repack` produce the
 same operands in Torch, up to rounding in the statistics.
 
 Every operand of the score product is two NVFP4 blocks side by side along the contracted
@@ -54,7 +54,7 @@ if _cute_dsl_import_error is None:
         PACKED_KV_SLOT,
         PACKED_QUERY_ROWS_PER_HEAD,
         PARTIAL_ROW_PITCH,
-        BlackwellPlpaAttentionForward,
+        BlackwellPlpAttentionForward,
         launch_merge_tail,
         launch_pack_kv,
         launch_pack_query_tail,
@@ -62,7 +62,7 @@ if _cute_dsl_import_error is None:
     )
 
     if nvfp4_prepare.PACKED_KV_SLOT != PACKED_KV_SLOT:
-        raise ImportError("The PLPA preparation and attention kernels disagree on the K/V slot.")
+        raise ImportError("The PLP preparation and attention kernels disagree on the K/V slot.")
 
 TILE = 128
 HEAD_DIM = 128
@@ -70,7 +70,7 @@ SF_VEC = 16
 # Stored scale factor = true scale factor * SF_UNIT: a block of magnitude 1 uses the top of
 # the E4M3 range (448) and of the E2M1 range (6).
 SF_UNIT = 2688.0
-# Row width of the original K and V rows of `plpa_pack`, which the kernel takes and does not
+# Row width of the original K and V rows of `plp_pack`, which the kernel takes and does not
 # read.
 ORIG_PITCH = 136
 # Paired operands: share of a left operand carried by its first block.
@@ -118,7 +118,7 @@ QUERY_SCALE_FITS = (0.9375, 1.0625)
 # ceil(S_q / QUERY_SAMPLES)-th query.
 QUERY_SAMPLES = 512
 # Tiles of 128 query rows per CTA from which the queries are packed with the rotation on the
-# tensor cores (PlpaPrepareQueriesMMA).
+# tensor cores (PlpPrepareQueriesMMA).
 QUERY_PACK_MIN_TILES = 16
 # On sm_103: query heads x queries x keys (per batch element) from which the kernel with the
 # 96-channel score product is the faster one (measured on B300).
@@ -207,7 +207,7 @@ def nvfp4_pack_pair_right(
     return torch.cat((code0, code1), -1), torch.cat((sf0, sf1), -1)
 
 
-def plpa_pair_basis(q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
+def plp_pair_basis(q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
     """Per KV head, the transforms of the channel pairs of balanced operands, from (S, H, D)
     BF16 queries and keys of one batch element: FP32 (H_k, 4, D). Rows 0 and 1 give the query
     transform x'[c] = x[c] * row0[c] + x[c ^ 1] * row1[c], rows 2 and 3 the key transform."""
@@ -273,7 +273,7 @@ def _hadamard(x: torch.Tensor) -> torch.Tensor:
 
 
 @dataclass(frozen=True)
-class PlpaQuantized:
+class PlpQuantized:
     """Logical (one value per element) operands of the kernel.
 
     q, k:      (B, S, H, D) BF16 originals; H_q = H_k * h_r, query head h reads KV head h // h_r
@@ -314,7 +314,7 @@ class PlpaQuantized:
 
 
 @dataclass(frozen=True)
-class PlpaInputs:
+class PlpInputs:
     """Kernel operands in their physical layout (S_kp = S_k rounded up to 128).
 
     q4:  (B, S_q, H_q, D) bytes, element 2i of a row's 2 D codes in the low nibble of byte i
@@ -327,21 +327,21 @@ class PlpaInputs:
         rows = queries / keys, elements = the 2 D codes of a row
     q_mult: (B, S_q, H_q) FP32, the integer row multiplier: the tensor-core score times it is
         the score in steps of 1 / SCORE_STEPS of a factor of two of the weight
-    q, v_scale and scale as in `PlpaQuantized`.
+    q, v_scale and scale as in `PlpQuantized`.
 
     The kernel takes the other fields as launch arguments and does not read them: v_sf (a
     one-byte placeholder), the original rows k and v_unit ((B, S_k, H_k, ORIG_PITCH) BF16 from
-    `plpa_pack`, columns >= D unused), q_shift, k_bias ((B, H_q, S_kp) FP32) and the operands of
+    `plp_pack`, columns >= D unused), q_shift, k_bias ((B, H_q, S_kp) FP32) and the operands of
     a bias product, q_seed ((B, S_q, H_q, SEED_WIDTH) BF16) and k_bias16 ((B, H_q, S_kp,
     SEED_WIDTH) BF16). The launcher takes the numbers of keys and of KV heads from the shape
     of k.
 
-    packed_kv and kv_bound (from `plpa_repack` or `plpa_prepare`): per (batch, KV head,
+    packed_kv and kv_bound (from `plp_repack` or `plp_prepare`): per (batch, KV head,
     128-key tile) a slot of PACKED_KV_SLOT bytes with that tile's K codes, K scales and value
     rows, and the key bound word of the slot (int32). The slots of a KV head hold its keys in
     groups of increasing key_gap (group edges KEY_GROUP_OCTAVES of the preparation kernels),
     each group in key order: the kernel takes the keys with the largest weight factors first.
-    It reads K and V from the slots only: `plpa_prepare` leaves one-byte placeholders in k4,
+    It reads K and V from the slots only: `plp_prepare` leaves one-byte placeholders in k4,
     k_sf and v4 and no key_gap, unless it is called with `packed=False`. `wide_qk` says the K
     codes of the slots are 128-byte swizzled rows, which the kernel built with wide_qk reads,
     instead of 32-byte swizzled panels. packed_q4 and packed_qsf hold the packed query tail
@@ -372,10 +372,10 @@ class PlpaInputs:
     key_gap: torch.Tensor | None = None
 
 
-def plpa_quantize(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> PlpaQuantized:
+def plp_quantize(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> PlpQuantized:
     """Quantize (B, S, H, D) queries, keys and values for the kernel.
 
-    The channel pairs of Q and K are transformed (`plpa_pair_basis`). Queries and keys are then
+    The channel pairs of Q and K are transformed (`plp_pair_basis`). Queries and keys are then
     centered, rotated by a Hadamard transform, reordered (BALANCE_ORDER) and packed as two NVFP4
     blocks per operand. The keys are centered with their KV head's mean key, the queries with
     GROUP_CENTER_SHARE of the mean query of their KV head's group of query heads, less where
@@ -404,7 +404,7 @@ def plpa_quantize(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> PlpaQuan
     group = heads_q // heads_k
     scale = head_dim**-0.5
     qf, kf, vf = q.float(), k.float(), v.float()
-    basis = torch.stack([plpa_pair_basis(q[b], k[b]) for b in range(batch)])
+    basis = torch.stack([plp_pair_basis(q[b], k[b]) for b in range(batch)])
     qf = _pair_transform(qf, basis[:, :, :2].repeat_interleave(group, 1)[:, None])
     kf = _pair_transform(kf, basis[:, :, 2:][:, None])
     sampled = slice(None, None, -(-q.shape[1] // QUERY_SAMPLES))
@@ -458,7 +458,7 @@ def plpa_quantize(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> PlpaQuan
     key_digits = torch.stack((first, second), -1)
     row_mult = steps.round().clamp_min(1.0)
     q_mult = row_mult * (SF_UNIT**2 / (SCORE_STEPS * math.log2(math.e)))
-    return PlpaQuantized(
+    return PlpQuantized(
         q=q,
         k=k,
         v_unit=v_units.bfloat16(),
@@ -513,7 +513,7 @@ def _block_scales(sf: torch.Tensor) -> torch.Tensor:
     return sf.permute(order).contiguous().to(torch.float8_e4m3fn).view(torch.uint8)
 
 
-def plpa_pack(quantized: PlpaQuantized) -> PlpaInputs:
+def plp_pack(quantized: PlpQuantized) -> PlpInputs:
     """Lay the quantized operands out for the kernel."""
     num_keys = quantized.k.shape[1]
     key_pad = -num_keys % TILE
@@ -527,7 +527,7 @@ def plpa_pack(quantized: PlpaQuantized) -> PlpaInputs:
     bias = F.pad(quantized.k_bias, (0, key_pad), value=PADDED_KEY_BIAS)
     q_seed = _high_low_slots(SF_UNIT * SF_UNIT / q_mult, (0, 0, 1, 1))
     q_mult = (q_mult * (SCORE_STEPS * math.log2(math.e) / SF_UNIT**2)).round()
-    return PlpaInputs(
+    return PlpInputs(
         q=quantized.q.contiguous(),
         k=F.pad(quantized.k, (0, ORIG_PITCH - HEAD_DIM)),
         v_unit=F.pad(quantized.v_unit, (0, ORIG_PITCH - HEAD_DIM)),
@@ -548,10 +548,10 @@ def plpa_pack(quantized: PlpaQuantized) -> PlpaInputs:
     )
 
 
-def plpa_produce(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> PlpaInputs:
+def plp_produce(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> PlpInputs:
     """The operands of (B, S, H, D) BF16 queries, keys and values, K and V in key order
-    (`plpa_repack` puts them into the slots the kernel reads)."""
-    return plpa_pack(plpa_quantize(q, k, v))
+    (`plp_repack` puts them into the slots the kernel reads)."""
+    return plp_pack(plp_quantize(q, k, v))
 
 
 class _CacheKey(NamedTuple):
@@ -640,15 +640,15 @@ class _Views:
 
 
 @torch.compiler.disable
-def cute_dsl_fmha_plpa_fwd(
-    inputs: PlpaInputs,
+def cute_dsl_fmha_plp_fwd(
+    inputs: PlpInputs,
     o: torch.Tensor,
     *,
     is_persistent: bool = True,
 ) -> None:
     """Full attention on `inputs`, written to `o` ((B, S_q, H_q, D), BF16 or FP32).
 
-    `inputs` come from `plpa_prepare` or went through `plpa_repack`. With `is_persistent` one
+    `inputs` come from `plp_prepare` or went through `plp_repack`. With `is_persistent` one
     CTA per SM walks the work tiles, instead of one CTA per tile. `o` must not alias any input.
     """
     _check_cute_runtime_available()
@@ -657,7 +657,7 @@ def cute_dsl_fmha_plpa_fwd(
     _, num_keys, heads_k, _ = inputs.k.shape
     queries_padded = num_queries + -num_queries % TILE
     if inputs.packed_kv is None:
-        raise ValueError("The kernel takes inputs from `plpa_repack` or `plpa_prepare` only.")
+        raise ValueError("The kernel takes inputs from `plp_repack` or `plp_prepare` only.")
     tiles = -(-num_keys // TILE)
     for name, tensor, dtype, size in (
         ("packed_kv", inputs.packed_kv, torch.uint8, batch * heads_k * tiles * PACKED_KV_SLOT),
@@ -774,9 +774,9 @@ def cute_dsl_fmha_plpa_fwd(
     )
     compiled = _COMPILE_CACHE.get(key)
     if compiled is None:
-        logger.info(f"Compiling CuTe DSL PLPA attention kernel for {key} ...")
+        logger.info(f"Compiling CuTe DSL PLP attention kernel for {key} ...")
         # Paired operands with FP8 P and V, no exact keys, the bias of the keys in the values.
-        kernel = BlackwellPlpaAttentionForward(
+        kernel = BlackwellPlpAttentionForward(
             exact_keys=0,
             is_persistent=is_persistent,
             pair=True,
@@ -814,7 +814,7 @@ def _wide_qk(device: torch.device, heads_q: int, num_queries: int, num_keys: int
 
 
 @torch.compiler.disable
-def plpa_repack(inputs: PlpaInputs) -> PlpaInputs:
+def plp_repack(inputs: PlpInputs) -> PlpInputs:
     """`inputs` (K and V in key order) plus the repacked K and V the kernel reads (`packed_kv`,
     `kv_bound`) and the packed query tail; the other fields are shared by reference."""
     _check_cute_runtime_available()
@@ -872,7 +872,7 @@ def _packed_kv_buffers(
 
 
 def _launch_pack_kv(
-    inputs: PlpaInputs,
+    inputs: PlpInputs,
     packed_kv: torch.Tensor,
     kv_bound: torch.Tensor,
     stream: torch.cuda.Stream,
@@ -964,18 +964,18 @@ def _side_stream(device: torch.device) -> torch.cuda.Stream:
 
 
 @torch.compiler.disable
-def plpa_prepare(
+def plp_prepare(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, packed: bool = True
-) -> PlpaInputs:
+) -> PlpInputs:
     """Operands of the kernel from (B, S, H, D) BF16 queries, keys and values, produced by GPU
     kernels.
 
-    The result holds the same operands as `plpa_repack(plpa_produce(q, k, v))` up to rounding
+    The result holds the same operands as `plp_repack(plp_produce(q, k, v))` up to rounding
     in the last place of the statistics; `q`, `k` and `v` are kept by reference in its fields
     for the original rows, which the attention kernel does not read. K and V are written
     straight into the slots the kernel reads (`packed_kv`, `kv_bound`), and `k4`, `k_sf` and
     `v4` are one-byte placeholders. Without `packed` they stay in key order instead (`k4`,
-    `k_sf`, `v4` and `key_gap`, as from `plpa_produce`), for `plpa_repack`.
+    `k_sf`, `v4` and `key_gap`, as from `plp_produce`), for `plp_repack`.
     """
     _check_cute_runtime_available()
     view = _Views()
@@ -1085,7 +1085,7 @@ def plpa_prepare(
         launches = (
             (
                 "pair_moments",
-                lambda: nvfp4_prepare.PlpaPreparePairMoments(group),
+                lambda: nvfp4_prepare.PlpPreparePairMoments(group),
                 (
                     view(q[b]),
                     view(k[b]),
@@ -1098,7 +1098,7 @@ def plpa_prepare(
             ),
             (
                 "statistics",
-                lambda: nvfp4_prepare.PlpaPrepareQueryStatistics(group),
+                lambda: nvfp4_prepare.PlpPrepareQueryStatistics(group),
                 (
                     view(q[b]),
                     view(q_stats),
@@ -1113,7 +1113,7 @@ def plpa_prepare(
             ),
             (
                 "key_statistics",
-                lambda: nvfp4_prepare.PlpaPrepareKeyCenters(
+                lambda: nvfp4_prepare.PlpPrepareKeyCenters(
                     group, GROUP_CENTER_SHARE, KEY_BIAS_SPAN, zero_bound=True, partition=packed
                 ),
                 (
@@ -1138,7 +1138,7 @@ def plpa_prepare(
             ),
             (
                 "partition_counts",
-                (lambda: nvfp4_prepare.PlpaPartitionCounts()) if packed else None,
+                (lambda: nvfp4_prepare.PlpPartitionCounts()) if packed else None,
                 (
                     view(bias_ends),
                     view(block_counts.view(-1)),
@@ -1156,7 +1156,7 @@ def plpa_prepare(
             ),
             (
                 "partition_order",
-                (lambda: nvfp4_prepare.PlpaPartitionOrder()) if packed else None,
+                (lambda: nvfp4_prepare.PlpPartitionOrder()) if packed else None,
                 (
                     view(block_counts.view(-1)),
                     view(local_ranks.view(-1)),
@@ -1171,7 +1171,7 @@ def plpa_prepare(
             ),
             (
                 "keys",
-                lambda: nvfp4_prepare.PlpaPrepareBalancedKeys(
+                lambda: nvfp4_prepare.PlpPrepareBalancedKeys(
                     group, PAIR_KEY_GAIN, KEY_SCALE_FITS, packed=packed, wide_qk=wide_qk
                 ),
                 (
@@ -1192,14 +1192,14 @@ def plpa_prepare(
             ),
             (
                 "largest",
-                lambda: nvfp4_prepare.PlpaPrepareWeightedLargest(True),
+                lambda: nvfp4_prepare.PlpPrepareWeightedLargest(True),
                 (view(v[b]), *bias, view(v_scale[b]), k_size, side_stream),
             ),
             (
                 "values",
-                (lambda: nvfp4_prepare.PlpaPreparePackedValueTiles())
+                (lambda: nvfp4_prepare.PlpPreparePackedValueTiles())
                 if packed
-                else (lambda: nvfp4_prepare.PlpaPrepareValueTiles(True)),
+                else (lambda: nvfp4_prepare.PlpPrepareValueTiles(True)),
                 (
                     view(v[b]),
                     words(packed_kv.view(batch, -1)[b]),
@@ -1224,9 +1224,9 @@ def plpa_prepare(
             ),
             (
                 "queries",
-                (lambda: nvfp4_prepare.PlpaPrepareQueriesMMA(group))
+                (lambda: nvfp4_prepare.PlpPrepareQueriesMMA(group))
                 if queries_on_tensor_cores
-                else (lambda: nvfp4_prepare.PlpaPrepareBalancedQueries(group)),
+                else (lambda: nvfp4_prepare.PlpPrepareBalancedQueries(group)),
                 (
                     view(q[b]),
                     words(q4[b]),
@@ -1255,7 +1255,7 @@ def plpa_prepare(
             ),
         )
         if kernels is None:
-            logger.info(f"Compiling the CuTe DSL PLPA prepare kernels for {key} ...")
+            logger.info(f"Compiling the CuTe DSL PLP prepare kernels for {key} ...")
             kernels = {
                 name: cute.compile(make(), *args)
                 for name, make, args in launches
@@ -1275,14 +1275,14 @@ def plpa_prepare(
             kernels[name](*args)
         if not packed:
             # Distance of each key's projection from its KV head's strongest one, in the
-            # units of the scores (the order in which `plpa_repack` groups the keys).
+            # units of the scores (the order in which `plp_repack` groups the keys).
             strongest = bias_ends[: heads_k * key_ctas * 2].view(heads_k, key_ctas, 2)[:, 0, 0]
             raw = bias_ends[
                 heads_k * key_ctas * 2 : heads_k * key_ctas * 2 + heads_k * num_keys
             ].view(heads_k, num_keys)
             key_gaps.append(((strongest[:, None] - raw) * HEAD_DIM**-0.5).transpose(0, 1))
     unused_bias = empty((batch, heads_q, keys_padded), torch.float32)
-    prepared = PlpaInputs(
+    prepared = PlpInputs(
         q=q,
         k=k,
         v_unit=v,

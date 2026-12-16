@@ -402,7 +402,7 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
 
 
 class PlpQuantAttentionConfig(BaseQuantAttentionConfig):
-    """PLPA attention recipe of the CUTEDSL backend (``algorithm: plpa_attention``).
+    """PLP attention recipe of the CUTEDSL backend (``algorithm: plp_attention``).
 
     Full attention on Q, K and V quantized inside the call. nvfp4 stores every Q and K row as
     two NVFP4 blocks, the second correcting the rounding error of the first, and computes the
@@ -410,8 +410,8 @@ class PlpQuantAttentionConfig(BaseQuantAttentionConfig):
     6-bit codes on large calls. V is fp8. A call the kernels do not take raises an error.
     """
 
-    algorithm: Literal["plpa_attention"] = Field(
-        "plpa_attention",
+    algorithm: Literal["plp_attention"] = Field(
+        "plp_attention",
         status="prototype",
         description="Quantized attention algorithm discriminator.",
     )
@@ -453,14 +453,14 @@ _QuantAttentionConfigUnion = Annotated[
         Annotated[SageQuantAttentionConfig, Tag("sage_attention")],
         Annotated[VCQuantAttentionConfig, Tag("vc_attention")],
         Annotated[DeCoQuantAttentionConfig, Tag("deco_attention")],
-        Annotated[PlpQuantAttentionConfig, Tag("plpa_attention")],
+        Annotated[PlpQuantAttentionConfig, Tag("plp_attention")],
     ],
     Discriminator(
         _quant_attention_tag,
         custom_error_type="quant_attention_algorithm",
         custom_error_message=(
             "Unknown quant_attention_config algorithm. Expected 'default', 'sage_attention', "
-            "'vc_attention', 'deco_attention' or 'plpa_attention'; omit it for a recipe given by "
+            "'vc_attention', 'deco_attention' or 'plp_attention'; omit it for a recipe given by "
             "its dtypes and V scale granularity."
         ),
     ),
@@ -596,7 +596,7 @@ class AttentionConfig(StrictBaseModel):
         if isinstance(q_config, PlpQuantAttentionConfig):
             if self.backend != "CUTEDSL":
                 raise ValueError(
-                    "PLPA attention (algorithm='plpa_attention') is a CUTEDSL backend option, "
+                    "PLP attention (algorithm='plp_attention') is a CUTEDSL backend option, "
                     f"got backend='{self.backend}'."
                 )
             return self
@@ -732,14 +732,14 @@ class AttentionConfig(StrictBaseModel):
         # so accepting a recipe there would silently ignore user configuration.
         # SkipSoftmax is part of the dense path itself and can compose.
         # VC-Attention is a dense recipe of the PrimTS kernels and is not
-        # composed with any sparse algorithm. DeCo-Attention and PLPA attention
+        # composed with any sparse algorithm. DeCo-Attention and PLP attention
         # have their own dense kernels, which take no sparse configuration either.
         if isinstance(self.quant_attention_config, VCQuantAttentionConfig):
             raise ValueError("VC-Attention does not compose with sparse_attention_config.")
         if isinstance(self.quant_attention_config, DeCoQuantAttentionConfig):
             raise ValueError("DeCo-Attention does not compose with sparse_attention_config.")
         if isinstance(self.quant_attention_config, PlpQuantAttentionConfig):
-            raise ValueError("PLPA attention does not compose with sparse_attention_config.")
+            raise ValueError("PLP attention does not compose with sparse_attention_config.")
         if self.backend == "TRTLLM":
             return self
         algorithm = self.sparse_attention_config.algorithm

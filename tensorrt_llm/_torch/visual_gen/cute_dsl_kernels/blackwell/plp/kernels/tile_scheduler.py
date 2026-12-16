@@ -26,7 +26,7 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-"""Tile scheduler of the PLPA attention kernels: the static FMHA scheduler, whose work items
+"""Tile scheduler of the PLP attention kernels: the static FMHA scheduler, whose work items
 also say which part of a split last wave of work tiles (`tail_plan`) and which packed query
 tile a CTA takes."""
 
@@ -40,8 +40,8 @@ from ....helpers.static_persistent_tile_scheduler import WorkTileInfo
 from .tail_plan import TailPlan, check_cluster_ctas, tail_work
 
 
-class PlpaTileSchedulerParams(FmhaStaticTileSchedulerParams):
-    """Parameters of `PlpaTileScheduler`: those of the static FMHA scheduler, plus the
+class PlpTileSchedulerParams(FmhaStaticTileSchedulerParams):
+    """Parameters of `PlpTileScheduler`: those of the static FMHA scheduler, plus the
     compile-time description of the work items behind the full waves.
 
     :ivar tail_plan: The split of the last wave of work tiles, or None.
@@ -81,7 +81,7 @@ class PlpaTileSchedulerParams(FmhaStaticTileSchedulerParams):
 
     def __new_from_mlir_values__(self, values):
         base = super().__new_from_mlir_values__(values)
-        return PlpaTileSchedulerParams(
+        return PlpTileSchedulerParams(
             base.is_persistent,
             base.problem_shape_mhb,
             tail_plan=self.tail_plan,
@@ -91,7 +91,7 @@ class PlpaTileSchedulerParams(FmhaStaticTileSchedulerParams):
         )
 
 
-class PlpaTileScheduler(FmhaStaticTileScheduler):
+class PlpTileScheduler(FmhaStaticTileScheduler):
     """The static FMHA scheduler with work items for a split last wave of work tiles and for
     packed query tiles.
 
@@ -161,7 +161,7 @@ class PlpaTileScheduler(FmhaStaticTileScheduler):
             self._current_work_linear_idx, [values[0]]
         )
         new_blk_coord = new_from_mlir_values(self._blk_coord, values[1:4])
-        return PlpaTileScheduler(
+        return PlpTileScheduler(
             self._params, new_current_work_linear_idx, new_blk_coord, self._grid_shape
         )
 
@@ -175,15 +175,15 @@ def stream_fragment_index(first_key, key_tiles, span, period):
     return first_key // key_tiles + first_key // span - first_key // period
 
 
-def create_plpa_tile_scheduler(
-    params: PlpaTileSchedulerParams,
+def create_plp_tile_scheduler(
+    params: PlpTileSchedulerParams,
     blk_coord: cute.Coord,
     grid_shape: cute.Shape,
-) -> PlpaTileScheduler:
+) -> PlpTileScheduler:
     """
     Create the scheduler of the CTA at `blk_coord` in a grid of `grid_shape`.
     """
-    return PlpaTileScheduler(params, blk_coord[0], blk_coord, grid_shape)
+    return PlpTileScheduler(params, blk_coord[0], blk_coord, grid_shape)
 
 
 def compute_grid(
@@ -194,15 +194,15 @@ def compute_grid(
     tail_plan: TailPlan | None = None,
     cluster_ctas: int | None = None,
     packed_tail: tuple[int, int] | None = None,
-) -> tuple[PlpaTileSchedulerParams, tuple[int, int, int]]:
+) -> tuple[PlpTileSchedulerParams, tuple[int, int, int]]:
     """
     The scheduler parameters and the grid shape `fmha_helpers.compute_grid` gives for
     `o_shape`, `cta_tiler` and `is_persistent`, the parameters carrying `tail_plan`,
-    `cluster_ctas` and `packed_tail` (see `PlpaTileSchedulerParams`). The grid shape does not
+    `cluster_ctas` and `packed_tail` (see `PlpTileSchedulerParams`). The grid shape does not
     depend on those three.
     """
     base, grid = fmha_helpers.compute_grid(o_shape, cta_tiler, is_persistent)
-    params = PlpaTileSchedulerParams(
+    params = PlpTileSchedulerParams(
         base.is_persistent,
         base.problem_shape_mhb,
         tail_plan=tail_plan,

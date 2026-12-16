@@ -515,7 +515,7 @@ _COLD_PAGE_FORMAT_CASES = [
                 "attention_config": {
                     "backend": "CUTEDSL",
                     "quant_attention_config": {
-                        "algorithm": "plpa_attention",
+                        "algorithm": "plp_attention",
                         "qk_dtype": "nvfp4",
                         "ignore": ["*.self_attn"],
                     },
@@ -527,21 +527,21 @@ _COLD_PAGE_FORMAT_CASES = [
             generator.VISUAL_GEN_SCHEMA,
             {
                 "attention_config": {
-                    "quant_attention_config": {"algorithm": "plpa_attention", "qk_dtype": "fp8"}
+                    "quant_attention_config": {"algorithm": "plp_attention", "qk_dtype": "fp8"}
                 }
             },
             True,
         ),
         (
             generator.VISUAL_GEN_SCHEMA,
-            {"attention_config": {"quant_attention_config": {"algorithm": "plpa_attention"}}},
+            {"attention_config": {"quant_attention_config": {"algorithm": "plp_attention"}}},
             False,
         ),
         (
             generator.VISUAL_GEN_SCHEMA,
             {
                 "attention_config": {
-                    "quant_attention_config": {"algorithm": "plpa_attention", "qk_dtype": "bf16"}
+                    "quant_attention_config": {"algorithm": "plp_attention", "qk_dtype": "bf16"}
                 }
             },
             False,
@@ -955,14 +955,14 @@ def test_visual_gen_deco_schema_matches_runtime(
         ({"qk_dtype": "nvfp4", "q_channels": 32}, False),
     ],
 )
-def test_visual_gen_plpa_schema_matches_runtime(
+def test_visual_gen_plp_schema_matches_runtime(
     schemas: dict[str, dict], fields: dict, valid: bool, tmp_path: Path
 ) -> None:
     from pydantic import ValidationError
 
     from tensorrt_llm.visual_gen.args import VisualGenArgs
 
-    quant_attention_config = {"algorithm": "plpa_attention", **fields}
+    quant_attention_config = {"algorithm": "plp_attention", **fields}
     config = {
         "attention_config": {"backend": "CUTEDSL", "quant_attention_config": quant_attention_config}
     }

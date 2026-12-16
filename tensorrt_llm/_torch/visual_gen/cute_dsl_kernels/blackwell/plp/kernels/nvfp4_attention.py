@@ -28,7 +28,7 @@
 
 # ruff: noqa: I001, E501, F841, E712, E741
 
-"""PLPA attention kernel (Blackwell): full attention for head_dim 128 on paired NVFP4 queries
+"""PLP attention kernel (Blackwell): full attention for head_dim 128 on paired NVFP4 queries
 and keys, with the weights and the values in E4M3 and the bias of the keys in the values.
 
 Per query row r of query head h and key j of its KV head, over 128-key tiles:
@@ -954,7 +954,7 @@ def _f16_lanes_sum(first, second) -> Float32:
     )
 
 
-class BlackwellPlpaAttentionForward:
+class BlackwellPlpAttentionForward:
     arch_str: str = "sm_100"
 
     def __init__(
@@ -1895,7 +1895,7 @@ class BlackwellPlpaAttentionForward:
         v_sf_smem_layout_staged: cute.Layout,
         p_sf_smem_layout_staged: cute.Layout,
         p_tmem_layout_staged: cute.ComposedLayout,
-        tile_sched_params: tile_scheduler.PlpaTileSchedulerParams,
+        tile_sched_params: tile_scheduler.PlpTileSchedulerParams,
     ):
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         tidx, _, _ = cute.arch.thread_idx()
@@ -2299,7 +2299,7 @@ class BlackwellPlpaAttentionForward:
             )
             return tStS, tStS0, tStS1, tOtO0, tOtO1, tOrP0, tOrP1
 
-        tile_sched = tile_scheduler.create_plpa_tile_scheduler(
+        tile_sched = tile_scheduler.create_plp_tile_scheduler(
             tile_sched_params, cute.arch.block_idx(), cute.arch.grid_dim()
         )
         work_tile = tile_sched.initial_work_tile_info()

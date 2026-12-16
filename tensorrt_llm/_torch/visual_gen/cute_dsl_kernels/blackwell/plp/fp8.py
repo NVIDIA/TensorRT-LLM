@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""FP8 PLPA attention on raw BF16 Q, K and V: launcher of two CuTe DSL kernels.
+"""FP8 PLP attention on raw BF16 Q, K and V: launcher of two CuTe DSL kernels.
 
 short  E4M3 queries and keys with a 16-channel rotation, 96-key tiles. The cheaper preparation.
 long   E2M3 (6-bit) queries and keys with a 128-channel rotation, FP16 scores, 160-key tiles,
@@ -180,7 +180,7 @@ def _run(kernel: "_Kernel", q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, o
     key = (kernel, device, queries, keys, heads, kv_heads)
     compiled = _COMPILED.get(key)
     if compiled is None:
-        logger.info(f"Compiling the CuTe DSL FP8 PLPA kernels for {key[2:]} ...")
+        logger.info(f"Compiling the CuTe DSL FP8 PLP kernels for {key[2:]} ...")
         shares = (
             kernel.shares_kv_tiles and (q_tiles * (heads // kv_heads)) % attention.MC_CLUSTER == 0
         )
@@ -230,7 +230,7 @@ def _run(kernel: "_Kernel", q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, o
 
 
 @torch.compiler.disable
-def cute_dsl_fmha_plpa_fp8_fwd(
+def cute_dsl_fmha_plp_fp8_fwd(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,

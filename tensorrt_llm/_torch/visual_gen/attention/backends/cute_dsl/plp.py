@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""PLPA attention for VisualGen: full attention on NVFP4 or FP8 queries and keys.
+"""PLP attention for VisualGen: full attention on NVFP4 or FP8 queries and keys.
 
 The CuTe DSL kernels take contiguous BF16 Q [B, S_q, H, 128] and K/V [B, S_k, H_kv, 128] and
 quantize them inside the call. The backend hands them the tensors of the call as they are and
@@ -28,8 +28,8 @@ from .....attention.backends.interface import PredefinedAttentionMask
 from ..interface import AttentionBackend, AttentionTensorLayout
 
 
-class PlpaAttention(AttentionBackend):
-    """Run full attention on the PLPA kernels of the configured Q/K format."""
+class PlpAttention(AttentionBackend):
+    """Run full attention on the PLP kernels of the configured Q/K format."""
 
     def __init__(
         self,
@@ -43,31 +43,29 @@ class PlpaAttention(AttentionBackend):
     ):
         if not isinstance(quant_attention_config, PlpQuantAttentionConfig):
             raise ValueError(
-                "PlpaAttention needs a PlpQuantAttentionConfig (algorithm='plpa_attention') as "
+                "PlpAttention needs a PlpQuantAttentionConfig (algorithm='plp_attention') as "
                 "quant_attention_config."
             )
         if kwargs.get("sparse_params") is not None:
-            raise ValueError("PLPA attention takes no sparse attention parameters.")
+            raise ValueError("PLP attention takes no sparse attention parameters.")
         # The kernel modules import this package for its CuTe DSL runtime checks, so they load
         # with the first layer instead of with this module.
         self._nvfp4 = quant_attention_config.qk_dtype == "nvfp4"
         if self._nvfp4:
-            from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plpa import (
+            from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plp import (
                 nvfp4 as kernels,
             )
         else:
-            from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plpa import (
-                fp8 as kernels,
-            )
+            from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plp import fp8 as kernels
         num_kv_heads = num_kv_heads or num_heads
         if head_dim != kernels.HEAD_DIM:
             raise ValueError(
-                f"PLPA attention kernels take head dimension {kernels.HEAD_DIM}, got {head_dim} "
+                f"PLP attention kernels take head dimension {kernels.HEAD_DIM}, got {head_dim} "
                 f"in layer {layer_idx}; exclude the layer with quant_attention_config.ignore."
             )
         if num_heads % num_kv_heads:
             raise ValueError(
-                f"PLPA attention kernels take a number of query heads that is a multiple of the "
+                f"PLP attention kernels take a number of query heads that is a multiple of the "
                 f"K/V heads, got {num_heads} and {num_kv_heads} in layer {layer_idx}; exclude "
                 "the layer with quant_attention_config.ignore."
             )
@@ -97,22 +95,22 @@ class PlpaAttention(AttentionBackend):
         """
         if attention_mask != PredefinedAttentionMask.FULL:
             raise ValueError(
-                f"PLPA attention computes full attention only, got attention_mask="
+                f"PLP attention computes full attention only, got attention_mask="
                 f"{attention_mask!r} in layer {self.layer_idx}; exclude the layer with "
                 "quant_attention_config.ignore."
             )
         for name in ("key_padding_mask", "valid_seq_len", "kv"):
             if kwargs.get(name) is not None:
                 raise ValueError(
-                    f"PLPA attention attends every key of a call and takes no {name} (layer "
+                    f"PLP attention attends every key of a call and takes no {name} (layer "
                     f"{self.layer_idx})."
                 )
         kernels = self._kernels
         out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
         if self._nvfp4:
-            kernels.cute_dsl_fmha_plpa_fwd(kernels.plpa_prepare(q, k, v), out)
+            kernels.cute_dsl_fmha_plp_fwd(kernels.plp_prepare(q, k, v), out)
         else:
-            kernels.cute_dsl_fmha_plpa_fp8_fwd(q, k, v, out)
+            kernels.cute_dsl_fmha_plp_fp8_fwd(q, k, v, out)
         return out
 
     @property

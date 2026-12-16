@@ -25,10 +25,10 @@ from utils.llm_data import get_checkpoint
 
 from tensorrt_llm._torch.modules.linear import Linear
 from tensorrt_llm._torch.visual_gen.attention.backends import CuTeDSLAttention
-from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl import PlpaAttention
+from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl import PlpAttention
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig, DiffusionPipelineConfig
-from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plpa import fp8 as plpa_fp8
-from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plpa import nvfp4 as plpa_nvfp4
+from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plp import fp8 as plp_fp8
+from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plp import nvfp4 as plp_nvfp4
 from tensorrt_llm._torch.visual_gen.models.cosmos3.parameter_resolver import fill_pretrained_config
 from tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 import (
     Cosmos3VFMTransformer,
@@ -772,21 +772,21 @@ class TestCosmos3TransformerCheckpoint:
 
 
 @pytest.mark.integration
-class TestCosmos3PlpaAttention:
-    """PLPA attention reaches Cosmos3 through ``attention_config`` alone: the generation tower
+class TestCosmos3PlpAttention:
+    """PLP attention reaches Cosmos3 through ``attention_config`` alone: the generation tower
     runs on its kernels, and the causal attention of the understanding tower, which the recipe
     excludes, on the dense CUTEDSL kernels."""
 
     @pytest.fixture(autouse=True)
-    def _require_plpa_kernels(self):
+    def _require_plp_kernels(self):
         if not torch.cuda.is_available():
             pytest.skip("CUDA not available")
         if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-            pytest.skip("The PLPA attention kernels require an SM100 or SM103 GPU.")
+            pytest.skip("The PLP attention kernels require an SM100 or SM103 GPU.")
 
     @pytest.mark.high_cuda_memory
     @pytest.mark.parametrize("qk_dtype", ["nvfp4", "fp8"])
-    def test_generation_attention_runs_on_plpa(self, qk_dtype, monkeypatch):
+    def test_generation_attention_runs_on_plp(self, qk_dtype, monkeypatch):
         recipe = PlpQuantAttentionConfig(qk_dtype=qk_dtype, ignore=["*.self_attn"])
         model_config = _load_model_config(
             _require_checkpoint(),
@@ -794,16 +794,16 @@ class TestCosmos3PlpaAttention:
         )
         cfg = model_config.pretrained_config
         model = _build_random_weight_model(model_config)
-        assert all(type(layer.cross_attention.attn) is PlpaAttention for layer in model.gen_layers)
+        assert all(type(layer.cross_attention.attn) is PlpAttention for layer in model.gen_layers)
         assert all(
             type(layer.self_attn.attn) is CuTeDSLAttention for layer in model.language_model.layers
         )
 
         # The first launcher of a generation attention call, recorded with its Q and K shapes.
         kernels, name = (
-            (plpa_nvfp4, "plpa_prepare")
+            (plp_nvfp4, "plp_prepare")
             if qk_dtype == "nvfp4"
-            else (plpa_fp8, "cute_dsl_fmha_plpa_fp8_fwd")
+            else (plp_fp8, "cute_dsl_fmha_plp_fp8_fwd")
         )
         launcher = getattr(kernels, name)
         launched = []

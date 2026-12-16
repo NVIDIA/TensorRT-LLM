@@ -15,7 +15,7 @@
 
 # ruff: noqa: E501, E741
 
-"""Operands of the paired PLPA attention kernel with FP8 P and V and unit scores, from BF16 q, k, v.
+"""Operands of the paired PLP attention kernel with FP8 P and V and unit scores, from BF16 q, k, v.
 
 A token row of a head goes through the pair transform of its KV head, is centered, rotated with
 the Hadamard transform and rounded to two NVFP4 blocks,
@@ -50,7 +50,7 @@ PAIR_HEADROOM = 2.0
 SCORE_STEPS = 1024.0
 ROW_MULT_BITS = 9
 ROWS_PER_CTA = 128
-# PlpaPrepareWeightedLargest: keys and channels per thread.
+# PlpPrepareWeightedLargest: keys and channels per thread.
 LARGEST_ROWS = 16
 LARGEST_CHANNELS = 8
 # Balanced operands (see the launcher, ../nvfp4.py): rows sampled per head
@@ -341,7 +341,7 @@ def _row_max(x: Float32) -> Float32:
     return x
 
 
-class PlpaPrepareBalancedQueries(_HeadStatistics):
+class PlpPrepareBalancedQueries(_HeadStatistics):
     """Packs the query rows of balanced operands: codes, scales and score multiplier per row,
     ROW_THREADS threads per row."""
 
@@ -600,7 +600,7 @@ def _fit_block(values, fits):
     return best[0], best[1], best[2], best[3]
 
 
-class PlpaPreparePairMoments:
+class PlpPreparePairMoments:
     """Second moments of each pair of adjacent channels over up to BALANCE_TOKENS equally
     spaced rows, for each query head of a KV head's group and for the KV head's keys. One CTA
     per (KV head, member) with a thread per sampled row, which then takes one channel pair.
@@ -693,7 +693,7 @@ def _pair_basis(
     group: cutlass.Constexpr, pair: Int32, kv_head: Int32, moments: cute.Tensor, basis: cute.Tensor
 ):
     """Pair `pair` of the pair transforms of balanced operands of KV head `kv_head`
-    (`plpa_pair_basis` of the launcher) from the moments of `PlpaPreparePairMoments`: a
+    (`plp_pair_basis` of the launcher) from the moments of `PlpPreparePairMoments`: a
     symmetric 2 x 2 transform for the queries, from the query moments averaged over the group
     of `group` query heads, and its inverse for the keys. basis: FP32 (H_k, 4, 128): the query
     transform's two rows, then the key transform's."""
@@ -1376,7 +1376,7 @@ class _RotatedStatisticsMMA:
         largest magnitude of its rows once centered with that vector and rotated (`q_max`,
         `k_max`). The share shrinks until the bias of the keys, `scale` times their products
         with the center, spans at most `bias_span`. Also resets the largest key bias of the KV
-        head and sets its value scales to 1e-30, the floor PlpaPrepareWeightedLargest raises.
+        head and sets its value scales to 1e-30, the floor PlpPrepareWeightedLargest raises.
         group_sum: thread c < 128 holds the sum over the group's query heads of q_stats sums of
         channel c."""
         warp = tid // 32
@@ -1458,7 +1458,7 @@ class _RotatedStatisticsMMA:
                         ends[gains_base + Int64(row) * channels + kv_head] = gain
 
 
-class PlpaPrepareQueryStatistics(_RotatedStatisticsMMA):
+class PlpPrepareQueryStatistics(_RotatedStatisticsMMA):
     """Per query head and rotated channel: the sum, the smallest and the largest value of the
     (sampled) query rows of balanced operands, once through the pair transform of their KV head
     and rotated (`_RotatedStatisticsMMA`)."""
@@ -1511,7 +1511,7 @@ class PlpaPrepareQueryStatistics(_RotatedStatisticsMMA):
         ).launch(grid=[ctas_per_head, num_heads, 1], block=[self.threads, 1, 1], stream=stream)
 
 
-class PlpaPrepareKeyCenters(_RotatedStatisticsMMA):
+class PlpPrepareKeyCenters(_RotatedStatisticsMMA):
     """The rotated statistics of the keys of balanced operands and, per KV head, the two ends of
     the products of its keys with `share` of the mean query of its group of `group` query heads
     (`_RotatedStatisticsMMA`); the last CTA of a KV head to finish then computes its centers
@@ -1521,7 +1521,7 @@ class PlpaPrepareKeyCenters(_RotatedStatisticsMMA):
     (KV head by KV head) and, in the first two words of a KV head, its largest product and the
     factor that turns a distance from it into the logarithm of the key's weight factor. Without
     `partition` the last CTA writes the weight factors themselves behind them, (keys, KV heads);
-    with it PlpaPartitionCounts does."""
+    with it PlpPartitionCounts does."""
 
     def __init__(
         self,
@@ -1563,7 +1563,7 @@ class PlpaPrepareKeyCenters(_RotatedStatisticsMMA):
         stream: cuda.CUstream,
     ):
         """k: BF16 (S, H, 128); partials: FP32 (H, ctas_per_head, 3, 128); ends: FP32
-        (H, ctas_per_head, 2); q_stats: FP32 (H * group, 3, 128) as PlpaPrepareQueryStatistics
+        (H, ctas_per_head, 2); q_stats: FP32 (H * group, 3, 128) as PlpPrepareQueryStatistics
         writes them; counters: Int32 (H), zero; q_center: FP32 (H * group, 128); k_mean: FP32
         (H, 128); q_max: FP32 (H * group); k_max and bias_max: FP32 (H); v_scale: FP32 (H, 128);
         kv_bound and bound_offset: not read. problem_size: (query rows the statistics count,
@@ -1650,9 +1650,9 @@ def _store_query_smem(pointer, words):
     cute.make_tensor(aligned, cute.make_layout(4)).store(fragment.load())
 
 
-class PlpaPrepareQueriesMMA(_HeadStatistics):
+class PlpPrepareQueriesMMA(_HeadStatistics):
     """Packs the query rows of balanced operands (codes, scales and score multiplier per row,
-    as PlpaPrepareBalancedQueries up to the rounding of the rotation) with the rotation on the
+    as PlpPrepareBalancedQueries up to the rounding of the rotation) with the rotation on the
     tensor cores: per 128-row tile X of a query head, X M^T in tensor memory, a TMEM lane per
     row and the rotated channels in packed order (16 columns per NVFP4 block). M is the
     rotation of the head's KV head (pair transform, then normalized Hadamard) with its rows in
@@ -1691,7 +1691,7 @@ class PlpaPrepareQueriesMMA(_HeadStatistics):
         ctas_per_head: Int32,
         stream: cuda.CUstream,
     ):
-        """The arguments of `PlpaPrepareBalancedQueries` (q4 and q_sf as 32-bit words); q_mean
+        """The arguments of `PlpPrepareBalancedQueries` (q4 and q_sf as 32-bit words); q_mean
         holds the same center for the query heads of a KV head."""
         num_rows, num_heads = problem_size
         bf16 = cutlass.BFloat16
@@ -2293,7 +2293,7 @@ def _fold_scale_sign(byte: Int32) -> Int32:
     return Int32(Uint32(negative) * Uint32(0x88888888))
 
 
-class PlpaPrepareBalancedKeys(_HeadStatistics):
+class PlpPrepareBalancedKeys(_HeadStatistics):
     """Packs the key rows of balanced operands for the kernel that takes the key bias in the
     values, ROW_THREADS threads per row: codes and scales per row, every block with the best of
     `fits` scales.
@@ -2304,7 +2304,7 @@ class PlpaPrepareBalancedKeys(_HeadStatistics):
     of (largest scale byte << 16) | sum of the scale bytes. With `wide_qk` as well, the codes
     of a tile are 128-byte swizzled rows (the slots of the attention kernel built with wide_qk)
     instead of 32-byte swizzled panels. Slot t of a KV head holds the keys order[128 t ...] of
-    that head (`order`: (H, keys) int32, from PlpaPartitionOrder)."""
+    that head (`order`: (H, keys) int32, from PlpPartitionOrder)."""
 
     rows_per_cta = ROWS_PER_CTA // ROW_THREADS
 
@@ -2458,7 +2458,7 @@ class PlpaPrepareBalancedKeys(_HeadStatistics):
         in_tile = row % ROWS_PER_CTA
         tile = row // ROWS_PER_CTA
         slot = Int64(head) * tiles + tile
-        # Scale words as in PlpaPrepareBalancedQueries.
+        # Scale words as in PlpPrepareBalancedQueries.
         odd = (part & 1) == 1
         atom = cutlass.select_(odd, 2 + part // 2, part // 2)
         sf_word = (in_tile % 32) * 4 + in_tile // 32 + atom * ROWS_PER_CTA
@@ -2521,7 +2521,7 @@ PARTITION_ROWS = 256
 PARTITION_WARPS = PARTITION_ROWS // 32
 
 
-class PlpaPartitionCounts:
+class PlpPartitionCounts:
     """Stable partition of the keys of every KV head into KEY_GROUP_OCTAVES + 1 groups by the
     distance of their projection from the strongest one (first pass). One CTA per
     PARTITION_ROWS keys: every key's group, its rank among the keys of its group inside the
@@ -2608,8 +2608,8 @@ class PlpaPartitionCounts:
             counts[Int64(head) * blocks + block] = sizes[0] + (sizes[1] << 9) + (sizes[2] << 18)
 
 
-class PlpaPartitionOrder:
-    """Second pass of the partition of PlpaPartitionCounts: `order[head][position] = key`, the
+class PlpPartitionOrder:
+    """Second pass of the partition of PlpPartitionCounts: `order[head][position] = key`, the
     keys of the first group, then those of the second, and so on, each in key order."""
 
     @cute.jit
@@ -2680,7 +2680,7 @@ class PlpaPartitionOrder:
             order[Int64(head) * num_rows + start + (descriptor & 65535)] = row
 
 
-class PlpaPrepareWeightedLargest:
+class PlpPrepareWeightedLargest:
     """Per KV head and channel, raises the value scale (FP32 (H, 128), set to its floor
     beforehand) to the largest magnitude of the values times their key's weight factor
     exp(bias - largest bias). One CTA per ROWS_PER_CTA keys: thread t reads the
@@ -2772,7 +2772,7 @@ class PlpaPrepareWeightedLargest:
         cute.arch.atomic_fmax(v_scale.iterator + head * HEAD_DIM + lane, total)
 
 
-class PlpaPrepareValueTiles:
+class PlpPrepareValueTiles:
     """Value tiles of the kernel that takes the key bias in the values: per KV head and
     128-key tile, HEAD_DIM + SUM_ROWS rows of 128 E4M3 bytes. Row c < HEAD_DIM is channel c of
     the tile's keys, each times its key's weight factor, as v * factor / v_scale * 448; rows
@@ -2900,11 +2900,11 @@ def _value_fragment(low_rows, high_rows, gain0, gain1, scale0, scale1):
     return _zero_e4m3_nans(_e4m3_word(first[0], first[1], second[0], second[1]))
 
 
-class PlpaPreparePackedValueTiles:
+class PlpPreparePackedValueTiles:
     """The value rows of the slots of the attention kernel, and the key bound word of every
-    slot: what its `launch_pack_kv` makes of the tiles of `PlpaPrepareValueTiles`
+    slot: what its `launch_pack_kv` makes of the tiles of `PlpPrepareValueTiles`
     and of the key scales, bit for bit. Slot t of a KV head holds the keys order[128 t ...] of
-    that head (`order`: (H, keys) int32, from PlpaPartitionOrder), and `key_bias` their weight
+    that head (`order`: (H, keys) int32, from PlpPartitionOrder), and `key_bias` their weight
     factors. One CTA per (KV head, 128-key tile) gathers the tile's BF16 value rows into shared
     memory, encodes them from there and stores its PACKED_V_ROWS rows of 128 bytes (128-byte
     swizzled) in bulk."""
@@ -2927,7 +2927,7 @@ class PlpaPreparePackedValueTiles:
         stream: cuda.CUstream,
     ):
         """v: BF16 (S, H, 128); packed: the slots as words (H, tiles, PACKED_KV_SLOT / 4);
-        key_partials: (H, tiles, KEY_PARTIALS) words of `PlpaPrepareBalancedKeys(packed=True)`;
+        key_partials: (H, tiles, KEY_PARTIALS) words of `PlpPrepareBalancedKeys(packed=True)`;
         bound: Int32, the words of the (H, tiles) slots from index `first_bound` on."""
         num_rows, num_heads = problem_size
         tile_shape = (ROWS_PER_CTA, HEAD_DIM)

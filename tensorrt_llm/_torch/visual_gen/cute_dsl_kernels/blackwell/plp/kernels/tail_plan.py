@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Split of the last wave of work tiles of a persistent PLPA attention kernel.
+"""Split of the last wave of work tiles of a persistent PLP attention kernel.
 
 A persistent kernel launches `grid` CTAs, and CTA `c` takes the work tiles `c`, `c + grid`,
 `c + 2 * grid`, ...: one wave of work tiles per step. When the work tiles do not fill the last

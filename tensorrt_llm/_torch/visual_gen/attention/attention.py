@@ -209,8 +209,8 @@ class Attention(nn.Module):
         self._quantization_excluded = recipe is not None and is_quant_excluded(
             recipe, self.module_name
         )
-        if get_quant_algorithm(recipe) == "plpa_attention" and not self._quantization_excluded:
-            self._check_plpa_layer(
+        if get_quant_algorithm(recipe) == "plp_attention" and not self._quantization_excluded:
+            self._check_plp_layer(
                 config, sequence_parallel=enable_sequence_parallel and ulysses_size * cp_size > 1
             )
         self.eps = eps
@@ -380,13 +380,13 @@ class Attention(nn.Module):
         # The FP8 attention output is quantized with to_out's static input scale; BF16 while False.
         self._fp8_output = False
 
-    def _check_plpa_layer(self, config: DiffusionModelConfig, *, sequence_parallel: bool) -> None:
-        """Raise for a layer PLPA attention does not serve: one whose sequence is sharded
+    def _check_plp_layer(self, config: DiffusionModelConfig, *, sequence_parallel: bool) -> None:
+        """Raise for a layer PLP attention does not serve: one whose sequence is sharded
         across ranks, or one of a model that runs a statically quantized FP8 checkpoint."""
         layer = self.module_name or f"layer {self.layer_idx}"
         if sequence_parallel:
             raise ValueError(
-                "PLPA attention (algorithm='plpa_attention') attends a whole sequence on one "
+                "PLP attention (algorithm='plp_attention') attends a whole sequence on one "
                 f"rank; {layer} is sharded by sequence parallelism (Ulysses, Attention2D or Ring)."
             )
         layer_quant_mode = getattr(self.quant_config, "layer_quant_mode", None)
@@ -397,7 +397,7 @@ class Attention(nn.Module):
             and not config.dynamic_weight_quant
         ):
             raise ValueError(
-                "PLPA attention (algorithm='plpa_attention') does not run with a statically "
+                "PLP attention (algorithm='plp_attention') does not run with a statically "
                 f"quantized FP8 checkpoint ({layer})."
             )
 

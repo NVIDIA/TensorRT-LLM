@@ -12,14 +12,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The split of the last wave of work tiles of the PLPA attention kernels (`tail_plan.py`), on
+"""The split of the last wave of work tiles of the PLP attention kernels (`tail_plan.py`), on
 the CPU: `tail_work` runs on numpy scalars for every CTA and wave of a plan, and its work items
 are checked against what the code that consumes them does with them. No DSL and no GPU.
 
-The consumers, all under `cute_dsl_kernels/blackwell/plpa/` (restated below as `_key_range`,
+The consumers, all under `cute_dsl_kernels/blackwell/plp/` (restated below as `_key_range`,
 `_partial_tile` and `_merge_reads`, because their modules import the DSL):
 
-- C1, the scheduler (`PlpaTileScheduler` in `kernels/tile_scheduler.py`, which advances as
+- C1, the scheduler (`PlpTileScheduler` in `kernels/tile_scheduler.py`, which advances as
   `FmhaStaticTileScheduler` does) with the grid of `plan.grid` CTAs the kernels launch: CTA `c`
   asks for the linear work indices `c`, `c + plan.grid`, `c + 2 * plan.grid`, ...
 - C2, the loops over work items, `while work.is_valid_tile` in every warp role of the three
@@ -83,9 +83,9 @@ pytestmark = pytest.mark.cpu_only
 def _load_tail_plan():
     source = (
         pathlib.Path(__file__).resolve().parents[4]
-        / "tensorrt_llm/_torch/visual_gen/cute_dsl_kernels/blackwell/plpa/kernels/tail_plan.py"
+        / "tensorrt_llm/_torch/visual_gen/cute_dsl_kernels/blackwell/plp/kernels/tail_plan.py"
     )
-    spec = importlib.util.spec_from_file_location("_plpa_tail_plan_under_test", source)
+    spec = importlib.util.spec_from_file_location("_plp_tail_plan_under_test", source)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

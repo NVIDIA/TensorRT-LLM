@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""FP8 PLPA attention, short and long kernel: the CuTe DSL kernels against FP64 attention on the
+"""FP8 PLP attention, short and long kernel: the CuTe DSL kernels against FP64 attention on the
 same BF16 operands, and the choice between the two kernels."""
 
 import math
@@ -20,9 +20,9 @@ import math
 import pytest
 import torch
 
-from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plpa import fp8 as plpa_fp8
-from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plpa.fp8 import (
-    cute_dsl_fmha_plpa_fp8_fwd,
+from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plp import fp8 as plp_fp8
+from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plp.fp8 import (
+    cute_dsl_fmha_plp_fp8_fwd,
 )
 
 
@@ -31,7 +31,7 @@ def _require_blackwell() -> None:
         pytest.skip("CUDA is required for CuTe DSL kernels.")
     major, minor = torch.cuda.get_device_capability()
     if f"sm_{major}{minor}a" not in ("sm_100a", "sm_103a"):
-        pytest.skip("The FP8 PLPA attention kernels require a Blackwell GPU.")
+        pytest.skip("The FP8 PLP attention kernels require a Blackwell GPU.")
 
 
 def _inputs(kind: str, batch: int, queries: int, keys: int, heads_q: int, heads_k: int, seed: int):
@@ -80,7 +80,7 @@ def compare(kind: str, shape: tuple[int, int, int, int, int], long: bool, seed: 
     worst row, and whether every output value is finite."""
     q, k, v = _inputs(kind, *shape, seed=seed)
     out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
-    cute_dsl_fmha_plpa_fp8_fwd(q, k, v, out, long=long)
+    cute_dsl_fmha_plp_fp8_fwd(q, k, v, out, long=long)
     torch.cuda.synchronize()
     want = _reference(q, k, v)
     got = out.double()
@@ -153,7 +153,7 @@ def test_few_queries_repeat_bit_identical(queries, long) -> None:
     outputs = []
     for _ in range(4):
         out = torch.zeros(q.shape, dtype=torch.bfloat16, device=q.device)
-        cute_dsl_fmha_plpa_fp8_fwd(q, k, v, out, long=long)
+        cute_dsl_fmha_plp_fp8_fwd(q, k, v, out, long=long)
         torch.cuda.synchronize()
         outputs.append(out)
     assert all(torch.equal(outputs[0], other) for other in outputs[1:])
@@ -171,10 +171,10 @@ def test_batch_entries_are_independent(long) -> None:
     _require_blackwell()
     q, k, v = _inputs("gaussian", 3, 257, 129, 6, 2, seed=11)
     out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
-    cute_dsl_fmha_plpa_fp8_fwd(q, k, v, out, long=long)
+    cute_dsl_fmha_plp_fp8_fwd(q, k, v, out, long=long)
     for b in range(q.shape[0]):
         single = torch.empty(q[b : b + 1].shape, dtype=torch.bfloat16, device=q.device)
-        cute_dsl_fmha_plpa_fp8_fwd(q[b : b + 1], k[b : b + 1], v[b : b + 1], single, long=long)
+        cute_dsl_fmha_plp_fp8_fwd(q[b : b + 1], k[b : b + 1], v[b : b + 1], single, long=long)
         torch.cuda.synchronize()
         assert torch.equal(single[0], out[b])
 
@@ -183,9 +183,9 @@ def test_batch_entries_are_independent(long) -> None:
 @pytest.mark.parametrize(
     "arch, min_work",
     [
-        ("sm_103a", plpa_fp8.LONG_MIN_WORK_SM103),
-        ("sm_100a", plpa_fp8.LONG_MIN_WORK),
-        ("sm_107a", plpa_fp8.LONG_MIN_WORK),
+        ("sm_103a", plp_fp8.LONG_MIN_WORK_SM103),
+        ("sm_100a", plp_fp8.LONG_MIN_WORK),
+        ("sm_107a", plp_fp8.LONG_MIN_WORK),
     ],
 )
 def test_long_kernel_starts_at_the_work_of_the_architecture(monkeypatch, arch, min_work) -> None:
@@ -197,11 +197,11 @@ def test_long_kernel_starts_at_the_work_of_the_architecture(monkeypatch, arch, m
         queried.append(device)
         return arch
 
-    monkeypatch.setattr(plpa_fp8, "_get_gpu_arch", gpu_arch)
-    monkeypatch.setattr(plpa_fp8, "_LONG_MIN_WORK", {})
+    monkeypatch.setattr(plp_fp8, "_get_gpu_arch", gpu_arch)
+    monkeypatch.setattr(plp_fp8, "_LONG_MIN_WORK", {})
     device = torch.device("cuda", 0)
-    assert plpa_fp8._long_min_work(device) == min_work
-    assert plpa_fp8._long_min_work(device) == min_work
+    assert plp_fp8._long_min_work(device) == min_work
+    assert plp_fp8._long_min_work(device) == min_work
     assert queried == [device]
 
 
@@ -213,19 +213,19 @@ def test_unnamed_kernel_follows_the_work(long, monkeypatch) -> None:
     _require_blackwell()
     q, k, v = _inputs("gaussian", 3, 257, 129, 6, 2, seed=11)
     work = q.shape[2] * q.shape[1] * k.shape[1]
-    monkeypatch.setattr(plpa_fp8, "_LONG_MIN_WORK", {q.device: work if long else work + 1})
+    monkeypatch.setattr(plp_fp8, "_LONG_MIN_WORK", {q.device: work if long else work + 1})
     picked = []
-    kernel = plpa_fp8._kernel
+    kernel = plp_fp8._kernel
 
     def recording(long):
         picked.append(long)
         return kernel(long)
 
-    monkeypatch.setattr(plpa_fp8, "_kernel", recording)
+    monkeypatch.setattr(plp_fp8, "_kernel", recording)
     outputs = []
     for named in (None, long):
         out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
-        cute_dsl_fmha_plpa_fp8_fwd(q, k, v, out, long=named)
+        cute_dsl_fmha_plp_fp8_fwd(q, k, v, out, long=named)
         torch.cuda.synchronize()
         outputs.append(out)
     assert picked == [long, long]
@@ -238,7 +238,7 @@ def test_runs_inside_a_compiled_function() -> None:
 
     def attend(q, k, v):
         out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
-        cute_dsl_fmha_plpa_fp8_fwd(q, k, v, out, False)
+        cute_dsl_fmha_plp_fp8_fwd(q, k, v, out, False)
         return out
 
     expected = attend(q, k, v)
@@ -253,10 +253,8 @@ def test_rejects_operands_it_would_have_to_copy() -> None:
     q, k, v = _inputs("gaussian", 1, 64, 64, 4, 2, seed=3)
     out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
     with pytest.raises(ValueError, match="contiguous BF16"):
-        cute_dsl_fmha_plpa_fp8_fwd(q[:, ::2], k, v, out[:, ::2], False)
+        cute_dsl_fmha_plp_fp8_fwd(q[:, ::2], k, v, out[:, ::2], False)
     with pytest.raises(ValueError, match="contiguous BF16"):
-        cute_dsl_fmha_plpa_fp8_fwd(q.float(), k, v, out, False)
+        cute_dsl_fmha_plp_fp8_fwd(q.float(), k, v, out, False)
     with pytest.raises(ValueError, match="K/V heads"):
-        cute_dsl_fmha_plpa_fp8_fwd(
-            q[:, :, :3].contiguous(), k, v, out[:, :, :3].contiguous(), False
-        )
+        cute_dsl_fmha_plp_fp8_fwd(q[:, :, :3].contiguous(), k, v, out[:, :, :3].contiguous(), False)

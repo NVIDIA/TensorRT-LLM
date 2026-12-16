@@ -12,18 +12,18 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""PLPA attention on NVFP4 queries and keys: the CuTe DSL kernels on operands from the GPU
+"""PLP attention on NVFP4 queries and keys: the CuTe DSL kernels on operands from the GPU
 preparation and from its Torch reference."""
 
 import pytest
 import torch
 
-from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plpa.nvfp4 import (
+from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plp.nvfp4 import (
     TILE,
-    cute_dsl_fmha_plpa_fwd,
-    plpa_prepare,
-    plpa_produce,
-    plpa_repack,
+    cute_dsl_fmha_plp_fwd,
+    plp_prepare,
+    plp_produce,
+    plp_repack,
 )
 
 
@@ -32,7 +32,7 @@ def _require_blackwell() -> None:
         pytest.skip("CUDA is required for CuTe DSL kernels.")
     major, minor = torch.cuda.get_device_capability()
     if f"sm_{major}{minor}a" not in ("sm_100a", "sm_103a"):
-        pytest.skip("The PLPA attention kernel requires a Blackwell GPU.")
+        pytest.skip("The PLP attention kernel requires a Blackwell GPU.")
 
 
 def _inputs(kind: str, batch: int, queries: int, keys: int, heads_q: int, heads_k: int, seed: int):
@@ -93,11 +93,11 @@ def _launch_twice(kind, shape, seed):
     """The FP32 outputs of two launches of the kernel on the operands of the Torch producer."""
     torch.backends.cuda.matmul.allow_tf32 = False
     q, k, v = _inputs(kind, *shape, seed)
-    inputs = plpa_repack(plpa_produce(q, k, v))
+    inputs = plp_repack(plp_produce(q, k, v))
     outputs = []
     for _ in range(2):
         out = torch.full(q.shape, torch.nan, dtype=torch.float32, device=q.device)
-        cute_dsl_fmha_plpa_fwd(inputs, out)
+        cute_dsl_fmha_plp_fwd(inputs, out)
         torch.cuda.synchronize()
         outputs.append(out)
     return outputs
@@ -131,9 +131,9 @@ def test_kernel_preserves_weight_after_an_early_score_peak(keys) -> None:
     v = torch.ones_like(k)
     v[:, :TILE] = 0.0
 
-    inputs = plpa_prepare(q, k, v)
+    inputs = plp_prepare(q, k, v)
     out = torch.empty_like(q)
-    cute_dsl_fmha_plpa_fwd(inputs, out)
+    cute_dsl_fmha_plp_fwd(inputs, out)
 
     # For the zero query the exact output is the fraction of values equal to one.
     expected = 1 - TILE / keys
@@ -151,13 +151,13 @@ def test_kernel_on_prepared_inputs(shape) -> None:
     the kernel on the two differ in few values, and by little."""
     _require_blackwell()
     q, k, v = _inputs("gaussian", *shape, seed=10)
-    got = plpa_prepare(q, k, v)
-    want = plpa_repack(plpa_produce(q, k, v))
+    got = plp_prepare(q, k, v)
+    want = plp_repack(plp_produce(q, k, v))
     torch.cuda.synchronize()
     outputs = []
     for inputs in (got, want):
         out = torch.empty_like(q)
-        cute_dsl_fmha_plpa_fwd(inputs, out)
+        cute_dsl_fmha_plp_fwd(inputs, out)
         torch.cuda.synchronize()
         outputs.append(out.float())
     assert torch.isfinite(outputs[0]).all()
@@ -174,15 +174,15 @@ def test_bf16_output_is_rounded_fp32_output(shape) -> None:
     row past the last query is written."""
     _require_blackwell()
     q, k, v = _inputs("gaussian", *shape, seed=11)
-    inputs = plpa_repack(plpa_produce(q, k, v))
+    inputs = plp_repack(plp_produce(q, k, v))
     wide = torch.empty(q.shape, dtype=torch.float32, device=q.device)
-    cute_dsl_fmha_plpa_fwd(inputs, wide)
+    cute_dsl_fmha_plp_fwd(inputs, wide)
     batch, queries = q.shape[:2]
     # One batch: rows behind the output in the same buffer must keep their value.
     rows = queries + (300 if batch == 1 else 0)
     buffer = torch.full((batch, rows, *q.shape[2:]), 7.0, dtype=q.dtype, device=q.device)
     narrow = buffer[:, :queries]
-    cute_dsl_fmha_plpa_fwd(inputs, narrow)
+    cute_dsl_fmha_plp_fwd(inputs, narrow)
     torch.cuda.synchronize()
     assert torch.equal(narrow, wide.bfloat16())
     assert (buffer[:, queries:] == 7.0).all()
@@ -193,7 +193,7 @@ def test_kernel_needs_repacked_inputs() -> None:
     q, k, v = _inputs("gaussian", 1, 130, 70, 2, 1, seed=2)
     out = torch.empty_like(q)
     with pytest.raises(ValueError):
-        cute_dsl_fmha_plpa_fwd(plpa_produce(q, k, v), out)
+        cute_dsl_fmha_plp_fwd(plp_produce(q, k, v), out)
 
 
 _E2M1_VALUES = (
@@ -239,8 +239,8 @@ def test_prepare_kernels_match_the_torch_producer(shape, kind) -> None:
     _require_blackwell()
     batch, queries, keys, heads_q, heads_k = shape
     q, k, v = _inputs(kind, batch, queries, keys, heads_q, heads_k, seed=5)
-    want = plpa_produce(q, k, v)
-    got = plpa_prepare(q, k, v, packed=False)
+    want = plp_produce(q, k, v)
+    got = plp_prepare(q, k, v, packed=False)
     torch.cuda.synchronize()
     assert got.v4.shape == want.v4.shape
     assert _differing(_code_values(got.q4), _code_values(want.q4)) < 1e-3
@@ -265,9 +265,9 @@ def test_prepared_inputs_give_finite_output(shape, kind) -> None:
     """The output of the kernel on the operands of the GPU preparation is finite."""
     _require_blackwell()
     q, k, v = _inputs(kind, *shape, seed=12)
-    inputs = plpa_prepare(q, k, v)
+    inputs = plp_prepare(q, k, v)
     out = torch.empty_like(q)
-    cute_dsl_fmha_plpa_fwd(inputs, out)
+    cute_dsl_fmha_plp_fwd(inputs, out)
     torch.cuda.synchronize()
     assert torch.isfinite(out.float()).all()
 
@@ -275,7 +275,7 @@ def test_prepared_inputs_give_finite_output(shape, kind) -> None:
 def test_prepare_kernels_are_repeatable() -> None:
     _require_blackwell()
     q, k, v = _inputs("gaussian", 1, 1100, 200, 64, 8, seed=6)
-    first, second = (plpa_prepare(q, k, v, packed=False) for _ in range(2))
+    first, second = (plp_prepare(q, k, v, packed=False) for _ in range(2))
     torch.cuda.synchronize()
     for name in ("q4", "q_sf", "k4", "k_sf", "v4", "q_mult", "v_scale"):
         assert torch.equal(getattr(first, name), getattr(second, name)), name
@@ -297,8 +297,8 @@ def test_prepare_writes_the_slots(shape, kind) -> None:
     repacking the operands it writes with `packed=False` gives."""
     _require_blackwell()
     q, k, v = _inputs(kind, *shape, seed=13)
-    want = plpa_repack(plpa_prepare(q, k, v, packed=False))
-    got = plpa_prepare(q, k, v)
+    want = plp_repack(plp_prepare(q, k, v, packed=False))
+    got = plp_prepare(q, k, v)
     torch.cuda.synchronize()
     for name in ("q4", "q_sf", "q_mult", "v_scale", "packed_kv", "kv_bound"):
         assert torch.equal(getattr(got, name), getattr(want, name)), name
@@ -314,13 +314,13 @@ def test_prepare_packs_queries_on_tensor_cores(shape, monkeypatch) -> None:
     coefficients are rounded to two BF16 values each: the same operands as from the kernel
     that rotates on the CUDA cores, up to rare changes of a code or a scale."""
     _require_blackwell()
-    from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plpa import nvfp4
+    from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plp import nvfp4
 
     q, k, v = _inputs("gaussian", *shape, seed=12)
-    want = plpa_prepare(q, k, v)
+    want = plp_prepare(q, k, v)
     torch.cuda.synchronize()
     monkeypatch.setattr(nvfp4, "QUERY_PACK_MIN_TILES", 0)
-    got, again = (plpa_prepare(q, k, v) for _ in range(2))
+    got, again = (plp_prepare(q, k, v) for _ in range(2))
     torch.cuda.synchronize()
     for name in ("q4", "q_sf", "q_mult"):
         assert torch.equal(getattr(got, name), getattr(again, name)), name
@@ -336,7 +336,7 @@ def test_prepare_packs_queries_on_tensor_cores(shape, monkeypatch) -> None:
     outputs = []
     for inputs in (got, want):
         out = torch.empty_like(q)
-        cute_dsl_fmha_plpa_fwd(inputs, out)
+        cute_dsl_fmha_plp_fwd(inputs, out)
         torch.cuda.synchronize()
         outputs.append(out.float())
     assert torch.isfinite(outputs[0]).all()
@@ -354,7 +354,7 @@ def test_wide_score_product_gives_identical_output(shape, producer, dtype, monke
     """On sm_103 large problems run the kernel with the 96-channel score product on K codes
     stored as 128-byte swizzled rows: the same output, bit for bit."""
     _require_blackwell()
-    from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plpa import nvfp4
+    from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plp import nvfp4
 
     if nvfp4._get_gpu_arch(torch.device("cuda")) != nvfp4.WIDE_QK_ARCH:
         pytest.skip("The 96-channel score product requires sm_103.")
@@ -362,11 +362,11 @@ def test_wide_score_product_gives_identical_output(shape, producer, dtype, monke
 
     def run():
         if producer == "prepare":
-            inputs = plpa_prepare(q, k, v)
+            inputs = plp_prepare(q, k, v)
         else:
-            inputs = plpa_repack(plpa_produce(q, k, v))
+            inputs = plp_repack(plp_produce(q, k, v))
         out = torch.full(q.shape, torch.nan, dtype=dtype, device=q.device)
-        cute_dsl_fmha_plpa_fwd(inputs, out)
+        cute_dsl_fmha_plp_fwd(inputs, out)
         torch.cuda.synchronize()
         return inputs, out
 
@@ -383,8 +383,8 @@ def test_prepare_rejects_other_inputs() -> None:
     _require_blackwell()
     q, k, v = _inputs("gaussian", 1, 130, 70, 2, 1, seed=2)
     with pytest.raises(ValueError):
-        plpa_prepare(q.float(), k, v)
+        plp_prepare(q.float(), k, v)
     with pytest.raises(ValueError):
-        plpa_prepare(q, k, v[:, :60])
+        plp_prepare(q, k, v[:, :60])
     with pytest.raises(ValueError):
-        plpa_prepare(q[:, :, :1], k.repeat(1, 1, 2, 1), v.repeat(1, 1, 2, 1))
+        plp_prepare(q[:, :, :1], k.repeat(1, 1, 2, 1), v.repeat(1, 1, 2, 1))
