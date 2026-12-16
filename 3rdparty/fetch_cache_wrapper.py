@@ -195,7 +195,8 @@ def handle_clone(global_args: list[str], clone_args: list[str]):
 
 
 _DIR_GLOBAL_OPTS = frozenset({"-C"})
-_REPO_GLOBAL_OPTS = frozenset({"-C", "--git-dir", "--work-tree"})
+_PATH_REPO_OPTS = frozenset({"--git-dir", "--work-tree"})
+_REPO_GLOBAL_OPTS = _DIR_GLOBAL_OPTS | _PATH_REPO_OPTS
 
 
 def _normalize_submodule_path(path: str, prefix: str = "") -> str:
@@ -279,6 +280,54 @@ def _strip_global_opts(
     return stripped
 
 
+def _prepare_submodule_global_args(global_args: list[str]) -> list[str]:
+    """Drop ``-C`` (absorbed into ``cwd=top``) and absolutize ``--git-dir`` / ``--work-tree``.
+
+    Git resolves ``--git-dir`` and ``--work-tree`` relative to the working
+    directory after applying all ``-C`` options, so relative values must be
+    resolved before subprocesses run with ``cwd=top``.
+    """
+    effective_cwd = os.getcwd()
+    i = 0
+    while i < len(global_args):
+        arg = global_args[i]
+        if arg == "-C" and i + 1 < len(global_args):
+            effective_cwd = os.path.normpath(os.path.join(effective_cwd, global_args[i + 1]))
+            i += 2
+        elif arg.startswith("-C") and len(arg) > 2:
+            effective_cwd = os.path.normpath(os.path.join(effective_cwd, arg[2:]))
+            i += 1
+        elif arg in _GIT_GLOBAL_OPTS_WITH_VALUE:
+            i += 2
+        else:
+            i += 1
+
+    stripped = _strip_global_opts(global_args, _DIR_GLOBAL_OPTS)
+    resolved: list[str] = []
+    i = 0
+    while i < len(stripped):
+        arg = stripped[i]
+        if arg in _PATH_REPO_OPTS and i + 1 < len(stripped):
+            val = stripped[i + 1]
+            if not os.path.isabs(val):
+                val = os.path.abspath(os.path.join(effective_cwd, val))
+            resolved.extend((arg, val))
+            i += 2
+        elif any(arg.startswith(f"{opt}=") for opt in _PATH_REPO_OPTS):
+            opt, val = arg.split("=", 1)
+            if not os.path.isabs(val):
+                val = os.path.abspath(os.path.join(effective_cwd, val))
+            resolved.append(f"{opt}={val}")
+            i += 1
+        elif arg in _GIT_GLOBAL_OPTS_WITH_VALUE:
+            resolved.extend(stripped[i : i + 2])
+            i += 2
+        else:
+            resolved.append(arg)
+            i += 1
+    return resolved
+
+
 # ---------------------------------------------------------------------------
 # submodule update --init
 # ---------------------------------------------------------------------------
@@ -308,10 +357,10 @@ def handle_submodule(global_args: list[str], sub_args: list[str]) -> None:
     if not os.path.isfile(gitmodules):
         passthrough()
 
-    # Per-path subprocess calls below pin cwd=top so the worktree is
-    # anchored regardless of the caller's CWD.  Drop any -C from global_args
-    # (already resolved into `top`) while preserving config flags like -c.
-    sub_global_args = _strip_global_opts(global_args, _DIR_GLOBAL_OPTS)
+    # Per-path subprocess calls below pin cwd=top so the worktree is anchored
+    # regardless of the caller's CWD.  Drop any -C (resolved into `top`) and
+    # absolutize relative --git-dir/--work-tree paths before changing cwd.
+    sub_global_args = _prepare_submodule_global_args(global_args)
 
     # Parse .gitmodules
     r = subprocess.run(

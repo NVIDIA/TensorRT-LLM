@@ -53,8 +53,8 @@ if(NOT TARGET libprotobuf)
 endif()
 
 # gRPC's C++ library without TLS (grpc++_unsecure). It builds on the abseil and
-# protobuf above; its c-ares, re2 and zlib are its own. Only what consumers link
-# is built (EXCLUDE_FROM_ALL).
+# protobuf above; its c-ares and zlib are its own (re2 is unused by insecure
+# targets). Only what consumers link is built (EXCLUDE_FROM_ALL).
 function(engine_service_fetch_grpc)
   set(CMAKE_POSITION_INDEPENDENT_CODE ON)
   set(CMAKE_C_VISIBILITY_PRESET hidden)
@@ -91,10 +91,9 @@ function(engine_service_fetch_grpc)
   set(_gRPC_PROTOBUF_WELLKNOWN_INCLUDE_DIR ${protobuf_SOURCE_DIR}/src)
   set(gRPC_SSL_PROVIDER none)
   set(gRPC_CARES_PROVIDER module)
-  set(gRPC_RE2_PROVIDER module)
+  set(gRPC_RE2_PROVIDER none)
   set(gRPC_ZLIB_PROVIDER module)
   set(gRPC_BENCHMARK_PROVIDER none)
-  set(RE2_BUILD_TESTING OFF)
   FetchContent_MakeAvailable(grpc)
   add_subdirectory(${grpc_SOURCE_DIR} ${grpc_BINARY_DIR} EXCLUDE_FROM_ALL)
 endfunction()
