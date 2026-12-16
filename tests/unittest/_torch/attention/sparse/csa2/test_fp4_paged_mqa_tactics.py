@@ -181,3 +181,36 @@ def test_fp4_paged_mqa_tactics(next_n: int, monkeypatch: pytest.MonkeyPatch) -> 
     graph.replay()
     assert torch.isposinf(captured[0, 0])
     assert captured[1, 0] == 2.0**126
+
+    if next_n == 2:
+        # The second row's head 23 is the last doubled head in a packed pair.
+        sf[1, 23], sf[1, 24] = 187, 127
+        assert torch.isposinf(runner(inputs, tactic=0)[1, 0])
+        sf[1, 23], sf[1, 24] = 127, 187
+        assert runner(inputs, tactic=0)[1, 0] == 2.0**126
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+    reason="SM103 FP4 paged MQA tactics",
+)
+@pytest.mark.parametrize("width", [64, 192])
+def test_partial_tile_page_lookup(width: int) -> None:
+    """A read past row zero would fetch row one's zero page into the unmasked half-tile."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.fp4_mqa import Fp4PagedMqaLogitsRunner
+
+    q, scales, kv, weights, lengths, table = _inputs(2, 2, width)[:6]
+    q.fill_(0x22)
+    scales.fill_(0x7F7F7F7F)
+    weights.fill_(1)
+    pages = kv.view(-1, 4352)
+    pages[:, :4096] = 0x22
+    pages[:, 4096:] = 127
+    pages[table[1, :1], :4096] = 0
+    assert table.stride() == (width // 64, 1)
+    lengths[0] = width
+    runner = Fp4PagedMqaLogitsRunner(q, width + 64)
+    schedule = deep_gemm.get_paged_mqa_logits_metadata(lengths[:, None], 64, runner.sms)
+    logits = runner([q, scales, kv, weights, lengths, table, schedule], tactic=2)
+    # The two halves of the final tile must both read the last backed page.
+    assert (logits[0, -128:] == 128 * 32).all()
