@@ -2533,16 +2533,15 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     # A failed refresh must not leave the old bank eligible for reuse.
                     self._csa2_buffers.pop(_BANK_WRITER, None)
                     replay_starts_np = np.asarray(replay_starts, dtype=np.int64)
-                if remapped:
-                    uploads = _CoalescedUploads(self)
-                    starts32 = starts_np.astype(np.int32)
-                    self._csa2_query_base = uploads.copy("query_base", starts32)
-                    uploads.copy("source_base", starts32)
-                    self.csa2_replay_start_positions = uploads.copy(
-                        "replay_starts", replay_starts_np
-                    )
-                    uploads.flush()
-                if refresh:
+                    if remapped:
+                        uploads = _CoalescedUploads(self)
+                        starts32 = starts_np.astype(np.int32)
+                        self._csa2_query_base = uploads.copy("query_base", starts32)
+                        uploads.copy("source_base", starts32)
+                        self.csa2_replay_start_positions = uploads.copy(
+                            "replay_starts", replay_starts_np
+                        )
+                        uploads.flush()
                     self._refresh_steady_page_tables(
                         swa_publication,
                         request_ids,
@@ -2742,6 +2741,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         query_ranges = self.csa2_request_query_ranges
         owners = manager.layout.kv_source_layer_ids
         context_requests = self.num_contexts
+        shared_geometry = shared_cu = None
         if self.csa2_replay_mode is None:
             # Every owner reads the same source rows.
             shared_geometry = (
@@ -2755,6 +2755,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         table_live = manager.batch_table_live()
         self._csa2_main_domain_matrix = None
         numeric_counts = False
+        last_pages = None
         if context_requests:
             # Shared prefill staging only uses the leading context rows. Include
             # their published pages so upward live-end corrections fit.

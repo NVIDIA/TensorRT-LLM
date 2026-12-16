@@ -43,6 +43,7 @@ from ._arch_index import (MODEL_ARCH_TO_MODULE, SPEC_MODE_TO_MODULE,
                           is_builtin_zoo_module)
 
 if TYPE_CHECKING:
+    from ...llmapi.llm_args import TorchLlmArgs
     from ..recurrent_state_spec import RecurrentStateSpec
     # The checkpoints package imports this module, so import its loader base
     # classes for type checking only.
@@ -776,6 +777,7 @@ class DecoderModelForCausalLM(nn.Module,
         self.model = model
         self.pp_rank = config.mapping.pp_rank
         self.pp_size = config.mapping.pp_size
+        weight = None
         self.has_custom_lm_head = False
 
         # Quant config for lm_head (applies to both the attention-DP replicated
@@ -827,7 +829,7 @@ class DecoderModelForCausalLM(nn.Module,
                 output_dtype=config.lm_head_output_dtype,
             )
 
-            if self.has_custom_lm_head:
+            if weight is not None:
                 with torch.no_grad():
                     if config.mapping.tp_size > 1:
                         weight = split_matrix_tp(

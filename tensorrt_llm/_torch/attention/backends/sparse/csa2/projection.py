@@ -149,7 +149,8 @@ def l2_touch(tensors: tuple[torch.Tensor, ...], sink: torch.Tensor, block: int =
         args += [tensor.view(torch.uint8).view(torch.int32), size // 4]
     while len(args) < 6:
         args += [sink, 0]
-    _l2_touch_kernel[(sink.numel(),)](*args, sink, block, num_warps=8)
+    a, a_words, b, b_words, c, c_words = args
+    _l2_touch_kernel[(sink.numel(),)](a, a_words, b, b_words, c, c_words, sink, block, num_warps=8)
 
 
 _PREFETCH_COMPILED = {}

@@ -472,6 +472,10 @@ def _glue_kernels():
                         value = slot * scale + (total % scale + offset) % scale
                 dst[dst_base + Int64(column)] = value
 
+    PageTableConvertKernel.kernel.set_name_prefix(
+        PageTableConvertKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+    )
+
     class TableCopyKernel:
         """Copy many int32 ``[rows, columns]`` tables in one launch: one CTA per (row,
         table) of an int64 ``[tables, 6]`` descriptor table of (source, destination,
@@ -1343,6 +1347,10 @@ def _glue_kernels():
                 if key == Int32(_INT32_MAX):
                     key = Int32(-1)
                 indices_t[q, k] = key
+
+    FinalizeSelectionKernel.kernel.set_name_prefix(
+        FinalizeSelectionKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+    )
 
     class FinalizeShuffleSelectionKernel:
         """``FinalizeSelectionKernel``'s paged sort (same output) with the bitonic network in
@@ -7512,6 +7520,10 @@ def _cache_kernels():
                     # a redundant atomic, while most row blocks find their bit set.
                     if (bitmap_t[word] & bit) == 0:
                         cute.arch.atomic_or(bitmap_t.iterator + word, bit)
+
+    StageScalesKernel.kernel.set_name_prefix(
+        StageScalesKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+    )
 
     class StageScaleFinalizeKernel:
         """Turn the observed group-scale bitmaps into one power-of-two staging scale.

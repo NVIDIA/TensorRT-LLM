@@ -2134,6 +2134,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         # FlashInfer's packed views of the scratch-backed post-conv outputs.
         packed: Optional[_PackedPostConv] = None
 
+        prefill_inputs = verify_prefill_inputs = verify_decode_inputs = decode_qkv = None
         conv_states_to_use = conv_states
         use_mtp_replay = kwargs.get("use_mtp_replay", False)
         # Context-only batches may take the fused prefill conv, which leaves mixed_qkv untouched. Not under
@@ -2204,6 +2205,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                         hoist_x=True,
                     )
                     mixed_qkv_d = mixed_qkv_d.transpose(1, 2).reshape(num_decode_tokens, -1)
+                verify_decode_inputs = (mixed_qkv_d, a_d, b_d)
             else:
                 mixed_qkv_d = causal_conv1d_update(
                     mixed_qkv_d,
@@ -2215,7 +2217,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                 )
             if is_target_verify:
                 if num_prefill_tokens > 0:
-                    query_p, key_p, value_p, g_p, beta_p, _ = self._prefill_conv_post_conv(
+                    verify_prefill_inputs = self._prefill_conv_post_conv(
                         mixed_qkv_p,
                         conv_states_to_use,
                         has_initial_states_p,
@@ -2241,9 +2243,10 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                     query_d = mixed_qkv_d[..., :key_size]
                     key_d = mixed_qkv_d[..., key_size : key_size * 2]
                     value_d = mixed_qkv_d[..., key_size * 2 :]
+                    decode_qkv = (query_d, key_d, value_d)
                 else:
                     # Copies q/k/v into separate contiguous tensors.
-                    query_d, key_d, value_d = pack_gdn_decode_qkv(
+                    decode_qkv = pack_gdn_decode_qkv(
                         mixed_qkv_d,
                         self.num_k_heads_per_tp,
                         self.head_k_dim,
@@ -2256,7 +2259,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                 # prefill state workspace holds prefill requests only.
                 assert num_decode_tokens == num_decodes, "mixed decode rows are one token each"
                 decode_recurrent = (mixed_qkv_d, a[num_prefill_tokens:], b[num_prefill_tokens:])
-                query, key, value, g, beta, packed = self._prefill_conv_post_conv(
+                prefill_inputs = self._prefill_conv_post_conv(
                     mixed_qkv_p,
                     conv_states_to_use,
                     has_initial_states_p,
@@ -2267,7 +2270,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                     g_linear,
                 )
         elif fused_conv:
-            query, key, value, g, beta, packed = self._fused_prefill_conv_post(
+            prefill_inputs = self._fused_prefill_conv_post(
                 mixed_qkv,
                 conv_states_to_use,
                 query_start_loc,
@@ -2288,7 +2291,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                         conv_states, inforward_window, inforward_split, kwargs["inforward_stage"][1]
                     )
         else:
-            query, key, value, g, beta, packed = self._prefill_conv_post_conv(
+            prefill_inputs = self._prefill_conv_post_conv(
                 mixed_qkv,
                 conv_states_to_use,
                 has_initial_states,
@@ -2303,9 +2306,11 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                     conv_states, inforward_window, inforward_split, kwargs["inforward_stage"][1]
                 )
 
-        if is_target_verify and num_decode_tokens > 0:
+        if verify_decode_inputs is not None:
+            mixed_qkv_d, a_d, b_d = verify_decode_inputs
             attn_out_prefill = None
-            if num_prefill_tokens > 0:
+            if verify_prefill_inputs is not None:
+                query_p, key_p, value_p, g_p, beta_p, _ = verify_prefill_inputs
                 output_p = output[:, :num_prefill_tokens, :, :] if output is not None else None
                 # Same indexed, in-place state I/O as the non-verify prefill path
                 # below: read each request's initial state from its pool slot and
@@ -2361,6 +2366,8 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                     return attn_out_decode
                 return torch.cat((attn_out_prefill, attn_out_decode), dim=1)
 
+            assert decode_qkv is not None
+            query_d, key_d, value_d = decode_qkv
             query_d = query_d.reshape(
                 num_decodes, draft_token_num, self.num_k_heads // self.attn_tp_size, self.head_k_dim
             )
@@ -2458,6 +2465,8 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                 return attn_out_decode
             return torch.cat((attn_out_prefill, attn_out_decode), dim=1)
 
+        assert prefill_inputs is not None
+        query, key, value, g, beta, packed = prefill_inputs
         if inforward_split is not None:
             return _inforward_split_prefill_core(
                 query,
@@ -2501,8 +2510,17 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         if packed is not None and g_linear and use_cp is False and output_p is not None:
             # FlashInfer's layouts straight from the scratch views: the launch
             # only, none of the adapter's layout / dtype / validation work.
+            q3, k3, v3, g2, beta2 = packed
             if chunk_gated_delta_rule_indexed_direct(
-                *packed, output_p.squeeze(0), scan_cu_seqlens, ssm_states, scan_state_indices
+                q3,
+                k3,
+                v3,
+                g2,
+                beta2,
+                output_p.squeeze(0),
+                scan_cu_seqlens,
+                ssm_states,
+                scan_state_indices,
             ):
                 core_attn_out = output_p
         if core_attn_out is None:

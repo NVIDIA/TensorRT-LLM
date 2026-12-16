@@ -274,6 +274,7 @@ def compact_stop_words(
     result = torch.empty(tokens.shape, device=tokens.device, dtype=torch.bool)
     if requests == 0:
         return result
+    step_stride, request_stride, beam_stride = tokens.stride()
     if not single_token_only:
         _compact_stop_history_kernel[(requests, beams)](
             metadata,
@@ -281,7 +282,9 @@ def compact_stop_words(
             tokens,
             accepted,
             slots,
-            *tokens.stride(),
+            step_stride,
+            request_stride,
+            beam_stride,
             0,
             steps,
             isinstance(accepted, torch.Tensor),
@@ -293,7 +296,9 @@ def compact_stop_words(
         slots,
         tokens,
         result,
-        *tokens.stride(),
+        step_stride,
+        request_stride,
+        beam_stride,
         requests,
         steps,
         beams,
@@ -306,7 +311,9 @@ def compact_stop_words(
             tokens,
             accepted,
             slots,
-            *tokens.stride(),
+            step_stride,
+            request_stride,
+            beam_stride,
             0,
             steps,
             isinstance(accepted, torch.Tensor),
