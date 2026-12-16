@@ -459,6 +459,7 @@ def _receive_session(
     receiver._ownership_admission_lock = threading.Lock()
     receiver._ownership_poisoned = None
     receiver._dealers = {}
+    receiver._registrations = {}
     receiver._messenger = Mock()
     receiver._registrar = SimpleNamespace(
         self_rank_info=SimpleNamespace(instance_name="gen", instance_rank=0)

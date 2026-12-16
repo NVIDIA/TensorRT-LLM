@@ -248,8 +248,8 @@ def encode_tensor_ref(
 
     dt, shape, raw_buf, device = _tensor_to_raw_view(tensor)
 
-    # Select delivery in preference order; TENSOR_DELIVERY_CUDA_IPC is skipped because
-    # open_cuda_ipc_ref cannot reconstruct PyTorch caching-allocator handles without refcounters.
+    # This encoder sends host bytes. CUDA IPC requires the original device allocation
+    # and a producer that keeps it alive until the consumer releases it.
     chosen = None
     for pref in delivery_pref:
         if pref == pb.common_pb2.TENSOR_DELIVERY_INLINE:

@@ -16,7 +16,6 @@ import asyncio
 import contextlib
 import gc
 import importlib
-import ipaddress
 import json
 import os
 import re
@@ -73,6 +72,8 @@ from tensorrt_llm.llmapi.disagg_utils import (DisaggClusterConfig,
 # isort: split
 from tensorrt_llm.llmapi.disagg_utils import (extract_disagg_cluster_config,
                                               parse_metadata_server_config_file)
+from tensorrt_llm.llmapi.engine_client._endpoint_config import (
+    read_engine_endpoint, validate_engine_env_overrides)
 from tensorrt_llm.llmapi.llm_args import (SERVE_CLI_CONFIG_FIELDS,
                                           BaseCudaGraphConfig,
                                           CacheTransceiverConfig, KvCacheConfig,
@@ -192,7 +193,7 @@ def is_non_default_or_required(param_name, value, explicit_cli_keys):
     if callable(default):
         default = default()
     elif field_info.default_factory is not None:
-        default = field_info.default_factory()
+        default = field_info.get_default(call_default_factory=True)
 
     return value != default
 
@@ -1736,39 +1737,10 @@ def serve(
         # VisualGen reports no startup error category or startup state.
         _mark_visual_gen()
     logger.set_level(log_level)
-    raw_engine_endpoint = os.getenv("TLLM_ENGINE_ENDPOINT")
-    engine_endpoint: Optional[str] = (raw_engine_endpoint.strip() if
-                                      raw_engine_endpoint is not None else None)
-    if engine_endpoint == "":
-        raise click.UsageError("TLLM_ENGINE_ENDPOINT must not be empty")
-
-    def _parse_engine_timeout_env(env_name: str) -> Optional[float]:
-        raw = os.getenv(env_name)
-        if raw is None:
-            return None
-        stripped = raw.strip()
-        if not stripped:
-            raise click.UsageError(
-                f"{env_name} must be a finite number greater than 0, got {raw!r}"
-            )
-        try:
-            value = float(stripped)
-        except ValueError as exc:
-            raise click.UsageError(
-                f"{env_name} must be a finite number greater than 0, got {raw!r}"
-            ) from exc
-        if engine_endpoint is None:
-            raise click.UsageError(
-                f"{env_name} requires TLLM_ENGINE_ENDPOINT to be set")
-        if not 0 < value < float("inf"):
-            raise click.UsageError(
-                f"{env_name} must be a finite number greater than 0")
-        return value
-
-    engine_timeouts = {
-        name: _parse_engine_timeout_env(name)
-        for name in ("TLLM_ENGINE_READY_TIMEOUT", "TLLM_ENGINE_CONTROL_TIMEOUT")
-    }
+    try:
+        engine_endpoint = read_engine_endpoint()
+    except ValueError as exc:
+        raise click.UsageError(str(exc)) from exc
     if engine_endpoint is not None:
         conflicting = {
             "--grpc (--grpc-protocol smg)": grpc
@@ -1792,76 +1764,6 @@ def serve(
                 f"TLLM_ENGINE_ENDPOINT cannot be combined with {', '.join(used)}"
             )
 
-        def _is_valid_port(port_str: str) -> bool:
-            return (port_str.isascii() and port_str.isdigit()
-                    and 0 < int(port_str) < 65536)
-
-        def _is_valid_host_port(host_port: str) -> bool:
-            engine_host, sep, engine_port = host_port.rpartition(":")
-            if not sep or not engine_host:
-                return False
-            if engine_host.startswith("[") and engine_host.endswith("]"):
-                try:
-                    ipaddress.IPv6Address(engine_host[1:-1])
-                    valid_host = True
-                except ValueError:
-                    valid_host = False
-            else:
-                valid_host = (re.fullmatch(r"[A-Za-z0-9._-]+", engine_host)
-                              is not None)
-            return valid_host and _is_valid_port(engine_port)
-
-        def _is_valid_ipv4_port(host_port: str) -> bool:
-            engine_host, sep, engine_port = host_port.rpartition(":")
-            if not sep or not engine_host or not _is_valid_port(engine_port):
-                return False
-            try:
-                ipaddress.IPv4Address(engine_host)
-            except ValueError:
-                return False
-            return True
-
-        def _is_valid_ipv6_port(host_port: str) -> bool:
-            engine_host, sep, engine_port = host_port.rpartition(":")
-            if (not sep or not engine_host.startswith("[")
-                    or not engine_host.endswith("]")
-                    or not _is_valid_port(engine_port)):
-                return False
-            try:
-                ipaddress.IPv6Address(engine_host[1:-1])
-            except ValueError:
-                return False
-            return True
-
-        if any(ch.isspace() for ch in engine_endpoint):
-            valid_endpoint = False
-        elif engine_endpoint.startswith("unix:///"):
-            valid_endpoint = len(
-                engine_endpoint[len("unix:///"):].lstrip("/")) > 0
-        elif engine_endpoint.startswith("unix:"):
-            uds_rest = engine_endpoint[len("unix:"):]
-            valid_endpoint = len(uds_rest) > 0 and not uds_rest.startswith("//")
-        elif engine_endpoint.startswith("unix-abstract:"):
-            valid_endpoint = len(engine_endpoint[len("unix-abstract:"):]) > 0
-        elif engine_endpoint.startswith("dns:///"):
-            valid_endpoint = _is_valid_host_port(
-                engine_endpoint[len("dns:///"):])
-        elif engine_endpoint.startswith("ipv4:"):
-            parts = engine_endpoint[len("ipv4:"):].split(",")
-            valid_endpoint = bool(parts) and all(
-                _is_valid_ipv4_port(p) for p in parts)
-        elif engine_endpoint.startswith("ipv6:"):
-            parts = engine_endpoint[len("ipv6:"):].split(",")
-            valid_endpoint = bool(parts) and all(
-                _is_valid_ipv6_port(p) for p in parts)
-        else:
-            valid_endpoint = _is_valid_host_port(engine_endpoint)
-        if not valid_endpoint:
-            raise click.UsageError(
-                "TLLM_ENGINE_ENDPOINT must be host:port (with an IPv6 host in "
-                "brackets as in [::1]:8000), dns:///host:port, ipv4:/ipv6: "
-                "or unix:///path, got "
-                f"{engine_endpoint!r}")
         if gpus_per_node is None:
             # No executor runs here, so the node needs no GPU.
             gpus_per_node = 1
@@ -2024,27 +1926,11 @@ def serve(
         nonlocal server_role, allow_request_chat_template
         env_overrides = raw_llm_args_extra_dict.get("env_overrides")
         if isinstance(env_overrides, dict):
-            if ("TLLM_ENGINE_ENDPOINT" in env_overrides
-                    and str(env_overrides["TLLM_ENGINE_ENDPOINT"]).strip()
-                    != engine_endpoint):
-                prefix = ("OpenEngine requires TLLM_ENGINE_ENDPOINT"
-                          if grpc and grpc_protocol == "openengine" else
-                          "TLLM_ENGINE_ENDPOINT must be set")
-                raise click.UsageError(
-                    f"{prefix} in the process environment and does not allow "
-                    "env_overrides to change it.")
-            for timeout_env, timeout in engine_timeouts.items():
-                if timeout_env not in env_overrides:
-                    continue
-                override = str(env_overrides[timeout_env]).strip()
-                try:
-                    same_timeout = float(override) == timeout
-                except ValueError:
-                    same_timeout = False
-                if not same_timeout:
-                    raise click.UsageError(
-                        f"{timeout_env} must be set in the process environment "
-                        "and does not allow env_overrides to change it.")
+            try:
+                validate_engine_env_overrides(env_overrides,
+                                              process_endpoint=engine_endpoint)
+            except ValueError as exc:
+                raise click.UsageError(str(exc)) from exc
 
         llm_args, _ = get_llm_args(
             model=model,
