@@ -91,7 +91,7 @@ def _install_fa4_2cta_hook() -> bool:
     with _fa4_hook_lock:
         if _fa4_hook_state:
             return _fa4_hook_state[0]
-        installed = False
+        reason = None
         try:
             version = importlib.metadata.version("flash-attn-4")
         except importlib.metadata.PackageNotFoundError:
@@ -122,12 +122,12 @@ def _install_fa4_2cta_hook() -> bool:
                     return original(is_fwd)
 
                 fa_utils._get_disable_2cta_default = _get_disable_2cta_default
-                installed = True
-        if not installed:
+        if reason is not None:
             logger.warning(
                 f"{reason}: two_cta=True has no effect, and every FA4 forward keeps the 2-CTA "
                 f"setting FA4 read at import ({FA_DISABLE_2CTA_ENV})."
             )
+        installed = reason is None
         _fa4_hook_state.append(installed)
         return installed
 

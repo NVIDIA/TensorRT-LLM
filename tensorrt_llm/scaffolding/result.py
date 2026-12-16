@@ -1,7 +1,10 @@
 import asyncio
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, List, Mapping, Optional, Union
+from typing import TYPE_CHECKING, Any, List, Mapping, Optional, Union
+
+if TYPE_CHECKING:
+    from .task_collection import TaskCollection
 
 
 @dataclass
