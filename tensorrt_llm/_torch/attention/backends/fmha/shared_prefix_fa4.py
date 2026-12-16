@@ -184,7 +184,6 @@ class Fa4Prefix:
 
     MAX_CHUNK_QUERIES = 128
     TILE_MN = (128, 128)
-    NUM_THREADS = 384
 
     def __init__(
         self,
@@ -237,7 +236,6 @@ class Fa4Prefix:
             softmax_scale=sm_scale,
             causal=False,
             tile_mn=self.TILE_MN,
-            num_threads=self.NUM_THREADS,
             num_splits=1,
             pack_gqa=None,
             out=self.out,

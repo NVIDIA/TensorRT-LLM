@@ -1,5 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Small B300 correctness and fallback checks for packed BF16 vision attention."""
 
 from types import SimpleNamespace
@@ -8,6 +21,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.attention.backends.fmha.flash_attn4_context import FlashAttn4ContextFmha
+from tensorrt_llm._torch.attention.backends.fmha.manager import FmhaManager
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     AttentionInputType,
@@ -109,6 +123,17 @@ def test_context_declines_unsupported_requests(unsupported: str) -> None:
         args.output = padded[:, : args.output.shape[1]]
     assert not fmha.is_supported(*operands, metadata, args)
     assert fmha.attn is owner
+
+
+def test_selection_rechecks_optional_outputs() -> None:
+    """A cached vision backend must not silently discard a request for attention statistics."""
+    owner, _, metadata, args, (q, k, v), _, _ = _case(True)
+    manager = FmhaManager(owner, [FlashAttn4ContextFmha], use_fmha_libs_env=False)
+    stats = torch.empty(1, device="cuda")
+    for output in (None, stats, None):
+        args.softmax_stats_tensor = output
+        selected = manager.select(owner, q, k, v, metadata, args)
+        assert isinstance(selected, FlashAttn4ContextFmha) == (output is None)
 
 
 @torch.inference_mode()

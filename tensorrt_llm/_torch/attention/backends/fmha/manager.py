@@ -167,7 +167,6 @@ class _FmhaCacheKey(NamedTuple):
     update_kv_cache: bool
     read_only_kv_inputs: _ReadOnlyKVCacheInputs | None
     has_variable_window: bool
-    has_short_full_attention_window: bool
     use_spec_decoding: bool
     # Eager and captured batches can have different library support constraints.
     is_cuda_graph: bool
@@ -416,6 +415,8 @@ class FmhaManager:
         # support follows that plan.
         available = tuple(type(fmha) for fmha in self.fmha_libs)
         self._planning_libs = tuple(fmha_cls for fmha_cls in available if fmha_cls.plans_steps())
+        # A cached fallback could also hide a higher-priority library on the next call.
+        self._cacheable = all(cls.supports_selection_cache for cls in available)
         self._layer_idx = getattr(attn, "layer_idx", None)
         # Only a library that serves uniform generation rows alone makes the key check them.
         self._keys_rows_uniform = any(
@@ -548,11 +549,6 @@ class FmhaManager:
             update_kv_cache=forward_args.update_kv_cache,
             read_only_kv_inputs=read_only_kv_inputs,
             has_variable_window=forward_args.variable_window_token_starts is not None,
-            has_short_full_attention_window=(
-                attention_mask_type == AttentionMaskType.padding
-                and forward_args.attention_window_size is not None
-                and forward_args.attention_window_size < metadata.max_seq_len
-            ),
             use_spec_decoding=metadata.use_spec_decoding,
             is_cuda_graph=metadata.is_cuda_graph,
             has_block_sparse_inputs=block_sparse_inputs is not None,
@@ -582,7 +578,7 @@ class FmhaManager:
         forward_args: AttentionForwardArgs,
     ) -> Fmha | None:
         """Select an FMHA library for one forward request."""
-        if not _is_fmha_cache_enabled():
+        if not self._cacheable or not _is_fmha_cache_enabled():
             return self._select_uncached(attn, q, k, v, metadata, forward_args)
 
         cache_key = self._make_cache_key(q, metadata, forward_args, k=k, v=v)

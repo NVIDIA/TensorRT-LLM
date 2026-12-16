@@ -72,9 +72,9 @@ def fa4_arch_supported(device=None) -> bool:
 
 
 def fa4_generation_options(device=None) -> dict:
-    """Tile and thread options of the FA4 calls over generation rows.
+    """Tile options for FA4 calls over generation rows.
 
-    SM90 uses the 64-row tile of ``FA4_TILE_MN``; FA4 derives its thread layout from that tile.
+    FA4 derives the SM90 thread layout from the 64-row tile of ``FA4_TILE_MN``.
     SM100 takes FA4's own defaults (128-row tile,
     two Q stages, a warp-specialized kernel that sets its own thread count).
     """

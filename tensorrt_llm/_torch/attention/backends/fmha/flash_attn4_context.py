@@ -1,5 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Opt-in BF16 FlashAttention-4 for packed, full-attention vision segments.
 
 Enable with ``TLLM_FMHA_LIBS=+flash_attn4_context``. Unsupported layers and
@@ -36,6 +49,9 @@ def _flash_attn_func():
 @fmha_lib("flash_attn4_context")
 class FlashAttn4ContextFmha(Fmha):
     """Eager no-KV BF16 vision attention for the B300 head-dimension-72 path."""
+
+    # Tensor layouts and optional outputs can change between calls with the same cache key.
+    supports_selection_cache = False
 
     @classmethod
     def _is_available(cls, attn: "TrtllmAttention") -> bool:
