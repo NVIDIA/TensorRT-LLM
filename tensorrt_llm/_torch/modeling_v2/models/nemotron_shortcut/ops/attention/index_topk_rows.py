@@ -6,13 +6,14 @@ from __future__ import annotations
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.archs import SERVED_ARCHS
 
 
 class IndexTopkRows(OpWrapper):
     """Keep the best causal positions, sorted by position; cutoff ties prefer earlier keys."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = SERVED_ARCHS
     CELLS = (
         Cell(
             why="long and short rows sharing a padded score buffer",
