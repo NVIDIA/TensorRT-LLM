@@ -52,7 +52,9 @@ def _block_scores(logits, valid, visible):
     or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
     reason="CSA2 block selection requires SM100, SM103 or SM107",
 )
-@pytest.mark.parametrize("next_n, graph_width", [(2, 0), (3, 0), (4, 0), (6, 0), (4, 1 << 17), (4, 1 << 20)])
+@pytest.mark.parametrize(
+    "next_n, graph_width", [(2, 0), (3, 0), (4, 0), (6, 0), (4, 1 << 17), (4, 1 << 20)]
+)
 @torch.inference_mode()
 def test_block_select_matches_topk_decode(monkeypatch, next_n, graph_width):
     if graph_width and torch.cuda.get_device_capability() != (10, 3):
@@ -60,7 +62,7 @@ def test_block_select_matches_topk_decode(monkeypatch, next_n, graph_width):
     if next_n < 4:
         if torch.cuda.get_device_capability() != (10, 3):
             pytest.skip("Two or three queries require SM103 for split rows")
-        monkeypatch.setattr(_utils, "_DECODE_REQUESTS", 64 // next_n + 1)
+        monkeypatch.setattr(_utils, "_DECODE_REQUESTS", -(-256 // next_n))
     torch.manual_seed(4401 + next_n)
     # The 128K graph hits the native 64-row boundary. At 1M, use a batch above the CuTe minimum.
     if graph_width:
@@ -88,10 +90,17 @@ def test_block_select_matches_topk_decode(monkeypatch, next_n, graph_width):
     plain = CSA2Indexer(
         plain_layout, 0, 32, 128, CSA2Params(layout=plain_layout, enable_heuristic_topk=True)
     )
-    if not graph_width:
+    # Three-query split rows run on non-publishing FULL layers only.
+    publishing = next_n != 3
+    if not publishing:
+        metadata.kv_cache_manager.layout = plain_layout
+        metadata.csa2_kv_sources = {0: 0}
+        _utils._plan_indexer(metadata)
+    if next_n >= 4 and not graph_width:
         monkeypatch.setattr(csa2_metadata, "BLOCK_SELECT_FULL_MIN_ROWS", 1)
     scored = {}
-    paged = source._paged_mqa_logits
+    scorer = source if publishing else plain
+    paged = scorer._paged_mqa_logits
 
     def keep_logits(*args, **kwargs):
         scored["split_heads"] = metadata.csa2_indexer_split_heads
@@ -101,7 +110,7 @@ def test_block_select_matches_topk_decode(monkeypatch, next_n, graph_width):
         scored["logits"] = logits[:, :width].clone()
         return logits
 
-    monkeypatch.setattr(source, "_paged_mqa_logits", keep_logits)
+    monkeypatch.setattr(scorer, "_paged_mqa_logits", keep_logits)
     launched = []
     kernel = csa2_indexer.block_select_
     monkeypatch.setattr(
@@ -110,10 +119,14 @@ def test_block_select_matches_topk_decode(monkeypatch, next_n, graph_width):
 
     def forward():
         metadata._csa2_forward_serial = getattr(metadata, "_csa2_forward_serial", 0) + 1
+        if not publishing:
+            return (plain(state, 0, rows),)
         selected = source(state, 0, rows)
         return selected, consumer(state, 0, rows), plain(state, 0, rows)
 
     def outputs_of_metadata():
+        if not publishing:
+            return ()
         return (
             metadata.csa2_candidates[0],
             metadata.csa2_candidate_blocks[0],
@@ -136,17 +149,20 @@ def test_block_select_matches_topk_decode(monkeypatch, next_n, graph_width):
         return outputs(result)
 
     def check(old, new):
-        selected, chosen, full, published, blocks, counts, logits = new
+        selected, logits = new[0], new[-1]
         valid = metadata.csa2_indexer_valid_pages[:, : -(-width // 64)]
         # Both paths score every visible, backed position with DeepGEMM's bits.
         columns = torch.arange(width, device="cuda")
         seen = (columns[None, :] < visible[:, None]) & valid[:, columns // 64]
         assert torch.equal(
-            logits[:, :width][seen].view(torch.int32), old[6][:, :width][seen].view(torch.int32)
+            logits[:, :width][seen].view(torch.int32), old[-1][:, :width][seen].view(torch.int32)
         )
         left, right = selected[:, :-1], selected[:, 1:]
         assert ((right == -1) | ((left >= 0) & (right > left))).all()
         _tie_only(old[0], selected, logits)
+        if not publishing:
+            return
+        chosen, full, published, blocks, counts = new[1:-1]
         _tie_only(old[2], full, logits)
         # Publications agree up to ties of the last selected block's score; consumers of rows
         # with equal publications select the same positions.
@@ -160,7 +176,7 @@ def test_block_select_matches_topk_decode(monkeypatch, next_n, graph_width):
     old = run(False)
     assert not launched
     new = run(True)
-    assert len(launched) == (2 if graph_width else 4)
+    assert len(launched) == (2 if graph_width or not publishing else 4)
     if graph_width:
         expected = [((rows, graph_width), True)] * 2 if graph_width == 1 << 17 else []
         assert native_launches == expected
@@ -189,8 +205,9 @@ def test_block_select_dispatch_uses_tensor_device(monkeypatch):
     monkeypatch.setattr(torch.ops.trtllm, "csa2_block_select_sm103", object(), raising=False)
     _prepare_sm103(monkeypatch, require_native=False)
     probe = Mock(
-        side_effect=lambda index: index == sm103.index
-        and not sm103_support.sm103_indexer_disabled()
+        side_effect=lambda index: (
+            index == sm103.index and not sm103_support.sm103_indexer_disabled()
+        )
     )
     monkeypatch.setattr(block_select, "sm103_indexer_supported", probe)
     monkeypatch.setattr(torch.cuda, "get_device_capability", capabilities.__getitem__)

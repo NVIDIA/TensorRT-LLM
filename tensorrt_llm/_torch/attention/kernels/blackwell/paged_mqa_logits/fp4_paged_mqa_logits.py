@@ -2555,9 +2555,8 @@ class FP4MQALogitsKernel:
                 if q_idx != q_idx_old:
                     kv_blk_ptr = cutlass.Int32(32)  # force re-prefetch
                     prefetch_next = q_idx + 1
-                    if (prefetch_next < end_q_idx) | (
-                        (prefetch_next == end_q_idx) & (end_kv_idx > 0)
-                    ):
+                    # Keep the partial final request separate for the faster long-context schedule.
+                    if prefetch_next < end_q_idx:
                         q_pipeline.producer_acquire(q_prod_state)
                         self._load_q_stage(
                             prefetch_next,
@@ -2566,6 +2565,17 @@ class FP4MQALogitsKernel:
                             q_loads,
                         )
                         q_prod_state.advance()
+
+                    elif prefetch_next == end_q_idx:
+                        if end_kv_idx > 0:
+                            q_pipeline.producer_acquire(q_prod_state)
+                            self._load_q_stage(
+                                prefetch_next,
+                                q_prod_state.index,
+                                q_pipeline.producer_get_barrier(q_prod_state),
+                                q_loads,
+                            )
+                            q_prod_state.advance()
 
                 # Block table prefetch for group 0.
                 # Each lane loads num_blocks_per_mma physical block indices

@@ -488,7 +488,8 @@ stay on the CuTe DSL cluster kernel), fused Pre-MQA metadata + DeepGEMM schedule
 dynamic-scale dequantization (`csa2_stage_compact_dedup_sm103`,
 `csa2_stage_dequant_sm103`), work-balanced multi-request paged MQA full
 logits (`full_logits.py`, up to 4 requests x 8 rows, width >= 512),
-native FP4 paged MQA split rows for two and three queries and FP32 scheduling
+native FP4 paged MQA split rows from 256 rows for two and three queries
+(only pairs can publish, when the table spans all candidate blocks) and FP32 scheduling
 tactics for two, three, four and six queries,
 the SM103 TP8 8-head direct decode (`csa2_h8_sparse_decode`) and low-M MXFP8
 projection kernels (`csa2_rms_norm_mxfp8_1280`, `csa2_invrope_mxfp8_4096`),

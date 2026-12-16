@@ -108,7 +108,9 @@ def split_row_logits_heads(
     pass over its KV (DeepGEMM takes two 3-row passes), with DeepGEMM's bits. Four-query requests
     run it as two rows for block selection. SM103 also scores two queries as one packed
     row and three queries as three native rows, using the same request-level schedule.
-    Only the native CSA2 indexer enables two and three queries.
+    Only the native CSA2 indexer enables two and three queries. Both need a full
+    batch of split rows. A publishing source also needs a pair of queries and a
+    table wide enough to cover the publication.
     """
     if (
         heads != 32
@@ -118,10 +120,17 @@ def split_row_logits_heads(
         return 0
     from .sm103_support import is_sm103_device
 
-    if next_n != 6 and not (
-        (next_n == 4 or (next_n in (2, 3) and native_rows and is_sm103_device(device)))
-        and block_select_batch(requests * next_n, width, top_k, publish_k, device)
-    ):
+    rows = requests * next_n
+    if next_n in (2, 3):
+        # Small publishing batches lose more in selection than they save in scoring.
+        # Three-query publication also regresses at 384 rows with short live prefixes.
+        if not native_rows or not is_sm103_device(device) or rows < BLOCK_SELECT_FULL_MIN_ROWS:
+            return 0
+        if publish_k and (next_n == 3 or width < publish_k * PUBLISH_BLOCK):
+            return 0
+    elif next_n not in (4, 6):
+        return 0
+    if next_n != 6 and not block_select_batch(rows, width, top_k, publish_k, device):
         return 0
     from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 

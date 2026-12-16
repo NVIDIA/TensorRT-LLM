@@ -99,7 +99,21 @@ def test_fp4_paged_mqa_tactics(next_n: int, monkeypatch: pytest.MonkeyPatch) -> 
     valid = runner.get_valid_tactics(inputs, None)
     assert len(valid) == {2: 3, 3: 5, 4: 4, 6: 4}[next_n]
     if next_n in (2, 3):
-        args = next_n, 32, batch, width, 512, 2048
+        floor = -(-256 // next_n)
+        args = next_n, 32, floor, width, 512, 0
+        assert (
+            split_row_logits_heads(next_n, 32, floor - 1, width, 512, 0, q.device, native_rows=True)
+            == 0
+        )
+        assert (
+            split_row_logits_heads(next_n, 32, floor, width, 512, 2048, q.device, native_rows=True)
+            == 0
+        )
+        expected = 32 if next_n == 2 else 0
+        assert (
+            split_row_logits_heads(next_n, 32, floor, 16384, 512, 2048, q.device, native_rows=True)
+            == expected
+        )
         assert split_row_logits_heads(*args, q.device, native_rows=True) == 32
         assert split_row_logits_heads(*args, q.device) == 0
         assert split_row_logits_heads(*args, torch.device("cpu"), native_rows=True) == 0
