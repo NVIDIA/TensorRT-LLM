@@ -6056,6 +6056,7 @@ def test_megamoe_refused_decode_default_runs_its_phase_interleave_twin(
     warnings.clear()
     properties = megamoe_op.query_megamoe_kernel_properties(**query)
     assert (properties.shared_workspace_bytes, properties.supports_direct_inputs) == (4096, False)
+    assert properties.resolved_tactic == twin
     assert built == [("genphase", tuple(default[3])), ("generic", ("phase_interleave", None))]
     assert len(warnings) == 1 and "cluster refused here" in warnings[0][0]
     # A quantized combine defaults to a grouped tactic, which never tries the decode-only kernel.
@@ -6116,6 +6117,35 @@ def test_megamoe_blackwell_refuses_the_persistent_reduce_with_the_in_kernel_redu
     else:
         megamoe_op.query_megamoe_kernel_properties(**query)
         assert built and all(kernel.topk_reduce_persistent for kernel in built)
+
+
+@pytest.mark.cpu_only
+def test_megamoe_large_prefill_avoids_local_fc2_staging(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    if not op.IS_MEGAMOE_OP_AVAILABLE:
+        pytest.skip(str(op.MEGAMOE_OP_UNAVAILABLE_REASON))
+    monkeypatch.setattr(op, "get_sm_version", lambda: 107)
+    monkeypatch.setattr(op, "_max_active_clusters", lambda size, *args: 184 // size)
+    query = dict(
+        world_size=4,
+        num_topk=6,
+        num_experts_per_rank=128,
+        hidden_size=7168,
+        intermediate_size_per_partition=3072,
+        expand_intermediate_size_per_partition=6144,
+        max_tokens_per_rank=16384,
+        gate_up_clamp=10.0,
+    )
+    runner = op.Sm100MegaMoENvfp4Runner(local_rank=0, output_dtype=torch.bfloat16, **query)
+    selected = runner._default_tactic(16384)
+    properties = op.query_megamoe_kernel_properties(**query)
+    assert properties.routes_adaptive and properties.resolved_tactic == selected
+    assert selected in runner.get_valid_tactics([torch.empty(16384, device="meta")], None)
+    kernel = runner._build_kernel_once(selected)
+    grouped = runner._build_kernel_once(op.default_megamoe_tactic(16384))
+    assert kernel.get_tmp_buffer_bytes() < grouped.get_tmp_buffer_bytes()
+    assert properties.shared_workspace_bytes == grouped.get_workspace_sizes()[1]
 
 
 @pytest.mark.gpu
