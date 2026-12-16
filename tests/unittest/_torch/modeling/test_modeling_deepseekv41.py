@@ -15,6 +15,7 @@ import struct
 import subprocess
 import sys
 import textwrap
+import weakref
 from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
@@ -806,6 +807,7 @@ def test_composite_config_refuses_to_drop_the_quantization_policy(monkeypatch):
         text_config={"quantization_config": explicit},
         quantization_config=RELEASE_QUANT_CONFIG,
     )
+    assert isinstance(cfg.text_config, DeepseekV41TextConfig)
     assert cfg.text_config.quantization_config == explicit
 
     # An unquantized checkpoint stays unquantized on both levels.
@@ -1016,6 +1018,7 @@ def test_release_config_exposes_every_text_field_off_the_composite():
     # tower is `deepseek_v41_text`. Forwarding must not shadow the composite's own,
     # so its value is checked separately rather than against the sub-config.
     assert config.model_type == raw["model_type"] == "deepseek_v41"
+    assert isinstance(config.text_config, DeepseekV41TextConfig)
     assert config.text_config.model_type == raw["text_config"]["model_type"]
 
     for key, value in raw["text_config"].items():
@@ -2005,6 +2008,13 @@ def test_csa2_subtrees_load_once_before_shared_walk(monkeypatch, case):
 
 
 class _ReplayMetadata(_FakeMetadata):
+    begin_model_forward: Mock
+    csa2_decoder_capture_lens: tuple[int, ...] | None
+    csa2_remote_tail_mode: str | None
+    csa2_remote_tail_starts: list[int]
+    decoder_context_ends: tuple[int, ...] | None
+    num_generations: int
+
     _get_csa2_buffer = CSA2TrtllmMetadata._get_csa2_buffer
     _copy_host = CSA2TrtllmMetadata._copy_host
     _copy_csa2_tensor = CSA2TrtllmMetadata._copy_csa2_tensor
@@ -3766,3 +3776,68 @@ def test_decoder_skip_bf16_gated_to_decode_only_swa_reuse(
     metadata = SimpleNamespace(num_ctx_tokens=num_ctx_tokens, all_rank_num_tokens=[4])
     layer(torch.arange(4), state, metadata, **extra_kw)
     assert seen_skip == [expected_skip]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "case", ["pair", "fallback", "mixed", "row_split", "live_rows", "breakable"]
+)
+def test_decoder_prefill_mxfp8_boundary(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    """Forward a swizzled pair only for pure context and always retain the BF16 input."""
+    layer, _ = _build_layer(monkeypatch, tp_size=1, attention_dp=False, eager_fusion=True)
+    rows = 4
+    context_rows = rows - 1 if case == "mixed" else rows
+    extra = {case: object()} if case in ("row_split", "live_rows") else {}
+    has_pair = case == "pair"
+    residual = torch.ones(rows, 4, 8, dtype=torch.bfloat16)
+    pre = torch.full((rows, 4, 1), 0.25)
+    post = torch.ones_like(pre)
+    comb = torch.eye(4).expand(rows, -1, -1)
+    x = torch.ones(rows, 8, dtype=torch.bfloat16)
+    refs = []
+    calls = []
+    layer.self_attn.takes_mxfp8_input_for = lambda _: False
+    layer.self_attn.takes_mxfp8_prefill_input = lambda _: True
+    monkeypatch.setattr(v41, "is_in_breakable_cuda_graph", lambda: case == "breakable")
+    monkeypatch.setattr(layer, "_mhc_split", lambda *args, **kwargs: False)
+
+    def boundary(*args, **kwargs):
+        assert kwargs["mxfp8"] == (case in ("pair", "fallback"))
+        assert not kwargs["skip_bf16"]
+        pair = None
+        if has_pair:
+            pair = (
+                torch.empty_like(x, dtype=torch.float8_e4m3fn),
+                torch.zeros(rows, dtype=torch.uint8),
+            )
+            refs.extend(weakref.ref(tensor) for tensor in pair)
+        return residual, pre, post, comb, x, pair
+
+    forward = layer.self_attn.forward
+
+    def attention(**kwargs):
+        assert kwargs["hidden_states"] is x
+        supplied = kwargs["hidden_states_mxfp8"]
+        if has_pair:
+            assert isinstance(supplied, v41.MhcPrefillInput) and supplied.pair is not None
+            assert supplied.pair[0] is refs[0]() and supplied.pair[1] is refs[1]()
+        else:
+            assert supplied is None
+        calls.append("attention")
+        return forward(**kwargs)
+
+    def after_attention():
+        assert all(ref() is None for ref in refs)
+        calls.append("released")
+
+    monkeypatch.setattr(layer.hc_attn, "fused_hc_lagged", boundary, raising=False)
+    monkeypatch.setattr(layer.self_attn, "forward", attention)
+    state = HCState.deferred(residual, pre_mix=pre, x_prev=x, post_mix=post, comb_mix=comb)
+    layer(
+        torch.arange(rows),
+        state,
+        SimpleNamespace(num_ctx_tokens=context_rows, all_rank_num_tokens=[rows]),
+        after_attention_callback=after_attention,
+        **extra,
+    )
+    assert calls == ["attention", "released"]

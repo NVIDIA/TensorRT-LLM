@@ -6,7 +6,7 @@ import json
 import os
 from collections import defaultdict
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
 
 import pytest
 import torch
@@ -173,6 +173,18 @@ def sum_all_kernel_times(timings):
 # ---------------------------------------------------------------------------
 
 
+class _PreData(TypedDict):
+    residual: torch.Tensor
+    fn: torch.Tensor
+    hc_scale: torch.Tensor
+    hc_base: torch.Tensor
+    rms_eps: float
+    hc_pre_eps: float
+    hc_sinkhorn_eps: float
+    hc_post_mult_value: float
+    sinkhorn_repeat: int
+
+
 def generate_pre_data(
     n: int,
     hc_mult: int,
@@ -182,7 +194,7 @@ def generate_pre_data(
     hc_sinkhorn_eps: float = 1e-6,
     hc_post_mult_value: float = 1.0,
     sinkhorn_repeat: int = 20,
-) -> dict[str, torch.Tensor | float]:
+) -> _PreData:
     """Generate test data for big fuse operator."""
     torch.random.manual_seed(42)
 
@@ -229,7 +241,7 @@ def generate_realistic_pre_data(
     hc_post_mult_value: float = 1.0,
     sinkhorn_repeat: int = 20,
     seed: int = 123,
-) -> dict[str, torch.Tensor | float]:
+) -> _PreData:
     """Generate real-scale mHC data to catch RMS denominator regressions."""
     torch.random.manual_seed(seed)
 
@@ -4047,18 +4059,18 @@ def _call_pcn_sm103(
 def test_sm103_fail_closed_on_non_sm103(monkeypatch: pytest.MonkeyPatch):
     """Non-SM103 devices fail closed and never dispatch into SM103-only kernels."""
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection as csa2_proj
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import sm103_support
     from tensorrt_llm._torch.modules.mhc import mhc_lowm
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **kw: (10, 0))
     mhc_lowm._sm103_mhc_supported.cache_clear()
-    csa2_proj._sm103_norm_quant_supported.cache_clear()
+    monkeypatch.setattr(sm103_support, "_SM103_DEVICE_CACHE", {})
     try:
         assert not mhc_lowm._sm103_mhc_supported()
-        assert not csa2_proj._sm103_norm_quant_supported()
+        assert not csa2_proj._sm103_norm_quant_supported(torch.device("cuda:0"))
     finally:
         mhc_lowm._sm103_mhc_supported.cache_clear()
-        csa2_proj._sm103_norm_quant_supported.cache_clear()
 
 
 @requires_cuda
@@ -4514,7 +4526,13 @@ def test_sm103_v256_quant_and_fused_qnorm_swa_exact(monkeypatch):
     x_q_8k = torch.randn(8200, 1280, device="cuda", dtype=torch.bfloat16)
     rn8k_bf16, rn8k_q8, rn8k_sf8 = csa2_proj.rms_norm_mxfp8(x_q_8k, w_q, 1e-6, normalized=True)
     with monkeypatch.context() as mp:
-        mp.setattr(csa2_proj, "_sm103_norm_quant_supported", lambda: False)
+        mp.setenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", "1")
+        assert not csa2_proj._sm103_norm_quant_supported(x_q_8k.device)
+        mp.setattr(
+            torch.ops.trtllm,
+            "mhc_rms_norm_mxfp8_1280_sm103",
+            lambda *args: pytest.fail("SM103 RMSNorm must be disabled"),
+        )
         triton_q8, triton_sf8 = csa2_proj.mxfp8_quantize_rows(x_h)
         triton_rn_bf16, triton_rn_q8, triton_rn_sf8 = csa2_proj.rms_norm_mxfp8(
             x_q, w_q, 1e-6, normalized=True
@@ -4537,6 +4555,12 @@ def test_sm103_v256_quant_and_fused_qnorm_swa_exact(monkeypatch):
     assert torch.equal(rn8k_bf16.view(torch.uint8), triton_8k_bf16.view(torch.uint8))
     assert torch.equal(rn8k_q8.view(torch.uint8), triton_8k_q8.view(torch.uint8))
     assert torch.equal(rn8k_sf8.view(torch.uint8), triton_8k_sf8.view(torch.uint8))
+
+    for source in (x_q_8k, _offset_16b_contiguous(x_q_8k)):
+        omitted, values, scales = csa2_proj.rms_norm_mxfp8(source, w_q, 1e-6, normalized=False)
+        assert omitted is None and values is not None and scales is not None
+        assert torch.equal(values.view(torch.uint8), triton_8k_q8.view(torch.uint8))
+        assert torch.equal(scales.view(torch.uint8), triton_8k_sf8.view(torch.uint8))
 
     # 4. Misaligned / undersized direct-op checks and fallback routing.
     x_mis = torch.randn(128, 256 + 8, device="cuda", dtype=torch.bfloat16)[:, 8:]

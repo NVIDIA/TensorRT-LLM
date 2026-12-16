@@ -295,6 +295,7 @@ def test_proxy_decode_raw_frame_out_of_order_multi_beam_preserves_order_and_row_
     from tensorrt_llm.executor.utils import ResponseWrapper
     from tensorrt_llm.executor.zmq_wire.codec import (
         RawTensor,
+        ZmqStepResponse,
         encode_prompt_logprobs,
         encode_tensor_ref,
     )
@@ -450,6 +451,7 @@ def test_proxy_decode_raw_frame_out_of_order_multi_beam_preserves_order_and_row_
     assert wrapped.request_perf_metrics is not None
 
     rsp = wrapped._response
+    assert isinstance(rsp, ZmqStepResponse)
     assert rsp.client_id == handle
     assert rsp.request_id == engine_req_id
     res = rsp.result
@@ -1532,6 +1534,7 @@ def test_proxy_pending_shm_reclaimed_on_reset_and_cleared_on_response(
         with proxy_wire._PROXY_SEQ_LOCK:
             tracked_1 = list(proxy_wire._PROXY_PENDING_SHM[(session_death, 0)][6101])
         assert len(tracked_1) == 1
+        assert isinstance(tracked_1[0], pb.common_pb2.ShmLocation)
         path_1 = wc._shm_path_for_name(tracked_1[0].name)
         created_paths.append(path_1)
         assert path_1.exists()
@@ -1553,6 +1556,7 @@ def test_proxy_pending_shm_reclaimed_on_reset_and_cleared_on_response(
         with proxy_wire._PROXY_SEQ_LOCK:
             tracked_2 = list(proxy_wire._PROXY_PENDING_SHM[(session_ok, 0)][6102])
         assert len(tracked_2) == 1
+        assert isinstance(tracked_2[0], pb.common_pb2.ShmLocation)
         path_2 = wc._shm_path_for_name(tracked_2[0].name)
         created_paths.append(path_2)
         assert path_2.exists()
@@ -1654,7 +1658,7 @@ def test_proxy_shutdown_stops_dispatcher_before_closing_result_queue(
     from tensorrt_llm.executor.ipc import FusedIpcQueue, RawServeEngineFrame
     from tensorrt_llm.llmapi.utils import ManagedThread
 
-    monkeypatch.setattr(GenerationExecutorProxy, "_DISPATCH_RESULT_POLL_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(GenerationExecutorProxy, "_DISPATCH_DRAIN_TIMEOUT_S", 0.05)
 
     class _Closable:
         def __init__(self) -> None:
@@ -1673,6 +1677,7 @@ def test_proxy_shutdown_stops_dispatcher_before_closing_result_queue(
                 is_server=True,
                 fuse_message=False,
                 socket_type=zmq.PAIR,
+                recv_timeout=0.05,
                 name="test_missing_sentinel_result_queue",
             )
             self.get_entered = threading.Event()
@@ -1745,7 +1750,7 @@ def test_proxy_shutdown_stops_dispatcher_before_closing_result_queue(
 
     # 2. If a non-interruptible custom dispatcher stays alive past join timeout, shutdown()
     #    skips result_queue.close() instead of closing the socket from another thread.
-    monkeypatch.setattr(GenerationExecutorProxy, "_DISPATCH_SHUTDOWN_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(GenerationExecutorProxy, "_DISPATCH_STOP_TIMEOUT_S", 0.05)
 
     class _StuckThread:
         def __init__(self) -> None:
@@ -2022,6 +2027,7 @@ def test_attached_frontend_shutdown_keeps_shm_readable_for_live_worker_and_unlin
         with proxy_wire._PROXY_SEQ_LOCK:
             tracked_live = list(proxy_wire._PROXY_PENDING_SHM[(session_live, 1)][8101])
         assert len(tracked_live) == 1
+        assert isinstance(tracked_live[0], pb.common_pb2.ShmLocation)
         path_live = wc._shm_path_for_name(tracked_live[0].name)
         created_paths.append(path_live)
         assert path_live.exists()
@@ -2051,6 +2057,7 @@ def test_attached_frontend_shutdown_keeps_shm_readable_for_live_worker_and_unlin
         with proxy_wire._PROXY_SEQ_LOCK:
             tracked_dead = list(proxy_wire._PROXY_PENDING_SHM[(session_dead, 2)][8102])
         assert len(tracked_dead) == 1
+        assert isinstance(tracked_dead[0], pb.common_pb2.ShmLocation)
         path_dead = wc._shm_path_for_name(tracked_dead[0].name)
         created_paths.append(path_dead)
         assert path_dead.exists()
@@ -2211,6 +2218,7 @@ def test_pending_shm_stores_detached_copies_and_clears_on_pickled_response(
         with proxy_wire._PROXY_SEQ_LOCK:
             tracked = list(proxy_wire._PROXY_PENDING_SHM[(session_key, 0)][8201])
         assert len(tracked) == 1
+        assert isinstance(tracked[0], pb.common_pb2.ShmLocation)
         # Detached copy: distinct object from the protobuf submessage inside cmsg, same metadata.
         assert tracked[0] is not orig_locs[0]
         assert tracked[0].name == orig_locs[0].name

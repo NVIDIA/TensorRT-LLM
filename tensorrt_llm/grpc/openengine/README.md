@@ -26,6 +26,46 @@ trtllm-serve <model> \
 
 Existing `--grpc` invocations continue to select SMG. OpenEngine and VisualGen cannot be enabled together.
 
+## Remote engine (`TLLM_ENGINE_ENDPOINT`)
+
+Start a separate server that implements the
+[`trtllm.engine.v1` contract](../../../contracts/engine/v1/). Point the frontend
+at that server and supply the matching model metadata and tokenizer.
+
+```bash
+TLLM_ENGINE_ENDPOINT=127.0.0.1:50051 trtllm-serve /models/my-model \
+  --grpc --grpc-protocol openengine --host 127.0.0.1 --port 30001
+```
+
+Leave `TLLM_ENGINE_ENDPOINT` unset to run a local engine. Remote startup waits
+up to `TLLM_ENGINE_READY_TIMEOUT` (default 1800 seconds) for readiness.
+`TLLM_ENGINE_CONTROL_TIMEOUT` defaults to 5 seconds per control RPC.
+Set `TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG` to a truthy value (`1`, `true`, `yes`,
+or `on`; unset means disabled) to include the remote endpoint and session ID in
+the HTTP `GET /server_info` engine diagnostics block.
+
+All four `TLLM_ENGINE_*` variables must be set in the process environment;
+YAML or `LLM(env_overrides=...)` entries that supply an unset endpoint or
+timeout variable, or that change an active process value (including enabling
+`TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG` when unset), fail startup.
+
+- `GetServerInfo` reports the engine's parallelism, batch and token limits,
+  KV block size and rank-targeting support. When the engine owns placement,
+  a known DP group appears as one routable worker. Unknown sizes stay unset.
+- `GetModelInfo` uses the engine's context window, logprob limits, cache salt
+  support and supported OpenEngine guided modes. The remote engine compiles
+  grammars. No local grammar backend is required.
+- Use one frontend and aggregated text or token requests. The engine client
+  rejects multimodal input even when the frontend loads a VLM processor.
+  Remote serving disables encoder handoff, LoRA, separate prefill and decode,
+  subagent affinity and routing load metrics.
+  Omit local KV connectors, cache transceivers and KV event publishing.
+  The frontend does not provision an engine KV cache pool.
+- The frontend skips local conversation-affinity routing. It forwards
+  `extra["conversation_id"]` only when the engine advertises
+  `sched.conversation_id`. A conversation ID alone does not guarantee rank
+  affinity across turns.
+
 ## Health checks
 
 OpenEngine serves the standard `grpc.health.v1.Health` service on the same gRPC port as Inference and Control.
@@ -281,6 +321,14 @@ terminates TLS and authenticates, with direct access to the backend listener
 restricted to the proxy. These requirements also apply when OpenEngine connects
 to an external engine. The server logs a warning when it binds to a non-loopback
 address.
+
+The separate frontend-to-engine connection uses plaintext
+`grpc.aio.insecure_channel`. On a shared host, set `TLLM_ENGINE_ENDPOINT` to
+a Unix socket such as `unix:///run/trtllm/engine.sock` in a directory accessible
+only to the serving account. Other local users can bind a loopback port before
+the engine starts. Use loopback only on a trusted host. For a remote host, use
+an isolated private network. TLS termination at the OpenEngine listener does
+not protect this connection.
 
 ## Multiple frontend processes
 

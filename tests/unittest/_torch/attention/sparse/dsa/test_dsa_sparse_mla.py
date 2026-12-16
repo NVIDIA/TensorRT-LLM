@@ -581,6 +581,7 @@ def _run_test_for_backend(
             elif isinstance(val, dict):
                 print(f"{key}: {sorted(val)}")
             else:
+                assert isinstance(val, torch.Tensor)
                 print(f"{key}: {val.shape}")
 
     # Setup attention module and metadata

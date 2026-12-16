@@ -192,6 +192,17 @@ def _hole(spec, table, allocated_cols):
     return 0, allocated_cols[0] * spec["tokens_per_block"]
 
 
+def _no_slot_rows(spec, args) -> None:
+    """Rows 100 to 103 take a negative and an out-of-table request, then a negative and an
+    out-of-table position; the pages under rows 300 and 900 go past the pool and unallocated."""
+    requests, positions = args["request_indices"], args["logical_positions"]
+    tpb = spec["tokens_per_block"]
+    requests[100], requests[101] = -1, spec["slots"]
+    positions[102], positions[103] = -3, spec["width"] * tpb
+    for row, entry in ((300, spec["pages"] + 7), (900, -1)):
+        args["block_table"][int(requests[row]), int(positions[row]) // tpb] = entry
+
+
 def _build(spec, seed: int):
     """Real pool, table and rows for one cell: `(op kwargs, pool)`.
 
@@ -221,7 +232,7 @@ def _build(spec, seed: int):
         used += cols
         allocated_cols.append(cols)
     assert used <= pages and len(segments) <= slots, "pool or table too small for the batch"
-    if spec["hole"] is not None:
+    if spec["hole"] == "unallocated_page":
         request, position = _hole(spec, table, allocated_cols)
         requests.append(request)
         positions.append(position)
@@ -259,6 +270,8 @@ def _build(spec, seed: int):
         block_table=table,
         tokens_per_block=tpb,
     )
+    if spec["hole"] == "no_slot_rows":
+        _no_slot_rows(spec, args)
     return args, pool
 
 

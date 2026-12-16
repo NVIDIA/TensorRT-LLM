@@ -30,11 +30,11 @@ end is not in doubt (see ``KimiK3ToolParser._read_calls``).
 
 import functools
 import json
-import os
 import re
 from typing import Any, Dict, Iterator, List, Tuple
 
 from tensorrt_llm.logger import logger
+from tensorrt_llm.serve import envs
 
 from ..openai_protocol import ChatCompletionToolsParam as Tool
 from .base_tool_parser import BaseToolParser
@@ -141,7 +141,7 @@ class KimiK3ToolParser(BaseToolParser):
     @classmethod
     def applies_strict_tool_default(cls) -> bool:
         """Apply the server-side strict default when TRTLLM_KIMI_K3_STRICT_TOOL_GRAMMAR=1."""
-        return os.getenv("TRTLLM_KIMI_K3_STRICT_TOOL_GRAMMAR", "0") == "1"
+        return envs.TRTLLM_KIMI_K3_STRICT_TOOL_GRAMMAR
 
     _CALL_CLOSE = "<|close|>call<|sep|>"
 

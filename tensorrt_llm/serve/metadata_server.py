@@ -16,7 +16,7 @@ METADATA_KEY_PREFIX = "trtllm/"
 class RemoteDictionary(ABC):
 
     @abstractmethod
-    def get(self, key: str) -> str:
+    def get(self, key: str) -> tuple[bytes | None, object]:
         pass
 
     @abstractmethod
@@ -50,7 +50,7 @@ class EtcdDictionary(RemoteDictionary):
                                     user=user,
                                     password=password)
 
-    def get(self, key: str) -> str:
+    def get(self, key: str) -> tuple[bytes | None, object]:
         return self._client.get(key)
 
     def put(self, key: str, value: str):

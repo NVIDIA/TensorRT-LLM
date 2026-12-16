@@ -194,6 +194,7 @@ class _DummyModelEngine:
         sparse_algorithm=None,
         enable_flash_mla=False,
         max_seq_len=128,
+        is_hybrid_linear_model=False,
     ):
         """Initialize with runtime features and quantization algorithm.
 
@@ -204,7 +205,14 @@ class _DummyModelEngine:
             sparse_algorithm: Optional sparse-attention algorithm name.
             enable_flash_mla: Whether to emulate the FlashMLA block-size override.
             max_seq_len: Effective sequence length reported by the model engine.
+            is_hybrid_linear_model: Whether to attach a recurrent-state target declaration.
         """
+        from tensorrt_llm._torch.recurrent_state_spec import (
+            LayerKind,
+            LayerStateSpec,
+            RecurrentStateSpec,
+        )
+
         self.warmup_purpose = None
         self.moe_load_balancer = None
         self.attn_runtime_features = attn_runtime_features
@@ -215,6 +223,20 @@ class _DummyModelEngine:
         sparse_attention_config = (
             SimpleNamespace(algorithm=sparse_algorithm) if sparse_algorithm is not None else None
         )
+        spec = (
+            RecurrentStateSpec(layers=(LayerStateSpec(kind=LayerKind.RECURRENT),))
+            if is_hybrid_linear_model
+            else None
+        )
+        target = (
+            type(
+                "RecurrentTarget",
+                (),
+                {"get_recurrent_state_spec": staticmethod(lambda cfg, *, quant_config=None: spec)},
+            )
+            if is_hybrid_linear_model
+            else None
+        )
         self.model = SimpleNamespace(
             model_config=SimpleNamespace(
                 attn_backend=attn_backend,
@@ -222,7 +244,12 @@ class _DummyModelEngine:
                 enable_flash_mla=enable_flash_mla,
                 is_generation=True,
                 is_encoder_decoder=False,
-                pretrained_config=SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64),
+                modeling_v2_target=target,
+                pretrained_config=SimpleNamespace(
+                    architectures=["UnregisteredDummyForCausalLM"],
+                    kv_lora_rank=512,
+                    qk_rope_head_dim=64,
+                ),
                 quant_config=QuantConfig(
                     kv_cache_quant_algo=(
                         None if kv_cache_quant_algo == QuantAlgo.NO_QUANT else kv_cache_quant_algo
@@ -372,9 +399,6 @@ def _run_create_py_executor(
     )
     monkeypatch.setattr(py_executor_creator, "log_memory_usage", lambda *args, **kwargs: None)
     monkeypatch.setattr(py_executor_creator, "is_mla", lambda _: is_mla_model)
-    monkeypatch.setattr(
-        py_executor_creator, "declares_recurrent_state", lambda _: is_hybrid_linear_model
-    )
     monkeypatch.setattr(py_executor_creator, "get_sm_version", lambda: sm_version)
     monkeypatch.setattr(py_executor_creator, "KvCacheCreator", kv_cache_creator_cls)
 
@@ -397,6 +421,7 @@ def _run_create_py_executor(
             sparse_algorithm=sparse_algorithm,
             enable_flash_mla=enable_flash_mla,
             max_seq_len=model_max_seq_len,
+            is_hybrid_linear_model=is_hybrid_linear_model,
         )
 
     monkeypatch.setattr(py_executor_creator, "ModelEngine", _create_model_engine)
@@ -431,6 +456,7 @@ def _run_create_py_executor(
         llm_args=llm_args,
         checkpoint_dir=None,
     )
+    assert isinstance(py_executor, _DummyPyExecutor)
     assert created_executors == [py_executor]
     kv_cache_manager = py_executor.resource_manager.get_resource_manager(
         ResourceManagerType.KV_CACHE_MANAGER
@@ -605,6 +631,8 @@ def test_executor_startup_releases_encoder_profile_after_failure(
                     max_position_embeddings=128,
                 ),
                 attn_backend="TRTLLM",
+                # As the model loader copies it from the LLM arguments below.
+                disable_mm_encoder=profile_state == "disabled",
                 multimodal_config=MultimodalConfig(
                     encoder_cache_max_bytes=0,
                     encoder_data_parallel_size=1 if compiled_encoder else None,
@@ -807,15 +835,37 @@ def test_fp4_mla_rejects_unaligned_chunk_unit() -> None:
     [(True, True, True), (True, False, False), (False, True, True), (False, False, True)],
 )
 def test_fp4_mla_block_reuse_blocker(
-    monkeypatch: pytest.MonkeyPatch,
     is_hybrid: bool,
     enable_chunked_prefill: bool,
     supported: bool,
 ) -> None:
-    monkeypatch.setattr(py_executor_creator, "declares_recurrent_state", lambda _: is_hybrid)
+    from tensorrt_llm._torch.recurrent_state_spec import (
+        LayerKind,
+        LayerStateSpec,
+        RecurrentStateSpec,
+    )
+
+    spec = (
+        RecurrentStateSpec(layers=(LayerStateSpec(kind=LayerKind.RECURRENT),))
+        if is_hybrid
+        else None
+    )
+    target = type(
+        "Target",
+        (),
+        {"get_recurrent_state_spec": staticmethod(lambda cfg, *, quant_config=None: spec)},
+    )
+    model_config = ModelConfig(
+        pretrained_config=SimpleNamespace(
+            architectures=["UnregisteredDummyForCausalLM"],
+            num_hidden_layers=1,
+            torch_dtype=torch.bfloat16,
+        ),
+        modeling_v2_target=target,
+    )
 
     blocker = _fp4_mla_block_reuse_blocker(
-        SimpleNamespace(), enable_chunked_prefill=enable_chunked_prefill
+        model_config, enable_chunked_prefill=enable_chunked_prefill
     )
 
     assert (blocker is None) == supported
@@ -1079,11 +1129,11 @@ def test_mla_sm121_fallback_preserves_cache_reuse_and_disables_chunked_prefill(
 
 
 @pytest.mark.parametrize(
-    "estimate, reuse_in_place",
-    [(False, False), (True, False), (True, True)],
-    ids=["direct", "estimated_rebuild", "estimated_in_place"],
+    "estimate, reuse_in_place, expand_ok",
+    [(False, False, True), (True, False, True), (True, True, True), (True, True, False)],
+    ids=["direct", "estimated_rebuild", "estimated_in_place", "estimated_in_place_declined"],
 )
-def test_startup_allocation_phases(monkeypatch, estimate, reuse_in_place):
+def test_startup_allocation_phases(monkeypatch, estimate, reuse_in_place, expand_ok):
     """Verify real creator timing across direct, rebuild, and in-place expansion allocation."""
     from tensorrt_llm._startup import _StartupTimer
 
@@ -1117,7 +1167,7 @@ def test_startup_allocation_phases(monkeypatch, estimate, reuse_in_place):
 
         def expand_managers(self, resources, final_max_seq_len):
             events.append(("expand", final_max_seq_len))
-            return True
+            return expand_ok
 
         def teardown_managers(self, resources):
             events.append(("teardown", None))
@@ -1146,11 +1196,14 @@ def test_startup_allocation_phases(monkeypatch, estimate, reuse_in_place):
         }
     ]
     if estimate and reuse_in_place:
-        assert events == [
+        expected_events = [
             ("allocate", True),
             ("profile", "memory_profiling", True),
             ("expand", 128),
         ]
+        if not expand_ok:
+            expected_events.extend([("teardown", None), ("allocate", False)])
+        assert events == expected_events
         assert allocation_phases == [
             "profiling_kv_cache_allocation",
             "profiling_executor_creation",

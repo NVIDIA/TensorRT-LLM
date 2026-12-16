@@ -295,8 +295,10 @@ public:
 
     /// Optional NIXL-bounce capability handshake advertised by this agent.
     /// An opaque blob encoded/decoded by bounce::encodeHandshake/decodeHandshake: wire version,
-    /// control-channel kind + endpoint, and effective region-size limits. It is empty when bounce is
-    /// disabled. A caller must exchange the complete serialized AgentDesc, rather than only
+    /// control-channel kind, endpoint and receive token, and effective region-size limits. Every
+    /// bounce message that asks this agent to receive data must carry the receive token, so, like the
+    /// NIXL metadata, the blob lets its holder write this agent's registered memory. It is empty when
+    /// bounce is disabled. A caller must exchange the complete serialized AgentDesc, rather than only
     /// getBackendAgentDesc(), for the peer to receive this handshake.
     [[nodiscard]] std::string const& getBounceHandshake() const noexcept
     {

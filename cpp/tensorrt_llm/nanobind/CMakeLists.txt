@@ -39,6 +39,7 @@ set(SRCS
     runtime/bindings.cpp
     runtime/hostfunc.cpp
     runtime/moeBindings.cpp
+    specHost/specHost.cpp
     suffixAutomaton/bindings.cpp
     testing/kvCacheManagerTestUtilBinding.cpp
     userbuffers/bindings.cpp
@@ -116,6 +117,14 @@ if(ENABLE_NANOBIND_PROFILING)
                         PRIVATE ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIB})
 endif()
 
+# Override nanobind's default -Os with -O3 for host hot-loop bindings in
+# non-Debug builds.
+if(NOT MSVC)
+  set_source_files_properties(
+    specHost/specHost.cpp PROPERTIES COMPILE_OPTIONS
+                                     "$<$<NOT:$<CONFIG:Debug>>:-O3>")
+endif()
+
 # SHA-256 symbols are provided by tllm_kv_cache through the shared library. Its
 # headers are needed when compiling kvCacheManagerV2.cpp.
 target_include_directories(
@@ -148,6 +157,9 @@ target_link_libraries(
          ${CUDA_DRV_LIB}
          th_common
          pg_utils)
+target_link_libraries(
+  ${TRTLLM_NB_MODULE} PRIVATE tllm::kernel_communication tllm::kernel_stream
+                              tllm::kernel_speculative_decoding)
 target_compile_definitions(
   ${TRTLLM_NB_MODULE}
   PUBLIC TRTLLM_NB_MODULE=${TRTLLM_NB_MODULE} PYBIND11_DETAILED_ERROR_MESSAGES=1

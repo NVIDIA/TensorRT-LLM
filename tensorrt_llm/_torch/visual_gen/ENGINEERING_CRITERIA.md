@@ -23,8 +23,9 @@ end-to-end workflow.
    registered `extra_param_specs` (surfaced as `extra_params` on
    `VisualGenParams`), not top-level `VisualGenArgs` /
    `VisualGenParams` fields (§2).
-4. **Example in CI.** At least one example per model series,
-   exercised in pre-merge CI.
+4. **Example in CI.** When adding a model series, run at least one
+   example in pre-merge CI. See §5 for when that example can move
+   to post-merge CI.
 5. **E2E vs reference.** One per task per checkpoint (T2I /
    T2V / TI2V) with LPIPS — or an equivalent metric — at an explicit
    threshold, comparing against a baseline image/video produced by a
@@ -139,3 +140,26 @@ Where tests live:
 3. **Drop redundant CI checks.** If a check costs hours per PR to
    defend against something a higher-level test already catches, drop
    it.
+
+### Pre-merge CI placement
+
+Follow the shared guidance on [test placement](../../../tests/AGENTS.md#test-value-and-ci-placement)
+and [hardware cost](../../../tests/AGENTS.md#minimize-runtime-and-hardware-use).
+Compare total GPU-hours and the wall time of the slowest shard when
+[splitting tests across GPU counts](../../../tests/integration/test_lists/AGENTS.md#stage-placement-and-multi-gpu-splits).
+
+- **Model series.** A series is active until a newer generation in
+  the same family supersedes it. Keep at least one example per active
+  series in pre-merge CI. For a superseded series, move model-specific
+  checks to post-merge CI. Keep any unique guard for a shared feature
+  in pre-merge until an active model covers it.
+- **Coverage to preserve.** Keep at least one example in CI for each
+  supported series and the reference comparison for every task of
+  every supported checkpoint (§1). Retire redundant tests or examples
+  only if this coverage remains. For example, if T2V and I2V share
+  the same path, one can run post-merge as long as both still get
+  their reference checks.
+- **Hardware coverage.** Compare the kernels each platform exercises.
+  Use one pre-merge platform for equivalent paths. A B200 run
+  cannot cover an SM107-specific path on VR200. Keep both in
+  pre-merge when a regression on either path must block the merge.
