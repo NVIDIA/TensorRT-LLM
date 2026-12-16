@@ -1659,8 +1659,7 @@ def test_attention_dp_encoder_pass_graph(
     assert all(result.result() is None for result in results)
 
 
-@torch.inference_mode()
-def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
+def _run_ep2_p2p_and_adp_v256_rank_impl(_worker: int = 0) -> str | None:
     import os
 
     from tensorrt_llm._torch.distributed import allgather, ep2_ctx_p2p
@@ -3087,6 +3086,11 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
         gc.collect()
         torch.cuda.synchronize()
         MPI.COMM_WORLD.Barrier()
+
+
+def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
+    with torch.inference_mode():
+        return _run_ep2_p2p_and_adp_v256_rank_impl(_worker)
 
 
 @skip_pre_blackwell
