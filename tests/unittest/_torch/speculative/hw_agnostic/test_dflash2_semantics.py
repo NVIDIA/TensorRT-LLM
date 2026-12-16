@@ -1291,6 +1291,21 @@ def test_narrow_config_on_a_drafter_variant_is_rejected(dflash2, cls):
 
 
 @needs_gpu
+@pytest.mark.parametrize("target_hidden", [TINY["hidden_size"], None], ids=["equal", "null"])
+@pytest.mark.parametrize(
+    "dflash2, cls",
+    [(False, DFlashForCausalLM), (True, DFlashForCausalLM), (False, _DFlashSubclass)],
+    ids=["dflash", "dflash2", "subclass"],
+)
+def test_target_width_of_the_drafter_builds_no_adapters(dflash2, cls, target_hidden):
+    """SpecForge writes target_hidden_size even when it equals hidden_size."""
+    drafter = _narrow_drafter(dflash2, cls, target_hidden=target_hidden)
+    assert drafter.target_hidden_size == TINY["hidden_size"]
+    assert drafter.input_adapter is None
+    assert drafter.output_adapter is None
+
+
+@needs_gpu
 @pytest.mark.parametrize("target_hidden", [0, -TINY["hidden_size"]], ids=["zero", "negative"])
 def test_non_positive_target_hidden_size_is_rejected(target_hidden):
     from tensorrt_llm._torch.model_config import ModelConfig
