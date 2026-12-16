@@ -1143,7 +1143,8 @@ class ModelEngineTestCase(unittest.TestCase):
             torch_compile_bypass=nullcontext,
             context_promotion_supported=True,
         )
-        decoder._metadata = SimpleNamespace(attn_metadata=Mock(), spec_metadata=Mock())
+        spec_metadata = Mock()
+        decoder._metadata = SimpleNamespace(attn_metadata=Mock(), spec_metadata=spec_metadata)
         from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 
         h2d_cache = Mock()
@@ -1165,11 +1166,12 @@ class ModelEngineTestCase(unittest.TestCase):
         host_uploader.clear.assert_called_once_with()
         h2d_cache.clear.assert_called_once_with()
         self.assertIsNone(decoder.attn_metadata)
-        self.assertIsNone(decoder.spec_metadata)
+        self.assertIs(decoder.spec_metadata, spec_metadata)
         spec_worker.release_ctx_buffers.assert_not_called()
 
-        # Terminal release (release_model_owned_graphs=True) also releases spec worker ctx buffers.
+        # Terminal release (release_model_owned_graphs=True) also clears spec_metadata and spec worker ctx buffers.
         engine.release_executor_resources(release_model_owned_graphs=True)
+        self.assertIsNone(decoder.spec_metadata)
         spec_worker.release_ctx_buffers.assert_called_once_with()
 
     def test_position_id_preparation(self) -> None:
