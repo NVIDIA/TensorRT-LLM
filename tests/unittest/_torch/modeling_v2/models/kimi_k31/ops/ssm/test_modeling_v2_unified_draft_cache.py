@@ -37,6 +37,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_man
     MambaHybridCacheManagerV2,
 )
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState, get_draft_token_length
+from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.internal.batch_manager import CacheType
 from tensorrt_llm.mapping import Mapping
@@ -237,6 +238,25 @@ def test_a_history_behind_the_committed_cache_needs_only_the_kept_window(
         manager.get_draft_block_indices([7])
 
 
+class _StoringWorker(UnifiedDraftCacheWorkerMixin, DFlashWorker):
+    """The mixin over the engine worker, built without its constructor."""
+
+
+@pytest.mark.parametrize("cp_size", [1, 8])
+def test_a_helix_ctx_alloc_counts_a_ledger_block_in_global_positions(cp_size: int) -> None:
+    """A table entry is one ledger block (``cp_size`` pages of 64), so the allocation the context store checks covers
+    a prompt past the drafter's window."""
+    page_size, prompt = 64, 1500
+    blocks = -(-prompt // (page_size * cp_size))
+    worker = object.__new__(_StoringWorker)
+    worker._ctx_kv_manager = SimpleNamespace(has_standalone_draft_cache=True)
+    worker._helix_mapping = SimpleNamespace(cp_size=cp_size, cp_rank=3) if cp_size > 1 else None
+    worker._ctx_page_size = page_size
+    worker._ctx_block_counts = torch.tensor([blocks])
+    assert worker._ctx_alloc_tokens(None, 1) == [blocks * page_size * cp_size]
+    assert worker._ctx_alloc_tokens(None, 1)[0] >= prompt
+
+
 def test_a_dummy_requests_draft_table_lists_the_pages_it_holds():
     """A padding or warmup request keeps no draft history and the drafter stores its tokens from column 0, so its row
     lists only the pages it holds; a request with a history keeps its positional row, released pages and all."""
@@ -407,7 +427,7 @@ def test_free_blocks_count_the_model_layers(layout_policy):
     manager._ssm_page_index_scale = 1
     pages = [30] * 40 + [90, 90]  # 40 model layers, then the two draft layers
     manager.impl = _PageBounds(pages)
-    manager._is_local_mamba_layer = lambda layer: layer < 30
+    manager.is_local_recurrent_layer = lambda layer: layer < 30
     assert manager.get_num_free_blocks() == (30 if layout_policy is None else 7)
     assert manager.impl.queried_layers == (list(range(40)) if layout_policy is None else [])
 

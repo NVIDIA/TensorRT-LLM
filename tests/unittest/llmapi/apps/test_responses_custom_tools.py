@@ -102,11 +102,13 @@ def test_custom_tool_call_carries_the_freeform_payload():
 def test_unknown_argument_name_is_still_forwarded():
     """A payload under an unexpected key beats dropping the call."""
     item = _tool_call_output_item(_call("apply_patch", json.dumps({"patch": PATCH})), _CUSTOM_RES)
+    assert item.type == "custom_tool_call"
     assert item.input == PATCH
 
 
 def test_non_json_arguments_are_passed_through_verbatim():
     item = _tool_call_output_item(_call("apply_patch", PATCH), _CUSTOM_RES)
+    assert item.type == "custom_tool_call"
     assert item.input == PATCH
 
 
@@ -228,6 +230,8 @@ def test_a_namespaced_tool_keeps_its_declaration_beside_the_flattened_function()
             "strict": None,
         },
     }
+    assert isinstance(spawn, NamespacedFunctionToolParam)
+    assert isinstance(exec_, NamespacedFunctionToolParam)
     declarations = [
         (tool.namespace, tool.namespace_description, tool.declared_name, tool.declared_description)
         for tool in (spawn, exec_)
@@ -282,6 +286,7 @@ def test_every_spelling_of_a_namespaced_custom_tool_is_a_custom_tool_call(spelli
     """
     arguments = json.dumps({CUSTOM_TOOL_INPUT_ARG: "ls -la"})
     item = _tool_call_output_item(_call(spelling, arguments), _tool_resolution(_codex_tools()))
+    assert item.type == "custom_tool_call"
     assert (item.type, item.namespace, item.name, item.input) == (
         "custom_tool_call",
         "functions",
@@ -297,6 +302,7 @@ def test_every_spelling_of_a_namespaced_function_is_a_function_call(spelling):
     item = _tool_call_output_item(
         _call(spelling, '{"task": "review"}'), _tool_resolution(_codex_tools())
     )
+    assert item.type == "function_call"
     assert (item.type, item.namespace, item.name, item.arguments) == (
         "function_call",
         "collaboration",

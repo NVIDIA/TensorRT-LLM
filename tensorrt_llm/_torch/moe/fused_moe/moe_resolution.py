@@ -17,6 +17,7 @@
 Records rejected candidates; falls back when the requested backend cannot serve.
 """
 
+import dataclasses
 import itertools
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Collection, Dict, FrozenSet, List, Optional, Tuple, Union
@@ -903,6 +904,16 @@ def _reject_unsupported_activation(
     )
 
 
+def moe_reduction_group_error(moe_group_size: int, tp_size: int) -> str | None:
+    """Check that the TP reduction includes all ranks that compute expert outputs."""
+    if moe_group_size > tp_size:
+        return (
+            f"MoE spans {moe_group_size} ranks but the TP group covers only {tp_size}. "
+            "Use a mapping with all expert ranks in the same TP group."
+        )
+    return None
+
+
 def resolve_moe_impl(
     model_config: ModelConfig,
     *,
@@ -1030,7 +1041,19 @@ def resolve_moe_impl(
     # Ask all candidates so the report lists alternatives.
     rejected = []
     eligible: List[MoEImplClass] = []
+    group_error = moe_reduction_group_error(
+        deployment.tp_size * deployment.ep_size * deployment.cluster_size, deployment.parallel_size
+    )
     for candidate in request.candidates:
+        if group_error is not None:
+            rejected.append(
+                MoERejection(
+                    _legacy_backend_name(candidate),
+                    MoERejectReason.TOPOLOGY_UNSUPPORTED,
+                    group_error,
+                )
+            )
+            continue
         if (
             deployment.eplb_mode == "per_layer_dynamic"
             and not candidate.capabilities.supports_per_layer_dynamic_eplb
@@ -1040,6 +1063,15 @@ def resolve_moe_impl(
                     _legacy_backend_name(candidate),
                     MoERejectReason.EPLB_UNSUPPORTED,
                     f"{candidate.__name__} does not consume per-layer dynamic EPLB plans",
+                )
+            )
+            continue
+        if deployment.eplb_mode == "adaptive" and not candidate.capabilities.supports_adaptive_eplb:
+            rejected.append(
+                MoERejection(
+                    _legacy_backend_name(candidate),
+                    MoERejectReason.EPLB_UNSUPPORTED,
+                    f"{candidate.__name__} does not support adaptive EPLB",
                 )
             )
             continue
@@ -1100,6 +1132,35 @@ def resolve_moe_impl(
         env_fingerprint=deployment.env.fingerprint(),
         requested_impls=frozenset(_legacy_backend_name(impl_cls) for impl_cls in requested_impls),
     )
+
+    if winner_cls is None and deployment.eplb_mode == "adaptive":
+        # No implementation that serves this layer supports adaptive EPLB:
+        # the layer runs as plain EP outside the balancer instead, the
+        # balancer covering the other layers (``create_moe`` builds it so).
+        plain = resolve_moe_impl(
+            model_config,
+            problem=problem,
+            deployment=dataclasses.replace(
+                deployment,
+                eplb_enabled=False,
+                eplb_mode="disabled",
+                # As build_moe_deployment: 0 when the expert count is unknown, never None.
+                num_slots=problem.num_experts if problem.num_experts is not None else 0,
+            ),
+            layer_idx=layer_idx,
+            allow_degradation=allow_degradation,
+            impl_id=impl_id,
+        )
+        if plain.winner is not None:
+            reason = (
+                "no implementation that serves it supports adaptive EPLB "
+                f"({report.describe_rejections()})"
+            )
+            logger.info(
+                f"MoE layer{location} runs {plain.winner} as plain EP, outside the "
+                f"adaptive EPLB balancer: {reason}"
+            )
+            return dataclasses.replace(plain, load_balancer_off=reason)
 
     if report.degraded and not allow_degradation:
         raise UnsupportedError(

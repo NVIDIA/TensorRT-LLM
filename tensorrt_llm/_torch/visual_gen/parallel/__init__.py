@@ -23,4 +23,6 @@ fixed-order fp32 reduce and the body of the fused
 ``trtllm::token_sharded_fp8_ce_gemm_reduce_scatter`` op.
 ``symm_mem_pool`` holds the symmetric-memory allocation for copy-engine collectives.
 ``ce_transport`` orders peer transfers and ``_wait_many`` batches readiness waits.
+``ulysses_peer_write`` is a Ulysses exchange whose ranks store into each other's receive
+buffers on such a pool; its kernels and plans are in the ``_ulysses_peer_write_*`` modules.
 """

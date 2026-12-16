@@ -28,7 +28,12 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs import (
 )
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import DecoderRunner
 from tensorrt_llm._torch.pyexecutor.engine.runners.encoder_decoder import EncoderDecoderRunner
-from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm._torch.pyexecutor.resource_manager import (
+    KVCacheManager,
+    ResourceManager,
+    ResourceManagerType,
+)
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
 from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
@@ -809,6 +814,28 @@ def test_dynamic_warmup_graphs_match_replay_schedule(schedule: dict[int, int]) -
     assert len(graphs) == len(reachable_graphs)
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "manager_cls,expected_length", [(KVCacheManager, 256), (KVCacheManagerV2, 1024)]
+)
+def test_helix_graph_warmup_uses_cache_token_units(manager_cls, expected_length: int) -> None:
+    requests = Mock()
+    requests.release_batch_context.return_value = contextlib.nullcontext(None)
+    graphs = decoder_graphs(
+        decoder_config(max_seq_len=1024, cuda_graph_batch_sizes=[1]),
+        mapping=Mapping(world_size=4, cp_size=4, cp_config={"cp_type": "HELIX"}),
+        cuda_graph_runner=Mock(
+            enabled=True, is_warmup_only=False, short_long_seq_len_threshold=None
+        ),
+        dummy_requests=requests,
+    )
+    manager = Mock(spec=manager_cls, context_swa_layer_limit=None)
+    resources = ResourceManager({ResourceManagerType.KV_CACHE_MANAGER: manager})
+    graphs.run_cuda_graph_warmup(resources)
+    lengths = [c.args[3] for c in requests.create_cuda_graph_warmup_request.call_args_list]
+    assert lengths == [expected_length]
+
+
 @pytest.fixture
 def lora_graph_warmup(
     monkeypatch: pytest.MonkeyPatch,
@@ -890,7 +917,7 @@ def test_lora_graph_warmup_failure_does_not_repeat_a_completed_handoff(
     lora_graph_warmup: tuple[DecoderCudaGraphs, ResourceManager, list[str]],
 ) -> None:
     graphs, resources, events = lora_graph_warmup
-    graphs._forward_warmup.side_effect = [None, RuntimeError("warmup failed")]
+    graphs._forward_warmup = Mock(side_effect=[None, RuntimeError("warmup failed")])
 
     with pytest.raises(RuntimeError, match="warmup failed"):
         graphs.run_cuda_graph_warmup(resources)
@@ -1239,9 +1266,6 @@ class _SplitMetadata:
 
 
 def _split_warmup_graphs(plans_splits: bool, max_num_tokens: int = 258):
-    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-    from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
-
     kv = Mock(spec=KVCacheManagerV2)
     kv.inforward_snapshot_rows = 2 if plans_splits else 0
     kv.inforward_snapshot_min_main, kv.inforward_snapshot_max_tail = 3, 64
@@ -1509,6 +1533,43 @@ def test_skip_capture_warmup_rejects_the_single_pass_switch(
     monkeypatch.setenv("TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD", "1")
     with pytest.raises(ValueError, match="cannot be set together"):
         decoder_graphs(decoder_config())
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "skip_requested", [False, True], ids=["default", "skip_capture_pass_eager_fwd"]
+)
+def test_a_load_balancer_calibrates_between_the_passes_when_the_capture_skips_its_eager_forwards(
+    skip_requested: bool,
+) -> None:
+    """A load balancer's before_capture (adaptive EPLB's time model calibration) runs once, after
+    the warmup-only pass launched every shape and before the capture pass, also when the capture
+    pass skips its eager forwards (TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1): the switch only
+    drops those forwards, and the ranks settle the skip after the calibration."""
+    runner = _capture_pass_runner()
+    graphs = decoder_graphs(decoder_config(), cuda_graph_runner=runner)
+    events: list[tuple[str, bool, bool]] = []
+    graphs._moe_load_balancer = SimpleNamespace(
+        calibrates_before_capture=True,
+        before_capture=lambda: events.append(
+            ("calibrate", runner.is_warmup_only, runner.skip_capture_warmup)
+        ),
+    )
+
+    def record_pass(_rm: object) -> None:
+        events.append(("pass", runner.is_warmup_only, runner.skip_capture_warmup))
+
+    with (
+        patch.object(graphs, "run_cuda_graph_warmup", side_effect=record_pass),
+        patch.object(graphs, "_warm_inforward_split"),
+    ):
+        graphs.warmup_and_capture(ResourceManager({}), warm_up_before_capture=not skip_requested)
+    assert events == [
+        ("pass", True, False),
+        ("calibrate", False, False),
+        ("pass", False, skip_requested),
+    ]
+    assert runner.skip_capture_warmup is False
 
 
 @pytest.mark.cpu_only

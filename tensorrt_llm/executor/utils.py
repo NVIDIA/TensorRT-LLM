@@ -23,6 +23,7 @@ import threading
 import traceback
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
+from http import HTTPStatus
 from queue import Empty, Queue
 from typing import (TYPE_CHECKING, Any, Callable, List, NamedTuple, Optional,
                     Union)
@@ -213,6 +214,8 @@ class EngineDeadError(RuntimeError):
             msg += f": {type(root_cause).__name__}: {root_cause}"
         super().__init__(msg)
         self.root_cause = root_cause
+
+    http_status: HTTPStatus = HTTPStatus.SERVICE_UNAVAILABLE
 
 
 class ProcessPoolExecutorSession(MpiSession):

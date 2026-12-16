@@ -447,6 +447,7 @@ class _Attention(nn.Module):
     def prep_projections(self, dev):
         """At load (the core's `post_load`, after the weights are read): the fused q_a | kv weight, the swizzled scales
         the quantized GEMM reads and the ratio-2 compressor's bf16 value | gate weight."""
+        csa2_indexer_topk_decode.prepare_block_select(self.wq_a.device)
         self.w_qkv = torch.cat([self.wq_a, self.wkv], 0)
         self.w_qkv_s = torch.cat([self.wq_a_s, self.wkv_s], 0)
         self.wq_a.data, self.wkv.data = self.w_qkv[: self.q_rank], self.w_qkv[self.q_rank :]

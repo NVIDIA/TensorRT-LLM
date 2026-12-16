@@ -185,3 +185,32 @@ def test_coordinator_passes_failure_without_writing_request_state(
     assert not harness.coordinator._unpublished_gen_receives
     assert not harness.coordinator._retiring_gen_receives
     ready.query.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "outcome, released",
+    [
+        (ReceiveCancellation.CANCELLED, True),
+        (ReceiveCancellation.PENDING, False),
+        (ReceiveCancellation.FAILED, False),
+    ],
+)
+def test_committed_cancellation_releases_the_completion_bound(
+    outcome: ReceiveCancellation, released: bool
+) -> None:
+    harness = CoordinatorHarness()
+    request = TransferRequest(
+        1,
+        is_context_only_request=False,
+        state=LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS,
+    )
+    harness.kv_cache_manager.release_cancelled_completion_bound = Mock()
+    harness.transceiver.cancel_gen_logically = Mock(return_value=outcome)
+    harness.coordinator.request_cancellation = Mock(return_value=True)
+
+    assert harness.coordinator.cancel_gen_logically(request) is outcome
+
+    if released:
+        harness.kv_cache_manager.release_cancelled_completion_bound.assert_called_once_with(request)
+    else:
+        harness.kv_cache_manager.release_cancelled_completion_bound.assert_not_called()
