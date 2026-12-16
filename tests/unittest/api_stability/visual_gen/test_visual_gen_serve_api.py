@@ -139,7 +139,7 @@ class TestVisualGenProtocolLazyReexport:
     def test_importing_openai_protocol_does_not_load_visual_gen(self) -> None:
         out = _run_in_fresh_interpreter(
             f"""
-            import json, sys, warnings
+            import json, os, sys, warnings
             import tensorrt_llm.serve.openai_protocol as protocol
 
             target = {_VISUAL_GEN_PROTOCOL_MODULE!r}
@@ -170,16 +170,37 @@ class TestVisualGenProtocolLazyReexport:
                     result["importers"].sort()
                 except Exception as exc:
                     result["diagnostic_error"] = repr(exc)
-            with warnings.catch_warnings():
-                warnings.simplefilter("error", FutureWarning)
-                warnings.simplefilter("error", DeprecationWarning)
+            # Record warnings rather than raising so the known unrelated
+            # PydanticDeprecatedSince20 on StrictBaseModel's class-based Config in
+            # tensorrt_llm/llmapi/utils.py (imported lazily when openai_protocol
+            # resolves VisualGen models) does not abort the import, while every
+            # other FutureWarning/DeprecationWarning still fails the test.
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", FutureWarning)
+                warnings.simplefilter("always", DeprecationWarning)
                 for name in names:
+                    before = len(caught)
                     try:
                         getattr(protocol, name)
-                    except (FutureWarning, DeprecationWarning) as exc:
-                        result["warned"].append(f"{{name}}: {{exc}}")
                     except Exception as exc:
                         result["errors"].append(f"{{name}}: {{exc!r}}")
+                        continue
+                    for rec in caught[before:]:
+                        if not issubclass(rec.category, (FutureWarning, DeprecationWarning)):
+                            continue
+                        rec_file = (
+                            os.path.realpath(rec.filename).replace(os.sep, "/")
+                            if rec.filename and rec.filename != "<string>"
+                            else (rec.filename or "")
+                        )
+                        msg = str(rec.message)
+                        if (
+                            rec.category.__name__ == "PydanticDeprecatedSince20"
+                            and rec_file.endswith("/tensorrt_llm/llmapi/utils.py")
+                            and "Support for class-based" in msg
+                        ):
+                            continue
+                        result["warned"].append(f"{{name}}: {{msg}}")
             result["after"] = target in sys.modules
             print(json.dumps(result))
             """
