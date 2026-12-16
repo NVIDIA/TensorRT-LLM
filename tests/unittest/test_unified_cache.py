@@ -88,6 +88,8 @@ def test_flashinfer_ccache_configures_nvcc_for_private_slot(flashinfer_env: dict
     assert f"cache_dir={root.resolve()}/flashinfer_ccache" in command
     assert f"base_dir={slot.resolve()}/.cache/flashinfer" in command
     assert command[-4:] == [nvcc, "-MD", "-c", "/op.cu"]
+    assert "namespace=trtllm-flashinfer-release-v3" in command
+    assert "path=" in command
     assert {"depend_mode=true", "hash_dir=false"}.issubset(command)
     assert "disable=true" not in command
 
@@ -103,22 +105,24 @@ def test_flashinfer_ccache_disappears_after_setup(flashinfer_env: dict[str, str]
 
 
 @pytest.mark.parametrize(
-    "setting,extra",
+    "settings,extra",
     [
-        ("NVCC_PREPEND_FLAGS", []),
-        ("NVCC_APPEND_FLAGS", []),
-        ("NVCC_CCBIN", []),
-        (None, ["-lineinfo"]),
-        (None, ["--device-debug"]),
-        (None, ["--options-file", "/flags"]),
+        pytest.param({"TRTLLM_FLASHINFER_CCACHE": "0"}, [], id="late-opt-out"),
+        pytest.param({"CCACHE_DISABLE": "1"}, [], id="late-disable"),
+        pytest.param({"NVCC_PREPEND_FLAGS": "-DVALUE=23"}, [], id="prepend"),
+        pytest.param({"NVCC_APPEND_FLAGS": "-DVALUE=23"}, [], id="append"),
+        pytest.param({"NVCC_CCBIN": "/usr/bin/g++"}, [], id="host-compiler"),
+        pytest.param({}, ["-lineinfo"], id="line-info"),
+        pytest.param({}, ["--device-debug"], id="debug"),
+        pytest.param({}, ["--options-file", "/flags"], id="options-file"),
     ],
 )
 def test_flashinfer_ccache_bypasses_unsafe_commands(
-    flashinfer_env: dict[str, str], setting: str | None, extra: list[str]
+    flashinfer_env: dict[str, str], settings: dict[str, str], extra: list[str]
 ) -> None:
     _bootstrap._setup_flashinfer_ccache()
-    if setting:
-        flashinfer_env[setting] = "/usr/bin/g++" if setting == "NVCC_CCBIN" else "-DVALUE=23"
+    assert "TRTLLM_FLASHINFER_CCACHE_COMMAND" in flashinfer_env
+    flashinfer_env.update(settings)
     args = ["--generate-dependencies-with-compile", *extra, "-c", "/op.cu"]
     with patch.object(subprocess, "call", return_value=0) as run:
         _flashinfer_ccache.main("/cuda/bin/nvcc", args)
@@ -350,9 +354,12 @@ def test_explicit_inductor_compile_pool_quiesce_setting_takes_precedence(
     assert os.environ[_bootstrap._INDUCTOR_QUIESCE_POOL_ENV] == "1"
 
 
-@pytest.mark.parametrize("explicit_launcher", [False, True])
+@pytest.mark.parametrize("explicit_launcher, hint", [(False, "env"), (True, "PMIX_ENVAR")])
 def test_mpi_pool_environment_forwards_unified_cache_variables(
-    monkeypatch: pytest.MonkeyPatch, flashinfer_env: dict[str, str], explicit_launcher: bool
+    monkeypatch: pytest.MonkeyPatch,
+    flashinfer_env: dict[str, str],
+    explicit_launcher: bool,
+    hint: str,
 ) -> None:
     _bootstrap._setup_flashinfer_ccache()
     for name in _bootstrap._UNIFIED_CACHE_ENV_VARS:
@@ -360,13 +367,18 @@ def test_mpi_pool_environment_forwards_unified_cache_variables(
     monkeypatch.setenv(_bootstrap._TRTLLM_DG_DUMP_CUBIN_ENV, "1")
     monkeypatch.setenv("UNRELATED_CACHE_DIR", "/not-forwarded")
     monkeypatch.setenv("CCACHE_DISABLE", "1")
+    monkeypatch.setenv("NVCC_CCBIN", "/parent/g++")
     parent = flashinfer_env.copy()
-    overrides = {"TRTLLM_CACHE_DIR": "/worker"}
+    info = {
+        hint: "CCACHE_READONLY=1\nNVCC_CCBIN=/worker/g++\nNVCC_PREPEND_FLAGS=-DX=1\n"
+        "NVCC_APPEND_FLAGS=-DY=1\nUNRELATED_CACHE_DIR=/local"
+    }
+    overrides = {"TRTLLM_CACHE_DIR": "/worker", "NVCC_APPEND_FLAGS": "-DY=2"}
     if explicit_launcher:
         overrides["FLASHINFER_NVCC_LAUNCHER"] = parent["FLASHINFER_NVCC_LAUNCHER"]
     pool = Mock()
     monkeypatch.setattr(mpi_session, "MPIPoolExecutor", pool, raising=False)
-    session = SimpleNamespace(mpi_pool=None, n_workers=1, _env_overrides=overrides, _mpi_info=None)
+    session = SimpleNamespace(mpi_pool=None, n_workers=1, _env_overrides=overrides, _mpi_info=info)
 
     mpi_session.MpiPoolSession._start_mpi_pool(session)
 
@@ -378,6 +390,10 @@ def test_mpi_pool_environment_forwards_unified_cache_variables(
     assert "TRTLLM_FLASHINFER_CCACHE_COMMAND" not in worker_env
     assert worker_env["FLASHINFER_EXTRA_CUDAFLAGS"] == "-lineinfo"
     assert worker_env["CCACHE_DISABLE"] == "1"
+    assert worker_env["CCACHE_READONLY"] == "1"
+    assert worker_env["NVCC_CCBIN"] == "/worker/g++"
+    assert worker_env["NVCC_PREPEND_FLAGS"] == "-DX=1"
+    assert worker_env["NVCC_APPEND_FLAGS"] == "-DY=2"
     assert all(worker_env[name] == os.environ[name] for name in _bootstrap._UNIFIED_CACHE_ENV_VARS)
     assert "UNRELATED_CACHE_DIR" not in worker_env
     assert flashinfer_env == parent

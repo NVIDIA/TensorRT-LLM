@@ -65,7 +65,9 @@ def main(compiler: str, args: list[str]) -> int:
         flags = ["-MD" if arg == "--generate-dependencies-with-compile" else arg for arg in args]
         command = [
             *shlex.split(settings),
-            "namespace=trtllm-flashinfer-release-v2",
+            "namespace=trtllm-flashinfer-release-v3",
+            # Look up the host compiler on the same PATH as NVCC.
+            "path=",
             "depend_mode=true",
             "hash_dir=false",
             f"compiler={compiler}",

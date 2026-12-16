@@ -42,15 +42,14 @@ else:
 T = TypeVar("T")
 
 # Environment that MpiPoolSession forwards from the parent to its workers.
+_NVCC_ENV_NAMES = ("NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS", "NVCC_CCBIN")
 _FORWARDED_ENV_PREFIXES = ("TRTLLM", "TLLM", "CCACHE_")
 _FORWARDED_ENV_NAMES = (
     *_UNIFIED_CACHE_ENV_VARS,
     "FLASHINFER_CUBIN_DIR",
     "FLASHINFER_NVCC_LAUNCHER",
     "FLASHINFER_EXTRA_CUDAFLAGS",
-    "NVCC_PREPEND_FLAGS",
-    "NVCC_APPEND_FLAGS",
-    "NVCC_CCBIN",
+    *_NVCC_ENV_NAMES,
     "MASTER_ADDR",
     "MASTER_PORT",
     # MPI may use an environment snapshot from MPI_Init.
@@ -543,6 +542,8 @@ class MpiPoolSession(MpiSession):
             mpi_info: MPI info for spawning the workers, as ``MPIPoolExecutor``
                 takes it (an ``MPI.Info`` or a mapping), e.g. to allow
                 oversubscription. ``None`` spawns with mpi4py's defaults.
+                Open MPI cache and NVCC environment hints override forwarded
+                parent settings. ``env_overrides`` takes precedence over both.
         """
         self.n_workers = n_workers
         self._wait_shutdown = wait_shutdown
@@ -710,6 +711,15 @@ class MpiPoolSession(MpiSession):
         workspace_managed = env.get(_FLASHINFER_WORKSPACE_MANAGED_ENV) == "1"
         # Apply explicit worker overrides after removing the parent's generated settings.
         _clear_inherited_flashinfer_ccache(env)
+        # Worker bootstrap clears these variables even when Open MPI supplied
+        # them explicitly. Restore only hints for the current spawn.
+        if self._mpi_info:
+            for key in ("env", "PMIX_ENVAR"):
+                for entry in self._mpi_info.get(key, "").split("\n"):
+                    name, sep, value = entry.partition("=")
+                    if sep and (name.startswith("CCACHE_")
+                                or name in _NVCC_ENV_NAMES):
+                        env[name] = value
         env.update(self._env_overrides)
         explicit_workspace_override = (_FLASHINFER_WORKSPACE_ENV
                                        in self._env_overrides)
