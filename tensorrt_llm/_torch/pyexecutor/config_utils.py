@@ -345,13 +345,16 @@ def resolve_hf_torch_dtype(config):
     return None
 
 
-def resolve_ssm_cache_dtype(config):
+def resolve_ssm_cache_dtype(config: Any,
+                            *,
+                            text_config: Any = None) -> Optional[torch.dtype]:
     """Return the dtype to use for hybrid SSM-style state cache allocations.
 
     Covers all recurrent-state hybrids (Mamba SSM, Qwen3.5 GDN linear
     attention); the "mamba" in the config field name is historical.
     Qwen3.5-style configs may store the field on the top-level config or the
-    nested text_config. An "auto" value is treated the same as missing.
+    nested text_config. Wrappers using another field pass their selected
+    text config. An "auto" value is treated the same as missing.
 
     Only the explicit mamba_ssm_cache_dtype field is honored here. The
     checkpoint's mamba_ssm_dtype field expresses the SSM *compute* dtype
@@ -361,12 +364,9 @@ def resolve_ssm_cache_dtype(config):
     throughput loss). Users can opt in explicitly via
     kv_cache_config.mamba_ssm_cache_dtype.
     """
-    configs = [config]
-    text_config = getattr(config, "text_config", None)
-    if text_config is not None:
-        configs.append(text_config)
-
-    for candidate_config in configs:
+    if text_config is None:
+        text_config = getattr(config, "text_config", None)
+    for candidate_config in (config, text_config):
         coerced = _coerce_torch_dtype(
             getattr(candidate_config, "mamba_ssm_cache_dtype", None))
         if coerced is not None:
@@ -375,31 +375,21 @@ def resolve_ssm_cache_dtype(config):
 
 
 def resolve_mamba_ssm_cache_dtype(
-        config,
+        pretrained_config: Any,
         requested_dtype: Optional[torch.dtype],
         stochastic_rounding: bool = False) -> Optional[torch.dtype]:
-    """Apply the model's cache policy before falling back to checkpoint dtypes."""
+    """Keep an explicit request when the model defers. Only auto reads checkpoint defaults."""
     from ..models.modeling_utils import resolve_recurrent_state_dtype
 
-    dtype = resolve_recurrent_state_dtype(config, requested_dtype,
+    dtype = resolve_recurrent_state_dtype(pretrained_config, requested_dtype,
                                           stochastic_rounding)
-    return (dtype or resolve_ssm_cache_dtype(config)
-            or resolve_hf_torch_dtype(config))
+    return (dtype or resolve_ssm_cache_dtype(pretrained_config)
+            or resolve_hf_torch_dtype(pretrained_config))
 
 
 def resolve_auto_ssm_cache_dtype(config, fallback):
     """Resolve the model's automatic recurrent-state dtype."""
     return resolve_mamba_ssm_cache_dtype(config, None) or fallback
-
-
-def normalize_kda_state_cache_dtype(
-        config,
-        mamba_ssm_cache_dtype: torch.dtype,
-        mamba_ssm_stochastic_rounding: bool = False) -> torch.dtype:
-    """Validate KDA cache settings and resolve the state dtype."""
-    return resolve_mamba_ssm_cache_dtype(
-        config, mamba_ssm_cache_dtype,
-        mamba_ssm_stochastic_rounding) or mamba_ssm_cache_dtype
 
 
 def resolve_vocab_size(config) -> Optional[int]:

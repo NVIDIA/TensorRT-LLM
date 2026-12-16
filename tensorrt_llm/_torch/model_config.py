@@ -2737,8 +2737,9 @@ class ModelConfig(Generic[TConfig]):
 
         Resolved lazily with ``self.quant_config`` and ``self.modeling_v2_target``,
         and invalidated whenever ``pretrained_config``, ``quant_config``,
-        ``modeling_v2_target``, a resolved declaration provider, or any field
-        tracked by ``_recurrent_spec_cache_fingerprint`` changes.
+        ``modeling_v2_target``, a declaration or dtype policy on the outer or
+        nested configs, or any tracked field changes. These fields include
+        the SSM cache dtype and the stochastic rounding flag.
         """
         # Imported lazily: the model registry imports this module.
         from tensorrt_llm._torch.models.modeling_utils import \

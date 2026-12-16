@@ -953,7 +953,12 @@ class DecoderModelForCausalLM(nn.Module,
     def get_recurrent_state_dtype(
             pretrained_config: Any, requested_dtype: Optional[torch.dtype],
             stochastic_rounding: bool) -> Optional[torch.dtype]:
-        """Accept an explicit cache dtype or leave auto to the checkpoint."""
+        """Choose or validate the SSM cache dtype during loading and plane construction.
+
+        Raise to reject a request. Returning None preserves an explicit
+        request and lets auto use checkpoint defaults. VLM wrappers forward
+        the request to the text model that declares their state.
+        """
         return requested_dtype
 
     @staticmethod
@@ -1472,18 +1477,31 @@ def resolve_recurrent_state_dtype(
         stochastic_rounding: bool) -> Optional[torch.dtype]:
     """Apply the registered model's cache policy, leaving None for the caller's auto fallback."""
     policy = _resolve_recurrent_state_dtype_provider(pretrained_config)
-    return policy(pretrained_config, requested_dtype, stochastic_rounding)
+    return policy(pretrained_config, requested_dtype,
+                  stochastic_rounding) or requested_dtype
 
 
 def resolve_text_recurrent_state_dtype(
-        pretrained_config: Any, requested_dtype: Optional[torch.dtype],
-        stochastic_rounding: bool) -> Optional[torch.dtype]:
-    """Consult the text model before applying the composite checkpoint's defaults."""
-    text_config = getattr(pretrained_config, "text_config", None)
+        pretrained_config: Any,
+        requested_dtype: Optional[torch.dtype],
+        stochastic_rounding: bool,
+        *,
+        text_field: str = "text_config") -> Optional[torch.dtype]:
+    """Prefer the selected decoder's model dtype after both cache declarations."""
+    from ..pyexecutor.config_utils import (resolve_hf_torch_dtype,
+                                           resolve_ssm_cache_dtype)
+
+    text_config = getattr(pretrained_config, text_field, None)
     if text_config is None:
         return requested_dtype
-    return resolve_recurrent_state_dtype(text_config, requested_dtype,
-                                         stochastic_rounding)
+    dtype = resolve_recurrent_state_dtype(text_config, requested_dtype,
+                                          stochastic_rounding)
+    if dtype is not None:
+        return dtype
+    cache_dtype = resolve_ssm_cache_dtype(pretrained_config,
+                                          text_config=text_config)
+    return (cache_dtype or resolve_hf_torch_dtype(text_config)
+            or resolve_hf_torch_dtype(pretrained_config))
 
 
 def _resolve_recurrent_state_spec_provider(

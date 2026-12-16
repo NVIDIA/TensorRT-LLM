@@ -203,7 +203,7 @@ def _validate_and_adjust_mamba_snapshot_config(config: ModelConfig,
 
 def effective_mamba_ssm_cache_dtype(config: ModelConfig,
                                     mamba_ssm_cache_dtype: str) -> torch.dtype:
-    """The recurrent-state cache dtype the engine runs with."""
+    """Resolve auto for routing. Explicit requests are validated and coerced at load time."""
     if mamba_ssm_cache_dtype == "auto":
         return resolve_auto_ssm_cache_dtype(config.pretrained_config,
                                             config.torch_dtype)

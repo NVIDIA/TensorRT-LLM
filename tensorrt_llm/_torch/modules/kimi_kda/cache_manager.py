@@ -2287,14 +2287,21 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
 
 
 def get_kimi_state_dtype(
-    config, requested_dtype: torch.dtype | None, stochastic_rounding: bool
+    pretrained_config: Any, requested_dtype: torch.dtype | None, stochastic_rounding: bool
 ) -> torch.dtype | None:
     """Only the linear-attention variant stores KDA state."""
     from tensorrt_llm._torch.pyexecutor.config_utils import is_kimi_linear
 
-    if not is_kimi_linear(config):
+    if not is_kimi_linear(pretrained_config):
         return requested_dtype
-    dtype = requested_dtype or resolve_kimi_ssm_cache_dtype(config)
+    return resolve_kda_state_dtype(pretrained_config, requested_dtype, stochastic_rounding)
+
+
+def resolve_kda_state_dtype(
+    pretrained_config: Any, requested_dtype: torch.dtype | None, stochastic_rounding: bool
+) -> torch.dtype:
+    """Choose and validate the cache dtype for a model with KDA layers."""
+    dtype = requested_dtype or resolve_kimi_ssm_cache_dtype(pretrained_config)
     validate_kimi_state_cache_dtype(dtype, stochastic_rounding)
     return dtype
 

@@ -291,15 +291,17 @@ def input_processor(config: Any) -> type | None:
 
 
 @recurrent_state_dtypes(
-    NemotronShortcutTextConfig.model_type, NemotronShortcutTextConfig.media_model_type
+    NemotronShortcutTextConfig.model_type,
+    NemotronShortcutTextConfig.media_model_type,
+    architectures=(NemotronShortcutTextConfig.causal_lm_architecture,),
 )
 def recurrent_state_dtype(
-    config: Any, requested_dtype: torch.dtype | None, stochastic_rounding: bool
+    pretrained_config: Any, requested_dtype: torch.dtype | None, stochastic_rounding: bool
 ) -> torch.dtype:
-    """GDP accumulates in FP32 even with quantized weights unless the cache dtype is set."""
+    """Use the requested or checkpoint cache dtype, defaulting to GDP's FP32 accumulation dtype."""
     from tensorrt_llm._torch.pyexecutor.config_utils import resolve_ssm_cache_dtype
 
-    return requested_dtype or resolve_ssm_cache_dtype(config) or torch.float32
+    return requested_dtype or resolve_ssm_cache_dtype(pretrained_config) or torch.float32
 
 
 @recurrent_state_specs(NemotronShortcutTextConfig.causal_lm_architecture)

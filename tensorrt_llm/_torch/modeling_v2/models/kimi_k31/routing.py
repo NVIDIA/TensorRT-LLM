@@ -1520,11 +1520,26 @@ def _modelopt_target(
 
 @recurrent_state_dtypes("kimi_k31", "kimi_k3", "kimi_linear")
 def recurrent_state_dtype(
-    config: Any, requested_dtype: torch.dtype | None, stochastic_rounding: bool
+    pretrained_config: Any, requested_dtype: torch.dtype | None, stochastic_rounding: bool
 ) -> torch.dtype | None:
     from tensorrt_llm._torch.modules.kimi_kda.cache_manager import get_kimi_state_dtype
 
-    return get_kimi_state_dtype(config, requested_dtype, stochastic_rounding)
+    return get_kimi_state_dtype(pretrained_config, requested_dtype, stochastic_rounding)
+
+
+@recurrent_state_dtypes(architectures=("KimiK31ForConditionalGeneration",))
+def recurrent_state_dtype_from_architecture(
+    pretrained_config: Any, requested_dtype: torch.dtype | None, stochastic_rounding: bool
+) -> torch.dtype | None:
+    """A custom K3.1 config without model_type must still describe KDA layers."""
+    text = getattr(pretrained_config, "text_config", None) or pretrained_config
+    linear = getattr(text, "linear_attn_config", None) or {}
+    model_type = getattr(text, "model_type", None)
+    if (model_type and model_type != "kimi_linear") or not linear.get("kda_layers"):
+        return requested_dtype
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import resolve_kda_state_dtype
+
+    return resolve_kda_state_dtype(pretrained_config, requested_dtype, stochastic_rounding)
 
 
 @routes("KimiK31ForConditionalGeneration", has_builtin=False)

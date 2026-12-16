@@ -82,7 +82,7 @@ from .modeling_radio import RADIOVisionModel, calc_seq_len, calc_seq_lens, radio
 from .modeling_utils import (
     register_auto_model,
     register_vision_encoder,
-    resolve_recurrent_state_dtype,
+    resolve_text_recurrent_state_dtype,
 )
 
 if TYPE_CHECKING:
@@ -3113,15 +3113,9 @@ class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedMode
         """Match the NemotronH backbone's Python disaggregated route."""
         return NemotronHForCausalLM.get_preferred_transceiver_runtime(pretrained_config)
 
-    @staticmethod
-    def get_recurrent_state_dtype(
-        pretrained_config: Any, requested_dtype: torch.dtype | None, stochastic_rounding: bool
-    ) -> torch.dtype | None:
-        """Consult the decoder selected by the multimodal configuration."""
-        llm_config = getattr(pretrained_config, "llm_config", None)
-        if llm_config is None:
-            return requested_dtype
-        return resolve_recurrent_state_dtype(llm_config, requested_dtype, stochastic_rounding)
+    get_recurrent_state_dtype = staticmethod(
+        partial(resolve_text_recurrent_state_dtype, text_field="llm_config")
+    )
 
     @staticmethod
     def get_recurrent_state_spec(
