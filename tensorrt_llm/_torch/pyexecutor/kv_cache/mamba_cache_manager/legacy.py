@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, Dict, List, Literal, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple, Union
 
 import torch
 
@@ -55,6 +55,7 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import (
     get_pp_layers,
 )
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
+from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
 from tensorrt_llm._utils import nvtx_range, prefer_pinned, torch_dtype_to_binding
 from tensorrt_llm.bindings.internal.batch_manager import LinearAttentionMetadata, LinearCacheType
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
@@ -1402,7 +1403,7 @@ class MixedMambaHybridCacheManager(KVCacheManager, MambaCacheManager, MambaHybri
 
     # The GDN layers it serves verify drafts without the fused kernels.
     gdn_fused_verify = False
-    supported_host_drafter_modes: ClassVar[frozenset[str]] = frozenset({"NGRAM"})
+    supported_host_drafter_modes = frozenset({SpeculativeDecodingMode.NGRAM})
 
     def gdn_replay_partitioned(self, num_decodes: int) -> bool:
         """Whether a GDN decode batch of num_decodes requests takes the
@@ -1469,15 +1470,11 @@ class MixedMambaHybridCacheManager(KVCacheManager, MambaCacheManager, MambaHybri
             "mamba hybrid cache requires block reuse to be disabled in KV cache config"
         )
 
-        if not is_draft and any(mamba_layer_mask) and spec_config is not None:
-            from tensorrt_llm._torch.speculative.utils import validate_recurrent_spec_config
-
-            validate_recurrent_spec_config(
-                spec_config,
-                supported_host_drafter_modes=self.supported_host_drafter_modes,
-                supports_tree_spec_acceptance=(model_type == "nemotron_hybrid"),
-                context=type(self).__name__,
-            )
+        self._validate_recurrent_spec_config(
+            spec_config,
+            is_draft=is_draft,
+            mamba_layer_mask=mamba_layer_mask,
+        )
 
         # Host-drafter spec modes (NGram) have no spec worker to raise the
         # acceptance event; this manager promotes accepted states itself
@@ -1633,8 +1630,6 @@ class CppMambaHybridCacheManager(KVCacheManager, _LegacyMambaHybridCacheManager)
 
     """
 
-    supported_host_drafter_modes: ClassVar[frozenset[str]] = frozenset()
-
     def __init__(
         self,
         # mamba cache parameters
@@ -1675,15 +1670,11 @@ class CppMambaHybridCacheManager(KVCacheManager, _LegacyMambaHybridCacheManager)
         # 2) Full attention layers (full_attention_layer_mask is True)
         # 3) Not managed layers (both masks are False)
         warn_legacy_mamba_cache_manager("cpp", type(self).__name__)
-        if not is_draft and any(mamba_layer_mask) and spec_config is not None:
-            from tensorrt_llm._torch.speculative.utils import validate_recurrent_spec_config
-
-            validate_recurrent_spec_config(
-                spec_config,
-                supported_host_drafter_modes=self.supported_host_drafter_modes,
-                supports_tree_spec_acceptance=(model_type == "nemotron_hybrid"),
-                context=type(self).__name__,
-            )
+        self._validate_recurrent_spec_config(
+            spec_config,
+            is_draft=is_draft,
+            mamba_layer_mask=mamba_layer_mask,
+        )
         model_type, use_replay_state_update, _ = _resolve_legacy_replay_options(
             type(self),
             model_type,

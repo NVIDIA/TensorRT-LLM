@@ -49,6 +49,7 @@ class MTPEagleDynamicTreeWorker(MTPEagleWorker):
 
     # Tree verification reads the target logits of every tree node itself.
     verifies_on_target_shard = False
+    commits_recurrent_base_state = True
 
     def __init__(
         self,

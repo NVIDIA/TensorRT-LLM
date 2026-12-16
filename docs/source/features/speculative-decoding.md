@@ -80,6 +80,8 @@ llm = LLM("/path/to/target_model", speculative_config=speculative_config)
 ```{note}
 Dynamic tree mode is currently **not supported** for models that use sliding window attention or MLA (Multi-Latent Attention), such as DeepSeek and gpt-oss models.
 
+Hybrid recurrent-state target models (such as Qwen3-Next, Qwen3.5, Nemotron-H, Kimi K3, and GLM-5.3-Flash; distinct from the non-recurrent GLM-5 DSA model) enforce a shared recurrent-state admission check in addition to each model family's own restrictions (for example, built-in Kimi K3 admits only SA, DFlash, or DSpark, and Qwen4-Exp requires PLE/QSA rollback support). Subject to model-specific support, the shared check permits linear MTP, linear EAGLE 3, DFlash, standalone DSpark, and SA; dynamic trees only on Nemotron-H (or with `dynamic_tree_max_topK=1` or `max_total_draft_tokens=1`); and NGram only when the selected cache manager promotes recurrent state (for KDA managers, verifying workers require fused KDA verification replay while disaggregated context servers do not). Modes that do not commit accepted recurrent state (PARD, Draft/Target, embedded DSpark, EAGLE 3 dynamic tree, User-Provided, and recurrent external draft models) are rejected at startup.
+
 `max_concurrency` and `draft_len_schedule` support linear drafting only. Do not combine either option with `use_dynamic_tree=True`; the combination can fail during startup or CUDA graph warmup.
 ```
 

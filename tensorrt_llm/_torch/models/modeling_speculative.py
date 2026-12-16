@@ -12,6 +12,9 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import LlamaConfig, PretrainedConfig
 
+from tensorrt_llm._errors import UnsupportedError
+from tensorrt_llm._torch.models.modeling_utils import \
+    resolve_recurrent_kv_cache_manager_cls
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.llmapi.llm_args import (MoeLoadBalancerConfigType,
                                           auto_moe_backend_for_load_balancer)
@@ -39,6 +42,7 @@ from ..pyexecutor.runtime_hooks import RuntimeHooks
 from ..speculative import (SpecMetadata, get_spec_worker,
                            should_use_separate_draft_kv_cache)
 from ..speculative.interface import SpeculativeDecodingMode
+from ..speculative.utils import validate_recurrent_spec_config
 from ..utils import AuxStreamType, is_torch_compiling
 from .checkpoints.base_weight_mapper import BaseWeightMapper
 from .modeling_auto import AutoModelForCausalLM
@@ -2083,10 +2087,6 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
         if spec_config and spec_config.spec_dec_mode.use_one_engine():
             if (isinstance(model_config, ModelConfig)
                     and model_config.get_num_mamba_layers() > 0):
-                from ..speculative.utils import validate_recurrent_spec_config
-                from .modeling_utils import \
-                    resolve_recurrent_kv_cache_manager_cls
-
                 family_cls = resolve_recurrent_kv_cache_manager_cls(
                     model_config.pretrained_config)
                 validate_recurrent_spec_config(
@@ -2200,8 +2200,6 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
                         and (spec_config.uses_external_draft_model
                              or spec_config.spec_dec_mode.is_external_drafter())
                         and self.draft_config.get_num_mamba_layers() > 0):
-                    from ..._errors import UnsupportedError
-
                     mode_name = (getattr(spec_config, "decoding_type", None)
                                  or spec_config.spec_dec_mode.name)
                     raise UnsupportedError(

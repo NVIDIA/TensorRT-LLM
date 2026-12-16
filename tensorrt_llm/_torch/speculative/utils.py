@@ -5,7 +5,7 @@ import json
 import os
 from bisect import bisect_left
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Collection, Dict, Optional
+from typing import TYPE_CHECKING, Collection, Dict, Optional, Type
 
 import torch
 
@@ -13,8 +13,10 @@ from tensorrt_llm._errors import UnsupportedError
 from tensorrt_llm.logger import logger
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
     from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
+    from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
 
 from ..pyexecutor.config_utils import (is_glm5_next, is_nemotron_hybrid,
@@ -785,8 +787,17 @@ def update_spec_config_from_draft_model_config(spec_config,
     spec_config._num_draft_hidden_layers = num_layers
 
 
-def resolve_spec_worker_cls(spec_config, model_config=None):
-    """Return the one-engine worker class for ``spec_config``, or ``None``."""
+def resolve_spec_worker_cls(
+    spec_config: "DecodingBaseConfig",
+    model_config: Optional["ModelConfig"] = None,
+) -> Optional[Type["SpecWorkerBase"]]:
+    """Return the one-engine worker class for ``spec_config``, or ``None``.
+
+    Args:
+        spec_config: Speculative decoding configuration.
+        model_config: Optional target model configuration used to distinguish
+            embedded DSpark variants.
+    """
     spec_dec_mode = spec_config.spec_dec_mode
     if spec_dec_mode.is_mtp_vanilla():
         return MTPWorker
@@ -803,9 +814,13 @@ def resolve_spec_worker_cls(spec_config, model_config=None):
     if spec_dec_mode.is_dflash():
         return DFlashWorker
     if spec_dec_mode.is_dspark():
-        if getattr(spec_config, "draft_is_embedded_in_target", False):
-            if getattr(getattr(model_config, "sparse_attention_config", None),
-                       "algorithm", None) == "csa2":
+        from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig
+
+        if (isinstance(spec_config, DSparkDecodingConfig)
+                and spec_config.draft_is_embedded_in_target):
+            sparse_cfg = (model_config.sparse_attention_config
+                          if model_config is not None else None)
+            if sparse_cfg is not None and sparse_cfg.algorithm == "csa2":
                 from .dspark_v41 import DSv41DSparkWorker
 
                 return DSv41DSparkWorker
@@ -819,14 +834,25 @@ def resolve_spec_worker_cls(spec_config, model_config=None):
 
 
 def validate_recurrent_spec_config(
-    spec_config,
+    spec_config: Optional["DecodingBaseConfig"],
     *,
-    model_config=None,
-    supported_host_drafter_modes: Collection[str] = (),
+    model_config: Optional["ModelConfig"] = None,
+    supported_host_drafter_modes: Collection[SpeculativeDecodingMode] = (),
     supports_tree_spec_acceptance: Optional[bool] = None,
     context: Optional[str] = None,
 ) -> None:
-    """Reject speculative decoding modes incompatible with recurrent-state targets."""
+    """Reject speculative decoding modes incompatible with recurrent-state targets.
+
+    Args:
+        spec_config: Speculative decoding configuration to validate, or ``None``.
+        model_config: Optional target model configuration for worker resolution.
+        supported_host_drafter_modes: Host-drafter ``SpeculativeDecodingMode``
+            members whose accepted recurrent state the cache manager promotes.
+        supports_tree_spec_acceptance: Whether the recurrent verifier accepts
+            branching tree verification. ``None`` skips the tree check.
+        context: Optional singular component name (such as a cache manager class
+            name) to include in error messages.
+    """
     if spec_config is None:
         return
     spec_dec_mode = getattr(spec_config, "spec_dec_mode", None)
@@ -837,40 +863,39 @@ def validate_recurrent_spec_config(
         return
     mode_name = getattr(spec_config, "decoding_type",
                         None) or spec_dec_mode.name
-    target_desc = context or "Recurrent-state models"
+    subject = (f"{context} does not support"
+               if context else "Recurrent-state models do not support")
     if spec_dec_mode.use_one_engine():
         worker_cls = resolve_spec_worker_cls(spec_config, model_config)
         if worker_cls is None or not worker_cls.commits_recurrent_base_state:
             worker_desc = (worker_cls.__name__
                            if worker_cls is not None else "this mode")
             raise UnsupportedError(
-                f"{target_desc} do not support speculative decoding mode "
-                f"{mode_name!r}: {worker_desc} does not commit accepted "
-                "recurrent state.")
-        retained_draft_tokens = getattr(spec_config, "max_total_draft_tokens",
-                                        None)
-        if (supports_tree_spec_acceptance is False
-                and _is_effective_dynamic_tree(spec_config) and
-            (retained_draft_tokens is None or retained_draft_tokens > 1)):
-            raise UnsupportedError(
-                f"{target_desc} do not support tree speculative decoding mode "
-                f"{mode_name!r}: {worker_cls.__name__} verifies a branching "
-                "tree that this recurrent verifier does not support.")
-        max_draft_len = getattr(spec_config, "max_draft_len", None)
-        if (getattr(spec_config, "is_linear_tree", True)
-                and max_draft_len is not None
+                f"{subject} speculative decoding mode {mode_name!r}: "
+                f"{worker_desc} does not commit accepted recurrent state "
+                "(missing BASE_STATE or tree leaf positions).")
+        if worker_cls is MTPEagleDynamicTreeWorker:
+            retained_draft_tokens = spec_config.max_total_draft_tokens
+            if (supports_tree_spec_acceptance is False
+                    and _is_effective_dynamic_tree(spec_config) and
+                (retained_draft_tokens is None or retained_draft_tokens > 1)):
+                raise UnsupportedError(
+                    f"{subject} tree speculative decoding mode {mode_name!r}: "
+                    f"{worker_cls.__name__} verifies a branching tree that "
+                    "this recurrent verifier does not support.")
+            return
+        max_draft_len = spec_config.max_draft_len
+        if (max_draft_len is not None
                 and spec_config.tokens_per_gen_step != max_draft_len + 1):
             raise UnsupportedError(
-                f"{target_desc} do not support speculative decoding mode "
-                f"{mode_name!r}: target verification requires "
-                f"{max_draft_len + 1} tokens per generation step, got "
-                f"{spec_config.tokens_per_gen_step}.")
+                f"{subject} speculative decoding mode {mode_name!r}: target "
+                f"verification requires {max_draft_len + 1} tokens per "
+                f"generation step, got {spec_config.tokens_per_gen_step}.")
         return
-    if spec_dec_mode.name not in supported_host_drafter_modes:
+    if spec_dec_mode not in supported_host_drafter_modes:
         raise UnsupportedError(
-            f"{target_desc} do not support host-drafter speculative decoding "
-            f"mode {mode_name!r}: accepted recurrent state is not committed "
-            "for this mode.")
+            f"{subject} host-drafter speculative decoding mode {mode_name!r}: "
+            "accepted recurrent state is not committed for this mode.")
 
 
 def get_spec_worker(spec_config,

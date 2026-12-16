@@ -41,6 +41,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_man
 from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import PageTableSpec
 from tensorrt_llm._torch.pyexecutor.kv_cache.regions import RegionProvider
 from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp, DataType
+from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
 from tensorrt_llm._torch.virtual_memory import RestoreMode
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.logger import logger
@@ -57,6 +58,7 @@ from .replay_region import REPLAY_STATE_REGION, KDAReplayRegion, ReplayLayout
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
 
 _MAMBA_SSM_SEED_MASK = (1 << 62) - 1
 _MAMBA_SSM_UINT64_MASK = (1 << 64) - 1
@@ -1471,6 +1473,31 @@ def select_kda_replay_state(
     return KDAReplayState(num_spec)
 
 
+def validate_kda_ngram_replay_state(
+    manager: Any,
+    spec_config: DecodingBaseConfig | None,
+) -> None:
+    """Reject NGram on verifying KDA managers that have no usable replay state."""
+    if (
+        spec_config is None
+        or manager.is_draft
+        or manager.is_context_only_cache
+        or manager._is_disagg_context_server
+        or not any(manager._mamba_layer_mask)
+        or not spec_config.spec_dec_mode.is_ngram()
+        or manager._kda_replay is not None
+    ):
+        return
+    from tensorrt_llm._errors import UnsupportedError
+
+    raise UnsupportedError(
+        f"{type(manager).__name__} cannot promote accepted KDA state for NGram "
+        "without fused KDA verification replay state (requires fused KDA "
+        "verification within the kernel's supported max_draft_len, or use "
+        "SADecodingConfig)."
+    )
+
+
 def get_kda_replay_num_spec(
     spec_config: object | None, *, manager_supports_replay: bool
 ) -> int | None:
@@ -1541,27 +1568,12 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
     # Draft-owned attention layers kept after the target layers (layer_specs).
     _draft_layer_specs: tuple[KVCacheLayerSpec, ...] = ()
     _kda_mtp_replay = False
-    supported_host_drafter_modes = frozenset({"NGRAM"})
+    supported_host_drafter_modes = frozenset({SpeculativeDecodingMode.NGRAM})
 
     @override
-    def _validate_speculative_config(self, spec_config) -> None:
+    def _validate_speculative_config(self, spec_config: DecodingBaseConfig | None) -> None:
         super()._validate_speculative_config(spec_config)
-        if (
-            spec_config is not None
-            and not self.is_draft
-            and not self.is_context_only_cache
-            and not self._is_disagg_context_server
-            and any(self._mamba_layer_mask)
-            and spec_config.spec_dec_mode.is_ngram()
-            and self._kda_replay is None
-        ):
-            from tensorrt_llm._torch.speculative.utils import validate_recurrent_spec_config
-
-            validate_recurrent_spec_config(
-                spec_config,
-                supported_host_drafter_modes=(),
-                context=type(self).__name__,
-            )
+        validate_kda_ngram_replay_state(self, spec_config)
 
     @property
     @override

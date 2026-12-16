@@ -13,6 +13,7 @@ from tensorrt_llm._errors import UnsupportedError
 from tensorrt_llm._torch.configs import NemotronHConfig
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models import modeling_speculative
+from tensorrt_llm._torch.models.checkpoints import memory_init
 from tensorrt_llm._torch.models.modeling_speculative import SpecDecOneEngineForCausalLM
 from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.legacy import (
@@ -170,14 +171,13 @@ def _run_model_loader_validation(
     spec_config,
     *,
     use_v2: bool = True,
-    enable_block_reuse: bool = False,
 ) -> ModelConfig:
     llm_args = TorchLlmArgs(
         model="dummy",
         speculative_config=spec_config,
         kv_cache_config=KvCacheConfig(
             use_kv_cache_manager_v2=use_v2,
-            enable_block_reuse=enable_block_reuse,
+            enable_block_reuse=False,
         ),
     )
     loader = ModelLoader(
@@ -203,11 +203,7 @@ def _run_model_loader_validation(
     [
         (MTPDecodingConfig(max_draft_len=2, use_mtp_vanilla=True), None, MTPWorker),
         (MTPDecodingConfig(max_draft_len=2), None, MTPEagleWorker),
-        (
-            MTPDecodingConfig(max_draft_len=2, use_dynamic_tree=True, dynamic_tree_max_topK=2),
-            None,
-            MTPEagleDynamicTreeWorker,
-        ),
+        (_mtp_dynamic_tree_config(), None, MTPEagleDynamicTreeWorker),
         (
             Eagle3DecodingConfig(max_draft_len=2, speculative_model="draft"),
             None,
@@ -242,29 +238,66 @@ def test_resolve_spec_worker_cls(spec_config, model_config, expected_cls) -> Non
 
 
 @pytest.mark.parametrize(
-    "spec_config",
+    "spec_config,expected_match",
     [
-        pytest.param(PARDDecodingConfig(max_draft_len=4, speculative_model="draft"), id="pard-k4"),
-        pytest.param(PARDDecodingConfig(max_draft_len=2, speculative_model="draft"), id="pard-k2"),
-        pytest.param(PARDDecodingConfig(max_draft_len=1, speculative_model="draft"), id="pard-k1"),
+        pytest.param(
+            PARDDecodingConfig(max_draft_len=4, speculative_model="draft"),
+            "PARDWorker does not commit accepted recurrent state",
+            id="pard-k4",
+        ),
+        pytest.param(
+            PARDDecodingConfig(max_draft_len=1, speculative_model="draft"),
+            "PARDWorker does not commit accepted recurrent state",
+            id="pard-k1",
+        ),
         pytest.param(
             DraftTargetDecodingConfig(max_draft_len=4, speculative_model="draft"),
+            "DraftTargetOneModelWorker does not commit accepted recurrent state",
             id="draft-target",
         ),
-        pytest.param(_embedded_dspark_config(max_draft_len=4), id="dspark-embedded"),
-        pytest.param(_eagle3_dynamic_tree_config(), id="eagle3-dynamic-tree"),
-        pytest.param(_eagle3_mismatched_linear_width_config(), id="eagle3-linear-width-mismatch"),
-        pytest.param(NGramDecodingConfig(max_draft_len=4), id="ngram-default"),
+        pytest.param(
+            _embedded_dspark_config(max_draft_len=4),
+            "DSv4DSparkWorker does not commit accepted recurrent state",
+            id="dspark-embedded",
+        ),
+        pytest.param(
+            _eagle3_dynamic_tree_config(),
+            "Eagle3OneModelDynamicTreeWorker does not commit accepted recurrent state",
+            id="eagle3-dynamic-tree",
+        ),
+        pytest.param(
+            _eagle3_mismatched_linear_width_config(),
+            "requires 3 tokens per generation step, got 5",
+            id="eagle3-linear-width-mismatch",
+        ),
+        pytest.param(
+            MTPDecodingConfig(
+                max_draft_len=2,
+                use_mtp_vanilla=True,
+                use_dynamic_tree=True,
+                dynamic_tree_max_topK=2,
+            ),
+            "requires 3 tokens per generation step, got 5",
+            id="mtp-vanilla-dynamic-tree-width-mismatch",
+        ),
+        pytest.param(
+            NGramDecodingConfig(max_draft_len=4),
+            "host-drafter speculative decoding mode 'NGram'",
+            id="ngram-default",
+        ),
         pytest.param(
             UserProvidedDecodingConfig(max_draft_len=4, drafter=_dummy_drafter()),
+            "host-drafter speculative decoding mode 'User_Provided'",
             id="user-provided",
         ),
     ],
 )
-def test_validate_recurrent_spec_config_rejects_unsupported(spec_config) -> None:
+def test_validate_recurrent_spec_config_rejects_unsupported(
+    spec_config, expected_match: str
+) -> None:
     from tensorrt_llm._torch.speculative.utils import validate_recurrent_spec_config
 
-    with pytest.raises(UnsupportedError):
+    with pytest.raises(UnsupportedError, match=expected_match):
         validate_recurrent_spec_config(spec_config)
 
 
@@ -290,55 +323,84 @@ def test_validate_recurrent_spec_config_accepts_supported(spec_config) -> None:
     validate_recurrent_spec_config(spec_config)
 
 
-def test_validate_recurrent_spec_config_accepts_ngram_when_manager_declares_it() -> None:
-    from tensorrt_llm._torch.speculative.utils import validate_recurrent_spec_config
-
-    validate_recurrent_spec_config(
-        NGramDecodingConfig(max_draft_len=4),
-        supported_host_drafter_modes=frozenset({"NGRAM"}),
-    )
-
-
 @pytest.mark.parametrize(
-    "pretrained_cfg",
-    [
-        pytest.param(_qwen3_next_config(), id="qwen3-next"),
-        pytest.param(_nemotron_h_config(), id="nemotron-h"),
-    ],
-)
-@pytest.mark.parametrize(
-    "spec_config,use_v2",
+    "pretrained_cfg,spec_config,use_v2,expected_match",
     [
         pytest.param(
-            PARDDecodingConfig(max_draft_len=4, speculative_model="draft"), True, id="pard-k4"
+            _qwen3_next_config(),
+            PARDDecodingConfig(max_draft_len=4, speculative_model="draft"),
+            True,
+            "PARDWorker does not commit accepted recurrent state",
+            id="qwen3-next-pard-k4",
         ),
         pytest.param(
-            PARDDecodingConfig(max_draft_len=1, speculative_model="draft"), True, id="pard-k1"
+            _qwen3_next_config(),
+            PARDDecodingConfig(max_draft_len=1, speculative_model="draft"),
+            True,
+            "PARDWorker does not commit accepted recurrent state",
+            id="qwen3-next-pard-k1",
         ),
         pytest.param(
+            _nemotron_h_config(),
+            PARDDecodingConfig(max_draft_len=4, speculative_model="draft"),
+            True,
+            "PARDWorker does not commit accepted recurrent state",
+            id="nemotron-h-pard-k4",
+        ),
+        pytest.param(
+            _qwen3_next_config(),
             DraftTargetDecodingConfig(max_draft_len=4, speculative_model="draft"),
             True,
-            id="draft-target",
+            "DraftTargetOneModelWorker does not commit accepted recurrent state",
+            id="qwen3-next-draft-target",
         ),
-        pytest.param(_eagle3_dynamic_tree_config(), True, id="eagle3-dynamic-tree"),
         pytest.param(
-            _eagle3_mismatched_linear_width_config(), True, id="eagle3-linear-width-mismatch"
+            _qwen3_next_config(),
+            _eagle3_dynamic_tree_config(),
+            True,
+            "Eagle3OneModelDynamicTreeWorker does not commit accepted recurrent state",
+            id="qwen3-next-eagle3-dynamic-tree",
         ),
-        pytest.param(NGramDecodingConfig(max_draft_len=4), True, id="ngram-v2"),
-        pytest.param(NGramDecodingConfig(max_draft_len=4), False, id="ngram-v1-cpp"),
         pytest.param(
+            _qwen3_next_config(),
+            _eagle3_mismatched_linear_width_config(),
+            True,
+            "requires 3 tokens per generation step, got 5",
+            id="qwen3-next-eagle3-linear-width-mismatch",
+        ),
+        pytest.param(
+            _qwen3_next_config(),
+            NGramDecodingConfig(max_draft_len=4),
+            True,
+            "host-drafter speculative decoding mode 'NGram'",
+            id="qwen3-next-ngram-v2",
+        ),
+        pytest.param(
+            _qwen3_next_config(),
+            NGramDecodingConfig(max_draft_len=4),
+            False,
+            "host-drafter speculative decoding mode 'NGram'",
+            id="qwen3-next-ngram-v1-cpp",
+        ),
+        pytest.param(
+            _qwen3_next_config(),
             UserProvidedDecodingConfig(max_draft_len=4, drafter=_dummy_drafter()),
             True,
-            id="user-provided",
+            "host-drafter speculative decoding mode 'User_Provided'",
+            id="qwen3-next-user-provided",
         ),
     ],
 )
 def test_model_loader_rejects_incompatible_recurrent_spec_before_weight_load(
-    monkeypatch: pytest.MonkeyPatch, pretrained_cfg, spec_config, use_v2: bool
+    monkeypatch: pytest.MonkeyPatch,
+    pretrained_cfg,
+    spec_config,
+    use_v2: bool,
+    expected_match: str,
 ) -> None:
     monkeypatch.delenv("TRTLLM_USE_PY_MAMBA", raising=False)
     monkeypatch.delenv("TLLM_MAMBA_MANAGER_PREFERENCE", raising=False)
-    with pytest.raises(UnsupportedError):
+    with pytest.raises(UnsupportedError, match=expected_match):
         _run_model_loader_validation(monkeypatch, pretrained_cfg, spec_config, use_v2=use_v2)
 
 
@@ -450,12 +512,12 @@ def test_model_loader_allows_compatible_configs(
 def test_model_loader_rejects_mtp_dynamic_tree_on_gdn(
     monkeypatch: pytest.MonkeyPatch, spec_config
 ) -> None:
-    with pytest.raises(UnsupportedError, match="MTPEagleDynamicTreeWorker"):
+    with pytest.raises(UnsupportedError, match="MTPEagleDynamicTreeWorker.*branching tree"):
         _run_model_loader_validation(monkeypatch, _qwen3_next_config(), spec_config, use_v2=True)
 
 
 @pytest.mark.parametrize(
-    "spec_config,expected_worker",
+    "spec_config,expected_match",
     [
         pytest.param(
             PARDDecodingConfig(max_draft_len=4, speculative_model="draft"),
@@ -463,13 +525,8 @@ def test_model_loader_rejects_mtp_dynamic_tree_on_gdn(
             id="pard-k4",
         ),
         pytest.param(
-            _eagle3_dynamic_tree_config(),
-            "Eagle3OneModelDynamicTreeWorker",
-            id="eagle3-dynamic-tree",
-        ),
-        pytest.param(
             _mtp_dynamic_tree_config(),
-            "MTPEagleDynamicTreeWorker",
+            "MTPEagleDynamicTreeWorker.*branching tree",
             id="mtp-dynamic-tree-gdn",
         ),
         pytest.param(
@@ -480,10 +537,29 @@ def test_model_loader_rejects_mtp_dynamic_tree_on_gdn(
     ],
 )
 def test_spec_dec_one_engine_rejects_incompatible_target_spec(
-    spec_config, expected_worker: str
+    spec_config, expected_match: str
 ) -> None:
     model_cfg = ModelConfig(pretrained_config=_qwen3_next_config(), spec_config=spec_config)
-    with pytest.raises(UnsupportedError, match=expected_worker):
+    with pytest.raises(UnsupportedError, match=expected_match):
+        SpecDecOneEngineForCausalLM(nn.Module(), model_cfg)
+
+
+def test_spec_dec_one_engine_allows_nemotron_h_mtp_dynamic_tree(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _ValidationPassed(RuntimeError):
+        pass
+
+    model_cfg = ModelConfig(
+        pretrained_config=_nemotron_h_config(),
+        spec_config=_mtp_dynamic_tree_config(),
+    )
+
+    def _sentinel_get_draft_model(*args, **kwargs):
+        raise _ValidationPassed("reached draft model construction")
+
+    monkeypatch.setattr(modeling_speculative, "get_draft_model", _sentinel_get_draft_model)
+    with pytest.raises(_ValidationPassed):
         SpecDecOneEngineForCausalLM(nn.Module(), model_cfg)
 
 
@@ -498,45 +574,62 @@ def test_spec_dec_one_engine_rejects_recurrent_external_draft_model(
         "from_pretrained",
         classmethod(lambda cls, *args, **kwargs: draft_cfg),
     )
-    get_draft_called = False
 
     def _fail_if_called(*args, **kwargs):
-        nonlocal get_draft_called
-        get_draft_called = True
         raise AssertionError("get_draft_model should not be called")
 
     monkeypatch.setattr(modeling_speculative, "get_draft_model", _fail_if_called)
     with pytest.raises(UnsupportedError, match="recurrent-state draft model"):
         SpecDecOneEngineForCausalLM(nn.Module(), target_cfg)
-    assert not get_draft_called
+
+
+def test_create_model_with_meta_tensors_propagates_unsupported_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+
+    def _raise_unsupported(cfg):
+        nonlocal calls
+        calls += 1
+        raise UnsupportedError("unsupported speculative config")
+
+    monkeypatch.setattr(memory_init.AutoModelForCausalLM, "from_config", _raise_unsupported)
+    with pytest.raises(UnsupportedError, match="unsupported speculative config"):
+        memory_init.create_model_with_meta_tensors(ModelConfig(pretrained_config=_llama_config()))
+    assert calls == 1
 
 
 @pytest.mark.parametrize(
-    "spec_config",
+    "spec_config,mapping,expected_match",
     [
-        pytest.param(PARDDecodingConfig(max_draft_len=4, speculative_model="draft"), id="pard-k4"),
-        pytest.param(PARDDecodingConfig(max_draft_len=1, speculative_model="draft"), id="pard-k1"),
         pytest.param(
-            DraftTargetDecodingConfig(max_draft_len=4, speculative_model="draft"),
-            id="draft-target",
+            PARDDecodingConfig(max_draft_len=4, speculative_model="draft"),
+            Mapping(world_size=1, tp_size=1, pp_size=1),
+            "MambaHybridCacheManagerV2 does not support.*PARDWorker",
+            id="pard-k4-pp1",
         ),
-        pytest.param(_eagle3_dynamic_tree_config(), id="eagle3-dynamic-tree"),
-        pytest.param(NGramDecodingConfig(max_draft_len=4), id="ngram"),
         pytest.param(
-            UserProvidedDecodingConfig(max_draft_len=4, drafter=_dummy_drafter()),
-            id="user-provided",
+            _eagle3_dynamic_tree_config(),
+            Mapping(world_size=1, tp_size=1, pp_size=1),
+            "MambaHybridCacheManagerV2 does not support.*Eagle3OneModelDynamicTreeWorker",
+            id="eagle3-dynamic-tree-pp1",
         ),
-    ],
-)
-@pytest.mark.parametrize(
-    "mapping",
-    [
-        pytest.param(Mapping(world_size=1, tp_size=1, pp_size=1), id="pp1"),
-        pytest.param(Mapping(world_size=2, rank=1, tp_size=1, pp_size=2), id="pp2-rank1-attn-only"),
+        pytest.param(
+            NGramDecodingConfig(max_draft_len=4),
+            Mapping(world_size=1, tp_size=1, pp_size=1),
+            "MambaHybridCacheManagerV2 does not support host-drafter.*NGram",
+            id="ngram-pp1",
+        ),
+        pytest.param(
+            PARDDecodingConfig(max_draft_len=4, speculative_model="draft"),
+            Mapping(world_size=2, rank=1, tp_size=1, pp_size=2),
+            "MambaHybridCacheManagerV2 does not support.*PARDWorker",
+            id="pard-k4-pp2-rank1-attn-only",
+        ),
     ],
 )
 def test_mamba_hybrid_cache_manager_v2_init_rejects_before_allocation(
-    spec_config, mapping: Mapping
+    spec_config, mapping: Mapping, expected_match: str
 ) -> None:
     params = MambaKVCacheParams(
         state_size=16,
@@ -551,7 +644,7 @@ def test_mamba_hybrid_cache_manager_v2_init_rejects_before_allocation(
         dtype=torch.float16,
         mamba_ssm_cache_dtype=torch.float16,
     )
-    with pytest.raises(UnsupportedError):
+    with pytest.raises(UnsupportedError, match=expected_match):
         MambaHybridCacheManagerV2(
             mamba_params=params,
             kv_cache_config=KvCacheConfig(),
@@ -567,42 +660,38 @@ def test_mamba_hybrid_cache_manager_v2_init_rejects_before_allocation(
 
 
 @pytest.mark.parametrize(
-    "manager_cls,spec_config",
+    "manager_cls,spec_config,expected_match",
     [
         pytest.param(
             MixedMambaHybridCacheManager,
             PARDDecodingConfig(max_draft_len=4, speculative_model="draft"),
+            "MixedMambaHybridCacheManager does not support.*PARDWorker",
             id="v1-mixed-pard",
         ),
         pytest.param(
             MixedMambaHybridCacheManager,
-            _eagle3_dynamic_tree_config(),
-            id="v1-mixed-eagle3-dynamic-tree",
-        ),
-        pytest.param(
-            MixedMambaHybridCacheManager,
             UserProvidedDecodingConfig(max_draft_len=4, drafter=_dummy_drafter()),
+            "MixedMambaHybridCacheManager does not support host-drafter.*User_Provided",
             id="v1-mixed-user-provided",
         ),
         pytest.param(
             CppMambaHybridCacheManager,
             PARDDecodingConfig(max_draft_len=4, speculative_model="draft"),
+            "CppMambaHybridCacheManager does not support.*PARDWorker",
             id="v1-cpp-pard",
         ),
         pytest.param(
             CppMambaHybridCacheManager,
             NGramDecodingConfig(max_draft_len=4),
+            "CppMambaHybridCacheManager does not support host-drafter.*NGram",
             id="v1-cpp-ngram",
-        ),
-        pytest.param(
-            CppMambaHybridCacheManager,
-            _mtp_dynamic_tree_config(),
-            id="v1-cpp-qwen3-next-mtp-tree",
         ),
     ],
 )
-def test_legacy_mamba_hybrid_managers_reject_incompatible_spec(manager_cls, spec_config) -> None:
-    with pytest.raises(UnsupportedError):
+def test_legacy_mamba_hybrid_managers_reject_incompatible_spec(
+    manager_cls, spec_config, expected_match: str
+) -> None:
+    with pytest.raises(UnsupportedError, match=expected_match):
         manager_cls(
             mamba_d_state=16,
             mamba_d_conv=4,

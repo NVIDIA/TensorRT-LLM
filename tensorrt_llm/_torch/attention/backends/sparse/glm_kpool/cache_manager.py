@@ -19,6 +19,7 @@ from __future__ import annotations
 import sys
 from collections.abc import Sequence
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -36,12 +37,17 @@ from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
     create_kda_replay_state,
     get_kda_replay_num_spec,
     resolve_kda_spec_options,
+    validate_kda_ngram_replay_state,
     validate_kda_replay_sleep,
 )
 from tensorrt_llm._torch.modules.kimi_kda.replay_region import REPLAY_STATE_REGION, KDAReplayRegion
 from tensorrt_llm._torch.pyexecutor.config_utils import unwrap_glm5_next_text_config
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import Role
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
+from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
+
+if TYPE_CHECKING:
+    from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
     MambaAcceptanceBatch,
     _get_local_mamba_cache_layout,
@@ -86,27 +92,12 @@ class Glm5NextCacheManager(MambaHybridCacheManagerV2):
     _kda_mtp_replay = False
     # Its sparse MLA backend does not write or read mixed-precision high layers.
     _supports_mixed_precision_kv = False
-    supported_host_drafter_modes = frozenset({"NGRAM"})
+    supported_host_drafter_modes = frozenset({SpeculativeDecodingMode.NGRAM})
 
     @override
-    def _validate_speculative_config(self, spec_config) -> None:
+    def _validate_speculative_config(self, spec_config: DecodingBaseConfig | None) -> None:
         super()._validate_speculative_config(spec_config)
-        if (
-            spec_config is not None
-            and not self.is_draft
-            and not self.is_context_only_cache
-            and not self._is_disagg_context_server
-            and any(self._mamba_layer_mask)
-            and spec_config.spec_dec_mode.is_ngram()
-            and self._kda_replay is None
-        ):
-            from tensorrt_llm._torch.speculative.utils import validate_recurrent_spec_config
-
-            validate_recurrent_spec_config(
-                spec_config,
-                supported_host_drafter_modes=(),
-                context=type(self).__name__,
-            )
+        validate_kda_ngram_replay_state(self, spec_config)
 
     @property
     @override

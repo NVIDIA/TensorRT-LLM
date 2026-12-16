@@ -2086,12 +2086,8 @@ class ModelLoader:
                 config.pretrained_config)
             supports_tree = getattr(family_cls, "supports_tree_spec_acceptance",
                                     False)
-            supported_host_modes: frozenset[str] = frozenset()
-            spec_dec_mode = config.spec_config.spec_dec_mode
-            if (not spec_dec_mode.use_one_engine()
-                    and not spec_dec_mode.is_none()
-                    and not spec_dec_mode.is_save_hidden_states()
-                    and spec_dec_mode.name != "AUTO"):
+            supported_host_modes = frozenset()
+            if config.spec_config.spec_dec_mode.has_spec_drafter():
                 cache_transceiver_config = self.llm_args.cache_transceiver_config
                 manager_cls = get_kv_cache_manager_cls(
                     config,

@@ -2383,8 +2383,9 @@ class SpecWorkerBase(nn.Module, ABC):
     # VocabParallelHead selection) leave it False.
     verifies_on_target_shard: ClassVar[bool] = False
 
-    # Whether this worker raises SpeculativeAcceptancePhase.BASE_STATE after
-    # target verification and uses the standard runtime_draft_len + 1 layout.
+    # Whether the BASE_STATE acceptance this worker raises identifies which
+    # recurrent state to keep: one row of a linear runtime_draft_len + 1 step,
+    # or the accepted tree leaf positions.
     commits_recurrent_base_state: ClassVar[bool] = False
 
     def __init__(self,

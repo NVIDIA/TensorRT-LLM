@@ -20,7 +20,6 @@ from dataclasses import replace
 from typing import (
     TYPE_CHECKING,
     Any,
-    ClassVar,
     Dict,
     Iterable,
     List,
@@ -193,12 +192,6 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     # layer declares it.
     _state_anchor_role: DataRole = MambaRole.SSM_STATE
 
-    # Host-drafter speculative decoding modes (no SpecWorkerBase) whose
-    # accepted tokens this manager promotes in update_resources().
-    supported_host_drafter_modes: ClassVar[frozenset[str]] = frozenset()
-    # Whether this family's recurrent mixers accept branching tree verification.
-    supports_tree_spec_acceptance: ClassVar[bool] = False
-
     # Mixed-precision high layers are appended like any attention layer group.
     _supports_mixed_precision_kv = True
     # KVCacheManagerV2.__init__ sets this per instance; the class default
@@ -342,19 +335,13 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
 
         self._mamba_layer_mask = list(resolved_mamba_mask)
         self.spec_config = spec_config
+        # Set before super().__init__() so _validate_speculative_config() can read it.
         self.is_draft = is_draft
-        if not is_draft and any(self._mamba_layer_mask) and spec_config is not None:
-            from tensorrt_llm._torch.speculative.utils import validate_recurrent_spec_config
-
-            # Model admission (ModelLoader and SpecDecOneEngineForCausalLM)
-            # enforces supports_tree_spec_acceptance; keep low-level V2
-            # manager construction available for direct unit tests.
-            validate_recurrent_spec_config(
-                spec_config,
-                supported_host_drafter_modes=self.supported_host_drafter_modes,
-                supports_tree_spec_acceptance=None,
-                context=type(self).__name__,
-            )
+        self._validate_recurrent_spec_config(
+            spec_config,
+            is_draft=is_draft,
+            mamba_layer_mask=self._mamba_layer_mask,
+        )
         self._recurrent_evicted_blocks_total = 0
         self._recurrent_onboarded_blocks_total = 0
         self._recurrent_dropped_blocks_total = 0

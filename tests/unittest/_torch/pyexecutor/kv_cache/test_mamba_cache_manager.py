@@ -9980,8 +9980,12 @@ def test_v2_kda_ngram_admission_by_worker_role(monkeypatch, manager_cls):
     finally:
         gen_mgr.shutdown()
 
-    # With fused KDA verify unavailable, context-only workers still admit NGram while verifying workers reject it.
+    # Without fused KDA verify, disaggregated context servers admit NGram while verifying workers reject it.
+    def _raise_missing_kernel() -> int:
+        raise ModuleNotFoundError("cutlass unavailable")
+
     monkeypatch.setattr(_kda_kernels, "is_kda_mtp_verify_available", lambda: False)
+    monkeypatch.setattr(_kda_kernels, "kda_mtp_max_num_spec", _raise_missing_kernel)
     monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
     ctx_no_replay = _build_v2_hybrid_with_mamba_layer(
         is_disagg=True, kda_replay_num_spec=None, **common_kwargs
@@ -9994,11 +9998,11 @@ def test_v2_kda_ngram_admission_by_worker_role(monkeypatch, manager_cls):
         ctx_no_replay.shutdown()
 
     monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "generation")
-    with pytest.raises(UnsupportedError, match="NGram"):
+    with pytest.raises(UnsupportedError, match="NGram.*fused KDA verification replay state"):
         _build_v2_hybrid_with_mamba_layer(is_disagg=True, kda_replay_num_spec=None, **common_kwargs)
 
     monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
-    with pytest.raises(UnsupportedError, match="NGram"):
+    with pytest.raises(UnsupportedError, match="NGram.*fused KDA verification replay state"):
         _build_v2_hybrid_with_mamba_layer(
             is_disagg=False, kda_replay_num_spec=None, **common_kwargs
         )
