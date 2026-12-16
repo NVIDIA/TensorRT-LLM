@@ -26,10 +26,11 @@ def _run_peer_write_tests(test_file: str) -> int:
     assert comm.size == 8 and len(set(hosts)) == 2 and hosts.count(hosts[0]) == 4, hosts
     host = hosts[comm.rank]
     local_rank = hosts[: comm.rank].count(host)
-    device = 0 if torch.cuda.device_count() == 1 else local_rank
     device_counts = comm.allgather(torch.cuda.device_count())
-    assert all(count in (1, 4) for count in device_counts), device_counts
-    devices = comm.allgather((host, str(torch.cuda.get_device_properties(device).uuid)))
+    assert device_counts == [4] * comm.size, (
+        f"Expected four visible GPUs on every rank; got device counts {device_counts}"
+    )
+    devices = comm.allgather((host, str(torch.cuda.get_device_properties(local_rank).uuid)))
     assert len(set(devices)) == comm.size, devices
 
     # Each child runs both tests in one NCCL group, outside the launcher's MPI pool.
@@ -41,7 +42,7 @@ def _run_peer_write_tests(test_file: str) -> int:
         MASTER_PORT=str(port),
         RANK=str(comm.rank),
         WORLD_SIZE=str(comm.size),
-        LOCAL_RANK=str(device),
+        LOCAL_RANK=str(local_rank),
     )
     with tempfile.TemporaryDirectory() as tmp:
         report = Path(tmp) / "results.xml"
