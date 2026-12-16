@@ -44,7 +44,12 @@ def _full_hbm(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    for var in ("TLLM_DISABLE_MPI", "RAY_LOCAL_WORLD_SIZE", "FORCE_DETERMINISTIC"):
+    for var in (
+        "TLLM_DISABLE_MPI",
+        "RAY_LOCAL_WORLD_SIZE",
+        "FORCE_DETERMINISTIC",
+        "FORCE_ALL_REDUCE_DETERMINISTIC",
+    ):
         monkeypatch.delenv(var, raising=False)
 
 
@@ -1191,6 +1196,80 @@ def test_sm90_get_model_defaults_disables_cuda_graphs_for_tight_layouts(
         cuda_graph_config=None,
     )
     assert nvfp4_off.cuda_graph_config is None
+
+
+def test_sm90_tp8_mpi_orchestrator_admission(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SM90 single-node TP8 requires MPI unless NCCL or deterministic all-reduce is selected."""
+    from tensorrt_llm.functional import AllReduceStrategy
+
+    # Keep synthetic Mapping on MpiTopology in single-process CPU pytest while leaving
+    # tensorrt_llm._utils.mpi_disabled() unmocked so route() reads TLLM_DISABLE_MPI directly.
+    monkeypatch.setattr("tensorrt_llm.mapping.mpi_disabled", lambda: False)
+
+    for quant in (None, QuantAlgo.MXFP8, QuantAlgo.MIXED_PRECISION):
+        with pytest.raises(NoTarget, match="requires MPI or allreduce_strategy=NCCL"):
+            _route(quant, 8, 2, capability=(9, 0), gpus_per_node=8, orchestrator_type="ray")
+        # MPI-backed RPC stays admitted when MPI is enabled.
+        cls_rpc = _route(quant, 8, 2, capability=(9, 0), gpus_per_node=8, orchestrator_type="rpc")
+        assert cls_rpc.__module__.split(".")[-2].endswith("__sm_90__default")
+
+    monkeypatch.setenv("TLLM_DISABLE_MPI", "1")
+    for quant in (None, QuantAlgo.MXFP8, QuantAlgo.MIXED_PRECISION):
+        with pytest.raises(NoTarget, match="requires MPI or allreduce_strategy=NCCL"):
+            _route(quant, 8, 2, capability=(9, 0), gpus_per_node=8)
+    with pytest.raises(NoTarget, match="requires MPI or allreduce_strategy=NCCL"):
+        _route(None, 8, 2, capability=(9, 0), gpus_per_node=8, orchestrator_type="rpc")
+    with pytest.raises(NoTarget, match="requires MPI or allreduce_strategy=NCCL"):
+        _route(
+            None,
+            8,
+            2,
+            capability=(9, 0),
+            gpus_per_node=8,
+            allreduce_strategy="NCCL",
+            model_allreduce_strategy=AllReduceStrategy.ONESHOT,
+        )
+
+    # Explicit NCCL (enum / str / plain int 0), NCCL_SYMMETRIC, deterministic, DP8, TP4, and PP2.
+    for kw in (
+        {"allreduce_strategy": "NCCL"},
+        {"model_allreduce_strategy": AllReduceStrategy.NCCL},
+        {"model_allreduce_strategy": 0},
+        {"allreduce_strategy": "NCCL_SYMMETRIC"},
+    ):
+        cls = _route(None, 8, 2, capability=(9, 0), gpus_per_node=8, **kw)
+        assert cls.__module__.split(".")[-2] == "bf16__sm_90__default"
+
+    for env_var in ("FORCE_DETERMINISTIC", "FORCE_ALL_REDUCE_DETERMINISTIC"):
+        with monkeypatch.context() as mp:
+            mp.setenv(env_var, "1")
+            cls = _route(None, 8, 2, capability=(9, 0), gpus_per_node=8)
+            assert cls.__module__.split(".")[-2] == "bf16__sm_90__default"
+
+    cls_dp8 = _route(QuantAlgo.MXFP8, 8, 1, attn_dp=True, capability=(9, 0), gpus_per_node=8)
+    assert cls_dp8.__module__.split(".")[-2] == "mxfp8__sm_90__default"
+    cls_tp4 = _route(QuantAlgo.MXFP8, 4, 2, capability=(9, 0), gpus_per_node=8)
+    assert cls_tp4.__module__.split(".")[-2] == "mxfp8__sm_90__default"
+    cls_pp2 = _route(
+        None,
+        8,
+        2,
+        capability=(9, 0),
+        gpus_per_node=8,
+        mutate=lambda model: setattr(
+            model,
+            "mapping",
+            Mapping(
+                world_size=16,
+                tp_size=8,
+                pp_size=2,
+                moe_tp_size=2,
+                moe_ep_size=4,
+                gpus_per_node=8,
+            ),
+        ),
+    )
+    assert cls_pp2.__module__.split(".")[-2] == "bf16__sm_90__default"
 
 
 def test_rejects_non_covering_static_expert_placement():
