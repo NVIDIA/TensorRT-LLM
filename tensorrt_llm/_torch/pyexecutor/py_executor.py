@@ -4175,17 +4175,27 @@ class PyExecutor:
             self._terminal_model_engines = ()
 
     def release_rank_local_caches(self) -> None:
-        """Release stream-scoped FC12 caches and process-wide MegaMoE scratch buffers."""
+        """Release stream-scoped rank-local caches and process-wide MegaMoE scratch buffers."""
+        device = self.execution_stream.device
+        device_index = device.index if hasattr(device, "index") else int(device)
+        stream_handle = int(self.execution_stream.cuda_stream)
+
         shared_fc12 = sys.modules.get(
             "tensorrt_llm._torch.moe.kernels.megamoe_shared_fc12")
         if shared_fc12 is not None:
-            device = self.execution_stream.device
-            device_index = device.index if hasattr(device,
-                                                   "index") else int(device)
             shared_fc12.release_shared_fc12_cache(
                 device_index,
-                stream_handle=int(self.execution_stream.cuda_stream),
+                stream_handle=stream_handle,
             )
+
+        csa2_mod = sys.modules.get(
+            "tensorrt_llm._torch.attention.backends.sparse.csa2.module")
+        if csa2_mod is not None:
+            release_oa = getattr(csa2_mod, "release_o_a_input_workspaces", None)
+            if callable(release_oa):
+                release_oa(device_index=device_index,
+                           stream_handle=stream_handle)
+
         if not has_live_py_executors():
             shared_expert = sys.modules.get(
                 "tensorrt_llm._torch.moe.fused_moe.mega_moe.shared_expert")

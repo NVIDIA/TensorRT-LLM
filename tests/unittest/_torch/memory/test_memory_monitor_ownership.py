@@ -615,7 +615,32 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
     xqa_addr = 0x6000_0000
     csa2_tile_addr = 0x6200_0000
     csa2_family_addr = 0x6400_0000
+    oa_data_addr = 0x6600_0000
+    oa_scale_addr = 0x6800_0000
+    fa4_split_addr = 0x6A00_0000
+    from tensorrt_llm._torch.attention.backends.fmha import flash_attn4_generation as fa4_gen_mod
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import module as csa2_mod
+
     monkeypatch.setitem(fi_backend_mod._xqa_workspaces, 0, _fake_cuda(xqa_addr, nbytes=128 * MB))
+    monkeypatch.setattr(
+        csa2_mod,
+        "_O_A_INPUT_WORKSPACES",
+        {
+            (0, 11): (
+                _fake_cuda(oa_data_addr, nbytes=size),
+                _fake_cuda(oa_scale_addr, nbytes=size),
+            ),
+            (0, 22): (
+                _fake_cuda(0x6C00_0000, nbytes=size),
+                _fake_cuda(0x6E00_0000, nbytes=size),
+            ),
+        },
+    )
+    fa4_mgr = _WeakObj()
+    monkeypatch.setattr(fa4_gen_mod, "_split_workspaces", fa4_gen_mod.weakref.WeakKeyDictionary())
+    fa4_gen_mod._split_workspaces[fa4_mgr] = {
+        ("k",): ((_fake_cuda(fa4_split_addr, nbytes=size),), ("s",), ())
+    }
     csa2_md = _WeakObj(
         _csa2_query_tiles={
             ("k",): SimpleNamespace(workspace=_fake_cuda(csa2_tile_addr, nbytes=size))
@@ -627,7 +652,46 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
     assert (xqa_addr, ATTENTION_WORKSPACE) in backend_claims
     assert (csa2_tile_addr, ATTENTION_WORKSPACE) in backend_claims
     assert (csa2_family_addr, ATTENTION_WORKSPACE) in backend_claims
-    del csa2_md
+    assert (oa_data_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (oa_scale_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (fa4_split_addr, ATTENTION_WORKSPACE) in backend_claims
+    # Stream-scoped release drops only the target stream's O-A workspace.
+    csa2_mod.release_o_a_input_workspaces(device_index=0, stream_handle=11)
+    assert list(csa2_mod._O_A_INPUT_WORKSPACES) == [(0, 22)]
+    csa2_mod.release_o_a_input_workspaces()
+    assert csa2_mod._O_A_INPUT_WORKSPACES == {}
+
+    # FA4 split-KV workspace high-water reuse, capture isolation, and explicit release.
+    capturing = [False]
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing[0])
+    fa4_mgr_cpu = _WeakObj()
+    q_cpu = torch.empty((16, 4, 64), dtype=torch.bfloat16, device="cpu")
+    big = fa4_gen_mod._split_workspace(
+        fa4_mgr_cpu, rows=4, splits=4, q_len=2, num_heads=4, head_dim=64, q=q_cpu
+    )
+    small = fa4_gen_mod._split_workspace(
+        fa4_mgr_cpu, rows=2, splits=2, q_len=1, num_heads=4, head_dim=64, q=q_cpu
+    )
+    assert len(fa4_gen_mod._split_workspaces[fa4_mgr_cpu]) == 1
+    assert small[0].shape == (4, 1, 4, 64)
+    assert all(
+        a.untyped_storage().data_ptr() == b.untyped_storage().data_ptr()
+        for a, b in zip(big, small, strict=True)
+    )
+    capturing[0] = True
+    fa4_mgr_cap = _WeakObj()
+    cap1 = fa4_gen_mod._split_workspace(
+        fa4_mgr_cap, rows=2, splits=4, q_len=1, num_heads=4, head_dim=64, q=q_cpu
+    )
+    cap2 = fa4_gen_mod._split_workspace(
+        fa4_mgr_cap, rows=2, splits=4, q_len=1, num_heads=4, head_dim=64, q=q_cpu
+    )
+    assert fa4_mgr_cap not in fa4_gen_mod._split_workspaces
+    assert all(a.data_ptr() != b.data_ptr() for a, b in zip(cap1, cap2, strict=True))
+    fa4_gen_mod.release_split_workspaces(fa4_mgr_cpu)
+    assert fa4_mgr_cpu not in fa4_gen_mod._split_workspaces
+
+    del csa2_md, fa4_mgr, fa4_mgr_cpu, fa4_mgr_cap
     gc.collect()
 
     entries = {e.category: e for e in _tag_entries(totals)}

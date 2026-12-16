@@ -116,21 +116,99 @@ def _draft_enabled() -> bool:
 
 
 _split_workspaces: "weakref.WeakKeyDictionary[object, dict]" = weakref.WeakKeyDictionary()
-"""Split-KV workspaces of each KV cache manager by call shape: the layers of an executor (and of its
-draft model, which has its own manager) share them, concurrent executors in one process never do."""
+"""Split-KV workspaces of each KV cache manager by ``(device, dtype, num_heads, head_dim)``:
+eager calls share a single high-water-mark 5-tensor allocation and slice views for smaller
+``(rows, splits, q_len)`` shapes; CUDA graph captures allocate dedicated graph-pool tensors
+so captured allocations never leak into the shared eager cache or pin graph pools."""
+
+
+def _slice_split_workspace(
+    backing: tuple, rows: int, splits: int, q_len: int, num_heads: int, head_dim: int
+) -> tuple:
+    q_rep, split_out, split_lse, last_out, last_lse = backing
+    n = rows * splits
+    n_elems = n * q_len * num_heads * head_dim
+    n_lse = n * num_heads * q_len
+    r_elems = rows * q_len * num_heads * head_dim
+    r_lse = rows * num_heads * q_len
+    return (
+        q_rep[:n_elems].view(n, q_len, num_heads, head_dim),
+        split_out[:n_elems].view(n, q_len, num_heads, head_dim),
+        split_lse[:n_lse].view(n, num_heads, q_len),
+        last_out[:r_elems].view(rows, q_len, num_heads, head_dim),
+        last_lse[:r_lse].view(rows, num_heads, q_len),
+    )
 
 
 def _split_workspace(
     kv_cache_manager, rows: int, splits: int, q_len: int, num_heads: int, head_dim: int, q
 ) -> tuple:
+    """Return split-KV partial-state tensors for one forward call.
+
+    NB: During CUDA stream capture, allocates fresh tensors owned by the
+    capturing graph's memory pool without caching them in ``_split_workspaces``
+    so graph-pool storage is never reused by eager calls or pinned past graph
+    teardown. Outside capture, grows a single flat high-water backing per
+    ``(kv_cache_manager, device, dtype, num_heads, head_dim)`` and returns
+    exact-shape views.
+    """
+    if torch.cuda.is_current_stream_capturing():
+        return allocate_split_workspace(rows, splits, q_len, num_heads, head_dim, q.dtype, q.device)
+
     workspaces = _split_workspaces.setdefault(kv_cache_manager, {})
-    key = (q.device, q.dtype, rows, splits, q_len, num_heads, head_dim)
-    workspace = workspaces.get(key)
-    if workspace is None:
-        workspace = workspaces[key] = allocate_split_workspace(
-            rows, splits, q_len, num_heads, head_dim, q.dtype, q.device
-        )
-    return workspace
+    backing_key = (q.device, q.dtype, num_heads, head_dim)
+    shape_key = (q.device, q.dtype, rows, splits, q_len, num_heads, head_dim)
+    entry = workspaces.get(backing_key)
+    n = rows * splits
+    need_n_elems = n * q_len * num_heads * head_dim
+    need_n_lse = n * num_heads * q_len
+    need_r_elems = rows * q_len * num_heads * head_dim
+    need_r_lse = rows * num_heads * q_len
+    if entry is None or (
+        entry[0][0].numel() < need_n_elems
+        or entry[0][2].numel() < need_n_lse
+        or entry[0][3].numel() < need_r_elems
+        or entry[0][4].numel() < need_r_lse
+    ):
+        from tensorrt_llm._torch.memory_buffer_utils import release_guard
+
+        prev = entry[0] if entry is not None else None
+        alloc_n_elems = max(need_n_elems, prev[0].numel() if prev is not None else 0)
+        alloc_n_lse = max(need_n_lse, prev[2].numel() if prev is not None else 0)
+        alloc_r_elems = max(need_r_elems, prev[3].numel() if prev is not None else 0)
+        alloc_r_lse = max(need_r_lse, prev[4].numel() if prev is not None else 0)
+        with release_guard():
+            workspaces.pop(backing_key, None)
+            prev = None
+        with torch.inference_mode(False):
+            backing = (
+                torch.empty(alloc_n_elems, dtype=q.dtype, device=q.device),
+                torch.empty(alloc_n_elems, dtype=q.dtype, device=q.device),
+                torch.empty(alloc_n_lse, dtype=torch.float32, device=q.device),
+                torch.empty(alloc_r_elems, dtype=q.dtype, device=q.device),
+                torch.empty(alloc_r_lse, dtype=torch.float32, device=q.device),
+            )
+        view = _slice_split_workspace(backing, rows, splits, q_len, num_heads, head_dim)
+        workspaces[backing_key] = (backing, shape_key, view)
+        return view
+
+    backing, last_shape, last_view = entry
+    if last_shape == shape_key:
+        return last_view
+    view = _slice_split_workspace(backing, rows, splits, q_len, num_heads, head_dim)
+    workspaces[backing_key] = (backing, shape_key, view)
+    return view
+
+
+def release_split_workspaces(kv_cache_manager: object = None) -> None:
+    """Release cached eager FA4 split-KV workspaces for one manager or all managers."""
+    from tensorrt_llm._torch.memory_buffer_utils import release_guard
+
+    with release_guard():
+        if kv_cache_manager is None:
+            _split_workspaces.clear()
+        else:
+            _split_workspaces.pop(kv_cache_manager, None)
 
 
 @fmha_lib(LIB_NAME)
