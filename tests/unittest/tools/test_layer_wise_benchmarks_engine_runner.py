@@ -312,9 +312,8 @@ def test_truncate_layers_ctx_preserves_minimax_m3_generated_quant_config(tmp_pat
     assert qdict["model.layers.1.mlp.gate_proj"].quant_algo == QuantAlgo.MXFP8
     assert "model.layers.1.mlp.down_proj" not in qdict
     assert qdict["model.layers.2.block_sparse_moe.experts"].quant_algo == QuantAlgo.NVFP4
-    assert all(
-        not k.startswith("model.layers.12.") and not k.startswith("model.layers.3.") for k in qdict
-    )
+    layer_ids = {int(key.split(".")[2]) for key in qdict if key.startswith("model.layers.")}
+    assert layer_ids == {0, 1, 2}
 
 
 @pytest.mark.cpu_only
