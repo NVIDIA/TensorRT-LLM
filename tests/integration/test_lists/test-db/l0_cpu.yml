@@ -187,6 +187,7 @@ l0_cpu:
   - unittest/dynamo
   - unittest/evaluate/test_image_generation_eval_cli.py
   - unittest/evaluate/test_json_mode_eval.py
+  - unittest/evaluate/test_aime_utils.py
   - unittest/executor/test_base_worker.py ISOLATION
   - unittest/executor/test_fatal_error_health_check.py
   - unittest/executor/test_ipc.py
