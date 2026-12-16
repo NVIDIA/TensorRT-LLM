@@ -127,12 +127,15 @@ named by `beam_kv_cache_scale_file` relative to the serving YAML. The optional
 BF16 remains the default. Cache precision does not
 change the NVFP4 expert weights.
 
-The scale file supplies a `target` object and, when using DFlash2, a `draft`
-object. Each contains `layers` and a `scales` map keyed by every logical layer
-index as a string. Each value is a positive scale `s`, shared by K and V:
-storage quantizes `x / s`, and reads recover `code * s`. Supply scales validated
-for the selected checkpoint and workload; NVFP4 weight scales are not KV-cache
-scales. The Beam 1.0 recipe includes the calibrated target and DFlash2 scales in
+The scale file requires a `target` object. For DFlash2, include a `draft` object.
+Each object specifies `layers`. The bundled target uses `{"layers": 52, "scale": 1.0}`.
+For per-layer values, replace `scale` with a `scales` map keyed by each logical layer
+index as a string. The drafter always requires this map.
+
+K and V share each positive scale `s`. The cache stores the quantized value of
+`x / s` and reads `code * s`. Use KV-cache scales for the selected checkpoint
+and workload. NVFP4 weight scales serve a different purpose.
+The Beam 1.0 recipe includes the calibrated target and DFlash2 scales in
 `examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json`. Supply the checkpoints
 separately. Missing scales, a table given with a BF16 cache, unsupported cache formats,
 ranks holding different tables, and scales or reciprocals that are not finite
