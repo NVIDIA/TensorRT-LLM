@@ -46,4 +46,6 @@ PERF_GUARD_REPORT_JSON=/tmp/function_guards_report.json \
 3. Add `pytest.mark.function_guard(card="<card-id>", revision=<rev>)` to `pytestmark`.
 4. Add `pytest.mark.cpu_only` when the test does not require a GPU.
 5. Keep an independent correctness oracle alongside each work or state assertion.
-6. Register the file in `tests/integration/test_lists/qa/llm_perf_function_guards.yml`.
+6. Collect the tests from `tests/integration/defs` with `pytest --collect-only -q perf/function_guards`.
+   Add the full node IDs, including parameter IDs, to
+   `tests/integration/test_lists/qa/llm_perf_function_guards.yml`.

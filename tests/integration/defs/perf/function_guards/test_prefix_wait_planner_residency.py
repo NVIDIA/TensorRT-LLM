@@ -255,7 +255,8 @@ def test_fingerprints_reused_across_passes_and_promotion(monkeypatch, block_size
     run = _Run(monkeypatch, block_size)
     requests = [_request(i + 1, range(run.threshold)) for i in range(width)]
     short = _request(width + 1, ())
-    pending = requests + [short]
+    exact_unit = _request(width + 2, range(run.threshold - 2))
+    pending = requests + [short, exact_unit]
     run.plan(pending, fresh=True)
     run.plan(pending)
     run.promote(requests[0])

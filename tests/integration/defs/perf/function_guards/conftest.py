@@ -54,14 +54,12 @@ def _rel_test_path(item: pytest.Item) -> str:
         return path.as_posix()
 
 
-def _card_identity(item: pytest.Item) -> tuple[str, int, str]:
+def _card_identity(item: pytest.Item, marker: pytest.Mark) -> tuple[str, int, str]:
     rel_path = _rel_test_path(item)
-    marker = item.get_closest_marker("function_guard")
-    if marker is not None:
-        card = marker.kwargs.get("card") or (marker.args[0] if marker.args else None)
-        revision = marker.kwargs.get("revision") or (marker.args[1] if len(marker.args) > 1 else 1)
-        if isinstance(card, str) and card.strip():
-            return card.strip(), int(revision), rel_path
+    card = marker.kwargs.get("card") or (marker.args[0] if marker.args else None)
+    revision = marker.kwargs.get("revision") or (marker.args[1] if len(marker.args) > 1 else 1)
+    if isinstance(card, str) and card.strip():
+        return card.strip(), int(revision), rel_path
     return Path(rel_path).stem, 1, rel_path
 
 
@@ -72,13 +70,13 @@ class _DailyGuardReporter:
         self.output_path = output_path
         self._nodes: dict[str, dict[str, object]] = {}
 
-    @pytest.hookimpl(hookwrapper=True)
-    def pytest_runtest_makereport(self, item: pytest.Item, call: pytest.CallInfo):
-        outcome = yield
-        report = outcome.get_result()
-        card, revision, rel_path = _card_identity(item)
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        identity = getattr(report, "perf_guard_identity", None)
+        if identity is None:
+            return
+        card, revision, rel_path = identity
         entry = self._nodes.setdefault(
-            item.nodeid,
+            report.nodeid,
             {
                 "card": card,
                 "revision": revision,
@@ -169,6 +167,13 @@ class _DailyGuardReporter:
                 os.unlink(tmp_name)
 
 
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo):
+    outcome = yield
+    if os.environ.get(_REPORT_ENV) and (marker := item.get_closest_marker("function_guard")):
+        outcome.get_result().perf_guard_identity = _card_identity(item, marker)
+
+
 def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line(
         "markers",
@@ -179,7 +184,7 @@ def pytest_configure(config: pytest.Config) -> None:
         "cpu_only: test does not require a GPU.",
     )
     report_path = os.environ.get(_REPORT_ENV)
-    if report_path and not config.pluginmanager.hasplugin("perf_function_guard_reporter"):
+    if report_path and not hasattr(config, "workerinput"):
         config.pluginmanager.register(
             _DailyGuardReporter(Path(report_path)), name="perf_function_guard_reporter"
         )
