@@ -99,6 +99,7 @@ class BaseToolParser(ABC):
         # Flag for whether current tool's name has been sent to client.
         # Tool names sent first with empty parameters, then arguments stream incrementally.
         self.current_tool_name_sent: bool = False
+        self._current_tool_name: Optional[str] = None
         # Tracks raw JSON string content streamed to client for each tool's arguments.
         # Critical for serving layer to calculate remaining content when streaming ends.
         # Each index corresponds to a tool_id. Example: ['{"location": "San Francisco"', '{"temp": 72']
@@ -264,6 +265,15 @@ class BaseToolParser(ABC):
         else:
             self._buffer = current_text[eot_pos + len(self.eot_token):]
 
+    def _finish_current_tool(self, remaining_buffer: str) -> None:
+        self._buffer = remaining_buffer
+        if self.current_tool_id < len(self.prev_tool_call_arr):
+            self.prev_tool_call_arr[self.current_tool_id].clear()
+        self.current_tool_name_sent = False
+        self._current_tool_name = None
+        self.streamed_args_for_tool[self.current_tool_id] = ""
+        self.current_tool_id += 1
+
     def parse_streaming_increment(self, new_text: str,
                                   tools: List[Tool]) -> StreamingParseResult:
         """
@@ -423,6 +433,7 @@ class BaseToolParser(ABC):
                         )
                     ], )
                     self.current_tool_name_sent = True
+                    self._current_tool_name = function_name
                 else:
                     if is_current_complete and not self._strict_json:
                         self._consume_closed_frame(current_text,
@@ -433,6 +444,15 @@ class BaseToolParser(ABC):
             # Case 2: Handle streaming arguments
             # This happens when we've already sent the tool name and now need to stream arguments incrementally
             else:
+                if (not self._strict_json
+                        and self._current_tool_name is not None
+                        and current_tool_call.get("name")
+                        != self._current_tool_name):
+                    if is_current_complete:
+                        self._finish_current_tool(current_text[start_idx +
+                                                               end_idx:])
+                    return StreamingParseResult()
+
                 cur_arguments = current_tool_call.get("arguments")
                 res = StreamingParseResult()
 
@@ -465,14 +485,8 @@ class BaseToolParser(ABC):
                     if is_current_complete:
                         argument_diff = cur_args_json[sent:]
                         # Only remove the processed portion, keep unprocessed content
-                        self._buffer = current_text[start_idx + end_idx:]
-
-                        if self.current_tool_id < len(self.prev_tool_call_arr):
-                            self.prev_tool_call_arr[
-                                self.current_tool_id].clear()
-                        self.current_tool_name_sent = False
-                        self.streamed_args_for_tool[self.current_tool_id] = ""
-                        self.current_tool_id += 1
+                        self._finish_current_tool(current_text[start_idx +
+                                                               end_idx:])
 
                     # If the tool is still being parsed, send incremental changes
                     elif prev_arguments:

@@ -133,6 +133,20 @@ class Qwen3ToolParser(BaseToolParser):
         return isinstance(parsed, dict) or (isinstance(parsed, list) and all(
             isinstance(item, dict) for item in parsed))
 
+    @staticmethod
+    def _has_valid_bare_arguments(item: dict) -> bool:
+        has_args = "arguments" in item
+        has_params = "parameters" in item
+        if has_args and has_params:
+            return False
+        if has_args:
+            value = item["arguments"]
+            return value is None or isinstance(value, dict)
+        if has_params:
+            value = item["parameters"]
+            return value is None or isinstance(value, dict)
+        return len(item) == 1
+
     def _is_declared_bare_tool_call(self, parsed: Any,
                                     tools: List[Tool]) -> bool:
         items = parsed if isinstance(parsed, list) else [parsed]
@@ -141,7 +155,7 @@ class Qwen3ToolParser(BaseToolParser):
         tool_indices = self._get_tool_indices(tools)
         return all(
             isinstance(item.get("name"), str) and item["name"] in tool_indices
-            for item in items)
+            and self._has_valid_bare_arguments(item) for item in items)
 
     @classmethod
     def _unclosed_string_state(cls, stripped: str) -> Optional[tuple[int, int]]:
@@ -516,8 +530,10 @@ class Qwen3ToolParser(BaseToolParser):
         - Bare JSON: strict leading JSON tool calls emit when the value closes,
           if no `<tool_call>\n` has arrived in the undecided buffer; once
           emitted, the parser stays in `bare_json` mode and drops later
-          increments. Non-strict bare calls require declared tool names and wait
-          for `finish()`. While still undecided, a `<tool_call>\n` routes the
+          increments. Non-strict bare calls require declared tool names with
+          unambiguous arguments/parameters (or a name-only zero-argument object)
+          and wait for `finish()`. While still
+          undecided, a `<tool_call>\n` routes the
           decoded prefix to normal text and switches to wrapped mode.
 
         The parser picks a mode once and stays in it for the remainder of the

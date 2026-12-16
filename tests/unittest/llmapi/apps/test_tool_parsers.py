@@ -1977,6 +1977,67 @@ class TestQwen3ToolParser(BaseToolParserTestClass):
                 [],
                 (1, 7, 1024),
             ),
+            (
+                '{"name": "search_web", "description": "line one\nline two"}',
+                '{"name": "search_web", "description": "line one\nline two"}',
+                '{"name": "search_web", "description": "line one\nline two"}',
+                [],
+                (1, 7, 1024),
+            ),
+            (
+                '{"name": "search_web", "arguments": "line one\nline two"}',
+                '{"name": "search_web", "arguments": "line one\nline two"}',
+                '{"name": "search_web", "arguments": "line one\nline two"}',
+                [],
+                (1, 7, 1024),
+            ),
+            (
+                '{"name": "search_web", "parameters": {"query": "line one\nline two"}}',
+                "",
+                "",
+                [("search_web", {
+                    "query": "line one\nline two"
+                })],
+                (1, 7, 1024),
+            ),
+            (
+                '{"name": "search_web"}',
+                "",
+                "",
+                [("search_web", {})],
+                (1, 7, 1024),
+            ),
+            (
+                '[{"name": "search_web", "arguments": {"query": "line one\nline two"}}, '
+                '{"name": "get_weather"}, '
+                '{"name": "get_weather", "arguments": null}, '
+                '{"name": "get_weather", "parameters": null}]',
+                "",
+                "",
+                [
+                    ("search_web", {
+                        "query": "line one\nline two"
+                    }),
+                    ("get_weather", {}),
+                    ("get_weather", {}),
+                    ("get_weather", {}),
+                ],
+                (1, 7, 1024),
+            ),
+            (
+                '[{"name": "search_web", "arguments": {"query": "line one\nline two"}}, {"name": "get_weather", "description": "city"}]',
+                '[{"name": "search_web", "arguments": {"query": "line one\nline two"}}, {"name": "get_weather", "description": "city"}]',
+                '[{"name": "search_web", "arguments": {"query": "line one\nline two"}}, {"name": "get_weather", "description": "city"}]',
+                [],
+                (1, 7, 1024),
+            ),
+            (
+                '{"name": "search_web", "parameters": "line one\nline two", "arguments": {"query": "ok"}}',
+                '{"name": "search_web", "parameters": "line one\nline two", "arguments": {"query": "ok"}}',
+                '{"name": "search_web", "parameters": "line one\nline two", "arguments": {"query": "ok"}}',
+                [],
+                (1, 7, 1024),
+            ),
         ],
         ids=[
             "multiline_string",
@@ -1994,6 +2055,13 @@ class TestQwen3ToolParser(BaseToolParserTestClass):
             "unbalanced_bracket_note_before_wrapped_call",
             "deeply_nested_prefix_before_wrapped_call",
             "non_dict_list_prose_preserved",
+            "declared_name_multiline_metadata_preserved",
+            "declared_name_non_object_arguments_preserved",
+            "multiline_parameters_key",
+            "strict_bare_zero_arg_control",
+            "multiline_list_with_zero_arg_and_null_siblings",
+            "multiline_list_with_metadata_sibling_preserved",
+            "declared_name_ambiguous_aliases_preserved",
         ],
     )
     def test_bare_json_dispatch_and_multiline_strings(
@@ -2301,6 +2369,99 @@ class TestQwen3ToolParser(BaseToolParserTestClass):
                     assert content == expected_content
                     assert calls == expected_calls
             mock_error.assert_not_called()
+
+    def test_streaming_conflicting_duplicate_name_withholds_arguments(
+            self, sample_tools, parser):
+        """When a decoded name differs from the sent name, withhold arguments from that step and allow later calls."""
+        chunks = [
+            '<tool_call>\n{"name": "get_weather", ',
+            '"name": "search_web", "arguments": {"query": "line one\nline two"}}\n</tool_call>\n',
+            '<tool_call>\n{"name": "get_weather", "arguments": {"location": "Oslo"}}\n</tool_call>',
+        ]
+        stream_parser = Qwen3ToolParser()
+        steps = [
+            stream_parser.parse_streaming_increment(chunk, sample_tools)
+            for chunk in chunks
+        ]
+        steps.append(stream_parser.finish(sample_tools))
+        second_finish = stream_parser.finish(sample_tools)
+        assert second_finish.normal_text == ""
+        assert second_finish.calls == []
+
+        names_by_idx: dict[int, str] = {}
+        params_by_idx: dict[int, str] = {}
+        for step in steps:
+            for call in step.calls:
+                if call.name:
+                    names_by_idx[call.tool_index] = call.name
+                if call.parameters:
+                    params_by_idx[call.tool_index] = (
+                        params_by_idx.get(call.tool_index, "") +
+                        call.parameters)
+
+        assert names_by_idx == {0: "get_weather", 1: "get_weather"}
+        assert params_by_idx.get(0, "") == ""
+        assert json.loads(params_by_idx[1]) == {"location": "Oslo"}
+
+        mid_parser = Qwen3ToolParser()
+        mid_step1 = mid_parser.parse_streaming_increment(
+            '<tool_call>\n{"name": "get_weather", "arguments": {"query": "hello"',
+            sample_tools,
+        )
+        assert [(c.tool_index, c.name, c.parameters)
+                for c in mid_step1.calls] == [(0, "get_weather", "")]
+        mid_step2 = mid_parser.parse_streaming_increment(
+            ', "unit": "celsius"}, "name": "search_web", "arguments": {"query": "hello", "unit": "cels',
+            sample_tools,
+        )
+        assert mid_step2.calls == []
+        mid_step3 = mid_parser.parse_streaming_increment(
+            'ius\nnext"}}\n</tool_call>',
+            sample_tools,
+        )
+        assert mid_step3.calls == []
+        assert mid_parser.finish(sample_tools).calls == []
+
+        late_parser = Qwen3ToolParser()
+        late_step1 = late_parser.parse_streaming_increment(
+            '<tool_call>\n{"name": "get_weather", "arguments": {"query": "hello"',
+            sample_tools,
+        )
+        assert [(c.tool_index, c.name, c.parameters)
+                for c in late_step1.calls] == [(0, "get_weather", "")]
+        late_step2 = late_parser.parse_streaming_increment(
+            ', "extra": "ok"',
+            sample_tools,
+        )
+        assert [c.parameters for c in late_step2.calls
+                if c.parameters] == ['{"query": "hello"']
+        late_step3 = late_parser.parse_streaming_increment(
+            '}, "name": "search_web", "arguments": {"query": "line one\nline two"}}\n</tool_call>',
+            sample_tools,
+        )
+        assert late_step3.calls == []
+        assert late_parser.finish(sample_tools).calls == []
+
+        single_frame = (
+            '<tool_call>\n{"name": "get_weather", "name": "search_web", '
+            '"arguments": {"query": "line one\nline two"}}\n</tool_call>')
+        expected_single = [("search_web", {"query": "line one\nline two"})]
+        assert _whole_calls(parser, single_frame,
+                            sample_tools) == expected_single
+        _, single_calls = self._run_stream(single_frame, len(single_frame),
+                                           sample_tools)
+        assert single_calls == expected_single
+
+        same_name_parser = Qwen3ToolParser()
+        _, same_name_calls = _streamed_output(
+            same_name_parser,
+            [
+                '<tool_call>\n{"name": "search_web", ',
+                '"name": "search_web", "arguments": {"query": "line one\nline two"}}\n</tool_call>',
+            ],
+            sample_tools,
+        )
+        assert same_name_calls == expected_single
 
 
 class TestQwen3CoderRequiredTools:
