@@ -53,13 +53,13 @@ from ...utils import (
     is_torch_compiling,
 )
 from ..fla.gdn_metadata import GDNMambaMetadata, InforwardSnapshotSplit
+from ..fp8_block_fusion import can_fuse_gdn_norm
 from ..linear import (
     FP8QDQLinearMethod,
     FP8RowwiseLinearMethod,
     Linear,
     TensorParallelMode,
     UnquantizedLinearMethod,
-    can_fuse_fp8_block_input,
 )
 from ..low_m_gemm import low_m_gemm_dispatcher
 from ..low_m_mma_gemm import conv_supported, low_m_mma_gemm, warp_mma_supported
@@ -1400,24 +1400,9 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             and self.mapping.tp_size == self.mapping.cp_size == self.mapping.pp_size == 1
             and not self.mapping.enable_attention_dp
             and not self._out_proj_fp8_per_token
-            and self.norm.fp8_scale is None
-            and self.out_proj.lora is None
-            and self.norm.eps == 1e-6
-            and self.norm.weight.dtype == torch.bfloat16
-            and self.norm.weight.shape == (128,)
-            and self.norm.weight.is_contiguous()
-            and self.norm.weight.device == attn_out.device
-            and z.dtype == torch.bfloat16
-            and z.device == attn_out.device
-            and z.ndim == 3
-            and z.shape[1:] == (48, 128)
-            and z.stride() == (16384, 128, 1)
-            and attn_out.shape == (z.shape[0] * 48, 128)
-            and attn_out.is_contiguous()
-            and self.out_proj.weight.shape == (5120, 6144)
-            and can_fuse_fp8_block_input(self.out_proj, attn_out.view(-1, 6144), min_tokens=768)
+            and can_fuse_gdn_norm(self.norm, self.out_proj, attn_out, z)
         ):
-            from ...kernels.fused_ops.gdn_fp8_block_quant import gdn_norm_fp8_block_quant
+            from ...kernels.fused_ops.fp8_block_quant import gdn_norm_fp8_block_quant
 
             logger.info_once("Using GDN gated norm/block-FP8 fusion", key="gdn_norm_block_fp8")
             quant, scales = gdn_norm_fp8_block_quant(attn_out, z, self.norm.weight, self.norm.eps)

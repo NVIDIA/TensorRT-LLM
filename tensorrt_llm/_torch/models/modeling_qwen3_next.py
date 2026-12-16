@@ -57,10 +57,11 @@ from ..modules.decoder_layer import DecoderLayer
 from ..modules.embedding import Embedding, LMHead
 from ..modules.expert_l2_prefetch import ExpertL2Prefetch
 from ..modules.fla.gdn_metadata import GDNMambaMetadata, gdn_metadata_for_batch
+from ..modules.fp8_block_fusion import (can_fuse_output_gate,
+                                        can_fuse_residual_norm)
 from ..modules.gated_mlp import GatedMLP
 from ..modules.linear import (FP8QDQLinearMethod, FP8RowwiseLinearMethod,
                               Linear, TensorParallelMode,
-                              can_fuse_fp8_block_input,
                               is_static_nvfp4_input_eligible)
 from ..modules.low_m_gemm import (LowMGemmDispatcher, _should_apply_low_m_gemm,
                                   apply_low_m_gemm, low_m_gemm_dispatcher,
@@ -1502,26 +1503,7 @@ class _Qwen3NextDecoderLayerBase(DecoderLayer):
                     and spec_metadata.is_layer_capture(self.layer_idx))):
             return False
         norm, mlp = self.post_attention_layernorm, self.mlp.mlp
-        if (not norm.use_gemma or norm.use_cuda_tile or norm.fp8_per_token_out
-                or norm.fp8_scale is not None or norm.return_hp_output
-                or (norm.is_nvfp4 and norm.nvfp4_scale is not None)
-                or norm.weight.dtype != torch.bfloat16
-                or norm.weight.shape != (5120, )
-                or not norm.weight.is_contiguous()
-                or norm.weight.device != hidden_states.device
-                or mlp.split_gate_up or mlp.swiglu_limit is not None
-                or not mlp._can_fuse_swiglu_fp8_quant()):
-            return False
-        projection = mlp.gate_up_proj
-        return (projection.lora is None and projection.bias is None
-                and projection.weight.shape == (34816, 5120)
-                and can_fuse_fp8_block_input(projection, hidden_states)
-                and isinstance(residual, torch.Tensor)
-                and residual.shape == hidden_states.shape
-                and residual.dtype == hidden_states.dtype
-                and residual.device == hidden_states.device
-                and residual.is_contiguous()
-                and not torch._C._overlaps(hidden_states, residual))
+        return can_fuse_residual_norm(norm, mlp, hidden_states, residual)
 
     def forward(
         self,
@@ -1567,7 +1549,7 @@ class _Qwen3NextDecoderLayerBase(DecoderLayer):
             if self._can_fuse_post_attention_block_quant(
                     hidden_states, residual, lora_params, kept_rows,
                     spec_metadata):
-                from ..kernels.fused_ops.norm_fp8_block_quant import \
+                from ..kernels.fused_ops.fp8_block_quant import \
                     gemma_residual_norm_fp8_block_quant
                 logger.info_once("Using residual norm/block-FP8 input fusion",
                                  key="qwen_residual_block_fp8")
@@ -1752,14 +1734,8 @@ class Qwen3NextAttention(Qwen3Attention):
                 and not self.mapping.enable_attention_dp
                 and self.num_heads == 24 and self.num_key_value_heads == 4
                 and self.head_dim == 256
-                and isinstance(attention_output, torch.Tensor)
-                and can_fuse_fp8_block_input(self.o_proj, attention_output)
-                and gate.dtype == torch.bfloat16
-                and gate.device == attention_output.device
-                and gate.shape == (attention_output.shape[0], 24, 256)
-                and gate.stride() == (6144, 256, 1)
-                and not torch._C._overlaps(attention_output, gate)):
-            from ..kernels.fused_ops.gate_fp8_block_quant import \
+                and can_fuse_output_gate(self.o_proj, attention_output, gate)):
+            from ..kernels.fused_ops.fp8_block_quant import \
                 sigmoid_mul_fp8_block_quant
             logger.info_once("Using attention output gate/block-FP8 fusion",
                              key="qwen_output_gate_block_fp8")

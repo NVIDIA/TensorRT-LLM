@@ -1,5 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """B300 Gate/Up epilogue values, packed scales, reload and dispatch ownership."""
 
 import pytest
@@ -160,9 +173,19 @@ def test_layout_refresh_and_model_reload_hooks(projection) -> None:
     nn.Module.__init__(mlp)
     mlp.split_gate_up = False
     mlp.gate_up_proj = projection
-    mlp._fp8_block_gate_up = Fp8BlockGateUp()
-    GatedMLP.post_load_weights(mlp)
-    component = mlp._fp8_block_gate_up
+    mlp._fp8_block_gate_up = component = Fp8BlockGateUp()
+    mlp.activation = F.silu
+    mlp.swiglu_alpha = mlp.swiglu_beta = None
+    mlp.down_proj = _RecordedDownProjection()
+    mlp.swiglu_limit = 7.0
+    mlp.post_load_weights()
+    assert component.weight is None
+    mlp.swiglu_limit = None
+    mlp.down_proj.has_fp8_block_scales = False
+    mlp.post_load_weights()
+    assert component.weight is None
+    mlp.down_proj.has_fp8_block_scales = True
+    mlp.post_load_weights()
     assert component.weight is not None
     assert not component.state_dict()
     source_pointer = projection.weight.data_ptr()

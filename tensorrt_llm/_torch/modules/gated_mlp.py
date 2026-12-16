@@ -328,8 +328,8 @@ class GatedMLP(nn.Module):
         A checkpoint whose scales disagree quantizes each projection instead
         of loading incorrectly.
         """
-        if self._fp8_block_gate_up is not None and not self.split_gate_up:
-            self._fp8_block_gate_up.refresh(self.gate_up_proj)
+        if self._fp8_block_gate_up is not None:
+            self.cache_derived_state()
         self._maybe_share_gate_up_quantize = False
         # Sharing hands both GEMMs a tensor quantized with the stored scale, so
         # a dynamic scale computed per call has no way to reach them.
@@ -352,8 +352,18 @@ class GatedMLP(nn.Module):
 
     def cache_derived_state(self) -> None:
         """Refresh the optional epilogue layout after post-transform sharing."""
-        if self._fp8_block_gate_up is not None and not self.split_gate_up:
+        if self._fp8_block_gate_up is None:
+            return
+        if self._can_fuse_fp8_block_gate_up():
             self._fp8_block_gate_up.refresh(self.gate_up_proj)
+        else:
+            self._fp8_block_gate_up.reset()
+
+    def _can_fuse_fp8_block_gate_up(self) -> bool:
+        # Avoid a second weight layout when the down projection cannot use it.
+        return (not self.split_gate_up and self.swiglu_limit is None
+                and self._can_fuse_swiglu_fp8_quant() and getattr(
+                    self.down_proj, "weight_scale_block128", None) is None)
 
     def pre_reload_weights(self) -> None:
         """Drop optional epilogue buffers before loading new source weights."""
@@ -500,9 +510,8 @@ class GatedMLP(nn.Module):
 
         fused_output_shape = None
         block_fp8 = None
-        if (self._fp8_block_gate_up is not None and self.swiglu_limit is None
-                and self._can_fuse_swiglu_fp8_quant() and getattr(
-                    self.down_proj, "weight_scale_block128", None) is None):
+        if (self._fp8_block_gate_up is not None
+                and self._can_fuse_fp8_block_gate_up()):
             block_fp8 = self._fp8_block_gate_up(self.gate_up_proj, x)
         if block_fp8 is not None:
             h2 = block_fp8

@@ -1,5 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Owned interleaved weights for the B300 block-FP8 Gate/Up epilogue."""
 
 import torch
@@ -7,7 +20,8 @@ from torch import nn
 
 from tensorrt_llm.logger import logger
 
-from .linear import FP8BlockScalesLinearMethod, Linear, can_fuse_fp8_block_input
+from .fp8_block_fusion import can_fuse_fp8_block_input
+from .linear import FP8BlockScalesLinearMethod, Linear
 
 
 @torch.library.register_fake("trtllm::fp8_block_gate_up_swiglu")
@@ -62,6 +76,7 @@ class Fp8BlockGateUp(nn.Module):
         properties = torch.cuda.get_device_properties(weight.device)
         if (properties.major, properties.minor, properties.multi_processor_count) != (10, 3, 148):
             return
+        # Place each 128-row gate tile next to its up tile. Scale rows follow the same order.
         first = torch.arange(17408, device=weight.device).reshape(-1, 128)
         permutation = torch.cat((first, first + 17408), 1).flatten()
         self.weight = weight.view(torch.uint8)[permutation].contiguous().view(torch.float8_e4m3fn)
