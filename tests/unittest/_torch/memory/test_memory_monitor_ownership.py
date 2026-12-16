@@ -705,7 +705,7 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
     orig_empty = torch.empty
     old_alive_during_alloc: list[bool] = []
 
-    def _checked_empty(*args, **kwargs):
+    def _checked_empty(*args: object, **kwargs: object) -> torch.Tensor:
         old_alive_during_alloc.append(old_backing_ref() is not None)
         return orig_empty(*args, **kwargs)
 
@@ -726,11 +726,10 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
     )
     assert fa4_mgr_cap not in fa4_gen_mod._split_workspaces
     assert all(a.data_ptr() != b.data_ptr() for a, b in zip(cap1, cap2, strict=True))
-    fa4_gen_mod.release_split_workspaces(fa4_mgr_cpu)
-    assert fa4_mgr_cpu not in fa4_gen_mod._split_workspaces
 
     del csa2_md, fa4_mgr, fa4_mgr_cpu, fa4_mgr_cap
     gc.collect()
+    assert len(fa4_gen_mod._split_workspaces) == 0
 
     entries = {e.category: e for e in _tag_entries(totals)}
     assert GROUP_OF[Category.ATTENTION_WORKSPACE] is Group.WORKSPACE

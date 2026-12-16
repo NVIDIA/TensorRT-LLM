@@ -4175,7 +4175,7 @@ class PyExecutor:
             self._terminal_model_engines = ()
 
     def release_rank_local_caches(self) -> None:
-        """Release stream-scoped rank-local caches and process-wide MegaMoE scratch buffers."""
+        """Release rank-local process caches and process-wide MegaMoE scratch buffers."""
         device = self.execution_stream.device
         device_index = device.index if hasattr(device, "index") else int(device)
         stream_handle = int(self.execution_stream.cuda_stream)
@@ -4191,10 +4191,7 @@ class PyExecutor:
         csa2_mod = sys.modules.get(
             "tensorrt_llm._torch.attention.backends.sparse.csa2.module")
         if csa2_mod is not None:
-            release_oa = getattr(csa2_mod, "release_o_a_input_workspaces", None)
-            if callable(release_oa):
-                release_oa(device_index=device_index,
-                           stream_handle=stream_handle)
+            csa2_mod.release_o_a_input_workspaces(device_index=device_index)
 
         if not has_live_py_executors():
             shared_expert = sys.modules.get(
