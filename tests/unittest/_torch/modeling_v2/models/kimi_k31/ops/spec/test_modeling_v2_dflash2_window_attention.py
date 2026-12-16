@@ -51,8 +51,10 @@ def _build(spec, seed):
     rows, lengths = dflash2_window_rows(
         ctx_len, tables, width, page_size, spec["window"], spec["window"]
     )
-    base = 0.5 * torch.randn(num_pages, spec["layers"], page_size, dim, generator=g, device="cuda")
-    pool = base[:, spec["layers"] - 1].bfloat16()
+    base = (
+        0.5 * torch.randn(num_pages, spec["layers"], page_size, dim, generator=g, device="cuda")
+    ).bfloat16()
+    pool = base[:, spec["layers"] - 1]
     query = (0.5 * torch.randn(rows.shape[0], heads, dim, generator=g, device="cuda")).bfloat16()
     workspace, counter = dflash2_window_attention_buffers(rows.shape[0], heads, query.dtype, "cuda")
     return query, pool, rows, lengths, spec["scale"], spec["latent"], workspace, counter

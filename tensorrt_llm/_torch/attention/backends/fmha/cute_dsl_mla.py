@@ -273,11 +273,12 @@ class CuteDslMlaFmha(PhasedFmha):
         """Whether this layer's 128-token KV pages lack a later generation provider.
 
         Only ``FP4_MLA_TOKENS_PER_BLOCK`` can count as exclusive; every other
-        page size keeps the default routing. The fallback thop op has
-        TRTLLM-Gen MLA generation kernels for 32-token pages only. FlashInfer
-        TRTLLM-Gen reads 128-token pages only when the KV cache manager lists
-        them in ``trtllm_gen_extra_tokens_per_block``. Earlier providers have
-        already declined the request when default selection reaches this one.
+        page size keeps the default routing. The trtllm_gen library ships
+        TRTLLM-Gen MLA generation cubins for 32-token pages only; the kernels it
+        generates with NVRTC for other page sizes count only where the KV cache
+        manager lists the page size in ``trtllm_gen_extra_tokens_per_block``.
+        Earlier providers have already declined the request when default
+        selection reaches this one.
         """
         from ..fp4_mla.config import FP4_MLA_TOKENS_PER_BLOCK
 

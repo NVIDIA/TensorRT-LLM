@@ -76,6 +76,14 @@ class _ContextParams(SimpleNamespace):
     spec_bl_tree_first_sparse_mask_offset_kv = None
     is_cross = False
     num_gen_tokens = 0
+    prepared_query = None
+    num_heads_q = 0
+    prepared_bmm1_scale = None
+    prepared_bmm2_scale = None
+    kv_block_table = None
+    multi_ctas_kv_counter = None
+    multi_processor_count = 0
+    softmax_lse = None
 
 
 class _ContextRope(SimpleNamespace):

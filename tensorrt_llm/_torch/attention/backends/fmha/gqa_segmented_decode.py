@@ -21,45 +21,24 @@ At small batch the trtllm-gen in-kernel split-KV reduction dominates. Instead:
   3. merge (Triton): LSE-weighted combine of the S segments plus the causal draft block KV[L - q_len, L) in fp32.
 """
 
+import dataclasses
 import math
-from typing import Optional, Union
+from typing import Optional
 
 import torch
 import triton
 import triton.language as tl
 
-from tensorrt_llm._torch.flashinfer_utils import IS_FLASHINFER_AVAILABLE
+from tensorrt_llm.bindings.internal import thop
 
 from ....modules.fla.op import gdc_wait_with_memory_clobber
-from .flashinfer_trtllm_gen import trtllm_gen_paged_decode
-
-if IS_FLASHINFER_AVAILABLE:
-    import flashinfer
+from .phased import FmhaParams
+from .utils import pdl_wait_barrier
 
 LOG2E = 1.4426950408889634
-# Largest q_len of a segmented call.
-MAX_Q_LEN = 16
-# Most query rows (q_len x query heads per KV head) a segmented call folds onto one KV head.
-MAX_FOLDED_ROWS = 64
-
-# A segment is a one-token FMHA request: its q_len tokens are folded into the head dimension.
-_SEGMENT_MAX_Q_LEN = 1
-# FlashInfer's trtllm-gen decode with an LSE output (csrc/trtllm_fmha_kernel_launcher.cu) takes its softmax stats off
-# the front of the workspace: a float2 per (request, head) and row, for max_q_len rounded up to a multiple of 256 rows,
-# plus a 1 MiB guard. The multi-CTA scratch gets the rest, unchecked.
-_SOFTMAX_STAT_BYTES = 8  # float2
-_SOFTMAX_STATS_ROW_MULTIPLE = 256
-_SOFTMAX_STATS_GUARD_BYTES = 1 << 20
-
-
-def segment_attention_softmax_bytes(num_fmha_requests: int, num_folded_heads: int) -> int:
-    """Workspace bytes FlashInfer takes for the softmax stats of a segment_attention call of num_fmha_requests
-    segments of num_folded_heads heads, ahead of the multi-CTA scratch."""
-    rows = math.ceil(_SEGMENT_MAX_Q_LEN / _SOFTMAX_STATS_ROW_MULTIPLE) * _SOFTMAX_STATS_ROW_MULTIPLE
-    return (
-        _SOFTMAX_STAT_BYTES * rows * num_fmha_requests * num_folded_heads
-        + _SOFTMAX_STATS_GUARD_BYTES
-    )
+# [context, generation] KV totals for segment_attention: only context attention reads them, and supplying
+# them keeps MHA::prepareInputs from summing meta.kv_lens_runtime over b * segments rows.
+_KV_TOTALS = torch.zeros(2, dtype=torch.int32)
 
 
 @triton.jit
@@ -140,8 +119,8 @@ def _seg_prep_kernel(
     g = rem % G
     src = q + (r * QL + t).to(tl.int64) * q_stride_tok + (kvh * G + g) * q_stride_head + dd
     tl.store(seg_q + pid.to(tl.int64) * HH * D + e, tl.load(src, mask=em), mask=em)
-    if LAUNCH_WITH_PDL:
-        tl.extra.cuda.gdc_launch_dependents()
+    # segment_attention launches pdl_wait_barrier before the PDL-enabled trtllm-gen FMHA so seg_table / seg_lens
+    # are visible before the FMHA's pre-wait reads.
 
 
 @triton.jit
@@ -310,57 +289,59 @@ def _seg_merge_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
 
-def load_trtllm_gen_decode_module() -> None:
-    """Load FlashInfer's trtllm-gen decode module, which segment_attention and the trtllm-gen decode call; FlashInfer
-    JIT-builds it on first use."""
-    flashinfer.decode.get_trtllm_gen_fmha_module()
-
-
 def segment_attention(
+    params: FmhaParams,
     seg_q: torch.Tensor,
-    kv_pool: torch.Tensor,
     seg_table: torch.Tensor,
     seg_lens: torch.Tensor,
     max_seg_len: int,
-    bmm1_scale: Union[float, torch.Tensor],
-    bmm2_scale: Union[float, torch.Tensor],
-    workspace: torch.Tensor,
+    bmm1_scale: torch.Tensor,
+    bmm2_scale: torch.Tensor,
     counter: torch.Tensor,
     seg_out: torch.Tensor,
     seg_lse: torch.Tensor,
 ) -> None:
     """trtllm-gen decode of every segment as a one-token request of seg_q's folded heads, with its base-2 LSE.
 
-    Calls FlashInfer's trtllm-gen decode op directly (trtllm_gen_paged_decode), skipping the public wrapper's per-call
-    argument validation. Launched without PDL: the FMHA may read the segment tables / lengths, which the kernel right
-    before it writes, before its dependency wait.
-
-    Args:
-        workspace: the trtllm-gen decode's FMHA workspace plus segment_attention_softmax_bytes(*seg_q.shape[:2])
-            bytes: FlashInfer takes the softmax stats of the LSE off its front.
+    Runs the layer's native trtllm-gen generation (``params``, the call the segments split) on the prepared folded
+    query over the segment page table. Because the PDL-launched FMHA reads the segment tables / lengths before its
+    own dependency wait, ``pdl_wait_barrier`` waits on the preceding prep grid first so those writes are visible.
     """
     num_requests, num_heads, _ = seg_q.shape
-    sm_count = flashinfer.decode.get_device_sm_count(seg_q.device)
-    assert counter.numel() * counter.element_size() >= 4 * max(
-        num_requests * num_heads, sm_count
-    ), "multi-CTA counter buffer too small for the segment attention call"
-    trtllm_gen_paged_decode(
-        seg_out,
-        seg_q,
-        kv_pool,
-        workspace,
-        counter,
-        seg_table,
-        seg_lens,
-        _SEGMENT_MAX_Q_LEN,  # max_q_len
-        max_seg_len,
-        bmm1_scale,
-        bmm2_scale,
-        num_requests,
-        -1,  # window_left
-        sm_count,
-        False,  # enable_pdl
-        lse=seg_lse,
+    assert counter.numel() * counter.element_size() >= 4 * num_requests * num_heads, (
+        "multi-CTA counter buffer too small for the segment attention call"
+    )
+    pdl_wait_barrier(seg_lens)
+    thop.trtllm_gen_run_generation(
+        dataclasses.replace(
+            params,
+            prepared_query=seg_q,
+            num_heads_q=num_heads,
+            prepared_bmm1_scale=bmm1_scale,
+            prepared_bmm2_scale=bmm2_scale,
+            kv_block_table=seg_table,
+            multi_ctas_kv_counter=counter,
+            multi_processor_count=0,
+            softmax_lse=seg_lse,
+            output=seg_out,
+            sequence_lengths=seg_lens,
+            context_lengths=None,
+            host_total_kv_lens=_KV_TOTALS,
+            num_tokens=num_requests,
+            batch_size=num_requests,
+            num_requests=num_requests,
+            input_seq_length=1,
+            max_past_kv_length=max_seg_len,
+            seq_offset=0,
+            token_offset=0,
+            use_spec_decoding=False,
+            spec_decoding_generation_lengths=None,
+            spec_decoding_position_offsets=None,
+            spec_decoding_packed_mask=None,
+            spec_decoding_bl_tree_mask_offset=None,
+            spec_decoding_bl_tree_mask=None,
+            spec_bl_tree_first_sparse_mask_offset_kv=None,
+        )
     )
 
 
@@ -380,9 +361,9 @@ def segmented_decode_supported(
     return (
         num_segments > 1
         and batch * num_segments <= 256
-        and 1 <= q_len <= MAX_Q_LEN
+        and 1 <= q_len <= 16
         and num_heads % num_kv_heads == 0
-        and q_len * (num_heads // num_kv_heads) <= MAX_FOLDED_ROWS
+        and q_len * (num_heads // num_kv_heads) <= 64
         and head_dim in (64, 128, 256)
         and window_left < 0
         and not has_sinks
@@ -393,6 +374,7 @@ def segmented_decode_supported(
 
 
 def segmented_decode(
+    params: FmhaParams,
     q: torch.Tensor,
     kv_pool: torch.Tensor,
     block_tables: torch.Tensor,
@@ -401,9 +383,8 @@ def segmented_decode(
     q_len: int,
     num_kv_heads: int,
     num_segments: int,
-    bmm1_scale: Union[float, torch.Tensor],
-    bmm2_scale: Union[float, torch.Tensor],
-    workspace: torch.Tensor,
+    bmm1_scale: torch.Tensor,
+    bmm2_scale: torch.Tensor,
     counter: torch.Tensor,
     out: torch.Tensor,
     enable_pdl: bool,
@@ -412,9 +393,10 @@ def segmented_decode(
     """Segmented generation attention; writes `out` [b * q_len, Hq, D].
 
     Args:
-        q: [b * q_len, Hq, D] (FP8 when the KV cache is FP8); kv_pool: [blocks, Hkv, page, D].
+        params: The layer's generation call, whose K / V are in the cache.
+        q: [b * q_len, Hq, D] FP8 query; kv_pool: [blocks, Hkv, page, D] FP8.
         block_tables: [b, 2, max_pages] K / V page indices; seq_lens: [b] KV lengths including the new tokens.
-        bmm1_scale: float or the trtllm-gen [raw, log2] scale tensor.
+        bmm1_scale: the trtllm-gen [raw, log2] scale tensor; bmm2_scale: the output scale tensor.
         counter: zero-initialized trtllm-gen multi-CTA counters for b * num_segments requests of the folded heads.
         gate: [b * q_len, Hq, D] or [b * q_len, Hq * D]; the output is multiplied by sigmoid(gate).
     """
@@ -461,14 +443,13 @@ def segmented_decode(
         launch_pdl=enable_pdl,
     )
     segment_attention(
+        params,
         seg_q,
-        kv_pool,
         seg_table,
         seg_lens,
         p_seg * page,
         bmm1_scale,
         bmm2_scale,
-        workspace,
         counter,
         seg_out,
         seg_lse,

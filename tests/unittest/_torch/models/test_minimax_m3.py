@@ -3685,12 +3685,13 @@ def test_minimax_m3_swiglu_oai_fused_matches_reference(dtype):
 @pytest.mark.parametrize(
     "libraries,available,extra_pages_only,use_native",
     [
-        ("flashinfer_trtllm_gen,fallback", True, False, True),
-        ("fallback,flashinfer_trtllm_gen", True, False, False),
-        ("fallback", True, False, False),
-        ("flashinfer_trtllm_gen,fallback", False, False, False),
-        # SM107: the library serves only extra page sizes; dense layers keep SDPA.
-        ("flashinfer_trtllm_gen,fallback", True, True, False),
+        ("fallback", True, False, True),
+        # Another native library ahead of trtllm_gen cannot serve P128 cached prefill.
+        ("fmha_v2,trtllm_gen", True, False, False),
+        ("-trtllm_gen", True, False, False),
+        ("fallback", False, False, False),
+        # SM107: only the Eagle3 draft layers run on trtllm-gen; dense layers keep SDPA.
+        ("fallback", True, True, False),
     ],
 )
 def test_minimax_m3_dense_backend_library_order(
@@ -3712,30 +3713,13 @@ def test_minimax_m3_dense_backend_library_order(
     monkeypatch.setattr(modeling_minimaxm3, "TrtllmAttention", construct)
 
     @mock_target(
-        "tensorrt_llm._torch.models.modeling_minimaxm3:FlashInferTrtllmGenFmha.is_environment_available"
-    )
-    @classmethod
-    def is_environment_available(cls) -> bool:
-        return available
-
-    monkeypatch.setattr(
-        modeling_minimaxm3.FlashInferTrtllmGenFmha,
-        "is_environment_available",
-        is_environment_available,
-    )
-
-    @mock_target(
-        "tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen:FlashInferTrtllmGenFmha._is_available"
+        "tensorrt_llm._torch.attention.backends.fmha.trtllm_gen:TrtllmGenFmha._is_available"
     )
     @classmethod
     def _is_available(cls, attn: TrtllmAttention) -> bool:
         return available
 
-    monkeypatch.setattr(
-        modeling_minimaxm3.FlashInferTrtllmGenFmha,
-        "_is_available",
-        _is_available,
-    )
+    monkeypatch.setattr(modeling_minimaxm3.TrtllmGenFmha, "_is_available", _is_available)
     monkeypatch.setattr(
         modeling_minimaxm3,
         "get_sm_version",
@@ -3759,7 +3743,7 @@ def test_minimax_m3_dense_backend_library_order(
     )
     assert layer.attn is (native if use_native else legacy)
     assert layer.support_fused_qkv is use_native
-    if libraries == "flashinfer_trtllm_gen,fallback" and available and not extra_pages_only:
+    if libraries == "fallback" and not extra_pages_only:
         construct.assert_called_once()
         assert construct.call_args.kwargs["pos_embd_params"] is None
     else:
@@ -3865,11 +3849,11 @@ def test_minimax_m3_dense_backend_library_order(
     kernel = Mock()
     kernel.forward = Mock(side_effect=check_forward)
     kernel.supports_workspace_reclamation = (
-        modeling_minimaxm3.FlashInferTrtllmGenFmha.supports_workspace_reclamation
+        modeling_minimaxm3.TrtllmGenFmha.supports_workspace_reclamation
     )
     verify_instance(
         kernel,
-        "tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen:FlashInferTrtllmGenFmha",
+        "tensorrt_llm._torch.attention.backends.fmha.trtllm_gen:TrtllmGenFmha",
         members=("forward", "supports_workspace_reclamation"),
     )
 

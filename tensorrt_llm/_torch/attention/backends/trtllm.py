@@ -34,7 +34,7 @@ if TYPE_CHECKING:
     from ...speculative.interface import SpecMetadata
     from ...speculative.spec_tree_manager import SpecTreeManager
     from .fmha.gqa_decode import GqaDecodeFmha, GqaDecodeSetup
-    from .fmha.interface import Fmha, FmhaPrewarmConfig
+    from .fmha.interface import Fmha
 
 from itertools import accumulate
 
@@ -563,12 +563,6 @@ class TrtllmAttentionMetadata(AttentionMetadata):
     @property
     def helix_spec_tokens_valid(self) -> bool:
         return self._helix_spec_tokens_valid
-
-    @property
-    def uses_trtllm_gen_only_page_size(self) -> bool:
-        """Whether the KV page size is one only the trtllm-gen kernels outside the native op read."""
-        return self.tokens_per_block in getattr(
-            self.kv_cache_manager, "trtllm_gen_extra_tokens_per_block", ())
 
     @property
     def effective_workspace(self) -> Optional[torch.Tensor]:
@@ -4027,11 +4021,11 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
     Metadata = TrtllmAttentionMetadata
     # FMHA library classes this instance tries before the registry's libraries.
     prepended_fmha_lib_classes: tuple = ()
-    # Head dimension per K/V stage of FlashInferTrtllmGenFmha's FP8 paged causal context attention, run through
-    # trtllm::fmha_paged_context_fp8; 0 keeps FlashInfer's kernel.
+    # Head dimension per K/V stage of the trtllm-gen kernel for the layer's FP8 paged causal context
+    # attention with a BF16 output, taken when that kernel is precompiled; 0 keeps the kernel's own staging.
     context_fmha_head_dim_per_stage_kv: int = 0
-    # In a context-only step, FlashInferTrtllmGenFmha computes only each request's last output row (the others are
-    # zero); every row's K / V is still written.
+    # In a context-only step with paged context FMHA, attention computes only each request's last output row
+    # (the others are zero); every row's K / V is still written.
     context_last_rows_only: bool = False
 
     # Layer state the native attention op reads through FmhaParams.attn. The
@@ -4219,13 +4213,6 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         context MLA FMHA, which reads FP8 Q, K and V."""
         return (self.is_mla_enable and self.has_fp8_kv_cache
                 and _has_fp8_context_mla_fmha(get_sm_version()))
-
-    def prewarm_fmha(self, config: "FmhaPrewarmConfig",
-                     attempted: set[type["Fmha"]]) -> None:
-        """Prewarm the initialized manager's eligible libraries, once per library."""
-        manager = getattr(self, "_fmha_manager", None)
-        if manager is not None:
-            manager.prewarm(config, attempted)
 
     def _set_layer_quant_config(self,
                                 quant_config: Optional[QuantConfig]) -> None:
@@ -4875,8 +4862,8 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         # buffers (cumulative q/kv seqlens + the FMHA scheduler counter). When the
         # harness sets ``skip_mla_rope_generation`` it feeds a pre-RoPE'd fused_q,
         # so we skip only the RoPE and do the append + scheduler init here: the
-        # generation FMHA only reads the cache, and the fallback path needs the
-        # scheduler buffers (the flashinfer trtllm-gen decode kernel ignores them).
+        # generation FMHA only reads the cache, and the native generation path
+        # needs the scheduler buffers.
         if (self.is_mla_enable and forward_args.skip_mla_rope_generation
                 and not getattr(self, "use_fp8_ds_mla", False)
                 and forward_args.attention_input_type
@@ -5128,15 +5115,15 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                                 "SageAttention V smoothing needs the PrimTS FMHA library "
                                 "(TLLM_FMHA_LIBS=+prims_ts_block_sparse), which is not "
                                 "enabled or does not support this request.")
-                        if (metadata.num_contexts > 0
-                                and metadata.use_paged_context_fmha
-                                and metadata.uses_trtllm_gen_only_page_size):
-                            raise RuntimeError(
-                                "No TRT-LLM attention FMHA library serves paged prefill "
-                                f"with {metadata.tokens_per_block}-token KV pages. Enable "
-                                "flashinfer_trtllm_gen in TLLM_FMHA_LIBS, use a supported "
-                                "TRTLLM-Gen configuration or disable chunked prefill, KV "
-                                "reuse and speculative decoding.")
+                        fmha_libs_hint = ""
+                        fmha_libs_env = os.environ.get("TLLM_FMHA_LIBS", "")
+                        if fmha_libs_env and not any(
+                                isinstance(lib, TrtllmGenFmha)
+                                for lib in self._fmha_manager.fmha_libs):
+                            fmha_libs_hint = (
+                                f" TLLM_FMHA_LIBS={fmha_libs_env!r} excludes "
+                                "'trtllm_gen'; unset TLLM_FMHA_LIBS or include "
+                                "'trtllm_gen'.")
                         if (metadata.num_contexts > 0
                                 and metadata.use_paged_context_fmha
                                 and metadata.kv_cache_manager is not None and
@@ -5164,10 +5151,11 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                                 "corrupting the prefix. Check that --cuda_architectures "
                                 f"includes SM{get_sm_version()}, use the FLASHINFER "
                                 "attention backend, or disable chunked prefill, KV block "
-                                "reuse and speculative decoding.")
+                                f"reuse and speculative decoding.{fmha_libs_hint}"
+                            )
                         raise RuntimeError(
-                            "No TRT-LLM attention FMHA library supports this request."
-                        )
+                            "No TRT-LLM attention FMHA library supports this "
+                            f"request.{fmha_libs_hint}")
                     if metadata.is_cuda_graph or not fmha.supports_workspace_reclamation:
                         # Conservatively disable reclamation for metadata used by graphs
                         # or backends that can retain staged workspace state.

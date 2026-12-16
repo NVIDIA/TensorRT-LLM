@@ -26,15 +26,15 @@ A CUDA-graph capture needs both buffers allocated before it starts; the target's
 from __future__ import annotations
 
 import torch
-from flashinfer.mla import trtllm_batch_decode_with_kv_cache_mla
-from flashinfer.utils import get_trtllm_gen_multi_ctas_kv_counter_bytes
 
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared import (
+    trtllm_gen_mla_decode,
+    trtllm_gen_multi_ctas_kv_counter_bytes,
+)
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 
-#: Workspace bytes the kernel needs: 32 MiB, the TRTLLM-GEN share of TensorRT-LLM's generation
-#: attention workspace (``CUBLAS_WORKSPACE_SIZE``).
-WORKSPACE_BYTES = 32 * 1024 * 1024
+#: Workspace bytes the native TrtllmGenFmha<MLA> kernel needs (covers multi-CTA scratch up to 192 SMs).
+WORKSPACE_BYTES = 48 * 1024 * 1024
 
 #: The native NoPE MLA geometry: absorbed 512-wide queries and latents, no rotary part, and
 #: the latent cache read as 32-row pages.
@@ -46,7 +46,7 @@ PAGE_ROWS = 32
 def counter_bytes(rows: int, num_heads: int, sm_count: int) -> int:
     """Bytes of multi-CTA semaphores a call of ``rows`` query rows of ``num_heads`` heads needs:
     one 4-byte counter per (row, head), at least one per SM, rounded up to 8 counters."""
-    return get_trtllm_gen_multi_ctas_kv_counter_bytes(rows, num_heads, sm_count)
+    return trtllm_gen_multi_ctas_kv_counter_bytes(rows, num_heads, sm_count)
 
 
 class SparseMlaDecode(OpWrapper):
@@ -125,7 +125,7 @@ class SparseMlaDecode(OpWrapper):
         bmm1_scale: float | torch.Tensor,
         bmm2_scale: float | torch.Tensor,
     ) -> torch.Tensor:
-        return trtllm_batch_decode_with_kv_cache_mla(
+        out = trtllm_gen_mla_decode(
             query=query.unsqueeze(1),
             kv_cache=kv_rows.view(-1, 1, PAGE_ROWS, KV_LORA_RANK),
             workspace_buffer=workspace,
@@ -138,12 +138,11 @@ class SparseMlaDecode(OpWrapper):
             sparse_mla_top_k=packed.shape[1],
             bmm1_scale=bmm1_scale,
             bmm2_scale=bmm2_scale,
-            enable_pdl=get_env_enable_pdl(),
-            backend="trtllm-gen",
             sparse_mla_top_k_lens=lengths,
             multi_ctas_kv_counter_buffer=counter,
-            use_fp16_softmax=False,
-        ).squeeze(1)
+        )
+        assert isinstance(out, torch.Tensor)
+        return out.squeeze(1)
 
     def reference(
         self,

@@ -505,6 +505,9 @@ class MiniMaxM3MsaSparseAttentionMetadata(TrtllmAttentionMetadata):
             write_subpage_block_table(
                 self.msa_block_table[:rows], self._msa_subpages_per_slot, table[:rows]
             )
+            from ...fmha.utils import pdl_wait_barrier
+
+            pdl_wait_barrier(table)
             self._msa_subpage_expanded = True
         return table[row_first:row_last], self._msa_subpages_per_slot
 

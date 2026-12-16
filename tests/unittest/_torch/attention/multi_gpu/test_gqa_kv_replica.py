@@ -25,10 +25,7 @@ from mpi4py import MPI
 import tensorrt_llm
 from tensorrt_llm._torch.attention.backends.fmha import gqa_kv_replica
 from tensorrt_llm._torch.attention.backends.fmha.gqa_decode import _kv_replica_exchange_sizes
-from tensorrt_llm._torch.attention.backends.fmha.gqa_kv_replica import (
-    kv_replica_decode,
-    kv_replica_fused_decode,
-)
+from tensorrt_llm._torch.attention.backends.fmha.gqa_kv_replica import kv_replica_fused_decode
 from tensorrt_llm._torch.attention.backends.fmha.gqa_kv_replica_fused import (
     _plan,
     kv_replica_fused_state,
@@ -52,9 +49,6 @@ pytestmark = [
 HQ, D, PAGE = 4, 256, 64
 BMM1, BMM2 = 1.0 / 16, 1.0
 _OUT_SCALE = 0.37
-# Largest batch the test runs on the segmented path: its two partials per row fill the merge channel and its counters
-# at larger batches, where GqaKvReplicaFmha._takes declines (the push-channel cases only run the fused path).
-_SEGMENTED_MAX_REQUESTS = 16
 
 
 def _inputs(lens, q_len, tp, rank):
@@ -91,31 +85,11 @@ def _reference(kv, tables, lens, q, gate, q_len):
     return gated.to(torch.bfloat16)
 
 
-def _decode_all(ex, q, kv, tables, seq, lens, q_len, sms, gate, enable_pdl, workspace, counter):
-    """The outputs of every KV-replica decode path on exchange ``ex``: segmented (up to _SEGMENTED_MAX_REQUESTS
-    requests), fused (BF16) and fused (E4M3, the merge writing o_proj's input), the last two where the fused partial
-    kernel takes the shape."""
+def _decode_all(ex, q, kv, tables, seq, lens, q_len, sms, gate, enable_pdl):
+    """The outputs of the fused KV-replica decode on exchange ``ex``: BF16 and E4M3 (the merge writing o_proj's input),
+    where the fused partial kernel takes the shape."""
     out = torch.empty(q.shape, dtype=torch.bfloat16, device="cuda")
     outs = {}
-    if len(lens) <= _SEGMENTED_MAX_REQUESTS:
-        kv_replica_decode(
-            ex,
-            q,
-            kv,
-            tables,
-            seq,
-            max(lens),
-            q_len,
-            2,
-            BMM1,
-            BMM2,
-            workspace,
-            counter,
-            out,
-            enable_pdl,
-            gate=gate,
-        )
-        outs["segmented"] = out
     if kv_replica_fused_supported(q_len, ex.group_size, HQ, len(lens), sms):
         out = torch.empty_like(out)
         kv_replica_fused_decode(
@@ -190,9 +164,9 @@ def _kv_replica(tp):
     max_bytes, max_merge_rows = _kv_replica_exchange_sizes(128, 7, HQ, D)
     ex = TPGroupExchange.create(mapping, tp, max_bytes, max_merge_rows)
     assert ex is not None, "no peer memory for the exchange"
-    workspace = torch.zeros(128 << 20, dtype=torch.uint8, device="cuda")
-    counter = torch.zeros(128 * 128, dtype=torch.int32, device="cuda")
     try:
+        # The segmented partials (kv_replica_decode) run the layer's native trtllm-gen generation, so they are
+        # covered through an attention layer, not here.
         plans = set()
         for lens, q_len in (
             ([5000, 70, 1300], 7),
@@ -206,7 +180,7 @@ def _kv_replica(tp):
             kv, tables, seq, q, gate = _inputs(lens, q_len, tp, rank)
             ref = _reference(kv, tables, lens, q, gate, q_len)
             for enable_pdl in (False, True):
-                args = (q, kv, tables, seq, lens, q_len, sms, gate, enable_pdl, workspace, counter)
+                args = (q, kv, tables, seq, lens, q_len, sms, gate, enable_pdl)
                 outs = _decode_all(ex, *args)
                 if "fused_fp8" in outs:
                     # The merge writing o_proj's E4M3 input: the bytes of the BF16 result's static quant.
@@ -244,7 +218,7 @@ def _worker(tp):
 
 
 @pytest.mark.parametrize("mpi_pool_executor", [2, 4], indirect=True)
-def test_kv_replica_decode_matches_reference(mpi_pool_executor):
+def test_kv_replica_fused_decode_matches_reference(mpi_pool_executor):
     tp = mpi_pool_executor.num_workers
     if torch.cuda.device_count() < tp:
         pytest.skip(f"needs {tp} GPUs")

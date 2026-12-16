@@ -7,7 +7,7 @@ On SM 10.7 its generation phase runs ``thop.attention``'s in-tree trtllm-gen run
 per (request, KV head): at TP4 (1 KV head per rank) 45.4 us per pass at 165k tokens on 212 SMs.
 
 This library keeps the in-tree preprocessing -- ``thop.trtllm_gen_generation_preprocess``: RoPE, the FP8 K/V append
-into the paged cache and the FP8 query, as ``FlashInferTrtllmGenFmha`` runs it -- and attends with the full-context
+into the paged cache and the FP8 query, as the native trtllm-gen generation runs it -- and attends with the full-context
 PrimTS split-KV decode of ``kernels/m3_fullctx_decode`` at the same pinned recipes as the dense layers.
 
 With ``fused_rope_mode`` set, the preprocess and the query cast run as one launch instead
@@ -24,10 +24,6 @@ from typing import TYPE_CHECKING, Mapping, Optional, Tuple
 
 import torch
 
-from tensorrt_llm._torch.attention.backends.fmha.fallback import NATIVE_FMHA_LIBS
-from tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen import (
-    FlashInferTrtllmGenFmha,
-)
 from tensorrt_llm._torch.attention.backends.fmha.interface import FmhaPhase
 from tensorrt_llm._torch.attention.backends.fmha.phased import FmhaParams
 from tensorrt_llm._torch.attention.backends.fmha.utils import (
@@ -38,14 +34,15 @@ from tensorrt_llm._torch.attention.backends.interface import AttentionInputType
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.paged_cache import (
     fp8_e4m3_saturate,
 )
-from tensorrt_llm._torch.flashinfer_utils import IS_FLASHINFER_AVAILABLE
-from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor, get_sm_version
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.attention.drafter import (
+    GenerationPreprocessFmha,
+)
+from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor
 from tensorrt_llm.bindings.internal import thop
 from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.quantization.mode import QuantMode
 
 from . import m3_fullctx_decode as fullctx
-from . import m3_report
 
 # With PDL, the fused RoPE launch takes the maximum shared-memory carveout so the drafter decode's large-smem CTAs
 # co-reside with it (timing only).
@@ -60,7 +57,7 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 
 
-class M3DrafterFullCtxFmha(FlashInferTrtllmGenFmha):
+class M3DrafterFullCtxFmha(GenerationPreprocessFmha):
     """Generation phase of the drafter layer: in-tree preprocess, PrimTS split-KV decode."""
 
     def __init__(
@@ -405,67 +402,4 @@ def install(
                 ),
             )
             count += 1
-    return count
-
-
-class M3DrafterSlidingFiFmha(FlashInferTrtllmGenFmha):
-    """FlashInfer's trtllm-gen FMHA for the standalone DSpark drafter's attention on SM 10.7.
-
-    The stock library declines SM 10.7, so the drafter's sliding-window decode falls through to ``thop.attention``'s
-    in-tree trtllm-gen runner, which picks the SM107a Q64 KeepsAb kernel. FlashInfer's own selector runs its SM100f
-    kernels on SM 10.7 and picks the Q8 SwapsAb one. Everything else is the stock library."""
-
-    @classmethod
-    def is_environment_available(cls) -> bool:
-        if not IS_FLASHINFER_AVAILABLE or cls._missing_fused_nanobind_ops():
-            return False
-        return get_sm_version() == 107
-
-    def run_generation(self, *args, **kwargs):
-        out = super().run_generation(*args, **kwargs)
-        m3_report.work(
-            "VR_DRAFT_FMHA_SM100F", "drafter generation attention on FlashInfer trtllm-gen"
-        )
-        return out
-
-    def run_context(self, *args, **kwargs):
-        out = super().run_context(*args, **kwargs)
-        m3_report.work("VR_DRAFT_FMHA_SM100F", "drafter context attention on FlashInfer trtllm-gen")
-        return out
-
-
-def sliding_fi_bypass_reason(draft_model: torch.nn.Module) -> Optional[str]:
-    """Why ``M3DrafterSlidingFiFmha`` would do no work on ``draft_model`` (None: its decode reads the attention modules'
-    FMHA list). A DFlash-family drafter (the standalone DSpark drafter) runs its block decode on its own attention ops
-    (``dflash_attention_backend``: FlashInfer's trtllm_batch_decode_with_kv_cache for TRTLLM) and never calls its
-    attention modules' backend, so a library installed in their FMHA lists is never selected."""
-    for module in draft_model.modules():
-        backend = getattr(module, "dflash_attention_backend", None)
-        if backend is not None:
-            return (
-                f"the standalone DSpark drafter's block decode runs its own attention ops (DFlash attention backend "
-                f"{backend}), never its attention modules' FMHA list, so the library would do no work there "
-                "(deferred: the lever needs the drafter's own decode call site)"
-            )
-    return None
-
-
-def install_sliding_fi(draft_model: torch.nn.Module) -> int:
-    """Put ``M3DrafterSlidingFiFmha`` ahead of the fallback in the FMHA list of every attention module of
-    ``draft_model`` it can serve. Call before warmup. Returns the number of attention layers it was installed on."""
-    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
-
-    count = 0
-    for module in draft_model.modules():
-        backend = getattr(module, "attn", None)
-        if not isinstance(backend, TrtllmAttention) or not hasattr(backend, "_fmha_manager"):
-            continue
-        libs = backend._fmha_manager.fmha_libs
-        if any(isinstance(lib, M3DrafterSlidingFiFmha) for lib in libs):
-            continue
-        if not M3DrafterSlidingFiFmha.is_available(backend):
-            continue
-        at = next((i for i, lib in enumerate(libs) if isinstance(lib, NATIVE_FMHA_LIBS)), len(libs))
-        libs.insert(at, M3DrafterSlidingFiFmha(backend))
-        count += 1
     return count
