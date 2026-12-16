@@ -82,6 +82,12 @@ _H3_PROVIDERS = {
         f"{_TORCH}.modules.low_m_gemm.low_m_gemm_dispatcher",
         f"{_TORCH}.modules.low_m_gemm.low_m_gemm_takes_rows",
     },
+    "kernels/qkv_qk_rope_cute.py": {
+        f"{_TORCH}.cute_dsl_utils.cute_dsl_target_matches",
+    },
+    "ops/ffn_swiglu.py": {
+        f"{_TORCH}.cute_dsl_utils.cute_dsl_target_matches",
+    },
     "ops/quantized_gemm.py": {
         f"{_TORCH}.kernels.blackwell.fp8_block_scale_low_m_gemm.max_m_for",
         "tensorrt_llm.quantization.utils.fp8_utils.per_token_quant_and_transform",
