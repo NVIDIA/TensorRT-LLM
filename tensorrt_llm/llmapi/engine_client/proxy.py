@@ -1838,7 +1838,9 @@ class GenerationExecutorProxy(GenerationExecutor):
         return cond
 
     def _wait_inflight_submits(self, timeout: float = 1.0) -> None:
-        cond = self._get_admission_cond()
+        get_cond = getattr(self, "_get_admission_cond", None)
+        cond = (get_cond() if get_cond is not None else
+                GenerationExecutorProxy._get_admission_cond(self))
         deadline = time.monotonic() + timeout
         with cond:
             while getattr(self, "_inflight_submits", 0) > 0:
@@ -2681,7 +2683,9 @@ class GenerationExecutorProxy(GenerationExecutor):
         finally:
             if admitted:
                 late_abort = False
-                cond = self._get_admission_cond()
+                get_cond = getattr(self, "_get_admission_cond", None)
+                cond = (get_cond() if get_cond is not None else
+                        GenerationExecutorProxy._get_admission_cond(self))
                 with cond:
                     if sent and getattr(self, "_shutdown_aborts_started",
                                         False):

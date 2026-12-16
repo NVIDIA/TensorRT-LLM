@@ -537,7 +537,7 @@ def _tokenizer_metadata(root: Path | None) -> dict:
 
 def _model_metadata(worker: BaseWorker, model: object, caps: capabilities_pb2.Capabilities) -> None:
     """Read local token metadata even when MPI omits the tokenizer."""
-    from ...llmapi.engine_client.grpc.capabilities import compute_local_tokenizer_fingerprint
+    from .tokenizer_fingerprint import compute_local_tokenizer_fingerprint
 
     args = worker.llm_args
     model_dir = getattr(worker, "_hf_model_dir", None) or getattr(worker, "hf_model_dir", None)

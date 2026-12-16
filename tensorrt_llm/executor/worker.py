@@ -588,7 +588,9 @@ def worker_main(
 
     set_mpi_session_cpp(mpi_comm())
 
-    supervised = worker_queues.supervised_config
+    raw_supervised = getattr(worker_queues, "supervised_config", None)
+    supervised = (raw_supervised if isinstance(
+        raw_supervised, SupervisedWorkerConfig) else None)
     owner_queue = None
     if supervised is not None:
         if postproc_worker_config.enabled:

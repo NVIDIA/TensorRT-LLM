@@ -524,7 +524,8 @@ class BaseLLM:
             # via torch.cuda.device_count() on CPU-only remote frontends.
             attach_env = os.getenv("TLLM_EXECUTOR_ATTACH_INFO")
             endpoint_env = os.getenv("TLLM_ENGINE_ENDPOINT")
-            supervised = self._supervised_attach_info is not None
+            supervised = getattr(self, "_supervised_attach_info",
+                                 None) is not None
             if supervised and (attach_env or endpoint_env is not None):
                 raise ValueError("Conflicting supervised attach settings")
             if attach_env and endpoint_env is not None:

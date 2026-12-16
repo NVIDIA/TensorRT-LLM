@@ -196,12 +196,19 @@ class WorkerProcessMonitor:
             return None
 
     def is_monitoring_rank(self, rank: int) -> bool:
-        """Return True if ``rank`` is tracked by this monitor."""
+        """Return True if ``rank`` is tracked as a dead or external process."""
+        self_pid = os.getpid()
         with self._lock:
             return (
                 rank in self._dead_identities
-                or any(identity.rank == rank for identity in self._pidfd_to_identity.values())
-                or any(identity.rank == rank for identity in self._procfs_identities)
+                or any(
+                    identity.rank == rank and identity.pid != self_pid
+                    for identity in self._pidfd_to_identity.values()
+                )
+                or any(
+                    identity.rank == rank and identity.pid != self_pid
+                    for identity in self._procfs_identities
+                )
             )
 
     def close(self) -> None:

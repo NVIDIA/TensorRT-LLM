@@ -1192,6 +1192,8 @@ def test_encode_only_rejects_supervised_attach_info(monkeypatch):
 
 
 def test_attached_pre_shutdown_waits_for_inflight_submit_before_abort():
+    import types
+
     from tensorrt_llm.executor.request import CancellingRequest, GenerationRequest
     from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorFrontendProxy
     from tensorrt_llm.sampling_params import SamplingParams
@@ -1206,7 +1208,7 @@ def test_attached_pre_shutdown_waits_for_inflight_submit_before_abort():
     proxy._serve_engine_wire_mode = "off"
     proxy._frontend_postproc_pool = None
     proxy._start_dispatch_threads = lambda: None
-    proxy._handle_background_error = lambda: None
+    proxy._handle_background_error = types.MethodType(lambda _self: None, proxy)
     proxy._get_next_client_id = lambda: 7
     proxy._get_logprob_params = lambda _req: None
 
@@ -1263,6 +1265,7 @@ def test_attached_pre_shutdown_waits_for_inflight_submit_before_abort():
 
 def test_attached_pre_shutdown_timeout_rejects_late_submission_on_request_sender():
     import pickle
+    import types
     from queue import Queue
 
     from tensorrt_llm.executor.request import CancellingRequest, GenerationRequest
@@ -1294,7 +1297,7 @@ def test_attached_pre_shutdown_timeout_rejects_late_submission_on_request_sender
     proxy._request_sender = sender
     proxy.request_queue = _FakeQueue()
     proxy._start_dispatch_threads = lambda: None
-    proxy._handle_background_error = lambda: None
+    proxy._handle_background_error = types.MethodType(lambda _self: None, proxy)
     proxy._get_next_client_id = lambda: 9
     proxy._get_logprob_params = lambda _req: None
     proxy._wait_inflight_submits = lambda timeout=0.0: None
@@ -1360,6 +1363,7 @@ def test_non_supervised_publisher_timeout_skips_unbounded_join(monkeypatch):
 
 
 def test_nonleader_process_death_does_not_mask_rank_zero_death():
+    import os
     import subprocess
     import sys
 
@@ -1375,12 +1379,16 @@ def test_nonleader_process_death_does_not_mask_rank_zero_death():
     rank1 = subprocess.Popen([sys.executable, "-c", "pass"])
     monitor = WorkerProcessMonitor()
     try:
+        # In-process rank 0 cannot observe its own exit and must not trigger a deferred poll thread.
+        monitor.register([capture_worker_process_identity(0, os.getpid())])
+        assert not monitor.is_monitoring_rank(0)
         monitor.register(
             [
                 capture_worker_process_identity(0, rank0.pid),
                 capture_worker_process_identity(1, rank1.pid),
             ]
         )
+        assert monitor.is_monitoring_rank(0)
         rank1.wait(timeout=5)
         first_dead = monitor.find_dead_worker()
         assert first_dead is not None and first_dead.rank == 1
@@ -1962,7 +1970,7 @@ def test_supervised_frontend_rejects_unsupported_metadata_getters(session):
 
 @pytest.mark.parametrize("frontend_first", [True, False])
 def test_supervised_request_shm_reclaimed_in_both_shutdown_orders(session, frontend_first):
-    import numpy as np
+    import torch
 
     from tensorrt_llm.executor.request import GenerationRequest
     from tensorrt_llm.executor.utils import EngineDeadError, supervised_request_shm_token
@@ -2026,7 +2034,9 @@ def test_supervised_request_shm_reclaimed_in_both_shutdown_orders(session, front
             prompt_token_ids=[3, 4],
             sampling_params=SamplingParams(),
             multimodal_params=MultimodalParams(
-                multimodal_data={"image": {"pixel_values": np.zeros((300 * 1024,), dtype=np.uint8)}}
+                multimodal_data={
+                    "image": {"pixel_values": torch.zeros((300 * 1024,), dtype=torch.uint8)}
+                }
             ),
         )
         pending_req2 = proxy.submit(req2)
@@ -2079,7 +2089,7 @@ def test_supervised_abandon_ipc_dir_removal_preserves_request_shm_until_worker_e
     queued request SHM; the controller's deferred _sweep_after_exit callback
     reclaims the request SHM once rank 0's future completes.
     """
-    import numpy as np
+    import torch
 
     from tensorrt_llm.executor.request import GenerationRequest
     from tensorrt_llm.executor.utils import EngineDeadError, supervised_request_shm_token
@@ -2140,7 +2150,9 @@ def test_supervised_abandon_ipc_dir_removal_preserves_request_shm_until_worker_e
             prompt_token_ids=[3, 4],
             sampling_params=SamplingParams(),
             multimodal_params=MultimodalParams(
-                multimodal_data={"image": {"pixel_values": np.zeros((300 * 1024,), dtype=np.uint8)}}
+                multimodal_data={
+                    "image": {"pixel_values": torch.zeros((300 * 1024,), dtype=torch.uint8)}
+                }
             ),
         )
         pending_req2 = proxy.submit(req2)
@@ -2434,7 +2446,7 @@ def test_supervised_late_frontend_encode_after_controller_sweep_unlinks_unsent_s
     tmp_path, monkeypatch, external_dir
 ):
     """Late frontend encoding across controller teardown must unlink unsent SHM via pre_send_check."""
-    import numpy as np
+    import torch
 
     from tensorrt_llm.executor.request import GenerationRequest
     from tensorrt_llm.executor.utils import EngineDeadError, supervised_request_shm_token
@@ -2498,7 +2510,9 @@ def test_supervised_late_frontend_encode_after_controller_sweep_unlinks_unsent_s
         prompt_token_ids=[1, 2],
         sampling_params=SamplingParams(),
         multimodal_params=MultimodalParams(
-            multimodal_data={"image": {"pixel_values": np.zeros((300 * 1024,), dtype=np.uint8)}}
+            multimodal_data={
+                "image": {"pixel_values": torch.zeros((300 * 1024,), dtype=torch.uint8)}
+            }
         ),
     )
     fake_queue = SimpleNamespace(hmac_key=b"k" * 32)
