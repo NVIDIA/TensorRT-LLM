@@ -326,14 +326,35 @@ class RayGPUWorker(RpcWorkerMixin, BaseWorker):
         if torch.distributed.is_initialized(
         ) and torch.distributed.get_world_size() > 1:
             torch.distributed.barrier()
-        super().setup_engine()
+        setup_error: Optional[BaseException] = None
+        try:
+            super().setup_engine()
+        except BaseException as error:
+            setup_error = error
         collective = self._engine_uses_collective_shutdown()
         if torch.distributed.is_initialized(
         ) and torch.distributed.get_world_size() > 1:
-            gathered = [False] * torch.distributed.get_world_size()
-            torch.distributed.all_gather_object(gathered, collective)
-            collective = any(gathered)
+            gathered: list[Any] = [None] * torch.distributed.get_world_size()
+            try:
+                torch.distributed.all_gather_object(
+                    gathered, (setup_error is None, collective))
+            except BaseException:
+                self._collective_shutdown = collective
+                if setup_error is not None:
+                    raise setup_error
+                raise
+            collective = any(flag for _, flag in gathered)
+            failed_ranks = [
+                idx for idx, (ok, _) in enumerate(gathered) if not ok
+            ]
+        else:
+            failed_ranks = [] if setup_error is None else [0]
         self._collective_shutdown = collective
+        if setup_error is not None:
+            raise setup_error
+        if failed_ranks:
+            raise RuntimeError(
+                f"Worker setup_engine failed on peer rank(s): {failed_ranks}")
         return collective
 
     def enqueue_request(self,
@@ -477,8 +498,10 @@ class RayGPUWorker(RpcWorkerMixin, BaseWorker):
         if self.doing_shutdown:
             return
         agreed = getattr(self, "_collective_shutdown", None)
-        if not (bool(agreed) if agreed is not None else
-                uses_collective_shutdown(getattr(self, "llm_args", None))):
+        if not (bool(agreed) if agreed is not None else bool(
+                uses_collective_shutdown(getattr(self, "llm_args", None))
+                or getattr(getattr(self, "engine", None),
+                           "_peer_offload_session", None) is not None)):
             self._shutdown_rank_local()
             return
         self.doing_shutdown = True

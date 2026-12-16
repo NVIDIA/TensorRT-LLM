@@ -1084,12 +1084,12 @@ def _init_peer_offload_session(
             sleep_config=sleep_config,
             model_supported=model_supported,
         )
-    # Register startup rollback before mutating model/config attributes so any
-    # unexpected attachment failure still quarantines live IPC allocations safely.
-    if peer_offload_session is not None:
-        startup_cleanup.callback(
-            lambda s=peer_offload_session: (not peer_offload_transferred[
-                0]) and s.close_collective(collective_safe=False))
+        # Register startup rollback inside allocation_scope before post-stage
+        # memory queries or attribute mutations so any failure quarantines IPC safely.
+        if peer_offload_session is not None:
+            startup_cleanup.callback(
+                lambda s=peer_offload_session: (not peer_offload_transferred[
+                    0]) and s.close_collective(collective_safe=False))
     setattr(lm, "_peer_offload_negotiated", True)
     if mc is not None:
         setattr(mc, "_peer_offload_negotiated", True)
@@ -2087,6 +2087,8 @@ def _create_py_executor(
             # Originally, peft_cache_config might be mutated inside
             # create_py_executor_instance. Restore it here.
             peft_cache_config = py_executor.peft_cache_config
+            if peer_offload_session is not None:
+                py_executor._peer_offload_session = peer_offload_session
     except BaseException as error:
         # A failed warmup or capture leaves the donation with no owner that
         # would withdraw it before exit.
@@ -2215,6 +2217,8 @@ def _create_py_executor(
             with _startup_timer.phase("store_host_donor_late"):
                 _register_store_host_donor_late(py_executor, store_host_donor,
                                                 dist)
+        if peer_offload_session is not None:
+            peer_offload_session.check_fault(sync=True)
         if start_worker:
             _start_worker(py_executor, store_host_donor, _startup_timer,
                           creation_metrics)

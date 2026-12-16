@@ -325,9 +325,10 @@ def _quarantine_ipc_owners(bufs_list: list[PeerBuffers]) -> None:
         if bufs.transport == PeerTransport.IPC and isinstance(ka, IpcMemory):
             ka.open_ipc = False
             _RETAINED_IPC_OWNERS.append(ka)
+            bufs._keepalive = None
         else:
+            # Keep bufs._keepalive (e.g. TpMnnvlMemory) attached so the backing export stays mapped.
             _RETAINED_IPC_OWNERS.append(bufs)
-        bufs._keepalive = None
 
 
 def _close_peer_buffers_two_phase(
@@ -342,16 +343,22 @@ def _close_peer_buffers_two_phase(
 
     In collective teardown (``collective_safe=True``): closes peer IPC import handles on every
     rank (when ``local_ok=True``), votes on close success across the TP group so no rank frees an
-    export while a peer import remains open or a rank failed to drain, and frees local exports only
-    after unanimous confirmation. Any drain, vote, close, or free error quarantines all affected
-    owners in ``_RETAINED_IPC_OWNERS`` with ``open_ipc=False`` and raises.
+    export while a peer import remains open or a rank failed to drain, frees local exports only
+    after unanimous confirmation, and votes on the free outcome so ranks never diverge after
+    teardown/rollback. Any drain, vote, close, or free error quarantines all affected owners in
+    ``_RETAINED_IPC_OWNERS`` with ``open_ipc=False`` and raises.
     In non-collective/crash teardown (``collective_safe=False``): retains exported owners until
-    process exit with ``open_ipc=False`` so live peers never hit CUDA UB from freed IPC memory.
+    process exit with ``open_ipc=False`` so live peers never hit CUDA UB from freed IPC memory,
+    then re-raises ``local_error`` if present.
     """
     if not bufs_list:
+        if local_error is not None:
+            raise local_error
         return
     if not collective_safe:
         _quarantine_ipc_owners(bufs_list)
+        if local_error is not None:
+            raise local_error
         return
     from cuda.bindings import runtime as cudart
 
@@ -415,8 +422,11 @@ def _close_peer_buffers_two_phase(
         with IpcMemory._live_lock:
             IpcMemory._live.pop(id(ka), None)
     mnnvl_bufs.clear()
+    all_freed = all(dist.tp_allgather(not free_errors))
     if free_errors:
         raise RuntimeError(f"PeerOffload V2 export free failed: {'; '.join(free_errors)}")
+    if not all_freed:
+        raise RuntimeError("PeerOffload V2 export free failed on peer rank")
 
 
 if IS_CUTLASS_DSL_AVAILABLE:
@@ -1087,7 +1097,7 @@ class PeerOffloadV2Channel:
         self._closed = True
         self._drain_local()
         if retain_ipc and isinstance(self._keepalive, PeerBuffers):
-            _RETAINED_IPC_OWNERS.append(self._keepalive)
+            _quarantine_ipc_owners([self._keepalive])
         self._keepalive = None
 
     def _kernels(self) -> tuple[Any, Any, Any, Any]:
@@ -1207,6 +1217,9 @@ class PeerOffloadV2Channel:
             tensors.append(t if t.is_contiguous() else t.contiguous())
         bnd = bounds if bounds.is_contiguous() else bounds.contiguous()
         stream = self._sync_stream()
+        for t in tensors:
+            t.record_stream(stream)
+        bnd.record_stream(stream)
         target_send_ep = self.host_send_ep + 1
         wait_ack = bool(is_first and self.host_send_ep >= 4)
         self._multipart_open = not is_last
@@ -1296,6 +1309,8 @@ class PeerOffloadV2Channel:
         if not src.is_contiguous():
             raise ValueError("copy_if_ok requires a contiguous source tensor")
         stream = self._sync_stream()
+        dst.record_stream(stream)
+        src.record_stream(stream)
         ctas = min(self.push_ctas, max(1, (nbytes + 8191) // 8192))
         self._kernels()[3](
             dst.data_ptr(),
@@ -1322,6 +1337,7 @@ class PeerOffloadV2Channel:
             raise ValueError("ack_channel must be an open channel on the same CUDA device")
         sel = selections if selections.is_contiguous() else selections.contiguous()
         stream = self._sync_stream()
+        sel.record_stream(stream)
         target_send_ep = self.host_send_ep + 1
         wait_ack = self.host_send_ep >= 4
         self.host_send_ep += 1
@@ -1504,7 +1520,16 @@ class PeerOffloadV2Session:
             jit_ok = True
         except Exception as exc:  # noqa: BLE001 - collective rollback requires uniform vote
             logger.warning(f"[PeerOffloadV2] Startup setup/JIT failed on rank {r}: {exc}")
-        if not all(dist.tp_allgather(jit_ok)):
+        try:
+            all_jit_ok = all(dist.tp_allgather(jit_ok))
+        except BaseException:
+            for ch in (pay_ch, res_ch):
+                if ch is not None:
+                    ch._closed = True
+                    ch._keepalive = None
+            _quarantine_ipc_owners([pay_bufs, res_bufs])
+            raise
+        if not all_jit_ok:
             drain_ok = True
             drain_err: Optional[BaseException] = None
             for ch in (pay_ch, res_ch):
