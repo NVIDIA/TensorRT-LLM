@@ -323,6 +323,7 @@ def _create(
     if real_dense_manager:
         monkeypatch.setattr(DenseDwdpManager, "setup", lambda _self, _model: log.append("setup"))
     executor = py_executor_creator.create_py_executor(llm_args=llm_args, checkpoint_dir=None)
+    assert isinstance(executor, PyExecutor)
     executor._prime_dwdp()
     (manager,) = [executor.dense_dwdp_manager] if real_dense_manager else managers
     return log, manager

@@ -463,6 +463,58 @@ def test_fmha_paged_context_fp8_precompiled_without_jit_headers(tmp_path):
     torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
     reason="stage-256 cubins exist for SM100 / SM103",
 )
+def test_fmha_paged_context_fp8_precompiled_suppresses_autotuner_stdout(tmp_path):
+    """Precompiled FMHA runs in a fresh process must not emit FmhaAutoTuner INFO lines to stdout."""
+    tests_unittest_dir = pathlib.Path(__file__).resolve().parents[2]
+    check_code = (
+        "import torch, tensorrt_llm\n"
+        "from _torch.attention.test_fmha_paged_context_fp8 import (\n"
+        "    _HEAD_DIM, _MAX_REL_ERR, _SCALE_OUT, _make_case, _reference,\n"
+        ")\n"
+        "q_lens, kv_lens = [300, 77], [428, 77]\n"
+        "num_heads_q, num_heads_kv = 16, 1\n"
+        "q, pool, block_tables, seq_lens, cu_q, cu_kv, scale_bmm1, softmax_scale = _make_case(\n"
+        "    q_lens, kv_lens, num_heads_q, num_heads_kv\n"
+        ")\n"
+        "out = torch.empty(\n"
+        "    q.shape[0], num_heads_q * _HEAD_DIM, dtype=torch.bfloat16, device='cuda'\n"
+        ")\n"
+        "assert torch.ops.trtllm.fmha_paged_context_fp8(\n"
+        "    q, pool, block_tables, seq_lens, cu_q, cu_kv, out, scale_bmm1,\n"
+        "    torch.full((1,), _SCALE_OUT, dtype=torch.float32, device='cuda'),\n"
+        "    max(q_lens), max(kv_lens), _HEAD_DIM,\n"
+        ")\n"
+        "torch.cuda.synchronize()\n"
+        "ref = _reference(q, pool, block_tables, q_lens, kv_lens, softmax_scale) * _SCALE_OUT\n"
+        "got = out.view(-1, num_heads_q, _HEAD_DIM).float()\n"
+        "assert ((got - ref).norm() / ref.norm()).item() < _MAX_REL_ERR\n"
+        "print('FMHA_CUBIN_OK')\n"
+    )
+    check_env = os.environ.copy()
+    py_paths = [str(tests_unittest_dir)]
+    existing_py_path = check_env.get("PYTHONPATH", "")
+    if existing_py_path:
+        py_paths.extend(
+            entry for entry in existing_py_path.split(os.pathsep) if entry and entry not in py_paths
+        )
+    check_env["PYTHONPATH"] = os.pathsep.join(py_paths)
+    check_res = subprocess.run(
+        [sys.executable, "-c", check_code],
+        capture_output=True,
+        text=True,
+        cwd=str(tmp_path),
+        env=check_env,
+        timeout=120,
+    )
+    assert check_res.returncode == 0, check_res.stdout + check_res.stderr
+    assert "FMHA_CUBIN_OK" in check_res.stdout, check_res.stdout
+    assert "[FmhaAutoTuner.cpp:" not in check_res.stdout, check_res.stdout
+
+
+@pytest.mark.skipif(
+    torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    reason="stage-256 cubins exist for SM100 / SM103",
+)
 @pytest.mark.parametrize(
     "tokens_per_page,head_dim_per_stage_kv,ran",
     [(_TOKENS_PER_PAGE, _HEAD_DIM, True), (32, _HEAD_DIM, False), (_TOKENS_PER_PAGE, 128, False)],

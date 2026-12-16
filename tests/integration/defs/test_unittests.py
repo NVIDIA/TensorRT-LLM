@@ -235,6 +235,23 @@ def _parallel_config_key(case: str) -> str:
     return re.sub(r'\s+--ignore=\S+', '', case).strip()
 
 
+_CPU_THREAD_BUDGET_VARS = ("OMP_NUM_THREADS", "MKL_NUM_THREADS")
+
+
+def _cpu_worker_thread_env(num_workers: int) -> dict:
+    """Give each pytest-xdist worker an equal share of a CPU-only stage's threads.
+
+    CPU-only stages export their whole-core budget in ``OMP_NUM_THREADS`` and
+    ``MKL_NUM_THREADS``. The workers of one entry share that budget, so each
+    gets ``budget // num_workers`` threads, and at least one.
+    """
+    budget = os.environ.get(_CPU_THREAD_BUDGET_VARS[0])
+    if not budget:
+        return {}
+    per_worker = str(max(1, int(budget) // num_workers))
+    return {name: per_worker for name in _CPU_THREAD_BUDGET_VARS}
+
+
 def _stage_unittest_markexpr(markexpr: Optional[str],
                              stage_name: Optional[str]) -> Optional[str]:
     """The unittest mark expression for a CI stage.
@@ -493,6 +510,8 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
                 env["S3_SECRET_KEY"] = s3_secret_key
             if num_workers > 1:
                 env['TORCHINDUCTOR_COMPILE_THREADS'] = '1'
+                if gpu_name == "CPU":
+                    env.update(_cpu_worker_thread_env(num_workers))
             llm_venv.run_cmd(
                 cmd,
                 cwd=test_root,

@@ -25,6 +25,7 @@ _VISUAL_GEN_SERVICES = {
     "models.modeling.BaseDiffusionModel",
     "output.CudaPhaseTimer",
     "output.PipelineOutput",
+    "parallel.ulysses_peer_write.UlyssesPeerWrite",
     "pipeline.BasePipeline",
     "pipeline.ExtraParamSchema",
     "pipeline.RefSlotSpec",
@@ -88,6 +89,8 @@ _H3_PROVIDERS = {
 }
 _CATALOG_PROVIDERS = {
     "attention/flash_attention_4.py": {
+        f"{_TORCH}.cute_dsl_utils.FA_DISABLE_2CTA_ENV",
+        f"{_TORCH}.cute_dsl_utils.fa4_import_with_2cta_off",
         f"{_TORCH}.cute_dsl_utils.load_flash_attn_cute_forward",
     },
     "attention/trtllm_context_attention.py": {"tensorrt_llm.bindings.internal.thop.run_context"},
@@ -118,8 +121,8 @@ _CATALOG_PROVIDERS = {
         f"{_PRIMTS}.BlockSparseTSWrapper",
         f"{_PRIMTS}.SageAttentionConfig",
         f"{_PRIMTS}.SageAttentionParams",
-        f"{_PRIMTS}._block_sparse.config._validate_block_sparse_static_profile",
-        f"{_PRIMTS}.sage.config._validate_int8_qk_device",
+        f"{_PRIMTS}.variants.block_sparse.config.validate_block_sparse_static_profile",
+        f"{_PRIMTS}.variants.sage.config.validate_int8_qk_device",
         f"{_TORCH}.attention.kernels.sage_quant.sage_quantize",
     },
 }

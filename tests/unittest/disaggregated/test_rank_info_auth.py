@@ -46,6 +46,8 @@ def _make_receiver() -> Receiver:
     # receiver shut down so its destructor can safely run during any later test.
     receiver._sessions_lock = threading.Lock()
     receiver._shutdown = True
+    receiver._sender_ep_instance_map = {}
+    receiver._registrations = {}
     return receiver
 
 
@@ -104,6 +106,7 @@ def test_rank_info_server_accepts_once_with_valid_tag():
     server._handle_rank_info_request(b"client", request)
     server._messenger.send.assert_called_once_with([b"client", b"rank-info"])
 
+    assert isinstance(server._messenger, Mock)
     server._messenger.reset_mock()
     server._handle_rank_info_request(b"client", request)
     server._messenger.send.assert_called_once_with([b"client", MessageType.AUTHENTICATION_ERROR])
@@ -135,14 +138,16 @@ def test_receiver_rejects_pre_recovery_protocol_before_registration() -> None:
     receiver._rank_info_auth_key = None
     receiver._incompatible_peers = {}
     receiver._extract_info_endpoint = Mock(return_value=_ENDPOINT)
-    receiver._should_register_peer = Mock(return_value=True)
     receiver._registrar = Mock()
     receiver._get_or_connect_dealer = Mock()
     messenger = Mock()
     messenger.receive.return_value = [msgpack.packb({"protocol_version": 3})]
 
     with patch(f"{_TRANSFER_MODULE}.ZMQMessenger", return_value=messenger):
-        with pytest.raises(PeerIncompatibleError, match="local=4, peer=3"):
+        with pytest.raises(
+            PeerIncompatibleError,
+            match=f"local={NATIVE_TRANSFER_PROTOCOL_VERSION}, peer=3",
+        ):
             receiver._get_sender_info(Mock())
 
     assert _ENDPOINT in receiver._incompatible_peers
@@ -156,9 +161,7 @@ def test_receiver_rank_info_exchange(key):
     receiver._rank_info_timeout_s = 60.0
     receiver._rank_info_auth_key = key
     receiver._incompatible_peers = {}
-    receiver._sender_ep_instance_map = {}
     receiver._extract_info_endpoint = Mock(return_value=_ENDPOINT)
-    receiver._should_register_peer = Mock(return_value=True)
     receiver._registrar = Mock()
     sender_info = Mock(sender_endpoints=[], protocol_version=NATIVE_TRANSFER_PROTOCOL_VERSION)
     messenger = Mock()
@@ -221,6 +224,7 @@ def test_full_cache_preserves_live_challenges():
     with patch(f"{_TRANSFER_MODULE}._RANK_INFO_CHALLENGE_CACHE_SIZE", 1):
         server._handle_rank_info_request(b"client", [MessageType.REQUEST_INSTANCE_INFO])
         pending = server._rank_info_auth_challenges[b"client"]
+        assert isinstance(server._messenger, Mock)
         server._messenger.reset_mock()
         server._handle_rank_info_request(b"other", [MessageType.REQUEST_INSTANCE_INFO])
         server._messenger.send.assert_called_once_with([b"other", MessageType.AUTHENTICATION_ERROR])
@@ -291,7 +295,6 @@ def test_receiver_reports_full_cache_as_busy_not_version_mismatch():
     receiver._rank_info_timeout_s = 60.0
     receiver._incompatible_peers = {}
     receiver._extract_info_endpoint = Mock(return_value=_ENDPOINT)
-    receiver._should_register_peer = Mock(return_value=True)
     messenger = Mock()
     messenger.receive.return_value = [MessageType.AUTHENTICATION_ERROR]
     with patch(f"{_TRANSFER_MODULE}.ZMQMessenger", return_value=messenger):
@@ -338,7 +341,6 @@ def test_receiver_rejects_mismatched_authentication_modes(key, reply):
     receiver._rank_info_auth_key = key
     receiver._incompatible_peers = {}
     receiver._extract_info_endpoint = Mock(return_value=_ENDPOINT)
-    receiver._should_register_peer = Mock(return_value=True)
     messenger = Mock()
     messenger.receive.return_value = reply
     with (
@@ -384,9 +386,9 @@ def test_rank_info_admission_waits_for_asymmetric_receive_fences(
         tc._ever_had_recv_session = False
         tc._validate_bridge_req = Mock(return_value=True)
         tc._start_async_receive = Mock()
-        tc._transfer_worker = Mock()
+        tc._transfer_worker = Mock(begin_rank_info=Mock(return_value=None))
         if rank == rejected_rank:
-            tc._transfer_worker.prepare_rank_info.side_effect = error_type("peer rejected")
+            tc._transfer_worker.begin_rank_info.side_effect = error_type("peer rejected")
         req = SimpleNamespace(
             py_request_id=7,
             request_id=7,
@@ -423,11 +425,11 @@ def test_rank_info_admission_waits_for_asymmetric_receive_fences(
         poll_both()
         for tc in transceivers:
             tc._start_async_receive.assert_not_called()
-        transceivers[0]._transfer_worker.prepare_rank_info.assert_called_once()
-        transceivers[1]._transfer_worker.prepare_rank_info.assert_not_called()
+        transceivers[0]._transfer_worker.begin_rank_info.assert_called_once()
+        transceivers[1]._transfer_worker.begin_rank_info.assert_not_called()
         # A duplicate local dispatch also must not enter a collective or redo admission.
         transceivers[0].request_and_receive_async(requests[0])
-        transceivers[0]._transfer_worker.prepare_rank_info.assert_called_once()
+        transceivers[0]._transfer_worker.begin_rank_info.assert_called_once()
         assert histories == [[tuple, list], [tuple, list]]
 
         fences[1].query.return_value = True
@@ -584,6 +586,89 @@ def test_cancel_pending_rank_info_admission_does_not_publish():
     assert tc.cancel_request(req)
     assert tc._poll_rank_info_admissions([]) == ([], [])
     tc._start_async_receive.assert_not_called()
+
+
+@pytest.mark.parametrize("last_waiter", ["cancel", "shutdown", "timeout"])
+def test_shared_rank_info_handshake_survives_one_cancellation(last_waiter: str) -> None:
+    receiver = _make_receiver()
+    receiver._rank_info_auth_key = _AUTH_KEY
+    receiver._rank_info_timeout_s = 1.0
+    receiver._incompatible_peers = {}
+    tc = object.__new__(KvCacheTransceiverV2)
+    tc._init_receive_cancellation_state()
+    tc._pending_rank_info_admissions = {}
+    tc._recv_reqs, tc._send_reqs = {}, {}
+    tc._wait_reqs, tc._send_sessions, tc._recv_sessions = {}, {}, {}
+    tc._gen_allgather = lambda vote: [vote, vote]
+    tc._transfer_worker = object.__new__(TransferWorker)
+    tc._transfer_worker._receiver = receiver
+    tc._start_async_receive = Mock()
+    tc._validate_bridge_req = Mock(return_value=True)
+    first, second = [
+        SimpleNamespace(
+            py_request_id=rid,
+            request_id=rid,
+            py_disaggregated_params=DisaggregatedParams(ctx_info_endpoint=_ENDPOINT),
+            set_kv_cache_transfer_start=Mock(),
+        )
+        for rid in (7, 8)
+    ]
+    dealer = Mock()
+    dealer.receive.side_effect = TimeoutError()
+    with (
+        patch(f"{_TRANSFER_MODULE}.ZMQMessenger", return_value=dealer),
+        patch(f"{_TRANSFER_MODULE}.time") as clock,
+    ):
+        clock.monotonic.return_value = 100.0
+        tc.request_and_receive_async(first)
+        tc.request_and_receive_async(second)
+        assert tc._poll_rank_info_admissions([]) == ([], [])
+        dealer.send.assert_called_once_with([MessageType.REQUEST_INSTANCE_INFO])
+        assert tc.cancel_request(first)
+        dealer.stop.assert_not_called()
+        if last_waiter == "cancel":
+            assert tc.cancel_request(second)
+        elif last_waiter == "shutdown":
+            tc._close_sessions_for_shutdown()
+        else:
+            clock.monotonic.return_value = 101.0
+            assert tc._poll_rank_info_admissions([]) == ([], [8])
+            assert second.state == LlmRequestState.DISAGG_TRANS_ERROR
+
+    dealer.stop.assert_called_once_with()
+    assert not tc._pending_rank_info_admissions
+    assert not receiver._registrations
+    assert not receiver._incompatible_peers
+    tc._start_async_receive.assert_not_called()
+
+
+def test_agent_recovery_invalidates_local_success_before_peer_vote() -> None:
+    receiver = _make_receiver()
+    receiver._incompatible_peers = {}
+    receiver._rank_info_auth_key = _AUTH_KEY
+    receiver._rank_info_timeout_s = 10.0
+    receiver._sender_ep_instance_map[_ENDPOINT] = Mock()
+    tc = object.__new__(KvCacheTransceiverV2)
+    tc._init_receive_cancellation_state()
+    tc._agent_recovery = True
+    tc._transfer_worker = object.__new__(TransferWorker)
+    tc._transfer_worker._receiver = receiver
+    tc._start_async_receive = Mock()
+    req = SimpleNamespace(py_disaggregated_params=DisaggregatedParams(ctx_info_endpoint=_ENDPOINT))
+    tc._pending_rank_info_admissions = {7: (req, None)}
+    remote = {}
+    tc._gen_allgather = lambda local: [local, ([], remote)]
+    assert tc._poll_rank_info_admissions([]) == ([], [])
+
+    receiver._sender_ep_instance_map.clear()
+    remote[7] = None
+    dealer = Mock()
+    dealer.receive.side_effect = [TimeoutError(), [MessageType.AUTHENTICATION_ERROR]]
+    with patch(f"{_TRANSFER_MODULE}.ZMQMessenger", return_value=dealer):
+        assert tc._poll_rank_info_admissions([]) == ([], [])
+        assert tc._poll_rank_info_admissions([]) == ([], [7])
+    tc._start_async_receive.assert_not_called()
+    dealer.stop.assert_called_once_with()
 
 
 @pytest.mark.parametrize("prior_start_failure", [False, True])
@@ -782,7 +867,6 @@ def test_rank_info_timeout_uses_one_deadline_and_closes_socket(after_challenge):
     receiver._rank_info_auth_key = _AUTH_KEY
     receiver._incompatible_peers = {}
     receiver._extract_info_endpoint = Mock(return_value=_ENDPOINT)
-    receiver._should_register_peer = Mock(return_value=True)
     messenger = Mock()
     messenger.receive.side_effect = (
         [[MessageType.AUTHENTICATION_CHALLENGE, b"n" * 32], TimeoutError()]

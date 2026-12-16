@@ -262,6 +262,7 @@ class GenerationResultBase:
         # is permanently failed: result()/aresult()/_exception() re-raise it on
         # every subsequent call instead of looking successful.
         self._terminal_error: Optional[BaseException] = None
+        self._prompt_logprob_tail_id: int | None = None
         self._aborted = False
         # Per-output string stop reasons matched during detokenization.
         self._str_stopped_outputs: Dict[int, str] = {}
@@ -269,11 +270,17 @@ class GenerationResultBase:
         self.candidate_metrics: list[dict] = []
         self.candidate_metric_records: list[PerfMetricsRecord] = []
         self.trace_headers: Optional[dict[str, str]] = None
-        # Multi-beam search does not report logprobs incrementally: each response
-        # carries the full list, so it is sliced against _last_logprobs_len rather
-        # than appended wholesale.
-        self._logprobs_reported_cumulatively = (sampling_params.use_beam_search
-                                                and sampling_params.best_of > 1)
+        # Multi-beam search (including variable-width schedules that widen
+        # beyond 1 via beam_width_array, matching C++ checkBeamWidthArray)
+        # reports tokens/logprobs cumulatively rather than incrementally.
+        beam_width_array = getattr(sampling_params, "beam_width_array", None)
+        base_beam_width = (sampling_params.best_of
+                           if sampling_params.use_beam_search else 1)
+        effective_beam_width = max(
+            base_beam_width,
+            max(beam_width_array) if beam_width_array else 1,
+        )
+        self._logprobs_reported_cumulatively = effective_beam_width > 1
 
         if has_event_loop():
             self.aqueue = AsyncQueue()
@@ -490,6 +497,13 @@ class GenerationResultBase:
         # prompt logprobs handling
         if logprobs_result and logprobs_result.prompt is not None:
             output.prompt_logprobs = logprobs_result.prompt
+        # The last prompt row targets the first generated token, even when
+        # a stop sequence later hides it from the visible completion.
+        if (seq_idx == 0 and output.prompt_logprobs
+                and self._prompt_logprob_tail_id is None):
+            idx = output._wire_prompt_len + len(decoder_output_prefix)
+            if idx < len(output.token_ids):
+                self._prompt_logprob_tail_id = output.token_ids[idx]
         # Generation logprobs are computed by the sampler.
         if has_sampler_outputs and (log_probs :=
                                     response_tensors.log_probs) is not None:
@@ -1011,12 +1025,16 @@ class GenerationResultBase:
             if output.prompt_logprobs and prompt_token_ids:
                 try:
                     prompt_lps = []
-                    for i, entry in enumerate(output.prompt_logprobs):
-                        if i >= len(prompt_token_ids):
+                    # Each row predicts the next token. The last row
+                    # predicts the first token that the engine generates.
+                    for pos, entry in enumerate(output.prompt_logprobs, 1):
+                        if pos > len(prompt_token_ids):
                             break
-                        token_id = prompt_token_ids[i]
                         if isinstance(entry, dict):
-                            if token_id in entry:
+                            token_id = (prompt_token_ids[pos]
+                                        if pos < len(prompt_token_ids) else
+                                        self._prompt_logprob_tail_id)
+                            if token_id is not None and token_id in entry:
                                 lp_obj = entry[token_id]
                                 lp = lp_obj.logprob if hasattr(
                                     lp_obj, 'logprob') else float(lp_obj)
@@ -1028,7 +1046,7 @@ class GenerationResultBase:
                         ppl = math.exp(-mean_lp)
                         if math.isfinite(ppl):
                             metrics_stats[MetricNames.PREFILL_PERPLEXITY] = ppl
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, OverflowError):
                     logger.debug("Failed to compute prefill perplexity:\n"
                                  f"{traceback.format_exc()}")
 
@@ -1260,8 +1278,8 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
 
             can_decode_incrementally = (
                 hasattr(self.tokenizer, 'decode_incrementally')
-                and self._streaming
-                and not self.sampling_params.use_beam_search)
+                and self._streaming and not self.sampling_params.use_beam_search
+                and not self._logprobs_reported_cumulatively)
             for seq_idx, beam_output in enumerate(self._outputs):
                 output_key = id(beam_output)
                 if (not self.sampling_params.use_beam_search

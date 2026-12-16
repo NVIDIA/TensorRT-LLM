@@ -967,6 +967,28 @@ def test_standalone_encoder_uses_its_replica_mapping(size):
 
 
 @pytest.mark.cpu_only
+def test_standalone_encoder_checks_ulysses_support_before_construction():
+    config = ModelConfig(
+        pretrained_config=SimpleNamespace(architectures=["TestVisionModel"]),
+        mm_encoder_only=True,
+        mapping=Mapping(world_size=2, cp_size=2, cp_config={"cp_type": "ULYSSES"}),
+        multimodal_config=MultimodalConfig(),
+    )
+    tower = MagicMock(spec=torch.nn.Module)
+    with patch(
+        "tensorrt_llm._torch.models.modeling_auto.get_registered_vision_encoder",
+        return_value=(tower, None),
+    ):
+        with pytest.raises(ValueError, match="does not support Ulysses context parallelism"):
+            AutoModelForCausalLM.from_config(config)
+        tower.assert_not_called()
+
+        tower.supports_cp_ulysses = True
+        assert AutoModelForCausalLM.from_config(config) is tower.return_value
+        tower.assert_called_once_with(config, None)
+
+
+@pytest.mark.cpu_only
 def test_encoder_dp_does_not_revalidate_nested_text_submodels():
     config = ModelConfig(multimodal_config=MultimodalConfig(encoder_data_parallel_size=2))
     with (
@@ -1007,17 +1029,20 @@ def test_registered_multimodal_breakable_cuda_graph_support() -> None:
     from _torch.helpers import check_breakable_prefill_startup, make_stand_in_multimodal_model
 
     from tensorrt_llm._torch.models._arch_index import MODEL_ARCH_TO_MODULE
+    from tensorrt_llm._torch.models.modeling_musespark_open import MuseSparkOpenForCausalLM
     from tensorrt_llm._torch.models.modeling_utils import (
         DecoderModelForCausalLM,
         get_registered_model_class,
     )
 
+    # A decoder without an architecture registration of its own is given as its class.
     expected_decoders = {
         "Cosmos3EdgeForConditionalGeneration": "Cosmos3EdgeForCausalLM",
         "Cosmos3ForConditionalGeneration": "Qwen3ForCausalLM",
         "Exaone4_5_ForConditionalGeneration": "Exaone4ForCausalLM",
         "Gemma4ForConditionalGeneration": "Gemma4ForCausalLM",
         "Gemma4UnifiedForConditionalGeneration": "Gemma4ForCausalLM",
+        "MuseSparkForConditionalGeneration": MuseSparkOpenForCausalLM,
         "NemotronH_Nano_Omni_Reasoning_V3": "NemotronHForCausalLM",
         "NemotronH_Nano_VL_V2": "NemotronHForCausalLM",
         "NemotronH_Omni_Reasoning_V3": "NemotronHForCausalLM",
@@ -1041,7 +1066,9 @@ def test_registered_multimodal_breakable_cuda_graph_support() -> None:
             with pytest.raises(ValueError, match=f"does not support {model.__name__}"):
                 check_breakable_prefill_startup(wrapper)
             continue
-        decoder = get_registered_model_class(expected_decoders[arch])
+        decoder = expected_decoders[arch]
+        if isinstance(decoder, str):
+            decoder = get_registered_model_class(decoder)
         assert decoder is not None, arch
         wrapper = make_stand_in_multimodal_model(model, decoder, torch.nn.Identity())
         check_breakable_prefill_startup(wrapper)

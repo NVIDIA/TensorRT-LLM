@@ -944,6 +944,10 @@ def pytest_runtest_makereport(
 
 @pytest.fixture(autouse=True)
 def _let_go_of_what_the_test_kept(request: pytest.FixtureRequest) -> Iterator[None]:
+    yield from _release_retained(request.node.stash)
+
+
+def _release_retained(stash: pytest.Stash) -> Iterator[None]:
     """Free and drop the test's additions to the lender's keep list. A test that never imported
     the lender kept nothing, and one that added nothing needs no collection: no finalizer adds
     to it or drops from it."""
@@ -951,7 +955,7 @@ def _let_go_of_what_the_test_kept(request: pytest.FixtureRequest) -> Iterator[No
     before = lender._retained() if lender is not None else ()
     yield
     # Failure tracebacks can still hold native caches that write into these retained buffers.
-    if request.node.stash.get(_FAILED_TEST, False):
+    if stash.get(_FAILED_TEST, False):
         return
     lender = sys.modules.get(f"{_SHARING}._lender")
     if lender is None:
@@ -976,7 +980,8 @@ def retained_cleanup() -> Callable[[bool], Iterator[None]]:
     """A fresh teardown generator for tests of the autouse cleanup itself."""
 
     def start(failed: bool = False) -> Iterator[None]:
-        request = SimpleNamespace(node=SimpleNamespace(stash={_FAILED_TEST: failed}))
-        return _let_go_of_what_the_test_kept.__wrapped__(request)
+        stash = pytest.Stash()
+        stash[_FAILED_TEST] = failed
+        return _release_retained(stash)
 
     return start

@@ -110,13 +110,19 @@ def triton_fp8_quantize_1x128(
     M_BLOCK = 128
     grid = (triton.cdiv(k, K_BLOCK), triton.cdiv(m, M_BLOCK), 1)
 
+    input_row_stride, input_col_stride = input.stride()
+    output_row_stride, output_col_stride = output.stride()
+    scale_group_stride, scale_row_stride = output_scale.stride()
     _fp8_1x128_quantize_kernel[grid](
         input,
-        *input.stride(),
+        input_row_stride,
+        input_col_stride,
         output,
-        *output.stride(),
+        output_row_stride,
+        output_col_stride,
         output_scale,
-        *output_scale.stride(),
+        scale_group_stride,
+        scale_row_stride,
         m,
         k,
         fp8_max,
