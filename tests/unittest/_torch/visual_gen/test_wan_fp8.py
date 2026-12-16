@@ -1001,8 +1001,8 @@ def test_post_load_weights_always_plans_block_fusions(monkeypatch, fuses, lossy_
     model = _tiny_model(lossy_attention=lossy_attention)
     with patch.object(trtllm_logger, "warning") as warning:
         model.post_load_weights()
-    # With the lossy key, a first pass without it finds out whether any block can fuse.
-    assert planned[-2:] == [lossy_attention] * 2
+    # One planning pass per block, with no extra probe.
+    assert planned == [lossy_attention] * len(model.blocks)
     ignored = [
         call
         for call in warning.call_args_list
@@ -1108,14 +1108,28 @@ def test_cross_attention_q_amax_file(tmp_path, monkeypatch) -> None:
     missing layer and an empty path leave the bound-derived scale; without
     enable_fp8_lossy_attention the file is unused."""
     assert load_cross_attention_q_amax("") == {}
-    seen = {}
+    both = ["blocks.0.attn2", "blocks.1.attn2"]
+    planned, seen = [], {}
     fuses = {"blocks": True}
 
     def plan(self, log=False, cross_attention_q_amax=None, lossy_attention=False):
-        seen[self.attn2.module_name] = cross_attention_q_amax
+        planned.append(self.attn2.module_name)
+        self._fp8_block = fuses["blocks"]
+        if fuses["blocks"] and lossy_attention:
+            self.attn2._fp8_q_descale = torch.ones(1)  # static-FP8 cross-attention is on
         return fuses["blocks"]
 
+    def enable(self, q_amax=None):
+        seen[self.module_name] = q_amax
+        return True
+
     monkeypatch.setattr(WanBlock, "plan_fp8_fusions", plan)
+    monkeypatch.setattr(Attention, "enable_fp8_cross_attention", enable)
+
+    def assert_unfused(model):
+        assert not model._fused_output_modulation
+        for block in model.blocks:
+            assert not block._fp8_block and not block.attn2.static_fp8_cross_attention
 
     # Without enable_fp8_lossy_attention the file is not read (a missing file does not fail the
     # load) and a warning says so.
@@ -1123,7 +1137,7 @@ def test_cross_attention_q_amax_file(tmp_path, monkeypatch) -> None:
     model.model_config.extra_attrs["fp8_cross_attention_q_amax"] = str(tmp_path / "missing.json")
     with patch.object(trtllm_logger, "warning") as warning:
         model.post_load_weights()
-    assert seen == {"blocks.0.attn2": None, "blocks.1.attn2": None}
+    assert planned == both and seen == {}
     assert any(
         "enable_fp8_lossy_attention is off" in str(call.args[0]) for call in warning.call_args_list
     )
@@ -1132,10 +1146,12 @@ def test_cross_attention_q_amax_file(tmp_path, monkeypatch) -> None:
     path.write_text(json.dumps({"margin": 1.5, "amax": {"blocks.0.attn2": 4.0}}))
     assert load_cross_attention_q_amax(str(path)) == {"blocks.0.attn2": 6.0}
 
+    # Each block is planned once; the calibrated maximum then reaches the layer it names.
+    planned.clear()
     model = _tiny_model(lossy_attention=True)
     model.model_config.extra_attrs["fp8_cross_attention_q_amax"] = str(path)
     model.post_load_weights()
-    assert seen == {"blocks.0.attn2": 6.0, "blocks.1.attn2": None}
+    assert planned == both and seen == {"blocks.0.attn2": 6.0}
 
     path.write_text(json.dumps({"margin": 0.5, "amax": {}}))
     with pytest.raises(ValueError, match="margin"):
@@ -1166,18 +1182,23 @@ def test_cross_attention_q_amax_file(tmp_path, monkeypatch) -> None:
     path.write_text(json.dumps({"amax": {"blocks.0.attn2": 16.0}}))
     assert load_cross_attention_q_amax(str(path)) == {"blocks.0.attn2": 16.0}
 
-    # A name of this transformer that is none of its layers fails the load.
+    # A name of this transformer that is none of its layers fails the load, after one planning
+    # pass per block, and leaves every block unfused.
     path.write_text(json.dumps({"amax": {"blocks.0.attn2": 4.0, "blocks.7.attn2": 4.0}}))
+    planned.clear()
+    seen.clear()
     with pytest.raises(ValueError, match="blocks.7.attn2"):
         model.post_load_weights()
+    assert planned == both and seen == {}
+    assert_unfused(model)
 
     # Names of another transformer match no layer here: the bound scale everywhere, with a warning.
     path.write_text(json.dumps({"amax": {"transformer_2.blocks.0.attn2": 4.0}}))
     monkeypatch.setattr(model.model_config, "component_name", "transformer")
-    seen.clear()
+    planned.clear()
     with patch.object(trtllm_logger, "warning") as warning:
         model.post_load_weights()
-    assert seen == {"blocks.0.attn2": None, "blocks.1.attn2": None}
+    assert planned == both and seen == {}
     assert any("match" in str(call.args[0]) for call in warning.call_args_list)
 
     # The calibration is read only when a block can use it: a missing file is an error for a
@@ -1185,7 +1206,12 @@ def test_cross_attention_q_amax_file(tmp_path, monkeypatch) -> None:
     model = _tiny_model(lossy_attention=True)
     model.model_config.extra_attrs["fp8_cross_attention_q_amax"] = str(tmp_path / "missing.json")
     fuses["blocks"] = False
+    planned.clear()
     model.post_load_weights()
+    assert planned == both and seen == {}
     fuses["blocks"] = True
+    planned.clear()
     with pytest.raises(FileNotFoundError):
         model.post_load_weights()
+    assert planned == both
+    assert_unfused(model)

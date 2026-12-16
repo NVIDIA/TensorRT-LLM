@@ -1321,7 +1321,30 @@ class WanTransformer3DModel(BaseDiffusionModel):
         if not token_sharded:  # per-token AdaLN kernels stay off on token shards
             x = self._pertoken_adaln_runtime.prepare(x, temb_proj)
 
-        x = self._run_blocks(x, encoder_hidden_states, temb_proj, freqs_cos, freqs_sin, timestep)
+        # Transformer blocks (attention handles distributed communication internally). Between
+        # two static-FP8 blocks the FFN residual of the first runs in the AdaLN1 pass of the second.
+        # Each result is unpacked and its holders deleted at once, so the last block's output tuple
+        # and the previous FFN residual (a bf16 [B, S, hidden] tensor each) are not kept alive
+        # through the remaining blocks and proj_out.
+        handoff = self._ffn_residual_handoff(temb_proj, x.shape[0])
+        ffn_residual = None
+        for idx, block in enumerate(self.blocks):
+            block_kwargs = {}
+            if ffn_residual is not None:
+                block_kwargs["ffn_residual"] = ffn_residual
+            if handoff[idx]:
+                block_kwargs["defer_ffn_residual"] = True
+            out = block(
+                x,
+                encoder_hidden_states,
+                temb_proj,
+                freqs_cos,
+                freqs_sin,
+                timestep=timestep,
+                **block_kwargs,
+            )
+            x, ffn_residual = out if isinstance(out, tuple) else (out, None)
+            del out, block_kwargs
 
         # All-gather sequence from all ranks: [B, S/P] -> [B, S] (no-op when inactive).
         x = self.sharder.gather(x, dim=1)
@@ -1343,40 +1366,6 @@ class WanTransformer3DModel(BaseDiffusionModel):
             x = x.to(hidden_states.dtype)
 
         return self.unpatchify(self.proj_out(x), original_shape)
-
-    def _run_blocks(
-        self,
-        x: torch.Tensor,
-        encoder_hidden_states: torch.Tensor,
-        temb_proj: torch.Tensor,
-        freqs_cos: torch.Tensor,
-        freqs_sin: torch.Tensor,
-        timestep: Optional[torch.Tensor],
-    ) -> torch.Tensor:
-        """Transformer blocks (attention handles distributed communication internally). Between
-        two static-FP8 blocks the FFN residual of the first runs in the AdaLN1 pass of the second.
-        Returns only the final ``x``: the loop's locals (the last block's output tuple and the
-        previous FFN residual, a bf16 [B, S, hidden] tensor each) die with this frame instead of
-        staying alive through the output projection."""
-        handoff = self._ffn_residual_handoff(temb_proj, x.shape[0])
-        ffn_residual = None
-        for idx, block in enumerate(self.blocks):
-            block_kwargs = {}
-            if ffn_residual is not None:
-                block_kwargs["ffn_residual"] = ffn_residual
-            if handoff[idx]:
-                block_kwargs["defer_ffn_residual"] = True
-            out = block(
-                x,
-                encoder_hidden_states,
-                temb_proj,
-                freqs_cos,
-                freqs_sin,
-                timestep=timestep,
-                **block_kwargs,
-            )
-            x, ffn_residual = out if isinstance(out, tuple) else (out, None)
-        return x
 
     def _modulate_output(
         self, x: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor, out_dtype: torch.dtype
@@ -1515,25 +1504,11 @@ class WanTransformer3DModel(BaseDiffusionModel):
                 "fp8_cross_attention_q_amax is set but enable_fp8_lossy_attention is off; "
                 "the calibrated maxima are unused."
             )
-        # Read the calibration only when a block can use it: a bad file stays an error there, and
-        # a checkpoint without fusable blocks just ignores the key.
-        q_amax = {}
-        if lossy_attention and any(
-            isinstance(block, WanBlock) and block.plan_fp8_fusions(log=False)
-            for block in self.blocks
-        ):
-            q_amax = load_cross_attention_q_amax(q_amax_path)
-        self._plan_fp8_block_fusions(q_amax, q_amax_path, lossy_attention)
+        self._plan_fp8_block_fusions(q_amax_path, lossy_attention)
 
-    def _plan_fp8_block_fusions(
-        self, q_amax: Dict[str, float], q_amax_path: str, lossy_attention: bool
-    ) -> None:
-        """Plan the static-FP8 fusions of every WanBlock and log which blocks run fused.
-        ``lossy_attention`` adds the lossy attention steps (enable_fp8_lossy_attention), with
-        ``q_amax`` the calibrated cross-attention Q maxima read from ``q_amax_path``."""
-        # With a component name, names under "<component>." must be one of this transformer's
-        # cross-attention layers and other names belong to other transformers; without one,
-        # every name must be a layer here.
+    def _check_q_amax_names(self, q_amax: Dict[str, float], q_amax_path: str) -> None:
+        """Every calibrated name must be one of this transformer's cross-attention layers; with a
+        component name, names under other components' prefixes belong to other transformers."""
         component = self.model_config.component_name
         layer_names = {
             block.attn2.module_name for block in self.blocks if isinstance(block, WanBlock)
@@ -1554,12 +1529,15 @@ class WanTransformer3DModel(BaseDiffusionModel):
                 "this transformer's cross-attention layers (e.g. "
                 f"{min(layer_names, default='none')}); every layer uses the RMSNorm bound."
             )
+
+    def _plan_fp8_block_fusions(self, q_amax_path: str, lossy_attention: bool) -> None:
+        """Plan the static-FP8 fusions of every WanBlock once and log which blocks run fused.
+        ``lossy_attention`` adds the lossy attention steps (enable_fp8_lossy_attention). Their
+        cross-attention Q scale comes from the RMSNorm bound; the calibrated maxima in
+        ``q_amax_path`` replace it afterwards, and the file is read only when a fused block can
+        use it. A bad calibration leaves every block unfused."""
         planned = [
-            isinstance(block, WanBlock)
-            and block.plan_fp8_fusions(
-                cross_attention_q_amax=q_amax.get(block.attn2.module_name),
-                lossy_attention=lossy_attention,
-            )
+            isinstance(block, WanBlock) and block.plan_fp8_fusions(lossy_attention=lossy_attention)
             for block in self.blocks
         ]
         wan_blocks = [
@@ -1592,6 +1570,20 @@ class WanTransformer3DModel(BaseDiffusionModel):
             )
             return
         static_q = [block for block in fused_blocks if block.attn2.static_fp8_cross_attention]
+        q_amax: Dict[str, float] = {}
+        if static_q and q_amax_path != "":
+            try:
+                q_amax = load_cross_attention_q_amax(q_amax_path)
+                self._check_q_amax_names(q_amax, q_amax_path)
+                for block in static_q:
+                    if block.attn2.module_name in q_amax:
+                        block.attn2.enable_fp8_cross_attention(q_amax[block.attn2.module_name])
+            except Exception:
+                for block in self.blocks:
+                    if isinstance(block, WanBlock):
+                        block._disable_fp8_fusions()
+                self._fused_output_modulation = False
+                raise
         calibrated = [block for block in static_q if block.attn2.module_name in q_amax]
         logger.info(
             f"Wan static-FP8 cross-attention on {len(static_q)} of {len(fused_blocks)} "
