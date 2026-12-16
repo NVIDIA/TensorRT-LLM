@@ -28,6 +28,12 @@ package: their `jenkins/L0_Test.groovy` stage tables are read as text (regex, ne
 executed) and converted to the JSON stage-config shape, so today's rules are tested against
 the historical diff. Such results carry `_legacy_stage_config: true`.
 
+Shard counts follow CI: for snapshots with the JSON stage config, the replay runs
+`scripts/test_to_stage_mapping.py --emit-splits` against the snapshot's stage config, test-db
+and `.test_durations` and hands the result to CBTS as `dynamic_split_counts`, so family sizing
+(duration target, per-family GPU cap) matches what Jenkins applies. `--static-splits` skips this
+and uses the registry's static `splits`; so do snapshots that only have the Groovy stage tables.
+
 Examples:
 --------
 Reproduce `cbts_dryrun/` (tests-only PRs in the last 500 commits)::
@@ -106,6 +112,8 @@ _GROOVY_BUILDER_RE = re.compile(
     r"\s*(?P<total_splits>\d+)\s*,\s*(?P<gpu_count>\d+)\s*,\s*\d+"
     r"(?:\s*,\s*(?:true|false|\d+))*\s*\)"
 )
+# Current checkout's sizing script (what Jenkins' computeDynamicSplitCounts runs).
+EMIT_SPLITS_SCRIPT = DEFAULT_REPO_ROOT / "scripts" / "test_to_stage_mapping.py"
 PR_RE = re.compile(r"\(#(\d+)\)\s*$")
 
 
@@ -279,6 +287,31 @@ def groovy_to_stage_config(groovy_text: str) -> dict:
     return {"configs": list(families.values())}
 
 
+def _emit_dynamic_splits(wt: Path) -> Optional[dict[str, int]]:
+    """Family -> shard count as Jenkins' `computeDynamicSplitCounts` would size it for `wt`.
+
+    Runs the current checkout's `test_to_stage_mapping.py --emit-splits` against the replayed
+    worktree's stage config, test-db and `.test_durations`. Returns None when sizing fails, so
+    the caller keeps the registry's static splits, as CI does.
+    """
+    argv = [sys.executable, "-B", str(EMIT_SPLITS_SCRIPT), "--emit-splits", "--repo-root", str(wt)]
+    env = dict(os.environ, PYTHONPATH=str(CBTS_OUTER_DIR))
+    res = subprocess.run(argv, capture_output=True, text=True, check=False, env=env)
+    if res.returncode != 0:
+        print(
+            f"  dynamic split sizing failed for {wt.name}; using static splits: "
+            f"{res.stderr.strip()[-300:]}",
+            file=sys.stderr,
+        )
+        return None
+    try:
+        counts = json.loads(res.stdout or "{}")
+    except json.JSONDecodeError:
+        print("  dynamic split sizing: non-json stdout; using static splits", file=sys.stderr)
+        return None
+    return {str(k): int(v) for k, v in counts.items()}
+
+
 # --- formatting -------------------------------------------------------------
 
 
@@ -329,6 +362,13 @@ def _fmt_summary(
     if dropped:
         lines.append(f"coverage dropped stages ({len(dropped)}, emptied -> not run):")
         lines.extend(f"  - {s}" for s in dropped)
+    if result.get("_dynamic_split_counts") is not None:
+        lines.append(
+            f"split counts: dynamic ({result['_dynamic_split_counts']} families sized, "
+            "as Jenkins applies)"
+        )
+    elif "_error" not in result:
+        lines.append("split counts: static (registry `splits`, not resized as Jenkins does)")
     if result.get("_legacy_stage_config"):
         lines.append(
             "note: snapshot predates the JSON stage config; stages read from its Groovy, "
@@ -400,6 +440,7 @@ def _cbts_for_snapshot(
     diffs: dict[str, str],
     pr_dir: Path,
     coverage_db: Optional[str] = None,
+    dynamic_splits: bool = True,
 ) -> dict:
     """Run CBTS against the tree at `tip_sha` over `files`/`diffs`.
 
@@ -427,8 +468,15 @@ def _cbts_for_snapshot(
                     }
                 stage_config = Path(td) / "legacy_stage_configs.json"
                 stage_config.write_text(json.dumps(groovy_to_stage_config(groovy.read_text())))
+            sized: Optional[dict[str, int]] = None
+            if dynamic_splits and not legacy:
+                sized = _emit_dynamic_splits(wt)
+                if sized is not None:
+                    payload["dynamic_split_counts"] = sized
             shared_out = wt / "cbts_test_db"
             result = _run_cbts(payload, test_db, stage_config, wt, coverage_db)
+            if sized is not None and "_error" not in result:
+                result["_dynamic_split_counts"] = len(sized)
             if legacy and "_error" not in result:
                 result["_legacy_stage_config"] = True
             if shared_out.exists():
@@ -444,6 +492,7 @@ def _replay_one(
     sha: str,
     out_dir: Path,
     coverage_db: Optional[str] = None,
+    dynamic_splits: bool = True,
 ) -> tuple[str, str, list[str], str, dict, bool]:
     subject = _git(repo, "log", "-1", "--pretty=%s", sha).stdout.strip()
     label, pr_url = _resolve_pr(subject, sha)
@@ -451,7 +500,7 @@ def _replay_one(
     tests_only = _is_tests_only(files)
     pr_dir = _prep_pr_dir(out_dir, label)
     diffs = {f: _file_diff(repo, sha, f) for f in files}
-    result = _cbts_for_snapshot(repo, sha, files, diffs, pr_dir, coverage_db)
+    result = _cbts_for_snapshot(repo, sha, files, diffs, pr_dir, coverage_db, dynamic_splits)
     (pr_dir / "summary.txt").write_text(
         _fmt_summary(pr_url, sha, subject, files, result, tests_only)
     )
@@ -463,6 +512,7 @@ def _replay_range(
     range_expr: str,
     out_dir: Path,
     coverage_db: Optional[str] = None,
+    dynamic_splits: bool = True,
 ) -> tuple[str, str, list[str], str, dict, bool]:
     """Replay the cumulative diff of a git range as a single CBTS run.
 
@@ -481,7 +531,7 @@ def _replay_range(
     pr_url = f"range {range_expr} (base={base_disp}, tip={tip_sha[:8]})"
     pr_dir = _prep_pr_dir(out_dir, label)
     diffs = {f: _file_diff_range(repo, diff_arg, f) for f in files}
-    result = _cbts_for_snapshot(repo, tip_sha, files, diffs, pr_dir, coverage_db)
+    result = _cbts_for_snapshot(repo, tip_sha, files, diffs, pr_dir, coverage_db, dynamic_splits)
     (pr_dir / "summary.txt").write_text(
         _fmt_summary(pr_url, tip_sha, subject, files, result, tests_only)
     )
@@ -600,6 +650,11 @@ def _positive_int(ctx, param, value):
     help=f"TRT-LLM repo root (default: {DEFAULT_REPO_ROOT})",
 )
 @click.option("--keep-stale", is_flag=True, help="don't wipe existing pr-*/sha-* dirs in --out")
+@click.option(
+    "--static-splits",
+    is_flag=True,
+    help="use the stage registry's static `splits` instead of sizing shards the way Jenkins does",
+)
 def main(
     ref,
     window,
@@ -611,6 +666,7 @@ def main(
     out,
     repo_root,
     keep_stale,
+    static_splits,
 ):
     """CBTS dry-run debug tool.
 
@@ -630,6 +686,7 @@ def main(
             out,
             repo_root,
             keep_stale,
+            not static_splits,
         )
     )
 
@@ -645,6 +702,7 @@ def _run(
     out,
     repo_root,
     keep_stale,
+    dynamic_splits=True,
 ) -> int:
     repo = Path(repo_root).resolve()
     if not (repo / STAGE_CONFIG_REL).exists():
@@ -679,7 +737,7 @@ def _run(
     if range_expr:
         print(f"Replaying cumulative range: {range_expr}", file=sys.stderr)
         try:
-            row = _replay_range(repo, range_expr, out_dir, coverage_db)
+            row = _replay_range(repo, range_expr, out_dir, coverage_db, dynamic_splits)
         except subprocess.CalledProcessError as e:
             print(f"git error: {e.stderr.strip()}", file=sys.stderr)
             return 1
@@ -707,7 +765,7 @@ def _run(
             )
         for sha in shas:
             try:
-                row = _replay_one(repo, sha, out_dir, coverage_db)
+                row = _replay_one(repo, sha, out_dir, coverage_db, dynamic_splits)
             except subprocess.CalledProcessError as e:
                 print(f"  {sha[:8]}: git error: {e.stderr.strip()}", file=sys.stderr)
                 continue
