@@ -25,8 +25,10 @@ one of four paths by row count:
   quantization.
 * more rows in a generation step: the router GEMM, the TRTLLM-gen runner (routing in the
   kernel) and the shared expert's two GEMMs, summed after the two branches join.
-* sequence-parallel prefill: ``prefill_moe`` on rows the caller quantized and gathered, with
-  the shared expert's output as its addend.
+* sequence-parallel prefill: each rank routes the rows it owns (``prefill_routes``), and
+  ``prefill_moe_routed`` runs on the rows and routes the caller quantized and gathered, with the
+  shared expert's output as its addend. Under expert parallelism, and in the autotuner's
+  warmup, the caller gathers the router logits instead (``prefill_partial``).
 
 The caller reduces the routed and shared partials once over the TP group.
 """
@@ -50,7 +52,7 @@ from ..ops.moe.decode_moe import decode_moe
 from ..ops.moe.decode_moe_engine import MAX_ROWS as DECODE_MOE_ENGINE_ROWS
 from ..ops.moe.decode_moe_engine import decode_moe_engine
 from ..ops.moe.fp8_block_scale_moe_runner import ROUTING_DEEPSEEK_V3, fp8_block_scale_moe_runner
-from ..ops.moe.prefill_moe import PrefillMoeWorkspace, prefill_moe
+from ..ops.moe.prefill_moe import PrefillMoeWorkspace, prefill_moe, prefill_moe_routed, route_rows
 from ..ops.quantization.fp8_quantize_1x128 import fp8_quantize_1x128
 from .streams import AuxStream
 
@@ -314,6 +316,35 @@ class MoeLayer:
             ROUTING_DEEPSEEK_V3,
             gemm1_clamp_limit=self.limit,
             tune_max_num_tokens=self.tune_max_num_tokens,
+        )
+
+    def routes_before_gather(self) -> bool:
+        """Whether a sequence-parallel prefill step routes each row on the rank that owns it and
+        gathers the routes (``prefill_routes``, ``prefill_partial_routed``) rather than the router
+        logits (``prefill_partial``). Expert parallelism runs the TRTLLM-gen runner on the logits,
+        and the autotuner's warmup tunes it on them. The answer is the same on every rank."""
+        return not self._expert_parallel and not AutoTuner.get().is_tuning_mode
+
+    def prefill_routes(
+        self, x: torch.Tensor, live: Optional[torch.Tensor], first_row: int
+    ) -> torch.Tensor:
+        """This rank's rows ``x`` (step rows ``first_row`` on) routed: ``route_rows`` on the
+        router logits. Rows at or past the device count ``live`` get no experts."""
+        return route_rows(self.router_logits(x), self.w.bias, self.scaling, live, first_row)
+
+    def prefill_partial_routed(
+        self,
+        x_fp8: torch.Tensor,
+        x_scale: torch.Tensor,
+        routes: torch.Tensor,
+        workspace: PrefillMoeWorkspace,
+    ) -> torch.Tensor:
+        """Every row of a sequence-parallel prefill step, from the gathered quantized rows and
+        routes: the routed experts with the shared expert's output as the addend."""
+        w = self.w
+        shared = _gated_from_fp8(w.shared, x_fp8, x_scale, self.limit)
+        return prefill_moe_routed(
+            x_fp8, x_scale, routes, self.limit, w.w31, w.s31, w.w2, w.s2, shared, workspace
         )
 
     def prefill_partial(

@@ -66,7 +66,7 @@ The scale warp copies each row's scales with 4-byte ``cp.async`` from the same i
 bytes in shared memory match the TMA tile load's, so the output is bitwise the same.
 """
 
-from typing import Callable, Dict, Tuple, Union
+from typing import Callable, Dict, Optional, Tuple, Union
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -152,6 +152,7 @@ class Sm100GroupedBlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
         sfb: cute.Tensor,
         tile_expert: cute.Tensor,
         row_index: cute.Tensor,
+        tile_rows: cute.Tensor,
         max_active_clusters: cutlass.Constexpr,
         stream: cuda.CUstream,
         epilogue_op: cutlass.Constexpr = lambda x: x,
@@ -162,7 +163,9 @@ class Sm100GroupedBlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
         (rows, K / 128, 1), ``sfb`` is (N / 128, K / 128, E) and ``tile_expert`` is
         (rows / 128,) Int32. With ``gather_a``, ``a`` and ``sfa`` are the un-permuted
         (T, K, 1) and (T, K / 128, 1) tensors and ``row_index`` (rows,) Int32 gives each
-        output row's source row; otherwise ``row_index`` is unused.
+        output row's source row; otherwise ``row_index`` is unused. With ``store_rows``,
+        ``tile_rows`` (rows / 128,) Int32 holds the rows of each 128-row group to store;
+        otherwise it is unused.
         """
         self.a_dtype = a.element_type
         self.b_dtype = b.element_type
@@ -236,11 +239,19 @@ class Sm100GroupedBlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
         b_copy_size = cute.size_in_bytes(self.b_dtype, b_smem_layout)
         self.num_tma_load_bytes = (a_copy_size + b_copy_size) * atom_thr_size
 
-        # Setup TMA store for C
+        # Setup TMA store for C: an epilogue subtile per store, or with store_rows one warp's
+        # 32-row slab of it (``_SLAB_ROWS``) per store.
         tma_atom_c = None
         tma_tensor_c = None
-        c_cta_v_layout = cute.composition(cute.make_identity_layout(c.shape), self.epi_tile)
+        c_box = self.epi_tile
         epi_smem_layout = cute.slice_(self.c_smem_layout_staged, (None, None, 0))
+        if cutlass.const_expr(self.store_rows):
+            c_box = (_SLAB_ROWS, cute.size(self.epi_tile[1]))
+            epi_smem_layout = cute.slice_(
+                sm100_utils.make_smem_layout_epi(self.c_dtype, self.c_layout, c_box, 1),
+                (None, None, 0),
+            )
+        c_cta_v_layout = cute.composition(cute.make_identity_layout(c.shape), c_box)
         tma_atom_c, tma_tensor_c = cpasync.make_tiled_tma_atom(
             cpasync.CopyBulkTensorTileS2GOp(),
             c,
@@ -356,6 +367,7 @@ class Sm100GroupedBlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
             self.tile_sched_params,
             tile_expert,
             row_index,
+            tile_rows,
             sfa,
             epilogue_op,
         ).launch(
@@ -391,6 +403,7 @@ class Sm100GroupedBlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
         tile_sched_params: utils.PersistentTileSchedulerParams,
         mTileExpert: cute.Tensor,
         mRowIndex: cute.Tensor,
+        mTileRows: cute.Tensor,
         mSFX: cute.Tensor,
         epilogue_op: cutlass.Constexpr,
     ):
@@ -1552,6 +1565,31 @@ class Sm100GroupedBlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                 bSG_gC_partitioned,
             ) = self.epilog_gmem_copy_and_partition(epi_tidx, tma_atom_c, tCgC, epi_tile, sC)
 
+            # With store_rows, each epilogue warp stores its own 32-row slab of a subtile (the rows
+            # its TMEM lanes hold) with a TMA store of that slab, and skips the slabs past the rows of
+            # routed pairs in the tile's 128-row group. The stored values are the subtile path's.
+            bSG_sS = None
+            bSG_gS = None
+            slab_pipeline = None
+            warp_slab = warp_idx - self.epilog_warp_id[0]
+            if cutlass.const_expr(self.store_rows):
+                slab = (_SLAB_ROWS, cute.size(epi_tile[1]))
+                # (SLAB_M, SLAB_N, EPI_M / SLAB_M, 1, STAGE)
+                sC_slabs = cute.flat_divide(sC, slab)
+                # (SLAB_M, SLAB_N, BM / SLAB_M, BN / SLAB_N, loopM, loopN, loopL)
+                gC_slabs = cute.flat_divide(tCgC[((None, None), 0, 0, None, None, None)], slab)
+                bSG_sS, bSG_gS = cpasync.tma_partition(
+                    tma_atom_c,
+                    0,
+                    cute.make_layout(1),
+                    cute.group_modes(sC_slabs, 0, 2),
+                    cute.group_modes(gC_slabs, 0, 2),
+                )
+                slab_pipeline = pipeline.PipelineTmaStore.create(
+                    num_stages=self.num_c_stage,
+                    producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 32),
+                )
+
             #
             # Persistent tile scheduling loop
             #
@@ -1603,22 +1641,6 @@ class Sm100GroupedBlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                     tile_info[1],
                     tile_info[2],
                 )
-                #
-                # Slice to per mma tile index
-                #
-                bSG_gC = None
-                # ((ATOM_V, REST_V), EPI_M, EPI_N)
-                bSG_gC = bSG_gC_partitioned[
-                    (
-                        None,
-                        None,
-                        None,
-                        mma_tile_coord_mnl[0],
-                        mma_tile_coord_mnl[1],
-                        0,
-                    )
-                ]
-
                 # Set tensor memory buffer for current tile
                 # (T2R, T2R_M, T2R_N, EPI_M, EPI_M)
                 tTR_tAcc = tTR_tAcc_base[(None, None, None, None, None, epi_consumer_state.index)]
@@ -1629,56 +1651,107 @@ class Sm100GroupedBlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                 epi_pipeline.consumer_wait(epi_consumer_state)
 
                 tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
-                bSG_gC = cute.group_modes(bSG_gC, 1, cute.rank(bSG_gC))
-
-                #
-                # Store accumulator to global memory in subtiles
-                #
                 subtile_cnt = cute.size(tTR_tAcc.shape, mode=[3])
-                for subtile_idx in cutlass.range(subtile_cnt):
+                if cutlass.const_expr(self.store_rows):
+                    # Rows of routed pairs in this CTA tile (a 128-row group with 1-CTA tiles).
+                    group = (tile_info[0] * self.cta_tile_shape_mnk[0]) // GROUP_ROW_ALIGNMENT
+                    tile_rows = mTileRows[group]
+                    if warp_slab * _SLAB_ROWS < tile_rows:
+                        for subtile_idx in cutlass.range(subtile_cnt):
+                            tTR_tAcc_mn = tTR_tAcc[(None, None, None, subtile_idx)]
+                            cute.copy(tiled_copy_t2r, tTR_tAcc_mn, tTR_rAcc)
+                            acc_vec = tiled_copy_r2s.retile(tTR_rAcc).load()
+                            acc_vec = epilogue_op(acc_vec.to(self.c_dtype))
+                            tRS_rC.store(acc_vec)
+                            # Each warp cycles through the stages for its own slab only.
+                            num_prev_subtiles = num_prev_subtiles + 1
+                            c_buffer = num_prev_subtiles % self.num_c_stage
+                            cute.copy(tiled_copy_r2s, tRS_rC, tRS_sC[(None, None, None, c_buffer)])
+                            cute.arch.fence_proxy("async.shared", space="cta")
+                            cute.arch.sync_warp()
+                            cute.copy(
+                                tma_atom_c,
+                                bSG_sS[(None, warp_slab, 0, c_buffer)],
+                                bSG_gS[
+                                    (
+                                        None,
+                                        warp_slab,
+                                        subtile_idx,
+                                        mma_tile_coord_mnl[0],
+                                        mma_tile_coord_mnl[1],
+                                        0,
+                                    )
+                                ],
+                            )
+                            slab_pipeline.producer_commit()
+                            slab_pipeline.producer_acquire()
+                            cute.arch.sync_warp()
+                else:
                     #
-                    # Load accumulator from tensor memory buffer to register
+                    # Slice to per mma tile index
                     #
-                    tTR_tAcc_mn = tTR_tAcc[(None, None, None, subtile_idx)]
-                    cute.copy(tiled_copy_t2r, tTR_tAcc_mn, tTR_rAcc)
-
-                    #
-                    # Convert to C type
-                    #
-                    acc_vec = tiled_copy_r2s.retile(tTR_rAcc).load()
-                    acc_vec = epilogue_op(acc_vec.to(self.c_dtype))
-                    tRS_rC.store(acc_vec)
-
-                    #
-                    # Store C to shared memory
-                    #
-                    num_prev_subtiles = num_prev_subtiles + 1
-                    c_buffer = num_prev_subtiles % self.num_c_stage
-                    cute.copy(
-                        tiled_copy_r2s,
-                        tRS_rC,
-                        tRS_sC[(None, None, None, c_buffer)],
-                    )
-                    # Fence and barrier to make sure shared memory store is visible to TMA store
-                    cute.arch.fence_proxy(
-                        "async.shared",
-                        space="cta",
-                    )
-                    self.epilog_sync_barrier.arrive_and_wait()
-
-                    #
-                    # TMA store C to global memory
-                    #
-                    if warp_idx == self.epilog_warp_id[0]:
-                        cute.copy(
-                            tma_atom_c,
-                            bSG_sC[(None, c_buffer)],
-                            bSG_gC[(None, subtile_idx)],
+                    # ((ATOM_V, REST_V), EPI_M, EPI_N)
+                    bSG_gC = bSG_gC_partitioned[
+                        (
+                            None,
+                            None,
+                            None,
+                            mma_tile_coord_mnl[0],
+                            mma_tile_coord_mnl[1],
+                            0,
                         )
-                        # Fence and barrier to make sure shared memory store is visible to TMA store
-                        c_pipeline.producer_commit()
-                        c_pipeline.producer_acquire()
-                    self.epilog_sync_barrier.arrive_and_wait()
+                    ]
+                    bSG_gC = cute.group_modes(bSG_gC, 1, cute.rank(bSG_gC))
+
+                    #
+                    # Store accumulator to global memory in subtiles
+                    #
+                    for subtile_idx in cutlass.range(subtile_cnt):
+                        #
+                        # Load accumulator from tensor memory buffer to register
+                        #
+                        tTR_tAcc_mn = tTR_tAcc[(None, None, None, subtile_idx)]
+                        cute.copy(tiled_copy_t2r, tTR_tAcc_mn, tTR_rAcc)
+
+                        #
+                        # Convert to C type
+                        #
+                        acc_vec = tiled_copy_r2s.retile(tTR_rAcc).load()
+                        acc_vec = epilogue_op(acc_vec.to(self.c_dtype))
+                        tRS_rC.store(acc_vec)
+
+                        #
+                        # Store C to shared memory
+                        #
+                        num_prev_subtiles = num_prev_subtiles + 1
+                        c_buffer = num_prev_subtiles % self.num_c_stage
+                        cute.copy(
+                            tiled_copy_r2s,
+                            tRS_rC,
+                            tRS_sC[(None, None, None, c_buffer)],
+                        )
+                        # Fence and barrier to make sure shared memory store is visible to TMA
+                        # store
+                        cute.arch.fence_proxy(
+                            "async.shared",
+                            space="cta",
+                        )
+                        self.epilog_sync_barrier.arrive_and_wait()
+
+                        #
+                        # TMA store C to global memory
+                        #
+                        if warp_idx == self.epilog_warp_id[0]:
+                            cute.copy(
+                                tma_atom_c,
+                                bSG_sC[(None, c_buffer)],
+                                bSG_gC[(None, subtile_idx)],
+                            )
+                            # Fence and barrier to make sure shared memory store is visible to
+                            # TMA store
+                            c_pipeline.producer_commit()
+                            c_pipeline.producer_acquire()
+                        self.epilog_sync_barrier.arrive_and_wait()
 
                 #
                 # Async arrive accumulator buffer empty
@@ -1709,7 +1782,10 @@ class Sm100GroupedBlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
             #
             # Wait for C store complete
             #
-            c_pipeline.producer_tail()
+            if cutlass.const_expr(self.store_rows):
+                slab_pipeline.producer_tail()
+            else:
+                c_pipeline.producer_tail()
 
     def __init__(
         self,
@@ -1718,10 +1794,12 @@ class Sm100GroupedBlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
         cluster_shape_mn: Tuple[int, int],
         raster_along_m: bool = False,
         gather_a: bool = False,
+        store_rows: bool = False,
     ) -> None:
         super().__init__(cutlass.Float32, use_2cta_instrs, mma_tiler_mn, cluster_shape_mn)
         self.raster_along_m = raster_along_m
         self.gather_a = gather_a
+        self.store_rows = store_rows
 
     @cute.jit
     def _tile_expert(self, work_tile, mTileExpert: cute.Tensor) -> cutlass.Int32:
@@ -1800,6 +1878,7 @@ class Sm100GroupedBlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
         a_sf_ptr: cute.Pointer,
         b_sf_ptr: cute.Pointer,
         tile_expert_ptr: cute.Pointer,
+        tile_rows_ptr: cute.Pointer,
         c_tensor: cute.Tensor,
         max_active_clusters: cutlass.Constexpr,
         stream: cuda.CUstream,
@@ -1828,6 +1907,9 @@ class Sm100GroupedBlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
         tile_expert = cute.make_tensor(
             tile_expert_ptr, layout=cute.make_layout((rows // GROUP_ROW_ALIGNMENT,))
         )
+        tile_rows = cute.make_tensor(
+            tile_rows_ptr, layout=cute.make_layout((rows // GROUP_ROW_ALIGNMENT,))
+        )
         self(
             a_tensor,
             b_tensor,
@@ -1836,6 +1918,7 @@ class Sm100GroupedBlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
             sfb_tensor,
             tile_expert,
             tile_expert,  # row_index: unused without gather_a
+            tile_rows,
             max_active_clusters,
             stream,
         )
@@ -1855,6 +1938,7 @@ class Sm100GroupedBlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
         b_sf_ptr: cute.Pointer,
         tile_expert_ptr: cute.Pointer,
         row_index_ptr: cute.Pointer,
+        tile_rows_ptr: cute.Pointer,
         c_tensor: cute.Tensor,
         max_active_clusters: cutlass.Constexpr,
         stream: cuda.CUstream,
@@ -1881,6 +1965,9 @@ class Sm100GroupedBlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
             tile_expert_ptr, layout=cute.make_layout((rows // GROUP_ROW_ALIGNMENT,))
         )
         row_index = cute.make_tensor(row_index_ptr, layout=cute.make_layout((rows,)))
+        tile_rows = cute.make_tensor(
+            tile_rows_ptr, layout=cute.make_layout((rows // GROUP_ROW_ALIGNMENT,))
+        )
         self(
             x_tensor,
             b_tensor,
@@ -1889,12 +1976,15 @@ class Sm100GroupedBlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
             sfb_tensor,
             tile_expert,
             row_index,
+            tile_rows,
             max_active_clusters,
             stream,
         )
 
 
 GROUP_ROW_ALIGNMENT = 128
+#: Rows of C one epilogue warp stores per TMA store with ``store_rows``: its 32 TMEM lanes.
+_SLAB_ROWS = 32
 
 # (use_2cta_instrs, mma_tiler_mn, cluster_shape_mn, raster_along_m)
 GroupedGemmTactic = Tuple[bool, Tuple[int, int], Tuple[int, int], bool]
@@ -1915,7 +2005,7 @@ DEFAULT_GATHERED_TACTICS: Dict[Tuple[int, int], GroupedGemmTactic] = {
 #: C tensor); returns nothing.
 CompiledGemm = Callable[..., None]
 
-_compiled_kernels: Dict[Tuple[int, int, GroupedGemmTactic, bool], CompiledGemm] = {}
+_compiled_kernels: Dict[Tuple[int, int, GroupedGemmTactic, bool, bool], CompiledGemm] = {}
 
 
 _OPERAND_DTYPES = {
@@ -1925,6 +2015,7 @@ _OPERAND_DTYPES = {
     "sfb": torch.float32,
     "tile_expert": torch.int32,
     "row_index": torch.int32,
+    "tile_rows": torch.int32,
     "out": torch.bfloat16,
 }
 
@@ -1945,12 +2036,17 @@ def _c_view(out: torch.Tensor) -> torch.Tensor:
 
 
 def _compile(
-    n: int, k: int, tactic: GroupedGemmTactic, out: torch.Tensor, gather_a: bool = False
+    n: int,
+    k: int,
+    tactic: GroupedGemmTactic,
+    out: torch.Tensor,
+    gather_a: bool = False,
+    store_rows: bool = False,
 ) -> CompiledGemm:
-    """The kernel for ``(n, k, tactic, gather_a)``, compiled on its first use. The row count and
-    the expert count are runtime arguments, so no other call compiles again."""
+    """The kernel for ``(n, k, tactic, gather_a, store_rows)``, compiled on its first use. The
+    row count and the expert count are runtime arguments, so no other call compiles again."""
     use_2cta_instrs, mma_tiler_mn, cluster_shape_mn, raster_along_m = tactic
-    key = (n, k, tactic, gather_a)
+    key = (n, k, tactic, gather_a, store_rows)
     compiled = _compiled_kernels.get(key)
     if compiled is not None:
         return compiled
@@ -1959,7 +2055,7 @@ def _compile(
     ):
         raise ValueError(f"grouped blockwise FP8 GEMM cannot run N={n}, K={k} with {tactic}")
     gemm = Sm100GroupedBlockwiseGemmKernel(
-        use_2cta_instrs, mma_tiler_mn, cluster_shape_mn, raster_along_m, gather_a
+        use_2cta_instrs, mma_tiler_mn, cluster_shape_mn, raster_along_m, gather_a, store_rows
     )
     max_active_clusters = utils.HardwareInfo().get_max_active_clusters(
         cluster_shape_mn[0] * cluster_shape_mn[1]
@@ -1984,6 +2080,7 @@ def _compile(
             ptr(cutlass.Float32),
             ptr(cutlass.Int32, 4),
             ptr(cutlass.Int32, 16),
+            ptr(cutlass.Int32, 4),
             c_fake,
             max_active_clusters=max_active_clusters,
             stream=cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
@@ -2002,6 +2099,7 @@ def _compile(
         ptr(cutlass.Float32),
         ptr(cutlass.Float32),
         ptr(cutlass.Int32, 4),
+        ptr(cutlass.Int32, 4),
         c_fake,
         max_active_clusters=max_active_clusters,
         stream=cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
@@ -2009,6 +2107,17 @@ def _compile(
     )
     _compiled_kernels[key] = compiled
     return compiled
+
+
+def _store_rows_operand(tile_rows: Optional[torch.Tensor], tile_expert: torch.Tensor) -> int:
+    """``tile_rows``' pointer, after checking it against ``tile_expert``; without it,
+    ``tile_expert``'s (an unused argument)."""
+    if tile_rows is None:
+        return tile_expert.data_ptr()
+    if tile_rows.numel() != tile_expert.numel() or tile_rows.dtype != torch.int32:
+        raise ValueError("tile_rows must be Int32 with one entry per 128-row group")
+    _check_operands(tile_rows=tile_rows)
+    return tile_rows.data_ptr()
 
 
 def grouped_blockwise_fp8_gemm(
@@ -2019,6 +2128,7 @@ def grouped_blockwise_fp8_gemm(
     tile_expert: torch.Tensor,
     out: torch.Tensor,
     tactic: Union[GroupedGemmTactic, None] = None,
+    tile_rows: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Write ``out[tile] = (sfa * a[tile]) @ (sfb[e] * b[e]).T`` for every used 128-row tile.
 
@@ -2036,6 +2146,10 @@ def grouped_blockwise_fp8_gemm(
         out: ``[rows, N]`` BF16, written in place and returned.
         tactic: ``(use_2cta_instrs, mma_tiler_mn, cluster_shape_mn, raster_along_m)``;
             defaults to the tuned choice for (N, K).
+        tile_rows: ``[rows / 128]`` Int32 on the GPU, or None. With it, the epilogue stores
+            the rows of each used 128-row group ``g`` in slabs of 32, only the slabs that hold
+            some of its first ``tile_rows[g]`` rows (the rows of routed pairs); the other slabs
+            of ``out`` keep their old contents. The stored values are the same.
 
     N must be a multiple of 128 times the cluster's N size and K a multiple of 128. Every
     operand is read through its raw pointer with the dense layout above, so each must be
@@ -2054,9 +2168,10 @@ def grouped_blockwise_fp8_gemm(
     if tuple(out.shape) != (rows, n) or out.dtype != torch.bfloat16:
         raise ValueError(f"bad output: {tuple(out.shape)} {out.dtype}")
     _check_operands(a=a, b=b, sfa=sfa, sfb=sfb, tile_expert=tile_expert, out=out)
+    tile_rows_ptr = _store_rows_operand(tile_rows, tile_expert)
     if tactic is None:
         tactic = DEFAULT_TACTICS.get((n, k), FALLBACK_TACTIC)
-    compiled = _compile(n, k, tactic, out)
+    compiled = _compile(n, k, tactic, out, store_rows=tile_rows is not None)
     compiled(
         rows,
         n,
@@ -2067,6 +2182,7 @@ def grouped_blockwise_fp8_gemm(
         sfa.data_ptr(),
         sfb.data_ptr(),
         tile_expert.data_ptr(),
+        tile_rows_ptr,
         _c_view(out),
     )
     return out
@@ -2081,6 +2197,7 @@ def grouped_blockwise_fp8_gemm_gathered(
     tile_expert: torch.Tensor,
     out: torch.Tensor,
     tactic: Union[GroupedGemmTactic, None] = None,
+    tile_rows: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """``grouped_blockwise_fp8_gemm`` with A read as ``x[row_index]``, without the copy.
 
@@ -2095,7 +2212,7 @@ def grouped_blockwise_fp8_gemm_gathered(
             the row stride may exceed ``T``).
         row_index: ``[rows]`` Int32, the source row in ``x`` of every grouped row. Padding
             rows may hold -1 (or any valid row); their output is don't-care.
-        b, sfb, tile_expert, out: as in ``grouped_blockwise_fp8_gemm``.
+        b, sfb, tile_expert, out, tile_rows: as in ``grouped_blockwise_fp8_gemm``.
         tactic: as in ``grouped_blockwise_fp8_gemm``; must be a 1-CTA 128-row tile.
     """
     num_tokens, k = x.shape
@@ -2122,9 +2239,10 @@ def grouped_blockwise_fp8_gemm_gathered(
     if sfx.dtype != torch.float32:
         raise ValueError(f"sfx must be FP32; got {sfx.dtype}")
     _check_operands(a=x, b=b, sfb=sfb, tile_expert=tile_expert, row_index=row_index, out=out)
+    tile_rows_ptr = _store_rows_operand(tile_rows, tile_expert)
     if tactic is None:
         tactic = DEFAULT_GATHERED_TACTICS.get((n, k), FALLBACK_TACTIC)
-    compiled = _compile(n, k, tactic, out, gather_a=True)
+    compiled = _compile(n, k, tactic, out, gather_a=True, store_rows=tile_rows is not None)
     compiled(
         rows,
         num_tokens,
@@ -2138,6 +2256,7 @@ def grouped_blockwise_fp8_gemm_gathered(
         sfb.data_ptr(),
         tile_expert.data_ptr(),
         row_index.data_ptr(),
+        tile_rows_ptr,
         _c_view(out),
     )
     return out

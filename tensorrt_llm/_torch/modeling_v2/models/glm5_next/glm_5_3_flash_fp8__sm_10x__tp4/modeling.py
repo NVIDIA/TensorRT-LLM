@@ -327,6 +327,8 @@ class PrefillTarget:
         if graph and self._capture_mla(step, num_tokens):
             assert self._mixed is not None
             mixed = self._mixed.partition(num_tokens, first_row, first_row + rows)
+        # A graph bucket's rows past the step's live rows route to no experts.
+        live = self._kda_graph.bounds[1:2] if graph and self._kda_graph is not None else None
         for i, layer in enumerate(layers):
             full = comm.gather(x, num_tokens)
             if graph and layer.is_kda and core.use_rejection_sampling:
@@ -359,7 +361,9 @@ class PrefillTarget:
                 comm.scatter(partial, rows), residual, post, comb, layer.post_norm, eps
             )
             del partial
-            mlp_out = comm.scatter(self._ffn_partial(layer.mlp, x, num_tokens), rows)
+            mlp_out = comm.scatter(
+                self._ffn_partial(layer.mlp, x, num_tokens, first_row, live), rows
+            )
             if i + 1 < len(layers):
                 nxt = layers[i + 1]
                 residual, post, comb, x = nxt.hc_attn.fused_hc(
@@ -440,27 +444,40 @@ class PrefillTarget:
             picked = picked + comm.allreduce(mtp.mlp.partial(x))
             return flashinfer_rmsnorm(picked, mtp.w.head_norm, eps)
         x = flashinfer_rmsnorm(residual, mtp.w.post_norm, eps)
-        residual = residual + comm.scatter(self._ffn_partial(mtp.mlp, x, num_tokens), rows)
+        partial = self._ffn_partial(mtp.mlp, x, num_tokens, comm.tp_rank * rows)
+        residual = residual + comm.scatter(partial, rows)
         return comm.gather(flashinfer_rmsnorm(residual, mtp.w.head_norm, eps), num_tokens)
 
     def _ffn_partial(
-        self, mlp: Union[DenseMlp, MoeLayer], x: torch.Tensor, num_tokens: int
+        self,
+        mlp: Union[DenseMlp, MoeLayer],
+        x: torch.Tensor,
+        num_tokens: int,
+        first_row: int,
+        live: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """The FFN's intermediate-split output for every row, from this rank's rows ``x``.
+        """The FFN's intermediate-split output for every row, from this rank's rows ``x`` (step
+        rows ``first_row`` on).
 
         Every FFN GEMM input is the 1 x 128 block-FP8 quantization of the row, a per-row
-        function: each rank quantizes its own rows (and runs the router on them), and the
-        gather moves FP8 rows, their scales and the router logits instead of BF16 rows every
-        rank would quantize again, all three in one collective that writes the layouts the
-        GEMMs read.
+        function, and so is a MoE row's route: each rank quantizes its own rows and runs the
+        router and the top-8 routing on them, and the gather moves FP8 rows, their scales and the
+        routes (64 bytes a row) instead of BF16 rows every rank would quantize again, all three
+        in one collective that writes the layouts the GEMMs read. Rows at or past the device
+        count ``live`` (a graph bucket's padding) route to no experts. Where the MoE reads the
+        router logits instead (``MoeLayer.routes_before_gather``), the gather moves those.
         """
         x_fp8, x_scale = fp8_quantize_1x128(x)
-        moe = isinstance(mlp, MoeLayer)
-        logits = mlp.router_logits(x) if moe else None
+        if not isinstance(mlp, MoeLayer):
+            x_fp8, x_scale, _ = self.comm.gather_ffn(x_fp8, x_scale, None, num_tokens)
+            return mlp.partial_from_fp8(x_fp8, x_scale)
+        if mlp.routes_before_gather():
+            routes = mlp.prefill_routes(x, live, first_row)
+            x_fp8, x_scale, routes = self.comm.gather_ffn(x_fp8, x_scale, routes, num_tokens)
+            return mlp.prefill_partial_routed(x_fp8, x_scale, routes, self.moe_workspace)
+        logits = mlp.router_logits(x)
         x_fp8, x_scale, logits = self.comm.gather_ffn(x_fp8, x_scale, logits, num_tokens)
-        if moe:
-            return mlp.prefill_partial(x_fp8, x_scale, logits, self.moe_workspace)
-        return mlp.partial_from_fp8(x_fp8, x_scale)
+        return mlp.prefill_partial(x_fp8, x_scale, logits, self.moe_workspace)
 
     def _mla_partial(
         self,

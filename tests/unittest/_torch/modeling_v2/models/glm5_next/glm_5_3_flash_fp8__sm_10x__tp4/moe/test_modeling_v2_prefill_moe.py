@@ -7,11 +7,19 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.ops.moe.grouped_blockwise_gemm import (  # noqa: E501
+    grouped_blockwise_fp8_gemm,
+    grouped_blockwise_fp8_gemm_gathered,
+)
 from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.ops.moe.prefill_moe import (  # noqa: E501
+    ROUTE_WORDS,
     PrefillMoeWorkspace,
     _expert_layout,
+    prefill_moe_routed,
     route,
     route_reference,
+    route_rows,
+    unpack_routes,
 )
 from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.ops.moe.prefill_moe import (  # noqa: E501
     prefill_moe as op,
@@ -129,14 +137,21 @@ def test_expert_layout_with_empty_segments_and_partial_histogram():
     ids = torch.tensor(
         [i for i, n in enumerate(counts) for _ in range(n)], dtype=torch.int32, device="cuda"
     )
-    starts, tiles = [], []
+    starts, tiles, rows = [], [], []
     for expert, n in enumerate(counts):
         starts.append(128 * len(tiles))
         tiles.extend([expert] * ((n + 127) // 128))
+        rows.extend(min(128, n - 128 * k) for k in range((n + 127) // 128))
     tiles.extend([-1, -1])
-    cursor, tile_expert = _expert_layout(ids, len(counts), len(tiles) * 128)
+    cursor, tile_expert, tile_rows = _expert_layout(ids, len(counts), len(tiles) * 128)
     assert cursor.tolist() == starts
     assert tile_expert.tolist() == tiles
+    assert tile_rows[: len(rows)].tolist() == rows
+    # With the caller's counts buffer: the same layout, and the counts come back zero.
+    buf = torch.zeros(len(counts), dtype=torch.int32, device="cuda")
+    again = _expert_layout(ids, len(counts), len(tiles) * 128, counts=buf)
+    assert all(torch.equal(a, b) for a, b in zip(again, (cursor, tile_expert, tile_rows)))
+    assert not bool(buf.any())
 
 
 def test_skewed_routing() -> None:
@@ -203,3 +218,144 @@ def test_guard_refuses_mismatched_expert_counts() -> None:
         with pytest.raises(AssertionError):
             with validating(op):
                 op(*bad)
+
+
+def _bucket(spec: dict, seed: int) -> tuple[list, list, int]:
+    """A graph bucket of ``t`` rows whose rows from ``live`` on are identical padding rows (as the
+    engine's zero token ids make them): ``prefill_moe``'s arguments and ``prefill_moe_routed``'s,
+    whose routes give the padding rows no experts, and the live count."""
+    t, live = spec["t"], spec["live"]
+    args = _build(dict(t=t, e=spec["e"], h=spec["h"], i=spec["i"]), seed)
+    if live < t:
+        for index in (0, 2, 10):
+            args[index][live + 1 :] = args[index][live : live + 1]
+        args[1][:, live + 1 :] = args[1][:, live : live + 1]
+    count = torch.tensor([live], dtype=torch.int32, device="cuda")
+    routes = route_rows(args[2], args[3], args[4], count, 0)
+    routed = [args[0], args[1], routes, *args[5:]]
+    return args, routed, live
+
+
+@pytest.mark.parametrize(
+    "cell", prefill_moe_routed.CELLS, ids=[c.why[:44] for c in prefill_moe_routed.CELLS]
+)
+def test_routed_certified_cells(cell, certifying):  # noqa: F811
+    """The routed entry against its reference, and against routing every row: the live rows'
+    routes are ``route``'s bit for bit, the padding rows route nowhere and return the addend, and
+    every live row's output is bit for bit the one of the step that routes its padding rows too."""
+    certifying(prefill_moe_routed)
+    seed = zlib.crc32(cell.why.encode()) % 2**31
+    full_args, args, live = _bucket(cell.spec, seed)
+    ids, wts = unpack_routes(args[2])
+    ref_ids, ref_wts = route(full_args[2], full_args[3], full_args[4])
+    assert torch.equal(ids[:live], ref_ids[:live])
+    assert torch.equal(wts[:live].view(torch.int32), ref_wts[:live].view(torch.int32))
+    assert bool((ids[live:] == cell.spec["e"]).all()) and bool((wts[live:] == 0).all())
+    out = prefill_moe_routed(*args)
+    _compare(out, prefill_moe_routed.reference(*args))
+    every = op(*full_args)
+    assert torch.equal(out[:live].view(torch.int16), every[:live].view(torch.int16))
+    assert torch.equal(out[live:].view(torch.int16), args[8][live:].view(torch.int16))
+
+
+def test_route_rows_offsets_and_packing() -> None:
+    """``route_rows`` on a rank's block: row ``i`` is step row ``first_row + i``, so the live count
+    cuts the block where it says; the packed words are ``route``'s ids and weights bit for bit."""
+    args = _build(dict(t=768, **_GLM), seed=41)
+    logits, bias, scaling = args[2], args[3], args[4]
+    ids, wts = route(logits, bias, scaling)
+    for first_row, live in ((1536, 2000), (0, 768), (2304, 2304), (768, 5000)):
+        count = torch.tensor([live], dtype=torch.int32, device="cuda")
+        routes = route_rows(logits, bias, scaling, count, first_row)
+        assert routes.shape == (768, ROUTE_WORDS) and routes.dtype == torch.float32
+        got_ids, got_wts = unpack_routes(routes)
+        cut = min(max(live - first_row, 0), 768)
+        assert torch.equal(got_ids[:cut], ids[:cut])
+        assert torch.equal(got_wts[:cut].view(torch.int32), wts[:cut].view(torch.int32))
+        assert bool((got_ids[cut:] == _GLM["e"]).all()) and bool((got_wts[cut:] == 0).all())
+    plain = route_rows(logits, bias, scaling)
+    got_ids, got_wts = unpack_routes(plain)
+    assert torch.equal(got_ids, ids) and torch.equal(
+        got_wts.view(torch.int32), wts.view(torch.int32)
+    )
+
+
+def test_routed_guard_refuses_bad_routes() -> None:
+    """Routes of the wrong width, dtype or an expert id past the experts index past the tables."""
+    _, args, _ = _bucket(dict(t=37, live=30, **_GLM), seed=43)
+    bad = list(args)
+    bad[2] = args[2][:, :8].contiguous()
+    with pytest.raises(AssertionError):
+        with validating(prefill_moe_routed):
+            prefill_moe_routed(*bad)
+    bad[2] = args[2].clone()
+    bad[2].view(torch.int32)[3, 2] = _GLM["e"] + 1
+    with pytest.raises(AssertionError):
+        with validating(prefill_moe_routed):
+            prefill_moe_routed(*bad)
+
+
+@pytest.mark.parametrize(
+    "fc1_tactic, fc2_tactic",
+    [
+        (None, None),
+        ((False, (128, 128), (1, 4), False), (False, (128, 128), (1, 4), False)),
+    ],
+    ids=["default-tactics", "four-cta-clusters"],
+)
+def test_grouped_gemms_store_only_routed_rows(fc1_tactic, fc2_tactic) -> None:
+    """With ``tile_rows`` the GEMMs store each used tile in 32-row slabs and skip the slabs past
+    the rows that hold routed pairs: the routed rows bit for bit the subtile epilogue's values,
+    the skipped slabs as they were (a segment's partial last tile, an expert of many tiles)."""
+    args = _build(dict(t=1500, **_GLM), seed=51)
+    x, x_scale, logits, bias, scaling, _, w31, s31, w2, s2 = args[:10]
+    logits[:200, :4] += 100.0  # a few experts with several tiles
+    ids = route_rows(logits, bias, scaling).view(torch.int32)
+    rows = x.shape[0]
+    pairs = rows * 8
+    cap = -(-(pairs + 288 * 127) // 128) * 128
+    _, tile_expert, tile_rows = _expert_layout(ids, 288, cap, pairs, ROUTE_WORDS)
+    flat = ids[:, :8].reshape(-1).long()
+    order = torch.argsort(flat, stable=True)
+    counts = torch.bincount(flat, minlength=288)
+    starts = torch.cumsum((counts + 127) // 128, 0) * 128 - ((counts + 127) // 128) * 128
+    rank = torch.arange(pairs, device="cuda") - torch.repeat_interleave(
+        torch.cumsum(counts, 0) - counts, counts
+    )
+    dest = torch.empty(pairs, dtype=torch.long, device="cuda")
+    dest[order] = starts.repeat_interleave(counts) + rank
+    row_index = torch.full((cap,), -1, dtype=torch.int32, device="cuda")
+    row_index[dest] = (torch.arange(pairs, device="cuda") // 8).int()
+    stored = torch.zeros(cap, dtype=torch.bool, device="cuda")
+    stored[dest] = True
+    used = (tile_expert >= 0).repeat_interleave(128)
+    assert bool(stored[~used].logical_not().all())
+    # A slab of 32 rows is written when it holds a routed row.
+    slabs = torch.arange(cap, device="cuda") % 128 // 32
+    written = used & (
+        slabs < (tile_rows.clamp(min=0) + 31).div(32, rounding_mode="floor").repeat_interleave(128)
+    )
+    assert bool(written[stored].all()) and bool((~written).any())
+    sentinel = -12345.0
+
+    def check(full: torch.Tensor, part: torch.Tensor) -> None:
+        assert torch.equal(full[stored].view(torch.int16), part[stored].view(torch.int16))
+        assert bool((part[~written] == sentinel).all()), "a slab without a routed row was written"
+
+    h1_full = torch.zeros(cap, 1024, dtype=torch.bfloat16, device="cuda")
+    h1_part = torch.full_like(h1_full, sentinel)
+    grouped_blockwise_fp8_gemm_gathered(
+        x, x_scale, row_index, w31, s31, tile_expert, h1_full, fc1_tactic
+    )
+    grouped_blockwise_fp8_gemm_gathered(
+        x, x_scale, row_index, w31, s31, tile_expert, h1_part, fc1_tactic, tile_rows
+    )
+    check(h1_full, h1_part)
+    g = torch.Generator(device="cuda").manual_seed(52)
+    act = (torch.randn(cap, 512, generator=g, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+    act_scale = torch.rand(4, cap, generator=g, device="cuda") * 0.01 + 0.001
+    y_full = torch.zeros(cap, 4096, dtype=torch.bfloat16, device="cuda")
+    y_part = torch.full_like(y_full, sentinel)
+    grouped_blockwise_fp8_gemm(act, act_scale, w2, s2, tile_expert, y_full, fc2_tactic)
+    grouped_blockwise_fp8_gemm(act, act_scale, w2, s2, tile_expert, y_part, fc2_tactic, tile_rows)
+    check(y_full, y_part)
