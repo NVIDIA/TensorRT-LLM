@@ -121,9 +121,22 @@ def resolve_remote_tokenizer_dir(
     if not source or source.startswith((".", "/", "~")):
         return None
 
-    from httpx import HTTPError
+    from huggingface_hub.errors import HfHubHTTPError
 
     from .utils import download_hf_partial as download_metadata
+
+    download_errors: tuple[type[Exception], ...] = (
+        OSError,
+        RuntimeError,
+        ValueError,
+        HfHubHTTPError,
+    )
+    try:
+        from httpx import HTTPError as HttpxError
+    except ImportError:
+        pass
+    else:
+        download_errors = (*download_errors, HttpxError)
 
     same_as_model = source == tokenizer_source(model_spec)
     pin = tokenizer_revision or (revision if same_as_model else None)
@@ -134,7 +147,7 @@ def resolve_remote_tokenizer_dir(
         snapshot = download_metadata(source,
                                      allow_patterns=patterns,
                                      revision=pin)
-    except (OSError, RuntimeError, ValueError, HTTPError) as exc:
+    except download_errors as exc:
         if strict_revision and pin is not None:
             raise ValueError(
                 f"Failed to resolve tokenizer snapshot for {source!r} "

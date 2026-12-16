@@ -1724,6 +1724,7 @@ def test_llm_construction_via_env_endpoint_on_cpu(
     [
         ("TLLM_ENGINE_ENDPOINT", "localhost:50051", "localhost:1234"),
         ("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", "0", "1"),
+        ("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", None, "1"),
         ("TLLM_ENGINE_READY_TIMEOUT", None, "15"),
         ("TLLM_ENGINE_CONTROL_TIMEOUT", "5", "2"),
     ],
@@ -1757,19 +1758,32 @@ def test_llm_rejects_engine_overrides_before_mutating_env(
         ("TLLM_ENGINE_CONTROL_TIMEOUT", "5.0", "5"),
         ("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", "1", True),
         ("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", "false", "0"),
+        ("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", None, "0"),
+        ("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", None, "false"),
+        ("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", None, False),
     ],
 )
 def test_llm_accepts_matching_engine_overrides(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     name: str,
-    process_value: str,
+    process_value: str | None,
     override_value: object,
 ) -> None:
     """Accept overrides that repeat the active process setting semantically."""
+    from tensorrt_llm.llmapi.engine_client._endpoint_config import (
+        ENGINE_SERVER_INFO_DEBUG_ENV,
+        validate_engine_env_overrides,
+    )
+
     connect = Mock(side_effect=RuntimeError("stop at connection"))
     monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", "localhost:50051")
-    monkeypatch.setenv(name, process_value)
+    if process_value is None:
+        # Register an undo entry before deleting so LLM(env_overrides=...) does not leak into os.environ.
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, process_value)
     monkeypatch.setattr(
         "tensorrt_llm.llmapi.utils.download_hf_partial", Mock(side_effect=OSError("offline"))
     )
@@ -1782,13 +1796,30 @@ def test_llm_accepts_matching_engine_overrides(
     with pytest.raises(RuntimeError, match="stop at connection"):
         LLM(model=str(_make_minimal_model_dir(tmp_path)), env_overrides={name: override_value})
     assert connect.call_count == 1
+    if name == ENGINE_SERVER_INFO_DEBUG_ENV and process_value is None:
+        # Local-engine startup (no TLLM_ENGINE_ENDPOINT) must also accept a falsy debug override.
+        validate_engine_env_overrides({name: override_value}, process_endpoint=None, environ={})
 
 
+@pytest.mark.parametrize("simulate_missing_httpx", [True, False])
 def test_llm_does_not_retry_failed_tokenizer_metadata(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    simulate_missing_httpx: bool,
 ) -> None:
     """The executor must use the in-memory fingerprint after a failed metadata lookup."""
-    download = Mock(side_effect=OSError("offline"))
+    from huggingface_hub.errors import HfHubHTTPError
+
+    class _FakeHubHTTPError(HfHubHTTPError):
+        def __init__(self) -> None:
+            Exception.__init__(self, "hub unavailable")
+
+    if simulate_missing_httpx:
+        monkeypatch.setitem(sys.modules, "httpx", None)
+        download_exc: Exception = _FakeHubHTTPError()
+    else:
+        download_exc = httpx.ConnectError("transport offline")
+    download = Mock(side_effect=download_exc)
     connect = Mock(side_effect=RuntimeError("stop at connection"))
     monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", "localhost:50051")
     monkeypatch.setattr("tensorrt_llm.llmapi.utils.download_hf_partial", download)

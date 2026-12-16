@@ -2699,8 +2699,8 @@ def test_grpc_proxy_edge_cases_and_contracts(
     monkeypatch.setattr(grpc_proxy_mod, "_decode_frame_rows", real_decode_frame_rows)
 
 
-@pytest.mark.parametrize("simple, first_lp", [(False, -0.5), (False, -1600.0)])
-def test_prompt_perplexity_with_hidden_first_token(simple: bool, first_lp: float) -> None:
+@pytest.mark.parametrize("first_lp", [-0.5, -1600.0])
+def test_prompt_perplexity_with_hidden_first_token(first_lp: float) -> None:
     """Score the trimmed stop token and isolate unrepresentable perplexity."""
     from datetime import timedelta
 
@@ -2718,7 +2718,7 @@ def test_prompt_perplexity_with_hidden_first_token(simple: bool, first_lp: float
             pad_id=0,
             stop_token_ids=[7],
             prompt_logprobs=0,
-            prompt_logprobs_simple_format=simple,
+            prompt_logprobs_simple_format=False,
         ),
         arrival_time=timedelta(seconds=1),
     )
@@ -3469,6 +3469,7 @@ def test_grpc_proxy_frame_row_remap_preserves_all_fields(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Remapping handle or stop reason keeps every FrameRow field intact without mutating input."""
+    import copy
     import dataclasses
 
     from tensorrt_llm.executor import GenerationRequest
@@ -3508,6 +3509,7 @@ def test_grpc_proxy_frame_row_remap_preserves_all_fields(
         extra=pb.output_pb2.RowExtra(),
         avg_decoded_tokens_per_iter=2.5,
     )
+    original = copy.deepcopy(row)
     proxy._on_frame_rows(1, [row])
     assert len(captured) == 1
     remapped = captured[0]
@@ -3519,9 +3521,10 @@ def test_grpc_proxy_frame_row_remap_preserves_all_fields(
     assert remapped.finish == pb.common_pb2.FINISH_REASON_END_ID
     assert remapped.stop_index == wire_codec.NO_STOP_INDEX
     for field in dataclasses.fields(wire_codec.FrameRow):
+        assert getattr(row, field.name) == getattr(original, field.name), field.name
         if field.name in ("handle", "finish", "stop_index"):
             continue
-        assert getattr(remapped, field.name) == getattr(row, field.name), field.name
+        assert getattr(remapped, field.name) == getattr(original, field.name), field.name
 
 
 def test_grpc_proxy_review_followups_end_id_pickle_and_fragments() -> None:

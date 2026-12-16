@@ -2751,8 +2751,11 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
 
         Raises:
             RuntimeError: If a lock prevents an inline sweep and starting the background
-                cleanup thread fails; the proxy marks itself for retry so a subsequent
-                ``shutdown()`` call after releasing the lock completes the sweep.
+                cleanup thread fails; the proxy marks itself for retry so an explicit
+                ``shutdown()`` caller can retry after releasing the lock. The ``__del__``
+                finalizer suppresses this exception and has no subsequent caller to retry,
+                so pending results can remain unfailed if finalization hits thread-creation
+                failure (for example during interpreter shutdown).
         """
         with self._shutdown_lock:
             if (
@@ -2857,8 +2860,8 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         try:
             sweeper.start()
         except RuntimeError:
-            # Never wait on a lock the finalizer may hold. If thread creation
-            # failed at runtime, let the caller retry after releasing the lock.
+            # Never wait on a lock the finalizer may hold. Explicit shutdown() callers
+            # can retry after releasing the lock; __del__ suppresses this exception.
             if not self._fail_all_pending_results(error, blocking=False):
                 with self._shutdown_lock:
                     self._retry_shutdown_sweep = True

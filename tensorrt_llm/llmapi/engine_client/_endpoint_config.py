@@ -135,9 +135,11 @@ def validate_engine_env_overrides(
             defaults to ``os.environ``.
 
     Raises:
-        ValueError: If any protected ``TLLM_ENGINE_*`` variable in ``env_overrides`` is
-            unset in the process environment, has an invalid timeout value, or differs
-            from the active process value.
+        ValueError: If any protected ``TLLM_ENGINE_*`` variable in ``env_overrides``
+            differs from the active process value (for ``TLLM_ENGINE_ENDPOINT`` and the
+            timeout variables, an unset process variable cannot be supplied via
+            ``env_overrides``; for ``TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG``, unset means
+            falsy) or has an invalid timeout value.
     """
     if not env_overrides:
         return
@@ -145,17 +147,18 @@ def validate_engine_env_overrides(
     for name in (ENGINE_ENDPOINT_ENV, *_TIMEOUTS, ENGINE_SERVER_INFO_DEBUG_ENV):
         if name not in env_overrides:
             continue
-        current = process_endpoint if name == ENGINE_ENDPOINT_ENV else env.get(name)
         override = str(env_overrides[name]).strip()
-        if current is not None:
-            if name in _TIMEOUTS:
-                if _timeout(name, override) == _timeout(name, current):
-                    continue
-            elif name == ENGINE_SERVER_INFO_DEBUG_ENV:
-                if is_truthy_env_flag(override) == is_truthy_env_flag(current):
-                    continue
-            elif override == current.strip():
+        if name == ENGINE_SERVER_INFO_DEBUG_ENV:
+            if is_truthy_env_flag(override) == is_truthy_env_flag(env.get(name, "")):
                 continue
+        else:
+            current = process_endpoint if name == ENGINE_ENDPOINT_ENV else env.get(name)
+            if current is not None:
+                if name in _TIMEOUTS:
+                    if _timeout(name, override) == _timeout(name, current):
+                        continue
+                elif override == current.strip():
+                    continue
         raise ValueError(
             f"{name} must be set in the process environment and does not allow "
             "env_overrides to change it."
