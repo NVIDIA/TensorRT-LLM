@@ -411,6 +411,20 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_inproj_v8_pd
     precompile_inproj_v8,
     supports_inproj_v8,
 )
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_sharded_shared_fused_pdl import (
+    SHARED_1LAUNCH_ENV,
+    bf16_sharded_shared_fused_pdl,
+    precompile_sharded_shared_fused,
+    shared_1launch_enabled,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_conv_replay_norm_fused import (
+    gdn_1launch_enabled,
+    gdn_1launch_supported,
+    gdn_conv_replay_norm_fused,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_conv_replay_norm_fused import (
+    precompile as gdn_1launch_precompile,
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_lm_head_argmax_pdl import (
     MAX_ROWS as _FAST_BF16_HEAD_MAX_ROWS,
 )
@@ -4027,6 +4041,16 @@ def _gdn_rnorm_bind(core, cm, max_requests: int) -> None:
                 configs={n: _gdn_replay_map(n) for n in took} if core.gdn_replay_map else None,
                 norm_counts=tuple(took),
             )
+            if gdn_1launch_enabled() and (_tep_lb or lo <= 4):
+                gdn_1launch_precompile(
+                    p,
+                    core.num_k_heads,
+                    core.num_v_heads,
+                    max_requests=min(4, hi),
+                    pdl=_GDN_REPLAY_PDL,
+                    separate_replay_slots=_has_replay_slots(mm),
+                    commit=True,
+                )
         except Exception as e:  # noqa: BLE001 -- a default-on form declines rather than stop the load
             bad = f"the norm kernels raised {type(e).__name__}: {e}"
     if bad:
@@ -8584,6 +8608,48 @@ def _gdn_verify(
         # advance. A PDL dependent of the input projection: it reads the slots, the window and
         # the taps before its wait.
         assert cute and pdl, f"layer {i}: a lean step off the lean path"
+        if (
+            mq_out is None
+            and z is not None
+            and _gdn_rnorm_now(core)
+            and work_items is None
+            and replay.ring is None
+            and gdn_1launch_enabled()
+            and gdn_1launch_supported(
+                n, p, core.num_k_heads, core.num_v_heads, core.head_k_dim, core.head_v_dim, replay.history
+            )
+        ):
+            old_x, old_B, old_dt, _ = replay.old[i]
+            out = gdn_conv_replay_norm_fused(
+                x=mq,
+                conv_weight=L.conv_w,
+                conv_state=pools.conv[i],
+                xrows=int_idx,
+                xsave=core._gdn_xsave[i],
+                z=torch.reshape(z, [n * p, core.num_v_heads, core.head_v_dim]),
+                norm_weight=L.gnorm,
+                eps=core.eps,
+                g=torch.reshape(a, [n, p, core.num_v_heads]),
+                beta=torch.reshape(b, [n, p, core.num_v_heads]),
+                ssm_states=ssm,
+                state_indices=si_d,
+                old_u=old_x,
+                old_k=old_B,
+                old_G=old_dt,
+                cache_buf_idx=replay.cache_buf_idx,
+                prev_num_accepted_tokens=replay.prev_num_accepted,
+                history_size=replay.history,
+                num_k_heads=core.num_k_heads,
+                scale=None,
+                use_qk_l2norm_in_kernel=True,
+                A_log=L.a_log,
+                dt_bias=L.dt_bias,
+                launch_with_pdl=pdl,
+                replay_indices=replay_indices,
+                pad_slot_id=_PAD_SLOT_ID,
+                in_kernel_commit=True,
+            )
+            return torch.reshape(out, [1, n * p, core.num_v_heads, core.head_v_dim])
         if mq_out is None:
             mq_out = gdn_conv_lean(
                 mq,
@@ -10708,6 +10774,7 @@ class _TepFinarShared:
         zero_shared,
         zero_gate,
         use_pdl_sharded: bool = False,
+        use_shared_1launch: bool = False,
     ) -> None:
         self.rows = rows
         self.quarters = quarters
@@ -10715,6 +10782,7 @@ class _TepFinarShared:
         self.zero_shared = zero_shared
         self.zero_gate = zero_gate
         self.use_pdl_sharded = use_pdl_sharded
+        self.use_shared_1launch = use_shared_1launch
 
 
 def _tep_finar_quarter_weights(core, L, rank: int) -> tuple:
@@ -10739,16 +10807,12 @@ def _tep_finar_quarter_weights(core, L, rank: int) -> tuple:
     return gu_q.t(), dn[:, rank * q : (rank + 1) * q].contiguous().t()
 
 
-def _tep_finar_shared_uses_pdl(core) -> bool:
-    """Whether `TEP_FINAR_SHARED_PDL_ENV` selects the SM103 PDL sharded shared-expert kernels."""
+def _tep_finar_shared_modes(core) -> tuple[bool, bool]:
+    """Return `(use_pdl_sharded, use_shared_1launch)` for `TEP_FINAR_SHARED_ENV`."""
     n_shards = getattr(core, "attn_tp_size", _TEP_FINAR_QUARTERS)
     q = core.shared_inter // n_shards
-    return (
-        tep_finar_shared_pdl_enabled()
-        and q * n_shards == core.shared_inter
-        and q in _SHARDED_SHARED_INTER_QS
-        and core.hidden == 2560
-    )
+    ok = q * n_shards == core.shared_inter and q in _SHARDED_SHARED_INTER_QS and core.hidden == 2560
+    return (ok and tep_finar_shared_pdl_enabled(), ok and shared_1launch_enabled())
 
 
 def _tep_finar_shared_served(core, rows: tuple) -> tuple | None:
@@ -10757,8 +10821,12 @@ def _tep_finar_shared_served(core, rows: tuple) -> tuple | None:
         return None
     n_shards = getattr(core, "attn_tp_size", _TEP_FINAR_QUARTERS)
     q = core.shared_inter // n_shards
-    use_pdl_sharded = _tep_finar_shared_uses_pdl(core)
-    target_rows = _TEP_FINAR_SHARED_PDL_ROWS if use_pdl_sharded else _TEP_FINAR_SHARED_ROWS
+    use_pdl_sharded, use_shared_1launch = _tep_finar_shared_modes(core)
+    target_rows = (
+        _TEP_FINAR_SHARED_PDL_ROWS
+        if (use_pdl_sharded or use_shared_1launch)
+        else _TEP_FINAR_SHARED_ROWS
+    )
     served = tuple(r for r in target_rows if r in rows)
     why = None
     if q * n_shards != core.shared_inter or q % 8:
@@ -10782,7 +10850,7 @@ def _tep_finar_shared_build(core, rows: tuple, device) -> "_TepFinarShared | Non
         return None
     n_shards = getattr(core, "attn_tp_size", _TEP_FINAR_QUARTERS)
     q = core.shared_inter // n_shards
-    use_pdl_sharded = _tep_finar_shared_uses_pdl(core)
+    use_pdl_sharded, use_shared_1launch = _tep_finar_shared_modes(core)
     rank = core.mapping.tp_rank
     quarters = {
         L.sh_gug.data_ptr(): _tep_finar_quarter_weights(core, L, rank) for L in core._decode._layers
@@ -10799,6 +10867,20 @@ def _tep_finar_shared_build(core, rows: tuple, device) -> "_TepFinarShared | Non
         logger.info(
             f"TEP finar shared PDL enabled ({TEP_FINAR_SHARED_PDL_ENV}=1): rank {rank} of "
             f"{n_shards}, inter_q={q}, rows={list(served)}"
+        )
+    if use_shared_1launch:
+        precompile_sharded_shared_fused(
+            [r for r in served if r <= 8],
+            q,
+            hidden=core.hidden,
+            pdl=_DECODE_PROJ_PDL,
+            return_gate_logit=True,
+            apply_gate_sigmoid=False,
+            device=device,
+        )
+        logger.info(
+            f"TEP finar shared 1-launch enabled ({SHARED_1LAUNCH_ENV}=1): rank {rank} of "
+            f"{n_shards}, inter_q={q}, rows={[r for r in served if r <= 8]}"
         )
     if getattr(core, "hc_decode_pairs", False):
         # Precompile stack-final (`n_cols=core.hc_lowrank`, `combine=False`) so CUDA-graph capture
@@ -10821,7 +10903,15 @@ def _tep_finar_shared_build(core, rows: tuple, device) -> "_TepFinarShared | Non
                 tuple(sorted({1, *(r for r in served if 1 <= r <= _HC_LOWM_V8_MAX_ROWS)})),
                 include_fold=core.one_rank,
             )
-    return _TepFinarShared(served, quarters, q, None, None, use_pdl_sharded=use_pdl_sharded)
+    return _TepFinarShared(
+        served,
+        quarters,
+        q,
+        None,
+        None,
+        use_pdl_sharded=use_pdl_sharded,
+        use_shared_1launch=use_shared_1launch,
+    )
 
 
 def _tep_finar_takes_quarter(core, x) -> bool:
@@ -10840,6 +10930,17 @@ def _tep_finar_quarter(core, x, L) -> tuple:
     under `TEP_FINAR_SHARED_PDL_ENV=1`."""
     sh = core._tep_finar.shared
     gu_t, dn_t = sh.quarters[L.sh_gug.data_ptr()]
+    if getattr(sh, "use_shared_1launch", False) and 1 <= x.shape[0] <= 8:
+        part, gate_logit = bf16_sharded_shared_fused_pdl(
+            x,
+            gu_t,
+            dn_t,
+            sh.inter_q,
+            return_gate_logit=True,
+            apply_gate_sigmoid=False,
+            pdl=_DECODE_PROJ_PDL,
+        )
+        return part, gate_logit.reshape(x.shape[0], 1)
     if getattr(sh, "use_pdl_sharded", False) and 1 <= x.shape[0] <= _SHARDED_SHARED_MAX_ROWS:
         act, gate_logit = bf16_sharded_gate_up_silu_pdl(
             x, gu_t, sh.inter_q, return_gate_logit=True, pdl=_DECODE_PROJ_PDL
