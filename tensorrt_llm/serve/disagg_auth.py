@@ -21,6 +21,8 @@ import warnings
 from collections.abc import Mapping, Sequence
 from typing import TypeVar
 
+from pydantic import BaseModel
+
 from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.serve.conversation_id import (
     SUBAGENT_AFFINITY_HEADER,
@@ -43,8 +45,13 @@ SIGNED_HANDOFF_OPAQUE_MAGIC = b"\x00TRTLLM_SH1\x00"
 _SIGNED_HANDOFF_B64_PREFIX = base64.b64encode(SIGNED_HANDOFF_OPAQUE_MAGIC).decode("ascii")
 _REDACTED_OPAQUE_STATE = "[REDACTED]"
 _OPAQUE_STATE_FIELD_NAMES = frozenset({"encoded_opaque_state", "opaque_state"})
-_OPAQUE_STATE_SECRET_MARKERS = (_SIGNED_HANDOFF_B64_PREFIX, "TRTLLM_SH1", "opaque_state")
+_OPAQUE_STATE_BYTES_FIELD_NAMES = frozenset(
+    name.encode("ascii") for name in _OPAQUE_STATE_FIELD_NAMES
+)
+_HARD_OPAQUE_STATE_SECRET_MARKERS = (_SIGNED_HANDOFF_B64_PREFIX, "TRTLLM_SH1")
+_OPAQUE_STATE_SECRET_MARKERS = (*_HARD_OPAQUE_STATE_SECRET_MARKERS, "opaque_state")
 _MAX_REDACT_DEPTH = 32
+_MAX_REDACT_NODES = 1024
 _SIGNATURE_PREFIX = "sha256="
 _INTERNAL_DISAGG_AUTH_FIELDS = ("encoded_opaque_state", "ctx_info_endpoint")
 _MISSING_AUTH_KEY_WARNING = (
@@ -96,73 +103,134 @@ def sanitize_opaque_state_text(text: str, *, fallback: str = _REDACTED_OPAQUE_ST
     return fallback if contains_opaque_state_secret(text) else text
 
 
-def redact_opaque_state_detail(value: object, *, _depth: int = 0) -> object:
-    """Recursively redact opaque-state values from structured error details."""
-    if _depth >= _MAX_REDACT_DEPTH:
+def _has_secret(value: object) -> bool:
+    try:
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            return contains_opaque_state_secret(bytes(value).decode("utf-8", errors="replace"))
+        return contains_opaque_state_secret(str(value)) or contains_opaque_state_secret(repr(value))
+    except Exception:
+        return True
+
+
+def _is_opaque_key(key: object) -> bool:
+    return (isinstance(key, str) and key in _OPAQUE_STATE_FIELD_NAMES) or (
+        isinstance(key, (bytes, bytearray)) and key in _OPAQUE_STATE_BYTES_FIELD_NAMES
+    )
+
+
+def _redact_detail(value: object, *, depth: int, budget: list[int]) -> object:
+    if depth >= _MAX_REDACT_DEPTH or budget[0] <= 0:
         return _REDACTED_OPAQUE_STATE
+    budget[0] -= 1
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
     if isinstance(value, str):
         return sanitize_opaque_state_text(value)
-    if isinstance(value, (bytes, bytearray)):
-        decoded = bytes(value).decode("utf-8", errors="replace")
-        return _REDACTED_OPAQUE_STATE if contains_opaque_state_secret(decoded) else value
-    if isinstance(value, BaseException):
-        return _REDACTED_OPAQUE_STATE if contains_opaque_state_secret(str(value)) else value
+    if isinstance(value, BaseModel):
+        try:
+            dumped = value.model_dump(mode="python", warnings=False)
+        except Exception:
+            return _REDACTED_OPAQUE_STATE
+        redacted = _redact_detail(dumped, depth=depth + 1, budget=budget)
+        if redacted is not dumped:
+            return redacted
+        return _REDACTED_OPAQUE_STATE if _has_secret(value) else value
     if isinstance(value, Mapping):
-        out = {
-            k: (
-                _REDACTED_OPAQUE_STATE
-                if isinstance(k, str) and k in _OPAQUE_STATE_FIELD_NAMES and v is not None
-                else redact_opaque_state_detail(v, _depth=_depth + 1)
+        out: dict[object, object] = {}
+        changed = False
+        for k, v in value.items():
+            is_field = _is_opaque_key(k)
+            rk = (
+                k
+                if isinstance(k, str) and is_field
+                else _redact_detail(k, depth=depth + 1, budget=budget)
             )
-            for k, v in value.items()
-        }
-        return out if any(out[k] is not v for k, v in value.items()) else value
+            try:
+                hash(rk)
+            except TypeError:
+                rk = _REDACTED_OPAQUE_STATE
+            rv = (
+                _REDACTED_OPAQUE_STATE
+                if is_field and v is not None
+                else _redact_detail(v, depth=depth + 1, budget=budget)
+            )
+            if rk is not k or rv is not v:
+                changed = True
+            out[rk] = rv
+        return out if changed else value
     if isinstance(value, (list, tuple)):
-        items = [redact_opaque_state_detail(item, _depth=_depth + 1) for item in value]
+        items = [_redact_detail(item, depth=depth + 1, budget=budget) for item in value]
         if not any(a is not b for a, b in zip(items, value)):
             return value
         return tuple(items) if isinstance(value, tuple) else items
-    return value
+    return _REDACTED_OPAQUE_STATE if _has_secret(value) else value
 
 
-def _redact_validation_entry(err: object) -> tuple[object, bool]:
-    if not isinstance(err, Mapping):
-        return err, False
-    loc = err.get("loc")
-    opaque_loc = isinstance(loc, (tuple, list)) and any(
-        isinstance(part, str) and part in _OPAQUE_STATE_FIELD_NAMES for part in loc
-    )
-    new_err = dict(err)
-    changed = False
-    if opaque_loc and new_err.get("input") is not None:
-        new_err["input"], changed = _REDACTED_OPAQUE_STATE, True
-    elif "input" in new_err:
-        redacted_input = redact_opaque_state_detail(new_err["input"])
-        if redacted_input is not new_err["input"]:
-            new_err["input"], changed = redacted_input, True
-    msg = new_err.get("msg")
-    if isinstance(msg, str) and contains_opaque_state_secret(msg):
-        new_err["msg"], changed = _REDACTED_OPAQUE_STATE, True
-    if "ctx" in new_err:
-        redacted_ctx = redact_opaque_state_detail(new_err["ctx"])
-        if redacted_ctx is not new_err["ctx"]:
-            new_err["ctx"], changed = redacted_ctx, True
-    return new_err, changed
+def redact_opaque_state_detail(value: object) -> object:
+    """Recursively redact opaque-state values from structured error details."""
+    return _redact_detail(value, depth=0, budget=[_MAX_REDACT_NODES])
+
+
+def _safe_text(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return sanitize_opaque_state_text(value)
+    return _REDACTED_OPAQUE_STATE if _has_secret(value) else str(value)
+
+
+def _redact_loc(loc: object) -> object:
+    if isinstance(loc, (tuple, list)):
+        items = [
+            p
+            if isinstance(p, str) and p in _OPAQUE_STATE_FIELD_NAMES
+            else redact_opaque_state_detail(p)
+            for p in loc
+        ]
+        return tuple(items) if isinstance(loc, tuple) else items
+    if isinstance(loc, str) and loc in _OPAQUE_STATE_FIELD_NAMES:
+        return loc
+    return redact_opaque_state_detail(loc)
+
+
+def redact_validation_errors(
+    exc: BaseException, *, limit: int | None = None
+) -> list[dict[str, object]] | None:
+    """Project validation errors onto a safe ``[{type, loc, msg}]`` whitelist."""
+    errors_fn = getattr(exc, "errors", None)
+    if not callable(errors_fn):
+        return None
+    try:
+        errors = errors_fn()
+    except (TypeError, ValueError, RuntimeError):
+        return None
+    if not isinstance(errors, Sequence) or isinstance(errors, (str, bytes, bytearray)):
+        return None
+    selected = errors if limit is None else errors[:limit]
+    return [
+        {
+            "type": _safe_text(err.get("type")),
+            "loc": _redact_loc(err.get("loc")),
+            "msg": _safe_text(err.get("msg")),
+        }
+        if isinstance(err, Mapping)
+        else {"type": "validation_error", "loc": (), "msg": _safe_text(err)}
+        for err in selected
+    ]
 
 
 def redact_validation_error(exc: BaseException) -> str:
-    """Format a validation exception with any opaque-state inputs redacted."""
-    errors_fn = getattr(exc, "errors", None)
-    if callable(errors_fn):
+    """Format a validation exception using only safe ``[{type, loc, msg}]`` fields."""
+    projected = redact_validation_errors(exc)
+    if projected is not None:
         try:
-            errors = errors_fn()
-        except (TypeError, ValueError, RuntimeError):
-            errors = None
-        if isinstance(errors, Sequence):
-            pairs = [_redact_validation_entry(err) for err in errors]
-            if any(changed for _, changed in pairs):
-                return str([entry for entry, _ in pairs])
-    return sanitize_opaque_state_text(str(exc), fallback="Validation error")
+            rendered = str(projected)
+        except Exception:
+            return "Validation error"
+        if not any(marker in rendered for marker in _HARD_OPAQUE_STATE_SECRET_MARKERS):
+            return rendered
+        return "Validation error"
+    return "Validation error" if _has_secret(exc) else str(exc)
 
 
 def _redact_params_copy(

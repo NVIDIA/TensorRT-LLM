@@ -14,7 +14,6 @@
 # limitations under the License.
 """CPU unit tests for remote gRPC disagg gating, SignedHandoff auth, and redaction."""
 
-import ast
 import asyncio
 import base64
 import hashlib
@@ -29,10 +28,11 @@ import aiohttp
 import pytest
 from fastapi import HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError, field_serializer
 from starlette.requests import Request
 from test_common.serve.app_factory import AggConfig, DisaggConfig, isolated_serve_env
 from test_common.serve.fakes import FakeLLM, ScriptedOutput, ScriptedRequestOutput
+from test_common.serve.layering import Contract, build_import_graph, check_contracts
 
 from tensorrt_llm.disaggregated_params import DisaggregatedParams as LlmDisaggregatedParams
 from tensorrt_llm.executor.utils import RequestError
@@ -90,26 +90,25 @@ def _assert_clean_logs(mock_log: MagicMock) -> None:
 
 
 def test_serve_disagg_modules_do_not_import_grpc() -> None:
-    modules = (
-        "anthropic_adapter disagg_auth openai_client openai_disagg_server "
-        "openai_server postprocess_handlers responses_utils"
-    ).split()
-    protocol_files = sorted((REPO_ROOT / "tensorrt_llm/serve/openai_protocol").glob("*.py"))
-    assert protocol_files
-    paths = [REPO_ROOT / f"tensorrt_llm/serve/{mod_name}.py" for mod_name in modules]
-    paths.extend(protocol_files)
-    for path in paths:
-        rel_path = str(path.relative_to(REPO_ROOT))
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            targets: list[str] = []
-            if isinstance(node, ast.Import):
-                targets = [a.name for a in node.names]
-            elif isinstance(node, ast.ImportFrom):
-                base = node.module or ""
-                targets = [base, *(f"{base}.{a.name}" if base else a.name for a in node.names)]
-            for mod in targets:
-                assert mod != "grpc" and not mod.startswith("grpc."), rel_path
-                assert not mod.startswith("tensorrt_llm.llmapi.engine_client.grpc"), rel_path
+    edges = build_import_graph(REPO_ROOT / "tensorrt_llm/serve", "tensorrt_llm.serve")
+    assert edges
+    problems = check_contracts(
+        edges,
+        (
+            Contract(
+                name="serve modules do not import grpc",
+                importers=("tensorrt_llm.serve",),
+                forbidden=(
+                    "grpc",
+                    "tensorrt_llm.llmapi.engine_client.grpc",
+                    "tensorrt_llm.llmapi.engine_client.grpc_proxy",
+                ),
+                allowed=frozenset({("tensorrt_llm.serve.cluster_storage", "grpc", "")}),
+                include_type_checking=True,
+            ),
+        ),
+    )
+    assert not problems, "\n".join(problems)
 
 
 def test_signed_handoff_magic_and_auth_enforcement() -> None:
@@ -203,36 +202,43 @@ def test_has_cache_transceiver_config_remote_backend(
         assert server._has_cache_transceiver_config() is True
 
 
+def _configure_handoff_fake_llm(
+    server: OpenAIServer, monkeypatch: pytest.MonkeyPatch, *, external_grpc: bool
+) -> FakeLLM:
+    gen_llm = server.generator
+    assert isinstance(gen_llm, FakeLLM) and gen_llm._executor is not None
+    monkeypatch.setattr(gen_llm, "disagg_transfer_backend", "NIXL", raising=False)
+    monkeypatch.setattr(gen_llm._executor, "is_external_grpc_engine", external_grpc, raising=False)
+    server._internal_disagg_auth_key = "secret"
+    orig = gen_llm.generate_async
+
+    def _wrapped(
+        inputs: object, sampling_params: SamplingParams | None = None, **kwargs: object
+    ) -> ScriptedRequestOutput:
+        promise = orig(inputs, sampling_params=sampling_params, **kwargs)
+        dp = kwargs.get("disaggregated_params")
+        if isinstance(dp, LlmDisaggregatedParams):
+            out_dp = LlmDisaggregatedParams(
+                request_type=dp.request_type,
+                ctx_request_id=dp.ctx_request_id or 11,
+                disagg_request_id=dp.disagg_request_id or 22,
+                opaque_state=_RAW_HANDOFF,
+            )
+            for out in promise._outputs:
+                out.disaggregated_params = out_dp
+        return promise
+
+    monkeypatch.setattr(gen_llm, "generate_async", _wrapped)
+    return gen_llm
+
+
 @pytest.mark.parametrize("route", ["/v1/chat/completions", "/v1/completions"])
 def test_remote_grpc_routes_and_responses_rejection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str
 ) -> None:
     with isolated_serve_env(tmp_path) as env:
         server = env.build_openai_server(AggConfig(model_name="test-model"))
-        gen_llm = server.generator
-        assert isinstance(gen_llm, FakeLLM) and gen_llm._executor is not None
-        monkeypatch.setattr(gen_llm, "disagg_transfer_backend", "NIXL", raising=False)
-        monkeypatch.setattr(gen_llm._executor, "is_external_grpc_engine", True, raising=False)
-        server._internal_disagg_auth_key = "secret"
-        orig = gen_llm.generate_async
-
-        def _wrapped(
-            inputs: object, sampling_params: SamplingParams | None = None, **kwargs: object
-        ) -> ScriptedRequestOutput:
-            promise = orig(inputs, sampling_params=sampling_params, **kwargs)
-            dp = kwargs.get("disaggregated_params")
-            if isinstance(dp, LlmDisaggregatedParams):
-                out_dp = LlmDisaggregatedParams(
-                    request_type=dp.request_type,
-                    ctx_request_id=dp.ctx_request_id or 11,
-                    disagg_request_id=dp.disagg_request_id or 22,
-                    opaque_state=_RAW_HANDOFF,
-                )
-                for out in promise._outputs:
-                    out.disaggregated_params = out_dp
-            return promise
-
-        monkeypatch.setattr(gen_llm, "generate_async", _wrapped)
+        gen_llm = _configure_handoff_fake_llm(server, monkeypatch, external_grpc=True)
         client = env.client(server.app)
         is_chat = route == "/v1/chat/completions"
         base: dict[str, object] = (
@@ -285,11 +291,81 @@ def test_remote_grpc_routes_and_responses_rejection(
         monkeypatch.setattr(gen_llm._executor, "is_external_grpc_engine", False, raising=False)
         strict_be = client.post(route, json={**base, "disaggregated_params": ep_dp})
         assert strict_be.status_code == 400 and "internal_request_auth_key" in strict_be.text
+        monkeypatch.setattr(
+            gen_llm.args, "cache_transceiver_config", {"backend": "DEFAULT"}, raising=False
+        )
+        with pytest.warns(FutureWarning):
+            native_ok = client.post(
+                route,
+                json={
+                    **base,
+                    "disaggregated_params": {
+                        "request_type": "generation_only",
+                        "encoded_opaque_state": _B64_ZMQ,
+                    },
+                },
+            )
+        assert native_ok.status_code == 200
+        monkeypatch.setattr(gen_llm.args, "cache_transceiver_config", None, raising=False)
         monkeypatch.setattr(gen_llm._executor, "is_external_grpc_engine", True, raising=False)
         server._internal_disagg_auth_key = "secret"
         monkeypatch.setattr(gen_llm, "disagg_transfer_backend", "", raising=False)
         no_be = client.post(route, json=ctx_body)
         assert no_be.status_code == 400 and "cache_transceiver_config" in no_be.text
+
+
+def test_responses_post_and_stored_get_redact_opaque_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with isolated_serve_env(tmp_path) as env:
+        server = env.build_openai_server(AggConfig(model_name="test-model"))
+        _configure_handoff_fake_llm(server, monkeypatch, external_grpc=False)
+        client = env.client(server.app)
+
+        ctx_r = client.post(
+            "/v1/responses",
+            json={
+                "model": "test-model",
+                "input": "hi",
+                "store": True,
+                "disaggregated_params": {"request_type": "context_only", "disagg_request_id": 22},
+            },
+        )
+        assert ctx_r.status_code == 200
+        ctx_json = ctx_r.json()
+        assert ctx_json["disaggregated_params"]["encoded_opaque_state"] == _B64_HANDOFF
+        ctx_get = client.get(f"/v1/responses/{ctx_json['id']}")
+        assert ctx_get.status_code == 200 and _no_handoff_leak(ctx_get.text)
+        assert ctx_get.json()["disaggregated_params"]["encoded_opaque_state"] is None
+
+        gen_params = _dp("generation_only").model_dump(exclude_none=True)
+        gen_body: dict[str, object] = {
+            "model": "test-model",
+            "input": "hi",
+            "store": True,
+            "disaggregated_params": gen_params,
+        }
+        hdrs = disagg_auth.build_internal_disagg_auth_headers(
+            "secret", proto.ResponsesRequest(**gen_body)
+        )
+        gen_r = client.post("/v1/responses", json=gen_body, headers=hdrs)
+        assert gen_r.status_code == 200 and _no_handoff_leak(gen_r.text)
+        gen_json = gen_r.json()
+        assert "disaggregated_params" not in gen_json
+        gen_get = client.get(f"/v1/responses/{gen_json['id']}")
+        assert gen_get.status_code == 200 and _no_handoff_leak(gen_get.text)
+        assert "disaggregated_params" not in gen_get.json()
+
+        leaky_gen_resp = proto.ResponsesResponse.model_construct(
+            id="resp_gen_leaky", model="test-model", disaggregated_params=_dp("generation_only")
+        )
+        with patch(
+            "tensorrt_llm.serve.openai_server.responses_api_create_response",
+            new=AsyncMock(return_value=leaky_gen_resp),
+        ):
+            gen_leaky = client.post("/v1/responses", json=gen_body, headers=hdrs)
+        assert gen_leaky.status_code == 200 and _no_handoff_leak(gen_leaky.text)
+        assert gen_leaky.json()["disaggregated_params"]["encoded_opaque_state"] is None
 
 
 def test_postprocess_handlers_redact_non_context_opaque_state() -> None:
@@ -332,6 +408,23 @@ def test_postprocess_handlers_redact_non_context_opaque_state() -> None:
                 and dp.disagg_request_id == 22
                 and dp.encoded_opaque_state == expected
             )
+        r_req = proto.ResponsesRequest(
+            model="m", input="hi", store=False, disaggregated_params=_dp(request_type)
+        )
+        r_args = pph.ResponsesAPIPostprocArgs(
+            model="m",
+            request=r_req,
+            sampling_params=SamplingParams(),
+            num_prompt_tokens=3,
+            use_harmony=False,
+        )
+        resp_stub = proto.ResponsesResponse.model_construct(
+            id="resp_pp", model="m", disaggregated_params=_dp(request_type)
+        )
+        with patch.object(pph, "responses_api_create_response_non_store", return_value=resp_stub):
+            resp_out = pph.responses_api_post_processor(rsp, r_args)
+        assert resp_out.disaggregated_params is not None
+        assert resp_out.disaggregated_params.encoded_opaque_state == expected
 
 
 def test_openai_server_redacts_errors_validation_and_stream_errors(tmp_path: Path) -> None:
@@ -357,25 +450,88 @@ def test_openai_server_redacts_errors_validation_and_stream_errors(tmp_path: Pat
     assert _B64_ZMQ not in err_body and _no_handoff_leak(err_body)
 
     class _NestedErr(Exception):
-        def errors(self) -> list[dict[str, object]]:
+        def errors(self) -> list[object]:
             inp = {
                 "encoded_opaque_state": ["RAW_SECRET_LIST"],
                 "nested": [{"opaque_state": _B64_ZMQ}],
+                _B64_HANDOFF: "key-secret",
             }
-            ctx = {"error": ValueError(f"ctx {_B64_HANDOFF}")}
+            ctx = {"error": UnicodeDecodeError("utf-8", _RAW_HANDOFF, 0, 1, "bad utf-8")}
             return [
                 {
                     "type": "value_error",
-                    "loc": ("body", "disaggregated_params"),
+                    "loc": ("body", "disaggregated_params", "encoded_opaque_state"),
                     "msg": f"bad {_B64_HANDOFF}",
                     "input": inp,
                     "ctx": ctx,
-                }
+                },
+                {
+                    "type": "extra_forbidden",
+                    "loc": ("body", _B64_HANDOFF),
+                    "msg": "Extra inputs are not permitted",
+                    "input": SimpleNamespace(secret=_B64_HANDOFF),
+                },
+                {
+                    "type": "value_error",
+                    "loc": ("body", "disaggregated_params"),
+                    "msg": "bad model",
+                    "input": _dp("generation_only"),
+                },
+                f"non-mapping {_B64_HANDOFF}",
+                UnicodeDecodeError("utf-8", _RAW_HANDOFF, 0, 1, "bad utf-8"),
             ]
 
     redacted_val = disagg_auth.redact_validation_error(_NestedErr("raw"))
     assert "RAW_SECRET_LIST" not in redacted_val and _B64_ZMQ not in redacted_val
+    assert "key-secret" not in redacted_val and "bad utf-8" not in redacted_val
     assert _no_handoff_leak(redacted_val) and "disaggregated_params" in redacted_val
+    assert (
+        "encoded_opaque_state" in redacted_val and "Extra inputs are not permitted" in redacted_val
+    )
+
+    class _ExplodingModel(BaseModel):
+        encoded_opaque_state: str = _B64_HANDOFF
+
+        @field_serializer("encoded_opaque_state")
+        def _fail(self, _value: str) -> str:
+            raise RuntimeError("boom")
+
+    released_mv = memoryview(bytearray(_RAW_HANDOFF))
+    released_mv.release()
+    cyclic: list[object] = []
+    cyclic.extend([cyclic, cyclic])
+    detail_containers = disagg_auth.redact_opaque_state_detail(
+        {
+            _B64_HANDOFF: "val",
+            "bytes_key": {b"encoded_opaque_state": _B64_ZMQ},
+            "nested": [{"opaque_state": _B64_ZMQ, "ok": 1}],
+            "set_val": {_B64_HANDOFF, "ok"},
+            "fset_val": frozenset({_B64_HANDOFF, "ok"}),
+            "mv_val": memoryview(_RAW_HANDOFF),
+            "released_mv": released_mv,
+            "model_val": _dp("generation_only"),
+            "bad_model": _ExplodingModel(),
+            "exc_val": UnicodeDecodeError("utf-8", _RAW_HANDOFF, 0, 1, "bad"),
+            "obj_val": SimpleNamespace(secret=_B64_HANDOFF),
+            "cyclic": cyclic,
+            "encoded_opaque_state": _B64_HANDOFF,
+        }
+    )
+    assert isinstance(detail_containers, dict) and _no_handoff_leak(str(detail_containers))
+    assert _B64_ZMQ not in str(detail_containers)
+    assert detail_containers["[REDACTED]"] == "val"
+    assert detail_containers["bytes_key"] == {"[REDACTED]": "[REDACTED]"}
+    assert detail_containers["nested"] == [{"opaque_state": "[REDACTED]", "ok": 1}]
+    assert detail_containers["set_val"] == "[REDACTED]"
+    assert detail_containers["fset_val"] == "[REDACTED]"
+    assert detail_containers["mv_val"] == "[REDACTED]"
+    assert detail_containers["released_mv"] == "[REDACTED]"
+    assert isinstance(detail_containers["model_val"], dict)
+    assert detail_containers["model_val"]["encoded_opaque_state"] == "[REDACTED]"
+    assert detail_containers["bad_model"] == "[REDACTED]"
+    assert detail_containers["exc_val"] == "[REDACTED]"
+    assert detail_containers["obj_val"] == "[REDACTED]"
+    assert detail_containers["encoded_opaque_state"] == "[REDACTED]"
 
     with isolated_serve_env(tmp_path) as env:
         server = env.build_openai_server(AggConfig(model_name="test-model"))
@@ -511,6 +667,23 @@ async def test_openai_disagg_server_redacts_responses_streams_and_errors(tmp_pat
         assert anth_rsp.status_code == 400 and _no_handoff_leak(
             bytes(anth_rsp.body).decode("utf-8")
         )
+
+        disagg_client = env.client(server.app, lifespan=False)
+        with patch("tensorrt_llm.serve.openai_disagg_server.logger.warning") as mock_warn:
+            extra_r = disagg_client.post(
+                "/v1/completions",
+                json={
+                    "model": "m",
+                    "prompt": "hi",
+                    "disaggregated_params": {
+                        "request_type": "generation_only",
+                        _B64_HANDOFF: "forbidden",
+                    },
+                },
+            )
+        assert extra_r.status_code == 400 and _no_handoff_leak(extra_r.text)
+        assert mock_warn.called
+        _assert_clean_logs(mock_warn)
 
 
 @pytest.mark.asyncio

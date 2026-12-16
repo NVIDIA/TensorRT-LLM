@@ -60,6 +60,7 @@ from tensorrt_llm.serve.coordinator_server import SHUTDOWN_POLL_S
 from tensorrt_llm.serve.disagg_auth import (redact_opaque_state_detail,
                                             redact_response_opaque_state,
                                             redact_validation_error,
+                                            redact_validation_errors,
                                             sanitize_opaque_state_text)
 from tensorrt_llm.serve.disagg_coordinator import (CoordinatorClient,
                                                    DisaggCoordinatorService)
@@ -368,17 +369,10 @@ class OpenAIDisaggServer:
                                                 "invalid_request_error", 400)
             self._val_err_n += 1
             if self._val_err_n == 1 or self._val_err_n % 1000 == 0:
-                brief: list[dict[str, object]] | str
-                try:
-                    errs = exc.errors()
-                    # Compact: [{loc, type, msg}] -- drops the (large) echoed input.
-                    brief = [{
-                        "loc": e.get("loc"),
-                        "type": e.get("type"),
-                        "msg": sanitize_opaque_state_text(str(e.get("msg", "")))
-                    } for e in errs][:8]
-                except Exception:  # noqa: BLE001
-                    brief = sanitized_detail[:500]
+                projected = redact_validation_errors(exc, limit=8)
+                brief: list[dict[str, object]] | str = (
+                    projected if projected is not None else
+                    sanitized_detail[:500].translate(_LOG_CONTROL_CHARACTERS))
                 method = request.method.translate(_LOG_CONTROL_CHARACTERS)
                 path = request.url.path.translate(_LOG_CONTROL_CHARACTERS)
                 logger.warning(
