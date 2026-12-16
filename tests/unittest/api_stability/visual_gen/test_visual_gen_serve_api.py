@@ -170,11 +170,13 @@ class TestVisualGenProtocolLazyReexport:
                     result["importers"].sort()
                 except Exception as exc:
                     result["diagnostic_error"] = repr(exc)
-            # Record warnings rather than raising so the known unrelated
-            # PydanticDeprecatedSince20 on StrictBaseModel's class-based Config in
-            # tensorrt_llm/llmapi/utils.py (imported lazily when openai_protocol
-            # resolves VisualGen models) does not abort the import, while every
-            # other FutureWarning/DeprecationWarning still fails the test.
+            # Record warnings rather than raising so known unrelated
+            # PydanticDeprecatedSince20 warnings in tensorrt_llm/llmapi/utils.py
+            # and tensorrt_llm/llmapi/llm_args.py (class-based Config,
+            # model.schema(), and extra Field kwargs imported lazily when
+            # openai_protocol resolves VisualGen models) do not abort the
+            # import, while every other FutureWarning/DeprecationWarning still
+            # fails the test.
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always", FutureWarning)
                 warnings.simplefilter("always", DeprecationWarning)
@@ -196,8 +198,23 @@ class TestVisualGenProtocolLazyReexport:
                         msg = str(rec.message)
                         if (
                             rec.category.__name__ == "PydanticDeprecatedSince20"
-                            and rec_file.endswith("/tensorrt_llm/llmapi/utils.py")
-                            and "Support for class-based" in msg
+                            and (
+                                (
+                                    rec_file.endswith("/tensorrt_llm/llmapi/utils.py")
+                                    and (
+                                        "Support for class-based" in msg
+                                        or "The `schema` method is deprecated" in msg
+                                    )
+                                )
+                                or (
+                                    rec_file.endswith("/tensorrt_llm/llmapi/llm_args.py")
+                                    and "Using extra keyword arguments on `Field`" in msg
+                                    and (
+                                        "(Extra keys: 'choices')" in msg
+                                        or "(Extra keys: 'exclude_json_schema')" in msg
+                                    )
+                                )
+                            )
                         ):
                             continue
                         result["warned"].append(f"{{name}}: {{msg}}")
