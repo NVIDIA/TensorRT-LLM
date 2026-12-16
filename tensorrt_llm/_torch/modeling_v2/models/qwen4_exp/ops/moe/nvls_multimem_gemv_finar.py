@@ -1192,7 +1192,19 @@ class TepNvlsFinar:
             and gate.data_ptr() % 2 == 0
         )
 
-    def __call__(self, fc2, wts, perm, rows: int, slot: int, shared=None, gate=None) -> torch.Tensor:
+    def __call__(
+        self,
+        fc2,
+        wts,
+        perm,
+        rows: int,
+        slot: int,
+        shared=None,
+        gate=None,
+        pf_cfg=None,
+    ) -> torch.Tensor:
+        if pf_cfg is not None:
+            raise NotImplementedError("nvls_finar does not support xlayer pf_cfg")
         with_shared = shared is not None or gate is not None
         if not (
             self.takes(fc2, wts, perm, rows)
@@ -1270,7 +1282,9 @@ class TepNvlsTpSum:
             and x.data_ptr() % 16 == 0
         )
 
-    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+    def __call__(self, x: torch.Tensor, _slot=None, pf_cfg=None) -> torch.Tensor:
+        if pf_cfg is not None:
+            raise NotImplementedError("nvls_tp_sum does not support xlayer pf_cfg")
         if not self.takes(x):
             raise RuntimeError(
                 f"nvls_tp_sum: invalid operand {x.dtype} {tuple(x.shape)} strides {tuple(x.stride())}"

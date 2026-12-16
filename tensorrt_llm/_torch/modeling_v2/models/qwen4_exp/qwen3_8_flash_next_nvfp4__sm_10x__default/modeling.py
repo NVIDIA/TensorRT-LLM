@@ -11631,6 +11631,7 @@ def _tep_nvls_bundle_build(core, device) -> None:
         or k != (1536 if world == 4 else 768)
         or core._tep_finar is None
         or _switch(TEP_FINAR_HC_FUSE_ENV, default=False)
+        or bool(os.environ.get(XLAYER_PF_ENV, "").strip())
     ):
         logger.warning(f"{_TEP_NVLS_MM.TEP_NVLS_MULTIMEM_ENV}: skipped (layout/flags ineligible)")
         return
