@@ -36,6 +36,17 @@ __global__ void ar_kernel(uint32_t const* __restrict__ x, uint32_t* __restrict__
     uint32_t seq = *((uint32_t volatile*) ctr) + 1;
     int slot = seq % 3;
     uint2* mine = (uint2*) (mail + rank * rank_stride + slot * slot_stride);
+    if (blockIdx.x == 0)
+    {
+        // Scrub one chunk of this rank's slot per round: a word beyond this round's rows gets tag 0, which is never a
+        // valid tag. Without it, such a word keeps the tag of an old round, and a reader could take it as current
+        // when the 32-bit tag repeats. Every rank has the same nwords, so no reader polls a scrubbed word.
+        long maxw = slot_stride / 8;
+        long nchunks = (maxw + blockDim.x - 1) / blockDim.x;
+        long sw = (long) ((seq / 3) % nchunks) * blockDim.x + threadIdx.x;
+        if (sw >= nwords && sw < maxw)
+            st_vol(mine + sw, 0u, 0u);
+    }
     for (int w = blockIdx.x * blockDim.x + threadIdx.x; w < nwords; w += gridDim.x * blockDim.x)
     {
         uint32_t v = x[w];

@@ -15,11 +15,17 @@ caller's NCCL sum). A peer that does not publish within the bounded poll (``_MAX
 instead of the forward consuming a stale partial sum. A lost collective is fatal for the group, so there is
 no flag to poll and no per-layer host synchronization: the check costs one predicted branch in the kernel.
 
-Limit: the sequence tag is 32 bits and restarts at 0 after 2**32 - 1 rounds. A mailbox word that no round has
-rewritten for a whole cycle (rounds above ``max_tokens`` rows run NCCL, rounds of fewer rows leave the upper words
-alone) keeps the tag of the round that last wrote it, and a peer polling it accepts that value only when the
-current round carries exactly that tag: one chance in 2**32 for each large round that follows such a gap. The
-timeout trap cannot see it (the tag matches).
+Stale words: the sequence tag is 32 bits and restarts at 0 after 2**32 - 1 rounds, so a tag value comes back
+once per cycle. A round of fewer rows leaves the upper words of its slot alone, and a round above ``max_tokens``
+rows runs NCCL, so such a word keeps the tag of the round that last wrote it. A reader that reaches the same tag in
+a later cycle would accept that old word as current. The kernel prevents this on the device, so it works under CUDA
+graph capture and adds no host synchronization: in every round, CTA 0 of each rank overwrites one chunk of 512
+words of its own slot with tag 0 (never a valid tag) when the chunk lies beyond the round's rows. The chunk
+index follows the sequence number, so all words of all three slots are visited within 3 * ceil(words / 512) rounds
+(240 for ``max_tokens=16``, hidden 5120). A word that a round writes anyway is current; every other word loses its
+old tag long before the tag can repeat. Every rank must pass the same row count in the same round (already
+required). A rank that is late for a round is covered by the bounded poll: after a timeout the kernel traps and
+the context is lost, so no round runs on stale words after a timeout.
 """
 
 import ctypes
@@ -32,6 +38,7 @@ from typing import Callable, Optional, Sequence
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm.logger import logger
 
 _CSRC = Path(__file__).resolve().parents[2] / "csrc"
 
@@ -110,15 +117,25 @@ class HostMailbox:
         self._registered = False
         self._mm = None
         self._buf = None
-        self.mod = load_inline(
-            f"v2_hostmail_ar_{self.rank}",
-            cpp_sources=(_CSRC / "hostMailboxAllReduce.h").read_text(),
-            cuda_sources=(_CSRC / "hostMailboxAllReduce.cu").read_text(),
-            functions=["host_ar"],
-            extra_cuda_cflags=["-O3", "-arch=sm_120"],
-            build_directory=self._build_dir(),
-            verbose=False,
-        )
+        # The extension is built per rank. A rank that cannot build it must not leave its peers waiting in the
+        # startup broadcast: the group agrees on the build result before rank 0 creates the shared file.
+        build_error = None
+        try:
+            self.mod = load_inline(
+                f"v2_hostmail_ar_{self.rank}",
+                cpp_sources=(_CSRC / "hostMailboxAllReduce.h").read_text(),
+                cuda_sources=(_CSRC / "hostMailboxAllReduce.cu").read_text(),
+                functions=["host_ar"],
+                extra_cuda_cflags=["-O3", "-arch=sm_120"],
+                build_directory=self._build_dir(),
+                verbose=False,
+            )
+        except Exception as exc:  # reported to the group below
+            build_error = exc
+        if self._any_rank_failed(build_error is not None):
+            if build_error is not None:
+                raise build_error
+            raise RuntimeError("host all-reduce extension build failed on another rank")
         self.slot_stride = max_tokens * hidden_size // 2 * 8
         self.rank_stride = 3 * self.slot_stride
         total = self.rank_stride * self.world
@@ -181,10 +198,14 @@ class HostMailbox:
 
     @staticmethod
     def _unlink(path: str) -> None:
+        """Remove the shared file name. A failure is only a warning: it must not change the startup result that
+        the group has agreed on (the mapping stays valid, only the name stays in /dev/shm)."""
         try:
             os.unlink(path)
         except FileNotFoundError:
             pass
+        except OSError as exc:
+            logger.warning(f"host all-reduce could not remove {path}: {type(exc).__name__}: {exc}")
 
     @staticmethod
     def _build_dir() -> str:
@@ -206,8 +227,8 @@ class HostMailboxAllReduce(OpWrapper):
     """Sum of ``x`` ``[rows, hidden]`` BF16 over the TP4 group, in rank order in fp32 with one BF16 rounding.
 
     ``mailbox`` is the caller's :class:`HostMailbox` for this group. Up to ``mailbox.max_tokens`` rows
-    (dense input) the mailbox kernel runs; any other input runs ``mailbox.fallback``. Every rank gets
-    bitwise-identical results; they are not bit-identical to NCCL.
+    the mailbox kernel runs; more rows run ``mailbox.fallback``. Strided or misaligned input is copied
+    first. Every rank gets bitwise-identical results; they are not bit-identical to NCCL.
     """
 
     ARCHS = frozenset({Arch.SM_120})
@@ -231,8 +252,14 @@ class HostMailboxAllReduce(OpWrapper):
     """
 
     def __call__(self, x: torch.Tensor, mailbox: HostMailbox) -> torch.Tensor:
-        if x.shape[0] > mailbox.max_tokens or not x.is_contiguous():
-            return mailbox.fallback(x)
+        # The backend depends on the row count only, so all ranks choose the same collective whatever the layout
+        # of their inputs is. The kernel reads packed rows through 4-byte words, and NCCL reads numel consecutive
+        # elements: a strided view, or a view that starts 2 bytes past a 4-byte boundary, is copied first.
+        # Packed and aligned input stays copy-free.
+        if x.shape[0] > mailbox.max_tokens:
+            return mailbox.fallback(x if x.is_contiguous() else x.contiguous())
+        if not x.is_contiguous() or x.data_ptr() % 4:
+            x = x.clone(memory_format=torch.contiguous_format)
         out = torch.empty_like(x)
         mailbox.mod.host_ar(
             x,

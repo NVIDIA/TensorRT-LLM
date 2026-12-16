@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """4-rank host-mailbox all-reduce op: its CELLS against NCCL and its own reference, CUDA-graph replay,
-the fallbacks (above max_tokens, non-contiguous input), the guard, and the failure of a collective whose
-peer misses the poll budget."""
+the fallback above max_tokens, mixed input layouts, stale words after the tag wraps, the guard, startup
+failures, and the failure of a collective whose peer misses the poll budget."""
 
 import functools
 import glob
@@ -104,22 +104,6 @@ def _worker(rank, port, q):
             dist.all_gather(xs, static_x)
             assert torch.equal(static_y, op.reference(xs, box)), f"graph replay {step}"
 
-        # a strided view of a wider tensor takes the fallback, never the flat-storage kernel
-        wide = torch.randn(2, HIDDEN + 1024, device="cuda", dtype=torch.bfloat16, generator=g)
-        view = wide[:, :HIDDEN]
-        assert not view.is_contiguous()
-        real_mod = box.mod
-
-        def _no_kernel(*a, **k):
-            raise AssertionError("the mailbox kernel ran on a non-contiguous input")
-
-        box.mod = SimpleNamespace(host_ar=_no_kernel)
-        try:
-            strided = op(view, box)
-        finally:
-            box.mod = real_mod
-        assert torch.equal(strided, nccl_sum(view))
-
         # the guard refuses a dtype the kernel would misread
         with pytest.raises(AssertionError, match="BF16"):
             op.is_valid(torch.zeros(2, HIDDEN, device="cuda", dtype=torch.float16), box)
@@ -153,13 +137,120 @@ def _worker(rank, port, q):
             dist.destroy_process_group()
 
 
+def _layout_worker(rank, port, q):
+    """Inputs of one collective may differ in layout across ranks. Rank 1 passes a strided view, rank 2 a packed
+    view that starts 2 bytes past a 4-byte boundary, the others packed tensors; all must choose the same
+    collective and get the exact rank-order sum. Then the same for more rows than the mailbox holds."""
+    try:
+        mod, mapping, box, nccl_sum = _init_group(rank, port)
+        op = mod.host_mailbox_allreduce
+        g = torch.Generator(device="cuda").manual_seed(99 + rank)
+        kernel_inputs, fallback_inputs = [], []
+        real_ar, real_fb = box.mod.host_ar, box.fallback
+
+        class _Spy:
+            @staticmethod
+            def host_ar(x, *args):
+                kernel_inputs.append(x)
+                assert x.is_contiguous() and x.data_ptr() % 4 == 0, "the kernel got a bad layout"
+                return real_ar(x, *args)
+
+        def _fb(x):
+            fallback_inputs.append(x)
+            assert x.is_contiguous(), "the fallback got a strided view (it would sum padding)"
+            return real_fb(x)
+
+        box.mod, box.fallback = _Spy, _fb
+        for rows in (2, 17):
+            data = torch.randn(rows, HIDDEN, device="cuda", dtype=torch.bfloat16, generator=g)
+            if rank == 1:
+                wide = torch.zeros(rows, HIDDEN + 1024, device="cuda", dtype=torch.bfloat16)
+                wide[:, :HIDDEN] = data
+                x = wide[:, :HIDDEN]
+                assert not x.is_contiguous()
+            elif rank == 2:
+                base = torch.zeros(rows * HIDDEN + 8, device="cuda", dtype=torch.bfloat16)
+                x = base[1 : 1 + rows * HIDDEN].view(rows, HIDDEN)
+                x.copy_(data)
+                assert x.is_contiguous() and x.data_ptr() % 4 == 2
+            else:
+                x = data
+            y = op(x, box)
+            xs = [torch.empty_like(data) for _ in range(4)]
+            dist.all_gather(xs, data)
+            if rows <= 16:
+                assert torch.equal(y, op.reference(xs, box)), f"{rows} rows, mixed layouts"
+            else:
+                assert torch.equal(y, nccl_sum(data)), f"{rows} rows, mixed layouts"
+        assert len(kernel_inputs) == 1 and len(fallback_inputs) == 1, (
+            kernel_inputs,
+            fallback_inputs,
+        )
+        box.close()
+        q.put((rank, None, 0.0))
+    except BaseException:  # noqa: BLE001 - reported to parent
+        import traceback
+
+        q.put((rank, traceback.format_exc(), 0.0))
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+_ROUNDS_TO_WRAP = (
+    400  # more than 3 * ceil(5120 * 16 / 2 / 512) = 240 rounds of the scrub, with margin
+)
+
+
+def _stale_tag_worker(rank, port, q):
+    """A word that no later round rewrites must not pass the tag check when the tag comes back. Round 1 writes two
+    rows with tag 1. One-row rounds then carry the counter through the 32-bit wrap, and the next round (tag 1
+    again) has two new rows while rank 3 publishes late: the others reach its second-row words first and must wait
+    for the new values instead of taking the old ones."""
+    try:
+        mod, mapping, box, _ = _init_group(rank, port)
+        op = mod.host_mailbox_allreduce
+        g = torch.Generator(device="cuda").manual_seed(7 + rank)
+        old = torch.randn(2, HIDDEN, device="cuda", dtype=torch.bfloat16, generator=g)
+        op(old, box)  # tag 1, rows 0 and 1 in slot 1
+        torch.cuda.synchronize()
+        assert int(box.ctr.item()) == 1
+        box.ctr.fill_(-_ROUNDS_TO_WRAP)  # 2**32 - 400: the next 399 rounds end with tag 0xFFFFFFFF
+        torch.cuda.synchronize()
+        dist.barrier()
+        for _ in range(_ROUNDS_TO_WRAP - 1):
+            op(torch.randn(1, HIDDEN, device="cuda", dtype=torch.bfloat16, generator=g), box)
+        torch.cuda.synchronize()
+        assert int(box.ctr.item()) == 0, box.ctr.item()  # restarted: the next round has tag 1 again
+        new = torch.randn(2, HIDDEN, device="cuda", dtype=torch.bfloat16, generator=g)
+        xs = [torch.empty_like(new) for _ in range(4)]
+        dist.all_gather(xs, new)
+        dist.barrier()
+        if rank == _LATE_RANK:
+            time.sleep(2)  # the others poll the second row first
+        y = op(new, box)
+        torch.cuda.synchronize()
+        assert torch.equal(y, op.reference(xs, box)), (
+            (y.float() - op.reference(xs, box).float()).abs().max()
+        )
+        box.close()
+        q.put((rank, None, 0.0))
+    except BaseException:  # noqa: BLE001 - reported to parent
+        import traceback
+
+        q.put((rank, traceback.format_exc(), 0.0))
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
 _LATE_RANK = 3
 
 
 def _timeout_worker(rank, port, q):
-    """Rank 3 reaches the collective long after the poll budget the others run with. A rank reports "armed" once
-    its setup is complete (group, mailbox, barrier), so the parent can tell a failed setup from a failed
-    collective."""
+    """Rank 3 never publishes: it skips the collective, so the others must exhaust the poll budget they run with.
+    A rank reports "armed" once its setup is complete (group, mailbox, barrier), so the parent can tell a failed
+    setup from a failed collective. The parent's deadline in ``_run_group`` is the protective timeout."""
     status = "unexpected"
     stage = "setup"
     try:
@@ -170,7 +261,13 @@ def _timeout_worker(rank, port, q):
         stage = "collective"
         q.put((rank, "armed", 0.0))
         if rank == _LATE_RANK:
-            time.sleep(5)
+            status = (
+                "withheld"  # no launch: no timing assumption about when the others start polling
+            )
+            q.put((rank, status, 0.0))
+            q.close()
+            q.join_thread()
+            os._exit(0)
         y = mod.host_mailbox_allreduce(x, box)
         torch.cuda.synchronize()
         status = f"completed sum={y.float().mean().item()}"
@@ -184,8 +281,9 @@ def _timeout_worker(rank, port, q):
 
 
 def _startup_failure_worker(fault, rank, port, q):
-    """Inject one startup fault: every rank must raise, none may keep a mailbox. ``fault`` is "mmap" (rank 2
-    cannot map the shared file) or "ftruncate" (rank 0 cannot size the shared file)."""
+    """Inject one startup fault. ``fault`` is "mmap" (rank 2 cannot map the shared file), "ftruncate" (rank 0
+    cannot size it), "build" (rank 2 cannot build the extension), "unlink_create" (rank 0 cannot size the file and
+    cannot remove it) or "unlink_final" (rank 0 cannot remove the file after a successful startup)."""
     try:
         mod, mapping = _init_dist(rank, port)
 
@@ -194,8 +292,21 @@ def _startup_failure_worker(fault, rank, port, q):
 
         if fault == "mmap" and rank == 2:
             mod.mmap = SimpleNamespace(mmap=_fail)
-        if fault == "ftruncate" and rank == 0:
+        if fault in ("ftruncate", "unlink_create") and rank == 0:
             os.ftruncate = _fail  # this worker process only
+        if fault in ("unlink_create", "unlink_final") and rank == 0:
+            real_unlink = os.unlink
+
+            def _unlink(path, *args, **kwargs):
+                if "trtllm_v2_hostmail_ar_" in str(path):
+                    raise PermissionError("injected unlink failure")
+                return real_unlink(path, *args, **kwargs)
+
+            os.unlink = _unlink
+        if fault == "build" and rank == 2:
+            import torch.utils.cpp_extension as cpp_extension
+
+            cpp_extension.load_inline = _fail
         try:
             _new_box(mod, mapping, rank).close()
             status = "created"
@@ -221,23 +332,25 @@ def _run_group(target):
     q = ctx.Queue()
     procs = [ctx.Process(target=target, args=(r, port, q)) for r in range(4)]
     results, armed, exitcodes, forced = [], set(), [], []
+    started = []  # only a worker that started can be joined
     try:
         for p in procs:
             p.start()
+            started.append(p)
         deadline = time.monotonic() + 600
         while len(results) < len(procs) and time.monotonic() < deadline:
             try:
                 message = q.get(timeout=2)
             except queue.Empty:
                 # A rank whose CUDA context trapped may be killed before it reports: stop waiting for it.
-                if not any(p.is_alive() for p in procs):
+                if not any(p.is_alive() for p in started):
                     break
                 continue
             if message[1] == "armed":
                 armed.add(message[0])
             else:
                 results.append(message)
-        for p in procs:
+        for p in started:
             p.join(60)
         reported = {r[0] for r in results}
         for rank, p in enumerate(procs):
@@ -245,18 +358,20 @@ def _run_group(target):
                 results.append((rank, f"died without reporting (exit code {p.exitcode})", 0.0))
     finally:
         # A worker still alive here did not finish by itself: the cleanup below must stop it.
-        forced = [rank for rank, p in enumerate(procs) if p.is_alive()]
-        for p in procs:
-            if p.is_alive():
-                p.terminate()
-        for p in procs:
-            p.join(30)
-            if p.is_alive():
-                p.kill()
-                p.join()
-        q.close()
-        q.join_thread()
-        exitcodes = [p.exitcode for p in procs]
+        try:
+            forced = [rank for rank, p in enumerate(procs) if p in started and p.is_alive()]
+            for p in started:
+                if p.is_alive():
+                    p.terminate()
+            for p in started:
+                p.join(30)
+                if p.is_alive():
+                    p.kill()
+                    p.join()
+            exitcodes = [p.exitcode for p in procs]
+        finally:
+            q.close()
+            q.join_thread()
     return sorted(results), exitcodes, armed, forced
 
 
@@ -286,6 +401,7 @@ def test_host_mailbox_allreduce_timeout_fails_the_step():
     assert armed == {0, 1, 2, 3}, (armed, status)
     # A collective that merely hangs is not the fail-stop: every worker must have left by itself.
     assert not forced, (forced, status)
+    assert status[_LATE_RANK] == "withheld", status
     # Without the trap the waiting ranks would finish with a stale partial sum: none of them may complete, and the
     # failure comes from the collective (a raise in that stage, or the context dying under it).
     for rank in range(4):
@@ -300,24 +416,91 @@ def test_host_mailbox_allreduce_timeout_fails_the_step():
 
 @pytest.mark.no_xdist
 @pytest.mark.skipif(torch.cuda.device_count() < 4, reason="needs 4 GPUs")
-@pytest.mark.parametrize("fault", ["mmap", "ftruncate"])
+def test_host_mailbox_allreduce_mixed_input_layouts_choose_one_collective():
+    """A strided view or a 2-byte-misaligned view on some ranks does not split the group between the kernel and
+    NCCL, and a strided view above max_tokens does not sum row padding."""
+    if torch.cuda.get_device_capability() != (12, 0):
+        pytest.skip("SM120 only")
+    res, exitcodes, _, _ = _run_group(_layout_worker)
+    errs = [r for r in res if r[1]]
+    assert not errs, errs[0][1]
+    assert exitcodes == [0, 0, 0, 0], exitcodes
+
+
+@pytest.mark.no_xdist
+@pytest.mark.skipif(torch.cuda.device_count() < 4, reason="needs 4 GPUs")
+def test_host_mailbox_allreduce_stale_word_does_not_match_a_reused_tag():
+    """An old two-row payload with tag 1, a counter that wraps through one-row rounds, then tag 1 again with
+    new values and a late peer: the sum is the current one."""
+    if torch.cuda.get_device_capability() != (12, 0):
+        pytest.skip("SM120 only")
+    res, exitcodes, _, _ = _run_group(_stale_tag_worker)
+    errs = [r for r in res if r[1]]
+    assert not errs, errs[0][1]
+    assert exitcodes == [0, 0, 0, 0], exitcodes
+
+
+def _noop_worker(rank, port, q):
+    pass
+
+
+def test_run_group_reaps_only_started_workers(monkeypatch):
+    """A failing ``start`` of a later worker raises its own error; the cleanup must not join unstarted ones."""
+    real_ctx = mp.get_context("spawn")
+
+    class _Ctx:
+        Queue = staticmethod(real_ctx.Queue)
+
+        @staticmethod
+        def Process(*args, **kwargs):
+            p = real_ctx.Process(*args, **kwargs)
+            if kwargs["args"][0] == 2:
+
+                def _boom():
+                    raise RuntimeError("cannot start worker 2")
+
+                p.start = _boom
+            return p
+
+    monkeypatch.setattr(mp, "get_context", lambda _: _Ctx)
+    with pytest.raises(RuntimeError, match="cannot start worker 2"):
+        _run_group(_noop_worker)
+
+
+@pytest.mark.no_xdist
+@pytest.mark.skipif(torch.cuda.device_count() < 4, reason="needs 4 GPUs")
+@pytest.mark.parametrize("fault", ["mmap", "ftruncate", "build", "unlink_create", "unlink_final"])
 def test_host_mailbox_startup_failure_on_one_rank_fails_every_rank(fault):
-    """One rank fails to map (rank 2) or to create (rank 0) the mailbox file: all four raise, and the file is
-    removed."""
+    """One rank fails to build (rank 2), map (rank 2) or create (rank 0) the mailbox, or rank 0 fails to remove the
+    shared file: the group agrees, so all four raise (or all four succeed when only the final removal fails), and
+    the file is removed unless its removal was the fault."""
     if torch.cuda.get_device_capability() != (12, 0):
         pytest.skip("SM120 only")
     before = set(glob.glob("/dev/shm/trtllm_v2_hostmail_ar_*"))
-    res, exitcodes, _, _ = _run_group(functools.partial(_startup_failure_worker, fault))
-    status = {r[0]: r[1] for r in res}
-    assert exitcodes == [0, 0, 0, 0], (exitcodes, status)
-    if fault == "mmap":
-        assert "injected mmap failure" in status[2], status
-        for rank in (0, 1, 3):
-            assert status[rank].startswith("raised RuntimeError"), status
-            assert "another rank" in status[rank], status
-    else:
-        for rank in range(4):
-            assert status[rank].startswith("raised RuntimeError"), status
-            assert "was not created" in status[rank], status
-            assert "injected ftruncate failure" in status[rank], status
-    assert set(glob.glob("/dev/shm/trtllm_v2_hostmail_ar_*")) == before
+    started = time.monotonic()
+    try:
+        res, exitcodes, _, _ = _run_group(functools.partial(_startup_failure_worker, fault))
+        elapsed = time.monotonic() - started
+        status = {r[0]: r[1] for r in res}
+        assert exitcodes == [0, 0, 0, 0], (exitcodes, status)
+        # a rank that failed alone must not leave the others in a collective until its timeout
+        assert elapsed < 300, (elapsed, status)
+        if fault in ("mmap", "build"):
+            assert f"injected {fault} failure" in status[2], status
+            for rank in (0, 1, 3):
+                assert status[rank].startswith("raised RuntimeError"), status
+                assert "another rank" in status[rank], status
+        elif fault == "unlink_final":
+            assert all(status[rank] == "created" for rank in range(4)), status
+        else:
+            for rank in range(4):
+                assert status[rank].startswith("raised RuntimeError"), status
+                assert "was not created" in status[rank], status
+                assert f"injected {fault} failure" in status[rank], status
+                assert "PermissionError" not in status[rank], status
+    finally:
+        leaked = set(glob.glob("/dev/shm/trtllm_v2_hostmail_ar_*")) - before
+        for path in leaked:
+            os.unlink(path)
+    expected_leak = 1 if fault.startswith("unlink") else 0
+    assert len(leaked) == expected_leak, leaked
