@@ -2475,6 +2475,8 @@ def worker_publish_responses(
     try:
         for fid, lane_rsps in by_lane.items():
             current_written_shm = []
+            smsg_bytes = b""
+            written_shm: list[ProtoMessage] = []
             seq = lane_seqs[fid]
             lane_suppress = suppress_ctx_chunks_by_lane.get(fid)
             lane_beam = beam_cids_by_lane.get(fid)
