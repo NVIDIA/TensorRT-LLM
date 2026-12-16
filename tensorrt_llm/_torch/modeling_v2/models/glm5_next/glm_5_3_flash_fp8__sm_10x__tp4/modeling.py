@@ -262,8 +262,10 @@ class _Mtp:
         self.mlp = mlp
 
 
-# Bound the per-row BF16 score buffers and preserve the split FP8 path for longer chunks.
-_MIXED_GRAPH_MAX_ROWS = 4096
+# The largest prefill bucket whose sparse MLA runs inside the graph (``MixedRows``), up to the
+# engine's 16,384-token prefill buckets; ``MlaLayer.fits_mixed_graph`` also bounds the per-row
+# BF16 score buffers. Longer buckets use the split FP8 context scorer between segments.
+_MIXED_GRAPH_MAX_ROWS = 16384
 
 
 class PrefillTarget:

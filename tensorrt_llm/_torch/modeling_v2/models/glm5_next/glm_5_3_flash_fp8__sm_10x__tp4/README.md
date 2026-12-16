@@ -194,12 +194,13 @@ segments, each KDA layer runs only the context rows' prefill convolution and rec
 and the verification windows' fused verify, on launch plans the step's layers share,
 with the same kernels and arguments as an eager step.
 
-For short buckets of up to 4,096 tokens split evenly over TP ranks, the graph can
-run sparse MLA on the context and verification rows together. It uses the BF16
+For buckets of up to 16,384 tokens split evenly over TP ranks, the graph can run
+sparse MLA on the context and verification rows together. It uses the BF16
 generation indexer and the corrected length of each query. Padding contributes no
-cache writes. Longer buckets and score matrices that exceed the workspace budget
-use the split FP8 context scorer between segments. The output head and the MTP
-worker receive only live rows.
+cache writes. Longer buckets, and buckets whose score matrix exceeds the workspace
+budget (an FP32 score per row and pool of the longest block table, at most 2^26 per
+rank), use the split FP8 context scorer between segments. The output head and the
+MTP worker receive only live rows.
 
 These optional settings cover prefill steps of up to 16,384 tokens.
 
