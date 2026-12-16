@@ -303,13 +303,26 @@ def open_worker(
 
 
 def _page_transfers(
-    request_id: int, page_index: int, group_ids: tuple[int, ...]
+    worker: MooncakeStoreConnectorWorker,
+    request_id: int,
+    page_index: int,
+    group_ids: tuple[int, ...],
 ) -> list[RequestTransfers]:
-    """One page of every layer group, which is how a block is published."""
+    """One page of every layer group, which is how a block is published.
+
+    The leader names the block by ordinal (block 0 here), and the worker
+    resolves it through the page index lookup, which stands in for the KV
+    cache manager's and places it in `page_index` of every group in
+    `group_ids`.
+    """
+    indices = [
+        [page_index] if group_id in group_ids else [] for group_id in range(max(group_ids) + 1)
+    ]
+    worker.bind_page_index_lookup(lambda _request_id: [list(group) for group in indices])
     return [
         RequestTransfers(
             request_id,
-            [PageTransfer(BLOCK_HASH, group_id, page_index) for group_id in group_ids],
+            [PageTransfer(BLOCK_HASH, group_id, 0) for group_id in group_ids],
         )
     ]
 
@@ -322,7 +335,7 @@ def save_page(
 ) -> None:
     """Publish a page and wait for the background save thread to drain it."""
     worker.bind_connector_meta(
-        MooncakeStoreMetadata(saves=_page_transfers(request_id, page_index, group_ids))
+        MooncakeStoreMetadata(saves=_page_transfers(worker, request_id, page_index, group_ids))
     )
     worker.wait_for_save(torch.cuda.current_stream())
 
@@ -350,7 +363,7 @@ def load_page(
     torch.cuda.current_stream().synchronize()
     worker.bind_allocation_fence(lambda _request_ids: None)
     worker.bind_connector_meta(
-        MooncakeStoreMetadata(loads=_page_transfers(request_id, page_index, group_ids))
+        MooncakeStoreMetadata(loads=_page_transfers(worker, request_id, page_index, group_ids))
     )
     worker.start_load_kv(torch.cuda.current_stream())
     torch.cuda.current_stream().synchronize()

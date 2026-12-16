@@ -19,9 +19,12 @@ do the moving. That needs two pieces of per-request bookkeeping:
 
 * a hash chain, since `KVCacheManagerV2` reports `RequestData.block_hashes`
   empty and a block has no content identity otherwise;
-* the page slot index per block ordinal, accumulated across iterations. The
-  manager reports only newly allocated indices each step, but a block is
-  allocated before it is full and is savable only once it is full.
+* which block ordinals have a page in each layer group, accumulated across
+  iterations. The manager reports only newly allocated indices each step, but
+  a block is allocated before it is full and is savable only once it is full.
+
+It names pages by block ordinal, not page slot index: each worker resolves the
+ordinal on its own rank when it moves the page (see `metadata`).
 """
 
 from typing import Dict, List, Optional, Tuple
@@ -100,7 +103,7 @@ class _RequestState:
     __slots__ = (
         "chain",
         "tokens",
-        "pages",
+        "has_page",
         "saved_upto",
         "load_first_block",
         "load_blocks",
@@ -111,8 +114,8 @@ class _RequestState:
         self.chain = chain
         #: The request's tokens, accumulated from the per-step deltas.
         self.tokens: List[int] = []
-        #: Page slot index per block ordinal, per layer group.
-        self.pages: Dict[int, List[int]] = {}
+        #: Whether each block ordinal was allocated a page, per layer group.
+        self.has_page: Dict[int, List[bool]] = {}
         #: First block ordinal not yet considered for saving.
         self.saved_upto = 0
         #: The offer made by `get_num_new_matched_tokens`, in block ordinals.
@@ -267,7 +270,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
     def request_reset(self, request: LlmRequest) -> None:
         """Forget a request whose pages were released for it to run again.
 
-        `pages` and `saved_upto` describe the allocation that was just freed,
+        `has_page` and `saved_upto` describe the allocation that was just freed,
         and the lookup preceding the next attempt rebuilds the rest.
         """
         self._requests.pop(request.request_id, None)
@@ -292,20 +295,26 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         return state
 
     def _record_pages(self, state: _RequestState, request_data: RequestData) -> None:
-        """Append this step's newly allocated page indices, by block ordinal."""
+        """Note which of this step's newly allocated block ordinals got a page.
+
+        The indices themselves are not kept: a worker resolves them when it moves
+        the page, after which a KV pool rebalance may have moved it.
+        """
         by_group = request_data.new_block_ids_by_layer_group
         if not by_group:
             # The flat `new_block_ids` the manager also fills does not say
             # which layer group its indices belong to, so it is unusable here.
             return
         for layer_group_id, indices in enumerate(by_group):
-            state.pages.setdefault(layer_group_id, []).extend(int(index) for index in indices)
+            state.has_page.setdefault(layer_group_id, []).extend(
+                int(index) != BAD_PAGE_INDEX for index in indices
+            )
 
     def _addressable_blocks(self, state: _RequestState) -> int:
         """Block ordinals that are both hashed and backed by a page everywhere."""
-        if not state.pages:
+        if not state.has_page:
             return 0
-        return min(len(state.chain.hashes), min(len(indices) for indices in state.pages.values()))
+        return min(len(state.chain.hashes), min(len(flags) for flags in state.has_page.values()))
 
     def _loads_for(self, state: _RequestState, request_data: RequestData) -> RequestTransfers:
         transfers = RequestTransfers(request_data.request_id)
@@ -332,11 +341,10 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         """Add one block's page from every layer group, or none of them."""
         block_hash = state.chain.hashes[block]
         pages: List[PageTransfer] = []
-        for layer_group_id, indices in state.pages.items():
-            page_index = indices[block]
-            if page_index == BAD_PAGE_INDEX:
+        for layer_group_id, flags in state.has_page.items():
+            if not flags[block]:
                 # A sliding window dropped the block in this group, and a
                 # partial block is not a usable cache entry.
                 return
-            pages.append(PageTransfer(block_hash, layer_group_id, page_index))
+            pages.append(PageTransfer(block_hash, layer_group_id, block))
         transfers.pages.extend(pages)

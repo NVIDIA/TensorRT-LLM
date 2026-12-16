@@ -324,11 +324,27 @@ def reference_round_trip(manager, layout, sources, targets):
         torch.cuda.synchronize()
 
 
+def slot_lookup(layout):
+    """A page index lookup for tests that name pages by slot.
+
+    Block ordinal `b` is page slot `b` of every layer group.
+    """
+    slots = {group.layer_group_id: group.regions[0].num_slots for group in layout.groups}
+    indices = [list(range(slots.get(group_id, 0))) for group_id in range(max(slots) + 1)]
+    return lambda request_id: [list(group) for group in indices]
+
+
+def resolved_save(worker, transfers):
+    """What `wait_for_save` resolves on the executor thread, for `_put`."""
+    return worker._resolve_save(transfers)
+
+
 @contextlib.contextmanager
 def make_worker(store, layout):
     worker = MooncakeStoreConnectorWorker(make_llm_args())
     store.workers.append(worker)
     worker.register_kv_cache_layout(layout)
+    worker.bind_page_index_lookup(slot_lookup(layout))
     try:
         yield worker
     finally:
@@ -355,16 +371,19 @@ def test_pages_through_the_pool_match_the_caches_own_codec(memory_store, dtype, 
 
         with make_worker(memory_store, layout) as worker:
             worker._put(
-                [
-                    RequestTransfers(
-                        1,
-                        [
-                            PageTransfer(block_hash, group.layer_group_id, page)
-                            for block_hash, page in zip(hashes, sources)
-                            for group in layout.groups
-                        ],
-                    )
-                ]
+                resolved_save(
+                    worker,
+                    [
+                        RequestTransfers(
+                            1,
+                            [
+                                PageTransfer(block_hash, group.layer_group_id, page)
+                                for block_hash, page in zip(hashes, sources)
+                                for group in layout.groups
+                            ],
+                        )
+                    ],
+                )
             )
             worker.bind_connector_meta(
                 SimpleNamespace(
@@ -469,16 +488,19 @@ def test_the_forward_stream_waits_for_the_decodes_on_the_device(memory_store, qu
         reference_round_trip(manager, layout, sources, references)
         with make_worker(memory_store, layout) as worker:
             worker._put(
-                [
-                    RequestTransfers(
-                        1,
-                        [
-                            PageTransfer(block_hash, group.layer_group_id, page)
-                            for block_hash, page in zip(hashes, sources)
-                            for group in layout.groups
-                        ],
-                    )
-                ]
+                resolved_save(
+                    worker,
+                    [
+                        RequestTransfers(
+                            1,
+                            [
+                                PageTransfer(block_hash, group.layer_group_id, page)
+                                for block_hash, page in zip(hashes, sources)
+                                for group in layout.groups
+                            ],
+                        )
+                    ],
+                )
             )
             for group in layout.groups:
                 for region in group.regions:
@@ -613,16 +635,19 @@ def test_one_page_batches_alternate_the_arena_halves_in_both_directions(
         try:
             with make_worker(memory_store, layout) as worker:
                 worker._put(
-                    [
-                        RequestTransfers(
-                            1,
-                            [
-                                PageTransfer(block_hash, group.layer_group_id, page)
-                                for block_hash, page in zip(hashes, sources)
-                                for group in layout.groups
-                            ],
-                        )
-                    ]
+                    resolved_save(
+                        worker,
+                        [
+                            RequestTransfers(
+                                1,
+                                [
+                                    PageTransfer(block_hash, group.layer_group_id, page)
+                                    for block_hash, page in zip(hashes, sources)
+                                    for group in layout.groups
+                                ],
+                            )
+                        ],
+                    )
                 )
                 assert store_calls["put"] == len(sources) * len(layout.groups)
                 worker.bind_connector_meta(
@@ -695,16 +720,19 @@ def test_arena_half_zero_waits_across_consecutive_load_calls(memory_store, monke
         try:
             with make_worker(memory_store, layout) as worker:
                 worker._put(
-                    [
-                        RequestTransfers(
-                            1,
-                            [
-                                PageTransfer(block_hash, group.layer_group_id, page)
-                                for block_hash, page in zip(hashes, sources)
-                                for group in layout.groups
-                            ],
-                        )
-                    ]
+                    resolved_save(
+                        worker,
+                        [
+                            RequestTransfers(
+                                1,
+                                [
+                                    PageTransfer(block_hash, group.layer_group_id, page)
+                                    for block_hash, page in zip(hashes, sources)
+                                    for group in layout.groups
+                                ],
+                            )
+                        ],
+                    )
                 )
                 worker.bind_allocation_fence(lambda _request_ids: None)
                 # First single-batch load writes half 0; its decode stays held behind `gates`.
