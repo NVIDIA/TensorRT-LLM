@@ -201,6 +201,17 @@ largest entry), and about 4% of the BF16 outputs differ from the shared kernels'
 can change. Other verify calls (a BF16 state, more drafts) run the shared kernels. The kernel compiles on its
 first call per operand layout, in the engine's warmup.
 
+## Sparse MLA decode selection
+
+Generation rows (decode, verify windows and the MTP draft passes) select their top-2048 positions on
+the target's CuTe DSL kernel (`kernels/attention/kpool_select_decode.py`): one CTA of 512 threads
+per row holds the row's pool scores in registers, an exact radix select on shared-memory histograms
+finds the 512th highest pool below the bits the row's smallest and largest scores share, and the
+selected pools are expanded to latent-cache rows with the row's page slots read once. The packed
+rows, lengths and masks are `kpool_select`'s bit for bit, ties included.
+`TRTLLM_GLM53_DECODE_SELECT=0` keeps `kpool_select`. The kernel compiles once per table width, in
+the engine's warmup.
+
 ## Breakable prefill CUDA graphs
 
 The decoder captures row-local work and TP collectives at fixed token counts.

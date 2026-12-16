@@ -23,7 +23,7 @@ all-head products, quantize the rows 1 x 128 and run the blockwise FP8 GEMM.
 Generation rows (``generation_partial``; decode is ``T = 1``, MTP verify ``T = 4`` or ``T = 5``): the two
 input GEMMs, then ``mla_prologue`` (the norms and both cache writes in one launch), then two
 branches: the selection (``kpool_update`` of the rows' pools, the indexer query, ``kpool_score``
-and ``kpool_select``: top-k, expansion to latent rows and packing in one launch) and the query
+and ``kpool_select_decode``: top-k, expansion to latent rows and packing in one launch) and the query
 (``q_b``, the absorbed key product, conversion to cache precision). In a CUDA graph capture the second input
 GEMM and the query branch run on the aux stream. On GB300 (``gb300_gemms``) the two input GEMMs are
 one GEMM over the BF16 copies (``inputs_bf16``; at 17-32 rows they stay two), and the selection is
@@ -53,6 +53,7 @@ rows_per_slot + p % tokens_per_block``.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -64,6 +65,7 @@ from ..ops.attention.head_major import quantize_1x128, saturate_fp8
 from ..ops.attention.kpool_score import kpool_score
 from ..ops.attention.kpool_score_fp8 import kpool_score_fp8
 from ..ops.attention.kpool_select import kpool_select
+from ..ops.attention.kpool_select_decode import kpool_select_decode
 from ..ops.attention.kpool_update import kpool_update
 from ..ops.attention.latent_values import latent_values
 from ..ops.attention.mla_context_prologue import mla_context_prologue
@@ -112,6 +114,9 @@ _SELECTION_ALIGN = 64
 _SCORE_ELEMENTS = 1 << 26
 #: The FP8 latent cache's dequantization scale: the cache is stored unscaled.
 _KV_SCALE = 1.0
+#: ``TRTLLM_GLM53_DECODE_SELECT=0`` selects the generation rows' pools on ``kpool_select`` instead of
+#: ``kpool_select_decode`` (the same output).
+_DECODE_SELECT_ENV = "TRTLLM_GLM53_DECODE_SELECT"
 
 
 @dataclass
@@ -486,6 +491,7 @@ class MlaLayer:
         self.w_scale = dims.index_heads**-0.5
         self.softmax_scale = dims.qk_nope**-0.5
         self.bmm1_scale = scratch.kv_scale_value * self.softmax_scale
+        self.decode_select = os.environ.get(_DECODE_SELECT_ENV, "1") == "1"
 
     @staticmethod
     def fits_mixed_graph(step: StepSchedule, rows_per_rank: int, kpool: int) -> bool:
@@ -573,7 +579,9 @@ class MlaLayer:
             # beside the query branch: the query GEMM does not run beside the indexer's.
             q_index, _ = self.aux.fork_join(index_query, update)
             (packed, lengths, nonempty), query_rows = self.aux.fork_join(
-                lambda: self._select_rows(pools, q_index, index_weights, rows.tables, rows.visible),
+                lambda: self._select_rows(
+                    pools, q_index, index_weights, rows.tables, rows.visible, decode=True
+                ),
                 query,
             )
         else:
@@ -581,7 +589,7 @@ class MlaLayer:
             def select() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
                 update()
                 return self._select_rows(
-                    pools, index_query(), index_weights, rows.tables, rows.visible
+                    pools, index_query(), index_weights, rows.tables, rows.visible, decode=True
                 )
 
             (packed, lengths, nonempty), query_rows = self.aux.fork_join(select, query)
@@ -777,8 +785,10 @@ class MlaLayer:
         index_weights: torch.Tensor,
         tables: torch.Tensor,
         visible: torch.Tensor,
+        decode: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Score and select each query's visible pools with a block table per row."""
+        """Score and select each query's visible pools with a block table per row; generation rows
+        (``decode``) select on ``kpool_select_decode``."""
         tpb = pools.tokens_per_block
         num_pools_max = -(-tables.shape[1] * tpb // self.kpool)
         scores = kpool_score(
@@ -794,6 +804,18 @@ class MlaLayer:
             q_scale=self.q_scale,
             w_scale=self.w_scale,
         )
+        if decode and self.decode_select:
+            return kpool_select_decode(
+                scores,
+                visible,
+                tables,
+                tpb,
+                select_k=self.select_k,
+                kpool=self.kpool,
+                base_row=pools.base_row,
+                rows_per_slot=pools.rows_per_slot,
+                out_width=self.out_width,
+            )
         return kpool_select(
             scores,
             visible,
