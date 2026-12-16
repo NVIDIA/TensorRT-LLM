@@ -79,29 +79,43 @@ def test_graph_decode_comparator_guards_near_tie_flips(monkeypatch: pytest.Monke
     monkeypatch.syspath_prepend(str(defs_root))
     graph_mod = importlib.import_module("accuracy.modeling_v2.nemotron_shortcut.test_graph")
     compare = graph_mod._compare_decode_outputs
+    allows_flip = graph_mod._allows_near_tie_flip
 
-    # Step 0 agrees, step 1 flips between genuinely near-tied tokens (gap 0.2 < 1.0).
+    # Near-tie flip tolerance is restricted to SM107 BF16 and MXFP8 only.
+    assert allows_flip(107, "bf16") and allows_flip(107, "mxfp8")
+    assert not allows_flip(107, "nvfp4")
+    for sm in (100, 103):
+        for precision in ("bf16", "mxfp8", "nvfp4"):
+            assert not allows_flip(sm, precision)
+
+    # Identical tokens pass under strict mode (default allow_near_tie_flip=False).
+    matched_logits = torch.tensor([[5.0, 0.0], [0.0, 5.0]], dtype=torch.bfloat16)
+    assert compare([0, 1], matched_logits, [0, 1], matched_logits)["matching_tokens"] == 2
+
+    # Step 0 agrees, step 1 flips between genuinely near-tied tokens (gap 0.2 < 1.0):
+    # rejected under strict mode (SM100/SM103/NVFP4), accepted when allowed (SM107 BF16/MXFP8).
     eager_logits = torch.tensor(
         [[5.0, 0.0, 0.0], [1.2, 1.0, -5.0], [0.0, 0.0, 5.0]], dtype=torch.bfloat16
     )
     replay_logits = torch.tensor(
         [[5.0, 0.0, 0.0], [1.0, 1.2, -5.0], [5.0, 0.0, 0.0]], dtype=torch.bfloat16
     )
-    metrics = compare([0, 0, 2], eager_logits, [0, 1, 0], replay_logits)
+    with pytest.raises(AssertionError):
+        compare([0, 0, 2], eager_logits, [0, 1, 0], replay_logits)
+    metrics = compare([0, 0, 2], eager_logits, [0, 1, 0], replay_logits, allow_near_tie_flip=True)
     assert metrics["matching_tokens"] == 1
 
-    # A full preference reversal ([2, 0] vs [0, 2]) must fail even though its
-    # log-probability gap (2.0) is below the broader cross-run _LOGPROB_TOLERANCE (2.30).
+    # A full preference reversal ([2, 0] vs [0, 2]) must fail even when near-tie flips are allowed.
     reversal_eager = torch.tensor([[5.0, 0.0], [2.0, 0.0]], dtype=torch.bfloat16)
     reversal_replay = torch.tensor([[5.0, 0.0], [0.0, 2.0]], dtype=torch.bfloat16)
     with pytest.raises(AssertionError):
-        compare([0, 0], reversal_eager, [0, 1], reversal_replay)
+        compare([0, 0], reversal_eager, [0, 1], reversal_replay, allow_near_tie_flip=True)
 
     # Step 0 comes from eager prefill in both runs, so a near-tie flip there must fail.
     step0_eager = torch.tensor([[1.1, 1.0], [5.0, 0.0]], dtype=torch.bfloat16)
     step0_replay = torch.tensor([[1.0, 1.1], [5.0, 0.0]], dtype=torch.bfloat16)
     with pytest.raises(AssertionError):
-        compare([0, 0], step0_eager, [1, 0], step0_replay)
+        compare([0, 0], step0_eager, [1, 0], step0_replay, allow_near_tie_flip=True)
 
 
 @pytest.mark.skipif(
