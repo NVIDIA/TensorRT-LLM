@@ -362,11 +362,11 @@ def test_dynamic_split_sizing_from_durations(tmp_path):
                 },
                 # Share testDB l0_shared, but told apart at CI-run time by
                 # stage-name keyword filtering (auto_trigger/orchestrator),
-                # same as the real DGX_H100-2_GPUs-PyTorch-{GptOss,Ray}
+                # same as the real DGX_H100-4_GPUs-PyTorch-{DeepSeek,Ray}
                 # families -- each is still sized from only its own matching
                 # block, not the whole shared testDB.
                 {
-                    'name': 'Shared-GptOss-PyTorch',
+                    'name': 'Shared-DeepSeek-PyTorch',
                     'arch': 'x86',
                     'slurm': False,
                     'platform': 'x',
@@ -388,29 +388,33 @@ def test_dynamic_split_sizing_from_durations(tmp_path):
     (db_dir / 'l0_solo.yml').write_text(
         'version: 0.0.1\nl0_solo:\n- condition:\n    terms:\n'
         '      stage: pre_merge\n      backend: pytorch\n'
-        '  tests:\n  - unittest/l0_solo_a.py\n  - unittest/l0_solo_b.py\n')
+        '  tests:\n  - unittest/l0_solo_a.py\n  - unittest/l0_solo_b.py\n'
+        '  - unittest/l0_solo_c.py\n')
     (db_dir / 'l0_shared.yml').write_text(
         'version: 0.0.1\nl0_shared:\n'
         '- condition:\n    terms:\n'
         '      stage: pre_merge\n      backend: pytorch\n'
-        '      auto_trigger: gpt_oss\n'
-        '  tests:\n  - unittest/l0_shared_gptoss_a.py\n'
-        '  - unittest/l0_shared_gptoss_b.py\n'
+        '      auto_trigger: deepseek\n'
+        '  tests:\n  - unittest/l0_shared_deepseek_a.py\n'
+        '  - unittest/l0_shared_deepseek_b.py\n'
+        '  - unittest/l0_shared_deepseek_c.py\n'
         '- condition:\n    terms:\n'
         '      stage: pre_merge\n      backend: pytorch\n'
         '      orchestrator: ray\n'
         '  tests:\n  - unittest/l0_shared_ray_a.py\n')
     durations_path = tmp_path / 'tests' / 'integration' / 'defs' / '.test_durations'
     durations_path.parent.mkdir(parents=True)
-    # 9000s (2.5h) total for l0_solo and for the GptOss block (> 2 * 1h
-    # target) -> 3 shards each; the Ray block is well under target -> stays
-    # at 1 shard.
+    # 9000s (2.5h) total for l0_solo and for the DeepSeek block (> 2 * 1h
+    # target) over three tests each -> 3 shards each; the Ray block is well
+    # under target -> stays at 1 shard.
     durations_path.write_text(
         json.dumps({
-            'unittest/l0_solo_a.py': 4500.0,
-            'unittest/l0_solo_b.py': 4500.0,
-            'unittest/l0_shared_gptoss_a.py': 4500.0,
-            'unittest/l0_shared_gptoss_b.py': 4500.0,
+            'unittest/l0_solo_a.py': 3000.0,
+            'unittest/l0_solo_b.py': 3000.0,
+            'unittest/l0_solo_c.py': 3000.0,
+            'unittest/l0_shared_deepseek_a.py': 3000.0,
+            'unittest/l0_shared_deepseek_b.py': 3000.0,
+            'unittest/l0_shared_deepseek_c.py': 3000.0,
             'unittest/l0_shared_ray_a.py': 100.0,
         }))
 
@@ -421,11 +425,11 @@ def test_dynamic_split_sizing_from_durations(tmp_path):
                          if s.startswith('Solo-PyTorch-'))
     assert solo_shards == ['Solo-PyTorch-1', 'Solo-PyTorch-2', 'Solo-PyTorch-3']
 
-    gptoss_shards = sorted(s for s in query.stage_to_yaml
-                           if s.startswith('Shared-GptOss-PyTorch-'))
-    assert gptoss_shards == [
-        'Shared-GptOss-PyTorch-1', 'Shared-GptOss-PyTorch-2',
-        'Shared-GptOss-PyTorch-3'
+    deepseek_shards = sorted(s for s in query.stage_to_yaml
+                             if s.startswith('Shared-DeepSeek-PyTorch-'))
+    assert deepseek_shards == [
+        'Shared-DeepSeek-PyTorch-1', 'Shared-DeepSeek-PyTorch-2',
+        'Shared-DeepSeek-PyTorch-3'
     ]
 
     ray_shards = sorted(s for s in query.stage_to_yaml
@@ -459,7 +463,8 @@ def test_dynamic_split_sizing_normalizes_directive_suffixes(tmp_path):
         '      stage: pre_merge\n      backend: pytorch\n'
         '  tests:\n'
         '  - unittest/test_directive_a.py::test_a TIMEOUT (180)\n'
-        '  - unittest/test_directive_b.py::test_b ISOLATION\n')
+        '  - unittest/test_directive_b.py::test_b ISOLATION\n'
+        '  - unittest/test_directive_c.py::test_c\n')
     durations_path = tmp_path / 'tests' / 'integration' / 'defs' / '.test_durations'
     durations_path.parent.mkdir(parents=True)
     # Keyed by the bare node id (as pytest-split writes it), not the raw YAML
@@ -470,6 +475,7 @@ def test_dynamic_split_sizing_normalizes_directive_suffixes(tmp_path):
         json.dumps({
             'unittest/test_directive_a.py::test_a': 4500.0,
             'unittest/test_directive_b.py::test_b': 4500.0,
+            'unittest/test_directive_c.py::test_c': 10.0,
             'unittest/unrelated.py::test_cheap': 10.0,
         }))
 
@@ -478,9 +484,10 @@ def test_dynamic_split_sizing_normalizes_directive_suffixes(tmp_path):
         str(db_dir), str(durations_path))
     shards = sorted(s for s in query.stage_to_yaml
                     if s.startswith('Directive-PyTorch-'))
-    # 4500 + 4500 = 9000s -> ceil(9000 / 3600) = 3 shards. Without
-    # normalization both entries would miss .test_durations and fall back to
-    # the global average (~3003s each), giving only 2 shards.
+    # 4500 + 4500 + 10 = 9010s over three tests -> ceil(9010 / 3600) = 3
+    # shards. Without normalization the two heavy entries would miss
+    # .test_durations and fall back to the global average (~2255s each),
+    # giving only 2 shards.
     assert shards == [
         'Directive-PyTorch-1', 'Directive-PyTorch-2', 'Directive-PyTorch-3'
     ]
@@ -490,7 +497,8 @@ def _dynamic_shards(tmp_path: Path,
                     name: str,
                     entries: list,
                     durations: dict,
-                    gpu_count=None) -> list:
+                    gpu_count=None,
+                    stage_durations=None) -> list:
     """Shard names StageQuery sizes for one single-family stage."""
     (tmp_path / 'jenkins' / 'scripts').mkdir(parents=True)
     config = tmp_path / 'jenkins' / 'scripts' / 'test_stage_configs.json'
@@ -517,7 +525,12 @@ def _dynamic_shards(tmp_path: Path,
     durations_path = tmp_path / 'tests' / 'integration' / 'defs' / '.test_durations'
     durations_path.parent.mkdir(parents=True)
     durations_path.write_text(json.dumps(durations))
-    query = StageQuery(str(config), str(db_dir), str(durations_path))
+    stage_path = None
+    if stage_durations is not None:
+        stage_path = durations_path.parent / '.test_durations_by_stage'
+        stage_path.write_text(json.dumps(stage_durations))
+    query = StageQuery(str(config), str(db_dir), str(durations_path),
+                       str(stage_path) if stage_path else None)
     return sorted(s for s in query.stage_to_yaml if s.startswith(f'{name}-'))
 
 
@@ -547,14 +560,97 @@ def test_dynamic_split_sizing_prefers_exact_key_with_options(tmp_path):
     first would drop to the cheaper subtree decoy under the bare node id.
     """
     entry = 'unittest/test_k.py::test_k -k "a"'
+    other = 'unittest/test_other.py::test_other'
     shards = _dynamic_shards(
-        tmp_path, 'ExactK-PyTorch', [entry], {
+        tmp_path, 'ExactK-PyTorch', [entry, other], {
             entry: 4500.0,
+            other: 10.0,
             'unittest/test_k.py::test_k[zzz]': 100.0,
             'unittest/unrelated.py::test_cheap': 10.0,
         })
-    # 4500s -> ceil(4500 / 3600) = 2 shards (the 100s decoy would give 1).
+    # 4500 + 10 = 4510s over two tests -> ceil(4510 / 3600) = 2 shards (the
+    # 100s decoy would give 1).
     assert shards == ['ExactK-PyTorch-1', 'ExactK-PyTorch-2']
+
+
+def test_dynamic_split_sizing_prefers_stage_family_durations(tmp_path):
+    """A family's .test_durations_by_stage records win over .test_durations.
+
+    The shared file prices the entry at 100s (1 shard); the family's own runs
+    took 4500s (2 shards). Another family's records must not apply.
+    """
+    entry = 'unittest/test_fam.py::test_fam'
+    other = 'unittest/test_fam_other.py::test_other'
+    entries = [entry, other]
+    durations = {
+        entry: 100.0,
+        other: 10.0,
+        'unittest/unrelated.py::test_cheap': 10.0
+    }
+    own = _dynamic_shards(tmp_path / 'own',
+                          'Fam-PyTorch',
+                          entries,
+                          durations,
+                          stage_durations={'Fam-PyTorch': {
+                              entry: 4500.0
+                          }})
+    assert own == ['Fam-PyTorch-1', 'Fam-PyTorch-2']
+    elsewhere = _dynamic_shards(
+        tmp_path / 'elsewhere',
+        'Fam-PyTorch',
+        entries,
+        durations,
+        stage_durations={'Other-PyTorch': {
+            entry: 4500.0
+        }})
+    assert elsewhere == ['Fam-PyTorch-1']
+
+
+def test_dynamic_split_sizing_keeps_one_shard_for_a_single_test(tmp_path):
+    """A family never gets more shards than tests: the extra shard would run nothing."""
+    entry = 'unittest/test_one.py::test_one TIMEOUT (180)'
+    shards = _dynamic_shards(tmp_path, 'One-PyTorch', [entry],
+                             {'unittest/test_one.py::test_one': 4200.0})
+    # 4200s alone would be ceil(4200 / 3600) = 2 shards.
+    assert shards == ['One-PyTorch-1']
+
+
+def test_dynamic_split_sizing_caps_shards_at_recorded_subtree(tmp_path):
+    """A directory entry counts as the tests recorded under it."""
+    shards = _dynamic_shards(
+        tmp_path, 'Tree-PyTorch', ['unittest/tree/'], {
+            'unittest/tree/test_a.py::test_a': 5000.0,
+            'unittest/tree/test_b.py::test_b': 5000.0,
+        })
+    # 10000s would be 3 shards, but only two tests are recorded.
+    assert shards == ['Tree-PyTorch-1', 'Tree-PyTorch-2']
+
+
+def test_dynamic_split_sizing_does_not_cap_unrecorded_entries(tmp_path):
+    """An entry absent from .test_durations may stand for many tests: no cap."""
+    shards = _dynamic_shards(tmp_path, 'Unknown-PyTorch', ['unittest/new_dir/'],
+                             {'unittest/unrelated.py::test_big': 10000.0})
+    # The unrecorded entry costs the 10000s average -> 3 shards.
+    assert shards == [
+        'Unknown-PyTorch-1', 'Unknown-PyTorch-2', 'Unknown-PyTorch-3'
+    ]
+
+
+def test_dynamic_split_sizing_falls_back_to_shared_durations(tmp_path):
+    """A test the family did not record is priced from .test_durations."""
+    recorded = 'unittest/test_rec.py::test_rec'
+    missing = 'unittest/test_miss.py::test_miss'
+    shards = _dynamic_shards(
+        tmp_path,
+        'Mixed-PyTorch', [recorded, missing], {
+            recorded: 10.0,
+            missing: 3000.0,
+        },
+        stage_durations={'Mixed-PyTorch': {
+            recorded: 1000.0
+        }})
+    # 1000 (family) + 3000 (shared) = 4000s -> ceil(4000 / 3600) = 2 shards.
+    assert shards == ['Mixed-PyTorch-1', 'Mixed-PyTorch-2']
 
 
 def test_dynamic_split_sizing_matches_blocks_on_cpu_arch(tmp_path):
@@ -619,12 +715,13 @@ def test_dynamic_split_sizing_matches_blocks_on_cpu_arch(tmp_path):
 def test_dynamic_split_sizing_caps_family_gpus(tmp_path, gpu_count,
                                                expected_shards):
     """A family's shards * gpuCount stays within 16 GPUs (min one shard)."""
-    # 36000s of tests would otherwise be ceil(36000 / 3600) = 10 shards.
-    shards = _dynamic_shards(tmp_path,
-                             'Capped-PyTorch', ['unittest/test_big.py'], {
-                                 'unittest/test_big.py::test_a': 36000.0,
-                             },
-                             gpu_count=gpu_count)
+    # Ten 3600s tests would otherwise be ceil(36000 / 3600) = 10 shards.
+    shards = _dynamic_shards(
+        tmp_path,
+        'Capped-PyTorch', ['unittest/test_big.py'],
+        {f'unittest/test_big.py::test_{i}': 3600.0
+         for i in range(10)},
+        gpu_count=gpu_count)
     assert len(shards) == expected_shards
 
 

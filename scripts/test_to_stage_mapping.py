@@ -23,7 +23,8 @@ from ``jenkins/scripts/test_stage_configs.json``. Unrecognized names, and
 known names that map to no tests, are reported on stderr.
 
 For every stage family, the number of generated shards ("<name>-<k>") is
-sized from ``tests/integration/defs/.test_durations`` (~1h/shard) instead of
+sized from ``tests/integration/defs/.test_durations`` (~1h/shard), with each
+family's own records in ``.test_durations_by_stage`` taking precedence, instead of
 the JSON's hardcoded ``splits`` value whenever durations are available; see
 ``_dynamic_split_counts``. Sizing reuses ``block_matches_stage`` /
 ``stage_mako`` from ``jenkins/scripts/cbts/blocks.py`` to
@@ -65,8 +66,9 @@ sys.path.insert(
         'cbts'))
 from cbts.blocks import block_matches_stage  # noqa: E402
 from cbts.blocks import (TARGET_SHARD_SECONDS, Stage, YAMLIndex,
+                         count_runnable_tests, durations_for_family,
                          estimate_entries_duration, load_durations,
-                         stage_key_for_split, stage_mako)
+                         load_stage_durations, stage_key_for_split, stage_mako)
 
 # Safety ceiling against a corrupted/stale .test_durations blowing up shard
 # counts. The per-shard target (TARGET_SHARD_SECONDS) and the duration
@@ -114,8 +116,13 @@ def _phase_of(spec_name: str) -> str:
     return 'post_merge' if 'Post-Merge' in spec_name else 'pre_merge'
 
 
-def _dynamic_split_counts(specs, yaml_index, durations):
-    """Sizes every stage family from its actual (mako-filtered) test set."""
+def _dynamic_split_counts(specs, yaml_index, durations, stage_durations=None):
+    """Sizes every stage family from its actual (mako-filtered) test set.
+
+    A family's own records in ``stage_durations`` (``.test_durations_by_stage``)
+    take precedence over ``durations`` (``.test_durations``), the way a shard
+    balances its tests at run time.
+    """
     if not durations:
         return {}
     avg = sum(durations.values()) / len(durations)
@@ -148,8 +155,10 @@ def _dynamic_split_counts(specs, yaml_index, durations):
             continue
         # Same estimator as CBTS split sizing: exact node id, else subtree
         # sum, else the average (see cbts.blocks.estimate_entries_duration).
-        seconds, unmatched = estimate_entries_duration(sorted(tests), durations,
-                                                       avg)
+        family_durations = durations_for_family(durations, stage_durations,
+                                                spec['name'])
+        seconds, unmatched = estimate_entries_duration(sorted(tests),
+                                                       family_durations, avg)
         if unmatched:
             sys.stderr.write(
                 f"_dynamic_split_counts: {spec['name']}: "
@@ -162,6 +171,12 @@ def _dynamic_split_counts(specs, yaml_index, durations):
             1,
             min(math.ceil(seconds / TARGET_SHARD_SECONDS),
                 _max_splits_for_gpus(spec.get('gpuCount'))))
+        # A shard with no test to run fails, so a family never gets more
+        # shards than the tests it runs. The cap applies only when every entry
+        # is recorded; an unrecorded entry may stand for many tests.
+        runnable = count_runnable_tests(sorted(tests), family_durations)
+        if runnable is not None:
+            k = min(k, max(1, runnable))
         overrides[spec['name']] = k
     if total_tests:
         sys.stderr.write(
@@ -176,18 +191,24 @@ class StageQuery:
     def __init__(self,
                  stage_config_path: str,
                  test_db_dir: str,
-                 durations_path: str = None):
+                 durations_path: str = None,
+                 stage_durations_path: str = None):
         self.test_map, self.yaml_stage_tests = self._parse_tests(test_db_dir)
         yaml_index = YAMLIndex.load(Path(test_db_dir))
         durations = load_durations(
             Path(durations_path)) if durations_path else {}
+        stage_durations = load_stage_durations(
+            Path(stage_durations_path)) if stage_durations_path else {}
         self.stage_to_yaml, self.yaml_to_stages = self._parse_stage_mapping(
-            stage_config_path, yaml_index, durations)
+            stage_config_path, yaml_index, durations, stage_durations)
         # Build dynamic backend mapping from discovered data
         self._backend_keywords = self._discover_backend_keywords()
 
     @staticmethod
-    def _parse_stage_mapping(stage_config_path, yaml_index, durations):
+    def _parse_stage_mapping(stage_config_path,
+                             yaml_index,
+                             durations,
+                             stage_durations=None):
         """Expands jenkins/scripts/test_stage_configs.json.
 
         the single source of truth for sharded L0 test stage families, also
@@ -197,23 +218,28 @@ class StageQuery:
         stage_to_yaml = {}
         yaml_to_stages = defaultdict(list)
         for stage, yml in StageQuery._expand_json_specs(stage_config_path,
-                                                        yaml_index, durations):
+                                                        yaml_index, durations,
+                                                        stage_durations):
             stage_to_yaml[stage] = yml
             yaml_to_stages[yml].append(stage)
         return stage_to_yaml, yaml_to_stages
 
     @staticmethod
-    def _expand_json_specs(json_path, yaml_index, durations):
+    def _expand_json_specs(json_path,
+                           yaml_index,
+                           durations,
+                           stage_durations=None):
         """Mirrors buildStageConfigsFromSpecs in jenkins/L0_Test.groovy.
 
         for each stage family spec, yields (stageName-k, yamlFile.yml) for k
         in 1..splits, where splits is dynamically sized from `.test_durations`
-        when eligible (see _dynamic_split_counts), else the JSON's hardcoded
+        (overridden per family by `.test_durations_by_stage`) when eligible (see _dynamic_split_counts), else the JSON's hardcoded
         fallback value.
         """
         with open(json_path, 'r') as f:
             specs = json.load(f)['configs']
-        overrides = _dynamic_split_counts(specs, yaml_index, durations)
+        overrides = _dynamic_split_counts(specs, yaml_index, durations,
+                                          stage_durations)
         for spec in specs:
             yml = spec['testDB'] + '.yml'
             splits = overrides.get(spec['name'], spec['splits'])
@@ -388,13 +414,17 @@ def main():
                           'test-db')
     durations_path = os.path.join(args.repo_root, 'tests', 'integration',
                                   'defs', '.test_durations')
+    stage_durations_path = os.path.join(args.repo_root, 'tests', 'integration',
+                                        'defs', '.test_durations_by_stage')
 
     if args.emit_splits:
         with open(stage_config, 'r') as f:
             specs = json.load(f)['configs']
         yaml_index = YAMLIndex.load(Path(db_dir))
         durations = load_durations(Path(durations_path))
-        overrides = _dynamic_split_counts(specs, yaml_index, durations)
+        stage_durations = load_stage_durations(Path(stage_durations_path))
+        overrides = _dynamic_split_counts(specs, yaml_index, durations,
+                                          stage_durations)
         for spec in specs:
             k = overrides.get(spec['name'])
             if k is not None and k != spec['splits']:
@@ -404,7 +434,8 @@ def main():
         print(json.dumps(overrides))
         return
 
-    query = StageQuery(stage_config, db_dir, durations_path)
+    query = StageQuery(stage_config, db_dir, durations_path,
+                       stage_durations_path)
 
     if args.tests or args.test_list:
         patterns = []

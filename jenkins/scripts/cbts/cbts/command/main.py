@@ -47,6 +47,7 @@ from cbts.blocks import (
     compute_stage_split_counts,
     compute_stage_test_counts,
     load_durations,
+    load_stage_durations,
     parse_stages,
     write_filtered_test_db,
 )
@@ -614,6 +615,9 @@ def _run(args: _Args) -> int:
                     yaml_index=yaml_index,
                     removed=tier.removed,
                     durations=durations,
+                    stage_durations=load_stage_durations(
+                        repo_root / "tests/integration/defs/.test_durations_by_stage"
+                    ),
                 )
             cov_reason = dict(tier.detail)
             cov_reason["narrowed_stages"] = len(result.affected_stage_split_counts)
@@ -643,7 +647,8 @@ def _run(args: _Args) -> int:
             affected_stages=set(result.affected_stages),
             block_filters=result.block_filters,
         )
-        # Size each narrowed stage's split count to ~1h/shard from .test_durations.
+        # Size each narrowed stage's split count to ~1h/shard from .test_durations, with each
+        # stage family's own .test_durations_by_stage records taking precedence.
         durations = load_durations(repo_root / "tests/integration/defs/.test_durations")
         result.affected_stage_split_counts = compute_stage_split_counts(
             yaml_index=yaml_index,
@@ -651,6 +656,9 @@ def _run(args: _Args) -> int:
             affected_stages=set(result.affected_stages),
             block_filters=result.block_filters,
             durations=durations,
+            stage_durations=load_stage_durations(
+                repo_root / "tests/integration/defs/.test_durations_by_stage"
+            ),
         )
 
     _log_decision_to_stderr(stages, result)
