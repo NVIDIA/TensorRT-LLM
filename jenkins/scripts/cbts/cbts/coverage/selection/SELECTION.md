@@ -446,3 +446,75 @@ so the decline rate is queryable per verdict rather than only readable in `s_rea
 Groovy filters stages by `affected_stages` and renders each stage's test list from
 `test_db_dir_override`; when that YAML is absent the stage falls back to the source test-db, i.e.
 runs in full.
+
+---
+
+## 10. Native C/C++/CUDA selection (`--native-mode enabled`, `file-v1`)
+
+When `--native-mode enabled` is passed to `cbts.command main`, Tier 2 also audits non-Python C/C++/CUDA
+residual files (`native_file_selector.py`) without static C++ or Python call-graph heuristics:
+
+- **Post-Merge ground truth (`file-v1`)**: `L0_PostMerge` extracts CMake `codemodel-v2`, `ninja -t deps`
+  preprocessor include cones, in-process `libzstd.so.1` `.cubin.tar.zst` archives, and parallel ELF
+  `.o`/precompiled `.a`/`.so`/`.cubin` symbols + `<sym>#`/`<poly>#`/`<obj>#<shared>` hubs + dynamic
+  `so_sym:` intersection + Tarjan SCC bitmasks + `_ZTI` virtual inheritance + `.init_array` direct/indirect
+  (`.data*` / vtable) constructor reachability (`native_build_graph.py`, `native-build-graph-v2`),
+  joins them with four-way runtime portal and CUDA kernel/graph probes (`native_runtime.py`,
+  `cbts_cuda_hook.c`), and flattens them into `(file = <repo_rel_path>, qualname = "<native>")` rows in
+  `cbts_touchmap.sqlite`. Any CUDA hook table/symbol overflow records a stage-scoped `incomplete` taint
+  (`native_cuda_hook_overflow`) so affected stages are never under-run.
+- **Five fail-closed mechanical gates**:
+  1. `native_untracked_or_build_file` / `native_no_diff`: files absent from `known_native_files`
+     (`CMakeLists.txt`, `.cmake`, `requirements.txt`, `.a`/`.so`, newly added/deleted sources) or
+     missing readable post-images / reconstructible diff hunks decline (and are rejected upfront in
+     `coverage_preflight` before downloading artifacts);
+  2. `native_include_topology_changed` / `native_preprocessor_changed` / `native_unparsable`: adding,
+     removing, changing, repeating, reordering, or moving any `#include` or `#include_next` directive
+     declines (there is no `TU ∪ Header` include-addition union); raw source through the last complete
+     logical `#include` / `#include_next` (after C++ Phase-2 `\`-newline splicing) must match verbatim;
+     any `#if*` / `#elif*` / `#else` / `#endif` conditional edit or movement across code declines;
+     adding/removing header `#define` macro names or changing object-like, X-macro, or constant-valued
+     `#define` bodies, modifying ABI pragmas (`#pragma pack`, `#line`, or non-local `#undef`), or
+     unbalanced/conditional-branch-mismatched brackets declines;
+  3. `native_dlopen_initializer` / `native_binding_or_ctor_changed`: files with Post-Merge `.init_array`
+     non-registration constructors decline, and a closed-world structural C++/CUDA scanner declines any
+     diff touching `TORCH_LIBRARY*` / `NB_MODULE` / `PYBIND11_MODULE` / `RegisterOperators`,
+     `__attribute__` / `[[gnu::...]]` / `_Pragma(...)` / ELF-directive `asm(...)`, `extern "C"` linkage
+     wrappers, non-COMDAT `STB_WEAK` hook symbol overrides, unrecognized macro or nested-type blocks,
+     added or removed non-`constexpr` namespace-scope / in-class `static` definitions (alone or in mixed
+     diffs), or added/removed/reordered non-static data members and literal-preserving non-static member
+     default initializers (`= expr` or `{expr}`);
+  4. `native_db_drift_conflict`: checked upfront before both `modeling_v2` and file-level lookups;
+     unverified (`None`) drift or any `db_commit..merge_base` changed path outside the strict harmless
+     pure-documentation allowlist (`docs/**.{md,rst,txt}`, root `README.md` / `LICENSE*` — preserved
+     with `git diff --no-renames --name-only -z` so rename sources are never hidden) declines;
+  5. `native_zero_recorded_tests`: empty `db.tests_touching_file(path)` declines.
+- **Physical outer black-box degradation & stage-family retention**:
+  - Translation units and headers resolve directly to `db.tests_touching_file(path)` (already closed over
+    `ninja -t deps` include cones and ELF `_ZTI` derived clusters), while any stage that recorded
+    collection-time (`test == ''`) touches on the matched native files omits its stage family from
+    `skippable` so dedicated and shared blocks stay intact;
+  - Residual potentially in-repo `<native_portal>` misses merge into `impacted` per stage/test (or omit
+    the stage family from `skippable` when recorded under `test == ''`);
+  - Isolated `modeling_v2/models/<family>/csrc/` native source/header edits with readable post-images and
+    valid diff hunks degrade to `db.tests_touching_mv2_family(family)` (and exclude stage families with
+    collection-time touches on any file in that family);
+  - Uninstrumented `*-CPP-*` GoogleTest stages remain outside `cov.skippable` and always run in full,
+    `cpp/test_unit_tests.py` / `cpp/test_multi_gpu.py` wrapper entries and source-scanning tests (such as
+    PEFT grouped-GEMM and GLM-5.3 Lamport layout checks) are retained inside instrumented stages, and
+    changes touching `CUDADriverWrapper` handle-resolved launch paths keep all native stage families in
+    full unless `TouchDB` records `native_cuda_dlsym_hook=1`.
+- **Multi-architecture policy (CPU fusion-first + GPU independent-first with cautious fusion)**:
+  - **CPU host architectures (`x86_64` + `SBSA/aarch64`)**: `pystart-report` fuses both canonical
+    `NativeBuildGraph` artifacts into a unified spine (`known_files`, `file_target_cones`,
+    `dlopen_initializer_files`) while expanding each stage's `<native_portal>` hits through its own
+    `<host_arch>@*` `.o` subgraph so `#ifdef __x86_64__` vs `#ifdef __aarch64__` headers stay faithful.
+    Every stage family requires its host CPU architecture to be present in `native_host_archs` (an empty
+    or missing host-arch list keeps all native stages in full).
+  - **GPU SM architectures (`SM80`/`86`/`89`/`90`/`100`/`120`)**: each GPU stage family narrows
+    independently from its own `<native>` runtime rows (never borrowing `safe` skips across SM
+    generations), with three cautious guards: (i) multi-SM fatbin `.cu` sources act as file-level boxes
+    without guessing `#if __CUDA_ARCH__` branches; (ii) YAML blocks shared across multiple GPU stage
+    families cautiously union `impacted` across all serving families; and (iii) every scheduled split of
+    a stage family in `L0_Test.groovy` must independently appear in `native_covered_stages` before that
+    family can prune native tests.

@@ -12,27 +12,17 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CBTS entry point.
-
-Modes:
-  python3 -m cbts.command main --list-needed-diffs
-      Print the union of rules' `needs_diff_for` patterns, one per line.
-  python3 -m cbts.command main INPUT_JSON
-      INPUT_JSON: {changed_files: [...], diffs: {path: diff}}.
-      Stages are parsed from jenkins/L0_Test.groovy; YAMLs from
-      tests/integration/test_lists/test-db/. Decision JSON goes to stdout
-      with keys: scope, affected_stages, reasons, test_db_dir_override,
-      affected_stage_test_counts, affected_stage_split_counts.
-
-Run from the TRT-LLM repo root or pass --repo-root.
-"""
+"""CBTS entry point (`python3 -m cbts.command main`)."""
 
 from __future__ import annotations
 
+import hashlib
 import json
+import subprocess
 import sys
+import tempfile
 from collections import Counter
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Optional
 
@@ -47,12 +37,18 @@ from cbts.blocks import (
     parse_stages_from_groovy,
     write_filtered_test_db,
 )
+from cbts.coverage.selection.native_file_selector import (
+    DEFAULT_NATIVE_MODE,
+    NATIVE_MODES,
+    NATIVE_NEEDS_DIFF_FOR,
+)
 from cbts.coverage.tier import (
     DEFAULT_NO_DATA_POLICY,
     NO_DATA_POLICIES,
     apply_coverage_tier,
     compute_coverage_stage_counts,
     coverage_preflight,
+    merge_rule_block_filters,
     open_db,
     write_coverage_test_db,
 )
@@ -72,12 +68,7 @@ from cbts.rules.tests_def import TestsDefRule
 from cbts.rules.visual_gen import VisualGenRule
 from cbts.rules.waives import WaivesRule
 
-# Files the coverage tier maps to qualnames; without their diffs it stays file-level.
 COVERAGE_NEEDS_DIFF_FOR: tuple[str, ...] = ("**/*.py",)
-
-# --- Rule registry -----------------------------------------------------------
-
-# Classes are used for `--list-needed-diffs` (no need to construct).
 RULE_CLASSES: list[type[Rule]] = [
     PythonFormattingRule,
     WaivesRule,
@@ -92,30 +83,57 @@ RULE_CLASSES: list[type[Rule]] = [
     DocsRule,
     OutOfScopeRule,
 ]
+_TESTSONLY_FAMILY: frozenset[str] = frozenset(
+    "testsonly waiveonly testdefonly cpptestsonly testlistonly visualgenonly "
+    "specdeconly modelingv2only agentflowonly openengineonly docsonly".split()
+)
+_DECLINE_CATEGORIES: tuple[tuple[str, str], ...] = (
+    ("a rule forced fallback", "rule_forced_fallback"),
+    ("no residual", "no_residual"),
+    ("non-core-Python residual file", "non_core_python"),
+    ("non-Python residual file", "non_python"),
+    ("shared test infrastructure change", "shared_test_infrastructure"),
+    ("zero-touch residual file", "zero_touch"),
+    ("native_zero_recorded_tests", "zero_touch"),
+    ("no usable diff", "no_usable_diff"),
+    ("native_no_diff", "no_usable_diff"),
+    ("import-executed change", "import_executed"),
+    ("unparsable source", "unparsable_source"),
+    ("native_unparsable", "unparsable_source"),
+    ("closure change", "closure_change"),
+    ("native_db_unavailable", "native_db_unavailable"),
+    ("native_untracked_or_build_file", "native_untracked"),
+    ("native_dlopen_initializer", "native_dlopen_init"),
+    ("native_include_topology_changed", "native_include_changed"),
+    ("native_preprocessor_changed", "native_include_changed"),
+    ("native_binding_or_ctor_changed", "native_binding_or_ctor"),
+    ("native_db_drift_conflict", "native_drift_conflict"),
+    ("coverage DB metadata", "metadata_mismatch"),
+    ("coverage tier errored", "tier_error"),
+)
 
 
-def build_rules(
-    yaml_index: YAMLIndex,
-    stages: dict[str, Stage],
-    repo_root: Path,
-) -> list[Rule]:
+_REPO_ROOT_RULES = (
+    TestsDefRule,
+    CppTestsRule,
+    TestListRule,
+    VisualGenRule,
+    ModelingV2Rule,
+    OutOfScopeRule,
+)
+
+
+def build_rules(yaml_index: YAMLIndex, stages: dict[str, Stage], repo_root: Path) -> list[Rule]:
     return [
-        PythonFormattingRule(),
-        WaivesRule(yaml_index, stages),
-        TestsDefRule(yaml_index, stages, repo_root=repo_root),
-        CppTestsRule(yaml_index, stages),
-        TestListRule(yaml_index, stages, repo_root=repo_root),
-        VisualGenRule(yaml_index, stages, repo_root=repo_root),
-        SpecDecRule(yaml_index, stages),
-        ModelingV2Rule(yaml_index, stages, repo_root=repo_root),
-        AgentFlowRule(yaml_index, stages),
-        OpenEngineRule(yaml_index, stages),
-        DocsRule(yaml_index, stages),
-        OutOfScopeRule(yaml_index, stages, repo_root=repo_root),
+        cls()
+        if cls is PythonFormattingRule
+        else (
+            cls(yaml_index, stages, repo_root=repo_root)
+            if cls in _REPO_ROOT_RULES
+            else cls(yaml_index, stages)
+        )
+        for cls in RULE_CLASSES
     ]
-
-
-# --- Selector ---------------------------------------------------------------
 
 
 @dataclass
@@ -123,258 +141,150 @@ class SelectionResult:
     """Aggregated CBTS decision serialized to JSON for Groovy."""
 
     scope: Optional[str]
-    # Per-rule scopes of every fired rule incl noop (the combined `scope`
-    # rolls these up; noop gives way to actionable scopes there).
     scopes: list[str] = field(default_factory=list)
     affected_stages: set[str] = field(default_factory=set)
     reasons: list[dict] = field(default_factory=list)
     block_filters: dict[tuple[str, int], dict[str, set[str]]] = field(default_factory=dict)
     test_db_dir_override: Optional[str] = None
-    # Per-stage kept-entry count (decision telemetry / diagnostics).
     affected_stage_test_counts: dict[str, int] = field(default_factory=dict)
-    # Per-stage duration-sized pytest-split count (Groovy cbtsResizeSplits slices to it).
     affected_stage_split_counts: dict[str, int] = field(default_factory=dict)
-    # Aggregated `any(rule.sanity_relevant)` across fired rules. Default
-    # True is safe; Groovy Layer 2 keeps PackageSanityCheck only when True.
     sanity_required: bool = True
-    # Legacy perf-relevance signal kept in decision JSON for diagnostics.
     perfsanity_required: bool = True
-    # Full-size multi-GPU opt-in; coverage selects these via affected_stages.
     enable_multi_gpu: bool = False
     coverage_dropped_stages: list[str] = field(default_factory=list)
-    # Post-merge build the consulted touch DB came from; makes a decision replayable.
     coverage_db_build: Optional[int] = None
-    # Revision the DB was collected at and main's distance from it.
     coverage_db_commit: Optional[str] = None
     coverage_db_lag: Optional[int] = None
-    # The PR's base and the DB's distance from it, retained for telemetry.
     coverage_db_base_commit: Optional[str] = None
     coverage_db_drift: Optional[int] = None
     coverage_db_drift_status: str = ""
-    # Whether drift was measurable: ok / unknown; empty when no DB was consulted.
     coverage_freshness: str = ""
-    # Files left after Tier 1; the patch compatibility check is scoped to these paths.
     coverage_residual_files: list[str] = field(default_factory=list)
-    # clean / conflict / unknown / not_attempted.
     coverage_compatibility: str = "not_attempted"
-    # Stable classification for coverage-tier fallback telemetry.
     coverage_decline_reason: str = ""
     coverage_decline_category: str = ""
-    # Residual files the forge API returned no patch for; they fall back to file level.
     coverage_no_diff_files: int = 0
 
     def to_json(self) -> str:
         data = {
-            "scope": self.scope,
-            "scopes": list(self.scopes),
-            "affected_stages": sorted(self.affected_stages),
-            "reasons": list(self.reasons),
-            "test_db_dir_override": self.test_db_dir_override,
-            "affected_stage_test_counts": dict(self.affected_stage_test_counts),
-            "affected_stage_split_counts": dict(self.affected_stage_split_counts),
-            "sanity_required": self.sanity_required,
-            "perfsanity_required": self.perfsanity_required,
-            "enable_multi_gpu": self.enable_multi_gpu,
-            "coverage_dropped_stages": sorted(self.coverage_dropped_stages),
-            "coverage_db_build": self.coverage_db_build,
-            "coverage_db_commit": self.coverage_db_commit,
-            "coverage_db_lag": self.coverage_db_lag,
-            "coverage_db_base_commit": self.coverage_db_base_commit,
-            "coverage_db_drift": self.coverage_db_drift,
-            "coverage_db_drift_status": self.coverage_db_drift_status,
-            "coverage_freshness": self.coverage_freshness,
-            "coverage_residual_files": list(self.coverage_residual_files),
-            "coverage_compatibility": self.coverage_compatibility,
-            "coverage_decline_reason": self.coverage_decline_reason,
-            "coverage_decline_category": self.coverage_decline_category,
-            "coverage_no_diff_files": self.coverage_no_diff_files,
+            f.name: sorted(val)
+            if isinstance(val := getattr(self, f.name), set)
+            else (
+                list(val)
+                if isinstance(val, list)
+                else (dict(val) if isinstance(val, dict) else val)
+            )
+            for f in fields(self)
+            if f.name != "block_filters"
         }
+        data["coverage_dropped_stages"] = sorted(self.coverage_dropped_stages)
         return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
 
-def _load_coverage_db_meta(path: Optional[str]) -> dict:
-    """artifact.py's selection JSON; empty when absent or unreadable."""
+def _load_coverage_db_meta_checked(path: Optional[str]) -> tuple[dict, Optional[str]]:
     if not path:
-        return {}
+        return {}, None
     try:
         data = json.loads(Path(path).read_text())
     except (OSError, json.JSONDecodeError) as e:
         print(f"coverage DB meta unreadable ({path}): {e}", file=sys.stderr)
-        return {}
-    return data if isinstance(data, dict) else {}
+        return {}, f"coverage DB metadata unreadable ({path})"
+    return (
+        (data, None)
+        if isinstance(data, dict)
+        else ({}, f"coverage DB metadata must be a JSON object ({path})")
+    )
+
+
+def _load_coverage_db_meta(path: Optional[str]) -> dict:
+    meta, _ = _load_coverage_db_meta_checked(path)
+    return meta
 
 
 def _coverage_decline_category(reason: str) -> str:
-    """Map a human-readable Tier-2 decline reason to a stable telemetry category."""
-    categories = (
-        ("a rule forced fallback", "rule_forced_fallback"),
-        ("no residual", "no_residual"),
-        ("non-core-Python residual file", "non_core_python"),
-        ("non-Python residual file", "non_python"),
-        ("shared test infrastructure change", "shared_test_infrastructure"),
-        ("zero-touch residual file", "zero_touch"),
-        ("no usable diff", "no_usable_diff"),
-        ("import-executed change", "import_executed"),
-        ("unparsable source", "unparsable_source"),
-        ("closure change", "closure_change"),
-        ("coverage tier errored", "tier_error"),
-    )
     return (
-        next((category for text, category in categories if text in reason), "other")
+        next((cat for text, cat in _DECLINE_CATEGORIES if text in reason), "other")
         if reason
         else ""
     )
 
 
-def _rule_reason(rule, r) -> dict:
-    """One rule's structured reason entry: `{source, blocks, stages}`."""
-    return {
-        "source": rule.name,
-        "blocks": len(r.block_filters),
-        "stages": len(r.affected_stages),
-    }
-
-
-# Scopes that compose: a PR mixing waive + test-def + test-list edits
-# combines to a single "testsonly" scope rather than falling back.
-_TESTSONLY_FAMILY: frozenset[str] = frozenset(
-    {
-        "testsonly",
-        "waiveonly",
-        "testdefonly",
-        "cpptestsonly",
-        "testlistonly",
-        "visualgenonly",
-        "specdeconly",
-        "modelingv2only",
-        "agentflowonly",
-        "openengineonly",
-        "docsonly",
-    }
-)
-
-
 def _combine_scopes(scopes: list[str]) -> Optional[str]:
-    """Combine rule scopes.
-
-    Rules with scope="noop" (out-of-scope claims) give way to any
-    actionable rule that also fired. When only noop fired, returns
-    "noop". Otherwise: identical scopes pass through; testsonly-family
-    mixes combine to "testsonly"; anything else returns None.
-    """
     if not scopes:
         return None
-    real = [s for s in scopes if s != "noop"]
-    if not real:
+    if not (real := [s for s in scopes if s != "noop"]):
         return "noop"
     s = set(real)
-    if len(s) == 1:
-        return next(iter(s))
-    if s <= _TESTSONLY_FAMILY:
-        return "testsonly"
-    return None
+    return next(iter(s)) if len(s) == 1 else ("testsonly" if s <= _TESTSONLY_FAMILY else None)
 
 
 class Selector:
     def __init__(self, stages: dict[str, Stage]) -> None:
         self.stages = stages
+        self.pairs: list[tuple[Rule, RuleResult]] = []
+        self.handled: set[str] = set()
 
     def run(self, pr: PRInputs, rules: list[Rule]) -> SelectionResult:
-        code_pr = replace(
-            pr,
-            changed_files=[
-                path
-                for path in pr.changed_files
-                if path not in pr.docstring_only_files | pr.formatting_only_files
-            ],
-        )
-        pairs: list[tuple[Rule, RuleResult]] = []
-        for rule in rules:
-            result = rule.apply(pr if rule.handles_docstrings else code_pr)
-            if result is not None:
-                pairs.append((rule, result))
+        skip_files = pr.docstring_only_files | pr.formatting_only_files
+        code_pr = replace(pr, changed_files=[p for p in pr.changed_files if p not in skip_files])
+        pairs = [
+            (rule, res)
+            for rule in rules
+            if (res := rule.apply(pr if rule.handles_docstrings else code_pr)) is not None
+        ]
+        handled = {f for _, r in pairs for f in r.handled_files}
+        self.pairs, self.handled = pairs, handled
+        rule_reasons = [
+            {"source": rule.name, "blocks": len(r.block_filters), "stages": len(r.affected_stages)}
+            for rule, r in pairs
+        ]
 
-        handled: set[str] = set()
-        for _, r in pairs:
-            handled |= r.handled_files
-        # Expose for the coverage tier (Tier 2), which unions over the residual.
-        self.pairs = pairs
-        self.handled = handled
-        rule_reasons = [_rule_reason(rule, r) for rule, r in pairs]
-
-        unhandled = sorted(set(pr.changed_files) - handled)
-        if unhandled:
+        if unhandled := sorted(set(pr.changed_files) - handled):
             return SelectionResult(
                 scope=None,
-                reasons=rule_reasons
-                + [{"source": "fallback", "reason": "unhandled_files", "files": unhandled}],
+                reasons=[
+                    *rule_reasons,
+                    {"source": "fallback", "reason": "unhandled_files", "files": unhandled},
+                ],
             )
-
         if not pairs:
             return SelectionResult(
-                scope=None,
-                reasons=[{"source": "fallback", "reason": "no_rule_contributed"}],
+                scope=None, reasons=[{"source": "fallback", "reason": "no_rule_contributed"}]
             )
 
         scope = _combine_scopes([r.scope for _, r in pairs])
         if scope is None:
-            # scope=None is a rule's force-fallback signal; attribute it, not a scope conflict.
             forced = sorted({rule.name for rule, r in pairs if r.scope is None})
-            if forced:
-                fb = {"source": "fallback", "reason": "forced_by_rules", "rules": forced}
-            else:
-                actionable = sorted({r.scope for _, r in pairs if r.scope and r.scope != "noop"})
-                fb = {"source": "fallback", "reason": "scopes_uncombinable", "scopes": actionable}
-            return SelectionResult(scope=None, reasons=rule_reasons + [fb])
+            fb = (
+                {"source": "fallback", "reason": "forced_by_rules", "rules": forced}
+                if forced
+                else {
+                    "source": "fallback",
+                    "reason": "scopes_uncombinable",
+                    "scopes": sorted({r.scope for _, r in pairs if r.scope and r.scope != "noop"}),
+                }
+            )
+            return SelectionResult(scope=None, reasons=[*rule_reasons, fb])
 
-        affected_stages: set[str] = set()
-        for _, r in pairs:
-            affected_stages |= r.affected_stages
-
-        # If rules fired but no stages resolved, return scope=None so
-        # downstream falls back to baseline. Exception: scope="noop" — the
-        # rule explicitly claimed files that need no test stages (e.g. QA
-        # test-list edits the pre-merge pipeline doesn't consume), so the
-        # empty stage set is intentional and gets preserved through to
-        # Groovy Layer 2.
+        affected_stages = {s for _, r in pairs for s in r.affected_stages}
         if not affected_stages and scope != "noop":
             return SelectionResult(
                 scope=None,
-                reasons=rule_reasons + [{"source": "fallback", "reason": "no_stages_resolved"}],
+                reasons=[*rule_reasons, {"source": "fallback", "reason": "no_stages_resolved"}],
             )
-
-        # Aggregate per-block prefix->{waive_ids} across rules.
-        block_filters: dict[tuple[str, int], dict[str, set[str]]] = {}
-        for _, r in pairs:
-            for key, prefix_to_waives in r.block_filters.items():
-                dst = block_filters.setdefault(key, {})
-                for prefix, waives in prefix_to_waives.items():
-                    dst.setdefault(prefix, set()).update(waives)
-
-        sanity_required = any(r.sanity_relevant for _, r in pairs)
-        perfsanity_required = any(r.perfsanity_relevant for _, r in pairs)
 
         return SelectionResult(
             scope=scope,
             scopes=sorted({r.scope for _, r in pairs if r.scope}),
             affected_stages=affected_stages,
             reasons=rule_reasons,
-            block_filters=block_filters,
-            sanity_required=sanity_required,
-            perfsanity_required=perfsanity_required,
+            block_filters=merge_rule_block_filters(pairs),
+            sanity_required=any(r.sanity_relevant for _, r in pairs),
+            perfsanity_required=any(r.perfsanity_relevant for _, r in pairs),
         )
 
 
-# --- Input loading ----------------------------------------------------------
-
-
-def _load_pr_inputs(input_json_path: Path, repo_root: Path) -> PRInputs:
-    data = json.loads(input_json_path.read_text())
-    # Pre-strip blank- and comment-only `+/-` lines once so every rule
-    # sees a "meaningful changes only" diff. Avoids spurious anchor
-    # walk-up and stage-select misfires from cosmetic edits.
-    # A null diff (PR API omits the patch for binary, rename, or
-    # too-large diffs) normalizes to an empty diff.
+def _load_pr_inputs_from_dict(data: dict, repo_root: Path) -> PRInputs:
     raw_diffs = {path: d or "" for path, d in data.get("diffs", {}).items()}
     raw_diff_counts = Counter(raw_diffs.values())
     diffs = {path: strip_noop_diff_lines(diff) for path, diff in raw_diffs.items()}
@@ -388,8 +298,6 @@ def _load_pr_inputs(input_json_path: Path, repo_root: Path) -> PRInputs:
             source = (repo_root / path).read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
-        # Forge APIs repeat a renamed file's patch for its old and new paths.
-        # Content equivalence alone cannot prove that such a move has no impact.
         if raw_diff_counts[raw_diff] == 1 and is_formatting_only_change(source, raw_diff):
             formatting_only_files.add(path)
             continue
@@ -409,77 +317,261 @@ def _load_pr_inputs(input_json_path: Path, repo_root: Path) -> PRInputs:
     )
 
 
-# --- CLI --------------------------------------------------------------------
+def _load_pr_inputs(input_json_path: Path, repo_root: Path) -> PRInputs:
+    return _load_pr_inputs_from_dict(json.loads(input_json_path.read_text()), repo_root)
 
 
-@click.command("main", context_settings={"help_option_names": ["-h", "--help"]})
-@click.argument("input_json", required=False)
-@click.option(
-    "--list-needed-diffs",
-    "list_needed_diffs",
-    is_flag=True,
-    help="Print the union of all rules' needs_diff_for patterns and exit.",
-)
-@click.option(
-    "--repo-root",
-    default=".",
-    help="Path to the TRT-LLM repo root (default: current working directory).",
-)
-@click.option(
-    "--test-db",
-    default=None,
-    help="Override path to the test-db YAML directory "
-    "(default: <repo-root>/tests/integration/test_lists/test-db).",
-)
-@click.option(
-    "--groovy-file",
-    default=None,
-    help="Override path to the Jenkins test Groovy file "
-    "(default: <repo-root>/jenkins/L0_Test.groovy).",
-)
-@click.option(
-    "--coverage-db",
-    default=None,
-    help="Path to cbts_touchmap.sqlite. When set, the coverage tier (Tier 2) "
-    "runs on fallbacks and may drop fully-safe single-GPU stages.",
-)
-@click.option(
-    "--coverage-db-meta",
-    default=None,
-    help="Path to artifact's --print-selection JSON, describing which DB "
-    "--coverage-db is. Its topology and compatibility metadata are recorded.",
-)
-@click.option(
-    "--no-data-policy",
-    type=click.Choice(NO_DATA_POLICIES),
-    default=DEFAULT_NO_DATA_POLICY,
-    help="How to treat a changed function with no rows in the coverage DB: "
-    "'file' force-runs every test entering that file, 'importers' only the "
-    "file's <module> touch set, 'ignore' treats it as impacting nothing "
-    f"(default: {DEFAULT_NO_DATA_POLICY}).",
-)
-def main(
-    input_json,
-    list_needed_diffs,
-    repo_root,
-    test_db,
-    groovy_file,
-    coverage_db,
-    coverage_db_meta,
-    no_data_policy,
-):
-    """CBTS — Change-Based Testing Selection for TRT-LLM CI."""
-    args = _Args(
-        input_json=input_json,
-        list_needed_diffs=list_needed_diffs,
-        repo_root=repo_root,
-        test_db=test_db,
-        groovy_file=groovy_file,
-        coverage_db=coverage_db,
-        coverage_db_meta=coverage_db_meta,
-        no_data_policy=no_data_policy,
+def resolve_checkout_paths(
+    repo_root: str | Path, test_db: Optional[str] = None, groovy_file: Optional[str] = None
+) -> tuple[Path, Path, Path]:
+    repo = Path(repo_root).resolve()
+    return (
+        repo,
+        Path(test_db) if test_db else repo / "tests/integration/test_lists/test-db",
+        Path(groovy_file) if groovy_file else repo / "jenkins/L0_Test.groovy",
     )
-    sys.exit(_run(args))
+
+
+def _attach_fallback_decline(reasons: list[dict], decline_note: str) -> None:
+    if decline_note:
+        for item in reasons:
+            if isinstance(item, dict) and item.get("source") == "fallback":
+                item["coverage_declined"] = decline_note
+                break
+
+
+def evaluate_tier1_and_preflight(
+    raw_data: dict,
+    repo_root: Path,
+    yaml_index: YAMLIndex,
+    stages: dict[str, Stage],
+    *,
+    native_mode: str = DEFAULT_NATIVE_MODE,
+) -> tuple[PRInputs, Selector, SelectionResult]:
+    pr = _load_pr_inputs_from_dict(raw_data, repo_root)
+    selector = Selector(stages)
+    result = selector.run(pr, build_rules(yaml_index, stages, repo_root))
+    if result.scope is None:
+        result.coverage_residual_files, result.coverage_decline_reason = coverage_preflight(
+            pr, selector.pairs, selector.handled, native_mode=native_mode, repo_root=repo_root
+        )
+        result.coverage_decline_category = _coverage_decline_category(
+            result.coverage_decline_reason
+        )
+        if result.coverage_decline_reason:
+            _attach_fallback_decline(result.reasons, result.coverage_decline_reason)
+    return pr, selector, result
+
+
+def _git_diff_name_only_no_renames(git_dir: Path, rev_a: str, rev_b: str) -> Optional[set[str]]:
+    proc = subprocess.run(
+        ["git", "-C", str(git_dir), "diff", "--no-renames", "--name-only", "-z", rev_a, rev_b],
+        capture_output=True,
+        check=False,
+    )
+    return (
+        {raw.decode("utf-8", "surrogateescape") for raw in proc.stdout.split(b"\0") if raw}
+        if proc.returncode == 0
+        else None
+    )
+
+
+def _is_nonempty_str_list(val: object) -> bool:
+    return isinstance(val, list) and all(isinstance(p, str) and bool(p) for p in val)
+
+
+def _resolve_drift_files(
+    repo_root: Path, meta: dict, db_commit: Optional[str]
+) -> Optional[set[str]]:
+    """Return changed files between `db_commit` and `base_commit`, or `None` if unverifiable."""
+    meta_commit, base_commit = meta.get("commit"), meta.get("base_commit")
+    if meta_commit and db_commit and str(meta_commit) != str(db_commit):
+        return None
+    if "drift_changed_files" in meta:
+        explicit = meta.get("drift_changed_files")
+        if explicit is None:
+            if meta.get("allow_git_drift_fallback") is False:
+                return None
+        elif not _is_nonempty_str_list(explicit):
+            return None
+        else:
+            if not (db_commit or meta_commit) or not base_commit:
+                return None
+            if (
+                meta.get("replay")
+                and not meta.get("check_db_drift")
+                and (not db_commit or str(db_commit) != str(base_commit))
+            ):
+                return None
+            return set(explicit)
+
+    if (
+        meta.get("allow_git_drift_fallback") is False
+        or not (eff_commit := db_commit or meta_commit)
+        or not base_commit
+    ):
+        return None
+    if str(eff_commit) == str(base_commit):
+        if (db_commit and str(db_commit) == str(base_commit)) or meta.get("coverage_db_sha1"):
+            return set()
+        return _git_diff_name_only_no_renames(repo_root, str(eff_commit), str(base_commit))
+
+    if (
+        local_diff := _git_diff_name_only_no_renames(repo_root, str(eff_commit), str(base_commit))
+    ) is not None:
+        return local_diff
+    rem = subprocess.run(
+        ["git", "-C", str(repo_root), "config", "--get", "remote.origin.url"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if rem.returncode != 0 or not (origin_url := rem.stdout.strip()):
+        return None
+    with tempfile.TemporaryDirectory(prefix="cbts_drift_") as tmp_d:
+        if subprocess.run(["git", "init", tmp_d], capture_output=True, check=False).returncode != 0:
+            return None
+        try:
+            fproc = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    tmp_d,
+                    "fetch",
+                    "--no-tags",
+                    "--depth=1",
+                    origin_url,
+                    str(eff_commit),
+                    str(base_commit),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+        except subprocess.TimeoutExpired:
+            return None
+        return (
+            _git_diff_name_only_no_renames(Path(tmp_d), str(eff_commit), str(base_commit))
+            if fproc.returncode == 0
+            else None
+        )
+
+
+def _validate_coverage_db_meta(
+    meta: dict,
+    meta_load_error: Optional[str],
+    *,
+    has_meta_arg: bool,
+    coverage_db_path: str,
+    db: object,
+    residual_files: list[str],
+    has_native_res: bool,
+    input_base_commit: Optional[str] = None,
+    input_head_commit: Optional[str] = None,
+) -> Optional[str]:
+    if not has_meta_arg:
+        return None
+    if meta_load_error:
+        return meta_load_error
+    if (apply_status := meta.get("patch_apply_status")) is not None and apply_status != "clean":
+        raw_decl = str(meta.get("coverage_decline_reason") or "").strip()
+        return (
+            raw_decl.removeprefix("coverage tier declined: ")
+            if raw_decl
+            else f"coverage DB metadata patch_apply_status is {apply_status!r}"
+        )
+    if (expected_sha1 := meta.get("coverage_db_sha1")) is not None:
+        try:
+            actual_sha1 = hashlib.sha1(Path(coverage_db_path).read_bytes()).hexdigest()
+        except OSError:
+            return "coverage DB metadata SHA1 cannot be verified against unreadable database"
+        if actual_sha1 != str(expected_sha1):
+            return "coverage DB metadata SHA1 does not match opened database"
+    if (expected_path := meta.get("coverage_db_path")) is not None and Path(
+        coverage_db_path
+    ).resolve() != Path(str(expected_path)).resolve():
+        return "coverage DB metadata path does not match opened database"
+
+    embedded_commit = db.collection_commit() if db is not None else None
+    meta_commit = meta.get("commit")
+    if embedded_commit and meta_commit and str(meta_commit) != str(embedded_commit):
+        return (
+            f"coverage DB metadata commit {str(meta_commit)[:10]} "
+            f"does not match database commit {str(embedded_commit)[:10]}"
+        )
+    if meta.get("replay"):
+        if not embedded_commit and has_native_res:
+            return "native_db_drift_conflict: unstamped coverage database cannot verify replay base"
+        if embedded_commit and not meta_commit:
+            return "coverage DB metadata missing replay commit"
+    if (
+        input_base_commit
+        and meta.get("base_commit")
+        and str(input_base_commit) != str(meta["base_commit"])
+    ):
+        return "coverage DB metadata base_commit does not match input base_commit"
+    if input_head_commit and meta.get("pr_head") and str(input_head_commit) != str(meta["pr_head"]):
+        return "coverage DB metadata pr_head does not match input head_commit"
+    if "checked_residual_files" in meta:
+        checked = meta.get("checked_residual_files")
+        if not _is_nonempty_str_list(checked):
+            return "coverage DB metadata checked_residual_files is malformed"
+        if not set(residual_files).issubset(set(checked)):
+            return "coverage DB metadata does not cover all residual paths"
+    if (
+        "drift_changed_files" in meta
+        and meta.get("drift_changed_files") is not None
+        and not _is_nonempty_str_list(meta.get("drift_changed_files"))
+    ):
+        return "native_db_drift_conflict: malformed drift_changed_files metadata"
+    return None
+
+
+def verify_db_meta_and_drift(
+    repo_root: Path,
+    coverage_db_path: str,
+    db: object,
+    meta: dict,
+    meta_load_error: Optional[str],
+    *,
+    has_meta_arg: bool,
+    residual_files: list[str],
+    has_native_res: bool,
+    input_base_commit: Optional[str] = None,
+    input_head_commit: Optional[str] = None,
+    require_clean_patch_status: bool = False,
+    fallback_commit: Optional[str] = None,
+) -> tuple[Optional[set[str]], Optional[str], bool]:
+    """Shared DB sidecar validation and `db_commit..base_commit` drift resolution."""
+    meta_err = _validate_coverage_db_meta(
+        meta,
+        meta_load_error,
+        has_meta_arg=has_meta_arg,
+        coverage_db_path=coverage_db_path,
+        db=db,
+        residual_files=residual_files,
+        has_native_res=has_native_res,
+        input_base_commit=input_base_commit,
+        input_head_commit=input_head_commit,
+    )
+    if meta_err is not None:
+        return None, meta_err, True
+    if require_clean_patch_status and meta.get("patch_apply_status") != "clean":
+        return None, "patch_apply_status='clean' is required before claiming omissions", True
+    if not has_native_res:
+        return None, None, False
+    embedded_rev = db.collection_commit() if db is not None else None
+    drift_files = _resolve_drift_files(
+        repo_root, meta, embedded_rev or fallback_commit or meta.get("commit")
+    )
+    if drift_files is None:
+        return (
+            None,
+            "native_db_drift_conflict: cannot verify db_commit..base_commit drift files",
+            False,
+        )
+    return drift_files, None, False
 
 
 @dataclass
@@ -492,11 +584,38 @@ class _Args:
     coverage_db: Optional[str]
     coverage_db_meta: Optional[str]
     no_data_policy: str
+    native_mode: str = DEFAULT_NATIVE_MODE
+
+
+@click.command("main", context_settings={"help_option_names": ["-h", "--help"]})
+@click.argument("input_json", required=False)
+@click.option(
+    "--list-needed-diffs",
+    "list_needed_diffs",
+    is_flag=True,
+    help="Print the union of all rules' needs_diff_for patterns and exit.",
+)
+@click.option("--repo-root", default=".", help="Path to the TRT-LLM repo root.")
+@click.option("--test-db", default=None, help="Override path to the test-db YAML directory.")
+@click.option("--groovy-file", default=None, help="Override path to the Jenkins test Groovy file.")
+@click.option(
+    "--coverage-db", default=None, help="Path to cbts_touchmap.sqlite for Tier-2 narrowing."
+)
+@click.option("--coverage-db-meta", default=None, help="Path to artifact's --print-selection JSON.")
+@click.option(
+    "--no-data-policy", type=click.Choice(NO_DATA_POLICIES), default=DEFAULT_NO_DATA_POLICY
+)
+@click.option("--native-mode", type=click.Choice(NATIVE_MODES), default=DEFAULT_NATIVE_MODE)
+def main(**kwargs):
+    """CBTS — Change-Based Testing Selection for TRT-LLM CI."""
+    sys.exit(_run(_Args(**kwargs)))
 
 
 def _run(args: _Args) -> int:
     if args.list_needed_diffs:
-        patterns: set[str] = set(COVERAGE_NEEDS_DIFF_FOR)
+        patterns = set(COVERAGE_NEEDS_DIFF_FOR) | (
+            set(NATIVE_NEEDS_DIFF_FOR) if args.native_mode != "off" else set()
+        )
         for cls in RULE_CLASSES:
             patterns.update(cls.needs_diff_for)
         for p in sorted(patterns):
@@ -504,25 +623,16 @@ def _run(args: _Args) -> int:
         return 0
 
     if not args.input_json:
-        print(
-            "error: INPUT_JSON is required (or pass --list-needed-diffs)",
-            file=sys.stderr,
-        )
+        print("error: INPUT_JSON is required (or pass --list-needed-diffs)", file=sys.stderr)
         return 2
-
     input_path = Path(args.input_json)
     if not input_path.is_file():
         print(f"error: INPUT_JSON not found: {input_path}", file=sys.stderr)
         return 2
 
-    repo_root = Path(args.repo_root).resolve()
-    test_db_dir = (
-        Path(args.test_db) if args.test_db else repo_root / "tests/integration/test_lists/test-db"
+    repo_root, test_db_dir, groovy_path = resolve_checkout_paths(
+        args.repo_root, args.test_db, args.groovy_file
     )
-    groovy_path = (
-        Path(args.groovy_file) if args.groovy_file else repo_root / "jenkins/L0_Test.groovy"
-    )
-
     if not test_db_dir.is_dir():
         print(f"error: test-db directory not found: {test_db_dir}", file=sys.stderr)
         return 2
@@ -531,115 +641,122 @@ def _run(args: _Args) -> int:
         return 2
 
     yaml_index = YAMLIndex.load(test_db_dir)
-    # Return candidates from every stage; Groovy applies the command-selected scope.
     stages = parse_stages_from_groovy(groovy_path, include_post_merge=True)
-    pr = _load_pr_inputs(input_path, repo_root)
-    rules = build_rules(yaml_index, stages, repo_root)
-    selector = Selector(stages)
-    result = selector.run(pr, rules)
-    if result.scope is None:
-        result.coverage_residual_files, result.coverage_decline_reason = coverage_preflight(
-            pr, selector.pairs, selector.handled
-        )
-        result.coverage_decline_category = _coverage_decline_category(
-            result.coverage_decline_reason
-        )
-
-    meta = _load_coverage_db_meta(args.coverage_db_meta)
-    result.coverage_db_build = meta.get("build")
-    result.coverage_db_commit = meta.get("commit")
-    result.coverage_db_lag = meta.get("lag")
-    result.coverage_db_drift = meta.get("drift")
-    result.coverage_db_base_commit = meta.get("base_commit")
-    result.coverage_db_drift_status = meta.get("drift_status") or ""
-    result.coverage_compatibility = meta.get("patch_apply_status") or "not_attempted"
-    result.coverage_decline_reason = (
-        meta.get("coverage_decline_reason") or result.coverage_decline_reason
-    )
-    result.coverage_decline_category = (
-        meta.get("coverage_decline_category") or result.coverage_decline_category
+    raw_input_data = json.loads(input_path.read_text())
+    pr, selector, result = evaluate_tier1_and_preflight(
+        raw_input_data, repo_root, yaml_index, stages, native_mode=args.native_mode
     )
 
-    if args.coverage_db and result.scope is None:
-        tier = None
-        result.coverage_freshness = "ok" if result.coverage_db_drift is not None else "unknown"
-        try:
-            db = open_db(args.coverage_db)
-            tier, note = apply_coverage_tier(
-                pr,
-                selector.pairs,
-                selector.handled,
-                stages,
-                yaml_index,
-                repo_root,
-                db,
-                no_data_policy=args.no_data_policy,
-            )
-        except Exception as e:  # noqa: BLE001 — CBTS must never break CI
-            note = f"coverage tier errored: {e}"
-            tier = None
-        if tier is not None:
-            result.scope = "coverage"
-            result.scopes = sorted(
-                {r.scope for _, r in selector.pairs if r.scope and r.scope != "noop"} | {"coverage"}
-            )
-            result.affected_stages = tier.affected_stages
-            result.coverage_dropped_stages = sorted(tier.dropped)
-            result.coverage_no_diff_files = int(tier.detail.get("no_diff_files") or 0)
-            if tier.removed:
-                write_coverage_test_db(
-                    src_dir=test_db_dir,
-                    out_dir=repo_root / "cbts_test_db",
-                    removed=tier.removed,
-                )
-                result.test_db_dir_override = "cbts_test_db"
-                durations = load_durations(repo_root / "tests/integration/defs/.test_durations")
-                (
-                    result.affected_stage_test_counts,
-                    result.affected_stage_split_counts,
-                ) = compute_coverage_stage_counts(
-                    affected_stages=set(result.affected_stages),
-                    stages=stages,
-                    yaml_index=yaml_index,
-                    removed=tier.removed,
-                    durations=durations,
-                )
-            cov_reason = dict(tier.detail)
-            cov_reason["narrowed_stages"] = len(result.affected_stage_split_counts)
-            result.reasons = [x for x in result.reasons if x.get("source") != "fallback"] + [
-                cov_reason
-            ]
-        elif note:
-            result.coverage_decline_reason = note
-            result.coverage_decline_category = _coverage_decline_category(note)
-            for x in result.reasons:
-                if isinstance(x, dict) and x.get("source") == "fallback":
-                    x["coverage_declined"] = note
-                    break
+    if not (result.scope is None and result.coverage_decline_reason):
+        meta, meta_load_error = _load_coverage_db_meta_checked(args.coverage_db_meta)
+        result.coverage_db_build = meta.get("build")
+        result.coverage_db_commit = meta.get("commit")
+        result.coverage_db_lag = meta.get("lag")
+        result.coverage_db_drift = meta.get("drift")
+        result.coverage_db_base_commit = meta.get("base_commit")
+        result.coverage_db_drift_status = meta.get("drift_status") or ""
+        result.coverage_compatibility = meta.get("patch_apply_status") or "not_attempted"
+        result.coverage_decline_reason = (
+            meta.get("coverage_decline_reason") or result.coverage_decline_reason
+        )
+        result.coverage_decline_category = (
+            meta.get("coverage_decline_category") or result.coverage_decline_category
+        )
+        if result.scope is None and not args.coverage_db and result.coverage_decline_reason:
+            _attach_fallback_decline(result.reasons, result.coverage_decline_reason)
 
-    # Layer 3: write narrowed test-db when any block was filtered.
+        if args.coverage_db and result.scope is None:
+            tier, note, db = None, "", None
+            result.coverage_freshness = "ok" if result.coverage_db_drift is not None else "unknown"
+            try:
+                db = open_db(args.coverage_db)
+                if (
+                    embedded_rev := db.collection_commit() if db is not None else None
+                ) and not result.coverage_db_commit:
+                    result.coverage_db_commit = embedded_rev
+                residual_list = list(result.coverage_residual_files or ())
+                has_native_res = args.native_mode != "off" and any(
+                    not p.endswith(".py") for p in residual_list
+                )
+                drift_files, gate_err, is_meta_err = verify_db_meta_and_drift(
+                    repo_root,
+                    args.coverage_db,
+                    db,
+                    meta,
+                    meta_load_error,
+                    has_meta_arg=bool(args.coverage_db_meta),
+                    residual_files=residual_list,
+                    has_native_res=has_native_res,
+                    input_base_commit=raw_input_data.get("base_commit"),
+                    input_head_commit=raw_input_data.get("head_commit"),
+                    fallback_commit=result.coverage_db_commit,
+                )
+                if gate_err is not None:
+                    if is_meta_err and (
+                        result.coverage_compatibility == "clean"
+                        or not meta.get("patch_apply_status")
+                    ):
+                        result.coverage_compatibility = "unknown"
+                    note = f"coverage tier declined: {gate_err}"
+                else:
+                    tier, note = apply_coverage_tier(
+                        pr,
+                        selector.pairs,
+                        selector.handled,
+                        stages,
+                        yaml_index,
+                        repo_root,
+                        db,
+                        no_data_policy=args.no_data_policy,
+                        native_mode=args.native_mode,
+                        drift_changed_files=drift_files,
+                    )
+            except Exception as e:  # noqa: BLE001 — CBTS must never break CI
+                note, tier = f"coverage tier errored: {e}", None
+            finally:
+                if callable(close_fn := getattr(db, "close", None)):
+                    close_fn()
+
+            if tier is not None:
+                result.scope = "coverage"
+                result.scopes = sorted(
+                    {r.scope for _, r in selector.pairs if r.scope and r.scope != "noop"}
+                    | {"coverage"}
+                )
+                result.affected_stages = tier.affected_stages
+                result.coverage_dropped_stages = sorted(tier.dropped)
+                result.coverage_no_diff_files = int(tier.detail.get("no_diff_files") or 0)
+                if tier.removed:
+                    write_coverage_test_db(test_db_dir, repo_root / "cbts_test_db", tier.removed)
+                    result.test_db_dir_override = "cbts_test_db"
+                    durations = load_durations(repo_root / "tests/integration/defs/.test_durations")
+                    result.affected_stage_test_counts, result.affected_stage_split_counts = (
+                        compute_coverage_stage_counts(
+                            set(result.affected_stages), stages, yaml_index, tier.removed, durations
+                        )
+                    )
+                cov_reason = {
+                    **tier.detail,
+                    "narrowed_stages": len(result.affected_stage_split_counts),
+                }
+                result.reasons = [x for x in result.reasons if x.get("source") != "fallback"] + [
+                    cov_reason
+                ]
+            elif note:
+                result.coverage_decline_reason = note
+                result.coverage_decline_category = _coverage_decline_category(note)
+                _attach_fallback_decline(result.reasons, note)
+
     if result.scope is not None and result.block_filters:
-        out_dir_name = "cbts_test_db"
-        write_filtered_test_db(
-            src_dir=test_db_dir,
-            output_dir=repo_root / out_dir_name,
-            block_filters=result.block_filters,
-        )
-        result.test_db_dir_override = out_dir_name
+        write_filtered_test_db(test_db_dir, repo_root / "cbts_test_db", result.block_filters)
+        result.test_db_dir_override = "cbts_test_db"
+        affected_set = set(result.affected_stages)
         result.affected_stage_test_counts = compute_stage_test_counts(
-            yaml_index=yaml_index,
-            stages=stages,
-            affected_stages=set(result.affected_stages),
-            block_filters=result.block_filters,
+            yaml_index, stages, affected_set, result.block_filters
         )
-        # Size each narrowed stage's split count to ~2h/shard from .test_durations.
         durations = load_durations(repo_root / "tests/integration/defs/.test_durations")
         result.affected_stage_split_counts = compute_stage_split_counts(
-            yaml_index=yaml_index,
-            stages=stages,
-            affected_stages=set(result.affected_stages),
-            block_filters=result.block_filters,
-            durations=durations,
+            yaml_index, stages, affected_set, result.block_filters, durations
         )
 
     _log_decision_to_stderr(stages, result)
@@ -647,16 +764,14 @@ def _run(args: _Args) -> int:
     return 0
 
 
-def _log_decision_to_stderr(
-    stages: dict[str, Stage],
-    result: SelectionResult,
-) -> None:
-    """Print the CBTS decision to stderr for Jenkins console diagnostics."""
+def _log_decision_to_stderr(stages: dict[str, Stage], result: SelectionResult) -> None:
     out = sys.stderr
-    print("=" * 64, file=out)
-    print("CBTS decision (diagnostic; stderr only):", file=out)
-    print(f"  scope: {result.scope}", file=out)
-    print(f"  test_db_dir_override: {result.test_db_dir_override}", file=out)
+    print(
+        "=" * 64
+        + "\nCBTS decision (diagnostic; stderr only):"
+        + f"\n  scope: {result.scope}\n  test_db_dir_override: {result.test_db_dir_override}",
+        file=out,
+    )
     if result.reasons:
         print("  reasons:", file=out)
         for r in result.reasons:
@@ -667,19 +782,17 @@ def _log_decision_to_stderr(
         for prefix, waives in sorted(prefix_to_waives.items()):
             print(f"        {prefix} <- {sorted(waives)}", file=out)
     if result.affected_stage_test_counts:
-        print(
-            f"  affected_stage_test_counts ({len(result.affected_stage_test_counts)}):",
-            file=out,
-        )
+        print(f"  affected_stage_test_counts ({len(result.affected_stage_test_counts)}):", file=out)
         for name, count in sorted(result.affected_stage_test_counts.items()):
             split = result.affected_stage_split_counts.get(name)
-            split_note = f" -> {split} shard(s)" if split is not None else ""
-            print(f"    - {name}: {count}{split_note}", file=out)
+            print(
+                f"    - {name}: {count}{f' -> {split} shard(s)' if split is not None else ''}",
+                file=out,
+            )
     print(f"  affected_stages ({len(result.affected_stages)}):", file=out)
     for name in sorted(result.affected_stages):
-        stage = stages.get(name)
-        annotation = f" [yaml_stem={stage.yaml_stem}]" if stage else ""
-        print(f"    - {name}{annotation}", file=out)
+        st = stages.get(name)
+        print(f"    - {name}{f' [yaml_stem={st.yaml_stem}]' if st else ''}", file=out)
     print("=" * 64, file=out)
 
 
