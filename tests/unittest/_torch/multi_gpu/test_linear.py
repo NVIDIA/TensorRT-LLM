@@ -441,6 +441,19 @@ def fp4_row_linear_allreduce(tp_size,
                                        output,
                                        rtol=0,
                                        atol=0)
+            # Piecewise capture warms on the caller stream, then uses
+            # PyTorch's implicit capture stream.
+            caller_stream = torch.cuda.current_stream()
+            graph = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(graph):
+                    capture_stream = torch.cuda.current_stream()
+                    captured = l0.forward((x_fp4, x_sf_block))
+                assert capture_stream != caller_stream
+                graph.replay()
+                torch.testing.assert_close(captured, output, rtol=0, atol=0)
+            finally:
+                graph.reset()
 
     torch.cuda.synchronize()
     atol = 0.15 if use_locality_domain else 0.05
