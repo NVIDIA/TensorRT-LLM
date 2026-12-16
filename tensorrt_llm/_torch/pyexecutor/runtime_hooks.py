@@ -516,6 +516,7 @@ class RuntimeHooks:
     # A disaggregated generation worker's KV cache manager V2 with no tier below GPU reserves each admitted
     # generation-only request's completion headroom (and frees a failed admission's matched pages). The KV cache
     # creator passes it to the target manager; TRTLLM_DISAGG_GEN_COMPLETION_RESERVATION=1 / 0 overrides it either way.
+    # When GUARANTEED_NO_EVICT's completion ledger is in effect, it supersedes this reservation.
     # MV2-EXCEPTION(modelcore): engine KV cache manager - disagg_gen_completion_reservation: a generation worker with no
     # lower tier reserves completion headroom per admitted request.
     disagg_gen_completion_reservation: bool = False

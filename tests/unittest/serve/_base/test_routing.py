@@ -186,12 +186,11 @@ def test_every_router_spec_module_exposes_attach_router():
         )
         tree = ast.parse(Path(module.__file__).read_text())
         for node in ast.walk(tree):
-            is_include_call = (
+            if (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Attribute)
                 and node.func.attr == "include_router"
-            )
-            if is_include_call:
+            ):
                 assert all(keyword.arg != "prefix" for keyword in node.keywords), (
                     f"{spec.module} passes prefix= to include_router; give the prefix to "
                     "make_router(prefix=...) instead: FastAPI 0.139 drops include prefixes "

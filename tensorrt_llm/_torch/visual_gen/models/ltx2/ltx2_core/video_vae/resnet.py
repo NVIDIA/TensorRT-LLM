@@ -123,6 +123,7 @@ class ResnetBlock3D(nn.Module):
         batch_size = hidden_states.shape[0]
 
         hidden_states = self.norm1(hidden_states)
+        second_modulation = None
         if self.timestep_conditioning:
             if timestep is None:
                 raise ValueError("'timestep' must be provided when 'timestep_conditioning' is True")
@@ -137,6 +138,7 @@ class ResnetBlock3D(nn.Module):
                 timestep.shape[-1],
             )
             shift1, scale1, shift2, scale2 = ada_values.unbind(dim=1)
+            second_modulation = scale2, shift2
             hidden_states = hidden_states * (1 + scale1) + shift1
 
         hidden_states = self.non_linearity(hidden_states)
@@ -150,7 +152,8 @@ class ResnetBlock3D(nn.Module):
             )
 
         hidden_states = self.norm2(hidden_states)
-        if self.timestep_conditioning:
+        if second_modulation is not None:
+            scale2, shift2 = second_modulation
             hidden_states = hidden_states * (1 + scale2) + shift2
 
         hidden_states = self.non_linearity(hidden_states)

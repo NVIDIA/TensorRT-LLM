@@ -97,6 +97,7 @@ def test_construction_binds_nothing_until_start() -> None:
     )
     try:
         publisher = manager._publisher
+        assert isinstance(publisher, ZmqEventPublisher)
         assert publisher._pub is None
         assert publisher._thread is None
 
@@ -131,6 +132,13 @@ def test_validate_streaming_support_rejects_unsupported_parallelism() -> None:
         validate_streaming_support(config, **{**supported, "pp_size": 2})
     with pytest.raises(ValueError, match="context parallelism"):
         validate_streaming_support(config, **{**supported, "cp_size": 2})
+
+    ulysses = {**supported, "cp_size": 8, "has_cp_ulysses": True}
+    validate_streaming_support(config, **ulysses)
+    with pytest.raises(ValueError, match="Ulysses CP"):
+        validate_streaming_support(config, **ulysses, enable_attention_dp=True)
+    with pytest.raises(ValueError, match="Ulysses CP"):
+        validate_streaming_support(config, **{**ulysses, "data_parallel_size": 2})
 
 
 @pytest.mark.parametrize(

@@ -22,7 +22,8 @@ from collections.abc import Generator, Iterable
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from enum import Enum, IntEnum
 from functools import lru_cache, wraps
-from typing import Any, Callable, List, Literal, Optional, Tuple, cast
+from typing import (TYPE_CHECKING, Any, Callable, List, Literal, Optional,
+                    Tuple, TypeVar, cast)
 
 import numpy as np
 import torch
@@ -58,6 +59,9 @@ try:
     import ray
 except ModuleNotFoundError:
     from tensorrt_llm.executor.ray import stub as ray
+
+if TYPE_CHECKING:
+    _T = TypeVar("_T")
 
 _INACTIVE_MPI_SCOPE: AbstractContextManager[None] = nullcontext()
 
@@ -210,6 +214,27 @@ def reduce_op_to_mpi(op: ReduceOp) -> MPI.Op:
 
 
 class Distributed(ABC):
+
+    if TYPE_CHECKING:
+
+        def recv_object(self, src: int, tag: int = 0) -> Any:
+            ...
+
+        def isend_object(
+                self,
+                obj: object,
+                dest: int,
+                tag: int = 0) -> "MPIRequest | MultiHandleWrapper | None":
+            ...
+
+        def tp_gather(self, obj: _T, root: int = 0, /) -> list[_T] | None:
+            ...
+
+        def pp_allgather(self, obj: _T) -> list[_T]:
+            ...
+
+        def pp_broadcast(self, obj: object, root: int = 0) -> Any:
+            ...
 
     def __init__(self, mapping: Mapping):
         self.mapping = mapping
@@ -1335,6 +1360,8 @@ class MultiHandleWrapper:
 
 class TorchDist(Distributed):
 
+    mapping: DeviceMeshTopology
+
     @property
     def rank(self):
         return torch.distributed.get_rank()
@@ -1361,10 +1388,10 @@ class TorchDist(Distributed):
 
         from tensorrt_llm._utils import set_torch_comm
         set_torch_comm(self)  # Set as global instance
-        mapping.build_mesh()
+        self.mapping.build_mesh()
         # Resolve group names before Dynamo tracing.
-        mapping.tp_group_name
-        mapping.cp_group_name
+        self.mapping.tp_group_name
+        self.mapping.cp_group_name
 
         self.setup_local_comm()
         self.default_store = torch.distributed.distributed_c10d._get_default_store(
@@ -1845,9 +1872,6 @@ class TorchDist(Distributed):
 
     @log_op
     def broadcast(self, obj, root=0, prefer_cpu=False):
-        assert not (self.mapping.has_cp_ulysses() and self.mapping.has_tp()
-                    ), 'Unsupported mix of Ulysses CP and TP.'
-
         if mpi_disabled():
             # prefer_cpu: a long-parking collective must not hold a spinning
             # NCCL kernel on the GPU (see the base-class docstring) -- fall
@@ -1865,10 +1889,15 @@ class TorchDist(Distributed):
                 dist.broadcast_object_list(obj_list, src=root)
                 return obj_list[0]
 
+        # Only the subgroup fallback must choose between CP and TP. The
+        # world broadcast above reaches every rank in a mixed layout.
         if self.mapping.has_cp_ulysses():
-            self.broadcast_cp(obj, root)
-        elif self.mapping.has_tp():
-            self.broadcast_tp(obj, root)
+            assert not self.mapping.has_tp(
+            ), 'Unsupported mix of Ulysses CP and TP.'
+            return self.cp_broadcast(obj, root)
+        if self.mapping.has_tp():
+            return self.tp_broadcast(obj, root)
+        return obj
 
     @property
     def supports_single_round_broadcast(self) -> bool:
