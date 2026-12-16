@@ -275,6 +275,11 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
     # A non-speculative prefill requesting context logits projects every packed token.
     returns_full_context_logits = True
 
+    @staticmethod
+    def requires_kv_cache_manager_v2(pretrained_config: PretrainedConfig | None = None) -> bool:
+        """Beam attention uses the V2 layer layout for both target and draft KV."""
+        return True
+
     def __init__(self, model_config: ModelConfig) -> None:
         super().__init__()
         self.model_config = model_config

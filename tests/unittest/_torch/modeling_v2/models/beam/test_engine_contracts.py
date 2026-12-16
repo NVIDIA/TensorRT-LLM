@@ -27,6 +27,20 @@ from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.m
 pytestmark = pytest.mark.cpu_only
 
 
+def test_beam_requires_v2_cache():
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+    from tensorrt_llm.llmapi.llm_utils import _resolve_kv_cache_manager_v2_auto
+
+    args = NS(
+        kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2="auto"), cache_transceiver_config=None
+    )
+    assert _resolve_kv_cache_manager_v2_auto(args, Target) is True
+    assert args.kv_cache_config.use_kv_cache_manager_v2 is True
+    args.kv_cache_config.use_kv_cache_manager_v2 = False
+    with pytest.raises(ValueError, match="requires KV cache manager v2"):
+        _resolve_kv_cache_manager_v2_auto(args, Target)
+
+
 @pytest.mark.parametrize(
     "field,value",
     [
