@@ -14,10 +14,9 @@ the FP32 ``A_log`` and ``dt_bias``, which stay FP32.
 Projections. One ``[q; k; v]`` GEMM gives the conv inputs. One ``[f_a; g_a; b]`` GEMM (rows
 padded to a multiple of 8) gives both gates' low-rank inputs and the beta logits, and one batched
 GEMM of its adjacent ``f_a`` / ``g_a`` columns with ``[f_b; g_b]`` gives the forget-gate and the
-output-gate logits. ``[f_a; g_a; b]`` and ``o_proj`` run on ``low_m_bf16_gemm`` (its low-M
-kernels for decode-sized steps, cuBLAS otherwise), the ``[q; k; v]`` GEMM on cuBLAS. In a CUDA-graph-captured
-generation step of at most 128 rows the gate projections run on the aux stream beside the
-``[q; k; v]`` GEMM.
+output-gate logits. ``[q; k; v]``, ``[f_a; g_a; b]`` and ``o_proj`` run on ``low_m_bf16_gemm``
+(its low-M kernels for decode-sized steps, cuBLAS otherwise). In a CUDA-graph-captured generation
+step of at most 128 rows the gate projections run on the aux stream beside the ``[q; k; v]`` GEMM.
 
 Rows of a step are packed context first, and each kind of row runs one recurrence kernel:
 
@@ -575,7 +574,7 @@ class KdaLayer:
         """``(qkv [n, 3D], (beta, forget, out_gate))`` of generation rows ``x``. In a captured
         step of at most ``_OVERLAP_MAX_ROWS`` rows the gate projections run on the aux stream
         while the ``[q; k; v]`` GEMM runs on the current one; otherwise both run in order."""
-        qkv = lambda: torch.nn.functional.linear(x, self.w.qkv)  # noqa: E731
+        qkv = lambda: low_m_bf16_gemm(x, self.w.qkv)  # noqa: E731
         gates = lambda: self._gates(x)  # noqa: E731
         if x.shape[0] > _OVERLAP_MAX_ROWS:
             return KdaProjections(qkv(), *gates())
