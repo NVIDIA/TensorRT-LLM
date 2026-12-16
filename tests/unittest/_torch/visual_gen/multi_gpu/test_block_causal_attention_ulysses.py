@@ -105,8 +105,7 @@ def make_backend(name, chunk, prompt=PROMPT, window=WINDOW):
 
 
 def make_cache(chunk, prompt=PROMPT, window=WINDOW, kv_heads=NUM_KV_HEADS // WORLD, sizes=None):
-    """A cache whose pool is sized for this spec; the spec rides on the object so
-    ``open_cache`` can open it (tests only)."""
+    """Return the cache and the rollout spec used to size its pool."""
     sizes = sizes if sizes is not None else (chunk, chunk // 4)
     spec = RolloutSpec(
         window_tokens=window,
@@ -122,12 +121,7 @@ def make_cache(chunk, prompt=PROMPT, window=WINDOW, kv_heads=NUM_KV_HEADS // WOR
         tokens_per_page=TPB,
         pool_tokens=BlockCausalKVCacheManager.pool_tokens_for(spec, tokens_per_page=TPB),
     )
-    cache.test_spec = spec
-    return cache
-
-
-def open_cache(cache, pin_tokens=0):
-    cache.open(cache.test_spec, pin_tokens=pin_tokens)
+    return cache, spec
 
 
 def rand_qkv(n):
@@ -187,10 +181,10 @@ def forward(attn, cache, q, k, v, rank, causal_block_size=None, num_tokens=None)
 def _logic_rollout(rank, world_size, backend):
     torch.manual_seed(0)  # same tensors on every rank
     chunk = 40
-    cache = make_cache(chunk)
+    cache, spec = make_cache(chunk)
     attn, group = make_ulysses(rank, world_size, backend, chunk)
     try:
-        open_cache(cache, pin_tokens=PROMPT)
+        cache.open(spec, pin_tokens=PROMPT)
         _, pk, pv = rand_qkv(PROMPT)
         cache.write_range(0, 0, to_head_layout(pk, rank, group), to_head_layout(pv, rank, group))
         cache.commit(PROMPT)
@@ -228,10 +222,10 @@ def _logic_causal_blocks(
     rank, world_size, backend, chunk, num_causal_blocks, prompt=PROMPT, window=WINDOW
 ):
     torch.manual_seed(1)
-    cache = make_cache(chunk, prompt, window)
+    cache, spec = make_cache(chunk, prompt, window)
     attn, group = make_ulysses(rank, world_size, backend, chunk, prompt, window)
     try:
-        open_cache(cache, pin_tokens=prompt)
+        cache.open(spec, pin_tokens=prompt)
         _, pk, pv = rand_qkv(prompt)
         cache.write_range(0, 0, to_head_layout(pk, rank, group), to_head_layout(pv, rank, group))
         cache.commit(prompt)
@@ -267,10 +261,10 @@ def _logic_padded_first_chunk(rank, world_size, backend):
     attended nor written."""
     torch.manual_seed(2)  # same tensors on every rank
     chunk, causal_block_size = 44, 11  # 11 real tokens on 2 ranks: padded to 12
-    cache = make_cache(chunk)
+    cache, spec = make_cache(chunk)
     attn, group = make_ulysses(rank, world_size, backend, chunk)
     try:
-        open_cache(cache, pin_tokens=PROMPT)
+        cache.open(spec, pin_tokens=PROMPT)
         _, pk, pv = rand_qkv(PROMPT)
         cache.write_range(0, 0, to_head_layout(pk, rank, group), to_head_layout(pv, rank, group))
         cache.commit(PROMPT)
@@ -309,12 +303,12 @@ def _logic_padded_first_chunk(rank, world_size, backend):
 def _logic_head_count_guard(rank, world_size, backend):
     """A cache built for the wrong head count is refused, not silently written."""
     chunk = 40
-    cache = make_cache(
+    cache, spec = make_cache(
         chunk, kv_heads=NUM_KV_HEADS, sizes=(chunk,)
     )  # full count: wrong under Ulysses
     attn, _ = make_ulysses(rank, world_size, backend, chunk)
     try:
-        open_cache(cache)
+        cache.open(spec)
         q, k, v = rand_qkv(chunk)
         with pytest.raises(ValueError, match="per rank"):
             forward(attn, cache, q, k, v, rank)
@@ -351,10 +345,10 @@ def _logic_through_the_attention_module(rank, world_size, backend):
         layer_idx=0,
     )
     assert attn.attn.support_kv_cache()
-    cache = make_cache(chunk)
+    cache, spec = make_cache(chunk)
     group = vgm.ulysses_group
     try:
-        open_cache(cache, pin_tokens=PROMPT)
+        cache.open(spec, pin_tokens=PROMPT)
         _, pk, pv = rand_qkv(PROMPT)
         cache.write_range(0, 0, to_head_layout(pk, rank, group), to_head_layout(pv, rank, group))
         cache.commit(PROMPT)

@@ -794,6 +794,7 @@ def test_selfsampling_topk_varlen_fp16_cluster_prefix_tail() -> None:
     if (props.major, props.minor, props.multi_processor_count) == (10, 0, 148):
         key = _varlen_cache_key(rows, width, k, width, 1, 1, logits.get_device())
         launcher = ss_host._VARLEN_CACHE_FP16[key]
+        assert isinstance(launcher, ss_host._LowpLauncher)
         assert launcher[0] == "clus" and launcher.cluster_size == 2
     _check_low_varlen_exact(logits, out, lengths.tolist())
 

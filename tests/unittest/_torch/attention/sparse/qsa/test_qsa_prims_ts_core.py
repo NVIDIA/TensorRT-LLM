@@ -264,7 +264,9 @@ def test_route_offsets_follow_layout_changes_without_replanning(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _requires_prims_ts()
-    import tensorrt_llm._torch.attention.backends.prims_ts.q_token_kv_block_sparse_metadata as fi_metadata
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants import (
+        q_token_kv_block_sparse_metadata as fi_metadata,
+    )
 
     kwargs = dict(
         page_size=PAGE_SIZE, max_seq_len_kv=CONTEXT, softmax_scale=HEAD_DIM**-0.5, is_decode=False
@@ -380,7 +382,9 @@ def test_qsa_clamp_cast_fp8_matches_torch_for_packed_queries(dtype: torch.dtype)
 
 def test_repeat_runs_skip_wrapper_validation() -> None:
     _requires_prims_ts()
-    import tensorrt_llm._torch.attention.backends.prims_ts.q_token_kv_block_sparse_metadata as fi_metadata
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants import (
+        q_token_kv_block_sparse_metadata as fi_metadata,
+    )
 
     kwargs = dict(
         page_size=PAGE_SIZE, max_seq_len_kv=CONTEXT, softmax_scale=HEAD_DIM**-0.5, is_decode=False

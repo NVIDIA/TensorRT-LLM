@@ -15,7 +15,7 @@ grpc = pytest.importorskip(
 )
 
 import torch  # noqa: E402
-from conftest import AbortError, FakeServicerContext  # noqa: E402
+from servicer_context import AbortError, FakeServicerContext  # noqa: E402
 from utils.llm_data import llm_models_root  # noqa: E402
 
 from tensorrt_llm import LLM  # noqa: E402
