@@ -93,7 +93,9 @@ def test_dedup_evidence_requires_direct_production_function_rows(tmp_path: Path,
     selection = CoverageSelector(_FakeDB(), tmp_path)
     result = selection.decide([path], {path: diff})
     assert result.ok, result.reason
-    if kind in ("test_file", "test_consumer"):
+    if kind == "uncovered_function":
+        assert result.dependency_impacted == {"A10-PyTorch": {"test_caller", "test_unrelated"}}
+    elif kind in ("test_file", "test_consumer"):
         assert not result.consumer_function_tests
         assert result.dependency_impacted == {"A10-PyTorch": {"test_caller"}}
     projection = result.changed_function_tests

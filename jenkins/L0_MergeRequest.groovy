@@ -238,9 +238,6 @@ def DYNAMIC_SPLIT_COUNTS = "dynamic_split_counts"
 // CBTS per-test coverage is limited to the official post-merge pipeline.
 @Field
 def ENABLE_CBTS_COVERAGE = true
-// Record candidate removals first. Infra can enable application for full-family pilot runs.
-@Field
-def CBTS_APPLY_GPU_DEDUP = false
 @Field
 def OSS_COMPLIANCE_FILE_CHANGED = "oss_compliance_file_changed"
 // `/bot run` key that opts a single run into BOLT consume.
@@ -1503,11 +1500,6 @@ def getCbtsResult(pipeline, testFilter, globalVars, boolean mergedWaives)
                     coverageCmd += " --coverage-db ${coverageDb.path}"
                     if (mergedWaives) {
                         coverageCmd += ' --merged-waives "$WORKSPACE/waives.txt"'
-                    }
-                    // --stage-list may run a single shard without its representative.
-                    // --extra-stage still schedules every original shard.
-                    if (CBTS_APPLY_GPU_DEDUP && coveragePilotEligible && testFilter[(TEST_STAGE_LIST)] == null) {
-                        coverageCmd += " --apply-gpu-dedup"
                     }
                 }
                 output = sh(script: coverageCmd, returnStdout: true)

@@ -15,9 +15,8 @@
 r"""Explain a coverage-selection decision for one commit.
 
 This command shows the impact classification before Tier-1 protection and GPU
-deduplication. See the decision JSON for the final policy and the proposed
-removals in `coverage_dedup.groups[].removed`. Only `coverage_dedup.applied`
-enables these removals in the generated test DB.
+deduplication. The decision JSON lists the GPU duplicates removed from the
+generated test DB in `coverage_dedup.groups[].removed`.
 
 Example::
 
