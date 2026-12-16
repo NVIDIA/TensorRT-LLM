@@ -138,6 +138,20 @@ _PLAN_STATE_TENSOR_ATTRS = (
     "dummy_kv_valid_bits",
     "sage_scales",
 )
+_SHARED_PREFIX_FA4_TENSOR_ATTRS = (
+    "q",
+    "out",
+    "lse",
+    "block_tables",
+    "seq_lens",
+    "cum_q",
+    "cum_kv",
+    "table",
+    "tail_lens",
+    "perm",
+    "shared",
+    "empty",
+)
 
 
 def _collect_nested_tensors(
@@ -175,6 +189,27 @@ def _collect_nested_tensors(
                     val = getattr(state, attr, None)
                     if isinstance(val, torch.Tensor):
                         _append_storage_span(found, val, label, device_index=device_index)
+        # Shared-prefix FA4 (_SamplingState) holds fixed-address step buffers under buffers.{prefix,tail}.
+        step_buffers = getattr(obj, "buffers", None)
+        if step_buffers is not None:
+            for attr in ("perm", "shared", "empty"):
+                val = getattr(step_buffers, attr, None)
+                if isinstance(val, torch.Tensor):
+                    _append_storage_span(found, val, label, device_index=device_index)
+            for sub_attr in ("prefix", "tail"):
+                sub = getattr(step_buffers, sub_attr, None)
+                if sub is None:
+                    continue
+                for attr in _SHARED_PREFIX_FA4_TENSOR_ATTRS:
+                    val = getattr(sub, attr, None)
+                    if isinstance(val, torch.Tensor):
+                        _append_storage_span(found, val, label, device_index=device_index)
+                for nested_attr in ("split_workspace", "split_tables"):
+                    nested = getattr(sub, nested_attr, None)
+                    if nested is not None:
+                        _collect_nested_tensors(
+                            nested, found, label, device_index, max_depth=max_depth - 1
+                        )
 
 
 def _collect_attention_workspace_pointers(
