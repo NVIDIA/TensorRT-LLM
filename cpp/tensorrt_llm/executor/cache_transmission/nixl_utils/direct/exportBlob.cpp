@@ -19,267 +19,133 @@
 
 #include <cstring>
 #include <limits>
-#include <type_traits>
 
 namespace tensorrt_llm::executor::kv_cache::direct
 {
 namespace
 {
 
-// Layout (host byte order; peers that can map the memory of each other share it):
-//   u64 exporterId, u8[16] gpuUuid, str pciBusId, str bootId, u32 uid, str socketAddress, u32 regionCount,
-//   regions: u32 recordBytes, then the record:
-//     u32 handleType, u64 base, u64 size, u64 epoch, u32 chunkCount,
-//     chunks: u64 base, u64 size, u8[64] fabricHandle (FABRIC regions only)
-// where str is u32 length followed by that many bytes. The length of each record lets a reader skip a region of a
-// handle type it does not know.
-constexpr std::uint32_t kMaxStringBytes = 4096;
-constexpr std::uint32_t kMaxRegions = 1U << 16;
-constexpr std::uint32_t kMaxChunksPerRegion = 1U << 20;
-//! Bytes of the smallest region record (with its length) and of a chunk record. A declared count beyond what the blob
-//! can hold is refused before anything is allocated for it.
-constexpr std::size_t kMinRegionBytes = 2 * sizeof(std::uint32_t);
-constexpr std::size_t kMinChunkBytes = 2 * sizeof(std::uint64_t);
-
-class Writer
+// The export is fixed records in host byte order: a Header, then a Region record for each region. A kFabric record
+// is followed by chunkCount FabricHandles. Peers that can map the memory of each other share the byte order.
+struct Header
 {
-public:
-    template <typename T>
-    void put(T const& value)
-    {
-        static_assert(std::is_trivially_copyable_v<T>);
-        mOut.append(reinterpret_cast<char const*>(&value), sizeof(T));
-    }
-
-    void putString(std::string const& value)
-    {
-        put(static_cast<std::uint32_t>(value.size()));
-        mOut.append(value);
-    }
-
-    [[nodiscard]] std::string take()
-    {
-        return std::move(mOut);
-    }
-
-private:
-    std::string mOut;
+    std::uint64_t exporterId;
+    char pciBusId[32];
+    std::uint32_t regionCount;
+    std::uint32_t reserved;
 };
 
-class Reader
+struct Region
 {
-public:
-    explicit Reader(std::string_view in)
-        : mIn{in}
-    {
-    }
-
-    template <typename T>
-    [[nodiscard]] bool get(T& value)
-    {
-        static_assert(std::is_trivially_copyable_v<T>);
-        if (mIn.size() < sizeof(T))
-        {
-            return false;
-        }
-        std::memcpy(&value, mIn.data(), sizeof(T));
-        mIn.remove_prefix(sizeof(T));
-        return true;
-    }
-
-    [[nodiscard]] bool getString(std::string& value)
-    {
-        std::uint32_t length = 0;
-        if (!get(length) || length > kMaxStringBytes || mIn.size() < length)
-        {
-            return false;
-        }
-        value.assign(mIn.data(), length);
-        mIn.remove_prefix(length);
-        return true;
-    }
-
-    //! The next `length` bytes as a reader of their own.
-    [[nodiscard]] bool take(std::size_t length, Reader& part)
-    {
-        if (mIn.size() < length)
-        {
-            return false;
-        }
-        part = Reader{mIn.substr(0, length)};
-        mIn.remove_prefix(length);
-        return true;
-    }
-
-    [[nodiscard]] bool done() const noexcept
-    {
-        return mIn.empty();
-    }
-
-    [[nodiscard]] std::size_t remaining() const noexcept
-    {
-        return mIn.size();
-    }
-
-private:
-    std::string_view mIn;
+    std::uint64_t base;
+    std::uint64_t size;
+    std::uint64_t epoch;
+    std::uint64_t chunkBase;
+    std::uint64_t chunkSize;
+    std::uint32_t kind;
+    std::uint32_t chunkCount;
 };
 
-//! A region record, without its length.
-void putRegion(Writer& writer, ExportedRegion const& region)
+template <typename T>
+void append(std::string& out, T const& value)
 {
-    writer.put(static_cast<std::uint32_t>(region.handleType));
-    writer.put(region.base);
-    writer.put(region.size);
-    writer.put(region.epoch);
-    writer.put(static_cast<std::uint32_t>(region.chunks.size()));
-    for (auto const& chunk : region.chunks)
-    {
-        writer.put(chunk.base);
-        writer.put(chunk.size);
-        if (region.handleType == HandleType::kFabric)
-        {
-            writer.put(chunk.fabricHandle);
-        }
-    }
+    out.append(reinterpret_cast<char const*>(&value), sizeof(T));
 }
 
-[[nodiscard]] bool endOf(std::uint64_t base, std::uint64_t size, std::uint64_t& end) noexcept
+//! Move the first sizeof(T) bytes of `in` into `value`. False when `in` is shorter.
+template <typename T>
+[[nodiscard]] bool take(std::string_view& in, T& value)
 {
-    if (size == 0 || size > std::numeric_limits<std::uint64_t>::max() - base)
+    if (in.size() < sizeof(T))
     {
         return false;
     }
-    end = base + size;
+    std::memcpy(&value, in.data(), sizeof(T));
+    in.remove_prefix(sizeof(T));
     return true;
 }
 
-//! The chunks must be contiguous and cover the region: the first contains its start, the last its end.
-[[nodiscard]] bool chunksCoverRegion(ExportedRegion const& region) noexcept
+//! The record has a known handle kind, its chunks are exactly those that hold bytes of the region, and no address
+//! overflows.
+[[nodiscard]] bool isValid(Region const& r) noexcept
 {
-    std::uint64_t regionEnd = 0;
-    if (!endOf(region.base, region.size, regionEnd) || region.chunks.empty())
+    constexpr auto kMax = std::numeric_limits<std::uint64_t>::max();
+    bool const known = r.kind == static_cast<std::uint32_t>(HandleKind::kFabric)
+        || r.kind == static_cast<std::uint32_t>(HandleKind::kPosixFd);
+    if (!known || r.size == 0 || r.chunkSize == 0 || r.chunkCount == 0 || r.base < r.chunkBase
+        || r.base - r.chunkBase >= r.chunkSize || r.size > kMax - r.base || r.chunkCount > kMax / r.chunkSize
+        || r.chunkCount * r.chunkSize > kMax - r.chunkBase)
     {
         return false;
     }
-    std::uint64_t previousEnd = 0;
-    for (std::size_t i = 0; i < region.chunks.size(); ++i)
-    {
-        auto const& chunk = region.chunks[i];
-        std::uint64_t end = 0;
-        if (!endOf(chunk.base, chunk.size, end) || (i > 0 && chunk.base != previousEnd))
-        {
-            return false;
-        }
-        previousEnd = end;
-    }
-    auto const& first = region.chunks.front();
-    auto const& last = region.chunks.back();
-    return first.base <= region.base && region.base < first.base + first.size && last.base < regionEnd
-        && regionEnd <= previousEnd;
-}
-
-[[nodiscard]] bool knownHandleType(std::uint32_t type) noexcept
-{
-    return type == static_cast<std::uint32_t>(HandleType::kFabric)
-        || type == static_cast<std::uint32_t>(HandleType::kPosixFd);
-}
-
-//! Parse the rest of a region record of a known handle type. The record must hold nothing more.
-[[nodiscard]] bool getRegion(Reader& record, ExportedRegion& region)
-{
-    std::uint32_t chunkCount = 0;
-    if (!record.get(region.base) || !record.get(region.size) || !record.get(region.epoch) || !record.get(chunkCount)
-        || chunkCount == 0 || chunkCount > kMaxChunksPerRegion || chunkCount > record.remaining() / kMinChunkBytes)
-    {
-        return false;
-    }
-    region.chunks.resize(chunkCount);
-    for (auto& chunk : region.chunks)
-    {
-        if (!record.get(chunk.base) || !record.get(chunk.size))
-        {
-            return false;
-        }
-        if (region.handleType == HandleType::kFabric && !record.get(chunk.fabricHandle))
-        {
-            return false;
-        }
-    }
-    return record.done() && chunksCoverRegion(region);
-}
-
-//! Strictly increasing by (base, size), so no two regions share a key.
-[[nodiscard]] bool follows(ExportedRegion const& previous, ExportedRegion const& next) noexcept
-{
-    return previous.base < next.base || (previous.base == next.base && previous.size < next.size);
+    std::uint64_t const regionEnd = r.base + r.size;
+    std::uint64_t const chunksEnd = r.chunkBase + r.chunkCount * r.chunkSize;
+    return regionEnd <= chunksEnd && regionEnd > chunksEnd - r.chunkSize;
 }
 
 } // namespace
 
-char const* handleTypeName(HandleType type) noexcept
+char const* handleKindName(HandleKind kind) noexcept
 {
-    switch (type)
-    {
-    case HandleType::kFabric: return "FABRIC";
-    case HandleType::kPosixFd: return "POSIX_FD";
-    }
-    return "UNKNOWN";
+    return kind == HandleKind::kFabric ? "FABRIC" : "POSIX_FD";
 }
 
 std::string encodeExport(PeerExport const& exported)
 {
-    Writer writer;
-    writer.put(exported.header.exporterId);
-    writer.put(exported.header.gpuUuid);
-    writer.putString(exported.header.pciBusId);
-    writer.putString(exported.header.bootId);
-    writer.put(exported.header.uid);
-    writer.putString(exported.header.socketAddress);
-    writer.put(static_cast<std::uint32_t>(exported.regions.size()));
+    Header header{};
+    header.exporterId = exported.exporterId;
+    exported.pciBusId.copy(header.pciBusId, sizeof(header.pciBusId) - 1);
+    header.regionCount = static_cast<std::uint32_t>(exported.regions.size());
+    std::string out;
+    append(out, header);
     for (auto const& region : exported.regions)
     {
-        Writer record;
-        putRegion(record, region);
-        writer.putString(record.take());
+        append(out,
+            Region{region.base, region.size, region.epoch, region.chunkBase, region.chunkSize,
+                static_cast<std::uint32_t>(region.kind), region.chunkCount});
+        for (auto const& handle : region.fabricHandles)
+        {
+            append(out, handle);
+        }
     }
-    return writer.take();
+    return out;
 }
 
 std::optional<PeerExport> decodeExport(std::string_view blob)
 {
-    Reader reader{blob};
-    PeerExport exported;
-    auto& header = exported.header;
-    std::uint32_t regionCount = 0;
-    if (!reader.get(header.exporterId) || !reader.get(header.gpuUuid) || !reader.getString(header.pciBusId)
-        || !reader.getString(header.bootId) || !reader.get(header.uid) || !reader.getString(header.socketAddress)
-        || !reader.get(regionCount) || regionCount > kMaxRegions || regionCount > reader.remaining() / kMinRegionBytes)
+    Header header{};
+    // Each count is checked against the bytes left before anything is allocated for it.
+    if (!take(blob, header) || header.regionCount == 0 || header.regionCount > blob.size() / sizeof(Region))
     {
         return std::nullopt;
     }
-    for (std::uint32_t i = 0; i < regionCount; ++i)
+    PeerExport exported;
+    exported.exporterId = header.exporterId;
+    exported.pciBusId.assign(header.pciBusId, ::strnlen(header.pciBusId, sizeof(header.pciBusId)));
+    exported.regions.resize(header.regionCount);
+    for (auto& region : exported.regions)
     {
-        std::uint32_t recordBytes = 0;
-        Reader record{std::string_view{}};
-        std::uint32_t type = 0;
-        if (!reader.get(recordBytes) || !reader.take(recordBytes, record) || !record.get(type))
+        Region record{};
+        if (!take(blob, record) || !isValid(record))
         {
             return std::nullopt;
         }
-        if (!knownHandleType(type))
+        region = ExportedRegion{record.base, record.size, record.epoch, static_cast<HandleKind>(record.kind),
+            record.chunkBase, record.chunkSize, record.chunkCount, {}};
+        if (region.kind == HandleKind::kFabric)
         {
-            continue;
+            if (record.chunkCount > blob.size() / sizeof(FabricHandle))
+            {
+                return std::nullopt;
+            }
+            region.fabricHandles.resize(record.chunkCount);
+            for (auto& handle : region.fabricHandles)
+            {
+                (void) take(blob, handle);
+            }
         }
-        ExportedRegion region;
-        region.handleType = static_cast<HandleType>(type);
-        if (!getRegion(record, region) || (!exported.regions.empty() && !follows(exported.regions.back(), region)))
-        {
-            return std::nullopt;
-        }
-        exported.regions.push_back(std::move(region));
     }
-    if (!reader.done())
+    if (!blob.empty())
     {
         return std::nullopt;
     }

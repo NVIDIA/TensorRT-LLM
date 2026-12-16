@@ -152,8 +152,7 @@ endif()
 # NIXL_ROOT, so it is safe to descend unconditionally.
 add_subdirectory(bounce)
 
-# Direct peer copy (nixl_utils/direct/): host tests on a fake CUDA driver and a
-# two-process GPU test.
+# Direct peer copy (nixl_utils/direct/): host tests and a two-process GPU test.
 add_subdirectory(directPeerCopy)
 
 # Skip MOONCAKE related tests on Rocky8

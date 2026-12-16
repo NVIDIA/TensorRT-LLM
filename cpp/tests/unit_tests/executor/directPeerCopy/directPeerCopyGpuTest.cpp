@@ -17,12 +17,11 @@
 
 // Two processes on GPU 0: this test process is the copying agent ("ctx"); it starts itself again as the exporting
 // agent ("gen", the receiver), which allocates a VMM pool, exports it, and checks every byte the copies wrote. The
-// two talk over pipes. The tests skip only when the CUDA driver is older than direct peer copy needs, or when the
-// device cannot export the handle type. A FABRIC pool also needs an IMEX channel, which no device attribute shows:
-// the FABRIC test skips when the receiver cannot export one. On a device that can export POSIX_FD handles, every
-// failure to create the transport or to export the pool fails the test.
+// two talk over pipes. The tests skip only when the device cannot export the handle type. A FABRIC pool also needs an
+// IMEX channel, which no device attribute shows: the FABRIC test skips when the receiver cannot export one. On a device
+// that can export POSIX_FD handles, every failure to create the transport or to export the pool fails the test.
 
-#include "tensorrt_llm/executor/cache_transmission/nixl_utils/direct/directPeerCopyImpl.h"
+#include "tensorrt_llm/executor/cache_transmission/nixl_utils/direct/directPeerCopy.h"
 #include "tensorrt_llm/executor/cache_transmission/nixl_utils/direct/exportBlob.h"
 
 #include <cuda.h>
@@ -221,7 +220,7 @@ int runReceiver(char const* spec)
         {
             if (command == kFree && !poolFreed)
             {
-                (void) gen->onDeregisterMemory(descs);
+                gen->onDeregisterMemory(descs);
                 (void) cuMemUnmap(pool, poolBytes);
                 for (auto handle : handles)
                 {
@@ -236,7 +235,7 @@ int runReceiver(char const* spec)
             writeValue(out, static_cast<std::uint64_t>(freeBytes));
         }
     }
-    (void) gen->shutdown(5000ms);
+    (void) gen->stop(5000ms);
     return 0;
 }
 
@@ -363,12 +362,6 @@ protected:
             GTEST_SKIP() << "no GPU";
         }
         ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
-        int driver = 0;
-        ASSERT_EQ(cuDriverGetVersion(&driver), CUDA_SUCCESS);
-        if (driver < kMinDriverVersion)
-        {
-            GTEST_SKIP() << "CUDA driver " << driver << " is older than " << kMinDriverVersion;
-        }
         ASSERT_EQ(cudaMalloc(&mSource, kSourceBytes), cudaSuccess);
     }
 
@@ -420,14 +413,14 @@ protected:
         ASSERT_TRUE(receiver.zero());
         auto status = ctx->trySubmit(TransferRequest(
             TransferOp::kWRITE, TransferDescs(MemoryType::kVRAM, srcs), TransferDescs(MemoryType::kVRAM, dsts), "gen"));
-        ASSERT_NE(status, nullptr) << "fallbacks: " << ctx->stats().fallbacks.size();
+        ASSERT_NE(status, nullptr) << "fallbacks: " << ctx->stats().fallbacks;
         ASSERT_EQ(status->wait(10000), TransferState::kSUCCESS) << status->getLastStatusStr();
         EXPECT_TRUE(status->release());
         EXPECT_EQ(receiver.mismatches(seed, ranges), 0U);
         auto const stats = ctx->stats();
         EXPECT_EQ(stats.smKernelSubmits, expectKernel ? 1U : 0U);
         EXPECT_EQ(stats.copyEngineSubmits, expectKernel ? 0U : 1U);
-        EXPECT_TRUE(ctx->shutdown(5000ms));
+        EXPECT_TRUE(ctx->stop(5000ms));
     }
 
     void runCopies(char const* handleType)
@@ -508,19 +501,20 @@ TEST_F(DirectPeerCopyGpuTest, RetiringTheMappingReleasesTheReceiverMemory)
         std::this_thread::sleep_for(5ms);
     }
     ASSERT_TRUE(ctx->peerReady("gen"));
-    std::uint64_t const poolBytes = ctx->stats().mappedBytes;
+    std::uint64_t const poolBytes = decodeExport(receiver.exportBlob())->regions.at(0).size;
     // The receiver frees its pool, but this process still maps it.
     std::uint64_t const freeWhileMapped = receiver.freeBytes(kFree);
     ctx->onInvalidateRemoteAgent("gen");
-    while (ctx->stats().pendingUnmaps > 0 && std::chrono::steady_clock::now() < deadline)
+    EXPECT_EQ(ctx->stats().mappedPeers, 0U);
+    // The worker unmaps the retired mapping; then the device frees the pool.
+    std::uint64_t freeAfterUnmap = 0;
+    while (freeAfterUnmap < freeWhileMapped + poolBytes * 9 / 10 && std::chrono::steady_clock::now() < deadline)
     {
         std::this_thread::sleep_for(5ms);
+        freeAfterUnmap = receiver.freeBytes(kFreeBytes);
     }
-    EXPECT_EQ(ctx->stats().mappedBytes, 0U);
-    std::this_thread::sleep_for(100ms);
-    std::uint64_t const freeAfterUnmap = receiver.freeBytes(kFreeBytes);
     EXPECT_GE(freeAfterUnmap, freeWhileMapped + poolBytes * 9 / 10);
-    EXPECT_TRUE(ctx->shutdown(5000ms));
+    EXPECT_TRUE(ctx->stop(5000ms));
 }
 
 int main(int argc, char** argv)

@@ -261,22 +261,15 @@ public:
         return mDirectPeerCopy != nullptr;
     }
 
-    /// Test observability hook: true when direct peer copy is off, or when the last quiesce or shutdown proved every
-    /// direct copy complete.
-    [[nodiscard]] bool isDirectPeerCopyQuiesced() const
-    {
-        return mDirectPeerCopy == nullptr || mDirectPeerCopy->isQuiesced();
-    }
-
-    /// Stop direct peer copy for good and wait up to `timeoutMs` for the copies in flight; unmap nothing. Later
-    /// requests use bounce or NIXL. Call it once, at shutdown, before the local KV memory is freed. True when direct
-    /// peer copy is off or every copy is proven complete.
+    /// Stop direct peer copy for good and wait up to `timeoutMs` for the copies in flight. Later requests use bounce
+    /// or NIXL. Call it at shutdown, before the local KV memory is freed. True when direct peer copy is off or every
+    /// copy is proven complete.
     [[nodiscard]] bool quiesceDirectPeerCopy(int64_t timeoutMs);
 
     /// Direct peer copy counters (all zero when it is off).
     [[nodiscard]] direct::DirectPeerCopyStats getDirectPeerCopyStats() const;
 
-    /// Test observability hook: true when direct peer copy has mapped every region that `name` exports.
+    /// Test observability hook: true when direct peer copy has mapped the memory of `name`.
     [[nodiscard]] bool isDirectPeerCopyPeerReady(std::string const& name) const;
 
 private:
@@ -340,9 +333,6 @@ private:
     /// Direct peer copy (opt-in via BaseAgentConfig::directPeerCopy). Null when off or unavailable; the agent then
     /// behaves exactly as without it. Requests try it before bounce and NIXL.
     std::unique_ptr<direct::DirectPeerCopy> mDirectPeerCopy;
-
-    /// Create mDirectPeerCopy when the configuration enables it.
-    void maybeInitDirectPeerCopy(DirectPeerCopyConfig const& config);
 
     /// Lazily create the bounce transport (ctor, before any metadata exchange) when enabled.
     /// @param agentBufferSizeMb bounce buffer size in MiB from BaseAgentConfig; 0 keeps bounce disabled.

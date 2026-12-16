@@ -17,82 +17,227 @@
 
 #pragma once
 
-#include "tensorrt_llm/executor/cache_transmission/nixl_utils/direct/directPeerCopyStats.h"
+#include "tensorrt_llm/executor/cache_transmission/nixl_utils/direct/exportBlob.h"
 #include "tensorrt_llm/executor/transferAgent.h"
 
+#include <cuda.h>
+
+#include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
 #include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
 
 namespace tensorrt_llm::executor::kv_cache::direct
 {
 
-//! Marks one NIXL remote load of the agent while it lives (see DirectPeerCopy::remoteLoadScope()).
-class RemoteLoadScope
+class HandleServer;
+struct FdRequest;
+
+//! Counters of one DirectPeerCopy, for logs and tests.
+struct DirectPeerCopyStats
 {
-public:
-    virtual ~RemoteLoadScope() = default;
+    std::uint64_t smKernelSubmits{0};
+    std::uint64_t smKernelBytes{0};
+    std::uint64_t copyEngineSubmits{0};
+    std::uint64_t copyEngineBytes{0};
+    //! Requests handed back to bounce or NIXL. The first request for each reason logs a WARNING that names it.
+    std::uint64_t fallbacks{0};
+    std::uint32_t mappedPeers{0};
 };
 
-//! The direct peer copy transport of one NixlTransferAgent. It exports the registered VRAM of this agent and maps the
-//! VRAM that peers export. It serves eligible writes with an SM kernel or the copy engine. All methods are
+//! The direct peer copy transport of one NixlTransferAgent. It exports the registered VRAM of the agent and maps the
+//! VRAM that peers export. It writes eligible requests with an SM kernel or the copy engine. All methods are
 //! thread-safe.
+//!
+//! Each peer has one mapping of all the regions that it exports. onLoadRemoteAgent queues the import, and one worker
+//! thread maps the regions and publishes the mapping. A changed export, onInvalidateRemoteAgent, idle time and stop()
+//! retire the mapping under the exclusive lock. trySubmit holds the shared lock from the lookup to its last stream
+//! operation. Thus each copy that uses a retired mapping is on a copy stream before the retirement. The worker unmaps
+//! the mapping after it synchronizes each copy stream. When a synchronization fails, the mapping stays.
 class DirectPeerCopy
 {
 public:
-    //! Probe the device and start the background import / unmap thread. Returns nullptr, after one WARNING that
-    //! names the reason, when the device or driver cannot serve direct copies. The agent then behaves exactly as
-    //! without direct peer copy.
+    //! Start the transport on device `deviceId`. Returns nullptr, after a WARNING that tells why, when it cannot run.
+    //! The agent then works as without direct peer copy.
     [[nodiscard]] static std::unique_ptr<DirectPeerCopy> create(
         DirectPeerCopyConfig const& config, std::string agentName, int deviceId);
 
-    virtual ~DirectPeerCopy() = default;
+    //! Calls stop(). When stop() cannot prove that the copies are complete, the mappings, the streams and the context
+    //! stay: a copy can still use them.
+    ~DirectPeerCopy();
+    DirectPeerCopy(DirectPeerCopy const&) = delete;
+    DirectPeerCopy& operator=(DirectPeerCopy const&) = delete;
 
-    //! Local memory was registered with the agent. VRAM regions become valid copy sources, and peers get the
-    //! export of them. Other memory types are ignored.
-    virtual void onRegisterMemory(RegisterDescs const& descs) = 0;
+    //! Memory was registered with the agent. Its VRAM regions on this device become copy sources and go into the
+    //! export when they are exportable.
+    void onRegisterMemory(RegisterDescs const& descs);
 
-    //! Local memory will be deregistered: stop using it as a copy source and wait, bounded, for the in-flight copies
-    //! that read it. Returns false when that wait timed out.
-    virtual bool onDeregisterMemory(RegisterDescs const& descs) = 0;
+    //! Memory will be deregistered: remove the VRAM regions that it overlaps. The caller first ends the transfers that
+    //! read them, as NIXL requires.
+    void onDeregisterMemory(RegisterDescs const& descs);
 
-    //! Opaque export of the registered VRAM of this agent, carried by AgentDesc. Empty when nothing is exportable.
-    [[nodiscard]] virtual std::string localExport() const = 0;
+    //! The export for the AgentDesc of the agent. Empty when no region is exportable.
+    [[nodiscard]] std::string localExport() const;
 
-    //! A peer's AgentDesc was loaded. Regions whose export changed or disappeared are retired before this returns,
-    //! so no request submitted after it uses them. New or changed regions are imported in the background.
-    virtual void onLoadRemoteAgent(std::string const& peer, std::string const& peerExport) = 0;
+    //! The AgentDesc of `peer` was loaded. A changed export retires the old mapping before this returns and queues an
+    //! import of the new one. An empty or unreadable export removes the peer.
+    void onLoadRemoteAgent(std::string const& peer, std::string const& peerExport);
 
-    //! The peer left or will be loaded again: retire all of its mappings before returning. The next load of the peer
-    //! imports every region again, also the regions whose export did not change.
-    virtual void onInvalidateRemoteAgent(std::string const& peer) = 0;
+    //! Remove `peer` and retire its mapping before this returns.
+    void onInvalidateRemoteAgent(std::string const& peer);
 
-    //! The agent holds the returned scope around each of its own NIXL remote loads. NIXL imports peer memory with the
-    //! same driver calls as the background import. The driver serializes these calls. Thus the background import
-    //! pauses between chunks while a scope lives.
-    [[nodiscard]] virtual std::unique_ptr<RemoteLoadScope> remoteLoadScope() = 0;
+    //! Write `request` directly. nullptr: nothing was enqueued, and the caller uses bounce or NIXL. Otherwise the
+    //! returned status owns the write, and the caller must not submit the request elsewhere.
+    [[nodiscard]] std::unique_ptr<TransferStatus> trySubmit(TransferRequest const& request);
 
-    //! Serve `request` directly. nullptr means that nothing was enqueued: the caller must use bounce / NIXL, and the
-    //! reason is counted. A non-null status means that the copy is enqueued and the status owns its completion. The
-    //! caller must never also submit the request elsewhere.
-    [[nodiscard]] virtual std::unique_ptr<TransferStatus> trySubmit(TransferRequest const& request) = 0;
+    //! Stop direct peer copy for good: refuse later requests and loads, and stop the handle server. Then wait up to
+    //! `timeout` until the copy streams are empty, and unmap every peer. Returns true when that is proven. A later
+    //! call returns true at once after a proof, or else tries the proof again.
+    bool stop(std::chrono::milliseconds timeout);
 
-    //! Stop direct peer copy for good and stop serving the POSIX_FD handles of this agent. Then wait up to `timeout`
-    //! for the copies in flight; unmap nothing. Later requests use bounce or NIXL. Call it once, at shutdown, before
-    //! the local KV memory is freed. Returns true when every copy is proven complete.
-    virtual bool quiesce(std::chrono::milliseconds timeout) = 0;
+    [[nodiscard]] DirectPeerCopyStats stats() const;
 
-    //! Stop accepting submissions, wait up to `timeout` for the copies in flight, then unmap everything. Returns
-    //! true when every copy is proven complete. On false, nothing that a copy can still touch is released.
-    virtual bool shutdown(std::chrono::milliseconds timeout) = 0;
+    //! Test observability hook: true when the memory of `peer` is mapped.
+    [[nodiscard]] bool peerReady(std::string const& peer) const;
 
-    //! True when quiesce() or shutdown() proved every copy complete and no shutdown() failed to prove it.
-    [[nodiscard]] virtual bool isQuiesced() const = 0;
+private:
+    //! Stream 0 runs every SM kernel, so sm_kernel_max_ctas bounds the whole process. Streams 1 and 2 run the copy
+    //! engine.
+    static constexpr std::size_t kStreams = 3;
 
-    [[nodiscard]] virtual DirectPeerCopyStats stats() const = 0;
+    //! A VRAM region registered with the agent: a copy source, and its export when it has one.
+    struct LocalRegion
+    {
+        std::uint64_t base{0};
+        std::uint64_t size{0};
+        std::optional<ExportedRegion> exported;
+    };
 
-    //! Test observability hook: true when every region that `peer` exports is mapped.
-    [[nodiscard]] virtual bool peerReady(std::string const& peer) const = 0;
+    //! One exported region of a peer, mapped into this process. Chunk 0 is at `va`.
+    struct MappedRegion
+    {
+        std::uint64_t base{0};
+        std::uint64_t size{0};
+        std::uint64_t chunkBase{0};
+        CUdeviceptr va{0};
+        std::size_t reserved{0};
+        //! Bytes mapped from `va` on.
+        std::size_t mapped{0};
+    };
+
+    enum class PeerState
+    {
+        kImporting,
+        kReady,
+        //! Unmapped after idle time. The next write queues a new import.
+        kIdle,
+        //! The import failed. The peer stays on bounce or NIXL until it loads a different export.
+        kFailed,
+    };
+
+    struct Peer
+    {
+        std::string blob;
+        std::shared_ptr<PeerExport const> exported;
+        //! Identifies the latest import. The worker drops an import of an older generation.
+        std::uint64_t generation{0};
+        PeerState state{PeerState::kImporting};
+        std::vector<MappedRegion> mapping;
+        //! Set when a direct write to the peer fails. Later writes then use bounce or NIXL.
+        std::shared_ptr<std::atomic<bool>> writeFailed{std::make_shared<std::atomic<bool>>(false)};
+        std::atomic<std::int64_t> lastWriteNs{0};
+    };
+
+    struct ImportJob
+    {
+        std::string peer;
+        std::uint64_t generation{0};
+        std::shared_ptr<PeerExport const> exported;
+    };
+
+    enum class WorkerExit
+    {
+        kRun,
+        //! stop() proved the copy streams empty: unmap what is retired, then exit.
+        kUnmapAll,
+        //! Nothing proves the copies complete: exit and keep every mapping.
+        kLeak,
+    };
+
+    DirectPeerCopy(DirectPeerCopyConfig const& config, std::string agentName, int deviceId, std::string pciBusId,
+        std::shared_ptr<CUctx_st> context, std::array<CUstream, kStreams> streams, CUfunction copyKernel);
+
+    [[nodiscard]] std::unique_ptr<TransferStatus> fallback(char const* reason, std::string const& peer);
+    //! The part of trySubmit under the shared lock. Returns nullptr, with `reason` set, when nothing was enqueued.
+    [[nodiscard]] std::unique_ptr<TransferStatus> submitLocked(
+        TransferRequest const& request, Peer& peer, char const*& reason);
+    //! The export of [base, base + size), or nullopt with `reason` set.
+    [[nodiscard]] std::optional<ExportedRegion> probeExport(
+        std::uint64_t base, std::uint64_t size, std::string& reason) const;
+    //! The handle server asks for the file descriptors of `request`.
+    [[nodiscard]] std::vector<int> exportFds(FdRequest const& request) const;
+    void queueImportLocked(std::string const& name, Peer& peer);
+    void retireLocked(Peer& peer);
+    [[nodiscard]] bool waitStreamsEmpty(std::chrono::milliseconds timeout) const;
+
+    // The worker thread.
+    void runWorker();
+    void unmapAfterCopies(std::vector<MappedRegion> const& regions) const;
+    void importPeer(ImportJob const& job);
+    //! Map every chunk of `region`. Returns an empty string, or what failed. `mapped` tells what to undo.
+    [[nodiscard]] std::string mapRegion(ImportJob const& job, ExportedRegion const& region, MappedRegion& mapped) const;
+    [[nodiscard]] bool isCurrent(ImportJob const& job) const;
+    void unmapIdlePeers();
+    static void unmap(MappedRegion const& region) noexcept;
+
+    DirectPeerCopyConfig const mConfig;
+    std::string const mAgentName;
+    int const mDeviceId;
+    std::string const mPciBusId;
+    //! Random. It names the handle server of this agent.
+    std::uint64_t const mExporterId;
+    //! The primary context of the device, retained while this object or one of its statuses lives.
+    std::shared_ptr<CUctx_st> const mContext;
+    std::array<CUstream, kStreams> const mStreams;
+    CUfunction const mCopyKernel;
+    std::atomic<std::size_t> mNextCopyEngineStream{0};
+
+    //! Guards the local regions, the peers and the handle server. trySubmit holds it shared.
+    mutable std::shared_mutex mMutex;
+    std::vector<LocalRegion> mLocal;
+    std::uint64_t mNextEpoch{0};
+    std::unordered_map<std::string, Peer> mPeers;
+    std::uint64_t mNextGeneration{0};
+    std::unique_ptr<HandleServer> mHandleServer;
+    //! Set by stop() under mMutex.
+    std::atomic<bool> mStopped{false};
+
+    //! Serializes stop().
+    std::mutex mStopMutex;
+    bool mProven{false};
+
+    std::mutex mWorkerMutex;
+    std::condition_variable mWorkerCv;
+    std::deque<ImportJob> mJobs;
+    std::vector<MappedRegion> mRetired;
+    WorkerExit mWorkerExit{WorkerExit::kRun};
+    std::thread mWorker;
+
+    std::atomic<std::uint64_t> mSmKernelSubmits{0};
+    std::atomic<std::uint64_t> mSmKernelBytes{0};
+    std::atomic<std::uint64_t> mCopyEngineSubmits{0};
+    std::atomic<std::uint64_t> mCopyEngineBytes{0};
+    std::atomic<std::uint64_t> mFallbacks{0};
 };
 
 } // namespace tensorrt_llm::executor::kv_cache::direct

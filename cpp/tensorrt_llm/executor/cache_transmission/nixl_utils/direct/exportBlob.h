@@ -27,70 +27,49 @@
 namespace tensorrt_llm::executor::kv_cache::direct
 {
 
-//! How a peer obtains the shareable handle of an exported chunk.
-enum class HandleType : std::uint32_t
+//! How a peer gets the shareable handles of an exported region.
+enum class HandleKind : std::uint32_t
 {
-    //! CU_MEM_HANDLE_TYPE_FABRIC: the 64-byte handle is in the export itself.
+    //! CU_MEM_HANDLE_TYPE_FABRIC: the export holds the 64-byte handle of each chunk.
     kFabric = 1,
-    //! CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR: the peer fetches a file descriptor per chunk from the exporter's
-    //! handle server (same host, same user, same network namespace).
+    //! CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR: the peer fetches a file descriptor for each chunk from the handle
+    //! server of the exporter (see fdExchange.h).
     kPosixFd = 2,
 };
 
-[[nodiscard]] char const* handleTypeName(HandleType type) noexcept;
+[[nodiscard]] char const* handleKindName(HandleKind kind) noexcept;
 
-constexpr std::size_t kFabricHandleBytes = 64;
-using FabricHandle = std::array<std::uint8_t, kFabricHandleBytes>;
+using FabricHandle = std::array<std::uint8_t, 64>;
 
-//! One physical allocation behind an exported region, at its address in the exporting process.
-struct ExportedChunk
-{
-    std::uint64_t base{0};
-    std::uint64_t size{0};
-    //! FABRIC regions only.
-    FabricHandle fabricHandle{};
-};
-
-//! One registered VRAM region [base, base + size). Its chunks are contiguous, cover the region, and may start
-//! before it or end after it.
+//! One registered VRAM region [base, base + size). Chunk i lies at chunkBase + i * chunkSize. The first chunk holds
+//! the first byte of the region and the last chunk holds the last byte.
 struct ExportedRegion
 {
     std::uint64_t base{0};
     std::uint64_t size{0};
-    //! Registration epoch: a process-wide counter taken when the region was registered. A region registered again
-    //! at the same address, possibly on new physical memory, gets a new epoch. A registration never changes, so the
-    //! exporter id and the epoch together identify the physical memory of a region.
+    //! A new value at each registration, so a region that is registered again on new memory gets a new epoch.
     std::uint64_t epoch{0};
-    HandleType handleType{HandleType::kFabric};
-    std::vector<ExportedChunk> chunks;
+    HandleKind kind{HandleKind::kFabric};
+    std::uint64_t chunkBase{0};
+    std::uint64_t chunkSize{0};
+    std::uint32_t chunkCount{0};
+    //! One handle for each chunk of a kFabric region; empty for kPosixFd.
+    std::vector<FabricHandle> fabricHandles;
 };
 
-//! What identifies the exporter and how to reach its handle server.
-struct ExportHeader
-{
-    //! Random per exporting agent; no two exporters share it.
-    std::uint64_t exporterId{0};
-    std::array<std::uint8_t, 16> gpuUuid{};
-    std::string pciBusId;
-    std::string bootId;
-    std::uint32_t uid{0};
-    //! Name of the handle server in the abstract Unix socket namespace ("@name"). Empty when the export has no
-    //! POSIX_FD region.
-    std::string socketAddress;
-};
-
+//! What an agent exports to its peers in the AgentDesc section "DPCOPY01". The tag is the version of this format.
 struct PeerExport
 {
-    ExportHeader header;
-    //! Strictly increasing by (base, size).
+    //! Random for each agent. It also names the handle server of the agent.
+    std::uint64_t exporterId{0};
+    //! The PCI bus id of the exporting GPU, as cuDeviceGetPCIBusId writes it.
+    std::string pciBusId;
     std::vector<ExportedRegion> regions;
 };
 
-//! Serialize `exported`. The AgentDesc tag of the export section names this format: a new format gets a new tag.
 [[nodiscard]] std::string encodeExport(PeerExport const& exported);
 
-//! Parse an export. Returns nullopt when the blob is malformed: the peer then has no export. A region of a handle
-//! type this reader does not know is left out.
+//! Parse the export of a peer. Returns nullopt when it is malformed.
 [[nodiscard]] std::optional<PeerExport> decodeExport(std::string_view blob);
 
 } // namespace tensorrt_llm::executor::kv_cache::direct

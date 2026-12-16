@@ -17,7 +17,6 @@
 
 #pragma once
 
-#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -25,70 +24,53 @@
 #include <thread>
 #include <vector>
 
-//! Both ends of the POSIX_FD handle exchange: the HandleServer of an exporting agent, and fetchChunkFds, which an
-//! importing agent calls.
+//! The POSIX_FD handle exchange: the HandleServer of an exporting agent, and fetchFds, which an importing agent calls.
+//! The socket is a Unix seqpacket socket in the abstract namespace, named after the exporter id. So both ends must
+//! run on one host, in one network namespace, and as one user.
 
 namespace tensorrt_llm::executor::kv_cache::direct
 {
 
-//! Most file descriptors one SCM_RIGHTS message may carry (Linux SCM_MAX_FD).
-constexpr std::uint32_t kMaxFdsPerMessage = 253;
+//! Most file descriptors that one SCM_RIGHTS message carries (Linux SCM_MAX_FD).
+constexpr std::uint32_t kMaxFdsPerFetch = 253;
 
-//! Exports POSIX file descriptors of chunks [first, first + count) of the region registered at `regionBase` with
-//! `epoch`. On success fills `fds` (the server closes them after sending). On failure returns false and sets
-//! `error`.
-using FdExporter = std::function<bool(std::uint64_t regionBase, std::uint64_t epoch, std::uint32_t first,
-    std::uint32_t count, std::vector<int>& fds, std::string& error)>;
+//! Chunks [first, first + count) of the POSIX_FD region at `regionBase` that was registered with `epoch`.
+struct FdRequest
+{
+    std::uint64_t regionBase;
+    std::uint64_t epoch;
+    std::uint32_t first;
+    std::uint32_t count;
+};
 
-//! The POSIX_FD handle server of one exporting agent. One thread accepts connections on a Unix seqpacket socket, from
-//! peers of the same user only (SO_PEERCRED). It serves one request per connection: it exports the requested chunks,
-//! sends them with SCM_RIGHTS and closes them right after. No file descriptor is held between requests.
+//! The handle server of one exporting agent. One thread serves one request on each connection, from clients of its
+//! own user only (SO_PEERCRED). It exports the file descriptors when they are requested, sends them and closes them.
 class HandleServer
 {
 public:
-    //! Listen on `address` ("@name", a name in the abstract Unix socket namespace) and start the thread. Returns
-    //! nullptr and sets `error` when the socket cannot be set up.
-    [[nodiscard]] static std::unique_ptr<HandleServer> start(
-        std::string const& address, FdExporter exporter, std::string& error);
+    //! Returns the `count` file descriptors of a request, or none to refuse it.
+    using Exporter = std::function<std::vector<int>(FdRequest const&)>;
 
+    //! Listen on the name of `exporterId` and start the thread. Returns nullptr and sets `error` on failure.
+    [[nodiscard]] static std::unique_ptr<HandleServer> start(
+        std::uint64_t exporterId, Exporter exporter, std::string& error);
+
+    //! Stops the thread and closes the socket. Then clients cannot connect.
     ~HandleServer();
     HandleServer(HandleServer const&) = delete;
     HandleServer& operator=(HandleServer const&) = delete;
 
-    //! Stop accepting and serving, and join the thread. Idempotent.
-    void stop();
-
 private:
-    HandleServer(int listenFd, int wakeFd, FdExporter exporter);
+    HandleServer(int listenFd, Exporter exporter);
     void serve();
-    //! Serve the one request of `connection`.
-    void serveConnection(int connection);
 
     int mListenFd;
-    int mWakeFd;
-    FdExporter mExporter;
+    Exporter mExporter;
     std::thread mThread;
 };
 
-enum class FetchStatus
-{
-    kOk,
-    kConnectFailed,
-    kUidMismatch,
-    kRejected,
-    kProtocolError,
-    kTimeout,
-    kCancelled,
-};
-
-//! Short stable name of `status`, used as an import failure reason (for example "uds_connect_failed").
-[[nodiscard]] char const* fetchStatusName(FetchStatus status) noexcept;
-
-//! Fetch the file descriptors of chunks [first, first + count) of a region from the handle server at `address`, with
-//! one connection per call. Checks that the server runs as `expectedUid`. Waits at most `timeout`, in slices that
-//! return early once `cancelled` returns true. On kOk the caller owns `fds`; otherwise `detail` says why.
-[[nodiscard]] FetchStatus fetchChunkFds(std::string const& address, std::uint32_t expectedUid, std::uint64_t regionBase,
-    std::uint64_t epoch, std::uint32_t first, std::uint32_t count, std::chrono::milliseconds timeout,
-    std::function<bool()> const& cancelled, std::vector<int>& fds, std::string& detail);
+//! Fetch the file descriptors of `request` from the handle server of `exporterId`. Each socket call waits at most
+//! 5 s. Returns false, with `fds` empty, when the server cannot be reached, runs as another user, or refuses.
+[[nodiscard]] bool fetchFds(std::uint64_t exporterId, FdRequest const& request, std::vector<int>& fds);
 
 } // namespace tensorrt_llm::executor::kv_cache::direct

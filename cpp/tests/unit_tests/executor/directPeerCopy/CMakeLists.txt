@@ -13,8 +13,8 @@
 # License for the specific language governing permissions and limitations under
 # the License.
 
-# Direct peer copy tests. The host tests run the module on a fake CUDA driver;
-# the GPU test runs two processes on one GPU.
+# Direct peer copy tests. The host tests cover the export format, the copy plan
+# and the handle server; the GPU test runs two processes on one GPU.
 add_tllm_gtest(
   directPeerCopyExportBlobTest
   OWNER
@@ -41,19 +41,6 @@ add_tllm_gtest(
   executor
   SOURCES
   handleServerTest.cpp
-  LINK_LIBRARIES
-  tllm::executor_direct_peer_copy
-  LABELS
-  "unit;executor;host")
-add_tllm_gtest(
-  directPeerCopyTest
-  OWNER
-  executor
-  TIMEOUT
-  120
-  SOURCES
-  directPeerCopyTest.cpp
-  fakeCudaDriver.cpp
   LINK_LIBRARIES
   tllm::executor_direct_peer_copy
   LABELS

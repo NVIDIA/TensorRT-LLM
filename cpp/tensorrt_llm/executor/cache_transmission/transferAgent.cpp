@@ -25,7 +25,6 @@
 #include <limits>
 #include <mutex>
 #include <numeric>
-#include <optional>
 #include <sstream>
 #include <tuple>
 
@@ -105,82 +104,10 @@ constexpr size_t kMinRegionChunkBytes = 4096;
 // Omitted when mDramRegions is empty so legacy wire bytes stay identical; any future optional tail
 // section should follow with its own distinct 8-byte tag.
 constexpr uint64_t kDramRegionsTag = 0x4452414D52454731ULL;
-// Magic tag ("DPCOPY01") prefixing the optional direct peer copy export: a uint64 length, then that
-// many bytes. It comes after the DRAM table, which older readers parse first and then stop. Omitted
-// when the export is empty so the wire bytes stay identical to an agent without direct peer copy.
-// The tag also names the format of the export: a new format gets a new tag, at which older readers stop.
+// Magic tag ("DPCOPY01") of the optional direct peer copy export after the DRAM table: a uint64 length, then that many
+// bytes. An agent with an export always writes the DRAM table, also when it is empty, so the export is always the
+// second tail section. The tag is the version of the export format. Omitted when the export is empty.
 constexpr uint64_t kDirectPeerCopyTag = 0x4450434F50593031ULL;
-// Bytes of one entry of a region table: base address, total length and chunk size.
-constexpr size_t kRegionMetaBytes = sizeof(uintptr_t) + 2 * sizeof(size_t);
-
-// Bytes that `is` still holds.
-size_t remainingBytes(std::istream& is)
-{
-    return static_cast<size_t>(std::max<std::streamsize>(is.rdbuf()->in_avail(), 0));
-}
-
-// The DRAM region table after its tag, or nullopt (after a warning) when it is malformed.
-std::optional<std::vector<VramRegionMeta>> parseDramTail(std::istream& is)
-{
-    namespace su = executor::serialize_utils;
-    if (remainingBytes(is) < sizeof(size_t))
-    {
-        TLLM_LOG_WARNING_ONCE("agent_desc_dram_truncated_count",
-            "AgentDesc::deserialize: truncated DRAM region count (%zu bytes remaining); DRAM coalescing "
-            "disabled for this peer",
-            remainingBytes(is));
-        return std::nullopt;
-    }
-    auto const numDramRegions = su::deserialize<size_t>(is);
-    if (is.fail() || numDramRegions > remainingBytes(is) / kRegionMetaBytes)
-    {
-        TLLM_LOG_WARNING_ONCE("agent_desc_dram_bad_count",
-            "AgentDesc::deserialize: invalid DRAM region count %zu (%zu bytes remaining); DRAM coalescing "
-            "disabled for this peer",
-            numDramRegions, remainingBytes(is));
-        return std::nullopt;
-    }
-    std::vector<VramRegionMeta> dramRegions;
-    dramRegions.reserve(numDramRegions);
-    for (size_t i = 0; i < numDramRegions; ++i)
-    {
-        auto const baseAddr = su::deserialize<uintptr_t>(is);
-        auto const totalLen = su::deserialize<size_t>(is);
-        auto const chunkSize = su::deserialize<size_t>(is);
-        if (is.fail() || chunkSize != 0 || totalLen > std::numeric_limits<uintptr_t>::max() - baseAddr)
-        {
-            TLLM_LOG_WARNING_ONCE("agent_desc_dram_bad_region",
-                "AgentDesc::deserialize: invalid DRAM region entry %zu (chunkSize=%zu); DRAM "
-                "coalescing disabled for this peer",
-                i, chunkSize);
-            return std::nullopt;
-        }
-        dramRegions.push_back({baseAddr, totalLen, chunkSize});
-    }
-    return dramRegions;
-}
-
-// The direct peer copy export after its tag, or nullopt when it is malformed.
-std::optional<std::string> parseDirectPeerCopyTail(std::istream& is)
-{
-    namespace su = executor::serialize_utils;
-    auto const length = remainingBytes(is) < sizeof(uint64_t) ? 0 : su::deserialize<uint64_t>(is);
-    if (length == 0 || is.fail() || length > remainingBytes(is))
-    {
-        TLLM_LOG_WARNING_ONCE("agent_desc_direct_peer_copy_bad_length",
-            "AgentDesc::deserialize: invalid direct peer copy export length %llu (%zu bytes remaining); "
-            "direct peer copy disabled for this peer",
-            static_cast<unsigned long long>(length), remainingBytes(is));
-        return std::nullopt;
-    }
-    std::string exported(length, '\0');
-    is.read(exported.data(), static_cast<std::streamsize>(length));
-    if (is.fail())
-    {
-        return std::nullopt;
-    }
-    return exported;
-}
 } // namespace
 
 std::string AgentDesc::serialize() const
@@ -197,7 +124,7 @@ std::string AgentDesc::serialize() const
         su::serialize(r.chunkSize, os);
     }
     su::serialize(mBounceHandshake, os); // NIXL-bounce capability handshake (empty when bounce disabled)
-    if (!mDramRegions.empty())
+    if (!mDramRegions.empty() || !mDirectPeerCopyExport.empty())
     {
         su::serialize(kDramRegionsTag, os);
         size_t const numDramRegions = mDramRegions.size();
@@ -224,6 +151,8 @@ AgentDesc AgentDesc::deserialize(std::string const& data)
     std::istringstream is(data);
     // A peer declares every count and length, so each is checked against the bytes the record still holds
     // before anything is allocated for it.
+    auto const remainingBytes
+        = [&is]() { return static_cast<size_t>(std::max<std::streamsize>(is.rdbuf()->in_avail(), 0)); };
     // A count or length that the record cuts short is incomplete, so it is refused without being used.
     auto const readSize = [&](char const* field)
     {
@@ -236,19 +165,20 @@ AgentDesc AgentDesc::deserialize(std::string const& data)
     auto const readBytes = [&](char const* field)
     {
         auto const size = readSize(field);
-        TLLM_CHECK_WITH_INFO(size <= remainingBytes(is),
+        TLLM_CHECK_WITH_INFO(size <= remainingBytes(),
             "AgentDesc::deserialize failed: the %s declares %zu bytes but the record holds %zu more (data size=%zu)",
-            field, size, remainingBytes(is), data.size());
+            field, size, remainingBytes(), data.size());
         std::string bytes(size, '\0');
         is.read(bytes.data(), static_cast<std::streamsize>(size));
         return bytes;
     };
     auto backendAgentDesc = readBytes("backend descriptor");
+    constexpr size_t regionBytes = sizeof(uintptr_t) + 2 * sizeof(size_t);
     auto const numRegions = readSize("region table");
-    TLLM_CHECK_WITH_INFO(numRegions <= remainingBytes(is) / kRegionMetaBytes,
+    TLLM_CHECK_WITH_INFO(numRegions <= remainingBytes() / regionBytes,
         "AgentDesc::deserialize failed: %zu regions declared in region table but the record holds %zu more bytes "
         "(data size=%zu)",
-        numRegions, remainingBytes(is), data.size());
+        numRegions, remainingBytes(), data.size());
     std::vector<VramRegionMeta> regions;
     regions.reserve(numRegions);
     for (size_t i = 0; i < numRegions; ++i)
@@ -273,50 +203,87 @@ AgentDesc AgentDesc::deserialize(std::string const& data)
     {
         bounceHandshake = readBytes("bounce handshake");
     }
-    // Optional tagged tail sections, parsed leniently in order so a malformed optional section never rejects the
-    // peer's valid backend blob, VRAM table and bounce handshake. DRAMREG1 has no length prefix, so the parse stops
-    // at the first tag it does not know: what follows cannot be skipped safely.
+    // Optional tagged DRAM region table: parsed leniently so an unknown future tail tag or a malformed
+    // optional DRAM suffix degrades gracefully to uncoalesced DRAM transfers instead of rejecting the
+    // peer's valid backend blob, VRAM table, and bounce handshake.
     std::vector<VramRegionMeta> dramRegions;
-    std::string directPeerCopyExport;
-    while (is.peek() != std::char_traits<char>::eof())
+    if (is.peek() != std::char_traits<char>::eof())
     {
-        if (remainingBytes(is) < sizeof(uint64_t))
+        if (remainingBytes() < sizeof(kDramRegionsTag))
         {
             TLLM_LOG_WARNING_ONCE("agent_desc_short_optional_tail",
-                "AgentDesc::deserialize: ignoring truncated optional tail (%zu bytes remaining)", remainingBytes(is));
-            break;
-        }
-        auto const tailTag = su::deserialize<uint64_t>(is);
-        if (is.fail())
-        {
-            TLLM_LOG_WARNING_ONCE("agent_desc_tail_tag_read_fail",
-                "AgentDesc::deserialize: failed to read optional tail tag; ignoring the rest of the tail");
-            break;
-        }
-        if (tailTag == kDramRegionsTag)
-        {
-            auto parsed = parseDramTail(is);
-            if (!parsed)
-            {
-                break;
-            }
-            dramRegions = std::move(*parsed);
-        }
-        else if (tailTag == kDirectPeerCopyTag)
-        {
-            auto parsed = parseDirectPeerCopyTail(is);
-            if (!parsed)
-            {
-                break;
-            }
-            directPeerCopyExport = std::move(*parsed);
+                "AgentDesc::deserialize: ignoring truncated optional tail (%zu bytes remaining); DRAM coalescing "
+                "disabled for this peer",
+                remainingBytes());
         }
         else
         {
-            TLLM_LOG_DEBUG_ONCE("agent_desc_unknown_tail_tag",
-                "AgentDesc::deserialize: stopping at unrecognized optional tail tag 0x%llx",
-                static_cast<unsigned long long>(tailTag));
-            break;
+            auto const tailTag = su::deserialize<uint64_t>(is);
+            if (is.fail())
+            {
+                TLLM_LOG_WARNING_ONCE("agent_desc_tail_tag_read_fail",
+                    "AgentDesc::deserialize: failed to read optional tail tag; DRAM coalescing disabled for this peer");
+            }
+            else if (tailTag != kDramRegionsTag)
+            {
+                TLLM_LOG_DEBUG("AgentDesc::deserialize: ignoring unrecognized optional tail tag 0x%llx",
+                    static_cast<unsigned long long>(tailTag));
+            }
+            else if (remainingBytes() < sizeof(size_t))
+            {
+                TLLM_LOG_WARNING_ONCE("agent_desc_dram_truncated_count",
+                    "AgentDesc::deserialize: truncated DRAM region count (%zu bytes remaining); DRAM coalescing "
+                    "disabled for this peer",
+                    remainingBytes());
+            }
+            else
+            {
+                auto const numDramRegions = su::deserialize<size_t>(is);
+                if (is.fail() || numDramRegions > remainingBytes() / regionBytes)
+                {
+                    TLLM_LOG_WARNING_ONCE("agent_desc_dram_bad_count",
+                        "AgentDesc::deserialize: invalid DRAM region count %zu (%zu bytes remaining); DRAM coalescing "
+                        "disabled for this peer",
+                        numDramRegions, remainingBytes());
+                }
+                else
+                {
+                    std::vector<VramRegionMeta> parsedDram;
+                    parsedDram.reserve(numDramRegions);
+                    bool dramValid = true;
+                    for (size_t i = 0; i < numDramRegions; ++i)
+                    {
+                        auto const baseAddr = su::deserialize<uintptr_t>(is);
+                        auto const totalLen = su::deserialize<size_t>(is);
+                        auto const chunkSize = su::deserialize<size_t>(is);
+                        if (is.fail() || chunkSize != 0 || totalLen > std::numeric_limits<uintptr_t>::max() - baseAddr)
+                        {
+                            TLLM_LOG_WARNING_ONCE("agent_desc_dram_bad_region",
+                                "AgentDesc::deserialize: invalid DRAM region entry %zu (chunkSize=%zu); DRAM "
+                                "coalescing disabled for this peer",
+                                i, chunkSize);
+                            dramValid = false;
+                            break;
+                        }
+                        parsedDram.push_back({baseAddr, totalLen, chunkSize});
+                    }
+                    if (dramValid)
+                    {
+                        dramRegions = std::move(parsedDram);
+                    }
+                }
+            }
+        }
+    }
+    // A malformed export leaves it empty: the peer then has no direct path.
+    std::string directPeerCopyExport;
+    if (remainingBytes() >= 2 * sizeof(uint64_t) && su::deserialize<uint64_t>(is) == kDirectPeerCopyTag)
+    {
+        auto const length = su::deserialize<uint64_t>(is);
+        if (!is.fail() && length <= remainingBytes())
+        {
+            directPeerCopyExport.resize(length);
+            is.read(directPeerCopyExport.data(), static_cast<std::streamsize>(length));
         }
     }
     return AgentDesc{std::move(backendAgentDesc), std::move(regions), std::move(bounceHandshake),

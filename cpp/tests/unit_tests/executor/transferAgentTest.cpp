@@ -604,12 +604,10 @@ TEST(NixlDirectPeerCopyTest, IsOffByDefault)
     agent->registerMemory(poolDescs);
     EXPECT_TRUE(agent->getLocalAgentDesc().getDirectPeerCopyExport().empty());
     EXPECT_TRUE(agent->quiesceDirectPeerCopy(0));
-    EXPECT_TRUE(agent->isDirectPeerCopyQuiesced());
     auto const stats = agent->getDirectPeerCopyStats();
     EXPECT_EQ(stats.smKernelSubmits + stats.copyEngineSubmits, 0U);
     EXPECT_EQ(stats.mappedPeers, 0U);
-    EXPECT_TRUE(stats.fallbacks.empty());
-    EXPECT_TRUE(stats.importFailures.empty());
+    EXPECT_EQ(stats.fallbacks, 0U);
     agent->deregisterMemory(poolDescs);
     agent->shutdown();
 }
@@ -658,7 +656,7 @@ TEST(NixlDirectPeerCopyTest, AReceiverWithoutDirectPeerCopyGetsNixlWrites)
     EXPECT_TRUE(written == expected);
     auto const stats = sender->getDirectPeerCopyStats();
     EXPECT_EQ(stats.smKernelSubmits + stats.copyEngineSubmits, 0U);
-    EXPECT_EQ(stats.fallbacks.at("peer_unknown"), 1U);
+    EXPECT_EQ(stats.fallbacks, 1U);
 
     sender->invalidateRemoteAgent("dpc-mixed-receiver");
     sender->deregisterMemory(sourceDescs);
@@ -688,7 +686,6 @@ TEST(NixlDirectPeerCopyTest, WritesGoDirectOnceThePeerIsMapped)
     {
         GTEST_SKIP() << "direct peer copy is not available on this device";
     }
-    EXPECT_FALSE(sender->isDirectPeerCopyQuiesced());
 
     std::size_t const bytes = 1 << 20;
     PosixFdPool pool(1);
@@ -741,17 +738,16 @@ TEST(NixlDirectPeerCopyTest, WritesGoDirectOnceThePeerIsMapped)
 
     // After quiesce, writes take NIXL again.
     EXPECT_TRUE(sender->quiesceDirectPeerCopy(5000));
-    EXPECT_TRUE(sender->isDirectPeerCopyQuiesced());
     status = sender->submitTransferRequests(request);
     ASSERT_EQ(status->wait(10000), TransferState::kSUCCESS);
-    EXPECT_EQ(sender->getDirectPeerCopyStats().fallbacks.at("shutting_down"), 1U);
+    EXPECT_EQ(sender->getDirectPeerCopyStats().fallbacks, 1U);
+    EXPECT_EQ(sender->getDirectPeerCopyStats().mappedPeers, 0U);
 
     sender->invalidateRemoteAgent("dpc-receiver");
     sender->deregisterMemory(sourceDescs);
     receiver->deregisterMemory(poolDescs);
     sender->shutdown();
     receiver->shutdown();
-    EXPECT_TRUE(sender->isDirectPeerCopyQuiesced());
     TLLM_CUDA_CHECK(cudaFree(source));
 }
 

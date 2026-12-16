@@ -23,7 +23,6 @@
 
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
-#include <nanobind/stl/map.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/tuple.h>
@@ -155,13 +154,7 @@ NB_MODULE(tensorrt_llm_transfer_agent_binding, m)
                 std::string str(data.c_str(), data.size());
                 return kvc::AgentDesc::deserialize(str);
             },
-            nb::arg("data"))
-        .def_prop_ro("direct_peer_copy_export",
-            [](kvc::AgentDesc const& self)
-            {
-                auto const& exported = self.getDirectPeerCopyExport();
-                return nb::bytes(exported.data(), exported.size());
-            });
+            nb::arg("data"));
 
     // TransferRequest class
     //
@@ -391,20 +384,11 @@ NB_MODULE(tensorrt_llm_transfer_agent_binding, m)
                 nb::gil_scoped_release release;
                 return self.isDirectPeerCopyEnabled();
             })
-        .def_prop_ro(
-            "direct_peer_copy_quiesced",
-            [](kvc::NixlTransferAgent const& self)
-            {
-                nb::gil_scoped_release release;
-                return self.isDirectPeerCopyQuiesced();
-            },
-            "Test observability hook: True when direct peer copy is off, or when the last quiesce or shutdown proved "
-            "every direct copy complete.")
         .def("direct_peer_copy_quiesce", &kvc::NixlTransferAgent::quiesceDirectPeerCopy, nb::arg("timeout_ms"),
             nb::call_guard<nb::gil_scoped_release>())
         .def("direct_peer_copy_peer_ready", &kvc::NixlTransferAgent::isDirectPeerCopyPeerReady, nb::arg("name"),
             nb::call_guard<nb::gil_scoped_release>(),
-            "Test observability hook: True when direct peer copy has mapped every region that the peer exports.")
+            "Test observability hook: True when direct peer copy has mapped the memory of the peer.")
         .def("direct_peer_copy_stats",
             [](kvc::NixlTransferAgent const& self)
             {
@@ -419,10 +403,7 @@ NB_MODULE(tensorrt_llm_transfer_agent_binding, m)
                 out["copy_engine_submits"] = stats.copyEngineSubmits;
                 out["copy_engine_bytes"] = stats.copyEngineBytes;
                 out["fallbacks"] = stats.fallbacks;
-                out["import_failures"] = stats.importFailures;
                 out["mapped_peers"] = stats.mappedPeers;
-                out["mapped_bytes"] = stats.mappedBytes;
-                out["pending_unmaps"] = stats.pendingUnmaps;
                 return out;
             });
 #endif
