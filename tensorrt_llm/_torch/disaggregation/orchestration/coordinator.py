@@ -67,6 +67,23 @@ def uses_async_gen_transfer() -> bool:
     )
 
 
+#: ``1``: on a disaggregated context-only server, skip the per-iteration generation-receive
+#: collectives (``poll_gen_transfers`` receive consensus and ``align_gen_admission_across_cp``).
+#: A context server never receives KV and admits no generation-init request, so these collectives
+#: only exchange empty sets. Off by default.
+CTX_ONLY_SKIP_GEN_SYNC_ENV = "TLLM_DISAGG_CTX_ONLY_SKIP_GEN_SYNC"
+
+
+def ctx_only_skip_gen_sync_enabled(is_context_server: bool) -> bool:
+    """Whether a context-only server skips per-iteration generation-receive collectives.
+
+    ``is_context_server`` is the server's disaggregated role (``disagg_role(llm_args) == "context"``)
+    and the switch is an environment variable; both are identical on every rank of a worker so
+    every rank in a collective group takes the same branch.
+    """
+    return bool(is_context_server) and os.environ.get(CTX_ONLY_SKIP_GEN_SYNC_ENV, "0") == "1"
+
+
 def transfer_window_bypass_eligible(transceiver, dist, is_kv_manager_v2: bool) -> bool:
     """Whether this runtime may skip the executor-level transfer window.
 
@@ -98,6 +115,8 @@ class DisaggTransferCoordinator:
     # Class-level default, so a coordinator assembled without ``__init__``
     # keeps the blocking receive fence.
     _defer_unready_gen_receives = False
+    # Class-level default: generation-receive collectives run unless explicitly skipped.
+    _skip_gen_sync = False
     # Since take_gen_receive_counters: most deferred receives pending at once, and the wait (s).
     _max_deferred_gen_receives = 0
     _gen_receive_ready_wait_s = 0.0
@@ -118,6 +137,7 @@ class DisaggTransferCoordinator:
         is_kv_manager_v2: bool = False,
         defer_unready_gen_receives: bool = False,
         enable_transfer_metrics: bool = False,
+        skip_gen_sync: bool = False,
     ) -> None:
         self._transfer_outcomes = [0, 0, 0] if enable_transfer_metrics else None
         self._settled_transfer_ids: set[int] = set()
@@ -158,6 +178,7 @@ class DisaggTransferCoordinator:
         # has not completed is published by a later poll instead of blocking
         # the executor thread on that event.
         self._defer_unready_gen_receives = defer_unready_gen_receives
+        self._skip_gen_sync = bool(skip_gen_sync)
         # Prepared generation requests awaiting publication, in admission
         # order, each with the readiness event its cache admission recorded.
         self._unpublished_gen_receives: Dict[
@@ -352,6 +373,9 @@ class DisaggTransferCoordinator:
             # Continue the existing send outcome exchange after the last failed
             # request retires, so recovery can reopen context admission while idle.
             self.reap_context_sends(0)
+        if self._skip_gen_sync:
+            self._check_no_gen_receives()
+            return
         if not uses_async_gen_transfer():
             if self._transceiver.reap_sync_receives():
                 self._check_transfer_errors("generation requests")
@@ -640,6 +664,13 @@ class DisaggTransferCoordinator:
         Cancellation or unequal KV capacity can leave local candidates different.
         Deferred V2 candidates return their speculative KV allocation.
         """
+        if self._skip_gen_sync:
+            if admitted:
+                raise RuntimeError(
+                    f"{CTX_ONLY_SKIP_GEN_SYNC_ENV}=1 on a context-only server "
+                    f"with generation-init requests {[req.py_request_id for req in admitted]}"
+                )
+            return admitted
         aligned = self._align_gen_requests(admitted)
         reason = (
             "tp_reconciliation"
@@ -648,6 +679,19 @@ class DisaggTransferCoordinator:
         )
         self.revert_deferred_gen_init(admitted, aligned, reason=reason)
         return aligned
+
+    def _check_no_gen_receives(self) -> None:
+        """Fail closed if a context-only server skipping gen consensus has a receive."""
+        if self._unpublished_gen_receives:
+            raise RuntimeError(
+                f"{CTX_ONLY_SKIP_GEN_SYNC_ENV}=1 on a context-only server with "
+                f"{len(self._unpublished_gen_receives)} unpublished generation receive(s)"
+            )
+        if self._transceiver.has_pending_gen_receives():
+            raise RuntimeError(
+                f"{CTX_ONLY_SKIP_GEN_SYNC_ENV}=1 on a context-only server with "
+                "pending generation receives"
+            )
 
     @property
     def requires_gen_cancellation_consensus(self) -> bool:

@@ -632,11 +632,9 @@ class MambaPolicy:
 
     @staticmethod
     def _mamba_tp(ri: RankInfo) -> Tuple[int, int]:
-        """Return (mamba_effective_tp_size, mamba_effective_tp_rank).
-
-        When attention_dp is enabled, mamba is not TP-sharded, except across
-        a helix CP group at tp_size 1 (config_utils.mamba_effective_tp_size).
-        """
+        """Use the manager's head placement when supplied, otherwise the engine default."""
+        if ri.head_tp is not None:
+            return ri.head_tp
         attention_dp = bool(ri.attention and ri.attention.enable_attention_dp)
         if ri.cp_size > 1:
             if attention_dp:

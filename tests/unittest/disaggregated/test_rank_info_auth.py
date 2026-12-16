@@ -174,8 +174,6 @@ def test_receiver_rank_info_exchange(key):
     with (
         patch(f"{_TRANSFER_MODULE}.ZMQMessenger", return_value=messenger),
         patch(f"{_TRANSFER_MODULE}.RankInfo.from_bytes", return_value=sender_info),
-        patch(f"{_TRANSFER_MODULE}.MambaPolicy.validate_peer_compatible"),
-        patch(f"{_TRANSFER_MODULE}.AttentionPolicy.validate_peer_compatible"),
     ):
         assert receiver._get_sender_info(Mock()) is sender_info
 

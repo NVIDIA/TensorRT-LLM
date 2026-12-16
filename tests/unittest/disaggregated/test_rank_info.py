@@ -28,6 +28,8 @@ from tensorrt_llm._torch.disaggregation.native.rank_info import (
     NATIVE_TRANSFER_PROTOCOL_VERSION,
     RankInfo,
 )
+from tensorrt_llm._torch.pyexecutor.config_utils import mamba_effective_tp_size
+from tensorrt_llm.mapping import CpType, Mapping
 
 pytestmark = pytest.mark.cpu_only
 
@@ -335,11 +337,14 @@ def test_rank_info_from_bytes_defaults_missing_draft_layer_count() -> None:
 
 
 def _mamba_rank_info(tp_size=1, tp_rank=0, cp_size=1, cp_rank=0, attention_dp=None):
-    # MambaPolicy reads tp_size / tp_rank / cp_size / cp_rank /
-    # attention.enable_attention_dp.
     attention = None if attention_dp is None else SimpleNamespace(enable_attention_dp=attention_dp)
     return SimpleNamespace(
-        tp_size=tp_size, tp_rank=tp_rank, cp_size=cp_size, cp_rank=cp_rank, attention=attention
+        tp_size=tp_size,
+        tp_rank=tp_rank,
+        cp_size=cp_size,
+        cp_rank=cp_rank,
+        attention=attention,
+        head_tp=None,
     )
 
 
@@ -357,8 +362,6 @@ class TestMambaHelixCP:
         # Helix + attention DP (K3 helix_a2a): the CP group shares every
         # request, so the state stays head-sharded across it; must match the
         # executor's pool sizing in config_utils.mamba_effective_tp_size.
-        from tensorrt_llm._torch.pyexecutor.config_utils import mamba_effective_tp_size
-
         ri = _mamba_rank_info(cp_size=16, cp_rank=5, attention_dp=True)
         assert MambaPolicy._mamba_tp(ri) == (16, 5)
         mapping = SimpleNamespace(
@@ -370,6 +373,43 @@ class TestMambaHelixCP:
             1,
             0,
         )
+
+    @pytest.mark.parametrize(
+        ("head_tp", "senders"),
+        [(None, [0, 1, 2, 3]), ((4, 2), [2])],
+    )
+    def test_mixed_helix_advertises_draft_and_recurrent_shards(self, monkeypatch, head_tp, senders):
+        monkeypatch.setattr(rank_info_module, "build_page_table_from_manager", lambda _: None)
+        mapping = Mapping(
+            world_size=8,
+            rank=6,
+            tp_size=2,
+            cp_size=4,
+            cp_config={"cp_type": CpType.HELIX},
+            enable_attention_dp=True,
+        )
+        manager = SimpleNamespace(
+            mapping=mapping,
+            num_kv_heads_per_layer=[1],
+            pp_layers=[0],
+            tokens_per_block=32,
+            head_dim=128,
+            dtype=bindings.DataType.HALF,
+            kv_factor=1,
+        )
+        if head_tp is not None:
+            manager.get_disagg_head_tp = lambda: head_tp
+        data = RankInfo.from_kv_cache_manager("gen", manager, device_id=0).to_bytes()
+        payload = msgpack.unpackb(data, strict_map_key=False)
+        assert "dkv_size" not in payload
+        assert ("head_tp" in payload) == (head_tp is not None)
+        peer = RankInfo.from_bytes(data)
+        assert peer.head_tp == head_tp
+        assert [
+            rank
+            for rank in range(4)
+            if MambaPolicy.is_paired(_mamba_rank_info(tp_size=4, tp_rank=rank), peer)
+        ] == senders
 
     def test_equal_width_pairs_only_matching_rank(self):
         # Regression lock for the fan-in collapse: with equal shard widths the

@@ -568,15 +568,20 @@ def fail_stop(reason: str) -> None:
     threading.Event().wait()  # a hook that returns must still never release the request
 
 
-def coalesce(src: np.ndarray, dst: np.ndarray, sizes: np.ndarray, cap: int):
-    """Sort by source and merge fragments contiguous on BOTH sides into copies of at most ``cap``."""
+def coalesce(
+    src: np.ndarray, dst: np.ndarray, sizes: np.ndarray, cap: int | None
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Merge adjacent source and destination spans in source order. The optional cap limits each merge."""
     if src.size <= 1:
         return src, dst, sizes
     order = np.argsort(src, kind="stable")
     s, d, z = src[order], dst[order], sizes[order]
+    contiguous = (s[1:] == s[:-1] + z[:-1]) & (d[1:] == d[:-1] + z[:-1])
+    if cap is None:
+        st = np.concatenate(([0], np.flatnonzero(~contiguous) + 1))
+        return s[st], d[st], np.add.reduceat(z, st)
     starts = [0]
     run_bytes = int(z[0])
-    contiguous = (s[1:] == s[:-1] + z[:-1]) & (d[1:] == d[:-1] + z[:-1])
     zl = z.tolist()
     cl = contiguous.tolist()
     for i in range(1, s.size):

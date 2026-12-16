@@ -24,6 +24,7 @@ from types import MethodType, SimpleNamespace
 from typing import Optional
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 from test_common.host_cache_manager import make_host_cache_manager
 from test_common.llm_request_stubs import make_llm_request_stub
@@ -47,6 +48,13 @@ from tensorrt_llm._torch.disaggregation.native.transfer import (
     TransferWorkerConfig,
     TxSession,
     _LogicalOutcomes,
+)
+from tensorrt_llm._torch.disaggregation.resource.cache_reuse import create_cache_reuse_adapter
+from tensorrt_llm._torch.disaggregation.resource.page import (
+    BUFFER_ENTRY_DTYPE,
+    AttentionLayerGroup,
+    LocalLayer,
+    PoolView,
 )
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
@@ -1660,7 +1668,7 @@ def _gen_request(rid: int) -> SimpleNamespace:
     )
 
 
-def _make_gen_ranks(world_size: int, fail_fetch: bool = False):
+def _make_gen_ranks(world_size: int, fail_fetch: bool = False, *, manager=None):
     collective = _GenCollective(world_size)
     ranks = []
     for rank in range(world_size):
@@ -1678,7 +1686,11 @@ def _make_gen_ranks(world_size: int, fail_fetch: bool = False):
         transceiver._init_gen_idle_poll(True)
         transceiver._assert_disagg_history_declared = lambda _req: None
         transceiver._open_peer_source = lambda _req: _RecvFetch(fail_fetch)
-        transceiver._create_cache_extent = lambda _req: SimpleNamespace(local=None)
+        if manager is None:
+            transceiver._create_cache_extent = lambda _req: SimpleNamespace(local=None)
+        else:
+            transceiver._kv_cache_manager = manager
+            transceiver._reuse_adapter = create_cache_reuse_adapter(manager)
         transceiver._page_table = None
         transceiver._kv_size_rank_factor = 1
         ranks.append(transceiver)
@@ -1708,6 +1720,72 @@ def _lockstep(ranks, fn: Callable) -> list:
 
 def _poll_gen(ranks) -> list:
     return _lockstep(ranks, lambda _i, t: t.check_gen_transfer_status(0))
+
+
+@pytest.mark.parametrize(
+    "slots, cached, expected",
+    [
+        pytest.param([4, 5, 6, 7, 8, 9], 0, [8, 10, 12, 14, 16], id="extra-slot"),
+        pytest.param([4, 5, 6, 7, 8], 2, [-1, -1, 12, 14, 16], id="cached-prefix"),
+        pytest.param([6, 7], 0, [12, 14, -1, -1, -1], id="partial-allocation"),
+        pytest.param([-1, -1, -1, 7, 8], 0, [-1, -1, -1, 14, 16], id="evicted-prefix"),
+    ],
+)
+def test_helix_receive_verifies_local_pages_and_reports_global_bytes(slots, cached, expected):
+    # Two buffers share each slot. The first physical page has twice the slot index.
+    def page_indices(layer, ordinals):
+        assert layer == 0
+        return [2 * slot if slot >= 0 else -1 for slot in ordinals]
+
+    cache = SimpleNamespace(
+        is_active=True,
+        num_blocks=len(slots),
+        num_committed_tokens=64 * cached,
+        reuse_status=[SimpleNamespace(complete=True, endpoint=n) for n in (0, 64 * cached)],
+        get_base_page_indices=lambda group: slots if group == 1 else range(len(slots)),
+    )
+    manager = Mock(spec=KVCacheManagerV2, tokens_per_block=64, enable_block_reuse=True, dkv=None)
+    manager.kv_cache_map = {7: cache}
+    manager.get_draft_page_indices = page_indices
+    _, (receiver,) = _make_gen_ranks(1, manager=manager)
+    receiver._mapping = SimpleNamespace(cp_size=4, has_cp_helix=lambda: True)
+
+    def view(size):
+        return PoolView(
+            pool_idx=0, buffer_entries=np.array([(0, 0, size)], dtype=BUFFER_ENTRY_DTYPE)
+        )
+
+    receiver._page_table = SimpleNamespace(
+        layer_groups=[
+            AttentionLayerGroup(pool_group_idx=0, pool_views=[view(100)]),
+            AttentionLayerGroup(
+                pool_group_idx=1,
+                local_layers=[LocalLayer(local_layer_id=0, global_layer_id=1)],
+                pool_views=[view(10)],
+                kv_head_num_per_rank=4,
+                total_kv_head_num=16,
+                cp_as_tp=True,
+                draft_window_size=2048,
+            ),
+        ]
+    )
+    fetches = SimpleNamespace(fetch=Mock(), session=_RecvSession())
+    receiver._open_peer_source = lambda req: fetches
+    req = _gen_request(7)
+    req.is_generation_only_request = True
+    req.prompt_len = 65
+    req.total_input_len_cp = 257
+    receiver.request_and_receive_async(req)
+
+    # Rank 0 holds two of five target pages and all retained positions for its draft heads.
+    draft_bytes = 10 * sum(page >= 0 for page in expected)
+    fetches.fetch.assert_called_once()
+    (extent,) = fetches.fetch.call_args.args
+    target, draft = extent.local.block_ids_per_layer_groups
+    np.testing.assert_array_equal(target, [0, 1])
+    np.testing.assert_array_equal(draft, expected)
+    assert fetches.fetch.call_args.kwargs["expected_write_bytes"] == 2 * 100 + draft_bytes
+    assert req.py_kv_cache_xfer_bytes == 5 * 100 + 4 * draft_bytes
 
 
 def test_gen_idle_skip_session_on_one_rank_keeps_every_rank_polling() -> None:

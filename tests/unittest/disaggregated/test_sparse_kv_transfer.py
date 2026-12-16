@@ -27,6 +27,7 @@ from tensorrt_llm._torch.disaggregation.base.agent import MemoryType
 from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus
 from tensorrt_llm._torch.disaggregation.native import transfer as transfer_mod
 from tensorrt_llm._torch.disaggregation.native.extent import Chunk
+from tensorrt_llm._torch.disaggregation.native.fabric_writer import coalesce
 from tensorrt_llm._torch.disaggregation.native.mixers.attention.spec import AttentionInfo
 from tensorrt_llm._torch.disaggregation.native.peer import PeerRegistrar
 from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo
@@ -40,6 +41,7 @@ from tensorrt_llm._torch.disaggregation.resource.page import (
     PhysicalPool,
 )
 from tensorrt_llm._torch.disaggregation.resource.utils import get_unique_pool_memory_descs
+from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from tensorrt_llm.disaggregated_params import DisaggregatedParams
 from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheTier
@@ -147,25 +149,60 @@ def _sender_and_meta(
     dst_blocks: list[np.ndarray] | None = None,
     device_id: int = 3,
     prompt_len: int | None = None,
+    dkv_size: int = 1,
+    dkv_rank: int = 0,
+    cp_size: int = 1,
+    cp_rank: int = 0,
 ) -> tuple[transfer_mod.Sender, transfer_mod.WriteMeta]:
     sender = object.__new__(transfer_mod.Sender)
+    sender._shutdown = True
+    sender._sessions_lock = threading.Lock()
     source = _rank_info("ctx", src)
     source.device_id = device_id
+    source.tp_size = source.dkv_size = dkv_size
+    source.tp_rank = source.instance_rank = dkv_rank
     # Exercise the metadata exchange, including memory types.
-    destination = RankInfo.from_bytes(_rank_info("gen", dst).to_bytes())
+    destination = _rank_info("gen", dst)
+    destination.cp_size = cp_size
+    destination.cp_rank = destination.instance_rank = cp_rank
     destination.device_id = device_id
+    if dkv_size > 1 and cp_size == 1:
+        destination.attention.enable_attention_dp = True
+        destination.dp_size = destination.tp_size
     sender._registrar = PeerRegistrar(source, KVRegionExtractorV1(src))
-    sender._registrar.register("gen", 0, destination)
+    sender._registrar.register("gen", cp_rank, RankInfo.from_bytes(destination.to_bytes()))
     src_blocks = src_blocks if src_blocks is not None else [np.array([1, 3], dtype=np.int64)]
     dst_blocks = dst_blocks if dst_blocks is not None else [np.array([2, 0], dtype=np.int64)]
     if prompt_len is None:
-        prompt_len = len(src_blocks[0]) * src.tokens_per_block
-    chunk = Chunk(
-        src_blocks, [group.kind for group in src.layer_groups], TokenRange(0, prompt_len), True
-    )
+        prompt_len = len(src_blocks[0]) * src.tokens_per_block * dkv_size
+    if dkv_size > 1:
+        tx = object.__new__(KvCacheTransceiverV2)
+        tx._page_table = src
+        tx._kv_cache_manager = SimpleNamespace(
+            dkv=SimpleNamespace(
+                size=dkv_size,
+                rank=dkv_rank,
+                tokens_per_block=src.tokens_per_block,
+                life_cycles=(0,),
+            )
+        )
+        tx._reuse_adapter = SimpleNamespace(
+            tokens_per_block=src.tokens_per_block,
+            get_block_ordinals=lambda req, idx, group: src_blocks[idx],
+        )
+        chunk = tx._create_chunk(
+            SimpleNamespace(prompt_len=prompt_len, is_generation_only_request=False)
+        )
+        # The sender must retain a snapshot when the cache reuses these slots.
+        for slots in src_blocks:
+            slots.fill(-1)
+    else:
+        chunk = Chunk(
+            src_blocks, [group.kind for group in src.layer_groups], TokenRange(0, prompt_len), True
+        )
     task = transfer_mod.KVSendTask(chunk, DisaggregatedParams(disagg_request_id=401), 0, prompt_len)
     task._unique_rid = 401
-    req_info = transfer_mod.RecvReqInfo(1, "gen", 0, dst_blocks, 401)
+    req_info = transfer_mod.RecvReqInfo(1, "gen", cp_rank, dst_blocks, 401)
     meta = sender._build_kv_write_meta(task, req_info)
     sender._enforce_physical_ownership = True
     sender._ownership_poisoned = None
@@ -182,6 +219,18 @@ def test_pool_memory_type_roundtrip(memory_type: str) -> None:
     assert PhysicalPool.from_dict(old_payload).memory_type == "VRAM"
     with pytest.raises(ValueError, match="memory type"):
         PhysicalPool(0x1000, 64, 4, memory_type="invalid")
+
+
+def test_dkv_page_table_uses_one_physical_page_per_target_buffer():
+    manager = _manager(False)
+    manager.dkv = SimpleNamespace(size=2, rank=0, tokens_per_block=64, life_cycles=(0,))
+    manager.tokens_per_block = 64
+    manager.impl.get_page_index_converter = Mock(return_value=SimpleNamespace(expansion=1))
+    table = build_page_table_from_manager(manager)
+    assert table.tokens_per_block == 64
+    manager.impl.get_page_index_converter.return_value = SimpleNamespace(expansion=2)
+    with pytest.raises(ValueError, match="one physical page per slot"):
+        build_page_table_from_manager(manager)
 
 
 def test_v2_extracts_host_data_and_scales_beside_device_indexer() -> None:
@@ -248,11 +297,68 @@ def test_receiver_dispatches_host_and_device_pool_requests(
     )
 
 
-@pytest.mark.parametrize("offload", [False, True])
-def test_transfer_groups_keep_the_same_byte_ranges(offload: bool) -> None:
+@pytest.mark.parametrize(
+    "size, rank, cp, peer, slots, dst, pairs",
+    [
+        # Attention DP. The receiver masks two cached pages. The sender lacks the last page.
+        (2, 1, 1, 0, [0, 1, 2], [-1, -1, 3, -1, 0, 2, 1, 0], [(2, 2)]),
+        # Equal widths. Skip a cached page, a missing source and a missing destination.
+        (2, 1, 2, 1, [0, 1, -1, 3], [-1, 2, 1, -1], [(1, 2)]),
+        # Fan out. The receiver masks its first local page.
+        (2, 0, 4, 0, [0, 1, 2], [-1, 3], [(2, 3)]),
+        # Fan in. The first receiver page belongs to another sender.
+        (4, 2, 2, 0, [2, 0], [0, 3, 1, 2], [(2, 3), (0, 2)]),
+        (2, 1, 2, 1, [0], [], []),
+    ],
+)
+def test_dkv_transfers_only_owned_uncached_pages(size, rank, cp, peer, slots, dst, pairs):
+    table = build_page_table_from_manager(_manager(False))
+    pages = max(1, (len(dst) - 1) * cp + peer + 1)
+    _, meta = _sender_and_meta(
+        table,
+        table,
+        src_blocks=[np.array(slots)],
+        dst_blocks=[np.array(dst)],
+        prompt_len=(pages - 1) * table.tokens_per_block + 1,
+        dkv_size=size,
+        dkv_rank=rank,
+        cp_size=cp,
+        cp_rank=peer,
+    )
+    assert meta.expected_transfers == cp
+    assert sorted(zip(meta.src_ptrs, meta.dst_ptrs, meta.sizes, strict=True)) == sorted(
+        (p.base_address + i * p.slot_bytes, p.base_address + j * p.slot_bytes, p.slot_bytes)
+        for p in table.pool_groups[0].pools
+        for i, j in pairs
+    )
+
+
+@pytest.mark.parametrize("cp", [1, 2])
+def test_dkv_rejects_inconsistent_prompt_lengths(cp: int) -> None:
+    table = build_page_table_from_manager(_manager(False))
+    with pytest.raises(ValueError, match="same prompt"):
+        _sender_and_meta(table, table, [np.array([0, 1])], [np.array([0])], dkv_size=2, cp_size=cp)
+
+
+@pytest.mark.parametrize(
+    "offload,dkv", [(False, False), (True, False), (True, True), (False, True)]
+)
+def test_transfer_groups_keep_the_same_byte_ranges(offload: bool, dkv: bool) -> None:
     src = build_page_table_from_manager(_manager(False))
     dst = build_page_table_from_manager(_manager(offload))
-    sender, meta = _sender_and_meta(src, dst)
+    if dkv:
+        # The even pages are contiguous on both sides, so each pool forms one run.
+        sender, meta = _sender_and_meta(
+            src, dst, [np.array([0, 1])], [np.array([0, 2, 1, 3])], dkv_size=2
+        )
+        if not offload:
+            # A fabric copy must stay within the cap even when the agent can merge two slots.
+            cap = max(p.slot_bytes for p in src.pool_groups[0].pools)
+            _, _, sizes = coalesce(meta.src_ptrs, meta.dst_ptrs, meta.sizes, cap)
+            assert sizes.max() <= cap
+            assert sizes.sum() == meta.sizes.sum()
+    else:
+        sender, meta = _sender_and_meta(src, dst)
     assert meta.expected_transfers == 1
     assert int(meta.sizes.sum()) == 2 * sum(p.slot_bytes for p in src.pool_groups[0].pools)
     assert {(g.src_memory_type, g.dst_memory_type) for g in meta.transfer_groups} == (
@@ -265,6 +371,17 @@ def test_transfer_groups_keep_the_same_byte_ranges(offload: bool) -> None:
     else:
         assert not isinstance(request, transfer_mod._TransferRequestGroup)
         requests = (request,)
+    if dkv:
+        # The Python agent returns tuples. The native agent returns MemoryDesc objects.
+        for side in ("src_descs", "dst_descs"):
+            copies = [
+                desc[:2] if isinstance(desc, tuple) else (desc.addr, desc.len)
+                for req in requests
+                for desc in getattr(req, side).descs
+            ]
+            assert sorted(copies) == sorted(
+                (p.base_address, 2 * p.slot_bytes) for p in dst.pool_groups[0].pools
+            )
     assert len(requests) == (2 if offload else 1)
     assert {r.src_descs.type for r in requests} == {MemoryType.VRAM}
     assert {r.dst_descs.type for r in requests} == (

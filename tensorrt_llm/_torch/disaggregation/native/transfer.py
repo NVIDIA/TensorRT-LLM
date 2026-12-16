@@ -93,10 +93,7 @@ from tensorrt_llm._torch.disaggregation.native.messenger import (
     decode_message,
     receive_ready_replies,
 )
-from tensorrt_llm._torch.disaggregation.native.mixers.attention.peer import (
-    AttentionPolicy,
-    RingMapper,
-)
+from tensorrt_llm._torch.disaggregation.native.mixers.attention.peer import RingMapper
 from tensorrt_llm._torch.disaggregation.native.mixers.ssm.peer import MambaPolicy
 from tensorrt_llm._torch.disaggregation.native.ownership import (
     PhysicalOperationState as _PhysicalOperationState,  # noqa: F401 -- native diagnostic alias
@@ -118,6 +115,7 @@ from tensorrt_llm._torch.disaggregation.resource.page import CacheKind
 from tensorrt_llm._torch.disaggregation.resource.utils import (
     get_physical_pool,
     get_unique_pool_memory_descs,
+    is_standalone_draft_group,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
@@ -417,6 +415,7 @@ class WriteMeta:
     requires_destination_drain: bool = False
     # Snapshot for this descriptor; a task's per-peer timer may be reused by a later dispatch.
     transfer_bytes: Optional[int] = None
+    coalesce_agent_copies: bool = False
 
 
 def _capture_transfer_bytes(
@@ -2376,17 +2375,18 @@ class Sender(SenderBase):
             span = slice(group.start, group.stop)
             src_dev = device_id if group.src_memory_type == "VRAM" else 0
             dst_dev = write_meta.dst_device_id if group.dst_memory_type == "VRAM" else 0
-            src_memory_descs = MemoryDescs.from_arrays_uniform_device(
-                memory_types[group.src_memory_type],
+            src, dst, sizes = (
                 write_meta.src_ptrs[span],
-                write_meta.sizes[span],
-                src_dev,
-            )
-            dst_memory_descs = MemoryDescs.from_arrays_uniform_device(
-                memory_types[group.dst_memory_type],
                 write_meta.dst_ptrs[span],
                 write_meta.sizes[span],
-                dst_dev,
+            )
+            if write_meta.coalesce_agent_copies:
+                src, dst, sizes = fabric_writer.coalesce(src, dst, sizes, cap=None)
+            src_memory_descs = MemoryDescs.from_arrays_uniform_device(
+                memory_types[group.src_memory_type], src, sizes, src_dev
+            )
+            dst_memory_descs = MemoryDescs.from_arrays_uniform_device(
+                memory_types[group.dst_memory_type], dst, sizes, dst_dev
             )
             # TransferRequest moves the descriptors; do not access them afterwards.
             requests.append(
@@ -2951,7 +2951,7 @@ class Sender(SenderBase):
         dst_frag_parts: dict[tuple[str, str], list[np.ndarray]] = defaultdict(list)
         # Instead of calling np.full() per region pair to build a size array and
         # then np.concatenate() all of them, we record (count, bytes_per_region)
-        # tuples and construct the final sizes array with a single np.repeat().
+        # tuples and expand them once per memory-type pair.
         # For 48k+ items this avoids many small allocations in the hot loop.
         size_specs: dict[tuple[str, str], list[tuple[int, int]]] = defaultdict(list)
         dst_device_id = peer_ri.device_id
@@ -2988,7 +2988,12 @@ class Sender(SenderBase):
             else:
                 src_block_ids = np.asarray(src_block_ids, dtype=np.int64)
                 dst_block_ids = np.asarray(dst_block_ids, dtype=np.int64)
-                helix_stride = peer_ri.cp_size > 1 and self_ri.cp_size == 1
+                # Head-sharded drafts keep every retained position of their local heads.
+                helix_stride = (
+                    peer_ri.cp_size > 1
+                    and self_ri.cp_size == 1
+                    and not is_standalone_draft_group(lg_info)
+                )
                 if helix_stride:
                     # Helix: the receiver owns global blocks [cp_rank::cp_size]
                     # (same protocol as partition_context_for_helix), so its
@@ -3095,6 +3100,7 @@ class Sender(SenderBase):
             receiver_slice_id=req_info.slice_id if req_info.slice_id is not None else 0,
             is_last_slice=task._chunk.is_last,
             transfer_groups=tuple(transfer_groups),
+            coalesce_agent_copies=self_ri.dkv_size > 1,
             kv_result_report_token=req_info.kv_result_report_token,
             requires_destination_drain=req_info.wants_no_submission_result,
             transfer_bytes=transfer_bytes,
@@ -5486,22 +5492,10 @@ class Receiver(ReceiverBase):
             # from_bytes rejects a peer on another protocol version.
             sender_info = RankInfo.from_bytes(message[0])
             validate_protocol_version(sender_info)
+            self._registrar.validate_dkv_topology(sender_info)
             self._registrar.validate_bounded_replay_compatible(sender_info)
             self._registrar.validate_swa_scale_compatible(sender_info)
-            MambaPolicy.validate_peer_compatible(
-                self._registrar.self_rank_info,
-                sender_info,
-                self._registrar.self_extractor.page_table,
-                sender_info.page_table,
-            )
-            AttentionPolicy.validate_peer_compatible(
-                self._registrar.self_extractor.page_table,
-                sender_info.page_table,
-            )
-            self._registrar.validate_draft_layers_compatible(sender_info)
-            self._registrar.validate_view_head_geometry(sender_info)
-            # Replicated views, such as CSA2's SWA rows, which the head geometry check skips.
-            self._registrar.validate_replicated_region_sizes(sender_info)
+            self._registrar.validate_cache_layout(sender_info)
         except ValueError as e:
             raise _record_incompatible(e) from e
 

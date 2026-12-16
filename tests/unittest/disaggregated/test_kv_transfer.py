@@ -2294,7 +2294,7 @@ def _helix_kv_write_meta_block_pairs(src_table, dst_table, cp_rank, cp_size, pro
         instance_rank=cp_rank,
         self_endpoint="gen-endpoint",
     )
-    self_ri = SimpleNamespace(cp_size=1, cp_rank=0)
+    self_ri = SimpleNamespace(cp_size=1, cp_rank=0, dkv_size=1)
 
     class _BlockExtractor:
         def __init__(self, kind):
@@ -2340,9 +2340,9 @@ def _helix_kv_write_meta_block_pairs(src_table, dst_table, cp_rank, cp_size, pro
         unique_rid=task._unique_rid,
         slice_id=0,
     )
-    meta = transfer_mod.Sender._build_kv_write_meta(
-        SimpleNamespace(_registrar=registrar), task, req_info
-    )
+    sender = object.__new__(transfer_mod.Sender)
+    sender._registrar = registrar
+    meta = sender._build_kv_write_meta(task, req_info)
     return list(zip(meta.src_ptrs.tolist(), meta.dst_ptrs.tolist()))
 
 
@@ -2407,7 +2407,7 @@ def _helix_ring_write_meta(
             return SimpleNamespace(memory=SimpleNamespace(ptrs=ptrs))
 
     registrar = SimpleNamespace(
-        self_rank_info=SimpleNamespace(cp_size=1, cp_rank=0),
+        self_rank_info=SimpleNamespace(cp_size=1, cp_rank=0, dkv_size=1),
         self_extractor=_PtrExtractor(src_base),
         get_peer_rank_info=lambda name, rank: peer_ri,
         get_peer_overlap=lambda ri, dp_rank: SimpleNamespace(ranks=[0]),
@@ -2436,9 +2436,9 @@ def _helix_ring_write_meta(
         unique_rid=task._unique_rid,
         slice_id=0,
     )
-    return transfer_mod.Sender._build_kv_write_meta(
-        SimpleNamespace(_registrar=registrar), task, req_info
-    )
+    sender = object.__new__(transfer_mod.Sender)
+    sender._registrar = registrar
+    return sender._build_kv_write_meta(task, req_info)
 
 
 @pytest.mark.cpu_only
