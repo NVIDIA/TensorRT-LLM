@@ -77,7 +77,7 @@ public:
 
     ~AgentTransferAttempt() override
     {
-        if (quiesced())
+        if (queryQuiescedSafe(*this))
         {
             return;
         }
@@ -91,8 +91,14 @@ public:
                 ++leaked;
             }
         }
-        TLLM_LOG_ERROR(
-            "KVCM2 remote level: %zu %s request(s) still in progress are left running", leaked, mOpName.c_str());
+        try
+        {
+            TLLM_LOG_ERROR(
+                "KVCM2 remote level: %zu %s request(s) still in progress are left running", leaked, mOpName.c_str());
+        }
+        catch (...)
+        {
+        }
     }
 
     AgentTransferAttempt(AgentTransferAttempt const&) = delete;
@@ -150,9 +156,16 @@ private:
         request.concluded = true;
         if (state == kvc::TransferState::kFAILURE && mFault.empty())
         {
-            mFault = "KVCM2 remote level: " + mOpName + " donor " + request.donor + " of "
-                + std::to_string(request.pages) + " page(s) x " + std::to_string(mBytes) + " B failed ("
-                + request.status->getLastStatusStr() + ")";
+            try
+            {
+                mFault = "KVCM2 remote level: " + mOpName + " donor " + request.donor + " of "
+                    + std::to_string(request.pages) + " page(s) x " + std::to_string(mBytes) + " B failed ("
+                    + request.status->getLastStatusStr() + ")";
+            }
+            catch (...)
+            {
+                mFault.assign("KVCM2 remote level: remote transfer failed"); // within reserved kFaultCapacity
+            }
         }
     }
 
@@ -185,6 +198,14 @@ AgentTransferBackend::AgentTransferBackend(std::unique_ptr<kvc::BaseTransferAgen
     , mKind(std::move(kind))
 {
     TLLM_CHECK_WITH_INFO(mTransferAgent != nullptr, "KVCM2 remote level: creating the transfer agent failed");
+    try
+    {
+        mInitHelperLogger = kvc::tryGetTransferAgentHelperLoggerInit(mKind);
+    }
+    catch (...)
+    {
+        mInitHelperLogger = nullptr;
+    }
 }
 
 AgentTransferBackend::~AgentTransferBackend()
@@ -203,7 +224,16 @@ AgentTransferBackend::~AgentTransferBackend()
     }
     catch (std::exception const& e)
     {
-        TLLM_LOG_WARNING("KVCM2 remote level: transfer agent teardown: %s", e.what());
+        try
+        {
+            TLLM_LOG_WARNING("KVCM2 remote level: transfer agent teardown: %s", e.what());
+        }
+        catch (...)
+        {
+        }
+    }
+    catch (...)
+    {
     }
 }
 
@@ -255,7 +285,16 @@ void AgentTransferBackend::deregisterLocal(MemAddress base, size_t bytes) noexce
     }
     catch (std::exception const& e)
     {
-        TLLM_LOG_WARNING("KVCM2 remote level: deregistering local memory failed: %s", e.what());
+        try
+        {
+            TLLM_LOG_WARNING("KVCM2 remote level: deregistering local memory failed: %s", e.what());
+        }
+        catch (...)
+        {
+        }
+    }
+    catch (...)
+    {
     }
     mLocalRegions.erase(it);
 }
@@ -320,6 +359,24 @@ std::unique_ptr<RemoteTransferAttempt> AgentTransferBackend::submit(bool write, 
         attempt->add(std::move(entry.donor), entry.pages, std::move(status));
     }
     return attempt;
+}
+
+void AgentTransferBackend::prepareHelperThread(common::Logger::ThreadInitConfig const& loggerConfig)
+{
+    if (mInitHelperLogger != nullptr)
+    {
+        if (!mInitHelperLogger(static_cast<int>(loggerConfig.level), loggerConfig.rank))
+        {
+            throw RemoteMemError(
+                "KVCM2 remote level: helper thread logger initialization failed in plugin '" + mKind + "'");
+        }
+        return;
+    }
+    if (loggerConfig.firstRankOnly)
+    {
+        throw RemoteMemError("KVCM2 remote level: transfer agent plugin '" + mKind
+            + "' lacks CUDA-free helper logger initialization required when TLLM_LOG_FIRST_RANK_ONLY is enabled");
+    }
 }
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

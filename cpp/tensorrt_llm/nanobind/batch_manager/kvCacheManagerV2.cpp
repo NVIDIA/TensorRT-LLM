@@ -1870,16 +1870,24 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def_rw("backend_params", &kv::RemoteTransferConfig::backendParams) DEF_COPY(kv::RemoteTransferConfig);
 
     nb::class_<kv::RemoteCacheTierConfig>(m, "RemoteCacheTierConfig")
-        .def(nb::init<size_t, std::string, int64_t, uint32_t, std::vector<double>, kv::RemoteTransferConfig>(),
+        .def(nb::init<size_t, std::string, int64_t, uint32_t, std::vector<double>, kv::RemoteTransferConfig, int, bool,
+                 bool, float, size_t>(),
             nb::arg("quota"), nb::arg("path"), nb::arg("wait_timeout_ms") = kv::RemoteCacheTierConfig{}.waitTimeoutMs,
             nb::arg("expected_donors") = 0, nb::arg("pool_ratio") = std::vector<double>{},
-            nb::arg("transfer") = kv::RemoteTransferConfig{})
+            nb::arg("transfer") = kv::RemoteTransferConfig{}, nb::arg("num_io_threads") = 0,
+            nb::arg("keep_copy_after_restore") = false, nb::arg("write_through") = false,
+            nb::arg("protected_copy_fraction") = 1.0F, nb::arg("staging_buffer_bytes") = size_t{0})
         .def_rw("quota", &kv::RemoteCacheTierConfig::quota)
         .def_rw("path", &kv::RemoteCacheTierConfig::path)
         .def_rw("wait_timeout_ms", &kv::RemoteCacheTierConfig::waitTimeoutMs)
         .def_rw("expected_donors", &kv::RemoteCacheTierConfig::expectedDonors)
         .def_rw("pool_ratio", &kv::RemoteCacheTierConfig::poolRatio)
         .def_rw("transfer", &kv::RemoteCacheTierConfig::transfer)
+        .def_rw("num_io_threads", &kv::RemoteCacheTierConfig::numIoThreads)
+        .def_rw("keep_copy_after_restore", &kv::RemoteCacheTierConfig::keepCopyAfterRestore)
+        .def_rw("write_through", &kv::RemoteCacheTierConfig::writeThrough)
+        .def_rw("protected_copy_fraction", &kv::RemoteCacheTierConfig::protectedCopyFraction)
+        .def_rw("staging_buffer_bytes", &kv::RemoteCacheTierConfig::stagingBufferBytes)
         .def_prop_ro("tier", &kv::RemoteCacheTierConfig::tier)
         .def("validate", &kv::RemoteCacheTierConfig::validate) DEF_COPY(kv::RemoteCacheTierConfig);
 
@@ -3017,6 +3025,32 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         // Remote transfers past their deadline whose staging is still out of use, after releasing the quiesced ones.
         [](kv::KvCacheManager& manager) { return manager.storage().reapQuiescedRemoteTransfers(); }, nb::arg("manager"),
         nb::call_guard<nb::gil_scoped_release>());
+    mIntrospection.def(
+        "async_remote_io_enabled", [](kv::KvCacheManager& manager) { return manager.storage().asyncRemoteIoEnabled(); },
+        nb::arg("manager"), "Whether this manager has an asynchronous remote NIXL I/O pool running.");
+    mIntrospection.def(
+        "page_staging_bytes", [](kv::KvCacheManager& manager) { return manager.storage().pageStagingBytes(); },
+        nb::arg("manager"), "Total size in bytes of the manager's pinned page staging buffer (0 if none).");
+    mIntrospection.def(
+        "delay_background_remote_writes_for_testing",
+        [](kv::KvCacheManager& manager, double seconds)
+        {
+            auto const clamped = seconds > 0.0 ? seconds : 0.0;
+            auto const delay
+                = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::duration<double>(clamped));
+            manager.storage().setBackgroundRemoteWriteDelayForTesting(delay);
+        },
+        nb::arg("manager"), nb::arg("seconds"),
+        "Delay background remote write-through tasks on this manager by `seconds` (woken immediately by promote).");
+    mIntrospection.def(
+        "inject_remote_write_failures_for_testing",
+        [](kv::KvCacheManager& manager, size_t count) { manager.storage().injectRemoteWriteFailuresForTesting(count); },
+        nb::arg("manager"), nb::arg("count"),
+        "Make the next `count` asynchronous remote write tasks on this manager fail without touching the transport.");
+    mIntrospection.def(
+        "wait_remote_io_idle", [](kv::KvCacheManager& manager) { manager.storage().waitRemoteIoIdle(); },
+        nb::arg("manager"), nb::call_guard<nb::gil_scoped_release>(),
+        "Wait until all asynchronous remote I/O tasks launched by this manager have completed.");
     mIntrospection.def(
         "level_pool_groups",
         [](kv::KvCacheManager& manager, int cacheLevel)

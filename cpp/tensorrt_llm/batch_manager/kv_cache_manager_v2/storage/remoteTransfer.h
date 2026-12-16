@@ -27,6 +27,7 @@
 
 #include "kv_cache_manager_v2/common.h"
 #include "kv_cache_manager_v2/config.h"
+#include "tensorrt_llm/common/logger.h"
 
 #include <algorithm>
 #include <chrono>
@@ -109,6 +110,21 @@ public:
     [[nodiscard]] virtual std::optional<RemoteTransferOutcome> wait(int64_t timeoutMs) = 0;
 };
 
+//! Exception-safe quiescence query: any exception from attempt.quiesced() is caught and treated as unquiesced
+//! (fail-closed), so callers in noexcept reapers, destructors, and worker catch paths never terminate or free live
+//! staging.
+[[nodiscard]] inline bool queryQuiescedSafe(RemoteTransferAttempt& attempt) noexcept
+{
+    try
+    {
+        return attempt.quiesced();
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
 //! Moves pages between local memory and donated chunks; one per RemoteMemClient, which serializes its calls.
 class RemoteTransferBackend
 {
@@ -146,6 +162,9 @@ public:
 
     //! Wait until every stream-ordered transfer enqueued so far has finished; a failure is logged (teardown).
     virtual void drain() noexcept {}
+
+    //! Pre-initialize any backend DSO's thread-local Logger on the calling helper thread without invoking CUDA APIs.
+    virtual void prepareHelperThread(common::Logger::ThreadInitConfig const& /*loggerConfig*/) {}
 };
 
 //! The backend `config` selects; `name` names its agent (unique among the process's clients).
