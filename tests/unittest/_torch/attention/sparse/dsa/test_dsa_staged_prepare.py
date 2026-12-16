@@ -299,7 +299,7 @@ def test_staged_prepare_helix_spec_replay_rebuilds_deepgemm_schedules(monkeypatc
     deep_gemm = None
     try:
         from tensorrt_llm import deep_gemm
-    except Exception:
+    except ModuleNotFoundError:
         pass
     if deep_gemm is None or getattr(deep_gemm, "get_paged_mqa_logits_metadata", None) is None:
         pytest.skip("DeepGEMM not available")
@@ -309,7 +309,8 @@ def test_staged_prepare_helix_spec_replay_rebuilds_deepgemm_schedules(monkeypatc
     from tensorrt_llm._torch.pyexecutor.device_copy import CopySite
 
     num_gen = 2
-    max_draft_tokens = 2
+    # DeepGEMM SM90 requires next_n in {1, 2, 4}; max_draft_tokens=3 gives tokens_per_seq=4.
+    max_draft_tokens = 3
     tokens_per_seq = 1 + max_draft_tokens
     num_tokens = num_gen * tokens_per_seq
     tokens_per_block = 64
@@ -321,12 +322,12 @@ def test_staged_prepare_helix_spec_replay_rebuilds_deepgemm_schedules(monkeypatc
     # Step 1 accepts 0 extra tokens -> local kv_lens [128, 256] (2 + 4 DeepGEMM 64-token blocks).
     # Step 2 accepts [1, 2] extra tokens -> crosses into rank-0 even blocks 4 and 8, giving
     # local kv_lens [129, 258] (3 + 5 DeepGEMM 64-token blocks) and a distinct schedule.
-    provisional_pos = torch.tensor([253, 254, 255, 509, 510, 511], dtype=torch.int32)
+    provisional_pos = torch.tensor([252, 253, 254, 255, 508, 509, 510, 511], dtype=torch.int32)
     provisional_kv_lens = torch.tensor([128, 256], dtype=torch.int32)
     provisional_kv_lens_expanded = provisional_kv_lens.repeat_interleave(tokens_per_seq)
     step_accepted_deltas = (
-        torch.tensor([0, 0, 0, 0, 0, 0], dtype=torch.int32),
-        torch.tensor([1, 1, 1, 2, 2, 2], dtype=torch.int32),
+        torch.tensor([0, 0, 0, 0, 0, 0, 0, 0], dtype=torch.int32),
+        torch.tensor([1, 1, 1, 1, 2, 2, 2, 2], dtype=torch.int32),
     )
 
     def _build_md():
@@ -481,10 +482,21 @@ def test_staged_prepare_helix_spec_replay_rebuilds_deepgemm_schedules(monkeypatc
                         assert CopySite.ATTN_KV_LENS in copier.pending_sites(
                             md.kv_lens_cuda_runtime[:num_gen]
                         )
+                        if use_expanded:
+                            assert CopySite.DSA_KV_LENS_EXPANDED in copier.pending_sites(
+                                md.kv_lens_expanded_cuda[:num_tokens]
+                            )
                         copier.flush()
                     except Exception:
                         copier.discard()
                         raise
+                torch.cuda.synchronize()
+                assert torch.equal(md.kv_lens_cuda_runtime[:num_gen].cpu(), provisional_kv_lens)
+                if use_expanded:
+                    assert torch.equal(
+                        md.kv_lens_expanded_cuda[:num_tokens].cpu(),
+                        provisional_kv_lens_expanded,
+                    )
                 prev_pos_offsets[:num_tokens].copy_(delta, non_blocking=True)
                 graph.replay()
             else:
@@ -503,12 +515,35 @@ def test_staged_prepare_helix_spec_replay_rebuilds_deepgemm_schedules(monkeypatc
         results[staged] = step_snaps
 
     expected_kv_lens = ([128, 256], [129, 258])
+    block_kv = indexer_mod._DG_SCHEDULE_BLOCK_KV
     for step_idx, exp_lens in enumerate(expected_kv_lens):
         eager_snap = results[False][step_idx]
         staged_snap = results[True][step_idx]
         assert staged_snap["kv_lens"].tolist() == exp_lens
         for key in eager_snap:
             assert torch.equal(eager_snap[key], staged_snap[key]), (step_idx, key)
+
+        # Independently check against DeepGEMM metadata built directly from expected kv_lens
+        # so a shared bug in on_update_kv_lens cannot mask a stale or wrong schedule.
+        exp_t = torch.tensor(exp_lens, dtype=torch.int32, device=DEV)
+        ref_sched = orig_dg_meta(exp_t.view(-1, 1), block_kv, num_sms)
+        assert torch.equal(staged_snap["sched"], ref_sched), (step_idx, "ref_sched")
+        if use_expanded:
+            ref_exp_lens = exp_t.repeat_interleave(tokens_per_seq)
+            ref_sched_exp = orig_dg_meta(ref_exp_lens.view(-1, 1), block_kv, num_sms)
+            assert torch.equal(staged_snap["kv_lens_expanded"], ref_exp_lens)
+            assert torch.equal(staged_snap["sched_expanded"], ref_sched_exp), (
+                step_idx,
+                "ref_sched_expanded",
+            )
+        else:
+            ref_lens_2d = exp_t.unsqueeze(-1).expand(-1, tokens_per_seq).contiguous()
+            ref_sched_full = orig_dg_meta(ref_lens_2d, block_kv, num_sms)
+            assert torch.equal(staged_snap["kv_lens_2d"], ref_lens_2d)
+            assert torch.equal(staged_snap["sched_full_next_n"], ref_sched_full), (
+                step_idx,
+                "ref_sched_full_next_n",
+            )
 
     # Confirm the two steps actually produce distinct DeepGEMM schedules so a leftover
     # schedule from step 1 cannot silently pass step 2.
