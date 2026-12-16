@@ -461,6 +461,12 @@ def supervised_request_shm_token(engine_epoch: str) -> str:
     return f"req_{digest}"
 
 
+def supervised_dead_marker_name(engine_epoch: str) -> str:
+    """Derive a per-engine dead-marker filename from the full engine epoch."""
+    digest = hashlib.sha256(engine_epoch.encode("utf-8")).hexdigest()[:16]
+    return f"engine_dead-{digest}"
+
+
 @dataclass(frozen=True)
 class SupervisedEngineConfig(SupervisedWorkerConfig):
     """Define the fixed lanes and credentials for one engine instance."""

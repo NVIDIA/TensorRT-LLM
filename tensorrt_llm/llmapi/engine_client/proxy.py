@@ -63,7 +63,7 @@ from ...executor.utils import (EngineDeadError, ErrorResponse, PackedResponses,
                                get_spawn_proxy_process_env, is_llm_response,
                                multi_frontend_request_addr,
                                multi_frontend_result_addr, namespace_client_id,
-                               print_alive_threads,
+                               print_alive_threads, supervised_dead_marker_name,
                                supervised_request_shm_token)
 # yapf: enable
 from ...executor.worker import GenerationExecutorWorker, worker_main
@@ -1923,7 +1923,9 @@ class GenerationExecutorProxy(GenerationExecutor):
         if thread is None or not thread.is_alive():
             return True
         if thread is threading.current_thread():
-            thread.stop()
+            stop_fn = getattr(thread, "stop", None)
+            if callable(stop_fn):
+                stop_fn()
             logger.warning(
                 "Result dispatcher cannot join itself during shutdown")
             return False
@@ -3260,7 +3262,7 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
                   and isinstance(req_addr, str)
                   and req_addr.startswith("ipc://")):
                 marker_path = (Path(req_addr[len("ipc://"):]).parent /
-                               f"engine_dead-{epoch[:12]}")
+                               supervised_dead_marker_name(epoch))
             if marker_path is not None and not marker_path.is_absolute():
                 raise ValueError("Invalid supervised dead_marker_path")
             if postproc_worker_config and postproc_worker_config.enabled:

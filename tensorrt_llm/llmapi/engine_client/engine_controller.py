@@ -23,7 +23,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future, wait
 from contextlib import ExitStack, closing
 from enum import Enum, auto
@@ -39,6 +39,7 @@ from ...executor.mpi_session import MpiPoolSession, MpiSession, validate_session
 from ...executor.utils import (
     PostprocWorkerConfig,
     SupervisedEngineConfig,
+    supervised_dead_marker_name,
     supervised_request_shm_token,
 )
 from ...executor.worker import GenerationExecutorWorker, worker_main
@@ -133,6 +134,7 @@ class EngineController:
         self._frontends_notified_dead_level = 0
         self._dead_marker_published_level = 0
         self._marker_lock = threading.Lock()
+        self._deferred_shm_attach: Callable[[Sequence[Future]], None] | None = None
 
     def start(
         self,
@@ -243,6 +245,7 @@ class EngineController:
                         should_abort = False
                         with self._condition:
                             self._submit_done = True
+                            self._deferred_shm_attach = None
                             if self._teardown_started_while_submitting:
                                 late_reason = self.failure or exc
                                 should_abort = True
@@ -256,6 +259,8 @@ class EngineController:
                     with self._condition:
                         self.mpi_futures = futures
                         self._submit_done = True
+                        deferred_attach = self._deferred_shm_attach
+                        self._deferred_shm_attach = None
                         if self._teardown_started_while_submitting:
                             late_reason = self.failure or RuntimeError(
                                 "Engine startup cancelled during MPI submission"
@@ -263,6 +268,8 @@ class EngineController:
                             should_abort = True
                         submit_done.set()
                         self._condition.notify_all()
+                    if deferred_attach is not None:
+                        deferred_attach(futures)
                     if should_abort and late_reason is not None:
                         with self._session_teardown_lock:
                             self._abort_session(session, late_reason)
@@ -369,7 +376,9 @@ class EngineController:
         return check() if check else None
 
     def _dead_marker_path(self) -> Path:
-        return Path(self.config.ipc_dir).resolve() / f"engine_dead-{self.config.engine_epoch[:12]}"
+        return Path(self.config.ipc_dir).resolve() / supervised_dead_marker_name(
+            self.config.engine_epoch
+        )
 
     def _write_dead_marker(self, level: int, message: bytes) -> bool:
         marker = self._dead_marker_path()
@@ -646,7 +655,7 @@ class EngineController:
 
     def _sweep_after_exit(self) -> None:
         response_token = self.response_shm_token
-        request_token = self._request_shm_token
+        request_token: str | None = self._request_shm_token
         if not response_token and not request_token:
             return
         if (
@@ -659,13 +668,15 @@ class EngineController:
             if request_token:
                 sweep_shm_token(request_token)
             return
-        pending = {future for future in self.mpi_futures if not future.done()}
-        if self.mpi_futures and not pending:
+        with self._condition:
+            futures = tuple(self.mpi_futures)
+        pending = {future for future in futures if not future.done()}
+        if futures and not pending:
             # All worker futures completed: rank 0's request intake loop has exited,
             # so request-side SHM is safe to sweep even if await_response_thread timed out.
             if request_token:
                 sweep_shm_token(request_token)
-                request_token = ""
+                request_token = None
             if response_token:
                 if not self._publisher_may_be_alive():
                     sweep_worker_response_shm(response_token)
@@ -681,6 +692,7 @@ class EngineController:
         request_swept = False
         response_swept = False
         done_event = threading.Event()
+        tracked_pending: set[Future] = set()
 
         def _sweep_once(*, check_publisher: bool) -> None:
             nonlocal request_swept, response_swept
@@ -694,6 +706,31 @@ class EngineController:
                         sweep_worker_response_shm(response_token)
                 if (not request_token or request_swept) and (not response_token or response_swept):
                     done_event.set()
+
+        def _completed(future: Future) -> None:
+            with sweep_lock:
+                tracked_pending.discard(future)
+                all_done = not tracked_pending
+            if all_done:
+                _sweep_once(check_publisher=True)
+
+        def _attach_futures(new_futures: Sequence[Future]) -> None:
+            if not new_futures:
+                return
+            to_watch: list[Future] = []
+            with sweep_lock:
+                if done_event.is_set():
+                    return
+                for future in new_futures:
+                    if not future.done() and future not in tracked_pending:
+                        tracked_pending.add(future)
+                        to_watch.append(future)
+                all_done = not tracked_pending
+            if all_done:
+                _sweep_once(check_publisher=True)
+                return
+            for future in to_watch:
+                future.add_done_callback(_completed)
 
         is_monitoring_rank = getattr(self._processes, "is_monitoring_rank", None)
         if is_monitoring_rank is not None and is_monitoring_rank(0):
@@ -724,15 +761,16 @@ class EngineController:
             # Abandon does not stop running workers. Also sweep once the last
             # future completes (e.g. when rank 0 was not registered with the
             # process monitor).
-            def completed(future: Future) -> None:
-                with sweep_lock:
-                    pending.discard(future)
-                    all_done = not pending
-                if all_done:
-                    _sweep_once(check_publisher=True)
-
-            for future in tuple(pending):
-                future.add_done_callback(completed)
+            _attach_futures(tuple(pending))
+        elif not futures:
+            late_futures: tuple[Future, ...] = ()
+            with self._condition:
+                if self.mpi_futures:
+                    late_futures = tuple(self.mpi_futures)
+                elif not self._submit_done:
+                    self._deferred_shm_attach = _attach_futures
+            if late_futures:
+                _attach_futures(late_futures)
 
     @staticmethod
     def _abort_session(session: MpiSession, reason: BaseException) -> None:
