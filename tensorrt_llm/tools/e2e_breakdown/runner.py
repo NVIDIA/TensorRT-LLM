@@ -62,7 +62,6 @@ from cuda.bindings import driver
 from tensorrt_llm._torch.autotuner import AutoTuner, autotune
 from tensorrt_llm._torch.distributed.ops import allgather, warmup_named_allreduce_topologies
 from tensorrt_llm._torch.memory_buffer_utils import clear_memory_buffers
-from tensorrt_llm._torch.modeling_v2.breakdown import breakdown_module
 from tensorrt_llm._torch.modules.linear import MXFP8LinearMethod
 from tensorrt_llm._torch.pyexecutor import model_loader
 from tensorrt_llm._torch.pyexecutor.hang_detector import distributed_warmup_guard
@@ -99,8 +98,9 @@ from .cases import (
     module_layers,
     pinned_tokens_per_step,
 )
-from .instrument import breakdown_spec, check_forward, instrument
+from .instrument import check_forward, instrument
 from .recording import RecordedForward, Recording, Segment
+from .spec import breakdown_module
 
 #: One iteration of a case: its segments in forward order.
 Forward = List[Segment]
@@ -123,6 +123,7 @@ class RankSpec:
     seed: int
     log_level: str
     module_layers_per_kind: Optional[int]
+    breakdown_dir: Optional[str]
 
 
 def _set_log_level(level: str) -> None:
@@ -197,6 +198,7 @@ def run_breakdown(
     load_format: str = "dummy",
     log_level: str = "info",
     module_layers_per_kind: Optional[int] = DEFAULT_MODULE_LAYERS_PER_KIND,
+    breakdown_dir: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Measure ``cases`` on every rank of the engine ``config`` builds; one result per rank.
 
@@ -204,7 +206,8 @@ def run_breakdown(
     ``trtllm-llmapi-launch``, or MPI workers on this node. A single-rank engine runs in this
     process. ``log_level`` applies to this process and to rank 0. The other ranks keep their log
     level. The tool probes the modules of ``module_layers_per_kind`` layers of each layer kind, or
-    of each layer if None (``cases.module_layers``).
+    of each layer if None (``cases.module_layers``). The breakdown module of the target is in
+    ``breakdown_dir`` (``spec.breakdown_module``). Without one, the tool times only whole forwards.
     """
     _set_log_level(log_level)
     llm_args = build_llm_args(model, config, cases, load_format=load_format)
@@ -217,6 +220,7 @@ def run_breakdown(
         seed,
         log_level,
         module_layers_per_kind,
+        breakdown_dir,
     )
     world_size = llm_args.parallel_config.world_size
     if get_spawn_proxy_process_env():
@@ -247,6 +251,7 @@ def run_rank(spec: RankSpec) -> Dict[str, Any]:
             spec.llm_args,
             seed=spec.seed,
             module_layers_per_kind=spec.module_layers_per_kind,
+            breakdown_dir=spec.breakdown_dir,
         )
         try:
             cases = runner.measure(spec.cases, iterations=spec.iterations, warmup=spec.warmup)
@@ -326,14 +331,14 @@ def _without_startup_warmup() -> Iterator[List[ModelEngine]]:
 
 
 @contextlib.contextmanager
-def _with_dummy_state() -> Iterator[List[torch.nn.Module]]:
+def _with_dummy_state(breakdown_dir: Optional[str]) -> Iterator[List[torch.nn.Module]]:
     """Build executors whose dummy weights get the dummy state of the breakdown module of the ModelCore.
 
     Under ``load_format: DUMMY``, the engine fills each weight with small random values
     (``model_loader.initialize_dummy_weights``). After that fill, this context calls the
-    ``initialize_dummy_state`` function of the breakdown module, if it has one. That function gives the
-    weights the values and the derived state that the forward needs. The context yields the ModelCores
-    that got this state.
+    ``initialize_dummy_state`` function of the breakdown module in ``breakdown_dir``, if it has
+    one (``spec.breakdown_module``). That function gives the weights the values and the derived
+    state that the forward needs. The context yields the ModelCores that got this state.
     """
     initialized: List[torch.nn.Module] = []
     fill = model_loader.initialize_dummy_weights
@@ -341,7 +346,9 @@ def _with_dummy_state() -> Iterator[List[torch.nn.Module]]:
 
     def initialize(model: torch.nn.Module, *args: Any, **kwargs: Any) -> None:
         fill(model, *args, **kwargs)
-        initialize_state = getattr(breakdown_module(model), "initialize_dummy_state", None)
+        initialize_state = getattr(
+            breakdown_module(model, breakdown_dir), "initialize_dummy_state", None
+        )
         if initialize_state is None:
             return
         arguments = signature.bind(model, *args, **kwargs)
@@ -649,13 +656,17 @@ class BreakdownRunner:
         *,
         seed: int,
         module_layers_per_kind: Optional[int] = DEFAULT_MODULE_LAYERS_PER_KIND,
+        breakdown_dir: Optional[str] = None,
     ) -> None:
         self.seed = seed
         self.llm_args = llm_args
         executor = None
         start = time.perf_counter()
         try:
-            with _without_startup_warmup() as skipped, _with_dummy_state() as initialized:
+            with (
+                _without_startup_warmup() as skipped,
+                _with_dummy_state(breakdown_dir) as initialized,
+            ):
                 executor = create_py_executor(llm_args, checkpoint_dir=model, start_worker=False)
             if not isinstance(executor, PyExecutor):
                 raise TypeError(
@@ -670,7 +681,7 @@ class BreakdownRunner:
             model_core = executor.model_engine.model
             if (
                 llm_args.load_format == LoadFormat.DUMMY
-                and hasattr(breakdown_module(model_core), "initialize_dummy_state")
+                and hasattr(breakdown_module(model_core, breakdown_dir), "initialize_dummy_state")
                 and not any(core is model_core for core in initialized)
             ):
                 raise RuntimeError(
@@ -727,7 +738,15 @@ class BreakdownRunner:
         self._batch_stack = contextlib.ExitStack()
         self._unchecked_input_ids = False
         # The segments of the ModelCore's forward and the calls where they start.
-        self.spec = breakdown_spec(self.model_engine.model)
+        module = breakdown_module(model_core, breakdown_dir)
+        self.spec = None if module is None else module.breakdown_spec(model_core)
+        if module is None:
+            logger.info(
+                f"E2E breakdown: no breakdown module of {type(model_core).__module__} in "
+                f"{breakdown_dir}; the tool times only whole forwards"
+            )
+        else:
+            logger.info(f"E2E breakdown: breakdown module {module.__file__}")
         # The decoder layers whose modules the probed forwards probe; the others are timed whole.
         self.module_layers = module_layers(self.layer_kinds(), module_layers_per_kind)
         logger.info(

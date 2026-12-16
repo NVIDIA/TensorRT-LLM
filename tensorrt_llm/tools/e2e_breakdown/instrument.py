@@ -4,7 +4,7 @@
 
 :func:`instrument` wraps the ``forward`` of the ModelCore. Its call and its return start and end each forward. If the
 recording is not a bracket, :func:`instrument` also wraps the layer methods and the calls of the marks of the spec
-(:class:`~tensorrt_llm._torch.modeling_v2.breakdown.BreakdownSpec`). The layer methods are the ``layer_forwards`` of
+(:class:`~tensorrt_llm.tools.e2e_breakdown.spec.BreakdownSpec`). The layer methods are the ``layer_forwards`` of
 each decoder layer. The calls of a layer mark are wrapped only in the layers whose modules the recording probes. For a
 ``torch.nn.Module``, the tool wraps the ``forward`` of the instance. A different call is replaced where the forward
 reads it: on its instance, its class or its Python module. When the recording ends, the tool restores each attribute.
@@ -12,7 +12,7 @@ A bracket recording does not change the layers, so its forwards run the code of 
 
 The points follow the segments of the spec. Outside the decoder layers, ``model_start`` runs first. A model mark ends
 the running segment and starts the segment that it names. The call of a decoder layer starts its first segment
-without a point: ``layer_start``, or :data:`~tensorrt_llm._torch.modeling_v2.breakdown.LAYER` in a layer whose
+without a point: ``layer_start``, or :data:`~tensorrt_llm.tools.e2e_breakdown.spec.LAYER` in a layer whose
 modules are not probed. That segment starts where the previous segment ended. In the layer, a layer mark ends the
 running segment and starts the segment that it names. The return of the layer ends its last segment. Then the model
 segment that ran before the layer runs again. The return of the forward ends the running segment, then
@@ -43,29 +43,8 @@ from typing import (
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.breakdown import (
-    ENTRY,
-    EXIT,
-    FORWARD_END,
-    FORWARD_START,
-    LAYER,
-    BreakdownSpec,
-    Mark,
-    MarkContext,
-    breakdown_module,
-)
-
 from .recording import Recording, Segment
-
-
-def breakdown_spec(model: torch.nn.Module) -> Optional[BreakdownSpec]:
-    """The breakdown spec of the ModelCore ``model``, or None if the ModelCore has no breakdown module.
-
-    The spec comes from the ``breakdown_spec`` function of the breakdown module
-    (:func:`~tensorrt_llm._torch.modeling_v2.breakdown.breakdown_module`).
-    """
-    module = breakdown_module(model)
-    return None if module is None else module.breakdown_spec(model)
+from .spec import ENTRY, EXIT, FORWARD_END, FORWARD_START, LAYER, BreakdownSpec, Mark, MarkContext
 
 
 @dataclass

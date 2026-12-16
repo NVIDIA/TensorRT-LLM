@@ -316,8 +316,9 @@ SPEC_DECODING_PERF_METRIC_LOG_QUERIES = {
 # E2E breakdown: a server config with `breakdown_configs` in place of `client_configs` runs no
 # server and no client. The breakdown tool (python -m tensorrt_llm.tools.e2e_breakdown) builds the
 # engine of the server config with dummy weights. It times one forward of the batch of each case,
-# split into the segments that the breakdown module (e2e_breakdown.py) of the modeling_v2 target
-# declares. It prints one line for each case and metric. Each metric is a time in ms:
+# split into the segments that the breakdown module of the modeling_v2 target declares
+# (E2E_BREAKDOWN_MODULES_DIR). It prints one line for each case and metric. Each metric is a
+# time in ms:
 # - the forward without probes, the probed forward and its probe overhead;
 # - the model segments, the decoder layers and each module over all the layers;
 # - for each layer kind: its mean layer, its slowest layer and the means of its modules.
@@ -325,6 +326,10 @@ SPEC_DECODING_PERF_METRIC_LOG_QUERIES = {
 E2E_BREAKDOWN_METRIC_LOG_QUERY = re.compile(
     r"^E2E Breakdown (?P<case>[A-Za-z0-9_.-]+) (?P<metric>[A-Za-z0-9_]+) \(ms\): "
     r"(?P<value>[-+0-9.eE]+)$"
+)
+# The breakdown modules of the modeling_v2 targets, <family>/<target>.py (--breakdown-dir).
+E2E_BREAKDOWN_MODULES_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "e2e_breakdown"
 )
 # Every case reports these.
 E2E_BREAKDOWN_REQUIRED_METRICS = ("forward", "probed_forward")
@@ -2731,6 +2736,8 @@ class ServerConfig:
             os.path.join(output_dir, f"extra-llm-api-config.{stem}.yml"),
             "--cases",
             self.breakdown_cases_path(output_dir),
+            "--breakdown-dir",
+            E2E_BREAKDOWN_MODULES_DIR,
             "--output",
             os.path.join(output_dir, f"e2e-breakdown.{stem}.json"),
         ]

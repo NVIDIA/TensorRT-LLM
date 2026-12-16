@@ -51,6 +51,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         "iterations and sampling",
     )
     parser.add_argument(
+        "--breakdown-dir",
+        help="directory of the breakdown modules of the targets, <dir>/<family>/<target>.py; "
+        "without one for the target, the tool times only whole forwards",
+    )
+    parser.add_argument(
         "--iterations", type=int, default=10, help="timed forwards per case and probe mode"
     )
     parser.add_argument("--warmup", type=int, default=3, help="untimed forwards before them")
@@ -84,6 +89,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         parser.error("--iterations must be >= 1 and --warmup >= 0")
     if not os.path.isdir(args.model):
         parser.error(f"--model {args.model}: not a checkpoint directory")
+    if args.breakdown_dir is not None and not os.path.isdir(args.breakdown_dir):
+        parser.error(f"--breakdown-dir {args.breakdown_dir}: not a directory")
     config = {}
     if args.config is not None:
         with open(args.config) as f:
@@ -105,6 +112,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         load_format=args.load_format,
         log_level=args.log_level,
         module_layers_per_kind=args.module_layers_per_kind,
+        breakdown_dir=None if args.breakdown_dir is None else os.path.abspath(args.breakdown_dir),
     )
     result = {"model": args.model, **aggregate(cases, rank_results)}
     print(format_table(result))

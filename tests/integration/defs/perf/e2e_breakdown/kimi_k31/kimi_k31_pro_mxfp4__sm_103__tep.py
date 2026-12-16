@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Forward breakdown: Kimi K3.1 Pro (MXFP4) / sm_103 / dep.
+"""Forward breakdown: Kimi K3.1 Pro (MXFP4) / sm_103 / tep.
 
-This file is the breakdown module of the target (``modeling_v2/breakdown.py``). The breakdown tool
-(``tensorrt_llm/tools/e2e_breakdown``) imports it. A served engine does not import it.
+This file is the breakdown module of the target (see ``tensorrt_llm/tools/e2e_breakdown/spec.py``). The
+breakdown tool loads it from the directory that ``--breakdown-dir`` names. A served engine does not load it.
 
 * :func:`breakdown_spec` names the calls of the forward where the segments start.
 * :func:`initialize_dummy_state` gives the weights of ``load_format: DUMMY`` the values and the derived state that
@@ -19,8 +19,12 @@ from typing import Dict, Optional, Tuple
 import torch
 from torch import nn
 
-from tensorrt_llm._torch.modeling_v2.breakdown import (
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_mxfp4__sm_103__tep import (
+    weights as target_weights,
+)
+from tensorrt_llm.tools.e2e_breakdown.spec import (
     ATTN,
+    COMM,
     ENTRY,
     EXIT,
     FORWARD_END,
@@ -30,8 +34,6 @@ from tensorrt_llm._torch.modeling_v2.breakdown import (
     BreakdownSpec,
     Mark,
 )
-
-from . import weights as target_weights
 
 # ---------------------------------------------------------------------------
 # Segments of the forward.
@@ -47,24 +49,28 @@ def breakdown_spec(model: nn.Module) -> BreakdownSpec:
 
     The segments of a layer, one for each module:
 
-    * MHC: the attention-residual mix, its norm and the block snapshot. The mix kernel also adds the routed and
-      shared outputs that the MoE of the previous layer left pending.
-    * ATTN: KDA, with the exchange of its projections between the ranks, or MLA with DSA.
-    * MHC: the mix before the MLP.
-    * MOE (the router, the shared experts, and the routed experts with their dispatch and combine) or MLP.
+    * MHC: the attention-residual mix, its norm and the block snapshot. The mix kernel also completes a pending MoE
+      output, or the ``down_proj`` all-reduce of the dense MLP, of the previous layer.
+    * ATTN: KDA, or MLA with DSA. It holds the ``o_proj`` and its all-reduce, where no push chain defers them.
+    * MHC: the mix before the MLP. The kernel of the push chain runs the deferred ``o_proj`` and its all-reduce.
+    * MOE (the router, the routed and shared experts, and the fused tail with its collectives) or MLP.
+
+    In the sequence-parallel residual stream (``forward_seq_parallel``), COMM holds the all-gather before and the
+    reduce-scatter after the attention mixer and the dense MLP. The MoE block runs its own collectives in MOE. In a
+    tap layer, the first all-gather is for the tap, and it is in the first MHC.
 
     The segments of the model:
 
     * ``embed``: the token embedding.
     * ``final_norm``: the pending output of the last layer, the tap of the drafter, and the final mix and norm.
+    * COMM: in the sequence-parallel stream, the all-gather of the final norm.
     * ``lm_head``: the LM head. The drafter also computes its logits with ``llm.logits_processor``, so with the
       DFlash2 worker, ``lm_head`` ends at ``target_logits``.
     * With the DFlash2 worker, three more segments:
 
       * ``accept``: the target tokens and the verification.
-      * ``draft_inputs``: the accepted state and the inputs of the drafter.
-      * ``drafter``: the drafter forward and the draft tokens. It is empty if the drafter only stores the context
-        of the prompt.
+      * ``draft_inputs``: the accepted state, the context of the drafter and its inputs.
+      * ``drafter``: the drafter forward and the draft tokens.
 
     The remaining part of the forward is :data:`FORWARD_END`.
     """
@@ -84,18 +90,52 @@ def breakdown_spec(model: nn.Module) -> BreakdownSpec:
         + ("_tap" if layer.layer_idx in taps else "")
         for layer in layers
     }
+    seq_parallel = "layer.forward_seq_parallel"
+    moe_seq_parallel = "layer.block_sparse_moe.forward_seq_parallel"
     text_layers = "model.llm.model._forward_layers"
+    text_seq_parallel = "model.llm.model._forward_seq_parallel"
     layer_marks = [
         Mark("layer.linear_attn", ENTRY, ATTN),
         Mark("layer.self_attn", ENTRY, ATTN),
-        Mark("layer.linear_attn", EXIT, MHC),
-        Mark("layer.self_attn", EXIT, MHC),
+        Mark("layer.linear_attn", EXIT, MHC, outside=seq_parallel),
+        Mark("layer.self_attn", EXIT, MHC, outside=seq_parallel),
+        Mark("layer.block_sparse_moe.forward_pending", ENTRY, MOE),
         Mark("layer.block_sparse_moe", ENTRY, MOE),
         Mark("layer.mlp.low_m_forward", ENTRY, MLP),
+        Mark(
+            "module._SeqParallelRows.gather",
+            ENTRY,
+            COMM,
+            within=seq_parallel,
+            outside=moe_seq_parallel,
+            when=lambda context: context.count > 0 or context.layer_kwargs.get("capture") is None,
+        ),
+        Mark("layer.linear_attn", EXIT, COMM, within=seq_parallel),
+        Mark("layer.self_attn", EXIT, COMM, within=seq_parallel),
+        Mark(
+            "module._SeqParallelRows.reduce_scatter",
+            EXIT,
+            MHC,
+            within=seq_parallel,
+            when=lambda context: context.count == 0,
+        ),
+        Mark(moe_seq_parallel, ENTRY, MOE),
+        Mark("layer.mlp", ENTRY, MLP, within=seq_parallel),
+        # A dense MLP that a subgroup of the TP ranks shards returns its rows without a reduce-scatter.
+        Mark(
+            "layer.mlp",
+            EXIT,
+            COMM,
+            within=seq_parallel,
+            when=lambda context: context.layer.mlp_tp_size == context.layer.tp_size,
+        ),
     ]
     model_marks = [
         Mark(text_layers, ENTRY, "final_norm"),
         Mark(text_layers, EXIT, "lm_head"),
+        Mark(text_seq_parallel, ENTRY, "final_norm"),
+        Mark("module._apply_attn_res_and_rmsnorm", EXIT, COMM, within=text_seq_parallel),
+        Mark(text_seq_parallel, EXIT, "lm_head"),
     ]
     model_segments = ["embed", "final_norm", "lm_head"]
     worker = "model.llm.spec_worker"
@@ -105,9 +145,13 @@ def breakdown_spec(model: nn.Module) -> BreakdownSpec:
         model_marks += [
             Mark(f"{worker}.target_logits", EXIT, "accept"),
             Mark(f"{worker}.sample_and_accept_draft_tokens", EXIT, "draft_inputs"),
-            Mark(f"{worker}.prepare_1st_drafter_inputs", EXIT, "drafter"),
-            # A drafter that only stores the context of the prompt prepares no inputs.
-            Mark(f"{worker}.write_context_onehot_draft_probs", ENTRY, "drafter"),
+            # The fused generation inputs also join the context projection in the drafter inputs.
+            Mark(
+                f"{worker}._k31_context_join",
+                EXIT,
+                "drafter",
+                outside=f"{worker}.prepare_1st_drafter_inputs",
+            ),
             Mark(f"{worker}.write_context_onehot_draft_probs", ENTRY, FORWARD_END),
         ]
         model_segments += ["accept", "draft_inputs", "drafter"]
@@ -118,6 +162,7 @@ def breakdown_spec(model: nn.Module) -> BreakdownSpec:
         model_marks=model_marks,
         model_segments=model_segments,
         layer_segments=((ATTN,), (MOE, MLP)),
+        layer_forwards=("forward", "forward_seq_parallel"),
     )
 
 
@@ -140,6 +185,10 @@ _DUMMY_KEPT_SUFFIXES = (
     ".alpha",
     ".scalar_alpha",
 )
+
+#: The tensors of a head-split KDA layer that each rank holds in full. They are the down projection of the low-rank
+#: gate and the output norm, which is per head dimension.
+_KDA_REPLICATED_CHILDREN = ("f_a_proj", "o_norm")
 
 
 def initialize_dummy_state(model: nn.Module, *, seed: int) -> None:
@@ -184,6 +233,8 @@ def _split_tensors(model: nn.Module) -> Dict[str, Tuple[str, int]]:
 
     * Column-parallel and row-parallel projections (``K31Linear``, the ``Linear`` and ``LMHead`` of the engine): the
       TP rank in the group that splits them.
+    * A head-split KDA layer: its TP rank, for each tensor but the :data:`_KDA_REPLICATED_CHILDREN`. Its ``o_proj``
+      splits the input features.
     * The per-head tensors of a head-split MLA layer (``k_b_proj_trans``, ``v_b_proj``): its TP rank.
     * Routed experts: the place of this rank in the MoE EP x TP group.
     """
@@ -200,6 +251,13 @@ def _split_tensors(model: nn.Module) -> Dict[str, Tuple[str, int]]:
         mapping = getattr(module, "mapping", None)
         if tp_mode in ("column", "row") and getattr(module, "tp_size", 1) > 1:
             mark(prefix, module, module.tp_rank, module.tp_size if tp_mode == "row" else 1)
+        elif getattr(module, "_kda_tp_size", 1) > 1:
+            rank, size = module._kda_tp_rank, module._kda_tp_size
+            mark(prefix, module, rank)
+            for child_name, child in module.named_children():
+                if child_name not in _KDA_REPLICATED_CHILDREN:
+                    row_split = size if child_name == "o_proj" else 1
+                    mark(f"{prefix}.{child_name}", child, rank, row_split)
         elif hasattr(module, "num_heads_tp") and module.num_heads_tp < module.num_heads:
             mark(prefix, module, module.mapping.tp_rank)
         elif hasattr(module, "expert_size_per_partition") and mapping is not None:

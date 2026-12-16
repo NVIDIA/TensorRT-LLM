@@ -5,11 +5,12 @@ r"""E2E breakdown: where the GPU time of the whole-model forward of a modeling_v
 The tool builds the engine of a serving configuration on each rank that the configuration serves
 on. The engine has dummy weights and no KV cache estimation. Each case is one forward of a fixed
 batch over synthesized caches. The tool times the forward at the calls that the breakdown module
-of the target names (``tensorrt_llm/_torch/modeling_v2/breakdown.py``). It wraps these calls
-during the recording (:mod:`.instrument`)::
+of the target names (:mod:`.spec`). The breakdown modules are files in ``--breakdown-dir``. The
+tool wraps these calls during the recording (:mod:`.instrument`)::
 
     python -m tensorrt_llm.tools.e2e_breakdown --model <checkpoint dir> \
-        --config <trtllm-serve --config YAML> --cases <cases YAML> [--output <JSON>]
+        --config <trtllm-serve --config YAML> --cases <cases YAML> \
+        --breakdown-dir <directory of breakdown modules> [--output <JSON>]
 
 A case is ``{name, batch_size, input_len, kv_len, iterations}`` (see :class:`BreakdownCase`).
 ``input_len: 1`` times the CUDA graph of a decode step. A longer ``input_len`` times an eager

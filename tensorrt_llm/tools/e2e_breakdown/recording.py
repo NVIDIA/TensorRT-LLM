@@ -9,7 +9,7 @@ replay writes the same slots again, and the tool reads the breakdown of a decode
 recording must stay alive while the graphs that captured it exist.
 
 Each point ends the segment that it names. The segment starts at the previous point of the same forward.
-:data:`~tensorrt_llm._torch.modeling_v2.breakdown.FORWARD_START` ends no segment. The points have a cost. Each point
+:data:`~tensorrt_llm.tools.e2e_breakdown.spec.FORWARD_START` ends no segment. The points have a cost. Each point
 is a kernel launch in an eager forward and a kernel node in a graph. It serializes the two kernels around it. Thus a
 programmatic dependent launch (PDL) across a point loses its overlap. :func:`.instrument.instrument` decides where the
 points fire.
@@ -22,7 +22,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.breakdown import FORWARD_END, FORWARD_START
+from .spec import FORWARD_END, FORWARD_START
 
 #: Timestamp slots of one recording: enough for a few dozen forwards of a model with hundreds of layers.
 DEFAULT_CAPACITY = 1 << 15

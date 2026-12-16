@@ -3,9 +3,10 @@
 """The declarations of a forward breakdown: the segments of a ModelCore's forward and the calls where they start.
 
 The breakdown tool (``tensorrt_llm/tools/e2e_breakdown``) times the GPU work of one whole-model forward between
-named points. The code of a ModelCore holds no point. A ModelCore declares its breakdown in its breakdown module,
-the file ``e2e_breakdown.py`` beside its ``modeling.py`` (:func:`breakdown_module`). A served engine does not import
-that file. The breakdown module has these functions:
+named points. The code of a ModelCore holds no point. The breakdown module of a modeling_v2 target declares the
+breakdown of its ModelCore. The breakdown modules are files in the directory that ``--breakdown-dir`` names
+(:func:`breakdown_module`). The perf-sanity tests keep them in ``tests/integration/defs/perf/e2e_breakdown``. A
+served engine does not import them. A breakdown module has these functions:
 
 * ``breakdown_spec(model)`` returns the :class:`BreakdownSpec` of the ModelCore ``model``. The spec names the calls
   of the forward where a segment starts (:class:`Mark`).
@@ -36,10 +37,12 @@ collectives of a module are in the segment of that module. The spec of the Model
 
 from __future__ import annotations
 
-import importlib
+import importlib.util
+import os
+import sys
 from dataclasses import dataclass
 from types import ModuleType
-from typing import Any, Callable, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 
 import torch
 
@@ -69,8 +72,8 @@ ENTRY = "entry"
 #: A mark at the return of its call (:attr:`Mark.at`).
 EXIT = "exit"
 
-#: The name of the breakdown module of a ModelCore, in the package of the class of the ModelCore.
-BREAKDOWN_MODULE = "e2e_breakdown"
+#: The breakdown modules that :func:`breakdown_module` loaded, by the path of their file.
+_LOADED: Dict[str, ModuleType] = {}
 
 
 @dataclass(frozen=True)
@@ -151,18 +154,33 @@ class BreakdownSpec:
     layer_forwards: Sequence[str] = ("forward",)
 
 
-def breakdown_module(model: torch.nn.Module) -> Optional[ModuleType]:
-    """The breakdown module of the ModelCore ``model``, or None if the ModelCore has no breakdown module.
+def breakdown_module(model: torch.nn.Module, breakdown_dir: Optional[str]) -> Optional[ModuleType]:
+    """The breakdown module of the ModelCore ``model`` in ``breakdown_dir``, or None if it has none.
 
-    The breakdown module is :data:`BREAKDOWN_MODULE` in the package of the class of ``model``.
+    The class of a ModelCore is in the package of its target. The last two names of that package are the family and
+    the target. The breakdown module of the target is the file ``<breakdown_dir>/<family>/<target>.py``. Each file
+    loads one time.
     """
-    package = type(model).__module__.rpartition(".")[0]
-    if not package:
+    if breakdown_dir is None:
         return None
-    name = f"{package}.{BREAKDOWN_MODULE}"
+    target = type(model).__module__.split(".")[:-1][-2:]
+    if len(target) < 2:
+        return None
+    path = os.path.realpath(os.path.join(breakdown_dir, *target) + ".py")
+    module = _LOADED.get(path)
+    if module is not None or not os.path.isfile(path):
+        return module
+    name = f"_e2e_breakdown_{len(_LOADED)}__{'__'.join(target)}"
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load the breakdown module {path}")
+    module = importlib.util.module_from_spec(spec)
+    # The module is in sys.modules while it runs, as an imported module is.
+    sys.modules[name] = module
     try:
-        return importlib.import_module(name)
-    except ModuleNotFoundError as error:
-        if error.name != name:
-            raise
-        return None
+        spec.loader.exec_module(module)
+    except BaseException:
+        del sys.modules[name]
+        raise
+    _LOADED[path] = module
+    return module

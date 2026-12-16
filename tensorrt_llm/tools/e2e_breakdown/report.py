@@ -19,9 +19,8 @@ import re
 from collections import defaultdict
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
-from tensorrt_llm._torch.modeling_v2.breakdown import FORWARD_END
-
 from .cases import FORCE_ACCEPTED_TOKENS_ENV, BreakdownCase
+from .spec import FORWARD_END
 
 #: The kind of the layers that have no kind in the breakdown spec of the ModelCore.
 DEFAULT_LAYER_KIND = "layer"
