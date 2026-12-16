@@ -2396,7 +2396,21 @@ class BaseLLM:
     def _shutdown_resources(self) -> None:
         """Release executors and any LLM-owned MPI session."""
         if hasattr(self, "_executor") and self._executor is not None:
-            self._executor.shutdown()
+            try:
+                self._executor.shutdown()
+            except BaseException:
+                # A failed RPC worker or buffer release invalidates the
+                # pool. A retryable collective failure keeps it live.
+                session = getattr(self, "mpi_session", None)
+                if (getattr(self, "_owns_mpi_session", True)
+                        and getattr(session, "_pool_dead", False) is True):
+                    try:
+                        session.shutdown()
+                    except Exception as error:
+                        logger.warning(f"Failed to stop MPI workers: {error}")
+                    self.mpi_session = None
+                    self._executor = None
+                raise
             self._executor = None
 
         if hasattr(self,

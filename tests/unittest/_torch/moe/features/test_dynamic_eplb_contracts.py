@@ -892,8 +892,14 @@ def test_executor_terminal_cleanup_propagates_prepare_failure_to_all_managers(mo
     assert len(executor._terminal_model_engines) == 2
 
 
-def test_pyexecutor_shutdown_tail_failure_is_retryable():
+def test_pyexecutor_shutdown_tail_failure_is_retryable(monkeypatch: pytest.MonkeyPatch):
     events = []
+    runner = SimpleNamespace(clear_all_workspaces=lambda: events.append("clear_workspaces"))
+    monkeypatch.setitem(
+        sys.modules,
+        "tensorrt_llm._torch.custom_ops.torch_custom_ops",
+        SimpleNamespace(MoERunner=runner),
+    )
 
     class AsyncWorkerMixin:
         pass
@@ -940,6 +946,7 @@ def test_pyexecutor_shutdown_tail_failure_is_retryable():
         "PyExecutor",
         {
             "shutdown",
+            "request_shutdown",
             "_release_execution_resources",
             "_release_execution_pools",
             "_shutdown_resource_managers",
@@ -1028,6 +1035,7 @@ def test_pyexecutor_shutdown_tail_failure_is_retryable():
         "listener_shutdown",
         "monitor_release",
         ("sampler_stop", 1),
+        "clear_workspaces",
         "release_graphs",
         "monitor_unregister",
         "resource_shutdown",

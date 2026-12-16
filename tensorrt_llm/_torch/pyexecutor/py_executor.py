@@ -1933,6 +1933,7 @@ class PyExecutor:
             reset_fmha_step_stats(self.kv_cache_manager)
 
         self.is_shutdown = False
+        self._shutdown_requested = False
         self._received_shutdown_request = False
         # Set at the executor loops' normal-exit `break` sites, and ONLY
         # there. It answers exactly one question for _event_loop_wrapper:
@@ -3893,6 +3894,28 @@ class PyExecutor:
                 "store_host_donor: retiring the lent host memory failed; it "
                 "stays registered with the store")
 
+    def request_shutdown(self) -> None:
+        """Close admission and publish the sentinel before waiting for execution to stop."""
+        if getattr(self, "_shutdown_requested", False):
+            return
+        node_server = getattr(self, "_openengine_node_server", None)
+        if node_server is not None:
+            node_server.close()
+            self._openengine_node_server = None
+        if self.worker_started:
+            checkpoint = getattr(self, "checkpoint", None)
+            if checkpoint is not None:
+                try:
+                    checkpoint.close()
+                except TimeoutError:
+                    logger.error(
+                        "Checkpoint control has not retired; retaining engine "
+                        "resources. The external supervisor must terminate the "
+                        "entire worker job before retrying startup.")
+                    raise
+            self.executor_request_queue.enqueue_shutdown_request()
+            self._shutdown_requested = True
+
     def _release_execution_resources(
             self,
             *,
@@ -3913,22 +3936,8 @@ class PyExecutor:
         # registration would keep the next executor in this process from
         # being monitored.
         try:
-            node_server = getattr(self, "_openengine_node_server", None)
-            if node_server is not None:
-                node_server.close()
-                self._openengine_node_server = None
+            self.request_shutdown()
             if self.worker_started:
-                checkpoint = getattr(self, "checkpoint", None)
-                if checkpoint is not None:
-                    try:
-                        checkpoint.close()
-                    except TimeoutError:
-                        logger.error(
-                            "Checkpoint control has not retired; retaining engine "
-                            "resources. The external supervisor must terminate the "
-                            "entire worker job before retrying startup.")
-                        raise
-                self.executor_request_queue.enqueue_shutdown_request()
                 self.shutdown_event.wait()
             if (self.enable_attention_dp
                     and self.kv_connector_manager is not None and

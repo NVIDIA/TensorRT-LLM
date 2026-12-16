@@ -1,5 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 from pathlib import Path
 from queue import Queue
 from threading import Event
@@ -80,6 +93,8 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
             None)
         self.shutdown_event = Event()
         self._rpc_collective_shutdown = False
+        self._has_megamoe_buffers = False
+        self._shutdown_error: BaseException | None = None
         self._rpc_shutdown_attempted = False
         self._rpc_shutdown_ready = False
         self._rpc_shutdown_committed = False
@@ -91,13 +106,41 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
         # to avoid thread leaks. Instead, we use asyncio.to_thread() which
         # manages threads internally.
 
-    def setup_engine(self):
+    def setup_engine(self) -> bool:
         # Force all the ranks to wait here, and start creating the executor simultaneously.
         # Only call barrier if we have multiple ranks to avoid hanging in single-process tests
         if mpi_comm().Get_size() > 1:
             mpi_comm().barrier()
 
         super().setup_engine()
+        from .worker import _has_megamoe_symm_buffers
+
+        # A previous model can leave a process-wide cache. Only PyExecutor
+        # supports the all-rank wait, close and local cleanup sequence.
+        all_ranks = getattr(self.engine, "shutdown_all_ranks", False)
+        self._has_megamoe_buffers = all_ranks and _has_megamoe_symm_buffers()
+        return self._has_megamoe_buffers
+
+    def drain_requests(self) -> bool:
+        """Wait one bounded interval for the executor's final response flush.
+
+        Keep serving responses until the proxy sends shutdown. Only worker
+        completion, after local cleanup, authorizes symmetric buffer release.
+        """
+        if self._rpc_collective_shutdown or not self._has_megamoe_buffers:
+            raise RuntimeError(
+                "Request drain requires a rank-local MegaMoE worker")
+        engine = self.engine
+        engine.request_shutdown()
+        drained = engine.shutdown_event.wait(timeout=1.0)
+        if engine.execution_error is not None:
+            raise RuntimeError(
+                "MegaMoE execution failed") from engine.execution_error
+        if engine.hang_detector is not None and engine.hang_detector.detected():
+            raise RuntimeError("MegaMoE executor stopped making progress")
+        if drained and not engine._event_loop_completed:
+            raise RuntimeError("MegaMoE executor loop exited abnormally")
+        return drained
 
     def shutdown(self):
         if getattr(self, "_rpc_shutdown_committed", False):
@@ -106,8 +149,30 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
         logger_debug(f"[worker] RpcWorker #{mpi_rank()} is shutting down",
                      color="yellow")
         if not getattr(self, "_rpc_collective_shutdown", False):
-            self.shutdown_event.set()
-            super().shutdown()
+            if self._has_megamoe_buffers:
+                from .worker import (_guard_model_shutdown,
+                                     _shutdown_megamoe_engine)
+
+                if self.doing_shutdown:
+                    return
+                self.doing_shutdown = True
+                # The worker future must not complete until local graph
+                # users have stopped. Followers reach here only after the
+                # leader's shutdown request has reached their engine.
+                try:
+                    with _guard_model_shutdown(self.engine) as release:
+                        _shutdown_megamoe_engine(self.engine, release)
+                    self.engine = None
+                except BaseException as error:
+                    # Rank zero receives a fire-and-forget RPC. Its MPI task
+                    # must report a failed cleanup to the session owner.
+                    self._shutdown_error = error
+                    raise
+                finally:
+                    self.shutdown_event.set()
+            else:
+                self.shutdown_event.set()
+                super().shutdown()
             return
 
         # Followers wait between attempts. Wake them only when rank zero is
@@ -174,7 +239,8 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
         hf_model_dir: Optional[Path] = None,
         tokenizer: Optional[TokenizerBase] = None,
         **kwargs,
-    ) -> None:
+    ) -> bool:
+        """Return whether this worker used symmetric MegaMoE buffers."""
         nvtx.push_range(f"RpcWorker.main_task_{mpi_rank()}", color="pink")
 
         if enable_llm_debug():
@@ -203,8 +269,10 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
             # Rank zero publishes the shutdown request. Every follower waits
             # for its broadcast sentinel, then runs the same finalize path so
             # model-owned EP collectives remain rank-aligned.
-            if worker._rpc_collective_shutdown:
+            if worker._rpc_collective_shutdown or worker._has_megamoe_buffers:
                 worker.engine.wait_shutdown()
+            if worker._has_megamoe_buffers and not worker._rpc_collective_shutdown:
+                worker.shutdown()
             while worker._rpc_collective_shutdown:
                 shutdown_error = None
                 try:
@@ -244,6 +312,12 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
                 color="yellow")
             worker.shutdown_event.wait()
             rpc_server.shutdown()
+
+        if worker._shutdown_error is not None:
+            raise worker._shutdown_error
+        if worker._has_megamoe_buffers and worker.engine is not None:
+            raise RuntimeError("RPC worker did not release the MegaMoE engine")
+        return worker._has_megamoe_buffers
 
     def __enter__(self):
         return self

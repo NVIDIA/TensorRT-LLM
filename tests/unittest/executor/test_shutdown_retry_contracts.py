@@ -9,6 +9,7 @@ import threading
 import types
 import weakref
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -328,6 +329,8 @@ class _RemoteCall:
 
 
 class _RpcClient:
+    drain_requests: Callable[[], SimpleNamespace]
+
     def __init__(self, calls, shutdown_error=None):
         self.calls = calls
         self.shutdown_error = shutdown_error
@@ -346,7 +349,7 @@ def _rpc_proxy(per_layer_dynamic=True):
     cls = _extract_class(
         _ROOT / "tensorrt_llm/llmapi/engine_client/rpc_proxy.py",
         "GenerationExecutorRpcProxy",
-        {"_uses_collective_shutdown", "shutdown_remote", "shutdown", "_shutdown_rank_local"},
+        {"_uses_collective_shutdown", "_drain_requests", "shutdown_remote", "shutdown"},
         {
             "uses_collective_shutdown": _uses_collective_shutdown,
             "logger_debug": lambda *args, **kwargs: None,
@@ -356,8 +359,79 @@ def _rpc_proxy(per_layer_dynamic=True):
     )
     cls._COLLECTIVE_SHUTDOWN_TIMEOUT_S = 300.0
     proxy = cls()
+    proxy.doing_shutdown = False
+    proxy._has_megamoe_buffers = False
     proxy.worker_kwargs = {"llm_args": _llm_args(per_layer_dynamic)}
     return proxy
+
+
+@pytest.mark.parametrize("failure", [None, "worker", "remote", "lost-rpc", "loop"])
+def test_megamoe_rpc_cleanup_clock_starts_after_execution(failure):
+    ticks = []
+    calls = []
+    proxy = _rpc_proxy(per_layer_dynamic=False)
+    proxy._has_megamoe_buffers = True
+    proxy._shutdown_event = threading.Event()
+    proxy._results = {}
+    proxy.main_loop = proxy.main_loop_thread = None
+    proxy._owns_mpi_session = False
+    proxy.rpc_client = _RpcClient(calls)
+    proxy.mpi_session = SimpleNamespace(retire=lambda: calls.append("retire"))
+    task = Future()
+    proxy.worker_futures = [task] if failure == "worker" else []
+    if not proxy.worker_futures:
+        proxy.mpi_session.check_worker_error = lambda: (
+            RuntimeError("remote failed") if ticks and failure == "remote" else None
+        )
+
+    def poll(timeout):
+        assert proxy.doing_shutdown and not proxy._shutdown_event.is_set()
+        ticks.append(timeout)
+        if failure == "worker":
+            task.set_exception(RuntimeError("worker failed"))
+        return sum(ticks) >= 310
+
+    executor_cls = _extract_class(
+        _ROOT / "tensorrt_llm/_torch/pyexecutor/py_executor.py",
+        "PyExecutor",
+        {"request_shutdown"},
+        {},
+    )
+    engine = executor_cls()
+    engine.worker_started = True
+    engine.executor_request_queue = SimpleNamespace(
+        enqueue_shutdown_request=lambda: calls.append("sentinel")
+    )
+    engine.shutdown_event = SimpleNamespace(wait=poll)
+    engine.execution_error = None
+    engine.hang_detector = SimpleNamespace(detected=lambda: False)
+    engine._event_loop_completed = failure != "loop"
+    worker_cls = _extract_class(
+        _ROOT / "tensorrt_llm/executor/rpc_worker.py", "RpcWorker", {"drain_requests"}, {}
+    )
+    worker = worker_cls()
+    worker._has_megamoe_buffers = True
+    worker._rpc_collective_shutdown = False
+    worker.engine = engine
+
+    def drain(*, timeout):
+        assert timeout == 300
+        if failure == "lost-rpc":
+            raise TimeoutError("drain not acknowledged")
+        return worker.drain_requests()
+
+    proxy.rpc_client.drain_requests = lambda: SimpleNamespace(remote=drain)
+    proxy._join_workers = lambda: calls.append(("join", sum(ticks)))
+    if failure is None:
+        proxy.shutdown()
+        assert calls == ["sentinel", ("cleanup", False, None), ("join", 310), ("close", True, None)]
+    else:
+        with pytest.raises(
+            (RuntimeError, TimeoutError), match="failed|not acknowledged|abnormally"
+        ):
+            proxy.shutdown()
+        assert calls[-3:] == [("cleanup", False, None), "retire", ("close", True, None)]
+    assert proxy._shutdown_event.is_set()
 
 
 def test_rpc_proxy_requires_cleanup_and_commit_responses():
@@ -394,6 +468,7 @@ def test_rpc_proxy_cleanup_failure_keeps_retry_gate_and_resources_live():
         proxy.shutdown()
 
     assert not proxy._shutdown_event.is_set()
+    assert not proxy.doing_shutdown
     assert proxy.mpi_session is not None
     assert calls == [("cleanup", True, 300.0)]
 

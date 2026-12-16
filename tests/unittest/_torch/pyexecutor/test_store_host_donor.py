@@ -1990,6 +1990,9 @@ def _shutdown_double(pe, order, donor):
         def __init__(self, **attrs: object) -> None:
             self.__dict__.update(attrs)
 
+        def request_shutdown(self) -> None:
+            pe.PyExecutor.request_shutdown(self)
+
         def _retire_store_host_donor(self) -> None:
             pe.PyExecutor._retire_store_host_donor(self)
 
