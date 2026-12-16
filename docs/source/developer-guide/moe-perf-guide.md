@@ -141,10 +141,13 @@ The MPI-based NCCL ReduceScatter operators can use a separate communicator with 
 ```bash
 export TRTLLM_ENABLE_PREFILL_REDUCESCATTER=1
 export NCCL_LAUNCH_ORDER_IMPLICIT=1
-export NCCL_NVLS_ENABLE=0
 ```
 
-Only the value `1` enables `TRTLLM_ENABLE_PREFILL_REDUCESCATTER`; leaving it unset or setting it to `0` keeps the base communicator without the extra allocation or eligibility vote. The vote also requires implicit launch ordering and NVLS disabled on every rank. `NCCL_LAUNCH_ORDER_IMPLICIT=1` orders launches across communicators, including the AllGather and ReduceScatter operations that chunked MoE schedules on different streams. Both NCCL variables affect every NCCL user in the process, not just this operator; benchmark the representative workload before opting in.
+Only the value `1` enables `TRTLLM_ENABLE_PREFILL_REDUCESCATTER`; leaving it unset or setting it to `0` keeps the base communicator without the extra allocation or eligibility vote. The vote also requires implicit launch ordering (`NCCL_LAUNCH_ORDER_IMPLICIT=1`) and NCCL NVLS off on every rank. TRT-LLM sets `NCCL_NVLS_ENABLE=0` when the variable is unset and its NVLS fabric probe fails; otherwise, NVLS must already be off for another reason.
+
+Where TRT-LLM leaves NCCL NVLS on, for example on IMEX-provisioned GB300 NVL72, do not set `NCCL_NVLS_ENABLE=0` just to enable this tuning. It turns NVLS off for every NCCL collective in the process, and that configuration has not been measured against the NVLS-on default. The vote reads the environment, not NCCL's active transport state; if another component initializes NCCL first, do not infer that NVLS is off from TRT-LLM's later environment update.
+
+`NCCL_LAUNCH_ORDER_IMPLICIT=1` orders launches across communicators, including the AllGather and ReduceScatter operations that chunked MoE schedules on different streams. It affects every NCCL user in the process, not just this operator. Unless every rank logs `ReduceScatter tuning enabled` (an INFO line, normally during warmup; set `TLLM_LOG_LEVEL=INFO` if your log level hides it), unset both variables in the recipe, because implicit ordering otherwise adds process-wide launch ordering without enabling the tuning. Benchmark the representative workload before opting in.
 
 The tuned communicator is created at the first eager ReduceScatter of each eligible group, regardless of that message's dtype or size, and stays allocated when later messages bypass it. KV-cache sizing accounts for it only when that allocation occurs in the KV-cache estimation run. If estimation is skipped (`TRTLLM_SKIP_KV_CACHE_ESTIMATION=1`, or the startup log says KV-cache estimation is disabled), it instead consumes memory left free after the KV cache is sized. Leave room in whichever limit controls the cache (`free_gpu_memory_fraction`, `max_tokens`, or `max_gpu_total_bytes`); there is no separate serve/API warm-up step before final sizing. Compare the memory monitor's `NCCL communicators` item with the option off and on (`TLLM_MEM_MONITOR=1`), using `TLLM_MEM_MONITOR_INTERVAL` for later reports if the first eager ReduceScatter happens after startup.
 
