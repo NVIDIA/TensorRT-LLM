@@ -31,7 +31,17 @@ import torch
 
 from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
+from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.recurrent_layout import (
+    resolve_recurrent_layout,
+)
 from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp, DataType
+from tensorrt_llm._torch.recurrent_state_spec import (
+    LayerKind,
+    LayerStateSpec,
+    PlaneShard,
+    RecurrentStateSpec,
+    StatePlaneSpec,
+)
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BufferConfig, DataRole, LayerId
@@ -74,6 +84,52 @@ class _UndeclaredAnchorManager(_WindowStateManager):
     """Names an anchor that no recurrent layer declares."""
 
     _state_anchor_role = DataRole("test_undeclared")
+
+
+@pytest.mark.cpu_only
+def test_heterogeneous_window_layout() -> None:
+    window = StatePlaneSpec(_WINDOW_ROLE, tuple(_WINDOW_SHAPE), torch.bfloat16)
+    aux = StatePlaneSpec(_AUX_ROLE, tuple(_WINDOW_SHAPE), torch.bfloat16)
+    split = StatePlaneSpec(_WINDOW_ROLE, (2, 8), torch.float32, PlaneShard(axis=1))
+    spec = RecurrentStateSpec(
+        (
+            LayerStateSpec(LayerKind.RECURRENT, (window, aux)),
+            LayerStateSpec(LayerKind.NONE),
+            LayerStateSpec(LayerKind.RECURRENT, (split,)),
+        )
+    )
+    local = resolve_recurrent_layout(spec, Mapping(world_size=2, tp_size=2), max_batch_size=1)
+    assert local.pp_layers == (0, 2)
+    manager = object.__new__(_WindowStateManager)
+    configs = manager._get_recurrent_buffer_configs(0)
+    assert {role: plane.bytes_per_slot for role, plane in local.planes[0].items()} == {
+        config.role: config.size for config in configs
+    }
+    assert set(local.planes[2]) == {_WINDOW_ROLE}
+    plane = local.planes[2][_WINDOW_ROLE]
+    assert plane.local_layer_id == 1
+    assert plane.shape == plane.logical_shape == (2, 4)
+    assert plane.shard == PlaneShard(axis=1)
+    assert local.bytes_per_slot == sum(config.size for config in configs) + 2 * 4 * 4
+
+
+@pytest.mark.cpu_only
+def test_replicated_aux_cost_only_on_owning_pipeline_stage() -> None:
+    window = StatePlaneSpec(_WINDOW_ROLE, tuple(_WINDOW_SHAPE), torch.bfloat16)
+    aux = StatePlaneSpec(_AUX_ROLE, (8,), torch.int64)
+    empty = LayerStateSpec(LayerKind.NONE)
+    base = RecurrentStateSpec((LayerStateSpec(LayerKind.RECURRENT, (window,)), empty))
+    extra = RecurrentStateSpec((LayerStateSpec(LayerKind.RECURRENT, (window, aux)), empty))
+    for rank in range(4):
+        mapping = Mapping(world_size=4, rank=rank, pp_size=2, tp_size=2)
+        before = resolve_recurrent_layout(base, mapping, max_batch_size=1)
+        after = resolve_recurrent_layout(extra, mapping, max_batch_size=1)
+        if mapping.pp_rank == 0:
+            assert after.planes[0][_AUX_ROLE].shape == (8,)
+            assert after.bytes_per_slot - before.bytes_per_slot == 64
+        else:
+            assert not after.pp_layers
+            assert after.bytes_per_slot == before.bytes_per_slot == 0
 
 
 def _build(
