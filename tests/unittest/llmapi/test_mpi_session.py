@@ -243,40 +243,54 @@ def test_mpi_pool_session_forwards_current_rendezvous(monkeypatch):
 
 
 _STALE_SPAWN_ENV = "TLLM_TEST_STALE_SPAWN_ENV"
-_STALE_SPAWN_SCRIPT = f"""
+_STALE_SPAWN_SCRIPT = """
 import json
 import os
 import sys
-import tempfile
 from pathlib import Path
 
 from tensorrt_llm.executor.mpi_session import MpiPoolSession
+
+env_name = sys.argv[2]
+first_value = sys.argv[3]
+second_value = sys.argv[4]
 
 
 def spawn_and_read():
     session = MpiPoolSession(n_workers=1)
     try:
-        return session.submit_sync(os.getenv, {_STALE_SPAWN_ENV!r})[0]
+        return session.submit_sync(os.getenv, env_name)[0]
     finally:
         session.shutdown()
 
 
-os.environ[{_STALE_SPAWN_ENV!r}] = "1"
+os.environ[env_name] = first_value
 while_set = spawn_and_read()
-del os.environ[{_STALE_SPAWN_ENV!r}]
-Path(sys.argv[1]).write_text(json.dumps([while_set, spawn_and_read()]))
+del os.environ[env_name]
+after_unset = spawn_and_read()
+os.environ[env_name] = second_value
+after_reset = spawn_and_read()
+Path(sys.argv[1]).write_text(json.dumps([while_set, after_unset, after_reset]))
 """
 
 
 @pytest.mark.cpu_only
 @pytest.mark.skipif(not ENABLE_MULTI_DEVICE, reason="multi-device required")
+@pytest.mark.parametrize(
+    "env_name, first_value, second_value",
+    [
+        (_STALE_SPAWN_ENV, "1", "2"),
+        ("OVERRIDE_QUANT_ALGO", "NVFP4_PLUS", "W4A8_MXFP4_MXFP8"),
+    ],
+)
 def test_mpi_pool_session_does_not_resurrect_unset_forwarded_env(
-        tmp_path: Path) -> None:
+        tmp_path: Path, env_name: str, first_value: str,
+        second_value: str) -> None:
     # A singleton's MPI runtime is forked at the process's first spawn and
     # launches every later worker with that environment, so a fresh process
     # is needed to make the first spawn happen while the variable is set.
     env, _ = split_mpi_env()
-    env.pop(_STALE_SPAWN_ENV, None)
+    env.pop(env_name, None)
     # Keep PMIX_HOSTNAME, which split_mpi_env() drops with the other PMIX_*
     # variables: it only overrides the hostname PMIx uses, and CI sets it on
     # pods whose names are too long for a singleton's MPI_Comm_spawn.
@@ -284,12 +298,20 @@ def test_mpi_pool_session_does_not_resurrect_unset_forwarded_env(
         env["PMIX_HOSTNAME"] = os.environ["PMIX_HOSTNAME"]
     worker_env = tmp_path / "worker_env.json"
     check_output(
-        [sys.executable, "-c", _STALE_SPAWN_SCRIPT,
-         str(worker_env)],
+        [
+            sys.executable,
+            "-c",
+            _STALE_SPAWN_SCRIPT,
+            str(worker_env),
+            env_name,
+            first_value,
+            second_value,
+        ],
         timeout=300,
         env=env,
     )
-    assert json.loads(worker_env.read_text()) == ["1", None]
+    assert json.loads(
+        worker_env.read_text()) == [first_value, None, second_value]
 
 
 def flashinfer_environment_probe():

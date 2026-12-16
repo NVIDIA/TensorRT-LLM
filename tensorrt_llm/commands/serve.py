@@ -1564,7 +1564,21 @@ def launch_visual_gen_server(
     "the corresponding loader. The keys format and device are unsupported. "
     "Example: '{\"video\": {\"extract_audio\": true, "
     "\"num_frames\": 16}}' to enable audio extraction from "
-    "video files.",
+    "video files. Video key enable_fast_seek (default false): jump to the "
+    "keyframe before each sampled frame instead of decoding every frame. "
+    "Faster when a long video is sampled sparsely. Enable only for trusted "
+    "inputs: a crafted file can make each jump decode most of the file "
+    "again. A seek does not see a parameter-set change in a sample that is "
+    "not a keyframe, so such a stream can return other pixels than an "
+    "in-order decode. Requests cannot set it. A server keys the KV cache "
+    "and encoder outputs it computes from frames decoded through fast seek "
+    "apart from those of an in-order decode. A generation-first "
+    "disaggregated deployment stores context KV under the generation "
+    "server's key, so its context and generation servers must decode "
+    "videos alike: the same enable_fast_seek and "
+    "OPENCV_FFMPEG_CAPTURE_OPTIONS and one OpenCV build. To change the "
+    "setting, restart the context servers first and the generation "
+    "servers last.",
     status="prototype")
 @stability_option("--video_pruning_rate",
                   type=float,
@@ -3319,12 +3333,14 @@ def _serve_coordinator_and_fleet(disagg_cfg, config_file,
 
         async def _serve_and_monitor():
             server_task = asyncio.create_task(
-                CoordinatorServer(coordinator)(
-                    public_host,
-                    coord_port,
-                    uds=coord_uds,
-                    keep_alive_timeout=disagg_cfg.server_keep_alive_timeout,
-                    sockets=[coord_socket]))
+                CoordinatorServer(
+                    coordinator,
+                    request_auth_key=disagg_cfg.internal_request_auth_key)(
+                        public_host,
+                        coord_port,
+                        uds=coord_uds,
+                        keep_alive_timeout=disagg_cfg.server_keep_alive_timeout,
+                        sockets=[coord_socket]))
 
             async def _monitor_fleet():
                 while True:
