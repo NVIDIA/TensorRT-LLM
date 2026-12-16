@@ -1157,19 +1157,11 @@ def block_select_(
     if publication is not None:
         _check_publication(publication, rows, width, publish_k)
     if backend == "sm103":
-        positions, ids, counts = (
+        pos, ids, counts = (
             publication if publication is not None and publish_k > 0 else (None, None, None)
         )
         torch.ops.trtllm.csa2_block_select_sm103(
-            logits,
-            block_max32,
-            valid,
-            visible,
-            output,
-            positions,
-            ids,
-            counts,
-            get_env_enable_pdl(),
+            logits, block_max32, valid, visible, output, pos, ids, counts, get_env_enable_pdl()
         )
     else:
         tensors = (logits, block_max32, valid, visible, output, publication)
