@@ -16,6 +16,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.attention.backends.fmha.fallback import FallbackFmha
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import archs
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.qsa_paged_kv_store_nvfp4 import (
     qsa_paged_kv_store_nvfp4,
     qsa_paged_kv_store_nvfp4_sm90,
@@ -24,12 +25,16 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.qsa_
 __extra_import_path__ = ["../../../.."]
 from _validating import certifying, validating  # noqa: E402,F401
 
-assert torch.cuda.is_available(), "qsa_paged_kv_store_nvfp4 requires a CUDA device"
+if not torch.cuda.is_available() or not archs.served(torch.cuda.get_device_capability()):
+    pytest.skip(
+        f"qsa_paged_kv_store_nvfp4 requires a {archs.served_names()} CUDA device",
+        allow_module_level=True,
+    )
 
 DEV = "cuda"
 op = (
     qsa_paged_kv_store_nvfp4
-    if torch.cuda.get_device_capability()[0] >= 10
+    if archs.sm10x_served(torch.cuda.get_device_capability())
     else qsa_paged_kv_store_nvfp4_sm90
 )
 DATA_FILL, SCALE_FILL = 0xA5, 0x5A

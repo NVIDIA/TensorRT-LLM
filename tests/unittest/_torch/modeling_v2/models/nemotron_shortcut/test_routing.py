@@ -1272,6 +1272,51 @@ def test_sm90_tp8_mpi_orchestrator_admission(monkeypatch: pytest.MonkeyPatch) ->
     assert cls_pp2.__module__.split(".")[-2] == "bf16__sm_90__default"
 
 
+@pytest.mark.parametrize(
+    "quant,world,moe_tp,pp_size",
+    [
+        (None, 8, 2, 1),
+        (None, 16, 2, 2),
+        (QuantAlgo.MXFP8, 4, 2, 1),
+        (QuantAlgo.MXFP8, 8, 2, 1),
+        (QuantAlgo.MIXED_PRECISION, 4, 2, 1),
+        (QuantAlgo.MIXED_PRECISION, 8, 2, 1),
+    ],
+    ids=["bf16-tp8", "bf16-pp2-tp8", "mxfp8-tp4", "mxfp8-tp8", "nvfp4-tp4", "nvfp4-tp8"],
+)
+def test_sm90_rejects_return_routed_experts(
+    quant: QuantAlgo | None, world: int, moe_tp: int, pp_size: int
+) -> None:
+    mutate = (
+        (
+            lambda model: setattr(
+                model,
+                "mapping",
+                Mapping(
+                    world_size=16,
+                    tp_size=8,
+                    pp_size=2,
+                    moe_tp_size=2,
+                    moe_ep_size=4,
+                    gpus_per_node=8,
+                ),
+            )
+        )
+        if pp_size == 2
+        else None
+    )
+    with pytest.raises(NoTarget, match="enable_return_routed_experts=True"):
+        _route(
+            quant,
+            8 if pp_size == 2 else world,
+            moe_tp,
+            capability=(9, 0),
+            gpus_per_node=8,
+            enable_return_routed_experts=True,
+            mutate=mutate,
+        )
+
+
 def test_rejects_non_covering_static_expert_placement():
     slots = MoeLoadBalancerConfig(num_slots=8, layer_updates_per_iter=0)
     with pytest.raises(NoTarget, match="must cover every logical expert"):
