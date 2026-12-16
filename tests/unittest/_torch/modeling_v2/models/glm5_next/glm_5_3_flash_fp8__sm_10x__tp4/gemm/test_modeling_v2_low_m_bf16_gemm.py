@@ -116,6 +116,39 @@ def test_misaligned_operand_takes_cublas() -> None:
     _compare(op(shifted, weight), op.reference(x, weight.detach()))
 
 
+def _record_compiles(monkeypatch: pytest.MonkeyPatch) -> list:
+    """Every CuTe DSL compile from here on: the kernels compile through ``cute.compile`` or
+    ``cute.experimental.compile``."""
+    import cutlass.cute as cute
+    from cutlass.cute import experimental as cute_ext
+
+    compiles = []
+    for module in (cute, cute_ext):
+
+        def record(*args, _compile=module.compile, **kwargs):
+            compiles.append(args[0] if args else None)
+            return _compile(*args, **kwargs)
+
+        monkeypatch.setattr(module, "compile", record)
+    return compiles
+
+
+@pytest.mark.parametrize("shape", sorted(_TABLE), ids=lambda s: f"{s[0]}x{s[1]}")
+def test_precompile_leaves_no_row_count_to_compile(
+    shape: tuple[int, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After ``precompile`` of a weight no row count compiles a kernel: context chunks and the
+    draft passes of mixed steps reach row counts that the warmup's decode graphs do not."""
+    n, k = shape
+    _, weight = _build(1, n, k, seed=3)
+    assert op.precompile([weight, weight.detach()]) == 1
+    compiles = _record_compiles(monkeypatch)
+    for m in range(1, _max_m(n, k) + 1):
+        op(torch.randn(m, k, device="cuda").to(torch.bfloat16), weight)
+    torch.cuda.synchronize()
+    assert compiles == []
+
+
 #: Calls the GB300 table runs on each kind of kernel: TGV, chunked split-K, warp split-K, direct.
 _GRAPH_CALLS = ((48, 6144, 4096), (96, 272, 4096), (4, 4096, 2048), (4, 272, 4096))
 

@@ -203,3 +203,21 @@ def test_splitk_cuda_graph_capture_and_replay() -> None:
     graph.replay()
     torch.cuda.synchronize()
     _compare(out, op.reference(mat_a, mat_b, None, torch.float32))
+
+
+@needs_splitk
+def test_precompile_leaves_no_row_count_to_compile() -> None:
+    """``precompile`` compiles the split-K kernel the router takes at every row count, so no step
+    of 1 to 129 rows compiles one."""
+    from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.kernels.gemm import (  # noqa: E501
+        splitk_chunked,
+    )
+
+    _, mat_b = _build(dict(rows=1, **GLM_ROUTER), seed=41)
+    assert op.precompile(mat_b) == len(SPLITK_ROWS)
+    compiled = splitk_chunked._compiled.cache_info().currsize
+    for rows in range(1, SPLITK_ROWS[-1] + 2):
+        mat_a, _ = _build(dict(rows=rows, **GLM_ROUTER), seed=rows)
+        op(mat_a, mat_b, None, torch.float32)
+    torch.cuda.synchronize()
+    assert splitk_chunked._compiled.cache_info().currsize == compiled

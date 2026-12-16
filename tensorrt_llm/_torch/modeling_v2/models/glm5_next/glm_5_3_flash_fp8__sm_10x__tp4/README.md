@@ -185,8 +185,10 @@ MLA projections take their dequantized BF16 copies up to 128 rows instead of qua
 activations to FP8. The router logits of 12 to 128 rows come from the cluster split-K kernel with
 an FP32 output, one tactic for every row count, so a row's logits do not depend on the other
 rows of the step. Every kernel accumulates BF16 products in FP32; they sum in other orders than
-the kernels they replace, so greedy outputs can change. `TRTLLM_GLM53_GB300_GEMMS=0` keeps a
-GB300 on the B200 choices.
+the kernels they replace, so greedy outputs can change. The kernels these GEMMs and the router
+take at any row count compile at load (`precompile_gemms`): context chunks and the draft passes
+of mixed steps reach row counts that the decode graphs of the warmup do not.
+`TRTLLM_GLM53_GB300_GEMMS=0` keeps a GB300 on the B200 choices.
 
 ## KDA MTP verify
 

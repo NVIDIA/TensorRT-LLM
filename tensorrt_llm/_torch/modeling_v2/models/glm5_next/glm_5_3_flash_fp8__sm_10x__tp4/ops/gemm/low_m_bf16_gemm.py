@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import functools
 import os
-from typing import Dict, Optional, Tuple
+from typing import Dict, Iterable, Optional, Tuple
 
 import torch
 
@@ -313,11 +313,11 @@ class LowMBf16Gemm(OpWrapper):
 
     note = """
     The first call of a (kernel, tactic) compiles the CuTe DSL kernel (the direct kernel per
-    row tile as well), which takes up to seconds; the engine's warmup makes those calls before
-    CUDA-graph capture. The output is allocated per call, which inside a capture is the graph
-    pool's stable address. PDL follows ``TRTLLM_ENABLE_PDL``. The table is the device's: sm_100
-    and sm_103 have their own (``TRTLLM_GLM53_GB300_GEMMS=0`` gives sm_103 the sm_100 one); other
-    devices take cuBLAS.
+    row tile as well), which takes up to seconds; ``precompile`` makes those calls for the
+    model's weights at load, so no context chunk or draft pass compiles one while serving. The
+    output is allocated per call, which inside a capture is the graph pool's stable address.
+    PDL follows ``TRTLLM_ENABLE_PDL``. The table is the device's: sm_100 and sm_103 have their
+    own (``TRTLLM_GLM53_GB300_GEMMS=0`` gives sm_103 the sm_100 one); other devices take cuBLAS.
     """
 
     def __call__(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -336,6 +336,26 @@ class LowMBf16Gemm(OpWrapper):
         if choice is None:
             return torch.nn.functional.linear(x, weight)
         return _launch(*choice, x, weight)
+
+    def precompile(self, weights: Iterable[torch.Tensor]) -> int:
+        """Compile every kernel this op launches for the shapes of ``weights``: one call on zeros per
+        row count up to the last M of each shape's table row, since the direct kernel compiles per
+        row tile and the others per tactic. Returns the number of shapes; run it outside CUDA-graph
+        capture."""
+        table = _device_table()
+        done = set()
+        for weight in weights:
+            n, k = weight.shape
+            rows = max((bound for bound, _, _ in table.get((n, k), ())), default=0)
+            if rows == 0 or (n, k, weight.device) in done:
+                continue
+            done.add((n, k, weight.device))
+            x = torch.zeros((rows, k), dtype=weight.dtype, device=weight.device)
+            for m in range(1, rows + 1):
+                self(x[:m], weight)
+        if done:
+            torch.cuda.synchronize()
+        return len(done)
 
     def reference(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         with true_fp32_matmul():

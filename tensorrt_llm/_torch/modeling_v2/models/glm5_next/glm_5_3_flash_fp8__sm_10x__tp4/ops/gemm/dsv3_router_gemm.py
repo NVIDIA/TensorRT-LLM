@@ -107,11 +107,10 @@ class Dsv3RouterGemm(OpWrapper):
     `(4096, 288)` instantiation is GLM-5.3-Flash's. Above 16 rows, or for any other shape,
     dtype, output dtype or a bias, the op runs cuBLASLt instead -- slower at small M, and
     accumulated on the tensor cores. The split-K kernel (CuTe DSL, FlashInfer's cluster
-    split-K GEMM) compiles on its first call, which the engine's warmup makes before CUDA-graph
-    capture; it is launched with PDL as `TRTLLM_ENABLE_PDL` says and reads the weight before
-    its dependency wait. The kernels' logits are not bitwise equal; all stay within a few
-    times 1e-5 of the row scale (the test's band), far below what a bf16 rounding of the
-    logits would move.
+    split-K GEMM) compiles on its first call, which `precompile` makes at load; it is launched
+    with PDL as `TRTLLM_ENABLE_PDL` says and reads the weight before its dependency wait. The
+    kernels' logits are not bitwise equal; all stay within a few times 1e-5 of the row scale
+    (the test's band), far below what a bf16 rounding of the logits would move.
 
     Layout handling is the op's own and loud: `mat_a` must have a unit column stride and
     `mat_b` a unit row stride (it raises otherwise); an operand with padded rows or a
@@ -145,6 +144,22 @@ class Dsv3RouterGemm(OpWrapper):
                 mat_a, mat_b.detach(), out, get_env_enable_pdl(), SPLITK_CONFIG
             )
         return torch.ops.trtllm.dsv3_router_gemm_op(mat_a, mat_b, bias, out_dtype)
+
+    def precompile(self, mat_b: torch.Tensor) -> int:
+        """Compile the split-K kernel for the router weight's `.t()` `mat_b`: one FP32-out call on
+        zeros per row count of `SPLITK_ROWS` that takes it. Returns the number of such calls; run
+        it outside CUDA-graph capture."""
+        rows = torch.zeros(
+            (SPLITK_ROWS[-1], mat_b.shape[0]), dtype=mat_b.dtype, device=mat_b.device
+        )
+        calls = 0
+        for m in SPLITK_ROWS:
+            if splitk_router(rows[:m], mat_b, None, torch.float32):
+                self(rows[:m], mat_b, None, torch.float32)
+                calls += 1
+        if calls:
+            torch.cuda.synchronize()
+        return calls
 
     def reference(
         self,

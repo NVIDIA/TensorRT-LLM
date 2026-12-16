@@ -81,6 +81,7 @@ from .ops.comm.sp_collectives import (
     sp_reducescatter,
     sp_vocab_allgather,
 )
+from .ops.gemm.dsv3_router_gemm import dsv3_router_gemm
 from .ops.gemm.fp8_head_gemm import MAX_ROWS as _FP8_HEAD_MAX_ROWS
 from .ops.gemm.fp8_head_gemm import fp8_head_gemm
 from .ops.gemm.low_m_bf16_gemm import low_m_bf16_gemm
@@ -682,11 +683,17 @@ def _linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return low_m_bf16_gemm(rows, weight).view(*x.shape[:-1], -1)
 
 
+def _bf16_head(lm_head: nn.Module) -> bool:
+    """Whether the head's logits keep its weight's dtype (BF16, on ``_linear``) rather than the
+    FP32 accumulator of ``lm_head_output_dtype: float32``."""
+    return getattr(lm_head, "output_dtype", None) in (None, lm_head.weight.dtype)
+
+
 def _head_logits(x: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
     """This rank's vocabulary shard of the logits of ``x`` in the head's output dtype. A BF16
     head runs ``_linear``; with ``lm_head_output_dtype: float32`` the shell head's GEMM stores
     the FP32 accumulator, so the logits are never rounded to BF16."""
-    if getattr(lm_head, "output_dtype", None) in (None, lm_head.weight.dtype):
+    if _bf16_head(lm_head):
         return _linear(x, lm_head.weight)
     return lm_head.local_logits(x)
 
@@ -850,6 +857,38 @@ class Glm53FlashFp8Sm10xTp4Core(DecoderModel):
             config = self.model_config
             rows = max([config.max_batch_size or 0, *config.cuda_graph_batch_sizes])
             fp8_head_gemm.precompile(*self.draft_head, rows or _FP8_HEAD_MAX_ROWS)
+
+    @torch.no_grad()
+    def precompile_gemms(self, lm_head_weight: Optional[torch.Tensor]) -> None:
+        """Compile the kernels of the small-M BF16 GEMMs and of the router GEMM for every row
+        count their tables give a kernel: context chunks and the draft passes of mixed steps reach
+        row counts that the warmup's decode graphs do not. ``lm_head_weight`` is a BF16 head's
+        weight, or None."""
+        weights = [] if lm_head_weight is None else [lm_head_weight]
+        routers = []
+        parts = [(layer.attention, layer.mlp) for layer in self.layers]
+        if self.mtp is not None:
+            parts.append((self.mtp.attention, self.mtp.mlp))
+            weights.append(self.mtp.w.eh_proj)
+        for attention, mlp in parts:
+            if isinstance(attention, KdaLayer):
+                kda = attention.w
+                weights += [kda.proj, kda.qkv, kda.fa_ga_b, kda.o_proj]
+            else:
+                mla = attention.w
+                weights += [
+                    mla.inputs_bf16,
+                    mla.qkv_a_bf16,
+                    mla.index_kgw,
+                    mla.index_q,
+                    mla.q_b_bf16,
+                    mla.o_bf16,
+                ]
+            if isinstance(mlp, MoeLayer):
+                routers.append(mlp.w.router)
+        low_m_bf16_gemm.precompile(weights)
+        if routers:
+            dsv3_router_gemm.precompile(routers[0].t())
 
     def select_target(self, attn_metadata: AttentionMetadata) -> "PrefillTarget | DecodeTarget":
         """A step with any context row is the prefill target's (mixed steps included); a
@@ -1180,6 +1219,7 @@ class ModelingV2Glm53FlashFp8Sm10xTp4(
             self._head = _VocabParallelHead(self.lm_head, self.model.comm)
             if self.model.use_rejection_sampling:
                 self.spec_worker.enable_draft_logits_gather_op(self.model.comm.gather_vocab)
+            self.model.precompile_gemms(self.lm_head.weight if _bf16_head(self.lm_head) else None)
 
     # -- forward -------------------------------------------------------------------------
 
