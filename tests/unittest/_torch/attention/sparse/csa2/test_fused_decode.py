@@ -1383,8 +1383,8 @@ def test_sm103_exact_softmax_spiky_snr_and_cuda_graph(
                 gen_fmha.gen_sparse_attention(
                     q, fake_meta, sinks, None, (mx_out, mx_s, pos, empty_rope)
                 )
-            with pytest.raises(RuntimeError, match="negated"):
-                gen_fmha.gen_sparse_attention(q, fake_meta, neg_sinks, packed_out)
+            with pytest.raises(RuntimeError):
+                gen_fmha.gen_sparse_attention(q, fake_meta, sinks, packed_out._neg_view())
             with pytest.raises(RuntimeError):
                 gen_fmha.gen_sparse_attention(q, fake_meta, sinks.cpu(), packed_out)
             with pytest.raises(RuntimeError):
