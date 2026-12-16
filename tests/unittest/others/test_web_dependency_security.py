@@ -13,11 +13,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import sys
 from pathlib import Path
 
 import pytest
 from packaging.requirements import Requirement
+from packaging.specifiers import SpecifierSet
+from packaging.utils import canonicalize_name
 from packaging.version import Version
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
 
 pytestmark = pytest.mark.cpu_only
 
@@ -74,3 +82,69 @@ def test_openai_floor_is_at_least_1_108_1() -> None:
 
     assert _minimum_version(openai) >= Version("1.108.1")
     assert Version("1.108.0") not in openai.specifier
+
+
+def test_gitpython_constraint_floor() -> None:
+    gitpython = _requirement("gitpython", "constraints.txt")
+
+    assert gitpython.marker is None
+    assert _minimum_version(gitpython) >= Version("3.2.1")
+    assert Version("3.1.55") not in gitpython.specifier
+    assert Version("3.2.0") not in gitpython.specifier
+
+
+def test_uvicorn_security_floor() -> None:
+    uvicorn = _requirement("uvicorn")
+
+    assert uvicorn.marker is None
+    assert _minimum_version(uvicorn) >= Version("0.41.0")
+    assert Version("0.3.2") not in uvicorn.specifier
+    assert Version("0.40.0") not in uvicorn.specifier
+
+
+def test_mcp_server_web_security_floors() -> None:
+    mcp_manifests = sorted(
+        (REPO_ROOT / "examples" / "scaffolding" / "mcp").glob("*/pyproject.toml")
+    )
+    assert mcp_manifests, "Expected standalone MCP server manifests"
+
+    for manifest in mcp_manifests:
+        project = tomllib.loads(manifest.read_text())["project"]
+        requires_python = SpecifierSet(project.get("requires-python", ""))
+        requirements = [Requirement(dep) for dep in project.get("dependencies", [])]
+
+        uvicorn_reqs = [req for req in requirements if canonicalize_name(req.name) == "uvicorn"]
+        assert uvicorn_reqs, f"Missing uvicorn requirement in {manifest}"
+        for py_ver in ("3.10", "3.11", "3.12", "3.14"):
+            if Version(py_ver) not in requires_python:
+                continue
+            matched_uvicorn = [
+                req
+                for req in uvicorn_reqs
+                if req.marker is None or req.marker.evaluate({"python_version": py_ver})
+            ]
+            assert matched_uvicorn, f"Missing uvicorn floor for Python {py_ver} in {manifest}"
+            assert all(
+                _minimum_version(req) >= Version("0.41.0")
+                and Version("0.3.2") not in req.specifier
+                and Version("0.40.0") not in req.specifier
+                for req in matched_uvicorn
+            ), f"Uvicorn floor too low for Python {py_ver} in {manifest}"
+
+            starlette_reqs = [
+                req for req in requirements if canonicalize_name(req.name) == "starlette"
+            ]
+            matched_starlette = [
+                req
+                for req in starlette_reqs
+                if req.marker is None or req.marker.evaluate({"python_version": py_ver})
+            ]
+            assert matched_starlette, f"Missing starlette floor for Python {py_ver} in {manifest}"
+            expected_starlette = (
+                Version("1.3.1") if Version(py_ver) < Version("3.11") else Version("1.10.0")
+            )
+            assert all(
+                _minimum_version(req) >= expected_starlette
+                and Version("0.50.0") not in req.specifier
+                for req in matched_starlette
+            ), f"Starlette floor too low for Python {py_ver} in {manifest}"
