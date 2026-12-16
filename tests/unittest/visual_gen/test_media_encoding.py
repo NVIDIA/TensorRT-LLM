@@ -7,6 +7,7 @@ Exercises real PNG round-trips, ``video_to_bytes``, the path-based
 """
 
 import hashlib
+import os
 import signal
 import subprocess
 import sys
@@ -425,15 +426,17 @@ class _FakeFfmpeg:
     ) -> "_FakeFfmpeg":
         """Run ``encode_video`` with this in the place of ffmpeg.
 
-        Keeps the command line, with the temporary directory of the audio file taken out, and
-        the bytes of that audio file as they were when the process was started.
+        Begins the file it is told to write, as ffmpeg does. Keeps the rest of the command line,
+        with the temporary directory of the audio file taken out, and the bytes of that audio
+        file as they were when the process was started.
         """
 
         def popen(cmd: List[str], **kwargs: int) -> "_FakeFfmpeg":
             self.on_start()
             audio_paths = [arg for arg in cmd if arg.endswith("audio.wav")]
             self.wav = Path(audio_paths[0]).read_bytes() if audio_paths else None
-            self.cmd = ["audio.wav" if arg in audio_paths else arg for arg in cmd]
+            Path(cmd[-1]).write_bytes(b"not a video yet")
+            self.cmd = ["audio.wav" if arg in audio_paths else arg for arg in cmd[:-1]]
             return self
 
         with (
@@ -600,6 +603,7 @@ def test_ffmpeg_failure_raises_in_either_pipe_mode(
 ) -> None:
     """A path ffmpeg cannot write to fails the encode with ffmpeg's message; nothing hangs.
 
+    The directory is missing, so ffmpeg is given the path itself and its message names it.
     The clip is larger than the pipe, so ffmpeg exits while frames are still being written:
     the write that then fails is left to ffmpeg's exit status and stderr. The stand-in ends
     the same way, so that this is also checked where ffmpeg is not installed.
@@ -613,9 +617,34 @@ def test_ffmpeg_failure_raises_in_either_pipe_mode(
     _fit_frames_in_a_group(monkeypatch, video, 2)
     target = tmp_path / "missing-directory" / "out.mp4"
     encoder = encoding._FfmpegCliEncoder()
-    with pytest.raises(RuntimeError, match=r"(?s)ffmpeg encoding failed: .*missing-directory"):
+    message = r"(?s)ffmpeg encoding failed: .*/missing-directory/out\.mp4"
+    with pytest.raises(RuntimeError, match=message):
         _call_within(_TIMEOUT_S, lambda: encoder.encode_video(video, str(target), _FRAME_RATE))
     assert not target.exists()
+
+
+@pytest.mark.parametrize("place", ["read-only-directory", "read-only-file", "named-pipe"])
+def test_ffmpeg_writes_in_place_where_the_output_cannot_be_replaced(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, place: str
+) -> None:
+    """The output path itself is given to ffmpeg; the stand-in names it in its message.
+
+    What is at that path stays there when the save fails.
+    """
+    _stand_in_for_ffmpeg(monkeypatch, _FAILING_CHILD)
+    target = tmp_path / place / "out.mp4"
+    target.parent.mkdir()
+    if place == "named-pipe":
+        os.mkfifo(target)
+    elif os.geteuid() == 0:
+        pytest.skip("root may write where the permission bits say no")
+    elif place == "read-only-file":
+        target.touch(mode=0o400)
+    else:
+        target.parent.chmod(0o500)
+    with pytest.raises(RuntimeError, match=rf"failed: .*/{place}/out\.mp4: cannot write"):
+        encoding._FfmpegCliEncoder().encode_video(_clip(), str(target), _FRAME_RATE)
+    assert place == "read-only-directory" or target.exists()
 
 
 _NOISY_CHILD = """
@@ -657,7 +686,7 @@ def test_chunked_pipe_drains_the_child_output_while_it_writes(
 def test_chunked_pipe_kills_ffmpeg_when_the_frames_run_out(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """The error reaches the caller, and a file that ffmpeg did not touch stays where it is."""
+    """The error reaches the caller; the file ffmpeg had begun goes, an earlier video stays."""
     monkeypatch.setenv(encoding._PIPE_MODE_ENV, "chunked")
     video = _clip()
     _fit_frames_in_a_group(monkeypatch, video, 2)
@@ -671,12 +700,29 @@ def test_chunked_pipe_kills_ffmpeg_when_the_frames_run_out(
     assert len(process.received) < video.numel()
     assert process.stdin.closed and process.stdout.closed and process.stderr.closed
     assert target.read_bytes() == b"an earlier video"
+    assert list(tmp_path.iterdir()) == [target]
 
 
-# Stands in for an ffmpeg that has begun the output: it writes there, then reads the frames.
+def test_serial_pipe_removes_what_ffmpeg_wrote_when_interrupted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An interrupt while ffmpeg takes the clip leaves an earlier video as it was."""
+    monkeypatch.setenv(encoding._PIPE_MODE_ENV, "serial")
+    target = tmp_path / "out.mp4"
+    target.write_bytes(b"an earlier video")
+    process = _FakeFfmpeg()
+    process.communicate = mock.Mock(side_effect=KeyboardInterrupt)
+    with pytest.raises(KeyboardInterrupt):
+        process.encode(_clip(), target)
+    assert target.read_bytes() == b"an earlier video"
+    assert list(tmp_path.iterdir()) == [target]
+
+
+# Stands in for an ffmpeg that has begun the output: it creates the file, which must not be
+# there yet, writes to it, then reads the frames.
 _WRITING_CHILD = """
 import sys
-with open(sys.argv[-1], "wb", buffering=0) as output:
+with open(sys.argv[-1], "xb", buffering=0) as output:
     output.write(b"not a video yet")
     sys.stdin.buffer.read()
 """
@@ -686,7 +732,7 @@ with open(sys.argv[-1], "wb", buffering=0) as output:
 def test_chunked_pipe_removes_what_ffmpeg_wrote_when_the_frames_run_out(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stand_in: bool
 ) -> None:
-    """The file ffmpeg had begun is removed, here an earlier file that the output path links to.
+    """The file ffmpeg had begun is removed; the earlier video the output path links to stays.
 
     The stand-in begins the file as ffmpeg does, so that this is also checked where ffmpeg is
     not installed.
@@ -696,14 +742,14 @@ def test_chunked_pipe_removes_what_ffmpeg_wrote_when_the_frames_run_out(
     elif not encoding._check_ffmpeg_available():
         pytest.skip("ffmpeg is required to see what it leaves")
     monkeypatch.setenv(encoding._PIPE_MODE_ENV, "chunked")
-    written = tmp_path / "written.mp4"
-    written.write_bytes(b"an earlier video")
+    earlier = tmp_path / "earlier.mp4"
+    earlier.write_bytes(b"an earlier video")
     target = tmp_path / "out.mp4"
-    target.symlink_to(written)
+    target.symlink_to(earlier)
 
     def wait_until_ffmpeg_has_begun_the_file() -> None:
         deadline = time.monotonic() + _TIMEOUT_S
-        while written.read_bytes() == b"an earlier video":
+        while len(list(tmp_path.iterdir())) == 2:
             if time.monotonic() > deadline:
                 raise RuntimeError("ffmpeg did not open the output file")
             time.sleep(0.01)
@@ -716,7 +762,64 @@ def test_chunked_pipe_removes_what_ffmpeg_wrote_when_the_frames_run_out(
     encoder = encoding._FfmpegCliEncoder()
     with pytest.raises(RuntimeError, match="the frames ran out"):
         _call_within(_TIMEOUT_S, lambda: encoder.encode_video(video, str(target), _FRAME_RATE))
-    assert not written.exists()
+    assert target.is_symlink() and earlier.read_bytes() == b"an earlier video"
+    assert sorted(tmp_path.iterdir()) == [earlier, target]
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["saved", "failed"])
+@pytest.mark.parametrize("pipe_mode", ["serial", "chunked"])
+def test_output_is_replaced_only_when_ffmpeg_succeeds(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, pipe_mode: str, fails: bool
+) -> None:
+    """The file ffmpeg writes is a hidden one beside the video the output path links to.
+
+    Its name takes the suffix from the output path, and of a long name only the beginning.
+    ffmpeg creates it for its owner alone. It takes the video's place and its permission bits,
+    here ones that a new file never has, but not its age, once ffmpeg has succeeded. If ffmpeg
+    fails, here with the mode and the name of its file as the message, the video stays as it
+    was. Either way the link stays and nothing else is left.
+    """
+    report = "import os; sys.exit(f'{os.stat(sys.argv[-1]).st_mode:o} {sys.argv[-1]}')"
+    _stand_in_for_ffmpeg(monkeypatch, _WRITING_CHILD + (report if fails else ""))
+    monkeypatch.setenv(encoding._PIPE_MODE_ENV, pipe_mode)
+    earlier = tmp_path / "store" / "blob"
+    earlier.parent.mkdir()
+    earlier.write_bytes(b"an earlier video")
+    earlier.chmod(0o700)
+    os.utime(earlier, (0, 0))
+    target = tmp_path / ("o" * 240 + ".mp4")
+    target.symlink_to(earlier)
+    encoder = encoding._FfmpegCliEncoder()
+    if fails:
+        message = r"failed: 100600 .*/store/\.o{32}\.\w+\.partial\.mp4$"
+        with pytest.raises(RuntimeError, match=message):
+            encoder.encode_video(_clip(), str(target), _FRAME_RATE)
+    else:
+        assert encoder.encode_video(_clip(), str(target), _FRAME_RATE) == str(target)
+    assert earlier.read_bytes() == (b"an earlier video" if fails else b"not a video yet")
+    assert earlier.stat().st_mode & 0o777 == 0o700
+    assert (earlier.stat().st_mtime == 0) == fails
+    assert target.is_symlink()
+    assert list(earlier.parent.iterdir()) == [earlier]
+
+
+@pytest.mark.parametrize("refused", ["chown", "replace"])
+def test_output_is_overwritten_where_it_cannot_be_replaced(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, refused: str
+) -> None:
+    """The save still succeeds, into the earlier file, and leaves nothing else.
+
+    Refused is what gives the new file the owner of another user's video, or the replace
+    itself, as for an output that is a mount point.
+    """
+    _stand_in_for_ffmpeg(monkeypatch, _WRITING_CHILD)
+    monkeypatch.setattr(encoding.os, refused, mock.Mock(side_effect=PermissionError))
+    target = tmp_path / "out.mp4"
+    target.write_bytes(b"an earlier video")
+    inode = target.stat().st_ino
+    encoding._FfmpegCliEncoder().encode_video(_clip(), str(target), _FRAME_RATE)
+    assert target.read_bytes() == b"not a video yet" and target.stat().st_ino == inode
+    assert list(tmp_path.iterdir()) == [target]
 
 
 def test_chunked_pipe_kills_ffmpeg_when_a_write_fails(
