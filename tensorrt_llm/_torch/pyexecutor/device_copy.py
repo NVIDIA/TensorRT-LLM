@@ -123,19 +123,15 @@ class CopySite(CopySiteEnum):
     ATTN_KV_LENS = ("attn.kv_lens", Direction.H2D)
     ATTN_PROMPT_LENS = ("attn.prompt_lens", Direction.H2D)
     CSA2_STEADY_TABLE_COLUMNS = ("csa2.steady_table_columns", Direction.H2D)
-    # Recurrent pool slots follow allocation order, metadata slots follow the forward's row order.
+    # Recurrent pool slots follow scheduled order, metadata slots follow forward order.
     RECURRENT_STATE_INDICES = ("recurrent.state_indices", Direction.H2D)
     RECURRENT_DUMMY_MASK = ("recurrent.dummy_mask", Direction.H2D)
     RECURRENT_REGION_INDICES = ("recurrent.region_indices", Direction.H2D)
     RECURRENT_METADATA_INDICES = ("recurrent.metadata_indices", Direction.H2D)
     RECURRENT_REPLAY_INDICES = ("recurrent.replay_indices", Direction.H2D)
     RECURRENT_HAS_INITIAL_STATES = ("recurrent.has_initial_states", Direction.H2D)
-    GDN_INFORWARD_SPLIT = ("recurrent.gdn_inforward_split", Direction.H2D)
-    KDA_SCHEDULE = ("recurrent.kda_schedule", Direction.H2D)
     RECURRENT_SLOT_IDS = ("recurrent.slot_ids", Direction.H2D)
-    KDA_SNAPSHOT = ("recurrent.kda_snapshot", Direction.H2D)
-    KDA_DRAFT_ACCEPTANCE = ("recurrent.kda_draft_acceptance", Direction.H2D)
-    KDA_SLOT_SEEDS = ("recurrent.kda_slot_seeds", Direction.H2D)
+    RECURRENT_SLOT_SEEDS = ("recurrent.slot_seeds", Direction.H2D)
     # SpecMetadata: the one-model speculative sampler's per-step Philox seeds and offsets (first read by the forward).
     SPEC_RNG_REQUEST_SEEDS = ("spec.rng_request_seeds", Direction.H2D)
     SPEC_RNG_REQUEST_OFFSETS = ("spec.rng_request_offsets", Direction.H2D)
@@ -915,12 +911,22 @@ def _check_unchanged_copy(
             f"{_site_name(site)}: unchanged=True during CUDA graph capture; a captured copy reruns on every "
             "replay, so it must be issued (and not recorded as skippable)"
         )
-    if CHECK_MODE and not (copier is not None and copier.writes_pending(dst)):
-        if not torch.equal(dst.cpu(), src.to(device="cpu", dtype=dst.dtype)):
-            raise RuntimeError(
-                f"{CHECK_ENV}: copy {_site_name(site)} was passed unchanged=True, but its destination holds other "
-                "values; something else writes this destination, or the owner's record is stale"
-            )
+    if CHECK_MODE:
+        _verify_upload(dst, src, copier, f"copy {_site_name(site)} was passed unchanged=True")
+
+
+def _verify_upload(
+    dst: torch.Tensor, src: torch.Tensor, copier: Optional[DeviceCopier], operation: str
+) -> None:
+    if copier is not None and copier.writes_pending(dst):
+        return
+    held = dst.cpu()
+    expected = src.to(device="cpu", dtype=dst.dtype)
+    if not torch.equal(held, expected):
+        raise RuntimeError(
+            f"{CHECK_ENV}: {operation}, but its destination holds other values. "
+            f"Held {held.flatten()[:16].tolist()}, expected {expected.flatten()[:16].tolist()}"
+        )
 
 
 def _fill_tail(
@@ -969,7 +975,11 @@ def current() -> Optional[DeviceCopier]:
 def upload(
     site: CopySiteEnum, values: Sequence[int], *, dtype: torch.dtype, device: torch.device
 ) -> torch.Tensor:
-    """Upload a one-shot vector whose storage belongs to this batch."""
+    """Build a vector of ``values`` with the requested ``dtype`` on ``device``.
+
+    A CPU destination returns the host tensor. For CUDA, a plan that merges
+    ``site`` makes the result readable only after the next copy barrier.
+    """
     host = torch.tensor(
         values, dtype=dtype, device="cpu", pin_memory=device.type == "cuda" and prefer_pinned()
     )
@@ -1158,9 +1168,12 @@ class DeviceCopyBuffer:
     def site(self) -> Optional[CopySiteEnum]:
         return self._site
 
-    @property
-    def can_reuse(self) -> bool:
-        """Whether an owner with unchanged inputs can reuse a default-layout upload."""
+    def holds_last_upload(self, host: torch.Tensor) -> bool:
+        """Check the record after the owner has established that its inputs match.
+
+        Only check mode compares ``host`` against the record and synchronizes
+        to verify device values when the upload is no longer pending.
+        """
         if (
             self._site is None
             or self._last_host_values is None
@@ -1169,9 +1182,13 @@ class DeviceCopyBuffer:
         ):
             return False
         if CHECK_MODE:
-            src = self._last_host_values
-            dst = self._tensor.view(-1)[: src.numel()]
-            _check_unchanged_copy(self._site, dst, src, _active.get())
+            if not self.matches(host, exact=True):
+                raise RuntimeError(
+                    f"{CHECK_ENV}: {_site_name(self._site)} has a stale reuse key. "
+                    f"Recorded {self._last_host_values[:16].tolist()}, expected {host.flatten()[:16].tolist()}"
+                )
+            dst = self._tensor.view(-1)[: host.numel()]
+            _verify_upload(dst, host.view(-1), _active.get(), f"reuse of {_site_name(self._site)}")
         return True
 
     @property

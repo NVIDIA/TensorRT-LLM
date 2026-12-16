@@ -404,7 +404,10 @@ class TestMamba2Metadata:
         metadata.prepare(attn_metadata)
         metadata.prepare(attn_metadata)
         metadata.state_indices[:2].copy_(torch.tensor([5, 6], dtype=torch.int32))
-        with pytest.raises(RuntimeError, match="RECURRENT_METADATA_INDICES.*unchanged=True"):
+        with pytest.raises(
+            RuntimeError,
+            match=r"RECURRENT_METADATA_INDICES.*unchanged=True.*Held \[5, 6\], expected \[3, 1\]",
+        ):
             metadata.prepare(attn_metadata)
 
     def test_prepare_alias_keeps_one_owner_across_manager_and_metadata_writes(self, monkeypatch):

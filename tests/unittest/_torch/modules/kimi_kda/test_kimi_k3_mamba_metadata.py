@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tensorrt_llm._torch.kda_prefill_schedule import KdaPrefillSchedule
 from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KimiK3MambaMetadata
 from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, DeviceCopyBuffer
 
@@ -79,7 +80,9 @@ def test_prepare_refreshes_offsets_without_changing_storage() -> None:
         metadata.kda_seq_order.data_ptr(),
         metadata.kda_cu_chunks.data_ptr(),
     )
+    previous_offsets = metadata.kda_cu_seqlens_cpu
     metadata.prepare(_make_attention_metadata([64, 18]))
+    assert metadata.kda_cu_seqlens_cpu is not previous_offsets
     assert metadata.kda_max_seqlen == 64
     assert metadata.kda_cu_seqlens_cpu.tolist() == [0, 64, 82]
     assert metadata.kda_seq_order.tolist() == [0, 1]
@@ -97,6 +100,15 @@ def test_prepare_refreshes_offsets_without_changing_storage() -> None:
     metadata.prepare(_make_attention_metadata([]))
     assert metadata.kda_max_seqlen == 0
     assert metadata.kda_cu_seqlens_cpu is None
+
+
+def test_prefill_schedule_at_capacity() -> None:
+    schedule = KdaPrefillSchedule(3)
+    order, offsets = schedule.prepare([5, 40, 17])
+    assert order.tolist() == [1, 2, 0]
+    assert offsets.tolist() == [0, 1, 4, 6]
+    with pytest.raises(ValueError, match="max_batch_size=4"):
+        KdaPrefillSchedule(4).prepare([1] * 5)
 
 
 def test_prepare_schedule_excludes_decode_requests() -> None:

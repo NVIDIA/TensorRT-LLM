@@ -556,7 +556,7 @@ def test_retry_after_failed_graph_submission_uploads_identical_slots(early: bool
             runner.replay(key, inputs)
         runner.graphs[key] = graph
         device_copy.discard()
-        assert not slots.can_reuse
+        assert not slots.holds_last_upload(values)
 
         # Replay directly so the runner cannot clear a stale window before the graph reads it.
         c.fill_(-1)

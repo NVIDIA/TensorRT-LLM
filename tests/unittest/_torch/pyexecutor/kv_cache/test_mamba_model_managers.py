@@ -3,7 +3,6 @@
 """CPU contracts for model-owned hybrid managers and shared recurrent state."""
 
 import math
-import sys
 from dataclasses import replace
 from types import FunctionType, SimpleNamespace
 from unittest.mock import Mock
@@ -30,6 +29,7 @@ from tensorrt_llm._torch.modules.fla.replay_region import replay_slot_count as g
 from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
     KDAIntermediateLayerCache,
     KDAIntermediateState,
+    KDAReplayHost,
     KDAReplayLayerCache,
     KDAReplayState,
     KimiK3HybridCacheManager,
@@ -88,9 +88,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     ],
 )
 def test_model_managers_inherit_the_common_lifecycle(manager_cls):
-    # The GDN managers also mix in the in-forward snapshot API, and Kimi K3
-    # the hooks that run its FP4 MLA cache layout.
-    mixins = (InforwardSnapshotHost, Fp4MlaLayoutHooks)
+    mixins = (InforwardSnapshotHost, Fp4MlaLayoutHooks, KDAReplayHost)
     bases = tuple(base for base in manager_cls.__bases__ if base not in mixins)
     assert bases == (MambaHybridCacheManagerV2,)
     for method in (
@@ -1036,8 +1034,6 @@ def test_replay_region_declares_a_fixed_pool_of_every_living_cache(
 def test_gdn_ring_replay_declares_no_region_and_shares_the_state_slot(monkeypatch):
     """FlashInfer addresses its rings by the recurrent-state slot: GDN's provider declares no region and hands the
     rings to the recurrent layers' configs as buffers; its replay slots are the state slots."""
-    from tensorrt_llm._torch.modules.fla import replay_region
-
     state = GDNReplayState(3, use_flashinfer_ring=True)
     context = _layout(layers=(4, 7))
     provider = GDNReplayRegion(state, context, {4: 0, 7: 1}, 5, 0.8)
@@ -1057,7 +1053,6 @@ def test_gdn_ring_replay_declares_no_region_and_shares_the_state_slot(monkeypatc
     )
     assert DataRole("gdn_k_ring") in provider.roles
 
-    monkeypatch.setattr(replay_region, "prefer_pinned", lambda: False)
     monkeypatch.setattr(state, "bind_replay_pool", Mock())
     monkeypatch.setattr(state, "reset_replay_slots", Mock())
     with pytest.raises(RuntimeError, match="exactly one lifecycle"):
@@ -1136,11 +1131,9 @@ def test_replay_region_refreshes_moved_slots_without_resetting_live_history(
     """Each family's provider keeps its batch's replay slots in one stable index buffer that CUDA graphs read: an
     unchanged batch uploads nothing, a replay page that moved uploads again without resetting the request's live
     history, a fresh generation slot is reset once, and a released request's next slot is reset again."""
-    replay_region = sys.modules[provider_cls.__module__]
 
     state = make_state()
     provider = provider_cls(state, _layout(), {0: 1, 1: 3}, 5, 0.8)
-    monkeypatch.setattr(replay_region, "prefer_pinned", lambda: False)
     monkeypatch.setattr(state, "bind_replay_pool", Mock())
     monkeypatch.setattr(state, "reset_replay_slots", Mock())
     bound_layers = []
@@ -1199,21 +1192,26 @@ def test_replay_region_refreshes_moved_slots_without_resetting_live_history(
     assert provider.cuda_indices(state_slots).tolist() == [4, 0]
     state.reset_replay_slots.assert_called_once()
 
-    # A failed admission wrote another batch's indices before its slot reset failed.
-    with monkeypatch.context() as patch:
-        patch.setattr(state, "reset_replay_slots", Mock(side_effect=RuntimeError("reset failed")))
-        with pytest.raises(RuntimeError, match="reset failed"):
-            provider.prepare(
-                [SimpleNamespace(py_request_id=43)],
-                {43: SimpleNamespace(get_ssm_block_base_index=lambda group: 5)},
-                state_slots,
-                state_slots,
-                0,
-                True,
+    # A failed reset must leave both the previous batch and a retry safe to prepare.
+    incoming = [SimpleNamespace(py_request_id=43)]
+    incoming_caches = {43: SimpleNamespace(get_ssm_block_base_index=lambda group: 5)}
+    state.reset_replay_slots.reset_mock()
+    for retry in (False, True):
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                state, "reset_replay_slots", Mock(side_effect=RuntimeError("reset failed"))
             )
-    prepare()
-    assert provider.cuda_indices(state_slots).tolist() == [4, 0]
-    state.reset_replay_slots.assert_called_once()
+            with pytest.raises(RuntimeError, match="reset failed"):
+                provider.prepare(incoming, incoming_caches, state_slots, state_slots, 0, True)
+        if retry:
+            provider.prepare(incoming, incoming_caches, state_slots, state_slots, 0, True)
+            state.reset_replay_slots.assert_called_once()
+            assert state.reset_replay_slots.call_args.args[0].tolist() == [5]
+            assert provider.cuda_indices(state_slots).tolist() == [5, 0]
+            state.reset_replay_slots.reset_mock()
+        prepare()
+        assert provider.cuda_indices(state_slots).tolist() == [4, 0]
+        state.reset_replay_slots.assert_not_called()
     slot = -1
     with pytest.raises(RuntimeError, match="no resident replay slot"):
         prepare()
@@ -1247,7 +1245,7 @@ def test_replay_region_refreshes_moved_slots_without_resetting_live_history(
 
     provider.release(42)
     prepare()
-    assert state.reset_replay_slots.call_count == 2
+    state.reset_replay_slots.assert_called_once()
     assert state.reset_replay_slots.call_args.args[0].tolist() == [4]
     provider.shutdown()
     assert provider.cuda_indices(state_slots) is state_slots

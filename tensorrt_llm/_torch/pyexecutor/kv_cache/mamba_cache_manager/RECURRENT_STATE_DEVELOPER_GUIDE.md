@@ -371,26 +371,35 @@ metadata object.
 
 ### Per-step uploads
 
-The V2 manager prepares state slots and dummy flags in scheduled order. A forward can reorder
-the requests or add padding. Its metadata looks up the slots in forward order and the manager
-refreshes the dummy mask when the effective flags change. Private replay slots can move even
-when the state slots stay fixed.
+The V2 manager records request IDs, SSM slots and dummy flags in scheduled order.
+When they match the previous step, the manager reuses the slot upload. The forward
+tracks its own dummy mask because it can reorder requests or append CUDA graph
+padding. With three requests padded to four, a steady step keeps the four-row
+mask until the next forward needs different flags. Private replay slots have an
+independent key because their pages can move while the SSM slots stay fixed.
 
-The [copy plan](../../../../../docs/source/developer-guide/device-copy-plan.md) controls when
-each named upload lands. Keep the following readers in mind when opting a model into merging.
+A family can set `_skips_steady_state_index_upload = False` to run slot preparation
+on every step. When removing a request's mapping, call `_forget_state_index`
+even if the request might resume in the same slot. Moving a mapping outside
+`_setup_state_indices` must also invalidate `_steady_state_index_key`.
 
-| Shared copy sites | First possible reader |
-|---|---|
-| `RECURRENT_STATE_INDICES`, `RECURRENT_REGION_INDICES` | Context reset during resource preparation |
-| `RECURRENT_DUMMY_MASK` | The mixer or the acceptance step, in forward order |
-| `RECURRENT_SLOT_IDS`, `KDA_SLOT_SEEDS` | Slot reset, relocation or seed assignment in the caller |
-| `KDA_DRAFT_ACCEPTANCE` | Host-drafted replay bookkeeping |
-| `KDA_SNAPSHOT` | KDA prefill's snapshot writes |
-| `RECURRENT_METADATA_INDICES`, `RECURRENT_REPLAY_INDICES` | Decode alignment, slot pairing or replay work items inside metadata preparation |
-| `RECURRENT_HAS_INITIAL_STATES`, `GDN_INFORWARD_SPLIT`, `KDA_SCHEDULE` | Prefill kernels in the forward |
+The [copy plan](../../../../../docs/source/developer-guide/device-copy-plan.md)
+can merge a copy only while the decoder forward has an open pack for graph replay.
+Resource preparation and acceptance updates run outside that pack and issue their
+copies eagerly, even if a plan lists those sites.
 
-The engine and the Kimi K3 and K3.1 targets use the same `KdaPrefillSchedule`. K3.1 targets
-that run their own verify read aligned indices instead of interleaved MTP slot pairs.
+| Copy site | When it can merge | First possible reader |
+|---|---|---|
+| `RECURRENT_STATE_INDICES`, `RECURRENT_REGION_INDICES` | Eager during resource preparation | Context reset |
+| `RECURRENT_SLOT_IDS`, `RECURRENT_SLOT_SEEDS` | Eager during resource updates | Slot reset, relocation or seed assignment |
+| `KdaCopySite.DRAFT_ACCEPTANCE` | Eager during acceptance | Host-drafted replay bookkeeping |
+| `RECURRENT_DUMMY_MASK` | A forward that changes the scheduled mask | Mixer or acceptance in forward order |
+| `RECURRENT_METADATA_INDICES`, `RECURRENT_REPLAY_INDICES` | Forward metadata preparation | Decode alignment, slot pairing or replay work items |
+| `RECURRENT_HAS_INITIAL_STATES`, `GdnCopySite.INFORWARD_SPLIT`, `KdaCopySite.SCHEDULE`, `KdaCopySite.SNAPSHOT` | Prefill in a replayed forward with an open pack | Prefill kernels or snapshot writes |
+
+The engine, Kimi K3 VL and K3.1 share `KdaPrefillSchedule`. The K3.1 targets
+use aligned indices for their own verify kernels. K3 VL and Rubin K3.1 use the
+same snapshot plan builder, with K3 VL assigning its in-forward staging rows locally.
 
 Leave early reads on the eager path or ensure each merged write lands before its first reader.
 An unchanged upload can skip its barrier. Run with `TLLM_DEVICE_COPY_CHECK=1` to check the plan.

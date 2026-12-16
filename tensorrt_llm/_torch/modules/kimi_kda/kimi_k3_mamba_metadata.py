@@ -9,33 +9,22 @@ import torch
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.kda_prefill_schedule import KdaPrefillSchedule
 from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
+from tensorrt_llm._torch.modules.mamba.replay_metadata import ReplaySlotIndices
 from tensorrt_llm._torch.pyexecutor import device_copy
-from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, DeviceCopyBuffer, expect_landed
-from tensorrt_llm._utils import prefer_pinned
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, expect_landed
 
 
 class KimiK3MambaMetadata(Mamba2Metadata):
     """Reuse stable int32 slots/starts and int64 offsets from Mamba metadata."""
 
     prefill_chunk_alignment = 16
+    # Targets that verify from aligned slot vectors can omit the interleaved pairs.
     _uses_mtp_slot_pairs = True
 
     def __init__(self, max_batch_size: int, chunk_size: int, max_num_tokens: int) -> None:
         super().__init__(max_batch_size, chunk_size, max_num_tokens)
-        # Each request's slot in the KDA replay buffers. A cache manager that
-        # keeps replay state in a region of its own fills this static buffer;
-        # otherwise the replay buffers share the recurrent-state slots and
-        # this aliases ``state_indices``.
+        self._replay_slots = ReplaySlotIndices(max_batch_size)
         self.replay_state_indices = self.state_indices
-        self._replay_state_indices = torch.zeros(max_batch_size, dtype=torch.int32, device="cuda")
-        self._replay_state_indices_cpu = torch.zeros(
-            max_batch_size, dtype=torch.int32, pin_memory=prefer_pinned()
-        )
-        self._replay_state_indices_buffer = DeviceCopyBuffer(
-            self._replay_state_indices,
-            site=CopySite.RECURRENT_REPLAY_INDICES,
-            pin_memory=prefer_pinned(),
-        )
         self.kda_max_seqlen = 0
         self._kda_schedule = KdaPrefillSchedule(max_batch_size)
         self.kda_seq_order, self.kda_cu_chunks = self._kda_schedule.prepare(())
@@ -79,13 +68,20 @@ class KimiK3MambaMetadata(Mamba2Metadata):
             )
 
         super().prepare(attn_metadata)
-        self._prepare_replay_state_indices(attn_metadata)
 
         self.generation_state_indices = None
         self.generation_replay_state_indices = None
         self.generation_slot_pairs = None
         batch_size = attn_metadata.seq_lens.shape[0]
         kv_cache_manager = attn_metadata.kv_cache_manager
+        request_ids = attn_metadata.request_ids
+        self.replay_state_indices = (
+            self._replay_slots.resolve(
+                kv_cache_manager, request_ids[:batch_size], self.state_indices
+            )
+            if request_ids is not None
+            else self.state_indices
+        )
         if getattr(kv_cache_manager, "use_kda_replay_update", False) and batch_size > num_contexts:
             if self._generation_slot_pairs is not None and getattr(
                 kv_cache_manager, "use_kda_mtp_replay", False
@@ -124,23 +120,6 @@ class KimiK3MambaMetadata(Mamba2Metadata):
         self.kda_cu_seqlens = self.query_start_loc_long[: n + 1]
         self.kda_cu_seqlens_cpu = self._cu_seqlens_cpu[: n + 1]
         self._cu_seqlens_cpu.numpy()[1 : n + 1] = list(accumulate(context_lengths))
-
-    def _prepare_replay_state_indices(self, attn_metadata: AttentionMetadata) -> None:
-        """Fill the static replay-slot buffer, or alias the state slots."""
-        kv_cache_manager = attn_metadata.kv_cache_manager
-        request_ids = attn_metadata.request_ids
-        if getattr(kv_cache_manager, "replay_layer_group_id", None) is None or request_ids is None:
-            self.replay_state_indices = self.state_indices
-            return
-        batch_size = attn_metadata.seq_lens.shape[0]
-        indices = kv_cache_manager.get_replay_state_indices(request_ids[:batch_size])
-        assert len(indices) == batch_size, (
-            f"get_replay_state_indices() returned {len(indices)} entries for "
-            f"a batch of {batch_size} requests."
-        )
-        self._replay_state_indices_cpu.numpy()[:batch_size] = indices
-        self._replay_state_indices_buffer.update(self._replay_state_indices_cpu[:batch_size])
-        self.replay_state_indices = self._replay_state_indices
 
     @staticmethod
     def _aligned_generation_indices(

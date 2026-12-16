@@ -23,13 +23,25 @@ from tensorrt_llm._torch.modules.mamba.replay_metadata import (
     snapshot_gdn_mtp_replay_work_items,
 )
 from tensorrt_llm._torch.pyexecutor import device_copy
-from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, expect_landed, snapshot_host
+from tensorrt_llm._torch.pyexecutor.device_copy import (
+    CopySite,
+    CopySiteEnum,
+    Direction,
+    expect_landed,
+    snapshot_host,
+)
 
 from .flashinfer_chunk import invalidate_int32_cu_seqlens_cache
 from .inforward_snapshot import InforwardSnapshotEntry
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.modules.mamba.gdn_mixer import GdnIterationContext
+
+
+class GdnCopySite(CopySiteEnum):
+    """GDN metadata uploads."""
+
+    INFORWARD_SPLIT = ("recurrent.gdn_inforward_split", Direction.H2D)
 
 
 class InforwardSnapshotSplit(NamedTuple):
@@ -337,7 +349,7 @@ class GDNMambaMetadata(Mamba2Metadata):
         for name, start in zip(_INFORWARD_SPLIT_FIELDS, offsets):
             flat[start : start + len(vals[name])] = vals[name]
         device_copy.copy(
-            CopySite.GDN_INFORWARD_SPLIT,
+            GdnCopySite.INFORWARD_SPLIT,
             self._inforward_split_buf,
             self._inforward_split_host,
             snapshot=snapshot_host,
@@ -393,6 +405,7 @@ def gdn_metadata_for_batch(attn_metadata: AttentionMetadata) -> GDNMambaMetadata
 
 __all__ = [
     "GDNMambaMetadata",
+    "GdnCopySite",
     "InforwardSnapshotSplit",
     "gdn_metadata_for_batch",
 ]

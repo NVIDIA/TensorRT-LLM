@@ -395,8 +395,6 @@ class Mamba2Metadata:
                 repeats=context_lens,
                 output_size=num_ctx_tokens).unsqueeze(0)
 
-            # Build "has initial state" flags on CPU first, then issue a
-            # single async H2D copy from the pinned staging buffer.
             num_cached_tokens_per_seq = attn_metadata.kv_cache_params.num_cached_tokens_per_seq
             flags = self.has_initial_states_cpu[:num_contexts]
             if isinstance(num_cached_tokens_per_seq, torch.Tensor):

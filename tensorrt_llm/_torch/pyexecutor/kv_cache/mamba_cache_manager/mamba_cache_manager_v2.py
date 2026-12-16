@@ -160,11 +160,11 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     """
 
     _supports_additional_snapshot_offsets = True
-    # Whether a decode step whose requests, SSM base blocks and dummy flags all
-    # match the last upload keeps the uploaded state indices and dummy mask
-    # without rebuilding them.
+    # Families that need to rebuild slot mappings every step can opt out.
     _skips_steady_state_index_upload = True
+    # Scheduled request IDs, SSM slots and dummy flags. A forward may reorder or pad the mask.
     _steady_state_index_key: tuple[list[int], list[int], list[bool]] | None = None
+    _last_dummy_flags: list[bool] | None = None
     # Recurrent snapshots use their own commit/history endpoints without draft backoff.
     _supports_reuse_match_backoff = False
     # get_layer_masks() returns an all-False mamba mask for a draft pool, so
@@ -1288,6 +1288,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         self._request_id_to_state_index = {}
         self._request_id_to_is_dummy = {}
         self._steady_state_index_key = None
+        self._last_dummy_flags = None
 
         state_index_capacity = self.max_batch_size + self._num_reserved_dummy_slots
         self._state_indices_buffer = DeviceCopyBuffer(
@@ -1609,6 +1610,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             self._stream.synchronize()
             self._request_id_to_state_index.update(zip(request_ids, new_slots))
         self._steady_state_index_key = None
+        self._last_dummy_flags = None
 
     def _setup_state_indices(
         self,
@@ -1638,8 +1640,8 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             self._skips_steady_state_index_upload
             and n
             and key == self._steady_state_index_key
-            and self._state_indices_buffer.can_reuse
-            and self._dummy_request_mask_buffer.can_reuse
+            and self._state_indices_buffer.holds_last_upload(self._host_state_indices)
+            and self._dummy_request_mask_buffer.holds_last_upload(self._dummy_request_mask_host)
         ):
             return
 
@@ -1650,7 +1652,9 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         host = self._host_state_indices.numpy()
         host[:n] = slots
         host[n:] = 0
-        if not self._upload_state_indices_and_dummy_mask(is_dummy):
+        if self._upload_state_indices_and_dummy_mask(is_dummy):
+            self._last_dummy_flags = is_dummy
+        else:
             self._state_indices_buffer.update(self._host_state_indices)
             self._refresh_dummy_request_mask(is_dummy)
         self._request_id_to_state_index.update(zip(request_ids, slots))
@@ -1669,11 +1673,12 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             )
 
     def _refresh_dummy_request_mask(self, is_dummy: list[bool]) -> None:
-        self._steady_state_index_key = None
         self._fill_dummy_request_mask_host(is_dummy)
         self._dummy_request_mask_buffer.update(self._dummy_request_mask_host)
+        self._last_dummy_flags = is_dummy
 
     def _fill_dummy_request_mask_host(self, is_dummy: list[bool]) -> None:
+        self._last_dummy_flags = None
         count = len(is_dummy)
         if count > self._dummy_request_mask_host.shape[0]:
             raise ValueError("Dummy-request batch exceeds state-index capacity")
@@ -1706,25 +1711,27 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         if request_ids is not None:
             indices = [self._request_id_to_state_index[rid] for rid in request_ids]
             assert is_padding is None or len(request_ids) == len(is_padding)
-            # The forward can reorder requests or add graph padding after scheduling.
             key = self._steady_state_index_key
             if (
                 key is not None
                 and isinstance(request_ids, list)
                 and request_ids == key[0]
                 and (is_padding is None or not any(is_padding))
-                and self._dummy_request_mask_buffer.can_reuse
             ):
-                return indices
-            if is_padding is None:
-                is_padding = [False] * len(request_ids)
-            is_dummy = [
-                self._request_id_to_is_dummy.get(rid, False) or padding
-                for rid, padding in zip(request_ids, is_padding)
-            ]
-            if key is not None and is_dummy == key[2]:
-                self._dummy_request_mask_buffer.update(self._dummy_request_mask_host)
+                is_dummy = key[2]
             else:
+                if is_padding is None:
+                    is_padding = [False] * len(request_ids)
+                is_dummy = [
+                    self._request_id_to_is_dummy.get(rid, False) or padding
+                    for rid, padding in zip(request_ids, is_padding)
+                ]
+            if (
+                is_dummy != self._last_dummy_flags
+                or not self._dummy_request_mask_buffer.holds_last_upload(
+                    self._dummy_request_mask_host
+                )
+            ):
                 self._refresh_dummy_request_mask(is_dummy)
             return indices
         return self.cuda_state_indices
@@ -2222,6 +2229,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         self.all_ssm_states = []
         self.all_conv_states = []
         self._steady_state_index_key = None
+        self._last_dummy_flags = None
         self._dummy_request_mask_buffer = None
         self._dummy_request_mask_host = None
         self._generation_state_indices = None

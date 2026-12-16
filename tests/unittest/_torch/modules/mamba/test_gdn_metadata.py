@@ -120,7 +120,7 @@ def test_retry_split_after_discard_restores_the_same_graph_buffers() -> None:
         11: InforwardSnapshotEntry(row=0, point=26, num_before=26, num_after=4)
     }
     batch = _attn_metadata(manager, [20, 30], cached=[0, 8], num_decodes=0)
-    sites = {CopySite.RECURRENT_HAS_INITIAL_STATES, CopySite.GDN_INFORWARD_SPLIT}
+    sites = {CopySite.RECURRENT_HAS_INITIAL_STATES, gdn_metadata.GdnCopySite.INFORWARD_SPLIT}
     copier = DeviceCopier(CopyPlan(merge=sites), torch.device("cuda", torch.cuda.current_device()))
 
     with device_copy.active(copier):

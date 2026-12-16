@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import PagePriorityCallback
     from tensorrt_llm.runtime.kv_cache_manager_v2 import TokenIdExt
 
+from tensorrt_llm._device_copy import DeviceCopyBuffer as LegacyDeviceCopyBuffer
 from tensorrt_llm._torch import virtual_memory
 from tensorrt_llm._torch.attention.backends.fp4_mla import (
     FP4_MLA_ATTENTION_BACKEND_ENV,
@@ -101,7 +102,6 @@ from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
 from tensorrt_llm._torch.modules.mamba.replay_region import Mamba2ReplayRegion
 from tensorrt_llm._torch.modules.multi_stream_utils import with_multi_stream
 from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import Qwen4ExpHybridCacheManager
-from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor._util import (
     KvCacheCreator,
     _create_kv_cache_manager,
@@ -113,7 +113,7 @@ from tensorrt_llm._torch.pyexecutor.config_utils import (
 )
 from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_layout import has_state_layers
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDA_GRAPH_DUMMY_REQUEST_ID
-from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, CopySiteEnum, DeviceCopyBuffer
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, DeviceCopyBuffer
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     PAGE_PRIORITY_DEFAULT,
     PAGE_PRIORITY_MIN,
@@ -2313,9 +2313,7 @@ def test_cpp_hybrid_replay_bookkeeping_is_fused_into_conv_promotion(monkeypatch,
     mgr = object.__new__(CppMambaHybridCacheManager)
     mgr.local_num_mamba_layers = 1
     mgr._use_replay_state_update = replay
-    mgr._dummy_request_mask_buffer = DeviceCopyBuffer(
-        torch.tensor([False, True]), site=CopySite.RECURRENT_DUMMY_MASK
-    )
+    mgr._dummy_request_mask_buffer = LegacyDeviceCopyBuffer(torch.tensor([False, True]))
     mgr.prev_num_accepted_tokens = torch.tensor([13, 7], dtype=torch.int32)
     mgr.cache_buf_idx = torch.tensor([1, 0], dtype=torch.int32)
     mgr.replay_step_width = 4
@@ -2341,9 +2339,7 @@ def test_cpp_hybrid_replay_bookkeeping_is_fused_into_conv_promotion(monkeypatch,
 
     mgr._generation_state_indices = torch.arange(64, dtype=torch.int32)
     if not hasattr(mgr, "_dummy_request_mask"):
-        mgr._dummy_request_mask_buffer = DeviceCopyBuffer(
-            torch.zeros(64, dtype=torch.bool), site=CopySite.RECURRENT_DUMMY_MASK
-        )
+        mgr._dummy_request_mask_buffer = LegacyDeviceCopyBuffer(torch.zeros(64, dtype=torch.bool))
     mgr.update_mamba_states(
         (SimpleNamespace(num_seqs=2, num_contexts=0)),
         torch.tensor([3, 2], dtype=torch.int32),
@@ -4160,9 +4156,7 @@ def test_cpp_hybrid_state_indices_skip_context_placeholders(
     mgr.recurrent_states_pool_index = 0
     mgr.blocks_per_window = {LinearCacheType.RECURRENT_STATES.value: (1264, 0)}
     mgr._host_state_indices = torch.zeros(1, dtype=torch.int32)
-    mgr._state_indices_buffer = DeviceCopyBuffer(
-        torch.zeros(1, dtype=torch.int32), site=CopySite.RECURRENT_STATE_INDICES
-    )
+    mgr._state_indices_buffer = LegacyDeviceCopyBuffer(torch.zeros(1, dtype=torch.int32))
     mgr._row_indices = torch.arange(1, dtype=torch.long)
     mgr._request_id_to_state_index = {}
     mgr._request_id_to_is_dummy = {}
@@ -7025,6 +7019,9 @@ class _SlotCache:
     def suspend(self) -> None:
         self.is_active = False
 
+    def close(self) -> None:
+        self.is_active = False
+
 
 def _v2_kda_replay_stub(num_slots=4, manager_cls=KimiK3HybridCacheManager, draft_records=False):
     """A V2 hybrid manager stub with CPU KDA replay buffers and one layer's V2 conv states ([Q | K | V] sections of 2
@@ -7685,7 +7682,7 @@ class _ReplaySlotOverride:
 
 @skip_no_cuda
 @pytest.mark.parametrize("family", ["mamba2", "gdn"])
-def test_v2_steady_state_index_upload_tracks_private_replay_slots(family):
+def test_v2_steady_state_index_upload_tracks_private_replay_slots(family, monkeypatch):
     """A decode batch whose requests, SSM slots and dummy flags match the last upload keeps the manager's state-index
     upload, and the replay provider's own upload only while their PRIVATE replay slots match too: a replay page that
     moved without the SSM page is uploaded."""
@@ -7699,10 +7696,11 @@ def test_v2_steady_state_index_upload_tracks_private_replay_slots(family):
         )
         state_slot = mgr.get_state_indices([1], [False])[0]
         replay_slot = mgr.get_replay_state_indices([1])[0]
-        # A steady batch keeps the last upload.
-        mgr._replay_region._host_indices[0] = -7
+        buffer = mgr._replay_region._indices
+        uploads = Mock(wraps=buffer.update)
+        monkeypatch.setattr(buffer, "update", uploads)
         mgr._setup_state_indices([request])
-        assert mgr._replay_region._host_indices[0].item() == -7
+        uploads.assert_not_called()
 
         num_replay_slots = mgr._speculative_state.prev_num_accepted_tokens.shape[0]
         moved = (replay_slot + 1) % num_replay_slots
@@ -7714,6 +7712,7 @@ def test_v2_steady_state_index_upload_tracks_private_replay_slots(family):
             mgr.kv_cache_map[1] = kv_cache
         assert mgr.get_state_indices([1], [False]) == [state_slot]
         assert mgr.get_replay_state_indices([1]) == [moved]
+        uploads.assert_called_once()
         assert mgr._replay_region._host_indices[0].item() == moved
         assert mgr.cuda_replay_state_indices[0].item() == moved
     finally:
@@ -9422,38 +9421,42 @@ def test_v2_kda_draft_records_count_in_the_state_slot_budget():
         with_states.shutdown()
 
 
+@pytest.mark.cpu_only
+def test_padded_decode_reuses_the_forward_dummy_mask(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Three scheduled rows and a fourth graph row keep one forward mask across steps."""
+    mgr = object.__new__(Qwen35HybridCacheManager)
+    mgr.local_num_mamba_layers = 1
+    mgr.ssm_layer_group_id = 0
+    mgr._request_id_to_state_index = {CUDA_GRAPH_DUMMY_REQUEST_ID: 3}
+    mgr._request_id_to_is_dummy = {}
+    mgr._host_state_indices = torch.zeros(4, dtype=torch.int32)
+    mgr._dummy_request_mask_host = torch.zeros(4, dtype=torch.bool)
+    mgr._state_indices_buffer = DeviceCopyBuffer(
+        torch.zeros_like(mgr._host_state_indices), site=CopySite.RECURRENT_STATE_INDICES
+    )
+    mgr._dummy_request_mask_buffer = DeviceCopyBuffer(
+        torch.zeros_like(mgr._dummy_request_mask_host), site=CopySite.RECURRENT_DUMMY_MASK
+    )
+    requests = [SimpleNamespace(py_request_id=i, is_dummy=False) for i in range(3)]
+    mgr.kv_cache_map = {i: _SlotCache(i) for i in range(3)}
+    padded_ids = [0, 1, 2, CUDA_GRAPH_DUMMY_REQUEST_ID]
+    flags = [False, False, False, True]
+    updates = Mock(wraps=mgr._dummy_request_mask_buffer.update)
+    monkeypatch.setattr(mgr._dummy_request_mask_buffer, "update", updates)
+
+    for _ in range(2):
+        mgr._setup_state_indices(requests)
+        assert mgr.get_state_indices(padded_ids, flags) == [0, 1, 2, 3]
+        assert mgr._dummy_request_mask.tolist() == flags
+        assert updates.call_count == 2
+
+    assert mgr.get_state_indices([0, 1, 2]) == [0, 1, 2]
+    assert not mgr._dummy_request_mask.any()
+
+
 @skip_no_cuda
-def test_v2_state_index_setup_skips_unchanged_uploads(monkeypatch) -> None:
+def test_v2_state_index_setup_skips_unchanged_uploads(monkeypatch: pytest.MonkeyPatch) -> None:
     """Repeated setup skips uploads, but a reordered or padded forward must see its own mask."""
-    issued = []
-    copy = device_copy.copy
-
-    def record_copy(
-        site: CopySiteEnum,
-        dst: torch.Tensor,
-        src: torch.Tensor,
-        *,
-        unchanged: bool = False,
-        on_drop: Callable[[], None] | None = None,
-        snapshot: Callable[[torch.Tensor], torch.Tensor] | None = None,
-    ) -> bool:
-        copied = copy(site, dst, src, unchanged=unchanged, on_drop=on_drop, snapshot=snapshot)
-        if copied:
-            issued.append(dst.data_ptr())
-        return copied
-
-    monkeypatch.setattr(device_copy, "copy", record_copy)
-
-    class StateCache:
-        def __init__(self, slot: int) -> None:
-            self.slot = slot
-
-        def get_ssm_block_base_index(self, _layer_group_id) -> int:
-            return self.slot
-
-        def close(self) -> None:
-            pass
-
     mgr = _build_v2_hybrid_with_mamba_layer(
         spec_config=MTPDecodingConfig(max_draft_len=2),
         conv_state_layout="q_k_v",
@@ -9463,19 +9466,23 @@ def test_v2_state_index_setup_skips_unchanged_uploads(monkeypatch) -> None:
     )
     live = SimpleNamespace(py_request_id=101, is_dummy=False)
     padding = SimpleNamespace(py_request_id=202, is_dummy=True)
-    mgr.kv_cache_map.update({101: StateCache(0), 202: StateCache(1)})
+    mgr.kv_cache_map.update({101: _SlotCache(0), 202: _SlotCache(1)})
+    slots = Mock(wraps=mgr._state_indices_buffer.update)
+    mask = Mock(wraps=mgr._dummy_request_mask_buffer.update)
+    monkeypatch.setattr(mgr._state_indices_buffer, "update", slots)
+    monkeypatch.setattr(mgr._dummy_request_mask_buffer, "update", mask)
     try:
         mgr._setup_state_indices([live, padding])
         torch.cuda.synchronize()
         assert mgr.cuda_state_indices[:2].tolist() == [0, 1]
         assert mgr._dummy_request_mask[:2].tolist() == [False, True]
 
-        buffers = {mgr.cuda_state_indices.data_ptr(), mgr._dummy_request_mask.data_ptr()}
-        assert buffers.issubset(issued)
-        issued.clear()
+        slots.reset_mock()
+        mask.reset_mock()
         mgr._setup_state_indices([live, padding])
         assert mgr.get_state_indices([101, 202]) == [0, 1]
-        assert buffers.isdisjoint(issued)
+        slots.assert_not_called()
+        mask.assert_not_called()
 
         assert mgr.get_state_indices([202, 101]) == [1, 0]
         assert mgr._dummy_request_mask[:2].tolist() == [True, False]
@@ -9484,14 +9491,16 @@ def test_v2_state_index_setup_skips_unchanged_uploads(monkeypatch) -> None:
         assert mgr.get_state_indices([101]) == [0]
         assert not mgr._dummy_request_mask.any()
         mgr._setup_state_indices([live, padding])
+        assert mgr.get_state_indices([101, 202]) == [0, 1]
         assert mgr._dummy_request_mask[:2].tolist() == [False, True]
-        issued.clear()
+        mask.reset_mock()
 
         mgr.kv_cache_map[202].slot = 2
         padding.is_dummy = False
         mgr._setup_state_indices([live, padding])
         torch.cuda.synchronize()
-        assert buffers.issubset(issued)
+        slots.assert_called_once()
+        mask.assert_called_once()
         assert mgr.cuda_state_indices[:2].tolist() == [0, 2]
         assert mgr._dummy_request_mask[:2].tolist() == [False, False]
     finally:
