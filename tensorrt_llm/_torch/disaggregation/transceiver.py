@@ -1671,7 +1671,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 try:
                     # A deadline can force cancellation before any local writer fails.
                     cause = getattr(req, "py_kv_transfer_committed_cause", None)
-                    if cause in ("error", "timeout") or self._observed_timeout(session, req):
+                    timed_out = getattr(req, "py_kv_transfer_timed_out", False) is True
+                    if cause in ("error", "timeout") or timed_out:
                         observed_outcome = "failed"
                     elif isinstance(session, TxSession):
                         # A late AUX exception is diagnostic if cancellation committed first.
@@ -1704,9 +1705,15 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         if rid not in self._profile_send_observers:
             return
         try:
-            # Native cancellation can replace ERROR; other backends may only expose an exception.
-            status = getattr(session, "status", None)
-            if status == SessionStatus.ERROR or (status is None and session.exception is not None):
+            if isinstance(session, TxSession):
+                # Reading status polls the watchdog and can turn cancellation into a timeout.
+                failed = session.committed_failure
+            else:
+                status = getattr(session, "status", None)
+                failed = status == SessionStatus.ERROR or (
+                    status is None and session.exception is not None
+                )
+            if failed:
                 self._profile_send_failures.add(rid)
         except (AttributeError, LookupError, TypeError, ValueError, RuntimeError, OSError) as error:
             _profiler.warn_profiler_failure(

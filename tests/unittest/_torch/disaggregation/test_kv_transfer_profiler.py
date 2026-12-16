@@ -515,7 +515,9 @@ def test_v2_failed_receive_safe_cancellation_preserves_failure(
     assert not wrapper._records
 
 
-@pytest.mark.parametrize("error_at", ["never", "before_cancel", "after_cancel", "deadline"])
+@pytest.mark.parametrize(
+    "error_at", ["never", "before_cancel", "after_cancel", "deadline", "near_deadline"]
+)
 @pytest.mark.parametrize("retirement_path", ["cancel", "poll"])
 def test_v2_send_cancellation_preserves_retirement_outcome(
     monkeypatch: pytest.MonkeyPatch,
@@ -580,6 +582,10 @@ def test_v2_send_cancellation_preserves_retirement_outcome(
     if failed:
         session.set_exception("original send failure")
     original_outcome = session._logical_outcomes.terminal
+    if error_at == "near_deadline":
+        # Cancellation must get the last clock sample before the deadline at 15.0.
+        ticks = iter([14.999])
+        watchdog.clock = lambda: next(ticks, 15.0)
 
     assert wrapper.cancel_request(req) is False
     if error_at == "after_cancel":
