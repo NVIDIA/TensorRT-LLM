@@ -13,7 +13,7 @@ from collections.abc import Mapping as _Mapping
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from functools import partial
-from itertools import accumulate
+from itertools import accumulate, pairwise
 from operator import itemgetter
 from typing import (Any, Container, Dict, Hashable, List, NamedTuple, Optional,
                     Sequence, Tuple, Union, cast)
@@ -27,6 +27,7 @@ from tensorrt_llm.inputs.multimodal_data import (MEDIA_MODALITIES,
                                                  BaseModalityData, VideoData,
                                                  _hash_serialized_item,
                                                  has_multimodal_input)
+from tensorrt_llm.inputs.prompt_embeds import multimodal_run_spans
 from tensorrt_llm.logger import logger
 
 # Default hasher
@@ -733,11 +734,16 @@ class MultimodalInput:
     multimodal_run_lengths: Optional[List[int]] = None
     """Optional length for each exact multimodal token run."""
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
+        self._validate_metadata()
+
+    def _validate_metadata(self) -> None:
         """Validate input data structure and consistency."""
         # Validate multimodal_hashes
         if not isinstance(self.multimodal_hashes, list):
             raise TypeError("multimodal_hashes must be a list")
+        if not self.multimodal_hashes:
+            raise ValueError("multimodal_hashes must have at least one digest")
 
         # Check that hashes are lists of consistent length containing integers
         if not all(isinstance(h, list) for h in self.multimodal_hashes):
@@ -804,7 +810,10 @@ class MultimodalInput:
 
         The KV cache key takes eight int32 words per digest, and every item
         span and run must lie inside the prompt of ``prompt_len`` tokens.
+        Each prompt token can belong to at most one item.
         """
+        # The caller can change the lists after construction.
+        self._validate_metadata()
         if any(
                 len(digest) != 8 or any(
                     type(word) is not int
@@ -822,6 +831,11 @@ class MultimodalInput:
         if any(position + length > prompt_len for position, length in spans):
             raise ValueError(
                 f"multimodal spans exceed the prompt of {prompt_len} tokens")
+        if len(self.multimodal_positions) > 1:
+            for (_, end), (start, _) in pairwise(multimodal_run_spans(self)):
+                if start < end:
+                    raise ValueError(
+                        "multimodal items must not overlap in the prompt")
 
     def to_tensor(self) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Convert data to tensors"""

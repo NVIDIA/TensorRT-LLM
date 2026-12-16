@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from collections import OrderedDict, defaultdict
+from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -729,13 +730,22 @@ def test_generation_only_cache_reuse_requires_multimodal_identity(llm):
     assert submit(llm, request, params()).multimodal_input is None
 
 
-def test_identity_spans_must_pair_up():
+@pytest.mark.parametrize(
+    "hash_count, lengths, error",
+    [
+        (2, [2, 2, 1], "match in size"),
+        (1, [2, 2], "same length"),
+        (0, [2, 2], "at least one digest"),
+        (2, [2, 0], "positive"),
+    ],
+)
+def test_identity_spans_must_pair_up(hash_count: int, lengths: list[int], error: str) -> None:
     from tensorrt_llm.inputs.multimodal import MultimodalInput
 
-    identity = MultimodalInput.from_components([[1, 2, 3, 4, 5, 6, 7, 8]], [1], [2])
-    # Changed after the constructor checks: the extra length must not be dropped silently.
-    identity.multimodal_lengths.append(1)
-    with pytest.raises(ValueError, match="zip"):
+    identity = MultimodalInput.from_components([[1] * 8, [2] * 8], [0, 2], [2, 2])
+    del identity.multimodal_hashes[hash_count:]
+    identity.multimodal_lengths[:] = lengths
+    with pytest.raises(ValueError, match=error):
         identity.validate_for_prompt(4)
 
 
@@ -760,6 +770,30 @@ def test_invalid_multimodal_identity_is_rejected(llm, update, error):
     with pytest.raises(ValueError, match=error):
         disagg = replace(params(4), multimodal_input={**asdict(identity), **update})
         llm._preprocess({"prompt_token_ids": [1, 91, 2, 91]}, SamplingParams(max_tokens=4), disagg)
+
+
+@pytest.mark.parametrize(
+    "positions, lengths, runs, error",
+    [
+        pytest.param([3, 3], [2, 2], (), "overlap", id="duplicate"),
+        pytest.param([1, 2], [4, 1], (), "overlap", id="nested"),
+        pytest.param([3, 1], [2, 2], (), None, id="reversed-adjacent"),
+        pytest.param([1, 2], [1, 0], (), "positive", id="empty"),
+        pytest.param([1, 4], [2, 1], ([0, 2, 3], [1, 4, 4], [1, 1, 1]), "overlap", id="last-run"),
+        pytest.param([2, 1], [1, 2], ([0, 1, 3], [2, 1, 4], [1, 1, 1]), None, id="gap"),
+    ],
+)
+def test_generation_only_item_overlap(llm, positions, lengths, runs, error) -> None:
+    from tensorrt_llm.inputs.multimodal import MultimodalInput
+
+    with pytest.raises(ValueError, match=error) if error else nullcontext():
+        identity = MultimodalInput.from_components(
+            [[1] * 8, [2] * 8], positions, lengths, None, *runs
+        )
+        disagg = replace(params(5), multimodal_input=identity)
+        assert submit(llm, [1, 91, 92, 91, 91], disagg).multimodal_input == identity
+    if error:
+        assert not llm._executor.requests
 
 
 @pytest.mark.parametrize(
