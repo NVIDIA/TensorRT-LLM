@@ -7268,27 +7268,54 @@ class TestKimiK3ToolParser(BaseToolParserTestClass):
                    for warning in warnings)
 
     @pytest.mark.parametrize(
-        "value",
+        ("call_header", "element", "tool_name", "expected_args"),
         [
-            pytest.param("North<|close|>call<|sep|> Side", id="before-text"),
-            pytest.param("North<|close|>call<|sep|>", id="at-value-end"),
             pytest.param(
-                "North<|close|>call<|sep|> <|open|>call<|sep|> Side",
+                WEATHER,
+                LOCATION + "North<|close|>call<|sep|> Side"
+                "<|close|>argument<|sep|>",
+                "get_weather",
+                {"location": "North<|close|>call<|sep|> Side"},
+                id="before-text",
+            ),
+            pytest.param(
+                WEATHER,
+                LOCATION + "North<|close|>call<|sep|>"
+                "<|close|>argument<|sep|>",
+                "get_weather",
+                {"location": "North<|close|>call<|sep|>"},
+                id="at-value-end",
+            ),
+            pytest.param(
+                WEATHER,
+                LOCATION + "North<|close|>call<|sep|> <|open|>call<|sep|> Side"
+                "<|close|>argument<|sep|>",
+                "get_weather",
+                {
+                    "location":
+                    "North<|close|>call<|sep|> <|open|>call<|sep|> Side"
+                },
                 id="before-unnamed-call-header",
+            ),
+            pytest.param(
+                '<|open|>call tool="search_web" index="1"<|sep|>',
+                '<|open|>json type="object"<|sep|>'
+                '{"query":"North<|close|>call<|sep|> Side"}'
+                "<|close|>json<|sep|>",
+                "search_web",
+                {"query": "North<|close|>call<|sep|> Side"},
+                id="closed-json",
             ),
         ],
     )
     def test_closed_value_containing_call_close_is_preserved(
-            self, sample_tools, value):
-        """Keep `<|close|>call<|sep|>` inside a closed argument value."""
-        generation = (self.PREFIX + self.BOT + self.WEATHER + self.LOCATION +
-                      value + "<|close|>argument<|sep|>" +
+            self, sample_tools, call_header, element, tool_name, expected_args):
+        """Keep `<|close|>call<|sep|>` inside a closed argument or json value."""
+        generation = (self.PREFIX + self.BOT + call_header + element +
                       "<|close|>call<|sep|>" + self.EOT + self.MESSAGE_END)
         assert self._read_chained(generation, sample_tools) == (
             "Checking.",
-            [(0, "get_weather", {
-                "location": value
-            })],
+            [(0, tool_name, expected_args)],
         )
 
     @pytest.mark.parametrize(
