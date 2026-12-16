@@ -670,6 +670,7 @@ class CoverageSelector:
         diffs: dict[str, str],
         *,
         selection_diffs: dict[str, str] | None = None,
+        whole_files: set[str] | None = None,
     ) -> CoverageResult:
         """Resolve impact from raw source images and optional executable selection diffs."""
         for path in residual_files:
@@ -685,17 +686,14 @@ class CoverageSelector:
         if decline is not None:
             return CoverageResult(ok=False, reason=decline, no_diff_files=no_diff_files)
 
-        impacted = tests_by_family(impacted_tests)
-        dependency_impacted = tests_by_family(evidence.dependency_tests)
-        if evidence.declarations:
-            # A class body may be observed on a different shard from the method.
-            # Only declaration protection can be lifted by a runtime hit.
-            functions = evidence.direct_functions | evidence.consumer_functions
-            runtime = tests_by_family(chain.from_iterable(functions.values()))
-            declarations = tests_by_family(chain.from_iterable(evidence.declarations.values()))
-            for family, nodes in declarations.items():
-                if declaration_only := nodes - runtime.get(family, set()):
-                    dependency_impacted.setdefault(family, set()).update(declaration_only)
+        for path in whole_files or ():
+            impacted_tests.update(self.db.tests_touching_file(path))
+
+        impacted: dict[str, set[str]] = {}
+        for test in impacted_tests:
+            stage, nodeid = split_stage(test)
+            if stage:
+                impacted.setdefault(stage_family(stage), set()).add(nodeid)
 
         untrusted = self.untrusted_families()
         skippable: dict[str, set[str]] = {}
@@ -721,5 +719,5 @@ class CoverageSelector:
             caller_bounded_funcs=caller_bounded_funcs,
             import_sanity_files=set(self._sanity_fallbacks),
             shared_state_sanity=dict(self._shared_state_sanity),
-            has_runtime_changes=self._has_runtime_changes,
+            has_runtime_changes=self._has_runtime_changes or bool(whole_files),
         )
