@@ -1398,10 +1398,12 @@ def load_pretrained_config(model_name_or_path: str,
         # A custom module may register its own config class when it is
         # imported, for a model_type transformers does not know. A worker
         # holds only the module's name at this point, so import it first.
+        # Only the first architecture: it is the one the model class is
+        # resolved from (resolve_model_class).
         # Imported lazily: both modules import this one.
         from ..models.modeling_utils import import_external_model_provider
-        for arch in requested_architectures:
-            import_external_model_provider(arch)
+        if requested_architectures:
+            import_external_model_provider(requested_architectures[0])
         try:
             model_config = transformers.AutoConfig.from_pretrained(
                 model_name_or_path, trust_remote_code=trust_remote_code)
