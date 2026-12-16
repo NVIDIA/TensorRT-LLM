@@ -45,6 +45,7 @@ import torch
 
 import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm.*)
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_deepgemm import (
+    DeepGemmFusedMoE,
     fused_expand_group_quant_fp8,
     masked_index_copy_group_quant_fp8,
     preprocess_after_permute,
@@ -390,3 +391,19 @@ def test_fused_gather_finalize_matches_unfused(shape: DeepGemmShape) -> None:
     # Committed gate: tight tolerance (robust across FMA-contraction differences
     # between the Triton and nvcc backends).
     torch.testing.assert_close(out_fused, out_unfused, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Scratch is allocated on CUDA")
+def test_overlapping_chunks_have_independent_scratch(monkeypatch) -> None:
+    from tensorrt_llm._torch.memory_buffer_utils import Buffers
+
+    backend = DeepGemmFusedMoE.__new__(DeepGemmFusedMoE)
+    backend.hidden_size = backend.intermediate_size_per_partition = 128
+    backend.expert_size_per_partition = 1
+    monkeypatch.setattr(DeepGemmFusedMoE, "buffers", Buffers())
+    first, second = backend.get_workspaces([1, 1])
+    again = backend.get_workspaces([1, 1])
+    for key in first:
+        assert first[key].data_ptr() != second[key].data_ptr()
+        assert first[key].data_ptr() == again[0][key].data_ptr()
+        assert second[key].data_ptr() == again[1][key].data_ptr()

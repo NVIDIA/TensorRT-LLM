@@ -916,7 +916,15 @@ class DeepgemmCudaFp8BlockScalesImpl(MoEImplBase):
         if self.apply_router_weight_on_input:
             assert self.routing_method.top_k == 1, "Current walkaround only supports top-1 routing"
 
-    def get_workspace(self, m_max: int, group_size: int):
+    def get_workspace(self,
+                      m_max: int,
+                      group_size: int,
+                      *,
+                      stream_index: int = 0) -> dict[str, torch.Tensor]:
+        # Overlapping chunks need distinct scratch. Reuse each stream's named
+        # buffers across layers and forwards, including CUDA graph capture.
+        suffix = f"_stream_{stream_index}" if stream_index else ""
+
         capture_graph = torch.cuda.is_current_stream_capturing()
         hidden_size = self.hidden_size
         intermediate_size = self.intermediate_size_per_partition
@@ -927,12 +935,12 @@ class DeepgemmCudaFp8BlockScalesImpl(MoEImplBase):
         workspace_0 = type(self).buffers.get_buffer(
             (num_experts * m_max * fp8_dim, ),
             dtype=torch.float8_e4m3fn,
-            buffer_name='workspace_0',
+            buffer_name=f"workspace_0{suffix}",
             reserve_buffer=capture_graph)
         workspace_1 = type(self).buffers.get_buffer(
             (num_experts * m_max * max(intermediate_size * 2, hidden_size), ),
             dtype=torch.bfloat16,
-            buffer_name='workspace_1',
+            buffer_name=f"workspace_1{suffix}",
             reserve_buffer=capture_graph)
 
         # create workspace for scaling factors
@@ -943,7 +951,7 @@ class DeepgemmCudaFp8BlockScalesImpl(MoEImplBase):
         workspace_sf = type(self).buffers.get_buffer(
             (num_experts * (scale_k_padded // 4) * m_padded, ),
             dtype=torch.int32,
-            buffer_name='workspace_sf',
+            buffer_name=f"workspace_sf{suffix}",
             reserve_buffer=capture_graph)
 
         workspace = {
@@ -964,9 +972,11 @@ class DeepgemmCudaFp8BlockScalesImpl(MoEImplBase):
             List of workspace dictionaries, one per chunk
         """
         workspaces = []
-        for chunk_size in chunk_size_list:
+        for stream_index, chunk_size in enumerate(chunk_size_list):
             m_max = fp8_utils.align(chunk_size, 128)
-            workspace = self.get_workspace(m_max, 128)
+            workspace = self.get_workspace(m_max,
+                                           128,
+                                           stream_index=stream_index)
             workspaces.append(workspace)
         return workspaces
 
