@@ -105,17 +105,121 @@ def test_graph_decode_comparator_guards_near_tie_flips(monkeypatch: pytest.Monke
     metrics = compare([0, 0, 2], eager_logits, [0, 1, 0], replay_logits, allow_near_tie_flip=True)
     assert metrics["matching_tokens"] == 1
 
-    # A full preference reversal ([2, 0] vs [0, 2]) must fail even when near-tie flips are allowed.
-    reversal_eager = torch.tensor([[5.0, 0.0], [2.0, 0.0]], dtype=torch.bfloat16)
-    reversal_replay = torch.tensor([[5.0, 0.0], [0.0, 2.0]], dtype=torch.bfloat16)
+    # A combined swing >= 1.35 nats (e.g. +0.95 vs -0.95, each < 1.0) must fail.
+    swing_eager = torch.tensor([[5.0, 0.0], [0.95, 0.0]], dtype=torch.bfloat16)
+    swing_replay = torch.tensor([[5.0, 0.0], [0.0, 0.95]], dtype=torch.bfloat16)
     with pytest.raises(AssertionError):
-        compare([0, 0], reversal_eager, [0, 1], reversal_replay, allow_near_tie_flip=True)
+        compare([0, 0], swing_eager, [0, 1], swing_replay, allow_near_tie_flip=True)
+
+    # A flip whose replay token shifts by >= _LOGPROB_TOLERANCE across runs must fail even
+    # when the competing pair stays near-tied in both runs.
+    shift_eager = torch.tensor([[5.0, 0.0, 0.0], [1.2, 1.0, 5.0]], dtype=torch.bfloat16)
+    shift_replay = torch.tensor([[5.0, 0.0, 0.0], [1.0, 1.2, -5.0]], dtype=torch.bfloat16)
+    with pytest.raises(AssertionError):
+        compare([0, 0], shift_eager, [0, 1], shift_replay, allow_near_tie_flip=True)
+
+    # A flip before min_matching_tokens must fail so most replayed steps cannot be skipped.
+    with pytest.raises(AssertionError):
+        compare(
+            [0, 0, 2],
+            eager_logits,
+            [0, 1, 0],
+            replay_logits,
+            allow_near_tie_flip=True,
+            min_matching_tokens=2,
+        )
 
     # Step 0 comes from eager prefill in both runs, so a near-tie flip there must fail.
     step0_eager = torch.tensor([[1.1, 1.0], [5.0, 0.0]], dtype=torch.bfloat16)
     step0_replay = torch.tensor([[1.0, 1.1], [5.0, 0.0]], dtype=torch.bfloat16)
     with pytest.raises(AssertionError):
         compare([0, 0], step0_eager, [1, 0], step0_replay, allow_near_tie_flip=True)
+
+
+@pytest.mark.cpu_only
+def test_deterministic_causal_lm_wires_fixed_rows_processor_and_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch import speculative as spec_mod
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as dec_mod
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_10x__default.modeling import (
+        ShortcutBf16ForCausalLM,
+    )
+    from tensorrt_llm._torch.modules.context_logits import context_logits_heads
+    from tensorrt_llm._torch.modules.embedding import LMHead
+    from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
+    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
+    from tensorrt_llm.mapping import Mapping
+    from tensorrt_llm.models.modeling_utils import QuantConfig
+    from tensorrt_llm.quantization.mode import QuantAlgo
+
+    warnings: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        dec_mod.logger,
+        "warning_once",
+        lambda *message, key: warnings.append((" ".join(message), key)),
+    )
+    monkeypatch.setattr(dec_mod, "allreduce_group_args", lambda m, strategy=0: {})
+    monkeypatch.setattr(spec_mod, "get_spec_worker", lambda *a, **k: None)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _: SimpleNamespace(multi_processor_count=1, major=10, minor=7),
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    def build(
+        *,
+        det: bool,
+        attn_dp: bool = False,
+        quantized_head: bool = False,
+        mtp: bool = False,
+    ) -> ShortcutBf16ForCausalLM:
+        warnings.clear()
+        monkeypatch.setenv("FORCE_DETERMINISTIC", "1" if det else "0")
+        spec = MTPDecodingConfig(max_draft_len=2) if mtp else None
+        cfg = (
+            _text_config(num_nextn_predict_layers=2, mtp_use_repeated_layer=True)
+            if mtp
+            else _text_config()
+        )
+        quant_dict = {"lm_head": QuantConfig(quant_algo=QuantAlgo.FP8)} if quantized_head else None
+        mc = ModelConfig(
+            pretrained_config=cfg,
+            spec_config=spec,
+            quant_config=QuantConfig(quant_algo=QuantAlgo.MIXED_PRECISION)
+            if quantized_head
+            else QuantConfig(),
+            quant_config_dict=quant_dict,
+            mapping=Mapping(world_size=1, tp_size=1, enable_attention_dp=attn_dp),
+        )
+        return ShortcutBf16ForCausalLM(mc)
+
+    default_model = build(det=False)
+    assert type(default_model.logits_processor) is LogitsProcessor
+    assert not warnings
+
+    det_model = build(det=True)
+    assert isinstance(det_model.logits_processor, dec_mod.FixedRowsLogitsProcessor)
+    assert det_model.logits_processor.allow_context_logits_plan is False
+    assert [key for _, key in warnings] == ["shortcut_deterministic_context_logits"]
+    monkeypatch.setattr(LMHead, "supports_context_logits_workspace", property(lambda _s: True))
+    assert context_logits_heads(det_model, Mapping(world_size=1), is_spec_decode=False) == ()
+
+    dp_model = build(det=True, attn_dp=True)
+    assert isinstance(dp_model.logits_processor, dec_mod.FixedRowsLogitsProcessor)
+    assert not warnings
+
+    quant_model = build(det=True, quantized_head=True)
+    assert isinstance(quant_model.logits_processor, dec_mod.FixedRowsLogitsProcessor)
+    assert not warnings
+
+    mtp_model = build(det=True, mtp=True)
+    assert isinstance(mtp_model.logits_processor, dec_mod.FixedRowsLogitsProcessor)
+    assert mtp_model.draft_model is not None
+    assert mtp_model.draft_model.mtp_layers[0].shared_head is mtp_model.logits_processor
+    assert not warnings
 
 
 @pytest.mark.skipif(
@@ -159,11 +263,15 @@ def test_fixed_rows_logits_ignore_cobatched_rows() -> None:
     head = torch.nn.Linear(4096, 32768, bias=False, device="cuda", dtype=torch.bfloat16)
     with torch.no_grad():
         head.weight.copy_(torch.randn(head.weight.shape, device="cuda", generator=gen) * 0.02)
-        # More than 128 rows exercises both multi-chunk concatenation and tail padding.
+        # More than 128 rows exercises both pre-allocated multi-chunk output and tail padding.
         hidden = torch.randn(135, 4096, device="cuda", generator=gen).bfloat16()
         processor = FixedRowsLogitsProcessor()
         batched = processor(hidden, head, None, True)
+        assert batched.dtype == torch.float32
         torch.testing.assert_close(batched, head(hidden).float(), rtol=2e-2, atol=2e-2)
+        batched_bf16 = processor(hidden, head, None, True, keep_lm_head_dtype=True)
+        assert batched_bf16.dtype == torch.bfloat16
+        assert torch.equal(batched_bf16.float(), batched)
         for row in (0, 1, 15, 127, 128, 134):
             single = processor(hidden[row : row + 1], head, None, True)
             assert torch.equal(batched[row : row + 1], single)

@@ -471,6 +471,39 @@ def test_sm107_bf16_memory_threshold_boundary(
             _route(None, 4, 2, capability=(10, 7))
 
 
+@pytest.mark.parametrize(
+    "memory_gib,gpn,match",
+    [
+        (165.0, 4, "BF16 Nemotron Shortcut checkpoint requires"),
+        (279.8, 4, "2x4 eight-rank BF16"),
+        (279.8, 8, "Unsupported BF16 text decoder mapping"),
+    ],
+    ids=["sub256_2x4", "full256_2x4", "full256_1x8"],
+)
+def test_sm107_rejects_8gpu_bf16(
+    monkeypatch: pytest.MonkeyPatch, memory_gib: float, gpn: int, match: str
+) -> None:
+    monkeypatch.setattr(routing_module, "_device_memory_gib", lambda: memory_gib)
+    with pytest.raises(NoTarget, match=match):
+        _route(None, 8, 2, capability=(10, 7), gpus_per_node=gpn)
+
+
+@pytest.mark.parametrize(
+    "quant,world,attn_dp",
+    [
+        (QuantAlgo.MIXED_PRECISION, 4, False),
+        (QuantAlgo.MIXED_PRECISION, 4, True),
+        (QuantAlgo.MIXED_PRECISION, 2, False),
+        (QuantAlgo.MXFP8, 4, False),
+    ],
+    ids=["nvfp4-tp4", "nvfp4-dep4", "nvfp4-tp2", "mxfp8-tp4"],
+)
+def test_sm107_rejects_online_expert_placement(quant: QuantAlgo, world: int, attn_dp: bool) -> None:
+    lb = MoeLoadBalancerConfig(num_slots=16 + world, layer_updates_per_iter=1)
+    with pytest.raises(NoTarget, match="Online expert placement is not validated on SM"):
+        _route(quant, world, 1, attn_dp=attn_dp, capability=(10, 7), moe_load_balancer=lb)
+
+
 @pytest.mark.parametrize("media", [False, True], ids=["causal_lm", "vlm"])
 @pytest.mark.parametrize("requested_dtype", ["auto", "nvfp4"])
 def test_sm107_retains_nvfp4_kv_cache_for_nvfp4_target(

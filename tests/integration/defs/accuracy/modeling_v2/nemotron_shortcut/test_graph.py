@@ -17,9 +17,13 @@ from ._engine import BF16_MEMORY_MIB, shortcut_text_engine
 # Reuse the probability-ratio bound from the Nano prefill-graph test and
 # ray_orchestrator/multi_gpu/test_accuracy_with_allreduce_strategy.py.
 _LOGPROB_TOLERANCE = 2.30
-# A greedy-token flip on a captured decode step is only excused when both runs
-# rate the competing tokens within 1.0 nat (~2.7x probability ratio).
+# A greedy-token flip on a captured decode step is only excused when each run's
+# margin is within 1.0 nat and the combined preference swing across both runs is
+# within 1.35 nats (~3.86x total ratio, vs ~7.4x from two independent 1.0 bounds).
 _NEAR_TIE_LOGPROB_GAP = 1.0
+_NEAR_TIE_COMBINED_SWING = 1.35
+# At least half of the 12 generated tokens must match before excusing a flip.
+_MIN_MATCHING_TOKENS = 6
 
 
 def _allows_near_tie_flip(sm_version: int, precision: str) -> bool:
@@ -36,6 +40,7 @@ def _compare_decode_outputs(
     actual_logits: torch.Tensor,
     *,
     allow_near_tie_flip: bool = False,
+    min_matching_tokens: int = 1,
 ) -> dict[str, float]:
     assert len(expected_ids) > 0
     assert len(actual_ids) == len(expected_ids)
@@ -54,18 +59,28 @@ def _compare_decode_outputs(
         (step for step, (e, a) in enumerate(zip(expected_ids, actual_ids)) if e != a),
         len(expected_ids),
     )
+    replay_token_diff = 0.0
     if first_diff < len(expected_ids):
+        assert first_diff >= min_matching_tokens
         eager, replay = expected_ids[first_diff], actual_ids[first_diff]
         eager_step, replay_step = expected_all[first_diff], actual_all[first_diff]
-        assert (eager_step[eager] - eager_step[replay]).abs() < _NEAR_TIE_LOGPROB_GAP
-        assert (replay_step[replay] - replay_step[eager]).abs() < _NEAR_TIE_LOGPROB_GAP
+        eager_margin = (eager_step[eager] - eager_step[replay]).abs()
+        replay_margin = (replay_step[replay] - replay_step[eager]).abs()
+        assert eager_margin < _NEAR_TIE_LOGPROB_GAP
+        assert replay_margin < _NEAR_TIE_LOGPROB_GAP
+        assert eager_margin + replay_margin < _NEAR_TIE_COMBINED_SWING
+        assert torch.isfinite(eager_step[replay]) and torch.isfinite(replay_step[replay])
+        replay_token_diff = (replay_step[replay] - eager_step[replay]).abs().item()
+        assert replay_token_diff < _LOGPROB_TOLERANCE
     steps = min(first_diff + 1, len(expected_ids))
     rows = torch.arange(steps)
     tokens = torch.tensor(expected_ids[:steps])
     expected_logprobs = expected_all[rows, tokens]
     actual_logprobs = actual_all[rows, tokens]
     assert torch.isfinite(expected_logprobs).all() and torch.isfinite(actual_logprobs).all()
-    max_logprob_diff = (actual_logprobs - expected_logprobs).abs().max().item()
+    max_logprob_diff = max(
+        (actual_logprobs - expected_logprobs).abs().max().item(), replay_token_diff
+    )
     assert max_logprob_diff < _LOGPROB_TOLERANCE
     finite = torch.isfinite(expected_logits[:steps])
     max_logit_diff = (
@@ -150,6 +165,7 @@ def test_decode_graph_replay_matches_eager(
             actual_ids,
             actual_logits,
             allow_near_tie_flip=allow_near_tie_flip,
+            min_matching_tokens=_MIN_MATCHING_TOKENS,
         )
         for name, value in metrics.items():
             record_property(f"prompt_{index}_{name}", value)

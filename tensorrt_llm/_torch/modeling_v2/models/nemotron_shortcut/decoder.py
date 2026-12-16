@@ -25,8 +25,10 @@ from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import reducesca
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import EplbLayer, EplbLayers, eplb_call
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
+from tensorrt_llm._torch.modules.logits_cast import widen_logits_to_fp32
 from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
 from tensorrt_llm._torch.peft.lora.layer import LoraLayer, LoraModuleType
+from tensorrt_llm._utils import nvtx_range
 from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
 from tensorrt_llm.logger import logger
 
@@ -984,16 +986,28 @@ class FixedRowsLogitsProcessor(LogitsProcessor):
 
     Pads 1-D and 2-D inputs to ``_FIXED_LAUNCH_ROWS`` rows per launch so the
     output-head GEMM keeps the same reduction tree regardless of batch size
-    (higher-rank inputs call ``lm_head`` directly). Because variable chunk sizes
-    would break batch invariance, this disables ``ContextLogitsPlan``; steps
-    serving ``prompt_logprobs`` or ``return_context_logits`` materialize all
-    prompt rows in FP32 at once without the bounded workspace or cross-rank OOM
-    coordination.
+    (higher-rank inputs call ``lm_head`` directly). Multi-chunk 2-D inputs
+    pre-allocate a single output tensor and write each chunk into it directly,
+    avoiding an intermediate concatenated BF16 tensor. Because variable chunk
+    sizes would break batch invariance, this disables ``ContextLogitsPlan``;
+    steps serving ``prompt_logprobs`` or ``return_context_logits`` materialize
+    all prompt rows in FP32 at once without the bounded workspace or cross-rank
+    OOM coordination.
     """
 
     def __init__(self) -> None:
         super().__init__(allow_context_logits_plan=False)
 
+    @staticmethod
+    def _project_chunk(
+        lm_head: Callable[[torch.Tensor], torch.Tensor], chunk: torch.Tensor
+    ) -> torch.Tensor:
+        count = chunk.shape[0]
+        if count < _FIXED_LAUNCH_ROWS:
+            chunk = nn.functional.pad(chunk, (0, 0, 0, _FIXED_LAUNCH_ROWS - count))
+        return lm_head(chunk.contiguous())[:count]
+
+    @nvtx_range("LogitsProcessor")
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1003,20 +1017,36 @@ class FixedRowsLogitsProcessor(LogitsProcessor):
         *,
         keep_lm_head_dtype: bool = False,
     ) -> torch.Tensor:
-        def head(rows: torch.Tensor) -> torch.Tensor:
-            if rows.ndim == 2:
-                return ShortcutDecoder._fixed_rows(lm_head, rows)
-            if rows.ndim == 1:
-                return ShortcutDecoder._fixed_rows(lm_head, rows.unsqueeze(0)).squeeze(0)
-            return lm_head(rows)
+        if not return_context_logits:
+            if attn_metadata is not None:
+                last_tokens = torch.cumsum(attn_metadata.seq_lens_cuda, dim=0, dtype=torch.long) - 1
+                hidden_states = hidden_states[last_tokens]
+            else:
+                hidden_states = hidden_states[-1]
 
-        return super().forward(
-            hidden_states,
-            head,
-            attn_metadata,
-            return_context_logits,
-            keep_lm_head_dtype=keep_lm_head_dtype,
-        )
+        if hidden_states.ndim == 2 and hidden_states.shape[0] > _FIXED_LAUNCH_ROWS:
+            rows = hidden_states.shape[0]
+            out: torch.Tensor | None = None
+            for start in range(0, rows, _FIXED_LAUNCH_ROWS):
+                chunk = hidden_states[start : start + _FIXED_LAUNCH_ROWS]
+                projected = self._project_chunk(lm_head, chunk)
+                if out is None:
+                    out = torch.empty(
+                        (rows, *projected.shape[1:]),
+                        dtype=projected.dtype if keep_lm_head_dtype else torch.float32,
+                        device=projected.device,
+                    )
+                out[start : start + chunk.shape[0]].copy_(projected)
+            assert out is not None
+            return out
+
+        if hidden_states.ndim == 2 and hidden_states.shape[0] > 0:
+            logits = self._project_chunk(lm_head, hidden_states)
+        elif hidden_states.ndim == 1:
+            logits = self._project_chunk(lm_head, hidden_states.unsqueeze(0)).squeeze(0)
+        else:
+            logits = lm_head(hidden_states)
+        return logits if keep_lm_head_dtype else widen_logits_to_fp32(logits)
 
 
 class ShortcutForCausalLM(DecoderModelForCausalLM):
