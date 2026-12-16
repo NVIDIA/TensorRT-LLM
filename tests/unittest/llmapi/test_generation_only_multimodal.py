@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-from collections import OrderedDict, defaultdict
+from collections import OrderedDict, UserDict, defaultdict
 from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
@@ -349,23 +349,48 @@ def test_generation_first_decides_from_carried_media(llm):
         submit(llm, PreprocessedInputs([1, 91, 2], prepared), gen_first)
 
 
-def test_text_request_with_empty_media_needs_no_cache_identity(llm, monkeypatch):
+def test_text_request_with_empty_media_needs_no_cache_identity(llm):
     from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
-    from tensorrt_llm.inputs.multimodal import MultimodalParams
 
-    # The hashing wrapper adds an all-zero embedding mask to the processor's
-    # empty multimodal data. That metadata is not media.
-    monkeypatch.setattr(MultimodalParams, "to_handle", lambda self, element: None)
     llm.input_processor = NoItemsProcessor()
     llm.args.multimodal_config = None
-    request = {"prompt": "text", "multi_modal_data": {}}
+    request = {"prompt": "text", "multi_modal_data": {}, "multi_modal_embeddings": None}
     for style in DisaggScheduleStyle:
         disagg = DisaggregatedParams(request_type="generation_only", schedule_style=style)
-        submitted = submit(llm, request, disagg)
-        assert not submitted.multimodal_data["multimodal_embed_mask_cumsum"].any()
-        # Served as text: no identity is required, and KV reuse stays on.
-        assert submitted.multimodal_input is None
+        assert submit(llm, request, disagg) is None
         assert llm._executor.requests[-1]["cache_salt"] is None
+
+
+def test_normalize_media_before_dispatch(llm, monkeypatch) -> None:
+    from tensorrt_llm.inputs.multimodal import MultimodalParams
+
+    class AttachedProcessor(NoItemsProcessor):
+        def attach_multimodal_embeddings(self, inputs, items, sampling_params):
+            assert "multi_modal_data" not in inputs
+            assert list(items) == ["image"] and isinstance(items["image"], list)
+            return [1, 91, 2], {"multimodal_data": {"multimodal_embedding": items["image"]}}
+
+    monkeypatch.setattr(MultimodalParams, "to_handle", lambda self, element: None)
+    llm.input_processor = AttachedProcessor()
+    llm.args.multimodal_config = None
+    image = torch.ones(1, 4)
+    data = UserDict(image=[], audio=None)
+    embeddings = {"image": (image,), "video": None}
+    request = {"prompt": "text", "multi_modal_data": data, "multi_modal_embeddings": embeddings}
+    for inputs in (request, llm.preprocess(request)):
+        mm = submit(llm, inputs, None)
+        assert mm.multimodal_data["multimodal_embedding"][0] is image
+        assert llm._executor.requests[-1]["prompt_token_ids"] == [1, 91, 2]
+    assert data == {"image": [], "audio": None}
+    assert embeddings == {"image": (image,), "video": None}
+    with pytest.raises(ValueError, match="at the same time"):
+        llm.preprocess({**request, "multi_modal_data": {"image": [image]}})
+    for field in ("multi_modal_data", "multi_modal_embeddings"):
+        with pytest.raises(ValueError, match=field):
+            llm.preprocess({"prompt": "text", field: [image]})
+    gen = DisaggregatedParams(request_type="generation_only")
+    with pytest.raises(ValueError, match="flat sequence"):
+        submit(llm, {"prompt_token_ids": [[1, 2]], "multi_modal_data": {}}, gen)
 
 
 @pytest.mark.parametrize(
@@ -416,7 +441,14 @@ def test_placeholder_in_a_text_request_is_text(llm, monkeypatch, data):
 
     # Only the request says that it brings no media. That holds when it is
     # submitted directly, prepared first, or relayed by the context worker.
-    for media in ({}, {"multi_modal_data": {}}, {"multi_modal_data": {"image": None, "video": []}}):
+    for media in (
+        {},
+        {"multi_modal_data": None},
+        {"prompt_token_ids": None, "multi_modal_data": {}},
+        {"multi_modal_data": {}},
+        {"multi_modal_data": {"image": None, "video": []}},
+        {"multi_modal_embeddings": {"video": (), "image": torch.empty(0, 4)}},
+    ):
         request = {"prompt": "text", **media}
         reply = relayed(request)
         assert reply.multimodal_positions == []
@@ -555,7 +587,11 @@ def test_media_handoff_with_an_empty_mapping_restores_the_context_state(llm, emp
     }
     llm.input_processor = EmptyDictProcessor()
     llm.args.multimodal_config = None
-    forms = ({"prompt_token_ids": ids}, {"prompt_token_ids": ids, "multi_modal_data": empty})
+    forms = (
+        {"prompt_token_ids": ids},
+        {"prompt_token_ids": ids, "multi_modal_data": empty},
+        {"prompt_token_ids": ids, "multi_modal_data": empty, "multi_modal_embeddings": {}},
+    )
     # Both forms enqueue the same state, without the image, with KV reuse on and off.
     for reuse in (True, False):
         llm.args.kv_cache_config.enable_block_reuse = reuse

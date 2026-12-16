@@ -831,7 +831,8 @@ def test_failed_first_prompt_does_not_disable_multimodal_hashing(
     assert processor.multimodal_hashing_supported is None
     processor.reject = False
     # An empty video must not change the image identity on either request.
-    media = {**inputs["multi_modal_data"], "video": empty_video}
+    images = tuple(inputs["multi_modal_data"]["image"])
+    media = {"image": images, "video": empty_video}
     with_video = {**inputs, "multi_modal_data": media}
     requests = (with_video, inputs) if empty_first else (inputs, with_video)
     for request in requests:
@@ -839,6 +840,7 @@ def test_failed_first_prompt_does_not_disable_multimodal_hashing(
         assert processor.multimodal_hashing_supported is True
         assert extra["multimodal_input"].multimodal_hashes == [_CONTENT_HASH_SNAPSHOT["image"]]
     assert with_video["multi_modal_data"]["video"] is empty_video
+    assert with_video["multi_modal_data"]["image"] is images
     # A UUID mismatch affects only the current request.
     for supported in (True, None):
         processor.multimodal_hashing_supported = supported
@@ -850,6 +852,18 @@ def test_failed_first_prompt_does_not_disable_multimodal_hashing(
     processor.concurrent_probe = True
     wrapped(two_uuids, None)
     assert processor.multimodal_hashing_supported is True
+
+
+def test_sample_rate_pair_is_one_media_item() -> None:
+    clip = (np.zeros(4, dtype=np.float32), 16000)
+
+    class Processor(_KwargsHashFakeProcessor):
+        def __call__(self, inputs: dict, sampling_params: object) -> tuple[list[int], dict]:
+            assert inputs["multi_modal_data"]["audio"] == [clip]
+            return super().__call__(inputs, sampling_params)
+
+    wrapped = create_input_processor_with_hash(Processor())
+    wrapped({"prompt": "x", "multi_modal_data": {"audio": clip}}, None)
 
 
 def test_media_without_identity_runs_processor_once():

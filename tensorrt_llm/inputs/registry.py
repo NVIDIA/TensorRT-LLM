@@ -1682,10 +1682,41 @@ class _InputProcessorCallable(Protocol):
 
 
 def _has_media_items(value: object) -> bool:
-    """None and empty lists or tuples represent an absent modality."""
-    if isinstance(value, (list, tuple)):
+    """Check for an item without evaluating a tensor as a boolean."""
+    if isinstance(value, torch.Tensor):
+        return value.numel() > 0
+    if isinstance(value, np.ndarray):
+        return value.size > 0
+    if isinstance(value, (list, tuple, str, bytes, Mapping)):
         return bool(value)
     return value is not None
+
+
+def _normalize_media(inputs: dict) -> None:
+    """Normalize the media fields in a private copy of a prompt."""
+    for key in ("multi_modal_data", "multi_modal_embeddings"):
+        media = inputs.pop(key, None)
+        if media is None:
+            continue
+        if not isinstance(media, Mapping):
+            raise ValueError(f"{key} must be a mapping.")
+        items = {}
+        for name, value in media.items():
+            if not _has_media_items(value):
+                continue
+            if isinstance(value, tuple) and len(value) == 2 and isinstance(
+                    value[1], (int, float, np.number)):
+                # A sample buffer and its rate form one item.
+                value = [value]
+            elif isinstance(value, (tuple, list)):
+                value = list(value)
+            items[name] = value
+        if items:
+            inputs[key] = items
+    if "multi_modal_data" in inputs and "multi_modal_embeddings" in inputs:
+        raise ValueError(
+            "Passing 'multi_modal_data' and 'multi_modal_embeddings' at the "
+            "same time is not supported.")
 
 
 def _validate_media_representations(modality: str, items: list | tuple) -> bool:
@@ -1780,6 +1811,26 @@ def create_input_processor_with_hash(
     Returns:
         A wrapped processor that modifies prompts before processing.
     """
+    process = _create_input_processor_with_hash(
+        input_processor, hash_lib, encoder_cache_enabled=encoder_cache_enabled)
+
+    def process_raw(
+        inputs: TextPrompt, sampling_params: SamplingParams
+    ) -> tuple[list[int], ExtraProcessedInputs | None]:
+        inputs = inputs.copy()
+        _normalize_media(inputs)
+        return process(inputs, sampling_params)
+
+    return process_raw
+
+
+def _create_input_processor_with_hash(
+    input_processor: BaseMultimodalInputProcessor,
+    hash_lib=default_hasher,
+    *,
+    encoder_cache_enabled: bool = False,
+) -> _InputProcessorCallable:
+    """Process a prompt whose media fields are already normalized."""
     if callable(getattr(input_processor, "get_mm_encoder_item_metadata", None)):
         raise TypeError(
             "get_mm_encoder_item_metadata() has been removed; implement "
@@ -1974,20 +2025,11 @@ def create_input_processor_with_hash(
     def process_prompt_maybe_hash(
         inputs: TextPrompt, sampling_params: SamplingParams
     ) -> Tuple[List[int], Optional[ExtraProcessedInputs]]:
-        # Hash, process and count the same items. Leave the caller's prompt intact.
-        raw_mm_data = inputs.get("multi_modal_data", {})
-        mm_data = {
-            modality: items
-            for modality, items in raw_mm_data.items()
-            if _has_media_items(items)
-        }
-        if len(mm_data) != len(raw_mm_data):
-            inputs = inputs.copy()
-            inputs["multi_modal_data"] = mm_data
+        mm_data = inputs.get("multi_modal_data", {})
         has_float_group = False
         for modality in ("image", "video"):
             items = mm_data.get(modality)
-            if isinstance(items, (list, tuple)) and len(items) > 1:
+            if isinstance(items, list) and len(items) > 1:
                 has_float_group |= _validate_media_representations(
                     modality, items)
         supported = getattr(input_processor, "multimodal_hashing_supported",

@@ -43,8 +43,11 @@ from tensorrt_llm.inputs.multimodal import MultimodalParams, _compute_mm_masks
 from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
 from tensorrt_llm.inputs.registry import (_MISSING_MROPE_POSITION_CHECK,
                                           BaseMultimodalInputProcessor,
-                                          InputProcessor, _has_media_items,
-                                          _mm_data_to_counts)
+                                          InputProcessor)
+from tensorrt_llm.inputs.registry import \
+    _create_input_processor_with_hash as create_input_processor_with_hash
+from tensorrt_llm.inputs.registry import (_has_media_items, _mm_data_to_counts,
+                                          _normalize_media)
 from tensorrt_llm.kv_hints import KvHintsInput
 from tensorrt_llm.llmapi import tracing
 from tensorrt_llm.metrics.enums import MetricNames
@@ -69,8 +72,8 @@ from ..executor.startup_checks import (check_architecture_registered,
 from ..executor.utils import (RequestError, create_mpi_comm_session,
                               get_spawn_proxy_process_env)
 from ..inputs import (GenerationInputs, PromptInputs, TokensPrompt,
-                      create_input_processor, create_input_processor_with_hash,
-                      maybe_compute_mm_embed_cumsum, prompt_inputs)
+                      create_input_processor, maybe_compute_mm_embed_cumsum,
+                      prompt_inputs)
 from ..inputs.prompt_embeds import (PrebuiltPromptEmbeds, PromptEmbeds,
                                     build_prompt_embeds, multimodal_item_spans,
                                     multimodal_run_spans, remap_prompt_embeds)
@@ -920,7 +923,8 @@ class BaseLLM:
     @staticmethod
     def _copy_prompt_inputs(inputs: PromptInputs) -> PromptInputs:
         if isinstance(inputs, dict):
-            return dict(inputs)
+            inputs = dict(inputs)
+            _normalize_media(inputs)
         return inputs
 
     @classmethod
@@ -967,29 +971,12 @@ class BaseLLM:
         if isinstance(inputs, str):
             return True
         if (not isinstance(inputs, dict) or "prompt" not in inputs
-                or "prompt_token_ids" in inputs
-                or inputs.get("multi_modal_embeddings") is not None):
+                or inputs.get("prompt_token_ids") is not None):
             return False
-        return BaseLLM._holds_no_media_items(inputs.get("multi_modal_data"))
-
-    @staticmethod
-    def _holds_no_media_items(mm_data: Any) -> bool:
-        return not any(_has_media_items(d) for _, d in (mm_data or {}).items())
-
-    @staticmethod
-    def _has_empty_media_dict(inputs: Mapping[str, Any]) -> bool:
-        """A list of token IDs with a dict that holds no media item is bare.
-
-        Such a request is handled as the same request without
-        `multi_modal_data`: its IDs are used as given and never processed.
-        Any other ID container or mapping type is not read.
-        """
-        ids = inputs.get("prompt_token_ids")
-        mm_data = inputs.get("multi_modal_data")
-        return (isinstance(ids, list) and isinstance(mm_data, dict)
-                and inputs.get("multi_modal_embeddings") is None
-                and BaseLLM._holds_no_media_items(mm_data)
-                and BaseLLM._is_token_id_list(ids))
+        return not any(
+            _has_media_items(items)
+            for key in ("multi_modal_data", "multi_modal_embeddings")
+            for items in (inputs.get(key) or {}).values())
 
     @staticmethod
     def _carries_media(params: MultimodalParams) -> bool:
@@ -1604,10 +1591,14 @@ class BaseLLM:
             if mm_ids is None and vocab_size is None:
                 return
             if isinstance(prompt_token_ids, (list, tuple)):
-                has_media = (
-                    not set(mm_ids.tolist()).isdisjoint(prompt_token_ids)
-                    if mm_ids is not None else max(prompt_token_ids,
-                                                   default=-1) >= vocab_size)
+                try:
+                    has_media = (
+                        not set(mm_ids.tolist()).isdisjoint(prompt_token_ids)
+                        if mm_ids is not None else max(
+                            prompt_token_ids, default=-1) >= vocab_size)
+                except TypeError as error:
+                    raise ValueError(
+                        "Expected a flat sequence of token IDs.") from error
             else:
                 mask, _, _ = _compute_mm_masks(
                     torch.as_tensor(prompt_token_ids), vocab_size, mm_ids, None)
@@ -1680,9 +1671,6 @@ class BaseLLM:
             )
 
         inputs = prompt_inputs(inputs)
-        if BaseLLM._has_empty_media_dict(inputs):
-            # In the SDK's copy, so that no path below reads the dict.
-            del inputs["multi_modal_data"]
 
         if "multi_item_part_lens" in inputs:
             raise ValueError(
@@ -1760,7 +1748,7 @@ class BaseLLM:
                     cast(BaseMultimodalInputProcessor, self.input_processor))
         # This condition is to ensure that this branch is not hit for models that expand
         # placeholder token IDs with MM data.
-        elif ("prompt_token_ids" in inputs
+        elif (inputs.get("prompt_token_ids") is not None
               and inputs.get("multi_modal_data") is None
               and inputs.get("multi_modal_embeddings") is None):
             prompt_token_ids = inputs['prompt_token_ids']
