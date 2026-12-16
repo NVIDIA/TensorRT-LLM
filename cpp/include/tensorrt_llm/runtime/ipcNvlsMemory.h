@@ -91,6 +91,26 @@ enum class IpcNvlsRendezvousKind
     kTorchDist,
 };
 
+//! A cuMemCreate failure agreed by every rank before exchanging allocation handles.
+class IpcNvlsAllocationError : public std::runtime_error
+{
+public:
+    IpcNvlsAllocationError(CUresult result, size_t rank)
+        : std::runtime_error("NVLS cuMemCreate failed on group rank " + std::to_string(rank) + " with CUDA result "
+            + std::to_string(static_cast<int>(result)))
+        , mResult(result)
+    {
+    }
+
+    [[nodiscard]] CUresult result() const
+    {
+        return mResult;
+    }
+
+private:
+    CUresult mResult;
+};
+
 //! Type-erased rendezvous used by NVLS allocations. Implementations own their
 //! communication group, so the group remains alive for the allocation lifetime.
 class IpcNvlsRendezvous
@@ -107,6 +127,37 @@ public:
     [[nodiscard]] virtual uintptr_t identity() const = 0;
     [[nodiscard]] virtual IpcNvlsRendezvousKind kind() const = 0;
     [[nodiscard]] virtual std::string describe() const = 0;
+
+    //! Exchange local allocation outcomes before any rank enters the handle exchange.
+    //! Prefer unexpected errors over OOM so optional-workspace fallback cannot hide them.
+    //! Return optional metadata in rank order, with each rank's result as its first field.
+    std::vector<int64_t> checkAllocationResult(CUresult result, std::vector<int64_t> metadata = {}) const
+    {
+        metadata.insert(metadata.begin(), static_cast<int64_t>(result));
+        auto const results = allGather(metadata);
+        size_t failedRank = results.size();
+        for (size_t peer = 0; peer < results.size() / metadata.size(); ++peer)
+        {
+            auto const peerResult = results[peer * metadata.size()];
+            if (peerResult != CUDA_SUCCESS)
+            {
+                if (failedRank == results.size())
+                {
+                    failedRank = peer;
+                }
+                if (peerResult != CUDA_ERROR_OUT_OF_MEMORY)
+                {
+                    failedRank = peer;
+                    break;
+                }
+            }
+        }
+        if (failedRank != results.size())
+        {
+            throw IpcNvlsAllocationError(static_cast<CUresult>(results[failedRank * metadata.size()]), failedRank);
+        }
+        return results;
+    }
 
     //! Run a local setup phase on every rank and exchange its outcome before continuing.
     //! The callback must not contain collectives. This cannot recover from process death

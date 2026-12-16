@@ -216,11 +216,12 @@ public:
         TLLM_CHECK_WITH_INFO(bytes > 0, "NVLS allocation size must be positive");
 
         std::shared_ptr<IpcCommunicator> communicator;
-        auto const handleType = detail::getIpcNvlsMemHandleType();
-        auto const handleTypes = allGather({static_cast<int64_t>(handleType)});
-        for (auto const peerHandleType : handleTypes)
+        CUresult allocationResult{};
+        auto const handleType = detail::getIpcNvlsMemHandleType(&allocationResult);
+        auto const metadata = checkAllocationResult(allocationResult, {static_cast<int64_t>(handleType)});
+        for (size_t offset = 1; offset < metadata.size(); offset += 2)
         {
-            TLLM_CHECK_WITH_INFO(peerHandleType == static_cast<int64_t>(handleType),
+            TLLM_CHECK_WITH_INFO(metadata[offset] == static_cast<int64_t>(handleType),
                 "TorchDist NVLS ranks selected different IPC handle types; check FABRIC permissions on every rank");
         }
         if (handleType == CU_MEM_HANDLE_TYPE_FABRIC)
@@ -231,7 +232,7 @@ public:
         {
             communicator = std::make_shared<IpcSocketProcessGroupCommunicator>(mProcessGroup);
         }
-        auto* handle = detail::ipcNvlsAllocateWithCommunicator(bytes, std::move(communicator));
+        auto* handle = detail::ipcNvlsAllocateWithCommunicator(bytes, std::move(communicator), *this);
         TLLM_LOG_INFO("ProcessGroup rank %d NVLS allocate %zu bytes, uc_ptr:%p mc_ptr:%p", rank(), bytes,
             (void*) handle->uc_ptr, (void*) handle->mc_ptr);
         return handle;

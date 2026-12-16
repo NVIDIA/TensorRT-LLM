@@ -261,8 +261,12 @@ private:
 // allocated and exported on the current device (i.e. the fabric/IMEX plane is
 // provisioned), else CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR. Used both to pick
 // the NVLS allocation handle type and by ipcNvlsFabricUsable() to gauge usability.
-CUmemAllocationHandleType detail::getIpcNvlsMemHandleType()
+CUmemAllocationHandleType detail::getIpcNvlsMemHandleType(CUresult* allocationResult)
 {
+    if (allocationResult)
+    {
+        *allocationResult = CUDA_SUCCESS;
+    }
     int device_id;
     TLLM_CUDA_CHECK(cudaGetDevice(&device_id));
 
@@ -336,6 +340,11 @@ CUmemAllocationHandleType detail::getIpcNvlsMemHandleType()
     }
     else
     {
+        if (err != CUDA_SUCCESS && allocationResult)
+        {
+            *allocationResult = err;
+            return CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+        }
         CUCHECK(err);
     }
 
@@ -477,7 +486,8 @@ public:
         return allocate(size, communicator);
     }
 
-    static IpcNvlsHandle* allocate(size_t size, std::shared_ptr<IpcCommunicator> const& communicator)
+    static IpcNvlsHandle* allocate(size_t size, std::shared_ptr<IpcCommunicator> const& communicator,
+        IpcNvlsRendezvous const* rendezvous = nullptr)
     {
         TLLM_CHECK_WITH_INFO(communicator != nullptr, "IPC communicator must not be null");
         PendingNvlsAllocation pending;
@@ -520,7 +530,22 @@ public:
         multicastProp.size = size;
         nvlsHandle->size = size;
 
-        CUCHECK(cuMemCreate(&nvlsHandle->uc_handle, size, &prop, 0));
+        CUmemGenericAllocationHandle allocationHandle{};
+        auto const allocationResult = cuMemCreate(&allocationHandle, size, &prop, 0);
+        if (allocationResult == CUDA_SUCCESS)
+        {
+            nvlsHandle->uc_handle = allocationHandle;
+        }
+        if (rendezvous)
+        {
+            // All ranks must agree before mapping or exporting memory. On failure,
+            // pending releases successful local allocations during stack unwinding.
+            rendezvous->checkAllocationResult(allocationResult);
+        }
+        else
+        {
+            CUCHECK(allocationResult);
+        }
         CUCHECK(cuMemAddressReserve(&nvlsHandle->uc_va, size, granularity, 0U, 0));
         CUCHECK(cuMemMap(nvlsHandle->uc_va, size, 0, nvlsHandle->uc_handle, 0));
         pending.unicastMapped = true;
@@ -846,9 +871,10 @@ IpcNvlsHandle* ipcNvlsAllocate(size_t size, std::set<int> group, std::shared_ptr
 }
 
 #if ENABLE_MULTI_DEVICE && !ENABLE_NVSHMEM
-IpcNvlsHandle* detail::ipcNvlsAllocateWithCommunicator(size_t size, std::shared_ptr<IpcCommunicator> communicator)
+IpcNvlsHandle* detail::ipcNvlsAllocateWithCommunicator(
+    size_t size, std::shared_ptr<IpcCommunicator> communicator, IpcNvlsRendezvous const& rendezvous)
 {
-    auto* handle = NVLSCudaAllocator::allocate(size, communicator);
+    auto* handle = NVLSCudaAllocator::allocate(size, communicator, &rendezvous);
     recordNvlsAllocation(handle);
     return handle;
 }

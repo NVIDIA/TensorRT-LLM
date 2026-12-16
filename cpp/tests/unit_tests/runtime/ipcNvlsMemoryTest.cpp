@@ -35,7 +35,8 @@ struct SetupGatherState
 {
     std::mutex mutex;
     std::condition_variable ready;
-    std::array<int64_t, 2> failures{};
+    std::array<std::vector<int64_t>, 2> outcomes;
+    std::array<int, 2> exchanges{};
     int arrivals = 0;
 };
 
@@ -61,14 +62,20 @@ public:
     std::vector<int64_t> allGather(std::vector<int64_t> const& values) const override
     {
         std::unique_lock<std::mutex> lock(mState.mutex);
-        mState.failures.at(mRank) = values.at(0);
+        mState.outcomes.at(mRank) = values;
+        ++mState.exchanges.at(mRank);
         ++mState.arrivals;
         mState.ready.notify_all();
         if (!mState.ready.wait_for(lock, std::chrono::seconds(5), [&] { return mState.arrivals == size(); }))
         {
             throw std::runtime_error("A rank skipped the setup outcome exchange");
         }
-        return {mState.failures.begin(), mState.failures.end()};
+        std::vector<int64_t> result;
+        for (auto const& outcome : mState.outcomes)
+        {
+            result.insert(result.end(), outcome.begin(), outcome.end());
+        }
+        return result;
     }
 
     int rank() const override
@@ -142,12 +149,94 @@ TEST(IpcNvlsRendezvousTest, LocalSetupFailureReachesEveryRank)
         EXPECT_EQ(state.arrivals, 2);
         for (int rank = 0; rank < 2; ++rank)
         {
+            EXPECT_EQ(state.exchanges[rank], 1);
             EXPECT_EQ(continued[rank], failingRank < 0);
             std::string const expected = failingRank < 0 ? ""
                 : rank == failingRank
                 ? "Injected CUDA setup failure"
                 : "NVLS barrier initialization failed on group rank " + std::to_string(failingRank);
             EXPECT_EQ(errors[rank], expected);
+        }
+    }
+}
+
+TEST(IpcNvlsRendezvousTest, AllocationResultAgreesBeforeContinuation)
+{
+    struct TestCase
+    {
+        std::array<CUresult, 2> results;
+        CUresult expected;
+        std::array<std::vector<int64_t>, 2> metadata{};
+    };
+
+    constexpr int64_t kPosixHandle = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+    constexpr int64_t kFabricHandle = CU_MEM_HANDLE_TYPE_FABRIC;
+    // The caller validates handle compatibility after allocation succeeds.
+    std::array<TestCase, 8> const cases{{
+        {{CUDA_SUCCESS, CUDA_SUCCESS}, CUDA_SUCCESS, {{{kPosixHandle}, {kPosixHandle}}}},
+        {{CUDA_ERROR_OUT_OF_MEMORY, CUDA_SUCCESS}, CUDA_ERROR_OUT_OF_MEMORY},
+        {{CUDA_SUCCESS, CUDA_ERROR_OUT_OF_MEMORY}, CUDA_ERROR_OUT_OF_MEMORY, {{{kPosixHandle}, {kFabricHandle}}}},
+        {{CUDA_ERROR_OUT_OF_MEMORY, CUDA_ERROR_INVALID_VALUE}, CUDA_ERROR_INVALID_VALUE,
+            {{{kPosixHandle}, {kFabricHandle}}}},
+        {{CUDA_ERROR_INVALID_VALUE, CUDA_ERROR_OUT_OF_MEMORY}, CUDA_ERROR_INVALID_VALUE,
+            {{{kFabricHandle}, {kPosixHandle}}}},
+        {{CUDA_ERROR_INVALID_VALUE, CUDA_ERROR_NOT_SUPPORTED}, CUDA_ERROR_INVALID_VALUE},
+        {{CUDA_ERROR_NOT_SUPPORTED, CUDA_ERROR_INVALID_VALUE}, CUDA_ERROR_NOT_SUPPORTED},
+        {{CUDA_SUCCESS, CUDA_SUCCESS}, CUDA_SUCCESS, {{{kPosixHandle}, {kFabricHandle}}}},
+    }};
+    for (auto const& testCase : cases)
+    {
+        SCOPED_TRACE(::testing::PrintToString(testCase.results));
+        SetupGatherState state;
+        std::array<CUresult, 2> errors{CUDA_SUCCESS, CUDA_SUCCESS};
+        std::array<bool, 2> continued{};
+        std::array<bool, 2> unexpectedErrors{};
+        std::array<std::vector<int64_t>, 2> gathered;
+        std::array<std::thread, 2> workers;
+        for (int rank = 0; rank < 2; ++rank)
+        {
+            workers[rank] = std::thread(
+                [&, rank]
+                {
+                    SetupTestRendezvous rendezvous(rank, state);
+                    try
+                    {
+                        gathered[rank]
+                            = rendezvous.checkAllocationResult(testCase.results[rank], testCase.metadata[rank]);
+                        continued[rank] = true;
+                    }
+                    catch (tr::IpcNvlsAllocationError const& error)
+                    {
+                        errors[rank] = error.result();
+                    }
+                    catch (std::exception const&)
+                    {
+                        unexpectedErrors[rank] = true;
+                    }
+                });
+        }
+        for (auto& worker : workers)
+        {
+            worker.join();
+        }
+        EXPECT_EQ(state.arrivals, 2);
+        std::vector<int64_t> expectedPayload;
+        if (testCase.expected == CUDA_SUCCESS)
+        {
+            for (int rank = 0; rank < 2; ++rank)
+            {
+                expectedPayload.push_back(CUDA_SUCCESS);
+                auto const& metadata = testCase.metadata[rank];
+                expectedPayload.insert(expectedPayload.end(), metadata.begin(), metadata.end());
+            }
+        }
+        for (int rank = 0; rank < 2; ++rank)
+        {
+            EXPECT_EQ(state.exchanges[rank], 1);
+            EXPECT_EQ(continued[rank], testCase.expected == CUDA_SUCCESS);
+            EXPECT_EQ(errors[rank], testCase.expected);
+            EXPECT_EQ(gathered[rank], expectedPayload);
+            EXPECT_FALSE(unexpectedErrors[rank]);
         }
     }
 }

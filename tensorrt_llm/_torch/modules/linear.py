@@ -5434,13 +5434,9 @@ class Linear(nn.Module):
             runner = runner_type(self.dtype, self._gemm_allreduce_process_group,
                                  device)
             setattr(self, runner_attribute, runner)
-        try:
-            runner.prepare(self.out_features)
-        except RuntimeError as exc:
-            if "GEMM+allreduce workspace slot limit (" not in str(exc):
-                raise
-            # Slots are retained for captured graphs. Every rank agrees on
-            # exhaustion during preparation and keeps this layer unfused.
+        if not runner.prepare(self.out_features):
+            # Every rank agrees on slot exhaustion or TorchDist allocation OOM
+            # during preparation and keeps this layer unfused.
             self.use_fused_gemm_allreduce = False
 
     def pre_reload_weights(self):

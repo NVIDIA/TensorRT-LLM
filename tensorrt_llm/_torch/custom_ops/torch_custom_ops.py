@@ -3568,9 +3568,11 @@ class GemmAllreduceRunner:
     Unprepared runners retain checked host rendezvous on every eager call and
     require collective warmup on each capture stream. Workspaces have immutable
     group/width/dtype/tactic bindings (also stream-bound when unprepared), retained
-    for captured graphs. At most 16 bindings per device are retained; new bindings
-    fail collectively at that limit. Each retains the configured output capacity
-    (128 MiB by default) plus the runner's persistent staging/barrier workspace.
+    for captured graphs. At most 16 bindings per device are retained; prepare()
+    returns False collectively at that limit or on TorchDist allocation OOM.
+    Each binding retains the configured output capacity (128 MiB by default)
+    plus the persistent staging/barrier workspace. Unprepared calls raise on
+    slot or allocation exhaustion.
     """
 
     runner_dict = dict()
@@ -3594,7 +3596,7 @@ class GemmAllreduceRunner:
                         input_dtype, output_dtype, process_group.boxed())
         self.runner = self.runner_dict[instance_key]
 
-    def prepare(self, columns: int, tactic: int = -1) -> None:
+    def prepare(self, columns: int, tactic: int = -1) -> bool:
         """Collectively prepare an immutable binding before inference or capture.
 
         Args:
@@ -3603,10 +3605,14 @@ class GemmAllreduceRunner:
             tactic: Launch-configuration index; negative values select
                 configuration 0. The effective configuration must match across
                 ranks and subsequent prepared calls.
+
+        Returns:
+            False if every rank agreed to fall back because no binding slot or
+            TorchDist allocation memory is available. Other setup failures raise.
         """
-        self._prepared_token = self.runner.prepare_gemm(columns,
-                                                        self.device.index,
-                                                        tactic)
+        token = self.runner.prepare_gemm(columns, self.device.index, tactic)
+        self._prepared_token = token if token >= 0 else None
+        return self._prepared_token is not None
 
     def __call__(self,
                  mat1: torch.Tensor,
@@ -3643,7 +3649,7 @@ class Fp8BlockScaleGemmAllreduceRunner:
                         output_dtype, process_group.boxed()))
         self.runner = self.runner_dict[instance_key]
 
-    def prepare(self, columns: int, tactic: int = -1) -> None:
+    def prepare(self, columns: int, tactic: int = -1) -> bool:
         """Collectively prepare an immutable binding before inference or capture.
 
         Args:
@@ -3652,10 +3658,14 @@ class Fp8BlockScaleGemmAllreduceRunner:
             tactic: Launch-configuration index; negative values select
                 configuration 0. The effective configuration must match across
                 ranks and subsequent prepared calls.
+
+        Returns:
+            False if every rank agreed to fall back because no binding slot or
+            TorchDist allocation memory is available. Other setup failures raise.
         """
-        self._prepared_token = self.runner.prepare_gemm(columns,
-                                                        self.device.index,
-                                                        tactic)
+        token = self.runner.prepare_gemm(columns, self.device.index, tactic)
+        self._prepared_token = token if token >= 0 else None
+        return self._prepared_token is not None
 
     def __call__(self,
                  mat1: torch.Tensor,

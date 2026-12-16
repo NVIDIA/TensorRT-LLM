@@ -260,21 +260,40 @@ public:
                 // on the device. Do not evict: even idle entries may be embedded
                 // in a CUDA graph. Each slot has one capacity-sized output and
                 // one fixed-size persistent workspace (including staging).
+                if (!available && key.prepared)
+                {
+                    // Preparation reports agreed exhaustion without throwing,
+                    // so callers can settle their fallback before inference.
+                    return {nullptr, nullptr};
+                }
                 TLLM_CHECK_WITH_INFO(available,
                     "GEMM+allreduce workspace slot limit (%zu per device) reached; captured entries cannot be evicted",
                     kMaxSlotsPerDevice);
-                tensorrt_llm::common::NativeMemoryLabelScope const nativeMemoryLabel(
-                    tensorrt_llm::common::nativeMemoryLabels::kGemmAllreduceNvls);
-                auto handle = std::make_shared<IpcNvlsHandleWrapper>(capacity, rendezvous);
-                GemmAllReduceImplInterface::ProblemArgs maxProblem;
-                int const maxM = capacity / (n * elementSize);
-                maxProblem.argProblemShape(maxM, n, 512, 1)
-                    .argRanks(problem.rank, problem.ranks)
-                    .argLaunchConfig(problem.launch_config);
-                auto workspace = runner->getPersistentWorkspace(maxProblem);
-                workspace->allocate();
-                found = mEntries.emplace(key, Entry{nextSlot, mNextToken++, std::move(workspace), std::move(handle)})
-                            .first;
+                try
+                {
+                    tensorrt_llm::common::NativeMemoryLabelScope const nativeMemoryLabel(
+                        tensorrt_llm::common::nativeMemoryLabels::kGemmAllreduceNvls);
+                    auto handle = std::make_shared<IpcNvlsHandleWrapper>(capacity, rendezvous);
+                    GemmAllReduceImplInterface::ProblemArgs maxProblem;
+                    int const maxM = capacity / (n * elementSize);
+                    maxProblem.argProblemShape(maxM, n, 512, 1)
+                        .argRanks(problem.rank, problem.ranks)
+                        .argLaunchConfig(problem.launch_config);
+                    auto workspace = runner->getPersistentWorkspace(maxProblem);
+                    workspace->allocate();
+                    found
+                        = mEntries.emplace(key, Entry{nextSlot, mNextToken++, std::move(workspace), std::move(handle)})
+                              .first;
+                }
+                catch (tensorrt_llm::runtime::IpcNvlsAllocationError const& error)
+                {
+                    if (key.prepared && error.result() == CUDA_ERROR_OUT_OF_MEMORY)
+                    {
+                        // The allocation outcome is already agreed by every rank.
+                        return {nullptr, nullptr};
+                    }
+                    throw;
+                }
                 ++mNextSlot[groupKey];
                 ++mEntriesPerDevice[key.device_index];
             }
@@ -333,8 +352,8 @@ int64_t prepareGemmImpl(GemmAllReduceImplInterface* runner, GemmAllReduceImplInt
     problem.argProblemShape(1, columns, 128, 1).argRanks(rendezvous->rank(), group).argLaunchConfig(config);
     auto* manager = getGemmAllreduceNvlsMemoryManager();
     auto lock = manager->acquireLock();
-    manager->getWorkspace(runner, problem, key, outputDtype, rendezvous, stream);
-    return manager->bindingToken(key);
+    auto const [workspace, handle] = manager->getWorkspace(runner, problem, key, outputDtype, rendezvous, stream);
+    return workspace ? manager->bindingToken(key) : -1;
 }
 
 at::Tensor runGemmImpl(GemmAllReduceImplInterface* runner, GemmAllReduceImplInterface::ProblemArgs& problem,

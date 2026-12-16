@@ -39,7 +39,9 @@ public:
     [[nodiscard]] virtual CUmemAllocationHandleType getMemHandleType() const = 0;
 };
 
-CUmemAllocationHandleType getIpcNvlsMemHandleType();
-IpcNvlsHandle* ipcNvlsAllocateWithCommunicator(size_t size, std::shared_ptr<IpcCommunicator> communicator);
+// TorchDist callers collect probe allocation failures before selecting a handle type.
+CUmemAllocationHandleType getIpcNvlsMemHandleType(CUresult* allocationResult = nullptr);
+IpcNvlsHandle* ipcNvlsAllocateWithCommunicator(
+    size_t size, std::shared_ptr<IpcCommunicator> communicator, IpcNvlsRendezvous const& rendezvous);
 
 } // namespace tensorrt_llm::runtime::detail
