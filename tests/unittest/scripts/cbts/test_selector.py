@@ -72,19 +72,20 @@ class _FakeDB:
     def untrusted_tests(self, *_args) -> set[str]:
         return set()
 
-    def model_classes_by_family(self) -> dict[tuple[str, str], frozenset[tuple[str, str]]]:
+    def model_classes_by_family(self, *_args) -> dict[tuple[str, str], frozenset[tuple[str, str]]]:
         return {}
 
 
-@pytest.mark.parametrize("kind", ["runtime", "uncovered_function", "module_binding", "test_file"])
+@pytest.mark.parametrize("kind", ["runtime", "uncovered_function", "test_consumer", "test_file"])
 def test_dedup_evidence_requires_direct_production_function_rows(tmp_path: Path, kind: str) -> None:
-    path = "tests/helper.py" if kind == "test_file" else "tensorrt_llm/helper.py"
+    path = "tests/helper.py" if kind in ("test_file", "test_consumer") else "tensorrt_llm/helper.py"
     old = "def caller():\n    return 1\n"
     new = "def caller():\n    return 2\n"
     if kind == "uncovered_function":
         old, new = "def helper():\n    return 1\n", "def helper():\n    return 2\n"
-    elif kind == "module_binding":
-        old, new = "VALUE = 1\n", "VALUE = 2\n"
+    elif kind == "test_consumer":
+        old = "VALUE = 1\ndef caller():\n    return VALUE\n"
+        new = old.replace("VALUE = 1", "VALUE = 2")
     source = tmp_path / path
     source.parent.mkdir(parents=True)
     source.write_text(new)
@@ -92,6 +93,9 @@ def test_dedup_evidence_requires_direct_production_function_rows(tmp_path: Path,
     selection = CoverageSelector(_FakeDB(), tmp_path)
     result = selection.decide([path], {path: diff})
     assert result.ok, result.reason
+    if kind in ("test_file", "test_consumer"):
+        assert not result.consumer_function_tests
+        assert result.dependency_impacted == {"A10-PyTorch": {"test_caller"}}
     projection = result.changed_function_tests
     assert projection == (
         {(path, "caller"): {"A10-PyTorch-1/test_caller"}} if kind == "runtime" else {}
@@ -490,6 +494,7 @@ def test_class_consumer_protects_only_declaration_hits_after_shard_union(tmp_pat
         == result.changed_function_tests
         == {(path, "Example.run"): db.rows["Example.run"]}
     )
+    assert result.declaration_function_tests == {(path, "Example"): db.rows["Example"]}
     assert result.dependency_impacted == {
         "A10-PyTorch": {"test_unrelated"},
         "H100-PyTorch": {"test_caller"},
@@ -1030,16 +1035,20 @@ def test_selector_declines_deleted_literal_with_external_reference() -> None:
     assert "VALUE" in result.reason
 
 
-def test_selector_selects_registered_external_test_reference() -> None:
+@pytest.mark.parametrize("reference", ["VALUE", "helper"])
+def test_selector_selects_registered_external_test_reference(reference: str) -> None:
     path = "tensorrt_llm/example.py"
     source = "VALUE = 522\n"
+    if reference == "helper":
+        source += "def helper():\n    return VALUE\n"
     diff = "@@ -1 +1 @@\n-VALUE = 521\n+VALUE = 522\n"
     selector = CoverageSelector(
         _ExternalTestReferenceDB(),
         REPO_ROOT,
         read_source=lambda _path: source,
+        no_data_policy="ignore",
         external_reference_paths=lambda _path, names: {
-            name: {"tests/unittest/pkg/test_consumer.py"} for name in names
+            name: {"tests/unittest/pkg/test_consumer.py"} for name in names if name == reference
         },
     )
 
@@ -1048,6 +1057,7 @@ def test_selector_selects_registered_external_test_reference() -> None:
     consumer = "test_unittests.py::test_unittests_v2[unittest/pkg]"
     unrelated = "test_unittests.py::test_unittests_v2[unittest/pkg/test_unrelated.py]"
     assert result.ok
+    assert result.dependency_impacted == result.impacted
     assert result.impacted == {
         "B300-PyTorch": {
             "test_unittests.py::test_unittests_v2[unittest/pkg/test_consumer.py::test_one]",

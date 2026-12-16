@@ -159,6 +159,7 @@ class SelectionResult:
     coverage_decline_category: str = ""
     # Residual files the forge API returned no patch for; they fall back to file level.
     coverage_no_diff_files: int = 0
+    coverage_dedup: dict[str, object] = field(default_factory=dict)
 
     def to_json(self) -> str:
         data = {
@@ -185,6 +186,7 @@ class SelectionResult:
             "coverage_decline_reason": self.coverage_decline_reason,
             "coverage_decline_category": self.coverage_decline_category,
             "coverage_no_diff_files": self.coverage_no_diff_files,
+            "coverage_dedup": self.coverage_dedup,
         }
         return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
@@ -210,6 +212,7 @@ def _coverage_decline_category(reason: str) -> str:
         ("non-Python residual file", "non_python"),
         ("shared test infrastructure change", "shared_test_infrastructure"),
         ("zero-touch residual file", "zero_touch"),
+        ("no runtime file coverage", "no_runtime_coverage"),
         ("no usable diff", "no_usable_diff"),
         ("import-executed change", "import_executed"),
         ("unparsable source", "unparsable_source"),
@@ -446,11 +449,22 @@ def _load_pr_inputs(input_json_path: Path, repo_root: Path) -> PRInputs:
     "--coverage-db is. Its topology and compatibility metadata are recorded.",
 )
 @click.option(
+    "--apply-gpu-dedup",
+    is_flag=True,
+    help="Apply the proposed GPU duplicate removals. By default only report them.",
+)
+@click.option(
+    "--merged-waives",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Additional merged SKIP list used by the test runner.",
+)
+@click.option(
     "--no-data-policy",
     type=click.Choice(NO_DATA_POLICIES),
     default=DEFAULT_NO_DATA_POLICY,
     help="How to treat a changed function with no rows in the coverage DB: "
-    "'file' keeps tests with touches beyond module and class bodies, 'importers' only the "
+    "'file' uses runtime touches, keeps all file touches for compiled kernels, and declines "
+    "without runtime evidence for Python functions. 'importers' uses only the "
     "file's <module> touch set, 'ignore' treats it as impacting nothing "
     f"(default: {DEFAULT_NO_DATA_POLICY}).",
 )
@@ -463,6 +477,8 @@ def main(
     coverage_db,
     coverage_db_meta,
     no_data_policy,
+    apply_gpu_dedup,
+    merged_waives,
 ):
     """CBTS — Change-Based Testing Selection for TRT-LLM CI."""
     args = _Args(
@@ -474,6 +490,8 @@ def main(
         coverage_db=coverage_db,
         coverage_db_meta=coverage_db_meta,
         no_data_policy=no_data_policy,
+        apply_gpu_dedup=apply_gpu_dedup,
+        merged_waives=merged_waives,
     )
     sys.exit(_run(args))
 
@@ -488,6 +506,8 @@ class _Args:
     coverage_db: Optional[str]
     coverage_db_meta: Optional[str]
     no_data_policy: str
+    apply_gpu_dedup: bool = False
+    merged_waives: Path | None = None
 
 
 def _run(args: _Args) -> int:
@@ -570,6 +590,8 @@ def _run(args: _Args) -> int:
                 repo_root,
                 db,
                 no_data_policy=args.no_data_policy,
+                apply_gpu_dedup=args.apply_gpu_dedup,
+                merged_waives=args.merged_waives,
             )
         except Exception as e:  # noqa: BLE001 — CBTS must never break CI
             note = f"coverage tier errored: {e}"
@@ -600,6 +622,7 @@ def _run(args: _Args) -> int:
                     removed=tier.removed,
                     durations=durations,
                 )
+            result.coverage_dedup = tier.coverage_dedup
             cov_reason = dict(tier.detail)
             cov_reason["narrowed_stages"] = len(result.affected_stage_split_counts)
             result.reasons = [x for x in result.reasons if x.get("source") != "fallback"] + [
@@ -653,6 +676,8 @@ def _log_decision_to_stderr(
     print("CBTS decision (diagnostic; stderr only):", file=out)
     print(f"  scope: {result.scope}", file=out)
     print(f"  test_db_dir_override: {result.test_db_dir_override}", file=out)
+    if result.coverage_dedup:
+        print("  coverage_dedup:", json.dumps(result.coverage_dedup), file=out)
     if result.reasons:
         print("  reasons:", file=out)
         for r in result.reasons:

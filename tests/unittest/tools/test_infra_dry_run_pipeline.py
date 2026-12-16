@@ -262,6 +262,22 @@ class InfraDryRunPipelineTest(unittest.TestCase):
             parser,
         )
 
+        self.assertNotIn("data.coverage_dedup", parser)
+
+    def test_cbts_gpu_dedup_requires_pilot_and_full_shard_scope(self) -> None:
+        preparation = _function_body(L0_PARENT, "preparation", "launchReleaseCheck")
+        selection = _function_body(L0_PARENT, "getCbtsResult", "_cbtsMultiGpuLabelGateOpen")
+        self.assertLess(preparation.index("mergeWaiveList("), preparation.index("getCbtsResult("))
+        self.assertIn("targetBranchInfo.mergedWaives ?: false", preparation)
+        self.assertIn('--merged-waives "$WORKSPACE/waives.txt"', selection)
+        self.assertIn("def CBTS_APPLY_GPU_DEDUP = false", L0_PARENT)
+        gate = (
+            "CBTS_APPLY_GPU_DEDUP && coveragePilotEligible && testFilter[(TEST_STAGE_LIST)] == null"
+        )
+        self.assertIn(gate, selection)
+        self.assertLess(selection.index(gate), selection.index("--apply-gpu-dedup"))
+        self.assertEqual(selection.count("--apply-gpu-dedup"), 1)
+
     def test_cbts_pin_policy_is_owned_by_python(self) -> None:
         audit = _function_body(L0_PARENT, "_cbtsCoverageAudit", "_cbtsPrNumber")
 

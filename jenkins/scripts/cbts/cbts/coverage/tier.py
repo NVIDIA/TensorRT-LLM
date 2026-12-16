@@ -24,19 +24,19 @@ from pathlib import Path
 import yaml
 
 from cbts.blocks import (
-    ALWAYS_RUN_STAGE_PREFIX,
     TARGET_SHARD_SECONDS,
     Stage,
     YAMLIndex,
     _avg_duration,
-    _entry_applies_to_waive,
-    _entry_in_filter_subtree,
     _estimate_entries_seconds,
     block_matches_stage,
+    filtered_entries,
     find_context_files,
+    is_never_pruned,
+    served_stage_names,
     write_context_file,
 )
-from cbts.coverage.selection.dedup import deduplicate_gpu_entries
+from cbts.coverage.selection.dedup import deduplicate_gpu_entries, model_identities, read_waives
 from cbts.coverage.selection.selector import (  # noqa: F401
     DEFAULT_NO_DATA_POLICY,
     NO_DATA_POLICIES,
@@ -59,19 +59,7 @@ class CoverageTierResult:
     reason: str = ""
     must_run_reasons: dict[str, int] = field(default_factory=dict)
     detail: dict[str, object] = field(default_factory=dict)
-
-
-def _rule_kept_entries(block, prefix_to_waives: dict[str, set[str]]) -> set[str]:
-    """Entries a rule's block_filters would keep."""
-    kept: set[str] = set()
-    for t in block.tests:
-        matched: set[str] = set()
-        for prefix, waives in prefix_to_waives.items():
-            if _entry_in_filter_subtree(t, prefix):
-                matched |= waives
-        if matched and any(_entry_applies_to_waive(t, w) for w in matched):
-            kept.add(t)
-    return kept
+    coverage_dedup: dict[str, object] = field(default_factory=dict)
 
 
 _R_SAFE = "safe"
@@ -114,53 +102,58 @@ def _build_narrowing(
     cov,
     stages: dict[str, Stage],
     yaml_index: YAMLIndex,
-    rule_block_filters: dict[tuple[str, int], dict[str, set[str]]],
+    pairs: list[tuple[object, RuleResult]],
     known: dict[str, set[str]],
     untrusted: set[str],
-    tier2_entries: dict[tuple[str, int], set[str]] | None = None,
-) -> tuple[dict[tuple[str, int], set[str]], set[str], Counter]:
-    """Classify every candidate entry; return (removed per block, emptied stages, must-run tally)."""
-    # Dropping always-run families here keeps every block they serve out of pruning.
-    instrumented = {f for f in cov.skippable if not f.startswith(ALWAYS_RUN_STAGE_PREFIX)}
-    rule_kept = {
-        key: _rule_kept_entries(b, rule_block_filters[key])
-        for b in yaml_index.blocks
-        if (key := (b.yaml_stem, b.block_index)) in rule_block_filters
-    }
+) -> tuple[dict[tuple[str, int], set[str]], dict[tuple[str, int], set[str]], Counter]:
+    """Return safe removals, Tier-2-only candidates and counts for protected entries.
 
+    Use the writer's filter semantics, including the whole-block fallback on no
+    match. Whole-stage rule selections also protect every entry in that stage.
+    The caller counts impacted entries and empty stages after the final decision.
+    """
+    whole_stages = {
+        name for _, rule in pairs if not rule.block_filters for name in rule.affected_stages
+    }
     removed: dict[tuple[str, int], set[str]] = {}
-    must_run: Counter = Counter()
+    tier2_entries: dict[tuple[str, int], set[str]] = {}
+    must_run = Counter()
     for block in yaml_index.blocks:
-        served = [
-            s.name
-            for s in stages.values()
-            if s.yaml_stem == block.yaml_stem and block_matches_stage(block, s)
-        ]
+        served = served_stage_names(block, stages)
         served_families = sorted({stage_family(name) for name in served})
-        # Shared blocks must preserve multi-node cases, even if the DB has rows.
         if (
             not served
-            or any("_Nodes" in name for name in served)
-            or any(f not in instrumented for f in served_families)
+            or any(map(is_never_pruned, served))
+            or any(f not in cov.skippable for f in served_families)
         ):
             continue
         key = (block.yaml_stem, block.block_index)
-        keep_rule = rule_kept.get(key, set())
+        keep_rule = set(block.tests) if whole_stages.intersection(served) else set()
+        for _, rule in pairs:
+            if key in rule.block_filters:
+                keep_rule.update(filtered_entries(block.tests, rule.block_filters[key]))
         rm: set[str] = set()
         for entry in block.tests:
             reason = _entry_reason(entry, served_families, keep_rule, cov, known, untrusted)
             if reason == _R_SAFE:
                 rm.add(entry)
+            elif reason == _R_IMPACTED:
+                tier2_entries.setdefault(key, set()).add(entry)
             else:
                 must_run[reason] += 1
-                if reason == _R_IMPACTED and tier2_entries is not None:
-                    tier2_entries.setdefault(key, set()).add(entry)
         if rm:
             removed[key] = rm
 
+    return removed, tier2_entries, must_run
+
+
+def _empty_stages(
+    stages: dict[str, Stage], yaml_index: YAMLIndex, removed: dict[tuple[str, int], set[str]]
+) -> set[str]:
+    """Find stages where the final selection removes every entry."""
     dropped: set[str] = set()
     for name, stage in stages.items():
-        if "_Nodes" in name or stage_family(name) not in instrumented:
+        if is_never_pruned(name):
             continue
         total = kept = 0
         for block in yaml_index.blocks:
@@ -173,7 +166,7 @@ def _build_narrowing(
                     kept += 1
         if total > 0 and kept == 0:
             dropped.add(name)
-    return removed, dropped, must_run
+    return dropped
 
 
 def coverage_preflight(
@@ -202,6 +195,9 @@ def apply_coverage_tier(
     repo_root: Path,
     db: TouchDB,
     no_data_policy: str = DEFAULT_NO_DATA_POLICY,
+    *,
+    apply_gpu_dedup: bool = False,
+    merged_waives: Path | None = None,
 ) -> tuple[CoverageTierResult | None, str]:
     """Return (narrowing, note); narrowing is None when the tier keeps the Tier-1 result."""
     residual, note = coverage_preflight(pr, pairs, handled)
@@ -213,13 +209,6 @@ def apply_coverage_tier(
     if not cov.ok:
         return None, f"coverage tier declined: {cov.reason}"
 
-    rule_block_filters: dict[tuple[str, int], dict[str, set[str]]] = {}
-    for _, r in pairs:
-        for key, prefix_to_waives in r.block_filters.items():
-            dst = rule_block_filters.setdefault(key, {})
-            for prefix, waives in prefix_to_waives.items():
-                dst.setdefault(prefix, set()).update(waives)
-
     nd = ""
     if cov.no_data_funcs:
         shown = ", ".join(cov.no_data_funcs[:3])
@@ -227,7 +216,7 @@ def apply_coverage_tier(
         caller_bounded = set(cov.caller_bounded_funcs)
         fallback_count = len(set(cov.no_data_funcs) - caller_bounded)
         bound = {
-            "file": "bounded to runtime touches in each file",
+            "file": "bounded to runtime file touches or all file touches for compiled kernels",
             "importers": "bounded via importers",
             "ignore": "NOT bounded",
         }[no_data_policy]
@@ -240,39 +229,34 @@ def apply_coverage_tier(
 
     known = db.known_by_family()
     untrusted = selector.untrusted_families()
-    tier2_entries: dict[tuple[str, int], set[str]] = {}
-    removed, dropped, must_run_reasons = _build_narrowing(
-        cov, stages, yaml_index, rule_block_filters, known, untrusted, tier2_entries
+    removed, tier2_entries, must_run_reasons = _build_narrowing(
+        cov, stages, yaml_index, pairs, known, untrusted
     )
-    # A Tier-1 stage selection without block filters keeps its entire test list.
-    # Do not count any overlapping coverage hits as Tier-2-only candidates.
-    for block in yaml_index.blocks:
-        key = (block.yaml_stem, block.block_index)
-        for _, rule in pairs:
-            if key in rule.block_filters:
-                selected = _rule_kept_entries(block, rule.block_filters[key]) or set(block.tests)
-                tier2_entries.get(key, set()).difference_update(selected)
-            elif not rule.block_filters and any(
-                stage.name in rule.affected_stages
-                and stage.yaml_stem == block.yaml_stem
-                and block_matches_stage(block, stage)
-                for stage in stages.values()
-            ):
-                tier2_entries.pop(key, None)
-    # A function can be both changed and a consumer. Both use the same DB rows.
-    projection = cov.changed_function_tests | cov.consumer_function_tests
-    dedup = deduplicate_gpu_entries(
+    # Declaration-only hits stay protected. Mixed hits must match the same
+    # declaration evidence, even when their runtime hit comes from another file.
+    projection = (
+        cov.changed_function_tests | cov.consumer_function_tests | cov.declaration_function_tests
+    )
+    waive_ids, sources = read_waives(repo_root, merged_waives)
+    proposed, dedup = deduplicate_gpu_entries(
         projection,
         stages,
         yaml_index,
-        removed,
         tier2_entries,
         untrusted,
-        models=db.model_classes_by_family() if projection and tier2_entries else {},
+        models=model_identities(db) if projection and tier2_entries else {},
+        waive_ids=waive_ids,
     )
-    n_deduplicated = int(dedup["removed_cases"])
-    if n_deduplicated:
-        must_run_reasons[_R_IMPACTED] -= n_deduplicated
+    # Future native tiers must contribute their own evidence before participating.
+    apply_gpu_dedup = apply_gpu_dedup and all(path.endswith(".py") for path in residual)
+    if apply_gpu_dedup:
+        for key, entries in proposed.items():
+            removed.setdefault(key, set()).update(entries)
+    n_deduplicated = sum(map(len, proposed.values())) if apply_gpu_dedup else 0
+    dedup.update(applied=apply_gpu_dedup, removed_cases=n_deduplicated, waive_sources=sources)
+    dropped = _empty_stages(stages, yaml_index, removed)
+    if tier2_entries:
+        must_run_reasons[_R_IMPACTED] = sum(map(len, tier2_entries.values())) - n_deduplicated
     n_impacted = sum(len(v) for v in cov.impacted.values())
     n_removed = sum(len(v) for v in removed.values())
     narrowed = bool(removed or dropped)
@@ -295,18 +279,28 @@ def apply_coverage_tier(
         dropped=dropped,
         reason=reason,
         must_run_reasons=dict(must_run_reasons),
+        coverage_dedup=dedup,
         detail={
             "source": "coverage",
             "files": len(residual),
             "impacted": n_impacted,
-            "direct_functions": len(cov.changed_function_tests),
+            "changed_functions": len(cov.changed_function_tests),
+            "declaration_functions": len(cov.declaration_function_tests),
             "consumer_functions": len(cov.consumer_function_tests),
             "dependency_protected_tests": sum(
                 len(tests) for tests in cov.dependency_impacted.values()
             ),
             "untrusted": cov.n_untrusted,
             "removed_cases": n_removed,
-            "dedup": dedup,
+            "dedup": {
+                "keep_ratio": dedup["keep_ratio"],
+                "applied": apply_gpu_dedup,
+                "proposed_cases": dedup["proposed_cases"],
+                "removed_cases": n_deduplicated,
+                "unknown_model_entries": dedup["unknown_model_entries"],
+                "waived_entries": dedup["waived_entries"],
+                "group_count": len(dedup["groups"]),
+            },
             "dropped_stages": len(dropped),
             "outcome": "narrowed" if narrowed else "nothing_removable",
             "no_data_policy": no_data_policy,

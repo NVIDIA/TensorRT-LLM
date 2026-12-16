@@ -228,6 +228,9 @@ def INFRA_DRY_RUN = "infra_dry_run"
 // CBTS per-test coverage is limited to the official post-merge pipeline.
 @Field
 def ENABLE_CBTS_COVERAGE = true
+// Record candidate removals first. Infra can enable application for full-family pilot runs.
+@Field
+def CBTS_APPLY_GPU_DEDUP = false
 // Version-controlled Tier 2 application policy. Coverage decisions are evaluated
 // for every eligible PR, but only these authors receive coverage-based narrowing.
 // Keep the policy in the infra-owned Groovy boundary so rollout requires infra review.
@@ -630,7 +633,6 @@ def setupPipelineEnvironment(pipeline, testFilter, globalVars)
         testFilter[(MULTI_GPU_FILE_CHANGED)] = getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         testFilter[(ONLY_ONE_GROUP_CHANGED)] = getOnlyOneGroupChanged(pipeline, testFilter, globalVars)
         testFilter[(AUTO_TRIGGER_TAG_LIST)] = getAutoTriggerTagList(pipeline, testFilter, globalVars)
-        testFilter[(CBTS_RESULT)] = getCbtsResult(pipeline, testFilter, globalVars)
         // L0_Test applies stage eligibility after the pipeline-level gate.
         testFilter[(CBTS_COVERAGE)] = ENABLE_CBTS_COVERAGE && (env.JOB_NAME ==~ /.*PostMerge.*/)
     }
@@ -731,6 +733,7 @@ def mergeWaiveList(pipeline, globalVars)
         }
         return [targetBranch: targetBranch, targetCommit: targetBranchTOTCommit]
     }
+    def mergedWaivesAvailable = false
     def snapshotTime = new Date().format("yyyy-MM-dd'T'HH:mm:ss.SSSXXX", TimeZone.getTimeZone('UTC'))
 
     try {
@@ -755,6 +758,7 @@ def mergeWaiveList(pipeline, globalVars)
                 "# target-branch-commit: ${targetBranchTOTCommit ?: 'unknown'}\n" + readFile(waiveTot)
         trtllm_utils.uploadArtifacts("waives*.txt", testResultsDirTarget("waive_list"), "aws")
         def waiveListUrl = trtllm_utils.llmArtifactsUrl("aws", "${UPLOAD_PATH}/waive_list/waives.txt")
+        mergedWaivesAvailable = true
         echo "New merged test waive list: ${waiveListUrl}"
     } catch (InterruptedException e) {
         throw e
@@ -765,7 +769,7 @@ def mergeWaiveList(pipeline, globalVars)
             error "Merge test waive list failed. Fallback to use the default test waive list from the PR. Error: ${e.toString()}"
         }
     }
-    return [targetBranch: targetBranch, targetCommit: targetBranchTOTCommit]
+    return [targetBranch: targetBranch, targetCommit: targetBranchTOTCommit, mergedWaives: mergedWaivesAvailable]
 }
 
 def getMaintenanceStageList(pipeline, globalVars, Map targetBranchInfo)
@@ -874,6 +878,12 @@ def preparation(pipeline, testFilter, globalVars)
                 echo "Skipping Merge Test Waive List for the infrastructure dry run."
             } else {
                 targetBranchInfo = mergeWaiveList(pipeline, globalVars)
+            }
+        }
+        if (!testFilter[INFRA_DRY_RUN]) {
+            stage("CBTS Selection") {
+                testFilter[(CBTS_RESULT)] = getCbtsResult(pipeline, testFilter, globalVars,
+                    targetBranchInfo.mergedWaives ?: false)
             }
         }
         stage("Get Maintenance Stage List") {
@@ -1418,7 +1428,7 @@ def _cbtsEnsureCliDependencies(pipeline)
     }
 }
 
-def getCbtsResult(pipeline, testFilter, globalVars)
+def getCbtsResult(pipeline, testFilter, globalVars, boolean mergedWaives)
 {
     // Explicit kill switch: `/bot run --disable-cbts` forces a full run.
     if (testFilter[(DISABLE_CBTS)]) {
@@ -1493,6 +1503,14 @@ def getCbtsResult(pipeline, testFilter, globalVars)
                 def coverageCmd = mainCmd + " --coverage-db-meta ${coverageDb.meta}"
                 if (coverageDb.path) {
                     coverageCmd += " --coverage-db ${coverageDb.path}"
+                    if (mergedWaives) {
+                        coverageCmd += ' --merged-waives "$WORKSPACE/waives.txt"'
+                    }
+                    // --stage-list may run a single shard without its representative.
+                    // --extra-stage still schedules every original shard.
+                    if (CBTS_APPLY_GPU_DEDUP && coveragePilotEligible && testFilter[(TEST_STAGE_LIST)] == null) {
+                        coverageCmd += " --apply-gpu-dedup"
+                    }
                 }
                 output = sh(script: coverageCmd, returnStdout: true)
                 result = _cbtsParseSelectionResult(output)

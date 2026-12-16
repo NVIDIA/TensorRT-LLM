@@ -206,13 +206,20 @@ for each residual file:
        └ no DB rows      → no_data_policy fallback (file by default)
 ```
 
-For the default `file` fallback, `tests_touching_file` excludes `<module>` and
-class-body qualnames identified by the post-image AST. The filter applies to
-each touch. An entry that both imports the file and executes a method in it
-still runs, even if that method is unchanged. An import alone no longer forces
-the entry to run through this fallback. This can miss import-time effects that
-leave no runtime rows. The explicit `importers` policy still looks up
-`<module>` directly, and `ignore` adds no fallback entries.
+For the default `file` policy, Tier 2 checks the post-image AST for each
+uncovered function or binding consumer. A compiler can read a kernel body
+without starting a Python frame. For a decorator named `jit`, `kernel`,
+`autotune` or `heuristics`, Tier 2 keeps all tests that touched the file,
+including imports. This rule also covers calls, module aliases and aliases
+of directly imported decorators. Other source compilers can still hide
+execution if they use different decorator names.
+
+For ordinary functions without a caller bound, the file lookup excludes
+`<module>` and class bodies. A test that imports the file and runs a method
+in it still runs. An import alone does not select the test. If no runtime
+touch remains in the file, Tier 2 declines and CI keeps the baseline.
+The explicit `importers` policy uses only `<module>`. The `ignore` policy
+adds no fallback entries.
 
 Comments and blank lines are stripped upstream by `strip_noop_diff_lines` (`^\s*#` and empty
 lines), so a change that edits a function body and adds a module-level comment is not mistaken
@@ -263,15 +270,16 @@ serve is ever pruned.
 
 ## 7. From test sets to a narrowed test-db
 
-`coverage_tier._build_narrowing` classifies every entry of every block and removes only the `SAFE`
-ones:
+`_build_narrowing` classifies entries in eligible blocks. Tier 2 removes safe
+entries. [GPU deduplication](#gpu-deduplication-of-tier-2-hits) can also
+remove some impacted entries when infra enables it.
 
 | Verdict | Meaning |
 |---|---|
 | `rule_kept` | a Tier 1 rule already asked to keep it |
 | `coarse` | the entry carries `-k` and expands to many nodeids, so there is no 1:1 DB key |
-| `no_data` | the entry has no rows in the DB |
 | `dependency_bound` | a dependency bound or declaration-only hit protects the entry |
+| `no_data` | the entry has no rows in the DB |
 | `impacted` | it entered changed code |
 | `untrusted` | see the previous section |
 | **`safe`** | none of the above → **removed** |
@@ -295,51 +303,57 @@ Missing or untrusted coverage keeps cases running; empty stages are not re-added
 
 ### GPU deduplication of Tier-2 hits
 
-After coverage narrowing, each GPU entry selected **only by Tier 2** gets a
-projection of its observed production functions. This is the union of changed
-functions it executed and functions or methods it executed that static analysis
-identified as consumers of a changed binding. A function in both sets appears
-once. Each function is identified by its file and qualified name.
+Tier 2 first protects all Tier-1 selections. These include whole stages and
+blocks where a rule filter matches no entry. Tier 2 also protects CPU,
+PackageSanityCheck and multi-node stages, untrusted captures, unknown models
+and entries without a projection in every family that the block serves.
+Caller bounds, file bounds, imported targets, external references and
+non-production dependencies protect an entry even when it also runs a
+changed production function.
 
-Two entries share a group only if their stage family, model implementation class
-set and nonempty projected function set all match exactly. For example, entries
-covering `{load}` and `{load, consume}` have separate quotas.
-Each group keeps at least `ceil(group_size * 0.2)` trusted entries (minimum one),
-ordered by raw test-entry string, then YAML stem and block index for ties.
-For example, a group of seven keeps two entries. The default ratio is
-`DEFAULT_DEDUP_KEEP_RATIO` in `dedup.py`.
+The selector reads the checkout waive list and the merged list when Jenkins
+supplies it. It excludes each entry with an inline `SKIP` or a matching
+waive from the candidate pool. A waive matches the target, a parent or a
+child. The check ignores GPU prefixes and pytest options. A waived entry
+cannot represent another entry. A later waiver refresh during a failing
+run can still change the outcome.
 
-Model identities come from executed `__init__`, `forward`, and `load_weights`
-methods in model implementation files recorded by the coverage DB. Module imports,
-class-body declarations and shared model wrappers do not identify a concrete model.
-Shard observations and composite models are unioned: an entry executing both a
-language model and a vision model keeps both identities. Different model sets
-have separate 20% quotas. Entries without model evidence in every served family
-are retained and counted as `unknown_model_entries` in the dedup reason.
-These identities distinguish implementations, not checkpoint sizes or weight IDs.
+For each remaining entry, the selector combines shard observations within
+the stage family. It builds the projection from changed functions and
+runtime consumers of changed bindings. Each member uses its file and
+qualified name. An entry with only declaration evidence stays protected.
+When an entry has both runtime and declaration evidence, the projection
+includes the declaration. An unrelated runtime hit cannot replace the only
+entry that loads a class.
 
-Tier-1 selections, including overlap with coverage hits and whole-stage rule
-selections, are excluded from the groups and retained separately. CPU,
-PackageSanityCheck, multi-node, unknown, incomplete-capture, and empty-projection
-entries are not deduplicated. Module and class-body consumer rows provide no
-function identity. An entry with only declaration evidence stays protected.
-If the same entry also has runtime evidence in that family, even on another
-shard, only the runtime functions contribute to its projection.
+The coverage DB identifies model implementations through calls to
+`__init__`, `forward` and `load_weights`. The selector keeps the full set of
+model and drafter classes. It excludes the shared
+`SpecDecOneEngineForCausalLM` base but counts concrete Eagle3 classes.
+Some modes can still share a model identity, including NGram and SA without
+a drafter class, MTP variants that run the same classes, and an external
+drafter with the target architecture. The identity does not encode
+checkpoint, size or quantization.
 
-Caller and file fallbacks, imported targets, external test references and
-non-production dependencies always protect their entries. This protection
-applies even if the same entry also has runtime evidence. A bound in any
-served stage family protects the shared entry in every family.
+The selector groups only entries with the same stage family, full model
+class set, projection and block conditions. The condition check prevents
+a representative for one runtime environment from replacing an entry for
+another. Each group keeps at least `ceil(group_size * 0.5)` entries. A group
+of seven keeps four. The selector sorts by the raw entry string, then the
+YAML context and block index. It pins all representatives before it removes
+any entry. Every family that shares a block must agree on a removal.
 
-For shared blocks, an entry is removed only when redundant in every served GPU
-family. Representatives are pinned across all groups before any removal, so shared
-blocks can retain more than the requested fraction. The coverage reason records
-the ratio, model sets, groups, selected representatives and duplicate removals
-under `dedup`.
+The default mode reports proposals and keeps all impacted entries.
+`--apply-gpu-dedup` applies the plan. Jenkins requires the infra switch
+`CBTS_APPLY_GPU_DEDUP`, a coverage pilot and no explicit `--stage-list`.
+An `--extra-stage` run still runs all original shards. The console, decision
+JSON and dry-run summary show the full `coverage_dedup` record, including
+waive sources, group members, representatives and proposed removals.
+`coverage selection explain` shows impact before deduplication.
 
-The guarantee covers observed combinations of projected functions. Full
-execution traces, branches, inputs and assertions can still differ within a
-group. Retaining 20% does not establish equivalent fault detection.
+Matching projections do not guarantee equal branch, input, assertion or
+fault coverage. The policy uses the changed functions and their consumers.
+It does not require all other functions in the file to match.
 
 ## 8. Where the DB comes from
 
@@ -483,7 +497,8 @@ so the decline rate is queryable per verdict rather than only readable in `s_rea
   "affected_stage_test_counts": {...},
   "affected_stage_split_counts": {...},
   "test_db_dir_override": "cbts_test_db",
-  "enable_multi_gpu": true,
+  "enable_multi_gpu": false,
+  "coverage_dedup": {"applied": false, "keep_ratio": 0.5, "proposed_cases": 4, "removed_cases": 0, "groups": [...]},
   "coverage_dropped_stages": [...],
   "coverage_db_build": 2887,
   "coverage_db_commit": "50edd738...",
@@ -499,6 +514,9 @@ so the decline rate is queryable per verdict rather than only readable in `s_rea
   "reasons": [{"source": "coverage", "impacted": 118, "untrusted": 104, ...}]
 }
 ```
+
+Jenkins sends only the scalar dedup summary in `reasons` to downstream jobs.
+It keeps the full group list out of `testFilter`.
 
 Groovy filters stages by `affected_stages` and renders each stage's test list from
 `test_db_dir_override`; when that YAML is absent the stage falls back to the source test-db, i.e.
