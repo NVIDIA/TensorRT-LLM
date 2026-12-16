@@ -16,85 +16,50 @@
  */
 
 #include "tensorrt_llm/executor/cache_transmission/nixl_utils/direct/fdExchange.h"
-#include "tensorrt_llm/common/logger.h"
 
-#include <poll.h>
-#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
 
-#include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
-#include <thread>
+#include <exception>
 
 namespace tensorrt_llm::executor::kv_cache::direct
 {
 namespace
 {
 
-constexpr std::uint32_t kRequestMagic = 0x44504652U; // "DPFR"
-constexpr std::uint32_t kReplyMagic = 0x44504641U;   // "DPFA"
-//! A connection without a request for this long is closed, so a stalled client cannot hold the server.
-constexpr int kIdleConnectionMs = 2000;
-//! Granularity of the client's waits; between slices it checks for cancellation.
-constexpr int kClientSliceMs = 50;
-constexpr std::size_t kMaxErrorBytes = 200;
+//! The server closes a connection that sends nothing for this long, so a stalled client cannot hold it.
+constexpr int kServerTimeoutMs = 2000;
+constexpr int kClientTimeoutMs = 5000;
+constexpr std::size_t kControlBytes = CMSG_SPACE(sizeof(int) * kMaxFdsPerFetch);
 
-struct FdRequest
+socklen_t socketAddress(std::uint64_t exporterId, sockaddr_un& address)
 {
-    std::uint32_t magic;
-    std::uint32_t count;
-    std::uint64_t regionBase;
-    std::uint64_t epoch;
-    std::uint32_t first;
-    std::uint32_t reserved;
-};
-
-struct FdReply
-{
-    std::uint32_t magic;
-    std::uint32_t accepted;
-    std::uint32_t count;
-    std::uint32_t errorBytes;
-    char error[kMaxErrorBytes];
-};
-
-//! Fill `addr` for "@name", a name in the abstract namespace. Returns the address length, or 0 for any other address.
-socklen_t makeAddress(std::string const& address, sockaddr_un& addr)
-{
-    std::memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    if (address.empty() || address.front() != '@' || address.size() > sizeof(addr.sun_path))
-    {
-        return 0;
-    }
-    std::size_t const nameBytes = address.size() - 1;
-    std::memcpy(addr.sun_path + 1, address.data() + 1, nameBytes);
-    return static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + nameBytes);
+    address = sockaddr_un{};
+    address.sun_family = AF_UNIX;
+    // The leading NUL byte puts the name in the abstract namespace: it needs no file and goes away with the socket.
+    int const length = std::snprintf(address.sun_path + 1, sizeof(address.sun_path) - 1, "trtllm-dpc-%016llx",
+        static_cast<unsigned long long>(exporterId));
+    return static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + length);
 }
 
-bool peerUid(int socket, std::uint32_t& uid)
+bool peerIsThisUser(int socket)
 {
     ucred credentials{};
     socklen_t length = sizeof(credentials);
-    if (::getsockopt(socket, SOL_SOCKET, SO_PEERCRED, &credentials, &length) != 0 || length != sizeof(credentials))
-    {
-        return false;
-    }
-    uid = credentials.uid;
-    return true;
+    return ::getsockopt(socket, SOL_SOCKET, SO_PEERCRED, &credentials, &length) == 0 && credentials.uid == ::geteuid();
 }
 
 void setTimeouts(int socket, int milliseconds)
 {
-    timeval tv{};
-    tv.tv_sec = milliseconds / 1000;
-    tv.tv_usec = (milliseconds % 1000) * 1000;
-    (void) ::setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    (void) ::setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    timeval const timeout{milliseconds / 1000, (milliseconds % 1000) * 1000};
+    (void) ::setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    (void) ::setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
 }
 
 void closeAll(std::vector<int>& fds)
@@ -106,330 +71,142 @@ void closeAll(std::vector<int>& fds)
     fds.clear();
 }
 
-bool sendReply(int connection, bool accepted, std::vector<int> const& fds, std::string const& error)
+//! A reply is the count of the file descriptors, which travel with it. A count of 0 refuses the request.
+void reply(int connection, std::vector<int> const& fds)
 {
-    FdReply reply{};
-    reply.magic = kReplyMagic;
-    reply.accepted = accepted ? 1U : 0U;
-    reply.count = accepted ? static_cast<std::uint32_t>(fds.size()) : 0U;
-    reply.errorBytes = static_cast<std::uint32_t>(std::min(error.size(), kMaxErrorBytes));
-    std::memcpy(reply.error, error.data(), reply.errorBytes);
-
-    iovec iov{&reply, sizeof(reply)};
+    auto count = static_cast<std::uint32_t>(fds.size());
+    iovec data{&count, sizeof(count)};
+    alignas(cmsghdr) char control[kControlBytes] = {};
     msghdr message{};
-    message.msg_iov = &iov;
+    message.msg_iov = &data;
     message.msg_iovlen = 1;
-    std::vector<char> control;
-    if (reply.count > 0)
+    if (count > 0)
     {
-        control.assign(CMSG_SPACE(sizeof(int) * fds.size()), 0);
-        message.msg_control = control.data();
-        message.msg_controllen = control.size();
+        message.msg_control = control;
+        message.msg_controllen = CMSG_SPACE(sizeof(int) * count);
         cmsghdr* header = CMSG_FIRSTHDR(&message);
         header->cmsg_level = SOL_SOCKET;
         header->cmsg_type = SCM_RIGHTS;
-        header->cmsg_len = CMSG_LEN(sizeof(int) * fds.size());
-        std::memcpy(CMSG_DATA(header), fds.data(), sizeof(int) * fds.size());
+        header->cmsg_len = CMSG_LEN(sizeof(int) * count);
+        std::memcpy(CMSG_DATA(header), fds.data(), sizeof(int) * count);
     }
-    return ::sendmsg(connection, &message, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(reply));
-}
-
-using Clock = std::chrono::steady_clock;
-
-//! Wait until `socket` is ready for `events`, in slices, up to `deadline`.
-FetchStatus waitReady(int socket, short events, Clock::time_point deadline, std::function<bool()> const& cancelled)
-{
-    while (true)
-    {
-        if (cancelled && cancelled())
-        {
-            return FetchStatus::kCancelled;
-        }
-        auto const left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
-        if (left <= 0)
-        {
-            return FetchStatus::kTimeout;
-        }
-        pollfd entry{socket, events, 0};
-        int const ready = ::poll(&entry, 1, static_cast<int>(std::min<long long>(left, kClientSliceMs)));
-        if (ready > 0)
-        {
-            return FetchStatus::kOk;
-        }
-        if (ready < 0 && errno != EINTR)
-        {
-            return FetchStatus::kProtocolError;
-        }
-    }
+    (void) ::sendmsg(connection, &message, MSG_NOSIGNAL);
 }
 
 } // namespace
 
-char const* fetchStatusName(FetchStatus status) noexcept
+std::unique_ptr<HandleServer> HandleServer::start(std::uint64_t exporterId, Exporter exporter, std::string& error)
 {
-    switch (status)
-    {
-    case FetchStatus::kOk: return "ok";
-    case FetchStatus::kConnectFailed: return "uds_connect_failed";
-    case FetchStatus::kUidMismatch: return "uds_uid_mismatch";
-    case FetchStatus::kRejected: return "uds_request_rejected";
-    case FetchStatus::kProtocolError: return "uds_protocol_error";
-    case FetchStatus::kTimeout: return "uds_timeout";
-    case FetchStatus::kCancelled: return "cancelled";
-    }
-    return "unknown";
-}
-
-std::unique_ptr<HandleServer> HandleServer::start(std::string const& address, FdExporter exporter, std::string& error)
-{
-    sockaddr_un addr{};
-    socklen_t const addrLength = makeAddress(address, addr);
-    if (addrLength == 0)
-    {
-        error = "invalid socket address '" + address + "'";
-        return nullptr;
-    }
+    sockaddr_un address{};
+    socklen_t const length = socketAddress(exporterId, address);
     int const listenFd = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-    if (listenFd < 0)
-    {
-        error = std::string("socket: ") + std::strerror(errno);
-        return nullptr;
-    }
-    if (::bind(listenFd, reinterpret_cast<sockaddr const*>(&addr), addrLength) != 0
+    if (listenFd < 0 || ::bind(listenFd, reinterpret_cast<sockaddr const*>(&address), length) != 0
         || ::listen(listenFd, SOMAXCONN) != 0)
     {
-        error = std::string("bind/listen: ") + std::strerror(errno);
-        ::close(listenFd);
+        error = std::string("socket setup failed: ") + std::strerror(errno);
+        if (listenFd >= 0)
+        {
+            ::close(listenFd);
+        }
         return nullptr;
     }
-    int const wakeFd = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    if (wakeFd < 0)
-    {
-        error = std::string("eventfd: ") + std::strerror(errno);
-        ::close(listenFd);
-        return nullptr;
-    }
-    std::unique_ptr<HandleServer> server(new HandleServer(listenFd, wakeFd, std::move(exporter)));
+    std::unique_ptr<HandleServer> server(new HandleServer(listenFd, std::move(exporter)));
     server->mThread = std::thread([raw = server.get()] { raw->serve(); });
     return server;
 }
 
-HandleServer::HandleServer(int listenFd, int wakeFd, FdExporter exporter)
+HandleServer::HandleServer(int listenFd, Exporter exporter)
     : mListenFd{listenFd}
-    , mWakeFd{wakeFd}
     , mExporter{std::move(exporter)}
 {
 }
 
 HandleServer::~HandleServer()
 {
-    stop();
-    ::close(mWakeFd);
-}
-
-void HandleServer::stop()
-{
-    if (mThread.joinable())
-    {
-        std::uint64_t const one = 1;
-        (void) !::write(mWakeFd, &one, sizeof(one));
-        mThread.join();
-    }
-    if (mListenFd >= 0)
-    {
-        // Closing the socket removes its abstract name: new clients fail to connect.
-        ::close(mListenFd);
-        mListenFd = -1;
-    }
+    // shutdown() makes the blocked accept4() of the thread fail with EINVAL, which ends the thread.
+    (void) ::shutdown(mListenFd, SHUT_RDWR);
+    mThread.join();
+    ::close(mListenFd);
 }
 
 void HandleServer::serve()
 {
-    std::uint32_t const ownUid = ::geteuid();
     while (true)
     {
-        pollfd entries[2] = {{mListenFd, POLLIN, 0}, {mWakeFd, POLLIN, 0}};
-        if (::poll(entries, 2, -1) < 0)
-        {
-            if (errno == EINTR)
-            {
-                continue;
-            }
-            TLLM_LOG_ERROR("DirectPeerCopy: handle server poll failed (%s); it stops", std::strerror(errno));
-            return;
-        }
-        if (entries[1].revents != 0)
-        {
-            return;
-        }
         int const connection = ::accept4(mListenFd, nullptr, nullptr, SOCK_CLOEXEC);
         if (connection < 0)
         {
-            // The listen socket stays readable after an error such as EMFILE: wait a little before the next try.
+            if (errno == EINVAL)
+            {
+                return;
+            }
+            // For example EMFILE: wait a little, because the listen socket stays readable.
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             continue;
         }
-        std::uint32_t uid = 0;
-        if (!peerUid(connection, uid) || uid != ownUid)
+        std::vector<int> fds;
+        FdRequest request{};
+        setTimeouts(connection, kServerTimeoutMs);
+        if (peerIsThisUser(connection)
+            && ::recv(connection, &request, sizeof(request), 0) == static_cast<ssize_t>(sizeof(request))
+            && request.count > 0 && request.count <= kMaxFdsPerFetch)
         {
-            TLLM_LOG_WARNING("DirectPeerCopy: handle server rejected a client of uid %u (server uid %u)", uid, ownUid);
-            ::close(connection);
-            continue;
+            try
+            {
+                fds = mExporter(request);
+            }
+            catch (std::exception const&)
+            {
+                // The empty reply refuses the request.
+            }
+            reply(connection, fds);
         }
-        setTimeouts(connection, kIdleConnectionMs);
-        serveConnection(connection);
+        closeAll(fds);
         ::close(connection);
     }
 }
 
-void HandleServer::serveConnection(int connection)
-{
-    pollfd entries[2] = {{connection, POLLIN, 0}, {mWakeFd, POLLIN, 0}};
-    int ready = 0;
-    do
-    {
-        ready = ::poll(entries, 2, kIdleConnectionMs);
-    } while (ready < 0 && errno == EINTR);
-    if (ready <= 0 || entries[1].revents != 0)
-    {
-        return;
-    }
-    FdRequest request{};
-    ssize_t const received = ::recv(connection, &request, sizeof(request), 0);
-    if (received == 0)
-    {
-        return;
-    }
-    std::vector<int> fds;
-    std::string error;
-    bool accepted = false;
-    if (received != static_cast<ssize_t>(sizeof(request)) || request.magic != kRequestMagic)
-    {
-        error = "malformed request";
-    }
-    else if (request.count == 0 || request.count > kMaxFdsPerMessage)
-    {
-        error = "bad chunk count " + std::to_string(request.count);
-    }
-    else
-    {
-        accepted = mExporter(request.regionBase, request.epoch, request.first, request.count, fds, error);
-        if (accepted && fds.size() != request.count)
-        {
-            closeAll(fds);
-            accepted = false;
-            error = "exporter returned a wrong number of descriptors";
-        }
-    }
-    (void) sendReply(connection, accepted, fds, error);
-    closeAll(fds);
-}
-
-FetchStatus fetchChunkFds(std::string const& address, std::uint32_t expectedUid, std::uint64_t regionBase,
-    std::uint64_t epoch, std::uint32_t first, std::uint32_t count, std::chrono::milliseconds timeout,
-    std::function<bool()> const& cancelled, std::vector<int>& fds, std::string& detail)
+bool fetchFds(std::uint64_t exporterId, FdRequest const& request, std::vector<int>& fds)
 {
     fds.clear();
-    if (count == 0 || count > kMaxFdsPerMessage)
-    {
-        detail = "bad chunk count";
-        return FetchStatus::kProtocolError;
-    }
-    sockaddr_un addr{};
-    socklen_t const addrLength = makeAddress(address, addr);
-    if (addrLength == 0)
-    {
-        detail = "invalid socket address '" + address + "'";
-        return FetchStatus::kConnectFailed;
-    }
-    int const socket = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    sockaddr_un address{};
+    socklen_t const length = socketAddress(exporterId, address);
+    int const socket = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     if (socket < 0)
     {
-        detail = std::string("socket: ") + std::strerror(errno);
-        return FetchStatus::kConnectFailed;
+        return false;
     }
-    auto const deadline = Clock::now() + timeout;
-    auto result = [&]() -> FetchStatus
-    {
-        // A Unix socket connects at once or not at all; EAGAIN means the server's backlog is full, so try again.
-        while (::connect(socket, reinterpret_cast<sockaddr const*>(&addr), addrLength) != 0)
-        {
-            if (errno != EAGAIN && errno != EINTR)
-            {
-                detail = std::string("connect ") + address + ": " + std::strerror(errno);
-                return FetchStatus::kConnectFailed;
-            }
-            if (cancelled && cancelled())
-            {
-                return FetchStatus::kCancelled;
-            }
-            if (Clock::now() >= deadline)
-            {
-                detail = "the handle server's backlog stayed full";
-                return FetchStatus::kTimeout;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        std::uint32_t serverUid = 0;
-        if (!peerUid(socket, serverUid) || serverUid != expectedUid)
-        {
-            detail = "server uid " + std::to_string(serverUid) + ", expected " + std::to_string(expectedUid);
-            return FetchStatus::kUidMismatch;
-        }
-        FdRequest const request{kRequestMagic, count, regionBase, epoch, first, 0};
-        if (::send(socket, &request, sizeof(request), MSG_NOSIGNAL) != static_cast<ssize_t>(sizeof(request)))
-        {
-            detail = std::string("send: ") + std::strerror(errno);
-            return FetchStatus::kProtocolError;
-        }
-        if (auto const status = waitReady(socket, POLLIN, deadline, cancelled); status != FetchStatus::kOk)
-        {
-            detail = "no reply";
-            return status;
-        }
-        FdReply reply{};
-        iovec iov{&reply, sizeof(reply)};
-        std::vector<char> control(CMSG_SPACE(sizeof(int) * kMaxFdsPerMessage), 0);
-        msghdr message{};
-        message.msg_iov = &iov;
-        message.msg_iovlen = 1;
-        message.msg_control = control.data();
-        message.msg_controllen = control.size();
-        ssize_t const received = ::recvmsg(socket, &message, MSG_CMSG_CLOEXEC);
-        for (cmsghdr* header = CMSG_FIRSTHDR(&message); header != nullptr; header = CMSG_NXTHDR(&message, header))
-        {
-            if (header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_RIGHTS)
-            {
-                std::size_t const n = (header->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-                std::size_t const offset = fds.size();
-                fds.resize(offset + n);
-                std::memcpy(fds.data() + offset, CMSG_DATA(header), n * sizeof(int));
-            }
-        }
-        if (received != static_cast<ssize_t>(sizeof(reply)) || reply.magic != kReplyMagic
-            || (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0)
-        {
-            detail = "malformed or truncated reply";
-            return FetchStatus::kProtocolError;
-        }
-        if (reply.accepted == 0)
-        {
-            detail.assign(reply.error, std::min<std::size_t>(reply.errorBytes, kMaxErrorBytes));
-            return FetchStatus::kRejected;
-        }
-        if (reply.count != count || fds.size() != count)
-        {
-            detail = "expected " + std::to_string(count) + " descriptors, received " + std::to_string(fds.size());
-            return FetchStatus::kProtocolError;
-        }
-        return FetchStatus::kOk;
-    }();
+    setTimeouts(socket, kClientTimeoutMs);
+    std::uint32_t count = 0;
+    iovec data{&count, sizeof(count)};
+    alignas(cmsghdr) char control[kControlBytes] = {};
+    msghdr message{};
+    message.msg_iov = &data;
+    message.msg_iovlen = 1;
+    message.msg_control = control;
+    message.msg_controllen = sizeof(control);
+    bool const replied = ::connect(socket, reinterpret_cast<sockaddr const*>(&address), length) == 0
+        && peerIsThisUser(socket)
+        && ::send(socket, &request, sizeof(request), MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(request))
+        && ::recvmsg(socket, &message, MSG_CMSG_CLOEXEC) == static_cast<ssize_t>(sizeof(count));
     ::close(socket);
-    if (result != FetchStatus::kOk)
+    for (cmsghdr* header = replied ? CMSG_FIRSTHDR(&message) : nullptr; header != nullptr;
+         header = CMSG_NXTHDR(&message, header))
+    {
+        if (header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_RIGHTS)
+        {
+            std::size_t const received = (header->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+            std::size_t const offset = fds.size();
+            fds.resize(offset + received);
+            std::memcpy(fds.data() + offset, CMSG_DATA(header), received * sizeof(int));
+        }
+    }
+    if (!replied || count != request.count || fds.size() != count || (message.msg_flags & MSG_CTRUNC) != 0)
     {
         closeAll(fds);
+        return false;
     }
-    return result;
+    return true;
 }
 
 } // namespace tensorrt_llm::executor::kv_cache::direct

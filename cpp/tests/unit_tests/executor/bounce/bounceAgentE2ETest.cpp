@@ -565,7 +565,7 @@ TEST(BounceAgentE2E, DirectPeerCopyGoesFirstAndBounceServesTheOtherPeers)
     EXPECT_TRUE(verifyXferBufs(toBounceOnly));
     stats = sender->getDirectPeerCopyStats();
     EXPECT_EQ(stats.smKernelSubmits + stats.copyEngineSubmits, 1U);
-    EXPECT_EQ(stats.fallbacks.at("peer_unknown"), 1U);
+    EXPECT_EQ(stats.fallbacks, 1U);
     EXPECT_EQ(sender->getBounceSubmitCount(), 1U);
 
     direct.reset();

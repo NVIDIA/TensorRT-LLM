@@ -16,19 +16,8 @@
 # Direct peer copy for the NIXL transfer agent: maps the VRAM peers export and
 # copies to it with an SM kernel or the copy engine. It needs no NIXL, so its
 # tests link it alone.
-add_library(
-  tllm_executor_direct_peer_copy STATIC EXCLUDE_FROM_ALL
-  copyExecutor.cpp
-  copyKernel.cu
-  copyPlan.cpp
-  cudaDriverOps.cpp
-  directPeerCopyImpl.cpp
-  exportBlob.cpp
-  fdExchange.cpp
-  localMemory.cpp
-  peerTable.cpp
-  reaper.cpp
-  regionMapping.cpp)
+add_library(tllm_executor_direct_peer_copy STATIC EXCLUDE_FROM_ALL
+            copyKernel.cu directPeerCopy.cpp exportBlob.cpp fdExchange.cpp)
 add_library(tllm::executor_direct_peer_copy ALIAS
             tllm_executor_direct_peer_copy)
 target_link_libraries(

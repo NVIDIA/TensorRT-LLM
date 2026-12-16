@@ -366,12 +366,12 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
         return cpp_agent is not None and cpp_agent.direct_peer_copy_enabled
 
     def direct_peer_copy_stats(self) -> dict:
-        """Direct peer copy counters: submits and bytes for each copy method, fallbacks and
-        import failures by reason, mapped peers and bytes, and mappings that wait for unmap."""
+        """Direct peer copy counters: submits and bytes for each copy method, writes handed
+        back to bounce or NIXL, and mapped peers."""
         return self._cpp_agent.direct_peer_copy_stats()
 
     def direct_peer_copy_peer_ready(self, name: str) -> bool:
-        """Whether every region that peer ``name`` exports is mapped for direct peer copy."""
+        """Whether the memory of peer ``name`` is mapped for direct peer copy."""
         return self._cpp_agent.direct_peer_copy_peer_ready(name)
 
     def direct_peer_copy_quiesce(self, timeout_ms: int) -> bool:

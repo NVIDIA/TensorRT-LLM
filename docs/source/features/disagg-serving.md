@@ -254,17 +254,16 @@ Direct peer copy requires the Python transceiver with the C++ NIXL agent. The C+
 Deployment requirements:
 
 - Run the same TensorRT-LLM build on every worker. A rank that cannot read the export of a peer from another build logs a warning, and its writes to that peer use the bounce buffer or standard NIXL.
-- Run one rank that exports KV memory on each GPU. When a second rank on a GPU registers, the context ranks release their mappings of the first one, and writes to the first one use the bounce buffer or standard NIXL.
 - After an unclean exit of a generation rank, for example a crash, the context ranks keep its KV pool allocated for up to `idle_unmap_timeout_s`. A new rank that starts on that GPU before then has that much less free memory. Wait for the timeout before such a restart, or lower `idle_unmap_timeout_s`.
 - Under a shared Kubernetes ComputeDomain, keep the IMEX daemon resident on each node. A context rank maps the whole KV pool of each generation rank that it loads, also on other nodes.
 
 To see if direct peer copy works:
 
-1. At startup, find the INFO line `TransferWorker: direct peer copy active on agent <name>`. A WARNING tells you when it was requested but is inactive, for example because the device cannot export its memory.
+1. At startup, find the INFO line `TransferWorker: direct peer copy active on agent <name>`. A WARNING tells you when it was requested but is inactive. On a worker that cannot export its KV pool, for example without an IMEX channel, a WARNING `VRAM region ... is not exported` tells why.
 2. On the context worker, find the INFO line `DirectPeerCopy(<agent>): peer <name> mapped via FABRIC` (or `POSIX_FD`) for each generation rank.
 3. At shutdown, find the INFO line `TransferWorker.shutdown: agent <name> direct_peer_copy_stats=...`.
 4. In the statistics, `sm_kernel_submits`, `copy_engine_submits` and their byte counts show the writes that direct peer copy submitted. A write that fails after its submission also counts there.
-5. Read `fallbacks` and `import_failures` to find why other writes used the bounce buffer or standard NIXL. For example, `peer_unknown` means that this rank has no export of the peer: direct peer copy is off on the peer, or the peer is not loaded or has left. `peer_importing` means that the mapping of the peer is not ready yet. `local_not_registered` and `remote_not_mapped` mean that the request uses memory outside the registered local regions or the mapped regions of the peer.
+5. `fallbacks` counts the other writes, which used the bounce buffer or standard NIXL. The first write for each reason logs a WARNING `DirectPeerCopy(<agent>): a write to peer <name> uses bounce or NIXL (<reason>)`. For example, `peer_unknown` means that this rank has no export of the peer: direct peer copy is off on the peer, or the peer is not loaded or has left. `peer_importing` means that the mapping of the peer is not ready yet. `src_not_registered` and `dst_not_mapped` mean that the request uses memory outside the registered local regions or the mapped regions of the peer. A WARNING `mapping peer <name> failed` tells why a peer is not mapped.
 
 #### NIXL transfer agent tuning (Python transceiver)
 
