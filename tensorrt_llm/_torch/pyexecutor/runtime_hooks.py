@@ -522,12 +522,13 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine executor loop - executor_thread_pin_cores: pins the executor thread to N cores on
     # its GPU's NUMA node; host threading is the executor's.
     executor_thread_pin_cores: int = 0
-    # Write KV to peers whose pools export fabric handles with batched copy-engine copies instead of one transfer
-    # agent operation per fragment (disaggregation/native/fabric_writer.py). Applied before the KV cache transceiver
-    # is created, so the context and generation workers of the model agree; TRTLLM_KV_FABRIC_WRITE overrides it.
-    # MV2-EXCEPTION(modelcore): engine KV transfer - kv_fabric_write: batched copy-engine KV writes to fabric peers;
+    # Default of cache_transceiver_config.direct_peer_copy.enable: the transfer agent maps the KV pools of its peers
+    # and writes KV with an SM kernel or the copy engine instead of one NIXL operation for each fragment. Read once
+    # when the executor is created, before the KV cache transceiver, so the context and generation workers of the
+    # model agree; an explicit direct_peer_copy.enable overrides it.
+    # MV2-EXCEPTION(modelcore): engine KV transfer - kv_direct_peer_copy: direct peer copy KV writes to mapped peers;
     # both disagg sides must agree before the transceiver is built.
-    kv_fabric_write: bool = False
+    kv_direct_peer_copy: bool = False
     # The transfer agent's bounce buffer scatters received KV on the execution stream, between forwards, the copy
     # engines scatter where no order stream is registered, and its private copy streams take the default priority
     # (agent_bounce_params scatter_on_order_stream=1, scatter_copy_engine=1, copy_stream_priority=default). Applied

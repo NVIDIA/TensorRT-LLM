@@ -397,6 +397,41 @@ def _stripped_whitespace() -> str:
     return "[" + "".join(f"\\u{ord(char):04x}" for char in spaces) + "]"
 
 
+def _byte_size_schema(minimum: int) -> dict:
+    """A byte count, or the digits and binary unit that ``_parse_binary_byte_string()`` reads."""
+    space = _stripped_whitespace()
+    unit = "[kKmMgGtT][iI]?[bB]|[bB]"
+    return {
+        "anyOf": [
+            {"type": "integer", "minimum": minimum},
+            {"type": "string", "pattern": rf"^{space}*[0-9]+{space}*({unit})?{space}*$"},
+        ]
+    }
+
+
+def _direct_peer_copy_schema(direct_peer_copy: dict) -> None:
+    """Mirror the validators of DirectPeerCopyConfig in its schema definition, in place.
+
+    ``parse_copy_engine_min_bytes()`` also reads byte strings, and
+    ``validate_copy_method_options()`` rejects the options that the selected copy method
+    does not use.
+    """
+    min_bytes = direct_peer_copy["properties"]["copy_engine_min_bytes"]
+    minimum = min_bytes.pop("minimum")
+    min_bytes.pop("type")
+    min_bytes.update(_byte_size_schema(minimum))
+    direct_peer_copy["allOf"] = [
+        {
+            "if": _is_set_to("copy_method", {"enum": ["copy_engine", "sm_kernel"]}),
+            "then": {"not": {"required": ["copy_engine_min_bytes"]}},
+        },
+        {
+            "if": _is_set_to("copy_method", {"const": "copy_engine"}),
+            "then": {"properties": {"sm_kernel_max_ctas": {"type": "null"}}},
+        },
+    ]
+
+
 def _moe_tactic_schema() -> dict:
     """The MoE tactics the runtime accepts, as far as patterns can tell.
 
@@ -710,6 +745,7 @@ def _serve_schema() -> dict:
             "else": unset(_TURBOQUANT_COLD_PAGE_OPTIONS),
         }
     )
+    _direct_peer_copy_schema(schema["$defs"]["DirectPeerCopyConfig"])
     # These object/Any annotations are Python API hooks, not arbitrary YAML mappings.
     # Update these restrictions when hooks are added or gain YAML construction support.
     for name in ("batched_logits_processor", "checkpoint_loader", "_mpi_session"):

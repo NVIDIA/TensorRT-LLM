@@ -5473,8 +5473,8 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep2ctx(MiniMaxM3ForCausalLM):
         kv_cache_manager_cls=_MSA_KV_CACHE_MANAGER_CLS,
         **M31_ENGINE_FEATURES,
         **M31_CTX_WORKER,
-        # Attention-DP context worker: fabric KV writes to the DEP peers.
-        kv_fabric_write=True,
+        # Attention-DP context worker: direct peer copy KV writes to the DEP peers.
+        kv_direct_peer_copy=True,
         late_compile_detect=True,
         # DEP2CTX_BCG_LARGE: the breakable prefill buckets above 4096; the kill switch caps the list at 4096.
         prefill_capture_extra_num_tokens=_ppr.DEP2CTX_BCG_GRID if _BCG_LARGE else (),

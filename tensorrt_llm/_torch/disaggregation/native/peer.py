@@ -146,10 +146,11 @@ class PeerRegistrar:
         if key in self._peer_ext_cache:
             del self._peer_ext_cache[key]
         self._aux_transfer_layout_cache.pop(key, None)
-        # Clean up kv_map_cache entries for this peer
-        keys_to_remove = [k for k in self._kv_map_cache if k[0] == key]
-        for k in keys_to_remove:
-            del self._kv_map_cache[k]
+        # Iterate over copies: other threads can add mappers and overlaps meanwhile.
+        for k in [k for k in list(self._kv_map_cache) if k[0] == key]:
+            self._kv_map_cache.pop(k, None)
+        for k in [k for k in list(self._overlap_cache) if k[:2] == (peer_name, peer_rank)]:
+            self._overlap_cache.pop(k, None)
         if key in self._lg_pool_mapping_cache:
             del self._lg_pool_mapping_cache[key]
 

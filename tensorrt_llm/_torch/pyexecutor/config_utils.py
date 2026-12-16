@@ -13,6 +13,7 @@ from tensorrt_llm._torch.configs.nemotron_shortcut import (
 from tensorrt_llm._utils import str_dtype_to_torch
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.llmapi.llm_args import (CacheTransceiverConfig,
+                                          DirectPeerCopyConfig,
                                           SparseAttentionConfig,
                                           is_speculators_dspark_config,
                                           translate_speculators_dspark_config)
@@ -78,6 +79,33 @@ def resolve_cache_transceiver_config(
             "Please use transceiver_runtime='CPP' with "
             "kv_cache_config.use_kv_cache_manager_v2=False for MPI, UCX, "
             "or MOONCAKE backends, with a model that supports V1.")
+
+
+def resolve_direct_peer_copy(cache_transceiver_config: CacheTransceiverConfig,
+                             model_default: bool) -> None:
+    """Decide in place whether direct peer copy is on.
+
+    An unset ``enable`` takes ``model_default`` (``RuntimeHooks.kv_direct_peer_copy``).
+    Afterwards, ``direct_peer_copy`` is None when direct peer copy is off, and a
+    config with ``enable=True`` when it is on. Call it once for each executor.
+    A second call applies the model default to a block that the first call
+    removed.
+
+    Args:
+        cache_transceiver_config: The transceiver configuration of a
+            disaggregated executor.
+        model_default: Whether the model turns direct peer copy on by default.
+    """
+    config = cache_transceiver_config.direct_peer_copy
+    explicit = None if config is None else config.enable
+    enable = model_default if explicit is None else explicit
+    if not enable:
+        cache_transceiver_config.direct_peer_copy = None
+    elif config is None:
+        cache_transceiver_config.direct_peer_copy = DirectPeerCopyConfig(
+            enable=True)
+    else:
+        config.enable = True
 
 
 def uses_vswa_kv_cache_layout(
