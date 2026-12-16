@@ -4086,7 +4086,8 @@ def test_deepseek_v41_partial_loading_skips_missing_modules_and_keeps_unexpected
     )
     assert torch.equal(gate.weight.data, torch.full((2, 4), 9.0, dtype=torch.bfloat16))
 
-    # 5. V4.1 split requant stem staging rejects incomplete leftovers at post_load_weights.
+    # 5. V4.1 split requant stem staging rejects incomplete leftovers at post_load_weights
+    #    and clears staged CPU tensors before raising so failed updates do not pin host memory.
     model.pre_reload_weights()
     model_hooks.call_load_weights(
         model.load_weights,
@@ -4096,26 +4097,20 @@ def test_deepseek_v41_partial_loading_skips_missing_modules_and_keeps_unexpected
     )
     with pytest.raises(ValueError, match="incomplete staged weights"):
         model.post_load_weights()
+    assert not model.__dict__.get("_v41_partial_raw_staging")
 
-    # 6. assert_load_complete permits unfed params under partial loading but rejects unexpected keys.
-    loader = v41.DeepseekV41WeightLoader(model)
-    loader._forwarded = SimpleNamespace(
-        all_keys={"model.norm.weight"},
-        forwarded_keys={"model.norm.weight"},
-        synthesized_keys=set(),
+    # 6. Real _v41_load_coverage audit permits unfed params under partial raw loading
+    #    while rejecting unknown raw keys without stubbing _v41_load_coverage.
+    v41.DeepseekV41WeightLoader(model).load_weights(
+        {"norm.weight": torch.full((4,), 7.0, dtype=torch.bfloat16)},
+        allow_partial_loading=True,
     )
-    with monkeypatch.context() as mp:
-        mp.setattr(
-            v41, "_v41_load_coverage", lambda *args, **kwargs: ([], ["model.untouched.weight"])
+    assert torch.equal(model.model.norm.weight.data, torch.full((4,), 7.0, dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="no module would load"):
+        v41.DeepseekV41WeightLoader(model).load_weights(
+            {"layers.0.nonexistent.weight": torch.ones(4, dtype=torch.bfloat16)},
+            allow_partial_loading=True,
         )
-        loader.assert_load_complete(allow_partial_loading=True)
-        mp.setattr(
-            v41,
-            "_v41_load_coverage",
-            lambda *args, **kwargs: (["model.typo.weight"], ["model.untouched.weight"]),
-        )
-        with pytest.raises(ValueError, match="no module would load"):
-            loader.assert_load_complete(allow_partial_loading=True)
 
     # 7. V4.1 multimodal wrapper copies partial vision & separator tensors in place (same data_ptr).
     vlm = DeepseekV41ForConditionalGeneration.__new__(DeepseekV41ForConditionalGeneration)
@@ -4319,16 +4314,26 @@ def test_deepseek_v41_partial_loading_skips_missing_modules_and_keeps_unexpected
     assert torch.equal(loaded_moe["0.w1.weight_scale"], torch.full((4, 1), 120, dtype=torch.uint8))
     assert not moe_model.__dict__.get("_v4_partial_moe_staging")
 
-    # Truncated refit (expert 0 only) fails loudly at post_load_weights; pre_reload_weights clears.
+    # Truncated refit fails loudly at post_load_weights (and clears staging before raising);
+    # mid-session abort_update_weights also frees staged CPU tensors via submodule walk.
     v41.DeepseekV41WeightLoader(moe_model).load_weights(
         {"layers.0.ffn.experts.0.w1.weight": w0_2}, allow_partial_loading=True
     )
     with pytest.raises(ValueError, match="moe:model.layers.0.mlp.experts"):
         moe_model.post_load_weights()
-    vlm_pre = DeepseekV41ForConditionalGeneration.__new__(DeepseekV41ForConditionalGeneration)
-    nn.Module.__init__(vlm_pre)
-    vlm_pre.llm = moe_model
-    vlm_pre.pre_reload_weights()
+    assert not moe_model.__dict__.get("_v4_partial_moe_staging")
+
+    v41.DeepseekV41WeightLoader(moe_model).load_weights(
+        {"layers.0.ffn.experts.0.w1.weight": w0_2}, allow_partial_loading=True
+    )
+    assert moe_model.__dict__.get("_v4_partial_moe_staging")
+    vlm_abort = DeepseekV41ForConditionalGeneration.__new__(DeepseekV41ForConditionalGeneration)
+    nn.Module.__init__(vlm_abort)
+    vlm_abort.llm = moe_model
+    ml_abort = ModelLoader.__new__(ModelLoader)
+    ml_abort.weight_mapper = SimpleNamespace(model=vlm_abort, abort_update_weights=Mock())
+    ml_abort.abort_update_weights()
+    ml_abort.weight_mapper.abort_update_weights.assert_called_once()
     assert not moe_model.__dict__.get("_v4_partial_moe_staging")
 
     # 11. W4A8MXFP4FP8 stages all-expert input_scale across EP ranks; DeepseekV4MoE.post_load_weights

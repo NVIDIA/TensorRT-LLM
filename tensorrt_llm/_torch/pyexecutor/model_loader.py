@@ -1918,9 +1918,14 @@ class ModelLoader:
         self.weight_mapper.finalize_update_weights()
 
     def abort_update_weights(self) -> None:
-        """Discard persistent mapper state after a failed update session."""
+        """Discard persistent mapper and model staging state after a failed update session."""
         if self.weight_mapper is not None:
             self.weight_mapper.abort_update_weights()
+            model = getattr(self.weight_mapper, "model", None)
+            if model is not None:
+                for module in model.modules():
+                    if hasattr(module, "abort_update_weights"):
+                        module.abort_update_weights()
 
     def cleanup(self) -> None:
         """Release backend resources acquired during :meth:`load`.

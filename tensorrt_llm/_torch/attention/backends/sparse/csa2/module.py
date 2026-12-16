@@ -571,6 +571,12 @@ class DeepseekV41Attention(nn.Module):
                 and existing_s.device == self.wq_a.weight_scale.device
                 and self.wq_a.weight.data.untyped_storage().data_ptr()
                 == existing_w.untyped_storage().data_ptr()
+                and self.wkv.weight.data.untyped_storage().data_ptr()
+                == existing_w.untyped_storage().data_ptr()
+                and self.wq_a.weight_scale.data.untyped_storage().data_ptr()
+                == existing_s.untyped_storage().data_ptr()
+                and self.wkv.weight_scale.data.untyped_storage().data_ptr()
+                == existing_s.untyped_storage().data_ptr()
             ):
                 # Each projection ends at a complete 128-row scale tile, so both become views of the
                 # fused copy instead of keeping their own storage.

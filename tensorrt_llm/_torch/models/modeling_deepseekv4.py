@@ -1498,13 +1498,13 @@ class DeepseekV4WeightLoader:
                             orig_name, module, module_weights
                         )
                         if module_weights is None:
-                            if isinstance(weights, ConsumableWeightsDict):
+                            if mark_consumed and isinstance(weights, ConsumableWeightsDict):
                                 weights.mark_consumed(name)
                             continue
                     _call_child_load_weights(
                         module, [module_weights], allow_partial_loading=allow_partial_loading
                     )
-                    if isinstance(weights, ConsumableWeightsDict):
+                    if mark_consumed and isinstance(weights, ConsumableWeightsDict):
                         weights.mark_consumed(name)
                 elif names[-1] == "backend" and is_moe_weight_owner(module):
                     # Special case: ConfigurableMoE.backend (TRTLLMGenFusedMoE)
@@ -1530,13 +1530,13 @@ class DeepseekV4WeightLoader:
                             orig_name, module, module_weights
                         )
                         if module_weights is None:
-                            if isinstance(weights, ConsumableWeightsDict):
+                            if mark_consumed and isinstance(weights, ConsumableWeightsDict):
                                 weights.mark_consumed(parent_name)
                             continue
                     _call_child_load_weights(
                         module, [module_weights], allow_partial_loading=allow_partial_loading
                     )
-                    if isinstance(weights, ConsumableWeightsDict):
+                    if mark_consumed and isinstance(weights, ConsumableWeightsDict):
                         weights.mark_consumed(parent_name)
                 elif names[-1] == "self_attn":
                     if f"{name}.o_a_proj" in weights:
@@ -4412,15 +4412,22 @@ class DeepseekV4ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV4Model, Pretrai
     def _post_load_decoder_layers(self) -> nn.ModuleList:
         return self.model.layers[: self.config.num_hidden_layers]
 
-    def pre_reload_weights(self) -> None:
+    def _clear_partial_staging(self) -> None:
         staged = self.__dict__.get("_v4_partial_moe_staging")
         if staged:
             staged.clear()
+
+    def pre_reload_weights(self) -> None:
+        self._clear_partial_staging()
+
+    def abort_update_weights(self) -> None:
+        self._clear_partial_staging()
 
     def post_load_weights(self):
         moe_staged = self.__dict__.get("_v4_partial_moe_staging")
         if moe_staged:
             leftover = [f"moe:{k}" for k in sorted(moe_staged)]
+            self._clear_partial_staging()
             raise ValueError(
                 "DeepSeek-V4 partial weight update finished with incomplete staged "
                 f"weights: {leftover[:8]}"

@@ -4128,8 +4128,8 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
         )
         return self.model.layers[:end]
 
-    def pre_reload_weights(self) -> None:
-        super().pre_reload_weights()
+    def _clear_partial_staging(self) -> None:
+        super()._clear_partial_staging()
         for attr in ("_v41_partial_raw_staging", "_v41_partial_attn_staging"):
             staged = self.__dict__.get(attr)
             if staged:
@@ -4147,6 +4147,7 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
         if moe_staged:
             leftover.extend(f"moe:{k}" for k in sorted(moe_staged))
         if leftover:
+            self._clear_partial_staging()
             raise ValueError(
                 "DeepSeek-V4.1 partial weight update finished with incomplete staged "
                 f"weights: {leftover[:8]}"
