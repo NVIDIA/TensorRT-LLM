@@ -22,11 +22,6 @@ from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
     KvCacheConnectorSchedulerOutputRequest,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
-    CppMambaHybridCacheManager,
-    MambaCacheManager,
-    MixedMambaHybridCacheManager,
-)
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm.bindings import LlmRequestState
 from tensorrt_llm.bindings.executor import KvCacheRetentionConfig
@@ -122,18 +117,6 @@ def test_v2_connector_rejects_a_cache_with_state_layers(
     executor = _connector_executor(
         _v2_cache(AttentionLayerConfig, SsmLayerConfig, tier=tier), capacity_only=capacity_only
     )
-
-    with pytest.raises(NotImplementedError, match=RECURRENT_STATE_REJECTION):
-        executor._maybe_init_kv_connector_manager()
-
-    executor.kv_connector_manager.wait_for_initialization.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    "manager_cls", [CppMambaHybridCacheManager, MixedMambaHybridCacheManager, MambaCacheManager]
-)
-def test_v1_connector_rejects_recurrent_managers(manager_cls: type) -> None:
-    executor = _connector_executor(Mock(spec=manager_cls, is_vswa=False))
 
     with pytest.raises(NotImplementedError, match=RECURRENT_STATE_REJECTION):
         executor._maybe_init_kv_connector_manager()

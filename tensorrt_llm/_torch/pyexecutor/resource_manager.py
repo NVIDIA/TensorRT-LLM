@@ -36,8 +36,7 @@ from tensorrt_llm._torch.peft.lora.config import LoraConfig
 from tensorrt_llm._torch.peft.lora.manager import LoraManager, LoraModelConfig
 from tensorrt_llm._utils import (get_size_in_bytes, prefer_pinned,
                                  torch_dtype_to_binding)
-from tensorrt_llm.bindings.internal.batch_manager import (
-    LinearAttentionMetadata, LinearCacheType)
+from tensorrt_llm.bindings.internal.batch_manager import LinearCacheType
 from tensorrt_llm.bindings.internal.runtime import TaskLayerModuleConfig
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig, PeftCacheConfig
 from tensorrt_llm.runtime import ModelConfig as ModelConfigPython
@@ -540,7 +539,6 @@ class KVCacheManager(BaseResourceManager):
         indexer_k_cache_layer_mask: Optional[List[bool]] = None,
         is_estimating_kv_cache: bool = False,
         execution_stream: Optional[torch.cuda.Stream] = None,
-        linear_attention_metadata: Optional[LinearAttentionMetadata] = None,
         # Per-pool configuration list forwarded to the C++ ctor.  One entry
         # per pool the manager will host; each entry pins (window_size,
         # head_dim, dtype) for that pool.  None / empty = uniform shape
@@ -673,16 +671,6 @@ class KVCacheManager(BaseResourceManager):
         # silently serving a degraded drafter.
         tail = getattr(spec_config, "context_recompute_tail", 0)
         tail = -1 if tail is None else int(tail)
-        if tail > 0 and self.keeps_recurrent_state:
-            # A partial rewind double-applies the rewound span to the
-            # recurrent state, which already summarizes the matched prefix;
-            # only a full re-prefill rebuilds that state from scratch.
-            logger.warning(
-                "context_recompute_tail > 0 is unsupported on recurrent-state "
-                "cache managers: a partial rewind would apply reused tokens "
-                "to the conv/SSM state twice. Forcing a full re-prefill "
-                "(context_recompute_tail=-1).")
-            tail = -1
         self._spec_recompute_tail = tail
         # Kept so prepare_resources can re-validate the per-step token budget
         # (the forward-pass scratch size enforced in DecoderInputPreparer.prepare_inputs).
@@ -698,7 +686,6 @@ class KVCacheManager(BaseResourceManager):
         self.max_draft_len = spec_config.max_draft_len if spec_config is not None else 0
         self.max_total_draft_tokens = (spec_config.tokens_per_gen_step -
                                        1) if spec_config is not None else 0
-        self.linear_attention_metadata = linear_attention_metadata
 
         # Dynamic-tree draft manager reserves K*max_draft_len KV slots (the draft
         # loop can write that many even if max_total_draft_tokens is smaller).
@@ -728,7 +715,6 @@ class KVCacheManager(BaseResourceManager):
         # The `w > 0` check excludes LinearCacheType.RECURRENT_STATES sentinel
         # values (negative) used by hybrid linear attention models.
         self.is_vswa = uses_vswa_kv_cache_layout(self.max_attention_window_vec)
-        self.is_linear_attention = linear_attention_metadata is not None
 
         # Calculate kv cache blocks for each window size
         # FIXME: flashinfer.py accesses kv_cache_manager.blocks_in_primary_pool
@@ -753,36 +739,11 @@ class KVCacheManager(BaseResourceManager):
                 (self.blocks_in_primary_pool, self.blocks_in_secondary_pool)
                 for window_size in set(self.max_attention_window_vec)
             }
-            if self.is_linear_attention:
-                # max_tokens is already the affine-correct value computed
-                # upstream (_util.py:_tokens_for_budget honors the slope +
-                # intercept of CppMambaHybridCacheManager). Recurrent state
-                # slots live in a separate window: at minimum the live
-                # state per concurrent request, and -- when block reuse is
-                # enabled -- enough room for one regular snapshot per
-                # snapshot interval over the full token budget. With
-                # pipeline parallelism, multiple microbatches can be
-                # in-flight simultaneously on the same rank, each holding
-                # up to ``max_batch_size`` sequences' Mamba state, so the
-                # live-state slot count must scale with ``pp_size``.
-                pp_size = self.mapping.pp_size if self.mapping is not None else 1
-                live_state_slots = self.max_batch_size * pp_size
-                max_snapshots = live_state_slots
-                snapshot_interval = (
-                    linear_attention_metadata.states_snapshot_interval)
-                if (kv_cache_config.enable_block_reuse
-                        and snapshot_interval is not None
-                        and snapshot_interval > 0):
-                    max_snapshots += (kv_cache_config.max_tokens //
-                                      snapshot_interval)
-
-                blocks_per_window[LinearCacheType.RECURRENT_STATES.value] = (
-                    int(max_snapshots), 0)
             logger.info(
                 f"[kv cache manager] Primary/secondary blocks for window sizes set to {blocks_per_window} for estimation dry run"
             )
         else:
-            if self.is_vswa or self.is_linear_attention:
+            if self.is_vswa:
                 assert isinstance(
                     kv_cache_config, KvCacheConfig
                 ), "calculate_max_num_blocks_for_vswa only accepts KvCacheConfig"
@@ -869,14 +830,7 @@ class KVCacheManager(BaseResourceManager):
                 ) for pc in self.pool_configurations
             ]
 
-        # Hybrid linear-attention managers intentionally carry two windows
-        # (the RECURRENT_STATES sentinel window plus the full attention
-        # window), including with the SELFKONLY cache type (e.g. Kimi K3:
-        # MLA latent cache + KDA recurrent state). The C++ WindowBlockManager
-        # treats kSELFKONLY as a self cache (kv_factor=1) with regular
-        # per-window pools, so the single-window normalization below (meant
-        # for cross-KV caches) must not fire for them.
-        if kv_cache_type != CacheTypeCpp.SELF and not self.is_linear_attention:
+        if kv_cache_type != CacheTypeCpp.SELF:
             assert len(
                 blocks_per_window
             ) == 1, "Only one window size is supported for non-self KV cache"
@@ -938,7 +892,6 @@ class KVCacheManager(BaseResourceManager):
             'indexer_k_cache_index_head_dim': indexer_k_cache_index_head_dim,
             'indexer_k_cache_use_fp4': indexer_k_cache_use_fp4,
             'indexer_k_cache_layer_mask': self.indexer_k_cache_local_layer_mask,
-            'linear_attention_metadata': linear_attention_metadata,
             # Forward the (possibly remapped) per-pool configurations.
             # window_size values are aligned with the post-clamp sizes.
             'pool_configurations': pool_configurations_cpp,
@@ -1073,9 +1026,7 @@ class KVCacheManager(BaseResourceManager):
         # that assumption in ways that would make it wrong in either direction
         # -- sparse/compressed KV managers (RocketKVCacheManager,
         # DSACacheManager) retain less than the full sequence and would be
-        # over-estimated into false rejections, while the mamba hybrids split
-        # capacity across an extra state cache this single required/capacity
-        # pair cannot express. A subclass opts into the dense estimate by
+        # over-estimated into false rejections. A subclass opts into the dense estimate by
         # overriding this method once its own cost model has been checked
         # against it, or supplies a cost model of its own by overriding both
         # this and `get_request_kv_block_budget`.
@@ -1083,11 +1034,10 @@ class KVCacheManager(BaseResourceManager):
             return False
         if self.kv_cache_type == CacheTypeCpp.CROSS:
             return True
-        # Multi-window and linear-attention managers have per-pool capacity
+        # Multi-window managers have per-pool capacity
         # semantics that cannot be represented by one required/capacity pair.
         # Uniform sliding-window managers also require window-aware accounting.
         return not (self.kv_cache_type != CacheTypeCpp.SELF or self.is_vswa
-                    or self.is_linear_attention
                     or any(window < self.max_seq_len
                            for window in self.max_attention_window_vec))
 
@@ -2115,16 +2065,9 @@ class KVCacheManager(BaseResourceManager):
         return torch.tensor(indices_list, dtype=torch.int32)
 
     def get_num_free_blocks(self) -> int:
-        if self.is_linear_attention:
-            value = self.impl.get_kv_cache_stats(
-            ).num_free_blocks_per_window_size[self.max_seq_len]
-            logger.debug(
-                f"For linear attention case, we return the number of free blocks for the kv cache (not for the recurrent states): {value}"
-            )
-            return value
         if self.is_vswa:
             logger.info(
-                f"For {'linear attention' if self.is_linear_attention else 'VSWA'} case, we return the minimum of the number of free blocks for each window size: {self.impl.get_kv_cache_stats().num_free_blocks_per_window_size}"
+                f"VSWA uses the minimum free block count across windows: {self.impl.get_kv_cache_stats().num_free_blocks_per_window_size}"
             )
             return min(self.impl.get_kv_cache_stats().
                        num_free_blocks_per_window_size.values())
@@ -2534,105 +2477,6 @@ class KVCacheManager(BaseResourceManager):
         return (adjusted_window_size_to_layers,
                 adjusted_max_attention_window_vec)
 
-    def _calculate_max_num_blocks_for_linear_attention(
-            self,
-            kv_cache_config: KvCacheConfig,
-            extra_cost_memory: int = 0) -> dict[int, tuple[int, int]]:
-        """Python sizing for the unified hybrid mamba pool.
-
-        Replaces the old ``KVCacheManagerCpp.calculate_max_num_blocks`` C++
-        binding call. Uses the affine memory model::
-
-            bytes(T) = slope * T + intercept
-            slope     = attention_bytes_per_token + state_bytes / interval
-            intercept = max_batch_size * #mamba_layers_local * state_bytes
-
-        Recurrent state slots live in their own logical "window" keyed by
-        ``LinearCacheType.RECURRENT_STATES``; attention KV blocks share the
-        rest of the dict.
-        """
-        primary_budget = self._primary_pool_memory_bytes - extra_cost_memory
-        state_bytes_per_layer = (
-            self.linear_attention_metadata.all_recurrent_states_bytes)
-
-        # max_attention_window_vec is already sharded by PP
-        num_mamba_layers_local = self.max_attention_window_vec.count(
-            LinearCacheType.RECURRENT_STATES.value)
-
-        state_bytes_local = num_mamba_layers_local * state_bytes_per_layer
-
-        attention_slope = self.get_cache_bytes_per_token()
-        interval = self.linear_attention_metadata.states_snapshot_interval
-        if interval is None or interval <= 0:
-            mamba_slope = 0
-        else:
-            mamba_slope = state_bytes_local // interval
-        slope = attention_slope + mamba_slope
-        # STATIC_SLOTS_PER_REQUEST = 1 (live state); fixed-position
-        # snapshots are not yet implemented.
-        # With pipeline parallelism, multiple microbatches can be in-flight
-        # simultaneously on the same rank, so each rank holds Mamba state for
-        # up to ``max_batch_size * pp_size`` concurrent sequences. Mirror the
-        # behaviour of KVCacheManagerV2 (see max_num_sequences calculation).
-        pp_size = self.mapping.pp_size if self.mapping is not None else 1
-        intercept = self.max_batch_size * pp_size * state_bytes_local
-
-        if slope > 0:
-            max_tokens = max((primary_budget - intercept) // slope, 0)
-        elif primary_budget >= intercept:
-            # With snapshots disabled, a rank containing only recurrent-state
-            # layers has no per-token cache cost after its live slots are
-            # allocated. Bound the otherwise-unlimited token count by the
-            # configured capacity or by all resident sequences at max length.
-            max_tokens = (kv_cache_config.max_tokens
-                          if kv_cache_config.max_tokens is not None else
-                          self.max_seq_len * self.max_batch_size * pp_size)
-        else:
-            max_tokens = 0
-        if kv_cache_config.max_tokens is not None:
-            max_tokens = min(kv_cache_config.max_tokens, max_tokens)
-            if max_tokens < kv_cache_config.max_tokens:
-                logger.warning(
-                    f'The memory budget for Mamba + KV cache cannot fit the user-specified max_tokens of {kv_cache_config.max_tokens}. The calculated max_tokens based on the memory budget is {max_tokens}. Please consider adjusting max_batch_size/max_tokens/mamba_state_config.periodic_snapshot_interval.'
-                )
-
-        kv_blocks_in_primary_pool = int(max_tokens // self.tokens_per_block)
-
-        # Secondary host pool is split in the same way as primary pool
-        kv_blocks_in_secondary_pool = int(kv_blocks_in_primary_pool *
-                                          (self._secondary_pool_memory_bytes /
-                                           self._primary_pool_memory_bytes))
-
-        # Recurrent state slot count: live state per concurrent request, with
-        # extra room for one regular snapshot per snapshot interval over the
-        # full token budget when block reuse is enabled.
-        # With pipeline parallelism, multiple microbatches can be in-flight
-        # simultaneously on the same rank, each holding up to ``max_batch_size``
-        # sequences' Mamba state, so the live-state slot count must scale with
-        # ``pp_size``. +1 is for the CUDA graph padding dummy.
-        max_snapshots = self.max_batch_size * pp_size + 1
-        if self.spec_config is not None:
-            # cuda graph has different request ids for different draft len (CUDAGraphRunner::_get_padded_batch)
-            # TODO: we can use a same slot for all these
-            max_snapshots += self.spec_config.max_draft_len
-        if (kv_cache_config.enable_block_reuse and interval is not None
-                and interval > 0):
-            max_snapshots += max_tokens // interval
-
-        secondary_snapshots = int(max_snapshots *
-                                  (self._secondary_pool_memory_bytes /
-                                   self._primary_pool_memory_bytes))
-        # Build per-window dict: each unique attention window gets the same
-        # (primary, secondary) attention block count; the recurrent-states
-        # sentinel gets the snapshot pool.
-        blocks_per_window = {
-            self.max_seq_len:
-            (kv_blocks_in_primary_pool, kv_blocks_in_secondary_pool),
-            LinearCacheType.RECURRENT_STATES.value:
-            (max_snapshots, secondary_snapshots)
-        }
-        return blocks_per_window
-
     def calculate_max_num_blocks_for_vswa(
             self,
             kv_cache_config: KvCacheConfig,
@@ -2675,12 +2519,6 @@ class KVCacheManager(BaseResourceManager):
             f"primary_pool_memory_bytes is set to {self._primary_pool_memory_bytes/1024**3}GB, \n"
             f"secondary_pool_memory_bytes is set to {self._secondary_pool_memory_bytes/1024**3}GB"
         )
-
-        if self.is_linear_attention:
-            return self._calculate_max_num_blocks_for_linear_attention(
-                kv_cache_config=kv_cache_config,
-                extra_cost_memory=extra_cost_memory,
-            )
 
         # VSWA case: adjust window sizes via Python helper that derives
         # head_dim from self.  model_config is no longer required because

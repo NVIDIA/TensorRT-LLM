@@ -1133,26 +1133,11 @@ def select_gdn_replay_state(
     *,
     spec_config: object | None,
     ssm_cache_dtype: torch.dtype,
-    manager_cls: type,
 ) -> GDNReplayState | None:
     """Apply GDN replay feature gates and return the policy when eligible."""
-    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
-        CppMambaHybridCacheManager,
-        MambaHybridCacheManagerV2,
-    )
-
     use_replay, reasons = _gdn_replay_gate(spec_config, ssm_cache_dtype)
     for reason in reasons:
         logger.info(reason)
-    if use_replay and not issubclass(
-        manager_cls,
-        (CppMambaHybridCacheManager, MambaHybridCacheManagerV2),
-    ):
-        logger.info(
-            "GDN replay requires C++ V1 or V2 Mamba cache manager; "
-            f"{manager_cls.__name__} was selected, so the non-replay MTP path will be used"
-        )
-        use_replay = False
     logger.info(f"GDN replay state update: {'ENABLED' if use_replay else 'DISABLED'}")
     return GDNReplayState(spec_config.tokens_per_gen_step) if use_replay else None
 
@@ -1225,7 +1210,6 @@ def create_gdn_state(
         state = select_gdn_replay_state(
             spec_config=manager.spec_config,
             ssm_cache_dtype=manager.ssm_state_dtype,
-            manager_cls=type(manager),
         )
     if allow_flashinfer_ring and _use_flashinfer_ring_replay(manager, state is not None):
         logger.info("GDN replay kernel: FlashInfer ring buffer")

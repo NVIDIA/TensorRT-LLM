@@ -877,6 +877,23 @@ def test_model_preference_resolution_fails_closed(monkeypatch, failing_resolver,
 # --------------------------------------------------------------------------- #
 # Model preference resolution
 # --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("field", ["text_config", "llm_config"])
+def test_model_lookup_exposes_nested_recurrent_config(tmp_path, monkeypatch, field):
+    model_cls = type("HybridModel", (), {})
+    api = types.SimpleNamespace(get_registered_model_class=lambda name: model_cls)
+    monkeypatch.setattr(rp, "load_internal_apis", lambda: api)
+    text = {"num_hidden_layers": 2, "linear_attn_config": {"kda_layers": [1]}}
+    config = {"architectures": [model_cls.__name__], field: text}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+
+    resolved, view = rp._lookup_model_cls(tmp_path)
+
+    assert resolved is model_cls
+    language = getattr(view, field)
+    assert language.num_hidden_layers == 2
+    assert language.linear_attn_config["kda_layers"] == [1]
+
+
 def test_resolve_model_prefs_allows_registered_class_without_preference_hook(monkeypatch):
     model_cls = type("ModelWithoutPreferenceHook", (), {})
     cache_cfg = types.SimpleNamespace(transceiver_runtime="CPP")

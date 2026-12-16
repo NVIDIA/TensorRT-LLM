@@ -25,6 +25,7 @@ from tensorrt_llm._torch.attention.backends.utils import get_attention_backend
 from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.modeling_multimodal_encoder import MultimodalEncoderMixin
+from tensorrt_llm._torch.models.modeling_utils import resolve_recurrent_kv_cache_manager_cls
 from tensorrt_llm._torch.pyexecutor.config_utils import (
     extract_mamba_kv_cache_params,
     is_nemotron_hybrid,
@@ -32,7 +33,6 @@ from tensorrt_llm._torch.pyexecutor.config_utils import (
 )
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import CppMambaHybridCacheManager
 from tensorrt_llm._utils import str_dtype_to_torch
 from tensorrt_llm.inputs import (
     create_input_processor,
@@ -568,7 +568,7 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
             For hybrid linear-attention models (Qwen3Next, Qwen3.5,
             Nemotron-Hybrid) this dispatches to
             `get_hybrid_kv_cache_manager` so the linear-attention layers
-            get a `CppMambaHybridCacheManager` for SSM/conv state.
+            use the model family cache for SSM and convolution state.
             Mirrors the production dispatch in
             `_util.py:_create_kv_cache_manager`.
         """
@@ -626,17 +626,7 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
         batch_size: int,
         num_blocks: int,
     ):
-        """Build a `CppMambaHybridCacheManager` for hybrid linear-attention
-        models (Qwen3Next, Qwen3.5, Nemotron-Hybrid).
-
-        Mirrors the production construction in
-        `_util.py:_create_kv_cache_manager` for `is_qwen3_hybrid` /
-        `is_nemotron_hybrid` configs: pulls the state-shape / dtype /
-        layer-mask parameters from `extract_mamba_kv_cache_params` and
-        threads them through the constructor. Tests that need a different
-        concrete manager (e.g. `MixedMambaHybridCacheManager` for
-        disagg-style coverage) should override this method.
-        """
+        """Build the hybrid cache manager that the text model declares."""
         dtype_map = {
             torch.half: tensorrt_llm.bindings.DataType.HALF,
             torch.float16: tensorrt_llm.bindings.DataType.HALF,
@@ -644,7 +634,6 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
         }
 
         mamba_params = extract_mamba_kv_cache_params(text_config)
-        mamba_layer_mask, full_attention_layer_mask = mamba_params.get_layer_masks()
         if mamba_params.dtype not in dtype_map:
             raise ValueError(
                 f"Unsupported dtype for hybrid cache manager: "
@@ -660,23 +649,13 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
         kv_cache_config = KvCacheConfig(max_tokens=num_blocks * tokens_per_block)
         mapping = Mapping(world_size=1, tp_size=1, rank=0)
 
-        return CppMambaHybridCacheManager(
-            # mamba cache parameters (positional)
-            mamba_params.state_size,
-            mamba_params.conv_kernel,
-            mamba_params.num_heads,
-            mamba_params.n_groups,
-            mamba_params.head_dim,
-            mamba_params.num_mamba_layers,
-            mamba_layer_mask,
-            mamba_params.dtype,
-            mamba_params.mamba_ssm_cache_dtype,
-            # kv cache parameters (positional)
-            kv_cache_config,
-            tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
-            # kw-only
-            num_layers=sum(full_attention_layer_mask),
-            layer_mask=full_attention_layer_mask,
+        manager_cls = resolve_recurrent_kv_cache_manager_cls(text_config)
+        assert manager_cls is not None
+        return manager_cls(
+            mamba_params=mamba_params,
+            pretrained_config=text_config,
+            kv_cache_config=kv_cache_config,
+            kv_cache_type=tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
             num_kv_heads=text_config.num_key_value_heads,
             head_dim=head_dim,
             tokens_per_block=tokens_per_block,

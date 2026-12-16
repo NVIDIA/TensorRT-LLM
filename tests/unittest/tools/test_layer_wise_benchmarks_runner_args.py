@@ -12,11 +12,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The llm_args the layer-wise benchmark Runner hands to ModelLoader.
+"""Check the arguments the benchmark runner passes to the model loader and cache manager."""
 
-No GPU and no checkpoint: ModelLoader is replaced by a stub that records its
-arguments and stops construction before any model is built.
-"""
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -30,6 +28,60 @@ pytestmark = pytest.mark.cpu_only
 
 class _StopBeforeLoad(Exception):
     pass
+
+
+def test_nemotron_hybrid_cache_selects_only_profiled_layers(monkeypatch):
+    from tensorrt_llm._torch.modules.mamba.cache_manager import NemotronHybridCacheManager
+
+    config = SimpleNamespace(
+        architectures=["NemotronHForCausalLM"],
+        model_type="nemotron_h",
+        hybrid_override_pattern="M*M*",
+        num_hidden_layers=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        ssm_state_size=16,
+        conv_kernel=4,
+        mamba_num_heads=4,
+        n_groups=1,
+        mamba_head_dim=8,
+        torch_dtype=torch.bfloat16,
+    )
+    model_config = runner_module.ModelConfig(pretrained_config=config)
+    monkeypatch.setattr(runner_module.ModelConfig, "from_pretrained", lambda path: model_config)
+
+    class RecordingManager:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        def add_dummy_requests(self, request_ids, **kwargs):
+            return request_ids
+
+    select = runner_module.get_kv_cache_manager_cls
+
+    def select_manager(model_config, kv_cache_config):
+        assert kv_cache_config.use_kv_cache_manager_v2 == "auto"
+        assert select(model_config, kv_cache_config) is NemotronHybridCacheManager
+        return RecordingManager
+
+    monkeypatch.setattr(runner_module, "get_kv_cache_manager_cls", select_manager)
+    manager = runner_module.Runner.create_kv_cache_manager(
+        "/nonexistent/checkpoint",
+        mapping=Mapping(),
+        tokens_per_block=32,
+        max_batch_size=1,
+        max_seq_len=32,
+        kv_cache_dtype="auto",
+        mamba_ssm_cache_dtype="auto",
+        layer_indices=[1, 2],
+    )
+    assert isinstance(manager, RecordingManager)
+    layout = manager.kwargs["state_layout"]
+    assert layout.layer_mask == (False, False, True, False)
+    assert layout.attention_layer_mask == (False, True, False, False)
+    assert manager.kwargs["layer_mask"] == [False, True, False, False]
+    assert layout.pp_layers == (1, 2)
+    assert layout.mamba_pp_layers == (2,)
 
 
 def test_runner_llm_args_follow_mapping_and_model_defaults(monkeypatch):
@@ -123,8 +175,6 @@ def test_balanced_routing_routes_logits_routed_backends_on_the_host():
     The leaf never calls routing_method.apply; while the balanced replacement is active it routes on the host, and
     afterwards in the op again.
     """
-    from types import SimpleNamespace
-
     from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.trtllm_bf16 import TrtllmTrtllmGenBf16Impl
     from tensorrt_llm.tools.layer_wise_benchmarks.runner import BalanceMethod, Runner
 

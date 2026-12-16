@@ -449,35 +449,22 @@ class TestSADisaggGenInit:
 
 @pytest.mark.cpu_only
 class TestKdaReplaySeedOnDisaggTransfer(unittest.TestCase):
-    """seed_kda_replay_caches_for_disagg_gen must mirror
-    _sync_kda_replay_conv_window for transferred requests: committed conv
-    window seeded from the (transferred) conv pool, draft tail columns and
-    pending-draft scratch cleared, other slots untouched."""
+    """Seed the committed convolution window and clear only the transferred slots."""
 
     L, SLOTS, D, W, M, NHEADS = 2, 4, 6, 4, 2, 3
 
     def _make_manager(self, use_kda_replay=True):
-        from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
-            PythonMambaCacheManager,
+        from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
+            KDAReplayState,
+            KimiK3HybridCacheManager,
         )
 
         L, SLOTS, D, W, M, NH = (self.L, self.SLOTS, self.D, self.W, self.M, self.NHEADS)
         committed = W - 1
 
-        class _FakeSpecState:
-            conv: torch.Tensor
-            kda_conv_q: torch.Tensor
-            kda_conv_k: torch.Tensor
-            kda_conv_v: torch.Tensor
-            kda_k_cache: torch.Tensor
-            kda_g_cache: torch.Tensor
-            kda_v_cache: torch.Tensor
-            kda_beta_cache: torch.Tensor
-            prev_num_accepted_tokens: torch.Tensor
-
-        cache = _FakeSpecState()
+        cache = KDAReplayState(num_speculative_tokens=M)
         torch.manual_seed(0)
-        cache.conv = torch.randn(L, SLOTS, 3 * D, committed)
+        conv = torch.randn(L, SLOTS, 3 * D, committed)
         cache.kda_conv_q = torch.full((L, SLOTS, D, committed + M), 7.0)
         cache.kda_conv_k = torch.full((L, SLOTS, D, committed + M), 7.0)
         cache.kda_conv_v = torch.full((L, SLOTS, D, committed + M), 7.0)
@@ -487,18 +474,19 @@ class TestKdaReplaySeedOnDisaggTransfer(unittest.TestCase):
         cache.kda_beta_cache = torch.full((L, SLOTS, M, NH), 7.0)
         cache.prev_num_accepted_tokens = torch.full((SLOTS,), 5, dtype=torch.int32)
 
-        mgr = PythonMambaCacheManager.__new__(PythonMambaCacheManager)
-        mgr._use_kda_replay_update = use_kda_replay
-        mgr.SpeculativeState = _FakeSpecState
-        mgr.mamba_cache = cache
-        mgr.mamba_cache_index = {101: 1, 202: 3}
-        return mgr, cache
+        mgr = object.__new__(KimiK3HybridCacheManager)
+        cache._committed_window = committed
+        cache._conv_section_dims = (D, D, D)
+        cache._conv_states = tuple(conv.unbind())
+        mgr._kda_replay = cache if use_kda_replay else None
+        mgr._request_id_to_state_index = {101: 1, 202: 3}
+        return mgr, cache, conv
 
     def test_seeds_committed_window_and_clears_scratch(self):
-        mgr, cache = self._make_manager()
+        mgr, cache, conv = self._make_manager()
         committed = self.W - 1
-        conv_before = cache.conv.clone()
-        mgr.seed_kda_replay_caches_for_disagg_gen([101, 202])
+        conv_before = conv.clone()
+        mgr.on_state_transfer_complete([101, 202])
         d = self.D
         for slot in (1, 3):
             for kda, lo, hi in (
@@ -516,7 +504,7 @@ class TestKdaReplaySeedOnDisaggTransfer(unittest.TestCase):
             assert (cache.kda_beta_cache[:, slot] == 0).all()
             assert cache.prev_num_accepted_tokens[slot] == 0
         # Conv pool itself must not be modified.
-        torch.testing.assert_close(cache.conv, conv_before)
+        torch.testing.assert_close(conv, conv_before)
         # Untouched slots keep their contents.
         for slot in (0, 2):
             assert (cache.kda_conv_q[:, slot] == 7.0).all()
@@ -525,12 +513,12 @@ class TestKdaReplaySeedOnDisaggTransfer(unittest.TestCase):
             assert cache.prev_num_accepted_tokens[slot] == 5
 
     def test_noop_without_kda_replay_or_unknown_ids(self):
-        mgr, cache = self._make_manager(use_kda_replay=False)
-        mgr.seed_kda_replay_caches_for_disagg_gen([101])
+        mgr, cache, _ = self._make_manager(use_kda_replay=False)
+        mgr.on_state_transfer_complete([101])
         assert (cache.kda_conv_q == 7.0).all()
 
-        mgr2, cache2 = self._make_manager()
-        mgr2.seed_kda_replay_caches_for_disagg_gen([999])  # not in index
+        mgr2, cache2, _ = self._make_manager()
+        mgr2.on_state_transfer_complete([999])  # not in index
         assert (cache2.kda_conv_q == 7.0).all()
 
 

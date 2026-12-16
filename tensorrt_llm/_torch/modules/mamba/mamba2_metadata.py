@@ -327,14 +327,9 @@ class Mamba2Metadata:
         in place, so their host walk and H2D copies are skipped; only the
         per-step bookkeeping is refreshed."""
         batch_size = attn_metadata.seq_lens.shape[0]
-        kv_cache_manager = attn_metadata.kv_cache_manager
 
         self.query_start_loc = None
         self.query_start_loc_long = self._arange_buffer_long[:batch_size + 1]
-
-        flush = getattr(kv_cache_manager, "flush_state_transfers", None)
-        if flush is not None:
-            flush()
 
     def prepare(self, attn_metadata: AttentionMetadata):
         batch_size = attn_metadata.seq_lens.shape[0]
@@ -466,14 +461,3 @@ class Mamba2Metadata:
             self.query_start_loc = None
             self.query_start_loc_long = self._arange_buffer_long[:batch_size +
                                                                  1]
-
-        # Complete any deferred recurrent-state block onboards scheduled by
-        # CppMambaHybridCacheManager.prepare_resources(). prepare_resources
-        # only enqueues the async cudaMemcpyAsync calls and sets a pending
-        # flag; we sync the onboard stream here, so CPU-side prep
-        # work in DecoderInputPreparer.prepare_inputs overlaps with the in-flight transfers.
-        # Cheap no-op on cache managers without this method or when no
-        # transfers were scheduled this iteration.
-        flush = getattr(kv_cache_manager, "flush_state_transfers", None)
-        if flush is not None:
-            flush()

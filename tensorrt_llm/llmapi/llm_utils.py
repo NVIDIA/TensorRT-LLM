@@ -849,6 +849,14 @@ def _resolve_kv_cache_manager_v2_auto(llm_args: 'TorchLlmArgs',
                 "for this model.")
         return setting
 
+    # A recurrent family can have attention-only checkpoints. Only layers
+    # that carry recurrent state require V2 regardless of the model preference.
+    if model_cls is not None and pretrained_config is not None and not requires_v2:
+        get_spec = getattr(model_cls, "get_recurrent_state_spec", None)
+        if get_spec is not None:
+            spec = get_spec(pretrained_config)
+            requires_v2 = spec is not None and any(spec.recurrent_layer_mask)
+
     preferred_version = None
     if model_cls is not None:
         get_preferred = getattr(model_cls,

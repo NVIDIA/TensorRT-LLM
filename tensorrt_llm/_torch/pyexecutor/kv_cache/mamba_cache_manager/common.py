@@ -59,7 +59,6 @@ if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
 
 
-GB = 1 << 30
 _mamba_effective_tp_size = mamba_effective_tp_size
 
 
@@ -386,33 +385,10 @@ class MambaRole:
     CONV_STATE = DataRole("conv_state")
 
 
-def get_tensor_size_bytes(tensor):
-    """Calculate tensor size in bytes."""
-    if isinstance(tensor, torch.Tensor):
-        return tensor.element_size() * tensor.nelement()
-    elif isinstance(tensor, list):
-        return sum(get_tensor_size_bytes(t) for t in tensor)
-    return 0
-
-
-def use_py_mamba_cache_manager() -> bool:
-    """Check if PythonMambaCacheManager should be forced (agg mode override).
-
-    Returns True if TRTLLM_USE_PY_MAMBA='1' is set, False otherwise.
-
-    Agg-mode-only override: forces the V1-route MixedMambaHybridCacheManager
-    with PythonMambaCacheManager inside instead of the configured manager.
-    Disagg mode is unaffected — its compatibility routing selects Mixed or
-    Cpp based on the transceiver configuration.
-    """
-    return os.environ.get("TRTLLM_USE_PY_MAMBA", "0") == "1"
-
-
 class MambaHybridCacheManager(BaseResourceManager, BaseMambaCacheManager):
     """Common recurrent views and snapshot planning, independent of algorithms."""
 
     keeps_recurrent_state = True
-    _supports_additional_snapshot_offsets = False
 
     @property
     def cuda_state_indices(self) -> torch.Tensor:
@@ -438,14 +414,13 @@ class MambaHybridCacheManager(BaseResourceManager, BaseMambaCacheManager):
             snapshot_points = set()
             if interval is not None and interval > 0:
                 snapshot_points.update(range(interval, request.prompt_len + 1, interval))
-            if self._supports_additional_snapshot_offsets:
-                for offset in state_config.additional_snapshot_offsets_from_start:
-                    if offset <= request.prompt_len:
-                        snapshot_points.add(offset)
-                for offset in state_config.additional_snapshot_offsets_from_end:
-                    point = request.prompt_len - offset
-                    if point > 0:
-                        snapshot_points.add(point)
+            for offset in state_config.additional_snapshot_offsets_from_start:
+                if offset <= request.prompt_len:
+                    snapshot_points.add(offset)
+            for offset in state_config.additional_snapshot_offsets_from_end:
+                point = request.prompt_len - offset
+                if point > 0:
+                    snapshot_points.add(point)
             request.expect_snapshot_points = sorted(snapshot_points)
 
     @override
@@ -497,19 +472,6 @@ def _host_slots_to_device(slots: list[int], device: torch.device) -> torch.Tenso
     return torch.tensor(
         slots, dtype=torch.long, pin_memory=device.type == "cuda" and prefer_pinned()
     ).to(device, non_blocking=True)
-
-
-def _get_mamba_hybrid_pool_size(max_batch_size: int, mapping: Mapping) -> int:
-    """Return the internal Mamba state pool size for MixedMambaHybridCacheManager."""
-    pool_size = max_batch_size
-    # One permanent slot is shared by every CUDA-graph padding sentinel.
-    pool_size += 1
-    if mapping.enable_attention_dp:
-        # Attention-DP can insert a transient dummy request on an otherwise
-        # idle rank. Keep this headroom internal so scheduler-visible
-        # max_batch_size still limits real requests.
-        pool_size += 1
-    return pool_size
 
 
 @triton.jit
@@ -1118,9 +1080,6 @@ def _estimate_mamba_hybrid_cache_cost(
     return attention_slope + regular_slope, intercept
 
 
-# The split legacy modules import the original implementation helpers as a
-# group. Keep private helpers in this internal export list while the package
-# facade exposes only its compatibility surface.
 __all__ = [
     "BaseMambaCacheManager",
     "MambaBaseGeometry",
@@ -1132,8 +1091,6 @@ __all__ = [
     "resolve_mamba_base_geometry",
     "resolve_mamba_layer_masks",
     "resolve_mamba_state_layout",
-    "use_py_mamba_cache_manager",
-    "get_tensor_size_bytes",
 ]
 
 

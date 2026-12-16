@@ -86,16 +86,17 @@ KV cache manager V1 (`use_kv_cache_manager_v2: false`, or `auto` when it resolve
 TensorRT LLM ships two KV cache manager implementations. `use_kv_cache_manager_v2`
 selects between them and defaults to `true`, which selects the V2 manager. Set it
 to `false` to select the V1 C++ manager for models that support it. Set it to
-`auto` to adopt the model's own preference instead; `auto` falls back to the V1
-C++ manager for models that do not declare one. With `auto`, disaggregated
-serving keeps a V2 preference only with the Python NIXL transceiver
-(`transceiver_runtime: PYTHON`, `backend: NIXL`) and otherwise falls back to V1.
+`auto` to use the model's preference. For models that support V1, `auto` falls
+back to V1 if the model declares no preference or the transfer route cannot use V2.
+
+Hybrid models with recurrent layers require V2. Set `use_kv_cache_manager_v2`
+to `true` or `auto`. For disaggregated serving, use the Python NIXL transceiver
+(`transceiver_runtime: PYTHON`, `backend: NIXL`).
 
 Models whose preference selects the V2 manager when the setting is `auto`:
 
 | Model | Reason |
 | --- | --- |
-| Hybrid Mamba (NemotronH and its multimodal models, Qwen3-Next) | Attention KV and Mamba state pools must be sized together |
 | DeepSeek-V4 | Sparse attention attaches auxiliary per-layer buffers |
 | GPT-OSS | Sliding window on every other layer (VSWA), so the sliding-window and full-attention pools are sized independently |
 | Gemma3 / Gemma4 (text and multimodal) | Alternating sliding-window and full-attention layers (VSWA); same independent pool sizing |
@@ -370,13 +371,8 @@ layer group in layer-group ID order.
 If neither `avg_seq_len` nor an explicit `pool_ratio` is configured, hybrid
 Mamba models warn and fall back to half of `max_seq_len`, which can produce a
 suboptimal pool split. Exact explicit boundaries currently require
-`MambaHybridCacheManagerV2` and `max_beam_width=1`. Hybrid
-Mamba models select V2 by default (see
-[Selecting the KV Cache Manager](#selecting-the-kv-cache-manager)); set
-`use_kv_cache_manager_v2` to `false` to select the V1 C++
-compatibility manager. In disaggregated serving, V2 Mamba requires the Python
-NIXL transceiver (`transceiver_runtime: PYTHON`); V1 routes support periodic
-snapshots only.
+`MambaHybridCacheManagerV2` and `max_beam_width=1`. See
+[Selecting the KV Cache Manager](#selecting-the-kv-cache-manager).
 
 For hybrid Mamba models, `block_reuse_config.enable_branch_snapshot` also
 snapshots the recurrent state at the fork. The deprecated

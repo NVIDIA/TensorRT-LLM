@@ -1758,21 +1758,6 @@ def _create_py_executor(
         f"[create_py_executor] Created execution_stream: {execution_stream}")
 
     is_disagg = is_disagg_enabled(cache_transceiver_config)
-    is_hybrid = declares_recurrent_state(model_engine.model.model_config)
-
-    if is_disagg and is_hybrid:
-        # NOTE: TRTLLM_USE_PY_MAMBA is an agg-mode-only override and has
-        # no effect in disagg. The disagg manager choice is driven by
-        # get_kv_cache_manager_cls and cache_transceiver_config.
-        if os.environ.get("TRTLLM_USE_PY_MAMBA", "0") == "1":
-            logger.warning(
-                "TRTLLM_USE_PY_MAMBA is ignored in disaggregated serving; "
-                "configure transceiver_runtime='PYTHON' with backend='NIXL' "
-                "to select MixedMambaHybridCacheManager.")
-        else:
-            logger.info("Disaggregated serving with hybrid model detected. "
-                        "Using the configured Mamba cache manager.")
-
     # Get draft config for one-engine speculative decoding if available
     draft_config = getattr(model_engine.model, 'draft_config', None)
 

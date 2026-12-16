@@ -355,14 +355,14 @@ def test_production_forward_updates_live_cache(state_dtype: torch.dtype) -> None
     state = batch.state.to(state_dtype)
     initial_state = state.clone()
     ref_state, ref_conv = state.clone(), batch.conv.clone()
-    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import PythonMambaCacheManager
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAReplayLayerCache
 
     replay_caches = {}
     for label in ("q", "k", "v"):
         replay_caches[f"kda_conv_{label}"] = torch.randn(
             state.shape[0], 7, heads * 128, device="cuda", dtype=torch.bfloat16
         ).transpose(-1, -2)
-    cache = PythonMambaCacheManager.SpeculativeState(
+    cache = KDAReplayLayerCache(
         conv=batch.conv.clone(),
         temporal=state,
         kda_k_cache=torch.empty(1, device="cuda"),

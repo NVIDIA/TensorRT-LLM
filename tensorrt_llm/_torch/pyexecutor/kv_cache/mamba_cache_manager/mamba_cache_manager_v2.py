@@ -160,7 +160,6 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     the PyTorch Mamba kernels.
     """
 
-    _supports_additional_snapshot_offsets = True
     # Whether a decode step whose requests, SSM base blocks and dummy flags all
     # match the last upload keeps the uploaded state indices and dummy mask
     # without rebuilding them.
@@ -262,9 +261,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         if resolved_conv_layout not in ("x_b_c", "q_k_v"):
             raise ValueError(f"Unsupported convolution state layout: {resolved_conv_layout!r}")
         if "model_type" in kwargs:
-            # The V1 managers select the conv-state layout by model_type; this
-            # class takes it explicitly. Silently absorbing model_type here
-            # means a caller's layout request would be dropped on the floor.
+            # The caller must specify the convolution layout explicitly.
             raise TypeError(
                 "MambaHybridCacheManagerV2 does not accept 'model_type' "
                 f"(got {kwargs['model_type']!r}); pass "

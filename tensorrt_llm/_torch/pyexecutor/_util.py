@@ -87,11 +87,10 @@ from ..speculative.spec_sampler_base import (
     SpecSampler, model_target_logprobs_unsupported_reason)
 from ..virtual_memory import preserve_contents
 from . import config_utils
-from .config_utils import (MambaKVCacheParams, _is_sliding_attention_layer,
-                           extract_mamba_kv_cache_params,
+from .config_utils import (_is_sliding_attention_layer,
                            get_layer_attention_window, is_decode_only,
-                           is_hybrid_linear, is_kimi_linear, is_mla,
-                           resolve_vocab_size, uses_vswa_kv_cache_layout)
+                           is_hybrid_linear, is_mla, resolve_vocab_size,
+                           uses_vswa_kv_cache_layout)
 from .connectors.kv_cache_connector import KvCacheConnectorManager
 from .disagg_gen_prefetch import disagg_gen_prefetch_leases
 from .dwdp import DwdpManager
@@ -107,10 +106,7 @@ from .kv_cache.kv_cache_manager_v2 import (DRAFT_KV_OPT_IN_KWARGS,
                                            KVCacheLayerOwner, KVCacheLayerSpec,
                                            KVCacheManagerV2, Role,
                                            _resolve_v2_max_attention_window_vec)
-from .kv_cache.mamba_cache_manager import (CppMambaHybridCacheManager,
-                                           MambaHybridCacheManagerV2,
-                                           MixedMambaHybridCacheManager,
-                                           use_py_mamba_cache_manager)
+from .kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
 from .kv_cache.mamba_cache_manager.common import (resolve_mamba_layer_masks,
                                                   resolve_mamba_state_layout)
 from .llm_request import ExecutorResponse, LlmRequestState
@@ -349,24 +345,12 @@ def get_kv_cache_manager_cls(
         model_declares_manager: bool = False):
     """Resolve the concrete KV cache manager class for ``model_config``.
 
-    For hybrid mamba models the choice between
-    ``MambaHybridCacheManagerV2`` and compatibility managers is made here.
-    The V2 class is the one the model class declares for its recurrent
-    family. Callers that don't care about disagg can omit ``is_disagg`` and
-    get the unified-pool default.
-
-    Model loading resolves ``use_kv_cache_manager_v2="auto"`` to V2 for
-    supported hybrid Mamba models. An explicit ``False`` selects a
-    compatibility manager. In disaggregated serving, V2 additionally requires
-    the Python transceiver with the NIXL backend. Unsupported V2 routes fail
-    rather than falling back to a different manager.
-
-    Env-var overrides:
-      * ``TRTLLM_USE_PY_MAMBA=1``  — Mixed manager in aggregated serving.
-      * ``TLLM_MAMBA_MANAGER_PREFERENCE`` — explicit manager preference.
+    Recurrent layers require the V2 manager that the model declares.
+    Disaggregated serving also requires the Python transceiver with NIXL.
     """
     config = model_config.pretrained_config
     family_cls = resolve_recurrent_kv_cache_manager_cls(config)
+    has_recurrent_layers = False
     if family_cls is not None or is_hybrid_linear(config):
         # The model class declares the layer kinds that the selection counts
         # and the V2 manager of its family.
@@ -387,8 +371,9 @@ def get_kv_cache_manager_cls(
                 "get_recurrent_state_spec.")
         # A missing declaration counts no recurrent layer, which the routes
         # below take for a model without recurrent layers.
-        if (model_config.get_num_mamba_layers() == 0
-                and not declares_recurrent_state(model_config)):
+        has_recurrent_layers = model_config.get_num_mamba_layers() > 0
+        if not has_recurrent_layers and not declares_recurrent_state(
+                model_config):
             raise ValueError(
                 f"{family_cls.__name__} is declared for this hybrid Mamba / "
                 "linear-attention config, but its model class declares no "
@@ -402,6 +387,37 @@ def get_kv_cache_manager_cls(
     uses_sparse_kv_cache_manager = (
         sparse_attn_config is not None
         and not getattr(sparse_attn_config, "uses_dense_kv_cache", False))
+    if has_recurrent_layers:
+        # DSA takes the hybrid V2 manager below only when the model declares
+        # the subclass that keeps the DSA indexer K cache
+        # (RuntimeHooks.kv_cache_manager_cls).
+        hybrid_sparse_algorithms = (
+            "qsa", "dsa") if model_declares_manager else ("qsa", )
+        model_cls = resolve_model_class(config)
+        model_name = (model_cls or family_cls).__name__
+        if (os.environ.get("TRTLLM_USE_PY_MAMBA") == "1"
+                or os.environ.get("TLLM_MAMBA_MANAGER_PREFERENCE")):
+            raise ValueError(
+                f"{model_name} supports only KV cache manager V2. "
+                "Unset TRTLLM_USE_PY_MAMBA and TLLM_MAMBA_MANAGER_PREFERENCE.")
+        if kv_cache_config.use_kv_cache_manager_v2 is False:
+            if sparse_attn_algorithm in hybrid_sparse_algorithms:
+                raise ValueError(
+                    f"{sparse_attn_algorithm.upper()} with hybrid Mamba / "
+                    "linear-attention models requires use_kv_cache_manager_v2=True."
+                )
+            raise ValueError(f"{model_name} requires KV cache manager V2. "
+                             "Set use_kv_cache_manager_v2=True or 'auto'.")
+        if (uses_sparse_kv_cache_manager
+                and sparse_attn_algorithm not in hybrid_sparse_algorithms):
+            raise ValueError(
+                f"Sparse attention algorithm {sparse_attn_algorithm!r} is not "
+                "supported with hybrid Mamba / linear-attention models.")
+
+        if is_disagg:
+            _require_python_nixl(f"{model_name} with KV cache manager V2",
+                                 cache_transceiver_config)
+        _validate_v2_mamba_block_reuse_without_rebalance(kv_cache_config)
     quant_config = getattr(model_config, "quant_config", None)
     if (sparse_attn_config is None and is_mla(config)
             and quant_config is not None
@@ -410,10 +426,10 @@ def get_kv_cache_manager_cls(
             raise ValueError("FP4 MLA requires use_kv_cache_manager_v2=True.")
         if model_config.attn_backend != "TRTLLM":
             raise ValueError("FP4 MLA requires the TRTLLM attention backend.")
-        if is_disagg:
+        if is_disagg and not has_recurrent_layers:
             # Only the Python NIXL transceiver moves the V2 FP4 MLA roles.
             _require_python_nixl("FP4 MLA", cache_transceiver_config)
-        if family_cls is not None and model_config.get_num_mamba_layers() > 0:
+        if has_recurrent_layers:
             # A family manager that runs the FP4 MLA layout hooks keeps the
             # layout with the recurrent-state lifecycle and its replay caches,
             # and its disaggregation declarations cover both the MLA and the
@@ -424,7 +440,6 @@ def get_kv_cache_manager_cls(
                     f"linear-attention model: {family_cls.__name__} does not "
                     "compose the FP4 MLA cache layout (model_type="
                     f"{getattr(config, 'model_type', None)!r}).")
-            _validate_v2_mamba_block_reuse_without_rebalance(kv_cache_config)
             return family_cls
         from ..attention.backends.fp4_mla.cache_manager import \
             Fp4MlaKVCacheManagerV2
@@ -434,7 +449,7 @@ def get_kv_cache_manager_cls(
     if family_cls is not None:
         # Degenerate case: model is flagged as hybrid but the config has zero
         # mamba layers. Fall through to the standard non-hybrid routes.
-        if model_config.get_num_mamba_layers() == 0:
+        if not has_recurrent_layers:
             logger.info("Hybrid linear model has 0 mamba layers; using "
                         "KV cache manager without mamba caching")
             if uses_sparse_kv_cache_manager:
@@ -443,191 +458,6 @@ def get_kv_cache_manager_cls(
             return _non_hybrid_kv_cache_manager_cls(model_config,
                                                     kv_cache_config)
 
-        # DSA takes the hybrid V2 manager below only when the model declares
-        # the subclass that keeps the DSA indexer K cache
-        # (RuntimeHooks.kv_cache_manager_cls).
-        hybrid_sparse_algorithms = (
-            "qsa", "dsa") if model_declares_manager else ("qsa", )
-        if sparse_attn_algorithm in hybrid_sparse_algorithms and not use_v2:
-            raise ValueError(
-                f"{sparse_attn_algorithm.upper()} with hybrid Mamba / "
-                "linear-attention models requires use_kv_cache_manager_v2=True."
-            )
-        if (uses_sparse_kv_cache_manager
-                and sparse_attn_algorithm not in hybrid_sparse_algorithms):
-            raise ValueError(
-                f"Sparse attention algorithm {sparse_attn_algorithm!r} is not "
-                "supported with hybrid Mamba / linear-attention models.")
-
-        state_config = kv_cache_config.mamba_state_config
-        has_additional_snapshots = bool(
-            state_config.additional_snapshot_offsets_from_start
-            or state_config.additional_snapshot_offsets_from_end)
-        if has_additional_snapshots and not use_v2:
-            raise ValueError("Mamba additional snapshot offsets require "
-                             "use_kv_cache_manager_v2=True; V1 supports only "
-                             "periodic_snapshot_interval.")
-
-        # A confidence-scheduled CUDA graph pads with a second dummy request.
-        # Only the V2 hybrid managers reserve a recurrent-state slot for it; a
-        # V1 manager would give it a real request's state block.
-        if not use_v2 and getattr(model_config.spec_config,
-                                  "enable_confidence_scheduling", False):
-            raise ValueError("DSpark confidence scheduling with hybrid Mamba / "
-                             "linear-attention models requires "
-                             "kv_cache_config.use_kv_cache_manager_v2=True.")
-
-        model_cls = resolve_model_class(config)
-        get_requires_v2 = getattr(model_cls, "requires_kv_cache_manager_v2",
-                                  None)
-        if (model_cls is None
-                or (get_requires_v2 is not None and get_requires_v2(config))):
-            # A family declared only through Modeling V2 has no V1 model.
-            # Reject settings that would select a non-V2 manager.
-            model_name = (model_cls.__name__
-                          if model_cls is not None else family_cls.__name__)
-            if use_py_mamba_cache_manager() or os.environ.get(
-                    'TLLM_MAMBA_MANAGER_PREFERENCE'):
-                raise ValueError(
-                    f"{model_name} supports only KV cache manager V2; unset "
-                    "TRTLLM_USE_PY_MAMBA / TLLM_MAMBA_MANAGER_PREFERENCE.")
-            if is_disagg:
-                # Only the Python NIXL transceiver moves the V2 state.
-                _require_python_nixl(f"{model_name} with KV cache manager V2",
-                                     cache_transceiver_config)
-            if not use_v2:
-                raise ValueError(
-                    f"{model_name} requires KV cache manager V2. Leave "
-                    "kv_cache_config.use_kv_cache_manager_v2='auto' or set it "
-                    "to True.")
-            # V2-only families also enforce the shared hybrid cache constraints.
-            _validate_v2_mamba_block_reuse_without_rebalance(kv_cache_config)
-            return family_cls
-
-        # Helix x speculation bookkeeping (per-token verify groups on the
-        # superblock ledger, py_helix_decode_group_index advancement) exists
-        # only in KVCacheManagerV2. The V1-family hybrid managers account
-        # helix decode one token per iteration and have no helix-x-spec
-        # path, so selecting V1 would run silently wrong.
-        if (model_config.mapping is not None
-                and model_config.mapping.has_cp_helix()
-                and model_config.spec_config is not None and not use_v2):
-            raise ValueError(
-                "Helix with speculative decoding requires "
-                "kv_cache_config.use_kv_cache_manager_v2=True; the V1-family "
-                "hybrid managers do not implement per-token verify-group "
-                "bookkeeping.")
-
-        # Kimi uses KimiK3HybridCacheManager with or without reuse when
-        # use_kv_cache_manager_v2=True, the KvCacheConfig default. V1 can
-        # be selected explicitly or resolved from "auto". Aggregated V1
-        # uses Mixed without reuse and the C++ hybrid manager with reuse.
-        # Disaggregated serving requires Python NIXL below. The Python
-        # transceiver rejects a V1 manager at creation.
-        if is_kimi_linear(config) and not use_v2 and not is_disagg:
-            if kv_cache_config.enable_block_reuse:
-                logger.info(
-                    "Using CppMambaHybridCacheManager for Kimi K3 hybrid "
-                    "model (block reuse enabled)")
-                return CppMambaHybridCacheManager
-            logger.info(
-                "Using MixedMambaHybridCacheManager for Kimi K3 hybrid model")
-            return MixedMambaHybridCacheManager
-
-        # Skip Softmax only changes attention kernels. Hybrid models still
-        # need a Mamba-capable cache manager for recurrent state.
-        if is_disagg:
-            backend, runtime = _resolve_disagg_transceiver_route(
-                cache_transceiver_config)
-            if is_kimi_linear(config) and (runtime != "PYTHON"
-                                           or backend != "NIXL"):
-                # Only the Python NIXL transceiver can move KDA recurrent
-                # state; the C++ transceiver would silently serve wrong
-                # results. Model loading resolves ``auto`` to PYTHON via
-                # KimiLinearForCausalLM.get_preferred_transceiver_runtime
-                # (NIXL-gated); this rejects explicit non-Python routes and
-                # paths that skip model defaults.
-                raise ValueError(
-                    "Kimi K3 disaggregated serving requires the Python "
-                    "transceiver: set cache_transceiver_config "
-                    "backend='NIXL' with transceiver_runtime='PYTHON' (or "
-                    "leave transceiver_runtime='auto' with the NIXL "
-                    "backend). The C++ transceiver cannot transfer KDA "
-                    f"recurrent state (got backend={backend!r}, "
-                    f"transceiver_runtime={runtime!r}).")
-            if use_v2:
-                if runtime != "PYTHON" or backend != "NIXL":
-                    raise ValueError(
-                        "KV cache manager V2 for hybrid Mamba disaggregated "
-                        "serving requires transceiver_runtime='PYTHON' with "
-                        "backend='NIXL'.")
-            else:
-                if (kv_cache_config.enable_block_reuse and runtime == "PYTHON"):
-                    raise ValueError(
-                        "Hybrid Mamba disaggregated serving with block reuse "
-                        "and transceiver_runtime='PYTHON' requires "
-                        "use_kv_cache_manager_v2=True.")
-                if kv_cache_config.enable_block_reuse:
-                    return CppMambaHybridCacheManager
-                if runtime == "PYTHON" and backend == "NIXL":
-                    logger.info("Python transceiver detected; using "
-                                "MixedMambaHybridCacheManager for hybrid model")
-                    return MixedMambaHybridCacheManager
-                return CppMambaHybridCacheManager
-
-        if use_py_mamba_cache_manager() and not is_disagg:
-            if use_v2:
-                raise ValueError(
-                    "TRTLLM_USE_PY_MAMBA=1 conflicts with explicit "
-                    "use_kv_cache_manager_v2=True.")
-            if kv_cache_config.enable_block_reuse:
-                raise ValueError(
-                    "TRTLLM_USE_PY_MAMBA=1 forces "
-                    "MixedMambaHybridCacheManager, which does not support "
-                    "block reuse. Disable block reuse or unset "
-                    "TRTLLM_USE_PY_MAMBA to use the configured cache manager.")
-            logger.info(
-                "Using MixedMambaHybridCacheManager for hybrid mamba model")
-            return MixedMambaHybridCacheManager
-        env_override = os.environ.get('TLLM_MAMBA_MANAGER_PREFERENCE', None)
-        if env_override is not None:
-            env_override = env_override.upper()
-            if env_override == 'MIXED':
-                if use_v2:
-                    raise ValueError(
-                        "TLLM_MAMBA_MANAGER_PREFERENCE=MIXED conflicts with "
-                        "explicit use_kv_cache_manager_v2=True.")
-                if kv_cache_config.enable_block_reuse:
-                    raise ValueError(
-                        "TLLM_MAMBA_MANAGER_PREFERENCE=MIXED forces "
-                        "MixedMambaHybridCacheManager, which does not support "
-                        "block reuse. Disable block reuse, use the CPP "
-                        "preference, or explicitly enable KV cache manager "
-                        "V2.")
-                logger.warning(
-                    "Environment variable TLLM_MAMBA_MANAGER_PREFERENCE=MIXED "
-                    "overrides the default Mamba cache manager to "
-                    "MixedMambaHybridCacheManager.")
-                return MixedMambaHybridCacheManager
-            if env_override == 'CPP':
-                if use_v2:
-                    raise ValueError(
-                        "TLLM_MAMBA_MANAGER_PREFERENCE=CPP conflicts with "
-                        "explicit use_kv_cache_manager_v2=True.")
-                logger.warning(
-                    "Environment variable TLLM_MAMBA_MANAGER_PREFERENCE=CPP "
-                    "overrides the default Mamba cache manager to "
-                    "CppMambaHybridCacheManager.")
-                return CppMambaHybridCacheManager
-            logger.warning(
-                f"Unrecognized value for TLLM_MAMBA_MANAGER_PREFERENCE: {env_override}. "
-                "Expected 'CPP' or 'MIXED'. Using the configured "
-                "KV cache manager default.")
-
-        if not use_v2:
-            return CppMambaHybridCacheManager
-
-        _validate_v2_mamba_block_reuse_without_rebalance(kv_cache_config)
         if sparse_attn_algorithm == "qsa":
             return get_sparse_attn_kv_cache_manager(
                 sparse_attn_config, use_kv_cache_manager_v2=True)
@@ -678,10 +508,8 @@ def model_declared_kv_cache_manager_cls(model: object,
 #
 # KVCacheManager.get_cache_size_per_token may return either an ``int``
 # (legacy proportional model ``bytes = slope * tokens``) or an affine
-# ``(slope, intercept)`` tuple (CppMambaHybridCacheManager, where mamba
-# state introduces a per-batch fixed cost). CacheCost normalizes the combined
-# shape so the rest of the file does plain attribute access and method calls
-# instead of branching on type. Managers are responsible for including any
+# ``(slope, intercept)`` tuple. Recurrent state adds a fixed cost per batch.
+# CacheCost normalizes both return types. Managers include any
 # pool-specific alignment or capacity headroom in the returned cost.
 
 
@@ -1503,16 +1331,6 @@ class KvCacheCreator:
             logger.info_once(
                 f"Selected hybrid KV cache manager: {cls.__name__}",
                 key=f"hybrid_kv_cache_manager_{cls.__name__}")
-        # Compatibility managers do not support MTP block reuse. Warn at the
-        # routing site so users see the concrete manager selected for the
-        # incompatible combination.
-        if is_hybrid \
-                and kv_cache_config.enable_block_reuse \
-                and self._speculative_config is not None:
-            if not issubclass(cls, MambaHybridCacheManagerV2):
-                logger.warning(
-                    "Block reuse does not work with MTP for hybrid linear models "
-                    f"when using non-V2 Mamba cache manager {cls.__name__}")
         return model_declared_kv_cache_manager_cls(self._model_engine.model,
                                                    cls)
 
@@ -5210,21 +5028,6 @@ def _build_per_layer_num_kv_heads(
                                                         ] * num_spec_layers
 
 
-def _get_mamba_cache_layer_masks(
-    mamba_params: MambaKVCacheParams,
-    mapping: Mapping,
-    spec_config: Optional[SpeculativeConfig],
-    is_draft: bool,
-) -> tuple[List[bool], List[bool]]:
-    use_separate_draft_kv_cache = (
-        not mapping.enable_attention_dp
-        and should_use_separate_draft_kv_cache(spec_config))
-    return mamba_params.get_layer_masks(
-        is_draft=is_draft,
-        use_separate_draft_kv_cache=use_separate_draft_kv_cache,
-    )
-
-
 def _validate_recurrent_manager_cls(
     kv_cache_manager_cls: type,
     recurrent_state_spec: "RecurrentStateSpec",
@@ -5246,7 +5049,7 @@ def _validate_recurrent_manager_cls(
         raise ValueError(
             "A hybrid Mamba / linear-attention model without a recurrent "
             f"layer is not supported (architectures={architectures!r}).")
-    if not (issubclass(kv_cache_manager_cls, BaseResourceManager)
+    if not (issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2)
             and kv_cache_manager_cls.keeps_recurrent_state):
         raise ValueError(
             f"{kv_cache_manager_cls.__name__} holds no recurrent state, but "
@@ -5528,114 +5331,54 @@ def _create_kv_cache_manager(
             raise ValueError(
                 "MambaHybridCacheManager + beam search is not supported yet.")
         model = model_engine.model if model_engine is not None else None
-        # V2 family managers take a resolved MambaStateLayout and derive their
-        # own attention geometry and options in __init__ from model_config,
-        # model and sparse_attention_config; V1 hybrid managers resolve them in
-        # legacy.py.
-        if issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2):
-            use_separate_draft_kv_cache = (
-                not mapping.enable_attention_dp
-                and should_use_separate_draft_kv_cache(spec_config))
-            mamba_layer_mask, full_attention_layer_mask = (
-                resolve_mamba_layer_masks(
-                    recurrent_state_spec,
-                    spec_config=spec_config,
-                    is_draft=is_draft,
-                    use_separate_draft_kv_cache=use_separate_draft_kv_cache,
-                ))
-            num_appended_attention_layers = (
-                len(layer_specs) if layer_specs
-                and kv_cache_manager_cls.accepts_appended_draft_layers() else 0)
-            state_layout = resolve_mamba_state_layout(
+        use_separate_draft_kv_cache = (
+            not mapping.enable_attention_dp
+            and should_use_separate_draft_kv_cache(spec_config))
+        mamba_layer_mask, full_attention_layer_mask = (
+            resolve_mamba_layer_masks(
                 recurrent_state_spec,
-                mapping,
-                mamba_layer_mask=mamba_layer_mask,
-                full_attention_layer_mask=full_attention_layer_mask,
-                max_batch_size=max_batch_size,
                 spec_config=spec_config,
-                num_reserved_index_slots=manager_extra_kwargs.get(
-                    "num_reserved_index_slots", 0),
-                is_disagg=is_disagg,
-                num_appended_attention_layers=num_appended_attention_layers,
-            )
-            kv_cache_manager = construct_manager(
-                state_layout=state_layout,
-                kv_cache_config=kv_cache_config,
-                kv_cache_type=tensorrt_llm.bindings.internal.batch_manager.
-                CacheType.SELF,
-                layer_mask=full_attention_layer_mask,
-                num_kv_heads=per_layer_num_kv_heads,
-                head_dim=head_dim,
-                tokens_per_block=tokens_per_block,
-                max_seq_len=max_seq_len,
-                max_num_tokens=max_num_tokens,
                 is_draft=is_draft,
-                max_batch_size=max_batch_size,
-                mapping=mapping,
-                dtype=kv_cache_dtype,
-                spec_config=spec_config,
-                is_estimating_kv_cache=estimating_kv_cache,
-                execution_stream=execution_stream,
-                model_config=_model_config,
-                model=model,
-                sparse_attention_config=sparse_attention_config,
-                **manager_extra_kwargs,
-            )
-        else:
-            mamba_params = extract_mamba_kv_cache_params(
-                _model_config, spec_config=spec_config)
-            mamba_layer_mask, full_attention_layer_mask = (
-                _get_mamba_cache_layer_masks(
-                    mamba_params,
-                    mapping,
-                    spec_config,
-                    is_draft,
-                ))
-            from .kv_cache.mamba_cache_manager.legacy import \
-                legacy_recurrent_manager_arguments
-            (attention_cache_type, attention_num_kv_heads, attention_head_dim,
-             family_kwargs) = legacy_recurrent_manager_arguments(
-                 kv_cache_manager_cls,
-                 config,
-                 quant_config,
-                 mamba_params,
-                 model,
-                 num_kv_heads=per_layer_num_kv_heads,
-                 head_dim=head_dim)
-            num_mamba_layers = (0 if is_draft
-                                and mamba_params.num_draft_layers > 0 else
-                                mamba_params.num_mamba_layers)
-            kv_cache_manager = construct_manager(
-                # recurrent-state parameters
-                mamba_d_state=mamba_params.state_size,
-                mamba_d_conv=mamba_params.conv_kernel,
-                mamba_num_heads=mamba_params.num_heads,
-                mamba_n_groups=mamba_params.n_groups,
-                mamba_head_dim=mamba_params.head_dim,
-                mamba_num_layers=num_mamba_layers,
-                mamba_layer_mask=mamba_layer_mask,
-                mamba_cache_dtype=mamba_params.dtype,
-                mamba_ssm_cache_dtype=mamba_params.mamba_ssm_cache_dtype,
-                # kv cache parameters
-                kv_cache_config=kv_cache_config,
-                kv_cache_type=attention_cache_type,
-                num_layers=sum(full_attention_layer_mask),
-                layer_mask=full_attention_layer_mask,
-                num_kv_heads=attention_num_kv_heads,
-                head_dim=attention_head_dim,
-                tokens_per_block=tokens_per_block,
-                max_seq_len=max_seq_len,
-                max_num_tokens=max_num_tokens,
-                is_draft=is_draft,
-                max_batch_size=max_batch_size,
-                mapping=mapping,
-                dtype=kv_cache_dtype,
-                spec_config=spec_config,
-                is_estimating_kv_cache=estimating_kv_cache,
-                execution_stream=execution_stream,
-                **family_kwargs,
-                **manager_extra_kwargs,
-            )
+                use_separate_draft_kv_cache=use_separate_draft_kv_cache,
+            ))
+        num_appended_attention_layers = (
+            len(layer_specs) if layer_specs
+            and kv_cache_manager_cls.accepts_appended_draft_layers() else 0)
+        state_layout = resolve_mamba_state_layout(
+            recurrent_state_spec,
+            mapping,
+            mamba_layer_mask=mamba_layer_mask,
+            full_attention_layer_mask=full_attention_layer_mask,
+            max_batch_size=max_batch_size,
+            spec_config=spec_config,
+            num_reserved_index_slots=manager_extra_kwargs.get(
+                "num_reserved_index_slots", 0),
+            is_disagg=is_disagg,
+            num_appended_attention_layers=num_appended_attention_layers,
+        )
+        kv_cache_manager = construct_manager(
+            state_layout=state_layout,
+            kv_cache_config=kv_cache_config,
+            kv_cache_type=tensorrt_llm.bindings.internal.batch_manager.
+            CacheType.SELF,
+            layer_mask=full_attention_layer_mask,
+            num_kv_heads=per_layer_num_kv_heads,
+            head_dim=head_dim,
+            tokens_per_block=tokens_per_block,
+            max_seq_len=max_seq_len,
+            max_num_tokens=max_num_tokens,
+            is_draft=is_draft,
+            max_batch_size=max_batch_size,
+            mapping=mapping,
+            dtype=kv_cache_dtype,
+            spec_config=spec_config,
+            is_estimating_kv_cache=estimating_kv_cache,
+            execution_stream=execution_stream,
+            model_config=_model_config,
+            model=model,
+            sparse_attention_config=sparse_attention_config,
+            **manager_extra_kwargs,
+        )
     elif (getattr(sparse_attention_config, "algorithm", None) == "csa2"
           or is_mla(config)):
         if getattr(sparse_attention_config, "algorithm", None) == "csa2":
@@ -5982,8 +5725,8 @@ def should_enable_overlap_headroom(mapping: Mapping,
     sized from ``compute_max_num_sequences``. Two model families size one from
     something else instead, so they keep the single-micro-batch pool:
 
-    * ``is_hybrid``: ``MambaCacheManager`` re-derives its own capacity as
-      ``max_batch_size * pp_size``, which a doubled non-PP pool would exhaust.
+    * ``is_hybrid``: The recurrent state pool reserves one batch per pipeline
+      stage plus explicit headroom.
     * ``has_mrope_delta_cache``: Qwen2/2.5-VL and Qwen3-VL hold
       ``max_num_tokens * pp_size + 1`` MRoPE deltas while indexing them by
       ``py_seq_slot``, relying on ``max_batch_size <= max_num_tokens`` to stay in
@@ -6466,11 +6209,6 @@ def create_py_executor_resources(
     attention_type = AttentionTypeCpp.MLA if is_mla(
         config) else AttentionTypeCpp.DEFAULT
 
-    # For hybrid models, this has both impl and mamba_impl
-    mamba_cache_manager = None
-    if kv_cache_manager is not None and kv_cache_manager.keeps_recurrent_state:
-        mamba_cache_manager = kv_cache_manager
-
     if is_disagg:
         # Transfer options the model opts into; both sides must apply them before
         # the transceiver exports its pools and creates its transfer agent.
@@ -6486,7 +6224,7 @@ def create_py_executor_resources(
                                 per_executor=True):
         kv_cache_transceiver = create_kv_cache_transceiver(
             mapping, dist, kv_cache_manager, attention_type,
-            cache_transceiver_config, mamba_cache_manager)
+            cache_transceiver_config)
 
     waiting_queue_policy = (scheduler_config.waiting_queue_policy
                             if scheduler_config is not None else
