@@ -1356,24 +1356,24 @@ scipy = ["scipy"]
 
 [[package]]
 name = "tqdm"
-version = "4.70.1"
+version = "4.70.2"
 description = "Fast, Extensible Progress Meter"
 optional = false
-python-versions = ">=3.8"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "tqdm-4.70.1-py3-none-any.whl", hash = "sha256:c293e525e6fef9c20e8728fd4612df02a0aa31bb5fe91ecd93e123b1b7bffa73"},
-    {file = "tqdm-4.70.1.tar.gz", hash = "sha256:cefd0eca11b2a37a3aee776544d4f4ae913f02688135b5556b8788dfa474afc4"},
+    {file = "tqdm-4.70.2-py3-none-any.whl", hash = "sha256:5420da0446299e28e4ffacbf567e78f76c304202c830ce2d8333284137ec592e"},
+    {file = "tqdm-4.70.2.tar.gz", hash = "sha256:ade66c02b42aad5b97ae4ac56d6a3811e1bba404be081ae325e95d510f39079c"},
 ]
 
 [package.dependencies]
 colorama = {version = "*", markers = "platform_system == \"Windows\""}
 
 [package.extras]
-discord = ["envwrap", "requests"]
+discord = ["envwrap (>=1.1,<2.0)", "requests"]
 notebook = ["ipywidgets (>=6)"]
-slack = ["envwrap", "slack-sdk"]
-telegram = ["envwrap", "requests"]
+slack = ["envwrap (>=1.1,<2.0)", "slack-sdk"]
+telegram = ["envwrap (>=1.1,<2.0)", "requests"]
 
 [[package]]
 name = "triton"
