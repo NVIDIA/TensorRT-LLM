@@ -8,20 +8,10 @@ as VisualGen: CPU collectives route through Gloo and CUDA collectives through
 NCCL.
 """
 
-# Configure import-time TRT-LLM flags while preserving the caller's environment.
-# ruff: noqa: E402
-
 import os
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from contextlib import ExitStack
 from unittest.mock import patch
-
-_ORIGINAL_ENV = {
-    name: os.environ.get(name)
-    for name in ("TLLM_DISABLE_MPI", "TRTLLM_GEMM_ALLREDUCE_FUSION_ENABLED")
-}
-os.environ["TLLM_DISABLE_MPI"] = "1"
-os.environ["TRTLLM_GEMM_ALLREDUCE_FUSION_ENABLED"] = "1"
 
 import pytest
 import torch
@@ -39,15 +29,10 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.quantization.utils.fp4_utils import FP4GemmType
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _cleanup_env() -> Iterator[None]:
-    yield
-    for name, value in _ORIGINAL_ENV.items():
-        if value is None:
-            os.environ.pop(name, None)
-        else:
-            os.environ[name] = value
+_WORKER_ENV = {
+    "TLLM_DISABLE_MPI": "1",
+    "TRTLLM_GEMM_ALLREDUCE_FUSION_ENABLED": "1",
+}
 
 
 def _init_dist(rank: int, world_size: int, port: int) -> None:
@@ -868,19 +853,21 @@ def _run_multi_gpu(world_size: int, include_visual_gen: bool = False) -> None:
 
     from ._visual_gen_dist_utils import spawn_with_retry
 
-    spawn_with_retry(
-        lambda port: mp.spawn(
-            _prepared_worker, args=(world_size, port), nprocs=world_size, join=True
+    # Spawned imports inherit these flags; collection and other tests do not.
+    with patch.dict(os.environ, _WORKER_ENV):
+        spawn_with_retry(
+            lambda port: mp.spawn(
+                _prepared_worker, args=(world_size, port), nprocs=world_size, join=True
+            )
         )
-    )
-    spawn_with_retry(
-        lambda port: mp.spawn(
-            _worker,
-            args=(world_size, port, include_visual_gen),
-            nprocs=world_size,
-            join=True,
+        spawn_with_retry(
+            lambda port: mp.spawn(
+                _worker,
+                args=(world_size, port, include_visual_gen),
+                nprocs=world_size,
+                join=True,
+            )
         )
-    )
 
 
 @pytest.mark.gpu2
@@ -890,9 +877,10 @@ def test_torchdist_gemm_allreduce_and_visual_gen_linear() -> None:
     # can still exercise their normal allocations.
     from ._visual_gen_dist_utils import spawn_with_retry
 
-    spawn_with_retry(
-        lambda port: mp.spawn(_workspace_limit_worker, args=(port,), nprocs=2, join=True)
-    )
+    with patch.dict(os.environ, _WORKER_ENV):
+        spawn_with_retry(
+            lambda port: mp.spawn(_workspace_limit_worker, args=(port,), nprocs=2, join=True)
+        )
 
 
 @pytest.mark.gpu4
@@ -937,4 +925,5 @@ def test_torchdist_fp4_gemm_allreduce() -> None:
         pytest.skip("Requires two NVLS-capable Blackwell GPUs")
     from ._visual_gen_dist_utils import spawn_with_retry
 
-    spawn_with_retry(lambda port: mp.spawn(_fp4_worker, args=(port,), nprocs=2, join=True))
+    with patch.dict(os.environ, _WORKER_ENV):
+        spawn_with_retry(lambda port: mp.spawn(_fp4_worker, args=(port,), nprocs=2, join=True))
