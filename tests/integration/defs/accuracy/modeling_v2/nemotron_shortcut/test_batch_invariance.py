@@ -8,11 +8,18 @@ import pytest
 from tensorrt_llm import SamplingParams
 from tensorrt_llm.llmapi import CudaGraphConfig, KvCacheConfig
 
-from ._engine import shortcut_text_engine
+from ._engine import BF16_MEMORY_MIB, shortcut_text_engine
 
 
 @pytest.mark.skip_less_device(4)
-@pytest.mark.parametrize("precision", ["bf16", "mxfp8", "nvfp4"])
+@pytest.mark.parametrize(
+    "precision",
+    [
+        pytest.param("bf16", marks=pytest.mark.skip_less_device_memory(BF16_MEMORY_MIB)),
+        "mxfp8",
+        "nvfp4",
+    ],
+)
 def test_deterministic_batch_invariance(model_root, precision, record_property):
     # Sixteen seeded random prompts, enough to fill the decode batch.
     prompts = []

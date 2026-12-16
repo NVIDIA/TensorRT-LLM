@@ -40,7 +40,7 @@ class H3QkvQkNormRopePush(OpWrapper):
     another path on its own.
     """
 
-    ARCHS = frozenset({Arch.SM_100})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="Two ranks with 28 heads each and a partial last 128-row block",

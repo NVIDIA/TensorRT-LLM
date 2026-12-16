@@ -33,6 +33,7 @@ import triton
 import triton.language as tl
 
 from tensorrt_llm._torch.pyexecutor.config_utils import mamba_effective_tp_size
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, upload
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
     BaseResourceManager,
@@ -47,7 +48,7 @@ from tensorrt_llm._torch.recurrent_state_spec import (
     _mamba_base_planes,
     build_mamba_layer_masks,
 )
-from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor, prefer_pinned
+from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import DataRole
@@ -415,15 +416,6 @@ class MambaHybridCacheManager(BaseResourceManager, BaseMambaCacheManager):
     _supports_additional_snapshot_offsets = False
 
     @property
-    def commits_every_generation_step(self) -> bool:
-        """Whether every generation step, drafts or not, needs ``update_mamba_states``.
-
-        A family state that verifies one-token steps too returns True; the
-        speculative workers then commit their draft-free steps after sampling.
-        """
-        return False
-
-    @property
     def cuda_state_indices(self) -> torch.Tensor:
         return self._state_indices_buffer.tensor
 
@@ -498,14 +490,63 @@ class MambaHybridCacheManager(BaseResourceManager, BaseMambaCacheManager):
         return self.all_conv_states[self.mamba_layer_offsets[layer_idx]]
 
 
-def _host_slots_to_device(slots: list[int], device: torch.device) -> torch.Tensor:
-    """Copy host slot IDs without synchronizing queued GPU work.
+_MAMBA_SSM_SEED_MASK = (1 << 62) - 1
+_MAMBA_SSM_UINT64_MASK = (1 << 64) - 1
+_MAMBA_SSM_SEED_BASE = 0x6A09E667F3BCC908
+_MAMBA_SSM_SEED_MIX_COUNTER = 0x2545F4914F6CDD1D
+_MAMBA_SSM_SEED_MIX_SLOT = 0x1B873593CC9E2D51
+_MAMBA_SSM_SEED_MIX_RANK = 0x9E3779B97F4A7C15
 
-    Each copy uses fresh pinned storage so later host writes cannot race it.
-    """
-    return torch.tensor(
-        slots, dtype=torch.long, pin_memory=device.type == "cuda" and prefer_pinned()
-    ).to(device, non_blocking=True)
+
+def _splitmix64(value: int) -> int:
+    """Return the SplitMix64 finalizer for ``value``."""
+    value = (value + 0x9E3779B97F4A7C15) & _MAMBA_SSM_UINT64_MASK
+    value ^= value >> 30
+    value = (value * 0xBF58476D1CE4E5B9) & _MAMBA_SSM_UINT64_MASK
+    value ^= value >> 27
+    value = (value * 0x94D049BB133111EB) & _MAMBA_SSM_UINT64_MASK
+    value ^= value >> 31
+    return value & _MAMBA_SSM_UINT64_MASK
+
+
+def compute_deterministic_mamba_seed(counter: int, slot: int, rank_offset: int) -> int:
+    """Return a reproducible, nonzero int64 Philox seed."""
+    folded = (
+        _MAMBA_SSM_SEED_BASE
+        + counter * _MAMBA_SSM_SEED_MIX_COUNTER
+        + slot * _MAMBA_SSM_SEED_MIX_SLOT
+        + rank_offset * _MAMBA_SSM_SEED_MIX_RANK
+    ) & _MAMBA_SSM_UINT64_MASK
+    seed = _splitmix64(folded) & _MAMBA_SSM_SEED_MASK
+    return seed or 1
+
+
+def allocate_mamba_seed_buffer(
+    cache_size: int, rank_offset: int, device: torch.device
+) -> torch.Tensor:
+    """Allocate the graph-stable per-slot Philox seed buffer."""
+    seeds = [compute_deterministic_mamba_seed(0, slot, rank_offset) for slot in range(cache_size)]
+    return torch.tensor(seeds, dtype=torch.int64, device=device)
+
+
+def _reset_mamba_seed_buffer(
+    seed_buffer: torch.Tensor,
+    slots: torch.Tensor,
+    host_slots: list[int],
+    *,
+    counter: int,
+    rank_offset: int,
+) -> None:
+    """Refresh selected slots in the graph-stable int64 Philox buffer."""
+    seeds = [compute_deterministic_mamba_seed(counter, slot, rank_offset) for slot in host_slots]
+    seed_buffer[slots] = upload(
+        CopySite.RECURRENT_SLOT_SEEDS, seeds, dtype=torch.int64, device=seed_buffer.device
+    )
+
+
+def _host_slots_to_device(slots: list[int], device: torch.device) -> torch.Tensor:
+    """Upload the slots needed immediately for reset, relocation or snapshot handling."""
+    return upload(CopySite.RECURRENT_SLOT_IDS, slots, dtype=torch.long, device=device)
 
 
 def _get_mamba_hybrid_pool_size(max_batch_size: int, mapping: Mapping) -> int:

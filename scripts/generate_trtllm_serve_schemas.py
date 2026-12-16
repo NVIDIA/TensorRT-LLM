@@ -319,6 +319,13 @@ def _cross_field_rules(definitions: dict) -> None:
             ),
         ]
     )
+    # MooncakeStoreConfig._check_host_tier_chain().
+    chain = _is_set_to("host_tier_chain", {"const": True})
+    definitions["MooncakeStoreConfig"].setdefault("allOf", []).extend(
+        [
+            when(_is_set_to("exclusive_pool", {"const": True}), chain),
+        ]
+    )
     # StoreHostDonorConfig._check_lends_something() and _check_numa_nodes().
     donor = definitions["StoreHostDonorConfig"]
     donor.setdefault("allOf", []).extend(

@@ -967,6 +967,28 @@ def test_standalone_encoder_uses_its_replica_mapping(size):
 
 
 @pytest.mark.cpu_only
+def test_standalone_encoder_checks_ulysses_support_before_construction():
+    config = ModelConfig(
+        pretrained_config=SimpleNamespace(architectures=["TestVisionModel"]),
+        mm_encoder_only=True,
+        mapping=Mapping(world_size=2, cp_size=2, cp_config={"cp_type": "ULYSSES"}),
+        multimodal_config=MultimodalConfig(),
+    )
+    tower = MagicMock(spec=torch.nn.Module)
+    with patch(
+        "tensorrt_llm._torch.models.modeling_auto.get_registered_vision_encoder",
+        return_value=(tower, None),
+    ):
+        with pytest.raises(ValueError, match="does not support Ulysses context parallelism"):
+            AutoModelForCausalLM.from_config(config)
+        tower.assert_not_called()
+
+        tower.supports_cp_ulysses = True
+        assert AutoModelForCausalLM.from_config(config) is tower.return_value
+        tower.assert_called_once_with(config, None)
+
+
+@pytest.mark.cpu_only
 def test_encoder_dp_does_not_revalidate_nested_text_submodels():
     config = ModelConfig(multimodal_config=MultimodalConfig(encoder_data_parallel_size=2))
     with (

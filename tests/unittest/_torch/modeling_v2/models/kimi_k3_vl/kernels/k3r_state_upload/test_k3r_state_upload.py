@@ -19,13 +19,13 @@ import random
 import pytest
 import torch
 
-from tensorrt_llm._device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kernels.k3r_state_upload.state_upload_kernel import (  # noqa: E501
     copy_small_pinned_pair,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.cache.k3_sm107_cache_manager import (  # noqa: E501
     KimiK3Sm107CacheManager,
 )
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, DeviceCopyBuffer
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
@@ -74,11 +74,15 @@ def _state_index_manager(capacity: int, enabled: bool = True):
     manager.__dict__.update(
         _state_upload_snapshots=[],
         _state_indices_buffer=DeviceCopyBuffer(
-            torch.full((capacity,), -7, dtype=torch.int32, device="cuda"), pin_memory=True
+            torch.full((capacity,), -7, dtype=torch.int32, device="cuda"),
+            pin_memory=True,
+            site=CopySite.RECURRENT_STATE_INDICES,
         ),
         _host_state_indices=torch.zeros(capacity, dtype=torch.int32).pin_memory(),
         _dummy_request_mask_buffer=DeviceCopyBuffer(
-            torch.ones(capacity, dtype=torch.bool, device="cuda"), pin_memory=True
+            torch.ones(capacity, dtype=torch.bool, device="cuda"),
+            pin_memory=True,
+            site=CopySite.RECURRENT_DUMMY_MASK,
         ),
         _dummy_request_mask_host=torch.ones(capacity, dtype=torch.bool).pin_memory(),
     )

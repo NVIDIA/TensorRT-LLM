@@ -15,7 +15,6 @@ started with ``--enable_prompt_embeds``. Decoding is bounded by
 and runs off the event loop.
 """
 
-import os
 import sys
 import uuid
 from dataclasses import dataclass
@@ -25,6 +24,7 @@ import torch
 
 from tensorrt_llm.inputs.prompt_embeds import PLACEHOLDER_TOKEN_ID  # noqa: F401 (re-exported)
 from tensorrt_llm.inputs.utils import base64_char_limit, load_base64_tensor_sized
+from tensorrt_llm.serve import envs
 
 if TYPE_CHECKING:
     from starlette.requests import Request
@@ -51,8 +51,8 @@ class ChatPromptEmbedsPart:
     data: str
 
 
-def byte_limit_from_env(env: str, default: int) -> int:
-    """Return the byte limit set by environment variable ``env``, else ``default``.
+def byte_limit_from_env(value: Optional[str], env: str, default: int) -> int:
+    """Return the byte limit ``value`` of environment variable ``env``, else ``default``.
 
     Servers call this at startup, so a bad value fails the launch.
 
@@ -60,7 +60,6 @@ def byte_limit_from_env(env: str, default: int) -> int:
         ValueError: The limit is not a positive integer of at most
             ``sys.maxsize``.
     """
-    value = os.environ.get(env)
     limit = default
     if value is not None:
         try:
@@ -78,7 +77,11 @@ def byte_limit_from_env(env: str, default: int) -> int:
 
 def prompt_embeds_max_bytes() -> int:
     """Return the per-request limit on decoded ``prompt_embeds`` bytes."""
-    return byte_limit_from_env(PROMPT_EMBEDS_MAX_BYTES_ENV, DEFAULT_PROMPT_EMBEDS_MAX_BYTES)
+    return byte_limit_from_env(
+        envs.TRTLLM_PROMPT_EMBEDS_MAX_BYTES,
+        PROMPT_EMBEDS_MAX_BYTES_ENV,
+        DEFAULT_PROMPT_EMBEDS_MAX_BYTES,
+    )
 
 
 def new_chat_part(part: dict[str, Any]) -> ChatPromptEmbedsPart:
