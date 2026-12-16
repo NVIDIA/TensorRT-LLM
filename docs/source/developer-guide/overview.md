@@ -184,7 +184,9 @@ worker failure during executor-worker startup runs
   executor-worker startup. It does **not** apply to `AsyncLLM` (which selects
   the Ray orchestrator), `orchestrator_type="rpc"`
   (`GenerationExecutorRpcProxy`), `trtllm-llmapi-launch`, caller-supplied
-  sessions (`_mpi_session=...`), or the single-GPU in-process worker.
+  sessions (`_mpi_session=...`), or the single-GPU in-process worker. A
+  failure on the pool before executor-worker startup (such as model download
+  through `submit_sync`) still waits with no time limit.
 - **Trigger and limits:** The 60 s grace period covers the entire
   `MpiPoolSession.shutdown()` call. For default (`wait_shutdown=False`) pools,
   `shutdown()` returns once active tasks finish and the pool disconnects, so if
@@ -202,13 +204,19 @@ worker failure during executor-worker startup runs
   `try`/`except` block around `LLM(...)` will not catch the exception when a
   worker remains blocked past the grace period; workers that cannot be verified
   locally can remain alive.
-- **Interrupts and settings:** Interrupting the 60 s wait (for example with
-  Ctrl-C / `KeyboardInterrupt`) disarms the abort watchdog and performs
-  best-effort pool exit-join release (deregistering the manager thread from
-  `mpi4py` and, on CPython 3.9–3.12, `threading._shutdown_locks`; newer
-  CPython runtimes without `_shutdown_locks` may still wait for a stuck
-  manager thread at interpreter exit) so the caller regains control without a
-  delayed `MPI_Abort(1)`. No environment variable changes or disables the 60 s
+- **Interrupts and settings:** An interrupt of the 60 s wait on the main thread
+  (for example Ctrl-C / `KeyboardInterrupt`) disarms a pending abort watchdog
+  so `MPI_Abort(1)` does not run (if the watchdog has already timed out before
+  the interrupt completes the disarm future, `abort()` can still run and the
+  caller is not guaranteed to regain control). When disarmed in time, the
+  caller gets that exception and the log has the initialization error. The
+  parent process does not stop the workers after an interrupt; a worker that is
+  still blocked can continue to run and hold its GPU memory until you or the
+  MPI launcher stops it. On Python 3.13 and later, the process can also wait at
+  exit for the pool's manager thread until a second Ctrl-C. Under the default
+  Open MPI `mpirun` launch, terminal Ctrl-C normally asks the launcher to
+  terminate the job rather than raising `KeyboardInterrupt` in the Python rank.
+  No environment variable changes or disables the 60 s
   `shutdown_abort()` grace period (`TLLM_RANK_CRASH_HARD_KILL_GRACE` controls
   the worker-side crash watchdog, not the IPC parent's `shutdown_abort()`).
 
