@@ -1883,9 +1883,20 @@ def test_sm103_context_index_rope_pack(monkeypatch: pytest.MonkeyPatch) -> None:
     q[4, 0, :32].view(torch.int16).fill_(0x0040)
     graph.replay()
     assert data[4, 0, :16].eq(0x11).all() and scales[4, 0, 0] == 1
-    reference = pack_index_queries_split(model._rope(q.clone(), positions, 32))
+    rotated = model._rope(q.clone(), positions, 32)
+    reference = pack_index_queries_split(rotated)
     assert torch.equal(data, reference[0])
     assert torch.equal(scales.view(torch.uint8), reference[1].view(torch.uint8))
+
+    monkeypatch.setenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", "1")
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "csa2_index_rope_pack_sm103",
+        lambda *args: pytest.fail("disabled SM103 index packing"),
+    )
+    fallback, scales = model._project_index_q((q, q), positions)
+    assert scales is None
+    assert torch.equal(fallback.view(torch.uint8), rotated.view(torch.uint8))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -1896,7 +1907,6 @@ def test_sm103_prefill_uses_mhc_mxfp8(monkeypatch: pytest.MonkeyPatch) -> None:
     from tensorrt_llm._torch.attention.backends.sparse.csa2.sm103_support import is_sm103_device
     from tensorrt_llm._torch.modules import linear
     from tensorrt_llm._torch.modules.mhc import mhc_cuda
-    from tensorrt_llm._torch.utils import MxFp8QuantizedTensor
 
     if not is_sm103_device() or mhc_cuda._get_mega_mhc() is None:
         pytest.skip("Requires SM103 and mega_mhc")
@@ -1943,31 +1953,18 @@ def test_sm103_prefill_uses_mhc_mxfp8(monkeypatch: pytest.MonkeyPatch) -> None:
         assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
     normalized, pair = result[3], result[-1]
     assert pair is not None
-    pair = module.MhcPrefillInput(pair).take()
     ref = module.mxfp8_quantize_activation(baseline[3])
+    expected = model._project_query_and_swa(baseline[3], decode_only=False)
+    supplied = module.MhcPrefillInput(pair)
+    monkeypatch.setattr(
+        module, "mxfp8_quantize_activation", lambda x: pytest.fail("unexpected BF16 requantization")
+    )
+    actual = model._project_query_and_swa(normalized, decode_only=False, prequantized=supplied)
+    assert supplied.pair is None
     assert torch.equal(pair[0].view(torch.uint8), ref[0].view(torch.uint8))
     assert torch.equal(pair[1].flatten(), ref[1].flatten())
-    expected = model._project_query_and_swa(baseline[3], decode_only=False)
-    quantize = module.mxfp8_quantize_activation
-    calls = []
-
-    def record_quantize(x):
-        calls.append(x.data_ptr())
-        return quantize(x)
-
-    monkeypatch.setattr(module, "mxfp8_quantize_activation", record_quantize)
-    for swizzled in (True, False):
-        scales = (
-            pair[1]
-            if swizzled
-            else torch.zeros(rows, hidden // 32, device="cuda", dtype=torch.uint8)
-        )
-        supplied = MxFp8QuantizedTensor(pair[0], scales, is_sf_swizzled=swizzled)
-        actual = model._project_query_and_swa(normalized, decode_only=False, prequantized=supplied)
-        assert calls == ([] if swizzled else [normalized.data_ptr()])
-        assert supplied.fp8_tensor is pair[0] and supplied.scaling_factor is scales
-        for got, want in zip(actual, expected, strict=True):
-            assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
+    for got, want in zip(actual, expected, strict=True):
+        assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

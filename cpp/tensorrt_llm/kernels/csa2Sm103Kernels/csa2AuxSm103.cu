@@ -364,8 +364,10 @@ __device__ __forceinline__ uint32_t packE2m1(float const* x)
 #endif
 
 // Eight lanes process one 128-channel head. Each pair shares one UE8M0 scale.
-__global__ void indexRopePackKernel(uint32_t const* query, int32_t const* positions, float const* cosSin,
-    i64 numPositions, uint2* packed, uint8_t* scales)
+constexpr int kIndexRopeThreads = 32 * 8;
+
+__launch_bounds__(kIndexRopeThreads) __global__ void indexRopePackKernel(uint32_t const* query,
+    int32_t const* positions, float const* cosSin, i64 numPositions, uint2* packed, uint8_t* scales)
 {
 #if defined(CSA2_SM103_AUX_ARCH_SUPPORTED)
     i64 const token = blockIdx.x;
@@ -903,7 +905,7 @@ void runIndexRopePack(void const* query, int32_t const* positions, float const* 
     TLLM_CHECK_WITH_INFO(isAuxSupported(), "Index query packing requires SM103");
     if (tokens > 0)
     {
-        indexRopePackKernel<<<tokens, 256, 0, stream>>>(
+        indexRopePackKernel<<<tokens, kIndexRopeThreads, 0, stream>>>(
             static_cast<uint32_t const*>(query), positions, cosSin, numPositions, static_cast<uint2*>(packed), scales);
         TLLM_CUDA_CHECK(cudaGetLastError());
     }
@@ -918,6 +920,8 @@ void runPrefixGather(PrefixGatherParams const& params, cudaStream_t stream)
     TLLM_CHECK_WITH_INFO(params.pageSize > 0, "runPrefixGather: pageSize must be positive");
     TLLM_CHECK_WITH_INFO(isAuxSupported(), "CSA2 SM103 auxiliary kernels require an SM103 GPU and an sm_103a build");
     constexpr i64 kMinWideKeys = 4096;
+    // Python admits aligned gathers above the narrow kernel's 64K crossover.
+    static_assert(kMinWideKeys <= 65536, "Large aligned gathers must use the wide kernel");
     bool const wide = params.totalKeys >= kMinWideKeys && reinterpret_cast<uintptr_t>(params.pages) % 32 == 0
         && reinterpret_cast<uintptr_t>(params.keysOut) % 32 == 0
         && reinterpret_cast<uintptr_t>(params.validOut) % 4 == 0;

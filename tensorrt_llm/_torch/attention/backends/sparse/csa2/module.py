@@ -845,8 +845,7 @@ class DeepseekV41Attention(nn.Module):
     ]:
         """Return ``(qr, q, swa)``; with ``fp8_only`` Q lands only in ``quant_q`` and ``q`` is None.
 
-        QKV-A consumes a single-use mHC pair or borrows a swizzled ``prequantized`` activation.
-        For row-major scales, it quantizes the BF16 input instead.
+        QKV-A consumes a single-use mHC pair. Otherwise it quantizes the BF16 input.
 
         With ``positions``, the Q-B GEMM applies RoPE and writes the BF16 Q into ``q_out``
         (allocated when None) plus its unit-scale E4M3 into ``quant_q`` when given. With
@@ -864,8 +863,6 @@ class DeepseekV41Attention(nn.Module):
 
         if isinstance(prequantized, MhcPrefillInput):
             quantized, scales = prequantized.take()
-        elif prequantized is not None and prequantized.is_sf_swizzled:
-            quantized, scales = prequantized.fp8_tensor, prequantized.scaling_factor
         else:
             quantized, scales = mxfp8_quantize_activation(hidden_states.contiguous())
         combined = native_mxfp8_gemm(

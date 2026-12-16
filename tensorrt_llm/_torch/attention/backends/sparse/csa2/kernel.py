@@ -3195,7 +3195,6 @@ def map_selection_(
 _SM103_SHARED_FORMAT = "sm103_worklist"
 # Above this GB300 crossover, CuTe beats the narrow gather. Aligned buffers can still use 256-bit transfers.
 _SM103_PREFIX_GATHER_MAX_KEYS = 65536
-_SM103_PREFIX_GATHER_WIDE_MIN_KEYS = 4096
 # GB300 crossover where selected-only MAIN decode saves more than the extra worklist launch.
 _SM103_SHARED_STAGE_MIN_MAIN_ROWS = 32768
 # Worklist capacity bounds: keeps per-owner allocation <= 16 MB while covering active MAIN rows.
@@ -3303,14 +3302,12 @@ def gather_prefix_keys_(
     _check(
         pages.data_ptr() % 16 == 0 and keys.data_ptr() % 16 == 0, "16-byte aligned pages and keys"
     )
-    wide = (
-        total_keys >= _SM103_PREFIX_GATHER_WIDE_MIN_KEYS
-        and pages.data_ptr() % 32 == 0
-        and keys.data_ptr() % 32 == 0
-        and valid.data_ptr() % 4 == 0
+    # The launcher owns the wide kernel's minimum size. Only larger gathers require alignment here.
+    wide_aligned = (
+        pages.data_ptr() % 32 == 0 and keys.data_ptr() % 32 == 0 and valid.data_ptr() % 4 == 0
     )
     ok_sm103 = int(descriptors.shape[0]) > 0 and (
-        total_keys <= _SM103_PREFIX_GATHER_MAX_KEYS or wide
+        total_keys <= _SM103_PREFIX_GATHER_MAX_KEYS or wide_aligned
     )
     if ok_sm103 and page_size > 0 and sm103_aux_supported(pages.device.index):
         args = (pages, table, visible, descriptors, keys, scales, valid, rows_out)
