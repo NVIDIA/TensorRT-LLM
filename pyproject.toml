@@ -1000,7 +1000,6 @@ enable-fallback-search-path = true
 
 # Diagnostics for dynamically loaded modules and unresolved names.
 [tool.pyrefly-exclusions]
-modules = ["grpc"]
 symbols = [
     "etcd3.*",
     # CuTe exports these symbols at runtime.
