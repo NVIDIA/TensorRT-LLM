@@ -5,12 +5,15 @@ import os
 import shlex
 import shutil
 import subprocess
+import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
 
-from tensorrt_llm import _bootstrap
+from tensorrt_llm import _bootstrap, _flashinfer_ccache
 from tensorrt_llm.executor import mpi_session
 
 pytestmark = pytest.mark.cpu_only
@@ -48,79 +51,136 @@ def test_unified_cache_configures_trtllm_kernel_caches(
 
 
 @pytest.fixture
-def flashinfer_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, str]:
-    env = {
-        "TRTLLM_FLASHINFER_CCACHE": "1",
-        "TRTLLM_CACHE_DIR": str(tmp_path),
-        "FLASHINFER_EXTRA_CUDAFLAGS": "-lineinfo",
-        "CCACHE_DIR": "/other/builds",
-    }
-    monkeypatch.setattr(os, "environ", env)
-    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/ccache")
-    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: b"ccache version 4.8.0\n")
-    return env
+def flashinfer_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, str]]:
+    # A caller can put pytest's --basetemp under a path that Ninja cannot use.
+    with tempfile.TemporaryDirectory(dir="/tmp") as root:
+        env = {
+            "TRTLLM_FLASHINFER_CCACHE": "1",
+            "TRTLLM_CACHE_DIR": root,
+            "FLASHINFER_EXTRA_CUDAFLAGS": "-lineinfo",
+            "CCACHE_DIR": "/other/builds",
+        }
+        monkeypatch.setattr(os, "environ", env)
+        monkeypatch.setattr(shutil, "which", lambda name: "/tools/ccache")
+        monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: b"ccache version 4.8.0\n")
+        yield env
 
 
-def test_flashinfer_ccache_configures_nvcc_for_private_slot(
-    flashinfer_env: dict[str, str], tmp_path: Path
-) -> None:
+def test_flashinfer_ccache_configures_nvcc_for_private_slot(flashinfer_env: dict[str, str]) -> None:
     env = flashinfer_env
-    root = tmp_path.resolve() / "cache root"
-    root.mkdir()
-    link = tmp_path / "linked"
-    link.symlink_to(root, target_is_directory=True)
-    env["TRTLLM_CACHE_DIR"] = str(link)
-    env["FLASHINFER_WORKSPACE_BASE"] = str(link / "flashinfer" / "rank-1")
-
+    root = Path(env["TRTLLM_CACHE_DIR"])
+    (root / "flashinfer").symlink_to(root / "slots", target_is_directory=True)
+    slot = root / "flashinfer" / "rank-1"
+    env["FLASHINFER_WORKSPACE_BASE"] = str(slot)
     _bootstrap._setup_flashinfer_ccache()
 
-    launcher = shlex.split(env["FLASHINFER_NVCC_LAUNCHER"])
-    assert launcher[0] == "ccache"
-    assert f"cache_dir={root}/flashinfer_ccache" in launcher
-    assert f"base_dir={root}/flashinfer" in launcher
-    assert {"depend_mode=true", "hash_dir=false"}.issubset(launcher)
-    assert env["FLASHINFER_EXTRA_CUDAFLAGS"] == "-lineinfo -MD"
+    assert Path(shlex.split(env["FLASHINFER_NVCC_LAUNCHER"])[-1]).is_file()
     assert env["CCACHE_DIR"] == "/other/builds"
-    assert env["FLASHINFER_WORKSPACE_BASE"] == str(link / "flashinfer" / "rank-1")
+    assert env["FLASHINFER_WORKSPACE_BASE"] == str(slot)
+    assert env["FLASHINFER_EXTRA_CUDAFLAGS"] == "-lineinfo"
+    nvcc = "/cuda/bin/nvcc"
+    args = ["--generate-dependencies-with-compile", "-c", "/op.cu"]
+    with patch.object(subprocess, "call", return_value=0) as run:
+        _flashinfer_ccache.main(nvcc, args)
+        command = run.call_args.args[0]
+    assert command[0] == "/tools/ccache"
+    assert f"cache_dir={root.resolve()}/flashinfer_ccache" in command
+    assert f"base_dir={slot.resolve()}/.cache/flashinfer" in command
+    assert command[-4:] == [nvcc, "-MD", "-c", "/op.cu"]
+    assert {"depend_mode=true", "hash_dir=false"}.issubset(command)
+    assert "disable=true" not in command
 
 
-@pytest.mark.parametrize("denied", ["create", "write"])
+@pytest.mark.parametrize(
+    "setting,extra",
+    [
+        ("NVCC_PREPEND_FLAGS", []),
+        ("NVCC_APPEND_FLAGS", []),
+        (None, ["-lineinfo"]),
+        (None, ["--device-debug"]),
+        (None, ["--options-file", "/flags"]),
+    ],
+)
+def test_flashinfer_ccache_bypasses_unsafe_commands(
+    flashinfer_env: dict[str, str], setting: str | None, extra: list[str]
+) -> None:
+    _bootstrap._setup_flashinfer_ccache()
+    if setting:
+        flashinfer_env[setting] = "-DVALUE=23"
+    args = ["--generate-dependencies-with-compile", *extra, "-c", "/op.cu"]
+    with patch.object(subprocess, "call", return_value=0) as run:
+        _flashinfer_ccache.main("/cuda/bin/nvcc", args)
+        run.assert_called_once_with(["/cuda/bin/nvcc", *args])
+
+
+@pytest.mark.parametrize("denied", ["create", "write", "unsafe-path"])
 def test_flashinfer_ccache_unavailable_directory(
-    monkeypatch: pytest.MonkeyPatch, flashinfer_env: dict[str, str], tmp_path: Path, denied: str
+    monkeypatch: pytest.MonkeyPatch,
+    flashinfer_env: dict[str, str],
+    denied: str,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     if denied == "create":
-        (tmp_path / "flashinfer_ccache").touch()
-    else:
+        (Path(flashinfer_env["TRTLLM_CACHE_DIR"]) / "flashinfer_ccache").touch()
+    elif denied == "write":
         monkeypatch.setattr(os, "access", lambda path, mode: False)
+    else:
+        flashinfer_env["TRTLLM_CACHE_DIR"] += "/$bad"
     before = flashinfer_env.copy()
-    with pytest.warns(UserWarning, match="FlashInfer ccache directory"):
+    _bootstrap._setup_flashinfer_ccache()
+    assert "FlashInfer ccache" in caplog.text
+    assert flashinfer_env == before
+
+
+def test_flashinfer_ccache_missing_cwd(
+    flashinfer_env: dict[str, str], caplog: pytest.LogCaptureFixture
+) -> None:
+    flashinfer_env["TRTLLM_CACHE_DIR"] = "relative"
+    before = flashinfer_env.copy()
+    with patch("os.path.realpath", side_effect=FileNotFoundError):
         _bootstrap._setup_flashinfer_ccache()
+    assert not caplog.records
     assert flashinfer_env == before
 
 
 @pytest.mark.parametrize(
-    "output", [None, b"ccache version 4.7.5", b"unknown version"], ids=["missing", "old", "unknown"]
+    "output",
+    [
+        None,
+        b"ccache version 4.7.5",
+        b"unknown version",
+        OSError(),
+        subprocess.CalledProcessError(1, "ccache"),
+        subprocess.TimeoutExpired("ccache", 5),
+    ],
+    ids=["missing", "old", "unknown", "exec-error", "nonzero", "timeout"],
 )
 def test_flashinfer_ccache_unavailable_version(
-    monkeypatch: pytest.MonkeyPatch, flashinfer_env: dict[str, str], output: bytes | None
+    monkeypatch: pytest.MonkeyPatch,
+    flashinfer_env: dict[str, str],
+    output: bytes | Exception | None,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     if output is None:
         monkeypatch.setattr(shutil, "which", lambda name: None)
+    elif isinstance(output, Exception):
+        monkeypatch.setattr(subprocess, "check_output", Mock(side_effect=output))
     else:
         monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: output)
     before = flashinfer_env.copy()
-    with pytest.warns(UserWarning, match="ccache 4.8"):
-        _bootstrap._setup_flashinfer_ccache()
+    _bootstrap._setup_flashinfer_ccache()
+    assert "ccache 4.8" in caplog.text
     assert flashinfer_env == before
 
 
 def test_flashinfer_ccache_worker_opt_out(flashinfer_env: dict[str, str]) -> None:
     _bootstrap._setup_flashinfer_ccache()
-    assert flashinfer_env["FLASHINFER_EXTRA_CUDAFLAGS"] == "-lineinfo -MD"
+    assert "FLASHINFER_NVCC_LAUNCHER" in flashinfer_env
 
     flashinfer_env["TRTLLM_FLASHINFER_CCACHE"] = "0"
     _bootstrap._setup_flashinfer_ccache()
     assert "FLASHINFER_NVCC_LAUNCHER" not in flashinfer_env
+    assert "TRTLLM_FLASHINFER_CCACHE_COMMAND" not in flashinfer_env
     assert flashinfer_env["FLASHINFER_EXTRA_CUDAFLAGS"] == "-lineinfo"
 
 
@@ -238,6 +298,7 @@ def test_prepare_environment_keeps_inductor_compile_pool_alive(
     monkeypatch.delenv(_bootstrap._INDUCTOR_QUIESCE_POOL_ENV, raising=False)
     for name in (
         "_setup_unified_cache",
+        "_setup_flashinfer_ccache",
         "_add_trt_llm_dll_directory",
         "_preload_python_lib",
         "_setup_vendored_triton_kernels",
@@ -259,37 +320,37 @@ def test_explicit_inductor_compile_pool_quiesce_setting_takes_precedence(
     assert os.environ[_bootstrap._INDUCTOR_QUIESCE_POOL_ENV] == "1"
 
 
+@pytest.mark.parametrize("explicit_launcher", [False, True])
 def test_mpi_pool_environment_forwards_unified_cache_variables(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, flashinfer_env: dict[str, str], explicit_launcher: bool
 ) -> None:
-    captured: dict[str, object] = {}
-
-    class FakeMpiPoolExecutor:
-        def __init__(self, **kwargs: object) -> None:
-            captured.update(kwargs)
-
-    monkeypatch.setenv(_bootstrap._UNIFIED_CACHE_ROOT_ENV, "/cache")
+    _bootstrap._setup_flashinfer_ccache()
     for name in _bootstrap._UNIFIED_CACHE_ENV_VARS:
         monkeypatch.setenv(name, f"/cache/{name.lower()}")
     monkeypatch.setenv(_bootstrap._TRTLLM_DG_DUMP_CUBIN_ENV, "1")
-    monkeypatch.setenv("FLASHINFER_NVCC_LAUNCHER", "sccache")
-    monkeypatch.setenv("FLASHINFER_EXTRA_CUDAFLAGS", "-lineinfo")
-    monkeypatch.setenv("CCACHE_DISABLE", "1")
     monkeypatch.setenv("UNRELATED_CACHE_DIR", "/not-forwarded")
-    monkeypatch.setattr(mpi_session, "MPIPoolExecutor", FakeMpiPoolExecutor, raising=False)
-    session = SimpleNamespace(mpi_pool=None, n_workers=1, _env_overrides={}, _mpi_info=None)
+    monkeypatch.setenv("CCACHE_DISABLE", "1")
+    parent = flashinfer_env.copy()
+    overrides = {"TRTLLM_CACHE_DIR": "/worker"}
+    if explicit_launcher:
+        overrides["FLASHINFER_NVCC_LAUNCHER"] = parent["FLASHINFER_NVCC_LAUNCHER"]
+    pool = Mock()
+    monkeypatch.setattr(mpi_session, "MPIPoolExecutor", pool, raising=False)
+    session = SimpleNamespace(mpi_pool=None, n_workers=1, _env_overrides=overrides, _mpi_info=None)
 
     mpi_session.MpiPoolSession._start_mpi_pool(session)
 
-    worker_env = captured["env"]
-    assert isinstance(worker_env, dict)
-    assert worker_env[_bootstrap._UNIFIED_CACHE_ROOT_ENV] == "/cache"
+    worker_env = pool.call_args.kwargs["env"]
+    assert worker_env[_bootstrap._UNIFIED_CACHE_ROOT_ENV] == "/worker"
     assert worker_env[_bootstrap._TRTLLM_DG_DUMP_CUBIN_ENV] == "1"
-    assert worker_env["FLASHINFER_NVCC_LAUNCHER"] == "sccache"
+    assert worker_env.get("FLASHINFER_NVCC_LAUNCHER") == overrides.get("FLASHINFER_NVCC_LAUNCHER")
+    assert "TRTLLM_FLASHINFER_CCACHE_MANAGED_LAUNCHER" not in worker_env
+    assert "TRTLLM_FLASHINFER_CCACHE_COMMAND" not in worker_env
     assert worker_env["FLASHINFER_EXTRA_CUDAFLAGS"] == "-lineinfo"
     assert worker_env["CCACHE_DISABLE"] == "1"
     assert all(worker_env[name] == os.environ[name] for name in _bootstrap._UNIFIED_CACHE_ENV_VARS)
     assert "UNRELATED_CACHE_DIR" not in worker_env
+    assert flashinfer_env == parent
 
 
 @pytest.mark.parametrize(

@@ -456,17 +456,37 @@ to keep using the shared workspace.
 
 Set `TRTLLM_FLASHINFER_CCACHE=1` before importing TensorRT-LLM to reuse
 FlashInfer NVCC object files across slots. This option is off by default.
-It requires `ccache` 4.8 or later on `PATH`. If the version check fails,
-FlashInfer uses its usual NVCC command. Setting `CCACHE_DISABLE` disables this
-integration. An explicit `FLASHINFER_NVCC_LAUNCHER` takes precedence.
-Each slot keeps its own sources, headers and build files. On a cache hit,
-the slot still links its own shared library. Concurrent builds can both
-miss an empty cache.
+For a manual warmup, import TensorRT-LLM before building any FlashInfer modules.
+Automatic reuse requires `ccache` 4.8 or later on an absolute `PATH` entry and a
+writable cache directory. We tested ccache 4.9.1. Setting `CCACHE_DISABLE`
+disables this integration. An explicit `FLASHINFER_NVCC_LAUNCHER` takes precedence.
+
+The launcher caches standard release builds. It runs NVCC directly for debug
+and line-info builds, unrecognized options, or nonempty `NVCC_PREPEND_FLAGS`
+or `NVCC_APPEND_FLAGS`. Each slot keeps its own sources, headers and build
+files. The launcher resolves symlinks in the active workspace before making
+compiler paths relative. On a hit, each slot still links its own shared
+library. Concurrent builds can both miss an empty cache.
 
 TensorRT-LLM uses `~/.cache/tensorrt_llm/flashinfer_ccache` or
-`$TRTLLM_CACHE_DIR/flashinfer_ccache` for these objects. Only trusted users
-should have write access to this directory. The launcher sets the cache
-directory for FlashInfer only. Other builds keep their own `CCACHE_DIR`.
+`$TRTLLM_CACHE_DIR/flashinfer_ccache` for these objects. The launcher's
+`cache_dir` setting leaves other builds' `CCACHE_DIR` unchanged. It also
+leaves `CCACHE_REMOTE_STORAGE` and remote-only mode active if configured.
+Trust all cache writers, including remote writers and users who can replace
+the cache through its parent directories.
+
+For a read-only object store, set `FLASHINFER_NVCC_LAUNCHER` explicitly to
+your ccache launcher. Set `CCACHE_READONLY=1` and point `CCACHE_TEMPDIR` to
+a writable directory. Each slot still needs a writable workspace. Have a
+trusted writer warm each module separately with the same launcher, compiler,
+dependency flags, namespace, path settings and storage backend. Bulk prebuilds
+can use a different working directory and miss the cache.
+
+To force a clean NVCC build, start a new process with
+`TRTLLM_FLASHINFER_CCACHE=0`, no other launcher and an empty
+`FLASHINFER_WORKSPACE_BASE` directory. Remove any prebuilt version of the
+module from the test environment. Clearing only the object cache leaves
+linked libraries available. Clearing only the workspace allows object reuse.
 
 FlashInfer loads TRTLLM-Gen FMHA kernel cubins without compilation.
 Ranks with persistent slots share downloaded cubins through a separate

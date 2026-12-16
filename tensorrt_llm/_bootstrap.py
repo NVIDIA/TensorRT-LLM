@@ -37,12 +37,13 @@ import of any module.
 
 import contextlib
 import functools
+import logging
 import os
 import platform
 import re
 import shlex
 import shutil
-import subprocess
+import subprocess  # nosec B404
 import sys
 import threading
 import time
@@ -113,16 +114,11 @@ def _clear_inherited_flashinfer_ccache(env: MutableMapping[str, str]) -> None:
     if launcher and env.get("FLASHINFER_NVCC_LAUNCHER") == launcher:
         del env["FLASHINFER_NVCC_LAUNCHER"]
 
-    flags = env.pop("TRTLLM_FLASHINFER_CCACHE_MANAGED_FLAGS", None)
-    if flags and env.get("FLASHINFER_EXTRA_CUDAFLAGS") == flags:
-        if flags == "-MD":
-            del env["FLASHINFER_EXTRA_CUDAFLAGS"]
-        else:
-            env["FLASHINFER_EXTRA_CUDAFLAGS"] = flags.removesuffix(" -MD")
+    env.pop("TRTLLM_FLASHINFER_CCACHE_COMMAND", None)
 
 
 def _supports_ccache_options(executable: str) -> bool:
-    """ccache 4.8 added per-compilation options on the command line."""
+    """Check for ccache 4.8 command-line options with a fixed argument and no shell."""
     try:
         version = subprocess.check_output(
             [executable, "--version"], stderr=subprocess.STDOUT, timeout=5
@@ -143,48 +139,44 @@ def _setup_flashinfer_ccache() -> None:
     ):
         return
 
+    log = logging.getLogger(__name__)
     executable = shutil.which("ccache")
-    if not executable or not _supports_ccache_options(executable):
-        warnings.warn("FlashInfer ccache requires ccache 4.8 or later on PATH.", stacklevel=2)
+    if not executable or not os.path.isabs(executable) or not _supports_ccache_options(executable):
+        log.warning("FlashInfer ccache requires ccache 4.8 or later on an absolute PATH entry.")
         return
 
-    root = os.environ.get(_UNIFIED_CACHE_ROOT_ENV) or "~/.cache/tensorrt_llm"
-    root = os.path.realpath(os.path.expanduser(root))
-    # FlashInfer inserts the launcher into a Ninja variable before the shell reads it.
-    if any(char in root for char in "$\r\n"):
-        warnings.warn(f"Unsupported FlashInfer ccache path: {root!r}", stacklevel=2)
+    root = os.path.expanduser(os.environ.get(_UNIFIED_CACHE_ROOT_ENV) or "~/.cache/tensorrt_llm")
+    workspace = os.environ.get("FLASHINFER_WORKSPACE_BASE") or os.path.expanduser("~")
+    if root.startswith("~") or workspace.startswith("~"):
+        log.warning("Cannot resolve the home directory for FlashInfer ccache.")
         return
-    cache_dir = Path(root) / "flashinfer_ccache"
+    try:
+        cache_dir = Path(os.path.realpath(root)) / "flashinfer_ccache"
+        base_dir = os.path.realpath(os.path.join(workspace, ".cache", "flashinfer"))
+    except OSError:
+        # A removed working directory can also break application log handlers.
+        return
+
+    script = Path(__file__).with_name("_flashinfer_ccache.py")
+    launcher = shlex.join([sys.executable, "-I", "-S", str(script)])
+    if any(c in launcher or c in str(cache_dir) or c in base_dir for c in "$\r\n"):
+        log.warning("Unsupported path for FlashInfer ccache.")
+        return
     try:
         cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     except OSError as error:
-        warnings.warn(
-            f"Cannot create FlashInfer ccache directory {cache_dir}: {error}", stacklevel=2
-        )
+        log.warning("Cannot create FlashInfer ccache directory %s: %s", cache_dir, error)
         return
     if not os.access(cache_dir, os.W_OK | os.X_OK):
-        warnings.warn(f"Cannot write to FlashInfer ccache directory {cache_dir}", stacklevel=2)
+        log.warning("Cannot write to FlashInfer ccache directory %s", cache_dir)
         return
 
-    # Use relative paths for generated sources. Each slot still links its own library.
-    launcher = shlex.join(
-        [
-            "ccache",
-            "depend_mode=true",
-            "hash_dir=false",
-            f"base_dir={root}/flashinfer",
-            f"cache_dir={cache_dir}",
-        ]
+    # A shared Ninja file must not contain another worker's ccache path or directories.
+    os.environ["TRTLLM_FLASHINFER_CCACHE_COMMAND"] = shlex.join(
+        [executable, f"base_dir={base_dir}", f"cache_dir={cache_dir}"]
     )
     os.environ["FLASHINFER_NVCC_LAUNCHER"] = launcher
     os.environ["TRTLLM_FLASHINFER_CCACHE_MANAGED_LAUNCHER"] = launcher
-    # ccache 4.9 needs the short form of NVCC's --generate-dependencies-with-compile
-    # to use the dependency file instead of running a separate preprocessor.
-    flags = os.environ.get("FLASHINFER_EXTRA_CUDAFLAGS")
-    if "-MD" not in (flags or "").split():
-        flags = f"{flags} -MD" if flags is not None else "-MD"
-        os.environ["FLASHINFER_EXTRA_CUDAFLAGS"] = flags
-        os.environ["TRTLLM_FLASHINFER_CCACHE_MANAGED_FLAGS"] = flags
 
 
 def _setup_jit_share() -> None:
