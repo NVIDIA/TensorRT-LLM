@@ -1334,6 +1334,8 @@ class TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault(LlmapiAccuracyTestHarness):
         """One GPU at tp1: MTP3, IndexShare, chunked prefill, fp32 state; GSM8K + MMMU + video + pass keys."""
         engine = dict(
             self.TP1_ENGINE,
+            kv_cache_config=self.TP1_KV_CACHE_MULTIMODAL,
+            max_seq_len=16384,
             sparse_attention_config=QSASparseAttentionConfig(index_share_for_mtp_iteration=True),
         )
         with (

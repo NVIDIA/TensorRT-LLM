@@ -1217,7 +1217,9 @@ def _check_sparse_gqa_grouped(cell, monkeypatch) -> None:
     _assert_straddles(args)
     q, k = args["q"], args["k_cache"]
     rows = q.shape[0]
-    assert _sgg_op.serves(q, k, args["selected_tokens"], args["rows_per_request"])
+    # A cell below `MIN_GROUPS` groups is served for a caller that asks (`min_groups`).
+    floor = {"min_groups": spec["min_groups"]} if "min_groups" in spec else {}
+    assert _sgg_op.serves(q, k, args["selected_tokens"], args["rows_per_request"], **floor)
     out = _sgg_op(**args)
     assert out.shape == (rows, spec["q_heads"], spec["head_dim"])
     assert out.dtype == torch.bfloat16 and out.is_contiguous()
@@ -1282,9 +1284,14 @@ def _tkc_build(spec, seed):
 
 def _check_topk_expand_cluster(cell, monkeypatch) -> None:
     args = _tkc_build(cell.spec, seed=_seed(cell.why) % 2**31)
-    assert supports(args[0]), "a cell outside the target's routing to this entry"
+    # A cell past `MAX_ROWS` is served for a caller that asks (`max_rows`).
+    floor = {"max_rows": cell.spec["max_rows"]} if "max_rows" in cell.spec else {}
+    assert supports(args[0], **floor), "a cell outside the callers' routing to this entry"
     want_topk, want_sel = _tkc_op.reference(*args)
-    sel = _tkc_op(*args)
+    # Clusters of 2 also take the cell's placement (one CTA alone, the row map).
+    knobs = {k: cell.spec[k] for k in ("solo_blocks", "pairs") if k in cell.spec}
+    _tkc_op.is_valid(*args, **knobs)
+    sel = _tkc_op(*args, **knobs)
     assert sel.dtype == torch.int32 and sel.shape == want_sel.shape
     assert torch.equal(args[4], want_topk), "block list"
     assert torch.equal(sel, want_sel), "token selection"
