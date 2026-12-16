@@ -598,7 +598,7 @@ live in `mega_moe/` regardless of the language used to write their kernels.
 
 In [`moe/core/cutedsl/`](../core/cutedsl/), put expert computation in
 `experts/<kernel>/<format>.py`. Keep kernel-specific packing there, such as
-the dense GEMM FC2 layout. Use `weights/` for shared packing and weight views,
+the dense GEMM FC2 layout. Use `weights.py` for shared packing and weight views,
 and `autotune/` for profiling inputs, routing tile runners and capture checks.
 
 The V1 leaves choose tactics and pass their current weights to the expert

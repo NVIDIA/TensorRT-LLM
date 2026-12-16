@@ -30,8 +30,7 @@ from tensorrt_llm._torch.mmap_utils import advise_tensor_pageout
 from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
 from tensorrt_llm._torch.modules.linear import (TensorParallelMode,
                                                 load_weight_shard)
-from tensorrt_llm._torch.moe.core.cutedsl.weights import \
-    packing as cutedsl_packing
+from tensorrt_llm._torch.moe.core.cutedsl import weights as cutedsl_weights
 from tensorrt_llm._torch.moe.core.trtllm_gen import nvfp4 as trtllm_gen_nvfp4
 from tensorrt_llm._torch.moe.core.trtllm_gen.row_permutation import (
     trtllmgen_maybe_get_cached_w2_permute_indices,
@@ -221,8 +220,8 @@ def _slice_logical_tp_shard(module: torch.nn.Module, tensor: torch.Tensor,
     return _pad_tensor_to_shape(shard, tuple(dst_shape)).to(device)
 
 
-interleave_linear_and_gate = cutedsl_packing.interleave_linear_and_gate
-interleave_gate_and_linear = cutedsl_packing.interleave_gate_and_linear
+interleave_linear_and_gate = cutedsl_weights.interleave_linear_and_gate
+interleave_gate_and_linear = cutedsl_weights.interleave_gate_and_linear
 
 
 class EplbSupportStatus(Enum):
@@ -4092,7 +4091,7 @@ class NVFP4CuteDslFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
         Blackwell kernels consume ``[up64, gate64]`` groups. Weights and their
         block scales go through the same permutation.
         """
-        return cutedsl_packing.pack_nvfp4_fc1_rows(x, sm=get_sm_version())
+        return cutedsl_weights.pack_nvfp4_fc1_rows(x, sm=get_sm_version())
 
     @staticmethod
     def _interleave_w3_w1_weight(dst_w3_w1_weight: torch.Tensor):

@@ -27,8 +27,7 @@ from tensorrt_llm._torch.modeling_v2.weight_layout.moe.cutedsl import (
     assert_cutedsl_nvfp4_weights_match_layout,
     build_cutedsl_nvfp4_launch_layout,
 )
-from tensorrt_llm._torch.moe.core.cutedsl.weights import NvFp4WeightView
-from tensorrt_llm._torch.moe.core.cutedsl.weights.packing import pack_nvfp4_fc1_rows
+from tensorrt_llm._torch.moe.core.cutedsl.weights import NvFp4WeightView, pack_nvfp4_fc1_rows
 from tensorrt_llm.logger import logger
 
 from ..engine_settings import cutedsl_nvfp4_inter_part

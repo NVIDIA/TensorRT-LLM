@@ -143,12 +143,8 @@ MOE_KERNELS: Dict[str, Tuple[object, str]] = {
         "the routing tables consumed by grouped GEMM and FC12",
     ),
     "tensorrt_llm._torch.moe.core.cutedsl.weights": (
-        {"NvFp4WeightView"},
-        "the packed weight operands passed from the loader to the expert kernels",
-    ),
-    "tensorrt_llm._torch.moe.core.cutedsl.weights.packing": (
-        {"pack_nvfp4_fc1_rows"},
-        "the FC1 weight and block-scale row order of the NVFP4 kernels",
+        {"NvFp4WeightView", "pack_nvfp4_fc1_rows"},
+        "the packed weight view and FC1 row order that the NVFP4 expert kernels require",
     ),
     "tensorrt_llm._torch.moe.kernels.rubin": (
         {"manual_mma_128dp"},
@@ -362,15 +358,19 @@ def test_resolver_reads_relative_and_string_imports(tmp_path, monkeypatch):
 
 def test_moe_kernel_imports_are_symbol_specific(tmp_path, monkeypatch):
     runners = "tensorrt_llm._torch.moe.core.cutedsl.autotune.runners.nvfp4"
+    weights = "tensorrt_llm._torch.moe.core.cutedsl.weights"
     (tmp_path / "modeling.py").write_text(
         f"from {runners} import CuteDslFusedMoENvfp4Runner\n"
         f"from {runners} import _runner_tactics_match_tile_size\n"
+        f"from {weights} import NvFp4WeightView, pack_nvfp4_fc1_rows\n"
+        f"from {weights} import interleave_gate_and_linear\n"
         "from tensorrt_llm._torch.moe.fused_moe.impl_base import MoEImplBase\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(sys.modules[__name__], "_FAMILY_DIR", tmp_path)
     assert {(item.module, item.symbol) for item in scan().violations} == {
         (runners, "_runner_tactics_match_tile_size"),
+        (weights, "interleave_gate_and_linear"),
         ("tensorrt_llm._torch.moe.fused_moe.impl_base", "MoEImplBase"),
     }
 
