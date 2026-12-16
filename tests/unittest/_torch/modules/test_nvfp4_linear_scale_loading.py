@@ -36,35 +36,13 @@ _SENTINEL = -999.0
 
 @pytest.fixture
 def cpu_nvfp4_ops(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Stub CUDA-only ops so real NVFP4LinearMethod loading runs on CPU."""
+    """Keep shards on CPU and use the native block scale operators."""
     orig_load_shard = Linear.load_shard
 
     def _cpu_load_shard(self, weights, label=None, device=torch.device("cpu"), **kwargs):
         return orig_load_shard(self, weights, label=label, device=self.weight.device, **kwargs)
 
-    def _cpu_block_scale_interleave(t: torch.Tensor) -> torch.Tensor:
-        rows = fp4_utils.pad_up(t.shape[0], 128)
-        cols = fp4_utils.pad_up(t.shape[1], 4)
-        padded = torch.zeros((rows, cols), dtype=t.dtype, device=t.device)
-        padded[: t.shape[0], : t.shape[1]] = t
-        return padded.reshape(-1)
-
-    def _cpu_block_scale_interleave_reverse(t: torch.Tensor) -> torch.Tensor:
-        return t.clone()
-
     monkeypatch.setattr(Linear, "load_shard", _cpu_load_shard)
-    monkeypatch.setattr(
-        torch.ops.trtllm,
-        "block_scale_interleave",
-        _cpu_block_scale_interleave,
-        raising=False,
-    )
-    monkeypatch.setattr(
-        torch.ops.trtllm,
-        "block_scale_interleave_reverse",
-        _cpu_block_scale_interleave_reverse,
-        raising=False,
-    )
 
 
 def _make_nvfp4_linear(
@@ -460,7 +438,9 @@ def test_swiglu_interleave_does_not_reinterleave_weights_on_block_scale_only_ref
     # Initial load swaps [gate | up] -> [up | gate] in 64-row blocks.
     expected_weight = torch.cat([up_w, gate_w], dim=0)
     assert torch.equal(linear.weight.data, expected_weight)
-    expected_ws_v1 = torch.cat([up_ws, gate_ws], dim=0).view(fp4_utils.float4_sf_dtype).reshape(-1)
+    expected_ws_v1 = torch.ops.trtllm.block_scale_interleave(
+        torch.cat([up_ws, gate_ws], dim=0).view(fp4_utils.float4_sf_dtype)
+    )
     assert torch.equal(linear.weight_scale.data, expected_ws_v1)
 
     # Repeated no-op finalize must not re-interleave either tensor.
@@ -477,8 +457,8 @@ def test_swiglu_interleave_does_not_reinterleave_weights_on_block_scale_only_ref
     )
     linear.process_weights_after_loading()
     assert torch.equal(linear.weight.data, expected_weight)
-    expected_ws_v2 = (
-        torch.cat([up_ws_v2, gate_ws_v2], dim=0).view(fp4_utils.float4_sf_dtype).reshape(-1)
+    expected_ws_v2 = torch.ops.trtllm.block_scale_interleave(
+        torch.cat([up_ws_v2, gate_ws_v2], dim=0).view(fp4_utils.float4_sf_dtype)
     )
     assert torch.equal(linear.weight_scale.data, expected_ws_v2)
 
@@ -488,9 +468,17 @@ def test_swiglu_interleave_does_not_reinterleave_weights_on_block_scale_only_ref
     linear.load_weights([{"weight": gate_w_v2}, {}], allow_partial_loading=True)
     with pytest.raises(ValueError, match="missing \\['up'\\]"):
         linear.process_weights_after_loading()
+    assert torch.equal(linear.weight.data, expected_weight)
     linear.load_weights([{}, {"weight": up_w_v2}], allow_partial_loading=True)
     linear.process_weights_after_loading()
-    assert torch.equal(linear.weight.data, torch.cat([up_w_v2, gate_w_v2], dim=0))
+    expected_weight_v2 = torch.cat([up_w_v2, gate_w_v2], dim=0)
+    assert torch.equal(linear.weight.data, expected_weight_v2)
+
+    # Abandon a gate-only update. The next refit skips this layer.
+    linear.load_weights([{"weight": gate_w}, {}], allow_partial_loading=True)
+    linear.pre_reload_weights()
+    linear.process_weights_after_loading()
+    assert torch.equal(linear.weight.data, expected_weight_v2)
 
 
 def test_aborted_refit_staging_cleared_by_pre_reload_and_full_reload(

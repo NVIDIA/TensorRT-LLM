@@ -2267,17 +2267,17 @@ class NVFP4LinearMethod(LinearMethodBase):
             return ValueError(
                 "Missing NVFP4 'input_scale' for static activation "
                 "quantization. Provide 'input_scale' in the checkpoint or "
-                "set force_dynamic_quantization=True."
-            )
+                "set force_dynamic_quantization=True.")
         return ValueError(
             f"Missing NVFP4 'input_scale' for {type(self).__name__}, which "
             "requires static activation quantization and does not support "
-            "force_dynamic_quantization=True."
-        )
+            "force_dynamic_quantization=True.")
 
     @staticmethod
     def _check_scale_consistency(scales: List[torch.Tensor],
                                  name: str) -> torch.Tensor:
+        if len(scales) == 1:
+            return scales[0]
         ref = scales[0].float()
         for scale in scales[1:]:
             if not torch.allclose(
@@ -2285,18 +2285,32 @@ class NVFP4LinearMethod(LinearMethodBase):
                 raise ValueError(f"{name} mismatch across shards: {scales}")
         return scales[0]
 
+    @staticmethod
+    def _read_scalar_scales(
+            weights: list[dict]
+    ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+        input_scales = [
+            w["input_scale"][...].reshape([]) for w in weights
+            if "input_scale" in w
+        ]
+        weight_scales = [
+            w["weight_scale_2"][...].reshape([]) for w in weights
+            if "weight_scale_2" in w
+        ]
+        return input_scales, weight_scales
+
     def _validate_full_load_weights(
         self,
         module: Linear,
-        weights: List[Dict],
-        shard_keys: Optional[Tuple[str, ...]] = None,
-    ) -> None:
+        weights: list[dict],
+        shard_keys: list[str] | None = None,
+    ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+        """Validate a full load and keep one shared scalar per scale."""
         if shard_keys is not None:
             if len(weights) < len(shard_keys):
                 raise ValueError(
                     f"Expected at least {len(shard_keys)} weight dicts for "
-                    f"shards {list(shard_keys)}, got {len(weights)}."
-                )
+                    f"shards {list(shard_keys)}, got {len(weights)}.")
             shard_weights = weights[:len(shard_keys)]
             missing_ws = [
                 key for key, w in zip(shard_keys, shard_weights)
@@ -2304,21 +2318,13 @@ class NVFP4LinearMethod(LinearMethodBase):
             ]
             if missing_ws:
                 raise ValueError(
-                    f"Missing NVFP4 'weight_scale' for shards {missing_ws}."
-                )
+                    f"Missing NVFP4 'weight_scale' for shards {missing_ws}.")
         else:
             if not weights or "weight_scale" not in weights[0]:
                 raise ValueError("Missing NVFP4 'weight_scale'.")
             shard_weights = weights[:1]
 
-        input_scales = [
-            w["input_scale"][...].reshape([])
-            for w in shard_weights if "input_scale" in w
-        ]
-        weight_scale_2s = [
-            w["weight_scale_2"][...].reshape([])
-            for w in shard_weights if "weight_scale_2" in w
-        ]
+        input_scales, weight_scale_2s = self._read_scalar_scales(shard_weights)
         if not weight_scale_2s:
             raise ValueError("Missing NVFP4 'weight_scale_2'.")
         if not input_scales and self._requires_static_input_scale(module):
@@ -2326,10 +2332,10 @@ class NVFP4LinearMethod(LinearMethodBase):
         if input_scales:
             self._check_scale_consistency(input_scales, "input_scale")
         self._check_scale_consistency(weight_scale_2s, "weight_scale_2")
+        return input_scales[:1], weight_scale_2s[:1]
 
     def _validate_fused_weight_scales(
-        self, module: Linear
-    ) -> Optional[List[torch.Tensor]]:
+            self, module: Linear) -> Optional[List[torch.Tensor]]:
         weight_mode = module.weights_loading_config.weight_mode
         staged = getattr(module, "tmp_nvfp4_weight_scales", {})
         block_calibrated = getattr(
@@ -2339,33 +2345,31 @@ class NVFP4LinearMethod(LinearMethodBase):
         )
         if not staged:
             if not block_calibrated:
-                raise ValueError(
-                    f"Missing NVFP4 'weight_scale' for shards "
-                    f"{list(weight_mode.shard_keys)}."
-                )
+                raise ValueError(f"Missing NVFP4 'weight_scale' for shards "
+                                 f"{list(weight_mode.shard_keys)}.")
             return None
         missing = [key for key in weight_mode.shard_keys if key not in staged]
         if missing:
             raise ValueError(
-                f"Incomplete NVFP4 'weight_scale' shards; missing {missing}."
-            )
+                f"Incomplete NVFP4 'weight_scale' shards; missing {missing}.")
         return [staged[key] for key in weight_mode.shard_keys]
 
-    def load_weight_scales(self,
-                           module: Linear,
-                           weights: List[Dict],
-                           shard_keys: Optional[List[str]] = None):
-        """Load NVFP4 scales from weights into module tmp attributes.
+    def load_weight_scales(
+        self,
+        module: Linear,
+        weights: list[dict],
+        shard_keys: list[str] | None = None,
+        validated_scales: tuple[list[torch.Tensor], list[torch.Tensor]]
+        | None = None,
+    ) -> None:
+        """Stage block scales and accumulate scalar scales across partial loads."""
+        if validated_scales is None:
+            new_input_scales, new_weight_scale_2s = self._read_scalar_scales(
+                weights)
+        else:
+            self._cleanup_nvfp4_tmp_attrs(module)
+            new_input_scales, new_weight_scale_2s = validated_scales
 
-        Supports partial loading: scales are accumulated across multiple calls
-        and finalized in _finalize_nvfp4_scales (called by process_weights_after_loading_*).
-
-        Args:
-            module: Target Linear module
-            weights: List of weight dicts (one per shard for fused, one for vanilla)
-            shard_keys: Shard keys for fused weights (e.g., ['q','k','v'] or ['gate','up']).
-                       None for vanilla (single weight).
-        """
         device = torch.device("cuda")
 
         scale_span = (module.scaling_vector_size
@@ -2394,16 +2398,6 @@ class NVFP4LinearMethod(LinearMethodBase):
                 copy_weight(module.weight_scale, ws)
                 module._nvfp4_weight_scale_calibrated = True
 
-        # Parse scalar scales before mutating staging lists so malformed buckets
-        # do not corrupt earlier valid partial buckets.
-        new_input_scales = [
-            w["input_scale"][...].reshape([])
-            for w in weights if "input_scale" in w
-        ]
-        new_weight_scale_2s = [
-            w["weight_scale_2"][...].reshape([])
-            for w in weights if "weight_scale_2" in w
-        ]
         if loaded_scales:
             if not hasattr(module, "tmp_nvfp4_weight_scales"):
                 module.tmp_nvfp4_weight_scales = {}
@@ -2439,8 +2433,7 @@ class NVFP4LinearMethod(LinearMethodBase):
         if not input_scale_list and not weight_scale_2_list:
             if not has_ws2:
                 raise ValueError(
-                    "Missing NVFP4 'weight_scale_2' before finalizing layer."
-                )
+                    "Missing NVFP4 'weight_scale_2' before finalizing layer.")
             if requires_static and not has_static:
                 raise self._missing_input_scale_error()
             return None, None, None
@@ -2448,8 +2441,7 @@ class NVFP4LinearMethod(LinearMethodBase):
         if input_scale_list and not weight_scale_2_list:
             raise ValueError(
                 "Received NVFP4 'input_scale' without 'weight_scale_2'; "
-                "provide both scales together."
-            )
+                "provide both scales together.")
 
         if weight_scale_2_list and not input_scale_list and requires_static:
             raise self._missing_input_scale_error()
@@ -2500,17 +2492,17 @@ class NVFP4LinearMethod(LinearMethodBase):
             copy_weight(module.weight_scale_2, weight_scale_2)
             module._nvfp4_weight_scale_2_calibrated = True
 
-    def _cleanup_nvfp4_tmp_attrs(self,
-                                 module: Linear,
-                                 extra_attrs: Optional[List[str]] = None):
-        """Clean up temporary attributes after process_weights_after_loading."""
-        attrs = [
+    @staticmethod
+    def _cleanup_nvfp4_tmp_attrs(module: Linear) -> None:
+        """Discard staged tensors after finalization or before a new load."""
+        attrs = (
             "tmp_nvfp4_weight_scales",
             "tmp_nvfp4_input_scales_list",
             "tmp_nvfp4_weight_scale_2_list",
-        ]
-        if extra_attrs:
-            attrs.extend(extra_attrs)
+            "tmp_k_scales",
+            "tmp_v_scales",
+            "_nvfp4_pending_weight_shards",
+        )
         for attr in attrs:
             if hasattr(module, attr):
                 delattr(module, attr)
@@ -2518,15 +2510,7 @@ class NVFP4LinearMethod(LinearMethodBase):
     def pre_reload_weights(self, module: Linear) -> None:
         rebuilt = set(module.rebuild_tensor_metadata.keys())
         super().pre_reload_weights(module)
-        self._cleanup_nvfp4_tmp_attrs(
-            module,
-            extra_attrs=[
-                "tmp_k_scales",
-                "tmp_v_scales",
-                "tmp_nvfp4_pre_quant_scale",
-                "_nvfp4_pending_weight_shards",
-            ],
-        )
+        self._cleanup_nvfp4_tmp_attrs(module)
         if "weight_scale" in rebuilt:
             module._nvfp4_weight_scale_calibrated = False
         if "weight_scale_2" in rebuilt:
@@ -2538,8 +2522,7 @@ class NVFP4LinearMethod(LinearMethodBase):
         if not getattr(module, "_nvfp4_weight_scale_calibrated",
                        not hasattr(module, "weight_scale")):
             raise ValueError(
-                "Missing NVFP4 'weight_scale' before finalizing layer."
-            )
+                "Missing NVFP4 'weight_scale' before finalizing layer.")
         input_scale, weight_scale_2, alpha = self._finalize_nvfp4_scales(module)
         self._apply_nvfp4_scales(module, input_scale, weight_scale_2, alpha)
         self._cleanup_nvfp4_tmp_attrs(module)
@@ -2548,8 +2531,9 @@ class NVFP4LinearMethod(LinearMethodBase):
                              module: Linear,
                              weights: List[Dict],
                              allow_partial_loading: bool = False) -> None:
+        validated_scales = None
         if not allow_partial_loading:
-            self._validate_full_load_weights(module, weights, shard_keys=None)
+            validated_scales = self._validate_full_load_weights(module, weights)
 
         elm_packing = 2 if module.tp_mode == TensorParallelMode.ROW else 1
         load_weights_vanilla_helper(module,
@@ -2557,19 +2541,9 @@ class NVFP4LinearMethod(LinearMethodBase):
                                     allow_partial_loading=allow_partial_loading,
                                     elm_packing=elm_packing)
 
-        if not allow_partial_loading:
-            self._cleanup_nvfp4_tmp_attrs(
-                module,
-                extra_attrs=[
-                    "tmp_k_scales",
-                    "tmp_v_scales",
-                    "tmp_nvfp4_pre_quant_scale",
-                    "_nvfp4_pending_weight_shards",
-                ],
-            )
-
-        # Load scales (vanilla = no shard_keys)
-        self.load_weight_scales(module, weights, shard_keys=None)
+        self.load_weight_scales(module,
+                                weights,
+                                validated_scales=validated_scales)
 
         # Load pre_quant_scale if it exists (for NVFP4_AWQ)
         if "pre_quant_scale" in weights[0]:
@@ -2597,15 +2571,14 @@ class NVFP4LinearMethod(LinearMethodBase):
             allow_partial_loading: bool = False) -> None:
         weight_mode = module.weights_loading_config.weight_mode
         k_scale, v_scale = self.load_kv_scales(weights)
+        validated_scales = None
         if not allow_partial_loading:
-            self._validate_full_load_weights(
+            validated_scales = self._validate_full_load_weights(
                 module, weights, shard_keys=weight_mode.shard_keys)
             if (hasattr(module, "kv_scales")
                     and os.environ.get("TRTLLM_LOAD_KV_SCALES", "1") == "1"
                     and bool(k_scale) != bool(v_scale)):
-                raise ValueError(
-                    "k_scale and v_scale must be loaded together."
-                )
+                raise ValueError("k_scale and v_scale must be loaded together.")
 
         elm_packing = 2 if module.tp_mode == TensorParallelMode.ROW else 1
         q_weight, k_weight, v_weight = load_weights_fused_qkv_helper(
@@ -2613,17 +2586,6 @@ class NVFP4LinearMethod(LinearMethodBase):
             weights,
             allow_partial_loading=allow_partial_loading,
             elm_packing=elm_packing)
-
-        if not allow_partial_loading:
-            self._cleanup_nvfp4_tmp_attrs(
-                module,
-                extra_attrs=[
-                    "tmp_k_scales",
-                    "tmp_v_scales",
-                    "tmp_nvfp4_pre_quant_scale",
-                    "_nvfp4_pending_weight_shards",
-                ],
-            )
 
         for shard_key, weight in zip(('q', 'k', 'v'),
                                      (q_weight, k_weight, v_weight)):
@@ -2635,7 +2597,8 @@ class NVFP4LinearMethod(LinearMethodBase):
 
         self.load_weight_scales(module,
                                 weights[:3],
-                                shard_keys=weight_mode.shard_keys)
+                                shard_keys=weight_mode.shard_keys,
+                                validated_scales=validated_scales)
 
         if k_scale:
             if not hasattr(module, "tmp_k_scales"):
@@ -2665,8 +2628,7 @@ class NVFP4LinearMethod(LinearMethodBase):
         self._apply_nvfp4_scales(module, input_scale, weight_scale_2, alpha)
         _load_kv_cache_scales(module, k_scales, v_scales)
 
-        self._cleanup_nvfp4_tmp_attrs(
-            module, extra_attrs=["tmp_k_scales", "tmp_v_scales"])
+        self._cleanup_nvfp4_tmp_attrs(module)
 
     def load_weights_fused_gate_up_linear(
             self,
@@ -2674,8 +2636,9 @@ class NVFP4LinearMethod(LinearMethodBase):
             weights: List[Dict],
             allow_partial_loading: bool = False) -> None:
         weight_mode = module.weights_loading_config.weight_mode
+        validated_scales = None
         if not allow_partial_loading:
-            self._validate_full_load_weights(
+            validated_scales = self._validate_full_load_weights(
                 module, weights, shard_keys=weight_mode.shard_keys)
 
         elm_packing = 2 if module.tp_mode == TensorParallelMode.ROW else 1
@@ -2685,36 +2648,30 @@ class NVFP4LinearMethod(LinearMethodBase):
             allow_partial_loading=allow_partial_loading,
             elm_packing=elm_packing)
 
-        if not allow_partial_loading:
-            self._cleanup_nvfp4_tmp_attrs(
-                module,
-                extra_attrs=[
-                    "tmp_k_scales",
-                    "tmp_v_scales",
-                    "tmp_nvfp4_pre_quant_scale",
-                    "_nvfp4_pending_weight_shards",
-                ],
-            )
-
-        device = torch.device("cuda")
-
-        for shard_key, weight in zip(('gate', 'up'), (gate_weight, up_weight)):
-            if weight is not None:
-                shard_offset, shard_size = module.fused_weight_shard_indices_mapping[
-                    shard_key]
-                copy_weight_shard(module.weight, weight, shard_offset,
-                                  shard_size)
-                if not hasattr(module, "_nvfp4_pending_weight_shards"):
-                    module._nvfp4_pending_weight_shards = set()
-                module._nvfp4_pending_weight_shards.add(shard_key)
-
         self.load_weight_scales(module,
                                 weights[:2],
-                                shard_keys=weight_mode.shard_keys)
+                                shard_keys=weight_mode.shard_keys,
+                                validated_scales=validated_scales)
+
+        interleave = self._uses_swiglu_layout(module)
+        for key, weight in zip(("gate", "up"), (gate_weight, up_weight)):
+            if weight is None:
+                continue
+            if interleave:
+                # The live tensor contains alternating up and gate blocks.
+                # Own partial shards because the sender can reuse the IPC buffer.
+                if not hasattr(module, "_nvfp4_pending_weight_shards"):
+                    module._nvfp4_pending_weight_shards = {}
+                module._nvfp4_pending_weight_shards[key] = (
+                    weight.clone() if allow_partial_loading else weight)
+            else:
+                offset, size = module.fused_weight_shard_indices_mapping[key]
+                copy_weight_shard(module.weight, weight, offset, size)
 
         # Load pre_quant_scale if it exists (for NVFP4_AWQ)
         # NOTE: pre_quant_scale is the same for gate and up since modelopt checks which layer shared the same input
         if "pre_quant_scale" in weights[0]:
+            device = torch.device("cuda")
             act_scale_span = 1 if module.tp_mode == TensorParallelMode.ROW else 16
             pre_quant_scale = module.load_shard(
                 weights[0]["pre_quant_scale"],
@@ -2730,112 +2687,48 @@ class NVFP4LinearMethod(LinearMethodBase):
 
             copy_weight(module.pre_quant_scale, pre_quant_scale)
 
+    _SWIGLU_GROUP_SIZE = 64
+
+    @classmethod
+    def _uses_swiglu_layout(cls, module: Linear) -> bool:
+        return (module.can_use_cute_dsl_nvfp4_swiglu_blackwell()
+                and module.out_features % (2 * cls._SWIGLU_GROUP_SIZE) == 0)
+
+    @classmethod
+    def _interleave_swiglu(cls, gate: torch.Tensor,
+                           up: torch.Tensor) -> torch.Tensor:
+        """Alternate groups of 64 rows in the order up, gate."""
+        shape = (-1, cls._SWIGLU_GROUP_SIZE, gate.shape[1])
+        return torch.stack((up.reshape(shape), gate.reshape(shape)),
+                           dim=1).flatten(0, 2)
+
     def process_weights_after_loading_fused_gate_up_linear(
-            self, module: Linear):
-        weight_mode = module.weights_loading_config.weight_mode
+            self, module: Linear) -> None:
         ordered_scales = self._validate_fused_weight_scales(module)
         input_scale, weight_scale_2, alpha = self._finalize_nvfp4_scales(module)
-
-        group_size = 64
-        n = module.out_features  # 2 * intermediate_size
-        use_swiglu_interleave = (
-            module.can_use_cute_dsl_nvfp4_swiglu_blackwell()
-            and n % (group_size * 2) == 0
-        )
-        pending_weight_shards = getattr(
-            module, "_nvfp4_pending_weight_shards", set()
-        )
-        if use_swiglu_interleave and pending_weight_shards:
-            missing_weights = [
-                key for key in weight_mode.shard_keys
-                if key not in pending_weight_shards
-            ]
-            if missing_weights:
+        pending = getattr(module, "_nvfp4_pending_weight_shards", {})
+        if pending:
+            missing = [key for key in ("gate", "up") if key not in pending]
+            if missing:
                 raise ValueError(
                     "Incomplete gate/up weights for Blackwell NVFP4 SwiGLU "
-                    f"interleaving; missing {missing_weights}."
-                )
+                    f"interleaving; missing {missing}.")
 
         if ordered_scales is not None:
-            weight_scale = torch.cat(ordered_scales, 0)
+            # Reorder the logical rows before the kernel pads and swizzles them.
+            if self._uses_swiglu_layout(module):
+                weight_scale = self._interleave_swiglu(*ordered_scales)
+            else:
+                weight_scale = torch.cat(ordered_scales, 0)
             weight_scale = torch.ops.trtllm.block_scale_interleave(weight_scale)
             copy_weight(module.weight_scale, weight_scale)
             module._nvfp4_weight_scale_calibrated = True
 
+        if pending:
+            weight = self._interleave_swiglu(pending["gate"], pending["up"])
+            copy_weight(module.weight, weight)
         self._apply_nvfp4_scales(module, input_scale, weight_scale_2, alpha)
-
-        # Interleave gate/up weights for CuteDSL SwiGLU fusion.
-        #
-        # The CuteDSL SwiGLU kernel expects weights arranged as interleaved
-        # (up, gate) blocks of 64 rows: [up_0 | gate_0 | up_1 | gate_1 | ...].
-        #
-        # GatedMLP stores gate_up weights as [gate | up] (first half = gate,
-        # second half = up). This method swaps the halves to [up | gate] then
-        # interleaves in 64-row groups to match the kernel layout.
-        #
-        # Weight scales are similarly unswizzled, interleaved, and re-swizzled.
-        if use_swiglu_interleave:
-            half_n = n // 2
-            weight_interleaved = None
-            if pending_weight_shards:
-                # --- Interleave FP4 weight tensor ---
-                # weight shape: [n, k_packed] where n = 2 * intermediate_size
-                weight = module.weight.data
-                # Swap gate/up halves: [gate | up] → [up | gate]
-                weight_swapped = torch.cat(
-                    [weight[half_n:], weight[:half_n]], dim=0)
-                # Interleave in 64-row groups: [up | gate] → [up_0 | gate_0 | up_1 | gate_1 | ...]
-                k_dim = weight_swapped.shape[1]
-                weight_interleaved = weight_swapped.view(
-                    2, n // (group_size * 2), group_size,
-                    k_dim).transpose(0, 1).contiguous().view(n, k_dim)
-
-            ws_interleaved = None
-            if ordered_scales is not None:
-                # --- Interleave weight scale factors ---
-                # weight_scale is a 1D swizzled tensor
-                scale_rows = fp4_utils.pad_up(n, 128)
-                k = module.in_features
-                scale_cols_real = k  # real K dimension (before FP4 packing)
-                sf_vec_size = module.scaling_vector_size
-
-                # Unswizzle to 2D [padded_n, padded_k_sf]
-                ws_unswizzled = unswizzle_sf(module.weight_scale.data,
-                                             scale_rows, scale_cols_real,
-                                             sf_vec_size)
-                # ws_unswizzled shape: [pad_up(n, 128), pad_up(k // sf_vec_size, 4)]
-                sf_k = ws_unswizzled.shape[1]
-
-                # Swap gate/up halves of the first n rows (padded rows stay zero)
-                ws_swapped = ws_unswizzled.clone()
-                ws_swapped[:half_n] = ws_unswizzled[half_n:n]
-                ws_swapped[half_n:n] = ws_unswizzled[:half_n]
-
-                # Interleave in 64-row groups (only the first n rows)
-                ws_top = ws_swapped[:n]  # [n, sf_k]
-                ws_top_interleaved = ws_top.view(
-                    2, n // (group_size * 2), group_size,
-                    sf_k).transpose(0, 1).contiguous().view(n, sf_k)
-                ws_swapped[:n] = ws_top_interleaved
-
-                # Re-swizzle to 1D
-                ws_interleaved = torch.ops.trtllm.block_scale_interleave(
-                    ws_swapped)
-
-            if weight_interleaved is not None:
-                module.weight = Parameter(weight_interleaved,
-                                          requires_grad=False)
-            if ws_interleaved is not None:
-                module.weight_scale = Parameter(ws_interleaved,
-                                                requires_grad=False)
-
-        self._cleanup_nvfp4_tmp_attrs(
-            module,
-            extra_attrs=[
-                "tmp_nvfp4_pre_quant_scale",
-                "_nvfp4_pending_weight_shards",
-            ],
-        )
+        self._cleanup_nvfp4_tmp_attrs(module)
 
     def transform_weights(self, module: Linear) -> None:
         """Pad weight and weight_scale tensors to meet torch trtllm NVFP4 GEMM alignment requirements."""
