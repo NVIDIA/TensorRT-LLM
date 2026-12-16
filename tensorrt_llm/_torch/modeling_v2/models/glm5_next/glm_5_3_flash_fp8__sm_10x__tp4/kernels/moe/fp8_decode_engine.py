@@ -107,8 +107,12 @@ AMAX_FLOOR_BITS = 0x2EDC0000
 #: Up to this many rows every CTA routes every row itself (warps 1-4 and 7-11, one row each, into shared memory):
 #: the tables then wait for no other CTA, only the reads of the quantized rows do.
 LOCAL_ROUTE_ROWS = 9
-#: Column groups a thread of the combine loads at once (3 x 152 SMs x 384 threads cover 128 rows).
+#: Column groups a thread of the combine loads at once (3 x 148 CTAs x 384 threads cover 128 rows).
 COMBINE_UNROLL = 3
+#: SMs every launch leaves out of its grid. The NCCL kernels of the executor's CUDA object collectives (the request
+#: broadcast and the object all-gathers, at most four CTAs on a side stream) can hold that many SMs while they wait for
+#: another rank, and this grid's CTAs wait on each other, so all of them must fit on the SMs left over.
+OBJECT_COLLECTIVE_SMS = 4
 # Named barriers (0 is the CTA barrier; EPI_BAR + group the epilogue groups').
 BUILD_BAR = EPI_BAR + EPI_GROUPS
 ROUTE_BAR = BUILD_BAR + 1
@@ -1905,6 +1909,7 @@ def fp8_decode_engine(
         (MoeFp8DecodeEngine, num_stages, debug),
         args,
         x.device,
+        spare_sms=OBJECT_COLLECTIVE_SMS,
     )
     return out
 

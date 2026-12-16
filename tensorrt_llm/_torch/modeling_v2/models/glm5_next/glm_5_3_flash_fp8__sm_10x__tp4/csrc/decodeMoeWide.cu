@@ -92,7 +92,11 @@ constexpr int kNS = 4;                         // ring slots
 constexpr int kFc2Ctas = 128;                  // CTAs with FC2 rows (32 each)
 constexpr int kMinFc1OnlyCtas = 4;             // the fewest CTAs without FC2 rows
 constexpr int kMaxCtas = 160;
-constexpr int kTailMargin = 10;                // FC1 tiles kept off the FC1-only CTAs' tail
+// SMs the grid leaves free: the NCCL kernels of the executor's CUDA object collectives (at most four CTAs on a side
+// stream) can hold that many while they wait for another rank, and a CTA of this grid left waiting for an SM would
+// hang the launch.
+constexpr int kReservedSms = 4;
+constexpr int kTailMargin = 10; // FC1 tiles kept off the FC1-only CTAs' tail
 // A slot's FC1 tile: 4 up rows, then 4 gate rows kGatePad bytes further, so that an up row and a gate row at the
 // same column are on different shared-memory banks (an MMA row pair reads both); or two experts' FC2 rows.
 constexpr int kGatePad = 64;
@@ -1169,12 +1173,13 @@ cudaError_t decodeMoeWide(DecodeMoeArgs const& args, void* workspace, cudaStream
             return err;
         }
         // Precondition: every CTA of the grid is resident at once (see the top of the file). The grid is kFc2Ctas CTAs
-        // with FC2 rows plus at least kMinFc1OnlyCtas without, one per SM, at most kMaxCtas.
-        if (numSms < kFc2Ctas + kMinFc1OnlyCtas)
+        // with FC2 rows plus at least kMinFc1OnlyCtas without, one per SM but kReservedSms, at most kMaxCtas.
+        int const usableSms = numSms - kReservedSms;
+        if (usableSms < kFc2Ctas + kMinFc1OnlyCtas)
         {
             return cudaErrorNotSupported;
         }
-        int const grid = numSms < kMaxCtas ? numSms : kMaxCtas;
+        int const grid = usableSms < kMaxCtas ? usableSms : kMaxCtas;
         if (ctasPerSm * numSms < grid)
         {
             return cudaErrorCooperativeLaunchTooLarge;

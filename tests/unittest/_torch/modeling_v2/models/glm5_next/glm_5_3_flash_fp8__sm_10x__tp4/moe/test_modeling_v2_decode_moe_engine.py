@@ -7,6 +7,9 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.kernels.moe import (  # noqa: E501
+    fp8_decode_engine as engine,
+)
 from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.ops.moe.decode_moe import (  # noqa: E501
     decode_moe,
 )
@@ -167,6 +170,23 @@ def test_workspace_carries_the_calls_state() -> None:
         args = (*operands, first if k % 3 else second)
         _compare(op(*args), op.reference(*args))
         decode_moe(*small)
+
+
+def test_grid_leaves_the_object_collectives_sms(monkeypatch) -> None:
+    """The launch keeps ``OBJECT_COLLECTIVE_SMS`` SMs out of its grid: the executor's NCCL object
+    collectives can hold that many SMs while they wait for another rank, and every CTA of this grid
+    must be resident at once."""
+    spare = []
+    launch = engine.launch
+
+    def recording_launch(*args, **kwargs):
+        spare.append(kwargs.get("spare_sms", 0))
+        return launch(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "launch", recording_launch)
+    args = (*_build(9, seed=61), _workspace())
+    _compare(op(*args), op.reference(*args))
+    assert spare == [engine.OBJECT_COLLECTIVE_SMS]
 
 
 def test_rejects_operands_the_kernel_cannot_read() -> None:

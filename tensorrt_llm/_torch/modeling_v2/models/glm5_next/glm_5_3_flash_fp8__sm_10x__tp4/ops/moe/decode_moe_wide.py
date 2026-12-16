@@ -108,8 +108,10 @@ class DecodeMoeWide(OpWrapper):
     that share one must be ordered on one stream, and a workspace that was not zeroed before its
     first call can make the CTAs wait on counts that never arrive. Its CTAs, one per SM, wait on
     each other, so they must all be resident at once: the op raises when the device cannot hold
-    the grid, and work that keeps SMs busy while waiting on this launch would hang it. Each
-    distinct expert of a launch is read from HBM once; an expert chosen by more than four rows
+    the grid, and work that keeps SMs busy while waiting on this launch would hang it; the grid
+    leaves out four SMs, which the executor's NCCL object collectives can hold while they wait for
+    another rank on a side stream. Each distinct expert of a launch is read from HBM once; an
+    expert chosen by more than four rows
     (and the shared expert past four rows) runs one pass per four rows, its later passes reading
     the weights again from L2.
     """

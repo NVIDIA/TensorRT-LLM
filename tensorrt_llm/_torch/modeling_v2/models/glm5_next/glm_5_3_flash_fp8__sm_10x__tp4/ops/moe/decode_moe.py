@@ -67,7 +67,9 @@ class DecodeMoe(OpWrapper):
     one stream.
     Its CTAs, one per SM, wait on each other, so they must all be resident at once: the op raises
     when the device cannot hold the grid, and work that keeps SMs busy while waiting on this launch
-    would hang it. Each distinct expert of a launch is read from HBM once, so the time follows the
+    would hang it; the grid leaves out four SMs, which the executor's NCCL object collectives can
+    hold while they wait for another rank on a side stream. Each distinct expert of a launch is read
+    from HBM once, so the time follows the
     number of distinct experts the rows select (one request's MTP-3 verify rows choose 14-33 of
     them, shared expert included).
     """

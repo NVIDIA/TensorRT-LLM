@@ -3,7 +3,7 @@
 """The MoE branch of decode steps of up to 128 rows in one persistent launch on tcgen05 tensor cores.
 
 ``decode_moe_wide``'s computation (``decode_moe_wide.py``) for up to 128 rows, on the FP8 block-scale engine in
-``kernels/moe/fp8_decode_engine.py`` (CuTe DSL): every CTA (one per SM) routes and quantizes its share of the
+``kernels/moe/fp8_decode_engine.py`` (CuTe DSL): every CTA (one per SM but four) routes and quantizes its share of the
 rows into the op's workspace and derives the same segments from every row's routing; FC1 and FC2 run as 128-row
 weight tiles on ``tcgen05.mma.kind::f8f6f4`` with the segment's rows on the MMA's N side, each 128-wide K block's
 FP32 accumulator promoted by its weight block scale and its row's 1 x 128 scale in K order; the clamped SwiGLU and
@@ -69,7 +69,9 @@ class DecodeMoeEngine(DecodeMoeWide):
     the counters are double-buffered by call parity, so calls that share one must be ordered on one
     stream, and a workspace that was not zeroed before its first call can make the CTAs wait on counts
     that never arrive. Its CTAs, one per SM, wait on each other, so they must all be resident at once,
-    and work that keeps SMs busy while waiting on this launch would hang it. Each distinct expert of a
+    and work that keeps SMs busy while waiting on this launch would hang it; the grid leaves out the four
+    SMs (``OBJECT_COLLECTIVE_SMS``) the executor's NCCL object collectives can hold while they wait for
+    another rank on a side stream. Each distinct expert of a
     launch is read from HBM once; an expert chosen by more than 32 rows (and the shared expert past 32
     rows) runs one segment per 32 rows, its later segments reading the weights from L2.
     """
