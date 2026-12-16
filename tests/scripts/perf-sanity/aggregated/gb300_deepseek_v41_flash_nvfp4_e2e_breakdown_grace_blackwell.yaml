@@ -1,0 +1,134 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# E2E breakdown of DeepSeek-V4.1-Flash NVFP4 modeling_v2 (flash_nvfp4__sm_103__default) on GB300 (4 GPUs per
+# node). Each server config is the engine of one 8k1k perf-sanity case of
+# gb300_deepseek_v41_flash_nvfp4_grace_blackwell: TEP4 at concurrency 8 and DEP4 at concurrency 256. These cases
+# run the built-in model, because the modeling_v2 targets do not implement four of their settings. Thus each
+# config changes these settings, and changes nothing else:
+# - kv_cache_config.dtype fp8_ds_mla, the scaled FP8 records of the CSA2 cache, in place of fp8;
+# - kv_cache_config.tokens_per_block 128, the CSA2 page of the targets;
+# - disable_mm_encoder, because the target serves text requests only;
+# - allreduce_strategy AUTO in place of NCCL (TEP4 only), because the Hyper-Connection boundaries of attention
+#   TP all-reduce with the one-shot Lamport kernel.
+# The target refuses dummy weights, because it loads the Engram tables and the NVFP4 experts of the checkpoint.
+# Thus the tool loads the weights of the checkpoint (load_format: auto). The engine keeps the parallel layout,
+# the batch and token limits, the CSA2 sparse attention and the DSpark speculative decoding of the case. The
+# cases of a config are the batches that the case usually runs. The tool times one forward of each case. At the
+# calls that the breakdown module of the target names
+# (tests/integration/defs/perf/e2e_breakdown/deepseek_v41/flash_nvfp4__sm_103__default.py), it splits the
+# forward into the modules of each layer: mhc, engram, attn and moe. No server or client runs. Each config pins
+# the DSpark acceptance at the value of its perf-sanity case (TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS). The
+# tool requires this for decode cases, because it rejects their random draft tokens otherwise.
+#
+# Decode cases (input_len 1) replay their CUDA graph on kv_len cached tokens of seeded random KV cache.
+# Prefill cases run eagerly. Under attention DP, each rank runs the batch of the case. KV block reuse stays off.
+#
+# The tool sets the size of the KV cache pool from its memory fraction, without an estimate. Without the
+# estimate, the fraction also applies to the memory that a serving engine keeps for its activations. Thus each
+# fraction is lower than in the serving config. The timed forwards must fit beside the pool, and the tool
+# checks this.
+#
+# The decode cases run at kv_len 8704 (8192 + 1024 / 2). The TEP4 server decodes 8 requests (con8). Each DEP4
+# rank decodes 256 / 4 requests. A server prefills one 8k prompt per rank and step (max_num_tokens 8192).
+metadata:
+  model_name: deepseek_v41_flash_nvfp4_dspark
+  supported_gpus:
+  - GB300
+hardware:
+  gpus_per_node: 4
+server_configs:
+# TEP4 (attention TP4, MoE EP4): the 8k1k con8 server.
+- name: v41_flash_nvfp4_tep4_dspark5_breakdown
+  model_name: deepseek_v41_flash_nvfp4_dspark
+  gpus: 4
+  server_env_var: TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=2.51 TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1
+  modeling_v2: require
+  load_format: auto
+  tensor_parallel_size: 4
+  moe_expert_parallel_size: 4
+  pipeline_parallel_size: 1
+  max_batch_size: 16
+  max_num_tokens: 8192
+  max_seq_len: 9344
+  attn_backend: TRTLLM
+  enable_attention_dp: false
+  enable_chunked_prefill: true
+  trust_remote_code: true
+  custom_tokenizer: deepseek_v41
+  disable_mm_encoder: true
+  allreduce_strategy: AUTO
+  cuda_graph_config:
+    enable_padding: true
+    batch_sizes: [1, 2, 4, 8, 16]
+  moe_config:
+    backend: TRTLLM
+  kv_cache_config:
+    dtype: fp8_ds_mla
+    tokens_per_block: 128
+    enable_block_reuse: false
+    free_gpu_memory_fraction: 0.3
+  sparse_attention_config:
+    algorithm: csa2
+  speculative_config:
+    decoding_type: DSpark
+    max_draft_len: 5
+    block_size: 5
+    speculative_model: DeepSeek-V4.1-Flash-NVFP4
+  breakdown_configs:
+  - name: decode_b8_kv8704
+    batch_size: 8
+    input_len: 1
+    kv_len: 8704
+  - name: prefill_b1_8k
+    batch_size: 1
+    input_len: 8192
+# DEP4 (attention DP4, MoE EP4): the 8k1k con256 server.
+- name: v41_flash_nvfp4_dep4_dspark5_breakdown
+  model_name: deepseek_v41_flash_nvfp4_dspark
+  gpus: 4
+  server_env_var: TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=2.51 TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1
+  modeling_v2: require
+  load_format: auto
+  tensor_parallel_size: 4
+  moe_expert_parallel_size: 4
+  pipeline_parallel_size: 1
+  max_batch_size: 64
+  max_num_tokens: 8192
+  max_seq_len: 9344
+  attn_backend: TRTLLM
+  enable_attention_dp: true
+  attention_dp_config:
+    batching_wait_iters: 0
+    enable_balance: true
+    timeout_iters: 60
+  enable_chunked_prefill: true
+  trust_remote_code: true
+  custom_tokenizer: deepseek_v41
+  disable_mm_encoder: true
+  allreduce_strategy: NCCL
+  cuda_graph_config:
+    enable_padding: true
+    batch_sizes: [1, 2, 4, 8, 16, 32, 64]
+  moe_config:
+    backend: TRTLLM
+  kv_cache_config:
+    dtype: fp8_ds_mla
+    tokens_per_block: 128
+    enable_block_reuse: false
+    free_gpu_memory_fraction: 0.3
+  sparse_attention_config:
+    algorithm: csa2
+  speculative_config:
+    decoding_type: DSpark
+    max_draft_len: 5
+    block_size: 5
+    speculative_model: DeepSeek-V4.1-Flash-NVFP4
+  breakdown_configs:
+  - name: decode_b64_kv8704
+    batch_size: 64
+    input_len: 1
+    kv_len: 8704
+  - name: prefill_b1_8k
+    batch_size: 1
+    input_len: 8192
