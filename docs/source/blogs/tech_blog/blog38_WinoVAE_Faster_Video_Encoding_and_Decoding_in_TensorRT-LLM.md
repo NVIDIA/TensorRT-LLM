@@ -438,7 +438,7 @@ The standalone benchmark uses 189 frames at 1280 × 720 with seeded random input
 | :--- | ---: | ---: | ---: | ---: |
 | B300 | 1.427 s | 0.440 s | 4.356 s | 1.235 s |
 
-On B300, WinoVAE is **3.53× faster for decode** and **3.24× faster for encode**.
+On B300, WinoVAE is **3.53× faster for decode** and **3.24× faster for encode**. Both decoders process one latent frame per chunk. Both encoders start with one input frame, then process four frames per pass in BF16 Wan VAE and up to 24 in WinoVAE. The encode speedup includes this change from 48 to 9 encoder passes.
 
 ### End-to-end generation latency on B300
 
@@ -498,7 +498,7 @@ The transformed tensors in Figure 10 are only part of the memory footprint. Wino
 
 Reducing capacity from four chunks to one saves 1.52 GiB at a measured latency cost of 0.8%. The spatial Winograd workspace remains allocated at every frame-buffer capacity.
 
-On the matched 189-frame 720p workload in Table 3, peak allocation on the first B300 decode increased from **12.74 to 17.30 GiB**. Peak encode allocation increased from **7.09 to 23.53 GiB** with WinoVAE's encoder chunk size set to 24 input frames. Both measurements use fresh models, with weights and inputs already resident. [Measurement notes](../media/winovae/measurement_notes.md#memory)
+On the matched 189-frame 720p workload in Table 3, peak allocation on the first B300 decode increased from **12.74 to 17.30 GiB**. Peak encode allocation was **7.09 GiB** with four-frame BF16 Wan VAE chunks and **23.53 GiB** with WinoVAE chunks of up to 24 frames. Both measurements use fresh models, with weights and inputs already resident. [Measurement notes](../media/winovae/measurement_notes.md#memory)
 
 ## Benchmark and measurement notes
 
