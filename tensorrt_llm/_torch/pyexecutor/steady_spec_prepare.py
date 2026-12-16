@@ -31,6 +31,7 @@ the delivery changes.
 
 import types
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -762,6 +763,7 @@ class SteadyMtpPrepare:
             (with ``steady_decode_prepare``).
         steady_decode_prepare: The model's ``steady_decode_prepare`` opt-in: the loads-first staging
             kernel, which can also read the previous step's output rows.
+        numa_local_pinned_buffers: Prefer the GPU's NUMA node for the pinned input and RNG slabs.
     """
 
     # With stage_rng: Philox offsets between a request's consecutive rows, and the pinned ring of the step's Philox
@@ -781,6 +783,7 @@ class SteadyMtpPrepare:
         stage_rng: bool = False,
         graph_runner: "CUDAGraphRunner | None" = None,
         steady_decode_prepare: bool = False,
+        numa_local_pinned_buffers: bool = False,
     ) -> None:
         self.record: SteadyMtpRecord | None = None
         self.use_mrope = use_mrope
@@ -820,8 +823,14 @@ class SteadyMtpPrepare:
         # With pinned memory the kernel reads the host slab through its device mapping (no H2D copy); otherwise
         # the slab goes through a device copy.
         self.zero_copy = prefer_pinned()
+        if numa_local_pinned_buffers:
+            from .numa_pinned import numa_pinned_zeros
+
+            host_zeros = partial(numa_pinned_zeros, enabled=True)
+        else:
+            host_zeros = torch.zeros
         self.host_slabs = [
-            torch.zeros(self.slab_capacity, dtype=torch.int32, pin_memory=self.zero_copy)
+            host_zeros(self.slab_capacity, dtype=torch.int32, pin_memory=self.zero_copy)
             for _ in range(_RING)
         ]
         self.host_views = [slab.numpy() for slab in self.host_slabs]
@@ -839,7 +848,7 @@ class SteadyMtpPrepare:
 
             self.rng_span = int(_RNG_SLOT_SPAN)
             self.host_rng_slabs = tuple(
-                torch.zeros(2 * max_requests, dtype=torch.int64, pin_memory=self.zero_copy)
+                host_zeros(2 * max_requests, dtype=torch.int64, pin_memory=self.zero_copy)
                 for _ in range(_RING)
             )
             self.host_rng_views = tuple(slab.numpy() for slab in self.host_rng_slabs)

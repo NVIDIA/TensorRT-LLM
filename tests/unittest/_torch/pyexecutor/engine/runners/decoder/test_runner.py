@@ -12,7 +12,7 @@ from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 import torch
@@ -23,7 +23,7 @@ import tensorrt_llm._torch.pyexecutor.engine.model_call as model_call_module
 import tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner as decoder_runner_module
 from tensorrt_llm._torch.models.checkpoints.hf.weight_mapper import HfWeightMapper
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
-from tensorrt_llm._torch.pyexecutor import step_inputs
+from tensorrt_llm._torch.pyexecutor import device_copy, numa_pinned, step_inputs
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
 from tensorrt_llm._torch.pyexecutor.engine.model_call import ModelCaller
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import DecoderRunner
@@ -150,6 +150,7 @@ def test_step_pack_is_issued_at_the_declared_point(mode: str) -> None:
     hooks = RuntimeHooks(
         pack_step_inputs=mode != "disabled",
         step_input_pack_factory=None if mode == "stock" else factory,
+        numa_local_pinned_buffers=early,
     )
     with (
         patch.object(torch.cuda, "current_device", return_value=0) as current_device,
@@ -160,6 +161,8 @@ def test_step_pack_is_issued_at_the_declared_point(mode: str) -> None:
         )
     assert current_device.call_count == int(mode != "disabled")
     assert factory.call_count == int(early)
+    if early:
+        factory.assert_called_once_with(torch.device("cuda", 0))
     assert stock.call_count == int(mode == "stock")
     assert engine._step_pack is (None if mode == "disabled" else pack)
 
@@ -187,6 +190,54 @@ def test_step_pack_is_issued_at_the_declared_point(mode: str) -> None:
     with patch.object(torch.cuda, "Event", return_value=Mock()):
         engine.forward(ScheduledInputs(batch=batch), resource_manager=resources)
     graph.replay.assert_called_once()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("use_plan", [False, True], ids=["step-pack", "copy-plan"])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_numa_hook_only_affects_host_buffers_in_copy_packs(use_plan: bool, enabled: bool) -> None:
+    module = device_copy if use_plan else step_inputs
+    pack = device_copy._Pack if use_plan else step_inputs.StepInputPack
+    hooks = RuntimeHooks(
+        pack_step_inputs=not use_plan,
+        pack_parallel_scatter=not use_plan,
+        pack_in_graph=not use_plan,
+        numa_local_pinned_buffers=enabled,
+    )
+    plan = device_copy.CopyPlan()
+    if use_plan:
+        plan = device_copy.CopyPlan(
+            merge=frozenset({device_copy.CopySite.INPUT_POSITION_IDS}),
+            parallel_scatter=True,
+            final_flush=device_copy.InGraph(),
+        )
+    device = torch.device("cuda", 2)
+    with (
+        patch.object(decoder_runner_module, "copy_plan_of", return_value=plan),
+        patch.object(torch.cuda, "current_device", return_value=device.index),
+        patch.object(module, "torch", uint8=torch.uint8) as native,
+        patch.object(module, "prefer_pinned", return_value=True),
+        patch.object(pack, "_warm_up"),
+        patch.object(pack, "_warm_up_graph_kernel"),
+        patch.object(numa_pinned, "numa_pinned_empty") as empty,
+        patch.object(numa_pinned, "numa_pinned_zeros") as zeros,
+    ):
+        _make_decoder_runner(None, runtime_hooks=hooks)
+
+    options = dict(dtype=torch.uint8, pin_memory=True)
+    device_buffer = call(pack.CAPACITY, dtype=torch.uint8, device=device)
+    if enabled:
+        slot = call(pack.CAPACITY, **options, device=device, enabled=True)
+        assert empty.call_args_list == [slot] * pack.RING
+        zeros.assert_called_once_with(pack.GRAPH_WINDOW, **options, device=device, enabled=True)
+        assert native.empty.call_args_list == [device_buffer]
+        native.zeros.assert_not_called()
+    else:
+        empty.assert_not_called()
+        zeros.assert_not_called()
+        slot = call(pack.CAPACITY, **options)
+        assert native.empty.call_args_list == [slot] * pack.RING + [device_buffer]
+        native.zeros.assert_called_once_with(pack.GRAPH_WINDOW, **options)
 
 
 @pytest.mark.cpu_only

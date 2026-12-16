@@ -305,6 +305,9 @@ class RuntimeHooks:
     step_input_pack_factory: Optional[Callable[[torch.device], StepInputPack]] = field(
         default=None, kw_only=True
     )
+    # Prefer the GPU's NUMA node for pinned host buffers in the stock copy packs,
+    # steady MTP staging and the target and draft V2 KV block tables.
+    numa_local_pinned_buffers: bool = field(default=False, kw_only=True)
     decode_prologue: Optional[DecodePrologue] = None
     executor_events: Optional[ExecutorEvents] = None
     # Skip host-to-device metadata copies whose values the destination already holds.
