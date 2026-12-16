@@ -6,14 +6,17 @@ import pytest
 
 from tensorrt_llm import LLM
 from tensorrt_llm._torch.modeling_v2 import MODELING_V2_VALIDATE_ENV
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import archs
 from tensorrt_llm._utils import get_sm_version
 
 from .._env import scoped_env_overrides
 
+BF16_MEMORY_MIB = archs.MIN_FULL_LAYOUT_GIB * 1024
+
 
 def require_four_rank_platform(precision):
-    # Only quantized checkpoints fit on four GB200 GPUs.
-    supported_sms = (103,) if precision == "bf16" else (100, 103)
+    # Only quantized checkpoints fit on four GB200 GPUs or SM107 parts under 256 GiB.
+    supported_sms = archs.BF16_FOUR_RANK_SMS if precision == "bf16" else archs.SERVED_SMS
     if get_sm_version() not in supported_sms:
         pytest.skip(f"{precision} four-rank tests require SM {supported_sms}")
 

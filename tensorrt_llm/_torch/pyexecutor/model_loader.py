@@ -68,8 +68,8 @@ from ..moe.fused_moe.moe_load_balancer import (BaseMoeLoadBalancer,
                                                maybe_create_moe_load_balancer)
 from ..virtual_memory import RestoreMode
 from .config_utils import (is_hybrid_linear, is_minimax_m3, is_mla,
-                           normalize_kda_state_cache_dtype,
                            resolve_auto_ssm_cache_dtype,
+                           resolve_mamba_ssm_cache_dtype,
                            supports_fp4_mla_attention, uses_fp4_mla_attention)
 from .runtime_hooks import RuntimeHooks
 
@@ -176,7 +176,7 @@ def _validate_and_adjust_mamba_snapshot_config(
 
 def effective_mamba_ssm_cache_dtype(config: ModelConfig,
                                     mamba_ssm_cache_dtype: str) -> torch.dtype:
-    """The recurrent-state cache dtype the engine runs with."""
+    """Resolve auto for routing. Explicit requests are validated and coerced at load time."""
     if mamba_ssm_cache_dtype == "auto":
         return resolve_auto_ssm_cache_dtype(config.pretrained_config,
                                             config.torch_dtype)
@@ -188,10 +188,11 @@ def validate_and_set_mamba_ssm_cache_dtype(
         mamba_ssm_cache_dtype: str,
         mamba_ssm_stochastic_rounding: bool = False,
         mamba_ssm_philox_rounds: int = 10) -> None:
-    mamba_ssm_cache_dtype = normalize_kda_state_cache_dtype(
-        config.pretrained_config,
-        effective_mamba_ssm_cache_dtype(config, mamba_ssm_cache_dtype),
-        mamba_ssm_stochastic_rounding)
+    requested_dtype = (None if mamba_ssm_cache_dtype == "auto" else
+                       str_dtype_to_torch(mamba_ssm_cache_dtype))
+    mamba_ssm_cache_dtype = resolve_mamba_ssm_cache_dtype(
+        config.pretrained_config, requested_dtype,
+        mamba_ssm_stochastic_rounding) or config.torch_dtype
 
     from ..models.modeling_utils import get_model_config_recurrent_state_spec
     from .kv_cache.mamba_cache_manager.common import MambaRole
@@ -199,11 +200,15 @@ def validate_and_set_mamba_ssm_cache_dtype(
     quant_config = config.quant_config
     if hasattr(quant_config, "model_copy"):
         candidate_quant = quant_config.model_copy(
-            update={"mamba_ssm_cache_dtype": mamba_ssm_cache_dtype})
+            update={
+                "mamba_ssm_cache_dtype": mamba_ssm_cache_dtype,
+                "mamba_ssm_stochastic_rounding": mamba_ssm_stochastic_rounding,
+            })
     else:
         import copy
         candidate_quant = copy.copy(quant_config)
         candidate_quant.mamba_ssm_cache_dtype = mamba_ssm_cache_dtype
+        candidate_quant.mamba_ssm_stochastic_rounding = mamba_ssm_stochastic_rounding
 
     spec = get_model_config_recurrent_state_spec(config,
                                                  quant_config=candidate_quant)
