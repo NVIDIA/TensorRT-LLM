@@ -35,6 +35,7 @@ Includes:
 
 from __future__ import annotations
 
+import bisect
 import heapq
 import math
 import random
@@ -124,13 +125,13 @@ def _is_kv_balanced_request(req_item) -> bool:
     return scheduling_params is None or scheduling_params.attention_dp_rank is None
 
 
-def _is_context_only_request(req_item) -> bool:
+def _is_context_only_request(req_item: RequestQueueItem) -> bool:
     """A context-only (disaggregated prefill) request: it never joins a decode batch here."""
     request = req_item.request
     return request is not None and request.request_type == RequestType.REQUEST_TYPE_CONTEXT_ONLY
 
 
-def _has_child_requests(req_item) -> bool:
+def _has_child_requests(req_item: RequestQueueItem) -> bool:
     """A multi-return request whose parent and children expand onto the selected rank."""
     return bool(getattr(req_item, "child_req_ids", None))
 
@@ -331,12 +332,22 @@ class ADPRouter(ABC):
             is set, the kv_cache_manager has block reuse enabled and helix CP is
             off; otherwise a DefaultADPRouter.
         """
-        if attention_dp_config is None or not attention_dp_config.enable_cuda_graph_bucket_routing:
+        bucket_routing_requested = (
+            attention_dp_config is not None and attention_dp_config.enable_cuda_graph_bucket_routing
+        )
+        if not bucket_routing_requested:
             cuda_graph_batch_sizes = None
         if (
             attention_dp_config is not None
             and attention_dp_config.kv_cache_routing_conversation_affinity
         ):
+            if bucket_routing_requested:
+                logger.warning_once(
+                    "attention_dp_config.enable_cuda_graph_bucket_routing is True "
+                    "but inactive because kv_cache_routing_conversation_affinity "
+                    "takes precedence (using ConversationAwareADPRouter).",
+                    key="adp_router.bucket_routing.conversation_affinity",
+                )
             # Explicit conversation_id -> rank affinity. Independent of the KV
             # cache manager (works with or without block reuse, though it is
             # most beneficial with reuse on), so it is checked before the
@@ -372,10 +383,26 @@ class ADPRouter(ABC):
                     "supported with helix context parallelism; falling back to "
                     "load-based attention-DP routing."
                 )
-                return DefaultADPRouter(
+                router = DefaultADPRouter(
                     dist=dist,
                     has_seq_slot_headroom=has_seq_slot_headroom,
                     cuda_graph_batch_sizes=cuda_graph_batch_sizes,
+                )
+                if bucket_routing_requested and not router._cuda_graph_batch_sizes:
+                    logger.warning_once(
+                        "attention_dp_config.enable_cuda_graph_bucket_routing is True "
+                        "but inactive because no padded decode CUDA graph batch sizes "
+                        "are active (requires cuda_graph_config.enable_padding=True); "
+                        "falling back to token-first attention-DP routing.",
+                        key="adp_router.bucket_routing.no_padded_graphs",
+                    )
+                return router
+            if bucket_routing_requested:
+                logger.warning_once(
+                    "attention_dp_config.enable_cuda_graph_bucket_routing is True "
+                    "but inactive because enable_kv_cache_aware_routing takes "
+                    "precedence (using KVCacheAwareADPRouter).",
+                    key="adp_router.bucket_routing.kv_cache_aware",
                 )
             return KVCacheAwareADPRouter(
                 dist=dist,
@@ -389,7 +416,7 @@ class ADPRouter(ABC):
                 account_for_in_transfer=attention_dp_config.kv_cache_routing_account_for_in_transfer,
             )
 
-        return DefaultADPRouter(
+        router = DefaultADPRouter(
             dist=dist,
             has_seq_slot_headroom=has_seq_slot_headroom,
             kv_balanced_admission=(
@@ -398,6 +425,15 @@ class ADPRouter(ABC):
             kv_balanced_admission_planner=kv_balanced_admission_planner,
             cuda_graph_batch_sizes=cuda_graph_batch_sizes,
         )
+        if bucket_routing_requested and not router._cuda_graph_batch_sizes:
+            logger.warning_once(
+                "attention_dp_config.enable_cuda_graph_bucket_routing is True "
+                "but inactive because no padded decode CUDA graph batch sizes "
+                "are active (requires cuda_graph_config.enable_padding=True); "
+                "falling back to token-first attention-DP routing.",
+                key="adp_router.bucket_routing.no_padded_graphs",
+            )
+        return router
 
     @abstractmethod
     def create_rank_state(
@@ -750,12 +786,11 @@ class DefaultADPRouter(ADPRouter):
 
     def _graph_bucket(self, num_requests: int) -> int:
         """Smallest captured CUDA graph batch size >= ``num_requests`` (``num_requests`` above max; 0 if disabled)."""
-        if not self._cuda_graph_batch_sizes:
+        sizes = self._cuda_graph_batch_sizes
+        if not sizes:
             return 0
-        for bucket in self._cuda_graph_batch_sizes:
-            if num_requests <= bucket:
-                return bucket
-        return num_requests
+        idx = bisect.bisect_left(sizes, num_requests)
+        return sizes[idx] if idx < len(sizes) else num_requests
 
     def create_rank_state(
         self,
@@ -977,15 +1012,14 @@ class DefaultADPRouter(ADPRouter):
 
         for token_count, req_item in counted:
             val = heapq.heappop(all_ranks_new_requests_heap)
-            next_num_requests = val.num_requests + 1
-            val = val._replace(
-                graph_bucket=bucket(next_num_requests + 1),
-                num_tokens=val.num_tokens + token_count,
-                num_requests=next_num_requests,
-            )
-
             val.request_list.append(req_item)
-            if val.num_requests < expected_num_active_requests:
+            next_num_requests = val.num_requests + 1
+            if next_num_requests < expected_num_active_requests:
+                val = val._replace(
+                    graph_bucket=bucket(next_num_requests + 1),
+                    num_tokens=val.num_tokens + token_count,
+                    num_requests=next_num_requests,
+                )
                 heapq.heappush(all_ranks_new_requests_heap, val)
 
         for rank, reqs in all_ranks_new_scheduled_requests.items():

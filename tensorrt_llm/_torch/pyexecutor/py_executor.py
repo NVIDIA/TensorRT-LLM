@@ -991,7 +991,7 @@ def _without_batch_idx_first(requests: List[LlmRequest]) -> List[LlmRequest]:
 
 
 def _resolve_adp_cuda_graph_batch_sizes(
-    model_engine: ModelEngine, ) -> Optional[Tuple[int, ...]]:
+    model_engine: ModelEngine, ) -> tuple[int, ...] | None:
     """Decode CUDA graph batch sizes for ADP routing, or None.
 
     Only padded decode graphs round every ADP rank up to one captured size,

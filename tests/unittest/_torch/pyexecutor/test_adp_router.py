@@ -3041,51 +3041,104 @@ class TestDefaultADPRouterGraphBucket:
         assert captured == [expected_sizes]
 
     @pytest.mark.parametrize(
-        ("has_config", "padding_enabled", "batch_sizes", "expected_reason"),
+        ("config", "kv_reuse", "has_cp_helix", "batch_sizes", "expected_key"),
         [
-            (False, True, [4, 8, 16], "cuda_graph_config is None"),
-            (True, False, [4, 8, 16], "cuda_graph_config.enable_padding is False"),
-            (True, True, [], "cuda_graph_batch_sizes is empty"),
-            (True, True, [4, 8, 16], None),
-        ],
-        ids=["config_none", "padding_off", "empty_sizes", "active_no_warning"],
-    )
-    def test_py_executor_warns_when_bucket_routing_requested_without_padded_graphs(
-        self, monkeypatch, has_config, padding_enabled, batch_sizes, expected_reason
-    ):
-        from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_mod
-
-        warnings: list[str] = []
-        monkeypatch.setattr(
-            py_executor_mod.ADPRouter, "create", staticmethod(lambda **_: SimpleNamespace())
-        )
-        monkeypatch.setattr(py_executor_mod.logger, "warning", warnings.append)
-
-        dist = _mock_dist(tp_size=2)
-        dist.rank = 0
-        executor_stub = SimpleNamespace(
-            dist=dist,
-            kv_cache_manager=None,
-            llm_args=SimpleNamespace(
-                attention_dp_config=AttentionDpConfig(enable_cuda_graph_bucket_routing=True)
+            (
+                AttentionDpConfig(enable_cuda_graph_bucket_routing=True),
+                False,
+                False,
+                None,
+                "adp_router.bucket_routing.no_padded_graphs",
             ),
-            async_transfer_manager=None,
-        )
-        engine = SimpleNamespace(
-            enable_overlap_headroom=False,
-            cuda_graph_config=object() if has_config else None,
-            cuda_graph_padding_enabled=padding_enabled,
-            cuda_graph_batch_sizes=batch_sizes,
-            model=SimpleNamespace(),
-        )
+            (
+                AttentionDpConfig(enable_cuda_graph_bucket_routing=True),
+                False,
+                False,
+                [],
+                "adp_router.bucket_routing.no_padded_graphs",
+            ),
+            (
+                AttentionDpConfig(
+                    enable_cuda_graph_bucket_routing=True,
+                    kv_cache_routing_conversation_affinity=True,
+                ),
+                False,
+                False,
+                [8, 16],
+                "adp_router.bucket_routing.conversation_affinity",
+            ),
+            (
+                AttentionDpConfig(
+                    enable_cuda_graph_bucket_routing=True,
+                    enable_kv_cache_aware_routing=True,
+                ),
+                True,
+                False,
+                [8, 16],
+                "adp_router.bucket_routing.kv_cache_aware",
+            ),
+            (
+                AttentionDpConfig(
+                    enable_cuda_graph_bucket_routing=True,
+                    enable_kv_cache_aware_routing=True,
+                ),
+                True,
+                True,
+                None,
+                "adp_router.bucket_routing.no_padded_graphs",
+            ),
+            (
+                AttentionDpConfig(enable_cuda_graph_bucket_routing=True),
+                False,
+                False,
+                [8, 16],
+                None,
+            ),
+            (
+                AttentionDpConfig(enable_cuda_graph_bucket_routing=False),
+                False,
+                False,
+                None,
+                None,
+            ),
+        ],
+        ids=[
+            "no_padded_graphs_none",
+            "no_padded_graphs_empty",
+            "overridden_by_conversation_affinity",
+            "overridden_by_kv_cache_aware",
+            "helix_fallback_no_padded_graphs",
+            "active_no_warning",
+            "disabled_no_warning",
+        ],
+    )
+    def test_factory_warns_when_bucket_routing_requested_but_inactive(
+        self, monkeypatch, config, kv_reuse, has_cp_helix, batch_sizes, expected_key
+    ):
+        from tensorrt_llm._torch.pyexecutor.scheduler import adp_router as adp_router_mod
 
-        py_executor_mod.PyExecutor._create_adp_router(executor_stub, engine)
-        if expected_reason is None:
+        warnings: list[tuple[str, str]] = []
+
+        def fake_warning_once(msg, *, key):
+            warnings.append((msg, key))
+
+        monkeypatch.setattr(adp_router_mod.logger, "warning_once", fake_warning_once)
+
+        dist = _mock_dist(tp_size=2, has_cp_helix=has_cp_helix)
+        kv_mgr = SimpleNamespace(enable_block_reuse=True) if kv_reuse else None
+        ADPRouter.create(
+            dist=dist,
+            has_seq_slot_headroom=False,
+            kv_cache_manager=kv_mgr,
+            attention_dp_config=config,
+            cuda_graph_batch_sizes=batch_sizes,
+        )
+        if expected_key is None:
             assert warnings == []
         else:
             assert len(warnings) == 1
-            assert "enable_cuda_graph_bucket_routing" in warnings[0]
-            assert expected_reason in warnings[0]
+            assert warnings[0][1] == expected_key
+            assert "enable_cuda_graph_bucket_routing" in warnings[0][0]
 
     def test_bucket_first_returns_to_smaller_shared_bucket_after_busiest_rank_completes(self):
         """Keeping a second rank below the boundary lets the group drop from bucket 24 to 16."""
