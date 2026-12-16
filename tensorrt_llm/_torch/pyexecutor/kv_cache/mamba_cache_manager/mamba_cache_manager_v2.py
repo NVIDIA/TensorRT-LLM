@@ -619,6 +619,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                 (group,) = self.get_region_group_ids(name)
                 self._checkpoint_groups[int(group)] = policy
 
+    @override
     def _declare_regions(self) -> None:
         super()._declare_regions()
         if self._checkpoint_policies:
