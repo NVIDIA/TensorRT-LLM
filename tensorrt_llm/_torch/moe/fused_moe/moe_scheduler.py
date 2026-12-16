@@ -1603,8 +1603,8 @@ class FusedCommMoEScheduler(MoEScheduler):
        so peers can cross the in-kernel NVLink barrier.
     8. No external Communication.dispatch / Communication.combine.
     9. No multi-stream chunk overlap.
-    10. Reject a backend declaring ``input_requirement.run_moe_reuses_buffers``:
-        chunk outputs are kept, never copied, so such a backend would alias.
+    10. A chunk's output may alias workspace reused by the next launch. In a
+        multi-chunk forward, concatenate into the final tensor as chunks finish.
     11. A launch that reads the forward's live-row word (``moe/live_rows.py``;
         the MegaMoE CuteDSL route staging does, for kernels whose top-k reduce
         masks dropped routes) must cover the rank's whole forward, rows
@@ -1680,19 +1680,6 @@ class FusedCommMoEScheduler(MoEScheduler):
                 "quantization happens in backend.quantize_input."
             )
 
-        # ``run_moe_reuses_buffers`` is an external-comm promise today: this
-        # scheduler already runs its chunks on one stream, but ``_run_chunks``
-        # keeps the tensor each chunk returned, so a backend whose next call
-        # overwrites it would hand ``torch.cat`` the same storage num_chunks
-        # times -- the last chunk's rows, silently, for every chunk. Refuse the
-        # combination rather than honour half of it.
-        if self.moe.backend.input_requirement.run_moe_reuses_buffers:
-            raise NotImplementedError(
-                f"{type(self.moe.backend).__name__} declares "
-                "run_moe_reuses_buffers; the fused-comm (MegaMoE) scheduler "
-                "does not copy chunk outputs and cannot drive it."
-            )
-
         x_real, rl_real, input_ids_real, real_all_rank_num_tokens, ep_rank, had_meta = (
             self._strip_adp_padding(x, router_logits, input_ids, all_rank_num_tokens)
         )
@@ -1713,7 +1700,7 @@ class FusedCommMoEScheduler(MoEScheduler):
         # With more than one chunk, each chunk's launches cover part of the forward's rows.
         part = live_rows.part_of_the_forward() if num_chunks > 1 else contextlib.nullcontext()
         with part:
-            outputs = self._run_chunks(
+            output = self._run_chunks(
                 x_chunks,
                 rl_chunks,
                 input_ids_chunks,
@@ -1726,10 +1713,6 @@ class FusedCommMoEScheduler(MoEScheduler):
                 do_finalize=do_finalize,
                 routing_aux_chunks=routing_aux_chunks,
             )
-        if not outputs:
-            cast_dtype = output_dtype if output_dtype is not None else x.dtype
-            return x.new_empty((0, x.shape[1]), dtype=cast_dtype)
-        output = outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
         return self._as_rank_partial_if_reduced_externally(output)
 
     def _as_rank_partial_if_reduced_externally(self, output: torch.Tensor) -> torch.Tensor:
@@ -1828,10 +1811,10 @@ class FusedCommMoEScheduler(MoEScheduler):
         real_local = real_all_rank_num_tokens[ep_rank]
 
         max_real = max(real_all_rank_num_tokens) if real_all_rank_num_tokens else 0
-        num_chunks = max(
-            1,
-            (max_real + moe.moe_max_num_tokens - 1) // moe.moe_max_num_tokens,
-        )
+        # A fused workspace can hold fewer rows per rank than the configured MoE limit.
+        # Every peer must split against the same bound, including peers with no rows.
+        capacity = min(moe.moe_max_num_tokens, moe.backend.max_num_tokens)
+        num_chunks = max(1, (max_real + capacity - 1) // capacity)
 
         all_rank_chunk_size_list = [
             moe.split_chunk(v, num_chunks) for v in real_all_rank_num_tokens
@@ -1858,8 +1841,8 @@ class FusedCommMoEScheduler(MoEScheduler):
         output_dtype: Optional[torch.dtype],
         do_finalize: bool,
         routing_aux_chunks: Optional[List[torch.Tensor]] = None,
-    ) -> List[torch.Tensor]:
-        """Drive the per-chunk kernel launches, padding zero-token chunks.
+    ) -> torch.Tensor:
+        """Launch every chunk and assemble this rank's output in forward row order.
 
         Standard EPLB stage hooks and statistics AllReduce only fire at the
         (first|last) chunk of the (first|last) repeat, matching the
@@ -1871,8 +1854,8 @@ class FusedCommMoEScheduler(MoEScheduler):
         NVLink barrier (SymmBuffer collective) can synchronize.
         """
         moe = self.moe
-        outputs: List[torch.Tensor] = []
-        row_offset = 0  # Router Replay: first forward row of the current chunk
+        output: torch.Tensor | None = None
+        row_offset = 0  # First forward row of the current chunk.
         for idx_chunk in range(num_chunks):
             is_first_call = idx_chunk == 0 and moe.repeat_idx == 0
             is_last_call = idx_chunk == num_chunks - 1 and moe.repeat_idx == moe.repeat_count - 1
@@ -1895,8 +1878,7 @@ class FusedCommMoEScheduler(MoEScheduler):
                 [lst[idx_chunk] for lst in all_rank_chunk_size_list] if had_meta else None
             )
 
-            # Bracket the whole chunk, not ``run_moe``: overrides of ``_forward_chunk`` (e.g. the
-            # GLM Rubin direct stage) launch the kernel themselves on some ranks only.
+            # The profiling collectives must also run on ranks with no local rows.
             if moe.enable_dummy_allreduce:
                 moe.dummy_allreduce()
             out_chunk = self._forward_chunk(
@@ -1913,9 +1895,30 @@ class FusedCommMoEScheduler(MoEScheduler):
             )
             if moe.enable_dummy_allreduce:
                 moe.dummy_allreduce()
-            row_offset += x_chunk.shape[0]
-            outputs.append(out_chunk)
-        return outputs
+            if num_chunks == 1:
+                return out_chunk  # Includes backends' single-launch deferred top-k views.
+            chunk_rows = x_chunk.shape[0]
+            if out_chunk.ndim == 0 or out_chunk.shape[0] != chunk_rows:
+                raise RuntimeError(
+                    f"Fused-comm MoE chunk has {chunk_rows} rows, "
+                    f"but its output has shape {tuple(out_chunk.shape)}"
+                )
+            if output is None:
+                output = out_chunk.new_empty((x_real.shape[0], *out_chunk.shape[1:]))
+            elif (
+                out_chunk.shape[1:] != output.shape[1:]
+                or out_chunk.dtype != output.dtype
+                or out_chunk.device != output.device
+            ):
+                raise RuntimeError("Fused-comm MoE chunks must return the same output layout")
+            end = row_offset + chunk_rows
+            if chunk_rows:
+                # Concatenate into the final slice on this stream before the next launch can
+                # overwrite the bucket's result. No staging buffer or second concatenation.
+                output[row_offset:end].copy_(out_chunk)
+            row_offset = end
+        assert output is not None  # The lockstep layout always includes at least one launch.
+        return output
 
     def _may_fuse_route_quant(
         self, routing_aux: Optional[torch.Tensor], uses_replica_plan: Optional[bool] = None
