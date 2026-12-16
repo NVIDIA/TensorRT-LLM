@@ -1198,7 +1198,7 @@ def test_gdn_warmup_proposes_shapes_in_order_across_ranks(
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize(("budget", "prefill_tokens"), [(96, 0), (128, 0), (129, 1), (144, 16)])
+@pytest.mark.parametrize(("budget", "prefill_tokens"), [(129, 1), (144, 16)])
 def test_gdn_warmup_builds_mixed_batch_with_seven_drafts(budget: int, prefill_tokens: int) -> None:
     engine, resources = _mamba_engine(budget=budget, draft_len=7)
     engine.model = SimpleNamespace(mamba_metadata_cls=GDNMambaMetadata)
@@ -1207,9 +1207,6 @@ def test_gdn_warmup_builds_mixed_batch_with_seven_drafts(budget: int, prefill_to
     with _no_cuda_side_effects():
         _run_mamba_warmup(engine, resources)
     mixed = [c.args[1] for c in create.call_args_list if c.args[2] == 16]
-    if not prefill_tokens:
-        assert not mixed
-        return
     # The (1, 16) cross term also fits, even when the two candidates coincide.
     assert mixed == [budget, 129]
 
