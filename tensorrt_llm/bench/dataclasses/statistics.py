@@ -112,9 +112,17 @@ class PercentileStats(BaseModel):
         iterations so that longer requests, which run more decoding iterations,
         contribute proportionally. Percentiles, minimum and maximum are
         unaffected.
+
+        Percentiles use the nearest-rank method: the p-th percentile is the
+        ceil(p / 100 * n)-th smallest value.
         """
         length = len(values)
         sorted_values = sorted(values)
+
+        def nearest_rank(percent: int) -> Any:
+            # Integer ceiling division keeps the rank exact for every length.
+            return sorted_values[max(-(-length * percent // 100) - 1, 0)]
+
         if weights is not None:
             total_weight = sum(weights)
             average = (sum(w * v
@@ -124,10 +132,10 @@ class PercentileStats(BaseModel):
         else:
             average = float(sum(values)) / length
         return cls(
-            p50=sorted_values[int(length * 0.50)],
-            p90=sorted_values[int(length * 0.90)],
-            p95=sorted_values[int(length * 0.95)],
-            p99=sorted_values[int(length * 0.99)],
+            p50=nearest_rank(50),
+            p90=nearest_rank(90),
+            p95=nearest_rank(95),
+            p99=nearest_rank(99),
             average=average,
             minimum=min(values),
             maximum=max(values),
