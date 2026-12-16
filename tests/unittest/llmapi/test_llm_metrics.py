@@ -191,7 +191,7 @@ class TestRequestPerfMetrics:
                 update={"use_kv_cache_manager_v2": True}
             ),
             cuda_graph_config=None,
-            return_perf_metrics=False,
+            return_perf_metrics=True,
         ) as llm:
             # Warm up request-path threads outside the first test so threadleak
             # does not attribute startup threads to test_llm_perf_metrics, and
@@ -224,10 +224,9 @@ class TestRequestPerfMetrics:
         assert perf_metrics.last_iter == perf_metrics.iter
 
     def test_llm_prometheus(self, shared_llm: LLM) -> None:
-        # TPOT requires at least two generated tokens.
-        sampling_params = SamplingParams(
-            max_tokens=3, temperature=0, ignore_eos=True, return_perf_metrics=True
-        )
+        # TPOT requires at least two generated tokens; leave request return_perf_metrics at
+        # default so engine-level promotion from LLM(return_perf_metrics=True) is covered.
+        sampling_params = SamplingParams(max_tokens=3, temperature=0, ignore_eos=True)
         request_output = shared_llm.generate("Hello, my name is", sampling_params)
 
         assert len(request_output.outputs[0].token_ids) == 3
