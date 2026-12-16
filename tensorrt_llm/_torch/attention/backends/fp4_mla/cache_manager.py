@@ -83,11 +83,10 @@ def _require_fp4_mla_layout_hooks(manager_type: type) -> None:
 class Fp4MlaV2CacheLayoutPolicy(Fp4MlaLayoutHooks):
     """FP4 MLA storage policy for a KV cache manager V2 lifecycle.
 
-    K, K block scales, V scales, and optional packed V share one full-history
-    lifecycle. Each FP4 layer has a compact ``16 + max_rewind`` BF16 ring on its
-    own layer group. The standalone manager holds that group on a virtual layer. The HP role therefore follows V2
-    allocation, rewind, prefix, and disaggregated-transfer lifecycles without
-    storing BF16 values for the full sequence.
+    K, K block scales, V scales and optional packed V share one full-history lifecycle.
+    Each FP4 layer also keeps a BF16 ring of ``16 + max_rewind`` tokens.
+    Kimi K3 declares the required ring on the same layer as the latent.
+    The standalone manager uses a virtual layer for its private ring.
 
     ``Fp4MlaKVCacheManagerV2`` applies this policy directly for pure MLA
     models. Its block reuse claims only whole ``tokens_per_block`` prefixes,
