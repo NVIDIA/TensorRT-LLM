@@ -53,7 +53,9 @@ def test_late_response_after_terminate_is_dropped_without_keyerror():
     proxy = _make_proxy()
     proxy._results = {}  # terminate already finalized + popped this client_id
 
-    late = SimpleNamespace(client_id=999, has_error=False, result=SimpleNamespace(is_final=True))
+    late = SimpleNamespace(
+        client_id=999, has_error=lambda: False, result=SimpleNamespace(is_final=True)
+    )
     proxy.result_queue = _FakeResultQueue([late])
 
     # Must not raise KeyError; the dispatch loop stays alive (returns True).
@@ -70,7 +72,9 @@ def test_final_response_is_delivered_and_popped():
     queue = _RecordingQueue()
     proxy._results = {7: SimpleNamespace(queue=queue)}
 
-    resp = SimpleNamespace(client_id=7, has_error=False, result=SimpleNamespace(is_final=True))
+    resp = SimpleNamespace(
+        client_id=7, has_error=lambda: False, result=SimpleNamespace(is_final=True)
+    )
     proxy.result_queue = _FakeResultQueue([resp])
 
     assert proxy.dispatch_result_task() is True

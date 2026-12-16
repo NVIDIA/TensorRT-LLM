@@ -195,6 +195,15 @@ class WorkerProcessMonitor:
                         return identity
             return None
 
+    def is_monitoring_rank(self, rank: int) -> bool:
+        """Return True if ``rank`` is tracked by this monitor."""
+        with self._lock:
+            return (
+                rank in self._dead_identities
+                or any(identity.rank == rank for identity in self._pidfd_to_identity.values())
+                or any(identity.rank == rank for identity in self._procfs_identities)
+            )
+
     def close(self) -> None:
         """Close all process handles and reset the monitor."""
         with self._lock:

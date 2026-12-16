@@ -22,8 +22,9 @@ import time
 from concurrent.futures import Future
 from dataclasses import replace
 from pathlib import Path
-from queue import Queue
+from queue import Empty, Queue
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -62,6 +63,15 @@ pytestmark = pytest.mark.cpu_only
 
 class _Worker:
     await_response_task = worker_mod.GenerationExecutorWorker.await_response_task
+    supervised_config: Any = None
+    _hf_model_dir: Any = None
+    _tokenizer_dir: Any = None
+    _publisher_stop_timed_out: bool = False
+    rpc_server: Any = None
+    doing_shutdown: bool = False
+    start_profile: Any
+    stop_profile: Any
+    _shutdown_rank_local: Any
 
     def __init__(self, **kwargs):
         self.engine = SimpleNamespace(_num_embeddings=32)
@@ -172,17 +182,24 @@ def test_owner_shutdown_and_lane_zero(session, num_lanes, tmp_path, monkeypatch)
         with pytest.raises(ValueError, match="launcher"):
             GenerationExecutorFrontendProxy(dict(info, mode="classic"), frontend_id=0)
         proxy = GenerationExecutor.create(model_world_size=1, _supervised_attach_info=info)
+        assert isinstance(proxy, GenerationExecutorFrontendProxy)
         try:
             proxy._start_dispatch_threads()
+            assert proxy.dispatch_result_thread is not None
             assert proxy.dispatch_result_thread.is_alive()
             assert proxy._serve_engine_wire_mode == "strict"
+            assert proxy.request_queue is not None
+            assert proxy.result_queue is not None
             assert proxy.request_queue.socket.sndhwm == config.sndhwm
             assert proxy.result_queue.queue.socket.rcvhwm == config.rcvhwm
             assert proxy._proto_control_client is not None
             assert proxy.result_queue.queue._serve_engine_wire_strict
         finally:
             proxy.shutdown()
+        assert proxy.dispatch_result_thread is not None
         assert not proxy.dispatch_result_thread.is_alive()
+        assert proxy.request_queue is not None
+        assert proxy.result_queue is not None
         assert proxy.request_queue.socket is None
         assert proxy.result_queue.queue.socket is None
 
@@ -526,6 +543,95 @@ def test_private_directory_and_invalid_limits(tmp_path, monkeypatch):
     public.chmod(0o755)
     with pytest.raises(ValueError, match="private"):
         SupervisedEngineConfig.allocate(ipc_dir=str(public))
+    # Generated request-<12 hex> adds 21 bytes ("/request-" + 12 hex), so a
+    # private directory > 86 bytes exceeds Linux's 107-byte AF_UNIX limit.
+    pad_len = max(1, 94 - len(str(tmp_path.absolute())) - 1)
+    long_dir = tmp_path / ("d" * pad_len)
+    long_dir.mkdir(mode=0o700)
+    with pytest.raises(ValueError, match="107-byte"):
+        SupervisedEngineConfig.allocate(ipc_dir=str(long_dir))
+    nonexistent_long = tmp_path / ("n" * pad_len)
+    with pytest.raises(ValueError, match="107-byte"):
+        SupervisedEngineConfig.allocate(ipc_dir=str(nonexistent_long))
+    assert not nonexistent_long.exists()
+    other_dir = tmp_path / "other"
+    with pytest.raises(ValueError, match="ipc_dir"):
+        SupervisedEngineConfig(
+            ipc_dir=str(tmp_path / "engine"),
+            request_addr=f"ipc://{other_dir}/request",
+            result_addrs=(f"ipc://{tmp_path / 'engine'}/r0",),
+            control_addr=f"ipc://{tmp_path / 'engine'}/control",
+            owner_shutdown_addr=f"ipc://{tmp_path / 'engine'}/owner",
+            engine_epoch="123456789abc",
+            hmac_key=b"a",
+            rpc_hmac_key=b"b",
+            owner_hmac_key=b"c",
+        )
+    with pytest.raises(ValueError, match="absolute"):
+        SupervisedEngineConfig(
+            ipc_dir="relative_ipc_dir",
+            request_addr=f"ipc://{tmp_path / 'engine'}/request",
+            result_addrs=(f"ipc://{tmp_path / 'engine'}/r0",),
+            control_addr=f"ipc://{tmp_path / 'engine'}/control",
+            owner_shutdown_addr=f"ipc://{tmp_path / 'engine'}/owner",
+            engine_epoch="123456789abc",
+            hmac_key=b"a",
+            rpc_hmac_key=b"b",
+            owner_hmac_key=b"c",
+        )
+    with pytest.raises(ValueError, match="absolute"):
+        SupervisedEngineConfig(
+            ipc_dir=str(tmp_path / "engine"),
+            request_addr="ipc://relative_ipc_dir/request",
+            result_addrs=(f"ipc://{tmp_path / 'engine'}/r0",),
+            control_addr=f"ipc://{tmp_path / 'engine'}/control",
+            owner_shutdown_addr=f"ipc://{tmp_path / 'engine'}/owner",
+            engine_epoch="123456789abc",
+            hmac_key=b"a",
+            rpc_hmac_key=b"b",
+            owner_hmac_key=b"c",
+        )
+    base_attach = {
+        "mode": "supervised",
+        "lane_id": 0,
+        "engine_epoch": "123456789abc",
+        "model_world_size": 1,
+        "request_addr": "ipc://relative_ipc_dir/request",
+        "result_addrs": [f"ipc://{tmp_path / 'engine'}/r0"],
+        "hmac_key": b"a".hex(),
+        "control_addr": f"ipc://{tmp_path / 'engine'}/control",
+        "rpc_hmac_key": b"b".hex(),
+        "rcvhwm": 1,
+        "sndhwm": 1,
+        "bounded_send_timeout_ms": 100,
+    }
+    for bad_attach in (
+        base_attach,
+        dict(base_attach, dead_marker_path=""),
+        dict(base_attach, dead_marker_path="relative/engine_dead-123456789abc"),
+    ):
+        proxy = GenerationExecutorFrontendProxy.__new__(GenerationExecutorFrontendProxy)
+        with pytest.raises(ValueError, match="dead_marker_path"):
+            proxy.__init__(bad_attach, frontend_id=0)
+        # Partially initialized frontend proxy must tear down cleanly in __del__/shutdown.
+        proxy.shutdown()
+    # Valid absolute dead_marker_path (even with nonexistent parent dir) + later init failure
+    # must also tear down cleanly without AttributeError in shutdown()/__del__().
+    from tensorrt_llm.executor.postproc_worker import PostprocWorkerConfig
+    from tensorrt_llm.executor.zmq_wire import StrictProtoWireError
+
+    postproc_proxy = GenerationExecutorFrontendProxy.__new__(GenerationExecutorFrontendProxy)
+    with pytest.raises(StrictProtoWireError, match="postprocess"):
+        postproc_proxy.__init__(
+            dict(
+                base_attach,
+                request_addr=f"ipc://{tmp_path / 'missing_dir'}/request",
+                dead_marker_path=str(tmp_path / "missing_dir" / "engine_dead-123456789abc"),
+            ),
+            frontend_id=0,
+            postproc_worker_config=PostprocWorkerConfig(num_postprocess_workers=1),
+        )
+    postproc_proxy.shutdown()
 
 
 def test_shutdown_before_start(session):
@@ -539,15 +645,35 @@ def test_shutdown_before_start(session):
         controller.start()
 
 
-@pytest.mark.parametrize("stage", ["status", "pool", "ready"])
+@pytest.mark.parametrize(
+    "stage",
+    ["status", "pool", "pool_blocked", "submit", "submit_locked", "submit_error", "ready"],
+)
 def test_cancel_startup(session, monkeypatch, stage):
     entered = threading.Event()
-    controller = EngineController(mpi_session=session if stage == "ready" else None)
+    release_pool = threading.Event()
+    pool_closed = threading.Event()
+    release_submit = threading.Event()
+    abort_entered = threading.Event()
+    release_abort = threading.Event()
+    submit_aborted = threading.Event()
+    is_submit_stage = stage in ("submit", "submit_locked", "submit_error")
+    controller = EngineController(
+        mpi_session=session if (is_submit_stage or stage == "ready") else None,
+        shutdown_timeout_s=0.15 if stage == "submit_locked" else 1.0,
+    )
 
     def create_pool(**kwargs):
         entered.set()
+        if stage == "pool_blocked":
+            # Intentionally ignore controller._stop so pool creation stays blocked past shutdown.
+            assert release_pool.wait(5)
+            return session
         assert controller._stop.wait(3)
         return session
+
+    if stage in ("pool", "pool_blocked"):
+        session.shutdown = Mock(side_effect=lambda **kwargs: pool_closed.set())
 
     pool = Mock(side_effect=create_pool)
     monkeypatch.setattr(controller_mod, "MpiPoolSession", pool)
@@ -566,7 +692,66 @@ def test_cancel_startup(session, monkeypatch, stage):
 
     monkeypatch.setattr(controller_mod, "IpcQueue", create_status)
     status.poll.side_effect = poll
-    session.submit = Mock(return_value=[Future()])
+    if is_submit_stage:
+        abort_calls = 0
+        in_abort = 0
+        concurrent_abort = False
+        submit_returned = threading.Event()
+        abort_saw_submit_returned: list[bool] = []
+        shared_lock = threading.Lock()
+
+        def blocking_submit(*args, **kwargs):
+            if stage == "submit_locked":
+                with shared_lock:
+                    entered.set()
+                    assert release_submit.wait(5)
+                submit_returned.set()
+                return [Future()]
+            entered.set()
+            # Intentionally ignore controller._stop so submit stays blocked past shutdown.
+            assert release_submit.wait(5)
+            submit_returned.set()
+            if stage == "submit_error":
+                raise RuntimeError("partial mpi submit failed")
+            return [Future()]
+
+        abort_state_lock = threading.Lock()
+        second_abort_entered = threading.Event()
+
+        def record_abort(*args, **kwargs):
+            nonlocal abort_calls, in_abort, concurrent_abort
+            if stage == "submit_locked":
+                # Check concurrent entry BEFORE acquiring shared_lock so this test
+                # actually verifies EngineController._session_teardown_lock.
+                with abort_state_lock:
+                    if in_abort != 0:
+                        concurrent_abort = True
+                        second_abort_entered.set()
+                    in_abort += 1
+                try:
+                    with shared_lock:
+                        with abort_state_lock:
+                            abort_calls += 1
+                            call_num = abort_calls
+                            abort_saw_submit_returned.append(submit_returned.is_set())
+                        if call_num == 1:
+                            abort_entered.set()
+                            assert release_abort.wait(5)
+                        elif call_num >= 2:
+                            submit_aborted.set()
+                finally:
+                    with abort_state_lock:
+                        in_abort -= 1
+                return
+            abort_calls += 1
+            abort_saw_submit_returned.append(submit_returned.is_set())
+            if abort_calls >= 2:
+                submit_aborted.set()
+
+        session.submit = Mock(side_effect=blocking_submit)
+        session.shutdown_abort = Mock(side_effect=record_abort)
+    else:
+        session.submit = Mock(return_value=[Future()])
     errors = Queue()
 
     def start():
@@ -578,23 +763,67 @@ def test_cancel_startup(session, monkeypatch, stage):
     starter = threading.Thread(target=start, daemon=True)
     starter.start()
     assert entered.wait(3)
-    controller.shutdown()
-    starter.join(timeout=2)
-    assert not starter.is_alive()
-    assert "cancelled" in str(errors.get_nowait())
-    status.close.assert_called_once()
-    if stage == "pool":
-        pool.assert_called_once()
-        session.shutdown.assert_called_once()
-    else:
-        pool.assert_not_called()
-    if stage == "ready":
-        session.submit.assert_called_once()
-        session.shutdown_abort.assert_called_once()
-    else:
-        session.submit.assert_not_called()
-    assert controller._monitor is None
-    assert not Path(controller.config.ipc_dir).exists()
+    try:
+        t0 = time.monotonic()
+        controller.shutdown()
+        shutdown_elapsed = time.monotonic() - t0
+        starter.join(timeout=2)
+        assert not starter.is_alive()
+        assert "cancelled" in str(errors.get_nowait())
+        status.close.assert_called_once()
+        if stage == "pool":
+            pool.assert_called_once()
+            assert pool_closed.wait(3)
+            session.shutdown.assert_called_once_with(wait=False)
+        elif stage == "pool_blocked":
+            pool.assert_called_once()
+            assert shutdown_elapsed < 1.5
+            release_pool.set()
+            assert pool_closed.wait(3)
+            session.shutdown.assert_called_once_with(wait=False)
+        else:
+            pool.assert_not_called()
+        if stage == "submit_locked":
+            session.submit.assert_called_once()
+            assert shutdown_elapsed < 1.5
+            release_submit.set()
+            assert abort_entered.wait(3)
+            # Wait until _run_submit has published _submit_done and reached the
+            # _session_teardown_lock contention point before releasing abort 1,
+            # so removing _session_teardown_lock deterministically triggers
+            # second_abort_entered / concurrent_abort.
+            with controller._condition:
+                assert controller._condition.wait_for(lambda: controller._submit_done, timeout=3)
+            assert not second_abort_entered.wait(timeout=0.05)
+            # Release the first abort so the serialized post-submit abort can proceed.
+            release_abort.set()
+            assert submit_aborted.wait(3)
+            assert controller._submit_thread is not None
+            controller._submit_thread.join(timeout=3)
+            assert not controller._submit_thread.is_alive()
+            assert not concurrent_abort
+            assert session.shutdown_abort.call_count == 2
+            assert abort_saw_submit_returned[-1] is True
+        elif stage in ("submit", "submit_error"):
+            session.submit.assert_called_once()
+            assert session.shutdown_abort.call_count == 1
+            release_submit.set()
+            assert submit_aborted.wait(3)
+            assert controller._submit_thread is not None
+            controller._submit_thread.join(timeout=3)
+            assert not controller._submit_thread.is_alive()
+            assert session.shutdown_abort.call_count == 2
+        elif stage == "ready":
+            session.submit.assert_called_once()
+            session.shutdown_abort.assert_called_once()
+        else:
+            session.submit.assert_not_called()
+        assert controller._monitor is None
+        assert not Path(controller.config.ipc_dir).exists()
+    finally:
+        release_pool.set()
+        release_submit.set()
+        release_abort.set()
 
 
 def test_startup_timeout(session, monkeypatch):
@@ -626,17 +855,33 @@ def test_startup_resource_failure(session, monkeypatch, stage):
     )
     monkeypatch.setattr(controller_mod, "MpiPoolSession", Mock(side_effect=error))
     session.submit = Mock(return_value=[Future()], side_effect=error if stage == "submit" else None)
-    monkeypatch.setattr(controller, "_wait_ready", Mock())
-    monkeypatch.setattr(threading.Thread, "start", Mock(side_effect=error))
+    wait_ready = Mock()
+    monkeypatch.setattr(controller, "_wait_ready", wait_ready)
+    real_thread_start = threading.Thread.start
+
+    def fail_monitor_start(thread_self):
+        if stage == "monitor" and thread_self.name == "engine_monitor":
+            raise error
+        return real_thread_start(thread_self)
+
+    monkeypatch.setattr(threading.Thread, "start", fail_monitor_start)
     with pytest.raises(RuntimeError, match=f"failed {stage}"):
         controller.start()
     controller.shutdown()
     if stage != "status":
         status.close.assert_called_once()
     if stage == "status":
+        session.submit.assert_not_called()
         session.shutdown.assert_called_once()
-    elif stage != "pool":
+    elif stage == "pool":
+        session.submit.assert_not_called()
+    else:
+        session.submit.assert_called_once()
         session.shutdown_abort.assert_called_once()
+    if stage == "monitor":
+        wait_ready.assert_called_once()
+    else:
+        wait_ready.assert_not_called()
     assert controller._monitor is None
     assert not Path(controller.config.ipc_dir).exists()
 
@@ -978,11 +1223,17 @@ def test_attached_pre_shutdown_waits_for_inflight_submit_before_abort():
     submit_thread.start()
     assert entered_send.wait(5)
 
+    entered_wait = threading.Event()
+    real_wait_inflight = proxy._wait_inflight_submits
+
+    def wait_inflight_with_signal(timeout: float = 5.0) -> None:
+        entered_wait.set()
+        real_wait_inflight(timeout=5.0)
+
+    proxy._wait_inflight_submits = wait_inflight_with_signal
     shutdown_thread = threading.Thread(target=proxy.pre_shutdown)
     shutdown_thread.start()
-    deadline = time.monotonic() + 2.0
-    while not proxy.doing_shutdown and time.monotonic() < deadline:
-        time.sleep(0.005)
+    assert entered_wait.wait(5)
     assert proxy.doing_shutdown
     assert sent_events == []
 
@@ -1102,8 +1353,11 @@ def test_nonleader_process_death_does_not_mask_rank_zero_death():
         capture_worker_process_identity,
     )
 
-    rank0 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.15)"])
-    rank1 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.02)"])
+    rank0 = subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.read()"],
+        stdin=subprocess.PIPE,
+    )
+    rank1 = subprocess.Popen([sys.executable, "-c", "pass"])
     monitor = WorkerProcessMonitor()
     try:
         monitor.register(
@@ -1116,10 +1370,1826 @@ def test_nonleader_process_death_does_not_mask_rank_zero_death():
         first_dead = monitor.find_dead_worker()
         assert first_dead is not None and first_dead.rank == 1
         assert monitor.find_dead_worker(rank=0) is None
+        assert rank0.stdin is not None
+        rank0.stdin.close()
         rank0.wait(timeout=5)
         dead_rank0 = monitor.find_dead_worker(rank=0)
         assert dead_rank0 is not None and dead_rank0.rank == 0
     finally:
         monitor.close()
-        rank0.wait(timeout=5)
-        rank1.wait(timeout=5)
+        if rank0.stdin is not None and not rank0.stdin.closed:
+            rank0.stdin.close()
+        for proc in (rank0, rank1):
+            if proc.poll() is None:
+                proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+
+
+def test_watch_preserves_one_shot_worker_error_during_shutdown(session):
+    real_submit = session.submit
+    rank0_futures: list[Future] = []
+
+    def submit_no_futures(task, **kwargs):
+        rank0_futures.extend(real_submit(task, **kwargs))
+        return []
+
+    inject_fault = threading.Event()
+    read_error = threading.Event()
+    release_watch = threading.Event()
+    delivered = False
+
+    def one_shot_check():
+        nonlocal delivered
+        if not inject_fault.is_set() or threading.current_thread().name != "engine_monitor":
+            return None
+        if delivered:
+            return None
+        delivered = True
+        read_error.set()
+        assert release_watch.wait(5)
+        return RuntimeError("remote rank 1 died")
+
+    session.submit = Mock(side_effect=submit_no_futures)
+    session.check_worker_error = Mock(side_effect=one_shot_check)
+    death_callbacks: list[BaseException] = []
+    controller = EngineController(
+        mpi_session=session,
+        model_world_size=1,
+        shutdown_timeout_s=2.0,
+        on_worker_death=death_callbacks.append,
+    )
+    controller.start(worker_cls=_Worker)
+    try:
+        inject_fault.set()
+        assert read_error.wait(5)
+        shutdown_thread = threading.Thread(target=controller.shutdown)
+        shutdown_thread.start()
+        assert controller._stop.wait(5)
+        release_watch.set()
+        shutdown_thread.join(timeout=5)
+        assert not shutdown_thread.is_alive()
+    finally:
+        release_watch.set()
+    rank0_futures[0].result(timeout=5)
+    assert controller._owner_ack_received
+    assert isinstance(controller.failure, RuntimeError)
+    assert "remote rank 1 died" in str(controller.failure)
+    assert death_callbacks == []
+    session.shutdown_abort.assert_called_once()
+    session.shutdown.assert_not_called()
+    assert not Path(controller.config.ipc_dir).exists()
+
+
+def test_leader_only_wait_reads_queued_ack_after_futures_complete(session):
+    from queue import Empty
+
+    controller = EngineController(mpi_session=session, shutdown_timeout_s=2.0)
+    future: Future = Future()
+    controller.mpi_futures = [future]
+    hmac_key = controller.config.owner_hmac_key
+    valid_ack = SimpleNamespace(data=pack_raw_frame(ChannelTag.SHUTDOWN_SENTINEL, 1, b"", hmac_key))
+    owner = Mock(hmac_key=hmac_key)
+    calls = 0
+
+    def fake_get(timeout=None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            # Worker sends ACK and completes its MPI future right as the poll times out.
+            future.set_result(None)
+            raise Empty()
+        assert timeout == 0
+        return valid_ack
+
+    owner.get.side_effect = fake_get
+    controller._wait_for_exit(time.monotonic() + 2.0, owner, leader_only=True)
+    assert controller._owner_ack_received
+    assert calls == 2
+
+    controller_no_ack = EngineController(mpi_session=session, shutdown_timeout_s=2.0)
+    done_future: Future = Future()
+    done_future.set_result(None)
+    controller_no_ack.mpi_futures = [done_future]
+    empty_owner = Mock(hmac_key=hmac_key)
+    empty_owner.get.side_effect = Empty()
+    with pytest.raises(RuntimeError, match="without owner shutdown ACK"):
+        controller_no_ack._wait_for_exit(time.monotonic() + 2.0, empty_owner, leader_only=True)
+
+    controller_bad_ack = EngineController(mpi_session=session, shutdown_timeout_s=2.0)
+    controller_bad_ack.mpi_futures = [done_future]
+    bad_owner = Mock(hmac_key=hmac_key)
+    bad_owner.get.return_value = SimpleNamespace(
+        data=pack_raw_frame(ChannelTag.SHUTDOWN_SENTINEL, 0, b"", hmac_key)
+    )
+    with pytest.raises(StrictProtoWireError, match="Invalid owner shutdown ACK"):
+        controller_bad_ack._wait_for_exit(time.monotonic() + 2.0, bad_owner, leader_only=True)
+
+
+def test_attached_frontend_fails_pending_request_on_abrupt_rank_zero_loss(session):
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.executor.utils import EngineDeadError
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    rank0_futures: list[Future] = []
+    worker_threads: list[threading.Thread] = []
+
+    def submit_with_abrupt_loss(task, **kwargs):
+        future: Future = Future()
+
+        def run():
+            try:
+                result = task(**kwargs)
+            except BaseException as exc:  # noqa: BLE001
+                if not future.done():
+                    future.set_exception(exc)
+            else:
+                if not future.done():
+                    future.set_result(result)
+
+        thread = threading.Thread(target=run, daemon=True)
+        worker_threads.append(thread)
+        thread.start()
+        rank0_futures.append(future)
+        return [future]
+
+    session.submit = Mock(side_effect=submit_with_abrupt_loss)
+    controller = EngineController(mpi_session=session, shutdown_timeout_s=2.0)
+    received = threading.Event()
+
+    class _NoReplyWorker(_Worker):
+        def submit(self, request):
+            received.set()
+            return None
+
+    controller.start(worker_cls=Mock(return_value=_NoReplyWorker()))
+    info = controller.build_attach_info(0)
+    proxy = GenerationExecutor.create(model_world_size=1, _supervised_attach_info=info)
+    assert isinstance(proxy, GenerationExecutorFrontendProxy)
+    try:
+        assert proxy.check_health() is True
+        request = GenerationRequest(prompt_token_ids=[1, 2, 3], sampling_params=SamplingParams())
+        pending = proxy.submit(request)
+        assert received.wait(5)
+        # Simulate abrupt rank-0 death without sending any terminal response or sentinel frame.
+        rank0_futures[0].set_exception(RuntimeError("rank 0 killed abruptly"))
+        with pytest.raises(EngineDeadError):
+            pending.result(timeout=5)
+        assert proxy.check_health() is False
+    finally:
+        try:
+            proxy.shutdown()
+            # Because rank0_futures[0] was manually failed to emulate an abrupt kill,
+            # send the owner stop sentinel and wait for the owner ACK so the in-process
+            # worker thread exits reliably before joining.
+            owner = IpcQueue(
+                (controller.config.owner_shutdown_addr, controller.config.owner_hmac_key),
+                is_server=False,
+                socket_type=zmq.DEALER,
+                socket_options={zmq.LINGER: 1000},
+                serve_engine_wire_strict=True,
+            )
+            try:
+                assert controller_mod.send_shutdown_sentinel(owner, strict=True, timeout_ms=1000)
+                assert controller._try_read_owner_ack(owner, timeout=2.0)
+            finally:
+                owner.close()
+            for thread in worker_threads:
+                thread.join(timeout=5)
+                assert not thread.is_alive()
+        finally:
+            controller.shutdown()
+
+
+def test_supervised_frontend_bounds_request_backlog_and_send_timeout(tmp_path):
+    from tensorrt_llm.executor.ipc import RawServeEngineFrame
+    from tensorrt_llm.executor.utils import EngineDeadError
+    from tensorrt_llm.llmapi.engine_client.proxy import _RequestSender
+
+    hmac_key = b"k" * 32
+    addr = f"ipc://{tmp_path}/stalled-req"
+    # Bind a PULL socket and deliberately stop consuming so SNDHWM fills up.
+    pull = IpcQueue(
+        (addr, hmac_key),
+        is_server=True,
+        socket_type=zmq.PULL,
+        socket_options={zmq.RCVHWM: 1},
+        serve_engine_wire_strict=True,
+    )
+    push = IpcQueue(
+        (addr, hmac_key),
+        is_server=False,
+        socket_type=zmq.PUSH,
+        socket_options={zmq.SNDHWM: 1, zmq.LINGER: 0},
+        serve_engine_wire_strict=True,
+    )
+    error_queue: Queue = Queue()
+    timeout_notifications: list[TimeoutError] = []
+    sender = _RequestSender(
+        push,
+        error_queue,
+        serve_engine_wire_mode="strict",
+        batch_requests=False,
+        max_pending=2,
+        send_timeout_ms=100,
+        on_send_timeout=timeout_notifications.append,
+    )
+    try:
+        payload = pack_raw_frame(ChannelTag.CLIENT_MESSAGE, 0, b"x" * 262144, hmac_key)
+        dropped_count = 0
+
+        def on_drop() -> None:
+            nonlocal dropped_count
+            dropped_count += 1
+
+        rejected_submissions = 0
+        deadline = time.monotonic() + 5.0
+        while sender.is_alive() or rejected_submissions == 0:
+            assert time.monotonic() < deadline
+            accepted = sender.send(
+                RawServeEngineFrame(payload),
+                on_drop=on_drop,
+                is_submission=True,
+            )
+            if not accepted:
+                rejected_submissions += 1
+                with sender._cond:
+                    assert len(sender._pending) <= 4
+                if sender.is_alive():
+                    time.sleep(0.005)
+            if not sender.is_alive() and rejected_submissions > 0:
+                break
+        assert rejected_submissions > 0
+        assert dropped_count >= rejected_submissions
+        assert not sender.is_alive()
+        err = error_queue.get(timeout=2)
+        assert isinstance(err, TimeoutError)
+        assert len(timeout_notifications) == 1
+        assert timeout_notifications[0] is err
+    finally:
+        sender.close(timeout=2.0)
+        push.close()
+        pull.close()
+
+    # Deterministic check: total queue is bounded at 2 * max_pending (reserving cancel
+    # capacity above max_pending) and duplicate cancels coalesce in place.
+    entered_send = threading.Event()
+    release_send = threading.Event()
+
+    class _BlockingQueue:
+        def send_raw_noblock(self, data, *, timeout_ms=None):
+            entered_send.set()
+            assert release_send.wait(5)
+            return True
+
+    ctrl_sender = _RequestSender(
+        _BlockingQueue(),  # type: ignore[arg-type]
+        Queue(),
+        serve_engine_wire_mode="strict",
+        batch_requests=False,
+        max_pending=2,
+        send_timeout_ms=5000,
+    )
+    try:
+        frame = RawServeEngineFrame(b"frame")
+        assert ctrl_sender.send(frame, is_submission=True) is True
+        assert entered_send.wait(5)
+        assert ctrl_sender.send(frame, is_submission=True) is True
+        assert ctrl_sender.send(frame, is_submission=True) is True
+        assert ctrl_sender.send(frame, is_submission=True) is False
+        # Cancel band still accepts 2 distinct cancels and coalesces duplicates.
+        assert ctrl_sender.send(frame, is_submission=False, dedup_key=("cancel", 42)) is True
+        assert ctrl_sender.send(frame, is_submission=False, dedup_key=("cancel", 42)) is True
+        assert ctrl_sender.send(frame, is_submission=False, dedup_key=("cancel", 43)) is True
+        assert ctrl_sender.send(frame, is_submission=False, dedup_key=("cancel", 44)) is False
+        with ctrl_sender._cond:
+            assert len(ctrl_sender._pending) == 4
+    finally:
+        release_send.set()
+        ctrl_sender.close(timeout=2.0)
+
+    # Verify _handle_send_timeout wakes pending GenerationResults immediately without
+    # requiring check_health(), and that supervised local background errors (both send
+    # timeouts and non-timeout exceptions like StrictProtoWireError) preserve live SHM.
+    from tensorrt_llm.executor.utils import supervised_request_shm_token
+    from tensorrt_llm.executor.zmq_wire.transport import ENGINE_DEAD_SENTINEL_SUB_TAG
+    from tensorrt_llm.llmapi.engine_client.proxy import _RequestSendTimeoutError
+    from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_decode_raw_frame
+
+    # Normal per-lane shutdown sentinels must never collide with ENGINE_DEAD_SENTINEL_SUB_TAG.
+    hmac_key = b"k" * 32
+    for lane_id in (0, 1, 2, 3, 7):
+        normal_shutdown = pack_raw_frame(ChannelTag.SHUTDOWN_SENTINEL, lane_id, b"", hmac_key)
+        assert proxy_decode_raw_frame(normal_shutdown, hmac_key, frontend_id=lane_id) is None
+    unknown_dead = pack_raw_frame(
+        ChannelTag.SHUTDOWN_SENTINEL, ENGINE_DEAD_SENTINEL_SUB_TAG, b"", hmac_key
+    )
+    assert proxy_decode_raw_frame(unknown_dead, hmac_key, frontend_id=0) is None
+    unavail_frame = pack_raw_frame(
+        ChannelTag.SHUTDOWN_SENTINEL,
+        ENGINE_DEAD_SENTINEL_SUB_TAG,
+        b"unavailable:rank 1 died",
+        hmac_key,
+    )
+    with pytest.raises(EngineDeadError) as exc_unavail:
+        proxy_decode_raw_frame(unavail_frame, hmac_key, frontend_id=0)
+    assert getattr(exc_unavail.value, "_leader_confirmed_dead", None) is False
+    leader_dead_frame = pack_raw_frame(
+        ChannelTag.SHUTDOWN_SENTINEL,
+        ENGINE_DEAD_SENTINEL_SUB_TAG,
+        b"leader_dead:rank 0 exited",
+        hmac_key,
+    )
+    with pytest.raises(EngineDeadError) as exc_leader:
+        proxy_decode_raw_frame(leader_dead_frame, hmac_key, frontend_id=0)
+    assert getattr(exc_leader.value, "_leader_confirmed_dead", None) is True
+
+    fake_proxy = GenerationExecutorFrontendProxy.__new__(GenerationExecutorFrontendProxy)
+    fake_proxy._is_supervised = True
+    fake_proxy._engine_dead = False
+    fake_proxy._worker_confirmed_dead = False
+    fake_proxy._supervised_dead_marker_level = 0
+    fake_proxy._fatal_error = None
+    fake_proxy._frontend_postproc_pool = None
+    fake_proxy._admission_lock = threading.Lock()
+    fake_proxy._error_queue = Queue()
+    fake_proxy.doing_shutdown = False
+    fake_proxy.shutdown = Mock()
+    fake_proxy.pre_shutdown = Mock()
+    fake_proxy._frontend_id = 0
+    fake_proxy._wire_session_key = object()
+    fake_proxy._wire_decode_logged_handles = set()
+    result_queue: Queue = Queue()
+    fake_proxy._results = {1: SimpleNamespace(queue=result_queue)}
+    cleanup_mock = Mock()
+    fake_proxy._cleanup_proxy_pending_shm = cleanup_mock
+    timeout_err = _RequestSendTimeoutError("backpressure timeout")
+    fake_proxy._error_queue.put_nowait(timeout_err)
+    fake_proxy._handle_send_timeout(timeout_err)
+    woke = result_queue.get(timeout=1)
+    assert isinstance(woke, EngineDeadError)
+    assert isinstance(woke.root_cause, TimeoutError)
+    cleanup_mock.assert_not_called()
+    assert fake_proxy._worker_confirmed_dead is False
+    # Consuming _error_queue via _handle_background_error must still preserve live SHM.
+    with pytest.raises(TimeoutError, match="backpressure timeout"):
+        fake_proxy._handle_background_error()
+    cleanup_mock.assert_not_called()
+    assert fake_proxy._worker_confirmed_dead is False
+
+    # Non-timeout local background errors on a supervised frontend must also preserve SHM.
+    local_err_proxy = GenerationExecutorFrontendProxy.__new__(GenerationExecutorFrontendProxy)
+    local_err_proxy._is_supervised = True
+    local_err_proxy._engine_dead = False
+    local_err_proxy._worker_confirmed_dead = False
+    local_err_proxy._fatal_error = None
+    local_err_proxy._frontend_postproc_pool = None
+    local_err_proxy._admission_lock = threading.Lock()
+    local_err_proxy._error_queue = Queue()
+    local_err_proxy.doing_shutdown = False
+    local_err_proxy.pre_shutdown = Mock()
+    local_err_queue: Queue = Queue()
+    local_err_proxy._results = {1: SimpleNamespace(queue=local_err_queue)}
+    local_cleanup = Mock()
+    local_err_proxy._cleanup_proxy_pending_shm = local_cleanup
+    local_err_proxy._error_queue.put_nowait(StrictProtoWireError("decode failure"))
+    assert local_err_proxy._drain_error_queue() is True
+    assert isinstance(local_err_queue.get(timeout=1), EngineDeadError)
+    local_cleanup.assert_not_called()
+    assert local_err_proxy._worker_confirmed_dead is False
+
+    # Two-phase unavailable -> leader_dead through real dispatch_result_task() + check_health().
+    marker = tmp_path / "engine_dead-test"
+    marker.write_text("unavailable:rank 1 died", encoding="utf-8")
+    fake_proxy._engine_dead_marker = marker
+    empty_lane = SimpleNamespace(
+        get=Mock(side_effect=Empty),
+        queue=SimpleNamespace(hmac_key=hmac_key),
+    )
+    fake_proxy.result_queue = empty_lane
+    # Dispatcher stays alive on unavailable: so it can consume a subsequent leader_dead:.
+    assert fake_proxy.dispatch_result_task() is True
+    cleanup_mock.assert_not_called()
+    assert fake_proxy._worker_confirmed_dead is False
+    # check_health() also observes the marker upgrade even though _fatal_error is already set.
+    marker.write_text("leader_dead:rank 0 exited", encoding="utf-8")
+    assert fake_proxy.check_health() is False
+    cleanup_mock.assert_called_once()
+    assert fake_proxy._worker_confirmed_dead is True
+    assert fake_proxy.dispatch_result_task() is False
+
+    # Verify real frame upgrade path: unavailable frame keeps dispatcher running; leader_dead stops it.
+    frame_proxy = GenerationExecutorFrontendProxy.__new__(GenerationExecutorFrontendProxy)
+    frame_proxy._is_supervised = True
+    frame_proxy._engine_dead = False
+    frame_proxy._worker_confirmed_dead = False
+    frame_proxy._supervised_dead_marker_level = 0
+    frame_proxy._engine_dead_marker = None
+    frame_proxy._fatal_error = None
+    frame_proxy._frontend_postproc_pool = None
+    frame_proxy._admission_lock = threading.Lock()
+    frame_proxy._error_queue = Queue()
+    frame_proxy.doing_shutdown = False
+    frame_proxy._frontend_id = 0
+    frame_proxy._wire_session_key = object()
+    frame_proxy._wire_decode_logged_handles = set()
+    frame_res_q: Queue = Queue()
+    frame_proxy._results = {1: SimpleNamespace(queue=frame_res_q)}
+    frame_cleanup = Mock()
+    frame_proxy._cleanup_proxy_pending_shm = frame_cleanup
+    frames_iter = iter([RawServeEngineFrame(unavail_frame), RawServeEngineFrame(leader_dead_frame)])
+    frame_proxy.result_queue = SimpleNamespace(
+        get=Mock(side_effect=lambda timeout=None: next(frames_iter)),
+        queue=SimpleNamespace(hmac_key=hmac_key),
+    )
+    assert frame_proxy.dispatch_result_task() is True
+    assert isinstance(frame_res_q.get(timeout=1), EngineDeadError)
+    frame_cleanup.assert_not_called()
+    assert frame_proxy._worker_confirmed_dead is False
+    assert frame_proxy.dispatch_result_task() is False
+    frame_cleanup.assert_called_once()
+    assert frame_proxy._worker_confirmed_dead is True
+
+    # Also verify removed ipc_dir (controller tore down & deleted marker before dispatcher
+    # polled, including after abandon() while rank 0 may still be alive) wakes pending
+    # results and stops polling WITHOUT marking rank 0 dead or unlinking queued request SHM.
+    gone_dir = tmp_path / "gone_ipc_dir"
+    gone_proxy = GenerationExecutorFrontendProxy.__new__(GenerationExecutorFrontendProxy)
+    gone_proxy._is_supervised = True
+    gone_proxy._engine_dead = False
+    gone_proxy._worker_confirmed_dead = False
+    gone_proxy._supervised_dead_marker_level = 0
+    gone_proxy._ipc_dir_removed = False
+    gone_proxy._engine_dead_marker = gone_dir / "engine_dead-gone"
+    gone_proxy._fatal_error = None
+    gone_proxy._frontend_postproc_pool = None
+    gone_proxy._admission_lock = threading.Lock()
+    gone_proxy._error_queue = Queue()
+    gone_proxy.doing_shutdown = False
+    gone_res_q: Queue = Queue()
+    gone_proxy._results = {1: SimpleNamespace(queue=gone_res_q)}
+    gone_cleanup = Mock()
+    gone_proxy._cleanup_proxy_pending_shm = gone_cleanup
+    gone_proxy.result_queue = empty_lane
+    assert gone_proxy.dispatch_result_task() is False
+    gone_err = gone_res_q.get(timeout=1)
+    assert isinstance(gone_err, EngineDeadError)
+    assert "IPC directory removed" in str(gone_err.root_cause)
+    gone_cleanup.assert_not_called()
+    assert gone_proxy._worker_confirmed_dead is False
+    assert gone_proxy._ipc_dir_removed is True
+
+    # Verify unavailable: followed by ipc_dir removal also stops polling without unlinking SHM.
+    unavail_then_gone_dir = tmp_path / "unavail_then_gone"
+    unavail_then_gone_dir.mkdir()
+    unavail_then_gone_marker = unavail_then_gone_dir / "engine_dead-utg"
+    unavail_then_gone_marker.write_text("unavailable: rank 1 exited", encoding="utf-8")
+    utg_proxy = GenerationExecutorFrontendProxy.__new__(GenerationExecutorFrontendProxy)
+    utg_proxy._is_supervised = True
+    utg_proxy._engine_dead = False
+    utg_proxy._worker_confirmed_dead = False
+    utg_proxy._supervised_dead_marker_level = 0
+    utg_proxy._ipc_dir_removed = False
+    utg_proxy._engine_dead_marker = unavail_then_gone_marker
+    utg_proxy._fatal_error = None
+    utg_proxy._frontend_postproc_pool = None
+    utg_proxy._admission_lock = threading.Lock()
+    utg_proxy._error_queue = Queue()
+    utg_proxy.doing_shutdown = False
+    utg_res_q: Queue = Queue()
+    utg_proxy._results = {1: SimpleNamespace(queue=utg_res_q)}
+    utg_cleanup = Mock()
+    utg_proxy._cleanup_proxy_pending_shm = utg_cleanup
+    utg_proxy.result_queue = empty_lane
+    assert utg_proxy.dispatch_result_task() is True
+    assert isinstance(utg_res_q.get(timeout=1), EngineDeadError)
+    utg_cleanup.assert_not_called()
+    assert utg_proxy._worker_confirmed_dead is False
+    unavail_then_gone_marker.unlink()
+    unavail_then_gone_dir.rmdir()
+    assert utg_proxy.dispatch_result_task() is False
+    utg_cleanup.assert_not_called()
+    assert utg_proxy._worker_confirmed_dead is False
+    assert utg_proxy._ipc_dir_removed is True
+
+    # Verify publisher timeout still sweeps request-side SHM while preserving response SHM
+    # (both when the future already failed and when it completes via done-callback).
+    for deferred in (False, True):
+        ctrl = EngineController(shutdown_timeout_s=1.0)
+        resp_token = "resp" + ctrl.config.engine_epoch[:12]
+        req_token = supervised_request_shm_token(ctrl.config.engine_epoch)
+        ctrl.response_shm_token = resp_token
+        ctrl._submitted = True
+        with wc.use_shm_token(resp_token):
+            resp_loc = wc.write_shm_bytes(b"response-payload")
+        with wc.use_shm_token(req_token):
+            req_loc = wc.write_shm_bytes(b"request-payload")
+        resp_path = wc._shm_path_for_name(resp_loc.name)
+        req_path = wc._shm_path_for_name(req_loc.name)
+        assert resp_path.exists() and req_path.exists()
+        try:
+            pub_future: Future = Future()
+            ctrl.mpi_futures = [pub_future]
+            if not deferred:
+                pub_future.set_exception(RuntimeError("await_response_thread did not stop"))
+                ctrl._sweep_after_exit()
+            else:
+                ctrl._sweep_after_exit()
+                assert req_path.exists() and resp_path.exists()
+                pub_future.set_exception(RuntimeError("await_response_thread did not stop"))
+            assert not req_path.exists()
+            assert resp_path.exists()
+        finally:
+            if req_path.exists():
+                wc.unlink_shm(req_loc)
+            if resp_path.exists():
+                wc.unlink_shm(resp_loc)
+            if ctrl._directory is not None:
+                ctrl._directory.cleanup()
+
+    # Verify saturated cancel queue raises explicitly rather than silently dropping cancels.
+    sat_proxy = GenerationExecutorFrontendProxy.__new__(GenerationExecutorFrontendProxy)
+    sat_proxy._engine_dead = False
+    sat_proxy._fatal_error = None
+    sat_proxy.doing_shutdown = False
+    sat_proxy._thinking_requests = {}
+    sat_proxy._request_sender = SimpleNamespace(_closed=False)
+    sat_proxy._send_request = Mock(return_value=False)
+    with pytest.raises(RuntimeError, match="saturated"):
+        sat_proxy.abort_request(99)
+    sat_proxy._ensure_profile_ack_queue = Mock(return_value="ipc:///tmp/unused")
+    with pytest.raises(RuntimeError, match="closed or saturated"):
+        sat_proxy._profile_control_call("start", SimpleNamespace(request_id="p1"), 1.0)
+
+
+def test_supervised_frontend_rejects_unsupported_metadata_getters(session):
+    controller = EngineController(mpi_session=session, shutdown_timeout_s=2.0)
+    controller.start(worker_cls=_Worker)
+    info = controller.build_attach_info(0)
+    proxy = GenerationExecutor.create(model_world_size=1, _supervised_attach_info=info)
+    assert isinstance(proxy, GenerationExecutorFrontendProxy)
+    try:
+        for method_name in (
+            "get_openengine_discovery",
+            "get_disaggregated_params",
+            "get_startup_metrics",
+            "get_engine_config",
+        ):
+            with pytest.raises(NotImplementedError, match="supervised"):
+                getattr(proxy, method_name)()
+    finally:
+        proxy.shutdown()
+        controller.shutdown()
+
+
+@pytest.mark.parametrize("frontend_first", [True, False])
+def test_supervised_request_shm_reclaimed_in_both_shutdown_orders(session, frontend_first):
+    import numpy as np
+
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.executor.utils import EngineDeadError, supervised_request_shm_token
+    from tensorrt_llm.inputs.multimodal import MultimodalParams
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    worker_threads: list[threading.Thread] = []
+    req1_received = threading.Event()
+    release_worker = threading.Event()
+
+    def submit_in_thread(task, **kwargs):
+        future: Future = Future()
+
+        def run():
+            try:
+                result = task(**kwargs)
+            except BaseException as exc:  # noqa: BLE001
+                if not future.done():
+                    future.set_exception(exc)
+            else:
+                if not future.done():
+                    future.set_result(result)
+
+        thread = threading.Thread(target=run, daemon=True)
+        worker_threads.append(thread)
+        thread.start()
+        return [future]
+
+    session.submit = Mock(side_effect=submit_in_thread)
+
+    class _BlockingThenCrashingWorker(_Worker):
+        def submit(self, request):
+            req1_received.set()
+            release_worker.wait(5)
+            # BaseException bypasses worker_main's except Exception sentinel broadcast,
+            # matching an abrupt rank-0 kill where no lane shutdown frame is emitted.
+            raise SystemExit(1)
+
+    controller = EngineController(
+        mpi_session=session,
+        shutdown_timeout_s=2.0 if frontend_first else 0.0,
+    )
+    req_token = supervised_request_shm_token(controller.config.engine_epoch)
+    shm_prefix = f"trtllm_se_{req_token}_"
+    shm_root = wc._shm_root_dir()
+    proxy = None
+    try:
+        controller.start(worker_cls=Mock(return_value=_BlockingThenCrashingWorker()))
+        info = controller.build_attach_info(0)
+        proxy = GenerationExecutor.create(model_world_size=1, _supervised_attach_info=info)
+        assert isinstance(proxy, GenerationExecutorFrontendProxy)
+        assert proxy._request_shm_token == req_token
+
+        # Hold rank 0 inside request 1 so request 2 stays unread in the ZMQ request queue.
+        req1 = GenerationRequest(prompt_token_ids=[1, 2], sampling_params=SamplingParams())
+        proxy.submit(req1)
+        assert req1_received.wait(5)
+
+        # Request 2 carries a >256 KiB payload that spills to /dev/shm under req_token.
+        req2 = GenerationRequest(
+            prompt_token_ids=[3, 4],
+            sampling_params=SamplingParams(),
+            multimodal_params=MultimodalParams(
+                multimodal_data={"image": {"pixel_values": np.zeros((300 * 1024,), dtype=np.uint8)}}
+            ),
+        )
+        pending_req2 = proxy.submit(req2)
+        shm_files = [p for p in shm_root.iterdir() if p.name.startswith(shm_prefix)]
+        assert len(shm_files) == 1
+        shm_file = shm_files[0]
+
+        if frontend_first:
+            # Frontend shuts down while rank 0 is still alive: must NOT unlink live SHM.
+            proxy.shutdown()
+            proxy = None
+            assert shm_file.exists()
+            release_worker.set()
+            for thread in worker_threads:
+                thread.join(timeout=5)
+                assert not thread.is_alive()
+            controller.shutdown()
+            assert not shm_file.exists()
+        else:
+            # Controller crashes & tears down with shutdown_timeout_s=0 (0 broadcasts)
+            # and deletes ipc_dir before frontend shuts down.
+            ipc_dir = Path(controller.config.ipc_dir)
+            release_worker.set()
+            for thread in worker_threads:
+                thread.join(timeout=5)
+                assert not thread.is_alive()
+            controller.shutdown()
+            assert not ipc_dir.exists()
+            assert not shm_file.exists()
+            # Frontend dispatcher detects removed ipc_dir and wakes pending_req2.
+            with pytest.raises(EngineDeadError):
+                pending_req2.result(timeout=5)
+            proxy.shutdown()
+            proxy = None
+        assert not [p for p in shm_root.iterdir() if p.name.startswith(shm_prefix)]
+    finally:
+        release_worker.set()
+        if proxy is not None:
+            proxy.shutdown()
+        controller.shutdown()
+        for thread in worker_threads:
+            thread.join(timeout=5)
+        wc.sweep_shm_token(req_token)
+
+
+def test_supervised_abandon_ipc_dir_removal_preserves_request_shm_until_worker_exit(session):
+    """Abandoning on shutdown timeout deletes ipc_dir while rank 0 may still be running.
+
+    The frontend must wake pending requests and stop polling without unlinking
+    queued request SHM; the controller's deferred _sweep_after_exit callback
+    reclaims the request SHM once rank 0's future completes.
+    """
+    import numpy as np
+
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.executor.utils import EngineDeadError, supervised_request_shm_token
+    from tensorrt_llm.inputs.multimodal import MultimodalParams
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    req1_received = threading.Event()
+    release_worker = threading.Event()
+    worker_futures: list[Future] = []
+    worker_threads: list[threading.Thread] = []
+
+    def submit_in_thread(task, **kwargs):
+        future: Future = Future()
+        worker_futures.append(future)
+
+        def run():
+            try:
+                future.set_result(task(**kwargs))
+            except BaseException as exc:  # noqa: BLE001
+                if not future.done():
+                    future.set_exception(exc)
+
+        thread = threading.Thread(target=run, daemon=True)
+        worker_threads.append(thread)
+        thread.start()
+        return [future]
+
+    session.submit = Mock(side_effect=submit_in_thread)
+    session.abandon = Mock()
+
+    class _SlowWorker(_Worker):
+        def submit(self, request):
+            req1_received.set()
+            release_worker.wait(10)
+            # Exit without reading req2 so controller's deferred sweep must reclaim req2's SHM.
+            raise SystemExit(1)
+
+    controller = EngineController(
+        mpi_session=session,
+        shutdown_timeout_s=0.1,
+    )
+    req_token = supervised_request_shm_token(controller.config.engine_epoch)
+    shm_prefix = f"trtllm_se_{req_token}_"
+    shm_root = wc._shm_root_dir()
+    proxy = None
+    try:
+        controller.start(worker_cls=Mock(return_value=_SlowWorker()))
+        ipc_dir = Path(controller.config.ipc_dir)
+        info = controller.build_attach_info(0)
+        proxy = GenerationExecutor.create(model_world_size=1, _supervised_attach_info=info)
+        assert isinstance(proxy, GenerationExecutorFrontendProxy)
+        assert proxy._request_shm_token == req_token
+
+        proxy.submit(GenerationRequest(prompt_token_ids=[1, 2], sampling_params=SamplingParams()))
+        assert req1_received.wait(5)
+
+        req2 = GenerationRequest(
+            prompt_token_ids=[3, 4],
+            sampling_params=SamplingParams(),
+            multimodal_params=MultimodalParams(
+                multimodal_data={"image": {"pixel_values": np.zeros((300 * 1024,), dtype=np.uint8)}}
+            ),
+        )
+        pending_req2 = proxy.submit(req2)
+        shm_files = [p for p in shm_root.iterdir() if p.name.startswith(shm_prefix)]
+        assert len(shm_files) == 1
+        shm_file = shm_files[0]
+
+        # Controller shuts down while rank 0 stays running past shutdown_timeout_s:
+        # controller abandons session and deletes ipc_dir, deferring SHM sweep.
+        controller.shutdown()
+        assert not ipc_dir.exists()
+        assert not worker_futures[0].done()
+        assert shm_file.exists()
+
+        # Frontend detects removed ipc_dir, wakes pending request, and shuts down
+        # WITHOUT unlinking the queued request SHM still readable by rank 0.
+        with pytest.raises(EngineDeadError):
+            pending_req2.result(timeout=5)
+        assert proxy._worker_confirmed_dead is False
+        proxy.shutdown()
+        proxy = None
+        assert shm_file.exists()
+
+        # Once rank 0 actually exits, controller's deferred callback sweeps request SHM.
+        release_worker.set()
+        for thread in worker_threads:
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+        assert worker_futures[0].done()
+        assert not shm_file.exists()
+        assert not [p for p in shm_root.iterdir() if p.name.startswith(shm_prefix)]
+    finally:
+        release_worker.set()
+        if proxy is not None:
+            proxy.shutdown()
+        controller.shutdown()
+        for thread in worker_threads:
+            thread.join(timeout=5)
+        wc.sweep_shm_token(req_token)
+
+
+def test_mpi_pool_session_submit_vs_shutdown_is_atomic_across_ranks(monkeypatch):
+    """MpiPoolSession.shutdown()/abandon() must not split a multi-rank submit().
+
+    Verifies both direct concurrent submit()/abandon() and EngineController startup
+    cancellation mid-submit on a 2-rank MpiPoolSession: either all ranks or zero
+    ranks are submitted (never 1/2), and controller.shutdown() stays bounded.
+    """
+    from tensorrt_llm.executor.mpi_session import MpiPoolSession
+
+    rank0_submitted = threading.Event()
+    release_rank1 = threading.Event()
+    pool_shutdown_called = threading.Event()
+    submitted_ranks: list[int] = []
+    pool_shutdown_wait_args: list[bool] = []
+
+    class FakeTwoRankPool:
+        def __init__(self):
+            self._pool = SimpleNamespace(thread=None)
+            self._shutdown = False
+
+        def submit(self, fn, *args, **kwargs):
+            idx = len(submitted_ranks)
+            submitted_ranks.append(idx)
+            if idx == 0:
+                rank0_submitted.set()
+                assert release_rank1.wait(5)
+            return Future()
+
+        def shutdown(self, wait=True):
+            self._shutdown = True
+            pool_shutdown_wait_args.append(wait)
+            pool_shutdown_called.set()
+
+    pool_session = MpiPoolSession.__new__(MpiPoolSession)
+    pool_session.n_workers = 2
+    pool_session._wait_shutdown = False
+    pool_session._submit_lock = threading.Lock()
+    pool_session._shutting_down = False
+    pool_session.mpi_pool = FakeTwoRankPool()
+
+    status = Mock()
+    status.poll.return_value = False
+    monkeypatch.setattr(controller_mod, "IpcQueue", lambda **kwargs: status)
+
+    controller = EngineController(
+        mpi_session=pool_session,
+        model_world_size=2,
+        shutdown_timeout_s=0.15,
+    )
+    errors: Queue = Queue()
+
+    def start():
+        try:
+            controller.start()
+        except BaseException as exc:  # noqa: BLE001
+            errors.put(exc)
+
+    starter = threading.Thread(target=start, daemon=True)
+    starter.start()
+    assert rank0_submitted.wait(3)
+    try:
+        t0 = time.monotonic()
+        controller.shutdown()
+        elapsed = time.monotonic() - t0
+        # Controller shutdown must stay bounded even while abandon() waits on _submit_lock.
+        assert elapsed < 1.5
+        starter.join(timeout=2)
+        assert not starter.is_alive()
+        assert "cancelled" in str(errors.get_nowait())
+        # Pool must NOT have been torn down mid-submit (between rank 0 and rank 1).
+        assert pool_session.mpi_pool is not None
+        assert pool_shutdown_wait_args == []
+        # Release rank 1: submit completes all 2 ranks atomically, then abandon() tears down.
+        release_rank1.set()
+        assert controller._submit_thread is not None
+        controller._submit_thread.join(timeout=3)
+        assert not controller._submit_thread.is_alive()
+        assert pool_shutdown_called.wait(3)
+        deadline = time.monotonic() + 3.0
+        while pool_session.mpi_pool is not None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(submitted_ranks) == 2
+        assert pool_session.mpi_pool is None
+        assert pool_shutdown_wait_args == [False]
+        # Any subsequent submit after shutdown fails cleanly with zero new submissions.
+        with pytest.raises(RuntimeError, match="already shut down"):
+            pool_session.submit(lambda: None)
+        assert len(submitted_ranks) == 2
+    finally:
+        release_rank1.set()
+
+
+def test_mpi_pool_shutdown_rechecks_pool_dead_after_waiting_for_submit(monkeypatch):
+    """release_exit_joins() firing while shutdown(wait=True) waits on _submit_lock or logs must force wait=False."""
+    from tensorrt_llm.executor import mpi_session as mpi_session_mod
+    from tensorrt_llm.executor.mpi_session import MpiPoolSession
+
+    in_submit = threading.Event()
+    release_submit = threading.Event()
+    shutdown_waits: list[bool] = []
+
+    class FakePool:
+        def __init__(self):
+            self._pool = SimpleNamespace(thread=None)
+
+        def submit(self, fn, *args, **kwargs):
+            in_submit.set()
+            assert release_submit.wait(5)
+            return Future()
+
+        def shutdown(self, wait=True):
+            shutdown_waits.append(wait)
+
+    pool_session = MpiPoolSession.__new__(MpiPoolSession)
+    pool_session.n_workers = 1
+    pool_session._wait_shutdown = False
+    pool_session._submit_lock = threading.Lock()
+    pool_session._shutting_down = False
+    pool_session.mpi_pool = FakePool()
+
+    t_sub = threading.Thread(target=lambda: pool_session.submit(lambda: None), daemon=True)
+    t_sub.start()
+    assert in_submit.wait(3)
+
+    t_sd = threading.Thread(target=lambda: pool_session.shutdown(wait=True), daemon=True)
+    t_sd.start()
+    # Wait briefly so t_sd enters shutdown() and blocks on _submit_lock with wait=True.
+    time.sleep(0.05)
+    pool_session.release_exit_joins()
+    release_submit.set()
+    t_sub.join(timeout=3)
+    t_sd.join(timeout=3)
+    assert not t_sub.is_alive() and not t_sd.is_alive()
+    assert shutdown_waits == [False]
+
+    # Also verify release_exit_joins() firing during logger.info() right before pool.shutdown().
+    shutdown_waits.clear()
+    pool_session2 = MpiPoolSession.__new__(MpiPoolSession)
+    pool_session2.n_workers = 1
+    pool_session2._wait_shutdown = False
+    pool_session2._submit_lock = threading.Lock()
+    pool_session2._shutting_down = False
+    pool_session2.mpi_pool = FakePool()
+
+    orig_info = mpi_session_mod.logger.info
+
+    def info_marks_dead(msg, *args, **kwargs):
+        if "MpiPoolSession.shutdown: joining" in str(msg):
+            pool_session2.release_exit_joins()
+        return orig_info(msg, *args, **kwargs)
+
+    monkeypatch.setattr(mpi_session_mod.logger, "info", info_marks_dead)
+    pool_session2.shutdown(wait=True)
+    assert shutdown_waits == [False]
+
+
+def test_mpi_comm_shared_pool_shutdown_waits_for_concurrent_rank0_submit():
+    """Shared-pool MpiCommSession.shutdown(wait=True) must wait for rank-0 futures submitted under lock."""
+    from tensorrt_llm.executor.mpi_session import MpiCommSession
+
+    in_worker_submit = threading.Event()
+    release_worker_submit = threading.Event()
+    rank0_future: Future = Future()
+    shutdown_done = threading.Event()
+
+    class FakePool:
+        def submit(self, fn, *args, **kwargs):
+            in_worker_submit.set()
+            assert release_worker_submit.wait(5)
+            return Future()
+
+    class FakeExecutor:
+        def submit(self, fn, *args, **kwargs):
+            return rank0_future
+
+    comm_session = MpiCommSession.__new__(MpiCommSession)
+    comm_session.n_workers = 2
+    comm_session.owns_mpi_pool = False
+    comm_session._shutting_down = False
+    comm_session._rank0_futures = set()
+    comm_session._rank0_dispatcher = SimpleNamespace(lock=threading.Lock(), executor=FakeExecutor())
+    comm_session.mpi_pool = FakePool()
+
+    t_sub = threading.Thread(target=lambda: comm_session.submit(lambda: None), daemon=True)
+    t_sub.start()
+    assert in_worker_submit.wait(3)
+
+    def do_shutdown():
+        comm_session.shutdown(wait=True)
+        shutdown_done.set()
+
+    t_sd = threading.Thread(target=do_shutdown, daemon=True)
+    t_sd.start()
+    time.sleep(0.05)
+    release_worker_submit.set()
+    t_sub.join(timeout=3)
+    assert not t_sub.is_alive()
+    # Shutdown must still be waiting on rank0_future, not returning early with an empty snapshot.
+    assert not shutdown_done.wait(timeout=0.05)
+    rank0_future.set_result(None)
+    assert shutdown_done.wait(timeout=3)
+    t_sd.join(timeout=3)
+    assert not t_sd.is_alive()
+
+
+@pytest.mark.parametrize("external_dir", [False, True])
+def test_supervised_late_frontend_encode_after_controller_sweep_unlinks_unsent_shm(
+    tmp_path, monkeypatch, external_dir
+):
+    """Late frontend encoding across controller teardown must unlink unsent SHM via pre_send_check."""
+    import numpy as np
+
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.executor.utils import EngineDeadError, supervised_request_shm_token
+    from tensorrt_llm.inputs.multimodal import MultimodalParams
+    from tensorrt_llm.llmapi.engine_client import zmq_wire as zw
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    if external_dir:
+        ext_ipc = tmp_path / "ext_ipc"
+        ext_ipc.mkdir(mode=0o700)
+        cfg = SupervisedEngineConfig.allocate(ipc_dir=str(ext_ipc))
+        ctrl = EngineController(config=cfg, shutdown_timeout_s=0.1)
+    else:
+        ctrl = EngineController(shutdown_timeout_s=0.1)
+    ctrl._owner_ack_received = True
+    ctrl._submitted = True
+    ipc_dir = Path(ctrl.config.ipc_dir)
+    marker = ctrl._dead_marker_path()
+    req_token = supervised_request_shm_token(ctrl.config.engine_epoch)
+    shm_prefix = f"trtllm_se_{req_token}_"
+    shm_root = wc._shm_root_dir()
+
+    proxy = GenerationExecutorFrontendProxy.__new__(GenerationExecutorFrontendProxy)
+    proxy._is_supervised = True
+    proxy._engine_dead = False
+    proxy._worker_confirmed_dead = False
+    proxy._supervised_dead_marker_level = 0
+    proxy._ipc_dir_removed = False
+    proxy._engine_dead_marker = marker
+    proxy._fatal_error = None
+    proxy._frontend_postproc_pool = None
+    proxy._admission_lock = threading.Lock()
+    proxy._error_queue = Queue()
+    proxy.doing_shutdown = False
+    proxy._results = {}
+    proxy._cleanup_proxy_pending_shm = Mock()
+
+    orig_encode = zw.encode_generation_requests
+    send_called = False
+
+    def encode_then_controller_teardown(*args, **kwargs):
+        cmsg = orig_encode(*args, **kwargs)
+        # Run full controller _teardown() (including ExitStack t_mark -> t_sweep)
+        # between encoding and send_raw_proto().
+        ctrl._teardown()
+        return cmsg
+
+    def fail_if_send_called(*args, **kwargs):
+        nonlocal send_called
+        send_called = True
+        return 1
+
+    monkeypatch.setattr(zw, "encode_generation_requests", encode_then_controller_teardown)
+    monkeypatch.setattr(zw, "send_raw_proto", fail_if_send_called)
+
+    req = GenerationRequest(
+        prompt_token_ids=[1, 2],
+        sampling_params=SamplingParams(),
+        multimodal_params=MultimodalParams(
+            multimodal_data={"image": {"pixel_values": np.zeros((300 * 1024,), dtype=np.uint8)}}
+        ),
+    )
+    fake_queue = SimpleNamespace(hmac_key=b"k" * 32)
+    try:
+        with pytest.raises(EngineDeadError):
+            zw.proxy_send_request(
+                fake_queue,
+                req,
+                mode="strict",
+                frontend_id=0,
+                session_key=object(),
+                shm_token=req_token,
+                pre_send_check=proxy._check_supervised_send_allowed,
+            )
+        assert not send_called
+        if external_dir:
+            assert ipc_dir.exists()
+            assert marker.exists()
+        else:
+            assert not ipc_dir.exists()
+        assert not [p for p in shm_root.iterdir() if p.name.startswith(shm_prefix)]
+    finally:
+        wc.sweep_shm_token(req_token)
+        if ctrl._directory is not None:
+            ctrl._directory.cleanup()
+
+
+def test_supervised_abandon_without_mpi_futures_sweeps_shm_on_rank0_exit(tmp_path, monkeypatch):
+    """Empty mpi_futures sessions must defer SHM sweep across full _teardown()."""
+    from tensorrt_llm.executor.utils import supervised_request_shm_token
+
+    monkeypatch.setattr(wc, "_shm_root_dir", lambda: tmp_path)
+    ctrl = EngineController(shutdown_timeout_s=0.1)
+    resp_token = "resp" + ctrl.config.engine_epoch[:12]
+    req_token = supervised_request_shm_token(ctrl.config.engine_epoch)
+    ctrl.response_shm_token = resp_token
+    ctrl._submitted = True
+    ctrl.mpi_futures = []  # Matches RemoteMpiCommSessionClient.submit()
+
+    rank0_exited = threading.Event()
+    monitor_closed = threading.Event()
+
+    class _FakeMonitor:
+        def is_monitoring_rank(self, rank: int) -> bool:
+            return rank == 0
+
+        def find_dead_worker(self, rank: int | None = None):
+            if rank0_exited.is_set():
+                return SimpleNamespace(rank=0, pid=12345)
+            return None
+
+        def close(self) -> None:
+            monitor_closed.set()
+
+    ctrl._processes = _FakeMonitor()
+    with wc.use_shm_token(resp_token):
+        resp_loc = wc.write_shm_bytes(b"remote-response")
+    with wc.use_shm_token(req_token):
+        req_loc = wc.write_shm_bytes(b"remote-request")
+    resp_path = wc._shm_path_for_name(resp_loc.name)
+    req_path = wc._shm_path_for_name(req_loc.name)
+    try:
+        # Exercise full _teardown() ExitStack so dynamic self._processes.close() resolution is verified.
+        ctrl._teardown()
+        assert not monitor_closed.is_set()
+        assert req_path.exists() and resp_path.exists()
+
+        rank0_exited.set()
+        assert monitor_closed.wait(timeout=3)
+        assert not req_path.exists()
+        assert not resp_path.exists()
+    finally:
+        rank0_exited.set()
+        if req_path.exists():
+            wc.unlink_shm(req_loc)
+        if resp_path.exists():
+            wc.unlink_shm(resp_loc)
+        if ctrl._directory is not None:
+            ctrl._directory.cleanup()
+
+
+def test_mpi_pool_abandon_during_lazy_first_submit_deregisters_manager_thread(monkeypatch):
+    """abandon() during first submit() must still deregister a lazily created manager thread."""
+    import sys
+
+    from tensorrt_llm.executor.mpi_session import MpiPoolSession
+
+    fake_reg: dict[object, int] = {}
+    fake_lib = SimpleNamespace(THREADS_QUEUES=fake_reg)
+    monkeypatch.setitem(sys.modules, "mpi4py.futures._lib", fake_lib)
+
+    entered = threading.Event()
+    release_submit = threading.Event()
+    manager_thread = object()
+
+    class LazyPool:
+        def __init__(self):
+            self._pool = None
+
+        def submit(self, fn, *args, **kwargs):
+            entered.set()
+            assert release_submit.wait(5)
+            fake_reg[manager_thread] = 1
+            self._pool = SimpleNamespace(thread=manager_thread)
+            return Future()
+
+        def shutdown(self, wait=True):
+            assert wait is False
+
+    pool_session = MpiPoolSession.__new__(MpiPoolSession)
+    pool_session.n_workers = 1
+    pool_session._wait_shutdown = False
+    pool_session._submit_lock = threading.Lock()
+    pool_session._shutting_down = False
+    pool_session.mpi_pool = LazyPool()
+
+    t_sub = threading.Thread(target=lambda: pool_session.submit(lambda: None), daemon=True)
+    t_sub.start()
+    assert entered.wait(3)
+
+    t_ab = threading.Thread(target=pool_session.abandon, daemon=True)
+    t_ab.start()
+    deadline = time.monotonic() + 3.0
+    while not getattr(pool_session, "_pool_dead", False) and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert getattr(pool_session, "_pool_dead", False)
+
+    release_submit.set()
+    t_sub.join(timeout=3)
+    t_ab.join(timeout=3)
+    assert not t_sub.is_alive() and not t_ab.is_alive()
+    assert manager_thread not in fake_reg
+
+
+def test_supervised_thinking_continuation_dead_marker_no_lock_inversion(tmp_path):
+    """_check_supervised_send_allowed() must be lock-free so continuation under _thinking_lock never deadlocks."""
+    from tensorrt_llm.executor.utils import EngineDeadError
+
+    marker = tmp_path / "engine_dead-locktest"
+    marker.write_text("leader_dead: worker exited", encoding="utf-8")
+
+    proxy = GenerationExecutorFrontendProxy.__new__(GenerationExecutorFrontendProxy)
+    proxy._is_supervised = True
+    proxy._engine_dead = False
+    proxy._worker_confirmed_dead = False
+    proxy._supervised_dead_marker_level = 0
+    proxy._ipc_dir_removed = False
+    proxy._engine_dead_marker = marker
+    proxy._fatal_error = None
+    proxy._admission_lock = threading.Lock()
+    proxy._thinking_lock = threading.Lock()
+    proxy._error_queue = Queue()
+    proxy._results = {}
+    proxy._frontend_postproc_pool = None
+    proxy.doing_shutdown = False
+    proxy._cleanup_proxy_pending_shm = Mock()
+
+    admission_held = threading.Event()
+    thinking_held = threading.Event()
+    continuation_done = threading.Event()
+    submit_done = threading.Event()
+
+    def concurrent_submit_holder():
+        with proxy._admission_lock:
+            admission_held.set()
+            assert thinking_held.wait(3)
+            with proxy._thinking_lock:
+                pass
+        submit_done.set()
+
+    def continuation_sender():
+        assert admission_held.wait(3)
+        with proxy._thinking_lock:
+            thinking_held.set()
+            # Must raise without acquiring _admission_lock (which thread 1 holds!).
+            with pytest.raises(EngineDeadError):
+                proxy._check_supervised_send_allowed()
+        # Publish fatal state only AFTER releasing _thinking_lock.
+        proxy._check_supervised_engine_dead_marker()
+        continuation_done.set()
+
+    t1 = threading.Thread(target=concurrent_submit_holder, daemon=True)
+    t2 = threading.Thread(target=continuation_sender, daemon=True)
+    t1.start()
+    t2.start()
+    assert submit_done.wait(3)
+    assert continuation_done.wait(3)
+    t1.join(timeout=3)
+    t2.join(timeout=3)
+    assert proxy._worker_confirmed_dead is True
+
+
+def test_supervised_external_dir_teardown_publishes_marker_before_sweep_despite_stalled_monitor(
+    tmp_path,
+):
+    """External-dir teardown must publish the dead marker BEFORE sweeping even if monitor notification stalled."""
+    ext_ipc = tmp_path / "ext_stalled"
+    ext_ipc.mkdir(mode=0o700)
+    cfg = SupervisedEngineConfig.allocate(ipc_dir=str(ext_ipc))
+    ctrl = EngineController(config=cfg, shutdown_timeout_s=0.0)
+    ctrl._submitted = True
+    ctrl.failure = RuntimeError("worker died")
+    ctrl._close_session = Mock()
+
+    events: list[str] = []
+    monitor_stalled = threading.Event()
+    release_monitor = threading.Event()
+    orig_write = ctrl._write_dead_marker
+
+    def tracked_write(level: int, message: bytes) -> bool:
+        if threading.current_thread().name == "stalled_monitor":
+            monitor_stalled.set()
+            assert release_monitor.wait(5)
+        events.append("publish")
+        return orig_write(level, message)
+
+    ctrl._write_dead_marker = tracked_write
+    orig_sweep = ctrl._sweep_after_exit
+    ctrl._sweep_after_exit = lambda: (events.append("sweep"), orig_sweep())
+
+    stalled = threading.Thread(
+        target=lambda: ctrl._notify_frontends_worker_death(ctrl.failure, leader_dead=True),
+        name="stalled_monitor",
+        daemon=True,
+    )
+    ctrl._monitor = stalled
+    stalled.start()
+    assert monitor_stalled.wait(3)
+    try:
+        ctrl._teardown()
+        # Teardown MUST have published the marker BEFORE running _sweep_after_exit().
+        assert events[:2] == ["publish", "sweep"], events
+        assert ctrl._dead_marker_path().exists()
+    finally:
+        release_monitor.set()
+        stalled.join(timeout=3)
+
+
+def test_mpi_pool_release_exit_joins_three_thread_interleave(monkeypatch):
+    """Publishing _pool_dead before inspecting mpi_pool prevents 3-thread leak across submit/release/shutdown."""
+    import sys
+
+    from tensorrt_llm.executor import mpi_session as mpi_mod
+    from tensorrt_llm.executor.mpi_session import MpiPoolSession
+
+    fake_reg: dict[object, int] = {}
+    monkeypatch.setitem(
+        sys.modules, "mpi4py.futures._lib", SimpleNamespace(THREADS_QUEUES=fake_reg)
+    )
+
+    first_submit = threading.Event()
+    finish_submit = threading.Event()
+    release_paused = threading.Event()
+    resume_release = threading.Event()
+    manager_thread = object()
+    shutdown_waits: list[bool] = []
+
+    orig_abandon = mpi_mod._abandon_mpi_pool_threads
+
+    def hooked_abandon(pool):
+        orig_abandon(pool)
+        if threading.current_thread().name == "release_thread":
+            release_paused.set()
+            assert resume_release.wait(5)
+
+    monkeypatch.setattr(mpi_mod, "_abandon_mpi_pool_threads", hooked_abandon)
+
+    class LazyPool:
+        def __init__(self):
+            self._pool = None
+
+        def submit(self, fn, *args, **kwargs):
+            first_submit.set()
+            assert finish_submit.wait(5)
+            fake_reg[manager_thread] = 1
+            self._pool = SimpleNamespace(thread=manager_thread)
+            return Future()
+
+        def shutdown(self, wait=True):
+            shutdown_waits.append(wait)
+
+    pool_session = MpiPoolSession.__new__(MpiPoolSession)
+    pool_session.n_workers = 1
+    pool_session._wait_shutdown = False
+    pool_session._submit_lock = threading.Lock()
+    pool_session._shutting_down = False
+    pool_session.mpi_pool = LazyPool()
+
+    t_sub = threading.Thread(target=lambda: pool_session.submit(lambda: None), daemon=True)
+    t_sub.start()
+    assert first_submit.wait(3)
+
+    t_rel = threading.Thread(
+        target=pool_session.release_exit_joins, name="release_thread", daemon=True
+    )
+    t_rel.start()
+    assert release_paused.wait(3)
+
+    # _pool_dead is already published before release_exit_joins finishes, so both
+    # submit()'s finally and shutdown(wait=True) observe it and deregister.
+    finish_submit.set()
+    t_sub.join(timeout=3)
+    assert not t_sub.is_alive()
+    assert manager_thread not in fake_reg
+
+    pool_session.shutdown(wait=True)
+    resume_release.set()
+    t_rel.join(timeout=3)
+    assert not t_rel.is_alive()
+    assert shutdown_waits == [False]
+    assert manager_thread not in fake_reg
+
+
+def test_supervised_thinking_continuation_rollback_concurrent_death_wakes_once(tmp_path):
+    """Thinking continuation rollback must never leave result absent from _results or wake it twice."""
+    from tensorrt_llm.executor.utils import EngineDeadError
+
+    marker = tmp_path / "engine_dead-rollback"
+    marker.write_text("unavailable: worker died", encoding="utf-8")
+
+    proxy = GenerationExecutorFrontendProxy.__new__(GenerationExecutorFrontendProxy)
+    proxy._is_supervised = True
+    proxy._serve_engine_wire_mode = "off"
+    proxy._engine_dead = False
+    proxy._worker_confirmed_dead = False
+    proxy._supervised_dead_marker_level = 0
+    proxy._ipc_dir_removed = False
+    proxy._engine_dead_marker = marker
+    proxy._fatal_error = None
+    proxy._admission_lock = threading.Lock()
+    proxy._thinking_lock = threading.Lock()
+    proxy._error_queue = Queue()
+    proxy._frontend_postproc_pool = None
+    proxy._wire_decode_logged_handles = set()
+    proxy.doing_shutdown = False
+    proxy._cleanup_proxy_pending_shm = Mock()
+
+    res_q: Queue = Queue()
+    result = SimpleNamespace(request_id="req-1", queue=res_q, abort=Mock())
+
+    class _ConcurrentDeathDict(dict):
+        """Triggers concurrent dead-marker publication right inside rollback pop()."""
+
+        def pop(self, key, *args):
+            if key == 2:
+                proxy._check_supervised_engine_dead_marker()
+            return super().pop(key, *args)
+
+    proxy._results = _ConcurrentDeathDict({1: result})
+
+    continuation = SimpleNamespace(set_id=lambda _id: None)
+    thinking = SimpleNamespace(
+        active_id=1,
+        consume=lambda _res: (None, False, continuation),
+    )
+    proxy._thinking_requests = {"req-1": thinking}
+    proxy._get_next_client_id = lambda: 2
+    proxy._send_request = Mock(side_effect=EngineDeadError(RuntimeError("worker died")))
+    fake_response = SimpleNamespace(client_id=1)
+    proxy.result_queue = SimpleNamespace(get=Mock(return_value=fake_response))
+
+    assert proxy.dispatch_result_task() is True
+    assert proxy._engine_dead is True
+    assert proxy._results.get(1) is result
+    assert 2 not in proxy._results
+    assert thinking.active_id == 1
+
+    woke = res_q.get(timeout=1)
+    assert isinstance(woke, EngineDeadError)
+    assert res_q.empty()
+
+    # Subsequent frontend shutdown must not deliver a duplicate EngineDeadError.
+    proxy._stop_dispatch_thread = Mock(return_value=True)
+    proxy._dispatcher_exited = True
+    proxy.result_queue.close = Mock()
+    proxy.request_queue = SimpleNamespace(close=Mock())
+    proxy._request_sender = None
+    proxy._close_request_sender = Mock()
+    proxy._abandon_request_queue_if_sender_alive = Mock(return_value=False)
+    proxy._proto_admin_client = None
+    proxy._proto_control_client = None
+    proxy.rpc_client = None
+    proxy._worker_process_monitor = None
+    proxy._drain_error_queue = Mock()
+    proxy.shutdown()
+    assert res_q.empty()
+    assert proxy._results == {}
+
+
+def test_supervised_thinking_budget_cancel_saturation_fails_request_deterministically(monkeypatch):
+    """Saturated cancel send and ordinary ErrorResponse must deliver once without id()-reuse aliasing."""
+    from tensorrt_llm.executor.utils import EngineDeadError, ErrorResponse
+    from tensorrt_llm.llmapi.engine_client import proxy as proxy_mod
+
+    # Deterministically force id() collisions across distinct result objects so
+    # any proxy-level id-set deduplication would fail this test every time.
+    monkeypatch.setattr(proxy_mod, "id", lambda _obj: 0xDEADBEEF, raising=False)
+
+    proxy = GenerationExecutorFrontendProxy.__new__(GenerationExecutorFrontendProxy)
+    proxy._is_supervised = True
+    proxy._serve_engine_wire_mode = "off"
+    proxy._engine_dead = False
+    proxy._fatal_error = None
+    proxy._admission_lock = threading.Lock()
+    proxy._thinking_lock = threading.Lock()
+    proxy._frontend_postproc_pool = None
+    proxy._wire_decode_logged_handles = set()
+    proxy.doing_shutdown = False
+    proxy._cleanup_proxy_pending_shm = Mock()
+
+    class _DeathDuringPutQueue(Queue):
+        def put(self, item, *args, **kwargs):
+            if isinstance(item, ErrorResponse):
+                proxy._mark_engine_dead(
+                    RuntimeError("concurrent sender failure"), unlink_pending_shm=False
+                )
+            super().put(item, *args, **kwargs)
+
+    res_q: Queue = _DeathDuringPutQueue()
+    result = SimpleNamespace(request_id="req-cancel-sat", queue=res_q)
+    proxy._results = {7: result}
+    thinking = SimpleNamespace(active_id=7, consume=lambda _res: (None, True, None))
+    proxy._thinking_requests = {"req-cancel-sat": thinking}
+    proxy._send_request = Mock(return_value=False)
+    proxy.result_queue = SimpleNamespace(get=Mock(return_value=SimpleNamespace(client_id=7)))
+
+    assert proxy.dispatch_result_task() is True
+    err = res_q.get(timeout=1)
+    assert isinstance(err, ErrorResponse)
+    assert "saturated" in err.error_msg
+    assert res_q.empty()
+    assert 7 not in proxy._results
+    assert "req-cancel-sat" not in proxy._thinking_requests
+
+    # Subsequent distinct result with colliding id() must still receive its terminal error
+    # AND ordinary ErrorResponse racing with concurrent _mark_engine_dead() must deliver once.
+    proxy._engine_dead = False
+    next_q: Queue = Queue()
+    next_result = SimpleNamespace(request_id="req-ordinary-err", queue=next_q)
+
+    class _RaceOnOrdinaryErrorDict(dict):
+        def get(self, key, default=None):
+            val = super().get(key, default)
+            if key == 9 and val is next_result and not proxy._engine_dead:
+                proxy._mark_engine_dead(
+                    RuntimeError("async sender failed"), unlink_pending_shm=False
+                )
+            return val
+
+    proxy._results = _RaceOnOrdinaryErrorDict({9: next_result})
+    proxy._thinking_requests = {}
+    proxy.result_queue = SimpleNamespace(get=Mock(return_value=ErrorResponse(9, "worker error", 9)))
+    assert proxy.dispatch_result_task() is True
+    first_terminal = next_q.get(timeout=1)
+    assert isinstance(first_terminal, EngineDeadError)
+    assert next_q.empty()
+    assert 9 not in proxy._results
+
+    # Successful is_final=True response racing with concurrent _mark_engine_dead()
+    # must also deliver at most one terminal item.
+    from tensorrt_llm.executor.utils import ResponseWrapper
+
+    proxy._engine_dead = False
+    final_q: Queue = Queue()
+    final_result = SimpleNamespace(request_id="req-final-race", queue=final_q)
+
+    class _RaceOnFinalDict(dict):
+        def get(self, key, default=None):
+            val = super().get(key, default)
+            if key == 11 and val is final_result and not proxy._engine_dead:
+                proxy._mark_engine_dead(
+                    RuntimeError("async sender failed on final"), unlink_pending_shm=False
+                )
+            return val
+
+    proxy._results = _RaceOnFinalDict({11: final_result})
+    final_resp = ResponseWrapper(
+        SimpleNamespace(
+            client_id=11,
+            has_error=lambda: False,
+            result=SimpleNamespace(is_final=True),
+        )
+    )
+    proxy.result_queue = SimpleNamespace(get=Mock(return_value=final_resp))
+    assert proxy.dispatch_result_task() is True
+    assert isinstance(final_q.get(timeout=1), EngineDeadError)
+    assert final_q.empty()
+    assert 11 not in proxy._results
+
+    # abort_request() failing due to queue saturation must NOT set thinking.aborted=True
+    # (which would otherwise bypass thinking budget enforcement on subsequent tokens).
+    proxy._engine_dead = False
+    proxy._fatal_error = None
+    proxy._request_sender = SimpleNamespace(_closed=False)
+    active_thinking = SimpleNamespace(active_id=13, aborted=False)
+    proxy._thinking_requests = {13: active_thinking}
+    proxy._send_request = Mock(return_value=False)
+    with pytest.raises(RuntimeError, match="saturated"):
+        proxy.abort_request(13)
+    assert active_thinking.aborted is False
+    proxy._send_request = Mock(return_value=True)
+    proxy.abort_request(13)
+    assert active_thinking.aborted is True
+
+
+def test_supervised_request_sender_async_transport_error_notifies_frontend():
+    """Supervised _RequestSender must invoke fatal callback on non-timeout transport errors."""
+    from tensorrt_llm.llmapi.engine_client.proxy import _RequestSender
+    from tensorrt_llm.llmapi.engine_client.zmq_wire import RawServeEngineFrame
+
+    err_q: Queue = Queue()
+    notified: list[BaseException] = []
+    notified_ev = threading.Event()
+    dropped: list[str] = []
+
+    def on_failure(exc: BaseException) -> None:
+        notified.append(exc)
+        notified_ev.set()
+
+    broken_queue = SimpleNamespace(
+        send_raw_noblock=Mock(side_effect=OSError("EPIPE")),
+        queue=SimpleNamespace(hmac_key=b""),
+    )
+    sender = _RequestSender(
+        broken_queue,
+        err_q,
+        max_pending=4,
+        send_timeout_ms=100,
+        on_send_timeout=on_failure,
+    )
+    try:
+        assert sender.send(RawServeEngineFrame(b"frame"), on_drop=lambda: dropped.append("f1"))
+        assert notified_ev.wait(3)
+        assert len(notified) == 1 and isinstance(notified[0], OSError)
+        assert dropped == ["f1"]
+        assert isinstance(err_q.get(timeout=1), OSError)
+    finally:
+        sender.close(send_sentinel=False, timeout=1.0)
+
+
+def test_supervised_frontend_proxy_gc_after_first_send_stops_sender_thread(session):
+    """Weak callback in _RequestSender must allow GC/__del__ cleanup after first send."""
+    import gc
+    import weakref
+
+    from tensorrt_llm.llmapi.engine_client.zmq_wire import RawServeEngineFrame
+
+    controller = EngineController(mpi_session=session, shutdown_timeout_s=2.0)
+    controller.start(worker_cls=_Worker)
+    try:
+        info = controller.build_attach_info(0)
+        proxy = GenerationExecutor.create(model_world_size=1, _supervised_attach_info=info)
+        assert isinstance(proxy, GenerationExecutorFrontendProxy)
+        proxy_ref = weakref.ref(proxy)
+        sender = proxy._request_sender
+        assert sender is not None
+        sent = threading.Event()
+        sender._request_queue = SimpleNamespace(
+            send_raw_noblock=lambda *_a, **_k: (sent.set(), True)[1],
+            queue=SimpleNamespace(hmac_key=b""),
+        )
+        assert sender.send(RawServeEngineFrame(b"gc-probe"))
+        assert sent.wait(3)
+        sender_thread = sender._thread
+        assert sender_thread is not None and sender_thread.is_alive()
+
+        # Dropping the caller's reference without explicit shutdown() must GC proxy
+        # and run __del__() -> shutdown(), stopping the sender thread.
+        del sender
+        del proxy
+        gc.collect()
+        assert proxy_ref() is None
+        sender_thread.join(timeout=3)
+        assert not sender_thread.is_alive()
+    finally:
+        controller.shutdown()
+
+
+def test_supervised_publisher_timeout_completed_futures_hands_off_monitor_for_response_shm(
+    tmp_path, monkeypatch
+):
+    """Completed futures with timed-out publisher must still hand off rank-0 monitor to sweep response SHM."""
+    from tensorrt_llm.executor.utils import supervised_request_shm_token
+
+    monkeypatch.setattr(wc, "_shm_root_dir", lambda: tmp_path)
+    ctrl = EngineController(shutdown_timeout_s=0.1)
+    resp_token = "resp" + ctrl.config.engine_epoch[:12]
+    req_token = supervised_request_shm_token(ctrl.config.engine_epoch)
+    ctrl.response_shm_token = resp_token
+    ctrl._submitted = True
+    done_future: Future = Future()
+    done_future.set_exception(RuntimeError("await_response_thread did not stop within timeout"))
+    ctrl.mpi_futures = [done_future]
+
+    rank0_exited = threading.Event()
+    monitor_closed = threading.Event()
+
+    class _FakeMonitor:
+        def is_monitoring_rank(self, rank: int) -> bool:
+            return rank == 0
+
+        def find_dead_worker(self, rank: int | None = None):
+            if rank0_exited.is_set():
+                return SimpleNamespace(rank=0, pid=34567)
+            return None
+
+        def close(self) -> None:
+            monitor_closed.set()
+
+    ctrl._processes = _FakeMonitor()
+    with wc.use_shm_token(resp_token):
+        resp_loc = wc.write_shm_bytes(b"pub-timeout-response")
+    with wc.use_shm_token(req_token):
+        req_loc = wc.write_shm_bytes(b"pub-timeout-request")
+    resp_path = wc._shm_path_for_name(resp_loc.name)
+    req_path = wc._shm_path_for_name(req_loc.name)
+    try:
+        ctrl._teardown()
+        # Request SHM is swept immediately once futures complete; response SHM waits for rank 0 exit.
+        assert not req_path.exists()
+        assert resp_path.exists()
+        assert not monitor_closed.is_set()
+
+        rank0_exited.set()
+        assert monitor_closed.wait(timeout=3)
+        assert not resp_path.exists()
+    finally:
+        rank0_exited.set()
+        if req_path.exists():
+            wc.unlink_shm(req_loc)
+        if resp_path.exists():
+            wc.unlink_shm(resp_loc)
+        if ctrl._directory is not None:
+            ctrl._directory.cleanup()
+
+
+def test_supervised_abandon_with_pending_mpi_futures_sweeps_shm_on_rank0_exit(
+    tmp_path, monkeypatch
+):
+    """Pending wedged MPI futures must still hand off rank-0 monitor so SHM is swept once on exit."""
+    from tensorrt_llm.executor.utils import supervised_request_shm_token
+
+    monkeypatch.setattr(wc, "_shm_root_dir", lambda: tmp_path)
+    ctrl = EngineController(shutdown_timeout_s=0.1)
+    resp_token = "resp" + ctrl.config.engine_epoch[:12]
+    req_token = supervised_request_shm_token(ctrl.config.engine_epoch)
+    ctrl.response_shm_token = resp_token
+    ctrl._submitted = True
+    wedged_future: Future = Future()
+    ctrl.mpi_futures = [wedged_future]
+
+    rank0_exited = threading.Event()
+    monitor_closed = threading.Event()
+
+    class _FakeMonitor:
+        def is_monitoring_rank(self, rank: int) -> bool:
+            return rank == 0
+
+        def find_dead_worker(self, rank: int | None = None):
+            if rank0_exited.is_set():
+                return SimpleNamespace(rank=0, pid=23456)
+            return None
+
+        def close(self) -> None:
+            monitor_closed.set()
+
+    ctrl._processes = _FakeMonitor()
+    with wc.use_shm_token(resp_token):
+        resp_loc = wc.write_shm_bytes(b"wedged-future-response")
+    with wc.use_shm_token(req_token):
+        req_loc = wc.write_shm_bytes(b"wedged-future-request")
+    resp_path = wc._shm_path_for_name(resp_loc.name)
+    req_path = wc._shm_path_for_name(req_loc.name)
+    try:
+        ctrl._teardown()
+        assert not monitor_closed.is_set()
+        assert req_path.exists() and resp_path.exists()
+
+        # Rank 0 exits while MPI future stays permanently pending.
+        rank0_exited.set()
+        assert monitor_closed.wait(timeout=3)
+        assert not req_path.exists()
+        assert not resp_path.exists()
+        # Late future completion after monitor-triggered sweep must be a safe no-op.
+        wedged_future.set_result(None)
+    finally:
+        rank0_exited.set()
+        if req_path.exists():
+            wc.unlink_shm(req_loc)
+        if resp_path.exists():
+            wc.unlink_shm(resp_loc)
+        if ctrl._directory is not None:
+            ctrl._directory.cleanup()
+
+
+def test_supervised_owned_dir_cleanup_failure_skips_sweep_and_marks_failed():
+    """Controller-owned IPC dir cleanup failure must skip SHM sweep and mark controller FAILED."""
+    from tensorrt_llm.llmapi.engine_client.engine_controller import _State
+
+    ctrl = EngineController(shutdown_timeout_s=0.0)
+    ctrl._submitted = True
+    ctrl._owner_ack_received = True
+    ctrl._close_session = Mock()
+    ctrl._sweep_after_exit = Mock()
+    close_processes = Mock()
+    ctrl._processes = SimpleNamespace(
+        find_dead_worker=lambda rank=None: None,
+        close=close_processes,
+    )
+    real_dir = ctrl._directory
+    ctrl._directory = SimpleNamespace(cleanup=Mock(side_effect=OSError("EBUSY")))
+    try:
+        ctrl._teardown()
+        ctrl._sweep_after_exit.assert_not_called()
+        close_processes.assert_called_once()
+        assert isinstance(ctrl.failure, OSError)
+        assert ctrl._state is _State.FAILED
+    finally:
+        if real_dir is not None:
+            real_dir.cleanup()
+
+
+def test_supervised_external_dir_marker_write_failure_skips_sweep_and_marks_failed(
+    tmp_path, monkeypatch
+):
+    """External-dir teardown must not sweep SHM or report STOPPED if dead-marker publish fails."""
+    import os as _os
+
+    from tensorrt_llm.llmapi.engine_client.engine_controller import _State
+
+    ext_ipc = tmp_path / "ext_enospc"
+    ext_ipc.mkdir(mode=0o700)
+    cfg = SupervisedEngineConfig.allocate(ipc_dir=str(ext_ipc))
+    ctrl = EngineController(config=cfg, shutdown_timeout_s=0.0)
+    ctrl._submitted = True
+    ctrl._owner_ack_received = True
+    ctrl._close_session = Mock()
+    ctrl._sweep_after_exit = Mock()
+    close_processes = Mock()
+    ctrl._processes = SimpleNamespace(
+        find_dead_worker=lambda rank=None: None,
+        close=close_processes,
+    )
+
+    monkeypatch.setattr(_os, "replace", Mock(side_effect=OSError("ENOSPC")))
+
+    ctrl._teardown()
+
+    assert ctrl._dead_marker_published_level == 0
+    assert not ctrl._dead_marker_path().exists()
+    assert not ctrl._dead_marker_path().with_suffix(".tmp").exists()
+    ctrl._sweep_after_exit.assert_not_called()
+    close_processes.assert_called_once()
+    assert isinstance(ctrl.failure, RuntimeError)
+    assert ctrl._state is _State.FAILED

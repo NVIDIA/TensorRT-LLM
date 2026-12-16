@@ -16,6 +16,7 @@
 import asyncio
 import concurrent.futures
 import ctypes
+import hashlib
 import os
 import re
 import secrets
@@ -442,6 +443,24 @@ class SupervisedWorkerConfig:
                 )
 
 
+_MAX_IPC_SOCKET_PATH_BYTES = 107
+
+
+def _validate_ipc_socket_paths(endpoints: tuple[str, ...]) -> None:
+    for addr in endpoints:
+        if addr.startswith("ipc://"):
+            path_bytes = addr[len("ipc://"):].encode("utf-8")
+            if len(path_bytes) > _MAX_IPC_SOCKET_PATH_BYTES:
+                raise ValueError(
+                    "Supervised IPC socket path exceeds Linux 107-byte limit")
+
+
+def supervised_request_shm_token(engine_epoch: str) -> str:
+    """Derive a per-engine SHM token for supervised frontend request payloads."""
+    digest = hashlib.sha256(engine_epoch.encode("utf-8")).hexdigest()[:16]
+    return f"req_{digest}"
+
+
 @dataclass(frozen=True)
 class SupervisedEngineConfig(SupervisedWorkerConfig):
     """Define the fixed lanes and credentials for one engine instance."""
@@ -473,6 +492,19 @@ class SupervisedEngineConfig(SupervisedWorkerConfig):
             raise ValueError("Missing supervised engine endpoint or epoch")
         if len(set(endpoints)) != len(endpoints):
             raise ValueError("Supervised engine endpoints must be distinct")
+        _validate_ipc_socket_paths(endpoints)
+        if not Path(self.ipc_dir).is_absolute():
+            raise ValueError("Supervised ipc_dir must be an absolute path")
+        ipc_root = Path(self.ipc_dir).resolve()
+        for addr in endpoints:
+            if addr.startswith("ipc://"):
+                sock_path = Path(addr[len("ipc://"):])
+                if not sock_path.is_absolute():
+                    raise ValueError(
+                        "Supervised IPC endpoints must use absolute paths")
+                if sock_path.parent.resolve() != ipc_root:
+                    raise ValueError(
+                        "Supervised IPC endpoints must reside in ipc_dir")
 
     @classmethod
     def allocate(cls,
@@ -484,21 +516,42 @@ class SupervisedEngineConfig(SupervisedWorkerConfig):
                 ) is not int or not 1 <= num_lanes <= MAX_NUM_FRONTENDS:
             raise ValueError("Invalid number of supervised result lanes")
         SupervisedWorkerConfig(**limits)
-        root = Path(ipc_dir or tempfile.mkdtemp(prefix="eng-")).absolute()
-        root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if root.stat().st_mode & 0o077:
-            raise ValueError("Supervised IPC directory must be private")
+        created_temp = False
+        if ipc_dir is None:
+            root = Path(tempfile.mkdtemp(prefix="eng-")).absolute()
+            created_temp = True
+        else:
+            root = Path(ipc_dir).absolute()
         prefix = f"ipc://{root}"
         engine_epoch = secrets.token_hex(16)
         suffix = engine_epoch[:12]
+        request_addr = f"{prefix}/request-{suffix}"
+        result_addrs = tuple(f"{prefix}/r{i}-{secrets.token_hex(8)}"
+                             for i in range(num_lanes))
+        control_addr = f"{prefix}/control-{suffix}"
+        owner_shutdown_addr = f"{prefix}/owner-{suffix}"
+        try:
+            if root.exists() and (root.stat().st_mode & 0o077):
+                raise ValueError("Supervised IPC directory must be private")
+            _validate_ipc_socket_paths((request_addr, *result_addrs,
+                                        control_addr, owner_shutdown_addr))
+            root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if root.stat().st_mode & 0o077:
+                raise ValueError("Supervised IPC directory must be private")
+        except Exception:
+            if created_temp:
+                try:
+                    root.rmdir()
+                except OSError:
+                    pass
+            raise
         return cls(ipc_dir=str(root),
-                   request_addr=f"{prefix}/request-{suffix}",
-                   result_addrs=tuple(f"{prefix}/r{i}-{secrets.token_hex(8)}"
-                                      for i in range(num_lanes)),
-                   control_addr=f"{prefix}/control-{suffix}",
+                   request_addr=request_addr,
+                   result_addrs=result_addrs,
+                   control_addr=control_addr,
                    hmac_key=secrets.token_bytes(32),
                    rpc_hmac_key=secrets.token_bytes(32),
-                   owner_shutdown_addr=f"{prefix}/owner-{suffix}",
+                   owner_shutdown_addr=owner_shutdown_addr,
                    owner_hmac_key=secrets.token_bytes(32),
                    engine_epoch=engine_epoch,
                    **limits)

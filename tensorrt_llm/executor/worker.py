@@ -153,6 +153,7 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
     supervised_config: Optional[SupervisedWorkerConfig] = None
     publisher_failure: Optional[Future] = None
     _publisher_stop_timed_out = False
+    _tokenizer_dir: Optional[str] = None
 
     def await_response_task(self) -> bool:
         if self.publisher_failure is None:
