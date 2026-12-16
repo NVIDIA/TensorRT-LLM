@@ -662,9 +662,8 @@ def test_native_nvfp4_kv_continuation_across_pages():
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or torch.cuda.get_device_capability() not in ((9, 0), (10, 0), (10, 3)),
-    reason="requires SM90, SM100 or SM103 BF16 paged sparse attention",
+    not torch.cuda.is_available() or not archs.served(torch.cuda.get_device_capability()),
+    reason=f"requires {archs.served_names()} BF16 paged sparse attention",
 )
 def test_bf16_triton_kv_continuation_across_pages() -> None:
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.indexer import IndexPlan
@@ -708,11 +707,11 @@ def test_bf16_triton_kv_continuation_across_pages() -> None:
 
 @pytest.mark.cpu_only
 def test_read_streams_dispatch_hopper_vs_blackwell() -> None:
-    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_90__default.modeling import (
-        ShortcutBf16Sm90ForCausalLM,
-    )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_10x__default.modeling import (
         ShortcutBf16ForCausalLM,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_90__default.modeling import (
+        ShortcutBf16Sm90ForCausalLM,
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import (
         ShortcutDecoder,
