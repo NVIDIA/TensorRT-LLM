@@ -22,12 +22,17 @@ def _import_strip_string():
         stubs["latex2sympy2"] = latex_mod
     if importlib.util.find_spec("sympy") is None:
         sympy_mod = types.ModuleType("sympy")
+        sympy_mod.N = lambda x: x
+        sympy_mod.simplify = lambda x: x
         sympy_parsing = types.ModuleType("sympy.parsing")
         sympy_latex = types.ModuleType("sympy.parsing.latex")
         sympy_latex.parse_latex = lambda x: x
+        sympy_parser = types.ModuleType("sympy.parsing.sympy_parser")
+        sympy_parser.parse_expr = lambda x: x
         stubs["sympy"] = sympy_mod
         stubs["sympy.parsing"] = sympy_parsing
         stubs["sympy.parsing.latex"] = sympy_latex
+        stubs["sympy.parsing.sympy_parser"] = sympy_parser
     if importlib.util.find_spec("word2number") is None:
         w2n_pkg = types.ModuleType("word2number")
         w2n_mod = types.ModuleType("word2number.w2n")
