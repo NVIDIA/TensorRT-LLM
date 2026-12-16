@@ -18,7 +18,7 @@
 import itertools
 import json
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
@@ -194,7 +194,7 @@ def _pinned_encoder_handoff(
 
 @pytest.fixture
 def saved_request_error() -> Iterator[tuple[ValueError, Iterator[ValueError | str]]]:
-    def requests() -> Iterator[ValueError | str]:
+    def requests() -> Generator[ValueError | str, None, None]:
         diagnostic = "caller diagnostic"
         try:
             raise ValueError("earlier request failed")
