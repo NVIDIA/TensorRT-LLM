@@ -1284,6 +1284,7 @@ def test_ctx_settlement_continues_when_diagnostic_emission_fails(
 ) -> None:
     request_id = 41
     session = SimpleNamespace(
+        close=Mock(return_value=True),
         wait_complete=Mock(return_value=WaitResult.COMPLETED),
         status=SessionStatus.READY,
         has_transferring_tasks=Mock(return_value=False),
@@ -1302,12 +1303,7 @@ def test_ctx_settlement_continues_when_diagnostic_emission_fails(
         return_value=([], [], [request_id], [request_id], set())
     )
 
-    def retire_send_session(rid: int, **_kwargs) -> None:
-        transceiver._send_sessions.pop(rid, None)
-        transceiver._send_reqs.pop(rid, None)
-
-    transceiver._retire_send_session = Mock(side_effect=retire_send_session)
-    transceiver._close_failed_sessions = Mock()
+    transceiver._retire_send_session = Mock(wraps=transceiver._retire_send_session)
     transceiver._transfer_worker = SimpleNamespace(sweep_stale_req_infos=Mock())
     transceiver._mapping = SimpleNamespace(rank=1, tp_rank=0, pp_rank=0, cp_rank=0)
     transceiver._instance_name = "ctx"
@@ -1365,10 +1361,7 @@ def test_ctx_settlement_continues_when_diagnostic_session_snapshot_is_stale(
         return [], [], [request_id], [request_id], set()
 
     transceiver._ctx_consensus_outcome = Mock(side_effect=retire_before_diagnostic_snapshot)
-    transceiver._retire_send_session = Mock(
-        side_effect=lambda rid, **_kwargs: transceiver._send_reqs.pop(rid, None)
-    )
-    transceiver._close_failed_sessions = Mock()
+    transceiver._retire_send_session = Mock(wraps=transceiver._retire_send_session)
     transceiver._transfer_worker = SimpleNamespace(sweep_stale_req_infos=Mock())
     transceiver._mapping = SimpleNamespace(rank=1, tp_rank=0, pp_rank=0, cp_rank=0)
     transceiver._instance_name = "ctx"

@@ -26,6 +26,7 @@ from types import TracebackType
 from typing import Literal, ParamSpec, TypeAlias, TypeVar, cast
 
 import torch
+from torch import autograd, compiler
 
 ProfilerRegion: TypeAlias = Literal["workflow", "mpi", "nccl", "nanobind", "kv", "moe"]
 MetadataValue: TypeAlias = (
@@ -42,6 +43,7 @@ MetadataValue: TypeAlias = (
 __all__ = [
     "MetadataValue",
     "MISSING_METADATA",
+    "OBSERVATION_ERRORS",
     "ProfilerRegion",
     "custom_region_active",
     "custom_region_enabled",
@@ -95,7 +97,7 @@ def _load_custom_regions() -> frozenset[ProfilerRegion]:
 _CUSTOM_REGIONS = _load_custom_regions()
 # Metadata access, literal validation, tensor conversion, and profiler operations
 # can fail independently of the observed workload.
-_OBSERVATION_ERRORS = (AttributeError, LookupError, TypeError, ValueError, RuntimeError, OSError)
+OBSERVATION_ERRORS = (AttributeError, LookupError, TypeError, ValueError, RuntimeError, OSError)
 
 
 def custom_region_enabled(region: ProfilerRegion) -> bool:
@@ -112,9 +114,9 @@ def custom_region_enabled(region: ProfilerRegion) -> bool:
 
 def custom_region_active(region: ProfilerRegion) -> bool:
     """Check selection and active profiling without adding graph breaks."""
-    if torch.compiler.is_compiling():
-        return False
-    return custom_region_enabled(region) and torch.autograd._profiler_enabled()
+    return (
+        not compiler.is_compiling() and region in _CUSTOM_REGIONS and autograd._profiler_enabled()
+    )
 
 
 def warn_profiler_failure(name: str, region: ProfilerRegion, phase: str, error: Exception) -> None:
@@ -208,13 +210,13 @@ def record_function_metadata_scope(
         metadata = metadata_factory() if metadata_factory is not None else None
         if metadata is not None and not isinstance(metadata, str):
             metadata = encode_metadata(region, metadata)
-    except _OBSERVATION_ERRORS as error:
+    except OBSERVATION_ERRORS as error:
         warn_profiler_failure(name, region, "metadata", error)
         metadata = None
     try:
         scope = torch.profiler.record_function(name, args=metadata)
         scope.__enter__()
-    except _OBSERVATION_ERRORS as error:
+    except OBSERVATION_ERRORS as error:
         warn_profiler_failure(name, region, "entry", error)
         scope = None
     try:
@@ -223,7 +225,7 @@ def record_function_metadata_scope(
         if scope is not None:
             try:
                 scope.__exit__(None, None, None)
-            except _OBSERVATION_ERRORS as error:
+            except OBSERVATION_ERRORS as error:
                 warn_profiler_failure(name, region, "cleanup", error)
 
 
