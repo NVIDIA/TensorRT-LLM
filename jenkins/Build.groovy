@@ -99,6 +99,11 @@ BOLT_CONSUME_TRIPLES = ""
 // turns it on, for builds whose wheel reaches the tests only inside the tarball.
 STORED_WHEEL_ENABLED = false
 
+// Default-false gate hoisted from globalVars.cbts_coverage_collection so canonical builds extract
+// and reuse native build-graph sidecars only for official post-merge test runs.
+@Field
+boolean CBTS_COLLECTION_ENABLED = false
+
 // In the CUDA base image, /bin/sh is the image's sh-wrap: it execs dash when
 // _CUDA_COMPAT_STATUS is set, and otherwise bash with the start-up scripts in BASH_ENV
 // (/etc/bash.bashrc, which sources docker/common/sh_env_wrapper.sh). On build pods,
@@ -196,6 +201,10 @@ def BOLT_PROFILE_BRANCH = "bolt_profile_branch"
 def BOLT_CONSUME_TRIPLES_KEY = "bolt_consume_triples"
 @Field
 def STORED_WHEEL_BUILD = "stored_wheel_build"
+@Field
+def JOB_TYPE = "job_type"
+@Field
+def CBTS_COVERAGE_COLLECTION = "cbts_coverage_collection"
 def globalVars = [
     (GITHUB_PR_API_URL): null,
     (CACHED_CHANGED_FILE_LIST): null,
@@ -215,6 +224,8 @@ def globalVars = [
     (BOLT_CONSUME_TRIPLES_KEY): "",
     // Pre-declared so updateMapWithJson() populates it from the parent.
     (STORED_WHEEL_BUILD): false,
+    (JOB_TYPE): null,
+    (CBTS_COVERAGE_COLLECTION): false,
 ]
 
 // TODO: Move common variables to an unified location
@@ -422,6 +433,37 @@ def cachedArtifactExists(String legacyPath, String netrcPath)
     error(artifactoryFailureMessage("aws", trtllm_utils.llmArtifactsRepoPath("aws", legacyPath), status, "read"))
 }
 
+// Maps a canonical packaged build tarball name to its CBTS host architecture, or "" for
+// noncanonical archives (SingleDevice, LLVM, Debug) that must not publish host build graphs.
+def cbtsGraphArchForTar(String tarName)
+{
+    if (tarName == "TensorRT-LLM.tar.gz") {
+        return "x86_64"
+    }
+    if (tarName == "TensorRT-LLM-GH200.tar.gz") {
+        return "aarch64"
+    }
+    return ""
+}
+
+// Returns the standalone CBTS build-graph sidecar map for canonical builds when official
+// post-merge collection is enabled, keeping the graph out of the main wheel artifacts map.
+def cbtsSidecarArtifactsForBuild(Map artifacts)
+{
+    if (!CBTS_COLLECTION_ENABLED || !artifacts) {
+        return [:]
+    }
+    def sidecars = [:]
+    for (entry in artifacts) {
+        def cbtsGraphArch = cbtsGraphArchForTar(entry.key.toString())
+        if (cbtsGraphArch) {
+            sidecars["cbts-coverage/native_build_graph_${cbtsGraphArch}.json.gz"] =
+                "cbts_native_build_graph_${cbtsGraphArch}.json.gz"
+        }
+    }
+    return sidecars
+}
+
 // Copies an earlier build's packaged builds into this run's directory on artifactory.nvidia.com,
 // with the copy API of that instance. When one of them is absent there, the run rebuilds.
 def copyCachedArtifacts(stageName, reuseArtifactPath, artifacts)
@@ -429,6 +471,8 @@ def copyCachedArtifacts(stageName, reuseArtifactPath, artifacts)
     def reused = false
     stage(stageName) {
         def sourceRoot = reuseArtifactPath
+        def targetRoot = ""
+        def copyApi = "${LLM_ARTIFACTS_LOCATIONS.aws.root}/api/copy"
         def netrcPath = ""
         try {
             catchError(
@@ -436,7 +480,7 @@ def copyCachedArtifacts(stageName, reuseArtifactPath, artifacts)
                 stageResult: 'UNSTABLE',
                 catchInterruptions: false) {
                 sourceRoot = trtllm_utils.llmArtifactsLocalRepoPath("aws", reuseArtifactPath)
-                def targetRoot = trtllm_utils.llmArtifactsLocalRepoPath("aws", UPLOAD_PATH)
+                targetRoot = trtllm_utils.llmArtifactsLocalRepoPath("aws", UPLOAD_PATH)
                 // The publishing credential copies.
                 netrcPath = "${pwd(tmp: true)}/artifactory-netrc-${UUID.randomUUID().toString()}"
                 trtllm_utils.writeArtifactoryNetrc(netrcPath)
@@ -450,7 +494,6 @@ def copyCachedArtifacts(stageName, reuseArtifactPath, artifacts)
                 if (absent) {
                     error("Cached artifacts are not on aws: ${absent.join(', ')}")
                 }
-                def copyApi = "${LLM_ARTIFACTS_LOCATIONS.aws.root}/api/copy"
                 for (artifact in artifacts) {
                     def sourcePath = "${sourceRoot}/${artifact.key}"
                     def targetPath = "${targetRoot}/${artifact.key}"
@@ -462,6 +505,34 @@ def copyCachedArtifacts(stageName, reuseArtifactPath, artifacts)
                     }
                 }
                 reused = true
+            }
+            if (reused) {
+                def cbtsSidecars = cbtsSidecarArtifactsForBuild(artifacts)
+                for (sidecar in cbtsSidecars) {
+                    try {
+                        def sidecarLegacyPath = "${reuseArtifactPath}/${sidecar.key}"
+                        def sidecarUrl = trtllm_utils.llmArtifactsUrl("aws", sidecarLegacyPath)
+                        def headStatus = artifactoryRequestStatus("HEAD", sidecarUrl, netrcPath)
+                        if (headStatus == "200") {
+                            def sidecarSource = "${sourceRoot}/${sidecar.key}"
+                            def sidecarTarget = "${targetRoot}/${sidecar.key}"
+                            echo "Copying cached CBTS native build graph ${sidecarSource} to ${sidecarTarget}"
+                            def copyStatus = artifactoryRequestStatus(
+                                "POST", "${copyApi}/${sidecarSource}?to=/${sidecarTarget}", netrcPath)
+                            if (!(copyStatus ==~ /2\d\d/)) {
+                                echo "WARNING: Cached CBTS native build graph copy to ${sidecarTarget} answered HTTP ${copyStatus} (non-fatal); reusing cached wheel without graph."
+                            }
+                        } else if (headStatus == "404") {
+                            echo "Cached CBTS native build graph absent at ${sidecarLegacyPath} (HTTP 404); reusing cached wheel without rebuild."
+                        } else {
+                            echo "WARNING: Cached CBTS native build graph check at ${sidecarLegacyPath} answered HTTP ${headStatus} (non-fatal); reusing cached wheel without graph."
+                        }
+                    } catch (InterruptedException e) {
+                        throw e
+                    } catch (Exception e) {
+                        echo "WARNING: Cached CBTS native build graph copy skipped (non-fatal): ${e}"
+                    }
+                }
             }
         } finally {
             if (netrcPath) {
@@ -519,6 +590,27 @@ def uploadPackagedBuilds(artifacts)
     }
 }
 
+// Publishes standalone CBTS sidecar artifacts (such as native_build_graph_<arch>.json.gz)
+// without failing or marking unstable the packaged wheel build on a graph-only upload error.
+def uploadCbtsSidecarArtifacts(Map cbtsSidecarArtifacts)
+{
+    if (!cbtsSidecarArtifacts) {
+        return
+    }
+    try {
+        uploadArtifacts(
+            cbtsSidecarArtifacts,
+            trtllm_utils.llmArtifactsRepoPath("aws", UPLOAD_PATH),
+            2,
+            'ArtifactoryAws'
+        )
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        echo "WARNING: CBTS native build graph upload failed (non-fatal): ${e}"
+    }
+}
+
 def buildOrCache(pipeline, key, reuseArtifactPath, artifacts, image, k8s_cpu, runner)
 {
     if (reuseArtifactPath) {
@@ -550,6 +642,12 @@ def buildOrCache(pipeline, key, reuseArtifactPath, artifacts, image, k8s_cpu, ru
                     timeout: 300
                 )
                 uploadPackagedBuilds(artifacts)
+                def cbtsSidecars = cbtsSidecarArtifactsForBuild(artifacts).findAll { _, localPath ->
+                    fileExists(localPath.toString())
+                }
+                if (cbtsSidecars) {
+                    uploadCbtsSidecarArtifacts(cbtsSidecars)
+                }
             }
         }
     })
@@ -608,7 +706,7 @@ def runLLMBuild(
     sh "pwd && ls -alh"
     sh "env | sort"
     sh "ccache -sv"
-    sh "rm -rf **/*.xml *.tar.gz"
+    sh "rm -rf **/*.xml *.tar.gz cbts_native_build_graph_*.json.gz"
 
     checkoutSourceWithLfs()
     // Set the version before copying the source, so the packaged source gets every version record.
@@ -706,6 +804,32 @@ def runLLMBuild(
     sh "cp ${LLM_ROOT}/cpp/build/attribution/missing_files.json TensorRT-LLM/attribution/ || true"
     sh "cp ${LLM_ROOT}/cpp/build/attribution/import_payload.json TensorRT-LLM/attribution/ || true"
     sh "cp ${LLM_ROOT}/cpp/build/attribution/file_mappings.json TensorRT-LLM/attribution/ || true"
+
+    // Precompile optional, relocatable host/Python/Torch ABI-matched CBTS runtime probes into the
+    // canonical CI tarball so compiler-less test workers (e.g. GB300 / Slurm) can attach both probes.
+    def cbtsGraphArch = cbtsGraphArchForTar(tarName)
+    if (cbtsGraphArch) {
+        sh """
+            mkdir -p TensorRT-LLM/attribution/cbts_native
+            PYTHONPATH=${LLM_ROOT}/jenkins/scripts/cbts python3 -c 'from cbts.coverage.collection.native_runtime import build_cuda_preload_hook; build_cuda_preload_hook("TensorRT-LLM/attribution/cbts_native/libcbts_cuda_hook.so")' || echo "CBTS libcbts_cuda_hook.so prebuild skipped (non-fatal)"
+            PYTHONPATH=${LLM_ROOT}/jenkins/scripts/cbts python3 -c 'from cbts.coverage.collection.native_runtime import build_torch_dispatch_hook; build_torch_dispatch_hook("TensorRT-LLM/attribution/cbts_native/_cbts_torch_dispatch.so")' || echo "CBTS _cbts_torch_dispatch.so prebuild skipped (non-fatal)"
+        """
+    }
+
+    // Post-Merge CBTS native build-graph extraction on canonical x86_64 and SBSA builds
+    // (excludes SingleDevice and LLVM variants; written outside TensorRT-LLM/ so it stays out of
+    // the wheel tarball and is uploaded separately in the Upload stage; non-fatal).
+    if (cbtsGraphArch && CBTS_COLLECTION_ENABLED) {
+        def cbtsGraphOut = "cbts_native_build_graph_${cbtsGraphArch}.json.gz"
+        sh """
+            rm -f '${cbtsGraphOut}'
+            (
+                PYTHONPATH=${LLM_ROOT}/jenkins/scripts/cbts python3 -m cbts.command coverage collection native-build-graph --build-dir ${LLM_ROOT}/cpp/build --repo-root ${LLM_ROOT} --prepare-query &&
+                cmake ${LLM_ROOT}/cpp/build &&
+                PYTHONPATH=${LLM_ROOT}/jenkins/scripts/cbts python3 -m cbts.command coverage collection native-build-graph --build-dir ${LLM_ROOT}/cpp/build --repo-root ${LLM_ROOT} --host-arch ${cbtsGraphArch} --out '${cbtsGraphOut}'
+            ) || { rm -f '${cbtsGraphOut}'; echo "CBTS native-build-graph (${cbtsGraphArch}) extraction skipped (non-fatal)"; }
+        """
+    }
 
     sh "mkdir -p TensorRT-LLM/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/"
     sh "cp -r ${LLM_ROOT}/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/cuda_ptx TensorRT-LLM/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/"
@@ -974,6 +1098,10 @@ def launchStages(pipeline, cpu_arch, enableFailFast, globalVars)
         if (globalVars[BOLT_PUBLISH_VARIANT_KEY]?.toString() == "true") {
             BOLT_PUBLISH_VARIANT = true
             echo "[bolt-consume] publishing bolted- variant via globalVars.bolt_publish_variant"
+        }
+        CBTS_COLLECTION_ENABLED = (globalVars["cbts_coverage_collection"]?.toString() == "true")
+        if (CBTS_COLLECTION_ENABLED) {
+            echo "[cbts] native build-graph collection enabled via globalVars.cbts_coverage_collection"
         }
     }
 

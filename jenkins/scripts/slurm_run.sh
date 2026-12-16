@@ -93,6 +93,55 @@ else
     sleep 30
 fi
 
+# Attach prebuilt CBTS native CUDA/Torch runtime hooks packaged in the main CI tarball
+# (falling back to in-container compilation only when absent) when this stage rendered a
+# non-empty .coveragerc (non-CBTS stages leave an empty file). Runs inside the srun
+# container so image-defined LD_PRELOAD entries are preserved intact.
+if [ -s "${coverageConfigFile:-}" ]; then
+    mkdir -p /tmp/cbts_native 2>/dev/null || true
+    cbtsPrebuiltDir=""
+    for _cbts_cand in \
+        "${resourcePathNode:-}/TensorRT-LLM/attribution/cbts_native" \
+        "${llmSrcNode:-}/../attribution/cbts_native" \
+        "${llmSrcNode:-}/attribution/cbts_native"; do
+        if [ -n "$_cbts_cand" ] && [ -d "$_cbts_cand" ]; then
+            cbtsPrebuiltDir="$_cbts_cand"
+            break
+        fi
+    done
+    if [ ! -f /tmp/cbts_native/libcbts_cuda_hook.so ] && [ -n "$cbtsPrebuiltDir" ] && [ -f "$cbtsPrebuiltDir/libcbts_cuda_hook.so" ]; then
+        _cbts_tmp_cuda="/tmp/cbts_native/.tmp-libcbts_cuda_hook.so.$$.${SLURM_PROCID:-0}"
+        if cp -f "$cbtsPrebuiltDir/libcbts_cuda_hook.so" "$_cbts_tmp_cuda" 2>/dev/null; then
+            chmod 755 "$_cbts_tmp_cuda" 2>/dev/null || true
+            mv -f "$_cbts_tmp_cuda" /tmp/cbts_native/libcbts_cuda_hook.so 2>/dev/null || rm -f "$_cbts_tmp_cuda"
+        fi
+    fi
+    if [ ! -f /tmp/cbts_native/libcbts_cuda_hook.so ]; then
+        PYTHONPATH="$llmSrcNode/jenkins/scripts/cbts${PYTHONPATH:+:$PYTHONPATH}" python3 -c \
+            'from cbts.coverage.collection.native_runtime import build_cuda_preload_hook; build_cuda_preload_hook("/tmp/cbts_native/libcbts_cuda_hook.so")' || true
+    fi
+    if [ ! -f /tmp/cbts_native/_cbts_torch_dispatch.so ] && [ -n "$cbtsPrebuiltDir" ] && [ -f "$cbtsPrebuiltDir/_cbts_torch_dispatch.so" ]; then
+        _cbts_tmp_torch="/tmp/cbts_native/.tmp-_cbts_torch_dispatch.so.$$.${SLURM_PROCID:-0}"
+        if cp -f "$cbtsPrebuiltDir/_cbts_torch_dispatch.so" "$_cbts_tmp_torch" 2>/dev/null; then
+            chmod 755 "$_cbts_tmp_torch" 2>/dev/null || true
+            mv -f "$_cbts_tmp_torch" /tmp/cbts_native/_cbts_torch_dispatch.so 2>/dev/null || rm -f "$_cbts_tmp_torch"
+        fi
+    fi
+    if [ ! -f /tmp/cbts_native/_cbts_torch_dispatch.so ]; then
+        PYTHONPATH="$llmSrcNode/jenkins/scripts/cbts${PYTHONPATH:+:$PYTHONPATH}" python3 -c \
+            'from cbts.coverage.collection.native_runtime import build_torch_dispatch_hook; build_torch_dispatch_hook("/tmp/cbts_native/_cbts_torch_dispatch.so")' || true
+    fi
+    if [ -f /tmp/cbts_native/libcbts_cuda_hook.so ]; then
+        case ":${LD_PRELOAD:-}:" in
+            *":/tmp/cbts_native/libcbts_cuda_hook.so:"*) ;;
+            *) export LD_PRELOAD="/tmp/cbts_native/libcbts_cuda_hook.so${LD_PRELOAD:+:$LD_PRELOAD}" ;;
+        esac
+    fi
+    if [ -f /tmp/cbts_native/_cbts_torch_dispatch.so ]; then
+        export CBTS_TORCH_DISPATCH_SO="/tmp/cbts_native/_cbts_torch_dispatch.so"
+    fi
+fi
+
 # Library path + UCX/PMIx fixups shared with the disagg cache-transceiver
 # precheck (slurm_precheck_run.sh) -- keeping them in one place guarantees the
 # precheck observes the same network environment as the real test steps.

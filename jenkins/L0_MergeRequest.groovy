@@ -65,6 +65,8 @@ LLM_ARTIFACTS_CREDENTIALS_ID = trtllm_utils.llmArtifactsLocation("aws").credenti
 // The exit status of jenkins/scripts/read_test_results.sh when a listing failed or a name could
 // not be read.
 READ_INCOMPLETE = 1
+// The exit status of jenkins/scripts/fetch_build_artifact.sh when the requested object is absent.
+FETCH_ABSENT = 2
 // The names of the archives under test-results/ that hold a stage attempt's results: its final
 // archive and its checkpoint. An extended regular expression, as read_test_results.sh takes it.
 TEST_RESULT_ARCHIVE_ERE = '^results-.*\\.tar\\.gz$'
@@ -228,6 +230,10 @@ def INFRA_DRY_RUN = "infra_dry_run"
 // CBTS per-test coverage is limited to the official post-merge pipeline.
 @Field
 def ENABLE_CBTS_COVERAGE = true
+// Version-controlled rollout switch for CBTS Native C/C++/CUDA selection, passed to
+// `cbts.command main --native-mode` ("off" | "enabled"; see SELECTION.md §9).
+@Field
+def CBTS_NATIVE_MODE = "off"
 // Version-controlled Tier 2 application policy. Coverage decisions are evaluated
 // for every eligible PR, but only these authors receive coverage-based narrowing.
 // Keep the policy in the infra-owned Groovy boundary so rollout requires infra review.
@@ -390,6 +396,10 @@ def POST_MERGE_BUILD_NUMBER = "post_merge_build_number"
 // jenkins/ci_versions.properties.
 @Field
 def TRTLLM_RELEASE_REPO = "TRTLLM_RELEASE_REPO"
+// Default-false pipeline gate forwarded to Build.groovy so native build-graph extraction and
+// sidecar cache reuse run only on official post-merge test runs (never pre-merge or build-only).
+@Field
+def CBTS_COVERAGE_COLLECTION = "cbts_coverage_collection"
 def globalVars = [
     (GITHUB_PR_API_URL): gitlabParamsFromBot.get('github_pr_api_url', null),
     (BASE_COMMIT): gitlabParamsFromBot.get('base_commit', null),
@@ -410,6 +420,7 @@ def globalVars = [
     (JOB_TYPE): env.JOB_BASE_NAME,
     (POST_MERGE_BUILD_NUMBER): (env.JOB_NAME ==~ /.*PostMerge.*/) ? env.BUILD_NUMBER : null,
     (TRTLLM_RELEASE_REPO): null,
+    (CBTS_COVERAGE_COLLECTION): "false",
 ]
 globalVars[BUILD_BRANCH] = resolveBuildBranch(globalVars)
 // Compare against "true" rather than relying on Groovy truthiness: the bot phrase
@@ -584,6 +595,31 @@ def checkoutSourceWithoutLfs(String ref)
     trtllm_utils.checkoutSource(LLM_REPO, ref, LLM_ROOT, true, false)
 }
 
+// Returns true only for official post-merge test pipelines with CBTS coverage enabled,
+// excluding pre-merge `/bot run --post-merge` requests and all build-only / non-test dispatches.
+def isCbtsCoverageCollectionEligible(testFilter)
+{
+    if (!ENABLE_CBTS_COVERAGE) {
+        return false
+    }
+    if (!(env.JOB_NAME ==~ /.*PostMerge.*/)) {
+        return false
+    }
+    if (GEN_POST_MERGE_BUILDS_ONLY ||
+        (params.genPostMergeBuildsOnly?.toString()?.toBoolean() ?: false) ||
+        isReleaseCheckMode ||
+        runMode == "nightly_release" ||
+        (testFilter[INFRA_DRY_RUN] ?: false) ||
+        (testFilter[ENABLE_SKIP_TEST] ?: false) ||
+        (X86_TEST_CHOICE == STAGE_CHOICE_SKIP && SBSA_TEST_CHOICE == STAGE_CHOICE_SKIP) ||
+        (testFilter[(TEST_STAGE_LIST)]?.contains("Build-Docker-Images") ?: false) ||
+        (testFilter[(EXTRA_STAGE_LIST)]?.contains("Build-Docker-Images") ?: false) ||
+        (testFilter[(TEST_STAGE_LIST)]?.contains("NGC-Container-Scanning") ?: false)) {
+        return false
+    }
+    return true
+}
+
 def setupPipelineEnvironment(pipeline, testFilter, globalVars)
 {
     sh "env | sort"
@@ -625,6 +661,7 @@ def setupPipelineEnvironment(pipeline, testFilter, globalVars)
         testFilter[(MULTI_GPU_FILE_CHANGED)] = false
         testFilter[(ONLY_ONE_GROUP_CHANGED)] = ""
         testFilter[(AUTO_TRIGGER_TAG_LIST)] = []
+        testFilter[(CBTS_COVERAGE)] = false
         pipeline.echo("CBTS is skipped for the infrastructure dry run.")
     } else {
         testFilter[(MULTI_GPU_FILE_CHANGED)] = getMultiGpuFileChanged(pipeline, testFilter, globalVars)
@@ -632,9 +669,10 @@ def setupPipelineEnvironment(pipeline, testFilter, globalVars)
         testFilter[(AUTO_TRIGGER_TAG_LIST)] = getAutoTriggerTagList(pipeline, testFilter, globalVars)
         testFilter[(CBTS_RESULT)] = getCbtsResult(pipeline, testFilter, globalVars)
         // L0_Test applies stage eligibility after the pipeline-level gate.
-        testFilter[(CBTS_COVERAGE)] = ENABLE_CBTS_COVERAGE && (env.JOB_NAME ==~ /.*PostMerge.*/)
+        testFilter[(CBTS_COVERAGE)] = isCbtsCoverageCollectionEligible(testFilter)
     }
-    pipeline.echo("CBTS coverage eligible: ${testFilter[(CBTS_COVERAGE)]}")
+    globalVars["cbts_coverage_collection"] = testFilter[(CBTS_COVERAGE)] ? "true" : "false"
+    pipeline.echo("CBTS coverage eligible: ${testFilter[(CBTS_COVERAGE)]} (cbts_coverage_collection=${globalVars['cbts_coverage_collection']})")
     testFilter[(OSS_COMPLIANCE_FILE_CHANGED)] = getOssComplianceFileChanged(pipeline, globalVars)
     getContainerURIs().each { k, v ->
         globalVars[k] = v
@@ -1447,10 +1485,11 @@ def getCbtsResult(pipeline, testFilter, globalVars)
             return null
         }
         def coveragePilotEligible = false
+        def nativeArgs = CBTS_NATIVE_MODE == "off" ? "" : " --native-mode ${CBTS_NATIVE_MODE}"
         // Ask Python which file patterns need diffs, fetch them.
         def patternsOut = sh(
             script: "cd ${LLM_ROOT} && PYTHONPATH=jenkins/scripts/cbts " +
-                    "python3 -m cbts.command main --list-needed-diffs",
+                    "python3 -m cbts.command main --list-needed-diffs${nativeArgs}",
             returnStdout: true,
         ).trim()
         def needsDiffFor = patternsOut ? patternsOut.readLines().collect { it.trim() }.findAll { it } : []
@@ -1475,7 +1514,7 @@ def getCbtsResult(pipeline, testFilter, globalVars)
         writeFile file: inputPath, text: inputJson
 
         def mainCmd = "cd ${LLM_ROOT} && PYTHONPATH=jenkins/scripts/cbts " +
-                      "python3 -m cbts.command main cbts_input.json"
+                      "python3 -m cbts.command main cbts_input.json${nativeArgs}"
         def output = sh(script: mainCmd, returnStdout: true)
         def result = _cbtsParseSelectionResult(output)
 
@@ -2207,9 +2246,226 @@ def readRunTestResults(String reader, String helper, String nameEre, String excl
     }
 }
 
+// Downloads available native_build_graph_<arch>.json.gz sidecars into destDir using the scoped
+// fetch_build_artifact.sh helper inside an active withTestResultsReader block (while the netrc
+// credential is valid). Bounds each transfer, distinguishes FETCH_ABSENT (2) from read failures,
+// verifies gzip integrity, and removes incomplete files so reduction runs outside credential scope.
+def fetchNativeBuildGraphs(String helper, List<String> archs, String destDir, int perGraphTimeoutSec = 120)
+{
+    sh "mkdir -p '${destDir}'"
+    def result = [files: [], absent: [], failed: []]
+    for (garch in archs) {
+        def artifactPath = "${UPLOAD_PATH}/cbts-coverage/native_build_graph_${garch}.json.gz"
+        def destPath = "${destDir}/native_build_graph_${garch}.json.gz"
+        sh "rm -f '${destPath}' '${destPath}.part'"
+        def rc = sh(
+            label: "Fetch CBTS native build graph (${garch})",
+            returnStatus: true,
+            script: "timeout ${perGraphTimeoutSec} bash '${helper}' '${artifactPath}' '${destPath}'"
+        )
+        if (rc == 0 && fileExists(destPath)) {
+            def validRc = sh(
+                label: "Verify CBTS native build graph (${garch})",
+                returnStatus: true,
+                script: "gzip -t '${destPath}'"
+            )
+            if (validRc == 0) {
+                result.files.add(destPath)
+            } else {
+                sh "rm -f '${destPath}' '${destPath}.part'"
+                result.failed.add("${garch} (corrupt gzip)")
+                markStageUnstable(
+                    "CBTS native build graph (${garch}) downloaded from ${artifactPath} failed gzip verification.")
+            }
+        } else if (rc == FETCH_ABSENT) {
+            sh "rm -f '${destPath}' '${destPath}.part'"
+            result.absent.add(garch)
+            echo "CBTS native build graph (${garch}): absent at ${artifactPath}, skipping."
+        } else {
+            sh "rm -f '${destPath}' '${destPath}.part'"
+            result.failed.add("${garch} (exit ${rc})")
+            markStageUnstable(
+                "CBTS native build graph (${garch}) read failed at ${artifactPath} (fetch_build_artifact.sh exited ${rc}); see its message above.")
+        }
+    }
+    return result
+}
+
+// Extracts `.cbtscov.*.sqlite` leaves and `.cbtsnative.*.spool` files directly from stage
+// `results-*.tar.gz` archives into `covDir` under unique archive+member flat names, deduplicating
+// spools/leaves re-archived across stage retries so one child emission is never counted twice.
+def extractCbtsCoverageInputs(String covDir = "cov")
+{
+    sh "rm -rf '${covDir}' && mkdir -p '${covDir}'"
+    def countsJson = ""
+    withEnv(["CBTS_EXTRACT_COV_DIR=${covDir}"]) {
+        countsJson = sh(
+            label: "Extract CBTS SQLite leaves and native spools",
+            returnStdout: true,
+            script: '''
+                python3 - <<'CBTS_EXTRACT_PY'
+import hashlib
+import json
+import os
+import pathlib
+import re
+import tarfile
+
+cov_dir = pathlib.Path(os.environ["CBTS_EXTRACT_COV_DIR"])
+cov_dir.mkdir(parents=True, exist_ok=True)
+
+retry_tag_re = re.compile(r"^(?P<base>.+?)(?P<tag>(?:-pod-(?P<pod>[0-9]+))?(?:-attempt-(?P<att>[0-9]+))?)$")
+
+def split_stage_and_tag(stem: str) -> tuple[str, str, int, int]:
+    m = retry_tag_re.match(stem)
+    if m and m.group("tag"):
+        return m.group("base"), m.group("tag"), int(m.group("pod") or 1), int(m.group("att") or 1)
+    return stem, "", 1, 1
+
+def strip_retry_tag(tail: str, archive_tag: str) -> str:
+    if archive_tag and tail.endswith(archive_tag):
+        return tail[: -len(archive_tag)]
+    m = retry_tag_re.match(tail)
+    if m and m.group("tag"):
+        return m.group("base")
+    return tail
+
+def safe_token(text: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]", "_", text).strip("._") or "item"
+
+def stream_to_file_and_hash(src_fobj, dst_path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with dst_path.open("wb") as out_f:
+        while True:
+            chunk = src_fobj.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+            out_f.write(chunk)
+    return h.hexdigest()
+
+archives = sorted(pathlib.Path(".").glob("results-*.tar.gz"))
+parsed_archives = []
+archive_stems_present = set()
+for arc in archives:
+    stem = arc.name[len("results-") : -len(".tar.gz")]
+    if stem.endswith("-progress"):
+        base, tag, pod_n, att_n = split_stage_and_tag(stem[: -len("-progress")])
+        is_progress = 1
+    else:
+        base, tag, pod_n, att_n = split_stage_and_tag(stem)
+        is_progress = 0
+        archive_stems_present.add(stem)
+    parsed_archives.append((base, pod_n, att_n, is_progress, stem, tag, arc))
+
+parsed_archives.sort(key=lambda item: (item[0], item[1], item[2], item[3], item[4]))
+
+seen_by_stage: dict[tuple[str, str], set[tuple[str, str]]] = {}
+sqlite_count = 0
+spool_count = 0
+dedup_skipped = 0
+
+if parsed_archives:
+    for base, _pod_n, _att_n, _is_prog, stem, tag, arc in parsed_archives:
+        safe_stem = safe_token(stem)
+        expected_cbts_dir = f"cbts{tag}"
+        try:
+            tf_ctx = tarfile.open(arc, mode="r:*")
+        except (tarfile.TarError, OSError):
+            continue
+        with tf_ctx as tf:
+            for idx, member in enumerate(tf.getmembers()):
+                if not member.isfile():
+                    continue
+                norm_path = member.name.replace(chr(92), "/").lstrip("./")
+                parts = [p for p in norm_path.split("/") if p and p != "."]
+                if not parts:
+                    continue
+                bname = parts[-1]
+                is_sqlite = bname.startswith(".cbtscov.") and bname.endswith(".sqlite")
+                is_spool = bname.startswith(".cbtsnative.") and bname.endswith(".spool")
+                if not (is_sqlite or is_spool):
+                    continue
+                cbts_dirs = [p for p in parts[:-1] if p == "cbts" or p.startswith("cbts-")]
+                if tag and cbts_dirs and cbts_dirs[-1] != expected_cbts_dir:
+                    older_tag = cbts_dirs[-1][len("cbts") :]
+                    if f"{base}{older_tag}" in archive_stems_present:
+                        dedup_skipped += 1
+                        continue
+                fobj = tf.extractfile(member)
+                if fobj is None:
+                    continue
+                kind = "sqlite" if is_sqlite else "spool"
+                orig_tail = (
+                    bname[len(".cbtscov.") : -len(".sqlite")]
+                    if is_sqlite
+                    else bname[len(".cbtsnative.") : -len(".spool")]
+                )
+                safe_tail = safe_token(orig_tail)
+                out_name = (
+                    f".cbtscov.{safe_stem}.{idx}.{safe_tail}.sqlite"
+                    if is_sqlite
+                    else f".cbtsnative.{safe_stem}.{idx}.{safe_tail}.spool"
+                )
+                out_path = cov_dir / out_name
+                digest = stream_to_file_and_hash(fobj, out_path)
+                canon_tail = strip_retry_tag(orig_tail, tag)
+                stage_seen = seen_by_stage.setdefault((base, kind), set())
+                fp_key = (canon_tail, digest)
+                if fp_key in stage_seen:
+                    out_path.unlink(missing_ok=True)
+                    dedup_skipped += 1
+                    continue
+                stage_seen.add(fp_key)
+                if is_sqlite:
+                    sqlite_count += 1
+                else:
+                    spool_count += 1
+else:
+    cov_resolved = cov_dir.resolve()
+    idx = 0
+    for root, dirs, files in os.walk("."):
+        dirs[:] = [
+            d for d in sorted(dirs)
+            if pathlib.Path(root, d).resolve() != cov_resolved and d not in (".git", "llm", "cbts-graphs")
+        ]
+        for bname in sorted(files):
+            is_sqlite = bname.startswith(".cbtscov.") and bname.endswith(".sqlite")
+            is_spool = bname.startswith(".cbtsnative.") and bname.endswith(".spool")
+            if not (is_sqlite or is_spool):
+                continue
+            src_path = pathlib.Path(root, bname)
+            rel_parent = safe_token(os.path.relpath(root, "."))
+            orig_tail = (
+                bname[len(".cbtscov.") : -len(".sqlite")]
+                if is_sqlite
+                else bname[len(".cbtsnative.") : -len(".spool")]
+            )
+            out_name = (
+                f".cbtscov.{rel_parent}.{idx}.{safe_token(orig_tail)}.sqlite"
+                if is_sqlite
+                else f".cbtsnative.{rel_parent}.{idx}.{safe_token(orig_tail)}.spool"
+            )
+            with src_path.open("rb") as src_f:
+                stream_to_file_and_hash(src_f, cov_dir / out_name)
+            if is_sqlite:
+                sqlite_count += 1
+            else:
+                spool_count += 1
+            idx += 1
+
+print(json.dumps({"sqlite_count": sqlite_count, "spool_count": spool_count, "dedup_skipped": dedup_skipped}))
+CBTS_EXTRACT_PY
+            '''
+        ).trim()
+    }
+    def lastLine = countsJson ? countsJson.readLines().last().trim() : '{"sqlite_count":0,"spool_count":0,"dedup_skipped":0}'
+    return readJSON(text: lastLine, returnPojo: true)
+}
+
 // Upload sqlite-only post-merge coverage after single-GPU finishes, before multi-GPU starts; non-fatal.
 def uploadArchCoverage(String arch, pipeline, testFilter) {
-    if (!testFilter[(CBTS_COVERAGE)] || !testFilter[(IS_POST_MERGE)]) {
+    if (!testFilter[(CBTS_COVERAGE)]) {
         return
     }
     // The results archives of SBSA stages; every other one is x86_64.
@@ -2221,7 +2477,9 @@ def uploadArchCoverage(String arch, pipeline, testFilter) {
                 def podSpec = createKubernetesPodConfig("", "agent", "amd64", "Upload Single-GPU Coverage (${arch})")
                 trtllm_utils.launchKubernetesPod(pipeline, podSpec, "alpine", {
                     stage("Upload Single-GPU Coverage (${arch})") {
-                        sh "rm -rf cov && mkdir -p cov"
+                        def earlyGraphArch = (arch == "SBSA") ? "aarch64" : "x86_64"
+                        def earlyGraphFetch = [files: [], absent: [], failed: []]
+                        sh "rm -rf cov cbts-graphs && mkdir -p cov cbts-graphs"
                         trtllm_utils.llmExecStepWithRetry(pipeline, script: "apk add --no-cache curl bash python3 py3-pip")
                         trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 config set global.break-system-packages true")
                         withTestResultsReader { reader, helper ->
@@ -2230,27 +2488,37 @@ def uploadArchCoverage(String arch, pipeline, testFilter) {
                             } else {
                                 readRunTestResults(reader, helper, TEST_RESULT_ARCHIVE_ERE, sbsaArchiveEre)
                             }
+                            earlyGraphFetch = fetchNativeBuildGraphs(helper, [earlyGraphArch], "cbts-graphs", 120)
                         }
-                        sh "find . -name 'results-*.tar.gz' -type f -exec tar -zxvf {} \\; || true"
-                        sh "find . -type f -name '.cbtscov.*.sqlite' -exec mv -t cov/ {} + || true"
-                        def fileCount = sh(returnStdout: true, script: 'find cov -name ".cbtscov.*.sqlite" | wc -l').replaceAll("\\s","").toInteger()
-                        if (fileCount > 0) {
+                        def inputCounts = extractCbtsCoverageInputs("cov")
+                        int sqliteCount = (inputCounts.sqlite_count ?: 0) as int
+                        int spoolCount = (inputCounts.spool_count ?: 0) as int
+                        echo "CBTS Single-GPU coverage inputs (${arch}): sqlite=${sqliteCount}, spool=${spoolCount}, dedup_skipped=${inputCounts.dedup_skipped ?: 0}"
+                        if (sqliteCount > 0 || spoolCount > 0) {
                             checkoutSourceWithoutLfs(env.gitlabCommit)
                             // This is minimal alpine pod, install the libraries needed by CBTS utilities manually
                             trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install -r ${LLM_ROOT}/jenkins/scripts/cbts/requirements.txt")
+                            def usableEarlyGraphs = earlyGraphFetch.failed.isEmpty() ? earlyGraphFetch.files : []
+                            if (!earlyGraphFetch.failed.isEmpty()) {
+                                echo "WARNING: CBTS native build graph read failed (${earlyGraphFetch.failed.join(', ')}); withholding native graphs so incomplete native coverage is not published for pruning."
+                            } else if (usableEarlyGraphs.isEmpty()) {
+                                echo "WARNING: No CBTS native build graph available for ${earlyGraphArch}; publishing Python-only early coverage (not eligible for native pruning)."
+                            }
+                            def earlyGraphArgs = usableEarlyGraphs.collect { "--native-build-graph '${it}'" }.join(" ")
                             sh """
-                                PYTHONPATH=${LLM_ROOT}/jenkins/scripts/cbts \
-                                python3 -m cbts.command coverage collection pystart-report \
-                                    --glob 'cov/.cbtscov.*.sqlite' \
-                                    --out-sqlite cov/cbts_touchmap.sqlite
+                                PYTHONPATH=${LLM_ROOT}/jenkins/scripts/cbts python3 -m cbts.command coverage collection pystart-report --glob 'cov/.cbtscov.*.sqlite' --out-sqlite cov/cbts_touchmap.sqlite --source-root ${LLM_ROOT} ${earlyGraphArgs}
                             """
-                            sh "cd cov && tar czf cbts_pystart_report_${arch}.tar.gz cbts_touchmap.sqlite"
-                            trtllm_utils.uploadArtifacts("cov/cbts_pystart_report_${arch}.tar.gz",
+                            def earlyArchiveName = (sqliteCount > 0)
+                                ? "cbts_pystart_report_${arch}.tar.gz"
+                                : "cbts_pystart_spool_only_${arch}.tar.gz"
+                            sh "cd cov && tar czf '${earlyArchiveName}' cbts_touchmap.sqlite"
+                            trtllm_utils.uploadArtifacts("cov/${earlyArchiveName}",
                                 testResultsDirTarget("cbts-coverage"), "aws")
-                            echo "CBTS early coverage (${arch}): " +
-                                trtllm_utils.llmArtifactsBrowseUrl("aws", "${UPLOAD_PATH}/cbts-coverage/cbts_pystart_report_${arch}.tar.gz")
+                            def reportKind = (sqliteCount > 0) ? "early coverage" : "diagnostic spool-only coverage"
+                            echo "CBTS ${reportKind} (${arch}): " +
+                                trtllm_utils.llmArtifactsBrowseUrl("aws", "${UPLOAD_PATH}/cbts-coverage/${earlyArchiveName}")
                         } else {
-                            echo "CBTS Single-GPU coverage (${arch}): no data files found, skipping."
+                            echo "CBTS Single-GPU coverage (${arch}): no SQLite or native spool files found (sqlite=0, spool=0), skipping."
                         }
                     }
                 })
@@ -2278,9 +2546,13 @@ def collectTestResults(pipeline, testFilter, globalVars)
 {
     def collectResultPodSpec = createKubernetesPodConfig("", "agent", "amd64", "Collect Test Result")
     trtllm_utils.launchKubernetesPod(pipeline, collectResultPodSpec, "alpine", {
+        def cbtsGraphFetch = [files: [], absent: [], failed: []]
         // 1. Serial: download tarballs, extract, and run junit
         stage ("Collect Test Result") {
-            sh "rm -rf **/*.xml *.tar.gz"
+            sh "rm -rf **/*.xml *.tar.gz cbts-graphs"
+            if (testFilter[(CBTS_COVERAGE)]) {
+                sh "mkdir -p cbts-graphs"
+            }
 
             trtllm_utils.llmExecStepWithRetry(pipeline, script: "apk add --no-cache curl bash")
             trtllm_utils.llmExecStepWithRetry(pipeline, script: "apk add python3")
@@ -2288,6 +2560,9 @@ def collectTestResults(pipeline, testFilter, globalVars)
             // archive could not be read or is not a valid archive.
             withTestResultsReader { reader, helper ->
                 readRunTestResults(reader, helper, TEST_RESULT_ARCHIVE_ERE)
+                if (testFilter[(CBTS_COVERAGE)]) {
+                    cbtsGraphFetch = fetchNativeBuildGraphs(helper, ["x86_64", "aarch64"], "cbts-graphs", 120)
+                }
             }
             sh "ls -l | grep \"tar.gz\" || true"
 
@@ -2296,11 +2571,13 @@ def collectTestResults(pipeline, testFilter, globalVars)
 
             junit(testResults: '**/results*.xml', allowEmptyResults : true, keepProperties: true)
 
-            // Pre-install shared dependencies for parallel tasks
-            trtllm_utils.llmExecStepWithRetry(pipeline, script: "apk add py3-pip")
-            trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 config set global.break-system-packages true")
-            // This is minimal alpine pod, install the libraries needed by CBTS utilities manually
-            trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install -r ${LLM_ROOT}/jenkins/scripts/cbts/requirements.txt")
+            if (testFilter[(CBTS_COVERAGE)]) {
+                // Install CBTS CLI dependencies only when post-merge coverage collection is enabled.
+                trtllm_utils.llmExecStepWithRetry(pipeline, script: "apk add py3-pip")
+                trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 config set global.break-system-packages true")
+                // This is minimal alpine pod, install the libraries needed by CBTS utilities manually
+                trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install -r ${LLM_ROOT}/jenkins/scripts/cbts/requirements.txt")
+            }
         } // Collect test result stage
 
         // Process reports and run agent-side failure analysis concurrently.
@@ -2348,48 +2625,67 @@ def collectTestResults(pipeline, testFilter, globalVars)
                 echo "Rerun Report failed or timed out: ${e.toString()}"
             }
         }
-        parallelTasks["Test Coverage"] = {
-            try {
-            timeout(time: 10, unit: 'MINUTES') {
-            try {
-                stage("Test Coverage") {
-                    sh "ls"
-                    sh "rm -rf cov && mkdir -p cov"
-                    // Collect the per-process PY_START data files from every stage's results tarball.
-                    sh "find . -type f -name '.cbtscov.*.sqlite' -exec mv -t cov/ {} + || true"
-                    sh "cd cov && ls -la"
-                    def fileCount = sh(returnStdout: true, script: 'find cov -name ".cbtscov.*.sqlite" | wc -l').replaceAll("\\s","").toInteger()
-                    if (fileCount == 0) {
-                        echo "CBTS coverage skipped: no PY_START data files."
-                        return
+        if (testFilter[(CBTS_COVERAGE)]) {
+            parallelTasks["Test Coverage"] = {
+                boolean interruptionWasActualInsideTimeout = false
+                try {
+                    timeout(time: 10, unit: 'MINUTES') {
+                        try {
+                            stage("Test Coverage") {
+                                sh "ls"
+                                def inputCounts = extractCbtsCoverageInputs("cov")
+                                int sqliteCount = (inputCounts.sqlite_count ?: 0) as int
+                                int spoolCount = (inputCounts.spool_count ?: 0) as int
+                                echo "CBTS coverage inputs: sqlite=${sqliteCount}, spool=${spoolCount}, dedup_skipped=${inputCounts.dedup_skipped ?: 0}"
+                                sh "cd cov && ls -la"
+                                if (sqliteCount == 0 && spoolCount == 0) {
+                                    echo "CBTS coverage skipped: no PY_START SQLite or native spool files (sqlite=0, spool=0)."
+                                    return
+                                }
+                                def usableGraphs = cbtsGraphFetch.failed.isEmpty() ? cbtsGraphFetch.files : []
+                                if (!cbtsGraphFetch.failed.isEmpty()) {
+                                    markStageUnstable(
+                                        "CBTS native build graph read failed (${cbtsGraphFetch.failed.join(', ')}); withholding native graphs so incomplete native coverage is not published for pruning.")
+                                } else if (usableGraphs.isEmpty()) {
+                                    echo "WARNING: No CBTS native build graphs available; publishing Python-only coverage report (not eligible for native pruning)."
+                                }
+                                // Merge into the indexed touch DB and summary, fusing verified native build graphs outside credential scope.
+                                def nativeGraphArgs = usableGraphs.collect { "--native-build-graph '${it}'" }.join(" ")
+                                sh """
+                                    PYTHONPATH=${LLM_ROOT}/jenkins/scripts/cbts python3 -m cbts.command coverage collection pystart-report --glob 'cov/.cbtscov.*.sqlite' --out-sqlite cov/cbts_touchmap.sqlite --out-dir cov/cbts_report --source-root ${LLM_ROOT} ${nativeGraphArgs}
+                                """
+                                // Upload compressed only: the guardword scanner byte-matches raw files but not archives.
+                                // Spool-only reports use a diagnostic archive name that the selector never pins.
+                                def reportArchiveName = (sqliteCount > 0)
+                                    ? "cbts_pystart_report.tar.gz"
+                                    : "cbts_pystart_spool_only.tar.gz"
+                                sh "cd cov && tar czf '${reportArchiveName}' cbts_touchmap.sqlite cbts_report"
+                                trtllm_utils.uploadArtifacts("cov/${reportArchiveName}", testResultsDirTarget("cbts-coverage"), "aws")
+                                def reportKind = (sqliteCount > 0) ? "touch DB + report" : "diagnostic spool-only touch DB + report"
+                                echo "CBTS coverage (${reportKind}): " +
+                                    trtllm_utils.llmArtifactsBrowseUrl("aws", "${UPLOAD_PATH}/cbts-coverage/${reportArchiveName}")
+                            } // Test coverage
+                        } catch (FlowInterruptedException e) {
+                            interruptionWasActualInsideTimeout = e.isActualInterruption()
+                            throw e
+                        } catch (InterruptedException e) {
+                            throw e
+                        } catch (Exception e) {
+                            pipeline.echo("Test coverage failed execution: ${e}")
+                        }
+                    } // timeout 10 min
+                } catch (FlowInterruptedException e) {
+                    if (interruptionWasActualInsideTimeout && !e.isActualInterruption() &&
+                        e.causes && e.causes.every { it.class.simpleName == 'ExceededTimeout' }) {
+                        echo "Test Coverage timed out after 10 min (non-fatal): skipping."
+                    } else {
+                        throw e
                     }
-                    // Merge into the indexed touch DB and the summary consumed by web/history readers.
-                    sh """
-                        PYTHONPATH=llm/jenkins/scripts/cbts \
-                        python3 -m cbts.command coverage collection pystart-report \
-                            --glob 'cov/.cbtscov.*.sqlite' \
-                            --out-sqlite cov/cbts_touchmap.sqlite \
-                            --out-dir cov/cbts_report \
-                            --source-root llm
-                    """
-                    // Upload compressed only: the guardword scanner byte-matches raw files but not archives.
-                    sh "cd cov && tar czf cbts_pystart_report.tar.gz cbts_touchmap.sqlite cbts_report"
-                    trtllm_utils.uploadArtifacts("cov/cbts_pystart_report.tar.gz", testResultsDirTarget("cbts-coverage"), "aws")
-                    echo "CBTS coverage (touch DB + report): " +
-                        trtllm_utils.llmArtifactsBrowseUrl("aws", "${UPLOAD_PATH}/cbts-coverage/cbts_pystart_report.tar.gz")
-                } // Test coverage
-            }
-            catch (InterruptedException e)
-            {
-                throw e
-            }
-            catch (Exception e)
-            {
-                pipeline.echo("Test coverage failed execution.")
-            }
-            } // timeout 10 min
-            } catch (Exception e) {
-                echo "Test Coverage failed or timed out: ${e.toString()}"
+                } catch (InterruptedException e) {
+                    throw e
+                } catch (Exception e) {
+                    echo "Test Coverage failed or timed out: ${e.toString()}"
+                }
             }
         }
         if (currentBuild.currentResult == 'FAILURE') {

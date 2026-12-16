@@ -652,8 +652,9 @@ def uploadResults(def pipeline, SlurmCluster cluster, String clusterName, String
                             def cbtsLocalDir = "${stageName}/cbts${postTag}"
                             def cbtsArchive = "cbts_coverage_${stageName}.tar.gz"
                             sh "mkdir -p ${cbtsLocalDir}"
-                            def archiveScript = "cd '${remoteWs}' && { sleep 2; " +
-                                "if tar czf '${cbtsArchive}' .cbtscov.${stageName}*.sqlite; then " +
+                            def archiveScript = "cd '${remoteWs}' && { sleep 2; shopt -s nullglob; " +
+                                "cbtsFiles=(.cbtscov.${stageName}*.sqlite .cbtsnative.*.spool); " +
+                                "if (( \${#cbtsFiles[@]} )) && tar czf '${cbtsArchive}' \"\${cbtsFiles[@]}\"; then " +
                                 "tar tzf '${cbtsArchive}' >/dev/null; else rm -f '${cbtsArchive}'; exit 1; fi; }"
                             def archiveScriptB64 = archiveScript.bytes.encodeBase64().toString()
                             def archiveStatus = Utils.exec(
@@ -673,7 +674,7 @@ def uploadResults(def pipeline, SlurmCluster cluster, String clusterName, String
                                 ) == 0
                                 if (gotArchive) {
                                     // Aggregation flattens directories; tag retry filenames too.
-                                    def coverageTransformOpt = postTag ? "--transform 's|[.]sqlite\$|${postTag}.sqlite|'" : ""
+                                    def coverageTransformOpt = postTag ? "--transform 's|[.]sqlite\$|${postTag}.sqlite|' --transform 's|[.]spool\$|${postTag}.spool|'" : ""
                                     sh "tar xzf ${cbtsLocalDir}/${cbtsArchive} ${coverageTransformOpt} -C ${cbtsLocalDir}/ && rm -f ${cbtsLocalDir}/${cbtsArchive}"
                                 } else {
                                     echo "CBTS: coverage archive transfer failed for ${stageName}."
@@ -2828,7 +2829,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     export stageName=$stageName
                     ${infraDryRun ? "export infraDryRun=true" : ""}
                     export resourcePathNode=$resourcePathNode
-                    export pytestCommand="$pytestCommand"
+                    export pytestCommand="${escapeShellDoubleQuoted(pytestCommand)}"
                     export coverageConfigFile="$coverageConfigFile"
                     export useRunTests=$useRunTests
                     export testListPathNode="$testListPathNode"
@@ -4067,6 +4068,7 @@ def globalVars = [
     "TRTLLM_RELEASE_REPO": null,
     // Pre-declared so updateMapWithJson() populates it from the parent.
     "LLM_ROCKYLINUX8_PY314_DOCKER_IMAGE": null,
+    "cbts_coverage_collection": false,
 ]
 
 class GlobalState {
@@ -6218,8 +6220,27 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
         // CBTS stages render coveragerc.template; all other stages leave the rcfile empty (no coverage). Keep in sync with the SLURM branch.
         if (isCbtsStage(stageName)) {
             // K8s runner knows TRTLLM_WHL_PATH here, so all placeholders are substituted at controller time (no worker-side sed).
+            // Prefer the relocatable ABI-matched probes packaged in TensorRT-LLM/attribution/cbts_native/,
+            // falling back to local compilation only when absent (or ABI-mismatched under skipInstallWheel).
             sh """
-                mkdir -p ${WORKSPACE}/${stageName}
+                mkdir -p '${WORKSPACE}/${stageName}' /tmp/cbts_native
+                rm -f /tmp/cbts_native/libcbts_cuda_hook.so /tmp/cbts_native/_cbts_torch_dispatch.so
+                for cbts_prebuilt_dir in '${llmSrc}/../attribution/cbts_native' '${llmSrc}/attribution/cbts_native'; do
+                    if [ ! -f /tmp/cbts_native/libcbts_cuda_hook.so ] && [ -f "\${cbts_prebuilt_dir}/libcbts_cuda_hook.so" ]; then
+                        cp -f "\${cbts_prebuilt_dir}/libcbts_cuda_hook.so" /tmp/cbts_native/libcbts_cuda_hook.so
+                        chmod 755 /tmp/cbts_native/libcbts_cuda_hook.so || true
+                    fi
+                    if [ "${skipInstallWheel}" != "true" ] && [ ! -f /tmp/cbts_native/_cbts_torch_dispatch.so ] && [ -f "\${cbts_prebuilt_dir}/_cbts_torch_dispatch.so" ]; then
+                        cp -f "\${cbts_prebuilt_dir}/_cbts_torch_dispatch.so" /tmp/cbts_native/_cbts_torch_dispatch.so
+                        chmod 755 /tmp/cbts_native/_cbts_torch_dispatch.so || true
+                    fi
+                done
+                if [ ! -f /tmp/cbts_native/libcbts_cuda_hook.so ]; then
+                    PYTHONPATH='${llmSrc}/jenkins/scripts/cbts' python3 -c 'from cbts.coverage.collection.native_runtime import build_cuda_preload_hook; build_cuda_preload_hook("/tmp/cbts_native/libcbts_cuda_hook.so")' || true
+                fi
+                if [ ! -f /tmp/cbts_native/_cbts_torch_dispatch.so ]; then
+                    PYTHONPATH='${llmSrc}/jenkins/scripts/cbts' python3 -c 'from cbts.coverage.collection.native_runtime import build_torch_dispatch_hook; build_torch_dispatch_hook("/tmp/cbts_native/_cbts_torch_dispatch.so")' || true
+                fi
                 cp ${llmSrc}/jenkins/scripts/cbts/cbts/coverage/collection/coveragerc.template ${coverageConfigFile}
                 sed -i \\
                     -e 's|@TRTLLM_WHEEL_PATH@|${TRTLLM_WHL_PATH}|g' \\
@@ -6270,6 +6291,20 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
         }
         containerLD_LIBRARY_PATH = containerLD_LIBRARY_PATH.replaceAll(':+$', '')
         def testEnvironment = ["LD_LIBRARY_PATH=${containerLD_LIBRARY_PATH}"]
+        if (isCbtsStage(stageName)) {
+            def cbtsCudaHookSo = "/tmp/cbts_native/libcbts_cuda_hook.so"
+            def cbtsTorchDispatchSo = "/tmp/cbts_native/_cbts_torch_dispatch.so"
+            if (fileExists(cbtsCudaHookSo)) {
+                def containerLD_PRELOAD = sh(script: "printf '%s' \"\${LD_PRELOAD:-}\"", returnStdout: true).trim()
+                def preloadEntries = containerLD_PRELOAD ? containerLD_PRELOAD.split(":").findAll { it && it != cbtsCudaHookSo } : []
+                testEnvironment += [
+                    "LD_PRELOAD=" + ([cbtsCudaHookSo] + preloadEntries).join(":")
+                ]
+            }
+            if (fileExists(cbtsTorchDispatchSo)) {
+                testEnvironment += ["CBTS_TORCH_DISPATCH_SO=${cbtsTorchDispatchSo}"]
+            }
+        }
         if (infraDryRun) {
             testEnvironment += ["stageName=${stageName}"]
         }
@@ -6355,7 +6390,7 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
                     cd ${WORKSPACE}/${stageName} && \
                     PYTHONPATH=${llmSrc}/jenkins/scripts/cbts \
                     python3 -m cbts.command coverage collection pystart-report \
-                        --glob '.cbtscov.${stageName}*' || true
+                        --glob '.cbtscov.*.sqlite' || true
                 """
             }
         }
