@@ -160,6 +160,10 @@ about 0.1 of each other.
   one whole call, `<ctrl3>{"name":"X","arguments":...}<ctrl4>`, so the reply holds no reasoning
   and the call follows a closed reasoning block as the model writes one. The constraint is a
   structural tag: set `guided_decoding_backend: xgrammar`.
+* A thinking budget is not supported. A request with `thinking_token_budget`, or an Anthropic
+  Messages request with `thinking.budget_tokens`, is rejected: the model can open a tool call
+  inside the reasoning block, and the forced `<ctrl2>` would land inside the call. Send
+  `thinking` as `adaptive` instead.
 * The reasoning parser declares thinking bad words: tokens that must not follow the `<ctrl1>`
   that opens the reasoning block. The server adds them to a request only on
   `/v1/chat/completions` and on `/v1/messages`, which runs the same handler. It adds them only

@@ -75,6 +75,11 @@ class ErgoReasoningParser(BaseReasoningParser):
     #: Either one closes the turn (`generation_config.json`: eos ids 248 and 1).
     turn_ends = ("<ctrl100>", "<eos>")
 
+    # `ThinkingBudgetLogitsProcessor` counts from the last `<ctrl1>` to a `<ctrl2>`. A call can
+    # start inside the reasoning block, so its tokens would count and the forced `<ctrl2>` would
+    # land inside its arguments. A thinking budget is rejected instead.
+    supports_thinking_budget = False
+
     #: The prompt opens the reasoning block, so the model writes no `<ctrl1>`
     #: of its own, and the block's first token is text: not its close, the end
     #: of the turn, a tool-call frame or a turn label.
@@ -110,6 +115,9 @@ class ErgoReasoningParser(BaseReasoningParser):
     def _reset(self) -> None:
         self._state = "reasoning" if self._starts_in_reasoning else "content"
         self._buffer = ""
+        # The turn ends an open frame ends in so far, in order. They are kept out of the
+        # buffer so that a delta is scanned once however many of them a stream holds.
+        self._held_ends: list[str] = []
 
     def _consume(self, data: str, *, final: bool) -> ReasoningParserResult:
         """Split `data` at the markers, in one pass from left to right.
@@ -126,14 +134,19 @@ class ErgoReasoningParser(BaseReasoningParser):
             if hit is None:
                 tail = data[position:]
                 if self._state == "frame":
-                    kept = self._open_frame_text(tail, final=final)
-                elif final:
+                    self._buffer = self._take_open_frame(tail, content, final=final)
+                    break
+                if final:
                     kept = len(tail)
                 else:
                     kept = len(tail) - _trailing_partial_marker(tail, *self._MARKERS[self._state])
                 out.append(tail[:kept])
                 self._buffer = "" if final else tail[kept:]
                 break
+            if self._state == "frame" and self._held_ends:
+                # The frame goes on after them: they were text.
+                content.append("".join(self._held_ends))
+                self._held_ends.clear()
             out.append(data[position : hit.start()])
             position = hit.end()
             marker = hit.group()
@@ -151,23 +164,32 @@ class ErgoReasoningParser(BaseReasoningParser):
             # A turn end is hidden and changes nothing else.
         return ReasoningParserResult(content="".join(content), reasoning_content="".join(reasoning))
 
-    def _open_frame_text(self, tail: str, *, final: bool) -> int:
-        """How much of `tail`, the end of a frame without its `<ctrl4>`, is the call's text.
+    def _take_open_frame(self, tail: str, content: list[str], *, final: bool) -> str:
+        """Add the call's text in `tail`, the end of a frame without its `<ctrl4>`.
 
         Turn ends at the very end closed the turn. A stream holds them, and a
         tail that may still grow into one or into `<ctrl4>`, until more text
-        shows that they were text or `finish()` drops them.
+        shows that they were text or `finish()` drops them. Returns the tail
+        that stays in the buffer.
         """
         end = len(tail)
         if not final:
             end -= _trailing_partial_marker(tail, self.tool_call_end, *self.turn_ends)
-        while True:
-            for marker in self.turn_ends:
-                if tail.endswith(marker, 0, end):
-                    end -= len(marker)
-                    break
-            else:
-                return end
+        kept, ends = end, []
+        while marker := next((m for m in self.turn_ends if tail.endswith(m, 0, kept)), None):
+            kept -= len(marker)
+            ends.append(marker)
+        if kept and self._held_ends:
+            # Frame text follows the held turn ends: they were text.
+            content.append("".join(self._held_ends))
+            self._held_ends.clear()
+        content.append(tail[:kept])
+        if final:
+            # The stream ended in them: they closed the turn.
+            self._held_ends.clear()
+            return ""
+        self._held_ends.extend(reversed(ends))
+        return tail[end:]
 
     def parse(self, text: str) -> ReasoningParserResult:
         self._reset()

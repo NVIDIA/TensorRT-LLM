@@ -81,6 +81,8 @@ THINKING_CASES = [
         "plan",
     ),
     (f'r{CLOSE}<ctrl3>{{"a":"x{EOS}y{END}{EOS}', f'<ctrl3>{{"a":"x{EOS}y', "r"),
+    # Held turn ends that frame text follows are released in the order they came.
+    (f'r{CLOSE}<ctrl3>{{"a":"x{EOS}{END}{EOS}y{END}', f'<ctrl3>{{"a":"x{EOS}{END}{EOS}y', "r"),
     # Text that only looks like the start of a marker is text.
     (f"x <ctrl y < z{CLOSE}1 < 2{END}", "1 < 2", "x <ctrl y < z"),
 ]
@@ -154,6 +156,28 @@ def test_parse_time_is_linear_in_the_turn_ends() -> None:
     result = _make_parser().parse(f"t{CLOSE}a" + EOS * 50_000)
     assert (result.content, result.reasoning_content) == ("a", "t")
     assert time.perf_counter() - start < 1.0
+    # A stream inside a frame without its close holds them: each delta is scanned once.
+    parser = _make_parser()
+    start = time.perf_counter()
+    parser.parse_delta(f't{CLOSE}<ctrl3>{{"a":"x')
+    for _ in range(10_000):
+        parser.parse_delta(EOS)
+    assert time.perf_counter() - start < 1.0
+
+
+def test_a_thinking_budget_is_refused() -> None:
+    """A thinking budget is refused.
+
+    A call opened inside the block would count against the budget and get the forced
+    `<ctrl2>` in its arguments.
+    """
+    from tensorrt_llm.llmapi.thinking_budget import add_thinking_budget_logits_processor
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    params = SamplingParams(thinking_token_budget=64)
+    with pytest.raises(ValueError, match="ergo reasoning parser"):
+        add_thinking_budget_logits_processor(params, reasoning_parser="ergo", tokenizer=object())
+    assert params.logits_processor is None
 
 
 def test_stream_holds_a_marker_split_over_two_deltas() -> None:
