@@ -3907,6 +3907,17 @@ class PyExecutor:
         if getattr(self, "_shutdown_runtime_complete", False):
             # A donor whose earlier retirement failed is retried here.
             self._retire_store_host_donor()
+            if release_model_owned_graphs:
+                for engine in (getattr(self, "model_engine", None),
+                               getattr(self, "draft_model_engine", None)):
+                    if engine is not None:
+                        engine.release_executor_resources(
+                            release_model_owned_graphs=True)
+                if torch.cuda.is_available():
+                    PyExecutor._synchronize_device(
+                        getattr(self, "device_id", None))
+                PyExecutor._release_sparse_attention_caches(
+                    device_index=getattr(self, "device_id", None))
             # If an earlier release preserved KV cache managers and failed during
             # pool teardown, a subsequent non-preserved shutdown must still shut
             # down those preserved managers once before retrying pool cleanup.
