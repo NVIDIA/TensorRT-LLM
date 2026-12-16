@@ -1737,6 +1737,39 @@ def test_nonfinite_logits_fail_only_the_flagged_request() -> None:
     executor._error_budget.consume.assert_not_called()
 
 
+@pytest.mark.parametrize("failed_step", [0, 4])
+def test_multistep_nonfinite_logits_fail_before_response(failed_step):
+    request = _sequence(4)
+    executor, responses = _nonfinite_logits_executor([request])
+    executor.sampler = Mock()
+    executor._accumulate_spec_dec_stats = Mock()
+    executor.kv_cache_manager = Mock()
+    states = [
+        SampleState(
+            requests=[request],
+            host=Mock(new_tokens_lens=[1]),
+            runtime_draft_len=5,
+        )
+        for _ in range(8)
+    ]
+
+    def report_failure(state, resource_manager):
+        if state is states[failed_step]:
+            state.nonfinite_requests.append(request)
+
+    executor.sampler.update_requests.side_effect = report_failure
+    batch = Mock(multistep_prefix=states[:-1], multistep_reservation=42, sample_state=states[-1])
+    executor._commit_overlap_samples(batch)
+    executor._handle_nonfinite_logits(batch.sample_state)
+
+    assert [(rid, response.error_msg) for rid, response in responses] == [
+        (4, NONFINITE_LOGITS_ERROR)
+    ]
+    assert executor.active_requests == []
+    executor._terminate_request.assert_called_once_with(request)
+    executor._error_budget.consume.assert_not_called()
+
+
 def test_nonfinite_logits_fail_the_sequence_group_sampled_with_it() -> None:
     parent, other = _sequence(0), _sequence(2)
     child = _sequence(1, parent_request_id=0)

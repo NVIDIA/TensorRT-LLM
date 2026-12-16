@@ -645,11 +645,12 @@ starts. After a replay, the sampler stages the final tokens and the group's
 combined offset for the next forward while the executor commits the saved
 per-step results in order.
 
-The graph is eligible when `max_batch_size=1` and the active request uses
-non-streaming greedy sampling, ignores EOS, and has no stop sequences. It
-requires tensor-parallel attention, KV cache manager V2, and the overlap
-scheduler. Requests that
-approach their token limit, cross a graph boundary, or cannot reserve the
+The graph requires an embedded DSpark draft that uses the target's KV
+manager. Standalone drafts with a separate paged cache use single-step
+decode. The graph also requires `max_batch_size=1`, tensor-parallel attention,
+KV cache manager V2, and the overlap scheduler. The active request must use
+non-streaming greedy sampling, ignore EOS, and have no stop sequences.
+Requests that approach their token limit, cross a graph boundary, or cannot reserve the
 required capacity use the ordinary single-step path. All tensor-parallel
 ranks must agree before launching the follow-up graph. Look for the
 `DSpark multi-step CUDA graph launched` log message to confirm activation.
