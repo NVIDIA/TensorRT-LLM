@@ -3775,9 +3775,9 @@ class DeepseekV4ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV4Model, Pretrai
     supports_prompt_embeds = True
 
     def prompt_embeds_config_unsupported_reason(self) -> Optional[str]:
-        """Engram hashes n-grams of token ids, which embedding rows do not have."""
+        """Engram configs stay refused until they are validated with embedding rows."""
         if self.model.use_engram:
-            return "Engram n-gram hashing has no ids for embedding rows"
+            return "Engram has not been validated with prompt_embeds"
         return None
 
     def prompt_embeds_model_inputs(

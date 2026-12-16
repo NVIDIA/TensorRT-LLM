@@ -1190,11 +1190,14 @@ class BaseLLM:
                 self._configure_bart_decoder_prefix(sampling_params)
 
             prompt_embeds = None
+            submitted_ids: Tuple[int, ...] = ()
             if isinstance(
                     inputs,
                     dict) and (inputs.get("prompt_embeds") is not None
                                or inputs.get("prompt_embeds_mask") is not None):
                 inputs, prompt_embeds = self._split_prompt_embeds(inputs)
+                # Rows index these ids; a processor may edit the list in place.
+                submitted_ids = tuple(inputs["prompt_token_ids"])
 
             if isinstance(inputs, PreprocessedInputs):
                 prompt_token_ids = inputs.prompt_token_ids
@@ -1225,9 +1228,17 @@ class BaseLLM:
                     spans = ((multimodal_item_spans(multimodal_input),
                               multimodal_run_spans(multimodal_input))
                              if multimodal_input is not None else ([], []))
-                    prompt_embeds = remap_prompt_embeds(
-                        prompt_embeds, inputs["prompt_token_ids"],
-                        prompt_token_ids, *spans)
+                    prompt_embeds = remap_prompt_embeds(prompt_embeds,
+                                                        submitted_ids,
+                                                        prompt_token_ids,
+                                                        *spans)
+                elif tuple(prompt_token_ids) != submitted_ids:
+                    # Positions index the submitted ids; a processor that
+                    # truncates them would shift every row.
+                    raise ValueError(
+                        "prompt_embeds positions index prompt_token_ids, which "
+                        "input processing changed (for example with "
+                        "truncate_prompt_tokens); pass the final ids instead.")
             if is_gen_only and disaggregated_params.prompt_embeds is not None:
                 # The context result carries the identity; resent rows must match
                 # it, and the worker gets only the identity.
