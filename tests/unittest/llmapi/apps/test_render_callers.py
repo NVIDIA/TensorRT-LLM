@@ -1067,6 +1067,7 @@ class TestChatRouteNamedToolChoice:
         )
         # The forced-call path needs a tool parser with structural tags and a grammar backend.
         server.tool_parser = "qwen3"
+        assert isinstance(server.generator.args, SimpleNamespace)
         server.generator.args.guided_decoding_backend = "xgrammar"
         server.await_disconnected = mock.AsyncMock()
         server._create_chat_response = mock.AsyncMock(
