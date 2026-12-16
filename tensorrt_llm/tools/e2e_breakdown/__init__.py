@@ -3,7 +3,8 @@
 r"""E2E breakdown: where the GPU time of the whole-model forward of a modeling_v2 target goes.
 
 The tool builds the engine of a serving configuration on each rank that the configuration serves
-on. The engine has dummy weights and no KV cache estimation. Each case is one forward of a fixed
+on. The engine has no KV cache estimation. It has dummy weights, unless the configuration or
+``--load-format`` sets ``load_format: auto``. Each case is one forward of a fixed
 batch over synthesized caches. The tool times the forward at the calls that the breakdown module
 of the target names (:mod:`.spec`). The breakdown modules are files in ``--breakdown-dir``. The
 tool wraps these calls during the recording (:mod:`.instrument`)::

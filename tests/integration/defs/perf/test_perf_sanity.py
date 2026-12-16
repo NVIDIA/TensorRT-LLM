@@ -315,8 +315,9 @@ SPEC_DECODING_PERF_METRIC_LOG_QUERIES = {
 
 # E2E breakdown: a server config with `breakdown_configs` in place of `client_configs` runs no
 # server and no client. The breakdown tool (python -m tensorrt_llm.tools.e2e_breakdown) builds the
-# engine of the server config with dummy weights. It times one forward of the batch of each case,
-# split into the segments that the breakdown module of the modeling_v2 target declares
+# engine of the server config. The engine has dummy weights, unless the server config sets
+# `load_format: auto` for a target that refuses them. It times one forward of the batch of each
+# case, split into the segments that the breakdown module of the modeling_v2 target declares
 # (E2E_BREAKDOWN_MODULES_DIR). It prints one line for each case and metric. Each metric is a
 # time in ms:
 # - the forward without probes, the probed forward and its probe overhead;

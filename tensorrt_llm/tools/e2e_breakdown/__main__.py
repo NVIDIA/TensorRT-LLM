@@ -19,6 +19,9 @@ from tensorrt_llm.logger import severity_map
 
 from .cases import DEFAULT_MODULE_LAYERS_PER_KIND, load_cases
 
+#: The weights of the engine: ``dummy`` (random values of the checkpoint's shapes) or ``auto``.
+LOAD_FORMATS = ("dummy", "auto")
+
 
 def _layers_per_kind(value: str) -> Optional[int]:
     if value == "all":
@@ -64,9 +67,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument(
         "--load-format",
-        choices=("dummy", "auto"),
-        default="dummy",
-        help="dummy: random weights of the checkpoint's shapes; auto: the checkpoint's weights",
+        choices=LOAD_FORMATS,
+        help="dummy: random weights of the checkpoint's shapes; auto: the checkpoint's weights. "
+        "The default is the load_format of the --config file, else dummy",
     )
     parser.add_argument(
         "--module-layers-per-kind",
@@ -97,6 +100,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             config = yaml.safe_load(f) or {}
         if not isinstance(config, dict):
             parser.error(f"--config {args.config}: the configuration must be a mapping")
+    load_format = args.load_format or str(config.get("load_format") or "dummy").lower()
+    if load_format not in LOAD_FORMATS:
+        parser.error(
+            f"--config {args.config}: load_format {config.get('load_format')!r} is not one of "
+            f"{', '.join(LOAD_FORMATS)}"
+        )
     cases = load_cases(args.cases)
 
     from .report import aggregate, format_table, metric_lines
@@ -109,7 +118,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         iterations=args.iterations,
         warmup=args.warmup,
         seed=args.seed,
-        load_format=args.load_format,
+        load_format=load_format,
         log_level=args.log_level,
         module_layers_per_kind=args.module_layers_per_kind,
         breakdown_dir=None if args.breakdown_dir is None else os.path.abspath(args.breakdown_dir),
