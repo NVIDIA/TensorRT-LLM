@@ -16,6 +16,10 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_mxfp4__sm_10x_
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_mxfp4__sm_103__dep.modeling import (
     ModelingV2KimiK31ProMxfp4Sm103Dep,
 )
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_mxfp4__sm_103__tep.modeling import (
+    K31TepHybridCacheManager,
+    ModelingV2KimiK31ProMxfp4Sm103Tep,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_10x__default.modeling import (
     ModelingV2KimiK31ProNvfp4Sm10xDefault,
 )
@@ -89,17 +93,20 @@ class _DeclaredManager(_DummyManager):
 
 
 @pytest.mark.parametrize(
-    "target_cls",
+    "target_cls,expected_mgr",
     [
-        ModelingV2KimiK31ProMxfp4Sm10xDefault,
-        ModelingV2KimiK31ProNvfp4Sm10xDefault,
-        ModelingV2KimiK31ProMxfp4Sm103Dep,
+        (ModelingV2KimiK31ProMxfp4Sm10xDefault, KimiK3DSAHybridCacheManager),
+        (ModelingV2KimiK31ProNvfp4Sm10xDefault, KimiK3DSAHybridCacheManager),
+        (ModelingV2KimiK31ProMxfp4Sm103Dep, KimiK3DSAHybridCacheManager),
+        (ModelingV2KimiK31ProMxfp4Sm103Tep, K31TepHybridCacheManager),
     ],
 )
-def test_kimi_k31_targets_resolve_via_runtime_hooks_without_duplicate_attr(target_cls) -> None:
+def test_kimi_k31_targets_resolve_via_runtime_hooks_without_duplicate_attr(
+    target_cls, expected_mgr
+) -> None:
     assert not hasattr(target_cls, MODELING_V2_MANAGER)
     resolved = modeling_v2_manager_cls(target_cls)
-    assert resolved is KimiK3DSAHybridCacheManager
+    assert resolved is expected_mgr
     assert resolved.cache_levels_sparse_record_format == "fp8rope"
     assert getattr(resolved, MODELING_V2_READER) == "gather"
 
