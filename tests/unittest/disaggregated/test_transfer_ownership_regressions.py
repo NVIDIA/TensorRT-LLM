@@ -1022,6 +1022,21 @@ def _legacy_cancel_transceiver(rid: int, session: RxSession) -> tuple[KvCacheTra
     return transceiver, request
 
 
+def _profile_legacy_receive(
+    monkeypatch: pytest.MonkeyPatch, owner: KvCacheTransceiverV2, rid: int
+) -> _ProfiledKvCacheTransceiver:
+    """Open the fixture's session on submission so the profiler sees the first admission."""
+    session = owner._recv_sessions.pop(rid)
+
+    def admit(req: object) -> None:
+        owner._recv_sessions[rid] = session
+        session.receive(_sole_piece())
+
+    monkeypatch.setattr(owner, "request_and_receive_async", admit)
+    select_regions(monkeypatch, "kv")
+    return _ProfiledKvCacheTransceiver(owner, "NIXL", 0)
+
+
 def _report_writer(session: RxSession, peer_rank: int, status: AgentResult) -> None:
     session.process_kv_agent_result(
         peer_rank=peer_rank,
@@ -1088,11 +1103,7 @@ def test_profiled_direct_legacy_receive_cancel(
     req = owner._recv_reqs[rid]
     req.prompt_len = 1
     req.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
-    monkeypatch.setattr(
-        owner, "request_and_receive_async", lambda req: session.receive(_sole_piece())
-    )
-    select_regions(monkeypatch, "kv")
-    wrapper = _ProfiledKvCacheTransceiver(owner, "NIXL", 0)
+    wrapper = _profile_legacy_receive(monkeypatch, owner, rid)
 
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
         wrapper.request_and_receive_async(req)
@@ -1184,11 +1195,7 @@ def test_profiled_gen_poll_preserves_two_writer_cancellation(
     owner._ever_had_recv_session = True
     owner._gen_need_sync = False
     owner._gen_allgather = Mock(side_effect=AssertionError("unexpected collective"))
-    monkeypatch.setattr(
-        owner, "request_and_receive_async", lambda req: session.receive(_sole_piece())
-    )
-    select_regions(monkeypatch, "kv")
-    wrapper = _ProfiledKvCacheTransceiver(owner, "NIXL", 0)
+    wrapper = _profile_legacy_receive(monkeypatch, owner, rid)
 
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
         wrapper.request_and_receive_async(req)

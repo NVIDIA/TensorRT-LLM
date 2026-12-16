@@ -63,6 +63,7 @@ def _harness(
     transceiver._init_receive_cancellation_state()
     transceiver._profile_send_outcomes = {}
     transceiver._profile_send_observers = set()
+    transceiver._enable_pipelined_transfer = False
     transceiver._profile_send_failures = set()
     transceiver._context_first_ownership = True
     transceiver._pending_rank_info_admissions = None

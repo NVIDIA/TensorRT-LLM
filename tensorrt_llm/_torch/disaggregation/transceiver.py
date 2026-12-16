@@ -1671,7 +1671,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 try:
                     # A deadline can force cancellation before any local writer fails.
                     cause = getattr(req, "py_kv_transfer_committed_cause", None)
-                    if cause in ("error", "timeout"):
+                    if cause in ("error", "timeout") or self._observed_timeout(session, req):
                         observed_outcome = "failed"
                     elif isinstance(session, TxSession):
                         # A late AUX exception is diagnostic if cancellation committed first.
@@ -1974,6 +1974,13 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
     def transfer_resource_ownership(self, req: LlmRequest) -> bool:
         """Observe the same authoritative ownership predicate used by the executor."""
         return self.has_inflight_transfer(req)
+
+    def is_transfer_continuation(self, req: LlmRequest, *, send: bool) -> bool:
+        """Recognize later prefill chunks and candidates sharing one receive."""
+        rid = self.status_request_id(req)
+        if send:
+            return self.pipeline_transfer_enabled and rid in self._send_sessions
+        return rid in self._recv_sessions or rid in (self._pending_rank_info_admissions or ())
 
     def has_retired_send_session(self, req: LlmRequest) -> bool:
         """Whether req's send session was torn down before its last slice."""

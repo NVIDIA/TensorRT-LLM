@@ -4643,20 +4643,67 @@ def test_fp4_reaped_receive_keeps_first_outcome(
     tc._gen_allgather.assert_not_called()
 
 
+def _profile_receive(
+    monkeypatch: pytest.MonkeyPatch, executor: PyExecutor, req: LlmRequest
+) -> tuple[_ProfiledKvCacheTransceiver, RxSession, Mock]:
+    """Publish a receive through the wrapper during the active profiler window."""
+    owner = _require_v2_transceiver(executor)
+    published = []
+
+    def admit(request: LlmRequest) -> None:
+        published.append(_published_receive(executor, request))
+
+    monkeypatch.setattr(owner, "request_and_receive_async", admit)
+    select_regions(monkeypatch, "kv")
+    wrapper = _ProfiledKvCacheTransceiver(owner, "NIXL", 0)
+    wrapper.request_and_receive_async(req)
+    ((session, aux),) = published
+    return wrapper, session, aux
+
+
+@pytest.mark.parametrize("order", ["peer-only", "peer-first", "client-first"])
+def test_default_receive_traces_transport_cancel(
+    executor: PyExecutor, monkeypatch: pytest.MonkeyPatch, order: str
+) -> None:
+    """A default-profile peer cancel can fail the request after transport retirement."""
+    req = _request(1)
+    executor._fatal_error = None
+    executor.active_requests = [req]
+    owner = _require_v2_transceiver(executor)
+    owner._fp4_mla_bridge_enabled = False
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+        wrapper, session, aux = _profile_receive(monkeypatch, executor, req)
+        executor.disagg._transceiver = wrapper
+        if order == "client-first":
+            _abort(executor, req)
+            executor._handle_canceled_requests()
+        assert session.cancel_local(by_peer=True) is (order != "client-first")
+        if order == "peer-first":
+            _abort(executor, req)
+        session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
+        session.process_aux_agent_result(0, AgentResult.SUCCESS)
+        executor.disagg.reap_gen_receives()
+        executor._handle_canceled_requests()
+        executor._flush_pending_transfer_responses()
+    if order == "peer-only":
+        (response,) = executor.await_responses(timeout=timedelta(0))
+        assert response.error_msg is not None
+    assert req.is_finished_due_to_cancellation is (order != "peer-only")
+    aux.free_slot.assert_called_once_with(0)
+    assert [e.name for e in profile.events() if e.name.startswith("trtllm::kv_transfer_")] == [
+        "trtllm::kv_transfer_submit",
+        "trtllm::kv_transfer_cancelled",
+    ]
+
+
 @pytest.mark.parametrize("peer_first", [True, False], ids=["peer-first", "client-first"])
 def test_profiled_fp4_receive_waits_for_both_writers(
     executor: PyExecutor, monkeypatch: pytest.MonkeyPatch, peer_first: bool
 ) -> None:
     """Report a peer failure or clean cancellation only after KV and AUX have both drained."""
     req = _request(1)
-    owner = _require_v2_transceiver(executor)
-    session, aux = _published_receive(executor, req)
-    monkeypatch.setattr(owner, "request_and_receive_async", lambda req: None)
-    select_regions(monkeypatch, "kv")
-    wrapper = _ProfiledKvCacheTransceiver(owner, "NIXL", 0)
-
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
-        wrapper.request_and_receive_async(req)
+        wrapper, session, aux = _profile_receive(monkeypatch, executor, req)
         assert session.cancel_local(by_peer=peer_first)
         session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
         assert wrapper.check_gen_transfer_status(0).cancelled_requests == []

@@ -408,6 +408,10 @@ class KvCacheTransceiver(ABC):
         """
         return None
 
+    def is_transfer_continuation(self, req: LlmRequest, *, send: bool) -> bool:
+        """Whether this async submission continues an existing transfer."""
+        return False
+
     def start_send_terminal_outcome_observation(self, req: LlmRequest) -> None:
         """Observe one pending send's safely retired outcome without polling.
 
