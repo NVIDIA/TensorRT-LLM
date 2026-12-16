@@ -531,6 +531,68 @@ def _reference_rejection(
     return output, lengths
 
 
+@pytest.mark.parametrize("reduced_vocab", [False, True])
+def test_rejection_uses_submitted_ids_for_missing_proposals(
+    monkeypatch: pytest.MonkeyPatch, reduced_vocab: bool
+) -> None:
+    """Verify a received row and a widened row, then exchange their roles."""
+    worker = _make_worker(3.0)
+    worker._compute_probs_from_logits = lambda mode, scores, *params: scores.softmax(-1)
+    worker._rng_state_per_request = lambda *args, slot: (None, None)
+    vocab = 8
+    stored = 2 if reduced_vocab else vocab
+    slots = torch.zeros(3, 3, stored)
+    slots[..., 1] = 0.75
+    slots[..., 0 if reduced_vocab else 7] = 0.25
+    if reduced_vocab:
+        # The draft vocabulary maps to target IDs 7 and 1. It cannot encode 0.
+        worker._d2t = torch.tensor([7, 0])
+    scratch = torch.zeros(2, 3, vocab)
+    before = slots.clone()
+    attn = types.SimpleNamespace(num_contexts=0, num_seqs=2)
+    spec = SpecMetadata(
+        max_num_requests=2,
+        max_draft_len=3,
+        max_total_draft_tokens=3,
+        runtime_draft_len=3,
+        draft_tokens=torch.tensor([[7, 0, 0], [7, 0, 0]], dtype=torch.int32),
+        batch_slot_ids=torch.tensor([1, 0]),
+        use_rejection_sampling=True,
+        is_all_greedy_sample=False,
+        real_draft_rows=torch.zeros(2, dtype=torch.bool),
+        draft_prob_lens=torch.tensor([0, 1], dtype=torch.int32),
+        draft_probs=slots,
+        draft_probs_vocab_size=stored,
+        draft_probs_last_dim=stored,
+        full_draft_probs=scratch,
+        temperatures=torch.ones(8),
+        top_ks=torch.full((8,), vocab, dtype=torch.int32),
+        top_ps=torch.ones(8),
+        min_ps=torch.zeros(8),
+    )
+    # At draw 0.5, p(7) = 0.25 accepts and a fixed 7 rejects. A fixed 0 also rejects.
+    target = torch.zeros(4, vocab)
+    target[:, 2] = 0.8
+    target[0, 7] = 0.2
+    target[1:, 0] = 0.2
+    logits = target.repeat(2, 1).log()
+
+    def rejection(**kwargs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        draws = torch.full((2,), 0.5)
+        return _reference_rejection(
+            kwargs["draft_probs"], kwargs["draft_token_ids"], kwargs["target_probs"], draws, draws
+        )
+
+    monkeypatch.setattr(interface_ops, "rejection_sampling_one_model", rejection)
+    for received, widened in [(0, 1), (1, 0)]:
+        tokens, counts = worker.sample_and_accept_draft_tokens(logits, attn, spec)
+        assert counts[received] == 1 and tokens[received, 0] == 2
+        assert counts[widened] == 2 and tokens[widened, :2].tolist() == [7, 2]
+        assert torch.equal(slots, before)
+        assert not scratch[..., 0].any()
+        spec.draft_prob_lens.copy_(spec.draft_prob_lens.flip(0))
+
+
 @pytest.mark.parametrize(
     "windows, vocab_mode, preallocated, ragged",
     [

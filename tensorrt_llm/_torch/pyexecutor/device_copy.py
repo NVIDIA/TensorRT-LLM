@@ -134,6 +134,7 @@ class CopySite(CopySiteEnum):
     RECURRENT_SLOT_SEEDS = ("recurrent.slot_seeds", Direction.H2D)
     # SpecMetadata: the one-model speculative sampler's per-step Philox seeds and offsets (first read by the forward).
     SPEC_REAL_DRAFT_ROWS = ("spec.real_draft_rows", Direction.H2D)
+    SPEC_DRAFT_PROB_LENS = ("spec.draft_prob_lens", Direction.H2D)
     SPEC_RNG_REQUEST_SEEDS = ("spec.rng_request_seeds", Direction.H2D)
     SPEC_RNG_REQUEST_OFFSETS = ("spec.rng_request_offsets", Direction.H2D)
     SPEC_RNG_SEEDS = ("spec.rng_seeds", Direction.H2D)

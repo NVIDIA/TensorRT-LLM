@@ -804,7 +804,9 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(mode, monkeypatch)
                 if first_mask:
                     expected = first_mask if step == 0 or joining else [True] * len(requests)
                     assert spec_metadata.real_draft_rows is not None
-                    assert spec_metadata.real_draft_rows[: len(requests)].tolist() == expected, (
+                    # Every alias of the graph padding request must use the same count.
+                    expected = expected + [True] * (len(rows) - len(requests))
+                    assert spec_metadata.real_draft_rows[: len(rows)].tolist() == expected, (
                         arm,
                         step,
                     )

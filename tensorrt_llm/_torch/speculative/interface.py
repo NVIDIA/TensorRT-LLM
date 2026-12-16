@@ -957,9 +957,12 @@ class SpecMetadata:
     # Forced acceptance only: whether each generation row, in batch order,
     # verifies drafts the drafter made. False marks placeholder drafts, such
     # as those of a request's first generation step after a context step of a
-    # parallel-draft mode or after a disaggregated handoff. Shape:
-    # [max_num_requests]. None leaves the generation rows unmasked.
+    # parallel-draft mode or after a disaggregated handoff. Graph padding
+    # stays eligible at positive widths. Shape [max_num_requests].
+    # None leaves the generation rows unmasked.
     real_draft_rows: Optional[torch.Tensor] = None
+    # Number of positions with a local proposal distribution per generation row.
+    draft_prob_lens: Optional[torch.Tensor] = None
     # Immediate prompt token following each context request's current chunk.
     # Shape: [max_num_requests]. Final-chunk rows contain
     # INVALID_PROMPT_LOOKAHEAD_TOKEN.
@@ -1839,7 +1842,8 @@ class SpecMetadata:
         self.draft_probs[slots, :draft_len, :onehot_vocab] = 0.0
         self.draft_probs[slots, :draft_len, 0] = 1.0
 
-    def write_real_draft_rows(self, real_draft_rows: List[bool]) -> None:
+    def write_real_draft_rows(self, real_draft_rows: List[bool],
+                              draft_prob_lens: List[int]) -> None:
         """Write which generation rows verify drafts the drafter made.
 
         Forced acceptance reads ``real_draft_rows``, possibly in a captured CUDA
@@ -1854,6 +1858,17 @@ class SpecMetadata:
             _upload_host_values(self.real_draft_rows,
                                 np.asarray(real_draft_rows, dtype=np.bool_),
                                 site=CopySite.SPEC_REAL_DRAFT_ROWS)
+        if not self.use_rejection_sampling:
+            return
+        if self.draft_prob_lens is None:
+            self.draft_prob_lens = torch.zeros(
+                self.max_num_requests,
+                dtype=torch.int32,
+                device=self.real_draft_rows.device)
+        if draft_prob_lens:
+            _upload_host_values(self.draft_prob_lens,
+                                np.asarray(draft_prob_lens, dtype=np.int32),
+                                site=CopySite.SPEC_DRAFT_PROB_LENS)
 
     def dp_num_tokens(self) -> int:
         """Return the attention-DP token count for the current batch.
@@ -2397,17 +2412,22 @@ def _real_draft_rows(
 
 
 def _force_accept_params(
-        force: float, runtime_draft_len: int,
-        spec_metadata: Optional[SpecMetadata]
-) -> Optional[tuple[int, int, float]]:
-    """Return the base count, limit and draw probability outside eager graph warmup."""
-    if force == 0.0 or (spec_metadata is not None
-                        and spec_metadata.is_cuda_graph
-                        and not torch.cuda.is_current_stream_capturing()):
+        worker: "SpecWorkerBase", runtime_draft_len: int,
+        spec_metadata: Optional[SpecMetadata],
+        device: torch.device) -> Optional[tuple[int, int, float]]:
+    """Prime fractional draws on the verifier device before graph capture."""
+    force = getattr(worker, "force_num_accepted_tokens", None)
+    if not force:
         return None
     limit = runtime_draft_len + 1
     whole = int(force)
     base = min(whole + 1, limit)
+    if base < limit and force != whole:
+        worker._ensure_force_accept_rng_state(device)
+    if (spec_metadata is not None and spec_metadata.is_cuda_graph
+            and not torch.cuda.is_current_stream_capturing()):
+        # Warmup must keep the natural counts and leave the counter unchanged.
+        return None
     return base, limit, force - whole if base < limit else 0.0
 
 
@@ -2484,9 +2504,6 @@ class SpecWorkerBase(nn.Module, ABC):
         # Every tensor-parallel rank advances the same counter on replay.
         self._force_accept_rng_pool: Optional[torch.Tensor] = None
         self._force_accept_rng_counter: Optional[torch.Tensor] = None
-        if self.force_num_accepted_tokens != 0.0 and torch.cuda.is_available():
-            self._ensure_force_accept_rng_state(
-                torch.device("cuda", torch.cuda.current_device()))
         # Device step counter seeding the temperature-only target sampling
         # with the key exchange (allocated in cache_derived_state).
         self._gumbel_seed: Optional[torch.Tensor] = None
@@ -3095,22 +3112,18 @@ class SpecWorkerBase(nn.Module, ABC):
         attn_metadata.on_update()
 
     def _ensure_force_accept_rng_state(self, device: torch.device) -> None:
-        """
-        Initialize the pool once. CUDA workers allocate it in the constructor.
-        Workers without a pool must initialize it before graph capture.
-        A fixed CPU seed gives each tensor-parallel rank identical draws.
-        """
+        """Use the same seed on every rank. Keep the counter mutable across replays."""
         if self._force_accept_rng_pool is not None:
             return
-        cpu_gen = torch.Generator(device="cpu")
-        cpu_gen.manual_seed(_FORCE_ACCEPT_RNG_SEED)
-        pool_cpu = torch.rand(_FORCE_ACCEPT_RNG_POOL_SIZE,
+        with torch.inference_mode(False):
+            cpu_gen = torch.Generator(device="cpu")
+            cpu_gen.manual_seed(_FORCE_ACCEPT_RNG_SEED)
+            pool = torch.rand(_FORCE_ACCEPT_RNG_POOL_SIZE,
                               dtype=torch.float32,
-                              generator=cpu_gen)
-        self._force_accept_rng_pool = pool_cpu.to(device=device)
-        self._force_accept_rng_counter = torch.zeros(1,
-                                                     dtype=torch.int64,
-                                                     device=device)
+                              device="cpu",
+                              generator=cpu_gen).to(device=device)
+            counter = torch.zeros(1, dtype=torch.int64, device=device)
+        self._force_accept_rng_pool, self._force_accept_rng_counter = pool, counter
 
     def _apply_force_accepted_tokens(
             self,
@@ -3142,14 +3155,12 @@ class SpecWorkerBase(nn.Module, ABC):
         Returns:
             Modified num_accepted_tokens tensor.
         """
-        params = _force_accept_params(self.force_num_accepted_tokens,
-                                      runtime_draft_len, spec_metadata)
+        params = _force_accept_params(self, runtime_draft_len, spec_metadata,
+                                      num_accepted_tokens.device)
         if params is None:
             return num_accepted_tokens
         base_total, max_total, frac_part = params
         if frac_part > 0.0:
-            self._ensure_force_accept_rng_state(num_accepted_tokens.device)
-
             # ``num_gens`` is fixed at CUDA-graph capture time (graphs are
             # captured for a specific batch shape with ``num_contexts``
             # typically 0), so all of the ops below have static shapes.
@@ -3194,13 +3205,12 @@ class SpecWorkerBase(nn.Module, ABC):
                             spec_metadata: Optional[SpecMetadata],
                             device: torch.device) -> Optional[tuple]:
         """Pack the forced count and RNG state for fused acceptance."""
-        params = _force_accept_params(self.force_num_accepted_tokens,
-                                      runtime_draft_len, spec_metadata)
+        params = _force_accept_params(self, runtime_draft_len, spec_metadata,
+                                      device)
         if params is None:
             return None
         base_total, max_total, frac_part = params
         if frac_part > 0.0:
-            self._ensure_force_accept_rng_state(device)
             return (base_total, max_total, frac_part,
                     self._force_accept_rng_pool, self._force_accept_rng_counter,
                     _FORCE_ACCEPT_RNG_COUNTER_STRIDE,
@@ -3227,7 +3237,7 @@ class SpecWorkerBase(nn.Module, ABC):
             return None
         force = self._fused_force_params(draft_tokens.shape[-1], spec_metadata,
                                          logits.device)
-        if force is None and self.force_num_accepted_tokens != 0.0:
+        if force is None and getattr(self, "force_num_accepted_tokens", None):
             return None
         real_rows = _real_draft_rows(spec_metadata, batch_size - num_contexts)
         from ..pyexecutor.sampler.ops.vanilla import \
@@ -4159,11 +4169,12 @@ class SpecWorkerBase(nn.Module, ABC):
             # Slot-indexed draft probs (draft_probs None): kept in place for the
             # slot-indexed op when no expansion / padding needs a copy anyway,
             # else gathered here exactly as the caller would have.
+            prob_lens = getattr(spec_metadata, "draft_prob_lens", None)
             slot_rows = None
             if draft_probs is None:
                 buf, slot_ids, slot_draft_len, slot_vocab = draft_probs_slot_rows
-                if (slot_vocab == vocab_size and not is_ragged
-                        and self._d2t is None
+                if (prob_lens is None and slot_vocab == vocab_size
+                        and not is_ragged and self._d2t is None
                         and slot_draft_len == runtime_draft_len
                         and slot_ids.shape[0] == num_gens):
                     slot_rows = (buf, slot_ids)
@@ -4234,6 +4245,18 @@ class SpecWorkerBase(nn.Module, ABC):
                                         verify_lens=draft_lens)
 
             full_draft_tokens = draft_tokens.to(torch.int32).contiguous()
+            if prob_lens is not None:
+                # Received IDs and unwritten suffixes are fixed proposals. Select
+                # them after vocabulary expansion because a submitted target ID
+                # can be absent from the draft vocabulary. Keep reusable rows intact.
+                positions = torch.arange(runtime_draft_len, device=device)
+                fixed = positions[None, :] >= prob_lens[:num_gens, None]
+                vocab = torch.arange(vocab_size,
+                                     dtype=torch.int32,
+                                     device=device)
+                full_draft_probs = torch.where(
+                    fixed.unsqueeze(-1),
+                    full_draft_tokens.unsqueeze(-1) == vocab, full_draft_probs)
 
             # One entry per gen request.
             seed, offset = self._rng_state_per_request(
@@ -4288,7 +4311,7 @@ class SpecWorkerBase(nn.Module, ABC):
                                               generation_plan.seeds_secondary,
                                               generation_plan.active)
 
-            if self.force_num_accepted_tokens != 0.0:
+            if getattr(self, "force_num_accepted_tokens", None):
                 # Fill gen_accepted positions 1..runtime_draft_len with all draft tokens
                 # so that when _apply_force_accepted_tokens inflates num_accepted_tokens
                 # the decoder reads valid draft tokens instead of zeros.

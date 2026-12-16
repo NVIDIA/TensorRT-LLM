@@ -292,6 +292,8 @@ class ScheduledRequests:
         self.recompute_paused_requests: RequestList = []
         self.failed_requests: RequestList = []
         self.added_inflight_req_ids: list[int] = []
+        # Widths before input preparation advances each request to the next step.
+        self.gate_draft_lens: dict[int, int] | None = None
         self.scheduled_mm_encoder_items: dict[int, list[int]] | None = None
         self.paused_in_place_ids: frozenset[int] = frozenset()
 

@@ -785,13 +785,14 @@ def test_receive_tail_prepares_the_batch_before_finishing_each_request() -> None
 
 
 @pytest.mark.parametrize(
-    "mode, rejection, ctx_drafts, expected, real_len, temperature",
+    "mode, rejection, ctx_drafts, expected, temperature",
     [
-        (SpeculativeDecodingMode.MTP, False, [5], [5, 0, 0], 1, 1.0),
-        (SpeculativeDecodingMode.MTP, True, [5, 6, 7], [5, 6, 7], 3, 1.0),
-        (SpeculativeDecodingMode.MTP, True, [5], [5, 0, 0], 1, 0.0),
-        (SpeculativeDecodingMode.MTP, True, None, [0, 0, 0], 0, 1.0),
-        (SpeculativeDecodingMode.DFLASH, False, [5, 6, 7], [5, 6, 7], 0, 1.0),
+        (SpeculativeDecodingMode.MTP, False, [5], [5, 0, 0], 1.0),
+        (SpeculativeDecodingMode.MTP, True, [5, 6, 7], [5, 6, 7], 1.0),
+        (SpeculativeDecodingMode.MTP, True, [5], [5, 0, 0], 0.0),
+        (SpeculativeDecodingMode.MTP, True, None, [0, 0, 0], 1.0),
+        (SpeculativeDecodingMode.DFLASH, False, [5, 6, 7], [5, 6, 7], 1.0),
+        (SpeculativeDecodingMode.SA, False, [0, 0, 0], [0, 0, 0], 1.0),
     ],
 )
 def test_receive_tail_sets_the_first_draft_tokens(
@@ -799,11 +800,10 @@ def test_receive_tail_sets_the_first_draft_tokens(
     rejection: bool,
     ctx_drafts: list[int] | None,
     expected: list[int],
-    real_len: int,
     temperature: float,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Preserve the received draft width and verify padded drafts with one-hot probabilities."""
+    """Keep received IDs and use natural acceptance even for a full handoff."""
     monkeypatch.setenv(FORCE_NUM_ACCEPTED_TOKENS_ENV_VAR, "2")
     h = CoordinatorHarness()
     events = []
@@ -827,7 +827,8 @@ def test_receive_tail_sets_the_first_draft_tokens(
     executor._prepare_disagg_gen_transmission_complete(_batch(request))
 
     assert request.py_draft_tokens == expected
-    assert request.py_real_draft_len == real_len
+    assert request.py_real_draft_len == 0
+    assert request.py_received_draft_len == len(ctx_drafts or [])
     assert getattr(request, "py_needs_onehot_draft_probs", False) is rejection
     assert request.new_tokens == [(41, 0)]
 

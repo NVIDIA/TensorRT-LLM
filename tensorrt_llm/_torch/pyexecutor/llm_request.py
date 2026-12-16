@@ -1433,6 +1433,8 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         # When forcing is active, input preparation and disaggregated receive
         # record the draft width before padding for the next verification.
         self.py_real_draft_len = 0
+        # The receive buffer has IDs but no local proposal distributions.
+        self.py_received_draft_len: int | None = None
         self.py_num_accepted_draft_tokens_indices = []
         self.py_rewind_draft_token_separate_adjustment = 0
         self.py_decoding_iter = 0

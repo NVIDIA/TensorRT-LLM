@@ -336,6 +336,7 @@ class HostLists:
     # Forced acceptance: whether each generation request, in batch order,
     # verifies drafts the drafter made (see _mark_real_draft_rows).
     real_draft_rows: list[bool] = field(default_factory=list)
+    draft_prob_lens: list[int] = field(default_factory=list)
     multimodal_params_list: list[MultimodalParams] = field(default_factory=list)
     # Per context request with embedding rows in its chunk: input rows, and the
     # snapshot with its [lo, hi) row range.
@@ -1200,6 +1201,8 @@ class DecoderInputPreparer:
             # All rows now verify device drafts. Update the captured mask once per batch.
             assert spec_metadata.real_draft_rows is not None
             spec_metadata.real_draft_rows[: len(requests)].fill_(True)
+            if spec_metadata.draft_prob_lens is not None:
+                spec_metadata.draft_prob_lens[: len(requests)].fill_(runtime_draft_len)
             record.has_placeholder_drafts = False
         rng_state = None
         rng_rows = steady_mtp.rng_rows()
@@ -2060,9 +2063,17 @@ class DecoderInputPreparer:
         rows = host.lists.real_draft_rows
         for requests in (host.lists.extend_requests, host.lists.generation_requests):
             for request in requests:
+                # Graph padding can repeat one request. Force every positive-width
+                # padding row without reading or advancing shared request history.
+                if getattr(request, "is_cuda_graph_dummy", False):
+                    rows.append(runtime_draft_len > 0)
+                    host.lists.draft_prob_lens.append(0)
+                    continue
                 previous = getattr(request, "py_real_draft_len", 0)
                 rows.append(0 < runtime_draft_len <= previous)
+                host.lists.draft_prob_lens.append(min(previous, runtime_draft_len))
                 request.py_real_draft_len = runtime_draft_len
+                request.py_received_draft_len = None
         context_len = (
             runtime_draft_len if spec_config.spec_dec_mode.drafts_context_requests() else 0
         )
@@ -3606,14 +3617,14 @@ class DecoderInputPreparer:
                     scheduled_requests.all_requests()
                 )
             spec_metadata.prepare()
-            # One-model rejection: one-hot the stale draft_probs rows of gen
-            # requests that produced no draft tokens this step, so the (possibly
-            # captured) rejection kernel reads a legal placeholder distribution.
-            spec_metadata.write_padding_onehot_draft_probs(
-                host.lists.padding_gen_slots, runtime_draft_len
-            )
             if self._mark_real_drafts:
-                spec_metadata.write_real_draft_rows(host.lists.real_draft_rows)
+                spec_metadata.write_real_draft_rows(
+                    host.lists.real_draft_rows, host.lists.draft_prob_lens
+                )
+            else:
+                spec_metadata.write_padding_onehot_draft_probs(
+                    host.lists.padding_gen_slots, runtime_draft_len
+                )
             inputs["spec_metadata"] = spec_metadata
 
             if self._config.enable_attention_dp:

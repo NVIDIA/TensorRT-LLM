@@ -1587,12 +1587,11 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         else:
             target_tokens = self._sample_tokens_for_batch(logits, spec_metadata, 0, num_gens)
             target_tokens = target_tokens.reshape(-1).contiguous()
-        params = _force_accept_params(self.force_num_accepted_tokens, K, spec_metadata)
+        params = _force_accept_params(self, K, spec_metadata, device)
         force_base, force_frac = None, 0.0
         if params is not None:
             force_base, _, force_frac = params
             if force_frac > 0.0:
-                self._ensure_force_accept_rng_state(device)
                 # Advance before acceptance, including graph replays with direct Markov inputs.
                 self._force_accept_rng_counter += 1
         force = dict(

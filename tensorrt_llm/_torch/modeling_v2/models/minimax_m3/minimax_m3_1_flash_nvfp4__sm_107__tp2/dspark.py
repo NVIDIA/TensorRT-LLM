@@ -1530,7 +1530,7 @@ class M3DSparkWorker(TailBookkeepMixin, S4WorkerMixin, DSparkWorker):
     def _tfv_draw(self, num_accepted_tokens, num_contexts, runtime_draft_len: int, spec_metadata):
         """Draw once per generation row and apply only eligible counts."""
         params = _force_accept_params(
-            self.force_num_accepted_tokens, runtime_draft_len, spec_metadata
+            self, runtime_draft_len, spec_metadata, num_accepted_tokens.device
         )
         if params is None:
             return None

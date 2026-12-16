@@ -53,13 +53,17 @@ def test_fused_accept_matches_unfused(force, num_contexts, num_gens, monkeypatch
 
     k = 6
     batch = num_contexts + num_gens
-    ref_w, fused_w = _worker(force), _worker(force)
+    ref_w = _worker(force)
+    monkeypatch.setenv(interface.FORCE_NUM_ACCEPTED_TOKENS_ENV_VAR, str(force))
+    with torch.device("cuda"):
+        fused_w = _worker(force)
     attn = SimpleNamespace(num_contexts=num_contexts, num_seqs=batch)
     spec = interface.SpecMetadata(
         max_num_requests=batch, max_draft_len=k, max_total_draft_tokens=k, runtime_draft_len=k
     )
     # The first two generation rows in the mixed batch match zero and one draft tokens.
     mixed = num_contexts > 0 and num_gens > 0
+    masked = _worker(force) if mixed and force % 1 else None
     matches = [0, 1, 0] if mixed else [0, 1, 3, k, k - 1, 2]
     for step in range(4):
         logits, draft = _inputs(num_contexts, max(num_gens, 1), k, matches, seed=step)
@@ -69,17 +73,21 @@ def test_fused_accept_matches_unfused(force, num_contexts, num_gens, monkeypatch
         monkeypatch.setattr(interface, "MAX_DRAFT_LEN", 0)
         spec.real_draft_rows = None
         acc_r, n_r = ref_w.sample_and_accept_draft_tokens(logits, attn, spec)
-        monkeypatch.setattr(interface, "MAX_DRAFT_LEN", k)
         if mixed and step > 0:
             spec.real_draft_rows = torch.tensor([False, False, True], device="cuda")
             n_r[num_contexts] = 1
             n_r[num_contexts + 1] = 2
-            if step == 1 and force % 1:
-                # Warmup must preserve all natural counts and leave the next draw unchanged.
-                spec.is_cuda_graph = True
+        if masked is not None:
+            _, counts = masked.sample_and_accept_draft_tokens(logits, attn, spec)
+            assert torch.equal(counts, n_r)
+        monkeypatch.setattr(interface, "MAX_DRAFT_LEN", k)
+        if mixed and step == 0 and force % 1:
+            # Warmup must preserve all natural counts and leave the next draw unchanged.
+            spec.is_cuda_graph = True
+            with torch.inference_mode():
                 _, warmup = fused_w.sample_and_accept_draft_tokens(logits, attn, spec)
-                assert warmup.tolist() == [1] * num_contexts + [1, 2, 1]
-                spec.is_cuda_graph = False
+            assert warmup.tolist() == [1] * num_contexts + [1, 2, 1]
+            spec.is_cuda_graph = False
         acc_f, n_f = fused_w.sample_and_accept_draft_tokens(logits, attn, spec)
         assert torch.equal(n_r, n_f), (step, n_r, n_f)
         # Context rows: only column 0 is defined.
