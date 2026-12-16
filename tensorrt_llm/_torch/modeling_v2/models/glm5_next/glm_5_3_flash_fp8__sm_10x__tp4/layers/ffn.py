@@ -20,8 +20,9 @@ one of four paths by row count:
 
 * up to four rows, or eight with MTP rejection sampling: ``decode_moe``, routing, the routed
   experts and the shared expert in persistent launches of up to four rows.
-* up to 32 rows: ``decode_moe_wide``, the same in one persistent launch whose experts run
-  on only the rows that select them, from the rows' 1 x 128 FP8 quantization.
+* up to 128 rows: ``decode_moe_engine``, the same in one persistent launch on tcgen05 tensor
+  cores whose experts run on only the rows that select them, from the rows' 1 x 128 FP8
+  quantization.
 * more rows in a generation step: the router GEMM, the TRTLLM-gen runner (routing in the
   kernel) and the shared expert's two GEMMs, summed after the two branches join.
 * sequence-parallel prefill: ``prefill_moe`` on rows the caller quantized and gathered, with
@@ -46,8 +47,8 @@ from ..ops.gemm.dsv3_router_gemm import dsv3_router_gemm
 from ..ops.gemm.fp8_blockwise_gemm import fp8_blockwise_gemm
 from ..ops.moe.decode_moe import MAX_ROWS as DECODE_MOE_ROWS
 from ..ops.moe.decode_moe import decode_moe
-from ..ops.moe.decode_moe_wide import MAX_ROWS as DECODE_MOE_WIDE_ROWS
-from ..ops.moe.decode_moe_wide import decode_moe_wide
+from ..ops.moe.decode_moe_engine import MAX_ROWS as DECODE_MOE_ENGINE_ROWS
+from ..ops.moe.decode_moe_engine import decode_moe_engine
 from ..ops.moe.fp8_block_scale_moe_runner import ROUTING_DEEPSEEK_V3, fp8_block_scale_moe_runner
 from ..ops.moe.prefill_moe import PrefillMoeWorkspace, prefill_moe
 from ..ops.quantization.fp8_quantize_1x128 import fp8_quantize_1x128
@@ -197,16 +198,17 @@ class MoeLayer:
         layer_idx: int,
         aux: AuxStream,
         *,
-        wide_workspace: Optional[torch.Tensor],
+        engine_workspace: Optional[torch.Tensor],
         use_rejection_sampling: bool = False,
     ) -> None:
         self.expert_ids = dims.expert_ids
         self._expert_parallel = len(self.expert_ids) != dims.num_experts
-        # decode_moe_wide's scratch, one for every MoE layer of the model (its calls run in stream
-        # order); None under expert parallelism, which does not run it.
-        self.wide_workspace = wide_workspace
+        # decode_moe_engine's scratch, one for every MoE layer of the model (its calls run in
+        # stream order); None under expert parallelism, which does not run it. Without it, steps
+        # past decode_moe's rows run on the TRTLLM-gen runner.
+        self.engine_workspace = engine_workspace
         # Rows for decode_moe's launches of four (BF16 rows, the most accurate path): two launches
-        # with rejection sampling, where they take as long as one decode_moe_wide launch.
+        # with rejection sampling.
         self._decode_rows = 2 * DECODE_MOE_ROWS if use_rejection_sampling else DECODE_MOE_ROWS
         self.aux = aux
         self.w = w
@@ -230,7 +232,10 @@ class MoeLayer:
         logits = self.router_logits(flat)
         rows = flat.shape[0]
         # The persistent decode kernels assume 288 experts of local width 512.
-        if not self._expert_parallel and rows <= DECODE_MOE_WIDE_ROWS:
+        if not self._expert_parallel and (
+            rows <= self._decode_rows
+            or (rows <= DECODE_MOE_ENGINE_ROWS and self.engine_workspace is not None)
+        ):
             operands = (
                 flat.contiguous(),
                 logits,
@@ -246,7 +251,7 @@ class MoeLayer:
             if rows <= self._decode_rows:
                 out = decode_moe(*operands)
             else:
-                out = decode_moe_wide(*operands, self.wide_workspace)
+                out = decode_moe_engine(*operands, self.engine_workspace)
             return out.view_as(x)
         x_fp8, x_scale = fp8_quantize_1x128(flat)
         if rows <= _OVERLAP_MAX_ROWS:
@@ -258,6 +263,29 @@ class MoeLayer:
             routed = self._runner(logits, x_fp8, x_scale)
             shared = _gated_from_fp8(w.shared, x_fp8, x_scale, self.limit)
         return (routed + shared).view_as(x)
+
+    def precompile_decode_engine(self) -> None:
+        """Compile ``decode_moe_engine`` (one kernel serves every row count) with one call on zero
+        rows, before any CUDA graph capture; nothing to do without its workspace."""
+        if self._expert_parallel or self.engine_workspace is None:
+            return
+        w = self.w
+        rows = self._decode_rows + 1
+        x = torch.zeros(rows, self.hidden, dtype=torch.bfloat16, device=w.w31.device)
+        logits = torch.zeros(rows, self.num_experts, dtype=torch.float32, device=w.w31.device)
+        decode_moe_engine(
+            x,
+            logits,
+            w.bias,
+            self.scaling,
+            self.limit,
+            w.w31,
+            w.s31,
+            w.w2,
+            w.s2,
+            *w.shared_decode,
+            self.engine_workspace,
+        )
 
     def _runner(
         self, logits: torch.Tensor, x_fp8: torch.Tensor, x_scale: torch.Tensor
