@@ -41,6 +41,7 @@ constexpr TorchRegistration kRegistrations[]
         {"trtllm::csa2_rms_norm_mxfp8_1280", c10::DispatchKey::CUDA, true},
         {"trtllm::csa2_sm103_kernels_supported", c10::DispatchKey::CompositeImplicitAutograd, true},
         {"trtllm::csa2_indexer_sm103_supported", c10::DispatchKey::CompositeImplicitAutograd, true},
+        {"trtllm::csa2_block_select_sm103", c10::DispatchKey::CUDA, true},
         {"trtllm::csa2_mapped_radix_topk_sm103", c10::DispatchKey::CUDA, true},
         {"trtllm::csa2_pre_mqa_metadata_sm103", c10::DispatchKey::CUDA, true},
         {"trtllm::csa2_reindex_select_sm103", c10::DispatchKey::CUDA, true},
