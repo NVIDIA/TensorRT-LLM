@@ -99,7 +99,7 @@ class TokensPrompt(TypedDict):
 
     Prototype: the prompt_embeds inputs may change. This is the prompt_embeds contract. Rows (float16, bfloat16 or float32)
     replace the input embedding module's output at their positions, so they must
-    include any scaling that module applies. ``generate`` snapshots them at submission. It refuses
+    include any scaling that module applies. ``generate`` snapshots them at submission. It rejects
     a view larger than its backing storage, such as an ``expand`` result. The ids at those
     positions are placeholders that still feed repetition penalties and prompt
     logprobs; on the V2 KV cache manager, KV cache events report each embedding
