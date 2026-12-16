@@ -393,11 +393,12 @@ ModelingV2Glm53FlashNvfp4Sm10xTp4::mtp3:
   ref_al: 3.3897
   min_al: 3.2202
 
-# Nemotron Shortcut NVFP4, four ranks, dense TP4 / MoE TP2 x EP2, MTP2 greedy smoke.
+# Nemotron Shortcut NVFP4, four ranks, dense TP4 / MoE TP2 x EP2, MTP2 greedy (48 tokens, 16 verify steps).
 # Minimum is 95% of the measured reference.
 ModelingV2NemotronShortcutNvfp4::mtp2_greedy:
-  ref_al: 2.75
-  min_al: 2.6125
+  ref_al: 3.0
+  min_al: 2.85
+
 # Nemotron Shortcut NVFP4, dep4 with MTP2 on full GSM8K (1319 questions, GB300 without EPLB:
 # 2.8570; online EPLB measured 2.8573). Minimum is 95% of the non-EPLB baseline.
 ModelingV2NemotronShortcutNvfp4::dep4_mtp2_gsm8k:
