@@ -45,10 +45,9 @@ class SymmMemProvider(ComponentProvider[object]):
     """Requested bytes of live PyTorch symmetric memory buffers, deduplicated by address.
 
     Covers ``SymmetricMemoryAllReduce`` buffers, ``SymmetricMemoryAllGather``
-    ``get_symm_mem_workspace`` handles (via ``buffer_ptrs[rank]`` / ``buffer_size``),
-    and MegaMoE symmetric staging/profiling buffers registered at allocation time
-    (and re-registered on process-cache hits and when a subsequent monitored
-    executor starts).
+    handles (via ``buffer_ptrs[rank]`` and ``buffer_size``), and MegaMoE
+    symmetric buffers. MegaMoE process-cached buffers re-register on cache hits
+    and when a subsequent monitored executor starts.
     """
 
     name = "comm.symm_mem"
@@ -93,11 +92,10 @@ class SymmMemProvider(ComponentProvider[object]):
 class McastAllReduceProvider:
     """MNNVL/NVLS allreduce multicast workspaces (``McastGPUBuffer``).
 
-    Kept in class-level dicts on ``MNNVLAllReduce``: the active workspace per
-    mapping, workspaces retired by a resize but kept alive for graphs that
-    still point at them, and fused residual-RMSNorm ``_SlotWorkspace`` buffers.
-    Sized from each workspace's unicast view, which spans the whole allocation,
-    rather than from a buffer count restated here.
+    Reads class-level dicts on ``MNNVLAllReduce``: active per-mapping
+    workspaces, retired workspaces kept alive for graphs, and fused
+    residual-RMSNorm ``_SlotWorkspace`` buffers. Sized from each workspace's
+    unicast view, which spans the whole allocation.
     """
 
     name = "comm.mcast_allreduce"
@@ -129,7 +127,7 @@ class McastAllReduceProvider:
             total += view.numel() * view.element_size()
             counted += 1
 
-        # Include MnnvlAllReduceNorm._SlotWorkspace multicast buffers held in fused_norm_kernels.
+        # Include mnnvl_fused_allreduce._SlotWorkspace multicast buffers held in fused_norm_kernels.
         fused_kernels = getattr(MNNVLAllReduce, "fused_norm_kernels", None)
         if isinstance(fused_kernels, dict):
             for pair in list(fused_kernels.values()):

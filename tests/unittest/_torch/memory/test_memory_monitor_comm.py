@@ -216,26 +216,13 @@ def test_mcast_allreduce_counts_active_and_retired_workspaces(monkeypatch):
 
     handle = _WeakSymmHandle(rank=1, buffer_ptrs=[0x1000, 0x2000], buffer_size=64 * MB)
     dup_handle = _WeakSymmHandle(rank=1, buffer_ptrs=[0x1000, 0x2000], buffer_size=64 * MB)
+    other_handle = _WeakSymmHandle(rank=0, buffer_ptrs=[0x1000, 0x2000], buffer_size=16 * MB)
     symm_provider = SymmMemProvider(0)
     symm_provider.add(handle)
     symm_provider.add(dup_handle)
+    symm_provider.add(other_handle)
     (symm_entry,) = symm_provider.collect()
-    assert symm_entry.size_bytes == 64 * MB
-
-    # NVLinkOneSided.release_unused_workspaces() drops orphaned workspaces whose
-    # refcount reached 0 via __del__, while keeping active refcount > 0 entries intact.
-    from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import NVLinkOneSided
-
-    orphan_state = {"workspace": object()}
-    live_state = {"workspace": object()}
-    monkeypatch.setattr(NVLinkOneSided, "_WORKSPACES", {"orphan": orphan_state, "live": live_state})
-    monkeypatch.setattr(NVLinkOneSided, "_WORKSPACE_REFCOUNTS", {"live": 1})
-    monkeypatch.setattr(NVLinkOneSided, "_WORKSPACE", orphan_state)
-    assert NVLinkOneSided.release_unused_workspaces() == 1
-    assert list(NVLinkOneSided._WORKSPACES) == ["live"]
-    assert NVLinkOneSided._WORKSPACE is None
-    assert orphan_state == {}
-    assert "workspace" in live_state
+    assert symm_entry.size_bytes == 80 * MB
 
 
 @pytest.mark.cpu_only

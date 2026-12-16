@@ -985,27 +985,6 @@ class NVLinkOneSided(Communication):
             cls._WORKSPACE = None
         workspace_state.clear()
 
-    @classmethod
-    def release_unused_workspaces(cls) -> int:
-        """Collectively release workspaces whose instances were finalized via ``__del__``.
-
-        ``__del__`` cannot perform collective cache eviction directly, so a
-        workspace whose refcount dropped to zero during GC remains in
-        ``_WORKSPACES`` until an explicit collective teardown invokes this.
-
-        Returns:
-            Number of orphaned workspaces released.
-        """
-        orphans = [
-            key for key in list(cls._WORKSPACES) if cls._WORKSPACE_REFCOUNTS.get(key, 0) <= 0
-        ]
-        if orphans and torch.cuda.is_available():
-            torch.cuda.synchronize()
-        for key in orphans:
-            cls._WORKSPACE_REFCOUNTS.pop(key, None)
-            cls._release_workspace(key)
-        return len(orphans)
-
     def destroy(self):
         """Release this instance's reference after all ranks finish using the workspace."""
         if getattr(self, "_destroyed", False):
