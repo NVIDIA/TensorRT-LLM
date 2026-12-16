@@ -116,6 +116,7 @@ from tensorrt_llm._torch.modeling_v2.catalog.gemm.bmm_out import bmm_out
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 from tensorrt_llm._torch.modeling_v2.catalog.moe.noaux_tc_op import noaux_tc_op
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel
+from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (
     eager_on_graph,
     is_in_breakable_cuda_graph,
@@ -1571,7 +1572,10 @@ class K3KDALinearAttention(nn.Module):
         inputs whenever prefill or plain decode advances it. No-op without replay caches (no
         speculative decoding, or a context-only server).
         """
-        if not bool(getattr(layer_cache, "has_kda_replay_caches", False)):
+        if (
+            getattr(layer_cache, "kda_verify_mode", KDAVerifyMode.INTERMEDIATE)
+            is not KDAVerifyMode.FUSED_REPLAY
+        ):
             return
         layer_cache.commit_conv_window(slot_indices, conv_pool)
 
@@ -1954,7 +1958,10 @@ class K3KDALinearAttention(nn.Module):
         ``forward_verify_context_only`` instead (the manager marks such a server with
         ``kda_context_only``, passed in as ``context_only``).
         """
-        if bool(getattr(layer_cache, "has_kda_replay_caches", False)):
+        if (
+            getattr(layer_cache, "kda_verify_mode", KDAVerifyMode.INTERMEDIATE)
+            is KDAVerifyMode.FUSED_REPLAY
+        ):
             return self.forward_verify_fused(
                 x2d,
                 num_steps,

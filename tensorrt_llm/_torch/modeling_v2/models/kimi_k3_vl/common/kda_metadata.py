@@ -39,6 +39,7 @@ from typing import List, Optional, Tuple
 import torch
 
 from tensorrt_llm._torch.attention.backends import AttentionMetadata
+from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
 from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
 from tensorrt_llm._torch.pyexecutor import step_inputs
 from tensorrt_llm._utils import prefer_pinned
@@ -231,7 +232,8 @@ class K3MambaMetadata(Mamba2Metadata):
 
         generation_state_indices = self.state_indices[attn_metadata.num_contexts : batch_size]
         if (
-            getattr(attn_metadata.kv_cache_manager, "use_kda_replay_update", False)
+            getattr(attn_metadata.kv_cache_manager, "kda_verify_mode", KDAVerifyMode.INTERMEDIATE)
+            is not KDAVerifyMode.INTERMEDIATE
             and generation_state_indices.numel() > 0
             and generation_state_indices.data_ptr() % 16
         ):

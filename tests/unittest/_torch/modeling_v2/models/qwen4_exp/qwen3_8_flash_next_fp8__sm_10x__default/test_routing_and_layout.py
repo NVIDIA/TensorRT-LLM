@@ -1918,7 +1918,9 @@ def _stock_mtp(member, rank, max_draft_len):
                 g, cache.intermediate_conv_window, pools.conv[i], cm.intermediate_state_indices
             )
             assert cache.intermediate_ssm is None, "the cached replay keeps no per-step state"
-        assert not cm.use_gdn_flashinfer_ring_replay
+        from tensorrt_llm._torch.modules.fla.cache_manager import GDNVerifyMode
+
+        assert cm.gdn_verify_mode is not GDNVerifyMode.FLASHINFER_RING_REPLAY
         meta = cm.get_replay_state_update_metadata()
         # The history and its bookkeeping have replay slots of their own.
         replay_slots = meta.prev_num_accepted_tokens.shape[0]

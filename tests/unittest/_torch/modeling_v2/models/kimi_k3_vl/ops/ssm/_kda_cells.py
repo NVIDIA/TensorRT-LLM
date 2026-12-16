@@ -114,8 +114,10 @@ def layer_pools(mgr, layer: int) -> dict:
     ``ssm`` fp32 [slots, H, V, K] (plain decode); with the replay caches also ``cs_q`` / ``cs_k`` / ``cs_v`` fp32
     [slots, HK, W - 1 + num_spec] (dim-contiguous), ``state_tok`` fp32 [slots, 3, num_spec, H, K] and ``pending``,
     the accepted-draft record every layer shares (``prev_num_accepted_tokens``)."""
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
+
     pools = {"conv": mgr.get_conv_states(layer), "ssm": mgr.get_ssm_states(layer)}
-    if mgr.use_kda_replay_update:
+    if mgr.kda_verify_mode is not KDAVerifyMode.INTERMEDIATE:
         cache = mgr.mamba_layer_cache(layer)
         pools.update(
             cs_q=cache.kda_conv_q,

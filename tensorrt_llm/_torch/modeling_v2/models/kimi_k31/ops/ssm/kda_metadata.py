@@ -16,6 +16,7 @@ import torch
 
 from tensorrt_llm._device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
 from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
 from tensorrt_llm._utils import prefer_pinned
 
@@ -82,7 +83,8 @@ class KdaMetadata(Mamba2Metadata):
         batch_size = attn_metadata.seq_lens.shape[0]
         num_contexts = attn_metadata.num_contexts
         if (
-            getattr(attn_metadata.kv_cache_manager, "use_kda_replay_update", False)
+            getattr(attn_metadata.kv_cache_manager, "kda_verify_mode", KDAVerifyMode.INTERMEDIATE)
+            is not KDAVerifyMode.INTERMEDIATE
             and batch_size > num_contexts
         ):
             self.generation_state_indices = self._aligned_generation_indices(

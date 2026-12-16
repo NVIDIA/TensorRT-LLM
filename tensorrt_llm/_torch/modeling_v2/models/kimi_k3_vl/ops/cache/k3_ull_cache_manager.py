@@ -75,7 +75,7 @@ the count buffer) that ``update_mamba_states`` / a fused accept tail writes as
 override ``update_mamba_states``.
 
 ``manager.mamba_layer_cache(layer_idx)`` returns a :class:`K3UllKdaLayerCache`
-(``has_kda_checkpoints`` True, ``has_kda_replay_caches`` False) with the typed per-slot views
+(``has_kda_checkpoints`` True, ``kda_verify_mode`` ``KDAVerifyMode.INTERMEDIATE``) with the typed per-slot views
 ``kda_ckpt`` [slots, 1 + num_spec, H, V, K] and ``kda_vconv`` [slots, conv_dim, W - 1 +
 num_spec], ``kda_ckpt_kernel_caches`` (= ``kda_kernel_caches``), ``commit_conv_window`` (seed
 one layer after it advanced the pools) and ``load_checkpoints`` (commit one layer before a step

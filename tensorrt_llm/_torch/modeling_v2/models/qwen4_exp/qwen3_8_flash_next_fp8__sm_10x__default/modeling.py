@@ -245,6 +245,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_prefill_conv_p
     gdn_prefill_conv_post,
 )
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
+from tensorrt_llm._torch.modules.fla.cache_manager import GDNVerifyMode
 from tensorrt_llm._torch.modules.fla.cached_replay import CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE
 from tensorrt_llm._torch.modules.linear import TensorParallelMode
 from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
@@ -1562,7 +1563,7 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
                 "(TRTLLM_USE_GDN_REPLAY=0), which this target does not assemble; leave "
                 "TRTLLM_USE_GDN_REPLAY unset for the cached replay"
             )
-        assert not getattr(cm, "use_gdn_flashinfer_ring_replay", False), (
+        assert getattr(cm, "gdn_verify_mode", None) is not GDNVerifyMode.FLASHINFER_RING_REPLAY, (
             "the manager laid its replay history out for the FlashInfer ring kernel; this "
             "target runs the double-buffered Triton cached replay"
         )

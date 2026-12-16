@@ -69,7 +69,10 @@ from tensorrt_llm._torch.attention.backends.sparse.glm_kpool import (
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import step_contract_enabled
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
-from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KimiK3MambaMetadata
+from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import (
+    KDAVerifyMode,
+    KimiK3MambaMetadata,
+)
 from tensorrt_llm._torch.pyexecutor.config_utils import unwrap_glm5_next_text_config
 from tensorrt_llm._torch.pyexecutor.sampler.ops import custom as fused_sampling
 from tensorrt_llm._torch.pyexecutor.sampler.ops import flashinfer as flashinfer_sampling
@@ -255,7 +258,9 @@ class _Pools:
         assert self.prev_accepted is None or self.prev_accepted.dtype == torch.int32
         self.prev_stride = self.prev_accepted.stride(0) if spec else 0
         self.dummy = mgr._dummy_request_mask if spec else None
-        assert not spec or (mgr.use_kda_replay_update and self.dummy.dtype == torch.bool)
+        assert not spec or (
+            mgr.kda_verify_mode is not KDAVerifyMode.INTERMEDIATE and self.dummy.dtype == torch.bool
+        )
         # fresh pools may hold garbage, which warmup steps (forced has_initial_states, dummy
         # requests' never-written rows) would otherwise read
         with torch.no_grad():
