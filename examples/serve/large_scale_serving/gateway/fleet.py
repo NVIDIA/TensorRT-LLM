@@ -40,6 +40,8 @@ class Backend:
         self.pool = pool
         self.url = record["url"].rstrip("/")
         self.run_dir = record.get("run_dir", "")
+        raw_run_id = record.get("run_id")
+        self.run_id = raw_run_id.strip() if isinstance(raw_run_id, str) else ""
         self.manual = bool(record.get("manual"))
         self.state = record.get("state", "")
         self.end_time = finite_float(record.get("end_time"), "end_time")
@@ -77,8 +79,20 @@ class Backend:
         """
         self.state = record.get("state", self.state)
         self.heartbeat = finite_float(record.get("heartbeat"), "heartbeat")
-        self.end_time = finite_float(record.get("end_time") or self.end_time, "end_time")
-        self.run_dir = record.get("run_dir", self.run_dir)
+        raw_run_id = record.get("run_id")
+        new_run_id = raw_run_id.strip() if isinstance(raw_run_id, str) else ""
+        new_run_dir = record.get("run_dir", self.run_dir)
+        run_replaced = bool(
+            new_run_id != self.run_id
+            or (self.run_dir and new_run_dir and new_run_dir != self.run_dir)
+        )
+        raw_end = record.get("end_time")
+        if run_replaced:
+            self.end_time = finite_float(raw_end, "end_time")
+        else:
+            self.end_time = finite_float(raw_end or self.end_time, "end_time")
+        self.run_dir = new_run_dir
+        self.run_id = new_run_id
         self.manual = bool(record.get("manual"))
         # Normalised the same way as in __init__, so a rewrite that differs
         # only by a trailing slash does not read as a move.
@@ -246,7 +260,17 @@ def decode_json_object(data):
     return payload if isinstance(payload, dict) else None
 
 
-def is_same_quitting_run(meta, backend=None, *, run_dir=None, end_time=None):
+def unpack_quitting_meta(meta):
+    """Normalize quitting_meta into `(run_dir, end_time, run_id)`."""
+    if not meta:
+        return "", 0.0, ""
+    saved_run_dir = meta[0] if len(meta) >= 1 and isinstance(meta[0], str) else ""
+    saved_end_time = meta[1] if len(meta) >= 2 else 0.0
+    saved_run_id = meta[2].strip() if len(meta) >= 3 and isinstance(meta[2], str) else ""
+    return saved_run_dir, saved_end_time, saved_run_id
+
+
+def is_same_quitting_run(meta, backend=None, *, run_dir=None, end_time=None, run_id=None):
     """Return False when a candidate run under the same job_id is clearly a new run."""
     if not meta:
         return True
@@ -254,7 +278,35 @@ def is_same_quitting_run(meta, backend=None, *, run_dir=None, end_time=None):
         run_dir = backend.run_dir
     if end_time is None and backend is not None:
         end_time = backend.end_time
-    saved_run_dir, saved_end_time = meta
+    if run_id is None and backend is not None:
+        run_id = getattr(backend, "run_id", "")
+    run_id = run_id.strip() if isinstance(run_id, str) else ""
+    saved_run_dir, saved_end_time, saved_run_id = unpack_quitting_meta(meta)
+    if saved_run_id and run_id:
+        return run_id == saved_run_id
+    if saved_run_id and not run_id:
+        return False
+    if saved_run_dir and run_dir and run_dir != saved_run_dir:
+        return False
+    if saved_end_time > 0 and end_time is not None and end_time > saved_end_time:
+        return False
+    return True
+
+
+def is_same_live_run(prev_meta, backend=None, *, run_dir=None, end_time=None, run_id=None):
+    """Return False when a live backend's identity changed (including legacy <-> run_id transitions)."""
+    if not prev_meta:
+        return True
+    if run_dir is None and backend is not None:
+        run_dir = backend.run_dir
+    if end_time is None and backend is not None:
+        end_time = backend.end_time
+    if run_id is None and backend is not None:
+        run_id = getattr(backend, "run_id", "")
+    run_id = run_id.strip() if isinstance(run_id, str) else ""
+    saved_run_dir, saved_end_time, saved_run_id = unpack_quitting_meta(prev_meta)
+    if saved_run_id != run_id:
+        return False
     if saved_run_dir and run_dir and run_dir != saved_run_dir:
         return False
     if saved_end_time > 0 and end_time is not None and end_time > saved_end_time:
@@ -263,10 +315,12 @@ def is_same_quitting_run(meta, backend=None, *, run_dir=None, end_time=None):
 
 
 def clear_quitting_state(state, job_id, *, clear_draining=True):
-    """Remove per-job quitting metadata (and optionally draining/retry state)."""
+    """Remove per-job quitting metadata (and optionally draining/superseded/retry state)."""
     if clear_draining:
         state.draining.pop(job_id, None)
         state.reclaim_retry.pop(job_id, None)
+        if hasattr(state, "superseded"):
+            state.superseded.discard(job_id)
     state.quitting.discard(job_id)
     state.quitting_at.pop(job_id, None)
     if hasattr(state, "quitting_meta"):
@@ -285,7 +339,7 @@ class Fleet:
         self.draining = {}  # job_id -> reclaim deadline (unix ts)
         self.quitting = set()  # job_ids already sent `serve.sh quit` (rc=0)
         self.quitting_at = {}  # job_id -> unix ts when quit state was recorded
-        self.quitting_meta = {}  # job_id -> (run_dir, end_time) of the quitting run
+        self.quitting_meta = {}  # job_id -> (run_dir, end_time, run_id) of the quitting run
         self._synced_quitting = {}  # job_id -> prior local drain deadline (or None)
         self.reclaim_retry = {}  # job_id -> (attempts, next_retry_ts)
         # A default dict on purpose. Requests outlive their backend's entry --
@@ -648,7 +702,7 @@ class Fleet:
             prev_identity = None
             if job_id in self.backends:
                 prev_backend = self.backends[job_id]
-                prev_identity = (prev_backend.run_dir, prev_backend.end_time)
+                prev_identity = (prev_backend.run_dir, prev_backend.end_time, prev_backend.run_id)
                 try:
                     prev_backend.refresh(record)
                 except (ValueError, TypeError, AttributeError) as exc:
@@ -677,16 +731,14 @@ class Fleet:
                 )
             state = self.state_for(pool)
             cur_backend = self.backends[job_id]
-            if (
-                prev_identity is not None
-                and (
+            if prev_identity is not None and not is_same_live_run(prev_identity, cur_backend):
+                state.superseded.discard(job_id)
+                if (
                     job_id in state.draining
                     or job_id in state.quitting
                     or job_id in state.reclaim_retry
-                )
-                and not is_same_quitting_run(prev_identity, cur_backend)
-            ):
-                clear_quitting_state(state, job_id)
+                ):
+                    clear_quitting_state(state, job_id)
             elif job_id in state.quitting and not is_same_quitting_run(
                 state.quitting_meta.get(job_id), cur_backend
             ):

@@ -30,18 +30,22 @@ from .fleet import (
     PoolView,
     clear_quitting_state,
     instance_label,
+    is_same_live_run,
     is_same_quitting_run,
     pool_tag,
+    unpack_quitting_meta,
 )
 from .protocol import DEFAULT_POOL, LOG, PENDING_VISIBILITY_GRACE, fmt_time, in_thread
 from .router import registration_path
 
 
 def _trusted_run_identity(fleet, backend):
-    """Resolve `(run_dir, end_time)` from one trusted fleet metadata read, never HTTP."""
+    """Resolve `(run_dir, end_time, run_id)` from one trusted fleet metadata read, never HTTP."""
     if backend is None or getattr(backend, "manual", False):
-        return "", 0.0
+        return "", 0.0, ""
     run_dir = backend.run_dir or ""
+    raw_backend_run_id = getattr(backend, "run_id", "")
+    run_id = raw_backend_run_id.strip() if isinstance(raw_backend_run_id, str) else ""
     raw_backend_end = getattr(backend, "end_time", 0.0)
     try:
         end_time = float(raw_backend_end) if raw_backend_end is not None else 0.0
@@ -65,10 +69,12 @@ def _trusted_run_identity(fleet, backend):
                 with open(reg) as handle:
                     record = json.load(handle)
             except (OSError, ValueError):
-                return "", 0.0
+                return "", 0.0, ""
             if not isinstance(record, dict) or record.get("manual"):
-                return "", 0.0
+                return "", 0.0, ""
             run_dir = record.get("run_dir") or ""
+            raw_id = record.get("run_id")
+            run_id = raw_id.strip() if isinstance(raw_id, str) else ""
             raw_end = record.get("end_time")
             try:
                 parsed_end = float(raw_end) if raw_end is not None else 0.0
@@ -76,8 +82,8 @@ def _trusted_run_identity(fleet, backend):
                 parsed_end = 0.0
             end_time = parsed_end if math.isfinite(parsed_end) else 0.0
     if not isinstance(run_dir, str):
-        return "", 0.0
-    return run_dir, end_time
+        return "", 0.0, ""
+    return run_dir, end_time, run_id
 
 
 def trusted_run_dir(fleet, backend):
@@ -89,14 +95,26 @@ _DEFAULT_TRUSTED_RUN_DIR = trusted_run_dir
 
 
 def trusted_run_identity(fleet, backend):
-    """Resolve `(run_dir, end_time)` from trusted fleet metadata, honoring patched `trusted_run_dir`."""
+    """Resolve `(run_dir, end_time, run_id)` from trusted fleet metadata, honoring patched `trusted_run_dir`."""
     if trusted_run_dir is not _DEFAULT_TRUSTED_RUN_DIR:
         run_dir = trusted_run_dir(fleet, backend)
         if not run_dir:
-            return "", 0.0
-        _, end_time = _trusted_run_identity(fleet, backend)
-        return run_dir, end_time
+            return "", 0.0, ""
+        _, end_time, run_id = _trusted_run_identity(fleet, backend)
+        return run_dir, end_time, run_id
     return _trusted_run_identity(fleet, backend)
+
+
+def _has_verifiable_quitting_identity(saved_meta, live_end_time, live_run_id):
+    """Return True when an inherited quitting record carries enough identity to auto-quit safely."""
+    saved_dir, saved_end, saved_id = unpack_quitting_meta(saved_meta)
+    if not saved_dir:
+        return False
+    if saved_id:
+        return True
+    if live_run_id:
+        return False
+    return saved_end > 0 and live_end_time > 0 and live_end_time <= saved_end
 
 
 def _supervisor_lock_retired(fleet):
@@ -756,7 +774,7 @@ def _quitting_snapshot(root):
         name: {
             job_id: (
                 state.draining.get(job_id),
-                getattr(state, "quitting_meta", {}).get(job_id, ("", 0.0)),
+                unpack_quitting_meta(getattr(state, "quitting_meta", {}).get(job_id)),
             )
             for job_id in sorted(state.quitting)
         }
@@ -833,6 +851,7 @@ def _apply_relay_jobs(root, data, now=None, path=None, sync_quitting_only=False)
                     continue
                 run_dir = ""
                 end_time = 0.0
+                run_id = ""
                 if len(entry) >= 3 and isinstance(entry[2], str):
                     run_dir = entry[2]
                 if len(entry) >= 4:
@@ -842,20 +861,22 @@ def _apply_relay_jobs(root, data, now=None, path=None, sync_quitting_only=False)
                         parsed_end = 0.0
                     if math.isfinite(parsed_end):
                         end_time = parsed_end
+                if len(entry) >= 5 and isinstance(entry[4], str):
+                    run_id = entry[4].strip()
                 if math.isfinite(deadline) and math.isfinite(recorded_at):
-                    disk_entries[str(job_id)] = (deadline, recorded_at, run_dir, end_time)
+                    disk_entries[str(job_id)] = (deadline, recorded_at, run_dir, end_time, run_id)
         if disk_entries:
             disk_quitting_snapshot[name] = {
-                job_id: (deadline, (run_dir, end_time))
-                for job_id, (deadline, _, run_dir, end_time) in sorted(disk_entries.items())
+                job_id: (deadline, (run_dir, end_time, run_id))
+                for job_id, (deadline, _, run_dir, end_time, run_id) in sorted(disk_entries.items())
             }
         pool_backends = (
             {j: b for j, b in root.backends.items() if b.pool == name}
             if getattr(root, "pools", None)
             else getattr(root, "backends", {})
         )
-        for job_id, (deadline, recorded_at, run_dir, end_time) in disk_entries.items():
-            meta = (run_dir, end_time)
+        for job_id, (deadline, recorded_at, run_dir, end_time, run_id) in disk_entries.items():
+            meta = (run_dir, end_time, run_id)
             backend = pool_backends.get(job_id)
             if backend is not None and not is_same_quitting_run(meta, backend):
                 continue
@@ -865,10 +886,10 @@ def _apply_relay_jobs(root, data, now=None, path=None, sync_quitting_only=False)
             if quitting_at is not None:
                 quitting_at[job_id] = recorded_at
             if quitting_meta is not None:
-                if run_dir or end_time > 0:
+                if run_dir or end_time > 0 or run_id:
                     quitting_meta[job_id] = meta
                 else:
-                    quitting_meta.setdefault(job_id, ("", 0.0))
+                    quitting_meta.setdefault(job_id, ("", 0.0, ""))
             clamped = deadline if deadline > 0 else now
             existing = state.draining.get(job_id)
             if existing is not None and existing > 0:
@@ -1092,8 +1113,7 @@ async def save_relay_jobs(fleet):
             job_id: [
                 state.draining.get(job_id, qat.get(job_id, now)),
                 qat.get(job_id, now),
-                qmeta.get(job_id, ("", 0.0))[0],
-                qmeta.get(job_id, ("", 0.0))[1],
+                *unpack_quitting_meta(qmeta.get(job_id)),
             ]
             for job_id in sorted(qset)
         }
@@ -1591,12 +1611,13 @@ async def _prune_stopped_quitting(fleet, now):
             continue
         backend = fleet.backends.get(job_id)
         if backend is not None:
-            live_dir, live_end = trusted_run_identity(fleet, backend)
+            live_dir, live_end, live_run_id = trusted_run_identity(fleet, backend)
             if not is_same_quitting_run(
                 fleet.quitting_meta.get(job_id),
                 backend,
                 run_dir=live_dir or backend.run_dir,
                 end_time=live_end if live_dir else backend.end_time,
+                run_id=live_run_id if live_dir else getattr(backend, "run_id", ""),
             ):
                 clear_quitting_state(fleet, job_id)
             continue
@@ -1695,6 +1716,16 @@ async def _supervise_pool(fleet):
                 backend = fleet.backends.get(job_id)
                 if backend is None:
                     continue
+                live_dir, live_end, live_run_id = trusted_run_identity(fleet, backend)
+                cached_meta = (
+                    backend.run_dir or "",
+                    float(backend.end_time or 0.0),
+                    getattr(backend, "run_id", "") or "",
+                )
+                if live_dir and not is_same_live_run(
+                    cached_meta, run_dir=live_dir, end_time=live_end, run_id=live_run_id
+                ):
+                    continue
                 deadline = backend.end_time - 60
                 # A relay predecessor ends within the lead time anyway. A
                 # superseded backend with days left is a duplicate of its
@@ -1737,10 +1768,14 @@ async def _supervise_pool(fleet):
         if getattr(backend, "manual", False):
             clear_quitting_state(fleet, job_id)
             continue
-        run_dir, live_end_time = trusted_run_identity(fleet, backend)
-        cached_meta = (backend.run_dir or "", float(backend.end_time or 0.0))
-        if run_dir and not is_same_quitting_run(
-            cached_meta, run_dir=run_dir, end_time=live_end_time
+        run_dir, live_end_time, live_run_id = trusted_run_identity(fleet, backend)
+        cached_meta = (
+            backend.run_dir or "",
+            float(backend.end_time or 0.0),
+            getattr(backend, "run_id", "") or "",
+        )
+        if run_dir and not is_same_live_run(
+            cached_meta, run_dir=run_dir, end_time=live_end_time, run_id=live_run_id
         ):
             clear_quitting_state(fleet, job_id)
             continue
@@ -1751,6 +1786,7 @@ async def _supervise_pool(fleet):
                 backend,
                 run_dir=run_dir or backend.run_dir,
                 end_time=live_end_time if run_dir else backend.end_time,
+                run_id=live_run_id if run_dir else getattr(backend, "run_id", ""),
             ):
                 clear_quitting_state(fleet, job_id)
                 continue
@@ -1763,7 +1799,7 @@ async def _supervise_pool(fleet):
             continue
         if job_id in fleet.quitting:
             saved_meta = fleet.quitting_meta.get(job_id)
-            if not saved_meta or not saved_meta[0] or (saved_meta[1] <= 0 and live_end_time > 0):
+            if not _has_verifiable_quitting_identity(saved_meta, live_end_time, live_run_id):
                 LOG.warning(
                     "%sskipping auto-quit for %s: inherited quitting entry lacks run identity",
                     tag,
@@ -1783,19 +1819,22 @@ async def _supervise_pool(fleet):
                 prev_deadline = fleet.draining.get(job_id)
                 prev_meta = fleet.quitting_meta.get(job_id)
                 clamped_deadline = min(deadline, now) if deadline > 0 else now
-                run_meta = (run_dir, live_end_time)
+                run_meta = (run_dir, live_end_time, live_run_id)
 
                 def _check_live_identity():
                     cb = fleet.backends.get(job_id)
-                    cdir, cend = trusted_run_identity(fleet, cb)
+                    cdir, cend, cid = trusted_run_identity(fleet, cb)
                     changed = (
                         cb is None
                         or getattr(cb, "manual", False)
                         or not cdir
                         or cdir != run_dir
-                        or not is_same_quitting_run(run_meta, cb, run_dir=cdir, end_time=cend)
+                        or cid != live_run_id
+                        or not is_same_quitting_run(
+                            run_meta, cb, run_dir=cdir, end_time=cend, run_id=cid
+                        )
                     )
-                    return cb, cdir, cend, changed
+                    return cb, cdir, cend, cid, changed
 
                 def _rollback_or_clear(cb, changed):
                     if changed and not (was_quitting and cb is None):
@@ -1811,16 +1850,20 @@ async def _supervise_pool(fleet):
                 fleet.quitting_at.setdefault(job_id, now)
                 fleet.quitting_meta[job_id] = run_meta
                 fleet.draining[job_id] = clamped_deadline
-                if not was_quitting or prev_deadline != clamped_deadline or prev_meta != run_meta:
+                if (
+                    not was_quitting
+                    or prev_deadline != clamped_deadline
+                    or unpack_quitting_meta(prev_meta) != run_meta
+                ):
                     try:
                         persisted = await save_relay_jobs(fleet)
                     except BaseException:
-                        cur_backend, _, _, identity_changed = _check_live_identity()
+                        cur_backend, _, _, _, identity_changed = _check_live_identity()
                         _rollback_or_clear(cur_backend, identity_changed)
                         raise
                     if _supervisor_lock_retired(fleet):
                         return
-                    cur_backend, cur_dir, cur_end, identity_changed = _check_live_identity()
+                    cur_backend, cur_dir, cur_end, cur_id, identity_changed = _check_live_identity()
                     if identity_changed:
                         if not (was_quitting and cur_backend is None):
                             clear_quitting_state(fleet, job_id, clear_draining=True)
@@ -1835,8 +1878,8 @@ async def _supervise_pool(fleet):
                         delay = min(300.0, 30.0 * (2 ** min(attempts, 10)))
                         reclaim_retry[job_id] = (attempts + 1, now + delay)
                         continue
-                    if was_quitting and (
-                        not prev_meta or not prev_meta[0] or (prev_meta[1] <= 0 and cur_end > 0)
+                    if was_quitting and not _has_verifiable_quitting_identity(
+                        prev_meta, cur_end, cur_id
                     ):
                         LOG.warning(
                             "%sskipping auto-quit for %s: inherited quitting entry lacks run identity",
@@ -1848,11 +1891,12 @@ async def _supervise_pool(fleet):
                         if job_id == fleet.active or fleet.draining.get(job_id) is None:
                             clear_quitting_state(fleet, job_id, clear_draining=False)
                         continue
+                quit_args = ("quit", run_dir, live_run_id or "--no-run-id")
                 try:
-                    code, out = await run_serve_sh(fleet, "quit", run_dir)
+                    code, out = await run_serve_sh(fleet, *quit_args)
                 except BaseException as exc:
                     if not _supervisor_lock_retired(fleet):
-                        cur_backend, _, _, identity_changed = _check_live_identity()
+                        cur_backend, _, _, _, identity_changed = _check_live_identity()
                         if identity_changed or not was_quitting:
                             _rollback_or_clear(cur_backend, identity_changed)
                             if isinstance(exc, Exception):
@@ -1860,7 +1904,9 @@ async def _supervise_pool(fleet):
                                     await save_relay_jobs(fleet)
                                 finally:
                                     if not _supervisor_lock_retired(fleet):
-                                        cur_backend, _, _, identity_changed = _check_live_identity()
+                                        cur_backend, _, _, _, identity_changed = (
+                                            _check_live_identity()
+                                        )
                                         if identity_changed and not (
                                             was_quitting and cur_backend is None
                                         ):
@@ -1868,7 +1914,7 @@ async def _supervise_pool(fleet):
                     raise
                 if _supervisor_lock_retired(fleet):
                     return
-                cur_backend, _, _, identity_changed = _check_live_identity()
+                cur_backend, _, _, _, identity_changed = _check_live_identity()
                 if code != 0 and (identity_changed or not was_quitting):
                     _rollback_or_clear(cur_backend, identity_changed)
                     post_save_changed = False
@@ -1876,7 +1922,7 @@ async def _supervise_pool(fleet):
                         await save_relay_jobs(fleet)
                     finally:
                         if not _supervisor_lock_retired(fleet):
-                            cur_backend, _, _, post_save_changed = _check_live_identity()
+                            cur_backend, _, _, _, post_save_changed = _check_live_identity()
                             if post_save_changed and not (was_quitting and cur_backend is None):
                                 clear_quitting_state(fleet, job_id, clear_draining=True)
                     if _supervisor_lock_retired(fleet):

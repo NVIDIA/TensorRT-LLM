@@ -2165,21 +2165,23 @@ class PoolFixture(unittest.TestCase):
         fleet.inflight.setdefault(job_id, 0)
         return backend
 
-    def register(self, directory, job_id, heartbeat_age=0.0, run_dir=None, end_time=None):
+    def register(
+        self, directory, job_id, heartbeat_age=0.0, run_dir=None, end_time=None, run_id=None
+    ):
         now = time.time()
         path = os.path.join(directory, "%s.json" % job_id)
+        payload = {
+            "job_id": job_id,
+            "url": "http://127.0.0.1:%d" % (9000 + int(job_id) % 1000),
+            "run_dir": run_dir if run_dir is not None else "/var/runs/%s" % job_id,
+            "state": "running attempt 1",
+            "end_time": end_time if end_time is not None else now + 86400,
+            "heartbeat": now - heartbeat_age,
+        }
+        if run_id is not None:
+            payload["run_id"] = run_id
         with open(path, "w") as handle:
-            json.dump(
-                {
-                    "job_id": job_id,
-                    "url": "http://127.0.0.1:%d" % (9000 + int(job_id) % 1000),
-                    "run_dir": run_dir if run_dir is not None else "/var/runs/%s" % job_id,
-                    "state": "running attempt 1",
-                    "end_time": end_time if end_time is not None else now + 86400,
-                    "heartbeat": now - heartbeat_age,
-                },
-                handle,
-            )
+            json.dump(payload, handle)
         return path
 
 
@@ -5112,7 +5114,7 @@ class ReviewHardeningTests(PoolFixture):
             with mock.patch.object(sup_mod.time, "time", side_effect=lambda: clock[0]):
                 asyncio.run(gateway.supervise(outgoing))
                 self.assertIn("680", outgoing.quitting)
-                self.assertEqual([("quit", old_run_dir)], quit_calls)
+                self.assertEqual([("quit", old_run_dir, "--no-run-id")], quit_calls)
                 quit_calls.clear()
 
                 # Slurm requeues job 680 into a brand-new run_dir with a later end_time.
@@ -5393,7 +5395,7 @@ class ReviewHardeningTests(PoolFixture):
                         else:
                             asyncio.run(gateway.supervise(incoming))
                     gateway.run_serve_sh = record_serve_sh
-                    self.assertEqual([("quit", old_run_dir)], quit_calls)
+                    self.assertEqual([("quit", old_run_dir, "--no-run-id")], quit_calls)
                     quit_calls.clear()
                     self.assertNotIn(jid, incoming.quitting)
                     self.assertNotIn(jid, incoming.draining)
@@ -5429,12 +5431,545 @@ class ReviewHardeningTests(PoolFixture):
                 gateway.run_serve_sh = quit_with_transient_bounce
                 asyncio.run(gateway.supervise(incoming))
                 gateway.run_serve_sh = record_serve_sh
-                self.assertEqual([("quit", old_run_dir)], quit_calls)
+                self.assertEqual([("quit", old_run_dir, "--no-run-id")], quit_calls)
                 quit_calls.clear()
                 self.assertIn("695", incoming.quitting)
                 self.assertNotIn("695", incoming.serving())
                 on_disk = sup_mod.read_relay_jobs(relay_path)
                 self.assertIn("695", (on_disk or {}).get("quitting", {}).get("default", {}))
+        finally:
+            gateway.run_serve_sh = saved
+
+    def test_per_run_id_distinguishes_same_dir_zero_end_time_requeue(self):
+        import subprocess
+
+        import gateway.supervisor as sup_mod
+
+        clock = [8500.0]
+        shared_dir = os.path.join(self.fleet_dir, "run_700_same_hour")
+        os.makedirs(os.path.join(shared_dir, "control"), exist_ok=True)
+        with open(os.path.join(shared_dir, "control", "job_id"), "w") as handle:
+            handle.write("700\n")
+
+        outgoing = self.fleet()
+        outgoing.args.no_relay = False
+        outgoing.args.reclaim_after = 0.0
+        self.register(
+            self.fleet_dir, "700", run_dir=shared_dir, end_time=0.0, run_id="run-old-uuid"
+        )
+        self.register(self.fleet_dir, "701", end_time=clock[0] + 3600.0, run_id="run-701")
+        outgoing.discover()
+        outgoing.active = "701"
+        outgoing.backends["700"].healthy = True
+        outgoing.backends["701"].healthy = True
+        outgoing.draining["700"] = clock[0] - 10.0
+
+        quit_calls = []
+
+        async def record_serve_sh(_view, *argv):
+            quit_calls.append(argv)
+            return 0, "ok"
+
+        saved = gateway.run_serve_sh
+        gateway.run_serve_sh = record_serve_sh
+        try:
+            with mock.patch.object(sup_mod.time, "time", side_effect=lambda: clock[0]):
+                asyncio.run(gateway.supervise(outgoing))
+                self.assertIn("700", outgoing.quitting)
+                self.assertEqual((shared_dir, 0.0, "run-old-uuid"), outgoing.quitting_meta["700"])
+                self.assertEqual([("quit", shared_dir, "run-old-uuid")], quit_calls)
+                quit_calls.clear()
+
+                # Same-hour requeue: identical run_dir and end_time=0, supervisor missed
+                # PENDING and discovers the replacement directly with a new run_id.
+                self.register(
+                    self.fleet_dir,
+                    "700",
+                    run_dir=shared_dir,
+                    end_time=0.0,
+                    run_id="run-new-uuid",
+                )
+                # Direct supervise() without discover() must detect the new run_id and
+                # clear quitting/draining without sending quit to the replacement run.
+                asyncio.run(gateway.supervise(outgoing))
+                self.assertEqual([], quit_calls)
+                self.assertNotIn("700", outgoing.quitting)
+                self.assertNotIn("700", outgoing.draining)
+
+                # Handover reload with stale quitting run_id against a replacement run
+                # sharing run_dir and end_time=0 must NOT re-mark or quit the replacement.
+                relay_path = sup_mod.relay_jobs_path(outgoing.args)
+                with open(relay_path, "w") as handle:
+                    json.dump(
+                        {
+                            "version": 1,
+                            "pools": {"default": {}},
+                            "quitting": {
+                                "default": {
+                                    "700": [
+                                        clock[0] - 10.0,
+                                        clock[0] - 5.0,
+                                        shared_dir,
+                                        0.0,
+                                        "run-old-uuid",
+                                    ]
+                                }
+                            },
+                        },
+                        handle,
+                    )
+                incoming = self.fleet()
+                incoming.args.no_relay = False
+                incoming.args.reclaim_after = 0.0
+                incoming.discover()
+                incoming.backends["700"].healthy = True
+                incoming.backends["701"].healthy = True
+                sup_mod.load_relay_jobs(incoming, now=clock[0] + 1.0)
+                self.assertNotIn("700", incoming.quitting)
+                self.assertNotIn("700", incoming.draining)
+                asyncio.run(gateway.supervise(incoming))
+                self.assertEqual([], quit_calls)
+                self.assertFalse((sup_mod.read_relay_jobs(relay_path) or {}).get("quitting"))
+
+                # Same-run handover retry with end_time=0 and matching run_id IS allowed
+                # because run_id unambiguously identifies the quitting run.
+                with open(relay_path, "w") as handle:
+                    json.dump(
+                        {
+                            "version": 1,
+                            "pools": {"default": {}},
+                            "quitting": {
+                                "default": {
+                                    "700": [
+                                        clock[0] - 10.0,
+                                        clock[0] - 5.0,
+                                        shared_dir,
+                                        0.0,
+                                        "run-old-uuid",
+                                    ]
+                                }
+                            },
+                        },
+                        handle,
+                    )
+                self.register(
+                    self.fleet_dir,
+                    "700",
+                    run_dir=shared_dir,
+                    end_time=0.0,
+                    run_id="run-old-uuid",
+                )
+                same_run = self.fleet()
+                same_run.args.no_relay = False
+                same_run.args.reclaim_after = 0.0
+                same_run.discover()
+                same_run.active = "701"
+                same_run.backends["700"].healthy = True
+                same_run.backends["701"].healthy = True
+                sup_mod.load_relay_jobs(same_run, now=clock[0] + 2.0)
+                self.assertIn("700", same_run.quitting)
+                asyncio.run(gateway.supervise(same_run))
+                self.assertEqual([("quit", shared_dir, "run-old-uuid")], quit_calls)
+                quit_calls.clear()
+
+                # Pre-upgrade handover record (4-element quitting entry lacking run_id)
+                # against a live backend that publishes run_id keeps routing isolation
+                # and skips auto-quit.
+                with open(relay_path, "w") as handle:
+                    json.dump(
+                        {
+                            "version": 1,
+                            "pools": {"default": {}},
+                            "quitting": {
+                                "default": {
+                                    "700": [clock[0] - 10.0, clock[0] - 5.0, shared_dir, 0.0]
+                                }
+                            },
+                        },
+                        handle,
+                    )
+                legacy_handover = self.fleet()
+                legacy_handover.args.no_relay = False
+                legacy_handover.args.reclaim_after = 0.0
+                legacy_handover.discover()
+                legacy_handover.active = "701"
+                legacy_handover.backends["700"].healthy = True
+                legacy_handover.backends["701"].healthy = True
+                sup_mod.load_relay_jobs(legacy_handover, now=clock[0] + 3.0)
+                self.assertIn("700", legacy_handover.quitting)
+                self.assertNotIn("700", legacy_handover.serving())
+                asyncio.run(gateway.supervise(legacy_handover))
+                self.assertEqual([], quit_calls)
+
+                # Backend.refresh resets end_time when run_id changes instead of carrying
+                # over the previous run's end_time into a replacement that publishes 0.
+                self.register(
+                    self.fleet_dir,
+                    "702",
+                    run_dir=shared_dir,
+                    end_time=clock[0] + 3600.0,
+                    run_id="run-702-a",
+                )
+                incoming.discover()
+                self.assertEqual(clock[0] + 3600.0, incoming.backends["702"].end_time)
+                self.register(
+                    self.fleet_dir,
+                    "702",
+                    run_dir=shared_dir,
+                    end_time=0.0,
+                    run_id="run-702-b",
+                )
+                incoming.discover()
+                self.assertEqual("run-702-b", incoming.backends["702"].run_id)
+                self.assertEqual(0.0, incoming.backends["702"].end_time)
+
+                # serve.sh quit <run_dir> <run_id> refuses to touch control/quit when a
+                # replacement run has already written a newer control/run_id.
+                serve_sh = os.path.join(
+                    os.path.dirname(os.path.dirname(gateway.__file__)), "slurm", "serve.sh"
+                )
+                with open(os.path.join(shared_dir, "control", "run_id"), "w") as handle:
+                    handle.write("run-new-uuid\n")
+                res = subprocess.run(
+                    ["bash", serve_sh, "quit", shared_dir, "run-old-uuid"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(0, res.returncode, res.stderr)
+                self.assertIn("ignoring stale quit", res.stdout)
+                self.assertFalse(os.path.exists(os.path.join(shared_dir, "control", "quit")))
+
+                res_ok = subprocess.run(
+                    ["bash", serve_sh, "quit", shared_dir, "run-new-uuid"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(0, res_ok.returncode, res_ok.stderr)
+                with open(os.path.join(shared_dir, "control", "quit")) as handle:
+                    self.assertEqual("run-new-uuid", handle.read().strip())
+
+                # Unconditional manual `serve.sh quit <run_dir>` replaces any stale
+                # run-scoped quit marker with an empty file.
+                res_manual = subprocess.run(
+                    ["bash", serve_sh, "quit", shared_dir],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(0, res_manual.returncode, res_manual.stderr)
+                with open(os.path.join(shared_dir, "control", "quit")) as handle:
+                    self.assertEqual("", handle.read())
+                os.unlink(os.path.join(shared_dir, "control", "quit"))
+
+                # Legacy auto-quit (`--no-run-id`) refuses to write control/quit once a
+                # run_id-aware replacement controller has published control/run_id, and
+                # writes `--no-run-id` (ignored by new controllers, honored by legacy)
+                # when no control/run_id exists.
+                res_legacy_blocked = subprocess.run(
+                    ["bash", serve_sh, "quit", shared_dir, "--no-run-id"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(0, res_legacy_blocked.returncode, res_legacy_blocked.stderr)
+                self.assertIn("ignoring stale legacy quit", res_legacy_blocked.stdout)
+                self.assertFalse(os.path.exists(os.path.join(shared_dir, "control", "quit")))
+
+                os.unlink(os.path.join(shared_dir, "control", "run_id"))
+                res_legacy_ok = subprocess.run(
+                    ["bash", serve_sh, "quit", shared_dir, "--no-run-id"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(0, res_legacy_ok.returncode, res_legacy_ok.stderr)
+                with open(os.path.join(shared_dir, "control", "quit")) as handle:
+                    self.assertEqual("--no-run-id", handle.read().strip())
+
+                # Shared .quit.lock serializes run_id publication and quit writers so a
+                # delayed stale --no-run-id quit cannot overwrite a valid new quit.
+                import fcntl
+
+                shim_dir = os.path.join(self.tmp, "flock_shim")
+                os.makedirs(shim_dir, exist_ok=True)
+                real_flock = shutil.which("flock")
+                self.assertIsNotNone(real_flock)
+                flock_shim = os.path.join(shim_dir, "flock")
+                with open(flock_shim, "w") as handle:
+                    handle.write(
+                        "#!/bin/sh\n"
+                        'if [ -n "${FLOCK_ENTERED_FILE:-}" ] && [ -n "${FLOCK_EXPECTED_PATH:-}" ]; then\n'
+                        '    fd_target="$(readlink -f /proc/self/fd/9 2>/dev/null || true)"\n'
+                        '    if [ "${fd_target}" = "${FLOCK_EXPECTED_PATH}" ]; then\n'
+                        f'        if "{real_flock}" -n "$@"; then\n'
+                        "            exit 0\n"
+                        "        fi\n"
+                        '        printf "1\\n" > "${FLOCK_ENTERED_FILE}"\n'
+                        "    fi\n"
+                        "fi\n"
+                        f'exec "{real_flock}" "$@"\n'
+                    )
+                os.chmod(flock_shim, 0o755)
+
+                entered_quit = os.path.join(shim_dir, "entered_quit")
+                lock_path = os.path.join(shared_dir, "control", ".quit.lock")
+                quit_env = dict(os.environ)
+                quit_env["PATH"] = shim_dir + os.pathsep + quit_env.get("PATH", "")
+                quit_env["FLOCK_ENTERED_FILE"] = entered_quit
+                quit_env["FLOCK_EXPECTED_PATH"] = os.path.realpath(lock_path)
+                with open(lock_path, "w") as lock_handle:
+                    fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+                    stale_proc = subprocess.Popen(
+                        ["bash", serve_sh, "quit", shared_dir, "--no-run-id"],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        env=quit_env,
+                    )
+                    deadline_wait = time.monotonic() + 5.0
+                    while not os.path.exists(entered_quit) and time.monotonic() < deadline_wait:
+                        time.sleep(0.01)
+                    self.assertTrue(
+                        os.path.exists(entered_quit),
+                        "serve.sh quit did not acquire .quit.lock via flock",
+                    )
+                    self.assertIsNone(
+                        stale_proc.poll(),
+                        "serve.sh quit exited instead of blocking on .quit.lock",
+                    )
+                    with open(os.path.join(shared_dir, "control", "run_id"), "w") as handle:
+                        handle.write("run-new-uuid\n")
+                    with open(os.path.join(shared_dir, "control", "quit"), "w") as handle:
+                        handle.write("run-new-uuid\n")
+                    self.assertIsNone(stale_proc.poll())
+                    fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+                stale_out, stale_err = stale_proc.communicate(timeout=10)
+                self.assertEqual(0, stale_proc.returncode, stale_err)
+                self.assertIn("ignoring stale legacy quit", stale_out)
+                with open(os.path.join(shared_dir, "control", "quit")) as handle:
+                    self.assertEqual("run-new-uuid", handle.read().strip())
+
+                # Real `serve.sh run` startup cleanup + control/run_id publication also
+                # blocks on the same .quit.lock before touching control/quit or run_id.
+                tests_dir = os.path.dirname(os.path.abspath(__file__))
+                if tests_dir not in sys.path:
+                    sys.path.insert(0, tests_dir)
+                import launcher_stubs
+
+                run_root = os.path.join(self.tmp, "run_lock_test")
+                os.makedirs(run_root, exist_ok=True)
+                bin_dir, stub_log = launcher_stubs.make_stub_bin(run_root)
+                date_stub = os.path.join(bin_dir, "date")
+                with open(date_stub, "w") as handle:
+                    handle.write(
+                        "#!/usr/bin/env python3\n"
+                        "import subprocess, sys\n"
+                        'pinned = {"+%Y-%m": "2026-10", "+%d": "09", "+%m%d%H": "100908"}\n'
+                        "if len(sys.argv) == 2 and sys.argv[1] in pinned:\n"
+                        "    print(pinned[sys.argv[1]])\n"
+                        "    sys.exit(0)\n"
+                        'sys.exit(subprocess.call(["/bin/date"] + sys.argv[1:]))\n'
+                    )
+                os.chmod(date_stub, 0o755)
+                deploy_yaml = launcher_stubs.write_deployment(run_root)
+                run_dir_4242 = os.path.join(
+                    run_root, "var", "2026-10", "09", "tester_100908_4242_fleet_model-a_i00"
+                )
+                ctrl_4242 = os.path.join(run_dir_4242, "control")
+                os.makedirs(ctrl_4242, exist_ok=True)
+                with open(os.path.join(ctrl_4242, "run_id"), "w") as handle:
+                    handle.write("run-prev-startup\n")
+                with open(os.path.join(ctrl_4242, "quit"), "w") as handle:
+                    handle.write("run-prev-startup\n")
+
+                entered_run = os.path.join(shim_dir, "entered_run")
+                run_env = launcher_stubs.stub_env(
+                    run_root,
+                    bin_dir,
+                    stub_log,
+                    SLURM_JOB_NODELIST="node1",
+                    STUB_SERVE_MARKER="",
+                )
+                run_lock_path = os.path.join(ctrl_4242, ".quit.lock")
+                run_env["PATH"] = shim_dir + os.pathsep + run_env["PATH"]
+                run_env["FLOCK_ENTERED_FILE"] = entered_run
+                run_env["FLOCK_EXPECTED_PATH"] = os.path.realpath(run_lock_path)
+
+                run_proc = None
+                try:
+                    with open(run_lock_path, "w") as run_lock:
+                        fcntl.flock(run_lock.fileno(), fcntl.LOCK_EX)
+                        run_proc = subprocess.Popen(
+                            ["bash", serve_sh, "run", "--yaml", deploy_yaml, "--label", "i00"],
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                            env=run_env,
+                        )
+                        deadline_wait = time.monotonic() + 10.0
+                        while not os.path.exists(entered_run) and time.monotonic() < deadline_wait:
+                            time.sleep(0.02)
+                        self.assertTrue(
+                            os.path.exists(entered_run),
+                            "serve.sh run did not acquire .quit.lock during startup",
+                        )
+                        self.assertIsNone(run_proc.poll())
+                        # While locked, startup must NOT yet have wiped quit or run_id.
+                        self.assertTrue(os.path.exists(os.path.join(ctrl_4242, "quit")))
+                        with open(os.path.join(ctrl_4242, "run_id")) as handle:
+                            self.assertEqual("run-prev-startup", handle.read().strip())
+                        fcntl.flock(run_lock.fileno(), fcntl.LOCK_UN)
+
+                    new_run_id = ""
+                    deadline_wait = time.monotonic() + 10.0
+                    while time.monotonic() < deadline_wait:
+                        try:
+                            with open(os.path.join(ctrl_4242, "run_id")) as handle:
+                                candidate = handle.read().strip()
+                        except OSError:
+                            candidate = ""
+                        if candidate and candidate != "run-prev-startup":
+                            new_run_id = candidate
+                            break
+                        time.sleep(0.02)
+                    self.assertTrue(new_run_id, "serve.sh run did not publish a new control/run_id")
+                    self.assertFalse(os.path.exists(os.path.join(ctrl_4242, "quit")))
+
+                    # Stale quit with the old run_id is ignored; quit with new_run_id exits cleanly.
+                    res_run_stale = subprocess.run(
+                        ["bash", serve_sh, "quit", run_dir_4242, "run-prev-startup"],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(0, res_run_stale.returncode, res_run_stale.stderr)
+                    self.assertIn("ignoring stale quit", res_run_stale.stdout)
+                    res_run_quit = subprocess.run(
+                        ["bash", serve_sh, "quit", run_dir_4242, new_run_id],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(0, res_run_quit.returncode, res_run_quit.stderr)
+                    run_out, run_err = run_proc.communicate(timeout=15)
+                    self.assertEqual(0, run_proc.returncode, run_err + "\n" + run_out)
+                finally:
+                    if run_proc is not None and run_proc.poll() is None:
+                        run_proc.kill()
+                        run_proc.wait(timeout=5)
+
+                # Legacy (no run_id, end_time>0) draining backend replaced by a new
+                # run_id with end_time=0 resets end_time and clears draining without quit.
+                self.register(self.fleet_dir, "703", run_dir=shared_dir, end_time=clock[0] + 500.0)
+                incoming.discover()
+                incoming.backends["703"].healthy = True
+                incoming.draining["703"] = clock[0] - 10.0
+                self.register(
+                    self.fleet_dir, "703", run_dir=shared_dir, end_time=0.0, run_id="run-703-new"
+                )
+                incoming.discover()
+                self.assertEqual(0.0, incoming.backends["703"].end_time)
+                self.assertNotIn("703", incoming.draining)
+                asyncio.run(gateway.supervise(incoming))
+                self.assertEqual([], quit_calls)
+
+                # Superseded state must NOT leak across a run_id change (neither via
+                # discover() nor via direct supervise() before discover()).
+                for jid, call_discover in (("704", True), ("705", False)):
+                    self.register(
+                        self.fleet_dir,
+                        jid,
+                        run_dir=shared_dir,
+                        end_time=clock[0] + 500.0,
+                        run_id="run-%s-old" % jid,
+                    )
+                    incoming.discover()
+                    incoming.active = "701"
+                    incoming.backends["701"].healthy = True
+                    incoming.backends["701"].healthy_since = clock[0] - 86400.0
+                    incoming.backends[jid].healthy = True
+                    incoming.superseded.add(jid)
+                    self.register(
+                        self.fleet_dir,
+                        jid,
+                        run_dir=shared_dir,
+                        end_time=0.0,
+                        run_id="run-%s-new" % jid,
+                    )
+                    if call_discover:
+                        incoming.discover()
+                        self.assertNotIn(jid, incoming.superseded)
+                    asyncio.run(gateway.supervise(incoming))
+                    self.assertEqual([], quit_calls)
+                    self.assertNotIn(jid, incoming.draining)
+                    self.assertNotIn(jid, incoming.quitting)
+
+                # Legacy handover quitting record (saved_end>0, no run_id) against a
+                # legacy replacement publishing end_time=0 (no run_id) skips auto-quit.
+                self.register(self.fleet_dir, "706", run_dir=shared_dir, end_time=0.0)
+                legacy_zero = self.fleet()
+                legacy_zero.args.no_relay = False
+                legacy_zero.args.reclaim_after = 0.0
+                legacy_zero.discover()
+                legacy_zero.active = "701"
+                legacy_zero.backends["701"].healthy = True
+                legacy_zero.backends["706"].healthy = True
+                sup_mod._apply_relay_jobs(
+                    legacy_zero,
+                    {
+                        "version": 1,
+                        "pools": {"default": {}},
+                        "quitting": {
+                            "default": {
+                                "706": [
+                                    clock[0] - 10.0,
+                                    clock[0] - 5.0,
+                                    shared_dir,
+                                    clock[0] + 500.0,
+                                ]
+                            }
+                        },
+                    },
+                    now=clock[0],
+                )
+                self.assertIn("706", legacy_zero.quitting)
+                asyncio.run(gateway.supervise(legacy_zero))
+                self.assertEqual([], quit_calls)
+
+                # Concurrent run_id replacement during save_relay_jobs() skips quit and
+                # clears draining/quitting cleanly.
+                self.register(
+                    self.fleet_dir,
+                    "707",
+                    run_dir=shared_dir,
+                    end_time=0.0,
+                    run_id="run-707-old",
+                )
+                incoming.discover()
+                incoming.backends["707"].healthy = True
+                incoming.draining["707"] = clock[0] - 5.0
+                orig_save = sup_mod.save_relay_jobs
+
+                async def save_and_swap_run_id(fl, _orig=orig_save):
+                    ok = await _orig(fl)
+                    self.register(
+                        self.fleet_dir,
+                        "707",
+                        run_dir=shared_dir,
+                        end_time=0.0,
+                        run_id="run-707-new",
+                    )
+                    return ok
+
+                with mock.patch.object(
+                    sup_mod, "save_relay_jobs", side_effect=save_and_swap_run_id
+                ):
+                    asyncio.run(gateway.supervise(incoming))
+                self.assertEqual([], quit_calls)
+                self.assertNotIn("707", incoming.quitting)
+                self.assertNotIn("707", incoming.draining)
         finally:
             gateway.run_serve_sh = saved
 

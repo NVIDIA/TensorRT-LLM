@@ -718,6 +718,7 @@ cmd_submit() {
 # run: controller loop inside the allocation
 # --------------------------------------------------------------------------
 RUN_DIR=""
+RUN_ID=""
 CONTROL_DIR=""
 server_pid=""
 attempt=0
@@ -745,8 +746,8 @@ write_fleet() {
         (
             flock -x 9 || exit 0
             (
-                printf '{"job_id":"%s","url":"%s","run_dir":"%s","state":"%s",' \
-                    "${SLURM_JOB_ID}" "${FLEET_URL}" "${RUN_DIR}" "${state:-unknown}"
+                printf '{"job_id":"%s","url":"%s","run_dir":"%s","run_id":"%s","state":"%s",' \
+                    "${SLURM_JOB_ID}" "${FLEET_URL}" "${RUN_DIR}" "${RUN_ID}" "${state:-unknown}"
                 printf '"end_time":%s,"heartbeat":%s}\n' \
                     "${FLEET_END_TIME}" "$(date +%s)"
             ) > "${FLEET_FILE}.tmp" \
@@ -842,8 +843,8 @@ register_gateway() {
     if out="$(curl -fsS -m 20 -X POST \
             -H "x-api-key: ${CFG_GATEWAY_API_KEY}" \
             -H 'content-type: application/json' \
-            --data-binary "$(printf '{"job_id":"%s","url":"%s","run_dir":"%s","state":"%s"%s}' \
-                "${SLURM_JOB_ID}" "${FLEET_URL}" "${RUN_DIR}" "${state:-unknown}" \
+            --data-binary "$(printf '{"job_id":"%s","url":"%s","run_dir":"%s","run_id":"%s","state":"%s"%s}' \
+                "${SLURM_JOB_ID}" "${FLEET_URL}" "${RUN_DIR}" "${RUN_ID}" "${state:-unknown}" \
                 "$(gateway_pool_field)")" \
             "${CFG_GATEWAY_REGISTER_URL}/_gateway/backend" 2>&1)"; then
         [[ "${GW_REGISTERED}" == "yes" ]] || echo "registered with ${CFG_GATEWAY_REGISTER_URL}"
@@ -1049,8 +1050,23 @@ cmd_run() {
     echo "http://$(proxy_host_of "${nodes[@]}"):${CFG_PORT}" > "${RUN_DIR}/server_url"
     printf '%s\n' "${SLURM_JOB_ID}" > "${CONTROL_DIR}/job_id"
     printf '%s\n' "${nodes[@]}" > "${CONTROL_DIR}/nodes"
-    rm -f "${CONTROL_DIR}/start" "${CONTROL_DIR}/restart" \
-        "${CONTROL_DIR}/stop" "${CONTROL_DIR}/quit"
+    if [[ -r /proc/sys/kernel/random/uuid ]]; then
+        RUN_ID="$(tr -d '"\\ \t\r\n' < /proc/sys/kernel/random/uuid 2>/dev/null || true)"
+    fi
+    if [[ -z "${RUN_ID}" ]]; then
+        RUN_ID="$(date +%s%N 2>/dev/null || date +%s)-$$-${RANDOM}"
+    fi
+    (
+        flock -x 9
+        rm -f "${CONTROL_DIR}/start" "${CONTROL_DIR}/restart" \
+            "${CONTROL_DIR}/stop" "${CONTROL_DIR}/quit"
+        tmp_run_id="$(mktemp "${CONTROL_DIR}/.run_id.XXXXXX")"
+        if ! printf '%s\n' "${RUN_ID}" > "${tmp_run_id}" \
+                || ! mv -f "${tmp_run_id}" "${CONTROL_DIR}/run_id"; then
+            rm -f "${tmp_run_id}"
+            die "failed to write run_id marker: ${CONTROL_DIR}/run_id"
+        fi
+    ) 9>"${CONTROL_DIR}/.quit.lock"
 
     # The gateway ranks backends by end time, so a successor automatically wins
     # the election once it is healthy. Slurm >= 20.11 puts the timestamp in the
@@ -1139,11 +1155,26 @@ cmd_run() {
         fi
 
         if [[ -f "${CONTROL_DIR}/quit" ]]; then
-            rm -f "${CONTROL_DIR}/quit"
-            # Stop first: the EXIT trap would otherwise overwrite the final state.
-            stop_server
-            printf '%s\n' "quit; allocation released" > "${CONTROL_DIR}/state"
-            exit 0
+            local claimed_quit="${CONTROL_DIR}/.quit.claimed.$$.${RANDOM}"
+            if mv -f "${CONTROL_DIR}/quit" "${claimed_quit}" 2>/dev/null; then
+                local quit_content=""
+                if quit_content="$(cat "${claimed_quit}")"; then
+                    local quit_target=""
+                    quit_target="${quit_content%%$'\n'*}"
+                    quit_target="${quit_target%$'\r'}"
+                    rm -f "${claimed_quit}"
+                    if [[ -z "${quit_target}" || "${quit_target}" == "${RUN_ID}" ]]; then
+                        # Stop first: the EXIT trap would otherwise overwrite the final state.
+                        stop_server
+                        printf '%s\n' "quit; allocation released" > "${CONTROL_DIR}/state"
+                        exit 0
+                    fi
+                    echo "ignoring stale quit for run_id=${quit_target} (current run_id=${RUN_ID})"
+                else
+                    mv -n "${claimed_quit}" "${CONTROL_DIR}/quit" 2>/dev/null \
+                        || rm -f "${claimed_quit}"
+                fi
+            fi
         fi
 
         if [[ -f "${CONTROL_DIR}/stop" ]]; then
@@ -2237,9 +2268,54 @@ cmd_control() {
     [[ -d "${control_dir}" ]] || die "controller is not ready: ${control_dir}"
 
     case "${action}" in
-        start|restart|stop|quit)
+        start|restart|stop)
             touch "${control_dir}/${action}"
             echo "requested ${action} for Slurm job $(cat "${control_dir}/job_id")"
+            ;;
+        quit)
+            local expected_run_id="${3:-}"
+            (
+                flock -x 9
+                local tmp_quit=""
+                if [[ "${expected_run_id}" == "--no-run-id" ]]; then
+                    local live_run_id=""
+                    if [[ -f "${control_dir}/run_id" ]]; then
+                        live_run_id="$(head -1 "${control_dir}/run_id" | tr -d '\r\n')"
+                    fi
+                    if [[ -n "${live_run_id}" ]]; then
+                        echo "ignoring stale legacy quit (live run_id=${live_run_id})"
+                        exit 0
+                    fi
+                    tmp_quit="$(mktemp "${control_dir}/.quit.XXXXXX")"
+                    if ! printf '%s\n' "--no-run-id" > "${tmp_quit}" \
+                            || ! mv -f "${tmp_quit}" "${control_dir}/quit"; then
+                        rm -f "${tmp_quit}"
+                        die "failed to write quit marker: ${control_dir}/quit"
+                    fi
+                elif [[ -n "${expected_run_id}" ]]; then
+                    local live_run_id=""
+                    if [[ -f "${control_dir}/run_id" ]]; then
+                        live_run_id="$(head -1 "${control_dir}/run_id" | tr -d '\r\n')"
+                    fi
+                    if [[ -n "${live_run_id}" && "${live_run_id}" != "${expected_run_id}" ]]; then
+                        echo "ignoring stale quit for run_id=${expected_run_id} (live run_id=${live_run_id})"
+                        exit 0
+                    fi
+                    tmp_quit="$(mktemp "${control_dir}/.quit.XXXXXX")"
+                    if ! printf '%s\n' "${expected_run_id}" > "${tmp_quit}" \
+                            || ! mv -f "${tmp_quit}" "${control_dir}/quit"; then
+                        rm -f "${tmp_quit}"
+                        die "failed to write quit marker: ${control_dir}/quit"
+                    fi
+                else
+                    tmp_quit="$(mktemp "${control_dir}/.quit.XXXXXX")"
+                    if ! : > "${tmp_quit}" || ! mv -f "${tmp_quit}" "${control_dir}/quit"; then
+                        rm -f "${tmp_quit}"
+                        die "failed to write quit marker: ${control_dir}/quit"
+                    fi
+                fi
+                echo "requested ${action} for Slurm job $(cat "${control_dir}/job_id")"
+            ) 9>"${control_dir}/.quit.lock"
             ;;
         status)
             echo "job_id=$(cat "${control_dir}/job_id" 2>/dev/null || echo unavailable)"
