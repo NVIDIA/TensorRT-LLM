@@ -273,7 +273,7 @@ def test_8gpu_bf16_24_layouts_route(cap: tuple[int, int], gpn: int, attn_dp: boo
         (None, 8, (10, 0), 2, "supports only 2x4"),
         (None, 8, (10, 3), 1, "supports only 2x4"),
         (None, 8, (10, 3), 3, "supports only 2x4"),
-        (None, 8, (9, 0), 4, "requires SM100, SM103 or SM107"),
+        (None, 8, (9, 0), 4, "2x4 eight-rank BF16"),
         (None, 4, (10, 0), 4, "requires eight GPUs"),
         (None, 4, (10, 3), 2, "2x4 eight-rank BF16"),
         (QuantAlgo.MXFP8, 4, (10, 3), 2, "2x4 eight-rank BF16"),
@@ -1085,6 +1085,112 @@ def test_sm90_rejects_unsupported_indexer_dims_and_mixed_mtp_experts() -> None:
     for quant in (QuantAlgo.MXFP8, QuantAlgo.MIXED_PRECISION):
         with pytest.raises(NoTarget, match=r"not validated on SM \(9, 0\)"):
             _route(quant, 4, 1, capability=(9, 0), moe_load_balancer=online_lb)
+
+
+def test_sm90_get_model_defaults_disables_cuda_graphs_for_tight_layouts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SM90 MXFP8 DP8 and BF16 PP2 default to eager execution without overriding user graphs."""
+    import tensorrt_llm.llmapi.llm_args as llm_args_mod
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_90__default.modeling import (
+        ShortcutBf16Sm90ForCausalLM,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_90__default.multimodal import (
+        ShortcutBf16Sm90ForConditionalGeneration,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.mxfp8__sm_90__default.modeling import (
+        ShortcutMxfp8Sm90ForCausalLM,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.mxfp8__sm_90__default.multimodal import (
+        ShortcutMxfp8Sm90ForConditionalGeneration,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_90__default.modeling import (
+        ShortcutNvfp4Sm90ForCausalLM,
+    )
+    from tensorrt_llm.llmapi.llm_args import CudaGraphConfig, TorchLlmArgs
+    from tensorrt_llm.llmapi.llm_utils import apply_model_defaults_to_llm_args
+
+    # Simulate SM90 directly and avoid cross-test cached is_sm_100f / CPU-only get_sm_version issues.
+    monkeypatch.setattr(llm_args_mod, "is_sm_100f", lambda: False)
+
+    def apply(cls: type, **kwargs: object) -> TorchLlmArgs:
+        args = TorchLlmArgs(model="/tmp/dummy_model", **kwargs)
+        apply_model_defaults_to_llm_args(args, cls.get_model_defaults(args))
+        return args
+
+    # SM90 MXFP8 DP8 disables default CUDA graphs (text & multimodal) but preserves user opt-in.
+    for cls in (ShortcutMxfp8Sm90ForCausalLM, ShortcutMxfp8Sm90ForConditionalGeneration):
+        dp8 = apply(cls, enable_attention_dp=True, tensor_parallel_size=8)
+        assert dp8.cuda_graph_config is None
+        assert dp8.kv_cache_config.free_gpu_memory_fraction == 0.6
+
+        for opt_in, want_bs in (
+            (CudaGraphConfig(max_batch_size=8), 8),
+            (CudaGraphConfig(), None),
+            ({}, None),
+        ):
+            explicit = apply(
+                cls,
+                enable_attention_dp=True,
+                tensor_parallel_size=8,
+                cuda_graph_config=opt_in,
+            )
+            assert explicit.cuda_graph_config is not None
+            if want_bs is not None:
+                assert explicit.cuda_graph_config.max_batch_size == want_bs
+
+    # SM90 MXFP8 TP8 and 4-GPU H200 DP4 keep default CUDA graphs enabled and honor explicit None.
+    for kwargs in (
+        {"enable_attention_dp": False, "tensor_parallel_size": 8},
+        {"enable_attention_dp": True, "tensor_parallel_size": 4},
+    ):
+        kept = apply(ShortcutMxfp8Sm90ForCausalLM, **kwargs)
+        assert kept.cuda_graph_config is not None
+        assert kept.kv_cache_config.free_gpu_memory_fraction == 0.6
+    explicit_off = apply(
+        ShortcutMxfp8Sm90ForCausalLM,
+        enable_attention_dp=False,
+        tensor_parallel_size=8,
+        cuda_graph_config=None,
+    )
+    assert explicit_off.cuda_graph_config is None
+
+    # SM90 BF16 PP2 x TP8 disables default CUDA graphs (text & multimodal) but preserves opt-in.
+    for cls in (ShortcutBf16Sm90ForCausalLM, ShortcutBf16Sm90ForConditionalGeneration):
+        pp2 = apply(cls, pipeline_parallel_size=2, tensor_parallel_size=8)
+        assert pp2.cuda_graph_config is None
+        assert pp2.kv_cache_config.free_gpu_memory_fraction == 0.6
+
+        for opt_in, want_bs in (
+            (CudaGraphConfig(max_batch_size=8), 8),
+            (CudaGraphConfig(), None),
+            ({}, None),
+        ):
+            explicit_pp2 = apply(
+                cls,
+                pipeline_parallel_size=2,
+                tensor_parallel_size=8,
+                cuda_graph_config=opt_in,
+            )
+            assert explicit_pp2.cuda_graph_config is not None
+            if want_bs is not None:
+                assert explicit_pp2.cuda_graph_config.max_batch_size == want_bs
+
+    # SM90 BF16 PP1 TP8 (8xH200) and NVFP4 DP8 keep default CUDA graphs enabled.
+    bf16_pp1 = apply(ShortcutBf16Sm90ForCausalLM, pipeline_parallel_size=1, tensor_parallel_size=8)
+    assert bf16_pp1.cuda_graph_config is not None
+    nvfp4_dp8 = apply(
+        ShortcutNvfp4Sm90ForCausalLM, enable_attention_dp=True, tensor_parallel_size=8
+    )
+    assert nvfp4_dp8.cuda_graph_config is not None
+    assert nvfp4_dp8.kv_cache_config.free_gpu_memory_fraction == 0.6
+    nvfp4_off = apply(
+        ShortcutNvfp4Sm90ForCausalLM,
+        enable_attention_dp=True,
+        tensor_parallel_size=8,
+        cuda_graph_config=None,
+    )
+    assert nvfp4_off.cuda_graph_config is None
 
 
 def test_rejects_non_covering_static_expert_placement():

@@ -324,6 +324,8 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
     lb = model_config.moe_load_balancer
     eplb_mode = moe_eplb_mode(model_config)
     online_eplb = eplb_mode == "online"
+    if admitted_8gpu and eplb_mode == "static" and lb is not None and lb.num_slots is None:
+        raise NoTarget("8-GPU BF16 static EPLB requires explicit num_slots.")
     try:
         placement_slots(
             model_config,
@@ -333,8 +335,6 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         )
     except (ValueError, KeyError) as error:
         raise NoTarget(f"Invalid expert placement: {error}") from error
-    if admitted_8gpu and eplb_mode == "static" and lb is not None and lb.num_slots is None:
-        raise NoTarget("8-GPU BF16 static EPLB requires explicit num_slots.")
     if os.getenv("FORCE_DETERMINISTIC", "0") == "1":
         if mapping.enable_attention_dp and mapping.world_size > 2:
             raise NoTarget(

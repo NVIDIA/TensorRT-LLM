@@ -49,3 +49,14 @@ class Mxfp8Sm90Decoder(Sm90ShortcutDecoder):
 class ShortcutMxfp8Sm90ForCausalLM(ShortcutSm90ForCausalLM):
     decoder_cls = Mxfp8Sm90Decoder
     weight_loader = staticmethod(load)
+
+    @classmethod
+    def get_model_defaults(cls, llm_args: Any) -> dict[str, Any]:
+        defaults = super().get_model_defaults(llm_args)
+        if (
+            getattr(llm_args, "enable_attention_dp", False)
+            and getattr(llm_args, "tensor_parallel_size", 1) >= 8
+        ):
+            # Replicated non-routed weights leave narrow HBM headroom on 8x80 GiB H100 DP8.
+            defaults["cuda_graph_config"] = None
+        return defaults
