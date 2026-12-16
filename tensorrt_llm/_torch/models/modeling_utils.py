@@ -44,6 +44,7 @@ from ._arch_index import (MODEL_ARCH_TO_MODULE, SPEC_MODE_TO_MODULE,
 
 if TYPE_CHECKING:
     from ...llmapi.llm_args import TorchLlmArgs
+    from ..modeling_v2._router_index import RecurrentStateDtypePolicy
     from ..recurrent_state_spec import RecurrentStateSpec
     # The checkpoints package imports this module, so import its loader base
     # classes for type checking only.
@@ -951,6 +952,18 @@ class DecoderModelForCausalLM(nn.Module,
         return False
 
     @staticmethod
+    def get_recurrent_state_dtype(
+            pretrained_config: Any, requested_dtype: Optional[torch.dtype],
+            stochastic_rounding: bool) -> Optional[torch.dtype]:
+        """Choose or validate the SSM cache dtype during loading and plane construction.
+
+        Raise to reject a request. Returning None preserves an explicit
+        request and lets auto use checkpoint defaults. VLM wrappers forward
+        the request to the text model that declares their state.
+        """
+        return requested_dtype
+
+    @staticmethod
     def get_recurrent_kv_cache_manager_cls(
             pretrained_config: Any) -> Optional[type]:
         """Return the V2 cache manager class of the model's recurrent family.
@@ -1447,6 +1460,50 @@ def resolve_model_class(pretrained_config: Any) -> Optional[type]:
     if not architectures:
         return None
     return get_registered_model_class(architectures[0])
+
+
+def _resolve_recurrent_state_dtype_provider(
+        pretrained_config: Any) -> "RecurrentStateDtypePolicy":
+    """Resolve the same callable for plane construction and cache invalidation."""
+    model_cls = resolve_model_class(pretrained_config)
+    default = DecoderModelForCausalLM.get_recurrent_state_dtype
+    policy = getattr(model_cls, "get_recurrent_state_dtype", default)
+    if policy is default:
+        from ..modeling_v2._router_index import get_recurrent_state_dtype_policy
+        return get_recurrent_state_dtype_policy(pretrained_config) or default
+    return policy
+
+
+def resolve_recurrent_state_dtype(
+        pretrained_config: Any, requested_dtype: Optional[torch.dtype],
+        stochastic_rounding: bool) -> Optional[torch.dtype]:
+    """Apply the registered model's cache policy, leaving None for the caller's auto fallback."""
+    policy = _resolve_recurrent_state_dtype_provider(pretrained_config)
+    return policy(pretrained_config, requested_dtype,
+                  stochastic_rounding) or requested_dtype
+
+
+def resolve_text_recurrent_state_dtype(
+        pretrained_config: Any,
+        requested_dtype: Optional[torch.dtype],
+        stochastic_rounding: bool,
+        *,
+        text_field: str = "text_config") -> Optional[torch.dtype]:
+    """Prefer the selected decoder's model dtype after both cache declarations."""
+    from ..pyexecutor.config_utils import (resolve_hf_torch_dtype,
+                                           resolve_ssm_cache_dtype)
+
+    text_config = getattr(pretrained_config, text_field, None)
+    if text_config is None:
+        return requested_dtype
+    dtype = resolve_recurrent_state_dtype(text_config, requested_dtype,
+                                          stochastic_rounding)
+    if dtype is not None:
+        return dtype
+    cache_dtype = resolve_ssm_cache_dtype(pretrained_config,
+                                          text_config=text_config)
+    return (cache_dtype or resolve_hf_torch_dtype(text_config)
+            or resolve_hf_torch_dtype(pretrained_config))
 
 
 def _resolve_recurrent_state_spec_provider(
