@@ -474,6 +474,7 @@ class KimiK3ForConditionalGeneration(KimiK25ForConditionalGeneration):
 
     _VISION_MODEL_CLS = KimiK3VisionModel
     mamba_metadata_cls = KimiLinearForCausalLM.mamba_metadata_cls
+    get_recurrent_state_dtype = staticmethod(KimiLinearForCausalLM.get_recurrent_state_dtype)
 
     @classmethod
     def supports_ragged_verification(cls, model_config: ModelConfig[PretrainedConfig]) -> bool:

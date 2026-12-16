@@ -2014,6 +2014,7 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "tensorrt_llm/serve/api/ops/",
         "tensorrt_llm/serve/cluster_storage.py",
         "tensorrt_llm/serve/disagg_auto_scaling.py",
+        "tensorrt_llm/serve/envs.py",
         // The error renderers both apps install; the disaggregated frontend runs them.
         "tensorrt_llm/serve/exception_handling/",
         "tensorrt_llm/serve/extensions/",

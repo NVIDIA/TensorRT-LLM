@@ -234,13 +234,7 @@ def test_padded_fused_shapes():
 
 
 def test_communication_factory_accepts_model_selected_method(monkeypatch):
-    mapping = SimpleNamespace(
-        enable_attention_dp=True,
-        dp_size=16,
-        moe_tp_size=1,
-        moe_ep_size=16,
-        has_cp_helix=lambda: False,
-    )
+    mapping = Mapping(world_size=16, tp_size=16, moe_ep_size=16, enable_attention_dp=True)
     model_config = SimpleNamespace(
         mapping=mapping,
         pretrained_config=SimpleNamespace(hidden_size=3584),

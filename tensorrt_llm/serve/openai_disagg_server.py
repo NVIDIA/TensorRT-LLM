@@ -18,7 +18,6 @@ import asyncio
 import functools
 import inspect
 import json
-import os
 import signal
 import socket
 import traceback
@@ -42,6 +41,7 @@ from tensorrt_llm.llmapi.disagg_utils import (DisaggServerConfig,
                                               MetadataServerConfig, ServerRole)
 from tensorrt_llm.llmapi.engine_client.executor import CppExecutorError
 from tensorrt_llm.logger import logger
+from tensorrt_llm.serve import envs
 from tensorrt_llm.serve._base.app_builder import build_http_app, serve_uvicorn
 from tensorrt_llm.serve._base.errors import (DialectNeutralError,
                                              EngineFatalError, neutral_error)
@@ -518,7 +518,7 @@ class OpenAIDisaggServer:
 
     def _install_routes(self, app: FastAPI) -> None:
         self.app = app
-        self.app.state.trust_kv_hints = os.getenv("TRTLLM_TRUST_KV_HINTS", "0") == "1"
+        self.app.state.trust_kv_hints = envs.TRTLLM_TRUST_KV_HINTS
         self.register_routes()
 
     def _install_middleware(self, app: FastAPI) -> None:

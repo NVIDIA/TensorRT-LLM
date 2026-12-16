@@ -16,8 +16,9 @@ import torch
 import triton
 import triton.language as tl
 
-from tensorrt_llm._device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+from tensorrt_llm._torch.pyexecutor import device_copy
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, DeviceCopyBuffer, expect_landed
 from tensorrt_llm._utils import prefer_pinned
 
 from .mamba2_metadata import Mamba2Metadata
@@ -294,7 +295,9 @@ class ReplaySlotIndices:
     def __init__(self, max_batch_size: int) -> None:
         self.indices = torch.zeros(max_batch_size, dtype=torch.int32, device="cuda")
         self._host = torch.zeros(max_batch_size, dtype=torch.int32, pin_memory=prefer_pinned())
-        self._upload = DeviceCopyBuffer(self.indices, pin_memory=prefer_pinned())
+        self._upload = DeviceCopyBuffer(
+            self.indices, site=CopySite.RECURRENT_REPLAY_INDICES, pin_memory=prefer_pinned()
+        )
 
     def resolve(
         self, kv_cache_manager, batch_request_ids, state_indices: torch.Tensor
@@ -308,7 +311,7 @@ class ReplaySlotIndices:
             f"get_replay_state_indices() returned {len(indices)} entries for "
             f"a batch of {batch_size} requests."
         )
-        self._host[:batch_size].copy_(torch.as_tensor(indices, dtype=self._host.dtype))
+        self._host.numpy()[:batch_size] = indices
         self._upload.update(self._host[:batch_size])
         return self.indices
 
@@ -368,6 +371,9 @@ class ReplayMamba2Metadata(Mamba2Metadata):
         num_decodes = batch_size - num_contexts
         if replay_metadata is None or num_decodes == 0:
             return
+        if device_copy.CHECK_MODE:
+            expect_landed(CopySite.RECURRENT_METADATA_INDICES, self.state_indices)
+            expect_landed(CopySite.RECURRENT_REPLAY_INDICES, self.replay_state_indices)
         build_replay_work_items(
             replay_metadata,
             self.state_indices[num_contexts:batch_size],

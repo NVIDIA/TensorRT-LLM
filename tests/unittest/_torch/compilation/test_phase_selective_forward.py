@@ -21,6 +21,7 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.warmup import (
 )
 from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
 from tensorrt_llm.llmapi import CudaGraphConfig, PrefillCudaGraphBackend, TorchCompileConfig
+from tensorrt_llm.mapping import Mapping
 
 
 def _create_prefill_compiled_model() -> tuple[PrefillCompiledModel, Mock, Mock]:
@@ -223,8 +224,12 @@ def test_decoder_runner_nested_bypass_restores_after_exception() -> None:
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("enabled", [False, True])
-def test_decoder_runner_warmup_bypasses_only_auxiliary_phases(monkeypatch, enabled: bool) -> None:
+@pytest.mark.parametrize(
+    "enabled,cp_type", [(False, None), (True, None), (True, "ULYSSES"), (True, "RING")]
+)
+def test_decoder_runner_warmup_bypasses_only_auxiliary_phases(
+    monkeypatch, enabled: bool, cp_type: str | None
+) -> None:
     """Exercise the relocated warmup orchestration with eager/compiled routing."""
     from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import graphs as graphs_module
     from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import warmup as warmup_module
@@ -246,7 +251,9 @@ def test_decoder_runner_warmup_bypasses_only_auxiliary_phases(monkeypatch, enabl
     graphs._agreement = SimpleNamespace(is_distributed_forward=lambda: False)
     warmup = object.__new__(DecoderWarmup)
     warmup.model = model
-    warmup.mapping = SimpleNamespace(cp_size=1, has_cp_helix=lambda: False)
+    warmup.mapping = (
+        Mapping(world_size=2, cp_size=2, cp_config={"cp_type": cp_type}) if cp_type else Mapping()
+    )
     warmup.sparse_attention_config = None
     warmup._inputs = SimpleNamespace(guided_decoder=None)
     warmup._metrics = {}
@@ -327,6 +334,9 @@ def test_decoder_runner_warmup_bypasses_only_auxiliary_phases(monkeypatch, enabl
             Mock(), SimpleNamespace(context_swa_layer_limit=None, keeps_recurrent_state=False)
         )
 
+    if cp_type == "RING":
+        assert observed == []
+        return
     assert observed == [
         ("_prewarm_fmha_libraries", None),
         ("prims_ts", None),
