@@ -45,7 +45,7 @@ if __package__:
         parse_sm_partition_map,
         submit_and_wait_slurm_benchmark,
     )
-    from .validate_rules import validate_policy_dict
+    from .validate_rules import format_simulation_table, validate_policy_dict
 else:
     from benchmark_fmha_candidates import detect_gpu_environment, run_benchmark_plan
     from detect_fmha_changes import detect_changes, format_manifest_markdown
@@ -56,7 +56,7 @@ else:
         parse_sm_partition_map,
         submit_and_wait_slurm_benchmark,
     )
-    from validate_rules import validate_policy_dict
+    from validate_rules import format_simulation_table, validate_policy_dict
 
 
 def build_incremental_update_prompt(
@@ -125,6 +125,15 @@ def build_incremental_update_prompt(
             if src.get("git_diff"):
                 lines.append("```diff")
                 lines.append(src["git_diff"])
+                lines.append("```")
+        for ext in impact.get("external_dep_changes", []):
+            lines.append(
+                f"- External dependency upgrade `{ext['file']}` "
+                f"(deps={ext.get('external_deps', [])}, libs={ext.get('affected_libraries', [])})"
+            )
+            if ext.get("git_diff"):
+                lines.append("```diff")
+                lines.append(ext["git_diff"])
                 lines.append("```")
         pol_prop = proposals_by_file.get(impact["rule_file"])
         if pol_prop and pol_prop.get("proposals"):
@@ -242,6 +251,105 @@ def verify_updated_rules(
     return errors
 
 
+def render_sync_pr_body(
+    repo_root: Path,
+    manifest: dict[str, Any],
+    *,
+    threshold_proposals: dict[str, Any] | None = None,
+    updated_rule_files: list[Path] | None = None,
+) -> str:
+    """Render a review-ready Markdown PR body summarizing rule updates, benchmarks, and decisions."""
+    stale_impacts = [item for item in manifest.get("impacts", []) if item.get("stale")]
+    lines = [
+        "## Summary",
+        "",
+        "Automated incremental synchronization of declarative FMHA kernel selection rules "
+        "(`fmha_rules.json`) triggered by FMHA source or external dependency changes.",
+        "",
+        f"- Detection mode: `{manifest.get('git_mode', 'unknown')}`",
+        f"- Affected rule files: `{len(stale_impacts)}`",
+        f"- GPU benchmark required: `{'yes' if manifest.get('needs_benchmark') else 'no'}`",
+    ]
+    if manifest.get("watched_git_changed_files"):
+        changed_list = ", ".join(f"`{f}`" for f in manifest["watched_git_changed_files"])
+        lines.append(f"- Triggering files: {changed_list}")
+    lines.append("")
+
+    if stale_impacts:
+        lines.append("## Affected Rules & Preserved Rules")
+        lines.append("")
+        for impact in stale_impacts:
+            target = impact.get("model_target") or impact.get("policy_name")
+            lines.append(f"### `{impact['rule_file']}` (`{target}`)")
+            lines.append(
+                "- Affected libraries: "
+                + (
+                    ", ".join(f"`{lib}`" for lib in impact.get("affected_libraries", []))
+                    or "(none)"
+                )
+            )
+            lines.append(
+                "- Updated/reviewed rules: "
+                + (", ".join(f"`{rid}`" for rid in impact.get("affected_rule_ids", [])) or "(none)")
+            )
+            lines.append(
+                "- Preserved rules (untouched): "
+                + (
+                    ", ".join(f"`{rid}`" for rid in impact.get("preserved_rule_ids", []))
+                    or "(none)"
+                )
+            )
+            for ext in impact.get("external_dep_changes", []):
+                lines.append(
+                    f"- External dependency trigger: `{ext['file']}` "
+                    f"({', '.join(ext.get('external_deps', []))})"
+                )
+            lines.append("")
+
+    if threshold_proposals is not None:
+        lines.append("## GPU Benchmark & Threshold Fitting Evidence")
+        lines.append("")
+        lines.append(format_proposals_markdown(threshold_proposals).rstrip())
+        lines.append("")
+
+    rule_paths = updated_rule_files or [repo_root / item["rule_file"] for item in stale_impacts]
+    existing_paths = [p for p in rule_paths if p.is_file()]
+    if existing_paths:
+        catalog = extract_fmha_catalog(repo_root)
+        groups = catalog["fmha_lib_groups"]
+        lines.append("## Simulated Decision Tables")
+        lines.append("")
+        for path in existing_paths:
+            try:
+                rel = path.resolve().relative_to(repo_root.resolve()).as_posix()
+            except ValueError:
+                rel = str(path)
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                table = format_simulation_table(data, groups)
+            except Exception as exc:
+                table = f"(failed to simulate `{rel}`: {exc})"
+            lines.append(f"<details><summary><code>{rel}</code></summary>")
+            lines.append("")
+            lines.append("```text")
+            lines.append(table.rstrip())
+            lines.append("```")
+            lines.append("")
+            lines.append("</details>")
+            lines.append("")
+
+    lines.extend(
+        [
+            "## Review Checklist",
+            "- [ ] Confirm unaffected rules (`preserved_rule_ids`) remain unchanged in the diff.",
+            "- [ ] Verify threshold updates match the target SM hardware evidence above.",
+            "- [ ] Confirm `validate_rules.py --simulate` and `detect_fmha_changes.py` pass.",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Trigger an agent to incrementally update stale FMHA selection rules."
@@ -316,6 +424,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--slurm-time-limit", type=str, default="01:00:00")
     parser.add_argument("--slurm-dry-run", action="store_true")
     parser.add_argument("--allow-sm-mismatch", action="store_true")
+    parser.add_argument(
+        "--pr-body-output",
+        type=Path,
+        default=None,
+        help="Optional path to write a Markdown sync PR body with benchmark & simulation tables.",
+    )
     args = parser.parse_args(argv)
 
     if args.runner == "command" and not args.agent_cmd:
@@ -427,6 +541,16 @@ def main(argv: list[str] | None = None) -> int:
         prompt_path.write_text(prompt, encoding="utf-8")
 
         if args.runner == "dry-run":
+            if args.pr_body_output is not None:
+                args.pr_body_output.parent.mkdir(parents=True, exist_ok=True)
+                args.pr_body_output.write_text(
+                    render_sync_pr_body(
+                        repo_root,
+                        manifest,
+                        threshold_proposals=threshold_proposals,
+                    ),
+                    encoding="utf-8",
+                )
             sys.stdout.write(format_manifest_markdown(manifest))
             if threshold_proposals is not None:
                 sys.stdout.write("\n---\n" + format_proposals_markdown(threshold_proposals))
@@ -453,10 +577,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[ERROR] Agent runner {args.runner!r} exited with status {rc}.", file=sys.stderr)
             return rc
 
+        stale_files = [
+            repo_root / item["rule_file"] for item in manifest["impacts"] if item["stale"]
+        ]
         if not args.skip_verify:
-            stale_files = [
-                repo_root / item["rule_file"] for item in manifest["impacts"] if item["stale"]
-            ]
             verify_errors = verify_updated_rules(
                 repo_root, stale_files, allow_custom_libs=args.allow_custom_lib
             )
@@ -465,6 +589,18 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"[VERIFY ERROR] {err}", file=sys.stderr)
                 return 1
             print(f"[OK] Verified {len(stale_files)} incrementally updated FMHA rule file(s).")
+
+        if args.pr_body_output is not None:
+            args.pr_body_output.parent.mkdir(parents=True, exist_ok=True)
+            args.pr_body_output.write_text(
+                render_sync_pr_body(
+                    repo_root,
+                    manifest,
+                    threshold_proposals=threshold_proposals,
+                    updated_rule_files=stale_files,
+                ),
+                encoding="utf-8",
+            )
         return 0
     finally:
         if tmp_ctx is not None:

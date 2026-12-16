@@ -650,3 +650,209 @@ for impact in manifest["impacts"]:
     # Unaffected rule stays verbatim.
     assert updated["rules"][1]["id"] == "sm107_prims_ts_decode"
     assert detect_fmha_changes.detect_changes(mini_root)["needs_update"] is False
+
+
+def test_external_dep_mapping_filters_fmha_and_ignores_unrelated():
+    libs, deps = detect_fmha_changes.map_external_dep_change_to_libs(
+        "requirements.txt",
+        "@@ -74,3 +74,3 @@\n-flashinfer-python==0.7.3\n+flashinfer-python==0.8.0\n",
+    )
+    assert "flashinfer_trtllm_gen" in libs
+    assert "prims_ts" in libs
+    assert deps == ["flashinfer-python"]
+
+    libs_cutlass, deps_cutlass = detect_fmha_changes.map_external_dep_change_to_libs(
+        "requirements.txt",
+        "@@ -95,3 +95,3 @@\n-nvidia-cutlass-dsl[cu13]==4.8.0\n+nvidia-cutlass-dsl[cu13]==4.9.0\n",
+    )
+    assert "cute_dsl_mla" in libs_cutlass
+    assert "fp4_mla" in libs_cutlass
+    assert deps_cutlass == ["nvidia-cutlass-dsl"]
+
+    # Unrelated Python package bump must produce zero false positives.
+    libs_unrelated, deps_unrelated = detect_fmha_changes.map_external_dep_change_to_libs(
+        "requirements.txt",
+        "@@ -10,3 +10,3 @@\n-pydantic==2.10.0\n+pydantic==2.11.0\n",
+    )
+    assert libs_unrelated == []
+    assert deps_unrelated == []
+
+    # Vendor lockfile: flashinfer-prims-ts triggers prims_ts; openengine-proto is ignored.
+    vendor_prims_diff = (
+        "@@ -15,6 +15,6 @@\n"
+        "   flashinfer-prims-ts:\n"
+        "     url: https://github.com/yuxianq/flashinfer.git\n"
+        "-    commit: 63b7cff139844abde25199a501a6cbfc69bf7819\n"
+        "+    commit: deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n"
+    )
+    libs_v, deps_v = detect_fmha_changes.map_external_dep_change_to_libs(
+        "3rdparty/vendor_sources.lock.yaml", vendor_prims_diff
+    )
+    assert set(libs_v) == {"prims_ts", "prims_ts_block_sparse"}
+    assert deps_v == ["vendor:flashinfer-prims-ts"]
+
+    vendor_unrelated_diff = (
+        "@@ -26,5 +26,5 @@\n"
+        "   openengine-proto:\n"
+        "     url: https://github.com/ai-dynamo/openengine.git\n"
+        "-    tag: v0.2.0\n"
+        "+    tag: v0.3.0\n"
+    )
+    assert detect_fmha_changes.map_external_dep_change_to_libs(
+        "3rdparty/vendor_sources.lock.yaml", vendor_unrelated_diff
+    ) == ([], [])
+
+    # fetch_content.json: flashmla triggers flash_mla; unrelated entry ignored.
+    fetch_flashmla_diff = (
+        "@@ -70,5 +70,5 @@\n"
+        '       "name": "flashmla",\n'
+        '-      "git_tag": "v1.0"\n'
+        '+      "git_tag": "v1.1"\n'
+    )
+    assert detect_fmha_changes.map_external_dep_change_to_libs(
+        "3rdparty/fetch_content.json", fetch_flashmla_diff
+    ) == (["flash_mla"], ["fetch_content:flashmla"])
+
+    fetch_unrelated_diff = (
+        "@@ -1,5 +1,5 @@\n"
+        '       "name": "googletest",\n'
+        '-      "git_tag": "v1.14.0"\n'
+        '+      "git_tag": "v1.15.0"\n'
+    )
+    assert detect_fmha_changes.map_external_dep_change_to_libs(
+        "3rdparty/fetch_content.json", fetch_unrelated_diff
+    ) == ([], [])
+
+
+def test_external_dep_git_diff_triggers_benchmark_plan_without_false_positives(tmp_path: Path):
+    import subprocess
+
+    mini_root, _ = _create_mini_repo(tmp_path)
+    req_file = mini_root / "requirements.txt"
+    req_file.write_text(
+        "pydantic==2.10.0\nnvidia-cutlass-dsl[cu13]==4.8.0\n",
+        encoding="utf-8",
+    )
+
+    def _git(*args: str) -> str:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=mini_root,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return proc.stdout.strip()
+
+    _git("init")
+    _git("add", ".")
+    _git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "init")
+    base_sha = _git("rev-parse", "HEAD")
+
+    # Commit 1: unrelated dependency bump -> zero FMHA drift, zero benchmark plan.
+    req_file.write_text(
+        "pydantic==2.11.0\nnvidia-cutlass-dsl[cu13]==4.8.0\n",
+        encoding="utf-8",
+    )
+    _git("add", "requirements.txt")
+    _git(
+        "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "bump pydantic"
+    )
+    unrelated_sha = _git("rev-parse", "HEAD")
+
+    m_unrelated = detect_fmha_changes.detect_changes(mini_root, base=base_sha, head=unrelated_sha)
+    assert m_unrelated["needs_update"] is False
+    assert m_unrelated["needs_benchmark"] is False
+    assert m_unrelated["watched_git_changed_files"] == []
+
+    # Commit 2: nvidia-cutlass-dsl upgrade -> flags cute_dsl_mla & prims_ts + emits benchmark plan.
+    req_file.write_text(
+        "pydantic==2.11.0\nnvidia-cutlass-dsl[cu13]==4.9.0\n",
+        encoding="utf-8",
+    )
+    _git("add", "requirements.txt")
+    _git(
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-m",
+        "bump cutlass-dsl",
+    )
+    cutlass_sha = _git("rev-parse", "HEAD")
+
+    m_cutlass = detect_fmha_changes.detect_changes(mini_root, base=unrelated_sha, head=cutlass_sha)
+    assert m_cutlass["needs_update"] is True
+    assert m_cutlass["needs_benchmark"] is True
+    assert m_cutlass["watched_git_changed_files"] == ["requirements.txt"]
+    impact = m_cutlass["impacts"][0]
+    assert set(impact["affected_libraries"]) == {"cute_dsl_mla", "prims_ts"}
+    assert len(impact["external_dep_changes"]) == 1
+    assert impact["external_dep_changes"][0]["external_deps"] == ["nvidia-cutlass-dsl"]
+    assert impact["benchmark_plan"] is not None
+    assert set(impact["benchmark_plan"]["changed_libs"]) == {"cute_dsl_mla", "prims_ts"}
+
+
+def test_trigger_rule_update_renders_sync_pr_body(tmp_path: Path):
+    mini_root, _ = _create_mini_repo(tmp_path)
+    cute_path = mini_root / "tensorrt_llm/_torch/attention/backends/fmha/cute_dsl_mla.py"
+    cute_path.write_text(
+        cute_path.read_text(encoding="utf-8").replace("(128, 1): 64,", "(128, 1): 32,", 1),
+        encoding="utf-8",
+    )
+
+    pr_body_path = tmp_path / "pr_body.md"
+    rc = trigger_rule_update.main(
+        [
+            "--repo-root",
+            str(mini_root),
+            "--runner",
+            "dry-run",
+            "--pr-body-output",
+            str(pr_body_path),
+        ]
+    )
+    assert rc == 2
+    body = pr_body_path.read_text(encoding="utf-8")
+    assert "## Summary" in body
+    assert "## Affected Rules & Preserved Rules" in body
+    assert "sm100_cute_dsl_decode" in body
+    assert "## Simulated Decision Tables" in body
+    assert "## Review Checklist" in body
+
+
+def test_github_workflow_fmha_rules_sync_structure():
+    yaml = pytest.importorskip("yaml")
+    workflow_path = _REPO_ROOT / ".github" / "workflows" / "fmha-rules-sync.yml"
+    data = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+
+    # PyYAML parses top-level YAML key `on:` as boolean True under YAML 1.1.
+    triggers = data.get("on") or data.get(True)
+    assert triggers is not None
+    for event in ("pull_request", "push"):
+        paths = triggers[event]["paths"]
+        assert "requirements.txt" in paths
+        assert "3rdparty/vendor_sources.lock.yaml" in paths
+        assert "3rdparty/fetch_content.json" in paths
+        assert "tensorrt_llm/_torch/attention/backends/prims_ts/**" in paths
+
+    dispatch_inputs = triggers["workflow_dispatch"]["inputs"]
+    assert {"runner", "benchmark_mode", "benchmark_results_path", "create_pr"} <= set(
+        dispatch_inputs.keys()
+    )
+
+    # Top-level permissions stay least-privilege read-only; PR creation job holds scoped write perms.
+    assert data["permissions"] == {"contents": "read", "pull-requests": "read"}
+    jobs = data["jobs"]
+    assert "detect-and-sync-fmha-rules" in jobs
+    assert "open-sync-pr" in jobs
+    assert jobs["open-sync-pr"]["permissions"] == {
+        "contents": "write",
+        "pull-requests": "write",
+    }
+
+    raw_text = workflow_path.read_text(encoding="utf-8")
+    assert "--benchmark-plan-output fmha_sync_artifacts/benchmark_plan.json" in raw_text
+    assert "--pr-body-output fmha_sync_artifacts/pr_body.md" in raw_text
+    assert "commit -s" in raw_text

@@ -55,6 +55,8 @@ else:
 WATCHED_FMHA_GLOBS: tuple[str, ...] = (
     "tensorrt_llm/_torch/attention/backends/fmha/*.py",
     "tensorrt_llm/_torch/attention/backends/fmha/**/*.py",
+    "tensorrt_llm/_torch/attention/backends/prims_ts/**/*.py",
+    "tensorrt_llm/_torch/attention/backends/fp4_mla/**/*.py",
     "cpp/tensorrt_llm/thop/*attention*.h",
     "cpp/tensorrt_llm/thop/*attention*.cpp",
     "cpp/tensorrt_llm/thop/*fmha*.h",
@@ -63,7 +65,47 @@ WATCHED_FMHA_GLOBS: tuple[str, ...] = (
     "cpp/tensorrt_llm/kernels/contextFusedMultiHeadAttention/**/*",
     "cpp/tensorrt_llm/kernels/decoderMaskedMultiheadAttention/**/*",
     "cpp/kernels/xqa/**/*",
+    "requirements.txt",
+    "3rdparty/vendor_sources.lock.yaml",
+    "3rdparty/vendor_patches/flashinfer-prims-ts.patch",
+    "3rdparty/fetch_content.json",
+    "3rdparty/patches/flashmla*.patch",
 )
+
+_DIFF_FILTERED_EXTERNAL_DEP_FILES: frozenset[str] = frozenset(
+    {
+        "requirements.txt",
+        "3rdparty/vendor_sources.lock.yaml",
+        "3rdparty/fetch_content.json",
+    }
+)
+
+_EXTERNAL_DEP_PACKAGE_LIBS: tuple[tuple[re.Pattern[str], str, tuple[str, ...]], ...] = (
+    (
+        re.compile(r"\bflashinfer(?:-python)?\b", re.IGNORECASE),
+        "flashinfer-python",
+        ("flashinfer_trtllm_gen", "prims_ts", "prims_ts_block_sparse"),
+    ),
+    (
+        re.compile(r"\bnvidia-cutlass-dsl\b", re.IGNORECASE),
+        "nvidia-cutlass-dsl",
+        ("cute_dsl_mla", "prims_ts", "prims_ts_block_sparse", "flash_attn4_generation", "fp4_mla"),
+    ),
+    (
+        re.compile(r"^triton\b", re.IGNORECASE),
+        "triton",
+        ("triton_custom_mask",),
+    ),
+)
+
+_VENDOR_LOCK_LIBS: dict[str, tuple[str, ...]] = {
+    "flashinfer-prims-ts": ("prims_ts", "prims_ts_block_sparse"),
+}
+
+_FETCH_CONTENT_LIBS: dict[str, tuple[str, ...]] = {
+    "flashmla": ("flash_mla",),
+    "cutlass": ("trtllm_gen", "cute_dsl_mla", "fmha_v2", "flash_attn4_generation"),
+}
 
 DEFAULT_RULE_SEARCH_GLOBS: tuple[str, ...] = (
     "tensorrt_llm/_torch/modeling_v2/models/**/fmha_rules.json",
@@ -116,6 +158,103 @@ def _run_git(repo_root: Path, args: list[str]) -> str:
     return proc.stdout
 
 
+def map_external_dep_change_to_libs(rel_path: str, git_diff: str) -> tuple[list[str], list[str]]:
+    """Map an external dependency or vendored FMHA helper diff to affected FMHA libraries.
+
+    Returns ``(affected_libs, matched_dep_labels)``. For shared dependency manifests such as
+    ``requirements.txt``, ``3rdparty/vendor_sources.lock.yaml``, and ``3rdparty/fetch_content.json``,
+    unrelated package bumps return empty lists so they do not trigger false-positive rule updates.
+    """
+    normalized = rel_path.replace("\\", "/")
+    libs: list[str] = []
+    deps: list[str] = []
+
+    def _add(dep_label: str, dep_libs: tuple[str, ...]) -> None:
+        if dep_label not in deps:
+            deps.append(dep_label)
+        for lib in dep_libs:
+            if lib not in libs:
+                libs.append(lib)
+
+    if normalized == "requirements.txt":
+        for line in _extract_diff_code_lines(git_diff):
+            if line.startswith("#"):
+                continue
+            for pattern, label, dep_libs in _EXTERNAL_DEP_PACKAGE_LIBS:
+                if pattern.search(line):
+                    _add(label, dep_libs)
+        return libs, deps
+
+    if normalized == "3rdparty/vendor_sources.lock.yaml":
+        current_vendor: str | None = None
+        for raw in git_diff.splitlines():
+            if raw.startswith(("+++", "---")):
+                continue
+            if raw.startswith("@@"):
+                current_vendor = None
+                for vname in _VENDOR_LOCK_LIBS:
+                    if vname in raw:
+                        current_vendor = vname
+                continue
+            vendor_match = re.match(r"^[ +-]\s{2}([a-zA-Z0-9_-]+):\s*$", raw)
+            if vendor_match:
+                current_vendor = vendor_match.group(1)
+                if raw.startswith(("+", "-")) and current_vendor in _VENDOR_LOCK_LIBS:
+                    _add(f"vendor:{current_vendor}", _VENDOR_LOCK_LIBS[current_vendor])
+                continue
+            if raw.startswith(("+", "-")):
+                if current_vendor in _VENDOR_LOCK_LIBS:
+                    _add(f"vendor:{current_vendor}", _VENDOR_LOCK_LIBS[current_vendor])
+                else:
+                    for vname, dep_libs in _VENDOR_LOCK_LIBS.items():
+                        if vname in raw:
+                            _add(f"vendor:{vname}", dep_libs)
+        return libs, deps
+
+    if normalized == "3rdparty/fetch_content.json":
+        current_name: str | None = None
+        for raw in git_diff.splitlines():
+            if raw.startswith(("+++", "---")):
+                continue
+            if raw.startswith("@@"):
+                current_name = None
+                for key in _FETCH_CONTENT_LIBS:
+                    if key in raw.lower():
+                        current_name = key
+                continue
+            name_match = re.search(r'"name"\s*:\s*"([^"]+)"', raw)
+            if name_match:
+                current_name = name_match.group(1).lower()
+                if raw.startswith(("+", "-")) and current_name in _FETCH_CONTENT_LIBS:
+                    _add(f"fetch_content:{current_name}", _FETCH_CONTENT_LIBS[current_name])
+                continue
+            if raw.startswith(("+", "-")):
+                if current_name in _FETCH_CONTENT_LIBS:
+                    _add(f"fetch_content:{current_name}", _FETCH_CONTENT_LIBS[current_name])
+                else:
+                    low = raw.lower()
+                    for key, dep_libs in _FETCH_CONTENT_LIBS.items():
+                        if f'"{key}"' in low or f"/{key}" in low:
+                            _add(f"fetch_content:{key}", dep_libs)
+        return libs, deps
+
+    if normalized == "3rdparty/vendor_patches/flashinfer-prims-ts.patch" or normalized.startswith(
+        "tensorrt_llm/_torch/attention/backends/prims_ts/"
+    ):
+        _add("prims_ts_kernel", ("prims_ts", "prims_ts_block_sparse"))
+        return libs, deps
+
+    if normalized.startswith("tensorrt_llm/_torch/attention/backends/fp4_mla/"):
+        _add("fp4_mla_kernel", ("fp4_mla",))
+        return libs, deps
+
+    if fnmatch.fnmatch(normalized, "3rdparty/patches/flashmla*.patch"):
+        _add("flashmla_patch", ("flash_mla",))
+        return libs, deps
+
+    return libs, deps
+
+
 def collect_git_changed_fmha_files(
     repo_root: Path,
     *,
@@ -127,11 +266,11 @@ def collect_git_changed_fmha_files(
     """Collect changed watched FMHA files and unified diff excerpts from git."""
     if staged:
         diff_args = ["diff", "--cached", "--name-status"]
-        patch_args = ["diff", "--cached", "--unified=3", "--"]
+        patch_args = ["diff", "--cached", "--unified=8", "--"]
     elif base is not None:
         rev_range = f"{base}...{head}" if head else base
         diff_args = ["diff", "--name-status", rev_range]
-        patch_args = ["diff", "--unified=3", rev_range, "--"]
+        patch_args = ["diff", "--unified=8", rev_range, "--"]
     else:
         return {}
 
@@ -141,16 +280,24 @@ def collect_git_changed_fmha_files(
         if len(parts) < 2:
             continue
         status = parts[0]
-        rel_path = parts[-1]
+        rel_path = parts[-1].replace("\\", "/")
         if not is_watched_fmha_path(rel_path):
             continue
-        patch = _run_git(repo_root, [*patch_args, rel_path])
+        full_patch = _run_git(repo_root, [*patch_args, rel_path])
+        ext_libs, ext_deps = map_external_dep_change_to_libs(rel_path, full_patch)
+        if rel_path in _DIFF_FILTERED_EXTERNAL_DEP_FILES and not ext_libs:
+            continue
+        patch = full_patch
         if len(patch) > max_diff_chars:
             patch = patch[:max_diff_chars] + "\n... [diff truncated]"
-        changed[rel_path] = {
+        entry: dict[str, Any] = {
             "status": status,
             "diff": patch,
         }
+        if ext_libs:
+            entry["external_dep_libs"] = ext_libs
+            entry["external_deps"] = ext_deps
+        changed[rel_path] = entry
     return changed
 
 
@@ -287,6 +434,11 @@ def classify_source_change(
         categories.append("perf_gate_change")
         perf_signals.append("symbol:_is_perf_favorable")
 
+    ext_libs, ext_deps = map_external_dep_change_to_libs(rel_path, git_diff)
+    if ext_libs:
+        categories.append("external_dep_perf_change")
+        perf_signals.extend(f"external_dep:{dep}" for dep in ext_deps)
+
     is_cpp_kernel = rel_path.startswith(_CPP_KERNEL_PREFIXES)
     if is_cpp_kernel:
         categories.append("kernel_perf_change")
@@ -305,7 +457,11 @@ def classify_source_change(
     )
     if matched_kw:
         perf_signals.extend(f"kw:{kw}" for kw in matched_kw[:8])
-        if "kernel_perf_change" not in categories and "perf_gate_change" not in categories:
+        if (
+            "kernel_perf_change" not in categories
+            and "perf_gate_change" not in categories
+            and "external_dep_perf_change" not in categories
+        ):
             categories.append("kernel_perf_change")
     elif not changed_symbols and not git_diff and rel_path != REGISTRY_REL_PATH.as_posix():
         # File SHA changed outside parsed selection symbols (e.g. Triton/CuTeDSL kernel body
@@ -318,10 +474,15 @@ def classify_source_change(
         categories.append("support_change")
 
     needs_benchmark = any(
-        cat in ("kernel_perf_change", "perf_gate_change") for cat in categories
+        cat in ("kernel_perf_change", "perf_gate_change", "external_dep_perf_change")
+        for cat in categories
     ) and bool(affected_libraries)
     phases = _infer_phases_from_diff(rel_path, changed_symbols, git_diff) if needs_benchmark else []
     rationale_parts = []
+    if "external_dep_perf_change" in categories:
+        rationale_parts.append(
+            f"external FMHA dependency or vendored kernel upgraded ({', '.join(ext_deps)})"
+        )
     if "kernel_perf_change" in categories:
         rationale_parts.append("kernel implementation or tuning parameters modified")
     if "perf_gate_change" in categories:
@@ -646,12 +807,34 @@ def analyze_rule_file_impact(
                 }
             )
 
-    # 2. Check watched git changes outside tracked_sources that may introduce new FMHA libraries
-    #    or modify shared FMHA infrastructure (manager.py, interface.py, phased.py, selection.py).
+    # 2. Check watched git changes outside tracked_sources that may introduce new FMHA libraries,
+    #    modify shared FMHA infrastructure, or upgrade external FMHA dependencies / vendored kernels.
     shared_infra_changes: list[dict[str, Any]] = []
+    external_dep_changes: list[dict[str, Any]] = []
     for rel_path, info in sorted(git_changes.items()):
         if rel_path in changed_files:
             continue
+        ext_libs = info.get("external_dep_libs")
+        if ext_libs is None:
+            ext_libs, ext_deps = map_external_dep_change_to_libs(rel_path, info.get("diff", ""))
+        else:
+            ext_deps = info.get("external_deps", [])
+        if ext_libs:
+            relevant_ext_libs = [lib for lib in ext_libs if lib in expanded_policy_libs]
+            if relevant_ext_libs:
+                changed_files.add(rel_path)
+                affected_libs.update(relevant_ext_libs)
+                external_dep_changes.append(
+                    {
+                        "file": rel_path,
+                        "status": info["status"],
+                        "external_deps": ext_deps,
+                        "affected_libraries": relevant_ext_libs,
+                        "git_diff": info["diff"],
+                    }
+                )
+            continue
+
         mapped_libs = file_to_libs.get(rel_path, [])
         relevant_libs = [lib for lib in mapped_libs if lib in expanded_policy_libs]
         if relevant_libs or rel_path in {
@@ -707,6 +890,15 @@ def analyze_rule_file_impact(
                     infra.get("affected_libraries", []),
                 )
             )
+    for ext in external_dep_changes:
+        perf_signals.append(
+            classify_source_change(
+                ext["file"],
+                [],
+                ext.get("git_diff", ""),
+                ext.get("affected_libraries", []),
+            )
+        )
 
     affected_rule_ids = [r["id"] for r in affected_rules]
     benchmark_plan = build_benchmark_plan_for_impact(
@@ -723,7 +915,7 @@ def analyze_rule_file_impact(
         "signals": perf_signals,
     }
 
-    stale = bool(changed_sources or shared_infra_changes)
+    stale = bool(changed_sources or shared_infra_changes or external_dep_changes)
     return {
         "rule_file": rel_rule_path,
         "policy_name": data.get("name", ""),
@@ -733,6 +925,7 @@ def analyze_rule_file_impact(
         "affected_libraries": sorted(affected_libs),
         "changed_sources": changed_sources,
         "shared_infra_changes": shared_infra_changes,
+        "external_dep_changes": external_dep_changes,
         "affected_rules": affected_rules,
         "affected_rule_ids": affected_rule_ids,
         "preserved_rule_ids": preserved_rule_ids,
@@ -824,11 +1017,21 @@ def format_manifest_markdown(manifest: dict[str, Any]) -> str:
             lines.append(f"  - `{src['file']}` ({src['reason']}): {syms}")
         for infra in impact["shared_infra_changes"]:
             lines.append(f"  - `{infra['file']}` (shared infra, status={infra['status']})")
+        for ext in impact.get("external_dep_changes", []):
+            deps = ", ".join(f"`{d}`" for d in ext.get("external_deps", [])) or "external_dep"
+            lines.append(
+                f"  - `{ext['file']}` (external dependency {deps}, "
+                f"libs={ext.get('affected_libraries', [])})"
+            )
         triage = impact.get("perf_triage") or {}
         if triage.get("needs_benchmark"):
+            plan = impact.get("benchmark_plan") or {}
             lines.append(
                 "- GPU benchmark recommended: **yes** "
-                f"(libs={triage.get('perf_candidate_libs')}, phases={triage.get('affected_phases')})"
+                f"(libs={triage.get('perf_candidate_libs')}, "
+                f"phases={triage.get('affected_phases')}, "
+                f"sm={plan.get('sm_versions')}, "
+                f"sweeps={len(plan.get('sweeps', []))})"
             )
         else:
             lines.append("- GPU benchmark recommended: no")
