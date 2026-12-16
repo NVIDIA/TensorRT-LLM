@@ -1192,18 +1192,19 @@ class ModelEngine:
     def release_executor_resources(self, *, release_model_owned_graphs: bool) -> None:
         """Release CUDA graphs and metadata bound to the executor's resource managers.
 
-        Clears ``attn_metadata`` and ``spec_metadata`` on the decoder runner.
-        When ``release_model_owned_graphs`` is True, also clears graphs owned by
-        model modules and releases spec-worker context buffers; the KV-cache
-        estimation shutdown passes False to keep them.
+        Always clears ``attn_metadata`` on the decoder runner. When
+        ``release_model_owned_graphs`` is True (terminal teardown), also clears
+        model-owned graphs, ``spec_metadata``, and spec-worker context buffers;
+        KV-cache estimation passes False so ``spec_metadata`` stays available
+        for the context-KV-only drafter reserve calculation.
         """
         if release_model_owned_graphs:
             self._release_model_owned_cuda_graphs()
         self._release_cuda_graphs()
         if isinstance(self._runner, DecoderRunner):
             self._runner.attn_metadata = None
-            self._runner.spec_metadata = None
             if release_model_owned_graphs:
+                self._runner.spec_metadata = None
                 spec_worker = self._get_spec_worker()
                 if spec_worker is not None:
                     spec_worker.release_ctx_buffers()
