@@ -431,8 +431,8 @@ class TestBaseToolParser:
 # ============================================================================
 
 
-def _streamed_calls(parser, increments, tools):
-    """The calls a client assembles from the increments and finish(): (name, arguments).
+def _streamed_output(parser, increments, tools):
+    """The content and calls a client assembles from increments and finish().
 
     A client appends every name delta of a tool index, so a second name for an
     index fails here instead of replacing the first.
@@ -441,6 +441,7 @@ def _streamed_calls(parser, increments, tools):
         parser.parse_streaming_increment(piece, tools) for piece in increments
     ]
     results.append(parser.finish(tools))
+    content = "".join(result.normal_text for result in results)
     names, arguments = {}, {}
     for result in results:
         for call in result.calls:
@@ -452,8 +453,15 @@ def _streamed_calls(parser, increments, tools):
             if call.parameters:
                 arguments[call.tool_index] = (
                     arguments.get(call.tool_index, "") + call.parameters)
-    return [(names.get(index), json.loads(arguments.get(index) or "{}"))
-            for index in sorted(names.keys() | arguments.keys())]
+    calls = [(names.get(index), json.loads(arguments.get(index) or "{}"))
+             for index in sorted(names.keys() | arguments.keys())]
+    return content, calls
+
+
+def _streamed_calls(parser, increments, tools):
+    """The calls a client assembles from the increments and finish(): (name, arguments)."""
+    _, calls = _streamed_output(parser, increments, tools)
+    return calls
 
 
 def _whole_calls(parser, text, tools):
@@ -1325,6 +1333,17 @@ class TestQwen3ToolParser(BaseToolParserTestClass):
         assert result.calls[0].name == "get_weather"
         assert json.loads(result.calls[0].parameters) == {"location": "Paris"}
 
+        for falsy_name in ("false", "{}"):
+            mixed = (f'[{{"name":{falsy_name}}},'
+                     '{"name":"get_weather","arguments":{"location":"Paris"}}]')
+            expected = [("get_weather", {"location": "Paris"})]
+            assert _whole_calls(parser, mixed, sample_tools) == expected
+            assert _whole_calls(parser, f"<tool_call>\n{mixed}\n</tool_call>",
+                                sample_tools) == expected
+            content, calls = self._run_stream(mixed, 1, sample_tools)
+            assert content == ""
+            assert calls == expected
+
     def test_detect_and_parse_bare_json_parameters_key(self, sample_tools,
                                                        parser):
         """Bare JSON with `parameters` (instead of `arguments`) is still parsed."""
@@ -1590,6 +1609,394 @@ class TestQwen3ToolParser(BaseToolParserTestClass):
                 if c.name] == ["get_weather"]
         arguments = "".join(c.parameters for r in results for c in r.calls)
         assert json.loads(arguments) == {"location": "SF"}
+
+    @staticmethod
+    def _run_stream(text, chunk_size, tools):
+        increments = [
+            text[i:i + chunk_size] for i in range(0, len(text), chunk_size)
+        ]
+        return _streamed_output(Qwen3ToolParser(), increments, tools)
+
+    def test_detect_and_parse_multiline_argument_with_markup_text(
+            self, sample_tools, parser):
+        """Multiline string arguments containing tag text remain intact and preserve leading content."""
+        expected_query = "line one\n</tool_call> trailing text"
+        text = ("Summary\n"
+                "<tool_call>\n"
+                '{"name": "search_web", "arguments": {"query": "line one\n'
+                '</tool_call> trailing text"}}\n'
+                "</tool_call>\n"
+                "after")
+
+        result = parser.detect_and_parse(text, sample_tools)
+
+        assert result.normal_text == "Summary"
+        assert len(result.calls) == 1
+        assert result.calls[0].name == "search_web"
+        assert json.loads(result.calls[0].parameters) == {
+            "query": expected_query
+        }
+
+    def test_detect_and_parse_argument_markup_and_following_call(
+            self, sample_tools, parser):
+        """Argument text containing tool-call markup stays data and subsequent calls remain separate."""
+        embedded = (
+            'first\n</tool_call>\n<tool_call>\n'
+            '{"name": "get_weather", "arguments": {"location": "Boston"}}\n'
+            '</tool_call>\nlast')
+        text = (
+            "<tool_call>\n"
+            '{"name": "search_web", "arguments": {"query": '
+            '"first\n</tool_call>\n<tool_call>\n'
+            '{\\"name\\": \\"get_weather\\", \\"arguments\\": {\\"location\\": \\"Boston\\"}}\n'
+            '</tool_call>\nlast"}}\n'
+            "</tool_call>\n"
+            "<tool_call>\n"
+            '{"name": "get_weather", "arguments": {"location": "Seattle"}}\n'
+            "</tool_call>")
+
+        assert _whole_calls(parser, text, sample_tools) == [
+            ("search_web", {
+                "query": embedded
+            }),
+            ("get_weather", {
+                "location": "Seattle"
+            }),
+        ]
+
+    @pytest.mark.parametrize(
+        "text,expected",
+        [
+            (
+                "<tool_call>\n"
+                '{"name": "search_web", "arguments": {"query": "a\n</tool_call> b"}}',
+                [],
+            ),
+            (
+                "<tool_call>\n"
+                '{"name": "search_web", "arguments": {"query": "a\n</tool_call> b"}} extra\n'
+                "</tool_call>",
+                [],
+            ),
+            (
+                "<tool_call>\n\n</tool_call>\n"
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "LA"}}\n'
+                "</tool_call>",
+                [("get_weather", {
+                    "location": "LA"
+                })],
+            ),
+            (
+                "<tool_call>\n"
+                '{"name": "search_web", "arguments": MALFORMED}\n'
+                "</tool_call>\n"
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "LA"}}\n'
+                "</tool_call>",
+                [("get_weather", {
+                    "location": "LA"
+                })],
+            ),
+            (
+                "<tool_call>\n"
+                '{"name": "search_web", "arguments": {"query": "unfinished\n'
+                "</tool_call>\n"
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "LA"}}\n'
+                "</tool_call>",
+                [("get_weather", {
+                    "location": "LA"
+                })],
+            ),
+            ("<tool_call>\n42\n</tool_call>", []),
+            ("<tool_call>\n[1, 2]\n</tool_call>", []),
+            (
+                "<tool_call>\n"
+                '[{"name": {"first": "Ada"}, "bio": "a\n</tool_call> b"}, '
+                '{"name": "search_web", "arguments": {"query": "line1\nline2"}}]\n'
+                "</tool_call>\n"
+                "<tool_call>\n"
+                '{"name": ["bad"], "bio": "c\nd"}\n'
+                "</tool_call>\n"
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "LA"}}\n'
+                "</tool_call>",
+                [
+                    ("search_web", {
+                        "query": "line1\nline2"
+                    }),
+                    ("get_weather", {
+                        "location": "LA"
+                    }),
+                ],
+            ),
+        ],
+        ids=[
+            "unclosed_frame",
+            "extra_data_before_close",
+            "empty_frame_then_valid",
+            "malformed_frame_then_valid",
+            "unfinished_string_frame_then_valid",
+            "scalar_json_in_frame",
+            "scalar_list_in_frame",
+            "non_string_name_entry_skipped",
+        ],
+    )
+    def test_detect_and_parse_wrapped_block_boundaries(self, sample_tools,
+                                                       parser, text, expected):
+        """Invalid, unclosed, and non-object frames are skipped; calls after closed invalid frames remain."""
+        assert _whole_calls(parser, text, sample_tools) == expected
+
+    @pytest.mark.parametrize(
+        "text,expected",
+        [
+            (
+                "<tool_call>\n\u00a0"
+                '{"name": "get_weather", "arguments": {"location": "LA"}}'
+                "\u00a0\n</tool_call>",
+                [("get_weather", {
+                    "location": "LA"
+                })],
+            ),
+            (
+                "<tool_call>\n\u00a0"
+                '{"name": "search_web", "arguments": {"query": "a\n</tool_call> b"}}'
+                "\u00a0\n</tool_call>",
+                [("search_web", {
+                    "query": "a\n</tool_call> b"
+                })],
+            ),
+        ],
+        ids=["unicode_padding", "unicode_padding_multiline_markup"],
+    )
+    def test_wrapped_block_unicode_whitespace_padding(self, sample_tools,
+                                                      parser, text, expected):
+        """Unicode whitespace padding around a wrapped JSON payload is accepted in batch and streaming."""
+        assert _whole_calls(parser, text, sample_tools) == expected
+        for chunk_size in (1, 7, len(text)):
+            _, calls = self._run_stream(text, chunk_size, sample_tools)
+            assert calls == expected
+
+    @pytest.mark.parametrize(
+        "text,expected_normal,expected_calls,stream_sizes",
+        [
+            (
+                '{"name": "search_web", "arguments": {"query": "line one\nline two"}}',
+                "",
+                [("search_web", {
+                    "query": "line one\nline two"
+                })],
+                (1, 7, 1024),
+            ),
+            (
+                '{"name": "search_web", "arguments": {"query": "example:\n<tool_call>\nbody"}}',
+                "",
+                [("search_web", {
+                    "query": "example:\n<tool_call>\nbody"
+                })],
+                (1, 7, 1024),
+            ),
+            (
+                '{"name": "search_web", "arguments": {"query": "line one\nline two"}} note <',
+                "",
+                [("search_web", {
+                    "query": "line one\nline two"
+                })],
+                (1, 7, 1024),
+            ),
+            (
+                '{"name": "Oslo", "description": "Capital of Norway"}\n'
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "Oslo"}}\n'
+                "</tool_call>",
+                '{"name": "Oslo", "description": "Capital of Norway"}',
+                [("get_weather", {
+                    "location": "Oslo"
+                })],
+                (7, 1024),
+            ),
+            (
+                '{"name": "Oslo", "description": "Capital of Norway"}\n'
+                "<tool_call>\n",
+                '{"name": "Oslo", "description": "Capital of Norway"}',
+                [],
+                (7, 1024),
+            ),
+            (
+                '{"name": "Oslo", "note": "see <tool_call>\nfoo"}\n'
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "Oslo"}}\n'
+                "</tool_call>",
+                '{"name": "Oslo", "note": "see <tool_call>\nfoo"}',
+                [("get_weather", {
+                    "location": "Oslo"
+                })],
+                (1, 7, 1024),
+            ),
+            (
+                '{"name": "Oslo", "description": "Capital of Norway\nBy the fjord"}',
+                '{"name": "Oslo", "description": "Capital of Norway\nBy the fjord"}',
+                [],
+                (1, 7, 1024),
+            ),
+            (
+                '{"name": {"first": "Ada", "last": "Lovelace"}, "bio": "line one\nline two"}',
+                '{"name": {"first": "Ada", "last": "Lovelace"}, "bio": "line one\nline two"}',
+                [],
+                (1, 7, 1024),
+            ),
+            (
+                '{"name": "search_web", "note": "see <tool_call>\nfoo"}\n'
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "Oslo"}}\n'
+                "</tool_call>",
+                '{"name": "search_web", "note": "see <tool_call>\nfoo"}',
+                [("get_weather", {
+                    "location": "Oslo"
+                })],
+                (1, 7, 1024),
+            ),
+            (
+                '[{"name": "search_web", "arguments": {"query": "a\nb"}}, {"name": "Oslo"}]',
+                '[{"name": "search_web", "arguments": {"query": "a\nb"}}, {"name": "Oslo"}]',
+                [],
+                (1, 7, 1024),
+            ),
+        ],
+        ids=[
+            "multiline_string",
+            "opening_marker_in_argument",
+            "trailing_less_than_released_at_eof",
+            "json_prose_with_name_before_wrapped_call",
+            "json_prose_followed_by_bare_opener",
+            "json_prose_with_embedded_marker_before_wrapped_call",
+            "multiline_undeclared_metadata_preserved",
+            "multiline_structured_name_metadata_preserved",
+            "declared_name_multiline_prose_before_wrapped_call",
+            "multiline_mixed_array_preserved",
+        ],
+    )
+    def test_bare_json_dispatch_and_multiline_strings(self, sample_tools,
+                                                      parser, text,
+                                                      expected_normal,
+                                                      expected_calls,
+                                                      stream_sizes):
+        """Bare JSON calls keep multiline and marker text as arguments while leading JSON prose yields to wrapped calls."""
+        result = parser.detect_and_parse(text, sample_tools)
+        assert result.normal_text == expected_normal
+        assert _whole_calls(parser, text, sample_tools) == expected_calls
+
+        for chunk_size in stream_sizes:
+            content, calls = self._run_stream(text, chunk_size, sample_tools)
+            assert content.strip() == expected_normal
+            assert calls == expected_calls
+
+    @pytest.mark.parametrize("chunk_size", [1, 7, 1024],
+                             ids=["char_by_char", "small_chunks", "one_chunk"])
+    def test_streaming_multiline_argument_with_markup_text(
+            self, sample_tools, chunk_size):
+        """Streaming preserves leading content, multiline tag arguments, and subsequent calls."""
+        text = ("Summary\n"
+                "<tool_call>\n"
+                '{"name": "search_web", "arguments": {"query": "line one\n'
+                '</tool_call> trailing text"}}\n'
+                "</tool_call>\n"
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "NYC"}}\n'
+                "</tool_call>")
+        content, calls = self._run_stream(text, chunk_size, sample_tools)
+        assert content == "Summary\n"
+        assert calls == [
+            ("search_web", {
+                "query": "line one\n</tool_call> trailing text"
+            }),
+            ("get_weather", {
+                "location": "NYC"
+            }),
+        ]
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "<tool_call>\n"
+            '{"name": "search_web", "arguments": {"query": "line one\nline two"}}',
+            "<tool_call>\n"
+            '{"name": "search_web", "arguments": {"query": "line one\n</tool_call> tail"}}',
+        ],
+        ids=["multiline_unclosed", "multiline_markup_unclosed"],
+    )
+    def test_streaming_non_strict_unclosed_frame_does_not_complete(
+            self, sample_tools, parser, text):
+        """Non-strict wrapped inputs without a closing delimiter do not complete in batch or streaming."""
+        assert _whole_calls(parser, text, sample_tools) == []
+
+        one_chunk_content, one_chunk_calls = self._run_stream(
+            text, len(text), sample_tools)
+        assert one_chunk_content == ""
+        assert one_chunk_calls == []
+
+        char_parser = Qwen3ToolParser()
+        emitted = []
+        for ch in text:
+            emitted.extend(
+                char_parser.parse_streaming_increment(ch, sample_tools).calls)
+        emitted.extend(char_parser.finish(sample_tools).calls)
+        raw_params = "".join(c.parameters for c in emitted)
+        with pytest.raises(json.JSONDecodeError):
+            json.loads(raw_params)
+
+    @pytest.mark.parametrize(
+        "text,expected_normal,expected_calls",
+        [
+            (
+                "Summary\n"
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "SF"}}\n'
+                "</tool_call> trailing prose",
+                "Summary\n",
+                [("get_weather", {
+                    "location": "SF"
+                })],
+            ),
+            (
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "SF"}}',
+                "",
+                [("get_weather", {
+                    "location": "SF"
+                })],
+            ),
+            (
+                "<tool_call>\n"
+                '{"name": "search_web", "arguments": {"query": "first"}}\n'
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "SF"}}\n'
+                "</tool_call>",
+                "",
+                [
+                    ("search_web", {
+                        "query": "first"
+                    }),
+                    ("get_weather", {
+                        "location": "SF"
+                    }),
+                ],
+            ),
+        ],
+        ids=[
+            "same_line_trailing_prose_suppressed",
+            "single_call_omitted_closer",
+            "two_calls_first_closer_omitted",
+        ],
+    )
+    def test_streaming_preserves_existing_wrapped_controls(
+            self, sample_tools, text, expected_normal, expected_calls):
+        """Existing wrapped streaming behavior for trailing text and omitted closers stays intact."""
+        for chunk_size in (1, 1024):
+            content, calls = self._run_stream(text, chunk_size, sample_tools)
+            assert content == expected_normal
+            assert calls == expected_calls
 
 
 class TestQwen3CoderRequiredTools:

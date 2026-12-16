@@ -14,7 +14,8 @@ from tensorrt_llm.logger import logger
 
 from ..openai_protocol import ChatCompletionToolsParam as Tool
 from .core_types import StreamingParseResult, ToolCallItem, _GetInfoFunc
-from .utils import find_common_prefix, is_complete_json, partial_json_loads
+from .utils import (_NON_STRICT_JSON_DECODER, find_common_prefix,
+                    is_complete_json, partial_json_loads)
 
 # A tool name, optionally qualified by the groups it was declared under:
 # `apply_patch`, `functions.apply_patch`, `functions.collaboration.send_message`.
@@ -81,6 +82,7 @@ class BaseToolParser(ABC):
     # serving path may then take the streamed calls as final instead of
     # re-parsing the whole text at the end of the stream.
     streaming_matches_whole_parse: bool = False
+    _strict_json: bool = True
 
     def __init__(self):
         self.grammar_constrained: bool = False
@@ -171,7 +173,7 @@ class BaseToolParser(ABC):
         results = []
         for act in action:
             name = act.get("name")
-            if name:
+            if isinstance(name, str) and name:
                 if name not in tool_indices:
                     logger.warning(
                         f"Model attempted to call undefined function: {name}")
@@ -315,14 +317,39 @@ class BaseToolParser(ABC):
                 else:
                     start_idx = 0
 
+                while start_idx < len(
+                        current_text) and current_text[start_idx].isspace():
+                    start_idx += 1
+
                 if start_idx >= len(current_text):
                     return StreamingParseResult()
 
-                (obj, end_idx) = partial_json_loads(current_text[start_idx:],
-                                                    flags)
-
-                is_current_complete = is_complete_json(
-                    current_text[start_idx:start_idx + end_idx])
+                try:
+                    (obj,
+                     end_idx) = partial_json_loads(current_text[start_idx:],
+                                                   flags)
+                    is_current_complete = is_complete_json(
+                        current_text[start_idx:start_idx + end_idx])
+                except json.JSONDecodeError:
+                    if self._strict_json:
+                        raise
+                    if (self.eot_token and current_text.find(
+                            self.eot_token, start_idx) == -1):
+                        return StreamingParseResult()
+                    try:
+                        obj, abs_end = _NON_STRICT_JSON_DECODER.raw_decode(
+                            current_text, start_idx)
+                    except json.JSONDecodeError:
+                        return StreamingParseResult()
+                    if not isinstance(obj, dict):
+                        return StreamingParseResult()
+                    end_idx = abs_end - start_idx
+                    if self.eot_token:
+                        eot_pos = current_text.find(self.eot_token, abs_end)
+                        if (eot_pos == -1
+                                or current_text[abs_end:eot_pos].strip() != ""):
+                            return StreamingParseResult()
+                    is_current_complete = True
 
                 # Handle parameters/arguments consistency
                 # NOTE: we assume here that the obj is always partial of a single tool call
