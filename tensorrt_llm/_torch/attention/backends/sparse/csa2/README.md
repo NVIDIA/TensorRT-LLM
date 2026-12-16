@@ -353,7 +353,24 @@ BF16 projection execution is the default. Optional
 operations on SM100/SM103, with checkpoint scale validation and support for
 the admitted 32/128-block weight layouts. Eligible small-query MXFP8 index-Q
 projection can fuse GEMM, interleaved RoPE and CSA2 nearest-even FP4 conversion
-with `fuse_index_q`; larger queries retain the unfused native projection path.
+with `fuse_index_q`. Large queries keep the native projection. On SM103,
+the 32-head context indexer can combine interleaved RoPE and FP4 packing
+after the GEMM at 8192 or more rows. It rounds the rotation to BF16 before
+computing each 32-channel scale, just like the separate operations.
+
+SM103 can reuse the swizzled MXFP8 pair from `mega_mhc` for pure V4.1 context batches with four 5120-channel streams.
+This requires the FlashInfer CuTe DSL activation quantizer and at least 8192 rows.
+Groups with a zero scale byte retain only their sign bits to match that quantizer.
+QKV-A releases the pair immediately after the GEMM. The indexer and compressor can still read BF16.
+QKV-A quantizes separately if the native quantizer applies or the boundary cannot emit the pair.
+
+The 1280-channel Q RMSNorm kernel can use 256-bit loads from 8192 rows.
+The BF16 input stride must be a multiple of 16 elements.
+The input, weights and optional normalized output must have 32-byte alignment.
+
+For O-B weights of shape `[5120, 8192]`, SM103 uses 2×1 CuTe clusters at 3585–3840 rows.
+The first eager O-B compilation prepares this schedule. Cold graph capture keeps the native fallback.
+
 An optional auxiliary stream overlaps compression/index preparation with Q
 work when the existing multi-stream policy is enabled.
 
@@ -434,22 +451,23 @@ dynamic-scale dequantization (`csa2_stage_compact_dedup_sm103`,
 logits (`full_logits.py`, up to 4 requests x 8 rows, width >= 512),
 the SM103 TP8 8-head direct decode (`csa2_h8_sparse_decode`) and low-M MXFP8
 projection kernels (`csa2_rms_norm_mxfp8_1280`, `csa2_invrope_mxfp8_4096`),
-prefill prefix-key gather (`csa2_prefix_gather_sm103`, `total_keys <= 65536`,
-bitwise-exact), context worklist FP8 shared-bank staging
+prefill prefix-key gather (`csa2_prefix_gather_sm103`, 256-bit transfers
+from 4096 keys with 32-byte aligned pages and keys and 4-byte aligned
+validity flags, otherwise 128-bit transfers up to 65536 keys and CuTe
+above that), context worklist FP8 shared-bank staging
 (`csa2_shared_compact_worklist_sm103`, `csa2_shared_decode_worklist_sm103`,
 `plan.main_rows >= 32768`, 528-byte scaled SWA format, bitwise-exact with
 cross-group MAIN reuse), and
 ratio-1 bounded-replay BF16 D=512 gather-RMSNorm
 (`csa2_gather_rmsnorm_bf16_d512_sm103`, selected rows `> 64` and `>= 65%` of
 packed rows, single FP32 rounding matching `flashinfer_rmsnorm` within 1 BF16
-ULP). Setting `TRTLLM_CSA2_DISABLE_SM103_INDEXER=1` before worker startup
-disables these SM103 CSA2 fast paths at runtime and restores the upstream
-implementations (CuTe DSL / DeepGEMM indexer, CuTe DSL direct decode `<= 16`
-rows and FP8 staging + native FMHA for `17..64` rows, Triton RMSNorm/InvRoPE
-MXFP8, and the upstream prefix/staging/RMSNorm paths; changing the flag after
-startup neither replaces already-captured CUDA graph nodes nor recomputes the
-startup workspace reserve; switching kernels changes summation order / up to 1
-BF16 ULP; restart the worker when toggling it).
+ULP).
+
+Set `TRTLLM_CSA2_DISABLE_SM103_INDEXER=1` before worker startup to disable these SM103 CSA2 paths.
+It also disables index RoPE packing, mHC input reuse, O-B scheduling and the SM103 mHC RMSNorm, row quantization and QNorm+SWA kernels.
+Fallbacks include CuTe DSL, DeepGEMM, native FMHA with FP8 staging for 17–64 rows, and Triton RMSNorm and InvRoPE MXFP8.
+Some fallback reductions can differ by up to one BF16 ULP.
+Restart workers after changing the setting to refresh graph nodes and workspace reservations.
 
 The same switch also disables incremental page-table updates across batch sizes,
 packed uploads of changed rows, and the attention-DP unchanged-page check.

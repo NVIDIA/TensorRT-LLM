@@ -3671,7 +3671,7 @@ def test_prefix_gather_matches_reference(visible_dtype, monkeypatch):
         pages.bitwise_xor_(0x3C)
         g.replay()
         with monkeypatch.context() as mp:
-            mp.setattr(csa2_kernel, "_SM103_PREFIX_GATHER_MAX_KEYS", keys - 1)
+            mp.setattr(csa2_kernel, "sm103_aux_supported", lambda _: False)
             gather_prefix_keys_(pages, table, visible, descriptors, page_size, 90, *fb)
         assert len(pg_calls) == 1
         assert all(torch.equal(a, b) for a, b in zip((data, scales, valid, bounds), fb))
@@ -3681,6 +3681,70 @@ def test_prefix_gather_matches_reference(visible_dtype, monkeypatch):
         orig_pg(
             pages, table, visible, ed, data[:0], scales[:0], valid[:0], bounds[:, :0], page_size, 90
         )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.inference_mode()
+def test_sm103_prefix_gather_wide(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Replay full pages, a piece boundary, a missing page and a partial final warp."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import kernel
+
+    if not kernel.sm103_aux_supported(torch.cuda.current_device()):
+        pytest.skip("Requires the SM103 auxiliary kernels")
+    count = 65536 + 139
+    pages = torch.randint(256, (5, 64, 68), dtype=torch.uint8, device="cuda")
+    table = torch.arange(1026, device="cuda", dtype=torch.int32)[None, :] % 5
+    desc = torch.tensor(
+        [[0, 65543, 0, 0, 0], [0, 132, 65543, 1, 1]], device="cuda", dtype=torch.int32
+    )
+    visible = torch.tensor([65543, 127], device="cuda")
+    keys = torch.empty(count, 64, dtype=torch.int8, device="cuda")
+    outputs = (
+        keys,
+        keys.new_empty(count, dtype=torch.int32),
+        keys.new_empty(count, dtype=torch.bool),
+        keys.new_empty((5, 2), dtype=torch.int32),
+    )
+    args = (pages, table, visible, desc, 64, count)
+    reference = tuple(torch.empty_like(t) for t in outputs)
+    with monkeypatch.context() as mp:
+        mp.setattr(kernel, "_glue_kernels", lambda: pytest.fail("expected SM103 prefix gather"))
+        kernel.gather_prefix_keys_(*args, *outputs)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            kernel.gather_prefix_keys_(*args, *outputs)
+    table[0, 1] = -1
+    table[0, 2] = 5
+    pages.bitwise_xor_(91)
+    visible[0] = 42
+    graph.replay()
+    with monkeypatch.context() as mp:
+        mp.setattr(kernel, "sm103_aux_supported", lambda _: False)
+        kernel.gather_prefix_keys_(*args, *reference)
+    assert all(torch.equal(a, b) for a, b in zip(outputs, reference))
+    # One key in the page at position 4096 is visible. The other 63 must be cleared.
+    limited = (*args[:5], 4097)
+    with monkeypatch.context() as mp:
+        mp.setattr(kernel, "_glue_kernels", lambda: pytest.fail("expected wide gather"))
+        kernel.gather_prefix_keys_(*limited, *outputs)
+    with monkeypatch.context() as mp:
+        mp.setattr(kernel, "sm103_aux_supported", lambda _: False)
+        kernel.gather_prefix_keys_(*limited, *reference)
+    assert outputs[2][4096] and not outputs[2][4097:4160].any()
+    assert all(torch.equal(a, b) for a, b in zip(outputs, reference))
+
+    # Misalign keys and flags independently. Guard bytes detect both zero and one stores.
+    storage = keys.new_full((count * 64 + 32,), 17)
+    flags = keys.new_full((count + 2,), 0xA5, dtype=torch.uint8)
+    for dst, valid in (
+        (storage[16:-16].view_as(keys), outputs[2]),
+        (keys, flags[1:-1].view(torch.bool)),
+    ):
+        narrow = (dst, outputs[1], valid, outputs[3])
+        torch.ops.trtllm.csa2_prefix_gather_sm103(*args[:4], *narrow, 64, 4097)
+        assert all(torch.equal(a, b) for a, b in zip(narrow, reference))
+    assert storage[:16].eq(17).all() and storage[-16:].eq(17).all()
+    assert flags[0] == 0xA5 and flags[-1] == 0xA5
 
 
 def _qs_values(rows, width, gen):
