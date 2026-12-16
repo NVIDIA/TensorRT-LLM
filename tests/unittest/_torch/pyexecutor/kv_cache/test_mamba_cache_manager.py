@@ -5005,6 +5005,8 @@ def test_region_policies_commit_only_the_selected_request_slots() -> None:
         assert source.expect_snapshot_points == [32, 64, 96]
         assert manager.prepare_context(source)
         cursor = manager.get_region_buffer("cursor", 0, role)
+        (recurrent_group,) = manager.get_region_group_ids(RECURRENT_STATE_REGION)
+        (cursor_group,) = manager.get_region_group_ids("cursor")
         assert cursor.shape[1:] == (1,)
         assert cursor.stride(0) * cursor.element_size() == 16
         batch = ScheduledRequests()
@@ -5012,15 +5014,15 @@ def test_region_policies_commit_only_the_selected_request_slots() -> None:
         for point in source.expect_snapshot_points:
             assert manager.resize_context(source, num_tokens=32)
             manager.prepare_resources(batch)
-            state_slot = manager.get_region_state_slot(1, RECURRENT_STATE_REGION)
-            cursor_slot = manager.get_region_state_slot(1, "cursor")
+            state_slot = manager.get_request_state_slot(1, recurrent_group)
+            cursor_slot = manager.get_request_state_slot(1, cursor_group)
             assert state_slot is not None and cursor_slot is not None
             manager.all_ssm_states[0][state_slot].fill_(point)
             cursor[cursor_slot].fill_(point)
             source.context_current_position = point
             manager.update_context_resources(batch)
         manager.free_resources(source)
-        assert manager.get_region_state_slot(1, "cursor") is None
+        assert manager.get_request_state_slot(1, cursor_group) is None
         reader = _make_v2_prompt_request(2, list(range(97)))
         manager.prepare_expect_snapshot_points([reader])
         assert manager.prepare_context(reader)
@@ -5029,8 +5031,8 @@ def test_region_policies_commit_only_the_selected_request_slots() -> None:
         batch = ScheduledRequests()
         batch.append_context_request(reader)
         manager.prepare_resources(batch)
-        state_slot = manager.get_region_state_slot(2, RECURRENT_STATE_REGION)
-        cursor_slot = manager.get_region_state_slot(2, "cursor")
+        state_slot = manager.get_request_state_slot(2, recurrent_group)
+        cursor_slot = manager.get_request_state_slot(2, cursor_group)
         assert state_slot is not None and cursor_slot is not None
         assert torch.all(manager.all_ssm_states[0][state_slot] == 64)
         assert cursor[cursor_slot].item() == 64
