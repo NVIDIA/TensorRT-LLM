@@ -49,6 +49,7 @@ Rules registered in `cbts/command/main.py::RULE_CLASSES`:
 | `PythonFormattingRule` | `noop` | Python files whose patch is a verified pure reformat: identical complete ASTs (docstrings and type comments included) and unchanged comments |
 | `ImportSanityRule` | `importsanityonly` | Python import/definition edits; preserves reliable AST bounds and keeps package sanity and all eligible CPU tests for unresolved effects. |
 | `WaivesRule` | `waiveonly` | `tests/integration/test_lists/waives.txt` |
+| `VendorRule` | `noop` / `coverage` | Match lock and patch updates to managed sources. Use [whole-tree coverage](cbts/rules/README.md#vendorrule) when source edits alone cannot bound the update. |
 | `TestsDefRule` | `testdefonly` | `tests/**/*` (.py via AST; data files via dir walk-up) |
 | `TestListRule` | `testlistonly` | `tests/integration/test_lists/test-db/*.yml` |
 | `VisualGenRule` | `visualgenonly` | VG source, including `tensorrt_llm/serve/api/visual_gen/**`, the exact VG serve schema, and the native build files VG shares with Modeling V2 (`cpp/cmake/modules/modeling_v2.cmake`, `cpp/tensorrt_llm/modeling_v2/common/familyLibrary.version`); public VG/media changes also keep full CPU and shared serving tests, package sanity, and performance sanity; missing required validation forces fallback |

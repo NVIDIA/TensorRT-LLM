@@ -15,7 +15,7 @@ How the touch DB is turned into a decision about which cases to run. Collection 
 Tier 1  rules      every changed file claimed by a rule → narrow per the rule
    │               some file left unclaimed (residual)
    ▼
-Tier 2  coverage   Python residual passes analysis and DB compatibility → scope=coverage
+Tier 2  coverage   Residual passes analysis and DB compatibility → scope=coverage
    │               any condition unmet → decline
    ▼
         full fallback                                                     scope=null
@@ -61,6 +61,12 @@ of:
 | No usable patch | the forge API omitted the diff (binary / rename / oversized), so the changed scope is unknown |
 | Unparsable source | the AST walk failed, so lines cannot be mapped to qualnames |
 | Closure change with no wider row set | see the next section |
+
+For mapped [vendor updates](../../rules/README.md#vendorrule), Tier 2 checks metadata paths for
+compatibility but does not pass them to Python analysis. It selects whole files from the
+DB across the old and new include sets. The selection includes files absent from the checkout.
+Other Python changes still use symbol analysis. A vendor without any test-attributed row
+across both sets causes a full run.
 
 Python paths in `examples/`, `scripts/`, and other repository directories use the same
 coverage and impact checks as `tensorrt_llm/`, including `conftest.py` and test helpers.

@@ -180,8 +180,9 @@ def coverage_preflight(
         return residual, "coverage tier skipped: a rule forced fallback (scope=null)"
     if not residual:
         return residual, "coverage tier skipped: no residual (all files handled by rules)"
+    metadata = {path for _, rule in pairs for path in rule.vendor_metadata}
     for path in residual:
-        if not path.endswith(".py"):
+        if not path.endswith(".py") and path not in metadata:
             return residual, f"coverage tier declined: non-Python residual file: {path}"
     return residual, ""
 
@@ -212,7 +213,23 @@ def apply_coverage_tier(
             for path in rule.import_sanity_files | rule.import_coverage_files
         },
     )
-    cov = selector.decide(residual, pr.raw_diffs or pr.diffs, selection_diffs=pr.diffs)
+    vendors = {pair for _, rule in pairs for pair in rule.vendor_scopes}
+    whole_files: set[str] = set()
+    python_files = residual
+    if vendors:
+        recorded = db.file_paths()
+        scopes = {scope for pair in vendors for scope in pair}
+        for old, new in vendors:
+            matches = {p for p in recorded if old.matches(p) or new.matches(p)}
+            if not any(db.file_has_touch_rows(p) for p in matches):
+                return None, f"coverage tier declined: no vendor coverage: {old.destination}"
+            whole_files.update(matches)
+        python_files = [
+            p for p in residual if p.endswith(".py") and not any(s.matches(p) for s in scopes)
+        ]
+    cov = selector.decide(
+        python_files, pr.raw_diffs or pr.diffs, selection_diffs=pr.diffs, whole_files=whole_files
+    )
     if not cov.ok:
         return None, f"coverage tier declined: {cov.reason}"
 
@@ -299,6 +316,7 @@ def apply_coverage_tier(
             **({"import_sanity_files": sorted(sanity_files)} if has_import_rule else {}),
             **({"shared_state_sanity": cov.shared_state_sanity} if cov.shared_state_sanity else {}),
             "files": len(residual),
+            **({"vendor_coverage_files": sorted(whole_files)} if vendors else {}),
             "impacted": n_impacted,
             "untrusted": cov.n_untrusted,
             "removed_cases": n_removed,
