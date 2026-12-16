@@ -3680,7 +3680,12 @@ class Fp8BlockScaleGemmAllreduceRunner:
 
 
 class Fp4GemmAllreduceRunner(TunableRunner):
-    """FP4 runner using GemmAllreduceRunner's checked, unprepared contract."""
+    """FP4 runner using GemmAllreduceRunner's collective preparation contract.
+
+    MPI and TorchDist callers may prepare a fixed width/tactic collectively
+    before inference. Unprepared runners retain checked execution for profiling
+    different tactics and require warmup on every capture stream.
+    """
 
     runner_dict = dict()
     tuning_config = TuningConfig(dynamic_tensor_specs=(DynamicTensorSpec(
@@ -3696,11 +3701,15 @@ class Fp4GemmAllreduceRunner(TunableRunner):
         tp_group: Optional[List[int]] = None,
         process_group: Optional[torch.distributed.ProcessGroup] = None,
         device: Optional[torch.device] = None,
-    ):
+    ) -> None:
         self.output_dtype = output_dtype
+        device = (torch.device("cuda", torch.cuda.current_device())
+                  if device is None else torch.device(device))
+        if device.index is None:
+            device = torch.device(device.type, torch.cuda.current_device())
+        self.device = device
+        self._prepared_token: Optional[int] = None
         if process_group is not None:
-            device = (torch.device("cuda", torch.cuda.current_device())
-                      if device is None else torch.device(device))
             self.tp_rank = process_group.rank()
             self.tp_group_str = f"pg:{id(process_group)}"
             instance_key = (output_dtype, device.index, process_group)
@@ -3718,16 +3727,29 @@ class Fp4GemmAllreduceRunner(TunableRunner):
                 )
             self.tp_rank = tp_rank
             self.tp_group_str = '-'.join(str(g) for g in tp_group)
-            instance_key = (output_dtype, self.tp_group_str)
+            instance_key = (output_dtype, device.index, self.tp_group_str)
             if instance_key not in self.runner_dict:
-                self.runner_dict[
-                    instance_key] = torch.classes.trtllm.Fp4GemmAllreduceRunner(
-                        output_dtype, tp_rank, tp_group)
+                with torch.cuda.device(device):
+                    self.runner_dict[instance_key] = (
+                        torch.classes.trtllm.Fp4GemmAllreduceRunner(
+                            output_dtype, tp_rank, tp_group))
         self.fp4_gemm_all_reduce_runner = self.runner_dict[instance_key]
         self._instance_key = instance_key
 
     def unique_id(self):
         return self._instance_key
+
+    def prepare(self, columns: int, tactic: int = -1) -> bool:
+        """Collectively bind a width/tactic; return False on agreed exhaustion.
+
+        Exhaustion covers binding slots and TorchDist allocation OOM.
+        All subsequent prepared calls must use the same effective tactic.
+        Use a separate unprepared wrapper to profile other tactics.
+        """
+        token = self.fp4_gemm_all_reduce_runner.prepare_gemm(
+            columns, self.device.index, tactic)
+        self._prepared_token = token if token >= 0 else None
+        return self._prepared_token is not None
 
     def get_valid_tactics(self, inputs: List[torch.Tensor],
                           profile: OptimizationProfile, **kwargs) -> List[int]:
@@ -3737,8 +3759,15 @@ class Fp4GemmAllreduceRunner(TunableRunner):
         self,
         inputs: List[torch.Tensor],
         tactic: int = 0,
+        prepared_token: int = -1,
     ) -> torch.Tensor:
         mat1, mat2, mat1_scale, mat2_scale, global_scale = inputs
+        if prepared_token < 0 and self._prepared_token is not None:
+            prepared_token = self._prepared_token
+        if prepared_token >= 0:
+            return self.fp4_gemm_all_reduce_runner.run_prepared(
+                mat1, mat2, mat1_scale, mat2_scale, global_scale, tactic,
+                prepared_token)
         return self.fp4_gemm_all_reduce_runner.run_gemm(
             mat1,
             mat2,
@@ -3759,12 +3788,15 @@ def nvfp4_gemm_allreduce(
     output_dtype: torch.dtype,
     tp_rank: int,
     tp_group: List[int],
+    prepared_token: int = -1,
 ) -> torch.Tensor:
     AutoTuner.get()
 
     # Use Cutlass runner with predefined configs
-    nvfp4_gemm_allreduce_runner = Fp4GemmAllreduceRunner(
-        output_dtype, tp_rank, tp_group)
+    nvfp4_gemm_allreduce_runner = Fp4GemmAllreduceRunner(output_dtype,
+                                                         tp_rank,
+                                                         tp_group,
+                                                         device=act_fp4.device)
 
     # TODO: Enable auto-tuning
     # runner_type = type(nvfp4_gemm_allreduce_runner).__name__
@@ -3779,7 +3811,8 @@ def nvfp4_gemm_allreduce(
 
     return nvfp4_gemm_allreduce_runner(
         inputs=[act_fp4, weight_fp4, act_sf, weight_scale, alpha],
-        tactic=best_tactic)
+        tactic=best_tactic,
+        prepared_token=prepared_token)
 
 
 @nvfp4_gemm_allreduce.register_fake
@@ -3792,6 +3825,7 @@ def _(
     output_dtype: torch.dtype,
     tp_rank: int,
     tp_group: List[int],
+    prepared_token: int = -1,
 ) -> torch.Tensor:
     return act_fp4.new_empty((act_fp4.size(0), weight_fp4.size(0)),
                              dtype=output_dtype)

@@ -433,7 +433,7 @@ def _run_visual_gen_linear(rank: int, world_size: int, cleanup: ExitStack) -> No
         out_features=64,
         bias=True,
         dtype=torch.float16,
-        mapping=mapping,
+        mapping=mapping.to_llm_mapping(),
         tensor_parallel_mode=TensorParallelMode.ROW,
         allreduce_strategy=AllReduceStrategy.NCCL,
     ).cuda()
@@ -482,8 +482,26 @@ def _run_linear_fallbacks(rank: int, world_size: int) -> None:
     )
     assert not plain.use_fused_gemm_allreduce
     plain_mapping = Mapping(world_size=world_size, rank=rank, tp_size=world_size)
+    assert plain_mapping.tp_group_pg is mapping.tp_group_pg
+    for dtype, quant_config in (
+        (torch.float16, None),
+        (torch.bfloat16, QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES)),
+    ):
+        plain_tp = Linear(
+            128 * world_size,
+            128,
+            dtype=dtype,
+            mapping=plain_mapping,
+            tensor_parallel_mode=TensorParallelMode.ROW,
+            quant_config=quant_config,
+            allreduce_strategy=AllReduceStrategy.NCCL,
+            enable_gemm_allreduce_fusion=True,
+        )
+        assert not plain_tp.use_fused_gemm_allreduce
+
+    bridged_mapping = mapping.to_llm_mapping()
     with patch.object(
-        type(plain_mapping),
+        type(bridged_mapping),
         "tp_group_pg",
         new_callable=PropertyMock,
         side_effect=NotImplementedError("tp_group_pg"),
@@ -492,7 +510,7 @@ def _run_linear_fallbacks(rank: int, world_size: int) -> None:
             128 * world_size,
             64,
             dtype=torch.float16,
-            mapping=plain_mapping,
+            mapping=bridged_mapping,
             tensor_parallel_mode=TensorParallelMode.ROW,
             allreduce_strategy=AllReduceStrategy.NCCL,
             enable_gemm_allreduce_fusion=True,

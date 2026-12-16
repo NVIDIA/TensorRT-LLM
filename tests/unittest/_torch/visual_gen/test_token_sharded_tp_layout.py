@@ -33,6 +33,7 @@ from tensorrt_llm._torch.modules.linear import Linear, TensorParallelMode
 from tensorrt_llm._torch.modules.mlp import MLP
 from tensorrt_llm._torch.visual_gen.attention.attention import Attention, QKVMode
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
 from tensorrt_llm._torch.visual_gen.models.wan.transformer_wan import WanBlock
 from tensorrt_llm._torch.visual_gen.modules.rms_norm import RMSNormTPAware
@@ -302,16 +303,24 @@ def test_convert_swaps_classes_in_place():
         convert_to_token_sharded_tp(model, _helper())
 
 
-@pytest.mark.parametrize("layout", [None, "token_sharded"])
+@pytest.mark.parametrize(
+    ("layout", "visual_gen"), [(None, True), ("token_sharded", True), (None, False)]
+)
 def test_wan_token_sharded_tp_disables_fusion_before_weight_creation(
-    monkeypatch: pytest.MonkeyPatch, layout: str | None
+    monkeypatch: pytest.MonkeyPatch, layout: str | None, visual_gen: bool
 ) -> None:
     monkeypatch.setenv("TRTLLM_GEMM_ALLREDUCE_FUSION_ENABLED", "1")
     monkeypatch.setattr(linear_module, "mpi_disabled", lambda: True)
     monkeypatch.setattr(linear_module, "get_sm_version", lambda: 90)
     monkeypatch.setattr(linear_module, "ipc_nvls_supported", lambda: True)
     monkeypatch.setattr(torch.classes, "trtllm", SimpleNamespace(GemmAllreduceRunner=object))
-    mapping = Mapping(world_size=_TP, rank=0, tp_size=_TP)
+    if visual_gen:
+        vg_mapping = VisualGenMapping(world_size=_TP, rank=0, tp_size=_TP)
+        monkeypatch.setattr(VisualGenMapping, "tp_rank", property(lambda _: 0))
+        mapping = vg_mapping.to_llm_mapping()
+    else:
+        mapping = Mapping(world_size=_TP, rank=0, tp_size=_TP)
+    assert getattr(mapping, "_supports_torch_dist_gemm_allreduce", False) is visual_gen
     monkeypatch.setattr(type(mapping), "tp_rank", property(lambda self: self.rank))
     monkeypatch.setattr(type(mapping), "tp_group_pg", property(lambda _: object()))
     config = DiffusionModelConfig(
@@ -331,16 +340,16 @@ def test_wan_token_sharded_tp_disables_fusion_before_weight_creation(
         assert linear.reduce_output
         assert linear.all_reduce is not None
         assert linear._enable_gemm_allreduce_fusion is not token_sharded
-    # The ordinary TP control reaches the Hopper fused path; the token-sharded
-    # case must suppress it before weights or a fused workspace are created.
-    assert block.ffn.down_proj.use_fused_gemm_allreduce is not token_sharded
+    # Only the prepared VisualGen path is eligible. Generic mappings and the
+    # token-sharded layout stay unfused before weights/workspaces are created.
+    assert block.ffn.down_proj.use_fused_gemm_allreduce is (visual_gen and not token_sharded)
     if token_sharded:
         assert all(not linear.use_fused_gemm_allreduce for linear in rows)
         convert_to_token_sharded_tp(_Model(block), _helper())
         assert isinstance(block.attn1.to_out[0], TokenShardedRow)
         assert isinstance(block.ffn, TokenShardedMLP)
         assert all(not linear.reduce_output and linear.all_reduce is None for linear in rows)
-    else:
+    elif visual_gen:
         with pytest.raises(ValueError, match="was built for the fused GEMM"):
             convert_to_token_sharded_tp(_Model(block), _helper())
 

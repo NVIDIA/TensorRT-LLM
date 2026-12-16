@@ -368,3 +368,4 @@ l0_dgx_b200:
       orchestrator: mpi
   tests:
   - unittest/_torch/visual_gen/multi_gpu/test_gemm_allreduce_torchdist.py::test_torchdist_fp4_gemm_allreduce -m "gpu2"
+  - unittest/_torch/multi_gpu/test_linear.py::test_fp4_row_linear_allreduce[tp_size:2-dtype:torch.bfloat16-hidden:256-output:64-seqlen:256]

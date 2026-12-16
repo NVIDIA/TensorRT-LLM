@@ -23,10 +23,11 @@ from tensorrt_llm._torch.custom_ops.mxfp8_gemm import (MXFP8_DEFAULT_BACKENDS,
                                                        validate_mxfp8_backends)
 from tensorrt_llm._torch.custom_ops.torch_custom_ops import (
     _FP8_BLOCK_SCALE_GEMM_AUTOTUNED_OP, IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE,
-    BufferKind, FlashInferMXFP8GemmRunner, Fp8BlockScaleGemmAllreduceRunner,
-    FP8BlockScaleGemmRunner, GemmAllreduceRunner, MXFP8QuantizeRunner,
-    fp8_block_scale_gemm_autotuned, fp8_block_scale_swiglu_prefers_bf16,
-    mxfp8_quantize_gemm_autotuned, small_m_applies_on_tuning_group)
+    BufferKind, FlashInferMXFP8GemmRunner, Fp4GemmAllreduceRunner,
+    Fp8BlockScaleGemmAllreduceRunner, FP8BlockScaleGemmRunner,
+    GemmAllreduceRunner, MXFP8QuantizeRunner, fp8_block_scale_gemm_autotuned,
+    fp8_block_scale_swiglu_prefers_bf16, mxfp8_quantize_gemm_autotuned,
+    small_m_applies_on_tuning_group)
 from tensorrt_llm._torch.peft.lora.layer import LoraLayer
 from tensorrt_llm._utils import is_device_integrated, mpi_disabled
 from tensorrt_llm.bindings import ipc_nvls_supported
@@ -2282,11 +2283,12 @@ class NVFP4LinearMethod(LinearMethodBase):
                                bias: Optional[torch.Tensor], tp_rank: int,
                                tp_group: List[int]):
         act_fp4, act_sf, alpha = self._input_prepare(module, input)
-        output = torch.ops.trtllm.nvfp4_gemm_allreduce(act_fp4, module.weight,
-                                                       act_sf,
-                                                       module.weight_scale,
-                                                       alpha, module.dtype,
-                                                       tp_rank, tp_group)
+        runner = getattr(module, '_fp4_gemm_allreduce_runner', None)
+        prepared_token = (runner._prepared_token if runner is not None
+                          and runner._prepared_token is not None else -1)
+        output = torch.ops.trtllm.nvfp4_gemm_allreduce(
+            act_fp4, module.weight, act_sf, module.weight_scale, alpha,
+            module.dtype, tp_rank, tp_group, prepared_token)
         # Take the dim of out_features if padded. Make sure the output is contiguous
         if output.shape[-1] > module.out_features:
             output = output[..., :module.out_features].contiguous()
@@ -5285,17 +5287,8 @@ class Linear(nn.Module):
                 output = fused_norm
             elif self.reduce_output:
                 if use_fused_gemm_allreduce:
-                    try:
-                        return self.apply_linear_allreduce(
-                            input, self.bias, layer_idx)
-                    except RuntimeError as exc:
-                        if "GEMM+allreduce workspace slot limit (" not in str(
-                                exc):
-                            raise
-                        # All ranks agree on capacity, and slots are never
-                        # reclaimed. Keep this layer on the fallback during
-                        # subsequent CUDA graph capture as well as eager calls.
-                        self.use_fused_gemm_allreduce = False
+                    return self.apply_linear_allreduce(input, self.bias,
+                                                       layer_idx)
                 fuse_bias = self._maybe_fuse_bias_into_allreduce(
                     bias, all_reduce_params)
                 bias = None if fuse_bias else bias
@@ -5415,26 +5408,33 @@ class Linear(nn.Module):
         self.transform_weights()
 
     def prepare_fused_gemm_allreduce(self, device: torch.device) -> None:
-        """Collectively bind eligible TorchDist fusion before inference/capture."""
-        if (not self.use_fused_gemm_allreduce
-                or self._gemm_allreduce_process_group is None
-                or self.partition_plan.enabled):
+        """Collectively bind eligible fusion before inference/capture."""
+        if (not self.use_fused_gemm_allreduce or self.partition_plan.enabled):
             return
 
-        fp8_block_scaled = (self.quant_config is not None
-                            and self.quant_config.quant_algo
-                            == QuantAlgo.FP8_BLOCK_SCALES)
-        runner_attribute = ('_torch_dist_fp8_blockscale_gemm_allreduce_runner'
-                            if fp8_block_scaled else
-                            '_torch_dist_gemm_allreduce_runner')
-        runner = getattr(self, runner_attribute, None)
-        if runner is None:
-            runner_type = (Fp8BlockScaleGemmAllreduceRunner
-                           if fp8_block_scaled else GemmAllreduceRunner)
-            runner = runner_type(self.dtype, self._gemm_allreduce_process_group,
-                                 device)
-            setattr(self, runner_attribute, runner)
-        if not runner.prepare(self.out_features):
+        if not mpi_disabled():
+            runner = getattr(self, '_fp4_gemm_allreduce_runner', None)
+            if runner is None:
+                runner = Fp4GemmAllreduceRunner(self.dtype,
+                                                self.tp_rank,
+                                                self.mapping.tp_group,
+                                                device=device)
+                self._fp4_gemm_allreduce_runner = runner
+        else:
+            fp8_block_scaled = (self.quant_config is not None
+                                and self.quant_config.quant_algo
+                                == QuantAlgo.FP8_BLOCK_SCALES)
+            runner_attribute = (
+                '_torch_dist_fp8_blockscale_gemm_allreduce_runner'
+                if fp8_block_scaled else '_torch_dist_gemm_allreduce_runner')
+            runner = getattr(self, runner_attribute, None)
+            if runner is None:
+                runner_type = (Fp8BlockScaleGemmAllreduceRunner
+                               if fp8_block_scaled else GemmAllreduceRunner)
+                runner = runner_type(self.dtype,
+                                     self._gemm_allreduce_process_group, device)
+                setattr(self, runner_attribute, runner)
+        if not runner.prepare(self.weight.shape[0]):
             # Every rank agrees on slot exhaustion or TorchDist allocation OOM
             # during preparation and keeps this layer unfused.
             self.use_fused_gemm_allreduce = False
@@ -5479,6 +5479,9 @@ class Linear(nn.Module):
                 self.quant_config) and get_sm_version() >= 100
                         and self.in_features % 128 == 0)
         else:
+            if not getattr(self.mapping, "_supports_torch_dist_gemm_allreduce",
+                           False):
+                return
             unquantized = self.quant_config is None or self.quant_config.quant_algo is None
             if unquantized and self.tp_size > 8:
                 return

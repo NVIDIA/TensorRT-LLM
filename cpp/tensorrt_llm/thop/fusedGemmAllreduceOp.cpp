@@ -330,7 +330,8 @@ GemmAllreduceNvlsMemoryManager* getGemmAllreduceNvlsMemoryManager()
 
 int64_t prepareGemmImpl(GemmAllReduceImplInterface* runner, GemmAllReduceImplInterface::LaunchConfig const& config,
     int64_t columns, int64_t deviceIndex, at::ScalarType inputDtype, at::ScalarType outputDtype,
-    tensorrt_llm::runtime::IpcNvlsRendezvousPtr const& rendezvous, GemmAllreduceRunnerKind runnerKind)
+    tensorrt_llm::runtime::IpcNvlsRendezvousPtr const& rendezvous, GemmAllreduceRunnerKind runnerKind, int rank,
+    std::set<int> const& group)
 {
     TORCH_CHECK(columns > 0, "GEMM N dimension must be positive");
     auto const stream = at::cuda::getCurrentCUDAStream(deviceIndex);
@@ -339,17 +340,12 @@ int64_t prepareGemmImpl(GemmAllReduceImplInterface* runner, GemmAllReduceImplInt
     TLLM_CUDA_CHECK(cudaStreamIsCapturing(stream, &captureStatus));
     TORCH_CHECK(
         captureStatus == cudaStreamCaptureStatusNone, "GEMM+allreduce preparation must run before CUDA graph capture");
-    std::set<int> group;
-    for (int rank = 0; rank < rendezvous->size(); ++rank)
-    {
-        group.insert(rank);
-    }
     // Prepared bindings are independent of stream and M, in a namespace
     // distinct from the raw runner's default-stream bindings.
     AllocationKey key{stream.device_index(), 0, columns, group, rendezvous->identity(), inputDtype, outputDtype,
         runnerKind, launchConfigKey(config), true};
     GemmAllReduceImplInterface::ProblemArgs problem;
-    problem.argProblemShape(1, columns, 128, 1).argRanks(rendezvous->rank(), group).argLaunchConfig(config);
+    problem.argProblemShape(1, columns, 128, 1).argRanks(rank, group).argLaunchConfig(config);
     auto* manager = getGemmAllreduceNvlsMemoryManager();
     auto lock = manager->acquireLock();
     auto const [workspace, handle] = manager->getWorkspace(runner, problem, key, outputDtype, rendezvous, stream);
@@ -451,6 +447,28 @@ public:
     at::Tensor runGemm(at::Tensor const& mat1, at::Tensor const& mat2, at::Tensor const& mat1Scale,
         at::Tensor const& mat2Scale, at::Tensor const& alpha, int64_t configIdx) const
     {
+        return runGemmBound(mat1, mat2, mat1Scale, mat2Scale, alpha, configIdx, -1);
+    }
+
+    int64_t prepareGemm(int64_t columns, int64_t deviceIndex, int64_t configIdx) const
+    {
+        configIdx = configIdx < 0 ? 0 : configIdx;
+        TORCH_CHECK(configIdx < static_cast<int64_t>(mConfigs.size()), "configIdx out of bounds");
+        auto rendezvous = mRendezvous ? mRendezvous : tensorrt_llm::runtime::makeMpiIpcNvlsRendezvous(mGroup);
+        return prepareGemmImpl(mRunner.get(), mConfigs[configIdx], columns, deviceIndex, at::ScalarType::Byte,
+            mOutputDtype, rendezvous, GemmAllreduceRunnerKind::kDefault, mRank, mGroup);
+    }
+
+    at::Tensor runPrepared(at::Tensor const& mat1, at::Tensor const& mat2, at::Tensor const& mat1Scale,
+        at::Tensor const& mat2Scale, at::Tensor const& alpha, int64_t configIdx, int64_t token) const
+    {
+        TORCH_CHECK(token >= 0, "Invalid GEMM+allreduce prepared binding token");
+        return runGemmBound(mat1, mat2, mat1Scale, mat2Scale, alpha, configIdx, token);
+    }
+
+    at::Tensor runGemmBound(at::Tensor const& mat1, at::Tensor const& mat2, at::Tensor const& mat1Scale,
+        at::Tensor const& mat2Scale, at::Tensor const& alpha, int64_t configIdx, int64_t token) const
+    {
         if (configIdx < 0)
         {
             configIdx = 0;
@@ -474,7 +492,8 @@ public:
             .argLaunchConfig(mConfigs[configIdx]);
 
         auto stream = at::cuda::getCurrentCUDAStream(mat1.get_device());
-        return runGemmImpl(mRunner.get(), problemArgs, mat1.scalar_type(), mOutputDtype, stream, mRendezvous);
+        return runGemmImpl(mRunner.get(), problemArgs, mat1.scalar_type(), mOutputDtype, stream, mRendezvous,
+            GemmAllreduceRunnerKind::kDefault, token);
     }
 
     int64_t getNumConfigs() const
@@ -562,7 +581,7 @@ public:
         configIdx = configIdx < 0 ? 0 : configIdx;
         TORCH_CHECK(configIdx < static_cast<int64_t>(mConfigs.size()), "configIdx out of bounds");
         return prepareGemmImpl(mRunner.get(), mConfigs[configIdx], columns, deviceIndex, at::ScalarType::Float8_e4m3fn,
-            mOutputDtype, mRendezvous, GemmAllreduceRunnerKind::kFp8BlockScale);
+            mOutputDtype, mRendezvous, GemmAllreduceRunnerKind::kFp8BlockScale, mRank, mGroup);
     }
 
     at::Tensor runGemm(at::Tensor const& mat1, at::Tensor const& mat2, at::Tensor const& mat1Scale,
@@ -694,7 +713,7 @@ public:
         configIdx = configIdx < 0 ? 0 : configIdx;
         TORCH_CHECK(configIdx < static_cast<int64_t>(mConfigs.size()), "configIdx out of bounds");
         return prepareGemmImpl(mRunner.get(), mConfigs[configIdx], columns, deviceIndex, mInputDtype, mOutputDtype,
-            mRendezvous, GemmAllreduceRunnerKind::kDefault);
+            mRendezvous, GemmAllreduceRunnerKind::kDefault, mRank, mGroup);
     }
 
     at::Tensor runGemm(at::Tensor const& mat1, at::Tensor const& mat2, int64_t configIdx) const
@@ -768,6 +787,8 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
     fp4Runner.def("set_process_group", &torch_ext::Fp4GemmAllreduceRunner::setProcessGroup);
 #endif
     fp4Runner.def("run_gemm", &torch_ext::Fp4GemmAllreduceRunner::runGemm)
+        .def("prepare_gemm", &torch_ext::Fp4GemmAllreduceRunner::prepareGemm)
+        .def("run_prepared", &torch_ext::Fp4GemmAllreduceRunner::runPrepared)
         .def("get_num_configs", &torch_ext::Fp4GemmAllreduceRunner::getNumConfigs);
 #ifdef USING_OSS_CUTLASS_ALLREDUCE_GEMM
     m.class_<torch_ext::Fp8BlockScaleGemmAllreduceRunner>("Fp8BlockScaleGemmAllreduceRunner")
