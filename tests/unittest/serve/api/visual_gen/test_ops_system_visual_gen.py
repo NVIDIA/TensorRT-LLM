@@ -12,13 +12,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""/health, /version and /v1/models of the VisualGen serving role."""
+"""/health, /version and /v1/models of the standalone VisualGenServer."""
 
 import pytest
-from test_common.serve.app_factory import AggConfig, isolated_serve_env
+from test_common.serve.app_factory import VisualGenConfig, isolated_serve_env
 
 import tensorrt_llm.version
-from tensorrt_llm.llmapi.disagg_utils import ServerRole
 
 pytestmark = pytest.mark.cpu_only
 
@@ -26,9 +25,7 @@ pytestmark = pytest.mark.cpu_only
 @pytest.fixture
 def visual_gen_client(tmp_path):
     with isolated_serve_env(tmp_path) as env:
-        server = env.build_openai_server(
-            AggConfig(role=ServerRole.VISUAL_GEN, model_name="fake-visual-gen")
-        )
+        server = env.build_visual_gen_server(VisualGenConfig(model_name="fake-visual-gen"))
         yield env.client(server.app)
 
 
@@ -50,3 +47,28 @@ def test_models_lists_the_served_model(visual_gen_client):
     body = response.json()
     assert body["object"] == "list"
     assert [entry["id"] for entry in body["data"]] == ["fake-visual-gen"]
+
+
+def test_metrics_reads_visual_gen_stats(tmp_path):
+    stats = [
+        {
+            "iter": 7,
+            "numQueuedRequests": 2,
+            "numActiveRequests": 1,
+        }
+    ]
+    timeouts: list[float | None] = []
+
+    async def _get_stats_async(timeout=None):
+        timeouts.append(timeout)
+        for stat in stats:
+            yield stat
+
+    with isolated_serve_env(tmp_path) as env:
+        server = env.build_visual_gen_server(VisualGenConfig(model_name="fake-visual-gen"))
+        server.generator.get_stats_async = _get_stats_async
+        response = env.client(server.app).get("/metrics")
+
+    assert response.status_code == 200
+    assert response.json() == stats
+    assert timeouts == [None]

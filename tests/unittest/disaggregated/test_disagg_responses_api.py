@@ -334,7 +334,6 @@ def test_a_context_worker_with_postprocessing_workers_returns_the_prompt(monkeyp
     server = object.__new__(OpenAIServer)
     server.model = "m"
     server.enable_store = False
-    server._is_visual_gen = False
     server.use_harmony = False
     server.tokenizer = None
     server.model_config = None

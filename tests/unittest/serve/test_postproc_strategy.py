@@ -99,7 +99,6 @@ class _ServerStandIn:
         self.generator = SimpleNamespace(
             args=SimpleNamespace(num_postprocess_workers=num_postprocess_workers)
         )
-        self._is_visual_gen = False
 
 
 def test_server_strategy_is_chosen_from_num_postprocess_workers():

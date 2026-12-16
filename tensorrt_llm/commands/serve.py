@@ -1358,13 +1358,14 @@ def launch_visual_gen_server(
             logger.info("Ulysses size: "
                         f"{visual_gen_model.args.parallel_config.ulysses_size}")
 
-            server = OpenAIServer(generator=visual_gen_model,
-                                  model=model,
-                                  server_role=ServerRole.VISUAL_GEN,
-                                  metadata_server_cfg=metadata_server_cfg,
-                                  tool_parser=None,
-                                  media_load_workers=media_load_workers)
-            _apply_fastapi_middlewares(server.app, middleware)
+            from tensorrt_llm.serve.api.visual_gen.server import (
+                VisualGenServer, apply_user_middlewares)
+
+            server = VisualGenServer(generator=visual_gen_model,
+                                     model=model,
+                                     metadata_server_cfg=metadata_server_cfg,
+                                     media_load_workers=media_load_workers)
+            apply_user_middlewares(server.app, middleware)
             uvloop.run(server(host, port, sockets=[s]))
         except _VisualGenStartupTermination as e:
             if visual_gen_model is not None:
