@@ -28,6 +28,9 @@ def test_aime_utils_has_no_syntax_warnings() -> None:
     )
     source = utils_path.read_text(encoding="utf-8")
     with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always", SyntaxWarning)
+        warnings.simplefilter("always", (SyntaxWarning, DeprecationWarning))
         compile(source, str(utils_path), "exec")
-    assert not [w for w in caught if issubclass(w.category, SyntaxWarning)]
+    assert not [
+        w for w in caught
+        if issubclass(w.category, (SyntaxWarning, DeprecationWarning))
+    ]
