@@ -2392,6 +2392,7 @@ def get_kimi_cache_params(config, *, spec_config=None, quant_config=None):
         head_dim=linear["head_dim"],
         mamba_mask=recurrent,
         target_full_attn_mask=attention,
+        family_provider=resolve_kimi_state_dtype,
         spec_config=spec_config,
         quant_config=quant_config,
     )

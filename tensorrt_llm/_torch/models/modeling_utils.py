@@ -1467,11 +1467,14 @@ def resolve_recurrent_state_dtype(
     *,
     fallback: torch.dtype | str | None = None,
     target: type | None = None,
+    family_provider: Callable[[Any, torch.dtype | None, bool], torch.dtype]
+    | None = None,
 ) -> torch.dtype:
     """Resolve the SSM cache dtype before the model declares its state planes.
 
     A provider receives a concrete dtype or None for an automatic request.
-    It must not read the state spec because the spec builder calls this function.
+    Direct cache builders supply their family provider for configs without a registered architecture.
+    A provider must not read the state spec because the spec builder calls this function.
     """
     from ..pyexecutor.config_utils import (_coerce_torch_dtype,
                                            resolve_hf_torch_dtype,
@@ -1481,7 +1484,8 @@ def resolve_recurrent_state_dtype(
     resolve = (getattr(target, "resolve_recurrent_state_dtype", None)
                if isinstance(target, type) else None)
     if resolve is None:
-        resolve = _resolve_recurrent_state_dtype_provider(pretrained_config)
+        resolve = _resolve_recurrent_state_dtype_provider(
+            pretrained_config) or family_provider
     if resolve is not None:
         return resolve(pretrained_config, dtype, stochastic_rounding)
     return (dtype or resolve_ssm_cache_dtype(pretrained_config)
@@ -1609,9 +1613,12 @@ def declares_recurrent_state(config: Any) -> bool:
 def validate_missing_recurrent_manager(model_config: ModelConfig) -> None:
     """Reject incomplete registrations, including checkpoints with an explicit hybrid schedule."""
     config = model_config.pretrained_config
-    if not declares_recurrent_state(model_config) and not (
-            getattr(config, "hybrid_override_pattern", None)
-            or getattr(config, "linear_attn_config", None)):
+    configs = (config, getattr(config, "text_config",
+                               None), getattr(config, "llm_config", None))
+    if not declares_recurrent_state(model_config) and not any(
+            getattr(cfg, "hybrid_override_pattern", None)
+            or getattr(cfg, "linear_attn_config", None)
+            for cfg in configs if cfg is not None):
         return
     architectures = getattr(config, "architectures", None)
     model_cls = resolve_model_class(config)

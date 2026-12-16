@@ -670,6 +670,15 @@ def test_hybrid_config_without_a_declaring_model_class_is_rejected(
         )
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("architecture", ["KimiK3ForConditionalGeneration", "NemotronH_Nano_VL_V2"])
+def test_unregistered_wrapper_with_nested_recurrent_schedule(architecture: str) -> None:
+    config = _wrapper_config(architecture, mirrored=False)
+    config.architectures = ["NoSuchArchitectureForConditionalGeneration"]
+    with pytest.raises(ValueError, match="No model class is registered"):
+        get_kv_cache_manager_cls(ModelConfig(pretrained_config=config), _kv_cache_config())
+
+
 @pytest.mark.parametrize("family, architecture", _TEXT_ARCHITECTURES)
 def test_v2_selection_returns_the_cache_manager_the_model_class_declares(
     monkeypatch, family, architecture
@@ -1782,6 +1791,21 @@ def test_glm5_next_rejects_int8_ssm_cache_dtype():
 
 
 @pytest.mark.cpu_only
+def test_direct_kda_dtype_without_registered_architecture() -> None:
+    quant = QuantConfig(mamba_ssm_cache_dtype="float16")
+    kimi = _text_config("kimi")
+    kimi.architectures = None
+    with pytest.raises(ValueError, match="Kimi K3 KDA recurrent-state cache supports"):
+        get_kimi_cache_params(kimi, quant_config=quant)
+
+    glm = _text_config("glm")
+    glm.architectures = ["NoSuchArchitectureForCausalLM"]
+    assert (
+        get_glm5_next_cache_params(glm, quant_config=quant).mamba_ssm_cache_dtype == torch.float32
+    )
+
+
+@pytest.mark.cpu_only
 def test_kimi_bf16_rounding_matches_direct_construction() -> None:
     from tensorrt_llm._torch.pyexecutor.model_loader import validate_and_set_mamba_ssm_cache_dtype
 
@@ -1838,6 +1862,9 @@ def test_recurrent_dtype_defaults_and_checkpoint_precedence() -> None:
     assert resolve_recurrent_state_dtype(config) == torch.bfloat16
     assert resolve_recurrent_state_dtype(config, "float16") == torch.float16
 
+    shortcut = _text_config("shortcut")
+    shortcut.architectures = None
+    assert get_nemotron_shortcut_cache_params(shortcut).mamba_ssm_cache_dtype == torch.float32
     shortcut = _text_config("shortcut")
     shortcut.mamba_ssm_cache_dtype = "bfloat16"
     assert resolve_recurrent_state_dtype(shortcut) == torch.bfloat16

@@ -701,6 +701,7 @@ def build_mamba_kv_cache_params(config,
                                 head_dim,
                                 mamba_mask,
                                 target_full_attn_mask,
+                                family_provider=None,
                                 spec_config=None,
                                 quant_config=None) -> MambaKVCacheParams:
     """Normalize dtype and draft layout after model-owned geometry extraction."""
@@ -717,6 +718,7 @@ def build_mamba_kv_cache_params(config,
         config,
         getattr(quant_config, "mamba_ssm_cache_dtype", None),
         getattr(quant_config, "mamba_ssm_stochastic_rounding", False),
+        family_provider=family_provider,
     )
 
     return MambaKVCacheParams(
