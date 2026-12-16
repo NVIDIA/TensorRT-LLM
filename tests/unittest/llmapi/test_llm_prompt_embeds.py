@@ -571,6 +571,7 @@ def test_generation_first_first_token_logprobs(
     assert output.token_ids == expected.token_ids
     assert len(output.logprobs) == len(expected.logprobs) == max_tokens
     for got, want in zip(output.logprobs, expected.logprobs):
+        assert isinstance(got, dict) and isinstance(want, dict)
         assert list(got) == list(want)
         for token, logprob in want.items():
             assert got[token].rank == logprob.rank

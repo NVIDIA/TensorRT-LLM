@@ -33,6 +33,9 @@ l0_cpu:
   - disaggregated/test_server_start_timeout.py::test_start_etcd_rejects_foreign_health_endpoint
   - disaggregated/test_server_start_timeout.py::test_wait_for_disagg_server_ready_fails_fast_on_exited_process
   - disaggregated/test_server_start_timeout.py::test_terminate_kills_process_group
+  - disaggregated/test_server_start_timeout.py::test_terminate_reaps_workers_when_session_lookup_fails
+  - disaggregated/test_server_start_timeout.py::test_list_process_sid_skips_unreadable_uids
+  - disaggregated/test_server_start_timeout.py::test_stop_session_children_across_process_groups
   - disaggregated/test_server_start_timeout.py::test_shared_startup_deadline_carries_remaining_budget_across_phases
   - disaggregated/test_server_start_timeout.py::test_shared_startup_deadline_expires_at_budget_and_runs_teardown
   - disaggregated/test_server_start_timeout.py::test_poll_disagg_server_caps_final_probe_and_wait_for_port_released_honors_timeout
@@ -130,10 +133,7 @@ l0_cpu:
   - unittest/_torch/modules
   - unittest/_torch/moe
   - unittest/_torch/multimodal
-  - unittest/_torch/speculative/hw_agnostic
-  - unittest/_torch/speculative/test_device_window_sampling_layout.py
-  # l0_h100 selects with -m "not cpu_only", so this entry is what runs it.
-  - unittest/_torch/speculative/test_spec_slot_pool_sizing.py
+  - unittest/_torch/speculative
   - unittest/_torch/flashinfer/test_flashinfer_cubin_pool.py
   - unittest/_torch/test_custom_config_registration.py
   - unittest/_torch/test_hf_quant_config.py
@@ -195,6 +195,7 @@ l0_cpu:
   - unittest/executor/test_ipc.py
   - unittest/executor/test_rpc.py
   - unittest/executor/test_multi_frontend_routing.py
+  - unittest/executor/test_proxy_fast_death.py
   - unittest/executor/test_proxy_request_sender.py
   - unittest/executor/test_postprocessor_hook.py
   - unittest/executor/test_event_loop_error_broadcast.py
@@ -258,6 +259,7 @@ l0_cpu:
   - unittest/llmapi/apps/test_chat_template_kwargs_guard.py
   - unittest/llmapi/apps/test_chat_utils.py
   - unittest/llmapi/apps/test_context_length_error.py
+  - unittest/llmapi/apps/test_developer_role.py
   - unittest/llmapi/apps/test_harmony_channel_validation.py
   - unittest/llmapi/apps/test_harmony_parsing.py
   - unittest/llmapi/apps/test_kimi_serve_extensions.py
@@ -461,14 +463,12 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default
   - unittest/_torch/modeling_v2/models/glm5_next/test_glm5_next_routing.py
   - unittest/_torch/modeling_v2/models/glm5_next/test_glm5_next_generic_calls_audit.py
-  # GLM-5.3-Flash targets' cpu_only checks: UNCERTIFIED_GENERIC_CALLS against the sources, text-only
-  # admission hook, and layer-prefix schedule checks.
+  # GLM-5.3-Flash targets' cpu_only checks: UNCERTIFIED_GENERIC_CALLS against the sources, and layer-prefix
+  # schedule checks.
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4/test_glm53_flash_fp8_layer_prefix.py
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_100__default/test_glm53_flash_default_uncertified_generic_calls.py
-  - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_100__default/test_glm53_flash_default_text_only.py
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_100__default/test_glm53_flash_default_layer_prefix.py
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_100__default_mtp_fused/test_glm53_flash_default_mtp_fused_uncertified_generic_calls.py
-  - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_100__default_mtp_fused/test_glm53_flash_default_mtp_fused_text_only.py
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_100__default_mtp_fused/test_glm53_flash_default_mtp_fused_layer_prefix.py
   # Qwen3.8-27B routing, checkpoint mapping, state-pool geometry, cache manager and admission hook
   # use synthetic configs and tensors on the CPU.
@@ -509,6 +509,7 @@ l0_cpu:
   - unittest/_torch/modeling_v2/test_modeling_v2_ci_selection.py
   - unittest/_torch/modeling_v2/test_modeling_v2_e2e_runner.py
   - unittest/_torch/modeling_v2/test_modeling_v2_contracts.py
+  - unittest/_torch/modeling_v2/test_modeling_v2_multimodal.py
   - unittest/_torch/modeling_v2/test_modeling_v2_rank_agreement.py
   - unittest/_torch/modeling_v2/test_modeling_v2_env_scope.py
   - unittest/_torch/modeling_v2/test_modeling_v2_reference_precision.py

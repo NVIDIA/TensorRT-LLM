@@ -610,7 +610,10 @@ def _run_fused_gdn_conv_post_conv(
         ba[:, :num_v_heads],
         torch.randn(num_v_heads, device="cuda") - 2.0,
         torch.randn(num_v_heads, device="cuda") * 0.1,
-        *heads,
+        num_k_heads,
+        head_k_dim,
+        num_v_heads,
+        head_v_dim,
     )
 
     conv_out = _ref_prefill_conv(mixed_qkv, weight, bias, expected_states, *seq_args)

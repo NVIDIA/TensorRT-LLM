@@ -342,6 +342,7 @@ def _accuracy_llm(
                 stop=sampling_params.stop,
                 seed=sampling_params.seed,
             )
+            assert isinstance(response, openai.types.Completion)
             result = Result(
                 id=0,
                 sampling_params=sampling_params,
