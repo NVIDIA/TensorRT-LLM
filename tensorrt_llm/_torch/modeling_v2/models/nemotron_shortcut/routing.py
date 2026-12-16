@@ -84,6 +84,19 @@ def _fits_full_layouts(capability: tuple[int, int]) -> bool:
     )
 
 
+def _allreduce_strategy_name(raw: Any) -> str:
+    if raw is None:
+        return "AUTO"
+    if isinstance(raw, AllReduceStrategy):
+        return raw.name
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        try:
+            return AllReduceStrategy(raw).name
+        except ValueError:
+            return str(raw).upper()
+    return str(raw).upper()
+
+
 @routes(NemotronShortcutTextConfig.causal_lm_architecture, has_builtin=False)
 def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int]) -> type:
     from tensorrt_llm._torch.pyexecutor.model_loader import effective_mamba_ssm_cache_dtype
@@ -310,16 +323,37 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
                     f"Pipeline-parallel LoRA requires a uniform pp_partition matching {expected}."
                 )
     if not mapping.enable_attention_dp and mapping.tp_size > 1:
-        for raw in (
-            getattr(llm_args, "allreduce_strategy", None),
-            getattr(model_config, "allreduce_strategy", None),
-        ):
+        raw_llm = getattr(llm_args, "allreduce_strategy", None)
+        raw_mc = getattr(model_config, "allreduce_strategy", None)
+        for raw in (raw_llm, raw_mc):
             if raw is None:
                 continue
-            name = raw.name if isinstance(raw, AllReduceStrategy) else str(raw).upper()
+            name = _allreduce_strategy_name(raw)
             if name in ("UB", "LOWPRECISION"):
                 raise NoTarget(
                     f"allreduce_strategy={name} is not supported by the direct all-reduce path."
+                )
+        if (
+            compute_capability == (9, 0)
+            and mapping.pp_size == 1
+            and mapping.world_size == 8
+            and mapping.tp_size == 8
+            and not mapping.is_multi_node()
+        ):
+            from tensorrt_llm._torch.distributed.allreduce_helper import (
+                force_all_reduce_deterministic,
+            )
+            from tensorrt_llm._utils import mpi_disabled
+
+            mc_name = _allreduce_strategy_name(raw_mc)
+            effective_ar = mc_name if mc_name != "AUTO" else _allreduce_strategy_name(raw_llm)
+            if (
+                not force_all_reduce_deterministic()
+                and effective_ar not in ("NCCL", "NCCL_SYMMETRIC")
+                and (getattr(llm_args, "orchestrator_type", None) == "ray" or mpi_disabled())
+            ):
+                raise NoTarget(
+                    "Single-node 8-rank SM90 attention-TP requires MPI or allreduce_strategy=NCCL."
                 )
     lb = model_config.moe_load_balancer
     eplb_mode = moe_eplb_mode(model_config)
