@@ -8,6 +8,8 @@ that names the fact that ruled it out: ``auto`` raises ``NoTarget`` because noth
 can build the architecture, and ``require`` raises ``ValueError``.
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -486,6 +488,14 @@ def test_layer_types_that_keep_fewer_keys_than_the_attention_pattern_do_not_matc
             r"mixed_precision_first_n/last_n=\(0, 256\)",
         ),
         (dict(load_format=LoadFormat.DUMMY), "load_format DUMMY"),
+        (
+            dict(sparse_attention_config=SimpleNamespace(algorithm="skip_softmax")),
+            "sparse_attention_config skip_softmax",
+        ),
+        (
+            dict(moe_config=MoeConfig().model_copy(update=dict(load_balancer=object()))),
+            r"moe_config.load_balancer \(unset",
+        ),
     ],
     ids=[
         "attention-backend",
@@ -497,6 +507,8 @@ def test_layer_types_that_keep_fewer_keys_than_the_attention_pattern_do_not_matc
         "kv-connector",
         "mixed-precision-kv",
         "dummy-weights",
+        "sparse-attention",
+        "expert-load-balancer",
     ],
 )
 def test_an_engine_setting_the_modelcore_does_not_read_does_not_match(settings, missed):

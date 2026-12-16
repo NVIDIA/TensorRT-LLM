@@ -305,6 +305,8 @@ def route(
     load_format = str(getattr(llm_args.load_format, "name", llm_args.load_format)).upper()
 
     cold_window = getattr(llm_args.kv_cache_compression_config, "mixed_precision_high_window", None)
+    sparse = model_config.sparse_attention_config or llm_args.sparse_attention_config
+    load_balancer = moe.load_balancer or model_config.moe_load_balancer
 
     # Each requirement of the ModelCore, as what this deployment has and what it would need.
     unmet = [
@@ -416,6 +418,16 @@ def route(
                 "unset: the attention does not copy each step's K/V into the history pages "
                 "(mixed_precision_kv_staging)",
                 cold_window is None,
+            ),
+            (
+                f"sparse_attention_config {getattr(sparse, 'algorithm', None)}",
+                "unset: the attention kernels run dense attention only",
+                sparse is None,
+            ),
+            (
+                "moe_config.load_balancer",
+                "unset: expert load balancing (EPLB) is not implemented",
+                load_balancer is None,
             ),
             (
                 f"load_format {load_format}",
