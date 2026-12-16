@@ -548,6 +548,31 @@ for configuration.
 | V2 op | [TRTLLM-Gen NVFP4 op](../../modeling_v2/catalog/moe/trtllm_gen_nvfp4_moe.py) and [model caller](../../modeling_v2/models/deepseek_v3/r1_0528_nvfp4__sm_10x__default/modeling.py) | Explicit operands, physical validation, independent numerical reference and actual model use |
 | Kernel | [Python kernels](../kernels/), [custom ops](../custom_ops/), [C++ bindings](../../../../cpp/tensorrt_llm/thop/moe/) and [kernels](../../../../cpp/tensorrt_llm/kernels/moe/) | Follow the registration to the launch and the operand reads |
 
+### Native build targets
+
+Backend directories define their CMake targets. Role directories use explicit kernel components.
+`kernels_src` selects their archive members for aggregate consumers.
+`th_common_moe` compiles the Torch registrations; `th_common` contains their object files.
+
+Native source paths in this table are relative to `cpp/tensorrt_llm/`.
+
+| Native source path | Build target |
+|---|---|
+| `kernels/moe/cutlass/` | `moe_gemm_src` and architecture-specific OBJECT libraries |
+| `kernels/moe/trtllmGen/` | `trtllm_gen_fp8_block_scale_moe`, `trtllm_gen_fp8_block_scale_moe_routing` |
+| `kernels/moe/cuteDsl/` | `cute_dsl_src` |
+| `kernels/moe/sm103LowM/` | `moe_sm103_lowm_src`; other architectures use placeholders |
+| `kernels/moe/communication/` | `tllm_kernel_moe_prepare`, `tllm_kernel_moe_communication` |
+| `kernels/moe/loadBalance/` | `tllm_kernel_moe_load_balance`, `moe_dynamic_eplb_src` |
+| `kernels/moe/routing/` | `tllm_kernel_moe_custom_routing` |
+| `kernels/moe/utils/` | `tllm_kernel_moe_prepare` |
+| `thop/moe/` | `th_common_moe` |
+| `runtime/moeLoadBalancer/` | `runtime_src` |
+
+`kernels/cutlass_kernels/CMakeLists.txt` defines the CUTLASS MoE targets.
+Shared headers and mixed kernel directories remain outside `moe/` because other components also use them.
+Read the [kernel build guide](../../../../cpp/tensorrt_llm/kernels/README.md) for source ownership and archive rules.
+
 ### Identity, inheritance, and naming rules
 
 - One concrete class per `provider.technique.kernel_name.quant` identity.
