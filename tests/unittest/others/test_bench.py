@@ -1034,6 +1034,33 @@ def test_model_kwargs_leave_avg_seq_len_unset(tmp_path: Path) -> None:
     assert "avg_seq_len" not in kv_cache_config
 
 
+@pytest.mark.parametrize(
+    "yaml_text,expected_revision",
+    [(None, None), ("revision: abc123\n", "abc123"), ("hf_revision: abc123\n", "abc123")],
+    ids=["unpinned", "revision", "hf_revision"],
+)
+def test_avg_seq_len_reads_the_config_at_the_llm_revision(
+    tmp_path: Path, yaml_text: str | None, expected_revision: str | None
+) -> None:
+    params = {"tp": 1, "pp": 1, "ep": 1, "max_batch_size": 8, "max_num_tokens": 2048}
+    params["modality"] = None
+    if yaml_text is not None:
+        options = tmp_path / "extra_llm_api_options.yaml"
+        options.write_text(yaml_text)
+        params["extra_llm_api_options"] = str(options)
+    metadata = SimpleNamespace(
+        max_isl=300, avg_isl=256, avg_osl=200, avg_sequence_length=456, max_sequence_length=600
+    )
+    with mock.patch(
+        "tensorrt_llm.bench.benchmark.utils.general.load_pretrained_config",
+        return_value=_QWEN3_5_CONFIG,
+    ) as load_config:
+        get_settings(params, metadata, "org/model", None)
+    load_config.assert_called_once_with(
+        "org/model", trust_remote_code=True, revision=expected_revision
+    )
+
+
 def test_hybrid_model_with_pool_ratio_leaves_avg_seq_len_unset(tmp_path: Path) -> None:
     kv_cache_config = _kv_cache_config(
         tmp_path, _QWEN3_5_CONFIG, "kv_cache_config:\n  pool_ratio: [1.0]\n"

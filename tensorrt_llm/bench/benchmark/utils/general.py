@@ -125,12 +125,13 @@ def _default_avg_seq_len(
     pools from ``kv_cache_config.avg_seq_len``. The value is the dataset's
     average sequence length, the ISL plus every turn's OSL, and it is taken
     only when the user configures neither ``avg_seq_len`` nor
-    ``pool_ratio``. It is capped at the ``max_seq_len`` the runtime will
-    use, since KV cache manager v2 rejects a larger value. Mistral-native
-    checkpoints hold no hybrid model, and multimodal datasets have no known
-    input lengths, so neither gets a default. Nor does a YAML that sets
-    ``model_kwargs``, which can change the model's context length after the
-    checkpoint config read here.
+    ``pool_ratio``. The model config is read at the revision the YAML pins,
+    as the LLM loads it. The value is capped at the ``max_seq_len`` the
+    runtime will use, since KV cache manager v2 rejects a larger value.
+    Mistral-native checkpoints hold no hybrid model, and multimodal datasets
+    have no known input lengths, so neither gets a default. Nor does a YAML
+    that sets ``model_kwargs``, which can change the model's context length
+    after the checkpoint config read here.
 
     Returns:
         The default ``avg_seq_len``, or None when no default applies.
@@ -144,8 +145,11 @@ def _default_avg_seq_len(
     avg_seq_len = dataset_metadata.avg_sequence_length
     if avg_seq_len < 1:
         return None
+    # The LLM loads the revision the YAML pins; hf_revision is its alias.
+    revision = llm_args_dict.get("revision", llm_args_dict.get("hf_revision"))
     pretrained_config = load_pretrained_config(checkpoint,
-                                               trust_remote_code=True)
+                                               trust_remote_code=True,
+                                               revision=revision)
     if not _is_hybrid_recurrent_model(pretrained_config):
         return None
     if params.get("modality") is not None:
