@@ -1026,10 +1026,16 @@ def test_autotuner_warmup_hands_pp_cache_off_before_waiting_on_gpu(
     That work ends with the activation send to the next PP rank, which may wait
     for this rank's cache in a tuning op before it posts the receive.
     """
+    from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
+        MEGAMOE_TUNING_OP_PREFIX,
+    )
+    from tensorrt_llm._torch.moe.fused_moe.mega_moe import mega_moe_cute_dsl as mm
+
+    monkeypatch.setattr(mm, "tune_megamoe_adaptive_buckets", Mock(side_effect=AssertionError))
     events: list[str] = []
     monkeypatch.delenv("MEGAMOE_TACTIC_AUTOTUNE", raising=False)
     tuner = SimpleNamespace(
-        post_tune_merge_tactics=lambda **_: events.append("merge"),
+        post_tune_merge_tactics=lambda *, custom_op_prefix: events.append(custom_op_prefix),
         profiling_cache={},
         setup_distributed_state=lambda mapping, dist: None,
         print_profiling_cache=lambda: None,
@@ -1076,7 +1082,7 @@ def test_autotuner_warmup_hands_pp_cache_off_before_waiting_on_gpu(
     warmup._run_autotuner_warmup(resources)
 
     assert events == [
-        "merge",
+        MEGAMOE_TUNING_OP_PREFIX,
         "forward",
         "cache_pp_recv",
         "cache_pp_send",
