@@ -33,7 +33,7 @@ dependencies = [
     "nvidia-nccl-cu13 (>=2.30.7,<=2.32.6)",
     "nccl4py (>=0.4,<=0.5)",
     "transformers (==5.5.4)",
-    "prometheus-client (>=0.26.0,<0.27.0)",
+    "prometheus-client (>=0.27.0,<0.28.0)",
     "prometheus-fastapi-instrumentator (>=8.1.0)",
     "pydantic (>=2.9.1)",
     "pyyaml (>=6.0.1)",
