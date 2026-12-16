@@ -121,7 +121,7 @@ def engine_refusal(llm_args: Optional[Any], spec_config: Optional[Any] = None) -
     return "; ".join(reasons) or None
 
 
-def _fp8_window_refusal(drafter: dict) -> Optional[str]:
+def _fp8_drafter_refusal(drafter: dict, scales: dict) -> Optional[str]:
     """Check Beam's DFlash2 checkpoint before allocating the target or drafter."""
     from types import SimpleNamespace
 
@@ -132,9 +132,12 @@ def _fp8_window_refusal(drafter: dict) -> Optional[str]:
     )
     from tensorrt_llm.llmapi.llm_args import is_lilicorr_checkpoint
 
+    from .full_model_nvfp4__sm_103__tp4.weights import validate_scale_count
+
     count = drafter.get("num_hidden_layers")
     if type(count) is not int or count < 1:
         return "FP8 draft KV needs a positive num_hidden_layers"
+    validate_scale_count(scales, "draft", count)
     config = SimpleNamespace(**drafter)
     arches = drafter.get("architectures") or []
     lilicorr = is_lilicorr_checkpoint(arches, config.dflash_config)
@@ -149,7 +152,7 @@ def _fp8_window_refusal(drafter: dict) -> Optional[str]:
 
 
 def checkpoint_refusal(
-    pretrained_config: Any, spec_config: Optional[Any], *, fp8: bool
+    pretrained_config: Any, spec_config: Optional[Any], *, scales: dict | None
 ) -> Optional[str]:
     """Why the target's construction would refuse this checkpoint or its drafter, or None.
 
@@ -170,8 +173,8 @@ def checkpoint_refusal(
             if layers is None:
                 layers = (drafter.get("dflash_config") or {}).get("target_layer_ids")
             layout.check_drafter_config(drafter, config, layers)
-            if fp8:
-                return _fp8_window_refusal(drafter)
+            if scales is not None:
+                return _fp8_drafter_refusal(drafter, scales)
     except (ValueError, NotImplementedError) as exc:
         return str(exc)
     return None
@@ -248,7 +251,7 @@ def route(
             validate_scale_selection(table, fp8=fp8, has_drafter=spec_config is not None)
         except ValueError as exc:
             raise NoTarget(str(exc)) from exc
-        refusal = checkpoint_refusal(pretrained_config, spec_config, fp8=fp8)
+        refusal = checkpoint_refusal(pretrained_config, spec_config, scales=table)
         if refusal is None:
             from .full_model_nvfp4__sm_103__tp4.modeling import ModelingV2BeamFullModelNvfp4Sm103Tp4
 

@@ -97,6 +97,13 @@ def resolve_kv_cache_scales(configured_path: Optional[str]) -> Optional[dict]:
         raise ValueError(f"{setting}={path!r}: {e}") from e
 
 
+def validate_scale_count(table: dict, section: str, expected: int) -> None:
+    """Check the scale count against the model, independent of the JSON layer count."""
+    actual = len(table[section])
+    if actual != expected:
+        raise ValueError(f"FP8 {section} KV cache needs {expected} per-layer scales, got {actual}")
+
+
 def validate_scale_selection(table: Optional[dict], *, fp8: bool, has_drafter: bool) -> None:
     """Validate deployment inputs before allocation and again after all ranks agree."""
     if table is None:
@@ -115,6 +122,7 @@ def validate_scale_selection(table: Optional[dict], *, fp8: bool, has_drafter: b
         )
     if not table.get("target"):
         raise ValueError("the FP8 KV-cache scale table has no 'target' section")
+    validate_scale_count(table, "target", SUPPORTED_CONFIG["num_hidden_layers"])
     if has_drafter and not table.get("draft"):
         raise ValueError(
             f"{table.get('source')}: the KV-cache scale table has no 'draft' section for the "
