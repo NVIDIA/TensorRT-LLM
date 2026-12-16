@@ -30,8 +30,9 @@ the two paths are interchangeable step by step. Kernels: ``shared_prefix_fa4``,
 ``shared_prefix_triton``.
 
 Scope: generation-only batches with a linear draft (``q_len = 1 + K`` tokens per row, ``q_len >=
-MIN_Q_LEN``) of a dense GQA/MHA model on SM90 or SM100, bf16 paged KV cache of KV cache manager V2, no
-sliding window, sinks, custom masks, beam search or tree drafts. Every other batch is declined and
+MIN_Q_LEN``) of a dense GQA/MHA model on SM90 and SM100 (FlashAttention-4) or SM80 and newer
+(Triton, validated on SM120), bf16 paged KV cache of KV cache manager V2, no sliding window,
+sinks, custom masks, beam search or tree drafts. Every other batch is declined and
 the regular kernel runs. The draft layers run on the same metadata with the draft KV manager
 swapped in. With the Triton kernels, their single-token steps take the shared path when the draft
 layer has the target's attention shape and the rows of a prompt share leading pages of the draft

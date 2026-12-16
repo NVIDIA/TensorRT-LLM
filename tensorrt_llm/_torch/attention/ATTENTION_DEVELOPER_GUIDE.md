@@ -1016,8 +1016,8 @@ remaining decode batches through FlashAttention-4 as well
   by grouping rows that share leading KV pages, and attends each group's shared pages once.
   `_kernel_backend` picks the kernels from the GPU, head size and data type:
   `fmha/shared_prefix_fa4.py` (FlashAttention-4, SM90 and SM100) where they run, otherwise
-  `fmha/shared_prefix_triton.py` (Triton paged attention for any GPU with bf16 tensor cores,
-  split-KV for the shared prefix and none for a sample's own tokens). Only the Triton kernels
+  `fmha/shared_prefix_triton.py` (Triton paged attention for GPUs with bf16 tensor cores,
+  validated on SM120; split-KV for the shared prefix and none for a sample's own tokens). Only the Triton kernels
   plan the one-model EAGLE-3 draft layer (`_plan_draft_buffers`, from the draft KV cache
   manager's own block table).
 

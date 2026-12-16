@@ -21,11 +21,11 @@ This feature is a prototype: its settings and metrics may change.
 
 ## Support
 
-- H100 (SM90) and GB200/B200 (SM100) GPUs run FlashAttention-4 kernels. Other NVIDIA GPUs with bf16
-  tensor cores (SM80 and newer, such as RTX PRO 6000 Blackwell, SM120) run a Triton paged-attention
-  kernel, with split-KV for the shared prefix and none for each sample's own tokens. The kernel
-  is chosen automatically from the GPU, the head size and the data type: FlashAttention-4 where
-  it supports them, the Triton kernel otherwise.
+- H100 (SM90) and GB200/B200 (SM100) GPUs run FlashAttention-4 kernels. RTX PRO 6000 Blackwell
+  (SM120) runs a Triton paged-attention kernel, with split-KV for the shared prefix. The kernel
+  is chosen automatically from the GPU, the head size and the data type.
+- The speed-up is measured on RTX PRO 6000 Blackwell (SM120). The Triton kernel also accepts other
+  GPUs with bf16 tensor cores (SM80 and newer). These GPUs are not validated.
 - PyTorch backend, KV cache manager V2 (`use_kv_cache_manager_v2: true`), KV cache block
   reuse, bf16 KV cache.
 - Dense MHA/GQA models with head size 64 or 128 and no sliding window, such as Qwen2 and Qwen3.
@@ -40,10 +40,9 @@ This feature is a prototype: its settings and metrics may change.
 
 The Triton kernel has no split-KV for the tokens a sample attends on its own. Samples without a
 group to share with, and the samples of a CUDA graph step in which nothing shares, attend their
-whole KV cache in one program per query head, where the regular decode kernels split it. This
-cost has only been measured on RTX PRO 6000 Blackwell, at the batch sizes of the benchmarks that
-accompany the feature; on other GPUs without FlashAttention-4, compare against the regular
-kernels for long sequences at small batch sizes before enabling the library.
+whole KV cache in one program per query head, where the regular decode kernels split it. On
+other GPUs without FlashAttention-4, compare against the regular kernels for long sequences at
+small batch sizes before you enable the library.
 
 ## Usage
 
