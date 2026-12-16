@@ -1333,6 +1333,23 @@ NixlTransferAgent::NixlTransferAgent(BaseAgentConfig const& config)
     // Bring up bounce v2 now, if enabled, so its shared arena is registered before any peer fetches
     // our metadata. This is a no-op when bounce is disabled or not built.
     maybeInitBounce(config.agentBufferSizeMb, config.bounceParams);
+    maybeInitDirectPeerCopy(config.directPeerCopy);
+}
+
+void NixlTransferAgent::maybeInitDirectPeerCopy(DirectPeerCopyConfig const& config)
+{
+    if (!config.enable)
+    {
+        return;
+    }
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess)
+    {
+        TLLM_LOG_WARNING("NixlTransferAgent(%s): cudaGetDevice failed; direct peer copy is off", mName.c_str());
+        return;
+    }
+    // create() logs why when it returns nullptr; the agent then behaves as without direct peer copy.
+    mDirectPeerCopy = direct::DirectPeerCopy::create(config, mName, device);
 }
 
 std::string NixlTransferAgent::normalizeBackend(std::string const& backend)
@@ -1465,12 +1482,24 @@ void NixlTransferAgent::registerMemory(RegisterDescs const& descs)
     TLLM_CHECK(status == NIXL_SUCCESS);
     lock.unlock();
     mRegisteredVram.add(descs);
+    if (mDirectPeerCopy)
+    {
+        mDirectPeerCopy->onRegisterMemory(descs);
+    }
 }
 
 void NixlTransferAgent::deregisterMemory(RegisterDescs const& descs)
 {
     TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::deregisterMemory called after shutdown");
     std::lock_guard<std::mutex> registration(mRegistrationMutex);
+    // Waits, bounded and without mLock, for the direct copies that read this memory.
+    if (mDirectPeerCopy && !mDirectPeerCopy->onDeregisterMemory(descs))
+    {
+        TLLM_LOG_ERROR(
+            "NixlTransferAgent(%s): direct peer copies that read the deregistered memory did not finish in time; NIXL "
+            "deregisters the memory while a copy can still read it",
+            mName.c_str());
+    }
     mRegisteredVram.remove(descs);
     std::unique_lock<std::shared_mutex> lock(mLock);
     TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::deregisterMemory called after shutdown");
@@ -1505,10 +1534,21 @@ void NixlTransferAgent::loadRemoteAgent(std::string const& name, AgentDesc const
     TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::loadRemoteAgent called after shutdown");
     nixl_status_t status;
     std::string remoteName;
-    status = mRawAgent->loadRemoteMD(agentDesc.getBackendAgentDesc(), remoteName);
+    {
+        // The background import of direct peer copy pauses while NIXL imports the memory of this peer.
+        auto const remoteLoad = mDirectPeerCopy ? mDirectPeerCopy->remoteLoadScope() : nullptr;
+        status = mRawAgent->loadRemoteMD(agentDesc.getBackendAgentDesc(), remoteName);
+    }
     TLLM_CHECK(status == NIXL_SUCCESS);
     TLLM_CHECK_WITH_INFO(
         name == remoteName, "loadRemoteAgent gets error agent name: %s != %s", name.c_str(), remoteName.c_str());
+    if (mDirectPeerCopy)
+    {
+        // Right after NIXL accepted the new metadata, so a later failure in this call cannot leave direct peer copy
+        // on the previous export. An empty export means the peer has no direct path; changed regions are retired
+        // before this returns.
+        mDirectPeerCopy->onLoadRemoteAgent(name, agentDesc.getDirectPeerCopyExport());
+    }
 #ifdef TLLM_BOUNCE_V2
     // Validate the peer's bounce capability handshake from AgentDesc and register its control
     // channel. Only peers with the same wire version, control kind, effective maxChunkSizeBytes and
@@ -1585,7 +1625,9 @@ AgentDesc NixlTransferAgent::getLocalAgentDesc()
         bounceHandshake = mBounce->transport->localHandshakeBlob();
     }
 #endif
-    return AgentDesc{nixlBlob, std::move(regions), std::move(bounceHandshake), std::move(dramRegions)};
+    std::string directPeerCopyExport = mDirectPeerCopy ? mDirectPeerCopy->localExport() : std::string{};
+    return AgentDesc{nixlBlob, std::move(regions), std::move(bounceHandshake), std::move(dramRegions),
+        std::move(directPeerCopyExport)};
 }
 
 void NixlTransferAgent::invalidateRemoteAgent(std::string const& name)
@@ -1595,6 +1637,10 @@ void NixlTransferAgent::invalidateRemoteAgent(std::string const& name)
     {
         // shutdown() already cleaned everything; treat as no-op for late callers.
         return;
+    }
+    if (mDirectPeerCopy)
+    {
+        mDirectPeerCopy->onInvalidateRemoteAgent(name);
     }
     // Clean up remote region info before invalidating the remote agent.
     mRemoteVramRegionInfo.erase(name);
@@ -1630,6 +1676,16 @@ bool NixlTransferAgent::peerSupportsBounce(std::string const& name) const
     TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::submitTransferRequests called after shutdown");
     std::shared_lock<std::shared_mutex> lock(mLock);
     TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::submitTransferRequests called after shutdown");
+
+    // Direct peer copy first, then bounce, then NIXL. A non-null status owns the request: it never also goes
+    // elsewhere, also when its copy fails.
+    if (mDirectPeerCopy)
+    {
+        if (auto status = mDirectPeerCopy->trySubmit(request))
+        {
+            return status;
+        }
+    }
 
 #ifdef TLLM_BOUNCE_V2
     // Bounce fast path for many-small-desc VRAM writes (opt-in). Falls through to the standard
@@ -1875,6 +1931,28 @@ void NixlTransferAgent::shutdown() noexcept
     }
     TLLM_LOG_DEBUG("NixlTransferAgent::shutdown");
 
+    // Direct copies read the local KV memory and write mapped peer memory: prove them complete before any of it goes.
+    if (mDirectPeerCopy)
+    {
+        bool quiesced = false;
+        try
+        {
+            quiesced = mDirectPeerCopy->shutdown(kDirectPeerCopyShutdownTimeout);
+        }
+        catch (std::exception const& e)
+        {
+            TLLM_LOG_ERROR("NixlTransferAgent(%s): direct peer copy shutdown threw: %s", mName.c_str(), e.what());
+        }
+        if (!quiesced)
+        {
+            TLLM_LOG_ERROR(
+                "NixlTransferAgent(%s): direct peer copies are not proven complete; their peer mappings stay in place. "
+                "The caller must not free the local memory they read (the Python transceiver frees it when "
+                "prepare_shutdown's quiesce fails, which it logs).",
+                mName.c_str());
+        }
+    }
+
 #ifdef TLLM_BOUNCE_V2
     // Stop the bounce transport first: its IO/scatter threads poll mRawAgent (getXferStatus),
     // so they must be joined before the agent is torn down. Failing pending futures here means
@@ -1941,6 +2019,30 @@ NixlTransferAgent::~NixlTransferAgent()
 {
     TLLM_LOG_DEBUG("NixlTransferAgent::~NixlTransferAgent");
     shutdown();
+    if (mDirectPeerCopy && !mDirectPeerCopy->isQuiesced())
+    {
+        // A copy may still use its mappings and streams: keep the transport alive for the rest of the process.
+        static_cast<void>(mDirectPeerCopy.release());
+    }
+}
+
+bool NixlTransferAgent::quiesceDirectPeerCopy(int64_t timeoutMs)
+{
+    if (!mDirectPeerCopy)
+    {
+        return true;
+    }
+    return mDirectPeerCopy->quiesce(std::chrono::milliseconds(std::max<int64_t>(0, timeoutMs)));
+}
+
+direct::DirectPeerCopyStats NixlTransferAgent::getDirectPeerCopyStats() const
+{
+    return mDirectPeerCopy ? mDirectPeerCopy->stats() : direct::DirectPeerCopyStats{};
+}
+
+bool NixlTransferAgent::isDirectPeerCopyPeerReady(std::string const& name) const
+{
+    return mDirectPeerCopy && mDirectPeerCopy->peerReady(name);
 }
 
 NixlLoopbackAgent::NixlLoopbackAgent(BaseAgentConfig const& config)

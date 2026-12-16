@@ -23,6 +23,7 @@
 
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
+#include <nanobind/stl/map.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/tuple.h>
@@ -154,7 +155,13 @@ NB_MODULE(tensorrt_llm_transfer_agent_binding, m)
                 std::string str(data.c_str(), data.size());
                 return kvc::AgentDesc::deserialize(str);
             },
-            nb::arg("data"));
+            nb::arg("data"))
+        .def_prop_ro("direct_peer_copy_export",
+            [](kvc::AgentDesc const& self)
+            {
+                auto const& exported = self.getDirectPeerCopyExport();
+                return nb::bytes(exported.data(), exported.size());
+            });
 
     // TransferRequest class
     //
@@ -201,6 +208,30 @@ NB_MODULE(tensorrt_llm_transfer_agent_binding, m)
         // the Python transceiver's error log reads.
         .def("get_last_status_str", &kvc::TransferStatus::getLastStatusStr);
 
+    nb::enum_<kvc::DirectPeerCopyMethod>(m, "DirectPeerCopyMethod")
+        .value("AUTO", kvc::DirectPeerCopyMethod::kAUTO)
+        .value("COPY_ENGINE", kvc::DirectPeerCopyMethod::kCOPY_ENGINE)
+        .value("SM_KERNEL", kvc::DirectPeerCopyMethod::kSM_KERNEL);
+
+    nb::class_<kvc::DirectPeerCopyConfig>(m, "DirectPeerCopyConfig")
+        .def(
+            "__init__",
+            [](kvc::DirectPeerCopyConfig* self, bool enable, kvc::DirectPeerCopyMethod copyMethod,
+                uint64_t copyEngineMinBytes, uint32_t smKernelMaxCtas, double idleUnmapTimeoutS) {
+                new (self) kvc::DirectPeerCopyConfig{
+                    enable, copyMethod, copyEngineMinBytes, smKernelMaxCtas, idleUnmapTimeoutS};
+            },
+            nb::arg("enable") = kvc::DirectPeerCopyConfig{}.enable,
+            nb::arg("copy_method") = kvc::DirectPeerCopyConfig{}.copyMethod,
+            nb::arg("copy_engine_min_bytes") = kvc::DirectPeerCopyConfig{}.copyEngineMinBytes,
+            nb::arg("sm_kernel_max_ctas") = kvc::DirectPeerCopyConfig{}.smKernelMaxCtas,
+            nb::arg("idle_unmap_timeout_s") = kvc::DirectPeerCopyConfig{}.idleUnmapTimeoutS)
+        .def_rw("enable", &kvc::DirectPeerCopyConfig::enable)
+        .def_rw("copy_method", &kvc::DirectPeerCopyConfig::copyMethod)
+        .def_rw("copy_engine_min_bytes", &kvc::DirectPeerCopyConfig::copyEngineMinBytes)
+        .def_rw("sm_kernel_max_ctas", &kvc::DirectPeerCopyConfig::smKernelMaxCtas)
+        .def_rw("idle_unmap_timeout_s", &kvc::DirectPeerCopyConfig::idleUnmapTimeoutS);
+
     // BaseAgentConfig struct
     nb::class_<kvc::BaseAgentConfig>(m, "BaseAgentConfig")
         .def(nb::init<>())
@@ -211,11 +242,13 @@ NB_MODULE(tensorrt_llm_transfer_agent_binding, m)
                 std::unordered_map<std::string, std::string> backend_params, std::optional<int> rank,
                 std::optional<int> world_size, size_t agent_buffer_size_mb,
                 std::unordered_map<std::string, std::string> bounce_params, uint64_t progress_thread_delay_us,
-                uint32_t num_workers, bool enable_numa_affinity, std::optional<int> numa_node)
+                uint32_t num_workers, bool enable_numa_affinity, std::optional<int> numa_node,
+                kvc::DirectPeerCopyConfig direct_peer_copy)
             {
                 new (self) kvc::BaseAgentConfig{std::move(name), use_prog_thread, multi_thread, use_listen_thread,
                     enable_telemetry, std::move(backend_params), rank, world_size, agent_buffer_size_mb,
-                    std::move(bounce_params), progress_thread_delay_us, num_workers, enable_numa_affinity, numa_node};
+                    std::move(bounce_params), progress_thread_delay_us, num_workers, enable_numa_affinity, numa_node,
+                    direct_peer_copy};
             },
             nb::arg("name"), nb::arg("use_prog_thread") = true, nb::arg("multi_thread") = false,
             nb::arg("use_listen_thread") = false, nb::arg("enable_telemetry") = false,
@@ -223,7 +256,8 @@ NB_MODULE(tensorrt_llm_transfer_agent_binding, m)
             nb::arg("world_size") = std::nullopt, nb::arg("agent_buffer_size_mb") = 0,
             nb::arg("bounce_params") = std::unordered_map<std::string, std::string>{},
             nb::arg("progress_thread_delay_us") = 0, nb::arg("num_workers") = 0,
-            nb::arg("enable_numa_affinity") = false, nb::arg("numa_node") = std::nullopt)
+            nb::arg("enable_numa_affinity") = false, nb::arg("numa_node") = std::nullopt,
+            nb::arg("direct_peer_copy") = kvc::DirectPeerCopyConfig{})
         .def_rw("name", &kvc::BaseAgentConfig::mName)
         .def_rw("use_prog_thread", &kvc::BaseAgentConfig::useProgThread)
         .def_rw("multi_thread", &kvc::BaseAgentConfig::multiThread)
@@ -237,7 +271,8 @@ NB_MODULE(tensorrt_llm_transfer_agent_binding, m)
         .def_rw("progress_thread_delay_us", &kvc::BaseAgentConfig::progressThreadDelayUs)
         .def_rw("num_workers", &kvc::BaseAgentConfig::numWorkers)
         .def_rw("enable_numa_affinity", &kvc::BaseAgentConfig::enableNumaAffinity)
-        .def_rw("numa_node", &kvc::BaseAgentConfig::numaNode);
+        .def_rw("numa_node", &kvc::BaseAgentConfig::numaNode)
+        .def_rw("direct_peer_copy", &kvc::BaseAgentConfig::directPeerCopy);
 
     // BaseTransferAgent class (abstract base)
     // All transfer-engine operations release the GIL: they may block on NIXL /
@@ -348,7 +383,48 @@ NB_MODULE(tensorrt_llm_transfer_agent_binding, m)
         .def_prop_ro("numa_node", &kvc::NixlTransferAgent::getNumaNode)
         .def_prop_ro("last_submitted_desc_count", &kvc::NixlTransferAgent::getLastSubmittedDescCount,
             "Test observability hook: descriptor count passed to postXferRequest by the most recent "
-            "submit_transfer_requests call (single per-agent slot, not meaningful under concurrent submits).");
+            "submit_transfer_requests call (single per-agent slot, not meaningful under concurrent submits).")
+        // Direct peer copy. Every entry releases the GIL.
+        .def_prop_ro("direct_peer_copy_enabled",
+            [](kvc::NixlTransferAgent const& self)
+            {
+                nb::gil_scoped_release release;
+                return self.isDirectPeerCopyEnabled();
+            })
+        .def_prop_ro(
+            "direct_peer_copy_quiesced",
+            [](kvc::NixlTransferAgent const& self)
+            {
+                nb::gil_scoped_release release;
+                return self.isDirectPeerCopyQuiesced();
+            },
+            "Test observability hook: True when direct peer copy is off, or when the last quiesce or shutdown proved "
+            "every direct copy complete.")
+        .def("direct_peer_copy_quiesce", &kvc::NixlTransferAgent::quiesceDirectPeerCopy, nb::arg("timeout_ms"),
+            nb::call_guard<nb::gil_scoped_release>())
+        .def("direct_peer_copy_peer_ready", &kvc::NixlTransferAgent::isDirectPeerCopyPeerReady, nb::arg("name"),
+            nb::call_guard<nb::gil_scoped_release>(),
+            "Test observability hook: True when direct peer copy has mapped every region that the peer exports.")
+        .def("direct_peer_copy_stats",
+            [](kvc::NixlTransferAgent const& self)
+            {
+                kvc::direct::DirectPeerCopyStats stats;
+                {
+                    nb::gil_scoped_release release;
+                    stats = self.getDirectPeerCopyStats();
+                }
+                nb::dict out;
+                out["sm_kernel_submits"] = stats.smKernelSubmits;
+                out["sm_kernel_bytes"] = stats.smKernelBytes;
+                out["copy_engine_submits"] = stats.copyEngineSubmits;
+                out["copy_engine_bytes"] = stats.copyEngineBytes;
+                out["fallbacks"] = stats.fallbacks;
+                out["import_failures"] = stats.importFailures;
+                out["mapped_peers"] = stats.mappedPeers;
+                out["mapped_bytes"] = stats.mappedBytes;
+                out["pending_unmaps"] = stats.pendingUnmaps;
+                return out;
+            });
 #endif
 
     // NOTE: MooncakeTransferAgent/MooncakeTransferStatus class bindings are intentionally

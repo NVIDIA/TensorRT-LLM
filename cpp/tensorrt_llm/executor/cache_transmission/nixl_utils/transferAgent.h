@@ -18,10 +18,12 @@
 #pragma once
 
 #include "nixl.h"
+#include "tensorrt_llm/executor/cache_transmission/nixl_utils/direct/directPeerCopy.h"
 #include "tensorrt_llm/executor/cache_transmission/nixl_utils/registeredVram.h"
 #include "tensorrt_llm/executor/transferAgent.h"
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -251,6 +253,32 @@ public:
         return mLastSubmittedDescCount.load(std::memory_order_relaxed);
     }
 
+    /// How long shutdown() waits for in-flight direct peer copies.
+    static constexpr std::chrono::milliseconds kDirectPeerCopyShutdownTimeout{5000};
+
+    [[nodiscard]] bool isDirectPeerCopyEnabled() const noexcept
+    {
+        return mDirectPeerCopy != nullptr;
+    }
+
+    /// Test observability hook: true when direct peer copy is off, or when the last quiesce or shutdown proved every
+    /// direct copy complete.
+    [[nodiscard]] bool isDirectPeerCopyQuiesced() const
+    {
+        return mDirectPeerCopy == nullptr || mDirectPeerCopy->isQuiesced();
+    }
+
+    /// Stop direct peer copy for good and wait up to `timeoutMs` for the copies in flight; unmap nothing. Later
+    /// requests use bounce or NIXL. Call it once, at shutdown, before the local KV memory is freed. True when direct
+    /// peer copy is off or every copy is proven complete.
+    [[nodiscard]] bool quiesceDirectPeerCopy(int64_t timeoutMs);
+
+    /// Direct peer copy counters (all zero when it is off).
+    [[nodiscard]] direct::DirectPeerCopyStats getDirectPeerCopyStats() const;
+
+    /// Test observability hook: true when direct peer copy has mapped every region that `name` exports.
+    [[nodiscard]] bool isDirectPeerCopyPeerReady(std::string const& name) const;
+
 private:
     /// Counts requests admitted by shouldUseBounce (see getBounceSubmitCount).
     std::atomic<std::uint64_t> mBounceSubmitCount{0};
@@ -308,6 +336,13 @@ private:
     /// unless enabled & built; when null the agent behaves exactly as before. See the design overview
     /// at the top of bounce/BounceTransport.h.
     std::unique_ptr<bounce::NixlBounceState> mBounce;
+
+    /// Direct peer copy (opt-in via BaseAgentConfig::directPeerCopy). Null when off or unavailable; the agent then
+    /// behaves exactly as without it. Requests try it before bounce and NIXL.
+    std::unique_ptr<direct::DirectPeerCopy> mDirectPeerCopy;
+
+    /// Create mDirectPeerCopy when the configuration enables it.
+    void maybeInitDirectPeerCopy(DirectPeerCopyConfig const& config);
 
     /// Lazily create the bounce transport (ctor, before any metadata exchange) when enabled.
     /// @param agentBufferSizeMb bounce buffer size in MiB from BaseAgentConfig; 0 keeps bounce disabled.
