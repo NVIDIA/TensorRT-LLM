@@ -1510,8 +1510,18 @@ class TestExtensionHooks:
         assert deepseek_v41.serialize_tool_with_resources(parameterless, hf_res) == (
             generic.serialize_tool(parameterless)
         )
-        assert deepseek_v41.serialize_tool_with_resources(namespaced, hf_res) == (
-            generic.serialize_tool(namespaced)
+        assert deepseek_v41.serialize_tool_with_resources(namespaced, hf_res) == {
+            "type": "function",
+            "namespace": {"name": "multi_agent_v1", "description": "Sub-agents."},
+            "function": {
+                "name": "spawn_agent",
+                "description": None,
+                "parameters": {"type": "object", "properties": {}},
+            },
+        }
+        colon_namespaced = self._namespaced_tool(namespace="a::b", name="tool")
+        assert deepseek_v41.serialize_tool_with_resources(colon_namespaced, hf_res) == (
+            generic.serialize_tool(colon_namespaced)
         )
 
     def test_deepseek_v41_renders_parameterless_tool_with_hf_chat_template(
@@ -1522,9 +1532,12 @@ class TestExtensionHooks:
         from .render_helpers import byte_level_tokenizer, resources
 
         template = (
-            "{% for tool in tools %}{{ tool.function.name }}:"
+            "{% for tool in tools %}"
+            "{% if tool.namespace is defined %}{{ tool.namespace.name }}:"
+            "{{ tool.namespace.description | tojson }}:{% endif %}"
+            "{{ tool.function.name }}:"
             "{{ tool.function.description | tojson }}:"
-            "{{ tool.function.parameters | tojson }}{% endfor %}"
+            "{{ tool.function.parameters | tojson }}|{% endfor %}"
         )
         res = resources(
             byte_level_tokenizer(template),
@@ -1532,11 +1545,14 @@ class TestExtensionHooks:
             extension=deepseek_v41,
             default_chat_template=template,
         )
+        namespaced = self._namespaced_tool(namespace_description=None)
+        namespaced.function.parameters = None
         request = _chat_request(tools=[{"type": "function", "function": {"name": "noop"}}])
+        request.tools.append(namespaced)
 
         rendered = render_chat(request, res)
 
-        assert rendered.text == "noop:null:null"
+        assert rendered.text == "noop:null:null|multi_agent_v1:null:spawn_agent:null:null|"
 
 
 @pytest.mark.parametrize(

@@ -41,11 +41,26 @@ class DeepseekV41ServingExtension(ServingExtension):
 
         When serving with a Hugging Face tokenizer and ``--chat_template``, fall back
         to the generic Jinja-safe dump that preserves ``parameters`` and ``description``
-        keys and keeps namespaced tools flattened.
+        keys while keeping the DeepSeek namespace shape for namespaced tools.
         """
         if renders_with_deepseek_v41_encoder(res):
             return self.serialize_tool(tool)
-        return super().serialize_tool(tool)
+        dumped = super().serialize_tool(tool)
+        if not isinstance(tool, NamespacedFunctionToolParam):
+            return dumped
+        if "::" in tool.namespace or "::" in tool.declared_name:
+            return dumped
+        function = dumped["function"]
+        function["name"] = tool.declared_name
+        function["description"] = tool.declared_description
+        return {
+            "type": dumped["type"],
+            "namespace": {
+                "name": tool.namespace,
+                "description": tool.namespace_description,
+            },
+            "function": function,
+        }
 
     def serialize_tool(self, tool) -> Dict[str, Any]:
         """Dump a tool with only the fields the client set, a namespaced one with its namespace.
