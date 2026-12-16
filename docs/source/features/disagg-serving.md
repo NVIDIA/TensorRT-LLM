@@ -221,7 +221,7 @@ Security notes:
 
 #### Direct peer copy (Python transceiver)
 
-`direct_peer_copy` (prototype) lets the C++ NIXL agent copy KV cache directly into the KV pool of a peer GPU. The writing rank maps the peer's KV pool into its own address space. Then it writes each request with one SM kernel launch or one batched copy-engine submission. Standard NIXL issues one copy for each KV fragment, so direct peer copy is much faster when the fragments are small, for example when context and generation split attention heads differently.
+`direct_peer_copy` (prototype) lets the C++ NIXL agent copy KV cache directly into the KV pool of a peer GPU. The writing rank maps the peer's KV pool into its own address space. Then it writes each request with a few SM kernel launches or copy-engine batch calls. One launch copies up to 1,536 units of at most 32 KiB, and one batch call copies up to 8,192 segments. Standard NIXL issues one copy for each KV fragment, so direct peer copy is much faster when the fragments are small, for example when context and generation split attention heads differently.
 
 Direct peer copy applies only when the two GPUs can map each other's memory:
 
@@ -246,7 +246,7 @@ cache_transceiver_config:
 - `enable` (default `null`): `true` turns on direct peer copy, `false` turns it off, and `null` uses the default of the model. The default is on only for MiniMax-M3.1-Flash NVFP4 on SM107 (the DEP and DEP2CTX targets). Set it on both the context and the generation servers. Each side exports its KV pool, and the writing side maps the pools of its peers.
 - `copy_method` (default `auto`): `auto` selects the copy method for each request. A request whose average descriptor size, after adjacent descriptors are merged, is at least `copy_engine_min_bytes` uses the copy engine. A smaller request uses the SM kernel. `copy_engine` and `sm_kernel` use only that method.
 - `copy_engine_min_bytes` (default `128KiB`): the copy-method threshold of `auto`. It accepts an integer or a string with a binary unit, such as `64KiB` or `1MiB`. `KB` and `KiB` both mean 1024 bytes. Set it only with `copy_method: auto`.
-- `sm_kernel_max_ctas` (default `null`): the maximum number of CTAs that the SM kernel uses in this process. Each CTA usually occupies one SM. `null` uses 8 CTAs. On GB200/GB300 they write about 400 GB/s and slow a concurrent GEMM by about 3%. Set a larger value for more bandwidth at a larger cost to compute. Do not set it with `copy_method: copy_engine`.
+- `sm_kernel_max_ctas` (default `null`): the maximum number of CTAs that the SM kernel of a transfer agent uses at a time. Each rank has one transfer agent. Each CTA usually occupies one SM. `null` uses 8 CTAs. On GB200/GB300 they write about 400 GB/s and slow a concurrent GEMM by about 3%. Set a larger value for more bandwidth at a larger cost to compute. Do not set it with `copy_method: copy_engine`.
 - `idle_unmap_timeout_s` (default `300`, at most one year): the writing side unmaps a peer's KV pool when no copy used it for this many seconds. This releases the GPU memory of a peer that stopped without notice. The next copy to that peer maps it again.
 
 Direct peer copy requires the Python transceiver with the C++ NIXL agent. The C++ transceiver ignores it. The pure-Python NIXL agent ignores it with a warning. When a generation rank shuts down, the context ranks release their mappings of its KV pool after their last write to it (see above).

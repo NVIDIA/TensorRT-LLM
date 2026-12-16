@@ -261,9 +261,9 @@ public:
         return mDirectPeerCopy != nullptr;
     }
 
-    /// Stop direct peer copy for good and wait up to `timeoutMs` for the copies in flight. Later requests use bounce
-    /// or NIXL. Call it at shutdown, before the local KV memory is freed. True when direct peer copy is off or every
-    /// copy is proven complete.
+    /// Stop direct peer copy for good: later requests use bounce or NIXL, and the POSIX_FD handle server stops. Then
+    /// wait up to `timeoutMs` for the copies in flight. When they are proven complete, unmap every peer and return
+    /// true. Also true when direct peer copy is off. Call it at shutdown, before the local KV memory is freed.
     [[nodiscard]] bool quiesceDirectPeerCopy(int64_t timeoutMs);
 
     /// Direct peer copy counters (all zero when it is off).

@@ -710,15 +710,26 @@ std::unique_ptr<TransferStatus> DirectPeerCopy::submitLocked(
         return nullptr;
     }
     CUstream const stream = kernel ? mStreams[0] : mStreams[1 + mNextCopyEngineStream++ % (kStreams - 1)];
-    // From the first stream operation on, part of the write can run, so nothing may throw: the status reports a
-    // failure.
+    // A kernel launch that fails enqueues nothing, so the write can still fall back when the first launch fails. A
+    // failed cuMemcpyBatchAsync can have enqueued part of its batch, so it never falls back.
+    if (CUresult const first
+        = kernel ? launchCopyKernel(mCopyKernel, plans.front(), mConfig.smKernelMaxCtas, stream) : CUDA_SUCCESS;
+        first != CUDA_SUCCESS)
+    {
+        TLLM_LOG_DEBUG("DirectPeerCopy(%s): the first copy kernel launch to %s failed: %s", mAgentName.c_str(),
+            request.getRemoteName().c_str(), errorName(first).c_str());
+        (void) cuEventDestroy(event);
+        reason = "enqueue_failed";
+        return nullptr;
+    }
+    // From here on part of the write can run, so nothing may throw: the status reports a failure.
     [&]() noexcept
     {
         char const* failedCall = nullptr;
         CUresult result = CUDA_SUCCESS;
-        for (auto const& plan : plans)
+        for (std::size_t i = 1; i < plans.size(); ++i)
         {
-            result = launchCopyKernel(mCopyKernel, plan, mConfig.smKernelMaxCtas, stream);
+            result = launchCopyKernel(mCopyKernel, plans[i], mConfig.smKernelMaxCtas, stream);
             if (result != CUDA_SUCCESS)
             {
                 failedCall = "cuLaunchKernel";
@@ -738,7 +749,8 @@ std::unique_ptr<TransferStatus> DirectPeerCopy::submitLocked(
             failedCall = result == CUDA_SUCCESS ? nullptr : "cuMemcpyBatchAsync";
         }
         status->arm(event, stream, failedCall, result);
-        // A write that fails after its first stream operation counts as well: its status reports the failure.
+        // A write that fails after its first kernel launch, or in a batch call, counts as well: its status reports the
+        // failure.
         (kernel ? mSmKernelSubmits : mCopyEngineSubmits).fetch_add(1, std::memory_order_relaxed);
         (kernel ? mSmKernelBytes : mCopyEngineBytes).fetch_add(bytes, std::memory_order_relaxed);
         peer.lastWriteNs.store(nowNanos(), std::memory_order_relaxed);
