@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The per-step input of every attention metadata ``prepare``."""
+"""Construction settings and per-step inputs for attention metadata v2."""
 
 from __future__ import annotations
 
@@ -28,19 +28,6 @@ if TYPE_CHECKING:
     from ...metadata import KVCacheParams
     from ..backends.interface import AttentionRuntimeFeatures
     from ..backends.sparse.params import SparseMetadataParams
-
-
-@dataclass(frozen=True)
-class TokenPadding:
-    """Token counts of attention data parallelism.
-
-    ``all_rank_num_seqs`` is set with one-model speculation, whose later draft
-    steps run one token per sequence.
-    """
-
-    padded_num_tokens: Optional[int] = None
-    all_rank_num_tokens: Optional[List[int]] = None
-    all_rank_num_seqs: Optional[List[int]] = None
 
 
 @dataclass(frozen=True)
@@ -64,22 +51,15 @@ class SpecStepInputs:
 
 @dataclass(frozen=True)
 class BatchInputs:
-    """Frozen description of one decoder step.
+    """Inputs shared by the target and draft for one decoder step."""
 
-    The metadata are constructed from the first description, which sizes
-    their buffers, and prepared with one description per step. The engine
-    fields below the step fields are the same in every description.
-    """
-
-    # The step. Query length of each sequence, context requests first: host
-    # int tensor [num_seqs].
+    # Query length of each sequence, context requests first: host int tensor [num_seqs].
     seq_lens: torch.Tensor
     num_contexts: int
     request_ids: List[int]
     prompt_lens: List[int]
     kv_cache_params: "KVCacheParams"
     beam_width: int = 1
-    padding: Optional[TokenPadding] = None
     spec: Optional[SpecStepInputs] = None
     # The runner's TRTLLM-Gen FMHA JIT warmup pass.
     trtllm_gen_jit_warmup: bool = False
@@ -94,7 +74,15 @@ class BatchInputs:
     # then only derives on the device, from the buffers staged before.
     stage_host: bool = True
 
-    # The engine.
+    @property
+    def num_seqs(self) -> int:
+        return int(self.seq_lens.shape[0])
+
+
+@dataclass(frozen=True)
+class MetadataConfig:
+    """Buffer capacities, cache managers and backend settings for one metadata registry."""
+
     max_num_requests: int = 0
     max_num_tokens: int = 0
     max_num_sequences: int = 0
@@ -122,7 +110,3 @@ class BatchInputs:
     # Prefix of the buffer names in ``cuda_graph_buffers``, which shares
     # buffers of one name between the CUDA graph batch sizes.
     buffer_name_prefix: str = ""
-
-    @property
-    def num_seqs(self) -> int:
-        return int(self.seq_lens.shape[0])

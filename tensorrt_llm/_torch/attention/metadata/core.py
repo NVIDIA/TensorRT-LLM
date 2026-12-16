@@ -25,11 +25,13 @@ import torch
 from tensorrt_llm._utils import maybe_pin_memory, prefer_pinned
 from tensorrt_llm.math_utils import ceil_div
 
+from ...pyexecutor import device_copy
+from ...pyexecutor.device_copy import CopySite
 from .base import Metadata, _Registry, build_metadata
 
 if TYPE_CHECKING:
     from ...metadata import KVCacheParams
-    from .batch_inputs import BatchInputs
+    from .batch_inputs import BatchInputs, MetadataConfig
 
 
 class TrtllmCoreMetadata(Metadata):
@@ -74,7 +76,7 @@ class TrtllmCoreMetadata(Metadata):
     locality_domain_spec_decoding_bl_tree_masks = None
     locality_domain_cute_dsl_mla_split_plans = None
 
-    def __init__(self, registry: _Registry, config: "BatchInputs") -> None:
+    def __init__(self, registry: _Registry, config: "MetadataConfig") -> None:
         super().__init__(registry, config)
         self.max_num_requests = config.max_num_requests
         self.max_num_tokens = config.max_num_tokens
@@ -116,7 +118,7 @@ class TrtllmCoreMetadata(Metadata):
         self._num_ctx_tokens = 0
         self._num_tokens = 0
 
-        self.workspace = torch.empty((0,), device="cuda", dtype=torch.int8)
+        self.workspace: torch.Tensor | None = torch.empty((0,), device="cuda", dtype=torch.int8)
         self.cuda_graph_workspace = torch.empty((0,), device="cuda", dtype=torch.int8)
         self.workspace_reclaimable = True
         # Plan caches of the FMHA libraries, keyed by library.
@@ -264,7 +266,7 @@ class TrtllmCoreMetadata(Metadata):
         return self.beam_width
 
     @property
-    def effective_workspace(self) -> torch.Tensor:
+    def effective_workspace(self) -> torch.Tensor | None:
         """Attention-kernel workspace, the CUDA-graph copy under capture."""
         return self.cuda_graph_workspace if self.is_cuda_graph else self.workspace
 
@@ -282,9 +284,6 @@ class TrtllmCoreMetadata(Metadata):
         self.num_chunked_ctx_requests = (
             inputs.spec.num_extend_ctx_requests if inputs.spec is not None else 0
         )
-        if inputs.padding is not None:
-            self.padded_num_tokens = inputs.padding.padded_num_tokens
-            self.all_rank_num_tokens = inputs.padding.all_rank_num_tokens
         # Host values that follow from the step's shape.
         self._set_rows(inputs.seq_lens, inputs.num_contexts)
         if inputs.stage_host:
@@ -315,9 +314,27 @@ class TrtllmCoreMetadata(Metadata):
     def restore_seq_lens(self, seq_lens: torch.Tensor) -> None:
         """Put the step's own query lengths back on the device after a re-described forward."""
         num_seqs = seq_lens.shape[0]
-        self.base_seq_lens_cuda[:num_seqs].copy_(maybe_pin_memory(seq_lens), non_blocking=True)
-        self._seq_lens_cuda[:num_seqs].copy_(self.base_seq_lens_cuda[:num_seqs])
+        device_copy.copy(
+            CopySite.ATTN_BASE_SEQ_LENS,
+            self.base_seq_lens_cuda[:num_seqs],
+            maybe_pin_memory(seq_lens),
+        )
+        self._restore_device_seq_lens(num_seqs)
         self.invalidate_step_caches()
+
+    def _restore_device_seq_lens(self, num_seqs: int) -> None:
+        device_copy.copy(
+            CopySite.ATTN_SEQ_LENS_FROM_BASE,
+            self._seq_lens_cuda[:num_seqs],
+            self.base_seq_lens_cuda[:num_seqs],
+        )
+
+    def _restore_device_kv_lens(self, num_seqs: int) -> torch.Tensor:
+        kv_lens_cuda = self.kv_lens_cuda[:num_seqs]
+        device_copy.copy(
+            CopySite.ATTN_KV_LENS_FROM_BASE, kv_lens_cuda, self.base_kv_lens_cuda[:num_seqs]
+        )
+        return kv_lens_cuda
 
     def _stage_host(self, inputs: "BatchInputs") -> None:
         """Copy the step's host values into the device buffers."""
@@ -329,11 +346,15 @@ class TrtllmCoreMetadata(Metadata):
         num_contexts = self.num_contexts
         seq_lens = maybe_pin_memory(self._seq_lens)
         self._seq_lens = seq_lens
-        self.base_seq_lens_cuda[:num_seqs].copy_(seq_lens, non_blocking=True)
+        device_copy.copy(CopySite.ATTN_BASE_SEQ_LENS, self.base_seq_lens_cuda[:num_seqs], seq_lens)
 
         prompt_lens = torch.as_tensor(self.prompt_lens, dtype=torch.int, device="cpu")
         self.prompt_lens_cpu[:num_seqs].copy_(prompt_lens)
-        self.prompt_lens_cuda[:num_seqs].copy_(self.prompt_lens_cpu[:num_seqs], non_blocking=True)
+        device_copy.copy(
+            CopySite.ATTN_PROMPT_LENS,
+            self.prompt_lens_cuda[:num_seqs],
+            self.prompt_lens_cpu[:num_seqs],
+        )
 
         assert self.kv_cache_params.use_cache, "TRT-LLM core metadata requires a KV cache"
         cached_token_lens = torch.tensor(
@@ -341,9 +362,9 @@ class TrtllmCoreMetadata(Metadata):
         )
         kv_lens = cached_token_lens + seq_lens
         self.kv_lens[:num_seqs].copy_(kv_lens + self.kv_cache_params.num_extra_kv_tokens)
-        # Copied at once, not through the step-input pack: the device
-        # derivation that follows reads these lengths.
-        self.base_kv_lens_cuda[:num_seqs].copy_(maybe_pin_memory(kv_lens), non_blocking=True)
+        device_copy.copy(
+            CopySite.ATTN_BASE_KV_LENS, self.base_kv_lens_cuda[:num_seqs], maybe_pin_memory(kv_lens)
+        )
         self.host_total_kv_lens[0] = kv_lens[:num_contexts].sum().item()
         self.host_total_kv_lens[1] = kv_lens[num_contexts:num_seqs].sum().item()
 
@@ -382,9 +403,8 @@ class TrtllmCoreMetadata(Metadata):
         """Derive this step's device lengths from the staged ones."""
         num_seqs = self.num_seqs
         num_contexts = self.num_contexts
-        self._seq_lens_cuda[:num_seqs].copy_(self.base_seq_lens_cuda[:num_seqs])
-        kv_lens_cuda = self.kv_lens_cuda[:num_seqs]
-        kv_lens_cuda.copy_(self.base_kv_lens_cuda[:num_seqs])
+        self._restore_device_seq_lens(num_seqs)
+        kv_lens_cuda = self._restore_device_kv_lens(num_seqs)
         num_extend = self.num_chunked_ctx_requests
         offset_rows = (
             slice(num_contexts - num_extend, num_contexts)
@@ -491,7 +511,7 @@ class TrtllmCoreMetadata(Metadata):
         return None
 
     def init_cuda_graph_metadata(self, graph_metadata: "TrtllmCoreMetadata") -> None:
-        graph_metadata.workspace = self.workspace
+        graph_metadata.workspace = None
         graph_metadata.cuda_graph_workspace = self.cuda_graph_workspace
 
     def support_steady_gen_step(self) -> bool:

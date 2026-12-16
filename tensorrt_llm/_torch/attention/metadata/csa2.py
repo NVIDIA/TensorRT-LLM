@@ -30,7 +30,7 @@ from .sparse import SparseMetadata
 
 if TYPE_CHECKING:
     from ..backends.sparse.csa2.decoder_replay import DecoderReplayPlan
-    from .batch_inputs import BatchInputs
+    from .batch_inputs import BatchInputs, MetadataConfig
 
 
 @dataclass(frozen=True)
@@ -80,7 +80,7 @@ class CSA2Metadata(Metadata):
 
     requires = (TrtllmCoreMetadata, SparseMetadata)
 
-    def __init__(self, registry: _Registry, config: "BatchInputs") -> None:
+    def __init__(self, registry: _Registry, config: "MetadataConfig") -> None:
         super().__init__(registry, config)
         params = config.sparse_metadata_params
         if not isinstance(params, CSA2MetadataParams):
@@ -210,9 +210,6 @@ class CSA2Metadata(Metadata):
             self.wait_candidates(source)
         if first_layer is not None:
             self.set_decoder_query_boundary(first_layer)
-        padding = step.padding
-        if padding is not None and plan.replay_all_rank_num_tokens is not None:
-            padding = replace(padding, all_rank_num_tokens=plan.replay_all_rank_num_tokens)
         self._csa2_replay_carry = (saved_indices, saved_candidates, saved_last_layer, precomputed)
         # The step's device corrections of the KV lengths stay in the
         # description, so the replayed rows keep their live endpoints.
@@ -220,7 +217,6 @@ class CSA2Metadata(Metadata):
             step,
             seq_lens=plan.replay_seq_lens,
             prompt_lens=plan.replay_prompt_lens,
-            padding=padding,
             backend_inputs=None,
             stage_host=True,
         )

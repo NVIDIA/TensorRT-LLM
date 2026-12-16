@@ -28,7 +28,7 @@ from .core import TrtllmCoreMetadata
 from .dsa import DSAMetadata
 
 if TYPE_CHECKING:
-    from .batch_inputs import BatchInputs
+    from .batch_inputs import BatchInputs, MetadataConfig
 
 _SUPPORTED_COMPRESS_RATIOS = frozenset({1, 4, 128})
 
@@ -46,7 +46,7 @@ class DeepseekV4Metadata(Metadata):
 
     requires = (TrtllmCoreMetadata, DSAMetadata)
 
-    def __init__(self, registry: _Registry, config: "BatchInputs") -> None:
+    def __init__(self, registry: _Registry, config: "MetadataConfig") -> None:
         from ..backends.sparse.deepseek_v4.params import (
             DEEPSEEK_V4_SLIDING_ATTENTION,
             DeepSeekV4MetadataParams,

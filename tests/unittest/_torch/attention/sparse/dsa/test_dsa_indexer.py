@@ -6085,6 +6085,7 @@ def test_dsa_metadata_active_width_ratio_slot_mapping_and_dsl_block_table_expans
     ],
 )
 def test_dsa_metadata_prepare_for_skip_indexer_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
     num_contexts: int,
     num_generations: int,
     kv_lens: list[int],
@@ -6094,12 +6095,20 @@ def test_dsa_metadata_prepare_for_skip_indexer_boundaries(
     expected_ctx: bool,
     expected_gen: bool,
 ) -> None:
-    """Check context and generation indexer skipping at the top-k boundary."""
+    """Check dense top-k allocation and per-phase skipping at the top-k boundary."""
     from tensorrt_llm._torch.attention.metadata.base import Metadata, _Registry
     from tensorrt_llm._torch.attention.metadata.dsa import DSAMetadata
 
+    monkeypatch.setattr("tensorrt_llm._torch.attention.metadata.dsa.prefer_pinned", lambda: False)
+    config = SimpleNamespace(max_num_requests=2, max_num_sequences=2, max_num_tokens=2)
     meta = DSAMetadata.__new__(DSAMetadata)
-    Metadata.__init__(meta, _Registry(), SimpleNamespace())
+    Metadata.__init__(meta, _Registry(), config)
+    meta.get_buffer = lambda shape, dtype, name: torch.zeros(shape, dtype=dtype)
+    meta.sparse_metadata_params = SimpleNamespace(has_shared_indexer_layers=False)
+    meta.max_draft_tokens = 0
+    meta.has_indexer = True
+    meta.num_sms = 1
+    meta.needs_gvr_prior = False
     meta.enable_indexer_skip = enable_indexer_skip
     meta._indexer_compress_ratio = compress_ratio
     meta.num_sparse_topk = 16
@@ -6109,6 +6118,14 @@ def test_dsa_metadata_prepare_for_skip_indexer_boundaries(
         num_seqs=num_contexts + num_generations,
         kv_cache_params=SimpleNamespace(num_extra_kv_tokens=num_extra_kv_tokens),
     )
+
+    meta._create_buffers(SimpleNamespace(max_blocks_per_seq=1))
+    for name in ("topk_indices_buffer", "host_topk_indices_buffer"):
+        buffer = getattr(meta, name, None)
+        if enable_indexer_skip and compress_ratio == 1:
+            assert buffer.shape == (config.max_num_tokens, meta.num_sparse_topk)
+        else:
+            assert buffer is None
 
     meta.prepare_for_skip_indexer(torch.tensor(kv_lens, dtype=torch.int32))
     assert meta.skip_indexer_for_ctx_reqs is expected_ctx

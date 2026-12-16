@@ -22,9 +22,8 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionRuntimeFeatures,
 )
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
-from tensorrt_llm._torch.attention.metadata.batch_inputs import SpecStepInputs
+from tensorrt_llm._torch.attention.metadata.batch_inputs import BatchInputs, SpecStepInputs
 from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
-from tensorrt_llm._torch.attention.metadata.draft.base import DraftMetadata
 from tensorrt_llm._torch.distributed import Distributed, allgather
 from tensorrt_llm._torch.host_staging import HostUploader
 from tensorrt_llm._torch.kernels.spec_step_copies import op as spec_step_copies
@@ -435,8 +434,6 @@ class DecoderInputPreparer:
     runtime_hooks: RuntimeHooks = DEFAULT_RUNTIME_HOOKS
     # The model's decode prologue (RuntimeHooks.decode_prologue), set by the runner.
     decode_prologue: DecodePrologue | None = None
-    # The runner's TRTLLM-Gen FMHA JIT warmup pass; set by the runner around that pass.
-    trtllm_gen_jit_warmup: bool = False
     _spec_overlap_staging = False
     # Whether the token count exchange also carries every rank's context requests (set by the
     # runner for an aggregated server's adaptive EPLB), and those of the step prepared last.
@@ -1386,6 +1383,7 @@ class DecoderInputPreparer:
         enable_spec_decode: bool,
         runtime_draft_len: int,
         is_dummy: bool,
+        trtllm_gen_jit_warmup: bool = False,
         gather_context_logits: bool = False,
     ) -> PreparedInputs:
         """Prepare decoder model inputs for one step.
@@ -1610,6 +1608,7 @@ class DecoderInputPreparer:
             spec_config,
             enable_spec_decode=enable_spec_decode,
             is_dummy=is_dummy,
+            trtllm_gen_jit_warmup=trtllm_gen_jit_warmup,
         )
         extra_model_inputs = host.extra_inputs.build(attn_metadata, resource_manager)
 
@@ -3155,6 +3154,7 @@ class DecoderInputPreparer:
         *,
         enable_spec_decode: bool,
         is_dummy: bool,
+        trtllm_gen_jit_warmup: bool,
     ) -> None:
         if isinstance(attn_metadata, TrtllmCoreMetadata):
             self._prepare_metadata_v2(
@@ -3163,6 +3163,7 @@ class DecoderInputPreparer:
                 attn_metadata,
                 spec_config,
                 enable_spec_decode=enable_spec_decode,
+                trtllm_gen_jit_warmup=trtllm_gen_jit_warmup,
             )
             return
 
@@ -3391,6 +3392,7 @@ class DecoderInputPreparer:
         spec_config: DecodingBaseConfig | None,
         *,
         enable_spec_decode: bool,
+        trtllm_gen_jit_warmup: bool,
     ) -> None:
         """Prepare attention metadata v2 from the step inputs."""
         num_contexts = scheduled_requests.num_context_requests
@@ -3426,8 +3428,7 @@ class DecoderInputPreparer:
                 num_extend_ctx_requests=num_extend_ctx_requests,
             )
         num_cached_tokens_per_seq = host.lists.num_cached_tokens_per_seq
-        inputs = replace(
-            attn_metadata.config,
+        inputs = BatchInputs(
             seq_lens=torch.tensor(
                 host.lists.sequence_lengths, dtype=torch.int, pin_memory=prefer_pinned()
             ),
@@ -3440,7 +3441,7 @@ class DecoderInputPreparer:
                 num_extra_kv_tokens=get_num_extra_kv_tokens(spec_config),
             ),
             spec=spec,
-            trtllm_gen_jit_warmup=self.trtllm_gen_jit_warmup,
+            trtllm_gen_jit_warmup=trtllm_gen_jit_warmup,
             backend_inputs=self._backend_step_inputs(attn_metadata, scheduled_requests),
         )
         attn_metadata.padded_num_tokens = None
@@ -3453,9 +3454,10 @@ class DecoderInputPreparer:
         for fmha_cls in step_planning_fmha_lib_classes():
             fmha_cls.plan_step(attn_metadata)
         # The draft layers of a linear chain read a second set of metadata.
-        draft_set = getattr(attn_metadata.get_metadata(DraftMetadata), "draft_set", None)
-        if draft_set is not None and spec is not None and spec.runtime_draft_len > 0:
-            draft_set.prepare_all(inputs)
+        if spec is not None and spec.runtime_draft_len > 0:
+            draft_metadata = getattr(attn_metadata, "draft_metadata", None)
+            if draft_metadata is not None:
+                draft_metadata.prepare_all(inputs)
         host.num_cached_tokens_snapshot = list(num_cached_tokens_per_seq)
         host.remote_tail_modes = set()
 

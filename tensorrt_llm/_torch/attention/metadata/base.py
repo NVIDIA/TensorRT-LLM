@@ -33,7 +33,7 @@ from typing import (
 import torch
 
 if TYPE_CHECKING:
-    from .batch_inputs import BatchInputs
+    from .batch_inputs import BatchInputs, MetadataConfig
 
 ATTENTION_METADATA_VERSION_ENV = "TRTLLM_ATTENTION_METADATA_VERSION"
 
@@ -144,12 +144,10 @@ class Metadata:
     # constructed last.
     builds_metadata: ClassVar[bool] = False
 
-    def __init__(self, registry: _Registry, inputs: "BatchInputs") -> None:
+    def __init__(self, registry: _Registry, config: "MetadataConfig") -> None:
         self._registry = registry
-        # The description this metadata was constructed from; its engine
-        # fields size the buffers. Every metadata holds it, so it is set
-        # without claiming the name.
-        object.__setattr__(self, "config", inputs)
+        # All attached metadata share the configuration without claiming the field.
+        object.__setattr__(self, "config", config)
 
     def __getattr__(self, name: str):
         # Reached only when this metadata does not hold ``name`` itself.
@@ -240,7 +238,7 @@ class Metadata:
 _BASE_NAMES = frozenset(name for name in vars(Metadata) if name[0] != "_") | {"config"}
 
 
-def build_metadata(metadata_types: Sequence[Type[Metadata]], inputs: "BatchInputs") -> Metadata:
+def build_metadata(metadata_types: Sequence[Type[Metadata]], config: "MetadataConfig") -> Metadata:
     """Construct ``metadata_types`` and what they require.
 
     Returns:
@@ -257,7 +255,7 @@ def build_metadata(metadata_types: Sequence[Type[Metadata]], inputs: "BatchInput
             return
         for required_type in metadata_type.requires:
             construct(required_type)
-        registry.add(metadata_type(registry, inputs))
+        registry.add(metadata_type(registry, config))
 
     # Most-derived types first: a subclass stands in for the base it derives
     # from. A metadata that builds further metadata from the attached types

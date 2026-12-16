@@ -118,9 +118,14 @@ class CopySite(CopySiteEnum):
     # Decoder inputs: a context pass's prompt-embedding rows and the input rows they overwrite.
     PROMPT_EMBEDS_DST_ROWS = ("inputs.prompt_embeds_dst_rows", Direction.H2D)
     PROMPT_EMBEDS_ROWS = ("inputs.prompt_embeds_rows", Direction.H2D)
-    # TrtllmAttentionMetadata.
+    # Attention metadata.
     ATTN_KV_LENS = ("attn.kv_lens", Direction.H2D)
     ATTN_PROMPT_LENS = ("attn.prompt_lens", Direction.H2D)
+    # TrtllmCoreMetadata reads the base lengths and applies offsets immediately.
+    ATTN_BASE_SEQ_LENS = ("attn.base_seq_lens", Direction.H2D)
+    ATTN_BASE_KV_LENS = ("attn.base_kv_lens", Direction.H2D)
+    ATTN_SEQ_LENS_FROM_BASE = ("attn.seq_lens_from_base", Direction.D2D)
+    ATTN_KV_LENS_FROM_BASE = ("attn.kv_lens_from_base", Direction.D2D)
     CSA2_STEADY_TABLE_COLUMNS = ("csa2.steady_table_columns", Direction.H2D)
     # SpecMetadata: the one-model speculative sampler's per-step Philox seeds and offsets (first read by the forward).
     SPEC_RNG_REQUEST_SEEDS = ("spec.rng_request_seeds", Direction.H2D)

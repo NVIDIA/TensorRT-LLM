@@ -28,7 +28,7 @@ from .core import TrtllmCoreMetadata
 if TYPE_CHECKING:
     from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
 
-    from .batch_inputs import BatchInputs
+    from .batch_inputs import BatchInputs, MetadataConfig
 
 
 class SpecDecodingMetadata(Metadata):
@@ -41,7 +41,7 @@ class SpecDecodingMetadata(Metadata):
 
     requires = (TrtllmCoreMetadata,)
 
-    def __init__(self, registry: _Registry, config: "BatchInputs") -> None:
+    def __init__(self, registry: _Registry, config: "MetadataConfig") -> None:
         super().__init__(registry, config)
         self.spec_dec_mode: Optional["SpeculativeDecodingMode"] = None
         # Whether the attention op supports spec-dec mode for the whole run,

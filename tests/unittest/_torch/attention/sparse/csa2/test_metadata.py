@@ -3537,7 +3537,7 @@ def test_metadata_v2_replay_preserves_live_speculative_kv_lifecycle(
     from tensorrt_llm._torch.attention.metadata import core as core_module
     from tensorrt_llm._torch.attention.metadata import csa2 as csa2_module
     from tensorrt_llm._torch.attention.metadata.base import build_metadata
-    from tensorrt_llm._torch.attention.metadata.batch_inputs import BatchInputs
+    from tensorrt_llm._torch.attention.metadata.batch_inputs import BatchInputs, MetadataConfig
     from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
     from tensorrt_llm._torch.attention.metadata.csa2 import CSA2Metadata
     from tensorrt_llm._torch.attention.metadata.sparse import SparseMetadata
@@ -3573,12 +3573,7 @@ def test_metadata_v2_replay_preserves_live_speculative_kv_lifecycle(
         swa_publication_token=object(),
         open_swa_publication=lambda: object(),
     )
-    cfg = BatchInputs(
-        seq_lens=torch.zeros((0,), dtype=torch.int),
-        num_contexts=0,
-        request_ids=[],
-        prompt_lens=[],
-        kv_cache_params=KVCacheParams(use_cache=True),
+    cfg = MetadataConfig(
         max_num_requests=4,
         max_num_tokens=512,
         max_num_sequences=4,

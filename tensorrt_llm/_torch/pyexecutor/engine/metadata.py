@@ -202,7 +202,7 @@ def build_attention_metadata_v2(
         UnsupportedMetadataConfiguration,
         build_metadata,
     )
-    from tensorrt_llm._torch.attention.metadata.batch_inputs import BatchInputs
+    from tensorrt_llm._torch.attention.metadata.batch_inputs import MetadataConfig
     from tensorrt_llm._torch.attention.metadata.chunked_prefill import ChunkedPrefillMetadata
     from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
     from tensorrt_llm._torch.attention.metadata.csa2 import CSA2Metadata
@@ -231,7 +231,6 @@ def build_attention_metadata_v2(
     from tensorrt_llm._torch.attention.metadata.recurrent import RecurrentStateMetadata
     from tensorrt_llm._torch.attention.metadata.sparse import SparseMetadata
     from tensorrt_llm._torch.attention.metadata.spec_decoding import SpecDecodingMetadata
-    from tensorrt_llm._torch.metadata import KVCacheParams
     from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.locality_domain import (
         locality_domain_forkjoin_enabled,
     )
@@ -254,8 +253,14 @@ def build_attention_metadata_v2(
             "DeepSeek-V4, CSA2 and MiniMax-M3 are covered)"
         )
     modeling_v2_target = getattr(model_config, "modeling_v2_target", None)
-    if modeling_v2_target is not None and not is_minimax_m3_triton and not is_minimax_m3_msa:
-        raise UnsupportedMetadataConfiguration(f"modeling_v2 target {modeling_v2_target.__name__}")
+    if modeling_v2_target is not None:
+        if not is_minimax_m3_triton and not is_minimax_m3_msa:
+            raise UnsupportedMetadataConfiguration(
+                f"modeling_v2 target {modeling_v2_target.__name__}"
+            )
+        # M3Eagle3Worker prepares the draft through the v1 prepare_for_spec_dec API.
+        if spec_config is not None and spec_config.spec_dec_mode.is_eagle3_one_model():
+            raise UnsupportedMetadataConfiguration("MiniMax-M3 Modeling V2 with Eagle3")
     if model_config.is_generation is False or getattr(
         model_config.pretrained_config, "is_encoder_decoder", False
     ):
@@ -332,7 +337,7 @@ def build_attention_metadata_v2(
                 if has_separate_draft_cache
                 else SharedKVCacheLinearDraftMetadata
             )
-            # What the draft set holds that changes from one draft step to the next.
+            # Refresh the draft lengths and backend state at each step.
             metadata_types.append(LinearDraftLengthsMetadata)
             if is_deepseek_v4:
                 metadata_types.append(DeepseekV4DraftMetadata)
@@ -367,12 +372,7 @@ def build_attention_metadata_v2(
         max_draft_tokens = spec_config.max_draft_len
 
     sparse_attention_config = model_config.sparse_attention_config
-    engine_inputs = BatchInputs(
-        seq_lens=torch.zeros((0,), dtype=torch.int),
-        num_contexts=0,
-        request_ids=[],
-        prompt_lens=[],
-        kv_cache_params=KVCacheParams(use_cache=True),
+    config = MetadataConfig(
         max_num_requests=max_batch_size,
         max_num_tokens=max_num_tokens,
         max_num_sequences=max_batch_size * max_beam_width,
@@ -394,4 +394,4 @@ def build_attention_metadata_v2(
         max_draft_tokens=max_draft_tokens,
         draft_is_mla=draft_is_mla,
     )
-    return build_metadata(metadata_types, engine_inputs)
+    return build_metadata(metadata_types, config)

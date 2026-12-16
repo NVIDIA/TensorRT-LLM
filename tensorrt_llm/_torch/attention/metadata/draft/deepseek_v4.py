@@ -24,11 +24,12 @@ from .linear_lengths import LinearDraftLengthsMetadata
 class DeepseekV4DraftMetadata(DraftMetadata):
     """DeepSeek-V4's sparse MLA state in the draft steps of a linear chain.
 
-    Before each draft step it derives the sparse state of the draft set again,
-    from the rows and lengths the step runs with.
+    Before each draft step it derives the sparse state from the draft rows
+    and lengths for that step.
     """
 
     requires = (LinearDraftLengthsMetadata, DeepseekV4Metadata)
+    draft_requires = (DeepseekV4Metadata,)
 
     def begin_draft_step(self, step: int) -> None:
-        self.draft_set.get_metadata(DeepseekV4Metadata).derive()
+        self.draft_metadata.get_metadata(DeepseekV4Metadata).derive()

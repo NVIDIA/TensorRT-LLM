@@ -37,7 +37,7 @@ from .sparse import SparseMetadata
 
 if TYPE_CHECKING:
     from ..backends.sparse.dsa.indexer import IndexerPrefillChunkMetadata
-    from .batch_inputs import BatchInputs
+    from .batch_inputs import MetadataConfig
 
 # Indexer MQA logits are always fp32. The dtype is part of the CuTe DSL top-k
 # compile key, so warmup must use the runtime dtype.
@@ -76,7 +76,7 @@ class DSAMetadata(Metadata):
     indexer_schedule_stale = False
     use_expanded_buffers_for_mtp = False
 
-    def __init__(self, registry: _Registry, config: "BatchInputs") -> None:
+    def __init__(self, registry: _Registry, config: "MetadataConfig") -> None:
         from ..backends.sparse.dsa.indexer import (
             _effective_compress_ratio_divisor,
             _select_indexer_compress_ratio,
@@ -271,7 +271,7 @@ class DSAMetadata(Metadata):
         # Causal KV window of each context query token.
         self.cu_seqlen_ks = self.get_buffer((max_tokens,), torch.int32, "cu_seqlen_ks")
         self.cu_seqlen_ke = self.get_buffer((max_tokens,), torch.int32, "cu_seqlen_ke")
-        if self.enable_indexer_skip:
+        if self._can_skip_indexer:
             # Dense top-k of the requests short enough to skip the indexer.
             self.topk_indices_buffer = self.get_buffer(
                 (max_tokens, self.num_sparse_topk), torch.int32, "topk_indices_buffer"
@@ -674,10 +674,15 @@ class DSAMetadata(Metadata):
         mask = range_row <= position_ids.unsqueeze(1)
         return torch.where(mask, range_row, -1)
 
+    @property
+    def _can_skip_indexer(self) -> bool:
+        # Dense top-k addresses one cache row per token.
+        return self.enable_indexer_skip and self._indexer_compress_ratio <= 1
+
     def prepare_for_skip_indexer(self, kv_lens: torch.Tensor) -> None:
         """Decide per phase whether all requests fit inside ``num_sparse_topk``."""
         core = self._core
-        if not self.enable_indexer_skip or self._indexer_compress_ratio > 1:
+        if not self._can_skip_indexer:
             self.skip_indexer_for_ctx_reqs = False
             self.skip_indexer_for_gen_reqs = False
             return

@@ -22,7 +22,7 @@ from .base import Metadata, _Registry
 from .core import TrtllmCoreMetadata
 
 if TYPE_CHECKING:
-    from .batch_inputs import BatchInputs
+    from .batch_inputs import BatchInputs, MetadataConfig
 
 
 class RecurrentStateMetadata(Metadata):
@@ -34,7 +34,7 @@ class RecurrentStateMetadata(Metadata):
 
     requires = (TrtllmCoreMetadata,)
 
-    def __init__(self, registry: _Registry, config: "BatchInputs") -> None:
+    def __init__(self, registry: _Registry, config: "MetadataConfig") -> None:
         super().__init__(registry, config)
         self.mamba_metadata = config.mamba_metadata_cls(
             config.max_num_requests, config.mamba_chunk_size, max_num_tokens=config.max_num_tokens

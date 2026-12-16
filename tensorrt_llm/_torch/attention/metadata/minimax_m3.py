@@ -37,7 +37,7 @@ from .spec_decoding import SpecDecodingMetadata
 if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.runtime_hooks import MsaRuntimePolicy
 
-    from .batch_inputs import BatchInputs
+    from .batch_inputs import BatchInputs, MetadataConfig
 
 
 class MiniMaxM3TritonMetadata(Metadata):
@@ -50,7 +50,7 @@ class MiniMaxM3TritonMetadata(Metadata):
 
     requires = (TrtllmCoreMetadata, SparseMetadata)
 
-    def __init__(self, registry: _Registry, config: "BatchInputs") -> None:
+    def __init__(self, registry: _Registry, config: "MetadataConfig") -> None:
         super().__init__(registry, config)
         # {"metadata": ..., "out_cache_loc": ...} of the step, or None before the first one.
         self.minimax_m3 = None
@@ -222,7 +222,7 @@ class MiniMaxM3MsaMetadata(Metadata):
     requires = (TrtllmCoreMetadata, SparseMetadata, SpecDecodingMetadata)
     msa_policy: MsaRuntimePolicy
 
-    def __init__(self, registry: _Registry, config: "BatchInputs") -> None:
+    def __init__(self, registry: _Registry, config: "MetadataConfig") -> None:
         super().__init__(registry, config)
         params = self.sparse_metadata_params
         self._msa_params = params if isinstance(params, MiniMaxM3SparseMetadataParams) else None

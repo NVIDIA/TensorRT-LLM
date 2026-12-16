@@ -23,7 +23,7 @@ from .core import TrtllmCoreMetadata
 
 if TYPE_CHECKING:
     from ..backends.sparse.params import SparseMetadataParams
-    from .batch_inputs import BatchInputs
+    from .batch_inputs import MetadataConfig
 
 
 class SparseMetadata(Metadata):
@@ -36,7 +36,7 @@ class SparseMetadata(Metadata):
 
     requires = (TrtllmCoreMetadata,)
 
-    def __init__(self, registry: _Registry, config: "BatchInputs") -> None:
+    def __init__(self, registry: _Registry, config: "MetadataConfig") -> None:
         super().__init__(registry, config)
         self.sparse_metadata_params: Optional["SparseMetadataParams"] = (
             config.sparse_metadata_params

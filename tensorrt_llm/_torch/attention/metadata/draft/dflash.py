@@ -24,7 +24,7 @@ from ..base import _Registry
 from .base import DraftMetadata
 
 if TYPE_CHECKING:
-    from ..batch_inputs import BatchInputs
+    from ..batch_inputs import BatchInputs, MetadataConfig
 
 
 class DFlashDraftMetadata(DraftMetadata):
@@ -36,7 +36,7 @@ class DFlashDraftMetadata(DraftMetadata):
     takes positions and lengths from the spec worker's own state.
     """
 
-    def __init__(self, registry: _Registry, config: "BatchInputs") -> None:
+    def __init__(self, registry: _Registry, config: MetadataConfig) -> None:
         super().__init__(registry, config)
         draft_manager = config.draft_kv_cache_manager
         num_pools = getattr(draft_manager, "num_attention_op_pools", draft_manager.num_pools)

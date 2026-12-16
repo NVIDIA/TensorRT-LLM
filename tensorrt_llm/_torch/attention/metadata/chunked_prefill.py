@@ -28,7 +28,7 @@ from .core import TrtllmCoreMetadata
 from .mla_context import MlaContextMetadata
 
 if TYPE_CHECKING:
-    from .batch_inputs import BatchInputs
+    from .batch_inputs import BatchInputs, MetadataConfig
 
 # What a loop does with a request's attention output.
 MERGE_OP_SKIP = 0
@@ -48,7 +48,7 @@ class ChunkedPrefillMetadata(Metadata):
     # Helix context parallelism is not carried.
     helix_mla_chunk_plans = None
 
-    def __init__(self, registry: _Registry, config: "BatchInputs") -> None:
+    def __init__(self, registry: _Registry, config: "MetadataConfig") -> None:
         super().__init__(registry, config)
         features = config.runtime_features
         self.total_chunk_size = features.chunk_size * features.chunked_prefill_buffer_batch_size

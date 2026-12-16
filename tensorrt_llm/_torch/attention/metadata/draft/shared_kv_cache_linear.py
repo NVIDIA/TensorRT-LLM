@@ -12,56 +12,31 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Draft set of MTP-Eagle over the target's KV cache."""
+"""Draft metadata for MTP-Eagle over the target's KV cache."""
 
 from __future__ import annotations
 
-import dataclasses
 from typing import TYPE_CHECKING
 
 from ..base import _Registry
 from ..core import TrtllmCoreMetadata
 from .base import DraftMetadata
-from .linear import build_draft_set
+from .linear import build_draft_metadata
 
 if TYPE_CHECKING:
-    from ..batch_inputs import BatchInputs
+    from ..batch_inputs import MetadataConfig
 
 
 class SharedKVCacheLinearDraftMetadata(DraftMetadata):
-    """The metadata of a linear draft chain of the target's own layers over the target's KV cache (MTP-Eagle).
-
-    The draft layers are extra layers of the target's KV cache. They run the
-    attention backend on a second set of metadata, draft_set: the target's types,
-    built over that same cache with lengths of their own, so the draft steps
-    leave the target's metadata untouched. The engine prepares it with each
-    target step that drafts; the other draft metadata update it in place for
-    each draft step.
-    """
+    """Metadata for a linear MTP-Eagle draft chain over the target's KV cache."""
 
     requires = (TrtllmCoreMetadata,)
-
-    # Constructed after the other metadata, whose types the draft set copies.
+    draft_requires = (TrtllmCoreMetadata,)
     builds_metadata = True
 
-    def __init__(self, registry: _Registry, config: "BatchInputs") -> None:
+    def __init__(self, registry: _Registry, config: MetadataConfig) -> None:
         super().__init__(registry, config)
-        draft_manager = config.draft_kv_cache_manager
-        if draft_manager is not None and draft_manager is not config.kv_cache_manager:
-            raise ValueError("SharedKVCacheLinearDraftMetadata requires a shared draft KV cache")
-        # The core of the metadata the draft layers receive as attn_metadata.
-        self.draft_set = build_draft_set(
-            self,
-            dataclasses.replace(config, draft_kv_cache_manager=None, buffer_name_prefix="draft_"),
-        )
-        # The target and the draft layers never run at the same time, so the
-        # draft set runs its attention kernels in the target's workspace and
-        # shares the target's FMHA plan caches (including PrimTS workspaces).
-        core = self.get_metadata(TrtllmCoreMetadata)
-        self.draft_set.workspace = core.workspace
-        self.draft_set.cuda_graph_workspace = core.cuda_graph_workspace
-        self.draft_set.fmha_plan_caches = core.fmha_plan_caches
+        self.draft_metadata = build_draft_metadata(self, dense=False, shared_kv_cache=True)
 
-    def init_cuda_graph_metadata(self, graph_metadata: "SharedKVCacheLinearDraftMetadata") -> None:
-        graph_metadata.draft_set.workspace = self.draft_set.workspace
-        graph_metadata.draft_set.cuda_graph_workspace = self.draft_set.cuda_graph_workspace
+    def init_cuda_graph_metadata(self, graph_metadata: SharedKVCacheLinearDraftMetadata) -> None:
+        self.draft_metadata.init_cuda_graph_metadata(graph_metadata.draft_metadata)

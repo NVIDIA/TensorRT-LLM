@@ -12,69 +12,90 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Draft set of MTP-Eagle over a separate draft KV cache."""
+"""Draft metadata for MTP-Eagle over a separate draft KV cache."""
 
 from __future__ import annotations
 
 import dataclasses
 from typing import TYPE_CHECKING
 
-from ..base import _Registry, build_metadata
+from ..base import Metadata, _Registry, build_metadata
+from ..chunked_prefill import ChunkedPrefillMetadata
 from ..core import TrtllmCoreMetadata
+from ..mla_context import MlaContextMetadata
 from .base import DraftMetadata
 
 if TYPE_CHECKING:
-    from ..batch_inputs import BatchInputs
+    from ..batch_inputs import MetadataConfig
 
 
-def build_draft_set(metadata: DraftMetadata, config: "BatchInputs") -> TrtllmCoreMetadata:
-    """The types attached alongside metadata, built from config: the core first."""
-    draft_types = [
-        metadata_type
-        for metadata_type in metadata.attached_types()
-        if not issubclass(metadata_type, DraftMetadata)
-    ]
-    draft_types.sort(key=lambda metadata_type: not issubclass(metadata_type, TrtllmCoreMetadata))
-    draft = build_metadata(draft_types, config)
+def build_draft_metadata(
+    mode: DraftMetadata, *, dense: bool, shared_kv_cache: bool
+) -> TrtllmCoreMetadata:
+    """Build one draft core for the linear draft hooks and forward pass.
+
+    MTP-Eagle uses the target's attention features. Eagle3 has a dense
+    drafter with its own MLA configuration. Both include every feature
+    requested by the attached draft hooks.
+    """
+    config = mode.config
+    manager = config.draft_kv_cache_manager
+    shares_cache = manager is None or manager is config.kv_cache_manager
+    if shares_cache != shared_kv_cache:
+        expected = "shared" if shared_kv_cache else "separate"
+        raise ValueError(f"{type(mode).__name__} requires a {expected} draft KV cache")
+
+    # The mode is constructed last, before it is added to the target registry.
+    draft_types: list[type[Metadata]] = list(mode.draft_requires)
+    for cls in mode.attached_types():
+        if issubclass(cls, DraftMetadata):
+            draft_types.extend(cls.draft_requires)
+        elif not dense:
+            draft_types.append(cls)
+
+    draft_config = dataclasses.replace(
+        config,
+        kv_cache_manager=config.kv_cache_manager if shared_kv_cache else manager,
+        draft_kv_cache_manager=None,
+        buffer_name_prefix="draft_",
+    )
+    if dense:
+        features = config.runtime_features
+        if config.draft_is_mla:
+            draft_types.append(MlaContextMetadata)
+            if features is not None and features.chunked_prefill:
+                draft_types.append(ChunkedPrefillMetadata)
+        draft_config = dataclasses.replace(
+            draft_config,
+            sparse_metadata_params=None,
+            enable_context_mla_with_cached_kv=(
+                config.draft_is_mla
+                and features is not None
+                and (features.cache_reuse or features.chunked_prefill)
+            ),
+        )
+    draft = build_metadata(list(dict.fromkeys(draft_types)), draft_config)
     assert isinstance(draft, TrtllmCoreMetadata)
+    # The target and draft kernels run sequentially in the same workspace.
+    core = mode.get_metadata(TrtllmCoreMetadata)
+    assert core is not None
+    draft.workspace = core.workspace
+    draft.cuda_graph_workspace = core.cuda_graph_workspace
+    if shared_kv_cache and not dense:
+        draft.fmha_plan_caches = core.fmha_plan_caches
     return draft
 
 
 class LinearDraftMetadata(DraftMetadata):
-    """The metadata of a linear draft chain of the target's own layers over a separate draft KV cache (MTP-Eagle).
-
-    The draft layers run the attention backend on a second set of metadata,
-    draft_set: the target's types, built over the draft KV cache. The engine
-    prepares it with each target step that drafts; the other draft metadata
-    update it in place for each draft step.
-    """
+    """Metadata for a linear MTP-Eagle draft chain over a separate draft KV cache."""
 
     requires = (TrtllmCoreMetadata,)
-
-    # Constructed after the other metadata, whose types the draft set copies.
+    draft_requires = (TrtllmCoreMetadata,)
     builds_metadata = True
 
-    def __init__(self, registry: _Registry, config: "BatchInputs") -> None:
+    def __init__(self, registry: _Registry, config: MetadataConfig) -> None:
         super().__init__(registry, config)
-        draft_manager = config.draft_kv_cache_manager
-        if draft_manager is None or draft_manager is config.kv_cache_manager:
-            raise ValueError("LinearDraftMetadata requires a separate draft KV cache")
-        # The core of the metadata the draft layers receive as attn_metadata.
-        self.draft_set = build_draft_set(
-            self,
-            dataclasses.replace(
-                config,
-                kv_cache_manager=draft_manager,
-                draft_kv_cache_manager=None,
-                buffer_name_prefix="draft_",
-            ),
-        )
-        # The target and the draft layers never run at the same time, so the
-        # draft set runs its attention kernels in the target's workspace.
-        core = self.get_metadata(TrtllmCoreMetadata)
-        self.draft_set.workspace = core.workspace
-        self.draft_set.cuda_graph_workspace = core.cuda_graph_workspace
+        self.draft_metadata = build_draft_metadata(self, dense=False, shared_kv_cache=False)
 
-    def init_cuda_graph_metadata(self, graph_metadata: "LinearDraftMetadata") -> None:
-        graph_metadata.draft_set.workspace = self.draft_set.workspace
-        graph_metadata.draft_set.cuda_graph_workspace = self.draft_set.cuda_graph_workspace
+    def init_cuda_graph_metadata(self, graph_metadata: LinearDraftMetadata) -> None:
+        self.draft_metadata.init_cuda_graph_metadata(graph_metadata.draft_metadata)

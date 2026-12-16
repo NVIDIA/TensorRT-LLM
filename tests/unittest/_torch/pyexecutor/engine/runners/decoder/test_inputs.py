@@ -504,9 +504,8 @@ def test_metadata_v2_prepare_and_preprocess_overlap_offsets(
     from tensorrt_llm._torch.attention.backends.fmha import registry as fmha_registry
     from tensorrt_llm._torch.attention.metadata import core as core_module
     from tensorrt_llm._torch.attention.metadata.base import build_metadata
-    from tensorrt_llm._torch.attention.metadata.batch_inputs import BatchInputs
+    from tensorrt_llm._torch.attention.metadata.batch_inputs import MetadataConfig
     from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
-    from tensorrt_llm._torch.metadata import KVCacheParams
     from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import inputs as inputs_module
 
     orig_empty = torch.empty
@@ -538,21 +537,16 @@ def test_metadata_v2_prepare_and_preprocess_overlap_offsets(
         host_kv_cache_block_offsets=torch.zeros((1, 4, 2, 4), dtype=torch.int32),
         copy_batch_block_offsets=lambda *args, **kwargs: None,
     )
-    cfg = BatchInputs(
-        seq_lens=torch.zeros((0,), dtype=torch.int),
-        num_contexts=0,
-        request_ids=[],
-        prompt_lens=[],
-        kv_cache_params=KVCacheParams(use_cache=True),
+    cfg = MetadataConfig(
         max_num_requests=4,
         max_num_tokens=16,
         max_num_sequences=4,
         kv_cache_manager=kv_mgr,
     )
     attn_metadata = build_metadata([TrtllmCoreMetadata], cfg)
+    assert isinstance(attn_metadata, TrtllmCoreMetadata)
 
     preparer = object.__new__(DecoderInputPreparer)
-    preparer.trtllm_gen_jit_warmup = False
     preparer._backend_step_inputs = lambda *args, **kwargs: None
     preparer._buffers = SimpleNamespace(
         previous_pos_id_offsets_cuda=torch.tensor([-2, -1], dtype=torch.int32),
@@ -571,10 +565,17 @@ def test_metadata_v2_prepare_and_preprocess_overlap_offsets(
     host.lists.num_cached_tokens_per_seq.extend([10, 20])
     scheduled = ScheduledRequests()
 
-    preparer._prepare_metadata_v2(
-        host, scheduled, attn_metadata, spec_config=None, enable_spec_decode=False
-    )
-    assert attn_metadata.kv_lens_cuda_runtime.tolist() == [11, 21]
+    for jit_warmup in (True, False):
+        preparer._prepare_metadata_v2(
+            host,
+            scheduled,
+            attn_metadata,
+            spec_config=None,
+            enable_spec_decode=False,
+            trtllm_gen_jit_warmup=jit_warmup,
+        )
+        assert attn_metadata.trtllm_gen_jit_warmup is jit_warmup
+        assert attn_metadata.kv_lens_cuda_runtime.tolist() == [11, 21]
 
     for _ in range(2):
         step_inputs_dict = {

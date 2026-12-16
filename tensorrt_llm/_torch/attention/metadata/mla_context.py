@@ -26,7 +26,7 @@ from .base import Metadata, _Registry
 from .core import TrtllmCoreMetadata
 
 if TYPE_CHECKING:
-    from .batch_inputs import BatchInputs
+    from .batch_inputs import BatchInputs, MetadataConfig
 
 
 class MlaContextMetadata(Metadata):
@@ -34,7 +34,7 @@ class MlaContextMetadata(Metadata):
 
     requires = (TrtllmCoreMetadata,)
 
-    def __init__(self, registry: _Registry, config: "BatchInputs") -> None:
+    def __init__(self, registry: _Registry, config: "MetadataConfig") -> None:
         super().__init__(registry, config)
         # Whether MLA context attention reads KV that is already in the cache
         # (KV-cache reuse or chunked prefill).

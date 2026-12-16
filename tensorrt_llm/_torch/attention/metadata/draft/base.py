@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from typing import List
+from typing import ClassVar
 
 import torch
 
@@ -26,7 +26,9 @@ from ..base import Metadata
 class DraftMetadata(Metadata):
     """Draft hooks for one-model speculative decoding.
 
-    Each implementation declares the metadata it reads in ``requires``.
+    Each implementation declares the target metadata it reads in ``requires``
+    and the features it needs on the draft model in ``draft_requires``.
+    The draft hooks and the draft forward share one ``draft_metadata`` instance.
 
     The spec worker calls four hooks around the loop, each through its
     ``_all`` form, which calls that hook on every attached draft metadata,
@@ -34,6 +36,8 @@ class DraftMetadata(Metadata):
     for and calls no other hook. The target's metadata are never modified by
     the loop.
     """
+
+    draft_requires: ClassVar[tuple[type[Metadata], ...]] = ()
 
     def begin_draft_loop(self, num_accepted: torch.Tensor) -> None:
         """Before the first draft forward, once the acceptance result is known.
@@ -71,7 +75,7 @@ class DraftMetadata(Metadata):
         for metadata in reversed(self._attached_draft_metadata()):
             metadata.end_draft_loop()
 
-    def _attached_draft_metadata(self) -> List["DraftMetadata"]:
+    def _attached_draft_metadata(self) -> list[DraftMetadata]:
         return [
             metadata for metadata in self._registry.ordered if isinstance(metadata, DraftMetadata)
         ]

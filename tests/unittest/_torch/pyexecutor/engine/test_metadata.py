@@ -568,6 +568,30 @@ def test_build_attention_metadata_v2_rejections(
         )
 
 
+def test_build_attention_metadata_v2_minimax_m3_eagle3(
+    monkeypatch: pytest.MonkeyPatch, call_builder: partial
+) -> None:
+    from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import MiniMaxM3MsaSparseAttention
+    from tensorrt_llm._torch.attention.metadata.base import UnsupportedMetadataConfiguration
+
+    build = Mock()
+    monkeypatch.setattr("tensorrt_llm._utils.get_sm_version", lambda: 103)
+    monkeypatch.setattr("tensorrt_llm._torch.attention.metadata.base.build_metadata", build)
+    build_m3 = partial(call_builder, attention_backend=MiniMaxM3MsaSparseAttention)
+    eagle3 = SimpleNamespace(
+        spec_dec_mode=SpeculativeDecodingMode.EAGLE3_ONE_MODEL,
+        is_linear_tree=True,
+        max_draft_len=3,
+    )
+    assert build_m3(spec_config=eagle3) is build.return_value
+    call_builder.keywords["model_config"].modeling_v2_target = object
+    assert build_m3() is build.return_value
+    with pytest.raises(
+        UnsupportedMetadataConfiguration, match="MiniMax-M3 Modeling V2 with Eagle3"
+    ):
+        build_m3(spec_config=eagle3)
+
+
 @pytest.mark.parametrize(
     ("mode", "cache", "embedded", "expected"),
     [

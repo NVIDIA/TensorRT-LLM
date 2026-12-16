@@ -942,13 +942,11 @@ class Eagle3OneModelWorker(SpecWorkerBase):
         # step-0 -> 1 metadata update in one launch (the step-0 epilogue). It
         # reads the pre-loop sequence lengths, since it writes the live ones.
         # V1 updates the target metadata in place. V2 uses separate draft metadata.
-        draft_metadata = (attn_metadata.get_metadata(DraftMetadata)
-                          if isinstance(attn_metadata, TrtllmCoreMetadata) else
-                          None)
+        draft_hooks = (attn_metadata.get_metadata(DraftMetadata) if isinstance(
+            attn_metadata, TrtllmCoreMetadata) else None)
         use_epilogue = (pre_draft_seq_lens is not None and self.is_mtp_eagle
                         and self.spec_decode_fast_paths
-                        and self.guided_decoder is None
-                        and draft_metadata is None
+                        and self.guided_decoder is None and draft_hooks is None
                         and hasattr(attn_metadata, "kv_lens_cuda"))
         step0 = None
         # [k + 1, b] int32 token buffer of an epilogue step: row 0 = each
@@ -985,11 +983,11 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                 # object: draft_kv_cache_context swaps buffers in place for every
                 # TrtllmAttentionMetadata, and sparse metadata all derive from it.
                 draft_scope.callback(_reset_mtp_index_share, attn_metadata)
-            if draft_metadata is not None:
-                draft_metadata.begin_draft_loop_all(num_accepted_tokens)
-                draft_scope.callback(draft_metadata.end_draft_loop_all)
-                draft_metadata.begin_draft_step_all(0)
-                draft_attn_metadata = draft_metadata.draft_set
+            if draft_hooks is not None:
+                draft_hooks.begin_draft_loop_all(num_accepted_tokens)
+                draft_scope.callback(draft_hooks.end_draft_loop_all)
+                draft_hooks.begin_draft_step_all(0)
+                draft_attn_metadata = draft_hooks.draft_metadata
                 # The attention custom ops resolve the metadata from the
                 # model's extra attributes, not from their arguments.
                 extra_attrs = get_model_extra_attrs()
@@ -1008,7 +1006,7 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                         enable_draft_locality_domain_forkjoin=True))
             attn_metadata = draft_attn_metadata
             inputs["attn_metadata"] = draft_attn_metadata
-            if (draft_metadata is None and self.is_mtp_eagle
+            if (draft_hooks is None and self.is_mtp_eagle
                     and is_dsa_cache_manager(draft_kv_cache_manager)):
                 # Overlap scheduling corrects kv_lens_cuda from the runtime
                 # accepted-token counts inside the captured graph. The target
@@ -1321,10 +1319,10 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                     }
 
                 # Update attn_metadata for the next iteration.
-                if draft_metadata is not None:
-                    draft_metadata.end_draft_step_all(i)
+                if draft_hooks is not None:
+                    draft_hooks.end_draft_step_all(i)
                     if i + 1 < runtime_draft_len:
-                        draft_metadata.begin_draft_step_all(i + 1)
+                        draft_hooks.begin_draft_step_all(i + 1)
                 elif i == 0:
                     attn_metadata._seq_lens[:batch_size].fill_(1)
                     if step0 is None:  # else: done by the step-0 epilogue

@@ -25,7 +25,7 @@ from ..core import TrtllmCoreMetadata
 from .base import DraftMetadata
 
 if TYPE_CHECKING:
-    from ..batch_inputs import BatchInputs
+    from ..batch_inputs import BatchInputs, MetadataConfig
 
 
 class LinearDraftLengthsMetadata(DraftMetadata):
@@ -34,13 +34,14 @@ class LinearDraftLengthsMetadata(DraftMetadata):
     Step 0 runs the target step's rows. Each later step runs one token per
     sequence, every row as a generation row, over a KV cache rewound to the
     accepted tokens. Before each step this metadata writes those rows and
-    lengths into the core of the draft set, on the device only, so the loop
+    lengths into the draft core on the device only, so the loop
     can run inside a captured CUDA graph.
     """
 
     requires = (TrtllmCoreMetadata,)
+    draft_requires = (TrtllmCoreMetadata,)
 
-    def __init__(self, registry: _Registry, config: "BatchInputs") -> None:
+    def __init__(self, registry: _Registry, config: MetadataConfig) -> None:
         super().__init__(registry, config)
         num_rows = config.max_num_sequences
         # KV-length offsets of the steps after the first: the target step's
@@ -74,20 +75,19 @@ class LinearDraftLengthsMetadata(DraftMetadata):
 
     def begin_draft_step(self, step: int) -> None:
         target = self._target_inputs
-        draft = self.draft_set
+        draft = self.draft_metadata
         num_seqs = target.num_seqs
         if step == 0:
             num_contexts = target.num_contexts
             draft._set_rows(target.seq_lens, num_contexts)
-            draft.seq_lens_cuda.copy_(draft.base_seq_lens_cuda[:num_seqs])
+            draft._restore_device_seq_lens(num_seqs)
         else:
             num_contexts = 0
             draft._set_rows(self._one_token_per_seq[:num_seqs], num_contexts)
             draft.seq_lens_cuda.fill_(1)
         draft.invalidate_step_caches()
         # Recomputed from the staged lengths at every step, so nothing accumulates.
-        kv_lens_cuda = draft.kv_lens_cuda[:num_seqs]
-        kv_lens_cuda.copy_(draft.base_kv_lens_cuda[:num_seqs])
+        kv_lens_cuda = draft._restore_device_kv_lens(num_seqs)
         if step == 0:
             if target.kv_lens_offsets is not None and num_seqs > num_contexts:
                 kv_lens_cuda[num_contexts:] += target.kv_lens_offsets[: num_seqs - num_contexts]

@@ -1409,7 +1409,7 @@ def test_metadata_v2_draft_loop_restores_binding_and_transitions(
         mla_context as mla_context_module
     from tensorrt_llm._torch.attention.metadata.base import build_metadata
     from tensorrt_llm._torch.attention.metadata.batch_inputs import (
-        BatchInputs, SpecStepInputs)
+        BatchInputs, MetadataConfig, SpecStepInputs)
     from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
     from tensorrt_llm._torch.attention.metadata.draft.base import DraftMetadata
     from tensorrt_llm._torch.attention.metadata.draft.dense_linear import \
@@ -1485,12 +1485,7 @@ def test_metadata_v2_draft_loop_restores_binding_and_transitions(
     cached_tokens = [0, 10, 20]
     num_accepted = torch.tensor([1, 2, 3], dtype=torch.int32)
 
-    cfg = BatchInputs(
-        seq_lens=torch.zeros((0, ), dtype=torch.int32),
-        num_contexts=0,
-        request_ids=[],
-        prompt_lens=[],
-        kv_cache_params=KVCacheParams(use_cache=True),
+    cfg = MetadataConfig(
         max_num_requests=batch_size,
         max_num_tokens=16,
         max_num_sequences=batch_size,
@@ -1510,8 +1505,7 @@ def test_metadata_v2_draft_loop_restores_binding_and_transitions(
     )
     draft_meta = core.get_metadata(draft_cls)
     assert draft_meta is not None
-    draft_set = draft_meta.draft_set
-    assert draft_set.kv_cache_manager is draft_mgr
+    draft_metadata = draft_meta.draft_metadata
 
     step_inputs = BatchInputs(
         seq_lens=seq_lens,
@@ -1529,14 +1523,12 @@ def test_metadata_v2_draft_loop_restores_binding_and_transitions(
             max_total_draft_tokens=runtime_draft_len,
             tokens_per_gen_step=runtime_draft_len + 1,
         ),
-        max_num_requests=batch_size,
-        max_num_tokens=16,
-        max_num_sequences=batch_size,
-        kv_cache_manager=target_mgr,
-        draft_kv_cache_manager=draft_mgr,
     )
     core.prepare_all(step_inputs)
-    draft_set.prepare_all(step_inputs)
+    draft_metadata.prepare_all(step_inputs)
+    assert core.inputs is draft_metadata.inputs is step_inputs
+    assert core.kv_cache_manager is target_mgr
+    assert draft_metadata.kv_cache_manager is draft_mgr
 
     target_seq_lens_before = core.seq_lens.clone()
     target_seq_lens_cuda_before = core.seq_lens_cuda.clone()
@@ -1552,21 +1544,21 @@ def test_metadata_v2_draft_loop_restores_binding_and_transitions(
     def run_draft_forward(draft_model, inputs, spec_metadata, step_idx: int):
         extra = get_model_extra_attrs()
         assert extra is not None
-        assert extra["attention_metadata"]() is draft_set
-        assert inputs["attn_metadata"] is draft_set
+        assert extra["attention_metadata"]() is draft_metadata
+        assert inputs["attn_metadata"] is draft_metadata
         step_snapshots.append({
             "step":
             step_idx,
             "num_contexts":
-            draft_set.num_contexts,
+            draft_metadata.num_contexts,
             "seq_lens":
-            draft_set.seq_lens.tolist(),
+            draft_metadata.seq_lens.tolist(),
             "seq_lens_cuda":
-            draft_set.seq_lens_cuda.tolist(),
+            draft_metadata.seq_lens_cuda.tolist(),
             "kv_lens_cuda":
-            draft_set.kv_lens_cuda[:batch_size].tolist(),
+            draft_metadata.kv_lens_cuda[:batch_size].tolist(),
             "host_request_types":
-            draft_set.host_request_types[:batch_size].tolist(),
+            draft_metadata.host_request_types[:batch_size].tolist(),
         })
         if fail_on_step is not None and step_idx == fail_on_step:
             raise _InjectedDraftError(f"injected failure at step {step_idx}")
