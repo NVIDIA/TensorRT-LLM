@@ -161,13 +161,24 @@ class _Pool:
 def _pools(dkv: Dkv, manager: KVCacheManager) -> list[_Pool]:
     from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheTier
 
-    return [
-        _Pool(int(pool.base_address), int(group.num_slots) * pool.slot_bytes, pool.slot_bytes)
-        for group in manager.pool_group_descs
-        if any(v.layer_group_id in dkv.life_cycles for v in group.slot_desc.variants)
-        for pool in group.pools
-        if pool.storage_medium == CacheTier.GPU_MEM
-    ]
+    targets = set(dkv.life_cycles)
+    pools = []
+    for group in manager.pool_group_descs:
+        groups = {int(v.layer_group_id) for v in group.slot_desc.variants}
+        if targets.isdisjoint(groups):
+            continue
+        if not groups <= targets:
+            raise ValueError("DKV cannot map a pool shared with a non-target group")
+        for pool in group.pools:
+            if pool.storage_medium == CacheTier.GPU_MEM:
+                pools.append(
+                    _Pool(
+                        int(pool.base_address),
+                        int(group.num_slots) * pool.slot_bytes,
+                        pool.slot_bytes,
+                    )
+                )
+    return pools
 
 
 def _export(pool: _Pool) -> list[tuple[int, bytes]]:

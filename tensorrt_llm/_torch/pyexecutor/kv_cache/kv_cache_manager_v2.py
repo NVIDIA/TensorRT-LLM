@@ -2594,6 +2594,7 @@ class KVCacheManagerV2(BaseResourceManager):
     inforward_snapshot_rows: int = 0
     # The group sharing this manager's target attention blocks.
     dkv: Optional[Dkv] = None
+    has_independent_draft_kv: bool = False
     # Block width of a drafter whose layers share this manager, else 0.
     _shared_draft_block_width: int = 0
     # Deferred KvCache closes of finished generation-only requests (enable_deferred_close);
@@ -2855,14 +2856,14 @@ class KVCacheManagerV2(BaseResourceManager):
                 self._planned_donation = remote_config
         self.mapping = mapping
         if enable_dkv:
-            if is_disagg:
-                raise ValueError("DKV does not support disaggregated KV transfer")
             if kv_cache_config.enable_kv_pool_rebalance:
                 raise ValueError("DKV requires fixed GPU pools. Disable KV pool rebalance.")
             if kv_connector_manager is not None:
                 raise ValueError("DKV does not support KV cache connectors")
-            if kv_cache_config.disk_cache_size or (remote_config and remote_config.level):
-                raise ValueError("DKV does not support disk or remote cache levels")
+            if kv_cache_config.disk_cache_size:
+                raise ValueError("DKV does not support disk cache levels")
+            if not is_disagg and remote_config is not None and remote_config.level is not None:
+                raise ValueError("DKV requires disaggregated context for a remote cache level")
             if sparse_kv_offload_config is not None:
                 raise ValueError("DKV requires GPU-backed attention pools")
         # Standalone-drafter opt-ins of this manager (see DRAFT_KV_OPT_IN_KWARGS).
@@ -3060,8 +3061,10 @@ class KVCacheManagerV2(BaseResourceManager):
         self._helix_cp_rank = mapping.cp_rank if self._has_cp_helix else 0
         self._helix_cp_size = mapping.cp_size if self._has_cp_helix else 1
         if enable_dkv:
-            if is_draft or self.draft_layer_ids:
-                raise ValueError("DKV does not support draft managers or draft-owned layers")
+            if is_draft:
+                raise ValueError("DKV does not support a separate draft manager")
+            if not is_disagg and self.draft_layer_ids:
+                raise ValueError("DKV requires disaggregated context for draft-owned layers")
             self.dkv = make_dkv(mapping, tokens_per_block)
         # tokens_per_block stays the physical page size. Each Helix or DKV
         # ledger block covers one physical page per rank.
@@ -3076,10 +3079,12 @@ class KVCacheManagerV2(BaseResourceManager):
                     "agree on prefix hashes. "
                     "Set kv_cache_config.enable_block_reuse=False."
                 )
-            # K-only draft latents shard by page over CP like the target's.
-            if is_draft or any(
-                layer.owner is KVCacheLayerOwner.DRAFT and layer.kv_factor != 1
-                for layer in draft_layer_specs or ()
+            if is_draft or (
+                not is_disagg
+                and any(
+                    layer.owner is KVCacheLayerOwner.DRAFT and layer.kv_factor != 1
+                    for layer in draft_layer_specs or ()
+                )
             ):
                 raise ValueError(
                     "KVCacheManagerV2 does not support a draft cache manager or "
@@ -3730,6 +3735,9 @@ class KVCacheManagerV2(BaseResourceManager):
             )
         config = self._add_mixed_precision_layers(config)
         config = self._lay_out_regions(config)
+        # A model can append draft layers after virtual target layers during region registration.
+        independent_draft = self._independent_draft_layers()
+        self.has_independent_draft_kv = bool(independent_draft)
         arena_bytes = sparse_arena_bytes(config, self.max_batch_size)
         if arena_bytes > reserved_arena_bytes:
             raise RuntimeError(
@@ -3785,6 +3793,7 @@ class KVCacheManagerV2(BaseResourceManager):
             has_host_cache_tier
             or kv_cache_config.remote_cache_config is not None
             or self.dkv is not None
+            or self.has_independent_draft_kv
             or (self._has_cp_helix and not is_disagg)
         )
         if not sync_init_status:
@@ -3804,12 +3813,16 @@ class KVCacheManagerV2(BaseResourceManager):
                 local_init_status = _KVCacheManagerInitStatus.ABORT
             else:
                 try:
+                    if independent_draft:
+                        self._validate_draft_storage(config, independent_draft)
                     candidate = self._allocate_cache_pools(
                         config,
                         event_manager=event_sink,
                         cold_page_codec=create_cold_page_codec(config),
                         max_gpu_total_bytes=kv_cache_config.max_gpu_total_bytes,
                     )
+                    if self.dkv is not None or independent_draft:
+                        self._configure_sharded_groups(config, candidate, independent_draft)
                 except Exception as error:
                     if isinstance(error, KVCacheDiskOOMError):
                         init_error = _disk_tier_init_error(config.cache_tiers, error)
@@ -3891,17 +3904,6 @@ class KVCacheManagerV2(BaseResourceManager):
                 "Admission therefore reserves each request's offloaded history through its last "
                 "token, which admits fewer requests. Set kv_cache_config.host_cache_size to give "
                 "evicted pages a host tier."
-            )
-        if self.dkv is not None:
-            target_layers = {
-                int(layer.layer_id)
-                for layer in config.layers
-                if isinstance(layer, AttentionLayerConfig)
-            }
-            self.dkv.life_cycles = tuple(
-                group
-                for group, layers in enumerate(self._layer_ids_by_group)
-                if not target_layers.isdisjoint(layers)
             )
         if self.event_manager is not None:
             self.event_manager.set_layer_group_window_sizes(
@@ -4492,6 +4494,78 @@ class KVCacheManagerV2(BaseResourceManager):
         if layer is not None:
             return layer.kv_factor
         return self.kv_factor
+
+    def _independent_draft_layers(self) -> set[int]:
+        """Return native draft IDs that require a separate window and full logical blocks."""
+        if self.dkv is None and not self._has_cp_helix:
+            return set()
+        # Helix can shard K-only draft latents by page with the target.
+        return {
+            self.layer_offsets[layer]
+            for layer in self.draft_layer_ids
+            if self.dkv is not None or self.get_layer_kv_factor(layer) != 1
+        }
+
+    def _validate_draft_storage(self, config: KVCacheManagerConfigPy, draft: set[int]) -> None:
+        """Check that each local draft head can store every token in a logical block."""
+        attention = {
+            int(layer.layer_id): layer
+            for layer in config.layers
+            if isinstance(layer, AttentionLayerConfig)
+        }
+        for local_id in draft:
+            spec = self._explicit_layer_spec(local_id)
+            layer = attention.get(local_id)
+            if (
+                not self.is_disagg
+                or spec is None
+                or spec.kv_factor != 2
+                or layer is None
+                or layer.sliding_window_size is None
+            ):
+                raise ValueError(
+                    "DKV and Helix require disaggregated serving and an explicit history "
+                    "window for independent draft-owned K/V layers"
+                )
+            sizes = {buf.role: buf.size for buf in layer.buffers}
+            expected = {
+                role: spec.bytes_per_token(role) * self._ledger_tokens_per_block
+                for role in spec.buffer_roles
+            }
+            if sizes != expected:
+                raise ValueError(
+                    f"Draft layer {local_id} must store a full logical block for each local head"
+                )
+
+    def _configure_sharded_groups(
+        self, config: KVCacheManagerConfigPy, impl: KVCacheManagerPy, draft: set[int]
+    ) -> None:
+        """Keep independent draft storage out of every target group and physical pool."""
+        targets = {
+            int(layer.layer_id)
+            for layer in config.layers
+            if isinstance(layer, AttentionLayerConfig)
+        } - draft
+        target_groups = []
+        draft_groups = set()
+        # A layer can split its buffers across several native groups.
+        for group, buffers in enumerate(impl.buffer_grouping):
+            layers = {int(buffer.layer_id) for buffer in buffers}
+            if not draft.isdisjoint(layers):
+                if not layers <= draft:
+                    raise ValueError("Target and draft layers cannot share a layer group")
+                draft_groups.add(group)
+            elif not targets.isdisjoint(layers):
+                target_groups.append(group)
+        if draft:
+            for pool in impl.pool_group_descs:
+                groups = {int(v.layer_group_id) for v in pool.slot_desc.variants}
+                if not draft_groups.isdisjoint(groups) and not groups <= draft_groups:
+                    raise ValueError("Target and draft layers cannot share a cache pool")
+        if self.dkv is not None:
+            if not target_groups:
+                raise ValueError("DKV requires at least one target attention group")
+            self.dkv.life_cycles = tuple(target_groups)
 
     @cached_property
     def _layer_ids_by_group(self) -> list[list[int]]:
@@ -7004,7 +7078,9 @@ class KVCacheManagerV2(BaseResourceManager):
         does not lay out makes ``get_page_table`` fail rather than guess. Under mixed-precision
         KV it names the layers (``_mixed_precision_layer_ids``)."""
         if self.dkv is not None:
-            raise ValueError("KV sharing and transfer cannot describe DKV page ownership")
+            raise ValueError("KV sharing cannot describe DKV page ownership")
+        if self.has_independent_draft_kv:
+            raise ValueError("KV sharing cannot describe independent draft K/V pages")
         latent = self.kv_factor == 1 and all(
             int(layer.kv_factor) == 1 for layer in explicit_layer_specs(self).values()
         )
@@ -9389,6 +9465,8 @@ class KVCacheManagerV2(BaseResourceManager):
         larger than the pool is rejected when it arrives either way; see
         ``get_request_kv_block_budget``.
         """
+        if self.dkv is not None:
+            raise ValueError("DKV only supports the context side of disaggregated serving")
         if self.completion_admission_blocked(req):
             if self._reserves_completion and req.py_request_id in self.kv_cache_map:
                 # Its prefix match would pin pages the waiter needs.

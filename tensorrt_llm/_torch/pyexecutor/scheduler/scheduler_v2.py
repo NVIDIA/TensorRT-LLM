@@ -327,6 +327,14 @@ class KVCacheV2Scheduler(RequestScheduler):
             f"KVCacheV2Scheduler requires KVCacheManagerV2, got {type(kv_cache_manager).__name__}"
         )
         self.kv_cache_manager = kv_cache_manager
+        if kv_cache_manager.dkv is not None:
+            if (
+                draft_kv_cache_manager is not None
+                and draft_kv_cache_manager is not kv_cache_manager
+            ):
+                raise ValueError("DKV does not support a separate draft manager")
+            # Losing one shard invalidates the logical block for every rank.
+            recover_lost_kv_per_rank = False
         self.draft_kv_cache_manager = draft_kv_cache_manager
         self.enable_joint_kv_cache_reuse = kv_cache_manager.enable_joint_kv_cache_reuse
         # The draft pool to keep in lockstep with the target, or None when

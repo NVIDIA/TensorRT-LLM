@@ -30,6 +30,7 @@ from test_common.interface_checks import verify_instance
 from test_common.llm_request_stubs import make_llm_request_mock
 
 from tensorrt_llm._torch.pyexecutor.ced_replay import EncoderReplay, encoder_replay_tokens
+from tensorrt_llm._torch.pyexecutor.kv_cache.dkv import Dkv
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     BlockReusePolicy,
     CompletionCapacityError,
@@ -1871,6 +1872,15 @@ class TestKVPagesLostToAFailedRemoteLevel:
         with pytest.raises(RemoteMemError, match="lock step"):
             sched.schedule_request([make_gen_request(0)], set())
         assert mgr.try_allocate_generation.called == fails_during_pass
+
+    def test_dkv_stops_on_remote_failure_even_with_per_rank_recovery(self):
+        mgr = make_kv_cache_manager()
+        mgr.dkv = Dkv(2, 0, 64, lambda value: [value, value])
+        mgr.has_remote_cache_level = True
+        mgr.any_remote_level_failed = True
+        sched = make_scheduler(mgr, max_num_tokens=1000, recover_lost_kv_per_rank=True)
+        with pytest.raises(RemoteMemError, match="lock step"):
+            sched.schedule_request([make_ctx_request(0, 128)], set())
 
     def test_a_per_rank_scheduler_never_polls_the_level(self):
         """TP1 and attention DP recover per request: no per-pass query."""

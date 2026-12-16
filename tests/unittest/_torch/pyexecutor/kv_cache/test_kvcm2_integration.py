@@ -2273,6 +2273,27 @@ class TestRemoteTierInitStatus:
         return donor, add_remote_level
 
     @pytest.mark.cpu_only
+    def test_dkv_context_keeps_the_remote_level_below_the_gpu(self, tmp_path) -> None:
+        config = self._config(tmp_path, level={"size": 16 << 20}, transport={"kind": "fabric"})
+        dist = Mock()
+        dist.allreduce.side_effect = lambda value, op: value
+        impl = Mock(cache_tier_list=[CacheTier.GPU_MEM, CacheTier.REMOTE])
+        with patch.object(Distributed, "get", return_value=dist):
+            manager, constructor = _make_manager_for_cache_tier_test(
+                config,
+                [impl],
+                mapping=Mapping(world_size=8, cp_size=8),
+                enable_dkv=True,
+                is_disagg=True,
+            )
+        assert manager.has_remote_cache_level
+        gpu, remote = constructor.call_args.args[0].cache_tiers
+        assert isinstance(gpu, GpuCacheTierConfig)
+        assert remote.tier == CacheTier.REMOTE
+        assert remote.quota == 16 << 20
+        assert manager.dkv is not None and manager.dkv.life_cycles == (0,)
+
+    @pytest.mark.cpu_only
     def test_the_manager_waits_for_its_donation_once_its_claims_are_done(self, tmp_path) -> None:
         """Without the estimation the target starts the donation itself: it is placed before warmup and capture."""
         donor, add_remote_level = self._starting_donor()

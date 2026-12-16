@@ -108,6 +108,7 @@ def _schedule(mapping: Mapping) -> None:
         mapping=mapping,
         vocab_size=32000,
         enable_dkv=True,
+        is_disagg=mapping.has_cp_ulysses(),
     )
     try:
         dkv = manager.dkv
