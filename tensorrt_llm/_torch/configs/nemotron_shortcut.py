@@ -121,6 +121,8 @@ class NemotronShortcutTextConfig(PretrainedConfig):
         if self.moe_router_bias_space not in ("score", "logit"):
             raise ValueError("moe_router_bias_space must be 'score' or 'logit'.")
         super().__post_init__(**kwargs)
+        if self.architectures is None:
+            self.architectures = [self.causal_lm_architecture]
 
     @property
     def gdp_conv_section_widths(self) -> list[int]:
@@ -155,3 +157,16 @@ class NemotronShortcutConfig(PretrainedConfig):
         super().__post_init__(**kwargs)
         if self.text_config.dtype is None:
             self.text_config.dtype = self.dtype
+
+
+def num_mtp_layers_for_config(config: Any) -> int | None:
+    """Return the physical MTP layer count stored by a Nemotron Shortcut checkpoint."""
+    num_layers = getattr(config, "num_nextn_predict_layers", None)
+    if num_layers is None:
+        num_layers = getattr(config, "mtp_num_hidden_layers", None)
+    if num_layers is None:
+        return None
+    if num_layers > 0 and getattr(config, "mtp_use_repeated_layer", False):
+        # Each prediction depth reuses the same physical checkpoint layer.
+        return 1
+    return num_layers

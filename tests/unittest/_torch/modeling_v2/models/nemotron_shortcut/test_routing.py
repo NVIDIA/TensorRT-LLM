@@ -631,3 +631,42 @@ def test_rejects_incompatible_vision_before_encoder_construction():
     }
     with pytest.raises(NoTarget, match="Pixtral axial image tower"):
         _route(None, 4, 2, settings={"media_config": media})
+
+
+@pytest.mark.parametrize(
+    ("num_layers", "repeated", "expected_layers", "expect_eagle"),
+    [
+        (2, True, 1, True),
+        (2, False, 2, False),
+        (0, True, 0, False),
+    ],
+)
+@pytest.mark.parametrize(
+    "pass_model_cls", [False, True], ids=["routing_declaration", "decoder_cls"]
+)
+def test_num_mtp_layers_declaration(
+    num_layers: int,
+    repeated: bool,
+    expected_layers: int,
+    expect_eagle: bool,
+    pass_model_cls: bool,
+) -> None:
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import ShortcutForCausalLM
+    from tensorrt_llm._torch.models.modeling_utils import resolve_num_mtp_layers
+
+    text = NemotronShortcutTextConfig(
+        num_nextn_predict_layers=num_layers,
+        mtp_use_repeated_layer=repeated,
+    )
+    assert text.architectures == [NemotronShortcutTextConfig.causal_lm_architecture]
+    assert NemotronShortcutTextConfig(architectures=[]).architectures == []
+
+    model_cls = ShortcutForCausalLM if pass_model_cls else None
+    assert resolve_num_mtp_layers(text, model_cls=model_cls) == expected_layers
+
+    if num_layers > 0:
+        spec = MTPDecodingConfig(max_draft_len=num_layers)
+        update_spec_config_from_model_config(spec, text, target_model_cls=model_cls)
+        assert spec.num_nextn_predict_layers == expected_layers
+        assert spec.spec_dec_mode.is_mtp_eagle_one_model() is expect_eagle
+        assert spec.max_draft_len == num_layers

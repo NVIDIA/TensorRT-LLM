@@ -16,9 +16,7 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
 
-from ..pyexecutor.config_utils import (is_glm5_next, is_nemotron_hybrid,
-                                       is_nemotron_shortcut,
-                                       match_nemotron_h_layer_types)
+from ..pyexecutor.config_utils import match_nemotron_h_layer_types
 from ..pyexecutor.sampler import TorchSampler
 from ..pyexecutor.sampler.watermark import WatermarkSpecState
 from ..speculative.interface import SpecMetadata
@@ -538,18 +536,16 @@ def _build_spec_metadata(spec_config,
     return None
 
 
-def get_mtp_hidden_size(model_config) -> int:
+def get_mtp_hidden_size(model_config, model_cls=None) -> int:
+    from ..models.modeling_utils import resolve_mtp_hidden_size
+
     pretrained_config = getattr(model_config, "pretrained_config", model_config)
-    if getattr(pretrained_config, "model_type", None) == "qwen4_exp":
-        pretrained_config = pretrained_config.text_config
+    declared = resolve_mtp_hidden_size(pretrained_config, model_cls=model_cls)
+    if declared is not None:
+        return declared
     hidden_size = getattr(pretrained_config, "hidden_size", None)
     if hidden_size is None:
         hidden_size = getattr(model_config, "hidden_size")
-    model_type = getattr(pretrained_config, "model_type", None)
-    if model_type == "deepseek_v4":
-        return hidden_size * getattr(pretrained_config, "hc_mult", 1)
-    if model_type == "qwen4_exp_text":
-        return hidden_size * getattr(pretrained_config, "hc_count", 1)
     return hidden_size
 
 
@@ -562,6 +558,7 @@ def get_spec_resource_manager(model_engine):
     spec_config = model_engine.spec_config
     if spec_config is None:
         return None
+    model_cls = type(model_engine.model)
     model_config = model_engine.model.config
     max_num_requests = model_engine.batch_size
     max_seq_len = model_engine.max_seq_len
@@ -581,7 +578,7 @@ def get_spec_resource_manager(model_engine):
             return MTPEagleDynamicTreeResourceManager(
                 spec_config,
                 model_config.torch_dtype,
-                get_mtp_hidden_size(model_config),
+                get_mtp_hidden_size(model_config, model_cls=model_cls),
                 max_num_requests,
                 sa_manager=sa_manager,
                 num_seq_slots=num_seq_slots,
@@ -593,7 +590,7 @@ def get_spec_resource_manager(model_engine):
             return Eagle3ResourceManager(
                 spec_config,
                 model_config.torch_dtype,
-                get_mtp_hidden_size(model_config),
+                get_mtp_hidden_size(model_config, model_cls=model_cls),
                 max_num_requests,
                 max_seq_len,
                 max_num_tokens,
@@ -613,7 +610,7 @@ def get_spec_resource_manager(model_engine):
         return MTPHiddenStatesManager(
             spec_config,
             model_config.torch_dtype,
-            get_mtp_hidden_size(model_config),
+            get_mtp_hidden_size(model_config, model_cls=model_cls),
             max_num_requests,
             sa_manager=sa_manager,
             num_seq_slots=num_seq_slots,
@@ -912,6 +909,10 @@ def update_spec_config_from_model_config(spec_config,
                                          target_model_cls=None):
     from tensorrt_llm.llmapi.llm_args import (MTPDecodingConfig,
                                               _MTPDraftCheckpointType)
+
+    from ..models.modeling_utils import (resolve_allows_separate_draft_kv_cache,
+                                         resolve_language_model_config,
+                                         resolve_num_mtp_layers)
     if not isinstance(spec_config, MTPDecodingConfig):
         return
 
@@ -920,11 +921,8 @@ def update_spec_config_from_model_config(spec_config,
             and architectures[0] in _GEMMA4_SHARED_KV_TARGET_ARCHITECTURES):
         spec_config._use_shared_kv_cache = (
             spec_config.spec_dec_mode.is_mtp_eagle_one_model())
-    if is_glm5_next(model_config):
-        # The glm_kpool slot tables live in the recurrent metadata and are not
-        # switched by draft_kv_cache_context. Keep the MTP layers in the
-        # target KV cache manager so that one table is valid for both target
-        # and draft layers.
+    if not resolve_allows_separate_draft_kv_cache(model_config,
+                                                  target_model_cls):
         spec_config._allow_separate_draft_kv_cache = False
 
     # The target implementation owns the contract for its MTP drafter. Some one-model MTP
@@ -945,9 +943,7 @@ def update_spec_config_from_model_config(spec_config,
             checkpoint_type = _MTPDraftCheckpointType.HEAD_REPLACEMENT
     spec_config._mtp_draft_checkpoint_type = checkpoint_type
 
-    language_config = getattr(model_config, "llm_config", None)
-    if language_config is not None and is_nemotron_hybrid(language_config):
-        model_config = language_config
+    model_config = resolve_language_model_config(model_config, target_model_cls)
 
     # When MTP heads live in a separate checkpoint, prefer that checkpoint's
     # layer count / pattern over the target model's (which may have no MTP or
@@ -967,16 +963,15 @@ def update_spec_config_from_model_config(spec_config,
     if draft_nextn is not None:
         num_nextn_predict_layers = draft_nextn
     else:
-        num_nextn_predict_layers = getattr(model_config,
-                                           "num_nextn_predict_layers", None)
+        num_nextn_predict_layers = resolve_num_mtp_layers(
+            model_config, target_model_cls)
+        if num_nextn_predict_layers is None:
+            num_nextn_predict_layers = getattr(model_config,
+                                               "num_nextn_predict_layers", None)
         if num_nextn_predict_layers is None:
             num_nextn_predict_layers = getattr(model_config,
                                                "mtp_num_hidden_layers", None)
         if num_nextn_predict_layers is None:
-            num_nextn_predict_layers = 1
-        if (num_nextn_predict_layers > 0 and is_nemotron_shortcut(model_config)
-                and getattr(model_config, "mtp_use_repeated_layer", False)):
-            # Each prediction depth reuses the same physical checkpoint layer.
             num_nextn_predict_layers = 1
     if (draft_nextn is None and num_nextn_predict_layers == 0
             and spec_config.uses_replacement_heads):
@@ -1011,7 +1006,7 @@ def update_spec_config_from_model_config(spec_config,
 
 def update_spec_config_from_loaded_model(spec_config, model) -> None:
     """Populate spec config fields from loaded target and draft model configs."""
-    update_spec_config_from_model_config(spec_config, model.config)
+    update_spec_config_from_model_config(spec_config, model.config, type(model))
     draft_config = getattr(model, 'draft_config', None)
     if draft_config is not None:
         update_spec_config_from_draft_model_config(

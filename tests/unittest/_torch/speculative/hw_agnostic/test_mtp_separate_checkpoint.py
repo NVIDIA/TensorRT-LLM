@@ -403,14 +403,22 @@ def test_replacement_without_head_count_uses_shared_head(tmp_path, architecture)
 
 
 @pytest.mark.cpu_only
-def test_nemotron_embedded_multimodal_mtp_uses_language_config() -> None:
+@pytest.mark.parametrize(
+    "architecture",
+    [
+        "NemotronH_Nano_VL_V2",
+        "NemotronH_Nano_Omni_Reasoning_V3",
+        "NemotronH_Omni_Reasoning_V3",
+    ],
+)
+def test_nemotron_embedded_multimodal_mtp_uses_language_config(architecture: str) -> None:
     language_config = SimpleNamespace(
         architectures=["NemotronHForCausalLM"],
         num_nextn_predict_layers=2,
         hybrid_override_pattern="*E",
         mtp_layers_block_type=["attention", "moe"],
     )
-    config = SimpleNamespace(llm_config=language_config)
+    config = SimpleNamespace(architectures=[architecture], llm_config=language_config)
     spec_config = MTPDecodingConfig(max_draft_len=3)
 
     update_spec_config_from_model_config(spec_config, config)
@@ -419,6 +427,39 @@ def test_nemotron_embedded_multimodal_mtp_uses_language_config() -> None:
     assert spec_config.spec_dec_mode.is_mtp_vanilla()
     assert spec_config.max_draft_len == 2
     assert not spec_config.uses_replacement_heads
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "architecture",
+    ["Glm5NextForCausalLM", "Glm5NextForConditionalGeneration"],
+)
+def test_glm5_next_disallows_separate_draft_kv_cache_with_v2_target_cls(architecture: str) -> None:
+    from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
+    from tensorrt_llm._torch.speculative.interface import should_use_separate_draft_kv_cache
+    from tensorrt_llm._torch.speculative.utils import update_spec_config_from_loaded_model
+
+    class _DirectDecoderSubclass(DecoderModelForCausalLM):
+        def __init__(self, cfg: PretrainedConfig) -> None:
+            nn.Module.__init__(self)
+            self.model_config = SimpleNamespace(pretrained_config=cfg)
+
+        def __post_init__(self) -> None:
+            pass
+
+        def __pp_init__(self) -> None:
+            pass
+
+    config = PretrainedConfig(architectures=[architecture], num_nextn_predict_layers=1)
+
+    spec_from_cls = MTPDecodingConfig(max_draft_len=3)
+    update_spec_config_from_model_config(spec_from_cls, config, _DirectDecoderSubclass)
+    assert not should_use_separate_draft_kv_cache(spec_from_cls)
+
+    spec_from_model = MTPDecodingConfig(max_draft_len=3)
+    model_stub = _DirectDecoderSubclass(config)
+    update_spec_config_from_loaded_model(spec_from_model, model_stub)
+    assert not should_use_separate_draft_kv_cache(spec_from_model)
 
 
 @pytest.mark.cpu_only

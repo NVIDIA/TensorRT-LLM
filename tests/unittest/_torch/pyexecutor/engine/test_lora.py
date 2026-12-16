@@ -983,3 +983,110 @@ def test_executor_shares_lora_configuration_with_real_cache_constructor(
     resolve.assert_called_once_with(model, engine.input_processor)
     assert configs[0].owner is configs[1].owner
     assert engine._lora_model is model.language_model
+
+
+def test_mamba_lora_projection_dims_resolved_from_model_declaration() -> None:
+    from tensorrt_llm._torch.models.modeling_utils import resolve_mamba_lora_projection_dims
+
+    mamba_fields = dict(mamba_head_dim=64, mamba_num_heads=8, n_groups=4, ssm_state_size=128)
+    expected_inner = 64 * 8
+    expected_in_proj = 2 * expected_inner + 2 * 4 * 128 + 8
+
+    for arch in ("NemotronHForCausalLM", "NemotronHPuzzleForCausalLM"):
+        cfg = SimpleNamespace(architectures=[arch], **mamba_fields)
+        assert resolve_mamba_lora_projection_dims(cfg) == (expected_in_proj, expected_inner)
+
+    composite_vl = SimpleNamespace(
+        architectures=["NemotronH_Nano_VL_V2"],
+        llm_config=SimpleNamespace(architectures=["NemotronHForCausalLM"], **mamba_fields),
+    )
+    assert resolve_mamba_lora_projection_dims(composite_vl) == (expected_in_proj, expected_inner)
+
+    unwrapped_vl = SimpleNamespace(architectures=["NemotronH_Nano_VL_V2"], **mamba_fields)
+    assert resolve_mamba_lora_projection_dims(unwrapped_vl) == (expected_in_proj, expected_inner)
+
+    disabled = SimpleNamespace(
+        architectures=["NemotronHForCausalLM"], mamba_head_dim=0, mamba_num_heads=8
+    )
+    assert resolve_mamba_lora_projection_dims(disabled) is None
+
+    non_mamba = SimpleNamespace(architectures=["LlamaForCausalLM"], **mamba_fields)
+    assert resolve_mamba_lora_projection_dims(non_mamba) is None
+
+
+@pytest.mark.parametrize(
+    ("architecture", "expect_mamba_dims"),
+    [("NemotronHForCausalLM", True), ("LlamaForCausalLM", False)],
+)
+def test_executor_shards_declared_mamba_lora_projection_dims(
+    graph_lora_settings: tuple[LoraConfig, LoraModelConfig],
+    architecture: str,
+    expect_mamba_dims: bool,
+) -> None:
+    class ResourcesInitialized(Exception):
+        pass
+
+    model = _MultimodalLoraModel()
+    binding_config = SimpleNamespace(
+        hidden_size=48,
+        mlp_hidden_size=192,
+        num_heads=1,
+        num_kv_heads_per_layer=[1],
+        head_size=48,
+    )
+    model.model_config.pretrained_config = SimpleNamespace(
+        architectures=[architecture],
+        num_hidden_layers=4,
+        mamba_head_dim=64,
+        mamba_num_heads=8,
+        n_groups=4,
+        ssm_state_size=128,
+    )
+    model.model_config.get_bindings_model_config = lambda **kwargs: binding_config
+    engine = ModelEngine.__new__(ModelEngine)
+    engine._cleanup_done = True
+    engine.model = model
+    engine.input_processor = _MultimodalInputProcessor()
+    engine.spec_config = None
+    engine._lora_owner = engine._lora_model = None
+    engine._runner = _runner_for_lora(DecoderRunner, model, graph_lora_settings[1])
+    engine._runner._graphs.enabled = False
+    mapping = Mapping(world_size=2, tp_size=2)
+    lora_config = LoraConfig(
+        max_loras=4,
+        max_lora_rank=8,
+        lora_target_modules=["mamba_in_proj", "mamba_out_proj"],
+    )
+
+    with (
+        patch("tensorrt_llm.bindings.internal.runtime.BufferManager"),
+        patch.object(resource_manager_module, "PeftCacheManagerCpp"),
+        patch.object(resource_manager_module.ModelConfigPython, "from_model_config_cpp"),
+        patch.object(resource_manager_module, "LoraManager"),
+        patch.object(executor_util, "set_low_latency_dispatch"),
+        patch.object(executor_util, "ResourceManager", side_effect=ResourcesInitialized),
+    ):
+        with pytest.raises(ResourcesInitialized):
+            executor_util.create_py_executor_instance(
+                dist=SimpleNamespace(mapping=mapping),
+                resources={},
+                mapping=mapping,
+                llm_args=SimpleNamespace(extra_resource_managers={}),
+                ctx_chunk_config=None,
+                model_engine=engine,
+                start_worker=False,
+                sampler=None,
+                drafter=None,
+                lora_config=lora_config,
+                max_num_sequences=3,
+                execution_stream=SimpleNamespace(cuda_stream=0),
+            )
+
+    in_proj, out_proj = binding_config.lora_modules
+    if expect_mamba_dims:
+        expected_inner = 64 * 8
+        expected_in_proj = 2 * expected_inner + 2 * 4 * 128 + 8
+        assert (in_proj.in_dim, in_proj.out_dim) == (96, expected_in_proj)
+        assert (out_proj.in_dim, out_proj.out_dim) == (expected_inner, 96)
+    else:
+        assert (in_proj.out_dim, out_proj.in_dim) == (0, 0)

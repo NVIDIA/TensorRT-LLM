@@ -975,6 +975,20 @@ class NemotronHForCausalLM(SpecDecOneEngineForCausalLM[NemotronHModel,
         return NemotronHybridCacheManager
 
     @staticmethod
+    def get_mamba_lora_projection_dims(
+            pretrained_config: Any) -> Optional[tuple[int, int]]:
+        """Return global ``(in_proj_size, inner_size)`` for Mamba2 LoRA modules."""
+        mamba_head_dim = getattr(pretrained_config, "mamba_head_dim", 0) or 0
+        mamba_num_heads = getattr(pretrained_config, "mamba_num_heads", 0) or 0
+        if mamba_head_dim <= 0 or mamba_num_heads <= 0:
+            return None
+        d_inner = mamba_head_dim * mamba_num_heads
+        n_groups = getattr(pretrained_config, "n_groups", 1)
+        d_state = getattr(pretrained_config, "ssm_state_size", 128)
+        d_in_proj = 2 * d_inner + 2 * n_groups * d_state + mamba_num_heads
+        return (d_in_proj, d_inner)
+
+    @staticmethod
     def lora_config(model_dir: str):
         """Nemotron-H-specific LoRA configuration.
 

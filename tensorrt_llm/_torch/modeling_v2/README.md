@@ -400,6 +400,9 @@ When its layers carry recurrent state, a function decorated with
 `get_recurrent_state_spec` does for a Modeling V1 model class.
 A function decorated with `@recurrent_kv_cache_managers(...)` returns the
 family's recurrent KV cache manager class.
+When a checkpoint encodes its physical MTP layer count differently from the
+standard config fields, a function decorated with `@num_mtp_layers(...)`
+declares that count as `get_num_mtp_layers` does for a Modeling V1 model class.
 [Nemotron Shortcut routing](models/nemotron_shortcut/routing.py) is an example.
 
 `route` reads no MoE tactic (`moe_config.tactic`, `speculative_config.moe_tactic`),

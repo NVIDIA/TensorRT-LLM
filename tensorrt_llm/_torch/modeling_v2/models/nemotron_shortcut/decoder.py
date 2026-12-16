@@ -13,6 +13,7 @@ from typing import Any
 import torch
 from torch import nn
 
+from tensorrt_llm._torch.configs.nemotron_shortcut import num_mtp_layers_for_config
 from tensorrt_llm._torch.distributed.allreduce_helper import force_all_reduce_deterministic
 from tensorrt_llm._torch.modeling_v2._features import MoeLoadBalancer, PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import thop_attention
@@ -967,6 +968,10 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
     @classmethod
     def requires_kv_cache_manager_v2(cls, pretrained_config: Any = None) -> bool:
         return True
+
+    @staticmethod
+    def get_num_mtp_layers(pretrained_config: Any) -> int | None:
+        return num_mtp_layers_for_config(pretrained_config)
 
     def __init__(self, model_config: Any) -> None:
         cfg = model_config.pretrained_config
