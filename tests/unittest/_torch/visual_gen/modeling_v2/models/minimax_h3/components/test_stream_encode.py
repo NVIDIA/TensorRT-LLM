@@ -639,7 +639,8 @@ def test_push_waits_while_the_staged_frames_exceed_the_budget(monkeypatch) -> No
 
 def test_a_failed_write_reaches_a_producer_waiting_on_the_budget(monkeypatch) -> None:
     width = 512
-    height = _PIPE_CAPACITY_BYTES // (width * 3) + 1
+    # Leave room for Python's buffered stdin write as well as the kernel pipe.
+    height = 2 * _PIPE_CAPACITY_BYTES // (width * 3) + 1
     frame = torch.zeros(1, height, width, 3, dtype=torch.uint8)
     frame_bytes = frame.numel()
     monkeypatch.setattr(stream_encode, "_STAGING_BUDGET_BYTES", frame_bytes)
