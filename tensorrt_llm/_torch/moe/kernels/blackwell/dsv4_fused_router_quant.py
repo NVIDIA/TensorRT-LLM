@@ -25,6 +25,7 @@ from cutlass import BFloat16, Float32, Int32, Int64, const_expr
 from cutlass._mlir.dialects import llvm, nvvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental import primitives as prims
 
 from tensorrt_llm._torch.custom_ops.router_logit_partials import RouterLogitPartials
 from tensorrt_llm._torch.cute_dsl_utils import (
@@ -311,33 +312,6 @@ def _tmem_ld32(taddr: Int32, *, loc=None, ip=None):
         ip=ip,
     )
     return _unpack(out, 32, loc, ip)
-
-
-@dsl_user_op
-def _mapa_u32(saddr: Int32, peer: Int32, *, loc=None, ip=None) -> Int32:
-    return Int32(
-        _asm(
-            T.i32(),
-            [_i32(saddr, loc, ip), _i32(peer, loc, ip)],
-            "mapa.shared::cluster.u32 $0, $1, $2;",
-            "=r,r,r",
-            False,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def _mbar_arrive_cluster(saddr: Int32, *, loc=None, ip=None) -> None:
-    _asm(
-        None,
-        [_i32(saddr, loc, ip)],
-        "mbarrier.arrive.shared::cluster.b64 _, [$0];",
-        "r,~{memory}",
-        loc=loc,
-        ip=ip,
-    )
 
 
 @dsl_user_op
@@ -963,7 +937,6 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
         # Epilogue reuses the contiguous 200 KB (sA + sB0 + sB1) region for 192 KB of FP32 logits.
         epi_smem = _smem_addr(sA.iterator)
         taken = Int32(-(2**31))
-        leader_peer_b_ready = _mapa_u32(_smem_addr(peer_b_ready), Int32(0))
 
         cl_tile = bidx >> Int32(1)
         cl_stride = gdim >> Int32(1)
@@ -1030,7 +1003,14 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
                     for kt in cutlass.range(K_TILES, unroll=1):
                         cute.arch.mbarrier_wait(full_a_mbar + st, ph)
                         cute.arch.mbarrier_wait(full_b_local_mbar + st, ph)
-                        cute.arch.mbarrier_wait(peer_b_ready + st, ph)
+                        # Acquire the peer's completed TMA writes before the two-CTA MMA.
+                        while not prims.mbarrier_try_wait_parity(
+                            peer_b_ready + st,
+                            ph,
+                            scope=prims.MBarrierScope.CLUSTER,
+                            order=prims.MemOrder.ACQUIRE,
+                        ):
+                            pass
                         for kb in cutlass.range_constexpr(self.BK // mma_inst_k):
                             cute.gemm(
                                 tiled_mma0,
@@ -1063,7 +1043,10 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
                         cute.arch.mbarrier_wait(full_a_mbar + st, ph)
                         cute.arch.mbarrier_wait(full_b_local_mbar + st, ph)
                         with cute.arch.elect_one():
-                            _mbar_arrive_cluster(leader_peer_b_ready + st * Int32(8))
+                            # Remote addressing alone does not give the release cluster scope.
+                            cute.arch.mbarrier_arrive(
+                                peer_b_ready + st, 0, scope=nvvm.MemScopeKind.CLUSTER
+                            )
                         st = st + Int32(1)
                         if st == Int32(STAGES):
                             st = Int32(0)
@@ -1419,8 +1402,16 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
         if warp == 17:
             cute.arch.relinquish_tmem_alloc_permit(is_two_cta=True)
             with cute.arch.elect_one():
-                _mbar_arrive_cluster(_mapa_u32(_smem_addr(tmem_dealloc_mbar), cta_rank ^ Int32(1)))
-            cute.arch.mbarrier_wait(tmem_dealloc_mbar, 0)
+                cute.arch.mbarrier_arrive(
+                    tmem_dealloc_mbar, cta_rank ^ Int32(1), scope=nvvm.MemScopeKind.CLUSTER
+                )
+            while not prims.mbarrier_try_wait_parity(
+                tmem_dealloc_mbar,
+                0,
+                scope=prims.MBarrierScope.CLUSTER,
+                order=prims.MemOrder.ACQUIRE,
+            ):
+                pass
             cute.arch.dealloc_tmem(tmem_ptr0, self.tmem_cols, is_two_cta=True)
         # Both CTAs remain resident until their peer has completed the 2-CTA TMEM deallocation.
         cute.arch.sync_threads()

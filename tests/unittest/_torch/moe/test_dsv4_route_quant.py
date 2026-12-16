@@ -120,7 +120,7 @@ def test_sm103_high_m_route_quant_v4_bitwise_and_graph(
     ) -> tuple[torch.Tensor, ...]:
         staged = (
             torch.full((bucket, TOP_K), 9, dtype=torch.int64, device=x.device),
-            torch.empty((bucket, TOP_K), dtype=torch.float32, device=x.device),
+            torch.full((bucket, TOP_K), -1.0, dtype=torch.float32, device=x.device),
             torch.empty((bucket, HIDDEN // 2), dtype=torch.uint8, device=x.device),
             torch.empty((bucket, HIDDEN // 16), dtype=torch.uint8, device=x.device),
         )
@@ -177,6 +177,15 @@ def test_sm103_high_m_route_quant_v4_bitwise_and_graph(
     present.zero_()
     graph.replay()
     assert torch.count_nonzero(actual[-1]).item() == 0
+
+    if num_tokens == 1536:
+        # Keep the logits aligned so only the upper row bound rules out the native kernel.
+        above, _, x_above, _ = _inputs(1537, seed=18)
+        native_calls.clear()
+        rq.dsv4_route_nvfp4_quant(
+            above, bias, x_above, scale, TOP_K, SCALING, torch.float32, native_sm103=True
+        )
+        assert not native_calls
 
     if num_tokens == 1280:
         # Isolate the split guard from the row guard. Only the last two partials carry logits.
