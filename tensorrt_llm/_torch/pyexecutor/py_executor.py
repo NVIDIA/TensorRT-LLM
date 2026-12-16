@@ -3873,7 +3873,7 @@ class PyExecutor:
             release_sparse = getattr(self, "_release_sparse_attention_caches",
                                      None)
             if callable(release_sparse):
-                release_sparse()
+                release_sparse(device_index=getattr(self, "device_id", None))
         if self._torch_mem_fraction is not None:
             self._release_torch_mem_fraction()
         self._closed = True
@@ -4068,7 +4068,7 @@ class PyExecutor:
             release_sparse = getattr(self, "_release_sparse_attention_caches",
                                      None)
             if callable(release_sparse):
-                release_sparse()
+                release_sparse(device_index=getattr(self, "device_id", None))
         # The guided decoders keep the native fill's threads until the process exits unless released here; captured
         # host functions would otherwise keep their factories alive.
         for guided in (getattr(self, "guided_decoder", None),
@@ -4105,15 +4105,19 @@ class PyExecutor:
 
     @staticmethod
     def _release_sparse_attention_caches(*,
+                                         device_index: Optional[int] = None,
                                          include_qsa_core: bool = True) -> None:
-        """Release process-wide sparse-attention caches for the active device.
+        """Release process-wide sparse-attention caches for the target device.
 
         Probes ``sys.modules`` without importing so executors that never use
-        DSA/QSA pay no import cost. Safe to call on CPU-only or uninitialized
-        CUDA test doubles where ``torch.cuda.current_device()`` raises.
+        DSA/QSA pay no import cost. Uses ``device_index`` when supplied (e.g.
+        ``self.device_id``) so cleanup on another thread targets the executor's
+        GPU rather than the calling thread's current device; falls back to
+        ``torch.cuda.current_device()`` when omitted. Safe to call on CPU-only
+        or uninitialized CUDA test doubles where ``current_device()`` raises.
         """
-        device_idx: Optional[int] = None
-        if torch.cuda.is_available():
+        device_idx: Optional[int] = device_index
+        if device_idx is None and torch.cuda.is_available():
             try:
                 device_idx = torch.cuda.current_device()
             except RuntimeError:
@@ -4428,7 +4432,10 @@ class PyExecutor:
                 self._sleep_guard_managers.append(manager)
         # Drop cached private MQA-logits MemPools on sleep so reserved segments
         # are returned to the driver alongside released KV cache backing.
-        self._release_sparse_attention_caches(include_qsa_core=False)
+        self._release_sparse_attention_caches(
+            device_index=getattr(self, "device_id", None),
+            include_qsa_core=False,
+        )
 
     def _restore_sleep_internal_caches(self) -> None:
         """Rebuild prior internal requests before the rank can acknowledge wake.

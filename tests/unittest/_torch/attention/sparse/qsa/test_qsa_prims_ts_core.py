@@ -1015,6 +1015,7 @@ def test_qsa_prims_ts_core_clear_and_plan_lru_cap(monkeypatch: pytest.MonkeyPatc
     # 2. Plan cache evicts the least-recently-used entry once _PLAN_CACHE_MAX_SIZE is reached
     #    and bumps plan_drops so skip_capture_warmup does not skip eager pre-passes.
     drops_before_lru = core.plan_drops
+    recorded_streams.clear()
     orig_zeros = torch.zeros
     orig_empty = torch.empty
     monkeypatch.setattr(
