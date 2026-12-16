@@ -1551,6 +1551,11 @@ def _cbtsCoverageAudit(pipeline, globalVars, String residualPath)
 {
     def artifactoryNetrc = ""
     try {
+        def targetBranch = env.gitlabTargetBranch ?: (env.gitlabBranch ?: globalVars[TARGET_BRANCH])
+        if (targetBranch != "main") {
+            pipeline.echo("CBTS audit: Tier 2 supports PRs that target main only; target branch is ${targetBranch}")
+            return _cbtsCoverageDecline("Tier 2 supports PRs that target main only")
+        }
         // artifact.py resolves, downloads and merges the x86/SBSA DBs; paths come back
         // ${LLM_ROOT}-relative, matching the main.py caller's `cd ${LLM_ROOT}`.
         // The checked-out revision is the PR head; its merge base is what drift is measured against.

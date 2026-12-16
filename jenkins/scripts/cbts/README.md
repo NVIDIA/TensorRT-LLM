@@ -19,8 +19,9 @@ The touch DB is produced by the post-merge collection under
 `cbts/coverage/collection/`; see `cbts/coverage/collection/COLLECTION.md`
 for what it does and does not record.
 
-Both tiers apply to all PR authors on eligible CBTS runs (`/bot run` and
-`/bot run --post-merge`). Jenkins prepares and audits the touch DB for Tier-2
+Tier 1 applies to all PR authors on eligible CBTS runs (`/bot run` and
+`/bot run --post-merge`). Tier 2 applies only to PRs targeting `main`.
+Jenkins prepares and audits the touch DB for Tier-2
 residuals, and successful coverage decisions narrow the actual test run.
 If coverage is unavailable or cannot safely narrow the changes, CI keeps the
 command-selected stages. `/bot run --disable-cbts` still disables CBTS.
@@ -185,8 +186,8 @@ are in that scope.
 Explicitly selected OnDemand and Post-Merge stages are eligible as well.
 
 `--disable-cbts` remains the explicit kill switch. Official post-merge jobs
-and infrastructure dry runs retain their existing bypasses. Coverage rollout
-and auto-trigger retention policies remain in effect within the selected scope.
+and infrastructure dry runs retain their existing bypasses. Auto-trigger
+retention policies remain in effect within the selected scope.
 
 A null decision or selector failure runs the full command-selected scope.
 Fallback never expands to stages outside that scope. Narrowed test-db artifact
