@@ -3,7 +3,8 @@
 """Kimi K3.1 target routing, driven by synthetic configs on CPU.
 
 Moonshot's MXFP4 checkpoint routes to the general target (``kimi_k31_pro_mxfp4__sm_10x__default``)
-and, on sm_103's TEP and DEP16 layouts, to the perf targets (``kimi_k31_pro_mxfp4__sm_103__{tep,dep}``).
+and, on sm_103's TEP, DEP16 and Helix CP 8 layouts, to the perf targets
+(``kimi_k31_pro_mxfp4__sm_103__{tep,dep,helix8}``).
 The ModelOpt NVFP4 export routes on sm_107 to the specialized targets
 (``kimi_k31_pro_nvfp4__sm_107__{dep16,helix8,tep8}``) first, and on sm_103 and sm_107 to the NVFP4
 default target (``kimi_k31_pro_nvfp4__sm_10x__default``) on the validated cells
@@ -195,6 +196,7 @@ _TEP_TARGET = (
 _DEP_TARGET = (
     "models.kimi_k31.kimi_k31_pro_mxfp4__sm_103__dep.modeling.ModelingV2KimiK31ProMxfp4Sm103Dep"
 )
+_HELIX8_TARGET = "models.kimi_k31.kimi_k31_pro_mxfp4__sm_103__helix8.modeling.ModelingV2KimiK31ProMxfp4Sm103Helix8"
 _TEP8 = dict(world_size=8, tp_size=8, moe_ep_size=8, moe_tp_size=1)
 
 
@@ -1168,6 +1170,33 @@ def test_k31_helix_tp_x_cp_routes_without_a_drafter(tp, cp):
     config = _model_config(_k31_config(), **_helix(cp, tp=tp))
     args = _llm_args(mode="require", kv={"enable_block_reuse": False})
     assert _qualified(modeling_v2_resolve(config, args)) == _TARGET
+
+
+# (capability, MoE TP x EP, drafter, index-key dtype, target): Helix CP 8 on sm_103 with a MoE TP split, DFlash2
+# and FP8 index keys runs the Helix perf target; the EP-only split, no drafter, FP4 index keys and sm_107 keep
+# the general target.
+_HELIX8_CASES = {
+    "moe-tp8-ep1": ((10, 3), (8, 1), _DFLASH2, "fp8", _HELIX8_TARGET),
+    "moe-tp4-ep2": ((10, 3), (4, 2), _DFLASH2, "fp8", _HELIX8_TARGET),
+    "moe-tp2-ep4": ((10, 3), (2, 4), _DFLASH2, "fp8", _HELIX8_TARGET),
+    "moe-ep8": ((10, 3), (1, 8), _DFLASH2, "fp8", _TARGET),
+    "no-drafter": ((10, 3), (4, 2), None, "fp8", _TARGET),
+    "fp4-index-keys": ((10, 3), (4, 2), _DFLASH2, "fp4", _TARGET),
+    "sm107": ((10, 7), (4, 2), _DFLASH2, "fp8", _TARGET),
+}
+
+
+@pytest.mark.parametrize("case", list(_HELIX8_CASES.values()), ids=list(_HELIX8_CASES))
+def test_k31_helix8_picks_the_target(monkeypatch, case):
+    capability, (moe_tp, moe_ep), spec_config, indexer_k_dtype, expected = case
+    on_gpu(monkeypatch, capability)
+    mapping = dict(_helix(8), moe_tp_size=moe_tp, moe_ep_size=moe_ep)
+    config = _model_config(
+        _k31_config(), spec_config=spec_config, indexer_k_dtype=indexer_k_dtype, **mapping
+    )
+    for mode in ("auto", "require"):
+        args = _llm_args(mode, indexer_k_dtype=indexer_k_dtype, kv=dict(enable_block_reuse=False))
+        assert _qualified(modeling_v2_resolve(config, args)) == expected
 
 
 # --- the ModelOpt NVFP4 export on sm_107: the specialized targets ---
