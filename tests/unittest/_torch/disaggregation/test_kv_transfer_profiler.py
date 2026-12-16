@@ -2158,7 +2158,7 @@ def test_sampling_candidates_share_one_receive(
     wrapper.request_and_receive_async(sibling)
     first.set_kv_cache_transfer_start.assert_called_once()
     sibling.set_kv_cache_transfer_start.assert_called_once()
-    admission = owner._transfer_worker.prepare_rank_info if pending else owner._start_async_receive
+    admission = owner._transfer_worker.begin_rank_info if pending else owner._start_async_receive
     admission.assert_called_once_with(first)
     if ending.startswith("cancel"):
         retiring = first if ending == "cancel_first" else sibling
