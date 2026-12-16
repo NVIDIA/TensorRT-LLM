@@ -1,9 +1,10 @@
 # Adapted from https://github.com/sgl-project/sglang/blob/083629c23564e1a64deaa052f1df5c5d914358d8/python/sglang/srt/function_call/qwen25_detector.py
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 import json
 import re
 from typing import Any, List, Optional
 
-from partial_json_parser.core.exceptions import MalformedJSON
 from partial_json_parser.core.options import Allow
 
 from tensorrt_llm.logger import logger
@@ -45,7 +46,7 @@ class Qwen3ToolParser(BaseToolParser):
     _STREAM_MODE_BARE_JSON = "bare_json"
     _strict_json: bool = False
     _NON_WS_RE = re.compile(r"\S")
-    _JSON_OUTSIDE_RE = re.compile(r'["{}\[\]<]')
+    _JSON_OUTSIDE_RE = re.compile(r'["{}\[\]<\\]')
     _JSON_STRING_RE = re.compile(r'["\\]')
 
     def __init__(self):
@@ -121,8 +122,10 @@ class Qwen3ToolParser(BaseToolParser):
                     parsed, end = _NON_STRICT_JSON_DECODER.raw_decode(
                         text, start)
                     return parsed, end, True
-                except json.JSONDecodeError:
+                except (ValueError, RecursionError):
                     pass
+        except (ValueError, RecursionError):
+            pass
         return None, 0, False
 
     @staticmethod
@@ -141,50 +144,157 @@ class Qwen3ToolParser(BaseToolParser):
             for item in items)
 
     @classmethod
-    def _scan_json_value_end(cls, text: str, start: int,
-                             no_quote_from: int) -> tuple[Optional[int], int]:
+    def _unclosed_string_state(cls, stripped: str) -> Optional[tuple[int, int]]:
         depth = 0
+        cursor = 0
+        length = len(stripped)
         in_string = False
-        cursor = start
-        length = len(text)
+        open_pos = -1
         while cursor < length:
             if in_string:
-                if no_quote_from != -1 and cursor >= no_quote_from:
-                    return None, no_quote_from
-                match = cls._JSON_STRING_RE.search(text, cursor)
+                match = cls._JSON_STRING_RE.search(stripped, cursor)
                 if match is None:
-                    new_no_quote = (cursor if no_quote_from == -1 else min(
-                        no_quote_from, cursor))
-                    return None, new_no_quote
+                    return (open_pos, depth) if depth > 0 else None
                 if match.group() == "\\":
                     cursor = match.end() + 1
                     continue
                 in_string = False
                 cursor = match.end()
-                if depth > 0:
-                    ws = cls._NON_WS_RE.search(text, cursor)
-                    if ws is None or text[ws.start()] not in ",}]:":
-                        return None, no_quote_from
-                continue
+                ws = cls._NON_WS_RE.search(stripped, cursor)
+                if ws is not None and stripped[ws.start()] not in ",}]:":
+                    return None
+            else:
+                match = cls._JSON_OUTSIDE_RE.search(stripped, cursor)
+                if match is None:
+                    return None
+                char = match.group()
+                cursor = match.end()
+                if char == '"':
+                    if depth <= 0:
+                        return None
+                    in_string = True
+                    open_pos = match.start()
+                elif char in "{[":
+                    depth += 1
+                elif char in "}]":
+                    depth -= 1
+                    if depth <= 0:
+                        return None
+                else:
+                    return None
+        return (open_pos, depth) if in_string and depth > 0 else None
 
-            match = cls._JSON_OUTSIDE_RE.search(text, cursor)
+    def _scan_quote_segment(self, text: str, quote_pos: int,
+                            no_quote_from: int) -> tuple[tuple, int]:
+        cursor = quote_pos
+        length = len(text)
+        if no_quote_from != -1 and cursor >= no_quote_from:
+            return ("end", None, 0, 0), no_quote_from
+        while cursor < length:
+            match = self._JSON_STRING_RE.search(text, cursor)
             if match is None:
-                return None, no_quote_from
+                new_no_quote = (cursor if no_quote_from == -1 else min(
+                    no_quote_from, cursor))
+                return ("end", None, 0, 0), new_no_quote
+            if match.group() == "\\":
+                cursor = match.end() + 1
+                continue
+            cursor = match.end()
+            break
+        else:
+            return ("end", None, 0, 0), no_quote_from
+
+        ws = self._NON_WS_RE.search(text, cursor)
+        if ws is None or text[ws.start()] not in ",}]:":
+            return ("end", None, 0, 0), no_quote_from
+
+        delta = 0
+        min_delta = 0
+        last_close_pos = -1
+        last_close_delta = 0
+        min_before_last_close = 0
+        while cursor < length:
+            match = self._JSON_OUTSIDE_RE.search(text, cursor)
+            if match is None:
+                return ("end", None, 0, 0), no_quote_from
             char = match.group()
             cursor = match.end()
             if char == '"':
-                in_string = True
-            elif char in "{[":
-                depth += 1
+                return ("jump", cursor, delta, min_delta), no_quote_from
+            if char in "{[":
+                delta += 1
+                last_close_pos = -1
+            elif char in "}]":
+                min_before_last_close = min_delta
+                delta -= 1
+                if delta < min_delta:
+                    min_delta = delta
+                last_close_pos = cursor
+                last_close_delta = delta
             elif char == "<":
-                return None, no_quote_from
+                if (last_close_pos != -1 and last_close_delta == min_delta
+                        and min_before_last_close > last_close_delta):
+                    eot_pos = text.find(self.eot_token, last_close_pos)
+                    if (eot_pos != -1
+                            and text[last_close_pos:eot_pos].strip() == ""):
+                        return ("end", -last_close_delta, last_close_pos,
+                                eot_pos), no_quote_from
+                return ("end", None, 0, 0), no_quote_from
             else:
-                depth -= 1
-                if depth == 0:
-                    return cursor, no_quote_from
-                if depth < 0:
+                return ("end", None, 0, 0), no_quote_from
+        return ("end", None, 0, 0), no_quote_from
+
+    def _resolve_quote_chain(
+            self, text: str, start_quote: int, start_depth: int,
+            quote_segments: dict[int, tuple],
+            no_quote_from: int) -> tuple[Optional[tuple[int, int]], int]:
+        trail: list[tuple[int, int, int]] = []
+        quote_pos = start_quote
+        depth = start_depth
+        is_first = True
+        while True:
+            if is_first:
+                seg, no_quote_from = self._scan_quote_segment(
+                    text, quote_pos, no_quote_from)
+            else:
+                seg = quote_segments.get(quote_pos)
+                if seg is None:
+                    seg, no_quote_from = self._scan_quote_segment(
+                        text, quote_pos, no_quote_from)
+                    quote_segments[quote_pos] = seg
+            if seg[0] == "jump":
+                _, next_quote, delta, min_delta = seg
+                if depth + min_delta <= 0:
+                    acc_delta = 0
+                    acc_min = 0
+                    for prev_quote, step_delta, step_min in reversed(trail):
+                        acc_min = min(step_min, step_delta + acc_min)
+                        acc_delta = step_delta + acc_delta
+                        quote_segments[prev_quote] = ("jump", quote_pos,
+                                                      acc_delta, acc_min)
                     return None, no_quote_from
-        return None, no_quote_from
+                if not is_first:
+                    trail.append((quote_pos, delta, min_delta))
+                depth += delta
+                quote_pos = next_quote
+                is_first = False
+            else:
+                _, close_depth, json_end, eot_pos = seg
+                acc_delta = 0
+                acc_min = 0
+                for prev_quote, step_delta, step_min in reversed(trail):
+                    acc_min = min(step_min, step_delta + acc_min)
+                    acc_delta = step_delta + acc_delta
+                    if close_depth is not None:
+                        req_depth = close_depth - acc_delta
+                        if req_depth > 0 and req_depth + acc_min > 0:
+                            quote_segments[prev_quote] = ("end", req_depth,
+                                                          json_end, eot_pos)
+                            continue
+                    quote_segments[prev_quote] = ("end", None, 0, 0)
+                if close_depth is not None and depth == close_depth:
+                    return (json_end, eot_pos), no_quote_from
+                return None, no_quote_from
 
     def _parse_wrapped_blocks(self, text: str, start: int,
                               tools: List[Tool]) -> List[ToolCallItem]:
@@ -192,7 +302,9 @@ class Qwen3ToolParser(BaseToolParser):
         pos = start
         bot_len = len(self.bot_token)
         eot_len = len(self.eot_token)
+        quote_segments: dict[int, tuple] = {}
         no_quote_from = -1
+        failed_ends: dict[tuple[int, str], int] = {}
 
         while True:
             bot_pos = text.find(self.bot_token, pos)
@@ -207,25 +319,39 @@ class Qwen3ToolParser(BaseToolParser):
             stripped = body.strip()
             try:
                 parsed_call = _NON_STRICT_JSON_DECODER.decode(stripped)
-            except json.JSONDecodeError as exc:
+            except (json.JSONDecodeError, ValueError, RecursionError) as exc:
                 recovered = False
-                if (exc.msg.startswith("Unterminated string") and stripped
-                        and stripped[0] in "{["):
-                    non_ws = self._NON_WS_RE.search(text, body_start)
-                    if non_ws is not None:
-                        json_start = non_ws.start()
-                        json_end, no_quote_from = self._scan_json_value_end(
-                            text, json_start, no_quote_from)
-                        if json_end is not None:
-                            eot_pos = text.find(self.eot_token, json_end)
-                            if (eot_pos != -1
-                                    and text[json_end:eot_pos].strip() == ""):
-                                try:
-                                    parsed_call = _NON_STRICT_JSON_DECODER.decode(
-                                        text[json_start:json_end])
-                                except json.JSONDecodeError:
-                                    parsed_call = None
-                                else:
+                if (stripped and stripped[0] in "{["
+                        and isinstance(exc, json.JSONDecodeError)):
+                    state = self._unclosed_string_state(stripped)
+                    if state is not None and exc.pos >= state[0]:
+                        open_pos, open_depth = state
+                        non_ws = self._NON_WS_RE.search(text, body_start)
+                        if non_ws is not None:
+                            json_start = non_ws.start()
+                            found, no_quote_from = self._resolve_quote_chain(
+                                text, json_start + open_pos + 1, open_depth,
+                                quote_segments, no_quote_from)
+                            if found is not None:
+                                json_end, eot_pos = found
+                                end_key = (json_end, text[json_start])
+                                parsed_call = None
+                                decode_ok = False
+                                if not (open_depth == 1 and failed_ends.get(
+                                        end_key, -1) > first_eot):
+                                    try:
+                                        parsed_call = _NON_STRICT_JSON_DECODER.decode(
+                                            text[json_start:json_end])
+                                        decode_ok = True
+                                    except json.JSONDecodeError as dec_exc:
+                                        if (open_depth == 1
+                                                and json_start + dec_exc.pos
+                                                > first_eot):
+                                            failed_ends[end_key] = (json_start +
+                                                                    dec_exc.pos)
+                                    except (ValueError, RecursionError):
+                                        pass
+                                if decode_ok:
                                     if self._is_tool_call_payload(parsed_call):
                                         calls.extend(
                                             self.parse_base_json(
@@ -335,27 +461,22 @@ class Qwen3ToolParser(BaseToolParser):
                     self._ends_with_partial_token(accumulated, self.bot_token)):
                 return StreamingParseResult()
 
-            self._stream_mode = self._STREAM_MODE_WRAPPED
-            self._bare_json_buffer = ""
-            return self._wrapped_streaming(accumulated, tools)
+            return self._switch_to_wrapped_after_prefix(accumulated, 0, tools)
 
         parsed, end, used_non_strict = self._decode_leading_json(
             accumulated, leading_ws)
         if parsed is None:
             if accumulated.find(self.bot_token, leading_ws) != -1:
                 if final:
-                    self._stream_mode = self._STREAM_MODE_WRAPPED
-                    self._bare_json_buffer = ""
-                    return self._wrapped_streaming(accumulated, tools)
+                    return self._switch_to_wrapped_after_prefix(
+                        accumulated, 0, tools)
                 try:
                     partial_json_loads(accumulated[leading_ws:],
                                        Allow.ALL,
                                        strict=False)
-                except (MalformedJSON, json.JSONDecodeError, IndexError,
-                        AssertionError):
-                    self._stream_mode = self._STREAM_MODE_WRAPPED
-                    self._bare_json_buffer = ""
-                    return self._wrapped_streaming(accumulated, tools)
+                except (ValueError, IndexError, AssertionError, RecursionError):
+                    return self._switch_to_wrapped_after_prefix(
+                        accumulated, 0, tools)
             return StreamingParseResult()
 
         has_bot_in_tail = accumulated.find(self.bot_token, end) != -1
@@ -385,17 +506,19 @@ class Qwen3ToolParser(BaseToolParser):
     def parse_streaming_increment(self, new_text: str,
                                   tools: List[Tool]) -> StreamingParseResult:
         r"""
-        Streaming incremental parsing for Qwen 3 tool calls.
+        Parse Qwen 3 tool calls incrementally from streamed text.
 
-        Handles two shapes:
-        - Wrapped: `<tool_call>\n{...}\n</tool_call>` — delegates to the base
-          class implementation, which streams the name first and then the
-          arguments incrementally. Applies the same partial-end-token
-          scrubbing as before.
-        - Bare JSON (NVBug 6240584): when the stream begins with a complete
-          JSON object matching `{"name": ..., "arguments"/"parameters": ...}`,
-          parse it via `parse_base_json` and emit the calls in the same
-          name-first-then-arguments pattern used by the base class.
+        Handle two shapes:
+        - Wrapped: `<tool_call>\n{...}\n</tool_call>` delegates to the base
+          streaming loop and scrubs partial end tokens. Streaming skips closed
+          non-object or invalid-name frames, while syntactically malformed
+          frames stay unskipped (unlike `detect_and_parse`).
+        - Bare JSON: strict leading JSON tool calls emit when the value closes,
+          if no `<tool_call>\n` has arrived in the undecided buffer; once
+          emitted, the parser stays in `bare_json` mode and drops later
+          increments. Non-strict bare calls require declared tool names and wait
+          for `finish()`. While still undecided, a `<tool_call>\n` routes the
+          decoded prefix to normal text and switches to wrapped mode.
 
         The parser picks a mode once and stays in it for the remainder of the
         stream. Modes:

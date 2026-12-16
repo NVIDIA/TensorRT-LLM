@@ -18,7 +18,7 @@ import functools
 import json
 import time
 from contextlib import AbstractContextManager
-from typing import Callable, Iterator, NamedTuple
+from typing import Any, Callable, Iterator, NamedTuple, Sequence
 from unittest.mock import Mock
 
 import pytest
@@ -431,7 +431,11 @@ class TestBaseToolParser:
 # ============================================================================
 
 
-def _streamed_output(parser, increments, tools):
+def _streamed_output(
+    parser: BaseToolParser,
+    increments: Sequence[str],
+    tools: list[ChatCompletionToolsParam],
+) -> tuple[str, list[tuple[str | None, Any]]]:
     """The content and calls a client assembles from increments and finish().
 
     A client appends every name delta of a tool index, so a second name for an
@@ -1611,11 +1615,20 @@ class TestQwen3ToolParser(BaseToolParserTestClass):
         assert json.loads(arguments) == {"location": "SF"}
 
     @staticmethod
-    def _run_stream(text, chunk_size, tools):
+    def _run_stream(
+        text: str,
+        chunk_size: int,
+        tools: list[ChatCompletionToolsParam],
+    ) -> tuple[str, list[tuple[str | None, Any]]]:
         increments = [
             text[i:i + chunk_size] for i in range(0, len(text), chunk_size)
         ]
-        return _streamed_output(Qwen3ToolParser(), increments, tools)
+        stream_parser = Qwen3ToolParser()
+        content, calls = _streamed_output(stream_parser, increments, tools)
+        second = stream_parser.finish(tools)
+        assert second.normal_text == ""
+        assert second.calls == []
+        return content, calls
 
     def test_detect_and_parse_multiline_argument_with_markup_text(
             self, sample_tools, parser):
@@ -1731,6 +1744,39 @@ class TestQwen3ToolParser(BaseToolParserTestClass):
                     }),
                 ],
             ),
+            (
+                "<tool_call>\n"
+                '{"name": "search_web", "arguments": {"query": "line one\nline two"}}\n'
+                "</tool_call>",
+                [("search_web", {
+                    "query": "line one\nline two"
+                })],
+            ),
+            (
+                "<tool_call>\n"
+                '{"name": "search_web", "arguments": {"query": "touch\\u00e9\n</tool_call> doc"}}\n'
+                "</tool_call>",
+                [("search_web", {
+                    "query": "touch\u00e9\n</tool_call> doc"
+                })],
+            ),
+            (
+                "<tool_call>\n"
+                '{"name": "search_web", "arguments": {"query": "\\ud83d\\ude00\n</tool_call> doc"}}\n'
+                "</tool_call>",
+                [("search_web", {
+                    "query": "\U0001f600\n</tool_call> doc"
+                })],
+            ),
+            (
+                "<tool_call>\n"
+                '{"name": "search_web", "arguments": {"query": "' +
+                ("x\n</tool_call>\n" * 20) + 'end"}}\n'
+                "</tool_call>",
+                [("search_web", {
+                    "query": ("x\n</tool_call>\n" * 20) + "end"
+                })],
+            ),
         ],
         ids=[
             "unclosed_frame",
@@ -1741,11 +1787,15 @@ class TestQwen3ToolParser(BaseToolParserTestClass):
             "scalar_json_in_frame",
             "scalar_list_in_frame",
             "non_string_name_entry_skipped",
+            "multiline_without_embedded_closer",
+            "unicode_escape_before_embedded_closer",
+            "surrogate_pair_before_embedded_closer",
+            "many_embedded_closers_recovered",
         ],
     )
     def test_detect_and_parse_wrapped_block_boundaries(self, sample_tools,
                                                        parser, text, expected):
-        """Invalid, unclosed, and non-object frames are skipped; calls after closed invalid frames remain."""
+        """Skip invalid, unclosed, and non-object frames and preserve valid calls."""
         assert _whole_calls(parser, text, sample_tools) == expected
 
     @pytest.mark.parametrize(
@@ -1772,7 +1822,7 @@ class TestQwen3ToolParser(BaseToolParserTestClass):
     )
     def test_wrapped_block_unicode_whitespace_padding(self, sample_tools,
                                                       parser, text, expected):
-        """Unicode whitespace padding around a wrapped JSON payload is accepted in batch and streaming."""
+        """Accept Unicode whitespace padding around wrapped JSON in batch and streaming."""
         assert _whole_calls(parser, text, sample_tools) == expected
         for chunk_size in (1, 7, len(text)):
             _, calls = self._run_stream(text, chunk_size, sample_tools)
@@ -1884,6 +1934,49 @@ class TestQwen3ToolParser(BaseToolParserTestClass):
                 })],
                 (1, 7, 1024),
             ),
+            (
+                "[" + ("9" * 4301) + "]\n"
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "SF"}}\n'
+                "</tool_call>",
+                "[" + ("9" * 4301) + "]",
+                "[" + ("9" * 4301) + "]\n",
+                [("get_weather", {
+                    "location": "SF"
+                })],
+                (10000, ),
+            ),
+            (
+                "[Note: checking the weather\n"
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "SF"}}\n'
+                "</tool_call>",
+                "[Note: checking the weather",
+                "[Note: checking the weather\n",
+                [("get_weather", {
+                    "location": "SF"
+                })],
+                (1, 7, 1024),
+            ),
+            (
+                '{"k": ' + ("[" * 2000) + ' "v"\n'
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "SF"}}\n'
+                "</tool_call>",
+                '{"k": ' + ("[" * 2000) + ' "v"',
+                '{"k": ' + ("[" * 2000) + ' "v"\n',
+                [("get_weather", {
+                    "location": "SF"
+                })],
+                (10000, ),
+            ),
+            (
+                "[1, 2, 3] are the numbers.",
+                "[1, 2, 3] are the numbers.",
+                "[1, 2, 3] are the numbers.",
+                [],
+                (1, 7, 1024),
+            ),
         ],
         ids=[
             "multiline_string",
@@ -1897,6 +1990,10 @@ class TestQwen3ToolParser(BaseToolParserTestClass):
             "declared_name_multiline_prose_before_wrapped_call",
             "multiline_mixed_array_preserved",
             "malformed_prefix_before_wrapped_call",
+            "oversized_integer_prefix_before_wrapped_call",
+            "unbalanced_bracket_note_before_wrapped_call",
+            "deeply_nested_prefix_before_wrapped_call",
+            "non_dict_list_prose_preserved",
         ],
     )
     def test_bare_json_dispatch_and_multiline_strings(
@@ -1974,6 +2071,7 @@ class TestQwen3ToolParser(BaseToolParserTestClass):
 
         char_parser = Qwen3ToolParser()
         args_by_idx = {}
+        decoder = json.JSONDecoder(strict=False)
         steps = [
             char_parser.parse_streaming_increment(ch, sample_tools)
             for ch in text
@@ -1985,10 +2083,10 @@ class TestQwen3ToolParser(BaseToolParserTestClass):
                     args_by_idx[call.tool_index] = (
                         args_by_idx.get(call.tool_index, "") + call.parameters)
                     with pytest.raises(json.JSONDecodeError):
-                        json.loads(args_by_idx[call.tool_index])
+                        decoder.raw_decode(args_by_idx[call.tool_index])
         for raw_params in args_by_idx.values():
             with pytest.raises(json.JSONDecodeError):
-                json.loads(raw_params)
+                decoder.raw_decode(raw_params)
 
     @pytest.mark.parametrize(
         "text,expected_normal,expected_calls",
