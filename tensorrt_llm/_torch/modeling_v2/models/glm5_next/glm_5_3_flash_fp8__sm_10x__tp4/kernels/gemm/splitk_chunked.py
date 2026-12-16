@@ -3,8 +3,8 @@
 # Builds on FlashInfer's cluster split-K CuTe DSL GEMM (Apache-2.0,
 # ``flashinfer.gemm.kernels.dense_bf16_gemm_sm100_splitk``): the kernel class is subclassed (its DMA, MMA and
 # epilogue warps are reused); only the K partition of the cluster ranks differs.
-# MV2-EXCEPTION(kernel): same code as models/kimi_k31/kernels/gemm/splitk_chunked.py; families cannot import
-# each other's code, so this target keeps its own copy.
+# A copy of models/kimi_k31/kernels/gemm/splitk_chunked.py (families cannot import each other's code) that also
+# stores an FP32 output (the router logits).
 """Low-M BF16 GEMM with a cluster split-K over front-heavy K chunks (cuBLAS's partition).
 
 FlashInfer's split-K kernel gives each of the ``split_k`` cluster ranks an equal share of the 128-wide K tiles, so
@@ -18,6 +18,8 @@ FlashInfer serves its split-K kernel up to 32 tokens (one token tile of 8, 16 or
 token tile (kernel-N) whose FP32 tile the epilogue holds in registers and the rank-0 mailbox holds in shared memory, and
 any token count over several token tiles; this module also serves those wide configurations (:data:`WIDE_MMA_N_MAX`),
 e.g. the TEP16 KDA gate pair [f_a | b] (136 x 7168) at 65-128 rows, where cuBLAS splits K in 4 even chunks.
+
+The output is BF16 or FP32 (the operands are BF16): the epilogue rounds rank 0's sum once to the output's dtype.
 """
 
 from __future__ import annotations
@@ -222,13 +224,34 @@ class ChunkedSplitKGemmKernel(_fs.SplitKDenseGemmKernel):
 SplitKConfig = Tuple[int, int, int, int]
 
 
+def _compile_tensors(leading_dims: Tuple[int, int, int], out_dtype: torch.dtype) -> tuple:
+    """FlashInfer's compile-time stand-ins for the swapped operands (BF16 weight, BF16 rows) and the output."""
+    m, n, k, batch = 64, 8, _fs._CTA_K, 1
+    return tuple(
+        _fs._from_dlpack_dynamic(_fs._make_layout_tensor(shape, dtype, lead), lead)
+        for shape, dtype, lead in zip(
+            ((batch, n, k), (batch, k, m), (batch, n, m)),
+            (torch.bfloat16, torch.bfloat16, out_dtype),
+            leading_dims,
+            strict=True,
+        )
+    )
+
+
 @functools.cache
-def _compiled(config: SplitKConfig, pdl: bool, leading_dims: Tuple[int, int, int], device: int):
+def _compiled(
+    config: SplitKConfig,
+    pdl: bool,
+    leading_dims: Tuple[int, int, int],
+    device: int,
+    out_dtype: torch.dtype,
+):
     """The kernel compiled for ``config`` on ``device`` (one JIT per key; before CUDA-graph capture)."""
     kernel = ChunkedSplitKGemmKernel(tactic=_fs.SplitKTactic(*config), use_pdl=pdl, has_bias=False)
-    compile_tensors = _fs._make_compile_repr_tensors(torch.bfloat16, False, *leading_dims)
     stream = _cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-    return cute_ext.compile(_fs._bmm_no_bias, kernel, *compile_tensors[:3], stream)
+    return cute_ext.compile(
+        _fs._bmm_no_bias, kernel, *_compile_tensors(leading_dims, out_dtype), stream
+    )
 
 
 #: Largest wide token tile (kernel-N): its FP32 tile is held in the epilogue's registers and, from every peer rank, in
@@ -259,9 +282,10 @@ def validate_config(config: SplitKConfig, m: int, k: int) -> None:
 def run_chunked_splitk(
     a: torch.Tensor, w_t: torch.Tensor, out: torch.Tensor, pdl: bool, config: SplitKConfig
 ) -> torch.Tensor:
-    """``out = a @ w_t`` (``a [M, K]`` row-major, ``w_t [K, N]`` a row-major weight's transpose, BF16)."""
+    """``out = a @ w_t`` (``a [M, K]`` row-major, ``w_t [K, N]`` a row-major weight's transpose, BF16; ``out``
+    BF16 or FP32)."""
     validate_config(config, a.shape[0], a.shape[1])
     cute_tensors = _fs._to_cute_swap(a, w_t, out, None)
-    compiled = _compiled(tuple(config), bool(pdl), cute_tensors[4], a.device.index)
+    compiled = _compiled(tuple(config), bool(pdl), cute_tensors[4], a.device.index, out.dtype)
     compiled(*cute_tensors[:3], _cuda.CUstream(torch.cuda.current_stream(a.device).cuda_stream))
     return out

@@ -14,6 +14,8 @@ import torch
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.ops.gemm.dsv3_router_gemm import (  # noqa: E501
     GLM_ROUTER,
+    SPLITK_ROWS,
+    splitk_router,
 )
 from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.ops.gemm.dsv3_router_gemm import (  # noqa: E501
     dsv3_router_gemm as op,
@@ -79,8 +81,20 @@ CELLS: tuple[Cell, ...] = op.CELLS + (
         spec=dict(rows=8, **GLM_ROUTER),
     ),
     Cell(
-        why="MTP-3 verify of 8 requests: 32 rows on cuBLASLt",
+        why="MTP-3 verify of 3 requests: 12 rows, the first split-K row count on GB300",
+        spec=dict(rows=12, **GLM_ROUTER),
+    ),
+    Cell(
+        why="MTP-3 verify of 8 requests: 32 rows (split-K on GB300, else cuBLASLt)",
         spec=dict(rows=32, **GLM_ROUTER),
+    ),
+    Cell(
+        why="MTP-3 verify of 24 requests: 96 rows (split-K on GB300, else cuBLASLt)",
+        spec=dict(rows=96, **GLM_ROUTER),
+    ),
+    Cell(
+        why="MTP-3 verify of 32 requests: 128 rows, the last split-K row count on GB300",
+        spec=dict(rows=128, **GLM_ROUTER),
     ),
     Cell(
         why="MTP-3 verify of 64 requests: 256 rows on cuBLASLt",
@@ -137,3 +151,55 @@ def test_guard_refuses_a_bias_of_the_wrong_shape() -> None:
     with pytest.raises(AssertionError, match="contiguous \\[N\\] tensor"):
         with validating(op):
             op(mat_a, mat_b, bias, torch.float32)
+
+
+_SPLITK = get_sm_version() == 103
+needs_splitk = pytest.mark.skipif(not _SPLITK, reason="the split-K router runs on GB300 (sm_103)")
+
+
+@needs_splitk
+def test_splitk_rows_are_batch_invariant_and_deterministic() -> None:
+    """One config serves every split-K row count: a row's logits do not depend on how many rows
+    the step has or where the row sits, and two runs give the same bits."""
+    spec = dict(rows=SPLITK_ROWS[-1], **GLM_ROUTER)
+    mat_a, mat_b = _build(spec, seed=17)
+    assert splitk_router(mat_a, mat_b, None, torch.float32)
+    full = op(mat_a, mat_b, None, torch.float32)
+    assert torch.equal(full, op(mat_a, mat_b, None, torch.float32))
+    for rows in (SPLITK_ROWS[0], 13, 24, 25, 97):
+        assert splitk_router(mat_a[:rows], mat_b, None, torch.float32)
+        assert torch.equal(op(mat_a[:rows], mat_b, None, torch.float32), full[:rows]), rows
+    tail = mat_a[-40:].contiguous()
+    assert torch.equal(op(tail, mat_b, None, torch.float32), full[-40:])
+
+
+@needs_splitk
+def test_splitk_dispatch_bounds() -> None:
+    """Below and above the split-K rows, and for a bias or a BF16 output, the call keeps the op's
+    own kernels."""
+    mat_a, mat_b = _build(dict(rows=SPLITK_ROWS[-1] + 1, **GLM_ROUTER), seed=3)
+    assert not splitk_router(mat_a, mat_b, None, torch.float32)
+    assert not splitk_router(mat_a[: SPLITK_ROWS[0] - 1], mat_b, None, torch.float32)
+    assert not splitk_router(mat_a[:16], mat_b, None, torch.bfloat16)
+    bias = torch.zeros(GLM_ROUTER["experts"], dtype=torch.float32, device=DEV)
+    assert not splitk_router(mat_a[:16], mat_b, bias, torch.float32)
+
+
+@needs_splitk
+def test_splitk_cuda_graph_capture_and_replay() -> None:
+    """Decode steps are captured: the split-K router replays on new contents of the same input."""
+    spec = dict(rows=48, **GLM_ROUTER)
+    mat_a, mat_b = _build(spec, seed=21)
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        op(mat_a, mat_b, None, torch.float32)
+    torch.cuda.current_stream().wait_stream(side)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = op(mat_a, mat_b, None, torch.float32)
+    fresh, _ = _build(spec, seed=22)
+    mat_a.copy_(fresh)
+    graph.replay()
+    torch.cuda.synchronize()
+    _compare(out, op.reference(mat_a, mat_b, None, torch.float32))
