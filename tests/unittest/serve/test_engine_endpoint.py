@@ -41,6 +41,54 @@ pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
+@pytest.mark.parametrize(
+    ("openengine", "option", "use_override"),
+    [
+        (False, "kv_connector_config", False),
+        (True, "kv_connector_config", False),
+        (False, "enable_kv_cache_events", False),
+        (True, "enable_kv_cache_events", False),
+        (True, "enable_kv_cache_events", True),
+    ],
+)
+def test_remote_frontend_rejects_local_kv_config_before_launch(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    openengine: bool,
+    option: str,
+    use_override: bool,
+) -> None:
+    """Reject engine-only settings before either frontend can wait for a connection."""
+    config = tmp_path / "frontend.yaml"
+    args = [str(tmp_path), "--config", str(config)]
+    launch = Mock()
+    monkeypatch.setattr(serve_mod, "get_is_diffusion_only_model", lambda _model: False)
+    if openengine:
+        from tensorrt_llm.grpc.openengine import server as oe_server
+
+        monkeypatch.setattr(oe_server, "launch_server", launch)
+        args.extend(["--grpc", "--grpc-protocol", "openengine"])
+    else:
+        monkeypatch.setattr(serve_mod, "launch_server", launch)
+    if option == "kv_connector_config":
+        config.write_text("kv_connector_config: {connector: mooncake-store}\n", encoding="utf-8")
+    else:
+        config.write_text(
+            "kv_cache_config:\n  kv_events_config:\n    enable_kv_cache_events: true\n",
+            encoding="utf-8",
+        )
+        if use_override:
+            # A nested override turns the validated KvCacheConfig back into a mapping.
+            args.extend(["--set", "kv_cache_config.kv_events_config.hwm=100"])
+    result = CliRunner().invoke(
+        serve_mod.serve, args, env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"}
+    )
+    assert result.exit_code == 2, result.exception or result.output
+    assert "TLLM_ENGINE_ENDPOINT does not support" in result.output
+    assert option in result.output
+    launch.assert_not_called()
+
+
 def test_serve_env_endpoint_validation_and_dispatch(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1139,26 +1187,36 @@ def test_external_custom_engine_subprocess_openai_asgi_e2e(
                         await asyncio.sleep(0.05)
                     assert cancelled, "Expected CancelBatch handle on external engine"
 
-                    # 7b. Unsupported control endpoints return HTTP 501; /memory_report keeps auth dep
+                    # 7b. Unsupported control endpoints return HTTP 501; auth-protected routes keep auth dep
+                    r_501 = await client.get("/v1/data_transceiver_state")
+                    assert r_501.status_code == 501, (
+                        "GET",
+                        "/v1/data_transceiver_state",
+                        r_501.status_code,
+                        r_501.text,
+                    )
                     for method, path in (
-                        ("GET", "/v1/data_transceiver_state"),
+                        ("GET", "/memory_report"),
                         ("POST", "/start_profile"),
                         ("POST", "/stop_profile"),
                     ):
-                        r_501 = await client.request(method, path)
-                        assert r_501.status_code == 501, (
+                        r_unauth = await client.request(method, path)
+                        assert r_unauth.status_code == 401, (
                             method,
                             path,
-                            r_501.status_code,
-                            r_501.text,
+                            r_unauth.status_code,
+                            r_unauth.text,
                         )
-                    r_mem_unauth = await client.get("/memory_report")
-                    assert r_mem_unauth.status_code == 401, r_mem_unauth.text
-                    auth_headers = build_runtime_control_auth_headers(
-                        runtime_control_key, "GET", "/memory_report", b""
-                    )
-                    r_mem_auth = await client.get("/memory_report", headers=auth_headers)
-                    assert r_mem_auth.status_code == 501, r_mem_auth.text
+                        auth_headers = build_runtime_control_auth_headers(
+                            runtime_control_key, method, path, b""
+                        )
+                        r_auth = await client.request(method, path, headers=auth_headers)
+                        assert r_auth.status_code == 501, (
+                            method,
+                            path,
+                            r_auth.status_code,
+                            r_auth.text,
+                        )
 
                     # 8. /server_info reflects live session disconnected state and /health flips to 503
                     assert proxy._session is not None
