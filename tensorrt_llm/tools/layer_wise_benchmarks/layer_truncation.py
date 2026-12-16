@@ -28,7 +28,7 @@ _ORIGINAL_FIELDS_ATTR = "_lwb_original_fields"
 # Decoder layers sit under ``model.``, ``language_model.model.`` or ``model.language_model.``;
 # other towers (``vision_tower.encoder.layers.``) are left alone.
 _LAYER_KEY = re.compile(r"^((?:.*\b(?:language_)?model\.)?layers\.)(\d+)(\..*)$")
-_LAYER_IN_PATTERN = re.compile(r"(\blayers\.)(\d+)\b")
+_LAYER_IN_PATTERN = re.compile(r"(\blayers\\?\.)(\d+)\b")
 _NESTED = ("text_config", "llm_config", "language_config")
 
 
@@ -109,13 +109,24 @@ def checkpoint_num_layers(checkpoint_dir: Optional[str]) -> Optional[int]:
 
 
 def renumber_layer_patterns(patterns: List[str], n: int, total: int) -> List[str]:
-    """Module-name patterns (``exclude_modules``) with layers past ``total - 1`` moved to ``n..``."""
+    """Move MTP exclusions with their weights, without inheriting a removed decoder's rules."""
 
     def renumber(m: re.Match) -> str:
         i = int(m.group(2))
         return f"{m.group(1)}{i - total + n}" if i >= total else m.group(0)
 
-    return [_LAYER_IN_PATTERN.sub(renumber, p) for p in patterns]
+    result = []
+    for pattern in patterns:
+        # Drop only a rule pinned to one decoder index. A glob or a regex
+        # alternative can also match layers that survive truncation.
+        name = pattern
+        if pattern.startswith("re:"):
+            name = pattern[3:].removeprefix("^").removesuffix("$").replace(r"\.", ".")
+        layer = _LAYER_KEY.match(name + ".")
+        if layer and "|" not in pattern and n <= int(layer.group(2)) < total:
+            continue
+        result.append(_LAYER_IN_PATTERN.sub(renumber, pattern))
+    return result
 
 
 def filter_layer_keys(entries: Any, n: int, total: int) -> Tuple[int, int]:

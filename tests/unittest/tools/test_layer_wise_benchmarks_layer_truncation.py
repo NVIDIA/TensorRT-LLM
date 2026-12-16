@@ -57,12 +57,24 @@ def test_cuts_per_layer_lists_inside_dicts_and_restores():
 
 
 def test_renumber_layer_patterns():
-    patterns = ["lm_head", "model.layers.78*", "model.layers.2.mlp.gate", "*layers.79.eh_proj"]
+    patterns = [
+        "lm_head",
+        "model.layers.78*",
+        "model.layers.2.mlp.gate",
+        "*layers.79.eh_proj",
+        "model.layers.4.mlp.experts",
+        r"re:model\.layers\.78\.mlp\.experts",
+        "mtp.layers.0.mlp.experts",
+        "vision_tower.encoder.layers.4.mlp",
+    ]
     assert lt.renumber_layer_patterns(patterns, 4, 78) == [
         "lm_head",
         "model.layers.4*",
         "model.layers.2.mlp.gate",
         "*layers.5.eh_proj",
+        r"re:model\.layers\.4\.mlp\.experts",
+        "mtp.layers.0.mlp.experts",
+        "vision_tower.encoder.layers.4.mlp",
     ]
 
 
