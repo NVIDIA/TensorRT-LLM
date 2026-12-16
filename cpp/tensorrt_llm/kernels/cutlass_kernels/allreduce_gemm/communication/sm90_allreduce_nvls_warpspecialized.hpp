@@ -25,7 +25,7 @@ namespace cutlass::communication::collective
 using namespace cute;
 
 template <class ElementT_, int ThreadCount_, int Unroll_, class TileShape_, class StrideMNL_, class SystemBarrier_,
-    class LayoutD_, bool OneShot_>
+    class LayoutD_, bool OneShot_, bool SyncTwoRankTileReuse_ = false>
 class CollectiveAllReduceMulticastWarpSpecialized
 {
 public:
@@ -201,7 +201,8 @@ public:
         auto [M, N, K, L] = problem_shape;
         auto [m, n, k, l] = tile_coord;
 
-        if (!tile_valid(m, n) || params_ptr->world_size <= 1)
+        constexpr int kMaxRanksWithoutTileSync = SyncTwoRankTileReuse_ ? 1 : 2;
+        if (!tile_valid(m, n) || params_ptr->world_size <= kMaxRanksWithoutTileSync)
         {
             return; // nothing to do
         }

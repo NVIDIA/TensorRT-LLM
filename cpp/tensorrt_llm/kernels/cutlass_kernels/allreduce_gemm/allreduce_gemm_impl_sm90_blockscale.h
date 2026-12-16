@@ -106,7 +106,8 @@ public:
     using TileBarrier = cutlass::MulticastSystemBarrier<cutlass::detail::SyncNoOp, true>;
     using CollectiveAllReduce
         = cutlass::communication::collective::CollectiveAllReduceMulticastWarpSpecialized<ElementD,
-            BlockScaleTraits::kThreadCount, 4, TileShapeMNK, StrideD, TileBarrier, LayoutD, false>;
+            BlockScaleTraits::kThreadCount, 4, TileShapeMNK, StrideD, TileBarrier, LayoutD, false /* OneShot */,
+            true /* SyncTwoRankTileReuse */>;
 
     class PersistentWorkspace : public PersistentWorkspaceInterface
     {
