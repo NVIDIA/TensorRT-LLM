@@ -26,6 +26,7 @@ def sparse_mla_attention_gb300(
     out_scale: torch.Tensor | None = None,
     pdl: bool = False,
     work_counter: torch.Tensor | None = None,
+    counter_reset_by_staging: bool = False,
 ) -> None:
     """Attention of ``q`` ``[T, 64, 512]`` E4M3 over each token's bank rows ``indices[t, :lengths[t]]``.
 
@@ -42,7 +43,8 @@ def sparse_mla_attention_gb300(
 
     The global kernel uses ``work_counter`` for batches of at least 512 queries.
     Supply a private 32-bit integer on the query device for each concurrent launch. The kernel returns it to zero.
-    Static schedules ignore this argument.
+    Set ``counter_reset_by_staging`` only if the preceding staging operation clears
+    this counter on every invocation, including graph replay. Static schedules ignore both arguments.
 
     ``pdl``: launch with a programmatic edge to the preceding kernel; the kernel's setup runs before it waits for
     that kernel, and it releases its dependents after its last store.
@@ -64,22 +66,17 @@ def sparse_mla_attention_gb300(
     if indices.dtype != torch.int32 or indices.dim() != 2 or indices.shape[0] < tokens:
         raise ValueError("indices must be an int32 [T, W] tensor")
     width = indices.stride(0)
+    logical_width = indices.shape[1]
     # The kernel copies each list in whole tiles of KEYS entries.
     if (
         indices.stride(1) != 1
         or width % _k.KEYS
-        or not 0 < indices.shape[1] <= min(width, _k.LIST_COLS)
+        or not 0 < logical_width <= min(width, _k.LIST_COLS)
     ):
         raise ValueError(
             f"indices rows must be contiguous with a row stride that is a multiple of {_k.KEYS}, "
             f"and at most {_k.LIST_COLS} wide"
         )
-    if indices.shape[1] % _k.KEYS:
-        # A view can end before the last bulk copy even if its row stride is large enough.
-        padded = (indices.shape[1] + _k.KEYS - 1) // _k.KEYS * _k.KEYS
-        end = indices.storage_offset() + (tokens - 1) * width + padded
-        if end * indices.element_size() > indices.untyped_storage().nbytes():
-            raise ValueError("indices storage must include the last padded tile")
     if q.data_ptr() % 16 or indices.data_ptr() % 16:
         raise ValueError("Q and indices must be 16-byte aligned")
     if (
@@ -123,6 +120,14 @@ def sparse_mla_attention_gb300(
         for t_ in (out_fp8, out_scale):
             if t_.data_ptr() % 16:
                 raise ValueError("rope_mxfp8 outputs must be 16-byte aligned")
+    # A strided view may end at the last logical index. Only materialize padding
+    # when a whole-tile load could cross the allocation. Never read lengths on the host.
+    padding = -logical_width % _k.KEYS
+    if padding:
+        end = indices.storage_offset() + (tokens - 1) * width + logical_width + padding
+        if end * indices.element_size() > indices.untyped_storage().nbytes():
+            indices = torch.nn.functional.pad(indices[:tokens], (0, padding), value=-1)
+            width = indices.stride(0)
     gmem = cute.AddressSpace.gmem
     sms = torch.cuda.get_device_properties(q.device).multi_processor_count
     major, minor = torch.cuda.get_device_capability(q.device)
@@ -130,7 +135,7 @@ def sparse_mla_attention_gb300(
     # Both direct epilogues store 32 bytes per instruction. A sliced output can
     # meet the TMA contract without meeting this stronger alignment.
     direct = rope and (major, minor) == (10, 3) and out_fp8.data_ptr() % 32 == 0
-    use_swa128_mx8 = direct and indices.shape[1] <= 128
+    use_swa128_mx8 = direct and logical_width <= 128
     use_global_mx8 = direct and not use_swa128_mx8
     dyn_steal = use_global_mx8 and tokens >= 512 and work_counter is not None
     inputs = (
@@ -197,7 +202,8 @@ def sparse_mla_attention_gb300(
         else:
             op = _k.SparseMlaAttentionGB300(arch, epi=epi, pdl=pdl)
         fn = _COMPILED[key] = cute.compile(op, *args)
-    if dyn_steal:
-        # Capture the reset on the launch stream, including calls without a staging kernel.
+    if dyn_steal and not counter_reset_by_staging:
+        # Standalone calls must capture the reset. Staging clears the counter
+        # before the dependency wait completes and needs no intervening fill.
         work_counter.zero_()
     fn(*args)

@@ -2027,6 +2027,10 @@ class SparseMlaGlobalSM103(SparseMlaAttentionGB300):
                 fs = nf % STAT_SLOTS
                 need = flags[fs * 4] | flags[fs * 4 + 1] | flags[fs * 4 + 2] | flags[fs * 4 + 3]
                 if need != 0:
+                    # Only rescale events advance the two barrier phases. Commit the
+                    # preceding PV work before waiting for the corrected accumulator.
+                    with cute.arch.elect_one():
+                        tcgen05.commit(bars + self.B_O_DONE)
                     self.wait(bars + self.B_O_READY, nr & 1)
                     nr = nr + 1
                 nf = nf + 1
@@ -2051,9 +2055,6 @@ class SparseMlaGlobalSM103(SparseMlaAttentionGB300):
                     tcgen05.commit(bars + self.B_O_FULL + (it % 2) * 4 + c)
         with cute.arch.elect_one():
             tcgen05.commit(bars + self.B_KV_EMPTY + s)
-            if cutlass.const_expr(not self.swa):
-                # Publish the accumulator phase before softmax can reuse this P slot.
-                tcgen05.commit(bars + self.B_O_DONE)
             tcgen05.commit(bars + self.B_P_EMPTY + b)
         return pv_mma, nf, nr
 
@@ -2291,16 +2292,16 @@ class SparseMlaGlobalSM103(SparseMlaAttentionGB300):
                     chunk // 32, row, (chunk % 32) * 4, scale_m
                 )
                 st_global_noalloc_b32(_paddr, Int32(0))
-        g = Int32(0)
+        nr = Int32(0)
         it = Int32(0)
         nf = Int32(0)
         posv = cute.make_tensor(pos_ptr, cute.make_layout(tokens))
         t = bid
         while t < tokens:
-            g, nf = self._correct_one(
+            nr, nf = self._correct_one(
                 t,
                 it,
-                g,
+                nr,
                 nf,
                 tmem_base,
                 fac,
@@ -2333,7 +2334,7 @@ class SparseMlaGlobalSM103(SparseMlaAttentionGB300):
         self,
         t,
         it,
-        g,
+        nr,
         nf,
         tmem_base,
         fac,
@@ -2362,13 +2363,13 @@ class SparseMlaGlobalSM103(SparseMlaAttentionGB300):
         if cutlass.const_expr(not self.swa):
             n = lens[t]
             ntiles = self.num_tiles(n)
-            g = g + (Int32(2) if ntiles >= 2 else Int32(1))
             for _j in cutlass.range(2, ntiles, unroll=1):
                 fs = nf % STAT_SLOTS
                 self.wait(bars + self.B_STATS_FULL + fs, (nf // STAT_SLOTS) & 1)
                 need = flags[fs * 4] | flags[fs * 4 + 1] | flags[fs * 4 + 2] | flags[fs * 4 + 3]
                 if need != 0:
-                    self.wait(bars + self.B_O_DONE, (g - 1) & 1)
+                    self.wait(bars + self.B_O_DONE, nr & 1)
+                    nr = nr + 1
                     tcgen05_after_thread_sync()
                     cb = [
                         tmem_base + O_COL0 + 64 * ((it * 4 + c) % O_SLOTS) + lane_addr
@@ -2399,7 +2400,6 @@ class SparseMlaGlobalSM103(SparseMlaAttentionGB300):
                     if tid == 0:
                         cute.arch.mbarrier_arrive(bars + self.B_O_READY)
                 self.warp_arrive(bars + self.B_STATS_EMPTY + fs)
-                g = g + 1
                 nf = nf + 1
 
         eb = it % 2
@@ -2456,7 +2456,7 @@ class SparseMlaGlobalSM103(SparseMlaAttentionGB300):
                 )
             cute.arch.barrier(barrier_id=CO_BAR, number_of_threads=128)
             self._rope_mxfp8_direct(o_base, ecs, eb, f8_ptr, fsc_ptr, scale_m, tokens, t, c, tid)
-        return g, nf
+        return nr, nf
 
     @cute.jit
     def _rope_mxfp8_direct(

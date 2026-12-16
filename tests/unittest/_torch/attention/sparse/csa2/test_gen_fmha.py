@@ -3,6 +3,7 @@
 """Check the SM103 direct stores against the original TMA epilogue."""
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -75,17 +76,32 @@ def test_mxfp8_decode_replay(monkeypatch: pytest.MonkeyPatch) -> None:
         ref = torch.empty(out.numel() + 16, device="cuda", dtype=fp8)[16:].view(shape)
         ref_scales = torch.empty_like(scales)
 
-        def run(data: torch.Tensor, sf: torch.Tensor) -> None:
-            gen_fmha.gen_sparse_attention(q, metadata, sinks, None, (data, sf, positions, table))
-
+        candidate_indices = indices
         if width == 129:
-            # The last row of this view has no space for a complete 64-key tile.
-            metadata.prepared_indices = torch.empty_strided(
+            # The final row ends at column 129. Exercise both a short list and
+            # a full list on replay, always using padded storage for the reference.
+            candidate_indices = torch.empty_strided(
                 (tokens, width), (2048, 1), dtype=torch.int32, device="cuda"
+            ).copy_(indices)
+            lengths[-1] = 120
+            bf16 = torch.empty_like(q, dtype=torch.bfloat16)
+            expected_bf16 = torch.empty_like(bf16)
+            gen_fmha.gen_sparse_attention(q, metadata, sinks, expected_bf16)
+            metadata.prepared_indices = candidate_indices
+            gen_fmha.gen_sparse_attention(q, metadata, sinks, bf16)
+            assert torch.equal(bf16, expected_bf16)
+
+        def run(data: torch.Tensor, sf: torch.Tensor, *, staged: bool = False) -> None:
+            metadata.prepared_indices = indices if data is ref else candidate_indices
+            gen_fmha.gen_sparse_attention(
+                q,
+                metadata,
+                sinks,
+                None,
+                (data, sf, positions, table),
+                counter_reset_by_staging=staged,
             )
-            with pytest.raises(ValueError, match="last padded tile"):
-                run(out, scales)
-            metadata.prepared_indices = indices
+
         choices.clear()
         counter.fill_(37)
         run(ref, ref_scales)
@@ -94,9 +110,26 @@ def test_mxfp8_decode_replay(monkeypatch: pytest.MonkeyPatch) -> None:
         assert choices == [(kernels.SparseMlaAttentionGB300, False), (expected, dynamic)]
         assert torch.equal(out.view(torch.uint8), ref.view(torch.uint8)), (tokens, width)
         assert torch.equal(scales, ref_scales), (tokens, width)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        if tokens == 512:
+            metadata.prepared_counter = None
+            out.view(torch.uint8).fill_(255)
+            scales.fill_(255)
             run(out, scales)
+            assert choices[-1] == (kernels.SparseMlaGlobalSM103, False)
+            assert torch.equal(out.view(torch.uint8), ref.view(torch.uint8))
+            assert torch.equal(scales, ref_scales)
+            metadata.prepared_counter = counter
+
+        graph = torch.cuda.CUDAGraph()
+        staged = width == 640
+        with patch.object(counter, "zero_", wraps=counter.zero_) as reset:
+            with torch.cuda.graph(graph):
+                if staged:
+                    # Model the write in bank staging. No second fill should
+                    # separate staging from the attention dependency wait.
+                    counter.fill_(0)
+                run(out, scales, staged=staged)
+            assert reset.call_count == int(dynamic and not staged)
         for step in range(2):
             lengths.fill_(width)
             lengths[:5] = rows[:5] * 32
@@ -105,6 +138,8 @@ def test_mxfp8_decode_replay(monkeypatch: pytest.MonkeyPatch) -> None:
                 # Exercise zero rows inside full and partial gather groups on replay.
                 indices[5::2, 3] = -1
                 indices[6::2, -1] = -1
+                if candidate_indices is not indices:
+                    candidate_indices.copy_(indices)
             positions.add_(1).remainder_(len(table))
             q.copy_(randn(*q.shape))
             run(ref, ref_scales)

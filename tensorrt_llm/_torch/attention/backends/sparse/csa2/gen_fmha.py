@@ -365,6 +365,8 @@ def gen_sparse_attention(
     sinks: torch.Tensor,
     output: torch.Tensor | None,
     mxfp8: tuple[torch.Tensor, ...] | None = None,
+    *,
+    counter_reset_by_staging: bool = False,
 ) -> None:
     """Attend ``q8`` (E4M3 ``[T, 64, 512]``) over each token's published staging rows into ``output``
     (BF16 ``[T, 64, 512]``), reading the tile's ``prepared_indices`` / ``prepared_lens`` (bank rows)
@@ -444,6 +446,7 @@ def gen_sparse_attention(
             else dict(
                 epi="rope_mxfp8",
                 work_counter=metadata.prepared_counter,
+                counter_reset_by_staging=counter_reset_by_staging,
                 out_fp8=mxfp8[0],
                 out_scale=mxfp8[1],
                 positions=mxfp8[2],
