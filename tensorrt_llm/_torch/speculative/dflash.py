@@ -1676,9 +1676,9 @@ class DFlashWorker(SpecWorkerBase):
     def release_ctx_buffers(self) -> None:
         """Drop context-cache arena and bound-pool tensor references before rebind or teardown.
 
-        Clears both paged and dense private arenas so a manager rebind does not
-        hold two arenas simultaneously (2x peak) or leak a dense arena when
-        switching to a managed KV pool.
+        Clears paged and dense private arenas so a manager rebind does not hold
+        two arenas simultaneously (2x peak). Calls ``torch.cuda.empty_cache()``
+        when releasing a private CUDA arena.
         """
         had_private_arena = (
             isinstance(self._ctx_kv_buf, torch.Tensor)

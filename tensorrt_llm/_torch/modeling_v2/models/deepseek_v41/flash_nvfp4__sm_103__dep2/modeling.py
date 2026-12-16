@@ -1336,7 +1336,12 @@ class ModelingV2Core(DecoderModel):
         return h.clone() if rows is None else h.new_zeros(n, h.shape[-1]).index_copy_(0, rows, h)
 
     def clear_blocks_cuda_graph(self, *, release_nccl_window_owners: bool = True) -> None:
-        """Release model-owned encoder/decoder pass CUDA graphs on executor teardown."""
+        """Release model-owned encoder/decoder pass CUDA graphs on executor teardown.
+
+        Args:
+            release_nccl_window_owners: Whether to release shared NCCL window
+                graph ownership when the last holder resets the pool.
+        """
         for pass_graph in (self._enc_graph, self._dec_graph):
             if pass_graph is not None:
                 pass_graph.reset(release_nccl_window_owners=release_nccl_window_owners)
