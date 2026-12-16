@@ -293,28 +293,11 @@ def test_draft_pool_reserves_the_block_lookahead(layout):
         mgr.shutdown()
 
 
-class _Manager(types.SimpleNamespace):
-    pass
-
-
-@pytest.mark.parametrize("reserve,ok", [(K, False), (K + 1, False), (K + 2, True)])
-def test_binding_refuses_a_pool_without_the_block_lookahead(reserve, ok):
-    from tensorrt_llm._torch.speculative.dflash import check_draft_pool_reserve
-
-    worker = DFlashWorker(_spec(), Mapping(world_size=1, tp_size=1, rank=0))
-    manager = _Manager(_kv_reserve_draft_tokens=reserve)
-    if ok:
-        check_draft_pool_reserve(worker.spec_config, BLOCK, manager)
-    else:
-        with pytest.raises(RuntimeError, match="noise block"):
-            check_draft_pool_reserve(worker.spec_config, BLOCK, manager)
-
-
 @pytest.mark.parametrize("headroom,ok", [(K + BLOCK, False), (K + 1 + BLOCK, True)])
 def test_v2_binding_checks_total_capacity(headroom, ok):
     from tensorrt_llm._torch.speculative.dflash import check_draft_pool_reserve
 
-    manager = _Manager(_kv_reserve_draft_tokens=K, _generation_kv_capacity_headroom=headroom)
+    manager = types.SimpleNamespace(_generation_kv_capacity_headroom=headroom)
     if ok:
         check_draft_pool_reserve(_spec(), BLOCK, manager)
     else:

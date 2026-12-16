@@ -592,53 +592,18 @@ def dflash_position_ceiling(max_ctx: int, block_size: int, max_draft_len: int) -
     return int(max_ctx) + max(int(block_size), int(max_draft_len) + 1)
 
 
-def dflash_block_kv_reserve(spec_config: "DecodingBaseConfig | None") -> int:
-    """Draft-pool positions a DFlash-family drafter writes past a step's draft-token reserve.
-
-    For a generation step a draft KV cache manager grows the request to ``history +
-    num_extra_kv_tokens + 1 + reserve`` positions, ``reserve`` covering ``max_draft_len``
-    draft tokens. The drafter then stores its noise block's K/V at ``[ctx_after, ctx_after +
-    block)`` with ``ctx_after = history + accepted + 1``, so with every proposal accepted the
-    widest block (``max_draft_len + 1`` rows) ends ``block - num_extra_kv_tokens`` positions
-    past that reserve. A draft pool the drafter writes into must reserve them too: a row
-    beyond the request's allocation goes through a block-table entry the manager never
-    allocated, which ``_refresh_ctx_block_tables`` decodes to pool page 0 -- a live page of
-    some request. Zero for every other speculative mode.
-    """
-    if spec_config is None:
-        return 0
-    mode = spec_config.spec_dec_mode
-    if not (mode.is_dflash() or mode.is_dspark()):
-        return 0
-    from .utils import get_num_extra_kv_tokens
-
-    return max(spec_config.max_draft_len + 1 - get_num_extra_kv_tokens(spec_config), 0)
-
-
 def check_draft_pool_reserve(
     spec_config: "DecodingBaseConfig",
     block_width: int,
-    draft_kv_cache_manager: "KVCacheManager | KVCacheManagerV2",
+    draft_kv_cache_manager: KVCacheManagerV2,
 ) -> None:
-    """Require room for accepted proposals, the bonus token and the next draft block.
-
-    V2 exposes total capacity headroom over history; V1 exposes only the draft-token
-    reserve, in addition to its extra KV tokens and pending token. Check the matching
-    quantity so V2's separate block allocation is not mistaken for an undersized pool.
-    """
-    from .utils import get_num_extra_kv_tokens
-
-    headroom = getattr(draft_kv_cache_manager, "_generation_kv_capacity_headroom", None)
-    if headroom is not None:
-        needed = spec_config.max_draft_len + 1 + int(block_width)
-        available = int(headroom)
-    else:
-        needed = spec_config.max_draft_len + int(block_width) - get_num_extra_kv_tokens(spec_config)
-        available = getattr(draft_kv_cache_manager, "_kv_reserve_draft_tokens", None)
-    if available is None or int(available) < needed:
+    """Check that the unified cache fits all proposals, the bonus token and the next block."""
+    needed = spec_config.max_draft_len + 1 + block_width
+    available = getattr(draft_kv_cache_manager, "_generation_kv_capacity_headroom", None)
+    if available is None or available < needed:
         raise RuntimeError(
             f"DFlash: the draft KV cache manager {type(draft_kv_cache_manager).__name__} "
-            f"provides {available} positions of {'capacity headroom' if headroom is not None else 'draft reserve'}; "
+            f"provides {available} positions of capacity headroom; "
             f"the drafter's noise block needs {needed}. A shorter allocation writes the "
             "block through block-table entries the manager never allocated."
         )
