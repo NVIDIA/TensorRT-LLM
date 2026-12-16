@@ -103,6 +103,7 @@ def compute_local_tokenizer_fingerprint(
     model_dir: str | os.PathLike[str] | None = None,
     *,
     tokenizer_dir: str | os.PathLike[str] | None = None,
+    generation_eos_token_ids: tuple[int, ...] = (),
 ) -> LocalTokenizerFingerprint:
     """Compute canonical CAP-02 tokenizer fingerprint from tokenizer, tokenizer_dir, and model_dir."""
     hf_tokenizer = getattr(tokenizer, "tokenizer", None)
@@ -111,7 +112,12 @@ def compute_local_tokenizer_fingerprint(
     if isinstance(hf_tokenizer, Sized):
         vocab_size = len(hf_tokenizer)
     else:
-        vocab_size = int(getattr(hf_tokenizer, "vocab_size", 0) or 0)
+        vocab_size = getattr(hf_tokenizer, "vocab_size", None)
+        if vocab_size is None:
+            get_vocab = getattr(hf_tokenizer, "get_vocab", None)
+            vocab_size = (
+                len(get_vocab()) if callable(get_vocab) else getattr(hf_tokenizer, "n_vocab", 0)
+            )
     eos_ids = set(_token_ids(getattr(hf_tokenizer, "eos_token_id", None)))
     files: dict[str, str] = {}
     tok_root = (
@@ -133,6 +139,9 @@ def compute_local_tokenizer_fingerprint(
         cfg = json.loads(gen_cfg.read_text(encoding="utf-8"))
         if isinstance(cfg, dict):
             eos_ids.update(_token_ids(cfg.get("eos_token_id")))
+    elif generation_eos_token_ids:
+        # The frontend may already have loaded the generation config before connecting.
+        eos_ids.update(_token_ids(generation_eos_token_ids))
     if tok_root is not None:
         for name in FINGERPRINT_FILES:
             path = tok_root / name
@@ -344,6 +353,12 @@ _GUIDED_ONEOF_TO_CAP_KIND: dict[str, int] = {
 
 @dataclasses.dataclass(frozen=True)
 class EngineParallelism:
+    """Engine-reported parallelism and scheduling support.
+
+    Missing dimensions are unknown. Explicitly disabled attention DP has one
+    rank, even if the engine does not report an attention DP size.
+    """
+
     tp: int | None
     pp: int | None
     cp: int | None
@@ -352,6 +367,7 @@ class EngineParallelism:
 
     @classmethod
     def from_capabilities(cls, caps: pb.capabilities_pb2.Capabilities) -> EngineParallelism:
+        """Read topology and the independent rank-targeting flag from engine capabilities."""
         dp_targeting = bool(caps.HasField("sched") and caps.sched.dp_targeting)
         if not caps.HasField("parallel"):
             return cls(None, None, None, None, dp_targeting)
@@ -363,10 +379,12 @@ class EngineParallelism:
 
     @property
     def supports_dp_targeting(self) -> bool:
+        """Whether the engine accepts rank hints and supplies their valid range."""
         return self.dp_targeting and self.attention_dp_size is not None
 
     @property
     def omit_dp_hints(self) -> bool:
+        """Whether a rank-zero hint is redundant on a single non-targetable rank."""
         return not self.dp_targeting and self.attention_dp_size == 1
 
 
@@ -386,20 +404,24 @@ class CapabilityCache:
 
     @property
     def parallelism(self) -> EngineParallelism:
+        """Return the topology of the current capabilities snapshot."""
         return EngineParallelism.from_capabilities(self._caps)
 
     @property
     def supports_cache_salt(self) -> bool:
+        """Whether the engine supports isolating prefix reuse with a cache salt."""
         caps = self._caps
         return bool(caps.HasField("kv") and caps.kv.cache_salt)
 
     @property
     def supports_conversation_id(self) -> bool:
+        """Whether the scheduler accepts a conversation ID on the wire."""
         caps = self._caps
         return bool(caps.HasField("sched") and caps.sched.conversation_id)
 
     @property
     def guided_modes(self) -> frozenset[str]:
+        """Return guided request field names supported by the current engine."""
         kinds = set(self._caps.guided.kinds)
         return frozenset(name for name, kind in _GUIDED_ONEOF_TO_CAP_KIND.items() if kind in kinds)
 
@@ -415,6 +437,64 @@ class CapabilityCache:
         """Replace cached Capabilities snapshot (on handshake, GetInfo, or CAPABILITIES_CHANGED)."""
         self._caps = cast("pb.capabilities_pb2.Capabilities", capabilities)
 
+    def has_tokenizer_fingerprint(self, *, verify_files: bool = True) -> bool:
+        """Return whether the cached engine snapshot contains any tokenizer field to verify."""
+        caps = self._caps
+        if not caps.HasField("tokenizer"):
+            return False
+        eng_fp = caps.tokenizer
+        return bool(
+            eng_fp.vocab_size
+            or eng_fp.eos_token_ids
+            or (verify_files and eng_fp.files_sha256)
+            or eng_fp.HasField("bos_token_id")
+        )
+
+    @staticmethod
+    def fingerprint_local_tokenizer(
+        tokenizer: object,
+        model_dir: str | os.PathLike[str] | None = None,
+        *,
+        tokenizer_dir: str | os.PathLike[str] | None = None,
+        strict: bool = True,
+        verify_files: bool = True,
+        generation_eos_token_ids: tuple[int, ...] = (),
+    ) -> LocalTokenizerFingerprint | None:
+        """Compute local CAP-02 tokenizer fingerprint with optional file-hashing disabled."""
+        try:
+            return compute_local_tokenizer_fingerprint(
+                tokenizer,
+                model_dir if verify_files else None,
+                tokenizer_dir=tokenizer_dir if verify_files else None,
+                generation_eos_token_ids=() if verify_files else generation_eos_token_ids,
+            )
+        except (NotImplementedError, OSError, TypeError, ValueError) as exc:
+            if strict:
+                raise EngineStartupError(
+                    f"Tokenizer fingerprint check failed: cannot fingerprint local tokenizer: {exc}"
+                ) from exc
+            return None
+
+    def verify_local_tokenizer_fingerprint(
+        self,
+        local_fp: LocalTokenizerFingerprint,
+        *,
+        strict: bool = True,
+        verify_files: bool = True,
+    ) -> list[FingerprintMismatch]:
+        """Compare a precomputed local fingerprint against the current cached engine snapshot."""
+        if not self.has_tokenizer_fingerprint(verify_files=verify_files):
+            return []
+        mismatches = compare_tokenizer_fingerprint(local_fp, self._caps.tokenizer)
+        if not verify_files:
+            mismatches = [m for m in mismatches if m.item != "files_sha256"]
+        if mismatches and strict:
+            detail = "; ".join(str(m) for m in mismatches)
+            raise EngineStartupError(
+                f"Tokenizer fingerprint mismatch with engine {self.engine_name!r}: {detail}"
+            )
+        return mismatches
+
     def check_tokenizer_fingerprint(
         self,
         tokenizer: object,
@@ -422,38 +502,31 @@ class CapabilityCache:
         *,
         tokenizer_dir: str | os.PathLike[str] | None = None,
         strict: bool = True,
+        verify_files: bool = True,
+        generation_eos_token_ids: tuple[int, ...] = (),
     ) -> list[FingerprintMismatch]:
         """Verify local tokenizer against CAP-02 TokenizerFingerprint.
 
-        Raises EngineStartupError if strict=True and mismatches are found.
+        With ``verify_files=False``, include the loaded generation config's EOS IDs without
+        reading either directory. Strict checks raise EngineStartupError on errors or mismatches.
         """
-        if not self._caps.HasField("tokenizer"):
+        if not self.has_tokenizer_fingerprint(verify_files=verify_files):
             return []
-        eng_fp = self._caps.tokenizer
-        if (
-            not eng_fp.vocab_size
-            and not eng_fp.eos_token_ids
-            and not eng_fp.files_sha256
-            and not eng_fp.HasField("bos_token_id")
-        ):
+        local_fp = self.fingerprint_local_tokenizer(
+            tokenizer,
+            model_dir,
+            tokenizer_dir=tokenizer_dir,
+            strict=strict,
+            verify_files=verify_files,
+            generation_eos_token_ids=generation_eos_token_ids,
+        )
+        if local_fp is None:
             return []
-        try:
-            local_fp = compute_local_tokenizer_fingerprint(
-                tokenizer, model_dir, tokenizer_dir=tokenizer_dir
-            )
-        except (NotImplementedError, OSError, TypeError, ValueError) as exc:
-            if strict:
-                raise EngineStartupError(
-                    f"Tokenizer fingerprint check failed: cannot fingerprint local tokenizer: {exc}"
-                ) from exc
-            return []
-        mismatches = compare_tokenizer_fingerprint(local_fp, eng_fp)
-        if mismatches and strict:
-            detail = "; ".join(str(m) for m in mismatches)
-            raise EngineStartupError(
-                f"Tokenizer fingerprint mismatch with engine {self.engine_name!r}: {detail}"
-            )
-        return mismatches
+        return self.verify_local_tokenizer_fingerprint(
+            local_fp,
+            strict=strict,
+            verify_files=verify_files,
+        )
 
     def validate_request(self, req: ProtoMessage, *, max_request_bytes: int = 0) -> None:
         """Synchronous pre-submit capability and domain validation.
@@ -524,16 +597,20 @@ class CapabilityCache:
                     field="encoder_input_tokens",
                 )
 
+        vocab_limit = caps.model.vocab_size
+        for tok in req.prompt_tokens:
+            if tok < 0:
+                raise EngineValidationError(
+                    f"prompt token id {tok} must be non-negative", field="prompt_tokens"
+                )
+            if vocab_limit > 0 and tok >= vocab_limit:
+                raise EngineValidationError(
+                    f"prompt token id {tok} is out of vocab range [0, {vocab_limit})",
+                    field="prompt_tokens",
+                )
+
         if caps.HasField("model"):
-            model_caps = getattr(caps, "model")
-            vocab_limit = int(model_caps.vocab_size) if model_caps.vocab_size > 0 else 0
-            if vocab_limit > 0:
-                for tok in req.prompt_tokens:
-                    if tok < 0 or tok >= vocab_limit:
-                        raise EngineValidationError(
-                            f"prompt token id {tok} is out of vocab range [0, {vocab_limit})",
-                            field="prompt_tokens",
-                        )
+            model_caps = caps.model
             cp_size = (
                 max(1, int(caps.parallel.cp))
                 if caps.HasField("parallel") and caps.parallel.cp
@@ -796,7 +873,9 @@ class CapabilityCache:
                     f"output.logprobs={out.logprobs} exceeds engine max_top_k={caps_lp.max_top_k}",
                     field="output.logprobs",
                 )
-        if out.HasField("logprob_rank") and out.logprob_rank:
+        # Unset generation rank defaults to true and is inherited by prompt logprobs.
+        rank = out.logprob_rank if out.HasField("logprob_rank") else True
+        if rank and (out.HasField("logprobs") or out.HasField("logprob_rank")):
             if caps_lp is None or not caps_lp.rank:
                 raise EngineValidationError(
                     "output.logprob_rank is not supported by this engine",
@@ -816,7 +895,8 @@ class CapabilityCache:
                     f"{caps_lp.prompt.max_top_k}",
                     field="output.prompt_logprobs",
                 )
-        if out.HasField("prompt_logprob_rank") and out.prompt_logprob_rank:
+        prompt_rank = out.prompt_logprob_rank if out.HasField("prompt_logprob_rank") else rank
+        if prompt_rank and (out.HasField("prompt_logprobs") or out.HasField("prompt_logprob_rank")):
             if caps_lp is None or not caps_lp.rank:
                 raise EngineValidationError(
                     "output.prompt_logprob_rank is not supported by this engine",

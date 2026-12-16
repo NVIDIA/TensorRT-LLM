@@ -220,9 +220,6 @@ def _build_fake_self(
       * ``resource_manager.resource_managers.get(...)`` — a KV cache manager
         reporting zeroed ``KvCacheStats`` and no per-iteration KV stats (the
         KV fields are not exercised here)
-      * ``drafter`` — None (spec-decode block no-ops when
-        ``stats.specdec_stats`` is None, which is the default on a fresh
-        ``IterationStats``)
 
     Per-request aggregation reads:
       * ``executor_request_queue.get_request_queue().queue`` — source for
@@ -1027,6 +1024,45 @@ def test_specdec_aggregates_multiple_real_requests():
     assert sd.num_requests_with_draft_tokens == 2
     # (total_accepted + num_requests_with_draft) / num_requests_with_draft
     assert sd.acceptance_length == (4 + 2) / 2
+    assert sd.iter_latency_ms == 0.0
+    assert sd.draft_overhead == 0.0
+
+
+@pytest.mark.parametrize(
+    ("draft_tokens", "reported_ms", "iteration_ms", "expected_ms", "expected_overhead"),
+    [
+        pytest.param(2, 2.0, 10.0, 2.0, 0.2, id="measured-draft"),
+        pytest.param(0, 2.0, 10.0, 0.0, 0.0, id="no-draft-tokens"),
+        pytest.param(2, None, 10.0, 0.0, 0.0, id="no-fresh-measurement"),
+        pytest.param(2, 2.0, 0.0, 2.0, 0.0, id="zero-iteration-time"),
+    ],
+)
+def test_user_provided_drafter_timing(
+    draft_tokens: int,
+    reported_ms: float | None,
+    iteration_ms: float,
+    expected_ms: float,
+    expected_overhead: float,
+) -> None:
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm._torch.speculative.utils import get_spec_drafter
+    from tensorrt_llm.llmapi import UserProvidedDecodingConfig
+
+    drafter = types.SimpleNamespace(last_draft_latency_ms=7.0)
+    executor = _build_fake_self([], None)
+    executor.model_engine.spec_config = UserProvidedDecodingConfig(max_draft_len=2, drafter=drafter)
+    executor.drafter = get_spec_drafter(executor.model_engine, None)
+    stats = PyExecutor._get_init_iter_stats(executor, 0, 0.0)
+    if reported_ms is not None:
+        drafter.last_draft_latency_ms = reported_ms
+
+    batch = _StubScheduledBatch(gen_reqs=[_StubRequest(num_draft_tokens=draft_tokens)])
+    with patch.object(executor._gpu_mem_usage_sampler, "get", return_value=0):
+        PyExecutor._update_iter_stats(executor, stats, iteration_ms, 0, batch, 0)
+
+    spec_stats = json.loads(stats.to_json_str())["specDecodingStats"]
+    assert spec_stats["iterLatencyMS"] == expected_ms
+    assert spec_stats["draftOverhead"] == pytest.approx(expected_overhead)
 
 
 # ---------------------------------------------------------------------------

@@ -1001,6 +1001,14 @@ def test_v2_cache_estimator_counts_ple_lifecycle_state(
     assert with_ple[0] == without_ple[0]
     assert with_ple[1] - without_ple[1] == expected_state_slots * bytes_per_slot
 
+    # ngram_size=1 yields ngram_context_len=0, which must not fail when no PLE layer is enabled.
+    no_ple_unigram_config = deepcopy(no_ple_config)
+    no_ple_unigram_config.ngram_size = 1
+    without_ple_unigram = Qwen4ExpHybridCacheManager.get_cache_size_per_token(
+        SimpleNamespace(pretrained_config=no_ple_unigram_config, quant_config=None), **common
+    )
+    assert without_ple_unigram == without_ple
+
 
 @pytest.mark.parametrize(
     "is_draft,payload",

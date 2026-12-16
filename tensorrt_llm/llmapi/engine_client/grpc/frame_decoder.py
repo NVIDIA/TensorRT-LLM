@@ -8,6 +8,7 @@ import dataclasses
 from collections.abc import Collection
 from typing import Protocol, TypeVar, cast
 
+from google.protobuf.message import DecodeError
 from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
@@ -39,6 +40,7 @@ _FINISH_TO_STR: dict[int, str | None] = {
 }
 
 _VALID_FINISHES: frozenset[int] = frozenset(_FINISH_TO_STR)
+_INTERRUPTED_FINISHES = (pb.common_pb2.FINISH_REASON_ERROR, pb.common_pb2.FINISH_REASON_CANCELLED)
 _MAX_CONTINUATION_ENTRIES = 1_000_000
 _MAX_CONTINUATION_FRAGMENTS = 10_000
 _MAX_PROMPT_LOGPROBS_TOPK_ENTRIES = 10_000_000
@@ -326,7 +328,7 @@ class FrameDecoder:
 
         Clears handle assembly state on ``ROW_FLAG_REQUEST_DONE`` (and skips subsequent rows
         for that handle within the same frame) or on per-row decode exceptions, and clears
-        per-sequence state on ``FINISH_REASON_ERROR`` rows without ``ROW_FLAG_REQUEST_DONE``.
+        per-sequence state on error or cancellation rows without ``ROW_FLAG_REQUEST_DONE``.
         """
         if isinstance(frame, wire_codec.DecodedFrame):
             raw_rows = frame.rows
@@ -364,7 +366,7 @@ class FrameDecoder:
             if drow.is_request_done:
                 done_handles.add(drow.handle)
                 self.clear_handle(drow.handle)
-            elif drow.finish == pb.common_pb2.FINISH_REASON_ERROR:
+            elif drow.finish in _INTERRUPTED_FINISHES:
                 seqs = self._states.get(drow.handle)
                 if seqs is not None:
                     seqs.pop(drow.seq, None)
@@ -460,22 +462,17 @@ class FrameDecoder:
         ctx_chunks: ProtoMessage | None = None
         error_info: ProtoMessage | None = synth_error
 
-        raw_extra = row.extra
-        if isinstance(raw_extra, (bytes, bytearray, memoryview)):
-            try:
-                extra: ProtoMessage | None = wire_codec._parse_message(
-                    pb.output_pb2.RowExtra, raw_extra
-                )
-            except ValueError as exc:
-                raise EngineProtocolError(
-                    f"Invalid RowExtra in Frame(seq={frame_seq}, handle={row.handle}): {exc}"
-                ) from exc
-        else:
-            extra = raw_extra
+        try:
+            extra = row.parsed_extra()
+        except DecodeError as exc:
+            raise EngineProtocolError(
+                f"Invalid RowExtra in Frame(seq={frame_seq}, handle={row.handle}): "
+                f"malformed RowExtra: {exc}"
+            ) from exc
 
         if extra is not None:
             if extra.HasField("prompt_info"):
-                pinfo: ProtoMessage = extra.prompt_info
+                pinfo = extra.prompt_info
                 prompt_info = pinfo
                 if pinfo.HasField("ctx_chunks"):
                     ctx_chunks = pinfo.ctx_chunks
@@ -483,7 +480,7 @@ class FrameDecoder:
                 if pinfo.HasField("prompt_logprobs"):
                     prompt_logprobs_done = self._apply_prompt_logprobs(st, pinfo.prompt_logprobs)
             if extra.HasField("final_info"):
-                finfo: ProtoMessage = extra.final_info
+                finfo = extra.final_info
                 final_info = finfo
                 if finfo.HasField("ctx_chunks"):
                     ctx_chunks = finfo.ctx_chunks
@@ -497,7 +494,7 @@ class FrameDecoder:
 
         is_seq_final = bool(row_flags & wire_codec.ROW_FLAG_SEQ_FINAL)
         is_request_done = bool(row_flags & wire_codec.ROW_FLAG_REQUEST_DONE)
-        if (is_seq_final or is_request_done) and finish != pb.common_pb2.FINISH_REASON_ERROR:
+        if (is_seq_final or is_request_done) and finish not in _INTERRUPTED_FINISHES:
             states_to_check = (
                 list(self._states.get(row.handle, {}).values()) if is_request_done else [st]
             )
@@ -576,20 +573,6 @@ class FrameDecoder:
             if frag.start != expected_start:
                 raise EngineProtocolError(
                     f"PromptLogprobs continuation start mismatch: got {frag.start}, expected {expected_start}"
-                )
-            if buf.start + len(buf.ids) + len(frag.ids) > _MAX_CONTINUATION_ENTRIES:
-                raise EngineProtocolError(
-                    f"PromptLogprobs accumulated range {buf.start + len(buf.ids) + len(frag.ids)} "
-                    f"exceeds limit {_MAX_CONTINUATION_ENTRIES}"
-                )
-            if (
-                st.prompt_logprobs_topk_entries + frag_topk_entries
-                > _MAX_PROMPT_LOGPROBS_TOPK_ENTRIES
-            ):
-                raise EngineProtocolError(
-                    f"PromptLogprobs accumulated topk candidates "
-                    f"{st.prompt_logprobs_topk_entries + frag_topk_entries} exceed limit "
-                    f"{_MAX_PROMPT_LOGPROBS_TOPK_ENTRIES}"
                 )
             buf.ids.extend(frag.ids)
             buf.sampled.extend(frag.sampled)

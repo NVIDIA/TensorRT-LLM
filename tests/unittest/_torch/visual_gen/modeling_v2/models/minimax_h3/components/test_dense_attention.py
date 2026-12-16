@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import itertools
+import types
+from unittest.mock import Mock
 
 import pydantic
 import pytest
@@ -13,6 +15,7 @@ from tensorrt_llm._torch.attention.backends.fmha.registry import FMHA_LIBS
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.cuda_graph_runner import resolved_extra_keys_scope
 from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention import KeyPadding
+from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention import flash_attention_4 as fa4
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
     MAX_THOP_WORKSPACES,
     PADDED_ATTENTION,
@@ -47,6 +50,9 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.att
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
     dispatch as dispatch_module,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+    fa4 as h3_fa4,
 )
 from tensorrt_llm.visual_gen.args import (
     AttentionConfig,
@@ -1153,3 +1159,124 @@ def test_h3_sleep_drains_active_generation_before_releasing_attention_runtime(
     assert pipeline.is_sleeping
     assert workspace.scratch is None
     assert not thop_cache.workspaces
+
+
+def _gpus(monkeypatch, capabilities, current=0):
+    """A host whose GPU ``i`` has ``capabilities[i]``; returns the devices each capability query named."""
+    queried = []
+
+    def capability(device=None):
+        index = torch.device(device).index if device is not None else None
+        index = current if index is None else index
+        queried.append(index)
+        return capabilities[index]
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: current)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", capability)
+    return queried
+
+
+class _FakeDeviceTensor:
+    """A BF16 CUDA tensor on one GPU, for the adapter's per-device request."""
+
+    is_cuda = True
+    dtype = torch.bfloat16
+
+    def __init__(self, index: int) -> None:
+        self.device = torch.device("cuda", index)
+
+    def to(self, dtype: torch.dtype) -> "_FakeDeviceTensor":
+        return self
+
+
+def _calls_ask_for(monkeypatch, adapter, q, expected):
+    """All three FA4 entry points of ``adapter`` pass ``two_cta=expected`` for input ``q``."""
+    op = Mock()
+    monkeypatch.setattr(fa4, "flash_attention_4", op)
+    between = Mock()
+    op.return_value = (q, None)
+    adapter.forward(q, q, q)
+    adapter.forward_last_head_apart(q, q, q, between=between)
+    adapter.last_head_apart_decline(q, q)
+    op.assert_called_once_with(
+        q, q, q, softmax_scale=adapter.scale, seqused_k=None, two_cta=expected
+    )
+    op.last_head_apart.assert_called_once_with(
+        q, q, q, softmax_scale=adapter.scale, between=between, seqused_k=None, two_cta=expected
+    )
+    op.last_head_apart_decline.assert_called_once_with(q, q, two_cta=expected)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "device, index, expected",
+    [
+        ("cuda:1", 1, True),
+        ("cuda:0", 0, False),
+        ("cuda", 1, True),
+        (None, 1, True),
+        ("cpu", None, False),
+    ],
+)
+def test_h3_fa4_resolves_2cta_for_its_configured_device_at_build(
+    monkeypatch, device, index, expected
+):
+    """GPU 0 is SM100, GPU 1 SM107 and current: calls on the configured device never query the GPU."""
+    queried = _gpus(monkeypatch, {0: (10, 0), 1: (10, 7)}, current=1)
+    monkeypatch.setattr(fa4.flash_attention_4, "two_cta_forward_available", lambda: True)
+    config = None if device is None else types.SimpleNamespace(device=device)
+    adapter = h3_fa4.H3FA4Attention.build(
+        config, num_heads=2, head_dim=64, layer_idx=0, module_name="attention"
+    )
+    at_build = list(queried)
+    q = (
+        torch.zeros(1, 2, 2, 64, dtype=torch.bfloat16)
+        if index is None
+        else _FakeDeviceTensor(index)
+    )
+    for _ in range(2):
+        _calls_ask_for(monkeypatch, adapter, q, expected)
+    assert queried == at_build
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("built", [True, False], ids=["build", "direct"])
+def test_h3_fa4_asks_for_2cta_on_the_device_of_each_input(monkeypatch, built):
+    """One adapter fed SM100, SM107 and CPU inputs: each input's device decides, resolved once each."""
+    queried = _gpus(monkeypatch, {0: (10, 0), 1: (10, 7)})
+    monkeypatch.setattr(fa4.flash_attention_4, "two_cta_forward_available", lambda: True)
+    if built:
+        adapter = h3_fa4.H3FA4Attention.build(
+            None, num_heads=2, head_dim=64, layer_idx=0, module_name="attention"
+        )
+    else:
+        adapter = h3_fa4.H3FA4Attention(num_heads=2, head_dim=64)
+    cpu = torch.zeros(1, 2, 2, 64, dtype=torch.bfloat16)
+    for _ in range(2):
+        for q, expected in (
+            (_FakeDeviceTensor(0), False),
+            (_FakeDeviceTensor(1), True),
+            (cpu, False),
+        ):
+            _calls_ask_for(monkeypatch, adapter, q, expected)
+    assert sorted(queried) == [0, 1]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("available", [True, False])
+def test_h3_fa4_says_at_load_whether_fa4_can_lift_2cta(monkeypatch, available):
+    """On SM107 the adapter still asks for 2-CTA, and warns once when the installed FA4 cannot lift it."""
+    _gpus(monkeypatch, {0: (10, 7)})
+    monkeypatch.setattr(fa4.flash_attention_4, "two_cta_forward_available", lambda: available)
+    log = Mock()
+    monkeypatch.setattr(h3_fa4, "logger", log)
+    adapter = h3_fa4.H3FA4Attention.build(
+        None, num_heads=2, head_dim=64, layer_idx=0, module_name="attention"
+    )
+    assert adapter._two_cta(_FakeDeviceTensor(0)) is True
+    said, silent = (
+        (log.info_once, log.warning_once) if available else (log.warning_once, log.info_once)
+    )
+    said.assert_called_once()
+    silent.assert_not_called()
