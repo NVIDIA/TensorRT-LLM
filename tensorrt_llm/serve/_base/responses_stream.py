@@ -18,6 +18,7 @@ from openai.types.responses import (ResponseCompletedEvent,
 
 from tensorrt_llm.executor.utils import EngineDeadError, RequestError
 from tensorrt_llm.logger import logger
+from tensorrt_llm.serve.disagg_auth import sanitize_opaque_state_text
 from tensorrt_llm.serve.openai_protocol import (OpenAIBaseModel,
                                                 ResponsesResponse,
                                                 StreamingResponsesResponse)
@@ -97,7 +98,7 @@ def describe_stream_termination(exc: Exception, cause: str) -> str:
     name internal hosts.
     """
     if cause == STREAM_TERMINATION_ENGINE_ERROR and str(exc):
-        return f"{type(exc).__name__}: {exc}"
+        return f"{type(exc).__name__}: {sanitize_opaque_state_text(str(exc))}"
     return type(exc).__name__
 
 
@@ -158,13 +159,15 @@ async def guard_responses_stream(
             raise
         cause = classify_stream_termination(exc)
         logger.error("Responses stream terminated before completion "
-                     f"({cause}): {type(exc).__name__}: {exc}")
+                     f"({cause}): {type(exc).__name__}: "
+                     f"{sanitize_opaque_state_text(str(exc))}")
         try:
             frames = terminal_events(cause,
                                      describe_stream_termination(exc, cause),
                                      events_sent)
         except Exception as report_error:  # noqa: BLE001 - keep the original error
-            logger.error(f"Failed to build the terminal event: {report_error}")
+            logger.error("Failed to build the terminal event: "
+                         f"{sanitize_opaque_state_text(str(report_error))}")
             frames = []
         if frames and tail:
             delimiter, _ = _sse_delimiter_and_markers(tail)
