@@ -24,12 +24,15 @@ def _relative_error(out: torch.Tensor, ref: torch.Tensor) -> float:
         pytest.param(
             dict(v_dtype="fp8", tokens=8448, padding=(256, 0), untagged_rate=1 / 256),
             id="untagged-per-sample-padding-1over256",
-        )
+        ),
     ],
 )
 def test_deco_attention(spec, require_deco_kernels):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0):
         pytest.skip("DeCo-Attention cells are certified on SM100")
+    qk_dtype = spec.get("qk_dtype", "nvfp4")
+    basis = spec.get("basis", "shared")
+    qk_smoothing = spec.get("qk_smoothing", False)
     v_dtype, tokens, padding = spec["v_dtype"], spec["tokens"], spec["padding"]
     untagged_rate = spec.get("untagged_rate")
     require_deco_kernels(v_dtype)
@@ -48,7 +51,15 @@ def test_deco_attention(spec, require_deco_kernels):
         sampling = dict(
             q_sample_rate=untagged_rate, k_sample_rate=untagged_rate, min_sample_rows=64
         )
-    kwargs = dict(recipe=DeCoQuantAttentionConfig(v_dtype=v_dtype, **sampling))
+    kwargs = dict(
+        recipe=DeCoQuantAttentionConfig(
+            qk_dtype=qk_dtype,
+            v_dtype=v_dtype,
+            basis=basis,
+            qk_smoothing=qk_smoothing,
+            **sampling,
+        )
+    )
     if any(paddings):
         kwargs["key_padding_mask"] = tokens_mask
         k[~tokens_mask] = float("nan")
@@ -64,11 +75,16 @@ def test_deco_attention(spec, require_deco_kernels):
         actual = deco_attention(q, k, v, **kwargs)
     quantized = tokens >= DECO_MIN_SEQ_LEN
     assert prepare.call_count == int(quantized)
+    if quantized:
+        assert prepare.call_args.kwargs["qk"] == qk_dtype
+        assert prepare.call_args.kwargs["bases"] == basis
+        assert prepare.call_args.kwargs["qk_smoothing"] is qk_smoothing
     if any(paddings) and quantized:
         assert prepare.call_args.kwargs["valid_seq_lens"].tolist() == valid.tolist()
         if "token_tags" in kwargs:
             assert prepare.call_args.kwargs["rows"] is None
             assert prepare.call_args.kwargs["grams"] is not None
+            assert (prepare.call_args.kwargs["k_mean"] is not None) is qk_smoothing
         else:
             rows = provider.sample_rows(
                 tokens, q.device, tokens=tokens_mask, rate=untagged_rate, min_rows=64

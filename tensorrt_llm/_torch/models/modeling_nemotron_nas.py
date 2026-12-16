@@ -96,6 +96,8 @@ class LinearAttention(nn.Module):
     def __init__(self, model_config: ModelConfig[PretrainedConfig],
                  config: PretrainedConfig):
         super().__init__()
+        if getattr(model_config, "lora_config", None) is not None:
+            raise ValueError("LinearAttention with LoRA is not supported yet.")
         self.linear_attn = _create_linear_from_configs(model_config, config)
 
     def forward(
@@ -115,6 +117,8 @@ class LinearMLP(nn.Module):
     def __init__(self, model_config: ModelConfig[PretrainedConfig],
                  config: PretrainedConfig):
         super().__init__()
+        if getattr(model_config, "lora_config", None) is not None:
+            raise ValueError("LinearMLP with LoRA is not supported yet.")
         self.linear_mlp = _create_linear_from_configs(model_config, config)
 
     def forward(self,
@@ -216,6 +220,7 @@ class NemotronNASModel(DecoderModel):
         ]
 
         vocab_size = config.vocab_size
+        weight = None
         self.has_custom_embed_tokens = False
         if hasattr(
                 model_config,
@@ -235,7 +240,7 @@ class NemotronNASModel(DecoderModel):
             dtype=config.torch_dtype,
         )
 
-        if self.has_custom_embed_tokens:
+        if weight is not None:
             with torch.no_grad():
                 if model_config.mapping.tp_size > 1:
                     weight = split_matrix_tp(

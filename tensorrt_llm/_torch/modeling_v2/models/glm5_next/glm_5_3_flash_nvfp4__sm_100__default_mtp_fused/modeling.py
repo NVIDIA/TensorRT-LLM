@@ -26,9 +26,8 @@ MTP layer to DWDP as a repeated layer; the constructor does not see DWDP.
 (tensor-parallel or expert-parallel MoE, attention DP), without pipeline or context parallelism.
 
 **Text only.** The checkpoint is the vision-language wrapper. This target builds and loads no vision tower: the
-weight mapper's audit allowlists the ``model.visual.*`` namespace. A request that carries multimodal input is
-refused at admission (``validate_multimodal_request_data``), so a deployment that keeps the multimodal encoder
-serves text requests and fails each request that carries media alone.
+weight mapper's audit allowlists the ``model.visual.*`` namespace. The executor rejects requests carrying multimodal
+input at admission and continues serving text requests.
 """
 
 from __future__ import annotations
@@ -72,6 +71,7 @@ from tensorrt_llm._torch.moe.fused_moe import moe_load_balancer_set_repeated_for
 from tensorrt_llm._torch.pyexecutor.config_utils import unwrap_glm5_next_text_config
 from tensorrt_llm._torch.pyexecutor.sampler.ops import custom as fused_sampling
 from tensorrt_llm._torch.pyexecutor.sampler.ops import flashinfer as flashinfer_sampling
+from tensorrt_llm._torch.pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
 from tensorrt_llm._torch.speculative.interface import INVALID_PROMPT_LOOKAHEAD_TOKEN
 from tensorrt_llm._torch.speculative.spec_tail_kernels import strict_accept
 from tensorrt_llm._torch.utils import AuxStreamType
@@ -92,9 +92,6 @@ from . import weights as _weights
 # The GPU architecture this target IS. Routing will not send another one here, but a direct instantiation could,
 # and the certification is per arch.
 _SM = (10, 0)
-
-#: ``multimodal_data`` entries that carry media for an encoder, or encoder output in place of it.
-_MEDIA_KEYS = frozenset({"audio", "image", "video", "multimodal_embedding"})
 
 #: Stock code the generic path runs outside the catalog, declared so it is not consumed silently: every
 #: tensorrt_llm import of this module that computes (this target's unit tests check the list both ways, with
@@ -140,6 +137,7 @@ UNCERTIFIED_GENERIC_CALLS = (
     # prompt-lookahead sentinel and the MoE load balancer's count of the MTP layer.
     "tensorrt_llm._torch.pyexecutor.sampler.ops.custom",
     "tensorrt_llm._torch.pyexecutor.sampler.ops.flashinfer",
+    "tensorrt_llm._torch.pyexecutor.sampler.ops.vanilla.GREEDY_TEMPERATURE_THRESHOLD",
     "tensorrt_llm._torch.speculative.spec_tail_kernels.strict_accept",
     "tensorrt_llm._torch.distributed.ops.allgather",
     "tensorrt_llm._torch.speculative.interface.INVALID_PROMPT_LOOKAHEAD_TOKEN",
@@ -2241,7 +2239,14 @@ class Glm5NextMtpStep:
         mode = spec_metadata.advanced_sampling_mode
         if mode.is_fused:
             return fused_sampling.fused_sample_from_logits(
-                logits, temperatures, top_ks, top_ps, min_ps, seed=seed, offset=offset
+                logits,
+                temperatures,
+                top_ks,
+                top_ps,
+                min_ps,
+                seed=seed,
+                offset=offset,
+                greedy_threshold=GREEDY_TEMPERATURE_THRESHOLD,
             )
         top_ks, top_ps = flashinfer_sampling.resolve_advanced_sampling_filters(mode, top_ks, top_ps)
         return flashinfer_sampling.sample_from_logits_op(
@@ -2477,19 +2482,8 @@ class ModelingV2Glm53FlashNvfp4Sm100DefaultMtpFused(Glm5NextForCausalLM):
     def __init__(self, model_config: ModelConfig[PretrainedConfig]) -> None:
         _check_construction(model_config)
         super().__init__(model_config)
+        # Text only, on the config the engine reads. Set last, so a refusal above falls back with the user's setting.
+        self.model_config.disable_mm_encoder = True
 
     def load_weights(self, weights: Any, weight_mapper: BaseWeightMapper | None = None) -> None:
         _weights.load(self, weights, weight_mapper)
-
-    def validate_multimodal_request_data(self, mm_data: dict) -> None:
-        """Refuse, at admission, a request whose multimodal payload carries media: this target runs no encoder.
-
-        Refusing here fails that request alone; the forward would otherwise serve its text without the media.
-        A payload without media is accepted.
-        """
-        media = sorted(key for key in _MEDIA_KEYS if mm_data.get(key) is not None)
-        if media:
-            raise ValueError(
-                f"{type(self).__name__} serves this checkpoint's language model only and does not accept "
-                f"multimodal input; the request carries {', '.join(media)}"
-            )

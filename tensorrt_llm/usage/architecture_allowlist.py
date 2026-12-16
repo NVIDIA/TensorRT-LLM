@@ -100,6 +100,7 @@ PUBLIC_MODEL_ARCHITECTURES = frozenset(
         "NemotronH_Nano_VL_V2",
         "NemotronH_Omni_Reasoning_V3",
         "NemotronNASForCausalLM",
+        "NemotronShortcutForCausalLM",
         "Olmo3ForCausalLM",
         "OpenELMForCausalLM",
         "Phi3ForCausalLM",

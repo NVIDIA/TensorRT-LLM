@@ -23,12 +23,62 @@ NVLS multicast object, a rack-wide NVSwitch resource).
 from __future__ import annotations
 
 import enum
+import socket
+from pathlib import Path
 from typing import Optional, Sequence
 
 import torch
 
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
+
+
+def peer_host_info() -> tuple[str, str]:
+    """Return the hostname and the kernel boot ID shared by containers on the host."""
+    try:
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        boot_id = ""
+    return socket.gethostname(), boot_id
+
+
+def peer_host_ids(hosts: Sequence[tuple[str, str]]) -> list[str]:
+    """Use one identifier across the group even when only some containers expose boot IDs."""
+    if all(boot_id for _, boot_id in hosts):
+        return [boot_id for _, boot_id in hosts]
+    return [name for name, _ in hosts]
+
+
+def device_supports_fabric(ordinal: int) -> bool:
+    """Whether the CUDA device supports fabric handles, independent of IMEX permissions."""
+    from cuda.bindings import driver as cuda
+
+    from tensorrt_llm._ipc_utils import _raise_if_error
+
+    _raise_if_error(cuda.cuInit(0)[0])
+    error, device = cuda.cuDeviceGet(ordinal)
+    _raise_if_error(error)
+    error, fabric = cuda.cuDeviceGetAttribute(
+        cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, device
+    )
+    _raise_if_error(error)
+    return bool(fabric)
+
+
+def probe_worker_placement() -> tuple[tuple[str, str], str, bool]:
+    """Return this MPI worker's host information, device name and CUDA fabric capability."""
+    from mpi4py import MPI
+
+    # Match the executor's binding even when each host exposes more GPUs than it runs ranks.
+    count = torch.cuda.device_count()
+    if count <= 0:
+        raise RuntimeError(f"no CUDA devices visible on {socket.gethostname()}")
+    ordinal = MPI.COMM_WORLD.Get_rank() % count
+    return (
+        peer_host_info(),
+        torch.cuda.get_device_name(ordinal),
+        device_supports_fabric(ordinal),
+    )
 
 
 class PeerTransport(enum.Enum):
@@ -167,4 +217,11 @@ class PeerBuffers:
         return cls(peers[mapping.tp_rank], peers, nbytes, PeerTransport.MNNVL, mem)
 
 
-__all__ = ["PeerBuffers", "PeerTransport"]
+__all__ = [
+    "PeerBuffers",
+    "PeerTransport",
+    "device_supports_fabric",
+    "peer_host_ids",
+    "peer_host_info",
+    "probe_worker_placement",
+]

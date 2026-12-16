@@ -38,9 +38,10 @@ import copy
 import dataclasses
 import functools
 import math
+import threading
 import weakref
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Protocol, Tuple
 
 if TYPE_CHECKING:
     from contextvars import ContextVar, Token
@@ -99,6 +100,88 @@ MEGAMOE_OP_UNAVAILABLE_REASON: Optional[str] = None
 # (counter, signal) was fenced-reset. Module-global because the runner is
 # rebuilt every op call; the fence must fire ONCE per key (see forward()).
 _MEGAMOE_FENCED_KEYS: set = set()
+# The DSL scalars of an adaptive route's launch arguments by (type, value): building one costs
+# microseconds of host time per launch, and a layer launches with the same device addresses and few
+# row counts, so each scalar is made once.
+_ADAPTIVE_ROUTE_SCALARS: dict = {}
+
+
+def _adaptive_route_scalar(kind, value: int):
+    key = (kind, int(value))
+    scalar = _ADAPTIVE_ROUTE_SCALARS.get(key)
+    if scalar is None:
+        if len(_ADAPTIVE_ROUTE_SCALARS) >= 4096:
+            _ADAPTIVE_ROUTE_SCALARS.clear()
+        scalar = _ADAPTIVE_ROUTE_SCALARS[key] = kind(int(value))
+    return scalar
+
+
+# The buffers of an adaptive route, in the op's argument order (adaptive_route_buffers of the
+# dispatch routers' adaptive_route.py).
+_ADAPTIVE_ROUTE_BUFFERS = ("tables", "stats", "forwards", "stats_enabled", "live_word")
+
+# Called by a MegaMoE kernel launch after every host step of the launch (runner build, kernel
+# compile on a cache miss) and right before it enqueues the kernel; unset: nothing. Adaptive EPLB's
+# calibration sets it around each launch it times (megamoe_before_enqueue), to vote there that this
+# rank reached its kernel, so a rank-local failure before it is voted while no rank is in the kernel.
+# Per thread (by threading.get_ident()): only the launches of the thread that set it call it.
+_MEGAMOE_BEFORE_ENQUEUE: Dict[int, Callable[[], None]] = {}
+
+
+class megamoe_before_enqueue:
+    """Within it, this thread's MegaMoE kernel launches call ``hook()`` right before each enqueue."""
+
+    def __init__(self, hook: Callable[[], None]) -> None:
+        self.hook, self.previous = hook, None
+
+    def __enter__(self) -> None:
+        thread = threading.get_ident()
+        self.previous = _MEGAMOE_BEFORE_ENQUEUE.get(thread)
+        _MEGAMOE_BEFORE_ENQUEUE[thread] = self.hook
+
+    def __exit__(self, *exc_info) -> None:
+        thread = threading.get_ident()
+        if self.previous is None:
+            _MEGAMOE_BEFORE_ENQUEUE.pop(thread, None)
+        else:
+            _MEGAMOE_BEFORE_ENQUEUE[thread] = self.previous
+
+
+def megamoe_reached_enqueue() -> None:
+    """The kernel launch's last host step before the enqueue: the hook of ``megamoe_before_enqueue``."""
+    if not _MEGAMOE_BEFORE_ENQUEUE:  # no calibration is timing launches
+        return
+    hook = _MEGAMOE_BEFORE_ENQUEUE.get(threading.get_ident())
+    if hook is not None:
+        hook()
+
+
+def _adaptive_route_addresses(
+    tensors: Tuple[Optional[torch.Tensor], ...], experts: int, slots: int, device: torch.device
+) -> Tuple[int, ...]:
+    """The device addresses of an adaptive route's buffers (:data:`_ADAPTIVE_ROUTE_BUFFERS`), which
+    the router reads by address: each must be a contiguous tensor on ``device`` of its dtype and
+    length, ``2 * experts + 2 * slots`` table entries (``slots``: the kernel's slots, helper slots
+    included), ``experts`` statistics and one word for each of the rest."""
+    dtypes = (torch.int32, torch.float32, torch.int64, torch.int32, torch.int32)
+    lengths = (2 * experts + 2 * slots, experts, 1, 1, 1)
+    addresses = []
+    for name, tensor, dtype, length in zip(_ADAPTIVE_ROUTE_BUFFERS, tensors, dtypes, lengths):
+        if tensor is None:
+            raise ValueError("an adaptive-route launch needs every adaptive_route_* tensor")
+        if (
+            tensor.dtype != dtype
+            or tensor.device != device
+            or not tensor.is_contiguous()
+            or tensor.numel() != length
+        ):
+            raise ValueError(
+                f"MegaMoE-CuteDSL: adaptive_route_{name} must be a contiguous {dtype} of {length} "
+                f"entries on {device}, got {tensor.numel()} {tensor.dtype} on {tensor.device}"
+            )
+        addresses.append(int(tensor.data_ptr()))
+    return tuple(addresses)
+
 
 # fkey -> (weakref(local UntypedStorage), weakref(shared UntypedStorage))
 # recorded when the fence ran. Fence keys are RAW pointers, so a new
@@ -380,6 +463,17 @@ def _unpack_tactic(tactic: Tuple) -> Tuple:
         token_back_ready_granularity,
         combine_dedup,
     )
+
+
+def megamoe_token_tile_rows(tactic: Tuple) -> int:
+    """Token rows of one work tile of a MegaMoE tactic: the MMA tile's N times the cluster's N.
+
+    The NVFP4 MegaMoE kernels are swap-AB (the weights are the MMA's A operand, the tokens its B): the schedulers'
+    token tile is ``mma_tiler[1] * cluster_shape[1]`` (``fc12_scheduler.py`` and ``genphase_decode_scheduler.py``,
+    ``mapping_cluster_tile_m``), and a slot of ``n`` rows takes ``ceil(n / rows)`` token blocks. ``mma_tiler[0]`` is
+    the weight-row tile. Fields 0 and 1 are the same in every tactic tuple version (:func:`_unpack_tactic`).
+    """
+    return int(tactic[0][1]) * int(tactic[1][1])
 
 
 # Reuse default tactic objects so validation can be memoized by identity.
@@ -1012,12 +1106,16 @@ def _sm107_dsv41_flash_problem_key(
     )
 
 
-def _sm107_kimi_k3_problem_key(world_size: int, bucket: int) -> Tuple:
+def _sm107_kimi_k3_problem_key(
+    world_size: int, bucket: int, num_experts_per_rank: Optional[int] = None
+) -> Tuple:
+    """Kimi K3 / K3.1's runner key at EP ``world_size``; ``num_experts_per_rank`` (default: the home experts) is the
+    slot count of a layer with adaptive EPLB replica slots."""
     return (
         107,
         world_size,
         16,
-        896 // world_size,
+        896 // world_size if num_experts_per_rank is None else int(num_experts_per_rank),
         3584,
         3072,
         6144,
@@ -1084,7 +1182,20 @@ def _sm107_genphase_shape_tactic(problem_key: Tuple) -> Optional[Tuple]:
     bucket = _sm107_tactic_bucket(problem_key[7]) if problem_key[0] == 107 else None
     if bucket is None:
         return None
-    return _SM107_GENPHASE_SHAPE_TACTICS.get(problem_key[:7] + (bucket,) + problem_key[8:])
+    normalized = problem_key[:7] + (bucket,) + problem_key[8:]
+    hit = _SM107_GENPHASE_SHAPE_TACTICS.get(normalized)
+    world = normalized[1]
+    if (
+        hit is None
+        and world > 0
+        and 896 % world == 0
+        and normalized[3] > 896 // world
+        and normalized == _sm107_kimi_k3_problem_key(world, bucket, normalized[3])
+    ):
+        # A Kimi K3 / K3.1 layer with adaptive EPLB replica slots (e.g. 60 slots at EP16 over 56 home experts)
+        # takes its home geometry's tuned tactic, so the arms with and without a balancer run one tactic.
+        hit = _SM107_GENPHASE_SHAPE_TACTICS.get(_sm107_kimi_k3_problem_key(world, bucket))
+    return hit
 
 
 def _sm107_use_in_kernel_fc2_reduce(
@@ -1211,6 +1322,46 @@ def _default_megamoe_tactic_for_key(
     if combine_dedup and _sm107_default_combine_dedup(problem_key):
         return _with_combine_dedup(tactic)
     return tactic
+
+
+_MEGAMOE_LAUNCHED_TACTICS: Dict[Tuple, Tuple] = {}
+"""The tactic the last launch (not a profiling one) of each problem ran, by
+:func:`megamoe_launch_key`: the default tables' or the autotuner's choice, as the launch resolved it.
+Kept only while :func:`record_megamoe_launched_tactics` is on."""
+_MEGAMOE_RECORDING_LAUNCHES = False
+
+
+def record_megamoe_launched_tactics(on: bool) -> None:
+    """Start (with a fresh :data:`_MEGAMOE_LAUNCHED_TACTICS`) or stop keeping each launch's tactic.
+
+    An adaptive EPLB balancer keeps them from its start-up until its calibration has read the tactics
+    of the warmup's decode launches; every other launch, as every launch of a model without one, keeps
+    nothing and pays nothing for it."""
+    global _MEGAMOE_RECORDING_LAUNCHES
+    if on:
+        _MEGAMOE_LAUNCHED_TACTICS.clear()
+    _MEGAMOE_RECORDING_LAUNCHES = bool(on)
+
+
+def megamoe_launch_key(
+    world_size: int,
+    num_topk: int,
+    num_experts_per_rank: int,
+    hidden_size: int,
+    intermediate_size_per_partition: int,
+    max_tokens_per_rank: int,
+    combine_format: str,
+) -> Tuple:
+    """The key of :data:`_MEGAMOE_LAUNCHED_TACTICS`: a layer geometry and its launch bucket."""
+    return (
+        int(world_size),
+        int(num_topk),
+        int(num_experts_per_rank),
+        int(hidden_size),
+        int(intermediate_size_per_partition),
+        int(max_tokens_per_rank),
+        str(combine_format),
+    )
 
 
 def _megamoe_default_tactic_candidates(tactic: Tuple) -> Tuple[Tuple, ...]:
@@ -1434,6 +1585,25 @@ def _megamoe_nvlink_barrier_mode(sm_version: int, world_size: int) -> str:
     return requested
 
 
+class _DescribesImpl(Protocol):
+    """A kernel or router class of the megamoe kernel API, which declares its ``impl_desc_require``."""
+
+    @classmethod
+    def impl_desc_require(cls) -> Dict[str, type]: ...
+
+
+def megamoe_kernel_routes_adaptive(kernel) -> bool:
+    """Whether ``kernel`` (a kernel class, or a built kernel) maps and counts an adaptive balancer's
+    routes in its dispatch router: the class declares ``adaptive_route_experts``, and a built
+    kernel's token comm builds a router that declares it too (a bucket's router depends on the
+    problem, e.g. the one-round router of small buckets at EP16 and wider)."""
+    kernel_cls: type[_DescribesImpl] = kernel if isinstance(kernel, type) else type(kernel)
+    if "adaptive_route_experts" not in kernel_cls.impl_desc_require():
+        return False
+    router = getattr(getattr(kernel, "token_comm", None), "_router", None)
+    return router is None or "adaptive_route_experts" in type(router).impl_desc_require()
+
+
 def _construct_megamoe_kernel(
     *, sm_version: int, common: dict, combine_format: str, ugpu_weight_layout: str = "none"
 ) -> Any:
@@ -1506,6 +1676,9 @@ def _construct_megamoe_kernel(
         # The fused shared expert covers the live rows of the forward's live-row word only (the op's
         # shared_live_row_word; every row when the caller passes none), as the staged routes do.
         impl_values["shared_live_rows"] = True
+    if common.get("adaptive_route_experts"):
+        # Only an adaptive-route build carries the key: every other build keeps its descriptor.
+        impl_values["adaptive_route_experts"] = int(common["adaptive_route_experts"])
     if sm_version == 107:
         impl_values.update(
             mma_instruction_mnk=(
@@ -1556,6 +1729,13 @@ def _construct_megamoe_kernel(
             and "swiglu_alpha" not in kernel_cls.problem_desc_require()
         ):
             raise NotImplementedError(f"{kernel_cls.__name__} does not support swiglu_alpha.")
+        # ImplDesc.validate ignores undeclared keys too: a kernel without the option would pass
+        # the key on to a router that maps expert ids while the kernel passes it no route table.
+        if common.get("adaptive_route_experts") and not megamoe_kernel_routes_adaptive(kernel_cls):
+            raise NotImplementedError(
+                f"{kernel_cls.__name__} (SM{sm_version}) has no adaptive route in its dispatch "
+                "router; an adaptive EPLB layer routes through the adaptive EPLB route op there."
+            )
         return kernel_cls(problem_desc, desc)
 
     def construct_genphase():
@@ -1719,6 +1899,9 @@ class MegaMoeKernelProperties:
     # The kernel's top-k reduce masks routes with an invalid expert, so routes staged as -1
     # drop their rows.
     masks_invalid_routes: bool
+    # The kernel's dispatch router can map and count an adaptive balancer's routes
+    # (``megamoe_kernel_routes_adaptive``); without it the balancer's route op stages the slots.
+    routes_adaptive: bool = False
 
 
 def megamoe_activation_sf_bytes_per_row(hidden_size: int) -> int:
@@ -2446,6 +2629,23 @@ if IS_MEGAMOE_OP_AVAILABLE:
     ) -> torch.Tensor:
         cached = _MEGAMOE_LOCAL_WORKSPACE_CACHE.get(cache_key)
         if cached is not None:
+            # Kernels that share a local workspace (an adaptive-route variant and its staged one)
+            # must share its layout: checked once per kernel, so a hit costs a launch nothing more.
+            # The kernel that allocated it is recorded at the allocation below.
+            checked = getattr(cached, "_megamoe_layout_kernels", None)
+            if checked is None or not any(k is kernel for k in checked):
+                # The allocation below: the local workspace, then the kernel's tmp buffer if any.
+                tmp_offset, tmp_bytes = _megamoe_tmp_buffer_span(kernel)
+                needed = (
+                    tmp_offset + tmp_bytes if tmp_bytes else int(kernel.get_workspace_sizes()[0])
+                )
+                if cached.numel() != needed:
+                    raise RuntimeError(
+                        f"MegaMoE-CuteDSL: the cached local workspace has {cached.numel()} bytes but "
+                        f"the kernel needs {needed}; kernels that share a local workspace must share "
+                        "its layout."
+                    )
+                cached._megamoe_layout_kernels = (*(checked or ()), kernel)
             return cached
         # Cache MISS = new (tactic, shape): release any workspace latched for
         # a previously-profiled candidate (never relaunched; profiling is
@@ -2475,6 +2675,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
         if _bc_off != 0 or _bc_n > _lead:
             local_workspace[_bc_off : _bc_off + _bc_n].zero_()
         _MEGAMOE_LOCAL_WORKSPACE_CACHE[cache_key] = local_workspace
+        local_workspace._megamoe_layout_kernels = (kernel,)
         # ``latch_in_tuning_mode=False`` (tactic_autotune opted OUT): launches
         # inside a global autotune() are real fallback-tactic runs, not sweep
         # candidates, so their workspaces must persist.
@@ -2755,11 +2956,14 @@ if IS_MEGAMOE_OP_AVAILABLE:
         shared_workspace_bytes: int,
         ugpu_weight_layout: str = "none",
         num_experts_per_rank: Optional[int] = None,
+        adaptive_route: bool = False,
     ) -> MegaMoeSymmMemProvider:
         """Return a cached provider for (group, layout). The cache is
         keyed on the group ``group_name`` plus every layout knob that
         affects allocation size so two MoE layers with the same shape
-        share the same symmetric buffer.
+        share the same symmetric buffer. ``adaptive_route`` (a layer whose
+        dispatch router applies an adaptive balancer's route) is part of the
+        key too: such layers never share a buffer with layers without it.
 
         First call from each rank performs the (collective)
         ``torch_symm_mem.rendezvous``; subsequent calls return the
@@ -2779,6 +2983,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
             str(output_dtype),
             str(combine_format),
             int(shared_workspace_bytes),
+            bool(adaptive_route),
         )
         if ugpu_weight_layout != "none":
             cache_key += (ugpu_weight_layout,)
@@ -3028,8 +3233,9 @@ if IS_MEGAMOE_OP_AVAILABLE:
         ugpu_weight_layout: str = "none",
     ) -> MegaMoeKernelProperties:
         """Probe the default kernel: its shared workspace bytes, whether it reads its inputs in
-        place (direct inputs), and whether its top-k reduce masks routes with an invalid expert
-        (``masks_invalid_combine_slots``), so that routes staged as -1 drop their rows."""
+        place (direct inputs), whether its top-k reduce masks routes with an invalid expert
+        (``masks_invalid_combine_slots``), so that routes staged as -1 drop their rows, and whether
+        its dispatch router can map an adaptive balancer's routes."""
 
         sm_version = get_sm_version()
         if ugpu_weight_layout != "none" and _megamoe_ugpu_is_genphase(max_tokens_per_rank):
@@ -3181,6 +3387,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
             shared_workspace_bytes=int(shared_bytes),
             supports_direct_inputs=isinstance(probe, RubinInferenceGenphaseMegaMoE),
             masks_invalid_routes=bool(getattr(probe, "masks_invalid_combine_slots", False)),
+            routes_adaptive=megamoe_kernel_routes_adaptive(probe),
         )
 
     def _megamoe_autotune_num_tokens(shapes: List[torch.Size]) -> int:
@@ -3240,6 +3447,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
             helper_expert_count: int = 0,
             ugpu_weight_layout: str = "none",
             ready_generation_from_device: bool = False,
+            adaptive_route_experts: int = 0,
         ) -> None:
             super().__init__()
             if (sm_version := get_sm_version()) not in (100, 103, 107):
@@ -3324,6 +3532,11 @@ if IS_MEGAMOE_OP_AVAILABLE:
             # Per-launch live-row word of the fused shared expert (int32[1] on the device), set by the op like the
             # READY bundle; never a codegen input.
             self._shared_live_row_word = None
+            # > 0: the router maps and counts an adaptive load balancer's routes of this many experts
+            # (codegen-changing, so in unique_id(), not in the tactic key: the tactic tables stay shared).
+            self.adaptive_route_experts = int(adaptive_route_experts)
+            # Per-launch adaptive route bundle (tensors, token rows, first call); set by the op per call.
+            self._adaptive_route = None
 
         def unique_id(self):
             # local_rank is intentionally excluded: every EP rank must run the
@@ -3338,6 +3551,8 @@ if IS_MEGAMOE_OP_AVAILABLE:
 
         def _build_unique_id(self):
             key = self._tactic_lookup_key()
+            if self.adaptive_route_experts:
+                key = (*key, ("adaptive_route", self.adaptive_route_experts))
             if self.shared_intermediate_size is not None:
                 key = (
                     *key,
@@ -3680,6 +3895,9 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 if self.sm_version not in (100, 103):
                     raise RuntimeError("Device READY generation is supported on SM100/103 only")
                 common["ready_generation_from_device"] = True
+            if self.adaptive_route_experts:
+                # Absent means none, as query_megamoe_kernel_properties builds the kernel.
+                common["adaptive_route_experts"] = self.adaptive_route_experts
             return _construct_megamoe_kernel(
                 sm_version=self.sm_version,
                 common=common,
@@ -3830,9 +4048,18 @@ if IS_MEGAMOE_OP_AVAILABLE:
             # first, and `tactic_t` is final from `_resolve_megamoe_kernel_tactic`
             # above.
             cache_key = self._tactic_cache_key(tactic_t)
+            # The adaptive-route variant differs only in device code (it registers no
+            # workspace region), so it shares the staged variant's local workspace. Both
+            # advance the dispatch barrier phase of the same shared workspace (a forward
+            # can run both: hash-routed layers take the staged route); a second local
+            # workspace would drop out of phase and lose its barrier-reset fence.
+            workspace_key = cache_key
+            if self.adaptive_route_experts:  # only its unique_id() carries the route tag
+                route = ("adaptive_route", self.adaptive_route_experts)
+                workspace_key = (tuple(k for k in cache_key[0] if k != route), *cache_key[1:])
             local_workspace = _get_or_alloc_local_workspace(
                 kernel,
-                cache_key=cache_key,
+                cache_key=workspace_key,
                 device=activation.device,
                 latch_in_tuning_mode=self.tactic_autotune,
             )
@@ -3877,7 +4104,10 @@ if IS_MEGAMOE_OP_AVAILABLE:
             # both leading slices to 0 under a cross-rank consensus + fence ONCE
             # per (local_ws, shared_ws, world, protocol). The fence is ILLEGAL
             # under capture (eager warmup fences first) and valid only for pure
-            # DEP (guard below).
+            # DEP (guard below). Its collective part runs at the end, after
+            # every host step of the launch and the enqueue hook
+            # (megamoe_reached_enqueue), so a rank-local failure before it is
+            # agreed while no rank waits in the fence's collectives.
             _capturing = torch.cuda.is_current_stream_capturing()
             _bc_off, _bc_n, _sig_off, _sig_n, _barrier_protocol = _megamoe_barrier_reset_slices(
                 kernel
@@ -3906,7 +4136,9 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 _MEGAMOE_CAPTURED_SHARED_PTRS.add(_fkey[1])
                 global _MEGAMOE_GRAPH_CAPTURE_SEEN
                 _MEGAMOE_GRAPH_CAPTURE_SEEN = True
-            if (not _fkey_live) and not _capturing:
+            _fence = (not _fkey_live) and not _capturing
+            _have_dist = False
+            if _fence:
                 import torch.distributed as _dist
 
                 _have_dist = _dist.is_available() and _dist.is_initialized()
@@ -3930,43 +4162,6 @@ if IS_MEGAMOE_OP_AVAILABLE:
                         "zero a shared workspace already used by a captured "
                         "CUDA graph; the captured pairings cannot re-fence."
                     )
-                torch.cuda.current_stream().synchronize()
-                if _have_dist:
-                    _verify_megamoe_barrier_protocol_consensus(
-                        _dist,
-                        int(self.world_size),
-                        _barrier_protocol,
-                        device=local_workspace.device,
-                    )
-                    _dist.barrier()
-                # Reset BOTH sides to phase 0. The local counter can be
-                # ALREADY-ADVANCED here (at the profiling->real transition the
-                # winning tactic's cached local ran under the scratch's shared
-                # ptr; the real launch's new fkey re-fences it). Zero only the
-                # tiny counter slice; the multi-GiB bulk stays uninitialized.
-                local_workspace[_bc_off : _bc_off + _bc_n].zero_()
-                shared_workspace[_sig_off : _sig_off + _sig_n].zero_()
-                # The zeros are stream-async and dist.barrier() is NOT
-                # device-ordered after them: a released peer's in-kernel signal
-                # WRITE could be CLOBBERED by our still-pending zero (barrier
-                # spins forever). Sync so the zeros LAND before peers launch.
-                torch.cuda.current_stream().synchronize()
-                if _have_dist:
-                    _dist.barrier()
-                # Both sides were just re-zeroed, so every OTHER fenced pairing
-                # sharing either side is now phase-stale (the autotune
-                # real->scratch->real ABA); drop them so they re-fence.
-                # Invariant: fkey in set => neither side touched under any
-                # other pairing since its fence.
-                _megamoe_prune_fenced_keys(
-                    {k for k in _MEGAMOE_FENCED_KEYS if k[0] == _fkey[0] or k[1] == _fkey[1]}
-                )
-                _MEGAMOE_FENCED_KEYS.add(_fkey)
-                # Record the fenced ALLOCATIONS for recycled-VA (ABA) detection.
-                _MEGAMOE_FENCED_KEY_WS_REFS[_fkey] = (
-                    weakref.ref(local_workspace.untyped_storage()),
-                    weakref.ref(shared_workspace.untyped_storage()),
-                )
             # else: SAME tactic -- the kernel's device-side tail self-reset suffices.
 
             # cute.compile (JIT) launch. The
@@ -4100,6 +4295,22 @@ if IS_MEGAMOE_OP_AVAILABLE:
                     runtime_kwargs["hot_expert_weight_ready_generation"] = cutlass.Uint64(
                         int(self._helper_ready_generation)
                     )
+            if self.adaptive_route_experts:
+                if self._adaptive_route is None:
+                    raise RuntimeError(
+                        "MegaMoE-CuteDSL: an adaptive-route kernel needs the layer's adaptive route; got None."
+                    )
+                *addresses, route_tokens, first = self._adaptive_route  # checked by the op
+                for name, address in zip(_ADAPTIVE_ROUTE_BUFFERS, addresses):
+                    runtime_kwargs[f"adaptive_route_{name}"] = _adaptive_route_scalar(
+                        cutlass.Int64, address
+                    )
+                runtime_kwargs["adaptive_route_stats_tokens"] = _adaptive_route_scalar(
+                    cutlass.Int32, route_tokens
+                )
+                runtime_kwargs["adaptive_route_stats_first"] = _adaptive_route_scalar(
+                    cutlass.Int32, 1 if first else 0
+                )
             unreduced_slot = (
                 _ACTIVE_MEGAMOE_UNREDUCED_SLOT.get()
                 if _ACTIVE_MEGAMOE_UNREDUCED_SLOT is not None
@@ -4128,7 +4339,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 # parent-graph capture, fall back to the prepared finalized kernel instead of failing.
                 skip_reduce = False
             launch_cache_key = (cache_key, "skip_topk_reduce") if skip_reduce else cache_key
-            # The cache key distinguishes helper topology, generation ABI, and skip_topk_reduce.
+            # The cache key distinguishes helper topology, generation ABI, adaptive route and skip_topk_reduce.
             cached = self.__class__.kernel_cache.get(launch_cache_key)
             if cached is None:
                 if _capturing and self.ready_generation_from_device and self.tactic_autotune:
@@ -4156,6 +4367,50 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 not get_env_enable_pdl() or (not _capturing and self.helper_expert_count == 0)
             ):
                 compiled = self._eager_compiled(launch_cache_key, launch_kernel, runtime_kwargs)
+            if _fence:
+                # A device error of earlier work surfaces at this sync: before the enqueue hook, so
+                # a calibration votes it on every rank instead of leaving its peers in the barrier.
+                torch.cuda.current_stream().synchronize()
+            megamoe_reached_enqueue()
+            if _fence:
+                import torch.distributed as _dist
+
+                if _have_dist:
+                    _verify_megamoe_barrier_protocol_consensus(
+                        _dist,
+                        int(self.world_size),
+                        _barrier_protocol,
+                        device=local_workspace.device,
+                    )
+                    _dist.barrier()
+                # Reset BOTH sides to phase 0. The local counter can be
+                # ALREADY-ADVANCED here (at the profiling->real transition the
+                # winning tactic's cached local ran under the scratch's shared
+                # ptr; the real launch's new fkey re-fences it). Zero only the
+                # tiny counter slice; the multi-GiB bulk stays uninitialized.
+                local_workspace[_bc_off : _bc_off + _bc_n].zero_()
+                shared_workspace[_sig_off : _sig_off + _sig_n].zero_()
+                # The zeros are stream-async and dist.barrier() is NOT
+                # device-ordered after them: a released peer's in-kernel signal
+                # WRITE could be CLOBBERED by our still-pending zero (barrier
+                # spins forever). Sync so the zeros LAND before peers launch.
+                torch.cuda.current_stream().synchronize()
+                if _have_dist:
+                    _dist.barrier()
+                # Both sides were just re-zeroed, so every OTHER fenced pairing
+                # sharing either side is now phase-stale (the autotune
+                # real->scratch->real ABA); drop them so they re-fence.
+                # Invariant: fkey in set => neither side touched under any
+                # other pairing since its fence.
+                _megamoe_prune_fenced_keys(
+                    {k for k in _MEGAMOE_FENCED_KEYS if k[0] == _fkey[0] or k[1] == _fkey[1]}
+                )
+                _MEGAMOE_FENCED_KEYS.add(_fkey)
+                # Record the fenced ALLOCATIONS for recycled-VA (ABA) detection.
+                _MEGAMOE_FENCED_KEY_WS_REFS[_fkey] = (
+                    weakref.ref(local_workspace.untyped_storage()),
+                    weakref.ref(shared_workspace.untyped_storage()),
+                )
             self._launch_compiled(
                 compiled,
                 runtime_kwargs,
@@ -4230,6 +4485,20 @@ if IS_MEGAMOE_OP_AVAILABLE:
             elif _MEGAMOE_LAUNCH_EPOCH:
                 _MEGAMOE_LAUNCH_EPOCH.pop(_fkey[0], None)
                 _MEGAMOE_LAUNCH_EPOCH.pop(_fkey[1], None)
+            # Published once the kernel is enqueued: the map names only tactics that launched.
+            # Only while a balancer waits for them (record_megamoe_launched_tactics), and only for a
+            # real launch, not an autotuner candidate.
+            if _MEGAMOE_RECORDING_LAUNCHES and self._profiling_scratch is None:
+                key = megamoe_launch_key(
+                    self.world_size,
+                    self.num_topk,
+                    self.num_experts_per_rank,
+                    self.hidden_size,
+                    self.intermediate_size_per_partition,
+                    self.max_tokens_per_rank,
+                    self.combine_format,
+                )
+                _MEGAMOE_LAUNCHED_TACTICS[key] = _unpack_tactic(tactic_t)
             return combine_output
 
         def _launch_compiled(
@@ -4286,6 +4555,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
         runner_class=None,
         ugpu_weight_layout="none",
         ready_generation_from_device=False,
+        adaptive_route_experts=0,
     ):
         """Reuse a runner by its complete constructor key.
 
@@ -4317,6 +4587,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
             shared_intermediate_size,
             shared_gate_up_clamp,
             ugpu_weight_layout,
+            adaptive_route_experts,
         ) + ((True,) if ready_generation_from_device else ())
 
         def _make():
@@ -4344,6 +4615,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 shared_gate_up_clamp=shared_gate_up_clamp,
                 ugpu_weight_layout=ugpu_weight_layout,
                 ready_generation_from_device=ready_generation_from_device,
+                adaptive_route_experts=adaptive_route_experts,
             )
 
         # A runner that may profile owns profiling scratch, so tuning-mode calls
@@ -4419,6 +4691,17 @@ if IS_MEGAMOE_OP_AVAILABLE:
         # every row of shared_num_tokens.
         shared_live_row_word: Optional[torch.Tensor] = None,
         precomputed_tactic: Optional[str] = None,
+        # Adaptive route tail (all or none): the router maps ``adaptive_route_experts`` experts' staged ids
+        # through the layer's packed route table row and adds the live rows' picks to its statistics row and
+        # forward count while ``adaptive_route_stats_enabled`` is set (the dispatch routers' adaptive route).
+        adaptive_route_experts: int = 0,
+        adaptive_route_tables: Optional[torch.Tensor] = None,
+        adaptive_route_stats: Optional[torch.Tensor] = None,
+        adaptive_route_forwards: Optional[torch.Tensor] = None,
+        adaptive_route_stats_enabled: Optional[torch.Tensor] = None,
+        adaptive_route_live_word: Optional[torch.Tensor] = None,
+        adaptive_route_stats_tokens: int = 0,
+        adaptive_route_stats_first: bool = True,
     ) -> None:
         """Run the fused MegaMoE CuteDSL NVFP4 kernel.
 
@@ -4520,7 +4803,27 @@ if IS_MEGAMOE_OP_AVAILABLE:
             runner_class=_active_megamoe_runner_class(),
             ugpu_weight_layout=ugpu_weight_layout,
             ready_generation_from_device=ready_generation_from_device,
+            adaptive_route_experts=adaptive_route_experts,
         )
+        if adaptive_route_experts:
+            # The adaptive route belongs to this launch too. The runner keeps its addresses, not
+            # its tensors: a cached runner holds no balancer storage after its last launch.
+            runner._adaptive_route = (
+                *_adaptive_route_addresses(
+                    (
+                        adaptive_route_tables,
+                        adaptive_route_stats,
+                        adaptive_route_forwards,
+                        adaptive_route_stats_enabled,
+                        adaptive_route_live_word,
+                    ),
+                    int(adaptive_route_experts),
+                    int(num_experts_per_rank) * int(world_size),
+                    activation.device,
+                ),
+                int(adaptive_route_stats_tokens),
+                bool(adaptive_route_stats_first),
+            )
         # READY inputs belong to this launch. Never regenerate them or retain stale
         # values across calls, even when the runner itself is cached.
         runner._helper_ready_flags = hot_expert_weight_ready_flags
@@ -4655,7 +4958,12 @@ if IS_MEGAMOE_OP_AVAILABLE:
     # and skip the custom-op dispatch; traced code must use the registered op.
     cute_dsl_megamoe_nvfp4_blackwell = torch.library.custom_op(
         "trtllm::cute_dsl_megamoe_nvfp4_blackwell",
-        mutates_args=("combine_output", "shared_workspace"),
+        mutates_args=(
+            "combine_output",
+            "shared_workspace",
+            "adaptive_route_stats",
+            "adaptive_route_forwards",
+        ),
         device_types="cuda",
     )(run_cute_dsl_megamoe_nvfp4_blackwell)
 
@@ -4714,5 +5022,16 @@ if IS_MEGAMOE_OP_AVAILABLE:
         hot_expert_weight_ready_generation_tensor: Optional[torch.Tensor] = None,
         shared_live_row_word: Optional[torch.Tensor] = None,
         precomputed_tactic: Optional[str] = None,
+        # Adaptive route tail (all or none): the router maps ``adaptive_route_experts`` experts' staged ids
+        # through the layer's packed route table row and adds the live rows' picks to its statistics row and
+        # forward count while ``adaptive_route_stats_enabled`` is set (the dispatch routers' adaptive route).
+        adaptive_route_experts: int = 0,
+        adaptive_route_tables: Optional[torch.Tensor] = None,
+        adaptive_route_stats: Optional[torch.Tensor] = None,
+        adaptive_route_forwards: Optional[torch.Tensor] = None,
+        adaptive_route_stats_enabled: Optional[torch.Tensor] = None,
+        adaptive_route_live_word: Optional[torch.Tensor] = None,
+        adaptive_route_stats_tokens: int = 0,
+        adaptive_route_stats_first: bool = True,
     ) -> None:
         return None

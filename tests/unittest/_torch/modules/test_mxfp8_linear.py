@@ -336,7 +336,7 @@ def test_mxfp8_auto_keeps_eager_native_and_captures_flashinfer(monkeypatch):
     monkeypatch.setitem(
         sys.modules,
         "flashinfer",
-        SimpleNamespace(mm_mxfp8=(mm_mxfp8), autotune=nullcontext),
+        SimpleNamespace(mm_mxfp8=(mm_mxfp8), autotune=lambda **_: nullcontext()),
     )
     _, _, _, native_gemm, native_output, autotuned_gemm, autotuned_output = _mock_mxfp8_ops(
         monkeypatch, mm_mxfp8
@@ -1546,7 +1546,7 @@ def test_mxfp8_flashinfer_cute_dsl_kernels_are_shared(
         "get_valid_tactics",
         lambda self, *args, **kwargs: all_tactics(self, *args, **kwargs)[:1],
     )
-    inputs = _mxfp8_swapab_inputs(32, 256, 512)
+    act, act_scale, weight, weight_scale = _mxfp8_swapab_inputs(32, 256, 512)
 
     def tune_in_a_new_process() -> tuple[torch.Tensor, dict]:
         monkeypatch.setattr(AutoTuner, "_instance", AutoTuner())
@@ -1554,7 +1554,13 @@ def test_mxfp8_flashinfer_cute_dsl_kernels_are_shared(
         # original back after the test.
         monkeypatch.setattr(gemm_base, "_CUTE_DSL_MM_MXFP8_KERNEL_CACHE", {})
         out = custom_ops_module.mxfp8_gemm_autotuned(
-            *inputs, torch.bfloat16, ("flashinfer_cute_dsl",), tune=True
+            act,
+            act_scale,
+            weight,
+            weight_scale,
+            torch.bfloat16,
+            ("flashinfer_cute_dsl",),
+            tune=True,
         )
         cache = gemm_base._CUTE_DSL_MM_MXFP8_KERNEL_CACHE
         assert isinstance(cache, jit_share.SharedKernelCache)
@@ -1721,6 +1727,31 @@ def test_sm107_mxfp8_o_b_loaded_tactic_graph(monkeypatch, tmp_path, rows):
     torch.testing.assert_close(captured.float(), expected, atol=2e-2, rtol=2e-2)
     assert selected and all(tactic == tactics[0] for tactic in selected)
     reloaded._profile_single_kernel.assert_not_called()
+
+
+@pytest.mark.cpu_only
+def test_flashinfer_mxfp8_autotune_skips_mla_decode_profiling(monkeypatch):
+    """MLA decode is not profiled under ``flashinfer_mxfp8_autotune``.
+
+    FlashInfer profiles MLA decode with random pages below ``kv_cache.shape[0]``, which with
+    KV pool rebalancing is a growth bound past the mapped pool. The skipped names must be the
+    ops the pinned FlashInfer profiles under, or a rename would turn the skip off silently.
+    """
+    import importlib.util
+    import re
+
+    spec = importlib.util.find_spec("flashinfer")
+    if spec is None or not spec.submodule_search_locations:
+        pytest.skip("flashinfer is not installed")
+    mla_core = Path(spec.submodule_search_locations[0]) / "mla" / "_core.py"
+    profiled = set(re.findall(r'choose_one\(\s*"([A-Za-z0-9_]+)"', mla_core.read_text()))
+    assert linear_module.FLASHINFER_MXFP8_AUTOTUNE_SKIP_OPS <= profiled
+
+    autotune_stub = Mock(return_value=nullcontext())
+    monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(autotune=autotune_stub))
+    with flashinfer_mxfp8_autotune():
+        pass
+    autotune_stub.assert_called_once_with(skip_ops={"trtllm_batch_decode_mla"})
 
 
 @pytest.mark.skipif(

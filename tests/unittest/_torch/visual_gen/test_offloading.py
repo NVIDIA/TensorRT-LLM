@@ -15,7 +15,7 @@
 """Tests for visual generation module parameter offloading."""
 
 import sys
-from collections.abc import Iterator
+from collections.abc import Generator
 from concurrent.futures import Future
 from contextlib import nullcontext
 from types import FrameType, SimpleNamespace
@@ -414,7 +414,7 @@ def test_component_replacement_setup_preserves_saved_error() -> None:
     inputs = torch.ones(1, 2)
     expected = original(inputs).detach().clone()
 
-    def requests() -> Iterator[ValueError | str]:
+    def requests() -> Generator[ValueError | str, None, None]:
         diagnostic = "caller diagnostic"
         try:
             raise ValueError("earlier request failed")

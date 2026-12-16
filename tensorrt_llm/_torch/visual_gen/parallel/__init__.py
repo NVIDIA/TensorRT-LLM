@@ -18,4 +18,6 @@
 ``token_sharded_modules`` the adapters that convert a model's tensor-parallel modules.
 ``symm_mem_pool`` holds the symmetric-memory allocation for copy-engine collectives.
 ``ce_transport`` orders peer transfers and ``_wait_many`` batches readiness waits.
+``ulysses_peer_write`` is a Ulysses exchange whose ranks store into each other's receive
+buffers on such a pool; its kernels and plans are in the ``_ulysses_peer_write_*`` modules.
 """
