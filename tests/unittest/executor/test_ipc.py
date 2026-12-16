@@ -2095,6 +2095,21 @@ class TestIpcShutdownSafety:
         send_thread.join.assert_not_called()
         assert fused._send_thread is None
 
+        # Call close() directly while enable_llm_debug is None so the guard is observable outside __del__.
+        fused_direct = FusedIpcQueue.__new__(FusedIpcQueue)
+        fused_direct.queue = MagicMock()
+        send_thread_direct = MagicMock()
+        fused_direct._send_thread = send_thread_direct
+        fused_direct._message_counter = 2
+        fused_direct._obj_counter = 4
+
+        fused_direct.close()
+
+        fused_direct.queue.close.assert_called_once_with()
+        send_thread_direct.stop.assert_called_once_with()
+        send_thread_direct.join.assert_not_called()
+        assert fused_direct._send_thread is None
+
         # When enable_llm_debug still returns True during shutdown but print_colored is cleared.
         fused2 = FusedIpcQueue.__new__(FusedIpcQueue)
         fused2.queue = MagicMock()
