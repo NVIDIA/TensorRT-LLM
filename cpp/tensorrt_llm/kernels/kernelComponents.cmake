@@ -42,7 +42,7 @@ endif()
 
 add_tllm_kernel_library(tllm_kernel_rms_norm SOURCES rmsnormKernels.cu)
 
-if(BUILD_DEEP_GEMM)
+if(BUILD_DEEP_GEMM AND "103" IN_LIST CMAKE_CUDA_ARCHITECTURES_ORIG)
   add_tllm_kernel_library(
     tllm_kernel_fp8_block_gate_up
     SOURCES
@@ -56,6 +56,9 @@ if(BUILD_DEEP_GEMM)
   set_cuda_architectures(tllm_kernel_fp8_block_gate_up 103)
   target_compile_options(tllm_kernel_fp8_block_gate_up
                          PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
+else()
+  list(REMOVE_ITEM SRC_CU
+       "${CMAKE_CURRENT_LIST_DIR}/fp8BlockGateUp/fp8BlockGateUp.cu")
 endif()
 
 add_tllm_kernel_library(

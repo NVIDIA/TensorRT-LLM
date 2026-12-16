@@ -45,6 +45,8 @@ CUTLASS_DEVICE nv_bfloat162 loadSmemBf16x2(uint32_t volatile* p)
     return bits.b;
 }
 
+//! Each lane owns one row of a pair of 128-channel blocks in tensor memory.
+//! Round products to BF16 before computing the per-row maximum for the FP8 scale.
 CUTLASS_DEVICE void storeGateUpFp8Block(uint32_t tmem, uint32_t base_m, uint32_t base_n, uint32_t shape_m,
     uint32_t shape_n, uint32_t warp, uint32_t lane, uint8_t* y, uint32_t* sf, uint32_t ld, uint32_t* scratch,
     uint8_t* output_smem, cute::TmaDescriptor const& tensor_map_cd, bool reverse,

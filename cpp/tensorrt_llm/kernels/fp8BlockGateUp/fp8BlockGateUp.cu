@@ -65,6 +65,8 @@ void invokeFp8BlockGateUp(void const* input, void const* weight, uint32_t const*
 {
     using namespace deep_gemm;
     using Epilogue = epilogue::transform::EpilogueIdentity;
+    // A 128x256 accumulator tile produces 128 SwiGLU channels per row.
+    // The two-CTA cluster and the persistent grid must match the kernel specialization.
     auto kernel = sm103_fp8_block_gate_up_swiglu_impl<cute::UMMA::Major::K, cute::UMMA::Major::K, 128, 128, 128, 0,
         34816, 5120, 128, 256, 128, 1, 128, 128, 128, 5, 2, 128, 128, 2, false, 148, false, true, GemmType::Normal,
         false, cutlass::float_e4m3_t, cutlass::float_e4m3_t, cutlass::bfloat16_t, Epilogue>;

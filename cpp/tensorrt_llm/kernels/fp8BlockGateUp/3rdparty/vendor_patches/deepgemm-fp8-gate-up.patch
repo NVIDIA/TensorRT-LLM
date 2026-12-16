@@ -1,5 +1,5 @@
 diff --git a/sm100_fp8_fp4_gemm_1d1d.cuh b/sm100_fp8_fp4_gemm_1d1d.cuh
-index 7395c9c1a77dc63609e5bcd3456d0b402e9d1a8d..d4df1617a549cc294a727debad67e63a4d81fea7 100644
+index 7395c9c1a77dc63609e5bcd3456d0b402e9d1a8d..9ee032ba1c4c7ff4fc2488c6e25468a4a591de42 100644
 --- a/sm100_fp8_fp4_gemm_1d1d.cuh
 +++ b/sm100_fp8_fp4_gemm_1d1d.cuh
 @@ -1,3 +1,21 @@
@@ -44,7 +44,17 @@ index 7395c9c1a77dc63609e5bcd3456d0b402e9d1a8d..d4df1617a549cc294a727debad67e63a
                               const __grid_constant__ epilogue_op_t epilogue_op,
                               const __grid_constant__ cute::TmaDescriptor tensor_map_a,
                               const __grid_constant__ cute::TmaDescriptor tensor_map_b,
-@@ -525,39 +545,13 @@ sm100_fp8_fp4_gemm_1d1d_impl(int* grouped_layout,
+@@ -503,9 +523,6 @@ sm100_fp8_fp4_gemm_1d1d_impl(int* grouped_layout,
+         // NOTES: we also forbid two CTAs to share the same SM and its tensor memory
+         DG_TRAP_ONLY_DEVICE_ASSERT(ptx::ld_shared(&smem.tmem_ptr) == 0);
+ 
+-        // Share store pipeline between blocks
+-        uint32_t tma_stage_idx = 0;
+-
+         // Persistently schedule over blocks
+         while (scheduler.get_next_block(m_block_idx, n_block_idx)) {
+             auto accum_stage_idx = scheduler.current_iter % kNumEpilogueStages;
+@@ -525,39 +542,13 @@ sm100_fp8_fp4_gemm_1d1d_impl(int* grouped_layout,
              const auto base_n_idx = n_block_idx * BLOCK_N;
              const bool is_empty_group = is_k_grouped_contiguous(kGemmType) and scheduler.current_shape_k == 0;
  

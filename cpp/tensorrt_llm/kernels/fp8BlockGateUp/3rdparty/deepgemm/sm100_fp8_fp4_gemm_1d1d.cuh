@@ -523,9 +523,6 @@ sm103_fp8_block_gate_up_swiglu_impl(int* grouped_layout,
         // NOTES: we also forbid two CTAs to share the same SM and its tensor memory
         DG_TRAP_ONLY_DEVICE_ASSERT(ptx::ld_shared(&smem.tmem_ptr) == 0);
 
-        // Share store pipeline between blocks
-        uint32_t tma_stage_idx = 0;
-
         // Persistently schedule over blocks
         while (scheduler.get_next_block(m_block_idx, n_block_idx)) {
             auto accum_stage_idx = scheduler.current_iter % kNumEpilogueStages;

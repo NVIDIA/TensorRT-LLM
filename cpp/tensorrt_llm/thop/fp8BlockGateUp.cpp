@@ -29,6 +29,7 @@ TRTLLM_NAMESPACE_BEGIN
 
 namespace torch_ext
 {
+//! Validate the TMA layouts and allocate the FP8 output and its packed scales on the input device.
 std::tuple<at::Tensor, at::Tensor> fp8BlockGateUp(
     at::Tensor const& input, at::Tensor const& inputScale, at::Tensor const& weight, at::Tensor const& weightScale)
 {
@@ -73,14 +74,14 @@ std::tuple<at::Tensor, at::Tensor> fp8BlockGateUp(
     auto scales = at::zeros({34, ld}, inputScale.options()).transpose(0, 1).narrow(0, 0, rows);
     if (rows != 0)
     {
-#ifdef TLLM_ENABLE_FP8_BLOCK_GATE_UP
+#if defined(TLLM_ENABLE_FP8_BLOCK_GATE_UP)
         kernels::invokeFp8BlockGateUp(input.data_ptr(), weight.data_ptr(),
             reinterpret_cast<uint32_t const*>(scaleStorage.data_ptr<int32_t>()),
             reinterpret_cast<uint32_t const*>(weightScale.data_ptr<int32_t>()), output.data_ptr(),
             reinterpret_cast<uint32_t*>(scales.data_ptr<int32_t>()), static_cast<uint32_t>(rows),
             static_cast<uint32_t>(ld), stream);
 #else
-        TORCH_CHECK(false, "FP8 block Gate/Up requires BUILD_DEEP_GEMM=ON");
+        TORCH_CHECK(false, "FP8 block Gate/Up requires BUILD_DEEP_GEMM=ON and SM103 in the build");
 #endif
     }
     return {output, scales};

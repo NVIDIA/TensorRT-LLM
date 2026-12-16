@@ -9,5 +9,5 @@ vendors:
     include:
     - sm100_fp8_fp4_gemm_1d1d.cuh
     patch: 3rdparty/vendor_patches/deepgemm-fp8-gate-up.patch
-    patch_digest: sha256:0edad5dea5f6471acb8f5851995c2c564114257ed4ab0298337e4f0bad8f1a2c
-    digest: sha256-tree-v1:5e4d57a5069ab9119fef69c4a74549401b4c842f6839db8e210b243d329add9a
+    patch_digest: sha256:a8cace4d5a5a51e5595fd82d8c6f58a4bda24f59d4c79054800eaafba088c4f5
+    digest: sha256-tree-v1:b905a42714e7aa60241729dc7fdd7a3985c1cd97aacefc88cdb8424a5b1564e9

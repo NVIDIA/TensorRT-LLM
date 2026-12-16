@@ -210,7 +210,7 @@ if(ENABLE_CUBLASLT_FP4_GEMM)
   target_link_libraries(th_common_gemm_quant PRIVATE ${CUBLASLT_LIB})
 endif()
 
-if(BUILD_DEEP_GEMM)
+if(TARGET tllm_kernel_fp8_block_gate_up)
   set_property(SOURCE fp8BlockGateUp.cpp APPEND
                PROPERTY COMPILE_DEFINITIONS TLLM_ENABLE_FP8_BLOCK_GATE_UP)
 endif()
