@@ -1,3 +1,13 @@
+abseil-cpp/20250512.1:
+  copyright: 2fa8b2cb4b88e8701ca680bbb6032b5f
+  license: c1618f402ef38d2a2803014edb0667a5
+  source: https://github.com/abseil/abseil-cpp/tree/20250512.1
+address-sorting/v1.80.0:
+  license: a8cf95f2e752bd51127345058faa2c55
+  source: https://github.com/grpc/grpc/tree/v1.80.0/third_party/address_sorting
+cares/v1.34.5:
+  license: 5c808fdd59a9bb9d47de779cf72f96c9
+  source: https://github.com/c-ares/c-ares/tree/v1.34.5
 cppzmq/v4.10.0:
   license: bd784f7765275865fbdb1bcb522b3c0a
   source: https://github.com/zeromq/cppzmq/tree/v4.10.0
@@ -33,6 +43,10 @@ flashmla/15f13e5030374295491c5ce31b02d7e63a7772c6:
   source: https://github.com/deepseek-ai/FlashMLA/tree/15f13e5030374295491c5ce31b02d7e63a7772c6
 fmt/11.2.0-57-g553ec11e:
   license: a0b1787992db284ce6c0cb61aa9e108f
+grpc/v1.80.0:
+  copyright: 336d650cded3b08543c2b2803b99b94b
+  license: 50ee921dd804844c560c34b04c305921
+  source: https://github.com/grpc/grpc/tree/v1.80.0
 hedley/v3.12.0:
   copyright: 94349394ce5f07a6fc28143558983279
   license: e23c9c69cba7543a7479a24dc961a84e
@@ -66,6 +80,9 @@ openmpi/hpcx-2.25.1:
 picojson/v0.1.25:
   copyright: 4d5c86a77cf89f124f49ab3080cfaef9
   license: 900a5d79a846ce0e6d3615f60fef1053
+protobuf/v33.6:
+  license: 0dde96ac5f3220cf14b97d82b6ca5089
+  source: https://github.com/protocolbuffers/protobuf/tree/v33.6
 pybind11/f99ffd7e03001810a3e722bf48ad1a9e08415d7d:
   license: 4167bc9126d6d28ae80bd81dd2352a41
   source: https://github.com/pybind/pybind11/tree/f99ffd7e03001810a3e722bf48ad1a9e08415d7d
@@ -74,6 +91,9 @@ rdma-core/48.0-1.el8:
   license: eec97e837a0d52da36561c007217addc
 rdma-core/50.0-2ubuntu0.2:
   license: 4c30c6f2038e5bb7fa56d509956f4187
+re2/2022-04-01:
+  license: 9d58033bde1add9fe294a1952bbcd80c
+  source: https://github.com/google/re2/tree/2022-04-01
 robin-map/v1.4.0:
   license: 4b2ffa3f44ee005bc77967654efc7ef4
 tensorrt/10.14.1:
@@ -90,11 +110,25 @@ ucx/1.20:
 ucxx/16eaa57c8d98c8ef54d666a2d2b11e76cfa565f5:
   license: 759cb066f14805ef4068f633d9071e1d
   source: https://github.com/rapidsai/ucxx/tree/16eaa57c8d98c8ef54d666a2d2b11e76cfa565f5
+upb/v1.80.0:
+  copyright: 4a7170fc0094cd14acd23e0568ca33f3
+  license: 0dde96ac5f3220cf14b97d82b6ca5089
+  source: https://github.com/grpc/grpc/tree/v1.80.0/third_party/upb
+utf8-range/v1.80.0:
+  license: ede0a330a5d972c5e2c59a93d16f738a
+  source: https://github.com/grpc/grpc/tree/v1.80.0/third_party/utf8_range
 xgrammar/v0.2.8:
   copyright: 989a9441d689f61fba9f797cc253e51b
   license: 8e1c96809a7467593130ecc62ae12be9
+xxhash/v1.80.0:
+  license: 446524826032da42d0710d199d1e500f
+  source: https://github.com/grpc/grpc/tree/v1.80.0/third_party/xxhash
 zeromq/4.3.4-3.el8:
   copyright: d6f49f46e6ba518129cd14268946dfc1
   license: a89669f666e2b445210665d4523c04d6
 zeromq/4.3.5-1build2:
   license: e920bef1781be7c5fdaeca506cfbf679
+zlib/v1.3.1-12-gf1f503d:
+  copyright: 64a1613b5eae4a60ccc5d9eabb2bd09a
+  license: eb9a67b9fe7ff2c91635388198e1832a
+  source: https://github.com/madler/zlib/tree/f1f503da85d52e56aae11557b4d79a42bcaa2b86
