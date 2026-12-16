@@ -116,6 +116,8 @@ import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass.cute.typing import Int32, Int64, Float32
 
 from ....helpers import fmha_helpers as fmha_utils
+from . import tile_scheduler
+from .tail_plan import TailPlan
 
 LOG2_E = 1.4426950408889634
 # Stored scale factor = true scale factor * 2688, so each NVFP4 product carries 2688^2.
@@ -1358,18 +1360,21 @@ class BlackwellPlpaAttentionForward:
         )
 
         scheduled_queries = s_q
+        packed_tail = None
         if cutlass.const_expr(self.pack_query_tail):
             scheduled_queries = (s_q // (2 * TILE)) * (2 * TILE)
-        self.tile_sched_params, grid = fmha_utils.compute_grid(
-            cute.shape((scheduled_queries, d, heads)), self.cta_tiler, self.is_persistent
+            packed_tail = (8, 8)
+        self.tile_sched_params, grid = tile_scheduler.compute_grid(
+            cute.shape((scheduled_queries, d, heads)),
+            self.cta_tiler,
+            self.is_persistent,
+            tail_plan=self.tail_config,
+            cluster_ctas=2,
+            packed_tail=packed_tail,
         )
-        if cutlass.const_expr(self.pack_query_tail):
-            self.tile_sched_params.packed_tail = (8, 8)
         if cutlass.const_expr(self.kv_multicast):
             grid = ((grid[0] // 2) * 2, 1, 1)
         if cutlass.const_expr(self.tail_config is not None):
-            self.tile_sched_params.tail_config = self.tail_config
-            self.tile_sched_params.tail_cluster = 2
             grid = (self.tail_config[0], 1, 1)
 
         cta_group = tcgen05.CtaGroup.ONE
@@ -1890,7 +1895,7 @@ class BlackwellPlpaAttentionForward:
         v_sf_smem_layout_staged: cute.Layout,
         p_sf_smem_layout_staged: cute.Layout,
         p_tmem_layout_staged: cute.ComposedLayout,
-        tile_sched_params: fmha_utils.FmhaStaticTileSchedulerParams,
+        tile_sched_params: tile_scheduler.PlpaTileSchedulerParams,
     ):
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         tidx, _, _ = cute.arch.thread_idx()
@@ -2294,7 +2299,7 @@ class BlackwellPlpaAttentionForward:
             )
             return tStS, tStS0, tStS1, tOtO0, tOtO1, tOrP0, tOrP1
 
-        tile_sched = fmha_utils.create_fmha_static_tile_scheduler(
+        tile_sched = tile_scheduler.create_plpa_tile_scheduler(
             tile_sched_params, cute.arch.block_idx(), cute.arch.grid_dim()
         )
         work_tile = tile_sched.initial_work_tile_info()
@@ -5018,7 +5023,9 @@ class BlackwellPlpaAttentionForward:
                 _, _, _, _, span, key_tiles, period, _, _ = self.tail_config
                 partial_index = slot - 1
                 if cutlass.const_expr(span != 0):
-                    pair = fmha_utils.stream_fragment_index(partial_index, key_tiles, span, period)
+                    pair = tile_scheduler.stream_fragment_index(
+                        partial_index, key_tiles, span, period
+                    )
                     partial_index = 2 * pair + (cute.arch.block_idx()[0] & 1)
                 partial_offset = (partial_index * (2 * TILE) + lane) * PARTIAL_ROW_PITCH
                 base = partials.iterator + cute.assume(partial_offset, divby=8)
@@ -5735,16 +5742,16 @@ def tail_config(sms, batch, query_tiles, heads_q, heads_k, key_tiles, compact):
         splits = 2
         single_helpers = 2 * clusters - 3 * tail_clusters
         pieces = tail_clusters * splits
-    return (
-        2 * clusters,
-        2 * full_waves * clusters,
-        2 * tail_clusters,
-        splits,
-        span,
-        key_tiles,
-        period,
-        2 * pieces,
-        single_helpers,
+    return TailPlan(
+        grid=2 * clusters,
+        full_ctas=2 * full_waves * clusters,
+        tail_ctas=2 * tail_clusters,
+        splits=splits,
+        span=span,
+        key_tiles=key_tiles,
+        period=period,
+        partial_tiles=2 * pieces,
+        single_helpers=single_helpers,
     )
 
 
@@ -5806,8 +5813,10 @@ def _merge_tail(
         actual_splits = Int32(splits)
         if cutlass.const_expr(span != 0):
             first_key = (tail // 2) * key_tiles
-            first = fmha_utils.stream_fragment_index(first_key, key_tiles, span, period)
-            end = fmha_utils.stream_fragment_index(first_key + key_tiles, key_tiles, span, period)
+            first = tile_scheduler.stream_fragment_index(first_key, key_tiles, span, period)
+            end = tile_scheduler.stream_fragment_index(
+                first_key + key_tiles, key_tiles, span, period
+            )
             actual_splits = end - first
             first_cta = 2 * first + (tail & 1)
             row_offset = (first_cta * (2 * TILE) + local_row) * PARTIAL_ROW_PITCH
