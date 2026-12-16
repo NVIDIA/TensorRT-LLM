@@ -5834,6 +5834,9 @@ class PyExecutor:
 
                 self.disagg.prepare_context_schedulable(new_requests)
                 self.disagg.poll_gen_transfers()
+                if getattr(self, "canceled_req_ids", None):
+                    new_requests = self._cancel_waiting_disagg_requests(
+                        new_requests)
                 self._activate_completed_remote_tails()
                 self._sweep_transfer_held_failures()
                 self._finish_gen_requests_ended_by_first_token()
@@ -15605,7 +15608,7 @@ class PyExecutor:
             Executor request IDs excluded from further model scheduling.
         """
         if (not getattr(self, "canceled_req_ids", None)
-                or self.kv_cache_transceiver is None or self.dist.pp_size != 1):
+                or self.kv_cache_transceiver is None):
             return set()
         replicated_gen_cancel = self.disagg.requires_gen_cancellation_consensus
         if self._kv_connector_moves_kv and not replicated_gen_cancel:
@@ -15619,7 +15622,14 @@ class PyExecutor:
             cancel_id = (request.parent_request_id
                          if request.is_child else request.py_request_id)
             replicated_gen = replicated_gen_cancel and request.is_generation_only_request
-            if (cancel_id not in cancel_ids or
+            if cancel_id not in cancel_ids:
+                continue
+            # The receive can finish after the cancellation pass. The first
+            # token check skips cancelled requests, so they cannot decode.
+            if request.is_disagg_generation_transmission_complete:
+                model_ids.add(request.py_request_id)
+                continue
+            if (self.dist.pp_size != 1 or
                 ((restricted_model or request.py_multimodal_params is not None)
                  and not replicated_gen)
                     or not (request.is_context_only_request
@@ -15635,10 +15645,7 @@ class PyExecutor:
                          supports_no_context_gen_cancellation(request) is True)
                         and self.kv_cache_transceiver.
                         supports_idle_request_cancellation(request) is True
-                        and request.state in (
-                            LlmRequestState.DISAGG_GENERATION_INIT,
-                            LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE,
-                        )):
+                        and request.is_disagg_generation_init_state):
                     continue
             if (self.kv_cache_transceiver.supports_idle_request_cancellation(
                     request) is True or replicated_gen):
@@ -15674,7 +15681,8 @@ class PyExecutor:
             return new_requests
 
         supports_idle_cancel = self.kv_cache_transceiver.supports_idle_request_cancellation
-        cancel_queued = supports_idle_cancel() is True
+        cancel_queued = self.dist.pp_size == 1 and supports_idle_cancel(
+        ) is True
         cancelled_ids = set(self.canceled_req_ids)
         if cancel_queued:
             self.waiting_queue.remove_by_ids(cancelled_ids)
@@ -15712,8 +15720,15 @@ class PyExecutor:
             if legacy_gen_waiting and request.py_request_id in previous_ids:
                 continue
             if (not (context_waiting or generation_waiting or model_cancelled)
-                    or (supports_idle_cancel(request) is not True
-                        and not legacy_gen_waiting)):
+                    or (self.dist.pp_size != 1 and not model_cancelled)):
+                continue
+            if (supports_idle_cancel(request) is not True
+                    and not legacy_gen_waiting):
+                # A completed receive has no pending transfer to cancel.
+                if (model_cancelled
+                        and id(request) not in self._held_transfer_failures()
+                        and self._try_cancel_request(request)):
+                    ready_to_cancel.append(request)
                 continue
             if model_cancelled and not self._try_cancel_request(request):
                 continue
