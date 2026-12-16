@@ -3869,7 +3869,7 @@ class PyExecutor:
                 engine.release_executor_resources(
                     release_model_owned_graphs=True)
             if torch.cuda.is_available():
-                torch.cuda.synchronize()
+                PyExecutor._synchronize_device(getattr(self, "device_id", None))
             release_sparse = getattr(self, "_release_sparse_attention_caches",
                                      None)
             if callable(release_sparse):
@@ -4063,7 +4063,7 @@ class PyExecutor:
         # Ensure graph destruction has fully completed on device before
         # resource managers start freeing GPU-backed workspaces.
         if torch.cuda.is_available():
-            torch.cuda.synchronize()
+            PyExecutor._synchronize_device(getattr(self, "device_id", None))
         if release_model_owned_graphs:
             release_sparse = getattr(self, "_release_sparse_attention_caches",
                                      None)
@@ -4102,6 +4102,14 @@ class PyExecutor:
             preserve_kv_cache_managers and self.resource_manager is not None)
         self._shutdown_runtime_complete = True
         return self._release_execution_pools()
+
+    @staticmethod
+    def _synchronize_device(device_id: Optional[int]) -> None:
+        """Synchronize the given CUDA device, falling back to current device."""
+        if device_id is None:
+            torch.cuda.synchronize()
+        else:
+            torch.cuda.synchronize(device_id)
 
     @staticmethod
     def _release_sparse_attention_caches(*,

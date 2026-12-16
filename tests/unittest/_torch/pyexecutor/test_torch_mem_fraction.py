@@ -109,7 +109,7 @@ def test_py_executor_shutdown_restores_torch_memory_fraction(
     monkeypatch.setattr(py_executor_mod.torch.cuda, "is_available", lambda: is_available)
     monkeypatch.setattr(py_executor_mod.torch.cuda, "is_initialized", lambda: is_initialized)
     monkeypatch.setattr(py_executor_mod.torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(py_executor_mod.torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(py_executor_mod.torch.cuda, "synchronize", lambda _device=None: None)
     monkeypatch.setattr(
         py_executor_mod.torch.cuda,
         "get_per_process_memory_fraction",
@@ -152,7 +152,7 @@ def test_py_executor_shutdown_tracks_multiple_live_owners_per_device(
     device_caps = {2: 1.0}
     monkeypatch.setattr(py_executor_mod.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(py_executor_mod.torch.cuda, "is_initialized", lambda: True)
-    monkeypatch.setattr(py_executor_mod.torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(py_executor_mod.torch.cuda, "synchronize", lambda _device=None: None)
     monkeypatch.setattr(
         py_executor_mod.torch.cuda,
         "get_per_process_memory_fraction",
@@ -186,7 +186,7 @@ def test_py_executor_shutdown_selects_tightest_remaining_cap_among_three_owners(
     device_caps = {2: 1.0}
     monkeypatch.setattr(py_executor_mod.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(py_executor_mod.torch.cuda, "is_initialized", lambda: True)
-    monkeypatch.setattr(py_executor_mod.torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(py_executor_mod.torch.cuda, "synchronize", lambda _device=None: None)
     monkeypatch.setattr(
         py_executor_mod.torch.cuda,
         "get_per_process_memory_fraction",
@@ -223,7 +223,7 @@ def test_py_executor_shutdown_continues_if_memory_fraction_query_fails(monkeypat
     monkeypatch.setattr(py_executor_mod, "_ACTIVE_TORCH_MEM_FRACTIONS", {})
     monkeypatch.setattr(py_executor_mod.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(py_executor_mod.torch.cuda, "is_initialized", lambda: True)
-    monkeypatch.setattr(py_executor_mod.torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(py_executor_mod.torch.cuda, "synchronize", lambda _device=None: None)
 
     def _raise_cuda_error(_device=None):
         raise RuntimeError("CUDA context lost")
