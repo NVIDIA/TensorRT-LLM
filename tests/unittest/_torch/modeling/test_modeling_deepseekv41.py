@@ -59,7 +59,7 @@ from tensorrt_llm._torch.models.modeling_deepseekv41 import (
     _EngramKvPair,
 )
 from tensorrt_llm._torch.modules.mhc.hyper_connection import HCState
-from tensorrt_llm.llmapi.llm_args import CSA2SparseAttentionConfig
+from tensorrt_llm.llmapi.llm_args import CSA2SparseAttentionConfig, DSparkDecodingConfig
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantAlgo
 
@@ -104,9 +104,13 @@ def test_engram_projection_schedule_follows_topology(
         mapping=Mapping(world_size=tp_size, tp_size=tp_size, enable_attention_dp=attention_dp),
         pretrained_config=SimpleNamespace(hidden_size=5120),
         extra_attrs={},
-        max_num_tokens=8,
+        max_num_tokens=2048,
+        use_cuda_graph=capability == (10, 3),
+        cuda_graph_batch_sizes=(128, 384),
+        spec_config=DSparkDecodingConfig(max_draft_len=3),
     )
     model = DeepseekV41Model(model_config)
+    assert model._mhc_graph_rows == (1536 if capability == (10, 3) else 0)
     assert model._engram_pair_on_consumer is pair_on_consumer
     assert model._engram_projection_schedule == schedule
 
@@ -2829,12 +2833,13 @@ def test_context_only_logits_do_not_call_omitted_output_head():
     "tuning,multi_stream,capturing",
     [(True, False, False), (False, False, False), (True, True, False), (True, False, True)],
 )
-def test_mhc_grid_tuning_in_model_forward(monkeypatch, tuning, multi_stream, capturing):
+def test_mhc_grid_tuning_in_model_forward(
+    monkeypatch: pytest.MonkeyPatch, tuning: bool, multi_stream: bool, capturing: bool
+) -> None:
     model = DeepseekV41Model.__new__(DeepseekV41Model)
     nn.Module.__init__(model)
     model.disagg_context_only = False
-    model._tune_mhc_grids = True
-    model.model_config = SimpleNamespace(max_num_tokens=1536)
+    model._mhc_graph_rows = 1536
     model.layers = [
         Mock(spec=v41.DeepseekV41DecoderLayer, _mhc_coeff_stream=stream, hc_ffn=Mock())
         for stream in (None, object(), object())

@@ -14,6 +14,7 @@ iterations, one token per lane. Results are deterministic.
 """
 
 import functools
+from collections.abc import Callable
 
 import cutlass
 import cutlass.cute as cute
@@ -85,8 +86,6 @@ THREADS = 32 * (EPI_WARPS + 2)
 CHUNKS = MIXES // 4 + 1  # float4 per token partial: the mixes, then the sum of squares
 PART_BYTES = CHUNKS * 16
 GROUP = 32  # tokens per arrival counter (one epilogue warp)
-# The finalize stages a warp's partials in the idle residual buffers.
-assert EPI_WARPS * SLICES * GROUP * PART_BYTES <= STAGES * TILE * BK * 2
 
 
 class MhcCoefficientTcKernel(MhcBoundaryKernel):
@@ -96,15 +95,17 @@ class MhcCoefficientTcKernel(MhcBoundaryKernel):
     stages = STAGES
 
     def __init__(self, hidden: int, sinkhorn_iters: int) -> None:
+        # The finalize stages each warp's partials in the idle residual buffers.
+        assert EPI_WARPS * SLICES * GROUP * PART_BYTES <= self.stages * TILE * self.bk * 2
         self.hidden = hidden
         self.sinkhorn_iters = sinkhorn_iters
         self.k = MULT * hidden
         self.kb = self.k // (SLICES * self.bk)  # k-blocks per item
         self.tiler = (TILE, N, self.bk)
 
-    @staticmethod
-    def supports(hidden: int) -> bool:
-        return (MULT * hidden) % (SLICES * BK) == 0
+    @classmethod
+    def supports(cls, hidden: int) -> bool:
+        return hidden > 0 and (MULT * hidden) % (SLICES * cls.bk) == 0
 
     @cute.jit
     def __call__(
@@ -440,9 +441,9 @@ class MhcCoefficientTcKernel(MhcBoundaryKernel):
         swz = tidx % 8
         for kb in cutlass.range(self.kb, unroll=1):
             it = j * self.kb + kb
-            s = it % STAGES
-            cute.arch.mbarrier_wait(full + s, (it // STAGES) & 1)
-            row = smem_a + (s * TILE + tidx) * (BK * 2)
+            s = it % self.stages
+            cute.arch.mbarrier_wait(full + s, (it // self.stages) & 1)
+            row = smem_a + (s * TILE + tidx) * (self.bk * 2)
             for c in cutlass.range_constexpr(8):
                 # Logical chunk order: the eight lanes of a phase hit eight bank groups.
                 w = lds_v4_u32(row + (c ^ swz) * 16)
@@ -619,7 +620,9 @@ MAX_TOKENS = 8192
 
 
 @functools.cache
-def _compile(hidden: int, sinkhorn_iters: int, kernel_cls: type[MhcCoefficientTcKernel]):
+def _compile(
+    hidden: int, sinkhorn_iters: int, kernel_cls: type[MhcCoefficientTcKernel]
+) -> Callable[..., None]:
     tokens = cute.sym_int()
     fn = cute.compile(
         kernel_cls(hidden, sinkhorn_iters),
@@ -675,7 +678,8 @@ def mhc_coefficients_tc(
     max_ctas: int = CTAS,
 ):
     """``(pre, post, comb)`` of a boundary from its BF16 residual ``[B, 4, hidden]``; ``weight`` is
-    ``prepare_coefficient_weight``'s and ``counters`` ``coefficient_counters``'s."""
+    ``prepare_coefficient_weight``'s and ``counters`` ``coefficient_counters``'s.
+    ``kernel_cls`` selects the pipeline. ``max_ctas`` limits its persistent grid size."""
     tokens, mult, hidden = residual.shape
     assert 0 < tokens <= MAX_TOKENS
     dev = residual.device

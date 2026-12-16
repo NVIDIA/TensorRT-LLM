@@ -7,6 +7,7 @@ import os
 from collections import defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -4086,20 +4087,22 @@ def test_sm103_mhc_coef_v2(monkeypatch: pytest.MonkeyPatch) -> None:
     m = 1025
     monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
     module = _build_mhc(V41_REAL_HIDDEN_SIZE, single_pass=True)
-    assert module._tc_kernel(511) is tc
-    assert module._tc_kernel(512) is v2
-    assert module._tc_kernel(m) is v2
-    assert module._tc_kernel(2048) is v2
-    assert module._tc_kernel(2049) is tc
+    tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", tuner)
+    assert not module._use_tc_v2(511) and module._use_tc_v2(512)
+    assert module._use_tc_v2(2048) and not module._use_tc_v2(2049)
     with monkeypatch.context() as guard:
         guard.setenv("FORCE_DETERMINISTIC", "1")
-        assert module._tc_kernel(m) is tc
+        assert not module._use_tc_v2(m)
     with monkeypatch.context() as guard:
         guard.setattr(torch.cuda, "get_device_capability", lambda *args: (10, 0))
-        assert module._tc_kernel(m) is tc
-    with monkeypatch.context() as guard:
+        assert not module._use_tc_v2(m)
+    with autotune(), monkeypatch.context() as guard:
+        module.tune_split_coefficients(1024)
         guard.setattr(module, "replicated", True)
-        assert module._tc_kernel(m) is tc
+        assert not module._use_tc_v2(m)
+        module.tune_split_coefficients(2048)
+        assert not tuner.profiling_cache.get_specific_custom_op(v2._OP)
     assert module.coefficient_kernel_ready(m)
     assert module._tc_weight is not None and module._tc_counters is not None
     residual = _residual(m, V41_REAL_HIDDEN_SIZE)
@@ -4127,29 +4130,25 @@ def test_sm103_mhc_coef_v2(monkeypatch: pytest.MonkeyPatch) -> None:
     for cap, deferred in ((32, False), (64, False), (64, True)):
         actual = v2.mhc_coefficients_tc_v2(*args, max_ctas=cap, deferred_sinkhorn=deferred)
         for got, want in zip(actual, expected):
-            assert torch.equal(got, want)
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
 
-    tuner = AutoTuner()
-    monkeypatch.setattr(AutoTuner, "_instance", tuner)
-    # The decoder tunes without multi-stream, then warms and captures split boundaries.
+    # A partial cache can hit the first bucket while a later bucket still needs profiling.
+    cache = tuner.profiling_cache
     with with_multi_stream(False), autotune():
         module.tune_split_coefficients(2048)
-    entries = tuner.profiling_cache.get_specific_custom_op("mhc_coef_tc_v2::max_ctas")
-    assert {key[3][0][0] for key in entries} == {1152, 1536, 2048}
-    assert all(tactic in (32, 64) for _, tactic, _ in entries.values())
+        entries = cache.get_specific_custom_op(v2._OP)
+        keys = {key[3][0][0]: key for key in entries}
+        assert set(keys) == {1152, 1536, 2048}
+        cache.drop_entry(keys[1536])
+        module.tune_split_coefficients(2048)
+        assert keys[1536] in cache.get_specific_custom_op(v2._OP)
 
-    # Force a non-default cache hit. Both caps produce identical coefficients, so checking
-    # the outputs alone cannot distinguish a hit from the 64-CTA fallback.
-    key = next(key for key in entries if key[3][0][0] == 1152)
-    tuner.profiling_cache[key] = (0, 32, entries[key][2])
-    launches = []
-    launch = v2.mhc_coefficients_tc_v2
-
-    def record_launch(*args, **kwargs):
-        launches.append(kwargs["max_ctas"])
-        return launch(*args, **kwargs)
-
-    monkeypatch.setattr(v2, "mhc_coefficients_tc_v2", record_launch)
+    # Force a non-default hit. Equal outputs alone cannot distinguish a cache miss.
+    key = keys[1152]
+    cache[key] = (0, 32, entries[key][2])
+    launch = tc.mhc_coefficients_tc
+    recorded = Mock(wraps=launch)
+    monkeypatch.setattr(tc, "mhc_coefficients_tc", recorded)
     graph = torch.cuda.CUDAGraph()
     with with_multi_stream(True):
         module.lagged_coefficients(residual)
@@ -4160,21 +4159,19 @@ def test_sm103_mhc_coef_v2(monkeypatch: pytest.MonkeyPatch) -> None:
                 cold.setattr(tc, "_COMPILED", tc._COMPILED - {fused})
                 assert not module.coefficient_kernel_ready(m)
                 with pytest.raises(RuntimeError, match="Warm up mHC coefficients"):
-                    launch(*args)
+                    v2.mhc_coefficients_tc_v2(*args)
             with monkeypatch.context() as partial:
                 partial.setattr(v2.mhc_boundary, "_COMPILED", set())
                 assert module.coefficient_kernel_ready(m)
                 with pytest.raises(RuntimeError, match="Warm up mHC coefficients"):
-                    launch(*args, deferred_sinkhorn=True)
-            deferred_outputs = launch(*args, deferred_sinkhorn=True)
+                    v2.mhc_coefficients_tc_v2(*args, deferred_sinkhorn=True)
+            deferred_outputs = v2.mhc_coefficients_tc_v2(*args, deferred_sinkhorn=True)
             outputs = module.lagged_coefficients(residual, release_after_wait=True)
-    assert launches == [32, 32]
+    assert [call.kwargs["max_ctas"] for call in recorded.call_args_list] == [32, 64, 32]
     for _ in range(2):
         residual.normal_()
         graph.replay()
-        for got, deferred_got, want in zip(
-            outputs, deferred_outputs, tc.mhc_coefficients_tc(*args)
-        ):
+        for got, deferred_got, want in zip(outputs, deferred_outputs, launch(*args)):
             assert torch.equal(got.view_as(want), want)
             assert torch.equal(deferred_got, want)
         assert not module._tc_counters.any()

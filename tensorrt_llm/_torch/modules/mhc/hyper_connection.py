@@ -6,7 +6,6 @@
 import functools
 import os
 from dataclasses import dataclass
-from types import ModuleType
 from typing import TYPE_CHECKING, Callable, Optional, Union
 
 if TYPE_CHECKING:
@@ -663,28 +662,25 @@ class mHC(nn.Module):
             layer_input.view(*outer_shape, self.hidden_size),
         )
 
-    def _tc_kernel(self, num_tokens: int) -> ModuleType:
-        """Select the same tcgen05 specialization for capture readiness and launch."""
-        from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
+    def _use_tc_v2(self, num_tokens: int) -> bool:
+        """Select the same pipeline for capture readiness and launch."""
+        from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc_v2 as v2
 
-        if (
+        from .mhc_lowm import mhc_split_enabled
+
+        return (
             not self.replicated
-            and TC_MIN_ROWS <= num_tokens <= 2048
-            and self.mult == 4
+            and TC_MIN_ROWS <= num_tokens <= v2.TUNING_BUCKETS[-1]
             and self.fn.dtype == torch.float32
             and self.fn.is_cuda
             and self.fn.device.index == torch.cuda.current_device()
             and torch.cuda.get_device_capability() == (10, 3)
-            and os.getenv("FORCE_DETERMINISTIC", "0") != "1"
-        ):
-            from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc_v2 as v2
-
-            if v2.MhcCoefficientTcV2Kernel.supports(self.hidden_size):
-                return v2
-        return tc
+            and mhc_split_enabled(num_tokens, self.hidden_size, self.mult, mega_mhc=False)
+            and v2.MhcCoefficientTcV2Kernel.supports(self.hidden_size)
+        )
 
     def tune_split_coefficients(self, max_tokens: int) -> None:
-        """Profile the grid caps during native warmup, before multi-stream graph capture."""
+        """Profile grid caps if the largest decode graph (``max_tokens`` rows) can use both."""
         if self._coeff_counters is None or self.replicated:
             return
         from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc_v2 as v2
@@ -692,7 +688,7 @@ class mHC(nn.Module):
         rows = v2.SINGLE_GRID_ROWS + 1
         if (
             max_tokens < rows
-            or self._tc_kernel(rows) is not v2
+            or not self._use_tc_v2(rows)
             or not self.coefficient_kernel_ready(rows)
         ):
             return
@@ -717,8 +713,17 @@ class mHC(nn.Module):
         if num_tokens >= _tc_min_rows():
             # Built in the warm-up that precedes capture at the same shape.
             if self._tc_weight is not None or (not capturing and self._build_tc_state()):
-                tc = self._tc_kernel(num_tokens)
-                return not capturing or tc.compiled(self.hidden_size, self.sinkhorn_iters)
+                if not capturing:
+                    return True
+                from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
+                from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc_v2 as v2
+
+                cls = (
+                    v2.MhcCoefficientTcV2Kernel
+                    if self._use_tc_v2(num_tokens)
+                    else tc.MhcCoefficientTcKernel
+                )
+                return tc.compiled(self.hidden_size, self.sinkhorn_iters, cls)
             if num_tokens > MMA_SYNC_MAX_TOKENS:
                 return False
         if self._coeff_counters is None:
@@ -889,8 +894,11 @@ class mHC(nn.Module):
         # Without the tcgen05 weight (another architecture or hidden size) these rows take the
         # mma.sync kernel up to MMA_SYNC_MAX_TOKENS rows, else the bigfuse path below.
         if self.tc_rows(m):
-            tc = self._tc_kernel(m)
-            pre, post, comb = tc.mhc_coefficients_tc(
+            from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
+            from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc_v2 as v2
+
+            launch = v2.mhc_coefficients_tc_v2 if self._use_tc_v2(m) else tc.mhc_coefficients_tc
+            pre, post, comb = launch(
                 residual.view(m, n, self.hidden_size),
                 self._tc_weight,
                 self.scale,

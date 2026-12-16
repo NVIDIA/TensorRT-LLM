@@ -33,10 +33,7 @@ class MhcCoefficientTcV2Kernel(tc.MhcCoefficientTcKernel):
     bk = 128
     stages = 5  # 44 KiB per stage, leaving space for barriers and mixer parameters.
 
-    @staticmethod
-    def supports(hidden: int) -> bool:
-        return hidden > 0 and (MULT * hidden) % (tc.SLICES * MhcCoefficientTcV2Kernel.bk) == 0
-
+    # Keep a distinct kernel object so the profiler name does not overwrite V1's name.
     @cute.kernel
     def kernel(
         self,
@@ -117,70 +114,9 @@ MhcCoefficientTcV2Kernel.kernel.set_name_prefix(
 )
 
 
-def compiled(hidden: int, sinkhorn_iters: int, deferred_sinkhorn: bool = False) -> bool:
-    """Check both launches before capturing the deferred variant."""
-    return tc.compiled(
-        hidden, 0 if deferred_sinkhorn else sinkhorn_iters, MhcCoefficientTcV2Kernel
-    ) and (not deferred_sinkhorn or ("sinkhorn", sinkhorn_iters) in mhc_boundary._COMPILED)
-
-
-def mhc_coefficients_tc_v2(
-    residual: torch.Tensor,
-    weight: torch.Tensor,
-    scale: torch.Tensor,
-    base: torch.Tensor,
-    rms_eps: float,
-    hc_eps: float,
-    sinkhorn_eps: float,
-    post_mult: float,
-    sinkhorn_iters: int,
-    counters: torch.Tensor,
-    *,
-    max_ctas: int = 64,
-    deferred_sinkhorn: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute coefficients from BF16 [M, 4, H] and the prepared TF32 weight [48, 4*H]."""
-    if (
-        not residual.is_cuda
-        or residual.device.index != torch.cuda.current_device()
-        or torch.cuda.get_device_capability(residual.device) != (10, 3)
-        or residual.dtype != torch.bfloat16
-        or residual.ndim != 3
-        or residual.shape[1] != MULT
-        or not residual.is_contiguous()
-        or not MhcCoefficientTcV2Kernel.supports(residual.shape[2])
-    ):
-        raise ValueError(
-            "Expected a contiguous BF16 [M, 4, H] residual on the current SM103 device"
-        )
-    hidden = residual.shape[2]
-    if max_ctas not in (32, 64):
-        raise ValueError("max_ctas must be 32 or 64")
-    if torch.cuda.is_current_stream_capturing() and not compiled(
-        hidden, sinkhorn_iters, deferred_sinkhorn
-    ):
-        raise RuntimeError("Warm up mHC coefficients before CUDA graph capture")
-    pre, post, comb = tc.mhc_coefficients_tc(
-        residual,
-        weight,
-        scale,
-        base,
-        rms_eps,
-        hc_eps,
-        sinkhorn_eps,
-        post_mult,
-        0 if deferred_sinkhorn else sinkhorn_iters,
-        counters,
-        kernel_cls=MhcCoefficientTcV2Kernel,
-        max_ctas=max_ctas,
-    )
-    if deferred_sinkhorn:
-        mhc_boundary.mhc_sinkhorn(comb, sinkhorn_eps, sinkhorn_iters)
-    return pre, post, comb
-
-
 # Four slices per tile. Both grids are identical through eight tiles.
-SINGLE_GRID_ROWS = 32 // tc.SLICES * tc.TILE
+CTA_CAPS = (32, 64)
+SINGLE_GRID_ROWS = min(CTA_CAPS) // tc.SLICES * tc.TILE
 TUNING_BUCKETS = (1152, 1536, 2048)
 _OP = "mhc_coef_tc_v2::max_ctas"
 _TUNING = TuningConfig(
@@ -189,7 +125,9 @@ _TUNING = TuningConfig(
             input_idx=0,
             dim_idx=0,
             gen_tuning_buckets=TUNING_BUCKETS,
-            map_to_tuning_buckets=lambda m: 1152 if m <= 1152 else 1536 if m <= 1536 else 2048,
+            map_to_tuning_buckets=lambda m: next(
+                (b for b in TUNING_BUCKETS if m <= b), TUNING_BUCKETS[-1]
+            ),
         ),
     ),
     # Attention-DP ranks can see different row counts. The decoder merges at the end of warmup.
@@ -211,13 +149,16 @@ class MhcCoefV2TunableRunner(TunableRunner):
     def get_valid_tactics(
         self, inputs: list[torch.Tensor], profile: OptimizationProfile, **kwargs
     ) -> list[int]:
-        return [32, 64]
+        return list(CTA_CAPS)
 
     def forward(
         self, inputs: list[torch.Tensor], *, tactic: int = -1, **kwargs
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         residual, weight, scale, base, counters = inputs
-        return mhc_coefficients_tc_v2(
+        cap = max(CTA_CAPS) if tactic == -1 else tactic
+        if cap not in CTA_CAPS:
+            raise ValueError(f"max_ctas must be one of {CTA_CAPS}")
+        pre, post, comb = tc.mhc_coefficients_tc(
             residual,
             weight,
             scale,
@@ -226,19 +167,17 @@ class MhcCoefV2TunableRunner(TunableRunner):
             kwargs["hc_eps"],
             kwargs["sinkhorn_eps"],
             kwargs["post_mult"],
-            self.sinkhorn_iters,
+            0 if self.deferred_sinkhorn else self.sinkhorn_iters,
             counters,
-            max_ctas=32 if tactic == 32 else 64,
-            deferred_sinkhorn=self.deferred_sinkhorn,
+            kernel_cls=MhcCoefficientTcV2Kernel,
+            max_ctas=cap,
         )
+        if self.deferred_sinkhorn:
+            mhc_boundary.mhc_sinkhorn(comb, kwargs["sinkhorn_eps"], self.sinkhorn_iters)
+        return pre, post, comb
 
 
-@functools.cache
-def _runner(hidden: int, sinkhorn_iters: int) -> MhcCoefV2TunableRunner:
-    return MhcCoefV2TunableRunner(hidden, sinkhorn_iters)
-
-
-def mhc_coefficients_tc(
+def mhc_coefficients_tc_v2(
     residual: torch.Tensor,
     weight: torch.Tensor,
     scale: torch.Tensor,
@@ -249,26 +188,50 @@ def mhc_coefficients_tc(
     post_mult: float,
     sinkhorn_iters: int,
     counters: torch.Tensor,
+    *,
+    max_ctas: int | None = None,
+    deferred_sinkhorn: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Choose a grid for the current split boundary. Never profile inside a CUDA graph."""
-    if residual.shape[0] <= SINGLE_GRID_ROWS:
-        return mhc_coefficients_tc_v2(
-            residual,
-            weight,
-            scale,
-            base,
-            rms_eps,
-            hc_eps,
-            sinkhorn_eps,
-            post_mult,
-            sinkhorn_iters,
-            counters,
+    """Compute coefficients from BF16 [M, 4, H] and the prepared TF32 weight [48, 4*H].
+
+    Set ``max_ctas`` to 32 or 64 to override automatic selection.
+    Set ``deferred_sinkhorn`` to normalize the combination matrix in a separate launch.
+    """
+    if (
+        not residual.is_cuda
+        or residual.device.index != torch.cuda.current_device()
+        or torch.cuda.get_device_capability(residual.device) != (10, 3)
+        or residual.dtype != torch.bfloat16
+        or residual.ndim != 3
+        or residual.shape[1] != MULT
+        or not residual.is_contiguous()
+        or not MhcCoefficientTcV2Kernel.supports(residual.shape[2])
+    ):
+        raise ValueError(
+            "Expected a contiguous BF16 [M, 4, H] residual on the current SM103 device"
         )
+    if max_ctas is not None and max_ctas not in CTA_CAPS:
+        raise ValueError(f"max_ctas must be one of {CTA_CAPS}")
+    hidden = residual.shape[2]
+    capturing = torch.cuda.is_current_stream_capturing()
+    if capturing and (
+        not tc.compiled(
+            hidden, 0 if deferred_sinkhorn else sinkhorn_iters, MhcCoefficientTcV2Kernel
+        )
+        or (deferred_sinkhorn and ("sinkhorn", sinkhorn_iters) not in mhc_boundary._COMPILED)
+    ):
+        raise RuntimeError("Warm up mHC coefficients before CUDA graph capture")
     inputs = [residual, weight, scale, base, counters]
-    runner = _runner(residual.shape[2], sinkhorn_iters)
+    runner = _runner(hidden, sinkhorn_iters, deferred_sinkhorn)
     kwargs = dict(rms_eps=rms_eps, hc_eps=hc_eps, sinkhorn_eps=sinkhorn_eps, post_mult=post_mult)
-    tuner = AutoTuner.get()
-    tactic = -1
-    if not (tuner.is_tuning_mode and torch.cuda.is_current_stream_capturing()):
-        _, tactic = tuner.choose_one(_OP, [runner], _TUNING, inputs, **kwargs)
+    tactic = -1 if max_ctas is None else max_ctas
+    if max_ctas is None and SINGLE_GRID_ROWS < residual.shape[0] <= TUNING_BUCKETS[-1]:
+        tuner = AutoTuner.get()
+        if not (tuner.is_tuning_mode and capturing):
+            _, tactic = tuner.choose_one(_OP, [runner], _TUNING, inputs, **kwargs)
     return runner(inputs, tactic=tactic, **kwargs)
+
+
+@functools.cache
+def _runner(hidden: int, iters: int, deferred: bool) -> MhcCoefV2TunableRunner:
+    return MhcCoefV2TunableRunner(hidden, iters, deferred)
