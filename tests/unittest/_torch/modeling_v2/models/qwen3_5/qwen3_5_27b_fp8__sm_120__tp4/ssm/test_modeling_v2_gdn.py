@@ -57,6 +57,21 @@ def test_gating_matches_reference():
     )
 
 
+def test_gating_reads_a_row_strided_input():
+    """``a`` is a column slice of a wider projection: the rows are not packed. Padding columns hold other values."""
+    d = _make(0, (37,), 4, 12, 128, 128)
+    wide = torch.full((37, 12 + 20), 7.0, device=DEV, dtype=torch.bfloat16)
+    wide[:, :12] = d["a"]
+    a = wide[:, :12]
+    assert a.stride(0) == 32 and not a.is_contiguous()
+    torch.testing.assert_close(
+        gdn_gating(d["A_log"], a, d["dt_bias"]).double(),
+        gdn_gating_reference(d["A_log"], d["a"], d["dt_bias"]),
+        rtol=1e-4,
+        atol=1e-5,
+    )
+
+
 def test_gating_keeps_the_negative_softplus_tail():
     """1 + exp(-20) rounds to 1 in fp32, which a naive log(1 + exp(x)) turns into no decay at all."""
     d = _make(0, (4,), 4, 12, 128, 128)
@@ -97,6 +112,27 @@ def test_decode_matches_reference(cell):
     want_o, want_pool = gdn_decode.reference(*args, d["pool"], idx)
     pool = d["pool"].clone()
     got_o = gdn_decode(*args, pool, idx)
+    torch.testing.assert_close(got_o.double(), want_o, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(pool.double(), want_pool, rtol=1e-3, atol=1e-3)
+
+
+def test_decode_reads_q_k_v_views_of_a_packed_projection():
+    """Two requests, one token each: q, k and v are views of one packed ``[rows, 2 * H * K + HV * V]`` tensor, as
+    the model passes them. The token stride is the packed row width, not the head width."""
+    h, hv, kd, vd = 4, 12, 128, 128
+    d = _make(3, (2, 1), h, hv, kd, vd)
+    gen = torch.Generator(device=DEV).manual_seed(11)
+    packed = torch.randn(2, 2 * h * kd + hv * vd, generator=gen, device=DEV).to(torch.bfloat16)
+    q, k, v = torch.split(packed, [h * kd, h * kd, hv * vd], 1)
+    q, k, v = q.reshape(2, 1, h, kd), k.reshape(2, 1, h, kd), v.reshape(2, 1, hv, vd)
+    assert q.stride(0) == packed.stride(0) and not q.is_contiguous()
+    idx = torch.tensor([6, 1], dtype=torch.int32, device=DEV)
+    want_o, want_pool = gdn_decode.reference(
+        d["A_log"], d["a"], d["dt_bias"], q.contiguous(), k.contiguous(), v.contiguous(), d["b"],
+        d["pool"], idx,
+    )  # fmt: skip
+    pool = d["pool"].clone()
+    got_o = gdn_decode(d["A_log"], d["a"], d["dt_bias"], q, k, v, d["b"], pool, idx)
     torch.testing.assert_close(got_o.double(), want_o, rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(pool.double(), want_pool, rtol=1e-3, atol=1e-3)
 
