@@ -534,9 +534,11 @@ def test_visualgen_ops_select_only_importing_families(module):
             "unittest/_torch/visual_gen/modeling_v2/catalog/gemm/test_bf16_gemm_quack.py"
         )
     assert catalog_consumers <= selected
+    # A pytest node ID selects a case from the same registered consumer file.
+    selected_files = {path.partition("::")[0] for path in selected}
     assert all(
         path == unit or path.startswith((unit + "/", "visual_gen/modeling_v2/minimax_h3/"))
-        for path in selected - catalog_consumers - {contracts}
+        for path in selected_files - catalog_consumers - {contracts}
     )
 
 
