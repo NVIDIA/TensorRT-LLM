@@ -385,14 +385,20 @@ public:
     //!
     //! When \p bestEfforts is true, ACTIVE KvCaches are allowed: no HELD or LOCKED page is ever
     //! relocated. The requested \p quota is quantized downward to the level's allocation
-    //! granularity (per domain when localized) so shrinking reclaims at least the requested
-    //! reduction and repeated unaligned calls stay idempotent. Shrinking reclaims only tail free
-    //! slots and DROPPABLE pages above the highest immovable slot (respecting min-slot constraints
-    //! and any optional hot-level \p minBatchConstraints floor), discarding those tail DROPPABLE
-    //! pages by slot position regardless of retention priority, without offloading them to colder
-    //! tiers, and erasing any retained disk copies for destroyed pages. Committed chains whose
-    //! block or subtree spans another cache level, pool group, or locality domain are kept intact,
-    //! and host-backed pools only shrink at existing CUDA registration chunk boundaries.
+    //! granularity (per domain when localized); rounding down keeps the target at or below the
+    //! request and gives repeated unaligned calls the same target, but does not make the shrink
+    //! reach that target or make a repeat a no-op. Per locality domain, each call splits that
+    //! domain's equal share of the request by the domain's current pool-group ratio, with floors
+    //! (min-slot constraints and any optional hot-level \p minBatchConstraints) taken off the top.
+    //! Shrinking reclaims only tail free slots and DROPPABLE pages above the highest immovable
+    //! slot, discarding those tail DROPPABLE pages by slot position regardless of retention
+    //! priority, without offloading them to colder tiers, and erasing any retained disk copies for
+    //! destroyed pages. A group that cannot shrink to its share (a HELD or LOCKED tail slot, a
+    //! live host registration, or a committed chain that spans another level, pool group, or
+    //! locality domain or has descendants below the cut) keeps the excess for that call, and no
+    //! other group or domain takes it over; a repeated call re-splits by the new ratio and cuts
+    //! again (the other groups down to their floors, and the held group once it is free). Host-
+    //! backed pools shrink only at existing CUDA registration chunk boundaries.
     //!
     //! Expanding grows tail backing without relocating pages, stepping down on allocation failure
     //! and zeroing newly exposed GPU slots before publishing them. A partial restore scales saved

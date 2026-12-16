@@ -445,9 +445,11 @@ physically duplicate the whole prompt; ownership splits at the prompt tail:
   becomes a byte ratio that splits the GPU quota above the constraint floors in
   `mHotMinSlots`. `CacheLevelStorage::ratioToSlotCountList` does this at
   construction, in `adjustCacheLevel()` (`resize(bestEfforts=false)`/`adjust()`),
-  in `adjustCacheLevelBestEfforts()` (`resize(bestEfforts=true)`, non-relocating
-  tail shrink/grow while `ACTIVE` caches exist) and for tuner
-  targets (`constrainPoolGroupRatio()`). A region with
+  and for tuner targets (`constrainPoolGroupRatio()`);
+  `adjustCacheLevelBestEfforts()` (`resize(bestEfforts=true)`, non-relocating
+  tail shrink/grow while `ACTIVE` caches exist) also calls
+  `ratioToSlotCountList`, splitting each locality domain's equal share by that
+  domain's current pool-group byte ratio rather than demand ratio. A region with
   `RegionConfig::fixedSlotCount` instead gets a pool group of its own with
   exactly that many slots (`StorageConfig::fixedSlotCounts`). All four call
   sites take fixed groups out of the quota first and split the rest by ratio;
