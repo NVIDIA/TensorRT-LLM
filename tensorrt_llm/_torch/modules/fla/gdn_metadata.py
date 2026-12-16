@@ -92,9 +92,11 @@ class GDNMambaMetadata(Mamba2Metadata):
         # Triton specializes context and generation counts on ==1, %16==0 and other.
         tokens_per_gen = 1 + max_total_draft_tokens
         gen_odd = 2 if (2 * tokens_per_gen) % 16 else 3
+        # All ranks must have room for at least one prefill token after 16 generation requests.
+        mixed_tokens = max(num_tokens, 16 * tokens_per_gen + 1)
         shapes = [
             MambaWarmupShape(num_tokens - 4, 0),
-            MambaWarmupShape(num_tokens, 16),
+            MambaWarmupShape(mixed_tokens, 16, check_budget=True),
             MambaWarmupShape(num_tokens - 4, 2),
             MambaWarmupShape(1, 0),
         ]
