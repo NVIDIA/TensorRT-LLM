@@ -80,10 +80,16 @@ _X264_PRESETS = (
     "placebo",
 )
 
-# libx264's bitstream depends on its thread count, and by default it derives that count from the
-# CPUs the process may use. A fixed count makes the bytes independent of those CPUs, for a given
-# ffmpeg build and settings.
-_X264_THREADS = 8
+
+def _x264_threads(height: int) -> int:
+    """libx264 thread count from the frame height alone.
+
+    libx264's bitstream depends on its thread count, and by default it takes that count from the
+    CPUs the process may use, capped at this value. Passing the cap itself makes the bytes
+    independent of those CPUs, for a given ffmpeg build and settings, and equal to the default on a
+    host with enough CPUs.
+    """
+    return max(1, (height + 15) // 16 // 2)
 
 
 def _x264_preset() -> str:
@@ -523,7 +529,7 @@ class _FfmpegCliEncoder(_VideoEncoder):
             "-crf",
             "23",
             "-threads:v",
-            str(_X264_THREADS),
+            str(_x264_threads(height)),
             *audio_output_args,
             output_path,
         ]
