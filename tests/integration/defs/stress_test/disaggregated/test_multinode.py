@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING
 import pytest
 import yaml
 from defs.common import enforce_aiperf_error_rate
-from defs.conftest import skip_pre_blackwell, skip_x86
+from defs.conftest import skip_no_sm100f, skip_pre_blackwell, skip_x86
 from defs.deepseek_v41_serving import baseline_env, model_kwargs
 from multinode_utils import (
     check_peer,
@@ -51,6 +51,7 @@ from multinode_utils import (
 if TYPE_CHECKING:
     from openai_server import RemoteDisaggOpenAIServer, RemoteOpenAIServer
 
+    from tensorrt_llm.evaluate.lm_eval import LmEvalEvaluator
     from tensorrt_llm.llmapi import SamplingParams
 
 __extra_import_path__ = ["~/tests/unittest/llmapi/apps"]
@@ -95,13 +96,22 @@ class _Workload:
 @dataclass(frozen=True)
 class _AccuracyConfig:
     model_name: str
+    ref_accuracy: float
     request_count: int = 1319
     max_retries: int = 0
-    quant_algo: str | None = None
+    threshold: float | None = None
     scores_filter: str | None = None
     min_acceptance_length: float | None = None
+    apply_chat_template: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.apply_chat_template) is not bool:
+            raise ValueError("Accuracy apply_chat_template must be boolean")
+        for name, value in (("ref_accuracy", self.ref_accuracy), ("threshold", self.threshold)):
+            if name == "threshold" and value is None:
+                continue
+            if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 100:
+                raise ValueError(f"Accuracy {name} must be a finite percentage between 0 and 100")
         if type(self.request_count) is not int or self.request_count <= 0:
             raise ValueError("Accuracy request_count must be a positive integer")
         if type(self.max_retries) is not int or self.max_retries < 0:
@@ -212,9 +222,12 @@ def _worker_config(config: _StressConfig, generation: bool) -> dict[str, object]
     elif config.model == "DeepSeek-V4.1-Flash-NVFP4":
         baseline = model_kwargs()
     else:
-        raise ValueError(f"Unsupported stress model: {config.model}")
+        baseline = {}
     common = deepcopy(config.worker_config)
-    common["kv_cache_config"] = {**baseline["kv_cache_config"], **common["kv_cache_config"]}
+    common["kv_cache_config"] = {
+        **baseline.get("kv_cache_config", {}),
+        **common["kv_cache_config"],
+    }
     return deepcopy({**baseline, **common, **overrides})
 
 
@@ -233,15 +246,11 @@ def _worker_env(config: _StressConfig) -> dict[str, str]:
     return env
 
 
-def _check_aiperf_request_counts(
-    artifacts: Path, min_cancelled_requests: int | None, min_successful_requests: int = 0
-) -> None:
-    """Require cancellation and successful-generation coverage from a validated export."""
-    min_cancelled_requests = min_cancelled_requests or 0
-    if min_cancelled_requests < 0 or min_successful_requests < 0:
-        raise ValueError("Request count minima must be nonnegative")
-    if min_cancelled_requests == 0 and min_successful_requests == 0:
-        return
+def _check_aiperf_request_counts(artifacts: Path, workload: _Workload) -> None:
+    """Require a complete export and enforce cancellation and success minima."""
+    min_cancelled_requests = workload.min_cancelled_requests or 0
+    min_successful_requests = workload.min_successful_requests
+    total = 0
     cancelled = 0
     successful = 0
     with (artifacts / "profile_export.jsonl").open(errors="replace") as stream:
@@ -252,6 +261,7 @@ def _check_aiperf_request_counts(
                 continue
             if not isinstance(record, dict) or ("metrics" not in record and "error" not in record):
                 continue
+            total += 1
             error = record.get("error") or {}
             metadata = record.get("metadata") or {}
             if (
@@ -262,6 +272,9 @@ def _check_aiperf_request_counts(
                 cancelled += 1
             elif not error:
                 successful += 1
+    assert total == workload.request_count, (
+        f"aiperf recorded {total} requests; expected exactly {workload.request_count}."
+    )
     assert cancelled >= min_cancelled_requests, (
         f"aiperf recorded {cancelled} cancelled requests; "
         f"at least {min_cancelled_requests} were required."
@@ -326,11 +339,12 @@ class _Cluster:
 
 
 def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
-    from defs.accuracy.accuracy_core import GSM8K
+    from typing import cast
+
+    from defs.accuracy.accuracy_core import GSM8K, HypothesisTestingParams
     from openai import OpenAI
 
     from tensorrt_llm.llmapi import SamplingParams
-    from tensorrt_llm.llmapi.llm_args import LlmArgs
     from tensorrt_llm.tokenizer import load_custom_tokenizer, load_hf_tokenizer
 
     config = cluster.config.accuracy
@@ -343,9 +357,6 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
         else load_hf_tokenizer(cluster.model_path)
     )
     assert tokenizer is not None
-    args = LlmArgs(model=cluster.model_path, speculative_config=worker.get("speculative_config"))
-    args.quant_config.quant_algo = config.quant_algo
-    args.quant_config.kv_cache_quant_algo = "FP8"
     deadline = time.monotonic() + cluster.budget.timeout("accuracy")
     with (
         pytest.MonkeyPatch.context() as monkeypatch,
@@ -361,9 +372,12 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
         pool = ThreadPoolExecutor(max_workers=workload.concurrency)
         generation_stats: list[tuple[int, int]] = []
         non_speculative_stats: list[tuple[int, int]] = []
+        finish_reasons: list[str] = []
         submitted = 0
 
-        def complete(prompt: str, sampling_params: "SamplingParams") -> SimpleNamespace:
+        def complete(
+            prompt: str, sampling_params: "SamplingParams", prompt_tokens: int
+        ) -> SimpleNamespace:
             cluster.check()
             remaining = deadline - time.monotonic()
             if remaining <= 10:
@@ -387,10 +401,8 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
             assert len(response.choices) == 1
             choice = response.choices[0]
             assert choice.finish_reason in ("stop", "length"), choice
+            finish_reasons.append(choice.finish_reason)
             assert response.usage is not None
-            prompt_tokens = len(
-                tokenizer.encode(prompt, add_special_tokens=sampling_params.add_special_tokens)
-            )
             assert response.usage.prompt_tokens == min(prompt_tokens, workload.input_len_mean)
             assert 0 < response.usage.completion_tokens <= workload.output_len_mean
             if config.min_acceptance_length is not None:
@@ -416,7 +428,10 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
             nonlocal submitted
             assert not streaming
             submitted += 1
-            future = pool.submit(complete, prompt, sampling_params)
+            prompt_tokens = len(
+                tokenizer.encode(prompt, add_special_tokens=sampling_params.add_special_tokens)
+            )
+            future = pool.submit(complete, prompt, sampling_params, prompt_tokens)
 
             def result(timeout: float | None = None) -> SimpleNamespace:
                 remaining = deadline - time.monotonic()
@@ -431,10 +446,29 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
             task = GSM8K(config.model_name)
             task.NUM_SAMPLES = config.request_count
             task.EVALUATE_KWARGS = {**task.EVALUATE_KWARGS, "scores_filter": config.scores_filter}
-            evaluator = task.create_evaluator(
-                config.request_count,
-                dict(num_fewshot=5, log_samples=True, output_path=str(cluster.artifacts / "gsm8k")),
+            hypothesis = HypothesisTestingParams(
+                ref_accuracy=config.ref_accuracy,
+                threshold=config.threshold,
+                num_samples=config.request_count,
+                metric_name=task.METRIC_NAME,
+                alpha=task.ALPHA,
+                beta=task.BETA,
+                sigma=task.SIGMA,
+                higher_is_better=task.HIGHER_IS_BETTER,
             )
+            evaluator = cast(
+                "LmEvalEvaluator",
+                task.create_evaluator(
+                    config.request_count,
+                    dict(
+                        num_fewshot=5,
+                        log_samples=True,
+                        output_path=str(cluster.artifacts / "gsm8k"),
+                        apply_chat_template=config.apply_chat_template,
+                    ),
+                ),
+            )
+            assert evaluator.num_samples == config.request_count
             gsm8k_task = evaluator.task_dict["gsm8k"]
             gsm8k_task.set_config(
                 key="generation_kwargs",
@@ -443,25 +477,30 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
                     "max_gen_toks": workload.output_len_mean,
                 },
             )
-            score = task.evaluate(
-                SimpleNamespace(args=args, tokenizer=tokenizer, generate_async=generate_async),
+            score = evaluator.evaluate(
+                SimpleNamespace(tokenizer=tokenizer, generate_async=generate_async),
                 sampling_params=SamplingParams(
                     max_tokens=workload.output_len_mean,
                     truncate_prompt_tokens=workload.input_len_mean,
                     temperature=0,
                 ),
-                prepared_evaluator=evaluator,
+                streaming=False,
+                **task.EVALUATE_KWARGS,
             )
             assert submitted == config.request_count, (submitted, config.request_count)
+            assert len(finish_reasons) == submitted
             if time.monotonic() >= deadline:
                 raise TimeoutError("GSM8K evaluation exceeded its configured timeout")
             summary = dict(
                 score=score,
+                task="gsm8k",
+                apply_chat_template=config.apply_chat_template,
                 request_count=submitted,
                 concurrency=workload.concurrency,
                 max_batch_size=worker["max_batch_size"],
                 max_input_tokens=workload.input_len_mean,
                 max_output_tokens=workload.output_len_mean,
+                length_limited_requests=finish_reasons.count("length"),
             )
             if config.min_acceptance_length is not None:
                 evidence = generation_stats + non_speculative_stats
@@ -476,6 +515,9 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
                 assert acceptance_length >= config.min_acceptance_length, (
                     f"Acceptance length {acceptance_length:.3f} < {config.min_acceptance_length}"
                 )
+            print(hypothesis.report(score), flush=True)
+            hypothesis.assert_passing(score)
+            summary.update(ref_accuracy=config.ref_accuracy, threshold=hypothesis.threshold)
             (cluster.artifacts / "accuracy.json").write_text(json.dumps(summary, indent=2) + "\n")
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
@@ -646,9 +688,7 @@ def _run_stress_test(cluster: _Cluster) -> None:
         max_error_rate=workload.max_error_rate,
         expected_records=workload.request_count,
     )
-    _check_aiperf_request_counts(
-        artifacts, workload.min_cancelled_requests, workload.min_successful_requests
-    )
+    _check_aiperf_request_counts(artifacts, workload)
     cluster.check()
     cluster.check_logs()
     _check_accuracy(cluster, server.url)
@@ -680,5 +720,24 @@ def test_deepseek_v41_flash_1p1d_dep4(disagg_cluster: _Cluster) -> None:
 @pytest.mark.skip_less_device_memory(140000)
 def test_glm_53_flash_1p1d_dep4(disagg_cluster: _Cluster) -> None:
     """Stress GLM-5.3-Flash context and generation workers on separate nodes."""
+    _run_stress_test(disagg_cluster)
+    disagg_cluster.succeeded = True
+
+
+@pytest.mark.timeout(21600)
+@pytest.mark.skip_less_device(4)
+@pytest.mark.skip_less_device_memory(180000)
+def test_muse_spark_open_1p1d_tp4_ep4(disagg_cluster: _Cluster) -> None:
+    """Stress attention-TP Muse workers with V2 KV transfer and post-load GSM8K."""
+    _run_stress_test(disagg_cluster)
+    disagg_cluster.succeeded = True
+
+
+@pytest.mark.timeout(12000)
+@pytest.mark.skip_less_device(4)
+@pytest.mark.skip_less_device_memory(180000)
+@skip_no_sm100f
+def test_minimax_m31_flash_1p1d_dep4(disagg_cluster: _Cluster) -> None:
+    """QA stress coverage for the built-in MiniMax M3.1 Flash MSA path."""
     _run_stress_test(disagg_cluster)
     disagg_cluster.succeeded = True

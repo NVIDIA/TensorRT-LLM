@@ -139,6 +139,72 @@ The setting changes the values stored in the KV cache, so servers that exchange
 KV caches, such as the context and generation servers of a disaggregated
 deployment, must use the same one.
 
+#### MLA RoPE Mixing for Quantized KV Caches
+
+The RoPE part of an MLA key has 64 coordinates, and a few of them, the
+low-frequency pairs, carry most of each attention score. When the KV cache
+stores this part in FP8 (an FP8 KV cache, or the `fp8rope` records of an NVFP4
+KV cache), the rounding errors of these few coordinates add up instead of
+averaging out.
+
+`TRTLLM_MLA_ROPE_HADAMARD=1` makes the MLA RoPE kernels of the TRTLLM attention
+backend multiply the rotated RoPE part of every query head and of every key by
+one orthogonal matrix, an 8 × 8 Hadamard matrix scaled by 1/√8 over the
+coordinates {j, j + 8, …, j + 56}, before it is stored or quantized. In exact
+arithmetic the attention scores do not change, while the rounding error is
+spread over the head. A mixed value can reach √8 times the largest value of its
+group of eight, and the formats have fixed ranges: E4M3 clips above 448 (FP8 KV
+caches, FP8 queries and `fp8rope` records), and the `residual` layout loses
+precision or clips above `TRTLLM_NVFP4_MLA_KV_CACHE_AMAX` (100 by default). On
+GLM-5.3, the RoPE pair norms of the keys and queries of 8 agentic trajectories
+bound the mixed values at any position by 15 for K and 61 for Q (13 and 65
+without the mixing), well inside both ranges; other models have not been
+measured. The size and the format of the KV cache do not change. On
+GLM-5.3-NVFP4 with an NVFP4 `fp8rope` KV cache it cut the attention-output error
+from 13.6% to 10.2% (FP8 KV cache: 11.5% to 7.4%), for about 1.4 ns per token
+and layer in the context append kernel, about 0.1% of a prefill. The switch is
+experimental and off by default; a process reads it once, when the first MLA
+RoPE kernel or check needs it.
+
+It applies to MLA layers with a 512 + 64 latent (DeepSeek-V3 family, GLM-5) of
+the built-in model implementations on the TRTLLM attention backend, with BF16 or
+FP16 activations and a KV cache in the model's dtype or in FP8, or an NVFP4 KV
+cache with DSA sparse attention (`fp8rope` records or the `residual` layout).
+Layers without a RoPE part have nothing to mix and are left alone.
+
+Each Modeling V2 ModelCore decides for itself whether it follows the setting,
+and has to keep one RoPE basis across the prefill, decode and fallback kernels
+that share its KV cache. While the setting is on, the GLM-5.2/5.3-NVFP4 route
+declines the ModelCores that also apply the MLA RoPE with kernels of their own
+(the sm103 TP8 and TEP4 and the sm107 low-latency ones): `modeling_v2: auto`
+builds the built-in implementation instead, which can be slower, and `require`
+fails. The sm107 high-throughput ModelCore applies the MLA RoPE only with the
+kernels above and follows the setting. The routes of other models do not check
+the setting; with it, set `modeling_v2: "off"` to run their built-in
+implementation, which can be slower where a ModelCore is the default (such as
+Kimi K3) and which Kimi K3.1 does not have.
+
+In the built-in implementations, every other path that applies the RoPE of the
+target model's MLA layers fails with an error instead of running without the
+mixing: when the layer is built, the other attention backends (such as
+`VANILLA` and `FLASHINFER`), the `fp8_ds_mla` KV cache, the DeepSeek-V4 latent
+and dense FP4 MLA (an NVFP4 KV cache without sparse attention); when the model
+loads, a mixed-precision KV cache with DSA or DeepSeek-V4 sparse attention; and
+at their first call, the fused kv-norm and in-place MLA RoPE kernels and FP32
+activations. A draft model that applies the RoPE of its own queries and keys
+and keeps a KV cache of its own, such as the standalone MLA DSpark drafter of
+Kimi K3, is not affected: its cache stays unmixed.
+
+The setting changes the values stored in the KV cache, so servers that exchange
+KV caches, such as the context and generation servers of a disaggregated
+deployment, must use the same one; nothing checks this across servers. When
+changing this setting, use a fresh namespace for externally cached prefixes: a
+Mooncake pool, for example, can retain keys written before a restart, even when
+all live workers now use the same setting. For a Mooncake store, that is
+`kv_connector_config.mooncake_store.namespace`, or the `namespace` of the client
+configuration that an inherited `MOONCAKE_CONFIG_PATH` names, which takes
+precedence over it.
+
 #### NVFP4_PLUS MoE from MXFP4 Checkpoints
 
 On Rubin (SM107), the routed experts of an MXFP4 checkpoint can run as NVFP4_PLUS:
