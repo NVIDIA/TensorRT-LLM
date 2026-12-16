@@ -24,7 +24,10 @@ pytestmark = pytest.mark.skipif(get_sm_version() != 120, reason="certified on sm
 def test_tp_allreduce_four_ranks() -> None:
     if torch.cuda.device_count() < 4:
         pytest.skip("four visible GPUs are required")
-    env = dict(os.environ, CUDA_VISIBLE_DEVICES="0,1,2,3")
+    # Stay inside the caller's allocation: the first four inherited ids; 0-3 only when unrestricted.
+    inherited = [d for d in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if d.strip()]
+    devices = ",".join(inherited[:4]) if inherited else "0,1,2,3"
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES=devices)
     script = Path(__file__).resolve().parent / "_tp_allreduce_op_matrix.py"
     proc = subprocess.run(
         [sys.executable, str(script)], env=env, capture_output=True, text=True, timeout=1200

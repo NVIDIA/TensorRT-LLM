@@ -10,89 +10,24 @@ The mailbox (:class:`HostMailbox`) is built once after weight loading with
 :meth:`HostMailbox.create` and passed to every call of the op (:class:`HostMailboxAllReduce`).
 The op picks the kernel by the input's row count against ``mailbox.max_tokens``, fixed at load:
 up to that many rows the mailbox kernel runs, more rows run the mailbox's ``fallback`` (the
-caller's NCCL sum). A bounded poll that times out sets a device-side error flag (see
-:meth:`HostMailbox.has_error`) instead of silently returning stale data.
+caller's NCCL sum). A peer that does not publish within the bounded poll (``_MAX_SPIN``) makes the kernel
+``__trap()``: the CUDA context dies, the next synchronization on any stream raises, and the step fails
+instead of the forward consuming a stale partial sum. A lost collective is fatal for the group, so there is
+no flag to poll and no per-layer host synchronization: the check costs one predicted branch in the kernel.
 """
 
 import ctypes
 import mmap
 import os
 import uuid
+from pathlib import Path
 from typing import Callable, Optional, Sequence
 
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
-_CUDA_SRC = r"""
-#include <torch/extension.h>
-#include <ATen/cuda/CUDAContext.h>
-#include <cuda_bf16.h>
-#include <stdint.h>
-
-__device__ __forceinline__ uint2 ld_vol(const uint2* p) {
-  uint2 v;
-  asm volatile("ld.volatile.global.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p) : "memory");
-  return v; }
-__device__ __forceinline__ void st_vol(uint2* p, uint32_t a, uint32_t b) {
-  asm volatile("st.volatile.global.v2.u32 [%0], {%1,%2};" :: "l"(p), "r"(a), "r"(b) : "memory"); }
-__device__ __forceinline__ float2 unpack(uint32_t w) {
-  __nv_bfloat162 h = *reinterpret_cast<__nv_bfloat162*>(&w); return __bfloat1622float2(h); }
-__device__ __forceinline__ uint32_t pack(float a, float b) {
-  __nv_bfloat162 h = __floats2bfloat162_rn(a, b); return *reinterpret_cast<uint32_t*>(&h); }
-
-template <int W>
-__global__ void ar_kernel(const uint32_t* __restrict__ x, uint32_t* __restrict__ out, uint8_t* mail, int rank,
-                          int nwords, long slot_stride, long rank_stride, uint32_t* ctr, uint32_t* done,
-                          uint32_t* err, long max_spin) {
-  uint32_t seq = *((volatile uint32_t*)ctr) + 1;
-  int slot = seq % 3;
-  uint2* mine = (uint2*)(mail + rank * rank_stride + slot * slot_stride);
-  for (int w = blockIdx.x * blockDim.x + threadIdx.x; w < nwords; w += gridDim.x * blockDim.x) {
-    uint32_t v = x[w];
-    st_vol(mine + w, v, seq);
-    float2 acc = make_float2(0.f, 0.f);
-#pragma unroll
-    for (int p = 0; p < W; ++p) {
-      uint32_t pv;
-      if (p == rank) pv = v;
-      else {
-        const uint2* src = (const uint2*)(mail + p * rank_stride + slot * slot_stride) + w;
-        uint2 t = ld_vol(src);
-        long it = 0;
-        for (; t.y != seq && it < max_spin; ++it) t = ld_vol(src);
-        if (t.y != seq) atomicOr(err, 1u);
-        pv = t.x;
-      }
-      float2 f = unpack(pv); acc.x += f.x; acc.y += f.y;
-    }
-    out[w] = pack(acc.x, acc.y);
-  }
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    __threadfence();
-    uint32_t prev = atomicAdd(done, 1u);
-    if (prev == gridDim.x - 1) { *done = 0; __threadfence(); *((volatile uint32_t*)ctr) = seq; }
-  }
-}
-
-void host_ar(torch::Tensor x, torch::Tensor out, int64_t mail, int64_t rank, int64_t world, int64_t slot_stride,
-             int64_t rank_stride, torch::Tensor ctr, torch::Tensor done, torch::Tensor err, int64_t blocks,
-             int64_t max_spin) {
-  int nwords = x.numel() * 2 / 4;
-  auto s = at::cuda::getCurrentCUDAStream();
-  dim3 g(blocks), b(512);
-  TORCH_CHECK(world == 4, "host mailbox all-reduce supports TP4 only");
-  ar_kernel<4><<<g, b, 0, s>>>((const uint32_t*)x.data_ptr(), (uint32_t*)out.data_ptr(), (uint8_t*)mail, (int)rank,
-      nwords, slot_stride, rank_stride, (uint32_t*)ctr.data_ptr(), (uint32_t*)done.data_ptr(),
-      (uint32_t*)err.data_ptr(), (long)max_spin);
-}
-"""
-_CPP_SRC = (
-    "void host_ar(torch::Tensor x, torch::Tensor out, int64_t mail, int64_t rank, int64_t world, "
-    "int64_t slot_stride, int64_t rank_stride, torch::Tensor ctr, torch::Tensor done, "
-    "torch::Tensor err, int64_t blocks, int64_t max_spin);"
-)
+_CSRC = Path(__file__).resolve().parents[2] / "csrc"
 
 _MAX_SPIN = 100_000_000
 
@@ -164,8 +99,8 @@ class HostMailbox:
         self._buf = None
         self.mod = load_inline(
             f"v2_hostmail_ar_{self.rank}",
-            cpp_sources=_CPP_SRC,
-            cuda_sources=_CUDA_SRC,
+            cpp_sources=(_CSRC / "hostMailboxAllReduce.h").read_text(),
+            cuda_sources=(_CSRC / "hostMailboxAllReduce.cu").read_text(),
             functions=["host_ar"],
             extra_cuda_cflags=["-O3", "-arch=sm_120"],
             build_directory=self._build_dir(),
@@ -199,7 +134,6 @@ class HostMailbox:
             self._registered = True
             self.ctr = torch.zeros(1, dtype=torch.int32, device="cuda")
             self.done = torch.zeros(1, dtype=torch.int32, device="cuda")
-            self.err = torch.zeros(1, dtype=torch.int32, device="cuda")
         except BaseException:
             self.close()
             raise
@@ -216,10 +150,6 @@ class HostMailbox:
         d = os.path.join(os.path.expanduser("~"), ".cache", "trtllm_v2_hostmail_ar_build")
         os.makedirs(d, mode=0o700, exist_ok=True)
         return d
-
-    def has_error(self) -> bool:
-        """True if any poll timed out (synchronizes; call outside CUDA-graph capture)."""
-        return bool(self.err.item())
 
     def close(self) -> None:
         if getattr(self, "_registered", False):
@@ -255,7 +185,8 @@ class HostMailboxAllReduce(OpWrapper):
     size, every rank calling in the same order. Checked once by `is_supported` and `HostMailbox.create`.
 
     Numerics: fp32 sum in rank order, one BF16 rounding; NCCL's order differs, so results differ from it by
-    at most a few bf16 ulps. A timed-out poll sets `HostMailbox.has_error`.
+    at most a few bf16 ulps. A peer that misses the poll budget traps the kernel (the step fails; see the
+    module docstring), so a returned result is always a complete sum.
     """
 
     def __call__(self, x: torch.Tensor, mailbox: HostMailbox) -> torch.Tensor:
@@ -272,7 +203,6 @@ class HostMailboxAllReduce(OpWrapper):
             mailbox.rank_stride,
             mailbox.ctr,
             mailbox.done,
-            mailbox.err,
             mailbox.blocks,
             _MAX_SPIN,
         )

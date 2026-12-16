@@ -1,11 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""4-rank host-mailbox all-reduce op: its CELLS against NCCL and its own reference, the fallback
-above max_tokens, the guard."""
+"""4-rank host-mailbox all-reduce op: its CELLS against NCCL and its own reference, CUDA-graph replay,
+the fallbacks (above max_tokens, non-contiguous input), the guard, and the failure of a collective whose
+peer misses the poll budget."""
 
 import importlib
 import os
+import queue
 import socket
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -20,37 +23,40 @@ _MOD = (
 HIDDEN = 5120
 
 
+def _init_group(rank, port):
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+    torch.cuda.set_device(rank)
+    dist.init_process_group("nccl", rank=rank, world_size=4, device_id=torch.device("cuda", rank))
+    mod = importlib.import_module(_MOD)
+    mapping = SimpleNamespace(
+        tp_size=4,
+        tp_rank=rank,
+        pp_size=1,
+        cp_size=1,
+        world_size=4,
+        gpus_per_node=8,
+        node_rank=0,
+        enable_attention_dp=False,
+    )
+
+    def bcast(obj):
+        lst = [obj]
+        dist.broadcast_object_list(lst, src=0, device=torch.device("cuda", rank))
+        return lst[0]
+
+    def nccl_sum(x):
+        y = x.clone()
+        dist.all_reduce(y)
+        return y
+
+    box = mod.HostMailbox.create(mapping, HIDDEN, 16, 8, bcast, dist.barrier, nccl_sum)
+    return mod, mapping, box, nccl_sum
+
+
 def _worker(rank, port, q):
     try:
-        os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
-        torch.cuda.set_device(rank)
-        dist.init_process_group(
-            "nccl", rank=rank, world_size=4, device_id=torch.device("cuda", rank)
-        )
-        mod = importlib.import_module(_MOD)
-        mapping = SimpleNamespace(
-            tp_size=4,
-            tp_rank=rank,
-            pp_size=1,
-            cp_size=1,
-            world_size=4,
-            gpus_per_node=8,
-            node_rank=0,
-            enable_attention_dp=False,
-        )
-
-        def bcast(obj):
-            lst = [obj]
-            dist.broadcast_object_list(lst, src=0, device=torch.device("cuda", rank))
-            return lst[0]
-
-        def nccl_sum(x):
-            y = x.clone()
-            dist.all_reduce(y)
-            return y
-
+        mod, mapping, box, nccl_sum = _init_group(rank, port)
         op = mod.host_mailbox_allreduce
-        box = mod.HostMailbox.create(mapping, HIDDEN, 16, 8, bcast, dist.barrier, nccl_sum)
         g = torch.Generator(device="cuda").manual_seed(1234 + rank)
         max_err, results = 0.0, []
         sizes = [c.spec["rows"] for c in op.CELLS] + [2, 4, 8]
@@ -68,11 +74,41 @@ def _worker(rank, port, q):
             if n <= 16:
                 assert torch.equal(y, own), (n, (y.float() - own.float()).abs().max().item())
             results.append(y.float().sum().item())
-        assert not box.has_error()
         # bit-identical across ranks
         gathered = [None] * 4
         dist.all_gather_object(gathered, results)
         assert all(r == gathered[0] for r in gathered)
+
+        # CUDA-graph replay: the sequence counter lives on the device, so every replay is a new round
+        static_x = torch.zeros(1, HIDDEN, device="cuda", dtype=torch.bfloat16)
+        op(static_x, box)  # warm up outside capture
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            static_y = op(static_x, box)
+        for step in range(6):
+            static_x.copy_(torch.randn(1, HIDDEN, device="cuda", dtype=torch.bfloat16, generator=g))
+            graph.replay()
+            xs = [torch.empty_like(static_x) for _ in range(4)]
+            dist.all_gather(xs, static_x)
+            assert torch.equal(static_y, op.reference(xs, box)), f"graph replay {step}"
+
+        # a strided view of a wider tensor takes the fallback, never the flat-storage kernel
+        wide = torch.randn(2, HIDDEN + 1024, device="cuda", dtype=torch.bfloat16, generator=g)
+        view = wide[:, :HIDDEN]
+        assert not view.is_contiguous()
+        real_mod = box.mod
+
+        def _no_kernel(*a, **k):
+            raise AssertionError("the mailbox kernel ran on a non-contiguous input")
+
+        box.mod = SimpleNamespace(host_ar=_no_kernel)
+        try:
+            strided = op(view, box)
+        finally:
+            box.mod = real_mod
+        assert torch.equal(strided, nccl_sum(view))
+
         # the guard refuses a dtype the kernel would misread
         with pytest.raises(AssertionError, match="BF16"):
             op.is_valid(torch.zeros(2, HIDDEN, device="cuda", dtype=torch.float16), box)
@@ -91,24 +127,100 @@ def _worker(rank, port, q):
             dist.destroy_process_group()
 
 
-@pytest.mark.skipif(torch.cuda.device_count() < 4, reason="needs 4 GPUs")
-def test_host_mailbox_allreduce_matches_nccl():
-    if torch.cuda.get_device_capability() != (12, 0):
-        pytest.skip("SM120 only")
+_LATE_RANK = 3
+
+
+def _timeout_worker(rank, port, q):
+    """Rank 3 reaches the collective long after the poll budget the others run with."""
+    status = "unexpected"
+    try:
+        mod, _, box, _ = _init_group(rank, port)
+        mod._MAX_SPIN = 20_000  # a few tens of ms of polling instead of the production budget
+        x = torch.full((1, HIDDEN), float(rank + 1), device="cuda", dtype=torch.bfloat16)
+        dist.barrier()
+        if rank == _LATE_RANK:
+            time.sleep(5)
+        y = mod.host_mailbox_allreduce(x, box)
+        torch.cuda.synchronize()
+        status = f"completed sum={y.float().mean().item()}"
+    except BaseException as exc:  # noqa: BLE001 - the CUDA error is the expected outcome
+        status = f"raised {type(exc).__name__}: {exc}"
+    q.put((rank, status, 0.0))
+    q.close()
+    q.join_thread()
+    # The context of a trapped rank is dead and NCCL teardown would hang: leave without it.
+    os._exit(0)
+
+
+def _run_group(target):
+    """Run ``target`` on four spawned ranks; always terminate and join every worker, close the queue."""
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
     port = s.getsockname()[1]
     s.close()
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
-    procs = [ctx.Process(target=_worker, args=(r, port, q)) for r in range(4)]
-    for p in procs:
-        p.start()
-    res = [q.get(timeout=600) for _ in range(4)]
-    for p in procs:
-        p.join(60)
+    procs = [ctx.Process(target=target, args=(r, port, q)) for r in range(4)]
+    results, exitcodes = [], []
+    try:
+        for p in procs:
+            p.start()
+        deadline = time.monotonic() + 600
+        while len(results) < len(procs) and time.monotonic() < deadline:
+            try:
+                results.append(q.get(timeout=2))
+            except queue.Empty:
+                # A rank whose CUDA context trapped may be killed before it reports: stop waiting for it.
+                if not any(p.is_alive() for p in procs):
+                    break
+        for p in procs:
+            p.join(60)
+        reported = {r[0] for r in results}
+        for rank, p in enumerate(procs):
+            if rank not in reported:
+                results.append((rank, f"died without reporting (exit code {p.exitcode})", 0.0))
+    finally:
+        for p in procs:
+            if p.is_alive():
+                p.terminate()
+        for p in procs:
+            p.join(30)
+            if p.is_alive():
+                p.kill()
+                p.join()
+        q.close()
+        q.join_thread()
+        exitcodes = [p.exitcode for p in procs]
+    return sorted(results), exitcodes
+
+
+@pytest.mark.no_xdist
+@pytest.mark.skipif(torch.cuda.device_count() < 4, reason="needs 4 GPUs")
+def test_host_mailbox_allreduce_matches_nccl():
+    if torch.cuda.get_device_capability() != (12, 0):
+        pytest.skip("SM120 only")
+    res, exitcodes = _run_group(_worker)
     errs = [r for r in res if r[1]]
     assert not errs, errs[0][1]
+    assert exitcodes == [0, 0, 0, 0], exitcodes
     # bf16 sum of 4 values: rank-order fp32 sum vs NCCL differ by at most a couple of bf16 ulps
     assert max(r[2] for r in res) < 0.25, res
     print("max abs err vs NCCL:", max(r[2] for r in res))
+
+
+@pytest.mark.no_xdist
+@pytest.mark.skipif(torch.cuda.device_count() < 4, reason="needs 4 GPUs")
+def test_host_mailbox_allreduce_timeout_fails_the_step():
+    """A peer that misses the poll budget must fail the step on the waiting ranks, not feed a stale sum."""
+    if torch.cuda.get_device_capability() != (12, 0):
+        pytest.skip("SM120 only")
+    res, exitcodes = _run_group(_timeout_worker)
+    status = {r[0]: r[1] for r in res}
+    # Without the trap the waiting ranks would finish with a stale partial sum: none of them may complete.
+    for rank in range(4):
+        if rank != _LATE_RANK:
+            assert not status[rank].startswith("completed"), status
+            assert status[rank].startswith(("raised", "died")), status
+    # A rank whose context trapped may be aborted by NCCL's error watchdog on its way out (SIGABRT): the exit
+    # codes are not part of the contract here, only that every worker was reaped (`_run_group` joins them all).
+    assert all(code is not None for code in exitcodes), exitcodes
