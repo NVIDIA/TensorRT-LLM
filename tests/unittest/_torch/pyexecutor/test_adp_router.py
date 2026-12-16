@@ -3040,6 +3040,82 @@ class TestDefaultADPRouterGraphBucket:
         py_executor_mod.PyExecutor._create_adp_router(executor_stub, engine)
         assert captured == [expected_sizes]
 
+    @pytest.mark.parametrize(
+        ("has_config", "padding_enabled", "batch_sizes", "expected_reason"),
+        [
+            (False, True, [4, 8, 16], "cuda_graph_config is None"),
+            (True, False, [4, 8, 16], "cuda_graph_config.enable_padding is False"),
+            (True, True, [], "cuda_graph_batch_sizes is empty"),
+            (True, True, [4, 8, 16], None),
+        ],
+        ids=["config_none", "padding_off", "empty_sizes", "active_no_warning"],
+    )
+    def test_py_executor_warns_when_bucket_routing_requested_without_padded_graphs(
+        self, monkeypatch, has_config, padding_enabled, batch_sizes, expected_reason
+    ):
+        from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_mod
+
+        warnings: list[str] = []
+        monkeypatch.setattr(
+            py_executor_mod.ADPRouter, "create", staticmethod(lambda **_: SimpleNamespace())
+        )
+        monkeypatch.setattr(py_executor_mod.logger, "warning", warnings.append)
+
+        dist = _mock_dist(tp_size=2)
+        dist.rank = 0
+        executor_stub = SimpleNamespace(
+            dist=dist,
+            kv_cache_manager=None,
+            llm_args=SimpleNamespace(
+                attention_dp_config=AttentionDpConfig(enable_cuda_graph_bucket_routing=True)
+            ),
+            async_transfer_manager=None,
+        )
+        engine = SimpleNamespace(
+            enable_overlap_headroom=False,
+            cuda_graph_config=object() if has_config else None,
+            cuda_graph_padding_enabled=padding_enabled,
+            cuda_graph_batch_sizes=batch_sizes,
+            model=SimpleNamespace(),
+        )
+
+        py_executor_mod.PyExecutor._create_adp_router(executor_stub, engine)
+        if expected_reason is None:
+            assert warnings == []
+        else:
+            assert len(warnings) == 1
+            assert "enable_cuda_graph_bucket_routing" in warnings[0]
+            assert expected_reason in warnings[0]
+
+    def test_bucket_first_returns_to_smaller_shared_bucket_after_busiest_rank_completes(self):
+        """Keeping a second rank below the boundary lets the group drop from bucket 24 to 16."""
+        buckets = [8, 16, 24, 32]
+        dist = _mock_dist(tp_size=3)
+        states = [
+            RankState(rank=0, num_active_requests=16, num_active_tokens=1000),
+            RankState(rank=1, num_active_requests=15, num_active_tokens=50000),
+            RankState(rank=2, num_active_requests=17, num_active_tokens=100000),
+        ]
+        req = _gen_item(1, 2000)
+
+        bucket_router = DefaultADPRouter(dist=dist, cuda_graph_batch_sizes=buckets)
+        token_router = DefaultADPRouter(dist=dist, cuda_graph_batch_sizes=None)
+
+        bucket_assign, _ = bucket_router.route_requests(states, [req], max_num_active_requests=32)
+        token_assign, _ = token_router.route_requests(states, [req], max_num_active_requests=32)
+
+        bucket_counts = [states[r].num_active_requests + len(bucket_assign[r]) for r in range(3)]
+        token_counts = [states[r].num_active_requests + len(token_assign[r]) for r in range(3)]
+        assert bucket_counts == [16, 16, 17]
+        assert token_counts == [17, 15, 17]
+
+        # After rank 2 finishes one request, bucket-first drops to shared bucket 16 while
+        # token-first remains pinned at bucket 24 by rank 0.
+        bucket_counts[2] -= 1
+        token_counts[2] -= 1
+        assert bucket_router._graph_bucket(max(bucket_counts)) == 16
+        assert bucket_router._graph_bucket(max(token_counts)) == 24
+
 
 def test_moe_snapshot_rank_state_roundtrip_and_legacy_frame():
     """Transport each rank's counters, all of ``AdaptiveRuntime.counters`` (the last decision's keys

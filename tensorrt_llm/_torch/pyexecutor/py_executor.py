@@ -2216,14 +2216,30 @@ class PyExecutor:
         if kv_balanced_admission_planner is not None:
             router_hook_kwargs[
                 "kv_balanced_admission_planner"] = kv_balanced_admission_planner
+        attention_dp_config = self.llm_args.attention_dp_config
+        cuda_graph_batch_sizes = _resolve_adp_cuda_graph_batch_sizes(
+            model_engine)
+        if (attention_dp_config is not None
+                and attention_dp_config.enable_cuda_graph_bucket_routing
+                and cuda_graph_batch_sizes is None
+                and getattr(self.dist, "rank", 0) == 0):
+            if model_engine.cuda_graph_config is None:
+                reason = "cuda_graph_config is None"
+            elif not model_engine.cuda_graph_padding_enabled:
+                reason = "cuda_graph_config.enable_padding is False"
+            else:
+                reason = "cuda_graph_batch_sizes is empty"
+            logger.warning(
+                "attention_dp_config.enable_cuda_graph_bucket_routing is True "
+                f"but inactive ({reason}); falling back to token-first "
+                "attention-DP routing.")
         return ADPRouter.create(
             dist=self.dist,
             has_seq_slot_headroom=model_engine.enable_overlap_headroom,
             kv_cache_manager=self.kv_cache_manager,
-            attention_dp_config=self.llm_args.attention_dp_config,
+            attention_dp_config=attention_dp_config,
             async_transfer_manager=self.async_transfer_manager,
-            cuda_graph_batch_sizes=_resolve_adp_cuda_graph_batch_sizes(
-                model_engine),
+            cuda_graph_batch_sizes=cuda_graph_batch_sizes,
             **router_hook_kwargs,
         )
 
