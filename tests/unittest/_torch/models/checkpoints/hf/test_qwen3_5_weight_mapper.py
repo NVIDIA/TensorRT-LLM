@@ -151,6 +151,37 @@ def test_block_fp8_qkvz_preprocess_preserves_dense_scale_layout() -> None:
     torch.testing.assert_close(out[f"{module}.weight_scale_inv"], scale[[0, 4, 1, 5, 2, 6, 3, 7]])
 
 
+@pytest.mark.parametrize("projections", [("qkv", "z"), ("q", "k", "v", "z")])
+def test_block_fp8_split_qkvz_preserves_dense_rows(projections: tuple[str, ...]) -> None:
+    mapper = _make_mapper(QuantAlgo.FP8_BLOCK_SCALES, exclude_modules=["lm_head"])
+    config = mapper.config.pretrained_config
+    config.linear_key_head_dim = config.linear_value_head_dim = 128
+    # Dense order is Q0,Q1,K0,K1,V0..V3,Z0..Z3. Give each head a distinct
+    # row pattern and each 128x128 block its own scale before splitting.
+    weight = torch.arange(1, 13, dtype=torch.float32).repeat_interleave(128)
+    weight = weight[:, None].expand(-1, 256).clone()
+    weight[:, 0] = torch.arange(128).repeat(12) % 16
+    weight[:, 1] = torch.arange(128).repeat(12) // 16
+    scale = torch.arange(1, 25, dtype=torch.float32).view(12, 2)
+    expected = weight * scale.repeat_interleave(128, 0).repeat_interleave(128, 1)
+    weights = {}
+    start = 0
+    for name in projections:
+        end = start + {"qkv": 8, "q": 2, "k": 2, "v": 4, "z": 4}[name]
+        prefix = f"{_ATTN_PREFIX}.in_proj_{name}"
+        weights[f"{prefix}.weight"] = weight[start * 128 : end * 128].to(torch.float8_e4m3fn)
+        weights[f"{prefix}.weight_scale_inv"] = scale[start:end]
+        start = end
+
+    out = mapper.preprocess_weights(weights)
+    fused = out[f"{_ATTN_PREFIX}.in_proj_qkvz.weight"]
+    fused_scale = out[f"{_ATTN_PREFIX}.in_proj_qkvz.weight_scale_inv"]
+    assert fused.dtype == torch.float8_e4m3fn
+    torch.testing.assert_close(fused_scale, scale, rtol=0, atol=0)
+    actual = fused.float() * fused_scale.repeat_interleave(128, 0).repeat_interleave(128, 1)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 def _make_weights(full: bool = False) -> dict[str, torch.Tensor]:
     weights = {}
     for name, rows in [

@@ -581,6 +581,7 @@ def test_attention_dp_post_moe_chain_takes_the_norm_fold(monkeypatch, fold) -> N
         ),
         post_attention_layernorm=MagicMock(side_effect=lambda h, r: (h, r)),
         next_layer_layernorm=next_layer_norm,
+        _can_fuse_post_attention_block_quant=MagicMock(return_value=False),
         fusion_config=SimpleNamespace(PRE_MOE_FUSION=False, POST_MOE_FUSION=False),
         disable_attn_allreduce=True,
         mlp=MagicMock(side_effect=mlp_forward),
@@ -629,6 +630,7 @@ def _kept_rows_layer(rows, hidden, norm_fold=False):
         mixer_forward=MagicMock(side_effect=lambda pos, h, md, sm, lora, arp, **kw: h + 1),
         post_attention_layernorm=MagicMock(side_effect=lambda h, r: (h, r + h)),
         next_layer_layernorm=MagicMock(side_effect=lambda h, r: (h + r, r)),
+        _can_fuse_post_attention_block_quant=MagicMock(return_value=False),
         fusion_config=SimpleNamespace(PRE_MOE_FUSION=False, POST_MOE_FUSION=False),
         disable_attn_allreduce=True,
         mlp=mlp,
@@ -721,6 +723,68 @@ def test_mtp_forward_returns_the_kept_rows(monkeypatch, compact) -> None:
         assert out.shape == (rows, 4) and torch.equal(out[ids], expected)
         assert not out[[0, 2, 3]].any()
     assert attn_metadata.all_rank_num_tokens is target_rank_tokens
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the row gather is a Triton kernel")
+@torch.no_grad()
+def test_mtp_context_rows_preserve_next_draft_inputs() -> None:
+    """Run the worker's mixed prefill selection through MTP, including gather and scatter."""
+    from tensorrt_llm._torch.speculative.eagle3 import Eagle3OneModelWorker
+
+    worker = object.__new__(Eagle3OneModelWorker)
+    worker.is_mtp_eagle = True
+    worker._uses_external_shared_target_kv = False
+    worker.sa_enhancer = None
+    worker.spec_config = SimpleNamespace(num_capture_layers=0)
+    spec = SimpleNamespace(
+        is_layer_capture=lambda _: False,
+        all_rank_num_tokens=None,
+        all_rank_num_seqs=None,
+        batch_indices_cuda=torch.arange(3, device="cuda", dtype=torch.int32),
+    )
+    # Two prompts of length 5 and 3, then four verification rows for one generation.
+    md = SimpleNamespace(
+        num_contexts=2,
+        num_ctx_tokens=8,
+        seq_lens_cuda=torch.tensor([5, 3, 4], device="cuda", dtype=torch.int32),
+        all_rank_num_tokens=None,
+    )
+    model = _new_mtp()
+    layer, seen = _kept_rows_layer(12, 4)
+    model.layer_idx = 0
+    model.mapping = model.model_config.mapping
+    model.disable_attn_allreduce = True
+    model.fusion_config = layer.fusion_config
+    model.input_layernorm = nn.Identity()
+    model.mixer_forward = layer.mixer_forward
+    model.post_attention_layernorm = layer.post_attention_layernorm
+    model.next_layer_layernorm = layer.next_layer_layernorm
+    model.mlp = layer.mlp
+    model.fc = nn.Linear(8, 4, bias=False, device="cuda", dtype=torch.bfloat16)
+    draft = SimpleNamespace(
+        mtp_layers=[model], embed_tokens=nn.Embedding(12, 4, device="cuda", dtype=torch.bfloat16)
+    )
+    inputs = dict(
+        input_ids=torch.arange(12, device="cuda"),
+        position_ids=torch.arange(12, device="cuda"),
+        hidden_states=torch.randn(12, 4, device="cuda", dtype=torch.bfloat16),
+        attn_metadata=md,
+    )
+    full, _ = worker._run_draft_forward(draft, inputs, spec, 0)
+    assert seen["rows"] == 12
+    kept = worker._context_draft_kept_rows(inputs, spec, md, draft)
+    assert kept is not None and not kept.compact and kept.all_rank_counts is None
+    assert kept.ids.tolist() == [4, 7, 8, 9, 10, 11]
+    reduced, _ = worker._run_draft_forward(draft, dict(inputs, kept_rows=kept), spec, 0)
+    assert seen["rows"] == 6 and md.all_rank_num_tokens is None
+    assert torch.equal(reduced[kept.ids], full[kept.ids])
+    assert not reduced[[0, 1, 2, 3, 5, 6]].any()
+
+    # The generation request accepted two tokens. Its next input is row 9, not row 11.
+    accepted = torch.tensor([1, 1, 2], device="cuda", dtype=torch.int32)
+    gather = worker._step0_gather_ids(md.seq_lens_cuda, accepted, spec, 2, 1, 3, 8)
+    assert gather.tolist() == [4, 7, 9]
+    assert torch.equal(reduced[gather], full[gather])
 
 
 @pytest.mark.parametrize(
@@ -865,6 +929,7 @@ def test_standalone_norms_hand_over_their_fp8_copy(next_layer_reads_bf16) -> Non
         ),
         next_layer_layernorm=MagicMock(return_value=(Fp8NormOutput(next_fp8, next_bf16), residual)),
         next_layer_reads_bf16=next_layer_reads_bf16,
+        _can_fuse_post_attention_block_quant=MagicMock(return_value=False),
         fusion_config=SimpleNamespace(PRE_MOE_FUSION=False, POST_MOE_FUSION=False),
         disable_attn_allreduce=True,
         allreduce=MagicMock(),
@@ -915,6 +980,7 @@ def test_kept_rows_gather_the_fp8_copy_with_the_rows() -> None:
             return_value=(Fp8NormOutput(post_fp8, post_bf16), residual)
         ),
         next_layer_layernorm=None,
+        _can_fuse_post_attention_block_quant=MagicMock(return_value=False),
         fusion_config=SimpleNamespace(PRE_MOE_FUSION=False, POST_MOE_FUSION=False),
         disable_attn_allreduce=True,
         allreduce=MagicMock(),
