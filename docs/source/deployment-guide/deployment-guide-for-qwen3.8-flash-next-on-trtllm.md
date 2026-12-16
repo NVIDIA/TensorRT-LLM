@@ -151,11 +151,11 @@ Block reuse stays on only if `mamba_state_config` sets at least one snapshot pla
 trtllm-serve <model_path_or_hf_id> \
   --host 0.0.0.0 --port 8000 \
   --reasoning_parser qwen3_5 \
-  --tool_parser qwen3 \
+  --tool_parser qwen3_coder \
   --config ${EXTRA_LLM_API_FILE}
 ```
 
-The chat template pre-injects a `<think>` block, so reasoning starts at the beginning of the response and the `qwen3_5` reasoning parser applies. This architecture is not in the parser auto-detection table, so pass both parsers explicitly. Thinking is controlled per request through `chat_template_kwargs`, for example `{"chat_template_kwargs": {"enable_thinking": false}}` to answer directly, or `{"chat_template_kwargs": {"enable_thinking": true, "reasoning_effort": "xhigh"}}` for a longer trace.
+The chat template pre-injects a `<think>` block, so reasoning starts at the beginning of the response and the `qwen3_5` reasoning parser applies. The template asks for tool calls in the `<tool_call><function=...><parameter=...>` format, which the `qwen3_coder` tool parser handles. This architecture is not in the parser auto-detection table, so pass both parsers explicitly. Thinking is controlled per request through `chat_template_kwargs`, for example `{"chat_template_kwargs": {"enable_thinking": false}}` to answer directly, or `{"chat_template_kwargs": {"enable_thinking": true, "reasoning_effort": "xhigh"}}` for a longer trace.
 
 ### Disaggregated Serving
 
