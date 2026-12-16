@@ -218,12 +218,12 @@ def test_num_special_tokens_to_add_delegates_to_the_wrapped_tokenizer() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Kimi byte-level incremental whitespace streaming
+# Byte-level incremental whitespace streaming
 # ---------------------------------------------------------------------------
 
 
-class _KimiByteTokenizer(PreTrainedTokenizer):
-    """Tiny byte vocabulary mirroring Kimi's TikTokenTokenizer decoding contract."""
+class _ByteDecoderTokenizer(PreTrainedTokenizer):
+    """Tiny byte vocabulary whose ``byte_decoder`` preserves trailing whitespace."""
 
     def __init__(self) -> None:
         self.byte_decoder = {chr(i): i for i in range(256)}
@@ -252,8 +252,16 @@ class _KimiByteTokenizer(PreTrainedTokenizer):
         return bytes(self.byte_decoder[c] for c in "".join(tokens)).decode("utf-8", "replace")
 
 
-_KimiByteTokenizer.__name__ = "TikTokenTokenizer"
-_KimiByteTokenizer.__module__ = "tests.tokenization_kimi"
+class _NoByteDecoderTokenizer(_ByteDecoderTokenizer):
+    """Slow tokenizer without a ``byte_decoder`` mapping."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._bytes = self.byte_decoder
+        del self.byte_decoder
+
+    def convert_tokens_to_string(self, tokens: list[str]) -> str:
+        return bytes(self._bytes[c] for c in "".join(tokens)).decode("utf-8", "replace")
 
 
 @pytest.mark.parametrize("chunk_size", [1, 8])
@@ -261,8 +269,8 @@ _KimiByteTokenizer.__module__ = "tests.tokenization_kimi"
     "text",
     ["normal text", "\n \t  ", "中文🙂\n", 'key="   \n\t     ', "a\u00a0b\r\n", "e\u0301"],
 )
-def test_kimi_streaming_matches_prefix_decode_every_chunk(text: str, chunk_size: int) -> None:
-    tokenizer = TransformersTokenizer(_KimiByteTokenizer())
+def test_byte_level_streaming_matches_prefix_decode_every_chunk(text: str, chunk_size: int) -> None:
+    tokenizer = TransformersTokenizer(_ByteDecoderTokenizer())
     ids = tokenizer.encode(text, add_special_tokens=False)
     streamed = ""
     states = None
@@ -276,8 +284,8 @@ def test_kimi_streaming_matches_prefix_decode_every_chunk(text: str, chunk_size:
     assert streamed == tokenizer.decode(ids) == text
 
 
-def test_kimi_streaming_emits_long_whitespace_runs() -> None:
-    tokenizer = TransformersTokenizer(_KimiByteTokenizer())
+def test_byte_level_streaming_emits_long_whitespace_runs() -> None:
+    tokenizer = TransformersTokenizer(_ByteDecoderTokenizer())
     text = ""
     states = None
     for count in range(8, 20001, 8):
@@ -286,8 +294,8 @@ def test_kimi_streaming_emits_long_whitespace_runs() -> None:
     assert text == " " * (20000 * 16)
 
 
-def test_kimi_streaming_buffers_split_utf8_and_skips_special_tokens() -> None:
-    inner = _KimiByteTokenizer()
+def test_byte_level_streaming_buffers_split_utf8_and_skips_special_tokens() -> None:
+    inner = _ByteDecoderTokenizer()
     inner.add_special_tokens({"eos_token": "<eos>"})
     tokenizer = TransformersTokenizer(inner)
     text, states = tokenizer.decode_incrementally([32], skip_special_tokens=True)
@@ -307,21 +315,16 @@ def test_kimi_streaming_buffers_split_utf8_and_skips_special_tokens() -> None:
     assert text == " 中\ufffd"
 
 
-def test_kimi_streaming_holdback_guards() -> None:
-    # Different class name or different module defers whitespace.
-    other_name = type(
-        "OtherTokenizer", (_KimiByteTokenizer,), {"__module__": "tests.tokenization_kimi"}
-    )
-    other_mod = type("TikTokenTokenizer", (_KimiByteTokenizer,), {"__module__": "other.tokenizer"})
-    for cls in (other_name, other_mod):
-        tok = TransformersTokenizer(cls())
-        text, states = tok.decode_incrementally([32])
-        assert text == ""
-        text, _ = tok.decode_incrementally([ord("a")], text, states)
-        assert text == " a"
+def test_byte_level_streaming_holdback_guards() -> None:
+    # A tokenizer without a byte_decoder mapping still defers trailing whitespace.
+    tok_no_byte = TransformersTokenizer(_NoByteDecoderTokenizer())
+    text, states = tok_no_byte.decode_incrementally([32])
+    assert text == ""
+    text, _ = tok_no_byte.decode_incrementally([ord("a")], text, states)
+    assert text == " a"
 
     # clean_up_tokenization_spaces=True retains lookahead holdback.
-    tok = TransformersTokenizer(_KimiByteTokenizer())
+    tok = TransformersTokenizer(_ByteDecoderTokenizer())
     text, states = tok.decode_incrementally([ord("a")], clean_up_tokenization_spaces=True)
     text, states = tok.decode_incrementally(
         [ord(" ")], text, states, clean_up_tokenization_spaces=True

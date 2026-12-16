@@ -18,6 +18,7 @@ import functools
 import importlib
 import os
 import pickle  # nosec B403
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
@@ -471,10 +472,8 @@ class TransformersTokenizer(TokenizerBase):
     @functools.cached_property
     def keeps_trailing_whitespace(self) -> bool:
         """Whether this tokenizer's byte decoder preserves trailing whitespace across chunks."""
-        tok_type = type(self.tokenizer)
-        return (tok_type.__name__ == "TikTokenTokenizer"
-                and tok_type.__module__.endswith(".tokenization_kimi")
-                and hasattr(self.tokenizer, "byte_decoder"))
+        return isinstance(getattr(self.tokenizer, "byte_decoder", None),
+                          Mapping)
 
     @nvtx_range_debug("decode_incrementally")
     def decode_incrementally(
@@ -512,9 +511,6 @@ class TransformersTokenizer(TokenizerBase):
                 or stream_interval >= TLLM_STREAM_INTERVAL_THRESHOLD
                 or spaces_between_special_tokens is False
                 or not hasattr(self.tokenizer, "_tokenizer")):
-            extra = ({
-                "hold_trailing_whitespace": True
-            } if hold_trailing_whitespace else {})
             return self.trtllm_decode_incrementally(
                 token_ids,
                 prev_text,
@@ -523,7 +519,7 @@ class TransformersTokenizer(TokenizerBase):
                 skip_special_tokens=skip_special_tokens,
                 clean_up_tokenization_spaces=clean_up_tokenization_spaces,
                 spaces_between_special_tokens=spaces_between_special_tokens,
-                **extra)
+                hold_trailing_whitespace=hold_trailing_whitespace)
         else:
             return self.hf_decode_incrementally(
                 token_ids,
@@ -579,7 +575,7 @@ class TransformersTokenizer(TokenizerBase):
             spaces_between_special_tokens=spaces_between_special_tokens)
         if clean_up_tokenization_spaces is None:
             clean_up_tokenization_spaces = self.clean_up_tokenization_spaces
-        # Release trailing whitespace immediately for byte-level Kimi tokenizers
+        # Release trailing whitespace immediately for byte-level tokenizers
         # unless cleanup lookahead or a whitespace-prefixed stop string needs holdback.
         release_trailing_whitespace = (not hold_trailing_whitespace
                                        and not clean_up_tokenization_spaces
@@ -589,7 +585,7 @@ class TransformersTokenizer(TokenizerBase):
         compare_last = (last_new_text if release_trailing_whitespace else
                         last_new_text.rstrip())
         if not flush and (len(compare_curr) <= len(compare_last)
-                          or curr_new_text.endswith("�")):
+                          or curr_new_text.endswith("\ufffd")):
             return prev_text, {
                 'last_new_tokens': last_new_tokens,
                 'pending_tokens': pending_tokens

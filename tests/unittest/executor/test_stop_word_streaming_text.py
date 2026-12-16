@@ -206,11 +206,11 @@ def test_include_stop_str_in_output_keeps_stop_word(tokenizer):
     assert output.text == joined == "ข้อ ๑ ข้อ ๒"
 
 
-def test_kimi_streaming_holds_whitespace_for_whitespace_prefixed_stop_string():
+def test_byte_level_streaming_holds_whitespace_for_whitespace_prefixed_stop_string():
     """Whitespace-leading excluded stop strings must not leak their whitespace prefix in deltas."""
     from transformers import PreTrainedTokenizer
 
-    class _KimiStopTokenizer(PreTrainedTokenizer):
+    class _ByteStopTokenizer(PreTrainedTokenizer):
         def __init__(self) -> None:
             self.byte_decoder = {chr(i): i for i in range(256)}
             self.vocab = {0: "Hello", 1: "\n\n", 2: "User", 3: "!"}
@@ -236,20 +236,18 @@ def test_kimi_streaming_holds_whitespace_for_whitespace_prefixed_stop_string():
         def convert_tokens_to_string(self, tokens: list[str]) -> str:
             return "".join(tokens)
 
-    _KimiStopTokenizer.__name__ = "TikTokenTokenizer"
-    _KimiStopTokenizer.__module__ = "tests.tokenization_kimi"
-    kimi_tok = TransformersTokenizer(_KimiStopTokenizer())
+    byte_tok = TransformersTokenizer(_ByteStopTokenizer())
 
     # Excluded stop string starting with whitespace: "\n\n" is held until stop matches.
     params = _sampling_params("\n\nUser", [1, 2], include_stop_str_in_output=False)
-    output, joined = _run(kimi_tok, params, [[0], [1], [2]], tllm.FinishReason.STOP_WORDS)
+    output, joined = _run(byte_tok, params, [[0], [1], [2]], tllm.FinishReason.STOP_WORDS)
     assert output.text == "Hello"
     assert joined == "Hello"
 
     # Without a whitespace-leading stop string, "\n\n" is emitted immediately on its chunk.
     params_plain = SamplingParams()
     params_plain._stream_interval = 1
-    res = DetokenizedGenerationResultBase(0, params_plain, tokenizer=kimi_tok, streaming=True)
+    res = DetokenizedGenerationResultBase(0, params_plain, tokenizer=byte_tok, streaming=True)
     res._handle_response(_response([0], False, tllm.FinishReason.NOT_FINISHED))
     assert res.outputs[0].text_diff == "Hello"
     res._handle_response(_response([1], False, tllm.FinishReason.NOT_FINISHED))

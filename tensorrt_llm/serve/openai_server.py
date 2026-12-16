@@ -37,6 +37,7 @@ from fastapi.responses import (FileResponse, JSONResponse, Response,
 from pydantic import ValidationError
 from starlette.routing import Mount
 from transformers import AutoProcessor
+from typing_extensions import TypeIs
 
 from tensorrt_llm._startup import _StartupTimer
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
@@ -217,7 +218,7 @@ def _preprocess_in_conversation(
         return preprocess_fn()
 
 
-def _is_visual_gen_instance(obj) -> bool:
+def _is_visual_gen_instance(obj: object) -> TypeIs["VisualGen"]:
     """isinstance(obj, VisualGen) without importing the visual_gen tree.
 
     Probes the module that defines the class, not the (lazily loaded)
@@ -2663,6 +2664,7 @@ class OpenAIServer(_VideoRoutesMixin):
 
     async def openai_chat(self, request: ChatCompletionRequest,
                           raw_request: Request) -> Response:
+        assert not _is_visual_gen_instance(self.generator)
 
         def get_role() -> str:
             if request.add_generation_prompt:
@@ -2924,10 +2926,7 @@ class OpenAIServer(_VideoRoutesMixin):
                     elif request.tool_choice != "none":
                         # Strict-tools path: structural tags with triggered_tags
                         # semantics; the parser may supply a default for omitted strict.
-                        # VisualGenArgs does not define guided_decoding_backend.
-                        guided_backend = getattr(self.generator.args,
-                                                 "guided_decoding_backend",
-                                                 None)
+                        guided_backend = self.generator.args.guided_decoding_backend
                         parser_cls = ToolParserFactory.parsers.get(
                             self.tool_parser.lower())
                         if (parser_cls is not None

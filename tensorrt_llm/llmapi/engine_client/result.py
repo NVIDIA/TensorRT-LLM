@@ -1288,6 +1288,9 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
                     and getattr(tok_cls, 'trtllm_decode_incrementally', None)
                     is TransformersTokenizer.trtllm_decode_incrementally)
                 self.__dict__['_hold_trailing_whitespace'] = hold_trailing_ws
+            incremental_kwargs = ({
+                **kwargs, 'hold_trailing_whitespace': True
+            } if hold_trailing_ws else kwargs)
             for seq_idx, beam_output in enumerate(self._outputs):
                 output_key = id(beam_output)
                 if (not self.sampling_params.use_beam_search
@@ -1309,7 +1312,7 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
                                 flush=True,
                                 stream_interval=self.sampling_params.
                                 _stream_interval,
-                                **kwargs))
+                                **incremental_kwargs))
                     continue
                 # A stop word matched by token id is trimmed from token_ids in
                 # _handle_sequence. If some of its ids came in earlier streamed
@@ -1332,9 +1335,6 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
                     token_ids = token_ids[:-1]
                 previous_text = beam_output.text
                 if use_incremental:
-                    decode_extra = ({
-                        'hold_trailing_whitespace': True
-                    } if hold_trailing_ws else {})
                     beam_output.text, beam_output._incremental_states = self.tokenizer.decode_incrementally(
                         token_ids,
                         prev_text=beam_output.text,
@@ -1342,8 +1342,7 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
                         flush=(self._done
                                or beam_output.finish_reason is not None),
                         stream_interval=self.sampling_params._stream_interval,
-                        **decode_extra,
-                        **kwargs)
+                        **incremental_kwargs)
                     beam_output._text_append_only = True
                 else:
                     beam_output.text = self.tokenizer.decode(

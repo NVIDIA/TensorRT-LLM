@@ -601,7 +601,6 @@ class TestOpenAIChatIntegration:
             ("kimi_k3", "xgrammar", "none", None, False),
             ("kimi_k3", "llguidance", "auto", None, False),
             ("kimi_k3", None, "auto", None, False),
-            ("kimi_k3", "MISSING", "auto", None, False),
             ("qwen3", "xgrammar", "none", True, False),
         ],
         ids=[
@@ -609,7 +608,6 @@ class TestOpenAIChatIntegration:
             "kimi-xgrammar-none",
             "kimi-llguidance-auto",
             "kimi-none-backend-auto",
-            "kimi-missing-backend-attr",
             "qwen3-strict-none",
         ],
     )
@@ -623,14 +621,11 @@ class TestOpenAIChatIntegration:
         strict_val: bool | None,
         expect_tag: bool,
     ) -> None:
-        """Route-level guard: tool_choice='none' and non-xgrammar/missing backends skip strict tags."""
+        """Route-level guard: tool_choice='none' and non-xgrammar backends skip strict tags."""
         client, _events, rendered = chat_client
         server = client.app.state.server
         server.tool_parser = tool_parser
-        if backend == "MISSING":
-            delattr(server.generator.args, "guided_decoding_backend")
-        else:
-            server.generator.args.guided_decoding_backend = backend
+        server.generator.args.guided_decoding_backend = backend
         monkeypatch.setenv("TRTLLM_KIMI_K3_STRICT_TOOL_GRAMMAR", "1")
 
         tool = {
