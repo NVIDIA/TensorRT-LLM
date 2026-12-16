@@ -880,35 +880,42 @@ def _store_object(src: Path, objects: Path, deadline: float) -> list:
 
     ``src`` is hashed before anything is written, so a file that the pool has costs no write. The
     copy is written next to the object, which spreads the files that the jobs storing at the same
-    time create over the subdirectories of ``objects``.
+    time create over the subdirectories of ``objects``. An object, once in place, is never
+    replaced: of the jobs that store the same contents at the same time, the first to link its
+    copy wins and the others drop theirs. On a shared file system, replacing a file while another
+    client touches it fails that client's call.
 
     Returns:
         The file's entry in a record, ``[size, sha256, mtime_ns, mode]``.
     """
     info = os.stat(src)
     sha256, size = _read_file(src, deadline)
+    entry = [size, sha256, info.st_mtime_ns, stat.S_IMODE(info.st_mode)]
     final = objects / sha256[:2] / sha256
-    if final.exists():
+    try:
         # A newer mtime keeps prune_pool from removing the object before the record names it.
         os.utime(final)
-        return [size, sha256, info.st_mtime_ns, stat.S_IMODE(info.st_mode)]
+        return entry
+    except FileNotFoundError:
+        pass
     final.parent.mkdir(mode=0o755, exist_ok=True)
     incoming = final.with_name(
         f".incoming-{socket.gethostname()}-{os.getpid()}-{threading.get_ident()}"
     )
-    renamed = False
     try:
         with open(incoming, "wb") as fout:
             copied = _read_file(src, deadline, fout)
         if copied != (sha256, size):
             raise StoreError(f"{src} changed while it was stored")
         os.chmod(incoming, 0o444)
-        os.rename(incoming, final)
-        renamed = True
+        try:
+            os.link(incoming, final)
+        except FileExistsError:
+            # Another job stored the same contents first.
+            pass
     finally:
-        if not renamed:
-            incoming.unlink(missing_ok=True)
-    return [size, sha256, info.st_mtime_ns, stat.S_IMODE(info.st_mode)]
+        incoming.unlink(missing_ok=True)
+    return entry
 
 
 def _write_record(unit_type: UnitType, publisher: str, data: dict) -> bool:
@@ -944,10 +951,17 @@ def _add_units(
         directory.mkdir(mode=0o755, parents=True, exist_ok=True)
     key_file = path / TYPE_KEY
     if not key_file.exists():
-        incoming = key_file.with_name(f".{TYPE_KEY}.{os.getpid()}")
+        # Every job of the type writes the same key: the first to link it wins.
+        incoming = key_file.with_name(f".{TYPE_KEY}.{socket.gethostname()}.{os.getpid()}")
         key = {"cache": unit_type.cache.subdir, **unit_type.key}
-        incoming.write_text(json.dumps(key, indent=1, sort_keys=True), encoding="utf-8")
-        os.replace(incoming, key_file)
+        try:
+            incoming.write_text(json.dumps(key, indent=1, sort_keys=True), encoding="utf-8")
+            try:
+                os.link(incoming, key_file)
+            except FileExistsError:
+                pass
+        finally:
+            incoming.unlink(missing_ok=True)
     calls = [
         (_store_object, file, path / OBJECTS, deadline)
         for files in new.values()

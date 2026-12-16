@@ -19,6 +19,7 @@ The module is loaded from its file, as ``python3 -I`` runs it, without importing
 
 import ast
 import base64
+import errno
 import hashlib
 import importlib.metadata
 import importlib.util
@@ -310,6 +311,35 @@ def test_store_keeps_the_record_of_the_job_that_stored_first(
         assert not _publish(kc, store, run_dir, "1-job")
     assert any("another job stored" in message for message in messages), messages
     assert {record: record.read_bytes() for record in _records(store, "1-job")} == first
+
+
+def test_store_keeps_an_object_that_another_job_replaces_while_it_is_touched(
+    kc: ModuleType, store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _first_run(kc, store, tmp_path)
+    cubin = _object(store, b"cubin")
+    inode = cubin.stat().st_ino
+    # The job of another node built a new unit with the bytes of a stored file.
+    second = tmp_path / "second"
+    _load(kc, store, second)
+    triton = _dirs(kc, second)["TRITON_CACHE_DIR"]
+    (triton / "def").mkdir()
+    (triton / "def" / "kernel.cubin").write_bytes(b"cubin")
+    # On a shared file system, touching a file while another client replaces it fails as if the
+    # file were gone.
+    utime = os.utime
+
+    def touch(path, *args, **kwargs):
+        if Path(path) == cubin and not args and not kwargs:
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT))
+        return utime(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "utime", touch)
+    assert _publish(kc, store, second, "2-job", node=1)
+    assert set(json.loads(_triton_record(store, "2-job").read_text())["units"]) == {"def/"}
+    # The object is still the first job's file, and the second job's copy is gone.
+    assert cubin.stat().st_ino == inode
+    assert not list(cubin.parent.glob(".incoming-*"))
 
 
 def test_store_adds_nothing_over_the_size_limit(kc: ModuleType, store: Path, tmp_path: Path):
