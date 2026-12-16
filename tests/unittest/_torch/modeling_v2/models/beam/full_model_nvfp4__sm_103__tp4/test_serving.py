@@ -3,6 +3,7 @@
 """CPU tests for Beam checkpoint routing, configuration loading and sampler row selection."""
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -12,7 +13,10 @@ import torch
 from tensorrt_llm._torch.modeling_v2 import _router_index
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 from tensorrt_llm._torch.modeling_v2.models.beam import routing
-from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4 import weights
+from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4 import (
+    layout,
+    weights,
+)
 from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.layout import (
     check_drafter_config,
 )
@@ -190,7 +194,8 @@ def test_supported_routes(tmp_path, monkeypatch, fp8, dflash, tokens):
         config, _mapping(), (10, 3), spec, QuantAlgo.FP8 if fp8 else None, llm_args=args
     )
     assert target.__name__ == "ModelingV2BeamFullModelNvfp4Sm103Tp4"
-    check.assert_called_once_with(config, spec, fp8=fp8)
+    expected = read_kv_cache_scales(str(tmp_path / "scales.json")) if fp8 else None
+    check.assert_called_once_with(config, spec, scales=expected)
 
 
 def test_unsupported_deployments():
@@ -293,6 +298,19 @@ def test_route_rejects_scale_selection_before_checkpoint_reads(
             QuantAlgo.FP8 if fp8 else None,
             llm_args=args,
         )
+
+
+@pytest.mark.parametrize(("section", "count", "expected"), [("target", 51, 52), ("draft", 4, 5)])
+def test_route_checks_scale_counts_against_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, section: str, count: int, expected: int
+) -> None:
+    # Read both configs without enumerating the target's expert tensors.
+    monkeypatch.setattr(layout, "check_checkpoint", layout.read_config)
+    section_map = {"layers": count, "scales": {str(i): 1.0 for i in range(count)}}
+    path = _scale_table(tmp_path / "scales.json", **{section: section_map})
+    args = SimpleNamespace(beam_kv_cache_scale_file=path)
+    with pytest.raises(NoTarget, match=rf"{section}.*{expected}.*got {count}"):
+        _route(_beam_config(), _mapping(), (10, 3), _dflash(), QuantAlgo.FP8, llm_args=args)
 
 
 def test_fp8_drafter_window_is_refused_during_routing(tmp_path):
