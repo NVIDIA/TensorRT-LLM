@@ -46,6 +46,7 @@ from ..attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
 from ..attention.backends.sparse.csa2.module import DeepseekV41Attention as CSA2Attention
 from ..attention.backends.sparse.csa2.module import MhcPrefillInput
 from ..attention.backends.sparse.csa2.params import CSA2Mode
+from ..autotuner import AutoTuner
 from ..configs.deepseek_v41 import (
     DeepseekV41QuantLayout,
     assert_weight_layout,
@@ -1673,6 +1674,7 @@ class DeepseekV41Model(DeepseekV4Model):
     decoder_layer_cls = DeepseekV41DecoderLayer
     uses_hc_head = False
     splits_mhc_boundaries = True
+    _mhc_graph_rows = 0
     # Whether this forward may / did close the stream with the fused boundary.
     _final_close_allowed = False
     _final_close_fused = False
@@ -1725,6 +1727,10 @@ class DeepseekV41Model(DeepseekV4Model):
         # The router logits come as K-chunk partials from 12 rows per rank (SM100/SM103).
         model_config.extra_attrs["moe_router_partials_small_m"] = True
         super().__init__(model_config, *args, **kwargs)
+        if model_config.use_cuda_graph:
+            spec = model_config.spec_config
+            tokens = spec.tokens_per_gen_step if spec is not None else 1
+            self._mhc_graph_rows = max(model_config.cuda_graph_batch_sizes, default=0) * tokens
         self._decoder_replay_observed = False
         self._decoder_replay_reuse_warning_emitted = False
         self.ced_kv_precompute = False
@@ -1967,6 +1973,22 @@ class DeepseekV41Model(DeepseekV4Model):
 
     def forward(self, attn_metadata, *args, **kwargs):
         from ..pyexecutor.ced_replay import uses_private_decoder_cache
+
+        # The native tuning pass runs without multi-stream, so it never takes _mhc_split.
+        # One local FFN boundary covers the coefficient shapes shared by all decoder layers.
+        if (
+            self._mhc_graph_rows
+            and not do_multi_stream()
+            and AutoTuner.get().is_tuning_mode
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            for layer in self.layers:
+                if (
+                    isinstance(layer, DeepseekV41DecoderLayer)
+                    and layer._mhc_coeff_stream is not None
+                ):
+                    layer.hc_ffn.tune_split_coefficients(self._mhc_graph_rows)
+                    break
 
         self._prologue_start = self._prologue_event if self._prologue_pending else None
         self._prologue_pending = False

@@ -7,6 +7,7 @@ import os
 from collections import defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -4071,6 +4072,109 @@ def test_sm103_fail_closed_on_non_sm103(monkeypatch: pytest.MonkeyPatch):
         assert not csa2_proj._sm103_norm_quant_supported(torch.device("cuda:0"))
     finally:
         mhc_lowm._sm103_mhc_supported.cache_clear()
+
+
+@requires_cuda
+def test_sm103_mhc_coef_v2(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both grids and changed-input graph replay must preserve every FP32 coefficient."""
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("tcgen05 mHC V2 targets SM103")
+    from tensorrt_llm._torch.autotuner import AutoTuner, autotune
+    from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
+    from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc_v2 as v2
+
+    # Nine tiles need 36 work items, so only the smaller grid loops. The last warp is partial.
+    m = 1025
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
+    module = _build_mhc(V41_REAL_HIDDEN_SIZE, single_pass=True)
+    tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", tuner)
+    assert not module._use_tc_v2(511) and module._use_tc_v2(512)
+    assert module._use_tc_v2(2048) and not module._use_tc_v2(2049)
+    with monkeypatch.context() as guard:
+        guard.setenv("FORCE_DETERMINISTIC", "1")
+        assert not module._use_tc_v2(m)
+    with monkeypatch.context() as guard:
+        guard.setattr(torch.cuda, "get_device_capability", lambda *args: (10, 0))
+        assert not module._use_tc_v2(m)
+    with autotune(), monkeypatch.context() as guard:
+        module.tune_split_coefficients(1024)
+        guard.setattr(module, "replicated", True)
+        assert not module._use_tc_v2(m)
+        module.tune_split_coefficients(2048)
+        assert not tuner.profiling_cache.get_specific_custom_op(v2._OP)
+    assert module.coefficient_kernel_ready(m)
+    assert module._tc_weight is not None and module._tc_counters is not None
+    residual = _residual(m, V41_REAL_HIDDEN_SIZE)
+    args = (
+        residual,
+        module._tc_weight,
+        module.scale,
+        module.base,
+        module.norm_eps,
+        module.eps,
+        module.sinkhorn_eps,
+        module.post_mult_value,
+        module.sinkhorn_iters,
+        module._tc_counters,
+    )
+    expected = tc.mhc_coefficients_tc(*args)
+    # Independently round the mixer to TF32, including the bits below the BF16 high part.
+    tf32 = ((module.fn.view(torch.int32) + 0x1000) & -0x2000).view(torch.float32)
+    flat = residual.flatten(1).double()
+    mixes = (flat @ tf32.double().T) * torch.rsqrt(
+        flat.square().mean(1, keepdim=True) + module.norm_eps
+    )
+    for got, want in zip(expected, module.split_sinkhorn(mixes)):
+        torch.testing.assert_close(got.double(), want.view_as(got), rtol=1e-5, atol=1e-6)
+    for cap, deferred in ((32, False), (64, False), (64, True)):
+        actual = v2.mhc_coefficients_tc_v2(*args, max_ctas=cap, deferred_sinkhorn=deferred)
+        for got, want in zip(actual, expected):
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+    # A partial cache can hit the first bucket while a later bucket still needs profiling.
+    cache = tuner.profiling_cache
+    with with_multi_stream(False), autotune():
+        module.tune_split_coefficients(2048)
+        entries = cache.get_specific_custom_op(v2._OP)
+        keys = {key[3][0][0]: key for key in entries}
+        assert set(keys) == {1152, 1536, 2048}
+        cache.drop_entry(keys[1536])
+        module.tune_split_coefficients(2048)
+        assert keys[1536] in cache.get_specific_custom_op(v2._OP)
+
+    # Force a non-default hit. Equal outputs alone cannot distinguish a cache miss.
+    key = keys[1152]
+    cache[key] = (0, 32, entries[key][2])
+    launch = tc.mhc_coefficients_tc
+    recorded = Mock(wraps=launch)
+    monkeypatch.setattr(tc, "mhc_coefficients_tc", recorded)
+    graph = torch.cuda.CUDAGraph()
+    with with_multi_stream(True):
+        module.lagged_coefficients(residual)
+        with torch.cuda.graph(graph):
+            # Hide readiness entries locally so prior JIT cache hits cannot mask a cold capture.
+            fused = (v2.MhcCoefficientTcV2Kernel, module.hidden_size, module.sinkhorn_iters)
+            with monkeypatch.context() as cold:
+                cold.setattr(tc, "_COMPILED", tc._COMPILED - {fused})
+                assert not module.coefficient_kernel_ready(m)
+                with pytest.raises(RuntimeError, match="Warm up mHC coefficients"):
+                    v2.mhc_coefficients_tc_v2(*args)
+            with monkeypatch.context() as partial:
+                partial.setattr(v2.mhc_boundary, "_COMPILED", set())
+                assert module.coefficient_kernel_ready(m)
+                with pytest.raises(RuntimeError, match="Warm up mHC coefficients"):
+                    v2.mhc_coefficients_tc_v2(*args, deferred_sinkhorn=True)
+            deferred_outputs = v2.mhc_coefficients_tc_v2(*args, deferred_sinkhorn=True)
+            outputs = module.lagged_coefficients(residual, release_after_wait=True)
+    assert [call.kwargs["max_ctas"] for call in recorded.call_args_list] == [32, 64, 32]
+    for _ in range(2):
+        residual.normal_()
+        graph.replay()
+        for got, deferred_got, want in zip(outputs, deferred_outputs, launch(*args)):
+            assert torch.equal(got.view_as(want), want)
+            assert torch.equal(deferred_got, want)
+        assert not module._tc_counters.any()
 
 
 @requires_cuda

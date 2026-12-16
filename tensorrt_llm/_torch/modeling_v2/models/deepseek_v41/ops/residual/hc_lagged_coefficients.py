@@ -46,7 +46,7 @@ class HcLaggedCoefficients(OpWrapper):
     """`(residual [n, hc, d], state, hc_fn, boundary_weight, ...)` -> `(pre [n, hc], post [n, hc], comb [n, hc, hc])`,
     fp32: the mixes of a boundary from its bf16 residual (the `hc_coefficients` contract) in one launch.
 
-    The engine's choice for an attention-DP boundary of `n` rows (`mHC.lagged_coefficients`, not TP-replicated):
+    This Modeling V2 op selects the following kernels for an attention-DP boundary of `n` rows.
 
     * 17 .. 64 rows: the small-batch kernel (`mhc_small_coefficients`): fp32 mixer weight, exact fp32 products;
     * 65 .. 511 rows: the mma.sync kernel (`mhc_coefficients`) over `boundary_weight` (`hc_boundary.prepare_weight`):
