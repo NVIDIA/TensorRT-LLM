@@ -750,7 +750,8 @@ def worker_main(
                                                  reset_worker_wire_state,
                                                  send_shutdown_sentinel)
             if not publisher_stopped:
-                worker._publisher_stop_timed_out = True
+                if worker is not None:
+                    worker._publisher_stop_timed_out = True
                 dump_wire_stats_if_configured()
                 msg = (
                     "await_response_thread did not stop within the shutdown "
@@ -912,7 +913,9 @@ def worker_main(
                                  is_server=True,
                                  socket_type=zmq.PULL,
                                  name="worker_request_queue",
-                                 serve_engine_wire_strict=True)))
+                                 serve_engine_wire_strict=True,
+                                 socket_options={zmq.RCVHWM:
+                                                 supervised.rcvhwm})))
                 frontend_result_queues = [
                     resources.enter_context(
                         closing(

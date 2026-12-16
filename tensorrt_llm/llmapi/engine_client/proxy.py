@@ -133,6 +133,7 @@ class _RequestSender:
                   Optional[Callable[[], None]]]] = (collections.deque())
         self._cond = threading.Condition()
         self._closed = False
+        self._submissions_closed = False
         self._send_sentinel = False
         # Set by the thread once it has drained the queue and will stop.
         self._stopping = False
@@ -140,6 +141,11 @@ class _RequestSender:
         # Bound here because ``close`` can run from a finalizer during
         # interpreter teardown, when module globals may already be None.
         self._is_finalizing = sys.is_finalizing
+
+    def close_submissions(self) -> None:
+        """Stop accepting new generation submissions while keeping cancels open."""
+        with self._cond:
+            self._submissions_closed = True
 
     @staticmethod
     def _invoke_on_drop(on_drop: Optional[Callable[[], None]]) -> None:
@@ -156,6 +162,7 @@ class _RequestSender:
         payload: Union[bytes, RawServeEngineFrame],
         *,
         on_drop: Optional[Callable[[], None]] = None,
+        is_submission: bool = False,
     ) -> bool:
         """Queue a pickled request or a serve_engine.v1 frame for the worker.
 
@@ -168,7 +175,7 @@ class _RequestSender:
             already closed.
         """
         with self._cond:
-            if self._closed:
+            if self._closed or (is_submission and self._submissions_closed):
                 dropped = True
             else:
                 dropped = False
@@ -1530,6 +1537,24 @@ class GenerationExecutorProxy(GenerationExecutor):
             lock = self.__dict__.setdefault("_admission_lock", threading.Lock())
         return lock
 
+    def _get_admission_cond(self) -> threading.Condition:
+        cond = getattr(self, "_admission_cond", None)
+        if cond is None:
+            cond = self.__dict__.setdefault(
+                "_admission_cond",
+                threading.Condition(self._get_admission_lock()))
+        return cond
+
+    def _wait_inflight_submits(self, timeout: float = 1.0) -> None:
+        cond = self._get_admission_cond()
+        deadline = time.monotonic() + timeout
+        with cond:
+            while getattr(self, "_inflight_submits", 0) > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                cond.wait(timeout=remaining)
+
     def _on_dispatch_thread_exit(self) -> None:
         thread = getattr(self, "dispatch_result_thread", None)
         if getattr(self, "doing_shutdown",
@@ -1860,6 +1885,12 @@ class GenerationExecutorProxy(GenerationExecutor):
         if hasattr(self, '_shutdown_event'):
             self._shutdown_event.set()
 
+        self._wait_inflight_submits()
+        with self._get_admission_lock():
+            self._shutdown_aborts_started = True
+        sender = getattr(self, "_request_sender", None)
+        if sender is not None and hasattr(sender, "close_submissions"):
+            sender.close_submissions()
         self._abort_all_requests()
 
         # Notify surviving workers to quit.  Send the sentinel when:
@@ -1908,10 +1939,23 @@ class GenerationExecutorProxy(GenerationExecutor):
             True if the request was sent or queued for delivery, False if it was
             dropped by a closed ``_request_sender`` during shutdown.
         """
+        is_submission = isinstance(request, GenerationRequest)
+        sender_for_wire: object = self._request_sender
+        if (is_submission and self._request_sender is not None
+                and hasattr(self._request_sender, "close_submissions")):
+            parent_sender = self._request_sender
+
+            class _SubmissionSenderView:
+
+                def send(self, payload, *, on_drop=None):
+                    return parent_sender.send(payload,
+                                              on_drop=on_drop,
+                                              is_submission=True)
+
+            sender_for_wire = _SubmissionSenderView()
         if self._serve_engine_wire_mode != "off":
             original_request = None
-            if (self._frontend_postproc_pool is not None
-                    and isinstance(request, GenerationRequest)
+            if (self._frontend_postproc_pool is not None and is_submission
                     and request.postproc_params is not None):
                 original_request = request
                 request = copy(request)
@@ -1921,7 +1965,7 @@ class GenerationExecutorProxy(GenerationExecutor):
                                   request,
                                   mode=self._serve_engine_wire_mode,
                                   frontend_id=getattr(self, "_frontend_id", 0),
-                                  request_sender=self._request_sender,
+                                  request_sender=sender_for_wire,
                                   session_key=getattr(self, "_wire_session_key",
                                                       None),
                                   peer_protocol_minor=self.peer_protocol_minor,
@@ -1932,14 +1976,21 @@ class GenerationExecutorProxy(GenerationExecutor):
             # to pickle.
             if self._serve_engine_wire_mode == "strict":
                 return False
-            if self._request_sender is not None and getattr(
-                    self._request_sender, "_closed", False):
+            if self._request_sender is not None and (
+                    getattr(self._request_sender, "_closed", False) or
+                (is_submission and getattr(self._request_sender,
+                                           "_submissions_closed", False))):
                 return False
         if self._request_sender is None:
             self.request_queue.put(request)
             return True
-        accepted = self._request_sender.send(
-            pickle.dumps(request, pickle.HIGHEST_PROTOCOL))
+        if hasattr(self._request_sender, "close_submissions"):
+            accepted = self._request_sender.send(pickle.dumps(
+                request, pickle.HIGHEST_PROTOCOL),
+                                                 is_submission=is_submission)
+        else:
+            accepted = self._request_sender.send(
+                pickle.dumps(request, pickle.HIGHEST_PROTOCOL))
         return accepted is not False
 
     def _close_request_sender(self, send_sentinel: bool = False) -> None:
@@ -2245,6 +2296,7 @@ class GenerationExecutorProxy(GenerationExecutor):
 
         result = None
         sent = False
+        admitted = False
         try:
             result = GenerationResult(
                 request,
@@ -2269,6 +2321,9 @@ class GenerationExecutorProxy(GenerationExecutor):
                         raise EngineDeadError(
                             RuntimeError("Frontend is shutting down"))
                     self._results[request.id] = result
+                self._inflight_submits = getattr(self, "_inflight_submits",
+                                                 0) + 1
+                admitted = True
 
             # Close the submit-vs-death race: _mark_engine_dead() runs on the
             # error-monitor thread and its one-shot sweep snapshots _results, so a
@@ -2285,9 +2340,32 @@ class GenerationExecutorProxy(GenerationExecutor):
                 if tail:
                     wire_request._prompt_tail_tokens = tail
 
+            with self._get_admission_lock():
+                if getattr(self, "_shutdown_aborts_started", False):
+                    raise EngineDeadError(
+                        RuntimeError("Frontend is shutting down"))
+
             with nvtx_range_debug("request_queue.put"):
                 sent = self._send_request(wire_request) is not False
         finally:
+            if admitted:
+                late_abort = False
+                cond = self._get_admission_cond()
+                with cond:
+                    if sent and getattr(self, "_shutdown_aborts_started",
+                                        False):
+                        late_abort = True
+                if late_abort:
+                    try:
+                        self.abort_request(request.id)
+                    except Exception:  # noqa: BLE001 - best-effort late cancel
+                        pass
+                with cond:
+                    self._inflight_submits = max(
+                        0,
+                        getattr(self, "_inflight_submits", 1) - 1)
+                    if self._inflight_submits == 0:
+                        cond.notify_all()
             # A request that never reached the worker gets no response.
             if not sent:
                 if result is not None:
@@ -2809,6 +2887,9 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
             rcvhwm = attach_info["rcvhwm"]
             if type(rcvhwm) is not int or not 0 < rcvhwm < 2**31:
                 raise ValueError("Invalid supervised RCVHWM")
+            sndhwm = attach_info["sndhwm"]
+            if type(sndhwm) is not int or not 0 < sndhwm < 2**31:
+                raise ValueError("Invalid supervised SNDHWM")
             if postproc_worker_config and postproc_worker_config.enabled:
                 raise StrictProtoWireError(
                     "Supervised frontends cannot use postprocess workers")
@@ -2878,6 +2959,7 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
                 is_server=False,
                 socket_type=zmq.PUSH,
                 name=f"frontend_{frontend_id}_request_queue",
+                socket_options={zmq.SNDHWM: sndhwm} if supervised else None,
                 **self._serve_engine_queue_kwargs())
             self._request_sender = _create_request_sender(
                 self.request_queue,
@@ -2949,9 +3031,16 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         return True
 
     def pre_shutdown(self):
-        if self.doing_shutdown:
-            return
-        self.doing_shutdown = True
+        with self._get_admission_lock():
+            if self.doing_shutdown:
+                return
+            self.doing_shutdown = True
+        self._wait_inflight_submits()
+        with self._get_admission_lock():
+            self._shutdown_aborts_started = True
+        sender = getattr(self, "_request_sender", None)
+        if sender is not None and hasattr(sender, "close_submissions"):
+            sender.close_submissions()
         # Abort this frontend's in-flight requests so the engine frees their
         # slots. Never send the None engine-shutdown sentinel: the launcher
         # frontend owns the engine lifecycle (see the class docstring).

@@ -2701,6 +2701,10 @@ class _TorchLLM(BaseLLM):
         raise ValueError(bucket_config_error)
 
     def _build_model(self):
+        if (self.args.encode_only is True
+                and self._supervised_attach_info is not None):
+            raise ValueError("encode_only=True is not supported with "
+                             "supervised attach info.")
         super()._build_model()
         # Tokenizer and config loading should be after calling model_loader(), since model_loader() may download the model from HF hub.
         # It should also be before bindings ExecutorConfig, which may depend on tokenizer info.

@@ -489,16 +489,18 @@ class SupervisedEngineConfig(SupervisedWorkerConfig):
         if root.stat().st_mode & 0o077:
             raise ValueError("Supervised IPC directory must be private")
         prefix = f"ipc://{root}"
+        engine_epoch = secrets.token_hex(16)
+        suffix = engine_epoch[:12]
         return cls(ipc_dir=str(root),
-                   request_addr=f"{prefix}/request",
+                   request_addr=f"{prefix}/request-{suffix}",
                    result_addrs=tuple(f"{prefix}/r{i}-{secrets.token_hex(8)}"
                                       for i in range(num_lanes)),
-                   control_addr=f"{prefix}/control",
+                   control_addr=f"{prefix}/control-{suffix}",
                    hmac_key=secrets.token_bytes(32),
                    rpc_hmac_key=secrets.token_bytes(32),
-                   owner_shutdown_addr=f"{prefix}/owner",
+                   owner_shutdown_addr=f"{prefix}/owner-{suffix}",
                    owner_hmac_key=secrets.token_bytes(32),
-                   engine_epoch=secrets.token_hex(16),
+                   engine_epoch=engine_epoch,
                    **limits)
 
     def worker_queues(

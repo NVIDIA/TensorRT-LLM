@@ -83,6 +83,11 @@ class EngineController:
         self.shutdown_timeout_s = shutdown_timeout_s
         self.startup_timeout_s = startup_timeout_s
         if mpi_session is not None:
+            if getattr(mpi_session, "_wait_shutdown", False):
+                raise ValueError(
+                    "EngineController does not support MpiPoolSession(wait_shutdown=True) "
+                    "because its unbounded exit wait can exceed shutdown_timeout_s"
+                )
             validate_session_world_size(mpi_session, model_world_size)
         self._directory = None
         if config is None:
@@ -272,6 +277,7 @@ class EngineController:
             control_addr=config.control_addr,
             rpc_hmac_key=config.rpc_hmac_key.hex(),
             rcvhwm=config.rcvhwm,
+            sndhwm=config.sndhwm,
         )
 
     def shutdown(self) -> None:
@@ -288,7 +294,7 @@ class EngineController:
             self._state = _State.STOPPING
         self._teardown()
 
-    def _stop_workers(self, deadline: float) -> None:
+    def _stop_workers(self, deadline: float, *, leader_only: bool = False) -> None:
         config = self.config
         with closing(
             IpcQueue(
@@ -303,20 +309,53 @@ class EngineController:
         ) as owner:
             if not send_shutdown_sentinel(owner, strict=True, timeout_ms=0):
                 raise RuntimeError("Owner shutdown delivery failed")
-            self._wait_for_exit(deadline, owner)
+            self._wait_for_exit(deadline, owner, leader_only=leader_only)
 
-    def _wait_for_exit(self, deadline: float, owner: IpcQueue) -> None:
+    def _leader_is_dead(self) -> bool:
+        if self._processes.find_dead_worker(rank=0) is not None:
+            return True
+        return bool(self.mpi_futures) and all(future.done() for future in self.mpi_futures)
+
+    def _wait_for_exit(
+        self, deadline: float, owner: IpcQueue, *, leader_only: bool = False
+    ) -> None:
+        deferred_error: BaseException | None = None
         while True:
-            error = self._worker_error(stopping=True)
-            if error is not None:
-                raise error
-            pending = [future for future in self.mpi_futures if not future.done()]
-            if self._owner_ack_received and not pending:
-                for future in self.mpi_futures:
-                    future.result(timeout=0)
-                return
+            if leader_only:
+                dead = self._processes.find_dead_worker(rank=0)
+                if dead is not None:
+                    raise deferred_error or RuntimeError(
+                        f"MPI worker rank {dead.rank} (pid {dead.pid}) exited unexpectedly"
+                    )
+                if self._owner_ack_received:
+                    if deferred_error is not None:
+                        raise deferred_error
+                    return
+                if self.mpi_futures and all(future.done() for future in self.mpi_futures):
+                    if deferred_error is not None:
+                        raise deferred_error
+                    for future in self.mpi_futures:
+                        if not future.cancelled() and (err := future.exception()) is not None:
+                            raise err
+                    raise RuntimeError("MPI leader exited without owner shutdown ACK")
+                pending = []
+            else:
+                error = self._worker_error(stopping=True)
+                if error is not None:
+                    if self.response_shm_token and not self._leader_is_dead():
+                        deferred_error = error
+                        leader_only = True
+                        continue
+                    raise error
+                pending = [future for future in self.mpi_futures if not future.done()]
+                if self._owner_ack_received and not pending:
+                    for future in self.mpi_futures:
+                        future.result(timeout=0)
+                    return
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                if deferred_error is not None:
+                    raise deferred_error
                 raise TimeoutError(
                     f"Shutdown timed out with {len(pending)} MPI worker(s) pending "
                     f"and owner ACK received={self._owner_ack_received}"
@@ -349,8 +388,7 @@ class EngineController:
         )
 
     def _sweep_after_exit(self, token: str) -> None:
-        dead = self._processes.find_dead_worker()
-        if dead is not None and dead.rank == 0:
+        if self._processes.find_dead_worker(rank=0) is not None:
             sweep_worker_response_shm(token)
             return
         pending = {future for future in self.mpi_futures if not future.done()}
@@ -379,12 +417,16 @@ class EngineController:
         session = self.mpi_session
         if session is None:
             return
-        # READY can precede a monitor startup failure. Rank zero still needs the sentinel.
-        if self._submitted and (
-            self.failure is None or (self._monitor is None and self.response_shm_token)
-        ):
+        # READY can precede a monitor startup failure or a non-leader worker failure.
+        # In either case rank zero may still be polling and needs the owner stop sentinel.
+        leader_alive_after_failure = (
+            self.failure is not None
+            and bool(self.response_shm_token)
+            and not self._leader_is_dead()
+        )
+        if self._submitted and (self.failure is None or leader_alive_after_failure):
             try:
-                self._stop_workers(deadline)
+                self._stop_workers(deadline, leader_only=leader_alive_after_failure)
             except BaseException as exc:
                 # MPI futures can propagate any worker exception.
                 self.failure = self.failure or exc

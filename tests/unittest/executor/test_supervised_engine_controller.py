@@ -135,11 +135,21 @@ def session(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("num_lanes", [1, 4])
-def test_owner_shutdown_and_lane_zero(session, num_lanes, tmp_path):
+def test_owner_shutdown_and_lane_zero(session, num_lanes, tmp_path, monkeypatch):
     controller = EngineController(num_lanes=num_lanes, mpi_session=session)
     worker = _Worker()
     config = controller.config
     factory = Mock(return_value=worker)
+    created_queues: dict[str, IpcQueue] = {}
+    real_ipc_queue = worker_mod.IpcQueue
+
+    def capture_ipc_queue(*args, **kwargs):
+        queue = real_ipc_queue(*args, **kwargs)
+        if kwargs.get("name"):
+            created_queues[kwargs["name"]] = queue
+        return queue
+
+    monkeypatch.setattr(worker_mod, "IpcQueue", capture_ipc_queue)
     controller.start(worker_cls=factory, tokenizer=object())
     try:
         queues = session.submit.call_args.kwargs["worker_queues"]
@@ -150,6 +160,7 @@ def test_owner_shutdown_and_lane_zero(session, num_lanes, tmp_path):
         assert controller.response_shm_token == worker_bridge.get_worker_response_shm_token()
         assert controller.response_shm_token
         assert worker._await_response_helper.serve_engine_wire_mode == "strict"
+        assert created_queues["worker_request_queue"].socket.rcvhwm == config.rcvhwm
         assert len(worker.frontend_result_queues) == num_lanes
         for lane in worker.frontend_result_queues:
             assert lane.queue.socket.sndhwm == config.sndhwm
@@ -165,6 +176,7 @@ def test_owner_shutdown_and_lane_zero(session, num_lanes, tmp_path):
             proxy._start_dispatch_threads()
             assert proxy.dispatch_result_thread.is_alive()
             assert proxy._serve_engine_wire_mode == "strict"
+            assert proxy.request_queue.socket.sndhwm == config.sndhwm
             assert proxy.result_queue.queue.socket.rcvhwm == config.rcvhwm
             assert proxy._proto_control_client is not None
             assert proxy.result_queue.queue._serve_engine_wire_strict
@@ -495,6 +507,20 @@ def test_private_directory_and_invalid_limits(tmp_path, monkeypatch):
     assert not list(tmp_path.iterdir())
     config = SupervisedEngineConfig.allocate(ipc_dir=str(tmp_path / "engine"))
     assert Path(config.ipc_dir).stat().st_mode & 0o777 == 0o700
+    config2 = SupervisedEngineConfig.allocate(ipc_dir=str(tmp_path / "engine"))
+    endpoints1 = {
+        config.request_addr,
+        *config.result_addrs,
+        config.control_addr,
+        config.owner_shutdown_addr,
+    }
+    endpoints2 = {
+        config2.request_addr,
+        *config2.result_addrs,
+        config2.control_addr,
+        config2.owner_shutdown_addr,
+    }
+    assert endpoints1.isdisjoint(endpoints2)
     public = tmp_path / "public"
     public.mkdir()
     public.chmod(0o755)
@@ -571,11 +597,19 @@ def test_cancel_startup(session, monkeypatch, stage):
     assert not Path(controller.config.ipc_dir).exists()
 
 
-def test_startup_timeout(session):
-    session.submit = Mock(return_value=[Future()])
+def test_startup_timeout(session, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(controller_mod.time, "monotonic", lambda: clock[0])
+
+    def submit_and_expire(*args, **kwargs):
+        clock[0] += 1.0
+        return [Future()]
+
+    session.submit = Mock(side_effect=submit_and_expire)
     controller = EngineController(mpi_session=session, startup_timeout_s=0.05)
     with pytest.raises(TimeoutError, match="startup"):
         controller.start()
+    session.submit.assert_called_once()
     session.shutdown_abort.assert_called_once()
     assert not Path(controller.config.ipc_dir).exists()
 
@@ -624,7 +658,17 @@ def test_bounded_shutdown(session, monkeypatch, tmp_path, failure):
         futures[0].set_result(None)
         if failure in ("rank", "rank0"):
             dead = SimpleNamespace(rank=0 if failure == "rank0" else 1, pid=42)
-            controller._processes.find_dead_worker = Mock(side_effect=[None, dead, dead])
+            calls = [0]
+
+            def fake_find_dead_worker(rank=None):
+                calls[0] += 1
+                if calls[0] == 1:
+                    return None
+                if rank is None or rank == dead.rank:
+                    return dead
+                return None
+
+            controller._processes.find_dead_worker = Mock(side_effect=fake_find_dead_worker)
         elif failure == "no_ack":
             futures[1].set_result(None)
         elif failure == "manager":
@@ -672,13 +716,17 @@ def test_legacy_get_info_skips_metadata(tmp_path, monkeypatch, contents):
         for name in ("config.json", "generation_config.json", "tokenizer.json"):
             (tmp_path / name).write_text(contents)
     server = ZmqControlServer(worker, "inproc://info", b"test")
+    read_text = None
     if contents == "unreadable":
-        monkeypatch.setattr(Path, "read_text", Mock(side_effect=PermissionError()))
+        read_text = Mock(side_effect=PermissionError())
+        monkeypatch.setattr(Path, "read_text", read_text)
     server.prepare_metadata()
     caps = server._get_info().capabilities
     assert caps.model.vocab_size == 32
     assert not caps.HasField("tokenizer")
     assert not caps.HasField("sampling")
+    if read_text is not None:
+        read_text.assert_not_called()
     worker.supervised_config = True
     server.prepare_metadata()
     assert server._get_info().capabilities.tokenizer.vocab_size == 0
@@ -812,3 +860,266 @@ def test_worker_exit_failure_does_not_ack_owner(session):
     assert isinstance(controller.failure, TimeoutError)
     with pytest.raises(RuntimeError, match="engine teardown failed"):
         submitted[0].result(timeout=5)
+
+
+@pytest.mark.parametrize("future_order", ["rank0_first", "rank1_first", "rank1_rank0_wedged"])
+@pytest.mark.parametrize("wait_for_monitor", [True, False])
+def test_nonleader_failure_still_stops_rank_zero(session, future_order, wait_for_monitor):
+    rank1_future: Future = Future()
+    rank2_future: Future = Future()
+    rank0_futures: list[Future] = []
+    real_submit = session.submit
+
+    def submit_ranks(task, **kwargs):
+        submitted = real_submit(task, **kwargs)
+        rank0_futures.extend(submitted)
+        if future_order == "rank0_first":
+            return [*submitted, rank1_future]
+        if future_order == "rank1_first":
+            return [rank1_future, *submitted]
+        return [rank1_future, *submitted, rank2_future]
+
+    session.submit = Mock(side_effect=submit_ranks)
+    session.abandon = Mock()
+    died = threading.Event()
+    controller = EngineController(
+        mpi_session=session,
+        model_world_size=1,
+        shutdown_timeout_s=2.0,
+        on_worker_death=lambda _exc: died.set(),
+    )
+    controller.start(worker_cls=_Worker)
+    if not wait_for_monitor:
+        # Stop the monitor first so shutdown() sees failure=None while rank 1 is already failed.
+        controller._stop.set()
+        controller._monitor.join(timeout=5)
+        controller._stop.clear()
+        assert controller.failure is None
+    rank1_future.set_exception(RuntimeError("rank 1 died"))
+    if wait_for_monitor:
+        assert died.wait(3)
+    controller.shutdown()
+    assert controller._owner_ack_received
+    rank0_futures[0].result(timeout=5)
+    assert isinstance(controller.failure, RuntimeError)
+    assert "rank 1 died" in str(controller.failure)
+    session.abandon.assert_called_once()
+    session.shutdown.assert_not_called()
+    assert not Path(controller.config.ipc_dir).exists()
+
+
+def test_rejects_wait_shutdown_session(session):
+    session._wait_shutdown = True
+    with pytest.raises(ValueError, match="wait_shutdown"):
+        EngineController(mpi_session=session)
+
+
+def test_encode_only_rejects_supervised_attach_info(monkeypatch):
+    from tensorrt_llm._torch.pyexecutor import py_executor_creator
+    from tensorrt_llm.llmapi.llm import BaseLLM, _TorchLLM
+
+    base_build = Mock()
+    create_encoder = Mock()
+    monkeypatch.setattr(BaseLLM, "_build_model", base_build)
+    monkeypatch.setattr(py_executor_creator, "create_encoder_executor", create_encoder)
+    llm = _TorchLLM.__new__(_TorchLLM)
+    llm._supervised_attach_info = {"mode": "supervised"}
+    llm.args = SimpleNamespace(encode_only=True)
+    with pytest.raises(ValueError, match="encode_only=True"):
+        llm._build_model()
+    base_build.assert_not_called()
+    create_encoder.assert_not_called()
+
+
+def test_attached_pre_shutdown_waits_for_inflight_submit_before_abort():
+    from tensorrt_llm.executor.request import CancellingRequest, GenerationRequest
+    from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorFrontendProxy
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    proxy = GenerationExecutorFrontendProxy.__new__(GenerationExecutorFrontendProxy)
+    proxy._results = {}
+    proxy._thinking_lock = threading.Lock()
+    proxy._thinking_requests = {}
+    proxy._engine_dead = False
+    proxy._fatal_error = None
+    proxy.doing_shutdown = False
+    proxy._serve_engine_wire_mode = "off"
+    proxy._frontend_postproc_pool = None
+    proxy._start_dispatch_threads = lambda: None
+    proxy._handle_background_error = lambda: None
+    proxy._get_next_client_id = lambda: 7
+    proxy._get_logprob_params = lambda _req: None
+
+    sent_events: list[str] = []
+    entered_send = threading.Event()
+    release_send = threading.Event()
+
+    def fake_send_request(req):
+        if isinstance(req, CancellingRequest):
+            sent_events.append(f"cancel:{req.id}")
+            return True
+        entered_send.set()
+        assert release_send.wait(5)
+        sent_events.append(f"submit:{req.id}")
+        return True
+
+    proxy._send_request = fake_send_request
+    request = GenerationRequest(prompt_token_ids=[1, 2], sampling_params=SamplingParams())
+
+    submit_errors: list[BaseException] = []
+
+    def run_submit():
+        try:
+            proxy.submit(request)
+        except BaseException as exc:  # noqa: BLE001
+            submit_errors.append(exc)
+
+    submit_thread = threading.Thread(target=run_submit)
+    submit_thread.start()
+    assert entered_send.wait(5)
+
+    shutdown_thread = threading.Thread(target=proxy.pre_shutdown)
+    shutdown_thread.start()
+    deadline = time.monotonic() + 2.0
+    while not proxy.doing_shutdown and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert proxy.doing_shutdown
+    assert sent_events == []
+
+    release_send.set()
+    submit_thread.join(timeout=5)
+    shutdown_thread.join(timeout=5)
+    assert not submit_thread.is_alive()
+    assert not shutdown_thread.is_alive()
+    assert submit_errors == []
+    assert sent_events == ["submit:7", "cancel:7"]
+
+
+def test_attached_pre_shutdown_timeout_rejects_late_submission_on_request_sender():
+    import pickle
+    from queue import Queue
+
+    from tensorrt_llm.executor.request import CancellingRequest, GenerationRequest
+    from tensorrt_llm.llmapi.engine_client.proxy import (
+        GenerationExecutorFrontendProxy,
+        _RequestSender,
+    )
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    sent_payloads: list[object] = []
+
+    class _FakeQueue:
+        def put(self, batch):
+            for payload in batch:
+                sent_payloads.append(pickle.loads(payload))
+
+    sender = _RequestSender(
+        _FakeQueue(), Queue(), serve_engine_wire_mode="off", batch_requests=False
+    )
+    proxy = GenerationExecutorFrontendProxy.__new__(GenerationExecutorFrontendProxy)
+    proxy._results = {}
+    proxy._thinking_lock = threading.Lock()
+    proxy._thinking_requests = {}
+    proxy._engine_dead = False
+    proxy._fatal_error = None
+    proxy.doing_shutdown = False
+    proxy._serve_engine_wire_mode = "off"
+    proxy._frontend_postproc_pool = None
+    proxy._request_sender = sender
+    proxy.request_queue = _FakeQueue()
+    proxy._start_dispatch_threads = lambda: None
+    proxy._handle_background_error = lambda: None
+    proxy._get_next_client_id = lambda: 9
+    proxy._get_logprob_params = lambda _req: None
+    proxy._wait_inflight_submits = lambda timeout=0.0: None
+    proxy._retire_postprocessed_result = lambda rid, res: proxy._results.pop(rid, None)
+
+    entered_prompt_tail = threading.Event()
+    release_prompt_tail = threading.Event()
+
+    def slow_prompt_tail(_req):
+        entered_prompt_tail.set()
+        assert release_prompt_tail.wait(5)
+        return None
+
+    proxy._prompt_tail = slow_prompt_tail
+    request = GenerationRequest(prompt_token_ids=[1, 2], sampling_params=SamplingParams())
+
+    submit_errors: list[BaseException] = []
+
+    def run_submit():
+        try:
+            proxy.submit(request)
+        except BaseException as exc:  # noqa: BLE001
+            submit_errors.append(exc)
+
+    submit_thread = threading.Thread(target=run_submit)
+    submit_thread.start()
+    assert entered_prompt_tail.wait(5)
+
+    # pre_shutdown times out immediately, closes submissions on _RequestSender, and sends cancel.
+    proxy.pre_shutdown()
+    assert sender._submissions_closed
+    assert not proxy._send_request(request)
+
+    release_prompt_tail.set()
+    submit_thread.join(timeout=5)
+    sender.close(timeout=5.0)
+    assert not submit_thread.is_alive()
+    assert len(submit_errors) == 1
+    assert isinstance(submit_errors[0], Exception)
+    assert len(sent_payloads) == 1
+    assert isinstance(sent_payloads[0], CancellingRequest)
+    assert sent_payloads[0].id == 9
+
+
+def test_non_supervised_publisher_timeout_skips_unbounded_join(monkeypatch):
+    thread = Mock()
+    thread.is_alive.return_value = True
+    worker = SimpleNamespace(
+        engine=object(),
+        rpc_server=None,
+        _publisher_stop_timed_out=True,
+        await_response_thread=thread,
+        doing_shutdown=False,
+        llm_args=SimpleNamespace(backend="pytorch"),
+    )
+    worker._shutdown_rank_local = lambda: worker_mod.GenerationExecutorWorker._shutdown_rank_local(
+        worker
+    )
+    monkeypatch.setattr(worker_mod, "uses_collective_shutdown", lambda _: False)
+    with pytest.raises(RuntimeError, match="publisher is still running"):
+        worker_mod.GenerationExecutorWorker.shutdown(worker)
+    thread.join.assert_not_called()
+
+
+def test_nonleader_process_death_does_not_mask_rank_zero_death():
+    import subprocess
+    import sys
+
+    from tensorrt_llm.executor.worker_process_monitor import (
+        WorkerProcessMonitor,
+        capture_worker_process_identity,
+    )
+
+    rank0 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.15)"])
+    rank1 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.02)"])
+    monitor = WorkerProcessMonitor()
+    try:
+        monitor.register(
+            [
+                capture_worker_process_identity(0, rank0.pid),
+                capture_worker_process_identity(1, rank1.pid),
+            ]
+        )
+        rank1.wait(timeout=5)
+        first_dead = monitor.find_dead_worker()
+        assert first_dead is not None and first_dead.rank == 1
+        assert monitor.find_dead_worker(rank=0) is None
+        rank0.wait(timeout=5)
+        dead_rank0 = monitor.find_dead_worker(rank=0)
+        assert dead_rank0 is not None and dead_rank0.rank == 0
+    finally:
+        monitor.close()
+        rank0.wait(timeout=5)
+        rank1.wait(timeout=5)

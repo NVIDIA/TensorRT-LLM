@@ -132,3 +132,18 @@ def test_a_step_without_scores_ends_only_the_requests_that_asked():
     assert asking.py_result.log_probs is None
     assert silent.state == LlmRequestState.GENERATION_IN_PROGRESS
     assert silent.get_last_tokens(0) == 7
+
+
+def test_sampling_capabilities_reflects_model_logprobs_check():
+    sampler = SpecSampler.__new__(SpecSampler)
+    sampler._fused_sampling = True
+    sampler._logit_edits_unsupported = None
+    sampler._enable_penalty = False
+    sampler._penalty_unsupported_reason = None
+    sampler._target_logprobs_unsupported = None
+    sampler._model_logprobs_check = None
+
+    assert sampler.sampling_capabilities().raw_logprobs is True
+
+    sampler.bind_model_logprobs_check(lambda: "model cannot score speculative step")
+    assert sampler.sampling_capabilities().raw_logprobs is False
