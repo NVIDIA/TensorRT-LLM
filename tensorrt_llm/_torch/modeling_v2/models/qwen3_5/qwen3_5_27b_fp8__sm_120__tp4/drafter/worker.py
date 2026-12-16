@@ -37,6 +37,9 @@ class Qwen3DFlashWorker(DFlashWorker):
         super().__init__(spec_config, mapping, use_separate_draft_kv_cache)
         self._reduced_head: Optional[ReducedVocabDraftHead] = None
         self._reduced_max_rows = 0
+        self._stock_draft_tokens = (
+            None  # the base class's greedy vocabulary-parallel draft callback
+        )
 
     def set_draft_model(self, draft_model) -> None:
         if not isinstance(draft_model, Qwen3DFlashDrafter):
@@ -62,13 +65,17 @@ class Qwen3DFlashWorker(DFlashWorker):
         """Draft greedy tokens over the reduced vocabulary (no-op when ``head`` is None).
 
         A draft token is only a proposal; the target verifies every token against its full vocabulary. The head
-        replaces the block's LM-head projection when the step is greedy and has at most ``max_rows`` block rows;
-        other steps (advanced draft sampling, more rows) take the stock path over the gathered logits.
+        replaces the block's LM-head projection when the step is greedy and has at most ``max_rows`` block rows.
+        A greedy step with more rows keeps the stock vocabulary-parallel argmax (one shard projection and a pair
+        exchange, no dense full-vocabulary logits); advanced draft sampling takes the stock path over the
+        gathered logits.
         """
         if head is None:
             return
         self._reduced_head = head
         self._reduced_max_rows = max_rows
+        if self._vocab_parallel is not None and self._vocab_parallel.draft_tokens is not None:
+            self._stock_draft_tokens = self._vocab_parallel.draft_tokens
         if head.rank == 0:
             logger.info(
                 f"reduced draft head installed on {type(self).__name__}: {head.m} ids on rank 0, "
@@ -79,9 +86,13 @@ class Qwen3DFlashWorker(DFlashWorker):
             self._vocab_parallel.draft_tokens = None
 
     def _vocab_parallel_draft_tokens(self, draft_model):
-        if self._reduced_head is not None:
-            return None
-        return super()._vocab_parallel_draft_tokens(draft_model)
+        """With the reduced head the stock callback is kept apart (`_stock_draft_tokens`) and the base class's
+        greedy branch, which would project the whole shard for every step, stays off."""
+        stock = super()._vocab_parallel_draft_tokens(draft_model)
+        if self._reduced_head is None:
+            return stock
+        self._stock_draft_tokens = stock
+        return None
 
     def _reduced_head_serves(self, rows: int, spec_metadata) -> bool:
         return (
@@ -94,8 +105,13 @@ class Qwen3DFlashWorker(DFlashWorker):
         self, draft_model, hidden, attn_metadata, inputs, spec_metadata, num_gens, k
     ):
         """With the reduced head: a ``[num_gens, k, 0]`` placeholder instead of block logits, which
-        `_sample_block_draft_tokens` recognizes and answers from ``hidden`` through the head."""
-        if self._reduced_head_serves(hidden.shape[0], spec_metadata):
+        `_sample_block_draft_tokens` recognizes and answers from ``hidden``: through the head within its row
+        limit, through the stock vocabulary-parallel argmax above it."""
+        if self._reduced_head_serves(hidden.shape[0], spec_metadata) or (
+            self._reduced_head is not None
+            and self._stock_draft_tokens is not None
+            and not spec_metadata.wants_advanced_draft_sampling
+        ):
             return hidden.new_empty(num_gens, k, 0)
         return super()._try_fused_draft_head_and_refine(
             draft_model, hidden, attn_metadata, inputs, spec_metadata, num_gens, k
@@ -115,8 +131,14 @@ class Qwen3DFlashWorker(DFlashWorker):
         if logits_refined and gen_logits.shape[-1] == 0:
             num_gens, k = gen_logits.shape[:2]
             hidden = gen_hidden_states.reshape(num_gens * k, -1)
-            tokens = self._reduced_head.tokens(hidden).view(num_gens, k)
-            return tokens, draft_model.config.vocab_size
+            if 0 < hidden.shape[0] <= self._reduced_max_rows:
+                tokens = self._reduced_head.tokens(hidden).view(num_gens, k)
+                return tokens, draft_model.config.vocab_size
+            head = self._vocab_parallel.head
+            tokens = self._stock_draft_tokens(
+                draft_model, head.local_logits(hidden).view(num_gens, k, -1), inputs
+            )
+            return tokens, head.vocab_size
         return super()._sample_block_draft_tokens(
             draft_model,
             gen_logits,
