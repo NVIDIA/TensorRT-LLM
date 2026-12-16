@@ -139,7 +139,7 @@ add_dependencies(${TRTLLM_NB_MODULE} engine_wire_proto)
 # TRTLLM_ENABLE_ENGINE_GRPC is enabled.
 target_link_libraries(${TRTLLM_NB_MODULE} PRIVATE ${ENGINE_WIRE_LINK_LIBRARIES})
 if(UNIX AND NOT APPLE)
-  # Statically linked archives (gRPC, protobuf, abseil, c-ares, re2, upb, zlib,
+  # Statically linked archives (gRPC, protobuf, abseil, c-ares, upb, zlib,
   # utf8_range) can export symbols via explicit visibility("default") attributes
   # or assembly; keep all archive symbols hidden inside the extension module so
   # they never interpose with grpcio, google.protobuf, or torch in the same

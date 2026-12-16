@@ -738,6 +738,111 @@ def test_wrapper_recursive_submodule_strips_git_dir_and_work_tree(
     assert _local_object_counts(consumer / "deps" / "mid") == (0, 0)
     assert _local_object_counts(consumer / "deps" / "mid" / "nested" / "leaf") == (0, 0)
 
+    # Relative --git-dir / --work-tree variant from an outside directory.
+    rel_consumer = workspace / "nested_consumer_rel"
+    _git("clone", _file_url(parent_upstream), rel_consumer)
+    res_rel = _run_wrapper(
+        cache,
+        f"--git-dir=../{rel_consumer.name}/.git",
+        "--work-tree",
+        f"../{rel_consumer.name}",
+        "submodule",
+        "update",
+        "--init",
+        "--recursive",
+        cwd=outside_cwd,
+    )
+    assert res_rel.returncode == 0, (
+        f"relative --git-dir/--work-tree wrapper failed:\n{res_rel.stdout}\n{res_rel.stderr}"
+    )
+    assert (
+        rel_consumer / "deps" / "mid" / "nested" / "leaf" / "leaf.txt"
+    ).read_bytes() == b"leaf-v1\n"
+
+
+def test_submodule_update_failure_and_retry_propagation(
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Propagate direct, fallback-retry, and recursive submodule update exit codes."""
+    wrapper = _load_wrapper_module()
+    top = workspace / "fail_parent"
+    sub_a = top / "a"
+    sub_b = top / "b"
+    sub_a.mkdir(parents=True)
+    sub_b.mkdir(parents=True)
+    (top / ".gitmodules").write_text(
+        '[submodule "a"]\n\tpath = a\n\turl = file:///a.git\n'
+        '[submodule "b"]\n\tpath = b\n\turl = file:///b.git\n'
+    )
+    (sub_a / ".gitmodules").write_text('[submodule "leaf"]\n\tpath = leaf\n\turl = file:///l.git\n')
+
+    def _run_case(
+        *,
+        ref_map: dict[str, str | None],
+        outcomes: list[int],
+        recursive: bool = False,
+    ) -> tuple[int, list[list[str]]]:
+        seen: list[list[str]] = []
+        idx = 0
+
+        def fake_run(
+            cmd: list[str],
+            *,
+            cwd: str | None = None,
+            capture_output: bool = False,
+            text: bool = False,
+            check: bool = False,
+        ) -> subprocess.CompletedProcess[str]:
+            nonlocal idx
+            if "rev-parse" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout=f"{top}\n", stderr="")
+            if "config" in cmd and "--get-regexp" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="submodule.a.path a\nsubmodule.b.path b\n", stderr=""
+                )
+            if "config" in cmd and "--get" in cmd:
+                sec = cmd[-1].rsplit(".", 1)[0]
+                name = sec.split(".")[-1]
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=f"file:///{name}.git\n", stderr=""
+                )
+            seen.append(list(cmd))
+            rc = outcomes[idx]
+            idx += 1
+            return subprocess.CompletedProcess(cmd, rc, stdout="", stderr="")
+
+        sub_args = ["update", "--init", "--recursive"] if recursive else ["update", "--init"]
+        with monkeypatch.context() as mp:
+            mp.setattr(wrapper, "REAL_GIT", "/usr/bin/git")
+            mp.setattr(wrapper, "CACHE_DIR", str(workspace / "cache"))
+            mp.setattr(wrapper, "lookup_cache", lambda url, shallow=False: ref_map.get(url))
+            mp.setattr(wrapper.subprocess, "run", fake_run)
+            with pytest.raises(SystemExit) as exc_info:
+                wrapper.handle_submodule([], sub_args)
+        assert isinstance(exc_info.value.code, int)
+        return exc_info.value.code, seen
+
+    # 1. Direct update failure stops immediately without processing submodule b.
+    rc, cmds = _run_case(ref_map={}, outcomes=[17])
+    assert rc == 17
+    assert len(cmds) == 1 and cmds[0][-1] == "a"
+
+    # 2. --reference failure retries without --reference and succeeds, then continues to b.
+    rc, cmds = _run_case(ref_map={"file:///a.git": "/cache/a.git"}, outcomes=[1, 0, 0])
+    assert rc == 0
+    assert "--reference" in cmds[0] and "--reference" not in cmds[1] and cmds[2][-1] == "b"
+
+    # 3. Failed fallback retry propagates its exit code and halts before b.
+    rc, cmds = _run_case(ref_map={"file:///a.git": "/cache/a.git"}, outcomes=[1, 23])
+    assert rc == 23
+    assert len(cmds) == 2
+
+    # 4. Recursive child failure propagates its exit code.
+    rc, cmds = _run_case(ref_map={}, outcomes=[0, 0, 19], recursive=True)
+    assert rc == 19
+    assert cmds[-1][0] == sys.executable
+
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

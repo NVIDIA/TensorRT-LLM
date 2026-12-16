@@ -91,9 +91,6 @@ rdma-core/48.0-1.el8:
   license: eec97e837a0d52da36561c007217addc
 rdma-core/50.0-2ubuntu0.2:
   license: 4c30c6f2038e5bb7fa56d509956f4187
-re2/2022-04-01:
-  license: 9d58033bde1add9fe294a1952bbcd80c
-  source: https://github.com/google/re2/tree/2022-04-01
 robin-map/v1.4.0:
   license: 4b2ffa3f44ee005bc77967654efc7ef4
 tensorrt/10.14.1:
