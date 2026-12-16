@@ -4,6 +4,7 @@
 
 import gc
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -16,9 +17,12 @@ from tensorrt_llm._torch.speculative.mtp import MTPSpecMetadata
 from tensorrt_llm._torch.speculative.target_logprobs import (
     OUTPUT_KEY,
     UNAVAILABLE_KEY,
+    combine_shard_stats,
     publish_target_logprobs,
+    shard_stats,
     target_logprobs,
 )
+from tensorrt_llm._torch.speculative.vocab_parallel import VocabShardedLogits
 from tensorrt_llm.llmapi import Eagle3DecodingConfig, KvCacheConfig, MTPDecodingConfig
 
 needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
@@ -37,11 +41,32 @@ def _reference(logits, tokens, lens, temperature, num_contexts, width):
     return out
 
 
+def _sharded(full, tokens, lens, temperature, num_contexts, width, vocab, tp):
+    """Scores from per-rank vocabulary shards (the last one padded with zero columns) and one combine."""
+    shard = -(-vocab // tp)
+    padded = torch.zeros(full.shape[0], shard * tp, dtype=full.dtype, device=full.device)
+    padded[:, :vocab] = full
+    stats = [
+        shard_stats(
+            padded[:, r * shard : (r + 1) * shard].contiguous(),
+            tokens,
+            lens,
+            temperature,
+            num_contexts=num_contexts,
+            width=width,
+            col_base=r * shard,
+            vocab_size=vocab,
+        )
+        for r in range(tp)
+    ]
+    return combine_shard_stats(torch.cat(stats), temperature, tokens.shape[0], width)
+
+
 @needs_gpu
 @pytest.mark.parametrize(
     "dtype,num_contexts,num_gens,width,vocab",
     [
-        # Many rows: one program per row; the vocabulary is not a multiple of the block size.
+        # Many rows: one program per row; the vocabulary does not divide over the shards.
         (torch.bfloat16, 2, 6, 6, 32003),
         # Few rows over a large vocabulary: rows are split over the vocabulary and combined.
         (torch.bfloat16, 0, 1, 6, 151936),
@@ -50,7 +75,7 @@ def _reference(logits, tokens, lens, temperature, num_contexts, width):
     ],
 )
 def test_target_logprobs_matches_reference(dtype, num_contexts, num_gens, width, vocab):
-    """The scores equal the fp64 log-softmax."""
+    """Dense scores and scores combined from four vocabulary shards both equal the fp64 log-softmax."""
     torch.manual_seed(0)
     batch = num_contexts + num_gens
     lens = torch.randint(1, width + 1, (batch,))
@@ -63,8 +88,10 @@ def test_target_logprobs_matches_reference(dtype, num_contexts, num_gens, width,
     expected = _reference(logits, tokens, lens, temperature, num_contexts, width)
     args = (tokens.cuda(), lens.to(torch.int32).cuda(), temperature.cuda())
 
-    out = target_logprobs(logits.cuda(), *args, num_contexts=num_contexts, width=width)
-    torch.testing.assert_close(out.cpu().double(), expected, atol=2e-4, rtol=1e-5)
+    dense = target_logprobs(logits.cuda(), *args, num_contexts=num_contexts, width=width)
+    torch.testing.assert_close(dense.cpu().double(), expected, atol=2e-4, rtol=1e-5)
+    sharded = _sharded(logits.cuda(), *args, num_contexts, width, vocab, tp=4)
+    torch.testing.assert_close(sharded.cpu().double(), expected, atol=2e-4, rtol=1e-5)
 
 
 @needs_gpu
@@ -81,6 +108,7 @@ def test_the_most_likely_token_scores_zero_at_any_temperature(vocab):
     temperature = torch.tensor([1e-8], device="cuda")
     out = target_logprobs(logits, tokens, lens, temperature, num_contexts=1, width=1)
     assert out.item() == 0.0
+    assert _sharded(logits, tokens, lens, temperature, 1, 1, vocab, tp=2).item() == 0.0
 
     tied = torch.full((1, 2), 16777216.0, device="cuda")
     out = target_logprobs(
@@ -92,7 +120,7 @@ def test_the_most_likely_token_scores_zero_at_any_temperature(vocab):
 @needs_gpu
 def test_degenerate_rows_score_cleanly():
     """A guided-decoding mask (-inf) leaves the normaliser finite, a fully masked row has no distribution and scores
-    0, padding tokens are never read, and an empty batch scores nothing."""
+    0 on every path, padding tokens are never read, and an empty batch scores nothing."""
     vocab, width = 4096, 3
     ones = torch.ones(1, device="cuda")
     logits = torch.randn(width, vocab, device="cuda")
@@ -108,6 +136,7 @@ def test_degenerate_rows_score_cleanly():
     masked = torch.full((1, vocab), float("-inf"), device="cuda")
     token, one = torch.zeros((1, 1), dtype=torch.int32, device="cuda"), lens // 2
     assert target_logprobs(masked, token, one, ones, num_contexts=1, width=1).item() == 0.0
+    assert _sharded(masked, token, one, ones, 1, 1, vocab, tp=2).item() == 0.0
 
     empty = torch.zeros(0, 3, dtype=torch.int32, device="cuda")
     no_lens, no_divisors = (
@@ -118,6 +147,7 @@ def test_degenerate_rows_score_cleanly():
     assert target_logprobs(
         no_logits, empty, no_lens, no_divisors, num_contexts=0, width=3
     ).shape == (0, 3)
+    assert _sharded(no_logits, empty, no_lens, no_divisors, 0, 3, 16, tp=1).shape == (0, 3)
 
 
 @needs_gpu
@@ -153,10 +183,13 @@ def test_batch_shapes_do_not_compile_new_kernels():
 
 
 @needs_gpu
-def test_a_captured_graph_scores_whatever_its_divisors_hold_at_replay():
+def test_a_captured_graph_scores_whatever_its_divisors_hold_at_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Through a real metadata object: steps that cannot hold a request publish nothing; a graph captured while no
     request asks (every divisor 0) still scores, at replay, the requests that ask afterwards, because the divisors
-    are device buffers updated in place and the capture step publishes."""
+    are device buffers updated in place and the capture step publishes. A step whose logits are vocabulary shards
+    (DFlash and DSpark sampling on the shard) is scored through the per-rank statistics and one all-gather."""
     torch.manual_seed(4)
     batch, width, vocab = 2, 3, 151936
     config = MTPDecodingConfig(num_nextn_predict_layers=width)
@@ -185,10 +218,6 @@ def test_a_captured_graph_scores_whatever_its_divisors_hold_at_replay():
     assert OUTPUT_KEY not in outputs
 
     meta.is_cuda_graph = True  # the sampled variant is captured while no request asks
-    # A vocabulary shard has the row count of dense logits, so only the flag tells them apart.
-    shard_outputs = {**outputs, "logits_vocab_shard": True}
-    publish_target_logprobs(shard_outputs, logits, meta, 0)
-    assert OUTPUT_KEY not in shard_outputs and UNAVAILABLE_KEY in shard_outputs
     publish_target_logprobs(outputs, logits, meta, 0)  # warm up (compiles outside the capture)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -203,6 +232,39 @@ def test_a_captured_graph_scores_whatever_its_divisors_hold_at_replay():
             logits.cpu(), tokens.cpu(), lens.cpu(), torch.tensor(values), 0, width
         )
         torch.testing.assert_close(scores.cpu().double(), expected, atol=2e-4, rtol=1e-5)
+
+    # Rank 0 of a tensor-parallel pair; the patched all-gather adds rank 1's statistics.
+    half = vocab // 2
+    divisors.copy_(torch.tensor([1.0, 0.7]))
+    mapping = SimpleNamespace(tp_size=2, enable_attention_dp=False)
+    head = SimpleNamespace(col_base=0, vocab_size=vocab, lm_head=SimpleNamespace(mapping=mapping))
+    other_rank = shard_stats(
+        logits[:, half:].contiguous(), tokens, lens, divisors, num_contexts=0, width=width,
+        col_base=half, vocab_size=vocab,
+    )  # fmt: skip
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.distributed.allgather",
+        lambda stats, mapping, dim: torch.cat([stats, other_rank]),
+    )
+    shard = VocabShardedLogits(head, logits[:, :half].contiguous())
+    sharded = {"new_tokens": tokens, "new_tokens_lens": lens}
+    publish_target_logprobs(sharded, shard, meta, 0)
+    expected = _reference(
+        logits.cpu(), tokens.cpu(), lens.cpu(), torch.tensor([1.0, 0.7]), 0, width
+    )
+    torch.testing.assert_close(sharded[OUTPUT_KEY].cpu().double(), expected, atol=2e-4, rtol=1e-5)
+    # Shards are not scored under attention DP, nor without the head that says which columns they hold.
+    mapping.enable_attention_dp = True
+    refused = {"new_tokens": tokens, "new_tokens_lens": lens}
+    publish_target_logprobs(refused, shard, meta, 0)
+    headless = {"new_tokens": tokens, "new_tokens_lens": lens, "logits_vocab_shard": True}
+    publish_target_logprobs(headless, logits, meta, 0)
+    # Neither is a logits tensor the scorer can read: an absent input, and an object that is no tensor.
+    absent, foreign = ({"new_tokens": tokens, "new_tokens_lens": lens} for _ in range(2))
+    publish_target_logprobs(absent, None, meta, 0)
+    publish_target_logprobs(foreign, object(), meta, 0)
+    for out in (refused, headless, absent, foreign):
+        assert OUTPUT_KEY not in out and UNAVAILABLE_KEY in out
 
 
 @needs_gpu
@@ -317,23 +379,8 @@ def test_greedy_request_decodes_the_same_tokens_with_and_without_logprobs(tmp_pa
 
 
 @pytest.mark.cpu_only
-def test_dflash_declines_target_logprobs_when_its_head_is_vocabulary_parallel():
-    """A bound head hands the scorer vocabulary shards, so admission refuses the request; unbound, it does not."""
-    from types import SimpleNamespace
-
-    from tensorrt_llm._torch.speculative.dflash import DFlashWorker
-
-    worker = DFlashWorker.__new__(DFlashWorker)
-    worker._vocab_parallel = None
-    assert worker.target_logprobs_unsupported_reason() is None
-    worker._vocab_parallel = SimpleNamespace(head=object())
-    assert "vocabulary" in worker.target_logprobs_unsupported_reason()
-
-
 def test_first_token_scalar_logprob_converts_to_dict_with_unknown_rank():
     """A scalar score from a speculative context worker keeps its value; its rank is unknown, not 1."""
-    from types import SimpleNamespace
-
     from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 
     params = SimpleNamespace(first_gen_log_probs=[-1.2], first_gen_tokens=[7])
