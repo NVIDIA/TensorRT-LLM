@@ -4224,7 +4224,12 @@ class PyExecutor:
                                  "_release_unused_nvlink_one_sided_workspaces",
                                  None)
         if callable(release_nvlink):
-            release_nvlink()
+            try:
+                release_nvlink()
+            except Exception as error:
+                logger.error(
+                    f"Failed to release unused NVLinkOneSided workspaces during local cleanup: {error}"
+                )
 
     @staticmethod
     def _release_unused_nvlink_one_sided_workspaces() -> None:
