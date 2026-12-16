@@ -72,7 +72,6 @@ sample attended on its own.
 | `TLLM_SAMPLING_SHARED_PREFIX_MIN_GROUP` | `2` | Fewest samples in a group. |
 | `TLLM_SAMPLING_SHARED_PREFIX_MIN_SHARED_TOKENS` | unset | Fewest shared prefix tokens of a group, counted in full KV pages. When unset, a group with full multi-head attention shares only if it saves enough KV reads; a GQA group always shares. |
 | `TLLM_SAMPLING_SHARED_PREFIX_MAX_GROUPS` | `8` | Most groups that share in one step; further groups are attended as usual. |
-| `TLLM_SAMPLING_SHARED_PREFIX_TRITON_SPLITS` | unset | Triton kernels only: the runs (1 to 8) each group's shared pages are cut into, to balance the programs of one step. Unset, blank or `0` chooses them from the batch; a value above 8 uses 8. |
 
 ## Metrics
 

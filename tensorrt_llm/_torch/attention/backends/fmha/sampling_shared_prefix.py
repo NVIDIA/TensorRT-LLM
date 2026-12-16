@@ -104,7 +104,6 @@ from .shared_prefix_fa4 import (
 from .shared_prefix_triton import (
     TritonPrefix,
     TritonTail,
-    prefix_splits_from_env,
     triton_prefix_splits,
     triton_supported,
 )
@@ -797,10 +796,18 @@ class _SamplingState:
     draft_buffers: Optional[_StepBuffers] = None
     """q_len = 1 variant of ``buffers`` for the draft layer's chained steps."""
     draft_logged: bool = False
+    """The first draft-layer call that the library served was logged."""
+    draft_plan_logged: bool = False
+    """The first draft plan was logged."""
     draft_manager_ref: Optional[weakref.ref] = None
-    """The separate draft KV-cache manager the draft buffers were planned from."""
+    """The separate draft KV-cache manager the draft buffers were planned from this step."""
+    draft_cache_ref: Optional[weakref.ref] = None
+    """The draft KV-cache manager that ``draft_layout`` and ``draft_pool_pages`` were read from."""
     draft_layout: Optional[tuple] = None
-    """(pool index, page scale, page divisor) of the draft manager's first layer."""
+    """(pool index, page scale, page divisor) of the draft manager's first layer; None when its
+    pool does not fit the plan's KV heads and head size."""
+    draft_pool_pages: Optional[int] = None
+    """Pages of the draft manager's pool."""
     draft_grouping: Optional[_Grouping] = None
     draft_pages: Optional[np.ndarray] = None
     """[rows, pages] draft host block-table entries ``draft_grouping`` was built from."""
@@ -846,7 +853,6 @@ def check_env() -> None:
             _int_env(name, 0)
         except ValueError:
             raise ValueError(f"{name} must be an integer, got {os.environ[name]!r}.") from None
-    prefix_splits_from_env()
 
 
 def group_saved_bytes(rows: np.ndarray, tokens: np.ndarray, shape: tuple) -> np.ndarray:
@@ -996,45 +1002,68 @@ def _plan_draft_buffers(
     ):
         return
     shim = SimpleNamespace(kv_cache_manager=draft_manager, request_ids=metadata.request_ids)
-    first_layer = min(draft_manager.layer_offsets)
-    layout = page_layout(shim, first_layer)
-    pool = draft_manager.get_buffers(first_layer, kv_layout="HND")
-    if pool is None or (int(pool.size(2)), int(pool.size(4))) != (state.shape[1], state.shape[2]):
+    if state.draft_cache_ref is None or state.draft_cache_ref() is not draft_manager:
+        # A new draft manager: read its layout and pool once, and drop what was built from the
+        # old one. A pool of another shape leaves ``draft_layout`` unset, so the layer is skipped.
+        state.draft_cache_ref = weakref.ref(draft_manager)
+        state.draft_layout = state.draft_pool_pages = None
+        state.draft_grouping = state.draft_pages = state.draft_table_rows = None
+        first_layer = min(draft_manager.layer_offsets)
+        pool = draft_manager.get_buffers(first_layer, kv_layout="HND")
+        if pool is not None and (int(pool.size(2)), int(pool.size(4))) == (
+            state.shape[1],
+            state.shape[2],
+        ):
+            state.draft_layout = page_layout(shim, first_layer)
+            state.draft_pool_pages = int(pool.size(0))
+    layout = state.draft_layout
+    if layout is None:
         return
     table_rows = _table_rows(shim, rows).numpy()
     offsets = draft_manager.host_kv_cache_block_offsets.numpy()[layout[0], :, 0, :]
     last_pages = (kv_lens - 1) // tokens_per_block
     private_from = (kv_lens - q_len) // tokens_per_block
     old = state.draft_grouping
+    # The grouping reads the pages before each row's first token of the step. The last block of
+    # the draft cache is freed and grown again when drafts are rejected, so the check stops at
+    # ``private_from``, not at the last page.
+    same_rows = (
+        old is not None
+        and old.num_rows == rows
+        and np.array_equal(state.draft_table_rows, table_rows)
+        and _pages_unchanged(state.draft_pages, offsets, table_rows, old.private_from)
+    )
     if (
-        old is None
-        or old.num_rows != rows
-        or not np.array_equal(state.draft_table_rows, table_rows)
-        or not _pages_unchanged(state.draft_pages, offsets, table_rows, old.last_pages)
+        not same_rows
         or not np.array_equal(old.private_from, private_from)
         or not np.array_equal(old.last_pages, last_pages)
     ):
         width = int(last_pages.max()) + 1
         host_pages = offsets[table_rows, :width]
-        pages_all = np.clip(
-            host_pages.astype(np.int64) * layout[1] // layout[2], 0, int(pool.size(0)) - 1
-        )
-        state.grouping_counter += 1
-        built = _build_grouping(
-            state.grouping_counter,
-            table_rows,
-            pages_all,
-            kv_lens,
-            tokens_per_block,
-            max_sharing_groups=state.buffers.num_groups - 1,
-            padded_groups=state.buffers.num_groups,
-            q_len=q_len,
-            group_pays=_group_filter(1, state.shape),
-            groupable=_real_row_mask(metadata, rows),
-        )
-        state.draft_grouping = dataclasses.replace(
-            built, q_len=1, qo_indptr=(built.qo_indptr // q_len).astype(np.int32)
-        )
+        advanced = _advance(old, private_from, last_pages) if same_rows else None
+        if advanced is None:
+            pages_all = np.clip(
+                host_pages.astype(np.int64) * layout[1] // layout[2],
+                0,
+                state.draft_pool_pages - 1,
+            )
+            state.grouping_counter += 1
+            built = _build_grouping(
+                state.grouping_counter,
+                table_rows,
+                pages_all,
+                kv_lens,
+                tokens_per_block,
+                max_sharing_groups=state.buffers.num_groups - 1,
+                padded_groups=state.buffers.num_groups,
+                q_len=q_len,
+                group_pays=_group_filter(1, state.shape),
+                groupable=_real_row_mask(metadata, rows),
+            )
+            advanced = dataclasses.replace(
+                built, q_len=1, qo_indptr=(built.qo_indptr // q_len).astype(np.int32)
+            )
+        state.draft_grouping = advanced
         state.draft_pages = host_pages
         state.draft_table_rows = table_rows
     if eager and state.draft_grouping.num_sharing == 0:
@@ -1053,9 +1082,9 @@ def _plan_draft_buffers(
         )
     if state.draft_grouping.version != draft.uploaded_version:
         draft.upload(state.draft_grouping)
-    state.draft_layout = layout
     state.draft_manager_ref = weakref.ref(draft_manager)
-    if not state.draft_logged:
+    if not state.draft_plan_logged:
+        state.draft_plan_logged = True
         g = state.draft_grouping
         logger.info(
             f"{LIB_NAME}: draft layer planned from the draft KV manager: {g.num_sharing} sharing "

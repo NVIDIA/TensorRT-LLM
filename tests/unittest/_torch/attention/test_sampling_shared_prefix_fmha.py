@@ -62,14 +62,12 @@ needs_kernel = pytest.mark.skipif(
 BACKENDS = ["fa4", "triton"]
 
 
-def _require_backend(backend, prefix_splits=1, tail_splits=1):
-    """Skip a case of a backend the GPU cannot run, or a split-KV tail of the Triton backend."""
+def _require_backend(backend):
+    """Skip a case of a backend the GPU cannot run."""
     if backend == "fa4" and not _fa4_available():
         pytest.skip("needs SM90 or SM100 and FlashAttention-4")
     if backend == "triton" and not _triton_available():
         pytest.skip("needs a GPU Triton supports with bf16 tensor cores")
-    if backend == "triton" and tail_splits > 1:
-        pytest.skip("the Triton tail has no split-KV")
 
 
 def _backend_classes(backend):
@@ -409,6 +407,31 @@ def test_kernel_backend_is_detected_from_the_gpu():
     assert lib._kernel_backend(96, torch.bfloat16, None) is None
 
 
+@pytest.mark.parametrize(
+    "capability,expected",
+    [
+        ((7, 5), None),  # no bf16 tensor cores
+        ((8, 0), "triton"),
+        ((8, 6), "triton"),
+        ((8, 9), "triton"),
+        ((9, 0), "fa4"),
+        ((10, 0), "fa4"),
+        ((12, 0), "triton"),  # RTX PRO 6000: the FlashAttention-4 forward has no paged KV here
+        ((12, 1), "triton"),
+    ],
+)
+def test_kernel_backend_per_compute_capability(capability, expected, monkeypatch):
+    """FlashAttention-4 on SM90 and SM100, Triton on the other GPUs with bf16 tensor cores."""
+    from tensorrt_llm._torch.attention.backends.fmha import flash_attn4_kernels as fa4_kernels
+    from tensorrt_llm._torch.attention.backends.fmha import shared_prefix_fa4
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
+    monkeypatch.setattr(fa4_kernels, "_fa4_sm", lambda index: capability[0] * 10 + capability[1])
+    monkeypatch.setattr(shared_prefix_fa4, "fa4_forward", lambda: object())
+    assert lib._kernel_backend(128, torch.bfloat16, None) == expected
+
+
 def test_beam_search_batches_and_a_v1_manager_are_declined():
     """n-sample batches on the V2 manager only: with ``beam_width > 1`` or a V1 manager (no index
     mapper) the library plans nothing and the regular kernel runs."""
@@ -472,6 +495,8 @@ def _planner_meta(host, request_ids, slot_of, kv_lens, tpb, *, q_len, caches, in
         get_buffers=lambda layer, kv_layout: torch.empty(
             (512, 2, kv_heads, tpb, head_dim), dtype=torch.bfloat16, device="meta"
         ),
+        tokens_per_block=tpb,
+        host_kv_cache_block_offsets=host,
     )
     return SimpleNamespace(
         fmha_plan_caches=caches,
@@ -585,9 +610,11 @@ def test_draft_step_dispatch_cache_key_and_eager_decline(monkeypatch):
             layer_offsets={1: 0},
             kv_factor=2,
             max_beam_width=1,
-            index_mapper=SimpleNamespace(get_index=lambda rid: rid - 1),
+            # Slots and page scale other than the target's ({1: 0, 2: 1}, 2): a draft step routed
+            # through the target's table rows or scale would read other pages.
+            index_mapper=SimpleNamespace(get_index=lambda rid: 2 - rid),
             layer_to_pool_mapping_dict={0: 0},
-            get_layer_page_index_scale=lambda layer_idx: 2,
+            get_layer_page_index_scale=lambda layer_idx: 4,
             get_buffers=lambda layer, kv_layout: torch.empty(
                 (512, 2, 20, tpb, 128), dtype=torch.bfloat16, device="meta"
             ),
@@ -611,6 +638,15 @@ def test_draft_step_dispatch_cache_key_and_eager_decline(monkeypatch):
     meta, state, manager = planned(host, is_cuda_graph=False)
     assert state.draft_buffers is not None and state.draft_manager_ref is not None
     assert lib.SamplingSharedPrefixFmha.selection_cache_key(meta) != key_without
+    # The draft layer is planned from the draft manager's own slots and page scale, and the device
+    # tables hold the draft grouping.
+    assert state.draft_table_rows.tolist() == [1, 0]
+    assert state.draft_layout != lib.page_layout(meta, 0)
+    torch.cuda.synchronize()
+    uploaded, grouping = state.draft_buffers, state.draft_grouping
+    assert uploaded.perm.cpu().tolist() == grouping.perm.tolist()
+    assert uploaded.shared.cpu().tolist() == grouping.shared_g.tolist()
+    assert uploaded.empty.cpu().tolist() == grouping.prefix_empty.tolist()
 
     # An eager step whose draft pages share nothing is declined; a CUDA graph step is planned.
     _, state, _ = planned(alone, is_cuda_graph=False)
@@ -641,7 +677,7 @@ def test_draft_step_dispatch_cache_key_and_eager_decline(monkeypatch):
     # The target manager in place of the draft one: the plan describes the target step.
     assert not library._is_supported(q, None, None, meta, forward_args)
     # A draft layout other than the planned one.
-    manager.get_layer_page_index_scale = lambda layer_idx: 4
+    manager.get_layer_page_index_scale = lambda layer_idx: 2
     assert not library._is_supported(q, None, None, draft_meta, forward_args)
     # No draft plan: the draft layer takes the regular kernel.
     meta, state, manager = planned(None, is_cuda_graph=False)
@@ -1109,8 +1145,21 @@ def _run(case, pool, q, k, v, out, prefix, tail, head_dim):
                            prefix=prefix, tail=tail, sm_scale=1.0 / math.sqrt(head_dim))  # fmt: skip
 
 
+# (backend, prefix runs, tail runs, minimum split tokens). The Triton tail has no split-KV.
+_SPLIT_CASES = [
+    (backend, prefix_splits, tail_splits, min_split_tokens)
+    for backend in BACKENDS
+    for prefix_splits, tail_splits, min_split_tokens in [
+        (1, 1, 512),
+        (3, 1, 32),
+        (1, 4, 32),
+        (8, 16, 32),
+    ]
+    if backend != "triton" or tail_splits == 1
+]
+
+
 @needs_kernel
-@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize(
     "num_heads,num_kv_heads,head_dim,q_len,shuffled,placeholder_rows,overshoot,massive",
     [
@@ -1121,10 +1170,7 @@ def _run(case, pool, q, k, v, out, prefix, tail, head_dim):
         (20, 20, 64, 9, True, 2, False, False),
     ],
 )
-@pytest.mark.parametrize(
-    "prefix_splits,tail_splits,min_split_tokens",
-    [(1, 1, 512), (3, 1, 32), (1, 4, 32), (8, 16, 32)],
-)
+@pytest.mark.parametrize("backend,prefix_splits,tail_splits,min_split_tokens", _SPLIT_CASES)
 def test_shared_prefix_attention_matches_dense_and_writes_kv(
     backend, num_heads, num_kv_heads, head_dim, q_len, shuffled, placeholder_rows, overshoot,
     massive, prefix_splits, tail_splits, min_split_tokens, monkeypatch,
@@ -1135,7 +1181,7 @@ def test_shared_prefix_attention_matches_dense_and_writes_kv(
     cached + j."""
     from tensorrt_llm._torch.attention.backends.fmha import flash_attn4_kernels as fa4_kernels
 
-    _require_backend(backend, prefix_splits, tail_splits)
+    _require_backend(backend)
     # One page (32 tokens) per run/chunk at least: the 4 shared pages really split.
     monkeypatch.setattr(fa4_kernels, "MIN_SPLIT_TOKENS", min_split_tokens)
     for seed in range(2):
@@ -1177,7 +1223,7 @@ def test_shared_prefix_attention_matches_dense_at_long_context(backend, prefix_s
     """Epic-sized shapes (20 MHA heads of size 128, 9 query tokens): 4,096 shared tokens per group
     and private tails up to 2,000 tokens, whole or with the prefix cut into 4 runs, against the
     float64 reference."""
-    _require_backend(backend, prefix_splits)
+    _require_backend(backend)
     num_heads, head_dim, q_len = 20, 128, 9
     case = _spec_case(num_heads, num_heads, head_dim, q_len, True, 2, 3, False,
                       prefix_pages=128, max_cached=2000)  # fmt: skip
@@ -1261,10 +1307,12 @@ def test_draft_layer_shared_prefix_matches_dense_with_a_separate_draft_manager()
             next_page += private
             kv_target.append(kv)
 
-    def block_offsets(page_tables):
+    draft_shift = 7  # the draft manager keeps request r in slot (r + 7) % rows, not in slot r
+
+    def block_offsets(page_tables, shift=0):
         host = torch.zeros(1, rows, 2, max_blocks, dtype=torch.int32)
         for r, t in enumerate(page_tables):
-            host[0, r, 0, : len(t)] = torch.tensor(t)
+            host[0, (r + shift) % rows, 0, : len(t)] = torch.tensor(t)
         return host
 
     host = block_offsets(tables)
@@ -1276,18 +1324,19 @@ def test_draft_layer_shared_prefix_matches_dense_with_a_separate_draft_manager()
     ).bfloat16()
     shuffle = torch.randperm(total_pages, generator=torch.Generator().manual_seed(3))
     draft_tables = [[int(shuffle[x]) for x in t] for t in tables]
-    draft_host = block_offsets(draft_tables)
-    draft_offsets = (draft_host * 2).to(dev)
+    draft_host = block_offsets(draft_tables, draft_shift)
+    # The device table is in batch order (slot order only in the host table).
+    draft_offsets = (block_offsets(draft_tables) * 2).to(dev)
 
     class Manager(SimpleNamespace):  # a subclass takes the weak reference the library keeps
         pass
 
-    def make_manager(layer, buffers, host_offsets=None):
+    def make_manager(layer, buffers, host_offsets=None, shift=0):
         fields = dict(
             layer_offsets={layer: 0},
             kv_factor=2,
             max_beam_width=1,
-            index_mapper=SimpleNamespace(get_index=lambda rid: rid - 1),
+            index_mapper=SimpleNamespace(get_index=lambda rid: (rid - 1 + shift) % rows),
             layer_to_pool_mapping_dict={0: 0},
             get_layer_page_index_scale=lambda li: 2,
             get_buffers=lambda layer_idx, kv_layout: buffers,
@@ -1297,7 +1346,7 @@ def test_draft_layer_shared_prefix_matches_dense_with_a_separate_draft_manager()
         return Manager(**fields)
 
     manager = make_manager(0, pool)
-    draft_manager = make_manager(40, draft_pool, draft_host)
+    draft_manager = make_manager(40, draft_pool, draft_host, draft_shift)
     caches = {}
 
     class Attn(SimpleNamespace):  # weak-referenced by the library, like the managers
@@ -1337,6 +1386,15 @@ def test_draft_layer_shared_prefix_matches_dense_with_a_separate_draft_manager()
     assert state.draft_buffers is not None and state.draft_manager_ref is not None
     assert state.draft_grouping.num_sharing == groups
 
+    def assert_uploaded():
+        """The device tables hold the draft grouping, so a stale grouping cannot pass unseen."""
+        torch.cuda.synchronize()
+        uploaded, grouping = state.draft_buffers, state.draft_grouping
+        assert uploaded.perm.cpu().tolist() == grouping.perm.tolist()
+        assert uploaded.shared.cpu().tolist() == grouping.shared_g.tolist()
+        assert uploaded.empty.cpu().tolist() == grouping.prefix_empty.tolist()
+
+    assert_uploaded()
     library = lib.SamplingSharedPrefixFmha(attn)
     draft_meta = SimpleNamespace(**vars(meta))
     draft_meta.kv_cache_manager = draft_manager
@@ -1410,10 +1468,14 @@ def test_draft_layer_shared_prefix_matches_dense_with_a_separate_draft_manager()
         tables2[r][:prefix_pages] = head
     draft_tables2 = [[int(shuffle[x]) for x in t] for t in tables2]
     host.copy_(block_offsets(tables2))
-    draft_host.copy_(block_offsets(draft_tables2))
+    draft_host.copy_(block_offsets(draft_tables2, draft_shift))
     offsets.copy_(host * 2)
-    draft_offsets.copy_(draft_host * 2)
+    draft_offsets.copy_(block_offsets(draft_tables2) * 2)
+    version = state.draft_grouping.version
     lib._plan_sampling_step(meta)
+    assert state.draft_grouping.version != version  # the draft pages changed: regrouped
+    assert state.draft_grouping.num_sharing >= 1
+    assert_uploaded()
     kv_draft = [k - 3 + 5 for k in kv_target]
     kv_dev.copy_(torch.tensor(kv_draft, dtype=torch.int32))
     fresh_inputs()
@@ -1426,16 +1488,30 @@ def test_draft_layer_shared_prefix_matches_dense_with_a_separate_draft_manager()
     spare = int(shuffle[total_pages - 1])
     draft_tables3 = [list(t) for t in draft_tables2]
     draft_tables3[1][0] = spare
-    draft_host.copy_(block_offsets(draft_tables3))
-    draft_offsets.copy_(draft_host * 2)
+    draft_host.copy_(block_offsets(draft_tables3, draft_shift))
+    draft_offsets.copy_(block_offsets(draft_tables3) * 2)
+    version = state.draft_grouping.version
     lib._plan_sampling_step(meta)
+    assert state.draft_grouping.version != version  # a page before the step changed: regrouped
     assert state.draft_grouping.num_sharing >= 1
+    assert not state.draft_grouping.shareable_rows[1]  # row 1 left the group
+    assert_uploaded()
     kv_draft = [k - 3 + 6 for k in kv_target]
     kv_dev.copy_(torch.tensor(kv_draft, dtype=torch.int32))
     fresh_inputs()
     graph.replay()
     torch.cuda.synchronize()
     assert max_error(kv_draft, draft_tables3) < tolerance, "replay after a draft page changed"
+
+    # Every row crossing a page boundary moves the grouping on without rebuilding it (the pages it
+    # read are unchanged), and the uploaded tables stay those of the grouping.
+    version = state.draft_grouping.version
+    meta.kv_lens_runtime = torch.tensor([k + tpb for k in kv_target])
+    lib._plan_sampling_step(meta)
+    assert state.draft_grouping.version == version
+    expected_private = [(k + tpb - target_q_len) // tpb for k in kv_target]
+    assert state.draft_grouping.private_from.tolist() == expected_private
+    assert_uploaded()
 
 
 def test_fa4_prefix_splits_follow_the_grid():
@@ -1447,55 +1523,10 @@ def test_fa4_prefix_splits_follow_the_grid():
     assert fa4_prefix_splits(4, 9, 20, 20, 132) == 7  # MHA: 1 tile x 20 heads
 
 
-@pytest.mark.parametrize(
-    "env,expected",
-    [
-        (None, 8),  # 4 requests x 28 heads leave the SMs idle: as many runs as allowed
-        ("0", 8),  # 0 means automatic
-        ("", 8),  # a blank value is unset
-        ("  ", 8),
-        (" 3 ", 3),
-        ("1", 1),
-        ("4", 4),
-        ("100", 8),  # capped at MAX_PREFIX_SPLITS
-    ],
-)
-def test_triton_prefix_splits_env_override(env, expected, monkeypatch):
+def test_triton_prefix_splits_follow_the_grid():
     from tensorrt_llm._torch.attention.backends.fmha import shared_prefix_triton as triton_lib
 
-    if env is None:
-        monkeypatch.delenv(triton_lib.PREFIX_SPLITS_ENV, raising=False)
-    else:
-        monkeypatch.setenv(triton_lib.PREFIX_SPLITS_ENV, env)
-    assert triton_lib.triton_prefix_splits(4, 28, 132) == expected
-
-
-@pytest.mark.parametrize("env", ["auto", "1.5", "-1"])
-def test_triton_prefix_splits_env_rejects_a_malformed_value(env, monkeypatch):
-    """A bad value fails when the library checks its settings, with the variable named."""
-    from tensorrt_llm._torch.attention.backends.fmha import shared_prefix_triton as triton_lib
-
-    monkeypatch.setenv(triton_lib.PREFIX_SPLITS_ENV, env)
-    with pytest.raises(ValueError, match=triton_lib.PREFIX_SPLITS_ENV):
-        lib.check_env()
-    with pytest.raises(ValueError, match=triton_lib.PREFIX_SPLITS_ENV):
-        triton_lib.triton_prefix_splits(4, 28, 132)
-
-
-def test_triton_prefix_splits_env_above_the_maximum_warns(monkeypatch):
-    from tensorrt_llm._torch.attention.backends.fmha import shared_prefix_triton as triton_lib
-
-    warnings = []
-    monkeypatch.setattr(triton_lib.logger, "warning", warnings.append)
-    monkeypatch.setenv(triton_lib.PREFIX_SPLITS_ENV, "100")
-    assert triton_lib.prefix_splits_from_env() == triton_lib.MAX_PREFIX_SPLITS
-    assert len(warnings) == 1 and triton_lib.PREFIX_SPLITS_ENV in warnings[0]
-
-
-def test_triton_prefix_splits_automatic_follows_the_grid(monkeypatch):
-    from tensorrt_llm._torch.attention.backends.fmha import shared_prefix_triton as triton_lib
-
-    monkeypatch.delenv(triton_lib.PREFIX_SPLITS_ENV, raising=False)
+    assert triton_lib.triton_prefix_splits(4, 28, 132) == triton_lib.MAX_PREFIX_SPLITS  # idle SMs
     assert triton_lib.triton_prefix_splits(120, 28, 132) == 1  # enough programs already
     assert triton_lib.triton_prefix_splits(30, 28, 132) == 2
 
@@ -1686,18 +1717,21 @@ def test_eagle3_greedy_n_sampling_matches_regular_attention_e2e(model):
     n, max_tokens = 6, 16
 
     def run(env):
+        # ``_env`` keeps the worker in this process, so the step counters are readable here.
         with _env({"TLLM_ALLOW_N_GREEDY_DECODING": "1", **env}):
             with _eagle3_llm(model, prompts, n, max_tokens, 8) as llm:
                 sampling = SamplingParams(
                     n=n, top_k=1, max_tokens=max_tokens, ignore_eos=True, end_id=-1
                 )
                 outputs = llm.generate(prompts, sampling_params=sampling)
-        return [[tuple(c.token_ids) for c in out.outputs] for out in outputs]
+                shared_steps = lib.step_stats().shared_request_steps
+        return [[tuple(c.token_ids) for c in out.outputs] for out in outputs], shared_steps
 
     fa4_decode = ",+flash_attn4_generation" if _fa4_available() else ""
     # The reference opts the library out, whatever the calling process has set.
-    reference = run({"TLLM_FMHA_LIBS": f"-{lib.LIB_NAME}{fa4_decode}"})
-    candidate = run({**_LIBRARY_ENV, "TLLM_FMHA_LIBS": f"+{lib.LIB_NAME}{fa4_decode}"})
+    reference, _ = run({"TLLM_FMHA_LIBS": f"-{lib.LIB_NAME}{fa4_decode}"})
+    candidate, shared_steps = run({**_LIBRARY_ENV, "TLLM_FMHA_LIBS": f"+{lib.LIB_NAME}{fa4_decode}"})
+    assert shared_steps > 0, "the library served no step, so the comparison proves nothing"
     assert len(reference) == len(candidate) == len(prompts)
     for ref_samples, cand_samples in zip(reference, candidate):
         assert len(ref_samples) == len(cand_samples) == n
