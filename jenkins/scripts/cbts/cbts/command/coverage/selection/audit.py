@@ -81,127 +81,136 @@ class _Args:
 
 
 def _run(args: _Args) -> int:
-    db = TouchDB.open(args.db)
-    known = db.known_tests()
-    stages = db.known_by_stage()
-    footprint = db.per_test_footprint()
+    with TouchDB.open(args.db) as db:
+        known = db.known_tests()
+        stages = db.known_by_stage()
+        footprint = db.per_test_footprint()
+        python_hit_tests = {t for t, n in footprint.items() if n > 0}
 
-    print(f"=== CBTS coverage DB audit: {args.db} ===\n")
+        print(f"=== CBTS coverage DB audit: {args.db} ===\n")
 
-    # -- Format --
-    print("## Format")
-    if stages:
-        print(f"  test field: stage-prefixed  ({len(stages)} instrumented stage(s) derivable)")
-    elif known:
-        print(
-            "  test field: BARE nodeid  !! WARNING: no stage prefix -> per-stage narrowing impossible"
+        # -- Format --
+        print("## Format")
+        if stages:
+            print(f"  test field: stage-prefixed  ({len(stages)} instrumented stage(s) derivable)")
+        elif known:
+            print(
+                "  test field: BARE nodeid  !! WARNING: no stage prefix -> per-stage narrowing impossible"
+            )
+        sv = db.schema_version()
+        commit = db.collection_commit()
+        print(f"  schema_version: {sv}")
+        print(f"  collection commit: {commit or 'not stored (artifact metadata owns freshness)'}")
+
+        # -- Scale --
+        print("\n## Scale")
+        native_files_meta = db.meta("native_files")
+        native_suffix = (
+            f" native_files={native_files_meta}" if native_files_meta is not None else ""
         )
-    sv = db.schema_version()
-    commit = db.collection_commit()
-    print(f"  schema_version: {sv}")
-    print(f"  collection commit: {commit or 'not stored (artifact metadata owns freshness)'}")
-
-    # -- Scale --
-    print("\n## Scale")
-    print(
-        f"  known tests: {len(known)}  |  meta: tests={db.meta('tests')} files={db.meta('files')} "
-        f"functions={db.meta('functions')}"
-    )
-    fr, qr = db.meta("file_rate_pct"), db.meta("func_rate_pct")
-    if fr or qr:
-        print(f"  coverage rate: files {fr}%  functions {qr}%")
-
-    # -- Per-stage --
-    print("\n## Instrumented stages")
-    for stage in sorted(stages):
-        print(f"  {stage}: {len(stages[stage])} known")
-
-    # -- Completeness --
-    untrusted = db.untrusted_tests(
-        _WORKER_SENTINEL,
-        _LAUNCH_MARKERS,
-        args.min_funcs,
-        _UNTRUSTED_STAGE_MARKERS,
-    )
-
-    incomplete = db.incomplete_capture_tests()
-
-    def reason(test: str) -> str:
-        if test in incomplete:
-            return "test_case_meta: not passed or a spawned process saved nothing"
-        if any(m in split_stage(test)[0] for m in _UNTRUSTED_STAGE_MARKERS):
-            return "untrusted stage (GPU worker uninstrumented)"
-        if footprint[test] < args.min_funcs:
-            return f"near-empty (<{args.min_funcs} funcs)"
-        return "worker-lost (drove inference, no py_executor)"
-
-    print("\n## Coverage completeness")
-    if footprint:
         print(
-            f"  per-test footprint (functions entered): min={min(footprint.values())} "
-            f"max={max(footprint.values())}  (few funcs => likely lost subprocess capture)"
+            f"  known tests: {len(known)} ({len(python_hit_tests)} with Python hits)  |  "
+            f"meta: tests={db.meta('tests')} files={db.meta('files')} "
+            f"functions={db.meta('functions')}{native_suffix}"
         )
-    else:
-        print("  per-test footprint: none (no test != '' rows — no usable per-test coverage)")
-    trusted_fp = [footprint[t] for t in known if t not in untrusted]
-    untrusted_fp = [footprint[t] for t in untrusted]
-    if trusted_fp and untrusted_fp:
-        print(
-            f"  footprint gap: untrusted max={max(untrusted_fp)}  |  trusted min={min(trusted_fp)}"
-        )
-    print(
-        f"  UNTRUSTED (incomplete capture): {len(untrusted)}/{len(known)} ({_fmt_pct(len(untrusted), len(known))})"
-    )
-    by_reason: dict[str, int] = {}
-    by_stage: dict[str, int] = {}
-    for t in untrusted:
-        by_reason[reason(t)] = by_reason.get(reason(t), 0) + 1
-        by_stage[split_stage(t)[0]] = by_stage.get(split_stage(t)[0], 0) + 1
-    for r, n in sorted(by_reason.items(), key=lambda kv: -kv[1]):
-        print(f"    - {r}: {n}")
-    print(f"  by stage: {dict(sorted(by_stage.items()))}")
-    print(
-        f"\n  TRUSTED skippable universe: {len(known) - len(untrusted)}/{len(known)} "
-        f"(only these may ever be skipped)"
-    )
+        fr, qr = db.meta("file_rate_pct"), db.meta("func_rate_pct")
+        if fr or qr:
+            print(f"  coverage rate: files {fr}%  functions {qr}%")
 
-    if args.list_untrusted:
-        print("\n## Untrusted tests")
-        for t in sorted(untrusted):
-            print(f"  [{footprint[t]:>5} funcs] {t}\n      -> {reason(t)}")
+        # -- Per-stage --
+        print("\n## Instrumented stages")
+        for stage in sorted(stages):
+            py_in_stage = sum(
+                1 for nodeid in stages[stage] if f"{stage}/{nodeid}" in python_hit_tests
+            )
+            print(f"  {stage}: {len(stages[stage])} touched ({py_in_stage} with Python hits)")
 
-    # -- HEAD coverage gap: cases on an instrumented stage with no DB row --
-    if args.test_db and Path(args.test_db).is_dir() and Path(args.groovy).is_file():
-        yaml_index = YAMLIndex.load(Path(args.test_db))
-        all_stages = parse_stages_from_groovy(Path(args.groovy), include_post_merge=True)
-        bare_known = {split_stage(t)[1] for t in known}
-        per_stage: dict[str, set[str]] = {}
-        for name in sorted(set(all_stages) & set(stages)):
-            stage = all_stages[name]
-            missing = {
-                entry
-                for block in yaml_index.blocks
-                if block.yaml_stem == stage.yaml_stem and block_matches_stage(block, stage)
-                for entry in block.tests
-                if (k := db_key(entry)) is not None and k not in bare_known
-            }
-            if missing:
-                per_stage[name] = missing
-        gap = sorted(set().union(*per_stage.values())) if per_stage else []
-        print("\n## HEAD coverage gap on instrumented stages")
-        print(
-            f"  {len(gap)} unique case(s) render on an instrumented single-GPU stage but have "
-            f"NO DB row -> always must-run (new/renamed or never captured)"
+        # -- Completeness --
+        untrusted = db.untrusted_tests(
+            _WORKER_SENTINEL,
+            _LAUNCH_MARKERS,
+            args.min_funcs,
+            _UNTRUSTED_STAGE_MARKERS,
         )
-        for name in sorted(per_stage, key=lambda n: -len(per_stage[n])):
-            print(f"    {name}: {len(per_stage[name])} not-in-DB")
-        preview = gap if args.list_not_in_db else gap[:15]
-        if preview:
-            print("  cases:")
-        for t in preview:
-            print(f"    - {t}")
-        if not args.list_not_in_db and len(gap) > 15:
-            print(f"    ... (+{len(gap) - 15}; use --list-not-in-db)")
+
+        incomplete = db.incomplete_capture_tests()
+
+        def reason(test: str) -> str:
+            if test in incomplete:
+                return "test_case_meta: not passed or a spawned process saved nothing"
+            if any(m in split_stage(test)[0] for m in _UNTRUSTED_STAGE_MARKERS):
+                return "untrusted stage (GPU worker uninstrumented)"
+            if footprint.get(test, 0) < args.min_funcs:
+                return f"near-empty (<{args.min_funcs} Python funcs)"
+            return "worker-lost (drove inference, no py_executor)"
+
+        print("\n## Coverage completeness")
+        if footprint:
+            print(
+                f"  per-test footprint (Python functions entered): min={min(footprint.values())} "
+                f"max={max(footprint.values())}  (few funcs => likely lost subprocess capture)"
+            )
+        else:
+            print("  per-test footprint: none (no test != '' rows — no usable per-test coverage)")
+        trusted_fp = [footprint.get(t, 0) for t in known if t not in untrusted]
+        untrusted_fp = [footprint.get(t, 0) for t in untrusted]
+        if trusted_fp and untrusted_fp:
+            print(
+                f"  footprint gap: untrusted max={max(untrusted_fp)}  |  trusted min={min(trusted_fp)}"
+            )
+        print(
+            f"  UNTRUSTED (incomplete capture): {len(untrusted)}/{len(known)} ({_fmt_pct(len(untrusted), len(known))})"
+        )
+        by_reason: dict[str, int] = {}
+        by_stage: dict[str, int] = {}
+        for t in untrusted:
+            by_reason[reason(t)] = by_reason.get(reason(t), 0) + 1
+            by_stage[split_stage(t)[0]] = by_stage.get(split_stage(t)[0], 0) + 1
+        for r, n in sorted(by_reason.items(), key=lambda kv: -kv[1]):
+            print(f"    - {r}: {n}")
+        print(f"  by stage: {dict(sorted(by_stage.items()))}")
+        print(
+            f"\n  TRUSTED skippable universe: {len(known) - len(untrusted)}/{len(known)} "
+            f"(only these may ever be skipped)"
+        )
+
+        if args.list_untrusted:
+            print("\n## Untrusted tests")
+            for t in sorted(untrusted):
+                print(f"  [{footprint.get(t, 0):>5} Python funcs] {t}\n      -> {reason(t)}")
+
+        # -- HEAD coverage gap: cases on an instrumented stage with no DB row --
+        if args.test_db and Path(args.test_db).is_dir() and Path(args.groovy).is_file():
+            yaml_index = YAMLIndex.load(Path(args.test_db))
+            all_stages = parse_stages_from_groovy(Path(args.groovy), include_post_merge=True)
+            bare_known = {split_stage(t)[1] for t in known}
+            per_stage: dict[str, set[str]] = {}
+            for name in sorted(set(all_stages) & set(stages)):
+                stage = all_stages[name]
+                missing = {
+                    entry
+                    for block in yaml_index.blocks
+                    if block.yaml_stem == stage.yaml_stem and block_matches_stage(block, stage)
+                    for entry in block.tests
+                    if (k := db_key(entry)) is not None and k not in bare_known
+                }
+                if missing:
+                    per_stage[name] = missing
+            gap = sorted(set().union(*per_stage.values())) if per_stage else []
+            print("\n## HEAD coverage gap on instrumented stages")
+            print(
+                f"  {len(gap)} unique case(s) render on an instrumented single-GPU stage but have "
+                f"NO DB row -> always must-run (new/renamed or never captured)"
+            )
+            for name in sorted(per_stage, key=lambda n: -len(per_stage[n])):
+                print(f"    {name}: {len(per_stage[name])} not-in-DB")
+            preview = gap if args.list_not_in_db else gap[:15]
+            if preview:
+                print("  cases:")
+            for t in preview:
+                print(f"    - {t}")
+            if not args.list_not_in_db and len(gap) > 15:
+                print(f"    ... (+{len(gap) - 15}; use --list-not-in-db)")
 
     return 0
 

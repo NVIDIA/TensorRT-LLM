@@ -63,8 +63,9 @@ machinery / pytest actually load by bare name live outside the `cbts` package, i
 | `import_watch.py` | The generic meta-path import-completion watcher (run a callback once a named module finishes executing), used by the bootstrap to install the pool patch as `mpi4py.futures` finishes importing, and to patch `_sync_set_data` as `mpi4py.futures._lib` finishes importing. |
 | `process_roles.py` | Generic launch-target detection: opts pip/cmake/ninja/Ray-infra subtrees out of instrumentation, and identifies an `mpi4py.futures` pool worker so only that process type defers activation. |
 | `../../command/coverage/collection/pystart_report.py` | The CLI (`cbts.command coverage collection pystart-report`): unions compact databases and emits `--out-sqlite` (the selector artifact), `--out-dir` (a summary; add `--full-html` for per-file pages) and `--out-json` (the full `test -> [file::qualname]` map). |
-| `toolchain_probe.py`, `../../command/coverage/collection/toolchain_probe.py` | Dynamic toolchain ABI & repository coupling probe (`cbts.command coverage collection toolchain-probe`): compiles C++/CUDA canary translation units with the active toolchain and scans the repository to generate a versioned JSON fact profile (`cbts-toolchain-facts-v1`). |
+| `toolchain_probe.py`, `../../command/coverage/collection/toolchain_probe.py` | Dynamic toolchain ABI & repository coupling probe (`cbts.command coverage collection toolchain-probe`): compiles C++/CUDA canary translation units with the active toolchain and scans the repository to generate a versioned JSON fact profile (`cbts-toolchain-facts-v1`) decoupling clone suffixes, `.init_array`/NVCC stub conventions, external namespaces, `CUDADriverWrapper` consumer prefixes, and source-reading unit tests. |
 | `native_build_graph.py`, `../../command/coverage/collection/native_build_graph.py` | Post-merge C/C++/CUDA build-graph extractor (`cbts.command coverage collection native-build-graph`): prepares the CMake `codemodel-v2` query and combines `codemodel-v2` (`backtraceGraph` and `compileGroups[].backtrace` build-script cones), `ninja -t deps`, in-process `libzstd.so.1` `.cubin.tar.zst` decompression, and parallel ELF `.o`/precompiled `.a`/`.so`/`.cubin` extraction (`STT_FUNC`/`STT_GNU_IFUNC`, sub-TU `<obj>#<sym>` + `<sym>#`/`<poly>#`/`<obj>#<shared>` hubs, dynamic `so_sym:` intersection, iterative Tarjan SCC bitmasks, `_ZTI` inheritance, non-COMDAT `STB_WEAK` hooks, and `.init_array` direct/indirect constructors) into interned `native-build-graph-v2` (`v1`-compatible) `.json.gz` without changing compiler flags. |
+| `native_runtime.py`, `cbts_cuda_hook.c` | Four-way runtime cross-language portal and CUDA kernel probes (`torch._ops` / C++ `at::addGlobalCallback` dispatcher, universal `ExtensionFileLoader` + zero-mutation `pybind11`/`nanobind` C++ heap-type `sys.monitoring` `CALL` capture + non-dunder C `getset_descriptor` wrapping, non-mutating `ctypes.CDLL` `_FuncPtr.errcheck` tagging, and `LD_PRELOAD=libcbts_cuda_hook.so` CUDA Runtime/Driver + `cuGetProcAddress*` + CUDA Graph capture/node/update/destroy + fork-safe pure-C++ child exit spooling + stage-scoped overflow tainting), bulk-flattened into `file-v1` SQLite rows by `pystart-report --native-build-graph`. |
 | `coveragerc.template`, `make_coveragerc.sh` | The runtime rcfile: `[run] source`, `include` and `data_file`, with `@...@` placeholders substituted into `$JOB_WORKSPACE/.coveragerc`. |
 
 The default scope covers library Python from both the installed wheel and checkout, all Python
@@ -292,7 +293,6 @@ On post-merge runs, `L0_MergeRequest.groovy` uploads SQLite-only x86 and SBSA ch
 single-GPU stages finish. The selector reads the final combined artifact rather than those early
 checkpoints. The later Test Coverage stage merges all collected single-GPU and multi-GPU files
 through `pystart_report.py` and uploads
-| `native_build_graph.py`, `../../command/coverage/collection/native_build_graph.py` | Post-merge C/C++/CUDA build-graph extractor (`cbts.command coverage collection native-build-graph`): prepares the CMake `codemodel-v2` query and combines `codemodel-v2` (`backtraceGraph` and `compileGroups[].backtrace` build-script cones), `ninja -t deps`, in-process `libzstd.so.1` `.cubin.tar.zst` decompression, and parallel ELF `.o`/precompiled `.a`/`.so`/`.cubin` extraction (`STT_FUNC`/`STT_GNU_IFUNC`, sub-TU `<obj>#<sym>` + `<sym>#`/`<poly>#`/`<obj>#<shared>` hubs, dynamic `so_sym:` intersection, iterative Tarjan SCC bitmasks, `_ZTI` inheritance, non-COMDAT `STB_WEAK` hooks, and `.init_array` direct/indirect constructors) into interned `native-build-graph-v2` (`v1`-compatible) `.json.gz` without changing compiler flags. |
 `cbts_pystart_report.tar.gz`, holding `cbts_touchmap.sqlite` (the indexed selector artifact, with a
 `meta` table carrying the coverage rate) and `cbts_report/index.html` (the summary). Add
 `--full-html` to also generate the split HTML report.
@@ -348,7 +348,13 @@ export JOB_WORKSPACE=/tmp/cbts_smoke STAGE_NAME=smoke
 export PYTHONPATH="${CBTS_DIR}/cbts_injectors:${CBTS_DIR}:${PYTHONPATH:-}"
 export CBTS_COVERAGE_CONFIG="${JOB_WORKSPACE}/.coveragerc"
 export CBTS_STAGE="${STAGE_NAME}" CBTS_PROCESS_ROLE=outer_pytest
+if [[ -f /tmp/cbts_native/libcbts_cuda_hook.so ]]; then
+    export LD_PRELOAD="/tmp/cbts_native/libcbts_cuda_hook.so${LD_PRELOAD:+:${LD_PRELOAD}}"
+fi
+if [[ -f /tmp/cbts_native/_cbts_torch_dispatch.so ]]; then
+    export CBTS_TORCH_DISPATCH_SO="/tmp/cbts_native/_cbts_torch_dispatch.so"
+fi
 cd tests/integration/defs
-pytest -p cbts_plugin -vs "accuracy/test_llm_api_pytorch.py::TestLlama3_1_8B::test_nvfp4"
+pytest -p cbts_plugin -vs "accuracy/test_llm_api_pytorch.py::TestQwen3_6_35B_A3B::test_nvfp4_w4a16"
 cd "${JOB_WORKSPACE}" && PYTHONPATH="${CBTS_DIR}" python3 -m cbts.command coverage collection pystart-report --glob '.cbtscov.smoke*.sqlite'
 ```

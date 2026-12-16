@@ -29,7 +29,7 @@ import shutil
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Iterable, Mapping, Optional
 
 import yaml
 
@@ -430,25 +430,61 @@ _STAGE_ENTRY_RE = re.compile(
     r"\s*\]"
 )
 
-# Detects assignments opening a map literal, e.g. `x86TestConfigs = [`.
+# Detects assignments opening a map literal, e.g. `x86TestConfigs = [` or `SBSATestConfigs += [`.
 # Used to track which cpu_arch bucket the stage entries below belong to.
-_MAP_OPEN_RE = re.compile(r"\b(?P<var>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*\[\s*$")
+_MAP_OPEN_RE = re.compile(r"\b(?P<var>[A-Za-z_][A-Za-z0-9_]*)\s*(?P<op>\+?=)\s*\[\s*$")
+_MAP_EMPTY_RE = re.compile(r"\b(?P<var>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*\[:\]\s*$")
+_MAP_CLOSE_RE = re.compile(r"^\s*\]\s*$")
+_MAP_MERGE_RE = re.compile(
+    r"\b(?P<dst>[A-Za-z_][A-Za-z0-9_]*)\s*\+=\s*(?P<src>[A-Za-z_][A-Za-z0-9_]*)\s*$"
+)
 
 # Literal calls to the Groovy stage generator, including optional execution/schedule args.
 _STAGE_BUILDER_RE = re.compile(
-    r'(?P<var>\w+)\s*\+=\s*buildStageConfigs\(\s*"(?P<stage>[^"]+)"\s*,'
+    r'(?P<var>\w+)\s*\+?=\s*buildStageConfigs\(\s*"(?P<stage>[^"]+)"\s*,'
     r'\s*"[^"]+"\s*,\s*"(?P<yml>[^"]+)"\s*,'
     r"\s*(?P<total_splits>\d+)\s*,\s*(?P<gpu_count>\d+)\s*,\s*\d+"
     r"(?:\s*,\s*(?:true|false|\d+))*\s*\)"
 )
 
+# Stage-name host architecture markers used when no recognized Groovy map classifies a stage.
+ARM_STAGE_MARKERS: tuple[str, ...] = (
+    "GB10",
+    "GH200",
+    "GB200",
+    "GB300",
+    "SBSA",
+    "-arm-",
+    "aarch64",
+    "arm64",
+)
+_X86_STAGE_MARKERS: tuple[str, ...] = (
+    "-x86-",
+    "-x86",
+    "x86_64",
+    "amd64",
+    "DGX_H100",
+    "DGX_H200",
+    "DGX_B200",
+    "DGX_B300",
+    "DGX_A100",
+    "HGX_H100",
+    "HGX_H200",
+    "HGX_B200",
+)
+_X86_GPU_PREFIX_RE = re.compile(
+    r"^(?:H100|H200|B200|B300|A10|A30|A40|A100|A100X|L4|L20|L40|L40S|T4|V100|"
+    r"RTX[A-Za-z0-9_]*|GR100)(?:-|$)"
+)
+_RETRY_STAGE_SUFFIX_RE = re.compile(r"-retry[-_]?\d+$")
+
 
 def _classify_map_var(var_name: str) -> Optional[str]:
     """Map a Groovy variable name to cpu_arch bucket, or None if unknown."""
     v = var_name.lower()
-    if "sbsa" in v or "aarch64" in v:
+    if "sbsa" in v or "aarch64" in v or "arm64" in v:
         return "sbsa"
-    if "x86" in v:
+    if "x86" in v or "amd64" in v:
         return "x86"
     return None
 
@@ -456,6 +492,57 @@ def _classify_map_var(var_name: str) -> Optional[str]:
 # The `cpu` value trt-test-db renders a stage's list with, per cpu_arch bucket: renderTestDB
 # passes the build architecture for CPU- stages, and the node's sysinfo gives it elsewhere.
 _RENDER_CPU = {"x86": "x86_64", "sbsa": "aarch64"}
+_HOST_ARCH_TO_BUCKET = {"x86_64": "x86", "aarch64": "sbsa"}
+
+
+def _stage_lookup_candidates(stage_name: str) -> tuple[str, ...]:
+    """Yield lookup keys stripping terminal `-cbts` (and optional retry suffix)."""
+    out: list[str] = [stage_name]
+    stripped_cbts = stage_name.removesuffix("-cbts")
+    if stripped_cbts and stripped_cbts not in out:
+        out.append(stripped_cbts)
+    no_retry = _RETRY_STAGE_SUFFIX_RE.sub("", stripped_cbts).removesuffix("-cbts")
+    if no_retry and no_retry not in out:
+        out.append(no_retry)
+    return tuple(out)
+
+
+def _infer_host_arch_from_stage_name(stage_name: str) -> str:
+    """Infer `'aarch64'`, `'x86_64'`, or `''` (unknown) strictly from stage naming."""
+    base = _RETRY_STAGE_SUFFIX_RE.sub("", stage_name.removesuffix("-cbts")).removesuffix("-cbts")
+    if any(m in base for m in ARM_STAGE_MARKERS):
+        return "aarch64"
+    if any(m in base for m in _X86_STAGE_MARKERS) or _X86_GPU_PREFIX_RE.match(base):
+        return "x86_64"
+    return ""
+
+
+def infer_stage_host_arch(stage_name: str, groovy_stages: Mapping[str, Stage] | None = None) -> str:
+    """Return `'aarch64'`, `'x86_64'`, or `''` (unknown) using Groovy config or stage name."""
+    if not stage_name:
+        return ""
+    if groovy_stages:
+        for candidate in _stage_lookup_candidates(stage_name):
+            st = groovy_stages.get(candidate)
+            if st is not None:
+                if st.cpu_arch in ("sbsa", "aarch64"):
+                    return "aarch64"
+                if st.cpu_arch in ("x86", "x86_64"):
+                    return "x86_64"
+                return ""
+    return _infer_host_arch_from_stage_name(stage_name)
+
+
+def _cpu_bucket_and_mako(stage_name: str, map_arch: Optional[str]) -> tuple[str, dict[str, str]]:
+    """Resolve `(cpu_arch, mako)` honoring recognized Groovy maps and omitting `cpu` when unknown."""
+    arch = map_arch
+    if arch is None:
+        host_arch = _infer_host_arch_from_stage_name(stage_name)
+        arch = _HOST_ARCH_TO_BUCKET.get(host_arch, "")
+    mako = derive_mako_from_stage(stage_name)
+    if arch in _RENDER_CPU:
+        mako["cpu"] = _RENDER_CPU[arch]
+    return arch, mako
 
 
 # Stages CBTS always runs, whatever the decision.
@@ -537,17 +624,40 @@ def parse_stages_from_groovy(
     """
     stages: dict[str, Stage] = {}
     current_arch: Optional[str] = None
+    current_var: Optional[str] = None
+    var_stages: dict[str, set[str]] = {}
 
     source = "\n".join(
         line for line in groovy_path.read_text().splitlines() if not line.lstrip().startswith("//")
     )
+    deferred_merges: list[tuple[str, str]] = []
     for line in source.splitlines():
-        open_match = _MAP_OPEN_RE.search(line.rstrip())
+        stripped_r = line.rstrip()
+        empty_match = _MAP_EMPTY_RE.search(stripped_r)
+        if empty_match:
+            var_stages[empty_match.group("var")] = set()
+            current_arch = None
+            current_var = None
+            continue
+        open_match = _MAP_OPEN_RE.search(stripped_r)
         if open_match:
             # Reset on every map opening — including unfamiliar ones — so a
             # later map between classified sections can't inherit a stale
             # arch. Unknown maps fall back to the stage-name heuristic below.
-            current_arch = _classify_map_var(open_match.group("var"))
+            current_var = open_match.group("var")
+            if open_match.group("op") == "=":
+                var_stages[current_var] = set()
+            else:
+                var_stages.setdefault(current_var, set())
+            current_arch = _classify_map_var(current_var)
+            continue
+        if _MAP_CLOSE_RE.match(stripped_r):
+            current_arch = None
+            current_var = None
+            continue
+        merge_match = _MAP_MERGE_RE.search(stripped_r)
+        if merge_match:
+            deferred_merges.append((merge_match.group("dst"), merge_match.group("src")))
 
         m = _STAGE_ENTRY_RE.search(line)
         if not m:
@@ -556,39 +666,53 @@ def parse_stages_from_groovy(
         if not include_post_merge and "Post-Merge" in stage_name:
             continue
 
-        # Fallback heuristic if we haven't seen an obvious map-var yet.
-        arch = current_arch
-        if arch is None:
-            arch = "sbsa" if ("GH200" in stage_name or "SBSA" in stage_name) else "x86"
-
+        arch, mako = _cpu_bucket_and_mako(stage_name, current_arch)
         stages[stage_name] = Stage(
             name=stage_name,
             yaml_stem=m.group("yml"),
             cpu_arch=arch,
             split_id=int(m.group("split_id") or 1),
             total_splits=int(m.group("total_splits") or 1),
-            mako={**derive_mako_from_stage(stage_name), "cpu": _RENDER_CPU[arch]},
+            mako=mako,
         )
+        if current_var:
+            var_stages.setdefault(current_var, set()).add(stage_name)
 
     for match in _STAGE_BUILDER_RE.finditer(source):
         prefix = match.group("stage")
         if not include_post_merge and "Post-Merge" in prefix:
             continue
+        builder_var = match.group("var")
+        map_arch = _classify_map_var(builder_var)
         for split_id in range(1, int(match.group("total_splits")) + 1):
             stage_name = (
                 prefix.replace("{split}", str(split_id))
                 if "{split}" in prefix
                 else f"{prefix}-{split_id}"
             )
-            arch = _classify_map_var(match.group("var")) or "x86"
+            arch, mako = _cpu_bucket_and_mako(stage_name, map_arch)
             stages[stage_name] = Stage(
                 name=stage_name,
                 yaml_stem=match.group("yml"),
                 cpu_arch=arch,
                 split_id=split_id,
                 total_splits=int(match.group("total_splits")),
-                mako={**derive_mako_from_stage(stage_name), "cpu": _RENDER_CPU[arch]},
+                mako=mako,
             )
+            var_stages.setdefault(builder_var, set()).add(stage_name)
+
+    for dst_var, src_var in deferred_merges:
+        dst_arch = _classify_map_var(dst_var)
+        src_names = var_stages.get(src_var)
+        if not src_names:
+            continue
+        var_stages.setdefault(dst_var, set()).update(src_names)
+        if dst_arch is not None:
+            for sname in src_names:
+                st = stages.get(sname)
+                if st is not None:
+                    st.cpu_arch = dst_arch
+                    st.mako["cpu"] = _RENDER_CPU[dst_arch]
     return stages
 
 

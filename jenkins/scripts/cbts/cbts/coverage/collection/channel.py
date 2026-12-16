@@ -626,6 +626,9 @@ class ContextSubscriber:
         self._buffer = b""
         self._thread: Optional[threading.Thread] = None
         self._ticket_fh: Optional[object] = None
+        self._owner_pid = os.getpid()
+        self._initial_ready = False
+        self._closed_locally = False
 
     @classmethod
     def subscribe(
@@ -679,9 +682,21 @@ class ContextSubscriber:
                 safe_value = _escape_frame_value(value)
                 _send(conn, f"{_DIAGNOSTIC} {safe_key} {safe_value}")
         subscriber = cls(conn, on_context, on_stop, on_flush)
-        if not subscriber._pump(block=True):
+        deadline = time.monotonic() + timeout
+        try:
+            while not subscriber._initial_ready:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("timed out waiting for initial context frame")
+                conn.settimeout(remaining)
+                if not subscriber._pump(block=True, raise_on_error=True):
+                    conn.close()
+                    return None
+        except OSError as exc:
             conn.close()
-            return None
+            raise ChannelError(
+                f"could not receive initial context from the channel at {address}"
+            ) from exc
         conn.settimeout(None)
         subscriber._thread = threading.Thread(
             target=subscriber._run, daemon=True, name="cbts-context-subscriber"
@@ -689,16 +704,21 @@ class ContextSubscriber:
         subscriber._thread.start()
         return subscriber
 
-    def _pump(self, block: bool = False) -> bool:
+    def _pump(self, block: bool = False, *, raise_on_error: bool = False) -> bool:
         """Read one chunk and dispatch its frames; False once the channel is finished."""
         try:
             chunk = self._conn.recv(4096)
         except OSError as exc:
+            if self._closed_locally:
+                return False
+            if raise_on_error:
+                raise
             _report_unexpected("lost the context channel", exc)
             return False
         if not chunk:
-            # The producer exited without a STOP; treat it as one so coverage is saved.
-            self._on_stop()
+            if not self._closed_locally:
+                # The producer exited without a STOP; treat it as one so coverage is saved.
+                self._on_stop()
             return False
         self._buffer, frames = _frames(self._buffer, chunk)
         for frame in frames:
@@ -709,6 +729,7 @@ class ContextSubscriber:
             sequence, _, nodeid = payload.partition(" ")
             if kind == _CONTEXT:
                 self._on_context(nodeid)
+                self._initial_ready = True
                 # Flush before ACK-ing: once the producer sees this ACK it may conclude
                 # the superseded test is durably recorded (see ``TAINT_SUBSCRIBER_DEAD``,
                 # which trusts everything before the current context), so that has to be
@@ -716,6 +737,7 @@ class ContextSubscriber:
                 if self._on_flush is not None:
                     self._on_flush()
             elif kind == _STOP:
+                self._initial_ready = True
                 self._on_stop()
                 _send(self._conn, f"{_ACK} {sequence}")
                 return False
@@ -747,6 +769,14 @@ class ContextSubscriber:
 
     def close(self) -> None:
         """Leave the channel normally, waking our own reader and signalling EOF to the producer."""
+        self._closed_locally = True
+        if os.getpid() != self._owner_pid:
+            # Forked child exit must never send LEAVE or shutdown the parent's shared socket.
+            try:
+                self._conn.close()
+            except OSError:
+                pass
+            return
         _send(self._conn, _LEAVE)
         try:
             self._conn.shutdown(socket.SHUT_RDWR)
