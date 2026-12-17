@@ -50,7 +50,7 @@ from tensorrt_llm._torch.peft.lora.config import (
 from tensorrt_llm._torch.peft.lora.manager import (load_torch_lora,
                                                    supports_native_fp8_lora)
 from tensorrt_llm.logger import logger
-from tensorrt_llm.mapping import CpType, Mapping
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization import QuantAlgo
 from tensorrt_llm.runtime.kv_cache_manager_v2 import ReusePolicy
@@ -96,8 +96,10 @@ from .connectors.kv_cache_connector import KvCacheConnectorManager
 from .disagg_gen_prefetch import disagg_gen_prefetch_leases
 from .dwdp import DwdpManager
 from .engine.lora import make_lora_model_config
-from .engine.multimodal import (_set_mm_encoder_capacity, is_multimodal,
-                                use_mrope)
+from .engine.multimodal import (_mm_dummy_data, _mm_max_call_tokens,
+                                _mm_max_tokens_per_item,
+                                _set_mm_encoder_capacity, is_multimodal,
+                                mm_encoder_disabled, use_mrope)
 from .engine.runners.common import get_speculative_model
 from .guided_decoder import CapturableGuidedDecoder, GuidedDecoder
 from .kv_cache.fp4_mla_layout_hooks import Fp4MlaLayoutHooks
@@ -159,6 +161,15 @@ _HELIX_AGG_FREE_GPU_MEMORY_FRACTION = 0.6
 # cross-rank MIN. TorchDist reduces scalars in float64, which holds 2**53
 # exactly (sys.maxsize would come back as 2**63).
 _NO_CTX_MLA_KV_LEN_CAP = 2**53
+
+
+def _cp_splits_kv(mapping: Mapping) -> bool:
+    """Whether context parallelism lays the KV cache out other than TP does.
+
+    Ulysses CP keeps the TP layout over its TP x CP ranks (attn_tp_size), so KV
+    cache sizing treats it as TP.
+    """
+    return mapping.cp_size > 1 and not mapping.has_cp_ulysses()
 
 
 def _cuda_tensor_attributes(obj) -> List[torch.Tensor]:
@@ -1469,8 +1480,7 @@ class KvCacheCreator:
     @property
     def _is_agg_helix(self) -> bool:
         """Whether this executor runs aggregated Helix (no cache transceiver)."""
-        return (self._mapping.cp_config.get('cp_type') == CpType.HELIX
-                and not self._is_disagg)
+        return self._mapping.has_cp_helix() and not self._is_disagg
 
     def _get_model_kv_cache_manager_cls(
         self,
@@ -1979,24 +1989,34 @@ class KvCacheCreator:
         if explicit:
             if _active_encoder_layout(model) is None:
                 return None
-        elif self._llm_args.disable_mm_encoder or (hasattr(
-                model, "mm_encoder") and model.mm_encoder is None):
+        elif mm_encoder_disabled(model) or (hasattr(model, "mm_encoder")
+                                            and model.mm_encoder is None):
             return None
 
         input_processor = self._model_engine.input_processor
         encoder_max_num_tokens = self._model_engine.encoder_max_num_tokens
         if encoder_max_num_tokens is None or encoder_max_num_tokens <= 0:
             return None
+        if getattr(self._llm_args, "encoder_max_num_tokens", None) is None:
+            # A Modeling V2 tower can run one call larger than the default
+            # budget. Profile that call unless the user set the budget.
+            encoder_max_num_tokens = max(encoder_max_num_tokens,
+                                         _mm_max_call_tokens(model))
 
         try:
-            max_tokens_per_item = input_processor.get_mm_max_tokens_per_item(
+            max_tokens_per_item = _mm_max_tokens_per_item(
+                model,
+                input_processor,
                 max_num_encoder_tokens=encoder_max_num_tokens)
             token_cap, item_cap, counts = _mm_encoder_profile_capacity(
                 max_tokens_per_item, encoder_max_num_tokens,
                 self._model_engine.encoder_batch_size)
             if not counts:
                 return None
-            mm_data = input_processor.get_dummy_mm_data(
+            mm_data = _mm_dummy_data(
+                model,
+                input_processor,
+                next(iter(counts)),
                 max_num_encoder_tokens=encoder_max_num_tokens,
                 mm_counts=counts,
                 dtype=model.dtype,
@@ -2105,10 +2125,10 @@ class KvCacheCreator:
     def _get_token_num_for_estimation(self) -> int:
         """Compute KV cache capacity required for estimate_max_kv_cache_tokens to succeed."""
         agg_helix = self._is_agg_helix
-        if 'cp_type' in self._mapping.cp_config and not agg_helix:
+        if _cp_splits_kv(self._mapping) and not agg_helix:
             raise ValueError(
-                "KV cache size estimation supports context parallelism only "
-                "for aggregated Helix.")
+                "KV cache size estimation supports Ulysses and aggregated Helix "
+                "context parallelism.")
         # Under aggregated helix the estimation cache is sized in global
         # tokens, and requests cannot share a ledger block (one page per CP
         # rank).
@@ -2247,13 +2267,12 @@ class KvCacheCreator:
 
         estimating_kv_cache = True
         agg_helix = self._is_agg_helix
-        if 'cp_type' in self._mapping.cp_config and not agg_helix:
+        if _cp_splits_kv(self._mapping) and not agg_helix:
             estimating_kv_cache = False
             logger.info(
-                "KV cache size estimation supports context parallelism only "
-                "for aggregated Helix, disable it.")
-            if (self._is_kv_cache_manager_v2
-                    and self._mapping.cp_config.get('cp_type') == CpType.HELIX):
+                "Disabling KV cache size estimation. Only Ulysses and aggregated "
+                "Helix support estimation with context parallelism.")
+            if self._is_kv_cache_manager_v2 and self._mapping.has_cp_helix():
                 # Promote like the encoder-decoder case so build_managers
                 # runs configure_kv_cache_capacity(), which sets the quota
                 # KVCacheManagerV2 requires at construction (V1 stays local).
@@ -2263,11 +2282,9 @@ class KvCacheCreator:
         model_config = self._model_engine.model.model_config
         if model_config.attn_backend == "VANILLA":
             # Make build_managers call configure_kv_cache_capacity() for
-            # the V2 memory quota. Non-HELIX CP has no sizing path there;
-            # HELIX never reaches here, since Helix MLA requires the TRTLLM
-            # backend.
+            # the V2 memory quota. Ulysses uses the standard TP sizing path.
             if (self._is_kv_cache_manager_v2
-                    and 'cp_type' not in self._mapping.cp_config):
+                    and not _cp_splits_kv(self._mapping)):
                 self._skip_est = True
             estimating_kv_cache = False
             logger.info(
@@ -2398,8 +2415,7 @@ class KvCacheCreator:
         # executor has run. Disaggregated helix, and runs that skip estimation,
         # keep the fraction sizing.
         profiled = py_executor is not None and not self._skip_est
-        if (mapping.cp_config.get('cp_type') == CpType.HELIX
-                and (not profiled or self._is_disagg)):
+        if mapping.has_cp_helix() and (not profiled or self._is_disagg):
             if not self._is_kv_cache_manager_v2:
                 # The helix sizing below emits V2 ledger (global) quotas;
                 # V1 reads max_tokens as rank-local. Reject explicitly.
@@ -2409,7 +2425,7 @@ class KvCacheCreator:
                     "(kv_cache_config.use_kv_cache_manager_v2=True).")
             self._configure_helix_kv_cache_capacity()
             return
-        assert mapping.cp_config.get('cp_type') in (None, CpType.HELIX)
+        assert not _cp_splits_kv(mapping) or mapping.has_cp_helix()
 
         fraction = self._kv_cache_config.free_gpu_memory_fraction
 
@@ -2627,6 +2643,8 @@ class KvCacheCreator:
         budget_before = kv_cache_max_memory
         workspace_reserve = 0
         local_cap = _NO_CTX_MLA_KV_LEN_CAP
+        reserve_kwargs = None
+        k_bytes_per_token = 0
         if w_bytes_per_token > 0 and kv_len_cap:
             kv_cost = self._get_kv_size_per_token()
             k_bytes_per_token = kv_cost.slope
@@ -2687,7 +2705,7 @@ class KvCacheCreator:
                     "raise kv_cache_config.free_gpu_memory_fraction.")
             if cap >= _NO_CTX_MLA_KV_LEN_CAP:
                 self._fp8_ctx_mla_kv_len_cap = None
-            elif cap != local_cap and w_bytes_per_token > 0 and kv_len_cap:
+            elif cap != local_cap and reserve_kwargs is not None:
                 # Another rank admits fewer tokens: reserve only the staging
                 # that the agreed cap needs on this rank.
                 workspace_reserve, self._fp8_ctx_mla_kv_len_cap = (
@@ -2698,7 +2716,9 @@ class KvCacheCreator:
                                                       **reserve_kwargs))
             else:
                 self._fp8_ctx_mla_kv_len_cap = int(cap)
-        if w_bytes_per_token > 0 and kv_len_cap:
+        if reserve_kwargs is not None:
+            min_workspace_tokens = reserve_kwargs["min_workspace_tokens"]
+            profiled_tokens = reserve_kwargs["profiled_workspace_tokens"]
             if workspace_reserve > 0:
                 kv_cache_max_memory = int(budget_before - workspace_reserve)
                 floor_description = (
@@ -2893,6 +2913,10 @@ class KvCacheCreator:
             layer_specs=draft_specs or unified_layer_specs,
             shared_draft_block_width=shared_draft_block_width,
             remote_donor=remote_donor,
+            guaranteed_no_evict=(issubclass(kv_cache_manager_cls,
+                                            KVCacheManagerV2)
+                                 and not estimating_kv_cache
+                                 and self._target_guarantees_no_evict()),
             **self._unified_draft_cache_kwargs,
         )
         _arm_kv_cache_gil_fast_path(kv_cache_manager, self._model_engine.model)
@@ -2933,6 +2957,28 @@ class KvCacheCreator:
         return draft.managed_context_layer_specs(first_layer,
                                                  self._tokens_per_block)
 
+    def _target_guarantees_no_evict(self) -> bool:
+        """Whether the target KV cache manager reserves completion capacity.
+
+        GUARANTEED_NO_EVICT reserves only the target pool, so a deployment with
+        another pool that grows per request keeps MAX_UTILIZATION. Layouts the
+        target manager itself cannot reserve (recurrent or windowed layers,
+        among others) fall back in the manager.
+        """
+        if not _honours_guaranteed_no_evict(
+                getattr(self._llm_args, "scheduler_config", None)):
+            return False
+        if self._should_create_separate_draft_kv_cache():
+            unsupported = "a separate draft KV cache pool"
+        elif self._is_encoder_decoder():
+            unsupported = "a cross-attention KV cache pool"
+        else:
+            return True
+        logger.warning(
+            f"GUARANTEED_NO_EVICT is not supported with {unsupported}; "
+            "KV cache manager v2 schedules with MAX_UTILIZATION instead.")
+        return False
+
     def _should_create_separate_draft_kv_cache(self) -> bool:
         """
         Check if we need a separate draft KV cache manager for one-model mode.
@@ -2945,11 +2991,13 @@ class KvCacheCreator:
         if self._speculative_config is None:
             # No drafter at all, so there is nothing to give a manager to.
             return False
+        spec_dec_mode = self._speculative_config.spec_dec_mode
+        if spec_dec_mode.is_dspark() and self._unified_draft_cache_kwargs:
+            return False
         if self._should_unify_dflash_kv_cache():
             return False
         # Narrower than is_external_drafter(): PARD and DRAFT_TARGET_ONE_MODEL
         # never reach the arena this carve-out exists for.
-        spec_dec_mode = self._speculative_config.spec_dec_mode
         is_standalone_drafter = (spec_dec_mode.is_dflash()
                                  or spec_dec_mode.is_dspark())
         if self._mapping.enable_attention_dp and not is_standalone_drafter:
@@ -3111,7 +3159,9 @@ class KvCacheCreator:
         if (not self._is_disagg
                 or os.environ.get("TRTLLM_DISAGG_SHARED_DRAFT_KV") != "1"
                 or self._speculative_config is None
-                or self._unified_drafter_attention_backend() is None):
+                or self._unified_drafter_attention_backend() is None
+                or (self._speculative_config.spec_dec_mode.is_dspark()
+                    and self._unified_draft_cache_kwargs)):
             return
         blocker = self._dflash_unify_blocker()
         if blocker is not None:
@@ -3398,7 +3448,7 @@ class KvCacheCreator:
                 head_dim = config.hidden_size // config.num_attention_heads
         dtype = self._layer_spec_dtype(model_config, fallback_dtype)
         # Attention DP replicates attention weights, so every rank holds all heads.
-        tp_size = 1 if self._mapping.enable_attention_dp else self._mapping.tp_size
+        tp_size = config_utils.kv_cache_tp_size(self._mapping)
         return ceil_div(heads, tp_size), head_dim, dtype, k_only
 
     @staticmethod
@@ -4838,6 +4888,12 @@ class KvCacheCreator:
         if estimating_kv_cache:
             self_kv_cache_config = self._drop_explicit_offload_tier_budgets(
                 self_kv_cache_config)
+            if getattr(getattr(self, "_kv_connector_manager", None),
+                       "accepts_cache_tiers_below_gpu", False) is True:
+                # Such a connector would give each probe the automatic host
+                # tier, which pins host memory sized like the device quota.
+                self_kv_cache_config = self_kv_cache_config.model_copy(
+                    update={"host_cache_size": 0})
             cross_kv_cache_config = self._drop_explicit_offload_tier_budgets(
                 cross_kv_cache_config)
             if not self._skip_est:
@@ -4998,20 +5054,29 @@ class KvCacheCreator:
 
     def can_reuse_kv_cache_manager_after_estimation(
             self, resources: Dict, final_max_seq_len: int) -> bool:
-        """Return whether the estimation-phase KVCacheManagerV2 can be expanded in place.
+        """Return whether the estimation-phase KVCacheManagerV2 may attempt expansion.
 
         When True, profiling can keep the existing VMM-backed KVCacheManagerV2
-        alive and resize its pools to the final capacity instead of tearing down
-        and constructing a second manager.
+        alive for an in-place expansion attempt instead of immediately tearing
+        down and constructing a second manager. Expansion can still be declined
+        when the GPU allocation granularity changes or rejected by a tier
+        resize; the caller then tears down and rebuilds the final managers.
 
         Args:
             resources: Mapping from ``ResourceManagerType`` to estimation-phase managers.
             final_max_seq_len: Final serving maximum sequence length.
 
         Returns:
-            ``True`` when the estimation manager can safely be expanded in place.
+            ``True`` when the estimation manager is compatible with an in-place
+            attempt; ``False`` when profiling must release it before rebuilding.
         """
         if self._skip_est or not self._is_kv_cache_manager_v2:
+            return False
+        if _honours_guaranteed_no_evict(
+                getattr(self._llm_args, "scheduler_config", None)):
+            # The completion ledger is set up when the serving manager is
+            # constructed; expanding the estimation build in place would keep it
+            # without one.
             return False
         if self._llm_args.sleep_config is not None:
             # Under sleep mode, INIT_KV_CACHE runs outside virtual_memory_scope
@@ -5078,8 +5143,8 @@ class KvCacheCreator:
             final_max_seq_len: Final serving maximum sequence length.
 
         Returns:
-            ``True`` if expanded in place, or ``False`` if in-place resize was
-            rejected on any rank and the caller should fall back to rebuilding.
+            ``True`` if expanded in place, or ``False`` if expansion was declined
+            or a tier resize was rejected on any rank; the caller rebuilds.
         """
         kv_cache_manager = resources[ResourceManagerType.KV_CACHE_MANAGER]
         assert isinstance(kv_cache_manager, KVCacheManagerV2)
@@ -5208,6 +5273,19 @@ def _arm_kv_cache_gil_fast_path(manager, model) -> None:
         manager.enable_gil_fast_path()
 
 
+def _honours_guaranteed_no_evict(
+        scheduler_config: Optional[SchedulerConfig]) -> bool:
+    """Whether the V2 scheduler runs GUARANTEED_NO_EVICT.
+
+    Only an explicit setting counts: GUARANTEED_NO_EVICT is also the default
+    policy, which KV cache manager V2 runs as MAX_UTILIZATION.
+    """
+    return (scheduler_config is not None
+            and "capacity_scheduler_policy" in scheduler_config.model_fields_set
+            and scheduler_config.capacity_scheduler_policy
+            == CapacitySchedulerPolicy.GUARANTEED_NO_EVICT)
+
+
 def _create_kv_cache_manager(
         model_engine: Optional[ModelEngine],
         kv_cache_manager_cls,
@@ -5246,6 +5324,7 @@ def _create_kv_cache_manager(
         remote_donor: Optional["RemoteMemDonor"] = None,
         gen_preemption_headroom: int = 0,
         gen_completion_reservation: bool = False,
+        guaranteed_no_evict: bool = False,
         **draft_cache_kwargs) -> KVCacheManager:
     """
     Args:
@@ -5426,6 +5505,7 @@ def _create_kv_cache_manager(
         manager_extra_kwargs["remote_donor"] = remote_donor
         manager_extra_kwargs[
             "gen_completion_reservation"] = gen_completion_reservation
+        manager_extra_kwargs["guaranteed_no_evict"] = guaranteed_no_evict
         manager_extra_kwargs.update(draft_cache_kwargs)
         # Vocab size also enables multimodal event decoding and its per-block
         # digest scan. Leave it unset for text-only engines. Without an engine

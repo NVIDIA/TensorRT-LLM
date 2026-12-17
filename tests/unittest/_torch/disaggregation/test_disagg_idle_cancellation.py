@@ -205,6 +205,7 @@ def _make_executor(monkeypatch: pytest.MonkeyPatch) -> PyExecutor:
     transceiver._dist = engine.dist
     transceiver.kv_transfer_timeout_ms = 1000
     worker = object.__new__(TransferWorker)
+    worker._receiver = Mock(spec=Receiver)
     worker._retirement_watchdog = RetirementWatchdog(Mock(), clock=lambda: 0.0)
     worker._config = SimpleNamespace(rx_timeout_s=1.0)
     transceiver._transfer_worker = worker

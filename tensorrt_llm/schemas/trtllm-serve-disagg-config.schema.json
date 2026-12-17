@@ -540,7 +540,7 @@
         },
         "policy": {
           "default": "all_reusable",
-          "description": "KV cache manager v2 block reuse policy. 'all_reusable' commits reusable blocks after every context chunk; 'per_request' commits them only after the final context chunk; 'per_conversation' uses 'per_request' commits and retains committed SWA-window blocks and Mamba stable-boundary state for up to `max_num_turns` completed turns. Periodic Mamba state snapshots are disabled with 'per_conversation'. All reusable blocks remain subject to normal cache eviction. Requests without conversation params use 'per_request' behavior. When 'all_reusable' and SWA scratch reuse are both enabled, only non-scratch blocks are committed for reuse.",
+          "description": "KV cache manager v2 block reuse policy. 'all_reusable' commits reusable blocks after every context chunk; 'per_request' commits them only after the final context chunk; 'per_conversation' uses 'per_request' commits and retains committed SWA-window blocks and Mamba stable-boundary state for up to `max_num_turns` completed turns. All reusable blocks remain subject to normal cache eviction. Requests without conversation params use 'per_request' behavior. When 'all_reusable' and SWA scratch reuse are both enabled, only non-scratch blocks are committed for reuse.",
           "enum": [
             "all_reusable",
             "per_request",
@@ -2797,7 +2797,7 @@
         },
         "disable_mm_encoder": {
           "default": false,
-          "description": "Skip instantiating and loading the multimodal (e.g. vision) encoder of a multimodal checkpoint and serve it text-only. Saves the encoder's GPU memory (enlarging the KV cache pool) for workloads that never send image/video/audio inputs; such requests are rejected. Only takes effect for model implementations that support it (currently Mistral3 and the Qwen3-VL / Qwen3.5-VL family); a no-op otherwise. Defaults to False.",
+          "description": "Run no multimodal (e.g. vision) encoder on this worker. Prefill requests with raw image, video or audio input are rejected; attached embeddings are accepted when the model supports them. Many multimodal models also skip building and loading the encoder, which saves its GPU memory for the KV cache pool. TLLM_MULTIMODAL_DISAGGREGATED=1 sets this on every worker except the encoder worker (mm_encoder_only). Defaults to False.",
           "status": "prototype",
           "title": "Disable Mm Encoder",
           "type": "boolean"
@@ -8254,8 +8254,50 @@
     },
     "MooncakeStoreConfig": {
       "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "exclusive_pool": {
+                "const": true
+              }
+            },
+            "required": [
+              "exclusive_pool"
+            ]
+          },
+          "then": {
+            "properties": {
+              "host_tier_chain": {
+                "const": true
+              }
+            },
+            "required": [
+              "host_tier_chain"
+            ]
+          }
+        }
+      ],
       "description": "How this server joins a Mooncake store pool.\n\nThe settings every participant shares come from the master named by\n`pool`; what is left here is per-server. Setting this makes\n`trtllm-serve` render the Mooncake client config and export\n`MOONCAKE_CONFIG_PATH`; an inherited `MOONCAKE_CONFIG_PATH` wins.",
       "properties": {
+        "exclusive_pool": {
+          "default": false,
+          "description": "With host_tier_chain, keep each block in one tier: a pool hit loaded into GPU pages has its pool copy removed 12 s after the load, retried until 16.5 s. A server that finds a block relies on the read lease its lookup takes (the master's --default_kv_lease_ttl, 10 s by default) to keep the block until it loads, and a removal the lease still refuses keeps the copy, so the lease must outlast that lookup-to-load gap and stay below 16.5 s.",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Exclusive Pool",
+          "type": "boolean"
+        },
+        "host_tier_chain": {
+          "default": false,
+          "description": "Put the pool behind this server's host cache tier: nothing is written to the pool on compute, and a page the host tier drops is put to the pool instead. Covers prompt blocks only. Needs a host tier with no tier below it, a role that writes to the pool, and no cold-page codec. Multimodal requests are not put.",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Host Tier Chain",
+          "type": "boolean"
+        },
         "local_hostname": {
           "anyOf": [
             {
@@ -12265,7 +12307,7 @@
     },
     "disable_mm_encoder": {
       "default": false,
-      "description": "Skip instantiating and loading the multimodal (e.g. vision) encoder of a multimodal checkpoint and serve it text-only. Saves the encoder's GPU memory (enlarging the KV cache pool) for workloads that never send image/video/audio inputs; such requests are rejected. Only takes effect for model implementations that support it (currently Mistral3 and the Qwen3-VL / Qwen3.5-VL family); a no-op otherwise. Defaults to False.",
+      "description": "Run no multimodal (e.g. vision) encoder on this worker. Prefill requests with raw image, video or audio input are rejected; attached embeddings are accepted when the model supports them. Many multimodal models also skip building and loading the encoder, which saves its GPU memory for the KV cache pool. TLLM_MULTIMODAL_DISAGGREGATED=1 sets this on every worker except the encoder worker (mm_encoder_only). Defaults to False.",
       "status": "prototype",
       "title": "Disable Mm Encoder",
       "type": "boolean"

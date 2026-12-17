@@ -8,19 +8,228 @@ from __future__ import annotations
 import ipaddress
 import os
 import socket
+from collections.abc import Callable
+from typing import TYPE_CHECKING
 
+import psutil
 import torch
 import torch.distributed as dist
 from torch.distributed.constants import default_pg_timeout
 
 from tensorrt_llm.logger import logger
 
+if TYPE_CHECKING:
+    from mpi4py import MPI
+
 __all__ = [
     "init_torch_distributed",
     "ensure_cutedsl_torch_distributed",
     "ensure_deepgemm_torch_distributed",
+    "ensure_lamport_torch_distributed",
     "moe_ep_process_group",
 ]
+
+
+def _resolve_hostname_address() -> str:
+    """Resolve the local hostname to an IPv4 address, falling back to loopback."""
+    try:
+        return socket.gethostbyname(socket.gethostname())
+    except OSError:
+        return "127.0.0.1"
+
+
+def _is_loopback_address(addr: str) -> bool:
+    """True when ``addr`` is a loopback IP literal or ``localhost``."""
+    if addr.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(addr).is_loopback
+    except ValueError:
+        return False
+
+
+def _create_mpi_tcp_store(
+    comm: MPI.Comm,
+    rank: int,
+    world_size: int,
+    *,
+    tag: str,
+    resolve_host: Callable[[], str] = _resolve_hostname_address,
+    prefer_launcher_addr: bool = False,
+    check_multihost_loopback: bool = True,
+    honor_use_libuv: bool = False,
+) -> tuple[dist.TCPStore, str, int]:
+    """Host a fresh OS-assigned TCPStore on rank 0 and share its endpoint over MPI.
+
+    Rank 0 binds the store directly on port 0, eliminating the bind-close-rebind
+    race and ensuring each process-group lifetime gets its own store rather than
+    reusing a fixed ``MASTER_PORT`` across reused MPI worker pools. The broadcast
+    is unconditional and carries rank 0's error so all ranks raise together.
+    """
+    store = None
+    payload = None
+    store_kwargs: dict[str, bool] = {}
+    if honor_use_libuv and os.environ.get("USE_LIBUV", "1") != "1":
+        store_kwargs["use_libuv"] = False
+    if rank == 0:
+        try:
+            launcher_endpoint = (
+                _select_root_launcher_endpoint(world_size) if prefer_launcher_addr else None
+            )
+            addr = launcher_endpoint[0] if launcher_endpoint is not None else resolve_host()
+            launcher_port = launcher_endpoint[1] if launcher_endpoint is not None else None
+            loopback = _is_loopback_address(addr)
+            store = dist.TCPStore(
+                addr,
+                0,
+                world_size,
+                is_master=True,
+                timeout=default_pg_timeout,
+                wait_for_workers=False,
+                **store_kwargs,
+            )
+            payload = (
+                (addr, store.port, loopback, launcher_port, None)
+                if prefer_launcher_addr
+                else (addr, store.port, loopback, None)
+            )
+        except Exception as err:
+            payload = (
+                (None, None, False, None, repr(err))
+                if prefer_launcher_addr
+                else (None, None, False, repr(err))
+            )
+    if prefer_launcher_addr:
+        host, port, loopback, root_launcher_port, error = comm.bcast(payload, root=0)
+    else:
+        host, port, loopback, error = comm.bcast(payload, root=0)
+        root_launcher_port = None
+    if error is not None:
+        raise RuntimeError(
+            f"[{tag}] rank 0 could not host the torch.distributed rendezvous store: {error}"
+        )
+    # Every rank receives the same loopback flag from the broadcast above, so
+    # all ranks enter this conditional allgather in lockstep.
+    if check_multihost_loopback and loopback:
+        hostnames = comm.allgather(socket.gethostname())
+        if any(name != hostnames[0] for name in hostnames):
+            raise RuntimeError(
+                f"[{tag}] rank 0's hostname {hostnames[0]!r} does not resolve to an "
+                f"address other hosts can reach (got loopback {host}), so it can only "
+                f"serve the torch.distributed rendezvous on loopback, but the MPI "
+                f"ranks span several hosts ({sorted(set(hostnames))}). "
+                f"Map rank 0's hostname to a routable address."
+            )
+    if store is None:
+        peer_endpoint = (
+            _matching_launcher_endpoint(rank, world_size)
+            if prefer_launcher_addr and root_launcher_port is not None
+            else None
+        )
+        peer_host = (
+            peer_endpoint[0]
+            if peer_endpoint is not None and peer_endpoint[1] == root_launcher_port
+            else host
+        )
+        store = dist.TCPStore(
+            peer_host,
+            port,
+            world_size,
+            is_master=False,
+            timeout=default_pg_timeout,
+            **store_kwargs,
+        )
+        host = peer_host
+    return store, host, port
+
+
+def _parse_launcher_env() -> tuple[str, int, int, int] | None:
+    """Parse ``(master_addr, master_port, rank, world_size)`` from launcher env, else None."""
+    master_addr = os.environ.get("MASTER_ADDR", "").strip()
+    master_port = os.environ.get("MASTER_PORT", "").strip()
+    env_rank = os.environ.get("RANK", "").strip()
+    env_world = os.environ.get("WORLD_SIZE", "").strip()
+    if not (master_addr and master_port and env_rank and env_world):
+        return None
+    try:
+        port = int(master_port)
+        parsed_rank = int(env_rank)
+        parsed_world = int(env_world)
+    except ValueError:
+        return None
+    if not (0 < port <= 65535 and 0 <= parsed_rank < parsed_world):
+        return None
+    return master_addr, port, parsed_rank, parsed_world
+
+
+def _matching_launcher_endpoint(rank: int, world: int) -> tuple[str, int] | None:
+    """Return ``(master_addr, master_port)`` when env matches ``(rank, world)``, else None."""
+    parsed = _parse_launcher_env()
+    if parsed is None:
+        return None
+    master_addr, port, parsed_rank, parsed_world = parsed
+    if parsed_rank != rank or parsed_world != world:
+        return None
+    return master_addr, port
+
+
+def _parse_routable_unicast_ip(
+    host: str,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse ``host`` into a routable unicast IP object, else None."""
+    try:
+        ip = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.is_loopback or ip.is_unspecified or ip.is_link_local or ip.is_multicast or ip.is_reserved:
+        return None
+    return ip
+
+
+def _resolve_verified_local_unicast_addr(addr: str) -> str | None:
+    """Resolve ``addr`` to an assigned local routable unicast IP literal, else None."""
+    try:
+        infos = socket.getaddrinfo(addr, 0, type=socket.SOCK_STREAM)
+        if_addrs = psutil.net_if_addrs()
+    except (OSError, UnicodeError):
+        return None
+    local_addrs: set[ipaddress.IPv4Address | ipaddress.IPv6Address] = set()
+    for nic_addrs in if_addrs.values():
+        for nic_addr in nic_addrs:
+            if nic_addr.family not in (socket.AF_INET, socket.AF_INET6):
+                continue
+            ip = _parse_routable_unicast_ip(nic_addr.address)
+            if ip is not None:
+                local_addrs.add(ip)
+    if not local_addrs:
+        return None
+    for _family, _socktype, _proto, _canonname, sockaddr in infos:
+        host = sockaddr[0]
+        if not isinstance(host, str):
+            continue
+        ip = _parse_routable_unicast_ip(host)
+        if ip is not None and ip in local_addrs:
+            return str(ip)
+    return None
+
+
+def _select_root_launcher_endpoint(world_size: int) -> tuple[str, int | None] | None:
+    """Return ``(addr, peer_match_port)`` for rank 0 when launcher env identifies this root."""
+    parsed = _parse_launcher_env()
+    if parsed is None:
+        return None
+    master_addr, port, parsed_rank, parsed_world = parsed
+    if parsed_rank != 0:
+        return None
+    if parsed_world == world_size:
+        return master_addr, port
+    if 1 < parsed_world < world_size:
+        verified_addr = _resolve_verified_local_unicast_addr(master_addr)
+        if verified_addr is not None:
+            return verified_addr, None
+    return None
 
 
 def init_torch_distributed(
@@ -75,11 +284,6 @@ def _ipv4_of_interface(ifname: str) -> str | None:
         return None
 
 
-def _is_routable_ipv4(addr: str) -> bool:
-    ip = ipaddress.ip_address(addr)
-    return not (ip.is_loopback or ip.is_link_local or ip.is_unspecified)
-
-
 def _pick_rendezvous_host() -> str:
     """Pick a routable IPv4 host for the rank-0 TCPStore without mutating env vars."""
     for env_key in ("GLOO_SOCKET_IFNAME", "NCCL_SOCKET_IFNAME"):
@@ -95,12 +299,9 @@ def _pick_rendezvous_host() -> str:
             if not ifname:
                 continue
             addr = _ipv4_of_interface(ifname)
-            if addr is not None and _is_routable_ipv4(addr):
+            if addr is not None and _parse_routable_unicast_ip(addr) is not None:
                 return addr
-    try:
-        return socket.gethostbyname(socket.gethostname())
-    except OSError:
-        return "127.0.0.1"
+    return _resolve_hostname_address()
 
 
 def ensure_cutedsl_torch_distributed(ep_size: int) -> None:
@@ -150,51 +351,9 @@ def ensure_cutedsl_torch_distributed(ep_size: int) -> None:
     # is unconditional and also carries rank 0's failure, so every rank
     # raises together instead of waiting for a store that never came up.
     comm = mpi_comm()
-    store = None
-    payload = None
-    if rank == 0:
-        loopback = False
-        try:
-            addr = _pick_rendezvous_host()
-            # A resolvable hostname can also be loopback: Debian and
-            # Ubuntu map it to 127.0.1.1 in /etc/hosts. Loopback reaches
-            # rank 0 only from its own host; that is checked below on
-            # every rank, after the bcast, so no rank skips a collective
-            # its peers wait in.
-            loopback = ipaddress.ip_address(addr).is_loopback
-            store = dist.TCPStore(
-                addr,
-                0,
-                world,
-                is_master=True,
-                timeout=default_pg_timeout,
-                wait_for_workers=False,
-            )
-            payload = (addr, store.port, loopback, None)
-        except RuntimeError as e:
-            payload = (None, None, False, repr(e))
-    host, port, loopback, error = comm.bcast(payload, root=0)
-    if error is not None:
-        raise RuntimeError(
-            f"[MegaMoECuteDsl] rank 0 could not host the torch.distributed "
-            f"rendezvous store: {error}"
-        )
-    if loopback:
-        # Every rank received the same flag, so all of them enter this
-        # allgather. A rank on another host would dial its own loopback
-        # and time out alone; instead all ranks raise together here.
-        hostnames = comm.allgather(socket.gethostname())
-        if any(h != hostnames[0] for h in hostnames):
-            raise RuntimeError(
-                f"[MegaMoECuteDsl] rank 0's hostname {hostnames[0]!r} "
-                f"does not resolve to an address other hosts can reach "
-                f"(got loopback {host}), so it can only serve the "
-                f"torch.distributed rendezvous on loopback, but the MPI "
-                f"ranks span several hosts ({sorted(set(hostnames))}). "
-                f"Map rank 0's hostname to a routable address."
-            )
-    if store is None:
-        store = dist.TCPStore(host, port, world, is_master=False, timeout=default_pg_timeout)
+    store, host, port = _create_mpi_tcp_store(
+        comm, rank, world, tag="MegaMoECuteDsl", resolve_host=_pick_rendezvous_host
+    )
     # The executor already bound this rank's device before the model was
     # built (base_worker: global_mpi_rank() % device_count). Re-deriving it
     # here could pick a different GPU (e.g. a disagg ctx/gen pair sharing a
@@ -221,99 +380,143 @@ def ensure_deepgemm_torch_distributed() -> None:
     """Initialize torch.distributed from mpi4py when running under TRT-LLM's MPI executor.
 
     Safe to call collectively: every MPI rank reaches MegaMoE's
-    ``__init__`` synchronously during model build. Rank 0 picks a
-    free port and bcasts (host, port) so single- and multi-node both
-    work; the retry on RuntimeError absorbs the close()→bind() race
-    on busy hosts. ``device_id`` uses intra-node local rank because
-    ``global_rank % device_count`` is wrong on multi-node launches.
+    ``__init__`` synchronously during model build. Rank 0 hosts a fresh
+    OS-assigned ``TCPStore`` and broadcasts its endpoint over the configured
+    model MPI communicator without mutating ``MASTER_ADDR`` / ``MASTER_PORT``.
+    ``device_id`` binds NCCL to the CUDA device the executor already selected.
     """
-    try:
-        from mpi4py import MPI
-    except ImportError:
+    if not dist.is_available() or dist.is_initialized():
         return
-    comm = MPI.COMM_WORLD
+    from tensorrt_llm._utils import mpi_comm
+
+    comm = mpi_comm()
     rank = comm.Get_rank()
     world_size = comm.Get_size()
     if world_size <= 1:
         return
 
-    try:
-        local_comm = comm.Split_type(MPI.COMM_TYPE_SHARED)
-        local_rank = local_comm.Get_rank()
-    except Exception:
-        local_rank = int(
-            os.environ.get(
-                "OMPI_COMM_WORLD_LOCAL_RANK",
-                os.environ.get(
-                    "MV2_COMM_WORLD_LOCAL_RANK", rank % max(1, torch.cuda.device_count())
-                ),
-            )
-        )
-
-    def _pick_rendezvous() -> tuple[str, int] | None:
-        """Let rank 0 select the endpoint that will be broadcast to MPI peers."""
-        if rank == 0:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-                sock.bind(("", 0))
-                port = sock.getsockname()[1]
-            host = socket.gethostbyname(socket.gethostname())
-            return (host, port)
-        return None
-
-    # Respect launcher env vars only when they describe this MPI world.
-    # A disaggregated launcher may export its outer context/generation
-    # world into each server's independent model MPI world.
-    launcher_env_matches_mpi = False
-    launcher_port = None
-    if all(os.environ.get(k) for k in ("MASTER_ADDR", "MASTER_PORT", "RANK", "WORLD_SIZE")):
-        try:
-            # Parse the port here too: accepting the launcher env on
-            # RANK/WORLD_SIZE alone and only converting MASTER_PORT later
-            # turns a non-numeric port into an uncaught ValueError instead
-            # of falling back to the MPI rendezvous.
-            launcher_port = int(os.environ["MASTER_PORT"])
-            launcher_env_matches_mpi = (
-                int(os.environ["RANK"]) == rank and int(os.environ["WORLD_SIZE"]) == world_size
-            )
-        except ValueError:
-            launcher_env_matches_mpi = False
-
-    if not launcher_env_matches_mpi:
-        host, port = comm.bcast(_pick_rendezvous(), root=0)
-        os.environ["MASTER_ADDR"] = host
-        os.environ["MASTER_PORT"] = str(port)
-        os.environ["RANK"] = str(rank)
-        os.environ["WORLD_SIZE"] = str(world_size)
-    else:
-        host = os.environ["MASTER_ADDR"]
-        port = launcher_port
-
+    store, host, port = _create_mpi_tcp_store(
+        comm,
+        rank,
+        world_size,
+        tag="MegaMoE",
+        prefer_launcher_addr=True,
+        check_multihost_loopback=False,
+        honor_use_libuv=True,
+    )
     device_id = None
     if torch.cuda.is_available() and torch.cuda.device_count() > 0:
-        device_id = torch.device("cuda", local_rank % torch.cuda.device_count())
-    try:
-        init_torch_distributed(
-            backend="nccl",
-            rank=rank,
-            world_size=world_size,
-            device_id=device_id,
-        )
-    except RuntimeError:
-        # close()→bind() race: redraw a port and retry once.
-        new_host, new_port = comm.bcast(_pick_rendezvous(), root=0)
-        os.environ["MASTER_ADDR"] = new_host
-        os.environ["MASTER_PORT"] = str(new_port)
-        host, port = new_host, new_port
-        init_torch_distributed(
-            backend="nccl",
-            rank=rank,
-            world_size=world_size,
-            device_id=device_id,
-        )
+        device_id = torch.device("cuda", torch.cuda.current_device())
+    init_torch_distributed(
+        backend="nccl",
+        store=store,
+        rank=rank,
+        world_size=world_size,
+        device_id=device_id,
+    )
     logger.info(
         f"[MegaMoE] Initialized torch.distributed from mpi4py "
-        f"(rank={rank}, local_rank={local_rank}, "
+        f"(rank={rank}, device={device_id}, "
         f"world_size={world_size}, master={host}:{port}, backend=nccl)"
+    )
+
+
+def _is_mpi_initialized() -> bool:
+    """True when MPI is enabled and initialized (safe to query ``mpi_comm()``)."""
+    from tensorrt_llm._utils import ENABLE_MULTI_DEVICE, MPI, mpi_disabled
+
+    return bool(
+        ENABLE_MULTI_DEVICE
+        and not mpi_disabled()
+        and MPI.Is_initialized()
+        and not MPI.Is_finalized()
+    )
+
+
+def ensure_lamport_torch_distributed(
+    rank: int,
+    world: int,
+    *,
+    resolve_host: Callable[[], str] = _resolve_hostname_address,
+) -> None:
+    """Bring up the default NCCL process group for Lamport symmetric-memory collectives.
+
+    Three cases, in order:
+
+    * A process group is already initialized: verify it matches ``(rank, world)``
+      and reuse it as is.
+    * Genuine non-MPI launch (MPI disabled or uninitialized, or configured MPI
+      communicator has size 1 while ``world > 1``) with valid matching
+      ``MASTER_ADDR``, ``MASTER_PORT``, ``RANK``, and ``WORLD_SIZE``: bring up
+      the group from ``env://`` without querying MPI when MPI is disabled or
+      uninitialized.
+    * Otherwise, verify the configured model MPI communicator matches
+      ``(rank, world)`` and host a fresh OS-assigned ``TCPStore`` on rank 0,
+      preserving a matching launcher ``MASTER_ADDR`` or a verified local
+      unicast ``MASTER_ADDR`` from a multi-node launcher
+      (``1 < WORLD_SIZE < world``) when present.
+
+    Args:
+        rank: Rank of this worker in the Lamport collective group.
+        world: World size of the Lamport collective group.
+        resolve_host: Zero-argument callable invoked on rank 0 when
+            discovering a rendezvous address; must return an address
+            reachable by all participating ranks.
+    """
+    if dist.is_initialized():
+        assert dist.get_world_size() == world and dist.get_rank() == rank, (
+            f"the process group is rank {dist.get_rank()} of {dist.get_world_size()}; "
+            f"the collective was built for rank {rank} of {world}"
+        )
+        return
+
+    device_id = torch.device("cuda", torch.cuda.current_device())
+    if _is_mpi_initialized():
+        from tensorrt_llm._utils import mpi_comm
+
+        comm = mpi_comm()
+        use_launcher_env = comm.Get_size() == 1 and world > 1
+    else:
+        comm = None
+        use_launcher_env = True
+
+    if use_launcher_env and _matching_launcher_endpoint(rank, world) is not None:
+        init_torch_distributed(
+            backend="nccl",
+            rank=rank,
+            world_size=world,
+            device_id=device_id,
+        )
+        return
+
+    if comm is None:
+        raise RuntimeError(
+            f"[Lamport] MPI is disabled or uninitialized and the launcher environment "
+            f"does not match rank {rank} of {world}."
+        )
+
+    if comm.Get_size() != world or comm.Get_rank() != rank:
+        raise RuntimeError(
+            f"[Lamport] configured MPI communicator is rank {comm.Get_rank()} of "
+            f"{comm.Get_size()}, expected rank {rank} of {world}."
+        )
+
+    store, _host, _port = _create_mpi_tcp_store(
+        comm,
+        rank,
+        world,
+        tag="Lamport",
+        resolve_host=resolve_host,
+        prefer_launcher_addr=True,
+        check_multihost_loopback=False,
+        honor_use_libuv=True,
+    )
+    init_torch_distributed(
+        backend="nccl",
+        store=store,
+        rank=rank,
+        world_size=world,
+        device_id=device_id,
     )
 
 

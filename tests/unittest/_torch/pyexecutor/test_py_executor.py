@@ -19,6 +19,7 @@ import types
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
+from pkgutil import resolve_name
 from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
@@ -26,11 +27,13 @@ import pytest
 import torch
 from _torch.disaggregation.fake_dist import FakeDistGroup
 from _torch.pyexecutor.executor_test_utils import make_partial_executor
+from _torch.pyexecutor.llm_request_factory import make_llm_request
 from engine_test_utils import DummyModel
 from test_common.host_cache_manager import make_host_cache_manager
 from test_common.interface_checks import mock_target, verify_instance
 from test_common.llm_request_stubs import make_llm_request_mock, make_llm_request_stub
 from torch.multiprocessing.reductions import StorageWeakRef
+from transformers import PretrainedConfig
 
 from tensorrt_llm._torch import models as torch_models
 from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import GenTransferStatus
@@ -40,6 +43,7 @@ from tensorrt_llm._torch.disaggregation.orchestration.admission import (
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
 from tensorrt_llm._torch.disaggregation.orchestration.interfaces import ExecutorEffects
 from tensorrt_llm._torch.distributed.communicator import ReduceOp
+from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
 from tensorrt_llm._torch.pyexecutor.engine.runners.encoder_decoder import EncoderDecoderRunner
 from tensorrt_llm._torch.pyexecutor.engine.runners.interface import ScheduledModelRunner
@@ -931,6 +935,7 @@ def _make_admission_request(request_id: int) -> types.SimpleNamespace:
         request_id=request_id,
         child_requests=[],
         py_embedding_bias=None,
+        is_generation_only_request=False,
         py_disaggregated_params=None,
         sampling_config=None,
         raise_if_validation_failed=Mock(),
@@ -1459,6 +1464,69 @@ def test_inline_encoder_admission_rejects_only_incomplete_distributed_requests(r
         executor._handle_errors.assert_not_called()
 
 
+class DummyCausalLM(torch.nn.Module):
+    def __init__(self, *, disable_mm_encoder: bool = True, support_mm_disagg: bool = False) -> None:
+        super().__init__()
+        self.model_config = ModelConfig(disable_mm_encoder=disable_mm_encoder)
+        self.support_mm_disagg = support_mm_disagg
+
+
+def _mm_request(
+    data: dict | None,
+    request_id: int = 0,
+    kind: RequestType = RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION,
+) -> LlmRequest:
+    request = make_llm_request(request_id, kind, max_tokens=1)
+    request.py_multimodal_data = data
+    return request
+
+
+_NO_ENCODER = "has no local multimodal encoder"
+
+
+def test_raw_image_admission_follows_disable_mm_encoder() -> None:
+    image = _mm_request({"image": {"pixel_values": torch.ones(1)}})
+    text = _mm_request(None, request_id=1)
+    local = _make_admission_executor(DummyCausalLM(disable_mm_encoder=False), [])
+    local._validate_request(image)
+    audio = _mm_request(
+        {"audio": {"encoder_input_features": torch.ones(1), "encoder_output_len": torch.ones(1)}}
+    )
+    local._validate_request(audio)
+
+    executor = _make_admission_executor(DummyCausalLM(), [image, text])
+    assert PyExecutor._fetch_and_activate_new_requests(executor) == [text]
+    executor._handle_errors.assert_called_once_with(
+        "DummyCausalLM has no local multimodal encoder for image",
+        requests=[image],
+        charge_budget=False,
+    )
+
+
+def test_raw_audio_prefill_is_rejected_without_an_encoder() -> None:
+    audio = _mm_request({"audio": {"input_audio_features": torch.ones(1, 1, 1)}})
+    with pytest.raises(ValueError, match=_NO_ENCODER):
+        _make_admission_executor(DummyCausalLM(), [])._validate_request(audio)
+
+
+def test_attached_embeddings_need_model_support_without_an_encoder() -> None:
+    request = _mm_request(
+        {"multimodal_embedding": torch.ones(1, 2)}, kind=RequestType.REQUEST_TYPE_CONTEXT_ONLY
+    )
+    supported = DummyCausalLM(support_mm_disagg=True)
+    _make_admission_executor(supported, [])._validate_request(request)
+    with pytest.raises(ValueError, match="does not accept precomputed multimodal embeddings"):
+        _make_admission_executor(DummyCausalLM(), [])._validate_request(request)
+
+
+def test_generation_only_request_skips_encoder_admission() -> None:
+    executor = _make_admission_executor(DummyCausalLM(), [])
+    image = {"image": {"pixel_values": torch.ones(1)}}
+    executor._validate_request(_mm_request(image, kind=RequestType.REQUEST_TYPE_GENERATION_ONLY))
+    with pytest.raises(ValueError, match=_NO_ENCODER):
+        executor._validate_request(_mm_request(image, kind=RequestType.REQUEST_TYPE_CONTEXT_ONLY))
+
+
 def test_encoder_input_above_max_num_tokens_fails_only_that_request() -> None:
     requests = [_make_admission_request(i) for i in range(3)]
     for request, encoder_output_len in zip(requests, (16, 17, None)):
@@ -1649,6 +1717,195 @@ def test_attention_dp_nonfinite_errors_ride_on_the_batch_response_gather(
     assert terminations == [("terminate", request) for request in requests]
     assert executor._merged_transfer_flush is None
     assert executor.active_requests == []
+
+
+@pytest.mark.parametrize("declares_handoff", [False, True], ids=["undeclared", "declared"])
+def test_worker_without_encoder_fails_only_the_unsupported_requests(declares_handoff):
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__dep.modeling import (
+        ModelingV2MiniMaxM31FlashNvfp4Sm107Dep,
+    )
+    from tensorrt_llm.inputs.multimodal import MultimodalItemMetadata, MultimodalParams
+    from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
+
+    cls = ModelingV2MiniMaxM31FlashNvfp4Sm107Dep
+    model = cls.__new__(cls)
+    torch.nn.Module.__init__(model)
+    model.model_config = ModelConfig(
+        modeling_v2_target=cls,
+        pretrained_config=PretrainedConfig(vision_config={}),
+        disable_mm_encoder=True,
+    )
+    if declares_handoff:
+        model.support_mm_disagg = True
+    raw, embedded, generation, text = requests = [_make_admission_request(i) for i in range(4)]
+    embedded.py_multimodal_data = MultimodalParams.from_embeddings(
+        [torch.ones(1, 4)],
+        MultimodalItemMetadata([("image", 0)], output_embedding_lengths=[1]),
+        multimodal_positions=[0],
+        multimodal_lengths=[1],
+    ).multimodal_data
+    raw.py_multimodal_data = {
+        **embedded.py_multimodal_data,
+        "image": {"pixel_values": torch.zeros(1)},
+        "video": {"pixel_values_videos": torch.zeros(1)},
+        "audio": {"input_audio_features": torch.zeros(1)},
+    }
+    generation.is_generation_only_request = True
+    generation.py_multimodal_data = raw.py_multimodal_data
+    text.py_multimodal_data = {
+        "image": None,
+        "mrope_config": {"mrope_position_deltas": torch.zeros(1, 1)},
+    }
+    executor = _make_admission_executor(model, requests)
+    executor.model_engine.input_processor = Mock(spec=BaseMultimodalInputProcessor)
+
+    expected = [embedded, generation, text] if declares_handoff else [generation, text]
+    assert PyExecutor._fetch_and_activate_new_requests(executor) == expected
+    assert executor.active_requests == expected
+    errors = executor._handle_errors.call_args_list
+    rejected = [raw] if declares_handoff else [raw, embedded]
+    assert [call.kwargs for call in errors] == [
+        {"requests": [request], "charge_budget": False} for request in rejected
+    ]
+    assert "no local multimodal encoder for image, video, audio" in errors[0].args[0]
+    if not declares_handoff:
+        assert "does not accept precomputed multimodal embeddings" in errors[1].args[0]
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "kimi_k31.kimi_k31_pro_nvfp4__sm_107__helix8.modeling:ModelingV2KimiK31ProNvfp4Sm107Helix8",
+        "kimi_k31.kimi_k31_pro_nvfp4__sm_107__dep16.modeling:ModelingV2KimiK31ProNvfp4Sm107Dep16",
+        "qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default.modeling:"
+        "Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGenerationV2",
+    ],
+    ids=["helix8", "dep16", "qwen-disabled"],
+)
+def test_generation_only_image_request_activated_without_local_tower(target, monkeypatch):
+    cls = resolve_name(f"tensorrt_llm._torch.modeling_v2.models.{target}")
+    if target.startswith("qwen4_exp."):
+        config = ModelConfig(
+            pretrained_config=PretrainedConfig(), disable_mm_encoder=True, modeling_v2_target=cls
+        )
+        decoder = Mock(model_config=config, config=config.pretrained_config)
+        decoder.lm_head.num_embeddings = 8
+        monkeypatch.setattr(cls, "llm_class", Mock(return_value=decoder))
+        model = cls(config)
+    else:
+        model = cls.__new__(cls)
+        torch.nn.Module.__init__(model)
+        model.model_config = ModelConfig(modeling_v2_target=cls, disable_mm_encoder=True)
+        model.model = types.SimpleNamespace(_vision=None)
+
+    generation, context = [_make_admission_request(i) for i in range(2)]
+    generation.is_generation_only_request = True
+    for request in (generation, context):
+        request.py_prompt_token_bound = 1
+        request.py_multimodal_data = {"image": {"pixel_values": torch.zeros(1)}}
+    executor = _make_admission_executor(model, [generation, context])
+
+    assert PyExecutor._fetch_and_activate_new_requests(executor) == [generation]
+    assert executor.active_requests == [generation]
+    executor._handle_errors.assert_called_once()
+    (message,), kwargs = executor._handle_errors.call_args
+    assert "no local multimodal encoder for image" in message
+    assert kwargs == {"requests": [context], "charge_budget": False}
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "kimi_k31_pro_nvfp4__sm_107__dep16.modeling:ModelingV2KimiK31ProNvfp4Sm107Dep16",
+        "kimi_k31_pro_nvfp4__sm_107__tep8.modeling:ModelingV2KimiK31ProNvfp4Sm107Tep8",
+    ],
+    ids=["dep16", "tep8"],
+)
+def test_k31_target_without_tower_fails_only_the_image_request(target):
+    cls = resolve_name(f"tensorrt_llm._torch.modeling_v2.models.kimi_k31.{target}")
+    model = cls.__new__(cls)
+    torch.nn.Module.__init__(model)
+    # A checkpoint without vision_config: no tower, and disable_mm_encoder stays off.
+    model.model_config = ModelConfig(modeling_v2_target=cls)
+    model.model = types.SimpleNamespace(_vision=None)
+    image, generation, text = requests = [_make_admission_request(i) for i in range(3)]
+    for request in requests:
+        request.py_prompt_token_bound = 1
+    image.py_multimodal_data = {"image": {"pixel_values": torch.zeros(1)}}
+    generation.is_generation_only_request = True
+    generation.py_multimodal_data = image.py_multimodal_data
+    executor = _make_admission_executor(model, requests)
+
+    assert PyExecutor._fetch_and_activate_new_requests(executor) == [generation, text]
+    executor._handle_errors.assert_called_once()
+    (message,), kwargs = executor._handle_errors.call_args
+    assert "this server runs no vision tower" in message
+    assert kwargs == {"requests": [image], "charge_budget": False}
+
+
+def test_encoder_prefill_worker_serves_text_on_the_qwen_composite(monkeypatch):
+    cls = resolve_name(
+        "tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default"
+        ".modeling:Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGenerationV2"
+    )
+    # The LLM arguments set disable_mm_encoder on a prefill worker under
+    # TLLM_MULTIMODAL_DISAGGREGATED=1.
+    config = ModelConfig(
+        pretrained_config=PretrainedConfig(
+            architectures=["Qwen4ExpForConditionalGeneration"], vision_config={}
+        ),
+        disable_mm_encoder=True,
+        modeling_v2_target=cls,
+    )
+    decoder = Mock(model_config=config, config=config.pretrained_config)
+    decoder.lm_head.num_embeddings = 8
+    monkeypatch.setattr(cls, "llm_class", Mock(return_value=decoder))
+    model = cls(config)
+    assert not model.mm_encoders
+
+    image, handoff, text = requests = [_make_admission_request(i) for i in range(3)]
+    for request in requests:
+        request.py_prompt_token_bound = 1
+    image.py_multimodal_data = {"image": {"pixel_values": torch.zeros(1)}}
+    handoff.py_multimodal_data = {"multimodal_embedding": torch.ones(1, 4)}
+    executor = _make_admission_executor(model, requests)
+
+    assert PyExecutor._fetch_and_activate_new_requests(executor) == [text]
+    errors = executor._handle_errors.call_args_list
+    assert [call.kwargs for call in errors] == [
+        {"requests": [request], "charge_budget": False} for request in (image, handoff)
+    ]
+    assert "no local multimodal encoder for image" in errors[0].args[0]
+    assert "does not accept precomputed multimodal embeddings" in errors[1].args[0]
+
+
+def test_item_scheduling_skips_generation_only_raw_media() -> None:
+    from _torch.modeling_v2.test_modeling_v2_multimodal import _model
+
+    model = _model()
+    tower = model.mm_encoders["vision"]
+    tower.validate_request = Mock()
+    generation, context = [_make_admission_request(i) for i in range(2)]
+    generation.is_generation_only_request = True
+    for request in (generation, context):
+        request.py_prompt_token_bound = 1
+        request.py_multimodal_data = {"image": {"pixel_values": torch.zeros(1)}}
+    executor = _make_admission_executor(model, [generation, context])
+    executor._mm_encoder_item_scheduling_enabled = True
+    executor.model_engine.encoder_max_num_tokens = 16
+    executor.model_engine.mm_encoder_output_budget_bytes = None
+    executor.model_engine.bytes_per_mm_encoder_embedding = 0
+    executor.scheduler = types.SimpleNamespace()
+
+    admitted = PyExecutor._fetch_and_activate_new_requests(executor)
+
+    tower.validate_request.assert_called_once_with(context)
+    executor._handle_errors.assert_called_once_with(
+        "The input processor did not return an item record with per-item output lengths",
+        requests=[context],
+        charge_budget=False,
+    )
+    assert admitted == executor.active_requests == [generation]
 
 
 def test_model_validation_runs_after_the_sampler_and_before_the_budget() -> None:
@@ -5497,9 +5754,12 @@ def test_update_request_states_uses_common_dummy_cleanup():
     stub._terminate_attention_dp_dummy_requests.assert_called_once_with()
 
 
-@pytest.mark.parametrize("cp_type", [CpType.ULYSSES, CpType.RING, CpType.HELIX])
-def test_update_request_states_single_cp_rank_takes_tp_path(cp_type):
-    stub = Mock(dist=Mock(cp_config={"cp_type": cp_type}, cp_size=1))
+@pytest.mark.parametrize(
+    "cp_type,cp_size",
+    [(CpType.ULYSSES, 1), (CpType.RING, 1), (CpType.HELIX, 1), (CpType.ULYSSES, 2)],
+)
+def test_update_request_states_takes_tp_path(cp_type, cp_size):
+    stub = Mock(dist=Mock(cp_config={"cp_type": cp_type}, cp_size=cp_size))
     scheduled_requests = Mock(context_requests=[])
 
     PyExecutor._update_request_states(stub, scheduled_requests)
@@ -5508,9 +5768,9 @@ def test_update_request_states_single_cp_rank_takes_tp_path(cp_type):
 
 
 def test_update_request_states_rejects_unsupported_cp_type_with_context_parallelism():
-    stub = Mock(dist=Mock(cp_config={"cp_type": CpType.ULYSSES}, cp_size=2))
+    stub = Mock(dist=Mock(cp_config={"cp_type": CpType.RING}, cp_size=2))
 
-    with pytest.raises(NotImplementedError, match="Unsupported cp type ULYSSES"):
+    with pytest.raises(NotImplementedError, match="Unsupported cp type RING"):
         PyExecutor._update_request_states(stub, Mock(context_requests=[]))
 
     stub._update_request_states_tp.assert_not_called()

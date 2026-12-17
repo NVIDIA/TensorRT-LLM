@@ -102,6 +102,58 @@ def _get_kv_cache_layer_specs(
     return layer_specs
 
 
+def _validate_encoder_attention_backend_support(
+        model_cls: type | None, mm_config: MultimodalConfig | None) -> None:
+    """Reject unsupported encoder selections before allocating model weights."""
+    if mm_config is None or not mm_config.encoder_attention_backend:
+        return
+    supported = getattr(model_cls, "supported_encoder_attention_backends", {})
+    model_name = model_cls.__name__ if model_cls is not None else "The model"
+    for encoder, backend in mm_config.encoder_attention_backend.items():
+        if not supported or encoder in supported and not supported[encoder]:
+            raise ValueError(
+                f"The {encoder} encoder's attention backend cannot be changed "
+                f"for {model_name}")
+        if encoder not in supported:
+            raise ValueError(f"Unknown encoder {encoder!r} for {model_name}; "
+                             f"available encoders: {sorted(supported)}")
+        if backend not in supported[encoder]:
+            raise ValueError(
+                f"The {encoder} encoder does not support attention backend {backend!r}; "
+                f"supported backends: {sorted(supported[encoder])}")
+        if backend == "FLASHINFER":
+            from .flashinfer_utils import IS_FLASHINFER_AVAILABLE
+
+            if not IS_FLASHINFER_AVAILABLE:
+                raise ValueError(
+                    f"The {encoder} encoder requested FLASHINFER, but FlashInfer is unavailable"
+                )
+
+
+def _validate_encoder_attention_backend_enabled(
+    mm_config: MultimodalConfig | None,
+    pretrained_config: object,
+    *,
+    disable_mm_encoder: bool = False,
+    declared_encoders=()) -> None:
+    """Reject selections for encoders that the effective model config omits."""
+    if mm_config is None or not mm_config.encoder_attention_backend:
+        return
+    if disable_mm_encoder:
+        # Text-only runs, such as trtllm-bench without --modality, reuse
+        # serving configs. A skipped encoder never applies the selection, and
+        # models that ignore disable_mm_encoder still build it with the setting.
+        logger.info(
+            "multimodal_config.encoder_attention_backend is not applied "
+            "to encoders skipped by disable_mm_encoder=True")
+        return
+    for encoder in mm_config.encoder_attention_backend:
+        default = pretrained_config if encoder in declared_encoders else None
+        if getattr(pretrained_config, f"{encoder}_config", default) is None:
+            raise ValueError(
+                f"The {encoder} encoder is not enabled in the model config")
+
+
 _DEEPSEEK_V4_ARCHITECTURES = {"DeepseekV4ForCausalLM"}
 # V4.1 shares V4's routed-MoE formats and backend choice, but needs its own
 # dense FP8 policy for both original and ModelOpt-converted checkpoints.
@@ -556,11 +608,10 @@ class ModelConfig(Generic[TConfig]):
     # If true, ONLY the vision encoder part of the full model is loaded/executed.
     mm_encoder_only: bool = False
 
-    # If true, the multimodal encoder of a multimodal checkpoint is NOT
-    # instantiated/loaded and the model serves text-only requests. This is
-    # opt-in per model: each model implementation must honor this flag when
-    # building its encoder (currently Mistral3 and the Qwen3-VL / Qwen3.5-VL
-    # models); a model that does not check it simply ignores the flag (no-op).
+    # If true, this worker runs no local multimodal encoder: prefill requests
+    # with raw media are rejected, and models that honor the flag do not
+    # build their encoder. TLLM_MULTIMODAL_DISAGGREGATED=1 sets it on every
+    # worker but the encoder worker (TorchLlmArgs.validate_encoder_modes).
     disable_mm_encoder: bool = False
 
     # Video pruning rate for VLM models (None = EVS disabled)
@@ -643,6 +694,7 @@ class ModelConfig(Generic[TConfig]):
         and 'pretrained_config' attributes for mutimodal models.
         'quant_config' is allowed to be modified to set different quantization for VLM.
         '_kv_cache_layer_specs' is set by models that publish per-layer KV geometry.
+        'disable_mm_encoder' is set by text-only Modeling V2 targets once built.
         '_preserve_kv_cache_quant_algo' scopes an explicit draft KV precision override.
         All the other attributes are frozen.
         This can be bypassed by manually setting '_frozen' to False. The design is
@@ -651,7 +703,7 @@ class ModelConfig(Generic[TConfig]):
         if self._frozen:
             if key not in ('_frozen', 'extra_attrs', 'pretrained_config',
                            'quant_config', '_kv_cache_layer_specs',
-                           '_mm_encoder_parallel_layout',
+                           'disable_mm_encoder', '_mm_encoder_parallel_layout',
                            '_preserve_kv_cache_quant_algo'):
                 raise AttributeError(
                     f"Cannot modify ModelConfig.'{key}' - instance is frozen")
@@ -2489,6 +2541,7 @@ class ModelConfig(Generic[TConfig]):
         if moe_tactic is None:
             moe_backend = moe_selection.resolve_backend(architecture,
                                                         quant_config)
+            kwargs['moe_backend'] = moe_backend
             moe_request = MoESelection(backend=moe_backend).request()
         else:
             # A tactic is the whole request; its literal is settled below,
@@ -2524,9 +2577,8 @@ class ModelConfig(Generic[TConfig]):
                 # experts do not narrow it.
                 tactic_layer_quant_config = cls._without_mtp_layers(
                     layer_quant_config, pretrained_config.num_hidden_layers)
-            moe_backend = moe_selection.resolve_backend(
+            kwargs['moe_backend'] = moe_selection.resolve_backend(
                 architecture, quant_config, tactic_layer_quant_config)
-        kwargs['moe_backend'] = moe_backend
         kwargs['moe_backend_requested'] = requested_moe_backend
 
         model_config = cls(pretrained_config=pretrained_config,
@@ -2737,8 +2789,9 @@ class ModelConfig(Generic[TConfig]):
 
         Resolved lazily with ``self.quant_config`` and ``self.modeling_v2_target``,
         and invalidated whenever ``pretrained_config``, ``quant_config``,
-        ``modeling_v2_target``, a resolved declaration provider, or any field
-        tracked by ``_recurrent_spec_cache_fingerprint`` changes.
+        ``modeling_v2_target``, a declaration or dtype policy on the outer or
+        nested configs, or any tracked field changes. These fields include
+        the SSM cache dtype and the stochastic rounding flag.
         """
         # Imported lazily: the model registry imports this module.
         from tensorrt_llm._torch.models.modeling_utils import \
@@ -2818,8 +2871,9 @@ def _recurrent_spec_cache_fingerprint(
     modeling_v2_target: Optional[type] = None,
 ) -> tuple:
     """Value fingerprint for in-place mutations on the same config objects."""
-    from tensorrt_llm._torch.models.modeling_utils import \
-        _resolve_recurrent_state_spec_provider
+    from tensorrt_llm._torch.models.modeling_utils import (
+        _resolve_recurrent_state_dtype_provider,
+        _resolve_recurrent_state_spec_provider)
 
     text_cfg = getattr(pretrained_config, "text_config", None)
     llm_cfg = getattr(pretrained_config, "llm_config", None)
@@ -2827,13 +2881,14 @@ def _recurrent_spec_cache_fingerprint(
     def _config_fields(cfg: Any) -> Optional[tuple]:
         if cfg is None:
             return None
-        return (_resolve_recurrent_state_spec_provider(cfg), ) + tuple(
-            _freeze_fingerprint_value(getattr(cfg, field_name, None))
-            for field_name in _RECURRENT_SPEC_FINGERPRINT_FIELDS)
+        return (_resolve_recurrent_state_spec_provider(cfg),
+                _resolve_recurrent_state_dtype_provider(cfg)) + tuple(
+                    _freeze_fingerprint_value(getattr(cfg, field_name, None))
+                    for field_name in _RECURRENT_SPEC_FINGERPRINT_FIELDS)
 
     return (
-        getattr(quant_config, "mamba_ssm_cache_dtype", None)
-        if quant_config is not None else None,
+        getattr(quant_config, "mamba_ssm_cache_dtype", None),
+        getattr(quant_config, "mamba_ssm_stochastic_rounding", False),
         _config_fields(pretrained_config),
         _config_fields(text_cfg),
         _config_fields(llm_cfg),

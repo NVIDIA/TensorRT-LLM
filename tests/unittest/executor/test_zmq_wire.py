@@ -1740,7 +1740,7 @@ def test_strict_proxy_continues_builtin_thinking_budget_without_pickle(
         _wire_decode_logged_handles = None
         submit = GenerationExecutorProxy.submit
         dispatch_result_task = GenerationExecutorProxy.dispatch_result_task
-        _get_result_queue_item = GenerationExecutorProxy._get_result_queue_item
+        _get_admission_lock = GenerationExecutorProxy._get_admission_lock
         _retire_postprocessed_result = GenerationExecutorProxy._retire_postprocessed_result
 
         def __init__(self) -> None:
@@ -1851,7 +1851,7 @@ def test_strict_proxy_thinking_budget_honors_synthesized_stop_tokens(
         _wire_decode_logged_handles = None
         submit = GenerationExecutorProxy.submit
         dispatch_result_task = GenerationExecutorProxy.dispatch_result_task
-        _get_result_queue_item = GenerationExecutorProxy._get_result_queue_item
+        _get_admission_lock = GenerationExecutorProxy._get_admission_lock
         _retire_postprocessed_result = GenerationExecutorProxy._retire_postprocessed_result
 
         def __init__(self) -> None:
@@ -2120,7 +2120,7 @@ def test_strict_proxy_thinking_budget_cp_max_seq_len_parity(
         _engine_max_seq_len_counts_whole_sequence = counts_whole
         submit = GenerationExecutorProxy.submit
         dispatch_result_task = GenerationExecutorProxy.dispatch_result_task
-        _get_result_queue_item = GenerationExecutorProxy._get_result_queue_item
+        _get_admission_lock = GenerationExecutorProxy._get_admission_lock
         _retire_postprocessed_result = GenerationExecutorProxy._retire_postprocessed_result
 
         def __init__(self) -> None:
@@ -2319,6 +2319,150 @@ def test_worker_publish_emits_effective_max_tokens_on_first_row_only() -> None:
         assert decoded78.result.effective_max_tokens == 3
     finally:
         reset_worker_wire_state(worker)
+
+
+@pytest.mark.parametrize(
+    ("max_tokens", "recorded", "pair", "replay_first"),
+    [
+        (64, 64, (28, True), False),
+        (None, 123, (28, False), False),
+        (16, 16, (16, False), False),
+        (64, 64, (28, True), True),
+    ],
+)
+def test_worker_first_row_reports_the_admitted_max_tokens(
+    max_tokens: int | None, recorded: int, pair: tuple[int, bool], replay_first: bool
+) -> None:
+    """Admission can lower the budget the worker recorded; the first row reports the lower one.
+
+    It is flagged as clamped only when the caller's own limit was above it.
+    """
+    import queue
+    from types import SimpleNamespace
+
+    import torch
+
+    from tensorrt_llm._torch.pyexecutor.engine.multimodal import validate_mrope_positions
+    from tensorrt_llm._torch.pyexecutor.llm_request import (
+        LlmRequestState,
+        executor_request_to_llm_request,
+    )
+    from tensorrt_llm._torch.pyexecutor.response_utils import prepare_response
+    from tensorrt_llm.executor.base_worker import BaseWorker
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.executor.utils import ErrorResponse
+    from tensorrt_llm.executor.zmq_wire.worker_bridge import (
+        reset_worker_wire_state,
+        worker_decode_raw_frame,
+        worker_publish_responses,
+    )
+    from tensorrt_llm.inputs.multimodal import MultimodalParams
+    from tensorrt_llm.llmapi.engine_client.zmq_wire import (
+        proxy_decode_raw_frame,
+        proxy_send_request,
+    )
+    from tensorrt_llm.mapping import Mapping
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    key = os.urandom(32)
+    req_q = _CapQueue(key)
+    res_q = _CapQueue(key)
+    enqueued = []
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker._lora_manager = None
+    worker.mapping = Mapping()
+    worker.max_seq_len = 128
+    worker.engine = SimpleNamespace(
+        is_generation_model=True, enqueue_request=lambda request: enqueued.append(request) or 1
+    )
+    worker._results = {79: None}
+    worker._error_queue = queue.Queue()
+    worker._refused_client_ids = set()
+    worker.result_queue = res_q
+    worker.frontend_result_queues = None
+    # A preprocessed input: a long video's source clock puts the last of five prompt positions
+    # at 100, so decoding starts at 5 + 96 in a rotary table of 128 positions.
+    positions = torch.tensor([0, 1, 1, 1, 100]).reshape(1, 1, 5).expand(3, 1, 5).contiguous()
+    mrope_config = {
+        "mrope_position_ids": positions,
+        "mrope_position_deltas": torch.tensor([[96]]),
+    }
+    wire_req = GenerationRequest(
+        [1, 2, 3, 4, 5],
+        sampling_params=SamplingParams(max_tokens=max_tokens, end_id=2),
+        streaming=True,
+        multimodal_params=MultimodalParams(multimodal_data={"mrope_config": mrope_config}),
+    ).set_id(79)
+    assert proxy_send_request(req_q, wire_req, mode="strict")
+    try:
+        (decoded_req,) = worker_decode_raw_frame(req_q.sent[0], key, worker=worker)
+        worker._enqueue_request(decoded_req)
+        # The worker records the caller's limit, or max_seq_len - prompt_len without one, before
+        # the engine admits the request.
+        assert decoded_req._wire_effective_max_tokens == recorded
+        request = executor_request_to_llm_request(
+            1, enqueued[0], child_req_ids=[], exclude_last_generation_logits=False
+        )
+        validate_mrope_positions(
+            request,
+            request.py_multimodal_data["mrope_config"],
+            128,
+            0,
+            can_finish_disagg_on_first_token=True,
+        )
+        # Decoding stops at the last table position, 127: at most 28 tokens.
+        limit = request.py_max_new_tokens
+
+        def generate(token: int, replay: bool = False) -> None:
+            if replay:
+                # Moves the generated token into the prompt and keeps the rest of the budget.
+                request.reset_for_recompute(128)
+            request.state = LlmRequestState.GENERATION_IN_PROGRESS
+            request.add_new_tokens([token])
+
+        generate(10)
+        if replay_first:
+            generate(11, replay=True)
+        assert worker_publish_responses(worker, [prepare_response(request)], mode="strict")
+        (first_row,) = proxy_decode_raw_frame(res_q.sent[0], key)
+        assert not isinstance(first_row, ErrorResponse)
+        first = first_row.result
+        assert (limit, limit < (max_tokens or 0)) == pair
+        assert (first.effective_max_tokens, first.max_tokens_clamped) == pair
+        generate(12, replay=not replay_first)
+        # The request's limit stays after the replay, and a later row with new context counters
+        # repeats neither field.
+        setattr(request, "py_ctx_num_chunks", 1)
+        later = prepare_response(request)
+        assert (request.py_max_new_tokens, later.result.admitted_max_tokens) == (limit - 1, limit)
+        assert worker_publish_responses(worker, [later], mode="strict")
+        (later_row,) = proxy_decode_raw_frame(res_q.sent[1], key)
+        assert not isinstance(later_row, ErrorResponse)
+        assert later_row.result.ctx_num_chunks == 1
+        assert not later_row.result.effective_max_tokens and not later_row.result.max_tokens_clamped
+    finally:
+        reset_worker_wire_state(worker)
+
+
+@pytest.mark.parametrize(
+    ("entry", "own_limit", "pair"),
+    [(28, None, (28, False)), ((28, True), None, (28, True)), ((28, True), 28, (28, True))],
+)
+def test_encoder_first_row_takes_a_limit_or_a_limit_and_its_clamp(
+    entry: int | tuple[int, bool], own_limit: int | None, pair: tuple[int, bool]
+) -> None:
+    """A by-client entry is a bare limit or (limit, clamped); a result's own limit keeps the clamp."""
+    from tensorrt_llm.executor.zmq_wire import encode_step_responses_bytes
+
+    result = ZmqStepResult(output_token_ids=[[10]], effective_max_tokens=own_limit)
+    raw = encode_step_responses_bytes(
+        [ZmqStepResponse(client_id=79, request_id=79, result=result)],
+        frame_seq=1,
+        effective_max_tokens_by_client={79: entry},
+    )
+    (row,) = decode_step_frame(pb.session_pb2.ServerMessage.FromString(raw))
+    assert (row.result.effective_max_tokens, row.result.max_tokens_clamped) == pair
 
 
 def test_dense_embedding_bias_size_rejects_0d_and_2d_with_value_error() -> None:
@@ -4712,6 +4856,9 @@ def test_worker_decode_malformed_shm_name_isolates_error() -> None:
         worker_decode_raw_frame,
     )
 
+    with pytest.raises(ValueError, match="invalid shared memory segment name"):
+        wc._shm_path_for_name("trtllm_se_valid\n")
+
     key = os.urandom(32)
     live_loc = wc.write_shm_bytes(b"\x00" * 16)
     live_path = wc._shm_path_for_name(live_loc.name)
@@ -5146,6 +5293,22 @@ def test_decode_profile_control_payload_requires_matching_command_and_sub_tag() 
     assert dec_start.num_steps == 4
     assert dec_start.activities == ["cpu"]
 
+    bad_sub, bad_payload = encode_profile_control_payload(
+        StartProfileRequest(
+            with_stack=object(),  # type: ignore[arg-type]
+            record_shapes=b"no",  # type: ignore[arg-type]
+            profile_memory=object(),  # type: ignore[arg-type]
+            profile_prefix=b"x",  # type: ignore[arg-type]
+        )
+    )
+    assert bad_sub == 1
+    dec_bad = decode_profile_control_payload(bad_sub, bad_payload)
+    assert isinstance(dec_bad, StartProfileRequest)
+    assert dec_bad.with_stack == 0
+    assert dec_bad.record_shapes == 0
+    assert dec_bad.profile_memory == 0
+    assert dec_bad.profile_prefix == 0
+
     stop_sub, stop_payload = encode_profile_control_payload(StopProfileRequest())
     assert stop_sub == 2
     dec_stop = decode_profile_control_payload(stop_sub, stop_payload)
@@ -5555,8 +5718,11 @@ def test_shutdown_sentinel_return_multilane_and_proxy_bounded_join(
 
     proxy.shutdown()
     assert stop_called == [True]
-    assert len(join_timeouts) == 1
-    assert join_timeouts[0] is not None and join_timeouts[0] > 0
+    assert join_timeouts == [
+        GenerationExecutorProxy._DISPATCH_DRAIN_TIMEOUT_S,
+        GenerationExecutorProxy._DISPATCH_STOP_TIMEOUT_S,
+    ]
+    assert all(timeout is not None and timeout > 0 for timeout in join_timeouts)
 
 
 def test_streaming_prompt_logprobs_seq1_before_seq0_without_cached_first_token(
@@ -9150,6 +9316,58 @@ def test_empty_multidim_and_scalar_bf16_tensors_and_cuda_ipc_refcounter_release(
         monkeypatch.setattr(torch.cuda, "device", _FakeCudaDeviceCtx)
         monkeypatch.setattr(wc, "_CUDA_IPC", _FailingIpcBackend())
         assert wc.make_cuda_ipc_ref(_FakeCudaTensor()) is None
+
+        # Fail after the runtime records the event, while it exports the handle.
+        from unittest.mock import Mock, call
+
+        event = object()
+        runtime = Mock()
+        runtime.cudaError_t.cudaSuccess = 0
+        runtime.cudaEventCreateWithFlags.return_value = (0, event)
+        runtime.cudaEventRecord.return_value = (0,)
+        runtime.cudaIpcGetEventHandle.return_value = (1, None)
+        backend = wc._CudaIpcBackend()
+        backend._mode = "cuda_bindings"
+        backend._cudart = runtime
+        monkeypatch.setattr(backend, "get_address_range", lambda ptr: (ptr, 16))
+        monkeypatch.setattr(backend, "get_mem_handle", lambda _ptr: bytes(64))
+        monkeypatch.setattr(wc, "_CUDA_IPC", backend)
+        stream = types.SimpleNamespace(cuda_stream=7)
+        monkeypatch.setattr(torch.cuda, "current_stream", lambda _idx: stream)
+
+        assert wc.make_cuda_ipc_ref(_FakeCudaTensor()) is None
+        flags = wc._CUDA_EVENT_DISABLE_TIMING | wc._CUDA_EVENT_INTERPROCESS
+        assert runtime.mock_calls == [
+            call.cudaEventCreateWithFlags(flags),
+            call.cudaEventRecord(event, 7),
+            call.cudaIpcGetEventHandle(event),
+            call.cudaEventDestroy(event),
+        ]
+
+
+def test_open_cuda_ipc_ref_zero_byte_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A zero-byte budget permits only an empty tensor."""
+    from unittest.mock import Mock
+
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    ref = pb.common_pb2.TensorRef(
+        dtype=pb.common_pb2.DTYPE_F32,
+        shape=[1],
+        cuda_ipc=pb.common_pb2.CudaIpcLocation(mem_handle=bytes(64), size=4),
+    )
+    with pytest.raises(ValueError, match="CUDA IPC size 4 exceeds max_bytes=0"):
+        wc.open_cuda_ipc_ref(ref, max_bytes=0)
+
+    ref.shape[0] = 0
+    ref.cuda_ipc.size = 0
+    with pytest.raises(ValueError, match="max_bytes=-1"):
+        wc.open_cuda_ipc_ref(ref, max_bytes=-1)
+    empty = Mock(return_value=torch.empty(0, dtype=torch.float32))
+    monkeypatch.setattr(torch, "empty", empty)
+    assert wc.open_cuda_ipc_ref(ref, max_bytes=0) is empty.return_value
+    empty.assert_called_once_with((0,), dtype=torch.float32, device="cuda:0")
 
 
 def test_worker_publish_responses_isolates_unexpected_per_response_encode_failure(

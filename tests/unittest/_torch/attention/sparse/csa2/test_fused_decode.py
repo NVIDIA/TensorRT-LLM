@@ -7,7 +7,7 @@ import torch
 
 import tensorrt_llm  # noqa: F401  (loads the torch.ops.trtllm library)
 from tensorrt_llm._torch.attention.backends.sparse.csa2 import backend as csa2_backend
-from tensorrt_llm._torch.attention.backends.sparse.csa2 import gen_fmha
+from tensorrt_llm._torch.attention.backends.sparse.csa2 import gen_fmha, sm103_support
 from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
 from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Layout, CSA2Mode
 from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import pack_rows, unpack_rows
@@ -753,6 +753,7 @@ def _large_decode_step(manager, requests, cached, cuda_graph=False):
 def test_ratio2_group_large_decode_on_gen_fmha(monkeypatch, large_decode_cache):
     """A large decode step: the ratio-2 staging group attends with the gen_fmha core within the staged
     cubin's error, the other layers keep the fused decode, and graph replays equal eager steps."""
+    monkeypatch.delenv(sm103_support.DISABLE_SM103_INDEXER_ENV, raising=False)
     manager, requests = large_decode_cache
     layers = _attention_layers(manager.layout)
     assert [model.backend.gen_fmha_layer for model in layers] == GEN_FMHA_LAYERS
@@ -815,15 +816,29 @@ def test_ratio2_group_large_decode_on_gen_fmha(monkeypatch, large_decode_cache):
         )
         assert drift <= max(1.25 * cubin_drift, 2e-2), (layer_idx, drift, cubin_drift)
 
+    from tensorrt_llm._torch.kernels.blackwell import utils as blackwell_utils
+
     # A captured step replays what an eager step of the same inputs computes.
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    monkeypatch.setattr(blackwell_utils, "TRTLLM_ENABLE_PDL", True)
     metadata = _large_decode_step(manager, requests, cached, cuda_graph=True)
     for _ in range(2):
         _forward(layers, metadata, hidden)
     cores.clear()
+    stage = torch.ops.trtllm.csa2_stage_dequant_sm103
+    launches = []
+
+    def record_stage(*args, **kwargs):
+        launches.append((kwargs["early_trigger"], kwargs["pdl_wait"]))
+        return stage(*args, **kwargs)
+
+    monkeypatch.setattr(torch.ops.trtllm, "csa2_stage_dequant_sm103", record_stage)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = _forward(layers, metadata, hidden)
     assert len(cores) == sum(GEN_FMHA_LAYERS)
+    if sm103_support.sm103_indexer_supported(hidden.device):
+        assert launches and all(flags == (False, True) for flags in launches)
     for _ in range(2):
         hidden.normal_()
         graph.replay()

@@ -23,35 +23,31 @@ import pytest
 import torch
 from packaging.version import Version
 
+from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
 from tensorrt_llm._torch.moe.fused_moe import moe_comm_timeout_guard, nccl_ep_utils
 from tensorrt_llm._torch.moe.fused_moe.communication import communication_factory
-from tensorrt_llm._torch.moe.fused_moe.communication import nvlink_one_sided as one_sided_module
-from tensorrt_llm._torch.moe.fused_moe.communication import nvlink_two_sided as two_sided_module
 from tensorrt_llm._torch.moe.fused_moe.communication.allgather_reducescatter import (
     AllGatherReduceScatter,
 )
 from tensorrt_llm._torch.moe.fused_moe.communication.nccl_ep import NcclEP
 from tensorrt_llm.bindings.internal.thop import BufferKind
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization import QuantAlgo
 
 pytestmark = pytest.mark.cpu_only
 
 
+def _ep_mapping() -> Mapping:
+    return Mapping(world_size=2, tp_size=2, moe_ep_size=2, enable_attention_dp=True)
+
+
 def _make_model_config(
     act_dtype: torch.dtype = torch.bfloat16,
     moe_max_num_tokens: int | None = 1024,
 ):
-    mapping = SimpleNamespace(
-        enable_attention_dp=True,
-        dp_size=2,
-        moe_tp_size=1,
-        moe_ep_size=2,
-        moe_ep_rank=0,
-        has_cp_helix=Mock(return_value=False),
-    )
     return SimpleNamespace(
-        mapping=mapping,
+        mapping=_ep_mapping(),
         pretrained_config=SimpleNamespace(hidden_size=4096),
         torch_dtype=act_dtype,
         quant_config=None,
@@ -97,94 +93,62 @@ def test_create_strategy_rejects_invalid_comm_timeout_before_selection(
     one_sided.assert_not_called()
 
 
-def test_forced_two_sided_rejects_helix_before_workspace_allocation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    model_config = _make_model_config()
-    model_config.mapping.has_cp_helix = Mock(return_value=True)
-    monkeypatch.setattr(
-        communication_factory.NVLinkTwoSided,
-        "is_platform_supported",
-        Mock(return_value=True),
+def _cp_mapping(cp_type: str) -> Mapping:
+    return Mapping(
+        world_size=4,
+        tp_size=2,
+        cp_size=2,
+        cp_config={"cp_type": cp_type},
+        moe_ep_size=4,
+        enable_attention_dp=cp_type == "Helix",
     )
-    native_initialize = Mock(side_effect=AssertionError("native allocation reached"))
-    monkeypatch.setattr(two_sided_module.MnnvlMemory, "initialize", native_initialize)
 
-    with pytest.raises(ValueError, match="does not support Helix context parallelism"):
-        communication_factory.CommunicationFactory._create_forced_method(
-            "NVLINK_TWO_SIDED",
-            model_config,
-            num_experts=32,
-            num_slots=32,
-            top_k=8,
-            expert_size_per_partition=16,
-            payload_in_workspace=False,
-            alltoall_result_do_sum=True,
-            hidden_size=4096,
-        )
+
+@pytest.mark.parametrize("cp_type", ["Helix", "Ulysses"])
+@pytest.mark.parametrize("one_sided", [True, False], ids=["one_sided", "two_sided"])
+def test_nvlink_rejects_cp_before_workspace_allocation(
+    monkeypatch: pytest.MonkeyPatch, cp_type: str, one_sided: bool
+) -> None:
+    mapping = _cp_mapping(cp_type)
+    for backend in (communication_factory.NVLinkOneSided, communication_factory.NVLinkTwoSided):
+        monkeypatch.setattr(backend, "is_platform_supported", Mock(return_value=True))
+    native_initialize = Mock(side_effect=AssertionError("native allocation reached"))
+    monkeypatch.setattr(MnnvlMemory, "initialize", native_initialize)
+
+    with pytest.raises(ValueError, match=f"does not support {cp_type} context parallelism"):
+        if one_sided:
+            communication_factory.NVLinkOneSided(
+                mapping, num_slots=4, top_k=1, max_num_tokens_per_rank=1
+            )
+        else:
+            communication_factory.NVLinkTwoSided(mapping, num_experts=4, num_slots=4)
 
     native_initialize.assert_not_called()
 
 
-def test_forced_one_sided_rejects_helix_before_workspace_allocation(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("cp_type", "match"), [("Helix", "repurpose_helix_cp_to_tp"), ("Ulysses", "Ulysses")]
+)
+def test_auto_selection_rejects_cp_before_trying_backends(
+    monkeypatch: pytest.MonkeyPatch, cp_type: str, match: str
 ) -> None:
     model_config = _make_model_config()
-    model_config.mapping.world_size = model_config.mapping.moe_ep_size
-    model_config.mapping.has_cp_helix = Mock(return_value=True)
-    monkeypatch.setattr(
-        communication_factory.NVLinkOneSided,
-        "is_platform_supported",
-        Mock(return_value=True),
-    )
-    native_initialize = Mock(side_effect=AssertionError("native allocation reached"))
-    monkeypatch.setattr(one_sided_module.MnnvlMemory, "initialize", native_initialize)
+    model_config.mapping = _cp_mapping(cp_type)
+    one_sided = Mock()
+    monkeypatch.setattr(communication_factory, "NVLinkOneSided", one_sided)
+    monkeypatch.delenv("TRTLLM_FORCE_COMM_METHOD", raising=False)
 
-    with pytest.raises(ValueError, match="does not support Helix context parallelism"):
-        communication_factory.CommunicationFactory._create_forced_method(
-            "NVLINK_ONE_SIDED",
-            model_config,
-            num_experts=32,
-            num_slots=32,
-            top_k=8,
-            expert_size_per_partition=16,
-            payload_in_workspace=False,
-            alltoall_result_do_sum=True,
-            hidden_size=4096,
-        )
-
-    native_initialize.assert_not_called()
-
-
-def test_auto_selection_rejects_unrepurposed_helix(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    model_config = _make_model_config()
-    model_config.mapping.world_size = model_config.mapping.moe_ep_size
-    model_config.mapping.has_cp_helix = Mock(return_value=True)
-    monkeypatch.setattr(
-        communication_factory.NVLinkOneSided,
-        "is_platform_supported",
-        Mock(return_value=True),
-    )
-    monkeypatch.setattr(
-        communication_factory.NVLinkTwoSided,
-        "is_platform_supported",
-        Mock(return_value=True),
-    )
-    native_initialize = Mock(side_effect=AssertionError("native allocation reached"))
-    monkeypatch.setattr(one_sided_module.MnnvlMemory, "initialize", native_initialize)
-    with pytest.raises(ValueError, match="repurpose_helix_cp_to_tp"):
+    with pytest.raises(ValueError, match=match):
         communication_factory.CommunicationFactory.create_strategy(
             model_config,
-            num_experts=32,
-            num_slots=32,
-            top_k=8,
-            expert_size_per_partition=16,
-            hidden_size=4096,
+            num_experts=4,
+            num_slots=4,
+            top_k=1,
+            expert_size_per_partition=1,
+            hidden_size=128,
         )
 
-    native_initialize.assert_not_called()
+    one_sided.assert_not_called()
 
 
 def _install_failing_nccl_module(monkeypatch: pytest.MonkeyPatch, error: BaseException):
@@ -413,7 +377,7 @@ def test_nccl_ep_downgrades_unsupported_low_precision_combine(
     monkeypatch.setattr(nccl_ep_utils, "_ep_comm_key", lambda _: ())
 
     strategy = NcclEP(
-        mapping=SimpleNamespace(moe_ep_size=2, moe_ep_rank=0),
+        mapping=_ep_mapping(),
         num_slots=32,
         hidden_size=4096,
         use_low_precision_combine=True,
@@ -609,7 +573,7 @@ def test_nccl_ep_quantized_transport_selection(
     monkeypatch.setattr(nccl_ep_utils, "_ep_comm_key", lambda _: ())
     monkeypatch.setattr(nccl_ep_utils, "nccl_ep_supports_version", lambda _: True)
     strategy = NcclEP(
-        mapping=SimpleNamespace(moe_ep_size=2, moe_ep_rank=0),
+        mapping=_ep_mapping(),
         num_slots=128,
         hidden_size=3072,
         top_k=4,
@@ -742,7 +706,7 @@ def test_nccl_ep_rejects_format_change_after_context_initialization(
     monkeypatch.setattr(nccl_ep_utils, "_ep_comm_key", lambda _: ())
     monkeypatch.setattr(nccl_ep_utils, "nccl_ep_supports_version", lambda _: True)
     comm = NcclEP(
-        mapping=SimpleNamespace(moe_ep_size=2, moe_ep_rank=0),
+        mapping=_ep_mapping(),
         num_slots=32,
         hidden_size=4096,
     )
@@ -778,7 +742,7 @@ def test_nccl_ep_falls_back_for_unsupported_quantized_configuration(
         "tensorrt_llm._torch.moe.fused_moe.communication.nccl_ep.logger.warning", warning
     )
     comm = NcclEP(
-        mapping=SimpleNamespace(moe_ep_size=2, moe_ep_rank=0),
+        mapping=_ep_mapping(),
         num_slots=32,
         hidden_size=hidden_size,
         use_low_precision_combine=True,
