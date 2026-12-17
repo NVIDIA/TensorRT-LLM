@@ -3893,6 +3893,7 @@ class DFlashWorker(SpecWorkerBase):
                 and self._fused_ctx_advance is not None
                 and self._fused_ctx_store is not None
                 and self._ctx_paged
+                and (not self._ctx_kv_converts or self._ctx_store_writes_pool_dtype)
                 and gen_num_accepted.dtype == torch.int32
             ):
                 early_fold = self._fused_prep_fold(
