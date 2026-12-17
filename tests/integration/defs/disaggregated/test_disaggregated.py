@@ -3176,7 +3176,10 @@ def test_disaggregated_deepseek_v41_gsm8k_ctxtp4_gentp4(llm_venv, model_path,
 @pytest.mark.timeout(GSM8K_TEST_TIMEOUT)
 @skip_pre_blackwell
 @pytest.mark.skip_less_device(8)
-@pytest.mark.parametrize("model_path", ['DeepSeek-V4.1-Flash-NVFP4'])
+@pytest.mark.parametrize("model_path", [
+    'DeepSeek-V4.1-Flash-NVFP4',
+    'DeepSeek-V4.1-Flash-1017-NVFP4',
+])
 @pytest.mark.disagg_weight_loading(7200)
 def test_disaggregated_deepseek_v41_gsm8k_ctxdp4_gendp4(llm_venv, model_path,
                                                         tmp_path) -> None:
