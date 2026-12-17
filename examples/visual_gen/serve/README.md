@@ -631,7 +631,7 @@ Generated media is written under `TRTLLM_MEDIA_STORAGE_PATH`, whatever `response
 | unset, or set to an empty string | `$CWD/trtllm_generated/<yymmdd-hhmmss>/`, a new directory per server |
 | unset, and the working directory cannot be written | a temporary directory |
 
-The stamped directory keeps one run's output separable from the next, and lets two servers on one node write side by side. The server logs the directory it settled on as it starts, which is the way to find the fallback one. Nothing removes any of it: media accumulates until you delete it.
+The stamped directory keeps one run's output separable from the next, and lets two servers on one node write side by side. The server logs the directory it settled on as it starts, which is the way to find the fallback one. Nothing removes any of it: media accumulates until you delete it. A server killed while it saves can also leave a hidden `.visual_gen_save_*` directory there, which is safe to delete once no server writes to that directory. A server killed while it publishes a batch can also leave part of the batch under its final names, or an empty file at a final name where the file system has no hard links.
 
 #### Tensor-format consumer contract
 

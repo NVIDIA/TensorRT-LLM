@@ -14,15 +14,18 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import json
 import os
 import re
+import shutil
+import tempfile
 import time
 import traceback
 import uuid
 from http import HTTPStatus
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional, Union
+from typing import TYPE_CHECKING, Callable, NoReturn, Optional, Union
 
 from fastapi import Request
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -151,46 +154,226 @@ def _x264_save_kwargs(request: VideoGenerationRequest) -> dict:
     return dict(x264_preset=request.x264_preset, x264_crf=request.x264_crf)
 
 
-def _save_video_files(output: "VisualGenOutput", paths_in: list, save_kwargs: dict) -> list:
-    """Encode one request's videos to its own new paths; if the save fails, remove what it wrote.
+def _refuse_occupied_path(path) -> NoReturn:
+    """Refuse a save whose output path is taken; only the server log names the path."""
+    logger.error(f"Video output path already exists: {path}")
+    raise FileExistsError("The video output file already exists; nothing was written.")
 
-    An occupied path (a file or a link, even a dangling one) is refused before anything is
-    encoded, so the save never writes over or through it. A file at one of the paths after a
-    failed save is then a partial encode or an earlier item of the same batch.
+
+def _refuse_occupied_paths(paths: list) -> None:
+    """Refuse the save before it starts when one of its final names is taken."""
+    for path in paths:
+        if os.path.lexists(path):
+            _refuse_occupied_path(path)
+
+
+def _publication_failed(error: OSError) -> NoReturn:
+    """Fail a save whose staging or publication failed; only the server log names the paths.
+
+    Called inside the handler of ``error``, so the log keeps where it came from.
+    """
+    logger.error(
+        f"Video output could not be staged or published: {error}\n{traceback.format_exc()}"
+    )
+    raise OSError("The video output could not be written.") from None
+
+
+# Characters that can stand right before or after a path in ffmpeg's error text.
+_PATH_EDGE = "\\s'\"(),:;=\\[\\]<>`|@"
+
+
+def _mask_ffmpeg_paths(message: str, stage: Path) -> str:
+    """Replace the staging and temporary directories in an ffmpeg failure, in one pass.
+
+    Only a whole directory is replaced: it starts the text or follows a space, quote, bracket or
+    separator, and ends at a slash or one of those. The longest directory is tried first, and a
+    label is never rewritten. A root temporary directory is left alone, since every path is
+    under it.
+    """
+    temp = tempfile.gettempdir()
+    masks = {}
+    for path, mask in (
+        (temp, "<temp-dir>"),
+        (os.path.realpath(temp), "<temp-dir>"),
+        (str(stage), "<output-dir>"),
+    ):
+        directory = path.rstrip(os.sep)
+        if directory:
+            masks[directory] = mask
+    directories = "|".join(re.escape(d) for d in sorted(masks, key=len, reverse=True))
+    pattern = re.compile(rf"(?<![^{_PATH_EDGE}])(?:{directories})(?=[/{_PATH_EDGE}]|$)")
+    return pattern.sub(lambda match: masks[match.group(0)], message)
+
+
+# ``os.link`` errors that mean the file system has no hard links, not that the name is taken.
+_NO_HARD_LINK_ERRNOS = frozenset({errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS})
+
+
+def _unlink_if_same_file(path: Path, ours: Callable[[], os.stat_result]) -> None:
+    """Remove ``path`` only while it is still the file ``ours`` stats.
+
+    A ``path`` already gone is left so silently; one that cannot be checked is logged.
+    """
+    try:
+        current = os.lstat(path)
+    except FileNotFoundError:
+        return  # already gone: nothing is left
+    except OSError as e:
+        logger.warning(f"Video output rollback left {path}: {e}")
+        return
+    try:
+        if os.path.samestat(current, ours()):
+            os.unlink(path)
+    except OSError as e:
+        if not (isinstance(e, FileNotFoundError) and e.filename == str(path)):
+            logger.warning(f"Video output rollback left {path}: {e}")
+
+
+def _close_logged(fd: int) -> None:
+    """Close a descriptor the save opened; a failure cannot undo a publication, so it is logged."""
+    try:
+        os.close(fd)
+    except OSError as e:
+        logger.warning(f"Video output descriptor close failed: {e}")
+
+
+def _publish(staged: Path, final: Path, pins: contextlib.ExitStack) -> Callable[[], os.stat_result]:
+    """Publish ``staged`` as ``final`` without replacing an entry; return how to stat it later.
+
+    Where the file system has no hard links, the name is first created exclusively and the
+    staged file then replaces that reservation. If that replace fails, it is tried once more
+    with the reservation closed, for a file system that refuses to replace an open file but
+    allows renaming the open source; the reserved name is then known by the identity taken
+    before the close. The staged file stays open in ``pins``, so its
+    inode cannot be reused while a rollback may still compare against it. A batch on that path
+    holds one descriptor per published file, plus one while a name is reserved; no fewer can
+    keep each published file's identity until the batch commits or rolls back. A link or
+    replace that took effect and still raised (a lost reply on network storage, or a replayed
+    link that then found its own entry) is undone while the final name is still the staged
+    file.
+    """
+    try:
+        os.link(staged, final)
+        return lambda: os.lstat(staged)
+    except OSError as e:
+        _unlink_if_same_file(final, lambda: os.lstat(staged))
+        if isinstance(e, FileExistsError):
+            _refuse_occupied_path(final)
+        if e.errno not in _NO_HARD_LINK_ERRNOS:
+            _publication_failed(e)
+    try:
+        pin = os.open(staged, os.O_RDONLY)
+    except OSError as e:
+        _publication_failed(e)
+    pins.callback(_close_logged, pin)
+    try:
+        reserved = os.open(final, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        _refuse_occupied_path(final)
+    except OSError as e:
+        _publication_failed(e)
+    closed = False
+    try:
+        reserved_stat = os.fstat(reserved)
+        try:
+            os.replace(staged, final)
+        except OSError:
+            _close_logged(reserved)
+            closed = True
+            os.replace(staged, final)
+    except OSError as e:
+        if closed:
+            _unlink_if_same_file(final, lambda: reserved_stat)
+        else:
+            _unlink_if_same_file(final, lambda: os.fstat(reserved))
+        _unlink_if_same_file(final, lambda: os.fstat(pin))
+        _publication_failed(e)
+    finally:
+        if not closed:
+            _close_logged(reserved)
+    return lambda: os.fstat(pin)
+
+
+def _save_staged(paths: list, save: Callable[[list], list]) -> list:
+    """Save into a private directory, then publish each file without replacing any entry.
+
+    ``save`` gets ``paths``' file names inside a new directory beside them, so nothing is written
+    at or through a final name. :func:`_publish` then puts each file it wrote under its final
+    name; a name another writer took meanwhile (a file or a link, even a dangling one) is
+    refused. On any failure, the private directory is removed, and so is each final name this
+    call published while it is still this call's file. A writer that swaps a final name between
+    that check and the unlink, or swaps a reserved name before it is replaced (including while
+    a retried replace has the reservation closed), is not guarded against. An OS error of the
+    staging, the save into it or the publication reaches the client without its paths, and an
+    ffmpeg failure without the staging or temporary directory, or without its reason where
+    ffmpeg printed the staging directory in another form; other paths in an error from the save
+    are not removed.
+    """
+    parent = Path(paths[0]).parent
+    try:
+        parent.mkdir(parents=True, exist_ok=True)
+        stage = Path(tempfile.mkdtemp(prefix=".visual_gen_save_", dir=parent))
+    except OSError as e:
+        _publication_failed(e)
+    published: list[tuple[Path, Callable[[], os.stat_result]]] = []
+    try:
+        # The pins are closed when this block ends, after any rollback and before the staging
+        # directory is removed, so that removal has descriptors to work with.
+        with contextlib.ExitStack() as pins:
+            try:
+                try:
+                    written = save([stage / Path(p).name for p in paths])
+                except OSError as e:
+                    _publication_failed(e)
+                except RuntimeError as e:
+                    # ffmpeg's error names its output file, which is in the staging directory,
+                    # and can name the encoder's temporary files. ffmpeg rewrites some characters
+                    # of a path it prints, so a diagnostic that still names the staging
+                    # directory after masking is withheld.
+                    message = str(e)
+                    if message.startswith("ffmpeg encoding failed:"):
+                        masked = _mask_ffmpeg_paths(message, stage)
+                        if stage.name in masked:
+                            masked = "ffmpeg encoding failed; the reason is in the server log."
+                        if masked != message:
+                            logger.error(f"Video encode failed: {message}")
+                            raise RuntimeError(masked) from None
+                    raise
+                for staged in written:
+                    staged = Path(staged)
+                    final = parent / staged.name
+                    published.append((final, _publish(staged, final, pins)))
+                return [final for final, _ in published]
+            except BaseException:
+                for final, ours in published:
+                    _unlink_if_same_file(final, ours)
+                raise
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+        if os.path.lexists(stage):
+            logger.warning(f"Video output staging directory left behind: {stage}")
+
+
+def _save_video_files(output: "VisualGenOutput", paths_in: list, save_kwargs: dict) -> list:
+    """Encode one request's videos under new names; a taken name is refused before any encode.
+
+    See :func:`_save_staged` for how the files are written and published.
     """
     fmt = save_kwargs.get("format")
     targets = _resolve_batch_paths(
         [str(p) for p in paths_in], len(paths_in), f".{fmt}" if fmt else ".mp4"
     )
-    written = [_video_container(p, fmt)[1] for p in targets]
-    occupied = [p for p in written if os.path.lexists(p)]
-    if occupied:
-        raise FileExistsError(f"Video output path already exists: {occupied[0]}")
-    try:
-        return output.save(paths_in, **save_kwargs)
-    except Exception:
-        for path in written:
-            with contextlib.suppress(OSError):
-                os.unlink(path)
-        raise
+    _refuse_occupied_paths([_video_container(p, fmt)[1] for p in targets])
+    return _save_staged(paths_in, lambda staged: output.save(staged, **save_kwargs))
 
 
 def _save_tensor_files(output: "VisualGenOutput", paths: list, fmt: str) -> list:
-    """Write one request's tensor payloads to its own new paths; if the save fails, remove them.
+    """Write one request's tensor payloads under new names; a taken name is refused first.
 
-    As for encoded video, an occupied path (a file or a link, even a dangling one) is refused
-    before anything is written.
+    See :func:`_save_staged` for how the files are written and published.
     """
-    occupied = [p for p in paths if os.path.lexists(p)]
-    if occupied:
-        raise FileExistsError(f"Video output path already exists: {occupied[0]}")
-    try:
-        return output.save(paths, format=fmt)
-    except Exception:
-        for path in paths:
-            with contextlib.suppress(OSError):
-                os.unlink(path)
-        raise
+    _refuse_occupied_paths(paths)
+    return _save_staged(paths, lambda staged: output.save(staged, format=fmt))
 
 
 def _path_json_video_response(
@@ -868,8 +1051,12 @@ class _VideoRoutesMixin:
 
         except Exception as e:
             logger.error(traceback.format_exc())
+            # An OS error names the file it failed on; only the server log gets it.
+            message = (
+                "The video output file could not be deleted." if isinstance(e, OSError) else str(e)
+            )
             return self.create_error_response(
-                str(e),
+                message,
                 err_type="InternalServerError",
                 status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
             )

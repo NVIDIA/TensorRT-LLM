@@ -160,8 +160,9 @@ class VisualGenOutput:
             RuntimeError: When the output carries an upstream error.
             ValueError: When video output lacks a frame rate, when the
                 output carries no media tensor at all, when the list
-                length does not match the batch size, or when a video save
-                is given an invalid ``x264_preset`` or ``x264_crf``.
+                length does not match the batch size, or when a save that
+                encodes a video (MP4 or AVI) is given an invalid ``x264_preset``
+                or ``x264_crf``. Image and tensor saves ignore both.
                 Also raised if a call sets ``format="mp4"`` and an x264 option
                 with a destination that would not produce an MP4.
             NotImplementedError: When the output is audio-only or contains
@@ -217,8 +218,8 @@ class VisualGenOutput:
                 )
             asr = audio_sample_rate if audio_sample_rate is not None else self.audio_sample_rate
             asr_value = asr if asr is not None else 24000
-            # Values given are checked on every video save, before any file; they
-            # apply only to the MP4 files below.
+            # Values given are checked on every save that encodes a video, before any
+            # file; they apply only to the MP4 files below.
             if x264_preset is not None or x264_crf is not None:
                 given = X264Settings()
                 _check_x264(

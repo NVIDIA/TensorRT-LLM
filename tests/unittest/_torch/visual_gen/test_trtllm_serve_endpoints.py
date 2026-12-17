@@ -18,12 +18,17 @@ in OpenAIServer.register_visual_gen_routes():
 
 import asyncio
 import base64
+import contextlib
+import errno
 import gc
 import json
 import os
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
+import textwrap
 import threading
 import time
 import weakref
@@ -32,7 +37,7 @@ from datetime import datetime
 from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Optional
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, create_autospec, patch
 
 import httpx
 import pytest
@@ -2951,6 +2956,24 @@ class TestDeleteVideo:
         assert resp.status_code == 404
         assert list(tmp_path.glob(f"{video_id}*")) == []
 
+    @pytest.mark.threadleak(enabled=False)  # offloaded encode uses a worker thread
+    @pytest.mark.asyncio
+    async def test_a_failed_delete_names_no_server_path(
+        self, async_video_client, tmp_path, monkeypatch
+    ):
+        resp = await async_video_client.post("/v1/videos", json=self._BODY, headers=self._HEADERS)
+        video_id = resp.json()["id"]
+        assert await _adrive_job_to_completion(async_video_client, video_id) == "completed"
+
+        def remove(path):
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+
+        monkeypatch.setattr(os, "remove", remove)
+        resp = await async_video_client.delete(f"/v1/videos/{video_id}")
+        assert resp.status_code == 500
+        assert "could not be deleted" in resp.text
+        assert str(tmp_path) not in resp.text
+
     @pytest.mark.asyncio
     async def test_delete_during_generation_keeps_a_file_the_job_did_not_write(
         self, async_video_client, tmp_path, monkeypatch
@@ -3636,6 +3659,7 @@ class TestVideoRequestX264:
 
         def popen(cmd, **_kwargs):
             commands.append(cmd)
+            Path(cmd[-1]).write_bytes(b"")  # the output file ffmpeg would write, for publication
             process = MagicMock(returncode=0)
             process.communicate.return_value = (b"", b"")
             return process
@@ -3826,8 +3850,14 @@ class TestFailedEncodeLeavesNoFiles:
         assert content.content.startswith(b"\x00\x00\x00\x1cftypisom")
 
     @pytest.mark.parametrize("entry", ["file", "symlink", "dangling_symlink"])
-    def test_an_occupied_request_path_is_refused_before_any_encode(self, tmp_path, encodes, entry):
+    def test_an_occupied_request_path_is_refused_before_any_encode(
+        self, tmp_path, monkeypatch, encodes, entry
+    ):
+        from tensorrt_llm.serve import openai_video_routes
         from tensorrt_llm.serve.openai_video_routes import _save_video_files
+
+        logged = MagicMock()
+        monkeypatch.setattr(openai_video_routes, "logger", logged)
 
         target = tmp_path / "target.bin"
         occupied = tmp_path / "vid_1.mp4"
@@ -3841,8 +3871,10 @@ class TestFailedEncodeLeavesNoFiles:
         output = VisualGenOutput(
             video=_make_dummy_video_tensor().repeat(2, 1, 1, 1, 1), frame_rate=8
         )
-        with pytest.raises(FileExistsError, match="vid_1.mp4"):
+        with pytest.raises(FileExistsError, match="already exists") as refused:
             _save_video_files(output, [tmp_path / "vid_0", tmp_path / "vid_1"], {"format": "mp4"})
+        assert "vid_1" not in str(refused.value)  # the path goes to the server log only
+        assert any(str(occupied) in str(c.args[0]) for c in logged.error.call_args_list)
         assert encodes["calls"] == 0
         assert sorted(p.name for p in tmp_path.iterdir()) == before
         if entry == "file":
@@ -4009,6 +4041,884 @@ class TestTensorSaveKeepsOtherFiles:
         assert deleted.status_code == 200
         assert saves["calls"] == (1 if case == "failed_save" else 0)
         assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == expected
+
+
+@pytest.mark.parametrize("kind", ["mp4", "pt"], ids=["encoded", "tensor"])
+class TestStagedSave:
+    """Route saves are staged privately and published without replacing any entry."""
+
+    @staticmethod
+    def _save(kind, tmp_path, save, n=2):
+        from types import SimpleNamespace
+
+        from tensorrt_llm.serve.openai_video_routes import _save_tensor_files, _save_video_files
+
+        output = SimpleNamespace(save=lambda paths, **_: save(paths))
+        if kind == "mp4":
+            paths = [tmp_path / f"vid_{i}" for i in range(n)]
+            return _save_video_files(output, paths, {"format": "mp4"})
+        return _save_tensor_files(output, [tmp_path / f"vid_{i}.pt" for i in range(n)], "pt")
+
+    @staticmethod
+    def _temporary_directory(monkeypatch, path):
+        """Point only the routes module's temporary-directory lookup at ``path``, which exists."""
+        from types import SimpleNamespace
+
+        from tensorrt_llm.serve import openai_video_routes
+
+        assert os.path.isdir(path)
+        monkeypatch.setattr(
+            openai_video_routes,
+            "tempfile",
+            SimpleNamespace(gettempdir=lambda: str(path), mkdtemp=tempfile.mkdtemp),
+        )
+
+    @staticmethod
+    def _write(paths, kind):
+        written = [Path(f"{p}.mp4") if kind == "mp4" else Path(p) for p in paths]
+        for path in written:
+            path.write_bytes(b"ours")
+        return written
+
+    def test_a_save_publishes_its_files_and_leaves_no_staging(self, tmp_path, kind):
+        saved = self._save(kind, tmp_path, lambda paths: self._write(paths, kind))
+        names = [f"vid_0.{kind}", f"vid_1.{kind}"]
+        assert [(p.parent, p.name) for p in saved] == [(tmp_path, n) for n in names]
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == dict.fromkeys(names, b"ours")
+
+    def test_a_failed_save_keeps_a_file_another_writer_created(self, tmp_path, kind):
+        other = tmp_path / f"vid_1.{kind}"
+
+        def save(paths):
+            self._write(paths[:1], kind)
+            other.write_bytes(b"other")  # after the pre-check, while item 0 fails
+            raise RuntimeError("encode failed")
+
+        with pytest.raises(RuntimeError, match="encode failed"):
+            self._save(kind, tmp_path, save)
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {other.name: b"other"}
+
+    def test_a_name_taken_after_an_earlier_item_published_is_refused(
+        self, tmp_path, monkeypatch, kind
+    ):
+        other = tmp_path / f"vid_1.{kind}"
+        link, item0_published = os.link, []
+
+        def linking(src, dst):
+            if Path(dst) == other:
+                item0_published.append((tmp_path / f"vid_0.{kind}").exists())
+            return link(src, dst)
+
+        monkeypatch.setattr(os, "link", linking)
+
+        def save(paths):
+            written = self._write(paths, kind)
+            other.write_bytes(b"other")
+            return written
+
+        with pytest.raises(FileExistsError, match="already exists") as refused:
+            self._save(kind, tmp_path, save)
+        assert str(tmp_path) not in str(refused.value)
+        # Item 0 was published before item 1 collided; only item 0 is withdrawn.
+        assert item0_published == [True]
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {other.name: b"other"}
+
+    def test_a_staging_directory_that_cannot_be_made_names_no_path(
+        self, tmp_path, monkeypatch, kind
+    ):
+        def mkdtemp(prefix, dir):
+            raise PermissionError(errno.EACCES, "Permission denied", f"{dir}/{prefix}x")
+
+        monkeypatch.setattr(tempfile, "mkdtemp", mkdtemp)
+        calls = []
+        with pytest.raises(OSError, match="could not be written") as failed:
+            self._save(kind, tmp_path, lambda paths: calls.append(paths) or [])
+        assert str(tmp_path) not in str(failed.value) and calls == []
+        assert list(tmp_path.iterdir()) == []
+
+    def test_an_output_directory_removed_after_startup_is_made_again(self, tmp_path, kind):
+        gone = tmp_path / "removed"
+        saved = self._save(kind, gone, lambda paths: self._write(paths, kind))
+        assert [p.parent for p in saved] == [gone, gone]
+        assert sorted(p.name for p in gone.iterdir()) == [f"vid_0.{kind}", f"vid_1.{kind}"]
+
+    def test_a_staging_directory_left_behind_is_logged(self, tmp_path, monkeypatch, kind):
+        from tensorrt_llm.serve import openai_video_routes
+
+        logged = MagicMock()
+        monkeypatch.setattr(openai_video_routes, "logger", logged)
+        monkeypatch.setattr(shutil, "rmtree", lambda path, ignore_errors=False: None)
+        self._save(kind, tmp_path, lambda paths: self._write(paths, kind))
+        assert any("left behind" in str(c.args[0]) for c in logged.warning.call_args_list)
+
+    def test_a_failed_staged_write_names_no_path(self, tmp_path, kind):
+        def save(paths):
+            raise PermissionError(errno.EACCES, "Permission denied", str(paths[0]))
+
+        with pytest.raises(OSError, match="could not be written") as failed:
+            self._save(kind, tmp_path, save)
+        assert str(tmp_path) not in str(failed.value)
+        assert list(tmp_path.iterdir()) == []
+
+    def test_an_ffmpeg_failure_keeps_its_reason_without_the_staging_directory(self, tmp_path, kind):
+        def save(paths):
+            target = f"{paths[0]}.mp4" if kind == "mp4" else paths[0]
+            raise RuntimeError(f"ffmpeg encoding failed: {target}: Is a directory")
+
+        with pytest.raises(RuntimeError) as failed:
+            self._save(kind, tmp_path, save)
+        assert str(failed.value) == (
+            f"ffmpeg encoding failed: <output-dir>/vid_0.{kind}: Is a directory"
+        )
+        assert list(tmp_path.iterdir()) == []
+
+    def test_a_failed_staged_write_logs_its_traceback(self, tmp_path, monkeypatch, kind):
+        from tensorrt_llm.serve import openai_video_routes
+
+        # The autospec keeps the logger's own signature, so a keyword it does not take fails.
+        logged = create_autospec(openai_video_routes.logger, spec_set=True)
+        monkeypatch.setattr(openai_video_routes, "logger", logged)
+
+        def save(paths):
+            raise PermissionError(errno.EACCES, "Permission denied", str(paths[0]))
+
+        with pytest.raises(OSError, match="could not be written"):
+            self._save(kind, tmp_path, save)
+        [message] = [c.args[0] for c in logged.error.call_args_list]
+        assert "Traceback" in message and "PermissionError" in message
+
+    def test_an_ffmpeg_failure_keeps_no_temporary_directory(self, tmp_path, monkeypatch, kind):
+        real = tmp_path / "real-tmp"
+        real.mkdir()
+        (tmp_path / "tmp").symlink_to(real)
+        self._temporary_directory(monkeypatch, tmp_path / "tmp")
+        out = tmp_path / "out"
+
+        def save(paths):
+            raise RuntimeError(
+                f"ffmpeg encoding failed: {tmp_path}/tmp/tmpa/audio.wav: No space left on device"
+                f" ({os.path.realpath(real)}/tmpa/audio.wav)"
+            )
+
+        with pytest.raises(RuntimeError) as failed:
+            self._save(kind, out, save)
+        assert str(failed.value) == (
+            "ffmpeg encoding failed: <temp-dir>/tmpa/audio.wav: No space left on device"
+            " (<temp-dir>/tmpa/audio.wav)"
+        )
+
+    @pytest.mark.parametrize("temp", ["root", "sibling"])
+    def test_an_ffmpeg_failure_masks_whole_directories_only(
+        self, tmp_path, monkeypatch, kind, temp
+    ):
+        root = tmp_path / "tmp"
+        root.mkdir()
+        self._temporary_directory(monkeypatch, "/" if temp == "root" else root)
+
+        def save(paths):
+            target = f"{paths[0]}.mp4" if kind == "mp4" else paths[0]
+            raise RuntimeError(
+                f"ffmpeg encoding failed: {target}: I/O error ({root}-other/x /srv{root}/y)"
+            )
+
+        with pytest.raises(RuntimeError) as failed:
+            self._save(kind, tmp_path / "out", save)
+        assert str(failed.value) == (
+            f"ffmpeg encoding failed: <output-dir>/vid_0.{kind}: I/O error ({root}-other/x /srv{root}/y)"
+        )
+
+    def test_an_ffmpeg_failure_masks_the_default_temporary_directory_once(
+        self, tmp_path, monkeypatch, kind
+    ):
+        self._temporary_directory(monkeypatch, "/tmp")
+
+        def save(paths):
+            target = f"{paths[0]}.mp4" if kind == "mp4" else paths[0]
+            raise RuntimeError(
+                f"ffmpeg encoding failed: {target}: /tmp/tmpabc/audio.wav: I/O error"
+                " (/tmp-other/preset)"
+            )
+
+        with pytest.raises(RuntimeError) as failed:
+            self._save(kind, tmp_path / "out", save)
+        assert str(failed.value) == (
+            f"ffmpeg encoding failed: <output-dir>/vid_0.{kind}: <temp-dir>/tmpabc/audio.wav:"
+            " I/O error (/tmp-other/preset)"
+        )
+
+    def test_an_ffmpeg_failure_naming_the_staging_directory_in_another_form_is_withheld(
+        self, tmp_path, kind
+    ):
+        # ffmpeg prints a control character in a path as "?", so the literal path does not match.
+        out = tmp_path / "stable-\atenant"
+
+        def save(paths):
+            target = f"{paths[0]}.mp4" if kind == "mp4" else str(paths[0])
+            raise RuntimeError(f"ffmpeg encoding failed: {target.replace(chr(7), '?')}: too large")
+
+        with pytest.raises(RuntimeError) as failed:
+            self._save(kind, out, save)
+        assert str(failed.value) == "ffmpeg encoding failed; the reason is in the server log."
+
+    def test_an_ffmpeg_failure_masks_directories_with_pattern_characters(
+        self, tmp_path, monkeypatch, kind
+    ):
+        temp = tmp_path / "tmp.*+?"
+        temp.mkdir()
+        self._temporary_directory(monkeypatch, temp)
+
+        def save(paths):
+            target = f"{paths[0]}.mp4" if kind == "mp4" else paths[0]
+            raise RuntimeError(f"ffmpeg encoding failed: {target}: {temp}/a.wav: I/O error")
+
+        with pytest.raises(RuntimeError) as failed:
+            self._save(kind, tmp_path / "out[1]^$", save)
+        assert str(failed.value) == (
+            f"ffmpeg encoding failed: <output-dir>/vid_0.{kind}: <temp-dir>/a.wav: I/O error"
+        )
+
+    def test_an_ffmpeg_failure_masks_directories_after_brackets_and_marks(
+        self, tmp_path, monkeypatch, kind
+    ):
+        temp = tmp_path / "tmp"
+        temp.mkdir()
+        self._temporary_directory(monkeypatch, temp)
+
+        def save(paths):
+            target = f"{paths[0]}.mp4" if kind == "mp4" else paths[0]
+            raise RuntimeError(
+                f"ffmpeg encoding failed: [{target}] <{temp}/a> `{temp}/b` |{temp}/c @{temp}/d"
+            )
+
+        with pytest.raises(RuntimeError) as failed:
+            self._save(kind, tmp_path / "out", save)
+        assert str(failed.value) == (
+            f"ffmpeg encoding failed: [<output-dir>/vid_0.{kind}] <<temp-dir>/a>"
+            " `<temp-dir>/b` |<temp-dir>/c @<temp-dir>/d"
+        )
+
+    def test_another_save_error_is_unchanged(self, tmp_path, kind):
+        def save(paths):
+            raise RuntimeError("Async generation intentionally failed")
+
+        with pytest.raises(RuntimeError, match="^Async generation intentionally failed$"):
+            self._save(kind, tmp_path, save)
+
+    def test_a_failed_link_rolls_back_and_names_no_path(self, tmp_path, monkeypatch, kind):
+        link = os.link
+
+        def failing_second_link(src, dst):
+            if Path(dst).name.startswith("vid_1"):
+                raise OSError(errno.EIO, "Input/output error", str(src), None, str(dst))
+            return link(src, dst)
+
+        monkeypatch.setattr(os, "link", failing_second_link)
+        with pytest.raises(OSError, match="could not be written") as failed:
+            self._save(kind, tmp_path, lambda paths: self._write(paths, kind))
+        assert str(tmp_path) not in str(failed.value)
+        assert list(tmp_path.iterdir()) == []  # item 0 withdrawn, no staging left
+
+    @staticmethod
+    def _without_hard_links(monkeypatch):
+        def no_link(src, dst):
+            raise PermissionError(errno.EPERM, "Operation not permitted", str(src), None, str(dst))
+
+        monkeypatch.setattr(os, "link", no_link)
+
+    @staticmethod
+    def _track_descriptors(monkeypatch):
+        """Return the descriptors ``os.open`` hands out from now on and ``os.close`` has not closed."""
+        open_, close = os.open, os.close
+        held = set()
+
+        def opening(*args, **kwargs):
+            fd = open_(*args, **kwargs)
+            held.add(fd)
+            return fd
+
+        def closing(fd):
+            held.discard(fd)
+            return close(fd)
+
+        monkeypatch.setattr(os, "open", opening)
+        monkeypatch.setattr(os, "close", closing)
+        return held
+
+    def test_without_hard_links_a_save_publishes_its_files(self, tmp_path, monkeypatch, kind):
+        self._without_hard_links(monkeypatch)
+        held = self._track_descriptors(monkeypatch)
+        saved = self._save(kind, tmp_path, lambda paths: self._write(paths, kind))
+        names = [f"vid_0.{kind}", f"vid_1.{kind}"]
+        assert [(p.parent, p.name) for p in saved] == [(tmp_path, n) for n in names]
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == dict.fromkeys(names, b"ours")
+        assert held == set()
+
+    def test_without_hard_links_a_name_taken_during_the_save_is_refused(
+        self, tmp_path, monkeypatch, kind
+    ):
+        self._without_hard_links(monkeypatch)
+        other = tmp_path / f"vid_1.{kind}"
+
+        def save(paths):
+            written = self._write(paths, kind)
+            other.write_bytes(b"other")
+            return written
+
+        with pytest.raises(FileExistsError, match="already exists"):
+            self._save(kind, tmp_path, save)
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {other.name: b"other"}
+
+    def test_without_hard_links_the_staging_is_removed_with_no_descriptor_held(
+        self, tmp_path, monkeypatch, kind
+    ):
+        # Item 1's reservation fails as it would when descriptors run out. The batch rolls
+        # back, and every descriptor the save opened is closed before the staging directory
+        # is removed, so its removal does not compete with them.
+        open_, rmtree = os.open, shutil.rmtree
+        opened, open_at_removal = [], []
+
+        def opening(path, flags, *args, **kwargs):
+            if flags & os.O_EXCL and Path(path).name.startswith("vid_1"):
+                raise OSError(errno.EMFILE, "Too many open files", str(path))
+            fd = open_(path, flags, *args, **kwargs)
+            if not kwargs:
+                opened.append(fd)
+            return fd
+
+        def removing(path, ignore_errors=False):
+            for fd in opened:
+                with contextlib.suppress(OSError):
+                    os.fstat(fd)
+                    open_at_removal.append(fd)
+            return rmtree(path, ignore_errors=ignore_errors)
+
+        self._without_hard_links(monkeypatch)
+        monkeypatch.setattr(os, "open", opening)
+        monkeypatch.setattr(shutil, "rmtree", removing)
+        with pytest.raises(OSError, match="could not be written") as failed:
+            self._save(kind, tmp_path, lambda paths: self._write(paths, kind))
+        assert str(tmp_path) not in str(failed.value)
+        assert open_at_removal == []
+        assert list(tmp_path.iterdir()) == []
+
+    def test_without_hard_links_a_batch_out_of_descriptors_leaves_nothing(self, tmp_path, kind):
+        # A real descriptor limit in a child process: five files, four free descriptors, so a
+        # reservation fails with EMFILE part way through the batch.
+        script = textwrap.dedent(
+            """
+            import errno, os, resource, sys
+            from pathlib import Path
+            from types import SimpleNamespace
+
+            from tensorrt_llm.serve.openai_video_routes import (
+                _save_tensor_files,
+                _save_video_files,
+            )
+
+
+            def no_link(src, dst):
+                raise PermissionError(errno.EPERM, "Operation not permitted")
+
+
+            os.link = no_link
+            out, kind = Path(sys.argv[1]), sys.argv[2]
+
+
+            def save(paths, **_):
+                written = [Path(f"{p}.mp4") if kind == "mp4" else Path(p) for p in paths]
+                for path in written:
+                    path.write_bytes(b"ours")
+                return written
+
+
+            output = SimpleNamespace(save=save)
+            held = set()
+            for name in os.listdir("/proc/self/fd"):
+                try:
+                    os.fstat(int(name))
+                except OSError:
+                    continue  # the descriptor listdir itself used
+                held.add(int(name))
+            limit = free = 0
+            while free < 4:  # the limit bounds descriptor numbers, not their count
+                free += limit not in held
+                limit += 1
+            _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            resource.setrlimit(resource.RLIMIT_NOFILE, (limit, hard))
+            probe = [os.open(os.devnull, os.O_RDONLY) for _ in range(4)]
+            try:
+                os.open(os.devnull, os.O_RDONLY)
+            except OSError as e:
+                assert e.errno == errno.EMFILE, e
+            else:
+                raise AssertionError("more than four descriptors are free")
+            for fd in probe:
+                os.close(fd)
+            try:
+                if kind == "mp4":
+                    paths = [out / f"vid_{i}" for i in range(5)]
+                    _save_video_files(output, paths, {"format": "mp4"})
+                else:
+                    _save_tensor_files(output, [out / f"vid_{i}.pt" for i in range(5)], "pt")
+            except OSError as e:
+                print("refused:", e)
+            else:
+                print("published")
+            """
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script, str(tmp_path), kind],
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        assert result.returncode == 0, result.stderr
+        assert "refused: The video output could not be written." in result.stdout
+        assert list(tmp_path.iterdir()) == []
+
+    def test_without_hard_links_a_failed_close_after_a_failed_replace_keeps_the_error(
+        self, tmp_path, monkeypatch, kind
+    ):
+        open_, close = os.open, os.close
+        reservations = []
+
+        def opening(path, flags, *args, **kwargs):
+            fd = open_(path, flags, *args, **kwargs)
+            if flags & os.O_EXCL:
+                reservations.append(fd)
+            return fd
+
+        def closing(fd):
+            close(fd)
+            if fd in reservations:
+                raise OSError(errno.EIO, "Input/output error")
+
+        def failing_replace(src, dst):
+            raise OSError(errno.EIO, "Input/output error", str(src), None, str(dst))
+
+        self._without_hard_links(monkeypatch)
+        monkeypatch.setattr(os, "open", opening)
+        monkeypatch.setattr(os, "close", closing)
+        monkeypatch.setattr(os, "replace", failing_replace)
+        with pytest.raises(OSError, match="could not be written") as failed:
+            self._save(kind, tmp_path, lambda paths: self._write(paths, kind))
+        assert str(tmp_path) not in str(failed.value)
+        assert list(tmp_path.iterdir()) == []
+
+    def test_without_hard_links_a_failed_close_after_publication_is_logged(
+        self, tmp_path, monkeypatch, kind
+    ):
+        from tensorrt_llm.serve import openai_video_routes
+
+        logged = MagicMock()
+        monkeypatch.setattr(openai_video_routes, "logger", logged)
+        open_, close = os.open, os.close
+        reservations = []
+
+        def opening(path, flags, *args, **kwargs):
+            fd = open_(path, flags, *args, **kwargs)
+            if flags & os.O_EXCL:
+                reservations.append(fd)
+            return fd
+
+        def closing(fd):
+            close(fd)
+            if fd in reservations:
+                raise OSError(errno.EIO, "Input/output error")
+
+        self._without_hard_links(monkeypatch)
+        monkeypatch.setattr(os, "open", opening)
+        monkeypatch.setattr(os, "close", closing)
+        saved = self._save(kind, tmp_path, lambda paths: self._write(paths, kind))
+        names = [f"vid_0.{kind}", f"vid_1.{kind}"]
+        assert [p.name for p in saved] == names
+        assert sorted(p.name for p in tmp_path.iterdir()) == names
+        assert any("close failed" in str(c.args[0]) for c in logged.warning.call_args_list)
+
+    def test_without_hard_links_a_failed_replace_publishes_nothing(
+        self, tmp_path, monkeypatch, kind
+    ):
+        def failing_replace(src, dst):
+            raise OSError(errno.EIO, "Input/output error", str(src), None, str(dst))
+
+        self._without_hard_links(monkeypatch)
+        monkeypatch.setattr(os, "replace", failing_replace)
+        held = self._track_descriptors(monkeypatch)
+        with pytest.raises(OSError, match="could not be written") as failed:
+            self._save(kind, tmp_path, lambda paths: self._write(paths, kind))
+        assert str(tmp_path) not in str(failed.value)
+        assert list(tmp_path.iterdir()) == []  # the reservation is removed after both tries
+        assert held == set()
+
+    def test_without_hard_links_a_replace_refused_while_reserved_is_retried_closed(
+        self, tmp_path, monkeypatch, kind
+    ):
+        # A file system that refuses to replace an open file: the first replace of each name
+        # fails with EBUSY, and the retry, with the reservation closed, publishes it.
+        replace, open_ = os.replace, os.open
+        reservations, refused = {}, []
+
+        def opening(path, flags, *args, **kwargs):
+            fd = open_(path, flags, *args, **kwargs)
+            if flags & os.O_EXCL:
+                reservations[Path(path)] = fd
+            return fd
+
+        def replacing(src, dst):
+            fd = reservations[Path(dst)]
+            try:
+                os.fstat(fd)
+            except OSError:
+                return replace(src, dst)  # the reservation is closed
+            refused.append(Path(dst).name)
+            raise OSError(errno.EBUSY, "Device or resource busy", str(src), None, str(dst))
+
+        self._without_hard_links(monkeypatch)
+        monkeypatch.setattr(os, "open", opening)
+        monkeypatch.setattr(os, "replace", replacing)
+        held = self._track_descriptors(monkeypatch)
+        saved = self._save(kind, tmp_path, lambda paths: self._write(paths, kind))
+        names = [f"vid_0.{kind}", f"vid_1.{kind}"]
+        assert refused == names
+        assert [p.name for p in saved] == names
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == dict.fromkeys(names, b"ours")
+        assert held == set()
+
+    def test_without_hard_links_rollback_keeps_a_file_that_replaced_a_published_one(
+        self, tmp_path, monkeypatch, kind
+    ):
+        # Another writer replaces published item 0 and then takes item 1's name, so item 1
+        # collides and the batch rolls back. The rollback must keep the other writer's item 0,
+        # even where the file system hands it the inode the published item 0 had.
+        replace, open_ = os.replace, os.open
+        item0, item1 = tmp_path / f"vid_0.{kind}", tmp_path / f"vid_1.{kind}"
+        pins = []
+
+        def opening(path, flags, *args, **kwargs):
+            fd = open_(path, flags, *args, **kwargs)
+            if flags == os.O_RDONLY and not kwargs:
+                pins.append(fd)
+            return fd
+
+        def replacing(src, dst):
+            replace(src, dst)
+            if Path(dst) == item0:
+                # The save still holds published item 0 open, so its inode cannot be reused.
+                assert any(os.path.samestat(os.fstat(fd), os.lstat(item0)) for fd in pins)
+                item0.unlink()
+                item0.write_bytes(b"other 0")
+                item1.write_bytes(b"other 1")
+
+        self._without_hard_links(monkeypatch)
+        monkeypatch.setattr(os, "open", opening)
+        monkeypatch.setattr(os, "replace", replacing)
+        held = self._track_descriptors(monkeypatch)
+        with pytest.raises(FileExistsError, match="already exists"):
+            self._save(kind, tmp_path, lambda paths: self._write(paths, kind))
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {
+            item0.name: b"other 0",
+            item1.name: b"other 1",
+        }
+        assert held == set()
+
+    @pytest.mark.parametrize("item", [0, 1, 2])
+    @pytest.mark.parametrize("hard_links", [True, False], ids=["link", "no-link"])
+    def test_a_publication_that_took_effect_before_its_error_is_withdrawn(
+        self, tmp_path, monkeypatch, kind, item, hard_links
+    ):
+        # A lost reply on network storage: the call takes effect on disk, then raises.
+        name = f"vid_{item}.{kind}"
+        call = "link" if hard_links else "replace"
+        effective = getattr(os, call)
+
+        def took_effect_then_failed(src, dst):
+            effective(src, dst)
+            if Path(dst).name == name:
+                raise OSError(errno.EIO, "Input/output error", str(src), None, str(dst))
+
+        if not hard_links:
+            self._without_hard_links(monkeypatch)
+        monkeypatch.setattr(os, call, took_effect_then_failed)
+        with pytest.raises(OSError, match="could not be written") as failed:
+            self._save(kind, tmp_path, lambda paths: self._write(paths, kind), n=3)
+        assert str(tmp_path) not in str(failed.value)
+        assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.parametrize("item", [0, 1, 2])
+    def test_a_replayed_link_that_finds_its_own_entry_is_withdrawn(
+        self, tmp_path, monkeypatch, kind, item
+    ):
+        # A lost success reply and a retry: the link takes effect, and the retry finds the entry.
+        name, link = f"vid_{item}.{kind}", os.link
+
+        def replayed(src, dst):
+            link(src, dst)
+            if Path(dst).name == name:
+                link(src, dst)
+
+        monkeypatch.setattr(os, "link", replayed)
+        with pytest.raises(FileExistsError, match="already exists"):
+            self._save(kind, tmp_path, lambda paths: self._write(paths, kind), n=3)
+        assert list(tmp_path.iterdir()) == []
+
+    def test_a_rollback_that_cannot_find_a_staged_file_is_a_warning(
+        self, tmp_path, monkeypatch, kind
+    ):
+        from tensorrt_llm.serve import openai_video_routes
+
+        logged = MagicMock()
+        monkeypatch.setattr(openai_video_routes, "logger", logged)
+        link, item1 = os.link, tmp_path / f"vid_1.{kind}"
+
+        def linking(src, dst):
+            if Path(dst) == item1:
+                for staged in Path(src).parent.iterdir():
+                    staged.unlink()  # the staged files are gone before the rollback
+                raise FileExistsError(errno.EEXIST, "File exists", str(src), None, str(dst))
+            return link(src, dst)
+
+        monkeypatch.setattr(os, "link", linking)
+        with pytest.raises(FileExistsError, match="already exists"):
+            self._save(kind, tmp_path, lambda paths: self._write(paths, kind))
+        # Item 0 cannot be told apart from another writer's file, so it is kept and reported.
+        assert [p.name for p in tmp_path.iterdir()] == [f"vid_0.{kind}"]
+        assert any("rollback left" in str(c.args[0]) for c in logged.warning.call_args_list)
+
+    def test_a_published_file_already_gone_at_rollback_is_not_a_warning(
+        self, tmp_path, monkeypatch, kind
+    ):
+        from tensorrt_llm.serve import openai_video_routes
+
+        logged = MagicMock()
+        monkeypatch.setattr(openai_video_routes, "logger", logged)
+        link, item0, item1 = os.link, tmp_path / f"vid_0.{kind}", tmp_path / f"vid_1.{kind}"
+
+        def linking(src, dst):
+            if Path(dst) == item1:
+                item0.unlink()  # another writer removes published item 0
+                item1.write_bytes(b"other")
+            return link(src, dst)
+
+        monkeypatch.setattr(os, "link", linking)
+        with pytest.raises(FileExistsError, match="already exists"):
+            self._save(kind, tmp_path, lambda paths: self._write(paths, kind))
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {item1.name: b"other"}
+        assert not any("rollback left" in str(c.args[0]) for c in logged.warning.call_args_list)
+
+    def test_a_link_placed_at_a_name_during_the_save_is_not_followed(self, tmp_path, kind):
+        target = tmp_path / "target.bin"
+        target.write_bytes(b"target")
+        link = tmp_path / f"vid_0.{kind}"
+
+        def save(paths):
+            link.symlink_to(target)
+            return self._write(paths, kind)
+
+        with pytest.raises(FileExistsError, match="already exists"):
+            self._save(kind, tmp_path, save)
+        assert link.is_symlink() and target.read_bytes() == b"target"
+        assert sorted(p.name for p in tmp_path.iterdir()) == sorted([target.name, link.name])
+
+
+class TestStagingErrorsNameNoPath:
+    """An OS error of a route save's staging, its write or its publication is logged with its
+    paths; the client, the job's error, status and list get a message without them."""
+
+    @staticmethod
+    def _inject(monkeypatch, failure):
+        if failure == "staging_directory":
+
+            def mkdtemp(prefix, dir):
+                raise PermissionError(errno.EACCES, "Permission denied", f"{dir}/{prefix}x")
+
+            monkeypatch.setattr(tempfile, "mkdtemp", mkdtemp)
+        elif failure == "staged_write":
+
+            def save(output, path, **kwargs):
+                raise OSError(errno.ENOSPC, "No space left on device", str(path[0]))
+
+            monkeypatch.setattr(VisualGenOutput, "save", save)
+        else:
+
+            def link(src, dst):
+                raise OSError(errno.EIO, "Input/output error", str(src), None, str(dst))
+
+            monkeypatch.setattr(os, "link", link)
+
+    @pytest.mark.threadleak(enabled=False)  # offloaded encode uses a worker thread
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", ["staging_directory", "staged_write", "publication"])
+    @pytest.mark.parametrize("fmt", ["mp4", "pt"], ids=["encoded", "tensor"])
+    @pytest.mark.parametrize("route", ["sync", "async"])
+    async def test_the_client_error_names_no_server_path(
+        self, tmp_path, monkeypatch, route, fmt, failure
+    ):
+        from tensorrt_llm.serve import openai_video_routes
+
+        monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+        logged = MagicMock()
+        monkeypatch.setattr(openai_video_routes, "logger", logged)
+        self._inject(monkeypatch, failure)
+        body = {"prompt": "staging", "size": "64x64", "seconds": 1.0, "fps": 8, "format": fmt}
+        headers = {"content-type": "application/json"}
+        client = _create_async_client(MockVisualGen(video_output=_make_dummy_video_tensor()))
+        try:
+            if route == "sync":
+                resp = await client.post("/v1/videos/sync", json=body, headers=headers)
+                assert resp.status_code == 500, resp.text
+                seen = [resp.text]
+            else:
+                resp = await client.post("/v1/videos", json=body, headers=headers)
+                assert resp.status_code == 202, resp.text
+                video_id = resp.json()["id"]
+                assert await _adrive_job_to_completion(client, video_id) == "failed"
+                job = await VIDEO_STORE.get(video_id)
+                status = await client.get(f"/v1/videos/{video_id}")
+                listed = await client.get("/v1/videos")
+                assert status.status_code == 200 and listed.status_code == 200
+                seen = [job.error, status.text, listed.text]
+        finally:
+            await client.aclose()
+        assert all("could not be written" in text for text in seen)
+        assert all(str(tmp_path) not in text for text in seen)
+        assert any(str(tmp_path) in str(c.args[0]) for c in logged.error.call_args_list)
+        assert list(tmp_path.iterdir()) == []
+
+
+class TestFfmpegFailureNamesNoStagingDirectory:
+    """An ffmpeg failure keeps its file name and reason but not the staging or temporary directory."""
+
+    @pytest.mark.threadleak(enabled=False)  # offloaded encode uses a worker thread
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("route", ["sync", "async"])
+    async def test_the_client_error(self, tmp_path, monkeypatch, route):
+        from tensorrt_llm.serve import openai_video_routes
+
+        monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+        monkeypatch.setattr(openai_video_routes, "logger", MagicMock())
+
+        def save(output, path, **kwargs):
+            raise RuntimeError(f"ffmpeg encoding failed: {path[0]}.mp4: Is a directory")
+
+        monkeypatch.setattr(VisualGenOutput, "save", save)
+        body = {"prompt": "ffmpeg", "size": "64x64", "seconds": 1.0, "fps": 8, "format": "mp4"}
+        headers = {"content-type": "application/json"}
+        client = _create_async_client(MockVisualGen(video_output=_make_dummy_video_tensor()))
+        try:
+            if route == "sync":
+                resp = await client.post("/v1/videos/sync", json=body, headers=headers)
+                assert resp.status_code == 500, resp.text
+                seen = [resp.text]
+            else:
+                resp = await client.post("/v1/videos", json=body, headers=headers)
+                assert resp.status_code == 202, resp.text
+                video_id = resp.json()["id"]
+                assert await _adrive_job_to_completion(client, video_id) == "failed"
+                job = await VIDEO_STORE.get(video_id)
+                status = await client.get(f"/v1/videos/{video_id}")
+                assert status.status_code == 200
+                seen = [job.error, status.text]
+        finally:
+            await client.aclose()
+        assert all(
+            "<output-dir>/video_" in text and "_0.mp4: Is a directory" in text for text in seen
+        )
+        assert all(str(tmp_path) not in text for text in seen)
+
+    @pytest.mark.threadleak(enabled=False)  # offloaded encode uses a worker thread
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("route", ["sync", "async"])
+    async def test_the_client_error_names_no_temporary_directory(
+        self, tmp_path, monkeypatch, route
+    ):
+        from types import SimpleNamespace
+
+        from tensorrt_llm.serve import openai_video_routes
+
+        temp = tmp_path / "tmp"
+        temp.mkdir()
+        # Only the routes module's lookup moves; the process's temporary directory stays.
+        monkeypatch.setattr(
+            openai_video_routes,
+            "tempfile",
+            SimpleNamespace(gettempdir=lambda: str(temp), mkdtemp=tempfile.mkdtemp),
+        )
+        monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path / "media"))
+        monkeypatch.setattr(openai_video_routes, "logger", MagicMock())
+
+        def save(output, path, **kwargs):
+            raise RuntimeError(f"ffmpeg encoding failed: {temp}/tmpa/audio.wav: No space left")
+
+        monkeypatch.setattr(VisualGenOutput, "save", save)
+        body = {"prompt": "ffmpeg", "size": "64x64", "seconds": 1.0, "fps": 8, "format": "mp4"}
+        headers = {"content-type": "application/json"}
+        client = _create_async_client(MockVisualGen(video_output=_make_dummy_video_tensor()))
+        try:
+            if route == "sync":
+                resp = await client.post("/v1/videos/sync", json=body, headers=headers)
+                assert resp.status_code == 500, resp.text
+                seen = [resp.text]
+            else:
+                resp = await client.post("/v1/videos", json=body, headers=headers)
+                assert resp.status_code == 202, resp.text
+                video_id = resp.json()["id"]
+                assert await _adrive_job_to_completion(client, video_id) == "failed"
+                job = await VIDEO_STORE.get(video_id)
+                status = await client.get(f"/v1/videos/{video_id}")
+                assert status.status_code == 200
+                seen = [job.error, status.text]
+        finally:
+            await client.aclose()
+        assert all("<temp-dir>/tmpa/audio.wav: No space left" in text for text in seen)
+        assert all(str(tmp_path) not in text for text in seen)
+
+
+class TestOccupiedOutputPath:
+    """A refused occupied output path is named in the server log, never to the client."""
+
+    @pytest.mark.threadleak(enabled=False)  # offloaded encode uses a worker thread
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fmt", ["mp4", "pt"], ids=["encoded", "tensor"])
+    @pytest.mark.parametrize("route", ["sync", "async"])
+    async def test_the_client_error_names_no_server_path(self, tmp_path, monkeypatch, route, fmt):
+        from types import SimpleNamespace
+
+        from tensorrt_llm.serve import openai_video_routes
+
+        monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+        monkeypatch.setattr(
+            openai_video_routes,
+            "uuid",
+            SimpleNamespace(uuid4=lambda: SimpleNamespace(hex="fixed")),
+        )
+        logged = MagicMock()
+        monkeypatch.setattr(openai_video_routes, "logger", logged)
+        occupied = tmp_path / f"video_fixed_0.{fmt}"
+        occupied.write_bytes(b"earlier")
+        body = {"prompt": "occupied", "size": "64x64", "seconds": 1.0, "fps": 8, "format": fmt}
+        headers = {"content-type": "application/json"}
+        client = _create_async_client(MockVisualGen(video_output=_make_dummy_video_tensor()))
+        try:
+            if route == "sync":
+                resp = await client.post("/v1/videos/sync", json=body, headers=headers)
+                assert resp.status_code == 500, resp.text
+                seen = [resp.text]
+            else:
+                resp = await client.post("/v1/videos", json=body, headers=headers)
+                assert resp.status_code == 202, resp.text
+                video_id = resp.json()["id"]
+                assert await _adrive_job_to_completion(client, video_id) == "failed"
+                job = await VIDEO_STORE.get(video_id)
+                status = await client.get(f"/v1/videos/{video_id}")
+                listed = await client.get("/v1/videos")
+                assert status.status_code == 200 and listed.status_code == 200
+                seen = [job.error, status.text, listed.text]
+        finally:
+            await client.aclose()
+        assert all("already exists" in text for text in seen)
+        assert all(str(tmp_path) not in text and "video_fixed_0" not in text for text in seen)
+        assert any(str(occupied) in str(c.args[0]) for c in logged.error.call_args_list)
+        assert occupied.read_bytes() == b"earlier"
 
 
 class TestVideoTimingValidation:
