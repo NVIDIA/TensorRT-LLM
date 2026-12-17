@@ -120,16 +120,33 @@ def _request(client_id: int) -> ExecutorRequest:
     return ExecutorRequest.adapt(Request(input_token_ids=[1], max_tokens=1, client_id=client_id))
 
 
-def test_encoder_forwards_rejection_before_enqueue_returns(monkeypatch: pytest.MonkeyPatch) -> None:
-    executor = object.__new__(ScheduledEncoderExecutor)
+@pytest.mark.parametrize("executor_type", [ScheduledEncoderExecutor, PyExecutor])
+def test_forwards_rejection_before_enqueue_returns(
+    monkeypatch: pytest.MonkeyPatch,
+    executor_type: type[ScheduledEncoderExecutor] | type[PyExecutor],
+) -> None:
+    executor = object.__new__(executor_type)
     channel = executor._response_channel = ResponseChannel()
-    requests = executor._request_queue = ExecutorRequestQueue(Mock(), 1, False, 0)
+    requests = ExecutorRequestQueue(Mock(), 1, False, 0)
+    if isinstance(executor, ScheduledEncoderExecutor):
+        executor._request_queue = requests
+    else:
+        executor.executor_request_queue = requests
     wait_queue = _WaitQueue()
     put = requests.request_queue.put
 
     def reject_immediately(item: RequestQueueItem) -> None:
         put(item)
-        executor._respond_with_errors([(requests.request_queue.get_nowait(), "rejected")])
+        queued = requests.request_queue.get_nowait()
+        if isinstance(executor, ScheduledEncoderExecutor):
+            executor._respond_with_errors([(queued, "rejected")])
+        else:
+            assert queued.request is not None
+            response = LlmResponse(
+                request_id=queued.id, error_msg="rejected", client_id=queued.request.client_id
+            )
+            channel.publish([(queued.id, response)])
+            channel.release(queued.id)
 
     monkeypatch.setattr(requests.request_queue, "put", reject_immediately)
     request_id = executor.enqueue_request(_request(70), result_wait_queue=wait_queue)
