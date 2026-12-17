@@ -129,3 +129,46 @@ def test_deco_paged_validation(require_deco_kernels):
     workspace = _workspace(q, pool, table)
     with pytest.raises(ValueError, match="workspace"):
         deco_attention.prepare_paged(q, pool, table, lengths, workspace[:-1])
+
+
+def test_deco_paged_basis_reuse(require_deco_kernels):
+    device = require_deco_kernels()
+    q, pool, table, lengths = _inputs(device)
+    kwargs = dict(rank=16, pv="fp8")
+    workspace = _workspace(q, pool, table, **kwargs)
+
+    def run(**extra):
+        ops = deco_attention.prepare_paged(q, pool, table, lengths, workspace, **kwargs, **extra)
+        return ops.basis, deco_attention.attention(ops, torch.empty_like(q))
+
+    basis, ref = run()
+    saved = basis.clone()
+    caller, actual = run(basis=saved)
+    assert caller is saved
+    assert torch.equal(actual, ref)
+    assert torch.equal(run(basis=basis)[1], ref)
+    with pytest.raises(ValueError, match="basis"):
+        run(basis=saved.repeat_interleave(3, dim=1))
+    with pytest.raises(ValueError, match="basis"):
+        run(basis=workspace[: saved.numel() * 4].view(torch.float32).view_as(saved))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _, replayed = run(basis=saved)
+    q.normal_()
+    pool.normal_()
+    lengths.sub_(1)
+    graph.replay()
+    eager = run(basis=saved)[1]
+    assert torch.equal(replayed, eager)
+    assert not torch.equal(ref, eager)
+    # Keep Q and KV fixed and change just the graph's external basis.
+    saved.zero_()
+    graph.replay()
+    assert not torch.equal(eager, replayed)
+    assert torch.equal(run(basis=saved)[1], replayed)
+    with pytest.raises(ValueError, match="qk_smoothing"):
+        deco_attention.prepare_paged(
+            q, pool, table, lengths, **kwargs, basis=saved, qk_smoothing=True
+        )
+    with pytest.raises(ValueError, match="basis"):
+        deco_attention.prepare_paged(q, pool, table, lengths, rank=0, pv="fp8", basis=saved)

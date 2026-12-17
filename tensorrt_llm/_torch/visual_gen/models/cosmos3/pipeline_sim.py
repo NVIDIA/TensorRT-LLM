@@ -37,6 +37,7 @@ from diffusers.utils.torch_utils import randn_tensor
 from tensorrt_llm._utils import nvtx_range, prefer_pinned
 from tensorrt_llm.logger import logger
 
+from ...attention.backends.deco_basis import DenoiseBasis
 from ...attention.backends.interface import AttentionBackend
 from ...cache import PagedRolloutKVCache, RolloutSpec
 from ...cuda_graph_runner import CUDAGraphRunner, CUDAGraphRunnerConfig
@@ -95,6 +96,8 @@ PIPELINE_CONFIG_DEFAULTS = {
     # GPU that decodes finished chunks, e.g. "cuda:1"; the generator's GPU then holds the
     # VAE's encoder alone. None: the generator's own.
     "vae_decode_device": None,
+    # Lossy. Hold the first denoising step's DeCo compensation basis for this chunk.
+    "deco_reuse_basis": False,
 }
 """The ``pipeline_config`` keys of the Sim pipeline. All are fixed for the engine's
 lifetime: the cache is sized at warmup, or by the first request when warmup is skipped,
@@ -360,6 +363,8 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
     action trajectory. It returns the video, and for forward dynamics the trajectory
     with it."""
 
+    _deco_basis: DenoiseBasis | None = None
+
     @property
     def _tf(self) -> Cosmos3VFMTransformer:
         """The loaded generator transformer."""
@@ -414,6 +419,15 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                 "a rollout has one prompt and no guidance pass to split."
             )
         settings = {**PIPELINE_CONFIG_DEFAULTS, **pipeline_config.extra_attrs}
+        reuse = settings["deco_reuse_basis"]
+        if not isinstance(reuse, bool):
+            raise ValueError("pipeline_config.deco_reuse_basis must be a boolean.")
+        if reuse:
+            recipe = pipeline_config.model_configs["transformer"].attention.quant_attention_config
+            if getattr(recipe, "algorithm", None) != "deco_attention":
+                raise ValueError("deco_reuse_basis requires DeCo attention.")
+            if recipe.qk_smoothing or (recipe.q_channels == 0 and recipe.k_channels == 0):
+                raise ValueError("deco_reuse_basis requires compensation without QK smoothing.")
         fraction = settings["kv_cache_free_gpu_memory_fraction"]
         if (
             isinstance(fraction, bool)
@@ -453,6 +467,9 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
     def __init__(self, pipeline_config: DiffusionPipelineConfig) -> None:
         # Before the model is built: nothing is allocated or read for a refused config.
         self._check_serving_config(pipeline_config)
+        # The parent constructor registers the graph keys.
+        settings = {**PIPELINE_CONFIG_DEFAULTS, **pipeline_config.extra_attrs}
+        self._deco_basis = DenoiseBasis() if settings["deco_reuse_basis"] else None
         self._sim: Optional[Cosmos3RolloutSettings] = None
         super().__init__(pipeline_config)
         # The page pool's size; what it holds in frames depends on each request's frame
@@ -478,7 +495,6 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         # The checkpoint's denoising schedule on the device and the request schedule
         # it was built for.
         self._steps: Optional[FixedStochasticSchedule] = None
-        settings = {**PIPELINE_CONFIG_DEFAULTS, **pipeline_config.extra_attrs}
         # The serving config's history window, applied to the checkpoint's when its
         # settings are read.
         self._window = (settings["kv_cache_inference_size"], settings["attention_sink_size"])
@@ -1341,6 +1357,8 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             # Graphs captured over this cache read its pages and tables by address.
             for runner in self._cuda_graph_runners.values():
                 runner.clear()
+            if self._deco_basis is not None:
+                self._deco_basis.clear()
             self._kv_cache.shutdown()
             self._kv_cache = None
 
@@ -1369,6 +1387,8 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         runner.register_extra_key_fn("clean_pass", lambda *a, **k: bool(k.get("clean_pass")))
         runner.register_extra_key_fn("null_actions", lambda *a, **k: bool(k.get("null_actions")))
         runner.register_extra_key_fn("packing", lambda *a, **k: k.get("packing"))
+        if self._deco_basis is not None:
+            runner.register_extra_key_fn("basis_refresh", lambda *a, **k: DenoiseBasis.refreshing())
         runner.register_extra_key_fn("kv", lambda *a, kv=None, **k: kv.graph_key if kv else None)
         tf = self._tf
         tf._forward_causal_core = runner.wrap(tf._forward_causal_core)
@@ -1547,7 +1567,9 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                 else self._count_denoise_steps(enumerate(steps.timesteps), len(steps.timesteps))
             )
             for i, timestep in step_iter:
-                out = tf.forward_causal(x, timestep, **chunk)
+                scope = self._deco_basis.step(i) if self._deco_basis else contextlib.nullcontext()
+                with scope:
+                    out = tf.forward_causal(x, timestep, **chunk)
                 x = steps.step(i, out.video, x, generator)
         if commit:
             tf.forward_causal(x, None, clean_pass=True, **chunk)

@@ -26,10 +26,19 @@ import torch
 import triton
 import triton.language as tl
 
-from .api import TENSOR_ALIGNMENT, Operands, _check, _family, _grouped_view, _read_in_place, _terms
+from .api import (
+    TENSOR_ALIGNMENT,
+    Operands,
+    _basis_tensors,
+    _check,
+    _family,
+    _grouped_view,
+    _read_in_place,
+    _terms,
+)
 from .constants import HEAD_DIM, PAGE_SIZES, Lens
 from .inputs import Compensation, capture_graph, sample_rows
-from .runtime import Layout, carve, workspace_bytes
+from .runtime import Basis, Layout, carve, workspace_bytes
 
 
 @triton.jit(do_not_specialize=["count", "capacity"])
@@ -251,6 +260,7 @@ def prepare_paged(
     q_rate: float | None = None,
     k_rate: float | None = None,
     min_rows: int | None = None,
+    basis: torch.Tensor | Basis | list[torch.Tensor] | None = None,
 ) -> Operands:
     """Prepare BF16 q [B, SQ, Hq, 128] and a read-only combined HND pool [pages, 2, Hkv, P, 128].
 
@@ -260,6 +270,10 @@ def prepare_paged(
 
     Omit workspace to allocate it from the table capacity, or supply a reusable uint8 buffer of
     paged_workspace_size bytes. Its views must remain valid until attention completes.
+
+    Pass a previous Operands.basis to reuse the compensation directions per batch and KV head.
+    This skips the Gram matrices and eigensolve. It still packs the current Q and visible KV.
+    Clone the basis before recycling its workspace for another layer or request.
     """
     shape, device = _check_inputs(q, kv_pool, page_table, seq_lens_kv)
     _, seq_len, heads = shape
@@ -274,6 +288,20 @@ def prepare_paged(
     elif not (_read_in_place(workspace, torch.uint8, device) and workspace.ndim == 1):
         raise ValueError("workspace must be contiguous uint8 [bytes] on the device of q")
     scratch = carve(workspace, plan.layout)
+    if basis is not None:
+        if not any(comp.rank):
+            raise ValueError(f"rank {rank} has no compensation channels and takes no basis")
+        if qk_smoothing:
+            raise ValueError("qk_smoothing cannot be combined with a caller-supplied basis")
+        basis = _basis_tensors(basis, comp.bases, (shape[0], seq_len, h), device)
+        # The family checks the packed region and permits its own basis slot.
+        for part in basis:
+            first = part.data_ptr()
+            if first < scratch["packed"].data_ptr() and first + part.nbytes > workspace.data_ptr():
+                raise ValueError("basis overlaps the paged preparation workspace")
+        comp = comp._replace(basis=basis)
+    else:
+        comp = comp._replace(grams=scratch.get("grams"), k_mean=scratch.get("k_mean"))
     group = heads // h
     folded = scratch.get("folded", q)
     if "folded" in scratch:
@@ -283,7 +311,7 @@ def prepare_paged(
         folded[:, seq_len * group :].zero_()
         scratch["q_lens"].fill_(seq_len * group)
     k, v = kv_pool.unbind(1)
-    if "grams" in scratch:
+    if basis is None and "grams" in scratch:
         with torch.cuda.device(device):
             _statistics(
                 folded,
@@ -305,7 +333,6 @@ def prepare_paged(
         torch.clamp(seq_lens_kv, 0, page_table.shape[1] * page_size, out=scratch["kv_lens"])
         page_table, seq_lens_kv = scratch["table"], scratch["kv_lens"]
     lens = Lens(kv=seq_lens_kv, q=scratch.get("q_lens"))
-    comp = comp._replace(grams=scratch.get("grams"), k_mean=scratch.get("k_mean"))
     buffers = plan.family.prepare(
         folded,
         k,
@@ -321,7 +348,8 @@ def prepare_paged(
     if "folded" in scratch:
         # The packed Q has consumed these rows. Attention can reuse the storage for its output.
         buffers["folded_out"] = folded
-    basis = plan.family.basis(buffers, plan.pv, comp.bases) if any(comp.rank) else None
+    if any(comp.rank) and basis is None:
+        basis = plan.family.basis(buffers, plan.pv, comp.bases)
     if basis is not None and len(basis) == 1:
         basis = basis[0]
     return Operands(plan.pv, comp.rank, shape, plan.sk, buffers, lens, basis, plan.qk)
