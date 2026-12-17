@@ -55,6 +55,7 @@ def _attention(index, quant):
     layer.layer_idx = index
     layer.num_key_value_heads = 2
     layer.head_dim = 128
+    layer.has_quant_scale = False
     layer.quant_config = quant
     layer.qkv_proj = torch.nn.Module()
     layer.qkv_proj.quant_config = quant
@@ -89,6 +90,10 @@ def test_layerwise_kv_data_and_scales():
         creator._build_layerwise_kv_cache_specs()
     projection = layers["model.layers.1.self_attn"].qkv_proj
     projection.kv_scales = projection.inv_kv_scales = torch.ones(3)
+    creator._tokens_per_block = 64
+    with pytest.raises(ValueError, match="BF16 output and 32 tokens"):
+        creator._build_layerwise_kv_cache_specs()
+    creator._tokens_per_block = 32
     specs = creator._build_layerwise_kv_cache_specs()
     assert specs is not None
     creator._layerwise_kv_specs = specs
