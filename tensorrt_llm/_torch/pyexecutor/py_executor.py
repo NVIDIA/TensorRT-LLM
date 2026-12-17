@@ -388,37 +388,64 @@ def _stats_buffer_is_unbounded(max_stats_len: int) -> bool:
     return max_stats_len == _UNBOUNDED_STATS_MAX_LEN
 
 
+# Queue sentinel that stops an _AdpFanoutWorker thread.
+_ADP_FANOUT_STOP = object()
+
+
 class _AdpFanoutWorker:
     """One daemon thread that runs queued fanout exports in submission order.
 
     Rank 0 builds the attention-DP stats fanout (a JSON row per rank) here so
     the serialization leaves the executor loop, whose next collective every
     rank waits on. ``drain`` returns once every submitted export has run.
+    ``stop`` runs the queued exports, then stops and joins the thread.
     """
 
     def __init__(self) -> None:
         self._queue: Queue = Queue()
+        self._stopped = False
         self._thread = threading.Thread(target=self._run,
                                         name="adp-stats-fanout",
                                         daemon=True)
         self._thread.start()
 
     def submit(self, export: Callable[[], None]) -> None:
+        if self._stopped:
+            # No thread runs the queue after stop, so run the export here.
+            export()
+            return
         self._queue.put(export)
 
     def drain(self) -> None:
         if threading.current_thread() is not self._thread:
             self._queue.join()
 
+    def stop(self, timeout: float = 5.0) -> bool:
+        """Run the queued exports, then stop and join the thread.
+
+        Returns whether the thread stopped within ``timeout`` seconds.
+        """
+        if self._stopped:
+            return not self._thread.is_alive()
+        self._stopped = True
+        self._queue.put(_ADP_FANOUT_STOP)
+        self._thread.join(timeout)
+        return not self._thread.is_alive()
+
     def _run(self) -> None:
         while True:
             export = self._queue.get()
             try:
+                if export is _ADP_FANOUT_STOP:
+                    return
                 export()
             except Exception:  # noqa: BLE001 - stats export must not kill the worker
                 logger.warning("Attention-DP stats fanout export failed:\n" +
                                traceback.format_exc())
             finally:
+                # Keep no reference to the last export (and the executor that
+                # it closes over) while the thread waits for the next one.
+                export = None
                 self._queue.task_done()
 
 
@@ -1136,6 +1163,9 @@ class PyExecutor:
     # whether that is allowed; see _init_postlaunch_admit.
     _postlaunch_gen_init_late: Optional[List[LlmRequest]] = None
     _postlaunch_late = False
+    # Rank 0's attention-DP stats fanout thread; set in __init__, stopped and
+    # cleared by shutdown.
+    _adp_fanout_worker: Optional[_AdpFanoutWorker] = None
     # Set in __init__; None on an executor built without it, which then has no
     # scheduler to report held-back context batches to.
     scheduler: Optional[RequestScheduler] = None
@@ -4044,6 +4074,10 @@ class PyExecutor:
                 return False
             if self.worker_started:
                 self.worker_thread.join()
+            # The loop has exited, so no new fanout export is submitted.
+            if self._adp_fanout_worker is not None:
+                self._adp_fanout_worker.stop()
+                self._adp_fanout_worker = None
             # Stop the executor-thread pinning's remask thread, which restores
             # the masks it changed.
             pin_stop = getattr(self, "_pin_remask_stop", None)
@@ -7442,7 +7476,7 @@ class PyExecutor:
         schema = [name for name in differing if name in self._ADP_SCHEMA_FIELDS]
         if schema:
             message = (
-                f"M31 ADP agreement failed: rank={self.dist.rank} "
+                f"ADP agreement failed: rank={self.dist.rank} "
                 f"fields={','.join(schema)}; the rank-state row schema differs "
                 "between attention-DP ranks, so every rank stops before its "
                 "executor loop (make the configuration uniform)")
@@ -7455,7 +7489,7 @@ class PyExecutor:
         parts = dict.fromkeys(_ADP_ONE_PARTS, False)
         if mismatched:
             logger.warning(
-                f"M31 ADP agreement mismatch: rank={self.dist.rank} "
+                f"ADP agreement mismatch: rank={self.dist.rank} "
                 f"fields={','.join(mismatched)}; every rank keeps the pickled "
                 "rank-state exchange and the stock per-step exchanges "
                 "(ADP-ONE off)")
@@ -7470,7 +7504,7 @@ class PyExecutor:
             }
             if requested and not runnable:
                 logger.warning(
-                    f"M31 ADP-ONE requested but runnable on "
+                    f"ADP-ONE requested but runnable on "
                     f"{int(rows[:, num_fields].sum())} of {len(rows)} ranks; "
                     "keeping the per-step exchanges on every rank")
         router = getattr(self, "adp_router", None)
@@ -7486,7 +7520,7 @@ class PyExecutor:
         if (parts["fwd"] and runner is not None
                 and hasattr(runner, "enable_adp_one")):
             runner.enable_adp_one()
-        logger.info(f"M31 ADP-ONE: rank={self.dist.rank} "
+        logger.info(f"ADP-ONE: rank={self.dist.rank} "
                     f"requested={requested} engaged={self._adp_one} "
                     f"fwd={parts['fwd']} ftr={parts['ftr']} "
                     f"votes={parts['votes']} rstate_i64={rstate_i64}")
@@ -8553,7 +8587,6 @@ class PyExecutor:
             request.finish_by_reason(FinishReason.CANCELLED)
             response = prepare_response(request, publish_metadata=True)
             if response is not None:
-                response.result.cached_tokens = request.cached_tokens
                 if self.enable_attention_dp:
                     # Owner-local completions cannot enter a response gather.
                     self._pending_transfer_responses.append(
@@ -12495,7 +12528,7 @@ class PyExecutor:
                     connector_pending += len(
                         self._pending_response_terminations)
                 adp_one_votes = getattr(self, "_adp_one_votes", False)
-                all_rank_states = self.adp_router.gather_all_rank_states(
+                gathered = self.adp_router.gather_all_rank_states(
                     active_requests,
                     iter_stats_payload=iter_stats_payload,
                     num_connector_transfers=connector_pending,
@@ -12507,10 +12540,13 @@ class PyExecutor:
                     iter_stats_enabled=self.enable_iter_perf_stats,
                     extra_flags=self.disagg.rank_state_vote_flags()
                     if adp_one_votes else None)
-                if adp_one_votes:
-                    # The disagg error and timeout votes ride on this exchange.
-                    all_rank_states, vote_rows = all_rank_states
+                if isinstance(gathered, tuple):
+                    # The disagg error and timeout votes ride on this exchange
+                    # (extra_flags above).
+                    all_rank_states, vote_rows = gathered
                     self.disagg.apply_rank_state_votes(vote_rows)
+                else:
+                    all_rank_states = gathered
                 if remote_tail_adp:
                     self._select_remote_tail_phase(all_rank_states, context_ids,
                                                    generation_ids)
@@ -13001,7 +13037,9 @@ class PyExecutor:
         """``req``'s scheduled context chunk as the step balance sees it."""
         tokens = max(0, min(req.context_chunk_size,
                             req.context_remaining_length))
-        prefix = self.scheduler.context_prefix_estimate(req)
+        # _resolve_adp_ctx_step_cost engages the balance only on the V2 scheduler.
+        scheduler = cast(KVCacheV2Scheduler, self.scheduler)
+        prefix = scheduler.context_prefix_estimate(req)
         # Only a started chunk that does not finish its request is shortened:
         # its start is settled, and a shorter chunk changes no request phase.
         trimmable = (not req.is_first_context_chunk
@@ -13027,8 +13065,11 @@ class PyExecutor:
         allocated and are used then.
         """
         cost_model = self._adp_ctx_step_cost
-        tokens_per_block = self.kv_cache_manager.tokens_per_block
-        unit = self.scheduler.chunk_unit_size
+        # _resolve_adp_ctx_step_cost engages the balance only on KV cache
+        # manager V2 with the V2 scheduler.
+        tokens_per_block = cast(KVCacheManagerV2,
+                                self.kv_cache_manager).tokens_per_block
+        unit = cast(KVCacheV2Scheduler, self.scheduler).chunk_unit_size
         align = tokens_per_block * unit // math.gcd(tokens_per_block, unit)
         chunks = [self._adp_ctx_chunk(req, align) for req in context_requests]
         local_cost = rank_context_cost_us(cost_model, chunks)
@@ -16587,6 +16628,21 @@ class PyExecutor:
         else:
             self.canceled_req_ids.extend(still_pending_canceled_ids)
 
+    def _is_disagg_context_server(self) -> bool:
+        """Whether this executor serves only the disaggregated context phase.
+
+        Both signals are static configuration, identical on every rank: a
+        model built ``disagg_context_only``, or a KV connector declared
+        ``context_only`` (`KvCacheConnectorConfig.context_only`), which
+        refuses any generation request.
+        """
+        # Only some models declare ``disagg_context_only``.
+        model = getattr(self.model_engine.model, "model", None)
+        if getattr(model, "disagg_context_only", False) is True:
+            return True
+        connector = self.kv_connector_manager
+        return connector is not None and connector.context_only
+
     @contextmanager
     def _step_response_batching_scope(self):
         """Gather each overlap-loop step's responses once instead of three times.
@@ -16621,7 +16677,7 @@ class PyExecutor:
         # gather (TTFT + up to one step); only context steps produce them here.
         self._hold_first_token_responses = self._batch_step_responses
         logger.info(
-            f"M31 CTX step response batching: rank={self.dist.rank} "
+            f"Step response batching: rank={self.dist.rank} "
             f"enabled={self._batch_step_responses} "
             f"attention_dp={self.enable_attention_dp} "
             f"world_size={self.dist.world_size} "
@@ -16748,12 +16804,7 @@ class PyExecutor:
                     self._staged_responses = routed
                 self._maybe_record_hang_diagnostic_phase("responses_staged")
                 return
-            if self._empty_resp_notify_skip and not routed:
-                # Context-server trim (_init_ctx_response_diet): nothing was
-                # enqueued, so no response waiter needs a wake-up.
-                self._empty_resp_notify_skips += 1
-            else:
-                self._response_channel.deliver(routed)
+            self._response_channel.deliver(routed)
         self._maybe_record_hang_diagnostic_phase("responses_enqueued")
 
     def _flush_staged_responses(self):

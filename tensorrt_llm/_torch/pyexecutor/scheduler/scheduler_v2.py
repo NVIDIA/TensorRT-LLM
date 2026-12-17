@@ -38,6 +38,7 @@ from ..llm_request import (
 )
 from . import adp_decode_defer, ctx_decoder_batch
 from .prefix_wait_planner import PrefixWaitPlanner
+from .resident_decode import ResidentDecodePolicy
 from .scheduler import (
     RemoteTailPhase,
     RequestList,
@@ -683,7 +684,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._async_transfer_manager = None
         # Resident decode seats (resident_decode.ResidentDecodePolicy); see
         # set_resident_decode_policy.
-        self._resident_decode = None
+        self._resident_decode: Optional[ResidentDecodePolicy] = None
         # Generation requests held out of this pass by the attention-DP decode
         # deferral (adp_decode_defer); set per schedule_request.
         self._decode_hold_ids: frozenset = frozenset()
@@ -708,7 +709,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._oop_gate_enabled = _env_switch("TRTLLM_CTX_OOP_RETRY_GATE", bool(ctx_oop_retry_gate))
         self._oop_gate_init()
 
-    def set_resident_decode_policy(self, policy) -> None:
+    def set_resident_decode_policy(self, policy: ResidentDecodePolicy) -> None:
         """Cap generation requests per step and order them by the policy's seats.
 
         Generation requests beyond ``policy.forward_cap`` stay resident (KV and
@@ -970,10 +971,11 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._advance_ctx_srpt_clock(active_requests)
         if self._ctx_only_preempt:
             self._track_launched_context(active_requests)
+        resident_decode = self._resident_decode
         resident_candidates = None
-        if self._resident_decode is not None:
+        if resident_decode is not None:
             active_requests, resident_candidates = self._resident_decode_order(
-                active_requests, inflight_request_ids
+                resident_decode, active_requests, inflight_request_ids
             )
         decode_defer = adp_decode_defer.active_policy()
         if decode_defer is not None:
@@ -1005,8 +1007,8 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._decode_hold_ids = frozenset()
         # One that failed in this pass, e.g. in an eviction WRITE that the C++ retried past it, before the batch runs.
         self._raise_if_lockstep_remote_level_failed()
-        if resident_candidates is not None:
-            self._resident_decode.finish_pass(
+        if resident_decode is not None and resident_candidates is not None:
+            resident_decode.finish_pass(
                 resident_candidates, {r.py_request_id for r in scheduled_gen}
             )
         if self._ctx_only_preempt:
@@ -1144,7 +1146,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         return self._no_schedule_until_state_value <= state < self._no_schedule_after_state_value
 
     def _resident_decode_order(
-        self, active_requests: RequestList, inflight_request_ids: set[int]
+        self,
+        resident_decode: ResidentDecodePolicy,
+        active_requests: RequestList,
+        inflight_request_ids: set[int],
     ) -> tuple[RequestList, RequestList]:
         """Reorder the generation candidates in place of their own list positions.
 
@@ -1158,7 +1163,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             if self._is_generation_candidate(req, inflight_request_ids)
         ]
         candidates = [requests[i] for i in positions]
-        ordered = self._resident_decode.order(candidates, (req.py_request_id for req in requests))
+        ordered = resident_decode.order(candidates, (req.py_request_id for req in requests))
         for i, req in zip(positions, ordered):
             requests[i] = req
         return requests, ordered
@@ -1979,6 +1984,61 @@ class KVCacheV2Scheduler(RequestScheduler):
         store_end = min(local_end + offered, req.prompt_len - 1) if offered else None
         self._store_probes[request_id] = store_end
         return store_end
+
+    def context_prefix_estimate(self, req: LlmRequest) -> int:
+        """KV tokens a scheduled context chunk of *req* attends to before its own tokens.
+
+        The value is exact for a started request. The scheduler applies the KV connector
+        prefix of a first chunk only after scheduling, so this pass's store probe gives the
+        estimate when there is a probe.
+        """
+        position = req.context_current_position
+        if not req.is_first_context_chunk:
+            return position
+        store_end = self._store_probes.get(req.py_request_id)
+        if store_end is None or store_end <= position:
+            return position
+        return min(store_end, max(req.prompt_len - 1, position))
+
+    # ---- Early admission of asynchronous connector loads ----
+
+    def _resolve_early_admission(self) -> bool:
+        """Decide once whether admitted first chunks can be parked for their connector load.
+
+        Logs the decision once per rank, with the conditions that prevent it.
+        """
+        blockers = []
+        if self.cross_kv_cache_manager is not None:
+            blockers.append("cross_cache")
+        if self.peft_cache_manager is not None:
+            blockers.append("peft")
+        if self.has_cp_helix:
+            blockers.append("helix_cp")
+        manager = self.kv_cache_manager
+        if manager.kv_connector_manager is None:
+            blockers.append("no_connector")
+        else:
+            blockers.extend(manager.early_connector_admission_blockers())
+        self._early_admission = not blockers
+        # Without a connector there is nothing to report.
+        log = logger.debug if "no_connector" in blockers else logger.info
+        log(
+            f"KVCacheV2Scheduler early connector admission: enabled={self._early_admission} "
+            f"blocked_by={blockers}"
+        )
+        return self._early_admission
+
+    def _early_parks_after_store_probe(self, req: LlmRequest) -> bool:
+        """Whether an admitted *req* is worth a connector query at admission.
+
+        Only a first chunk is queried. When the store-aware ranking already probed the store
+        and found nothing to load, the query parks nothing, so the final-batch query handles
+        the request.
+        """
+        if not req.is_first_context_chunk:
+            return False
+        probes = self._store_probes
+        return req.py_request_id not in probes or probes[req.py_request_id] is not None
 
     def _lease_touch_pass(self, active_requests: RequestList, scheduled_ctx: RequestList) -> None:
         """Re-probe the waiting first-chunk context requests whose probe is due.

@@ -238,6 +238,7 @@ package_data += [
     'evaluate/lm_eval_tasks/**/*',
     'schemas/*.json',
     'usage/schemas/*.json',
+    '_torch/modeling_v2/models/minimax_m3/m31_tuning/**/*.json',
     '_torch/modeling_v2/models/minimax_m3/kernels/megamoe/fork/replicas/*.json',
     'grpc/openengine/_generated/*.pyi',
     'grpc/openengine/proto/manifest.json',
@@ -361,7 +362,10 @@ def should_skip_precompiled_package_data(filename: str) -> bool:
             filename[len(prefix):]):
         return True
     if filename.startswith(
-        ("tensorrt_llm/schemas/", "tensorrt_llm/usage/schemas/")):
+        ("tensorrt_llm/schemas/", "tensorrt_llm/usage/schemas/",
+         "tensorrt_llm/_torch/modeling_v2/models/minimax_m3/m31_tuning/",
+         "tensorrt_llm/_torch/modeling_v2/models/minimax_m3/kernels/megamoe/fork/replicas/"
+         )):
         return filename.endswith(".json")
     return filename.startswith((
         "tensorrt_llm/grpc/openengine/_generated/",

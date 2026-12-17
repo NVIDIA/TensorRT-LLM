@@ -110,7 +110,11 @@ add_modeling_v2_target(
 # msa_aot/: the opt-in ahead-of-time build of the MSA kernels the MiniMax-M3.1
 # targets call (BUILD_MSA_AOT, off by default: they compile at run time), and
 # the prebuilt-only SM107 sparse-prefill modules, built whenever the build
-# targets SM107 (MSA_PREFILL_BF16X_PREBUILT, cpp/CMakeLists.txt).
+# targets SM107 (MSA_PREFILL_BF16X_PREBUILT, cpp/CMakeLists.txt). build_wheel.py
+# installs the msa_aot modules only when this configure builds them:
+# msa_aot/CMakeLists.txt sets this marker to ON. An earlier configure's modules
+# in the build directory are then not installed.
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/msa_aot/msa_fmha_sm100_built.txt "OFF")
 if(BUILD_MSA_AOT OR MSA_PREFILL_BF16X_PREBUILT)
   add_subdirectory(msa_aot)
 endif()

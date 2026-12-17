@@ -114,3 +114,10 @@ def m31_disabled(item_id: str) -> bool:
             f"{item_id!r} is not a switch of the {_TARGET} target (see m31_switches.SWITCHES)"
         )
     return item_id in _DISABLED
+
+
+def large_prefill_graphs_disabled(item_id: str) -> bool:
+    """Whether a large-prefill-graph item (prefill breakable-graph buckets above 4096 and the items that ride on them)
+    is off: ``TRTLLM_M31_DISABLE_DEP2CTX_LARGE_PREFILL_GRAPHS=1`` turns every such item off,
+    ``TRTLLM_M31_DISABLE_<item_id>=1`` that one."""
+    return m31_disabled("DEP2CTX_LARGE_PREFILL_GRAPHS") or m31_disabled(item_id)

@@ -20,6 +20,8 @@
   parked as soon as its pages are allocated and takes no batch slot or token budget.
 """
 
+from unittest.mock import Mock
+
 import pytest
 from _torch.pyexecutor.kv_cache.test_kv_cache_v2_scheduler import (
     ids,
@@ -28,6 +30,7 @@ from _torch.pyexecutor.kv_cache.test_kv_cache_v2_scheduler import (
     make_scheduler,
 )
 
+from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import KvCacheConnectorManager
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 
 pytestmark = pytest.mark.cpu_only
@@ -110,6 +113,9 @@ def test_a_request_that_is_not_context_only_keeps_waiting():
 def _parking_manager(parks=(), blockers=None):
     """A manager whose connector parks the requests in ``parks`` once."""
     mgr = make_kv_cache_manager(tokens_per_block=UNIT)
+    connector = Mock(spec=KvCacheConnectorManager)
+    connector.has_pending_load.side_effect = lambda req: req.state_value == LOADING
+    mgr.kv_connector_manager = connector
     mgr.early_connector_admission_blockers.return_value = [] if blockers is None else blockers
     to_park = set(parks)
     reported = set()
@@ -153,17 +159,19 @@ def test_a_parked_request_takes_no_slot_and_no_tokens():
     assert all(c.args[0] is not warm for c in mgr.free_resources.call_args_list)
 
 
-@pytest.mark.parametrize("blockers", [["sync_loads"], None], ids=["unsupported", "plain_mock"])
-def test_a_connector_that_cannot_park_leaves_the_final_batch_path(blockers):
-    if blockers is None:
-        mgr = make_kv_cache_manager(tokens_per_block=UNIT)  # cannot answer the blocker query
+@pytest.mark.parametrize("has_connector", [True, False], ids=["unsupported", "no_connector"])
+def test_a_connector_that_cannot_park_leaves_the_final_batch_path(has_connector):
+    if has_connector:
+        mgr = _parking_manager(parks={0}, blockers=["sync_loads"])
     else:
-        mgr = _parking_manager(parks={0}, blockers=blockers)
+        mgr = make_kv_cache_manager(tokens_per_block=UNIT)
     sched = _sched(mgr)
     out = sched.schedule_request([_ctx(0, 900), _ctx(1, 600)], set())
     assert ids(out.context_requests) == [0, 1]
     assert sched._early_admission is False
     mgr.park_for_async_connector_load.assert_not_called()
+    if not has_connector:
+        mgr.early_connector_admission_blockers.assert_not_called()
 
 
 def test_only_first_chunks_with_a_possible_store_hit_are_queried():

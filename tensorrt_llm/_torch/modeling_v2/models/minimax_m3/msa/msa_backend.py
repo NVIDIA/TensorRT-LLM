@@ -1156,6 +1156,11 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
         if batch <= 0 or total_q <= 0:
             return
         if self._msa_kv_update_inputs_pending is not None:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "MiniMax-M3 MSA: the deferred KV-update inputs of a context step were first read under CUDA "
+                    "graph capture, which would record copies from per-step host buffers"
+                )
             self._stage_kv_update_inputs(*self._msa_kv_update_inputs_pending)
         page = int(self.kv_cache_manager.tokens_per_block)
         n_valid_buf = (
@@ -1595,8 +1600,12 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
             self._msa_fields_ready = True
             return
 
+        # Only an eager outer forward may defer: on_update_kv_lens runs on the host before that forward's
+        # body. A CUDA graph metadata (is_cuda_graph) records on_update_kv_lens into the graph, and a replay
+        # runs no host code, so its step stages now.
         if (
             self.msa_policy.lazy_context_kv_update_inputs
+            and not self.is_cuda_graph
             and int(self.num_contexts or 0) == batch_size
         ):
             self._msa_kv_update_inputs_pending = (

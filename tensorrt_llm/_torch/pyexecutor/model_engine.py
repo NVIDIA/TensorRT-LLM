@@ -351,13 +351,14 @@ class ModelEngine:
                 "parallel ranks and cannot be sampled in-graph."
             )
             self.enable_in_graph_sampling = False
+        self._kv_cache_manager_is_v2 = resolved_kv_cache_manager_is_v2(
+            self.llm_args.kv_cache_config,
+            self.max_beam_width,
+        )
         self.enable_overlap_headroom = should_enable_overlap_headroom(
             self.mapping,
             self.llm_args.disable_overlap_scheduler,
-            kv_cache_manager_is_v2=resolved_kv_cache_manager_is_v2(
-                self.llm_args.kv_cache_config,
-                self.max_beam_width,
-            ),
+            kv_cache_manager_is_v2=self._kv_cache_manager_is_v2,
             is_hybrid=declares_recurrent_state(self.model.model_config),
             has_mrope_delta_cache=resolve_mrope_position_deltas_cache(self.model) is not None,
         )
@@ -372,10 +373,7 @@ class ModelEngine:
             has_pp=self.mapping.has_pp(),
             is_hybrid=declares_recurrent_state(self.model.model_config),
             has_mrope_delta_cache=resolve_mrope_position_deltas_cache(self.model) is not None,
-            kv_cache_manager_is_v2=resolved_kv_cache_manager_is_v2(
-                self.llm_args.kv_cache_config,
-                self.max_beam_width,
-            ),
+            kv_cache_manager_is_v2=self._kv_cache_manager_is_v2,
         )
         from .scheduler.gen_preemption import headroom_for_args
 
@@ -557,10 +555,11 @@ class ModelEngine:
         self._lora_model: torch.nn.Module | None = None
         self._warmup_timer = _WarmupTimer(self.mapping.rank)
 
-        self._runner = self._initialize_runner(runner_cls)
+        runner = self._initialize_runner(runner_cls)
         # The warmup's pure-generation batch follows the forward cap: a
         # resident-seat worker never steps more generation requests than that.
-        self._runner.decode_forward_cap = self.decode_forward_cap
+        runner.decode_forward_cap = self.decode_forward_cap
+        self._runner = runner
 
         layer_quant_mode = self.model.model_config.quant_config.layer_quant_mode
         if layer_quant_mode.has_fp4_kv_cache():
@@ -570,7 +569,7 @@ class ModelEngine:
         else:
             self.kv_cache_dtype_byte_size = 2
 
-    def _initialize_runner(self, runner_cls: type[ModelRunner]) -> ModelRunner:
+    def _initialize_runner(self, runner_cls: type[ModelRunner]) -> DecoderRunner:
         assert self._model_caller is not None
         if issubclass(runner_cls, EncoderDecoderRunner):
             return self._initialize_encoder_decoder_runner(runner_cls)

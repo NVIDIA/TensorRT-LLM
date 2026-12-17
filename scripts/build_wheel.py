@@ -922,10 +922,21 @@ def install_msa_prebuilt_modules(build_dir: Path, lib_dir: Path) -> None:
     A build that targets SM107 (msa_prefill_bf16x_prebuilt.txt, written at
     configure time, reads ON) must carry every sparse-prefill module: a missing
     one raises instead of shipping a wheel whose context path silently loses it.
+    As for the modeling_v2 libraries, a configure-time marker
+    (msa_fmha_sm100_built.txt) decides what is installed: a configure that
+    does not build the modules installs none, even when the build directory
+    still holds the modules of an earlier configure, and the modules an
+    earlier build installed are removed.
     """
-    msa_out = build_dir / "tensorrt_llm/modeling_v2/minimax_m3/msa_aot/msa_fmha_sm100"
+    msa_aot_dir = build_dir / "tensorrt_llm/modeling_v2/minimax_m3/msa_aot"
+    msa_out = msa_aot_dir / "msa_fmha_sm100"
     marker = build_dir / "msa_prefill_bf16x_prebuilt.txt"
     required = marker.is_file() and marker.read_text().strip() == "ON"
+    built_marker = msa_aot_dir / "msa_fmha_sm100_built.txt"
+    built = built_marker.is_file() and built_marker.read_text().strip() == "ON"
+    target = lib_dir / "msa_fmha_sm100"
+    if target.exists():
+        rmtree(target)
     if required:
         missing = [
             name for name in MSA_PREFILL_BF16X_MODULES
@@ -936,10 +947,7 @@ def install_msa_prebuilt_modules(build_dir: Path, lib_dir: Path) -> None:
                 "This build targets SM107 but the MiniMax-M3.1 sparse-prefill "
                 f"modules {missing} are missing from {msa_out / 'prefill_bf16x'}."
             )
-    target = lib_dir / "msa_fmha_sm100"
-    if target.exists():
-        rmtree(target)
-    if msa_out.is_dir():
+    if built and msa_out.is_dir():
         copytree(msa_out, target)
         print(
             f"Installed the MSA prebuilt modules from {msa_out} into {target}")

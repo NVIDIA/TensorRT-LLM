@@ -352,6 +352,10 @@ def test_skew_check_is_skipped_outside_a_repo(warn_on_build_skew, monkeypatch, c
             "tensorrt_llm/_torch/modeling_v2/models/minimax_m3/m31_tuning/sm107/tp2/autotuner_cache.bin",
             False,
         ),
+        (
+            "tensorrt_llm/_torch/modeling_v2/models/minimax_m3/kernels/megamoe/fork/replicas/megamoe_replicas_v4.json",
+            True,
+        ),
     ],
 )
 def test_m31_tactic_pins_are_source_owned(filename, skipped):

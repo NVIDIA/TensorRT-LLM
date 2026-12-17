@@ -154,10 +154,41 @@ def test_folded_votes_fail_the_same_requests(errors, timeouts):
         assert folded[rank][1] == ["int64"] + (["pickled"] if any(errors) else [])
 
 
+@pytest.mark.parametrize("retiring", [(False, False), (False, True)], ids=["none", "one_rank"])
+def test_folded_votes_keep_the_fleet_retiring_flag(retiring):
+    """Stock: every error vote refreshes the fleet-wide retiring-receive flag. Folded: every
+    rank-state exchange does, also when no rank has an error request."""
+
+    def run(folded):
+        dist = _Lockstep()
+
+        def rank_fn(rank):
+            coord = _coordinator(dist.for_rank(rank), [_req(10 * rank + 1)], folded)
+            coord._fleet_has_retiring_gen_receives = not any(retiring)  # stale
+            if retiring[rank]:
+                coord._retiring_gen_receives = {10 * rank + 1: object()}
+            coord.handle_errors_synced()
+            if folded:
+                flags = coord.rank_state_vote_flags()
+                rows = dist.for_rank(rank).tp_allgather_int64([7, *flags])
+                coord.apply_rank_state_votes([list(r[1:]) for r in rows.tolist()])
+            return coord.has_retiring_gen_receives, list(dist.calls[rank])
+
+        return _run(rank_fn)
+
+    stock = run(False)
+    folded = run(True)
+    for rank in (0, 1):
+        assert stock[rank][0] is any(retiring)
+        assert folded[rank][0] is any(retiring)
+        # The flag rides on the rank-state row: no pickled error vote.
+        assert folded[rank][1] == ["int64"]
+
+
 def test_noop_coordinator_votes_nothing():
     coord = NoopDisaggCoordinator()
-    assert coord.rank_state_vote_flags() == [0, 0]
-    coord.apply_rank_state_votes([[1, 1]])
+    assert coord.rank_state_vote_flags() == [0, 0, 0]
+    coord.apply_rank_state_votes([[1, 1, 1]])
 
 
 def test_publication_moves_out_of_the_poll(monkeypatch):

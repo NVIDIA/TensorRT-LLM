@@ -32,7 +32,7 @@ import pytest
 
 from tensorrt_llm._torch.pyexecutor.adp_iter_stats import ADPIterStatsBuffer
 from tensorrt_llm._torch.pyexecutor.iteration_stats import IterationStatsRecord
-from tensorrt_llm._torch.pyexecutor.py_executor import BatchState, PyExecutor
+from tensorrt_llm._torch.pyexecutor.py_executor import BatchState, PyExecutor, _AdpFanoutWorker
 from tensorrt_llm._torch.pyexecutor.scheduler import FCFSWaitingQueue
 from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import RankState
 from tensorrt_llm.bindings.executor import InflightBatchingStats, IterationStats
@@ -551,3 +551,19 @@ def test_zero_duration_row_does_not_repeat_the_latest_kv_iteration_stats():
         gpu_forward_time_ms=0.0,
         is_queue_snapshot=True,
     )
+
+
+def test_fanout_worker_stop_runs_queued_exports_and_joins_its_thread():
+    worker = _AdpFanoutWorker()
+    release = threading.Event()
+    ran = []
+    worker.submit(lambda: (release.wait(5.0), ran.append(1)))
+    worker.submit(lambda: ran.append(2))
+    release.set()
+    assert worker.stop()
+    assert ran == [1, 2]
+    assert not worker._thread.is_alive()
+    # An export submitted after stop runs at once, so drain never waits on it.
+    worker.submit(lambda: ran.append(3))
+    worker.drain()
+    assert ran == [1, 2, 3]

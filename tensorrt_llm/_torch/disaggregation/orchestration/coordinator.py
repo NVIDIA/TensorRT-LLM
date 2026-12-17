@@ -825,11 +825,6 @@ class DisaggTransferCoordinator:
         """
         if not admitted:
             return
-        # Receives may start now (every rank admits the same requests): the transceiver runs its full status rounds
-        # again until one shows no receive on any rank.
-        note_admission = getattr(self._transceiver, "note_gen_admission", None)
-        if note_admission is not None:
-            note_admission()
         if defer and self._is_kv_manager_v2 and uses_async_gen_transfer():
             self._effects.prepare_gen_resources(admitted)
             self._emit_admission_diagnostics(admitted)
@@ -1866,12 +1861,22 @@ class DisaggTransferCoordinator:
         self._votes_on_rank_state = True
 
     def rank_state_vote_flags(self) -> List[int]:
-        """``[has error requests, has timed-out requests]`` for the rank-state exchange."""
+        """The flags this rank sends on the rank-state exchange.
+
+        ``[has error requests, has timed-out requests, has retiring
+        generation receives]``. The last flag keeps
+        ``has_retiring_gen_receives`` fleet-wide on every exchange, as the
+        error vote does when it runs.
+        """
         has_errors = any(
             req.state == LlmRequestState.DISAGG_TRANS_ERROR
             for req in self._registry.active_requests()
         )
-        return [int(has_errors), int(bool(self._pending_timed_out_requests))]
+        return [
+            int(has_errors),
+            int(bool(self._pending_timed_out_requests)),
+            int(bool(self._retiring_gen_receives)),
+        ]
 
     def apply_rank_state_votes(self, rows: List[List[int]]) -> None:
         """Act on every rank's ``rank_state_vote_flags``, gathered in ``rows``.
@@ -1879,6 +1884,7 @@ class DisaggTransferCoordinator:
         Timeouts first: their vote used to close the previous iteration, ahead
         of the error vote at the head of this one.
         """
+        self._fleet_has_retiring_gen_receives = any(row[2] for row in rows)
         if any(row[1] for row in rows):
             timed_out = self._pending_timed_out_requests
             self._pending_timed_out_requests = []
@@ -2271,7 +2277,7 @@ class NoopDisaggCoordinator(DisaggTransferCoordinator):
         return None
 
     def rank_state_vote_flags(self) -> List[int]:
-        return [0, 0]
+        return [0, 0, 0]
 
     def apply_rank_state_votes(self, rows: List[List[int]]) -> None:
         return None

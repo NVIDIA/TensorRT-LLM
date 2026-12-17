@@ -7254,10 +7254,14 @@ class KVCacheManagerV2(BaseResourceManager):
         Setting an active cache's stream makes the new stream wait for the old
         one, so the forward pass stays ordered behind the allocation.
         """
+        self._adopt_allocation_stream_ids(
+            [req.py_request_id for req in scheduled_batch.context_requests]
+        )
+
+    def _adopt_allocation_stream_ids(self, request_ids: Iterable[int]) -> None:
+        """Adopt the side-stream caches of ``request_ids``; see `_adopt_allocation_stream`."""
         adopted = [
-            req.py_request_id
-            for req in scheduled_batch.context_requests
-            if req.py_request_id in self._on_allocation_stream
+            request_id for request_id in request_ids if request_id in self._on_allocation_stream
         ]
         if not adopted:
             return
@@ -7291,10 +7295,7 @@ class KVCacheManagerV2(BaseResourceManager):
             blockers.append("prefix_reservations")
         if self.connector_loads_prefix_async() is not True:
             blockers.append("sync_loads")
-        # A connector manager without this answer (an older or substitute implementation)
-        # cannot be shown to qualify.
-        owner_local = getattr(connector, "queries_are_owner_local", None)
-        if not callable(owner_local) or owner_local() is not True:
+        if not connector.queries_are_owner_local():
             blockers.append("leader_broadcast_query")
         return blockers
 
@@ -7313,7 +7314,8 @@ class KVCacheManagerV2(BaseResourceManager):
         """
         connector = self.kv_connector_manager
         if (
-            not req.is_first_context_chunk
+            connector is None
+            or not req.is_first_context_chunk
             or req.py_connector_allocation_reported
             or not self._connector_may_serve(req)
             or not connector.should_add_sequence(req)

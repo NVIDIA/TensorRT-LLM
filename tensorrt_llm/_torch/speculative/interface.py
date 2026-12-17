@@ -1189,6 +1189,11 @@ class SpecMetadata:
     # the reason _sampling_params_signature is one: the graph views share the tensor.
     _logprob_state: list = field(default_factory=lambda: [None, None],
                                  repr=False)
+    # Padding-row masks built during one forward, by layout; a dict only while
+    # a padding fill that declares ``padding_mask_memo`` runs the forward.
+    _padding_mask_memo: Optional[dict] = field(default=None,
+                                               init=False,
+                                               repr=False)
     # Describe what the sampling-parameter buffers currently hold, so a step
     # that reproduces them can skip the refill. Two entries because the two
     # buffer groups depend on different things:

@@ -568,13 +568,11 @@ class DecoderRunner(ScheduledModelRunner):
     @property
     def decode_forward_cap(self) -> int:
         """Generation requests per forward step on a resident-seat worker (0: max_batch_size); set by the engine."""
-        return getattr(getattr(self, "_warmup", None), "decode_forward_cap", 0)
+        return self._warmup.decode_forward_cap
 
     @decode_forward_cap.setter
     def decode_forward_cap(self, value: int) -> None:
-        warmup = getattr(self, "_warmup", None)
-        if warmup is not None:
-            warmup.decode_forward_cap = int(value)
+        self._warmup.decode_forward_cap = int(value)
 
     def input_copy_pending(self) -> bool:
         """Whether the input copy that wait_for_input_copy waits for is known to be still running."""
