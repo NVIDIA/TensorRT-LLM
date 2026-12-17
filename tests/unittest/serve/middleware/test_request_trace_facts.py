@@ -36,6 +36,7 @@ import pytest
 from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
 from starlette.testclient import TestClient
+from test_common.llm_data import llm_models_root
 from test_common.serve.app_factory import AggConfig
 from test_common.serve.fakes import ScriptedOutput, ScriptedStep
 
@@ -610,11 +611,25 @@ def test_disaggregated_hooks_record_facts_and_noop_without_trace():
 # -- aggregated server, through the real handlers ----------------------------------
 
 
+def _harmony_vocab_env() -> tuple[tuple[str, str], ...]:
+    root = llm_models_root()
+    if root is None:
+        return ()
+    vocab = root / "datasets" / "tiktoken_vocab"
+    if not vocab.is_dir():
+        return ()
+    return (
+        ("TIKTOKEN_RS_CACHE_DIR", str(vocab)),
+        ("TIKTOKEN_ENCODINGS_BASE", str(vocab)),
+    )
+
+
 def _server_with_trace(serve_env, model_type="llama"):
     trace_dir = serve_env.tmp_dir / "trace"
-    server = serve_env.build_openai_server(
-        AggConfig(model_type=model_type, env=(("TRTLLM_REQUEST_TRACE_DIR", str(trace_dir)),))
-    )
+    env: tuple[tuple[str, str], ...] = (("TRTLLM_REQUEST_TRACE_DIR", str(trace_dir)),)
+    if model_type == "gpt_oss":
+        env += _harmony_vocab_env()
+    server = serve_env.build_openai_server(AggConfig(model_type=model_type, env=env))
     return server, trace_dir
 
 
@@ -662,8 +677,10 @@ def _two_tokens(finish_reason="stop"):
     ],
 )
 def test_every_aggregated_handler_records_its_engine_request(serve_env, model_type, path, body):
-    reply = _harmony_reply() if model_type == "gpt_oss" else _two_tokens()
+    if model_type == "gpt_oss":
+        pytest.importorskip("openai_harmony")
     server, trace_dir = _server_with_trace(serve_env, model_type=model_type)
+    reply = _harmony_reply() if model_type == "gpt_oss" else _two_tokens()
     if model_type == "gpt_oss":
         assert server.use_harmony
     server.generator.script(reply)

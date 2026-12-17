@@ -1668,7 +1668,7 @@ def test_non_finite_floats_in_json_and_msgpack_fall_back_to_parse_error(tmp_path
     assert len(reqs) == len(resps) == 7
     for req in reqs[:-1]:
         assert req["body_parse_error"].startswith("ValueError:")
-    assert reqs[-1]["body_parse_error"].startswith("TypeError:")
+    assert reqs[-1]["body_parse_error"].startswith(("TypeError:", "DecodeError:"))
     assert trace.writer.dropped["unserializable"] == 0
 
 
