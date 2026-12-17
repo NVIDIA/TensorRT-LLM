@@ -3757,6 +3757,39 @@ class TestFailedEncodeLeavesNoFiles:
         else:
             assert occupied.is_symlink() and not target.exists()
 
+    @pytest.mark.threadleak(enabled=False)  # offloaded encode uses a worker thread
+    @pytest.mark.asyncio
+    async def test_deleting_a_job_refused_for_an_occupied_path_keeps_that_file(
+        self, tmp_path, monkeypatch, encodes
+    ):
+        from types import SimpleNamespace
+
+        from tensorrt_llm.serve import openai_video_routes
+
+        monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+        monkeypatch.setattr(
+            openai_video_routes,
+            "uuid",
+            SimpleNamespace(uuid4=lambda: SimpleNamespace(hex="fixed")),
+        )
+        occupied = tmp_path / "video_fixed_0.mp4"
+        occupied.write_bytes(b"earlier")
+        client = _create_async_client(self._generator(1))
+        try:
+            resp = await client.post("/v1/videos", json=self._BODY, headers=self._HEADERS)
+            assert resp.status_code == 202, resp.text
+            video_id = resp.json()["id"]
+            assert video_id == "video_fixed"
+            assert await _adrive_job_to_completion(client, video_id) == "failed"
+            deleted = await client.delete(f"/v1/videos/{video_id}")
+            after = await client.get(f"/v1/videos/{video_id}")
+        finally:
+            await client.aclose()
+        assert deleted.status_code == 200 and deleted.json() == {"deleted": True}
+        assert after.status_code == 404
+        assert encodes["calls"] == 0
+        assert occupied.read_bytes() == b"earlier"
+
 
 class TestVideoTimingValidation:
     """Numeric optionals on ``VideoGenerationRequest`` reject zero /

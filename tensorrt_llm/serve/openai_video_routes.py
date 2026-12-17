@@ -147,6 +147,10 @@ def _x264_save_kwargs(request: VideoGenerationRequest) -> dict:
     return dict(x264_preset=request.x264_preset, x264_crf=request.x264_crf)
 
 
+class _OccupiedVideoPathError(FileExistsError):
+    """A request's video output path was taken before its save started; nothing was written."""
+
+
 def _save_video_files(output: "VisualGenOutput", paths_in: list, save_kwargs: dict) -> list:
     """Encode one request's videos to its own new paths; if the save fails, remove what it wrote.
 
@@ -161,7 +165,7 @@ def _save_video_files(output: "VisualGenOutput", paths_in: list, save_kwargs: di
     written = [_video_container(p, fmt)[1] for p in targets]
     occupied = [p for p in written if os.path.lexists(p)]
     if occupied:
-        raise FileExistsError(f"Video output path already exists: {occupied[0]}")
+        raise _OccupiedVideoPathError(f"Video output path already exists: {occupied[0]}")
     try:
         return output.save(paths_in, **save_kwargs)
     except Exception:
@@ -642,6 +646,9 @@ class _VideoRoutesMixin:
                 job.status = "failed"
                 job.completed_at = int(time.time())
                 job.error = str(e)
+                if isinstance(e, _OccupiedVideoPathError):
+                    # The job wrote no file: a DELETE must not take the one at its path.
+                    job.output_paths = []
                 await VIDEO_STORE.upsert(video_id, job)
 
     async def list_videos(self, raw_request: Request) -> Response:
@@ -828,7 +835,8 @@ class _VideoRoutesMixin:
 
             # Delete all generated video files (batch-aware).
             paths_to_delete: list[str] = []
-            if job.output_paths:
+            # An empty list (not None) records a job that wrote no file.
+            if job.output_paths is not None:
                 paths_to_delete.extend(job.output_paths)
             elif job.output_path:
                 paths_to_delete.append(job.output_path)
