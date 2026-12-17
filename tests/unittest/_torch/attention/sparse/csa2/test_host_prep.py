@@ -100,6 +100,28 @@ def test_decode_page_changes_matches_numpy(
         assert actual[1].tobytes() == expected[1].tobytes()
 
 
+def test_decode_page_changes_declines_unaligned_inputs() -> None:
+    native = _require_native()
+    starts, capacities, lengths, versions = _decode_snapshot([1], [0], [6], [0])[3:]
+    rows = np.array([0], dtype=np.int64)
+    inputs = [starts, capacities, lengths, versions, starts, capacities, versions, rows]
+    moved = np.ones(1, dtype=np.bool_)
+    assert native.decode_page_changes(*inputs, 128, 256, 1024, moved) == 1
+    assert not moved[0]
+
+    for index, array in enumerate(inputs):
+        unaligned = np.ndarray(
+            array.shape, array.dtype, buffer=bytearray(array.nbytes + 1), offset=1
+        )
+        unaligned[:] = array
+        assert unaligned.flags.c_contiguous and not unaligned.flags.aligned
+        args = inputs.copy()
+        args[index] = unaligned
+        moved[0] = True
+        assert native.decode_page_changes(*args, 128, 256, 1024, moved) == -1, index
+        assert moved[0]
+
+
 def test_decode_page_changes_declines_excess_capacity() -> None:
     _require_native()
     previous = _decode_snapshot([1], [1017], [1023], [9])

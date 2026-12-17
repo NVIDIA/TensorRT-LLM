@@ -714,6 +714,16 @@ def _make_native_prefix_request(
     return request
 
 
+def test_native_generation_prefix_stops_at_none() -> None:
+    from tensorrt_llm.bindings.internal import gen_host
+
+    first = _make_native_prefix_request(0, 2)
+    requests = [first, None, _make_native_prefix_request(1, 0)]
+    allocate = Mock(return_value=True)
+    assert gen_host.schedule_generation_prefix(requests, 3, None, allocate) == (1, 3, None)
+    allocate.assert_called_once_with(first)
+
+
 def _observe_native_prefix(
     scheduler: KVCacheV2Scheduler, enabled: bool
 ) -> list[tuple[int, int, int | None]]:

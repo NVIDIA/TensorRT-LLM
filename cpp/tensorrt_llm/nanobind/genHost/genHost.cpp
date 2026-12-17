@@ -58,7 +58,7 @@ std::tuple<size_t, int64_t, std::optional<int64_t>> scheduleGenerationPrefix(nb:
     {
         nb::object const item = requests[startIndex + admitted];
         tb::LlmRequest const* request = nullptr;
-        if (!nb::try_cast(item, request, /*convert=*/false) || request->getState() != kGeneration)
+        if (!nb::try_cast(item, request, /*convert=*/false) || request == nullptr || request->getState() != kGeneration)
         {
             break;
         }

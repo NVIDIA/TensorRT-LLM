@@ -124,10 +124,10 @@ int decodePageChanges(I64Array starts, I64Array capacities, I64Array lengths, U6
     {
         return -1;
     }
-    auto const overlaps
-        = [&](auto const& input) { return buffersOverlap(input.data(), input.nbytes(), moved.data(), moved.nbytes()); };
-    if (overlaps(starts) || overlaps(capacities) || overlaps(lengths) || overlaps(versions) || overlaps(oldStarts)
-        || overlaps(oldCapacities) || overlaps(oldVersions) || overlaps(rows))
+    auto const validInput = [&](auto const& input)
+    { return isAligned(input.data()) && !buffersOverlap(input.data(), input.nbytes(), moved.data(), moved.nbytes()); };
+    if (!validInput(starts) || !validInput(capacities) || !validInput(lengths) || !validInput(versions)
+        || !validInput(oldStarts) || !validInput(oldCapacities) || !validInput(oldVersions) || !validInput(rows))
     {
         return -1;
     }
