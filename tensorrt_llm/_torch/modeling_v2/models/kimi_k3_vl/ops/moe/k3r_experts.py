@@ -46,14 +46,13 @@ import torch
 from torch import nn
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
-from tensorrt_llm._torch.modeling_v2.catalog.moe.cute_dsl_nvfp4_experts import (
-    cute_dsl_grouped_gemm_nvfp4_experts,
-)
 from tensorrt_llm._torch.modeling_v2.catalog.moe.moe_sort import moe_sort
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 from tensorrt_llm._torch.modeling_v2.weight_layout.moe.cutedsl import (
-    CuteDslNvfp4LaunchLayout,
-    build_cutedsl_nvfp4_launch_layout,
+    CUTEDSL_FUSED_FC12_NVFP4_ID,
+    CUTEDSL_GROUPED_GEMM_NVFP4_ID,
+    CuteDslNvfp4WeightLayout,
+    build_cutedsl_nvfp4_weight_layout,
 )
 from tensorrt_llm._torch.moe.core.cutedsl.experts.fused_fc12.nvfp4 import FC12_TILE_SIZES
 from tensorrt_llm._torch.moe.core.cutedsl.routing import MoeSortOutputs
@@ -66,6 +65,7 @@ from tensorrt_llm.mapping import Mapping
 from ...common.weights import SF_VEC_SIZE, K3CuteDslNvfp4WeightsSpec, K3Nvfp4Experts
 from ...engine_settings import cutedsl_nvfp4_inter_part
 from ...kernels.k3r_moe.fc12 import fc12_counter_words
+from .cute_dsl_nvfp4_experts import cute_dsl_grouped_gemm_nvfp4_experts
 from .k3_fc12_experts import k3_fc12_experts
 
 
@@ -107,21 +107,21 @@ TILE_TUNER_KEYS = {
 }
 
 
-def k3_expert_launch_layout(
+def k3_expert_weight_layout(
     kernels: str, hidden_size: int, intermediate_size: int, tp_size: int, launch_sm: int
-) -> CuteDslNvfp4LaunchLayout:
-    """Resolve the selected launcher's operand contract from the target geometry."""
+) -> CuteDslNvfp4WeightLayout:
+    """Derive the selected kernel's expected weight layout independently of the loader."""
     if kernels == "CUTEDSL_FC12":
-        impl_id = k3_fc12_experts.impl_id
+        impl_id = CUTEDSL_FUSED_FC12_NVFP4_ID
     elif kernels == "CUTEDSL":
-        impl_id = cute_dsl_grouped_gemm_nvfp4_experts.impl_id
+        impl_id = CUTEDSL_GROUPED_GEMM_NVFP4_ID
     else:
-        raise ValueError(f"Unknown Kimi NVFP4 experts launcher: {kernels!r}")
-    padded_inter = cutedsl_nvfp4_inter_part(
+        raise ValueError(f"Unknown Kimi NVFP4 expert kernels: {kernels!r}")
+    padded_inter_part = cutedsl_nvfp4_inter_part(
         hidden_size, intermediate_size, tp_size, sm=launch_sm, fc12=kernels == "CUTEDSL_FC12"
     )
-    return build_cutedsl_nvfp4_launch_layout(
-        hidden_size, padded_inter, sm=launch_sm, impl_id=impl_id
+    return build_cutedsl_nvfp4_weight_layout(
+        hidden_size, padded_inter_part, sm=launch_sm, impl_id=impl_id
     )
 
 
@@ -243,7 +243,7 @@ class K3RoutedExperts(nn.Module):
             weights_spec=make_weights_spec(
                 hidden_size, intermediate_size, tp_size=mapping.moe_tp_size
             ),
-            expected_layout=k3_expert_launch_layout(
+            expected_layout=k3_expert_weight_layout(
                 kernels, hidden_size, intermediate_size, mapping.moe_tp_size, launch_sm
             ),
             tp_size=mapping.moe_tp_size,
@@ -481,8 +481,8 @@ class K3RoutedExperts(nn.Module):
             TILE_TUNER_KEYS[self.kernels], [runner], runner.get_tuning_config(), inputs
         )
         tile_size = runner.tile_size_of(tactic)
-        if fc12:
-            runner.executed_tile = tile_size
+        # K3 builds a fresh runner per call. Its inner tactics already match these routing tables.
+        runner.executed_tile = tile_size
         if tables is not None and tile_size == tables.tile_size:
             return self._run(
                 *inputs, tile_size=tile_size, sort_tables=tables, zeroed_counters=counters

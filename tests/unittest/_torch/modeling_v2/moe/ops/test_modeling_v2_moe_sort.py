@@ -12,9 +12,11 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.catalog.moe.moe_sort import moe_sort as op
 
-__extra_import_path__ = ["../../../.."]
+__extra_import_path__ = ["~/tests/unittest/_torch/modeling_v2"]
+from _cells import certified_cells  # noqa: E402
 from _validating import certifying, validating  # noqa: E402,F401 — path above; fixture by name
 
 assert torch.cuda.is_available(), "moe_sort requires a CUDA device"
@@ -127,8 +129,25 @@ def _cell_id(cell):
 
 # ── the certified cells ───────────────────────────────────────────────────
 
+_K3 = dict(tokens=16, dist="router", num_experts=896, top_k=16, scales_dtype=torch.float32)
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "kimi_k3_vl/kimi_k3_nvfp4__sm_107__helix8_moeep8": (
+        Cell(
+            why="Kimi helix8 EP8 final rank, 112 local experts and a 128-row tile",
+            spec=dict(_K3, local_expert_offset=784, local_num_experts=112, tile_tokens_dim=128),
+        ),
+    ),
+    "kimi_k3_vl/kimi_k3_nvfp4__sm_107__helix8_moetp2ep4": (
+        Cell(
+            why="Kimi helix8 TP2 EP4 final rank, 224 local experts and a 256-row FC12 tile",
+            spec=dict(_K3, local_expert_offset=672, local_num_experts=224, tile_tokens_dim=256),
+        ),
+    ),
+}
+CELLS = certified_cells(op, TARGET_CELLS)
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[_cell_id(c) for c in op.CELLS])
+
+@pytest.mark.parametrize("cell", CELLS, ids=_cell_id)
 def test_certified_cells(cell, certifying):  # noqa: F811 — pytest resolves the fixture by this name
     certifying(op)
     s = cell.spec

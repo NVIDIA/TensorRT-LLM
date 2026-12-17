@@ -26,7 +26,7 @@ from tensorrt_llm._torch.locality_domain.autotune import LocalityDomainConcurren
 class RoutingTileRunner(TunableRunner):
     """An outer tactic selects the routing tile for the kernels that follow it."""
 
-    # A launcher without an inner runner records the tile it ran at capture.
+    # A per-call runner can fix its own replay tile without constraining later kernels.
     executed_tile: int | None = None
 
     @staticmethod
@@ -38,7 +38,7 @@ class RoutingTileRunner(TunableRunner):
         self,
         inputs: list[torch.Tensor],
         profile: OptimizationProfile,
-        **kwargs,
+        **kwargs: object,
     ) -> list[int]:
         return self._tile_sizes()
 

@@ -23,9 +23,10 @@ import torch
 from torch import nn
 
 from tensorrt_llm._torch.modeling_v2.weight_layout.moe.cutedsl import (
-    CuteDslNvfp4LaunchLayout,
+    CUTEDSL_FUSED_FC12_NVFP4_ID,
+    CuteDslNvfp4WeightLayout,
     assert_cutedsl_nvfp4_weights_match_layout,
-    build_cutedsl_nvfp4_launch_layout,
+    build_cutedsl_nvfp4_weight_layout,
 )
 from tensorrt_llm._torch.moe.core.cutedsl.weights import NvFp4WeightView, pack_nvfp4_fc1_rows
 from tensorrt_llm.logger import logger
@@ -54,28 +55,28 @@ class K3CuteDslNvfp4WeightsSpec:
     sm: int
     impl_id: str
     tp_size: int = 1
-    layout: CuteDslNvfp4LaunchLayout = field(init=False)
+    layout: CuteDslNvfp4WeightLayout = field(init=False)
 
     @property
     def intermediate_size_per_partition(self) -> int:
         return self.intermediate_size // self.tp_size
 
     def __post_init__(self) -> None:
-        padded_intermediate = cutedsl_nvfp4_inter_part(
+        padded_inter_part = cutedsl_nvfp4_inter_part(
             self.hidden_size,
             self.intermediate_size,
             self.tp_size,
             sm=self.sm,
-            fc12=self.impl_id == "trtllm.cutedsl.fused_fc12.nvfp4",
+            fc12=self.impl_id == CUTEDSL_FUSED_FC12_NVFP4_ID,
         )
-        layout = build_cutedsl_nvfp4_launch_layout(
-            self.hidden_size, padded_intermediate, sm=self.sm, impl_id=self.impl_id
+        layout = build_cutedsl_nvfp4_weight_layout(
+            self.hidden_size, padded_inter_part, sm=self.sm, impl_id=self.impl_id
         )
         object.__setattr__(self, "layout", layout)
 
     def entries(self, num_local_experts: int) -> tuple[W, ...]:
         """Physical parameters of the current EP window, with their checkpoint-loader names."""
-        e, h, i = num_local_experts, self.hidden_size, self.layout.inter_part
+        e, h, i = num_local_experts, self.hidden_size, self.layout.padded_inter_part
         return (
             W("w3_w1_weight", (e, 2 * i, h // 16), torch.int64),
             W("w2_weight", (e, h, i // 16), torch.int64),
@@ -112,7 +113,7 @@ class K3CuteDslNvfp4WeightsSpec:
         raw.copy_(ordered, non_blocking=True)
 
     def bind_layer(
-        self, backend: K3Nvfp4Experts, expected: CuteDslNvfp4LaunchLayout
+        self, backend: K3Nvfp4Experts, expected: CuteDslNvfp4WeightLayout
     ) -> NvFp4WeightView:
         """Bind the current Parameter objects after loading or DWDP window changes."""
         start, end = backend.slot_start, backend.slot_end
@@ -213,7 +214,7 @@ class K3Nvfp4Experts(nn.Module):
         *,
         num_experts: int,
         weights_spec: K3CuteDslNvfp4WeightsSpec,
-        expected_layout: CuteDslNvfp4LaunchLayout,
+        expected_layout: CuteDslNvfp4WeightLayout,
         tp_size: int,
         tp_rank: int,
         ep_size: int,

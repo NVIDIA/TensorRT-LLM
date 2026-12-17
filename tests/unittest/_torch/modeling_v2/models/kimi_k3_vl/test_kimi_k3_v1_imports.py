@@ -138,6 +138,10 @@ MOE_KERNELS: Dict[str, Tuple[object, str]] = {
         {"FC12_TILE_SIZES", "fused_fc12_nvfp4_experts"},
         "the fused FC12 launch and its routing tile sizes",
     ),
+    "tensorrt_llm._torch.moe.core.cutedsl.experts.grouped_gemm.nvfp4": (
+        {"grouped_gemm_nvfp4_experts"},
+        "the grouped NVFP4 GEMMs that the Kimi SiTU op calls",
+    ),
     "tensorrt_llm._torch.moe.core.cutedsl.routing": (
         {"MoESortTables", "MoeSortOutputs"},
         "the routing tables consumed by grouped GEMM and FC12",

@@ -9,7 +9,7 @@ scales drawn directly, weight global scales 1, so every weight is exact in FP32)
 ``CUTEDSL`` (SM103 / SM107):
 
 * against an FP32 reference on the same NVFP4 input (the module's own quantization) with the
-  FC1 output requantized to NVFP4 as the kernel does ;
+  FC1 output requantized to NVFP4 as the kernel does;
 * with ``x`` written on another stream and joined through ``input_ready_event``, and chunked
   (``max_chunk_tokens`` below the token count): the plain call's output up to the order of the
   finalize's BF16 scatter-add (:data:`ORDER_ULP`).
@@ -32,17 +32,19 @@ from tensorrt_llm._torch.cute_dsl_utils import (
     IS_CUTLASS_DSL_AVAILABLE,
     IS_CUTLASS_DSL_RUBIN_AVAILABLE,
 )
-from tensorrt_llm._torch.modeling_v2.catalog.moe.cute_dsl_nvfp4_experts import (
-    cute_dsl_grouped_gemm_nvfp4_experts,
-)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.common.weights import (
     K3CuteDslNvfp4WeightsSpec,
+)
+from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.moe.cute_dsl_nvfp4_experts import (
+    cute_dsl_grouped_gemm_nvfp4_experts,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.moe.k3_fc12_experts import (
     k3_fc12_experts,
 )
 from tensorrt_llm._torch.modeling_v2.weight_layout.moe.cutedsl import (
-    build_cutedsl_nvfp4_launch_layout,
+    CUTEDSL_FUSED_FC12_NVFP4_ID,
+    CUTEDSL_GROUPED_GEMM_NVFP4_ID,
+    build_cutedsl_nvfp4_weight_layout,
 )
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.mapping import Mapping
@@ -176,9 +178,9 @@ def _family(kernels: str = "CUTEDSL", max_chunk_tokens: int = 8192, **fc12) -> t
             K3CuteDslNvfp4WeightsSpec,
             sm=get_sm_version(),
             impl_id=(
-                k3_fc12_experts.impl_id
+                CUTEDSL_FUSED_FC12_NVFP4_ID
                 if kernels == "CUTEDSL_FC12"
-                else cute_dsl_grouped_gemm_nvfp4_experts.impl_id
+                else CUTEDSL_GROUPED_GEMM_NVFP4_ID
             ),
         ),
         num_experts=NUM_EXPERTS,
@@ -234,33 +236,25 @@ def test_cutedsl_against_fp32_reference(num_tokens):
 ORDER_ULP, ORDER_RMS_ULP = 8, 2
 
 
-def test_cutedsl_packed_state_restore_first_forward() -> None:
-    """The first grouped launch reads the restored packed tensors without another post-load."""
-    layer = _Layer(1, seed=43)
+def test_cutedsl_first_forward_after_restore_and_dwdp_rebind() -> None:
+    """Each change to the live weights must be visible on the very next grouped launch."""
+    from tensorrt_llm._torch.modules.dwdp.weight_manager import DWDPWeightManager
+
+    layer = _Layer(1, seed=7)
     source = _family()
     layer.load(source)
     state = source.state_dict()
     reference = layer.reference(source, cute_dsl_grouped_gemm_nvfp4_experts)
-    for assign in (False, True):
-        restored = _family()
-        restored.load_state_dict(state, assign=assign)
-        assert_within_ulp(_forward(restored, layer), reference, 32, 4)
-
-    # Install a different set of live Parameters before replacing them with the real weights.
-    restored.load_state_dict({k: torch.ones_like(v) for k, v in state.items()}, assign=True)
-    restored.post_load_weights()
-    restored.load_state_dict(state, assign=True)
-    assert_within_ulp(_forward(restored, layer), reference, 32, 4)
-
-
-def test_cutedsl_forward_uses_rebound_dwdp_parameters():
-    """Run the grouped kernels on the alpha and storage installed across two DWDP waits."""
-    from tensorrt_llm._torch.modules.dwdp.weight_manager import DWDPWeightManager
-
-    layer = _Layer(1, seed=7)
     module = _family()
-    layer.load(module)
+    module.load_state_dict(state)
+    assert_within_ulp(_forward(module, layer), reference, 32, 4)
+
+    # A stale binding would read the cleared copy after assign=True replaces the Parameters.
+    for parameter in module.parameters():
+        parameter.zero_()
+    module.load_state_dict(state, assign=True)
     plain = _forward(module, layer)
+    assert_within_ulp(plain, reference, 32, 4)
     assert plain.count_nonzero() > 0
 
     backend = module.backend
@@ -379,33 +373,27 @@ def test_fc12_prezero_cuda_graph_replay() -> None:
 
 
 @needs_fc12
-@pytest.mark.parametrize("mixed", [True, False], ids=["mixed", "chunks"])
 @torch.inference_mode()
-def test_fc12_capture_replays_experts(monkeypatch, mixed):
-    """Replay every MMA choice, including an independent 256-tile call after a 128-tile chunk."""
+def test_fc12_capture_replays_experts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two chunks tune different routing tiles; a standalone launch keeps its own tile."""
+    from itertools import product
+
     from tensorrt_llm._torch.autotuner import AutoTuner
 
-    tiles = [128] if mixed else [128, 256, 128]
-    num_tokens = 2 if mixed else 3
+    tiles = (256, 128)
+    num_tokens = len(tiles) + 1
     layer = _Layer(num_tokens, seed=150)
     module = _family("CUTEDSL_FC12", max_chunk_tokens=1)
     layer.load(module)
     expected = layer.reference(module, k3_fc12_experts)
     x, sf = module.quantize_input(layer.x)
-    logits = _token_logits(num_tokens)
-    full_rows = len(tiles)
-    chunk_input = kx.Fp4QuantizedTensor(x[:full_rows], sf[:full_rows], is_sf_swizzled=False)
+    logits = _token_logits(len(tiles))
+    chunk_input = kx.Fp4QuantizedTensor(x[:-1], sf[:-1], is_sf_swizzled=False)
+    ids, scales = layer.ids[-1:], layer.weights[-1:]
+    tables = kx.MoeSortOutputs(*kx.moe_sort(ids, scales, NUM_EXPERTS, TOP_K, 0, NUM_EXPERTS, 256))
 
-    if mixed:
-        ids, scales = layer.ids[-1:], layer.weights[-1:]
-        tables = kx.MoeSortOutputs(
-            *kx.moe_sort(ids, scales, NUM_EXPERTS, TOP_K, 0, NUM_EXPERTS, 256)
-        )
-
-    def run():
-        chunks = module(chunk_input, logits[:full_rows], route=layer.route)
-        if not mixed:
-            return chunks
+    def run() -> torch.Tensor:
+        chunks = module(chunk_input, logits, route=layer.route)
         standalone = k3_fc12_experts(
             x[-1:],
             sf[-1:],
@@ -413,7 +401,7 @@ def test_fc12_capture_replays_experts(monkeypatch, mixed):
             module.backend.fc2_input_scale,
             tables,
             scales,
-            torch.empty_like(chunks),
+            torch.empty_like(chunks[:1]),
             num_experts=NUM_EXPERTS,
             tile_size=256,
             ep_size=1,
@@ -439,11 +427,18 @@ def test_fc12_capture_replays_experts(monkeypatch, mixed):
     with tuner.capture() as capture:
         got = run()
     assert_within_ulp(got, expected, 32, 4)
-    combinations = list(capture)
-    # The fixture's FC1 and FC2 support MMA N=128 and 256 at both routing tiles.
-    assert len(combinations) == 2**num_tokens
-    for combination in combinations:
-        with tuner.replay(combination):
+    # Check all legal combinations, then exercise both MMA widths at every position.
+    by_width = {}
+    for combination in capture:
+        (_, tile_a), (_, a), (_, tile_b), (_, b), (_, standalone) = combination
+        assert (tile_a, tile_b) == tiles
+        assert (a[0][0], b[0][0], standalone[0][0]) == (*tiles, 256)
+        widths = (a[0][1], b[0][1], standalone[0][1])
+        assert widths not in by_width
+        by_width[widths] = combination
+    assert set(by_width) == set(product((128, 256), repeat=num_tokens))
+    for widths in ((128, 256, 128), (256, 128, 256)):
+        with tuner.replay(by_width[widths]):
             got = run()
         for row, want in zip(got, expected, strict=True):
             assert_within_ulp(row.view(1, -1), want.view(1, -1), 32, 4)
@@ -481,7 +476,9 @@ def test_fc12_helix8_expert_window(cell):
     gate, up = (_rand_nvfp4(inter, h, gen) for _ in range(2))
     down = _rand_nvfp4(h, inter, gen)
     op = k3_fc12_experts
-    layout = build_cutedsl_nvfp4_launch_layout(h, inter, sm=107, impl_id=op.impl_id)
+    layout = build_cutedsl_nvfp4_weight_layout(
+        h, inter, sm=107, impl_id=CUTEDSL_FUSED_FC12_NVFP4_ID
+    )
     fc1, sf1, _ = layout.apply_fc1(torch.cat((up[0], gate[0])), torch.cat((up[1], gate[1])))
     fc2, sf2, _ = layout.apply_fc2(down[0], down[1])
 

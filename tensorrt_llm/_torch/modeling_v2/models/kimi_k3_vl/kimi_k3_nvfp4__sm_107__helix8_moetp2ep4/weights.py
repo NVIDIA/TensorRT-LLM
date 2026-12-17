@@ -34,6 +34,7 @@ import torch
 from safetensors import safe_open
 from torch import nn
 
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.cutedsl import CUTEDSL_FUSED_FC12_NVFP4_ID
 from tensorrt_llm._utils import is_sm_100f
 from tensorrt_llm.logger import logger
 
@@ -42,9 +43,7 @@ from ..common.weight_io import run_concurrently, text_model_weights
 from ..common.weights import K3CuteDslNvfp4WeightsSpec
 from ..ops.gemm.sm107_linear import Bf16Linear, Fp8BlockScaleLinear, shard_range
 
-moe_weights_spec = partial(
-    K3CuteDslNvfp4WeightsSpec, sm=107, impl_id="trtllm.cutedsl.fused_fc12.nvfp4"
-)
+moe_weights_spec = partial(K3CuteDslNvfp4WeightsSpec, sm=107, impl_id=CUTEDSL_FUSED_FC12_NVFP4_ID)
 
 _KIMI_K3_MLA_DERIVED_PARAM_SUFFIXES = (
     ".self_attn.mixer.k_b_proj_trans",

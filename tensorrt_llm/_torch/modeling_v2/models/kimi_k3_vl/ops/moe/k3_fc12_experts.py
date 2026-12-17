@@ -17,14 +17,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from functools import partial
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell
-from tensorrt_llm._torch.modeling_v2.catalog.moe.cute_dsl_nvfp4_experts import (
-    CuteDslNvfp4SituExperts,
-)
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.cutedsl import CUTEDSL_FUSED_FC12_NVFP4_ID
 from tensorrt_llm._torch.moe.core.cutedsl.experts.fused_fc12.nvfp4 import (
     FC12_TILE_SIZES,
     fused_fc12_nvfp4_experts,
@@ -32,9 +31,10 @@ from tensorrt_llm._torch.moe.core.cutedsl.experts.fused_fc12.nvfp4 import (
 from tensorrt_llm._torch.moe.core.cutedsl.routing import MoeSortOutputs
 from tensorrt_llm._torch.moe.core.cutedsl.weights import NvFp4WeightView
 
+from .cute_dsl_nvfp4_experts import situ_experts_reference, validate_situ_expert_inputs
 
-class K3Fc12Experts(CuteDslNvfp4SituExperts):
-    impl_id = "trtllm.cutedsl.fused_fc12.nvfp4"
+
+class K3Fc12Experts(OpWrapper):
     ARCHS = frozenset({Arch.SM_107})
     CELLS = (
         Cell(why="one decode row, prezeroed output and counters", spec=dict(tokens=1)),
@@ -73,7 +73,7 @@ class K3Fc12Experts(CuteDslNvfp4SituExperts):
         assert tile_size in FC12_TILE_SIZES
         assert output.shape[1] % 256 == 0, "FC12 FC1 K must be divisible by 256"
         assert weights.w3_w1_weight.shape[1] % 512 == 0, "FC12 FC2 K must be divisible by 256"
-        super().is_valid(
+        validate_situ_expert_inputs(
             x,
             x_sf,
             weights,
@@ -84,12 +84,28 @@ class K3Fc12Experts(CuteDslNvfp4SituExperts):
             num_experts=num_experts,
             tile_size=tile_size,
             use_rubin=True,
+            impl_id=CUTEDSL_FUSED_FC12_NVFP4_ID,
         )
         if zeroed_counters is not None:
             # The runner allocates its own counters if this buffer is too short.
             assert zeroed_counters.device == output.device
             assert zeroed_counters.dtype == torch.int32
             assert zeroed_counters.ndim == 1 and zeroed_counters.is_contiguous()
+
+    def reference(
+        self,
+        x: torch.Tensor,
+        ids: torch.Tensor,
+        scales: torch.Tensor,
+        gate_up_down: Iterable[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+        fc2_input_scale: float,
+        situ_beta: float,
+        situ_linear_beta: float,
+        slot_start: int = 0,
+    ) -> torch.Tensor:
+        return situ_experts_reference(
+            x, ids, scales, gate_up_down, fc2_input_scale, situ_beta, situ_linear_beta, slot_start
+        )
 
     def __call__(
         self,

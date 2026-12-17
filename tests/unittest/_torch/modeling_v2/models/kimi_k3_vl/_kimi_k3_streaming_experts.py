@@ -19,56 +19,50 @@ from importlib import import_module
 from pathlib import Path
 
 import torch
-from safetensors.torch import save_file
 from torch import nn
 
 from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.common.weights import K3Nvfp4Experts
 from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.moe.k3r_experts import (
-    k3_expert_launch_layout,
+    k3_expert_weight_layout,
 )
 from tensorrt_llm._torch.modeling_v2.weight_layout.moe.registry import build_moe_weight_layout
-from tensorrt_llm._torch.models.checkpoints.hf.weight_loader import HfWeightLoader
-from tensorrt_llm.models.modeling_utils import QuantConfig
-from tensorrt_llm.quantization import QuantAlgo
 
 _HIDDEN = 256
 _K3 = "tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl"
 
 
 def _layer(
-    target: str,
-    tp: int,
-    ep: int,
-    num_experts: int = 8,
+    target: str = "tp1",
+    tp: int = 1,
+    ep: int = 1,
     *,
-    hidden: int = _HIDDEN,
-    tp_rank: int | None = None,
+    num_experts: int = 1,
+    tp_rank: int = 0,
 ) -> K3Nvfp4Experts:
     weights = import_module(f"{_K3}.kimi_k3_nvfp4__sm_107__{target}.weights")
     # The last TP2 shard needs both FC1 halves and the FC2 block-scale bytes padded.
     kernels = "CUTEDSL" if target == "tp1" else "CUTEDSL_FC12"
     intermediate = 448 if tp == 2 else (128 if target == "tp1" else 256)
-    spec = weights.moe_weights_spec(hidden, intermediate, tp_size=tp)
     layer = K3Nvfp4Experts(
         num_experts=num_experts,
         tp_size=tp,
-        tp_rank=tp - 1 if tp_rank is None else tp_rank,
+        tp_rank=tp_rank,
         ep_size=ep,
         ep_rank=ep - 1,
-        weights_spec=spec,
-        expected_layout=k3_expert_launch_layout(kernels, hidden, intermediate, tp, 107),
+        weights_spec=weights.moe_weights_spec(_HIDDEN, intermediate, tp_size=tp),
+        expected_layout=k3_expert_weight_layout(kernels, _HIDDEN, intermediate, tp, 107),
     )
     layer.create_weights()
     return layer
 
 
-def _checkpoint(expert: int, intermediate: int, hidden: int = _HIDDEN) -> dict[str, torch.Tensor]:
+def _checkpoint(expert: int, intermediate: int) -> dict[str, torch.Tensor]:
     generator = torch.Generator().manual_seed(1107 + expert)
     result = {}
     for proj, n, k in (
-        ("w1", intermediate, hidden),
-        ("w3", intermediate, hidden),
-        ("w2", hidden, intermediate),
+        ("w1", intermediate, _HIDDEN),
+        ("w3", intermediate, _HIDDEN),
+        ("w2", _HIDDEN, intermediate),
     ):
         result[f"{proj}_weight"] = torch.randint(
             0, 256, (n, k // 2), dtype=torch.uint8, generator=generator
@@ -85,14 +79,15 @@ def _checkpoint(expert: int, intermediate: int, hidden: int = _HIDDEN) -> dict[s
     return result
 
 
-def _stream(
-    target: str,
-    layer: K3Nvfp4Experts,
-    directory: Path,
-    *,
-    checkpoint: list[dict[str, torch.Tensor]] | None = None,
-) -> list[dict[str, torch.Tensor]]:
+def _stream(target: str, layer: K3Nvfp4Experts, directory: Path) -> list[dict[str, torch.Tensor]]:
     """Use the target's indexed safetensors loader, finalizing on its last local expert."""
+    from safetensors.torch import save_file
+
+    from tensorrt_llm._torch.models.checkpoints.hf.weight_loader import HfWeightLoader
+    from tensorrt_llm.mapping import Mapping
+    from tensorrt_llm.models.modeling_utils import QuantConfig
+    from tensorrt_llm.quantization import QuantAlgo
+
     package = f"{_K3}.kimi_k3_nvfp4__sm_107__{target}"
     weights_io = import_module(f"{package}.weights")
     modeling = import_module(f"{package}.modeling")
@@ -107,26 +102,20 @@ def _stream(
         QuantConfig(quant_algo=QuantAlgo.NVFP4, group_size=16)
     )
     base = "model.layers.0.block_sparse_moe.experts"
-    per_slot = (
-        checkpoint
-        if checkpoint is not None
-        else [
-            _checkpoint(e, layer.intermediate_size_per_partition * layer.tp_size, layer.hidden_size)
-            for e in moe.local_expert_ids
-        ]
-    )
+    per_slot = [_checkpoint(e, layer.weights_spec.intermediate_size) for e in moe.local_expert_ids]
     tensors = {
         f"{base}.{expert}.{name.replace('_', '.', 1)}": value
         for expert, parts in zip(moe.local_expert_ids, per_slot, strict=True)
         for name, value in parts.items()
     }
-    directory.mkdir(exist_ok=True)
     filename = "model.safetensors"
     save_file(tensors, directory / filename)
+    (directory / "config.json").write_text(json.dumps({"model_type": "kimi_k3"}))
     (directory / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": dict.fromkeys(tensors, filename)})
     )
-    source = HfWeightLoader()._load_lazy_safetensors(str(directory))
+    source = HfWeightLoader().load_weights(str(directory), Mapping())
+    assert getattr(source, "checkpoint_dir", None) == str(directory)
     weights_io.KimiK3DefaultTextWeights._load_expert_slices(moe, source, [(0, moe, base)])
     return per_slot
 
@@ -134,7 +123,7 @@ def _stream(
 def check_streaming_expert_bytes(
     target: str, tp: int, ep: int, impl: str, tmp_path: Path, *, tp_rank: int = 0
 ) -> None:
-    layer = _layer(target, tp, ep, tp_rank=tp_rank)
+    layer = _layer(target, tp, ep, num_experts=8, tp_rank=tp_rank)
     assert layer.weights_spec.impl_id == impl
     assert layer.weights_spec.sm == 107
     assert {n: (t.shape, t.dtype) for n, t in layer.named_parameters()} == {

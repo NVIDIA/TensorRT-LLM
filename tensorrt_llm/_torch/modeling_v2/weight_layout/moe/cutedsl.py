@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, replace
+from typing import Final
 
 import torch
 
@@ -41,6 +42,9 @@ from .spec import (
     _LayoutParams,
     _transform,
 )
+
+CUTEDSL_GROUPED_GEMM_NVFP4_ID: Final = "trtllm.cutedsl.grouped_gemm.nvfp4"
+CUTEDSL_FUSED_FC12_NVFP4_ID: Final = "trtllm.cutedsl.fused_fc12.nvfp4"
 
 
 def _cutedsl_bf16(params: _LayoutParams) -> MoEWeightLayout:
@@ -86,42 +90,46 @@ def _cutedsl_nvfp4(params: _LayoutParams) -> MoEWeightLayout:
 
 
 @dataclass(frozen=True, kw_only=True)
-class CuteDslNvfp4LaunchLayout(MoEWeightLayout):
-    """The producer's packing recipe and the local widths presented to the kernels."""
+class CuteDslNvfp4WeightLayout(MoEWeightLayout):
+    """Packing recipe and rank-local dimensions of NVFP4 expert weights and block scales."""
 
     hidden_size: int
-    inter_part: int
+    padded_inter_part: int
 
     def to_dict(self) -> dict[str, object]:
-        return {**super().to_dict(), "launch_shape": [self.hidden_size, self.inter_part]}
+        return {**super().to_dict(), "launch_shape": [self.hidden_size, self.padded_inter_part]}
 
 
-def build_cutedsl_nvfp4_launch_layout(
-    hidden_size: int, inter_part: int, *, sm: int, impl_id: str
-) -> CuteDslNvfp4LaunchLayout:
-    """Describe the rank-local gated NVFP4 operands after any loader padding."""
+def build_cutedsl_nvfp4_weight_layout(
+    hidden_size: int, padded_inter_part: int, *, sm: int, impl_id: str
+) -> CuteDslNvfp4WeightLayout:
+    """Describe gated NVFP4 weights after the loader pads each local FC1 half."""
     from .registry import build_moe_weight_layout
 
-    if impl_id not in ("trtllm.cutedsl.grouped_gemm.nvfp4", "trtllm.cutedsl.fused_fc12.nvfp4"):
+    if impl_id not in (CUTEDSL_GROUPED_GEMM_NVFP4_ID, CUTEDSL_FUSED_FC12_NVFP4_ID):
         raise ValueError(f"Unsupported CuTe DSL NVFP4 experts implementation {impl_id!r}")
     if sm not in (100, 103, 107):
         raise ValueError(f"Unsupported CuTe DSL NVFP4 architecture SM{sm}")
-    recipe = build_moe_weight_layout(impl_id, hidden_size=hidden_size, inter_part=inter_part, sm=sm)
-    if hidden_size % recipe.alignments.fc2_n or inter_part % recipe.alignments.fc2_k:
-        raise ValueError(f"NVFP4 launch widths ({hidden_size}, {inter_part}) are not aligned")
-    return CuteDslNvfp4LaunchLayout(
+    recipe = build_moe_weight_layout(
+        impl_id, hidden_size=hidden_size, inter_part=padded_inter_part, sm=sm
+    )
+    if hidden_size % recipe.alignments.fc2_n or padded_inter_part % recipe.alignments.fc2_k:
+        raise ValueError(
+            f"NVFP4 weight widths ({hidden_size}, {padded_inter_part}) are not aligned"
+        )
+    return CuteDslNvfp4WeightLayout(
         **{f.name: getattr(recipe, f.name) for f in fields(MoEWeightLayout)},
         hidden_size=hidden_size,
-        inter_part=inter_part,
+        padded_inter_part=padded_inter_part,
     )
 
 
 def assert_cutedsl_nvfp4_weights_match_layout(
-    weights: NvFp4WeightView, expected: CuteDslNvfp4LaunchLayout
+    weights: NvFp4WeightView, expected: CuteDslNvfp4WeightLayout
 ) -> None:
-    """Check the producer recipe and actual tensor storage against the launcher's layout."""
-    if not isinstance(weights.layout, CuteDslNvfp4LaunchLayout):
-        raise ValueError("NVFP4 experts require the producer's bound launch layout")
+    """Check the producer recipe and tensor storage against the kernel's expected weight layout."""
+    if not isinstance(weights.layout, CuteDslNvfp4WeightLayout):
+        raise ValueError("NVFP4 experts require the producer's bound weight layout")
     actual_fingerprint = weights.layout.fingerprint()
     expected_fingerprint = expected.fingerprint()
     if actual_fingerprint != expected_fingerprint:
@@ -132,7 +140,7 @@ def assert_cutedsl_nvfp4_weights_match_layout(
     assert expected.fc1_scale is not None and expected.fc2_scale is not None
     hidden, inter, experts = (
         expected.hidden_size,
-        expected.inter_part,
+        expected.padded_inter_part,
         weights.expert_size_per_partition,
     )
     if experts <= 0:

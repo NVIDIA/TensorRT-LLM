@@ -85,26 +85,6 @@ class MoeSort(OpWrapper):
             why="tile 128: 8193 rows; first cooperative-kernel T (prefill)",
             spec=_ckpt(8193, 128),
         ),
-        Cell(
-            why="Kimi helix8 EP8 final rank, 112 local experts and a 128-row tile",
-            spec=dict(
-                _ckpt(16, 128),
-                num_experts=896,
-                top_k=16,
-                local_expert_offset=784,
-                local_num_experts=112,
-            ),
-        ),
-        Cell(
-            why="Kimi helix8 TP2 EP4 final rank, 224 local experts and a 256-row FC12 tile",
-            spec=dict(
-                _ckpt(16, 256),
-                num_experts=896,
-                top_k=16,
-                local_expert_offset=672,
-                local_num_experts=224,
-            ),
-        ),
     )
 
     note = """
@@ -161,9 +141,9 @@ class MoeSort(OpWrapper):
     and silently sorts only the wrapped remainder from 2^32); `tile_tokens_dim`
     <= 0 (the host divides by it).
 
-    Qwen3.8 cells cover 512 local experts, top-10, tile 128 and the block,
-    cluster and cooperative paths. Kimi K3 helix8 cells cover nonzero local
-    expert offsets at top-16 for EP8 and TP2 EP4. Replay on new ids at 128
+    The entry's cells cover 512 local experts, top-10, tile 128 and the block,
+    cluster and cooperative paths. Target cells cover nonzero local expert
+    offsets at top-16 for EP8 and TP2 EP4. Replay on new ids at 128
     rows and the contiguity guard have separate tests. The histogram path and
     value-dependent hazards above were checked at bring-up.
 
