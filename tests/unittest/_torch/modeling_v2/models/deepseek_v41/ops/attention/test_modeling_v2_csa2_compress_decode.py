@@ -15,15 +15,15 @@ differs by a few fp32 ulp, so the latents are gated at rtol/atol 1e-5 and the st
 import pytest
 import torch
 
-__extra_import_path__ = ["../../..", "../../../../.."]  # _v41_util; _validating
+__extra_import_path__ = ["../..", "../../../.."]  # _v41_util; _validating
 from _v41_util import DEV, gen_for  # noqa: E402
 from _validating import assert_within_ulp, certifying, validating  # noqa: E402,F401
 
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep2.ops.attention.csa2_compress_decode import (  # noqa: E501
-    csa2_compress_decode,
-)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_compress import (  # noqa: E501
     csa2_compress_pairs,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_compress_decode import (
+    csa2_compress_decode,
 )
 
 D, NI, EPS = 512, 128, 1e-6

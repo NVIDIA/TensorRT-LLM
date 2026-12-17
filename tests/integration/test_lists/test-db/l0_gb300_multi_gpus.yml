@@ -95,6 +95,9 @@ l0_gb300_multi_gpus:
   - accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__dep2/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Dep2::test_mmmu TIMEOUT (120)
   - accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__default/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Default::test_gsm8k[dep4] TIMEOUT (120)
   - accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__default/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Default::test_gsm8k[tp4_ep4] TIMEOUT (120)
+  # DeepSeek-V4.1-Flash cep2 (opt-in attention-CP context role): 2-rank KV replica & parity unit test, and whole-model GSM8K + long-context gate.
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__cep2/test_modeling_v2_cep2_attention_cp.py TIMEOUT (30)
+  - accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__cep2/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Cep2::test_gsm8k_and_long_context
   # qwen4_exp Qwen4-35B-A3B FP8 ModelCore at tp4, post-merge: the curated low-latency engine (the
   # block-major decode MoE, three MTP drafts, chunked prefill, block reuse), gsm8k and 3k-30k-token
   # pass keys, each with its acceptance length.

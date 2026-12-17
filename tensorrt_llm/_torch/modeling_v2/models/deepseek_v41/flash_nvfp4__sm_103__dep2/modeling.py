@@ -72,13 +72,6 @@ from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import (
 )
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep2.ops.engram.engram_packed import (
-    engram_lookup_packed,
-    engram_packed_projection,
-)
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep2.ops.moe.cute_dsl_moe_nvfp4 import (
-    cute_dsl_moe_nvfp4,
-)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_decoder_replay import (
     csa2_complete_encoder_replay,
     csa2_encoder_recovery,
@@ -117,9 +110,16 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_histo
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_image_rows import (
     engram_image_rows,
 )
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_packed import (
+    engram_lookup_packed,
+    engram_packed_projection,
+)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_table.table import (
     ShardedFp8MultiHeadEmbedding,
     engram_table_mxfp4,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.cute_dsl_moe_nvfp4 import (
+    cute_dsl_moe_nvfp4,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.dsv4_route_image import (
     dsv4_route_image,
