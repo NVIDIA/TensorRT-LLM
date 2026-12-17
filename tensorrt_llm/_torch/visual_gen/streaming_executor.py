@@ -174,14 +174,16 @@ class StreamingDiffusionExecutor(DiffusionExecutor):
             if self.rank == 0:
                 req = scheduler.next_request(
                     self._next_message,
-                    self.requests_ipc.poll,
+                    self._poll_requests,
                     enabled=batching_enabled,
                 )
                 if isinstance(req, DiffusionRequest):
                     req.refs_from_shm()
                 elif isinstance(req, SessionOpen):
                     req.request.refs_from_shm()
-                elif req is not None:
+                if self._sender_failure_event.is_set():
+                    req = None
+                elif req is not None and not isinstance(req, (DiffusionRequest, SessionOpen)):
                     self._answer_stray_command(req)
                     continue
                 logger.info(f"Worker {self.device_id}: Request available")
@@ -225,6 +227,8 @@ class StreamingDiffusionExecutor(DiffusionExecutor):
         with no session open are strays (a close that crossed its SessionClosed):
         answered, never queued."""
         while True:
+            if self._sender_failure_event.is_set():
+                return None
             for command in self._drain_controls():
                 self._answer_stray_command(command)
             try:
@@ -235,6 +239,8 @@ class StreamingDiffusionExecutor(DiffusionExecutor):
     def _wait_for_message(self, timeout: Optional[float]) -> None:
         """Rank 0: block until the request or the control socket has a message,
         for at most ``timeout`` seconds (``None``: no limit)."""
+        if self._sender_failure_callback is not None:
+            timeout = POLL_TIMEOUT if timeout is None else min(timeout, POLL_TIMEOUT)
         self._command_poller.poll(None if timeout is None else max(1, math.ceil(timeout * 1000)))
 
     def _drain_controls(self) -> List[Any]:
@@ -259,6 +265,8 @@ class StreamingDiffusionExecutor(DiffusionExecutor):
     def _waiting_commands(self) -> List[Any]:
         """Every command already waiting on either socket, controls first, without
         waiting for more."""
+        if self._sender_failure_event.is_set():
+            return [None]
         return self._drain_controls() + self.requests_ipc.drain()
 
     def _wait_for_commands(self, deadline: Optional[float]) -> List[Any]:

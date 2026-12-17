@@ -274,6 +274,34 @@ def _make_client():
     return client
 
 
+@pytest.mark.parametrize("waiting", ["idle", "session"])
+def test_external_sender_failure_wakes_streaming_worker(waiting: str) -> None:
+    worker = StreamingDiffusionExecutor.__new__(StreamingDiffusionExecutor)
+    worker._sender_failure_callback = lambda _: None
+    worker._sender_failure_event = threading.Event()
+    worker.controls_ipc = None
+
+    def no_request(timeout: float):
+        assert timeout == 0
+        raise queue.Empty
+
+    worker.requests_ipc = SimpleNamespace(
+        get=no_request,
+        drain=lambda: [],
+    )
+
+    def poll(timeout_ms: int):
+        assert timeout_ms == int(executor_module.POLL_TIMEOUT * 1000)
+        worker._sender_failure_event.set()
+        return []
+
+    worker._command_poller = SimpleNamespace(poll=poll)
+    if waiting == "idle":
+        assert worker._next_message() is None
+    else:
+        assert worker._wait_for_commands(None) == [None]
+
+
 @pytest.mark.parametrize(
     "client_class",
     [executor_module.DiffusionRemoteClient, StreamingDiffusionRemoteClient],

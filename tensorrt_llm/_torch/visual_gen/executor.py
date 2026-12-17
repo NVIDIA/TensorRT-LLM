@@ -542,6 +542,7 @@ class DiffusionExecutor:
         in_client_process: bool = False,
         report_addr: Optional[str] = None,
         report_hmac_key: Optional[bytes] = None,
+        sender_failure_callback: Optional[Callable[[str], None]] = None,
     ):
         self.request_queue_addr = request_queue_addr
         self.response_queue_addr = response_queue_addr
@@ -549,6 +550,8 @@ class DiffusionExecutor:
         self.visual_gen_args = visual_gen_args
         self.resp_hmac_key = resp_hmac_key
         self.in_client_process = in_client_process
+        self._sender_failure_callback = sender_failure_callback
+        self._sender_failure_event = threading.Event()
 
         self.pipeline = None  # initialized in _load_pipeline
         self.requests_ipc = None
@@ -600,9 +603,20 @@ class DiffusionExecutor:
                     break
                 responses_ipc.put(resp)
         except Exception as e:
-            # A broken response channel cannot report this error; exiting lets
-            # the coordinator fail pending requests, including CE handoffs.
-            _exit_failed_worker(e)
+            if self._sender_failure_callback is None:
+                # A separate worker process, or an external worker with CE
+                # handoffs, must stop the whole rank after a lost response.
+                _exit_failed_worker(e)
+            else:
+                # The external rank-zero worker shares the application process.
+                # Wake its receive loop and report the failure to the coordinator.
+                failure = f"DiffusionClient: response sender failed: {e}"
+                logger.error(failure)
+                traceback.print_exc()
+                try:
+                    self._sender_failure_callback(failure)
+                finally:
+                    self._sender_failure_event.set()
         finally:
             if responses_ipc is not None:
                 if responses_ipc.socket:
@@ -724,12 +738,14 @@ class DiffusionExecutor:
             req = None
             if self.rank == 0:
                 req = scheduler.next_request(
-                    self.requests_ipc.get,
-                    self.requests_ipc.poll,
+                    self._receive_request,
+                    self._poll_requests,
                     enabled=batching_enabled,
                 )
                 if req is not None:
                     req.refs_from_shm()
+                if self._sender_failure_event.is_set():
+                    req = None
                 logger.info(f"Worker {self.device_id}: Request available")
 
             # Skipped at world_size 1: with no peer, the object broadcast would
@@ -751,6 +767,29 @@ class DiffusionExecutor:
                     f"images={sum(req.batch_info.sample_counts)}"
                 )
             self.process_request(req)
+
+    def _receive_request(self) -> Optional[DiffusionRequest]:
+        if self._sender_failure_callback is None:
+            return self.requests_ipc.get()
+        while not self._sender_failure_event.is_set():
+            try:
+                return self.requests_ipc.get(timeout=POLL_TIMEOUT)
+            except queue.Empty:
+                pass
+        return None
+
+    def _poll_requests(self, timeout: float) -> bool:
+        if self._sender_failure_callback is None:
+            return self.requests_ipc.poll(timeout)
+        # Keep batch collection interruptible if its configured delay is long.
+        deadline = time.monotonic() + timeout
+        while not self._sender_failure_event.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return self.requests_ipc.poll(0)
+            if self.requests_ipc.poll(min(remaining, POLL_TIMEOUT)):
+                return True
+        return False
 
     def _merge_defaults(self, req: DiffusionRequest):
         """Fill ``None`` fields in *req.params* with pipeline-specific defaults.
@@ -963,6 +1002,7 @@ def run_diffusion_worker(
     report_addr: Optional[str] = None,
     report_hmac_key: Optional[bytes] = None,
     executor_factory: Optional[Callable[..., DiffusionExecutor]] = None,
+    sender_failure_callback: Optional[Callable[[str], None]] = None,
 ):
     """Entry point for worker process.
 
@@ -980,6 +1020,9 @@ def run_diffusion_worker(
 
     ``executor_factory``: Builds the executor this worker runs; called with
     ``DiffusionExecutor``'s arguments. ``None`` builds a ``DiffusionExecutor``.
+
+    ``sender_failure_callback``: External rank zero can report a non-CE
+    response-channel failure to its in-process coordinator.
     """
     # This native watchdog starts before CUDA, distributed, or model
     # initialization and does not depend on the Python GIL. It follows the
@@ -1045,7 +1088,7 @@ def run_diffusion_worker(
 
         if executor_factory is None:
             executor_factory = DiffusionExecutor
-        executor = executor_factory(
+        executor_kwargs = dict(
             request_queue_addr=request_queue_addr,
             response_queue_addr=response_queue_addr,
             device_id=device_id,
@@ -1056,6 +1099,9 @@ def run_diffusion_worker(
             report_addr=report_addr,
             report_hmac_key=report_hmac_key,
         )
+        if sender_failure_callback is not None:
+            executor_kwargs["sender_failure_callback"] = sender_failure_callback
+        executor = executor_factory(**executor_kwargs)
         exit_process = False
         try:
             executor.serve_forever()
@@ -1235,6 +1281,7 @@ class DiffusionRemoteClient:
             self._ext_worker_thread: Optional[threading.Thread] = None
             self._monitor_worker_liveness = False
             self._worker_failure: Optional[str] = None
+            self._sender_failure_reason: Optional[str] = None
             self._request_to_send: Optional[DiffusionRequest] = None
 
             self.background_thread = _Thread(target=self._serve_forever_thread, daemon=True)
@@ -1320,6 +1367,11 @@ class DiffusionRemoteClient:
                         "local_rank": local_rank,
                         "in_client_process": True,
                         "executor_factory": self._executor_factory(),
+                        "sender_failure_callback": (
+                            self._report_sender_failure
+                            if self.args.parallel_config.ulysses_head_plan is None
+                            else None
+                        ),
                     },
                     daemon=True,
                 )
@@ -1751,6 +1803,14 @@ class DiffusionRemoteClient:
         while self._worker_failure is not None and not self._shutdown_started:
             await asyncio.sleep(POLL_TIMEOUT)
 
+    def _report_sender_failure(self, reason: str) -> None:
+        self._sender_failure_reason = reason
+        try:
+            self._event_loop.call_soon_threadsafe(self._abort_worker_group, reason)
+        except RuntimeError:
+            if not self._shutdown_started:
+                logger.error(f"Could not notify the coordinator: {reason}")
+
     def _check_worker_liveness(self) -> Optional[str]:
         if (
             not self._monitor_worker_liveness
@@ -1768,6 +1828,8 @@ class DiffusionRemoteClient:
         )
         if not dead_workers and not external_worker_dead:
             return None
+        if external_worker_dead and getattr(self, "_sender_failure_reason", None) is not None:
+            return self._sender_failure_reason
 
         if dead_workers:
             statuses = ", ".join(
