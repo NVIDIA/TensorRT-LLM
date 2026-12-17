@@ -359,8 +359,9 @@ class BasePipeline(nn.Module):
     # warmup did not reach, such as a later sparse-attention phase) run without graphs and
     # log a warning once per new input.
     supports_blockwise_cuda_graphs: bool = False
-    # [completed, total] steps of each denoise loop of the current request; the executor sets
-    # a fresh list per request and logs it. None (warmup and direct calls): not recorded.
+    # [completed, total] steps of each denoise loop of the current pipeline call.
+    # DiffusionExecutor._run_request sets a new list for each call and logs it.
+    # None (warmup, direct calls and the streaming executor): not recorded.
     denoise_progress: Optional[List[List[Optional[int]]]] = None
 
     @classmethod

@@ -18,7 +18,8 @@ import datetime
 import json
 import queue
 from types import SimpleNamespace
-from unittest.mock import patch
+from typing import Any, Iterable, Optional
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -77,7 +78,7 @@ def test_work_record_normalizes_nested_nonfinite_floats():
     assert record["values"] == [{"limits": ["-Infinity", "Infinity", "NaN"]}, 0.5, None]
 
 
-def _lines(info, prefix):
+def _lines(info: MagicMock, prefix: str) -> list[dict[str, Any]]:
     return [
         json.loads(call.args[0][len(prefix) :])
         for call in info.call_args_list
@@ -88,7 +89,13 @@ def _lines(info, prefix):
 class _Pipeline(torch.nn.Module):
     transformer_components = ["transformer"]
 
-    def __init__(self, dtype, quant_config=None, model_configs=None, attention=None):
+    def __init__(
+        self,
+        dtype: torch.dtype,
+        quant_config: Optional[QuantConfig] = None,
+        model_configs: Optional[dict[str, Any]] = None,
+        attention: Optional[AttentionConfig] = None,
+    ) -> None:
         super().__init__()
         self.transformer = torch.nn.Linear(2, 2).to(dtype)
         self.denoise_progress = None
@@ -101,7 +108,7 @@ class _Pipeline(torch.nn.Module):
         )
 
 
-def _executor(args, pipeline):
+def _executor(args: VisualGenArgs, pipeline: torch.nn.Module) -> DiffusionExecutor:
     executor = DiffusionExecutor.__new__(DiffusionExecutor)
     executor.visual_gen_args = args
     executor.pipeline = pipeline
@@ -109,18 +116,20 @@ def _executor(args, pipeline):
     return executor
 
 
-def test_engine_line_records_the_loaded_dtypes_and_resolved_settings():
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bfloat16", "float16"])
+def test_engine_line_records_the_loaded_dtypes_and_resolved_settings(dtype: torch.dtype) -> None:
     args = VisualGenArgs(
         attention_config={"backend": "FA4"},
         parallel_config={"ulysses_size": 4},
         cuda_graph_config={"enable": False},
     )
-    pipeline = _Pipeline(torch.bfloat16, attention=args.attention_config)
+    # A float16 transformer is a cast checkpoint: the line gives the dtype as loaded.
+    pipeline = _Pipeline(dtype, attention=args.attention_config)
     with patch.object(executor_module.logger, "info") as info:
         _executor(args, pipeline)._log_engine()
     [engine] = _lines(info, "visual_gen_engine: ")
     assert engine["schema_version"] == 1
-    assert engine["dit_dtypes"] == ["bfloat16"]
+    assert engine["dit_dtypes"] == [str(dtype).removeprefix("torch.")]
     assert engine["attention_backend"] == "FA4"
     assert (engine["world_size"], engine["ulysses_size"], engine["tp_size"]) == (4, 4, 1)
     assert engine["quant_algo"] is None
@@ -168,13 +177,6 @@ def test_engine_line_shows_the_quantization_a_checkpoint_declares():
     assert engine["quant_algos"] == {"transformer": "NVFP4", "transformer_2": "FP8"}
 
 
-def test_engine_line_shows_a_cast_checkpoint():
-    with patch.object(executor_module.logger, "info") as info:
-        _executor(VisualGenArgs(), _Pipeline(torch.float16))._log_engine()
-    [engine] = _lines(info, "visual_gen_engine: ")
-    assert engine["dit_dtypes"] == ["float16"]
-
-
 @pytest.mark.parametrize(
     ("loops", "completed", "total"),
     [
@@ -214,22 +216,6 @@ def test_denoise_line_names_the_request_its_parameters_and_steps(loops, complete
     assert "a prompt" not in info.call_args_list[0].args[0]
 
 
-def test_denoise_line_per_request_of_a_batch():
-    pipeline = _Pipeline(torch.bfloat16)
-    pipeline.denoise_progress = [[4, 4]]
-    request = DiffusionRequest(
-        request_id=3,
-        prompt=["a", "b"],
-        params=VisualGenParams(seed=1),
-        batch_info=SimpleNamespace(request_ids=(3, 4), seeds=(1, 9)),
-    )
-    with patch.object(executor_module.logger, "info") as info:
-        _executor(VisualGenArgs(), pipeline)._log_denoise(request)
-    # Each request logs the seed its noise came from, not the merged call's first seed.
-    lines = _lines(info, "visual_gen_denoise: ")
-    assert [(line["request_id"], line["seed"]) for line in lines] == [(3, 1), (4, 9)]
-
-
 class _RunPipeline(_Pipeline):
     """Runs a request like Wan I2V: 16 frames asked for come back as 17, at its own 16 FPS."""
 
@@ -261,7 +247,9 @@ class _RunPipeline(_Pipeline):
         return None
 
 
-def _run(pipeline, request):
+def _run(
+    pipeline: "_RunPipeline", request: DiffusionRequest
+) -> tuple[list[dict[str, Any]], list[Any]]:
     executor = _executor(VisualGenArgs(), pipeline)
     executor.rank = 0
     executor.device_id = 0
@@ -405,6 +393,14 @@ def test_args_record_keeps_paths_and_free_form_maps_out(dict_quant):
         assert record["quant_config"]["quant_algo"] == "FP8"
 
 
+def test_args_record_covers_every_settings_field() -> None:
+    # A new VisualGenArgs field must be logged or named here as kept out.
+    kept_out = {"model", "revision", "runtime_lora_config"}
+    logged = set(executor_module._LOGGED_ARGS_FIELDS)
+    assert not logged & kept_out
+    assert logged | kept_out == set(VisualGenArgs.model_fields)
+
+
 def test_args_record_without_lora():
     record = executor_module.visual_gen_args_log_record(VisualGenArgs())
     assert record["runtime_lora_enabled"] is False
@@ -443,7 +439,7 @@ class _AddScheduler:
         return (sample + model_output,)
 
 
-def _step_pipeline():
+def _step_pipeline() -> "_StepPipeline":
     pipeline = object.__new__(_StepPipeline)
     torch.nn.Module.__init__(pipeline)
     pipeline.pipeline_config = SimpleNamespace(visual_gen_mapping=None)
@@ -454,7 +450,9 @@ def _step_pipeline():
     return pipeline
 
 
-def _denoise(pipeline, num_steps=3, fail_at=None):
+def _denoise(
+    pipeline: "_StepPipeline", num_steps: int = 3, fail_at: Optional[int] = None
+) -> torch.Tensor:
     def forward_fn(latents, extra_streams, step_index, timestep, embeds, extras):
         if step_index == fail_at:
             raise RuntimeError("step failed")
@@ -492,7 +490,7 @@ def test_shared_denoise_loop_records_the_steps_it_completed(fail_at, completed):
 
 def test_own_denoise_loops_record_their_steps_once_each():
     pipeline = _step_pipeline()
-    # A loop of its own over the step helper, as FastWan writes it; a generator has no length.
+    # A loop of its own over the step helper, over a generator, which has no length.
     for _ in pipeline._profile_denoise_steps(t for t in (1000, 757, 522)):
         pass
     # A loop of its own over enumerate(), as the Cosmos3 sim chunks run without a profiler.
@@ -502,7 +500,9 @@ def test_own_denoise_loops_record_their_steps_once_each():
     assert pipeline.denoise_progress == [[3, 3], [4, 4], [3, 3]]
 
 
-def _steps_taken(pipeline, timesteps, stop_after=None):
+def _steps_taken(
+    pipeline: "_StepPipeline", timesteps: Iterable[int], stop_after: Optional[int] = None
+) -> list[tuple[int, Optional[int]]]:
     """Run ``_profile_denoise_steps`` over a generator; return what each step consumed and
     published, as (items the generator had yielded, published denoise step)."""
     taken = []

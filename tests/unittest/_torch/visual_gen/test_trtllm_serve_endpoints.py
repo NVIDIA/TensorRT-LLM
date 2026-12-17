@@ -201,6 +201,15 @@ def _drive_job_to_completion(client, video_id, timeout: float = 5.0):
     return None
 
 
+def _work_records(info, prefix: str) -> list[dict]:
+    """The JSON objects of the logged lines that start with ``prefix``."""
+    return [
+        json.loads(call.args[0][len(prefix) :])
+        for call in info.call_args_list
+        if call.args and isinstance(call.args[0], str) and call.args[0].startswith(prefix)
+    ]
+
+
 async def _adrive_job_to_completion(client, video_id, timeout: float = 10.0):
     """Async counterpart of :func:`_drive_job_to_completion` for the httpx
     ``AsyncClient`` — awaits polls on the live loop so the background task's
@@ -3435,14 +3444,8 @@ class TestVideoRequestX264:
 
     @pytest.fixture
     def saves(self, monkeypatch, tmp_path):
-        """Resolve every encoder format to MP4 and record each save's keywords."""
-        from tensorrt_llm.serve import openai_video_routes
-
+        """Record each save's keywords."""
         calls = []
-
-        @mock_target("tensorrt_llm.media.encoding:resolve_video_format")
-        def resolve_video_format(output_format) -> tuple[str, str]:
-            return "mp4", ".mp4"
 
         @mock_target("tensorrt_llm.visual_gen.output:VisualGenOutput.save")
         def save(
@@ -3453,7 +3456,7 @@ class TestVideoRequestX264:
             frame_rate: Optional[float] = None,
             audio_sample_rate: Optional[int] = None,
             quality: int = 95,
-            x264_preset: Optional[str] = None,
+            x264_preset: Optional[media_encoding.X264Preset] = None,
             x264_crf: Optional[int] = None,
         ) -> "Path | list[Path]":
             calls.append({"format": format, "x264_preset": x264_preset, "x264_crf": x264_crf})
@@ -3462,7 +3465,6 @@ class TestVideoRequestX264:
                 written.write_bytes(b"mp4")
             return paths if isinstance(path, list) else paths[0]
 
-        monkeypatch.setattr(openai_video_routes, "resolve_video_format", resolve_video_format)
         monkeypatch.setattr(VisualGenOutput, "save", save)
         return calls
 
@@ -3482,11 +3484,16 @@ class TestVideoRequestX264:
     def test_sync_route_passes_the_request_settings_to_save(
         self, video_client, saves, fields, expected
     ):
-        resp = video_client.post(
-            "/v1/videos/sync",
-            json=self._body(format="mp4", response_format="path", **fields),
-            headers={"content-type": "application/json"},
-        )
+        from tensorrt_llm.serve import openai_video_routes
+
+        with patch.object(openai_video_routes.logger, "info") as info:
+            resp = video_client.post(
+                "/v1/videos/sync",
+                json=self._body(format="mp4", response_format="path", **fields),
+                headers={"content-type": "application/json"},
+            )
+        [record] = _work_records(info, "visual_gen_request: ")
+        assert record["job_id"].startswith("video_") and isinstance(record["request_id"], int)
         assert resp.status_code == 200, resp.text
         assert [(c["format"], c["x264_preset"], c["x264_crf"]) for c in saves] == [
             ("mp4", *expected)
@@ -3495,13 +3502,18 @@ class TestVideoRequestX264:
     @pytest.mark.threadleak(enabled=False)  # offloaded encode uses a worker thread
     @pytest.mark.asyncio
     async def test_async_route_passes_the_request_settings_to_save(self, async_video_client, saves):
+        from tensorrt_llm.serve import openai_video_routes
+
         # The background job needs a live loop; see async_video_client.
-        resp = await async_video_client.post(
-            "/v1/videos",
-            json=self._body(format="mp4", x264_preset="veryfast", x264_crf=30),
-            headers={"content-type": "application/json"},
-        )
+        with patch.object(openai_video_routes.logger, "info") as info:
+            resp = await async_video_client.post(
+                "/v1/videos",
+                json=self._body(format="mp4", x264_preset="veryfast", x264_crf=30),
+                headers={"content-type": "application/json"},
+            )
         assert resp.status_code == 202, resp.text
+        [record] = _work_records(info, "visual_gen_request: ")
+        assert record["job_id"] == resp.json()["id"] and isinstance(record["request_id"], int)
         status = await _adrive_job_to_completion(async_video_client, resp.json()["id"])
         assert status == "completed"
         assert [(c["format"], c["x264_preset"], c["x264_crf"]) for c in saves] == [
@@ -3676,6 +3688,19 @@ class TestVideoRequestX264:
         )
         assert resp.status_code == 400
         _assert_llm_envelope(resp.json(), code=400, message_contains="MP4 output only")
+
+    @pytest.mark.parametrize("route", ["/v1/videos/sync", "/v1/videos"])
+    def test_the_refusal_names_the_tensor_format_an_auto_request_resolves_to(
+        self, action_video_client, route
+    ):
+        # format "auto" with a tensor-only parameter resolves to safetensors.
+        resp = action_video_client.post(
+            route,
+            json=self._body(x264_crf=18, extra_params={"action_mode": "policy"}),
+            headers={"content-type": "application/json"},
+        )
+        assert resp.status_code == 400
+        _assert_llm_envelope(resp.json(), code=400, message_contains="output is 'safetensors'")
 
     @pytest.mark.parametrize(
         "fields",

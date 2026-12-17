@@ -128,10 +128,13 @@ def _preflight_encoder_format(fmt):
 _DEFAULT_TENSOR_FORMAT = "safetensors"
 
 
-def _check_request_x264(request: VideoGenerationRequest, encoder_format: Optional[str]) -> None:
+def _check_request_x264(
+    request: VideoGenerationRequest, request_format: str, encoder_format: Optional[str]
+) -> None:
     """Reject libx264 settings on a request whose output is not an MP4.
 
-    ``encoder_format`` is the format :func:`_preflight_encoder_format` resolved:
+    ``request_format`` is the format after :func:`_resolve_tensor_only_format`.
+    ``encoder_format`` is the format :func:`_preflight_encoder_format` resolved from it:
     ``None`` for a tensor payload, ``avi`` when ``auto`` finds no ffmpeg.
     """
     if (
@@ -139,7 +142,7 @@ def _check_request_x264(request: VideoGenerationRequest, encoder_format: Optiona
     ) and encoder_format != "mp4":
         raise ValueError(
             f"x264_preset and x264_crf apply to MP4 output only; this request's output is "
-            f"{encoder_format or request.format!r}."
+            f"{encoder_format or request_format!r}."
         )
 
 
@@ -242,7 +245,7 @@ class _VideoRoutesMixin:
                     request.format, params.extra_params, self.generator.extra_param_specs
                 )
                 resolved_encoder_fmt = _preflight_encoder_format(request_format)
-                _check_request_x264(request, resolved_encoder_fmt)
+                _check_request_x264(request, request_format, resolved_encoder_fmt)
                 logger.info(
                     f"Generating video: {video_id} with params: {params} and prompt: {request.prompt}"
                 )
@@ -483,7 +486,7 @@ class _VideoRoutesMixin:
             request_format = _resolve_tensor_only_format(
                 request.format, params.extra_params, self.generator.extra_param_specs
             )
-            _check_request_x264(request, _preflight_encoder_format(request_format))
+            _check_request_x264(request, request_format, _preflight_encoder_format(request_format))
             logger.info(
                 f"Generating video: {video_id} with params: {params} and prompt: {request.prompt}"
             )

@@ -18,7 +18,7 @@ from abc import ABC, abstractmethod
 from contextvars import ContextVar
 from io import BytesIO
 from pathlib import Path
-from typing import IO, Any, List, Literal, NamedTuple, Optional, Tuple, Union, get_args
+from typing import IO, Any, List, Literal, NamedTuple, Optional, Tuple, Union, cast, get_args
 
 import torch
 from PIL import Image
@@ -74,11 +74,11 @@ X264Preset = Literal[
 class X264Settings(NamedTuple):
     """libx264 settings of one MP4 encode."""
 
-    preset: str = "medium"
+    preset: X264Preset = "medium"
     crf: int = 23
 
 
-def _x264_preset() -> str:
+def _x264_preset() -> X264Preset:
     """libx264 preset; ``TRTLLM_VIDEO_ENCODING_X264_PRESET`` overrides the medium default."""
     preset = os.environ.get("TRTLLM_VIDEO_ENCODING_X264_PRESET", "medium").strip().lower()
     if preset not in get_args(X264Preset):
@@ -86,7 +86,7 @@ def _x264_preset() -> str:
             f"TRTLLM_VIDEO_ENCODING_X264_PRESET={preset!r} is not a libx264 preset; "
             f"expected one of {get_args(X264Preset)}"
         )
-    return preset
+    return cast(X264Preset, preset)
 
 
 def _default_x264_settings() -> X264Settings:

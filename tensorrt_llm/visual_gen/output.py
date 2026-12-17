@@ -126,7 +126,7 @@ class VisualGenOutput:
         frame_rate: Optional[float] = None,
         audio_sample_rate: Optional[int] = None,
         quality: int = 95,
-        x264_preset: Optional[str] = None,
+        x264_preset: Optional[X264Preset] = None,
         x264_crf: Optional[int] = None,
     ) -> Union[Path, List[Path]]:
         """Encode this output to disk.

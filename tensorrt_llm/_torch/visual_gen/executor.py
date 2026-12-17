@@ -392,7 +392,7 @@ def visual_gen_args_log_record(args: VisualGenArgs) -> Dict[str, Any]:
     """The settings that the ``visual_gen_args`` startup line records.
 
     The record holds the fields in ``_LOGGED_ARGS_FIELDS``, each shown as ``_log_value`` gives
-    it: free-form text, at any depth, does not appear. A LoRA adapter shows as enabled, without
+    it. Free-form text does not appear at any depth. A LoRA adapter shows as enabled, without
     its location.
     """
     fields = type(args).model_fields
@@ -823,11 +823,11 @@ class DiffusionExecutor:
     def _log_engine(self) -> None:
         """One ``visual_gen_engine`` line: the settings the loaded pipeline runs with.
 
-        ``dit_dtypes`` are the dtypes of the transformers' floating-point parameters as loaded,
-        so a quantized or cast checkpoint shows here whatever the config asked for.
+        ``dit_dtypes`` are the dtypes of the transformers' floating-point parameters as loaded.
+        For a quantized or cast checkpoint, they can differ from the dtype the config requests.
         ``quant_algo``, ``quant_algos`` and the attention fields come from the loaded pipeline's
-        configs, which include what a checkpoint or pipeline resolves at load when the server
-        config leaves it unset.
+        configs. These include the values that a checkpoint or pipeline sets at load when the
+        server config leaves them unset.
         """
         args = self.visual_gen_args
         pipeline = self.pipeline
@@ -869,12 +869,13 @@ class DiffusionExecutor:
         logger.info(work_log.format_work_record(work_log.ENGINE_TAG, engine))
 
     def _log_denoise(self, req: DiffusionRequest) -> None:
-        """One ``visual_gen_denoise`` line per request: the parameters it ran with and the
-        denoise steps it completed, keyed by the id the server logged for its job.
+        """Write one ``visual_gen_denoise`` line for each request of the pipeline call.
 
+        Each line gives the request's parameters and completed denoise steps. Its
+        ``request_id`` is the id that the server logged for the job.
         Size, frame count and frame rate come from the request's output when it has one
-        (``from_output``), so they match the media the client receives; otherwise, as after a
-        failure, they are the request's values after defaults.
+        (``from_output``), so they match the media that the client receives.
+        Otherwise, as after a failure, they are the request's values after defaults.
         """
         params = req.params
         loops = self.pipeline.denoise_progress or []
