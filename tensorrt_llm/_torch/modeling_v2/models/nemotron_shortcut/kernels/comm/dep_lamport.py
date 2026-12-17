@@ -22,7 +22,6 @@ streams and `0x7FC07FC0` (canonical BF16x2 quiet NaN; for packed NVFP4 E2M1x8, s
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -56,26 +55,12 @@ _ENABLE_PDL = bool(get_env_enable_pdl())
 
 _BLOCK = 256
 _PROGRAMS = 128
-# Ragged Lamport CTA grid knobs (adaptive SM budget for decode/mixed/prefill overlap):
-# - TLLM_SHORTCUT_RAGGED_SMALL_CTAS: exists to leave SMs free during small ragged decode steps;
-#   default "32"; change when tuning on GPUs with fewer/more SMs than GB300.
-# - TLLM_SHORTCUT_RAGGED_LARGE_CTAS: exists to saturate NVLink on medium ragged batches;
-#   default "96"; change if NVLink bandwidth plateaus at a different CTA count.
-# - TLLM_SHORTCUT_RAGGED_SYNC_CTAS: exists to maximize NVLink throughput on large prefill steps;
-#   default "148"; change to match SM count on other Blackwell SKUs.
-# - TLLM_SHORTCUT_RAGGED_LARGE_THRESH: exists to select the medium CTA grid and BF16 wire mode;
-#   default "1024" total rows; change when retuning the small/medium crossover.
-# - TLLM_SHORTCUT_RAGGED_SYNC_THRESH: exists to switch to full-GPU CTAs on large prefill batches;
-#   default "4096" total rows; change when retuning the medium/large crossover.
-# - TLLM_SHORTCUT_DEP_RS_BF16: exists to halve NVLink ReduceScatter traffic above
-#   _RAGGED_LARGE_THRESH by casting peer partials to BF16x2 on the wire (lossy vs FP32 wire,
-#   verified within GSM8K run noise); default "1" (enabled); set "0" for exact FP32 wire sums.
-_RAGGED_SMALL_CTAS = int(os.environ.get("TLLM_SHORTCUT_RAGGED_SMALL_CTAS", "32"))
-_RAGGED_LARGE_CTAS = int(os.environ.get("TLLM_SHORTCUT_RAGGED_LARGE_CTAS", "96"))
-_RAGGED_SYNC_CTAS = int(os.environ.get("TLLM_SHORTCUT_RAGGED_SYNC_CTAS", "148"))
-_RAGGED_LARGE_THRESH = int(os.environ.get("TLLM_SHORTCUT_RAGGED_LARGE_THRESH", "1024"))
-_RAGGED_SYNC_THRESH = int(os.environ.get("TLLM_SHORTCUT_RAGGED_SYNC_THRESH", "4096"))
-_USE_DEP_RS_BF16 = os.environ.get("TLLM_SHORTCUT_DEP_RS_BF16", "1") == "1"
+# Adaptive SM budgets for ragged decode, medium, and large prefill batches.
+_RAGGED_SMALL_CTAS = 32
+_RAGGED_LARGE_CTAS = 96
+_RAGGED_SYNC_CTAS = 148
+_RAGGED_LARGE_THRESH = 1024
+_RAGGED_SYNC_THRESH = 4096
 
 
 def _ragged_grid(total_rows: int) -> int:
@@ -1508,11 +1493,7 @@ def _launch_reducescatter_ragged_rmsnorm(
         p_rows = own_rows
     l_pad = triton.next_power_of_2(lat)
     pdl = _ENABLE_PDL
-    use_wire_bf16 = (
-        (_USE_DEP_RS_BF16 and total_rows > _RAGGED_LARGE_THRESH)
-        if wire_bf16 is None
-        else bool(wire_bf16)
-    )
+    use_wire_bf16 = (total_rows > _RAGGED_LARGE_THRESH) if wire_bf16 is None else bool(wire_bf16)
     _dep_lamport_reducescatter_ragged_rmsnorm_kernel[(_ragged_grid(total_rows),)](
         mixed.view(torch.int32),
         norm_weight,
@@ -1946,7 +1927,7 @@ def build_dep_lamport_ragged(
             if latent % 64 == 0:
                 w_nw = torch.ones((latent,), dtype=torch.bfloat16, device=device)
                 w_gs = torch.ones((1,), dtype=torch.float32, device=device)
-                for wire_bf16 in (False, True) if _USE_DEP_RS_BF16 else (False,):
+                for wire_bf16 in (False, True):
                     dep_lamport_reducescatter_ragged_rmsnorm(
                         w_mix, warm_sizes, w_nw, 1e-6, lam, wire_bf16=wire_bf16
                     )
