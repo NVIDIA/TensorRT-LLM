@@ -1181,17 +1181,15 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                     keys=key_buf,
                 )
             elif rows <= self._sm103_argmax_rows:
-                from ..kernels.blackwell.argmax_epilogue import argmax_tokens_from_keys
-                from ..modules.bf16_argmax_head import try_bf16_head_keys
-
-                keys = try_bf16_head_keys(
-                    normalized, lm_head.weight, valid_vocab=valid_n, keys=key_buf
+                from ..kernels.blackwell.argmax_epilogue import (
+                    _ensure_bf16_aligned,
+                    argmax_tokens_from_keys,
                 )
-                if keys is None:
-                    # A capture can use the native kernel without a compiled CuTe bucket.
-                    self._fused_target_tokens = None
-                    return lm_head(normalized)
-                tokens = argmax_tokens_from_keys(keys)
+
+                torch.ops.trtllm.bf16_head_argmax_keys_sm103(
+                    _ensure_bf16_aligned(normalized), lm_head.weight, valid_n, 0, key_buf
+                )
+                tokens = argmax_tokens_from_keys(key_buf[:rows])
             else:
                 tokens = bf16_head_argmax(normalized, lm_head.weight, valid_n=valid_n, keys=key_buf)
             self._fused_target_tokens = tokens

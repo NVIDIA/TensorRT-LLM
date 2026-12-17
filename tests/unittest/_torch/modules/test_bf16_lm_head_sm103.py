@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.kernels.blackwell.argmax_epilogue import argmax_tokens_from_keys
-from tensorrt_llm._torch.modules.bf16_argmax_head import prepare_bf16_head, try_bf16_head_keys
+from tensorrt_llm._torch.modules.bf16_argmax_head import prepare_bf16_head
 from tensorrt_llm._torch.modules.embedding import LMHead
 
 pytestmark = pytest.mark.skipif(
@@ -20,7 +20,7 @@ _TP8_VOCAB = 16160
 
 
 @torch.inference_mode()
-def test_sm103_bf16_lm_head_falls_back() -> None:
+def test_sm103_bf16_lm_head_vocab_bounds() -> None:
     weight = torch.empty((8192, _HIDDEN), dtype=torch.bfloat16, device="cuda")
     assert prepare_bf16_head(weight, len(weight)) == 12
     assert prepare_bf16_head(weight, 5376) == 0
@@ -30,9 +30,8 @@ def test_sm103_bf16_lm_head_falls_back() -> None:
     x = weight[:6]
     keys = torch.zeros(len(x), dtype=torch.int64, device="cuda")
     for valid, offset in [(len(weight) + 1, 0), (len(weight), (1 << 18) - len(weight))]:
-        assert (
-            try_bf16_head_keys(x, weight, valid_vocab=valid, vocab_offset=offset, keys=keys) is None
-        )
+        with pytest.raises(RuntimeError, match="invalid row count or vocabulary range"):
+            torch.ops.trtllm.bf16_head_argmax_keys_sm103(x, weight, valid, offset, keys)
     assert not keys.any()
 
 
@@ -53,11 +52,9 @@ def test_sm103_bf16_lm_head_argmax_graph(rows: int) -> None:
     key_buffer = torch.zeros((rows,), dtype=torch.int64, device="cuda")
 
     def predict() -> torch.Tensor:
-        keys = try_bf16_head_keys(
-            x, weight, valid_vocab=valid, vocab_offset=offset, keys=key_buffer
-        )
-        assert keys is not None
-        return argmax_tokens_from_keys(keys)
+        result = torch.ops.trtllm.bf16_head_argmax_keys_sm103(x, weight, valid, offset, key_buffer)
+        assert result is None
+        return argmax_tokens_from_keys(key_buffer)
 
     def verify(tokens: torch.Tensor) -> None:
         logits = x @ weight[:valid].T
@@ -86,7 +83,6 @@ def test_sm103_bf16_lm_head_argmax_graph(rows: int) -> None:
 def test_sm103_bf16_lm_head_verify_graph(monkeypatch: pytest.MonkeyPatch) -> None:
     from tensorrt_llm._torch.kernels.blackwell import argmax_epilogue
     from tensorrt_llm._torch.models.modeling_speculative import SpecDecOneEngineForCausalLM
-    from tensorrt_llm._torch.modules import bf16_argmax_head
     from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
     from tensorrt_llm._torch.speculative.dspark_v41 import DSv41DSparkWorker
     from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
@@ -126,15 +122,14 @@ def test_sm103_bf16_lm_head_verify_graph(monkeypatch: pytest.MonkeyPatch) -> Non
         seeds=torch.arange(6, device="cuda"),
         offsets=torch.zeros(6, dtype=torch.long, device="cuda"),
     )
+    native = torch.ops.trtllm.bf16_head_argmax_keys_sm103
     calls = []
 
-    def record(*args, **kwargs) -> torch.Tensor:
-        keys = try_bf16_head_keys(*args, **kwargs)
-        assert keys is not None
+    def record(*args) -> None:
+        native(*args)
         calls.append(True)
-        return keys
 
-    monkeypatch.setattr(bf16_argmax_head, "try_bf16_head_keys", record)
+    monkeypatch.setattr(torch.ops.trtllm, "bf16_head_argmax_keys_sm103", record)
 
     def verify() -> torch.Tensor:
         logits, sharded = SpecDecOneEngineForCausalLM._verify_logits(model, x, attn, spec)
@@ -157,37 +152,3 @@ def test_sm103_bf16_lm_head_verify_graph(monkeypatch: pytest.MonkeyPatch) -> Non
     spec.is_all_temperature_only = True
     verify()
     assert len(calls) == 2
-
-    # A native refusal during capture must leave full logits for strict acceptance.
-    spec.is_all_greedy_sample = True
-    spec.is_all_temperature_only = False
-    spec.draft_tokens = torch.zeros(5, device="cuda", dtype=torch.int32)
-    refusals = []
-
-    def decline(*args) -> bool:
-        refusals.append(True)
-        return False
-
-    def accept() -> tuple[torch.Tensor, torch.Tensor]:
-        logits, sharded = SpecDecOneEngineForCausalLM._verify_logits(model, x, attn, spec)
-        assert not sharded and logits.shape == (6, _TP8_VOCAB)
-        assert worker._fused_target_tokens is None
-        result = worker._fused_accept(logits, attn, spec)
-        assert result is not None
-        return result
-
-    fallback = torch.cuda.CUDAGraph()
-    with monkeypatch.context() as patch:
-        patch.setattr(bf16_argmax_head, "try_bf16_head_keys", try_bf16_head_keys)
-        patch.setattr(argmax_epilogue, "is_bf16_argmax_ready", lambda *a, **kw: False)
-        patch.setattr(torch.ops.trtllm, "bf16_head_argmax_keys_sm103", decline)
-        accept()
-        with torch.cuda.graph(fallback):
-            accepted, count = accept()
-    assert len(refusals) == 2
-    x.random_(-3, 4, generator=rng)
-    expected = head(x).argmax(-1)
-    spec.draft_tokens.copy_(expected[:5])
-    fallback.replay()
-    assert count.item() == 6
-    assert torch.equal(accepted[0], expected)

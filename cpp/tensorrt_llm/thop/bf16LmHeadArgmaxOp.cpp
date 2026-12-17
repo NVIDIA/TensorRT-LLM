@@ -61,15 +61,14 @@ bool isBf16Operand(at::Tensor const& t)
 }
 
 //! Fold BF16-rounded logits into the caller's pre-zeroed ordered keys.
-bool bf16HeadArgmaxKeysSm103(
+void bf16HeadArgmaxKeysSm103(
     at::Tensor const& x, at::Tensor const& weight, int64_t validVocab, int64_t offset, at::Tensor& keys)
 {
-    if (!isBf16Operand(x) || !isBf16Operand(weight) || x.device() != weight.device() || validVocab > weight.size(0)
-        || x.size(0) <= 0 || x.size(0) > maxRows(x.size(1), validVocab, offset))
-    {
-        return false;
-    }
+    TORCH_CHECK(isBf16Operand(x) && isBf16Operand(weight) && x.device() == weight.device(),
+        "expected aligned contiguous BF16 operands with hidden size 5120 on the same CUDA device");
     auto const rows = x.size(0);
+    TORCH_CHECK(validVocab <= weight.size(0) && rows > 0 && rows <= maxRows(x.size(1), validVocab, offset),
+        "invalid row count or vocabulary range for SM103 BF16 LM head");
     TORCH_CHECK(keys.device() == x.device() && keys.is_contiguous() && keys.scalar_type() == at::kLong
             && keys.dim() == 1 && keys.numel() >= rows,
         "expected [>=rows] int64 keys on the input device");
@@ -77,26 +76,11 @@ bool bf16HeadArgmaxKeysSm103(
     c10::cuda::CUDAGuard const guard(x.device());
     auto const* props = at::cuda::getCurrentDeviceProperties();
     TORCH_CHECK(props->major == 10 && props->minor == 3, "SM103 BF16 LM head requires an SM103 GPU");
-    auto const status = lha::launchBf16HeadSm103(static_cast<__nv_bfloat16 const*>(x.data_ptr()),
+    C10_CUDA_CHECK(lha::launchBf16HeadSm103(static_cast<__nv_bfloat16 const*>(x.data_ptr()),
         static_cast<__nv_bfloat16 const*>(weight.data_ptr()), static_cast<unsigned long long*>(keys.data_ptr()),
         static_cast<int>(rows), static_cast<int>(weight.size(0)), static_cast<int>(validVocab),
         static_cast<int>(offset), props->multiProcessorCount, common::getEnvEnablePDL(),
-        at::cuda::getCurrentCUDAStream(x.get_device()));
-    // A rejected tensor map or launch leaves the keys untouched. The rank can still
-    // publish its contribution through the existing fallback in this round.
-    if (status == cudaErrorInvalidValue || status == cudaErrorInvalidConfiguration
-        || status == cudaErrorLaunchOutOfResources || status == cudaErrorNotSupported
-        || status == cudaErrorInvalidDeviceFunction || status == cudaErrorNoKernelImageForDevice)
-    {
-        auto const pending = cudaGetLastError();
-        if (pending != status)
-        {
-            C10_CUDA_CHECK(pending);
-        }
-        return false;
-    }
-    C10_CUDA_CHECK(status);
-    return true;
+        at::cuda::getCurrentCUDAStream(x.get_device())));
 }
 
 } // namespace
@@ -108,7 +92,7 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
 {
     m.def("prepare_bf16_head_sm103(int device, int hidden, int valid_vocab, int offset) -> int",
         &tensorrt_llm::torch_ext::prepareBf16HeadSm103);
-    m.def("bf16_head_argmax_keys_sm103(Tensor x, Tensor weight, int valid_vocab, int offset, Tensor(a!) keys) -> bool");
+    m.def("bf16_head_argmax_keys_sm103(Tensor x, Tensor weight, int valid_vocab, int offset, Tensor(a!) keys) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(trtllm, CUDA, m)

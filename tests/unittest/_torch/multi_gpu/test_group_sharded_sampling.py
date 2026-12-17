@@ -433,10 +433,8 @@ def test_group_sharded_verify_matches_replicated_head(mpi_pool_executor, group_s
 
 @torch.inference_mode()
 def _run_sm103_dep4(world: int) -> bool:
-    from contextlib import nullcontext
     from unittest.mock import patch
 
-    from tensorrt_llm._torch.speculative import group_sharded_sampling as grouped
     from tensorrt_llm._torch.speculative.dspark_v41 import DSv41DSparkWorker
 
     rank = tensorrt_llm.mpi_rank()
@@ -473,16 +471,15 @@ def _run_sm103_dep4(world: int) -> bool:
     worker.prepare_vocab_sharded_sampling(head)
     group = worker.group_verify
     assert group is not None
-    native = grouped.try_bf16_head_keys
+    native = torch.ops.trtllm.bf16_head_argmax_keys_sm103
     calls = []
 
-    def record(inputs: torch.Tensor, *args, **kwargs) -> torch.Tensor | None:
-        keys = native(inputs, *args, **kwargs)
-        calls.append((len(inputs), keys is not None))
-        return keys
+    def record(inputs: torch.Tensor, *args) -> None:
+        native(inputs, *args)
+        calls.append(len(inputs))
 
     results = []
-    with patch.object(grouped, "try_bf16_head_keys", record):
+    with patch.object(torch.ops.trtllm, "bf16_head_argmax_keys_sm103", record):
         for rows in (3, 4, 5):
             x = head.weight.new_zeros((rows, 5120))
             start = rank * max_rows
@@ -499,26 +496,16 @@ def _run_sm103_dep4(world: int) -> bool:
             graph.replay()
             results.append((tokens.clone(), (x @ head.weight.T).argmax(-1)))
 
-        # Only the winning shard declines the native launch. It must still publish
-        # the lower token in this round while its peers use native keys.
-        x = head.weight.new_zeros((3, 5120))
-        start = rank * max_rows
-        x[:, start : start + len(x)].fill_diagonal_(1)
-        refusal = patch("torch.ops.trtllm.bf16_head_argmax_keys_sm103", return_value=False)
-        with refusal if rank == 1 else nullcontext():
-            tokens = group.sample(group.logits(x))
-        results.append((tokens.clone(), (x @ head.weight.T).argmax(-1)))
-
-        # The same 12 rows must use logits for temperature sampling.
+        # Temperature sampling must use logits even at 12 total rows.
         temperatures = torch.ones(3, device="cuda")
         seeds = torch.arange(3, device="cuda")
-        logits = group.logits(x, temperatures, seeds, torch.zeros_like(seeds))
+        logits = group.logits(x[:3], temperatures, seeds, torch.zeros_like(seeds))
         group.sample(logits)
 
     # Finish all collective rounds before checking any rank's observations.
     torch.cuda.synchronize()
     assert logits.shape == (12, shard)
-    assert calls == [(12, True)] * 2 + [(16, True)] * 2 + [(12, rank != 1)]
+    assert calls == [12, 12, 16, 16]
     for actual, expected in results:
         assert torch.equal(actual, expected), f"rank {rank}: {actual} != {expected}"
     return True

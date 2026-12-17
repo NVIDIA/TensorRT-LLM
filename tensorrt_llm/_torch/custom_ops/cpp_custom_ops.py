@@ -1939,11 +1939,6 @@ def _register_fake():
         del out_shape[cp_dim]
         return gathered_o.new_empty(*out_shape)
 
-    @torch.library.register_fake("trtllm::bf16_head_argmax_keys_sm103")
-    def _(x: torch.Tensor, weight: torch.Tensor, valid_vocab: int, offset: int,
-          keys: torch.Tensor) -> bool:
-        return True
-
     @torch.library.register_fake("trtllm::lm_head_argmax")
     def _(input: torch.Tensor, weight: torch.Tensor, vocab_offset: int,
           round_logits: bool, scratch: torch.Tensor,

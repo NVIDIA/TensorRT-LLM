@@ -45,7 +45,6 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
 from ..distributed.peer_buffers import PeerBuffers, PeerTransport
-from ..modules.bf16_argmax_head import try_bf16_head_keys
 from ..pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
 from .sharded_sampling import prefer_argmax
 
@@ -572,7 +571,7 @@ class GroupShardedVerify:
         sampled = temperatures is not None
         self._sampled = sampled
         greedy = not sampled and self._local_keys is not None
-        use_native = greedy and total_rows <= self.sm103_argmax_rows
+        use_native = greedy and 0 < total_rows <= self.sm103_argmax_rows
         use_fused = False
         if greedy and not use_native:
             from ..kernels.blackwell.argmax_epilogue import (
@@ -639,15 +638,14 @@ class GroupShardedVerify:
         self._fused_argmax_active = False
         if use_native:
             assert self._local_keys is not None
-            keys = try_bf16_head_keys(
+            torch.ops.trtllm.bf16_head_argmax_keys_sm103(
                 self.rows[:total_rows],
                 self.weight,
-                valid_vocab=self.local_vocab,
-                vocab_offset=self.vocab_offset,
-                keys=self._local_keys,
+                self.local_vocab,
+                self.vocab_offset,
+                self._local_keys,
             )
-            # On refusal, publish from materialized logits without a JIT call inside the round.
-            self._fused_argmax_active = keys is not None
+            self._fused_argmax_active = True
         elif use_fused:
             assert self._local_keys is not None
             from ..kernels.blackwell.argmax_epilogue import bf16_head_argmax_keys

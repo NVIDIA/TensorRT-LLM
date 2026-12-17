@@ -39,28 +39,3 @@ def prepare_bf16_head(
     if group_size == 4 and valid_vocab == 32320:
         return capacity
     return min(capacity, _MAX_GREEDY_ROWS)
-
-
-def try_bf16_head_keys(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    *,
-    valid_vocab: int,
-    keys: torch.Tensor,
-    vocab_offset: int = 0,
-) -> torch.Tensor | None:
-    """Fold BF16 scores into ordered keys on a prepared SM103 device.
-
-    Args:
-        x: Contiguous CUDA BF16 [rows, hidden] activations.
-        weight: Contiguous CUDA BF16 [vocab, hidden] checkpoint shard.
-        valid_vocab: Number of valid rows before vocabulary padding.
-        keys: Pre-zeroed CUDA int64 [capacity] accumulator with capacity >= rows.
-        vocab_offset: Global token ID of the first row.
-
-    Returns:
-        A view of the first rows of keys, or None if the operator declined without writing.
-    """
-    if not torch.ops.trtllm.bf16_head_argmax_keys_sm103(x, weight, valid_vocab, vocab_offset, keys):
-        return None
-    return keys[: x.shape[0]]
