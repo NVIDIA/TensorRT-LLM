@@ -165,8 +165,9 @@ about 0.1 of each other.
   inside the reasoning block, and the forced `<ctrl2>` would land inside the call. Send
   `thinking` as `adaptive` instead.
 * The reasoning parser declares thinking bad words: tokens that must not follow the `<ctrl1>`
-  that opens the reasoning block. The server adds them to a request only on
-  `/v1/chat/completions` and on `/v1/messages`, which runs the same handler. It adds them only
+  that opens the reasoning block. The server adds them to a request on
+  `/v1/chat/completions`, on `/v1/messages`, which runs the same handler, and on
+  `/v1/responses`. `/v1/completions` takes a raw prompt and gets none. It adds them only
   when speculative decoding runs in one engine and `speculative_config.enable_penalty` is
   true. `enable_penalty` is off by default.
 * The words guard the first token of a reply with thinking on. With thinking off the prompt

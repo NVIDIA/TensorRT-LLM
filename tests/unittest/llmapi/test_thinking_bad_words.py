@@ -214,3 +214,58 @@ def test_openai_chat_leaves_the_request_alone_elsewhere(
     tmp_path, reasoning_parser, speculative_config
 ):
     assert not _bad_words_through_openai_chat(tmp_path, reasoning_parser, speculative_config)
+
+
+def _bad_words_through_openai_responses(tmp_path, reasoning_parser, speculative_config):
+    """The bad words the real `openai_responses` hands the engine for one request.
+
+    Responses preprocessing is stubbed, because it resolves model and conversation state.
+    The engine raises after it records the call.
+    """
+    import asyncio
+    from unittest.mock import AsyncMock, patch
+
+    from tensorrt_llm.serve.openai_protocol import ResponsesRequest
+
+    from .apps.openai_server_stub import make_stub_openai_server
+
+    seen = []
+
+    def generate_async(**kwargs):
+        seen.append(kwargs["sampling_params"])
+        raise ValueError("captured at the engine boundary")
+
+    server = make_stub_openai_server(
+        tmp_path,
+        "ergo",
+        SimpleNamespace(model_type="ergo", vocab_size=1024),
+        generate_async,
+        tokenizer=_ErgoPromptTokenizer(),
+    )
+    setattr(server.generator.args, "reasoning_parser", reasoning_parser)
+    setattr(server.generator.args, "speculative_config", speculative_config)
+    request = ResponsesRequest(model="ergo", input="hello", max_output_tokens=4)
+    with patch(
+        "tensorrt_llm.serve.openai_server.responses_api_request_preprocess",
+        new=AsyncMock(return_value=([1, 2, 3], SamplingParams(max_tokens=4))),
+    ):
+        response = asyncio.run(server.openai_responses(request, None))
+    assert b"captured at the engine boundary" in response.body, response.body
+    (sampling_params,) = seen
+    return sampling_params.bad
+
+
+def test_openai_responses_adds_the_words_where_the_deployment_applies_them(tmp_path):
+    bad = _bad_words_through_openai_responses(tmp_path, "ergo", _spec(enable_penalty=True))
+    assert bad == ERGO_WORDS
+
+
+@pytest.mark.parametrize(
+    "reasoning_parser, speculative_config",
+    [("ergo", None), ("ergo", _spec(enable_penalty=False)), (None, _spec(enable_penalty=True))],
+    ids=["no speculative decoding", "no enable_penalty", "no reasoning parser"],
+)
+def test_openai_responses_leaves_the_request_alone_elsewhere(
+    tmp_path, reasoning_parser, speculative_config
+):
+    assert not _bad_words_through_openai_responses(tmp_path, reasoning_parser, speculative_config)

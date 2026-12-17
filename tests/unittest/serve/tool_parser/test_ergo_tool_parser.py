@@ -309,6 +309,62 @@ def test_text_outside_the_calls_is_content_in_both_modes(tools, text, content, c
         assert _streamed([text[:cut], text[cut:]], tools) == (content, calls), cut
 
 
+# Replies where a `<ctrl3>` follows a `<ctrl3>` before any `<ctrl4>`: (text, content, calls).
+OPENED_AGAIN = [
+    (BOT + "oops" + WEATHER, "oops", [WEATHER_CALL]),
+    ("A" + BOT + BOT + WEATHER + " done.", "A done.", [WEATHER_CALL]),
+    (WEATHER + BOT + "x" + SEARCH, "x", [WEATHER_CALL, SEARCH_CALL]),
+    (BOT + "x" + BOT + "not json" + EOT + WEATHER, "xnot json", [WEATHER_CALL]),
+    (BOT + "x" + BOT + "y", "xy", []),
+]
+
+
+@pytest.mark.parametrize(("text", "content", "calls"), OPENED_AGAIN)
+def test_a_payload_starts_at_the_last_opening_token_before_its_close(
+    tools, text, content, calls
+) -> None:
+    """A `<ctrl3>` that another one follows before any `<ctrl4>` opened no payload."""
+    assert _whole(text, tools) == (content, calls)
+    for size in (1, 2, 3, 5, 8, len(text)):
+        assert _streamed(_pieces(text, size), tools) == (content, calls), size
+
+
+def test_a_call_opened_again_after_its_name_was_streamed_ends_there(tools) -> None:
+    """The client keeps the name, and the call that follows gets the next index."""
+    opened = BOT + '{"name":"get_weather","arguments":{"city":"Par'
+    text = "Checking." + opened + SEARCH + " Done."
+    for size in (1, 3, 7):
+        parser, content, calls = _stream(_pieces(text, size), tools)
+        assert content == "Checking. Done.", size
+        assert [name for name, _ in calls] == ["get_weather", "search_web"], size
+        assert json.dumps({"city": "Paris"}).startswith(calls[0][1]), size
+        assert json.loads(calls[1][1]) == {"query": "rain < 5 mm"}, size
+        again = parser.finish(tools)
+        assert (again.normal_text, again.calls) == ("", []), size
+    # One increment brings both opening tokens before a name is reported, so the text is content.
+    assert _streamed([text], tools) == _whole(text, tools)
+    assert _whole(text, tools) == ("Checking." + opened[len(BOT) :] + " Done.", [SEARCH_CALL])
+
+
+def test_parse_time_is_linear_in_the_opening_tokens(tools) -> None:
+    """Neither mode reads the reply again from each `<ctrl3>` that no `<ctrl4>` follows.
+
+    A pattern that matched from each `<ctrl3>` took 3.6 s for 10,000 of them in a whole
+    reply. A stream gave the base pass every open payload again and took 26 s for 4,000 that
+    each carried a name.
+    """
+    start = time.perf_counter()
+    assert _whole(BOT * 20000, tools) == ("", [])
+    assert _whole(BOT * 20000 + WEATHER, tools) == ("", [WEATHER_CALL])
+    assert _streamed([BOT] * 20000 + [WEATHER], tools) == ("", [WEATHER_CALL])
+    named = BOT + '{"name":"get_weather","argu'
+    _, content, calls = _stream([named] * 4000 + [SEARCH], tools)
+    assert content == ""
+    assert calls[:-1] == [("get_weather", "")] * 4000
+    assert json.loads(calls[-1][1]) == {"query": "rain < 5 mm"}
+    assert time.perf_counter() - start < 5
+
+
 def test_a_call_cut_off_before_its_close_is_content(tools) -> None:
     payload = '{"name":"get_weather","arguments":{"city":"Par'
     assert _whole("Checking." + BOT + payload, tools) == ("Checking." + payload, [])

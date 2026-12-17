@@ -84,6 +84,10 @@ class ErgoToolParser(BaseToolParser):
     empty because its call did not parse. The text outside the payloads is
     content wherever it stands: before, between and after the calls.
 
+    A `<ctrl3>` that another `<ctrl3>` follows before any `<ctrl4>` opened
+    no payload: the payload starts at the last `<ctrl3>` before the
+    `<ctrl4>`, and the text before it is text outside the payloads.
+
     A stream reports the name of a call before its payload is whole. When
     the whole payload then is not a call, or the stream ends inside it, the
     call ends there instead of turning into content: the client keeps the
@@ -106,9 +110,6 @@ class ErgoToolParser(BaseToolParser):
         # The base streaming pass tests for this text only when the buffer has
         # no `bot_token`, so a separator that holds one never matches there.
         self.tool_call_separator = self.eot_token + self.bot_token
-        self._call_pattern = re.compile(
-            rf"{re.escape(self.bot_token)}(.*?){re.escape(self.eot_token)}", re.DOTALL
-        )
         # The end of the stream that the base pass has not been given: a
         # number that may still grow, the text after the call it is reading,
         # then a tail that may still grow into `eot_token`.
@@ -152,10 +153,16 @@ class ErgoToolParser(BaseToolParser):
         and one cut off before its closing token.
         """
         content, calls, position = [], [], 0
-        for match in self._call_pattern.finditer(text):
-            content.append(self._without_tokens(text[position : match.start()]))
-            position = match.end()
-            payload = match.group(1)
+        # Each `eot_token` is searched for once and each stretch of text is read once, so the
+        # time is linear in the reply, whatever number of `bot_token` it holds.
+        while (end := text.find(self.eot_token, position)) != -1:
+            start = text.rfind(self.bot_token, position, end)
+            before = text[position : end if start == -1 else start]
+            content.append(self._without_tokens(before))
+            position = end + len(self.eot_token)
+            if start == -1:
+                continue
+            payload = text[start + len(self.bot_token) : end]
             call = self._load_call(payload)
             if call is None:
                 logger.warning_once(
@@ -228,7 +235,9 @@ class ErgoToolParser(BaseToolParser):
 
         The text before that call is released as content, and so is a whole
         payload that is not a call. When the name of such a payload was
-        reported, the call ends instead and the payload is dropped.
+        reported, the call ends instead and the payload is dropped. The same
+        holds for the text from a `bot_token` to the `bot_token` that follows
+        it before any `eot_token`.
         """
         pending, content = self._buffer + text, []
         self._buffer = ""
@@ -236,6 +245,21 @@ class ErgoToolParser(BaseToolParser):
             content.append(self._without_tokens(pending[:start]))
             pending = pending[start:]
             end = pending.find(self.eot_token)
+            reopened = pending.rfind(
+                self.bot_token, len(self.bot_token), len(pending) if end == -1 else end
+            )
+            if reopened != -1:
+                if self.current_tool_name_sent:
+                    logger.warning_once(
+                        "An Ergo tool call was opened again after its name was streamed and "
+                        f"ends with the arguments streamed so far: {pending[:200]!r}",
+                        key="ergo_tool_call_ended_early",
+                    )
+                    self._end_reported_call()
+                else:
+                    content.append(self._without_tokens(pending[:reopened]))
+                pending = pending[reopened:]
+                continue
             if end == -1:
                 break
             payload = pending[len(self.bot_token) : end]
@@ -274,7 +298,11 @@ class ErgoToolParser(BaseToolParser):
         the calls that follow get the next indices.
         """
         text = self._held + new_text
-        held = self._ends_with_partial_token(text, self.eot_token)
+        # `<ctrl3` is the one part of `bot_token` that is no part of `eot_token`.
+        held = max(
+            self._ends_with_partial_token(text, self.eot_token),
+            self._ends_with_partial_token(text, self.bot_token),
+        )
         text, self._held = text[: len(text) - held], text[len(text) - held :]
         content, text = self._take_for_base_pass(text)
         if text.startswith(self.bot_token) and not text.endswith(self.eot_token):

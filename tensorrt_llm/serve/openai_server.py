@@ -4563,6 +4563,15 @@ class OpenAIServer(_VideoRoutesMixin):
                     reasoning_parser_name=self.generator.args.reasoning_parser,
                     tool_parser_name=self.tool_parser,
                     has_tools=bool(request.tools))
+                # The request renders through the chat template, as a chat
+                # request does, so the reply starts in the same place.
+                add_thinking_bad_words(
+                    sampling_params,
+                    reasoning_parser=getattr(self.generator.args,
+                                             "reasoning_parser", None),
+                    speculative_config=getattr(self.generator.args,
+                                               "speculative_config", None),
+                )
             if (single_call_stops and request.tools
                     and request.tool_choice != "none"):
                 # A Responses request sets no stops of its own, so these
