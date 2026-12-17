@@ -51,6 +51,7 @@ from tensorrt_llm.quantization import QuantAlgo
 from ....conftest import llm_models_root
 from ...accuracy_core import GSM8K, LlmapiAccuracyTestHarness
 from .._env import scoped_env_overrides
+from .._hardware import require_multicast
 
 # The targets assert their own SM at construction: certification is per GPU architecture.
 skip_not_sm103 = pytest.mark.skipif(
@@ -110,6 +111,7 @@ class _MiniMaxM3Target(LlmapiAccuracyTestHarness):
 
     @contextmanager
     def _llm(self, eagle3: bool, piecewise: bool = False) -> Iterator[LLM]:
+        require_multicast(self.TP)
         spec = (
             Eagle3DecodingConfig(max_draft_len=3, speculative_model=self.EAGLE_PATH)
             if eagle3
