@@ -880,3 +880,34 @@ def test_flat_decoder_provider_rebind_rollback_and_detach(make_group: Callable) 
         view = rank.decoder._derived_view
         assert view.untyped_storage().data_ptr() == ptr
         assert torch.equal(view, vals)
+
+
+def test_dense_dwdp_layers_runs_only_inside_p1(make_group: Callable) -> None:
+    """dense_roots_available() must not invoke dense_dwdp_layers(), so a rank-local error stays in P1."""
+    group = make_group([RankSpec(attached=False)] * 2)
+    calls = [0, 0]
+    for idx, rank in enumerate(group.ranks):
+        dec = rank.decoder
+        layer_list = list(dec.layers)
+        del dec.layers
+
+        def _layers(i=idx, ls=layer_list):
+            calls[i] += 1
+            if i == 1:
+                raise RuntimeError("boom in dense_dwdp_layers")
+            return list(ls)
+
+        dec.dense_dwdp_layers = _layers
+
+    for rank in group.ranks:
+        assert dense_setup.dense_roots_available(rank.model)
+    assert calls == [0, 0]
+
+    group.run()
+    group.assert_collectives(1)
+    assert calls == [1, 1]
+    for rank in group.ranks:
+        assert rank.error is not None and rank.error[0] is DenseSetupError, rank.trace
+        assert "abandoned at collective #1" in rank.error[1]
+        assert "boom in dense_dwdp_layers" in rank.error[1]
+        assert rank.result is None

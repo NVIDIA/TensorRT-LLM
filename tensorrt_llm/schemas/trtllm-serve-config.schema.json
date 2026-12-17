@@ -9682,9 +9682,6 @@
                 "const": "ULYSSES"
               }
             },
-            "required": [
-              "cp_type"
-            ],
             "type": "object"
           },
           "enable_attention_dp": {

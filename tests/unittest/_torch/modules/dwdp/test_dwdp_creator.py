@@ -221,8 +221,13 @@ def _create(
         return managers[-1]
 
     def kv_cache_creator(**_kwargs: object) -> SimpleNamespace:
+        def _try_prepare_estimation(encoder_profile_scope: object = None) -> bool:
+            if deferred_weights:
+                log.append("try_prepare_estimation")
+            return kv_cache == "estimated"
+
         return SimpleNamespace(
-            try_prepare_estimation=lambda encoder_profile_scope=None: kv_cache == "estimated",
+            try_prepare_estimation=_try_prepare_estimation,
             release_encoder_profile_output=lambda: None,
             # The serving phase is rebuilt: this test pins the DWDP hand-off, not in-place expansion.
             can_reuse_kv_cache_manager_after_estimation=lambda _resources, _max_seq_len: False,
@@ -453,11 +458,12 @@ def test_deferred_weights_load_before_kv_cache_and_after_standalone_setup(
     log, _ = _create(monkeypatch, mode, kv_cache, deferred_weights=True)
     assert log.count("load_deferred_weights") == 1
     load_idx = log.index("load_deferred_weights")
+    prepare_idx = log.index("try_prepare_estimation")
     first_kv_idx = next(
         i for i, e in enumerate(log) if isinstance(e, tuple) and e[0] == "build_managers"
     )
     setup_idx = log.index("setup")
-    assert load_idx < first_kv_idx
+    assert load_idx < prepare_idx < first_kv_idx
     if mode == "standalone":
         assert setup_idx < load_idx
     else:

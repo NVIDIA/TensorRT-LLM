@@ -487,3 +487,70 @@ def test_named_root_triple_selects_only_named_parameters_and_buffers() -> None:
             attr_allow=frozenset(),
             exclude=frozenset(),
         )
+
+
+def test_named_root_triple_keeps_tied_registered_parameters_replicated() -> None:
+    """A tied registered param/buffer omitted from (path, module, names) keeps its storage replicated."""
+    table = nn.Module()
+    untied = nn.Parameter(torch.randn(16, 256, dtype=torch.bfloat16))
+    tied = nn.Parameter(torch.randn(16, 256, dtype=torch.bfloat16))
+    buf_backed = nn.Parameter(torch.randn(16, 256, dtype=torch.bfloat16))
+    table.register_parameter("l0_untied", untied)
+    table.register_parameter("l0_tied", tied)
+    table.register_parameter("tied_omitted", tied)
+    table.register_parameter("l0_buf_backed", buf_backed)
+    table.register_buffer("buf_omitted", buf_backed.detach().view(-1))
+    # Plain-attribute derived views (rebuilt by dense_dwdp_rebind) must not block untied params.
+    table._derived_view = untied.detach().view(-1)
+
+    class _OmittedTiedLayer:
+        def dense_dwdp_roots(self, segment: str) -> list[tuple]:
+            if segment != "attn":
+                return []
+            return [("table", table, ("l0_untied", "l0_tied", "l0_buf_backed"))]
+
+    layout = collect_dense_layout(
+        [(0, _OmittedTiedLayer())],
+        make_config(segments=("attn",)),
+        num_ranks=2,
+        device=torch.device("cpu"),
+        attr_allow=frozenset(),
+        exclude=frozenset(),
+    )
+    assert anchor_paths(layout, 0, ATTN) == [["table.l0_untied"]]
+    assert len(layout.warnings) == 2
+    assert any("table.tied_omitted" in w for w in layout.warnings)
+    assert any("table.buf_omitted" in w for w in layout.warnings)
+
+    with pytest.raises(DenseLayoutError, match="table.tied_omitted"):
+        collect_dense_layout(
+            [(0, _OmittedTiedLayer())],
+            make_config(segments=("attn",), strict=True),
+            num_ranks=2,
+            device=torch.device("cpu"),
+            attr_allow=frozenset(),
+            exclude=frozenset(),
+        )
+
+    # When every registered name sharing the storage is included in the same segment, it moves.
+    class _AllTiedIncludedLayer:
+        def dense_dwdp_roots(self, segment: str) -> list[tuple]:
+            if segment != "attn":
+                return []
+            return [
+                ("table", table, ("l0_untied", "l0_tied")),
+                ("table", table, ("tied_omitted",)),
+            ]
+
+    included = collect_dense_layout(
+        [(0, _AllTiedIncludedLayer())],
+        make_config(segments=("attn",), strict=True),
+        num_ranks=2,
+        device=torch.device("cpu"),
+        attr_allow=frozenset(),
+        exclude=frozenset(),
+    )
+    assert anchor_paths(included, 0, ATTN) == [
+        ["table.l0_untied"],
+        ["table.l0_tied", "table.tied_omitted"],
+    ]

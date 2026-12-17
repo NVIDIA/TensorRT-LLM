@@ -219,15 +219,17 @@ def dense_roots_available(model: nn.Module) -> bool:
     same on every rank: for a model without roots no rank makes a dense collective (standalone,
     no rank builds the group either), and a rank that asks for dense DWDP calls
     :func:`refuse_dense_dwdp_without_roots` instead.  The decoder is found as the expert DWDP
-    setup finds it; a model without one has no roots.
+    setup finds it; a model without one has no roots.  A decoder declaring ``dense_dwdp_layers()``
+    is accepted without invoking the hook here so it runs only inside P1 and any rank-local
+    failure stays inside collective #1 rather than stranding peers in ``Create_group()``.
     """
     try:
         decoder = dense_decoder(model)
     except RuntimeError:
         return False
-    return any(
-        callable(getattr(layer, "dense_dwdp_roots", None)) for layer in decoder_layers(decoder)
-    )
+    if _decoder_hook(decoder, "dense_dwdp_layers") is not None:
+        return True
+    return any(callable(getattr(layer, "dense_dwdp_roots", None)) for layer in decoder.layers)
 
 
 def refuse_dense_dwdp_without_roots(model: nn.Module) -> NoReturn:

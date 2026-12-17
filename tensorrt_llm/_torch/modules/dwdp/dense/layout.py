@@ -146,9 +146,10 @@ def collect_dense_layout(
     of the whole storage.
 
     Left in place with a warning (``config.strict``: :class:`~.types.DenseLayoutError`): a storage
-    referenced, through any reference, from more than one ``(layer, segment)``; a pooled storage,
-    whose ``nbytes`` exceeds the union of its references' byte ranges by more than
-    ``POOLED_SLACK_BYTES``.
+    referenced, through any reference, from more than one ``(layer, segment)``; a storage also
+    referenced by a registered parameter or buffer omitted from a ``(path, module, names)`` root;
+    a pooled storage, whose ``nbytes`` exceeds the union of its references' byte ranges by more
+    than ``POOLED_SLACK_BYTES``.
 
     Errors regardless of ``config.strict`` (:class:`~.types.DenseLayoutError`): a binding whose
     owner has ``_weights_transformed`` False; a binding dtype outside ``ALLOWED_DTYPES``; a binding
@@ -185,8 +186,9 @@ def collect_dense_layout(
     device = torch.device(device)
     kinds = switches.segments
 
+    covered = _covered_roots(layers, kinds)
     walks: dict[SegmentKey, list[_Reference]] = {}
-    for layer, roots in _covered_roots(layers, kinds):
+    for layer, roots in covered:
         for kind in kinds:
             walks[(layer, kind)] = _walk_segment(
                 layer,
@@ -197,7 +199,13 @@ def collect_dense_layout(
                 exclude=exclude,
             )
 
-    selected, warnings = _select_anchors(walks, min_bytes=config.min_bytes, strict=config.strict)
+    omitted_holders = _omitted_registered_holders(covered, kinds, device=device)
+    selected, warnings = _select_anchors(
+        walks,
+        min_bytes=config.min_bytes,
+        strict=config.strict,
+        omitted_holders=omitted_holders,
+    )
 
     blob_bytes: dict[SegmentKey, int] = {}
     anchors: dict[SegmentKey, list[AnchorRecord]] = {}
@@ -560,6 +568,50 @@ def _walk_segment(
     return references
 
 
+def _omitted_registered_holders(
+    covered: Sequence[tuple[int, dict[SegmentKind, _RootList]]],
+    kinds: Sequence[SegmentKind],
+    *,
+    device: torch.device,
+) -> dict[int, list[str]]:
+    """Storages referenced by registered params/buffers omitted from ``(path, module, names)`` roots."""
+    modules: dict[int, tuple[str, nn.Module]] = {}
+    selected: dict[int, set[str] | None] = {}
+    for _layer, roots in covered:
+        for kind in kinds:
+            for root_path, root, names in roots[kind]:
+                if names is None:
+                    for _sub_path, sub in root.named_modules(prefix=root_path):
+                        selected[id(sub)] = None
+                else:
+                    mid = id(root)
+                    modules.setdefault(mid, (root_path, root))
+                    if mid not in selected:
+                        selected[mid] = set(names)
+                    elif selected[mid] is not None:
+                        selected[mid].update(names)
+
+    omitted: dict[int, list[str]] = {}
+    for mid, (root_path, module) in modules.items():
+        chosen = selected.get(mid)
+        if chosen is None:
+            continue
+        for table in (module._parameters, module._buffers):
+            for name, tensor in table.items():
+                if tensor is None or name in chosen:
+                    continue
+                if tensor.device.type != device.type:
+                    continue
+                if device.index is not None and tensor.device.index != device.index:
+                    continue
+                storage = tensor.untyped_storage()
+                if storage.nbytes() == 0:
+                    continue
+                label = f"{root_path}.{name}" if root_path else name
+                omitted.setdefault(storage.data_ptr(), []).append(label)
+    return omitted
+
+
 def _reference_path(layer: int, module_path: str, name: str, index: int | None) -> str:
     suffix = "" if index is None else f"[{index}]"
     return f"layers.{layer}.{module_path}.{name}{suffix}"
@@ -594,7 +646,11 @@ def _module_tensors(
 
 
 def _select_anchors(
-    walks: Mapping[SegmentKey, list[_Reference]], *, min_bytes: int, strict: bool
+    walks: Mapping[SegmentKey, list[_Reference]],
+    *,
+    min_bytes: int,
+    strict: bool,
+    omitted_holders: Mapping[int, Sequence[str]] | None = None,
 ) -> tuple[dict[SegmentKey, list[list[_Reference]]], list[str]]:
     holders: dict[int, list[SegmentKey]] = {}
     for key, references in walks.items():
@@ -625,6 +681,22 @@ def _select_anchors(
                         warn_or_raise(
                             f"storage of {first.path} ({first.nbytes} bytes) is referenced from "
                             f"{owners}; it stays replicated",
+                            strict=strict,
+                            error=DenseLayoutError,
+                        )
+                    )
+                continue
+            omitted = () if omitted_holders is None else omitted_holders.get(storage_key, ())
+            if omitted:
+                if storage_key not in reported_shared:
+                    reported_shared.add(storage_key)
+                    names_desc = ", ".join(omitted[:_MAX_LISTED])
+                    if len(omitted) > _MAX_LISTED:
+                        names_desc += f", ... (+{len(omitted) - _MAX_LISTED})"
+                    warnings.append(
+                        warn_or_raise(
+                            f"storage of {first.path} ({first.nbytes} bytes) is also referenced "
+                            f"by omitted registered name(s) {names_desc}; it stays replicated",
                             strict=strict,
                             error=DenseLayoutError,
                         )

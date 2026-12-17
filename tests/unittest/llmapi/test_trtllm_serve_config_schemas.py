@@ -3409,6 +3409,24 @@ _ULYSSES_STANDALONE_LAUNCH = {
         ({**_STANDALONE_LAUNCH, "cuda_graph_config": {}}, "cuda_graph_config=None"),
         ({**_STANDALONE_LAUNCH, "lora_config": {}}, "lora_config=None"),
         ({**_STANDALONE_LAUNCH, "pipeline_parallel_size": 2}, "pipeline_parallel_size=1"),
+        (_ULYSSES_STANDALONE_LAUNCH, None),
+        ({**_ULYSSES_STANDALONE_LAUNCH, "cp_config": {}}, None),
+        (
+            {**_ULYSSES_STANDALONE_LAUNCH, "enable_attention_dp": True},
+            "enable_attention_dp=False with Ulysses",
+        ),
+        (
+            {**_ULYSSES_STANDALONE_LAUNCH, "tensor_parallel_size": 2},
+            "tensor_parallel_size=1 with Ulysses",
+        ),
+        (
+            {**_ULYSSES_STANDALONE_LAUNCH, "cp_config": {"cp_type": "HELIX"}},
+            "cp_config.cp_type=ULYSSES",
+        ),
+        (
+            {**_ULYSSES_STANDALONE_LAUNCH, "cp_config": None},
+            "cp_config.cp_type",
+        ),
     ],
 )
 def test_dwdp_launch_rules_match_runtime(
@@ -3425,56 +3443,6 @@ def test_dwdp_launch_rules_match_runtime(
     else:
         with pytest.raises(ValueError, match=error):
             TorchLlmArgs(model="/tmp/dummy_model", skip_tokenizer_init=True, **launch)
-
-    for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):
-        validator = Draft202012Validator(schemas[filename])
-        assert validator.is_valid(launch) == (error is None), filename
-        if filename == generator.DISAGG_SCHEMA:
-            for section in ("context_servers", "generation_servers"):
-                assert validator.is_valid({section: launch}) == (error is None), section
-
-
-@pytest.mark.parametrize(
-    ("launch", "error"),
-    [
-        (_ULYSSES_STANDALONE_LAUNCH, None),
-        (
-            {**_ULYSSES_STANDALONE_LAUNCH, "enable_attention_dp": True},
-            "enable_attention_dp=False with Ulysses",
-        ),
-        (
-            {**_ULYSSES_STANDALONE_LAUNCH, "tensor_parallel_size": 2},
-            "tensor_parallel_size=1 with Ulysses",
-        ),
-        (
-            {**_ULYSSES_STANDALONE_LAUNCH, "cp_config": {"cp_type": "HELIX"}},
-            "cp_config.cp_type=ULYSSES",
-        ),
-        (
-            {**_ULYSSES_STANDALONE_LAUNCH, "cp_config": None},
-            "cp_config.cp_type=ULYSSES",
-        ),
-    ],
-)
-def test_dwdp_ulysses_standalone_schema_rules_match_validator(
-    schemas: dict[str, dict], launch: dict[str, object], error: str | None
-) -> None:
-    """Both schemas mirror validate_dwdp_launch() for standalone Ulysses CP launches."""
-    from tensorrt_llm.llmapi.llm_args import CpConfig, DwdpConfig, TorchLlmArgs
-
-    base = TorchLlmArgs(model="/tmp/dummy_model", skip_tokenizer_init=True, cuda_graph_config=None)
-    cp_cfg = launch["cp_config"]
-    updates = {
-        **launch,
-        "dwdp_config": DwdpConfig(**launch["dwdp_config"]),
-        "cp_config": None if cp_cfg is None else CpConfig(**cp_cfg),
-    }
-    candidate = base.model_copy(update=updates)
-    if error is None:
-        candidate.validate_dwdp_launch()
-    else:
-        with pytest.raises(ValueError, match=error):
-            candidate.validate_dwdp_launch()
 
     for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):
         validator = Draft202012Validator(schemas[filename])

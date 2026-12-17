@@ -199,7 +199,6 @@ def _dwdp_launch_rules() -> list[dict]:
             cp_config={
                 "type": "object",
                 "properties": {"cp_type": {"const": "ULYSSES"}},
-                "required": ["cp_type"],
             },
             enable_attention_dp={"const": False},
             tensor_parallel_size={"const": 1},
