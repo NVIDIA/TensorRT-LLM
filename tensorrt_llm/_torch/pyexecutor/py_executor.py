@@ -14773,7 +14773,8 @@ class PyExecutor:
 
         Seeds this side's beam state from the handoff: the per-beam token, its
         cumulative log-prob, and an identity cache indirection. A beam whose
-        token is the end id finished during prefill and is latched for harvest
+        token is the end id or a one-token stop word finished during prefill
+        and is latched for harvest
         so the first CBA step pools it here -- the context server's own pool is
         not transferred (TRTLLM-14792), which is why its end id is masked for
         the CBA op so such a token stays in the beam slot and survives the
@@ -14859,26 +14860,34 @@ class PyExecutor:
         # match: length_penalty normalizes by seq_lens - prompt_lens, which
         # counts that token because it occupies the first generated slot.
 
-        # A beam whose handed-off token is the end id finished during prefill.
-        # The context server keeps such a token in its beam slot rather than
+        # A beam whose handed-off token is the end id, or a one-token stop word
+        # (an extra EOS such as stop_token_ids), finished during prefill. The
+        # context server keeps such a token in its beam slot rather than
         # pooling it (its end id is masked for the CBA op, see
         # _group_requests_with_metadata), precisely so it survives the handoff
         # and can be pooled here instead. Raise the harvest latch and the first
         # CBA step folds the path into this side's pool and frees the slot --
-        # the same route stop words take.
+        # the same route stop words take. Longer stop words cannot end within
+        # the one generated token.
+        end_ids = {
+            word[0]
+            for word in (getattr(req, "py_stop_words_list", None) or [])
+            if len(word) == 1
+        }
         end_id = req.py_end_id
         if end_id is not None and end_id >= 0:
-            finished_beams = [
-                beam_idx for beam_idx in range(
-                    min(beam_width, req.get_beam_width_by_iter()))
-                if first_gen_tokens[beam_idx] == end_id
-            ]
-            if finished_beams:
-                pending_harvest = beam_search_store.pending_harvest
-                pending_harvest[seq_slot,
-                                torch.tensor(finished_beams,
-                                             device=pending_harvest.device,
-                                             dtype=torch.long)] = True
+            end_ids.add(end_id)
+        finished_beams = [
+            beam_idx
+            for beam_idx in range(min(beam_width, req.get_beam_width_by_iter()))
+            if first_gen_tokens[beam_idx] in end_ids
+        ]
+        if finished_beams:
+            pending_harvest = beam_search_store.pending_harvest
+            pending_harvest[seq_slot,
+                            torch.tensor(finished_beams,
+                                         device=pending_harvest.device,
+                                         dtype=torch.long)] = True
         return True
 
     def _maybe_prepend_logprobs_and_logits(
