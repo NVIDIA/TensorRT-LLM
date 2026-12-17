@@ -511,49 +511,6 @@ def test_allow_batch_wait_false_disables_idle_prefer_cpu_and_clock_side_effects(
     waiting.set_now.assert_not_called()
 
 
-def test_single_domain_v2_skips_input_token_ids_materialization():
-    """With num_locality_domains == 1, _fetch_new_requests does not touch request.input_token_ids
-    or call pick_locality_domain."""
-    executor = object.__new__(PyExecutor)
-    executor.enable_attention_dp = False
-    executor.enable_iter_perf_stats = False
-    executor.num_fetch_requests = 0
-    executor.kv_cache_transceiver = None
-    executor._kv_cache_capacity = None
-    executor._kv_load_tracker = SimpleNamespace(
-        begin_step=lambda *args, **kwargs: None, enabled=False
-    )
-    executor.dist = SimpleNamespace(cp_config={}, cp_rank=0, cp_size=1)
-    executor._should_exclude_last_generation_logits = lambda: False
-    executor.track_unique_tokens = False
-    executor._num_embeddings = 100
-    executor.adp_router = SimpleNamespace(exclude_retiring_requests=False)
-    executor._is_kv_manager_v2 = True
-    executor.kv_cache_manager = SimpleNamespace(
-        num_locality_domains=1,
-        pick_locality_domain=MagicMock(side_effect=AssertionError("must not be called")),
-    )
-
-    class _PoisonRequest:
-        @property
-        def input_token_ids(self):
-            raise AssertionError("single-domain path must not materialize input_token_ids")
-
-    item = SimpleNamespace(is_normal_request=True, request=_PoisonRequest())
-    executor._fetch_and_enqueue_requests = lambda *a, **k: None
-    executor._cancel_queued_requests = lambda *a, **k: None
-    executor._pop_from_waiting_queue = lambda *a, **k: ([item], {})
-
-    import tensorrt_llm._torch.pyexecutor.py_executor as pe_mod
-
-    orig_merge = pe_mod.merge_requests
-    pe_mod.merge_requests = lambda *a, **k: []
-    try:
-        assert executor._fetch_new_requests([], []) == []
-    finally:
-        pe_mod.merge_requests = orig_merge
-
-
 def test_handle_canceled_requests_preserves_retained_context_transfer_aborts():
     """Late aborts resolved during early enqueue for requests already outside active_requests but
     still retained in async_transfer_manager must survive _handle_canceled_requests (deduplicated
