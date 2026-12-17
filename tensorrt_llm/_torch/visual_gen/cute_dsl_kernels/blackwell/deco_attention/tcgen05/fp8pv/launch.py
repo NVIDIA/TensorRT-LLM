@@ -35,10 +35,10 @@ from .kernel import PingPongAttention
 from .tuning import tuning
 
 
-def split_plan(s: int, h: int, b: int, sm_count: int) -> tuple[int, int, int]:
+def split_plan(s: int, sk: int, h: int, b: int, sm_count: int) -> tuple[int, int, int]:
     """Return (work units, units of the main launch, KV pieces per unit of the split launch) at this shape."""
     n_units = ((s + 255) // 256) * h * b
-    n_kv = key_tiles(s)
+    n_kv = key_tiles(sk)
     n_full = (n_units // sm_count) * sm_count
     rem = n_units - n_full
     n_parts = 1
@@ -52,14 +52,14 @@ def split_plan(s: int, h: int, b: int, sm_count: int) -> tuple[int, int, int]:
     return n_units, n_full, n_parts
 
 
-def scratch(b: int, s: int, h: int, sm_count: int) -> Layout:
+def scratch(b: int, s: int, sk: int, h: int, sm_count: int) -> Layout:
     """Return the merge scratch of the split launch at this shape, name -> (dtype, shape); empty without one.
 
     A merge slot is a (tail unit, KV piece, O tile) triple. The pieces write its unnormalized O rows and (anchor, row
     sum) pairs before they are read. The word of a unit's first slot of a tile counts the pieces that published the
     tile; it must be zero when the launch starts (the piece that merges zeroes it again).
     """
-    n_units, n_full, n_parts = split_plan(s, h, b, sm_count)
+    n_units, n_full, n_parts = split_plan(s, sk, h, b, sm_count)
     n_slots = (n_units - n_full) * n_parts * 2
     if not n_slots:
         return {}
@@ -84,13 +84,22 @@ def _get_compiled(
     pdl: bool,
     lens: bool,
     rescale_threshold: float,
+    qk_dtype: str = "nvfp4",
 ) -> Callable:
-    """Return the kernel compiled for args, kept per key: the device and its SM count, the channels of the QK build,
-    the cluster shape (CTA pairs or single CTAs), the launch kind (main or split launch, as a programmatic dependent
-    or not), with or without lengths, and the rescale threshold."""
+    """Return the kernel compiled for args, kept per key."""
     return compiled(
         _compiled,
-        (device.index, sm_count, qk_channels, cluster_m, split, pdl, lens, rescale_threshold),
+        (
+            device.index,
+            sm_count,
+            qk_channels,
+            qk_dtype,
+            cluster_m,
+            split,
+            pdl,
+            lens,
+            rescale_threshold,
+        ),
         lambda: (
             PingPongAttention(
                 sm_count,
@@ -100,6 +109,7 @@ def _get_compiled(
                 pdl=pdl,
                 lens=lens,
                 rescale_threshold=rescale_threshold,
+                qk_dtype=qk_dtype,
             ),
             *args,
         ),
@@ -112,6 +122,7 @@ def _make_args(
     v_mean: torch.Tensor,
     o: torch.Tensor,
     s: int,
+    sk: int,
     h: int,
     b: int,
     score_scale: torch.Tensor,
@@ -128,6 +139,7 @@ def _make_args(
         gmem_ptr(cutlass.BFloat16, v_mean),
         gmem_ptr(cutlass.BFloat16, o),
         Int32(s),
+        Int32(sk),
         Int32(h),
         Int32(b),
         Int64(score_scale.data_ptr()),
@@ -146,34 +158,42 @@ def _make_args(
 def run(
     buffers: dict[str, torch.Tensor],
     o: torch.Tensor,
+    sk: int,
     qk_channels: int,
     lens: torch.Tensor | None,
     rescale_threshold: float,
+    qk_dtype: str = "nvfp4",
 ) -> None:
-    """Run the NVFP4 Q'K' + FP8 PV attention on the operands of the preparation into BF16 o [B, S, H, 128].
+    """Run the Q'K' (NVFP4 or MXFP8) + FP8 PV attention on the operands of the preparation into BF16 o [B, SQ, H, 128].
 
-    * qk_channels: the channels of the QK build of the operands (constants.qk_channels). rescale_threshold: one of
-      constants.RESCALE_THRESHOLDS["fp8"].
-    * buffers: the buffers of the call, the layout of this package. score_scale is the multiplier of the raw scores
-      in log2 units, a power of two of at least 2^softmax.MIN_SCORE_LOG2, and stays on the device like v8_scale.
-    * Every launch goes to the current stream; nothing here reads a device value or allocates (graph-capturable).
-    * lens: None, or the int32 valid prefix lengths [B] of the preparation, read in place by the kernel variant with
-      lengths; the launch plan follows the padded sequence either way.
+    sk is the sequence length of k and v. The kernel takes its score scale (at least 2^MIN_SCORE_LOG2) and v8_scale on
+    the device, allocates nothing and reads no device value back, so prepare and attention capture into one CUDA graph
+    once the configuration has been compiled.
     """
     q4, k4, q_sf, k_sf, v8, v_mean, score_scale, v8_scale = (
         buffers[n] for n in ("q4", "k4", "q_sf", "k_sf", "v8", "v_mean", "score_scale", "v8_scale")
     )
-    qk_ptrs = (
-        gmem_ptr(cutlass.Float4E2M1FN, q4),
-        gmem_ptr(cutlass.Float4E2M1FN, k4),
-        gmem_ptr(cutlass.Float8E4M3FN, q_sf),
-        gmem_ptr(cutlass.Float8E4M3FN, k_sf),
-    )
+    if qk_dtype == "mxfp8":
+        qk_ptrs = (
+            gmem_ptr(cutlass.Float8E4M3FN, q4),
+            gmem_ptr(cutlass.Float8E4M3FN, k4),
+            gmem_ptr(cutlass.Float8E8M0FNU, q_sf),
+            gmem_ptr(cutlass.Float8E8M0FNU, k_sf),
+        )
+    elif qk_dtype == "nvfp4":
+        qk_ptrs = (
+            gmem_ptr(cutlass.Float4E2M1FN, q4),
+            gmem_ptr(cutlass.Float4E2M1FN, k4),
+            gmem_ptr(cutlass.Float8E4M3FN, q_sf),
+            gmem_ptr(cutlass.Float8E4M3FN, k_sf),
+        )
+    else:
+        raise ValueError(f"unsupported QK format {qk_dtype!r}")
     b, s, h, _ = q4.shape
     dev = q4.device
     stream = current_stream(dev)
     sm_count = num_sms(dev)
-    _, n_full, n_parts = split_plan(s, h, b, sm_count)
+    _, n_full, n_parts = split_plan(s, sk, h, b, sm_count)
 
     def make_args(n_parts=1, ws=None):
         return _make_args(
@@ -182,6 +202,7 @@ def run(
             v_mean,
             o,
             s,
+            sk,
             h,
             b,
             score_scale,
@@ -213,6 +234,7 @@ def run(
             pdl=pdl,
             lens=lens is not None,
             rescale_threshold=rescale_threshold,
+            qk_dtype=qk_dtype,
         )(*args)
     if "split_flags" in buffers:
         # last partial wave: every remaining unit split into n_parts KV pieces (at most one piece per SM)
@@ -228,4 +250,5 @@ def run(
             pdl=pdl and n_full > 0,
             lens=lens is not None,
             rescale_threshold=rescale_threshold,
+            qk_dtype=qk_dtype,
         )(*args)

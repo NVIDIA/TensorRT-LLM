@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig, MooncakeStoreConfig, TorchLlmArgs
 
 __all__ = [
+    "apply_connector_overrides",
     "apply_effective_settings",
     "apply_transferring_role_overrides",
     "disable_native_kv_offload",
@@ -81,21 +82,38 @@ def apply_effective_settings(llm_args: "TorchLlmArgs") -> None:
     if role is None and pool is not None:
         role = StoreRole(pool.role)
     if role is not None and role.transfers:
-        apply_transferring_role_overrides(kv_cache_config)
+        apply_transferring_role_overrides(
+            kv_cache_config,
+            keep_host_tier=pool is not None and pool.host_tier_chain and role.saves,
+        )
 
 
-def apply_transferring_role_overrides(kv_cache_config: "KvCacheConfig") -> None:
+def apply_connector_overrides(kv_cache_config: "KvCacheConfig", kv_connector_manager) -> None:
+    """`apply_transferring_role_overrides` for the connector manager built for this executor."""
+    if not kv_connector_manager.capacity_only:
+        apply_transferring_role_overrides(
+            kv_cache_config,
+            keep_host_tier=kv_connector_manager.accepts_cache_tiers_below_gpu is True,
+        )
+
+
+def apply_transferring_role_overrides(
+    kv_cache_config: "KvCacheConfig", *, keep_host_tier: bool = False
+) -> None:
     """Every setting the pool supersedes for a role that moves KV.
 
     Call this behind whichever answer about the role the caller has: the
     resolved config before any worker exists, and `capacity_only` off the
-    worker once one does.
+    worker once one does. `keep_host_tier` keeps the tiers below GPU for a
+    worker that accepts them.
     """
-    disable_native_kv_offload(kv_cache_config)
+    disable_native_kv_offload(kv_cache_config, keep_host_tier=keep_host_tier)
     disable_partial_reuse(kv_cache_config)
 
 
-def disable_native_kv_offload(kv_cache_config: "KvCacheConfig") -> None:
+def disable_native_kv_offload(
+    kv_cache_config: "KvCacheConfig", *, keep_host_tier: bool = False
+) -> None:
     """Turn off this engine's own host and disk cache tiers.
 
     For a role that transfers KV. Such a rank registers page addresses with the
@@ -107,7 +125,18 @@ def disable_native_kv_offload(kv_cache_config: "KvCacheConfig") -> None:
     Both fields are pinned to 0 rather than left unset, since a host_cache_size
     of None asks KVCacheManagerV2 to size a host tier automatically. Call this
     before the KV cache manager is built, which reads both to decide its tiers.
+
+    With `keep_host_tier` (`mooncake_store.host_tier_chain`) the tiers stay:
+    the pool sits behind the host tier, so lookups run GPU + host and then the
+    pool.
     """
+    if keep_host_tier:
+        logger.info(
+            "Keeping the native host tier under the mooncake-store connector "
+            f"(host_cache_size={kv_cache_config.host_cache_size}, "
+            f"disk_cache_size={kv_cache_config.disk_cache_size})"
+        )
+        return
     if kv_cache_config.host_cache_size == 0 and kv_cache_config.disk_cache_size == 0:
         return
     explicit = {

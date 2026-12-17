@@ -40,6 +40,7 @@ from .save_hidden_state import (SaveHiddenStatesResourceManager,
                                 SaveHiddenStatesSpecMetadata)
 from .spec_sampler_base import (SpecSampler, logit_edits_unsupported_reason,
                                 penalty_unsupported_reason,
+                                target_logprobs_unsupported_reason,
                                 verifies_through_edit_pass)
 from .suffix_automaton import SuffixAutomatonManager
 
@@ -466,6 +467,8 @@ def _build_spec_metadata(spec_config,
             spec_dec_mode=spec_config.spec_dec_mode,
             max_num_requests=max_num_requests,
             layers_to_capture=target_layer_ids,
+            project_captures=(spec_config.spec_dec_mode.is_dspark()
+                              and spec_config.context_kv_only),
             hidden_size=model_config.hidden_size,
             max_num_tokens=max_num_tokens,
             dtype=model_config.torch_dtype,
@@ -732,7 +735,9 @@ def get_spec_decoder(
             fused_sampling=fused_sampling,
             watermark_unsupported_reason=_watermark_unsupported_reason(
                 spec_config, sampler_args.watermark_config),
-            logit_edits_unsupported=logit_edits_unsupported_reason(spec_config))
+            logit_edits_unsupported=logit_edits_unsupported_reason(spec_config),
+            target_logprobs_unsupported=target_logprobs_unsupported_reason(
+                spec_config))
     raise ValueError(
         f"Unsupported speculative decoding mode: {spec_config.spec_dec_mode}")
 

@@ -401,6 +401,8 @@ def test_zero_counts_need_no_slots():
 class _Owner:
     """What a stand-in lender's weak references point at."""
 
+    kv_cache_map: dict[int, SimpleNamespace]
+
 
 _OWNER = _Owner()
 

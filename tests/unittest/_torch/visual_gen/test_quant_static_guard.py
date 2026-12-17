@@ -29,6 +29,8 @@ pytestmark = pytest.mark.cpu_only
 class _StubLinear:
     """Records the weight dictionaries passed to load_weights."""
 
+    weight: torch.Tensor
+
     quant_config: QuantConfig | None = None
 
     def __init__(self, quant_algo=None, force_dynamic_quantization=False):

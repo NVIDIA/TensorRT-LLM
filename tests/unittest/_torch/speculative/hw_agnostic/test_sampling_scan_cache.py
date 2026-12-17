@@ -15,6 +15,10 @@ pytestmark = pytest.mark.cpu_only
 
 
 class _Req:
+    is_dummy_request: bool
+    is_cuda_graph_dummy: bool
+    py_verify_len: int
+
     def __init__(self, rid, slot, temperature, **params):
         self.py_request_id, self.py_seq_slot, self.temperature = rid, slot, temperature
         self.params = dict(top_k=20, top_p=0.9, min_p=None, seed=None) | params
@@ -42,6 +46,7 @@ def _metadata(**overrides):
         shard_temperature_only_graphs=True,
         use_rejection_sampling=False,
         enable_penalty=False,
+        _logprob_state=[None, None],
     )
     fields.update(overrides)
     return types.SimpleNamespace(**fields)

@@ -122,6 +122,29 @@ def mapping_to_world_config(mapping: Mapping) -> WorldConfig:
                        enable_attention_dp=mapping.enable_attention_dp)
 
 
+def validate_transfer_mapping(mapping: Mapping) -> None:
+    """Check the cache layout before either transceiver registers its pools.
+
+    Args:
+        mapping: Parallel layout of the local cache.
+    """
+    if mapping.cp_size == 1:
+        return
+    # Both runtimes distribute blocks across CP ranks. Ulysses splits heads.
+    if not mapping.has_cp_helix():
+        raise ValueError(
+            f"Unsupported context parallelism for KV transfer "
+            f"(cp_size={mapping.cp_size}, cp_type={mapping.cp_config.get('cp_type')}). "
+            "Transfer supports only cp_size == 1 or helix CP.")
+    # The peer treats recurrent state as replicated when attention DP uses
+    # multiple TP ranks. It cannot identify a shard within the local CP group.
+    if (mapping.enable_attention_dp and mapping.tp_size > 1
+            and mapping.helix_adp_local_tp):
+        raise ValueError(
+            "Helix KV transfer does not support helix_adp_local_tp=True "
+            "with attention DP and tp_size > 1.")
+
+
 def create_kv_cache_transceiver(
     mapping: Mapping,
     dist: Distributed,
@@ -234,6 +257,7 @@ def create_kv_cache_transceiver(
                                     cache_transceiver_config)
 
     # Explicit legacy runtime: transceiver_runtime is None or "CPP".
+    validate_transfer_mapping(mapping)
     return BindKvCacheTransceiver(mapping, dist, kv_cache_manager,
                                   attention_type, cache_transceiver_config,
                                   mamba_cache_manager)
@@ -630,6 +654,15 @@ class KvCacheTransceiver(ABC):
         retains the cache and may retry.
         """
         self.shutdown()
+
+    def set_execution_stream(self, stream: Any) -> bool:
+        """Register the stream the model forwards run on (after warmup).
+
+        Implementations that copy received KV on the GPU order those copies
+        on this stream, so a copy never runs concurrently with a forward.
+        Returns whether the stream is in use; no-op (False) by default.
+        """
+        return False
 
     def shutdown(self) -> None:
         """Idempotently stop the transceiver and release registered resources.

@@ -99,20 +99,19 @@ def _make_server(
     enable_iter_perf_stats: bool = True,
     stats_gate: threading.Event | None = None,
     stats_error: Exception | None = None,
-) -> OpenAIServer:
+) -> tuple[OpenAIServer, _FakeGenerator]:
     server = object.__new__(OpenAIServer)
-    server.generator = _FakeGenerator(
+    generator = _FakeGenerator(
         stat_batches,
         iter_stats_max_iterations,
         enable_iter_perf_stats,
         stats_gate,
         stats_error,
     )
+    server.generator = generator
     server.metrics_collector = _FakeMetricsCollector()
     server._is_visual_gen = is_visual_gen
-    max_buffer_size = OpenAIServer._iteration_stats_buffer_maxlen(
-        server.generator.args.iter_stats_max_iterations
-    )
+    max_buffer_size = OpenAIServer._iteration_stats_buffer_maxlen(iter_stats_max_iterations)
     server._iteration_stats_buffer = deque(maxlen=max_buffer_size) if with_stats_buffer else None
     # The loop's default executor; a test that checks the dedicated metrics
     # thread installs (and shuts down) its own.
@@ -120,7 +119,7 @@ def _make_server(
     server._metrics_stats_read = None
     server._metrics_stats_read_waiting = False
     server._metrics_stats_read_consumed = True
-    return server
+    return server, generator
 
 
 def _response_content(response):
@@ -136,13 +135,13 @@ async def _run_ready_tasks():
 @pytest.mark.asyncio
 async def test_metrics_endpoint_reads_background_buffer():
     stats = [{"iter": 1}, {"iter": 2}]
-    server = _make_server([])
+    server, generator = _make_server([])
     server._iteration_stats_buffer.extend(stats)
 
     response = await server.get_iteration_stats()
 
     assert _response_content(response) == stats
-    assert server.generator.stats_timeouts == []
+    assert generator.stats_timeouts == []
 
     response = await server.get_iteration_stats()
     assert _response_content(response) == []
@@ -151,7 +150,7 @@ async def test_metrics_endpoint_reads_background_buffer():
 @pytest.mark.asyncio
 async def test_metrics_endpoint_reads_unbounded_background_buffer():
     stats = [{"iter": idx} for idx in range(3)]
-    server = _make_server([], iter_stats_max_iterations=-1)
+    server, _ = _make_server([], iter_stats_max_iterations=-1)
     assert server._iteration_stats_buffer.maxlen is None
     server._iteration_stats_buffer.extend(stats)
 
@@ -163,12 +162,12 @@ async def test_metrics_endpoint_reads_unbounded_background_buffer():
 @pytest.mark.asyncio
 async def test_metrics_endpoint_reads_queue_without_background_buffer():
     stats = [{"iter": 5}, {"iter": 6}]
-    server = _make_server([stats], with_stats_buffer=False)
+    server, generator = _make_server([stats], with_stats_buffer=False)
 
     response = await server.get_iteration_stats()
 
     assert _response_content(response) == stats
-    assert server.generator.stats_timeouts == [2]
+    assert generator.stats_timeouts == [2]
     assert server.metrics_collector.logged_stats == []
 
 
@@ -176,7 +175,7 @@ async def test_metrics_endpoint_reads_queue_without_background_buffer():
 async def test_metrics_endpoint_does_not_block_the_event_loop():
     """Responses keep streaming while /metrics waits for stats."""
     gate = threading.Event()
-    server = _make_server([[{"iter": 7}]], with_stats_buffer=False, stats_gate=gate)
+    server, _ = _make_server([[{"iter": 7}]], with_stats_buffer=False, stats_gate=gate)
 
     scrape = asyncio.create_task(server.get_iteration_stats())
     await _run_ready_tasks()
@@ -191,7 +190,7 @@ async def test_metrics_endpoint_does_not_block_the_event_loop():
 @pytest.mark.asyncio
 async def test_metrics_stats_read_runs_on_the_metrics_thread():
     """The waiting read stays off the default executor, which request handling uses."""
-    server = _make_server([[{"iter": 8}]], with_stats_buffer=False)
+    server, generator = _make_server([[{"iter": 8}]], with_stats_buffer=False)
     server._metrics_stats_executor = ThreadPoolExecutor(
         max_workers=1, thread_name_prefix=_METRICS_STATS_THREAD
     )
@@ -201,8 +200,8 @@ async def test_metrics_stats_read_runs_on_the_metrics_thread():
         server._metrics_stats_executor.shutdown(wait=True)
 
     assert _response_content(response) == [{"iter": 8}]
-    assert len(server.generator.stats_threads) == 1
-    assert server.generator.stats_threads[0].startswith(_METRICS_STATS_THREAD)
+    assert len(generator.stats_threads) == 1
+    assert generator.stats_threads[0].startswith(_METRICS_STATS_THREAD)
 
 
 @pytest.mark.asyncio
@@ -213,7 +212,9 @@ async def test_sustained_scraping_keeps_one_stats_read_in_flight():
     faster than one read per timeout would grow the backlog without bound.
     """
     gate = threading.Event()
-    server = _make_server([[{"iter": 8}], [{"iter": 9}]], with_stats_buffer=False, stats_gate=gate)
+    server, generator = _make_server(
+        [[{"iter": 8}], [{"iter": 9}]], with_stats_buffer=False, stats_gate=gate
+    )
 
     first = asyncio.create_task(server.get_iteration_stats())
     await _run_ready_tasks()
@@ -225,12 +226,12 @@ async def test_sustained_scraping_keeps_one_stats_read_in_flight():
 
     gate.set()
     assert _response_content(await first) == [{"iter": 8}]
-    assert len(server.generator.stats_timeouts) == 1
+    assert len(generator.stats_timeouts) == 1
 
     # Once the read finishes, the next scrape reads again.
     response = await server.get_iteration_stats()
     assert _response_content(response) == [{"iter": 9}]
-    assert len(server.generator.stats_timeouts) == 2
+    assert len(generator.stats_timeouts) == 2
 
 
 @pytest.mark.asyncio
@@ -241,7 +242,9 @@ async def test_stats_read_for_a_cancelled_scrape_goes_to_the_next_scrape():
     lose those iterations for good.
     """
     gate = threading.Event()
-    server = _make_server([[{"iter": 8}], [{"iter": 9}]], with_stats_buffer=False, stats_gate=gate)
+    server, generator = _make_server(
+        [[{"iter": 8}], [{"iter": 9}]], with_stats_buffer=False, stats_gate=gate
+    )
 
     abandoned = asyncio.create_task(server.get_iteration_stats())
     await _run_ready_tasks()
@@ -255,11 +258,11 @@ async def test_stats_read_for_a_cancelled_scrape_goes_to_the_next_scrape():
 
     response = await server.get_iteration_stats()
     assert _response_content(response) == [{"iter": 8}]
-    assert len(server.generator.stats_timeouts) == 1
+    assert len(generator.stats_timeouts) == 1
 
     response = await server.get_iteration_stats()
     assert _response_content(response) == [{"iter": 9}]
-    assert len(server.generator.stats_timeouts) == 2
+    assert len(generator.stats_timeouts) == 2
 
 
 @pytest.mark.skipif(
@@ -273,7 +276,9 @@ async def test_finished_read_stays_with_its_scrape_until_the_scrape_resumes():
     scrape is then cancelled before resuming.
     """
     gate = threading.Event()
-    server = _make_server([[{"iter": 8}], [{"iter": 9}]], with_stats_buffer=False, stats_gate=gate)
+    server, generator = _make_server(
+        [[{"iter": 8}], [{"iter": 9}]], with_stats_buffer=False, stats_gate=gate
+    )
 
     first = asyncio.create_task(server.get_iteration_stats())
     await _run_ready_tasks()
@@ -295,12 +300,12 @@ async def test_finished_read_stays_with_its_scrape_until_the_scrape_resumes():
 
     response = await server.get_iteration_stats()
     assert _response_content(response) == [{"iter": 8}]
-    assert len(server.generator.stats_timeouts) == 1
+    assert len(generator.stats_timeouts) == 1
 
 
 @pytest.mark.asyncio
 async def test_metrics_endpoint_reports_no_stats_when_executor_unreachable():
-    server = _make_server(
+    server, generator = _make_server(
         [],
         with_stats_buffer=False,
         stats_error=RPCCancelled("Server is shutting down, request cancelled"),
@@ -310,18 +315,18 @@ async def test_metrics_endpoint_reports_no_stats_when_executor_unreachable():
 
     assert response.status_code == 200
     assert _response_content(response) == []
-    assert server.generator.stats_timeouts == [2]
+    assert generator.stats_timeouts == [2]
 
 
 @pytest.mark.asyncio
 async def test_metrics_endpoint_does_not_poll_when_iteration_stats_disabled():
-    server = _make_server([], with_stats_buffer=False, enable_iter_perf_stats=False)
+    server, generator = _make_server([], with_stats_buffer=False, enable_iter_perf_stats=False)
 
     for _ in range(2):
         response = await server.get_iteration_stats()
         assert _response_content(response) == []
 
-    assert server.generator.stats_timeouts == []
+    assert generator.stats_timeouts == []
 
 
 @pytest.mark.parametrize(
@@ -332,7 +337,7 @@ async def test_metrics_endpoint_does_not_poll_when_iteration_stats_disabled():
 async def test_metrics_route_does_not_poll_iteration_stats_queue(
     enable_iter_perf_stats: bool, with_stats_buffer: bool
 ):
-    server = _make_server(
+    server, generator = _make_server(
         [],
         with_stats_buffer=with_stats_buffer,
         enable_iter_perf_stats=enable_iter_perf_stats,
@@ -350,7 +355,7 @@ async def test_metrics_route_does_not_poll_iteration_stats_queue(
 
     assert response.status_code == 200
     assert response.json() == []
-    assert server.generator.stats_timeouts == []
+    assert generator.stats_timeouts == []
 
 
 @pytest.mark.asyncio
@@ -362,10 +367,10 @@ async def test_metrics_endpoint_reads_visual_gen_stats():
             "numActiveRequests": 1,
         }
     ]
-    server = _make_server([stats], is_visual_gen=True)
+    server, generator = _make_server([stats], is_visual_gen=True)
 
     response = await server.get_iteration_stats()
 
     assert _response_content(response) == stats
-    assert server.generator.stats_timeouts == [None]
+    assert generator.stats_timeouts == [None]
     assert server.metrics_collector.logged_stats == []

@@ -327,6 +327,9 @@ def test_the_worker_is_one_monitored_executor_from_load_to_shutdown(monkeypatch)
             def setup_lazily(self):
                 pass
 
+            def poll(self, timeout: float = 0) -> bool:
+                return True
+
             def _recv_data(self, return_identity=False):
                 recv_count[0] += 1
                 if recv_count[0] > 64:
@@ -630,6 +633,130 @@ def test_a_stopping_worker_releases_the_monitor_even_when_serving_raised(monkeyp
             visual_gen_args=None,
         )
     assert released == [True]
+
+
+@pytest.mark.cpu_only
+def test_gatherer_stays_bounded_and_preserves_identity_after_unauthenticated_frames(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MemoryReportGatherer honors timeout, close(), and worker routing after invalid frames."""
+    import zmq
+
+    key = os.urandom(32)
+    gatherer = MemoryReportGatherer("tcp://127.0.0.1:*", key, world_size=1)
+    endpoint = f"tcp://127.0.0.1:{gatherer.port}"
+    raw_ctx = zmq.Context()
+    raw_dealer = raw_ctx.socket(zmq.DEALER)
+    raw_dealer.setsockopt(zmq.LINGER, 0)
+    raw_dealer.setsockopt(zmq.IDENTITY, b"unauthenticated-peer")
+    monitor = None
+    rejected = threading.Event()
+    report_started = threading.Event()
+    release_report = threading.Event()
+    owned_threads: list[threading.Thread] = []
+    try:
+        assert gatherer._queue is not None
+        orig_verify = gatherer._queue._verify_hmac
+
+        def tracked_verify(data: bytes | memoryview, actual_hmac: bytes | memoryview) -> bool:
+            valid = orig_verify(data, actual_hmac)
+            if not valid:
+                rejected.set()
+            return valid
+
+        gatherer._queue._verify_hmac = tracked_verify
+        raw_dealer.connect(endpoint)
+        raw_dealer.send(b"forged-before-gather" + b"\x00" * 32)
+        assert gatherer._queue.socket is not None
+        assert gatherer._queue.socket.poll(timeout=2000)
+
+        # Independent timeout catches unbounded blocking in _drain_registrations after a drop.
+        drain_box: list[list[dict]] = []
+        drain_thread = threading.Thread(
+            target=lambda: drain_box.append(gatherer.gather(timeout=0.3)), daemon=True
+        )
+        owned_threads.append(drain_thread)
+        drain_thread.start()
+        drain_thread.join(timeout=2.0)
+        assert not drain_thread.is_alive(), (
+            "gatherer.gather() blocked past timeout after an unauthenticated frame"
+        )
+        assert rejected.is_set()
+        assert len(drain_box) == 1 and len(drain_box[0]) == 1
+        assert drain_box[0][0]["status"] == "unavailable"
+
+        def _blocking_report(tag: str, rank: int | None = None, **kw: object) -> dict:
+            report_started.set()
+            release_report.wait(5.0)
+            return {"tag": tag, "rank": rank, "status": "ok", "groups": {}}
+
+        monkeypatch.setattr(triggers, "report_now", _blocking_report)
+        release_report.set()
+        monitor = WorkerMemoryMonitor(
+            device_id=None, rank=0, world_size=1, report_addr=endpoint, report_hmac_key=key
+        )
+        with monitor.startup():
+            pass
+        monitor.arm()
+
+        valid_box: list[list[dict]] = []
+        valid_thread = threading.Thread(
+            target=lambda: valid_box.append(gatherer.gather(timeout=3.0)), daemon=True
+        )
+        owned_threads.append(valid_thread)
+        valid_thread.start()
+        valid_thread.join(timeout=5.0)
+        assert not valid_thread.is_alive(), "gatherer.gather() blocked during valid reply"
+        assert len(valid_box) == 1 and len(valid_box[0]) == 1
+        assert valid_box[0][0]["status"] == "ok"
+        assert valid_box[0][0]["rank"] == 0
+
+        # With the worker reply withheld, an invalid frame during reply-wait must not
+        # block past concurrent close() or leave the gatherer lock held.
+        report_started.clear()
+        release_report.clear()
+        rejected.clear()
+        reply_box: list[list[dict]] = []
+        reply_thread = threading.Thread(
+            target=lambda: reply_box.append(gatherer.gather(timeout=5.0)), daemon=True
+        )
+        owned_threads.append(reply_thread)
+        reply_thread.start()
+        assert report_started.wait(timeout=2.0), "worker did not start second report"
+        raw_dealer.send(b"forged-during-reply-wait" + b"\x00" * 32)
+        assert rejected.wait(timeout=2.0), "reply-wait loop did not reject unauthenticated frame"
+
+        close_thread = threading.Thread(target=gatherer.close, daemon=True)
+        owned_threads.append(close_thread)
+        close_thread.start()
+        reply_thread.join(timeout=2.0)
+        assert not reply_thread.is_alive(), (
+            "gatherer.gather() blocked in reply-wait loop after invalid frame"
+        )
+        close_thread.join(timeout=2.0)
+        assert not close_thread.is_alive(), "gatherer.close() blocked on shutdown lock"
+        assert len(reply_box) == 1 and len(reply_box[0]) == 1
+        assert reply_box[0][0]["status"] == "unavailable"
+    finally:
+        release_report.set()
+        gatherer._stop.set()
+        report_queue = gatherer._queue
+        if any(thread.is_alive() for thread in owned_threads) and report_queue is not None:
+            try:
+                raw_dealer.send(report_queue._prepare_data(("wake",)), flags=zmq.NOBLOCK)
+            except zmq.ZMQError:
+                pass
+        for thread in owned_threads:
+            thread.join(timeout=3.0)
+        all_exited = all(not thread.is_alive() for thread in owned_threads)
+        if monitor is not None:
+            monitor.release()
+        raw_dealer.close()
+        raw_ctx.term()
+        if all_exited:
+            gatherer.close()
+        elif gatherer._queue is not None:
+            gatherer._queue.abandon_on_del()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")

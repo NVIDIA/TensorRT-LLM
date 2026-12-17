@@ -72,6 +72,9 @@ def _bare_proxy():
     proxy = GenerationExecutorProxy.__new__(GenerationExecutorProxy)
     # Keeps the __del__ -> shutdown() path a no-op at GC time.
     proxy.workers_started = False
+    proxy.doing_shutdown = False
+    proxy._thinking_requests = {}
+    proxy._thinking_lock = threading.Lock()
     return proxy
 
 
@@ -90,6 +93,8 @@ def _pre_shutdown(proxy):
 def test_batching_is_opt_in(monkeypatch):
     monkeypatch.delenv("TRTLLM_PROXY_BATCH_REQUESTS", raising=False)
     assert _create_request_sender(_RecordingQueue(), queue.Queue()) is None
+    strict_sender = _create_request_sender(_RecordingQueue(), queue.Queue(), "strict")
+    assert strict_sender is not None and strict_sender._batch_limit == 1
     monkeypatch.setenv("TRTLLM_PROXY_BATCH_REQUESTS", "1")
     assert isinstance(_create_request_sender(_RecordingQueue(), queue.Queue()), _RequestSender)
 
@@ -290,6 +295,7 @@ def test_proxy_decode_raw_frame_out_of_order_multi_beam_preserves_order_and_row_
     from tensorrt_llm.executor.utils import ResponseWrapper
     from tensorrt_llm.executor.zmq_wire.codec import (
         RawTensor,
+        ZmqStepResponse,
         encode_prompt_logprobs,
         encode_tensor_ref,
     )
@@ -445,6 +451,7 @@ def test_proxy_decode_raw_frame_out_of_order_multi_beam_preserves_order_and_row_
     assert wrapped.request_perf_metrics is not None
 
     rsp = wrapped._response
+    assert isinstance(rsp, ZmqStepResponse)
     assert rsp.client_id == handle
     assert rsp.request_id == engine_req_id
     res = rsp.result
@@ -648,6 +655,10 @@ def test_proxy_decode_suppresses_perf_metrics_when_disabled_but_anchors_time_bre
     assert tb["ctx_gpu_sample_time"] == pytest.approx(0.2)
 
 
+def _fail_frontend_postproc_startup(_proxy: GenerationExecutorProxy, _config: object) -> None:
+    raise ValueError("frontend postprocessing startup failed")
+
+
 def test_proxy_early_shutdown_cleans_ipc_dir_and_wire_session_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -658,10 +669,13 @@ def test_proxy_early_shutdown_cleans_ipc_dir_and_wire_session_state(
     from tensorrt_llm.executor.utils import PostprocWorkerConfig
     from tensorrt_llm.llmapi.engine_client import zmq_wire
 
-    # 1. Partially initialized proxy (strict mode + postproc workers raises in __init__).
+    # 1. Fail frontend postprocessing startup after wire state is initialized.
     monkeypatch.setenv("TLLM_ENGINE_PROTO_MODE", "strict")
+    monkeypatch.setattr(
+        GenerationExecutorProxy, "_configure_frontend_postproc", _fail_frontend_postproc_startup
+    )
     proxy = GenerationExecutorProxy.__new__(GenerationExecutorProxy)
-    with pytest.raises(ValueError, match="strict"):
+    with pytest.raises(ValueError, match="frontend postprocessing startup failed"):
         GenerationExecutorProxy.__init__(
             proxy,
             worker_kwargs={},
@@ -931,9 +945,12 @@ def test_proxy_init_early_failure_gc_finalizes_without_unraisable_exception(
         orig_shutdown(self)
 
     monkeypatch.setattr(GenerationExecutorProxy, "shutdown", _spy_shutdown)
+    monkeypatch.setattr(
+        GenerationExecutorProxy, "_configure_frontend_postproc", _fail_frontend_postproc_startup
+    )
 
     def _construct_and_fail() -> None:
-        with pytest.raises(ValueError, match="strict"):
+        with pytest.raises(ValueError, match="frontend postprocessing startup failed"):
             GenerationExecutorProxy(
                 worker_kwargs={},
                 postproc_worker_config=PostprocWorkerConfig(num_postprocess_workers=1),
@@ -1517,6 +1534,7 @@ def test_proxy_pending_shm_reclaimed_on_reset_and_cleared_on_response(
         with proxy_wire._PROXY_SEQ_LOCK:
             tracked_1 = list(proxy_wire._PROXY_PENDING_SHM[(session_death, 0)][6101])
         assert len(tracked_1) == 1
+        assert isinstance(tracked_1[0], pb.common_pb2.ShmLocation)
         path_1 = wc._shm_path_for_name(tracked_1[0].name)
         created_paths.append(path_1)
         assert path_1.exists()
@@ -1538,6 +1556,7 @@ def test_proxy_pending_shm_reclaimed_on_reset_and_cleared_on_response(
         with proxy_wire._PROXY_SEQ_LOCK:
             tracked_2 = list(proxy_wire._PROXY_PENDING_SHM[(session_ok, 0)][6102])
         assert len(tracked_2) == 1
+        assert isinstance(tracked_2[0], pb.common_pb2.ShmLocation)
         path_2 = wc._shm_path_for_name(tracked_2[0].name)
         created_paths.append(path_2)
         assert path_2.exists()
@@ -1639,7 +1658,7 @@ def test_proxy_shutdown_stops_dispatcher_before_closing_result_queue(
     from tensorrt_llm.executor.ipc import FusedIpcQueue, RawServeEngineFrame
     from tensorrt_llm.llmapi.utils import ManagedThread
 
-    monkeypatch.setattr(GenerationExecutorProxy, "_DISPATCH_RESULT_POLL_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(GenerationExecutorProxy, "_DISPATCH_DRAIN_TIMEOUT_S", 0.05)
 
     class _Closable:
         def __init__(self) -> None:
@@ -1658,6 +1677,7 @@ def test_proxy_shutdown_stops_dispatcher_before_closing_result_queue(
                 is_server=True,
                 fuse_message=False,
                 socket_type=zmq.PAIR,
+                recv_timeout=0.05,
                 name="test_missing_sentinel_result_queue",
             )
             self.get_entered = threading.Event()
@@ -1730,7 +1750,7 @@ def test_proxy_shutdown_stops_dispatcher_before_closing_result_queue(
 
     # 2. If a non-interruptible custom dispatcher stays alive past join timeout, shutdown()
     #    skips result_queue.close() instead of closing the socket from another thread.
-    monkeypatch.setattr(GenerationExecutorProxy, "_DISPATCH_SHUTDOWN_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(GenerationExecutorProxy, "_DISPATCH_STOP_TIMEOUT_S", 0.05)
 
     class _StuckThread:
         def __init__(self) -> None:
@@ -2007,6 +2027,7 @@ def test_attached_frontend_shutdown_keeps_shm_readable_for_live_worker_and_unlin
         with proxy_wire._PROXY_SEQ_LOCK:
             tracked_live = list(proxy_wire._PROXY_PENDING_SHM[(session_live, 1)][8101])
         assert len(tracked_live) == 1
+        assert isinstance(tracked_live[0], pb.common_pb2.ShmLocation)
         path_live = wc._shm_path_for_name(tracked_live[0].name)
         created_paths.append(path_live)
         assert path_live.exists()
@@ -2036,6 +2057,7 @@ def test_attached_frontend_shutdown_keeps_shm_readable_for_live_worker_and_unlin
         with proxy_wire._PROXY_SEQ_LOCK:
             tracked_dead = list(proxy_wire._PROXY_PENDING_SHM[(session_dead, 2)][8102])
         assert len(tracked_dead) == 1
+        assert isinstance(tracked_dead[0], pb.common_pb2.ShmLocation)
         path_dead = wc._shm_path_for_name(tracked_dead[0].name)
         created_paths.append(path_dead)
         assert path_dead.exists()
@@ -2196,6 +2218,7 @@ def test_pending_shm_stores_detached_copies_and_clears_on_pickled_response(
         with proxy_wire._PROXY_SEQ_LOCK:
             tracked = list(proxy_wire._PROXY_PENDING_SHM[(session_key, 0)][8201])
         assert len(tracked) == 1
+        assert isinstance(tracked[0], pb.common_pb2.ShmLocation)
         # Detached copy: distinct object from the protobuf submessage inside cmsg, same metadata.
         assert tracked[0] is not orig_locs[0]
         assert tracked[0].name == orig_locs[0].name

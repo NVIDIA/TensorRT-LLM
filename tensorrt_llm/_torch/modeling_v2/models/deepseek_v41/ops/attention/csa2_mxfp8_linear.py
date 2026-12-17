@@ -308,7 +308,7 @@ def _quantized_gemm(data, a_scale, weight, scale_sw, alpha, out=None, native_eag
         )
         return y if out is None else out.copy_(y)
     if _dense(m, n, k, graph=graph) and (
-        not capturing or dense_mxfp8_gemm_compiled(data.device, n, k)
+        not capturing or dense_mxfp8_gemm_compiled(data.device, n, k, m)
     ):
         return dense_mxfp8_gemm(data, a_scale, weight, scale_sw, alpha, out=out)
     y = mxfp8_gemm_autotuned(data, a_scale, weight, scale_sw, torch.bfloat16, _backends(m))

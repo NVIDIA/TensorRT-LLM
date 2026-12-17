@@ -57,6 +57,15 @@ if [[ "${infraDryRun:-false}" == "true" || "$stageName" != *Disagg* ]]; then
     slurm_install_setup
 fi
 
+# Canonicalize llmSrcNode so pytest's --rootdir and working dir agree when
+# fat_sqsh links /tmp/TensorRT-LLM -> /opt/trtllm-fat/TensorRT-LLM; otherwise
+# pytest emits ../../../ node IDs that break --test-list matching.
+realLlmSrcNode="$(realpath "$llmSrcNode")"
+if [ "$realLlmSrcNode" != "$llmSrcNode" ]; then
+    pytestCommand="${pytestCommand//$llmSrcNode/$realLlmSrcNode}"
+    llmSrcNode="$realLlmSrcNode"
+fi
+
 if [[ "$stageName" == *GB200* ]]; then
     echo "Checking Coherent GPU mapping (for GB200)..."
     grep Coherent /proc/driver/nvidia/params || echo "Unable to grep Coherent from /proc/driver/nvidia/params"
@@ -178,6 +187,12 @@ _sync_start_ms=$(_run_phase_now_ms)
 slurm_wait_all_ranks
 if [ "$_sync_ntasks" -gt 1 ]; then
     _emit_run_phase_line "{\"v\":1,\"layer\":\"L3\",\"kind\":\"phase\",\"phase_id\":\"rank_sync\",\"start_ms\":${_sync_start_ms},\"end_ms\":$(_run_phase_now_ms),\"meta\":{\"ntasks\":${_sync_ntasks}}}"
+fi
+
+# The MPI launcher strips SLURM_* before it starts pytest. Keep the allocation
+# size available to the CBTS coordinator without exposing MPI runtime state.
+if [[ -s "$coverageConfigFile" && ${SLURM_JOB_NUM_NODES:-1} -gt 1 && -z "${DISAGG_SERVING_TYPE:-}" ]]; then
+    export CBTS_SLURM_TOPOLOGY="${SLURM_NTASKS:-0}:${SLURM_JOB_NUM_NODES}"
 fi
 
 # Turn off "exit on error" so the following lines always run

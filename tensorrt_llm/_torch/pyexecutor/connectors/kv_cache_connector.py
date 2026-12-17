@@ -46,7 +46,7 @@ from tensorrt_llm.bindings import LlmRequestState
 from tensorrt_llm.bindings.internal.batch_manager import (
     KvCacheConnectorManager as KvCacheConnectorManagerCpp,
 )
-from tensorrt_llm.bindings.internal.batch_manager import LlmRequest
+from tensorrt_llm.bindings.internal.batch_manager import LlmRequest, LlmRequestType
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.logger import logger
 
@@ -73,6 +73,20 @@ def _is_dummy_request(request: LlmRequest) -> bool:
     if isinstance(request, PythonLlmRequest):
         return request.is_dummy_request or request.is_attention_dp_dummy
     return request.is_dummy_request is True
+
+
+def is_one_token_request(request: LlmRequest) -> bool:
+    """Whether a combined request ends with its context phase.
+
+    A beam-width-one context-and-generation request with max_tokens=1 takes its
+    token from the prefill, so it runs no generation step and rejects no draft
+    token. A context-only server admits it, e.g. for /health_generate.
+    """
+    return (
+        request.py_llm_request_type == LlmRequestType.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION
+        and request.max_new_tokens == 1
+        and request.py_beam_width == 1
+    )
 
 
 # Used to store data for a single inflight request.
@@ -186,6 +200,13 @@ def _satisfy_flat_abstracts(cls: type, base: type, pairs: Dict[str, str]) -> Non
         setattr(cls, flat, _flat_form_unavailable(flat, grouped))
 
 
+class KvCacheConnectorShutdownIncomplete(RuntimeError):
+    """Raised by `KvCacheConnectorWorker.shutdown` while the worker still holds memory the KV cache manager owns.
+
+    The executor then keeps the KV cache manager allocated until the process exits.
+    """
+
+
 class KvCacheConnectorWorker(ABC):
     # Opt in only when transfers, endpoints and completion are owner-local,
     # and the backend can safely share compatible cache content across owners.
@@ -247,6 +268,33 @@ class KvCacheConnectorWorker(ABC):
         up to the deployer.
         """
         return False
+
+    @property
+    def accepts_cache_tiers_below_gpu(self) -> bool:
+        """Whether this worker runs over KV cache tiers below GPU.
+
+        Cache tiers below GPU are refused while a connector transfers KV,
+        because migrating a page reassigns the GPU slot whose address the
+        connector registered, and a suspended request's pages move down a tier.
+        A worker can override this only if it touches a request's GPU pages
+        nowhere but within the iteration that allocates them, loading
+        synchronously there and saving nothing afterwards. It then receives the
+        KV cache manager through `bind_kv_cache_manager` before its layout is
+        registered.
+        """
+        return False
+
+    def bind_kv_cache_manager(self, kv_cache_manager: object) -> None:
+        """Receive the KV cache manager before `register_kv_cache_layout`; see
+        `accepts_cache_tiers_below_gpu`."""
+
+    @property
+    def pinned_host_bytes(self) -> int:
+        """Host memory this worker pins per rank once the KV cache manager is built.
+
+        The manager's automatic host tier leaves it free.
+        """
+        return 0
 
     def bind_connector_meta(self, metadata: object):
         self._metadata = metadata
@@ -453,6 +501,10 @@ class KvCacheConnectorWorker(ABC):
 
         Called once, after the executor's worker thread has joined, so no
         transfer can start afterwards. Implementations must be idempotent.
+
+        Raises:
+            KvCacheConnectorShutdownIncomplete: When memory the KV cache manager
+                would free is still in use or registered by the worker.
         """
 
 
@@ -518,6 +570,25 @@ class KvCacheConnectorScheduler(ABC):
             The number of tokens that can be loaded from remote KV cache.
             Whether the tokens will be loaded asynchronously.
         """
+
+    def probe_num_matched_tokens(
+        self, request: LlmRequest, num_computed_tokens: int
+    ) -> Optional[int]:
+        """Estimate what ``get_num_new_matched_tokens`` would offer, without its effects.
+
+        Used to rank queued context requests, so it may run long before the
+        request's own query, or for a request that is never queried. It may
+        renew the store's read lease (TTL) on the keys it finds, but must not
+        start a transfer, record an offer, or lower what a later query offers.
+        The KV cache V2 scheduler's store-aware ranking, context fill and
+        store lease touch use it; with this base implementation (None) they
+        stay inert.
+
+        Returns:
+            Tokens beyond ``num_computed_tokens`` the connector could supply
+            now, or None when it cannot tell without querying.
+        """
+        return None
 
     def reserve_prefix(
         self, request: LlmRequest, num_computed_tokens: int, reservation_id: int
@@ -709,17 +780,38 @@ class KvCacheConnectorSchedulerOutputRequest:
 
         is_v2 = isinstance(kv_cache_manager, KVCacheManagerV2)
         tokens = req.get_tokens(0)
+        in_context = req.state in (
+            LlmRequestState.CONTEXT_INIT,
+            LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS,
+        )
 
         new_block_ids_by_layer_group: List[List[int]] = []
         if is_v2:
             # Block hashes have no V2 accessor yet.
             block_hashes = []
             indices_by_group = kv_cache_manager.get_page_indices_by_layer_group(req)
+            # A context chunk can be allocated pages past the tokens it computes,
+            # e.g. for a drafter's lookahead, and can end inside a block. A
+            # connector would save such a page before all of its KV is written,
+            # so a page is reported once every row of its block is computed, or
+            # with the last chunk, which completes the prompt's final block.
+            reported_blocks = None
+            if req.state == LlmRequestState.CONTEXT_INIT:
+                last_chunk = req.context_remaining_length <= req.context_chunk_size
+                computed_end = req.context_current_position + min(
+                    req.context_remaining_length, req.context_chunk_size
+                )
+                tokens_per_block = kv_cache_manager.tokens_per_block
+                reported_blocks = (
+                    -(-computed_end // tokens_per_block)
+                    if last_chunk
+                    else computed_end // tokens_per_block
+                )
             while len(self.block_ids_by_layer_group) < len(indices_by_group):
                 self.block_ids_by_layer_group.append([])
             for layer_group_id, indices in enumerate(indices_by_group):
                 seen = self.block_ids_by_layer_group[layer_group_id]
-                new_ids = indices[len(seen) :]
+                new_ids = indices[len(seen) : reported_blocks]
                 seen.extend(new_ids)
                 new_block_ids_by_layer_group.append(new_ids)
             # A page index is scoped to a layer group, so several groups cannot
@@ -744,10 +836,7 @@ class KvCacheConnectorSchedulerOutputRequest:
         new_tokens = tokens[len(self.tokens) :]
         self.tokens.extend(new_tokens)
 
-        if req.state in (
-            LlmRequestState.CONTEXT_INIT,
-            LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS,
-        ):
+        if in_context:
             computed_position = req.context_current_position
             num_scheduled_tokens = min(req.context_remaining_length, req.context_chunk_size)
         else:
@@ -876,6 +965,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         scheduler: Optional[KvCacheConnectorScheduler],
         *,
         enable_attention_dp: bool = False,
+        context_only: bool = False,
         speculative_prefill_only: bool = False,
     ) -> None:
         """Bind the connector halves and the modes they run in.
@@ -913,12 +1003,22 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         #: because this disables most of the per-request path, which is too
         #: much to infer from a merely truthy value.
         self.capacity_only = worker.capacity_only is True
+        #: The server runs context phases only (a disaggregated context server);
+        #: see `KvCacheConnectorConfig.context_only`.
+        self.context_only = context_only is True
         #: See `KvCacheConnectorWorker.reports_failed_loads`. Compared against
         #: True like `capacity_only`, and off for a role that loads nothing.
         self.reports_failed_loads = worker.reports_failed_loads is True and not self.capacity_only
         self.requires_block_aligned_reuse = (
             worker.requires_block_aligned_reuse is True and not self.capacity_only
         )
+        #: See `KvCacheConnectorWorker.accepts_cache_tiers_below_gpu`.
+        self.accepts_cache_tiers_below_gpu = (
+            worker.accepts_cache_tiers_below_gpu is True and not self.capacity_only
+        )
+        #: See `KvCacheConnectorWorker.pinned_host_bytes`.
+        pinned = getattr(worker, "pinned_host_bytes", 0)
+        self.pinned_host_bytes = pinned if isinstance(pinned, int) and not self.capacity_only else 0
         if self.reports_failed_loads:
             self._validate_failed_load_reporting(worker)
         if speculative_prefill_only and not self.declares_speculative_prefill(
@@ -1313,6 +1413,32 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         self._finished_load_terminations = []
         return finished
 
+    def probe_num_matched_tokens(
+        self, request: LlmRequest, num_computed_tokens: int
+    ) -> Optional[int]:
+        """The leader's side-effect-free estimate of a request's connector prefix.
+
+        See `KvCacheConnectorScheduler.probe_num_matched_tokens`. Without
+        attention DP this is a leader broadcast, so every tensor-parallel rank
+        must call it for the same requests in the same order. A leader-side
+        failure answers None rather than raising: raising on the leader alone
+        would leave the other ranks waiting in the broadcast.
+        """
+        if (self.enable_attention_dp and request.is_dummy_request) or self.capacity_only:
+            return None
+
+        def probe() -> Optional[int]:
+            try:
+                return self.scheduler.probe_num_matched_tokens(request, num_computed_tokens)
+            except Exception as error:  # noqa: BLE001 - see the docstring
+                logger.warning(
+                    f"KV connector prefix probe failed for request {request.request_id}; "
+                    f"ranking it on the local cache only: {type(error).__name__}: {error}"
+                )
+                return None
+
+        return self._run_on_leader(probe)
+
     def query_num_new_matched_tokens(
         self, request: LlmRequest, num_computed_tokens: int
     ) -> Tuple[int, bool]:
@@ -1431,6 +1557,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             and not self.capacity_only
             and not _is_dummy_request(request)
             and request.is_context_only_request is not True
+            and not (self.context_only and is_one_token_request(request))
         )
 
     def _validate_speculative_prefill_request(self, request: LlmRequest) -> None:

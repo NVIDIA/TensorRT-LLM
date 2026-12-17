@@ -39,36 +39,39 @@ from torch import nn
 
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep.ops.moe.cute_dsl_megamoe_nvfp4 import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.cute_dsl_megamoe_nvfp4 import (  # noqa: E501
     cute_dsl_megamoe_nvfp4,
 )
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep.ops.moe.megamoe_expert_slots import (
-    megamoe_check_placement,
-    megamoe_default_placement,
-    megamoe_slot_table,
-)
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep.ops.moe.megamoe_placement import (
-    megamoe_placement_register,
-)
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep.ops.moe.megamoe_shared_expert import (
-    megamoe_shared_activation_buffers,
-)
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep.ops.moe.megamoe_stage_inputs import (
-    megamoe_stage_inputs,
-)
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep.ops.moe.megamoe_workspace import (
-    megamoe_ep_process_group,
-    megamoe_pick_bucket,
-    megamoe_shared_workspace_bytes,
-    megamoe_symm_regions,
-    megamoe_token_buckets,
-    megamoe_topk_idx_buffer,
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.dsv4_route_image import (
+    image_rows_select,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.dsv4_route_nvfp4_quant import (
     dsv4_route_nvfp4_quant,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.dsv4_router_logits import (
     dsv4_router_logits,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.megamoe_expert_slots import (
+    megamoe_check_placement,
+    megamoe_default_placement,
+    megamoe_slot_table,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.megamoe_placement import (
+    megamoe_placement_register,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.megamoe_shared_expert import (
+    megamoe_shared_activation_buffers,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.megamoe_stage_inputs import (
+    megamoe_stage_inputs,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.megamoe_workspace import (
+    megamoe_ep_process_group,
+    megamoe_pick_bucket,
+    megamoe_shared_workspace_bytes,
+    megamoe_symm_regions,
+    megamoe_token_buckets,
+    megamoe_topk_idx_buffer,
 )
 from tensorrt_llm.logger import logger
 
@@ -261,6 +264,7 @@ class _MegaMoe(nn.Module):
         self.gate_bias = nn.Parameter(
             torch.empty(mc.num_experts, dtype=torch.float32), requires_grad=False
         )
+        self.register_parameter("gate_bias_vl", None)
         self.build: Optional[MegaMoeBuild] = None
         self.shared_pack: Optional[dict] = None
         # The engine's warmup placement (when configured) learns this layer: registered in layer order on every rank.
@@ -318,15 +322,22 @@ class _MegaMoe(nn.Module):
         w = w / (torch.sum(w, dim=-1, keepdim=True) + 1e-20)  # norm_topk_prob
         return (w * self.cfg.routed_scaling_factor).contiguous(), ids.to(torch.int32)
 
-    def forward(self, x: torch.Tensor, all_rank_num_tokens: Sequence[int]) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        all_rank_num_tokens: Sequence[int],
+        image: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         """x [n, H] bf16 -> [n, H] bf16 (routed experts, plus the shared expert when fused)."""
         assert all_rank_num_tokens is not None, (
             "MegaMoE picks its launch bucket from every rank's row count"
         )
         bucket = megamoe_pick_bucket(self.build.buckets, max(int(c) for c in all_rank_num_tokens))
-        return self.run(x, bucket)
+        return self.run(x, bucket, image)
 
-    def run(self, x: torch.Tensor, bucket: int) -> torch.Tensor:
+    def run(
+        self, x: torch.Tensor, bucket: int, image: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
         mc, bd = self.mc, self.build
         n, hidden, dev = x.shape[0], mc.hidden, x.device
         r = bd.regions[bucket]
@@ -337,14 +348,59 @@ class _MegaMoe(nn.Module):
             x = x.contiguous()
             # fp32 K-chunk partials (one launch) at 65..1280 rows, which the route launch sums as it loads them
             logits = dsv4_router_logits(x, self.gate_weight, partials=True)
-            dsv4_route_nvfp4_quant(
-                logits, self.gate_bias, x, self.input_global_scale, self.topk, self.cfg.routed_scaling_factor,
-                torch.float32,
-                staged=(bd.idx[bucket], r.topk_weights, r.activation, r.activation_sf),
-                slot_of_expert=self.table, replicas=self.table.numel() > mc.num_experts,
-                mxfp8=bd.x8[bucket] if fused else None,
-                counters=None if self.placement is None else self.placement.counters(),
-            )  # fmt: skip
+            counters = None if self.placement is None else self.placement.counters()
+            replicas = self.table.numel() > mc.num_experts
+            if image is not None:
+                assert self.gate_bias_vl is not None, "an image step needs the vision routing bias"
+                img_counters = txt_counters = None
+                if counters is not None:
+                    hist, flag, bound, mask, offset = counters
+                    if mask is None:
+                        base = None
+                    else:
+                        m = min(n, max(0, mask.shape[0] - offset))
+                        base = image.new_zeros(n)
+                        if m > 0:
+                            base[:m] = mask[offset : offset + m].bool()
+                    img_live = image if base is None else (base & image)
+                    txt_live = (~image) if base is None else (base & (~image))
+                    if offset:
+                        img_mask = torch.zeros(offset + n, dtype=torch.int8, device=dev)
+                        txt_mask = torch.zeros(offset + n, dtype=torch.int8, device=dev)
+                        img_mask[offset:] = img_live.to(torch.int8)
+                        txt_mask[offset:] = txt_live.to(torch.int8)
+                    else:
+                        img_mask = img_live.to(torch.int8)
+                        txt_mask = txt_live.to(torch.int8)
+                    img_counters = (hist, flag, bound, img_mask, offset)
+                    txt_counters = (hist, flag, bound, txt_mask, offset)
+                dsv4_route_nvfp4_quant(
+                    logits, self.gate_bias_vl, x, self.input_global_scale, self.topk,
+                    self.cfg.routed_scaling_factor, torch.float32,
+                    staged=(bd.idx[bucket], r.topk_weights, r.activation, r.activation_sf),
+                    slot_of_expert=self.table, replicas=replicas,
+                    mxfp8=None, counters=img_counters,
+                )  # fmt: skip
+                image_slots = bd.idx[bucket][:n].clone()
+                image_weights = r.topk_weights[:n].clone()
+                dsv4_route_nvfp4_quant(
+                    logits, self.gate_bias, x, self.input_global_scale, self.topk,
+                    self.cfg.routed_scaling_factor, torch.float32,
+                    staged=(bd.idx[bucket], r.topk_weights, r.activation, r.activation_sf),
+                    slot_of_expert=self.table, replicas=replicas,
+                    mxfp8=bd.x8[bucket] if fused else None, counters=txt_counters,
+                )  # fmt: skip
+                image_rows_select(
+                    bd.idx[bucket][:n], r.topk_weights[:n], image_slots, image_weights, image
+                )
+            else:
+                dsv4_route_nvfp4_quant(
+                    logits, self.gate_bias, x, self.input_global_scale, self.topk,
+                    self.cfg.routed_scaling_factor, torch.float32,
+                    staged=(bd.idx[bucket], r.topk_weights, r.activation, r.activation_sf),
+                    slot_of_expert=self.table, replicas=replicas,
+                    mxfp8=bd.x8[bucket] if fused else None, counters=counters,
+                )  # fmt: skip
         else:  # an idle rank still takes part in every launch
             slots = torch.empty((0, self.topk), dtype=torch.int32, device=dev)
             weights = torch.empty((0, self.topk), dtype=torch.float32, device=dev)

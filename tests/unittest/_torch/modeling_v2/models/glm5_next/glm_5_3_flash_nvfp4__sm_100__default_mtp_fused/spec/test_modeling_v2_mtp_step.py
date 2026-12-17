@@ -189,6 +189,7 @@ def _batch(seed, ctx_lens, num_gens, draft_len, accept_depths, greedy=True):
         use_rejection_sampling=False,
         enable_penalty=False,
         is_cuda_graph=False,
+        request_logprob_divisors=None,
         sharded_target_logits=False,
         context_prompt_lookahead_tokens=torch.full(
             (len(ctx_lens),), -1, dtype=torch.int32, device=device

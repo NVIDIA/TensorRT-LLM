@@ -86,14 +86,16 @@ removeNetrc
 # Write the install script into WORK_DIR (mounted as /work inside the container).
 # Quoted heredoc (<<'INSTALL_EOF') prevents outer-shell expansion of LLM_TAR_ARTIFACT_PATH
 # and TAR_NAME; values are passed as positional arguments when the script is invoked.
-# All work is done inside /tmp/ in the container filesystem (not in the /work mount),
-# so the source tree (/tmp/TensorRT-LLM/) and installed packages are baked into the exported sqsh image.
+# All work is done under /opt/trtllm-fat inside the container rootfs (not /work and not /tmp,
+# since some Enroot/Pyxis clusters mount a job-private /tmp that is excluded from container rootfs),
+# so the source tree (/opt/trtllm-fat/TensorRT-LLM/) and installed packages are baked into the exported sqsh image.
 cat > "$WORK_DIR/install.sh" <<'INSTALL_EOF'
 #!/bin/bash
 set -euo pipefail
 LLM_TAR_ARTIFACT_PATH="$1"
 TAR_NAME="$2"
-cd /tmp
+mkdir -p /opt/trtllm-fat
+cd /opt/trtllm-fat
 tar -zxf "/work/$TAR_NAME"
 echo "[fat_build] Python/pip versions:"
 python3 --version
@@ -120,7 +122,7 @@ echo "[fat_build] Installing ray (required for --run-ray test jobs)..."
 pip3 install --no-user --retries 10 "ray[default]==2.55.1"
 echo "[fat_build] Installed TensorRT-LLM version:"
 pip3 show tensorrt-llm || true
-echo "$LLM_TAR_ARTIFACT_PATH" > /tmp/trtllm_installed.txt
+echo "$LLM_TAR_ARTIFACT_PATH" > /opt/trtllm-fat/trtllm_installed.txt
 echo "[fat_build] Install complete."
 INSTALL_EOF
 
