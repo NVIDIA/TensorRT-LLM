@@ -42,8 +42,8 @@ def nccl_process_group_options(backend: str = "nccl") -> Any:
 
     Returns:
         Fresh NCCL2 options, or None for other registered CUDA creators.
-        An unbound parent selects lazy initialization. A bound CUDA parent
-        supplies its own lazy initialization policy.
+        When supported, an unbound parent selects lazy initialization.
+        A bound CUDA parent supplies its own lazy initialization policy.
     """
     if not _uses_nccl2(backend):
         return None
@@ -57,13 +57,14 @@ def nccl_process_group_options(backend: str = "nccl") -> Any:
         stacklevel=1,
     )
     options: Any = dist.ProcessGroupNCCL.Options()
-    options.lazy_init = True
-    if dist.is_initialized():
-        parent = dist.group.WORLD
-        device = parent.bound_device_id
-        if device is not None and device.type == "cuda":
-            options.lazy_init = getattr(
-                parent._get_backend(device).options, "lazy_init", True)
+    if hasattr(options, "lazy_init"):
+        options.lazy_init = True
+        if dist.is_initialized():
+            parent = dist.group.WORLD
+            device = parent.bound_device_id
+            if device is not None and device.type == "cuda":
+                options.lazy_init = getattr(
+                    parent._get_backend(device).options, "lazy_init", True)
     options._timeout = dist.distributed_c10d._get_default_timeout(backend)
     return options
 
@@ -132,7 +133,7 @@ def device_mesh_backend_options(mesh_shape: tuple[int, ...]) -> dict[str, Any]:
         return {}
     parent = dist.group.WORLD
     device = parent.bound_device_id
-    if not options.lazy_init and device is not None:
+    if not getattr(options, "lazy_init", False) and device is not None:
         if parent._get_backend(device).supports_splitting:
             return {}
     backend_spec = dist.get_backend_config()

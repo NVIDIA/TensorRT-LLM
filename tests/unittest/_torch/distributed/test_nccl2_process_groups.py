@@ -42,6 +42,17 @@ def process_group_init(
     return initialize
 
 
+@pytest.fixture(params=[True, False], ids=["lazy-options", "eager-options"])
+def lazy_init_supported(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    fresh_nccl_backend: None,
+) -> bool:
+    if not request.param:
+        monkeypatch.setattr(dist.ProcessGroupNCCL, "Options", lambda: Mock(spec_set=["_timeout"]))
+    return request.param
+
+
 @pytest.fixture
 def mesh_startup(
     monkeypatch: pytest.MonkeyPatch,
@@ -142,9 +153,18 @@ class TestProcessGroupInitialization:
         assert process_group_init.call_args.kwargs.get("device_id") is None
         assert process_group_init.call_args.kwargs["pg_options"].lazy_init
 
-    @pytest.mark.parametrize("backend", ["cuda:nccl,cpu:gloo", dist.Backend.UNDEFINED])
+    @pytest.mark.parametrize(
+        ("backend", "lazy_init_supported"),
+        [
+            ("cuda:nccl,cpu:gloo", True),
+            (dist.Backend.UNDEFINED, True),
+            ("cuda:nccl,cpu:gloo", False),
+        ],
+        ids=["explicit-lazy-options", "automatic-lazy-options", "explicit-eager-options"],
+        indirect=["lazy_init_supported"],
+    )
     def test_implicit_binding_uses_selected_device(
-        self, process_group_init: Mock, backend: str
+        self, process_group_init: Mock, backend: str, lazy_init_supported: bool
     ) -> None:
         timeout = timedelta(seconds=180)
         initialization.init_torch_distributed(
@@ -153,7 +173,7 @@ class TestProcessGroupInitialization:
 
         arguments = process_group_init.call_args.kwargs
         assert arguments["device_id"] == torch.device("cuda", 1)
-        assert arguments["pg_options"].lazy_init
+        assert getattr(arguments["pg_options"], "lazy_init", False) is lazy_init_supported
         assert arguments["pg_options"]._timeout == arguments["timeout"] == timeout
 
     @pytest.mark.parametrize("selector", ["0", "1"])
@@ -191,6 +211,7 @@ class TestProcessGroupInitialization:
         fresh_nccl_backend: None,
         tmp_path: Path,
         parent_device: torch.device | None,
+        lazy_init_supported: bool,
     ) -> None:
         monkeypatch.setattr(
             torch.accelerator, "current_accelerator", lambda **kwargs: torch.device("cuda")
@@ -214,11 +235,14 @@ class TestProcessGroupInitialization:
             arguments = create_group.call_args.kwargs
             assert arguments["ranks"] == [0]
             assert arguments["use_local_synchronization"]
-            assert arguments["pg_options"].lazy_init
+            assert getattr(arguments["pg_options"], "lazy_init", False) is lazy_init_supported
             if parent_device is None:
                 assert arguments["device_id"] == torch.device("cuda", 0)
             else:
                 assert "device_id" not in arguments
+            with monkeypatch.context() as mesh_context:
+                mesh_context.setattr(dist, "get_backend", lambda group=None: "nccl")
+                assert pg_utils.device_mesh_backend_options((1,)) == {}
         finally:
             dist.destroy_process_group()
 
