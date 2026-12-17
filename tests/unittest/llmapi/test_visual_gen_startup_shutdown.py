@@ -56,11 +56,8 @@ def test_sigterm_after_visual_gen_startup_shuts_down_model(
 ) -> None:
     original_handler = signal.getsignal(signal.SIGTERM)
     model = MagicMock()
-    model.args.parallel_config = SimpleNamespace(
-        n_workers=1,
-        cfg_size=1,
-        ulysses_size=1,
-    )
+    # The startup record reads the real settings model.
+    model.args = visual_gen.VisualGenArgs()
 
     def interrupt_server_setup(*args, **kwargs) -> None:
         del args, kwargs
@@ -136,7 +133,8 @@ def test_the_media_load_pool_size_reaches_the_server(
         raise _ServerBuilt
 
     model = MagicMock()
-    model.args.parallel_config = SimpleNamespace(n_workers=1, cfg_size=1, ulysses_size=1)
+    # The startup record reads the real settings model.
+    model.args = visual_gen.VisualGenArgs()
     monkeypatch.setattr(visual_gen, "VisualGen", lambda **_: model)
     monkeypatch.setattr(serve, "OpenAIServer", build_server)
 

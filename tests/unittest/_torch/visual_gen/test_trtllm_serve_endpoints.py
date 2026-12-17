@@ -32,7 +32,7 @@ from datetime import datetime
 from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Optional
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
@@ -3582,6 +3582,61 @@ class TestVideoRequestX264:
         # CRF 0 is lossless in YUV; the RGB round trip moves a flat level by a step or two.
         means = frames.float().mean(dim=(1, 2, 3))
         assert torch.allclose(means, torch.tensor(levels, dtype=torch.float32), atol=2.0)
+
+    @pytest.mark.threadleak(enabled=False)  # offloaded encode uses a worker thread
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("fields", "env", "expected"),
+        [
+            ({"x264_preset": "veryfast", "x264_crf": 30}, None, ("veryfast", "30")),
+            ({}, "ultrafast", ("ultrafast", "23")),
+        ],
+        ids=["request", "server-variable"],
+    )
+    async def test_async_route_hands_the_settings_to_the_ffmpeg_command(
+        self, tmp_path, monkeypatch, fields, env, expected
+    ):
+        """Without an ffmpeg: the request's or the server's settings reach the libx264
+        command the real save and encoder build."""
+        if env is None:
+            monkeypatch.delenv("TRTLLM_VIDEO_ENCODING_X264_PRESET", raising=False)
+        else:
+            monkeypatch.setenv("TRTLLM_VIDEO_ENCODING_X264_PRESET", env)
+        monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+        monkeypatch.setenv(media_encoding._PIPE_MODE_ENV, "serial")
+        commands = []
+
+        def popen(cmd, **_kwargs):
+            commands.append(cmd)
+            process = MagicMock(returncode=0)
+            process.communicate.return_value = (b"", b"")
+            return process
+
+        client = _create_async_client(MockVisualGen(video_output=_make_dummy_video_tensor()))
+        try:
+            with (
+                patch.object(media_encoding, "_save_encoded_video", _REAL_SAVE_ENCODED_VIDEO),
+                patch.object(
+                    media_encoding,
+                    "_get_video_encoder",
+                    return_value=media_encoding._FfmpegCliEncoder(),
+                ),
+                patch.object(media_encoding, "_get_ffmpeg_path", return_value="ffmpeg"),
+                patch.object(media_encoding.subprocess, "Popen", side_effect=popen),
+            ):
+                resp = await client.post(
+                    "/v1/videos",
+                    json=self._body(format="mp4", **fields),
+                    headers={"content-type": "application/json"},
+                )
+                assert resp.status_code == 202, resp.text
+                status = await _adrive_job_to_completion(client, resp.json()["id"])
+        finally:
+            await client.aclose()
+        assert status == "completed"
+        [cmd] = commands
+        assert (cmd[cmd.index("-preset") + 1], cmd[cmd.index("-crf") + 1]) == expected
+        assert media_encoding._x264_settings.get() is None
 
     @staticmethod
     def _multipart(**fields):
