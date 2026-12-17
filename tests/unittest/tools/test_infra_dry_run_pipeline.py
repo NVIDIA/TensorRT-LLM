@@ -273,9 +273,10 @@ class InfraDryRunPipelineTest(unittest.TestCase):
     def test_cbts_coverage_requires_main_before_preparing_artifacts(self) -> None:
         audit = _function_body(L0_PARENT, "_cbtsCoverageAudit", "_cbtsPrNumber")
 
-        self.assertIn(
-            "env.gitlabTargetBranch ?: (env.gitlabBranch ?: globalVars[TARGET_BRANCH])", audit
-        )
+        self.assertIn("readJSON(text: env.gitlabTriggerPhrase, returnPojo: true)", audit)
+        self.assertIn(".get('target_branch') : null", audit)
+        self.assertIn("env.gitlabTargetBranch ?: (env.gitlabBranch ?: botTargetBranch)", audit)
+        self.assertNotIn("globalVars[TARGET_BRANCH]", audit)
         gate = audit.index('if (targetBranch != "main")')
         decline = audit.index(
             'return _cbtsCoverageDecline("Tier 2 supports PRs that target main only")', gate

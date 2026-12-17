@@ -1551,7 +1551,10 @@ def _cbtsCoverageAudit(pipeline, globalVars, String residualPath)
 {
     def artifactoryNetrc = ""
     try {
-        def targetBranch = env.gitlabTargetBranch ?: (env.gitlabBranch ?: globalVars[TARGET_BRANCH])
+        // Read the original payload because globalVars supplies main when target_branch is absent.
+        def botTargetBranch = env.gitlabTriggerPhrase ?
+            readJSON(text: env.gitlabTriggerPhrase, returnPojo: true).get('target_branch') : null
+        def targetBranch = env.gitlabTargetBranch ?: (env.gitlabBranch ?: botTargetBranch)
         if (targetBranch != "main") {
             pipeline.echo("CBTS audit: Tier 2 supports PRs that target main only; target branch is ${targetBranch}")
             return _cbtsCoverageDecline("Tier 2 supports PRs that target main only")

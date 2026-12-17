@@ -21,6 +21,7 @@ for what it does and does not record.
 
 Tier 1 applies to all PR authors on eligible CBTS runs (`/bot run` and
 `/bot run --post-merge`). Tier 2 applies only to PRs targeting `main`.
+An unknown target branch disables Tier 2. Coverage builds must record `branch=main` in `build_info.txt`.
 Jenkins prepares and audits the touch DB for Tier-2
 residuals, and successful coverage decisions narrow the actual test run.
 If coverage is unavailable or cannot safely narrow the changes, CI keeps the
