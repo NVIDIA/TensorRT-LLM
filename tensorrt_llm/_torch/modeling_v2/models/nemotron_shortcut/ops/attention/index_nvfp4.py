@@ -1,0 +1,485 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Stateless OpWrappers for NVFP4 paged index-key storage and scoring.
+
+Each page of ``TPB`` tokens stores a structure-of-arrays layout inside its contiguous
+``TPB * (D // 2 + D // 16)``-byte ``Role.INDEX_KEY`` buffer:
+  - bytes ``[0, TPB * D // 2)``: packed E2M1 nibbles ``[TPB, D // 2]`` uint8 (even in low nibble)
+  - bytes ``[TPB * D // 2, TPB * (D // 2 + D // 16))``: E4M3 scales ``[TPB, D // 16]`` uint8
+
+On SM100/SM103 with aligned BF16 queries (default ``TLLM_SHORTCUT_NVFP4_IDX_TCGEN05=1``),
+``IndexScoresNvfp4`` dispatches to the hardware ``tcgen05.mma.kind::mxf4nvf4`` CuTe DSL kernel
+(quantizing BF16 queries online to NVFP4). When ``TLLM_SHORTCUT_NVFP4_IDX_TCGEN05=0`` or inputs
+fall outside hardware alignment/dtype requirements, it uses the Triton fallback kernel that keeps
+queries in FP16 and dequantizes cached keys to exact FP16 even/odd halves.
+"""
+
+from __future__ import annotations
+
+import os
+
+import torch
+import triton
+
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+
+from ...kernels.attention.index_nvfp4 import (
+    _index_key_store_nvfp4_kernel,
+    _index_scores_nvfp4_kernel,
+)
+
+#: Opt-out switch for SM100/SM103 tcgen05 NVFP4 index scoring.
+#: Default: on ("1"). Set to "0" to force the Triton fallback for numeric A/B checks.
+_NVFP4_IDX_TCGEN05 = os.environ.get("TLLM_SHORTCUT_NVFP4_IDX_TCGEN05", "1") == "1"
+_TCGEN05_SCORES_FN = None
+
+_E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+
+def compute_target_ctas(
+    dim: int, tile_n: int, num_tiles: int, is_decode: bool | None = None
+) -> int:
+    """Choose the CTA concurrency cap for paged NVFP4 index scoring.
+
+    Explicit ``is_decode=True`` keeps decode bounded at 512 CTAs for large tile counts so index
+    scoring does not contend with concurrent MoE streams regardless of ``tile_n``.
+    """
+    if dim > 128:
+        return 444
+    if is_decode is True:
+        return 512 if num_tiles >= 16 else 592
+    if is_decode is False:
+        if tile_n == 64:
+            return 592
+        if tile_n == 16 and num_tiles >= 16:
+            return 3840
+        return 888 if num_tiles >= 16 else 592
+    if tile_n == 64:
+        return 592
+    if tile_n == 8 and num_tiles >= 16:
+        return 512
+    if tile_n == 16 and num_tiles >= 16:
+        return 3840
+    return 888 if num_tiles >= 16 else 592
+
+
+def _tcgen05_scores_fn():
+    global _TCGEN05_SCORES_FN
+    if _TCGEN05_SCORES_FN is None:
+        from ...kernels.attention.index_nvfp4_tcgen05 import index_scores_nvfp4_tcgen05
+
+        _TCGEN05_SCORES_FN = index_scores_nvfp4_tcgen05
+    return _TCGEN05_SCORES_FN
+
+
+def _quantize_nvfp4_rows_ref(rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Reference per-16 E2M1 + E4M3 quantization matching ``_index_key_store_nvfp4_kernel``."""
+    n, d = rows.shape
+    groups = d // 16
+    x = rows.float().view(n, groups, 16)
+    block_max = x.abs().amax(dim=-1)
+    sf_f32 = torch.clamp(block_max / 6.0, max=448.0)
+    sf_e4m3 = sf_f32.to(torch.float8_e4m3fn)
+    sf_rounded = sf_e4m3.float()
+    inv_sf = torch.where(sf_rounded > 0.0, 1.0 / sf_rounded, torch.zeros_like(sf_rounded))
+    scaled = x * inv_sf.unsqueeze(-1)
+    mag = scaled.abs()
+    sign = (scaled < 0).to(torch.uint8) << 3
+    levels = torch.tensor(_E2M1_VALUES, dtype=torch.float32, device=rows.device)
+    # Tie-to-even rounding to nearest E2M1 magnitude code (0..7).
+    diffs = (mag.unsqueeze(-1) - levels).abs()
+    min_diff = diffs.amin(dim=-1, keepdim=True)
+    is_min = diffs == min_diff
+    # Break exact midpoints toward even code index (0, 2, 4, 6).
+    even_bonus = torch.tensor([0, 1, 0, 1, 0, 1, 0, 1], dtype=torch.int32, device=rows.device)
+    score = (~is_min).to(torch.int32) * 4 + even_bonus
+    code = score.argmin(dim=-1).to(torch.uint8) | sign
+    code = code.view(n, d // 2, 2)
+    packed = (code[..., 0] | (code[..., 1] << 4)).contiguous()
+    sf_u8 = sf_e4m3.view(torch.uint8).contiguous()
+    return packed, sf_u8
+
+
+def _dequantize_nvfp4_page_tokens(
+    cache: torch.Tensor, slots: torch.Tensor, within: torch.Tensor, d: int
+) -> torch.Tensor:
+    """Dequantize ``(slots[i], within[i])`` tokens from SoA NVFP4 index-key pages to fp32."""
+    tpb = cache.shape[1]
+    half = d // 2
+    groups = d // 16
+    flat = cache.reshape(cache.shape[0], tpb * (half + groups))
+    packed = torch.stack(
+        [
+            flat[int(s), int(w) * half : (int(w) + 1) * half]
+            for s, w in zip(slots.tolist(), within.tolist())
+        ]
+    ).long()
+    sf_base = tpb * half
+    sf_u8 = torch.stack(
+        [
+            flat[int(s), sf_base + int(w) * groups : sf_base + (int(w) + 1) * groups]
+            for s, w in zip(slots.tolist(), within.tolist())
+        ]
+    )
+    lut = torch.tensor(_E2M1_VALUES, dtype=torch.float32, device=cache.device)
+    lut = torch.cat([lut, -lut])
+    vals = torch.stack([lut[packed & 0xF], lut[packed >> 4]], dim=-1).flatten(-2)
+    sf = sf_u8.view(torch.float8_e4m3fn).float().repeat_interleave(16, dim=-1)
+    return vals * sf
+
+
+def _validate_key_store(
+    keys: torch.Tensor,
+    cache: torch.Tensor,
+    k_offsets: torch.Tensor,
+    slot_scale: int,
+    row_req: torch.Tensor,
+    row_pos: torch.Tensor,
+) -> None:
+    assert keys.ndim == 2 and keys.stride(1) == 1
+    assert keys.dtype in (torch.bfloat16, torch.float16)
+    d = keys.shape[1]
+    assert d > 0 and d % 16 == 0
+    bpt = d // 2 + d // 16
+    assert (
+        cache.ndim == 4
+        and cache.dtype == torch.uint8
+        and cache.shape[2] == 1
+        and cache.shape[3] == bpt
+        and cache.stride(1) == bpt
+        and cache.stride(3) == 1
+    ), f"IndexKeyStoreNvfp4 invalid cache shape/stride: {cache.shape}, {cache.stride()}"
+    assert k_offsets.ndim == 2 and k_offsets.dtype == torch.int32 and k_offsets.stride(1) == 1
+    assert row_req.dtype == torch.int32 and row_pos.dtype == torch.int32
+    assert row_req.numel() == keys.shape[0] == row_pos.numel()
+    assert slot_scale > 0
+
+
+def _validate_index_scores(
+    q: torch.Tensor,
+    cache: torch.Tensor,
+    k_offsets: torch.Tensor,
+    slot_scale: int,
+    row_req: torch.Tensor,
+    row_len: torch.Tensor,
+    tile_rows: torch.Tensor,
+    logits: torch.Tensor,
+    splits: int,
+    block_m: int,
+) -> None:
+    assert q.ndim == 2 and q.stride(1) == 1 and q.dtype in (torch.bfloat16, torch.float16)
+    d = q.shape[1]
+    assert d > 0 and d % 16 == 0
+    bpt = d // 2 + d // 16
+    assert (
+        cache.ndim == 4
+        and cache.dtype == torch.uint8
+        and cache.shape[2] == 1
+        and cache.shape[3] == bpt
+        and cache.stride(1) == bpt
+        and cache.stride(3) == 1
+    ), f"IndexScoresNvfp4 invalid cache shape/stride: {cache.shape}, {cache.stride()}"
+    assert k_offsets.ndim == 2 and k_offsets.dtype == torch.int32 and k_offsets.stride(1) == 1
+    assert row_req.dtype == torch.int32 and row_len.dtype == torch.int32
+    assert row_req.numel() == q.shape[0] == row_len.numel()
+    assert (
+        logits.ndim == 2
+        and logits.dtype in (torch.float16, torch.float32)
+        and logits.stride(1) == 1
+        and logits.shape[0] == q.shape[0]
+    ), f"IndexScoresNvfp4 requires float16/float32 row-contiguous logits, got {logits.dtype}"
+    assert slot_scale > 0 and splits >= 1 and block_m >= 1
+    if tile_rows.numel() > 0:
+        assert int(tile_rows.max()) <= block_m, (
+            f"IndexScoresNvfp4 tile_rows max {int(tile_rows.max())} exceeds block_m={block_m}"
+        )
+
+
+class IndexKeyStoreNvfp4(OpWrapper):
+    """Quantize BF16/FP16 indexer keys to NVFP4 and store them into SoA paged cache slots."""
+
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+
+    CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="decode rows, 32-token pages, d=128",
+            spec=dict(tpb=32, d=128, rows=(1, 1, 1, 1), past=(5, 40, 97, 300), slot_scale=3),
+        ),
+        Cell(
+            why="short chunks, 64-token pages, d=64",
+            spec=dict(tpb=64, d=64, rows=(3, 3, 3), past=(61, 128, 250), slot_scale=2),
+        ),
+        Cell(
+            why="prefill chunks, 128-token pages, d=256",
+            spec=dict(tpb=128, d=256, rows=(140, 33), past=(0, 120), slot_scale=1),
+        ),
+    )
+
+    def __call__(
+        self,
+        keys: torch.Tensor,
+        cache: torch.Tensor,
+        k_offsets: torch.Tensor,
+        slot_scale: int,
+        row_req: torch.Tensor,
+        row_pos: torch.Tensor,
+    ) -> None:
+        _validate_key_store(keys, cache, k_offsets, slot_scale, row_req, row_pos)
+        n, d = keys.shape
+        if n == 0:
+            return
+        _index_key_store_nvfp4_kernel[(n,)](
+            keys,
+            keys.stride(0),
+            cache,
+            cache.stride(0),
+            k_offsets,
+            k_offsets.stride(0),
+            row_req,
+            row_pos,
+            slot_scale,
+            TPB=cache.shape[1],
+            D=d,
+        )
+
+    def reference(
+        self,
+        keys: torch.Tensor,
+        cache: torch.Tensor,
+        k_offsets: torch.Tensor,
+        slot_scale: int,
+        row_req: torch.Tensor,
+        row_pos: torch.Tensor,
+    ) -> torch.Tensor:
+        """Return a fresh copy of ``cache`` containing the quantized keys; does not mutate inputs."""
+        out = cache.clone()
+        n, d = keys.shape
+        if n == 0:
+            return out
+        tpb = cache.shape[1]
+        half = d // 2
+        groups = d // 16
+        packed, sf_u8 = _quantize_nvfp4_rows_ref(keys)
+        flat = out.view(out.shape[0], tpb * (half + groups))
+        for r, (b, pos) in enumerate(zip(row_req.tolist(), row_pos.tolist())):
+            slot = int(k_offsets[b, pos // tpb]) // slot_scale
+            tok = pos % tpb
+            flat[slot, tok * half : (tok + 1) * half] = packed[r]
+            flat[slot, tpb * half + tok * groups : tpb * half + (tok + 1) * groups] = sf_u8[r]
+        return out
+
+    def is_valid(
+        self,
+        keys: torch.Tensor,
+        cache: torch.Tensor,
+        k_offsets: torch.Tensor,
+        slot_scale: int,
+        row_req: torch.Tensor,
+        row_pos: torch.Tensor,
+    ) -> None:
+        _validate_key_store(keys, cache, k_offsets, slot_scale, row_req, row_pos)
+
+
+class IndexScoresNvfp4(OpWrapper):
+    """Score causal NVFP4 index keys against query rows via SM100/SM103 tcgen05 or Triton."""
+
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+
+    CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="decode d=128 tpb=32 fp16 logits (is_decode=True)",
+            spec=dict(
+                tpb=32,
+                d=128,
+                rows=(1, 1, 1),
+                past=(5, 130, 310),
+                splits=4,
+                block_m=16,
+                logits_dtype=torch.float16,
+                is_decode=True,
+            ),
+        ),
+        Cell(
+            why="decode d=64 tpb=64 fp32 logits (4B scale alignment)",
+            spec=dict(
+                tpb=64,
+                d=64,
+                rows=(3, 3),
+                past=(61, 195),
+                splits=2,
+                block_m=8,
+                logits_dtype=torch.float32,
+                is_decode=True,
+            ),
+        ),
+        Cell(
+            why="prefill d=256 tpb=128 fp32 logits (is_decode=False)",
+            spec=dict(
+                tpb=128,
+                d=256,
+                rows=(32, 18),
+                past=(0, 140),
+                splits=2,
+                block_m=16,
+                logits_dtype=torch.float32,
+                is_decode=False,
+            ),
+        ),
+    )
+
+    def __call__(
+        self,
+        q: torch.Tensor,
+        cache: torch.Tensor,
+        k_offsets: torch.Tensor,
+        slot_scale: int,
+        row_req: torch.Tensor,
+        row_len: torch.Tensor,
+        tile_row0: torch.Tensor,
+        tile_rows: torch.Tensor,
+        logits: torch.Tensor,
+        splits: int = 1,
+        block_m: int = 16,
+        is_decode: bool | None = None,
+    ) -> torch.Tensor:
+        _validate_index_scores(
+            q,
+            cache,
+            k_offsets,
+            slot_scale,
+            row_req,
+            row_len,
+            tile_rows,
+            logits,
+            splits,
+            block_m,
+        )
+        num_tiles = tile_row0.numel()
+        if num_tiles == 0:
+            return logits
+        d = q.shape[1]
+        tpb = cache.shape[1]
+        can_tcgen05 = (
+            _NVFP4_IDX_TCGEN05
+            and q.is_cuda
+            and torch.cuda.get_device_capability(q.device) in ((10, 0), (10, 3))
+            and q.dtype == torch.bfloat16
+            and q.stride(0) % 8 == 0
+            and cache.stride(0) % 16 == 0
+            and q.data_ptr() % 16 == 0
+            and cache.data_ptr() % 16 == 0
+            and block_m <= 64
+            and d in (64, 128, 256)
+            and tpb in (32, 64, 128)
+        )
+        if can_tcgen05:
+            tile_n = 8 if block_m <= 8 else (16 if block_m <= 16 else (32 if block_m <= 32 else 64))
+            return _tcgen05_scores_fn()(
+                q,
+                cache,
+                k_offsets,
+                slot_scale,
+                row_req,
+                row_len,
+                tile_row0,
+                tile_rows,
+                logits,
+                splits,
+                tile_n=tile_n,
+                is_decode=is_decode,
+            )
+        bm = max(16, triton.next_power_of_2(block_m))
+        _index_scores_nvfp4_kernel[(num_tiles, splits)](
+            q,
+            q.stride(0),
+            cache,
+            cache.stride(0),
+            k_offsets,
+            k_offsets.stride(0),
+            row_req,
+            row_len,
+            tile_row0,
+            tile_rows,
+            logits,
+            logits.stride(0),
+            slot_scale,
+            splits,
+            TPB=tpb,
+            BN=min(tpb, 64),
+            BM=bm,
+            D=d,
+            num_warps=4,
+        )
+        return logits
+
+    def reference(
+        self,
+        q: torch.Tensor,
+        cache: torch.Tensor,
+        k_offsets: torch.Tensor,
+        slot_scale: int,
+        row_req: torch.Tensor,
+        row_len: torch.Tensor,
+        tile_row0: torch.Tensor,
+        tile_rows: torch.Tensor,
+        logits: torch.Tensor,
+        splits: int = 1,
+        block_m: int = 16,
+        is_decode: bool | None = None,
+        quantize_q: bool = False,
+    ) -> torch.Tensor:
+        """Return causal scores over dequantized NVFP4 keys without mutating ``logits``."""
+        del tile_row0, tile_rows, splits, block_m, is_decode
+        out = logits.clone()
+        tpb = cache.shape[1]
+        d = q.shape[1]
+        if quantize_q:
+            q_packed, q_sf = _quantize_nvfp4_rows_ref(q)
+            lut = torch.tensor(_E2M1_VALUES, dtype=torch.float32, device=q.device)
+            lut = torch.cat([lut, -lut])
+            qp = q_packed.long()
+            q_vals = torch.stack([lut[qp & 0xF], lut[qp >> 4]], dim=-1).flatten(-2)
+            q_f32 = q_vals * q_sf.view(torch.float8_e4m3fn).float().repeat_interleave(16, dim=-1)
+        else:
+            q_f32 = q.float()
+        for r, (b, n) in enumerate(zip(row_req.tolist(), row_len.tolist())):
+            if n <= 0:
+                continue
+            pos = torch.arange(n, device=q.device)
+            slots = k_offsets[b, pos // tpb].long() // slot_scale
+            keys = _dequantize_nvfp4_page_tokens(cache, slots, pos % tpb, d)
+            scores = keys @ q_f32[r]
+            out[r, :n] = scores.to(out.dtype)
+        return out
+
+    def is_valid(
+        self,
+        q: torch.Tensor,
+        cache: torch.Tensor,
+        k_offsets: torch.Tensor,
+        slot_scale: int,
+        row_req: torch.Tensor,
+        row_len: torch.Tensor,
+        tile_row0: torch.Tensor,
+        tile_rows: torch.Tensor,
+        logits: torch.Tensor,
+        splits: int = 1,
+        block_m: int = 16,
+        is_decode: bool | None = None,
+    ) -> None:
+        del tile_row0, is_decode
+        _validate_index_scores(
+            q, cache, k_offsets, slot_scale, row_req, row_len, tile_rows, logits, splits, block_m
+        )
+
+
+index_key_store_nvfp4 = IndexKeyStoreNvfp4()
+index_scores_nvfp4 = IndexScoresNvfp4()
+
+__all__ = [
+    "IndexKeyStoreNvfp4",
+    "IndexScoresNvfp4",
+    "compute_target_ctas",
+    "index_key_store_nvfp4",
+    "index_scores_nvfp4",
+]
