@@ -246,6 +246,8 @@ def qk_norm_rope_supported(
         and positions.dtype == torch.int32
         and positions.dim() == 1
         and positions.shape[0] == qkv.shape[0]
+        and positions.is_contiguous()
+        and positions.device == qkv.device
         and cos_sin_cache.dtype == torch.float32
         and cos_sin_cache.dim() == 2
         and cos_sin_cache.stride(1) == 1
@@ -350,8 +352,9 @@ def qk_norm_rope_append(qkv, q_size, kv_size, head_dim, q_norm, k_norm, position
     if not qk_norm_rope_supported(qkv, q_size, kv_size, head_dim, q_norm, k_norm, positions, cos_sin_cache,
                                   is_neox):  # fmt: skip
         return None
-    if not append_supported(qkv, kv_size, paged_kv_cache, append_batch_indices, append_positions, kv_indices,
-                            kv_indptr):  # fmt: skip
+    if qkv.shape[1] < q_size + 2 * kv_size or not append_supported(
+        qkv, kv_size, paged_kv_cache, append_batch_indices, append_positions, kv_indices, kv_indptr
+    ):
         return None
     pdl = 0 < qkv.shape[0] <= pdl_max_rows
     return _launch(qkv, q_size, kv_size, q_norm, k_norm, positions, cos_sin_cache,

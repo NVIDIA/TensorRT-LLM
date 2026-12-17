@@ -531,6 +531,8 @@ def _local_reason(s, markov_w1, markov_w2, num_pos: int) -> str:
         return "the vocab-parallel head serves no row count"
     if not 1 <= num_pos <= KMAX:
         return f"{num_pos} draft positions (supported 1..{KMAX})"
+    if s.V // TP < BLOCK:
+        return f"vocab shard {s.V // TP} columns (needs at least one {BLOCK}-column chunk per rank)"
     for name, w in (("markov_w1", markov_w1), ("markov_w2", markov_w2)):
         if (
             not isinstance(w, torch.Tensor)
@@ -557,7 +559,7 @@ def _all_ranks_ok(err: str, dev) -> bool:
         return True
     if dist.get_rank() == 0 or err:
         logger.warning(
-            f"{_TAG} vocab-parallel Markov block not taken on any rank: symmetric memory setup failed on a rank"
+            f"{_TAG} vocab-parallel Markov block not taken on any rank: its setup failed on a rank"
             + (f" (here: {err})" if err else "")
             + "; single-rank block"
         )
@@ -582,11 +584,11 @@ def setup(markov_w1: torch.Tensor, markov_w2: torch.Tensor) -> None:
     import torch.distributed._symmetric_memory as symm_mem
 
     dev = markov_w2.device
-    vp = _state(s.me, s.V, lmhead_tp.MCAP, markov_w2, _NUM_POS[0])
-    # The reason above is the same on every rank. A failure of a rank's allocation or of a rendezvous is agreed over
-    # WORLD before the next rendezvous, so every rank keeps the single-rank block together.
+    # The reason above is the same on every rank. A failure of a rank's local preparation, allocation or rendezvous is
+    # agreed over WORLD before the next collective step, so every rank keeps the single-rank block together.
     err = ""
     try:
+        vp = _state(s.me, s.V, lmhead_tp.MCAP, markov_w2, _NUM_POS[0])
         buffers = [symm_mem.empty((n,), dtype=dt, device=dev) for n, dt in _buffer_shapes(vp)]
         for t in buffers:
             t.zero_()
@@ -604,9 +606,14 @@ def setup(markov_w1: torch.Tensor, markov_w2: torch.Tensor) -> None:
             err = f"symmetric rendezvous failed ({exc!r})"
         if not _all_ranks_ok(err, dev):
             return
-    _attach(vp, buffers, peer_ptrs, s.st, [t.data_ptr() for t in s.ps])
-    vp.handles = handles
-    _precompile_q(vp)
+    try:
+        _attach(vp, buffers, peer_ptrs, s.st, [t.data_ptr() for t in s.ps])
+        vp.handles = handles
+        _precompile_q(vp)
+    except RuntimeError as exc:
+        err = f"local preparation failed ({exc!r})"
+    if not _all_ranks_ok(err, dev):
+        return
     torch.cuda.synchronize()
     dist.barrier()  # every buffer zeroed before any rank posts into it
     _VP = vp

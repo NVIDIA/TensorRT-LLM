@@ -103,7 +103,9 @@ def _rank_body(world: int, port: int):
                     failures.append(f"eager rows={m}")
 
             # The DSpark drafter block's per-position pull: position k is ready once events[k] completes.
-            if s.ok[PULL_ROWS]:
+            if not s.ok[PULL_ROWS]:
+                failures.append(f"pull row count {PULL_ROWS} not served")
+            else:
                 x = _rows(rank, PULL_ROWS, 1)
                 lmhead_tp._POS_PULL[0] = POSITIONS
                 try:

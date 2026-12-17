@@ -211,6 +211,7 @@ def refresh_tables(offsets, pool_idx, num_seqs, divisor, tables, counts) -> bool
         and tables.shape[1] == offsets.shape[-1]
         and counts.dtype == torch.int64
         and counts.dim() == 1
+        and counts.stride(0) == 1
         and isinstance(divisor, int)
         and divisor >= 1
         and offsets.device == tables.device == counts.device

@@ -52,6 +52,14 @@ class DepDSparkWorker(DSparkWorker):
             logits = draft_model.logits_processor(hidden, draft_model.lm_head, attn_metadata, True)
         return logits.reshape(num_gens, k, -1)
 
+    def forward(self, *args, **kwargs):
+        try:
+            return super().forward(*args, **kwargs)
+        except BaseException:
+            # A step that raised between the drafter head and its draw leaves the head's hand-off behind.
+            lmhead_tp.discard_handoffs()
+            raise
+
 
 def declines(worker, draft_model) -> str:
     """Why `worker` / `draft_model` do not take `DepDSparkWorker`, or ''."""

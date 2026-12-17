@@ -85,8 +85,12 @@ void draftDecodeStats(torch::Tensor& out, torch::Tensor const& query, torch::Ten
         "minimax_m31_dep_draft_decode_stats: contiguous workspace and counters");
     TORCH_CHECK(maxQLen > 0 && query.size(0) % maxQLen == 0,
         "minimax_m31_dep_draft_decode_stats: T must be a multiple of max_q_len");
-    TORCH_CHECK(query.size(2) == keyCache.size(3) && query.size(1) % keyCache.size(1) == 0,
+    TORCH_CHECK(query.stride(2) == 1 && keyCache.stride(3) == 1,
+        "minimax_m31_dep_draft_decode_stats: query / out and key / value cache with unit-stride head dimensions");
+    TORCH_CHECK(keyCache.size(1) > 0 && query.size(2) == keyCache.size(3) && query.size(1) % keyCache.size(1) == 0,
         "minimax_m31_dep_draft_decode_stats: query and cache head shapes disagree");
+    TORCH_CHECK(blockTables.size(0) == query.size(0) / maxQLen && seqLens.size(0) == blockTables.size(0),
+        "minimax_m31_dep_draft_decode_stats: block_tables and seq_lens need one row per request (T / max_q_len)");
     TRTLLM_MV2_NS::kernels::minimaxM31Sm103Dep::DraftDecodeStatsParams p{};
     p.out = out.data_ptr();
     p.query = query.data_ptr();

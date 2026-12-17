@@ -287,9 +287,18 @@ class _Lt:
             raise RuntimeError(f"cublasLt {what}: status {st}")
 
     def plan(self, M: int, N: int, K: int, cfg) -> None:
-        """Layouts and the configured algorithm for y[M, N] = x[M, K] @ w[N, K]^T; raises if cuBLASLt rejects it."""
-        c, L = self.c, self.L
+        """Layouts and the configured algorithm for y[M, N] = x[M, K] @ w[N, K]^T; raises if cuBLASLt rejects it, after
+        destroying the layouts it created. An accepted plan's layouts live as long as the process's head state."""
         lay = []
+        try:
+            self._plan(M, N, K, cfg, lay)
+        except RuntimeError:
+            for p in lay:
+                self.L.cublasLtMatrixLayoutDestroy(p)
+            raise
+
+    def _plan(self, M: int, N: int, K: int, cfg, lay: list) -> None:
+        c, L = self.c, self.L
         for rows, cols, ld in ((K, N, K), (K, M, K), (N, M, N)):  # column-major: w^T op, x, y
             p = c.c_void_p()
             self._ok(L.cublasLtMatrixLayoutCreate(c.byref(p), self.R_16BF, c.c_uint64(rows), c.c_uint64(cols),
@@ -411,6 +420,18 @@ def take_shards(logits: torch.Tensor):
     return _SHARDS.pop(logits.data_ptr(), None) if _SHARDS else None
 
 
+def discard_handoffs() -> None:
+    """Drop the hand-offs of head outputs that no draw took (a step that raised before its draw). The current stream
+    first waits for their pending per-position pulls, so an output's memory is not reused while a pull still writes
+    it."""
+    if _PENDING and not torch.cuda.is_current_stream_capturing():
+        stream = torch.cuda.current_stream()
+        for events in _PENDING.values():
+            stream.wait_event(events[-1])
+    _PENDING.clear()
+    _SHARDS.clear()
+
+
 def node_state():
     """The node-local group's state after its setup (the row counts it serves in `.ok`), else None."""
     return _STATE
@@ -432,6 +453,8 @@ def _local_reason(lm_head) -> str:
         return f"weight {w.dtype} strides {tuple(w.stride())} (needs contiguous bf16)"
     if getattr(lm_head, "bias", None) is not None or getattr(lm_head, "has_any_quant", False):
         return "bias or quantized head"
+    if getattr(lm_head, "output_dtype", None) not in (None, torch.bfloat16):
+        return f"logits written as {lm_head.output_dtype} (the shard GEMM writes bf16)"
     if getattr(lm_head, "padding_size", 0) != 0 or getattr(lm_head, "tp_size", 1) != 1:
         return "padded or already tensor-parallel head"
     if w.shape[0] % TP != 0 or w.shape[1] % 128 != 0:
@@ -816,8 +839,8 @@ def _setup_collective(lm_head) -> None:
         s.hx.world_size,
         s.me,
     )
-    s.pull_stream = torch.cuda.Stream(device=dev)
     try:
+        s.pull_stream = torch.cuda.Stream(device=dev)
         s.lt = _Lt(dev)
         s.cfgs = _shard_cfgs(s.lt, w, s.ws, TP, MCAP)
     except (

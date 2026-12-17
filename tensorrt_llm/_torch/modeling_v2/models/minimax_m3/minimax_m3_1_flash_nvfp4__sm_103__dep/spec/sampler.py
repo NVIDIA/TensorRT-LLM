@@ -106,6 +106,7 @@ def softmax(logits: torch.Tensor, temperature) -> Optional[torch.Tensor]:
     partials = _State.partials
     if (
         partials is None
+        or _State.sms == 0
         or not isinstance(logits, torch.Tensor)
         or not logits.is_cuda
         or logits.dtype != torch.float32
@@ -170,7 +171,12 @@ def topp_outside_contract(probs: torch.Tensor, top_p) -> bool:
 def top_p_renorm(probs: torch.Tensor, top_p: torch.Tensor) -> Optional[torch.Tensor]:
     """The sampler's top-p renorm override (module docstring), or None for the stock call."""
     workspace = _State.workspace
-    if workspace is None or topp_outside_contract(probs, top_p) or workspace.device != probs.device:
+    if (
+        workspace is None
+        or _State.sms == 0
+        or topp_outside_contract(probs, top_p)
+        or workspace.device != probs.device
+    ):
         return None
     out = torch.empty_like(probs)
     for start, end, ctas in renorm_launches(probs.shape[0], _State.sms):
@@ -234,8 +240,9 @@ def prepare() -> None:
 
 
 def reserve(device: torch.device) -> int:
-    """Allocate the workspaces on `device` once, outside any capture; returns their bytes."""
-    if _State.workspace is None:
+    """Allocate the workspaces on `device` once, outside any capture; returns their bytes. The SM count is set last,
+    so a reservation that raised part way is redone in full by the next call and its overrides decline meanwhile."""
+    if _State.sms == 0:
         _State.workspace = torch.zeros(
             TOPP_MAX_ROWS * _State.topp_ws_bytes, dtype=torch.uint8, device=device
         )

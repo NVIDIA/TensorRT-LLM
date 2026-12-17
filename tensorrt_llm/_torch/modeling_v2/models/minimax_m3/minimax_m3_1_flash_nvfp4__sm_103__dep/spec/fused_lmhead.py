@@ -95,6 +95,7 @@ def _eligible(x: torch.Tensor, lm_head) -> bool:
         and w.dim() == 2
         and w.stride(1) == 1
         and getattr(lm_head, "bias", None) is None
+        and getattr(lm_head, "output_dtype", None) in (None, torch.bfloat16)
         and not getattr(lm_head, "has_any_quant", False)
         and getattr(lm_head, "padding_size", 0) == 0
         and getattr(lm_head, "tp_size", 1) == 1

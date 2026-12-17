@@ -78,10 +78,10 @@ def forward_indices(
 ):
     """The paged dflash_forward's index prelude in one launch: (cache_seqlens, cache_batch_idx, seq_lens_after,
     kv_indptr, kv_last_page_len, append_positions, query_positions_flat), all int32 and bitwise the stock lines; or
-    None (nothing computed) for a layout the kernel does not reproduce (`num_ctx` and `batch_idx` must have unit
-    stride; `query_positions` may be strided), so the caller keeps the stock lines. Launched
-    with programmatic dependent launch (the kernel waits for its predecessor grid before its first access) when the
-    forward has at most `pdl_max_requests` requests."""
+    None (nothing computed) for a layout the kernel does not reproduce (the three index tensors on one CUDA device,
+    `num_ctx` and `batch_idx` with unit stride; `query_positions` may be strided), so the caller keeps the stock
+    lines. Launched with programmatic dependent launch (the kernel waits for its predecessor grid before its first
+    access) when the forward has at most `pdl_max_requests` requests."""
     ok_dtypes = (torch.int32, torch.int64)
     B = num_ctx.shape[0] if num_ctx.dim() == 1 else -1
     if not (
@@ -98,6 +98,8 @@ def forward_indices(
         and pages_per_slot >= 1
         and page_size >= 1
         and num_ctx.is_cuda
+        and batch_idx.device == num_ctx.device
+        and query_positions.device == num_ctx.device
     ):
         return None
     dev = num_ctx.device

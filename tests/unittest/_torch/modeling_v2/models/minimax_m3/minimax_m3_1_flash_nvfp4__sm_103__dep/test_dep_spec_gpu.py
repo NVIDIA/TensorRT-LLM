@@ -19,9 +19,10 @@
 * The drafter forward's fused index prelude gives `dflash_paged_indices`' seven tensors across a page boundary and
   with strided query positions, and declines strided context lengths.
 * The vocab-parallel LM head's shard GEMM, at the cuBLASLt configuration its setup fixes for each row count, gives the
-  stock head's bits for that row count's rows on every vocab shard, node-local (4 shards) and wide (16 shards).
+  stock head's bits for that row count's rows on the first, a middle and the last vocab shard, node-local (4 shards)
+  and wide (16 shards).
 * The fused fp32 LM head gives `lm_head(x).float()` bit for bit at this ModelCore's head shape for the row counts
-  it takes, and declines one row.
+  it takes, and declines one row and a head that writes fp32 logits.
 * `later_key_merge.merge_later_keys` agrees with a float64 merge of the same operands, and FP8 E4M3 block keys and
   values give the bits of their bf16 widening. On FP8 E4M3 block keys and values with a finite right window, it
   agrees with the stock `dflash_merge_future_block_attention` at the PDL request limit and one request past it.
@@ -311,6 +312,8 @@ def test_fused_lm_head_matches_stock_head():
         weight=(torch.randn(vocab, hidden, device="cuda", generator=g) * 0.02).bfloat16()
     )
     assert fused_lmhead.logits(torch.randn(1, hidden, device="cuda").bfloat16(), lm_head) is None
+    fp32_head = SimpleNamespace(weight=lm_head.weight, output_dtype=torch.float32)
+    assert fused_lmhead.logits(torch.randn(8, hidden, device="cuda").bfloat16(), fp32_head) is None
     for rows in (2, 8, 56, 128):
         x = torch.randn(rows, hidden, device="cuda", generator=g).bfloat16()
         got = fused_lmhead.logits(x, lm_head)
