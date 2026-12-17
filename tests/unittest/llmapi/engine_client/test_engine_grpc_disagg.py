@@ -611,18 +611,29 @@ class _MockDisaggEngine:
                 notice_task = asyncio.create_task(_notice_pump())
 
                 async def _read_loop() -> None:
-                    nonlocal batch_seq
+                    nonlocal seq, batch_seq
                     async for msg in request_iterator:
                         which = msg.WhichOneof("payload")
                         if which == "submit_batch":
                             batch_seq += 1
                             ack = _C.SubmitAck(batch_seq=batch_seq)
+                            immediate_ack = st.reject_submit_code is None
+                            if immediate_ack:
+                                seq += 1
+                                await _send(
+                                    pb.session_pb2.ServerMessage(
+                                        frame=wire_codec.encode_frame([], frame_seq=seq, acks=[ack])
+                                    )
+                                )
                             for i, req in enumerate(msg.submit_batch.requests):
                                 copy_req = pb.request_pb2.Request()
                                 copy_req.CopyFrom(req)
                                 st.submitted.append(copy_req)
                                 active_tasks[int(req.handle)] = asyncio.create_task(
-                                    _produce(copy_req, ack if i == 0 else None)
+                                    _produce(
+                                        copy_req,
+                                        None if immediate_ack else (ack if i == 0 else None),
+                                    )
                                 )
                         elif which == "cancel_batch":
                             for item in msg.cancel_batch.cancels:
