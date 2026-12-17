@@ -927,9 +927,10 @@ def _arm_runtime_opt_ins(hooks: RuntimeHooks) -> bool:
         # Imported on use: only an opted-in model needs the table.
         from tensorrt_llm._torch.custom_ops import mxfp8_cute_pinned_tactics
         mxfp8_cute_pinned_tactics.arm()
-    if hooks.allreduce_size_heuristic:
-        from tensorrt_llm._torch.distributed import ops as distributed_ops
-        distributed_ops.use_allreduce_size_heuristic()
+    # Process-wide, so set from every executor's hooks: a later executor whose
+    # model does not opt in turns it back off.
+    from tensorrt_llm._torch.distributed import ops as distributed_ops
+    distributed_ops.set_allreduce_size_heuristic(hooks.allreduce_size_heuristic)
     return hooks.late_compile_detect
 
 
@@ -1542,10 +1543,7 @@ class PyExecutor:
                 f"first-content emission engaged: emit on decoding iters "
                 f"<= {self.first_content_emit_iters} (stream_interval "
                 f"{self.stream_interval}), rank {self.dist.rank}")
-        self._late_compile_detect = False
-        if (model_hooks.mxfp8_pinned_tactics or model_hooks.late_compile_detect
-                or model_hooks.allreduce_size_heuristic):
-            self._late_compile_detect = _arm_runtime_opt_ins(model_hooks)
+        self._late_compile_detect = _arm_runtime_opt_ins(model_hooks)
         if model_hooks.ctx_batch_wait_skip:
             self._ctx_batch_wait_skip = _ctx_batch_wait_skip_enabled(
                 model_hooks)
