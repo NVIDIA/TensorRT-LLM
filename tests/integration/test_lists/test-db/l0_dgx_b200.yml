@@ -109,9 +109,6 @@ l0_dgx_b200:
   - unittest/_torch/multi_gpu/test_vocab_parallel_selection.py
   - unittest/_torch/multi_gpu/test_group_sharded_sampling.py
   - unittest/_torch/moe/models/deepseek_v41/test_parallel_moe.py::test_deepseek_v41_shared_moe
-  - disaggregated/test_disaggregated.py::test_disaggregated_gpt_oss_120b_harmony[gpt_oss/gpt-oss-120b]
-  # Aggregated Helix TP2 x CP2 with FP8 KV and chunk-aware MLA profiling.
-  - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_fp8_block_scales_agg_helix_tp2cp2 TIMEOUT (60)
   - unittest/_torch/modeling/test_modeling_deepseekv4.py
   # GLM-5.3-Flash modeling_v2 targets (SM100 only): the split target with vanilla MTP and the
   # MTP-fused target with MTP-Eagle.
