@@ -45,8 +45,6 @@ from cutlass.base_dsl.dsl import BaseDSL
 from cutlass.cute.nvgpu import cpasync
 from cutlass.cute.runtime import make_ptr
 
-from tensorrt_llm._utils import get_sm_version
-
 from . import mla_fgs_tma as tma
 from .mla_fgs import bf16x2_pzo, st_global_v4
 
@@ -452,7 +450,7 @@ def mla_output_gate(
             raise ValueError("mla_output_gate TMA paths need out distinct from o")
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
     ptrs = _ptrs(2 * vec, o, g, out)
-    hw_pzo = (fgs_producer or tma_store) and get_sm_version() == 107
+    hw_pzo = fgs_producer or tma_store
     spin_limit = fgs_spin_limit if fgs_consumer else 0
     key = (config, fgs_producer, hw_pzo, fgs_consumer, tma_in, tma_store, spin_limit)
     fn = _COMPILED.get(key)

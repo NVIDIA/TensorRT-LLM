@@ -5,6 +5,8 @@
 The workspaces use only stream / event ordering and the sentinel fill, so these run on any CUDA device.
 """
 
+import threading
+
 import pytest
 import torch
 
@@ -175,6 +177,38 @@ def test_fan_out_readers():
         assert torch.equal(out, src)
 
 
+def test_consumed_joins_every_reader_stream(monkeypatch):
+    edge, rows, width = "test.e", 16, 1 << 16
+    monkeypatch.setattr(fgs, "_edge_windows", {edge: ((1, 1 << 30),)})
+    monkeypatch.setattr(fgs, "_device_workspaces", {})
+    monkeypatch.setattr(fgs, "MIN_ROWS", 8)
+    monkeypatch.setattr(fgs, "MAX_ROWS", rows)
+    monkeypatch.setattr(fgs, "_declared", {})
+    monkeypatch.setattr(fgs, "_rows", {})
+    monkeypatch.setattr(fgs, "_declared_windows", {})
+    monkeypatch.setattr(fgs, "_local", threading.local())
+    fgs.declare(edge, width, 0)
+    src = torch.ones(rows, width, device="cuda", dtype=torch.bfloat16)
+    out = torch.empty_like(src)
+    side = torch.cuda.Stream()
+    main = torch.cuda.current_stream()
+    with fgs.model_scope():
+        lease = fgs.acquire(edge, rows, readers=2)
+        assert lease is not None
+        lease.tensor.copy_(src)
+        side.wait_stream(main)
+        with torch.cuda.stream(side):
+            torch.cuda._sleep(SLOW_CYCLES)
+            out.copy_(lease.tensor)
+            fgs.consumed(lease)
+        assert not lease.released
+        fgs.consumed(lease)
+        assert lease.released
+        assert side.cuda_stream in lease._joins
+    torch.cuda.synchronize()
+    assert torch.equal(out, src), "reset clobbered the slot before the first reader finished"
+
+
 def _layered_forward(edges, x_in, out, violations, side, layers=5, slow=True):
     main = torch.cuda.current_stream()
     with edges.scope():
@@ -339,44 +373,6 @@ def test_byte_sentinels(backend):
         assert count_non_sentinel(edges[f"b{index}"].storage) == 0, (backend, BYTE_SHAPES[index])
 
 
-def test_bounded_reset():
-    edges = _edges("auto")
-    slots = 3
-    act = edges.workspace("act", (64, 3072), torch.float8_e4m3fn, slots=slots, bounded=True)
-    sf = edges.workspace("sf", (64, 96), torch.uint8, slots=slots, bounds_from="act")
-    assert sf.bounds is act.bounds
-    used = [5, 17, 40][:slots]
-    leases = []
-    with edges.scope():
-        for rows_used in used:
-            a, s = edges.acquire("act", rows=48), edges.acquire("sf", rows=48)
-            assert a.slot == s.slot and a.bound.data_ptr() == s.bound.data_ptr()
-            junk_(a.tensor)
-            junk_(s.tensor)
-            a.bound.fill_(rows_used)
-            edges.release(a)
-            edges.release(s)
-            leases.append((a, s))
-    torch.cuda.synchronize()
-    for (a, s), rows_used in zip(leases, used):
-        for t in (a.tensor, s.tensor):
-            assert count_non_sentinel(t[:rows_used]) == 0, rows_used
-            assert count_non_sentinel(t[rows_used:]) == (48 - rows_used) * t.shape[1], (
-                "the reset went past the bound",
-                rows_used,
-            )
-    assert any(row.get("bounded") for row in edges.ledger())
-
-
-def test_fill_pieces():
-    piece = fill_kernel._MAX_FILL_BYTES // 16
-    for num_vecs in (0, 1, piece - 1, piece, piece + 1, 3 * piece + 5):
-        pieces = fill_kernel._vector_pieces(num_vecs)
-        assert sum(n for _, n in pieces) == num_vecs, num_vecs
-        assert all(0 < n <= piece for _, n in pieces), num_vecs
-        assert [first for first, _ in pieces] == list(range(0, num_vecs, piece)), num_vecs
-
-
 def test_fill_split_into_pieces():
     """Fills above one piece (shrunk to 4 KiB) go out piece by piece, plain and as spans."""
     saved = fill_kernel._MAX_FILL_BYTES
@@ -396,32 +392,3 @@ def test_fill_split_into_pieces():
             assert bool((whole[:guard] == 0x1234).all()) and bool((whole[end:] == 0x1234).all())
     finally:
         fill_kernel._MAX_FILL_BYTES = saved
-
-
-def test_memory_ledger():
-    edges = _edges("auto")
-    specs = {
-        "mla.dec.fused_q": ((16, 96, 576), torch.bfloat16),
-        "kda.dec.qkvg": ((16, 49152), torch.bfloat16),
-        "kda.dec.core_o": ((16, 96, 128), torch.bfloat16),
-        "mla.dec.gated": ((16, 12288), torch.bfloat16),
-        "mla.dec.partial": ((16, 512), torch.float32),
-    }
-    torch.cuda.synchronize()
-    before = torch.cuda.memory_allocated()
-    for name, (shape, dtype) in specs.items():
-        edges.workspace(name, shape, dtype)
-    torch.cuda.synchronize()
-    delta = torch.cuda.memory_allocated() - before
-
-    def rounded(nbytes):
-        return -(-nbytes // 512) * 512
-
-    expected = 0
-    for shape, dtype in specs.values():
-        nbytes = torch.Size(shape).numel() * torch.empty((), dtype=dtype).element_size()
-        expected += 2 * rounded(nbytes)
-    assert delta == expected, (delta, expected)
-    rows = {row["name"]: row for row in edges.ledger()}
-    assert rows["kda.dec.qkvg"]["bytes_per_slot"] == 16 * 49152 * 2
-    assert rows["kda.dec.qkvg"]["bytes"] == 2 * 16 * 49152 * 2

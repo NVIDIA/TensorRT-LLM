@@ -22,6 +22,7 @@ a separate address window, so its rank stride fits the TMA descriptor of the pus
 
 from __future__ import annotations
 
+import sys
 from typing import List, NamedTuple, Optional, Sequence, Tuple
 
 import pynvml
@@ -699,8 +700,13 @@ class K3EpAllToAll:
         self._pending: Optional[Tuple[int, int, int, bool]] = None
 
     def close(self) -> None:
-        """Destroy the logical endpoints before the workspace is freed."""
+        """Destroy the logical endpoints, then free the workspace. A second call does nothing."""
         self._endpoints.close()
+        self._memory = None
+
+    def __del__(self):
+        if not sys.is_finalizing() and hasattr(self, "_endpoints"):
+            self.close()
 
     def _vote_sentinel(
         self,

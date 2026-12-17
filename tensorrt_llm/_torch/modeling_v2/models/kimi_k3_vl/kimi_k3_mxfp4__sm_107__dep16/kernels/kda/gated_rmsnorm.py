@@ -14,8 +14,8 @@ Sixteen lanes own one row (eight BF16 channels, one 16-byte load per operand);
 each thread keeps ``rows_per_thread`` rows in flight before reducing.
 
 ``fgs_consumer`` reads o from a fine-grained-sync slot instead of waiting for the
-producer grid: each 16-byte chunk of o counts as written once its element 0 is not
-the BF16 -0.0 sentinel (the producer writes every chunk with one 16-byte store and
+producer grid: each 16-byte chunk of o counts as written once none of its BF16 lanes
+is the -0.0 sentinel (the producer writes every chunk with one 16-byte store and
 never stores -0.0). The wait is warp-uniform: while any lane of the warp holds an
 unwritten chunk, the whole warp sleeps (exponential ``nanosleep`` backoff) and
 reloads all of its chunks with ``ld.relaxed.gpu``, and the warp leaves the loop
@@ -63,6 +63,16 @@ def _ld_relaxed_v4(addr, reload, *, loc=None, ip=None):
         ip=ip,
     )
     return [cutlass.Int32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(4)]
+
+
+def _has_neg_zero(words):
+    """True if a bf16 lane of the four words is the sentinel. A v4 load is not single-copy atomic, thus
+    check all lanes."""
+    bad = None
+    for w in words:
+        lane_bad = ((w & 0xFFFF) == BF16_NEG_ZERO) | (((w >> 16) & 0xFFFF) == BF16_NEG_ZERO)
+        bad = lane_bad if bad is None else bad | lane_bad
+    return bad
 
 
 @dsl_user_op
@@ -314,7 +324,7 @@ class GatedRmsNorm:
                         x[cute.min(r, rows - 1), None], (VEC,), (col // VEC,)
                     ).iterator.toint()
                 )
-                bad = bad | ((r < rows) & ((x_bits[0] & 0xFFFF) == BF16_NEG_ZERO))
+                bad = bad | ((r < rows) & _has_neg_zero([x_bits[w] for w in range(4)]))
             pending = cute.arch.vote_any_sync(bad)
             sleep_ns = cutlass.Int32(SPIN_NS_MIN)
             rounds = cutlass.Int32(0)
@@ -334,7 +344,7 @@ class GatedRmsNorm:
                     words = _ld_relaxed_v4(addrs[i], True)
                     for w in cutlass.range_constexpr(4):
                         x_bits[w] = cutlass.Int32(cutlass.select_(r < rows, words[w], x_bits[w]))
-                    bad = bad | ((r < rows) & ((x_bits[0] & 0xFFFF) == BF16_NEG_ZERO))
+                    bad = bad | ((r < rows) & _has_neg_zero([x_bits[w] for w in range(4)]))
                 pending = cute.arch.vote_any_sync(bad) & (waited == 0)
             spins = spins + rounds
 

@@ -10,6 +10,7 @@ slot is armed again when the scope closes.
 """
 
 import threading
+import types
 
 import pytest
 import torch
@@ -70,6 +71,7 @@ def _rel(a: torch.Tensor, ref: torch.Tensor) -> float:
 
 
 def _assert_no_worse_than_cublas(out, cublas, ref) -> None:
+    """ref is the unrounded fp32 product: both errors then include their own bf16 rounding."""
     assert bool(torch.isfinite(out).all()) and out.abs().max().item() > 0
     err, err_cublas = _rel(out, ref), _rel(cublas, ref)
     assert err <= 1.05 * err_cublas + 1e-5, f"rel-L2 CuTe {err:.3e} cuBLAS {err_cublas:.3e}"
@@ -97,15 +99,13 @@ def test_linear_cells(cell, edges) -> None:
     m, n, k, x_row, roles = spec["m"], spec["n"], spec["k"], spec["x_row"], spec["fgs"]
     x_full, w = _operands(m, n, k, x_row, cell.seed_base() % 2**31)
     x = x_full[:, :k]
-    ref = linear.reference(x, w)
+    ref = x.float() @ w.float().t()
     cublas = F.linear(x, w)
     if roles == "plain":
         with validating(linear):
             out = linear(x, w)
         _assert_no_worse_than_cublas(out, cublas, ref)
         return
-    if not fgs.fgs_dsl():
-        pytest.skip("the FGS builds need CuTe DSL 4.9")
     consume, produce = roles in ("consume", "both"), roles in ("produce", "both")
     window = (1, 1 << 30)
     if consume:
@@ -145,21 +145,22 @@ def test_bmm_cells(cell, edges) -> None:
         # MLA prefill kv_b: the latent broadcast over the heads into one head-strided view of a [t, B, row] buffer.
         x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16, generator=g).expand(b, m, k)
         out = torch.zeros(m, b, row, device="cuda", dtype=torch.bfloat16)[:, :, :n].transpose(0, 1)
-        ref, cublas = bmm.reference(x, w), torch.bmm(x, w.transpose(1, 2))
+        ref, cublas = (
+            torch.bmm(x.float(), w.float().transpose(1, 2)),
+            torch.bmm(x, w.transpose(1, 2)),
+        )
         with validating(bmm):
             bmm(x, w, out)
         _assert_no_worse_than_cublas(out, cublas, ref)
         return
     x = torch.randn(b, m, k, device="cuda", dtype=torch.bfloat16, generator=g)
     x.masked_fill_(x == 0, 0.5)
-    ref, cublas = bmm.reference(x, w), torch.bmm(x, w.transpose(1, 2))
+    ref, cublas = torch.bmm(x.float(), w.float().transpose(1, 2)), torch.bmm(x, w.transpose(1, 2))
     if spec["fgs"] == "plain":
         with validating(bmm):
             out = bmm(x, w)
         _assert_no_worse_than_cublas(out, cublas, ref)
         return
-    if not fgs.fgs_dsl():
-        pytest.skip("the FGS builds need CuTe DSL 4.9")
     # Head-major slots as the MLA chain leases them: [rows, B * K] in, [rows, B * N] out, viewed [B, rows, K / N].
     edges.declare(IN_EDGE, b * k, 0, max_rows=128, min_rows=1)
     edges.declare(OUT_EDGE, b * n, 0, max_rows=128, min_rows=1)
@@ -188,8 +189,6 @@ def test_linear_vsplitk_matches_flashinfer_launch(m: int) -> None:
     """o_proj M <= 16: the copied kernel's tactic-sized launch and FlashInfer's own share the tile and split."""
     from flashinfer.gemm.kernels.dense_bf16_gemm_sm100_splitk import SplitKTactic, run_splitk_dense
 
-    if not fgs.fgs_dsl():
-        pytest.skip("the copied split-K launch needs CuTe DSL 4.9")
     torch.manual_seed(m)
     x = torch.randn(m, 12288, device="cuda", dtype=torch.bfloat16)
     w = torch.randn(7168, 12288, device="cuda", dtype=torch.bfloat16) * 0.05
@@ -207,3 +206,17 @@ def test_empty_and_non_bf16() -> None:
     assert empty.shape == (0, 224)
     x32, w32 = torch.randn(4, 64, device="cuda"), torch.randn(32, 64, device="cuda")
     torch.testing.assert_close(linear(x32, w32), x32 @ w32.t())
+
+
+def test_fgs_slot_needs_32_byte_alignment(monkeypatch) -> None:
+    m, n, k = 1, 224, 7168
+    assert select(GEMM_TABLE[(n, k)], m)[0] == "fi_direct"
+    slot = torch.empty(m * k + 16, dtype=torch.bfloat16)
+    assert slot.data_ptr() % 32 == 0
+    local = threading.local()
+    local.live = {slot.data_ptr(): types.SimpleNamespace(tensor=slot)}
+    monkeypatch.setattr(fgs, "_local", local)
+    w = torch.empty(n, k, dtype=torch.bfloat16)
+    linear.is_valid(slot[16 : 16 + m * k].view(m, k), w)
+    with pytest.raises(AssertionError, match="32 B"):
+        linear.is_valid(slot[8 : 8 + m * k].view(m, k), w)

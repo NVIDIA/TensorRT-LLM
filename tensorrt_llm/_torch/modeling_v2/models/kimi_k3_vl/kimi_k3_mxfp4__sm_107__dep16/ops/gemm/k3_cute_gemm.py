@@ -11,7 +11,7 @@ points; the first entry whose max_m covers the runtime M is used. Backends:
   launches). The in-tree split-K reduces bf16 partials in the output and loses precision, so no table entry uses it.
 - ``vsplitk``: the FlashInfer split-K kernel copied in ``kernels/gemm/splitk_gemm_fgs``, requesting only its tactic's
   shared memory so two CTAs share an SM (bit-exact with ``fi_splitk`` at the same tile and split). Entries carry
-  ``(copied-kernel tactic, fi_splitk tactic)``; a CuTe DSL without the FGS builds (``fgs.fgs_dsl``) runs the second.
+  ``(copied-kernel tactic, fi_splitk tactic)``; a strided operand runs the second.
 
 An operand that is a view of a live FGS edge slot (``fgs.lease_containing``) selects the FGS build of the table
 entry's kernel at its tactic: an input slot the report_valid consumer (no ``griddepcontrol.wait``; the slot is
@@ -225,7 +225,6 @@ _QKVG_ORDER = QKVG_ORDER
 _VSPLITK_CARVEOUT = VSPLITK_CARVEOUT
 _FGS_TACTICS = FGS_TACTICS
 _FGS_SPLITK_TACTICS = FGS_SPLITK_TACTICS
-fgs_dsl = fgs.fgs_dsl
 
 
 @functools.lru_cache(maxsize=None)
@@ -494,8 +493,6 @@ class K3Linear(OpWrapper):
                 fgs.consumed(in_lease)
             return out
         backend, tactic = select(GEMM_TABLE.get((n, k)), m)
-        if backend == "vsplitk" and not fgs_dsl():
-            backend, tactic = "fi_splitk", tactic[1]
         if backend == "fi_direct" and dense:
             return run_direct_dense(x, weight.t(), out, _PDL, FiDirectTactic(*tactic))
         if backend == "vsplitk" and dense:
@@ -568,6 +565,14 @@ class K3Linear(OpWrapper):
             assert out.stride(-1) == 1 and out.stride(0) % 8 == 0, (
                 "out needs N innermost and 16 B aligned rows"
             )
+        # On a live slot, every dense table backend except rubin runs the direct or split-K FGS build (32 B operands).
+        operands = (x,) if out is None else (x, out)
+        if any(lease is not None for lease in _fgs_leases(*operands)):
+            backend, _ = select(GEMM_TABLE.get((weight.shape[0], x.shape[1])), x.shape[0])
+            if backend != "rubin" and all(_row_major(t) for t in operands):
+                assert all(t.data_ptr() % 32 == 0 for t in operands), (
+                    "x and out on an FGS slot need 32 B aligned starts"
+                )
 
 
 class K3Bmm(OpWrapper):

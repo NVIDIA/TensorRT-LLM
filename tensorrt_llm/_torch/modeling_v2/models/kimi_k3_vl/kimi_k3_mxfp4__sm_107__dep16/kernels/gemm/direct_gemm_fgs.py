@@ -13,12 +13,13 @@ with plain 16 B vector loads (no TMA), so the consumer check is done in software
 
 Compile-time consumer roles:
 
-- ``check_valid``: an activation chunk counts as written once its element 0 is not the bf16 -0.0 sentinel, the
-  rule of the TMA ``report_valid`` consumers (every producer of a direct GEMM's input stores whole 16 B chunks). The
-  first loads are the default build's (L1-allocating) loads; a warp that sees an unwritten chunk sleeps (exponential
-  backoff) and reloads with ``ld.relaxed.gpu``, which an L1 line holding the sentinel cannot serve. Within the
-  kernel's lifetime an activation chunk only goes from the sentinel to its final value, so a cached line holds one or
-  the other. Waits are warp-uniform; there is no fallback (an input that is never published hangs the kernel).
+- ``check_valid``: an activation chunk counts as written once none of its bf16 lanes is the -0.0 sentinel (the TMA
+  ``report_valid`` consumers check element 0 only; every producer of a direct GEMM's input stores whole 16 B chunks).
+  The first loads are the default build's (L1-allocating) loads; a warp that sees an unwritten chunk sleeps
+  (exponential backoff) and reloads with ``ld.relaxed.gpu``, which an L1 line holding the sentinel cannot serve.
+  Within the kernel's lifetime an activation chunk only goes from the sentinel to its final value, so a cached line
+  holds one or the other. Waits are warp-uniform; there is no fallback (an input that is never published hangs the
+  kernel).
   ``check_mode``:
 
   - ``rows``: every row's chunks are loaded (the default build's loads) and checked before the FMAs; reloaded
@@ -231,8 +232,11 @@ def _copy_shared_to_global_v4(gaddr, saddr, *, loc=None, ip=None):
 
 
 def _chunk_bad(acc, words):
-    """Fold a chunk into the running check: whether element 0 is the sentinel."""
-    return acc | ((words[0] & 0xFFFF) == _BF16_NEG_ZERO)
+    """Fold a chunk into the running check: whether a bf16 lane is the sentinel. A v4 load is not single-copy
+    atomic, thus check all lanes."""
+    for w in words:
+        acc = acc | ((w & 0xFFFF) == _BF16_NEG_ZERO) | (((w >> 16) & 0xFFFF) == _BF16_NEG_ZERO)
+    return acc
 
 
 @dsl_user_op

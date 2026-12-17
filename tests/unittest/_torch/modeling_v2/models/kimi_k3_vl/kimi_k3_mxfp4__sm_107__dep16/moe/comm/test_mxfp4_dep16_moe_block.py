@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Four-rank GPU test of the decode MoE block (``K3MoE``) with FGS on against FGS off, on one tray.
+"""EP16 GPU test of the decode MoE block (``K3MoE``) with FGS on against FGS off: 16 ranks on the 4 GPUs of one tray.
 
 Three MoE layers with random weights are built twice, once per FGS switch (``fgs.install``), with the same values.
 With FGS on the edges run in their windows: ``moe.mix_latent`` (the test writes each layer's input into the layer's
@@ -22,19 +22,25 @@ from mpi4py import MPI
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
 MPI.pickle.__init__(cloudpickle.dumps, cloudpickle.loads, pickle.HIGHEST_PROTOCOL)
 
-WORLD = 4
+#: The deployment EP group (56 local experts each: FC2 serves at most 128), on the GPUs of one tray.
+WORLD = 16
+GPUS = 4
 LAYERS = 3
 HIDDEN = 7168
-#: Per-rank token counts of the decode steps: the mix_latent window's ends, the decode maximum, ragged counts and an
-#: idle rank.
-COUNTS = (
-    (1, 1, 1, 1),
-    (16, 16, 16, 16),
-    (64, 64, 64, 64),
-    (65, 65, 65, 65),
-    (128, 128, 128, 128),
-    (37, 5, 64, 1),
-    (3, 0, 2, 1),
+#: Per-rank token counts of the decode steps: the mix_latent window's ends, the decode maximum, ragged counts, an
+#: idle rank, and a step where only some ranks pass the fused router's row limit (64), so they route unfused.
+COUNTS = tuple(
+    c * (WORLD // 4)
+    for c in (
+        (1, 1, 1, 1),
+        (16, 16, 16, 16),
+        (64, 64, 64, 64),
+        (65, 65, 65, 65),
+        (128, 128, 128, 128),
+        (37, 5, 64, 1),
+        (3, 0, 2, 1),
+        (65, 1, 1, 1),
+    )
 )
 _PKG = "tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kimi_k3_mxfp4__sm_107__dep16"
 
@@ -43,8 +49,8 @@ pytestmark = [
     pytest.mark.skipif(
         not torch.cuda.is_available()
         or torch.cuda.get_device_capability() != (10, 7)
-        or torch.cuda.device_count() < WORLD,
-        reason=f"needs {WORLD} sm_107 GPUs on one MNNVL domain",
+        or torch.cuda.device_count() < GPUS,
+        reason=f"needs {GPUS} sm_107 GPUs on one MNNVL domain",
     ),
 ]
 
@@ -106,6 +112,7 @@ def _mix(moe_mod, layer, x: torch.Tensor) -> torch.Tensor:
     return slot.tensor
 
 
+@torch.no_grad()
 def _rank_block() -> dict:
     import importlib
     import zlib
@@ -120,7 +127,7 @@ def _rank_block() -> dict:
     moe_mod = importlib.import_module(f"{_PKG}.moe")
 
     rank = tensorrt_llm.mpi_rank()
-    torch.cuda.set_device(rank)
+    torch.cuda.set_device(rank % GPUS)
     mapping = Mapping(
         world_size=WORLD,
         rank=rank,
@@ -170,6 +177,8 @@ def _rank_block() -> dict:
     return dict(rank=rank, fails=fails)
 
 
+# A rank stuck in a sync kernel hangs the MPI pool; the thread method ends the session with a failure.
+@pytest.mark.timeout(900, method="thread")
 @pytest.mark.parametrize("mpi_pool_executor", [WORLD], indirect=True)
 def test_moe_block_fgs_on_equals_off(mpi_pool_executor) -> None:
     results = list(mpi_pool_executor.starmap(_rank_block, [()] * WORLD))

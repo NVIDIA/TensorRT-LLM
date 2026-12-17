@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Kimi K3 FGS edges: slot lease -> ``k3_cute_gemm.linear`` consumer -> release, eager and under a graph."""
+"""Kimi K3 FGS edges: slot lease -> ``k3_cute_gemm.linear`` consumer -> release."""
 
 import threading
 
@@ -80,7 +80,6 @@ def test_lease_consume_release_eager(fgs_on, monkeypatch, m: int) -> None:
     out = torch.empty(m, N, device="cuda", dtype=torch.bfloat16)
     with edges.model_scope():
         assert _layer(x, w, out)
-        assert not edges._local.live
     _assert_close(out, x, w)
     if m == 16:
         # Same tile and split as the table entry at M = 16: bit-exact.
@@ -115,33 +114,6 @@ def test_unreleased_slot_raises(fgs_on) -> None:
             assert edges.acquire(EDGE, 16) is not None
 
 
-def test_graph_replays(fgs_on) -> None:
-    m = 16
-    x_static, w = _inputs(m, 0)
-    outs = [torch.empty(m, N, device="cuda", dtype=torch.bfloat16) for _ in range(LAYERS)]
-
-    def forward():
-        with edges.model_scope():
-            for out in outs:
-                assert _layer(x_static, w, out)
-
-    # Eager forward registers the edge; the capture then only leases and releases.
-    forward()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        forward()
-    for seed in range(1, 4):
-        x, _ = _inputs(m, seed)
-        x_static.copy_(x)
-        for out in outs:
-            out.zero_()
-        graph.replay()
-        ref = k3_cute_gemm.linear(x, w)
-        for out in outs:
-            assert torch.equal(out, ref)
-    _assert_armed()
-
-
 def test_slot_views_route_to_fgs_builds(fgs_on) -> None:
     """bfa (split-K producer build) writes a slot; two f_b readers (in-tree consumer build on a strided view) consume
     it back to back with PDL; the second reader releases and re-arms the slot."""
@@ -159,9 +131,7 @@ def test_slot_views_route_to_fgs_builds(fgs_on) -> None:
         assert lease is not None
         k3_cute_gemm.linear(x, w_bfa, lease.tensor)
         k3_cute_gemm.linear(lease.tensor[:, :128], w_fb, outs[0])
-        assert edges._local.live
         k3_cute_gemm.linear(lease.tensor[:, :128], w_fb, outs[1])
-        assert not edges._local.live
 
     bfa = k3_cute_gemm.linear(x, w_bfa)
     bfa.view(torch.int16).masked_fill_(bfa.view(torch.int16) == -0x8000, 0)

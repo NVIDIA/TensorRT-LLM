@@ -1,8 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU tests of the FGS sentinel fills: every cell of ``sentinel_fill``, ``sentinel_fill_spans`` and
-``sentinel_fill_bounded`` against the op's byte reference, with guard bytes around each target (the fills only store,
-so the comparison is exact)."""
+"""GPU tests of the FGS sentinel fills: every cell of ``sentinel_fill`` and ``sentinel_fill_spans`` against the op's
+byte reference, with guard bytes around each target (the fills only store, so the comparison is exact)."""
 
 import pytest
 import torch
@@ -12,7 +11,6 @@ pytest.importorskip("cutlass")
 from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kimi_k3_mxfp4__sm_107__dep16.ops.fgs.sentinel_fill import (  # noqa: E501, E402
     BF16_WORD,
     sentinel_fill,
-    sentinel_fill_bounded,
     sentinel_fill_spans,
 )
 
@@ -72,29 +70,6 @@ def test_fill_spans_cells(cell) -> None:
     torch.cuda.synchronize()
     for buf, ref in zip(bufs, expected):
         assert torch.equal(buf, ref)
-
-
-@pytest.mark.parametrize(
-    "cell", sentinel_fill_bounded.CELLS, ids=[c.why for c in sentinel_fill_bounded.CELLS]
-)
-@torch.no_grad()
-def test_fill_bounded_cells(cell) -> None:
-    spec = cell.spec
-    element = torch.empty((), dtype=spec["dtype"]).element_size()
-    row_bytes = spec["width"] * element
-    # Slots padded by two rows: the fill must not write the padding.
-    slot_bytes = (spec["rows"] + 2) * row_bytes
-    cap_bytes = spec["rows"] * row_bytes
-    buf, region = _guarded((spec["slots"] * slot_bytes,), torch.uint8)
-    bounds = torch.tensor(spec["bounds"], dtype=torch.int32, device="cuda")
-    expected = buf.clone()
-    sentinel_fill_bounded.reference(
-        expected[GUARD:-GUARD], bounds, slot_bytes, cap_bytes, row_bytes, spec["word"]
-    )
-    with validating(sentinel_fill_bounded):
-        sentinel_fill_bounded(region, bounds, slot_bytes, cap_bytes, row_bytes, spec["word"])
-    torch.cuda.synchronize()
-    assert torch.equal(buf, expected)
 
 
 def test_fill_rejects_word_that_is_not_lane_periodic() -> None:

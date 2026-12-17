@@ -33,9 +33,16 @@ _TIE_GAP = 2e-3
 def test_router_cells(cell) -> None:
     rows = cell.spec["rows"]
     gen = generator(zlib.crc32(cell.why.encode()))
-    x = torch.randn(rows, HIDDEN, generator=gen, device="cuda").to(torch.bfloat16)
-    weight = torch.randn(NUM_EXPERTS, HIDDEN, generator=gen, device="cuda") * 0.02
+    weight = torch.randn(NUM_EXPERTS, HIDDEN, generator=gen, device="cuda") * 0.005
     bias = torch.randn(NUM_EXPERTS, generator=gen, device="cuda") * 0.01
+    # Random gate rows put the 16th and 17th keys of 896 experts closer than the TF32 error. Each row gets its own
+    # 16 experts, with logits raised by 3 to 4.5 over a base of std 0.42: the 17th key stays far below the 16th, and
+    # the 16 scores stay different.
+    chosen = torch.rand(rows, NUM_EXPERTS, generator=gen, device="cuda").argsort(-1)[:, :TOP_K]
+    boost = torch.zeros(rows, NUM_EXPERTS, device="cuda")
+    boost.scatter_(1, chosen, 3.0 + 1.5 * torch.rand(rows, TOP_K, generator=gen, device="cuda"))
+    dual = weight / weight.pow(2).sum(-1, keepdim=True)
+    x = (torch.randn(rows, HIDDEN, generator=gen, device="cuda") + boost @ dual).to(torch.bfloat16)
     ids = torch.empty(rows, TOP_K, dtype=torch.int32, device="cuda")
     weights = torch.empty(rows, TOP_K, dtype=torch.bfloat16, device="cuda")
     with validating(k3_moe_router):

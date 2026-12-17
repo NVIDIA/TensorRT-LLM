@@ -9,7 +9,7 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
-from ...kernels.mla.mla_decode_fgs import LATENT_DIM, LSE_PAD, fill_lse_sentinel
+from ...kernels.mla.mla_decode_fgs import LATENT_DIM, LSE_PAD, LSE_TMA_SPLITS, fill_lse_sentinel
 
 # Split partials are laid out for 128 query rows per tile; the KV tile of a split is 128 rows.
 _WORKSPACE_ROWS = 128
@@ -17,21 +17,22 @@ _KV_TILE = 128
 _F32_SENTINEL = -0x80000000
 
 
-def _used_splits(kv_len: int, split_kv: int, planned: Optional[int]) -> int:
-    """The splits the decode kernel runs for one request (0: the request reads no partial LSE)."""
+def _used_splits(kv_len: int, split_kv: int, planned: Optional[int]) -> Optional[int]:
+    """The splits the decode kernel runs for one request (None: the reduction reads no partial LSE)."""
     local = split_kv if planned is None else max(min(planned, split_kv), 1)
     tiles = math.ceil(kv_len / _KV_TILE)
     per_cta = max(math.ceil(tiles / local), 1)
     local = math.ceil(tiles / per_cta)
     if planned is not None and local == 1:
-        return 0
+        return None
     return local
 
 
 class MlaFillLseSentinel(OpWrapper):
     """Write the fp32 sentinel (-0.0) into the partial LSE entries ``(request b, q tile, head row < num_heads,
-    split < s_b)`` of the split workspace, with ``s_b`` the splits the decode kernel runs for request ``b`` (none for
-    a planned request with one split, which stores its output directly); in place, returns None.
+    split < s_b)`` of the split workspace, with ``s_b`` the splits the decode kernel runs for request ``b``, and +0.0
+    into the entries ``s_b <= split < min(split_kv, LSE_TMA_SPLITS)``. A planned request with one split stores its
+    output directly and gets no writes. In place, returns None.
 
     ``split_workspace`` is the decode's uint8 split region: ``[rows 128, split_kv, 512]`` fp32 partial O per
     request and q tile, then the LSE entries, each ``LSE_PAD`` words wide with the value in word 0.
@@ -52,9 +53,10 @@ class MlaFillLseSentinel(OpWrapper):
         ),
     )
     note = f"""
-    One CTA of 256 threads per request and q tile. Entries past a request's split count are not written: the
-    workspace is zeroed once and their stale values are never read. Each entry is {LSE_PAD} fp32 words (one 16-byte
-    chunk) for the reduction's TMA report_valid load; only word 0 is written.
+    One CTA of 256 threads per request and q tile. The reduction's TMA report_valid load reads {LSE_TMA_SPLITS}
+    entries per head row, also the entries past the request's split count. All batch graphs share the workspace,
+    so these entries can hold a stale sentinel: they get +0.0. Each entry is {LSE_PAD} fp32 words (one 16-byte
+    chunk); only word 0 is written.
     """
 
     def __call__(
@@ -86,11 +88,12 @@ class MlaFillLseSentinel(OpWrapper):
         for tile in range(batch * q_tiles):
             b = tile // q_tiles
             used = _used_splits(int(kv_lens[b]), split_kv, int(plan[b]))
-            if used == 0:
+            if used is None:
                 continue
-            splits = torch.arange(used, device=words.device)
+            splits = torch.arange(min(split_kv, LSE_TMA_SPLITS), device=words.device)
             entry = tile * _WORKSPACE_ROWS * split_kv + heads[:, None] * split_kv + splits[None, :]
-            words[lse_base + entry.reshape(-1) * LSE_PAD] = _F32_SENTINEL
+            value = torch.where(splits < used, _F32_SENTINEL, 0).to(torch.int32)
+            words[lse_base + entry * LSE_PAD] = value.expand(num_heads, -1)
 
     def is_valid(
         self,

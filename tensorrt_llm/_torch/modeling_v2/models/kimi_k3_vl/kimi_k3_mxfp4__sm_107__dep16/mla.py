@@ -223,10 +223,7 @@ class K3GatedMLA(nn.Module):
             torch.empty(heads, kv_lora_rank, qk_nope_head_dim, dtype=dtype), requires_grad=False
         )
         self.v_b_proj = nn.Parameter(
-            self.kv_b_proj.weight.data[heads * qk_nope_head_dim :].view(
-                heads, v_head_dim, kv_lora_rank
-            ),
-            requires_grad=False,
+            torch.empty(heads, v_head_dim, kv_lora_rank, dtype=dtype), requires_grad=False
         )
         self.g_proj = _Weight(heads * v_head_dim, hidden_size, dtype)
         self.o_proj = _Weight(hidden_size, heads * v_head_dim, dtype)

@@ -233,6 +233,15 @@ def _mbar_init(mbar, count: int, *, loc=None, ip=None) -> None:
     )
 
 
+def _mbar_v1_init(mbar, count: int) -> None:
+    """Layout-v1 init for a barrier that receives ``mbarrier::report::fabric`` completions (v1 and v0 are both
+    8 B)."""
+    cute.arch.mbarrier_v1_init(
+        cute.make_ptr(Int64, mbar, cute.AddressSpace.smem, assumed_align=8), count
+    )
+    _fence_proxy_async_shared()
+
+
 @dsl_user_op
 def _mbar_expect_tx(mbar, nbytes, *, loc=None, ip=None) -> None:
     _asm(
@@ -887,7 +896,7 @@ class K3MoeA2ADispatchKernel:
                     _bulk_commit_wait()
             if tidx == 0:
                 if has_remote != 0:
-                    _mbar_init(bar_put, 1)
+                    _mbar_v1_init(bar_put, 1)
                     counter = Int64(L["dispatch_counters"]) + Int64(rank) * _COUNTER_STRIDE
                     off = 0
                     for p in cutlass.range_constexpr(NP):
@@ -1100,7 +1109,7 @@ class K3MoeA2APushKernel:
                         bar_put = slot + 8
                         stage = slot + _MBAR_BYTES
                         if lane == 0:
-                            _mbar_init(bar_put, 1)
+                            _mbar_v1_init(bar_put, 1)
                         cute.arch.sync_warp()
                         for t in cutlass.range(
                             by * _PUSH_WARPS + warp, n, nby * _PUSH_WARPS, unroll=1
@@ -1144,7 +1153,7 @@ class K3MoeA2APushKernel:
                         bar_put = slot + 8
                         stage = slot + _MBAR_BYTES
                         _mbar_init(bar_load, 1)
-                        _mbar_init(bar_put, 1)
+                        _mbar_v1_init(bar_put, 1)
                         phase = Int32(0)
                         for t in cutlass.range(
                             by * _PUSH_WARPS + warp, n, nby * _PUSH_WARPS, unroll=1
@@ -1733,7 +1742,7 @@ class CuteA2A:
         lay = self.lay.key()
         pdl = USE_PDL
         ws_base, ws_stride, my_ws = self._ws()
-        _compile("prepare_dispatch", self.ep, lay, pdl)(self._ws_head())
+        prepare = _compile("prepare_dispatch", self.ep, lay, pdl)
         fn = _compile(
             "dispatch",
             self.ep,
@@ -1744,6 +1753,7 @@ class CuteA2A:
             lay,
             pdl,
         )
+        prepare(self._ws_head())
         srcs = [p.data_ptr() for p in payloads] + [0] * (_MAX_PAYLOADS - len(payloads))
         rcvs = offsets + [0] * (_MAX_PAYLOADS - len(offsets))
         fn(
@@ -1811,9 +1821,25 @@ class CuteA2A:
         pdl = USE_PDL
         ws_base, ws_stride, my_ws = self._ws()
         out = torch.empty(n, hidden, dtype=torch.bfloat16, device=y.device)
-        _compile("prepare_combine", self.ep, wire, lay, pdl, lpc)(
-            y.view(-1), my_ws, nbytes, self.rank, runtime_max
+        prepare = _compile("prepare_combine", self.ep, wire, lay, pdl, lpc)
+        push = _compile(
+            "push",
+            self.ep,
+            wire,
+            lay,
+            pdl,
+            lpc,
         )
+        reduce = _compile(
+            "reduce",
+            self.ep,
+            self.top_k,
+            hidden,
+            lay,
+            pdl,
+            lpc,
+        )
+        prepare(y.view(-1), my_ws, nbytes, self.rank, runtime_max)
         rows_per_warp = 2
         blocks = min(
             32,
@@ -1821,14 +1847,7 @@ class CuteA2A:
                 1, (runtime_max + rows_per_warp * _PUSH_WARPS - 1) // (rows_per_warp * _PUSH_WARPS)
             ),
         )
-        _compile(
-            "push",
-            self.ep,
-            wire,
-            lay,
-            pdl,
-            lpc,
-        )(
+        push(
             y.view(-1),
             ws_base,
             ws_stride,
@@ -1840,15 +1859,7 @@ class CuteA2A:
             blocks,
             _TIMEOUT_NS,
         )
-        _compile(
-            "reduce",
-            self.ep,
-            self.top_k,
-            hidden,
-            lay,
-            pdl,
-            lpc,
-        )(
+        reduce(
             out.view(-1),
             ws_base,
             ws_stride,

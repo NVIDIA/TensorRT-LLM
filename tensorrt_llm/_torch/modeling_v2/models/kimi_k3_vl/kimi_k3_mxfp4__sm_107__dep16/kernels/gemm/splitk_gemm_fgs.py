@@ -1431,9 +1431,10 @@ def run_splitk_dense_fgs(
         not ready_wait
         or ready.dtype != _torch.int32
         or ready.numel() < m
+        or not ready.is_contiguous()
         or ready.device != a.device
     ):
-        raise ValueError(f"ready must be int32[>= {m}] on {a.device} with ready_wait")
+        raise ValueError(f"ready must be a contiguous int32[>= {m}] on {a.device} with ready_wait")
     has_bias = bias is not None
     with _torch.cuda.device(a.device):
         tensors = _to_cute_swap(a, b, out, bias, addend)

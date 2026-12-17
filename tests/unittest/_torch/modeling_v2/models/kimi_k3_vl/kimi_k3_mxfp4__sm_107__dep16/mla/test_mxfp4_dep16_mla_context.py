@@ -5,8 +5,10 @@ so stray writes show, and K), and ``mla_context_fmha`` over its cells against th
 
 The peaked cells force the online-softmax rescale: Q / K nope are U(-2, 2) and every key carries a k_pe ramp along
 the sequence that every query sees through constant q rope columns, so the row maximum grows on almost every KV tile.
+The FMHA constructor rejects a ``q_stage`` tuning other than 2.
 """
 
+import cutlass
 import pytest
 import torch
 from _mla_dep16_inputs import (
@@ -24,6 +26,12 @@ from _mla_dep16_inputs import (
     paged_cache,
 )
 
+from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kernels.k3r_mla_ctx import (
+    k3_context_fmha_helpers as fmha_helpers,
+)
+from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kimi_k3_mxfp4__sm_107__dep16.kernels.mla.context_fmha.fmha import (  # noqa: E501
+    BlackwellFusedMultiHeadAttentionForward,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kimi_k3_mxfp4__sm_107__dep16.ops.mla.mla_context_append import (  # noqa: E501
     mla_context_append,
 )
@@ -103,3 +111,11 @@ def test_context_fmha_cells(cell) -> None:
     # The kernel rounds P to bf16 (2^-8 relative) before P.V and rounds O once more: two bf16 ulps of relative L2.
     rel = float((out.float() - want.float()).norm() / want.float().norm())
     assert rel <= 2 * 2.0**-8, f"relative L2 error {rel:.2e}"
+
+
+def test_context_fmha_rejects_q_stage_tuning() -> None:
+    with pytest.raises(ValueError, match="q_stage must be 2"):
+        BlackwellFusedMultiHeadAttentionForward(
+            cutlass.Float32, cutlass.Float32, (128, 128), (192, 128), False,
+            fmha_helpers.MaskEnum.WINDOW_MASK_INFERENCE, False, True, use_tma_store=False, tuning={"q_stage": 1},
+        )  # fmt: skip
