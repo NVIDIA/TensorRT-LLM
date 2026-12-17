@@ -23,12 +23,12 @@ from ..infra.files import write_json_atomic
 from ..infra.git import DEFAULT_BASE_REFS, git_checked, resolve_base, resolve_commit
 from ..spec.task_schema import parse_parallel_segment, widest_world_size
 from ..spec.verification import RUN_DISAGG
+from .context import VerificationContext, load_run_task
 from .records.state import STAGE_EXECUTION, WorkflowState
 from .startup import bootstrap, e2e_tests
 from .startup.preflight import DEFAULT_UNIFIED_WORLD_SIZE
 from .validation import completion, contract
 from .validation.check_runner import CheckRunner
-from .workflow import TrtllmModelingV2Workflow, load_run_task
 from .workspace import ownership, snapshots
 
 
@@ -127,7 +127,7 @@ def _check_scope(task: dict, world: int, spec: contract.Contract) -> None:
     if not spec.required():
         raise ValueError("no required checks to measure")
     if any(c.unit == "disagg" or c.runner == RUN_DISAGG for c in spec.required()):
-        raise ValueError("accept does not verify disaggregated serving: use the graph workflow")
+        raise ValueError("accept does not verify disaggregated serving: use the graph context")
     if (task.get("environment") or {}).get("kind", "local") == "local":
         if (
             world != 1
@@ -137,10 +137,10 @@ def _check_scope(task: dict, world: int, spec: contract.Contract) -> None:
             raise ValueError("on a local host accept verifies a single rank; use running sessions")
 
 
-def _measure(workflow, state, checks, head: str, marker: str) -> bool:
-    spec = workflow._contract
+def _measure(context: VerificationContext, state, checks, head: str, marker: str) -> bool:
+    spec = context.contract
     bringup = contract.bringup_checks(spec)
-    status = workflow._contract_status()
+    status = context.contract_status()
     previous = status.latest()
     for check in spec.required():
         verdict = previous.get(check.key)
@@ -164,23 +164,23 @@ def _measure(workflow, state, checks, head: str, marker: str) -> bool:
                 check.unit,
                 result,
                 inputs=check.inputs,
-                reads=workflow._narrowed(result),
-                judge_digest=workflow._judge_digest(check, head) if check.extra_checks else "",
+                reads=context.narrowed(result),
+                judge_digest=context.judge_digest(check, head) if check.extra_checks else "",
             )
         elif verdict.marker != marker or not verdict.matches_inputs(check) or verdict.void:
             raise ValueError(f"{check.key}: previous measurement does not match this acceptance")
         elif verdict.passed and (set(verdict.imported) != {head} or not verdict.has_scores(check)):
             raise ValueError(f"{check.key}: previous measurement lacks evidence for {head[:10]}")
         if not verdict.passed:
-            workflow._close_run(state, None, verdict=f"delivery-failed:{check.key}")
+            context.close_run(state, None, verdict=f"delivery-failed:{check.key}")
             return False
         if check in bringup:
-            workflow._mark_bringup(marker, contract.evaluate(spec, status, marker=marker))
+            context.mark_bringup(marker, contract.evaluate(spec, status, marker=marker))
     return True
 
 
-def _verify(workflow: TrtllmModelingV2Workflow, state: WorkflowState, source: Path) -> bool:
-    task = workflow.task_data
+def _verify(context: VerificationContext, state: WorkflowState, source: Path) -> bool:
+    task = context.task_data
     repo = Path(task["trtllm_repo_path"]).resolve()
     head = state.starting_commit
     if not _clean(repo, head):
@@ -194,9 +194,9 @@ def _verify(workflow: TrtllmModelingV2Workflow, state: WorkflowState, source: Pa
     spec = contract.compile_contract(task, world)
     _check_scope(task, world, spec)
     identity = _identity(task, spec, world)
-    pin = workflow.workspace / ownership.NATIVE
-    tree = workflow.workspace / snapshots.SNAPSHOTS_DIRNAME / head
-    if load_run_task(workflow.task_path, workflow.workspace) != task:
+    pin = context.workspace / ownership.NATIVE
+    tree = context.workspace / snapshots.SNAPSHOTS_DIRNAME / head
+    if load_run_task(context.task_path, context.workspace) != task:
         raise ValueError("workspace task inputs changed; use a new directory")
     stale = e2e_tests.stale(repo, head, task, spec)
     if stale:
@@ -204,37 +204,37 @@ def _verify(workflow: TrtllmModelingV2Workflow, state: WorkflowState, source: Pa
             f"HEAD {head[:10]} does not hold the e2e test the spec gives ({'; '.join(stale)}): "
             "run `trtllm-modeling-v2 intake e2e --task <task.yaml>` and commit what it writes"
         )
-    env = bootstrap.prepare_environment(workflow, state, None, spec, agents=False)
+    env = bootstrap.prepare_environment(context, state, None, spec, agents=False)
     if env is None:
         return False
-    marker = workflow._target_marker()
-    if not marker or env.world_size != world or workflow._head() != head:
+    marker = context.target_marker()
+    if not marker or env.world_size != world or context.head() != head:
         raise ValueError("could not establish the requested commit, build and topology")
     write_json_atomic(pin, {"head": head, "base": base, "marker": marker, "inputs": identity})
-    bootstrap._write_contract(workflow, None)
-    if not bootstrap._check_processor(workflow, env, None):
+    bootstrap._write_contract(context, None)
+    if not bootstrap._check_processor(context, env, None):
         return False
-    checks = CheckRunner.for_execution(workflow, pinned_commit=head, measure_once=True)
-    if workflow._snapshots is None:
+    checks = CheckRunner.for_execution(context, pinned_commit=head, measure_once=True)
+    if context.snapshots is None:
         raise ValueError("no commit snapshot for acceptance")
-    with workflow._snapshots.lease(head):
+    with context.snapshots.lease(head):
         state.stage = STAGE_EXECUTION
-        workflow._checkpoint(state)
-    if not _measure(workflow, state, checks, head, marker):
+        context.checkpoint(state)
+    if not _measure(context, state, checks, head, marker):
         return False
 
     def assessment(files: Sequence[str]) -> completion.Completion:
-        recorded = contract.ContractStatus.load(workflow.workspace)
+        recorded = contract.ContractStatus.load(context.workspace)
         evaluated = contract.evaluate(spec, recorded, marker=marker)
         gaps = list(files)
-        if not _clean(repo, head) or marker != workflow._target_marker():
+        if not _clean(repo, head) or marker != context.target_marker():
             gaps.append("checkout or native build changed during acceptance")
         if not _clean(tree, head, snapshot=True):
             gaps.append("snapshot changed during acceptance")
         if resolve_base(repo, refs) != base:
             gaps.append("commit audit base changed during acceptance")
         if any(
-            load_run_task(path, workflow.workspace) != task for path in {source, workflow.task_path}
+            load_run_task(path, context.workspace) != task for path in {source, context.task_path}
         ):
             gaps.append("task changed during acceptance")
         if _identity(task, contract.compile_contract(task, world), world) != identity:
@@ -244,11 +244,11 @@ def _verify(workflow: TrtllmModelingV2Workflow, state: WorkflowState, source: Pa
             gaps.append("required measurements do not identify the accepted commit")
         return completion.assess(evaluated, files=gaps)
 
-    result = completion.run_deliver_phase(workflow, state, None, assessment, audit_base=base)
+    result = completion.run_deliver_phase(context, state, None, assessment, audit_base=base)
     if result is None:
         return False
-    workflow._mark_correct(marker, result.evaluation)
-    workflow._close_run(state, None, verdict="delivered")
+    context.mark_correct(marker, result.evaluation)
+    context.close_run(state, None, verdict="delivered")
     return True
 
 
@@ -266,10 +266,10 @@ def accept(task: Path, workspace: Path) -> bool:
         if workspace.is_relative_to(repo) or not (repo / ".git").exists():
             raise ValueError("accept needs a Git checkout and a workspace outside it")
     with ownership.claim(workspace):
-        workflow = TrtllmModelingV2Workflow(workspace)
+        context = VerificationContext(workspace)
         allowed = {workspace / ownership.LOCK}
-        if task.absolute() == workflow.task_path and not task.is_symlink():
-            allowed.add(workflow.task_path)
+        if task.absolute() == context.task_path and not task.is_symlink():
+            allowed.add(context.task_path)
         for path in workspace.iterdir():
             if path not in allowed:
                 raise ValueError(
@@ -278,10 +278,10 @@ def accept(task: Path, workspace: Path) -> bool:
                 )
         if data is None:
             raise FileNotFoundError(task)
-        workflow.task_data = data
+        context.task_data = data
         (workspace / ownership.NATIVE).touch(exist_ok=False)
-        state = workflow._new_state(task)
-        return _verify(workflow, state, task)
+        state = context.new_state(task)
+        return _verify(context, state, task)
 
 
 def main(argv: list[str]) -> int:

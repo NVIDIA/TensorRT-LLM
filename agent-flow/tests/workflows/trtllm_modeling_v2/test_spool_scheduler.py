@@ -785,15 +785,15 @@ def test_a_spool_run_puts_its_commands_in_the_spool(tmp_path, task_file, monkeyp
     workflow.run(task_file)
 
     assert calls == [] and _state(tmp_path).stage == STAGE_PREFLIGHT
-    assert isinstance(workflow._command_executor, SpoolCommandExecutor)
-    assert workflow._command_executor.root == spool
+    assert isinstance(workflow.command_executor, SpoolCommandExecutor)
+    assert workflow.command_executor.root == spool
     assert not list((spool / "pending").glob("*.sh"))
     for removed in ("surface.md", "prior_art.md", "tree_map.md"):
         assert not (tmp_path / "ws" / removed).exists()
 
     # And the gate runner really goes there: nothing is watching, so it
     # times out, but the work landed as a file.
-    result = workflow._shell_runner("echo gate-command", None, 0)
+    result = workflow.shell_runner("echo gate-command", None, 0)
     assert result.timed_out
     scripts = sorted((spool / "pending").glob("*.sh"))
     assert scripts and "echo gate-command" in scripts[-1].read_text(encoding="utf-8")
@@ -806,7 +806,7 @@ def test_cpu_introspection_does_not_reserve_a_gpu(tmp_path):
     from agent_flow.workflows.trtllm_modeling_v2.infra.compute.environment import RunEnvironment
 
     flow = SimpleNamespace(
-        _shell_runner_override=None, task_data={"trtllm_repo_path": str(tmp_path)}
+        shell_runner_override=None, task_data={"trtllm_repo_path": str(tmp_path)}
     )
     result = SimpleNamespace(
         environment=RunEnvironment("session_spool", "/p", spool=str(tmp_path / "s"))
@@ -819,7 +819,7 @@ def test_cpu_introspection_does_not_reserve_a_gpu(tmp_path):
     def supplied(*args):
         return CommandResult(0)
 
-    flow._shell_runner_override = supplied
+    flow.shell_runner_override = supplied
     assert preflight_stage._cpu_probe_runner(flow, result) is supplied
 
 

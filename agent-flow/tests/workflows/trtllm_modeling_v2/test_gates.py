@@ -842,8 +842,8 @@ class _Delivery:
     def __init__(self, tmp_path: Path, head: str = "c0ffee1234567890"):
         self.task_data = {"trtllm_repo_path": str(tmp_path)}
         self.workspace = tmp_path / "ws"
-        self._preflight = SimpleNamespace(target_rel="pkg/models/fam/target")
-        self._git = lambda repo, *args: head + "\n"
+        self.preflight = SimpleNamespace(target_rel="pkg/models/fam/target")
+        self.git = lambda repo, *args: head + "\n"
 
 
 def test_delivery_runs_the_delivered_tests_at_head_and_holds_on_their_passing(
@@ -891,10 +891,10 @@ def test_delivery_runs_the_delivered_tests_at_head_and_holds_on_their_passing(
     rejected = delivered_tests(stage, report, run=True)
     assert not rejected.passed and "mixed_checkout" in rejected.detail
     heads = iter(["c0ffee1234567890", "a-new-head"])
-    stage._git = lambda *args: next(heads)
+    stage.git = lambda *args: next(heads)
     changed = delivered_tests(stage, report, run=True)
     assert not changed.passed and "HEAD changed" in changed.detail
-    stage._git = lambda *args: "c0ffee1234567890"
+    stage.git = lambda *args: "c0ffee1234567890"
     # One that fails at HEAD fails the cheap read too.
     results.tests[f"{test}::test_a"] = {"outcome": "failed", "message": "wrong"}
     check = delivered_tests(stage, report)

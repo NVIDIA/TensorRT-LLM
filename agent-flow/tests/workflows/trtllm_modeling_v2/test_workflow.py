@@ -74,8 +74,8 @@ def test_only_the_planner_dispatches_workers(tmp_path, task_file, monkeypatch, s
     if best:
         (ws / "cells.json").write_text(legacy)
         (ws / "coverage.yaml").write_text("retired: []\n")
-    point_branch = Mock(wraps=wf._point_branch)
-    monkeypatch.setattr(wf, "_point_branch", point_branch)
+    point_branch = Mock(wraps=wf.ctx.point_branch)
+    monkeypatch.setattr(wf.ctx, "point_branch", point_branch)
     survey_task = {"id": "survey", "kind": "survey", "goal": "Check which entries can be reused"}
 
     def planner(turn, prompt):

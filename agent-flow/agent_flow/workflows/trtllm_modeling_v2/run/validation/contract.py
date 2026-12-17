@@ -957,7 +957,7 @@ class Verdict:
     passed: bool
     detail: str = ""
     tree_state: str = ""
-    #: The target's identity when the check ran (``workflow._target_marker``).
+    #: The target's identity when the check ran (``VerificationContext.target_marker``).
     marker: str = ""
     #: The commit each command of the check imported the package under test
     #: from (``GateResult.imported``): one per leg or engine job that said.
@@ -968,7 +968,7 @@ class Verdict:
     #: The check's :attr:`Check.inputs` when it ran.
     inputs: str = ""
     #: What the check read of the tree: the id of its list of Python files
-    #: (``workflow._narrowed``), and the target's marker narrowed to them on
+    #: (``VerificationContext.narrowed``), and the target's marker narrowed to them on
     #: the commit it measured. With both, the verdict holds on any later state
     #: of the target whose narrowed marker is the same (:func:`evaluate`).
     reads: str = ""

@@ -23,6 +23,7 @@ from agent_flow.workflows.trtllm_modeling_v2.infra.files import write_json_atomi
 from agent_flow.workflows.trtllm_modeling_v2.run import native_accept
 from agent_flow.workflows.trtllm_modeling_v2.run.records.state import STATE_FILENAME, load_state
 from agent_flow.workflows.trtllm_modeling_v2.run.validation import completion, contract, test_jobs
+from agent_flow.workflows.trtllm_modeling_v2.run.workflow import TrtllmModelingV2Workflow
 from agent_flow.workflows.trtllm_modeling_v2.run.workspace import ownership
 from agent_flow.workflows.trtllm_modeling_v2.spec import intake
 
@@ -178,11 +179,11 @@ def local_run(tmp_path, repo, task_file, monkeypatch):
     head = _integrated(repo, task_file)
     workspace = tmp_path / "evidence"
     tree = workspace / "snapshots" / head
-    workflow_cls = native_accept.TrtllmModelingV2Workflow
+    context_cls = native_accept.VerificationContext
     forbidden = Mock(side_effect=AssertionError("accept entered the agent/graph path"))
     monkeypatch.setattr(GraphOrchestrator, "run", forbidden)
     monkeypatch.setattr(native_accept.bootstrap, "_prove_agents", forbidden)
-    monkeypatch.setattr(workflow_cls, "_make_agent", forbidden)
+    monkeypatch.setattr(TrtllmModelingV2Workflow, "__init__", forbidden)
 
     def shell(command, env=None, timeout=0):
         assert str(tree) in command and tree.is_dir()
@@ -193,10 +194,10 @@ def local_run(tmp_path, repo, task_file, monkeypatch):
     scores = {}
     measured = Mock(side_effect=shell, return_value=CommandResult(0, _origin(tree)))
 
-    def workflow(path):
-        return workflow_cls(path, command_runner=healthy_smi(), shell_runner=measured)
+    def context(path):
+        return context_cls(path, command_runner=healthy_smi(), shell_runner=measured)
 
-    monkeypatch.setattr(native_accept, "TrtllmModelingV2Workflow", workflow)
+    monkeypatch.setattr(native_accept, "VerificationContext", context)
     yield workspace, tree, measured, scores
     measured.assert_called_once()
     forbidden.assert_not_called()

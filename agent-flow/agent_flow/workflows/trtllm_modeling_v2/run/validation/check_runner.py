@@ -72,16 +72,16 @@ class CheckRunner:
         """Prepare sparse commit snapshots shared by contract gates and delivery tests."""
         repo = Path(workflow.task_data["trtllm_repo_path"])
         if (repo / ".git").exists():
-            workflow._snapshots = snapshots_mod.Snapshots(
+            workflow.snapshots = snapshots_mod.Snapshots(
                 repo,
                 workflow.workspace / snapshots_mod.SNAPSHOTS_DIRNAME,
-                cone_paths=workflow._gate_inputs(repo),
+                cone_paths=workflow.gate_inputs_of(repo),
                 pinned_commit=pinned_commit,
                 log=lambda message: workflow.journal.event("snapshots", message),
             )
-            workflow._snapshots.prune()
+            workflow.snapshots.prune()
         else:
-            workflow._snapshots = None
+            workflow.snapshots = None
             workflow.journal.event(
                 "snapshots", f"checks measure {repo} as it is: not a git checkout"
             )
@@ -93,7 +93,7 @@ class CheckRunner:
         Members of one unified target may differ in width (tp1 beside tep4)
         when a scheduler hands each gate job its own devices.
         """
-        env = self.workflow._gate_env()
+        env = self.workflow.gate_env()
         size = parse_parallel_segment(member)[1] if member else None
         return env.at_width(size) if size else env
 
@@ -107,11 +107,11 @@ class CheckRunner:
         the session's lead runs the job.
         """
         env = self._member_env(member)
-        if self.workflow._shell_runner_override is not None:
+        if self.workflow.shell_runner_override is not None:
             return (
-                self.pin.runner(self.workflow._shell_runner)
+                self.pin.runner(self.workflow.shell_runner)
                 if self.pin
-                else self.workflow._shell_runner
+                else self.workflow.shell_runner
             )
         want = gpus or str(env.world_size)
         # A session's spool starts a check of a higher class first (job_priority).
@@ -198,7 +198,7 @@ class CheckRunner:
             f"then re-running the gate[/bold cyan]",
             log,
         )
-        back = wait_for_session(self.workflow._command_executor, limit)
+        back = wait_for_session(self.workflow.command_executor, limit)
         self.journal.event(
             "session wait",
             f"{'a session is back' if back else 'no session came back'} "
@@ -244,9 +244,9 @@ class CheckRunner:
         """Run one contract check and return its gate result.
 
         On a git checkout the check measures a snapshot of the commit the
-        checkout is at as it starts (``_snapshots``).
+        checkout is at as it starts (``snapshots``).
         """
-        snapshots = getattr(self.workflow, "_snapshots", None)
+        snapshots = getattr(self.workflow, "snapshots", None)
         if snapshots is None:
             return self._gate(check, log)
         return self._gate_on_snapshot(snapshots, check, log)
@@ -263,8 +263,8 @@ class CheckRunner:
         pin = snapshots_mod.CheckTree(
             commit=head,
             tree=snapshots.tree(head),
-            marker=self.workflow._commit_marker(head),
-            uncommitted=tuple(self.workflow._uncommitted_gate_inputs(repo) or ()),
+            marker=self.workflow.commit_marker(head),
+            uncommitted=tuple(self.workflow.uncommitted_gate_inputs(repo) or ()),
             snapshots=snapshots,
         )
         try:
@@ -306,7 +306,7 @@ class CheckRunner:
     def _run_tests(self) -> dict[tuple[str, str], verification_mod.Test]:
         """The run's tests by ``(feature, name)`` (``contract.run_tests``), read once."""
         if self._tests is None:
-            world = self.workflow._gate_env().world_size
+            world = self.workflow.gate_env().world_size
             self._tests = {
                 (t.feature, t.name): t for t in contract_mod.run_tests(self.task_data, world)
             }
@@ -321,7 +321,7 @@ class CheckRunner:
         spec = check_config.spec_for(
             self.task_data,
             unit,
-            self.workflow._gate_env().world_size,
+            self.workflow.gate_env().world_size,
             options_dir=self.workspace / variants_mod.OPTIONS_DIRNAME,
         )
         env = self._member_env(member)
@@ -330,7 +330,7 @@ class CheckRunner:
             (self.task_data.get("environment") or {}).get("env") or {}
         ):
             env = replace(env, env={**env.env, **{str(k): str(v) for k, v in spec_env.items()}})
-        preflight = getattr(self.workflow, "_preflight", None)
+        preflight = getattr(self.workflow, "preflight", None)
         dispatch = partial(
             gate_cli.dispatch_test,
             env,
@@ -414,11 +414,11 @@ class CheckRunner:
         """
         base = variants_mod.base_unit(self.task_data, check.unit)
         key = check.after or f"{base}:{verification_mod.E2E}@{check.member}"
-        marker = self.pin.marker if self.pin else self.workflow._target_marker()
-        status = getattr(self.workflow, "_contract_status", None)
-        holds = getattr(self.workflow, "_verdict_holds", None)
+        marker = self.pin.marker if self.pin else self.workflow.target_marker()
+        status = getattr(self.workflow, "contract_status", None)
+        holds = getattr(self.workflow, "verdict_holds", None)
         verdict = contract_mod.verdict_on(status(), key, marker, holds) if status else None
-        contract = self.workflow._contract
+        contract = self.workflow.contract
         base_check = next((c for c in contract.checks if c.key == key), None) if contract else None
         if (
             verdict is not None

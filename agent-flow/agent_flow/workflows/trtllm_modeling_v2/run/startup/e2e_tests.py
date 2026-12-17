@@ -48,8 +48,8 @@ from .preflight import DEFAULT_UNIFIED_WORLD_SIZE
 def cases(workflow) -> dict[str, Any]:
     """The run's ``e2e_cases.yaml``: one case per check of a test of datasets, in the contract's order."""
     task_data = workflow.task_data
-    environment = workflow._gate_env()
-    return build(task_data, environment, workflow._contract, workflow._preflight)
+    environment = workflow.gate_env()
+    return build(task_data, environment, workflow.contract, workflow.preflight)
 
 
 def build(task_data, environment, contract, preflight) -> dict[str, Any]:
@@ -99,9 +99,9 @@ def write(workflow, log) -> list[str]:
 
     Nothing is written when the run owes no test of datasets, or on a dry run.
     """
-    if not contract_mod.generates_e2e(workflow._contract):
+    if not contract_mod.generates_e2e(workflow.contract):
         return []
-    preflight = workflow._preflight
+    preflight = workflow.preflight
     document = cases(workflow)
     repo = Path(str(workflow.task_data["trtllm_repo_path"]))
     paths = e2e.generated_paths(preflight.family, preflight.target_rel)

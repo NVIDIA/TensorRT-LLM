@@ -120,39 +120,39 @@ class ExecutionStage:
     # ------------------------------------------------------------------ entry
     def run_execution(self, state: WorkflowState, log) -> bool:
         print_rule("[bold magenta]execution stage[/bold magenta]", log)
-        contract = self.workflow._contract
+        contract = self.workflow.contract
         self.state = state
         units = assembly_units(self.workflow.task_data)
         # What shows the core runs: any of its checks (a pass, or a benchmark's score).
         core_checks = [c.key for c in contract.required() if units and c.unit == units[0]]
         feature_refs = [*units[1:], *variants_mod.variants(self.workflow.task_data)]
-        total = max(len(state.devices), self.workflow._gate_env().world_size, 1)
+        total = max(len(state.devices), self.workflow.gate_env().world_size, 1)
         self._integration = self._make_integration(state)
-        self.checks = CheckRunner.for_execution(self.workflow)
+        self.checks = CheckRunner.for_execution(self.workflow.ctx)
         services = Services(
             plan=lambda turn: self._planner_turn(turn, contract),
             work=self._work_task,
             check=lambda check: self.checks._prioritized_check(check, log),
             free_gpus=lambda: total,
-            checkpoint=lambda: self.workflow._checkpoint(state),
+            checkpoint=lambda: self.workflow.checkpoint(state),
             log=lambda message: self.workflow.journal.event("execution", message),
-            marker=self.workflow._target_marker,
+            marker=self.workflow.target_marker,
             finished=self._task_finished,
             landed=self._landed_unfinished,
-            correct=self.workflow._mark_correct,
-            bringup=getattr(self.workflow, "_mark_bringup", None),
-            delivery_files=lambda: deliver.delivery_failures(self.workflow),
+            correct=self.workflow.mark_correct,
+            bringup=getattr(self.workflow, "mark_bringup", None),
+            delivery_files=lambda: deliver.delivery_failures(self.workflow.ctx),
             stage_notes=self._take_stage_notes,
             validate_plan=self._dispatch_problems,
-            narrow=getattr(self.workflow, "_narrowed", None),
-            holds=getattr(self.workflow, "_verdict_holds", None),
-            judge_digest=getattr(self.workflow, "_judge_digest", None),
+            narrow=getattr(self.workflow, "narrowed", None),
+            holds=getattr(self.workflow, "verdict_holds", None),
+            judge_digest=getattr(self.workflow, "judge_digest", None),
         )
         self._own_paths = self._target_paths()
         orchestrator = GraphOrchestrator(
             services,
             contract,
-            self.workflow._contract_status(),
+            self.workflow.contract_status(),
             self.workflow.workspace,
             allowed_paths=CommitPolicy.from_task(
                 self.workflow.task_data, workspace=self.workflow.workspace
@@ -161,7 +161,7 @@ class ExecutionStage:
             max_parallel=self.workflow.max_parallel_tasks,
             max_parallel_checks=(
                 MAX_PARALLEL_CHECKS
-                if self.workflow._gate_env().kind == "session_spool"
+                if self.workflow.gate_env().kind == "session_spool"
                 else DEFAULT_MAX_PARALLEL_CHECKS
             ),
             revision_cap=self.workflow.revision_cap,
@@ -183,13 +183,13 @@ class ExecutionStage:
         self._soft_dependencies = orchestrator.soft_dependencies
         self._mark_integrated = orchestrator.mark_integrated
         verdict = orchestrator.run()
-        marker = self.workflow._target_marker()
-        judge_fn = getattr(self.workflow, "_judge_digest", None)
+        marker = self.workflow.target_marker()
+        judge_fn = getattr(self.workflow, "judge_digest", None)
         evaluation = contract_mod.evaluate(
             contract,
-            self.workflow._contract_status(),
+            self.workflow.contract_status(),
             marker=marker,
-            holds=getattr(self.workflow, "_verdict_holds", None),
+            holds=getattr(self.workflow, "verdict_holds", None),
             judge_digest=(lambda c: judge_fn(c)) if judge_fn is not None else None,
         )
         self.workflow.journal.section(
@@ -197,10 +197,10 @@ class ExecutionStage:
             contract_mod.standing(evaluation, self.workflow.workspace, marker),
         )
         if verdict not in ("delivered", "delivery-blocked"):
-            self.workflow._close_run(state, log, verdict=verdict)
+            self.workflow.close_run(state, log, verdict=verdict)
             return False
         return (
-            deliver.run_deliver_phase(self.workflow, state, log, orchestrator.completion)
+            deliver.run_deliver_phase(self.workflow.ctx, state, log, orchestrator.completion)
             is not None
         )
 
@@ -314,7 +314,7 @@ class ExecutionStage:
             self.workflow.journal.event("integration", f"tasks share the checkout {repo}")
             return None
         policy = CommitPolicy.from_task(self.workflow.task_data, workspace=self.workflow.workspace)
-        preflight = getattr(self.workflow, "_preflight", None)
+        preflight = getattr(self.workflow, "preflight", None)
         if preflight is not None and getattr(preflight, "target_rel", ""):
             policy = replace(
                 policy,
@@ -352,7 +352,7 @@ class ExecutionStage:
 
     def _spool_capacity(self) -> int | None:
         """Devices in service on the live spool schedulers, or None without a live one."""
-        env = self.workflow._gate_env()
+        env = self.workflow.gate_env()
         spools = {env.spool, *(session.spool for session in env.sessions)} - {None, ""}
         capacity, live, now = 0, False, time.time()
         for spool in spools:
@@ -382,7 +382,7 @@ class ExecutionStage:
     # ---------------------------------------------------------------- planner
     def _target_paths(self) -> tuple[str, ...]:
         """The target's own paths (:func:`~..graph.own_paths`); none before preflight names it."""
-        preflight = getattr(self.workflow, "_preflight", None)
+        preflight = getattr(self.workflow, "preflight", None)
         return graph_mod.own_paths(str(getattr(preflight, "target_rel", "") or ""))
 
     def _assembler_prompt(self, unit: str) -> str:
@@ -394,7 +394,7 @@ class ExecutionStage:
         return (
             f"Workspace: {self.workflow.workspace}\n"
             f"Repository: {self.workflow.task_data['trtllm_repo_path']}\n"
-            f"Target: {self.workflow._preflight.target_rel}\n"
+            f"Target: {self.workflow.preflight.target_rel}\n"
             f"Unit: **{unit}**\n\n"
             f"Read `{self.workflow.task_path}`. Use `{self.workflow.plan_path}` and "
             f"`{self.workflow.vocabulary_path}` if a survey produced them. "
@@ -421,7 +421,7 @@ class ExecutionStage:
         return (
             f"Workspace: {self.workflow.workspace}\n"
             f"Repository: {self.workflow.task_data['trtllm_repo_path']}\n"
-            f"Target: {self.workflow._preflight.target_rel}\n"
+            f"Target: {self.workflow.preflight.target_rel}\n"
             f"Unit: **{base}**, configuration variant **{name}**\n\n"
             f"{variants_mod.describe(self.workflow.task_data, name)}\n\n"
             f"The `{base}` target exists. Make it serve this configuration as well, without "
@@ -454,7 +454,7 @@ class ExecutionStage:
         first = assembly_units(task)[0]
         members = check_config.order_members_by_cost(
             list(dict.fromkeys(c.member for c in contract.checks if c.unit == first))
-            or members_for(task, first, self.workflow._gate_env().world_size)
+            or members_for(task, first, self.workflow.gate_env().world_size)
         )
         weights = sizing.checkpoint_weight_bytes(task.get("checkpoint_path"))
         memory = (task.get("environment") or {}).get("gpu_memory_gib")
@@ -623,7 +623,7 @@ class ExecutionStage:
         does not hold runs nothing, and the planner hears it.
         """
         named = result.data.get("satisfies")
-        contract = getattr(self.workflow, "_contract", None)
+        contract = getattr(self.workflow, "contract", None)
         if not isinstance(named, list) or contract is None:
             return
         known = {c.key for c in contract.checks}
@@ -678,7 +678,7 @@ class ExecutionStage:
             outcome = integration.integrate(task.id)
             self.workflow.journal.event("integration", f"{task.id}: {outcome.detail}")
             if outcome.merged:
-                preflight = getattr(self.workflow, "_preflight", None)
+                preflight = getattr(self.workflow, "preflight", None)
                 if preflight is not None and getattr(preflight, "target_rel", "") and outcome.files:
                     extra_files = set(e2e.extra_check_files(preflight.family, preflight.target_rel))
                     edited_judges = sorted(p for p in outcome.files if p in extra_files)
@@ -991,7 +991,7 @@ class ExecutionStage:
         count = outcome.commits if outcome is not None else 0
         if outcome is not None and count == 0:
             return []
-        log = self.workflow._git(
+        log = self.workflow.git(
             str(integration.repo), "log", f"-{count or 1}", "--format=%h %s", str(tip)
         )
         lines = [line for line in (log or "").splitlines() if line.strip()]

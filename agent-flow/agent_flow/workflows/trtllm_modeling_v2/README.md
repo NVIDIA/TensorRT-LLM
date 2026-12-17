@@ -289,7 +289,7 @@ readable; neither the file nor an existing `-best` branch is updated on resume.
 | Location | Responsibility |
 |---|---|
 | [`cli.py`](cli.py), [`spec/`](spec/) | CLI dispatch; task schema, derivation and configuration variants |
-| [`run/native_accept.py`](run/native_accept.py) | One-shot acceptance of a committed implementation |
+| [`run/native_accept.py`](run/native_accept.py), [`run/context.py`](run/context.py) | One-shot acceptance of a committed implementation; the verification state it and the graph share, with no agent in it |
 | [`agents/`](agents/) | Graph roles, turns, prompts and the packaged entry and features skills |
 | [`operators/`](operators/) | Optional survey output (`vocabulary.yaml`); locates accuracy references and launchers in the checkout |
 | [`run/workflow.py`](run/workflow.py), [`run/orchestrator.py`](run/orchestrator.py), [`run/graph.py`](run/graph.py), [`run/inbox.py`](run/inbox.py) | Lifecycle, scheduling, graph rules and operator feedback |

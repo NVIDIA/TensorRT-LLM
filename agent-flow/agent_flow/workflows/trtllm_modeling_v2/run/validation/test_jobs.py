@@ -149,25 +149,25 @@ class SessionJobs:
         return done.returncode, (done.stdout + done.stderr)[-2000:]
 
 
-def job_runner(workflow: Any, name: str) -> tuple[TreeAt, RunJob, str]:
-    """``(tree_at, run_job, python)``: how ``workflow`` runs a test job, named ``name``.
+def job_runner(context: Any, name: str) -> tuple[TreeAt, RunJob, str]:
+    """``(tree_at, run_job, python)``: how ``context`` runs a test job, named ``name``.
 
     In a read-only snapshot of a commit when the run keeps them, else in the
     checkout; on the run's devices, with no agent turn, each job sized to the
     gate sessions (:class:`SessionJobs`).
     """
-    repo = Path(str(workflow.task_data.get("trtllm_repo_path") or ""))
-    snapshots = getattr(workflow, "_snapshots", None)
+    repo = Path(str(context.task_data.get("trtllm_repo_path") or ""))
+    snapshots = getattr(context, "snapshots", None)
 
     def tree_at(commit: str) -> ContextManager[Path]:
         return snapshots.lease(commit) if snapshots is not None else contextlib.nullcontext(repo)
 
-    python = str((workflow.task_data.get("environment") or {}).get("python") or "python3")
+    python = str((context.task_data.get("environment") or {}).get("python") or "python3")
     jobs = SessionJobs(
-        workflow._gate_env(),
+        context.gate_env(),
         name,
-        note=lambda said: workflow.journal.event("waiting", said),
-        resolve_dir=Path(workflow.workspace) / SELECTIONS_DIRNAME / name,
+        note=lambda said: context.journal.event("waiting", said),
+        resolve_dir=Path(context.workspace) / SELECTIONS_DIRNAME / name,
     )
     return tree_at, jobs, python
 

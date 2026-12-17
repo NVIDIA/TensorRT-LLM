@@ -312,7 +312,7 @@ def test_the_specs_of_the_real_cases_load_and_size_their_checks_jobs(
     task_file.write_text(yaml.safe_dump(spec))
     task = task_schema.load_and_validate_task_yaml(task_file)
     runner = CheckRunner.__new__(CheckRunner)
-    runner.workflow = SimpleNamespace(_gate_env=lambda: resolve_environment(task, world_size=4))
+    runner.workflow = SimpleNamespace(gate_env=lambda: resolve_environment(task, world_size=4))
     wide = runner._member_env(members[0]).nodes
     disagg_test = _disagg_test(task)
     boot_test = verification.Test("boot", "core", "boot", verification.RUN_DATASETS)

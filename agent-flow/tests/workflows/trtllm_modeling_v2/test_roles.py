@@ -475,7 +475,7 @@ def test_kernel_prompt_protects_shared_tests_in_task_checkout(
     execution = SimpleNamespace(
         workflow=SimpleNamespace(
             task_data={"trtllm_repo_path": str(repo), "arch": "sm_100"},
-            _preflight=SimpleNamespace(target_rel=target),
+            preflight=SimpleNamespace(target_rel=target),
             workspace=tmp_path / "run",
             vocabulary_path=tmp_path / "run/vocabulary.yaml",
         )

@@ -85,7 +85,7 @@ def pass_stands(
 
 
 def prepare_environment(
-    workflow,
+    context,
     state: WorkflowState,
     log,
     compiled: contract_mod.Contract | None = None,
@@ -98,10 +98,10 @@ def prepare_environment(
     """
     print_rule("[bold magenta]preflight[/bold magenta]", log)
     kwargs: dict[str, Any] = {} if agents else {"tmpdirs": ("TMPDIR",)}
-    if workflow._command_runner is not None:
-        kwargs["runner"] = workflow._command_runner
+    if context.command_runner is not None:
+        kwargs["runner"] = context.command_runner
     try:
-        result = run_preflight(workflow.task_data, compiled=compiled, **kwargs)
+        result = run_preflight(context.task_data, compiled=compiled, **kwargs)
     except PreflightError as exc:
         # A spec that contradicts itself is fixed in the spec; the
         # infrastructure guide would send the operator the wrong way.
@@ -109,26 +109,26 @@ def prepare_environment(
         print_message(f"[bold red]✘ preflight: {exc}[/bold red]", log)
         if hint:
             print_message(hint, log)
-        workflow.journal.open(slug="(preflight failed)")
-        workflow.journal.section("preflight failed", f"{exc}\n\n{hint}".rstrip())
+        context.journal.open(slug="(preflight failed)")
+        context.journal.section("preflight failed", f"{exc}\n\n{hint}".rstrip())
         return None
 
     state.slug = result.slug
     state.branch = result.branch
     state.devices = list(result.devices)
-    workflow.environment = result.environment
-    workflow._preflight = result
-    workflow._contract = result.contract
+    context.environment = result.environment
+    context.preflight = result
+    context.contract = result.contract
 
-    workflow.journal.open(
+    context.journal.open(
         slug=result.slug,
         header_lines=[
-            f"- checkpoint: `{workflow.task_data['checkpoint_path']}`",
+            f"- checkpoint: `{context.task_data['checkpoint_path']}`",
             f"- target: `{result.target_rel}`",
-            f"- units: {', '.join(assembly_units(workflow.task_data))}",
+            f"- units: {', '.join(assembly_units(context.task_data))}",
         ],
     )
-    workflow.journal.section("preflight", f"```\n{format_preflight_report(result)}\n```")
+    context.journal.section("preflight", f"```\n{format_preflight_report(result)}\n```")
     print_message(
         f"[bold green]✔ preflight[/bold green]\n{escape_markup(format_preflight_report(result))}",
         log,
@@ -136,15 +136,15 @@ def prepare_environment(
 
     # Where this run's commands land, decided once, from the resolved
     # environment. An explicitly injected runner still wins.
-    workflow._command_executor = select_command_executor(
+    context.command_executor = select_command_executor(
         result.environment,
         # The checkout under test: gates run in it and the session refuses
         # a result whose ranks imported the engine from anywhere else.
-        tree=workflow.task_data.get("trtllm_repo_path"),
-        note=lambda said: workflow.journal.event("waiting", said),
+        tree=context.task_data.get("trtllm_repo_path"),
+        note=lambda said: context.journal.event("waiting", said),
     )
-    if workflow._shell_runner_override is None:
-        workflow._shell_runner = shell_runner_for(workflow._command_executor)
+    if context.shell_runner_override is None:
+        context.shell_runner = shell_runner_for(context.command_executor)
 
     # Legal configurations that cost hours: notes, not errors.
     for warning in (shares_allocation_with_spool(result.environment),):
@@ -159,7 +159,7 @@ def _run_preflight(workflow, state: WorkflowState, log) -> bool:
     """Prepare the environment, then the workers for a graph-driven run."""
     from . import datasets as datasets_mod
 
-    result = prepare_environment(workflow, state, log)
+    result = prepare_environment(workflow.ctx, state, log)
     if result is None:
         return False
     workflow._turns.keep_records(workflow.workspace / TURNS_DIRNAME)
@@ -172,11 +172,11 @@ def _run_preflight(workflow, state: WorkflowState, log) -> bool:
     # A dry run proves the agents too: whether turns work is what it asks.
     if not _prove_agents(workflow, log):
         return False
-    if not _check_processor(workflow, result, log):
+    if not _check_processor(workflow.ctx, result, log):
         return False
     if workflow.dry_run:
-        _preview_pytest(workflow, result, log)
-    _write_contract(workflow, log)
+        _preview_pytest(workflow.ctx, result, log)
+    _write_contract(workflow.ctx, log)
     try:
         e2e_tests.write(workflow, log)
     except (TaskSchemaError, ValueError, RuntimeError, OSError) as exc:
@@ -204,29 +204,29 @@ def _run_preflight(workflow, state: WorkflowState, log) -> bool:
     dump_prompt_bundle(workflow.prompts, workflow.workspace / PROMPTS_DIRNAME)
     _write_host_facts(workflow, result)
     workflow._materialize_skills()
-    workflow._checkpoint(state)
+    workflow.checkpoint(state)
     return True
 
 
-def _cpu_probe_runner(workflow, result: PreflightResult):
+def _cpu_probe_runner(context, result: PreflightResult):
     """Run build and processor introspection in the session without reserving a GPU."""
-    if workflow._shell_runner_override is not None:
-        return workflow._shell_runner_override
+    if context.shell_runner_override is not None:
+        return context.shell_runner_override
     return shell_runner_for(
         select_command_executor(
             result.environment,
             name_prefix="preflight-cpu",
-            tree=workflow.task_data.get("trtllm_repo_path"),
+            tree=context.task_data.get("trtllm_repo_path"),
             gpus="0",
         )
     )
 
 
-def _preview_pytest(workflow, result: PreflightResult, log) -> None:
+def _preview_pytest(context, result: PreflightResult, log) -> None:
     """Expand declared pytest selectors in the run's interpreter before spending a model run."""
-    runner = _cpu_probe_runner(workflow, result)
-    task = workflow.task_data
-    workdir = workflow.workspace / "preflight"
+    runner = _cpu_probe_runner(context, result)
+    task = context.task_data
+    workdir = context.workspace / "preflight"
     for test in contract_mod.run_tests(task, result.world_size):
         if not test.nodes:
             continue
@@ -250,7 +250,7 @@ def _preview_pytest(workflow, result: PreflightResult, log) -> None:
             except (OSError, ValueError, KeyError) as exc:
                 note = f"{test.feature}.{test.name}@{member}: collection unavailable, {exc}"
                 result.notes.append(note)
-                workflow.journal.event("pytest collection", note)
+                context.journal.event("pytest collection", note)
                 print_message(escape_markup(note), log)
                 continue
             for node in nodes:
@@ -259,20 +259,20 @@ def _preview_pytest(workflow, result: PreflightResult, log) -> None:
                 )
                 note = f"{test.feature}.{test.name}@{member}: {node} selects {selected}"
                 result.notes.append(note)
-                workflow.journal.event("pytest collection", note)
+                context.journal.event("pytest collection", note)
                 print_message(escape_markup(note), log)
 
 
-def _check_processor(workflow, result: PreflightResult, log) -> bool:
+def _check_processor(context, result: PreflightResult, log) -> bool:
     """Load a multimodal checkpoint's processor under the run's interpreter; False on a missing import."""
     try:
         notes = check_processor_dependencies(
-            workflow.task_data, result.environment, shell_runner=_cpu_probe_runner(workflow, result)
+            context.task_data, result.environment, shell_runner=_cpu_probe_runner(context, result)
         )
     except PreflightError as exc:
         print_message(f"[bold red]✘ {escape_markup(str(exc))}[/bold red]", log)
         print_message(TROUBLESHOOTING_HINT, log)
-        workflow.journal.section("processor probe failed", f"{exc}\n\n{TROUBLESHOOTING_HINT}")
+        context.journal.section("processor probe failed", f"{exc}\n\n{TROUBLESHOOTING_HINT}")
         return False
     for note in notes:
         result.notes.append(note)
@@ -314,9 +314,7 @@ def _prove_agents(workflow, log) -> bool:
         print_message(f"[bold green]✔ agent probe[/bold green] not run: {why}", log)
         return True
     repo = str(workflow.task_data.get("trtllm_repo_path") or "")
-    outcomes = agent_probe.probe_agents(
-        agents, workflow.workspace, repo=repo, head=workflow._head()
-    )
+    outcomes = agent_probe.probe_agents(agents, workflow.workspace, repo=repo, head=workflow.head())
     workflow._foreign_skills = agent_probe.foreign_skills(outcomes, packaged_skills())
     if not all(outcome.ok for outcome in outcomes):
         record_path.unlink(missing_ok=True)
@@ -363,18 +361,18 @@ def _prove_agents(workflow, log) -> bool:
     return True
 
 
-def _write_contract(workflow, log) -> None:
+def _write_contract(context, log) -> None:
     """Publish the contract checked at preflight, its budget and any uncovered feature."""
-    world_size = workflow._gate_env().world_size
-    contract = workflow._contract
-    budget = workflow._landing_budget = contract_mod.landing_budget(
-        workflow.task_data, contract, world_size
+    world_size = context.gate_env().world_size
+    contract = context.contract
+    budget = context.landing_budget = contract_mod.landing_budget(
+        context.task_data, contract, world_size
     )
     print_message(f"→ {escape_markup(budget.summary_line())}", log)
     for warning in budget.warnings:
         print_message(f"[bold yellow]⚠ {escape_markup(warning)}[/bold yellow]", log)
-    contract_mod.write_contract(workflow.workspace, contract)
-    coverage = requirements_mod.feature_checks(workflow.task_data, contract)
+    contract_mod.write_contract(context.workspace, contract)
+    coverage = requirements_mod.feature_checks(context.task_data, contract)
     bare = requirements_mod.uncovered(coverage)
     if bare:
         print_message(
@@ -382,11 +380,11 @@ def _write_contract(workflow, log) -> None:
             "on, and its delivery report says so[/bold yellow]",
             log,
         )
-    workflow.journal.section(
+    context.journal.section(
         f"contract: {len(contract.required())} required check(s)",
         f"{contract.render()}\n\n{budget.render()}",
     )
-    workflow.journal.section(
+    context.journal.section(
         "coverage: the checks behind each feature", requirements_mod.render(coverage)
     )
 

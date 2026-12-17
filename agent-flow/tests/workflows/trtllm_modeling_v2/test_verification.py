@@ -172,7 +172,7 @@ def test_a_run_whose_e2e_runs_pytest_delivers_that_test_as_its_ci_test(tmp_path)
     assert feature == "core" and set(nodes) == {LONG.format(member=m) for m in ("tep4", "dep4")}
     # Delivery holds the pytest test to the CI registration, not the e2e test the run never writes.
     workflow = _workflow(tmp_path, data)
-    workflow._gate_env = lambda: _environment(world_size=4)
+    workflow.gate_env = lambda: _environment(world_size=4)
     workflow._git = lambda *_a, **_k: ""
     found = {c.name: c for c in completion.delivery_report(workflow).checks}
     assert found["tests:accuracy-file"].detail == "missing: tests/x/test_a.py"
@@ -775,9 +775,9 @@ def test_e2e_cases_carry_per_unit_model_key_and_tree_runner_reads_each(tmp_path)
     contract = contract_mod.compile_contract(data, world_size=4)
     workflow = SimpleNamespace(
         task_data=data,
-        _contract=contract,
-        _preflight=SimpleNamespace(family="qwen", target_rel="qwen3_8b__sm_103__default"),
-        _gate_env=lambda: _environment(),
+        contract=contract,
+        preflight=SimpleNamespace(family="qwen", target_rel="qwen3_8b__sm_103__default"),
+        gate_env=lambda: _environment(),
         workspace=tmp_path / "ws",
     )
     document = e2e_tests.cases(workflow)
@@ -1409,8 +1409,8 @@ def _workflow(tmp_path, data):
     workflow = TrtllmModelingV2Workflow(workspace=tmp_path / "ws")
     workflow.environment = _environment()
     workflow.task_data = data
-    workflow._contract = contract_mod.compile_contract(data, world_size=4)
-    workflow._preflight = SimpleNamespace(family=FAMILY, target_rel=TARGET)
+    workflow.contract = contract_mod.compile_contract(data, world_size=4)
+    workflow.preflight = SimpleNamespace(family=FAMILY, target_rel=TARGET)
     return workflow
 
 
@@ -1421,7 +1421,7 @@ def test_a_checkpoint_outside_the_models_root_is_said_when_the_test_is_written(t
 
     def written(spec) -> str:
         workflow = _workflow(tmp_path, _load(tmp_path, spec))
-        workflow._gate_env = lambda: _environment(world_size=4)
+        workflow.gate_env = lambda: _environment(world_size=4)
         workflow.dry_run = True
         console = Console(record=True, width=300)
         assert e2e_tests.write(workflow, console) == []
@@ -1728,7 +1728,7 @@ def test_dry_run_reports_the_selected_pytest_parameter_ids(tmp_path):
         'def test_routing(arch):\n    raise AssertionError("test body executed")\n'
     )
     workflow = _workflow(tmp_path, data)
-    workflow._shell_runner_override = default_shell_runner
+    workflow.shell_runner_override = default_shell_runner
     state = SimpleNamespace(
         environment=RunEnvironment(kind="local", python=sys.executable), world_size=4, notes=[]
     )
@@ -1749,7 +1749,7 @@ def test_what_a_test_reads_counts_as_a_check_input(tmp_path):
     other = e2e.generated_paths(FAMILY, "other")[1]
     (repo / other).parent.mkdir(parents=True)
     (repo / other).write_text("cases: []")
-    keep = _workflow(tmp_path, data)._gate_inputs(repo)
+    keep = _workflow(tmp_path, data).gate_inputs_of(repo)
     assert not gate_relevant(other, keep=keep)
     # Under tests/, which no check reads otherwise: a change to one changes what a test measures.
     assert {"tests/x/test_a.py", "tests/x/test_b.py", e2e.RUNNER_MODULE} <= keep
@@ -2095,7 +2095,7 @@ def test_bootstrap_prints_and_journals_landing_budget(tmp_path):
     }
     data = _load(tmp_path, _spec(tmp_path, tests))
     workflow = _workflow(tmp_path, data)
-    workflow._gate_env = lambda: _environment(world_size=4)
+    workflow.gate_env = lambda: _environment(world_size=4)
     sections: list[tuple[str, str]] = []
     workflow.journal = SimpleNamespace(section=lambda title, body: sections.append((title, body)))
     console = Console(record=True, width=200)
