@@ -2040,7 +2040,7 @@ class Qwen3NextMTP(Qwen3NextFullAttentionDecoderLayer):
         """Write ``norm(rows)`` over the embedding half of ``fc_input`` rows ``dst``.
 
         ``fc_input`` ([N, 2 * hidden / tp_size]) is this rank's column chunk of
-        ``concat([norm(embed(ids)), norm(hidden)])``; only rows that take a
+        ``concat([norm(embed(ids)), norm(hidden)])``. Only rows that take a
         prompt embedding are recomputed.
         """
         dst_rows, rows = prompt_embeds_rows

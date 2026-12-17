@@ -327,13 +327,13 @@ def test_chunked_prefill(model_dir: str, table: torch.Tensor) -> None:
 
 
 def test_mtp_drafter_reads_prompt_embeds(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The rows are the embeddings of the true ids, at placeholder ids (id 0).
     # The MTP layer's fc input at draft step 0, captured over the context
-    # tokens of every pass, equals the token-id run's when the rows are the
-    # embeddings of the true ids and the scheduled ids are placeholders (id 0).
-    # It covers rows at a chunk's start, a row past the chunk (read through the
-    # lookahead token), a request without rows in the same batch, and a second
-    # run that starts after a prefix-cache hit. Block reuse on this hybrid model
-    # needs recurrent-state snapshots.
+    # tokens of every pass, then equals the token-id run's. The rows sit at a
+    # chunk's start and past the chunk (read through the lookahead token). A
+    # request without rows shares the batch. A second run starts after a
+    # prefix-cache hit. Block reuse on this hybrid model needs recurrent-state
+    # snapshots.
     from tensorrt_llm._torch.models.modeling_qwen3_next import Qwen3NextMTP
 
     model = get_model_path(QWEN3_5)
@@ -418,7 +418,7 @@ def test_mtp_drafter_reads_prompt_embeds(monkeypatch: pytest.MonkeyPatch) -> Non
                 assert list(g.token_ids) == list(w.token_ids), run
                 assert_same_acceptance(w, g)
         # The drafts the rows produce leave the greedy output and the accepted
-        # draft count on the token-id path, also when streaming; n=2 children
+        # draft count on the token-id path, also when streaming. n=2 children
         # share the parent's rows.
         monkeypatch.setenv("TLLM_ALLOW_N_GREEDY_DECODING", "1")
 
@@ -481,9 +481,9 @@ def test_multi_gpu(model_dir: str, table: torch.Tensor, tp_size: int, pp_size: i
 @pytest.mark.post_merge
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs 2 GPUs")
 def test_mtp_tp2() -> None:
-    # TP rank 1 receives the rows from rank 0 for the target and the drafter:
-    # rows at a chunk's start and at the lookahead position, batched with a
-    # plain request, leave tokens and accepted drafts on the token-id run's.
+    # TP rank 1 receives the rows from rank 0 for the target and the drafter.
+    # The rows sit at a chunk's start and at the lookahead position, batched
+    # with a plain request. Tokens and accepted drafts equal the token-id run's.
     model = get_model_path(QWEN3_5)
     if not os.path.isdir(model):
         pytest.skip(f"{model} not found")
@@ -768,11 +768,11 @@ def test_generation_first_first_token_logprobs(
 # Two MTP engines take most of a pre-merge stage's per-test budget; post-merge only.
 @pytest.mark.post_merge
 def test_mtp_disaggregated_handoff() -> None:
-    # One-model MTP-Eagle on both legs of a context_first and a generation_first
-    # handoff, with the non-overlap scheduler disaggregation requires: rows
-    # equal to the embeddings of the true ids leave the greedy tokens and the
-    # accepted draft count on the token-id handoff's. The engines live inside
-    # the test so their threads start and stop within it.
+    # One-model MTP-Eagle runs on both legs of a context_first and a
+    # generation_first handoff, with the non-overlap scheduler. The rows equal
+    # the embeddings of the true ids. Greedy tokens and the accepted draft
+    # count then equal the token-id handoff's. The engines live inside the
+    # test so their threads start and stop within it.
     model = get_model_path(QWEN3_5)
     if not os.path.isdir(model):
         pytest.skip(f"{model} not found")
@@ -990,10 +990,10 @@ def test_prefill_cuda_graph(
 
 @pytest.mark.post_merge
 def test_mtp_lookahead_row_chunk_replays_prefill_graph(monkeypatch: pytest.MonkeyPatch) -> None:
-    # With MTP-Eagle and breakable prefill graphs, a chunk whose only embedding
-    # row is the drafter's lookahead row (the next chunk's first position)
-    # still replays its graph, and the drafter's step-0 fc input for that
-    # chunk equals the token-id run's. Both runs replay that chunk, so the
+    # This test uses MTP-Eagle and breakable prefill graphs. A chunk whose only
+    # embedding row is the drafter's lookahead row (the next chunk's first
+    # position) still replays its graph. The drafter's step-0 fc input for
+    # that chunk equals the token-id run's. Both runs replay that chunk, so the
     # comparison does not mix graph and eager numerics.
     from tensorrt_llm._torch.models.modeling_qwen3_next import Qwen3NextMTP
 

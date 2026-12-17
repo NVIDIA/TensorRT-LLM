@@ -125,8 +125,9 @@ class TokensPrompt(TypedDict):
     needs no rows (any it passes must match). With ``generation_first``
     scheduling no context result exists yet, so the generation-only request
     and the context request must carry the same prompt_embeds, or neither
-    carries any; the context worker fails both otherwise. Such a request with
-    one-model MTP-Eagle cannot ask for logprobs. CSA2 remote-tail replay
+    carries any; the context worker fails both otherwise. Such a
+    ``generation_first`` request with one-model MTP-Eagle cannot ask for
+    logprobs. CSA2 remote-tail replay
     (DeepSeek-V4.1 disaggregated serving) does not take prompt_embeds.
     """
 

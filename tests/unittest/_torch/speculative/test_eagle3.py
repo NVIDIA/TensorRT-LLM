@@ -140,7 +140,7 @@ def test_mtp_eagle_refreshes_dsa_metadata_before_draft_forward() -> None:
     assert "prompt_embeds_rows" not in inputs
 
     # The forward takes the rows off the metadata, which outlives the pass,
-    # and hands them to the draft loop; a pass that drafts nothing still takes
+    # and hands them to the draft loop. A pass that drafts nothing still takes
     # them.
     class _StopAtDraftLoop(Exception):
         pass

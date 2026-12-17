@@ -414,9 +414,9 @@ def test_mtp_step0_prompt_embeds_rows_match_embedded_ids(
     monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype, fused: bool, tp_size: int
 ) -> None:
     # Float32 rows at placeholder ids give the fc input of ids whose embeddings
-    # are those rows, on the fused fc-input kernel and the unfused path alike,
-    # on every rank's column chunk (TP 3: one all-embedding, one split, one
-    # all-hidden chunk).
+    # are those rows. This holds on the fused fc-input kernel and the unfused
+    # path, on every rank's column chunk. TP 3 gives one all-embedding, one
+    # split and one all-hidden chunk.
     from tensorrt_llm._torch.models.modeling_qwen3_next import (
         Qwen3NextFullAttentionDecoderLayer,
         Qwen3NextMTP,

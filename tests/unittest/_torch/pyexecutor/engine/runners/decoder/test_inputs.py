@@ -446,12 +446,14 @@ _DRAFT_CHUNKS = {
 def test_prompt_embeds_rows_of_target_and_draft_inputs(
     monkeypatch: pytest.MonkeyPatch, cases: list[str], drafts: bool, tp_size: int
 ) -> None:
-    """Every target input row takes the row of its own position, every step-0
-    draft input row that of the next position, against a brute-force placement;
-    rows past the chunk come from the stored rows. With TP, rank 0 sends every
-    row; the peers hold the requests without rows (as broadcast) and select
-    theirs from what they receive. Each pass replaces the drafter's rows, so a
-    pass without any clears what an earlier pass left."""
+    """Check row placement against a brute-force placement.
+
+    Every target input row takes the row of its own position. Every step-0
+    draft input row takes the row of the next position. Rows past the chunk
+    come from the stored rows. With TP, rank 0 sends every row. The peers hold
+    the requests without rows (as broadcast) and select theirs from what they
+    receive. Each pass replaces the drafter's rows, so a pass without any
+    clears what an earlier pass left."""
     from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
 
     if not torch.cuda.is_available():

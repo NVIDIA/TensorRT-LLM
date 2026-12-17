@@ -116,8 +116,8 @@ class CopySite(CopySiteEnum):
     GRAPH_POSITION_IDS = ("graph.position_ids", Direction.D2D)
     # Decoder inputs: host position ids.
     INPUT_POSITION_IDS = ("inputs.position_ids", Direction.H2D)
-    # Decoder inputs: a context pass's prompt-embedding rows, and in one upload the target and
-    # step-0 draft input rows they overwrite and the uploaded rows each draft input row reads.
+    # Decoder inputs: a context pass's prompt-embedding rows and their indices. One upload holds
+    # the target and step-0 draft input rows, and the uploaded row each draft input row reads.
     PROMPT_EMBEDS_INDICES = ("inputs.prompt_embeds_indices", Direction.H2D)
     PROMPT_EMBEDS_ROWS = ("inputs.prompt_embeds_rows", Direction.H2D)
     # TrtllmAttentionMetadata.

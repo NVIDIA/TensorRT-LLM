@@ -49,7 +49,7 @@ from tensorrt_llm.executor.utils import (ErrorResponse, RequestError,
 from tensorrt_llm.executor.worker import GenerationExecutorWorker
 from tensorrt_llm.llmapi.engine_client.result import GenerationResult
 from tensorrt_llm.llmapi.engine_client.rpc_proxy_mixin import RpcExecutorMixin
-from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig, TorchLlmArgs
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.sampling_params import LogprobParams, SamplingParams
 
@@ -1353,28 +1353,48 @@ def test_generation_first_rejects_generation_logits(
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("logprobs", [None, 0, 1])
-@pytest.mark.parametrize("one_engine", [True, False])
+# One-model drafting admits only logprobs=0 in the simple format.
+@pytest.mark.parametrize("logprobs", [None, 0])
+@pytest.mark.parametrize("mtp", [True, False])
+@pytest.mark.parametrize("schedule_style",
+                         ["GENERATION_FIRST", "CONTEXT_FIRST"])
 def test_generation_first_logprobs_refused_with_one_model_drafting(
-        logprobs: int | None, one_engine: bool) -> None:
+        logprobs: int | None, mtp: bool, schedule_style: str) -> None:
     # A generation_first request never receives the first token's score, so
-    # with one-model drafting asking for logprobs (0 included) is refused.
+    # with one-model drafting asking for logprobs is refused before enqueue.
+    # context_first hands the score over.
     from tensorrt_llm.disaggregated_params import DisaggregatedParams
 
-    mode = SimpleNamespace(use_one_engine=lambda: one_engine)
-    worker = SimpleNamespace(llm_args=SimpleNamespace(
-        speculative_config=SimpleNamespace(spec_dec_mode=mode)))
+    captured = []
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker._lora_manager = None
+    worker.max_seq_len = 20
+    worker.llm_args = SimpleNamespace(speculative_config=MTPDecodingConfig(
+        max_draft_len=1) if mtp else None)
+    worker.engine = SimpleNamespace(
+        is_generation_model=True,
+        kv_cache_transceiver=object(),
+        enqueue_request=lambda request: captured.append(request) or 42)
     request = GenerationRequest(
         [1, 2, 3],
-        SamplingParams(max_tokens=2, logprobs=logprobs),
+        SamplingParams(max_tokens=2,
+                       logprobs=logprobs,
+                       logprobs_simple_format=logprobs is not None),
         disaggregated_params=DisaggregatedParams(
             request_type="generation_only",
-            schedule_style=base_worker.DisaggScheduleStyle.GENERATION_FIRST))
-    if logprobs is not None and one_engine:
+            first_gen_tokens=[4],
+            ctx_request_id=5,
+            disagg_request_id=5,
+            schedule_style=getattr(base_worker.DisaggScheduleStyle,
+                                   schedule_style)),
+    ).set_id(11)
+    if logprobs is not None and mtp and schedule_style == "GENERATION_FIRST":
         with pytest.raises(RequestError, match="generation_first"):
-            BaseWorker._check_generation_first_logprobs(worker, request)
+            worker._enqueue_request(request)
+        assert not captured
     else:
-        BaseWorker._check_generation_first_logprobs(worker, request)
+        assert worker._enqueue_request(request) == 42
 
 
 @pytest.mark.cpu_only
