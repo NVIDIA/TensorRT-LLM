@@ -147,6 +147,15 @@ index 50377da..4639316 100644
  
 -__all__ = ["decode", "prefill"]
 +__all__ = ["decode"]
+diff --git a/inference/msa_v1/attention/decode/__init__.py b/inference/msa_v1/attention/decode/__init__.py
+index 94b3fac..c806fc8 100644
+--- a/inference/msa_v1/attention/decode/__init__.py
++++ b/inference/msa_v1/attention/decode/__init__.py
+@@ -1,3 +1,3 @@
+ """MSA v1 decode attention operators."""
+ 
+-__all__ = ["q8kv4", "q8kv8"]
++__all__ = ["q8kv4"]
 diff --git a/inference/msa_v1/attention/decode/q8kv4/__init__.py b/inference/msa_v1/attention/decode/q8kv4/__init__.py
 index b148d83..8b025cb 100644
 --- a/inference/msa_v1/attention/decode/q8kv4/__init__.py
