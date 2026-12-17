@@ -9,7 +9,7 @@
     },
     {
       "name": "c-ares",
-      "git_repository": "https://github.com/c-ares/c-ares",
+      "git_repository": "${github_base_url}/c-ares/c-ares",
       "git_tag": "v1.34.9",
       "use_url": true,
       "source_subdir": "dont-add-this-project-with-add-subdirectory"
@@ -104,7 +104,7 @@
     },
     {
       "name": "grpc",
-      "git_repository": "https://github.com/grpc/grpc",
+      "git_repository": "${github_base_url}/grpc/grpc",
       "git_tag": "v1.80.0",
       "use_url": true,
       "source_subdir": "dont-add-this-project-with-add-subdirectory",
@@ -182,7 +182,7 @@
     },
     {
       "name": "zlib",
-      "git_repository": "https://github.com/madler/zlib",
+      "git_repository": "${github_base_url}/madler/zlib",
       "git_tag": "v1.4",
       "use_url": true,
       "source_subdir": "dont-add-this-project-with-add-subdirectory"
