@@ -3728,19 +3728,37 @@ def test_embedding_bias_cpu_lifecycle_and_validation():
     assert cache._slot_allocations[1].tensor is cache._slot_allocations[2].tensor
     assert 3 not in cache._slot_allocations
 
-    # Out-of-range token ID fails explicitly without corrupting existing cached state.
+    # Out-of-range token ID fails explicitly without corrupting existing cached state,
+    # even when preceded by a valid replacement request in the same batch.
+    orig_slot1_alloc = cache._slot_allocations[1]
+    orig_slot1_req_id = cache._slot_to_request_id[1]
+    valid_replacement = SimpleNamespace(
+        py_seq_slot=1, py_embedding_bias=((7, 3.0),), py_request_id=14
+    )
     bad_req = SimpleNamespace(
         py_seq_slot=4, py_embedding_bias=((vocab_size, 1.0),), py_request_id=13
     )
+    mixed_logits = torch.zeros((2, vocab_size), dtype=torch.float32)
     with pytest.raises(ValueError, match="out of vocabulary range"):
-        cache.apply_bias(logits[:1], [bad_req], torch.tensor([1], dtype=torch.int32))
+        cache.apply_bias(
+            mixed_logits, [valid_replacement, bad_req], torch.tensor([1, 1], dtype=torch.int32)
+        )
+    assert cache._slot_allocations[1] is orig_slot1_alloc
+    assert cache._slot_to_request_id[1] == orig_slot1_req_id
     assert 4 not in cache._slot_allocations
     assert 4 not in cache._slot_to_request_id
+    torch.testing.assert_close(mixed_logits, torch.zeros_like(mixed_logits))
+
+    # Retrying the valid replacement alone commits and applies its bias.
+    retry_logits = torch.zeros((1, vocab_size), dtype=torch.float32)
+    cache.apply_bias(retry_logits, [valid_replacement], torch.tensor([1], dtype=torch.int32))
+    assert cache._slot_to_request_id[1] == 14
+    assert retry_logits[0, 7].item() == pytest.approx(3.0)
 
     # release_request drops only the matching request_id.
     cache.release_request(SimpleNamespace(py_seq_slot=1, py_request_id=999))
     assert 1 in cache._slot_allocations
-    cache.release_request(req_a)
+    cache.release_request(valid_replacement)
     assert 1 not in cache._slot_allocations
     assert 2 in cache._slot_allocations
 
