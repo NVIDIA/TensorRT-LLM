@@ -6,7 +6,7 @@
 The op computes, bit for bit, what `minimax_m31_softmax_mc` followed by `minimax_m31_topp_renorm_det_v3`
 (FlashInfer's deterministic `top_p_renorm_probs` on rows with top_p < 1; rows with top_p >= 1 keep every element)
 computes, in one launch of rows x 16 co-resident CTAs instead of their separate launches. The softmax is FlashInfer's
-Path A algorithm, not bit for bit `flashinfer.sampling.softmax`: against FlashInfer 0.7.3 it differs in most
+Path A algorithm, not bit for bit `flashinfer.sampling.softmax`: against it, the result differs in most
 elements by at most about 5.4e-6 relative (72 ulp).
 
 Workspace: one zero-initialized byte buffer per device, `MAX_ROWS` rows of
