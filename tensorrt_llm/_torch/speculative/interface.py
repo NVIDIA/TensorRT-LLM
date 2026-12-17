@@ -1318,6 +1318,16 @@ class SpecMetadata:
         """Window slot of the acceptance kernel."""
         return self._rng_target_slots + self.max_draft_len
 
+    def forget_batch_slot_ids_upload(self) -> None:
+        """Drop the record of the last slot-id copy (``slot_ids_changed_only``).
+
+        For a step whose staged copies were discarded before they were issued:
+        the next upload copies the ids again.
+        """
+        last = getattr(self, "_batch_slot_ids_last", None)
+        if last is not None:
+            last[0] = last[1] = None
+
     def _upload_batch_slot_ids(self, per_request_slot_ids) -> None:
         """Copy the batch's slot ids into ``batch_slot_ids``.
 

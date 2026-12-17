@@ -4830,14 +4830,18 @@ class PyExecutor:
         self._adp_fetched_early = True
 
     def _take_adp_early_fetch(self) -> List[LlmRequest]:
-        """The requests the early fetch activated, with its fetch counters applied."""
+        """The requests the early fetch activated that are still active, with its fetch counters applied."""
         self._adp_fetched_early = False
         fetched_all, fetched_cur_rank = self._adp_early_fetch_counts
         self._adp_early_fetch_counts = (0, 0)
         self.num_fetch_requests += fetched_all
         self.num_fetch_requests_cur_rank += fetched_cur_rank
         new_requests, self._adp_early_requests = self._adp_early_requests, []
-        return new_requests
+        # Error handling between the fetch and this schedule (a failed step)
+        # takes the requests it fails out of active_requests; only the ones
+        # still active go on.
+        active = {id(req) for req in self.active_requests}
+        return [req for req in new_requests if id(req) in active]
 
     def _has_pending_connector_transfers(self) -> bool:
         connector = getattr(self, "kv_connector_manager", None)
