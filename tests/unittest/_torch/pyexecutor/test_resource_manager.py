@@ -1339,19 +1339,25 @@ class TestKVCacheManagerConnectorReporting(unittest.TestCase):
         self.assertEqual(connector.update_state_after_alloc.call_args.args[1],
                          [4, 5])
 
+    @staticmethod
+    def _report_allocation(manager: KVCacheManager,
+                           connector: KvCacheConnectorManager,
+                           request: LlmRequest) -> ScheduledRequests:
+        manager.commit_and_get_block_hashes = MagicMock(return_value=[])
+        batch = ScheduledRequests()
+        batch.context_requests_last_chunk = [request]
+        manager.report_batch_to_connector(batch)
+        connector.handle_metadata()
+        return batch
+
     def test_replay_reports_the_whole_new_allocation(self) -> None:
         scheduler = ConnectorAdapterMock()
         with connector_mpi():
             connector = KvCacheConnectorManager(ConnectorAdapterMock(),
                                                 scheduler)
             manager = self._make_manager(connector)
-            manager.commit_and_get_block_hashes = MagicMock(return_value=[])
             request = connector_request(1)
-            batch = ScheduledRequests()
-            batch.context_requests_last_chunk = [request]
-
-            manager.report_batch_to_connector(batch)
-            connector.handle_metadata()
+            batch = self._report_allocation(manager, connector, request)
             first = scheduler.build_connector_meta.call_args.args[0]
             self.assertEqual(first.new_requests[0].new_block_ids, [4, 5])
 
@@ -1388,6 +1394,30 @@ class TestKVCacheManagerConnectorReporting(unittest.TestCase):
                 request.py_request_id, request, False)
             scheduler.request_reset.assert_called_once_with(request)
 
+    def test_failed_reset_keeps_deltas_until_release(self) -> None:
+        scheduler = ConnectorAdapterMock()
+        with connector_mpi():
+            connector = KvCacheConnectorManager(ConnectorAdapterMock(),
+                                                scheduler)
+            manager = self._make_manager(connector)
+            request = connector_request(1)
+            self._report_allocation(manager, connector, request)
+            records = connector.scheduler_output_manager.requests
+            allocation = records.get(request.request_id)
+            self.assertIsNotNone(allocation)
+
+            scheduler.request_reset.side_effect = RuntimeError("reset failed")
+            with self.assertRaisesRegex(RuntimeError, "reset failed"):
+                manager.free_resources(request)
+            manager.impl.remove_sequence.assert_not_called()
+            self.assertIs(records.get(request.request_id), allocation)
+
+            scheduler.request_reset.side_effect = None
+            manager.free_resources(request)
+            self.assertNotIn(request.request_id, records)
+            manager.impl.remove_sequence.assert_called_once()
+            self.assertEqual(scheduler.request_reset.call_count, 2)
+
     def test_finished_request_clears_deltas_without_replay(self) -> None:
         scheduler = ConnectorAdapterMock()
         scheduler.request_finished.return_value = False
@@ -1395,12 +1425,8 @@ class TestKVCacheManagerConnectorReporting(unittest.TestCase):
             connector = KvCacheConnectorManager(ConnectorAdapterMock(),
                                                 scheduler)
             manager = self._make_manager(connector)
-            manager.commit_and_get_block_hashes = MagicMock(return_value=[])
             request = connector_request(1)
-            batch = ScheduledRequests()
-            batch.context_requests_last_chunk = [request]
-            manager.report_batch_to_connector(batch)
-            connector.handle_metadata()
+            self._report_allocation(manager, connector, request)
             self.assertIn(request.request_id,
                           connector.scheduler_output_manager.requests)
 
