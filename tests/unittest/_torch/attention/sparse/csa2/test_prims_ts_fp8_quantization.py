@@ -20,13 +20,36 @@ import torch
 from tensorrt_llm._torch.attention.backends.sparse.csa2._prims_ts_quantization import UnitScaleQuery
 from tensorrt_llm._torch.attention.backends.sparse.csa2.params import SwaCacheFormat
 
-from ._utils import _assert_allocation_free
+from ._utils import (
+    _assert_allocation_free,
+    _precompile_csa2_plans,
+    _prims_ts_precompile_worker_budget,
+)
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
     or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
     reason="packed PrimTS FP8 requires SM100, SM103 or SM107",
 )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _precompile_quantization_prims_ts_kernels(request: pytest.FixtureRequest) -> None:
+    if _prims_ts_precompile_worker_budget() < 2:
+        return
+    selected = {
+        getattr(item, "originalname", item.name)
+        for item in request.session.items
+        if item.module is request.module
+    }
+    plans: list[tuple[int, int, dict[str, object], bool]] = []
+    if "test_packed_fp8_persistent_formats_have_distinct_plans" in selected:
+        for fmt in ("swa", "swa_fp8"):
+            plans.append((1, 3, dict(swa_cache_format=fmt, valid_prefix=True), False))
+    if "test_packed_fp8_quantization_waits_for_query" in selected:
+        for fmt in ("swa", "swa_fp8"):
+            plans.append((1, 1, dict(swa_cache_format=fmt, valid_prefix=True), False))
+    _precompile_csa2_plans(plans)
 
 
 def _query(rows: int = 3, heads: int = 3) -> torch.Tensor:
