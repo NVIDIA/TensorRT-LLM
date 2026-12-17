@@ -93,6 +93,15 @@ def _scheduled(context=(), generation=()):
     )
 
 
+def _histories(paths, finished=None):
+    # Stands in for PendingBeamHistories: each request's generated tokens per
+    # beam, and which beams already finished.
+    return SimpleNamespace(
+        wait=lambda: paths,
+        finished_beams=lambda: finished or [[False] * len(beams) for beams in paths],
+    )
+
+
 def _logits(rows):
     # Row r holds the value r everywhere, so edits are attributable to a row.
     return torch.arange(rows, dtype=torch.float32)[:, None].repeat(1, VOCAB)
@@ -155,7 +164,7 @@ def test_beam_rows_and_histories_reach_the_batched_processor():
     first = _request(1, batched=True, beam_width=2, admitted_beam_width=4, tokens=(1, 2))
     second = _request(2, batched=True, beam_width=1, admitted_beam_width=4, tokens=(3,))
     logits = _logits(8)
-    histories = SimpleNamespace(wait=lambda: [[[7], [8]]])
+    histories = _histories([[[7], [8]]])
 
     _engine(processor)._execute_logit_post_processors(
         _scheduled(generation=[first, second]),
@@ -170,6 +179,67 @@ def test_beam_rows_and_histories_reach_the_batched_processor():
     assert token_ids == [[[1, 2, 7], [1, 2, 8]], [[3]]]
     # The second request's rows start at the admission width, not the live one.
     assert torch.equal(logits[:, 0], torch.tensor([1.0, 2.0, 2.0, 3.0, 5.0, 5.0, 6.0, 7.0]))
+
+
+@pytest.mark.parametrize("batched", [True, False], ids=["batched", "own"])
+def test_finished_beams_are_left_out_and_the_live_ones_keep_their_rows(batched):
+    # A disaggregated handoff whose first token on beam 0 is the end id: the
+    # beam waits for its harvest, which discards its row this step.
+    seen = []
+
+    def ban_last_tokens(req_id, rows, token_ids, stream_ptr, client_id):
+        seen.append([list(ids) for ids in token_ids])
+        for ids in token_ids:
+            rows[:, :, ids[-1]] = float("-inf")
+        rows += 10.0
+
+    def batched_ban(req_ids, logits, token_ids, stream_ptr, client_ids):
+        for args in zip(req_ids, logits, token_ids):
+            ban_last_tokens(*args, stream_ptr, None)
+
+    processor = batched_ban if batched else None
+    request = _request(
+        1,
+        batched=batched,
+        processors=None if batched else [ban_last_tokens],
+        beam_width=3,
+        tokens=(5, 6),
+    )
+    logits = _logits(3)
+
+    _engine(processor)._execute_logit_post_processors(
+        _scheduled(generation=[request]),
+        {"logits": logits},
+        pending_beam_histories=(
+            [request],
+            _histories([[[2], [3], [4]]], finished=[[True, False, False]]),
+        ),
+    )
+
+    # Only the live beams' histories, in beam order.
+    assert seen == [[[5, 6, 3], [5, 6, 4]]]
+    # The finished beam's row is untouched, and each live beam's edits reach its own row.
+    assert torch.equal(logits[0], _logits(3)[0])
+    for beam in (1, 2):
+        assert torch.isinf(logits[beam, [3, 4]]).all()
+        assert torch.equal(logits[beam, 5:], torch.full((VOCAB - 5,), beam + 10.0))
+        # Token 2, the finished beam's last token, is not banned.
+        assert logits[beam, 2] == beam + 10.0
+
+
+def test_a_request_whose_beams_all_finished_reaches_no_processor():
+    processor = _Recorder()
+    request = _request(1, batched=True, beam_width=2)
+    logits = _logits(2)
+
+    _engine(processor)._execute_logit_post_processors(
+        _scheduled(generation=[request]),
+        {"logits": logits},
+        pending_beam_histories=([request], _histories([[[2], [2]]], finished=[[True, True]])),
+    )
+
+    assert processor.calls == []
+    assert torch.equal(logits, _logits(2))
 
 
 def test_a_prompt_with_context_logits_hands_over_its_last_row():
@@ -216,11 +286,25 @@ def test_the_executor_refuses_the_flag_without_a_batched_processor():
     # LLM refuses it earlier; a request submitted to the executor directly fails
     # alone at admission instead of generating unprocessed.
     executor = object.__new__(PyExecutor)
-    executor.llm_args = SimpleNamespace(batched_logits_processor=None)
+    executor.llm_args = SimpleNamespace(batched_logits_processor=None, speculative_config=None)
     request = _request(1, batched=True)
     request.raise_if_validation_failed = lambda: None
 
     with pytest.raises(ValueError, match="batched_logits_processor"):
+        executor._validate_request(request)
+
+
+def test_the_executor_refuses_the_flag_under_speculative_decoding():
+    # LLM refuses it earlier; under the drafter-based modes the walk would hand
+    # the processor another request's draft rows.
+    executor = object.__new__(PyExecutor)
+    executor.llm_args = SimpleNamespace(
+        batched_logits_processor=_Recorder(), speculative_config=object()
+    )
+    request = _request(1, batched=True)
+    request.raise_if_validation_failed = lambda: None
+
+    with pytest.raises(ValueError, match="speculative decoding"):
         executor._validate_request(request)
 
 

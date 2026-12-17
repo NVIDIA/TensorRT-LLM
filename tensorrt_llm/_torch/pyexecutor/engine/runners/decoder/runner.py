@@ -1361,8 +1361,8 @@ class DecoderRunner(ScheduledModelRunner):
     ) -> None:
         """Run a request's own processors on its rows.
 
-        logits_rows is the request's rows as [beam_width, 1, vocab], a view into
-        the step's logits, so the processors' in-place edits land there.
+        logits_rows is the request's rows as [beams, 1, vocab], one per entry of
+        token_ids; the processors edit it in place.
         """
         for lp in logits_processors:
             lp_params = inspect.signature(lp).parameters
@@ -1412,10 +1412,9 @@ class DecoderRunner(ScheduledModelRunner):
         """Call the batched processor once, then each collected request's own processors.
 
         requests holds (request, rows, token_ids) for every request the walk
-        collected, in scheduling order. Each rows entry is the request's rows
-        viewed as [beam_width, 1, vocab], the shape its own processors see, and a
-        view into the step's logits tensor, so the callback's in-place edits land
-        there. The stream is the one the logits live on, for processors that
+        collected, in scheduling order. Each rows entry is the request's rows as
+        [beams, 1, vocab], the rows its own processors see, which the callback
+        edits in place. The stream is the one the logits live on, for processors that
         synchronize on it as the interface documents.
 
         A request's own processors run after the batched one, so the ones the LLM
@@ -1531,17 +1530,24 @@ class DecoderRunner(ScheduledModelRunner):
             if vocab_size is not None:
                 logits_tensor = logits_tensor[..., :vocab_size]
 
-        beam_histories: dict[int, list[list[int]]] = {}
+        # Per request: each beam's history, and whether that beam already finished.
+        beam_histories: dict[int, tuple[list[list[int]], list[bool]]] = {}
         if pending_beam_histories is not None:
             beam_requests, pending = pending_beam_histories
             beam_histories = {
-                id(request): histories for request, histories in zip(beam_requests, pending.wait())
+                id(request): entry
+                for request, entry in zip(
+                    beam_requests, zip(pending.wait(), pending.finished_beams())
+                )
             }
 
         context_logits_handled = outputs.get("context_logits_handled", False)
         logits_row_offset = 0
         # (request, rows, token_ids) of each request that uses the batched processor.
         batched_requests: list[tuple[LlmRequest, torch.Tensor, list[list[int]]]] = []
+        # (step rows, live beam indices, processed copy) for the requests whose
+        # finished beams were left out; copied back once the batched call is done.
+        batched_write_backs: list[tuple[torch.Tensor, list[int], torch.Tensor]] = []
         request_groups = (
             (scheduled_requests.context_requests, True),
             (scheduled_requests.generation_requests, False),
@@ -1577,11 +1583,19 @@ class DecoderRunner(ScheduledModelRunner):
                             "uniform row stride and would modify another request's packed logits "
                             "after a short verify window"
                         )
+                    # The beams whose rows the processors get; a finished beam's row
+                    # is discarded when the search harvests it this step.
+                    live_beams = None
                     if is_context_request:
                         token_ids = [request.get_tokens(0)]
-                    elif (histories := beam_histories.get(id(request))) is not None:
+                    elif (entry := beam_histories.get(id(request))) is not None:
+                        histories, finished = entry
                         prompt = request.get_tokens(0)[: request.py_prompt_len]
-                        token_ids = [prompt + history for history in histories]
+                        if any(finished):
+                            live_beams = [b for b in range(beam_width) if not finished[b]]
+                        token_ids = [
+                            prompt + histories[b] for b in (live_beams or range(beam_width))
+                        ]
                     else:
                         token_ids = [request.get_tokens(beam_idx) for beam_idx in range(beam_width)]
                     if is_context_request and not request.is_last_context_chunk:
@@ -1603,16 +1617,32 @@ class DecoderRunner(ScheduledModelRunner):
                     logits_rows = logits_tensor[sampled_row : sampled_row + beam_width].view(
                         beam_width, 1, -1
                     )
+                    write_back = None
+                    if live_beams is not None:
+                        if not live_beams:
+                            logits_row_offset += row_stride
+                            continue
+                        # The live beams' rows, in beam order; a copy, written
+                        # back to their own rows once the processors ran.
+                        step_rows = logits_rows
+                        logits_rows = step_rows[live_beams]
+                        write_back = (step_rows, live_beams, logits_rows)
                     if apply_batched:
                         batched_requests.append((request, logits_rows, token_ids))
+                        if write_back is not None:
+                            batched_write_backs.append(write_back)
                     elif logits_processors:
                         self._apply_logits_processors(
                             request, logits_processors, logits_rows, token_ids
                         )
+                        if write_back is not None:
+                            step_rows[live_beams] = logits_rows
                 logits_row_offset += row_stride
 
         if batched_requests:
             self._apply_batched_logits_processor(batched_requests)
+            for rows, beams, processed in batched_write_backs:
+                rows[beams] = processed
 
         if vocab_shard:
             # Graph replay reuses the output buffers. Preserve the shard and its

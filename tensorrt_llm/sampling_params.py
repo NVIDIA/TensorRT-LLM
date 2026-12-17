@@ -157,13 +157,13 @@ class LogitsProcessor(ABC):
         Args:
             req_id (int): Request id.
             logits (torch.Tensor): Logits tensor to be modified. On the PyTorch backend its shape is
-                beam_width * 1 * vocab_size, and it is a view into the step's logits, so edits must be
-                made in place.
+                beam_width * 1 * vocab_size, one row per beam in ``token_ids``, and edits must be made
+                in place: the engine samples from this tensor's rows.
             token_ids (List[List[int]]): Token ids produced by the request so far.
                 The shape is beam_width * sequence_length. Under beam search on the
                 PyTorch backend, row ``i`` is the prompt plus the hypothesis held by the
                 beam whose logits are row ``i`` of ``logits``; beams that already
-                finished are not included. With the overlap scheduler the history
+                finished are not included, in either argument. With the overlap scheduler the history
                 trails the beam's newest token by one step, as for every request.
             stream_ptr (int, optional): The operation stream used by the logits tensor.
                 Not required for PyTorch backend.
@@ -212,8 +212,8 @@ class BatchedLogitsProcessor(ABC):
         Args:
             req_ids (List[int]): A batch of request ids.
             logits (List[torch.Tensor]): A batch of the logits tensors. On the PyTorch backend each is
-                beam_width * 1 * vocab_size, the shape the request's own ``LogitsProcessor`` gets, and a
-                view into the step's logits, so edits must be made in place.
+                beam_width * 1 * vocab_size, the rows the request's own ``LogitsProcessor`` gets, and
+                edits must be made in place.
             token_ids (List[List[List[int]]]): A batch of the token ids produced by the requests so far.
                 The shape is batch * beam_width * sequence_length. Each entry is what the
                 request's own ``LogitsProcessor`` would receive (see its ``token_ids``).
