@@ -13,12 +13,16 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import torch
+from utils.kv_connector import (ConnectorAdapterMock, connector_mpi,
+                                connector_request)
 
 import tensorrt_llm
 import tensorrt_llm.bindings
 from tensorrt_llm._torch.peft.lora.config import LoraConfig
 from tensorrt_llm._torch.peft.lora.manager import LoraModelConfig
 from tensorrt_llm._torch.peft.lora.ownership import DecoderLoraOwner
+from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import \
+    KvCacheConnectorManager
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import \
     KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
@@ -1334,6 +1338,34 @@ class TestKVCacheManagerConnectorReporting(unittest.TestCase):
         connector.update_state_after_alloc.assert_called_once()
         self.assertEqual(connector.update_state_after_alloc.call_args.args[1],
                          [4, 5])
+
+    def test_replay_reports_the_whole_new_allocation(self) -> None:
+        scheduler = ConnectorAdapterMock()
+        with connector_mpi():
+            connector = KvCacheConnectorManager(ConnectorAdapterMock(),
+                                                scheduler)
+            manager = self._make_manager(connector)
+            manager.commit_and_get_block_hashes = MagicMock(return_value=[])
+            request = connector_request(1)
+            batch = ScheduledRequests()
+            batch.context_requests_last_chunk = [request]
+
+            manager.report_batch_to_connector(batch)
+            connector.handle_metadata()
+            first = scheduler.build_connector_meta.call_args.args[0]
+            self.assertEqual(first.new_requests[0].new_block_ids, [4, 5])
+
+            manager.free_resources(request)
+            manager.get_cache_indices = MagicMock(return_value=[8, 9])
+            manager.report_batch_to_connector(batch)
+            connector.handle_metadata()
+            replay = scheduler.build_connector_meta.call_args.args[0]
+            self.assertEqual(replay.cached_requests, [])
+            self.assertEqual(len(replay.new_requests), 1)
+            self.assertEqual(replay.new_requests[0].new_block_ids, [8, 9])
+            self.assertEqual(replay.new_requests[0].new_tokens,
+                             request.get_tokens(0))
+            scheduler.request_reset.assert_called_once_with(request)
 
     def test_a_capacity_only_connector_is_told_of_no_allocation(self):
         """It cannot reach these blocks, so gathering indices is wasted."""

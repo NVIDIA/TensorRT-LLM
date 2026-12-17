@@ -1793,6 +1793,14 @@ class KVCacheManager(BaseResourceManager):
             self.impl.store_context_blocks(request)
 
     def free_resources(self, request: LlmRequest, pin_on_release: bool = False):
+        connector = self.kv_connector_manager
+        if (connector is not None and not self.is_draft
+                and not connector.capacity_only
+                and not request.is_dummy_request):
+            # A replay keeps the request ID but gets new pages. Drop the
+            # connector's block and token deltas before releasing these pages.
+            connector.reset_request_state(request)
+
         # py_kv_reuse_poisoned: failed before completing its first context
         # chunk, so the blocks were never written. remove_sequence has no
         # no-store variant, so move the cursor off position 0: usable-token
