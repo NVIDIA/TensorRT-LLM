@@ -97,6 +97,7 @@ def _make_v2_kv_cache_manager() -> Mock:
     manager = Mock()
     manager.enable_block_reuse = True
     manager.disk_prefetch_num_reqs = 0
+    manager.is_preemption_pending.return_value = False
     return manager
 
 
@@ -156,6 +157,13 @@ class MockBenchmarkExecutor:
     Binds the fill-target configuration and gate methods so tests exercise
     production logic without needing a fully-initialised executor.
     """
+
+    previous_batch: object | None
+    executor_request_queue: Mock
+    _benchmark_stage_index: int
+    _benchmark_stages: list[BenchmarkRequestStage]
+    _benchmark_stage_started: bool
+    _benchmark_stage_vote_pending: bool
 
     def __init__(
         self,

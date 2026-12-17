@@ -17,6 +17,7 @@ import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+from typing import NamedTuple
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -59,29 +60,42 @@ async def test_legacy_rl_memory_routes_normalize_failures(
         error: Failure returned by the runtime operation.
         status_code: HTTP status required by the runtime control contract.
     """
-    server = _make_server(asynchronous=True)
-    getattr(server.generator, method).side_effect = error
+    server, methods = _make_server(asynchronous=True)
+    getattr(methods, method).side_effect = error
     response = await getattr(server, f"{method}_memory")(SimpleNamespace(tags=["kv_cache"]))
     assert response.status_code == status_code
 
 
-def _make_server(*, asynchronous: bool = False, replay_cache_capacity: int = 4096) -> OpenAIServer:
+class _ControlMethods(NamedTuple):
+    release: MagicMock | AsyncMock
+    resume: MagicMock | AsyncMock
+    get_memory_status: MagicMock | AsyncMock
+
+
+def _make_server(
+    *, asynchronous: bool = False, replay_cache_capacity: int = 4096
+) -> tuple[OpenAIServer, _ControlMethods]:
     server = object.__new__(OpenAIServer)
     server.app = FastAPI()
     generator_cls = AsyncLLM if asynchronous else LLM
     server.generator = object.__new__(generator_cls)
     server.generator.args = SimpleNamespace(sleep_config=SleepConfig())
     method_factory = AsyncMock if asynchronous else MagicMock
-    server.generator.release = method_factory()
-    server.generator.resume = method_factory()
-    server.generator.get_memory_status = method_factory(
-        return_value=RuntimeMemoryStatus(state="running", parked_tags=[])
+    methods = _ControlMethods(
+        release=method_factory(),
+        resume=method_factory(),
+        get_memory_status=method_factory(
+            return_value=RuntimeMemoryStatus(state="running", parked_tags=[])
+        ),
     )
+    server.generator.release = methods.release
+    server.generator.resume = methods.resume
+    server.generator.get_memory_status = methods.get_memory_status
     server._enable_runtime_control_endpoints = True
     server._runtime_control_api_key = "secret"
     server._runtime_control_replay_cache = RuntimeControlReplayCache(replay_cache_capacity)
     server._register_runtime_control_routes()
-    return server
+    return server, methods
 
 
 def _signed_headers(
@@ -108,17 +122,17 @@ def _post(client: TestClient, path: str, payload=None):
 
 
 def test_runtime_control_routes_are_authenticated():
-    server = _make_server()
+    server, methods = _make_server()
 
     with TestClient(server.app) as client:
         response = client.post("/release_memory", content=b"")
 
     assert response.status_code == 401
-    server.generator.release.assert_not_called()
+    methods.release.assert_not_called()
 
 
 def test_signature_covers_exact_body():
-    server = _make_server()
+    server, methods = _make_server()
     signed_body = json.dumps({"tags": ["model"]}).encode("utf-8")
     other_body = json.dumps({"tags": ["kv_cache"]}).encode("utf-8")
 
@@ -130,7 +144,7 @@ def test_signature_covers_exact_body():
         )
 
     assert response.status_code == 401
-    server.generator.release.assert_not_called()
+    methods.release.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -142,7 +156,7 @@ def test_signature_covers_exact_body():
     ],
 )
 def test_signature_covers_http_method_and_route(signed_method, signed_path):
-    server = _make_server()
+    server, methods = _make_server()
     body = b""
 
     with TestClient(server.app) as client:
@@ -153,42 +167,42 @@ def test_signature_covers_http_method_and_route(signed_method, signed_path):
         )
 
     assert response.status_code == 401
-    server.generator.release.assert_not_called()
+    methods.release.assert_not_called()
 
 
 @pytest.mark.parametrize("payload", [None, {}])
 def test_release_omitted_tags_selects_defaults(payload):
-    server = _make_server()
+    server, methods = _make_server()
 
     with TestClient(server.app) as client:
         response = _post(client, "/release_memory", payload)
 
     assert response.status_code == 200
-    server.generator.release.assert_called_once_with(None)
+    methods.release.assert_called_once_with(None)
 
 
 def test_explicit_tags_are_forwarded_to_sync_llm():
-    server = _make_server()
+    server, methods = _make_server()
 
     with TestClient(server.app) as client:
         response = _post(client, "/resume_memory", {"tags": ["model", "kv_cache"]})
 
     assert response.status_code == 200
-    server.generator.resume.assert_called_once_with(["model", "kv_cache"])
+    methods.resume.assert_called_once_with(["model", "kv_cache"])
 
 
 @pytest.mark.asyncio
 async def test_async_generator_is_awaited_directly():
-    server = _make_server(asynchronous=True)
+    server, methods = _make_server(asynchronous=True)
 
     response = await server.runtime_release_memory(None)
 
     assert response.status_code == 200
-    server.generator.release.assert_awaited_once_with(None)
+    methods.release.assert_awaited_once_with(None)
 
 
 def test_memory_status_signs_empty_body():
-    server = _make_server()
+    server, _ = _make_server()
     headers = _signed_headers("GET", "/memory_status", b"")
 
     with TestClient(server.app) as client:
@@ -199,8 +213,8 @@ def test_memory_status_signs_empty_body():
 
 
 def test_invalid_worker_status_is_an_internal_error():
-    server = _make_server()
-    server.generator.get_memory_status.side_effect = ValueError("invalid worker status")
+    server, methods = _make_server()
+    methods.get_memory_status.side_effect = ValueError("invalid worker status")
     headers = _signed_headers("GET", "/memory_status", b"")
 
     with TestClient(server.app) as client:
@@ -220,8 +234,8 @@ def test_invalid_worker_status_is_an_internal_error():
     ],
 )
 def test_release_error_mapping(error, expected_status):
-    server = _make_server()
-    server.generator.release.side_effect = error
+    server, methods = _make_server()
+    methods.release.side_effect = error
 
     with TestClient(server.app) as client:
         response = _post(client, "/release_memory", {"tags": ["model"]})
@@ -231,13 +245,13 @@ def test_release_error_mapping(error, expected_status):
 
 
 def test_explicit_empty_tags_are_rejected():
-    server = _make_server()
+    server, methods = _make_server()
 
     with TestClient(server.app) as client:
         response = _post(client, "/release_memory", {"tags": []})
 
     assert response.status_code == 400
-    server.generator.release.assert_not_called()
+    methods.release.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -245,7 +259,7 @@ def test_explicit_empty_tags_are_rejected():
     [RUNTIME_CONTROL_TIMESTAMP_HEADER, RUNTIME_CONTROL_NONCE_HEADER],
 )
 def test_runtime_control_rejects_missing_replay_headers(missing_header):
-    server = _make_server()
+    server, methods = _make_server()
     body = b""
     headers = _signed_headers("POST", "/release_memory", body)
     headers.pop(missing_header)
@@ -254,7 +268,7 @@ def test_runtime_control_rejects_missing_replay_headers(missing_header):
         response = client.post("/release_memory", content=body, headers=headers)
 
     assert response.status_code == 401
-    server.generator.release.assert_not_called()
+    methods.release.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -266,7 +280,7 @@ def test_runtime_control_rejects_missing_replay_headers(missing_header):
     ],
 )
 def test_runtime_control_rejects_malformed_replay_headers(header, invalid_value):
-    server = _make_server()
+    server, methods = _make_server()
     body = b""
     headers = _signed_headers("POST", "/release_memory", body)
     headers[header] = invalid_value
@@ -275,12 +289,12 @@ def test_runtime_control_rejects_malformed_replay_headers(header, invalid_value)
         response = client.post("/release_memory", content=body, headers=headers)
 
     assert response.status_code == 401
-    server.generator.release.assert_not_called()
+    methods.release.assert_not_called()
 
 
 @pytest.mark.parametrize("timestamp_delta", [-301, 301])
 def test_runtime_control_rejects_timestamps_outside_window(timestamp_delta):
-    server = _make_server()
+    server, methods = _make_server()
     body = b""
     headers = _signed_headers(
         "POST",
@@ -293,7 +307,7 @@ def test_runtime_control_rejects_timestamps_outside_window(timestamp_delta):
         response = client.post("/release_memory", content=body, headers=headers)
 
     assert response.status_code == 401
-    server.generator.release.assert_not_called()
+    methods.release.assert_not_called()
 
 
 @pytest.mark.parametrize("timestamp_delta", [-300, 300])
@@ -318,7 +332,7 @@ def test_runtime_control_accepts_timestamp_window_boundaries(timestamp_delta):
 
 
 def test_runtime_control_rejects_duplicate_request_nonce():
-    server = _make_server()
+    server, methods = _make_server()
     body = b""
     headers = _signed_headers("POST", "/release_memory", body)
 
@@ -328,14 +342,14 @@ def test_runtime_control_rejects_duplicate_request_nonce():
         replay_response = client.post("/release_memory", content=body, headers=headers)
 
     assert resume_response.status_code == 200
-    server.generator.resume.assert_called_once_with(None)
+    methods.resume.assert_called_once_with(None)
     assert first_response.status_code == 200
     assert replay_response.status_code == 401
-    server.generator.release.assert_called_once_with(None)
+    methods.release.assert_called_once_with(None)
 
 
 def test_runtime_control_rejects_nonce_reuse_for_changed_request():
-    server = _make_server()
+    server, methods = _make_server()
     timestamp = int(time.time())
     nonce = "a" * 32
     body = b""
@@ -360,12 +374,12 @@ def test_runtime_control_rejects_nonce_reuse_for_changed_request():
 
     assert release_response.status_code == 200
     assert replay_response.status_code == 401
-    server.generator.release.assert_called_once_with(None)
-    server.generator.resume.assert_not_called()
+    methods.release.assert_called_once_with(None)
+    methods.resume.assert_not_called()
 
 
 def test_runtime_control_replay_cache_fails_closed_at_capacity():
-    server = _make_server(replay_cache_capacity=1)
+    server, methods = _make_server(replay_cache_capacity=1)
     body = b""
 
     with TestClient(server.app) as client:
@@ -382,7 +396,7 @@ def test_runtime_control_replay_cache_fails_closed_at_capacity():
 
     assert first_response.status_code == 200
     assert capacity_response.status_code == 401
-    server.generator.resume.assert_not_called()
+    methods.resume.assert_not_called()
 
 
 def test_runtime_control_replay_cache_removes_only_expired_entries():

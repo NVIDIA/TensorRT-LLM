@@ -487,6 +487,38 @@ def test_expert_operands_are_the_ws1_operands_of_the_rank_share(layout):
                     lambda k, p=param, i=index: _ws1(share, cfg, p, k, i),
                     n=local,
                 )
+            # `_ws1` exercises the same `W.transform` entry, so pin `[up ; gate]` order
+            # against an independent interleave + 32-row shuffle (+ 128x4 scale swizzle).
+            if rank == 0 and local == 0:
+                q = f"model.layers.{layer}.mlp.experts.{d.slot_offset + local}"
+                fc1_w, _, _ = _read_source(core, _Checkpoint(cfg), f"l{layer}_fc1_w", local)
+                fc1_s, _, _ = _read_source(core, _Checkpoint(cfg), f"l{layer}_fc1_s", local)
+                up_w = _full(f"{q}.up_proj.weight", cfg)[rows]
+                gate_w = _full(f"{q}.gate_proj.weight", cfg)[rows]
+                want_fc1_w = (
+                    torch.stack([up_w, gate_w], dim=1)
+                    .flatten(0, 1)
+                    .unflatten(0, (-1, 8, 4))
+                    .transpose(1, 2)
+                    .flatten(0, 2)
+                )
+                up_s = _full(f"{q}.up_proj.weight_scale", cfg)[rows].view(torch.uint8)
+                gate_s = _full(f"{q}.gate_proj.weight_scale", cfg)[rows].view(torch.uint8)
+                shuffled_s = (
+                    torch.stack([up_s, gate_s], dim=1)
+                    .flatten(0, 1)
+                    .unflatten(0, (-1, 8, 4))
+                    .transpose(1, 2)
+                    .flatten(0, 2)
+                )
+                s_rows, s_cols = shuffled_s.shape
+                want_fc1_s = (
+                    shuffled_s.reshape(s_rows // 128, 4, 32, s_cols // 4, 4)
+                    .permute(0, 3, 2, 1, 4)
+                    .reshape(s_rows, s_cols)
+                )
+                assert torch.equal(fc1_w, want_fc1_w), (layout, rank, local)
+                assert torch.equal(fc1_s, want_fc1_s), (layout, rank, local)
 
 
 @pytest.mark.parametrize("layout", _ATTN_LAYOUTS, ids=_layout_id)
@@ -801,12 +833,16 @@ def test_load_reads_only_the_rank_share(layout, mtp, monkeypatch):
 
 def _assert_slot_scales_are_the_expert_products(core) -> None:
     """Each trunk layer's per-slot output scales are bitwise the products of the per-expert
-    scalars of the expert each slot holds, in fp32 and in the runner's order."""
+    scalars of the expert each slot holds, in fp32 and in the runner's order. FC1's gate
+    scale takes the gate's `weight_scale_2` and its other scale the up's: the synthetic
+    checkpoint's two differ, so a scale read from the wrong projection fails here."""
     d, w = core.dims, core.w
     for i in range(d.dense_layers, d.num_layers):
         held = torch.tensor(d.slots[i].slot_experts)
         isc1, e_isc2 = w[f"l{i}_mlp_isc1"], w[f"l{i}_e_isc2"][held]
         gate1 = isc1[0] * w[f"l{i}_e_ws2_1"][held]
+        up1 = isc1[0] * w[f"l{i}_e_ws2_1_up"][held]
+        assert not torch.equal(gate1, up1), i
         assert torch.equal(w[f"l{i}_out1_gate_scale"], gate1), i
-        assert torch.equal(w[f"l{i}_out1_scale"], gate1 / e_isc2), i
+        assert torch.equal(w[f"l{i}_out1_scale"], up1 / e_isc2), i
         assert torch.equal(w[f"l{i}_out2_scale"], e_isc2 * w[f"l{i}_e_ws2_2"][held]), i

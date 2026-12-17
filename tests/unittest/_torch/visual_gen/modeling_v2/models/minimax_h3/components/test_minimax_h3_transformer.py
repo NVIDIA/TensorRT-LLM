@@ -36,7 +36,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components imp
     attention as attention_module,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
-    linear,
+    linear_strategies,
     projection_weights,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
@@ -53,6 +53,9 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.att
     H3DeCoAttention,
     H3PaddingDelivery,
     H3PrimsRoutedAttention,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.ulysses_attention import (
+    H3UlyssesAttention,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops import (
     ffn_swiglu as ffn_swiglu_module,
@@ -460,7 +463,7 @@ def test_fp8_block_scales_forward_with_excluded_ff_down_proj() -> None:
     block_ff = model.transformer_blocks[0].ff
     assert block_ff.gate_up_proj.has_fp8_block_scales
     assert not block_ff.down_proj.has_fp8_block_scales
-    assert block_ff.down_proj.packed_sm100
+    assert block_ff.gate_up_proj.packed_sm100
     with torch.no_grad():
         for name, param in model.named_parameters():
             if name.endswith("weight_scale") or ("norm" in name and name.endswith("weight")):
@@ -1779,6 +1782,11 @@ def test_ulysses_forward_aligns_metadata_and_unpads_outputs(
     )
     expected = model(**inputs)
     handle.remove()
+    # A sharded rank projects its normed rows with both output heads; the ranks gather that.
+    baseline_projected = torch.cat(
+        [head(baseline_packed[0].float()) for head in (model.proj_out, model.audio_proj_out)],
+        dim=-1,
+    )
     padded_length = ((sequence_length + world_size - 1) // world_size) * world_size
     pad = padded_length - sequence_length
     full_indices = F.pad(
@@ -1809,11 +1817,11 @@ def test_ulysses_forward_aligns_metadata_and_unpads_outputs(
                 valid = max(0, min(tensor.shape[1], sequence_length - offset))
                 torch.testing.assert_close(
                     tensor[:, :valid],
-                    baseline_packed[0][:, offset : offset + valid],
+                    baseline_projected[:, offset : offset + valid],
                     rtol=2e-2,
                     atol=2e-3,
                 )
-                return baseline_packed[0]
+                return baseline_projected
 
         class CaptureBlock(nn.Module):
             def forward(
@@ -1849,13 +1857,27 @@ def test_ulysses_forward_aligns_metadata_and_unpads_outputs(
             H3PaddingDelivery.HOST_PREFIX if backend == "TRTLLM" else H3PaddingDelivery.MASK
         )
         model.sharder = RankSharder()
+        model.sharder.rank = rank
         model.transformer_blocks = nn.ModuleList([CaptureBlock()])
         handle = model.norm_out.register_forward_pre_hook(check_norm_indices)
         with torch.inference_mode(inference_mode):
             actual = model(**inputs)
         handle.remove()
-        torch.testing.assert_close(actual.sample, expected.sample, rtol=0, atol=0)
-        torch.testing.assert_close(actual.audio_sample, expected.audio_sample, rtol=0, atol=0)
+        # After the gather the outputs are copies of the gathered rows, so un-padding, the
+        # channel split and the row selection stay pinned exactly.
+        channels = expected.sample.shape[-1]
+        assert torch.equal(
+            actual.sample,
+            baseline_projected[..., :channels].index_select(1, inputs["video_indices"]),
+        )
+        assert torch.equal(
+            actual.audio_sample,
+            baseline_projected[..., channels:].index_select(1, inputs["audio_indices"]),
+        )
+        # The heads project all rows here and the video or audio rows alone on one rank, and a
+        # GEMM may round a row differently when its call holds other rows.
+        torch.testing.assert_close(actual.sample, expected.sample, rtol=0, atol=5e-4)
+        torch.testing.assert_close(actual.audio_sample, expected.audio_sample, rtol=0, atol=5e-4)
 
 
 def test_refiner_rejects_padding_without_mask_support() -> None:
@@ -1888,7 +1910,7 @@ def test_prefix_backend_rejects_interior_padding(backend: str, require_deco_kern
         model(**inputs)
 
 
-class _RecordingAsyncUlysses:
+class _RecordingAsyncUlysses(H3UlyssesAttention):
     """Stands in for an async UlyssesAttention: runs the three closures and returns Q."""
 
     heads_first = False
@@ -1906,6 +1928,32 @@ def _make_ulysses_config(async_ulysses: bool) -> DiffusionModelConfig:
     config.visual_gen_mapping = SimpleNamespace(ulysses_size=2, cp_size=1, ring_size=1, cfg_size=1)
     config.parallel = ParallelConfig(ulysses_size=2, async_ulysses=async_ulysses)
     return config
+
+
+@pytest.mark.parametrize("peer_write", [True, False, None])
+def test_attention_passes_ulysses_peer_write_to_the_wrapper(
+    monkeypatch: pytest.MonkeyPatch, peer_write: bool | None
+) -> None:
+    """pipeline_config["ulysses_peer_write"] reaches the Ulysses wrapper; unset means True."""
+    seen: list[bool] = []
+    monkeypatch.setattr(
+        attention_module,
+        "wrap_parallel_attention",
+        lambda attn, **kwargs: seen.append(kwargs["peer_write"]) or attn,
+    )
+    config = _make_ulysses_config(async_ulysses=False)
+    if peer_write is not None:
+        config.extra_attrs["ulysses_peer_write"] = peer_write
+    h3.MiniMaxH3Attention(
+        hidden_size=12,
+        num_attention_heads=2,
+        attention_head_dim=8,
+        qk_norm_eps=1e-5,
+        model_config=config,
+        layer_idx=0,
+        module_name="test.attn",
+    )
+    assert seen == [peer_write is not False]
 
 
 def test_attention_keeps_fused_qkv_without_async_ulysses() -> None:
@@ -2109,8 +2157,8 @@ def test_static_nvfp4_forward_passes_the_checkpoint_activation_scale(
         calls["alpha"] = torch.as_tensor(alpha).float().reshape(())
         return torch.zeros(q.shape[0], 32, dtype=dtype)
 
-    monkeypatch.setattr(linear, "tunable_fp4_quantize", quantize)
-    monkeypatch.setattr(linear, "nvfp4_gemm", gemm)
+    monkeypatch.setattr(linear_strategies, "tunable_fp4_quantize", quantize)
+    monkeypatch.setattr(linear_strategies, "nvfp4_gemm", gemm)
     config = _make_static_model_config()
     name = "proj"
     weights = {

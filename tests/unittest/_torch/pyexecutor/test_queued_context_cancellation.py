@@ -357,6 +357,7 @@ def test_replicated_queue_cancellation_preserves_response_collective(
     executor.dist.rank = executor.dist.tp_rank = rank
     executor.dist.tp_size = executor.dist.world_size = 2
     executor.dist.mapping.tp_group = [0, 1]
+    assert isinstance(executor.dist, SimpleNamespace)
     executor.dist.tp_gather = Mock(side_effect=lambda responses: [responses, []])
     executor.dist.allgather = Mock(side_effect=lambda responses: [responses, []])
     executor._enqueue_responses = Mock(wraps=executor._enqueue_responses)

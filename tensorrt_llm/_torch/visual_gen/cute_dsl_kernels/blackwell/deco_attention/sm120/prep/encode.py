@@ -42,6 +42,7 @@ def encode_kernel(
     B: Int32,
     H: Int32,
     T: Int32,
+    TK: Int32,
     nqk_cta: Int32,
     msl: Int32,
     ncta: Int32,
@@ -92,11 +93,11 @@ def encode_kernel(
     iq = [cute.math.rcp(x) for x in gq]
     ik = [x * cute.math.rcp(prod) for x in gq]
     # provisional BF16 scales -> UE4M3 bytes, 8 per thread-iteration (tile_pitch: the pitch of the K' tiles from ksf_p)
-    per_side = B * H * T * TILE_CHUNKS
-    nch = 2 * per_side
+    q_chunks = B * H * T * TILE_CHUNKS
+    nch = q_chunks + B * H * TK * TILE_CHUNKS
     for i in cutlass.range(cta * ENCODE_THREADS + tid, nch, ncta * ENCODE_THREADS, unroll=1):
-        side = Int32(i >= per_side)
-        li = i - side * per_side
+        side = Int32(i >= q_chunks)
+        li = i - side * q_chunks
         atom = (li % TILE_CHUNKS) >> 6
         w = load_vector(gptr(Uint32, prov_p + Int64(i) * 16, 16), 4)
         f = [Float32(0.0)] * 8

@@ -53,8 +53,7 @@ class _UniqueId:
         return cls(data)
 
 
-@pytest.fixture
-def runtime(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
+def _mock_runtime(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
     ep_utils.destroy_all_nccl_ep_contexts()
     comm = Mock(device_api_support=True, n_lsa_teams=1, gin_type=_GIN.NONE)
     bindings = SimpleNamespace(
@@ -107,12 +106,22 @@ def runtime(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
     monkeypatch.setattr(ep_utils, "register_moe_comm_timeout_proxy", Mock())
     monkeypatch.setattr(ep_utils, "unregister_moe_comm_timeout_proxy", Mock())
     mapping = SimpleNamespace(
-        moe_ep_group=[4, 7], moe_ep_group_pg=object(), moe_ep_size=2, moe_ep_rank=0
+        moe_ep_group=[4, 7],
+        moe_ep_group_pg=object(),
+        moe_ep_size=2,
+        moe_ep_rank=0,
+        has_cp_helix=lambda: False,
+        has_cp_ulysses=lambda: False,
     )
     yield SimpleNamespace(
         comm=comm, core=core, bindings=bindings, ep=ep, mpi=mpi, session=session, mapping=mapping
     )
     ep_utils.destroy_all_nccl_ep_contexts()
+
+
+@pytest.fixture
+def runtime(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
+    yield from _mock_runtime(monkeypatch)
 
 
 def test_module_only_check_does_not_initialize_cuda_or_nccl(
@@ -419,7 +428,7 @@ def _check_ep_bootstrap(rank: int, rendezvous: str, scenario: str) -> None:
     from tensorrt_llm._torch.moe.fused_moe.communication import communication_factory
 
     patch = pytest.MonkeyPatch()
-    fixture = runtime.__wrapped__(patch)
+    fixture = _mock_runtime(patch)
     state = next(fixture)
     dist.init_process_group(
         "gloo",
@@ -436,7 +445,7 @@ def _check_ep_bootstrap(rank: int, rendezvous: str, scenario: str) -> None:
         state.mapping.moe_ep_group, state.mapping.moe_ep_group_pg = [0, 1], dist.group.WORLD
         state.mapping.moe_ep_rank = rank
         state.mapping.moe_tp_size, state.mapping.dp_size = 1, 2
-        state.mapping.enable_attention_dp, state.mapping.has_cp_helix = True, lambda: False
+        state.mapping.enable_attention_dp = True
         factory = communication_factory.CommunicationFactory
         patch.setattr(factory, "_get_nccl_ep_unavailable_reason", lambda *args: None)
         for backend in ("NVLinkOneSided", "NVLinkTwoSided", "DeepEP", "DeepEPLowLatency"):

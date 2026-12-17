@@ -265,9 +265,12 @@ Notes:
 * `no_topp` and `no_topk_no_topp` disable `top_p`, switching the sampler from the
   fused `top_p_sampling_from_probs` to the cheaper `sampling_from_probs`; `no_topk`
   keeps `top_p`.
-* Greedy requests are handled natively (via a sentinel temperature that makes the
-  softmax collapse to a one-hot argmax), so any mode supports mixed greedy +
-  sampling batches without a special case.
+* Greedy requests (temperature at or below the greedy threshold) can be batched with
+  sampled requests in any mode. In `full` the fused sampler returns their exact argmax
+  (the lowest token id on a tie), whatever else is in the batch. `no_topk`, `no_topp`
+  and `no_topk_no_topp` sample through FlashInfer at a sentinel temperature, which can
+  pick either of two exactly tied logits, so a greedy request can differ from a plain
+  greedy run. Use `full` when greedy outputs must be reproducible.
 * `advanced_sampling_mode` is a deploy-time choice; it is *not* part of the CUDA
   graph key, so it adds no extra warmup graphs.
 * Seeded draws of DFlash/DSpark: a one-model DFlash/DSpark deployment with
@@ -286,6 +289,46 @@ spec_config = MTPDecodingConfig(
     advanced_sampling_mode="no_topk_no_topp",  # temperature-only deploy config
 )
 ```
+
+### Get per-token logprob of the target model
+
+Post-training and similar workloads need the target model's logprob of each token that one-model speculative decoding
+(MTP, Eagle3, DraftTarget, DFlash, DSpark) generates. Only the simple logprob format is supported
+(`logprobs_simple_format=True`), which is a flat list of floats: the target model's logprob of each generated token.
+
+```python
+from tensorrt_llm import LLM, SamplingParams
+from tensorrt_llm.llmapi import MTPDecodingConfig
+
+llm = LLM("<model>", speculative_config=MTPDecodingConfig(max_draft_len=3))
+params = SamplingParams(
+    temperature=0.8,
+    logprobs=0,                  # the sampled token only
+    logprobs_simple_format=True,  # a flat list of floats
+    # logprobs_mode="processed",  # default "raw"; "processed" applies the temperature
+)
+output = llm.generate("Hello", params).outputs[0]
+print(output.logprobs)  # [-0.12, -1.93, ...], one float per generated token
+```
+
+Supported:
+
+* the sampled token's logprob, one `float` per generated token
+* `logprobs_mode`: `"raw"` (default) or `"processed"` (the logits divided by the request temperature, with
+  temperature-only sampling)
+* CUDA graphs, tensor parallelism, attention DP, rejection sampling and disaggregated serving
+  (context-first only: the first token's logprob travels in `DisaggregatedParams.first_gen_log_probs`; a
+  `generation_first` request with logprobs is rejected, because that logprob never reaches the generation worker)
+* `trtllm-serve` with one-model speculative decoding: chat `logprobs=true` and completions `logprobs=1` return the
+  sampled token's logprob, without `top_logprobs` (always `"raw"`)
+
+Not supported:
+
+* top-k logprobs: `logprobs > 0`, the dict format, or `top_logprobs`
+* `logprobs_mode="processed"` with top-k, top-p, min-p, penalties, bias or bad words
+* guided decoding and relaxed acceptance
+* dynamic trees, suffix automaton and DSpark confidence scheduling
+* `TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS` above 0
 
 ### Rejection sampling options
 

@@ -234,13 +234,7 @@ def test_padded_fused_shapes():
 
 
 def test_communication_factory_accepts_model_selected_method(monkeypatch):
-    mapping = SimpleNamespace(
-        enable_attention_dp=True,
-        dp_size=16,
-        moe_tp_size=1,
-        moe_ep_size=16,
-        has_cp_helix=lambda: False,
-    )
+    mapping = Mapping(world_size=16, tp_size=16, moe_ep_size=16, enable_attention_dp=True)
     model_config = SimpleNamespace(
         mapping=mapping,
         pretrained_config=SimpleNamespace(hidden_size=3584),
@@ -642,7 +636,8 @@ def test_kimi_k3_allow_list_matches_what_the_backends_declare():
     grouped-GEMM leaf do not declare it, ``TrtllmCutedslGroupedGemmNvfp4Impl``
     does.
     """
-    from tensorrt_llm._torch.moe.fused_moe.moe_resolution import BACKEND_FAMILY
+    from tensorrt_llm._torch.moe.fused_moe.activation import MoEActivationSupport
+    from tensorrt_llm._torch.moe.fused_moe.moe_resolution import BACKEND_FAMILY, MoEImplClass
     from tensorrt_llm._torch.utils import ActivationType
 
     def admits_situ(name):
@@ -656,10 +651,13 @@ def test_kimi_k3_allow_list_matches_what_the_backends_declare():
             return False
         return True
 
+    def supports_situ(cls: MoEImplClass) -> bool:
+        support = getattr(cls, "activation_support", None)
+        assert isinstance(support, MoEActivationSupport), cls
+        return ActivationType.SiTu in support.kinds
+
     declares_situ = {
-        name
-        for name, family in BACKEND_FAMILY.items()
-        if any(ActivationType.SiTu in cls.activation_support.kinds for cls in family)
+        name for name, family in BACKEND_FAMILY.items() if any(supports_situ(cls) for cls in family)
     }
     allow_listed = {name for name in BACKEND_FAMILY if admits_situ(name)}
 

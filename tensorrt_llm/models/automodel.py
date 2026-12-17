@@ -26,6 +26,10 @@ class AutoConfig:
         elif hasattr(hf_config,
                      'model_type') and hf_config.model_type.find('mamba') != -1:
             hf_arch = 'MambaForCausalLM'
+        else:
+            raise NotImplementedError(
+                "Cannot determine the architecture from this Hugging Face configuration"
+            )
 
         trtllm_model_cls = MODEL_MAP.get(hf_arch, None)
         if trtllm_model_cls is None:
@@ -69,6 +73,10 @@ class AutoModelForCausalLM:
         elif hasattr(hf_config,
                      'model_type') and hf_config.model_type.find('mamba') != -1:
             hf_arch = 'MambaForCausalLM'
+        else:
+            raise NotImplementedError(
+                "Cannot determine the architecture from this Hugging Face configuration"
+            )
 
         trtllm_model_cls = MODEL_MAP.get(hf_arch, None)
 
