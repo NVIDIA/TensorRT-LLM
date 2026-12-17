@@ -7,6 +7,7 @@ through the normal delivery once it ends, and releases the slices of its stream 
 Device-free: the Sender is built without its constructor and given only the state the code under test reads.
 """
 
+import queue
 import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -44,6 +45,7 @@ def _sender(deadline_ms):
     sender._thread_local.worker_idx = 0
     sender._parked_sends = [[]]
     sender._parked_blocked = [{}]
+    sender._pending_settlements = [{}]
     sender._agent = SimpleNamespace(bounce_enabled=False)
     return sender
 
@@ -94,6 +96,8 @@ def test_a_parked_slice_settles_once_it_ends_and_releases_its_stream_in_order():
 
     sender._poll_parked_kv_sends(0)
     assert settled == [] and dispatched == [] and rec.task._native_inflight == 1
+    # The peer lease stays held while the write is in progress.
+    rec.expired.cleanup.close.assert_not_called()
 
     status.finish()
     sender._poll_parked_kv_sends(0)
@@ -117,3 +121,135 @@ def test_a_parked_slice_that_fails_settles_as_a_failure():
 
     assert settled == [(False, "failed")]
     assert rec.task._native_inflight == 0
+
+
+class _RecordingStatus(_Status):
+    """A status that records the timeout of each wait."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.timeouts = []
+
+    def wait(self, timeout_ms=None) -> bool:
+        self.timeouts.append(timeout_ms)
+        return super().wait(timeout_ms)
+
+
+def _submitting_sender(status):
+    sender = _sender(30_000)
+    sender._agent = SimpleNamespace(
+        bounce_enabled=False,
+        check_remote_descs=lambda remote_name, dst_descs: True,
+        submit_transfer_requests=lambda request: status,
+    )
+    return sender
+
+
+def _write_request():
+    return SimpleNamespace(op=transfer.TransferOp.WRITE, remote_name="peer", dst_descs=None)
+
+
+def _unowned_task():
+    return SimpleNamespace(
+        lock=threading.Lock(), _native_inflight=0, _enforce_physical_ownership=False
+    )
+
+
+def test_a_kv_slice_past_the_deadline_is_parked_at_submission():
+    status = _RecordingStatus()
+    sender = _submitting_sender(status)
+    task = _unowned_task()
+
+    with pytest.raises(transfer._TransferDeadlineExpired) as raised:
+        sender._submit_transfer(task, 1, _write_request(), may_park=True)
+
+    assert status.timeouts == [30_000]
+    assert raised.value.status is status and raised.value.cleanup is not None
+    # The in-flight reservation is held until the parked slice settles.
+    assert task._native_inflight == 1
+
+
+def test_a_slice_that_may_not_park_waits_without_the_deadline():
+    """AUX writes and every other caller that does not opt in keep the stock wait and result."""
+    status = _RecordingStatus()
+    sender = _submitting_sender(status)
+    task = _unowned_task()
+
+    assert sender._submit_transfer(task, 1, _write_request()) == (False, "failed")
+    assert status.timeouts == [None]
+    assert task._native_inflight == 0
+
+
+def test_released_slices_stop_when_their_stream_parks_again_or_the_worker_is_full(monkeypatch):
+    monkeypatch.setattr(transfer, "_SEND_PARK_MAX", 1)
+    sender = _sender(30_000)
+    sender._settle_kv_submission = lambda *args: None
+    dispatched = []
+
+    def dispatch(write_meta):
+        dispatched.append(write_meta)
+        # This slice parks too, on its own stream.
+        sender._park_kv_send(_record(_Status(), rid=write_meta.unique_rid))
+
+    sender._dispatch_write_meta = dispatch
+    status = _Status()
+    sender._park_kv_send(_record(status, rid=5))
+    first, second = (SimpleNamespace(unique_rid=5, peer_rank=1) for _ in range(2))
+    other = SimpleNamespace(unique_rid=6, peer_rank=1)
+    sender._parked_blocked[0][(5, 1)].extend([first, second])
+    sender._parked_blocked[0][(6, 1)] = [other]
+
+    status.finish()
+    sender._poll_parked_kv_sends(0)
+
+    assert dispatched == [first]
+    assert sender._parked_blocked[0] == {(5, 1): [second], (6, 1): [other]}
+
+
+def test_held_slices_wait_for_an_unsent_in_doubt_report():
+    sender = _sender(30_000)
+    sender._settle_kv_submission = lambda *args: None
+    dispatched = []
+    sender._dispatch_write_meta = dispatched.append
+    status = _Status()
+    sender._park_kv_send(_record(status))
+    queued = SimpleNamespace(name="next")
+    sender._parked_blocked[0][(5, 1)].append(queued)
+    pending = SimpleNamespace(initial_report=object())
+    sender._pending_settlements[0][("task", 0)] = pending
+
+    status.finish()
+    sender._poll_parked_kv_sends(0)
+    assert dispatched == [] and sender._parked_sends[0] == []
+
+    pending.initial_report = None
+    sender._poll_parked_kv_sends(0)
+    assert dispatched == [queued] and sender._parked_blocked[0] == {}
+
+
+def test_the_worker_settles_its_parked_slices_before_it_stops(monkeypatch):
+    monkeypatch.setattr(transfer.torch.cuda, "set_device", Mock())
+    monkeypatch.setattr(transfer, "CUASSERT", Mock())
+    monkeypatch.setattr(transfer, "cudart", SimpleNamespace(cudaSetDevice=Mock(return_value=0)))
+    sender = _sender(30_000)
+    sender._device_id = 0
+    sender._send_task_queues = [queue.Queue()]
+    settled = []
+    sender._settle_kv_submission = lambda *args: settled.append(args[-1])
+    status = _Status()
+    sender._park_kv_send(_record(status))
+    polls = []
+
+    def poll(timeout_ms=None):
+        polls.append(timeout_ms)
+        if len(polls) == 3:
+            status.finish()
+        return _Status.wait(status, timeout_ms)
+
+    status.wait = poll
+    sender._send_task_queues[0].put(None)
+
+    sender._process_task_queue(0)
+
+    assert settled == [(True, None)]
+    assert sender._parked_sends[0] == [] and sender._parked_blocked[0] == {}
