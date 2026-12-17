@@ -16,8 +16,10 @@ import tensorrt_llm
 import tensorrt_llm.bindings
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+from tensorrt_llm._torch.pyexecutor import device_copy
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, DeviceCopyBuffer
 from tensorrt_llm._torch.utils import maybe_compile
-from tensorrt_llm._utils import get_sm_version, prefer_pinned
+from tensorrt_llm._utils import get_sm_version, maybe_pin_memory, prefer_pinned
 from tensorrt_llm.deep_gemm import get_paged_mqa_logits_metadata
 from tensorrt_llm.logger import logger
 
@@ -49,6 +51,9 @@ ModelConfig = tensorrt_llm.bindings.ModelConfig
 # CuTe DSL Top-K compile key, so warmup must use the runtime dtype.
 _INDEXER_LOGITS_DTYPE = torch.float32
 _MAX_RADIX_BLOCKS_PER_ROW = 10
+# Above 48 KiB (close to device_copy._Pack.CAPACITY = 64 KiB), keep staged DSA
+# block tables pinned so an overflow fallback to eager copy_ stays asynchronous.
+_LARGE_STAGED_TABLE_PIN_BYTES = 48 * 1024
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.speculative.interface import SpecMetadata
@@ -415,6 +420,130 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             self._validate_dsa_sparse_offload_batch()
             self.kv_cache_manager.prepare_sparse_batch(self.request_ids)
         super().prepare()
+        self._prepare_dsa()
+
+    def _defers_scheduler_metadata_to_refresh(self) -> bool:
+        """Whether ``Indexer.prepare_scheduler_metadata`` may leave the DeepGEMM schedules to
+        ``on_update_kv_lens`` while a ``device_copy`` pack is open (a CUDA-graph replay): on a
+        Helix speculative generation step with ``_indexer_compress_ratio <= 1``, the captured
+        graph's ``on_update_kv_lens`` rebuilds both schedules from the corrected device lengths,
+        so skipping them in ``prepare()`` avoids reading staged lengths before the pack flushes."""
+        return (
+            self.num_contexts == 0
+            and self.enable_helix
+            and self._helix_spec_tokens_valid
+            and not self.is_ragged_verify
+            and getattr(self, "_indexer_compress_ratio", 1) <= 1
+        )
+
+    def _pool_copy_buffers(self) -> dict:
+        """Per-pool registry of ``DeviceCopyBuffer`` records for host-only-written DSA tensors.
+
+        Keying on the shared ``cuda_graph_buffers`` pool ensures every graph key's metadata view
+        over the same backing tensor shares one upload record.
+        """
+        pool = getattr(self, "cuda_graph_buffers", None)
+        owner = pool if pool is not None else self
+        return owner.__dict__.setdefault("_dsa_copy_buffers", {})
+
+    @staticmethod
+    def _tensor_byte_range(buf: torch.Tensor) -> tuple[int, int]:
+        """Exact ``[start, end)`` device byte span touched by ``buf`` (including strided 2-D views)."""
+        start = buf.data_ptr()
+        if buf.numel() == 0:
+            return start, start
+        max_elem = sum((s - 1) * st for s, st in zip(buf.shape, buf.stride()) if s > 0)
+        return start, start + (max_elem + 1) * buf.element_size()
+
+    def _pool_copy_buffer(self, buf: torch.Tensor, site: CopySite) -> DeviceCopyBuffer:
+        ptr, end = DSAtrtllmAttentionMetadata._tensor_byte_range(buf)
+        nbytes = end - ptr
+        key = (site, ptr, tuple(buf.shape), tuple(buf.stride()), buf.dtype)
+        cache = DSAtrtllmAttentionMetadata._pool_copy_buffers(self)
+        entry = cache.get(key)
+        if entry is not None:
+            rec, _ = entry
+            if rec.tensor.data_ptr() == ptr:
+                return rec
+        rec = DeviceCopyBuffer(buf, site=site, pin_memory=prefer_pinned())
+        cache[key] = (rec, nbytes)
+        return rec
+
+    def _invalidate_pool_copy_buffer(
+        self, buf: torch.Tensor, site: CopySite, *, exclude: Optional[DeviceCopyBuffer] = None
+    ) -> None:
+        pool = getattr(self, "cuda_graph_buffers", None)
+        owner = pool if pool is not None else self
+        cache = owner.__dict__.get("_dsa_copy_buffers")
+        if not cache:
+            return
+        start, end = DSAtrtllmAttentionMetadata._tensor_byte_range(buf)
+        for (_, entry_ptr, _, _, _), (rec, entry_nbytes) in cache.items():
+            if rec is exclude:
+                continue
+            if entry_ptr < end and start < entry_ptr + entry_nbytes:
+                rec.invalidate()
+
+    def _update_pool_copy_buffer(
+        self,
+        buf: torch.Tensor,
+        site: CopySite,
+        host: torch.Tensor,
+        *,
+        view: Optional[torch.Tensor] = None,
+        changed_span: bool = False,
+    ) -> bool:
+        """Update ``buf`` through its pool-cached ``DeviceCopyBuffer`` and invalidate any
+        other overlapping-address views (different shapes/strides) when an upload is issued."""
+        rec = DSAtrtllmAttentionMetadata._pool_copy_buffer(self, buf, site)
+        issued = rec.update(host, view=view, changed_span=changed_span)
+        if issued:
+            DSAtrtllmAttentionMetadata._invalidate_pool_copy_buffer(
+                self, view if view is not None else buf, site, exclude=rec
+            )
+        return issued
+
+    def _clamp_staged_buffer_once(self, buf: torch.Tensor) -> None:
+        """Before the first staged upload of a block-offset buffer, apply the full-buffer
+        ``clamp_(min=0)`` of the copy path once. Staged uploads are clamped on the host, so the
+        rows a step leaves alone stay non-negative afterwards, as the copy path keeps them."""
+        pool = getattr(self, "cuda_graph_buffers", None)
+        owner = pool if pool is not None else self
+        done = owner.__dict__.setdefault("_staged_clamped_buffers", set())
+        key = buf.data_ptr()
+        if key not in done:
+            buf.clamp_(min=0)
+            done.add(key)
+
+    def _copy_clamped_rows(
+        self, site: CopySite, dst_buf: torch.Tensor, src_rows: torch.Tensor, num_rows: int
+    ) -> None:
+        """Upload ``src_rows`` into ``dst_buf[:num_rows]`` and keep ``dst_buf >= 0``.
+
+        When ``site`` is being merged into an open ``device_copy`` pack, clamp the full device
+        buffer once on the first staged step and clamp only the staged host rows thereafter, so no
+        device ``clamp_`` runs between staging and flush.
+        """
+        if device_copy.merges_now(site):
+            self._clamp_staged_buffer_once(dst_buf)
+            clamped = src_rows.clamp(min=0)
+            if site is CopySite.DSA_INDEXER_BLOCK_OFFSETS:
+                # DeviceCopyBuffer owns its own pinned staging snapshot on eager fallback,
+                # so avoid per-step cudaHostAlloc on unchanged / changed_span decode steps.
+                self._update_pool_copy_buffer(
+                    dst_buf, site, clamped, view=dst_buf[:num_rows], changed_span=True
+                )
+            else:
+                if clamped.numel() * clamped.element_size() > _LARGE_STAGED_TABLE_PIN_BYTES:
+                    clamped = maybe_pin_memory(clamped)
+                device_copy.copy(site, dst_buf[:num_rows], clamped)
+        else:
+            if site is CopySite.DSA_INDEXER_BLOCK_OFFSETS:
+                self._invalidate_pool_copy_buffer(dst_buf, site)
+            device_copy.copy(site, dst_buf[:num_rows], src_rows)
+            dst_buf.clamp_(min=0)
+
+    def _prepare_dsa(self):
         self._invalidate_pool_view_cache()
 
         # Get kv lengths
@@ -1444,12 +1573,14 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         page_indices = pool_indices * cache_manager.indexer_k_cache_page_scale
         num_blocks = page_indices.shape[1]
         self.host_indexer_k_cache_block_offsets[: self.num_seqs, :num_blocks].copy_(page_indices)
-        self.indexer_k_cache_block_offsets[: self.num_seqs].copy_(
-            self.host_indexer_k_cache_block_offsets[: self.num_seqs], non_blocking=True
-        )
         # Sanitize graph-padding entries that may be stale after cache
         # eviction or host-cache onboarding.
-        self.indexer_k_cache_block_offsets.clamp_(min=0)
+        self._copy_clamped_rows(
+            CopySite.DSA_INDEXER_BLOCK_OFFSETS,
+            self.indexer_k_cache_block_offsets,
+            self.host_indexer_k_cache_block_offsets[: self.num_seqs],
+            self.num_seqs,
+        )
         return pool_indices
 
     def set_skip_topk(self, skip: bool) -> None:
@@ -1749,8 +1880,10 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             gen_kv_lens = self.get_indexer_kv_lens(kv_lens[self.num_contexts : self.num_seqs])
             gen_kv_lens_expanded, num_tokens = self.expand_per_gen_token(gen_kv_lens)
             self.kv_lens_expanded_host[:num_tokens].copy_(gen_kv_lens_expanded)
-            self.kv_lens_expanded_cuda[:num_tokens].copy_(
-                self.kv_lens_expanded_host[:num_tokens], non_blocking=True
+            device_copy.copy(
+                CopySite.DSA_KV_LENS_EXPANDED,
+                self.kv_lens_expanded_cuda[:num_tokens],
+                self.kv_lens_expanded_host[:num_tokens],
             )
 
             if self.kv_cache_manager is not None and self.num_generations > 0:
@@ -1760,10 +1893,12 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 ]
                 expanded_blocks, _ = self.expand_per_gen_token(gen_blocks, dim=0)
                 self.host_block_table_expanded[:num_tokens, :max_len].copy_(expanded_blocks)
-                self.block_table_expanded[:num_tokens].copy_(
-                    self.host_block_table_expanded[:num_tokens], non_blocking=True
+                self._copy_clamped_rows(
+                    CopySite.DSA_BLOCK_TABLE_EXPANDED,
+                    self.block_table_expanded,
+                    self.host_block_table_expanded[:num_tokens],
+                    num_tokens,
                 )
-                self.block_table_expanded.clamp_(min=0)
 
             if self.is_ragged_verify:
                 self._prepare_ragged_row_kv_lens(kv_lens)
@@ -1802,15 +1937,19 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 )
                 atom_lens = atom_lens.reshape(-1)
                 self.kv_lens_expanded_host[:num_rows].copy_(atom_lens)
-                self.kv_lens_expanded_cuda[:num_rows].copy_(
-                    self.kv_lens_expanded_host[:num_rows], non_blocking=True
+                device_copy.copy(
+                    CopySite.DSA_KV_LENS_EXPANDED,
+                    self.kv_lens_expanded_cuda[:num_rows],
+                    self.kv_lens_expanded_host[:num_rows],
                 )
             if expand_factor > 1:
                 num_tokens = self.num_generations * expand_factor
                 gen_kv_lens_expanded = gen_kv_lens.repeat_interleave(expand_factor)
                 self.kv_lens_expanded_host[:num_tokens].copy_(gen_kv_lens_expanded)
-                self.kv_lens_expanded_cuda[:num_tokens].copy_(
-                    self.kv_lens_expanded_host[:num_tokens], non_blocking=True
+                device_copy.copy(
+                    CopySite.DSA_KV_LENS_EXPANDED,
+                    self.kv_lens_expanded_cuda[:num_tokens],
+                    self.kv_lens_expanded_host[:num_tokens],
                 )
                 self._refresh_expanded_block_table(expand_factor)
         else:
@@ -1869,10 +2008,12 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self.host_block_table_expanded[:num_tokens, :max_len].copy_(
             expanded_blocks, non_blocking=True
         )
-        self.block_table_expanded[:num_tokens].copy_(
-            self.host_block_table_expanded[:num_tokens], non_blocking=True
+        self._copy_clamped_rows(
+            CopySite.DSA_BLOCK_TABLE_EXPANDED,
+            self.block_table_expanded,
+            self.host_block_table_expanded[:num_tokens],
+            num_tokens,
         )
-        self.block_table_expanded.clamp_(min=0)
 
     def prepare_for_indexer_k_cache(self):
         if self.kv_cache_manager is None:
@@ -1896,12 +2037,15 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         num_blocks_per_seq = (kv_lens[: self.num_seqs] + tokens_per_block - 1) // tokens_per_block
         max_blocks_used = num_blocks_per_seq.max().item() if self.num_seqs > 0 else 1
         # pool_indices already has correct values; set padding to -1.
-        # Stage through a fresh pinned buffer: an async H2D from pageable
-        # memory would block the host behind the busy execution stream.
+        # When a DeviceCopier is active, DeviceCopyBuffer owns pinned staging on eager
+        # fallback, so keep host_block_table pageable to avoid per-step cudaHostAlloc
+        # on unchanged / changed_span decode steps. Without a copier, pin directly so
+        # the async H2D does not block the host behind the execution stream.
+        use_pool_buffer = device_copy.current() is not None
         host_block_table = torch.empty(
             (pool_indices.shape[0], max_blocks_used),
             dtype=pool_indices.dtype,
-            pin_memory=prefer_pinned(),
+            pin_memory=prefer_pinned() and not use_pool_buffer,
         )
         host_block_table.copy_(pool_indices[:, :max_blocks_used])
         pad_cols = torch.arange(max_blocks_used, dtype=num_blocks_per_seq.dtype)
@@ -1909,9 +2053,18 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             pad_cols.unsqueeze(0) >= num_blocks_per_seq[: self.num_seqs].unsqueeze(1), -1
         )
         # Copy to GPU
-        self.block_table[: self.num_seqs, :max_blocks_used].copy_(
-            host_block_table, non_blocking=True
-        )
+        dst = self.block_table[: self.num_seqs, :max_blocks_used]
+        if use_pool_buffer:
+            self._update_pool_copy_buffer(
+                self.block_table,
+                CopySite.DSA_BLOCK_TABLE,
+                host_block_table,
+                view=dst,
+                changed_span=True,
+            )
+        else:
+            self._invalidate_pool_copy_buffer(self.block_table, CopySite.DSA_BLOCK_TABLE)
+            device_copy.copy(CopySite.DSA_BLOCK_TABLE, dst, host_block_table)
 
     def prepare_for_skip_indexer(self, kv_lens: torch.Tensor):
         num_extra_kv_tokens = self.kv_cache_params.num_extra_kv_tokens
@@ -1982,8 +2135,10 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 dtype=torch.int64,
                 out=self.host_gen_cached_token_indptr[1 : self.num_generations + 1],
             )
-            self.gen_cached_token_indptr[: self.num_generations + 1].copy_(
-                self.host_gen_cached_token_indptr[: self.num_generations + 1], non_blocking=True
+            device_copy.copy(
+                CopySite.DSA_GEN_CACHED_TOKEN_INDPTR,
+                self.gen_cached_token_indptr[: self.num_generations + 1],
+                self.host_gen_cached_token_indptr[: self.num_generations + 1],
             )
             # generation kv indptr
             torch.cumsum(
@@ -1992,8 +2147,10 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 dtype=torch.int64,
                 out=self.host_gen_kv_indptr[1 : self.num_generations + 1],
             )
-            self.gen_kv_indptr[: self.num_generations + 1].copy_(
-                self.host_gen_kv_indptr[: self.num_generations + 1], non_blocking=True
+            device_copy.copy(
+                CopySite.DSA_GEN_KV_INDPTR,
+                self.gen_kv_indptr[: self.num_generations + 1],
+                self.host_gen_kv_indptr[: self.num_generations + 1],
             )
         else:
             self.max_gen_seq_len = 0
@@ -2004,7 +2161,8 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self.host_req_idx_per_token.numpy()[: self.num_tokens] = np.repeat(
             np.arange(self.num_seqs, dtype=np.int32), self.seq_lens.numpy()
         )
-        self.req_idx_per_token[: self.num_tokens].copy_(
+        device_copy.copy(
+            CopySite.DSA_REQ_IDX_PER_TOKEN,
+            self.req_idx_per_token[: self.num_tokens],
             self.host_req_idx_per_token[: self.num_tokens],
-            non_blocking=True,
         )

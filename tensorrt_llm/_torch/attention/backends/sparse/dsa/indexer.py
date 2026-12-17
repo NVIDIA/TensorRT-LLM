@@ -26,6 +26,8 @@ from tensorrt_llm._torch.modules.multi_stream_utils import (
     maybe_execute_in_parallel,
 )
 from tensorrt_llm._torch.modules.top_k import TopK, TopKImplementation
+from tensorrt_llm._torch.pyexecutor import device_copy
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite
 from tensorrt_llm._torch.utils import Fp4QuantizedTensor, maybe_compile
 from tensorrt_llm._utils import (
     get_sm_version,
@@ -1310,11 +1312,15 @@ class Indexer(nn.Module):
         metadata.host_slot_mapping_fp8[:total_new_kv_tokens] = fp8_flat_indices
         metadata.host_slot_mapping_scale[:total_new_kv_tokens] = scale_flat_indices
 
-        metadata.slot_mapping_fp8[:total_new_kv_tokens].copy_(
-            metadata.host_slot_mapping_fp8[:total_new_kv_tokens], non_blocking=True
+        device_copy.copy(
+            CopySite.DSA_SLOT_MAPPING_FP8,
+            metadata.slot_mapping_fp8[:total_new_kv_tokens],
+            metadata.host_slot_mapping_fp8[:total_new_kv_tokens],
         )
-        metadata.slot_mapping_scale[:total_new_kv_tokens].copy_(
-            metadata.host_slot_mapping_scale[:total_new_kv_tokens], non_blocking=True
+        device_copy.copy(
+            CopySite.DSA_SLOT_MAPPING_SCALE,
+            metadata.slot_mapping_scale[:total_new_kv_tokens],
+            metadata.host_slot_mapping_scale[:total_new_kv_tokens],
         )
 
     @staticmethod
@@ -1493,9 +1499,28 @@ class Indexer(nn.Module):
         num_generations = metadata.num_generations
         # A full rebuild clears the stale marker.
         metadata.indexer_schedule_stale = False
-        gen_seq_lens = metadata.get_indexer_kv_lens(
-            metadata.kv_lens_cuda_runtime[num_contexts : num_contexts + num_generations]
-        )
+        gen_kv_lens = metadata.kv_lens_cuda_runtime[num_contexts : num_contexts + num_generations]
+        if device_copy.is_open() and metadata._defers_scheduler_metadata_to_refresh():
+            # On a Helix speculative generation graph replay with compress_ratio <= 1,
+            # on_update_kv_lens() rebuilds both schedules inside the graph after the
+            # CopyPlan pack flushes; avoid reading staged device lengths prematurely here.
+            metadata.gen_indexer_kv_lens_cuda_runtime = metadata.get_indexer_kv_lens(gen_kv_lens)
+            return
+        if device_copy.is_open() and (
+            device_copy.merges_now(CopySite.ATTN_KV_LENS)
+            or (
+                metadata.use_expanded_buffers_for_mtp
+                and device_copy.merges_now(CopySite.DSA_KV_LENS_EXPANDED)
+            )
+        ):
+            # Non-deferred branches (mixed context, ragged verify, non-Helix, non-spec,
+            # or compressed indexer) read staged kv_lens_cuda / kv_lens_expanded_cuda
+            # before later flush_after barriers; barrier() lands them while keeping the
+            # pack open for subsequent copies.
+            device_copy.barrier()
+        if device_copy.CHECK_MODE:
+            device_copy.expect_landed(CopySite.ATTN_KV_LENS, gen_kv_lens)
+        gen_seq_lens = metadata.get_indexer_kv_lens(gen_kv_lens)
         metadata.gen_indexer_kv_lens_cuda_runtime = gen_seq_lens
         if not metadata.use_expanded_buffers_for_mtp:
             scheduler_context_lens = metadata.update_indexer_kv_lens_2d(gen_seq_lens)
@@ -1516,6 +1541,10 @@ class Indexer(nn.Module):
             # Expand schedule metadata buffer (only generation). The DeepGEMM
             # API requires 2D; each expanded token becomes a (1,) row.
             num_tokens = sum(metadata.gen_token_repeat_list())
+            if device_copy.CHECK_MODE:
+                device_copy.expect_landed(
+                    CopySite.DSA_KV_LENS_EXPANDED, metadata.kv_lens_expanded_cuda[:num_tokens]
+                )
             scheduler_metadata_buffer_expanded = get_paged_mqa_logits_metadata(
                 metadata.kv_lens_expanded_cuda[:num_tokens].view(-1, 1),
                 _DG_SCHEDULE_BLOCK_KV,
