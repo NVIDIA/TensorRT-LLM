@@ -23,7 +23,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Callable, TypeVar
 
 from fastapi import FastAPI, Request, Response
 
@@ -55,6 +55,17 @@ router = make_router()
 APP_STATE_KEYS = ("visual_gen_serving_images", "visual_gen_serving_videos")
 
 
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+
+def _inherit_doc(handler: Callable[..., Any]) -> Callable[[_F], _F]:
+    def _decorate(wrapper: _F) -> _F:
+        wrapper.__doc__ = handler.__doc__
+        return wrapper
+
+    return _decorate
+
+
 def _images(raw_request: Request) -> ImageServing:
     # No app.state default: a missing serving object is a wiring bug and fails loudly.
     serving: ImageServing = raw_request.app.state.visual_gen_serving_images
@@ -66,40 +77,49 @@ def _videos(raw_request: Request) -> VideoServing:
     return serving
 
 
+@_inherit_doc(ImageServing.openai_image_generation)
 async def openai_image_generation(
     request: ImageGenerationRequest, raw_request: Request
 ) -> Response:
     return await _images(raw_request).openai_image_generation(request, raw_request)
 
 
+@_inherit_doc(ImageServing.openai_image_edit)
 async def openai_image_edit(raw_request: Request) -> Response:
     return await _images(raw_request).openai_image_edit(raw_request)
 
 
+@_inherit_doc(ImageServing.get_image_content)
 async def get_image_content(image_id: str, raw_request: Request, i: int = 0) -> Response:
     return await _images(raw_request).get_image_content(image_id, raw_request, i)
 
 
+@_inherit_doc(VideoServing.openai_video_generation_async)
 async def openai_video_generation_async(raw_request: Request) -> Response:
     return await _videos(raw_request).openai_video_generation_async(raw_request)
 
 
+@_inherit_doc(VideoServing.openai_video_generation_sync)
 async def openai_video_generation_sync(raw_request: Request) -> Response:
     return await _videos(raw_request).openai_video_generation_sync(raw_request)
 
 
+@_inherit_doc(VideoServing.list_videos)
 async def list_videos(raw_request: Request) -> Response:
     return await _videos(raw_request).list_videos(raw_request)
 
 
+@_inherit_doc(VideoServing.get_video_metadata)
 async def get_video_metadata(video_id: str, raw_request: Request) -> Response:
     return await _videos(raw_request).get_video_metadata(video_id, raw_request)
 
 
+@_inherit_doc(VideoServing.get_video_content)
 async def get_video_content(video_id: str, raw_request: Request) -> Response:
     return await _videos(raw_request).get_video_content(video_id, raw_request)
 
 
+@_inherit_doc(VideoServing.delete_video)
 async def delete_video(video_id: str, raw_request: Request) -> Response:
     return await _videos(raw_request).delete_video(video_id, raw_request)
 
