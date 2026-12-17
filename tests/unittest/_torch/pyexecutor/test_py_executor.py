@@ -7490,7 +7490,6 @@ def _prepared_gen_request(rid: int, py_result: PyResult, **disagg_params) -> typ
     }
     request = make_llm_request_stub(
         py_request_id=rid,
-        is_child=False,
         py_decoding_iter=1,
         py_batch_idx=None,
         py_result=py_result,
@@ -7730,8 +7729,16 @@ def test_early_and_final_tokens_stay_in_order_across_return_sequences(gen_only: 
 
     executor = _streaming_response_executor()
     executor.disable_overlap_scheduler = False
+    executor._can_release_request = Mock(return_value=True)
+    executor._free_request_resources = Mock()
+    executor._release_multimodal_resources = Mock()
+    executor._terminate_request.side_effect = executor._do_terminate_request
+    channel = executor._response_channel
+    result_queue = Mock()
+    channel.register([42], result_queue)
     parent = LlmRequest(
         request_id=42,
+        client_id=7,
         llm_request_type=(
             LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY
             if gen_only
@@ -7763,13 +7770,20 @@ def test_early_and_final_tokens_stay_in_order_across_return_sequences(gen_only: 
     else:
         executor._emit_first_token_responses(batch)
 
+    # Finish the parent one step earlier. The child still needs the parent's queue.
     for request, token in ((parent, 11), (child, 21)):
         request.add_new_tokens([token])
         request.py_decoding_iter = 2
         request.finish_by_reason(native.FinishReason.LENGTH)
-    executor._handle_responses(emit_first_iter=False)
+        executor._handle_responses(emit_first_iter=False)
 
-    responses = executor._response_channel.await_any(0, is_shutdown=lambda: False)
+    responses = channel.await_single(42, 0, **_NO_EXECUTOR_ERROR)
+    assert len(responses) == 4
+    assert channel.await_single(43, 0, **_NO_EXECUTOR_ERROR) == []
+    assert [call.args for call in result_queue.put_response.remote.call_args_list] == [
+        (7, response) for response in responses
+    ]
+    assert 42 not in channel.result_wait_queues
     results = [response.result.get_result() for response in responses]
     assert [result.is_final for result in results] == [False, False, False, True]
     for index, tokens in enumerate(([10, 11], [20, 21])):
