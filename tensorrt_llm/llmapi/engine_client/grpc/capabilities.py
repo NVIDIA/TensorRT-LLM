@@ -510,6 +510,28 @@ class CapabilityCache:
         return bool(self._caps.disagg.queue_age)
 
     @property
+    def disagg_rendezvous_tickets(self) -> tuple[pb.disagg_pb2.RendezvousTicket, ...]:
+        if not self._caps.HasField("disagg"):
+            return ()
+        return tuple(self._caps.disagg.rendezvous)
+
+    @property
+    def kv_events_mode(self) -> int:
+        if not self._caps.HasField("kv") or not self._caps.kv.HasField("events"):
+            return int(pb.capabilities_pb2.KV_EVENTS_MODE_NONE)
+        return int(self._caps.kv.events.mode)
+
+    @property
+    def kv_events_buffer_max(self) -> int:
+        if not self._caps.HasField("kv") or not self._caps.kv.HasField("events"):
+            return 0
+        return int(self._caps.kv.events.buffer_max)
+
+    @property
+    def supports_kv_events(self) -> bool:
+        return self.kv_events_mode != int(pb.capabilities_pb2.KV_EVENTS_MODE_NONE)
+
+    @property
     def guided_modes(self) -> frozenset[str]:
         """Return guided request field names supported by the current engine."""
         kinds = set(self._caps.guided.kinds)
@@ -628,6 +650,8 @@ class CapabilityCache:
         Raises:
             EngineValidationError: Subclass of both ``EngineRequestError`` (``RequestError``)
                 and ``ValueError``, mapped to HTTP 400 across OpenAIServer and Dynamo.
+            EngineRequestError: Raised with ``ERROR_CODE_DISAGG_UNAVAILABLE`` (HTTP 503) when a
+                phased request targets an engine whose advertised ``transfer_backend`` is empty.
         """
         caps = self._caps
 
@@ -644,7 +668,7 @@ class CapabilityCache:
                 )
 
         req_msg = cast("pb.request_pb2.Request", req)
-        req_phase, disagg_style = self._validate_phase_and_disagg(req_msg)
+        req_phase, disagg_style, kv_handoff = self._validate_phase_and_disagg(req_msg)
         if req.HasField("lora"):
             raise EngineValidationError(
                 "lora is not supported by this engine",
@@ -827,8 +851,77 @@ class CapabilityCache:
 
         self._validate_scheduling(req_msg, req_phase=req_phase, disagg_style=disagg_style)
         self._validate_kv(req)
+        self._validate_prompt_tail_omission(req_msg, req_phase=req_phase, kv_handoff=kv_handoff)
 
-    def _validate_phase_and_disagg(self, req: pb.request_pb2.Request) -> tuple[int, int]:
+    def _validate_prompt_tail_omission(
+        self,
+        req: pb.request_pb2.Request,
+        *,
+        req_phase: int,
+        kv_handoff: pb.disagg_pb2.KvHandoff | None,
+    ) -> None:
+        if (
+            req_phase != pb.common_pb2.PHASE_GENERATION_ONLY
+            or not req.HasField("disagg")
+            or req.disagg.prompt_tail_omitted_tokens <= 0
+        ):
+            return
+        c = pb.common_pb2
+        err_da = c.ERROR_CODE_UNSUPPORTED_IN_DISAGG
+        field = "disagg.prompt_tail_omitted_tokens"
+        if kv_handoff is not None and (
+            kv_handoff.HasField("remote_tail_start")
+            or int(kv_handoff.schedule_style) == c.SCHEDULE_STYLE_GENERATION_FIRST
+            or bool(kv_handoff.request_digest)
+            or int(kv_handoff.digest_version) != 0
+        ):
+            _fail_validation(
+                field,
+                "prompt_tail_omitted_tokens is incompatible with remote_tail_start, "
+                "GENERATION_FIRST, or request_digest handoffs",
+                err_da,
+            )
+        if req.HasField("sampling"):
+            sp = req.sampling
+            if (
+                (sp.HasField("repetition_penalty") and sp.repetition_penalty != 1.0)
+                or (sp.HasField("presence_penalty") and sp.presence_penalty != 0.0)
+                or (sp.HasField("frequency_penalty") and sp.frequency_penalty != 0.0)
+                or (sp.HasField("no_repeat_ngram_size") and sp.no_repeat_ngram_size > 0)
+                or (sp.HasField("prompt_ignore_length") and sp.prompt_ignore_length > 0)
+            ):
+                _fail_validation(
+                    field,
+                    "prompt_tail_omitted_tokens is incompatible with prompt-dependent penalties",
+                    err_da,
+                )
+        if req.HasField("output") and req.output.HasField("prompt_logprobs"):
+            _fail_validation(
+                field,
+                "prompt_tail_omitted_tokens is incompatible with output.prompt_logprobs",
+                err_da,
+            )
+        if req.HasField("mm") and req.mm.mode != pb.request_pb2.MULTIMODAL_MODE_NONE:
+            _fail_validation(
+                field,
+                "prompt_tail_omitted_tokens is incompatible with multimodal inputs",
+                err_da,
+            )
+        if (
+            req.encoder_input_tokens
+            or req.logits_processors
+            or (req.HasField("stop") and bool(req.stop.bad_sequences))
+        ):
+            _fail_validation(
+                field,
+                "prompt_tail_omitted_tokens is incompatible with encoder inputs, "
+                "logits_processors, or bad_sequences",
+                err_da,
+            )
+
+    def _validate_phase_and_disagg(
+        self, req: pb.request_pb2.Request
+    ) -> tuple[int, int, pb.disagg_pb2.KvHandoff | None]:
         c = pb.common_pb2
         err_ph, err_da = c.ERROR_CODE_PHASE_NOT_SUPPORTED, c.ERROR_CODE_UNSUPPORTED_IN_DISAGG
         req_phase = int(req.phase)
@@ -844,7 +937,7 @@ class CapabilityCache:
                     else c.ERROR_CODE_UNSUPPORTED
                 )
                 _fail_validation("disagg", "disagg must not be set on aggregated requests", code)
-            return req_phase, c.SCHEDULE_STYLE_UNSPECIFIED
+            return req_phase, c.SCHEDULE_STYLE_UNSPECIFIED, None
 
         if req_phase not in self.disagg_phases:
             _fail_validation("phase", f"phase={req_phase} is not supported", err_ph)
@@ -877,12 +970,12 @@ class CapabilityCache:
                 _fail_validation("disagg.schedule_style", "schedule_style required on CONTEXT_ONLY")
             if style == c.SCHEDULE_STYLE_GENERATION_FIRST and not disagg.HasField("request_id"):
                 _fail_validation("disagg.request_id", "request_id required for GENERATION_FIRST")
-            return req_phase, style
+            return req_phase, style, None
 
         if not disagg.HasField("handoff"):
             if not self._caps.disagg.benchmark_gen_only:
                 _fail_validation("disagg.handoff", "handoff required", c.ERROR_CODE_HANDOFF_INVALID)
-            return req_phase, style
+            return req_phase, style, None
         handoff = disagg.handoff
         if not handoff.handoff_bytes:
             _fail_validation("disagg.handoff", "empty handoff_bytes", c.ERROR_CODE_HANDOFF_INVALID)
@@ -890,7 +983,11 @@ class CapabilityCache:
             _fail_validation("disagg.handoff", f"handoff > max_handoff_bytes={max_hb}", err_da)
         # Verify the outer SignedHandoff envelope against the explicit request style BEFORE
         # parsing untrusted handoff_bytes; omitted style is never treated as GENERATION_FIRST.
-        self._validate_handoff_envelope(handoff, style)
+        self._validate_mac_and_key_id(
+            handoff.mac,
+            handoff.key_id,
+            require_unsigned=(style == c.SCHEDULE_STYLE_GENERATION_FIRST),
+        )
         kv = pb.disagg_pb2.KvHandoff()
         try:
             kv.ParseFromString(handoff.handoff_bytes)
@@ -902,6 +999,7 @@ class CapabilityCache:
             _fail_validation(
                 "disagg.request_id",
                 "generation request_id must match handoff.disagg_request_id",
+                c.ERROR_CODE_HANDOFF_INVALID,
             )
         kv_style = int(kv.schedule_style)
         expected_style = (
@@ -935,16 +1033,49 @@ class CapabilityCache:
                     "generation-first handoff contains non-subset fields",
                     c.ERROR_CODE_HANDOFF_INVALID,
                 )
-            self._validate_mac_and_key_id(kv.rendezvous_ticket.mac, kv.rendezvous_ticket.key_id)
-        return req_phase, kv_style
+            ticket = kv.rendezvous_ticket
+            if not ticket.ctx_instance_id.strip() or kv.ctx_instance_id != ticket.ctx_instance_id:
+                _fail_validation(
+                    "disagg.handoff",
+                    "generation-first ctx_instance_id conflicts with rendezvous_ticket",
+                    c.ERROR_CODE_HANDOFF_INVALID,
+                )
+            if (
+                not ticket.transfer_backend.strip()
+                or kv.transfer_backend != ticket.transfer_backend
+                or ticket.transfer_backend != self.disagg_transfer_backend
+            ):
+                _fail_validation(
+                    "disagg.handoff",
+                    "generation-first transfer_backend conflicts with rendezvous_ticket or engine",
+                    c.ERROR_CODE_HANDOFF_INVALID,
+                )
+            if not ticket.endpoint.strip() or kv.ctx_endpoint != ticket.endpoint:
+                _fail_validation(
+                    "disagg.handoff",
+                    "generation-first ctx_endpoint conflicts with rendezvous_ticket",
+                    c.ERROR_CODE_HANDOFF_INVALID,
+                )
+            if kv.HasField("ctx_dp_rank") != ticket.HasField("attention_dp_rank") or (
+                kv.HasField("ctx_dp_rank") and int(kv.ctx_dp_rank) != int(ticket.attention_dp_rank)
+            ):
+                _fail_validation(
+                    "disagg.handoff",
+                    "generation-first ctx_dp_rank conflicts with rendezvous_ticket",
+                    c.ERROR_CODE_HANDOFF_INVALID,
+                )
+            self._validate_mac_and_key_id(ticket.mac, ticket.key_id)
+        return req_phase, kv_style, kv
 
-    def _validate_mac_and_key_id(self, mac: bytes, key_id: str) -> None:
+    def _validate_mac_and_key_id(
+        self, mac: bytes, key_id: str, *, require_unsigned: bool = False
+    ) -> None:
         c, cap_pb = pb.common_pb2, pb.capabilities_pb2
         err_ho = c.ERROR_CODE_HANDOFF_INVALID
         scheme = int(self._caps.disagg.integrity.scheme) if self._caps.HasField("disagg") else 0
         if scheme not in _VALID_INTEGRITY_SCHEMES:
             _fail_validation("disagg.handoff", "unsupported handoff integrity scheme", err_ho)
-        if scheme == cap_pb.INTEGRITY_SCHEME_NONE:
+        if require_unsigned or scheme == cap_pb.INTEGRITY_SCHEME_NONE:
             if mac or key_id:
                 _fail_validation("disagg.handoff", "handoff mac and key_id must be empty", err_ho)
             return
@@ -954,18 +1085,6 @@ class CapabilityCache:
             valid_keys = {str(k) for k in raw_keys if str(k).strip()}
             if key_id not in valid_keys:
                 _fail_validation("disagg.handoff", "handoff key_id is not accepted", err_ho)
-
-    def _validate_handoff_envelope(self, handoff: pb.disagg_pb2.SignedHandoff, style: int) -> None:
-        c = pb.common_pb2
-        err_ho = c.ERROR_CODE_HANDOFF_INVALID
-        scheme = int(self._caps.disagg.integrity.scheme) if self._caps.HasField("disagg") else 0
-        if scheme not in _VALID_INTEGRITY_SCHEMES:
-            _fail_validation("disagg.handoff", "unsupported handoff integrity scheme", err_ho)
-        if style == c.SCHEDULE_STYLE_GENERATION_FIRST:
-            if handoff.mac or handoff.key_id:
-                _fail_validation("disagg.handoff", "handoff mac and key_id must be empty", err_ho)
-            return
-        self._validate_mac_and_key_id(handoff.mac, handoff.key_id)
 
     def _validate_sampling(
         self, req: ProtoMessage, *, req_phase: int = pb.common_pb2.PHASE_AGGREGATED
@@ -1250,6 +1369,25 @@ class CapabilityCache:
                     code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
                     field="sched.subagent_affinity_id",
                 )
+            if req_phase != pb.common_pb2.PHASE_AGGREGATED:
+                if req_phase != pb.common_pb2.PHASE_CONTEXT_ONLY:
+                    _fail_validation(
+                        "sched.subagent_affinity_id",
+                        "sched.subagent_affinity_id is only supported on PHASE_CONTEXT_ONLY "
+                        "in disaggregated mode",
+                        pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG,
+                    )
+                if not sched.subagent_affinity_id.strip():
+                    _fail_validation(
+                        "sched.subagent_affinity_id",
+                        "sched.subagent_affinity_id must be non-empty",
+                    )
+                if not (sched.HasField("conversation_id") and sched.conversation_id.strip()):
+                    _fail_validation(
+                        "sched.conversation_id",
+                        "sched.subagent_affinity_id requires non-empty sched.conversation_id "
+                        "in disaggregated mode",
+                    )
         if sched.HasField("conversation_id"):
             if sc is None or not sc.conversation_id:
                 raise EngineValidationError(
@@ -1449,14 +1587,19 @@ def validate_server_role(caps: CapabilityCache | ProtoMessage, expected_role: st
     req_phase = _ROLE_TO_REQUIRED_PHASE.get(role_key)
     if req_phase is None:
         _fail_validation(None, f"Unsupported expected_role {expected_role!r}")
-    phases, tb, _, _, d = _disagg_view(_unwrap_caps(caps))
+    phases, tb, styles, _, d = _disagg_view(_unwrap_caps(caps))
     err: list[str] = []
     if req_phase not in phases:
         err.append(f"phases {sorted(phases)} mismatch role={role_key!r}")
-    if req_phase != pb.common_pb2.PHASE_AGGREGATED and not tb:
-        err.append(f"role={role_key!r} requires non-empty transfer_backend")
-    if req_phase != pb.common_pb2.PHASE_AGGREGATED and not (d and d.kv_layout.layout_fingerprint):
-        err.append(f"role={role_key!r} requires non-empty kv_layout.layout_fingerprint")
+    if req_phase != pb.common_pb2.PHASE_AGGREGATED:
+        if not tb:
+            err.append(f"role={role_key!r} requires non-empty transfer_backend")
+        if not (d and d.instance_id.strip()):
+            err.append(f"role={role_key!r} requires non-empty disagg.instance_id")
+        if not styles:
+            err.append(f"role={role_key!r} requires non-empty disagg.schedule_styles")
+        if not (d and d.kv_layout.layout_fingerprint):
+            err.append(f"role={role_key!r} requires non-empty kv_layout.layout_fingerprint")
     if req_phase == pb.common_pb2.PHASE_CONTEXT_ONLY and not (d and d.ctx_forces_single_token):
         err.append("role='context' requires ctx_forces_single_token=true")
     if (int_err := _parse_integrity(d)[2]) is not None:
