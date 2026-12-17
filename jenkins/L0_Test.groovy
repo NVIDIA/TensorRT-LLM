@@ -8342,12 +8342,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         stageInfraScope[key] = stageOpts.slurmDispatcher ? InfraFailure.SLURM : InfraFailure.K8S
         [key, {
         stage(key) {
-            def reuseStage = key in testFilter[REUSE_STAGE_LIST]
-            if (reuseStage && testFilter[CBTS_RESULT]?.scope == "coverage" && key.endsWith(CBTS_STAGE_SUFFIX)) {
-                echo "CBTS: Collect ${key} again because merged waives can change shard membership. Reuse individual test results."
-                reuseStage = false
-            }
-            if (reuseStage) {
+            if (key in testFilter[REUSE_STAGE_LIST]) {
                 stage("Skip - Reused") {
                     echo "Skip - Passed in the previous pipelines."
                 }

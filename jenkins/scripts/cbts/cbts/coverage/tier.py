@@ -36,7 +36,7 @@ from cbts.blocks import (
     served_stage_names,
     write_context_file,
 )
-from cbts.coverage.selection.dedup import deduplicate_gpu_entries, model_identities, read_waives
+from cbts.coverage.selection.dedup import deduplicate_gpu_entries, model_identities
 from cbts.coverage.selection.selector import (  # noqa: F401
     DEFAULT_NO_DATA_POLICY,
     NO_DATA_POLICIES,
@@ -195,8 +195,6 @@ def apply_coverage_tier(
     repo_root: Path,
     db: TouchDB,
     no_data_policy: str = DEFAULT_NO_DATA_POLICY,
-    *,
-    merged_waives: Path | None = None,
 ) -> tuple[CoverageTierResult | None, str]:
     """Return (narrowing, note); narrowing is None when the tier keeps the Tier-1 result."""
     residual, note = coverage_preflight(pr, pairs, handled)
@@ -243,7 +241,6 @@ def apply_coverage_tier(
             | cov.consumer_function_tests
             | cov.declaration_function_tests
         )
-        waive_ids, sources = read_waives(repo_root, merged_waives)
         duplicates, dedup = deduplicate_gpu_entries(
             projection,
             stages,
@@ -251,19 +248,17 @@ def apply_coverage_tier(
             tier2_entries,
             untrusted,
             models=model_identities(db) if projection and tier2_entries else {},
-            waive_ids=waive_ids,
         )
         for key, entries in duplicates.items():
             removed.setdefault(key, set()).update(entries)
         n_deduplicated = dedup["removed_cases"]
-        dedup.update(applied=True, waive_sources=sources)
+        dedup["applied"] = True
         # Only scalar fields may travel in the Jenkins testFilter parameter.
         dedup_summary = {
             "keep_ratio": dedup["keep_ratio"],
             "applied": True,
             "removed_cases": n_deduplicated,
             "unknown_model_entries": dedup["unknown_model_entries"],
-            "waived_entries": dedup["waived_entries"],
             "group_count": len(dedup["groups"]),
         }
     dropped = _empty_stages(stages, yaml_index, removed)

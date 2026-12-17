@@ -262,17 +262,6 @@ class InfraDryRunPipelineTest(unittest.TestCase):
             parser,
         )
 
-        self.assertNotIn("data.coverage_dedup", parser)
-
-    def test_cbts_selection_uses_merged_waives_without_a_separate_dedup_gate(self) -> None:
-        preparation = _function_body(L0_PARENT, "preparation", "launchReleaseCheck")
-        selection = _function_body(L0_PARENT, "getCbtsResult", "_cbtsMultiGpuLabelGateOpen")
-        self.assertLess(preparation.index("mergeWaiveList("), preparation.index("getCbtsResult("))
-        self.assertIn("targetBranchInfo.mergedWaives ?: false", preparation)
-        self.assertIn('--merged-waives "$WORKSPACE/waives.txt"', selection)
-        self.assertNotIn("gpu-dedup", selection)
-        self.assertNotIn("TEST_STAGE_LIST", selection)
-
     def test_cbts_pin_policy_is_owned_by_python(self) -> None:
         audit = _function_body(L0_PARENT, "_cbtsCoverageAudit", "_cbtsPrNumber")
 
@@ -280,18 +269,6 @@ class InfraDryRunPipelineTest(unittest.TestCase):
         self.assertIn("pinPlan.pin_upload_required", audit)
         self.assertIn("trtllm_utils.uploadArtifacts(", audit)
         self.assertNotIn("curl --noproxy", audit)
-
-    def test_coverage_shards_reuse_only_individual_test_results(self) -> None:
-        launch = _function_body(L0_TEST, "launchTestJobs", "launchTestJobsForImagesSanityCheck")
-        self.assertRegex(
-            launch,
-            r"def reuseStage = key in testFilter\[REUSE_STAGE_LIST\]\s*"
-            r'if \(reuseStage && testFilter\[CBTS_RESULT\]\?\.scope == "coverage"'
-            r" && key\.endsWith\(CBTS_STAGE_SUFFIX\)\) \{\s*"
-            r'echo "[^"]*"\s*reuseStage = false\s*\}\s*'
-            r'if \(reuseStage\) \{\s*stage\("Skip - Reused"\)',
-        )
-        self.assertIn("def stageNamePattern = getTestReuseStagePattern(stageName)", L0_TEST)
 
 
 if __name__ == "__main__":

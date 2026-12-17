@@ -2,14 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU regressions for GPU changed-function dedup and representative preservation."""
 
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 __extra_import_path__ = ["~/jenkins/scripts/cbts"]
 from cbts.blocks import Block, Stage
-from cbts.coverage.selection.dedup import deduplicate_gpu_entries, read_waives
+from cbts.coverage.selection.dedup import deduplicate_gpu_entries
 from cbts.coverage.selection.touch_db import db_key, stage_family
 
 pytestmark = pytest.mark.cpu_only
@@ -142,7 +141,7 @@ def test_half_of_each_group_rounds_up_with_a_one_entry_floor(size: int, kept: in
     assert removed.get(("gpu", 0), set()) == set(entries[kept:])
 
 
-def _select_group(entries: list[str], waived: set[str]) -> list[str]:
+def _select_group(entries: list[str]) -> list[str]:
     """Return the representatives of one group with a shared model and projection."""
     name = "H100-1"
     _, result = deduplicate_gpu_entries(
@@ -152,12 +151,11 @@ def _select_group(entries: list[str], waived: set[str]) -> list[str]:
         {("gpu", 0): set(entries)},
         set(),
         models={("H100", db_key(entry)): frozenset({_MODEL}) for entry in entries},
-        waive_ids=waived,
     )
     (group,) = result["groups"]
     assert group["group_size"] == len(entries)
     assert result["removed_cases"] == len(group["removed"])
-    assert set(group["removed"]) == set(entries) - waived - set(group["representatives"])
+    assert set(group["removed"]) == set(entries) - set(group["representatives"])
     return group["representatives"]
 
 
@@ -167,8 +165,7 @@ def test_pick_distinct_functions_before_more_parameters() -> None:
         for function in ("logits", "logprobs")
         for param in ("False", "True")
     ]
-    assert _select_group(entries[::-1], set()) == [entries[0], entries[3]]
-    assert _select_group(entries, {entries[0]}) == [entries[1], entries[3]]
+    assert _select_group(entries[::-1]) == [entries[0], entries[3]]
 
 
 def test_function_identity_keeps_file_and_class_and_ignores_parameter_syntax() -> None:
@@ -180,14 +177,13 @@ def test_function_identity_keeps_file_and_class_and_ignores_parameter_syntax() -
         "b.py::TestA::test_run[x]",
         "b.py::TestA::test_run[y]",
     ]
-    assert _select_group(entries, set()) == [entries[0], entries[3], entries[4]]
+    assert _select_group(entries) == [entries[0], entries[3], entries[4]]
 
 
-def test_waiving_a_duplicate_does_not_reduce_the_quota() -> None:
+def test_second_round_fills_the_odd_group_quota() -> None:
     entries = [f"x.py::test_a[{i}]" for i in range(3)] + ["x.py::test_b[0]", "x.py::test_b[1]"]
     expected = [entries[0], entries[4], entries[1]]
-    assert _select_group(entries, set()) == expected
-    assert _select_group(entries, {entries[2]}) == expected
+    assert _select_group(entries) == expected
 
 
 def test_different_and_composite_models_have_independent_quotas() -> None:
@@ -237,39 +233,6 @@ def test_shared_block_requires_models_in_every_served_family() -> None:
     )
     assert removed == {}
     assert result["unknown_model_entries"] == 2
-
-
-@pytest.mark.parametrize(
-    ("entry", "waive"),
-    [
-        ("a.py::test_a", "a.py::test_a"),
-        ("a.py::test_a[param]", "full:H100/a.py::test_a"),
-        ("unittest/pkg/ -m gpu", "unittest/pkg/a.py::test_one"),
-        ("a.py::test_a SKIP (bug)", "other.py"),
-    ],
-)
-def test_waived_entry_cannot_represent_or_replace_a_sibling(
-    tmp_path: Path, entry: str, waive: str
-) -> None:
-    path = tmp_path / "tests/integration/test_lists/waives.txt"
-    path.parent.mkdir(parents=True)
-    path.write_text(f"{waive} SKIP (bug)\n# z.py::test_z SKIP (comment)\n")
-    ids, sources = read_waives(tmp_path, None)
-    assert sources == ["checkout"]
-    name = "H100-1"
-    entries = [entry, "z.py::test_z"]
-    removed, result = deduplicate_gpu_entries(
-        {(_FILE, "load"): {f"{name}/{db_key(e)}" for e in entries}},
-        {name: Stage(name, "gpu", "x86", 1, 1)},
-        SimpleNamespace(blocks=[Block("gpu", 0, {}, entries)]),
-        {("gpu", 0): set(entries)},
-        set(),
-        models={("H100", db_key(e)): frozenset({_MODEL}) for e in entries},
-        waive_ids=ids,
-    )
-    assert not removed
-    assert result["waived_entries"] == 1
-    assert result["unknown_model_entries"] == 0
 
 
 def test_distinct_runtime_conditions_cannot_share_a_representative() -> None:

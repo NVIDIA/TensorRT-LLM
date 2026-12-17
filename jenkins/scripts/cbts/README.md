@@ -247,7 +247,7 @@ uses its baseline stage set.
 
 ## How it's invoked (CI)
 
-After Jenkins prepares the merged waive list, `getCbtsResult` calls `cbts.command main` on the L0_MergeRequest agent
+`getCbtsResult` calls `cbts.command main` on the L0_MergeRequest agent
 (via `PYTHONPATH=jenkins/scripts/cbts python3 -m cbts.command main ...`):
 
 1. `main --list-needed-diffs` → file patterns whose diffs Groovy must fetch
@@ -258,10 +258,9 @@ After Jenkins prepares the merged waive list, `getCbtsResult` calls `cbts.comman
    `ISOLATION`, `-k`, `-m` verbatim).
 
 3. For eligible residual files, Jenkins repeats the selection with
-   `--coverage-db-meta` and the available `--coverage-db`. It passes
-   `--merged-waives "$WORKSPACE/waives.txt"` when the merge succeeds. The
-   selector also reads the checkout waive list. Local replays and Jenkins
-   apply the same GPU deduplication when generating the Tier 2 test DB.
+   `--coverage-db-meta` and the available `--coverage-db`. Tier 2 deduplicates
+   eligible GPU entries when it writes the test DB. Tier 1 selections stay
+   outside the groups and do not count toward the quota.
 
 The console and the dry-run summary show `coverage_dedup`. Its `groups` list
 identifies the representatives and the entries removed from the generated
@@ -347,9 +346,6 @@ sbatch execution.
 
 `cbtsResizeSplits` adds `-cbts` to each narrowed stage name.
 The suffix separates whole-stage reuse for narrowed and full stages.
-Jenkins never reuses a whole `-cbts` stage for a Tier 2 coverage decision.
-The merged waive list can change the tests in each shard between runs of the same commit.
-A retry repeats setup and collection for these shards.
 `reusePassedTestResults` shares individual passing results across sibling shards, including their narrowed and full variants.
 
 ## Adding a new rule

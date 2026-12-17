@@ -199,7 +199,12 @@ def test_dedup_only_removes_tier2_only_hits(
     assert result.removed == ({("gpu", 0): {b}} if tier1_mode == "filtered" else {})
     assert result.detail["dedup"]["removed_cases"] == (1 if tier1_mode == "filtered" else 0)
     if tier1_mode == "filtered":
-        assert result.coverage_dedup["groups"][0]["representatives"] == [a]
+        (group,) = result.coverage_dedup["groups"]
+        assert group["group_size"] == 2
+        assert group["representatives"] == [a]
+        assert group["removed"] == [b]
+    else:
+        assert not result.coverage_dedup["groups"]
 
 
 def test_single_node_multi_gpu_selection(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -331,11 +336,9 @@ def test_main_does_not_force_dropped_multi_gpu_back_to_baseline(
     assert decision["enable_multi_gpu"] is False
 
 
-@pytest.mark.parametrize("merged", [False, True])
 def test_main_deduplicates_by_default_and_preserves_declaration_evidence(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    merged: bool,
 ) -> None:
     stage = "H100-1"
     entries = ["x.py::test_a", "x.py::test_b", "x.py::test_c", "x.py::test_d"]
@@ -345,11 +348,6 @@ def test_main_deduplicates_by_default_and_preserves_declaration_evidence(
     (test_db / "l0_gpu.yml").write_text(yaml.safe_dump({"l0_gpu": [{"tests": entries}]}))
     groovy = tmp_path / "test.groovy"
     groovy.touch()
-    repo_waives = tmp_path / "tests/integration/test_lists/waives.txt"
-    repo_waives.parent.mkdir(parents=True)
-    repo_waives.write_text(f"{d} SKIP (bug)\n")
-    merged_path = tmp_path / "merged.txt"
-    merged_path.write_text(f"full:H100/{a} SKIP (new bug)\n")
     config, helper = "tensorrt_llm/config.py", "tensorrt_llm/helper.py"
     inputs = tmp_path / "input.json"
     inputs.write_text(json.dumps({"changed_files": [config, helper]}))
@@ -395,8 +393,6 @@ def test_main_deduplicates_by_default_and_preserves_declaration_evidence(
         "--coverage-db",
         "test.sqlite",
     ]
-    if merged:
-        args.extend(["--merged-waives", str(merged_path)])
     output = CliRunner().invoke(main_module.main, args)
     assert output.exit_code == 0, output.output
     decision = json.loads(output.stdout)
@@ -406,17 +402,22 @@ def test_main_deduplicates_by_default_and_preserves_declaration_evidence(
     assert "coverage_dedup" in output.stderr
     assert all(not isinstance(v, (list, dict)) for v in summary.values())
     assert record["applied"] is True
-    assert record["waive_sources"] == (["checkout", "merged"] if merged else ["checkout"])
-    assert record["waived_entries"] == (2 if merged else 1)
-    assert summary["removed_cases"] == record["removed_cases"] == (0 if merged else 1)
-    if merged:
-        assert not record["groups"]
-        assert not decision["test_db_dir_override"]
-    else:
-        (group,) = record["groups"]
-        assert group["representatives"] == [a]
-        assert group["removed"] == [b]
+    assert summary["removed_cases"] == record["removed_cases"] == 2
+    groups = {tuple(group["functions"]): group for group in record["groups"]}
+    mixed = groups[(f"{config}::Config", f"{helper}::f")]
+    direct = groups[(f"{helper}::f",)]
+    for group, kept, removed in [(mixed, a, b), (direct, c, d)]:
         assert group["group_size"] == 2
-        assert group["functions"] == [f"{config}::Config", f"{helper}::f"]
-        rendered = yaml.safe_load((tmp_path / "cbts_test_db/l0_gpu.yml").read_text())
-        assert rendered["l0_gpu"][0]["tests"] == [a, c, d]
+        assert group["representatives"] == [kept]
+        assert group["removed"] == [removed]
+    rendered = yaml.safe_load((tmp_path / "cbts_test_db/l0_gpu.yml").read_text())
+    assert rendered["l0_gpu"][0]["tests"] == [a, c]
+
+    # Changes to the runner's skip list must not change the Tier-2 selection.
+    waives = tmp_path / "tests/integration/test_lists/waives.txt"
+    waives.parent.mkdir(parents=True)
+    waives.write_text(f"full:H100/{a} SKIP (bug)\n{d} SKIP (bug)\n")
+    retry = CliRunner().invoke(main_module.main, args)
+    assert retry.exit_code == 0, retry.output
+    assert json.loads(retry.stdout)["coverage_dedup"] == record
+    assert yaml.safe_load((tmp_path / "cbts_test_db/l0_gpu.yml").read_text()) == rendered

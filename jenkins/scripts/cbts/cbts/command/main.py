@@ -448,11 +448,6 @@ def _load_pr_inputs(input_json_path: Path, repo_root: Path) -> PRInputs:
     "--coverage-db is. Its topology and compatibility metadata are recorded.",
 )
 @click.option(
-    "--merged-waives",
-    type=click.Path(exists=True, dir_okay=False, path_type=Path),
-    help="Additional merged SKIP list used by the test runner.",
-)
-@click.option(
     "--no-data-policy",
     type=click.Choice(NO_DATA_POLICIES),
     default=DEFAULT_NO_DATA_POLICY,
@@ -470,7 +465,6 @@ def main(
     coverage_db,
     coverage_db_meta,
     no_data_policy,
-    merged_waives,
 ):
     """CBTS — Change-Based Testing Selection for TRT-LLM CI."""
     args = _Args(
@@ -482,7 +476,6 @@ def main(
         coverage_db=coverage_db,
         coverage_db_meta=coverage_db_meta,
         no_data_policy=no_data_policy,
-        merged_waives=merged_waives,
     )
     sys.exit(_run(args))
 
@@ -497,7 +490,6 @@ class _Args:
     coverage_db: Optional[str]
     coverage_db_meta: Optional[str]
     no_data_policy: str
-    merged_waives: Path | None = None
 
 
 def _run(args: _Args) -> int:
@@ -580,7 +572,6 @@ def _run(args: _Args) -> int:
                 repo_root,
                 db,
                 no_data_policy=args.no_data_policy,
-                merged_waives=args.merged_waives,
             )
         except Exception as e:  # noqa: BLE001 — CBTS must never break CI
             note = f"coverage tier errored: {e}"
