@@ -112,7 +112,19 @@ h = get_meta_hash(get_artifact(f'{p}/checksums.txt', CheckSumHash.TRTLLM_GEN_FMH
 assert get_artifact(f'{p}/include/flashInferMetaInfo.h', h)
 print(';'.join([os.path.dirname(flashinfer.__file__), str(env.FLASHINFER_CUBIN_DIR / p / 'include'), p, h]))"
     OUTPUT_VARIABLE MINIMAX_M3_FLASHINFER
-    OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_VARIABLE MINIMAX_M3_FLASHINFER_ERROR
+    RESULT_VARIABLE MINIMAX_M3_FLASHINFER_RESULT)
+  if(NOT MINIMAX_M3_FLASHINFER_RESULT EQUAL 0)
+    message(
+      FATAL_ERROR
+        "minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep compiles its drafter "
+        "decode against the installed flashinfer-python (the version in "
+        "requirements.txt) and its trtllm-gen FMHA meta info, which "
+        "${Python3_EXECUTABLE} could not provide. Install that flashinfer-python "
+        "with its cubin artifacts, or leave the target out with "
+        "TRTLLM_MODELING_V2_TARGETS.\n${MINIMAX_M3_FLASHINFER_ERROR}")
+  endif()
   list(GET MINIMAX_M3_FLASHINFER 0 MINIMAX_M3_FLASHINFER_DIR)
   list(GET MINIMAX_M3_FLASHINFER 1 MINIMAX_M3_FLASHINFER_META_INCLUDE)
   list(GET MINIMAX_M3_FLASHINFER 2 MINIMAX_M3_FLASHINFER_CUBIN_PATH)
