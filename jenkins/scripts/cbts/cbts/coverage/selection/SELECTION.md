@@ -304,11 +304,8 @@ Caller bounds, file bounds, imported targets, external references and
 non-production dependencies protect an entry even when it also runs a
 changed production function.
 
-The selector reads the checkout waive list and any merged list that Jenkins supplies.
-It protects entries with an inline `SKIP` or a matching waive.
-A waive matches the target, a parent or a child. The check ignores GPU prefixes and pytest options.
-The selector calculates the quota before it excludes waived entries from representative selection.
-When too few runnable entries remain, the selector keeps all of them.
+Only GPU entries selected exclusively by Tier 2 can enter a group.
+Tier 1 entries cannot fill a group's quota, even when coverage also selects them.
 
 For each remaining entry, the selector combines shard observations within
 the stage family. It builds the projection from changed functions and
@@ -332,10 +329,10 @@ class set, projection and block conditions. The condition check prevents
 a representative for one runtime environment from replacing an entry for
 another. The quota is `ceil(group_size * 0.5)`. A group of seven has four slots.
 
-Within a group, each pytest function gets one runnable entry per round until the selector fills the quota.
+Within a group, each pytest function gets one entry per round until the selector fills the quota.
 The function identity includes the file path, class names and function name.
 It excludes parameter IDs, pytest options and test-list directives.
-For entries that select a file or directory, the selector uses the target path.
+For entries that select a class, file or directory, the selector uses the full target.
 For example, `a.py::TestA::test_run[x]` and `a.py::TestA::test_run[y]` share an identity.
 The same method in `TestB` has a different identity.
 If the group has more functions than slots, some functions can have no representative.
@@ -343,22 +340,17 @@ If the group has more functions than slots, some functions can have no represent
 The selector sorts entries by raw test string, YAML context and block index.
 It visits functions in order of their first entry.
 Function number `i` starts at parameter index `i % variant_count`, counting from zero.
-The selector skips waived entries and wraps around the list.
 It protects all representatives across families before it removes any duplicate from a shared block.
 
 Tier 2 applies GPU deduplication automatically. The console, decision JSON
-and dry-run summary show the `coverage_dedup` record, including waive
-sources, representatives and removed entries. The quota applies to the
+and dry-run summary show the `coverage_dedup` record, including
+representatives and removed entries. The quota applies to the
 family before Jenkins intersects the selection with any requested shards.
 A run limited to specific shards can omit a group's representatives.
 `coverage selection explain` shows impact before deduplication.
 
-Each retry can receive different merged waives for the same commit.
-Jenkins repeats setup and collection for coverage `-cbts` shards because their membership can change.
-It reuses individual passing test results across shards.
-Removing a waive can make a different entry eligible and displace a previous representative.
-The selector has no history of previous failures.
-A waive refresh during a run can also change which tests execute.
+The quota counts selected YAML entries. Deduplication does not read waive lists or evaluate skip directives.
+The runner can skip a selected representative, including the only representative of a group.
 
 Matching projections do not guarantee equal branch, input, assertion or
 fault coverage. The policy uses the changed functions and their consumers.
