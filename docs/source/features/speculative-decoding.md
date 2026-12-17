@@ -208,6 +208,19 @@ startup or at load time with an error that names it. Only plain DFlash drafts
 can differ in width from the target. DFlash 2, LiLiCorr, DSpark and Laguna
 drafts reject such a config.
 
+On one GPU, the drafter of a narrower draft can fold `output_adapter` into a
+copy of the target's LM head. The fold applies when the LM head is a dense
+BF16 head without a bias and `output_adapter` is BF16. The copy holds the
+product of the two weights, with shape `[vocab_size, hidden_size]`. The draft
+logits then come from one GEMM, which reads `hidden_size` values for each
+vocabulary entry instead of `target_hidden_size`. The copy uses
+`vocab_size * hidden_size` more BF16 values, for example about 620 MB for a
+Qwen3-8B target and a draft with `hidden_size` 2048. Folding changes the BF16
+rounding of the draft logits, so it can change the draft tokens. The target
+still verifies each draft token. The output is not guaranteed to be identical
+to the output without the fold. Set `TRTLLM_DFLASH_FOLD_LM_HEAD=0` to keep
+the two GEMMs. In other configurations, the drafter always keeps them.
+
 #### DFlash draft KV cache
 
 With `attention_backend="TRTLLM"`, TRTLLM target attention, and the default
