@@ -187,7 +187,9 @@ class CUDAGraphRunner:
     ) -> None:
         """Register CE scratch handoff and optional per-exchange capture accounting."""
         if self.graphs:
-            raise RuntimeError("CUDA graph CE replay hooks must be registered before graph capture.")
+            raise RuntimeError(
+                "CUDA graph CE replay hooks must be registered before graph capture."
+            )
         self._ce_replay_hook = hook
         self._ce_use_counts = use_counts
 
