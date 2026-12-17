@@ -407,7 +407,8 @@ class PlpQuantAttentionConfig(BaseQuantAttentionConfig):
     Full attention on Q, K and V quantized inside the call. nvfp4 stores every Q and K row as
     two NVFP4 blocks, the second correcting the rounding error of the first, and computes the
     scores in one product of twice the width. fp8 stores rotated Q and K as 8-bit codes, or as
-    6-bit codes on large calls. V is fp8. A call the kernels do not take raises an error.
+    6-bit codes on large calls. V is fp8. A call with an attention mask or a key padding mask
+    and a layer of another head dimension run unquantized.
     """
 
     algorithm: Literal["plp_attention"] = Field(

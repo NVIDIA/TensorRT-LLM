@@ -793,7 +793,7 @@
     },
     "PlpQuantAttentionConfig": {
       "additionalProperties": false,
-      "description": "PLP attention recipe of the CUTEDSL backend (``algorithm: plp_attention``).\n\nFull attention on Q, K and V quantized inside the call. nvfp4 stores every Q and K row as\ntwo NVFP4 blocks, the second correcting the rounding error of the first, and computes the\nscores in one product of twice the width. fp8 stores rotated Q and K as 8-bit codes, or as\n6-bit codes on large calls. V is fp8. A call the kernels do not take raises an error.",
+      "description": "PLP attention recipe of the CUTEDSL backend (``algorithm: plp_attention``).\n\nFull attention on Q, K and V quantized inside the call. nvfp4 stores every Q and K row as\ntwo NVFP4 blocks, the second correcting the rounding error of the first, and computes the\nscores in one product of twice the width. fp8 stores rotated Q and K as 8-bit codes, or as\n6-bit codes on large calls. V is fp8. A call with an attention mask or a key padding mask\nand a layer of another head dimension run unquantized.",
       "properties": {
         "algorithm": {
           "const": "plp_attention",

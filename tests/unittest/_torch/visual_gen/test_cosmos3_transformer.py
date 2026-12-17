@@ -23,8 +23,8 @@ import pytest
 import torch
 from utils.llm_data import get_checkpoint
 
+from tensorrt_llm._torch.attention.backends.interface import PredefinedAttentionMask
 from tensorrt_llm._torch.modules.linear import Linear
-from tensorrt_llm._torch.visual_gen.attention.backends import CuTeDSLAttention
 from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl import PlpAttention
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig, DiffusionPipelineConfig
 from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plp import fp8 as plp_fp8
@@ -774,8 +774,8 @@ class TestCosmos3TransformerCheckpoint:
 @pytest.mark.integration
 class TestCosmos3PlpAttention:
     """PLP attention reaches Cosmos3 through ``attention_config`` alone: the generation tower
-    runs on its kernels, and the causal attention of the understanding tower, which the recipe
-    excludes, on the dense CUTEDSL kernels."""
+    runs on its kernels, and the causal attention of the understanding tower, which they do
+    not take, on the dense CUTEDSL kernels."""
 
     @pytest.fixture(autouse=True)
     def _require_plp_kernels(self):
@@ -787,7 +787,7 @@ class TestCosmos3PlpAttention:
     @pytest.mark.high_cuda_memory
     @pytest.mark.parametrize("qk_dtype", ["nvfp4", "fp8"])
     def test_generation_attention_runs_on_plp(self, qk_dtype, monkeypatch):
-        recipe = PlpQuantAttentionConfig(qk_dtype=qk_dtype, ignore=["*.self_attn"])
+        recipe = PlpQuantAttentionConfig(qk_dtype=qk_dtype)
         model_config = _load_model_config(
             _require_checkpoint(),
             attention_config=AttentionConfig(backend="CUTEDSL", quant_attention_config=recipe),
@@ -795,9 +795,18 @@ class TestCosmos3PlpAttention:
         cfg = model_config.pretrained_config
         model = _build_random_weight_model(model_config)
         assert all(type(layer.cross_attention.attn) is PlpAttention for layer in model.gen_layers)
-        assert all(
-            type(layer.self_attn.attn) is CuTeDSLAttention for layer in model.language_model.layers
-        )
+        text_layers = [layer.self_attn.attn for layer in model.language_model.layers]
+        assert all(type(attn) is PlpAttention for attn in text_layers)
+        # The causal calls of the understanding tower, recorded on the dense CUTEDSL backend.
+        delegated = []
+        for attn in text_layers:
+            dense_forward = attn._dense.forward
+
+            def recording_dense(q, k, v, _forward=dense_forward, **kwargs):
+                delegated.append(kwargs["attention_mask"])
+                return _forward(q, k, v, **kwargs)
+
+            monkeypatch.setattr(attn._dense, "forward", recording_dense)
 
         # The first launcher of a generation attention call, recorded with its Q and K shapes.
         kernels, name = (
@@ -828,6 +837,7 @@ class TestCosmos3PlpAttention:
         _assert_finite_output(out.video, hs.shape)
         # One call per generation layer: the generated tokens attend the text and themselves.
         assert len(launched) == len(model.gen_layers)
+        assert delegated == [PredefinedAttentionMask.CAUSAL] * len(text_layers)
         assert len(set(launched)) == 1
         (batch, queries, heads, head_dim), (_, keys, _, _) = launched[0]
         assert (batch, heads, head_dim) == (1, cfg.num_attention_heads, cfg.head_dim)

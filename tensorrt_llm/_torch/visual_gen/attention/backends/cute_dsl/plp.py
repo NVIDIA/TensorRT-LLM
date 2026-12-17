@@ -16,20 +16,27 @@
 
 The CuTe DSL kernels take contiguous BF16 Q [B, S_q, H, 128] and K/V [B, S_k, H_kv, 128] and
 quantize them inside the call. The backend hands them the tensors of the call as they are and
-allocates the output. A layer or a call the kernels do not take raises an error: the backend
-neither copies or casts an operand nor runs a call on another backend.
+allocates the output; it neither copies nor casts an operand.
+
+A call the kernels do not take runs unquantized on another backend. A call with an attention
+mask, and every call of a layer with another head dimension, runs on the dense CUTEDSL
+kernels. A call with a key padding mask runs on VANILLA, which honours the mask.
 """
 
 import torch
 
+from tensorrt_llm.logger import logger
 from tensorrt_llm.visual_gen.args import PlpQuantAttentionConfig
 
 from .....attention.backends.interface import PredefinedAttentionMask
 from ..interface import AttentionBackend, AttentionTensorLayout
+from ..vanilla import VanillaAttention
+from .fmha import CuTeDSLAttention
 
 
 class PlpAttention(AttentionBackend):
-    """Run full attention on the PLP kernels of the configured Q/K format."""
+    """Run full attention on the PLP kernels of the configured Q/K format and delegate the
+    calls they do not take to the dense CUTEDSL kernels or to VANILLA."""
 
     def __init__(
         self,
@@ -58,16 +65,18 @@ class PlpAttention(AttentionBackend):
         else:
             from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plp import fp8 as kernels
         num_kv_heads = num_kv_heads or num_heads
-        if head_dim != kernels.HEAD_DIM:
-            raise ValueError(
-                f"PLP attention kernels take head dimension {kernels.HEAD_DIM}, got {head_dim} "
-                f"in layer {layer_idx}; exclude the layer with quant_attention_config.ignore."
-            )
         if num_heads % num_kv_heads:
             raise ValueError(
-                f"PLP attention kernels take a number of query heads that is a multiple of the "
-                f"K/V heads, got {num_heads} and {num_kv_heads} in layer {layer_idx}; exclude "
-                "the layer with quant_attention_config.ignore."
+                "Attention takes a number of query heads that is a multiple of the K/V heads, "
+                f"got {num_heads} and {num_kv_heads} in layer {layer_idx}."
+            )
+        self._has_kernel_head_dim = head_dim == kernels.HEAD_DIM
+        if not self._has_kernel_head_dim:
+            logger.warning_once(
+                f"PLP attention runs the attention layers with head_dim {head_dim} unquantized "
+                f"on the dense CUTEDSL kernels (first seen in layer {layer_idx}); its kernels "
+                f"take head_dim {kernels.HEAD_DIM}.",
+                key=f"plp_attention_head_dim_{head_dim}",
             )
         self.layer_idx = layer_idx
         self.num_heads = num_heads
@@ -76,6 +85,21 @@ class PlpAttention(AttentionBackend):
         self.dtype = dtype
         self.quant_attention_config = quant_attention_config
         self._kernels = kernels
+        self._noted_unquantized = False
+        self._dense = CuTeDSLAttention(
+            layer_idx=layer_idx,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            num_kv_heads=num_kv_heads,
+            dtype=dtype,
+        )
+        self._vanilla = VanillaAttention(
+            layer_idx=layer_idx,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            num_kv_heads=num_kv_heads,
+            dtype=dtype,
+        )
 
     def forward(
         self,
@@ -86,25 +110,41 @@ class PlpAttention(AttentionBackend):
         attention_mask: PredefinedAttentionMask = PredefinedAttentionMask.FULL,
         **kwargs,
     ) -> torch.Tensor:
-        """Return the full attention of Q [B, S_q, H, D] over K and V [B, S_k, H_kv, D], BF16 in
-        the shape of Q. Q, K and V are contiguous BF16 tensors on one CUDA device.
+        """Return the attention of Q [B, S_q, H, D] over K and V [B, S_k, H_kv, D] in the
+        shape of Q.
+
+        Full attention on contiguous BF16 Q, K and V of one CUDA device runs on the PLP
+        kernels and returns BF16. A call with an attention mask or a key padding mask, and
+        every call of a layer whose head dimension the kernels do not take, runs unquantized
+        on another backend.
 
         Raises:
-            ValueError: for a mask other than FULL, a key padding mask, a valid sequence length
-                or a K/V cache plan, and for operands the kernels do not take.
+            ValueError: for a valid sequence length or a K/V cache plan, and for operands of a
+                full attention call that the kernels do not take.
         """
-        if attention_mask != PredefinedAttentionMask.FULL:
-            raise ValueError(
-                f"PLP attention computes full attention only, got attention_mask="
-                f"{attention_mask!r} in layer {self.layer_idx}; exclude the layer with "
-                "quant_attention_config.ignore."
-            )
-        for name in ("key_padding_mask", "valid_seq_len", "kv"):
+        for name in ("valid_seq_len", "kv"):
             if kwargs.get(name) is not None:
                 raise ValueError(
-                    f"PLP attention attends every key of a call and takes no {name} (layer "
-                    f"{self.layer_idx})."
+                    f"PLP attention takes no {name} (layer {self.layer_idx}), and neither does "
+                    "a backend it delegates to."
                 )
+        if kwargs.get("key_padding_mask") is not None:
+            if not self._noted_unquantized:
+                self._note_unquantized("a key padding mask", "VANILLA")
+            # VANILLA takes [B, H, S, D].
+            return self._vanilla.forward(
+                q.transpose(1, 2),
+                k.transpose(1, 2),
+                v.transpose(1, 2),
+                attention_mask=attention_mask,
+                **kwargs,
+            ).transpose(1, 2)
+        if not self._has_kernel_head_dim:
+            return self._dense.forward(q, k, v, attention_mask=attention_mask, **kwargs)
+        if attention_mask != PredefinedAttentionMask.FULL:
+            if not self._noted_unquantized:
+                self._note_unquantized("an attention mask", "the dense CUTEDSL kernels")
+            return self._dense.forward(q, k, v, attention_mask=attention_mask, **kwargs)
         kernels = self._kernels
         out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
         if self._nvfp4:
@@ -112,6 +152,16 @@ class PlpAttention(AttentionBackend):
         else:
             kernels.cute_dsl_fmha_plp_fp8_fwd(q, k, v, out)
         return out
+
+    @torch.compiler.disable
+    def _note_unquantized(self, reason: str, backend: str) -> None:
+        self._noted_unquantized = True
+        logger.warning_once(
+            f"PLP attention runs attention unquantized on {backend} because of {reason} (first "
+            f"seen in layer {self.layer_idx}); its kernels compute full attention without a "
+            "mask.",
+            key=f"plp_attention_unquantized_{reason}",
+        )
 
     @property
     def preferred_layout(self) -> AttentionTensorLayout:
