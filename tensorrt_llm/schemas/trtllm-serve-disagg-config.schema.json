@@ -2782,7 +2782,8 @@
               "checkpoint_format": {
                 "enum": [
                   "HF",
-                  "beam_nvfp4"
+                  "beam_nvfp4",
+                  null
                 ]
               },
               "kv_cache_config": {
@@ -13022,7 +13023,8 @@
           "checkpoint_format": {
             "enum": [
               "HF",
-              "beam_nvfp4"
+              "beam_nvfp4",
+              null
             ]
           },
           "kv_cache_config": {
