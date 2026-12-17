@@ -846,6 +846,8 @@ class Cosmos3CrossAttention(Attention):
                 qkv_mode=QKVMode.SEPARATE_QKV if static_fp8 else QKVMode.FUSE_QKV,
                 # Q, K and V project the generated tokens; forward prepends the text K/V afterwards
                 separate_qkv_is_self_attention=True,
+                # Bidirectional generation prepends the understanding K/V after projection.
+                fused_qkv_is_cross_attention=not is_sim,
                 qk_norm=False,
                 qk_norm_mode="per_head",
                 bias=False,

@@ -14,6 +14,7 @@ Run with:
 import os
 from types import SimpleNamespace
 from typing import Callable, Tuple
+from unittest.mock import patch
 
 os.environ["TLLM_DISABLE_MPI"] = "1"
 os.environ["TRTLLM_DISABLE_COSMOS3_GUARDRAILS"] = "1"
@@ -26,6 +27,7 @@ from tensorrt_llm._torch.visual_gen.config import (
     AttentionConfig,
     DiffusionModelConfig,
     TorchCompileConfig,
+    create_attention_metadata_state,
 )
 from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.deco_attention import target
 from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
@@ -195,6 +197,44 @@ def test_cosmos3_cross_attention_backend_resolution(backend, mapping, expected, 
             _resolve_cosmos3_cross_attention_backend(backend, mapping, recipe)
     else:
         assert _resolve_cosmos3_cross_attention_backend(backend, mapping, recipe) == expected
+
+
+def test_cosmos3_deco_cross_attention(require_deco_kernels):
+    """A fused generation projection still attends to a separate text prefix."""
+    device = require_deco_kernels()
+    if target.kernel_family() == "sm120":
+        pytest.skip("Cosmos3 with DeCo-Attention is not supported on SM120")
+
+    from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl import DeCoAttention
+    from tensorrt_llm._torch.visual_gen.attention.backends.vanilla import VanillaAttention
+    from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell import deco_attention
+
+    config = _make_model_config(_COSMOS3_FA4_CONFIG, backend="CUTEDSL")
+    config.attention = AttentionConfig(
+        backend="CUTEDSL", quant_attention_config=DeCoQuantAttentionConfig(ignore_steps=[0])
+    )
+    config.attention_metadata_state = create_attention_metadata_state()
+    layer = Cosmos3CrossAttention(1024, 8, 4, 128, config, QWEN3_RECIPE)
+    assert isinstance(layer.attn, DeCoAttention)
+    assert layer.attn.is_cross_attention
+
+    # The first sample has no text. Its padded text rows must never enter attention.
+    gen = torch.Generator(device=device).manual_seed(SEED_INPUT)
+    q, k, v, kt, vt = (
+        torch.randn(2, s, h, 128, dtype=torch.bfloat16, device=device, generator=gen)
+        for s, h in ((2048, 8), (2048, 4), (2048, 4), (16, 4), (16, 4))
+    )
+    kt[0].fill_(float("nan"))
+    vt[0].fill_(float("nan"))
+    inputs = (q, k, v, kt, vt, [0, 16], None)
+    with patch.object(deco_attention, "prepare", wraps=deco_attention.prepare) as prepare:
+        output = layer._forward_with_text_prefixes(*inputs)
+        config.attention_metadata_state["attention_quant_ignored"] = True
+        assert isinstance(layer.attn, VanillaAttention)
+        ref = layer._forward_with_text_prefixes(*inputs).float()
+    lengths = [(call.args[0].shape[1], call.args[1].shape[1]) for call in prepare.call_args_list]
+    assert lengths == [(2048, 2048), (2048, 2064)]
+    assert (output.float() - ref).norm() < 0.5 * ref.norm()
 
 
 @pytest.mark.parametrize("ulysses_size", [1, 2])

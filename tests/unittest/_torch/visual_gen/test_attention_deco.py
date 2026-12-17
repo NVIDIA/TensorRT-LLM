@@ -56,6 +56,7 @@ V_DTYPES = ("fp8", "nvfp4")
 # Sequence lengths that no other forward of the process uses, one per request.
 _UNSEEN_LENGTHS = itertools.count(2001)
 MIN_SEQ_LEN = deco_backend.MIN_SEQ_LEN
+MIN_CROSS_SEQ_LEN = deco_backend.MIN_CROSS_SEQ_LEN
 
 
 @pytest.fixture
@@ -92,9 +93,9 @@ def kernel_inputs(monkeypatch: pytest.MonkeyPatch) -> list:
 
 @pytest.fixture(autouse=True)
 def _kernels_serve_short_calls(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The tests run the kernels on short sequences; ``test_deco_delegates_short_calls`` puts
-    the backend's limit back."""
+    """Allow small kernel inputs except in tests that restore the dispatch thresholds."""
     monkeypatch.setattr(deco_backend, "MIN_SEQ_LEN", 1)
+    monkeypatch.setattr(deco_backend, "MIN_CROSS_SEQ_LEN", 1)
 
 
 def _backend(num_heads: int, recipe: DeCoQuantAttentionConfig) -> DeCoAttention:
@@ -340,15 +341,44 @@ def test_deco_selection(deco_recipe) -> None:
     assert get_padding_support(config("CUTEDSL", deco_recipe())) == (True, False, True)
 
 
-def test_deco_cross_attention_layers_run_on_vanilla(require_deco_kernels, deco_recipe) -> None:
-    """The Attention module builds a cross-attention layer on VANILLA under a DeCo-Attention
-    recipe, with separate or fused K and V projections, even when the two sequences are the
-    same length. Layers marked as self-attention use the DeCo backend."""
+@pytest.mark.cpu_only
+def test_deco_cross_bf16_backend(deco_recipe) -> None:
+    """Only a DeCo cross-attention layer needs VANILLA when it skips quantization."""
+    from tensorrt_llm._torch.visual_gen.attention.backends.vanilla import VanillaAttention
+
+    for recipe, cross, expected in (
+        (deco_recipe(), True, VanillaAttention),
+        (deco_recipe(), False, CuTeDSLAttention),
+        (QuantAttentionConfig(qk_dtype="nvfp4"), True, CuTeDSLAttention),
+        (None, True, CuTeDSLAttention),
+    ):
+        config = AttentionConfig.model_construct(backend="CUTEDSL", quant_attention_config=recipe)
+        backend = create_attention(
+            backend="CUTEDSL",
+            layer_idx=0,
+            num_heads=2,
+            head_dim=HEAD_DIM,
+            attention_config=config,
+            is_cross_attention=cross,
+            skip_quantization=True,
+        )
+        assert type(backend) is expected
+        if isinstance(backend, CuTeDSLAttention):
+            assert backend.quant_attention_config is None
+        assert config.quant_attention_config is recipe
+
+
+def test_deco_cross_attention_layers(
+    require_deco_kernels, deco_recipe, kernel_inputs: list
+) -> None:
+    """Both projections use DeCo. Masked calls and ignored steps keep the exact key mask."""
     from types import SimpleNamespace
 
     from tensorrt_llm._torch.visual_gen.attention.attention import Attention, QKVMode
-    from tensorrt_llm._torch.visual_gen.attention.backends import VanillaAttention
-    from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+    from tensorrt_llm._torch.visual_gen.config import (
+        DiffusionModelConfig,
+        create_attention_metadata_state,
+    )
 
     device = require_deco_kernels()
     num_heads, hidden_size = 2, 2 * HEAD_DIM
@@ -356,20 +386,35 @@ def test_deco_cross_attention_layers_run_on_vanilla(require_deco_kernels, deco_r
         pretrained_config=SimpleNamespace(
             hidden_size=hidden_size, num_attention_heads=num_heads, attention_head_dim=HEAD_DIM
         ),
-        attention=AttentionConfig(backend="CUTEDSL", quant_attention_config=deco_recipe()),
+        attention=AttentionConfig(
+            backend="CUTEDSL", quant_attention_config=deco_recipe(ignore_steps=[0])
+        ),
+        attention_metadata_state=create_attention_metadata_state(),
         skip_create_weights_in_init=True,
     )
+    assert config.attention_metadata_state is not None
 
-    q, k, v = _random_qkv(1, 32, num_heads, device)
-    key_mask = (torch.arange(32, device=device) % 3 != 0)[None]
+    q, k, v = _random_qkv(1, 256, num_heads, device, q_scale=4.0)
+    key_mask = (torch.arange(256, device=device) % 3 != 0)[None]
+    query_tags = (torch.arange(256, device=device) % 5 == 0).int()
     reference = _sdpa(q, k, v, attn_mask=key_mask[:, None, None, :]).flatten(2)
     for cross in (
         Attention(hidden_size, num_heads, qkv_mode=QKVMode.SEPARATE_QKV, config=config),
         Attention(hidden_size, num_heads, qkv_mode=QKVMode.FUSE_KV, config=config),
     ):
-        assert type(cross.attn) is VanillaAttention
-        out = cross._attn_impl(q.flatten(2), k.flatten(2), v.flatten(2), key_padding_mask=key_mask)
-        assert _relative_error(out, reference) < 2e-2
+        assert type(cross.attn) is DeCoAttention
+        kernel_inputs.clear()
+        assert cross.attn.is_cross_attention
+        inputs = q.flatten(2), k.flatten(2), v.flatten(2)
+        out = cross._attn_impl(*inputs, token_tags=query_tags)
+        _assert_follows_the_scores(out.view_as(q), q, k, v)
+        # Excluding a step bypasses DeCo. Both paths must preserve holes in the mask.
+        for ignored in (False, True):
+            config.attention_metadata_state["attention_quant_ignored"] = ignored
+            out = cross._attn_impl(*inputs, key_padding_mask=key_mask)
+            assert _relative_error(out, reference) < 2e-2
+        config.attention_metadata_state["attention_quant_ignored"] = False
+        assert len(kernel_inputs) == 1
     for self_attention in (
         Attention(hidden_size, num_heads, qkv_mode=QKVMode.FUSE_QKV, config=config),
         Attention(
@@ -388,6 +433,7 @@ def test_deco_cross_attention_layers_run_on_vanilla(require_deco_kernels, deco_r
         ),
     ):
         assert type(self_attention.attn) is DeCoAttention
+        assert not self_attention.attn.is_cross_attention
 
 
 def test_deco_layer_construction(require_deco_kernels, deco_recipe, kernel_calls: list) -> None:
@@ -1504,9 +1550,8 @@ def test_deco_delegates_unsupported_calls(
     kernel_calls: list,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Cross-attention with token tags of the queries only, a causal mask and other dtypes run on
-    VANILLA, unquantized; the layer notes its first delegated call with what keeps it from the
-    kernels. A key padding mask of keys of another length runs on the kernels."""
+    """The layer delegates a causal mask and unsupported dtypes to VANILLA.
+    The kernels accept a key padding mask on keys of another length."""
     device = require_deco_kernels()
     num_heads = 2
     q, k, v = _random_qkv(1, 256, num_heads, device)
@@ -1527,12 +1572,6 @@ def test_deco_delegates_unsupported_calls(
     # The kernels read the key mask of keys of another length as a prefix of its count of keys.
     prefix = (torch.arange(128, device=device) < key_mask.sum())[None]
     assert torch.equal(out, attn.forward(q, k[:, :128], v[:, :128], key_padding_mask=prefix))
-    # Token tags of the queries only do not tag keys of another length: such a call is delegated.
-    query_tagged = _backend(num_heads, deco_recipe())
-    token_tags = (torch.arange(256, device=device) < 56).int()
-    out = query_tagged.forward(q, k[:, :128], v[:, :128], token_tags=token_tags)
-    assert "token tags of the queries only" in notes[-1]
-    assert _relative_error(out, _sdpa(q, k[:, :128], v[:, :128])) < 2e-2
 
     out = attn.forward(q, k, v, attention_mask=PredefinedAttentionMask.CAUSAL)
     assert _relative_error(out, _sdpa(q, k, v, is_causal=True)) < 2e-2
@@ -1569,7 +1608,7 @@ def test_deco_delegates_unsupported_calls(
     # Only the two calls with a key mask of keys of another length reach the kernels.
     assert len(kernel_calls) == 2
     # The layer notes once, whatever its later calls are delegated for.
-    assert len(notes) == 2 and "torch.float32" in notes[0]
+    assert len(notes) == 1 and "torch.float32" in notes[0]
 
 
 def test_deco_delegates_short_calls(
@@ -1578,9 +1617,7 @@ def test_deco_delegates_short_calls(
     kernel_calls: list,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A call over fewer than ``MIN_SEQ_LEN`` query or key rows, such as the text sequence of a
-    token refiner, runs on VANILLA, with the note; a call of that many rows runs on the
-    kernels. Cross-attention counts the shorter of its query and key sequences."""
+    """Keep short self-attention and small cross-attention on VANILLA."""
     device = require_deco_kernels()
     monkeypatch.setattr(deco_backend, "MIN_SEQ_LEN", MIN_SEQ_LEN)
     assert MIN_SEQ_LEN > 256
@@ -1607,10 +1644,29 @@ def test_deco_delegates_short_calls(
     assert not kernel_calls
     attn.forward(*_random_qkv(1, MIN_SEQ_LEN, num_heads, device))
     assert kernel_calls == [(1, MIN_SEQ_LEN, num_heads, 128)]
-    # Cross-attention counts the shorter of its two sequences, on either side.
-    attn.forward(*_random_qkv(1, MIN_SEQ_LEN, num_heads, device, seq_len_kv=MIN_SEQ_LEN - 1))
-    attn.forward(*_random_qkv(1, MIN_SEQ_LEN - 1, num_heads, device, seq_len_kv=MIN_SEQ_LEN))
-    assert len(kernel_calls) == 1
+
+
+def test_deco_cross_dispatch(
+    require_deco_kernels, deco_recipe, kernel_calls: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Explicit cross-attention can have equal lengths. Unequal lengths imply cross-attention."""
+    device = require_deco_kernels()
+    monkeypatch.setattr(deco_backend, "MIN_SEQ_LEN", MIN_SEQ_LEN)
+    monkeypatch.setattr(deco_backend, "MIN_CROSS_SEQ_LEN", MIN_CROSS_SEQ_LEN)
+    assert MIN_CROSS_SEQ_LEN == 2048
+    layer = _backend(2, deco_recipe())
+    cross = DeCoAttention(
+        num_heads=2, quant_attention_config=deco_recipe(), is_cross_attention=True
+    )
+    inputs = _random_qkv(1, 2048, 2, device)
+    layer.forward(*inputs)
+    for sq, sk in ((2047, 8192), (8192, 2047)):
+        layer.forward(*_random_qkv(1, sq, 2, device, seq_len_kv=sk))
+    assert not kernel_calls
+    cross.forward(*inputs)
+    for sq, sk in ((2048, 8192), (8192, 2048)):
+        layer.forward(*_random_qkv(1, sq, 2, device, seq_len_kv=sk))
+    assert kernel_calls == [(1, sq, 2, HEAD_DIM) for sq in (2048, 2048, 8192)]
 
 
 @pytest.mark.cpu_only
@@ -2036,9 +2092,13 @@ def test_deco_key_padding_mask_attends_the_tokens(
     key_tags = (torch.arange(seq_len, device=device) < 128).int()
     out = attn.forward(q, k, v, key_padding_mask=key_mask, kv_token_tags=key_tags)
     assert torch.equal(kernel_inputs[-1][1], lengths)
+    delegated = attn.forward(
+        q.half(), k.half(), v.half(), key_padding_mask=key_mask, kv_token_tags=key_tags
+    )
     for sample, n in enumerate(lengths.tolist()):
         one = slice(sample, sample + 1)
         _assert_follows_the_scores(out[one], q[one], k[one, :n], v[one, :n])
+        _assert_follows_the_scores(delegated[one], q[one], k[one, :n], v[one, :n])
 
 
 def _all_rows_modality_grams(
@@ -2236,6 +2296,47 @@ def test_deco_key_tags_of_another_length(require_deco_kernels) -> None:
         deco_attention.modality_grams(
             q, k, None, None, q_rows=1, k_rows=1, visual_weight=0.7, kv_token_tags=key_tags[1:]
         )
+
+
+def test_deco_cross_mask(require_deco_kernels, deco_recipe, kernel_calls: list) -> None:
+    """A key mask never drops queries. Masked NaNs and empty samples produce no NaNs."""
+    device = require_deco_kernels()
+    attn = DeCoAttention(num_heads=2, quant_attention_config=deco_recipe(), is_cross_attention=True)
+    q, k, v = _random_qkv(3, 256, 2, device)
+    pos = torch.arange(256, device=device)
+    mask = torch.stack((pos < 128, pos % 2 == 0, pos < 0))
+    ref = _sdpa(q[:2], k[:2], v[:2], attn_mask=mask[:2, None, None, :])
+    k, v = (x.masked_fill(~mask[:, :, None, None], float("nan")) for x in (k, v))
+    out = attn.forward(q, k, v, key_padding_mask=mask)
+    assert _relative_error(out[:2], ref) < 2e-2
+    assert not out[2].any()
+    assert not kernel_calls
+
+
+def test_deco_cross_query_tags(require_deco_kernels, deco_recipe, kernel_inputs: list) -> None:
+    """Query tags alone leave keys uniform. Packed self-attention shares token_tags."""
+    device = require_deco_kernels()
+    attn = _backend(2, deco_recipe(qk_smoothing=True))
+    q, k, v = _random_qkv(1, 256, 2, device, seq_len_kv=384, q_scale=4.0)
+    tags = (torch.arange(256, device=device) % 5 == 0).int()
+    cross = DeCoAttention(
+        num_heads=2, quant_attention_config=deco_recipe(qk_smoothing=True), is_cross_attention=True
+    )
+    with pytest.raises(ValueError, match="query token tags"):
+        attn.forward(q, k, v, token_tags=tags[1:])
+    mask = (torch.arange(384, device=device) < 151)[None]
+    for layer, sk, prefix in ((cross, 256, None), (attn, 384, mask)):
+        out = layer.forward(q, k[:, :sk], v[:, :sk], key_padding_mask=prefix, token_tags=tags)
+        n = sk if prefix is None else 151
+        _assert_follows_the_scores(out, q, k[:, :n], v[:, :n])
+        _, lengths, grams = kernel_inputs[-1]
+        assert lengths is None if prefix is None else torch.equal(lengths, prefix.sum(1))
+        keys = k[:, :n].double().transpose(1, 2)
+        torch.testing.assert_close(grams[1].double(), keys.mT @ keys / n, rtol=2e-5, atol=2e-6)
+    attn.forward(q, k[:, :256], v[:, :256], token_tags=tags)
+    packed = kernel_inputs[-1][2]
+    torch.testing.assert_close(grams[0], packed[0])
+    assert not torch.equal(grams[1], packed[1])
 
 
 @pytest.mark.parametrize("v_dtype", V_DTYPES)
