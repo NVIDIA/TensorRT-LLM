@@ -53,6 +53,7 @@ constexpr TorchRegistration kRegistrations[] = {{"trtllm::allgather", c10::Dispa
     {"trtllm::dwdp_fabric_gather", c10::DispatchKey::CUDA, true},
     {"trtllm::end_nccl_window_tensor_scope", c10::DispatchKey::CUDA, true},
     {"trtllm::end_nccl_window_tensor_scope", c10::DispatchKey::CUDA, true, true, "tracked"},
+    {"trtllm::gemm_allreduce_workspace_size", c10::DispatchKey::CompositeImplicitAutograd, true},
     {"trtllm::get_allreduce_tuning_buckets", c10::DispatchKey::CompositeExplicitAutograd, true},
     {"trtllm::get_native_memory_labels", c10::DispatchKey::CompositeImplicitAutograd, true},
     {"trtllm::get_native_memory_usage", c10::DispatchKey::CompositeImplicitAutograd, true},

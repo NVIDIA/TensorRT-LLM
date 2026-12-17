@@ -1430,6 +1430,11 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         # this gen request produced 0 real draft tokens, so _pack_extend_requests
         # one-hots its stale draft_probs slot. Consumed (and cleared) there.
         self.py_needs_onehot_draft_probs = False
+        # When forcing is active, input preparation and disaggregated receive
+        # record the draft width before padding for the next verification.
+        self.py_real_draft_len = 0
+        # The receive buffer has IDs but no local proposal distributions.
+        self.py_received_draft_len: int | None = None
         self.py_num_accepted_draft_tokens_indices = []
         self.py_rewind_draft_token_separate_adjustment = 0
         self.py_decoding_iter = 0
