@@ -75,16 +75,37 @@ def _configure(tmp_path: Path, build: Path, cuda: bool = False) -> subprocess.Co
     )
 
 
-def test_cuda_layout_final_kinds_and_relink(tmp_path: Path) -> None:
+@pytest.mark.parametrize("linker", ["default", "lld_driver", "lld_global", "lld_target"])
+def test_cuda_layout_final_kinds_and_relink(tmp_path: Path, linker: str) -> None:
+    if linker != "default" and not shutil.which("ld.lld"):
+        pytest.skip("LLVM lld is required")
+    settings = {
+        "default": "",
+        "lld_driver": 'set(CMAKE_EXE_LINKER_FLAGS "-fuse-ld=lld")\n'
+        'set(CMAKE_SHARED_LINKER_FLAGS "-fuse-ld=lld")\n'
+        'set(CMAKE_MODULE_LINKER_FLAGS "-fuse-ld=lld")\n',
+        "lld_global": "set(CMAKE_LINKER_TYPE LLD)\n",
+        "lld_target": "set(test_target_linker LLD)\n",
+    }
+    if linker in ("lld_global", "lld_target"):
+        version = subprocess.run(
+            ["cmake", "--version"], capture_output=True, text=True, check=True
+        ).stdout.split()[2]
+        if tuple(int(part) for part in version.split(".")[:2]) < (3, 29):
+            pytest.skip("CMake 3.29 is required for LINKER_TYPE")
     if not shutil.which("readelf"):
         pytest.skip("readelf is required")
     build = _project(
         tmp_path,
-        """
+        settings[linker]
+        + """
 add_library(shared SHARED probe.cpp)
 add_library(module MODULE probe.cpp)
 add_executable(program probe.cpp)
 foreach(target shared module program)
+  if(test_target_linker)
+    set_property(TARGET ${target} PROPERTY LINKER_TYPE ${test_target_linker})
+  endif()
   tllm_configure_cuda_elf(${target})
   tllm_configure_cuda_elf(${target})
   get_target_property(options ${target} LINK_OPTIONS)
@@ -157,7 +178,7 @@ endif()
 @pytest.mark.parametrize(
     "setting",
     [
-        "set(CMAKE_LINKER_TYPE LLD)",
+        "set(CMAKE_LINKER_TYPE GOLD)",
         "set_property(TARGET probe PROPERTY LINKER_TYPE GOLD)",
         'set(CMAKE_LINKER "${CMAKE_COMMAND}")',
     ],
@@ -169,7 +190,7 @@ def test_cuda_layout_rejects_unsupported_linkers(tmp_path: Path, setting: str) -
     )
     result = _configure(tmp_path, build)
     assert result.returncode
-    assert "CUDA ELF layout requires GNU ld (BFD)" in " ".join(result.stderr.split())
+    assert "CUDA ELF layout requires GNU ld (BFD) or LLVM lld" in " ".join(result.stderr.split())
 
 
 def test_cuda_layout_rejects_archive_policy_application(tmp_path: Path) -> None:
@@ -181,12 +202,16 @@ def test_cuda_layout_rejects_archive_policy_application(tmp_path: Path) -> None:
     assert "CUDA ELF layout requires a final binary" in result.stderr
 
 
-def test_cuda_layout_is_excluded_from_device_link(tmp_path: Path) -> None:
+@pytest.mark.parametrize("linker", ["bfd", "lld"])
+def test_cuda_layout_is_excluded_from_device_link(tmp_path: Path, linker: str) -> None:
+    if not shutil.which(f"ld.{linker}"):
+        pytest.skip(f"ld.{linker} is required")
     if not shutil.which("nvcc"):
         pytest.skip("NVCC is required for host/device link separation")
     build = _project(
         tmp_path,
-        """
+        f'set(CMAKE_SHARED_LINKER_FLAGS "-fuse-ld={linker}")\n'
+        + """
 add_library(probe SHARED probe.cu)
 set_target_properties(probe PROPERTIES CUDA_SEPARABLE_COMPILATION ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
 tllm_configure_cuda_elf(probe)
