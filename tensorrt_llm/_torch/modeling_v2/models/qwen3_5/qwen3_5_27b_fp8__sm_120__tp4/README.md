@@ -22,7 +22,7 @@ than being ignored. Default options never cause a decline.
 ## Options
 
 The target serves one model on one hardware target, so its optimizations are on by default. Only
-`ba_kernel` is off (it changes the numerics slightly, and so the draft acceptance). With no options key, the target
+`ba_kernel` and `reduced_draft_head` are off (the first changes the numerics slightly, the second restricts the draft vocabulary; both can lower the draft acceptance). With no options key, the target
 runs the optimized path. Set an option in `LLM(model_kwargs={"sm120_tp4_options": {...}})` or in the
 YAML under `model_kwargs`. Every option can be switched off there.
 
@@ -32,7 +32,7 @@ YAML under `model_kwargs`. Every option can be switched off there.
 | `ba_kernel` | `false` | n/a | n/a | slightly (not bit-identical) |
 | `keep_fp8_qkvz` | `true` | `keep_fp8_qkvz: false` | the unfused bf16 q/k/v/z projection, when the checkpoint layout does not allow the FP8 one | yes |
 | `host_allreduce` (+ `host_allreduce_max_tokens` 16, `host_allreduce_num_blocks` 32) | `true` | `host_allreduce: false` | the NCCL all-reduce, when the GPU has fewer SMs than `host_allreduce_num_blocks`, the JIT build fails, `/dev/shm` is unusable, or the setup is not TP4 | no (fixed summation order) |
-| `reduced_draft_head` (+ `draft_vocab_size` 32768, `draft_vocab_file` none) | `true` | `reduced_draft_head: false` | the full vocabulary head; no effect without MTP or DFlash | affects draft acceptance only, not target outputs |
+| `reduced_draft_head` (+ `draft_vocab_size` 32768, `draft_vocab_file` none) | `false` | `reduced_draft_head: true` turns it on | n/a: when on, it raises if it cannot run (no MTP or DFlash, no lm_head shard) | affects draft acceptance only, not target outputs; can lower it |
 
 Notes:
 
@@ -46,13 +46,16 @@ Notes:
 - `ba_kernel` is a split-K kernel for the tiny `in_proj_ba` GEMM (up to 64 rows). `ba_kernel: true`
   turns it on. `ba_kernel` and `keep_fp8_qkvz` select the unfused projections.
 
-### Default draft vocabulary
+### Draft vocabulary
 
-The default subset is the lowest 32768 token ids (`draft_vocab_size`). Byte-level BPE gives the
-earliest merges, the most frequent pieces of the tokenizer's training text, the lowest ids. The
-rule comes from the tokenizer alone. To use your own list, set
-`draft_vocab_file` to a JSON list of token ids (at least 4, unique, below the model vocabulary).
-A list that fits your own traffic can raise the acceptance. Rank 0 reads the file and shares the list.
+The reduced draft head is off by default: the drafter uses the full-vocabulary head. Set
+`reduced_draft_head: true` to restrict it. Without a `draft_vocab_file`, the subset is the lowest
+32768 token ids (`draft_vocab_size`). Byte-level BPE gives the earliest merges, the most frequent
+pieces of the tokenizer's training text, the lowest ids, so this generic list comes from the
+tokenizer alone. It can lower the draft acceptance. A list derived from your own workload is
+better: set `draft_vocab_file` to a JSON list of token ids (at least 4, unique, below the model
+vocabulary), together with `reduced_draft_head: true`. Rank 0 reads the file and shares the list.
+`draft_vocab_file` or `draft_vocab_size` with the head off raises `ValueError`.
 
 ### Default or explicit
 
@@ -64,8 +67,8 @@ The loader treats an option you set and an option left at its default differentl
 - A default option that cannot run falls back to the unoptimized path and logs one warning line on
   rank 0, for example `qwen3_5 fp8 sm120 tp4 default option host_allreduce is off: ...`. A default
   never makes `route()` decline a deployment, and never fails a load.
-- Without speculative decoding, `replay_value_tile` and `reduced_draft_head` do not apply and log
-  nothing.
+- Without speculative decoding, `replay_value_tile` does not apply and logs nothing. An explicit
+  `reduced_draft_head: true` without speculative decoding raises.
 
 At load the target logs one INFO line, `qwen3_5 fp8 sm120 tp4 options (optimized|default
 path): ...`, that lists which options are active.

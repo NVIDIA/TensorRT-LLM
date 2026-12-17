@@ -3,7 +3,8 @@
 """Optimizations of the qwen3_5_27b_fp8__sm_120__tp4 target and their defaults.
 
 The target exists to run one model on one hardware target fast, so its optimizations are on by
-default. Only `ba_kernel` is off by default (it changes the numerics, and so the draft acceptance).
+default. Only `ba_kernel` and `reduced_draft_head` are off by default (the first changes the numerics, the
+second restricts the draft vocabulary; both can lower the draft acceptance).
 Every option can be set explicitly through `LLM(model_kwargs={"sm120_tp4_options": {...}})`:
 the loader copies `model_kwargs` onto the checkpoint config, where `route` reads this key. No
 shared LLM-args field exists for them, so no other model or hardware sees them.
@@ -31,7 +32,8 @@ REPLAY_VALUE_TILES = (32,)
 # The reduced draft vocabulary is a list of token ids below this bound.
 _MAX_DRAFT_VOCAB_ID = 1 << 24
 
-# The default reduced draft vocabulary: the lowest DEFAULT_DRAFT_VOCAB_SIZE token ids. Byte-level BPE
+# The reduced draft vocabulary used when the head is enabled without a draft_vocab_file: the lowest
+# DEFAULT_DRAFT_VOCAB_SIZE token ids. Byte-level BPE
 # gives the earliest merges (the most frequent pieces of the tokenizer's training text) the lowest ids,
 # so this is a rule of the tokenizer alone.
 DEFAULT_DRAFT_VOCAB_SIZE = 32768
@@ -42,7 +44,7 @@ _FP8_BLOCK = 128
 
 @dataclass(frozen=True)
 class Sm120Tp4Options:
-    """Which optimizations the target enables. All default to on, except `ba_kernel`."""
+    """Which optimizations the target enables. All default to on, except `ba_kernel` and `reduced_draft_head`."""
 
     # Gated-DeltaNet replay value-tile width (bitwise identical to the untiled kernel); None = untiled.
     replay_value_tile: Optional[int] = 32
@@ -56,9 +58,10 @@ class Sm120Tp4Options:
     host_allreduce_max_tokens: int = 16
     host_allreduce_num_blocks: int = 32
     # Restrict the drafter's lm_head (MTP head or DFlash drafter) to a subset of the vocabulary. It applies
-    # to MTP and DFlash only. The subset is `draft_vocab_file` when given, else the lowest `draft_vocab_size`
-    # token ids.
-    reduced_draft_head: bool = True
+    # to MTP and DFlash only. Off by default: it can lower the draft acceptance, and a list derived from the
+    # workload fits better than the generic one. The subset is `draft_vocab_file` when given, else the lowest
+    # `draft_vocab_size` token ids.
+    reduced_draft_head: bool = False
     draft_vocab_size: int = DEFAULT_DRAFT_VOCAB_SIZE
     # JSON file with the token ids of the subset; None = the lowest `draft_vocab_size` ids.
     draft_vocab_file: Optional[str] = None
@@ -87,8 +90,10 @@ class Sm120Tp4Options:
                 raise ValueError("draft_vocab_file must be a non-empty path string")
             if not os.path.isfile(self.draft_vocab_file):
                 raise ValueError(f"draft_vocab_file {self.draft_vocab_file!r} does not exist")
-            if not self.reduced_draft_head and "draft_vocab_file" in self.explicit:
+            if not self.reduced_draft_head:
                 raise ValueError("draft_vocab_file is set but reduced_draft_head is false")
+        if not self.reduced_draft_head and "draft_vocab_size" in self.explicit:
+            raise ValueError("draft_vocab_size is set but reduced_draft_head is false")
 
     def is_explicit(self, name: str) -> bool:
         """True when the user set the option (in any value)."""

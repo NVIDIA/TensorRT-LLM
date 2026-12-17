@@ -264,7 +264,8 @@ def test_no_options_key_means_the_defaults():
     defaults = Sm120Tp4Options()
     assert defaults.any_enabled and not defaults.ba_kernel
     assert defaults.replay_value_tile == 32 and defaults.host_allreduce
-    assert defaults.keep_fp8_qkvz and defaults.reduced_draft_head
+    assert defaults.keep_fp8_qkvz
+    assert not defaults.reduced_draft_head and defaults.draft_vocab_file is None
 
 
 _SPECS = {
@@ -328,7 +329,7 @@ def test_every_option_can_be_switched_off_explicitly(spec):
     [
         dict(replay_value_tile=32),
         dict(reduced_draft_head=True),
-        dict(draft_vocab_size=1024),
+        dict(reduced_draft_head=True, draft_vocab_size=1024),
     ],
 )
 def test_explicit_speculative_only_options_without_speculation_are_an_error(option):
@@ -349,7 +350,11 @@ def test_explicit_off_speculative_only_options_without_speculation_route():
         (dict(replay_value_tile=64), "replay_value_tile"),
         (dict(ba_kernel="yes"), "ba_kernel must be a bool"),
         (dict(host_allreduce_max_tokens=0), "host_allreduce_max_tokens"),
-        (dict(draft_vocab_file="/nonexistent/ids.json"), "does not exist"),
+        (
+            dict(reduced_draft_head=True, draft_vocab_file="/nonexistent/ids.json"),
+            "does not exist",
+        ),
+        (dict(draft_vocab_size=1024), "draft_vocab_size is set but reduced_draft_head is false"),
         ([("ba_kernel", True)], "mapping"),
     ],
 )
@@ -395,7 +400,7 @@ def test_speculative_options_without_speculation_are_an_error(option, tmp_path):
     if option == "draft_vocab_file":
         ids = tmp_path / "ids.json"
         ids.write_text("[0, 1, 2, 3]")
-        option = dict(draft_vocab_file=str(ids))
+        option = dict(reduced_draft_head=True, draft_vocab_file=str(ids))
     config = _config(**{OPTIONS_KEY: option})
     with pytest.raises(ValueError, match="needs speculative decoding"):
         modeling_v2_resolve(config, _args("auto"))
@@ -409,7 +414,7 @@ def test_draft_vocab_file_contents_are_checked_at_routing(tmp_path, text, why):
     ids.write_text(text)
     config = _config(
         spec_config=MTPDecodingConfig(max_draft_len=3),
-        **{OPTIONS_KEY: dict(draft_vocab_file=str(ids))},
+        **{OPTIONS_KEY: dict(reduced_draft_head=True, draft_vocab_file=str(ids))},
     )
     with pytest.raises(ValueError, match=why):
         modeling_v2_resolve(config, _args("auto"))
@@ -434,6 +439,7 @@ def test_every_option_is_honored_by_both_speculative_modes(spec, target, tmp_pat
         ba_kernel=True,
         keep_fp8_qkvz=True,
         host_allreduce=True,
+        reduced_draft_head=True,
         draft_vocab_file=str(ids),
     )
     config = _config(spec_config=spec, **{OPTIONS_KEY: options})
@@ -447,7 +453,10 @@ def test_draft_vocab_smaller_than_tp_size_is_an_error(tmp_path):
     def resolve(text):
         ids = tmp_path / "ids.json"
         ids.write_text(text)
-        config = _config(spec_config=spec, **{OPTIONS_KEY: dict(draft_vocab_file=str(ids))})
+        config = _config(
+            spec_config=spec,
+            **{OPTIONS_KEY: dict(reduced_draft_head=True, draft_vocab_file=str(ids))},
+        )
         return modeling_v2_resolve(config, _args("auto"))
 
     with pytest.raises(ValueError, match="holds 3 ids; it needs at least 4"):

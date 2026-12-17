@@ -78,7 +78,9 @@ def test_draft_vocab_needs_speculation(tmp_path):
     f = tmp_path / "v.json"
     f.write_text(json.dumps([1, 2, 3]))
     with pytest.raises(ValueError, match="speculative"):
-        _build(Sm120Tp4Options(host_allreduce=False, draft_vocab_file=str(f)))
+        _build(
+            Sm120Tp4Options(host_allreduce=False, reduced_draft_head=True, draft_vocab_file=str(f))
+        )
 
 
 def test_host_allreduce_refused_for_unsupported_topology():
@@ -121,7 +123,7 @@ def test_failed_draft_head_load_closes_the_mailbox(tmp_path, monkeypatch):
     f.write_text(json.dumps([1, 2, 3, 4]))
     with pytest.raises(ValueError, match="head build failed"):
         _build(
-            Sm120Tp4Options(host_allreduce=True, draft_vocab_file=str(f)),
+            Sm120Tp4Options(host_allreduce=True, reduced_draft_head=True, draft_vocab_file=str(f)),
             vocab_size=64,
             lm_head_weight=torch.zeros(16, 16, dtype=torch.bfloat16),
             speculative=True,
@@ -136,7 +138,7 @@ def test_bad_draft_vocab_is_refused_before_the_mailbox_registers_memory(tmp_path
     f.write_text("[3, 3]")
     with pytest.raises(ValueError, match="unique"):
         _build(
-            Sm120Tp4Options(host_allreduce=True, draft_vocab_file=str(f)),
+            Sm120Tp4Options(host_allreduce=True, reduced_draft_head=True, draft_vocab_file=str(f)),
             vocab_size=64,
             lm_head_weight=torch.zeros(16, 16, dtype=torch.bfloat16),
             speculative=True,
@@ -155,7 +157,7 @@ def test_every_rank_takes_the_draft_vocabulary_rank_zero_read(tmp_path):
         return ([3, 5, 7, 11], None)  # rank 0's read
 
     rt = _build(
-        Sm120Tp4Options(host_allreduce=False, draft_vocab_file=str(f)),
+        Sm120Tp4Options(host_allreduce=False, reduced_draft_head=True, draft_vocab_file=str(f)),
         mapping=SimpleNamespace(tp_rank=1, tp_size=4, pp_size=1, cp_size=1, world_size=4),
         vocab_size=64,
         lm_head_weight=torch.randn(16, 16, dtype=torch.bfloat16),
@@ -205,7 +207,7 @@ def test_a_bad_draft_vocabulary_raises_on_every_rank(tmp_path):
     f = tmp_path / "v.json"
     f.write_text("[3, 3]")
     payloads, outcomes = _two_ranks_with_one_shared_result(
-        Sm120Tp4Options(host_allreduce=False, draft_vocab_file=str(f))
+        Sm120Tp4Options(host_allreduce=False, reduced_draft_head=True, draft_vocab_file=str(f))
     )
     # Both ranks call broadcast once. Rank 0 publishes its own validation error; rank 1 sends nothing.
     assert len(payloads[0]) == len(payloads[1]) == 1
@@ -218,7 +220,9 @@ def test_a_draft_vocabulary_that_cannot_be_read_raises_on_every_rank(tmp_path, m
     """The file can change after routing read it: rank 0 must publish the error, not leave its peers waiting."""
     f = tmp_path / "v.json"
     f.write_text(json.dumps([3, 5, 7, 11]))
-    options = Sm120Tp4Options(host_allreduce=False, draft_vocab_file=str(f))
+    options = Sm120Tp4Options(
+        host_allreduce=False, reduced_draft_head=True, draft_vocab_file=str(f)
+    )
 
     def _denied(path, vocab_size):
         raise PermissionError(13, "Permission denied", path)  # the file changed after the check
@@ -301,14 +305,14 @@ def test_each_projection_option_unfuses_the_in_projection(name):
     assert not parse_options({**ALL_OFF, name: True}).fuse_projections
 
 
-# --- defaults: everything on except ba_kernel ---------------------------------------------------
+# --- defaults: everything on except ba_kernel and reduced_draft_head ------------------------------
 
 
-def test_defaults_are_on_except_the_ba_kernel():
+def test_defaults_are_on_except_the_ba_kernel_and_the_reduced_head():
     d = Sm120Tp4Options()
     assert d.replay_value_tile == 32
-    assert d.keep_fp8_qkvz and d.host_allreduce and d.reduced_draft_head
-    assert not d.ba_kernel
+    assert d.keep_fp8_qkvz and d.host_allreduce
+    assert not d.ba_kernel and not d.reduced_draft_head
     assert d.draft_vocab_file is None and d.draft_vocab_size == 32768
     assert d.explicit == frozenset()
     assert not d.fuse_projections  # keep_fp8_qkvz selects the unfused projections
@@ -318,7 +322,7 @@ def test_parse_options_records_what_the_user_set():
     options = parse_options({"host_allreduce": False, "ba_kernel": True})
     assert options.explicit == {"host_allreduce", "ba_kernel"}
     assert not options.host_allreduce and options.ba_kernel
-    assert options.keep_fp8_qkvz and options.reduced_draft_head  # the rest stay default
+    assert options.keep_fp8_qkvz and not options.reduced_draft_head  # the rest stay default
     assert options.explicit_on("ba_kernel") and not options.explicit_on("host_allreduce")
 
 
@@ -328,17 +332,12 @@ def test_parse_options_records_what_the_user_set():
         ("replay_value_tile", None),
         ("keep_fp8_qkvz", False),
         ("host_allreduce", False),
-        ("reduced_draft_head", False),
     ],
 )
 def test_each_default_option_switches_off_alone(name, off):
     options = parse_options({name: off})
     assert getattr(options, name) == off
-    others = [
-        n
-        for n in ("replay_value_tile", "keep_fp8_qkvz", "host_allreduce", "reduced_draft_head")
-        if n != name
-    ]
+    others = [n for n in ("replay_value_tile", "keep_fp8_qkvz", "host_allreduce") if n != name]
     assert all(getattr(options, n) for n in others)
 
 
@@ -359,9 +358,9 @@ def test_explicit_is_not_an_option_key():
         parse_options({"explicit": ["host_allreduce"]})
 
 
-def test_the_default_reduced_head_is_the_lowest_ids():
+def test_the_enabled_reduced_head_without_a_file_is_the_lowest_ids():
     rt = _build(
-        Sm120Tp4Options(draft_vocab_size=8),
+        Sm120Tp4Options(reduced_draft_head=True, draft_vocab_size=8),
         mapping=SimpleNamespace(tp_rank=0, tp_size=1, pp_size=1, cp_size=1, world_size=1),
         vocab_size=64,
         lm_head_weight=torch.randn(64, 16, dtype=torch.bfloat16),
@@ -371,9 +370,9 @@ def test_the_default_reduced_head_is_the_lowest_ids():
     assert rt.draft_head.global_ids.tolist() == list(range(8))
 
 
-def test_the_default_vocabulary_is_capped_by_the_model_vocabulary():
+def test_the_lowest_ids_are_capped_by_the_model_vocabulary():
     rt = _build(
-        Sm120Tp4Options(),
+        Sm120Tp4Options(reduced_draft_head=True),
         mapping=SimpleNamespace(tp_rank=0, tp_size=1, pp_size=1, cp_size=1, world_size=1),
         vocab_size=64,
         lm_head_weight=torch.randn(64, 16, dtype=torch.bfloat16),
@@ -440,24 +439,23 @@ def test_only_rank_zero_logs_the_fallback(warnings_seen):
     assert rt.host_allreduce is None and warnings_seen.lines == []
 
 
-def test_a_default_head_falls_back_when_the_head_weight_is_not_bf16(warnings_seen):
+def test_the_default_leaves_the_head_off_and_the_full_vocabulary_in_use(warnings_seen):
+    """Speculation on (MTP and DFlash build the same runtime), no options: no reduced head, no warning."""
+    mapping = SimpleNamespace(tp_rank=0, tp_size=1, pp_size=1, cp_size=1, world_size=1)
+    options = Sm120Tp4Options(host_allreduce=False)
     rt = _build(
-        Sm120Tp4Options(host_allreduce=False),
+        options,
+        mapping=mapping,
         vocab_size=64,
-        lm_head_weight=torch.zeros(16, 16, dtype=torch.float32),
+        lm_head_weight=torch.randn(64, 16, dtype=torch.bfloat16),
         speculative=True,
     )
-    assert rt.draft_head is None
-    assert len(warnings_seen.lines) == 1 and "reduced_draft_head is off" in warnings_seen.lines[0]
-
-
-def test_a_default_head_falls_back_without_the_head_weight(warnings_seen):
-    rt = _build(Sm120Tp4Options(host_allreduce=False), speculative=True)
-    assert rt.draft_head is None and len(warnings_seen.lines) == 1
+    assert rt.draft_head is None and warnings_seen.lines == []
+    assert "reduced_head=off" in describe_active(options, rt, speculative=True)
 
 
 def test_an_explicit_head_with_a_bad_head_weight_raises():
-    with pytest.raises(ValueError, match="lm_head"):
+    with pytest.raises(ValueError, match="reduced draft head needs a bf16"):
         _build(
             parse_options({"reduced_draft_head": True, "host_allreduce": False}),
             vocab_size=64,
@@ -466,14 +464,34 @@ def test_an_explicit_head_with_a_bad_head_weight_raises():
         )
 
 
-def test_a_default_head_falls_back_when_the_vocabulary_is_smaller_than_the_group(warnings_seen):
-    rt = _build(
-        Sm120Tp4Options(host_allreduce=False),
-        vocab_size=2,
-        lm_head_weight=torch.zeros(1, 16, dtype=torch.bfloat16),
-        speculative=True,
-    )
-    assert rt.draft_head is None and len(warnings_seen.lines) == 1
+def test_an_explicit_head_without_the_head_weight_raises():
+    with pytest.raises(ValueError, match="lm_head weight shard"):
+        _build(
+            parse_options({"reduced_draft_head": True, "host_allreduce": False}),
+            speculative=True,
+        )
+
+
+def test_an_explicit_head_smaller_than_the_group_raises():
+    with pytest.raises(ValueError, match="cannot cover"):
+        _build(
+            parse_options({"reduced_draft_head": True, "host_allreduce": False}),
+            vocab_size=2,
+            lm_head_weight=torch.zeros(1, 16, dtype=torch.bfloat16),
+            speculative=True,
+        )
+
+
+def test_a_vocabulary_size_with_the_head_off_is_refused():
+    with pytest.raises(ValueError, match="draft_vocab_size is set but reduced_draft_head is false"):
+        parse_options({"draft_vocab_size": 1024})
+
+
+def test_a_vocabulary_file_without_enabling_the_head_is_refused(tmp_path):
+    f = tmp_path / "v.json"
+    f.write_text("[1, 2, 3, 4]")
+    with pytest.raises(ValueError, match="reduced_draft_head is false"):
+        parse_options({"draft_vocab_file": str(f)})
 
 
 class _Dims(SimpleNamespace):

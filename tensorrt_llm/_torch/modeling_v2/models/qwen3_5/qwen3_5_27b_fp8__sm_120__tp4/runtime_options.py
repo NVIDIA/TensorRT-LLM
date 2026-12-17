@@ -5,9 +5,8 @@
 `build_runtime` runs once, collectively on every TP rank, after the weights are loaded and
 before any CUDA graph is captured. Nothing here runs in a forward: the ops it returns are
 built, and the forward only launches them. An option the user set that cannot be honored
-raises. A default option that cannot run (the host all-reduce failed to start, the head or the
-speculative decoding is not there) is turned off with one warning, and the target runs the
-unoptimized path; every rank agrees on that, so no rank keeps what its peers lack.
+raises. A default option that cannot run (the host all-reduce failed to start) is turned off with one
+warning, and the target runs the unoptimized path; every rank agrees on that, so no rank keeps what its peers lack.
 """
 
 from __future__ import annotations
@@ -134,49 +133,27 @@ def build_runtime(
 
     # Everything that can be refused is checked before the mailbox registers host memory.
     draft_ids = None
-    head_requested = (
-        options.explicit_on("reduced_draft_head")
-        or options.draft_vocab_file is not None
-        or options.explicit_on("draft_vocab_size")
-    )
-    if options.reduced_draft_head and not speculative:
-        if head_requested:
+    if options.reduced_draft_head:
+        # The head is off by default, so it is on only when the user asked for it: every problem raises.
+        if not speculative:
             raise ValueError(
                 "the reduced draft head needs MTP or DFlash speculative decoding (no drafter runs)"
             )
-        # A default option: with no drafter there is no head to restrict, and nothing to report.
-    elif options.reduced_draft_head:
-        strict = head_requested
-        problem = None
         if lm_head_weight is None:
-            problem = "the lm_head weight shard is missing"
-        else:
-            try:
-                check_head_weight(lm_head_weight, mapping.tp_size, vocab_size)
-            except ValueError as exc:
-                problem = str(exc)
-        if problem is not None:
-            if strict:
-                raise ValueError(
-                    f"the reduced draft head needs the lm_head weight shard: {problem}"
-                )
-            fall_back(f"reduced_draft_head is off: {problem}")
-        elif options.draft_vocab_file is not None:
+            raise ValueError(
+                "the reduced draft head needs the lm_head weight shard, which is missing"
+            )
+        check_head_weight(lm_head_weight, mapping.tp_size, vocab_size)
+        if options.draft_vocab_file is not None:
             draft_ids = _shared_draft_vocab(
                 options.draft_vocab_file, vocab_size, mapping, broadcast
             )
         else:
             draft_ids = draft_vocab_ids(options, vocab_size)
             if len(draft_ids) < mapping.tp_size:
-                if strict:
-                    raise ValueError(
-                        f"draft_vocab_size={len(draft_ids)} cannot cover {mapping.tp_size} ranks"
-                    )
-                fall_back(
-                    f"reduced_draft_head is off: {len(draft_ids)} draft ids cannot cover "
-                    f"{mapping.tp_size} tensor-parallel ranks"
+                raise ValueError(
+                    f"draft_vocab_size={len(draft_ids)} cannot cover {mapping.tp_size} ranks"
                 )
-                draft_ids = None
     runtime = Sm120Tp4Runtime()
     try:
         if options.ba_kernel:
