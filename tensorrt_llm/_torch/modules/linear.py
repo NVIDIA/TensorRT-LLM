@@ -2361,6 +2361,7 @@ class NVFP4LinearMethod(LinearMethodBase):
         shard_keys: list[str] | None = None,
         validated_scales: tuple[list[torch.Tensor], list[torch.Tensor]]
         | None = None,
+        allow_partial_loading: bool = False,
     ) -> None:
         """Stage block scales and accumulate scalar scales across partial loads."""
         if validated_scales is None:
@@ -2384,6 +2385,8 @@ class NVFP4LinearMethod(LinearMethodBase):
                                            scale_span=scale_span,
                                            name=shard_key).contiguous()
                     assert ws.dtype == torch.float8_e4m3fn
+                    if allow_partial_loading:
+                        ws = ws.clone()
                     loaded_scales[shard_key] = ws.view(
                         fp4_utils.float4_sf_dtype)
         else:
@@ -2405,11 +2408,15 @@ class NVFP4LinearMethod(LinearMethodBase):
         if new_input_scales:
             if not hasattr(module, "tmp_nvfp4_input_scales_list"):
                 module.tmp_nvfp4_input_scales_list = []
-            module.tmp_nvfp4_input_scales_list.extend(new_input_scales)
+            module.tmp_nvfp4_input_scales_list.extend(
+                scale.clone() if allow_partial_loading else scale
+                for scale in new_input_scales)
         if new_weight_scale_2s:
             if not hasattr(module, "tmp_nvfp4_weight_scale_2_list"):
                 module.tmp_nvfp4_weight_scale_2_list = []
-            module.tmp_nvfp4_weight_scale_2_list.extend(new_weight_scale_2s)
+            module.tmp_nvfp4_weight_scale_2_list.extend(
+                scale.clone() if allow_partial_loading else scale
+                for scale in new_weight_scale_2s)
 
     def _finalize_nvfp4_scales(self, module: Linear):
         """Finalize accumulated NVFP4 scales after all partial loads.
@@ -2543,7 +2550,8 @@ class NVFP4LinearMethod(LinearMethodBase):
 
         self.load_weight_scales(module,
                                 weights,
-                                validated_scales=validated_scales)
+                                validated_scales=validated_scales,
+                                allow_partial_loading=allow_partial_loading)
 
         # Load pre_quant_scale if it exists (for NVFP4_AWQ)
         if "pre_quant_scale" in weights[0]:
@@ -2598,16 +2606,21 @@ class NVFP4LinearMethod(LinearMethodBase):
         self.load_weight_scales(module,
                                 weights[:3],
                                 shard_keys=weight_mode.shard_keys,
-                                validated_scales=validated_scales)
+                                validated_scales=validated_scales,
+                                allow_partial_loading=allow_partial_loading)
 
         if k_scale:
             if not hasattr(module, "tmp_k_scales"):
                 module.tmp_k_scales = []
-            module.tmp_k_scales.extend(k_scale)
+            module.tmp_k_scales.extend(
+                scale.clone() if allow_partial_loading else scale
+                for scale in k_scale)
         if v_scale:
             if not hasattr(module, "tmp_v_scales"):
                 module.tmp_v_scales = []
-            module.tmp_v_scales.extend(v_scale)
+            module.tmp_v_scales.extend(
+                scale.clone() if allow_partial_loading else scale
+                for scale in v_scale)
 
     def process_weights_after_loading_fused_qkv_linear(self, module: Linear):
         ordered_scales = self._validate_fused_weight_scales(module)
@@ -2651,7 +2664,8 @@ class NVFP4LinearMethod(LinearMethodBase):
         self.load_weight_scales(module,
                                 weights[:2],
                                 shard_keys=weight_mode.shard_keys,
-                                validated_scales=validated_scales)
+                                validated_scales=validated_scales,
+                                allow_partial_loading=allow_partial_loading)
 
         interleave = self._uses_swiglu_layout(module)
         for key, weight in zip(("gate", "up"), (gate_weight, up_weight)):

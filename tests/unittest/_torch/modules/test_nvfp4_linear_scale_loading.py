@@ -602,3 +602,101 @@ def test_mismatched_shard_scales_raise_value_error(
 
     with pytest.raises(ValueError, match="input_scale mismatch across shards"):
         linear.load_weights(weights, allow_partial_loading=False)
+
+
+@pytest.mark.parametrize(
+    "weight_mode",
+    [
+        WeightMode.VANILLA,
+        WeightMode.FUSED_QKV_LINEAR,
+        WeightMode.FUSED_GATE_UP_LINEAR,
+    ],
+)
+def test_full_load_missing_weight_scale_rejects_before_mutation(
+    cpu_nvfp4_ops: None, weight_mode: WeightMode
+) -> None:
+    linear = _make_nvfp4_linear(weight_mode)
+    linear.weight.data.fill_(77)
+    before = linear.weight.data.clone()
+
+    weights = _make_weight_dicts(linear, include_weight_scale=False)
+    with pytest.raises(ValueError, match="weight_scale"):
+        linear.load_weights(weights, allow_partial_loading=False)
+    assert torch.equal(linear.weight.data, before)
+
+
+def test_fused_qkv_full_load_validation_edges(
+    cpu_nvfp4_ops: None,
+) -> None:
+    linear = _make_nvfp4_linear(WeightMode.FUSED_QKV_LINEAR)
+    linear.weight.data.fill_(55)
+    before = linear.weight.data.clone()
+
+    # Omitting weight_scale on only the k shard names ['k'].
+    missing_k = _make_weight_dicts(linear)
+    del missing_k[1]["weight_scale"]
+    with pytest.raises(ValueError, match=r"Missing NVFP4 'weight_scale' for shards \['k'\]"):
+        linear.load_weights(missing_k, allow_partial_loading=False)
+    assert torch.equal(linear.weight.data, before)
+
+    # Fewer than 3 shard dicts raises expected-count error.
+    with pytest.raises(ValueError, match="Expected at least 3 weight dicts"):
+        linear.load_weights(_make_weight_dicts(linear)[:2], allow_partial_loading=False)
+    assert torch.equal(linear.weight.data, before)
+
+    # Full load with k_scale without v_scale raises before mutating weight.
+    unpaired_kv = _make_weight_dicts(linear)
+    unpaired_kv[1]["k_scale"] = torch.tensor(2.0, dtype=torch.float32)
+    with pytest.raises(ValueError, match="k_scale and v_scale"):
+        linear.load_weights(unpaired_kv, allow_partial_loading=False)
+    assert torch.equal(linear.weight.data, before)
+
+
+def test_partial_refit_clones_staged_scales_against_buffer_reuse(
+    cpu_nvfp4_ops: None,
+) -> None:
+    linear = _make_nvfp4_linear(WeightMode.FUSED_QKV_LINEAR)
+    full = _make_weight_dicts(
+        linear,
+        input_scale_val=0.25,
+        weight_scale_2_val=0.5,
+        ws_fill=1.0,
+    )
+    orig_q_ws = full[0]["weight_scale"].clone()
+    q_bucket = {
+        "weight": full[0]["weight"],
+        "weight_scale": full[0]["weight_scale"],
+        "input_scale": full[0]["input_scale"],
+        "weight_scale_2": full[0]["weight_scale_2"],
+    }
+    k_scale_buf = torch.tensor(2.0, dtype=torch.float32)
+
+    # Bucket 1 delivers q shard + scalar scales + k_scale.
+    linear.load_weights([q_bucket, {"k_scale": k_scale_buf}, {}], allow_partial_loading=True)
+
+    # Simulate sender reusing IPC buffers before bucket 2 arrives.
+    q_bucket["weight_scale"].fill_(4.0)
+    q_bucket["input_scale"].fill_(9.0)
+    q_bucket["weight_scale_2"].fill_(9.0)
+    k_scale_buf.fill_(9.0)
+
+    # Bucket 2 delivers k and v shards + v_scale, then finalizes.
+    k_bucket = {"weight": full[1]["weight"], "weight_scale": full[1]["weight_scale"]}
+    v_bucket = {
+        "weight": full[2]["weight"],
+        "weight_scale": full[2]["weight_scale"],
+        "v_scale": torch.tensor(4.0, dtype=torch.float32),
+    }
+    linear.load_weights([{}, k_bucket, v_bucket], allow_partial_loading=True)
+    linear.process_weights_after_loading()
+
+    expected_ws = torch.ops.trtllm.block_scale_interleave(
+        torch.cat([orig_q_ws, full[1]["weight_scale"], full[2]["weight_scale"]], dim=0).view(
+            fp4_utils.float4_sf_dtype
+        )
+    )
+    assert torch.equal(linear.weight_scale.data, expected_ws)
+    torch.testing.assert_close(linear.input_scale, torch.tensor([4.0]))
+    torch.testing.assert_close(linear.weight_scale_2, torch.tensor([0.5]))
+    torch.testing.assert_close(linear.alpha, torch.tensor([0.125]))
+    torch.testing.assert_close(linear.kv_scales, torch.tensor([1.0, 2.0, 4.0], dtype=torch.float32))
