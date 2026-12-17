@@ -828,21 +828,23 @@ def test_config_validation(
 
 
 @pytest.mark.parametrize(
-    ("checkpoint_format", "dtype", "valid"),
+    ("checkpoint", "dtype", "valid"),
     [
-        ("MX", "fp8", False),
-        ("HF", "fp8", True),
-        ("beam_nvfp4", "auto", False),
-        ("beam_nvfp4", "fp8", True),
+        ({"checkpoint_format": "MX"}, "fp8", False),
+        ({"checkpoint_format": "HF"}, "fp8", True),
+        ({"checkpoint_format": None}, "fp8", True),
+        ({"checkpoint_format": None, "checkpoint_loader": {}}, "fp8", False),
+        ({"checkpoint_format": "beam_nvfp4"}, "auto", False),
+        ({"checkpoint_format": "beam_nvfp4"}, "fp8", True),
     ],
 )
 def test_beam_scale_file_launch_rules(
-    schemas: dict[str, dict], checkpoint_format: str, dtype: str, valid: bool
+    schemas: dict[str, dict], checkpoint: dict[str, object], dtype: str, valid: bool
 ) -> None:
     config = {
         "modeling_v2": "require",
         "beam_kv_cache_scale_file": "scales.json",
-        "checkpoint_format": checkpoint_format,
+        **checkpoint,
         "kv_cache_config": {"dtype": dtype},
     }
     validator = Draft202012Validator(schemas[generator.SERVE_SCHEMA])
