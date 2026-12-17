@@ -1990,10 +1990,10 @@ index 2be9c67..ad8cf4b 100644
          )
          return (result, scale_tensor) if state.output_mode == "mxfp8" else result
 diff --git a/inference/msa_v1/attention/decode/q8kv4/jit.py b/inference/msa_v1/attention/decode/q8kv4/jit.py
-index a533d9e..d0e56ae 100644
+index a533d9e..c386216 100644
 --- a/inference/msa_v1/attention/decode/q8kv4/jit.py
 +++ b/inference/msa_v1/attention/decode/q8kv4/jit.py
-@@ -6,8 +6,9 @@ import fcntl
+@@ -6,21 +6,23 @@ import fcntl
  import hashlib
  import logging
  import os
@@ -2004,7 +2004,10 @@ index a533d9e..d0e56ae 100644
  import threading
  import time
  from contextlib import contextmanager
-@@ -17,10 +18,11 @@ from pathlib import Path
+-from dataclasses import dataclass
++from dataclasses import dataclass, fields
+ from functools import cache, lru_cache
+ from pathlib import Path
  
  import jinja2
  
@@ -2033,7 +2036,7 @@ index a533d9e..d0e56ae 100644
  _QMUL4_DEQUANT = "qmul4"
  _FP16_DEQUANT = "fp16_fallback"
  _QMUL4_PROBE_SOURCE = r"""
-@@ -49,12 +57,95 @@ __global__ void qmul4_probe(uint32_t* output) {
+@@ -49,12 +57,99 @@ __global__ void qmul4_probe(uint32_t* output) {
    output[0] = result;
  }
  """.lstrip()
@@ -2099,12 +2102,16 @@ index a533d9e..d0e56ae 100644
 +    early_o_release: bool = False
 +
 +    def __post_init__(self) -> None:
-+        if self.ctas_per_sm not in (1, 2):
-+            raise ValueError("ctas_per_sm must be 1 or 2")
-+        if self.low_row_fold not in (0, 2, 3, 4):
-+            raise ValueError("low_row_fold must be 0 or 2 to 4")
-+        if self.v_scale_layout not in V_SCALE_LAYOUTS:
++        # The values become compiler flags and the cache tag, so their types are exact (a bool is not an int here).
++        if type(self.ctas_per_sm) is not int or self.ctas_per_sm not in (1, 2):
++            raise ValueError("ctas_per_sm must be the int 1 or 2")
++        if type(self.low_row_fold) is not int or self.low_row_fold not in (0, 2, 3, 4):
++            raise ValueError("low_row_fold must be the int 0 or 2 to 4")
++        if type(self.v_scale_layout) is not str or self.v_scale_layout not in V_SCALE_LAYOUTS:
 +            raise ValueError(f"v_scale_layout must be one of {V_SCALE_LAYOUTS}")
++        for field in fields(self):
++            if field.type in (bool, "bool") and type(getattr(self, field.name)) is not bool:
++                raise ValueError(f"{field.name} must be a bool")
 +
 +    @property
 +    def tag(self) -> str:
@@ -2130,7 +2137,7 @@ index a533d9e..d0e56ae 100644
  
  
  @contextmanager
-@@ -128,13 +219,7 @@ def _source_digest() -> str:
+@@ -128,13 +223,7 @@ def _source_digest() -> str:
  
  
  def _cache_root() -> Path:
@@ -2145,7 +2152,7 @@ index a533d9e..d0e56ae 100644
  
  
  @cache
-@@ -152,7 +237,35 @@ def _supports_qmul4(arch: str) -> bool:
+@@ -152,7 +241,35 @@ def _supports_qmul4(arch: str) -> bool:
          return _probe_qmul4(nvcc, arch, probe_dir)
  
  
@@ -2182,7 +2189,7 @@ index a533d9e..d0e56ae 100644
      result_path = probe_dir / "qmul4.result"
      if result_path.is_file():
          return result_path.read_text(encoding="utf-8").strip() == "supported"
-@@ -160,7 +273,7 @@ def _probe_qmul4(nvcc: Path, arch: str, probe_dir: Path) -> bool:
+@@ -160,7 +277,7 @@ def _probe_qmul4(nvcc: Path, arch: str, probe_dir: Path) -> bool:
      probe_dir.mkdir(parents=True, exist_ok=True)
      source_path = probe_dir / "qmul4_probe.cu"
      object_path = probe_dir / f"qmul4_probe.{os.getpid()}.o"
@@ -2191,7 +2198,7 @@ index a533d9e..d0e56ae 100644
      result = subprocess.run(
          [
              str(nvcc),
-@@ -178,7 +291,7 @@ def _probe_qmul4(nvcc: Path, arch: str, probe_dir: Path) -> bool:
+@@ -178,7 +295,7 @@ def _probe_qmul4(nvcc: Path, arch: str, probe_dir: Path) -> bool:
      supported = result.returncode == 0
      if supported:
          object_path.unlink(missing_ok=True)
@@ -2200,7 +2207,7 @@ index a533d9e..d0e56ae 100644
          logger.info(
              "Selected NVCC does not accept QMUL4 for SM%s; using FP16 dequant fallback",
              arch,
-@@ -199,7 +312,19 @@ def _cache_dir(component: str, arch: str, dequant_mode: str) -> Path:
+@@ -199,7 +316,19 @@ def _cache_dir(component: str, arch: str, dequant_mode: str) -> Path:
      return _cache_root() / f"{component}_{dequant_mode}_{arch}_{_source_digest()}"
  
  
@@ -2221,7 +2228,7 @@ index a533d9e..d0e56ae 100644
      include_dirs = [
          _SM100_INCLUDE,
          _SM100_INCLUDE / "common",
-@@ -233,7 +358,27 @@ def _nvcc_flags(cache_dir: Path, dequant_mode: str, arch: str) -> str:
+@@ -233,7 +362,27 @@ def _nvcc_flags(cache_dir: Path, dequant_mode: str, arch: str) -> str:
          "-use_fast_math",
          "-DNDEBUG",
          f"-DMINIMAX_MSA_Q8KV4_HAS_QMUL4={int(dequant_mode == _QMUL4_DEQUANT)}",
@@ -2250,7 +2257,7 @@ index a533d9e..d0e56ae 100644
          "-Xptxas",
          "-O3",
          "-Xcompiler",
-@@ -244,7 +389,7 @@ def _nvcc_flags(cache_dir: Path, dequant_mode: str, arch: str) -> str:
+@@ -244,7 +393,7 @@ def _nvcc_flags(cache_dir: Path, dequant_mode: str, arch: str) -> str:
  
  def _run_ninja(cache_dir: Path, label: str) -> None:
      started_at = time.time()
@@ -2259,7 +2266,7 @@ index a533d9e..d0e56ae 100644
          ["ninja", "-j1"],
          cwd=cache_dir,
          capture_output=True,
-@@ -266,6 +411,7 @@ def _write_ninja(
+@@ -266,6 +415,7 @@ def _write_ninja(
      sources: list[Path],
      dequant_mode: str,
      arch: str,
@@ -2267,7 +2274,7 @@ index a533d9e..d0e56ae 100644
  ) -> None:
      nvcc = _cuda_home() / "bin/nvcc"
      objects = [cache_dir / f"source_{index}.o" for index in range(len(sources))]
-@@ -276,7 +422,7 @@ def _write_ninja(
+@@ -276,7 +426,7 @@ def _write_ninja(
      content = f"""ninja_required_version = 1.5
  
  nvcc = {nvcc}
@@ -2276,7 +2283,7 @@ index a533d9e..d0e56ae 100644
  
  rule nvcc_compile
    command = $nvcc $nvcc_flags -MMD -MF $out.d -c $in -o $out
-@@ -304,20 +450,24 @@ class JitSpec:
+@@ -304,20 +454,24 @@ class JitSpec:
      target_arch: str
      gqa_ratio: int = 16
      output_mode: str = "bf16"
@@ -2307,7 +2314,7 @@ index a533d9e..d0e56ae 100644
          with _build_lock(cache_dir):
              return self._build_and_load_locked(cache_dir)
  
-@@ -354,6 +504,7 @@ class JitSpec:
+@@ -354,6 +508,7 @@ class JitSpec:
              [inst_cu, run_cu],
              self.dequant_mode,
              self.target_arch,
@@ -2315,7 +2322,7 @@ index a533d9e..d0e56ae 100644
          )
          _run_ninja(cache_dir, f"{self.variant_name} JIT module")
  
-@@ -376,6 +527,7 @@ def gen_jit_spec(
+@@ -376,6 +531,7 @@ def gen_jit_spec(
      gqa_ratio: int = 16,
      device=None,
      output_mode: str = "bf16",
@@ -2323,7 +2330,7 @@ index a533d9e..d0e56ae 100644
  ) -> JitSpec:
      if int(topk) != 16:
          raise ValueError(f"Q8KV4 decode attention requires TopK 16, got {topk}")
-@@ -391,6 +543,7 @@ def gen_jit_spec(
+@@ -391,6 +547,7 @@ def gen_jit_spec(
          arch,
          gqa_ratio,
          output_mode,
@@ -2331,7 +2338,7 @@ index a533d9e..d0e56ae 100644
      )
  
  
-@@ -409,11 +562,13 @@ class _VariantManager:
+@@ -409,11 +566,13 @@ class _VariantManager:
  
      def get(
          self, *, topk: int, split_kv: bool, gqa_ratio: int = 16,
@@ -2347,7 +2354,7 @@ index a533d9e..d0e56ae 100644
          )
          cached = self._loaded.get(spec.uri)
          if cached is not None:
-@@ -438,18 +593,22 @@ def get_fmha_fwd_variant(
+@@ -438,18 +597,22 @@ def get_fmha_fwd_variant(
      gqa_ratio: int = 16,
      device=None,
      output_mode: str = "bf16",
@@ -2373,7 +2380,7 @@ index a533d9e..d0e56ae 100644
      with _build_lock(cache_dir):
          so_path = cache_dir / f"{component}.so"
          _write_ninja(
-@@ -458,6 +617,7 @@ def _build_fixed_module(component: str, source: Path, label: str, arch: str):
+@@ -458,6 +621,7 @@ def _build_fixed_module(component: str, source: Path, label: str, arch: str):
              [source],
              dequant_mode,
              arch,
@@ -2381,7 +2388,7 @@ index a533d9e..d0e56ae 100644
          )
          _run_ninja(cache_dir, label)
          return tvm_ffi.load_module(str(so_path))
-@@ -467,38 +627,42 @@ _plan_modules = {}
+@@ -467,38 +631,42 @@ _plan_modules = {}
  _plan_lock = threading.Lock()
  
  
@@ -2436,7 +2443,7 @@ index a533d9e..d0e56ae 100644
  
  
  def _clear_loaded_extensions() -> None:
-@@ -508,6 +672,8 @@ def _clear_loaded_extensions() -> None:
+@@ -508,6 +676,8 @@ def _clear_loaded_extensions() -> None:
  
  
  __all__ = [
