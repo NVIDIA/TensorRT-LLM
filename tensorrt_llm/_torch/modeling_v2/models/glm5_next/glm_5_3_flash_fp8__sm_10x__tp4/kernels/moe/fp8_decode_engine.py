@@ -13,7 +13,9 @@ The engine is ``moe_bf16_engine``'s design (``moe_persistent_engine`` schedules 
   the routed experts in ascending order, each a token-ordered run of permuted rows. With at most
   ``LOCAL_ROUTE_ROWS`` rows every CTA routes every row itself (one warp each, into shared memory), so the tables wait
   for no other CTA; only the reads of the quantized rows do. Before the grid-dependency wait only weights are read:
-  the CTAs whose first unit is one of the shared expert's FC1 tiles start streaming it.
+  the CTAs whose first unit is one of the shared expert's FC1 tiles start streaming it, and the grid prefetches
+  the shared expert into L2. After the wait a free warp per CTA prefetches routed FC1 weights while the tables
+  are being built.
 * **Units.** Swap-AB: 128 weight rows on the UMMA M side, a segment's rows on N. An FC1 unit is 64 up rows and their
   64 gate rows (interleaved by eight in shared memory, so a TMEM lane's gate partner is lane ``^ 8``) over all of H;
   an FC2 unit is 128 rows of the down projection over I. FC1 units go round robin over the CTAs, FC2 units are tickets
@@ -68,6 +70,7 @@ from tensorrt_llm._torch.kernels.blackwell.moe_persistent_engine import (
     ring_smem_bytes,
 )
 from tensorrt_llm._torch.kernels.blackwell.ptx_helpers import (
+    _atom_add_relaxed,
     _bar_sync,
     _cp_async_16,
     _cp_async_arrive_noinc,
@@ -102,6 +105,12 @@ NBG = 4
 BUF_COLS = 2 * N_TOK
 A_STAGE = TILE_M * TILE_K
 B_STAGE = 2 * N_TOK * TILE_K
+#: Each prefetching lane issues one 16 KiB bulk request.
+PREFETCH_BYTES = 16 * 1024
+SHARED_PREFETCH_LANES = 4
+ROUTED_PREFETCH_LANES = 8
+ROUTED_PREFETCH_ROWS = 8
+ROUTED_PREFETCH_CTAS = (2 * INTER * HIDDEN) // (ROUTED_PREFETCH_LANES * PREFETCH_BYTES)
 #: Largest finite e4m3 magnitude; the activation's power-of-two scale keeps limit^2 max(1, scaling) within it.
 E4M3_MAX = 448.0
 #: fp8_quantize_1x128's amax floor, bf16(1e-10), as FP32 bits.
@@ -304,6 +313,13 @@ def _red_or_shared(addr, v):
 def _cp_async_4(dst, src):
     cute.arch.inline_ptx(
         "cp.async.ca.shared.global [{$r0}], [{$r1}], 4;", read_only_args=[dst, src]
+    )
+
+
+def _prefetch_l2(addr: Int64) -> None:
+    cute.arch.inline_ptx(
+        "cp.async.bulk.prefetch.L2.global [{$r0}], {$r1};",
+        read_only_args=[addr, Int32(PREFETCH_BYTES)],
     )
 
 
@@ -603,8 +619,6 @@ class MoeFp8DecodeEngine(PersistentMoeEngine):
     argument).
     """
 
-    fc2_wait_in_scheduler = False
-
     def __init__(self, num_stages: int, debug: bool = False, nbg: int = NBG):
         super().__init__(HIDDEN, INTER, N_TOK, num_stages, TILE_K)
         self.nbg = nbg
@@ -713,6 +727,9 @@ class MoeFp8DecodeEngine(PersistentMoeEngine):
             self.a_smem_layout_staged,
             self.b_smem_layout_staged,
             self.b1_smem_layout_staged,
+            w31_ptr.toint(),
+            sw31_ptr.toint(),
+            sw2_ptr.toint(),
             s31_addr,
             s2_addr,
             ss31_addr,
@@ -754,6 +771,9 @@ class MoeFp8DecodeEngine(PersistentMoeEngine):
         a_smem_layout_staged: cute.ComposedLayout,
         b_smem_layout_staged: cute.ComposedLayout,
         b1_smem_layout_staged: cute.ComposedLayout,
+        w31_addr: Int64,
+        sw31_addr: Int64,
+        sw2_addr: Int64,
         s31_addr: Int64,
         s2_addr: Int64,
         ss31_addr: Int64,
@@ -845,6 +865,14 @@ class MoeFp8DecodeEngine(PersistentMoeEngine):
                 for i in cutlass.range_constexpr(EPI_GROUPS * self.nbg):
                     cute.arch.mbarrier_init(acc_bars + i, 1)
                     cute.arch.mbarrier_init(acc_bars + EPI_GROUPS * self.nbg + i, 4)
+        if warp_idx == 8:
+            # Immutable weights only. The shared expert is used by every call.
+            offset = (bidx * SHARED_PREFETCH_LANES + lane) * PREFETCH_BYTES
+            if lane < SHARED_PREFETCH_LANES:
+                if offset < 2 * INTER * HIDDEN:
+                    _prefetch_l2(sw31_addr + Int64(offset))
+                elif offset < 3 * INTER * HIDDEN:
+                    _prefetch_l2(sw2_addr + Int64(offset - 2 * INTER * HIDDEN))
         self.init_barriers(warp_idx, tmem_bar, q_full)
         cute.arch.barrier()
 
@@ -893,6 +921,10 @@ class MoeFp8DecodeEngine(PersistentMoeEngine):
             if warp_idx > EPI_WARP0:
                 if warp_idx < EPI_WARP0 + 3:
                     quant_warp = Int32(1)
+            if warp_idx == 11:
+                # This warp routes the last local row only when all nine routing warps are busy.
+                if m != LOCAL_ROUTE_ROWS:
+                    self.prefetch_routed(bidx, lane, m, lg_addr, bias_addr, w31_addr)
             if quant_warp != 0:
                 for r in cutlass.range(bidx, m, gdx, unroll=1):
                     self.quant_row(r, (warp_idx - (EPI_WARP0 + 1)) * 32 + lane, x_addr, ws_addr)
@@ -1006,7 +1038,7 @@ class MoeFp8DecodeEngine(PersistentMoeEngine):
                     bidx,
                 )
             elif warp_idx == 3:
-                self.scheduler(s_q, q_full, n1, u1, u2, bidx, gdx, pool_addr, cnt_base, lane)
+                self.schedule_units(s_q, q_full, n1, u1, u2, bidx, gdx, pool_addr, lane)
             else:
                 ep = tidx - EPI_WARP0 * 32
                 self.epilogue(
@@ -1058,6 +1090,43 @@ class MoeFp8DecodeEngine(PersistentMoeEngine):
         return
 
     @cute.jit
+    def schedule_units(
+        self,
+        s_q: cute.Tensor,
+        q_full: cute.Pointer,
+        n1: Int32,
+        u1: Int32,
+        u2: Int32,
+        bidx: Int32,
+        gdx: Int32,
+        pool_addr: Int64,
+        lane: Int32,
+    ) -> None:
+        """Queue static FC1 units, then claim one FC2 ticket per weight-loader request.
+
+        A short FC2 unit has just four weight blocks. Keeping only one untaken ticket per
+        CTA leaves the last units available to whichever loaders finish first.
+        """
+        if lane == 0:
+            k = Int32(0)
+            for j in cutlass.range(n1, unroll=1):
+                self._push(s_q, q_full, k, bidx + j * gdx)
+                k = k + 1
+            ticket = Int32(0)
+            while ticket < u2:
+                if k > 0:
+                    prev = k - 1
+                    # The local loader signals take before asking for the next queue entry.
+                    cute.arch.mbarrier_wait(q_full + 2 * QD + prev % QD, (prev // QD) & 1)
+                ticket = _atom_add_relaxed(pool_addr, Int32(1))
+                if ticket < u2:
+                    self._push(s_q, q_full, k, u1 + ticket)
+                    k = k + 1
+            # The epilogue groups consume alternating entries, so each needs its own end marker.
+            self._push(s_q, q_full, k, Int32(-1))
+            self._push(s_q, q_full, k + 1, Int32(-1))
+
+    @cute.jit
     def _mark(self, ws_addr, bidx, slot: int, value):
         if cutlass.const_expr(self.debug):
             _st_relaxed_u32(ws_addr + Int64(WS_DBG) + (Int64(bidx) * DBG_WORDS + slot) * 4, value)
@@ -1075,6 +1144,47 @@ class MoeFp8DecodeEngine(PersistentMoeEngine):
             )
 
     # ------------------------------------------------------------------------------------------------------------
+    def _route_keys(
+        self, r: Int32, lane: Int32, lg_addr: Int64, bias_addr: Int64
+    ) -> tuple[list[Int32], list[Float32]]:
+        # every load first: inline PTX keeps its program order, so a load behind arithmetic would wait for it
+        xs = []
+        bs = []
+        for i in range(9):
+            e = lane + Int32(32 * i)
+            xs.append(_ld_f32(lg_addr + (Int64(r) * NUM_EXPERTS + Int64(e)) * 4))
+            bs.append(_ld_nc_f32(bias_addr + Int64(e) * 4))
+        sc = []
+        key = []
+        for i in range(9):
+            th = cute.math.tanh(_mul_rn(xs[i], Float32(0.5)))
+            s = _fma_rn(Float32(0.5), th, Float32(0.5))
+            sc.append(s)
+            key.append(_f2ord(_add_rn(s, bs[i])))
+        return key, sc
+
+    @cute.jit
+    def prefetch_routed(
+        self, bidx: Int32, lane: Int32, m: Int32, lg_addr: Int64, bias_addr: Int64, w31_addr: Int64
+    ) -> None:
+        """Prefetch a slice of the top expert's FC1 as soon as one row's winner is known.
+
+        Stripe the CTAs over eight evenly spaced rows. For each row, successive CTAs
+        prefetch successive 128 KiB slices of its winning expert. These are cache hints
+        only. The unit schedule and its TMA loads still use the full routing table.
+        """
+        row = ((bidx % ROUTED_PREFETCH_ROWS) * m) // ROUTED_PREFETCH_ROWS
+        keys, scores = self._route_keys(row, lane, lg_addr, bias_addr)
+        best, index, _ = self._best_of_9(keys, scores, Int32(0))
+        mx = _redux_max_u32(best)
+        expert = _redux_min_u32(_sel_eq(best, mx, lane + index * 32, Int32(-1)))
+        if lane < ROUTED_PREFETCH_LANES:
+            tile = (bidx // ROUTED_PREFETCH_ROWS) % ROUTED_PREFETCH_CTAS
+            chunk = tile * ROUTED_PREFETCH_LANES + lane
+            _prefetch_l2(
+                w31_addr + Int64(expert) * (2 * INTER * HIDDEN) + Int64(chunk) * PREFETCH_BYTES
+            )
+
     @cute.jit
     def route_row(
         self,
@@ -1093,20 +1203,7 @@ class MoeFp8DecodeEngine(PersistentMoeEngine):
         times scaling. Writes ids [r][8] and wts [r][8] to the workspace, or with ``to_smem`` to this CTA's
         shared-memory copies.
         """
-        # every load first: inline PTX keeps its program order, so a load behind arithmetic would wait for it
-        xs = []
-        bs = []
-        for i in cutlass.range_constexpr(9):
-            e = lane + Int32(32 * i)
-            xs.append(_ld_f32(lg_addr + (Int64(r) * NUM_EXPERTS + Int64(e)) * 4))
-            bs.append(_ld_nc_f32(bias_addr + Int64(e) * 4))
-        sc = []
-        key = []
-        for i in cutlass.range_constexpr(9):
-            th = cute.math.tanh(_mul_rn(xs[i], Float32(0.5)))
-            s = _fma_rn(Float32(0.5), th, Float32(0.5))
-            sc.append(s)
-            key.append(_f2ord(_add_rn(s, bs[i])))
+        key, sc = self._route_keys(r, lane, lg_addr, bias_addr)
         taken = Int32(0)
         k1, i1, s1 = self._best_of_9(key, sc, taken)
         ids = []
@@ -1829,6 +1926,11 @@ class MoeFp8DecodeEngine(PersistentMoeEngine):
                         _pack_bf16x2(acc4[0], acc4[1]),
                         _pack_bf16x2(acc4[2], acc4[3]),
                     )
+
+
+MoeFp8DecodeEngine.kernel.set_name_prefix(
+    MoeFp8DecodeEngine.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
 
 
 # ----------------------------------------------------------------------------------------------------------------

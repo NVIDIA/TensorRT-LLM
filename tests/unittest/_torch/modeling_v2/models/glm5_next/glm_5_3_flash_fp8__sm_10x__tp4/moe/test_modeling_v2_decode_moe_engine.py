@@ -159,6 +159,16 @@ def test_batch_invariant() -> None:
     permuted = op(x[perm].contiguous(), logits[perm].contiguous(), *rest, workspace)
     assert torch.equal(permuted, full[perm])
 
+    # When every row picks the same eight experts, some CTAs start directly on FC2.
+    # Equal scores must select the lowest ids in order across the local routing cutoff.
+    tied = torch.zeros_like(logits[:10])
+    bias = torch.zeros_like(rest[0])
+    ordered = -torch.arange(bias.numel(), device=bias.device, dtype=bias.dtype)
+    expected = op(x[:10], tied, ordered, *rest[1:], workspace, combine=False).clone()
+    for m in (8, 9, 10):
+        slots = op(x[:m], tied[:m], bias, *rest[1:], workspace, combine=False)
+        assert torch.equal(slots, expected[:m]), m
+
 
 @pytest.mark.parametrize("m", [8, 9, 33, MAX_ROWS])
 def test_partials_sum_to_the_combine(m: int) -> None:
