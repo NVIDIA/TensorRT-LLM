@@ -11,9 +11,11 @@ elements by at most about 5.4e-6 relative (72 ulp).
 
 Workspace: one zero-initialized byte buffer per device, `MAX_ROWS` rows of
 `minimax_m31_fused_softmax_topp_ws_bytes`, kept for the life of the process (CUDA graphs captured with it keep its
-address). Every launch leaves it ready for the next, so it is zeroed once. `prebuild` allocates it outside any
-CUDA-graph capture; a call that finds no workspace allocates one when the stream is not capturing, and inside a capture
-returns None rather than allocating from the graph's private pool. Calls that share it must be stream-ordered.
+address). Every launch leaves it ready for the next, so it is zeroed once, and the allocating stream is synchronized
+after the zero-fill so that a first launch on any stream finds it zeroed. `prebuild` allocates it outside any
+CUDA-graph capture; a call that finds no workspace allocates one when the device's current stream is not capturing, and
+inside a capture returns None rather than allocating from the graph's private pool. Calls that share it must be
+stream-ordered.
 """
 
 from __future__ import annotations
@@ -65,16 +67,20 @@ def _device_index(device: Optional[torch.device]) -> int:
 
 def prebuild(device: Optional[torch.device] = None) -> Optional[torch.Tensor]:
     """Allocate (once) the device's zeroed workspace for MAX_ROWS rows; must run outside a CUDA-graph capture.
-    Returns it, or None when the op is not built or the stream is capturing."""
+    Returns it, or None when the op is not built or the device's current stream is capturing."""
     if fused_softmax_topp_op() is None:
         return None
     idx = _device_index(device)
     if idx not in _WORKSPACES:
-        if torch.cuda.is_current_stream_capturing():
-            return None
-        _WORKSPACES[idx] = torch.zeros(
-            MAX_ROWS * _STATE["ws_bytes"], dtype=torch.uint8, device=torch.device("cuda", idx)
-        )
+        with torch.cuda.device(idx):
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            workspace = torch.zeros(
+                MAX_ROWS * _STATE["ws_bytes"], dtype=torch.uint8, device=torch.device("cuda", idx)
+            )
+            # The zero-fill runs on this stream; the first launch may run on another.
+            torch.cuda.current_stream(idx).synchronize()
+        _WORKSPACES[idx] = workspace
     return _WORKSPACES[idx]
 
 
