@@ -1325,7 +1325,7 @@ class SpecMetadata:
         last copied into this same buffer (nothing else writes it, so it already
         holds them); otherwise this is the plain copy and no record is kept.
         """
-        if self.slot_ids_changed_only:
+        if getattr(self, "slot_ids_changed_only", False):
             key = tuple(per_request_slot_ids)
             last = self._batch_slot_ids_last
             if last[0] is self.batch_slot_ids and last[1] == key:
@@ -1786,7 +1786,7 @@ class SpecMetadata:
                 or not getattr(self, "use_rejection_sampling", False)
                 or self.draft_probs is None):
             return
-        flush = self.draft_probs_flush[0]
+        flush = getattr(self, "draft_probs_flush", (None, ))[0]
         if flush is not None:
             flush(self.draft_probs)
         onehot_vocab = (self.draft_probs_last_dim if self.draft_probs_last_dim
@@ -3374,7 +3374,7 @@ class SpecWorkerBase(nn.Module, ABC):
                                       num_accepted_tokens.device)
         if params is None:
             return num_accepted_tokens
-        if self._force_accept_override is not None:
+        if getattr(self, "_force_accept_override", None) is not None:
             forced = self._apply_force_accept_override(num_accepted_tokens,
                                                        num_contexts,
                                                        runtime_draft_len,
@@ -4212,8 +4212,9 @@ class SpecWorkerBase(nn.Module, ABC):
         with a materially different acceptance path (MTP, Eagle3: relaxed /
         THOP / extra ``input_ids``) override this method entirely.
         """
-        if self._spec_tail is not None:
-            accepted = self._spec_tail.sample_and_accept_draft_tokens(
+        spec_tail = getattr(self, "_spec_tail", None)
+        if spec_tail is not None:
+            accepted = spec_tail.sample_and_accept_draft_tokens(
                 self, logits, attn_metadata, spec_metadata)
             if accepted is not None:
                 return accepted
@@ -4500,7 +4501,7 @@ class SpecWorkerBase(nn.Module, ABC):
                     slot_out = _CHAIN_SPEC_SLOT_OVERRIDE(
                         slot_rows[0], slot_rows[1], runtime_draft_len,
                         full_draft_tokens, target_probs, seed, offset)
-                elif self._block_verify_override is not None:
+                elif getattr(self, "_block_verify_override", None) is not None:
                     slot_out = self._block_verify_override(
                         slot_rows[0], slot_rows[1], full_draft_tokens,
                         target_probs, seed, offset,
@@ -4673,7 +4674,7 @@ class SpecWorkerBase(nn.Module, ABC):
         (seeded sampler on the residual) are both keyed by the request's
         acceptance-slot RNG state, identical on every rank.
         """
-        if self._block_verify_override is not None:
+        if getattr(self, "_block_verify_override", None) is not None:
             verified = self._block_verify_override(
                 draft_probs, None, draft_tokens, target_probs, seed, offset,
                 self._block_verify_emitted_sampler(spec_metadata, seed, offset))
@@ -5231,8 +5232,9 @@ class SpecWorkerBase(nn.Module, ABC):
         Returns:
             next_new_tokens: [batch_size, runtime_draft_len + 1] - Input tokens for next iteration
         """
-        if self._spec_tail is not None:
-            tail_tokens = self._spec_tail.prepare_next_new_tokens(
+        spec_tail = getattr(self, "_spec_tail", None)
+        if spec_tail is not None:
+            tail_tokens = spec_tail.prepare_next_new_tokens(
                 self, accepted_tokens, next_draft_tokens, batch_indices_cuda,
                 batch_size, num_accepted_tokens)
             if tail_tokens is not None:

@@ -493,7 +493,7 @@ class ADPRouter(ABC):
                 identical on every rank (config-derived, not "a payload is
                 pending"), because it picks the collective.
             num_inflight_kv_sends: KV-transfer work this rank must not
-                idle-block on (``PyExecutor._num_inflight_kv_sends``). Counted
+                idle-block on (``py_executor._num_inflight_kv_sends``). Counted
                 with the retiring requests, which the executor's idle vote
                 counts as live work.
         """

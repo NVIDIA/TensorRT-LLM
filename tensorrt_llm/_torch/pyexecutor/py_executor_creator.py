@@ -83,7 +83,8 @@ from .engine.cuda_graph import decode_tokens_per_forward
 from .engine.runners.decoder.inputs import uses_full_generation_page_table
 from .guided_decoder import CapturableGuidedDecoder, GuidedDecoder
 from .hang_diagnostics import monitor_executor_initialization
-from .kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from .kv_cache.kv_cache_manager_v2 import (KVCacheManagerV2,
+                                           set_gpu_phys_piece_max_mib)
 from .model_engine import ModelEngine
 from .model_loader import ModelLoader, construct_checkpoint_loader
 from .py_executor import PyExecutor
@@ -1783,6 +1784,11 @@ def _create_py_executor(
                     "decode-only worker, disable it.")
         skip_est = True
 
+    creator_hooks = runtime_hooks_of(model_engine.model)
+    # The model's GPU physical piece cap (None: the native default), process-wide
+    # like the native allocator it sizes, so set for every model before any
+    # manager is sized.
+    set_gpu_phys_piece_max_mib(creator_hooks.kv_gpu_phys_piece_max_mib)
     kv_cache_creator = KvCacheCreator(
         model_engine=model_engine,
         mapping=mapping,
@@ -1804,6 +1810,8 @@ def _create_py_executor(
                                         0),
         skip_est=skip_est,
         is_disagg=is_disagg,
+        kv_estimation_without_host_tier=creator_hooks.
+        kv_estimation_without_host_tier,
     )
     startup_cleanup.callback(kv_cache_creator.release_encoder_profile_output)
 

@@ -890,6 +890,30 @@ def _ctx_batch_wait_skip_enabled(hooks: RuntimeHooks) -> bool:
     return bool(hooks.ctx_batch_wait_skip) and not _CTX_BATCH_WAIT_SKIP_KILLED
 
 
+def _num_inflight_kv_sends(executor: "PyExecutor") -> int:
+    """KV-transfer work ``executor``'s rank must not idle-block on (RuntimeHooks.kv_send_reap), else 0.
+
+    Context requests whose KV send is in flight, plus responses buffered for
+    the next synced flush: under attention DP a failed request (a KV
+    transfer error or timeout) leaves ``active_requests`` at once while its
+    error response waits in ``_pending_transfer_responses`` (or, for a
+    timeout, in the coordinator's ``_pending_timed_out_requests``) for the
+    flush later in the iteration. Counting them keeps the fetch from
+    blocking on the request queue before that flush runs, and keeps a
+    worker with sends outstanding polling them.
+    """
+    if (not getattr(executor, "_kv_send_reap", False)
+            or executor.kv_cache_transceiver is None):
+        return 0
+    pending = (len(executor._pending_transfer_responses) +
+               len(executor._pending_response_terminations) +
+               len(getattr(executor.disagg, "_pending_timed_out_requests", ())))
+    transfers = getattr(executor, "async_transfer_manager", None)
+    if transfers is None:
+        return pending
+    return pending + len(transfers.requests_in_transfer())
+
+
 def _arm_runtime_opt_ins(hooks: RuntimeHooks) -> bool:
     """Arm the process-wide features ``hooks`` opt into; return whether to arm
     the late-compile detector after warmup.
@@ -4723,28 +4747,6 @@ class PyExecutor:
                 and transfers is not None and any(
                     self.disagg.supports_logical_context_cancellation(req)
                     for req in transfers.requests_in_transfer().values()))
-
-    def _num_inflight_kv_sends(self) -> int:
-        """KV-transfer work this rank must not idle-block on (RuntimeHooks.kv_send_reap), else 0.
-
-        Context requests whose KV send is in flight, plus responses buffered for
-        the next synced flush: under attention DP a failed request (a KV
-        transfer error or timeout) leaves ``active_requests`` at once while its
-        error response waits in ``_pending_transfer_responses`` (or, for a
-        timeout, in the coordinator's ``_pending_timed_out_requests``) for the
-        flush later in the iteration. Counting them keeps the fetch from
-        blocking on the request queue before that flush runs, and keeps a
-        worker with sends outstanding polling them.
-        """
-        if not self._kv_send_reap or self.kv_cache_transceiver is None:
-            return 0
-        pending = (len(self._pending_transfer_responses) +
-                   len(self._pending_response_terminations) +
-                   len(getattr(self.disagg, "_pending_timed_out_requests", ())))
-        transfers = getattr(self, "async_transfer_manager", None)
-        if transfers is None:
-            return pending
-        return pending + len(transfers.requests_in_transfer())
 
     def _adp_early_fetch_armed(self) -> bool:
         """Whether the overlap loop fetches new requests right after each launch.
@@ -8893,7 +8895,7 @@ class PyExecutor:
             extra_ints,
             iter_stats_payload=iter_stats_payload,
             num_pending_new_requests=num_pending_new_requests,
-            num_inflight_kv_sends=self._num_inflight_kv_sends())
+            num_inflight_kv_sends=_num_inflight_kv_sends(self))
         any_error = any(vector[0] > 0 for vector in vectors)
         any_timeout = any(vector[2] > 0 for vector in vectors)
 
@@ -12355,7 +12357,7 @@ class PyExecutor:
                     num_pending_new_requests=num_pending_new_requests,
                     include_kv_cache_load=self._kv_load_tracker.enabled,
                     iter_stats_enabled=self.enable_iter_perf_stats,
-                    num_inflight_kv_sends=self._num_inflight_kv_sends())
+                    num_inflight_kv_sends=_num_inflight_kv_sends(self))
                 if remote_tail_adp:
                     self._select_remote_tail_phase(all_rank_states, context_ids,
                                                    generation_ids)
@@ -12398,7 +12400,7 @@ class PyExecutor:
         else:
             total_num_active_requests = len(active_requests)
             total_num_live_requests = (total_num_active_requests +
-                                       self._num_inflight_kv_sends())
+                                       _num_inflight_kv_sends(self))
             if self.adp_router.exclude_retiring_requests:
                 # Retiring requests hold a seat from the overlap headroom, not
                 # one that admission hands out (see

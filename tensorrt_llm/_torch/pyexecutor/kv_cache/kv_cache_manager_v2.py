@@ -13455,7 +13455,10 @@ class KVCacheManagerV2(BaseResourceManager):
             else:
                 new_capacity = kv_cache.capacity - rewind_len
             history_length = self._generation_history_length(req)
-            if self._resize_guard_counts is not None and history_length is not None:
+            if (
+                getattr(self, "_resize_guard_counts", None) is not None
+                and history_length is not None
+            ):
                 new_capacity, history_length, skip = self._guard_generation_resize(
                     req, kv_cache, new_capacity, history_length
                 )

@@ -108,8 +108,7 @@ from .kv_cache.fp4_mla_layout_hooks import Fp4MlaLayoutHooks
 from .kv_cache.kv_cache_manager_v2 import (DRAFT_KV_OPT_IN_KWARGS,
                                            KVCacheLayerOwner, KVCacheLayerSpec,
                                            KVCacheManagerV2, Role,
-                                           _resolve_v2_max_attention_window_vec,
-                                           set_gpu_phys_piece_max_mib)
+                                           _resolve_v2_max_attention_window_vec)
 from .kv_cache.mamba_cache_manager import (CppMambaHybridCacheManager,
                                            MambaHybridCacheManagerV2,
                                            MixedMambaHybridCacheManager,
@@ -1343,6 +1342,10 @@ class KvCacheCreator:
     # The model's standalone-drafter KV-cache opt-ins (``_draft_kv_opt_ins``);
     # none without a drafter.
     _draft_kv_opt_ins: types.MappingProxyType = types.MappingProxyType({})
+    # The estimation probes get no host tier (the model's
+    # RuntimeHooks.kv_estimation_without_host_tier, passed by the executor
+    # creator); off unless the model declares it.
+    _kv_estimation_without_host_tier: bool = False
 
     # This rank's donation (remote_cache_config.donor), started before the
     # estimation so that clients do not wait out the warmup; the final target
@@ -1373,13 +1376,10 @@ class KvCacheCreator:
         draft_config: Optional[ModelConfig] = None,
         skip_est: bool = False,
         gen_preemption_headroom: int = 0,
+        kv_estimation_without_host_tier: bool = False,
     ):
         self._model_engine = model_engine
-        # The model's GPU physical piece cap (RuntimeHooks.kv_gpu_phys_piece_max_mib;
-        # None: the native default), process-wide like the native allocator it
-        # sizes, set before any manager is sized.
-        set_gpu_phys_piece_max_mib(
-            runtime_hooks_of(model_engine.model).kv_gpu_phys_piece_max_mib)
+        self._kv_estimation_without_host_tier = kv_estimation_without_host_tier
         # Per-creator, applied to the draft manager it builds only; only a
         # speculative engine builds one.
         if speculative_config is not None:
@@ -4971,8 +4971,7 @@ class KvCacheCreator:
         # after the probe. A model that opts out (RuntimeHooks.
         # kv_estimation_without_host_tier) gives them none, so that memory
         # stays free for the rest of the node.
-        if estimating_kv_cache and runtime_hooks_of(
-                self._model_engine.model).kv_estimation_without_host_tier:
+        if estimating_kv_cache and self._kv_estimation_without_host_tier:
             self_kv_cache_config = self_kv_cache_config.model_copy(
                 update={"host_cache_size": 0})
             if draft_kv_cache_config is not None:
