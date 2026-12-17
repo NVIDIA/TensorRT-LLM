@@ -17,8 +17,10 @@
 """Submit, monitor, and collect FMHA GPU microbenchmark jobs on a Slurm cluster.
 
 Supports Pyxis/Enroot container execution (``--container-image``, ``--container-mounts``,
-``--container-name``), automatic SM-version-to-partition routing (``--sm-partition``),
-and dry-run script rendering for offline inspection and unit testing.
+``--container-name``), single-GPU MPI/PMIx deadlock avoidance (``--mpi=none`` plus MPI env
+stripping), automatic system CUDA NVRTC alignment (``LD_PRELOAD``), remote SSH submission
+(``--ssh-host`` for login nodes sharing NFS), automatic SM-version-to-partition routing
+(``--sm-partition``), and dry-run script rendering for offline inspection and unit testing.
 """
 
 from __future__ import annotations
@@ -45,14 +47,23 @@ class SlurmBenchmarkConfig:
 
     partition: str | None = None
     account: str | None = None
+    ssh_host: str | None = None
     container_image: str | None = None
     container_name: str | None = None
     container_mounts: list[str] = field(default_factory=list)
+    no_container_mount_home: bool = True
     nodes: int = 1
     ntasks: int = 1
     gpus_per_node: int = 1
+    cpus_per_task: int | None = None
+    exclude_nodes: str | None = None
     time_limit: str = "01:00:00"
     job_name: str = "fmha-rule-bench"
+    python_executable: str = "python3"
+    mpi_mode: str | None = "none"
+    strip_mpi_env: bool = True
+    preload_cuda_nvrtc: bool = True
+    extra_env: dict[str, str] = field(default_factory=dict)
     extra_sbatch_args: list[str] = field(default_factory=list)
     extra_srun_args: list[str] = field(default_factory=list)
     sm_partition_map: dict[int, str] = field(default_factory=dict)
@@ -79,6 +90,20 @@ def parse_sm_partition_map(entries: list[str]) -> dict[int, str]:
             raise ValueError(f"Empty partition name in {entry!r}.")
         mapping[sm] = part
     return mapping
+
+
+def parse_env_vars(entries: list[str]) -> dict[str, str]:
+    """Parse ``KEY=VALUE`` CLI specs for container environment passthrough."""
+    env_map: dict[str, str] = {}
+    for entry in entries:
+        if "=" not in entry:
+            raise ValueError(f"Expected KEY=VALUE, got {entry!r}.")
+        key, val = entry.split("=", 1)
+        key = key.strip()
+        if not key or not key.replace("_", "").isalnum() or key[0].isdigit():
+            raise ValueError(f"Invalid environment variable name {key!r} in {entry!r}.")
+        env_map[key] = val
+    return env_map
 
 
 def resolve_partition_for_plan(
@@ -109,7 +134,6 @@ def render_sbatch_script(
 
     sbatch_lines = [
         "#!/usr/bin/env bash",
-        "set -euo pipefail",
         f"#SBATCH --job-name={config.job_name}",
         f"#SBATCH --nodes={config.nodes}",
         f"#SBATCH --ntasks={config.ntasks}",
@@ -121,6 +145,10 @@ def render_sbatch_script(
         sbatch_lines.append(f"#SBATCH --partition={partition}")
     if config.account:
         sbatch_lines.append(f"#SBATCH --account={config.account}")
+    if config.cpus_per_task is not None:
+        sbatch_lines.append(f"#SBATCH --cpus-per-task={config.cpus_per_task}")
+    if config.exclude_nodes:
+        sbatch_lines.append(f"#SBATCH --exclude={config.exclude_nodes}")
     for arg in config.extra_sbatch_args:
         sbatch_lines.append(f"#SBATCH {arg}")
 
@@ -136,18 +164,23 @@ def render_sbatch_script(
             mounts.append(mount)
 
     srun_cmd = ["srun"]
+    if config.mpi_mode:
+        srun_cmd.append(f"--mpi={config.mpi_mode}")
     if config.container_name:
         srun_cmd.extend(["--container-name", config.container_name])
     elif config.container_image:
         srun_cmd.extend(["--container-image", config.container_image])
-    if config.container_name or config.container_image:
+    use_container = bool(config.container_name or config.container_image)
+    if use_container:
+        if config.no_container_mount_home:
+            srun_cmd.append("--no-container-mount-home")
         srun_cmd.extend(["--container-mounts", ",".join(mounts)])
         srun_cmd.extend(["--container-workdir", str(repo_root)])
     srun_cmd.extend(config.extra_srun_args)
 
     bench_script = repo_root / "scripts" / "fmha_selection" / "benchmark_fmha_candidates.py"
     bench_cmd = [
-        "python3",
+        config.python_executable,
         str(bench_script),
         "--repo-root",
         str(repo_root),
@@ -167,16 +200,52 @@ def render_sbatch_script(
     if config.allow_sm_mismatch:
         bench_cmd.append("--allow-sm-mismatch")
 
-    env_prefix = "TRTLLM_FMHA_BYPASS_PERF_GATE=1 " if config.bypass_perf_gates else ""
-    inner_cmd = f"{env_prefix}" + " ".join(shlex.quote(tok) for tok in bench_cmd)
-    full_srun = (
-        " ".join(shlex.quote(tok) for tok in srun_cmd) + f" bash -lc {shlex.quote(inner_cmd)}"
-    )
+    inner_lines = ["set -euo pipefail"]
+    if use_container and config.no_container_mount_home:
+        inner_lines.extend(
+            [
+                'TMP_ROOT="/tmp/fmha_bench_${SLURM_JOB_ID:-$$}"',
+                'mkdir -p "$TMP_ROOT/home" "$TMP_ROOT/tmp" "$TMP_ROOT/triton"',
+                "trap 'rm -rf \"$TMP_ROOT\"' EXIT",
+                'export HOME="$TMP_ROOT/home"',
+                'export TMPDIR="$TMP_ROOT/tmp"',
+                'export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-$TMP_ROOT/triton}"',
+            ]
+        )
+    if config.strip_mpi_env:
+        inner_lines.extend(
+            [
+                "for v in $(env | awk -F= '/^(SLURM_|PMIX_|PMI_|OMPI_|PRTE_|HYDRA_|I_MPI_)/{print $1}'); do",
+                '  unset "$v"',
+                "done",
+            ]
+        )
+    if config.preload_cuda_nvrtc:
+        inner_lines.extend(
+            [
+                "if [ -f /usr/local/cuda/lib64/libnvrtc.so ]; then",
+                '  export LD_LIBRARY_PATH="/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"',
+                '  export LD_PRELOAD="/usr/local/cuda/lib64/libnvrtc.so${LD_PRELOAD:+:$LD_PRELOAD}"',
+                "fi",
+            ]
+        )
+    if config.bypass_perf_gates:
+        inner_lines.append("export TRTLLM_FMHA_BYPASS_PERF_GATE=1")
+    for key, val in sorted(config.extra_env.items()):
+        inner_lines.append(f"export {key}={shlex.quote(val)}")
+    inner_lines.append(" ".join(shlex.quote(tok) for tok in bench_cmd))
+
+    full_srun = " ".join(shlex.quote(tok) for tok in srun_cmd) + ' bash -c "$INNER_SCRIPT"'
 
     body = [
         *sbatch_lines,
         "",
+        "set -euo pipefail",
         f"cd {shlex.quote(str(repo_root))}",
+        "INNER_SCRIPT=$(cat <<'__FMHA_BENCH_INNER__'",
+        *inner_lines,
+        "__FMHA_BENCH_INNER__",
+        ")",
         "set +e",
         full_srun,
         "RC=$?",
@@ -188,12 +257,49 @@ def render_sbatch_script(
     return "\n".join(body)
 
 
-def _query_slurm_job_state(job_id: str) -> str | None:
-    proc = subprocess.run(
-        ["squeue", "-j", job_id, "-h", "-o", "%T"],
+def _build_slurm_subprocess_cmd(
+    args: list[str],
+    *,
+    ssh_host: str | None = None,
+    cwd: Path | None = None,
+) -> tuple[list[str], Path | None]:
+    """Build a local or SSH-wrapped Slurm CLI command."""
+    if not ssh_host:
+        return list(args), cwd
+    remote_cmd = " ".join(shlex.quote(tok) for tok in args)
+    if cwd is not None:
+        remote_cmd = f"cd {shlex.quote(str(cwd))} && {remote_cmd}"
+    return [
+        "ssh",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=15",
+        ssh_host,
+        remote_cmd,
+    ], None
+
+
+def _run_slurm_command(
+    args: list[str],
+    *,
+    ssh_host: str | None = None,
+    cwd: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    cmd, local_cwd = _build_slurm_subprocess_cmd(args, ssh_host=ssh_host, cwd=cwd)
+    return subprocess.run(
+        cmd,
+        cwd=local_cwd,
         capture_output=True,
         text=True,
         check=False,
+    )
+
+
+def _query_slurm_job_state(job_id: str, *, ssh_host: str | None = None) -> str | None:
+    proc = _run_slurm_command(
+        ["squeue", "-j", job_id, "-h", "-o", "%T"],
+        ssh_host=ssh_host,
     )
     if proc.returncode != 0:
         return None
@@ -236,15 +342,14 @@ def submit_and_wait_slurm_benchmark(
             "script_path": str(script_path),
             "output_path": str(output_path),
             "partition": resolved_partition,
+            "ssh_host": config.ssh_host,
             "job_id": None,
         }
 
-    submit_proc = subprocess.run(
+    submit_proc = _run_slurm_command(
         ["sbatch", "--parsable", str(script_path)],
+        ssh_host=config.ssh_host,
         cwd=repo_root,
-        capture_output=True,
-        text=True,
-        check=False,
     )
     if submit_proc.returncode != 0:
         raise RuntimeError(
@@ -275,15 +380,25 @@ def submit_and_wait_slurm_benchmark(
                 "status": "completed",
                 "job_id": job_id,
                 "partition": resolved_partition,
+                "ssh_host": config.ssh_host,
                 "script_path": str(script_path),
                 "log_path": str(log_path),
                 "output_path": str(output_path),
             }
 
-        state = _query_slurm_job_state(job_id)
+        state = _query_slurm_job_state(job_id, ssh_host=config.ssh_host)
         if state is None:
-            # Job left squeue: give shared FS a moment to flush sentinel/output.
-            time.sleep(min(2.0, config.poll_interval_sec))
+            # Job left squeue: retry briefly while forcing directory revalidation
+            # so NFS attribute caches on remote submitters observe sentinel/output.
+            step_sec = min(1.0, config.poll_interval_sec)
+            for _ in range(15):
+                try:
+                    list(work_dir.iterdir())
+                except OSError:
+                    pass
+                if sentinel_path.is_file():
+                    break
+                time.sleep(step_sec)
             if sentinel_path.is_file():
                 continue
             tail = (
@@ -298,7 +413,7 @@ def submit_and_wait_slurm_benchmark(
         last_state = state
         time.sleep(config.poll_interval_sec)
 
-    subprocess.run(["scancel", job_id], check=False)
+    _run_slurm_command(["scancel", job_id], ssh_host=config.ssh_host)
     raise TimeoutError(
         f"Slurm benchmark job {job_id} timed out after {config.timeout_sec}s (last state={last_state})."
     )
@@ -314,9 +429,55 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--work-dir", type=Path, required=True)
     parser.add_argument("--partition", type=str, default=None)
     parser.add_argument("--account", type=str, default=None)
+    parser.add_argument(
+        "--ssh-host",
+        type=str,
+        default=None,
+        help="Optional SSH login node (e.g. dlcluster) when submitting from a host without local sbatch.",
+    )
     parser.add_argument("--container-image", type=str, default=None)
     parser.add_argument("--container-name", type=str, default=None)
     parser.add_argument("--container-mount", action="append", default=[])
+    parser.add_argument(
+        "--mount-container-home",
+        action="store_true",
+        help="Mount user $HOME inside Pyxis container (default disables home mount and uses /tmp).",
+    )
+    parser.add_argument("--cpus-per-task", type=int, default=None)
+    parser.add_argument(
+        "--exclude",
+        type=str,
+        default=None,
+        help="Comma-separated Slurm node list to exclude via #SBATCH --exclude.",
+    )
+    parser.add_argument(
+        "--python",
+        type=str,
+        default="python3",
+        help="Python executable path inside the container (default: python3).",
+    )
+    parser.add_argument(
+        "--mpi",
+        type=str,
+        default="none",
+        help="Value for srun --mpi=<mode> (default: none; pass '' to omit).",
+    )
+    parser.add_argument(
+        "--keep-mpi-env",
+        action="store_true",
+        help="Keep SLURM_*/PMIX_*/OMPI_* env vars inside container instead of stripping for single-GPU mpi4py safety.",
+    )
+    parser.add_argument(
+        "--no-preload-cuda-nvrtc",
+        action="store_true",
+        help="Disable automatic LD_PRELOAD of /usr/local/cuda/lib64/libnvrtc.so.",
+    )
+    parser.add_argument(
+        "--env",
+        action="append",
+        default=[],
+        help="Extra KEY=VALUE env var exported inside container (repeatable, e.g. --env FLASHINFER_CUBIN_DIR=/path).",
+    )
     parser.add_argument(
         "--sm-partition",
         action="append",
@@ -339,11 +500,20 @@ def main(argv: list[str] | None = None) -> int:
     config = SlurmBenchmarkConfig(
         partition=args.partition,
         account=args.account,
+        ssh_host=args.ssh_host,
         container_image=args.container_image,
         container_name=args.container_name,
         container_mounts=args.container_mount,
+        no_container_mount_home=not args.mount_container_home,
+        cpus_per_task=args.cpus_per_task,
+        exclude_nodes=args.exclude,
         time_limit=args.time_limit,
         job_name=args.job_name,
+        python_executable=args.python,
+        mpi_mode=args.mpi or None,
+        strip_mpi_env=not args.keep_mpi_env,
+        preload_cuda_nvrtc=not args.no_preload_cuda_nvrtc,
+        extra_env=parse_env_vars(args.env),
         sm_partition_map=parse_sm_partition_map(args.sm_partition),
         poll_interval_sec=args.poll_interval,
         timeout_sec=args.timeout,

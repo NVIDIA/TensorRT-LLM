@@ -34,6 +34,7 @@ from tensorrt_llm._torch.attention.backends.fmha.selection import (
     FmhaSelectionPolicy,
     FmhaSelectionRule,
     FmhaSelector,
+    expand_fmha_lib_names,
 )
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
@@ -577,3 +578,95 @@ def test_cute_dsl_mla_perf_gate_bypass_skips_perf_table_but_keeps_can_implement(
         supported_bad, reason_bad = fmha._is_supported_with_reason(q, attn, meta, fwd)
         assert supported_bad is False
         assert "unsupported head_dim" in reason_bad
+
+
+def test_minimax_m3_sm103_tp4_target_fmha_rules_loading_and_ranking():
+    repo_root = Path(__file__).resolve().parents[4]
+    target_dir = (
+        repo_root
+        / "tensorrt_llm"
+        / "_torch"
+        / "modeling_v2"
+        / "models"
+        / "minimax_m3"
+        / "minimax_m3_nvfp4__sm_103__tp4"
+    )
+    cfg = load_target_fmha_config(target_dir)
+    assert cfg.fmha_selector is not None
+    assert cfg.fmha_libs is not None
+    assert {"msa_prefill", "msa_decode", "trtllm_gen", "prims_ts", "flashinfer_trtllm_gen"} <= set(
+        cfg.fmha_libs
+    )
+    expanded = list(expand_fmha_lib_names(cfg.fmha_libs))
+
+    # Main trunk MSA context -> msa_prefill first.
+    msa_ctx = FmhaSelectionContext(
+        phase="context",
+        sm_version=103,
+        is_mla=False,
+        num_heads=16,
+        num_kv_heads=1,
+        head_dim=128,
+        sparse_algorithm="minimax_m3",
+    )
+    ranked, matched = cfg.fmha_selector.rank_library_names(msa_ctx, expanded)
+    assert ranked[0] == "msa_prefill"
+    assert matched == ("sm103_msa_context_prefer_msa_prefill",)
+
+    # Main trunk MSA generation -> msa_decode first.
+    msa_gen = FmhaSelectionContext(
+        phase="generation",
+        sm_version=103,
+        is_mla=False,
+        num_heads=16,
+        num_kv_heads=1,
+        head_dim=128,
+        sparse_algorithm="minimax_m3",
+    )
+    ranked, matched = cfg.fmha_selector.rank_library_names(msa_gen, expanded)
+    assert ranked[0] == "msa_decode"
+    assert matched == ("sm103_msa_generation_prefer_msa_decode",)
+
+    # Eagle3 drafter dense GQA context -> prims_ts > trtllm_gen > flashinfer_trtllm_gen.
+    draft_ctx = FmhaSelectionContext(
+        phase="context",
+        sm_version=103,
+        is_mla=False,
+        num_heads=16,
+        num_kv_heads=1,
+        head_dim=128,
+        sparse_algorithm=None,
+    )
+    ranked, matched = cfg.fmha_selector.rank_library_names(draft_ctx, expanded)
+    assert ranked[:3] == ["prims_ts", "trtllm_gen", "flashinfer_trtllm_gen"]
+    assert matched == ("sm103_drafter_gqa_context_prefer_prims_ts_trtllm_gen",)
+
+    # Eagle3 drafter FP8 GQA generation -> trtllm_gen > prims_ts > flashinfer_trtllm_gen.
+    draft_fp8 = FmhaSelectionContext(
+        phase="generation",
+        sm_version=103,
+        is_mla=False,
+        num_heads=16,
+        num_kv_heads=1,
+        head_dim=128,
+        has_fp8_kv_cache=True,
+        sparse_algorithm=None,
+    )
+    ranked, matched = cfg.fmha_selector.rank_library_names(draft_fp8, expanded)
+    assert ranked[:3] == ["trtllm_gen", "prims_ts", "flashinfer_trtllm_gen"]
+    assert matched == ("sm103_drafter_gqa_generation_fp8_prefer_trtllm_gen",)
+
+    # Eagle3 drafter BF16 GQA generation -> trtllm_gen > flashinfer_trtllm_gen > prims_ts.
+    draft_bf16 = FmhaSelectionContext(
+        phase="generation",
+        sm_version=103,
+        is_mla=False,
+        num_heads=16,
+        num_kv_heads=1,
+        head_dim=128,
+        has_fp8_kv_cache=False,
+        sparse_algorithm=None,
+    )
+    ranked, matched = cfg.fmha_selector.rank_library_names(draft_bf16, expanded)
+    assert ranked[:3] == ["trtllm_gen", "flashinfer_trtllm_gen", "prims_ts"]
+    assert matched == ("sm103_drafter_gqa_generation_bf16_prefer_trtllm_gen",)

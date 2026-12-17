@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -477,6 +478,10 @@ def test_slurm_benchmark_script_rendering_and_dry_run(tmp_path: Path) -> None:
         partition="fallback_part",
         account="llm_acct",
         container_image="/images/trtllm.sqsh",
+        exclude_nodes="4u4g-gen-0097",
+        cpus_per_task=8,
+        python_executable="/opt/venv/bin/python",
+        extra_env={"FLASHINFER_CUBIN_DIR": "/cache/flashinfer"},
         sm_partition_map=slurm_benchmark.parse_sm_partition_map(
             ["sm100=b200_part", "90=h100_part"]
         ),
@@ -489,10 +494,93 @@ def test_slurm_benchmark_script_rendering_and_dry_run(tmp_path: Path) -> None:
     assert info["partition"] == "b200_part"
     script_text = Path(info["script_path"]).read_text(encoding="utf-8")
     assert "#SBATCH --partition=b200_part" in script_text
+    # Slurm stops parsing #SBATCH directives at the first executable line.
+    non_blank_lines = [ln for ln in script_text.splitlines() if ln.strip()]
+    first_exec_idx = next(idx for idx, ln in enumerate(non_blank_lines) if not ln.startswith("#"))
+    assert all(
+        idx < first_exec_idx for idx, ln in enumerate(non_blank_lines) if ln.startswith("#SBATCH ")
+    )
     assert "#SBATCH --account=llm_acct" in script_text
+    assert "#SBATCH --exclude=4u4g-gen-0097" in script_text
+    assert "#SBATCH --cpus-per-task=8" in script_text
+    assert "--mpi=none" in script_text
+    assert "--no-container-mount-home" in script_text
     assert "--container-image /images/trtllm.sqsh" in script_text
-    assert "TRTLLM_FMHA_BYPASS_PERF_GATE=1" in script_text
+    assert "SLURM_|PMIX_|PMI_|OMPI_" in script_text
+    assert "/usr/local/cuda/lib64/libnvrtc.so" in script_text
+    assert "export TRTLLM_FMHA_BYPASS_PERF_GATE=1" in script_text
+    assert "export FLASHINFER_CUBIN_DIR=/cache/flashinfer" in script_text
+    assert "/opt/venv/bin/python" in script_text
     assert "benchmark_fmha_candidates.py" in script_text
+
+    # Opting out of hardening flags omits them cleanly.
+    opt_out_cfg = slurm_benchmark.SlurmBenchmarkConfig(
+        container_image="/images/trtllm.sqsh",
+        no_container_mount_home=False,
+        mpi_mode=None,
+        strip_mpi_env=False,
+        preload_cuda_nvrtc=False,
+        dry_run=True,
+    )
+    opt_out_script = slurm_benchmark.render_sbatch_script(
+        tmp_path, plan_path, output_path, work_dir, opt_out_cfg
+    )
+    assert "--mpi=" not in opt_out_script
+    assert "--no-container-mount-home" not in opt_out_script
+    assert "PMIX_" not in opt_out_script
+    assert "libnvrtc.so" not in opt_out_script
+
+
+def test_slurm_benchmark_ssh_host_submission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert slurm_benchmark.parse_env_vars(["FOO=bar=baz", "X=1"]) == {
+        "FOO": "bar=baz",
+        "X": "1",
+    }
+    with pytest.raises(ValueError):
+        slurm_benchmark.parse_env_vars(["1BAD=val"])
+
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(
+        json.dumps({"plans": [{"rule_file": "r.json", "sm_versions": [100]}]}),
+        encoding="utf-8",
+    )
+    output_path = tmp_path / "results.json"
+    work_dir = tmp_path / "slurm_work"
+    sentinel_path = work_dir / "fmha-rule-bench.done"
+
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(cmd, cwd=None, capture_output=True, text=True, check=False):
+        seen_cmds.append(list(cmd))
+        remote_str = cmd[-1]
+        if "sbatch" in remote_str:
+            return subprocess.CompletedProcess(cmd, 0, stdout="987654\n", stderr="")
+        if "squeue" in remote_str:
+            output_path.write_text(json.dumps({"results": []}), encoding="utf-8")
+            sentinel_path.write_text("0\n", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, stdout="RUNNING\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(slurm_benchmark.subprocess, "run", fake_run)
+    cfg = slurm_benchmark.SlurmBenchmarkConfig(
+        ssh_host="dlcluster",
+        partition="b100_preprod",
+        poll_interval_sec=0.01,
+        timeout_sec=5.0,
+    )
+    info = slurm_benchmark.submit_and_wait_slurm_benchmark(
+        tmp_path, plan_path, output_path, work_dir, cfg
+    )
+    assert info["status"] == "completed"
+    assert info["job_id"] == "987654"
+    assert info["ssh_host"] == "dlcluster"
+    assert len(seen_cmds) >= 2
+    assert seen_cmds[0][:5] == ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15"]
+    assert seen_cmds[0][5] == "dlcluster"
+    assert "sbatch --parsable" in seen_cmds[0][6]
+    assert "squeue -j 987654" in seen_cmds[1][6]
 
 
 def test_end_to_end_trigger_with_benchmark_results_updates_threshold(tmp_path: Path) -> None:
@@ -856,3 +944,27 @@ def test_github_workflow_fmha_rules_sync_structure():
     assert "--benchmark-plan-output fmha_sync_artifacts/benchmark_plan.json" in raw_text
     assert "--pr-body-output fmha_sync_artifacts/pr_body.md" in raw_text
     assert "commit -s" in raw_text
+
+
+def test_real_modeling_v2_target_rule_auto_discovery_and_validation():
+    discovered = detect_fmha_changes.discover_rule_files(_REPO_ROOT, include_examples=False)
+    rel_paths = [p.relative_to(_REPO_ROOT).as_posix() for p in discovered]
+    expected = (
+        "tensorrt_llm/_torch/modeling_v2/models/minimax_m3/"
+        "minimax_m3_nvfp4__sm_103__tp4/fmha_rules.json"
+    )
+    assert expected in rel_paths
+
+    policy_path = _REPO_ROOT / expected
+    policy_data = json.loads(policy_path.read_text(encoding="utf-8"))
+    errors, warnings = validate_rules.validate_policy_dict(
+        policy_data,
+        repo_root=_REPO_ROOT,
+        catalog=extract_fmha_catalog.extract_fmha_catalog(_REPO_ROOT),
+    )
+    assert errors == []
+    assert warnings == []
+    assert len(policy_data["rules"]) == 5
+
+    manifest = detect_fmha_changes.detect_changes(_REPO_ROOT, include_examples=False)
+    assert manifest["needs_update"] is False

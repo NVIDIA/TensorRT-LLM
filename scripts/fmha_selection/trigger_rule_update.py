@@ -42,6 +42,7 @@ if __package__:
     from .fit_thresholds import fit_benchmark_results, format_proposals_markdown
     from .slurm_benchmark import (
         SlurmBenchmarkConfig,
+        parse_env_vars,
         parse_sm_partition_map,
         submit_and_wait_slurm_benchmark,
     )
@@ -53,6 +54,7 @@ else:
     from fit_thresholds import fit_benchmark_results, format_proposals_markdown
     from slurm_benchmark import (
         SlurmBenchmarkConfig,
+        parse_env_vars,
         parse_sm_partition_map,
         submit_and_wait_slurm_benchmark,
     )
@@ -417,9 +419,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sigma-multiplier", type=float, default=2.0)
     parser.add_argument("--slurm-partition", type=str, default=None)
     parser.add_argument("--slurm-account", type=str, default=None)
+    parser.add_argument("--slurm-ssh-host", type=str, default=None)
     parser.add_argument("--slurm-container-image", type=str, default=None)
     parser.add_argument("--slurm-container-name", type=str, default=None)
     parser.add_argument("--slurm-container-mount", action="append", default=[])
+    parser.add_argument("--slurm-exclude", type=str, default=None)
+    parser.add_argument("--slurm-cpus-per-task", type=int, default=None)
+    parser.add_argument("--slurm-python", type=str, default="python3")
+    parser.add_argument("--slurm-mpi", type=str, default="none")
+    parser.add_argument("--slurm-keep-mpi-env", action="store_true")
+    parser.add_argument("--slurm-no-preload-cuda-nvrtc", action="store_true")
+    parser.add_argument("--slurm-env", action="append", default=[])
     parser.add_argument("--slurm-sm-partition", action="append", default=[])
     parser.add_argument("--slurm-time-limit", type=str, default="01:00:00")
     parser.add_argument("--slurm-dry-run", action="store_true")
@@ -486,9 +496,17 @@ def main(argv: list[str] | None = None) -> int:
                 slurm_cfg = SlurmBenchmarkConfig(
                     partition=args.slurm_partition,
                     account=args.slurm_account,
+                    ssh_host=args.slurm_ssh_host,
                     container_image=args.slurm_container_image,
                     container_name=args.slurm_container_name,
                     container_mounts=args.slurm_container_mount,
+                    cpus_per_task=args.slurm_cpus_per_task,
+                    exclude_nodes=args.slurm_exclude,
+                    python_executable=args.slurm_python,
+                    mpi_mode=args.slurm_mpi or None,
+                    strip_mpi_env=not args.slurm_keep_mpi_env,
+                    preload_cuda_nvrtc=not args.slurm_no_preload_cuda_nvrtc,
+                    extra_env=parse_env_vars(args.slurm_env),
                     sm_partition_map=parse_sm_partition_map(args.slurm_sm_partition),
                     time_limit=args.slurm_time_limit,
                     allow_sm_mismatch=args.allow_sm_mismatch,
