@@ -731,7 +731,7 @@ def cute_dsl_fmha_plp_fwd(
         )
     partials = inputs.q_seed
     if tail is not None:
-        partials = _partial_rows(o.device, tail[7] * 2 * TILE * PARTIAL_ROW_PITCH)
+        partials = _partial_rows(o.device, tail.partial_tiles * 2 * TILE * PARTIAL_ROW_PITCH)
         merge_args = (
             view(partials),
             view(inputs.v_scale),
@@ -741,12 +741,9 @@ def cute_dsl_fmha_plp_fwd(
             query_tiles,
             heads_q,
             heads_k,
-            tail[1],
-            tail[2],
-            tail[3],
-            tail[4],
-            tail[5],
-            tail[6],
+            tail.full_ctas,
+            tail.tail_ctas,
+            tail.splits,
             packed_tail,
         )
     packed_q4 = inputs.packed_q4 if packed_tail else inputs.v_sf

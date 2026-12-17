@@ -64,7 +64,7 @@ class PlpTileSchedulerParams(FmhaStaticTileSchedulerParams):
         """
         :param is_persistent: Whether to use persistent kernel mode.
         :param problem_shape_mhb: Problem shape in (M, H, B) format.
-        :param tail_plan: A `TailPlan`, or its nine values in order; None for no split.
+        :param tail_plan: A `TailPlan`, or its six values in order; None for no split.
         :param cluster_ctas: CTAs per cluster of the launch, a power of two. Required with a
             `tail_plan`.
         :param packed_tail: (KV heads, query heads per KV head), or None.
@@ -164,15 +164,6 @@ class PlpTileScheduler(FmhaStaticTileScheduler):
         return PlpTileScheduler(
             self._params, new_current_work_linear_idx, new_blk_coord, self._grid_shape
         )
-
-
-@cute.jit
-def stream_fragment_index(first_key, key_tiles, span, period):
-    """The number of the fragment that begins at key tile `first_key` of the stream of a
-    STREAM tail plan. Fragments are the pieces between successive boundaries of the stream,
-    numbered from 0."""
-    # The unique boundaries are the union of output and cluster boundaries.
-    return first_key // key_tiles + first_key // span - first_key // period
 
 
 def create_plp_tile_scheduler(

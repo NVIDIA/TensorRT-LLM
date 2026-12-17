@@ -654,13 +654,9 @@ class BlackwellRotatedFp8Attention:
         first = Int32(0)
         end = all_kv_tiles
         if cutlass.const_expr(self.tail is not None):
-            _, _, tail_ctas, splits, span, key_tiles, _, _, single_helpers = self.tail
+            _, _, tail_ctas, splits, _, single_helpers = self.tail
             if slot > 0:
-                if cutlass.const_expr(span != 0):
-                    fragment = slot - 1
-                    first = fragment % key_tiles
-                    end = min(first + span - fragment % span, key_tiles)
-                elif cutlass.const_expr(single_helpers < 0):
+                if cutlass.const_expr(single_helpers < 0):
                     split = (slot - 1) // tail_ctas
                     first = split * all_kv_tiles // splits
                     end = (split + 1) * all_kv_tiles // splits
@@ -1231,12 +1227,6 @@ class BlackwellRotatedFp8Attention:
                 if split > 0:
                     # Split slots contain two 128-row stages with FP32 reference records.
                     partial_index = split - 1
-                    _, _, _, _, span, key_tiles, period, _, _ = self.tail
-                    if cutlass.const_expr(span != 0):
-                        fragment = tile_scheduler.stream_fragment_index(
-                            partial_index, key_tiles, span, period
-                        )
-                        partial_index = 2 * fragment + (cute.arch.block_idx()[0] & 1)
                     partial_base = (partial_index * (2 * TILE) + lane) * PARTIAL_ROW_PITCH
                     first = partials.iterator + cute.assume(partial_base, divby=8)
                     second = first + TILE * PARTIAL_ROW_PITCH
@@ -1511,8 +1501,6 @@ def tail_config(sms, batch, query_tiles, heads_q, heads_k, key_tiles, compact):
     full_waves, tail_clusters = divmod(output_tiles // 2, clusters)
     if not full_waves or not tail_clusters or 3 * tail_clusters > 2 * clusters:
         return None
-    span = 0
-    period = 1
     single_helpers = -1
     if 2 * tail_clusters <= clusters:
         min_keys, split_cap = (4, 16) if compact else (4, 32)
@@ -1527,9 +1515,6 @@ def tail_config(sms, batch, query_tiles, heads_q, heads_k, key_tiles, compact):
         full_ctas=2 * full_waves * clusters,
         tail_ctas=2 * tail_clusters,
         splits=splits,
-        span=span,
-        key_tiles=key_tiles,
-        period=period,
         partial_tiles=2 * pieces,
         single_helpers=single_helpers,
     )
@@ -1561,9 +1546,6 @@ def _merge_tail(
     full_ctas: cutlass.Constexpr[int],
     tail_ctas: cutlass.Constexpr[int],
     splits: cutlass.Constexpr[int],
-    span: cutlass.Constexpr[int],
-    key_tiles: cutlass.Constexpr[int],
-    period: cutlass.Constexpr[int],
     compact: cutlass.Constexpr[bool],
 ):
     row_block, tail, _ = cute.arch.block_idx()
@@ -1590,42 +1572,27 @@ def _merge_tail(
         max_reference = -Float32.inf
         row_offset = (tail * (2 * TILE) + local_row) * PARTIAL_ROW_PITCH
         part_stride = tail_ctas * (2 * TILE) * PARTIAL_ROW_PITCH
-        actual_splits = Int32(splits)
-        if cutlass.const_expr(span != 0):
-            first_key = (tail // 2) * key_tiles
-            first = tile_scheduler.stream_fragment_index(first_key, key_tiles, span, period)
-            end = tile_scheduler.stream_fragment_index(
-                first_key + key_tiles, key_tiles, span, period
-            )
-            actual_splits = end - first
-            first_cta = 2 * first + (tail & 1)
-            row_offset = (first_cta * (2 * TILE) + local_row) * PARTIAL_ROW_PITCH
-            part_stride = 2 * (2 * TILE) * PARTIAL_ROW_PITCH
         for split in cutlass.range_constexpr(splits):
-            if split < actual_splits:
-                denominator, row_reference, reference_scale = _read_partial_stats(
-                    partials, row_offset + split * part_stride
-                )
-                sums[split] = denominator
-                reference[split] = row_reference
-                max_reference = cute.arch.fmax(max_reference, row_reference)
-                if cutlass.const_expr(split == 0):
-                    scale_to_octaves = reference_scale
+            denominator, row_reference, reference_scale = _read_partial_stats(
+                partials, row_offset + split * part_stride
+            )
+            sums[split] = denominator
+            reference[split] = row_reference
+            max_reference = cute.arch.fmax(max_reference, row_reference)
+            if cutlass.const_expr(split == 0):
+                scale_to_octaves = reference_scale
 
         numerators = cute.make_rmem_tensor(4, Float32)
         numerators.fill(0.0)
         den = Float32(0.0)
         for split in cutlass.range_constexpr(splits):
-            if split < actual_splits:
-                row_ptr = _partial_row(partials, row_offset + split * part_stride)
-                values = cute.make_tensor(
-                    row_ptr + cute.assume(channel, divby=4), cute.make_layout(4)
-                )
-                weight = cute.math.exp2(
-                    (reference[split] - max_reference) * scale_to_octaves, fastmath=True
-                )
-                numerators.store(numerators.load() + values.load().to(Float32) * weight)
-                den = den + weight * sums[split]
+            row_ptr = _partial_row(partials, row_offset + split * part_stride)
+            values = cute.make_tensor(row_ptr + cute.assume(channel, divby=4), cute.make_layout(4))
+            weight = cute.math.exp2(
+                (reference[split] - max_reference) * scale_to_octaves, fastmath=True
+            )
+            numerators.store(numerators.load() + values.load().to(Float32) * weight)
+            den = den + weight * sums[split]
 
         scale = Float32(v_scale[kv_head])
         out_row = Int64(batch_index) * queries + Int64(row)
@@ -1650,9 +1617,6 @@ def launch_merge_tail(
     full_ctas: cutlass.Constexpr[int],
     tail_ctas: cutlass.Constexpr[int],
     splits: cutlass.Constexpr[int],
-    span: cutlass.Constexpr[int],
-    key_tiles: cutlass.Constexpr[int],
-    period: cutlass.Constexpr[int],
     compact: cutlass.Constexpr[bool],
 ):
     """Merge the partial rows of the last wave of work tiles (`tail_config`) into `out`
@@ -1668,9 +1632,6 @@ def launch_merge_tail(
         full_ctas,
         tail_ctas,
         splits,
-        span,
-        key_tiles,
-        period,
         compact,
     ).launch(
         grid=((2 * TILE) // MERGE_WARPS, tail_ctas, 1),

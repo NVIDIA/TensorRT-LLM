@@ -154,7 +154,7 @@ def _run(kernel: "_Kernel", q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, o
         q
         if tail is None
         else torch.empty(
-            (tail[7] * 2 * tile * attention.PARTIAL_ROW_PITCH,),
+            (tail.partial_tiles * 2 * tile * attention.PARTIAL_ROW_PITCH,),
             dtype=torch.bfloat16,
             device=device,
         )
@@ -216,7 +216,9 @@ def _run(kernel: "_Kernel", q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, o
                 q_tiles,
                 heads,
                 kv_heads,
-                *tail[1:7],
+                tail.full_ctas,
+                tail.tail_ctas,
+                tail.splits,
                 False,
                 # A merge of centered values adds the value centers.
                 *((True,) if kernel.value_center else ()),

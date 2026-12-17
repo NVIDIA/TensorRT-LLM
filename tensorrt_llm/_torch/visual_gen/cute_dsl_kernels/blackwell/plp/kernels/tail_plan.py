@@ -36,12 +36,6 @@ class TailMode(enum.Enum):
     cluster.
     """
 
-    STREAM = enum.auto()
-    """The key tiles of the output clusters form one stream, `key_tiles` per output cluster.
-    Launch cluster `i` takes the `span` key tiles from `i * span`. Where that interval runs into
-    the next output cluster, the cluster takes a second work item for the key tiles behind the
-    boundary. Assumes 2 CTAs per cluster."""
-
     SLICES = enum.auto()
     """The key tiles of an output cluster are cut into `splits` slices. Launch cluster `i` takes
     slice `i // tail_clusters` of output cluster `i % tail_clusters`, one work item, and the
@@ -68,13 +62,6 @@ class TailPlan(NamedTuple):
     """Work tiles of the last wave."""
     splits: int
     """The most partial rows the merge combines into one output row."""
-    span: int
-    """STREAM: key tiles per launch cluster. 0 in the other modes."""
-    key_tiles: int
-    """Key tiles every work tile attends to."""
-    period: int
-    """STREAM: key tiles between two positions of the stream where the boundary of an output
-    cluster and the boundary of a launch cluster's interval coincide. 1 in the other modes."""
     partial_tiles: int
     """256-row tiles of the buffer of partial rows."""
     single_helpers: int
@@ -82,9 +69,7 @@ class TailPlan(NamedTuple):
 
     @property
     def mode(self) -> TailMode:
-        """The mode the values of `span` and `single_helpers` select."""
-        if self.span != 0:
-            return TailMode.STREAM
+        """The mode the value of `single_helpers` selects."""
         if self.single_helpers < 0:
             return TailMode.SLICES
         return TailMode.HELPERS
@@ -97,7 +82,7 @@ def check_cluster_ctas(plan: TailPlan, cluster_ctas: int | None) -> None:
         raise ValueError(
             f"A tail plan needs the number of CTAs per cluster, a power of two, got {cluster_ctas}."
         )
-    if plan.mode in (TailMode.STREAM, TailMode.HELPERS) and cluster_ctas != 2:
+    if plan.mode is TailMode.HELPERS and cluster_ctas != 2:
         raise ValueError(
             f"A tail plan of mode {plan.mode.name} assumes 2 CTAs per cluster, got "
             f"{cluster_ctas}: only {TailMode.SLICES.name} plans hold for other cluster sizes."
@@ -114,9 +99,8 @@ def tail_work(plan: TailPlan, cluster_ctas: int, linear_idx, cta, *, select, int
       `plan.full_ctas`; else `plan.full_ctas` plus the index of a work tile of the last wave.
     - `partial_slot`: 0 below `plan.full_ctas`, where the CTA attends to every key tile and
       writes the output. Positive in the last wave: it names the key tiles the CTA attends to
-      and the place of its partial rows. In SLICES and HELPERS it is 1 + part * `plan.tail_ctas`
-      + the index of the work tile in the last wave, part 0 being the leading key tiles. In
-      STREAM it is 1 + the position in the stream of the first key tile.
+      and the place of its partial rows: 1 + part * `plan.tail_ctas` + the index of the work
+      tile in the last wave, part 0 being the leading key tiles.
     - `valid`: whether the CTA has work at `linear_idx`. A CTA stops at its first index without
       work.
 
@@ -127,24 +111,12 @@ def tail_work(plan: TailPlan, cluster_ctas: int, linear_idx, cta, *, select, int
     work: `~` on their comparisons is not a logical negation.
     """
     grid, full_ctas, tail_ctas, splits = plan.grid, plan.full_ctas, plan.tail_ctas, plan.splits
-    span, key_tiles, single_helpers = plan.span, plan.key_tiles, plan.single_helpers
+    single_helpers = plan.single_helpers
     tail_wave = (linear_idx - full_ctas) // grid
     cluster = cta // cluster_ctas
     parity = cta & (cluster_ctas - 1)
     tail_clusters = tail_ctas // cluster_ctas
-    mode = plan.mode
-    if mode is TailMode.STREAM:
-        # An interval may hold the end of one output cluster and the beginning of the next.
-        begin = cluster * span
-        crossing = (begin // key_tiles + 1) * key_tiles
-        total = tail_clusters * key_tiles
-        valid_tail = ((tail_wave == 0) & (begin < total)) | (
-            (tail_wave == 1) & (crossing < begin + span) & (crossing < total)
-        )
-        fragment = int32(select(tail_wave == 0, begin, crossing))
-        output_cta = 2 * (fragment // key_tiles) + parity
-        partial_slot = fragment + 1
-    elif mode is TailMode.SLICES:
+    if plan.mode is TailMode.SLICES:
         valid_tail = (tail_wave == 0) & (cluster < tail_clusters * splits)
         output_cta = cluster_ctas * (cluster % tail_clusters) + parity
         partial_slot = cluster // tail_clusters * tail_ctas + output_cta + 1
