@@ -3,9 +3,9 @@
 
 """Real NCCL coverage of H3 TP, Ulysses padding and distributed spatial VAE tiles."""
 
-import os
+import sys
 from collections.abc import Callable
-from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -13,7 +13,6 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 import torch.nn.functional as F
 from diffusers import AutoencoderKLMiniMaxH3
 
@@ -53,33 +52,31 @@ from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.visual_gen.args import AttentionConfig, DeCoQuantAttentionConfig, ParallelConfig
 
-
-def _run_rank(rank, world_size, rendezvous, check, args, kwargs):
-    os.environ.update(RANK=str(rank), WORLD_SIZE=str(world_size))
-    torch.cuda.set_device(rank)
-    dist.init_process_group(
-        "nccl",
-        init_method=rendezvous,
-        rank=rank,
-        world_size=world_size,
-        timeout=timedelta(seconds=180),
-    )
-    try:
-        check(rank, world_size, *args, **kwargs)
-    finally:
-        dist.destroy_process_group()
+__extra_import_path__ = ["../../../.."]
 
 
 @pytest.fixture
-def run_h3_ranks(tmp_path, monkeypatch):
-    monkeypatch.setenv("TLLM_DISABLE_MPI", "1")
-    rendezvous = (tmp_path / "rendezvous").as_uri()
+def run_h3_ranks(monkeypatch: pytest.MonkeyPatch) -> Callable[..., None]:
+    # Restore the scoped import after pytest collection before exposing its
+    # package root to spawn. This keeps the pool shared with the pytest hooks.
+    from multi_gpu._worker_pool import run_distributed
 
-    def launch(world_size, check, *args, **kwargs):
-        mp.spawn(
-            _run_rank,
-            args=(world_size, rendezvous, check, args, kwargs),
-            nprocs=world_size,
+    # Spawn unpickles the pool entry point and the H3 task by module name.
+    # In importlib mode pytest leaves both package roots off sys.path.
+    parents = Path(__file__).resolve().parents
+    for root in (parents[4], parents[2]):  # multi_gpu and minimax_h3
+        if str(root) not in sys.path:
+            monkeypatch.syspath_prepend(str(root))
+
+    def launch(world_size: int, check: Callable, *args, **kwargs) -> None:
+        run_distributed(
+            world_size,
+            check,
+            *args,
+            dist_backend="nccl",
+            timeout=300,
+            preload=("tensorrt_llm",),
+            **kwargs,
         )
 
     return launch

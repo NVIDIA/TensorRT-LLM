@@ -55,7 +55,7 @@ from tensorrt_llm.quantization import QuantAlgo
 
 from ..conftest import (get_device_count, get_sm_version, llm_models_root,
                         parametrize_with_ids, skip_no_hopper, skip_no_rubin,
-                        skip_pre_blackwell, skip_pre_hopper)
+                        skip_no_sm100f, skip_pre_blackwell, skip_pre_hopper)
 from ..trt_test_alternative import popen
 from .accuracy_core import (GSM8K, MMLU, QWEN3_5_4B_GSM8K_EVALUATOR_KWARGS,
                             GSM8KInferenceX, LlmapiAccuracyTestHarness,
@@ -2215,7 +2215,7 @@ class TestQwen3_8B(LlmapiAccuracyTestHarness):
             run_accuracy_test(llm, self.MODEL_NAME, ["MMLU"])
 
 
-@skip_pre_blackwell
+@skip_no_sm100f
 @pytest.mark.timeout(DEFAULT_TEST_TIMEOUT)
 class TestQwen3_8BDFlash(LlmapiAccuracyTestHarness):
     MODEL_NAME = "Qwen3/Qwen3-8B"
