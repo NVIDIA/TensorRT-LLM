@@ -27,6 +27,8 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
+
 from . import launch_pdl_kwargs
 
 
@@ -76,7 +78,7 @@ def _refresh_kernel_2d(
     non-negative after the clamp, so int32 floor division is the stock floor division); chunk 0 of a row also counts
     the row's non-placeholder entries over the whole row. No atomics: every output has exactly one writer."""
     if USE_PDL:
-        tl.extra.cuda.gdc_wait()
+        gdc_wait_with_memory_clobber()
         tl.extra.cuda.gdc_launch_dependents()
     r = tl.program_id(0).to(tl.int64)
     c = tl.program_id(1)

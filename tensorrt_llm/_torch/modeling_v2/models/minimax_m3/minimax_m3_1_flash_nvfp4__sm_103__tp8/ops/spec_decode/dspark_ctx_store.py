@@ -42,6 +42,8 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
+
 from . import launch_pdl_kwargs
 
 # The paged cache dtypes the store writes: the drafter's bf16, or an FP8 E4M3 draft_kv_dtype pool.
@@ -88,7 +90,7 @@ def _ctx_store_kernel(
     USE_PDL: tl.constexpr = False,
 ):
     if USE_PDL:
-        tl.extra.cuda.gdc_wait()
+        gdc_wait_with_memory_clobber()
         tl.extra.cuda.gdc_launch_dependents()
     r = tl.program_id(0)
     layer = tl.program_id(1)

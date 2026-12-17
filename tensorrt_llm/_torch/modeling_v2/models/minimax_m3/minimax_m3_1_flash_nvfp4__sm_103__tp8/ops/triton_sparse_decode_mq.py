@@ -17,6 +17,8 @@ producer with one block per chunk, so `_merge_topk_attn_out_kernel` merges them 
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
+
 from .triton_sparse_decode import _dequant_nvfp4_rows
 
 
@@ -80,7 +82,7 @@ def _gqa_sparse_decode_mq_kernel(
     tok = pid_r * QLEN + row_t
 
     if USE_PDL:
-        tl.extra.cuda.gdc_wait()
+        gdc_wait_with_memory_clobber()
         if EARLY_TRIGGER:
             tl.extra.cuda.gdc_launch_dependents()
 

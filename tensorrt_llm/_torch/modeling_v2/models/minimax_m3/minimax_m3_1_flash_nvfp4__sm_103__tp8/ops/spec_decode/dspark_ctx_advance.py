@@ -43,6 +43,8 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
+
 from . import launch_pdl_kwargs
 
 _WIDE = [False]
@@ -95,7 +97,7 @@ def _advance_kernel(
     USE_PDL: tl.constexpr = False,
 ):
     if USE_PDL:
-        tl.extra.cuda.gdc_wait()
+        gdc_wait_with_memory_clobber()
         tl.extra.cuda.gdc_launch_dependents()
     r = tl.program_id(0).to(tl.int64)
     slot = tl.load(slots_ptr + r)
@@ -145,7 +147,7 @@ def _advance_wide_kernel(
     USE_PDL: tl.constexpr = False,
 ):
     if USE_PDL:
-        tl.extra.cuda.gdc_wait()
+        gdc_wait_with_memory_clobber()
         tl.extra.cuda.gdc_launch_dependents()
     r = tl.program_id(0).to(tl.int64)
     c = tl.program_id(1)
@@ -321,7 +323,7 @@ def _advance_wide_fold_kernel(
     for request r, with _indices_kernel's arithmetic on the advertised length every program of the request computes
     (the value the last one stores in out_ptr)."""
     if USE_PDL:
-        tl.extra.cuda.gdc_wait()
+        gdc_wait_with_memory_clobber()
         tl.extra.cuda.gdc_launch_dependents()
     r = tl.program_id(0).to(tl.int64)
     c = tl.program_id(1)

@@ -34,6 +34,8 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
+
 WIDE_BLOCK = 512  # read-view columns per program of the wide launch
 WIDE_MAX_REQUESTS = 64  # capacity: fixed: the wide launch's arrival counters
 # Below this many read-view columns the one program's copy is as fast as the wide launch's counter and extra programs.
@@ -71,7 +73,7 @@ def _advance_kernel(
     block_size,
     BLOCK: tl.constexpr,
 ):
-    tl.extra.cuda.gdc_wait()
+    gdc_wait_with_memory_clobber()
     tl.extra.cuda.gdc_launch_dependents()
     r = tl.program_id(0).to(tl.int64)
     slot = tl.load(slots_ptr + r)
@@ -119,7 +121,7 @@ def _advance_wide_kernel(
     CHUNKS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    tl.extra.cuda.gdc_wait()
+    gdc_wait_with_memory_clobber()
     tl.extra.cuda.gdc_launch_dependents()
     r = tl.program_id(0).to(tl.int64)
     c = tl.program_id(1)

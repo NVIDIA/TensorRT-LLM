@@ -17,6 +17,8 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
+
 BLOCK = 1024  # The stock kernel's BLOCK_SIZE.
 
 
@@ -33,7 +35,7 @@ def _silu_and_mul_pdl_kernel(
     BLOCK_SIZE: tl.constexpr,
     HAS_SWIGLU_LIMIT: tl.constexpr,
 ) -> None:
-    tl.extra.cuda.gdc_wait()
+    gdc_wait_with_memory_clobber()
     tl.extra.cuda.gdc_launch_dependents()
     i = tl.program_id(axis=0).to(tl.int64)
     j = tl.program_id(axis=1)

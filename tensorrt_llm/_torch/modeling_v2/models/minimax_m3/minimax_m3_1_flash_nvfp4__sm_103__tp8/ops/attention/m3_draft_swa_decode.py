@@ -41,6 +41,8 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
+
 HEAD_DIM = 128  # capacity: fixed: the drafter's head size
 MAX_ROWS = 64  # capacity: fixed: query rows per program (heads per program x block size)
 LOG2E = 1.4426950408889634
@@ -79,7 +81,7 @@ def _draft_swa_decode_kernel(
 ):
     # The predecessor (the K / V append) completes before anything here is read; the combine may launch now and waits
     # for this grid itself.
-    tl.extra.cuda.gdc_wait()
+    gdc_wait_with_memory_clobber()
     tl.extra.cuda.gdc_launch_dependents()
     HG: tl.constexpr = H // HPP
     GROUP: tl.constexpr = H // NKV
@@ -248,7 +250,7 @@ def _draft_swa_decode_prewait_kernel(
     v = tl.load(v_ptrs, mask=cached[:, None], other=0.0, cache_modifier=".cg")
     # The predecessor (the qkv GEMV whose epilogue appends the block's K / V) completes before the query and the
     # block's own keys are read; the combine may launch now and waits for this grid itself.
-    tl.extra.cuda.gdc_wait()
+    gdc_wait_with_memory_clobber()
     tl.extra.cuda.gdc_launch_dependents()
     appended = kv_ok & (kpos >= S)
     k = tl.load(k_ptrs, mask=appended[:, None], other=k)
@@ -279,7 +281,7 @@ def _draft_swa_combine_kernel(
     """One program per (request, row, head) output: every key chunk's partial in one 2-D load each. Releases the next
     launch at entry and waits for the decode before reading a partial."""
     tl.extra.cuda.gdc_launch_dependents()
-    tl.extra.cuda.gdc_wait()
+    gdc_wait_with_memory_clobber()
     HG: tl.constexpr = H // HPP
     c = tl.arange(0, NS_PAD)
     c_ok = c < NSPLIT

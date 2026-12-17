@@ -53,6 +53,7 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_utils 
     check_decode_span_shape,
 )
 from tensorrt_llm._torch.memory_buffer_utils import get_memory_buffers
+from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
 
 from . import m3_attn_lc, m3_prequant
 
@@ -252,7 +253,7 @@ def _gqa_sparse_decode_kernel(
     chunk_start = pid_c * chunk_size_topk
 
     if USE_PDL:
-        tl.extra.cuda.gdc_wait()
+        gdc_wait_with_memory_clobber()
         if EARLY_TRIGGER:
             # Dependents still wait for this grid to complete; triggering here only
             # lets them start their input-independent prologue (e.g. weight loads).
@@ -589,7 +590,7 @@ def _gqa_sparse_decode_pair_kernel(
     chunk_start = pid_c * chunk_size_topk
 
     if USE_PDL:
-        tl.extra.cuda.gdc_wait()
+        gdc_wait_with_memory_clobber()
 
     seq_len = tl.load(seq_lens + req_id)
     # Query rows are flattened as [query-in-group, GQA head].
@@ -911,7 +912,7 @@ def _merge_topk_attn_out_kernel(
             # prefetch overlaps the attention kernel as well as this merge; its griddepcontrol.wait still waits
             # for this grid (and therefore the producer) to complete.
             tl.extra.cuda.gdc_launch_dependents()
-        tl.extra.cuda.gdc_wait()
+        gdc_wait_with_memory_clobber()
 
     off_c = tl.arange(0, NUM_TOPK_CHUNKS)
     off_d = tl.arange(0, BLOCK_SIZE_D)
