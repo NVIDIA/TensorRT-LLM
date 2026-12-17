@@ -2227,7 +2227,13 @@ class StoreHostDonor:
         Returns the summary that is also logged.
         """
         align = EGM_ALIGN
-        planned = max(0, planned) // align * align
+        requested = max(0, planned)
+        planned = requested // align * align
+        if requested and not planned:
+            logger.warning(
+                f"{EGM_TAG}: the {phase} share of {requested} bytes is below one "
+                f"{align}-byte EGM segment; nothing is lent"
+            )
         nodes = [home] + [n for n in self.numa_nodes if n != home]
         job_start = self._job_memory().get("nonfile")
         lent, failures = 0, 0
