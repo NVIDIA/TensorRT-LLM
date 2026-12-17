@@ -36,7 +36,7 @@ from ...pyexecutor.breakable_cuda_graph import (eager_on_graph,
                                                 is_in_breakable_cuda_graph)
 from ...speculative import SpecMetadata
 from ...utils import get_model_extra_attrs, is_torch_compiling
-from ..linear import Linear, TensorParallelMode
+from ..linear import Linear, TensorParallelMode, is_static_nvfp4_input_eligible
 from .causal_conv1d import causal_conv1d_fn, causal_conv1d_update
 from .causal_conv1d_triton import \
     causal_conv1d_update as causal_conv1d_update_triton
@@ -255,6 +255,7 @@ class Mamba2Mixer(nn.Module):
             quant_config=config.get_quant_config(),
             skip_create_weights_in_init=config.skip_create_weights_in_init,
             allreduce_strategy=config.allreduce_strategy,
+            force_dynamic_quantization=config.force_dynamic_quantization,
             lora=self.in_proj_lora,
             use_custom_cublas_mm=use_custom_cublas_mm,
         )
@@ -385,6 +386,7 @@ class Mamba2Mixer(nn.Module):
             quant_config=config.get_quant_config(),
             skip_create_weights_in_init=config.skip_create_weights_in_init,
             allreduce_strategy=config.allreduce_strategy,
+            force_dynamic_quantization=config.force_dynamic_quantization,
             lora=self.out_proj_lora,
             use_custom_cublas_mm=use_custom_cublas_mm,
         )
@@ -422,7 +424,7 @@ class Mamba2Mixer(nn.Module):
     def _try_attach_nvfp4_scale(self):
         """Attach input_scale from out_proj to norm for fused RMSNorm+Quant."""
 
-        if getattr(self.out_proj, 'input_scale', None) is not None:
+        if is_static_nvfp4_input_eligible(self.out_proj):
             self.norm.nvfp4_scale = self.out_proj.input_scale
         else:
             self.norm.is_nvfp4 = False

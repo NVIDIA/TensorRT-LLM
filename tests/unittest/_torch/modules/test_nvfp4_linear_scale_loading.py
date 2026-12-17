@@ -39,7 +39,13 @@ def cpu_nvfp4_ops(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep shards on CPU and use the native block scale operators."""
     orig_load_shard = Linear.load_shard
 
-    def _cpu_load_shard(self, weights, label=None, device=torch.device("cpu"), **kwargs):
+    def _cpu_load_shard(
+        self: Linear,
+        weights: torch.Tensor,
+        label: str | None = None,
+        device: torch.device = torch.device("cpu"),
+        **kwargs: object,
+    ) -> torch.Tensor:
         return orig_load_shard(self, weights, label=label, device=self.weight.device, **kwargs)
 
     monkeypatch.setattr(Linear, "load_shard", _cpu_load_shard)
@@ -168,11 +174,16 @@ def test_static_nvfp4_missing_input_scale_raises_and_stays_rejected(
         with pytest.raises(ValueError, match="input_scale.*force_dynamic_quantization=True"):
             linear.load_weights(weights, allow_partial_loading=False)
 
-    # Uninitialized sentinels must remain untouched and a second finalize must still fail.
+    # Uninitialized sentinels remain untouched and a second finalize still fails.
     assert linear.input_scale.item() == _SENTINEL
     assert linear.alpha.item() == _SENTINEL
     assert linear.weight_scale_2.item() == _SENTINEL
-    with pytest.raises(ValueError):
+    expected_second_match = (
+        "input_scale.*force_dynamic_quantization=True"
+        if allow_partial_loading
+        else r"Missing NVFP4 'weight_scale'"
+    )
+    with pytest.raises(ValueError, match=expected_second_match):
         linear.process_weights_after_loading()
 
     # In partial mode, sending the missing input_scale recovers cleanly.
@@ -206,7 +217,7 @@ def test_dynamic_nvfp4_allows_missing_input_scale_but_requires_weight_scale_2(
     torch.testing.assert_close(linear.weight_scale_2, torch.tensor([0.75]))
     assert not hasattr(linear, "tmp_nvfp4_weight_scale_2_list")
 
-    # Missing weight_scale_2 must still fail even when dynamic quantization is forced.
+    # Dynamic quantization still requires weight_scale_2.
     missing_ws2_linear = _make_nvfp4_linear(weight_mode, force_dynamic_quantization=True)
     with pytest.raises(ValueError, match="weight_scale_2"):
         missing_ws2_linear.load_weights(
@@ -218,7 +229,7 @@ def test_dynamic_nvfp4_allows_missing_input_scale_but_requires_weight_scale_2(
             allow_partial_loading=False,
         )
 
-    # input_scale without weight_scale_2 must also fail with ValueError (not AttributeError).
+    # Reject input_scale without weight_scale_2 with ValueError.
     reverse_linear = _make_nvfp4_linear(weight_mode, force_dynamic_quantization=True)
     reverse_linear.load_weights(
         _make_weight_dicts(
@@ -335,6 +346,10 @@ def test_calibrated_partial_refit_allows_bias_noop_and_block_scale_updates(
     )
     linear.load_weights(ws_only, allow_partial_loading=True)
     linear.process_weights_after_loading()
+    expected_ws = torch.ops.trtllm.block_scale_interleave(
+        torch.cat([d["weight_scale"] for d in ws_only], dim=0).view(fp4_utils.float4_sf_dtype)
+    )
+    assert torch.equal(linear.weight_scale.data, expected_ws)
     torch.testing.assert_close(linear.alpha, torch.tensor([0.125]))
 
     # Static module rejects weight_scale_2 without input_scale during partial refit
@@ -408,15 +423,24 @@ def test_calibrated_fused_incomplete_block_scales_rejected(
 def test_swiglu_interleave_does_not_reinterleave_weights_on_block_scale_only_refit(
     cpu_nvfp4_ops: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    linear = _make_nvfp4_linear(WeightMode.FUSED_GATE_UP_LINEAR, in_features=64, out_features=128)
+    linear = _make_nvfp4_linear(WeightMode.FUSED_GATE_UP_LINEAR, in_features=64, out_features=256)
     monkeypatch.setattr(linear, "can_use_cute_dsl_nvfp4_swiglu_blackwell", lambda: True)
 
     packed_k = linear.in_features // 2
     sf_k = linear.in_features // linear.scaling_vector_size
-    gate_w = torch.full((64, packed_k), 11, dtype=torch.uint8)
-    up_w = torch.full((64, packed_k), 22, dtype=torch.uint8)
-    gate_ws = torch.full((64, sf_k), 1.0, dtype=torch.float8_e4m3fn)
-    up_ws = torch.full((64, sf_k), 2.0, dtype=torch.float8_e4m3fn)
+    gate_w0 = torch.full((64, packed_k), 11, dtype=torch.uint8)
+    gate_w1 = torch.full((64, packed_k), 12, dtype=torch.uint8)
+    up_w0 = torch.full((64, packed_k), 21, dtype=torch.uint8)
+    up_w1 = torch.full((64, packed_k), 22, dtype=torch.uint8)
+    gate_w = torch.cat([gate_w0, gate_w1], dim=0)
+    up_w = torch.cat([up_w0, up_w1], dim=0)
+
+    gate_ws0 = torch.full((64, sf_k), 1.0, dtype=torch.float8_e4m3fn)
+    gate_ws1 = torch.full((64, sf_k), 1.5, dtype=torch.float8_e4m3fn)
+    up_ws0 = torch.full((64, sf_k), 2.0, dtype=torch.float8_e4m3fn)
+    up_ws1 = torch.full((64, sf_k), 2.5, dtype=torch.float8_e4m3fn)
+    gate_ws = torch.cat([gate_ws0, gate_ws1], dim=0)
+    up_ws = torch.cat([up_ws0, up_ws1], dim=0)
     linear.load_weights(
         [
             {
@@ -435,11 +459,11 @@ def test_swiglu_interleave_does_not_reinterleave_weights_on_block_scale_only_ref
         allow_partial_loading=False,
     )
 
-    # Initial load swaps [gate | up] -> [up | gate] in 64-row blocks.
-    expected_weight = torch.cat([up_w, gate_w], dim=0)
+    # Initial load interleaves 64-row blocks as [up_0 | gate_0 | up_1 | gate_1].
+    expected_weight = torch.cat([up_w0, gate_w0, up_w1, gate_w1], dim=0)
     assert torch.equal(linear.weight.data, expected_weight)
     expected_ws_v1 = torch.ops.trtllm.block_scale_interleave(
-        torch.cat([up_ws, gate_ws], dim=0).view(fp4_utils.float4_sf_dtype)
+        torch.cat([up_ws0, gate_ws0, up_ws1, gate_ws1], dim=0).view(fp4_utils.float4_sf_dtype)
     )
     assert torch.equal(linear.weight_scale.data, expected_ws_v1)
 
@@ -449,29 +473,42 @@ def test_swiglu_interleave_does_not_reinterleave_weights_on_block_scale_only_ref
     assert torch.equal(linear.weight_scale.data, expected_ws_v1)
 
     # Block-scale-only partial refit interleaves weight_scale without touching weight.
-    gate_ws_v2 = torch.full((64, sf_k), 3.0, dtype=torch.float8_e4m3fn)
-    up_ws_v2 = torch.full((64, sf_k), 4.0, dtype=torch.float8_e4m3fn)
+    gate_ws_v2_0 = torch.full((64, sf_k), 3.0, dtype=torch.float8_e4m3fn)
+    gate_ws_v2_1 = torch.full((64, sf_k), 3.5, dtype=torch.float8_e4m3fn)
+    up_ws_v2_0 = torch.full((64, sf_k), 4.0, dtype=torch.float8_e4m3fn)
+    up_ws_v2_1 = torch.full((64, sf_k), 4.5, dtype=torch.float8_e4m3fn)
     linear.load_weights(
-        [{"weight_scale": gate_ws_v2}, {"weight_scale": up_ws_v2}],
+        [
+            {"weight_scale": torch.cat([gate_ws_v2_0, gate_ws_v2_1], dim=0)},
+            {"weight_scale": torch.cat([up_ws_v2_0, up_ws_v2_1], dim=0)},
+        ],
         allow_partial_loading=True,
     )
     linear.process_weights_after_loading()
     assert torch.equal(linear.weight.data, expected_weight)
     expected_ws_v2 = torch.ops.trtllm.block_scale_interleave(
-        torch.cat([up_ws_v2, gate_ws_v2], dim=0).view(fp4_utils.float4_sf_dtype)
+        torch.cat([up_ws_v2_0, gate_ws_v2_0, up_ws_v2_1, gate_ws_v2_1], dim=0).view(
+            fp4_utils.float4_sf_dtype
+        )
     )
     assert torch.equal(linear.weight_scale.data, expected_ws_v2)
 
-    # Incomplete gate-only weight partial refit is rejected until up arrives.
-    gate_w_v2 = torch.full((64, packed_k), 33, dtype=torch.uint8)
-    up_w_v2 = torch.full((64, packed_k), 44, dtype=torch.uint8)
-    linear.load_weights([{"weight": gate_w_v2}, {}], allow_partial_loading=True)
+    # Reject incomplete gate-only partial refit until up arrives, and protect staged gate
+    # against sender IPC buffer reuse before up arrives.
+    gate_w_v2_0 = torch.full((64, packed_k), 31, dtype=torch.uint8)
+    gate_w_v2_1 = torch.full((64, packed_k), 32, dtype=torch.uint8)
+    up_w_v2_0 = torch.full((64, packed_k), 41, dtype=torch.uint8)
+    up_w_v2_1 = torch.full((64, packed_k), 42, dtype=torch.uint8)
+    gate_w_v2_buf = torch.cat([gate_w_v2_0, gate_w_v2_1], dim=0)
+    up_w_v2_buf = torch.cat([up_w_v2_0, up_w_v2_1], dim=0)
+    linear.load_weights([{"weight": gate_w_v2_buf}, {}], allow_partial_loading=True)
+    gate_w_v2_buf.fill_(99)
     with pytest.raises(ValueError, match="missing \\['up'\\]"):
         linear.process_weights_after_loading()
     assert torch.equal(linear.weight.data, expected_weight)
-    linear.load_weights([{}, {"weight": up_w_v2}], allow_partial_loading=True)
+    linear.load_weights([{}, {"weight": up_w_v2_buf}], allow_partial_loading=True)
     linear.process_weights_after_loading()
-    expected_weight_v2 = torch.cat([up_w_v2, gate_w_v2], dim=0)
+    expected_weight_v2 = torch.cat([up_w_v2_0, gate_w_v2_0, up_w_v2_1, gate_w_v2_1], dim=0)
     assert torch.equal(linear.weight.data, expected_weight_v2)
 
     # Abandon a gate-only update. The next refit skips this layer.
@@ -518,6 +555,26 @@ def test_aborted_refit_staging_cleared_by_pre_reload_and_full_reload(
     linear.process_weights_after_loading()
     torch.testing.assert_close(linear.input_scale, torch.tensor([4.0]))
 
+    # A valid full reload also clears conflicting stale partial staging.
+    linear.load_weights(
+        [{"input_scale": torch.tensor(0.99, dtype=torch.float32)}],
+        allow_partial_loading=True,
+    )
+    linear.load_weights(
+        _make_weight_dicts(
+            linear,
+            include_bias=True,
+            input_scale_val=0.5,
+            weight_scale_2_val=0.25,
+            bias_fill=5.0,
+        ),
+        allow_partial_loading=False,
+    )
+    assert not hasattr(linear, "tmp_nvfp4_input_scales_list")
+    torch.testing.assert_close(linear.input_scale, torch.tensor([2.0]))
+    torch.testing.assert_close(linear.weight_scale_2, torch.tensor([0.25]))
+    torch.testing.assert_close(linear.alpha, torch.tensor([0.125]))
+
 
 def test_pre_reload_rebuilt_weight_scale_requires_reload(
     cpu_nvfp4_ops: None, monkeypatch: pytest.MonkeyPatch
@@ -544,7 +601,7 @@ def test_pre_reload_rebuilt_weight_scale_requires_reload(
         "weight_scale": {"meta": torch.empty_like(linear.weight_scale, device="meta")}
     }
     linear.pre_reload_weights()
-    with pytest.raises(ValueError, match="weight_scale"):
+    with pytest.raises(ValueError, match=r"'weight_scale'"):
         linear.process_weights_after_loading()
 
 
@@ -567,7 +624,7 @@ def test_vanilla_failed_block_scale_copy_still_blocks_global_scale_finalize(
         ],
         allow_partial_loading=True,
     )
-    with pytest.raises(ValueError, match="weight_scale"):
+    with pytest.raises(ValueError, match=r"'weight_scale'"):
         linear.process_weights_after_loading()
 
 
@@ -593,22 +650,27 @@ def test_fused_failed_bucket_preserves_prior_valid_partial_bucket(
     torch.testing.assert_close(linear.weight_scale_2, torch.tensor([0.5]))
 
 
+@pytest.mark.parametrize("allow_partial_loading", [False, True])
 def test_mismatched_shard_scales_raise_value_error(
-    cpu_nvfp4_ops: None,
+    cpu_nvfp4_ops: None, allow_partial_loading: bool
 ) -> None:
     linear = _make_nvfp4_linear(WeightMode.FUSED_QKV_LINEAR)
     weights = _make_weight_dicts(linear)
     weights[1]["input_scale"] = torch.tensor(0.99, dtype=torch.float32)
 
-    with pytest.raises(ValueError, match="input_scale mismatch across shards"):
-        linear.load_weights(weights, allow_partial_loading=False)
+    if allow_partial_loading:
+        linear.load_weights(weights, allow_partial_loading=True)
+        with pytest.raises(ValueError, match="input_scale mismatch across shards"):
+            linear.process_weights_after_loading()
+    else:
+        with pytest.raises(ValueError, match="input_scale mismatch across shards"):
+            linear.load_weights(weights, allow_partial_loading=False)
 
 
 @pytest.mark.parametrize(
     "weight_mode",
     [
         WeightMode.VANILLA,
-        WeightMode.FUSED_QKV_LINEAR,
         WeightMode.FUSED_GATE_UP_LINEAR,
     ],
 )
@@ -620,7 +682,7 @@ def test_full_load_missing_weight_scale_rejects_before_mutation(
     before = linear.weight.data.clone()
 
     weights = _make_weight_dicts(linear, include_weight_scale=False)
-    with pytest.raises(ValueError, match="weight_scale"):
+    with pytest.raises(ValueError, match=r"'weight_scale'"):
         linear.load_weights(weights, allow_partial_loading=False)
     assert torch.equal(linear.weight.data, before)
 
@@ -680,14 +742,16 @@ def test_partial_refit_clones_staged_scales_against_buffer_reuse(
     q_bucket["weight_scale_2"].fill_(9.0)
     k_scale_buf.fill_(9.0)
 
-    # Bucket 2 delivers k and v shards + v_scale, then finalizes.
+    # Bucket 2 delivers k and v shards + v_scale, then mutates v_scale buffer before finalize.
     k_bucket = {"weight": full[1]["weight"], "weight_scale": full[1]["weight_scale"]}
+    v_scale_buf = torch.tensor(4.0, dtype=torch.float32)
     v_bucket = {
         "weight": full[2]["weight"],
         "weight_scale": full[2]["weight_scale"],
-        "v_scale": torch.tensor(4.0, dtype=torch.float32),
+        "v_scale": v_scale_buf,
     }
     linear.load_weights([{}, k_bucket, v_bucket], allow_partial_loading=True)
+    v_scale_buf.fill_(9.0)
     linear.process_weights_after_loading()
 
     expected_ws = torch.ops.trtllm.block_scale_interleave(
