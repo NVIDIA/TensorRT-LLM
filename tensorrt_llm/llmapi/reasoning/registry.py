@@ -127,7 +127,7 @@ def register_reasoning_parser(
             reg_resolver = resolver
         for index, key in enumerate(keys):
             REASONING_PARSERS.register(
-                key, (parser_cls, ctor_kwargs),
+                key.lower(), (parser_cls, ctor_kwargs),
                 origin=f"{parser_cls.__module__}.{parser_cls.__qualname__}",
                 model_types=reg_model_types if index == 0 else (),
                 resolver=reg_resolver)

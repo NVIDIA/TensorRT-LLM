@@ -197,3 +197,35 @@ def test_legacy_register_forwards_resolver_and_model_types() -> None:
         assert REASONING_PARSERS.resolve("modern_none_type", "") == "modern_none_resolver"
         created_none = ReasoningParserFactory.create_reasoning_parser("modern_none_resolver")
         assert isinstance(created_none, ModernNoneResolver)
+
+
+def test_register_normalizes_mixed_case_keys() -> None:
+    with REASONING_PARSERS.isolated():
+
+        @register_reasoning_parser(
+            "MixedCaseReasoner",
+            "MixedAlias",
+            model_types=("mixed_case_reason_model",),
+        )
+        class MixedCaseReasoner(IdentityReasoningParser):
+            needs_raw_special_tokens = True
+
+        assert "mixedcasereasoner" in REASONING_PARSERS.names()
+        assert "mixedalias" in REASONING_PARSERS.names()
+        assert "MixedCaseReasoner" not in REASONING_PARSERS.names()
+        assert "MixedAlias" not in REASONING_PARSERS.names()
+        assert REASONING_PARSERS.resolve("mixed_case_reason_model", "") == "mixedcasereasoner"
+        assert isinstance(
+            ReasoningParserFactory.create_reasoning_parser("MixedCaseReasoner"),
+            MixedCaseReasoner,
+        )
+        assert isinstance(
+            ReasoningParserFactory.create_reasoning_parser("mixedcasereasoner"),
+            MixedCaseReasoner,
+        )
+        assert isinstance(
+            ReasoningParserFactory.create_reasoning_parser("MixedAlias"),
+            MixedCaseReasoner,
+        )
+        assert ReasoningParserFactory.needs_raw_special_tokens("MixedCaseReasoner")
+        assert ReasoningParserFactory.needs_raw_special_tokens("MixedAlias")

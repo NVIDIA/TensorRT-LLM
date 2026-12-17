@@ -45,10 +45,11 @@ def register_tool_parser(
     name: str, *, model_types: Iterable[str] = (), resolver: Resolver | None = None
 ) -> Callable[[type[_Parser]], type[_Parser]]:
     """Register a tool parser and its optional checkpoint selection rules."""
+    normalized_name = name.lower()
 
     def decorate(cls: type[_Parser]) -> type[_Parser]:
         TOOL_PARSERS.register(
-            name,
+            normalized_name,
             cls,
             origin=f"{cls.__module__}.{cls.__qualname__}",
             model_types=model_types,

@@ -137,3 +137,24 @@ def test_legacy_registration_and_decoding_flags() -> None:
             _configure_parser_special_token_decoding(params, None, name, True)
             assert not params.skip_special_tokens
             assert params.spaces_between_special_tokens == (name == "raw")
+
+
+def test_register_normalizes_mixed_case_name() -> None:
+    with TOOL_PARSERS.isolated():
+
+        @register_tool_parser("MixedCasePlugin", model_types=("mixed_case_tool_model",))
+        class MixedCaseToolParser(Qwen3ToolParser):
+            needs_raw_special_tokens = True
+
+        assert "mixedcaseplugin" in TOOL_PARSERS.names()
+        assert "MixedCasePlugin" not in TOOL_PARSERS.names()
+        assert TOOL_PARSERS.resolve("mixed_case_tool_model", "") == "mixedcaseplugin"
+        assert isinstance(
+            ToolParserFactory.create_tool_parser("MixedCasePlugin"), MixedCaseToolParser
+        )
+        assert isinstance(
+            ToolParserFactory.create_tool_parser("mixedcaseplugin"), MixedCaseToolParser
+        )
+        params = SamplingParams(spaces_between_special_tokens=True)
+        _configure_parser_special_token_decoding(params, None, "MixedCasePlugin", True)
+        assert not params.skip_special_tokens
