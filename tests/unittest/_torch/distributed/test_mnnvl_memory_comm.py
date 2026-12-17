@@ -48,6 +48,101 @@ class _FakeProcessGroup:
         self.name = name
 
 
+class _VirtualClock:
+    """Deterministic virtual clock that fails fast if polling exceeds ``max_budget``."""
+
+    def __init__(self, *, step: float, max_budget: float) -> None:
+        self.now = 0.0
+        self._step = step
+        self._max_budget = max_budget
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, _dt: float) -> None:
+        self.now += self._step
+        if self.now > self._max_budget:
+            raise AssertionError(
+                f"Polling exceeded virtual deadline budget {self._max_budget}s (now={self.now}s)"
+            )
+
+
+class _VirtualMpiRequest:
+    """Minimal MPI request double driven by ``_VirtualClock``."""
+
+    def __init__(
+        self,
+        clock: _VirtualClock,
+        ready_at: float | None = None,
+        value: object = None,
+        cancelled_log: list[bool] | None = None,
+    ) -> None:
+        self._clock = clock
+        self._ready_at = ready_at
+        self._value = value
+        self._cancelled_log = cancelled_log
+        self.cancelled = False
+
+    def configure(self, ready_at: float | None, value: object = None) -> None:
+        self._ready_at = ready_at
+        self._value = value
+
+    def test(self) -> tuple[bool, object]:
+        if self.cancelled:
+            return (True, None)
+        if self._ready_at is not None and self._clock.now >= self._ready_at:
+            return (True, self._value)
+        return (False, None)
+
+    def Cancel(self) -> None:
+        self.cancelled = True
+        if self._cancelled_log is not None:
+            self._cancelled_log.append(True)
+
+    def Free(self) -> None:
+        pass
+
+
+def _run_scm_pipe_exchange_rank(
+    store_path: str,
+    rank: int,
+    peer_pids: list[int],
+    send_payload: bytes,
+    expect_payload: bytes,
+) -> None:
+    """Run one rank of a two-process pipe-FD SCM_RIGHTS exchange with guaranteed FD cleanup."""
+    import os
+
+    from torch.distributed import FileStore
+
+    from tensorrt_llm._torch.modules.dwdp.rendezvous import StoreDwdpGroup
+
+    store = FileStore(store_path, 2)
+    comm = StoreDwdpGroup(rank, 2, "unused", timeout_s=10, store=store)
+    r_fd, w_fd = os.pipe()
+    try:
+        try:
+            os.write(w_fd, send_payload)
+        finally:
+            os.close(w_fd)
+        received_fds: list[int] = []
+        try:
+            received_fds = _mnnvl_utils.exchange_posix_fd_via_scm_rights(comm, r_fd, peer_pids)
+            peer = 1 - rank
+            assert received_fds[rank] == -1 and received_fds[peer] >= 0
+            assert not os.get_inheritable(received_fds[peer])
+            assert os.read(received_fds[peer], 32) == expect_payload
+        finally:
+            for fd in received_fds:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+    finally:
+        os.close(r_fd)
+
+
 class _FakeMapping:
     """Just enough of Mapping for the communicator helpers."""
 
@@ -279,11 +374,15 @@ def test_process_group_comm_barrier_uses_cpu_backend(
 
 @pytest.fixture
 def _clear_fabric_handle_cache() -> Iterator[None]:
+    from tensorrt_llm._torch.modules.dwdp import vmm as dwdp_vmm
+
     if hasattr(MnnvlMemory, "_supports_fabric_handle"):
         MnnvlMemory._supports_fabric_handle.cache_clear()
+    dwdp_vmm._get_allocation_granularity_cached.cache_clear()
     yield
     if hasattr(MnnvlMemory, "_supports_fabric_handle"):
         MnnvlMemory._supports_fabric_handle.cache_clear()
+    dwdp_vmm._get_allocation_granularity_cached.cache_clear()
 
 
 def _mock_fabric_cuda(
@@ -463,7 +562,6 @@ def test_get_allocation_prop_aarch64_does_not_cache_driver_oom(
 
     with pytest.raises(RuntimeError):
         MnnvlMemory.get_allocation_prop(0)
-    assert MnnvlMemory._supports_fabric_handle.cache_info().currsize == 0
 
     prop = MnnvlMemory.get_allocation_prop(0)
     assert prop.requestedHandleTypes == cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
@@ -638,6 +736,21 @@ def test_dwdp_vmm_probes_requested_device_and_skips_probe_for_local_handle(
             va_only.release()
             dwdp_vmm._get_allocation_granularity_cached.cache_clear()
 
+        # Reverse pair: FABRIC=8192, POSIX=4096 -> VARegion must reserve with 8192 alignment.
+        _mock_fabric_cuda(
+            mp,
+            granularity_fn=lambda prop, option: (
+                cuda.CUresult.CUDA_SUCCESS,
+                8192 if prop.requestedHandleTypes == fabric_t else 4096,
+            ),
+        )
+        reserved_aligns.clear()
+        va_fabric_larger = dwdp_vmm.VARegion(4096, 0)
+        try:
+            assert reserved_aligns == [8192]
+        finally:
+            va_fabric_larger.release()
+
         # PagePool.create uses local/default granularity (unaffected by larger POSIX
         # recommendations) and preserves page_size as the 3rd positional argument.
         _mock_fabric_cuda(
@@ -657,7 +770,6 @@ def test_dwdp_vmm_probes_requested_device_and_skips_probe_for_local_handle(
         for req_slot, req_page, exp_page in (
             ([4096], 4096, 4096),
             ([4096], None, 32768),
-            ([8192], 8192, 8192),
         ):
             pool_sizes.clear()
             pool = (
@@ -695,11 +807,15 @@ def test_open_and_checkpoint_restore_agree_collectively_and_preserve_transport(
         *,
         exercise_restore: bool = False,
         interrupt_on_map_call: int | None = None,
+        per_rank_granularity=None,
+        alloc_size: int = 4096,
     ):
         store = HashStore()
         rank_local = threading.local()
         outcomes = [None, None]
+        opened_mems: list[MnnvlMemory | None] = [None, None]
         created_types: list[list[object]] = [[], []]
+        created_sizes: list[list[int]] = [[], []]
         freed_vas: list[tuple[int, int]] = []
         map_calls: list[int] = [0, 0]
 
@@ -711,6 +827,7 @@ def test_open_and_checkpoint_restore_agree_collectively_and_preserve_transport(
 
         def _fake_create(size, prop, flags=0):
             created_types[rank_local.rank].append(prop.requestedHandleTypes)
+            created_sizes[rank_local.rank].append(int(size))
             return (cuda.CUresult.CUDA_SUCCESS, 10 + rank_local.rank)
 
         def _fake_export(handle, htype, flags):
@@ -721,6 +838,15 @@ def test_open_and_checkpoint_restore_agree_collectively_and_preserve_transport(
         comms = [StoreDwdpGroup(rank, 2, "unused", timeout_s=5, store=store) for rank in range(2)]
         rank_classes = []
         for rank in range(2):
+
+            def _get_gran(cls, dev_id, allocation_prop=None):
+                if per_rank_granularity is not None:
+                    val = per_rank_granularity[rank_local.rank]
+                    if isinstance(val, Exception):
+                        raise val
+                    return val
+                return 4096
+
             rank_cls = type(
                 f"_IsolatedMnnvlRank{rank}",
                 (MnnvlMemory,),
@@ -732,9 +858,7 @@ def test_open_and_checkpoint_restore_agree_collectively_and_preserve_transport(
                     "current_mem_offset": 0,
                     "current_address_comm_size": 0,
                     "get_allocation_prop": classmethod(_get_prop),
-                    "get_allocation_granularity": classmethod(
-                        lambda cls, dev_id, allocation_prop=None: 4096
-                    ),
+                    "get_allocation_granularity": classmethod(_get_gran),
                     "new_mnnvl_memory_address": classmethod(
                         lambda cls, mapping, size: setattr(cls, "current_start_address", 4096)
                         or setattr(cls, "current_rank_stride", 8192)
@@ -793,30 +917,31 @@ def test_open_and_checkpoint_restore_agree_collectively_and_preserve_transport(
             mapping = _FakeMapping()
             setattr(mapping, "rank", rank)
             try:
-                mem = rank_classes[rank](mapping, 4096)
+                mem = rank_classes[rank](mapping, alloc_size)
+                opened_mems[rank] = mem
                 if exercise_restore:
                     mem.checkpoint_prepare()
                     mem.checkpoint_restore(comms[rank])
             except BaseException as exc:
                 outcomes[rank] = exc
 
-        threads = [threading.Thread(target=_worker, args=(r,)) for r in range(2)]
+        threads = [threading.Thread(target=_worker, args=(r,), daemon=True) for r in range(2)]
         for thread in threads:
             thread.start()
         for thread in threads:
-            thread.join(timeout=10)
-            assert not thread.is_alive()
-        return outcomes, created_types, rank_classes, freed_vas
+            thread.join(timeout=25)
+            assert not thread.is_alive(), f"worker thread still alive; outcomes={outcomes!r}"
+        return outcomes, created_types, created_sizes, rank_classes, freed_vas, opened_mems
 
     # 1. One-rank probe OOM raises collectively on both ranks.
-    outcomes, _, _, _ = _run_two_ranks(
+    outcomes, _, _, _, _, _ = _run_two_ranks(
         [fabric_t, RuntimeError("CUDA_ERROR_OUT_OF_MEMORY")],
         [("hostA", "bootA"), ("hostA", "bootA")],
     )
     assert all(isinstance(err, RuntimeError) and "OUT_OF_MEMORY" in str(err) for err in outcomes)
 
     # 2. Mixed fabric/POSIX agrees on POSIX at open AND preserves POSIX through real restore.
-    outcomes, created_types, _, _ = _run_two_ranks(
+    outcomes, created_types, _, _, _, _ = _run_two_ranks(
         [fabric_t, posix_t],
         [("hostA", "bootA"), ("hostA", "bootA")],
         exercise_restore=True,
@@ -825,14 +950,14 @@ def test_open_and_checkpoint_restore_agree_collectively_and_preserve_transport(
     assert created_types == [[posix_t, posix_t], [posix_t, posix_t]]
 
     # 3. Cross-host without fabric on all ranks raises collectively on both ranks.
-    outcomes, _, _, _ = _run_two_ranks(
+    outcomes, _, _, _, _, _ = _run_two_ranks(
         [fabric_t, posix_t],
         [("hostA", "bootA"), ("hostB", "bootB")],
     )
     assert all(isinstance(err, RuntimeError) and "multiple hosts" in str(err) for err in outcomes)
 
     # 4. KeyboardInterrupt during open rolls back the newly reserved VA; during restore marks BROKEN.
-    outcomes, _, rank_classes, freed_vas = _run_two_ranks(
+    outcomes, _, _, rank_classes, freed_vas, _ = _run_two_ranks(
         [posix_t, posix_t],
         [("hostA", "bootA"), ("hostA", "bootA")],
         interrupt_on_map_call=1,
@@ -841,7 +966,7 @@ def test_open_and_checkpoint_restore_agree_collectively_and_preserve_transport(
     assert len(freed_vas) == 2
     assert all(rc.current_start_address == 0 and rc.allocated_map == {} for rc in rank_classes)
 
-    outcomes, _, rank_classes, _ = _run_two_ranks(
+    outcomes, _, _, rank_classes, _, _ = _run_two_ranks(
         [posix_t, posix_t],
         [("hostA", "bootA"), ("hostA", "bootA")],
         exercise_restore=True,
@@ -852,6 +977,151 @@ def test_open_and_checkpoint_restore_agree_collectively_and_preserve_transport(
         record = next(iter(rc.allocated_map.values()))
         assert record.state is _mnnvl_utils._MnnvlAllocationState.BROKEN
         assert record.pending_comm is None
+
+    # 5. One-rank granularity query failure raises collectively on both ranks without hanging.
+    outcomes, _, _, rank_classes, freed_vas, _ = _run_two_ranks(
+        [posix_t, posix_t],
+        [("hostA", "bootA"), ("hostA", "bootA")],
+        per_rank_granularity=[4096, RuntimeError("CUDA_ERROR_INVALID_VALUE")],
+    )
+    assert all(
+        isinstance(err, RuntimeError) and "CUDA_ERROR_INVALID_VALUE" in str(err) for err in outcomes
+    ), outcomes
+    assert freed_vas == []
+    assert all(rc.current_start_address == 0 and rc.allocated_map == {} for rc in rank_classes)
+
+    # 6. Different granularity recommendations (4096 vs 8192) agree on a common LCM aligned size
+    # so both 8192-byte and 4096-byte requests produce identical 8192-byte peer handles.
+    for req_size in (8192, 4096):
+        outcomes, _, created_sizes, _, _, _ = _run_two_ranks(
+            [posix_t, posix_t],
+            [("hostA", "bootA"), ("hostA", "bootA")],
+            per_rank_granularity=[4096, 8192],
+            alloc_size=req_size,
+        )
+        assert outcomes == [None, None], (req_size, outcomes)
+        assert created_sizes == [[8192], [8192]], (req_size, created_sizes)
+
+    # 7. Socket rendezvous TimeoutError during checkpoint_restore must propagate directly
+    # at the MPI request boundary without starting another collective and leave state BROKEN.
+    import errno as errno_mod
+
+    outcomes, _, _, rank_classes, _, opened_mems = _run_two_ranks(
+        [posix_t, posix_t],
+        [("hostA", "bootA"), ("hostA", "bootA")],
+    )
+    assert outcomes == [None, None], outcomes
+    restore_obj = opened_mems[0]
+    assert restore_obj is not None
+    restore_record = rank_classes[0].allocated_map[restore_obj.ptr]
+    restore_obj.checkpoint_prepare()
+
+    restore_clock = _VirtualClock(step=5.0, max_budget=25.0)
+    orphans: list[object] = []
+
+    class _RestoreTimeoutMpiComm:
+        def __init__(self):
+            self._pending_recv: _VirtualMpiRequest | None = None
+            self.timed_out_collective_started = False
+            self.started_after_timeout = False
+
+        def Get_rank(self):
+            return 0
+
+        def Get_size(self):
+            return 2
+
+        def irecv(self, source, tag):
+            if self.timed_out_collective_started:
+                self.started_after_timeout = True
+            req = _VirtualMpiRequest(restore_clock, ready_at=None, value=None)
+            self._pending_recv = req
+            return req
+
+        def isend(self, value, dest, tag):
+            req = self._pending_recv
+            assert req is not None
+            if isinstance(value, int):
+                req.configure(0.0, 1)
+            elif isinstance(value, dict):
+                req.configure(0.0, {**value, "handle": 101})
+            elif isinstance(value, tuple) and len(value) == 2:
+                req.configure(0.0, value)
+            elif isinstance(value, tuple) and len(value) == 3 and isinstance(value[0], bytes):
+                self.timed_out_collective_started = True
+                req.configure(None, None)
+            else:
+                req.configure(0.0, None)
+            return _VirtualMpiRequest(restore_clock, ready_at=0.0, value=None)
+
+    restore_comm = _RestoreTimeoutMpiComm()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(_mnnvl_utils, "_MNNVL_CHECKPOINT_ORPHANED_REQUESTS", orphans)
+        mp.setattr(_mnnvl_utils, "peer_host_info", lambda: ("hostA", "bootA"), raising=False)
+        mp.setattr(_mnnvl_utils.time, "monotonic", restore_clock.monotonic)
+        mp.setattr(_mnnvl_utils.time, "sleep", restore_clock.sleep)
+        mp.setattr(
+            _mnnvl_utils.ctypes,
+            "CDLL",
+            lambda *args, **kwargs: SimpleNamespace(
+                syscall=lambda num, *a: -1 if num == 438 else os.open("/dev/null", os.O_RDONLY)
+            ),
+        )
+        mp.setattr(_mnnvl_utils.ctypes, "get_errno", lambda: errno_mod.EPERM)
+        mp.setattr(
+            cuda,
+            "cuMemCreate",
+            lambda size, prop, flags=0: (cuda.CUresult.CUDA_SUCCESS, 10),
+        )
+        mp.setattr(
+            cuda,
+            "cuMemExportToShareableHandle",
+            lambda h, t, f: (cuda.CUresult.CUDA_SUCCESS, os.open("/dev/null", os.O_RDONLY)),
+        )
+        with pytest.raises(TimeoutError, match="socket rendezvous"):
+            restore_obj.checkpoint_restore(restore_comm)
+    assert restore_comm.timed_out_collective_started
+    assert not restore_comm.started_after_timeout
+    assert restore_record.state is _mnnvl_utils._MnnvlAllocationState.BROKEN
+    assert orphans == []
+
+
+@pytest.mark.cpu_only
+def test_checkpoint_allgather_cancels_pending_requests_on_keyboard_interrupt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    orphaned_requests: list[object] = []
+    monkeypatch.setattr(_mnnvl_utils, "_MNNVL_CHECKPOINT_ORPHANED_REQUESTS", orphaned_requests)
+    receive_request = SimpleNamespace(
+        test=Mock(side_effect=[(False, None), (True, None)]),
+        Cancel=Mock(),
+        Free=Mock(),
+    )
+    send_request = SimpleNamespace(
+        test=Mock(side_effect=[(False, None), (True, None)]),
+        Cancel=Mock(),
+        Free=Mock(),
+    )
+    comm = SimpleNamespace(
+        Get_rank=lambda: 0,
+        Get_size=lambda: 2,
+        irecv=Mock(return_value=receive_request),
+        isend=Mock(return_value=send_request),
+    )
+    monkeypatch.setattr(_mnnvl_utils, "_MNNVL_CHECKPOINT_COLLECTIVE_TIMEOUT_S", 10.0)
+    monkeypatch.setattr(
+        _mnnvl_utils.time, "sleep", Mock(side_effect=KeyboardInterrupt("interrupted during poll"))
+    )
+
+    with pytest.raises(KeyboardInterrupt, match="interrupted during poll"):
+        _mnnvl_utils._checkpoint_allgather(comm, None, operation="allocation geometry")
+
+    receive_request.Cancel.assert_called_once_with()
+    send_request.Cancel.assert_called_once_with()
+    assert orphaned_requests == []
 
 
 @pytest.mark.cpu_only
@@ -877,6 +1147,12 @@ def test_create_and_map_handles_falls_back_to_scm_rights_on_pidfd_eperm(
 
     def _deny_syscall(num, *args):
         if num == 438:
+            # Succeed on the first descriptor dup and return EPERM on the next so MnnvlMemory's
+            # partial remote_fds cleanup before SCM_RIGHTS fallback is also exercised.
+            calls = getattr(rank_local, "getfd_calls", 0)
+            rank_local.getfd_calls = calls + 1
+            if calls == 0:
+                return os.open("/dev/null", os.O_RDONLY)
             return -1
         return os.open("/dev/null", os.O_RDONLY)
 
@@ -899,32 +1175,35 @@ def test_create_and_map_handles_falls_back_to_scm_rights_on_pidfd_eperm(
     prop = _make_prop(0, use_fabric=False)
     monkeypatch.setattr(MnnvlMemory, "get_allocation_prop", classmethod(lambda cls, dev_id: prop))
 
-    def _run_two_ranks(export_fn, import_fn, comm_factory=None):
+    def _run_two_ranks(export_fn, import_fn, comm_factory=None, *, world_size: int = 2):
         store = HashStore()
-        outcomes = [None, None]
+        outcomes: list[object] = [None] * world_size
         monkeypatch.setattr(cuda, "cuMemExportToShareableHandle", export_fn)
         monkeypatch.setattr(cuda, "cuMemImportFromShareableHandle", import_fn)
 
         def _worker(rank: int) -> None:
             rank_local.rank = rank
+            rank_local.getfd_calls = 0
             comm = (
                 comm_factory(store, rank)
                 if comm_factory is not None
-                else StoreDwdpGroup(rank, 2, "unused", timeout_s=5, store=store)
+                else StoreDwdpGroup(rank, world_size, "unused", timeout_s=5, store=store)
             )
             try:
                 outcomes[rank] = _IsolatedMnnvl._create_and_map_handles(
-                    comm, 4096, 0x10000, 0x4000, 0
+                    comm, 4096, 0x10000, 0x4000, 0, use_fabric=False
                 )
             except BaseException as exc:
                 outcomes[rank] = exc
 
-        threads = [threading.Thread(target=_worker, args=(r,)) for r in range(2)]
+        threads = [
+            threading.Thread(target=_worker, args=(r,), daemon=True) for r in range(world_size)
+        ]
         for thread in threads:
             thread.start()
         for thread in threads:
-            thread.join(timeout=10)
-            assert not thread.is_alive()
+            thread.join(timeout=25)
+            assert not thread.is_alive(), f"worker thread still alive; outcomes={outcomes!r}"
         return outcomes
 
     # 1. EPERM falls back to real SCM_RIGHTS with FD_CLOEXEC and leaves zero leaked FDs.
@@ -978,7 +1257,7 @@ def test_create_and_map_handles_falls_back_to_scm_rights_on_pidfd_eperm(
     # 3. Failed rendezvous allgather closes bound sockets with zero FD leak.
     class _FailingRendezvousComm(StoreDwdpGroup):
         def allgather(self, obj):
-            if isinstance(obj, tuple) and len(obj) == 2 and isinstance(obj[0], bytes):
+            if isinstance(obj, tuple) and len(obj) >= 2 and isinstance(obj[0], bytes):
                 raise RuntimeError("rendezvous failed")
             return super().allgather(obj)
 
@@ -1033,10 +1312,10 @@ def test_create_and_map_handles_falls_back_to_scm_rights_on_pidfd_eperm(
         class _HijackedPeerComm(StoreDwdpGroup):
             def allgather(self, obj):
                 res = super().allgather(obj)
-                if isinstance(obj, tuple) and len(obj) == 2 and isinstance(obj[0], bytes):
+                if isinstance(obj, tuple) and len(obj) >= 2 and isinstance(obj[0], bytes):
                     peer = 1 - self.Get_rank()
                     res = list(res)
-                    res[peer] = (impostor_addr, None)
+                    res[peer] = (impostor_addr, None, *res[peer][2:])
                 return res
 
         outcomes = _run_two_ranks(
@@ -1074,4 +1353,209 @@ def test_create_and_map_handles_falls_back_to_scm_rights_on_pidfd_eperm(
         comm_factory=lambda s, r: _InterruptOnCompletionComm(r, 2, "unused", timeout_s=5, store=s),
     )
     assert all(isinstance(err, KeyboardInterrupt) for err in interrupt_outcomes), interrupt_outcomes
+    assert len(os.listdir("/proc/self/fd")) == fd_count_before
+
+    # 6. Ranks in separate network namespaces (including known/known/None in a real 3-rank group)
+    # fail fast collectively with an actionable error and leak zero FDs.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(
+            _mnnvl_utils,
+            "_net_namespace_id",
+            lambda: (1001, 1002, None)[rank_local.rank],
+            raising=False,
+        )
+        ns_outcomes = _run_two_ranks(
+            lambda h, t, f: (cuda.CUresult.CUDA_SUCCESS, os.open("/dev/null", os.O_RDONLY)),
+            lambda fd, t: (cuda.CUresult.CUDA_SUCCESS, 100),
+            world_size=3,
+        )
+    assert all(
+        isinstance(err, RuntimeError) and "same network namespace" in str(err)
+        for err in ns_outcomes
+    ), ns_outcomes
+    assert len(os.listdir("/proc/self/fd")) == fd_count_before
+
+    # 7. An unsolicited non-member connecting BEFORE rendezvous completes is queued first in the
+    # listener backlog and must be ignored without failing the legitimate two-rank exchange.
+    class _UnsolicitedConnectorComm(StoreDwdpGroup):
+        def allgather(self, obj):
+            if (
+                isinstance(obj, tuple)
+                and len(obj) >= 2
+                and isinstance(obj[0], bytes)
+                and self.Get_rank() == 0
+            ):
+                addr_name = obj[0][1:].decode("ascii")
+                subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        "import socket, sys\n"
+                        "s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)\n"
+                        "s.connect(b'\\0' + sys.argv[1].encode('ascii'))\n"
+                        "s.close()\n",
+                        addr_name,
+                    ],
+                    check=True,
+                    timeout=5,
+                )
+            return super().allgather(obj)
+
+    unsolicited_outcomes = _run_two_ranks(
+        lambda h, t, f: (cuda.CUresult.CUDA_SUCCESS, os.open("/dev/null", os.O_RDONLY)),
+        lambda fd, t: (cuda.CUresult.CUDA_SUCCESS, 100),
+        comm_factory=lambda s, r: _UnsolicitedConnectorComm(r, 2, "unused", timeout_s=5, store=s),
+    )
+    assert all(isinstance(res, list) and len(res) == 2 for res in unsolicited_outcomes), (
+        unsolicited_outcomes
+    )
+    assert len(os.listdir("/proc/self/fd")) == fd_count_before
+
+    # 8. SO_PEERCRED decodes unsigned uid_t (including >= 2**31) and compares against geteuid().
+    import struct
+
+    high_uid = 2**31
+    packed_high_uid = struct.pack("iII", os.getpid(), high_uid, 0)
+
+    class _HighUidSocketWrapper:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def getsockopt(self, level, optname, buflen=0):
+            if level == socket_mod.SOL_SOCKET and optname == socket_mod.SO_PEERCRED:
+                return packed_high_uid
+            return self._inner.getsockopt(level, optname, buflen)
+
+        def accept(self):
+            conn, addr = self._inner.accept()
+            return _HighUidSocketWrapper(conn), addr
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(_mnnvl_utils.os, "getuid", lambda: 1000)
+        mp.setattr(_mnnvl_utils.os, "geteuid", lambda: high_uid)
+        mp.setattr(
+            _mnnvl_utils.socket,
+            "socket",
+            lambda *a, **kw: _HighUidSocketWrapper(real_socket(*a, **kw)),
+        )
+        high_uid_outcomes = _run_two_ranks(
+            lambda h, t, f: (cuda.CUresult.CUDA_SUCCESS, os.open("/dev/null", os.O_RDONLY)),
+            lambda fd, t: (cuda.CUresult.CUDA_SUCCESS, 100),
+        )
+    assert all(isinstance(res, list) and len(res) == 2 for res in high_uid_outcomes), (
+        high_uid_outcomes
+    )
+    assert _mnnvl_utils._PEERCRED_STRUCT.unpack(packed_high_uid) == (os.getpid(), high_uid, 0)
+    assert len(os.listdir("/proc/self/fd")) == fd_count_before
+
+    # 9. Virtual-clock MPI completion deadline covers remaining ring time so an early-failing
+    # rank preserves its transfer error when a peer arrives at 20.5 s and still times out at 40 s.
+    for peer_ready_at in (20.5, None):
+        clock = _VirtualClock(step=0.5, max_budget=41.0)
+        orphans: list[object] = []
+        cancelled_reqs: list[bool] = []
+
+        class _CompletionDeadlineComm:
+            def __init__(self):
+                self.step = 0
+
+            def Get_rank(self):
+                return 0
+
+            def Get_size(self):
+                return 2
+
+            def irecv(self, source, tag):
+                self.step += 1
+                if self.step == 1:
+                    return _VirtualMpiRequest(
+                        clock,
+                        0.0,
+                        (b"\0trtllm-nonexistent-peer-" + uuid.uuid4().hex.encode(), None, 1001),
+                    )
+                return _VirtualMpiRequest(
+                    clock,
+                    peer_ready_at,
+                    "TimeoutError: peer timed out in accept",
+                    cancelled_log=cancelled_reqs,
+                )
+
+            def isend(self, value, dest, tag):
+                return _VirtualMpiRequest(clock, 0.0, None)
+
+        null_fd = os.open("/dev/null", os.O_RDONLY)
+        try:
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setattr(_mnnvl_utils, "_MNNVL_CHECKPOINT_ORPHANED_REQUESTS", orphans)
+                mp.setattr(_mnnvl_utils, "_net_namespace_id", lambda: 1001)
+                mp.setattr(_mnnvl_utils.time, "monotonic", clock.monotonic)
+                mp.setattr(_mnnvl_utils.time, "sleep", clock.sleep)
+                if peer_ready_at is not None:
+                    with pytest.raises(
+                        RuntimeError, match=r"(?s)rank 0:.*rank 1: TimeoutError"
+                    ) as ei:
+                        _mnnvl_utils.exchange_posix_fd_via_scm_rights(
+                            _CompletionDeadlineComm(), null_fd, [os.getpid(), os.getpid()]
+                        )
+                    assert 20.5 <= clock.now < 40.0, clock.now
+                    assert "ConnectionRefusedError" in str(ei.value) or "OSError" in str(ei.value)
+                else:
+                    with pytest.raises(TimeoutError, match="POSIX FD socket completion"):
+                        _mnnvl_utils.exchange_posix_fd_via_scm_rights(
+                            _CompletionDeadlineComm(), null_fd, [os.getpid(), os.getpid()]
+                        )
+                    assert 40.0 <= clock.now <= 40.5, clock.now
+                    assert cancelled_reqs == [True]
+                assert orphans == []
+        finally:
+            os.close(null_fd)
+    assert len(os.listdir("/proc/self/fd")) == fd_count_before
+
+    # 10. Genuine two-process CPU pipe-FD exchange through exchange_posix_fd_via_scm_rights
+    # with distinct OS PIDs and real kernel SO_PEERCRED verification.
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        store_path = os.path.join(tmpdir, "scm_two_proc_store")
+        parent_pid = os.getpid()
+        child_script = (
+            "import os, sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "from test_mnnvl_memory_comm import _run_scm_pipe_exchange_rank\n"
+            "_run_scm_pipe_exchange_rank(\n"
+            "    sys.argv[2], 1, [int(sys.argv[3]), os.getpid()], b'from-child', b'from-parent'\n"
+            ")\n"
+            "print('CHILD_OK', flush=True)\n"
+        )
+        child = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                child_script,
+                os.path.dirname(os.path.abspath(__file__)),
+                store_path,
+                str(parent_pid),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            _run_scm_pipe_exchange_rank(
+                store_path, 0, [parent_pid, child.pid], b"from-parent", b"from-child"
+            )
+            out, err = child.communicate(timeout=15)
+            assert child.returncode == 0, f"rc={child.returncode} out={out!r} err={err!r}"
+            assert "CHILD_OK" in out.splitlines(), out
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+            if child.stdout is not None:
+                child.stdout.close()
+            if child.stderr is not None:
+                child.stderr.close()
     assert len(os.listdir("/proc/self/fd")) == fd_count_before

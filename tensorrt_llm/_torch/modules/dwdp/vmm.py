@@ -239,9 +239,9 @@ def peer_handle_type(device_id: Optional[int] = None) -> cuda.CUmemAllocationHan
     """Return the appropriate peer-shareable handle type for ``device_id``.
 
     Delegates to :meth:`MnnvlMemory.get_allocation_prop` so DWDP and MnnvlMemory
-    select the same handle type: ``CU_MEM_HANDLE_TYPE_FABRIC`` on aarch64 devices
-    where CUDA fabric handles are supported and usable, and
-    ``CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR`` otherwise.
+    select the same handle type. Returns ``CU_MEM_HANDLE_TYPE_FABRIC`` on aarch64
+    when fabric handles are usable, and ``CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR``
+    otherwise.
     """
     arch = platform.machine().lower()
     if "aarch64" not in arch:

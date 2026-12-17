@@ -300,6 +300,7 @@ class WeightBuffer:
             device_id: CUDA device ordinal.
             num_slots: Number of remote prefetch slots, each holding the
                 remote experts of one MoE layer.
+            granularity: Optional pre-agreed VMM allocation granularity in bytes.
 
         Returns:
             Ready-to-use WeightBuffer with all VA mappings established.

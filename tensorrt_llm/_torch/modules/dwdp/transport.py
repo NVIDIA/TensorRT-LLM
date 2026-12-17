@@ -30,7 +30,8 @@ Design:
 - Interleaved allocation: each (layer, weight) is processed one at a time.
   After copying data into the MNNVL handle the original parameter is freed
   immediately to avoid OOM on memory-constrained systems.
-- GB200 constraint: all handles use CU_MEM_HANDLE_TYPE_FABRIC.
+- Peer handle transport: handles use the group-agreed peer handle type
+  (CU_MEM_HANDLE_TYPE_FABRIC or CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR).
 - Peer views are immutable: after setup the bytes a peer view covers (the
   owner's own experts) are never written; the owner's prefetches rewrite only
   the page-alignment edge bytes outside every view, so P2P reads are safe
@@ -48,6 +49,7 @@ from typing import Dict, List, Optional, Tuple, Union
 import torch
 
 from tensorrt_llm._torch.distributed.mnnvl_memory import (
+    _net_namespace_id,
     agree_on_peer_handle_type,
     exchange_posix_fd_via_scm_rights,
 )
@@ -177,6 +179,8 @@ def _export_local_chunk(
     htype: cuda.CUmemAllocationHandleType,
     local_handles: List[int],
     local_export_fds: List[int],
+    *,
+    free_original: bool = True,
 ) -> Tuple[int, Union[bytes, int]]:
     """Move one local expert chunk into a new handle of ``phys_size`` bytes and export it.
 
@@ -213,8 +217,9 @@ def _export_local_chunk(
         torch.cuda.synchronize(device_id)
 
         # (d) Free the original param to reclaim memory
-        local_param.untyped_storage().resize_(0)
-        torch.cuda.empty_cache()
+        if free_original:
+            local_param.untyped_storage().resize_(0)
+            torch.cuda.empty_cache()
 
         # (e) Unmap temp VA (handle stays alive)
         unmap_va(temp_va, phys_size)
@@ -269,14 +274,27 @@ def agree_on_transport(
     comm: GroupComm,
     device_id: int,
 ) -> Tuple[cuda.CUmemAllocationHandleType, List[int]]:
-    """Collectively agree on FABRIC vs POSIX_FD transport and validate host locality."""
+    """Collectively agree on FABRIC vs POSIX_FD transport across ``comm``.
+
+    Uses blocking ``comm.allgather`` so ranks wait for peers still loading.
+
+    Args:
+        comm: DWDP group communicator providing blocking ``allgather``.
+        device_id: Local CUDA device ordinal to probe.
+
+    Returns:
+        A ``(handle_type, all_pids)`` tuple. ``all_pids`` is empty for FABRIC
+        and holds rank-ordered PIDs for POSIX_FD.
+
+    Raises:
+        RuntimeError: On malformed peer reports, probe errors, or cross-host POSIX.
+    """
     use_fabric, gathered_pids = agree_on_peer_handle_type(
         comm,
         lambda: (
             peer_handle_type(device_id) == cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
         ),
         label="[DWDPTransport]",
-        operation="DWDP transport capability",
         extra=os.getpid(),
     )
     if use_fabric:
@@ -391,10 +409,10 @@ class DWDPTransport:
               (``_check_peer_exports``), before any import.  The allgather
               is itself a synchronization point so no explicit barrier is
               needed between Phase 1 iterations.
-        2. For each peer rank (skipping self), for each (layer_idx, weight_name):
+        2. For each (layer_idx, weight_name) and each peer rank (skipping self):
            a. Retrieves the peer's exported payload from the Phase 1
-              allgather cache.
-           b. Imports the handle.
+              allgather cache (or exchanges FDs collectively via SCM_RIGHTS).
+           b. Imports the peer handle.
            c. Maps it whole, with the size of the peer's range, and creates
               a tensor view of the peer's rows for P2P reads.
         3. ``comm.allgather(status)`` after all imports — ensures no rank
@@ -417,12 +435,17 @@ class DWDPTransport:
                 ``setup_dwdp``.  A rank's range sizes the handle it exports,
                 which every peer maps whole, and the rows of the peers'
                 views of it.
+            handle_type: Optional pre-agreed peer handle type from
+                ``agree_on_transport()``.
+            all_pids: Optional rank-ordered peer PIDs for pre-agreed POSIX_FD.
+            granularity: Optional pre-agreed VMM allocation granularity in bytes.
 
         Returns:
             Ready-to-use DWDPTransport with handles and peer views.
 
         Raises:
-            ValueError: If local_params keys do not match layer_weight_specs.
+            ValueError: If local_params keys do not match layer_weight_specs or
+                if pre-agreed transport arguments are only partially provided.
             RuntimeError: If any CUDA operation fails, on any rank: every rank
                 raises after the same allgather.
         """
@@ -449,6 +472,13 @@ class DWDPTransport:
                     + "; ".join(gran_failed)
                     + ". Every rank of the DWDP group raises this."
                 )
+            all_granularities = [int(gran) for _tag, gran, _err in gran_reports]
+            if len(set(all_granularities)) > 1:
+                detail = ", ".join(f"rank {r}={g}" for r, g in enumerate(all_granularities))
+                raise RuntimeError(
+                    f"[DWDPTransport] Ranks reported unequal allocation granularities ({detail}); "
+                    "every rank of the DWDP group raises this."
+                )
             assert local_granularity is not None
             granularity = local_granularity
         elif (
@@ -472,17 +502,10 @@ class DWDPTransport:
             )
 
         peer_pidfds: Dict[int, int] = {}
-        # FDs returned by ``cuMemExportToShareableHandle`` on this rank.
-        # Must outlive every peer's Phase 2 FD transfer (pidfd_getfd or
-        # SCM_RIGHTS fallback) and are closed right after the Phase 3 allgather
-        # — at that point every
-        # peer has finished dup-ing them and the FDs no longer back
-        # anything we need.  ``cuMemImportFromShareableHandle`` dups the
-        # peer-side FD internally, so we do NOT have to track imported
-        # FDs across phases: each one is closed inline immediately after
-        # the import call returns, capping fd usage at ~num_handles
-        # rather than ``dwdp_size × num_handles``.  The list is empty on
-        # the FABRIC path (aarch64 / GB200).
+        # Local exported FDs must outlive every peer's Phase 2 FD transfer.
+        # They are closed right after the Phase 3 allgather.
+        # Imported FDs are closed inline after cuMemImportFromShareableHandle.
+        # This caps FD usage at ~num_handles; the list is empty for FABRIC.
         local_export_fds: List[int] = []
 
         dwdp_size = partition.dwdp_size
@@ -512,6 +535,11 @@ class DWDPTransport:
         # Payload is ``bytes`` on FABRIC and ``int`` (FD) on POSIX_FD.
         all_exports: Dict[Tuple[int, str], List[Union[bytes, int]]] = {}
         use_scm_rights = False
+        ordered_pairs = [
+            (layer_idx, name)
+            for layer_idx in sorted(layer_weight_specs.keys())
+            for name in sorted(layer_weight_specs[layer_idx].keys())
+        ]
 
         try:
             # ----------------------------------------------------------
@@ -519,131 +547,162 @@ class DWDPTransport:
             # ----------------------------------------------------------
             # Every rank iterates pairs in the same sorted order so that
             # per-pair comm.allgather calls match across ranks.
-            for layer_idx in sorted(layer_weight_specs.keys()):
-                weight_specs = layer_weight_specs[layer_idx]
-                for name in sorted(weight_specs.keys()):
-                    spec = weight_specs[name]
-                    key = (layer_idx, name)
+            for pair_idx, (layer_idx, name) in enumerate(ordered_pairs):
+                spec = layer_weight_specs[layer_idx][name]
+                key = (layer_idx, name)
 
-                    # The handle spans the pages of this rank's range: the
-                    # handle_geometry() every importer computes for this
-                    # rank, and PageAlignedLayout.mnnvl_size, since a handle
-                    # maps only whole.
-                    phys_size, data_offset = handle_geometry(
-                        spec.expert_bytes, local_start, local_end, granularity
+                # On POSIX_FD with multiple ranks, keep the first weight's original
+                # storage intact until pidfd_getfd / SCM_RIGHTS transport eligibility
+                # is verified on the first real exported CUDA descriptor.
+                defer_free = is_posix_fd and dwdp_size > 1 and pair_idx == 0
+
+                # The handle spans the pages of this rank's range: the
+                # handle_geometry() every importer computes for this
+                # rank, and PageAlignedLayout.mnnvl_size, since a handle
+                # maps only whole.
+                phys_size, data_offset = handle_geometry(
+                    spec.expert_bytes, local_start, local_end, granularity
+                )
+                export_error = None
+                try:
+                    handle, exported = _export_local_chunk(
+                        local_params[key],
+                        spec,
+                        phys_size,
+                        data_offset,
+                        granularity,
+                        device_id,
+                        htype,
+                        local_handles,
+                        local_export_fds,
+                        free_original=not defer_free,
                     )
-                    export_error = None
+                except Exception as exc:  # reported to the peers below
+                    export_error = exc
+                    report = (_describe_error(exc), None)
+                else:
+                    handles[key] = handle
+                    sizes[key] = phys_size
+                    report = (None, exported)
+
+                # Entered by every rank, also after a local failure, so
+                # the verdict below is made from the same reports on every
+                # rank, before anything is imported.  comm.allgather
+                # implicitly synchronizes all ranks on this
+                # (layer_idx, name) — no explicit barrier required.
+                reports = _allgather_keeping(comm, report, export_error)
+                if export_error is not None:
+                    raise export_error
+                _check_peer_exports(reports, layer_idx=layer_idx, name=name)
+                all_exports[key] = [payload for _status, payload in reports]
+
+                if defer_free:
+                    probe_err: Optional[str] = None
+                    probe_errno: Optional[int] = None
                     try:
-                        handle, exported = _export_local_chunk(
-                            local_params[key],
-                            spec,
-                            phys_size,
-                            data_offset,
-                            granularity,
-                            device_id,
-                            htype,
-                            local_handles,
-                            local_export_fds,
-                        )
-                    except Exception as exc:  # reported to the peers below
-                        export_error = exc
-                        report = (_describe_error(exc), None)
-                    else:
-                        handles[key] = handle
-                        sizes[key] = phys_size
-                        report = (None, exported)
-
-                    # Entered by every rank, also after a local failure, so
-                    # the verdict below is made from the same reports on every
-                    # rank, before anything is imported.  comm.allgather
-                    # implicitly synchronizes all ranks on this
-                    # (layer_idx, name) — no explicit barrier required.
-                    reports = _allgather_keeping(comm, report, export_error)
-                    if export_error is not None:
-                        raise export_error
-                    _check_peer_exports(reports, layer_idx=layer_idx, name=name)
-                    all_exports[key] = [payload for _status, payload in reports]
-
-                    logger.debug(
-                        f"[DWDPTransport] Rank {dwdp_rank}: exported + allgathered "
-                        f"handle for layer={layer_idx} name={name} "
-                        f"phys_size={phys_size} data_offset={data_offset}"
+                        for probe_peer in range(dwdp_size):
+                            if probe_peer == dwdp_rank:
+                                continue
+                            pidfd = _pidfd_open(gathered_pids[probe_peer])
+                            peer_pidfds[probe_peer] = pidfd
+                            probe_dup = _pidfd_getfd(pidfd, int(all_exports[key][probe_peer]))
+                            try:
+                                os.close(probe_dup)
+                            except OSError:
+                                pass
+                    except _PidfdError as exc:
+                        probe_err = str(exc)
+                        probe_errno = exc.errno_value
+                    except Exception as exc:  # noqa: BLE001
+                        probe_err = _describe_error(exc)
+                    probe_reports = comm.allgather(
+                        ("pidfd_probe", probe_err, probe_errno, _net_namespace_id())
                     )
+                    probe_failed = [
+                        f"rank {rank}: {err}"
+                        for rank, (_tag, err, _eno, _ns) in enumerate(probe_reports)
+                        if err is not None
+                    ]
+                    if probe_failed:
+                        for pidfd in peer_pidfds.values():
+                            try:
+                                os.close(pidfd)
+                            except OSError:
+                                pass
+                        peer_pidfds.clear()
+                        if all(
+                            eno in (errno.EPERM, errno.ENOSYS)
+                            for _tag, err, eno, _ns in probe_reports
+                            if err is not None
+                        ):
+                            known_net_ns = {
+                                ns for _tag, _err, _eno, ns in probe_reports if ns is not None
+                            }
+                            if len(known_net_ns) > 1:
+                                raise RuntimeError(
+                                    "[DWDPTransport] POSIX FD Unix socket fallback requires all "
+                                    "ranks in the same network namespace (e.g. --network=host), "
+                                    "but communicator ranks span multiple network namespaces. "
+                                    "Every rank of the DWDP group raises this."
+                                )
+                            use_scm_rights = True
+                        else:
+                            raise RuntimeError(
+                                "[DWDPTransport] POSIX FD pidfd import failed on one or more "
+                                "ranks: "
+                                + "; ".join(probe_failed)
+                                + ". Every rank of the DWDP group raises this."
+                            )
+                    free_exc: Optional[Exception] = None
+                    free_err: Optional[str] = None
+                    try:
+                        local_params[key].untyped_storage().resize_(0)
+                        torch.cuda.empty_cache()
+                    except Exception as exc:  # noqa: BLE001 - reported collectively below
+                        free_exc = exc
+                        free_err = _describe_error(exc)
+                    free_reports = _allgather_keeping(
+                        comm, ("first_weight_free", free_err), free_exc
+                    )
+                    if free_exc is not None:
+                        raise free_exc
+                    free_failed = [
+                        f"rank {rank}: {err}"
+                        for rank, (_tag, err) in enumerate(free_reports)
+                        if err is not None
+                    ]
+                    if free_failed:
+                        raise RuntimeError(
+                            "[DWDPTransport] Failed to release original storage for "
+                            f"layer {layer_idx} {name} on one or more ranks: "
+                            + "; ".join(free_failed)
+                            + ". Every rank of the DWDP group raises this."
+                        )
+
+                logger.debug(
+                    f"[DWDPTransport] Rank {dwdp_rank}: exported + allgathered "
+                    f"handle for layer={layer_idx} name={name} "
+                    f"phys_size={phys_size} data_offset={data_offset}"
+                )
 
             logger.info(
                 f"[DWDPTransport] Rank {dwdp_rank}: all handles exported, importing peer handles..."
             )
 
-            # On POSIX_FD, probe pidfd_open + pidfd_getfd across every peer so
-            # pidfd stays untouched when permitted; fall back collectively to
-            # per-weight AF_UNIX SCM_RIGHTS if any peer returns EPERM or ENOSYS.
-            if is_posix_fd and dwdp_size > 1 and local_export_fds:
-                first_key = min(all_exports.keys())
-                probe_err: Optional[str] = None
-                probe_errno: Optional[int] = None
-                try:
-                    for probe_peer in range(dwdp_size):
-                        if probe_peer == dwdp_rank:
-                            continue
-                        pidfd = _pidfd_open(gathered_pids[probe_peer])
-                        peer_pidfds[probe_peer] = pidfd
-                        probe_dup = _pidfd_getfd(pidfd, int(all_exports[first_key][probe_peer]))
-                        try:
-                            os.close(probe_dup)
-                        except OSError:
-                            pass
-                except _PidfdError as exc:
-                    probe_err = str(exc)
-                    probe_errno = exc.errno_value
-                except Exception as exc:  # noqa: BLE001
-                    probe_err = _describe_error(exc)
-                probe_reports = comm.allgather(("pidfd_probe", probe_err, probe_errno))
-                probe_failed = [
-                    f"rank {rank}: {err}"
-                    for rank, (_tag, err, _eno) in enumerate(probe_reports)
-                    if err is not None
-                ]
-                if probe_failed:
-                    for pidfd in peer_pidfds.values():
-                        try:
-                            os.close(pidfd)
-                        except OSError:
-                            pass
-                    peer_pidfds.clear()
-                    if all(
-                        eno in (errno.EPERM, errno.ENOSYS)
-                        for _tag, err, eno in probe_reports
-                        if err is not None
-                    ):
-                        use_scm_rights = True
-                    else:
-                        raise RuntimeError(
-                            "[DWDPTransport] POSIX FD pidfd import failed on one or more ranks: "
-                            + "; ".join(probe_failed)
-                            + ". Every rank of the DWDP group raises this."
-                        )
-
             # ----------------------------------------------------------
             # Phase 2: Import peer handles and create tensor views
             # ----------------------------------------------------------
-            # Local work only: a failure becomes this rank's Phase 3 status.
+            # Failures become this rank's Phase 3 status; SCM_RIGHTS exchanges FDs per weight.
             import_error = None
-            ordered_pairs = [
-                (layer_idx, name)
-                for layer_idx in sorted(layer_weight_specs.keys())
-                for name in sorted(layer_weight_specs[layer_idx].keys())
-            ]
             try:
-                for pair_idx, (layer_idx, name) in enumerate(ordered_pairs):
+                for layer_idx, name in ordered_pairs:
                     spec = layer_weight_specs[layer_idx][name]
                     weight_scm_fds: Optional[List[int]] = None
                     if is_posix_fd and use_scm_rights:
                         weight_scm_fds = exchange_posix_fd_via_scm_rights(
                             comm,
-                            local_export_fds[pair_idx],
+                            int(all_exports[(layer_idx, name)][dwdp_rank]),
                             gathered_pids,
-                            rank=dwdp_rank,
-                            world_size=dwdp_size,
                         )
                     try:
                         if import_error is not None:

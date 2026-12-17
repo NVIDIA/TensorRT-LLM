@@ -120,6 +120,7 @@ class _FakeDevice:
         self.fault = self.injected = None
         self.handles, self.va_ranges, self.mappings = {}, {}, {}
         self.imported = set()
+        self.handle_types: list[object] = []
         self.calls = Counter()  # by step and by (rank, step)
         self._lock = threading.Lock()
         self._next_id = GRANULARITY
@@ -173,6 +174,8 @@ class _FakeDevice:
 
     def create(self, size: int, device_id: int, handle_type: object = None) -> int:
         self._step("create", failing_call=2)
+        with self._lock:
+            self.handle_types.append(handle_type)
         return self._add(self.handles, torch.zeros(size, dtype=torch.uint8))
 
     def import_handle(self, payload: int, htype: object) -> int:
@@ -215,6 +218,7 @@ def _run_setup(
     configs: list[tuple[int, int]],
     loaded: Sequence[tuple[int, int]],
     weights: dict[int, dict[str, torch.Tensor]] | None = None,
+    group_cls: type[_Group] = _Group,
 ) -> list[SimpleNamespace]:
     """Rank ``r`` runs ``setup_dwdp`` with ``configs[r]`` (size, stride) on experts ``loaded[r]``.
 
@@ -226,7 +230,7 @@ def _run_setup(
     def run(rank: int) -> None:
         _RANK.value = rank
         outcome = outcomes[rank]
-        group = _Group(store, rank, size)
+        group = group_cls(store, rank, size)
         outcome.log = group.log
         outcome.model = nn.Module()
         outcome.model.layers = nn.ModuleList([nn.Module(), nn.Module()])
@@ -365,10 +369,8 @@ def test_the_handshake_names_rank_0_when_it_alone_computed_another_partition(
     assert named == [("0", "redundant")]
 
 
-def test_posix_fd_nonempty_setup_falls_back_to_scm_rights_on_pidfd_eperm(
-    device: _FakeDevice, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Nonempty POSIX setup handles peer-specific EPERM, >20s mapping, and WeightBuffer geometry."""
+def _setup_posix_scm_mocks(device: _FakeDevice, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """Install shared POSIX/SCM_RIGHTS DWDP setup mocks and track every owned descriptor."""
     import errno
     import os
     import struct
@@ -389,13 +391,32 @@ def test_posix_fd_nonempty_setup_falls_back_to_scm_rights_on_pidfd_eperm(
             return GRANULARITY * 2
         return GRANULARITY
 
+    exported_fds: set[int] = set()
+    open_owned_fds: set[int] = set()
+    fd_lock = threading.Lock()
+    real_os_close = os.close
+
+    def _tracked_close(fd: int) -> None:
+        with fd_lock:
+            try:
+                real_os_close(fd)
+            finally:
+                open_owned_fds.discard(fd)
+
+    monkeypatch.setattr(os, "close", _tracked_close)
+
     def _export_pipe_fd(handle: int, htype) -> int:
         assert htype == posix_t
-        read_fd, write_fd = os.pipe()
-        os.set_inheritable(read_fd, False)
-        # Two peers each read one 8-byte handle ID from the duplicated descriptor's shared pipe.
-        os.write(write_fd, struct.pack("<Q", handle) * 2)
-        os.close(write_fd)
+        with fd_lock:
+            read_fd, write_fd = os.pipe()
+            os.set_inheritable(read_fd, False)
+            # Two peers each read one 8-byte handle ID from the duplicated descriptor's shared pipe.
+            try:
+                os.write(write_fd, struct.pack("<Q", handle) * 2)
+            finally:
+                real_os_close(write_fd)
+            exported_fds.add(read_fd)
+            open_owned_fds.add(read_fd)
         return read_fd
 
     clock_offset = [0.0]
@@ -412,15 +433,22 @@ def test_posix_fd_nonempty_setup_falls_back_to_scm_rights_on_pidfd_eperm(
     pid_to_rank = {1000 + r: r for r in range(3)}
 
     def _pidfd_open_by_rank(pid: int) -> int:
-        fd = os.open("/dev/null", os.O_RDONLY)
-        pid_to_rank[fd] = pid_to_rank.get(pid, -1)
+        with fd_lock:
+            fd = os.open("/dev/null", os.O_RDONLY)
+            pid_to_rank[fd] = pid_to_rank.get(pid, -1)
+            open_owned_fds.add(fd)
         return fd
 
     def _peer_specific_pidfd_getfd(pidfd: int, remote_fd: int) -> int:
-        target_rank = pid_to_rank.get(pidfd, -1)
-        if _RANK.value == 0 and target_rank == 2:
-            raise transport._PidfdError("peer 2 denied", errno.EPERM)
-        return os.open("/dev/null", os.O_RDONLY)
+        with fd_lock:
+            target_rank = pid_to_rank.get(pidfd, -1)
+            is_real_export = remote_fd in exported_fds
+            # Deny ONLY real exported descriptors (not /dev/null surrogates) to pin real-FD probing.
+            if _RANK.value == 0 and target_rank == 2 and is_real_export:
+                raise transport._PidfdError("peer 2 denied", errno.EPERM)
+            fd = os.open("/dev/null", os.O_RDONLY)
+            open_owned_fds.add(fd)
+            return fd
 
     real_os_getpid = os.getpid
     monkeypatch.setattr(transport, "peer_handle_type", _mixed_peer_handle_type)
@@ -466,24 +494,47 @@ def test_posix_fd_nonempty_setup_falls_back_to_scm_rights_on_pidfd_eperm(
         dwdp_page_pool, "release_handle", lambda handle: device._drop(device.handles, handle)
     )
     real_exchange = getattr(mnnvl_mod, "exchange_posix_fd_via_scm_rights", None)
+    exchange_counts = Counter()
     if real_exchange is not None:
+
+        def _checked_exchange(comm, local_fd, _pids, **kw):
+            assert list(_pids) == [1000, 1001, 1002], _pids
+            exchange_counts[_RANK.value] += 1
+            fds = real_exchange(comm, local_fd, [real_os_getpid()] * 3, **kw)
+            with fd_lock:
+                for fd in fds:
+                    if fd >= 0:
+                        open_owned_fds.add(fd)
+            return fds
+
         monkeypatch.setattr(
             transport,
             "exchange_posix_fd_via_scm_rights",
-            lambda comm, local_fd, _pids, **kw: real_exchange(
-                comm, local_fd, [real_os_getpid()] * 3, **kw
-            ),
+            _checked_exchange,
         )
     monkeypatch.setattr(transport.os, "getpid", lambda: 1000 + _RANK.value)
+    return SimpleNamespace(
+        posix_t=posix_t,
+        exported_fds=exported_fds,
+        open_owned_fds=open_owned_fds,
+        exchange_counts=exchange_counts,
+        import_pipe_fd=_import_pipe_fd,
+        dwdp_weight_buffer=dwdp_weight_buffer,
+    )
 
+
+def test_posix_fd_nonempty_setup_falls_back_to_scm_rights_on_pidfd_eperm(
+    device: _FakeDevice, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nonempty POSIX setup handles peer-specific EPERM, >20s mapping, and WeightBuffer geometry."""
+    mocks = _setup_posix_scm_mocks(device, monkeypatch)
     partition = ExpertPartition.balanced(num_experts=9, dwdp_size=3)
-    fd_count_before = len(os.listdir("/proc/self/fd"))
     outcomes = _run_setup(9, [(0, 0)] * 3, list(partition.ranges))
     try:
         for rank, outcome in enumerate(outcomes):
             assert outcome.error is None, f"rank {rank}: {outcome.error!r}"
             wb = outcome.result.kwargs["weight_buffer"]
-            assert isinstance(wb, dwdp_weight_buffer.WeightBuffer)
+            assert isinstance(wb, mocks.dwdp_weight_buffer.WeightBuffer)
             assert wb.granularity == GRANULARITY
             assert wb._page_pool is not None and wb._page_pool.granularity == GRANULARITY
             views = outcome.result._transport.get_peer_views()
@@ -491,12 +542,135 @@ def test_posix_fd_nonempty_setup_falls_back_to_scm_rights_on_pidfd_eperm(
                 for peer, (start, end) in enumerate(partition.ranges):
                     if peer != rank:
                         assert torch.equal(views[(peer, LAYER, name)], _rows(start, end, width))
+        assert device.handle_types and set(device.handle_types) == {mocks.posix_t}
     finally:
         for outcome in outcomes:
             if outcome.result is not None:
                 outcome.result.release()
     assert device.handles == device.va_ranges == device.mappings == {}
-    assert len(os.listdir("/proc/self/fd")) == fd_count_before
+    assert mocks.open_owned_fds == set()
+
+    # One-rank first-weight import failure under SCM_RIGHTS: every rank must still participate in
+    # the second weight's exchange, report the original failure (no timeout), and clean up.
+    mocks.exchange_counts.clear()
+    mocks.exported_fds.clear()
+    first_import_failed = [False]
+
+    def _failing_first_import(local_fd: int, htype) -> int:
+        if _RANK.value == 1 and not first_import_failed[0]:
+            first_import_failed[0] = True
+            raise RuntimeError("injected posix import failure")
+        return mocks.import_pipe_fd(local_fd, htype)
+
+    monkeypatch.setattr(transport, "_import_handle", _failing_first_import)
+    fail_outcomes = _run_setup(9, [(0, 0)] * 3, list(partition.ranges))
+    try:
+        assert all(
+            isinstance(o.error, RuntimeError) and "injected posix import failure" in str(o.error)
+            for o in fail_outcomes
+        ), fail_outcomes
+        assert all(mocks.exchange_counts[r] == len(WEIGHTS) for r in range(3)), (
+            mocks.exchange_counts
+        )
+    finally:
+        for outcome in fail_outcomes:
+            if outcome.result is not None:
+                outcome.result.release()
+    assert device.handles == device.va_ranges == device.mappings == {}
+    assert mocks.open_owned_fds == set()
+
+    # Separate network namespaces (including known/known/None across 3 ranks) under pidfd EPERM
+    # on the first real exported CUDA FD must reject while keeping all original weights intact.
+    mocks.exported_fds.clear()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(
+            transport,
+            "_net_namespace_id",
+            lambda: (1001, 1002, None)[_RANK.value],
+            raising=False,
+        )
+        netns_outcomes = _run_setup(9, [(0, 0)] * 3, list(partition.ranges))
+    try:
+        assert all(
+            isinstance(o.error, RuntimeError) and "same network namespace" in str(o.error)
+            for o in netns_outcomes
+        ), netns_outcomes
+        for outcome in netns_outcomes:
+            mlp = outcome.model.layers[LAYER].mlp
+            for name in WEIGHTS:
+                assert getattr(mlp, name).untyped_storage().nbytes() > 0
+    finally:
+        for outcome in netns_outcomes:
+            if outcome.result is not None:
+                outcome.result.release()
+    assert device.handles == device.va_ranges == device.mappings == {}
+    assert mocks.open_owned_fds == set()
+
+
+def test_posix_fd_deferred_first_weight_release_error_preserves_exception(
+    device: _FakeDevice, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deferred first-weight release errors raise collectively while keeping the local exception."""
+    mocks = _setup_posix_scm_mocks(device, monkeypatch)
+    partition = ExpertPartition.balanced(num_experts=9, dwdp_size=3)
+
+    r1_start, r1_end = partition.range_of(1)
+    non_resizable_first = torch.from_numpy(_rows(r1_start, r1_end, WEIGHTS["w2_weight"]).numpy())
+    free_fail_outcomes = _run_setup(
+        9,
+        [(0, 0)] * 3,
+        list(partition.ranges),
+        weights={1: {"w2_weight": non_resizable_first}},
+    )
+    try:
+        assert all(
+            isinstance(o.error, RuntimeError) and "not resizable" in str(o.error)
+            for o in free_fail_outcomes
+        ), free_fail_outcomes
+        assert "[DWDPTransport]" not in str(free_fail_outcomes[1].error)
+        assert all(
+            "[DWDPTransport] Failed to release original storage" in str(free_fail_outcomes[r].error)
+            for r in (0, 2)
+        )
+    finally:
+        for outcome in free_fail_outcomes:
+            if outcome.result is not None:
+                outcome.result.release()
+    assert device.handles == device.va_ranges == device.mappings == {}
+    assert mocks.open_owned_fds == set()
+
+    mocks.exported_fds.clear()
+    injected_release_exc = ValueError("custom storage release failure")
+
+    class _VoteTimeoutGroup(_Group):
+        def allgather(self, obj: object) -> list[object]:
+            if isinstance(obj, tuple) and len(obj) == 2 and obj[0] == "first_weight_free":
+                raise TimeoutError("first_weight_free vote timed out")
+            return super().allgather(obj)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(
+            transport.torch.cuda,
+            "empty_cache",
+            lambda: (_ for _ in ()).throw(injected_release_exc) if _RANK.value == 1 else None,
+        )
+        vote_timeout_outcomes = _run_setup(
+            9,
+            [(0, 0)] * 3,
+            list(partition.ranges),
+            group_cls=_VoteTimeoutGroup,
+        )
+    try:
+        assert vote_timeout_outcomes[1].error is injected_release_exc, vote_timeout_outcomes
+        assert all(isinstance(vote_timeout_outcomes[r].error, TimeoutError) for r in (0, 2)), (
+            vote_timeout_outcomes
+        )
+    finally:
+        for outcome in vote_timeout_outcomes:
+            if outcome.result is not None:
+                outcome.result.release()
+    assert device.handles == device.va_ranges == device.mappings == {}
+    assert mocks.open_owned_fds == set()
 
 
 def test_transport_agreement_propagates_probe_cross_host_and_granularity_errors(
@@ -567,3 +741,128 @@ def test_transport_agreement_propagates_probe_cross_host_and_granularity_errors(
             partition=partition,
             handle_type=posix_t,
         )
+
+    # 5. Direct DWDPTransport.create() rejects unequal granularities before consuming weights
+    # and succeeds when granularities match.
+    def _run_direct_create(per_rank_gran: list[int]):
+        store = HashStore()
+        direct_outcomes: list[object] = [None, None]
+        direct_params: list[dict[tuple[int, str], torch.Tensor]] = []
+        for r in range(2):
+            start, end = partition.range_of(r)
+            direct_params.append({(LAYER, "w2_weight"): _rows(start, end, WEIGHTS["w2_weight"])})
+        specs = {
+            LAYER: {
+                "w2_weight": dwdp_setup.WeightSpec(
+                    num_experts=6,
+                    chunk_shape=(3, WEIGHTS["w2_weight"]),
+                    full_shape=(6, WEIGHTS["w2_weight"]),
+                    dtype=torch.int32,
+                )
+            }
+        }
+        monkeypatch.setattr(transport, "peer_handle_type", lambda device_id=None: fabric_t)
+        monkeypatch.setattr(
+            transport,
+            "get_allocation_granularity",
+            lambda device_id, use_cache=True, handle_type=None: per_rank_gran[_RANK.value],
+        )
+
+        def _worker(rank: int) -> None:
+            _RANK.value = rank
+            comm = StoreDwdpGroup(rank, 2, "unused", timeout_s=5, store=store)
+            try:
+                direct_outcomes[rank] = transport.DWDPTransport.create(
+                    layer_weight_specs=specs,
+                    local_params=direct_params[rank],
+                    comm=comm,
+                    dwdp_rank=rank,
+                    device_id=0,
+                    partition=partition,
+                )
+            except Exception as exc:
+                direct_outcomes[rank] = exc
+
+        threads = [threading.Thread(target=_worker, args=(r,)) for r in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+            assert not thread.is_alive()
+        return direct_outcomes, direct_params
+
+    calls_before = device.calls["create"]
+    unequal_outcomes, unequal_params = _run_direct_create([GRANULARITY, GRANULARITY * 2])
+    assert all(
+        isinstance(err, RuntimeError) and "unequal allocation granularities" in str(err)
+        for err in unequal_outcomes
+    ), unequal_outcomes
+    assert device.calls["create"] == calls_before
+    assert all(
+        params[(LAYER, "w2_weight")].untyped_storage().nbytes() > 0 for params in unequal_params
+    )
+
+    equal_outcomes, _ = _run_direct_create([GRANULARITY, GRANULARITY])
+    try:
+        assert all(isinstance(res, transport.DWDPTransport) for res in equal_outcomes), (
+            equal_outcomes
+        )
+    finally:
+        for res in equal_outcomes:
+            if isinstance(res, transport.DWDPTransport):
+                res.release()
+    assert device.handles == device.va_ranges == device.mappings == {}
+
+    # 6. MPI-like communicator with isend/irecv and >20 s arrival skew between ranks must complete
+    # setup_dwdp via blocking comm.allgather without calling isend/irecv or hitting a 20 s deadline.
+    virtual_now = [0.0]
+    rank0_waiting = threading.Event()
+
+    class _MpiLikeDelayedGroup(_Group):
+        def isend(self, *args, **kwargs):
+            raise AssertionError("agree_on_transport must use blocking comm.allgather, not isend")
+
+        def irecv(self, *args, **kwargs):
+            raise AssertionError("agree_on_transport must use blocking comm.allgather, not irecv")
+
+        def allgather(self, obj: object) -> list[object]:
+            if isinstance(obj, dict) and obj.get("tag") == "transport":
+                if self.Get_rank() == 0:
+                    rank0_waiting.set()
+                else:
+                    assert rank0_waiting.wait(timeout=5)
+                    virtual_now[0] += 25.0
+            return super().allgather(obj)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(transport, "peer_handle_type", lambda device_id=None: fabric_t)
+        mp.setattr(
+            dwdp_setup,
+            "get_allocation_granularity",
+            lambda device_id, use_cache=True, handle_type=None: GRANULARITY,
+        )
+        mp.setattr(
+            transport,
+            "get_allocation_granularity",
+            lambda device_id, use_cache=True, handle_type=None: GRANULARITY,
+        )
+        mp.setattr(mnnvl_mod.time, "monotonic", lambda: virtual_now[0])
+        delayed_outcomes = _run_setup(
+            6, [(0, 0)] * 2, list(partition.ranges), group_cls=_MpiLikeDelayedGroup
+        )
+    try:
+        assert all(o.error is None for o in delayed_outcomes), delayed_outcomes
+        assert virtual_now[0] == 25.0
+    finally:
+        for o in delayed_outcomes:
+            if o.result is not None:
+                o.result.release()
+    assert device.handles == device.va_ranges == device.mappings == {}
+
+    # 7. A peer sending a non-transport payload raises the same-tree RuntimeError, not TypeError.
+    class _OldTreePeerComm:
+        def allgather(self, obj: object) -> list[object]:
+            return [obj, (1, 6, ((0, 3), (3, 6)), "balanced", GRANULARITY, ())]
+
+    with pytest.raises(RuntimeError, match="same TensorRT-LLM tree"):
+        transport.agree_on_transport(_OldTreePeerComm(), device_id=0)
