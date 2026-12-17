@@ -16,15 +16,22 @@
 
 import threading
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
+from _torch.pyexecutor.kv_cache.test_kv_cache_v2_scheduler import (
+    make_ctx_request,
+    make_gen_request,
+    make_kv_cache_manager,
+    make_scheduler,
+)
 from pydantic import ValidationError
 
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
-from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
-from tensorrt_llm.llmapi.llm_args import AttentionDpConfig
+from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import SchedulerOutput
+from tensorrt_llm.llmapi.llm_args import AttentionDpConfig, CapacitySchedulerPolicy
 
 pytestmark = pytest.mark.cpu_only
 
@@ -367,11 +374,136 @@ def test_uncached_prefill_estimate_prefers_explicit_or_reusable_tokens():
     sched.max_num_tokens = saved_mnt
     assert inner.max_num_tokens == 8192
 
+    # 100% prefix-cached prompt (uncached == 0) must use 1, not the full 50k remaining length.
+    reqs_cached = [_gen_req(1), _ctx_req(3, remaining=50000, uncached=0)]
+    _, _, saved_mnt, sched = exec_obj._apply_adp_prefill_sync(reqs_cached)
+    assert saved_mnt == 8192
+    assert inner.max_num_tokens == 1 + 1024
+    sched.max_num_tokens = saved_mnt
+    assert inner.max_num_tokens == 8192
 
-def test_scheduler_v2_set_adp_prefill_hold_flag():
-    sched = object.__new__(KVCacheV2Scheduler)
-    assert sched._adp_prefill_hold is False
+
+def test_v2_scheduler_adp_hold_preserves_deadlock_detector_and_phase2_state():
+    """Real KVCacheV2Scheduler hold pass must not reset _stalled_schedules or clobber Phase 2 state."""
+    mgr = make_kv_cache_manager(
+        try_allocate_generation_fn=lambda req: False,
+        can_evict=False,
+        has_cache_tier_below_gpu=False,
+    )
+    sched = make_scheduler(
+        mgr,
+        max_num_tokens=4096,
+        scheduler_policy=CapacitySchedulerPolicy.GUARANTEED_NO_EVICT,
+        enable_recompute_pause=False,
+    )
+    planner = SimpleNamespace(plan=MagicMock(return_value={}))
+    sched._prefix_wait_planner = planner
+    sched._prev_first_chunk_contributors = {42: 99}
+    sched._ctx_demote_uncached_tokens = 1000
+    sched._ctx_demote_skips = {2: 5, 999: 3}
+
+    gen_req = make_gen_request(1)
+    ctx_req = make_ctx_request(2, 512)
     sched.set_adp_prefill_hold(True)
-    assert sched._adp_prefill_hold is True
+
+    # Real decode KV stall: _stalled_schedules must increment on every hold pass (never reset to 0).
+    for expected_stalls in (1, 2, 3):
+        out = sched.schedule_request([gen_req, ctx_req], set())
+        assert out.generation_requests == []
+        assert out.context_requests == []
+        assert sched._stalled_schedules == expected_stalls
+        assert planner.plan.call_count == 0
+        assert sched._prev_first_chunk_contributors == {42: 99}
+        # Active context demotion counter stays intact; departed id 999 is pruned.
+        assert sched._ctx_demote_skips == {2: 5}
+
+    # With no active generation candidates, an intentional hold neither resets nor increments stalls.
+    out_ctx_only = sched.schedule_request([ctx_req], set())
+    assert out_ctx_only.context_requests == []
+    assert sched._stalled_schedules == 3
     sched.set_adp_prefill_hold(False)
-    assert sched._adp_prefill_hold is False
+
+
+def test_v2_scheduler_adp_hold_keeps_decode_running_with_csa2_source_context():
+    """A held CSA2 source context request must not suppress Phase 1 decode scheduling."""
+    mgr = make_kv_cache_manager()
+    sched = make_scheduler(mgr, max_num_tokens=4096)
+    gen_req = make_gen_request(1)
+    ctx_req = make_ctx_request(2, 512)
+    ctx_req.py_csa2_remote_tail_mode = "source"
+
+    sched.set_adp_prefill_hold(True)
+    out = sched.schedule_request([gen_req, ctx_req], set())
+    sched.set_adp_prefill_hold(False)
+
+    assert [r.py_request_id for r in out.generation_requests] == [1]
+    assert out.context_requests == []
+
+
+def test_py_executor_schedule_skips_balance_adp_and_restores_on_error():
+    """Real PyExecutor._schedule() skips _balance_adp_requests when cadence is active and cleans up."""
+    dist = _BarrierDist(1)
+    exec_obj, inner = _make_executor(
+        dist.for_rank(0),
+        cadence=4,
+        cadence_min_gen=1,
+        balance_mode="median",
+        balance_min_tokens=1024,
+        balance_min_gen=1,
+        max_num_tokens=8192,
+        max_total_draft_tokens=0,
+    )
+    reqs = [_gen_req(1), _ctx_req(2, 5000)]
+    observed_hold = []
+
+    def _sched_ok(active_reqs, inflight):
+        observed_hold.append(inner.adp_prefill_hold)
+        return SchedulerOutput(
+            encoder_requests=[],
+            context_requests=[],
+            generation_requests=[reqs[0]],
+            paused_requests=[],
+            fitting_disagg_gen_init_requests=[],
+            num_fitting_requests=1,
+        )
+
+    inner.schedule_request = _sched_ok
+    inner.take_lost_kv_requests = lambda: []
+    exec_obj.scheduler = inner
+    exec_obj.active_requests = reqs
+    exec_obj._maybe_record_hang_diagnostic_phase = lambda *a, **kw: None
+    exec_obj._cancelled_disagg_model_request_ids = lambda: set()
+    exec_obj._held_transfer_failures = lambda: {}
+    exec_obj._cap_context_by_total_kv_len = lambda x: x
+    batcher = SimpleNamespace(before_schedule=MagicMock(), after_schedule=MagicMock())
+    exec_obj.ctx_decoder_batcher = batcher
+    exec_obj.is_encoder_decoder = False
+    exec_obj.enable_batch_waiting = False
+    exec_obj._encoder_requests_in_arrival_order = lambda x: x
+    exec_obj._fit_encoder_requests_to_encoder_step = lambda x: x
+    exec_obj.kv_cache_manager = None
+    exec_obj._balance_adp_requests = MagicMock(return_value=[])
+
+    scheduled, fitting_disagg, num_fitting = exec_obj._schedule()
+    assert observed_hold == [True]
+    assert inner.adp_prefill_hold is False
+    assert inner.max_num_tokens == 8192
+    assert batcher.before_schedule.call_count == 1
+    assert batcher.after_schedule.call_count == 1
+    # Pre-scheduler cadence active -> _balance_adp_requests must NOT be called (only 1 allgather).
+    assert exec_obj._balance_adp_requests.call_count == 0
+    assert dist.call_counts == [1]
+    assert len(scheduled.generation_requests) == 1
+    assert fitting_disagg == []
+    assert num_fitting == 1
+
+    # Exception inside schedule_request still clears hold, restores max_num_tokens, and runs after_schedule.
+    def _sched_boom(active_reqs, inflight):
+        raise RuntimeError("boom")
+
+    inner.schedule_request = _sched_boom
+    with pytest.raises(RuntimeError, match="boom"):
+        exec_obj._schedule()
+    assert inner.adp_prefill_hold is False
+    assert inner.max_num_tokens == 8192
+    assert batcher.after_schedule.call_count == 2

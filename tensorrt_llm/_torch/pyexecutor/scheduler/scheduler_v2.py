@@ -1113,7 +1113,11 @@ class KVCacheV2Scheduler(RequestScheduler):
         if self._gen_paused_ids:
             requests_list = self._filter_paused_requests(requests_list)
         exclusive_remote_mode = None
-        if not defer_remote_tail_context and self.remote_tail_phase is not RemoteTailPhase.DECODE:
+        if (
+            not defer_remote_tail_context
+            and not self._adp_prefill_hold
+            and self.remote_tail_phase is not RemoteTailPhase.DECODE
+        ):
             # Only context requests can carry an exclusive mode, so test the state
             # first: during decode every request fails it, one cheap compare each.
             context_init_state_value = self._context_init_state_value
@@ -1328,6 +1332,15 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Long-prefill demotion (see __init__). Reorder here rather than on
         # requests_list: phase 1 walks that list by index, pending_ctx is this
         # loop's own.
+        # Under an attention-DP prefill cadence hold, drop CONTEXT_INIT from Phase 2
+        # before running demotion, prefix-wait planning, or contributor probes so hold
+        # passes neither burn PrefixWaitPlanner wait budgets nor clobber contributor
+        # state, while keeping ENCODER_INIT eligible.
+        if self._adp_prefill_hold:
+            pending_ctx = [
+                req for req in pending_ctx if req.state_value == self._encoder_init_state_value
+            ]
+
         arrival_ctx = pending_ctx
         waiting_ctx_count = sum(
             1 for req in pending_ctx if req.state_value == self._context_init_state_value
@@ -1336,8 +1349,12 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._ctx_req_chunk_cap > 0 and waiting_ctx_count >= self._ctx_req_chunk_cap_min_waiting
         )
         demoted_ids: set[int] = set()
-        if self._ctx_demote_uncached_tokens:
-            pending_ctx, demoted_ids = self._defer_long_context(pending_ctx)
+        starved_ctx: RequestList = []
+        deferred_behind_contributor = False
+        first_chunk_contributors: dict = {}
+        if not self._adp_prefill_hold or pending_ctx:
+            if self._ctx_demote_uncached_tokens:
+                pending_ctx, demoted_ids = self._defer_long_context(pending_ctx)
 
         def preempt_for_pages(req: LlmRequest) -> bool:
             """Free pages for `req` by giving up one started request.
@@ -1381,275 +1398,278 @@ class KVCacheV2Scheduler(RequestScheduler):
             )
 
         # --- Phase 2: schedule deferred context / encoder requests ---
-        # Generation PEFT pages are now fully committed in the budget.
-        #
-        # Prefix-aware skip: when several first-chunk context requests would
-        # contribute the same not-yet-cached block, admitting them together
-        # makes every one of them recompute that prefix. Admit one, defer the
-        # rest by one iteration and let them reuse the block it commits.
-        # `_collect_contributed_blocks` returns the blocks already promised by
-        # context requests running this iteration, or None when the skip cannot
-        # fire at all and every probe below can be avoided.
-        contributed_blocks = self._collect_contributed_blocks(
-            requests_list, pending_ctx, inflight_request_ids
-        )
-        if self._oop_gate_track:
-            self._oop_gate_begin_phase2(pending_ctx)
-        # A deferral behind an in-flight contributor leaves nothing on any of
-        # the scheduled lists, so the deadlock detector below would read the
-        # iteration as a stall even though the contributor is running. Deferring
-        # is itself the progress in that case.
-        deferred_behind_contributor = False
-        # Only context-only batches take Mamba snapshots inside the forward.
-        self._inforward_snapshot_rows_left = 0 if scheduled_gen else self._inforward_snapshot_rows
-        first_chunk_contributors: dict = {}
-        context_init_ids = (
-            {
-                r.py_request_id
-                for r in requests_list
-                if r.state_value == self._context_init_state_value
-            }
-            if contributed_blocks is not None and self._prev_first_chunk_contributors
-            else frozenset()
-        )
-
-        if self._ctx_shortest_first and len(pending_ctx) > 1:
-            pending_ctx = self._order_ctx_shortest_first(pending_ctx)
-        starved_ctx: RequestList = []
-        if self._ctx_starvation_iterations is not None:
-            pending_ctx, starved_ctx = self._split_starved_ctx(pending_ctx)
-        # After any reordering: pre-grown requests go first in each pass so no
-        # other request takes the budget their replay needs (stable sort).
-        if self._swa_scratch_reuse:
-            pending_ctx, starved_ctx = (
-                sorted(
-                    reqs,
-                    key=lambda r: not (
-                        r.state_value == self._context_init_state_value
-                        and self._pregrown_context_tokens(r) > 0
-                    ),
-                )
-                for reqs in (pending_ctx, starved_ctx)
+        # Skip Phase 2 context preparation when an ADP prefill hold cleared all
+        # candidates (no ENCODER_INIT remaining), preserving PrefixWaitPlanner
+        # wait budgets and _prev_first_chunk_contributors.
+        run_phase2 = not self._adp_prefill_hold or bool(pending_ctx)
+        if run_phase2:
+            # Generation PEFT pages are now fully committed in the budget.
+            #
+            # Prefix-aware skip: when several first-chunk context requests would
+            # contribute the same not-yet-cached block, admitting them together
+            # makes every one of them recompute that prefix. Admit one, defer the
+            # rest by one iteration and let them reuse the block it commits.
+            # `_collect_contributed_blocks` returns the blocks already promised by
+            # context requests running this iteration, or None when the skip cannot
+            # fire at all and every probe below can be avoided.
+            contributed_blocks = self._collect_contributed_blocks(
+                requests_list, pending_ctx, inflight_request_ids
             )
-        # New requests that wait for a prefix another request prefills, planned
-        # in scheduling order. Planned once per schedule_request, so a retry
-        # below spends no wait budget.
-        if prefix_waits is None:
-            prefix_waits = (
-                self._prefix_wait_planner.plan(pending_ctx + starved_ctx)
-                if self._prefix_wait_planner is not None and (pending_ctx or starved_ctx)
-                else {}
+            if self._oop_gate_track:
+                self._oop_gate_begin_phase2(pending_ctx)
+            # Only context-only batches take Mamba snapshots inside the forward.
+            self._inforward_snapshot_rows_left = (
+                0 if scheduled_gen else self._inforward_snapshot_rows
             )
-            if prefix_waits:
-                self.kv_cache_manager.count_prefix_waits(len(prefix_waits))
-        if self._ctx_demote_exact and prefix_waits:
-            # The probe of a waiting request predates the prefix it waits for;
-            # it is probed again once it stops waiting.
-            for req in pending_ctx + starved_ctx:
-                if req.py_request_id in prefix_waits:
-                    req.py_uncached_prefill_probed = False
-        # Starved requests are scheduled after the others, but their first shares
-        # and request slots are held back while the others fill the budget.
-        starved_shares = self._starved_ctx_shares(starved_ctx, budget)
-        budget.hold(sum(starved_shares), len(starved_ctx))
-        held = 0
-        ctx_stopped = False
-        num_ctx_candidates = len(pending_ctx) + len(starved_ctx)
-        self._ctx_chunk_cap_this_pass = self._ctx_chunk_cap_for_pass(num_ctx_candidates)
-        # Requests already taken off eligible_left (a DEFER may visit one again). A prefix wait
-        # with no owner in this pass waits the whole pass, so it is never counted: an earlier
-        # request then sizes its share without it, whatever the order.
-        uncounted_ids: set[int] = {
-            req_id for req_id, owner_id in prefix_waits.items() if owner_id is None
-        }
-        eligible_left = (
-            sum(
-                self._may_take_ctx_chunk(req, defer_remote_tail_context, exclusive_remote_mode)
-                for reqs in (pending_ctx, starved_ctx)
-                for req in reqs
-                if req.py_request_id not in uncounted_ids
+            context_init_ids = (
+                {
+                    r.py_request_id
+                    for r in requests_list
+                    if r.state_value == self._context_init_state_value
+                }
+                if contributed_blocks is not None and self._prev_first_chunk_contributors
+                else frozenset()
             )
-            if self._ctx_chunk_cap_this_pass is not None
-            else None
-        )
 
-        def uncount(req: LlmRequest) -> None:
-            """Take a counted request that gets no chunk this pass off eligible_left."""
-            nonlocal eligible_left
-            if (
-                eligible_left is not None
-                and req.py_request_id not in uncounted_ids
-                and self._may_take_ctx_chunk(req, defer_remote_tail_context, exclusive_remote_mode)
-            ):
-                uncounted_ids.add(req.py_request_id)
-                eligible_left -= 1
-
-        adp_prefill_held = self._adp_prefill_hold and bool(pending_ctx or starved_ctx)
-        ctx_passes = () if self._adp_prefill_hold else ((False, pending_ctx), (True, starved_ctx))
-        for starved_pass, ctx_requests in ctx_passes:
-            if starved_pass:
-                if not starved_ctx:
-                    break
-                held = sum(starved_shares)
-                budget.release(held, len(starved_ctx))
-                if ctx_stopped:
-                    break
-            # A DEFER re-appends its request to the tail of this pass, so the
-            # pass iterates over its own copy.
-            ctx_requests = list(ctx_requests)
-            for idx, req in enumerate(ctx_requests):
-                token_cap = None
-                if starved_pass:
-                    # Its own share plus what the shortest-first fill left,
-                    # minus the shares still held for the starved requests after it.
-                    held -= starved_shares[idx]
-                    token_cap = budget.remaining_tokens - held
-                if budget.requests_full:
-                    break
-                if req.py_request_id in prefix_waits:
-                    # A request new in this pass only prefills the prefix if it was
-                    # admitted ahead of this one. A prefix wait is not progress; see
-                    # the invariant below.
-                    owner_id = prefix_waits[req.py_request_id]
-                    if owner_id is None or any(r.py_request_id == owner_id for r in scheduled_ctx):
-                        # It takes no share of the budget this pass.
-                        uncount(req)
-                        continue
-                # A radix probe cannot affect admission once the chunk token budget
-                # is exhausted. Keep scanning: an encoder request may still fit.
-                if (
-                    self.chunking_enabled
-                    and req.state_value == self._context_init_state_value
-                    and not self._has_context_chunk_budget(budget)
-                ):
-                    uncount(req)
-                    continue
-                if scheduled_ctx and self._first_chunk_waits_for_budget(req, budget):
-                    uncount(req)
-                    continue
-                if req.py_request_id in preempted_ids:
-                    uncount(req)
-                    continue
-                remote_mode = getattr(req, "py_csa2_remote_tail_mode", None)
-                if defer_remote_tail_context and remote_mode is not None:
-                    continue
-                if exclusive_remote_mode is not None and remote_mode != exclusive_remote_mode:
-                    continue
-                if eligible_left is not None:
-                    self._ctx_chunk_cap_this_pass = self._ctx_chunk_cap_for_share(
-                        budget.remaining_tokens, eligible_left
+            if self._ctx_shortest_first and len(pending_ctx) > 1:
+                pending_ctx = self._order_ctx_shortest_first(pending_ctx)
+            if self._ctx_starvation_iterations is not None:
+                pending_ctx, starved_ctx = self._split_starved_ctx(pending_ctx)
+            # After any reordering: pre-grown requests go first in each pass so no
+            # other request takes the budget their replay needs (stable sort).
+            if self._swa_scratch_reuse:
+                pending_ctx, starved_ctx = (
+                    sorted(
+                        reqs,
+                        key=lambda r: not (
+                            r.state_value == self._context_init_state_value
+                            and self._pregrown_context_tokens(r) > 0
+                        ),
                     )
+                    for reqs in (pending_ctx, starved_ctx)
+                )
+            # New requests that wait for a prefix another request prefills, planned
+            # in scheduling order. Planned once per schedule_request, so a retry
+            # below spends no wait budget.
+            if prefix_waits is None:
+                prefix_waits = (
+                    self._prefix_wait_planner.plan(pending_ctx + starved_ctx)
+                    if self._prefix_wait_planner is not None and (pending_ctx or starved_ctx)
+                    else {}
+                )
+                if prefix_waits:
+                    self.kv_cache_manager.count_prefix_waits(len(prefix_waits))
+            if self._ctx_demote_exact and prefix_waits:
+                # The probe of a waiting request predates the prefix it waits for;
+                # it is probed again once it stops waiting.
+                for req in pending_ctx + starved_ctx:
+                    if req.py_request_id in prefix_waits:
+                        req.py_uncached_prefill_probed = False
+            # Starved requests are scheduled after the others, but their first shares
+            # and request slots are held back while the others fill the budget.
+            starved_shares = self._starved_ctx_shares(starved_ctx, budget)
+            budget.hold(sum(starved_shares), len(starved_ctx))
+            held = 0
+            ctx_stopped = False
+            num_ctx_candidates = len(pending_ctx) + len(starved_ctx)
+            self._ctx_chunk_cap_this_pass = self._ctx_chunk_cap_for_pass(num_ctx_candidates)
+            # Requests already taken off eligible_left (a DEFER may visit one again). A prefix wait
+            # with no owner in this pass waits the whole pass, so it is never counted: an earlier
+            # request then sizes its share without it, whatever the order.
+            uncounted_ids: set[int] = {
+                req_id for req_id, owner_id in prefix_waits.items() if owner_id is None
+            }
+            eligible_left = (
+                sum(
+                    self._may_take_ctx_chunk(req, defer_remote_tail_context, exclusive_remote_mode)
+                    for reqs in (pending_ctx, starved_ctx)
+                    for req in reqs
+                    if req.py_request_id not in uncounted_ids
+                )
+                if self._ctx_chunk_cap_this_pass is not None
+                else None
+            )
+
+            def uncount(req: LlmRequest) -> None:
+                """Take a counted request that gets no chunk this pass off eligible_left."""
+                nonlocal eligible_left
+                if (
+                    eligible_left is not None
+                    and req.py_request_id not in uncounted_ids
+                    and self._may_take_ctx_chunk(
+                        req, defer_remote_tail_context, exclusive_remote_mode
+                    )
+                ):
                     uncounted_ids.add(req.py_request_id)
                     eligible_left -= 1
-                # Destination replay is atomic; source prefix processing may be chunked.
-                if remote_mode == "destination" and not budget.can_fit_tokens(
-                    req.context_remaining_length
-                ):
-                    continue
-                if (
-                    scheduled_ctx
-                    and remote_mode != scheduled_remote_mode
-                    and (remote_mode == "source" or scheduled_remote_mode == "source")
-                ):
-                    continue
-                # Probe context requests before peft_pages_needed and before
-                # _try_schedule_context so that a deferral costs nothing: KV pages
-                # are allocated inline, so a skip decided after prepare_context
-                # would pay a create/suspend cycle. Chunk continuations are probed
-                # too -- they cannot be deferred, but they do contribute a block, so
-                # they register once scheduled. Requests whose reuse claim is capped
-                # to 0 (e.g. prompt logprobs) recompute from token 0, so
-                # probe_first_new_block_key's uncached block may sit chunks ahead
-                # and must not be probed or registered as a contributor.
-                first_new_block = None
-                if (
-                    contributed_blocks is not None
-                    and req.state_value == self._context_init_state_value
-                    and self.kv_cache_manager.context_reuse_claim_limit(req) != 0
-                ):
-                    first_new_block = self.kv_cache_manager.probe_first_new_block_key(req)
-                    if (
-                        self._is_prefix_skip_candidate(req)
-                        and first_new_block is not None
-                        and first_new_block in contributed_blocks
-                        and self._deferral_paid(first_new_block, context_init_ids)
-                    ):
-                        logger.debug(
-                            f"Deferring context request {req.py_request_id}: its first new "
-                            "block is already contributed by a request that runs this iteration"
-                        )
-                        deferred_behind_contributor = True
-                        continue
-                peft_pages = budget.peft_pages_needed(req)
-                if peft_pages is None:
-                    continue
-                if req.state_value == self._encoder_init_state_value:
-                    action, tokens = self._try_schedule_encoder(req, budget)
-                    if action is ScheduleAction.STOP:
-                        ctx_stopped = True
-                        break
-                    scheduled_encoder.append(req)
-                    budget.commit(req, tokens, peft_pages)
-                else:
-                    try:
-                        action, tokens, chunking_flag = self._try_schedule_context(
-                            req, budget, preempt_for_pages, token_cap
-                        )
-                    except RemoteMemError as error:
-                        # Raised by its cache's resume, before anything was taken for it.
-                        self._lost_kv_error = error
-                        self._on_lost_kv_cache(req, inflight_request_ids, recompute_paused)
-                        continue
-                    if action is ScheduleAction.STOP:
-                        ctx_stopped = True
-                        break
-                    if action is ScheduleAction.SKIP:
-                        continue
-                    if action is ScheduleAction.DEFER:
-                        # Ordered as short, prepared, found long: it goes behind
-                        # the rest of this pass and counts as demoted for aging.
-                        # Starved requests carry a token cap and are never deferred.
-                        demoted_ids.add(req.py_request_id)
-                        if eligible_left is not None and req.py_request_id in uncounted_ids:
-                            # Its revisit is counted again.
-                            uncounted_ids.discard(req.py_request_id)
-                            eligible_left += 1
-                        ctx_requests.append(req)
-                        continue
-                    has_chunking = has_chunking or chunking_flag
-                    scheduled_ctx.append(req)
-                    if self._prefix_wait_planner is not None:
-                        self._prefix_wait_planner.add_owner(req)
-                    if len(scheduled_ctx) == 1:
-                        scheduled_remote_mode = remote_mode
-                    budget.commit(req, tokens, peft_pages)
-                    # Register the block only once the request has cleared its
-                    # budget and is committed. Registering earlier, inside the check
-                    # above, would let a request that then fails to schedule defer
-                    # its duplicates anyway -- and this loop `continue`s on every
-                    # ScheduleAction.SKIP, so failing to schedule is routine.
-                    #
-                    # Together with the in-flight-only pre-pass this gives the
-                    # invariant that keeps the deadlock detector below sound:
-                    # a request is only ever deferred behind a contributor that
-                    # actually runs this iteration, so a deferral always leaves
-                    # either inflight_request_ids or scheduled_ctx non-empty.
-                    #
-                    # A prefix wait (PrefixWaitPlanner) is deliberately not
-                    # progress. Its owner is either scheduled in this pass or a
-                    # prefilling request that is itself a context candidate, and
-                    # each request waits at most MAX_WAIT_PASSES (128) passes in
-                    # total, well below _DEADLOCK_STALL_ITERS. A
-                    # pass that only waits therefore counts as a stall but cannot
-                    # trip the detector by itself, while counting it as progress
-                    # would let a stalled owner plus new sibling arrivals hide a
-                    # real deadlock.
-                    if first_new_block is not None:
-                        contributed_blocks.add(first_new_block)
-                        if req.is_first_context_chunk:
-                            first_chunk_contributors[first_new_block] = req.py_request_id
 
-        self._prev_first_chunk_contributors = first_chunk_contributors
+            for starved_pass, ctx_requests in ((False, pending_ctx), (True, starved_ctx)):
+                if starved_pass:
+                    if not starved_ctx:
+                        break
+                    held = sum(starved_shares)
+                    budget.release(held, len(starved_ctx))
+                    if ctx_stopped:
+                        break
+                # A DEFER re-appends its request to the tail of this pass, so the
+                # pass iterates over its own copy.
+                ctx_requests = list(ctx_requests)
+                for idx, req in enumerate(ctx_requests):
+                    token_cap = None
+                    if starved_pass:
+                        # Its own share plus what the shortest-first fill left,
+                        # minus the shares still held for the starved requests after it.
+                        held -= starved_shares[idx]
+                        token_cap = budget.remaining_tokens - held
+                    if budget.requests_full:
+                        break
+                    if req.py_request_id in prefix_waits:
+                        # A request new in this pass only prefills the prefix if it was
+                        # admitted ahead of this one. A prefix wait is not progress; see
+                        # the invariant below.
+                        owner_id = prefix_waits[req.py_request_id]
+                        if owner_id is None or any(
+                            r.py_request_id == owner_id for r in scheduled_ctx
+                        ):
+                            # It takes no share of the budget this pass.
+                            uncount(req)
+                            continue
+                    # A radix probe cannot affect admission once the chunk token budget
+                    # is exhausted. Keep scanning: an encoder request may still fit.
+                    if (
+                        self.chunking_enabled
+                        and req.state_value == self._context_init_state_value
+                        and not self._has_context_chunk_budget(budget)
+                    ):
+                        uncount(req)
+                        continue
+                    if scheduled_ctx and self._first_chunk_waits_for_budget(req, budget):
+                        uncount(req)
+                        continue
+                    if req.py_request_id in preempted_ids:
+                        uncount(req)
+                        continue
+                    remote_mode = getattr(req, "py_csa2_remote_tail_mode", None)
+                    if defer_remote_tail_context and remote_mode is not None:
+                        continue
+                    if exclusive_remote_mode is not None and remote_mode != exclusive_remote_mode:
+                        continue
+                    if eligible_left is not None:
+                        self._ctx_chunk_cap_this_pass = self._ctx_chunk_cap_for_share(
+                            budget.remaining_tokens, eligible_left
+                        )
+                        uncounted_ids.add(req.py_request_id)
+                        eligible_left -= 1
+                    # Destination replay is atomic; source prefix processing may be chunked.
+                    if remote_mode == "destination" and not budget.can_fit_tokens(
+                        req.context_remaining_length
+                    ):
+                        continue
+                    if (
+                        scheduled_ctx
+                        and remote_mode != scheduled_remote_mode
+                        and (remote_mode == "source" or scheduled_remote_mode == "source")
+                    ):
+                        continue
+                    # Probe context requests before peft_pages_needed and before
+                    # _try_schedule_context so that a deferral costs nothing: KV pages
+                    # are allocated inline, so a skip decided after prepare_context
+                    # would pay a create/suspend cycle. Chunk continuations are probed
+                    # too -- they cannot be deferred, but they do contribute a block, so
+                    # they register once scheduled. Requests whose reuse claim is capped
+                    # to 0 (e.g. prompt logprobs) recompute from token 0, so
+                    # probe_first_new_block_key's uncached block may sit chunks ahead
+                    # and must not be probed or registered as a contributor.
+                    first_new_block = None
+                    if (
+                        contributed_blocks is not None
+                        and req.state_value == self._context_init_state_value
+                        and self.kv_cache_manager.context_reuse_claim_limit(req) != 0
+                    ):
+                        first_new_block = self.kv_cache_manager.probe_first_new_block_key(req)
+                        if (
+                            self._is_prefix_skip_candidate(req)
+                            and first_new_block is not None
+                            and first_new_block in contributed_blocks
+                            and self._deferral_paid(first_new_block, context_init_ids)
+                        ):
+                            logger.debug(
+                                f"Deferring context request {req.py_request_id}: its first new "
+                                "block is already contributed by a request that runs this iteration"
+                            )
+                            deferred_behind_contributor = True
+                            continue
+                    peft_pages = budget.peft_pages_needed(req)
+                    if peft_pages is None:
+                        continue
+                    if req.state_value == self._encoder_init_state_value:
+                        action, tokens = self._try_schedule_encoder(req, budget)
+                        if action is ScheduleAction.STOP:
+                            ctx_stopped = True
+                            break
+                        scheduled_encoder.append(req)
+                        budget.commit(req, tokens, peft_pages)
+                    else:
+                        try:
+                            action, tokens, chunking_flag = self._try_schedule_context(
+                                req, budget, preempt_for_pages, token_cap
+                            )
+                        except RemoteMemError as error:
+                            # Raised by its cache's resume, before anything was taken for it.
+                            self._lost_kv_error = error
+                            self._on_lost_kv_cache(req, inflight_request_ids, recompute_paused)
+                            continue
+                        if action is ScheduleAction.STOP:
+                            ctx_stopped = True
+                            break
+                        if action is ScheduleAction.SKIP:
+                            continue
+                        if action is ScheduleAction.DEFER:
+                            # Ordered as short, prepared, found long: it goes behind
+                            # the rest of this pass and counts as demoted for aging.
+                            # Starved requests carry a token cap and are never deferred.
+                            demoted_ids.add(req.py_request_id)
+                            if eligible_left is not None and req.py_request_id in uncounted_ids:
+                                # Its revisit is counted again.
+                                uncounted_ids.discard(req.py_request_id)
+                                eligible_left += 1
+                            ctx_requests.append(req)
+                            continue
+                        has_chunking = has_chunking or chunking_flag
+                        scheduled_ctx.append(req)
+                        if self._prefix_wait_planner is not None:
+                            self._prefix_wait_planner.add_owner(req)
+                        if len(scheduled_ctx) == 1:
+                            scheduled_remote_mode = remote_mode
+                        budget.commit(req, tokens, peft_pages)
+                        # Register the block only once the request has cleared its
+                        # budget and is committed. Registering earlier, inside the check
+                        # above, would let a request that then fails to schedule defer
+                        # its duplicates anyway -- and this loop `continue`s on every
+                        # ScheduleAction.SKIP, so failing to schedule is routine.
+                        #
+                        # Together with the in-flight-only pre-pass this gives the
+                        # invariant that keeps the deadlock detector below sound:
+                        # a request is only ever deferred behind a contributor that
+                        # actually runs this iteration, so a deferral always leaves
+                        # either inflight_request_ids or scheduled_ctx non-empty.
+                        #
+                        # A prefix wait (PrefixWaitPlanner) is deliberately not
+                        # progress. Its owner is either scheduled in this pass or a
+                        # prefilling request that is itself a context candidate, and
+                        # each request waits at most MAX_WAIT_PASSES (128) passes in
+                        # total, well below _DEADLOCK_STALL_ITERS. A
+                        # pass that only waits therefore counts as a stall but cannot
+                        # trip the detector by itself, while counting it as progress
+                        # would let a stalled owner plus new sibling arrivals hide a
+                        # real deadlock.
+                        if first_new_block is not None:
+                            contributed_blocks.add(first_new_block)
+                            if req.is_first_context_chunk:
+                                first_chunk_contributors[first_new_block] = req.py_request_id
+
+        if not self._adp_prefill_hold:
+            self._prev_first_chunk_contributors = first_chunk_contributors
         self._ctx_chunk_cap_this_pass = None
 
         made_progress = bool(
@@ -1660,9 +1680,8 @@ class KVCacheV2Scheduler(RequestScheduler):
             or evicted
             or recompute_paused
             or deferred_behind_contributor
-            # A decoder-batching or attention-DP cadence hold defers context on purpose.
+            # A decoder-batching hold defers a request by one pass on purpose.
             or self._ctx_decoder_held
-            or adp_prefill_held
         )
         if (
             self.remote_tail_phase is None
@@ -1696,13 +1715,35 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._ctx_demote_released.intersection_update(active_ids)
 
         # Phase and frozen-membership deferrals are not KV capacity stalls.
-        self._detect_deadlock(
-            requests_list,
-            inflight_request_ids,
-            pending_ctx + starved_ctx,
-            preempted_ids,
-            made_progress=made_progress,
-        )
+        # Under an ADP prefill cadence hold with no progress:
+        # - if active generation candidates exist, still run deadlock detection on them
+        #   (with pending_ctx=[]) so a real decode KV deadlock increments _stalled_schedules;
+        # - if no active generation candidates exist, skip detection on this hold pass so
+        #   intentionally held context requests neither reset nor increment _stalled_schedules.
+        if self._adp_prefill_hold and not made_progress:
+            has_gen_candidates = any(
+                r.is_generation_in_progress_state
+                and not r.is_generation_to_complete_state
+                and r.request_id not in inflight_request_ids
+                and not self._has_pending_connector_load(r)
+                for r in requests_list
+            )
+            if has_gen_candidates:
+                self._detect_deadlock(
+                    requests_list,
+                    inflight_request_ids,
+                    [],
+                    preempted_ids,
+                    made_progress=False,
+                )
+        else:
+            self._detect_deadlock(
+                requests_list,
+                inflight_request_ids,
+                pending_ctx + starved_ctx,
+                preempted_ids,
+                made_progress=made_progress,
+            )
         if disagg_gate is not None and disagg_gate.num_skipped:
             logger.debug(
                 f"Disagg transfer budget exhausted: skipped KV allocation for "

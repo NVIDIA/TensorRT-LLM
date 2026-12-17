@@ -12856,7 +12856,9 @@ class PyExecutor:
             return encoder_requests[:i]
         return encoder_requests
 
-    def _apply_adp_prefill_sync(self, scheduling_requests):
+    def _apply_adp_prefill_sync(
+        self, scheduling_requests: List[LlmRequest]
+    ) -> Tuple[bool, bool, Optional[int], Optional[object]]:
         """Synchronize attention-DP prefill cadence and chunk budget before scheduling.
 
         Returns ``(cadence_active, cadence_held, saved_max_num_tokens, inner_sched)``.
@@ -12894,8 +12896,8 @@ class PyExecutor:
                 rem = int(req.context_remaining_length)
                 est = getattr(req, "py_uncached_prefill_tokens", None)
                 if (req.is_first_context_chunk and isinstance(est, int)
-                        and est > 0):
-                    rem = min(rem, est)
+                        and est >= 0):
+                    rem = max(1, min(rem, est))
                 elif req.is_first_context_chunk:
                     reus = int(
                         getattr(req, "estimated_reusable_tokens", 0) or 0)
@@ -12998,15 +13000,22 @@ class PyExecutor:
                 if request.lora_task_id is None
             ]
         batcher = self.ctx_decoder_batcher
-        if batcher is not None:
-            batcher.before_schedule(scheduling_requests, self.inflight_req_ids)
-        (
-            adp_cadence_active,
-            adp_cadence_held,
-            saved_max_num_tokens,
-            inner_sched,
-        ) = self._apply_adp_prefill_sync(scheduling_requests)
+        adp_cadence_active = False
+        adp_cadence_held = False
+        saved_max_num_tokens = None
+        inner_sched = None
+        batcher_entered = False
         try:
+            if batcher is not None:
+                batcher.before_schedule(scheduling_requests,
+                                        self.inflight_req_ids)
+                batcher_entered = True
+            (
+                adp_cadence_active,
+                adp_cadence_held,
+                saved_max_num_tokens,
+                inner_sched,
+            ) = self._apply_adp_prefill_sync(scheduling_requests)
             scheduler_output = self.scheduler.schedule_request(
                 scheduling_requests, self.inflight_req_ids)
         finally:
@@ -13016,7 +13025,7 @@ class PyExecutor:
                     set_hold(False)
             if saved_max_num_tokens is not None and inner_sched is not None:
                 setattr(inner_sched, "max_num_tokens", saved_max_num_tokens)
-            if batcher is not None:
+            if batcher_entered and batcher is not None:
                 batcher.after_schedule()
         # Requests the scheduler fails alone: those whose KV pages a failed remote cache level took with it, unable
         # to recompute them here, and under GUARANTEED_NO_EVICT those that can never fit. Neither is an executor
