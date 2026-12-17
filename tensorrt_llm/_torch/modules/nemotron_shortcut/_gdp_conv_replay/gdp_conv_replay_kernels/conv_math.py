@@ -83,11 +83,11 @@ def silu_pair(y0, y1, silu):
         t1 = tanh_approx(h1)
         return cute.arch.fma_packed_f32x2((h0, h1), (t0, t1), (h0, h1))
     zl0, zl1 = cute.arch.mul_packed_f32x2((y0, y1), (Float32(-LOG2E), Float32(-LOG2E)))
-    e0 = cute.math.exp2(zl0, fastmath=True)
-    e1 = cute.math.exp2(zl1, fastmath=True)
+    e0 = cute.math.exp2(zl0, fastmath=True)  # pyrefly: ignore[missing-attribute]
+    e1 = cute.math.exp2(zl1, fastmath=True)  # pyrefly: ignore[missing-attribute]
     d0, d1 = cute.arch.add_packed_f32x2((e0, e1), (Float32(1.0), Float32(1.0)))
-    r0 = cute.math.rcp(d0, approx=True, ftz=True)
-    r1 = cute.math.rcp(d1, approx=True, ftz=True)
+    r0 = cute.math.rcp(d0, approx=True, ftz=True)  # pyrefly: ignore[missing-attribute]
+    r1 = cute.math.rcp(d1, approx=True, ftz=True)  # pyrefly: ignore[missing-attribute]
     return cute.arch.mul_packed_f32x2((y0, y1), (r0, r1))
 
 

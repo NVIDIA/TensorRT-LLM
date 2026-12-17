@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 import os
 import weakref
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -588,6 +589,25 @@ class _Launcher:
         "int_dtypes",
         "hist_layout",
     )
+
+    if TYPE_CHECKING:
+        fused: Any
+        select: Any
+        caches: Any
+        diagnostic_u: Any
+        seed: Any
+        last: Any
+        out_shape: Any
+        ab_min: Any
+        ab_diff: Any
+        ab_bytes: Any
+        fn: Any
+        ints: Any
+        workspace_bytes: Any
+        gate_vec: Any
+        vec_shape: Any
+        int_dtypes: Any
+        hist_layout: Any
 
     def launch(
         self,

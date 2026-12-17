@@ -386,7 +386,7 @@ class FusedConvGdpKernel(GdpStages):
         # knobs: ((name, value), ...) of the tuning attributes above, set for this launch.
         knobs = dict(knobs)
         assert set(knobs) <= self.KNOBS, knobs
-        for name, value in knobs.items():
+        for name, value in knobs.items():  # pyrefly: ignore[missing-attribute]
             setattr(self, name, value)
         assert isinstance(self.fused_first_item_early, bool), knobs
         assert self.fused_conv_engine in ("smem_staged", "registers"), knobs
@@ -2671,7 +2671,7 @@ def prepare_fused(
             g_clamp=None if g_clamp is None else float(g_clamp),
         )
         if norm_key is not None:
-            kernel = FusedThenNorm(kernel, norm_kernel)
+            kernel = FusedThenNorm(kernel, norm_kernel)  # pyrefly: ignore[unbound-name]
         views = run_time_views(tensors + norm, dims)
         _COMPILED[key] = compile_ffi(
             kernel,

@@ -77,7 +77,9 @@ def silu_gate(z):
     -87.5, where 1 + exp(-z) >= 2^126 and the reciprocal flushes to 0: the factor is -0 instead of about -5e-37 (the
     normalized output is below 1e-33 in magnitude either way). Below about -88.7 both forms give -0 (the fast exp
     overflows)."""
-    return z * rcp_approx(Float32(1.0) + cute.math.exp(-z, fastmath=True))
+    return z * rcp_approx(
+        Float32(1.0) + cute.math.exp(-z, fastmath=True)  # pyrefly: ignore[missing-attribute]
+    )
 
 
 @cute.jit
@@ -408,6 +410,7 @@ class GatedNormKernel:
             cute.arch.griddepcontrol_wait()
         live = in_range & (token < valid_len[batch]) & (state_indices[batch] >= self.live_min)
         out_address = (
+            # pyrefly: ignore[missing-attribute]
             out[wide_index(out, batch, "out" in self.wide_rows), token, head, None].iterator + j * n
         ).toint()
         words = cute.make_rmem_tensor((n // 2,), Uint32)

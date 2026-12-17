@@ -59,7 +59,9 @@ def fma_bf16(a: Uint32, ah: int, b: Uint32, bh: int, c: Float32, *, loc=None, ip
 def _pack(convert, element, lo, hi, rbits, loc, ip):
     """nvvm.convert_f32x2_to_{f16,bf16}x2 of (hi, lo) as one 32-bit word: lo in bits 0..15, hi in bits 16..31; RN, or
     RS with rbits (lo rounded with rbits[15:0] (FP16: [12:0]), hi with rbits[31:16] (FP16: [28:16]))."""
-    vec = ir.VectorType.get([2], element.mlir_type, loc=loc)
+    vec = ir.VectorType.get(  # pyrefly: ignore[missing-attribute]
+        [2], element.mlir_type, loc=loc
+    )
     extra = (
         dict(rnd=nvvm.FPRoundingMode.RN)
         if rbits is None
@@ -430,10 +432,13 @@ def load_hint(address, n: int, policy, *, loc=None, ip=None):
     LLVM keeps it ordered with stores that may alias it (the conv-state tap rows are overwritten in the same kernel when
     R_c == T + 2)."""
     pointer = llvm.inttoptr(
-        llvm.PointerType.get(1), Int64(address).ir_value(loc=loc, ip=ip), loc=loc, ip=ip
+        llvm.PointerType.get(1),  # pyrefly: ignore[missing-attribute]
+        Int64(address).ir_value(loc=loc, ip=ip),
+        loc=loc,
+        ip=ip,
     )
     words = nvvm.load_ext(
-        ir.VectorType.get([n], IRT.i32(), loc=loc),
+        ir.VectorType.get([n], IRT.i32(), loc=loc),  # pyrefly: ignore[missing-attribute]
         pointer,
         l2_cache_hint=Int64(policy).ir_value(loc=loc, ip=ip),
         loc=loc,

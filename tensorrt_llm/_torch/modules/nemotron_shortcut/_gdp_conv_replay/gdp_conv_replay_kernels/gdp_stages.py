@@ -67,6 +67,8 @@ The kernel's context dict may carry `evict_first` (EVICT_FIRST on the X-window a
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Any
+
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils as utils
@@ -213,7 +215,11 @@ def gate_log_alpha(a_raw, a_log, dt_bias, clamp: cutlass.Constexpr = None):
     (compile-time float c > 0, or None): then max(log_alpha, -c) in FP32 (gdp_conv_replay's g_clamp)."""
     x = Float32(a_raw) + dt_bias
     e = ex2_approx(cute.arch.fmin(x, Float32(20.0)) * Float32(LOG2E))
-    softplus = cutlass.select_(x > Float32(20.0), x, cute.math.log(e + Float32(1.0)))
+    softplus = cutlass.select_(
+        x > Float32(20.0),
+        x,
+        cute.math.log(e + Float32(1.0)),  # pyrefly: ignore[missing-attribute]
+    )
     log_alpha = (Float32(0.0) - ex2_approx(a_log * Float32(LOG2E))) * softplus
     if cutlass.const_expr(clamp is not None):
         log_alpha = cute.arch.fmax(log_alpha, Float32(-clamp))
@@ -264,6 +270,21 @@ def _private_copy(tiled_mma):
 
 class GdpStages:
     """Mixin of the per-item GDP stages; see the module docstring."""
+
+    if TYPE_CHECKING:
+        small_batch: bool
+        ring_slots: int
+        raw_gates: bool
+        stochastic_rounding: bool
+        zero_inactive_out: bool
+        mailbox_words: int
+        resident_slots: int
+        write_diagnostic_fp32_u: bool
+        w0_pdl_wait: bool
+        _k_published: Any
+        _store_new_k: Any
+        _conv_v: Any
+        _conv_kq: Any
 
     g_clamp = None  # compile-time max(log_alpha, -g_clamp) of in-kernel gates (FusedConvGdpKernel), or None
     tokens = 8
@@ -3656,7 +3677,9 @@ class GdpStages:
         final_lane = sel(hist_len > 0, hist_len - 1, 0, Int32)
         g_last = cute.arch.shuffle_sync(history_value, final_lane)
         if lane == 0:
-            sLastHistGate[0] = cute.math.exp(g_last, fastmath=True)
+            sLastHistGate[0] = cute.math.exp(  # pyrefly: ignore[missing-attribute]
+                g_last, fastmath=True
+            )
             sLastHistGate[1] = g_last
         # [W48-WRITTEN]: all 48 weights are written every item on both paths (lanes >= hist_len write +0.0). _build_d's
         # unpredicated D upload multiplies weights[entry >= 3P] by the zero-filled UW rows; a stale or uninitialized
@@ -3665,7 +3688,9 @@ class GdpStages:
         if lane < history_lanes:
             weight = Float32(0.0)
             if lane < hist_len:
-                weight = cute.math.exp(g_last - history_value, fastmath=True)
+                weight = cute.math.exp(  # pyrefly: ignore[missing-attribute]
+                    g_last - history_value, fastmath=True
+                )
             for update in cutlass.range_constexpr(3):
                 sHistWeight[3 * lane + update] = weight
         cumulative = Float32(0.0)
@@ -3681,7 +3706,9 @@ class GdpStages:
             # give exact-zero coefficients (exp(prefix_t - prefix_s) could otherwise overflow FP32).
             owned_prefix = sel(lane >= self.tokens, cumulative, owned_prefix, Float32)
         # One exp per lane; lanes < 8 are stored.
-        gate_exp_lane = cute.math.exp(owned_prefix, fastmath=True)
+        gate_exp_lane = cute.math.exp(  # pyrefly: ignore[missing-attribute]
+            owned_prefix, fastmath=True
+        )
         if lane < 8:
             sCumLogGate[lane] = owned_prefix
             sGateExp[lane] = gate_exp_lane
@@ -3722,7 +3749,9 @@ class GdpStages:
             source_prefix = cute.arch.shuffle_sync(owned_prefix, source_token)
             # decay = exp(prefix_t - prefix_s), stored negated (U targets) and plain (queries), each masked to the
             # causal entries s_tok <= t_tok with +0 (the solve's query mask; the U targets' unread upper blocks).
-            decay = cute.math.exp(target_prefix - source_prefix, fastmath=True)
+            decay = cute.math.exp(  # pyrefly: ignore[missing-attribute]
+                target_prefix - source_prefix, fastmath=True
+            )
             causal = source_token <= target_token
             sDecay[source_token, (target_token, 0)] = sel(causal, -decay, Float32(0.0), Float32)
             sDecay[source_token, (target_token, 1)] = sel(causal, decay, Float32(0.0), Float32)

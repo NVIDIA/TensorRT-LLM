@@ -26,7 +26,9 @@ _SHAPE_32X32B = nvvm.Tcgen05LdStShape.SHAPE_32X32B
 
 
 def _tmem_ptr(addr, *, loc=None, ip=None):
-    ptr_ty = llvm.PointerType.get(cute.AddressSpace.tmem.value)
+    ptr_ty = llvm.PointerType.get(  # pyrefly: ignore[missing-attribute]
+        cute.AddressSpace.tmem.value
+    )
     return llvm.inttoptr(ptr_ty, Int32(addr).ir_value(loc=loc, ip=ip), loc=loc, ip=ip)
 
 
@@ -60,8 +62,8 @@ def tmem_ld(row, col, num: int, *, loc=None, ip=None):
     if num == 1:
         reg = nvvm.tcgen05_ld(Int32.mlir_type, _SHAPE_32X32B, ptr, loc=loc, ip=ip)
         return [Float32(llvm.bitcast(Float32.mlir_type, reg, loc=loc, ip=ip))]
-    vi = ir.VectorType.get([num], Int32.mlir_type, loc=loc)
-    vf = ir.VectorType.get([num], Float32.mlir_type, loc=loc)
+    vi = ir.VectorType.get([num], Int32.mlir_type, loc=loc)  # pyrefly: ignore[missing-attribute]
+    vf = ir.VectorType.get([num], Float32.mlir_type, loc=loc)  # pyrefly: ignore[missing-attribute]
     regs = nvvm.tcgen05_ld(vi, _SHAPE_32X32B, ptr, loc=loc, ip=ip)
     return cute.TensorSSA(llvm.bitcast(vf, regs, loc=loc, ip=ip), (num,), Float32)
 
@@ -80,7 +82,7 @@ def tmem_st_u32(row, col, words, *, loc=None, ip=None) -> None:
             ip=ip,
         )
         return
-    vi = ir.VectorType.get([n], Int32.mlir_type, loc=loc)
+    vi = ir.VectorType.get([n], Int32.mlir_type, loc=loc)  # pyrefly: ignore[missing-attribute]
     vec = vector.from_elements(
         vi, [Uint32(w).ir_value(loc=loc, ip=ip) for w in words], loc=loc, ip=ip
     )
