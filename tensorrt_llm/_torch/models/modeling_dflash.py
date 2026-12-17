@@ -11,6 +11,7 @@ from torch import nn
 from transformers import PretrainedConfig
 
 from tensorrt_llm._errors import ConfigInputError, UnsupportedError
+from tensorrt_llm._utils import env_switch
 from tensorrt_llm.llmapi.llm_args import is_dflash2_checkpoint, is_lilicorr_checkpoint
 from tensorrt_llm.logger import logger
 
@@ -22,6 +23,7 @@ try:
 except ImportError:
     _flashinfer_rope = None
 from ..distributed import AllReduce
+from ..modules.embedding import LMHead
 from ..modules.logits_processor import scale_and_soft_cap_logits
 from ..pyexecutor.config_utils import (
     _is_sliding_attention_layer,
@@ -954,6 +956,11 @@ class DFlashForCausalLM(nn.Module):
         # Built in load_weights() for a drafter of another width than the target.
         self.input_adapter = None
         self.output_adapter = None
+        # The target's LM head with output_adapter folded in. Set by
+        # load_weights_from_target_model() and filled by cache_derived_state().
+        # It is not a submodule, so checkpoint loading and refit do not look for
+        # its weight.
+        self._folded_lm_head: Optional[LMHead] = None
 
         self.logits_processor = None  # Set by caller after construction
 
@@ -1548,6 +1555,103 @@ class DFlashForCausalLM(nn.Module):
         self.draft_model_full.model.embed_tokens = target_model.model.embed_tokens
         self.draft_model_full.lm_head = target_model.lm_head
         self.lm_head = target_model.lm_head
+        self._build_folded_lm_head()
+
+    @property
+    def draft_lm_head(self) -> nn.Module:
+        """The LM head that makes the draft logits from the draft's output."""
+        return self.lm_head if self._folded_lm_head is None else self._folded_lm_head
+
+    def _fold_blocker(self) -> Optional[str]:
+        """Why ``output_adapter`` cannot be folded into the LM head, or None if it can.
+
+        The fold supports only a draft narrower than the target on one GPU, a
+        dense bfloat16 LM head without a bias, and a bfloat16 ``output_adapter``.
+        """
+        if self.config.hidden_size >= self.target_hidden_size:
+            return "the draft is not narrower than the target"
+        world_size = self.model_config.mapping.world_size
+        if world_size != 1:
+            return f"the model runs on {world_size} GPUs"
+        lm_head = self.lm_head
+        if not isinstance(lm_head, LMHead):
+            return f"the LM head is a {type(lm_head).__name__}, not an LMHead"
+        if lm_head.has_any_quant:
+            return "the LM head is quantized"
+        if lm_head.weight.dtype != torch.bfloat16:
+            return f"the LM head is {lm_head.weight.dtype}, not torch.bfloat16"
+        if self.output_adapter.weight.dtype != torch.bfloat16:
+            return f"output_adapter is {self.output_adapter.weight.dtype}, not torch.bfloat16"
+        if lm_head.bias is not None:
+            return "the LM head has a bias"
+        if lm_head.lora is not None:
+            return "the LM head has LoRA"
+        if lm_head._locality_domain_weight_shards is not None:
+            return "the LM head has locality-domain weight shards"
+        return None
+
+    def _build_folded_lm_head(self) -> None:
+        """Make the folded LM head for a drafter of another width than the target.
+
+        The draft logits are ``lm_head(output_adapter(h)) = (W_head @ W_out) h``.
+        A head that holds ``W_head @ W_out`` [vocab, hidden_size] gives them in
+        one GEMM, and it reads hidden_size instead of target_hidden_size.
+        This makes the head and leaves its weight empty: cache_derived_state()
+        fills it. Other heads keep ``output_adapter``.
+
+        ``TRTLLM_DFLASH_FOLD_LM_HEAD=0`` keeps the two GEMMs.
+        """
+        if self.output_adapter is None or env_switch("TRTLLM_DFLASH_FOLD_LM_HEAD") is False:
+            object.__setattr__(self, "_folded_lm_head", None)
+            return
+        reason = self._fold_blocker()
+        if reason is not None:
+            logger.info(
+                f"{type(self).__name__}: output_adapter is not folded into the LM head, "
+                f"because {reason}."
+            )
+            object.__setattr__(self, "_folded_lm_head", None)
+            return
+        lm_head = self.lm_head
+        shape = (lm_head.num_embeddings, self.config.hidden_size)
+        with torch.device(lm_head.weight.device):
+            folded = LMHead(
+                *shape,
+                dtype=torch.bfloat16,
+                use_custom_cublas_mm=lm_head.use_custom_cublas_mm,
+                output_dtype=lm_head.output_dtype,
+            )
+        folded.weight.requires_grad_(False)
+        # Not assigned through nn.Module, which would make it a submodule.
+        object.__setattr__(self, "_folded_lm_head", folded)
+        logger.info(
+            f"{type(self).__name__}: output_adapter is folded into the LM head "
+            f"(weight {list(shape)})."
+        )
+
+    # Rows of the LM head that each FP32 product of the fold reads.
+    _FOLD_ROWS = 8192
+
+    def cache_derived_state(self) -> None:
+        """Fill the folded LM head from the current LM head and output_adapter.
+
+        The product is in FP32 with one rounding to the head's dtype. It is
+        written in place, so captured CUDA graphs read the new weight after a
+        refit.
+        """
+        folded = self._folded_lm_head
+        if folded is None:
+            return
+        lm_weight = self.lm_head.weight
+        out_weight = self.output_adapter.weight.float()
+        with torch.no_grad():
+            for start in range(0, lm_weight.shape[0], self._FOLD_ROWS):
+                rows = lm_weight[start : start + self._FOLD_ROWS].float()
+                folded.weight[start : start + self._FOLD_ROWS].copy_(rows @ out_weight)
+
+    def post_load_weights(self) -> None:
+        """Run after every weight load and refit."""
+        self.cache_derived_state()
 
     def precompute_context_kv(
         self,
@@ -2055,6 +2159,7 @@ class DFlashForCausalLM(nn.Module):
                 context pages, from the worker's paged single-latent
                 preparation; a drafter that appends the block itself ignores it
         Returns:
+            [B * block_size, hidden_size] when the folded LM head exists, else
             [B * block_size, target_hidden_size]
         """
         if self.input_adapter is not None:
@@ -2567,7 +2672,8 @@ class DFlashForCausalLM(nn.Module):
                 hidden_states.reshape(-1, hidden_states.shape[-1]),
                 residual.reshape(-1, residual.shape[-1]),
             )
-        if self.output_adapter is not None:
+        # The folded LM head reads the draft's output at hidden_size.
+        if self.output_adapter is not None and self._folded_lm_head is None:
             hidden_states_out = self.output_adapter(hidden_states_out)
         return hidden_states_out
 

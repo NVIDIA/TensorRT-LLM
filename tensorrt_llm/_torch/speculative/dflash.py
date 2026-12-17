@@ -3131,7 +3131,10 @@ class DFlashWorker(SpecWorkerBase):
                     logits_refined = gen_logits is not None
                     if gen_logits is None:
                         gen_logits = draft_model.logits_processor(
-                            gen_hidden_states, draft_model.lm_head, attn_metadata, True
+                            gen_hidden_states,
+                            getattr(draft_model, "draft_lm_head", draft_model.lm_head),
+                            attn_metadata,
+                            True,
                         )
                         # The drafter shares the target's LM head but not its logits
                         # processor, so apply the transform its config declares,
