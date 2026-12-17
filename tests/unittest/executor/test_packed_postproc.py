@@ -270,11 +270,15 @@ def test_shutdown_delivers_in_flight_batch_before_sentinel(monkeypatch: pytest.M
     )
 
     def request_shutdown():
+        assert intake.authenticated_parse_gate == worker.engine.wait_for_r0_io_window
+        assert intake.parse_gate is None
         worker.await_response_thread.start()
         assert entered.wait(5)
         return None
 
-    intake = SimpleNamespace(get=request_shutdown, notify_with_retry=lambda _: True)
+    intake = SimpleNamespace(
+        get=request_shutdown, notify_with_retry=lambda _: True, parse_gate=None
+    )
     monkeypatch.setattr(worker_module, "mpi_comm", Mock())
     monkeypatch.setattr(worker_module, "mpi_rank", lambda: 0)
     monkeypatch.setattr(worker_module, "set_mpi_session_cpp", lambda _: None)
@@ -302,6 +306,6 @@ def test_shutdown_delivers_in_flight_batch_before_sentinel(monkeypatch: pytest.M
             worker.await_response_thread.join(timeout=5)
     assert errors.empty()
     assert events == ["last batch", "handoff", None]
-    assert intake.parse_gate is None and worker._await_response_helper.io_gate is None
+    assert intake.authenticated_parse_gate is None and worker._await_response_helper.io_gate is None
     gc.collect()
     assert engine_ref() is None

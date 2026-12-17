@@ -1450,7 +1450,7 @@ def worker_main(
                             resource_governor_queue)
                     assert request_queue is not None
                     if runtime_config is not None and runtime_config.rank0_io_gate_ms:
-                        request_queue.parse_gate = worker.engine.wait_for_r0_io_window
+                        request_queue.authenticated_parse_gate = worker.engine.wait_for_r0_io_window
                         worker._await_response_helper.io_gate = worker.engine.wait_for_r0_io_window
                     elif (isinstance(llm_args, TorchLlmArgs)
                           and llm_args.enable_client_io_during_gpu_wait):
@@ -1550,7 +1550,7 @@ def worker_main(
                 if is_leader and request_queue is not None:
                     if runtime_config is not None and runtime_config.rank0_io_gate_ms:
                         worker._await_response_helper.io_gate = None
-                        request_queue.parse_gate = None
+                        request_queue.authenticated_parse_gate = None
                 if control_server is not None:
                     # Drain control RPCs while the worker context still owns the engine.
                     control_server.close()

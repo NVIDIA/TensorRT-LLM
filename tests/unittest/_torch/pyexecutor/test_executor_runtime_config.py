@@ -134,6 +134,27 @@ def test_gate_wakes_all_waiters(monkeypatch: pytest.MonkeyPatch, reason: str) ->
             gate.resume(shutdown=True)
 
 
+@pytest.mark.parametrize("timeout_ms", [1, 30])
+def test_gate_wait_uses_remaining_deadline(
+    monkeypatch: pytest.MonkeyPatch, timeout_ms: int
+) -> None:
+    now = 0.0
+    monkeypatch.setattr(request_delivery, "time", SimpleNamespace(monotonic=lambda: now))
+    gate = RankZeroIOGate(timeout_ms)
+    waits: list[float] = []
+    monkeypatch.setattr(gate._condition, "wait", waits.append)
+
+    gate.defer()
+    now = 0.00025
+    gate.wait()
+    assert waits == [pytest.approx(timeout_ms / 1000 - now)]
+
+    waits.clear()
+    now = timeout_ms / 1000
+    gate.wait()
+    assert not waits
+
+
 def test_gate_deadline_without_notification() -> None:
     gate = RankZeroIOGate(1)
     gate.defer()
