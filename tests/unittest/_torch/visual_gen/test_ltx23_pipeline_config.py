@@ -266,10 +266,34 @@ def test_ltx23_cache_dit_uses_base_graph_policy(
 
 
 @pytest.mark.parametrize(
+    "overrides, error, message",
+    [
+        ({"extra_attrs": {"workflow": "retake"}}, ValueError, "generation only"),
+        ({"quant_config": {"quant_algo": "W8A16"}}, NotImplementedError, "BF16, FP8, or NVFP4"),
+        ({"cache": {"cache_backend": "cache_dit"}}, NotImplementedError, "cache acceleration"),
+        ({"runtime_lora": {"path": "adapter.safetensors"}}, NotImplementedError, "runtime LoRA"),
+        ({"cpu_offload_config": {"enable": True}}, NotImplementedError, "CPU offloading"),
+    ],
+)
+def test_ltx23_two_stage_rejects_unsupported_options(
+    ltx23_checkpoint: str, overrides: dict, error: type[Exception], message: str
+) -> None:
+    """Check the constructor directly, independently of automatic pipeline selection."""
+    config = DiffusionPipelineConfig.model_validate(overrides)
+    config.extra_attrs.update(
+        spatial_upsampler_path=ltx23_checkpoint, distilled_lora_path=ltx23_checkpoint
+    )
+    with patch.object(BasePipeline, "__init__", return_value=None) as initialize:
+        with pytest.raises(error, match=message):
+            LTX23TwoStagesPipeline(config)
+        initialize.assert_not_called()
+
+
+@pytest.mark.parametrize(
     "quant_algo", [None, "FP8", "FP8_BLOCK_SCALES", "FP8_PER_CHANNEL_PER_TOKEN", "NVFP4"]
 )
 def test_ltx23_two_stage_accepts_weight_quantization(
-    ltx23_checkpoint: str, quant_algo, tmp_path: Path
+    ltx23_checkpoint: str, quant_algo: str | None, tmp_path: Path
 ) -> None:
     """Supported weight quantization keeps BF16 activations and the two-stage class."""
     upsampler, lora = tmp_path / "upscaler.safetensors", tmp_path / "lora.safetensors"

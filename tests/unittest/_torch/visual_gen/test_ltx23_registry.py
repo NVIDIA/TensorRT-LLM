@@ -95,7 +95,9 @@ def test_ltx23_cache_rejects_explicit_two_stage_paths(
 
 
 @pytest.mark.parametrize("path_key", ["spatial_upsampler_path", "distilled_lora_path"])
-def test_ltx23_retake_rejects_two_stage_paths(monkeypatch, path_key) -> None:
+def test_ltx23_retake_rejects_two_stage_paths(
+    monkeypatch: pytest.MonkeyPatch, path_key: str
+) -> None:
     """Either explicitly supplied two-stage component is invalid for retake."""
     monkeypatch.delenv(LTX2_FORCE_ONE_STAGE_ENV, raising=False)
     config = SimpleNamespace(extra_attrs={"workflow": "retake", path_key: "/auxiliary"})
@@ -106,7 +108,7 @@ def test_ltx23_retake_rejects_two_stage_paths(monkeypatch, path_key) -> None:
 @pytest.mark.parametrize("force_one_stage", [False, True])
 @pytest.mark.parametrize("explicit_paths", [False, True])
 def test_ltx23_selects_two_stage_components(
-    tmp_path, monkeypatch, force_one_stage, explicit_paths
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, force_one_stage: bool, explicit_paths: bool
 ) -> None:
     """Only explicit auxiliary paths opt in; directory contents never change routing."""
     monkeypatch.setenv(LTX2_FORCE_ONE_STAGE_ENV, "1" if force_one_stage else "0")
@@ -138,7 +140,9 @@ def test_ltx23_selects_two_stage_components(
 
 
 @pytest.mark.parametrize("explicit", [False, True])
-def test_ltx23_partial_two_stage_components(tmp_path, monkeypatch, explicit) -> None:
+def test_ltx23_partial_two_stage_components(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, explicit: bool
+) -> None:
     """Discovery alone falls back for incomplete assets; an explicit request fails clearly."""
     monkeypatch.delenv(LTX2_FORCE_ONE_STAGE_ENV, raising=False)
     upscaler = tmp_path / "ltx-2.3-spatial-upscaler-x2.safetensors"

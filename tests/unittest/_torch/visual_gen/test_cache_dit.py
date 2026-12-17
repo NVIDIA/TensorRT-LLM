@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import logging
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
@@ -21,6 +22,13 @@ import torch
 from utils.llm_data import get_checkpoint
 
 from tensorrt_llm._torch.visual_gen.cache.cache_dit_enablers import split_wan22_inference_steps
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.visual_gen.models.ltx2.text_cache import TextCache
+    from tensorrt_llm._torch.visual_gen.models.ltx23.ltx23_core.modality import LTX23Modality
+    from tensorrt_llm._torch.visual_gen.models.ltx23.transformer_ltx23 import LTX23Model
+
+    _TinyCacheModel = tuple[LTX23Model, dict, LTX23Modality, LTX23Modality, TextCache]
 
 # ---------------------------------------------------------------------------
 # Integration prerequisites
@@ -39,7 +47,7 @@ _LTX2_TEXT_ENCODER_SUBDIR = "gemma/gemma-3-12b-it"
 
 
 @pytest.fixture
-def ltx23_tiny_cache_model():
+def ltx23_tiny_cache_model() -> _TinyCacheModel:
     """Build real dual-stream blocks and nonzero conditions, without a checkpoint."""
     from _torch.visual_gen.test_ltx2_transformer import (
         _init_all_weights,
@@ -102,7 +110,9 @@ def ltx23_tiny_cache_model():
 
 @requires_cuda
 @pytest.mark.parametrize("full_compute", [True, False])
-def test_ltx23_cache_dit_numerics_and_real_hits(ltx23_tiny_cache_model, full_compute: bool) -> None:
+def test_ltx23_cache_dit_numerics_and_real_hits(
+    ltx23_tiny_cache_model: _TinyCacheModel, full_compute: bool
+) -> None:
     """The adapter preserves full computation; an independently configured run really skips."""
     import cache_dit
 
@@ -153,7 +163,9 @@ def test_ltx23_cache_dit_numerics_and_real_hits(ltx23_tiny_cache_model, full_com
 
 
 @requires_cuda
-def test_ltx23_teacache_actually_skips(ltx23_tiny_cache_model, monkeypatch) -> None:
+def test_ltx23_teacache_actually_skips(
+    ltx23_tiny_cache_model: _TinyCacheModel, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Controlled coefficients exercise a cache hit, not a claimed model calibration."""
     from tensorrt_llm._torch.visual_gen.cache import teacache
     from tensorrt_llm._torch.visual_gen.models.ltx2.pipeline_ltx2 import (
