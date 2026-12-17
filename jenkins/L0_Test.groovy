@@ -1009,7 +1009,7 @@ def emitSlurmJobMeta(def pipeline, def remote, def slurmJobID) {
     try {
         def out = Utils.exec(
             pipeline,
-            script: "timeout 30 " + Utils.sshUserCmd(remote, "\"${sacctCmd}\""),
+            script: "timeout 30 " + Utils.sshUserCmd(remote, Utils.bashWrappedRemoteCmd(sacctCmd)),
             returnStdout: true,
             numRetries: 1,
         )
