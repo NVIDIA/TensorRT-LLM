@@ -1150,6 +1150,8 @@ class GuidedDecoder:
     def execute(self,
                 logits: torch.Tensor,
                 d2t: Optional[torch.Tensor] = None) -> List[Tuple[int, str]]:
+        # Wait for the previous microbatch's copy before build() writes to the pinned host buffers.
+        self.bitmask_event.synchronize()
         failed_requests = self.build()
 
         with torch.cuda.stream(self.stream):
