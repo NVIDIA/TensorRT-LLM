@@ -2307,7 +2307,8 @@ class Sender(SenderBase):
         stopping = False
         try:
             while True:
-                if parked:
+                if parked or held:
+                    # Held slices may wait only for an IN_DOUBT report after the last parked slice settled.
                     self._poll_parked_kv_sends(thread_idx)
                 if self._pending_settlements[thread_idx]:
                     self._poll_in_doubt_transfers(thread_idx)
@@ -2327,7 +2328,7 @@ class Sender(SenderBase):
                     continue
                 if self._pending_settlements[thread_idx]:
                     timeout = 0.01
-                elif parked:
+                elif parked or held:
                     timeout = _SEND_PARK_POLL_S
                 else:
                     timeout = None

@@ -253,3 +253,58 @@ def test_the_worker_settles_its_parked_slices_before_it_stops(monkeypatch):
 
     assert settled == [(True, None)]
     assert sender._parked_sends[0] == [] and sender._parked_blocked[0] == {}
+
+
+def _worker_sender(monkeypatch):
+    monkeypatch.setattr(transfer.torch.cuda, "set_device", Mock())
+    monkeypatch.setattr(transfer, "CUASSERT", Mock())
+    monkeypatch.setattr(transfer, "cudart", SimpleNamespace(cudaSetDevice=Mock(return_value=0)))
+    sender = _sender(30_000)
+    sender._device_id = 0
+    sender._send_task_queues = [queue.Queue()]
+    return sender
+
+
+def _held_behind_a_report(sender, reports_before_sent: int):
+    """A slice held on a stream with no parked slice left, behind an IN_DOUBT report that goes out on the given
+    in-doubt poll."""
+    queued = SimpleNamespace(name="next")
+    sender._parked_blocked[0][(5, 1)] = [queued]
+    sender._pending_settlements[0][("task", 0)] = SimpleNamespace(initial_report=object())
+    polls = []
+
+    def poll_in_doubt(thread_idx):
+        polls.append(thread_idx)
+        if len(polls) == reports_before_sent:
+            sender._pending_settlements[0].clear()
+
+    sender._poll_in_doubt_transfers = poll_in_doubt
+    return queued
+
+
+def test_a_held_slice_goes_out_once_the_report_is_sent_without_another_queue_item(monkeypatch):
+    sender = _worker_sender(monkeypatch)
+    queued = _held_behind_a_report(sender, reports_before_sent=1)
+    dispatched = []
+
+    def dispatch(write_meta):
+        dispatched.append(write_meta)
+        sender._send_task_queues[0].put(None)
+
+    sender._dispatch_write_meta = dispatch
+
+    sender._process_task_queue(0)
+
+    assert dispatched == [queued] and sender._parked_blocked[0] == {}
+
+
+def test_a_stopping_worker_delivers_its_held_slices_and_exits(monkeypatch):
+    sender = _worker_sender(monkeypatch)
+    queued = _held_behind_a_report(sender, reports_before_sent=2)
+    dispatched = []
+    sender._dispatch_write_meta = dispatched.append
+    sender._send_task_queues[0].put(None)
+
+    sender._process_task_queue(0)
+
+    assert dispatched == [queued] and sender._parked_blocked[0] == {}
