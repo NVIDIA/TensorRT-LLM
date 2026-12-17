@@ -36,16 +36,30 @@ _TEST_TASK_IDS = [0, 1, 2]
 _TOKENIZER_SUBPATH = "llama-models-v2/tinyllama-tarot-v1/"
 
 
-@pytest.mark.parametrize("image_columns", [
-    {
+@pytest.mark.parametrize("image_key", [None, ""])
+def test_empty_image_key(image_key):
+    from tensorrt_llm.bench.dataset.prepare_real_data import DatasetConfig
+
+    config = DatasetConfig(name="example",
+                           split="test",
+                           output_key=None,
+                           image_key=image_key)
+    assert config.image_keys == []
+    with pytest.raises(ValueError, match="--dataset-image-key"):
+        config.get_images({"question": "Describe the image."})
+
+
+@pytest.mark.parametrize("image_columns, expected_paths", [
+    ({
         "picture": "first.jpg"
-    },
-    {
-        "picture_2": "second.jpg",
-        "picture_7": "last.jpg"
-    },
+    }, ["first.jpg"]),
+    ({
+        "picture_7": "last.jpg",
+        "picture_2": "second.jpg"
+    }, ["second.jpg", "last.jpg"]),
 ])
-def test_real_dataset_custom_image_key(tmp_path, monkeypatch, image_columns):
+def test_real_dataset_custom_image_key(tmp_path, monkeypatch, image_columns,
+                                       expected_paths):
     from tensorrt_llm.bench.dataset import prepare_real_data
 
     row = {"question": "Describe the images.", **image_columns}
@@ -66,7 +80,7 @@ def test_real_dataset_custom_image_key(tmp_path, monkeypatch, image_columns):
     assert json.loads(output.read_text()) == {
         "task_id": 0,
         "prompt": row["question"],
-        "media_paths": list(image_columns.values()),
+        "media_paths": expected_paths,
         "output_tokens": 32
     }
 

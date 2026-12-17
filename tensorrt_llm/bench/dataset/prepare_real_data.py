@@ -94,6 +94,8 @@ class DatasetConfig(BaseModel):
 
     @property
     def image_keys(self):
+        if not self.image_key:
+            return []
         return [self.image_key] + [f"{self.image_key}_{i}" for i in range(1, 8)]
 
     def get_images(self, req):
