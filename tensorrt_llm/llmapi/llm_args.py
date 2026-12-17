@@ -7438,13 +7438,16 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
     )
     disk_write_behind_mib: NonNegativeInt = Field(
         default=0,
+        le=1 << 20,
         status="prototype",
         description=
-        "Host memory, in MiB, for write-behind of host-to-disk KV cache writes (0: off). A block's write completes "
-        "once its bytes are copied there, so the host memory it came from can be reused without waiting for the "
-        "disk; a disk I/O thread writes the file afterwards, and reads of the block are served from that memory "
-        "until then. Writes that do not fit run as before. Requires `disk_io_threads` > 0. Process-wide, like the "
-        "disk I/O pool. Only used by KV cache manager v2 with a disk cache.")
+        "Host memory, in MiB, for write-behind of required host-to-disk KV cache eviction writes (0: off, at most "
+        "1048576 MiB). A block's write completes once its bytes are copied there, so the host memory it came from can "
+        "be reused without waiting for the disk; a disk I/O thread writes the file afterwards, and reads of the block "
+        "are served from that memory until then. Writes that do not fit, and background write-through copies, bypass "
+        "staging and write directly. Requires `disk_io_threads` > 0. Process-wide, like the disk I/O pool: the first "
+        "nonzero value sets it for the life of the process. Only used by KV cache manager v2 with a disk cache."
+    )
     cross_kv_cache_fraction: Optional[float] = Field(
         default=None,
         description=
@@ -7673,6 +7676,7 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
     # This is a pure python field, not a pybind field. It is only for the Pytorch backend.
     context_prefetch_blocks: NonNegativeInt = Field(
         default=0,
+        le=(1 << 31) - 1,
         status="prototype",
         description=
         "Bring the reusable prefix of waiting first context chunks to the GPU "

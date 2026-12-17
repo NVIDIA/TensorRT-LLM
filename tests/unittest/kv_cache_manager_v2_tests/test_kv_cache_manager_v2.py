@@ -12482,15 +12482,19 @@ _WRITE_BEHIND_BYTES = 256 << 20
 
 
 class TestNoBatchingDiskWriteBehind(TestNoBatchingDiskOptions):
-    """The disk-option tests again with write-behind staging for host -> disk writes.
+    """The disk-option tests again with write-behind staging for required host -> disk eviction writes.
 
     A staged write completes once the page is copied into staging; a pool worker writes the file later, and reads of
-    the page are served from staging until then. Every test here that runs the I/O pool also stages, so its restores
-    pass refcheck through staging and through the file. Write-behind is process-wide and set by each manager's disk
-    tier, so a later manager with write_behind_bytes 0 turns it off again.
+    the page are served from staging until then. Background write-through copies stay in the background queue so they
+    do not preempt reads or required writes. Write-behind capacity is process-wide (first nonzero wins), so setUp /
+    tearDown set and reset it through the testing hook for test isolation.
     """
 
     disk_tier_options = dict(_ALL_DISK_OPTIONS, write_behind_bytes=_WRITE_BEHIND_BYTES)
+
+    def setUp(self) -> None:
+        super().setUp()
+        _introspection.set_disk_write_behind_for_testing(_WRITE_BEHIND_BYTES)
 
     def prepare(self, *args, **kwargs) -> None:
         options = dict(self.disk_tier_options or {})
@@ -12501,42 +12505,12 @@ class TestNoBatchingDiskWriteBehind(TestNoBatchingDiskOptions):
 
     def tearDown(self) -> None:
         _introspection.delay_disk_write_behind_flushes_for_testing(0)
+        _introspection.set_disk_write_behind_for_testing(0)
         super().tearDown()
 
-    def test_failed_write_through_copy_is_not_reused(self) -> None:
-        # A staged write's flush failure keeps the page in staging and records nothing, so the copy stays usable:
-        # covered by test_failed_flush_keeps_staged_pages_readable instead.
-        self.skipTest(
-            "write-behind keeps a failed flush's page readable instead of discarding the copy"
-        )
-
-    def test_eviction_takes_back_copy_whose_write_is_still_running(self) -> None:
-        # A staged write-through copy completes at memory speed, so no copy is still in flight when its page falls to
-        # disk (the base test's reused_pending). The staged counterpart: copies whose flush has not run yet are taken
-        # back by the host -> disk evictions, and restoring the prefix reads them from staging.
-        self.disk_tier_options = {"num_io_threads": 4, "write_through": True}
-        self.prepare(32 << 20, 32 << 20, 1 << 30, 36, 128, 1, kv_buf_size=32768)
-        seq_len = 32 * 22
-        req_ids = itertools.count()
-        first = self.new_request(next(req_ids), None, 256, seq_len - 256)
-        self._run_and_close(first)
-        _introspection.delay_disk_write_behind_flushes_for_testing(3600)
-        for _ in range(4):
-            self._run_and_close(self.new_request(next(req_ids), None, 256, seq_len - 256))
-        counters = _introspection.disk_copy_counters(self.manager)
-        self.assertGreater(counters["write_through_pages"], 0)
-        self.assertGreater(counters["reused"], 0)
-        self.assertGreater(_introspection.disk_write_behind_pages_for_testing(), 0)
-        self._assert_copies_balance(counters)
-        prompt = first.kv_cache.committed_tokens[: seq_len // 2]
-        reuse = self.Request(next(req_ids), self.manager.create_kv_cache(None, prompt), prompt, 32)
-        self.assertGreater(reuse.kv_cache.num_committed_tokens, 0)
-        self._run_and_close(reuse)
-        _introspection.delay_disk_write_behind_flushes_for_testing(0)
-        self._wait_for_flushes()
-        self.manager.clear_reusable_blocks()
-
     def _push_first_request_to_disk(self) -> tuple["TestNoBatching.Request", itertools.count]:
+        # Disable write-through here so host -> disk evictions issue required writes that enter write-behind staging.
+        self.disk_tier_options = {"num_io_threads": 4, "write_behind_bytes": _WRITE_BEHIND_BYTES}
         self.prepare(32 << 20, 32 << 20, 1 << 30, 36, 128, 1, kv_buf_size=32768)
         self.assertTrue(_introspection.async_disk_io_enabled())
         seq_len = 32 * 22
@@ -12735,17 +12709,17 @@ class TestNoBatchingDiskIoWriteCap(TestNoBatchingDiskWriteBehind):
         self.assertEqual(result.returncode, 0, output[-4000:])
         threads, max_writers = (int(v) for v in output.split("STATS", 1)[1].split()[:2])
         self.assertEqual(threads, 4)
-        self.assertEqual(max_writers, max(1, threads // 2) if expected is None else expected)
+        self.assertEqual(max_writers, 0 if expected is None else expected)
         ignored = "ignoring TLLM_KV_DISK_IO_MAX_WRITE_THREADS" in output
         self.assertEqual(ignored, expected is None, output[-4000:])
 
-    def test_default_cap_is_half_the_workers(self) -> None:
+    def test_default_cap_is_unlimited(self) -> None:
         if os.environ.get("TLLM_KV_DISK_IO_MAX_WRITE_THREADS"):
             self.skipTest("TLLM_KV_DISK_IO_MAX_WRITE_THREADS overrides the default")
         self.prepare(4 << 20, 4 << 20, 64 << 20, 1, 128, 1, kv_buf_size=4096)
         stats = _introspection.disk_io_write_cap_stats_for_testing()
         self.assertGreaterEqual(stats["threads"], 1)
-        self.assertEqual(stats["max_writers"], max(1, stats["threads"] // 2), stats)
+        self.assertEqual(stats["max_writers"], 0, stats)
 
 
 @pytest.mark.cpu_only
@@ -12795,6 +12769,14 @@ class TestResizeQuotaDiskOptions(TestResizeQuota):
 class TestResizeQuotaDiskWriteBehind(TestResizeQuota):
     # Quota changes resize the disk file while pages may still be in write-behind staging.
     disk_tier_options = dict(_ALL_DISK_OPTIONS, write_behind_bytes=_WRITE_BEHIND_BYTES)
+
+    def setUp(self) -> None:
+        super().setUp()
+        _introspection.set_disk_write_behind_for_testing(_WRITE_BEHIND_BYTES)
+
+    def tearDown(self) -> None:
+        _introspection.set_disk_write_behind_for_testing(0)
+        super().tearDown()
 
 
 @pytest.mark.no_xdist

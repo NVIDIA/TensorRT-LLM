@@ -3569,6 +3569,14 @@ def test_KvCacheConfig_disk_write_behind(tmp_path):
         KvCacheConfig(disk_io_threads=4, disk_write_behind_mib=4096)
     with pytest.raises(ValidationError):
         KvCacheConfig(**disk, disk_io_threads=4, disk_write_behind_mib=-1)
+    KvCacheConfig(**disk, disk_io_threads=4, disk_write_behind_mib=1 << 20)
+    with pytest.raises(ValidationError):
+        KvCacheConfig(**disk,
+                      disk_io_threads=4,
+                      disk_write_behind_mib=(1 << 20) + 1)
+    KvCacheConfig(context_prefetch_blocks=(1 << 31) - 1)
+    with pytest.raises(ValidationError):
+        KvCacheConfig(context_prefetch_blocks=1 << 31)
 
 
 @pytest.mark.cpu_only

@@ -2533,6 +2533,9 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         "disk_write_behind_pages_for_testing", []() { return kv::diskWriteBehindPagesForTesting(); },
         "Pages in disk write-behind staging (pending a flush, or kept after a failed one).");
     mIntrospection.def(
+        "set_disk_write_behind_for_testing", [](size_t bytes) { kv::setDiskWriteBehindForTesting(bytes); },
+        nb::arg("bytes"), "Set the disk write-behind staging capacity in bytes (0: off) whatever was configured.");
+    mIntrospection.def(
         "delay_disk_write_behind_flushes_for_testing",
         [](double seconds) { kv::delayDiskWriteBehindFlushesForTesting(seconds); }, nb::arg("seconds"),
         "A disk write-behind flush starts only once it has been queued for `seconds`.");

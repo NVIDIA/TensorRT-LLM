@@ -136,9 +136,9 @@ TEST_F(KvCacheManagerV2CopyUtilsTest, DirectWriteRetiresAnOlderStagedCopy)
             EXPECT_EQ(cuStreamSynchronize(mStream), CUDA_SUCCESS);
             waitForDiskIo();
             discardDiskWriteBehind(file.fd(), 0);
-            configureDiskWriteBehind(0);
+            setDiskWriteBehindForTesting(0);
         });
-    configureDiskWriteBehind(kPageBytes); // room for one page: A takes all of it
+    setDiskWriteBehindForTesting(kPageBytes); // room for one page: A takes all of it
     delayDiskWriteBehindFlushesForTesting(3600);
     auto const writePage = [&](std::vector<std::byte> const& src)
     {
@@ -160,6 +160,39 @@ TEST_F(KvCacheManagerV2CopyUtilsTest, DirectWriteRetiresAnOlderStagedCopy)
     waitForDiskIo();
     ASSERT_EQ(::pread(file.fd(), back.data(), kPageBytes, 0), kPageBytes);
     EXPECT_EQ(std::memcmp(back.data(), b.data(), back.size()), 0) << "the older page's flush landed over the newer one";
+}
+
+// A transient flush failure retries after a short backoff and releases staging once a retry succeeds.
+TEST_F(KvCacheManagerV2CopyUtilsTest, TransientFlushFailureRetriesAndReleasesStaging)
+{
+    configureAsyncDiskIo(4);
+    ASSERT_TRUE(asyncDiskIoEnabled());
+    std::vector<std::byte> page(kPageBytes);
+    fillPattern(page, 1, 11);
+    std::vector<std::byte> back(kPageBytes, std::byte{0});
+    TempFile file(kPageBytes);
+    waitForDiskIo();
+    size_t const stagedBefore = diskWriteBehindPagesForTesting();
+    auto const cleanup = FuncGuard(
+        [this, &file]()
+        {
+            injectDiskWriteFailuresForTesting(0);
+            EXPECT_EQ(cuStreamSynchronize(mStream), CUDA_SUCCESS);
+            waitForDiskIo();
+            discardDiskWriteBehind(file.fd(), 0);
+            setDiskWriteBehindForTesting(0);
+        });
+    setDiskWriteBehindForTesting(kPageBytes);
+    // Fail the initial flush attempt; the first retry should succeed and release staging.
+    injectDiskWriteFailuresForTesting(1);
+    std::vector<Task<DiskAddress, MemAddress>> writes{
+        {DiskAddress{file.fd(), 0}, reinterpret_cast<MemAddress>(page.data())}};
+    ASSERT_EQ(copyHostToDisk(std::move(writes), kPageBytes, mStream), CUDA_SUCCESS);
+    ASSERT_EQ(cuStreamSynchronize(mStream), CUDA_SUCCESS);
+    waitForDiskIo();
+    EXPECT_EQ(diskWriteBehindPagesForTesting(), stagedBefore) << "retry did not release staging";
+    ASSERT_EQ(::pread(file.fd(), back.data(), kPageBytes, 0), kPageBytes);
+    EXPECT_EQ(std::memcmp(back.data(), page.data(), back.size()), 0) << "retried flush did not write the file";
 }
 
 } // namespace

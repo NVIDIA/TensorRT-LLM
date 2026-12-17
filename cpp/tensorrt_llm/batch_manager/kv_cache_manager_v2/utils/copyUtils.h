@@ -35,15 +35,19 @@ struct Task
     SrcAddr src;
 };
 
-//! Process-wide: run host <-> disk copies on a pool of \p numThreads threads, capping concurrent write pieces at half
-//! the workers (at least one; overridden by TLLM_KV_DISK_IO_MAX_WRITE_THREADS, 0 for no cap). The first nonzero call
-//! sizes it.
+//! Process-wide: run host <-> disk copies on a pool of \p numThreads threads. Concurrent write pieces are uncapped
+//! by default; setting TLLM_KV_DISK_IO_MAX_WRITE_THREADS=N (positive integer) caps concurrent writers at N so the
+//! remaining workers stay available for reads. The first nonzero call sizes the pool.
 void configureAsyncDiskIo(size_t numThreads) noexcept;
 
-//! Process-wide: up to \p bytes of host memory for write-behind (0: off). With the async I/O pool running, a
-//! host-to-disk page write that fits completes once the page is copied there, and a pool worker writes the file
-//! afterwards; reads of the page are served from staging until then. Applies to writes issued from now on.
+//! Process-wide: up to \p bytes of host memory for write-behind (0: unchanged). The first nonzero call sets the
+//! capacity for the life of the process. With the async I/O pool running, a required host-to-disk eviction write that
+//! fits completes once the page is copied there, and a pool worker writes the file afterwards; reads of the page are
+//! served from staging until then.
 void configureDiskWriteBehind(size_t bytes) noexcept;
+
+//! Testing only: set the disk write-behind staging capacity to \p bytes (0: off) whatever was configured.
+void setDiskWriteBehindForTesting(size_t bytes) noexcept;
 
 //! Call before closing (\p minPos 0) or shrinking a disk pool file, after waitForDiskIo() when closing: drops the
 //! file's pages left in write-behind staging at offsets >= \p minPos (a failed flush keeps its page there).

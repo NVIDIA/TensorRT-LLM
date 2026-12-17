@@ -738,3 +738,63 @@ def test_validate_and_release_memory_drain_deferred_closes_and_prefetches() -> N
             manager.release_memory(RestoreMode.NONE)
 
         assert seen == [(0, {}, 1, 0)], method
+
+
+def test_drain_host_helper_work_waits_for_running_prefetch_without_release_thread() -> None:
+    """When context_prefetch_blocks > 0 without deferred_release_thread, _drain_host_helper_work
+    still waits for an in-flight prefetch item to finish before returning."""
+    import threading
+
+    manager, helper = _prefetch_manager(limit=8)
+    manager._helper_releases = False
+
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def slow_probe(_scope, _tokens):
+        started.set()
+        assert release.wait(timeout=5.0)
+        return 16
+
+    def prefetch_done(_scope, _tokens, _level):
+        finished.set()
+        return True
+
+    manager.impl.probe_reuse.side_effect = slow_probe
+    manager.impl.prefetch_reuse.side_effect = prefetch_done
+    worker = threading.Thread(target=helper.run_one)
+    try:
+        manager.offer_context_prefetch([_context_request(5, num_tokens=16)])
+        helper.begin_forward(may_capture=False)
+        worker.start()
+        assert started.wait(timeout=5.0)
+        helper.end_forward()
+
+        drain_done = threading.Event()
+        drain_error: list[BaseException] = []
+
+        def run_drain() -> None:
+            try:
+                manager._drain_host_helper_work()
+            except BaseException as err:  # noqa: BLE001
+                drain_error.append(err)
+            finally:
+                drain_done.set()
+
+        t = threading.Thread(target=run_drain)
+        t.start()
+        assert not drain_done.wait(timeout=0.05)
+        release.set()
+        worker.join(timeout=5.0)
+        t.join(timeout=5.0)
+        assert drain_done.is_set()
+        assert not drain_error
+        assert finished.is_set()
+        assert manager._prefetches == {}
+        assert manager._prefetch_blocks == 0
+    finally:
+        release.set()
+        if worker.is_alive():
+            worker.join(timeout=5.0)
+        manager.stop_host_helper()

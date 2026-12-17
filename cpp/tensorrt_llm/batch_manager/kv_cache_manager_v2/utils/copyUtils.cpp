@@ -936,6 +936,9 @@ public:
     }
 
 private:
+    static constexpr uint8_t kMaxFlushRetries = 2;
+    static constexpr auto kFlushRetryDelay = std::chrono::milliseconds(50);
+
     struct Piece
     {
         std::shared_ptr<DiskTransfer> transfer; // null for a flush
@@ -946,12 +949,42 @@ private:
         std::shared_ptr<StagedDiskPage> page = nullptr; // a flush: the staged page and where it goes
         DiskPageKey key{-1, 0};
         bool direct = false; // a staged write's page that found no staging memory: written as a write piece
+        std::chrono::steady_clock::time_point notBefore{}; // retry backoff floor
+        uint8_t retries = 0;                               // flush retries attempted so far
     };
 
-    // Testing only: a flush may start once it has been queued for mFlushDelay.
+    [[nodiscard]] std::chrono::steady_clock::time_point flushReadyAt(Piece const& piece) const noexcept
+    {
+        return std::max(piece.queued + mFlushDelay, piece.notBefore);
+    }
+
+    // Index of the oldest flush eligible to start at \p now, or mFlush.size() if none.
+    [[nodiscard]] size_t firstReadyFlushIndex(std::chrono::steady_clock::time_point now) const noexcept
+    {
+        for (size_t i = 0; i < mFlush.size(); ++i)
+        {
+            if (now >= flushReadyAt(mFlush[i]))
+            {
+                return i;
+            }
+        }
+        return mFlush.size();
+    }
+
+    // A flush may start once both its testing delay and any retry backoff have elapsed.
     [[nodiscard]] bool flushReady(std::chrono::steady_clock::time_point now) const noexcept
     {
-        return !mFlush.empty() && now - mFlush.front().queued >= mFlushDelay;
+        return firstReadyFlushIndex(now) < mFlush.size();
+    }
+
+    [[nodiscard]] std::chrono::steady_clock::time_point earliestFlushReadyAt() const noexcept
+    {
+        auto earliest = std::chrono::steady_clock::time_point::max();
+        for (auto const& piece : mFlush)
+        {
+            earliest = std::min(earliest, flushReadyAt(piece));
+        }
+        return earliest;
     }
 
     // Testing only: a background piece may start once it has been queued for mBackgroundDelay.
@@ -980,10 +1013,12 @@ private:
         {
             return mStage;
         }
+        size_t const readyFlushIdx = firstReadyFlushIndex(now);
+        bool const hasReadyFlush = readyFlushIdx < mFlush.size();
         if (!canStartWrite())
         {
             // hasWork(now): with no write allowed, reads are waiting.
-            if (!mWrites.empty() || flushReady(now) || backgroundReady(now))
+            if (!mWrites.empty() || hasReadyFlush || backgroundReady(now))
             {
                 ++mReadsPastCappedWrites;
             }
@@ -991,19 +1026,22 @@ private:
         }
         bool const readsWaiting = !mReads.empty();
         // Flushes free staging; they are served like required writes, the older of the two queues first.
-        auto& writes = !flushReady(now) || (!mWrites.empty() && mWrites.front().queued <= mFlush.front().queued)
+        auto& writes = !hasReadyFlush || (!mWrites.empty() && mWrites.front().queued <= mFlush[readyFlushIdx].queued)
             ? mWrites
             : mFlush;
+        bool const writesHasWork = &writes == &mFlush ? hasReadyFlush : !mWrites.empty();
         if (!readsWaiting || !mServedAgedPiece)
         {
-            auto const overdue = [now](std::deque<Piece> const& queue, auto maxWait)
-            { return !queue.empty() && now - queue.front().queued >= maxWait; };
-            if (overdue(writes, kRequiredWriteMaxWait))
+            auto const overdueAt = [now](std::chrono::steady_clock::time_point queued, auto maxWait)
+            { return now - queued >= maxWait; };
+            if (writesHasWork
+                && overdueAt((&writes == &mFlush ? mFlush[readyFlushIdx] : mWrites.front()).queued,
+                    kRequiredWriteMaxWait))
             {
                 mServedAgedPiece = readsWaiting;
                 return writes;
             }
-            if (backgroundReady(now) && overdue(mBackground, kBackgroundWriteMaxWait))
+            if (backgroundReady(now) && overdueAt(mBackground.front().queued, kBackgroundWriteMaxWait))
             {
                 mServedAgedPiece = readsWaiting;
                 return mBackground;
@@ -1014,7 +1052,7 @@ private:
         {
             return mReads;
         }
-        return !writes.empty() || !backgroundReady(now) ? writes : mBackground;
+        return writesHasWork || !backgroundReady(now) ? writes : mBackground;
     }
 
     void run()
@@ -1035,7 +1073,7 @@ private:
                     }
                     else
                     {
-                        // Only with a testing delay: wake when the oldest delayed piece may start.
+                        // Wake when the earliest delayed background piece or flush retry may start.
                         auto wake = std::chrono::steady_clock::time_point::max();
                         if (!mBackground.empty())
                         {
@@ -1043,7 +1081,7 @@ private:
                         }
                         if (!mFlush.empty())
                         {
-                            wake = std::min(wake, mFlush.front().queued + mFlushDelay);
+                            wake = std::min(wake, earliestFlushReadyAt());
                         }
                         mCv.wait_until(lock, wake);
                     }
@@ -1055,8 +1093,17 @@ private:
                 {
                     mPeakWriters = std::max(mPeakWriters, ++mWritersRunning);
                 }
-                piece = std::move(queue.front());
-                queue.pop_front();
+                if (&queue == &mFlush)
+                {
+                    size_t const idx = firstReadyFlushIndex(now);
+                    piece = std::move(mFlush[idx]);
+                    mFlush.erase(mFlush.begin() + static_cast<std::deque<Piece>::difference_type>(idx));
+                }
+                else
+                {
+                    piece = std::move(queue.front());
+                    queue.pop_front();
+                }
                 if (isWrite && std::chrono::steady_clock::now() < mHoldWritesUntil)
                 {
                     // Testing only (holdDiskWritePiecesForTesting): the worker counts as a writer while it waits.
@@ -1158,11 +1205,8 @@ private:
             std::memcpy(page->data.get(), reinterpret_cast<void const*>(t.src), bytes);
             wb.publish(key, page);
             {
-                // A background write keeps its transfer, and so its share of the background write cap, until the
-                // flush: write-through must not get ahead of the disk.
                 std::lock_guard<std::mutex> lock(mMutex);
-                mFlush.push_back(Piece{transfer.backgroundBytes != 0 ? transfer.shared_from_this() : nullptr, 0, 0,
-                    transfer.numBytes, std::chrono::steady_clock::now(), page, key});
+                mFlush.push_back(Piece{nullptr, 0, 0, transfer.numBytes, std::chrono::steady_clock::now(), page, key});
                 ++mInFlight;
             }
             mCv.notify_one();
@@ -1220,31 +1264,46 @@ private:
         auto start = wb.beginFlush(piece.key, piece.page.get());
         while (start == DiskWriteBehind::FlushStart::kBusy)
         {
-            // An older flush of this page is still writing; this one must land after it. Queue it again, or, without
-            // memory for that, wait for the older flush here.
-            try
-            {
-                std::lock_guard<std::mutex> lock(mMutex);
-                mFlush.push_back(std::move(piece)); // strong guarantee: on failure `piece` is unchanged
-            }
-            catch (std::exception const&)
-            {
-                wb.waitFlushEnd(piece.key);
-                start = wb.beginFlush(piece.key, piece.page.get());
-                continue;
-            }
-            std::this_thread::yield();
-            return;
+            // An older flush of this page is writing on another worker and will call endFlush(); wait for it instead
+            // of re-queueing and spinning.
+            wb.waitFlushEnd(piece.key);
+            start = wb.beginFlush(piece.key, piece.page.get());
         }
         if (start == DiskWriteBehind::FlushStart::kStart)
         {
             bool const written = !takeInjectedWriteFailure()
                 && writeAll(piece.key.first, piece.key.second, piece.page->data.get(), piece.length);
+            wb.endFlush(piece.key, piece.page.get(), written);
             if (!written)
             {
-                TLLM_LOG_ERROR("[kvCacheManagerV2Utils] write-behind flush failed; the page stays in staging\n");
+                if (piece.retries < kMaxFlushRetries)
+                {
+                    ++piece.retries;
+                    auto const now = std::chrono::steady_clock::now();
+                    piece.queued = now;
+                    piece.notBefore = now + kFlushRetryDelay;
+                    bool requeued = false;
+                    try
+                    {
+                        std::lock_guard<std::mutex> lock(mMutex);
+                        mFlush.push_back(std::move(piece));
+                        requeued = true;
+                    }
+                    catch (std::exception const&)
+                    {
+                        // Out of memory: keep the page in staging without retrying.
+                    }
+                    if (requeued)
+                    {
+                        mCv.notify_one();
+                        return; // mInFlight stays accounted for until the retry finishes
+                    }
+                }
+                TLLM_LOG_ERROR(
+                    "[kvCacheManagerV2Utils] write-behind flush failed after %u attempt(s); the page stays in "
+                    "staging\n",
+                    static_cast<unsigned>(piece.retries + 1));
             }
-            wb.endFlush(piece.key, piece.page.get(), written);
         }
         piece.page.reset();
         pieceDone();
@@ -1513,8 +1572,35 @@ void waitForDiskIo() noexcept
     }
 }
 
+namespace
+{
+std::atomic<size_t> gConfiguredDiskWriteBehindBytes{0};
+} // namespace
+
 void configureDiskWriteBehind(size_t bytes) noexcept
 {
+    if (bytes == 0)
+    {
+        return;
+    }
+    size_t expected = 0;
+    if (!gConfiguredDiskWriteBehindBytes.compare_exchange_strong(expected, bytes))
+    {
+        if (expected != bytes)
+        {
+            TLLM_LOG_WARNING(
+                "[kvCacheManagerV2Utils] disk write-behind already uses %zu MiB for this process; ignoring a request "
+                "for %zu MiB",
+                expected >> 20, bytes >> 20);
+        }
+        return;
+    }
+    diskWriteBehind().configure(bytes);
+}
+
+void setDiskWriteBehindForTesting(size_t bytes) noexcept
+{
+    gConfiguredDiskWriteBehindBytes.store(bytes, std::memory_order_relaxed);
     diskWriteBehind().configure(bytes);
 }
 
@@ -1578,11 +1664,10 @@ void configureAsyncDiskIo(size_t numThreads) noexcept
         TLLM_LOG_WARNING("[kvCacheManagerV2Utils] no disk I/O thread started; using synchronous disk I/O");
         return;
     }
-    // Write pieces may take at most half of the workers. A buffered write can block for milliseconds (the file's
-    // inode lock, dirty-page throttling, page reclaim) while a read from the page cache takes tens of microseconds, so
-    // with no limit a write backlog (write-behind, write-through) parks every worker in a write and restores read at
-    // the rate writes complete. TLLM_KV_DISK_IO_MAX_WRITE_THREADS overrides the limit; 0 removes it.
-    size_t maxWriters = std::max<size_t>(1, started / 2);
+    // Concurrent write pieces are uncapped by default (0: unlimited). Setting
+    // TLLM_KV_DISK_IO_MAX_WRITE_THREADS=N (positive integer) caps concurrent writers at N so the remaining workers
+    // stay available for restore reads when buffered writes block on the file's inode lock or dirty-page throttling.
+    size_t maxWriters = 0;
     if (char const* env = std::getenv("TLLM_KV_DISK_IO_MAX_WRITE_THREADS"); env != nullptr && *env != '\0')
     {
         // Digits only, and in range: no sign, no leading or trailing blanks (strtoull would take " -1" and wrap it).
@@ -1597,8 +1682,8 @@ void configureAsyncDiskIo(size_t numThreads) noexcept
         {
             TLLM_LOG_WARNING(
                 "[kvCacheManagerV2Utils] ignoring TLLM_KV_DISK_IO_MAX_WRITE_THREADS=%s (expected digits only, at most "
-                "%zu); write pieces use at most %zu of %zu threads",
-                env, std::numeric_limits<size_t>::max(), maxWriters, started);
+                "%zu); write threads remain unlimited",
+                env, std::numeric_limits<size_t>::max());
         }
     }
     pool->setMaxWriters(maxWriters);
@@ -1649,14 +1734,17 @@ CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_
                 // Out of memory: the write cannot be promoted later, but it still runs as a background write.
             }
         }
-        size_t const stagedBytes = static_cast<size_t>(numBytes) * tasks.size();
-        // Background writes may take half of the staging at most, so evictions find room.
-        auto& wb = diskWriteBehind();
-        size_t const limit = transfer->backgroundBytes == 0 ? wb.capacity() : wb.capacity() / 2;
-        if (stagedBytes != 0 && wb.reserve(stagedBytes, limit))
+        // Only required eviction writes use write-behind staging: background write-through copies do not block host
+        // slot reuse and stay in mBackground so they do not preempt reads or required writes.
+        if (transfer->backgroundBytes == 0)
         {
-            transfer->staged = true;
-            transfer->unstagedReservedBytes.store(stagedBytes);
+            size_t const stagedBytes = static_cast<size_t>(numBytes) * tasks.size();
+            auto& wb = diskWriteBehind();
+            if (stagedBytes != 0 && wb.reserve(stagedBytes, wb.capacity()))
+            {
+                transfer->staged = true;
+                transfer->unstagedReservedBytes.store(stagedBytes);
+            }
         }
         transfer->writes = std::move(tasks);
         transfer->numBytes = numBytes;

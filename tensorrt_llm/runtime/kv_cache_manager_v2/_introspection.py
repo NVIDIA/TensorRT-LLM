@@ -89,6 +89,11 @@ def disk_write_behind_pages_for_testing() -> int:
     return int(_cpp().disk_write_behind_pages_for_testing())
 
 
+def set_disk_write_behind_for_testing(bytes_: int) -> None:
+    """Set the process-wide disk write-behind staging capacity in bytes (0: off) whatever was configured."""
+    _cpp().set_disk_write_behind_for_testing(bytes_)
+
+
 def wait_for_disk_io_for_testing() -> None:
     """Return once the async disk I/O pool has no piece queued or running (at once without the pool): every queued
     write-behind flush has then been attempted."""

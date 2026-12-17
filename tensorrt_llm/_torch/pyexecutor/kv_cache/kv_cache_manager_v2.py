@@ -13729,11 +13729,20 @@ class KVCacheManagerV2(BaseResourceManager):
             )
 
     def _drain_host_helper_work(self) -> None:
-        """Flush helper-deferred closes and withdraw queued prefetches before native bulk state
-        transitions (reuse clear, sleep preflight, memory release)."""
+        """Flush helper-deferred closes and drain queued or running prefetches before native bulk
+        state transitions (reuse clear, sleep preflight, memory release)."""
         self.flush_deferred_closes()
-        for request_id in list(self._prefetches):
-            self._end_prefetch(request_id)
+        helper = self._host_helper
+        if helper is not None:
+
+            def _clear_prefetches() -> None:
+                for request_id in list(self._prefetches):
+                    self._end_prefetch(request_id)
+
+            helper.drain(PREFETCH, _clear_prefetches)
+        else:
+            for request_id in list(self._prefetches):
+                self._end_prefetch(request_id)
 
     def validate_memory_release(
         self, mode: RestoreMode, *, retiring_padding_ids: set[int] | None = None

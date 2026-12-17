@@ -494,30 +494,32 @@ physically duplicate the whole prompt; ownership splits at the prompt tail:
   when that is unavailable or fails. Pieces are served reads first, then
   required writes, then background writes, with aging so no queue starves.
   Write pieces (required writes, write-behind flushes, write-through copies, and
-  the direct write of a staged page that found no staging memory) run on at most
-  `max(1, workers / 2)` workers at once, so a one-worker pool keeps none for
-  reads (`TLLM_KV_DISK_IO_MAX_WRITE_THREADS`, digits only, overrides the cap, 0
-  removes it; any other value is ignored with a warning): a buffered write can
-  block for milliseconds on the file's inode lock or dirty throttling, and
-  without the cap a standing write backlog parks every worker in a write, so
-  restores read at the rate writes complete.
+  the direct write of a staged page that found no staging memory) are uncapped
+  by default (0: unlimited). Setting `TLLM_KV_DISK_IO_MAX_WRITE_THREADS=N`
+  (digits only; any other value is ignored with a warning) caps concurrent
+  writers at `N` so the remaining workers stay available for restore reads under
+  a heavy write backlog (e.g. when buffered writes stall on the file's inode
+  lock or dirty throttling).
 - Write-behind (`disk_write_behind_mib` -> `DiskCacheTierConfig::writeBehindBytes`,
-  process-wide, needs the async pool): a host -> disk write that fits the staging
-  bound completes once each page is copied into staging (stage pieces, served
-  first), and a flush piece writes the file later, so the host slot is free at
-  memory speed. Every read of a disk page (`readDiskPage`: pool reads, the
-  synchronous paths, disk -> disk) is served from staging while a write of that
-  page is pending. A newer write replaces the pending page; a superseded flush
-  writes nothing, and flushes of one page never overlap. A failed flush keeps the
-  page in staging and records no failure, so its disk copy stays valid. Closing
-  or shrinking a disk file drops its staged pages (`discardDiskWriteBehind`,
-  without allocating, so none is left for a reused descriptor), and every write
-  that bypasses staging (disk -> disk, a write that finds the staging full, a
-  stage that falls back to a direct write) first drops the destination's staged
-  page, after its flush if one is writing, so neither a later read nor that flush
-  returns the older bytes. Background writes stage into
-  half the bound at most and keep their share of the background cap until their
-  flush.
+  process-wide, first nonzero value wins, needs the async pool): a required
+  host -> disk eviction write that fits the staging bound completes once each
+  page is copied into staging (stage pieces, served first), and a flush piece
+  writes the file later, so the host slot is free at memory speed. Background
+  write-through copies bypass staging and remain in `mBackground` so they do not
+  preempt reads or required writes. Every read of a disk page (`readDiskPage`:
+  pool reads, the synchronous paths, disk -> disk) is served from staging while
+  a write of that page is pending. A newer write replaces the pending page; a
+  superseded flush writes nothing, and flushes of one page never overlap
+  (`waitFlushEnd` serializes them without spinning). A failed flush retries up
+  to twice after a short backoff so transient errors release staging; if all
+  attempts fail, the page stays in staging so reads never observe stale disk
+  bytes. Closing or shrinking a disk file drops its staged pages
+  (`discardDiskWriteBehind`, without allocating, so none is left for a reused
+  descriptor), and every write that bypasses staging (disk -> disk, background
+  write-through, a write that finds staging full, or a stage that falls back to
+  a direct write) first drops the destination's staged page, after its flush if
+  one is writing, so neither a later read nor that flush returns the older
+  bytes.
 
 ### Remote cache levels
 
