@@ -571,11 +571,14 @@ def test_validate_sparse_attention_runtime_config_backend_selection(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("indexer_kv_dtype", ["fp8", "nvfp4"])
 @pytest.mark.parametrize("kv_algo", [QuantAlgo.FP8, QuantAlgo.NVFP4])
-def test_validate_fused_projection_requires_quantized_main_kv_cache(kv_algo: QuantAlgo) -> None:
+def test_validate_fused_projection_requires_quantized_main_kv_cache(
+    kv_algo: QuantAlgo, indexer_kv_dtype: str
+) -> None:
     sparse_config = MiniMaxM3SparseAttentionConfig(
         implementation="msa",
-        indexer_kv_dtype="fp8",
+        indexer_kv_dtype=indexer_kv_dtype,
         fuse_qkv_index_projection=True,
     )
     model_config = ModelConfig(

@@ -279,13 +279,13 @@ def test_convert_swaps_classes_in_place():
     convert_to_token_sharded_tp(model, _helper())
     b0, b1 = model.blocks
     row = b0.attn1.to_out[0]
-    assert isinstance(row, Linear) and isinstance(row, TokenShardedRow)
+    assert isinstance(row, TokenShardedRow) and isinstance(row, Linear)
     assert (row.reduce_output, row.all_reduce, row.use_fused_gemm_allreduce) == (False, None, False)
     assert isinstance(b0.attn1.qkv_proj, TokenShardedColumn)
     assert isinstance(b0.attn2.to_q, TokenShardedColumn)
     assert not isinstance(b0.attn2.to_k, TokenShardedColumn)  # reads the encoder states
     assert not isinstance(b0.add_k_proj, TokenShardedColumn)
-    assert isinstance(b0.ffn, MLP) and isinstance(b0.ffn, TokenShardedMLP)
+    assert isinstance(b0.ffn, TokenShardedMLP) and isinstance(b0.ffn, MLP)
     assert type(b0.ffn.down_proj) is Linear  # converted with its MLP
     assert (b0.ffn.down_proj.reduce_output, b0.ffn.down_proj.all_reduce) == (False, None)
     assert b0.attn1.norm_q.allreduce is not None
@@ -338,6 +338,7 @@ def test_adapter_classes_convert_like_their_kind():
     convert_to_token_sharded_tp(model, _helper(), exceptions={"attn1.to_out.0": TokenShardedRow})
     row = model.blocks[0].attn1.to_out[0]
     assert isinstance(row, TokenShardedRow)
+    assert isinstance(row, Linear)
     assert (row.reduce_output, row.all_reduce) == (False, None)
 
 
@@ -360,8 +361,9 @@ def test_custom_adapters_prepare_their_module():
     block.joint = _JointProjection()
     model = _Model(block)
     convert_to_token_sharded_tp(model, _helper(), exceptions={"joint": _TokenShardedJoint})
-    assert isinstance(model.blocks[0].joint, _TokenShardedJoint)
-    assert model.blocks[0].joint.allreduce is None
+    joint = model.blocks[0].joint
+    assert isinstance(joint, _TokenShardedJoint) and isinstance(joint, _JointProjection)
+    assert joint.allreduce is None
 
 
 def _row_as_column(block):

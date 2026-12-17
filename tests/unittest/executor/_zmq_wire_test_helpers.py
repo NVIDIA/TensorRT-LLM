@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Optional
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import wire_codec as wc
+from tensorrt_llm.executor.utils import ResponseWrapper
 from tensorrt_llm.executor.zmq_wire import codec as _codec
 from tensorrt_llm.executor.zmq_wire.transport import (
     FRAME_MAGIC,
@@ -37,6 +38,21 @@ from tensorrt_llm.logger import logger
 
 if TYPE_CHECKING:
     from google.protobuf.message import Message as ProtoMessage
+
+
+def require_step_result(response: object) -> _codec.ZmqStepResult | _codec._FastZmqStepResult:
+    """Return the result of an expected successful wire response."""
+    assert isinstance(response, (_codec.ZmqStepResponse, ResponseWrapper))
+    result = response.result
+    assert isinstance(result, (_codec.ZmqStepResult, _codec._FastZmqStepResult))
+    return result
+
+
+def require_row_extra(row: wc.FrameRow) -> pb.output_pb2.RowExtra:
+    """Return the parsed extra fields of a decoded output row."""
+    extra = row.extra
+    assert isinstance(extra, pb.output_pb2.RowExtra)
+    return extra
 
 
 def _unpack_router_parts(parts: Sequence[bytes]) -> tuple[bytes, bytes]:
@@ -461,7 +477,7 @@ class LocalBlobStore:
         self._total_bytes = 0
         self._session_quota_bytes = session_quota_bytes
         self._host_quota_bytes = host_quota_bytes
-        self._shm_by_handle: dict[tuple[int, int], list[ProtoMessage]] = {}
+        self._shm_by_handle: dict[tuple[int, int], list[pb.common_pb2.ShmLocation]] = {}
         self._cuda_keepalive_by_handle: dict[tuple[int, int], list[object]] = {}
         self._cuda_keepalive_ring: list[object] = []
         self._cuda_keepalive_max_ring = 256
@@ -527,7 +543,7 @@ class LocalBlobStore:
         session_id: int = 0,
         handle: Optional[int] = None,
         expected_digest: bytes = b"",
-    ) -> ProtoMessage:
+    ) -> pb.common_pb2.BlobLocation:
         raw = bytes(data)
         digest = hashlib.sha256(raw).digest()
         if expected_digest and expected_digest != digest:
@@ -615,13 +631,13 @@ class LocalBlobStore:
             end = total if length == 0 else min(total, offset + length)
             return bytes(rec.data[offset:end]), rec.digest
 
-    def track_shm(self, session_id: int, handle: int, loc: ProtoMessage) -> None:
+    def track_shm(self, session_id: int, handle: int, loc: pb.common_pb2.ShmLocation) -> None:
         with self._lock:
             self._shm_by_handle.setdefault((int(session_id), int(handle)), []).append(loc)
         _codec._record_tracked_shm(self, int(session_id), int(handle), loc)
 
     def remove_shm(
-        self, session_id: int, handle: int, loc: ProtoMessage, *, unlink: bool = True
+        self, session_id: int, handle: int, loc: pb.common_pb2.ShmLocation, *, unlink: bool = True
     ) -> bool:
         """Remove one tracked SHM location without affecting other segments on the same key."""
         removed = False
@@ -655,7 +671,7 @@ class LocalBlobStore:
         handles: Sequence[int] = (),
     ) -> int:
         released = 0
-        shm_to_unlink: list[ProtoMessage] = []
+        shm_to_unlink: list[pb.common_pb2.ShmLocation] = []
         with self._lock:
             ids_to_drop: set[int] = set(int(b) for b in blob_ids)
             for h in handles:

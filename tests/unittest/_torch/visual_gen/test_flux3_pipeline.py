@@ -14,6 +14,9 @@ import PIL.Image
 import pytest
 import torch
 from diffusers.models.autoencoders.autoencoder_kl_flux2 import AutoencoderKLFlux2
+from diffusers.schedulers.scheduling_flow_match_euler_discrete import (
+    FlowMatchEulerDiscreteScheduler,
+)
 from flux3_test_utils import (
     LATENT_CHANNELS,
     TEXT_DIM,
@@ -442,6 +445,7 @@ def test_each_request_refreshes_the_cache_before_its_first_step(cls):
     pipeline.cache_accelerator = RecordingCacheAccelerator(pipeline.transformer.calls)
     for _ in range(2):
         pipeline.forward("a cat", height=64, width=64, num_inference_steps=3, seed=0)
+    assert isinstance(pipeline.cache_accelerator, RecordingCacheAccelerator)
     assert pipeline.cache_accelerator.refreshes == [(3, 0), (3, 3)]
 
 
@@ -758,7 +762,8 @@ def test_reference_decoding_rejects_16_bit_grayscale():
 )
 def test_scheduler_matches_diffusers_flux3_recipe(num_steps, second_sigma, last_sigma):
     scheduler = flux3_scheduler()
-    assert scheduler.config.shift == SCHEDULER_SHIFT == 6.93
+    assert isinstance(scheduler, FlowMatchEulerDiscreteScheduler)
+    assert scheduler.config["shift"] == SCHEDULER_SHIFT == 6.93
     timesteps = set_flux3_timesteps(scheduler, num_steps, torch.device("cpu"))
     linear = np.linspace(1.0, 1.0 / num_steps, num_steps).astype(np.float32)
     shifted = SCHEDULER_SHIFT * linear / (1 + (SCHEDULER_SHIFT - 1) * linear)

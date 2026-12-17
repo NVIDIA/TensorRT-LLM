@@ -11,8 +11,10 @@ import os
 import re
 import signal
 import socket
+import stat as stat_module
 import sys
 import tempfile
+import threading
 import time
 import traceback
 import uuid
@@ -27,7 +29,6 @@ from typing import (TYPE_CHECKING, Annotated, Any, AsyncGenerator,
                     AsyncIterator, Callable, Dict, List, Optional, Tuple,
                     TypeVar, Union)
 
-import msgspec
 import torch
 import uvicorn
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
@@ -39,13 +40,15 @@ from starlette.routing import Mount
 from transformers import AutoProcessor
 
 from tensorrt_llm._startup import _StartupTimer
-from tensorrt_llm._torch.async_llm import AsyncLLM
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm._utils import EnergyMonitor
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 # yapf: disable
 from tensorrt_llm.executor import CppExecutorError
-from tensorrt_llm.executor.request import PostprocArgs, PostprocParams
+from tensorrt_llm.executor.request import (PROFILE_ALREADY_IN_PROGRESS,
+                                           PROFILE_START_TIMEOUT,
+                                           PROFILE_STOP_TIMEOUT, PostprocArgs,
+                                           PostprocParams)
 from tensorrt_llm.executor.rpc import RPCError
 from tensorrt_llm.executor.utils import (CONTEXT_LENGTH_EXCEEDED_CODE,
                                          is_context_length_exceeded_message)
@@ -56,10 +59,13 @@ from tensorrt_llm.inputs.media_io import (BaseMediaIO,
 from tensorrt_llm.inputs.multimodal import (MultimodalServerConfig,
                                             _validate_media_io_kwargs)
 from tensorrt_llm.inputs.prefix_token_cache import tokenization_routing_key
-from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
+from tensorrt_llm.inputs.prompt_embeds import prebuild_prompt_embeds
+from tensorrt_llm.inputs.registry import (BaseMultimodalInputProcessor,
+                                          DefaultInputProcessor)
 from tensorrt_llm.inputs.utils import ConversationMessage
 from tensorrt_llm.llmapi import DisaggregatedParams as LlmDisaggregatedParams
 from tensorrt_llm.llmapi import MultimodalEncoder, SchedulingParams, tracing
+from tensorrt_llm.llmapi.async_llm import AsyncLLM
 from tensorrt_llm.llmapi.disagg_utils import (DisaggClusterConfig,
                                               MetadataServerConfig, ServerRole)
 from tensorrt_llm.llmapi.llm import LLM, PreprocessedInputs, RequestOutput
@@ -77,6 +83,9 @@ from tensorrt_llm.metrics.perf_utils import (_record_input_processing,
 from tensorrt_llm.runtime.kv_cache_hash import \
     get_effective_kv_cache_event_hash_algo
 from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
+from tensorrt_llm.serve import envs
+from tensorrt_llm.serve._base.msgspec_route import _MsgspecRoute
+from tensorrt_llm.serve._base.routing import ServerCapabilities, attach_routers
 from tensorrt_llm.serve._frontend_processes import (_frontend_affinity_ports,
                                                     _frontend_ready_timeout_s)
 from tensorrt_llm.serve._perf_metrics_config import resolve_perf_metrics_config
@@ -96,6 +105,7 @@ from tensorrt_llm.serve.anthropic_protocol import (AnthropicBatchDeleteResponse,
                                                    AnthropicCountTokensResponse,
                                                    AnthropicCreateBatchRequest,
                                                    AnthropicMessagesRequest)
+from tensorrt_llm.serve.api.ops.system.serving import SystemServing
 from tensorrt_llm.serve.chat_tokenization import tokenize_harmony_chat_request
 from tensorrt_llm.serve.chat_utils import (load_chat_template,
                                            parse_chat_messages_coroutines,
@@ -103,8 +113,11 @@ from tensorrt_llm.serve.chat_utils import (load_chat_template,
 from tensorrt_llm.serve.cluster_storage import create_cluster_storage_client
 from tensorrt_llm.serve.conversation_id import (get_request_conversation_id,
                                                 resolve_request_conversation_id)
+from tensorrt_llm.serve.decision.routes import mount_decision_endpoints
 from tensorrt_llm.serve.disagg_auth import (
-    request_requires_internal_disagg_auth, validate_internal_disagg_request,
+    is_context_only_disagg_params, redact_response_opaque_state,
+    redact_validation_error, request_requires_internal_disagg_auth,
+    sanitize_opaque_state_text, validate_internal_disagg_request,
     validate_subagent_affinity)
 from tensorrt_llm.serve.disagg_auto_scaling import DisaggClusterWorker
 from tensorrt_llm.serve.encode_batcher import (EncodeBatcher, InputTooLongError,
@@ -124,12 +137,13 @@ from tensorrt_llm.serve.openai_protocol import (
     CompletionResponse, CompletionResponseChoice, EmbeddingRequest,
     EmbeddingResponse, EmbeddingResponseData, EmbeddingUsageInfo, ErrorResponse,
     ImageEditRequest, ImageGenerationRequest, ImageGenerationResponse,
-    ImageObject, MemoryUpdateRequest, ModelCard, ModelList, PromptTokensDetails,
-    RerankDocument, RerankRequest, RerankResponse, RerankResult,
-    RerankUsageInfo, RerankV2Request, RerankV2Response, RerankV2Result,
-    ResponseFormat, ResponsesRequest, ResponsesResponse,
-    RuntimeMemoryUpdateRequest, StartProfileRequest, TokenizeRequest,
-    TokenizeResponse, UpdateWeightsRequest, UsageInfo, VideoGenerationRequest,
+    ImageObject, MemoryUpdateRequest, PromptTokensDetails, RerankDocument,
+    RerankRequest, RerankResponse, RerankResult, RerankUsageInfo,
+    RerankV2Request, RerankV2Response, RerankV2Result, ResponseFormat,
+    ResponsesRequest, ResponsesResponse, RuntimeMemoryUpdateRequest,
+    StartProfileRequest, TokenizeRequest, TokenizeResponse,
+    UpdateWeightsRequest, UsageInfo, VideoGenerationRequest,
+    _response_format_to_guided_decoding_params,
     ensure_request_chat_template_allowed, to_llm_conversation_params,
     to_llm_disaggregated_params)
 from tensorrt_llm.serve.openai_video_routes import _VideoRoutesMixin
@@ -143,13 +157,24 @@ from tensorrt_llm.serve.postprocess_handlers import (
     chat_stream_post_processor, completion_response_post_processor,
     completion_stream_post_processor, responses_api_post_processor,
     responses_api_streaming_post_processor)
+from tensorrt_llm.serve.prompt_embeds import (DISABLED_MESSAGE,
+                                              ChatPromptEmbedsPart,
+                                              decode_prompt_embeds,
+                                              has_prompt_embeds_parts,
+                                              model_hidden_size,
+                                              prompt_embeds_max_bytes,
+                                              raw_body_has_prompt_embeds)
 from tensorrt_llm.serve.render import (HarmonyConversionError, RenderResources,
                                        UnsupportedRenderError,
                                        mount_render_endpoints,
+                                       prefer_native_ids_for_chat,
                                        prepare_chat_request,
                                        prompt_tokens_excluded_from_usage,
                                        render_chat, render_chat_for_length,
-                                       render_conversation_with_media)
+                                       render_conversation_with_media,
+                                       resource_continuation,
+                                       resource_tokenizer,
+                                       splice_chat_prompt_embeds)
 from tensorrt_llm.serve.reranker import (Qwen3RerankInputBuilder,
                                          rerank_probability)
 from tensorrt_llm.serve.responses_utils import (ClosingStreamingResponse,
@@ -182,9 +207,8 @@ from tensorrt_llm.version import __version__ as VERSION
 from .._utils import (AdjustedSteadyClock,
                       get_global_steady_clock_now_in_seconds, nvtx_mark,
                       set_prometheus_multiproc_dir)
-from ._telemetry import create_uvicorn_server
+from ._telemetry import create_uvicorn_server, serve_uvicorn
 from .harmony_adapter import HarmonyAdapter, get_harmony_adapter
-from .kv_hints import KvHintsRequest, KvHintsRoute
 
 if TYPE_CHECKING:
     from tensorrt_llm.visual_gen import VisualGen, VisualGenParams
@@ -198,6 +222,19 @@ def _preprocess_in_conversation(
     """Run ``preprocess_fn`` with its prompt tagged as conversation ``routing_id``."""
     with tokenization_routing_key(routing_id):
         return preprocess_fn()
+
+
+def _prompt_token_count(promise: Any) -> int:
+    """Return prompt token count without materializing a Python int list from an int32 buffer."""
+    gen_req = getattr(promise, "_generation_request", None)
+    if gen_req is None:
+        gen_res = getattr(promise, "_generation_result", None)
+        gen_req = getattr(gen_res, "_generation_request", None)
+    if gen_req is not None:
+        num = getattr(gen_req, "num_prompt_tokens", None)
+        if isinstance(num, int):
+            return num
+    return len(promise.prompt_token_ids)
 
 
 def _is_visual_gen_instance(obj) -> bool:
@@ -215,33 +252,6 @@ def _is_visual_gen_instance(obj) -> bool:
     return visual_gen is not None and isinstance(obj, visual_gen.VisualGen)
 
 # yapf: enable
-
-_msgpack_decoder = msgspec.msgpack.Decoder()
-
-
-class _MsgspecRequest(KvHintsRequest):
-    """Request that decodes X-TRTLLM-Msgpack bodies with msgspec."""
-
-    async def json(self):
-        if not hasattr(self, "_json_body"):
-            body = await self.body()
-            if not body:
-                self._json_body = {}
-            elif self.headers.get("x-trtllm-msgpack") == "1":
-                try:
-                    self._json_body = _msgpack_decoder.decode(body)
-                except msgspec.DecodeError as e:
-                    raise json.JSONDecodeError(f"msgpack: {e}", "", 0) from e
-            else:
-                self._json_body = json.loads(body)
-        return self.filter_kv_hints(self._json_body)
-
-
-class _MsgspecRoute(KvHintsRoute):
-    """Parse msgpack/JSON and apply hint trust policy before model validation."""
-
-    request_type = _MsgspecRequest
-
 
 TIMEOUT_KEEP_ALIVE = 5  # seconds.
 
@@ -335,6 +345,41 @@ def _configure_parser_special_token_decoding(
         # tokens, for example ``<|open|>tools<|sep|>``. Inserting spaces here
         # changes the protocol and prevents the K3 parsers from matching it.
         sampling_params.spaces_between_special_tokens = False
+
+
+def _snapshot_embeds_prompt(prompt: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate a prompt_embeds prompt and take the engine's owned snapshot.
+
+    Blocking (copy, finiteness check, hash); run it off the event loop.
+    ``generate_async`` takes the snapshot as is, and nothing here keeps it.
+    """
+    token_ids, snapshot = prebuild_prompt_embeds(
+        prompt.get("prompt_token_ids"), prompt["prompt_embeds"],
+        prompt.get("prompt_embeds_mask"))
+    return {"prompt_token_ids": token_ids, "prompt_embeds": snapshot}
+
+
+def _prepare_completion_embeds(
+        payloads: List[str], max_bytes: int,
+        hidden_size: Optional[int]) -> List[Dict[str, Any]]:
+    """Decode completion prompt_embeds payloads into engine prompts; blocking."""
+    tensors = decode_prompt_embeds(payloads,
+                                   max_bytes=max_bytes,
+                                   hidden_size=hidden_size)
+    return [_snapshot_embeds_prompt({"prompt_embeds": t}) for t in tensors]
+
+
+def _prepare_chat_embeds(text: str, parts: List[ChatPromptEmbedsPart],
+                         payload_rows: List[torch.Tensor], res: RenderResources,
+                         add_special_tokens: bool) -> Dict[str, Any]:
+    """Place chat prompt_embeds parts and snapshot the prompt; blocking."""
+    return _snapshot_embeds_prompt(
+        splice_chat_prompt_embeds(text,
+                                  parts,
+                                  payload_rows,
+                                  resource_tokenizer(res),
+                                  add_special_tokens,
+                                  continuation=resource_continuation(res)))
 
 
 def _single_tool_call_stops(tool_parser_name: Optional[str]) -> tuple[str, ...]:
@@ -568,6 +613,133 @@ def _build_forced_tool_call_decoding(tools, tool_parser_name, forced_tool_name):
     return begin_prefix, guided
 
 
+_MAX_PROFILE_OUTPUT_DIR_LEN = 4096
+_MAX_PROFILE_PATH_COMPONENT_BYTES = 255
+_MAX_PROFILE_SYMLINK_HOPS = 40
+_MAX_PROFILE_PATH_STEPS = 4096
+_PROFILE_OUTSIDE_ROOT_ERROR = (
+    "output_dir must stay within TLLM_TORCH_PROFILER_DIR "
+    "when request signing is disabled")
+
+
+def _resolve_dir_path(path: str,
+                      *,
+                      base: Optional[str] = None,
+                      confinement_root: Optional[str] = None) -> str:
+    """Resolve ``path`` in a single O(N) forward pass, rejecting loops, dangling links, and non-dirs."""
+    if "\x00" in path:
+        raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
+    if os.path.isabs(path):
+        cur = os.sep
+    elif base is not None:
+        cur = base
+    else:
+        try:
+            cur = os.path.realpath(os.getcwd(), strict=True)
+        except OSError as exc:
+            raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR) from exc
+
+    queue: deque[str] = deque(path.split(os.sep))
+    seen_links = 0
+    steps = 0
+    missing = False
+
+    while queue:
+        steps += 1
+        if steps > _MAX_PROFILE_PATH_STEPS:
+            raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
+        part = queue.popleft()
+        if not part or part == ".":
+            continue
+        if len(os.fsencode(part)) > _MAX_PROFILE_PATH_COMPONENT_BYTES:
+            raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
+        if part == "..":
+            if missing:
+                raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
+            if confinement_root is not None and cur == confinement_root:
+                raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
+            cur = os.path.dirname(cur)
+            continue
+
+        nxt = os.path.join(cur, part)
+        if missing:
+            cur = nxt
+            continue
+
+        try:
+            st = os.lstat(nxt)
+        except FileNotFoundError:
+            missing = True
+            cur = nxt
+            continue
+        except OSError as exc:
+            raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR) from exc
+
+        if stat_module.S_ISLNK(st.st_mode):
+            seen_links += 1
+            if seen_links > _MAX_PROFILE_SYMLINK_HOPS:
+                raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
+            try:
+                target_st = os.stat(nxt)
+                if not stat_module.S_ISDIR(target_st.st_mode):
+                    raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
+                link_target = os.readlink(nxt)
+            except OSError as exc:
+                raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR) from exc
+            if os.path.isabs(link_target):
+                cur = os.sep
+            for link_part in reversed(link_target.split(os.sep)):
+                if link_part:
+                    queue.appendleft(link_part)
+        elif not stat_module.S_ISDIR(st.st_mode):
+            raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
+        else:
+            cur = nxt
+
+    return cur
+
+
+def _resolve_unsigned_profile_output_dir(output_dir: str) -> str:
+    root_env = envs.TLLM_TORCH_PROFILER_DIR
+    if not root_env:
+        raise ValueError("output_dir needs runtime-control request signing "
+                         "or TLLM_TORCH_PROFILER_DIR")
+    if len(output_dir) > _MAX_PROFILE_OUTPUT_DIR_LEN:
+        raise ValueError(
+            f"output_dir must be at most {_MAX_PROFILE_OUTPUT_DIR_LEN} characters"
+        )
+
+    resolved_root = _resolve_dir_path(root_env)
+    if os.path.isabs(output_dir):
+        out_parts = [p for p in output_dir.split(os.sep) if p and p != "."]
+        rel_parts: Optional[List[str]] = None
+        raw_abs = (root_env if os.path.isabs(root_env) else os.path.join(
+            os.getcwd(), root_env))
+        for prefix in (raw_abs, resolved_root):
+            pre_parts = [p for p in prefix.split(os.sep) if p and p != "."]
+            if out_parts[:len(pre_parts)] == pre_parts:
+                rel_parts = out_parts[len(pre_parts):]
+                break
+        if rel_parts is None:
+            raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
+        resolved = _resolve_dir_path(os.sep.join(rel_parts),
+                                     base=resolved_root,
+                                     confinement_root=resolved_root)
+    else:
+        resolved = _resolve_dir_path(output_dir,
+                                     base=resolved_root,
+                                     confinement_root=resolved_root)
+
+    if os.path.commonpath([resolved_root, resolved]) != resolved_root:
+        raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
+    rel = os.path.relpath(resolved, resolved_root)
+    forwarded = root_env if rel == "." else os.path.join(root_env, rel)
+    if (len(os.fsencode(resolved)) >= _MAX_PROFILE_OUTPUT_DIR_LEN
+            or len(os.fsencode(forwarded)) >= _MAX_PROFILE_OUTPUT_DIR_LEN):
+        raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
+    return forwarded
+
+
 def _new_media_dir(root: Path) -> Path:
     """Create a directory under ``root`` stamped with the current time.
 
@@ -596,7 +768,7 @@ def _resolve_media_dir() -> Path:
     holds directories owned by other users, so the fallback takes a name
     nobody else can hold rather than a fixed one.
     """
-    explicit = os.getenv("TRTLLM_MEDIA_STORAGE_PATH")
+    explicit = envs.TRTLLM_MEDIA_STORAGE_PATH
     if explicit:
         path = Path(explicit)
         path.mkdir(parents=True, exist_ok=True)
@@ -697,7 +869,8 @@ class OpenAIServer(_VideoRoutesMixin):
             runtime_control_api_key: Optional[str] = None,
             multi_frontend_serving: Optional[MultiFrontendServing] = None,
             graceful_shutdown_timeout: Optional[int] = None,
-            enable_checkpoint_mode: bool = False):
+            enable_checkpoint_mode: bool = False,
+            enable_prompt_embeds: bool = False) -> None:
         if graceful_shutdown_timeout is not None and graceful_shutdown_timeout <= 0:
             raise ValueError(
                 "graceful_shutdown_timeout must be a positive number of "
@@ -788,12 +961,21 @@ class OpenAIServer(_VideoRoutesMixin):
             check_path_response_policy()
 
         self.allow_request_chat_template = allow_request_chat_template
+        # Clients may send tensor payloads (prompt_embeds) only when enabled.
+        self.enable_prompt_embeds = enable_prompt_embeds
+        # Read at startup so a bad TRTLLM_PROMPT_EMBEDS_MAX_BYTES fails here.
+        self._prompt_embeds_max_bytes = (prompt_embeds_max_bytes()
+                                         if enable_prompt_embeds else None)
         self._internal_disagg_auth_key = internal_disagg_auth_key
         self._enable_rl_control_endpoints = enable_rl_control_endpoints
         self._rl_control_api_key = rl_control_api_key
         self._enable_runtime_control_endpoints = enable_runtime_control_endpoints
         self._runtime_control_api_key = runtime_control_api_key
         self._runtime_control_replay_cache = RuntimeControlReplayCache()
+        # Guards fatal-error SIGINT delivery so concurrent /health probes and
+        # engine/launcher-loss callbacks cannot stack a second SIGINT on uvicorn.
+        self._shutdown_signal_lock = threading.Lock()
+        self._shutdown_signaled = False
         # The gather in flight for GET /memory_report, shared by concurrent requests.
         self._memory_report_task: Optional[asyncio.Future] = None
         self.server_role = server_role
@@ -1043,8 +1225,7 @@ class OpenAIServer(_VideoRoutesMixin):
                     "/v1/models", "/energy_metrics"
                 }),
                 passive_prefixes=("/prometheus/metrics", ))
-        self.app.state.trust_kv_hints = os.getenv("TRTLLM_TRUST_KV_HINTS",
-                                                  "0") == "1"
+        self.app.state.trust_kv_hints = envs.TRTLLM_TRUST_KV_HINTS
 
         @self.app.exception_handler(RequestValidationError)
         async def validation_exception_handler(request, exc):
@@ -1053,7 +1234,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 # envelope, not FastAPI's 422 shape.
                 if self.metrics_collector:
                     self.metrics_collector.log_request_error(http_code=400)
-                return anthropic_error_response(str(exc),
+                return anthropic_error_response(redact_validation_error(exc),
                                                 "invalid_request_error", 400)
             if self.server_role is ServerRole.VISUAL_GEN:
                 return render_visual_gen_validation_error(
@@ -1066,11 +1247,25 @@ class OpenAIServer(_VideoRoutesMixin):
                 self.metrics_collector.log_request_error(http_code=400)
             # pydantic echoes each failing input verbatim, which can be
             # megabytes of base64; the error locations are what matters.
-            detail = str(exc)
+            detail = redact_validation_error(exc)
             if len(detail) > 4096:
                 detail = detail[:4096] + " ... [truncated %d bytes]" % (
                     len(detail) - 4096)
             return JSONResponse(status_code=400, content={"error": detail})
+
+        @self.app.exception_handler(NotImplementedError)
+        async def not_implemented_exception_handler(
+                request: Request, exc: NotImplementedError) -> Response:
+            del request
+            return self._create_not_supported_error(str(exc))
+
+        # Every role serves the system endpoints. The composition root owns
+        # the health probe's executor inspection and shutdown side effects.
+        self.app.state.ops_serving_system = SystemServing(
+            model=self.model,
+            health_probe=self._health_probe,
+            readiness_probe=self._frontend_is_ready)
+        attach_routers(self.app, ServerCapabilities.for_role(self.server_role))
 
         if self.server_role is ServerRole.VISUAL_GEN:
             assert self._is_visual_gen, \
@@ -1088,11 +1283,14 @@ class OpenAIServer(_VideoRoutesMixin):
             self._init_encode_batcher()
             if self.server_role is ServerRole.EMBEDDING:
                 self.register_embedding_routes()
+                mount_decision_endpoints(self.app, self)
             else:
                 self.register_rerank_routes()
         else:
             self._register_launcher_forwarding_routes()
             self.register_routes()
+            if self.server_role is None:
+                mount_decision_endpoints(self.app, self)
 
         if self._collect_perf_metrics:
             register_middlewares(self.app,
@@ -1107,6 +1305,10 @@ class OpenAIServer(_VideoRoutesMixin):
             register_middlewares(self.app,
                                  collect_perf_metrics=False,
                                  adjusted_clock=self._adjusted_steady_clock)
+
+    @property
+    def _media_processor(self) -> Any:
+        return getattr(self.generator, "input_processor", None)
 
     def _init_visual_gen(self):
         self.processor = None
@@ -1234,15 +1436,14 @@ class OpenAIServer(_VideoRoutesMixin):
             self.chat_template = None
 
         # Enable response storage for Responses API
-        self.enable_store = (len(
-            os.getenv("TRTLLM_RESPONSES_API_DISABLE_STORE", ""))
-                             < 1) and not self.postproc_worker_enabled
+        self.enable_store = (not envs.TRTLLM_RESPONSES_API_DISABLE_STORE
+                             ) and not self.postproc_worker_enabled
 
         self.conversation_store = ConversationHistoryStore()
 
         # gpt-oss
         self.harmony_adapter: HarmonyAdapter | None = None
-        disable_harmony = os.getenv("DISABLE_HARMONY_ADAPTER", "0") == "1"
+        disable_harmony = envs.DISABLE_HARMONY_ADAPTER
         if disable_harmony or self.model_config is None:
             self.use_harmony = False
         else:
@@ -1293,10 +1494,11 @@ class OpenAIServer(_VideoRoutesMixin):
                 "hook or set DISABLE_HARMONY_ADAPTER=1 if the harmony path is "
                 "not needed.")
 
-    def _takes_request_data(self) -> bool:
-        """Whether the generator takes a thinking budget and logit_bias as data."""
-        return getattr(type(self.generator), "takes_request_data",
-                       False) is True
+    def _is_external_grpc_engine(self) -> bool:
+        """Whether the generator is backed by an external trtllm.engine.v1 gRPC proxy."""
+        generator = getattr(self, "generator", None)
+        executor = getattr(generator, "_executor", None)
+        return getattr(executor, "is_external_grpc_engine", False) is True
 
     @staticmethod
     def _priority_kwargs(request: object) -> Dict[str, object]:
@@ -1309,31 +1511,14 @@ class OpenAIServer(_VideoRoutesMixin):
             return {}
         return {"priority": priority}
 
-    def _request_data_kwargs(self,
-                             request: object,
-                             reasoning_parser: Optional[str] = None,
-                             tokenizer: object = None) -> Dict[str, object]:
-        """``generate_async`` arguments of a generator that takes request data."""
-        if not self._takes_request_data():
-            return {}
-        model_fields = getattr(type(request), "model_fields", None)
-        logit_bias = (getattr(request, "logit_bias", None) if model_fields
-                      is None or "logit_bias" in model_fields else None)
-        chat_template_kwargs = (getattr(request, "chat_template_kwargs", None)
-                                if model_fields is None
-                                or "chat_template_kwargs" in model_fields else
-                                None)
-        return {
-            "logit_bias":
-            logit_bias,
-            "reasoning_parser":
-            (getattr(self.generator.args, "reasoning_parser", None)
-             if reasoning_parser is None else reasoning_parser),
-            "tokenizer":
-            self.tokenizer if tokenizer is None else tokenizer,
-            "chat_template_kwargs":
-            chat_template_kwargs,
-        }
+    def _one_model_spec_dec_enabled(self) -> bool:
+        """Whether requests run one-model speculative decoding, which scores only the sampled token's logprob.
+
+        The other speculative modes keep the TorchSampler, which returns top logprobs.
+        """
+        spec_config = getattr(self.generator.args, "speculative_config", None)
+        return (spec_config is not None
+                and spec_config.spec_dec_mode.use_one_engine())
 
     def _logit_bias_vocab_size(self) -> int:
         for config in (self.model_config,
@@ -1349,9 +1534,24 @@ class OpenAIServer(_VideoRoutesMixin):
                 and not self._has_cache_transceiver_config()):
             raise ValueError("Protected disaggregated request fields require "
                              "cache_transceiver_config to be configured")
+        disaggregated_params = getattr(request, "disaggregated_params", None)
+        if (disaggregated_params is not None
+                and disaggregated_params.request_type.lower() in (
+                    "context_only",
+                    "generation_only",
+                ) and not self._has_cache_transceiver_config()):
+            raise ValueError("Disaggregated request types require "
+                             "cache_transceiver_config to be configured")
         headers = None if raw_request is None else raw_request.headers
+        require_key = self._is_external_grpc_engine() or (
+            self._has_remote_disagg_transfer_backend()
+            and not self._has_local_cache_transceiver_config())
         validate_internal_disagg_request(
-            getattr(self, "_internal_disagg_auth_key", None), request, headers)
+            getattr(self, "_internal_disagg_auth_key", None),
+            request,
+            headers,
+            require_key=require_key,
+        )
 
     def _get_scheduling_params(
             self, request: Union[ChatCompletionRequest, CompletionRequest],
@@ -1363,14 +1563,25 @@ class OpenAIServer(_VideoRoutesMixin):
                 getattr(self, "server_role", None),
                 None if raw_request is None else raw_request.headers))
 
+    def _has_local_cache_transceiver_config(self) -> bool:
+        cfg = getattr(getattr(getattr(self, "generator", None), "args", None),
+                      "cache_transceiver_config", None)
+        backend = (cfg.get("backend") if isinstance(cfg, dict) else getattr(
+            cfg, "backend", None))
+        return backend is not None
+
+    def _has_remote_disagg_transfer_backend(self) -> bool:
+        generator = getattr(self, "generator", None)
+        unset = object()
+        remote_backend = getattr(generator, "disagg_transfer_backend", unset)
+        if remote_backend is unset:
+            remote_backend = getattr(getattr(generator, "_executor", None),
+                                     "disagg_transfer_backend", None)
+        return isinstance(remote_backend, str) and bool(remote_backend.strip())
+
     def _has_cache_transceiver_config(self) -> bool:
-        cache_transceiver_config = getattr(
-            getattr(self.generator, "args", None), "cache_transceiver_config",
-            None)
-        if isinstance(cache_transceiver_config, dict):
-            return cache_transceiver_config.get("backend") is not None
-        return (cache_transceiver_config is not None and getattr(
-            cache_transceiver_config, "backend", None) is not None)
+        return (self._has_local_cache_transceiver_config()
+                or self._has_remote_disagg_transfer_backend())
 
     @staticmethod
     def _attach_multimodal_data(
@@ -1386,7 +1597,8 @@ class OpenAIServer(_VideoRoutesMixin):
         verbatim instead of rendering the template a second time.
         """
         prompt["multi_modal_data"] = mm_data
-        if request.prompt_token_ids is None:
+        if (request.prompt_token_ids is None
+                and not getattr(request, "prompt_token_ids_b64", None)):
             prompt["chat_template_applied"] = True
         if mm_item_order:
             prompt["mm_item_order"] = mm_item_order
@@ -1422,22 +1634,76 @@ class OpenAIServer(_VideoRoutesMixin):
 
         return True if self.generator.args.num_postprocess_workers > 0 else False
 
+    _HTTP_ERROR_TYPES: Dict[HTTPStatus, str] = {
+        HTTPStatus.BAD_REQUEST: "BadRequestError",
+        HTTPStatus.CONFLICT: "ConflictError",
+        HTTPStatus.NOT_IMPLEMENTED: "NotImplementedError",
+        HTTPStatus.SERVICE_UNAVAILABLE: "ServiceUnavailableError",
+        HTTPStatus.GATEWAY_TIMEOUT: "GatewayTimeoutError",
+        HTTPStatus.INTERNAL_SERVER_ERROR: "InternalServerError",
+    }
+
     @staticmethod
     def create_error_response(
             message: str,
             err_type: str = "BadRequestError",
-            status_code: HTTPStatus = HTTPStatus.BAD_REQUEST) -> Response:
+            status_code: HTTPStatus = HTTPStatus.BAD_REQUEST,
+            error_code: Optional[Union[int, str]] = None) -> Response:
+        message = sanitize_opaque_state_text(message)
         # Over-length prompts are detected from the message text because they
         # cross the executor IPC boundary as plain strings (RequestError), so
         # no exception type survives to here.
-        code: Union[int, str] = status_code.value
-        if is_context_length_exceeded_message(message):
+        code: Union[int, str] = (error_code if error_code is not None else
+                                 status_code.value)
+        if error_code is None and is_context_length_exceeded_message(message):
             code = CONTEXT_LENGTH_EXCEEDED_CODE
         error_response = ErrorResponse(message=message,
                                        type=err_type,
                                        code=code)
         return JSONResponse(content=error_response.model_dump(),
                             status_code=status_code.value)
+
+    def _create_error_response_for_exception(
+            self,
+            exc: BaseException,
+            *,
+            default_err_type: str = "BadRequestError",
+            default_status_code: HTTPStatus = HTTPStatus.BAD_REQUEST
+    ) -> Response:
+        """Map an exception to an OpenAI error response using duck-typed status metadata."""
+        status_code = default_status_code
+        err_type = default_err_type
+        raw_status = getattr(exc, "http_status", None)
+        if (isinstance(raw_status, int) and not isinstance(raw_status, bool)
+                and 400 <= raw_status < 600):
+            try:
+                status_code = HTTPStatus(raw_status)
+            except ValueError:
+                pass
+            else:
+                err_type = self._HTTP_ERROR_TYPES.get(status_code,
+                                                      "InternalServerError")
+        elif isinstance(exc, NotImplementedError):
+            status_code = HTTPStatus.NOT_IMPLEMENTED
+            err_type = "NotImplementedError"
+        elif isinstance(exc, RuntimeError) and self._is_external_grpc_engine():
+            executor = getattr(self.generator, "_executor", None)
+            is_shutdown = getattr(executor, "is_shutdown", None)
+            if callable(is_shutdown) and is_shutdown():
+                # BaseLLM.generate_async() checks executor.is_shutdown() before submit()
+                # and raises plain RuntimeError("LLM is shutting down"); preserve 503.
+                status_code = HTTPStatus.SERVICE_UNAVAILABLE
+                err_type = "ServiceUnavailableError"
+        error_code: Optional[Union[int, str]] = None
+        if getattr(exc, "code_name", None) == "ERROR_CODE_CONTEXT_TOO_LONG":
+            error_code = CONTEXT_LENGTH_EXCEEDED_CODE
+        if status_code == HTTPStatus.BAD_REQUEST and error_code is None:
+            return self.create_error_response(message=str(exc),
+                                              err_type=err_type)
+        return self.create_error_response(str(exc),
+                                          err_type=err_type,
+                                          status_code=status_code,
+                                          error_code=error_code)
 
     def _create_invalid_response_id_error(self, response_id: str) -> Response:
         return self.create_error_response(
@@ -1472,12 +1738,9 @@ class OpenAIServer(_VideoRoutesMixin):
         return True
 
     def register_routes(self):
-        self.app.add_api_route("/health", self.health, methods=["GET"])
         self.app.add_api_route("/health_generate",
                                self.health_generate,
                                methods=["GET"])
-        self.app.add_api_route("/version", self.version, methods=["GET"])
-        self.app.add_api_route("/v1/models", self.get_model, methods=["GET"])
         self.app.add_api_route("/v1/data_transceiver_state",
                                self.data_transceiver_state,
                                methods=["GET"])
@@ -1507,6 +1770,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 tokenizer=self.tokenizer,
                 model_config=self.model_config,
                 processor=self.processor,
+                input_processor=self._media_processor,
                 allow_request_chat_template=self.allow_request_chat_template,
                 harmony_adapter_factory=get_harmony_adapter
                 if self.use_harmony else None,
@@ -1580,12 +1844,7 @@ class OpenAIServer(_VideoRoutesMixin):
                                methods=["POST"])
 
         # Profiling endpoints (PyTorch backend only)
-        self.app.add_api_route("/start_profile",
-                               self.start_profile,
-                               methods=["POST"])
-        self.app.add_api_route("/stop_profile",
-                               self.stop_profile,
-                               methods=["POST"])
+        self._register_profile_routes()
 
         self._register_runtime_control_routes()
         self._register_memory_report_route()
@@ -1623,9 +1882,6 @@ class OpenAIServer(_VideoRoutesMixin):
         self.app.routes.append(metrics_route)
 
     def register_mm_encoder_routes(self):
-        self.app.add_api_route("/health", self.health, methods=["GET"])
-        self.app.add_api_route("/version", self.version, methods=["GET"])
-        self.app.add_api_route("/v1/models", self.get_model, methods=["GET"])
         # TODO: the metrics endpoint only reports iteration stats, not the runtime stats for now
         self.app.add_api_route("/metrics",
                                self.get_iteration_stats,
@@ -1666,6 +1922,30 @@ class OpenAIServer(_VideoRoutesMixin):
                 detail=str(error),
             ) from error
 
+    def _register_profile_routes(self) -> None:
+        """Register ``POST /start_profile`` and ``POST /stop_profile``.
+
+        When a runtime-control API key is configured (via the server's
+        ``runtime_control_api_key`` or ``TRTLLM_RUNTIME_CONTROL_API_KEY``),
+        require runtime-control request signing on both endpoints.
+        """
+        api_key = (getattr(self, "_runtime_control_api_key", None)
+                   or envs.TRTLLM_RUNTIME_CONTROL_API_KEY)
+        dependencies = None
+        if api_key:
+            self._runtime_control_api_key = api_key
+            if not hasattr(self, "_runtime_control_replay_cache"):
+                self._runtime_control_replay_cache = RuntimeControlReplayCache()
+            dependencies = [Depends(self._require_runtime_control_auth)]
+        self.app.add_api_route("/start_profile",
+                               self.start_profile,
+                               methods=["POST"],
+                               dependencies=dependencies)
+        self.app.add_api_route("/stop_profile",
+                               self.stop_profile,
+                               methods=["POST"],
+                               dependencies=dependencies)
+
     def _register_memory_report_route(self) -> None:
         """Serve ``GET /memory_report`` in the GPU memory monitor's full mode.
 
@@ -1673,29 +1953,37 @@ class OpenAIServer(_VideoRoutesMixin):
         stack mode, source paths, and each request makes every rank build a
         report next to its executor loop. The route therefore takes the
         runtime-control request signing, like ``/memory_status``, and exists
-        only when ``memory_monitor_config`` selects full mode (the
-        arguments fold ``TLLM_MEM_MONITOR`` into it) and a runtime-control
-        key is set. Sleep mode is not needed. The key is the
-        server's ``runtime_control_api_key`` or, failing that,
+        only when full mode is requested (for LLM, via
+        ``memory_monitor_config``, which folds ``TLLM_MEM_MONITOR`` into it;
+        for VisualGen, via ``TLLM_MEM_MONITOR``) and a runtime-control key is
+        set. Sleep mode is not needed. The key is the server's
+        ``runtime_control_api_key`` or, failing that,
         ``TRTLLM_RUNTIME_CONTROL_API_KEY``. With several frontends the route
         is not served, since each frontend keeps its own replay cache. The
         frontend is rank 0 and serves every rank's report, so
         ``TLLM_MEM_MONITOR_RANKS`` does not decide whether it exists.
         """
-        from tensorrt_llm._torch.memory.monitor.settings import full_mode_in
+        from tensorrt_llm._torch.memory.monitor.settings import (
+            full_mode_in, full_mode_requested)
 
-        args = self.generator.args
-        if not full_mode_in(getattr(args, "memory_monitor_config", None)):
+        args = getattr(self.generator, "args", None)
+        is_visual_gen = getattr(self, "_is_visual_gen", False)
+        if is_visual_gen:
+            if not full_mode_requested():
+                return
+        elif not full_mode_in(getattr(args, "memory_monitor_config", None)):
             return
         api_key = (self._runtime_control_api_key
-                   or os.getenv("TRTLLM_RUNTIME_CONTROL_API_KEY"))
+                   or envs.TRTLLM_RUNTIME_CONTROL_API_KEY)
         if not api_key:
+            api_name = ("VisualGen.get_memory_report()"
+                        if is_visual_gen else "LLM.get_memory_report()")
             logger.info(
                 "GET /memory_report is not served: set "
                 "TRTLLM_RUNTIME_CONTROL_API_KEY to serve it with signed "
-                "requests. LLM.get_memory_report() returns the same reports.")
+                f"requests. {api_name} returns the same reports.")
             return
-        if args.num_serve_frontends > 1:
+        if getattr(args, "num_serve_frontends", 1) > 1:
             logger.info(
                 "GET /memory_report is not served with num_serve_frontends > "
                 "1: request signing keeps its replay cache per frontend.")
@@ -1772,9 +2060,6 @@ class OpenAIServer(_VideoRoutesMixin):
         )
 
     def register_embedding_routes(self):
-        self.app.add_api_route("/health", self.health, methods=["GET"])
-        self.app.add_api_route("/version", self.version, methods=["GET"])
-        self.app.add_api_route("/v1/models", self.get_model, methods=["GET"])
         self.app.add_api_route("/v1/embeddings",
                                self.openai_embedding,
                                methods=["POST"])
@@ -1831,6 +2116,10 @@ class OpenAIServer(_VideoRoutesMixin):
                         sampling_params)
                 else:
                     token_ids = item
+                if not token_ids:
+                    return self.create_error_response(
+                        "Embedding input must contain at least one token.",
+                        status_code=HTTPStatus.BAD_REQUEST)
                 token_ids_list.append(token_ids)
 
             try:
@@ -1869,9 +2158,6 @@ class OpenAIServer(_VideoRoutesMixin):
                 status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def register_rerank_routes(self) -> None:
-        self.app.add_api_route("/health", self.health, methods=["GET"])
-        self.app.add_api_route("/version", self.version, methods=["GET"])
-        self.app.add_api_route("/v1/models", self.get_model, methods=["GET"])
         self.app.add_api_route("/rerank", self.rerank, methods=["POST"])
         self.app.add_api_route("/v1/rerank", self.rerank, methods=["POST"])
         self.app.add_api_route("/v2/rerank", self.rerank_v2, methods=["POST"])
@@ -1991,10 +2277,6 @@ class OpenAIServer(_VideoRoutesMixin):
 
     def register_visual_gen_routes(self):
         """Register routes for diffusion model serving."""
-        # Health and info endpoints
-        self.app.add_api_route("/health", self.health, methods=["GET"])
-        self.app.add_api_route("/version", self.version, methods=["GET"])
-        self.app.add_api_route("/v1/models", self.get_model, methods=["GET"])
         self.app.add_api_route("/metrics",
                                self.get_iteration_stats,
                                methods=["GET"])
@@ -2036,6 +2318,7 @@ class OpenAIServer(_VideoRoutesMixin):
         self.app.add_api_route("/v1/videos/{video_id}",
                                self.delete_video,
                                methods=["DELETE"])
+        self._register_memory_report_route()
 
     async def data_transceiver_state(self) -> JSONResponse:
         """Return the serialized DataTransceiverState as base64-encoded JSON."""
@@ -2082,6 +2365,9 @@ class OpenAIServer(_VideoRoutesMixin):
             self.disagg_cluster_storage = create_cluster_storage_client(
                 self.disagg_cluster_config.cluster_uri,
                 self.disagg_cluster_config.cluster_name,
+                internal_request_auth_key=getattr(self,
+                                                  "_internal_disagg_auth_key",
+                                                  None),
                 **self.disagg_cluster_config.cluster_storage_options())
             self.disagg_cluster_worker = DisaggClusterWorker(
                 self.server_role, self.host, self.port,
@@ -2099,6 +2385,24 @@ class OpenAIServer(_VideoRoutesMixin):
         logger.info(f"Following the launcher's steady clock offset between "
                     f"local and disagg server: {offset} second")
 
+    def _signal_shutdown_once(self, reason: str | None = None) -> bool:
+        """Record termination and send SIGINT at most once across fatal paths."""
+        lock = getattr(self, "_shutdown_signal_lock", None)
+        if lock is not None:
+            with lock:
+                if getattr(self, "_shutdown_signaled", False):
+                    return False
+                self._shutdown_signaled = True
+        else:
+            if getattr(self, "_shutdown_signaled", False):
+                return False
+            self._shutdown_signaled = True
+        if reason:
+            logger.error(reason)
+        _record_generator_termination(self.generator)
+        signal.raise_signal(signal.SIGINT)
+        return True
+
     def _on_launcher_lost(self, error: BaseException) -> None:
         """Watchdog callback: fail requests with EngineDeadError, then shut down.
 
@@ -2109,38 +2413,34 @@ class OpenAIServer(_VideoRoutesMixin):
             return
         executor._set_fatal_error(error)  # keeps only the first error
         if not executor.doing_shutdown:
-            _record_generator_termination(self.generator)
-            signal.raise_signal(signal.SIGINT)
+            self._signal_shutdown_once()
 
-    async def health(self) -> Response:
+    def _frontend_is_ready(self) -> bool:
+        frontend_ready = self._frontend_affinity_ready
+        if self._frontend_affinity_ready_path is not None:
+            frontend_ready = (frontend_ready
+                              and self._frontend_affinity_ready_path.exists())
+        return frontend_ready
+
+    def _health_probe(self) -> bool:
         if self._check_health():
-            frontend_ready = self._frontend_affinity_ready
-            if self._frontend_affinity_ready_path is not None:
-                frontend_ready = (frontend_ready and
-                                  self._frontend_affinity_ready_path.exists())
-            return Response(status_code=200 if frontend_ready else 503)
+            return True
         else:
             # If the engine has a fatal error, trigger server shutdown so the
             # pod doesn't linger as a zombie that accepts connections but never
             # produces tokens.  Uses SIGINT (not SIGTERM) to match the
             # existing CppExecutorError handlers and let uvicorn perform
-            # its graceful shutdown sequence.  The doing_shutdown guard
-            # ensures we only send SIGINT once — repeated health probes
-            # won't stack signals during an in-progress teardown.
+            # its graceful shutdown sequence.  _signal_shutdown_once ensures we
+            # only send SIGINT once across repeated health probes and concurrent
+            # engine/launcher-loss callbacks.
             executor = getattr(self.generator, '_executor', None)
             if executor is not None and getattr(executor, '_fatal_error',
                                                 None) is not None:
                 if not getattr(executor, 'doing_shutdown', True):
-                    logger.error(
+                    self._signal_shutdown_once(
                         "Health check detected fatal engine error, initiating "
                         f"server shutdown: {executor._fatal_error}")
-                    _record_generator_termination(self.generator)
-                    signal.raise_signal(signal.SIGINT)
-            return Response(
-                status_code=503,
-                content=
-                "LLM is unavailable. Please check the server logs for more details."
-            )
+            return False
 
     async def health_generate(self, raw_request: Request) -> Response:
         """Health check that performs a minimal generation."""
@@ -2190,14 +2490,6 @@ class OpenAIServer(_VideoRoutesMixin):
             logger.error(f"Health generate check encountered exception: {e}")
             return Response(status_code=500,
                             content=f"Generation health check failed: {str(e)}")
-
-    async def version(self) -> JSONResponse:
-        ver = {"version": VERSION}
-        return JSONResponse(content=ver)
-
-    async def get_model(self) -> JSONResponse:
-        model_list = ModelList(data=[ModelCard(id=self.model)])
-        return JSONResponse(content=model_list.model_dump())
 
     async def get_iteration_stats(self) -> JSONResponse:
         # Visual-gen deployments use a separate iteration-stats producer
@@ -2379,6 +2671,9 @@ class OpenAIServer(_VideoRoutesMixin):
                 f"disaggregated_params is not set in the response for request"
                 f" {disaggregated_params.disagg_request_id}")
 
+        if not is_context_only_disagg_params(disaggregated_params):
+            chat_response = redact_response_opaque_state(chat_response)
+
         await self._extract_metrics(promise, raw_request)
         return chat_response
 
@@ -2420,11 +2715,16 @@ class OpenAIServer(_VideoRoutesMixin):
                 # metrics thread, which /metrics leaves idle while this loop runs.
                 try:
                     # A timer wakeup (multi-frontend launcher poll) reads
-                    # without waiting.
+                    # without waiting on local executors; on external gRPC
+                    # engines, pass a bounded positive timeout so periodic
+                    # GetIterationStats/GetLoad fallback still runs when the
+                    # session does not push stats.
+                    poll_timeout = (0 if woken_by_timer
+                                    and not self._is_external_grpc_engine() else
+                                    0.5)
                     for llm_stat in await asyncio.get_running_loop(
                     ).run_in_executor(self._metrics_stats_executor,
-                                      self.generator.get_stats,
-                                      0 if woken_by_timer else 0.5):
+                                      self.generator.get_stats, poll_timeout):
                         self._record_iteration_stat(llm_stat)
                 except Exception as e:
                     # Log errors but continue collecting stats
@@ -2468,6 +2768,59 @@ class OpenAIServer(_VideoRoutesMixin):
         if self._iteration_stats_buffer is not None:
             self._iteration_stats_buffer.append(llm_stat)
 
+    def _check_prompt_embeds_allowed(
+            self,
+            disaggregated_params: Optional[LlmDisaggregatedParams]) -> None:
+        """Reject a prompt_embeds request this server cannot serve."""
+        # Disaggregated workers are launched without the flag, so the request
+        # type is checked first.
+        if (disaggregated_params is not None and
+                disaggregated_params.request_type != "context_and_generation"):
+            raise ValueError(
+                "prompt_embeds is not supported with disaggregated serving.")
+        if not self.enable_prompt_embeds:
+            raise ValueError(DISABLED_MESSAGE)
+
+    def _check_chat_prompt_embeds(
+            self, request: ChatCompletionRequest,
+            disaggregated_params: Optional[LlmDisaggregatedParams]) -> None:
+        """Reject a chat request whose options cannot apply to prompt_embeds parts."""
+        self._check_prompt_embeds_allowed(disaggregated_params)
+        input_processor = getattr(self.generator, "input_processor", None)
+        if input_processor is not None and not isinstance(
+                input_processor, DefaultInputProcessor):
+            # Parts are placed with the text tokenizer, which these models
+            # (VLMs among them) do not prompt through.
+            raise ValueError(
+                "prompt_embeds content parts are not supported on "
+                "/v1/chat/completions for this model (its prompts are "
+                f"processed by {type(input_processor).__name__}); send the "
+                "embeddings as prompt_embeds to /v1/completions instead.")
+        if request.prompt_token_ids is not None or request.prompt_token_ids_b64:
+            raise ValueError(
+                "prompt_embeds parts cannot be combined with prompt_token_ids.")
+        if request.truncate_prompt_tokens is not None:
+            raise ValueError(
+                "truncate_prompt_tokens is not supported with prompt_embeds parts."
+            )
+        if request.echo:
+            raise ValueError("echo is not supported with prompt_embeds parts.")
+        if request.mm_processor_kwargs:
+            raise ValueError(
+                "mm_processor_kwargs is not supported with prompt_embeds parts."
+            )
+
+    async def _decode_prompt_embeds(self,
+                                    payloads: List[str]) -> List[torch.Tensor]:
+        """Decode a request's prompt_embeds payloads off the event loop."""
+        decode = functools.partial(decode_prompt_embeds,
+                                   payloads,
+                                   max_bytes=self._prompt_embeds_max_bytes,
+                                   hidden_size=model_hidden_size(
+                                       self.model_config))
+        return await asyncio.get_running_loop().run_in_executor(
+            self._input_proc_executor, decode)
+
     async def _run_input_processor(
         self,
         process: Callable[[], _InputProcessingResult],
@@ -2501,22 +2854,20 @@ class OpenAIServer(_VideoRoutesMixin):
                 promise: RequestOutput,
                 postproc_params: PostprocParams) -> AsyncGenerator[str, None]:
             try:
-                if not self.postproc_worker_enabled:
-                    post_processor, args = postproc_params.post_processor, postproc_params.postproc_args
                 first_response = await anext(promise)
                 raw_request.state.server_first_token_time = self._adjusted_steady_clock.now(
                 )
                 pp_results = first_response.outputs[
-                    0]._postprocess_result if self.postproc_worker_enabled else post_processor(
-                        first_response, args)
+                    0]._postprocess_result if self.postproc_worker_enabled else postproc_params.post_processor(
+                        first_response, postproc_params.postproc_args)
                 for pp_res in pp_results:
                     yield pp_res
                 # Making sure we can handle the situation where there is only one response
                 res = first_response
                 async for res in promise:
                     pp_results = res.outputs[
-                        0]._postprocess_result if self.postproc_worker_enabled else post_processor(
-                            res, args)
+                        0]._postprocess_result if self.postproc_worker_enabled else postproc_params.post_processor(
+                            res, postproc_params.postproc_args)
                     for pp_res in pp_results:
                         yield pp_res
                 yield "data: [DONE]\n\n"
@@ -2526,7 +2877,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 # Only failures are logged: a consumer that stops reading closes
                 # the stream with GeneratorExit, and a client that disconnects
                 # cancels it, and neither is an error of this stream.
-                logger.error(traceback.format_exc())
+                logger.error(sanitize_opaque_state_text(traceback.format_exc()))
                 raise
 
         input_started = _start_input_processing()
@@ -2571,7 +2922,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 gather_generation_logits,
                 reasoning_parser=self.generator.args.reasoning_parser,
                 backend=self.generator.args.backend,
-                materialize_logit_bias=not self._takes_request_data())
+                sampled_token_logprobs_only=self._one_model_spec_dec_enabled())
             if required_tool_grammar:
                 try:
                     _validate_required_tool_grammar_request(
@@ -2618,13 +2969,12 @@ class OpenAIServer(_VideoRoutesMixin):
             # Pre-render, so the mode may be unresolved. Safe because the
             # boundary lookup reads the parser class attributes, not the
             # branch `__init__` picked.
-            if not self._takes_request_data():
-                add_thinking_budget_logits_processor(
-                    sampling_params,
-                    reasoning_parser=self.generator.args.reasoning_parser,
-                    tokenizer=self.tokenizer,
-                    chat_template_kwargs=request.chat_template_kwargs,
-                )
+            add_thinking_budget_logits_processor(
+                sampling_params,
+                reasoning_parser=self.generator.args.reasoning_parser,
+                tokenizer=self.tokenizer,
+                chat_template_kwargs=request.chat_template_kwargs,
+            )
             # Resolve a named tool_choice (OpenAI spec / Azure compat):
             #   tool_choice = {"type": "function", "function": {"name": "X"}}
             # forces the model to call exactly function X. We honor this by
@@ -2823,36 +3173,60 @@ class OpenAIServer(_VideoRoutesMixin):
                                  (request.prompt_token_ids is not None
                                   or request.prompt_token_ids_b64))
 
+            prompt_embeds_parts: List[ChatPromptEmbedsPart] = []
             try:
                 conversation, mm_coroutines, mm_placeholder_counts, mm_item_order = parse_chat_messages_coroutines(
                     request.messages,
                     self.model_config,
                     self.multimodal_server_config,
                     request_media_io_kwargs=request.media_io_kwargs,
+                    processor=self._media_processor,
+                    mm_processor_kwargs=request.mm_processor_kwargs,
                     resolve_media=resolve_media,
+                    prompt_embeds_parts=prompt_embeds_parts,
                 )
             except ValidationError:
                 # ValidatorIterator rejects extra fields; fall back to raw JSON.
                 raw_body = await raw_request.json()
                 raw_messages = raw_body.get("messages", [])
+                prompt_embeds_parts = []
                 conversation, mm_coroutines, mm_placeholder_counts, mm_item_order = parse_chat_messages_coroutines(
                     raw_messages,
                     self.model_config,
                     self.multimodal_server_config,
                     request_media_io_kwargs=request.media_io_kwargs,
+                    processor=self._media_processor,
+                    mm_processor_kwargs=request.mm_processor_kwargs,
                     resolve_media=resolve_media,
+                    prompt_embeds_parts=prompt_embeds_parts,
                 )
 
+            prompt_embeds_rows = None
+            if prompt_embeds_parts:
+                try:
+                    self._check_chat_prompt_embeds(request,
+                                                   disaggregated_params)
+                    prompt_embeds_rows = await self._decode_prompt_embeds(
+                        [part.data for part in prompt_embeds_parts])
+                except Exception:
+                    # Run the tracker's coroutine so it closes the loads it
+                    # parked.
+                    await mm_coroutines
+                    raise
+
             # Decode base64 int32 prompt_token_ids relayed by the orchestrator.
-            if request.prompt_token_ids is None and request.prompt_token_ids_b64:
+            pre_tokenized_prompt: Any = request.prompt_token_ids
+            if pre_tokenized_prompt is None and request.prompt_token_ids_b64:
                 import numpy as np
-                request.prompt_token_ids = np.frombuffer(
-                    base64.b64decode(request.prompt_token_ids_b64),
-                    dtype=np.int32).tolist()
+                pre_tokenized_prompt = np.frombuffer(base64.b64decode(
+                    request.prompt_token_ids_b64),
+                                                     dtype=np.int32).copy()
 
             rendered_prompt = None
-            if request.prompt_token_ids is not None:
-                prompt = request.prompt_token_ids
+            mm_data: Any = None
+            mm_embeddings: Any = None
+            if pre_tokenized_prompt is not None:
+                prompt = pre_tokenized_prompt
             else:
                 # Render (and append the forced named-tool prefix, see
                 # ``_build_forced_tool_call_decoding``) while the media loads,
@@ -2860,9 +3234,9 @@ class OpenAIServer(_VideoRoutesMixin):
                 # Tokenization stays with the engine's input processor, except
                 # that a tokenizer-native renderer's own ids are taken: it
                 # keeps control-token strings in message content as text, and
-                # encoding its rendered string would not. Only for text-only
-                # prompts, since the input processor expands media placeholders
-                # in the text.
+                # encoding its rendered string would not. Allowed with raw media
+                # only when the input processor expands placeholders in token
+                # IDs directly.
                 rendered, (
                     mm_data,
                     mm_embeddings) = await render_conversation_with_media(
@@ -2878,11 +3252,18 @@ class OpenAIServer(_VideoRoutesMixin):
                         injected_chat_template_kwargs=request.
                         injected_chat_template_kwargs,
                         forced_prefix=forced_tool_begin_prefix,
-                        prefer_native_ids=not any(
-                            message.get("media") for message in conversation),
+                        prefer_native_ids=prefer_native_ids_for_chat(
+                            conversation,
+                            render_resources.input_processor,
+                            disaggregated_params=disaggregated_params,
+                        ),
                         add_special_tokens=request.add_special_tokens,
                         truncate_prompt_tokens=request.truncate_prompt_tokens,
+                        allow_i32_array=True,
                     )
+                # Captured before any forced-tool prefix (or from the decoded
+                # suffix of native token IDs) for resolve_prefilled_thinking().
+                rendered_prompt = rendered.template_text
                 if rendered.text is None:
                     if forced_tool_begin_prefix is not None:
                         # The prefix is text; appending it to rendered token
@@ -2891,17 +3272,40 @@ class OpenAIServer(_VideoRoutesMixin):
                             "tool_choice with a named function is not "
                             "supported for this model, whose chat template "
                             "renders token ids.")
-                    prompt = rendered.token_ids
+                    prompt = (rendered.token_ids_i32 if rendered.token_ids_i32
+                              is not None else rendered.token_ids)
                 else:
                     prompt = rendered.text
-                    # Captured before the forced-tool prefix is appended:
-                    # resolve_prefilled_thinking() inspects what the chat
-                    # template rendered, and the prefix is not part of it.
-                    rendered_prompt = rendered.template_text
-            prompt = prompt_inputs(prompt)
+                if prompt_embeds_parts:
+                    if rendered.text is None:
+                        raise ValueError(
+                            "prompt_embeds parts are not supported for models "
+                            "whose chat renderer returns token ids.")
+                    prompt = await self._run_input_processor(
+                        functools.partial(
+                            _prepare_chat_embeds,
+                            rendered.text,
+                            prompt_embeds_parts,
+                            prompt_embeds_rows,
+                            render_resources,
+                            request.add_special_tokens,
+                        ))
+                    prompt_embeds_rows = None
+            import numpy as _np
+            prompt = ({
+                "prompt_token_ids": prompt
+            } if isinstance(prompt, _np.ndarray) and prompt.ndim == 1 else
+                      prompt_inputs(prompt))
 
-            if request.prompt_token_ids is not None:
+            if pre_tokenized_prompt is not None:
                 mm_data, mm_embeddings = await mm_coroutines
+            if mm_data or mm_embeddings:
+                # Multimodal input processors expand placeholders into Python lists;
+                # convert a pre-tokenized int32 ndarray so list elements stay Python ints.
+                token_ids = prompt.get("prompt_token_ids") if isinstance(
+                    prompt, dict) else None
+                if isinstance(token_ids, _np.ndarray):
+                    prompt["prompt_token_ids"] = token_ids.tolist()
             if mm_data:
                 self._attach_multimodal_data(prompt, request, mm_data,
                                              mm_item_order)
@@ -2926,13 +3330,29 @@ class OpenAIServer(_VideoRoutesMixin):
                 if rendered_prompt and request.add_generation_prompt:
                     thinking = ReasoningParserFactory.resolve_prefilled_thinking(
                         postproc_args.reasoning_parser, rendered_prompt)
-                if thinking is None and request.disaggregated_params is not None:
-                    # Generation worker: it never rendered, so use the mode the
-                    # context worker resolved and relayed.
+                if (thinking is None
+                        and request.disaggregated_params is not None
+                        and request.disaggregated_params.resolved_thinking
+                        is not None):
+                    # Generation worker: consume the mode CTX already resolved
+                    # and relayed before attempting local tail decoding.
                     thinking = request.disaggregated_params.resolved_thinking
-                    if thinking is None:
-                        _warn_unresolvable_thinking_once(
-                            postproc_args.reasoning_parser)
+                elif (thinking is None and rendered_prompt is None
+                      and request.add_generation_prompt
+                      and self.tokenizer is not None):
+                    prompt_ids = prompt.get("prompt_token_ids") if isinstance(
+                        prompt, dict) else None
+                    if prompt_ids is not None and len(prompt_ids) > 0:
+                        tail_ids = prompt_ids[-16:]
+                        if hasattr(tail_ids, "tolist"):
+                            tail_ids = tail_ids.tolist()
+                        tail_text = self.tokenizer.decode(
+                            tail_ids, skip_special_tokens=False)
+                        thinking = ReasoningParserFactory.resolve_prefilled_thinking(
+                            postproc_args.reasoning_parser, tail_text)
+                if thinking is None and request.disaggregated_params is not None:
+                    _warn_unresolvable_thinking_once(
+                        postproc_args.reasoning_parser)
                 if thinking is not None:
                     # Both keys, because the parser ORs them: leaving a stale
                     # `thinking` in place would override what we resolved.
@@ -2941,6 +3361,16 @@ class OpenAIServer(_VideoRoutesMixin):
                         "thinking": thinking,
                         "enable_thinking": thinking,
                     }
+                    if request.response_format is not None:
+                        resolved_guided = (
+                            _response_format_to_guided_decoding_params(
+                                request.response_format,
+                                reasoning_parser=postproc_args.reasoning_parser,
+                                chat_template_kwargs=postproc_args.
+                                chat_template_kwargs,
+                            ))
+                        if resolved_guided is not None:
+                            sampling_params.guided_decoding = resolved_guided
             if required_tool_grammar:
                 required_format = None
                 if thinking is not None:
@@ -2989,7 +3419,9 @@ class OpenAIServer(_VideoRoutesMixin):
 
             generate_inputs = prompt
             preprocess_fn = getattr(self.generator, "preprocess", None)
-            if preprocess_fn is not None:
+            # LLM.preprocess does not take prompt_embeds; generate_async
+            # places their rows itself.
+            if preprocess_fn is not None and not prompt_embeds_parts:
                 preprocess = functools.partial(preprocess_fn, prompt,
                                                sampling_params,
                                                disaggregated_params)
@@ -3016,10 +3448,11 @@ class OpenAIServer(_VideoRoutesMixin):
                 trace_headers=trace_headers,
                 scheduling_params=scheduling_params,
                 **self._priority_kwargs(request),
-                **self._request_data_kwargs(request),
             )
             _record_input_processing("total", input_started)
             input_started = None
+            # The engine keeps only the identity of prompt_embeds rows it was given.
+            prompt = generate_inputs = None
 
             asyncio.create_task(self.await_disconnected(raw_request, promise))
             if raw_request is not None:
@@ -3031,7 +3464,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 raw_request.state.executor_client_id = promise.request_id
             if not self.postproc_worker_enabled:
                 postproc_args.tokenizer = self.tokenizer
-                postproc_args.num_prompt_tokens = len(promise.prompt_token_ids)
+                postproc_args.num_prompt_tokens = _prompt_token_count(promise)
 
             if request.stream:
                 response_generator = chat_stream_generator(
@@ -3060,10 +3493,10 @@ class OpenAIServer(_VideoRoutesMixin):
             _record_generator_termination(self.generator)
             signal.raise_signal(signal.SIGINT)
         except ValueError as e:
-            return self.create_error_response(str(e))
+            return self._create_error_response_for_exception(e)
         except Exception as e:
-            logger.error(traceback.format_exc())
-            return self.create_error_response(str(e))
+            logger.error(sanitize_opaque_state_text(traceback.format_exc()))
+            return self._create_error_response_for_exception(e)
         finally:
             _record_input_processing("total", input_started)
 
@@ -3080,11 +3513,11 @@ class OpenAIServer(_VideoRoutesMixin):
         try:
             chat_request = convert_anthropic_request(request)
         except AnthropicRequestError as e:
-            return anthropic_error_response(str(e), "invalid_request_error",
-                                            400)
+            return anthropic_error_response(sanitize_opaque_state_text(str(e)),
+                                            "invalid_request_error", 400)
         except ValidationError as e:
-            return anthropic_error_response(str(e), "invalid_request_error",
-                                            400)
+            return anthropic_error_response(redact_validation_error(e),
+                                            "invalid_request_error", 400)
 
         response = await self.openai_chat(chat_request, raw_request)
         if response is None:
@@ -3455,6 +3888,8 @@ class OpenAIServer(_VideoRoutesMixin):
                     self.model_config,
                     self.multimodal_server_config,
                     request_media_io_kwargs=request.media_io_kwargs,
+                    processor=self._media_processor,
+                    mm_processor_kwargs=request.mm_processor_kwargs,
                 )
             except ValidationError:
                 # ValidatorIterator rejects extra fields; fall back to raw JSON.
@@ -3465,8 +3900,11 @@ class OpenAIServer(_VideoRoutesMixin):
                     self.model_config,
                     self.multimodal_server_config,
                     request_media_io_kwargs=request.media_io_kwargs,
+                    processor=self._media_processor,
+                    mm_processor_kwargs=request.mm_processor_kwargs,
                 )
 
+            mm_data = mm_embeddings = None
             if request.prompt_token_ids is not None:
                 prompt = request.prompt_token_ids
             else:
@@ -3484,6 +3922,8 @@ class OpenAIServer(_VideoRoutesMixin):
                         chat_template_kwargs=request.chat_template_kwargs,
                         injected_chat_template_kwargs=request.
                         injected_chat_template_kwargs,
+                        prefer_native_ids=prefer_native_ids_for_chat(
+                            conversation, render_resources.input_processor),
                     )
                 prompt = (rendered.text
                           if rendered.text is not None else rendered.token_ids)
@@ -3496,6 +3936,9 @@ class OpenAIServer(_VideoRoutesMixin):
             if mm_data is not None:
                 self._attach_multimodal_data(prompt, request, mm_data,
                                              mm_item_order)
+
+            if request.mm_processor_kwargs:
+                prompt["mm_processor_kwargs"] = request.mm_processor_kwargs
 
             promise = self.generator.generate_async(inputs=prompt, )
             _record_input_processing("total", input_started)
@@ -3514,7 +3957,7 @@ class OpenAIServer(_VideoRoutesMixin):
             signal.raise_signal(signal.SIGINT)
         except Exception as e:
             logger.error(traceback.format_exc())
-            return self.create_error_response(str(e))
+            return self._create_error_response_for_exception(e)
         finally:
             _record_input_processing("total", input_started)
 
@@ -3536,6 +3979,8 @@ class OpenAIServer(_VideoRoutesMixin):
             if disaggregated_params and disaggregated_params.request_type and disaggregated_params.request_type == "context_only":
                 # Include prompt token ids for context-only requests
                 pp_result.prompt_token_ids = response.prompt_token_ids
+            if not is_context_only_disagg_params(disaggregated_params):
+                pp_result = redact_response_opaque_state(pp_result)
             await self._extract_metrics(response, raw_request)
             return pp_result
 
@@ -3582,14 +4027,14 @@ class OpenAIServer(_VideoRoutesMixin):
                         yield pp_res
                 await self._extract_metrics(output, raw_request)
             except Exception as e:
-                logger.error(traceback.format_exc())
+                logger.error(sanitize_opaque_state_text(traceback.format_exc()))
                 # StreamingResponse commits HTTP 200 before the first
                 # chunk, so we cannot change the status code.  Yield
                 # an SSE error event so the stream terminates cleanly
                 # instead of breaking the HTTP connection.
                 error_data = json.dumps({
                     "error": {
-                        "message": str(e),
+                        "message": sanitize_opaque_state_text(str(e)),
                         "type": "server_error",
                         "code": None,
                         "param": None,
@@ -3626,15 +4071,33 @@ class OpenAIServer(_VideoRoutesMixin):
                 yield output
             yield "data: [DONE]\n\n"
 
+        promises: list[RequestOutput] = []
+        disconnect_tasks: list[asyncio.Task[None]] = []
+        http_response: Response | None = None
         input_started = _start_input_processing()
         try:
             if isinstance(request.prompt, list) and not request.prompt:
                 return self.create_error_response("'prompt' must not be empty.")
-            if isinstance(request.prompt, str) or \
+            if request.prompt is None or (request.prompt == "" and
+                                          request.prompt_embeds is not None):
+                # An empty prompt beside prompt_embeds is no prompt.
+                prompts = []
+            elif isinstance(request.prompt, str) or \
                 (isinstance(request.prompt, list) and isinstance(request.prompt[0], int)):
                 prompts = [request.prompt]
             else:
                 prompts = request.prompt
+            if request.prompt_embeds is not None:
+                self._check_prompt_embeds_allowed(
+                    to_llm_disaggregated_params(request.disaggregated_params))
+                payloads = (request.prompt_embeds if isinstance(
+                    request.prompt_embeds, list) else [request.prompt_embeds])
+                embeds_prompts = await self._run_input_processor(
+                    functools.partial(_prepare_completion_embeds, payloads,
+                                      self._prompt_embeds_max_bytes,
+                                      model_hidden_size(self.model_config)))
+                prompts = embeds_prompts + list(prompts)
+                embeds_prompts = None
 
             stream_response_id = None
             stream_created = None
@@ -3642,7 +4105,6 @@ class OpenAIServer(_VideoRoutesMixin):
                 stream_response_id = f"cmpl-{uuid.uuid4().hex}"
                 stream_created = int(time.time())
 
-            promises: List[RequestOutput] = []
             postproc_params_collection: List[Optional[PostprocParams]] = []
             # Pass the model vocabulary size so ``logit_bias`` can be
             # expanded into an embedding bias tensor in the sampler.
@@ -3651,15 +4113,15 @@ class OpenAIServer(_VideoRoutesMixin):
                 gather_generation_logits=self.generator.args.
                 gather_generation_logits,
                 backend=self.generator.args.backend,
-                materialize_logit_bias=not self._takes_request_data())
-            if not self._takes_request_data():
-                add_thinking_budget_logits_processor(
-                    sampling_params,
-                    reasoning_parser=self.generator.args.reasoning_parser,
-                    tokenizer=self.tokenizer,
-                )
+                external_engine=self._is_external_grpc_engine(),
+                sampled_token_logprobs_only=self._one_model_spec_dec_enabled())
+            add_thinking_budget_logits_processor(
+                sampling_params,
+                reasoning_parser=self.generator.args.reasoning_parser,
+                tokenizer=self.tokenizer,
+            )
             # TODO: better way to enable metrics
-            if len(os.getenv("TRTLLM_KVCACHE_TIME_OUTPUT_PATH", "")) > 0:
+            if len(envs.TRTLLM_KVCACHE_TIME_OUTPUT_PATH) > 0:
                 sampling_params.return_perf_metrics = True
             self._validate_internal_disagg_request(request, raw_request)
             disaggregated_params = to_llm_disaggregated_params(
@@ -3696,6 +4158,10 @@ class OpenAIServer(_VideoRoutesMixin):
                         prompt_token_ids=prompt_token_ids)
                 else:
                     tokens_prompt = prompt
+                if (postproc_args.echo
+                        and sampling_params.prompt_logprobs is not None):
+                    postproc_args.prompt_token_ids = list(
+                        tokens_prompt["prompt_token_ids"])
 
                 promise = self.generator.generate_async(
                     inputs=tokens_prompt,
@@ -3708,20 +4174,22 @@ class OpenAIServer(_VideoRoutesMixin):
                     scheduling_params=scheduling_params,
                     trace_headers=trace_headers,
                     kv_hints=request.kv_hints,
-                    **self._priority_kwargs(request),
-                    **self._request_data_kwargs(request))
-                asyncio.create_task(
-                    self.await_disconnected(raw_request, promise))
+                    **self._priority_kwargs(request))
+                promises.append(promise)
+                disconnect_tasks.append(
+                    asyncio.create_task(
+                        self.await_disconnected(raw_request, promise)))
                 if not self.postproc_worker_enabled:
                     postproc_args.tokenizer = self.tokenizer
                     postproc_args.num_prompt_tokens = len(
                         promise.prompt_token_ids)
-                promises.append(promise)
                 postproc_params_collection.append(
                     None if self.postproc_worker_enabled else postproc_params)
 
             _record_input_processing("total", input_started)
             input_started = None
+            # The engine keeps only the identity of prompt_embeds rows it was given.
+            prompts = prompt = tokens_prompt = None
 
             if request.stream:
                 generators = [
@@ -3730,7 +4198,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 ]
                 response_generator = merge_generators(generators) if len(
                     promises) > 1 else generators[0]
-                return StreamingResponse(
+                http_response = StreamingResponse(
                     content=generator_wrapper(response_generator),
                     media_type="text/event-stream")
             else:
@@ -3740,16 +4208,27 @@ class OpenAIServer(_VideoRoutesMixin):
                 ])
                 response = merge_completion_responses(rsps) if len(
                     rsps) > 1 else rsps[0]
-                return JSONResponse(content=response.model_dump())
+                http_response = JSONResponse(content=response.model_dump())
+            return http_response
         except CppExecutorError:
             logger.error(traceback.format_exc())
             # If internal executor error is raised, shutdown the server
             _record_generator_termination(self.generator)
             signal.raise_signal(signal.SIGINT)
         except Exception as e:
-            logger.error(traceback.format_exc())
-            return self.create_error_response(str(e))
+            logger.error(sanitize_opaque_state_text(traceback.format_exc()))
+            return self._create_error_response_for_exception(e)
         finally:
+            # A later prompt can fail or be cancelled while earlier requests
+            # are running. Keep them alive only once the response is ready.
+            if http_response is None:
+                for task in disconnect_tasks:
+                    task.cancel()
+                for promise in promises:
+                    try:
+                        promise.abort()
+                    except Exception as exc:
+                        logger.warning("Failed to abort completion: %s", exc)
             _record_input_processing("total", input_started)
 
     async def chat_harmony(self, request: ChatCompletionRequest,
@@ -3762,21 +4241,22 @@ class OpenAIServer(_VideoRoutesMixin):
         async def create_streaming_generator(promise: RequestOutput,
                                              postproc_params: PostprocParams):
             try:
-                if not self.postproc_worker_enabled:
-                    post_processor, args = postproc_params.post_processor, postproc_params.postproc_args
                 first_response = await anext(promise)
                 raw_request.state.server_first_token_time = (
                     self._adjusted_steady_clock.now())
-                pp_results = (first_response.outputs[0]._postprocess_result if
-                              self.postproc_worker_enabled else post_processor(
-                                  first_response, args))
+                pp_results = (first_response.outputs[0]._postprocess_result
+                              if self.postproc_worker_enabled else
+                              postproc_params.post_processor(
+                                  first_response,
+                                  postproc_params.postproc_args))
                 for pp_res in pp_results:
                     yield pp_res
                 res = first_response
                 async for res in promise:
                     pp_results = (res.outputs[0]._postprocess_result
                                   if self.postproc_worker_enabled else
-                                  post_processor(res, args))
+                                  postproc_params.post_processor(
+                                      res, postproc_params.postproc_args))
                     for pp_res in pp_results:
                         yield pp_res
                 yield "data: [DONE]\n\n"
@@ -3784,11 +4264,17 @@ class OpenAIServer(_VideoRoutesMixin):
             except asyncio.CancelledError:
                 raise
             except Exception:
-                logger.error(traceback.format_exc())
+                logger.error(sanitize_opaque_state_text(traceback.format_exc()))
                 raise
 
         input_started = _start_input_processing()
         try:
+            if has_prompt_embeds_parts(
+                    request.messages) or await raw_body_has_prompt_embeds(
+                        raw_request):
+                # Harmony renders messages itself and would drop the part.
+                return self.create_error_response(
+                    "prompt_embeds parts are not supported for harmony models.")
             ensure_request_chat_template_allowed(
                 request, self.allow_request_chat_template)
             # Named tool_choice (forced function call) is not yet supported on
@@ -3834,8 +4320,7 @@ class OpenAIServer(_VideoRoutesMixin):
 
             sampling_params = request.to_sampling_params(
                 vocab_size=self._logit_bias_vocab_size(),
-                reasoning_parser="gpt_oss",
-                materialize_logit_bias=not self._takes_request_data())
+                reasoning_parser="gpt_oss")
             if sampling_params.thinking_token_budget is not None:
                 raise ValueError(
                     "thinking_token_budget is not supported by the Harmony "
@@ -3843,7 +4328,7 @@ class OpenAIServer(_VideoRoutesMixin):
             sampling_params.detokenize = False  # Harmony adapter handles detokenization
             # The server-level effective flag already enables engine metrics
             # for header or JSONL output.
-            if len(os.getenv("TRTLLM_KVCACHE_TIME_OUTPUT_PATH", "")) > 0:
+            if len(envs.TRTLLM_KVCACHE_TIME_OUTPUT_PATH) > 0:
                 sampling_params.return_perf_metrics = True
             self._validate_internal_disagg_request(request, raw_request)
             disaggregated_params = to_llm_disaggregated_params(
@@ -3887,13 +4372,12 @@ class OpenAIServer(_VideoRoutesMixin):
                 trace_headers=trace_headers,
                 kv_hints=request.kv_hints,
                 **self._priority_kwargs(request),
-                **self._request_data_kwargs(request),
             )
             _record_input_processing("total", input_started)
             input_started = None
 
             if not self.postproc_worker_enabled:
-                postproc_args.num_prompt_tokens = len(promise.prompt_token_ids)
+                postproc_args.num_prompt_tokens = _prompt_token_count(promise)
 
             # Disconnect cancellation
             asyncio.create_task(self.await_disconnected(raw_request, promise))
@@ -3909,12 +4393,14 @@ class OpenAIServer(_VideoRoutesMixin):
                 return JSONResponse(response.model_dump())
 
         except ValueError as e:
-            return self.create_error_response(str(e))
+            return self._create_error_response_for_exception(e)
         except Exception as e:
-            logger.error("Error in harmony chat completion: %s", e)
-            logger.debug("Error details: %s", traceback.format_exc())
-            return self.create_error_response(message=str(e),
-                                              err_type="internal_error")
+            logger.error("Error in harmony chat completion: %s",
+                         sanitize_opaque_state_text(str(e)))
+            logger.debug("Error details: %s",
+                         sanitize_opaque_state_text(traceback.format_exc()))
+            return self._create_error_response_for_exception(
+                e, default_err_type="internal_error")
         finally:
             _record_input_processing("total", input_started)
 
@@ -3982,6 +4468,8 @@ class OpenAIServer(_VideoRoutesMixin):
                     and request.disaggregated_params.request_type
                     == "context_only"):
                 response.prompt_token_ids = promise.prompt_token_ids
+            if not is_context_only_disagg_params(request.disaggregated_params):
+                response = redact_response_opaque_state(response)
 
             await self._extract_metrics(promise, raw_request)
             return response
@@ -4093,7 +4581,7 @@ class OpenAIServer(_VideoRoutesMixin):
                         return self._create_response_id_not_found_error(
                             prev_response_id)
 
-            if self._takes_request_data():
+            if self._is_external_grpc_engine():
                 if request.thinking_token_budget is not None:
                     return self.create_error_response(
                         message=(
@@ -4137,12 +4625,15 @@ class OpenAIServer(_VideoRoutesMixin):
                 model_config=self.model_config
                 if not self.use_harmony else None,
                 processor=self.processor if not self.use_harmony else None,
+                media_processor=self._media_processor
+                if not self.use_harmony else None,
                 reasoning_parser=self.generator.args.reasoning_parser
                 if not self.use_harmony else "gpt_oss",
                 multimodal_server_config=self.multimodal_server_config,
                 chat_template=self.chat_template
                 if not self.use_harmony else None,
-                thinking_budget_processor=not self._takes_request_data(),
+                input_processor=getattr(self.generator, "input_processor", None)
+                if not self.use_harmony else None,
             )
             if not self.use_harmony:
                 # Detokenize as chat completions does for these parsers: a
@@ -4206,14 +4697,13 @@ class OpenAIServer(_VideoRoutesMixin):
                 kv_hints=request.kv_hints,
                 _postproc_params=postproc_params
                 if self.postproc_worker_enabled else None,
-                **self._request_data_kwargs(request, tokenizer=self.tokenizer),
             )
             _record_input_processing("total", input_started)
             input_started = None
 
             if not self.postproc_worker_enabled:
                 # Set by the executor only for postprocessing it runs itself.
-                postproc_args.num_prompt_tokens = len(promise.prompt_token_ids)
+                postproc_args.num_prompt_tokens = _prompt_token_count(promise)
                 postproc_args.tokenizer = self.tokenizer
 
             if self.postproc_worker_enabled and request.store:
@@ -4251,8 +4741,8 @@ class OpenAIServer(_VideoRoutesMixin):
             _record_generator_termination(self.generator)
             signal.raise_signal(signal.SIGINT)
         except Exception as e:
-            logger.error(traceback.format_exc())
-            return self.create_error_response(str(e))
+            logger.error(sanitize_opaque_state_text(traceback.format_exc()))
+            return self._create_error_response_for_exception(e)
 
         finally:
             _record_input_processing("total", input_started)
@@ -4274,6 +4764,7 @@ class OpenAIServer(_VideoRoutesMixin):
         if response is None:
             return self._create_response_id_not_found_error(response_id)
 
+        response = redact_response_opaque_state(response)
         return JSONResponse(content=response.model_dump(by_alias=True))
 
     async def openai_responses_delete_response(
@@ -4313,9 +4804,7 @@ class OpenAIServer(_VideoRoutesMixin):
             request: Optional[StartProfileRequest] = None) -> JSONResponse:
         """Start runtime profiling in the backend engine.
 
-        Request body (all optional): ``output_dir``, ``num_steps``,
-        ``start_step``, ``activities``. See ``StartProfileRequest`` for
-        descriptions.
+        See ``StartProfileRequest`` for the optional profiling settings.
 
         The backend ``PyExecutor.start_profile`` schedules the profile
         window and the broadcasted ``PROFILE_START_REQUEST_ID`` queue
@@ -4331,46 +4820,58 @@ class OpenAIServer(_VideoRoutesMixin):
         """
         if request is None:
             request = StartProfileRequest()
-        try:
-            await asyncio.to_thread(
-                self.generator.start_profile,
-                output_dir=request.output_dir,
-                num_steps=request.num_steps,
-                start_step=request.start_step,
-                activities=request.activities,
+
+        def _start_profile(profile_request: StartProfileRequest) -> None:
+            start_profile = getattr(self.generator, "start_profile", None)
+            if start_profile is None:
+                raise RuntimeError(
+                    "start_profile is not supported on this generator.")
+            output_dir = profile_request.output_dir
+            if output_dir is not None and not getattr(
+                    self, "_runtime_control_api_key", None):
+                output_dir = _resolve_unsigned_profile_output_dir(output_dir)
+            start_profile(
+                output_dir=output_dir,
+                num_steps=profile_request.num_steps,
+                start_step=profile_request.start_step,
+                activities=profile_request.activities,
+                with_stack=profile_request.with_stack,
+                record_shapes=profile_request.record_shapes,
+                profile_memory=profile_request.profile_memory,
+                profile_prefix=profile_request.profile_prefix,
             )
-        except RuntimeError as e:
-            # ``PyExecutor.start_profile`` raises RuntimeError when a
-            # profile window is already active or pending. Surface this
-            # to the caller as 409 so they can distinguish it from a
-            # generic backend failure (which keeps 500).
-            msg = str(e)
-            if "already in progress" in msg or "pending" in msg:
-                logger.info(f"/start_profile rejected: {msg}")
-                return JSONResponse(content={
-                    "success": False,
-                    "message": msg
-                },
-                                    status_code=409)
-            logger.error(f"/start_profile failed: {e}")
+
+        try:
+            await asyncio.to_thread(_start_profile, request)
+        except NotImplementedError as e:
+            return self._create_not_supported_error(str(e))
+        except (RuntimeError, OSError, ValueError, RPCError, TimeoutError) as e:
+            error = e.cause if isinstance(
+                e, RPCError) and e.cause is not None else e
+            msg = str(error)
+            if isinstance(error, ValueError):
+                status = HTTPStatus.BAD_REQUEST
+            elif isinstance(error, RuntimeError) and (
+                    msg == PROFILE_ALREADY_IN_PROGRESS
+                    or msg.startswith(f"{PROFILE_ALREADY_IN_PROGRESS} (")):
+                status = HTTPStatus.CONFLICT
+            elif isinstance(
+                    error,
+                    RuntimeError) and msg.startswith(PROFILE_START_TIMEOUT):
+                status = HTTPStatus.GATEWAY_TIMEOUT
+            else:
+                status = HTTPStatus.INTERNAL_SERVER_ERROR
+
+            if status in (HTTPStatus.INTERNAL_SERVER_ERROR,
+                          HTTPStatus.GATEWAY_TIMEOUT):
+                logger.error(f"/start_profile failed: {e}")
+            else:
+                logger.info(f"/start_profile rejected: {e}")
             return JSONResponse(content={
                 "success": False,
                 "message": msg
             },
-                                status_code=500)
-        except (OSError, ValueError, TimeoutError) as e:
-            # OSError: filesystem/IPC failures while preparing the
-            # profile window. ValueError: schema-level rejections that
-            # slipped past Pydantic. TimeoutError: ack-queue wait gave
-            # up. Anything truly unexpected is allowed to propagate to
-            # FastAPI's middleware so we get a real stack trace in the
-            # server log instead of swallowing it as a generic 500.
-            logger.error(f"/start_profile failed: {e}")
-            return JSONResponse(content={
-                "success": False,
-                "message": str(e)
-            },
-                                status_code=500)
+                                status_code=status)
 
         return JSONResponse(content={"message": "Profiling started"})
 
@@ -4392,14 +4893,22 @@ class OpenAIServer(_VideoRoutesMixin):
         """
         try:
             await asyncio.to_thread(self.generator.stop_profile)
-        except (RuntimeError, OSError, TimeoutError) as e:
-            # RuntimeError: backend rejected the stop or broadcast
-            # enqueue failed. OSError: filesystem error flushing the
-            # trace. TimeoutError: ack-queue wait gave up. Truly
-            # unexpected exceptions propagate to FastAPI so they show
-            # up as a real stack trace rather than a swallowed 500.
+        except NotImplementedError as e:
+            return self._create_not_supported_error(str(e))
+        except (RuntimeError, OSError, ValueError, RPCError, TimeoutError) as e:
             logger.error(f"/stop_profile failed: {e}")
-            return JSONResponse(content={"error": str(e)}, status_code=500)
+            error = e.cause if isinstance(
+                e, RPCError) and e.cause is not None else e
+            msg = str(error)
+            if isinstance(error, ValueError):
+                status = HTTPStatus.BAD_REQUEST
+            elif isinstance(
+                    error,
+                    RuntimeError) and msg.startswith(PROFILE_STOP_TIMEOUT):
+                status = HTTPStatus.GATEWAY_TIMEOUT
+            else:
+                status = HTTPStatus.INTERNAL_SERVER_ERROR
+            return JSONResponse(content={"error": msg}, status_code=status)
 
         return JSONResponse(content={"message": "Profiling stopped"})
 
@@ -4476,6 +4985,8 @@ class OpenAIServer(_VideoRoutesMixin):
             # Shielded: a client that disconnects must not cancel the
             # gather other requests are waiting on.
             reports = await asyncio.shield(task)
+        except NotImplementedError as error:
+            return self._create_not_supported_error(str(error))
         except Exception as error:
             return JSONResponse(status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
                                 content={"error": {
@@ -4582,6 +5093,13 @@ class OpenAIServer(_VideoRoutesMixin):
                 content["tokens_per_block"] = live_tokens_per_block
         content["startup_metrics"] = getattr(self.generator, "startup_metrics",
                                              {})
+        if self._is_external_grpc_engine():
+            executor = getattr(self.generator, "_executor", None)
+            engine_server_info = getattr(executor, "engine_server_info", None)
+            engine_block = getattr(executor, "engine_block", None)
+            if callable(engine_server_info) and callable(engine_block):
+                content.update(engine_server_info())
+                content["engine"] = engine_block()
         return JSONResponse(content=content)
 
     async def openai_image_generation(self, request: ImageGenerationRequest,
@@ -5089,7 +5607,7 @@ class OpenAIServer(_VideoRoutesMixin):
         registration_task = asyncio.create_task(_register_after_serving())
         self._registration_task = registration_task
         try:
-            await server.serve(sockets=sockets)
+            await serve_uvicorn(server, sockets, "Server failed to start")
             if registration_task.done() and not registration_task.cancelled():
                 await registration_task
         finally:

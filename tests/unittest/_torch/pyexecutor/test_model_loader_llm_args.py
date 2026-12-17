@@ -137,3 +137,57 @@ def test_v2_only_basic_feature_check_runs_after_model_defaults(monkeypatch, tmp_
     )
     with pytest.raises(ValueError, match="enable_block_reuse"):
         modeling_v2_resolve(config, explicit_reuse)
+
+
+def test_override_layer_num_applies_before_mamba_ssm_dtype_validation(monkeypatch, tmp_path):
+    """TLLM_OVERRIDE_LAYER_NUM must adjust num_hidden_layers before recurrent-state validation."""
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm.mapping import Mapping
+    from tensorrt_llm.models.modeling_utils import QuantConfig
+
+    def _make_config() -> ModelConfig:
+        pretrained = SimpleNamespace(
+            architectures=["Glm5NextForCausalLM"],
+            model_type="glm5_next_text",
+            vocab_size=163840,
+            hidden_size=64,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            num_hidden_layers=5,
+            dtype=torch.bfloat16,
+            torch_dtype=torch.bfloat16,
+            kv_lora_rank=32,
+            qk_rope_head_dim=8,
+            index_head_dim=16,
+            linear_attn_config={
+                "head_dim": 8,
+                "num_heads": 4,
+                "short_conv_kernel_size": 4,
+                "kda_layers": [1, 3],
+                "full_attn_layers": [2, 4],
+            },
+            layer_types=["linear_attention", "deepseek_sparse_attention"] * 2,
+        )
+        return ModelConfig(pretrained_config=pretrained, quant_config=QuantConfig())
+
+    args = TorchLlmArgs(model=str(tmp_path), modeling_v2="off")
+    loader = model_loader.ModelLoader(
+        llm_args=args,
+        mapping=Mapping(),
+        spec_config=None,
+        sparse_attention_config=None,
+        max_num_tokens=128,
+        max_seq_len=128,
+    )
+    checkpoint_loader = MagicMock()
+    checkpoint_loader.load_config.side_effect = lambda **kwargs: _make_config()
+
+    monkeypatch.delenv("TLLM_OVERRIDE_LAYER_NUM", raising=False)
+    with pytest.raises(ValueError, match="layer_types must contain num_hidden_layers entries"):
+        loader._load_and_validate_config(str(tmp_path), checkpoint_loader)
+
+    monkeypatch.setenv("TLLM_OVERRIDE_LAYER_NUM", "4")
+    validated = loader._load_and_validate_config(str(tmp_path), checkpoint_loader)
+    assert validated.pretrained_config.num_hidden_layers == 4
+    assert validated.quant_config.mamba_ssm_cache_dtype == torch.float32
+    assert validated.get_num_mamba_layers() == 2

@@ -78,3 +78,39 @@ def test_certified_cells(cell, certifying):  # noqa: F811
     ref = op.reference(**args)
     torch.cuda.synchronize()
     assert torch.equal(out, ref)
+
+
+def test_prefill_radix_remap_replays_current_pages():
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention.prefill_radix_remap import (
+        prewarm_prefill_radix_remap,
+    )
+
+    top_k, block = 2048, 64
+    device = torch.device("cuda", torch.cuda.current_device())
+    keys = torch.arange(top_k, dtype=torch.int32, device=device)
+    tokens = torch.empty((4, top_k + 4), dtype=torch.int32, device=device)[:, :top_k]
+    tokens[0] = keys.flip(0)
+    tokens[1] = keys.flip(0) * 131
+    tokens[1, :3] = tokens.new_tensor([262_142, 262_143, 262_144])
+    tokens[2] = keys * 31
+    tokens[2, ::7] = -17
+    tokens[3].fill_(-1)
+    requests = tokens.new_tensor([0, 1, 0, 0])
+    width = 4097
+    table = torch.arange(2 * (width + 3), dtype=torch.int32, device=device).reshape(2, -1)
+    table = table.flip(1)[:, 1 : width + 1]
+    table[:, 19::61] = -1
+    remap = prewarm_prefill_radix_remap(device)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = remap(requests, table, tokens, block, top_k, 24 * block, 12)
+
+    for changed in (False, True):
+        if changed:
+            requests.copy_(requests.flip(0))
+            table.copy_(table.flip(0))
+            tokens[0].copy_(tokens[2])
+            tokens[1, 7] = 64 * width
+        graph.replay()
+        expected = op.reference(requests, table, tokens, block, top_k, 24 * block, 12)
+        assert torch.equal(actual, expected)

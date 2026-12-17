@@ -432,6 +432,9 @@ class LTX2Attention(Attention):
                         q = apply_rotary_emb(q, pe, self.rope_type)
                         k = apply_rotary_emb(k, pe, self.rope_type)
 
+        else:
+            raise ValueError(f"Unsupported QKV mode: {self.qkv_mode}")
+
         attn_kwargs = {}
         if key_padding_mask is not None:
             attn_kwargs["key_padding_mask"] = key_padding_mask

@@ -22,6 +22,7 @@ from tensorrt_llm.inputs.qwen4_thinking import (
     normalize_qwen4_reasoning_effort,
     resolve_qwen4_thinking_enabled,
 )
+from tensorrt_llm.serve.extensions.qwen3_8 import apply_qwen38_chat_extensions
 from tensorrt_llm.serve.openai_protocol import ChatCompletionRequest
 from tensorrt_llm.serve.serving_extensions import ServingExtension, register_serving_extension
 
@@ -87,6 +88,11 @@ class Qwen4ServingExtension(ServingExtension):
         self, request: ChatCompletionRequest, res: Any
     ) -> None:
         if not renders_with_qwen4_tokenizer(res, request.chat_template):
+            tokenizer = getattr(res, "tokenizer", None)
+            if tokenizer is not None and not is_qwen4_tokenizer(tokenizer):
+                # Jinja-rendered qwen4_exp checkpoints (e.g. Qwen3.8-Flash-Next)
+                # share this model_type and use Qwen3.8's effort forwarding.
+                apply_qwen38_chat_extensions(request)
             return
         client_keys = {k for k, v in (request.chat_template_kwargs or {}).items() if v is not None}
         kwargs = qwen4_chat_template_kwargs(request)

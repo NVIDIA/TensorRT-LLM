@@ -33,7 +33,9 @@ from torchvision.transforms import Normalize, Resize, ToTensor
 from transformers.image_processing_backends import TorchvisionBackend
 
 from tensorrt_llm._torch.modules.embedding import Embedding
-from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.inputs.multimodal import (MultimodalParams,
+                                            get_multimodal_item_metadata)
+from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
 from tensorrt_llm.logger import logger
 
 
@@ -160,7 +162,50 @@ def normalize_vision_pixels(
             BLOCK=1024,
             num_warps=4,
         )
+        # The LRU may evict a table created on another stream while this lookup is in flight.
+        table.record_stream(torch.cuda.current_stream(pixel_values.device))
     return output
+
+
+def _qwen_vision_batch(
+    multimodal_params: List[MultimodalParams],
+    prepare_pixels: Optional[Callable] = None,
+) -> Dict[str, torch.Tensor]:
+    pixels = []
+    grids = []
+    for modality, pixel_key in (("image", "pixel_values"),
+                                ("video", "pixel_values_videos")):
+        for param in multimodal_params:
+            assert param.multimodal_data is not None
+            bucket = param.multimodal_data.get(modality)
+            if bucket is None:
+                continue
+            value = bucket[pixel_key]
+            if prepare_pixels is not None:
+                value = prepare_pixels(value, bucket)
+            pixels.append(value)
+            grids.append(bucket[f"{modality}_grid_thw"])
+    return {
+        "pixel_values": pixels[0] if len(pixels) == 1 else torch.cat(pixels),
+        "grid_thw": grids[0] if len(grids) == 1 else torch.cat(grids),
+    }
+
+
+def _qwen3vl_prepare_pixels(value: torch.Tensor,
+                            bucket: dict[str, Any]) -> torch.Tensor:
+    if value.dtype == torch.uint8:
+        shape = value.shape
+        return normalize_vision_pixels(value.view(
+            -1, 3, shape[-1] // 3), bucket["vision_normalization"]).view(shape)
+    if value.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError(f"Unsupported pixel dtype: {value.dtype}")
+    return value
+
+
+def _qwen3vl_build_batched_input(
+    multimodal_params: list[MultimodalParams], ) -> dict[str, Any]:
+    """Pack image patches and grids first, followed by video."""
+    return _qwen_vision_batch(multimodal_params, _qwen3vl_prepare_pixels)
 
 
 _MULTIMODAL_ENV_NAME = "TLLM_MULTIMODAL_DISAGGREGATED"
@@ -172,10 +217,38 @@ def _is_mm_disagg() -> bool:
     return os.getenv(_MULTIMODAL_ENV_NAME, "0") == "1"
 
 
+# Encoder inputs in a modality's dict. A model's item record can declare others.
+_RAW_MEDIA_INPUT_KEYS = ("pixel_values", "pixel_values_videos",
+                         "patch_pixel_values", "audio_features",
+                         "input_audio_features", "input_features",
+                         "encoder_input_features", "waveforms")
+
+
+def raw_media_modalities(multimodal_data: Optional[dict]) -> List[str]:
+    """The modalities for which a request carries media for a local encoder.
+
+    Metadata sent with attached embeddings, such as grids or EVS ids, is not media.
+    """
+    multimodal_data = multimodal_data or {}
+    modalities = []
+    for modality in MEDIA_MODALITIES:
+        payload = multimodal_data.get(modality)
+        if not isinstance(payload, dict):
+            if payload is not None:
+                modalities.append(modality)
+            continue
+        metadata = get_multimodal_item_metadata(multimodal_data)
+        declared = metadata.input_partitions.get(modality,
+                                                 {}) if metadata else {}
+        if any(
+                payload.get(key) is not None
+                for key in (*_RAW_MEDIA_INPUT_KEYS, *declared)):
+            modalities.append(modality)
+    return modalities
+
+
 def has_raw_multimodal_payload(param: MultimodalParams) -> bool:
-    multimodal_data = param.multimodal_data or {}
-    return any(
-        multimodal_data.get(m) is not None for m in ("image", "video", "audio"))
+    return bool(raw_media_modalities(param.multimodal_data))
 
 
 # Processor *output* keys that transformers 5.x's
@@ -538,7 +611,8 @@ def get_attached_multimodal_embeddings(
             else:
                 embeds = embeds[start:end]
         elif isinstance(embeds, list):
-            # Legacy paths can attach a list of full-request output pieces.
+            # A list holds full-request output pieces from legacy paths, or a
+            # chunk-local attachment's per-item views, joined here on the device.
             embeds = _concat_embeddings(embeds)
             param.multimodal_data["multimodal_embedding"] = embeds
         if not isinstance(embeds, torch.Tensor):
@@ -1285,6 +1359,7 @@ def multiscale_forward(model,
         s2_batched_forward(model, x, b) if split_forward else model(x)
         for x in input_multiscale
     ]
+    outs_prefix_multiscale = []
     if num_prefix_token > 0:
         outs_prefix_multiscale = [
             out[:, :num_prefix_token] for out in outs_multiscale

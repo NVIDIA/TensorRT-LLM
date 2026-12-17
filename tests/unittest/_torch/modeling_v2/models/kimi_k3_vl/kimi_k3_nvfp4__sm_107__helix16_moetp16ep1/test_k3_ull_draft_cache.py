@@ -2,11 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """The Kimi K3 SM107 ULL drafter's FP8 context cache on CPU: the drafter's declaration and FP8
 store conversion, both the same as the context servers' (the family drafter of the tp1 target),
-the draft layers' page geometry and transfer IDs in the target's manager, and the gate deployment,
-which opts both roles into shared draft KV."""
+the draft layers' page geometry and transfer IDs in the target's manager, the gate deployment,
+which opts both roles into shared draft KV, and the worker's slot lengths for a CUDA-graph warmup
+batch, as ``DFlashSpecMetadata.prepare()`` seeds them."""
 
 import pathlib
 import shlex
+from collections import deque
 from types import SimpleNamespace as NS
 
 import pytest
@@ -27,6 +29,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheLayerSpec,
     Role,
 )
+from tensorrt_llm._torch.speculative import DFlashSpecMetadata
 from tensorrt_llm.bindings import DataType
 
 pytestmark = pytest.mark.cpu_only
@@ -143,3 +146,49 @@ def test_ull_requires_markov_weights_before_warmup() -> None:
     draft = NS(has_markov_head=False, _take_dspark_head_weights=lambda weights: (weights, 0))
     with pytest.raises(ValueError, match="Markov head weights"):
         drafter.K3MLADSparkForCausalLM.load_weights(draft, {})
+
+
+class _Buffer:
+    values = None
+
+    def update(self, values: torch.Tensor) -> None:
+        self.values = values.tolist()
+
+
+@pytest.mark.parametrize("is_warmup", [True, False], ids=["warmup", "serving"])
+def test_prepare_reseeds_the_slots_of_a_cuda_graph_warmup_batch(is_warmup: bool) -> None:
+    # The warmup's dummy requests reuse ids, so slots 0 and 1 still hold the lengths the previous
+    # graph batch's replays advanced. For a CUDA-graph warmup batch prepare() seeds them from this
+    # batch's first positions; a serving step keeps them. The device scatter of _write_ctx_len
+    # needs a GPU, so only its host mirror is applied.
+    worker = object.__new__(dflash.K3DSparkWorker)
+    worker._ctx_buf_inited = True
+    worker._ctx_unified_cache = True
+    worker._max_ctx = 1000
+    worker._req_to_slot = {7: 0, 8: 1}
+    worker._req_ctx_pos = {}
+    worker._free_slots = deque([2])
+    worker._graph_dummy_id_floor = 1 << 62
+    worker._dummy_slot = 3
+    worker._batch_to_slot_buffer = _Buffer()
+    worker._ctx_len_host = [900, 900, 0, 0]
+
+    def write_host_mirror(updates: dict[int, int], base_updates=None) -> None:
+        for slot, value in updates.items():
+            worker._ctx_len_host[slot] = value
+
+    worker._write_ctx_len = write_host_mirror
+
+    metadata = object.__new__(DFlashSpecMetadata)
+    metadata._batch_indices_buffer = _Buffer()
+    metadata._dflash_worker = worker
+    metadata.request_ids = [7, 8]
+    metadata.num_generations = 2
+    metadata.seq_lens = [2, 2]
+    metadata.host_position_ids = torch.tensor([40, 41, 60, 61])
+    metadata.is_cuda_graph = True
+    metadata.is_warmup = is_warmup
+    metadata.prepare()
+
+    assert worker._ctx_len_host == ([40, 60, 0, 0] if is_warmup else [900, 900, 0, 0])
+    assert worker._batch_to_slot_buffer.values == [0, 1]

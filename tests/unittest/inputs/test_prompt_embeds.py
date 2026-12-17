@@ -505,8 +505,8 @@ def test_row_digests_are_sha256_per_row(num_rows: int) -> None:
 def test_prompt_tail_keeps_prompt_embeds_requests_whole() -> None:
     """gen_prompt_tail_tokens leaves a generation-only request with prompt embeddings untrimmed."""
     from tensorrt_llm.disaggregated_params import DisaggregatedParams
-    from tensorrt_llm.executor.prompt_tail import request_trim_blocker
     from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.llmapi.engine_client.prompt_tail import request_trim_blocker
     from tensorrt_llm.sampling_params import SamplingParams
 
     ids, mask = [5, 0, 0, 6], [False, True, True, False]

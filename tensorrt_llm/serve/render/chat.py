@@ -36,17 +36,20 @@ import dataclasses
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
+import numpy as np
 from pydantic import ValidationError
 
 from tensorrt_llm.inputs.tokenization import tokenize_prompt
 from tensorrt_llm.inputs.utils import (
     apply_chat_template,
     async_apply_chat_template,
+    gather_or_cancel,
     renders_from_loaded_media,
     uses_tokenizer_native_renderer,
 )
 from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.serve.chat_utils import parse_chat_messages_coroutines
+from tensorrt_llm.serve.prompt_embeds import has_prompt_embeds_parts
 from tensorrt_llm.serve.serving_extensions import ServingExtension
 
 from .prompt_types import (
@@ -107,6 +110,7 @@ def _template_kwargs(
     injected_chat_template_kwargs: Any,
     enable_tokenize: bool,
     mm_data: Optional[Dict[str, Any]] = None,
+    allow_i32_array: bool = False,
 ) -> Dict[str, Any]:
     kwargs = dict(
         model_type=res.model_type or "",
@@ -124,6 +128,8 @@ def _template_kwargs(
     )
     if mm_data is not None:
         kwargs["mm_data"] = mm_data
+    if allow_i32_array:
+        kwargs["allow_i32_array"] = True
     return kwargs
 
 
@@ -193,6 +199,49 @@ def tokenize_rendered(
     return ids
 
 
+_NATIVE_THINKING_TAIL_TOKENS = 16
+
+
+def prefer_native_ids_for_chat(
+    conversation: Any,
+    input_processor: Any,
+    *,
+    disaggregated_params: Any = None,
+) -> bool:
+    """Whether chat, Responses, or mm_encoder routes can request native tokenizer IDs."""
+    if (
+        disaggregated_params is not None
+        and getattr(disaggregated_params, "multimodal_embedding_handles", None) is not None
+        and getattr(disaggregated_params, "multimodal_input_layout", None) is None
+    ):
+        return False
+    if not any(message.get("media") for message in conversation):
+        return True
+    if not getattr(input_processor, "prefers_native_mm_token_ids", False):
+        return False
+    if any(
+        isinstance(item, dict) and item.get("is_embedding")
+        for message in conversation
+        for item in (message.get("media") or ())
+    ):
+        return False
+    return True
+
+
+def _decode_prompt_tail(tokenizer: Any, token_ids: List[int]) -> Optional[str]:
+    """Decode a small suffix of native token IDs for prefilled-thinking resolution."""
+    if not token_ids or tokenizer is None:
+        return None
+    decode = getattr(tokenizer, "decode", None)
+    if not callable(decode):
+        return None
+    try:
+        tail = decode(token_ids[-_NATIVE_THINKING_TAIL_TOKENS:], skip_special_tokens=False)
+    except Exception:
+        return None
+    return tail if isinstance(tail, str) else None
+
+
 def _finish(
     res: RenderResources,
     rendered: Any,
@@ -202,14 +251,33 @@ def _finish(
     add_special_tokens: bool,
     truncate_prompt_tokens: Optional[int],
     encode_rendered: Optional[Callable[[str, Any], List[int]]],
+    allow_i32_array: bool = False,
 ) -> RenderedPrompt:
     if not isinstance(rendered, str):
+        if (
+            allow_i32_array
+            and isinstance(rendered, np.ndarray)
+            and rendered.ndim == 1
+            and np.issubdtype(rendered.dtype, np.integer)
+        ):
+            arr = np.ascontiguousarray(rendered, dtype=np.int32)
+            if truncate_prompt_tokens is not None:
+                arr = arr[-truncate_prompt_tokens:]
+            return RenderedPrompt(token_ids_i32=arr)
         # A native renderer that tokenizes for itself returns ids; truncation keeps their
         # last ``truncate_prompt_tokens``, as it does a text prompt's.
-        token_ids = list(rendered)
+        if hasattr(rendered, "tolist"):
+            token_ids = rendered.tolist()
+        elif isinstance(rendered, list):
+            token_ids = rendered
+        else:
+            token_ids = list(rendered)
         if truncate_prompt_tokens is not None:
             token_ids = token_ids[-truncate_prompt_tokens:]
-        return RenderedPrompt(token_ids=token_ids)
+        return RenderedPrompt(
+            token_ids=token_ids,
+            template_text=_decode_prompt_tail(res.tokenizer, token_ids),
+        )
     template_text = rendered
     prefix_applied = False
     if forced_prefix is not None:
@@ -251,6 +319,7 @@ async def render_conversation(
     truncate_prompt_tokens: Optional[int] = None,
     encode_rendered: Optional[Callable[[str, Any], List[int]]] = None,
     mm_data: Optional[Dict[str, Any]] = None,
+    allow_i32_array: bool = False,
 ) -> RenderedPrompt:
     """Render an already-parsed conversation without blocking the event loop.
 
@@ -284,6 +353,7 @@ async def render_conversation(
             injected_chat_template_kwargs=injected_chat_template_kwargs,
             enable_tokenize=native_ids,
             mm_data=mm_data,
+            allow_i32_array=allow_i32_array,
         )
     )
     if (
@@ -307,6 +377,7 @@ async def render_conversation(
             add_special_tokens=add_special_tokens,
             truncate_prompt_tokens=truncate_prompt_tokens,
             encode_rendered=encode_rendered,
+            allow_i32_array=allow_i32_array,
         )
     return _finish(
         res,
@@ -316,6 +387,7 @@ async def render_conversation(
         add_special_tokens=add_special_tokens,
         truncate_prompt_tokens=truncate_prompt_tokens,
         encode_rendered=encode_rendered,
+        allow_i32_array=allow_i32_array,
     )
 
 
@@ -331,7 +403,8 @@ async def render_conversation_with_media(
     those of :func:`render_conversation`.
     """
     if not renders_from_loaded_media(res.model_type):
-        rendered, media = await asyncio.gather(
+        # A render failure cancels the media loads still running.
+        rendered, media = await gather_or_cancel(
             render_conversation(res, **render_kwargs), mm_coroutines
         )
         return rendered, media
@@ -444,12 +517,16 @@ def render_chat(
 ) -> RenderedPrompt:
     """Render a text-only chat request into a prompt, synchronously.
 
-    The whole pipeline for a caller that has only a request. A request that
+    The whole pipeline for a caller that has only a request. ``prompt_embeds``
+    parts raise :class:`UnsupportedRenderError`; otherwise a request that
     already carries ``prompt_token_ids`` renders to exactly those. Multimodal
     input raises :class:`UnsupportedRenderError` rather than returning ids that
     ignore the media, and so do messages the request model rejects unless the
     caller passes the raw body's ``raw_messages`` (see :func:`_parse_text_conversation`).
     """
+    if has_prompt_embeds_parts(request.messages) or has_prompt_embeds_parts(raw_messages):
+        # The parts' rows replace their marker text only on the chat route.
+        raise UnsupportedRenderError("prompt_embeds parts are not supported by prompt rendering.")
     if request.prompt_token_ids is not None:
         return RenderedPrompt(token_ids=list(request.prompt_token_ids))
     prepared = prepare_chat_request(request, res)

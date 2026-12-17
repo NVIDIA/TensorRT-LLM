@@ -31,7 +31,6 @@ import pytest
 import torch
 from torch import nn
 
-from tensorrt_llm._device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl import mnnvl_workspace
 from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kimi_k3_mxfp4__sm_100__tp16_moetp4ep4.kernels.k3_ctx_kv import (  # noqa: E501
     op as ctx_op,
@@ -56,6 +55,7 @@ from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
     KimiK3HybridCacheManager,
 )
 from tensorrt_llm._torch.modules.linear import TensorParallelMode
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, DeviceCopyBuffer
 from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 from tensorrt_llm._torch.speculative.dspark import DSparkWorker
 from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
@@ -120,7 +120,9 @@ def _kda_manager(cls=KimiK3HybridCacheManager):
     mgr = object.__new__(cls)
     mgr._kda_replay = KDAReplayState(K)
     mgr._kda_replay.prev_num_accepted_tokens = torch.zeros(4, dtype=torch.int32)
-    mgr._dummy_request_mask_buffer = DeviceCopyBuffer(torch.zeros(4, dtype=torch.bool))
+    mgr._dummy_request_mask_buffer = DeviceCopyBuffer(
+        torch.zeros(4, dtype=torch.bool), site=CopySite.RECURRENT_DUMMY_MASK
+    )
     return mgr
 
 
@@ -299,8 +301,8 @@ def _processor(shard=None, hook=True):
     )
     processor.forward = lambda *args: processor.forward_calls.append(args) or processor.gathered
     if hook:
-        processor.lm_head_shard = (
-            lambda rows, head: processor.shard_calls.append((rows, head)) or shard
+        processor.lm_head_shard = lambda rows, head: (
+            processor.shard_calls.append((rows, head)) or shard
         )
     return processor
 

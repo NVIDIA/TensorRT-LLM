@@ -34,7 +34,9 @@ class TextPrompt(TypedDict):
     mm_processor_kwargs: NotRequired[Dict[str, Any]]
     """
     Optional multi-modal processor kwargs to be forwarded to the
-    input processor for mm input processing.
+    input processor for mm input processing. Video sampling options select
+    frames of a complete clip, or at decode when the loader received them.
+    They have no effect on a clip that is already sampled.
     """
 
     chat_template_applied: NotRequired[bool]
@@ -73,7 +75,9 @@ class TokensPrompt(TypedDict):
     mm_processor_kwargs: NotRequired[Dict[str, Any]]
     """
     Optional multi-modal processor kwargs to be forwarded to the
-    input processor for mm input processing.
+    input processor for mm input processing. Video sampling options select
+    frames of a complete clip, or at decode when the loader received them.
+    They have no effect on a clip that is already sampled.
     """
 
     multi_item_part_lens: NotRequired[List[int]]
@@ -113,7 +117,10 @@ class TokensPrompt(TypedDict):
     decoding, attention data parallelism and context parallelism are rejected.
     Disaggregated serving needs the V2 manager; the generation-only request
     takes the identity from the context result's ``disaggregated_params`` and
-    needs no rows (any it passes must match). CSA2 remote-tail replay
+    needs no rows (any it passes must match). With ``generation_first``
+    scheduling no context result exists yet, so the generation-only request
+    and the context request must carry the same prompt_embeds, or neither
+    carries any; the context worker fails both otherwise. CSA2 remote-tail replay
     (DeepSeek-V4.1 disaggregated serving) does not take prompt_embeds.
     """
 

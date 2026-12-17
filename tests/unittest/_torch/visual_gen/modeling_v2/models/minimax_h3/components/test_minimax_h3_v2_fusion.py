@@ -20,6 +20,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.tra
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.packing import (
     MINIMAX_H3_TEXT_TAG,
     build_packed_sequence,
+    build_row_timestep_plan,
     build_row_timesteps,
 )
 
@@ -151,3 +152,180 @@ def test_attach_layout_info_rejects_out_of_range_token_tags(monkeypatch):
             audio_indices=layout.audio_indices,
             text_indices=layout.text_indices,
         )
+
+
+@pytest.mark.cpu_only
+def test_attach_layout_info_validates_steps_that_share_an_index_tensor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_cpu_ops(monkeypatch)
+    cfg = _make_model_config(num_layers=1, num_refiner_layers=0)
+    model = MiniMaxH3Transformer3DModel(cfg).eval()
+    layout = build_packed_sequence(
+        torch.full((2,), MINIMAX_H3_TEXT_TAG, dtype=torch.long),
+        num_latent_frames=1,
+        latent_height=2,
+        latent_width=2,
+        num_audio_latents=1,
+        patch_size=tuple(cfg.pretrained_config.patch_size),
+    )
+    prompt = torch.zeros((1, 2, cfg.pretrained_config.text_dim), dtype=torch.bfloat16)
+    ctx = model.prepare_static_context(prompt, layout.position_ids)
+    plan = build_row_timestep_plan(layout, [0.0, 0.25, 0.75], [0.0, 0.35, 0.85], [0.999] * 3, 1.0)
+    assert plan[1][1] is plan[2][1]
+
+    def attach(
+        timestep_plan: list[tuple[torch.Tensor, torch.Tensor]],
+    ) -> transformer_module.MiniMaxH3LayoutInfo:
+        return model.attach_layout_info(
+            ctx,
+            token_tags=layout.token_tags,
+            video_indices=layout.video_indices,
+            audio_indices=layout.audio_indices,
+            text_indices=layout.text_indices,
+            num_condition_video_rows=layout.num_condition_video_rows,
+            timestep_plan=timestep_plan,
+            cpu_timestep_plan=timestep_plan,
+        )
+
+    info = attach(plan)
+    for values, indices in plan:
+        assert info.has_validated_timesteps(indices, values)
+        expected = (indices * transformer_module.MINIMAX_H3_MODALITY_NUM + layout.token_tags).to(
+            torch.int32
+        )
+        assert torch.equal(info.get_adaln_indices_i32(indices, values), expected)
+
+    # A shared index tensor is still checked against the timestep table of every step.
+    values, indices = plan[2]
+    with pytest.raises(ValueError, match="outside the timestep table"):
+        attach([plan[1], (values[:1], indices)])
+
+
+@pytest.mark.cpu_only
+def test_gated_mlp_respects_down_proj_quant_exclusion(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_cpu_ops(monkeypatch)
+    from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
+        linear_strategies as h3_linear_strategies,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
+        mlp as h3_mlp_mod,
+    )
+    from tensorrt_llm.models.modeling_utils import QuantConfig
+    from tensorrt_llm.quantization.mode import QuantAlgo
+
+    monkeypatch.setattr(h3_linear_strategies, "_cuda_sm_version", lambda: 100)
+    monkeypatch.setattr(h3_mlp_mod, "get_sm_version", lambda: 100)
+    monkeypatch.setattr(
+        h3_mlp_mod,
+        "swiglu_block_fp8",
+        lambda *_a, **_kw: pytest.fail("swiglu_block_fp8 must not run after down_proj exclusion"),
+    )
+
+    cfg = DiffusionModelConfig(
+        quant_config=QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES),
+    )
+    mlp = h3_mlp_mod.GatedMLP(
+        hidden_size=128,
+        intermediate_size=128,
+        bias=False,
+        dtype=torch.bfloat16,
+        config=cfg,
+    )
+    assert mlp.down_proj.has_fp8_block_scales
+    assert mlp.down_proj.packed_sm100
+
+    # Mirror apply_quant_config_exclude_modules() disabling quantization after __init__.
+    mlp.gate_up_proj.disable_quantization()
+    mlp.down_proj.disable_quantization()
+    assert not mlp.down_proj.has_fp8_block_scales
+
+    out = mlp(torch.zeros((1, 4, 128), dtype=torch.bfloat16))
+    assert out.shape == (1, 4, 128)
+    assert out.dtype == torch.bfloat16
+
+
+@pytest.mark.cpu_only
+def test_adaln_gate_res_norm_mod_can_use_rejects_cpu_tensor() -> None:
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.adaln import (
+        gate_res_norm_mod as h3_gate_res_norm_mod,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.adaln import (
+        norm_mod as h3_norm_mod,
+    )
+
+    cpu_bf16 = torch.zeros((1, 4, 128), dtype=torch.bfloat16)
+    norm_weight = torch.ones((128,), dtype=torch.bfloat16)
+    assert not h3_gate_res_norm_mod.can_use(enabled=True, hidden_states=cpu_bf16)
+    assert not h3_norm_mod.can_use(enabled=True, hidden_states=cpu_bf16, norm_weight=norm_weight)
+
+
+@pytest.mark.cpu_only
+def test_gated_mlp_caches_sm_version_in_init_for_fp8_block_swiglu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_cpu_ops(monkeypatch)
+    from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
+        linear_strategies as h3_linear_strategies,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
+        mlp as h3_mlp_mod,
+    )
+    from tensorrt_llm.models.modeling_utils import QuantConfig
+    from tensorrt_llm.quantization.mode import QuantAlgo
+
+    cfg = DiffusionModelConfig(
+        quant_config=QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES),
+    )
+
+    def _build_mlp(sm_version: int) -> mlp_module.GatedMLP:
+        monkeypatch.setattr(h3_linear_strategies, "_cuda_sm_version", lambda: sm_version)
+        monkeypatch.setattr(h3_mlp_mod, "get_sm_version", lambda: sm_version)
+        mlp = h3_mlp_mod.GatedMLP(
+            hidden_size=128,
+            intermediate_size=128,
+            bias=False,
+            dtype=torch.bfloat16,
+            config=cfg,
+        )
+        assert mlp.down_proj.has_fp8_block_scales
+        assert mlp.down_proj.packed_sm100
+        monkeypatch.setattr(
+            mlp.gate_up_proj,
+            "forward",
+            lambda inp: torch.zeros((*inp.shape[:-1], 256), dtype=inp.dtype),
+        )
+        monkeypatch.setattr(
+            mlp.down_proj,
+            "forward",
+            lambda inp: torch.zeros((*inp.shape[:-1], 128), dtype=torch.bfloat16),
+        )
+        return mlp
+
+    mlp_sm100 = _build_mlp(100)
+    mlp_sm107 = _build_mlp(107)
+
+    block_fp8_calls = 0
+
+    def _record_swiglu_block_fp8(inp: torch.Tensor) -> torch.Tensor:
+        nonlocal block_fp8_calls
+        block_fp8_calls += 1
+        return torch.zeros((inp.shape[0], 128), dtype=torch.bfloat16)
+
+    monkeypatch.setattr(h3_mlp_mod, "swiglu_block_fp8", _record_swiglu_block_fp8)
+    monkeypatch.setattr(
+        h3_mlp_mod,
+        "get_sm_version",
+        lambda: pytest.fail("get_sm_version must not be queried in forward()"),
+    )
+
+    x = torch.zeros((1, 4, 128), dtype=torch.bfloat16)
+    out_sm100 = mlp_sm100(x)
+    assert out_sm100.shape == (1, 4, 128)
+    assert block_fp8_calls == 1
+
+    out_sm107 = mlp_sm107(x)
+    assert out_sm107.shape == (1, 4, 128)
+    assert block_fp8_calls == 1

@@ -92,15 +92,18 @@ def _require_attention_backend(backend: str) -> None:
 try:
     import nvtx
 
+    range_start = getattr(nvtx, "range_start", None)
+    range_end = getattr(nvtx, "range_end", None)
     NVTX_AVAILABLE = True
     if hasattr(nvtx, "annotate"):
         NVTX_METHOD = "annotate"
-    elif hasattr(nvtx, "range_start") and hasattr(nvtx, "range_end"):
+    elif callable(range_start) and callable(range_end):
         NVTX_METHOD = "range"
     else:
         NVTX_METHOD = None
         NVTX_AVAILABLE = False
 except ImportError:
+    range_start = range_end = None
     NVTX_AVAILABLE = False
     NVTX_METHOD = None
 
@@ -159,12 +162,12 @@ def nvtx_range(name: str):
         if NVTX_METHOD == "annotate":
             with nvtx.annotate(name):
                 yield
-        elif NVTX_METHOD == "range":
-            range_id = nvtx.range_start(name)
+        elif range_start is not None and range_end is not None:
+            range_id = range_start(name)
             try:
                 yield
             finally:
-                nvtx.range_end(range_id)
+                range_end(range_id)
         else:
             yield
     else:
