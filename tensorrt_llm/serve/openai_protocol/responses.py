@@ -277,8 +277,7 @@ class ResponsesRequest(OpenAIBaseModel):
 
     # doc: end-responses-extra-params
     _resolved_thinking: Optional[bool] = PrivateAttr(default=None)
-    # The turn's history: the previous response's messages, and this input
-    # when the request renders it.
+    # The turn's history: the previous response's messages and this input.
     # A non-streamed response stores it once generation returns a result, also
     # a cancelled or timed-out one. A request refused before then stores
     # nothing, and so does a streamed one.

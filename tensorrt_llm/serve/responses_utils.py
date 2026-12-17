@@ -1696,9 +1696,16 @@ async def request_preprocess(
     if pretokenized is not None:
         input_tokens = pretokenized
         if enable_store and request.store:
-            # Nothing is rendered, so the turn keeps the stored history it
-            # continues, and its answer extends that.
-            request._messages_to_store = list(prev_msgs)
+            # The history is built as a rendered turn builds it; only the
+            # prompt tokens come from the context worker.
+            if use_harmony:
+                request._messages_to_store = _harmony_messages_to_store(
+                    _construct_harmony_messages(request,
+                                                prev_response,
+                                                prev_msgs=prev_msgs))
+            else:
+                request._messages_to_store = chat_messages_from_responses_input(
+                    request, prev_msgs)
     elif use_harmony:
         input_tokens = await _create_input_tokens_harmony(
             request=request,
