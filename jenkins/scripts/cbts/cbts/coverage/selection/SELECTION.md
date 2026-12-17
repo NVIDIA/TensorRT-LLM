@@ -134,6 +134,11 @@ It also keeps all CPU tests and package sanity.
 Each source needs coverage from the file or a direct importer. A new module can use its original forwarding module.
 Unknown import effects, global pytest hooks, and test helpers without a selectable test path still require a full run.
 
+A cached function can become a wrapper that forwards cache methods to its local delegate.
+The selector verifies the same standard `functools.cache` or `functools.lru_cache` decorator and a direct return call.
+It accepts only matching `cache_clear`, `cache_info`, and `cache_parameters` assignments.
+It follows helpers that import the wrapper module. For production importers, it keeps whole-file coverage and direct tests.
+
 The selector compares every function declaration in both images, including repeated names.
 Signature, decorator, and body changes retain runtime hits. Moving code between methods keeps tests for both methods.
 For supported bindings, the selector combines import targets, local consumers, and registered unit and integration tests.

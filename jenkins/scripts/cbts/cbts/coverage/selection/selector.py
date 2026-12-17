@@ -186,6 +186,7 @@ class CoverageSelector:
         self._zero_touch_files.clear()
         self._helper_importers.clear()
         self._expanded_import_files.clear()
+        cache_files: set[str] = set()
         images: dict[str, tuple[str, str]] = {}
         reasons: dict[str, str] = {}
         for path in residual_files:
@@ -273,6 +274,8 @@ class CoverageSelector:
             ):
                 # A forwarding module can already have a bound under the normal rules.
                 images[path] = (previous, source)
+            if allow_sanity and phases.forwards_cache_methods:
+                cache_files.add(path)
             if allow_sanity and (phases.changed_signature or path in self._zero_touch_files):
                 self._sanity_fallbacks.add(path)
             pytest_reason = self._pytest_impact.shared_state_reason(
@@ -355,12 +358,14 @@ class CoverageSelector:
                     no_data.add(f"{cf}::{qualname}")
                     if bounded:
                         caller_bounded.add(f"{cf}::{qualname}")
-        if reasons:
-            expanded = expanded_import_files(images)
+        if reasons or cache_files:
+            expanded = expanded_import_files(images) if reasons else {}
+            expanded.update(dict.fromkeys(cache_files, "cache method forwarding"))
             for path, why in reasons.items():
                 if path not in expanded:
                     return impacted, sorted(no_data), sorted(caller_bounded), no_diff, why
             paths = set(expanded)
+            cache_importers: set[str] = set()
             consumers: set[str] = set()
             refs = self._pytest_impact.references
             for path in expanded:
@@ -375,8 +380,14 @@ class CoverageSelector:
                     why = reasons.get(path, f"no file or importer coverage: {path}")
                     return impacted, sorted(no_data), sorted(caller_bounded), no_diff, why
                 impacted.update(hits)
-                paths.update(sources)
+                if path in cache_files:
+                    # Cache controls preserve the wrapper API. Keep importer hits and
+                    # their tests without treating their helpers as changed bindings.
+                    cache_importers.update(sources)
+                else:
+                    paths.update(sources)
             consumers.update(refs.test_importers(paths, include_helpers=True))
+            consumers.update(refs.test_importers(cache_importers - paths))
             self._helper_importers.update(
                 self._pytest_impact.test_consumers(consumers, require_tests=True)
             )
