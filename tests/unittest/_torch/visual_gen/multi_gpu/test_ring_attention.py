@@ -152,30 +152,10 @@ def _seq_shard_bounds(rank: int, world_size: int, seq_full: int) -> Tuple[int, i
 # =============================================================================
 
 
-def _logic_ring_forward(rank, world_size):
-    """Ring CP size ``world_size``: output shape [B, S/P, H, D], finite values."""
-    ring_size, ulysses_size = world_size, 1
-    assert dist.get_world_size() == ring_size * ulysses_size
-
-    batch, seq_per_rank, num_heads, head_dim = 2, 8, 8, 64
-    device = torch.device(f"cuda:{rank}" if torch.cuda.is_available() else "cpu")
-
-    ring_pg, _ = _cp_ulysses_mesh_groups(ring_size, ulysses_size)
-    inner = _LSEVanillaAttention(num_heads=num_heads, head_dim=head_dim)
-    attn = RingAttention(inner, ring_pg)
-
-    q = torch.randn(batch, seq_per_rank, num_heads, head_dim, device=device)
-    k = torch.randn(batch, seq_per_rank, num_heads, head_dim, device=device)
-    v = torch.randn(batch, seq_per_rank, num_heads, head_dim, device=device)
-
-    output = attn(q, k, v, batch_size=batch)
-    assert output.shape == q.shape, f"Rank {rank}: expected {q.shape}, got {output.shape}"
-    assert torch.isfinite(output).all(), f"Rank {rank}: non-finite output"
-
-
 def _logic_ring_vs_standard(rank, world_size):
     """Ring output on each rank matches the corresponding SDPA sequence shard."""
     ring_size, ulysses_size = world_size, 1
+    assert dist.get_world_size() == ring_size * ulysses_size
     batch, num_heads, head_dim = 2, 8, 64
     seq_per_rank = 8
     seq_full = seq_per_rank * world_size
@@ -196,6 +176,11 @@ def _logic_ring_vs_standard(rank, world_size):
     inner = _LSEVanillaAttention(num_heads=num_heads, head_dim=head_dim)
     attn = RingAttention(inner, ring_pg)
     ring_out = attn(q_shard, k_shard, v_shard, batch_size=batch)
+
+    assert ring_out.shape == q_shard.shape, (
+        f"Rank {rank}: expected {q_shard.shape}, got {ring_out.shape}"
+    )
+    assert torch.isfinite(ring_out).all(), f"Rank {rank}: non-finite output"
 
     scale = 1.0 / math.sqrt(head_dim)
     q_std = q_full.transpose(1, 2).float()
@@ -440,9 +425,6 @@ def _logic_ring_init_guard_no_lse(rank, world_size):
 
 class TestRingAttention:
     """Ring CP only (``ulysses_size=1``), mesh ``cp = world_size``."""
-
-    def test_ring_forward(self):
-        run_test_in_distributed(world_size=4, test_fn=_logic_ring_forward, use_cuda=True)
 
     def test_ring_vs_standard_attention(self):
         run_test_in_distributed(world_size=4, test_fn=_logic_ring_vs_standard, use_cuda=True)

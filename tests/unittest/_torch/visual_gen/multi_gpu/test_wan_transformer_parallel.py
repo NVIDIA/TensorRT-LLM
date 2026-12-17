@@ -16,8 +16,7 @@
 
 Compares distributed WanTransformer3DModel forward passes against a single-GPU
 reference using the same input and randomly-initialized (stabilized) weights —
-no real checkpoint is loaded. Also includes a forward-only distributed sanity
-test.
+no real checkpoint is loaded.
 
 Run with:
     pytest tests/unittest/_torch/visual_gen/multi_gpu/test_wan_transformer_parallel.py -v -s
@@ -298,6 +297,11 @@ def _logic_wan_transformer_parallel_vs_single_gpu(
             encoder_hidden_states=encoder_hidden_states,
         )
 
+    assert dist_output.shape == (B, C, T, H, W), (
+        f"[{label}] Rank {rank}: expected shape {(B, C, T, H, W)}, got {tuple(dist_output.shape)}"
+    )
+    assert torch.isfinite(dist_output).all(), f"[{label}] Rank {rank}: non-finite output"
+
     abs_diff = (dist_output.float() - ref_output.float()).abs()
     max_abs_diff = abs_diff.max().item()
     mean_abs_diff = abs_diff.mean().item()
@@ -317,49 +321,6 @@ def _logic_wan_transformer_parallel_vs_single_gpu(
     )
 
     _free(ref_model, dist_model, ref_output, dist_output)
-
-
-def _logic_wan_transformer_parallel_forward_sanity(
-    rank: int,
-    world_size: int,
-    *,
-    parallel_cfg_kwargs: dict,
-    label: str,
-):
-    """Distributed forward sanity: shape + finite checks only."""
-    from tensorrt_llm._torch.visual_gen.models.wan.transformer_wan import WanTransformer3DModel
-
-    device = torch.device(f"cuda:{rank}")
-    dtype = torch.bfloat16
-
-    pretrained_cfg = _WAN_TEST_CONFIG
-    B, C, T, H, W = (1, int(pretrained_cfg["in_channels"]), _VIDEO_T, _VIDEO_H, _VIDEO_W)
-    text_dim = int(pretrained_cfg["text_dim"])
-
-    torch.manual_seed(SEED_WEIGHTS)
-    config = _make_model_config(pretrained_cfg, backend="FA4", **parallel_cfg_kwargs)
-    model = WanTransformer3DModel(config).to(device).to(dtype)
-    _stabilize_model_weights(model)
-
-    torch.manual_seed(SEED_INPUT)
-    hidden_states = torch.randn((B, C, T, H, W), device=device, dtype=dtype) * 0.1
-    encoder_hidden_states = torch.randn(B, _TEXT_SEQ, text_dim, device=device, dtype=dtype) * 0.1
-    timestep = torch.tensor([_TIMESTEP], device=device, dtype=dtype)
-
-    with torch.no_grad():
-        output = model(
-            hidden_states=hidden_states,
-            timestep=timestep,
-            encoder_hidden_states=encoder_hidden_states,
-        )
-
-    assert output.shape == (B, C, T, H, W), (
-        f"[{label}] Rank {rank}: expected shape {(B, C, T, H, W)}, got {tuple(output.shape)}"
-    )
-    assert not torch.isnan(output).any(), f"[{label}] Rank {rank}: NaN in output"
-    assert not torch.isinf(output).any(), f"[{label}] Rank {rank}: Inf in output"
-
-    _free(model, output)
 
 
 # =============================================================================
@@ -389,15 +350,6 @@ class TestWanTransformerParallel:
             test_fn=_logic_wan_transformer_parallel_vs_single_gpu,
             parallel_cfg_kwargs=parallel_cfg_kwargs,
             label=label,
-        )
-
-    def test_parallel_attn2d_2x2_forward_sanity_4gpu(self):
-        self._require_flash_attn4()
-        run_test_in_distributed(
-            world_size=4,
-            test_fn=_logic_wan_transformer_parallel_forward_sanity,
-            parallel_cfg_kwargs=dict(dit_attn2d_row_size=2, dit_attn2d_col_size=2),
-            label="attn2d(2x2)-forward-sanity",
         )
 
     def test_parallel_attn2d_2x2_vs_single_gpu_4gpu(self):

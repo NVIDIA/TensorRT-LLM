@@ -260,7 +260,7 @@ l0_cpu:
   - unittest/utils/test_confidential_compute.py
   - unittest/utils/test_llm_data.py
   - unittest/utils/test_frame_stack_reserve.py
-  - unittest/visual_gen/test_output.py
+  - unittest/visual_gen/ --ignore=unittest/visual_gen/test_executor_shared_tensor_ipc.py --ignore=unittest/visual_gen/test_media_encoding.py
 - condition:
     ranges:
       system_gpu_count:
