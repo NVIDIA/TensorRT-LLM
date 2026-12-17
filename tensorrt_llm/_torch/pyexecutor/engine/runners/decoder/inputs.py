@@ -3619,9 +3619,12 @@ class DecoderInputPreparer:
     def _attach_prompt_embeds(
         self, host: HostInputs, inputs: dict[str, Any], spec_metadata: SpecMetadata | None
     ) -> None:
-        """Ship this pass's prompt-embedding rows: the target's as ``inputs["prompt_embeds_overlay"]``,
-        the step-0 drafter's as ``spec_metadata.prompt_embeds_draft_rows`` (None when the pass
-        has none, so rows of an earlier pass are never reused)."""
+        """Ship this pass's prompt-embedding rows.
+
+        The target's rows go to ``inputs["prompt_embeds_overlay"]``, the step-0 drafter's to
+        ``spec_metadata.prompt_embeds_draft_rows``. The latter is None when the pass has none,
+        so rows of an earlier pass are never reused.
+        """
         if self._drafter_takes_prompt_embeds and spec_metadata is not None:
             spec_metadata.prompt_embeds_draft_rows = None
         # Only the first pipeline stage applies the overlay; prompt_embeds with

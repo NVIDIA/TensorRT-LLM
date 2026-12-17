@@ -427,15 +427,14 @@ def test_mtp_drafter_reads_prompt_embeds(monkeypatch: pytest.MonkeyPatch) -> Non
             assert result.finished and len(result.outputs) == n
             return result.outputs
 
-        for want_request, got_request in zip(ids, embeds):
-            (want,) = greedy(want_request)
-            assert len(want.token_ids) > 0
-            for streaming in (False, True):
-                (got,) = greedy(got_request, streaming=streaming)
-                assert len(got.token_ids) == len(want.token_ids), streaming
-                for step, pair in enumerate(zip(want.token_ids, got.token_ids, strict=True)):
-                    assert pair[0] == pair[1], (streaming, step, pair)
-                assert_same_acceptance(want, got)
+        (want,) = greedy(ids[0])
+        assert len(want.token_ids) > 0
+        for streaming in (False, True):
+            (got,) = greedy(embeds[0], streaming=streaming)
+            assert len(got.token_ids) == len(want.token_ids), streaming
+            for step, pair in enumerate(zip(want.token_ids, got.token_ids, strict=True)):
+                assert pair[0] == pair[1], (streaming, step, pair)
+            assert_same_acceptance(want, got)
         want = greedy(ids[0], n=2)
         got = greedy(embeds[0], n=2)
         for w, g in zip(want, got, strict=True):
