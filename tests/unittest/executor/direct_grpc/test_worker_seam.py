@@ -606,7 +606,8 @@ def test_step_batch_suppresses_post_final_and_aborts_non_final_decode_error(
         bad_non_final, files2 = _exporting_rsp(c2, final=False, corrupt_bytes=True)
         extra_after_err, files3 = _exporting_rsp(c2, [3], final=True)
         assert all(p.exists() for p in files1 | files2 | files3)
-        w.deliver([_rsp(c1, [1], final=True), extra_final, bad_non_final, extra_after_err])
+        a._on_step_batch([_rsp(c1, [1], final=True), extra_final])
+        w.deliver([bad_non_final, extra_after_err])
         del extra_final, bad_non_final, extra_after_err
         gc.collect()
         assert not any(p.exists() for p in files1 | files2 | files3)
