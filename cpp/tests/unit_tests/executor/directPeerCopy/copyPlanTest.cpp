@@ -86,27 +86,22 @@ TEST(DirectPeerCopyPlanTest, AutoChoosesByAverageCoalescedSegment)
     EXPECT_EQ(chooseCopyPath(DirectPeerCopyMethod::kSM_KERNEL, threshold, {}), CopyPath::kCopyEngine);
 }
 
-TEST(DirectPeerCopyPlanTest, KernelPlansSplitSegmentsIntoUnits)
+TEST(DirectPeerCopyPlanTest, KernelPlanSplitsSegmentsIntoUnits)
 {
     CopySegments segments;
     segments.srcs = {0x1000, 0x100};
     segments.dsts = {0x8000, 0x200};
     segments.sizes = {2 * kCopyKernelMaxUnitBytes + 48, 8};
-    auto const plans = buildKernelPlans(segments);
-    ASSERT_EQ(plans.size(), 1U);
-    auto const& plan = plans[0];
-    ASSERT_EQ(plan.units, 4U);
+    auto const plan = buildKernelPlan(segments);
+    ASSERT_EQ(plan.sizes.size(), 4U);
     EXPECT_EQ(plan.sizes[0], kCopyKernelMaxUnitBytes);
     EXPECT_EQ(plan.srcs[1], 0x1000U + kCopyKernelMaxUnitBytes);
     EXPECT_EQ(plan.dsts[2], 0x8000U + 2 * kCopyKernelMaxUnitBytes);
     EXPECT_EQ(plan.sizes[2], 48U);
     EXPECT_EQ(plan.sizes[3], 8U);
 
-    // A plan holds at most kKernelPlanUnits units; the next launch takes the rest.
-    auto const many = buildKernelPlans(segmentsOf({std::size_t{kKernelPlanUnits + 1} * kCopyKernelMaxUnitBytes}));
-    ASSERT_EQ(many.size(), 2U);
-    EXPECT_EQ(many[0].units, kKernelPlanUnits);
-    EXPECT_EQ(many[1].units, 1U);
+    // One plan, and so one launch, holds every unit of a request.
+    EXPECT_EQ(buildKernelPlan(segmentsOf({std::size_t{5000} * kCopyKernelMaxUnitBytes})).sizes.size(), 5000U);
 }
 
 TEST(DirectPeerCopyPlanTest, KernelCtasFollowUnitsAndBound)

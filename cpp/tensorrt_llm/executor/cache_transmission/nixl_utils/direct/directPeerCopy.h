@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include "tensorrt_llm/executor/cache_transmission/nixl_utils/direct/copyKernel.h"
 #include "tensorrt_llm/executor/cache_transmission/nixl_utils/direct/exportBlob.h"
 #include "tensorrt_llm/executor/transferAgent.h"
 
@@ -114,8 +115,8 @@ public:
 
 private:
     //! Stream 0 runs every SM kernel of this transport, so sm_kernel_max_ctas bounds the CTAs of this agent at any
-    //! time. Streams 1 and 2 run the copy engine.
-    static constexpr std::size_t kStreams = 3;
+    //! time. Stream 1 uploads the plans of the SM kernel. Streams 2 and 3 run the copy engine.
+    static constexpr std::size_t kStreams = 4;
 
     //! A VRAM region registered with the agent: a copy source, and its export when it has one.
     struct LocalRegion
@@ -184,7 +185,8 @@ private:
     };
 
     DirectPeerCopy(DirectPeerCopyConfig const& config, std::string agentName, int deviceId, std::string pciBusId,
-        std::shared_ptr<CUctx_st> context, std::array<CUstream, kStreams> streams, CUfunction copyKernel);
+        std::shared_ptr<CUctx_st> context, std::array<CUstream, kStreams> streams, CopyKernel copyKernel,
+        CUmemoryPool planPool);
 
     //! Why a write to `peer` (nullptr: an unknown peer) cannot go direct now, or nullptr when it can.
     [[nodiscard]] char const* peerRejectReasonLocked(Peer const* peer) const;
@@ -221,7 +223,9 @@ private:
     //! The primary context of the device, retained while this object or one of its statuses lives.
     std::shared_ptr<CUctx_st> const mContext;
     std::array<CUstream, kStreams> const mStreams;
-    CUfunction const mCopyKernel;
+    CopyKernel const mCopyKernel;
+    //! The plan buffers of the SM kernel. Stream order makes their reuse safe.
+    CUmemoryPool const mPlanPool;
     std::atomic<std::size_t> mNextCopyEngineStream{0};
 
     //! Guards the local regions, the peers and the handle server. trySubmit holds it shared.

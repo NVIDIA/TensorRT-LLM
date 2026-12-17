@@ -38,8 +38,6 @@ constexpr std::uint32_t kCopyKernelThreads = 512;
 constexpr std::uint32_t kCopyKernelUnitsPerCta = kCopyKernelThreads / 32;
 //! Largest plan unit. Small units keep the warps evenly loaded when segment sizes differ.
 constexpr std::uint32_t kCopyKernelMaxUnitBytes = 32U << 10;
-//! Units of one launch. The plan is the kernel parameter, which can hold at most 32,764 bytes.
-constexpr std::uint32_t kKernelPlanUnits = 1536;
 
 //! One descriptor of a request, with local addresses. Pieces merge only in one source region and one destination
 //! region.
@@ -77,30 +75,52 @@ enum class CopyPath
 [[nodiscard]] CopyPath chooseCopyPath(
     DirectPeerCopyMethod method, std::uint64_t copyEngineMinBytes, CopySegments const& segments);
 
-//! The units of one kernel launch: unit i copies sizes[i] bytes from srcs[i] to dsts[i].
+//! The units of one request: unit i copies sizes[i] bytes from srcs[i] to dsts[i]. One kernel launch copies all of
+//! them.
 struct KernelPlan
 {
-    std::uint64_t srcs[kKernelPlanUnits];
-    std::uint64_t dsts[kKernelPlanUnits];
-    std::uint32_t sizes[kKernelPlanUnits];
-    std::uint32_t units;
+    std::vector<std::uint64_t> srcs;
+    std::vector<std::uint64_t> dsts;
+    std::vector<std::uint64_t> sizes;
 };
 
-static_assert(sizeof(KernelPlan) <= 32764, "the kernel parameters exceed the CUDA limit");
-
-//! Split every copy into units of at most kCopyKernelMaxUnitBytes, with at most kKernelPlanUnits units per plan.
-[[nodiscard]] std::vector<KernelPlan> buildKernelPlans(CopySegments const& segments);
+//! Split every copy into units of at most kCopyKernelMaxUnitBytes.
+[[nodiscard]] KernelPlan buildKernelPlan(CopySegments const& segments);
 
 //! CTAs for `units` plan units: one per kCopyKernelUnitsPerCta units, at most `maxCtas`, at least 1.
 [[nodiscard]] std::uint32_t kernelCtas(std::uint32_t units, std::uint32_t maxCtas) noexcept;
 
-//! The copy kernel as a driver function. Get it once, with the context current: the lookup can load the module, which
-//! a CUDA graph capture on another thread refuses.
-[[nodiscard]] cudaError_t getCopyKernel(CUfunction* function);
+//! The copy kernel as a driver function, with the dynamic shared memory of each launch.
+struct CopyKernel
+{
+    CUfunction function{nullptr};
+    //! More than a third of the shared memory of an SM, which the kernel does not use. Thus at most two CTAs of the
+    //! kernel share an SM, and the CTAs spread over more SMs when compute kernels hold most of them.
+    std::uint32_t sharedBytes{0};
+};
 
-//! Launch the copy kernel `function` on `plan`. A unit whose source, destination and size are 16-byte aligned is
-//! copied with 16-byte streaming loads; any other unit is copied byte by byte.
-[[nodiscard]] CUresult launchCopyKernel(
-    CUfunction function, KernelPlan const& plan, std::uint32_t maxCtas, CUstream stream) noexcept;
+//! Get the copy kernel for `device`. Get it once, with the context current: the lookup can load the module, which a
+//! CUDA graph capture on another thread refuses.
+[[nodiscard]] CUresult getCopyKernel(CUdevice device, CopyKernel* kernel);
+
+//! A memory pool on `device` for the plan buffers of the copy kernel. Freed buffers stay in the pool for later plans.
+[[nodiscard]] CUresult createPlanPool(CUdevice device, CUmemoryPool* pool);
+
+//! The result of enqueueCopyKernel.
+struct KernelLaunch
+{
+    CUresult result{CUDA_SUCCESS};
+    //! The first call that failed, or nullptr.
+    char const* failedCall{nullptr};
+    //! The copy kernel is on the stream. Until then, the calls wrote only the plan buffer.
+    bool launched{false};
+};
+
+//! Copy `plan` with one launch of `kernel` on `stream`. Take a plan buffer from `pool` and upload the plan on
+//! `uploadStream`, so that the upload overlaps the earlier copies on `stream`. Then, on `stream`, launch the kernel
+//! after the upload and give the buffer back. A unit whose source, destination and size are 16-byte aligned is copied
+//! with 16-byte streaming loads; any other unit is copied byte by byte. `plan` must have at least one unit.
+[[nodiscard]] KernelLaunch enqueueCopyKernel(CopyKernel const& kernel, CUmemoryPool pool, KernelPlan const& plan,
+    std::uint32_t maxCtas, CUstream uploadStream, CUstream stream) noexcept;
 
 } // namespace tensorrt_llm::executor::kv_cache::direct

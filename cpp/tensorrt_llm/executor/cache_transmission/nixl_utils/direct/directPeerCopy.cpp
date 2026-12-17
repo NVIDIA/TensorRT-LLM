@@ -300,9 +300,12 @@ std::unique_ptr<DirectPeerCopy> DirectPeerCopy::create(
     std::array<char, 32> busId{};
     result
         = result == CUDA_SUCCESS ? cuDeviceGetPCIBusId(busId.data(), static_cast<int>(busId.size()), device) : result;
-    CUfunction kernel = nullptr;
+    CUmemoryPool planPool = nullptr;
+    result = result == CUDA_SUCCESS ? createPlanPool(device, &planPool) : result;
+    CopyKernel kernel;
     // Here and not at the first launch: the lookup can load the module, which a graph capture refuses.
-    if (result == CUDA_SUCCESS && getCopyKernel(&kernel) == cudaSuccess)
+    result = result == CUDA_SUCCESS ? getCopyKernel(device, &kernel) : result;
+    if (result == CUDA_SUCCESS)
     {
         char const* const methods[] = {"auto", "copy_engine", "sm_kernel"};
         TLLM_LOG_INFO(
@@ -312,7 +315,11 @@ std::unique_ptr<DirectPeerCopy> DirectPeerCopy::create(
             static_cast<unsigned long long>(config.copyEngineMinBytes), config.smKernelMaxCtas,
             config.idleUnmapTimeoutS);
         return std::unique_ptr<DirectPeerCopy>(new DirectPeerCopy(
-            config, std::move(agentName), deviceId, busId.data(), std::move(retained), streams, kernel));
+            config, std::move(agentName), deviceId, busId.data(), std::move(retained), streams, kernel, planPool));
+    }
+    if (planPool != nullptr)
+    {
+        (void) cuMemPoolDestroy(planPool);
     }
     for (CUstream stream : streams)
     {
@@ -321,12 +328,12 @@ std::unique_ptr<DirectPeerCopy> DirectPeerCopy::create(
             (void) cuStreamDestroy(stream);
         }
     }
-    return unavailable(result == CUDA_SUCCESS ? "getting the SM copy kernel failed" : errorName(result));
+    return unavailable(errorName(result));
 }
 
 DirectPeerCopy::DirectPeerCopy(DirectPeerCopyConfig const& config, std::string agentName, int deviceId,
     std::string pciBusId, std::shared_ptr<CUctx_st> context, std::array<CUstream, kStreams> streams,
-    CUfunction copyKernel)
+    CopyKernel copyKernel, CUmemoryPool planPool)
     : mConfig{config}
     , mAgentName{std::move(agentName)}
     , mDeviceId{deviceId}
@@ -335,6 +342,7 @@ DirectPeerCopy::DirectPeerCopy(DirectPeerCopyConfig const& config, std::string a
     , mContext{std::move(context)}
     , mStreams{streams}
     , mCopyKernel{copyKernel}
+    , mPlanPool{planPool}
 {
     mWorker = std::thread([this] { runWorker(); });
 }
@@ -348,6 +356,7 @@ DirectPeerCopy::~DirectPeerCopy()
         {
             (void) cuStreamDestroy(stream);
         }
+        (void) cuMemPoolDestroy(mPlanPool);
         return;
     }
     {
@@ -356,7 +365,7 @@ DirectPeerCopy::~DirectPeerCopy()
     }
     mWorkerCv.notify_one();
     mWorker.join();
-    // A copy may still use the streams, so the context stays retained.
+    // A copy may still use the streams and the plan pool, so the context stays retained.
     static_cast<void>(new std::shared_ptr<CUctx_st>(mContext));
 }
 
@@ -723,7 +732,7 @@ DirectPeerCopy::Submission DirectPeerCopy::submitLocked(TransferRequest const& r
         static_cast<unsigned long long>(bytes));
 
     // Every step that allocates or can fail without an effect comes before the first stream operation.
-    auto const plans = kernel ? buildKernelPlans(segments) : std::vector<KernelPlan>{};
+    auto const plan = kernel ? buildKernelPlan(segments) : KernelPlan{};
     auto status = std::make_unique<DirectStatus>(
         mContext, peer.writeFailed, "DirectPeerCopy(" + mAgentName + "): a direct write to " + request.getRemoteName());
     ScopedContext scope(mContext.get());
@@ -732,23 +741,27 @@ DirectPeerCopy::Submission DirectPeerCopy::submitLocked(TransferRequest const& r
     {
         return {nullptr, "enqueue_failed"};
     }
-    CUstream const stream = kernel ? mStreams[0] : mStreams[1 + mNextCopyEngineStream++ % (kStreams - 1)];
-    // The write falls back while nothing is enqueued: a failed kernel launch enqueues nothing. A failed
-    // cuMemcpyBatchAsync can have enqueued part of its batch, so from the first batch call on the status reports a
-    // failure, after the stream is proven done. Nothing below throws.
+    CUstream const stream = kernel ? mStreams[0] : mStreams[2 + mNextCopyEngineStream++ % (kStreams - 2)];
+    // The write falls back while nothing that writes the peer is enqueued. The plan upload writes only a buffer of this
+    // process, so a write whose kernel is not launched falls back. A failed cuMemcpyBatchAsync can have enqueued part
+    // of its batch, so from the first batch call on the status reports a failure, after the stream is proven done.
+    // Nothing below throws.
     char const* failedCall = nullptr;
     CUresult result = CUDA_SUCCESS;
-    for (std::size_t i = 0; i < plans.size() && failedCall == nullptr; ++i)
+    if (kernel)
     {
-        result = launchCopyKernel(mCopyKernel, plans[i], mConfig.smKernelMaxCtas, stream);
-        if (result != CUDA_SUCCESS && i == 0)
+        auto const launch
+            = enqueueCopyKernel(mCopyKernel, mPlanPool, plan, mConfig.smKernelMaxCtas, mStreams[1], stream);
+        if (!launch.launched)
         {
-            TLLM_LOG_DEBUG("DirectPeerCopy(%s): the first copy kernel launch to %s failed: %s", mAgentName.c_str(),
-                request.getRemoteName().c_str(), errorName(result).c_str());
+            TLLM_LOG_DEBUG("DirectPeerCopy(%s): the copy kernel to %s was not launched: %s failed with %s",
+                mAgentName.c_str(), request.getRemoteName().c_str(), launch.failedCall,
+                errorName(launch.result).c_str());
             (void) cuEventDestroy(event);
             return {nullptr, "enqueue_failed"};
         }
-        failedCall = result == CUDA_SUCCESS ? nullptr : "cuLaunchKernel";
+        failedCall = launch.failedCall;
+        result = launch.result;
     }
     CUmemcpyAttributes attributes{};
     attributes.srcAccessOrder = CU_MEMCPY_SRC_ACCESS_ORDER_STREAM;
