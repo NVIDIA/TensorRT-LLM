@@ -162,6 +162,56 @@ def _gate_columns(qkvz_width: int, value_heads: int, padded: bool) -> tuple[int,
     return b_col, a_col, a_col + _up(value_heads)
 
 
+def test_gdn_mtp_replay_history_capacity_boundary() -> None:
+    """Reject history storage that cannot hold the accepted window and active rows."""
+    from tensorrt_llm._torch.custom_ops.cute_dsl_gdn_mtp_replay import gdn_mtp_replay
+
+    width, channels = 3, 3 * DIM
+    raw_x = torch.zeros((1, width, channels), device="cuda", dtype=torch.bfloat16)
+    conv_weight = torch.zeros((channels, 4), device="cuda", dtype=torch.bfloat16)
+    conv_state = torch.zeros((1, channels, 3), device="cuda", dtype=torch.bfloat16)
+    gates = torch.zeros((width, 1), device="cuda", dtype=torch.bfloat16)
+    checkpoint = torch.zeros((1, 1, DIM, DIM), device="cuda", dtype=torch.bfloat16)
+    state_indices = torch.zeros(1, device="cuda", dtype=torch.int32)
+    is_dummy = torch.zeros(1, device="cuda", dtype=torch.bool)
+    history_len = torch.full((1,), WINDOW, device="cuda", dtype=torch.int32)
+    parameter = torch.zeros(1, device="cuda", dtype=torch.float32)
+    output = torch.full((1, width, 1, DIM), torch.nan, device="cuda", dtype=torch.bfloat16)
+    candidate_x = torch.full_like(raw_x, torch.nan)
+
+    def replay(history_capacity: int) -> None:
+        history_u = torch.zeros((1, history_capacity, 1, DIM), device="cuda", dtype=torch.bfloat16)
+        history_k = torch.zeros_like(history_u)
+        history_G = torch.zeros((1, 1, history_capacity), device="cuda", dtype=torch.float32)
+        gdn_mtp_replay(
+            raw_x,
+            conv_weight,
+            conv_state,
+            gates,
+            gates,
+            checkpoint,
+            state_indices,
+            is_dummy,
+            history_u,
+            history_k,
+            history_G,
+            history_len,
+            parameter,
+            parameter,
+            output,
+            candidate_x,
+            history_window=WINDOW,
+        )
+
+    with pytest.raises(
+        ValueError, match=r"history capacity is smaller than window \+ active width"
+    ):
+        replay(18)
+    replay(19)
+    torch.testing.assert_close(output, torch.zeros_like(output), rtol=0, atol=0)
+    torch.testing.assert_close(candidate_x, raw_x, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("layout", ["adjacent", "padded"])
 @pytest.mark.parametrize("width", [1, 3, 4, 8])
 @pytest.mark.parametrize("head_ratio", [2, 4, 8])
