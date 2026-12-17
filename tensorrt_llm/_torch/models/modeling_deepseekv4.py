@@ -59,6 +59,7 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 from ..attention.backends.interface import PositionalEmbeddingParams, RopeParams
 from ..attention.backends.sparse.deepseek_v4 import DeepseekV4TrtllmAttentionMetadata
 from ..attention.mla import MLA
+from ..autotuner import AutoTuner
 from ..custom_ops import router_logit_partials as router_partials
 from ..custom_ops.router_logit_partials import RouterLogitPartials
 from ..custom_ops.torch_custom_ops import router_gemm_autotuned
@@ -107,6 +108,7 @@ from ..utils import (
     Fp4QuantizedTensor,
     create_lm_head_tp_mapping,
     decode_stream_priority,
+    is_torch_compiling,
     replace_parameter_and_save_metadata,
 )
 from .modeling_speculative import SpecDecOneEngineForCausalLM
@@ -1923,6 +1925,7 @@ class DeepseekV4Gate(nn.Module):
         small_m_logit_partials: bool = False,
     ):
         super().__init__()
+        self.is_dspark_draft = False
         self.weight = nn.Parameter(
             torch.empty((num_experts, hidden_size), dtype=dtype), requires_grad=False
         )
@@ -2014,8 +2017,6 @@ class DeepseekV4Gate(nn.Module):
             and hidden_states.shape[0] >= 8192
             and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
         ):
-            from ..autotuner import AutoTuner
-
             if not AutoTuner.get().is_tuning_mode:
                 from ..moe.kernels.blackwell.dsv4_fused_router_quant import (
                     DeferredRouterGemm,
@@ -2024,6 +2025,23 @@ class DeepseekV4Gate(nn.Module):
 
                 if supports_fused_router_quant(hidden_states, self.weight):
                     return DeferredRouterGemm(hidden_states, self.weight)
+        if (
+            self.is_dspark_draft
+            and not self.is_hashed
+            and not partials
+            and IS_CUTLASS_DSL_AVAILABLE
+            and not is_torch_compiling()
+            # During tuning, all ranks must enter the router's tactic agreement
+            # even if only some ranks have rows in the DSpark range.
+            and not AutoTuner.get().is_tuning_mode
+        ):
+            from ..attention.kernels.blackwell.dspark.draft_glue_track2 import (
+                dspark_mid_router_gemm_fp32,
+            )
+
+            logits = dspark_mid_router_gemm_fp32(hidden_states, self.weight)
+            if logits is not None:
+                return logits
         return router_gemm_autotuned(hidden_states, self.weight)
 
     def load_weights(self, weights: List[Dict], allow_partial_loading: bool = False) -> None:

@@ -112,6 +112,8 @@ from ..modules.gated_mlp import GatedMLP
 from ..modules.linear import Linear, TensorParallelMode
 from ..modules.mhc.hyper_connection import HCHead
 from ..modules.mhc.mhc_lowm import (
+    MoeCombinePlane,
+    MoeSharedAdd,
     MoeUnfinalized,
     mhc_allreduce_post_collapse_norm,
     mhc_split_enabled,
@@ -1249,11 +1251,11 @@ class DSparkDeferredMoe(NamedTuple):
     """A draft stage's MoE output whose all-reduce and post-mapping the next boundary applies."""
 
     # [rows, hidden] this rank's MoE partial sum (routed + shared), or its rows before the sum
-    x: torch.Tensor | MoeUnfinalized
+    x: torch.Tensor | MoeUnfinalized | MoeSharedAdd | MoeCombinePlane
     post_mix: torch.Tensor  # the stage's FFN-boundary post gates
     comb_mix: torch.Tensor  # the stage's FFN-boundary comb mix
     coeff_event: Optional[torch.cuda.Event]  # set when the two above are computed on a side stream
-    allreduce: object  # LamportAllReduce of the TP group
+    allreduce: object | None  # None for a local attention-DP boundary
 
 
 def _dspark_tp_qkv(
@@ -1653,9 +1655,12 @@ class CompactTPArgmax:
         hidden = head.weight.shape[1]
         compiled = 0
         with torch.cuda.device(device):
+            high_batch = max_rows >= 256 and torch.cuda.get_device_capability(device) == (10, 3)
             if self._head_fp8 is not None:
                 _, values, swizzled = self._head_fp8
-                reps = mxfp8_argmax_bucket_rows(max_rows, vocab, add_base=True)
+                reps = mxfp8_argmax_bucket_rows(
+                    255 if high_batch else max_rows, vocab, add_base=True
+                )
                 if not reps:
                     return 0
                 key_buf = self._ensure_argmax_keys(max_rows, device)
@@ -1671,8 +1676,10 @@ class CompactTPArgmax:
                         act, act_scale, values, swizzled, bias_zero, valid_n=vocab, keys=key_buf
                     )
                     compiled += 1
-            else:
+            if self._head_fp8 is None or high_batch:
                 reps = bf16_argmax_bucket_rows(max_rows, vocab, add_base=True)
+                if self._head_fp8 is not None:
+                    reps = [rows for rows in reps if rows >= 256]
                 if not reps:
                     return 0
                 key_buf = self._ensure_argmax_keys(max_rows, device)
@@ -1838,7 +1845,10 @@ class CompactTPArgmax:
                             and self._argmax_keys.device == x2d.device
                             and self._argmax_keys.numel() >= batch
                         )
-                        if self._head_fp8 is not None:
+                        high_batch = batch >= 256 and torch.cuda.get_device_capability(
+                            x2d.device
+                        ) == (10, 3)
+                        if self._head_fp8 is not None and not high_batch:
                             if not capturing or (
                                 keys_ready
                                 and is_mxfp8_argmax_ready(batch, vocab, x2d.device, add_base=True)
@@ -3232,11 +3242,9 @@ class DSv4DSparkDraftModel(nn.Module):
             return model_config
         return model_config.copy_with(**changes)
 
-    @staticmethod
-    def _draft_load_balancer_config(model_config):
-        """The draft stages' own balancer config when the target learns its placement in warmup:
-        one slot per draft expert and no assignments, so the warmup learns a one-copy draft
-        placement. Else None: the draft shares the target's slots, which replicate its experts."""
+    @classmethod
+    def _draft_load_balancer_config(cls, model_config):
+        """Allocate independent draft slots only when warmup learns the placement."""
         lb_config = getattr(model_config, "moe_load_balancer", None)
         if lb_config is None or not _draft_learns_placement():
             return None
@@ -3245,15 +3253,17 @@ class DSv4DSparkDraftModel(nn.Module):
         if num_experts % ep_size:
             raise ValueError(
                 f"DSpark: the draft's {num_experts} experts must split evenly over EP{ep_size} "
-                "for its learned one-copy placement"
+                "for its learned placement"
             )
+        # Warmup can assign the extra slot on each rank to a frequently used draft expert.
+        draft_replicas = int(cls.uses_lagged_pre and ep_size > 1 and get_sm_version() == 103)
+        num_slots = num_experts + draft_replicas * ep_size
         draft_lb = lb_config.model_copy(
-            update={"num_slots": num_experts, "initial_global_assignments": None}
+            update={"num_slots": num_slots, "initial_global_assignments": None}
         )
         draft_lb.setup(ep_rank=int(model_config.mapping.moe_ep_rank), ep_size=ep_size)
         logger.info(
-            f"DSpark: draft MoE stages hold one slot per expert ({num_experts // ep_size} per "
-            "rank), placed by the warmup placement with the target's layers"
+            f"DSpark warmup places {num_experts} draft experts in {num_slots // ep_size} slots per rank"
         )
         return draft_lb
 
@@ -3666,7 +3676,9 @@ class DSv4DSparkDraftModel(nn.Module):
         ``deferred_in`` is the previous stage's un-reduced MoE output: the entry boundary then
         all-reduces it and applies its post-mapping to ``h`` in the same launch. ``defer_out``
         returns this stage's MoE output the same way (``(residual, ffn_pre, deferred)``) instead
-        of all-reducing and post-mapping it here; both need split boundaries.
+        of post-mapping it here. TP requires split boundaries. Attention DP can
+        defer the local post update to a split boundary, a single-pass boundary
+        or the final draft head.
 
         ``stage0``: stage 0's ``(q, draft_block, coeffs)`` from the stage-0 token table (``coeffs``
         None: computed here); ``main_kv_written``: see :meth:`forward_batched`.
@@ -3684,8 +3696,12 @@ class DSv4DSparkDraftModel(nn.Module):
         )
         attn_pre = ffn_pre = None
         attn_coeff_event = ffn_coeff_event = None
-        if (deferred_in is not None or defer_out) and not split:
-            raise ValueError("Deferred draft MoE boundaries require split mHC boundaries")
+        if (
+            (deferred_in is not None or defer_out)
+            and not split
+            and not self.model_config.mapping.enable_attention_dp
+        ):
+            raise ValueError("Deferred TP draft MoE boundaries require split mHC boundaries")
         if pre_mix is None:
             post_mix, comb_mix, layer_input = stage.hc_attn.pre_mapping(residual)
             layer_input = stage.input_layernorm(layer_input)  # [T, block, hidden]
@@ -3722,6 +3738,22 @@ class DSv4DSparkDraftModel(nn.Module):
             if deferred_in is not None:
                 residual = entry_residual.view(T, block, -1, hidden)
             layer_input = layer_input.view(T, block, hidden)
+        elif deferred_in is not None:
+            # A non-split boundary only accepts a dense previous output.
+            if deferred_in.coeff_event is not None:
+                torch.cuda.current_stream().wait_event(deferred_in.coeff_event)
+            prev = deferred_in.x
+            if not isinstance(prev, torch.Tensor):
+                prev = prev.finalize()
+            residual, attn_pre, post_mix, comb_mix, layer_input = stage.hc_attn.fused_hc_lagged(
+                prev.reshape(T, block, hidden),
+                residual,
+                deferred_in.post_mix,
+                deferred_in.comb_mix,
+                pre_mix,
+                norm_weight=stage.input_layernorm.weight,
+                norm_eps=stage.input_layernorm.variance_epsilon,
+            )
         else:
             attn_pre, post_mix, comb_mix, layer_input = stage.hc_attn.pre_mapping_lagged(
                 residual,
@@ -3879,7 +3911,8 @@ class DSv4DSparkDraftModel(nn.Module):
             not self.model_config.mapping.enable_attention_dp
             and self.model_config.mapping.tp_size > 1
         )
-        unfinalized = defer_out and _moe_finalizes_in_boundary(stage.mlp)
+        local_fold = defer_out and self.model_config.mapping.enable_attention_dp
+        unfinalized = defer_out and not local_fold and _moe_finalizes_in_boundary(stage.mlp)
         moe_out = stage.mlp(
             layer_input.reshape(num_tokens, hidden),
             input_ids=moe_input_ids,
@@ -3888,6 +3921,7 @@ class DSv4DSparkDraftModel(nn.Module):
                 enable_allreduce=moe_enable_allreduce and not defer_out
             ),
             do_finalize=not unfinalized,
+            **({"defer_moe_fold": True} if local_fold else {}),
         )
         if defer_out:
             if unfinalized:
@@ -3899,9 +3933,9 @@ class DSv4DSparkDraftModel(nn.Module):
                     scales=scales.view(num_tokens, -1),
                     perm=perm.view(num_tokens, -1),
                 )
-            else:
+            elif isinstance(moe_out, torch.Tensor):
                 moe_out = moe_out.reshape(num_tokens, hidden)
-            # The next boundary all-reduces and post-maps this partial in its own launch.
+            # The next boundary consumes the partial and the matching FFN coefficients.
             return (
                 residual,
                 ffn_pre,
@@ -4128,7 +4162,15 @@ class DSv4DSparkDraftModel(nn.Module):
                 )
                 stage0 = (q0, block0, coeffs)
             tp_step = self._tp_attention_step(rope_metadata, rope_table)
-        defer = self._fuses_moe_boundary(x.shape[0] * self.block_size) and not return_confidence
+        defer_stages = not return_confidence and self._fuses_moe_boundary(rows)
+        defer_head = defer_stages
+        if not return_confidence and self._fuses_local_moe_boundary(x, rows):
+            from ..kernels.blackwell.mhc.mhc_boundary import POST_UPDATE_MAX_TOKENS
+
+            # Above the single-pass limit a fused post update would change
+            # the next stage's coefficient reduction. The head has no such GEMM.
+            defer_stages = rows <= POST_UPDATE_MAX_TOKENS
+            defer_head = True
 
         ring_attention_metadata = (
             _dspark_ring_attention_metadata(
@@ -4140,6 +4182,7 @@ class DSv4DSparkDraftModel(nn.Module):
         h = x
         deferred = None
         for s, stage in enumerate(self.mtp_layers):
+            defer = defer_head if s == len(self.mtp_layers) - 1 else defer_stages
             stage_window = (
                 kv_pages[s][:, 0, 0] if kv_pages is not None else kv_windows[:, s]
             )  # [N, window_size, head_dim]
@@ -4189,6 +4232,26 @@ class DSv4DSparkDraftModel(nn.Module):
         tokens = self._compact_tp_argmax.next_new_tokens
         self._compact_tp_argmax.next_new_tokens = None
         return tokens
+
+    def _fuses_local_moe_boundary(self, x: torch.Tensor, rows: int) -> bool:
+        """Fold the V4.1 draft post update into the next stage or the final local norm."""
+        return (
+            self.uses_lagged_pre
+            and IS_CUTLASS_DSL_AVAILABLE
+            # The PyTorch fallback rounds to BF16 before multiplying the norm weight.
+            and IS_FLASHINFER_AVAILABLE
+            and x.is_cuda
+            and self.model_config.mapping.enable_attention_dp
+            and x.dtype == torch.bfloat16
+            and x.shape[-2:] == (4, 5120)
+            and 64 <= rows <= 1536
+            and torch.cuda.get_device_capability(x.device) == (10, 3)
+            and type(self.mtp_layers[-1].markov_head) in (type(None), VanillaMarkov)
+            and type(self.mtp_layers[-1].norm) is RMSNorm
+            and not self.mtp_layers[-1].norm.use_cuda_tile
+            and not self.mtp_layers[-1].norm.use_gemma
+            and self.mtp_layers[-1].norm.weight.dtype == torch.bfloat16
+        )
 
     def _fuses_moe_boundary(self, rows: int) -> bool:
         """Whether each draft MoE output is all-reduced and post-mapped by the next boundary.
@@ -4290,28 +4353,53 @@ class DSv4DSparkDraftModel(nn.Module):
         if deferred is not None:
             if (
                 pre_mix is None
-                or deferred.allreduce is None
+                or (
+                    deferred.allreduce is None and not self.model_config.mapping.enable_attention_dp
+                )
                 or return_confidence
                 or type(last.markov_head) not in (type(None), VanillaMarkov)
             ):
                 raise ValueError(
-                    "A deferred DSpark head needs the pre-mix, a TP all-reduce, no confidence "
+                    "A deferred DSpark head needs the pre-mix, a local or TP boundary, no confidence "
                     "scoring and a Markov head that ignores the hidden"
                 )
             if deferred.coeff_event is not None:
                 torch.cuda.current_stream().wait_event(deferred.coeff_event)
             *lead, hc, hidden = block_hidden.shape
-            rows = deferred.x.shape[0]
-            _, normalized = mhc_allreduce_post_collapse_norm(
-                deferred.x,
-                block_hidden.reshape(rows, hc, hidden),
-                deferred.post_mix,
-                deferred.comb_mix,
-                pre_mix,
-                last.norm.weight,
-                last.norm.variance_epsilon,
-                deferred.allreduce,
-            )
+            rows = block_hidden.numel() // (hc * hidden)
+            if deferred.allreduce is None:
+                from ..attention.kernels.blackwell.dspark.draft_glue_track2 import dspark_head_close
+                from ..modules.mhc.hyper_connection import _join_sinkhorn
+
+                _join_sinkhorn()
+                x = deferred.x
+                addend = None
+                if isinstance(x, MoeSharedAdd):
+                    x, addend = x.routed, x.shared
+                elif not isinstance(x, torch.Tensor):
+                    x = x.finalize()
+                normalized = dspark_head_close(
+                    x,
+                    block_hidden.reshape(rows, hc, hidden),
+                    deferred.post_mix,
+                    deferred.comb_mix,
+                    pre_mix,
+                    last.norm.weight,
+                    last.norm.variance_epsilon,
+                    addend=addend,
+                )
+            else:
+                assert isinstance(deferred.x, (torch.Tensor, MoeUnfinalized))
+                _, normalized = mhc_allreduce_post_collapse_norm(
+                    deferred.x,
+                    block_hidden.reshape(rows, hc, hidden),
+                    deferred.post_mix,
+                    deferred.comb_mix,
+                    pre_mix,
+                    last.norm.weight,
+                    last.norm.variance_epsilon,
+                    deferred.allreduce,
+                )
             h = normalized = normalized.view(*lead, hidden)
         elif self.uses_lagged_pre:
             if pre_mix is None:

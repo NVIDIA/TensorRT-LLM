@@ -327,6 +327,9 @@ class DSv41DSparkBlock(DSv4DSparkBlock, DeepseekV41DecoderLayer):
             block_size=block_size,
         )
         _enable_dspark_draft_moe(self.mlp.experts)
+        gate = getattr(self.mlp, "gate", None)
+        if gate is not None:
+            gate.is_dspark_draft = True
 
     @staticmethod
     def _capture_quant_config(model_config: ModelConfig) -> QuantConfig:
