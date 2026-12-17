@@ -531,24 +531,29 @@ public:
         nvlsHandle->size = size;
 
         CUmemGenericAllocationHandle allocationHandle{};
-        auto const allocationResult = cuMemCreate(&allocationHandle, size, &prop, 0);
+        auto allocationResult = cuMemCreate(&allocationHandle, size, &prop, 0);
         if (allocationResult == CUDA_SUCCESS)
         {
             nvlsHandle->uc_handle = allocationHandle;
+            CUdeviceptr address{};
+            allocationResult = cuMemAddressReserve(&address, size, granularity, 0U, 0);
+            if (allocationResult == CUDA_SUCCESS)
+            {
+                nvlsHandle->uc_va = address;
+                allocationResult = cuMemMap(address, size, 0, nvlsHandle->uc_handle, 0);
+                pending.unicastMapped = allocationResult == CUDA_SUCCESS;
+            }
         }
         if (rendezvous)
         {
-            // All ranks must agree before mapping or exporting memory. On failure,
-            // pending releases successful local allocations during stack unwinding.
+            // Agree on allocation and mapping before access setup or handle exchange.
+            // On failure, pending releases each rank's successful local resources.
             rendezvous->checkAllocationResult(allocationResult);
         }
         else
         {
             CUCHECK(allocationResult);
         }
-        CUCHECK(cuMemAddressReserve(&nvlsHandle->uc_va, size, granularity, 0U, 0));
-        CUCHECK(cuMemMap(nvlsHandle->uc_va, size, 0, nvlsHandle->uc_handle, 0));
-        pending.unicastMapped = true;
         CUCHECK(cuMemSetAccess(nvlsHandle->uc_va, size, &accessDesc, 1));
         nvlsHandle->uc_ptr = reinterpret_cast<uintptr_t>((void*) nvlsHandle->uc_va);
 
