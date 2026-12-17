@@ -3670,7 +3670,7 @@ def filterCbtsStageJobs(parallelJobsFiltered, testFilter) {
     def autoTriggerTags = cbts.scope == "coverage" ? (testFilter[(AUTO_TRIGGER_TAG_LIST)] ?: []) : []
     def filtered = parallelJobsFiltered.findAll { key, _ ->
         return isExtraStage(key, testFilter) || autoTriggerTags.any { key.contains(it) } || affectedSet.contains(key) ||
-               (cbts.sanity_required && key =~ /PackageSanityCheck/) ||
+               (cbts.sanity_required && key =~ /PackageSanityCheck|CPU-WheelRelease/) ||
                (cbts.enable_multi_gpu && key =~ /\d+_GPUs/)
     }
 
@@ -8024,7 +8024,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     postMergeJobs = parallelJobs.findAll {it.key.contains("Post-Merge")}
 
     // Start as a normal pre-merge job
-    parallelJobsFiltered = parallelJobs - multiGpuJobs - postMergeJobs - onDemandJobs - wheelReleaseJobs
+    parallelJobsFiltered = parallelJobs - multiGpuJobs - postMergeJobs - onDemandJobs
 
     // Check if the multi GPU related file has changed or not. If changed, add multi GPU test stages.
     if (testFilter[(MULTI_GPU_FILE_CHANGED)]) {
@@ -8049,14 +8049,12 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     if (testFilter[(IS_POST_MERGE)]) {
         parallelJobsFiltered += multiGpuJobs
         parallelJobsFiltered += postMergeJobs
-        parallelJobsFiltered += wheelReleaseJobs
     }
 
     // Check --skip-test, only run doc build and sanity check stages.
     if (testFilter[(ENABLE_SKIP_TEST)]) {
         echo "All test stages are skipped."
-        parallelJobsFiltered = docBuildJobs + sanityCheckJobs +
-            (testFilter[(IS_POST_MERGE)] ? wheelReleaseJobs : [:])
+        parallelJobsFiltered = docBuildJobs + sanityCheckJobs + wheelReleaseJobs
     }
 
     // Check --add-multi-gpu-test, if true, add multi-GPU test stages back.
