@@ -1409,6 +1409,10 @@ class Llama4InputProcessor(BaseMultimodalInputProcessor,
         # Validate embedding dimensions
         model_hidden_size = self.config.text_config.hidden_size
         for i, embedding in enumerate(mm_embeddings):
+            if embedding.dim() != 2:
+                raise ValueError(
+                    f"Multimodal embedding {i} must have shape [length, hidden_size], "
+                    f"got {tuple(embedding.shape)}")
             if embedding.shape[-1] != model_hidden_size:
                 raise ValueError(
                     f"Multimodal embedding {i} hidden size {embedding.shape[-1]} "

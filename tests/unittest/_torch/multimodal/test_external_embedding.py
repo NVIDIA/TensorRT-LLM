@@ -390,6 +390,22 @@ def test_llava_next_rejects_mismatched_embedding_width(
         _attach(processor, {"prompt_token_ids": prompt_token_ids}, embeddings)
 
 
+@pytest.mark.parametrize("num_placeholders,items,num_items", [
+    pytest.param(1, [], 0, id="empty"),
+    pytest.param(1, [torch.ones(2, 4)] * 2, 2, id="extra-item"),
+    pytest.param(2, [torch.ones(2, 4)], 1, id="missing-item"),
+    pytest.param(2, torch.ones(1, 2, 4), 1, id="short-packed-tensor"),
+])
+def test_llava_next_rejects_mismatched_embedding_count(num_placeholders: int,
+                                                       items: torch.Tensor
+                                                       | list[torch.Tensor],
+                                                       num_items: int) -> None:
+    processor = _make_llava_next_processor(hidden_size=4, image_token_index=9)
+    error = rf"image placeholders \({num_placeholders}\).*embeddings \({num_items}\)"
+    with pytest.raises(ValueError, match=error):
+        _attach(processor, {"prompt_token_ids": [9] * num_placeholders}, items)
+
+
 def test_llava_next_rejects_an_expanded_view() -> None:
     processor = _make_llava_next_processor(hidden_size=4, image_token_index=9)
     # 1024 embedding vectors that all share one vector's storage.
@@ -478,12 +494,19 @@ def test_llama4_attached_embeddings_are_keyed_per_image() -> None:
 def test_llama4_rejects_malformed_attached_embedding(hasher: Mock,
                                                      embedding: torch.Tensor,
                                                      error: str) -> None:
-    # Llama 4 checks only the last dimension of what it is given.
     processor = _make_llama4_processor(4, [1, *_LLAMA4_IMAGE_TOKENS, 2])
     with pytest.raises(ValueError, match=error):
         _attach(processor, {"prompt": "<|image|>Describe."},
                 [_llama4_item(embedding)])
     hasher.assert_not_called()
+
+
+def test_llama4_rejects_mixed_embedding_ranks() -> None:
+    processor = _make_llama4_processor(
+        4, [1, *_LLAMA4_IMAGE_TOKENS, 5, *_LLAMA4_IMAGE_TOKENS, 2])
+    items = [_llama4_item(torch.ones(4, 4)), _llama4_item(torch.ones(4))]
+    with pytest.raises(ValueError, match="embedding 1 must have shape"):
+        _attach(processor, {"prompt": "<|image|>Compare.<|image|>"}, items)
 
 
 @pytest.mark.parametrize("with_grid", [False, True], ids=["tensor", "grid"])
@@ -522,15 +545,15 @@ def test_llava_next_embeddings_accept_frame_dimension() -> None:
 
 
 @pytest.mark.parametrize("items", [
-    pytest.param([], id="empty"),
     pytest.param([torch.zeros(4)], id="rank-one"),
+    pytest.param([torch.zeros(2, 4), torch.zeros(1, 2, 4)], id="mixed-ranks"),
     pytest.param([torch.zeros(2, 4), torch.zeros(2, 2, 2, 4)],
                  id="unsupported-rank-after-valid-item"),
 ])
 def test_llava_next_embeddings_reject_unsupported_ranks(
         items: list[torch.Tensor]) -> None:
     processor = _make_llava_next_processor(hidden_size=4, image_token_index=9)
-    prompt = [1, *([9] * max(len(items), 1)), 3]
+    prompt = [1, *([9] * len(items)), 3]
 
     with pytest.raises(ValueError, match="2-D or 3-D"):
         _attach(processor, {"prompt_token_ids": prompt}, items)

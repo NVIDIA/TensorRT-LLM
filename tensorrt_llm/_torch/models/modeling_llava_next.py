@@ -229,7 +229,13 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
         num_medias = num_mm_tokens = len(mm_token_positions)
         if num_medias > 1 and isinstance(mm_features, torch.Tensor):
             mm_features = list(
-                mm_features.split(mm_features.shape[0] // num_medias))
+                mm_features.split(max(1, mm_features.shape[0] // num_medias)))
+
+        num_items = len(mm_features) if isinstance(mm_features, list) else 1
+        if num_items != num_medias:
+            raise ValueError(
+                f"Number of image placeholders ({num_medias}) "
+                f"does not match number of embeddings ({num_items})")
 
         if isinstance(mm_features, torch.Tensor):
             # 1 prompt + 1 media
@@ -242,10 +248,10 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
             items = [mm_features]
         elif isinstance(mm_features, list):
             # 1 prompt + N media
-            if not mm_features or any(f.dim() not in (2, 3)
-                                      for f in mm_features):
+            if {f.dim() for f in mm_features} not in ({2}, {3}):
                 raise ValueError(
-                    "Multimodal features must be 2-D or 3-D tensors")
+                    "Multimodal features must be 2-D or 3-D tensors of the same rank"
+                )
             num_frames = len(mm_features) if mm_features[0].dim() == 2 else sum(
                 [f.shape[0] for f in mm_features])
             mm_lengths_per_split = [
