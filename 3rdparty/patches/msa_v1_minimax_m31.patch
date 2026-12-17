@@ -846,7 +846,7 @@ index 82248aa..0c84cda 100644
  void store_transposed_smem_8b_8x128(uint8_t *smem_base, uint32_t const (&src)[2],
                                      int warp_group_lane) {
 diff --git a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_fwd_mainloop_tma_warpspecialized.hpp b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_fwd_mainloop_tma_warpspecialized.hpp
-index 024e81d..c112b85 100644
+index 024e81d..731d992 100644
 --- a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_fwd_mainloop_tma_warpspecialized.hpp
 +++ b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_fwd_mainloop_tma_warpspecialized.hpp
 @@ -114,6 +114,15 @@ CUTLASS_DEVICE void run_fwd_mainloop_device(Sm100FmhaFwdKernelParams<Traits> con
@@ -865,6 +865,27 @@ index 024e81d..c112b85 100644
  
    {
      bool const workspace_split = use_workspace_split<Traits>(params);
+@@ -462,13 +471,18 @@ template <class Traits> struct Sm100FmhaFwdQ8Kv4MainloopTmaWarpspecialized {
+ 
+   struct Params {
+     Sm100FmhaFwdKernelParams<Traits> kernel;
++    // Host only: the result of building `kernel` (its TMA descriptors); the kernel is not launched
++    // unless it is cudaSuccess.
++    cudaError_t status = cudaSuccess;
+   };
+ 
+   template <class ProblemShape>
+   static Params to_underlying_arguments(ProblemShape const &, Arguments const &args, void *,
+                                         int max_active_ctas) {
+-    return Params{Sm100FmhaLoadTmaWarpspecialized<Traits>::to_underlying_arguments(
+-        args.load, max_active_ctas)};
++    Params params{};
++    params.kernel = Sm100FmhaLoadTmaWarpspecialized<Traits>::to_underlying_arguments(
++        args.load, max_active_ctas, &params.status);
++    return params;
+   }
+ 
+   template <class... Args> CUTLASS_DEVICE void page_offsets(Args &&...args) const {
 diff --git a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_kv_transform_tma_warpspecialized.hpp b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_kv_transform_tma_warpspecialized.hpp
 index 42f51fc..6a89259 100644
 --- a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_kv_transform_tma_warpspecialized.hpp
@@ -1037,6 +1058,26 @@ index 42f51fc..6a89259 100644
  
      transform_v_stage(tmem_base, transformed_stage, lane_idx, warp_group_warp_idx,
                        storage.smem_kv.stage_ptr(raw_stage));
+diff --git a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_load_tma_warpspecialized.hpp b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_load_tma_warpspecialized.hpp
+index ec17f5b..27c3cd3 100644
+--- a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_load_tma_warpspecialized.hpp
++++ b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_load_tma_warpspecialized.hpp
+@@ -24,9 +24,14 @@ template <class Traits> struct Sm100FmhaLoadTmaWarpspecialized {
+     FMHACutlassSM100Params fmha;
+   };
+ 
+-  static Params to_underlying_arguments(Arguments const &args, int max_active_ctas) {
++  // `status` (when given) receives the result of building the parameters and TMA descriptors.
++  static Params to_underlying_arguments(Arguments const &args, int max_active_ctas,
++                                        cudaError_t *status = nullptr) {
+     Params params{};
+     cudaError_t build_status = FMHACutlassSM100ParamsBuilder<Traits>::build(args.fmha, params);
++    if (status != nullptr) {
++      *status = build_status;
++    }
+     if (build_status == cudaSuccess && max_active_ctas > 0) {
+       FMHACutlassSM100ParamsBuilder<Traits>::apply_scheduler_policy(args.fmha, max_active_ctas,
+                                                                     params);
 diff --git a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_mma_tma_warpspecialized.hpp b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_mma_tma_warpspecialized.hpp
 index 9b5dd59..d59a88a 100644
 --- a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_mma_tma_warpspecialized.hpp
@@ -1550,7 +1591,7 @@ index 375e4a4..e37ca6f 100644
 +
  }  // namespace minimax::msa_v1::attention::decode::q8kv4::sm100::device
 diff --git a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/kernel/sm100_fmha_fwd_kernel_tma_warpspecialized.hpp b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/kernel/sm100_fmha_fwd_kernel_tma_warpspecialized.hpp
-index 6ec544b..177ed3c 100644
+index 6ec544b..230a20d 100644
 --- a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/kernel/sm100_fmha_fwd_kernel_tma_warpspecialized.hpp
 +++ b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/kernel/sm100_fmha_fwd_kernel_tma_warpspecialized.hpp
 @@ -23,14 +23,14 @@ namespace cutlass::fmha::kernel {
@@ -1579,6 +1620,16 @@ index 6ec544b..177ed3c 100644
    static constexpr int SharedStorageSize = Storage::kActiveSmemBytes;
  
    struct ActiveCtaCapacity {
+@@ -384,6 +384,9 @@ struct Sm100FmhaFwdKernelTmaWarpspecialized
+   static dim3 get_block_shape() { return Base::get_block_shape(); }
+ 
+   static cudaError_t run(Params &params, cudaStream_t stream = nullptr) {
++    if (params.mainloop.status != cudaSuccess) {
++      return params.mainloop.status;
++    }
+     return Base::run(params.mainloop.kernel, stream);
+   }
+ };
 diff --git a/inference/msa_v1/attention/decode/q8kv4/csrc/src/decode_attention_reduction.cu b/inference/msa_v1/attention/decode/q8kv4/csrc/src/decode_attention_reduction.cu
 index 9c5e788..23c6357 100644
 --- a/inference/msa_v1/attention/decode/q8kv4/csrc/src/decode_attention_reduction.cu
