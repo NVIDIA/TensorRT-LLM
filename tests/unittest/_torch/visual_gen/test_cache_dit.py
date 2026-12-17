@@ -38,6 +38,137 @@ _LTX2_CHECKPOINT_SUBDIR = "LTX-2/ltx-2-19b-dev.safetensors"
 _LTX2_TEXT_ENCODER_SUBDIR = "gemma/gemma-3-12b-it"
 
 
+@pytest.fixture
+def ltx23_tiny_cache_model():
+    """Build real dual-stream blocks and nonzero conditions, without a checkpoint."""
+    from _torch.visual_gen.test_ltx2_transformer import (
+        _init_all_weights,
+        _make_audio_positions,
+        _make_video_positions,
+    )
+
+    from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+    from tensorrt_llm._torch.visual_gen.models.ltx23.ltx23_core.modality import LTX23Modality
+    from tensorrt_llm._torch.visual_gen.models.ltx23.transformer_ltx23 import LTX23Model
+    from tensorrt_llm.visual_gen.args import AttentionConfig
+
+    torch.manual_seed(42)
+    config = DiffusionModelConfig(attention=AttentionConfig(backend="VANILLA"))
+    kwargs = dict(
+        num_attention_heads=1,
+        attention_head_dim=128,
+        audio_num_attention_heads=1,
+        audio_attention_head_dim=64,
+        in_channels=16,
+        out_channels=16,
+        audio_in_channels=16,
+        audio_out_channels=16,
+        cross_attention_dim=128,
+        audio_cross_attention_dim=64,
+        caption_channels=128,
+        num_layers=4,
+        positional_embedding_max_pos=[4, 32, 32],
+        audio_positional_embedding_max_pos=[4],
+    )
+    model = LTX23Model(model_config=config, **kwargs).to("cuda", torch.bfloat16).eval()
+    _init_all_weights(model)
+    video = LTX23Modality(
+        latent=torch.randn(1, 8, 16, device="cuda", dtype=torch.bfloat16),
+        timesteps=torch.tensor([0.8], device="cuda"),
+        sigma=torch.tensor([0.8], device="cuda"),
+        positions=_make_video_positions(1, 8, 2, 2, 2, torch.device("cuda")),
+        context=torch.randn(1, 8, 128, device="cuda", dtype=torch.bfloat16),
+    )
+    audio = LTX23Modality(
+        latent=torch.randn(1, 4, 16, device="cuda", dtype=torch.bfloat16),
+        timesteps=torch.tensor([0.6], device="cuda"),
+        sigma=torch.tensor([0.6], device="cuda"),
+        positions=_make_audio_positions(1, 4, torch.device("cuda")),
+        context=torch.randn(1, 8, 64, device="cuda", dtype=torch.bfloat16),
+    )
+    cache = model.prepare_text_cache(
+        video_context=video.context,
+        audio_context=audio.context,
+        video_positions=video.positions,
+        audio_positions=audio.positions,
+        video_context_mask=None,
+        audio_context_mask=None,
+        dtype=torch.bfloat16,
+    )
+    return model, kwargs, video, audio, cache
+
+
+@requires_cuda
+@pytest.mark.parametrize("full_compute", [True, False])
+def test_ltx23_cache_dit_numerics_and_real_hits(ltx23_tiny_cache_model, full_compute: bool) -> None:
+    """The adapter preserves full computation; an independently configured run really skips."""
+    import cache_dit
+
+    from tensorrt_llm._torch.visual_gen.cache.cache_dit_enablers import enable_cache_dit_for_ltx2
+    from tensorrt_llm._torch.visual_gen.models.ltx23.transformer_ltx23 import LTX23Model
+    from tensorrt_llm.visual_gen.args import CacheDiTConfig
+
+    model, kwargs, video, audio, text_cache = ltx23_tiny_cache_model
+    cfg = CacheDiTConfig(max_warmup_steps=8 if full_compute else 0, residual_diff_threshold=1e6)
+    config = model.model_config.model_copy(update={"cache": cfg})
+    cached = LTX23Model(model_config=config, **kwargs).to("cuda", torch.bfloat16).eval()
+    original = model.state_dict()
+    # Only the cache wrapper's structural `inner` segment is added to each block.
+    state = {}
+    for name in cached.state_dict():
+        parts = name.split(".")
+        if parts[0] == "transformer_blocks" and parts[2] == "inner":
+            del parts[2]
+        state[name] = original[".".join(parts)]
+    cached.load_state_dict(state)
+    enabled = enable_cache_dit_for_ltx2(SimpleNamespace(transformer=cached), cfg)
+    try:
+        enabled.refresh(4)
+        with torch.inference_mode():
+            expected = model(video, audio, text_cache=text_cache)
+            for _ in range(4):
+                actual = cached(video, audio, text_cache=text_cache)
+                for value, reference in zip(actual, expected):
+                    assert value is not None and reference is not None
+                    assert torch.isfinite(value).all() and value.shape == reference.shape
+                    if full_compute:
+                        torch.testing.assert_close(value, reference, atol=1e-2, rtol=1e-2)
+        stats = {"transformer_0": cache_dit.summary(cached, details=False)}
+        hits = _total_accumulated_cached_steps(stats)
+        assert hits == 0 if full_compute else hits > 0
+    finally:
+        enabled.disable()
+
+
+@requires_cuda
+def test_ltx23_teacache_actually_skips(ltx23_tiny_cache_model, monkeypatch) -> None:
+    """Controlled coefficients exercise a cache hit, not a claimed model calibration."""
+    from tensorrt_llm._torch.visual_gen.cache import teacache
+    from tensorrt_llm._torch.visual_gen.models.ltx2.pipeline_ltx2 import (
+        LTX2Pipeline,
+        LTX2TeaCacheExtractor,
+    )
+    from tensorrt_llm.visual_gen.args import TeaCacheConfig
+
+    model, _, video, audio, text_cache = ltx23_tiny_cache_model
+    monkeypatch.setitem(
+        teacache._EXTRACTORS,
+        "LTX23Model",
+        LTX2TeaCacheExtractor(LTX2Pipeline._compute_ltx2_timestep_embedding),
+    )
+    backend = teacache.TeaCacheBackend(TeaCacheConfig(coefficients=[0.0]))
+    backend.enable(model)
+    try:
+        backend.refresh(4)
+        with torch.inference_mode():
+            for _ in range(4):
+                output = model(video, audio, text_cache=text_cache)
+                assert all(value is not None and torch.isfinite(value).all() for value in output)
+        assert backend.get_stats()["cached"] > 0
+    finally:
+        backend.disable(model)
+
+
 @contextlib.contextmanager
 def _suppress_stdlib_logging_for_cache_dit():
     """Silence cache_dit's stdlib logging under pytest capture (closed stdout/stderr).

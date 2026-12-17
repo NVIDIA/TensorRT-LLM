@@ -65,6 +65,7 @@ def test_ltx23_routes_workflow_variants(extra_attrs: dict, expected: type) -> No
     """Keep plain generation and Retake on their registered workflow variants."""
     config = SimpleNamespace(
         extra_attrs=extra_attrs,
+        cache_backend=None,
         primary_pretrained_config=SimpleNamespace(_name_or_path=""),
     )
     assert LTX23Pipeline.resolve_variant(config) is expected
@@ -76,14 +77,15 @@ def test_ltx23_rejects_unknown_workflow() -> None:
 
 
 @pytest.mark.parametrize("cache_backend", ["teacache", "cache_dit"])
-def test_ltx23_cache_selects_single_stage_with_auxiliary_paths(monkeypatch, cache_backend) -> None:
-    """Cache routing must select single-stage without relying on the environment override."""
+def test_ltx23_cache_rejects_explicit_two_stage_paths(monkeypatch, cache_backend) -> None:
+    """Never silently ignore an explicit refinement request when caching is enabled."""
     monkeypatch.delenv(LTX2_FORCE_ONE_STAGE_ENV, raising=False)
     config = SimpleNamespace(
         cache_backend=cache_backend,
         extra_attrs={"spatial_upsampler_path": "/upscaler", "distilled_lora_path": "/lora"},
     )
-    assert LTX23Pipeline.resolve_variant(config) is LTX23Pipeline
+    with pytest.raises(ValueError, match="cache"):
+        LTX23Pipeline.resolve_variant(config)
 
 
 @pytest.mark.parametrize("path_key", ["spatial_upsampler_path", "distilled_lora_path"])
@@ -95,13 +97,12 @@ def test_ltx23_retake_rejects_two_stage_paths(monkeypatch, path_key) -> None:
         LTX23Pipeline.resolve_variant(config)
 
 
-@pytest.mark.parametrize("quant_algo", [None, "FP8_BLOCK_SCALES", "NVFP4"])
 @pytest.mark.parametrize("force_one_stage", [False, True])
 @pytest.mark.parametrize("explicit_paths", [False, True])
 def test_ltx23_selects_two_stage_components(
-    tmp_path, monkeypatch, quant_algo, force_one_stage, explicit_paths
+    tmp_path, monkeypatch, force_one_stage, explicit_paths
 ) -> None:
-    """Explicit or discovered assets select two-stage unless single-stage is forced."""
+    """Only explicit auxiliary paths opt in; directory contents never change routing."""
     monkeypatch.setenv(LTX2_FORCE_ONE_STAGE_ENV, "1" if force_one_stage else "0")
     (tmp_path / "model.safetensors").touch()
     upsampler = tmp_path / (
@@ -122,11 +123,10 @@ def test_ltx23_selects_two_stage_components(
         primary_pretrained_config=SimpleNamespace(
             _name_or_path=str(tmp_path / "model.safetensors")
         ),
-        quant_config=SimpleNamespace(quant_algo=quant_algo),
     )
-    expected = LTX23Pipeline if force_one_stage else LTX23TwoStagesPipeline
+    expected = LTX23TwoStagesPipeline if explicit_paths and not force_one_stage else LTX23Pipeline
     assert LTX23Pipeline.resolve_variant(config) is expected
-    if not force_one_stage:
+    if explicit_paths:
         assert config.extra_attrs["spatial_upsampler_path"] == str(upsampler)
         assert config.extra_attrs["distilled_lora_path"] == str(lora)
 
