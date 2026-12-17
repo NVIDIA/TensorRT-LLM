@@ -67,8 +67,13 @@ from .ops.ssm.causal_conv1d_update import causal_conv1d_update
 from .ops.ssm.causal_conv1d_verify import causal_conv1d_verify
 from .ops.ssm.gdn_decode import gdn_decode
 from .ops.ssm.gdn_prefill import gdn_prefill
+from .ops.ssm.gdn_prefill_flashinfer import (
+    gdn_prefill_flashinfer,
+    make_state_workspace,
+    state_workspace_capacity,
+)
 from .options import Sm120Tp4Options, options_of, resolve_options
-from .runtime_options import Sm120Tp4Runtime, build_runtime
+from .runtime_options import Sm120Tp4Runtime, build_runtime, use_flashinfer_gdn_prefill
 
 _TEXT_ONLY = (
     "the qwen3_5 modeling_v2 target serves text only; image and video requests need "
@@ -155,6 +160,7 @@ class _Step:
         "verify",
         "replay_meta",
         "replay_idx",
+        "prefill_kwargs",
     )
 
 
@@ -239,6 +245,10 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         self.embed_tokens = MtpEmbedTokens(lambda: self.w.get("embed_tokens.weight"))
         self._layer_caches: dict | None = None
         self._arange: torch.Tensor | None = None
+        # The GDN prefill op; `finalize_load` fixes it (FlashInfer or Triton) before the first step.
+        self._gdn_prefill = gdn_prefill
+        self._gdn_prefill_flashinfer = False
+        self._gdn_state_workspace: tuple[torch.Tensor, torch.Tensor] | None = None
 
     def _resolve_options(self, options: Sm120Tp4Options | None) -> Sm120Tp4Options:
         sm_count = (
@@ -332,6 +342,11 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
             .to(device)
         )
         self._ar_args = allreduce_group_args(self.mapping)
+        self._gdn_prefill_flashinfer = use_flashinfer_gdn_prefill()
+        self._gdn_prefill = gdn_prefill_flashinfer if self._gdn_prefill_flashinfer else gdn_prefill
+        if self.mapping.tp_rank == 0:
+            backend = "FlashInfer" if self._gdn_prefill_flashinfer else "Triton"
+            logger.info(f"qwen3_5 fp8 sm120 tp4: GDN prefill backend: {backend}")
         self.runtime = build_runtime(
             self.options,
             mapping=self.mapping,
@@ -394,6 +409,17 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         ), (conv[g0].dtype, tuple(conv[g0].shape))
         assert md.effective_beam_width == 1 and md.cache_indirection is None
         self._bound = (cm, pool_idx, conv, ssm)
+        if self._gdn_prefill_flashinfer:
+            # Built at the first bind (warmup) and kept; a later manager of the same state shape reuses it.
+            state_shape = tuple(ssm[g0].shape[1:])
+            capacity = state_workspace_capacity(
+                state_shape, md.max_num_sequences or md.max_num_requests, md.max_num_tokens
+            )
+            ws = self._gdn_state_workspace
+            if ws is None or ws[0].shape[1:] != state_shape or ws[0].shape[0] < capacity:
+                self._gdn_state_workspace = make_state_workspace(
+                    state_shape, ssm[g0].device, capacity
+                )
         if self.draft_len:
             assert cm.is_speculative(), "the KV cache manager holds no speculative-decoding state"
             self._layer_caches = {i: cm.mamba_layer_cache(i) for i in self.gdn_layers}
@@ -428,7 +454,16 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         st.all_initial = P == 0 or bool(mm.has_initial_states_cpu[:P].all())
         st.qsl_p = mm.query_start_loc[: P + 1] if P else None
         st.qsl_long_p = mm.query_start_loc_long[: P + 1] if P else None
-        if P:
+        st.prefill_kwargs = {}
+        if P and self._gdn_prefill_flashinfer:
+            ws = self._gdn_state_workspace
+            st.prefill_kwargs["state_workspace"] = ws
+            if P > ws[0].shape[0]:
+                # More context sequences than the workspace holds: the op runs them in groups from host offsets.
+                cu_cpu = torch.zeros(P + 1, dtype=torch.int64)
+                cu_cpu[1:] = torch.cumsum(md.seq_lens[:P], dim=0)
+                st.prefill_kwargs["cu_seqlens_cpu"] = cu_cpu
+        elif P:
             # The Triton chunked scan plans its chunks from the sequence lengths. Hand it the scheduler's host
             # lengths now: left to itself it reads cu_seqlens back from the device (two blocking copies per step).
             seed_chunk_plan(st.qsl_long_p, md.seq_lens[:P].tolist())
@@ -591,7 +626,7 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
             )
             c = conv_buf
             q, k, v = self._split_qkv(c, 1, P)
-            o = gdn_prefill(
+            o = self._gdn_prefill(
                 A_log,
                 a[:P].unsqueeze(0),
                 dt_bias,
@@ -602,6 +637,7 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
                 ssm,
                 st.si_p,
                 st.qsl_long_p,
+                **st.prefill_kwargs,
             )
             out[:P] = o[0]
         if st.num_gen_seqs > 0:
@@ -861,9 +897,11 @@ class ModelingV2Qwen3527BFp8Sm120Tp4(
         self._alias_head_weight()
         super().post_load_weights()
         self._finalize_and_attach(
-            lambda: self.model.attach_drafter(self.draft_model, self.spec_worker)
-            if self.spec_worker is not None
-            else None
+            lambda: (
+                self.model.attach_drafter(self.draft_model, self.spec_worker)
+                if self.spec_worker is not None
+                else None
+            )
         )
 
 

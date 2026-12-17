@@ -11,17 +11,25 @@ warning, and the target runs the unoptimized path; every rank agrees on that, so
 
 from __future__ import annotations
 
+import functools
+import os
 from dataclasses import dataclass
 from typing import Callable, Optional
 
 import torch
 
+from tensorrt_llm._utils import is_flashinfer_gdn_prefill_supported_arch
 from tensorrt_llm.logger import logger
 
 from .head.reduced_draft_head import ReducedVocabDraftHead, check_head_weight, load_draft_vocab
 from .ops.comm.host_mailbox_allreduce import HostMailbox
 from .ops.gemm.sm120_inproj_ba import BaWorkspace
 from .options import Sm120Tp4Options, draft_vocab_ids
+
+# The GDN prefill runs on FlashInfer by default (as in Modeling V1). Set this variable to 0 to run the Triton
+# chunk kernels instead, for example to compare the two backends. Any value other than 1 selects Triton.
+# The switch is read once at load, in `use_flashinfer_gdn_prefill`.
+GDN_PREFILL_ENV = "TLLM_USE_FLASHINFER_GDN_PREFILL"
 
 # in_proj_ba rows per TP4 rank: 12 value heads x (b, a).
 BA_OUT_FEATURES = 24
@@ -39,6 +47,29 @@ class Sm120Tp4Runtime:
         if self.host_allreduce is not None:
             self.host_allreduce.close()
             self.host_allreduce = None
+
+
+@functools.lru_cache(maxsize=1)
+def _flashinfer_has_gdn_prefill() -> bool:
+    """True when the installed FlashInfer provides `chunk_gated_delta_rule`."""
+    try:
+        import flashinfer
+    except ImportError:
+        return False
+    return hasattr(flashinfer, "chunk_gated_delta_rule")
+
+
+def use_flashinfer_gdn_prefill() -> bool:
+    """True when the GDN prefill runs on FlashInfer: the switch is on (default), the GPU is one FlashInfer builds
+    the kernel for, and FlashInfer is installed. The Triton chunk kernels run otherwise. Call it at load only."""
+    if os.getenv(GDN_PREFILL_ENV, "1") != "1" or not is_flashinfer_gdn_prefill_supported_arch():
+        return False
+    if not _flashinfer_has_gdn_prefill():
+        logger.warning(
+            "qwen3_5 fp8 sm120 tp4: FlashInfer GDN prefill is not available; using the Triton chunk kernels"
+        )
+        return False
+    return True
 
 
 def describe_active(

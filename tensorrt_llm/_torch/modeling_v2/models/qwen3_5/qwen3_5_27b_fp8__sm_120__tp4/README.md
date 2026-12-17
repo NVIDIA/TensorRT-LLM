@@ -36,6 +36,9 @@ YAML under `model_kwargs`. Every option can be switched off there.
 
 Notes:
 
+- The GDN prefill runs on FlashInfer, as in Modeling V1. Set the environment variable
+  `TLLM_USE_FLASHINFER_GDN_PREFILL=0` to run the Triton chunk kernels instead. The target also uses
+  the Triton kernels, with one warning, when FlashInfer is not installed.
 - `host_allreduce` is a host-memory all-reduce for up to `host_allreduce_max_tokens` rows. It sums in
   rank order. A peer that misses the poll budget traps the step. A startup failure on any rank
   fails the start on every rank, so the ranks always agree.
