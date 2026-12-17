@@ -1367,6 +1367,52 @@ class TestKVCacheManagerConnectorReporting(unittest.TestCase):
                              request.get_tokens(0))
             scheduler.request_reset.assert_called_once_with(request)
 
+    def test_pending_load_blocks_release_until_retry(self) -> None:
+        scheduler = ConnectorAdapterMock()
+        with connector_mpi():
+            connector = KvCacheConnectorManager(ConnectorAdapterMock(),
+                                                scheduler)
+            manager = self._make_manager(connector)
+            request = connector_request(1)
+            loading = connector.pending_async_requests.loading
+            loading[request.request_id] = request
+
+            with self.assertRaisesRegex(RuntimeError, "load owns"):
+                manager.free_resources(request)
+            manager.impl.remove_sequence.assert_not_called()
+            scheduler.request_reset.assert_not_called()
+
+            del loading[request.request_id]
+            manager.free_resources(request)
+            manager.impl.remove_sequence.assert_called_once_with(
+                request.py_request_id, request, False)
+            scheduler.request_reset.assert_called_once_with(request)
+
+    def test_finished_request_clears_deltas_without_replay(self) -> None:
+        scheduler = ConnectorAdapterMock()
+        scheduler.request_finished.return_value = False
+        with connector_mpi():
+            connector = KvCacheConnectorManager(ConnectorAdapterMock(),
+                                                scheduler)
+            manager = self._make_manager(connector)
+            manager.commit_and_get_block_hashes = MagicMock(return_value=[])
+            request = connector_request(1)
+            batch = ScheduledRequests()
+            batch.context_requests_last_chunk = [request]
+            manager.report_batch_to_connector(batch)
+            connector.handle_metadata()
+            self.assertIn(request.request_id,
+                          connector.scheduler_output_manager.requests)
+
+            request.is_finished = True
+            self.assertFalse(connector.request_finished(request, [4, 5]))
+            scheduler.request_finished.assert_called_once_with(request, [4, 5])
+            manager.free_resources(request)
+            self.assertNotIn(request.request_id,
+                             connector.scheduler_output_manager.requests)
+            scheduler.request_reset.assert_not_called()
+            manager.impl.remove_sequence.assert_called_once()
+
     def test_a_capacity_only_connector_is_told_of_no_allocation(self):
         """It cannot reach these blocks, so gathering indices is wasted."""
         connector = MagicMock(capacity_only=True)

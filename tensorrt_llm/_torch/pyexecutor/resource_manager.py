@@ -1797,9 +1797,10 @@ class KVCacheManager(BaseResourceManager):
         if (connector is not None and not self.is_draft
                 and not connector.capacity_only
                 and not request.is_dummy_request):
-            # A replay keeps the request ID but gets new pages. Drop the
-            # connector's block and token deltas before releasing these pages.
-            connector.reset_request_state(request)
+            # Both paths discard page and token deltas. Only a replay
+            # needs the scheduler to prepare for another allocation.
+            connector.reset_request_state(
+                request, notify_scheduler=not request.is_finished)
 
         # py_kv_reuse_poisoned: failed before completing its first context
         # chunk, so the blocks were never written. remove_sequence has no
