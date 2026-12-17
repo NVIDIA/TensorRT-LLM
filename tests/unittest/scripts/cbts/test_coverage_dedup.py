@@ -142,6 +142,54 @@ def test_half_of_each_group_rounds_up_with_a_one_entry_floor(size: int, kept: in
     assert removed.get(("gpu", 0), set()) == set(entries[kept:])
 
 
+def _select_group(entries: list[str], waived: set[str]) -> list[str]:
+    """Return the representatives of one group with a shared model and projection."""
+    name = "H100-1"
+    _, result = deduplicate_gpu_entries(
+        {(_FILE, "load"): {f"{name}/{db_key(entry)}" for entry in entries}},
+        {name: Stage(name, "gpu", "x86", 1, 1)},
+        SimpleNamespace(blocks=[Block("gpu", 0, {}, entries)]),
+        {("gpu", 0): set(entries)},
+        set(),
+        models={("H100", db_key(entry)): frozenset({_MODEL}) for entry in entries},
+        waive_ids=waived,
+    )
+    (group,) = result["groups"]
+    assert group["group_size"] == len(entries)
+    assert result["removed_cases"] == len(group["removed"])
+    assert set(group["removed"]) == set(entries) - waived - set(group["representatives"])
+    return group["representatives"]
+
+
+def test_pick_distinct_functions_before_more_parameters() -> None:
+    entries = [
+        f"test_x.py::test_{function}[{param}]"
+        for function in ("logits", "logprobs")
+        for param in ("False", "True")
+    ]
+    assert _select_group(entries[::-1], set()) == [entries[0], entries[3]]
+    assert _select_group(entries, {entries[0]}) == [entries[1], entries[3]]
+
+
+def test_function_identity_keeps_file_and_class_and_ignores_parameter_syntax() -> None:
+    entries = [
+        "a.py::TestA::test_run[input[0]] TIMEOUT (90)",
+        "a.py::TestA::test_run[other] ISOLATION",
+        "a.py::TestB::test_run[x]",
+        "a.py::TestB::test_run[y]",
+        "b.py::TestA::test_run[x]",
+        "b.py::TestA::test_run[y]",
+    ]
+    assert _select_group(entries, set()) == [entries[0], entries[3], entries[4]]
+
+
+def test_waiving_a_duplicate_does_not_reduce_the_quota() -> None:
+    entries = [f"x.py::test_a[{i}]" for i in range(3)] + ["x.py::test_b[0]", "x.py::test_b[1]"]
+    expected = [entries[0], entries[4], entries[1]]
+    assert _select_group(entries, set()) == expected
+    assert _select_group(entries, {entries[2]}) == expected
+
+
 def test_different_and_composite_models_have_independent_quotas() -> None:
     entries = [f"test_x.py::test_{letter}" for letter in "abcdefg"]
     name, family = "H100-PyTorch-1", "H100-PyTorch"

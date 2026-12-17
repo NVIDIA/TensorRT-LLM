@@ -29,7 +29,6 @@ __extra_import_path__ = ["~/jenkins/scripts/cbts"]
 from cbts.coverage.selection.python_change_analysis import (
     ImportTarget,
     analyze_python_changes,
-    execution_qualnames,
     qualnames_for_lines,
 )
 from cbts.rules._helpers import (
@@ -41,25 +40,6 @@ from cbts.rules._helpers import (
 REPO_ROOT = Path(__file__).resolve().parents[4]
 
 pytestmark = pytest.mark.cpu_only
-
-
-def test_execution_qualnames_tracks_nested_and_async_kernels() -> None:
-    source = """
-def outer():
-    @triton.jit
-    def k():
-        pass
-
-class Model:
-    @cute.kernel
-    async def run(self):
-        pass
-"""
-    assert execution_qualnames(source) == ({"<module>", "Model"}, {"outer.<locals>.k", "Model.run"})
-
-
-def test_execution_qualnames_falls_back_on_invalid_source() -> None:
-    assert execution_qualnames("@triton.jit\ndef incomplete(") == ({"<module>"}, set())
 
 
 def _analyze(source: str, diff: str):

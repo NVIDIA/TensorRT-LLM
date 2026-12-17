@@ -215,7 +215,7 @@ def apply_coverage_tier(
         caller_bounded = set(cov.caller_bounded_funcs)
         fallback_count = len(set(cov.no_data_funcs) - caller_bounded)
         bound = {
-            "file": "bounded to runtime file touches or all file touches for compiled kernels",
+            "file": "bounded to all file touches",
             "importers": "bounded via importers",
             "ignore": "NOT bounded",
         }[no_data_policy]

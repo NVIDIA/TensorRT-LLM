@@ -27,7 +27,8 @@ active. The candidate decision and narrowed test DB are saved as an artifact.
 Tier 1 decisions continue to apply to all users.
 
 Tier 2 automatically deduplicates GPU entries selected only by coverage.
-Each group keeps at least 50% of its entries, rounded up. See
+Each group keeps at least 50% of its entries, rounded up.
+The selector takes one entry per pytest function each round until it fills the quota. See
 [GPU deduplication](cbts/coverage/selection/SELECTION.md#gpu-deduplication-of-tier-2-hits)
 for the grouping and protection rules.
 
@@ -344,12 +345,12 @@ Explicit stage selection instead preserves the original shard assignment and
 applies `--cbts-test-list` after splitting. This applies to both ordinary and
 sbatch execution.
 
-`cbtsResizeSplits` also renames each narrowed stage with a `-cbts` suffix so its
-narrowed result is never reused (whole-stage `REUSE_STAGE_LIST` or per-test
-`reusePassedTestResults`) by a non-CBTS full run on the same commit. A suffix (not
-a prefix) keeps the GPU type as the first `-` token, so positional stage-name
-parsers need no change; full sanity / PerfSanity stages keep their original names
-and reuse normally.
+`cbtsResizeSplits` adds `-cbts` to each narrowed stage name.
+The suffix separates whole-stage reuse for narrowed and full stages.
+Jenkins never reuses a whole `-cbts` stage for a Tier 2 coverage decision.
+The merged waive list can change the tests in each shard between runs of the same commit.
+A retry repeats setup and collection for these shards.
+`reusePassedTestResults` shares individual passing results across sibling shards, including their narrowed and full variants.
 
 ## Adding a new rule
 

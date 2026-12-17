@@ -7,7 +7,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections import defaultdict
+from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +47,7 @@ _SHARED_CLASSES = frozenset(
     for owner in owners
 )
 _SKIP = re.compile(r"\sSKIP\b")
+_Occurrence = tuple[str, int, str]
 
 
 def model_identities(db: TouchDB) -> dict[tuple[str, str], frozenset[tuple[str, str]]]:
@@ -56,6 +57,40 @@ def model_identities(db: TouchDB) -> dict[tuple[str, str], frozenset[tuple[str, 
 
 def _target(entry: str) -> str:
     return _normalize_target_path(_strip_pytest_options(normalize_test_id(entry)))
+
+
+def _rank(occurrence: _Occurrence) -> tuple[str, str, int]:
+    stem, block, entry = occurrence
+    return entry, stem, block
+
+
+def _representatives(
+    members: set[_Occurrence], waived: set[_Occurrence], keep_ratio: float
+) -> list[_Occurrence]:
+    """Take one runnable entry per pytest function each round until the quota is full."""
+    quota = math.ceil(len(members) * keep_ratio)
+    by_function: dict[str, deque[_Occurrence]] = defaultdict(deque)
+    for member in sorted(members, key=_rank):
+        # Keep the path and class. Parameter IDs can contain nested brackets.
+        function = _target(member[2]).partition("[")[0]
+        by_function[function].append(member)
+
+    # Vary the starting parameter across functions with the same parameter matrix.
+    queues = deque(by_function.values())
+    for offset, variants in enumerate(queues):
+        variants.rotate(-offset)
+
+    kept = []
+    while queues and len(kept) < quota:
+        variants = queues.popleft()
+        while variants:
+            member = variants.popleft()
+            if member not in waived:
+                kept.append(member)
+                break
+        if variants:
+            queues.append(variants)
+    return kept
 
 
 def read_waives(repo_root: Path, merged: Path | None) -> tuple[set[str], list[str]]:
@@ -117,11 +152,11 @@ def deduplicate_gpu_entries(
 
     waived = waive_ids or set()
     ancestors = {parent for target in waived for parent in _iter_parent_ids(target)}
-    waived_entries = set()
+    waived_entries: set[_Occurrence] = set()
     # Occurrences match the writer's per-block, raw-entry removal identity.
-    groups: dict[tuple, set[tuple[str, int, str]]] = defaultdict(set)
-    candidates: set[tuple[str, int, str]] = set()
-    unknown_models: set[tuple[str, int, str]] = set()
+    groups: dict[tuple, set[_Occurrence]] = defaultdict(set)
+    candidates: set[_Occurrence] = set()
+    unknown_models: set[_Occurrence] = set()
     for block in yaml_index.blocks:
         key = (block.yaml_stem, block.block_index)
         if not tier2_entries.get(key):
@@ -140,8 +175,8 @@ def deduplicate_gpu_entries(
                 or target in ancestors
                 or any(parent in waived for parent in _iter_parent_ids(target))
             ):
+                # Count waived members in the quota without using them as representatives.
                 waived_entries.add((*key, entry))
-                continue
             nodeid = db_key(entry)
             if nodeid is None or any(
                 f"{family}/{nodeid}" in untrusted or not signatures.get((family, nodeid))
@@ -157,15 +192,12 @@ def deduplicate_gpu_entries(
                 signature = frozenset(signatures[(family, nodeid)])
                 groups[(family, models[(family, nodeid)], signature, condition)].add(occurrence)
 
-    def rank(occurrence: tuple[str, int, str]) -> tuple[str, str, int]:
-        stem, block, entry = occurrence
-        return entry, stem, block
-
     representatives = {
-        key: sorted(members, key=rank)[: max(1, math.ceil(len(members) * keep_ratio))]
+        key: _representatives(members, waived_entries, keep_ratio)
         for key, members in groups.items()
     }
-    redundant = candidates - {member for kept in representatives.values() for member in kept}
+    pinned = {member for kept in representatives.values() for member in kept}
+    redundant = candidates - waived_entries - pinned
     removed: dict[tuple[str, int], set[str]] = {}
     for stem, block, entry in redundant:
         removed.setdefault((stem, block), set()).add(entry)
@@ -189,7 +221,7 @@ def deduplicate_gpu_entries(
                             (family, model_set, signature, condition)
                         ]
                     ],
-                    "removed": [entry for _, _, entry in sorted(duplicates, key=rank)],
+                    "removed": [entry for _, _, entry in sorted(duplicates, key=_rank)],
                 }
             )
     return removed, {

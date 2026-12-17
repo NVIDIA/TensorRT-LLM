@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import difflib
 import os
 import sqlite3
 import tempfile
@@ -37,12 +36,13 @@ from cbts.coverage.selection.touch_db import TouchDB
 pytestmark = pytest.mark.cpu_only
 
 
-def test_file_fallback_filters_declarations_per_touch(tmp_path: Path) -> None:
+def test_file_fallback_protects_imports_and_class_bodies_in_mixed_files(tmp_path: Path) -> None:
     path = "tensorrt_llm/kernel.py"
     source = "class Kernel:\n    def run(self):\n        return 2\n"
     diff = "@@ -3 +3 @@\n-        return 1\n+        return 2\n"
     touches = {
-        "import_only": {(path, "<module>"), (path, "Kernel")},
+        "import_only": {(path, "<module>")},
+        "class_only": {(path, "Kernel")},
         "mixed": {(path, "Kernel"), (path, "Kernel.__init__")},
         "compiled": {(path, "run")},
     }
@@ -59,7 +59,7 @@ def test_file_fallback_filters_declarations_per_touch(tmp_path: Path) -> None:
     with TouchDB.open(merged) as db:
         assert db.tests_touching_file(path) == {f"H100-1/{test}" for test in touches}
         for policy, expected in [
-            ("file", {"mixed", "compiled"}),
+            ("file", set(touches)),
             ("importers", {"import_only"}),
             ("ignore", set()),
         ]:
@@ -760,59 +760,7 @@ class ProcessDiagnosticTest(unittest.TestCase):
             )
 
 
-@pytest.mark.parametrize(
-    "decorator",
-    [
-        "triton.jit",
-        "triton.jit(do_not_specialize=['x'])",
-        "triton.autotune(configs=[])",
-        "triton.heuristics({})",
-        "tr.jit",
-        "ct.kernel",
-        "cute.kernel",
-        "gluon.jit",
-        "compile_kernel",
-    ],
-)
-@pytest.mark.parametrize("binding", [False, True])
-def test_compiled_kernel_keeps_importers_in_mixed_files(
-    tmp_path: Path, decorator: str, binding: bool
-) -> None:
-    path = "tensorrt_llm/kernel.py"
-    source = (
-        "import triton as tr\nfrom triton import jit as compile_kernel\n"
-        "VALUE = 1\nif ENABLED:\n"
-        f"    @{decorator}\n"
-        "    def compute(x):\n        return x + VALUE\n"
-        "def wrapper():\n    return 3\n"
-    )
-    old = (
-        source.replace("VALUE = 1", "VALUE = 0")
-        if binding
-        else source.replace("x + VALUE", "x - VALUE")
-    )
-    diff = "".join(difflib.unified_diff(old.splitlines(True), source.splitlines(True)))
-    touches = {"import_only": {(path, "<module>")}, "wrapper": {(path, "wrapper")}}
-    leaf = tmp_path / "leaf.sqlite"
-    write_leaf_database(
-        leaf,
-        stage="H100-1",
-        process_uid="worker",
-        touches=touches,
-        outcomes={test: "passed" for test in touches},
-    )
-    merged = tmp_path / "merged.sqlite"
-    merge_databases([leaf], merged).close()
-    with TouchDB.open(merged) as db:
-        result = CoverageSelector(db, tmp_path, read_source=lambda _: source, min_funcs=1).decide(
-            [path], {path: diff}
-        )
-    assert result.ok, result.reason
-    assert result.impacted == result.dependency_impacted == {"H100": set(touches)}
-    assert not result.skippable["H100"]
-
-
-def test_uncovered_python_function_declines_when_file_only_has_declarations(tmp_path: Path) -> None:
+def test_uncovered_function_protects_declaration_only_file(tmp_path: Path) -> None:
     path = "tensorrt_llm/example.py"
     source = "class Config:\n    def run(self):\n        return 2\n"
     leaf = tmp_path / "leaf.sqlite"
@@ -829,5 +777,6 @@ def test_uncovered_python_function_declines_when_file_only_has_declarations(tmp_
         result = CoverageSelector(db, tmp_path, read_source=lambda _: source, min_funcs=1).decide(
             [path], {path: "@@ -3 +3 @@\n-        return 1\n+        return 2\n"}
         )
-    assert not result.ok
-    assert "no runtime file coverage" in result.reason
+    assert result.ok, result.reason
+    assert result.impacted == result.dependency_impacted == {"H100": {"load"}}
+    assert not result.skippable["H100"]

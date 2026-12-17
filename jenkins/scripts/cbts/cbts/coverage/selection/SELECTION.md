@@ -92,9 +92,9 @@ the file's row set recovers those cases but is a **recovery heuristic, not an up
 same reason — a test whose only interaction with the file is the bare import still records nothing,
 so it is absent from the file set too.
 
-Consequently, Tier 2 never uses `<module>` or class-body rows as an impact bound. Most import-executed
-changes still decline. A small AST allowlist can instead translate these low-risk module statements to
-the local functions and methods that consume the changed binding:
+Tier 2 does not rely on import rows alone to identify all consumers of a changed binding.
+It declines most import-time changes. For the following statements, the AST analysis identifies
+the local functions and methods that use the binding.
 
 - a module binding whose value is a literal container/scalar, including replacement when both
   the old and new statements are safe assignments to the same names;
@@ -159,7 +159,7 @@ The analysis also declines if the binding is consumed by import-executed code. O
 are resolved exactly like changed function bodies. If a consumer is new or absent from the DB, Tier 2
 may walk direct, unshadowed local caller edges until every branch reaches a qualname with DB rows. An
 unresolved branch, cycle, or use of the function as a value falls back to the configured no-data policy
-(runtime touches in the same file by default, §5).
+(all touches in the same file by default, §5).
 This is why `_LINUX_EBADHANDLE = 521` can be bounded through `_is_lock_infra_error` and its recorded
 callers without treating all import-time execution as safe or assuming that `_` means private.
 
@@ -206,18 +206,11 @@ for each residual file:
        └ no DB rows      → no_data_policy fallback (file by default)
 ```
 
-For the default `file` policy, Tier 2 checks the post-image AST for each
-uncovered function or binding consumer. A compiler can read a kernel body
-without starting a Python frame. For a decorator named `jit`, `kernel`,
-`autotune` or `heuristics`, Tier 2 keeps all tests that touched the file,
-including imports. This rule also covers calls, module aliases and aliases
-of directly imported decorators. Other source compilers can still hide
-execution if they use different decorator names.
-
-For ordinary functions without a caller bound, the file lookup excludes
-`<module>` and class bodies. A test that imports the file and runs a method
-in it still runs. An import alone does not select the test. If no runtime
-touch remains in the file, Tier 2 declines and CI keeps the baseline.
+When a changed function has no coverage rows or caller bound, the default `file`
+policy keeps every test that touched its file. This includes tests with only
+`<module>` or class-body rows, even if other tests called functions in the file.
+A compiler can inline a helper without starting its Python frame.
+The selector protects these fallback entries from deduplication.
 The explicit `importers` policy uses only `<module>`. The `ignore` policy
 adds no fallback entries.
 
@@ -311,12 +304,11 @@ Caller bounds, file bounds, imported targets, external references and
 non-production dependencies protect an entry even when it also runs a
 changed production function.
 
-The selector reads the checkout waive list and the merged list when Jenkins
-supplies it. It excludes each entry with an inline `SKIP` or a matching
-waive from the candidate pool. A waive matches the target, a parent or a
-child. The check ignores GPU prefixes and pytest options. A waived entry
-cannot represent another entry. A later waiver refresh during a failing
-run can still change the outcome.
+The selector reads the checkout waive list and any merged list that Jenkins supplies.
+It protects entries with an inline `SKIP` or a matching waive.
+A waive matches the target, a parent or a child. The check ignores GPU prefixes and pytest options.
+The selector calculates the quota before it excludes waived entries from representative selection.
+When too few runnable entries remain, the selector keeps all of them.
 
 For each remaining entry, the selector combines shard observations within
 the stage family. It builds the projection from changed functions and
@@ -338,10 +330,21 @@ checkpoint, size or quantization.
 The selector groups only entries with the same stage family, full model
 class set, projection and block conditions. The condition check prevents
 a representative for one runtime environment from replacing an entry for
-another. Each group keeps at least `ceil(group_size * 0.5)` entries. A group
-of seven keeps four. The selector sorts by the raw entry string, then the
-YAML context and block index. It pins all representatives before it removes
-any entry. Every family that shares a block must agree on a removal.
+another. The quota is `ceil(group_size * 0.5)`. A group of seven has four slots.
+
+Within a group, each pytest function gets one runnable entry per round until the selector fills the quota.
+The function identity includes the file path, class names and function name.
+It excludes parameter IDs, pytest options and test-list directives.
+For entries that select a file or directory, the selector uses the target path.
+For example, `a.py::TestA::test_run[x]` and `a.py::TestA::test_run[y]` share an identity.
+The same method in `TestB` has a different identity.
+If the group has more functions than slots, some functions can have no representative.
+
+The selector sorts entries by raw test string, YAML context and block index.
+It visits functions in order of their first entry.
+Function number `i` starts at parameter index `i % variant_count`, counting from zero.
+The selector skips waived entries and wraps around the list.
+It protects all representatives across families before it removes any duplicate from a shared block.
 
 Tier 2 applies GPU deduplication automatically. The console, decision JSON
 and dry-run summary show the `coverage_dedup` record, including waive
@@ -349,6 +352,13 @@ sources, representatives and removed entries. The quota applies to the
 family before Jenkins intersects the selection with any requested shards.
 A run limited to specific shards can omit a group's representatives.
 `coverage selection explain` shows impact before deduplication.
+
+Each retry can receive different merged waives for the same commit.
+Jenkins repeats setup and collection for coverage `-cbts` shards because their membership can change.
+It reuses individual passing test results across shards.
+Removing a waive can make a different entry eligible and displace a previous representative.
+The selector has no history of previous failures.
+A waive refresh during a run can also change which tests execute.
 
 Matching projections do not guarantee equal branch, input, assertion or
 fault coverage. The policy uses the changed functions and their consumers.

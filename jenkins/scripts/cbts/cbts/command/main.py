@@ -212,7 +212,6 @@ def _coverage_decline_category(reason: str) -> str:
         ("non-Python residual file", "non_python"),
         ("shared test infrastructure change", "shared_test_infrastructure"),
         ("zero-touch residual file", "zero_touch"),
-        ("no runtime file coverage", "no_runtime_coverage"),
         ("no usable diff", "no_usable_diff"),
         ("import-executed change", "import_executed"),
         ("unparsable source", "unparsable_source"),
@@ -458,8 +457,7 @@ def _load_pr_inputs(input_json_path: Path, repo_root: Path) -> PRInputs:
     type=click.Choice(NO_DATA_POLICIES),
     default=DEFAULT_NO_DATA_POLICY,
     help="How to treat a changed function with no rows in the coverage DB: "
-    "'file' uses runtime touches, keeps all file touches for compiled kernels, and declines "
-    "without runtime evidence for Python functions. 'importers' uses only the "
+    "'file' keeps all tests that touched the file. 'importers' uses only the "
     "file's <module> touch set, 'ignore' treats it as impacting nothing "
     f"(default: {DEFAULT_NO_DATA_POLICY}).",
 )

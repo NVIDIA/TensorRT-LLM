@@ -281,6 +281,18 @@ class InfraDryRunPipelineTest(unittest.TestCase):
         self.assertIn("trtllm_utils.uploadArtifacts(", audit)
         self.assertNotIn("curl --noproxy", audit)
 
+    def test_coverage_shards_reuse_only_individual_test_results(self) -> None:
+        launch = _function_body(L0_TEST, "launchTestJobs", "launchTestJobsForImagesSanityCheck")
+        self.assertRegex(
+            launch,
+            r"def reuseStage = key in testFilter\[REUSE_STAGE_LIST\]\s*"
+            r'if \(reuseStage && testFilter\[CBTS_RESULT\]\?\.scope == "coverage"'
+            r" && key\.endsWith\(CBTS_STAGE_SUFFIX\)\) \{\s*"
+            r'echo "[^"]*"\s*reuseStage = false\s*\}\s*'
+            r'if \(reuseStage\) \{\s*stage\("Skip - Reused"\)',
+        )
+        self.assertIn("def stageNamePattern = getTestReuseStagePattern(stageName)", L0_TEST)
+
 
 if __name__ == "__main__":
     unittest.main()
