@@ -262,6 +262,17 @@ def _validate_progress_modes(executor: PyExecutor) -> None:
     # channels are process state that contract does not carry.
     if executor.checkpoint is not None:
         raise ValueError("Idle notification does not support checkpoint mode")
+    # A model's own broadcaster (RuntimeHooks.request_broadcaster_cls) that overrides
+    # broadcast() takes none of the idle hooks, and need not return the requests rank 0's
+    # deferred fetch took, so its group keeps the existing wait.
+    from .request_utils import RequestBroadcaster
+
+    broadcaster = executor.request_broadcaster
+    if (
+        isinstance(broadcaster, RequestBroadcaster)
+        and type(broadcaster).broadcast is not RequestBroadcaster.broadcast
+    ):
+        raise ValueError("Idle notification requires RequestBroadcaster's own broadcast()")
     # Without attention DP, a staged benchmark schedule can leave one rank idle
     # before the others (a rank that retires a timed-out request alone, as the
     # executor's fetch notes), so the ranks would not enter the idle vote together.

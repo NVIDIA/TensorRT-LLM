@@ -468,6 +468,9 @@ than disabling model features or forcing an incompatible notification path:
 * Gen-admission timing/clock synchronization, which requires executor-loop ticks;
 * resident checkpoint mode, whose process capture and restore do not carry this
   policy's channels;
+* a model's own request broadcast (a ``RuntimeHooks.request_broadcaster_cls``
+  that overrides ``RequestBroadcaster.broadcast``), which takes none of the idle
+  hooks;
 * a staged benchmark request schedule without attention DP, where one rank can
   reach the idle fetch before the others.
 

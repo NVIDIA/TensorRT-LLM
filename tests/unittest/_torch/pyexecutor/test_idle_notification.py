@@ -1587,6 +1587,63 @@ def test_two_rank_fetch_preserves_collective_order_and_progress(
     assert notices.empty()
 
 
+@pytest.mark.parametrize("attention_dp", [False, True])
+@pytest.mark.parametrize("runtime", ["refused", "prepared"])
+def test_a_model_broadcast_without_the_idle_hooks_fetches_the_ordinary_way(
+    runtime, attention_dp
+) -> None:
+    """With the runtime refused, as the progress check leaves it for _OwnBroadcast, the idle fetch
+    calls the model's broadcast() with its own arguments only, on every rank. A prepared runtime
+    would pass it idle_fetch, which it does not take: the TypeError the check keeps from the
+    executor loop."""
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
+    barrier = threading.Barrier(2, timeout=5)
+    values = [None, None]
+
+    def gather(rank, value):
+        values[rank] = value
+        barrier.wait()
+        result = list(values)
+        barrier.wait()
+        return result
+
+    def run(rank):
+        executor = _ordinary_executor()
+        executor.enable_attention_dp = attention_dp
+        executor.dist.rank = rank
+        executor.dist.has_pp = False
+        executor.dist.supports_single_round_broadcast = False
+        executor.dist.allgather = lambda value: gather(rank, value)
+        executor.dist.broadcast_int64 = lambda header, **kwargs: gather(rank, header)[0]
+        executor.is_shutdown = False
+        executor._idle_notification_runtime = (
+            None if runtime == "refused" else Mock(spec=IdleNotificationRuntime)
+        )
+        executor.hang_detector = SimpleNamespace(pause=nullcontext)
+        executor.executor_request_queue = SimpleNamespace(
+            get_from_request_queue=Mock(return_value=[]),
+            can_fetch_without_waiting=lambda **kwargs: False,
+        )
+        executor._handle_special_queue_items = lambda items: items
+        calls = []
+        executor.request_broadcaster = _OwnBroadcast(executor.dist, executor.hang_detector, calls)
+        waiting = Mock()
+        waiting.__len__ = Mock(return_value=0)
+        if runtime == "prepared":
+            with pytest.raises(TypeError, match="idle_"):
+                PyExecutor._fetch_and_enqueue_requests(executor, waiting, 0)
+            return calls
+        PyExecutor._fetch_and_enqueue_requests(executor, waiting, 0)
+        waiting.add_requests.assert_called_once_with([])
+        return calls
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        calls = list(workers.map(run, (0, 1)))
+    expected = [] if runtime == "prepared" else [{"known_nonempty": False, "prefer_cpu": True}]
+    assert calls == [expected, expected]
+
+
 @pytest.mark.parametrize(
     "field,value",
     [
@@ -1602,6 +1659,43 @@ def test_unsupported_progress_modes_are_rejected_without_disabling_them(field, v
     with pytest.raises(ValueError):
         _validate_progress_modes(executor)
     assert getattr(executor, field) is value
+
+
+class _OwnBroadcast(RequestBroadcaster):
+    """The shape of main's Kimi K3.1 SM103 broadcaster (RuntimeHooks.request_broadcaster_cls): its
+    own broadcast(), which takes none of the idle hooks and returns rank 0's own list."""
+
+    def __init__(self, dist, hang_detector, calls=None):
+        super().__init__(dist, hang_detector)
+        self.calls = [] if calls is None else calls
+
+    def broadcast(self, new_requests, *, known_nonempty=False, prefer_cpu=False):
+        self.calls.append({"known_nonempty": known_nonempty, "prefer_cpu": prefer_cpu})
+        received = super().broadcast(
+            new_requests, known_nonempty=known_nonempty, prefer_cpu=prefer_cpu
+        )
+        return new_requests if self.dist.rank == 0 else received
+
+
+class _OwnPayloads(RequestBroadcaster):
+    """A model's broadcaster that changes only the payload encoding, which the idle path leaves."""
+
+    def _root_payloads(self, new_requests):
+        return super()._root_payloads(new_requests)
+
+
+def test_a_model_broadcaster_that_replaces_broadcast_keeps_the_existing_wait() -> None:
+    """A broadcaster whose broadcast() is not RequestBroadcaster's own is refused; one that changes
+    only the payload encoding is admitted. Fail-before: both were admitted, and the idle fetch then
+    passed the idle hooks to a broadcast() that takes none."""
+    executor = _ordinary_executor()
+    executor.request_broadcaster = object.__new__(_OwnBroadcast)
+    executor.request_broadcaster.sync_clock = False
+    with pytest.raises(ValueError, match=r"RequestBroadcaster's own broadcast\(\)"):
+        _validate_progress_modes(executor)
+    executor.request_broadcaster = object.__new__(_OwnPayloads)
+    executor.request_broadcaster.sync_clock = False
+    _validate_progress_modes(executor)
 
 
 @pytest.mark.parametrize("attention_dp", [False, True])
@@ -2694,6 +2788,7 @@ def test_one_rank_opt_out_disables_group_before_socket_or_communicator_dup(monke
         "world_mismatch",
         "progress_mode",
         "mtp_mixin_default",
+        "model_broadcast",
         "peer_unavailable",
         "invalid_selection",
         "vrf",
@@ -2738,6 +2833,10 @@ def test_auto_selection_uses_capabilities_without_force(monkeypatch, scenario) -
         executor.model_engine.spec_metadata = metadata
         executor.model_engine._get_spec_worker = lambda: None
         executor.model_engine.model = _MixinDefaultWrapper()
+    elif scenario == "model_broadcast":
+        # Main's Kimi K3.1 SM103 broadcaster's shape (RuntimeHooks.request_broadcaster_cls).
+        executor.request_broadcaster = object.__new__(_OwnBroadcast)
+        executor.request_broadcaster.sync_clock = False
     elif scenario == "non_mpi":
         executor.dist = object()
     monkeypatch.setattr(runtime.socket, "gethostname", Mock(return_value="worker.example"))
@@ -2800,11 +2899,15 @@ def test_auto_selection_uses_capabilities_without_force(monkeypatch, scenario) -
             .args[0][0]
             .startswith("no fabric card for its GPU (not-fabric)")
         )
-    if scenario in ("progress_mode", "mtp_mixin_default"):
+    if scenario in ("progress_mode", "mtp_mixin_default", "model_broadcast"):
         # This rank's entry in the group's failure allgather names the failed check.
         failure, _ = comm.allgather.call_args_list[-1].args[0]
         assert failure.startswith("unsupported or incomplete executor progress contract (")
-        named = "resource-governor" if scenario == "progress_mode" else "built-in MTP worker"
+        named = {
+            "progress_mode": "resource-governor",
+            "mtp_mixin_default": "built-in MTP worker",
+            "model_broadcast": "RequestBroadcaster's own broadcast()",
+        }[scenario]
         assert named in failure
     if scenario == "vrf":
         # Only the VRF holds the card's address: NIQL binds it there, and ZeroMqQueue, which binds
