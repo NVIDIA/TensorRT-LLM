@@ -700,6 +700,7 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
             lc.prev_num_accepted_tokens,
             st.replay_meta.replay_history_size,
             replay_value_tile=self.options.replay_value_tile,
+            launch_with_pdl=True,
             A_log=A_log,
             dt_bias=dt_bias,
             use_qk_l2norm_in_kernel=True,
