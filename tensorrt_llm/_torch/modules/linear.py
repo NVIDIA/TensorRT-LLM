@@ -5498,7 +5498,8 @@ class Linear(nn.Module):
         if not mpi_disabled():
             eligible = (quant_config_has_nvfp4_activation_quantization(
                 self.quant_config) and get_sm_version() >= 100
-                        and self.in_features % 128 == 0)
+                        and self.in_features % 128 == 0
+                        and ipc_nvls_supported())
         else:
             if not ENABLE_TORCH_DIST_NVLS:
                 return
@@ -5545,7 +5546,8 @@ class Linear(nn.Module):
             except (AttributeError, NotImplementedError):
                 return
             eligible = self._gemm_allreduce_process_group is not None
-        self.use_fused_gemm_allreduce = eligible and ipc_nvls_supported()
+            # TorchDist agrees on NVLS support during collective preparation.
+        self.use_fused_gemm_allreduce = eligible
 
     def _replan_locality_domain(self) -> None:
         """Plan locality domain execution from the final effective Linear config."""

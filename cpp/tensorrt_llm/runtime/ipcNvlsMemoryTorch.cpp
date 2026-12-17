@@ -215,12 +215,12 @@ public:
     IpcNvlsHandle* allocate(size_t bytes) const override
     {
 #if ENABLE_MULTI_DEVICE && !ENABLE_NVSHMEM
-        TLLM_CHECK_WITH_INFO(ipcNvlsSupported(), "Switch multicast is not supported on this system.");
         TLLM_CHECK_WITH_INFO(bytes > 0, "NVLS allocation size must be positive");
 
         std::shared_ptr<IpcCommunicator> communicator;
         CUresult allocationResult{};
-        auto const handleType = detail::getIpcNvlsMemHandleType(&allocationResult);
+        auto const handleType
+            = ipcNvlsSupported() ? detail::getIpcNvlsMemHandleType(&allocationResult) : CU_MEM_HANDLE_TYPE_NONE;
         // Abstract Unix sockets require both a shared host and network namespace.
         constexpr size_t kHostIdLength = 36;
         constexpr size_t kNamespaceIdOffset = 1 + kHostIdLength;
@@ -240,6 +240,14 @@ public:
             }
         }
         auto const metadata = checkAllocationResult(allocationResult, localMetadata);
+        // Agree on unsupported peers before comparing their handle types.
+        for (size_t offset = 1; offset < metadata.size(); offset += localMetadata.size() + 1)
+        {
+            if (metadata[offset] == CU_MEM_HANDLE_TYPE_NONE)
+            {
+                throw IpcNvlsUnsupportedError("Switch multicast is not supported on every TorchDist rank");
+            }
+        }
         bool sameSocketNamespace = localMetadata[1] != 0;
         for (size_t offset = 1; offset < metadata.size(); offset += localMetadata.size() + 1)
         {

@@ -304,17 +304,27 @@ def test_convert_swaps_classes_in_place():
 
 
 @pytest.mark.parametrize(
-    ("layout", "visual_gen", "build_supported"),
-    [(None, True, True), ("token_sharded", True, True), (None, False, True), (None, True, False)],
+    ("layout", "visual_gen", "build_supported", "nvls_supported"),
+    [
+        (None, True, True, True),
+        ("token_sharded", True, True, True),
+        (None, False, True, True),
+        (None, True, False, True),
+        (None, True, True, False),
+    ],
 )
 def test_wan_token_sharded_tp_disables_fusion_before_weight_creation(
-    monkeypatch: pytest.MonkeyPatch, layout: str | None, visual_gen: bool, build_supported: bool
+    monkeypatch: pytest.MonkeyPatch,
+    layout: str | None,
+    visual_gen: bool,
+    build_supported: bool,
+    nvls_supported: bool,
 ) -> None:
     monkeypatch.setenv("TRTLLM_GEMM_ALLREDUCE_FUSION_ENABLED", "1")
     monkeypatch.setattr(linear_module, "mpi_disabled", lambda: True)
     monkeypatch.setattr(linear_module, "ENABLE_TORCH_DIST_NVLS", build_supported)
     monkeypatch.setattr(linear_module, "get_sm_version", lambda: 90)
-    monkeypatch.setattr(linear_module, "ipc_nvls_supported", lambda: True)
+    monkeypatch.setattr(linear_module, "ipc_nvls_supported", lambda: nvls_supported)
     monkeypatch.setattr(torch.classes, "trtllm", SimpleNamespace(GemmAllreduceRunner=object))
     if visual_gen:
         vg_mapping = VisualGenMapping(world_size=_TP, rank=0, tp_size=_TP)
@@ -342,7 +352,8 @@ def test_wan_token_sharded_tp_disables_fusion_before_weight_creation(
         assert linear.reduce_output
         assert linear.all_reduce is not None
         assert linear._enable_gemm_allreduce_fusion is not token_sharded
-    # Build and mapping capabilities are checked before weights exist.
+    # Build and mapping capabilities are checked before weights exist. Local
+    # NVLS support must not bypass the later collective preparation.
     eligible = build_supported and visual_gen and not token_sharded
     assert block.ffn.down_proj.use_fused_gemm_allreduce is eligible
     if token_sharded:
