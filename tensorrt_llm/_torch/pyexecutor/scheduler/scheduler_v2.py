@@ -3933,9 +3933,10 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         A pass with context candidates and generation rows runs context first;
         decode runs only when no context chunk can be scheduled. The one bound on
-        decode starvation is the decode interval: that many decode-only passes
-        after each context step, counted down on every pass that has generation
-        rows. Remote-tail (attention-DP) phases keep their own separation.
+        decode starvation is the decode interval: that many scheduling passes
+        after each context step hold context back, counted down on every pass
+        (with or without generation rows). Remote-tail (attention-DP) phases
+        keep their own separation.
         """
         if self.remote_tail_phase is not None or exclusive_remote_mode is not None:
             return False, pending_ctx
