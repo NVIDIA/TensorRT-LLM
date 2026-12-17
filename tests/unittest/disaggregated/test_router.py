@@ -4977,6 +4977,36 @@ async def test_active_kv_late_finish_after_rejoin():
 
 
 @pytest.mark.asyncio
+async def test_disabled_active_kv_keeps_only_backlog(monkeypatch):
+    router = ConversationRouter(server_role=None,
+                                servers=["s1"],
+                                new_conversation_min_match_blocks=0)
+    req = ChatCompletionRequest(
+        model="m",
+        messages=[{
+            "role": "user",
+            "content": "ok"
+        }],
+        conversation_params=ConversationParams(conversation_id="c"))
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Disabled residency must skip KV accounting")
+
+    for name in ("_prepare_active_kv_turn", "_record_active_kv",
+                 "_finish_active_kv", "_inc_inflight_req", "_dec_inflight_req"):
+        monkeypatch.setattr(router, name, unexpected)
+    assert not router.routing_key_needs_thread(req)
+    await router.get_next_server(req)
+    assert router._server_content_load["s1"] > 0
+    await router.finish_request(req)
+    assert router._server_content_load["s1"] == 0
+    await router.get_next_server_by_key(router.routing_key(req), req_id=1)
+    assert router._server_content_load["s1"] == 1
+    await router.finish_request_by_id(1)
+    assert router._server_content_load["s1"] == 0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("follow", ["specific", "always"])
 @pytest.mark.parametrize("source", ["tools", "b64", "usage", "tokenize"])
 async def test_active_kv_independent_of_backlog(follow, source, monkeypatch):

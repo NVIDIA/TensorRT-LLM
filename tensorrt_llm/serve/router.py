@@ -2338,7 +2338,7 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                                failed=None if success else req_key)
 
     def _inc_inflight_req(self, req_key: Optional[object], server: str) -> None:
-        if self._active_kv_ttl_s <= 0 or req_key is None:
+        if req_key is None:
             return
         self._server_inflight_reqs[server] += 1
         self._req_inflight_server[req_key] = server
@@ -2744,6 +2744,22 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                             "followed a matching earlier conversation")
         return server, load
 
+    def _prepare_active_kv_turn(
+        self, request: OpenAIRequest, needs_content: bool
+    ) -> tuple[Optional[int], Optional[float], Optional[int],
+               Optional[list[int]], int]:
+        """Compute backlog before hashing, then use any newly produced IDs for residency."""
+        num_tokens = block_tokens = weight = None
+        if self._follow_every_match:
+            num_tokens, block_tokens = self._request_tokens(request)
+        else:
+            weight = self._estimate_content_weight(request)
+        relayed = self._relayed_token_count(request)
+        hashes = (self._conversation_content_hashes(request)
+                  if needs_content else None)
+        kv_tokens = relayed or self._estimate_prompt_tokens_fast(request)
+        return num_tokens, block_tokens, weight, hashes, kv_tokens
+
     # ── public interface ──
 
     async def get_next_server(self,
@@ -2760,27 +2776,24 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         if conv_id:
             needs_content = self._needs_content(conv_id, exclude_server)
 
-            def prepare():
-                num_tokens = block_tokens = weight = None
+            if self._active_kv_ttl_s:
+                if (needs_content or not self._follow_every_match
+                        or self.routing_key_needs_thread(request)):
+                    prepared = await asyncio.to_thread(
+                        self._prepare_active_kv_turn, request, needs_content)
+                else:
+                    prepared = self._prepare_active_kv_turn(request, False)
+                num_tokens, block_tokens, weight, content_hashes, kv_toks = prepared
+            else:
+                # Keep the disabled sticky path free of KV preparation.
+                num_tokens = block_tokens = weight = content_hashes = kv_toks = None
                 if self._follow_every_match:
                     num_tokens, block_tokens = self._request_tokens(request)
                 else:
                     weight = self._estimate_content_weight(request)
-                kv_tokens = (self._relayed_token_count(request)
-                             if self._active_kv_ttl_s > 0 else None)
-                hashes = (self._conversation_content_hashes(request)
-                          if needs_content else None)
-                if self._active_kv_ttl_s > 0 and kv_tokens is None:
-                    kv_tokens = self._estimate_prompt_tokens_fast(request)
-                return num_tokens, block_tokens, weight, hashes, kv_tokens
-
-            if needs_content or (self._active_kv_ttl_s > 0 and
-                                 (not self._follow_every_match
-                                  or self.routing_key_needs_thread(request))):
-                prepared = await asyncio.to_thread(prepare)
-            else:
-                prepared = prepare()
-            num_tokens, block_tokens, weight, content_hashes, kv_toks = prepared
+                if needs_content:
+                    content_hashes = await asyncio.to_thread(
+                        self._conversation_content_hashes, request)
             async with self._lock:
                 if self._is_routable_session(conv_id, exclude_server):
                     # Sticky hit: keep the pinned server, refresh LRU only.
@@ -2798,13 +2811,13 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                 if num_tokens is not None:
                     self._record_conversation_tokens_setter(
                         id(request), conv_id, previous)
-                if self._active_kv_ttl_s > 0:
+                if kv_toks is not None:
                     self._record_active_kv(self._get_active_kv_id(request),
                                            server,
                                            kv_toks,
                                            req_key=id(request),
                                            pin=conv_id)
-                self._inc_inflight_req(id(request), server)
+                    self._inc_inflight_req(id(request), server)
                 await self._register_request(server, request)
                 self._add_content_load(server, request,
                                        weight if load is None else load)
@@ -2823,7 +2836,8 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
             if matched_id is not None:
                 server, _ = self._session_table[matched_id]
                 self._update_session(matched_id, server, block_hashes)
-                self._inc_inflight_req(id(request), server)
+                if self._active_kv_ttl_s:
+                    self._inc_inflight_req(id(request), server)
                 await self._register_request(server, request)
                 self._add_content_load(server, request, weight)
                 logger.debug(
@@ -2839,7 +2853,8 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
             if server is None:
                 raise ValueError(
                     f"No available servers after excluding {exclude_server}")
-            self._inc_inflight_req(id(request), server)
+            if self._active_kv_ttl_s:
+                self._inc_inflight_req(id(request), server)
             await self._register_request(server, request)
             self._add_content_load(server, request, weight)
             implicit_id = self._generate_implicit_id()
@@ -2858,7 +2873,7 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
             server = await self._unregister_request(request)
             self._remove_content_load(server, request)
             self._finish_conversation_tokens(id(request), success)
-            if self._active_kv_ttl_s > 0:
+            if self._active_kv_ttl_s:
                 self._dec_inflight_req(id(request))
                 self._finish_active_kv(id(request), success)
             loads = {s: self._get_content_load(s) for s in self._servers}
@@ -2878,7 +2893,7 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         return self._follow_every_match or self._active_kv_ttl_s > 0
 
     def routing_key_needs_thread(self, request: OpenAIRequest) -> bool:
-        if not self.routing_key_is_cpu_bound:
+        if not self._follow_every_match and not self._active_kv_ttl_s:
             return False
         if isinstance(request, ChatCompletionRequest):
             if request.prompt_token_ids is not None:
@@ -2905,7 +2920,7 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         ``active_kv_id`` so the coordinator maintains per-server active resident
         KV totals without changing in-flight request-count load tracking.
         """
-        if not self._follow_every_match and self._active_kv_ttl_s <= 0:
+        if not self._follow_every_match and not self._active_kv_ttl_s:
             return self._get_conversation_id(request)
         return self._conversation_key(request, include_content=False)
 
@@ -2974,17 +2989,18 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                         f"No available servers after excluding {exclude_server}"
                     )
                 load = num_tokens
-            req_handle = ("req_id", req_id) if req_id is not None else None
-            kv_key = active_kv_id or conv_id
-            if self._active_kv_ttl_s > 0 and kv_key:
-                kv_toks = (active_kv_tokens
-                           if active_kv_tokens is not None else num_tokens)
-                self._record_active_kv(kv_key,
-                                       server,
-                                       kv_toks,
-                                       req_key=req_handle,
-                                       pin=conv_id)
-            self._inc_inflight_req(req_handle, server)
+            if self._active_kv_ttl_s:
+                req_handle = ("req_id", req_id) if req_id is not None else None
+                kv_key = active_kv_id or conv_id
+                if kv_key:
+                    kv_toks = (active_kv_tokens
+                               if active_kv_tokens is not None else num_tokens)
+                    self._record_active_kv(kv_key,
+                                           server,
+                                           kv_toks,
+                                           req_key=req_handle,
+                                           pin=conv_id)
+                self._inc_inflight_req(req_handle, server)
             # The backlog when the key carries a token count, else 1
             # (request-count load: there is no request object at the
             # coordinator). Keyed by the disagg req_id -- the sole id crossing
@@ -2995,8 +3011,8 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
             if req_id is not None:
                 self._coord_pending[req_id] = (server, load)
                 if conv_id and num_tokens is not None:
-                    self._record_conversation_tokens_setter(
-                        req_handle, conv_id, previous)
+                    self._record_conversation_tokens_setter(("req_id", req_id),
+                                                            conv_id, previous)
         return server, {
             "server_info": self._server_info.get(server, {})
         }, req_id
@@ -3007,7 +3023,7 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         async with self._lock:
             req_handle = ("req_id", req_id)
             self._finish_conversation_tokens(req_handle, success)
-            if self._active_kv_ttl_s > 0:
+            if self._active_kv_ttl_s:
                 self._finish_active_kv(req_handle, success)
                 self._dec_inflight_req(req_handle)
             pending = self._coord_pending.pop(req_id, None)
