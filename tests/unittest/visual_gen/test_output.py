@@ -1132,6 +1132,32 @@ def test_save_keywords_override_the_mp4_settings_of_that_save(
     assert encoding._x264_settings.get() is None
 
 
+@pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
+def test_a_failed_encode_restores_the_caller_x264_settings(tmp_path, batch):
+    sentinel = encoding.X264Settings(preset="veryslow", crf=7)
+    seen = []
+
+    def failing_encode(*_args, **_kwargs):
+        seen.append(encoding._x264_settings.get())
+        raise RuntimeError("encoder failed")
+
+    output = VisualGenOutput(
+        video=torch.zeros(2 if batch else 1, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24
+    )
+    path = [tmp_path / "a.mp4", tmp_path / "b.mp4"] if batch else tmp_path / "out.mp4"
+    token = encoding._x264_settings.set(sentinel)
+    try:
+        with (
+            patch.object(encoding, "save_videos" if batch else "save_video", failing_encode),
+            pytest.raises(RuntimeError, match="encoder failed"),
+        ):
+            output.save(path, x264_preset="fast", x264_crf=18)
+        assert seen == [encoding.X264Settings(preset="fast", crf=18)]
+        assert encoding._x264_settings.get() is sentinel
+    finally:
+        encoding._x264_settings.reset(token)
+
+
 def test_a_bad_preset_variable_is_refused_before_an_mp4_is_written(tmp_path, monkeypatch):
     monkeypatch.setenv(_PRESET_ENV, "turbo")
     output = VisualGenOutput(video=torch.zeros(1, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24)
