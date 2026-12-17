@@ -537,18 +537,6 @@
       "additionalProperties": false,
       "description": "Linear quantization configuration with per-step quantization exclusions.",
       "properties": {
-        "activation_4over6": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/NVFP4FourOverSixConfig"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Four Over Six activation quantization for NVFP4 linear layers."
-        },
         "clamp_val": {
           "anyOf": [
             {
@@ -681,50 +669,6 @@
         }
       },
       "title": "LinearQuantConfig",
-      "type": "object"
-    },
-    "NVFP4FourOverSixConfig": {
-      "additionalProperties": false,
-      "description": "Four Over Six activation quantization for NVFP4 linear layers.",
-      "properties": {
-        "e4m3_max": {
-          "default": 256,
-          "description": "E4M3 maximum of the global scale, e4m3_max * 6 / amax.",
-          "enum": [
-            256,
-            448
-          ],
-          "title": "E4M3 Max",
-          "type": "integer"
-        },
-        "err_mode": {
-          "default": "MSE",
-          "description": "Error used to choose the block scale.",
-          "enum": [
-            "MAE",
-            "MSE"
-          ],
-          "title": "Err Mode",
-          "type": "string"
-        },
-        "input_scale_e4m3_max": {
-          "default": 448,
-          "description": "E4M3 maximum the checkpoint input_scale was computed with.",
-          "enum": [
-            256,
-            448
-          ],
-          "title": "Input Scale E4M3 Max",
-          "type": "integer"
-        },
-        "search": {
-          "default": true,
-          "description": "Choose between the x6 and x4 block scales. False keeps the standard encoding on the same path, as a control.",
-          "title": "Search",
-          "type": "boolean"
-        }
-      },
-      "title": "NVFP4FourOverSixConfig",
       "type": "object"
     },
     "ParallelConfig": {
@@ -1021,18 +965,6 @@
       "additionalProperties": false,
       "description": "Serializable quantization configuration class, part of the PretrainedConfig.",
       "properties": {
-        "activation_4over6": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/NVFP4FourOverSixConfig"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Four Over Six activation quantization for NVFP4 linear layers."
-        },
         "clamp_val": {
           "anyOf": [
             {
@@ -1591,6 +1523,11 @@
             },
             {
               "additionalProperties": true,
+              "properties": {
+                "activation_4over6": {
+                  "type": "null"
+                }
+              },
               "type": "object"
             },
             {
@@ -1967,6 +1904,9 @@
         {
           "additionalProperties": true,
           "properties": {
+            "activation_4over6": {
+              "type": "null"
+            },
             "ignore_steps": {
               "items": {
                 "minimum": 0,

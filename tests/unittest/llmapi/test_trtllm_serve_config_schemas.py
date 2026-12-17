@@ -1040,6 +1040,28 @@ def test_visual_gen_block_and_step_modes_are_globally_exclusive(
     assert (not errors) == valid, [error.message for error in errors]
 
 
+@pytest.mark.parametrize(
+    "config,valid",
+    [
+        ({"quant_config": {"quant_algo": "NVFP4", "activation_4over6": {}}}, False),
+        ({"quant_config": {"quant_algo": "NVFP4", "activation_4over6": None}}, True),
+        (
+            {"vae_config": {"quant_conv_config": {"quant_algo": "FP8", "activation_4over6": {}}}},
+            False,
+        ),
+        ({"vae_config": {"quant_conv_config": {"quant_algo": "FP8"}}}, True),
+    ],
+)
+def test_visual_gen_rejects_activation_4over6(schemas, config, valid) -> None:
+    errors = list(Draft202012Validator(schemas[generator.VISUAL_GEN_SCHEMA]).iter_errors(config))
+    assert (not errors) == valid, [error.message for error in errors]
+    for name in ("QuantConfig", "LinearQuantConfig"):
+        assert (
+            "activation_4over6"
+            not in (schemas[generator.VISUAL_GEN_SCHEMA]["$defs"][name]["properties"])
+        )
+
+
 def test_visual_gen_attention_steps_allow_static_linear_weights_and_lora(schemas):
     config = {
         "quant_config": {"quant_algo": "FP8", "dynamic": False},

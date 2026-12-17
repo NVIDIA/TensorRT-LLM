@@ -266,6 +266,7 @@ loads the layer. If a checkpoint already stores `amax / (6 * 256)`, set
 Four Over Six applies to NVFP4 checkpoints and to the NVFP4 layers of
 `MIXED_PRECISION` checkpoints. A layer entry in `quantized_layers` overrides the
 checkpoint entry. The feature needs Blackwell GPUs and FP16 or BF16 activations.
+VisualGen does not support Four Over Six and rejects the `activation_4over6` field.
 Fused RMSNorm, SwiGLU and attention output kernels do not quantize the input of
 these layers. The layers quantize their own input, and the scale search adds work
 to each quantization. In a test with a 27B Qwen3.5 model on GB300 with MTP,
