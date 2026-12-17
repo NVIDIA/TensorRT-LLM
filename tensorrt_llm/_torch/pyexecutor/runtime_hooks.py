@@ -661,8 +661,9 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine scheduler - no_mix_steps: context-only and decode-only steps; step composition
     # is the scheduler's.
     no_mix_steps: bool = False
-    # With no_mix_steps: after each context step, this many decode-only steps run before context is admitted again
-    # (0: context is admitted on every step that has it).
+    # With no_mix_steps: after each context step, context is held back for this many scheduling passes (every pass
+    # counts, with or without generation rows; a pass with generation rows runs decode-only) (0: context is admitted
+    # on every step that has it).
     # MV2-EXCEPTION(modelcore): engine scheduler - no_mix_decode_interval: decode-only steps after a context step;
     # step composition is the scheduler's.
     no_mix_decode_interval: int = 0
