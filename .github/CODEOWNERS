@@ -451,6 +451,12 @@
 # Domain-local overrides and co-ownership rules also live in the module sections.
 # Later sections can override these entries; keep intentional precedence explicit.
 # New files use directory rules unless another matching rule overrides them.
+
+# Serving YAML schema generator, generated schemas, and regression tests.
+/scripts/generate_trtllm_serve_schemas.py @Mgluhovskoi @NVIDIA/trt-llm-usage-telemetry-devs
+/tensorrt_llm/schemas/trtllm-serve-*.schema.json @Mgluhovskoi @NVIDIA/trt-llm-usage-telemetry-devs
+/tests/unittest/llmapi/test_trtllm_serve_config_schemas.py @Mgluhovskoi @NVIDIA/trt-llm-usage-telemetry-devs
+
 /tests/unittest/_torch/disaggregation/test_kv_cache_transceiver_creation.py @NVIDIA/trt-llm-kv-cache-manager-devs @NVIDIA/trt-llm-disagg-devs
 /tests/unittest/_torch/kernels/fused_ops/test_gelu_tanh_mul_fp4_quant.py @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/_torch/kernels/fused_ops/test_rmsnorm_fp4_quant.py @NVIDIA/trt-llm-runtime-devs

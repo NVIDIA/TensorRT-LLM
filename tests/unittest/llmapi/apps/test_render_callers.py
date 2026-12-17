@@ -58,12 +58,9 @@ class TestResourceGovernor:
     def _governor(self, tokenizer, chat_template=None):
         from tensorrt_llm.serve.resource_governor import ResourceGovernor
 
-        governor = object.__new__(ResourceGovernor)
-        governor.tokenizer = tokenizer
-        governor.model_config = SimpleNamespace(model_type=MODEL_TYPE)
-        governor.processor = None
-        governor.chat_template = chat_template
-        return governor
+        return ResourceGovernor(
+            None, tokenizer, SimpleNamespace(model_type=MODEL_TYPE), chat_template=chat_template
+        )
 
     async def _convert(self, governor, **overrides):
         kwargs = {
@@ -920,7 +917,11 @@ class TestKimiK3MessagesAndCountTokens:
 
         def generate_async(*, inputs, **kwargs):
             # Token ids run as given; text is tokenized the way kimi_k3's input processor does.
-            executed = inputs.get("prompt_token_ids") or tokenizer(inputs["prompt"]).input_ids
+            raw_ids = inputs.get("prompt_token_ids")
+            if raw_ids is not None:
+                executed = raw_ids.tolist() if hasattr(raw_ids, "tolist") else list(raw_ids)
+            else:
+                executed = tokenizer(inputs["prompt"]).input_ids
             engine["executed"] = executed
             return SimpleNamespace(request_id=1, prompt_token_ids=executed, finished=True)
 

@@ -243,6 +243,7 @@ set(TRTLLM_LINK_LIBS
     csa2_sparse_decode_src
     csa2_indexer_sm103_src
     csa2_sm103_kernels_src
+    engram_sm103_src
     fusedSamplingKernels_src
     mhcKernels_src
     ${DECODER_SHARED_TARGET_0}
