@@ -324,9 +324,10 @@ def test_no_drafts_step_matches_stock_worker():
     stock_in["spec_metadata"].runtime_draft_len = fused_in["spec_metadata"].runtime_draft_len = 0
     # With no drafts every generation request verifies one row.
     for b in (stock_in, fused_in):
-        b["logits"] = b["logits"][:4]
         # The context's row, then the first row of each generation request's window of 2.
-        b["spec_metadata"].gather_ids = b["spec_metadata"].gather_ids[[0, 1, 3, 5]]
+        verified = [0, 1, 3, 5]
+        b["logits"] = b["logits"][verified]
+        b["spec_metadata"].gather_ids = b["spec_metadata"].gather_ids[verified]
     stock = _run_stock(stock_in, 1)
     fused = _run_fused(fused_in)
     for key in ("new_tokens", "new_tokens_lens", "next_draft_tokens", "next_new_tokens"):
