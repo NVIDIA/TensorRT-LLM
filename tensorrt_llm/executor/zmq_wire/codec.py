@@ -3621,7 +3621,7 @@ def _build_frame_rows(
     beam_cids: Optional[Collection[int]] = None,
     streaming_cids: Optional[Collection[int]] = None,
     prompt_len_by_client: Optional[Mapping[int, int]] = None,
-    effective_max_tokens_by_client: Optional[Mapping[int, int]] = None,
+    effective_max_tokens_by_client: Optional[Mapping[int, int | tuple[int, bool]]] = None,
     prior_token_counts: Optional[Mapping[tuple[int, int], int]] = None,
 ) -> list[wc.FrameRow]:
     from tensorrt_llm.executor.utils import ErrorResponse
@@ -3847,11 +3847,17 @@ def _build_frame_rows(
                 exp_pt = getattr(res, "expanded_prompt_tokens", None)
                 if exp_pt:
                     pi.expanded_prompt_tokens.extend(int(t) for t in exp_pt)
-                eff_max = getattr(res, "effective_max_tokens", None) or client_eff_max
-                pi.max_tokens = int(eff_max or 0)
+                # The by-client entry is (limit, clamped), or a bare limit that is not clamped.
+                # The result's own limit comes first; either side can report the clamp.
+                entry_max, entry_clamped = (
+                    client_eff_max if isinstance(client_eff_max, tuple) else (client_eff_max, False)
+                )
+                pi.max_tokens = int(getattr(res, "effective_max_tokens", None) or entry_max or 0)
                 if client_eff_max is not None:
                     emitted_eff_max_handles.add(handle)
-                pi.max_tokens_clamped = bool(getattr(res, "max_tokens_clamped", False))
+                pi.max_tokens_clamped = bool(
+                    getattr(res, "max_tokens_clamped", False) or entry_clamped
+                )
                 if ctx_usage is not None and is_non_final_row:
                     pi.prefill_usage.CopyFrom(disagg_codec.encode_prefill_usage(ctx_usage))
                 _populate_ctx_chunk_stats(pi, res)
@@ -4375,7 +4381,7 @@ def encode_step_responses_bytes(
     beam_cids: Optional[Collection[int]] = None,
     streaming_cids: Optional[Collection[int]] = None,
     prompt_len_by_client: Optional[Mapping[int, int]] = None,
-    effective_max_tokens_by_client: Optional[Mapping[int, int]] = None,
+    effective_max_tokens_by_client: Optional[Mapping[int, int | tuple[int, bool]]] = None,
     prior_token_counts: Optional[Mapping[tuple[int, int], int]] = None,
     backend: str | None = None,
 ) -> bytes:

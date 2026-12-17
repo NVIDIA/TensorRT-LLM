@@ -34,7 +34,9 @@ class TextPrompt(TypedDict):
     mm_processor_kwargs: NotRequired[Dict[str, Any]]
     """
     Optional multi-modal processor kwargs to be forwarded to the
-    input processor for mm input processing.
+    input processor for mm input processing. Video sampling options select
+    frames of a complete clip, or at decode when the loader received them.
+    They have no effect on a clip that is already sampled.
     """
 
     chat_template_applied: NotRequired[bool]
@@ -73,7 +75,9 @@ class TokensPrompt(TypedDict):
     mm_processor_kwargs: NotRequired[Dict[str, Any]]
     """
     Optional multi-modal processor kwargs to be forwarded to the
-    input processor for mm input processing.
+    input processor for mm input processing. Video sampling options select
+    frames of a complete clip, or at decode when the loader received them.
+    They have no effect on a clip that is already sampled.
     """
 
     multi_item_part_lens: NotRequired[List[int]]

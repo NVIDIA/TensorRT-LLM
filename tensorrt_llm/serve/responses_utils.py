@@ -1501,6 +1501,7 @@ async def _render_input_tokens(
     multimodal_server_config: Optional[MultimodalServerConfig] = None,
     chat_template: Optional[str] = None,
     input_processor: Optional[Any] = None,
+    media_processor: Any = None,
 ) -> tuple[PromptInputs, Optional[str]]:
     """Render the model input and template text for a Responses request."""
     messages = await _create_input_messages(
@@ -1526,7 +1527,10 @@ async def _render_input_tokens(
         for tool in _get_chat_completion_function_tools(request.tools)
     ]
     conversation, mm_coroutines, mm_placeholder_counts, mm_item_order = parse_chat_messages_coroutines(
-        messages, model_config, multimodal_server_config)
+        messages,
+        model_config,
+        multimodal_server_config,
+        processor=media_processor)
     has_media = any(message.get("media") for message in conversation)
     # Resolved before the tool-form decision: the same source drives both
     # the native-vs-flattened choice and the reasoning-kwargs injection.
@@ -1646,6 +1650,7 @@ async def request_preprocess(
     multimodal_server_config: Optional[MultimodalServerConfig] = None,
     chat_template: Optional[str] = None,
     input_processor: Optional[Any] = None,
+    media_processor: Any = None,
 ) -> tuple[PromptInputs, SamplingParams]:
     """Prepare prompt inputs and sampling parameters for a Responses request."""
     model_type = (None if use_harmony else
@@ -1701,6 +1706,7 @@ async def request_preprocess(
             tokenizer=tokenizer,
             model_config=model_config,
             processor=processor,
+            media_processor=media_processor,
             multimodal_server_config=multimodal_server_config,
             chat_template=chat_template,
             input_processor=input_processor,
