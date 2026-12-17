@@ -102,6 +102,25 @@ def _passkey_acceptance(llm, prompts, label: str, draft_len: int) -> float:
 _TEP4 = dict(tensor_parallel_size=4, moe_expert_parallel_size=4, enable_attention_dp=False)
 
 
+@pytest.fixture
+def require_tp_sum_multicast(request):
+    """Mirror _tp_sum_op: attention DP bypasses the sum, and IPC needs no multicast."""
+    parallel = request.getfixturevalue("parallel") if "parallel" in request.fixturenames else _TEP4
+    if parallel["enable_attention_dp"]:
+        return
+
+    import torch
+
+    from tensorrt_llm._torch.distributed.ops import MNNVLAllReduce
+    from tensorrt_llm.mapping import Mapping
+
+    tp = parallel["tensor_parallel_size"]
+    if MNNVLAllReduce.is_mnnvl(
+        Mapping(world_size=tp, tp_size=tp), torch.bfloat16, explicitly_requested=True
+    ):
+        request.getfixturevalue("require_multicast")
+
+
 class TestModelingV2Qwen38FlashNextFp8Sm10xDefault(LlmapiAccuracyTestHarness):
     """Every test requires modeling_v2, so a missed route fails rather than scoring the built-in."""
 
@@ -190,6 +209,7 @@ class TestModelingV2Qwen38FlashNextFp8Sm10xDefault(LlmapiAccuracyTestHarness):
     @skip_unserved_gpu
     @pytest.mark.skip_less_device(4)
     @pytest.mark.skip_less_device_memory(145000)
+    @pytest.mark.usefixtures("require_tp_sum_multicast")
     def test_tep4_fp8_kv_breakable_gsm8k_long_context(self, mocker):
         """Four GPUs at tep4: FP8 KV, breakable prefill graph, IndexShare, GSM8K + 3k-6k pass keys."""
         self._run_gsm8k_and_passkeys(
