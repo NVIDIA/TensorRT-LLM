@@ -104,6 +104,7 @@ def test_draft_moe(monkeypatch: pytest.MonkeyPatch, rows: int) -> None:
         local = (ids >= 4) & (ids < 8)
         perm = got[2]
         if tables is not None:
+            assert got[1].shape == (0, 3)
             assert perm.shape == (0, 8)
             perm = tables[0, 0, : rows * 3].view(rows, 3)
         else:
@@ -222,3 +223,63 @@ def test_draft_tile8_boundaries() -> None:
             expected[mask] = offset + torch.arange(count, device=ids.device, dtype=ids.dtype)
             offset += (count + 7) // 8 * 8
         assert torch.equal(permutation, expected)
+
+
+@torch.inference_mode()
+def test_draft_minimum_scale() -> None:
+    # A single unit input and unit FP4 weights make both FC1 outputs 2^-60.
+    # SwiGLU rounds to 2^-121, encoded as E4M3 64 with UE8M0 scale byte 0.
+    x = torch.zeros((1, 5120), device="cuda", dtype=torch.float32)
+    x[0, 0] = 1
+    ids = torch.tensor([[0, 1, 2]], device="cuda", dtype=torch.int32)
+    output, _, perm = torch.ops.trtllm.dsv4_draft_moe_sm103(
+        x.to(torch.float8_e4m3fn),
+        torch.full((160,), 127, device="cuda", dtype=torch.uint8),
+        torch.full((1, 1280, 2560), 0x22, device="cuda", dtype=torch.uint8),
+        torch.full((1, 1280, 160), 127 - 60, device="cuda", dtype=torch.uint8),
+        torch.full((1, 5120, 320), 0x22, device="cuda", dtype=torch.uint8),
+        torch.full((1, 5120, 20), 127 + 120, device="cuda", dtype=torch.uint8),
+        None,
+        ids,
+        torch.ones((1, 3), device="cuda", dtype=torch.bfloat16),
+        0,
+        1,
+        None,
+    )
+    # FC2 sums 576 live products of 2^-121 and 2^120.
+    assert perm[0, 0].item() == 0
+    torch.testing.assert_close(output[0], torch.full_like(output[0], 288))
+
+
+@torch.inference_mode()
+def test_draft_graph_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    calls = []
+
+    def projection(name: str):
+        def run(*args: object) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            calls.append(name)
+            return x.clone(), weights, ids
+
+        return run
+
+    # Only dispatch is under test. The stubs keep the capture independent of expert weights.
+    fallback = Mock()
+    fallback.run_moe_ext = projection("fallback")
+    monkeypatch.setattr(torch.ops.trtllm, "dsv4_draft_moe_sm103", projection("native"))
+    for local, rows, captured in ((4, 8, "fallback"), (128, 7, "fallback"), (128, 8, "native")):
+        runner = MxE4m3MxE2m1BlockScaleMoERunner(
+            128, 3, None, None, 640, 5120, 576, 0, local, None, 0, 0, do_finalize=False
+        )
+        monkeypatch.setattr(runner, "get_runner", lambda: fallback)
+        x = torch.empty((rows, 5120), device="cuda", dtype=torch.float8_e4m3fn)
+        ids = torch.empty((rows, 3), device="cuda", dtype=torch.int32)
+        weights = torch.empty((rows, 3), device="cuda", dtype=torch.bfloat16)
+        inputs: list[torch.Tensor | None] = [None] * 15
+        inputs[2], inputs[-1], inputs[-2] = x, ids, weights
+        calls.clear()
+        runner.forward(inputs)
+        with torch.cuda.graph(torch.cuda.CUDAGraph()):
+            runner.forward(inputs)
+        assert calls == ["native", captured]

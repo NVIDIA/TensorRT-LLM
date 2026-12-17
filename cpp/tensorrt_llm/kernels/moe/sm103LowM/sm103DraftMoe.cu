@@ -15,6 +15,7 @@
  */
 
 #include "sm103DraftMoe.h"
+#include "tensorrt_llm/common/envUtils.h"
 #include <algorithm>
 #include <cuda.h>
 #include <cudaTypedefs.h>
@@ -54,18 +55,22 @@ __device__ __forceinline__ uint32_t smemAddr(void const* p)
     return static_cast<uint32_t>(__cvta_generic_to_shared(p));
 }
 
+template <bool UsePdl>
 __device__ __forceinline__ void pdlWait()
 {
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
+    if constexpr (UsePdl)
+    {
+        asm volatile("griddepcontrol.wait;" ::: "memory");
+    }
 }
 
+template <bool UsePdl>
 __device__ __forceinline__ void pdlLaunchDependents()
 {
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
+    if constexpr (UsePdl)
+    {
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    }
 }
 
 __device__ __forceinline__ bool electOne()
@@ -213,6 +218,20 @@ __device__ __forceinline__ void tcgen05Commit(uint64_t* mbar)
     asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.b64 [%0];" ::"r"(smemAddr(mbar)) : "memory");
 }
 
+// A cross-warp accumulator handoff orders both MMA-to-load and load-to-MMA reuse.
+__device__ __forceinline__ void waitAccumulator(uint64_t* bar, uint32_t phase)
+{
+    mbarWait(bar, phase);
+    asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+}
+
+// cp.async.ca stages activations and scales through the generic proxy.
+__device__ __forceinline__ void waitActivations(uint64_t* bar, uint32_t phase)
+{
+    mbarWait(bar, phase);
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+}
+
 __device__ __forceinline__ void tcgen05LdX8(uint32_t taddr, float v[8])
 {
     uint32_t r[8];
@@ -226,9 +245,11 @@ __device__ __forceinline__ void tcgen05LdX8(uint32_t taddr, float v[8])
     }
 }
 
-__device__ __forceinline__ void tcgen05WaitLd()
+__device__ __forceinline__ void releaseAccumulator(uint64_t* empty)
 {
     asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
+    asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
+    mbarArrive(empty);
 }
 
 template <int TileN>
@@ -333,7 +354,8 @@ __device__ __forceinline__ uint8_t amaxToUe8m0(float amax)
 
 __device__ __forceinline__ float ue8m0InvF32(uint8_t e)
 {
-    if (e == 0u || e == 255u)
+    // Byte zero encodes 2^-127. Its reciprocal is the normal FP32 value 2^127.
+    if (e == 255u)
     {
         return 0.0f;
     }
@@ -395,7 +417,7 @@ struct alignas(1024) DraftFc2MxSmem
     uint32_t tmemBase;
 };
 
-template <int TileN, int Stages, int MinBlocks>
+template <int TileN, int Stages, int MinBlocks, bool UsePdl>
 __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc2(const __grid_constant__ CUtensorMap tmapW2,
     uint8_t const* __restrict__ w2SfPtr, uint8_t const* __restrict__ actPtr, uint8_t const* __restrict__ actSfPtr,
     int32_t const* __restrict__ ctaBatch, int32_t const* __restrict__ ctaLimit, int32_t const* __restrict__ numCtasPtr,
@@ -413,13 +435,15 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc2(const __grid_con
     int const bidx = blockIdx.x;
     int const gdx = gridDim.x;
 
+    // All warps use the routing metadata, including the CTA exit decision.
+    pdlWait<UsePdl>();
     int const nCtas = min(max(*numCtasPtr, 0), maxCtas);
     int const numTiles = nCtas * kM2Tiles;
     if (bidx >= numTiles)
     {
         if (warp == 0)
         {
-            pdlLaunchDependents();
+            pdlLaunchDependents<UsePdl>();
         }
         return;
     }
@@ -496,11 +520,10 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc2(const __grid_con
                 ++step;
             }
         }
-        pdlLaunchDependents();
+        pdlLaunchDependents<UsePdl>();
     }
     else if (warp == 1)
     {
-        pdlWait();
         int step = 0;
         for (int t = bidx; t < numTiles; t += gdx)
         {
@@ -563,7 +586,7 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc2(const __grid_con
             if (accStep >= kNumAcc)
             {
                 uint32_t const aph = ((accStep >> 1) - 1) & 1u;
-                mbarWait(&sm.accEmpty[aidx], aph);
+                waitAccumulator(&sm.accEmpty[aidx], aph);
             }
 
 #pragma unroll
@@ -580,7 +603,7 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc2(const __grid_con
                 {
                     tcgen05CpSf(tsfaBase, smemAddr(sm.sSFA[sidx]));
                 }
-                mbarWait(&sm.bFull[sidx], sph);
+                waitActivations(&sm.bFull[sidx], sph);
                 if (electOne())
                 {
                     tcgen05CpSf(tsfbBase, smemAddr(sm.sSFB[sidx]));
@@ -607,12 +630,12 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc2(const __grid_con
         if (accStep >= 1)
         {
             int const last = accStep - 1;
-            mbarWait(&sm.accEmpty[last & 1], (last >> 1) & 1u);
+            waitAccumulator(&sm.accEmpty[last & 1], (last >> 1) & 1u);
         }
         if (accStep >= 2)
         {
             int const prev = accStep - 2;
-            mbarWait(&sm.accEmpty[prev & 1], (prev >> 1) & 1u);
+            waitAccumulator(&sm.accEmpty[prev & 1], (prev >> 1) & 1u);
         }
         tcgen05Dealloc(tmemBase, kTmemCols);
     }
@@ -639,13 +662,12 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc2(const __grid_con
 
             int const aidx = accStep & 1;
             uint32_t const aph = (accStep >> 1) & 1u;
-            mbarWait(&sm.accFull[aidx], aph);
+            waitAccumulator(&sm.accFull[aidx], aph);
 
             int const col = mt * kTileM + hcol;
             float rAcc[8];
             tcgen05LdX8(tmemBase + tmemRowOff + static_cast<uint32_t>(aidx * 8), rAcc);
-            tcgen05WaitLd();
-            mbarArrive(&sm.accEmpty[aidx]);
+            releaseAccumulator(&sm.accEmpty[aidx]);
             ++accStep;
 #pragma unroll 1
             for (int j = 0; j < rows; ++j)
@@ -680,7 +702,7 @@ struct alignas(1024) DraftFc1MxSmem
     uint32_t tmemBase;
 };
 
-template <int TileN, int Stages, int MinBlocks>
+template <int TileN, int Stages, int MinBlocks, bool UsePdl>
 __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc1(const __grid_constant__ CUtensorMap tmapW1,
     uint8_t const* __restrict__ w1SfPtr, uint8_t const* __restrict__ xFp8, uint8_t const* __restrict__ xSf,
     int32_t const* __restrict__ p2t, int32_t const* __restrict__ ctaBatch, int32_t const* __restrict__ ctaLimit,
@@ -746,7 +768,7 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc1(const __grid_con
         mbarArrive(&sm.tmemBar);
     }
 
-    pdlWait();
+    pdlWait<UsePdl>();
 
     int const nCtas = min(max(*numCtasPtr, 0), maxCtas);
 
@@ -756,7 +778,7 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc1(const __grid_con
     {
         if (warp == 0)
         {
-            pdlLaunchDependents();
+            pdlLaunchDependents<UsePdl>();
         }
         else if (warp == 2)
         {
@@ -796,7 +818,7 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc1(const __grid_con
                 }
                 if (u + gdx >= totalWork && kt == effPdlKt)
                 {
-                    pdlLaunchDependents();
+                    pdlLaunchDependents<UsePdl>();
                 }
                 ++step;
             }
@@ -858,7 +880,7 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc1(const __grid_con
             if (accStep >= kNumAcc)
             {
                 uint32_t const aph = ((accStep >> 1) - 1) & 1u;
-                mbarWait(&sm.accEmpty[aidx], aph);
+                waitAccumulator(&sm.accEmpty[aidx], aph);
             }
             uint32_t const tmemAcc = tmemBase + static_cast<uint32_t>(aidx * TileN);
 
@@ -871,7 +893,7 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc1(const __grid_con
                 uint32_t const tsfaBase = tmemBase + kSfaCol0 + sfPar * 4u;
                 uint32_t const tsfbBase = tmemBase + kSfbCol0 + sfPar * 4u;
 
-                mbarWait(&sm.abFull[sidx], sph);
+                waitActivations(&sm.abFull[sidx], sph);
                 if (electOne())
                 {
                     tcgen05CpSf(tsfaBase, smemAddr(sm.sSFA[sidx]));
@@ -891,12 +913,12 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc1(const __grid_con
         if (accStep >= 1)
         {
             int const last = accStep - 1;
-            mbarWait(&sm.accEmpty[last & 1], (last >> 1) & 1u);
+            waitAccumulator(&sm.accEmpty[last & 1], (last >> 1) & 1u);
         }
         if (accStep >= 2)
         {
             int const prev = accStep - 2;
-            mbarWait(&sm.accEmpty[prev & 1], (prev >> 1) & 1u);
+            waitAccumulator(&sm.accEmpty[prev & 1], (prev >> 1) & 1u);
         }
         tcgen05Dealloc(tmemBase, kTmemCols);
     }
@@ -968,12 +990,11 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc1(const __grid_con
 
             int const aidx = accStep & 1;
             uint32_t const aph = (accStep >> 1) & 1u;
-            mbarWait(&sm.accFull[aidx], aph);
+            waitAccumulator(&sm.accFull[aidx], aph);
 
             float rAcc[8];
             tcgen05LdX8(tmemBase + tmemRowOff + static_cast<uint32_t>(aidx * 8), rAcc);
-            tcgen05WaitLd();
-            mbarArrive(&sm.accEmpty[aidx]);
+            releaseAccumulator(&sm.accEmpty[aidx]);
             ++accStep;
 #pragma unroll 1
             for (int j = 0; j < rows; ++j)
@@ -986,6 +1007,7 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc1(const __grid_con
 
 // Rank live routes by local expert and original position, splitting long runs into tiles of eight.
 // A negative permutation entry means another rank owns that route.
+template <bool UsePdl>
 __global__ void __launch_bounds__(128, 1) buildTile8(int32_t const* __restrict__ topkIds,
     __nv_bfloat16 const* __restrict__ topkWeights, int32_t nRoutes, int32_t topK, int32_t localOffset, int32_t localNum,
     int32_t* __restrict__ e2p, int32_t* __restrict__ p2t, int32_t* __restrict__ ctaBatch,
@@ -1004,10 +1026,10 @@ __global__ void __launch_bounds__(128, 1) buildTile8(int32_t const* __restrict__
     {
         counts[i][tid] = 0;
     }
-    pdlWait();
+    pdlWait<UsePdl>();
     if (tid == 0)
     {
-        pdlLaunchDependents();
+        pdlLaunchDependents<UsePdl>();
     }
     int expert = -1;
     if (tid < nRoutes)
@@ -1113,9 +1135,9 @@ cudaError_t encode(CUtensorMap& map, uint8_t const* base, cuuint64_t rows, cuuin
         CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
     return error == CUDA_SUCCESS ? cudaSuccess : cudaErrorInvalidValue;
 }
-} // namespace
 
-cudaError_t draftMoe(Draft const& p, cudaStream_t stream)
+template <bool UsePdl>
+cudaError_t launchDraftMoe(Draft const& p, cudaStream_t stream)
 {
     constexpr int kCacheSlots = 8;
     static thread_local Maps maps[kCacheSlots]{};
@@ -1132,8 +1154,8 @@ cudaError_t draftMoe(Draft const& p, cudaStream_t stream)
     constexpr int kStages = 5;
     constexpr int kFirstBytes = sizeof(DraftFc1MxSmem<8, kStages>) + 128;
     constexpr int kSecondBytes = sizeof(DraftFc2MxSmem<8, kStages>);
-    auto const first = draftFc1<8, kStages, 2>;
-    auto const second = draftFc2<8, kStages, 2>;
+    auto const first = draftFc1<8, kStages, 2, UsePdl>;
+    auto const second = draftFc2<8, kStages, 2, UsePdl>;
     if (!selected)
     {
         Maps m{};
@@ -1169,16 +1191,16 @@ cudaError_t draftMoe(Draft const& p, cudaStream_t stream)
     cfg.stream = stream;
     cudaLaunchAttribute attr{};
     attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
-    attr.val.programmaticStreamSerializationAllowed = 1;
+    attr.val.programmaticStreamSerializationAllowed = UsePdl;
     cfg.attrs = &attr;
     cfg.numAttrs = 1;
     if (p.permutation)
     {
         cfg.gridDim = 1;
         cfg.blockDim = 128;
-        auto const error = cudaLaunchKernelEx(&cfg, buildTile8, p.ids, static_cast<__nv_bfloat16 const*>(p.weights),
-            p.rows * 3, 3, p.offset, p.local, p.permutation, p.tokens, p.experts, p.limits, p.count,
-            static_cast<__nv_bfloat16*>(p.weightCopy));
+        auto const error = cudaLaunchKernelEx(&cfg, buildTile8<UsePdl>, p.ids,
+            static_cast<__nv_bfloat16 const*>(p.weights), p.rows * 3, 3, p.offset, p.local, p.permutation, p.tokens,
+            p.experts, p.limits, p.count, static_cast<__nv_bfloat16*>(p.weightCopy));
         if (error != cudaSuccess)
         {
             return error;
@@ -1199,6 +1221,12 @@ cudaError_t draftMoe(Draft const& p, cudaStream_t stream)
     cfg.dynamicSmemBytes = kSecondBytes;
     return cudaLaunchKernelEx(&cfg, second, selected->second, p.fc2Scale, p.hidden, p.hiddenScale, p.experts, p.limits,
         p.count, p.capacity, p.local, static_cast<__nv_bfloat16*>(p.output));
+}
+} // namespace
+
+cudaError_t draftMoe(Draft const& p, cudaStream_t stream)
+{
+    return common::getEnvEnablePDL() ? launchDraftMoe<true>(p, stream) : launchDraftMoe<false>(p, stream);
 }
 } // namespace kernels::sm103DraftMoe
 
