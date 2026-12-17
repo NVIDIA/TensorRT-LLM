@@ -56,15 +56,10 @@ def test_fp4_mla_profiler_names(monkeypatch):
     install_kernel_name_mangler()
     (mangler,) = registrations
 
-    def kernel():
-        pass
-
-    assert mangler(kernel) is None
-    kernel.__module__ = "tensorrt_llm._torch.attention.backends.fp4_mla.fp4_mla_cutedsl_mufu16"
-    assert mangler(kernel) == "fp4_mla_cutedsl_mufu16_kernel"
-    kernel.__module__ = "flashinfer.attention"
-    kernel.__qualname__ = "build.<locals>.Attention.reduce"
-    assert mangler(kernel) == "Attention_reduce"
+    assert mangler("other_package.ops", "kernel") is None
+    module = "tensorrt_llm._torch.attention.backends.fp4_mla.fp4_mla_cutedsl_mufu16"
+    assert mangler(module, "kernel") == "fp4_mla_cutedsl_mufu16_kernel"
+    assert mangler("flashinfer.attention", "build.<locals>.Attention.reduce") == "Attention_reduce"
 
     cute.set_kernel_name_mangler(str)
     install_kernel_name_mangler()
