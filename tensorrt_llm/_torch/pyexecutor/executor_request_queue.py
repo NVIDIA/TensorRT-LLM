@@ -7,7 +7,7 @@ import enum
 import queue
 import threading
 import time
-from typing import Callable, Iterable, List, Literal, Optional
+from typing import TYPE_CHECKING, Callable, Iterable, List, Literal, Optional
 
 import numpy as np
 
@@ -17,6 +17,13 @@ from tensorrt_llm.disaggregated_params import get_local_request_id
 from ..distributed import Distributed
 from .llm_request import ExecutorRequest
 from .request_utils import get_num_child_requests
+
+if TYPE_CHECKING:
+    from ray.actor import ActorHandle
+
+    from .request_delivery import ResponseChannel
+
+    _ResultWaiter = tuple[ResponseChannel, ActorHandle]
 
 SHUTDOWN_REQUEST_ID = -1
 CONTROL_REQUEST_ID = -2
@@ -373,7 +380,12 @@ class ExecutorRequestQueue:
 
         return child_req_ids
 
-    def _enqueue_impl(self, requests: Iterable[ExecutorRequest]) -> List[int]:
+    def _enqueue_impl(
+        self,
+        requests: Iterable[ExecutorRequest],
+        *,
+        waiter: "_ResultWaiter | None" = None,
+    ) -> list[int]:
         req_ids = []
         with self.enqueue_lock:
             assert self.active, "PyExecutor has already been shutdown."
@@ -406,21 +418,49 @@ class ExecutorRequestQueue:
                     num_input_tokens=request.num_input_tokens)
                 if self._stamp_admission_times is not None:
                     self._stamp_admission_times(item, time.monotonic())
-                self.request_queue.put(item)
+                if waiter is None:
+                    self.request_queue.put(item)
+                else:
+                    # The consumer can finish the request before put returns.
+                    channel, result_wait_queue = waiter
+                    channel.register([req_id], result_wait_queue)
+                    queued = False
+                    try:
+                        self.request_queue.put(item)
+                        queued = True
+                    finally:
+                        if not queued:
+                            channel.release(req_id)
                 req_ids.append(req_id)
         return req_ids
 
-    def enqueue_requests(self, requests: List[ExecutorRequest]) -> List[int]:
-        """
-        Enqueue new requests
-        """
-        return self._enqueue_impl(requests)
+    def enqueue_requests(
+        self,
+        requests: list[ExecutorRequest],
+        *,
+        waiter: "_ResultWaiter | None" = None,
+    ) -> list[int]:
+        """Queue requests and return their ids in order.
 
-    def enqueue_request(self, request: ExecutorRequest) -> int:
+        Args:
+            requests: Requests to admit.
+            waiter: Response channel and Ray result queue for each request.
         """
-        Enqueue a new request.
+        return self._enqueue_impl(requests, waiter=waiter)
+
+    def enqueue_request(
+        self,
+        request: ExecutorRequest,
+        *,
+        waiter: "_ResultWaiter | None" = None,
+    ) -> int:
+        """Queue one request and return its id.
+
+        Args:
+            request: Request to admit.
+            waiter: Response channel and Ray result queue for the request.
         """
-        return self._enqueue_impl([request])[0]
+        return self._enqueue_impl([request], waiter=waiter)[0]
 
     def enqueue_cancel_request(self, req_id: int):
         with self.enqueue_lock:

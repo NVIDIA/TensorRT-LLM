@@ -402,10 +402,11 @@ class ScheduledEncoderExecutor:
         Returns:
             The request id the executor answers under.
         """
-        request_id = self._request_queue.enqueue_request(request)
-        if result_wait_queue is not None:
-            self._response_channel.register([request_id], result_wait_queue)
-        return request_id
+        if result_wait_queue is None:
+            return self._request_queue.enqueue_request(request)
+        return self._request_queue.enqueue_request(
+            request, waiter=(self._response_channel, result_wait_queue)
+        )
 
     @overload
     def await_responses(
