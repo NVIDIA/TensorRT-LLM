@@ -37,6 +37,7 @@ def m3_router_gemv(
         or not 1 <= x.shape[0] <= 16
         or weight.dtype != torch.float32
         or not weight.is_contiguous()
+        or weight.data_ptr() % 16 != 0
         or weight.shape[1] != x.shape[1]
         or x.shape[1] % 1024 != 0
         or weight.shape[0] % rows != 0
@@ -63,6 +64,7 @@ def m3_router_gemv_fp4(
         or not 1 <= x.shape[0] <= 16
         or weight.dtype != torch.float32
         or not weight.is_contiguous()
+        or weight.data_ptr() % 16 != 0
         or weight.shape[1] != x.shape[1]
         or x.shape[1] % 1024 != 0
         or x.data_ptr() % 16 != 0
@@ -94,6 +96,7 @@ def m3_router_tc(
         or weight.dtype != torch.float32
         or weight.shape[0] != 128
         or not weight.is_contiguous()
+        or weight.data_ptr() % 16 != 0
         or weight.shape[1] != x.shape[1]
         or x.shape[1] % 1024 != 0
         or (x.stride(0) * 2) % 16 != 0
