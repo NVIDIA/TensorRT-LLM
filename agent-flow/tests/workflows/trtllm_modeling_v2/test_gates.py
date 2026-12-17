@@ -599,10 +599,15 @@ def test_the_real_merged_target_layout_and_collected_tests(
     )
     # This existing entry has only a manually launched multi-node rank body on main;
     # delivery must not treat it as a collected pytest test. All other conventions hold.
-    assert [check.name for check in report.failures] == ["test:comm/mnnvl_allreduce"], (
-        report.render()
-    )
-    assert "missing:" in report.failures[0].detail
+    # The gap is owed when git finds no base and advisory when the branch leaves the
+    # entry alone, so the check holds in a shallow clone and in a full one.
+    gaps = [
+        check
+        for check in report.checks
+        if not check.passed or check.waived == delivery.UNCHANGED_ENTRY_ADVISORY
+    ]
+    assert [check.name for check in gaps] == ["test:comm/mnnvl_allreduce"], report.render()
+    assert "missing:" in gaps[0].detail
 
 
 def test_lifecycle_layout_is_a_choice_and_family_sharing_is_allowed(tmp_path):
