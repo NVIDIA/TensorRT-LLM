@@ -630,8 +630,10 @@ def test_snapshot_config_validation_covers_vlm_composite_configs(architecture: s
 
 
 def test_vlm_branch_snapshot_preserves_block_reuse_and_minicpm_defaults() -> None:
-    """V2 branch snapshots preserve VLM block reuse, and MiniCPM-V 4.6 forwards text defaults."""
+    """V2 branch snapshots preserve VLM block reuse, and MiniCPM-V 4.6 respects snapshot policies."""
     from tensorrt_llm._torch.models.modeling_minicpmv4_6 import MiniCPMV4_6Model
+    from tensorrt_llm.llmapi.llm_args import MambaStateConfig
+    from tensorrt_llm.llmapi.llm_utils import apply_model_defaults_to_llm_args
 
     qwen35_vl = ModelConfig(
         pretrained_config=_wrapper_config("Qwen3_5ForConditionalGeneration", mirrored=False)
@@ -647,10 +649,38 @@ def test_vlm_branch_snapshot_preserves_block_reuse_and_minicpm_defaults() -> Non
     _validate_and_adjust_mamba_snapshot_config(qwen35_vl, branch_args)
     assert branch_args.kv_cache_config.enable_block_reuse is True
 
+    minicpm_vl = ModelConfig(
+        pretrained_config=_wrapper_config("MiniCPMV4_6ForConditionalGeneration", mirrored=False)
+    )
     default_args = TorchLlmArgs(model="/tmp/dummy_model")
     assert MiniCPMV4_6Model.get_model_defaults(default_args) == {
         "kv_cache_config": {"enable_block_reuse": False}
     }
+    apply_model_defaults_to_llm_args(
+        default_args, MiniCPMV4_6Model.get_model_defaults(default_args)
+    )
+    assert default_args.kv_cache_config.enable_block_reuse is False
+
+    for kv_cfg in (
+        KvCacheConfig(
+            block_reuse_config=BlockReuseConfig(enable_branch_snapshot=True),
+            use_kv_cache_manager_v2=True,
+        ),
+        KvCacheConfig(
+            mamba_state_config=MambaStateConfig(periodic_snapshot_interval=64),
+            use_kv_cache_manager_v2=True,
+        ),
+        KvCacheConfig(
+            mamba_state_config=MambaStateConfig(additional_snapshot_offsets_from_end=[0]),
+            use_kv_cache_manager_v2=True,
+        ),
+    ):
+        policy_args = TorchLlmArgs(model="/tmp/dummy_model", kv_cache_config=kv_cfg)
+        defaults = MiniCPMV4_6Model.get_model_defaults(policy_args)
+        assert defaults == {}
+        apply_model_defaults_to_llm_args(policy_args, defaults)
+        _validate_and_adjust_mamba_snapshot_config(minicpm_vl, policy_args)
+        assert policy_args.kv_cache_config.enable_block_reuse is True
 
 
 @pytest.mark.parametrize(
@@ -759,6 +789,45 @@ def test_modeling_v2_target_recurrent_manager_declaration(
         ValueError, match="_TargetWithSpecAndManager supports only KV cache manager V2"
     ):
         get_kv_cache_manager_cls(model_config, KvCacheConfig(use_kv_cache_manager_v2=True))
+
+
+def test_modeling_v2_target_auto_resolves_kv_cache_manager_v2(
+    clear_mamba_manager_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Auto V2 resolution agrees with V2-only selection for a target-declared recurrent manager."""
+    from tensorrt_llm._torch.pyexecutor import model_loader as model_loader_mod
+
+    arch = "TargetOnlyRecurrentForCausalLM"
+    pretrained = SimpleNamespace(architectures=[arch], hybrid_override_pattern=None)
+    loaded_config = SimpleNamespace(
+        pretrained_config=pretrained,
+        quant_config=QuantConfig(),
+        modeling_v2_target=_TargetWithSpecAndManager,
+        sparse_attention_config=None,
+        mapping=None,
+        spec_config=None,
+        get_num_mamba_layers=lambda: 1,
+    )
+    checkpoint_loader = SimpleNamespace(load_config=lambda *args, **kwargs: loaded_config)
+    monkeypatch.setattr(
+        model_loader_mod.AutoModelForCausalLM, "_resolve_class", staticmethod(lambda config: None)
+    )
+    monkeypatch.setattr(model_loader_mod, "get_registered_model_class", lambda name: None)
+    monkeypatch.setattr(
+        model_loader_mod, "modeling_v2_resolve", lambda config, llm_args: _TargetWithSpecAndManager
+    )
+
+    args = TorchLlmArgs(
+        model="/tmp/dummy_model",
+        kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2="auto", enable_block_reuse=False),
+    )
+    model_loader_mod.ModelLoader.load_config_and_apply_defaults(
+        "/tmp/dummy_model", args, checkpoint_loader
+    )
+    assert args.kv_cache_config.use_kv_cache_manager_v2 is True
+    assert (
+        get_kv_cache_manager_cls(loaded_config, args.kv_cache_config) is NemotronHybridCacheManager
+    )
 
 
 def test_kv_cache_manager_selection_rejects_half_declared_recurrent_models(

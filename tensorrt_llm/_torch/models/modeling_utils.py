@@ -1727,8 +1727,9 @@ def resolve_requires_kv_cache_manager_v2(
 
     Checks ``modeling_v2_target`` first (both ``requires_kv_cache_manager_v2``
     and a target-specific ``get_recurrent_kv_cache_manager_cls`` override),
-    then the registered model class. Architectures without a built-in model
-    class always require V2.
+    then the registered model class. Recurrent architectures without a built-in
+    model class require V2 when ``@recurrent_kv_cache_managers`` registers a
+    manager.
 
     Args:
         model_config: ``ModelConfig`` or a config stand-in carrying
@@ -1754,7 +1755,12 @@ def resolve_requires_kv_cache_manager_v2(
 
     model_cls = resolve_model_class(pretrained_config)
     if model_cls is None:
-        return True, (target if isinstance(target, type) else None)
+        from tensorrt_llm._torch.modeling_v2 import \
+            modeling_v2_recurrent_kv_cache_manager_cls
+        if modeling_v2_recurrent_kv_cache_manager_cls(
+                pretrained_config) is not None:
+            return True, (target if isinstance(target, type) else None)
+        return False, None
     get_req = getattr(model_cls, 'requires_kv_cache_manager_v2', None)
     if get_req is not None and get_req(pretrained_config):
         return True, model_cls
