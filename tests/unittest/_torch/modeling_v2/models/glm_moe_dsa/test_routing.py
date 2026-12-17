@@ -274,22 +274,23 @@ def test_glm52_high_throughput_compiled_decoder(_high_throughput_target: None) -
 
     config = _high_throughput_config(world_size=4)
     kv = KvCacheConfig(dtype="nvfp4")
-    auto = _llm_args("auto", kv_cache_config=kv, torch_compile_config={})
-    target = modeling_v2_resolve(config, auto)
-    assert target is None
-    fallback = config.copy_with(modeling_v2_target=target)
-    assert AutoModelForCausalLM._resolve_class(fallback) is GlmMoeDsaForCausalLM
-    require = _llm_args("require", kv_cache_config=kv, torch_compile_config={})
-    with pytest.raises(ValueError, match=r"torch_compile_config\.enable_fullgraph=True"):
-        modeling_v2_resolve(config, require)
+    for compile_config in ({}, {"enable_fullgraph": False}):
+        auto = _llm_args("auto", kv_cache_config=kv, torch_compile_config=compile_config)
+        target = modeling_v2_resolve(config, auto)
+        assert target is None
+        fallback = config.copy_with(modeling_v2_target=target)
+        assert AutoModelForCausalLM._resolve_class(fallback) is GlmMoeDsaForCausalLM
+        require = _llm_args("require", kv_cache_config=kv, torch_compile_config=compile_config)
+        with pytest.raises(ValueError, match="MegaMoE.*torch_compile_config"):
+            modeling_v2_resolve(config, require)
+
     piecewise = _llm_args("require", kv_cache_config=kv, prefill_cuda_graph_backend="piecewise")
     with pytest.raises(ValueError, match="prefill_cuda_graph_backend='piecewise'"):
         modeling_v2_resolve(config, piecewise)
 
-    for compile_config in (None, {"enable_fullgraph": False}):
-        args = _llm_args("require", kv_cache_config=kv, torch_compile_config=compile_config)
-        assert args.cuda_graph_config is not None
-        assert _qualified(modeling_v2_resolve(config, args)) == _GLM52_HIGH_THROUGHPUT_TARGET
+    args = _llm_args("require", kv_cache_config=kv)
+    assert args.cuda_graph_config is not None
+    assert _qualified(modeling_v2_resolve(config, args)) == _GLM52_HIGH_THROUGHPUT_TARGET
 
 
 def test_glm52_high_throughput_combine_format(

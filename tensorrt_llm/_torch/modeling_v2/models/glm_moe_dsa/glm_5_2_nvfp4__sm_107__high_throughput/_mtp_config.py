@@ -204,21 +204,21 @@ def check_moe_config(model_config: ModelConfig, llm_args: TorchLlmArgs) -> None:
         model_config = model_config.copy_with(pretrained_config=active)
     num_layers = active.num_hidden_layers
     # Standalone compilation traces the decoder, not the MTP worker. PrefillTarget checks piecewise.
-    compile_config = llm_args.torch_compile_config
-    standalone_fullgraph = (
+    standalone_compile = (
         llm_args.prefill_cuda_graph_backend == PrefillCudaGraphBackend.DISABLED
-        and compile_config is not None
-        and compile_config.enable_fullgraph
+        and llm_args.torch_compile_config is not None
     )
     has_megamoe = False
     for layer_idx in range(first, num_layers):
         if layer_idx % freq == 0:
             resolve_experts_quant_config(model_config, layer_idx)
             has_megamoe = True
-            if standalone_fullgraph:
+            # Even with graph breaks, AOTAutograd cannot trace mutations of mixed-dtype
+            # views of the same symmetric buffer.
+            if standalone_compile:
                 raise NoTarget(
-                    "GLM high-throughput MegaMoE bucket selection does not support "
-                    "torch_compile_config.enable_fullgraph=True"
+                    "GLM high-throughput MegaMoE decoder layers do not support "
+                    "standalone torch_compile_config"
                 )
     spec = model_config.spec_config
     if spec is not None:
