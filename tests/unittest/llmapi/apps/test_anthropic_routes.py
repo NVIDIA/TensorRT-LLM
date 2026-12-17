@@ -33,6 +33,7 @@ from test_common.serve.app_factory import DisaggConfig, isolated_serve_env
 from tensorrt_llm.executor.utils import RequestError, context_length_exceeded_message
 from tensorrt_llm.inputs.chat_template_guard import UnusedChatTemplateKwargsError
 from tensorrt_llm.serve import openai_server as openai_server_module
+from tensorrt_llm.serve.anthropic_adapter import anthropic_error_type
 from tensorrt_llm.serve.anthropic_protocol import AnthropicMessagesRequest
 from tensorrt_llm.serve.middleware.arrival_time import ServerArrivalTimeMiddleware
 from tensorrt_llm.serve.openai_disagg_server import OpenAIDisaggServer
@@ -942,6 +943,12 @@ def _relayed_by_disagg_frontend(worker_response, tmp_path):
             id="other_client_error",
         ),
         pytest.param(
+            "Request body is over the 1-byte limit.",
+            413,
+            {"type": "request_too_large", "message": "Request body is over the 1-byte limit."},
+            id="body_limit",
+        ),
+        pytest.param(
             "engine overloaded",
             503,
             {"type": "api_error", "message": "engine overloaded"},
@@ -1545,6 +1552,84 @@ def test_count_tokens_spreads_over_context_workers():
 
     picked = [call.args[3] for call in post_json.await_args_list]
     assert picked == ["ctx0:8000", "ctx1:8000", "ctx0:8000", "ctx1:8000"]
+
+
+@pytest.mark.parametrize(
+    ("status", "error_type"),
+    [
+        (399, "api_error"),
+        (400, "invalid_request_error"),
+        (413, "request_too_large"),
+        (499, "invalid_request_error"),
+        (500, "api_error"),
+    ],
+)
+def test_anthropic_error_type_follows_the_status(status, error_type):
+    assert anthropic_error_type(status) == error_type
+
+
+@pytest.mark.parametrize(
+    ("worker_error", "status", "reply_status", "error_type"),
+    [
+        ({"type": "invalid_request_error", "message": "bad"}, 400, 400, "invalid_request_error"),
+        ({"type": "request_too_large", "message": "too big"}, 413, 413, "request_too_large"),
+        ({"type": "api_error", "message": "no status"}, 0, 500, "api_error"),
+    ],
+    ids=["client_error", "body_limit", "no_status"],
+)
+def test_disagg_count_tokens_answers_a_worker_rejection(
+    worker_error, status, reply_status, error_type, tmp_path
+):
+    from tensorrt_llm.serve.anthropic_protocol import AnthropicCountTokensRequest
+
+    body = json.dumps({"type": "error", "error": worker_error})
+    request = AnthropicCountTokensRequest(model=MODEL, messages=[{"role": "user", "content": "hi"}])
+    with isolated_serve_env(tmp_path) as env:
+        server = env.build_disagg_server(DisaggConfig())
+        server._service.anthropic_count_tokens = AsyncMock(
+            side_effect=aiohttp.ClientResponseError(
+                request_info=Mock(), history=(), status=status, message=f"Error: {body}"
+            )
+        )
+
+        response = asyncio.run(server.anthropic_count_tokens(request))
+
+    assert response.status_code == reply_status
+    assert json.loads(response.body) == {
+        "type": "error",
+        "error": {"type": error_type, "message": worker_error["message"]},
+    }
+
+
+@pytest.mark.parametrize(
+    ("status", "error"),
+    [
+        (
+            413,
+            {"type": "request_too_large", "message": "Request body is over a server's size limit."},
+        ),
+        (400, {"type": "api_error", "message": "Internal server error"}),
+    ],
+    ids=["body_limit", "other_error"],
+)
+def test_disagg_stream_reports_a_generation_server_rejection(status, error, tmp_path):
+    """A generation server's rejection after the stream started ends it with one error event."""
+
+    async def generation():
+        raise aiohttp.ClientResponseError(
+            request_info=Mock(), history=(), status=status, message="from 10.0.0.7:8001"
+        )
+        yield b""  # pragma: no cover - makes this an async generator
+
+    with isolated_serve_env(tmp_path) as env:
+        server = env.build_disagg_server(DisaggConfig())
+        server._service.openai_chat_completion = AsyncMock(return_value=generation())
+        response = TestClient(server.app).post("/v1/messages", json=_request(stream=True))
+
+    assert response.status_code == 200
+    assert response.text == (
+        f"event: error\ndata: {json.dumps({'type': 'error', 'error': error}, separators=(',', ':'))}\n\n"
+    )
 
 
 def test_count_tokens_without_context_workers_is_an_error_not_a_zero():

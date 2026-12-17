@@ -32,12 +32,15 @@ from test_common.serve.fakes import UserProbeMiddleware
 
 from tensorrt_llm._utils import AdjustedSteadyClock
 from tensorrt_llm.serve.middleware.arrival_time import ServerArrivalTimeMiddleware
+from tensorrt_llm.serve.middleware.body_limit import RequestBodyLimitMiddleware
 from tensorrt_llm.serve.middleware.perf_metrics import PerfMetricsMiddleware
 from tensorrt_llm.serve.middleware.register import register_middlewares
 from tensorrt_llm.serve.middleware.user_middleware import _apply_fastapi_middlewares
 from tensorrt_llm.serve.perf_metrics import RETURN_METRICS_HEADER, SERVER_TIMING_HEADER
 
 pytestmark = pytest.mark.cpu_only
+
+_LIMIT = 1 << 20
 
 
 def _record(status="complete"):
@@ -93,6 +96,7 @@ def test_aggregated_stack_is_unchanged(has_observer):
     observer = Mock() if has_observer else None
     register_middlewares(
         app,
+        max_request_body_bytes=_LIMIT,
         collect_perf_metrics=True,
         expose_perf_metrics=True,
         perf_metrics_writer=w,
@@ -110,10 +114,11 @@ def test_aggregated_stack_is_unchanged(has_observer):
                 "input_processing_observer": observer,
             },
         ),
+        (RequestBodyLimitMiddleware, {"max_bytes": _LIMIT, "exempt_paths": frozenset()}),
     ], (
-        "register_middlewares changed the aggregated stack; it must equal the two "
-        "add_middleware calls OpenAIServer made before, in the same order and with the same "
-        "keyword arguments"
+        "register_middlewares changed the aggregated stack; outermost first it must be "
+        "ServerArrivalTimeMiddleware, PerfMetricsMiddleware, then RequestBodyLimitMiddleware, "
+        "with the keyword arguments above"
     )
 
 
@@ -122,6 +127,7 @@ def test_disaggregated_stack_passes_no_clock():
     w = SimpleNamespace(submit=Mock())
     register_middlewares(
         app,
+        max_request_body_bytes=_LIMIT,
         collect_perf_metrics=True,
         expose_perf_metrics=True,
         perf_metrics_writer=w,
@@ -129,18 +135,23 @@ def test_disaggregated_stack_passes_no_clock():
     assert [(m.cls, m.kwargs) for m in app.user_middleware] == [
         (ServerArrivalTimeMiddleware, {}),
         (PerfMetricsMiddleware, {"expose_headers": True, "writer": w}),
+        (RequestBodyLimitMiddleware, {"max_bytes": _LIMIT, "exempt_paths": frozenset()}),
     ], "the disaggregated app passes no adjusted_clock to either middleware"
 
 
-def test_no_perf_metrics_installs_only_the_arrival_time_middleware():
+def test_no_perf_metrics_installs_no_perf_metrics_middleware():
     app = FastAPI()
     register_middlewares(
         app,
+        max_request_body_bytes=_LIMIT,
         collect_perf_metrics=False,
         expose_perf_metrics=False,
         perf_metrics_writer=None,
     )
-    assert [m.cls for m in app.user_middleware] == [ServerArrivalTimeMiddleware]
+    assert [m.cls for m in app.user_middleware] == [
+        ServerArrivalTimeMiddleware,
+        RequestBodyLimitMiddleware,
+    ]
 
 
 @pytest.mark.asyncio
@@ -197,6 +208,7 @@ def test_outer_and_lifespan_state_do_not_reach_the_handler() -> None:
     app = FastAPI(lifespan=lifespan)
     register_middlewares(
         app,
+        max_request_body_bytes=_LIMIT,
         collect_perf_metrics=False,
         adjusted_clock=AdjustedSteadyClock(time_source=lambda: 123.25),
     )
@@ -219,6 +231,7 @@ def test_user_middleware_is_outermost():
     c = SimpleNamespace(now=lambda: 123.25)
     register_middlewares(
         app,
+        max_request_body_bytes=_LIMIT,
         collect_perf_metrics=True,
         expose_perf_metrics=True,
         perf_metrics_writer=w,
@@ -229,6 +242,7 @@ def test_user_middleware_is_outermost():
         UserProbeMiddleware,
         ServerArrivalTimeMiddleware,
         PerfMetricsMiddleware,
+        RequestBodyLimitMiddleware,
     ], "--middleware entries must wrap the built-in middleware"
 
 
@@ -238,6 +252,7 @@ def test_records_reach_the_writer_and_headers():
     record = _record()
     register_middlewares(
         app,
+        max_request_body_bytes=_LIMIT,
         collect_perf_metrics=True,
         expose_perf_metrics=True,
         perf_metrics_writer=writer,
@@ -263,6 +278,7 @@ def test_arrival_time_is_set():
     app = FastAPI()
     register_middlewares(
         app,
+        max_request_body_bytes=_LIMIT,
         collect_perf_metrics=False,
         expose_perf_metrics=False,
         perf_metrics_writer=None,
@@ -290,6 +306,7 @@ async def test_input_observer_is_request_local_and_skips_liveness(path, fails):
     outer_observer = Mock()
     register_middlewares(
         app,
+        max_request_body_bytes=_LIMIT,
         collect_perf_metrics=True,
         expose_perf_metrics=True,
         perf_metrics_writer=writer,

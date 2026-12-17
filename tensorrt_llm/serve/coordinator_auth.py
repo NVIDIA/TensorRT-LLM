@@ -25,6 +25,7 @@ import aiohttp
 import msgpack
 from yarl import URL
 
+from tensorrt_llm.serve.middleware.body_limit import RequestBodyLimitMiddleware
 from tensorrt_llm.serve.record_signing import sign_record
 
 # ASGI interfaces of the middleware.
@@ -362,6 +363,13 @@ class CoordinatorAuthMiddleware:
             await send(message)
 
         await self.app(scope, receive_body, send_verified)
+
+
+class CoordinatorBodyLimitMiddleware(RequestBodyLimitMiddleware):
+    """RequestBodyLimitMiddleware for a coordinator without a key, refusing as the keyed one does."""
+
+    async def _refuse(self, scope: _Message, send: _Send) -> None:
+        await _reply(send, 413, _TOO_LARGE)
 
 
 class CoordinatorSession:

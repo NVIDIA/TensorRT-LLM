@@ -19,6 +19,7 @@ import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import msgpack
 import pytest
 from fastapi.testclient import TestClient
 from yarl import URL
@@ -33,6 +34,7 @@ from tensorrt_llm.serve.coordinator_auth import (
     TIME_HEADER,
     VERIFIED_HEADER,
     CoordinatorAuthMiddleware,
+    CoordinatorBodyLimitMiddleware,
     CoordinatorRequestSigner,
     CoordinatorRequestVerifier,
     CoordinatorSession,
@@ -77,6 +79,8 @@ def test_coordinator_accepts_each_signed_request_once():
     "forgery",
     [
         "unsigned",
+        # Over the body limit too: the keyed coordinator checks the signature first.
+        "unsigned-oversized",
         "other-key",
         "stale",
         # A signed request changed in one part, which the signature covers.
@@ -100,6 +104,8 @@ def test_coordinator_refuses_a_forged_request(monkeypatch, forgery):
     method, target, body = "GET", "/cluster_info?key=a", None
     if forgery == "unsigned":
         headers = {}
+    elif forgery == "unsigned-oversized":
+        method, headers, body = "POST", {}, b" " * (coordinator_auth.MAX_REQUEST_BODY_BYTES + 1)
     elif forgery == "other-method":
         method = "POST"
     elif forgery == "other-path":
@@ -191,10 +197,18 @@ def test_coordinator_refuses_a_request_target_over_its_limits(query):
     service.cluster_info.assert_not_awaited()
 
 
+def _limiter(app, keyed: bool):
+    """The coordinator's body limit: the auth middleware with a key, the plain limiter without."""
+    if keyed:
+        return CoordinatorAuthMiddleware(app, "key")
+    return CoordinatorBodyLimitMiddleware(app, max_bytes=coordinator_auth.MAX_REQUEST_BODY_BYTES)
+
+
 async def _send_in_chunks(
     chunks: list[bytes],
+    keyed: bool = True,
 ) -> tuple[list[dict], list[bytes], int]:
-    """Send a signed POST whose body arrives in ``chunks``, without a declared length.
+    """Send a POST, signed when ``keyed``, whose body arrives in ``chunks`` without a declared length.
 
     Returns the messages the middleware sends, the bodies the app receives, and
     how many chunks ``receive`` was asked for.
@@ -225,35 +239,48 @@ async def _send_in_chunks(
         sent.append(message)
 
     async def app(scope, receive, send):
-        received.append((await receive())["body"])
+        body = b""
+        while True:
+            message = await receive()
+            if message["type"] != "http.request":
+                break
+            body += message["body"]
+            if not message["more_body"]:
+                received.append(body)
+                break
         await send({"type": "http.response.start", "status": 200, "headers": []})
         await send({"type": "http.response.body", "body": b""})
 
-    await CoordinatorAuthMiddleware(app, "key")(scope, receive, send)
+    await _limiter(app, keyed)(scope, receive, send)
     return sent, received, reads
 
 
 @pytest.mark.asyncio
-async def test_coordinator_passes_on_a_signed_body_sent_in_chunks():
-    sent, received, reads = await _send_in_chunks([b"abcd", b"efghi"])
+@pytest.mark.parametrize("keyed", [True, False], ids=["keyed", "keyless"])
+async def test_coordinator_passes_on_a_body_sent_in_chunks_at_its_limit(monkeypatch, keyed):
+    monkeypatch.setattr(coordinator_auth, "MAX_REQUEST_BODY_BYTES", 9)
+    sent, received, reads = await _send_in_chunks([b"abcd", b"efghi"], keyed)
     assert received == [b"abcdefghi"]
     assert reads == 2
     assert sent[0]["status"] == 200
-    assert (VERIFIED_HEADER.encode(), b"1") in sent[0]["headers"]
+    assert ((VERIFIED_HEADER.encode(), b"1") in sent[0]["headers"]) == keyed
 
 
 @pytest.mark.asyncio
-async def test_coordinator_refuses_a_body_sent_in_chunks_over_its_limit(monkeypatch):
+@pytest.mark.parametrize("keyed", [True, False], ids=["keyed", "keyless"])
+async def test_coordinator_refuses_a_body_sent_in_chunks_over_its_limit(monkeypatch, keyed):
     monkeypatch.setattr(coordinator_auth, "MAX_REQUEST_BODY_BYTES", 8)
-    sent, received, reads = await _send_in_chunks([b"abcd", b"efghi", b"never_read"])
+    sent, received, reads = await _send_in_chunks([b"abcd", b"efghi", b"never_read"], keyed)
     assert sent[0]["status"] == 413
+    assert msgpack.unpackb(sent[1]["body"]) == {"error": "coordinator request body too large"}
     assert received == []
     # Reading stopped on the overflowing second chunk; the third was never requested.
     assert reads == 2
 
 
 @pytest.mark.asyncio
-async def test_coordinator_refuses_a_declared_body_over_its_limit_unread(monkeypatch):
+@pytest.mark.parametrize("keyed", [True, False], ids=["keyed", "keyless"])
+async def test_coordinator_refuses_a_declared_body_over_its_limit_unread(monkeypatch, keyed):
     monkeypatch.setattr(coordinator_auth, "MAX_REQUEST_BODY_BYTES", 8)
     app = AsyncMock()
     signed = CoordinatorRequestSigner("key").headers("POST", URL("http://c/output_length"), b"")
@@ -273,8 +300,9 @@ async def test_coordinator_refuses_a_declared_body_over_its_limit_unread(monkeyp
     async def send(message):
         sent.append(message)
 
-    await CoordinatorAuthMiddleware(app, "key")(scope, receive, send)
+    await _limiter(app, keyed)(scope, receive, send)
     assert sent[0]["status"] == 413
+    assert msgpack.unpackb(sent[1]["body"]) == {"error": "coordinator request body too large"}
     app.assert_not_awaited()
 
 

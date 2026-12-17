@@ -434,7 +434,9 @@ def _nested(depth):
     return value
 
 
-def test_systemone_applies_typesafe_request_rules(serve_env, scoring):
+def test_systemone_applies_typesafe_request_rules(serve_env, scoring, monkeypatch):
+    # A server-wide body limit of 64 MiB + 1 B, so one rejected body below is over it too.
+    monkeypatch.setenv("TRTLLM_MM_EMBEDS_MAX_BYTES", "1")
     server = serve_env.build_openai_server(AggConfig())
     client = serve_env.client(server.app)
     scoring.return_value = [ReadResult([0.75, 0.25], 1)]
@@ -483,6 +485,7 @@ def test_systemone_applies_typesafe_request_rules(serve_env, scoring):
         (zstd.compress(spaces, options={zstd.CompressionParameter.window_log: 24}), "zstd", 400),
         (gzip.compress(spaces * 4 + wire), "gzip", 413),
         (b" " * ((32 << 20) + 1), None, 413),
+        (b" " * ((64 << 20) + 2), None, 413),
         (b"\xef\xbb\xbf" + wire, None, 400),
         (wire.replace(b'"x"', b"NaN"), None, 400),
         (wire.replace(b'"x"', b"1e400"), None, 400),
@@ -782,19 +785,22 @@ def test_openai_enforces_body_cap_and_validates_off_event_loop(serve_env, monkey
 
     from tensorrt_llm.serve.decision import openai as openai_decision
 
+    # A server-wide body limit of 64 MiB + 1 B, so the second oversized body is over it too.
+    monkeypatch.setenv("TRTLLM_MM_EMBEDS_MAX_BYTES", "1")
     server = serve_env.build_openai_server(AggConfig())
     client = serve_env.client(server.app)
 
     # Oversized body (> 32 MiB) returns 413 in OpenAI error envelope with x-request-id.
-    oversized = client.post(
-        "/v1/decisions",
-        content=b" " * ((32 << 20) + 1),
-        headers={"content-type": "application/json"},
-    )
-    assert oversized.status_code == 413
-    assert oversized.headers["x-request-id"]
-    err = oversized.json()["error"]
-    assert err["type"] == "invalid_request_error" and "32 MiB" in err["message"]
+    for size in ((32 << 20) + 1, (64 << 20) + 2):
+        oversized = client.post(
+            "/v1/decisions",
+            content=b" " * size,
+            headers={"content-type": "application/json"},
+        )
+        assert oversized.status_code == 413
+        assert oversized.headers["x-request-id"]
+        err = oversized.json()["error"]
+        assert err["type"] == "invalid_request_error" and "32 MiB" in err["message"]
 
     # Unsupported encoding with oversized body is rejected with 415 before streaming.
     bad_encoding = client.post(

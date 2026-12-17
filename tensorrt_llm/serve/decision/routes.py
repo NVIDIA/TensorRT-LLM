@@ -58,6 +58,13 @@ class _DecisionBodyError(ValueError):
         self.status = status
 
 
+SYSTEMONE_PATH = "/v1/systemone"
+DECISIONS_PATH = "/v1/decisions"
+# Both routes read their body within MAX_BODY_BYTES and refuse it in their own error format,
+# so the server-wide body limit passes them by.
+SELF_LIMITED_PATHS = frozenset({SYSTEMONE_PATH, DECISIONS_PATH})
+
+
 async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
     data = bytearray()
     async for chunk in request.stream():
@@ -231,7 +238,7 @@ def mount_decision_endpoints(app: FastAPI, server: "OpenAIServer") -> None:
         return
     app.state._decision_metrics_collector = server.metrics_collector
 
-    @app.post("/v1/systemone", response_model=SystemOneResponse)
+    @app.post(SYSTEMONE_PATH, response_model=SystemOneResponse)
     async def create_systemone(request: SystemOneRequest, raw: Request) -> dict[str, Any]:
         if request.model not in (
             server.model,
@@ -255,7 +262,7 @@ def mount_decision_endpoints(app: FastAPI, server: "OpenAIServer") -> None:
             },
         }
 
-    @app.post("/v1/decisions", response_model=OpenAIDecisionResponse)
+    @app.post(DECISIONS_PATH, response_model=OpenAIDecisionResponse)
     async def decisions(request: OpenAIDecisionRequest, raw: Request) -> dict[str, Any]:
         if request.model not in (server.model, str(server.generator.args.model)):
             raise HTTPException(404, "The requested model is not served.")

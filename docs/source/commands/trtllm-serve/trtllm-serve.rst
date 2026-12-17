@@ -114,6 +114,15 @@ Inference Endpoints
 
 After you start the server, you can send inference requests through completions API, Chat API and Responses API, which are compatible with corresponding OpenAI APIs. We use `TinyLlama-1.1B-Chat-v1.0 <https://huggingface.co/TinyLlama/TinyLlama-1.1B-Chat-v1.0>`_ for examples in the following sections.
 
+Request Body Limit
+~~~~~~~~~~~~~~~~~~
+
+The HTTP servers of ``trtllm-serve`` cap the size of a request body. The cap covers the inference servers of every role, VisualGen, multimodal encoder and embedding servers included, and the disaggregated frontend. A body whose ``Content-Length`` is over the cap gets HTTP 413 before any of it is read. A body sent in chunks is counted as the server reads it. Once the count passes the cap, the server stops reading it and answers 413. A route that does not use its body, such as ``/health``, never reads it, so the body is not counted. The refusal is an OpenAI error with type ``RequestTooLargeError``, or an Anthropic ``request_too_large`` error under ``/v1/messages``. The disaggregated frontend relays a server's refusal in the same form. A refusal after a streamed response has started ends the stream instead. The stream then ends with an Anthropic ``request_too_large`` error event, or a Responses ``error`` event with code ``request_too_large``. ``/v1/decisions`` and ``/v1/systemone`` keep their own 32 MiB limit and error formats.
+
+The cap follows the per-request embeddings limits: ``TRTLLM_MM_EMBEDS_MAX_BYTES`` for image and video embeddings, and ``TRTLLM_PROMPT_EMBEDS_MAX_BYTES`` when the server accepts prompt embeddings. It is 3/2 of these limits, which covers their base64 encoding, plus 64 MiB for the rest of the request. With the default limits, the cap is 448 MiB, or 472 MiB with ``--enable_prompt_embeds``. Raising an embeddings limit raises the cap with it. Text, media URLs and JSON escapes (such as ``\/`` in base64) can take more than these allowances. Such a request can be refused even within the embeddings limits. The disaggregated frontend counts both embeddings limits, read from its own environment. Set the same limits on the frontend and on every context and generation server. Generation servers also receive the prompt token IDs and the context handoff. These additions can take a request close to the cap over it after the context phase. The disaggregated coordinator caps bodies at 16 MiB and refuses with a MessagePack error body.
+
+The cap bounds one request, not the memory of many concurrent large requests. Deployments that take requests from untrusted clients should limit concurrent connections, for example in a reverse proxy in front of the server.
+
 Chat API
 ~~~~~~~~
 

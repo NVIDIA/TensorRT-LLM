@@ -27,7 +27,7 @@ import json
 import os
 import re
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import aiohttp
 import pytest
@@ -360,13 +360,23 @@ async def test_a_failure_after_the_terminal_event_adds_nothing():
 
 
 @pytest.mark.asyncio
-async def test_a_failure_mid_stream_ends_with_error_and_response_failed():
+@pytest.mark.parametrize(
+    "failure, code, message",
+    [
+        (ValueError("item had no id"), "internal_error", "ValueError"),
+        (
+            aiohttp.ClientResponseError(Mock(), (), status=413, message="from 10.0.0.7:8001"),
+            "request_too_large",
+            "Request body is over a server's size limit.",
+        ),
+    ],
+    ids=["internal_error", "request_too_large"],
+)
+async def test_a_failure_mid_stream_ends_with_error_and_response_failed(failure, code, message):
     processor = _processor()
     opening = processor.get_initial_responses()
 
-    seen, raised = await _drive(
-        opening, processor.get_stream_failed_events, ValueError("item had no id")
-    )
+    seen, raised = await _drive(opening, processor.get_stream_failed_events, failure)
 
     assert [_event_type(frame) for frame in seen] == [
         "response.created",
@@ -376,8 +386,8 @@ async def test_a_failure_mid_stream_ends_with_error_and_response_failed():
     ]
     assert [_event_data(frame)["sequence_number"] for frame in seen] == [0, 1, 2, 3]
     error = _event_data(seen[2])
-    assert (error["code"], error["message"]) == ("internal_error", "ValueError")
-    assert isinstance(raised, ValueError)
+    assert (error["code"], error["message"]) == (code, message)
+    assert raised is failure
 
 
 @pytest.mark.asyncio
@@ -415,6 +425,16 @@ async def test_a_broken_reporter_does_not_replace_the_original_fault():
         (EngineDeadError(), "engine_error", "EngineDeadError: Engine has died"),
         (ValueError("at 10.0.0.7:8001"), "internal_error", "ValueError"),
         (aiohttp.ClientPayloadError("from 10.0.0.7:8001"), "upstream_error", "ClientPayloadError"),
+        (
+            aiohttp.ClientResponseError(Mock(), (), status=502, message="from 10.0.0.7:8001"),
+            "upstream_error",
+            "ClientResponseError",
+        ),
+        (
+            aiohttp.ClientResponseError(Mock(), (), status=413, message="from 10.0.0.7:8001"),
+            "request_too_large",
+            "Request body is over a server's size limit.",
+        ),
     ],
 )
 def test_termination_cause_and_client_facing_detail(exc, cause, detail):

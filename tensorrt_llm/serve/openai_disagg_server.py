@@ -46,11 +46,13 @@ from tensorrt_llm.serve.anthropic_adapter import (AnthropicRequestError,
                                                   AnthropicResponseError,
                                                   anthropic_chat_error_response,
                                                   anthropic_error_response,
+                                                  anthropic_error_type,
                                                   convert_anthropic_request,
                                                   convert_chat_response,
                                                   reframe_openai_stream)
 from tensorrt_llm.serve.anthropic_protocol import (AnthropicCountTokensRequest,
                                                    AnthropicMessagesRequest)
+from tensorrt_llm.serve.chat_utils import mm_embeds_max_bytes
 from tensorrt_llm.serve.cluster_storage import (
     PUBLIC_STORAGE_HEADER, HttpClusterStorageServer, create_cluster_storage,
     read_body_within, validate_http_cluster_storage_scope)
@@ -65,6 +67,7 @@ from tensorrt_llm.serve.disagg_auth import (redact_opaque_state_detail,
 from tensorrt_llm.serve.disagg_coordinator import (CoordinatorClient,
                                                    DisaggCoordinatorService)
 from tensorrt_llm.serve.kv_hints import KvHintsRoute
+from tensorrt_llm.serve.middleware.body_limit import request_body_limit
 from tensorrt_llm.serve.middleware.register import register_middlewares
 from tensorrt_llm.serve.openai_client import (OpenAIClient, OpenAIHttpClient,
                                               _server_base_url)
@@ -78,6 +81,7 @@ from tensorrt_llm.serve.perf_metrics import (DisaggPerfMetricsCollector,
                                              PerfMetricsJsonlWriter,
                                              combine_disagg_metrics)
 from tensorrt_llm.serve.prompt_embeds import (has_prompt_embeds_parts,
+                                              prompt_embeds_max_bytes,
                                               raw_body_has_prompt_embeds)
 from tensorrt_llm.serve.responses_utils import (UCompletionResponseOrGenerator,
                                                 get_steady_clock_now_in_seconds,
@@ -346,13 +350,19 @@ class OpenAIDisaggServer:
         self.app.state.trust_kv_hints = envs.TRTLLM_TRUST_KV_HINTS
         self.app.router.route_class = KvHintsRoute
 
+        # Workers may enable prompt_embeds, so the proxy admits what any worker admits.
+        max_request_body_bytes = request_body_limit(mm_embeds_max_bytes() +
+                                                    prompt_embeds_max_bytes())
         if self._collect_perf_metrics:
             register_middlewares(self.app,
+                                 max_request_body_bytes=max_request_body_bytes,
                                  collect_perf_metrics=True,
                                  expose_perf_metrics=self._expose_perf_metrics,
                                  perf_metrics_writer=self._perf_metrics_writer)
         else:
-            register_middlewares(self.app, collect_perf_metrics=False)
+            register_middlewares(self.app,
+                                 max_request_body_bytes=max_request_body_bytes,
+                                 collect_perf_metrics=False)
 
         # Log request-body validation failures so a client/server schema mismatch
         # shows up server-side. Throttled (first, then every 1000th) to avoid
@@ -772,10 +782,10 @@ class OpenAIDisaggServer:
         try:
             response = await self._service.anthropic_count_tokens(request)
         except aiohttp.ClientResponseError as error:
-            error_type = ("invalid_request_error"
-                          if 400 <= error.status < 500 else "api_error")
+            status = error.status or 500
             return anthropic_error_response(_upstream_error_message(error),
-                                            error_type, error.status or 500)
+                                            anthropic_error_type(status),
+                                            status)
         except (RuntimeError, ValueError) as error:
             # Raised when the cluster is not ready or has no context worker;
             # 503 tells the caller to retry rather than to fix the request.
@@ -820,6 +830,16 @@ class OpenAIDisaggServer:
                                         message=message,
                                         type="BadRequestError",
                                         code=CONTEXT_LENGTH_EXCEEDED_CODE,
+                                    ).model_dump())
+            if status == 413:
+                # A worker's body limit can be below this server's, as for a
+                # worker without prompt_embeds. Answer as this server's own
+                # limit does (RequestBodyLimitMiddleware).
+                return JSONResponse(status_code=status,
+                                    content=ErrorResponse(
+                                        message=message,
+                                        type="RequestTooLargeError",
+                                        code=status,
                                     ).model_dump())
             raise HTTPException(status_code=status,
                                 detail=message) from exception

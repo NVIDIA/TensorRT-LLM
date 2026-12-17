@@ -155,6 +155,7 @@ replaces its default web-search instruction.
 | Condition | HTTP status |
 |---|---|
 | Invalid request body or unsupported `priority` | 400 |
+| Request body over the size limit (Request Body Limit in the trtllm-serve reference) | 413 |
 | Instruction and query alone exceed the model or batch token limit | 400 |
 | Document count exceeds a positive `--max_queue_size` | 400 |
 | Request queue full | 429 |
