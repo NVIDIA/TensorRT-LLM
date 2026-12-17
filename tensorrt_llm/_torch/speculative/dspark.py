@@ -109,7 +109,8 @@ def set_ancestral_block_override(draw_block) -> None:
 
 
 # A target's replacement of the drafter's vocabulary head on the ancestral path,
-# installed at load time: a callable
+# installed on its own DSpark worker at load time, so it lives and dies with
+# that model: a callable
 #   (worker, draft_model, hidden [rows, hidden]) -> logits [rows, vocab] or None
 # returning FP32 logits (as the logits processor does) or BF16 logits that the
 # ancestral block override widens in its own arithmetic. A BF16 block that the
@@ -118,14 +119,13 @@ def set_ancestral_block_override(draw_block) -> None:
 # where the ancestral block or glue override would be (a worker that opted in,
 # a step drawn ancestrally) and for a drafter without a logit transform. None
 # (the default, or a declined call) keeps the drafter's logits processor.
-_DRAFT_HEAD_OVERRIDE = None
+_DraftHeadOverride = Callable[[Any, Any, torch.Tensor], Optional[torch.Tensor]]
 
 
-def set_draft_head_override(head) -> None:
-    """Install (or, with None, remove) the draft head override used by
-    ``DSparkWorker._try_fused_draft_head_and_refine``."""
-    global _DRAFT_HEAD_OVERRIDE
-    _DRAFT_HEAD_OVERRIDE = head
+def install_draft_head_override(worker: "DSparkWorker", head: Optional[_DraftHeadOverride]) -> None:
+    """Install (or, with None, remove) the draft head override of ``worker``,
+    used by ``DSparkWorker._try_fused_draft_head_and_refine``."""
+    worker.draft_head_override = head
 
 
 def load_sts_temperatures_from_path(path: str) -> list[float]:
@@ -2385,6 +2385,8 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
     # Whether this step's block logits came from the draft head override in a dtype below
     # FP32 (_try_fused_draft_head_and_refine).
     _draft_head_low_precision = False
+    # The model's draft head override (install_draft_head_override); None keeps the drafter's logits processor.
+    draft_head_override: Optional[_DraftHeadOverride] = None
 
     # MV2-EXCEPTION(modelcore): DSparkWorker.enable_ancestral_override - the engine calls it when a model sets
     # RuntimeHooks.dspark_ancestral_override (see that field); off by default.
@@ -2648,21 +2650,22 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
         """The draft head override's block logits on a step drawn ancestrally, else the base's.
 
         On a worker that opted in (:meth:`enable_ancestral_override`), an
-        installed draft head override (``set_draft_head_override``) gives the
+        installed draft head override (``install_draft_head_override``) gives the
         block's logits when this step is drawn ancestrally (where the Markov
         bias is applied per position, so no refinement is skipped) and the
         drafter declares no logit transform; a BF16 result is marked for
         :meth:`_sample_block_draft_tokens`.
         """
         self._draft_head_low_precision = False
+        head = self.draft_head_override
         if (
-            _DRAFT_HEAD_OVERRIDE is not None
+            head is not None
             and self._ancestral_override_enabled
             and getattr(draft_model, "logit_multiplier", 1.0) == 1.0
             and getattr(draft_model, "logit_softcap", None) is None
             and self._draws_block_ancestrally(draft_model, spec_metadata, hidden.is_cuda)
         ):
-            logits = _DRAFT_HEAD_OVERRIDE(self, draft_model, hidden)
+            logits = head(self, draft_model, hidden)
             if logits is not None:
                 self._draft_head_low_precision = logits.dtype != torch.float32
                 return logits.reshape(num_gens, k, -1)

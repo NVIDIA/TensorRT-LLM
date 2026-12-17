@@ -20,6 +20,7 @@ import re
 import sys
 import threading
 import time
+import weakref
 from collections.abc import Mapping
 from typing import Dict, Optional
 
@@ -156,6 +157,34 @@ def _parse_module_levels(env_value: str) -> Dict[str, int]:
     return result
 
 
+# The open ``AsyncOutput``s of this process, held weakly: one fork hook restarts their writers in a child and one exit
+# hook drains them, and an output nobody holds any more is not kept alive by either hook.
+_LIVE_OUTPUTS: "weakref.WeakSet[AsyncOutput]" = weakref.WeakSet()
+_OUTPUT_HOOKS_REGISTERED = False
+
+
+def _restart_outputs_in_child() -> None:
+    for output in list(_LIVE_OUTPUTS):
+        output._start_in_child()
+
+
+def _drain_outputs_at_exit() -> None:
+    for output in list(_LIVE_OUTPUTS):
+        output.drain(5.0)
+
+
+def _track_output(output: "AsyncOutput") -> None:
+    """Add ``output`` to the live outputs; register the process hooks once, with the first output."""
+    global _OUTPUT_HOOKS_REGISTERED
+    _LIVE_OUTPUTS.add(output)
+    if _OUTPUT_HOOKS_REGISTERED:
+        return
+    _OUTPUT_HOOKS_REGISTERED = True
+    if hasattr(os, "register_at_fork"):
+        os.register_at_fork(after_in_child=_restart_outputs_in_child)
+    atexit.register(_drain_outputs_at_exit)
+
+
 class AsyncOutput:
     """Non-blocking line output for the ranks of a multi-rank executor.
 
@@ -188,9 +217,7 @@ class AsyncOutput:
         self._partial = threading.local()
         self._closed = False
         self._start()
-        if hasattr(os, "register_at_fork"):
-            os.register_at_fork(after_in_child=self._start_in_child)
-        atexit.register(self.drain, 5.0)
+        _track_output(self)
 
     def _start_in_child(self):
         if not self._closed:
@@ -298,7 +325,7 @@ class AsyncOutput:
             return not self._thread.is_alive()
         drained = self.drain(timeout)
         self._closed = True
-        atexit.unregister(self.drain)
+        _LIVE_OUTPUTS.discard(self)
         self._stop.set()
         self._thread.join(timeout)
         return drained and not self._thread.is_alive()

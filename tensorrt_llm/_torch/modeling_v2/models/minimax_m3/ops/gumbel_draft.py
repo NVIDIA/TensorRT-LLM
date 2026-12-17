@@ -201,14 +201,14 @@ def prestart_block(worker, draft_model, inputs, spec_metadata, num_contexts, bat
     markov_sampling.prestart(anchors, w1, w2)
 
 
-def install_pos0_early() -> bool:
-    """Install the DFlash pre-draft hooks of the early position 0 (``markov_sampling.prestart``) when the block sampler
-    is built."""
+def install_pos0_early(worker) -> bool:
+    """Install the DFlash pre-draft hooks of the early position 0 (``markov_sampling.prestart``) on ``worker`` (a
+    DFlash worker) when the block sampler is built."""
     from tensorrt_llm._torch.speculative import dflash
 
-    if block_sampler() is None:
+    if block_sampler() is None or not isinstance(worker, dflash.DFlashWorker):
         return False
-    dflash.DFLASH_PREDRAFT_HOOK[0] = (prestart_block, markov_sampling.join_early)
+    dflash.install_predraft_hook(worker, (prestart_block, markov_sampling.join_early))
     return True
 
 

@@ -91,3 +91,27 @@ def test_bf16_draft_logits_widen_exactly_so_penalties_and_acceptance_see_the_sto
     b = _presence_penalty_(stock.clone(), token, 0.005)
     assert torch.equal(a, b) and torch.equal(a.argmax(-1), b.argmax(-1))
     assert torch.equal(torch.softmax(a, -1), torch.softmax(b, -1))
+
+
+def test_dep_installs_its_spec_hooks_on_its_own_worker(monkeypatch):
+    """The DEP model's draft head, fused verify and early position-0 hooks go on its own spec worker: the worker of a
+    model loaded later keeps the stock paths."""
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__dep import (  # noqa: E501
+        modeling as dep_modeling,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops import gumbel_draft as family_gumbel
+
+    monkeypatch.setattr(family_gumbel, "block_sampler", lambda: object())
+    monkeypatch.setattr(dep_modeling._fv, "fused_verify_op", lambda: object())
+    worker = object.__new__(dspark.DSparkWorker)
+    dep_modeling._install_spec_worker_overrides(worker)
+    assert worker.draft_head_override is draft_logits.draft_head
+    assert worker.fused_verify_override is dep_modeling._fv.fused_verify
+    assert worker.predraft_hook == (
+        family_gumbel.prestart_block,
+        family_gumbel.markov_sampling.join_early,
+    )
+    later = object.__new__(dspark.DSparkWorker)
+    assert later.draft_head_override is None
+    assert later.fused_verify_override is None
+    assert later.predraft_hook is None

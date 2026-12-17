@@ -98,11 +98,6 @@ def host_counted_block_width(attn_metadata) -> Optional[int]:
 # They share the pool layout, page table and paged append op
 _PAGED_ATTENTION_BACKENDS = ("TRTLLM", "FA4")
 
-#: A target's hooks around the gen block's head and draws, (pre, post) or None: ``pre(worker, draft_model, inputs,
-#: spec_metadata, num_contexts, batch_size)`` runs after the block forward, before the draft head (e.g. work that needs
-#: only the anchors, forked beside the head and its exchange); ``post()`` runs after the next step's input tokens are
-#: built (the end of the drafter's work in the step) and joins every side stream the block forked.
-DFLASH_PREDRAFT_HOOK: list = [None]
 
 if TYPE_CHECKING:
     from ...llmapi.llm_args import DFlashDecodingConfig
@@ -1057,6 +1052,20 @@ def check_draft_logits_processor(draft_model) -> None:
         )
 
 
+def install_predraft_hook(
+    worker: "DFlashWorker",
+    hook: Optional[tuple[Callable[..., None], Callable[[], None]]],
+) -> None:
+    """Install (or, with None, remove) ``worker``'s hooks around the gen block's head and draws, (pre, post).
+
+    ``pre(worker, draft_model, inputs, spec_metadata, num_contexts, batch_size)`` runs after the block forward, before
+    the draft head (e.g. work that needs only the anchors, forked beside the head and its exchange). ``post()`` runs
+    after the next step's input tokens are built (the end of the drafter's work in the step) and joins every side
+    stream the block forked. The hooks live on the worker, so they live and die with its model.
+    """
+    worker.predraft_hook = hook
+
+
 class DFlashWorker(SpecWorkerBase):
     """
     Worker for DFlash speculative decoding.
@@ -1092,6 +1101,8 @@ class DFlashWorker(SpecWorkerBase):
     # draft_slot_trail_tokens). Set in _lazy_init_ctx_buffers.
     _ctx_pool_windowed = False
     _ctx_pool_trail = 0
+    # The model's hooks around the gen block's head and draws (install_predraft_hook), (pre, post) or None.
+    predraft_hook: Optional[tuple[Callable[..., None], Callable[[], None]]] = None
 
     # A model's opt-ins (the enable_* methods): lean glue, and its one-launch
     # replacements of stock steps (None keeps the stock lines). Class-level so
@@ -3295,7 +3306,7 @@ class DFlashWorker(SpecWorkerBase):
         vocab_size = None
         predraft = None
         if num_gens > 0:
-            predraft = DFLASH_PREDRAFT_HOOK[0]
+            predraft = self.predraft_hook
             with self.draft_kv_cache_context(attn_metadata, draft_kv_cache_manager):
                 if hasattr(draft_model, "_dflash_cache_rows"):
                     # Lean glue: in bound mode the cache rows are the contiguous

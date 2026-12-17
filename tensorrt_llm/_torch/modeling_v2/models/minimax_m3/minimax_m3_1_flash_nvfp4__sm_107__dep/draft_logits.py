@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """DEP_LOGITS_BF16_DRAFT: the DSpark drafter's logits stay BF16 for the Markov block sampler, through the draft head
-override (``speculative/dspark.set_draft_head_override``) on the ancestral draft path.
+override (``speculative/dspark.install_draft_head_override``, on its DSpark worker) on the ancestral draft path.
 
 The stock path widens the BF16 head output to an FP32 [rows, vocab] tensor (``LogitsProcessor``: ``.float()``,
 DEP_LOGITS_WIDEN's one launch) that the Markov block sampler (``ops/markov_sampling``, DEP_GUMBEL_DRAFT) then reads.

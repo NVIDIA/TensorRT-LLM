@@ -18,11 +18,12 @@ the served path: drafter-only, gated on natural AL. The KV tile is the pool's pa
 the kernel's TMA paged-KV path instead of its per-row path: 20.01 -> 18.64 / 19.03 -> 17.84 us a layer at 10 / 8
 requests.
 
-The hook (``modeling_dflash.DFLASH_BLOCK_ATTENTION``) is installed whenever ``flash_attn.cute`` imports: on the DEP4
-accuracy pair GSM8K strict 0.9666 vs 0.9659 and the natural acceptance length on GSM8K -0.5 %. The KV split count is
-FlashAttention-4's heuristic. A call outside the contract (dtypes, shapes, an FP8 pool, torch.compile) or a build
-without ``flash_attn.cute`` keeps the paged decode + merge. Engagement: the install line and one
-"taken" line per request count, from the code doing the work. The kernels compile on their first (eager, warmup) call.
+The hook (``modeling_dflash.install_block_attention``, on the drafter) is installed whenever ``flash_attn.cute``
+imports: on the DEP4 accuracy pair GSM8K strict 0.9666 vs 0.9659 and the natural acceptance length on GSM8K -0.5 %.
+The KV split count is FlashAttention-4's heuristic. A call outside the contract (dtypes, shapes, an FP8 pool,
+torch.compile) or a build without ``flash_attn.cute`` keeps the paged decode + merge. Engagement: the install line and
+one "taken" line per request count, from the code doing the work. The kernels compile on their first (eager, warmup)
+call.
 
 DRAFT_COMBINE_MXFP8: with KV splits, FlashAttention-4's forward ends with its split-KV combine; here that combine is
 ``kernels/attention/fa4_combine_mxfp8`` (the same kernel arithmetic, so the same BF16 output bit for bit) which also
@@ -355,8 +356,8 @@ def block_attention(
     scale: float,
     out: torch.Tensor,
 ) -> bool:
-    """The ``modeling_dflash.DFLASH_BLOCK_ATTENTION`` hook: writes ``out`` [B, blk, Hq, D] and returns True, or returns
-    False (nothing written) for a call it does not take."""
+    """The drafter's block attention hook (``modeling_dflash.install_block_attention``): writes ``out``
+    [B, blk, Hq, D] and returns True, or returns False (nothing written) for a call it does not take."""
     reason = decline_reason(query, layer_cache, block_tables, seq_lens, window_size, out)
     fwd = fa4_forward() if reason is None else None
     if fwd is None:
@@ -520,11 +521,11 @@ def _fused_combine(out: torch.Tensor, fwd):
     return combine, taken, buffers, stock
 
 
-def install() -> bool:
-    """Install the hook when FlashAttention-4 is importable; returns whether it is installed."""
+def install(draft_model: _dflash.DFlashForCausalLM) -> bool:
+    """Install the hook on ``draft_model`` when FlashAttention-4 is importable; returns whether it is installed."""
     if fa4_forward() is None:
         return False
-    _dflash.DFLASH_BLOCK_ATTENTION[0] = block_attention
+    _dflash.install_block_attention(draft_model, block_attention)
     return True
 
 

@@ -342,7 +342,7 @@ class DecodeDeferPolicy:
 
 
 # The generation worker's policy: armed by its attention-DP router, read by its
-# scheduler (one rank per process).
+# scheduler (one rank per process). Every router clears it when it is built.
 _ACTIVE: Optional[DecodeDeferPolicy] = None
 
 

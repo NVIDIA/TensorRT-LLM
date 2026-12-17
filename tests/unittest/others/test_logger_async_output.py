@@ -18,13 +18,19 @@ CPU only.
 """
 
 import contextlib
+import gc
+import importlib
 import sys
 import threading
 import time
+import weakref
 
 import pytest
 
 from tensorrt_llm.logger import AsyncOutput, _AsyncStream, logger
+
+# The module itself: the package exports its ``logger`` instance under the module's name.
+logger_module = importlib.import_module("tensorrt_llm.logger")
 
 pytestmark = pytest.mark.cpu_only
 
@@ -210,3 +216,23 @@ def test_logger_and_hook_prints_do_not_block_on_a_stalled_stdout():
     assert dropped > 0 and restored
     assert any("iter = 0" in text for tag, text in sink if tag == "stdout")
     assert any("stall stat rank=0 i=0" in text for tag, text in sink if tag == "stderr")
+
+
+def test_process_hooks_register_once_and_do_not_keep_closed_outputs_alive(monkeypatch):
+    fork_hooks, exit_hooks = [], []
+    monkeypatch.setattr(logger_module, "_OUTPUT_HOOKS_REGISTERED", False)
+    monkeypatch.setattr(
+        logger_module.os,
+        "register_at_fork",
+        lambda after_in_child: fork_hooks.append(after_in_child),
+    )
+    monkeypatch.setattr(logger_module.atexit, "register", lambda fn: exit_hooks.append(fn))
+    with _async_output() as first, _async_output() as second:
+        assert {first, second} <= set(logger_module._LIVE_OUTPUTS)
+    assert fork_hooks == [logger_module._restart_outputs_in_child]
+    assert exit_hooks == [logger_module._drain_outputs_at_exit]
+    assert first not in logger_module._LIVE_OUTPUTS and second not in logger_module._LIVE_OUTPUTS
+    refs = [weakref.ref(first), weakref.ref(second)]
+    del first, second
+    gc.collect()
+    assert [ref() for ref in refs] == [None, None]

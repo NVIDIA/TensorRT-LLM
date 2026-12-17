@@ -9,7 +9,9 @@ hooks. Each test binds main's call shapes to the family signatures (or compares 
 drift in main's runtime interface fails here instead of in a served startup.
 """
 
+import gc
 import inspect
+import weakref
 
 import pytest
 import torch
@@ -283,3 +285,21 @@ def test_dep_tail_capture_slot_is_the_layer_column_of_a_bf16_capture(cls):
     spec.captured_hidden_states = None
     assert tail.capture_slot(spec, 9, hidden) is None
     assert tail.capture_slot(object(), 9, hidden) is False
+
+
+def test_draft_norm_fold_sites_do_not_keep_a_drafter_alive():
+    """DRAFT_NORM_FOLD's site tables hold the drafter's modules weakly: a drafter dropped by its model leaves no entry
+    and is freed, so a model loaded later in the process does not keep it alive."""
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__dep import (  # noqa: E501
+        draft_norm_fold as dnf,
+    )
+
+    o_proj, post_norm, input_norm = torch.nn.Identity(), torch.nn.Identity(), torch.nn.Identity()
+    dnf._PRODUCERS[o_proj] = (0, post_norm)
+    dnf._ARMS[input_norm] = (o_proj, post_norm)
+    assert dnf._ARMS.get(input_norm) == (o_proj, post_norm)
+    refs = [weakref.ref(m) for m in (o_proj, post_norm, input_norm)]
+    del o_proj, post_norm, input_norm
+    gc.collect()
+    assert [ref() for ref in refs] == [None, None, None]
+    assert len(dnf._PRODUCERS) == 0 and len(dnf._ARMS) == 0

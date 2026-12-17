@@ -31,6 +31,7 @@ inside the two fold-off reads' own 3.1 % spread); long-context acceptance length
 
 from __future__ import annotations
 
+import weakref
 from typing import Optional
 
 import torch
@@ -56,9 +57,10 @@ PREBUILD_ROWS = (1, 9, 17, 25)
 
 # Per device: two buffer sets (0: written by o_proj, 1: by down), each {sum, q8, qsf, partials} of MAX_ROWS rows.
 _BUFFERS: dict = {}
-# id(producer module) -> (set index, consumer norm module); id(norm) -> (producer module it arms, gamma norm).
-_PRODUCERS: dict = {}
-_ARMS: dict = {}
+# producer module -> (set index, consumer norm module); norm -> (producer module it arms, gamma norm). Keyed weakly
+# by the drafter's own modules, so the tables never keep a drafter alive after its model is gone.
+_PRODUCERS: "weakref.WeakKeyDictionary[torch.nn.Module, tuple]" = weakref.WeakKeyDictionary()
+_ARMS: "weakref.WeakKeyDictionary[torch.nn.Module, tuple]" = weakref.WeakKeyDictionary()
 _LOGGED: set = set()
 #: (producer id, rows, residual, gamma norm) armed by the norm before the producer.
 _ARMED: list = [None]
@@ -113,7 +115,7 @@ def arm_after(norm, rows: int, residual: torch.Tensor) -> None:
     """After ``norm`` ran (any form): arm the producer after it (o_proj after an input norm, down after a
     post-attention norm) with the residual it adds, when that producer is a fold site at these rows."""
     _ARMED[0] = None
-    site = _ARMS.get(id(norm))
+    site = _ARMS.get(norm)
     if site is None or not 1 <= rows <= MAX_ROWS or not isinstance(residual, torch.Tensor):
         return
     producer, gamma_norm = site
@@ -148,7 +150,7 @@ def run_producer(
     rows = int(act.shape[0])
     if armed is None or armed[0] != id(producer) or armed[1] != rows:
         return None
-    site = _PRODUCERS.get(id(producer))
+    site = _PRODUCERS.get(producer)
     if site is None:
         return None
     index, consumer = site
@@ -345,12 +347,12 @@ def install(draft_model) -> int:
         ok_o, ok_d = _site_reason(layer, nxt)
         if ok_o:
             post = layer.post_attention_layernorm
-            _PRODUCERS[id(layer.self_attn.o_proj)] = (0, post)
-            _ARMS[id(layer.input_layernorm)] = (layer.self_attn.o_proj, post)
+            _PRODUCERS[layer.self_attn.o_proj] = (0, post)
+            _ARMS[layer.input_layernorm] = (layer.self_attn.o_proj, post)
         if ok_d:
             inp = nxt.input_layernorm
-            _PRODUCERS[id(layer.mlp)] = (1, inp)
-            _ARMS[id(layer.post_attention_layernorm)] = (layer.mlp, inp)
+            _PRODUCERS[layer.mlp] = (1, inp)
+            _ARMS[layer.post_attention_layernorm] = (layer.mlp, inp)
     if not _PRODUCERS:
         _log_once(
             "not installed: no fold site (needs MXDRAFT routes, the norm hand-offs and DRAFT_SWIGLU_EPI)"
@@ -381,7 +383,7 @@ def _prebuild(layers) -> bool:
     for layer in layers:
         mlp = layer.mlp
         for module, w in ((layer.self_attn.o_proj, None), (mlp, None)):
-            if id(module) not in _PRODUCERS:
+            if module not in _PRODUCERS:
                 continue
             w8, w_sf = (
                 module.__dict__[drafter_mxfp8.ATTR]
@@ -401,7 +403,7 @@ def _prebuild(layers) -> bool:
                 act = torch.zeros((rows, k), dtype=torch.float8_e4m3fn, device=w8.device)
                 act_sf = torch.zeros(scale_bytes(rows, k), dtype=torch.uint8, device=w8.device)
                 res = torch.zeros((rows, n), dtype=torch.bfloat16, device=w8.device)
-                gamma = _PRODUCERS[id(module)][1].weight
+                gamma = _PRODUCERS[module][1].weight
                 s, q8, qsf, partials = _views(w8.device, 0, rows)
                 base = (kernel.staged_tactic if staged else kernel.default_tactic)(rows, n, k, 0)
                 try:
@@ -416,7 +418,7 @@ def _prebuild(layers) -> bool:
                     )
                     return False
         # consumers: gate_up (SwiGLU epilogue with the row scale) after o_proj, qkv_proj ROW_RSTD after down
-        if id(layer.self_attn.o_proj) in _PRODUCERS:
+        if layer.self_attn.o_proj in _PRODUCERS:
             gu8, gu_sf = mlp.gate_up_proj.__dict__[drafter_mxfp8.ATTR]
             eps = float(layer.post_attention_layernorm.variance_epsilon)
             alpha, beta, limit = drafter_mxfp8.swiglu_constants(mlp)
@@ -435,8 +437,8 @@ def _prebuild(layers) -> bool:
                     transform_warps=drafter_mxfp8._swiglu_warps(rows), row_rstd=(partials, eps),
                 ):  # fmt: skip
                     return False
-        if id(mlp) in _PRODUCERS:
-            inp = _PRODUCERS[id(mlp)][1]
+        if mlp in _PRODUCERS:
+            inp = _PRODUCERS[mlp][1]
             nxt_attn = None
             for other in layers:
                 if other.input_layernorm is inp:

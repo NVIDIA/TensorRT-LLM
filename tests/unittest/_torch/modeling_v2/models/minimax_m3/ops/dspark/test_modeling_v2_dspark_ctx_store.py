@@ -206,8 +206,8 @@ def test_fused_store_is_the_stock_store_bit_for_bit(
 def test_k_norm_in_store_bit_for_bit(layout, n_req, kp1, partial_rotary_factor, fold):
     """The store kernel reads the raw K slot and runs torch's F.rms_norm itself (kp1 4 / 8 and the generic kernel at
     kp1 5); the stores must equal stock's."""
-    assert fold_k_norm_in_store(True)
     fold_k_norm_weight(fold)
+    assert fold_k_norm_in_store(True)
     try:
         _check_fused_store(
             _drafter(partial_rotary_factor), layout, n_req, kp1, False, "from_counts"

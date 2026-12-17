@@ -16,10 +16,13 @@
 
 The head override and the logits keep of the logits processor, the in-place padding-row fill and
 its per-forward mask memo, the deferred spec host prepare, the fused verify override, the DSpark
-draft head override, the DFlash merge hand-off and the context K/V GEMM hook. Each hook is off
-(None) by default; a declined call runs the stock path.
+draft head override, the DFlash merge hand-off, the context K/V GEMM hook, the pre-draft hooks and
+the block attention. Each hook is off (None) by default; a declined call runs the stock path. The
+hooks live on the model's own worker or drafter, so a model loaded later keeps the stock path.
 """
 
+import gc
+import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -234,6 +237,7 @@ def test_deferred_host_prepare_runs_once_at_the_start_of_the_forward():
 def _verify_case(batch_size=2, draft_len=3, vocab=11):
     num_rows = batch_size * (draft_len + 1)
     worker = SimpleNamespace(
+        fused_verify_override=None,
         _d2t=None,
         force_num_accepted_tokens=0.0,
         _rng_state_per_request=lambda md, start, end, slot: ("seed", "offset"),
@@ -264,26 +268,25 @@ def _verify_case(batch_size=2, draft_len=3, vocab=11):
 
 def test_fused_verify_override_replaces_a_decode_only_accept(monkeypatch):
     worker, meta, args = _verify_case()
-    monkeypatch.setattr(interface, "_FUSED_VERIFY_OVERRIDE", None)
     # The fused verify stands in for the deterministic top-p renorm, which a model requests.
     monkeypatch.setattr(interface.flashinfer_sampling, "TOP_P_RENORM_DETERMINISTIC", True)
     assert SpecWorkerBase._fused_verify(worker, *args) is None
     result = (torch.zeros(2, 4, dtype=torch.int32), torch.ones(2, dtype=torch.int32))
     override = Mock(return_value=result)
-    interface.set_fused_verify_override(override)
-    try:
-        assert SpecWorkerBase._fused_verify(worker, *args) == result
-        call = override.call_args.args
-        assert call[0] is args[0] and call[6] == -1 and call[7:] == ("seed", "offset")
-        assert call[3].dtype == torch.int32
-        # A step it does not cover keeps the stock steps.
-        meta.is_ragged_verify = True
-        assert SpecWorkerBase._fused_verify(worker, *args) is None
-        meta.is_ragged_verify = False
-        override.return_value = None
-        assert SpecWorkerBase._fused_verify(worker, *args) is None
-    finally:
-        interface.set_fused_verify_override(None)
+    interface.install_fused_verify_override(worker, override)
+    assert SpecWorkerBase._fused_verify(worker, *args) == result
+    call = override.call_args.args
+    assert call[0] is args[0] and call[6] == -1 and call[7:] == ("seed", "offset")
+    assert call[3].dtype == torch.int32
+    # The worker of another model keeps the stock steps.
+    other, _, other_args = _verify_case()
+    assert SpecWorkerBase._fused_verify(other, *other_args) is None
+    # A step it does not cover keeps the stock steps.
+    meta.is_ragged_verify = True
+    assert SpecWorkerBase._fused_verify(worker, *args) is None
+    meta.is_ragged_verify = False
+    override.return_value = None
+    assert SpecWorkerBase._fused_verify(worker, *args) is None
 
 
 # ---- DSpark draft head ----
@@ -300,16 +303,17 @@ def test_draft_head_override_gives_the_block_logits_on_an_ancestral_step(monkeyp
     args = (draft_model, hidden, None, None, SimpleNamespace(), 2, 3)
 
     head = Mock(return_value=torch.randn(6, 11, dtype=torch.bfloat16))
-    dspark.set_draft_head_override(head)
-    try:
-        out = dspark.DSparkWorker._try_fused_draft_head_and_refine(worker, *args)
-        assert out.shape == (2, 3, 11)
-        assert worker._draft_head_low_precision
-        stock.assert_not_called()
-        head.return_value = None  # declined: the drafter's own head runs
-        assert dspark.DSparkWorker._try_fused_draft_head_and_refine(worker, *args) == "stock"
-    finally:
-        dspark.set_draft_head_override(None)
+    dspark.install_draft_head_override(worker, head)
+    out = dspark.DSparkWorker._try_fused_draft_head_and_refine(worker, *args)
+    assert out.shape == (2, 3, 11)
+    assert worker._draft_head_low_precision
+    stock.assert_not_called()
+    # The worker of another model keeps the drafter's own head.
+    other = object.__new__(dspark.DSparkWorker)
+    assert dspark.DSparkWorker._try_fused_draft_head_and_refine(other, *args) == "stock"
+    head.return_value = None  # declined: the drafter's own head runs
+    assert dspark.DSparkWorker._try_fused_draft_head_and_refine(worker, *args) == "stock"
+    dspark.install_draft_head_override(worker, None)
     assert dspark.DSparkWorker._try_fused_draft_head_and_refine(worker, *args) == "stock"
 
 
@@ -337,6 +341,51 @@ def test_context_kv_gemm_takes_the_drafters_hook_when_it_answers():
     assert torch.equal(modeling_dflash.context_kv_gemm(declined, x, w, b), F.linear(x, w, b))
 
 
-def test_block_attention_and_predraft_hooks_default_off():
-    assert modeling_dflash.DFLASH_BLOCK_ATTENTION == [None]
-    assert dflash.DFLASH_PREDRAFT_HOOK == [None]
+class _ModelHook:
+    """A hook that holds its model, as a target's bound hooks do."""
+
+    def __init__(self, model):
+        self.model = model
+
+    def __call__(self, *args):
+        return None
+
+
+@pytest.mark.parametrize(
+    "owner_cls,install,read",
+    [
+        (
+            dflash.DFlashWorker,
+            lambda owner, hook: dflash.install_predraft_hook(owner, (hook, hook)),
+            lambda owner: owner.predraft_hook,
+        ),
+        (
+            dspark.DSparkWorker,
+            dspark.install_draft_head_override,
+            lambda owner: owner.draft_head_override,
+        ),
+        (
+            dflash.DFlashWorker,
+            interface.install_fused_verify_override,
+            lambda owner: owner.fused_verify_override,
+        ),
+        (
+            modeling_dflash.DFlashForCausalLM,
+            modeling_dflash.install_block_attention,
+            lambda owner: owner._dflash_block_attention,
+        ),
+    ],
+    ids=["predraft_hook", "draft_head", "fused_verify", "block_attention"],
+)
+def test_installed_hooks_stay_with_their_model(owner_cls, install, read):
+    """A hook installed on one model's worker or drafter is not seen by a model loaded later, and does not keep the
+    earlier model alive once the process drops it."""
+    earlier = object.__new__(owner_cls)
+    install(earlier, _ModelHook(earlier))
+    assert read(earlier) is not None
+    later = object.__new__(owner_cls)
+    assert read(later) is None
+    gone = weakref.ref(earlier)
+    del earlier
+    gc.collect()
+    assert gone() is None

@@ -268,10 +268,9 @@ def _install_sampler_overrides() -> None:
     as the rejection sampler's chain overrides when its ops are built, ``sfp_mc_fi.sampling_from_probs_mc_fi`` as the
     sampler's sampling-from-probs override when its op is built, ``markov_glue.MarkovGlue`` as the DSpark ancestral
     loop's glue, ``gumbel_draft.draw_block`` as the DSpark ancestral block's sampler when its Triton module imports (the
-    loop, with the overrides above, is then its fallback), ``logits_widen.widen`` as the logits processor's
-    widening, ``draft_logits.draft_head`` as the DSpark draft head (BF16 draft logits to the block sampler) and
-    ``fused_verify.fused_verify`` as the rejection accept's fused verify when its op is built, and log the engagements
-    once per rank."""
+    loop, with the overrides above, is then its fallback) and ``logits_widen.widen`` as the logits processor's
+    widening, and log the engagements once per rank. The hooks of the model's own spec worker are
+    ``_install_spec_worker_overrides``'s."""
     if _softmax.mc_op() is not None:
         _sampler_flashinfer.set_softmax_override(_softmax.softmax_mc)
     if _topp.topp_det_op() is not None:
@@ -291,14 +290,24 @@ def _install_sampler_overrides() -> None:
     _spec_dspark.set_ancestral_glue_override(_glue.MarkovGlue())
     if _gumbel.block_sampler() is not None:
         _spec_dspark.set_ancestral_block_override(_gumbel.draw_block)
-        _gumbel.install_pos0_early()
     _logits_processor.set_logits_widen_override(_widen.widen)
-    _spec_dspark.set_draft_head_override(_dlogits.draft_head)
-    if _fv.fused_verify_op() is not None:
-        _spec_interface.set_fused_verify_override(_fv.fused_verify)
     for module in (_softmax, _topp, _pad_fill, _rej, _sfp, _glue, _gumbel, _widen, _fv):
         module.log_engagement()
     _vrows.log_engagement()
+
+
+def _install_spec_worker_overrides(worker: Optional[_spec_interface.SpecWorkerBase]) -> None:
+    """Install, on the model's own spec ``worker``, ``gumbel_draft``'s early position-0 hooks when the block sampler is
+    built, ``draft_logits.draft_head`` as the DSpark draft head (BF16 draft logits to the block sampler) and
+    ``fused_verify.fused_verify`` as the rejection accept's fused verify when its op is built. They live and die with
+    the worker, so a model loaded later in the process keeps the stock paths."""
+    if worker is None:
+        return
+    _gumbel.install_pos0_early(worker)
+    if isinstance(worker, _spec_dspark.DSparkWorker):
+        _spec_dspark.install_draft_head_override(worker, _dlogits.draft_head)
+    if _fv.fused_verify_op() is not None:
+        _spec_interface.install_fused_verify_override(worker, _fv.fused_verify)
 
 
 @disable_v2_by_default
@@ -421,6 +430,7 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep(MiniMaxM3VLForConditionalGeneration
         self._pad_layers = 0
         self._oskn_sites = 0
         _install_sampler_overrides()
+        _install_spec_worker_overrides(self.spec_worker)
         self._dflash_merge = _dflash_merge.install(getattr(self, "draft_model", None))
 
     def cache_derived_state(self) -> None:
@@ -510,7 +520,7 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep(MiniMaxM3VLForConditionalGeneration
         self._low_m = _lmp.install(self.model, draft)
         # DEP_DRAFT_FA4: the drafter's windowed block attention as one FlashAttention-4 launch through the runtime's
         # block-attention hook.
-        self._draft_fa4 = _dfa4.install() if draft is not None else False
+        self._draft_fa4 = _dfa4.install(draft) if draft is not None else False
         # LOGITS_BF16: BF16 verify logits to SOFTMAX_MC (bitwise the FP32 widening) through the logits keep predicate.
         self._logits_bf16 = _lbf.install(self)
         # DEP_VOCAB_PARALLEL_HEAD: a collective of every rank, after LOGITS_BF16 gave the drafter its own processor and

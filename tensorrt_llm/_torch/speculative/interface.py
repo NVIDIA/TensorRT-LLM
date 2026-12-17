@@ -232,7 +232,8 @@ def set_chain_speculative_sampling_slot_override(
     _CHAIN_SPEC_SLOT_OVERRIDE = fn
 
 
-# A target's fused verify of a decode-only rejection accept:
+# A target's fused verify of a decode-only rejection accept, installed on its
+# own spec worker at load time, so it lives and dies with that model:
 # fn(logits, temperatures, top_ps, draft_token_ids, draft_buf, slot_ids,
 # padding_slot, seed, offset) computes the target distribution (softmax at the
 # row temperature, then the top-p renorm, uniform on the requests whose slot id
@@ -244,14 +245,13 @@ _FusedVerifyOverride = Callable[[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.
     Tensor, int, torch.Tensor, torch.Tensor
 ], Optional[tuple[torch.Tensor, torch.Tensor]]]
-_FUSED_VERIFY_OVERRIDE: Optional[_FusedVerifyOverride] = None
 
 
-def set_fused_verify_override(fn: Optional[_FusedVerifyOverride]) -> None:
+def install_fused_verify_override(worker: "SpecWorkerBase",
+                                  fn: Optional[_FusedVerifyOverride]) -> None:
     """Install (or, with None, remove) the decode-only fused verify override
-    (see _FusedVerifyOverride)."""
-    global _FUSED_VERIFY_OVERRIDE
-    _FUSED_VERIFY_OVERRIDE = fn
+    of ``worker`` (see _FusedVerifyOverride)."""
+    worker.fused_verify_override = fn
 
 
 def set_chain_speculative_sampling_override(
@@ -2446,6 +2446,9 @@ class SpecWorkerBase(nn.Module, ABC):
     # Keep a block sampler's int32 tokens as int32 when no d2t map applies
     # (skips an int32 -> int64 -> int32 round trip); False keeps the widening.
     _block_tokens_keep_int32: bool = False
+    # The model's fused verify of a decode-only accept
+    # (install_fused_verify_override); None keeps the stock steps.
+    fused_verify_override: Optional[_FusedVerifyOverride] = None
 
     # Whether the worker's acceptance reads the target logits of a greedy or
     # temperature-only batch only through ``_sample_tokens_for_batch``, so
@@ -4440,7 +4443,8 @@ class SpecWorkerBase(nn.Module, ABC):
     def _fused_verify(self, logits, draft_tokens, draft_probs,
                       num_contexts: int, batch_size: int, spec_metadata,
                       draft_probs_slot_rows: Optional[tuple]):
-        """A decode-only rejection accept through _FUSED_VERIFY_OVERRIDE, or None.
+        """A decode-only rejection accept through the worker's fused verify
+        override (install_fused_verify_override), or None.
 
         Taken only where the steps it replaces are the softmax, the
         deterministic top-p renorm (no top-k), the padding requests' uniform
@@ -4449,9 +4453,9 @@ class SpecWorkerBase(nn.Module, ABC):
         verification, no draft-to-target vocabulary map. The forced-acceptance
         steps then run as after the chain sampling.
         """
-        if (_FUSED_VERIFY_OVERRIDE is None or num_contexts != 0
-                or batch_size <= 0 or draft_probs is not None
-                or draft_probs_slot_rows is None
+        fused_verify = self.fused_verify_override
+        if (fused_verify is None or num_contexts != 0 or batch_size <= 0
+                or draft_probs is not None or draft_probs_slot_rows is None
                 or spec_metadata.is_ragged_verify or self._d2t is not None
                 or spec_metadata.rejection_sample_method == "block"
                 or _watermark_active(spec_metadata)
@@ -4477,10 +4481,10 @@ class SpecWorkerBase(nn.Module, ABC):
         seed, offset = self._rng_state_per_request(
             spec_metadata, 0, batch_size, slot=spec_metadata.rng_accept_slot)
         draft_token_ids = draft_tokens.to(torch.int32).contiguous()
-        out = _FUSED_VERIFY_OVERRIDE(
-            logits, spec_metadata.temperatures[:num_rows], top_ps,
-            draft_token_ids, buf, slot_ids,
-            dummy_slot_row if dummy_slot_row > 0 else -1, seed, offset)
+        out = fused_verify(logits, spec_metadata.temperatures[:num_rows],
+                           top_ps, draft_token_ids, buf, slot_ids,
+                           dummy_slot_row if dummy_slot_row > 0 else -1, seed,
+                           offset)
         if out is None:
             return None
         accepted_tokens, num_accepted_tokens = out

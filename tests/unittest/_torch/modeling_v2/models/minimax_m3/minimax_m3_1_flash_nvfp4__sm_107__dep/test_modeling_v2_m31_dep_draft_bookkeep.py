@@ -241,3 +241,16 @@ def test_prologue_one_runs_the_rewind_refresh_and_fill_in_the_inputs_launch(monk
     assert k["seq_lens"] is attn._seq_lens_cuda and k["seq_value"] == 8
     assert a[9:14] == (a[9], a[10], 0, 8, 100) and a[5:7] == ("T", "M")
     assert w._p1_kv is None and w._p1_ref is None
+
+
+def test_k_norm_weight_setting_turns_the_in_store_norm_off(monkeypatch):
+    """Every target that uses the context store sets the weight fold when it loads, so a model loaded after DEP gets
+    the stock k_norm unless it arms the in-store norm itself."""
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.dspark import (
+        dspark_ctx_store as store,
+    )
+
+    monkeypatch.setattr(store, "_fold_w", [False])
+    monkeypatch.setattr(store, "_norm_in_store", [True])
+    assert store.fold_k_norm_weight(True)
+    assert store._norm_in_store == [False]

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """DEP_FUSED_VERIFY: the decode step's rejection accept straight from the target logits, through the spec sampler's
-fused verify override (``speculative/interface.set_fused_verify_override``).
+fused verify override (``speculative/interface.install_fused_verify_override``, on its spec worker).
 
 The stock accept materializes the target distribution twice at [rows, vocab] FP32 (SOFTMAX_MC's probabilities, then
 TOPP_DET's renormalized copy), fills the padding requests' rows and re-reads the rows in REJ_MC_FI's chain sampling.

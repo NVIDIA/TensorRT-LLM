@@ -256,12 +256,31 @@ def dflash_trtllm_folded_block_attention(
         )
 
 
-#: A target's whole-window block attention: called by the TRTLLM backend for a non-causal windowed layer (block size
-#: above 1, BF16 cache) once the block's K / V are in the paged cache, as
-#: ``hook(query [B, blk, Hq, D], layer_cache, block_tables, seq_lens, window_size (left, right), scale,
+#: A target's whole-window block attention, installed on its own drafter (install_block_attention): called by the
+#: TRTLLM backend for a non-causal windowed layer (block size above 1, BF16 cache) once the block's K / V are in the
+#: paged cache, as ``hook(query [B, blk, Hq, D], layer_cache, block_tables, seq_lens, window_size (left, right), scale,
 #: out [B, blk, Hq, D])``; returns True when it wrote ``out`` (the paged causal decode and the later-key merge then do
-#: not run), else False. None: no hook.
-DFLASH_BLOCK_ATTENTION: list = [None]
+#: not run), else False.
+_BlockAttention = Callable[
+    [
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        tuple[int, int],
+        float,
+        torch.Tensor,
+    ],
+    bool,
+]
+
+
+def install_block_attention(
+    draft_model: "DFlashForCausalLM", hook: Optional[_BlockAttention]
+) -> None:
+    """Install (or, with None, remove) ``draft_model``'s whole-window block attention (see _BlockAttention). The hook
+    lives on the drafter, so it lives and dies with its model."""
+    draft_model._dflash_block_attention = hook
 
 
 def declares_lilicorr(config: PretrainedConfig) -> bool:
@@ -704,6 +723,8 @@ class DFlashForCausalLM(nn.Module):
     # the page table holding this step's rows when the worker knows they are contiguous.
     _dflash_lean_glue = False
     _dflash_cache_rows = None
+    # The target's whole-window block attention (install_block_attention); None keeps the paged decode + merge.
+    _dflash_block_attention: Optional[_BlockAttention] = None
     # One-launch replacements for the paged decode's index prelude and the q / k norm + RoPE (with or without the
     # block's K / V append); each returns None for a layout it does not reproduce.
     _dflash_fused_indices = None
@@ -2416,7 +2437,7 @@ class DFlashForCausalLM(nn.Module):
                 q_flat = Q_bshd.reshape(-1, num_heads_per_rank, head_dim)
                 out_flat = out.reshape(-1, num_heads_per_rank, head_dim)
                 window_left = window_size[0]
-                block_attention = DFLASH_BLOCK_ATTENTION[0]
+                block_attention = self._dflash_block_attention
                 if (
                     not causal
                     and window_left >= 0

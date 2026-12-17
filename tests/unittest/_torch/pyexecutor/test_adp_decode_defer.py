@@ -167,9 +167,16 @@ def test_decode_work_counts_generation_requests_only():
 def test_router_arms_on_large_generation_workers(world, kv_balanced, armed):
     router = DefaultADPRouter(dist=_dist(0, world), kv_balanced_admission=kv_balanced)
     assert (router.decode_defer is not None) == armed
-    if kv_balanced:
-        # A generation-worker router publishes its policy (None when off) for its scheduler.
-        assert adp_decode_defer.active_policy() is router.decode_defer
+    # A router publishes its policy (None when off) for its scheduler.
+    assert adp_decode_defer.active_policy() is router.decode_defer
+
+
+def test_a_later_router_clears_the_policy_of_an_earlier_executor():
+    earlier = DefaultADPRouter(dist=_dist(0, 32), kv_balanced_admission=True)
+    assert adp_decode_defer.active_policy() is earlier.decode_defer is not None
+    later = DefaultADPRouter(dist=_dist(0, 32), kv_balanced_admission=False)
+    assert later.decode_defer is None
+    assert adp_decode_defer.active_policy() is None
 
 
 def test_router_gathers_decode_work_and_plans():

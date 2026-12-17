@@ -430,7 +430,10 @@ class ADPRouter(ABC):
         self.dist = dist
         self.exclude_retiring_requests = has_seq_slot_headroom
         # Decode deferral (adp_decode_defer), armed by generation-worker routers.
+        # Each executor builds one router, so a new router clears the policy an
+        # earlier executor of this process published.
         self.decode_defer: Optional[adp_decode_defer.DecodeDeferPolicy] = None
+        adp_decode_defer.set_active_policy(None)
 
     def admission_rank(self, req_item: RequestQueueItem) -> Optional[int]:
         """The only rank a waiting request may be admitted on, or ``None`` for any.

@@ -97,8 +97,11 @@ _fold_w = [
 def fold_k_norm_weight(enabled: bool = True) -> bool:
     """Run the stacked k_norm weight multiply inside the store kernel (one launch fewer per call) when the weight is a
     contiguous bf16 [L, HD] and rms_norm's output is bf16: the fp32 product rounded to bf16, bitwise torch's bf16
-    multiply. Off by default; process-wide."""
+    multiply. Off by default; process-wide. Every target that uses the store sets it when it loads, so it also turns
+    the in-store k_norm (fold_k_norm_in_store, which needs it) off: a target arms that one after this call, and a
+    model loaded later in the process gets the stock norm unless it arms it too."""
     _fold_w[0] = bool(enabled)
+    _norm_in_store[0] = False
     return _fold_w[0]
 
 
@@ -108,8 +111,8 @@ _norm_in_store = [False]  # K_NORM_FOLD (see fold_k_norm_in_store)
 def fold_k_norm_in_store(enabled: bool = True) -> bool:
     """Run the K contiguous copy + k_norm (torch F.rms_norm, no weight) inside the store kernel (two launches fewer
     per call) when the build's op takes ``k_norm_eps`` and head_dim is 128: the kernel reads the raw K slot of the GEMM
-    output and reproduces F.rms_norm's reduction order (bitwise). Off by default; process-wide; returns whether it is
-    on."""
+    output and reproduces F.rms_norm's reduction order (bitwise). Off by default; process-wide until the next
+    fold_k_norm_weight call; returns whether it is on."""
     _norm_in_store[0] = bool(enabled) and _op_has_arg(_OP, "k_norm_eps")
     return _norm_in_store[0]
 
