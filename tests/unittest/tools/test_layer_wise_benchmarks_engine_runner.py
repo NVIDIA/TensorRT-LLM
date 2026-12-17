@@ -6,6 +6,7 @@ import contextlib
 import json
 import types
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -15,6 +16,7 @@ from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2 import _router_index
 from tensorrt_llm._torch.modeling_v2._router_index import registered_routes
 from tensorrt_llm._torch.pyexecutor import model_loader
+from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import DecoderRunner
 from tensorrt_llm.tools.layer_wise_benchmarks import engine_runner
 from tensorrt_llm.tools.layer_wise_benchmarks.engine_runner import (
     EngineRunner,
@@ -41,6 +43,8 @@ def test_merge_llm_args_nested():
 @pytest.mark.cpu_only
 def test_prefix_num_layers():
     assert prefix_num_layers([0, 1, 2, 3]) == 4
+    with pytest.raises(ValueError, match="prefix"):
+        prefix_num_layers([])
     with pytest.raises(ValueError, match="prefix"):
         prefix_num_layers([4, 5, 6, 7])
 
@@ -94,18 +98,34 @@ def test_truncate_layers_ctx_hooks(tmp_path, monkeypatch):
         loader._copy_weights_into_model(is_draft_model, weights)
 
     def load_pretrained_config(path, *args, **kwargs):
-        return types.SimpleNamespace(num_hidden_layers=4, layer_types=list("abcd"))
+        return types.SimpleNamespace(
+            num_hidden_layers=4,
+            layer_types=list("abcd"),
+            kv_source_layer_ids=[1, 3],
+            index_source_layer_ids=(1, 2, 3),
+        )
 
     def from_pretrained(cls, path, *args, **kwargs):
-        return types.SimpleNamespace(
-            pretrained_config=model_config_module.load_pretrained_config(path),
-            quant_config_dict={"model.layers.1.mlp": "q1", "model.layers.3.mlp": "q3"},
+        pretrained = model_config_module.load_pretrained_config(path)
+        config = ModelConfig()
+        config._frozen = True
+        return config.copy_with(
+            pretrained_config=pretrained,
+            quant_config_dict={
+                f"model.layers.{i}.mlp": f"q{i}" for i in range(pretrained.num_hidden_layers)
+            },
             quant_config=types.SimpleNamespace(exclude_modules=["lm_head", "model.layers.4*"]),
         )
 
     def route(config, *args):
         if config.pretrained_config.num_hidden_layers != 4:
+            assert set(config.quant_config_dict) == {"model.layers.0.mlp", "model.layers.1.mlp"}
+            assert config.quant_config.exclude_modules == ["lm_head", "model.layers.2*"]
             raise _router_index.NoTarget("the shape pins 4 layers")
+        assert config.pretrained_config.kv_source_layer_ids == [1, 3]
+        assert config.pretrained_config.index_source_layer_ids == (1, 2, 3)
+        assert config.quant_config_dict["model.layers.3.mlp"] == "q3"
+        assert config.quant_config.exclude_modules == ["lm_head", "model.layers.4*"]
         return "target"
 
     monkeypatch.setattr(model_loader, "_load_checkpoint_into_model", load_checkpoint)
@@ -122,7 +142,9 @@ def test_truncate_layers_ctx_hooks(tmp_path, monkeypatch):
         assert _router_index._ROUTES["LwbTestForCausalLM"](config) == "target"
     assert config.pretrained_config.num_hidden_layers == 2
     assert config.pretrained_config.layer_types == ["a", "b"]
-    assert config.quant_config_dict == {"model.layers.1.mlp": "q1"}
+    assert config.pretrained_config.kv_source_layer_ids == [1, 3]
+    assert config.pretrained_config.index_source_layer_ids == (1, 2, 3)
+    assert config.quant_config_dict == {"model.layers.0.mlp": "q0", "model.layers.1.mlp": "q1"}
     assert config.quant_config.exclude_modules == ["lm_head", "model.layers.2*"]
     assert copied[False] == {"model.layers.1.w": 1, "model.layers.2.w": "mtp"}
     assert copied[True] == {"model.layers.1.w": 1, "model.layers.3.w": 3, "model.layers.4.w": "mtp"}
@@ -182,3 +204,139 @@ def test_fill_random_is_finite_in_every_float_format():
     for dtype in (torch.float8_e4m3fn, torch.bfloat16, torch.float16, torch.float32):
         values = region.view(dtype).float()
         assert torch.isfinite(values).all() and values.abs().max() < 2
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("nested", [True, False])
+def test_dspark_requires_taps_and_verify_width(tmp_path, nested):
+    config = {"dspark_target_layer_ids": [37, 38, 39], "dspark_block_size": 5}
+    (tmp_path / "config.json").write_text(json.dumps({"text_config": config} if nested else config))
+    engine_runner.validate_dspark(str(tmp_path), 40, 5, [6])
+    with pytest.raises(ValueError, match="outside"):
+        engine_runner.validate_dspark(str(tmp_path), 39, 5, [6])
+    with pytest.raises(ValueError, match="seq_len_q"):
+        engine_runner.validate_dspark(str(tmp_path), 40, 5, [5])
+
+
+@pytest.mark.cpu_only
+def test_context_batch_seeded_tokens_and_release():
+    released = []
+    rows = [
+        types.SimpleNamespace(context_current_position=0, context_chunk_size=3) for _ in range(2)
+    ]
+    batch = types.SimpleNamespace(context_requests=rows)
+
+    def allocate(manager, **kwargs):
+        assert kwargs == dict(num_tokens=6, num_gen_requests=0, num_context_requests=2)
+        return batch
+
+    @contextlib.contextmanager
+    def own(scheduled, manager):
+        try:
+            yield scheduled
+        finally:
+            released.append(scheduled)
+
+    runner = EngineRunner.__new__(EngineRunner)
+    factory = types.SimpleNamespace(create_warmup_request=allocate, release_batch_context=own)
+    runner.model_engine = types.SimpleNamespace(_runner=None)
+    with pytest.raises(ValueError, match="decoder runner"):
+        runner._context_decoder()
+    runner.model_engine._runner = Mock(spec=DecoderRunner, _dummy_requests=factory)
+    runner.resource_manager = object()
+    runner._batch_stack = contextlib.ExitStack()
+    tokens = torch.tensor([[4, 7, 9], [8, 2, 1]])
+    assert runner._build_context_batch(2, 3, tokens) is batch
+    assert rows[0].get_tokens_range(0, 1, 3) == [7, 9]
+    assert rows[1].get_tokens(0) == [8, 2, 1]
+    assert rows[1].get_token(0, 1) == 2
+    runner.release_batch()
+    assert released == [batch]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("dspark", [False, True])
+def test_generation_history_with_draft_reserve(monkeypatch, dspark):
+    spec = types.SimpleNamespace(spec_dec_mode=types.SimpleNamespace(is_dspark=lambda: dspark))
+    config = types.SimpleNamespace(
+        spec_config=spec if dspark else None,
+        max_draft_loop_tokens=5 if dspark else 0,
+        use_mrope=False,
+        max_beam_width=1,
+    )
+    factory = types.SimpleNamespace(
+        _config=config,
+        get_runtime_tokens_per_gen_step=lambda d: d + 1,
+        _dummy_request_kwargs=lambda *args: {},
+    )
+    runner = EngineRunner.__new__(EngineRunner)
+    runner._align_kv_pages = False
+    runner.model_engine = types.SimpleNamespace(
+        _runner=types.SimpleNamespace(_dummy_requests=factory)
+    )
+    runner.resource_manager = object()
+    monkeypatch.setattr(engine_runner, "get_draft_kv_cache_manager", lambda *args: None)
+
+    def allocate(ids, *, materialize_history, **kw):
+        assert ids == ([1, 2] if dspark else [0, 1])
+        assert kw["token_nums"] == [1025, 1025]
+        assert materialize_history is not dspark
+        assert kw["kv_reserve_draft_tokens"] == kw["max_num_draft_tokens"] == (5 if dspark else 0)
+        return None
+
+    runner.kv_cache_manager = types.SimpleNamespace(add_dummy_requests=allocate)
+    with pytest.raises(RuntimeError, match="no KV cache"):
+        runner._build_batch(2, 0, 5 if dspark else 0, 1024)
+
+
+@pytest.mark.cpu_only
+def test_logical_fill_follows_slot_order_across_holes():
+    data = torch.full((8, 64), 255, dtype=torch.uint8)
+    views = [(0, data[:2]), (5, data[5:])]
+    engine_runner._fill_slots(views, [0, 6], torch.Generator().manual_seed(1))
+    engine_runner._fill_slots(views, [5, 1], torch.Generator().manual_seed(1))
+    assert torch.equal(data[0], data[5]) and torch.equal(data[1], data[6])
+    assert not torch.equal(data[0], data[1])
+    assert data[2:5].eq(255).all()
+    with pytest.raises(RuntimeError, match="outside mapped memory"):
+        engine_runner._fill_slots(views, [3], torch.Generator())
+
+
+@pytest.mark.cpu_only
+def test_dspark_live_slots_and_reset():
+    caches = {
+        1: types.SimpleNamespace(history_length=1024),
+        2: types.SimpleNamespace(history_length=1024),
+    }
+    worker = types.SimpleNamespace(
+        _scratch_slot=2,
+        _free_slots=[],
+        _req_to_slot={1: 0, 2: 1},
+        _managed_residency=caches.copy(),
+        _private_context_history={},
+        _chunking_ids=set(),
+        _draft_prepared_batch=object(),
+        _draft_kv_manager=types.SimpleNamespace(kv_cache_map=caches),
+        _batch_to_slot=torch.tensor([0, 1]),
+        _draft_capacities=torch.tensor([1152, 1152]),
+    )
+    batch = types.SimpleNamespace(
+        generation_requests=[
+            types.SimpleNamespace(py_request_id=i, py_draft_tokens=[1] * 5) for i in (1, 2)
+        ]
+    )
+    EngineRunner._check_draft_batch(worker, batch, 1024)
+    worker._batch_to_slot[0] = 2
+    with pytest.raises(RuntimeError, match="live slot"):
+        EngineRunner._check_draft_batch(worker, batch, 1024)
+    worker._batch_to_slot[0] = 0
+    worker._draft_capacities[1] = 1029
+    with pytest.raises(RuntimeError, match="capacity"):
+        EngineRunner._check_draft_batch(worker, batch, 1024)
+    worker._draft_capacities[1] = 1152
+    worker._managed_residency[2] = object()
+    with pytest.raises(RuntimeError, match="stale history"):
+        EngineRunner._check_draft_batch(worker, batch, 1024)
+    EngineRunner._reset_draft_batch(worker)
+    assert worker._draft_prepared_batch is None and not worker._managed_residency
+    assert not worker._req_to_slot and worker._free_slots == [0, 1]
