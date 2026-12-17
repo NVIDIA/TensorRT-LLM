@@ -6640,6 +6640,24 @@ def test_the_card_that_holds_an_address_is_found_by_its_gid_or_its_interface() -
     assert remote_wake.card_holding(found, "203.0.113.9", interfaces) is None
 
 
+def test_a_probe_socket_that_cannot_open_leaves_no_interface_address(monkeypatch) -> None:
+    """A probe socket that cannot open (EMFILE, ENFILE) leaves no interface with an IPv4 address,
+    as an unreadable interface list does: an IPoIB card then has no socket address and holds none,
+    and the setup goes on to the group's vote. Fail-before: the OSError left card_address and
+    card_holding, so that rank's startup failed while the others waited in the vote."""
+    from tensorrt_llm._torch.pyexecutor import remote_wake
+
+    def no_socket(*args, **kwargs):
+        raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+
+    monkeypatch.setattr(remote_wake.socket, "if_nameindex", lambda: [(3, "ib0")])
+    monkeypatch.setattr(remote_wake.socket, "socket", no_socket)
+    assert remote_wake._interface_addresses() == {}
+    ib = _card("mlx5_0", netdevs=("ib0",))
+    assert remote_wake.card_address(ib) is None
+    assert remote_wake.card_holding(_topology(ib), "172.16.1.5") is None
+
+
 @pytest.mark.parametrize("failing", [False, True], ids=["read", "second_gpu_unreadable"])
 def test_the_probe_prints_each_gpus_view_or_only_why_it_cannot(monkeypatch, failing) -> None:
     """``remote_wake --probe`` reads the host's cards, then each GPU's view of them, and prints a

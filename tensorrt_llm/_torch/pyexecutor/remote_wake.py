@@ -95,9 +95,12 @@ def _interface_addresses() -> dict[str, str]:
     out = {}
     try:
         names = [name for _, name in socket.if_nameindex()]
+        # A probe socket that cannot open (EMFILE, ENFILE) leaves no address, as an unreadable
+        # interface list does: the caller's setup then reaches the group's vote with its reason.
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     except OSError:
         return out
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+    with probe:
         for name in names:
             try:
                 request = struct.pack("256s", name.encode()[:15])
