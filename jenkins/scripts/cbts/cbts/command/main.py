@@ -18,7 +18,7 @@ Modes:
   python3 -m cbts.command main --list-needed-diffs
       Print the union of rules' `needs_diff_for` patterns, one per line.
   python3 -m cbts.command main INPUT_JSON
-      INPUT_JSON: {changed_files: [...], diffs: {path: diff}, post_merge: bool}.
+      INPUT_JSON: {changed_files: [...], diffs: {path: diff}}.
       Stages are parsed from jenkins/L0_Test.groovy; YAMLs from
       tests/integration/test_lists/test-db/. Decision JSON goes to stdout
       with keys: scope, affected_stages, reasons, test_db_dir_override,
@@ -102,7 +102,7 @@ def build_rules(
         WaivesRule(yaml_index, stages),
         TestsDefRule(yaml_index, stages, repo_root=repo_root),
         TestListRule(yaml_index, stages, repo_root=repo_root),
-        VisualGenRule(yaml_index, stages),
+        VisualGenRule(yaml_index, stages, repo_root=repo_root),
         SpecDecRule(yaml_index, stages),
         ModelingV2Rule(yaml_index, stages, repo_root=repo_root),
         AgentFlowRule(yaml_index, stages),
@@ -134,10 +134,9 @@ class SelectionResult:
     # Aggregated `any(rule.sanity_relevant)` across fired rules. Default
     # True is safe; Groovy Layer 2 keeps PackageSanityCheck only when True.
     sanity_required: bool = True
-    # Aggregated `any(rule.perfsanity_relevant)`. Groovy Layer 2 keeps
-    # *-PerfSanity-* stages only when True.
+    # Legacy perf-relevance signal kept in decision JSON for diagnostics.
     perfsanity_required: bool = True
-    # set by coverage tier; Groovy re-adds multiGpuJobs under MULTI_GPU_FILE_CHANGED gate
+    # Full-size multi-GPU opt-in; coverage selects these via affected_stages.
     enable_multi_gpu: bool = False
     coverage_dropped_stages: list[str] = field(default_factory=list)
     # Post-merge build the consulted touch DB came from; makes a decision replayable.
@@ -399,7 +398,6 @@ def _load_pr_inputs(input_json_path: Path, repo_root: Path) -> PRInputs:
     return PRInputs(
         changed_files=list(data.get("changed_files", [])),
         diffs=diffs,
-        post_merge=bool(data.get("post_merge", False)),
         raw_diffs=raw_diffs,
         docstring_files=docstring_files,
         docstring_only_files=docstring_only_files,
@@ -529,8 +527,7 @@ def _run(args: _Args) -> int:
         return 2
 
     yaml_index = YAMLIndex.load(test_db_dir)
-    # Include post-merge stages; the trigger-mode filter below selects the
-    # subset matching the user's flag.
+    # Return candidates from every stage; Groovy applies the command-selected scope.
     stages = parse_stages_from_groovy(groovy_path, include_post_merge=True)
     pr = _load_pr_inputs(input_path, repo_root)
     rules = build_rules(yaml_index, stages, repo_root)
@@ -583,7 +580,6 @@ def _run(args: _Args) -> int:
                 {r.scope for _, r in selector.pairs if r.scope and r.scope != "noop"} | {"coverage"}
             )
             result.affected_stages = tier.affected_stages
-            result.enable_multi_gpu = True
             result.coverage_dropped_stages = sorted(tier.dropped)
             result.coverage_no_diff_files = int(tier.detail.get("no_diff_files") or 0)
             if tier.removed:
@@ -642,19 +638,7 @@ def _run(args: _Args) -> int:
             durations=durations,
         )
 
-    # Trigger-mode filter; recompute derived counts. pre-merge drops Post-Merge
-    # stages; post-merge keeps both (adds Post-Merge on top, matching baseline).
-    pre_filter_stages = set(result.affected_stages)
-    if not pr.post_merge:
-        result.affected_stages = {s for s in pre_filter_stages if "Post-Merge" not in s}
-    result.affected_stage_test_counts = {
-        k: v for k, v in result.affected_stage_test_counts.items() if k in result.affected_stages
-    }
-    result.affected_stage_split_counts = {
-        k: v for k, v in result.affected_stage_split_counts.items() if k in result.affected_stages
-    }
-
-    _log_decision_to_stderr(stages, result, pr, pre_filter_stages)
+    _log_decision_to_stderr(stages, result)
     sys.stdout.write(result.to_json())
     return 0
 
@@ -662,24 +646,13 @@ def _run(args: _Args) -> int:
 def _log_decision_to_stderr(
     stages: dict[str, Stage],
     result: SelectionResult,
-    pr: PRInputs,
-    pre_filter_stages: set[str],
 ) -> None:
     """Print the CBTS decision to stderr for Jenkins console diagnostics."""
     out = sys.stderr
-    mode = "post_merge" if pr.post_merge else "pre_merge"
-    dropped = sorted(pre_filter_stages - set(result.affected_stages))
     print("=" * 64, file=out)
-    print(f"CBTS decision (diagnostic; stderr only) [trigger mode: {mode}]:", file=out)
+    print("CBTS decision (diagnostic; stderr only):", file=out)
     print(f"  scope: {result.scope}", file=out)
     print(f"  test_db_dir_override: {result.test_db_dir_override}", file=out)
-    if dropped:
-        print(
-            f"  stages dropped by trigger-mode filter ({len(dropped)}, would run if mode flipped):",
-            file=out,
-        )
-        for s in dropped:
-            print(f"    - {s}", file=out)
     if result.reasons:
         print("  reasons:", file=out)
         for r in result.reasons:

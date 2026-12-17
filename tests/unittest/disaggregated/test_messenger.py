@@ -4,21 +4,25 @@
 import select
 import socket
 import threading
+import time
 import unittest
 from collections import Counter
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
+from unittest.mock import Mock, call
 
 import pytest
 import zmq
 from parameterized import parameterized
 from zmq.utils import monitor
 
+from tensorrt_llm._torch.disaggregation.native import messenger as messenger_module
 from tensorrt_llm._torch.disaggregation.native.messenger import (
     ConnectionAuthenticationError,
     CurveAuth,
     ZMQMessenger,
     decode_message,
+    receive_ready_replies,
 )
 
 pytestmark = pytest.mark.cpu_only
@@ -148,6 +152,56 @@ def test_req_rep(create_messenger_pair):
 
     req.stop()
     rep.stop()
+
+
+@pytest.mark.timeout(5)
+def test_receive_ready_replies_skips_silent_rank_and_uses_remaining_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with (
+        ZMQMessenger("ROUTER", "tcp://127.0.0.1:*", auth=None) as replying_rank,
+        ZMQMessenger("ROUTER", "tcp://127.0.0.1:*", auth=None) as silent_rank,
+        ZMQMessenger("DEALER", replying_rank.endpoint, auth=None) as ready_dealer,
+        ZMQMessenger("DEALER", silent_rank.endpoint, auth=None) as waiting_dealer,
+    ):
+        ready_dealer.send([b"register"])
+        routing_id, _ = replying_rank.receive(timeout_ms=1000)
+        replying_rank.send([b"ack"], recipient=routing_id)
+
+        poller = Mock(wraps=zmq.Poller())
+        monkeypatch.setattr(messenger_module.zmq, "Poller", Mock(return_value=poller))
+        clock = Mock(monotonic=Mock(side_effect=[100.0, 100.875]))
+        monkeypatch.setattr(messenger_module, "time", clock)
+
+        replies = receive_ready_replies([waiting_dealer, ready_dealer], deadline=101.0)
+        assert next(replies) == (replying_rank.endpoint, [b"ack"])
+        with pytest.raises(TimeoutError) as exc:
+            next(replies)
+
+        assert str(exc.value) == f"No reply from {silent_rank.endpoint}"
+        assert poller.poll.call_args_list == [call(1000), call(125)]
+
+
+@pytest.mark.timeout(5)
+def test_registration_reports_bad_key_and_drains_healthy_rank() -> None:
+    auth = CurveAuth(b"k" * 32)
+    with (
+        ZMQMessenger("ROUTER", "tcp://127.0.0.1:*", auth=auth) as good,
+        ZMQMessenger("ROUTER", "tcp://127.0.0.1:*", auth=CurveAuth(b"x" * 32)) as bad,
+        ZMQMessenger("DEALER", good.endpoint, auth=auth, monitor_auth_failures=True) as first,
+        ZMQMessenger("DEALER", bad.endpoint, auth=auth, monitor_auth_failures=True) as second,
+    ):
+        first.send([b"register"])
+        second.send([b"register"])
+        route, _ = good.receive(timeout_ms=1000)
+        good.send([b"ack"], recipient=route)
+        replies = dict(
+            result
+            for result in receive_ready_replies([first, second], deadline=time.monotonic() + 2)
+            if result is not None
+        )
+        assert replies[good.endpoint] == [b"ack"]
+        assert isinstance(replies[bad.endpoint], ConnectionAuthenticationError)
 
 
 def test_zmq_messenger_context_manager(dynamic_endpoint):
@@ -292,7 +346,7 @@ def _curve_tcp_proxy(
         listener.listen()
 
         def relay() -> None:
-            peers = {}
+            peers: dict[socket.socket, socket.socket] = {}
             # Each client wire starts with a 64-byte ZMTP greeting, followed
             # by frames with a 1-byte flag and a 1- or 8-byte payload length.
             client_buffers = {}

@@ -102,11 +102,13 @@ def test_custom_tool_call_carries_the_freeform_payload():
 def test_unknown_argument_name_is_still_forwarded():
     """A payload under an unexpected key beats dropping the call."""
     item = _tool_call_output_item(_call("apply_patch", json.dumps({"patch": PATCH})), _CUSTOM_RES)
+    assert item.type == "custom_tool_call"
     assert item.input == PATCH
 
 
 def test_non_json_arguments_are_passed_through_verbatim():
     item = _tool_call_output_item(_call("apply_patch", PATCH), _CUSTOM_RES)
+    assert item.type == "custom_tool_call"
     assert item.input == PATCH
 
 
@@ -228,6 +230,8 @@ def test_a_namespaced_tool_keeps_its_declaration_beside_the_flattened_function()
             "strict": None,
         },
     }
+    assert isinstance(spawn, NamespacedFunctionToolParam)
+    assert isinstance(exec_, NamespacedFunctionToolParam)
     declarations = [
         (tool.namespace, tool.namespace_description, tool.declared_name, tool.declared_description)
         for tool in (spawn, exec_)
@@ -282,6 +286,7 @@ def test_every_spelling_of_a_namespaced_custom_tool_is_a_custom_tool_call(spelli
     """
     arguments = json.dumps({CUSTOM_TOOL_INPUT_ARG: "ls -la"})
     item = _tool_call_output_item(_call(spelling, arguments), _tool_resolution(_codex_tools()))
+    assert item.type == "custom_tool_call"
     assert (item.type, item.namespace, item.name, item.input) == (
         "custom_tool_call",
         "functions",
@@ -297,6 +302,7 @@ def test_every_spelling_of_a_namespaced_function_is_a_function_call(spelling):
     item = _tool_call_output_item(
         _call(spelling, '{"task": "review"}'), _tool_resolution(_codex_tools())
     )
+    assert item.type == "function_call"
     assert (item.type, item.namespace, item.name, item.arguments) == (
         "function_call",
         "collaboration",
@@ -531,7 +537,7 @@ DEFERRED_TEMPLATE = (
 EAGER_TEMPLATE = "{{ messages }}{{ tools }}"
 
 
-def _function_tool(name="get_weather", defer_loading=None, parameters=None):
+def _deferred_function_tool(name="get_weather", defer_loading=None, parameters=None):
     return SimpleNamespace(
         type="function",
         name=name,
@@ -571,7 +577,7 @@ def test_template_support_is_keyed_on_deferred_render_mode():
 def test_plain_function_tools_stay_on_the_flattened_view():
     """No namespace and no defer flag: the rendering must not change."""
     flat = [{"type": "function", "function": {"name": "get_weather"}}]
-    tools = [_function_tool()]
+    tools = [_deferred_function_tool()]
     assert _tools_for_chat_template(tools, flat, DEFERRED_TEMPLATE) is flat
 
 
@@ -612,7 +618,7 @@ def test_custom_member_keeps_the_freeform_schema_in_native_form():
 
 
 def test_top_level_defer_flag_alone_switches_to_native():
-    tools = [_function_tool(defer_loading=True)]
+    tools = [_deferred_function_tool(defer_loading=True)]
     (entry,) = _tools_for_chat_template(tools, [], DEFERRED_TEMPLATE)
     assert entry["function"]["defer_loading"] is True
     # The schema-less tool still presents an object schema.

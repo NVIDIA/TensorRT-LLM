@@ -49,7 +49,7 @@ def _make_receiver(master_key: Optional[bytes]) -> Receiver:
     receiver._messenger = Mock(endpoint=_RECEIVER_ENDPOINT)
     receiver._incompatible_peers = {}
     receiver._sender_ep_instance_map = {}
-    receiver._should_register_peer = Mock(return_value=True)
+    receiver._registrations = {}
     receiver._registrar = Mock()
     return receiver
 

@@ -67,6 +67,7 @@ class SingleProcessGroup:
 class DeviceMeshTopologyImpl(_MappingBaseForTypeCheck):
     device_mesh = None
     tp_mesh = None
+    moe_mesh = None
 
     _MESH_DIM_CACHE_PREFIX = '_mesh_dim_cache_'
     _memoize_mesh_dims = True
@@ -79,9 +80,7 @@ class DeviceMeshTopologyImpl(_MappingBaseForTypeCheck):
     # attribute loads, matching MpiTopology's precomputed rank lists.
     @torch.compiler.disable
     def _resolve_mesh_dim(self, name: str) -> tuple:
-        pg = getattr(self, '_tp_group_pg', None) if name == 'tp' else None
-        if pg is None:
-            pg = self._get_mesh_dim_by_name(name).get_group()
+        pg = self._get_mesh_dim_by_name(name).get_group()
         group_name = pg.group_name if hasattr(pg, 'group_name') else ''
         resolved = (pg, pg.rank(), self._get_group_ranks(pg), group_name)
         # Before torch.distributed is initialized (single-process runs) the
@@ -187,7 +186,10 @@ class DeviceMeshTopologyImpl(_MappingBaseForTypeCheck):
         dims = ["pp"]
         shape = [self.pp_size]
 
-        if self.moe_ep_size > 1:
+        # Ulysses partitions the same ranks as TP x CP for token-wise layers
+        # and MoE TP x EP for experts. CP is already included in the latter.
+        separate_moe_mesh = self.moe_ep_size > 1 and self.has_cp_ulysses()
+        if self.moe_ep_size > 1 and not separate_moe_mesh:
             dims += ["moe_tp", "moe_ep"]
             shape += [self.moe_tp_size, self.moe_ep_size]
         else:
@@ -197,15 +199,26 @@ class DeviceMeshTopologyImpl(_MappingBaseForTypeCheck):
         dims += ["cp"]
         shape += [self.cp_size]
 
-        cls.device_mesh = init_device_mesh(
+        device_mesh = init_device_mesh(
             "cuda",
             mesh_shape=tuple(shape),
             mesh_dim_names=tuple(dims),
         )
 
-        if self.moe_ep_size > 1:
-            cls.tp_mesh = cls.device_mesh["moe_tp",
-                                          "moe_ep"]._flatten(mesh_dim_name="tp")
+        moe_mesh = None
+        tp_mesh = None
+        if separate_moe_mesh:
+            moe_mesh = init_device_mesh(
+                "cuda",
+                mesh_shape=(self.pp_size, self.moe_tp_size, self.moe_ep_size),
+                mesh_dim_names=("pp", "moe_tp", "moe_ep"),
+            )
+        elif self.moe_ep_size > 1:
+            tp_mesh = device_mesh["moe_tp",
+                                  "moe_ep"]._flatten(mesh_dim_name="tp")
+        cls.moe_mesh = moe_mesh
+        cls.tp_mesh = tp_mesh
+        cls.device_mesh = device_mesh
         logger.debug(f"DeviceMeshTopology.device_mesh: {cls.device_mesh}")
         logger.debug(f"DeviceMeshTopology.tp_mesh: {cls.tp_mesh}")
 
@@ -221,6 +234,8 @@ class DeviceMeshTopologyImpl(_MappingBaseForTypeCheck):
             # job, not to this mapping.
             return SingleProcessGroup()
 
+        if name in ("moe_tp", "moe_ep") and cls.moe_mesh is not None:
+            return cls.moe_mesh[name]
         if name == 'tp':
             if 'tp' in cls.device_mesh.mesh_dim_names:
                 return cls.device_mesh['tp']

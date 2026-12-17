@@ -4,6 +4,7 @@
 import hmac
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Iterable, Iterator
 from contextlib import ExitStack
 from threading import Event, Lock, Thread
 from typing import Callable, Optional
@@ -233,6 +234,30 @@ class ZMQMessenger(MessengerInterface):
             frames = [recipient, *messages] if recipient else messages
             self._socket.send_multipart(frames)
 
+    def try_send(self, messages: list[bytes]) -> bool:
+        """Queue one DEALER message without waiting for transport capacity.
+
+        Args:
+            messages: Complete multipart message to queue.
+
+        Returns:
+            False on backpressure; the caller retains responsibility for retry.
+
+        Raises:
+            ValueError: The messenger is not a DEALER socket.
+        """
+        if self._mode != "DEALER":
+            raise ValueError("try_send requires a DEALER socket")
+        if not self._send_lock.acquire(blocking=False):
+            return False
+        try:
+            self._socket.send_multipart(messages, flags=zmq.DONTWAIT)
+        except zmq.Again:
+            return False
+        finally:
+            self._send_lock.release()
+        return True
+
     def receive(self, timeout_ms: Optional[int] = None) -> list[bytes]:
         """Receive a message or report a failed connection security handshake."""
         deadline = None if timeout_ms is None else time.monotonic() + timeout_ms / 1000
@@ -353,3 +378,64 @@ class ZMQMessenger(MessengerInterface):
         self, exc_type: Optional[type], exc_val: Optional[BaseException], exc_tb: Optional
     ) -> None:
         self.stop()
+
+
+def receive_ready_replies(
+    messengers: Iterable[ZMQMessenger],
+    *,
+    deadline: float,
+    blocking: Callable[[], bool] = lambda: True,
+) -> Iterator[tuple[str, list[bytes] | ConnectionAuthenticationError] | None]:
+    """Read one reply per socket as the sockets become ready.
+
+    Args:
+        messengers: Messengers whose sockets the caller reads exclusively during iteration.
+        deadline: Absolute deadline in seconds on the `time.monotonic()` clock.
+        blocking: Decide before each poll whether the caller still wants to wait.
+
+    Yields:
+        The endpoint and reply frames or handshake failure for each ready socket.
+        In nonblocking mode,
+        None means to resume this iterator on a later progress pass.
+
+    Raises:
+        TimeoutError: The deadline expires with replies outstanding.
+    """
+    pending = {messenger._socket: messenger for messenger in messengers}
+    poller = zmq.Poller()
+    monitors = {}
+    for socket, messenger in pending.items():
+        poller.register(socket, zmq.POLLIN)
+        if messenger._monitor is not None:
+            monitors[messenger._monitor] = socket
+            poller.register(messenger._monitor, zmq.POLLIN)
+
+    while pending:
+        remaining = deadline - time.monotonic()
+        wait = blocking()
+        timeout_ms = max(0, int(remaining * 1000)) if wait else 0
+        readable = [socket for socket, events in poller.poll(timeout_ms) if events & zmq.POLLIN]
+        if not readable:
+            if not wait and remaining > 0:
+                yield None
+                continue
+            endpoints = ", ".join(messenger.endpoint for messenger in pending.values())
+            raise TimeoutError(f"No reply from {endpoints}")
+
+        for ready in readable:
+            socket = monitors.get(ready, ready)
+            # A reply takes precedence over a simultaneous disconnect event.
+            if ready is not socket and socket in readable:
+                continue
+            messenger = pending.pop(socket)
+            poller.unregister(socket)
+            if messenger._monitor is not None:
+                poller.unregister(messenger._monitor)
+            if ready is socket:
+                yield messenger.endpoint, socket.recv_multipart()
+            else:
+                try:
+                    messenger._handle_auth_failure()
+                except ConnectionAuthenticationError as error:
+                    # Let the caller drain the other ranks before retrying.
+                    yield messenger.endpoint, error

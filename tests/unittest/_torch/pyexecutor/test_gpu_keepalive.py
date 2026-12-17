@@ -23,11 +23,13 @@ import ast
 import collections
 import inspect
 import threading
+from collections.abc import Callable
 from unittest.mock import Mock, patch
 
 import pytest
 
 from tensorrt_llm._torch.pyexecutor import gpu_keepalive as ka
+from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 
 pytestmark = pytest.mark.cpu_only
 
@@ -266,9 +268,23 @@ def test_fill_gate_wiring():
 
     def gate(*, can_forward=False, complete=False, progress=False, warmup=False):
         class Stub:
+            _benchmark_sweep: bool
+            _benchmark_gate_rearm_pending: bool
+            is_warmup: bool
+            _gpu_keepalive: Mock
+            _benchmark_gen_transfer_made_progress: Callable[[], bool]
+            _benchmark_transfer_progress_global: bool
+            _is_benchmark_disagg_fill_complete: Callable[[object, bool], bool]
+            _fail_if_fill_gate_stalled: Mock
+            _benchmark_fill_phase_active: bool
+            _fill_admit_cap: int
+            _benchmark_fill_stall_since: float | None
+            _benchmark_completed_gen_transfer_ids: set[int]
             _check_benchmark_disagg_gate = pe.PyExecutor._check_benchmark_disagg_gate
 
         stub = Stub()
+        stub._benchmark_sweep = False
+        stub._benchmark_gate_rearm_pending = False
         stub.is_warmup = warmup
         stub._gpu_keepalive = Mock()
         stub._benchmark_gen_transfer_made_progress = lambda: False
@@ -324,8 +340,8 @@ def test_fill_gate_wiring():
             self.events = []
             self._staged_responses = []
             self._intake_window = threading.Event()
-            self.response_cv = threading.Condition(threading.Lock())
-            self.response_cv.notify_all = lambda: self.events.append("notify_all")
+            self._response_channel = ResponseChannel()
+            self._response_channel.response_cv.notify_all = lambda: self.events.append("notify_all")
             self.is_shutdown = False
             self.shutdown_event = threading.Event()
             self.num_micro_batches = 1

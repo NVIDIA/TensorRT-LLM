@@ -111,6 +111,7 @@ def test_v4_runtime_maps_gather_physical_cache_bytes(
         with _prepared_metadata(
             indexer_dtype, cached, lengths, context=context, compressed=True
         ) as metadata:
+            assert isinstance(metadata.kv_cache_manager, DeepseekV4CacheManager)
             cache = metadata.kv_cache_manager.get_indexer_k_cache_buffers(0)
             data_width = 64 if indexer_dtype == "fp4" else 128
             assert cache.shape[1:] == (32, 1, data_width + 4)

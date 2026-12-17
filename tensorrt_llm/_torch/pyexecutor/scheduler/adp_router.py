@@ -68,7 +68,7 @@ KV_BALANCE_MAX_SKIPPED_ROUNDS = 64
 
 
 def _prompt_trimmed_prefix(request) -> int:
-    """Prompt ids a prompt-tail transport left out (executor/prompt_tail.py)."""
+    """Prompt ids a prompt-tail transport left out (llmapi/engine_client/prompt_tail.py)."""
     trimmed = getattr(request, "py_prompt_trimmed_prefix", 0) if request is not None else 0
     return trimmed if isinstance(trimmed, int) else 0
 
@@ -257,7 +257,6 @@ class ADPRouter(ABC):
                         -> dict[rank, list[Request]]
     """
 
-    needs_prefix_matches: bool = False
     # Whether routing reads prompt token ids; if not, ranks receive only the prompts they own.
     reads_prompt_tokens: bool = False
 
@@ -281,6 +280,7 @@ class ADPRouter(ABC):
         kv_cache_manager=None,
         attention_dp_config=None,
         async_transfer_manager=None,
+        kv_balanced_admission_planner=None,
     ) -> "ADPRouter":
         """Factory method to create the appropriate ADP router.
 
@@ -332,8 +332,8 @@ class ADPRouter(ABC):
                 # KV cache, so the CP ranks of a DP group could route one request
                 # to different DP ranks, and that request would never pass
                 # DisaggTransferCoordinator.align_gen_admission_across_cp (see
-                # _use_max_load_across_cp). Only KV cache manager V1 gets here; V2
-                # rejects block reuse under helix CP.
+                # _use_max_load_across_cp). V2 rejects block reuse only under
+                # disaggregated helix CP, so both managers can get here.
                 logger.warning(
                     "attention_dp_config.enable_kv_cache_aware_routing is not "
                     "supported with helix context parallelism; falling back to "
@@ -358,6 +358,7 @@ class ADPRouter(ABC):
             kv_balanced_admission=(
                 attention_dp_config is not None and attention_dp_config.enable_kv_balanced_admission
             ),
+            kv_balanced_admission_planner=kv_balanced_admission_planner,
         )
 
     @abstractmethod
@@ -496,6 +497,23 @@ class ADPRouter(ABC):
             self._use_max_load_across_cp(local_state)
         return local_state
 
+    def gather_iter_stats(self, iter_stats_payload: RankIterStatsPayload | None) -> list[RankState]:
+        """Allgather only this rank's pending iteration stats across DP ranks.
+
+        Unlike ``gather_all_rank_states`` this enters no CP collective, so
+        under helix CP each TP group can call it a different number of times.
+
+        Args:
+            iter_stats_payload: Pending iteration stats payload, if any.
+
+        Returns:
+            One state per DP rank, holding its rank and iteration stats and no load.
+        """
+        local_state = RankState(rank=self.dist.tp_rank)
+        local_state.copy_iter_stats_from(iter_stats_payload)
+        responses = self.dist.tp_allgather(local_state.serialize())
+        return [RankState.deserialize(data=resp) for resp in responses]
+
     def _use_max_load_across_cp(self, local_state: RankState) -> None:
         """Replace this DP rank's request and token counts with their CP-group maximum.
 
@@ -602,6 +620,12 @@ class ADPRouter(ABC):
         )
         return min(expected, hard_cap) if hard_cap is not None else expected
 
+    def gather_prefix_matches(self, new_requests: list[RequestQueueItem]) -> None:
+        """Prepare prefix matches before routing a nonempty batch on every rank.
+
+        Only cache-aware routing needs a collective here.
+        """
+
     @abstractmethod
     def route_requests(
         self,
@@ -658,9 +682,18 @@ class DefaultADPRouter(ADPRouter):
         dist: Distributed,
         has_seq_slot_headroom: bool = False,
         kv_balanced_admission: bool = False,
+        kv_balanced_admission_planner=None,
     ):
         super().__init__(dist, has_seq_slot_headroom=has_seq_slot_headroom)
         self.kv_balanced_admission = kv_balanced_admission
+        # A model's RuntimeHooks.kv_balanced_admission_planner; None: the window
+        # and plan_kv_balanced_admission below.
+        self._kv_balanced_admission_planner = kv_balanced_admission_planner
+        if kv_balanced_admission and kv_balanced_admission_planner is not None:
+            logger.info(
+                "Attention DP: KV-balanced admission uses the model's planner "
+                f"{type(kv_balanced_admission_planner).__name__}"
+            )
         # Request id -> admitting rounds it was passed over in the window.
         self._kv_balance_skipped_rounds: Dict[int, int] = {}
 
@@ -699,8 +732,11 @@ class DefaultADPRouter(ADPRouter):
         free_slots = sum(
             max(0, max_num_active_requests - s.num_active_requests) for s in all_rank_states
         )
+        planner = self._kv_balanced_admission_planner
         window = waiting_queue.peek_requests(
-            max(KV_BALANCE_WINDOW, min(max_new_requests, free_slots))
+            planner.window(max_new_requests, free_slots)
+            if planner is not None
+            else max(KV_BALANCE_WINDOW, min(max_new_requests, free_slots))
         )
         if not window or not all(_is_kv_balanced_request(item) for item in window):
             return super().pop_requests(
@@ -708,7 +744,7 @@ class DefaultADPRouter(ADPRouter):
             )
 
         skipped_rounds = self._kv_balance_skipped_rounds
-        plan = plan_kv_balanced_admission(
+        plan = (planner.plan if planner is not None else plan_kv_balanced_admission)(
             candidate_tokens=[_item_num_input_tokens(item) for item in window],
             candidate_forced=[
                 skipped_rounds.get(item.id, 0) >= KV_BALANCE_MAX_SKIPPED_ROUNDS for item in window
@@ -883,7 +919,6 @@ class KVCacheAwareADPRouter(ADPRouter):
     (see ADPRouter.create).
     """
 
-    needs_prefix_matches: bool = True
     reads_prompt_tokens: bool = True
 
     def __init__(
@@ -907,7 +942,7 @@ class KVCacheAwareADPRouter(ADPRouter):
         # Cold-start warmup: ranks not yet targeted through this router.
         # Empty set disables warmup; see ``route_requests``.
         self._pending_warmup_ranks: Set[int] = (
-            set(range(self.dist.mapping.dp_size)) if cold_start_warmup else set()
+            set(range(self.dist.tp_size)) if cold_start_warmup else set()
         )
         # Requests still sending KV to GEN are invisible in active_requests;
         # when ``account_for_in_transfer`` is True, fold them back in via the

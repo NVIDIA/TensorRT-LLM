@@ -110,6 +110,7 @@ def _manager(offload: bool) -> Mock:
         mixed_precision_high_layers={},
         get_disagg_role_mapper_kinds=lambda: {Role.ALL: MapperKind.REPLICATED},
         get_disagg_role_layouts=lambda: {},
+        num_locality_domains=1,
     )
 
 
@@ -224,7 +225,11 @@ def test_receiver_dispatches_host_and_device_pool_requests(
     receiver._enforce_physical_ownership = False
     receiver._get_sender_info = Mock(return_value=src)
     receiver._get_session = Mock(
-        return_value=Mock(_sender_endpoints=set(), _enforce_physical_ownership=False)
+        return_value=Mock(
+            _sender_endpoints=set(),
+            _enforce_physical_ownership=False,
+            _publication_lock=threading.Lock(),
+        )
     )
     receiver._request_sender_data = Mock()
     task = SimpleNamespace(
@@ -254,7 +259,12 @@ def test_transfer_groups_keep_the_same_byte_ranges(offload: bool) -> None:
         {("VRAM", "DRAM"), ("VRAM", "VRAM")} if offload else {("VRAM", "VRAM")}
     )
     request = sender._make_agent_request(meta, 3)
-    requests = request.requests if offload else (request,)
+    if offload:
+        assert isinstance(request, transfer_mod._TransferRequestGroup)
+        requests = request.requests
+    else:
+        assert not isinstance(request, transfer_mod._TransferRequestGroup)
+        requests = (request,)
     assert len(requests) == (2 if offload else 1)
     assert {r.src_descs.type for r in requests} == {MemoryType.VRAM}
     assert {r.dst_descs.type for r in requests} == (
@@ -282,6 +292,7 @@ def test_grouped_submission_retains_every_handle_until_settled(outcome: str) -> 
         RuntimeError("second submission failed") if outcome == "submission_failure" else second,
     ]
     task = meta.task
+    assert isinstance(task, transfer_mod.SendTaskBase)
     assert task.begin_physical_operation(0)
     completed, _ = sender._submit_transfer(task, 0, request)
     assert completed == (outcome == "success")
@@ -292,6 +303,7 @@ def test_grouped_submission_retains_every_handle_until_settled(outcome: str) -> 
     else:
         operation = task._physical_operations[0]
         assert operation.request is request
+        assert isinstance(operation.status, transfer_mod._TransferGroupStatus)
         assert operation.status.statuses[0] is first
         assert not task.poll_in_doubt_physical_operation(0)
         assert not task.resources_drained
@@ -306,6 +318,7 @@ def test_one_logical_completion_after_all_grouped_writes(enforce_ownership: bool
         build_page_table_from_manager(_manager(True)),
     )
     task = meta.task
+    assert isinstance(task, transfer_mod.KVSendTask)
     sender._enforce_physical_ownership = enforce_ownership
     sender._sessions_lock = threading.Lock()
     session = SimpleNamespace(

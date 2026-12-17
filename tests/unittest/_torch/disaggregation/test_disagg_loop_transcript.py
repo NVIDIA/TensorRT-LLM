@@ -13,19 +13,21 @@ first and a non-first PP rank must issue the same collective-sensitive calls in
 the same order during an idle iteration. Rank skew inside the coordinator is
 covered by the FakeDist tests (test_disagg_coordinator_progress.py); real
 multi-process blocking semantics only by multi-GPU E2E. Regular disagg PP
-termination advances from executed-batch handling; a recompute-pause fallback
-can call the same termination handler from an idle iteration. Neither path is
-covered here (nothing is pending in these iterations); both belong to
-executed-batch and lifecycle transcripts, which do not exist yet.
+termination advances from executed-batch handling and, when no batch executed,
+from the idle-iteration step that also flushes buffered responses; the handler
+itself is absent here (nothing is pending in these iterations), so its calls
+belong to executed-batch and lifecycle transcripts, which do not exist yet.
 """
 
 import inspect
 import queue
 import threading
+from collections.abc import Callable
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
 import pytest
+from test_common.interface_checks import verify_instance
 
 from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import (
     CtxTransferStatus,
@@ -40,7 +42,7 @@ from tensorrt_llm._torch.pyexecutor.disagg_adapter import (
     PyExecutorRequestRegistry,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+from tensorrt_llm._torch.pyexecutor.py_executor import BatchState, PyExecutor
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import (
     ScheduledRequests,
@@ -115,10 +117,20 @@ def _idle_executor(monkeypatch, calls: list) -> PyExecutor:
         monkeypatch.setattr(f"tensorrt_llm._torch.pyexecutor.py_executor.{target}", Mock())
 
     executor = object.__new__(PyExecutor)
+    executor.model_engine = None
+    executor.dense_dwdp_manager = None
+    verify_instance(
+        executor,
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor",
+        members=("model_engine", "dense_dwdp_manager"),
+    )
+    executor._reset_scheduler_failure_state()
     executor._disagg_coordinator = _recording_coordinator(calls)
     executor._flush_pending_transfer_responses = lambda **kwargs: calls.append(
         ("flush_pending_transfer_responses",)
     )
+    # Moves buffers onto the next gather without a collective of its own.
+    executor._merge_pending_transfer_responses = Mock()
     executor.kv_cache_transceiver = Mock()
     executor.async_transfer_manager = Mock()
     executor.async_transfer_manager.has_any_inflight_requests.return_value = False
@@ -141,7 +153,6 @@ def _idle_executor(monkeypatch, calls: list) -> PyExecutor:
     executor.enable_early_first_token_response = False
     executor.drafter = None
     executor.capturable_guided_decoder = None
-    executor.model_engine = None
     executor.previous_batch = None
     executor.active_requests = []
     executor.canceled_req_ids = []
@@ -206,7 +217,8 @@ def _pp_executor(monkeypatch, calls: list, *, rank: int) -> PyExecutor:
     executor.unhandled_batch_counter = 0
     executor.pp_async_broadcast_sample_state = True
     executor._pp_rebalance_drain_iters = None
-    executor._progress_recompute_pause_termination_if_idle = Mock()
+    executor._pending_recompute_pause_ids = set()
+    executor._disagg_pp_termination_handler = None
     if rank != 0:
         empty_schedule = SerializableSchedulerOutput.from_scheduler_result(
             ScheduledRequests(), [], 0
@@ -216,9 +228,9 @@ def _pp_executor(monkeypatch, calls: list, *, rank: int) -> PyExecutor:
         executor.scheduler = Mock()
         executor.scheduler.can_schedule.return_value = True
         executor.scheduler.schedule_request.return_value = SimpleNamespace(
-            fitting_disagg_gen_init_requests=[]
+            fitting_disagg_gen_init_requests=[], failed_requests=[]
         )
-        executor.kv_cache_manager = Mock(spec=[])
+        executor.kv_cache_manager = Mock(spec=["prepare_expect_snapshot_points"])
     return executor
 
 
@@ -232,7 +244,7 @@ _SCHEDULE_HEAD = [
     ("align_gen_admission_across_cp", []),
     # No step is in flight in an idle iteration, so no receive is deferred.
     ("receive_gen_init", [], "defer=False"),
-    ("poll_progress_when_idle",),
+    ("poll_progress_when_idle", "batch_is_empty=True"),
 ]
 # Non-PP loops flush at loop exit; the PP loop does not.
 _SHUTDOWN_PASS = [("handle_errors_synced",), ("flush_pending_transfer_responses",)]
@@ -331,6 +343,14 @@ def test_kv_pool_rebalance_flushes_deferred_closes_before_adjust(defer: bool) ->
     """adjust() moves pages, so a deferred close must not hold any: the rebalance closes them before it suspends
     the active requests and adjusts."""
     executor = object.__new__(PyExecutor)
+    executor.model_engine = None
+    executor.dense_dwdp_manager = None
+    verify_instance(
+        executor,
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor",
+        members=("model_engine", "dense_dwdp_manager"),
+    )
+    executor._reset_scheduler_failure_state()
     executor._defer_generation_only_release = defer
     manager = Mock()
     manager.is_request_active.return_value = True
@@ -347,6 +367,68 @@ def test_kv_pool_rebalance_flushes_deferred_closes_before_adjust(defer: bool) ->
     assert names == (["flush_deferred_closes"] if defer else []) + head
 
 
+def test_executor_loop_publishes_kv_events_after_the_flush_on_every_pass(monkeypatch) -> None:
+    """Publishing KV-cache events is an attention-DP allgather, so idle passes
+    enter it too; it follows the response flush, which terminates requests
+    finished without a batch, so their events go out in the same pass."""
+    calls = []
+    executor = _idle_executor(monkeypatch, calls)
+    executor.dist = Mock(tp_size=1, world_size=1)
+    executor.enable_kv_cache_events = True
+    executor._add_kv_cache_events = lambda: calls.append(("add_kv_cache_events",))
+
+    PyExecutor._executor_loop(executor)
+
+    idle_pass = _SCHEDULE_HEAD + [
+        ("handle_timeouts_synced",),
+        ("check_transfer_timeouts", "only_with_context_sends=True"),
+        ("flush_pending_transfer_responses",),
+        ("add_kv_cache_events",),
+        ("pace_idle",),
+    ]
+    assert calls == idle_pass + _SHUTDOWN_PASS
+
+
+@pytest.mark.parametrize("previous_batch", ["absent", "deferred"])
+def test_overlap_close_out_stats_wait_for_a_deferred_previous_batch(
+    monkeypatch, previous_batch: str
+) -> None:
+    """Under attention DP a rank defers its previous batch while a peer cannot
+    queue. Close-outs are then recorded by that batch's record: a record of
+    this iteration queued first would make the stats fanout drop the peers'
+    payloads for the deferred iteration."""
+    calls = []
+    executor = _idle_executor(monkeypatch, calls)
+    executor.enable_attention_dp = True
+    executor.dist = Mock(rank=0, tp_size=2, world_size=2)
+    executor.model_engine = SimpleNamespace(
+        attn_metadata=None, kv_cache_dtype_byte_size=None, is_spec_decode=False
+    )
+    executor.enable_kv_pool_rebalance = False
+    executor.speculation_gate = None
+    executor.use_spec_decode = False
+    executor._pause_recompute_paused_requests = Mock()
+    executor.enable_iter_perf_stats = True
+    iter_stats = object()
+    executor._init_iter_stats_if_sampled = Mock(return_value=iter_stats)
+    executor._flush_iter_stats_synced = Mock()
+    executor._process_close_out_iter_stats = lambda stats, _start_time: calls.append(
+        ("process_close_out_iter_stats", stats)
+    )
+    executor._maybe_emit_quiescent_stats = Mock()
+    deferred = previous_batch == "deferred"
+    if deferred:
+        executor.previous_batch = BatchState(
+            scheduled_requests=ScheduledRequests(), sample_state=Mock()
+        )
+    executor._can_queue.return_value = (False, deferred)
+
+    PyExecutor._executor_loop_overlap(executor)
+
+    recorded = [call for call in calls if call[0] == "process_close_out_iter_stats"]
+    assert recorded == ([] if deferred else [("process_close_out_iter_stats", iter_stats)])
+
+
 @pytest.mark.parametrize(
     "states",
     [("absent", "processed"), ("processed", "deferred"), ("deferred", "absent")],
@@ -356,6 +438,26 @@ def test_overlap_kv_events_keep_adp_collectives_aligned(
     monkeypatch, states: tuple[str, str]
 ) -> None:
     """Buffered V2 events occupy the same collective slot despite rank-local batch state."""
+
+    def make_previous_batch() -> BatchState:
+        return BatchState(
+            scheduled_requests=ScheduledRequests(), sample_state=Mock(nonfinite_requests=[])
+        )
+
+    def make_cache_manager(rank: int, gather: Callable[[list], list]) -> KVCacheManagerV2:
+        manager = object.__new__(KVCacheManagerV2)
+        manager.is_estimating_kv_cache = False
+        manager.kv_connector_manager = None
+        verify_instance(
+            manager,
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2",
+            members=("is_estimating_kv_cache", "kv_connector_manager"),
+        )
+        manager.event_manager = KVCacheEventManager(
+            max_kv_event_entries=8, attention_dp_rank=rank, attention_dp_gather=gather
+        )
+        return manager
+
     transcripts = []
     for rank, state in enumerate(states):
         calls = []
@@ -366,10 +468,7 @@ def test_overlap_kv_events_keep_adp_collectives_aligned(
             gathered_events.append(list(local_events))
             return [local_events, []] if rank == 0 else [[], local_events]
 
-        manager = object.__new__(KVCacheManagerV2)
-        manager.event_manager = KVCacheEventManager(
-            max_kv_event_entries=8, attention_dp_rank=rank, attention_dp_gather=gather
-        )
+        manager = make_cache_manager(rank, gather)
         executor = _idle_executor(monkeypatch, calls)
         executor.enable_attention_dp = True
         executor.enable_kv_cache_events = True
@@ -410,12 +509,7 @@ def test_overlap_kv_events_keep_adp_collectives_aligned(
         executor._handle_responses = handle_responses
         executor.resource_manager.update_resources.side_effect = update_resources
         if state != "absent":
-            executor.previous_batch = SimpleNamespace(
-                scheduled_requests=ScheduledRequests(),
-                sample_state=Mock(),
-                guided_batch_id=None,
-                guided_failures=None,
-            )
+            executor.previous_batch = make_previous_batch()
         # A locally ready rank defers its previous batch while a peer cannot queue.
         executor._can_queue.return_value = (False, state == "deferred")
 
@@ -491,9 +585,10 @@ def test_insufficient_kv_fail_fast_ends_the_loop_before_the_benchmark_gate(
 
 
 def test_executor_loop_pp_transcript_on_first_rank(monkeypatch) -> None:
-    """The PP loop admits inside schedule propagation, checks transfer timeouts
-    only on the retry and executed-batch paths, and flushes responses only from
-    executed-batch handling, so an idle iteration has none of those."""
+    """The PP loop admits inside schedule propagation and checks transfer
+    timeouts only on the retry and executed-batch paths. Responses are flushed
+    from executed-batch handling or, when no batch executed, from the idle
+    iteration, so buffered responses do not wait for the next executed batch."""
     calls = []
     PyExecutor._executor_loop_pp(_pp_executor(monkeypatch, calls, rank=0))
 
@@ -505,7 +600,8 @@ def test_executor_loop_pp_transcript_on_first_rank(monkeypatch) -> None:
             ("poll_gen_transfers",),
             ("admit", []),
             ("receive_gen_init", []),
-            ("poll_progress_when_idle",),
+            ("poll_progress_when_idle", "batch_is_empty=True"),
+            ("flush_pending_transfer_responses",),
             ("pace_idle",),
         ]
         + _PP_SHUTDOWN_PASS
@@ -526,7 +622,8 @@ def test_executor_loop_pp_transcript_on_non_first_rank(monkeypatch) -> None:
             ("poll_gen_transfers",),
             ("revert_deferred_gen_init", [], []),
             ("receive_gen_init", []),
-            ("poll_progress_when_idle",),
+            ("poll_progress_when_idle", "batch_is_empty=True"),
+            ("flush_pending_transfer_responses",),
             ("pace_idle",),
         ]
         + _PP_SHUTDOWN_PASS

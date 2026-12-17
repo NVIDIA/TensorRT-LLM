@@ -296,6 +296,8 @@ class NVLinkOneSided(Communication):
     scale well for very large-scale parallelization.
     """
 
+    supports_graph_padding_trim = True
+
     # Constants from C++ (must match moeAlltoAllKernels.h)
     MAX_RANKS = int(_tllm_internal.thop.MOE_A2A_MAX_RANKS)
     MAX_TOP_K = int(_tllm_internal.thop.MOE_A2A_MAX_TOP_K)
@@ -494,11 +496,6 @@ class NVLinkOneSided(Communication):
                 hidden_size and dtype.
         """
         super().__init__(mapping)
-        if mapping.has_cp_helix():
-            raise ValueError(
-                "NVLinkOneSided does not support Helix context parallelism because "
-                "its MNNVL communicator covers only the tensor-parallel group"
-            )
 
         if self.mapping.world_size != self.ep_size:
             raise RuntimeError("Currently NVLinkOneSided only supports pure EP for MoE.")
@@ -1432,10 +1429,12 @@ class NVLinkOneSided(Communication):
         if addend is not None and addend_ready is not None:
             torch.cuda.current_stream().wait_event(addend_ready)
         out = torch.empty((local_num_tokens, hidden), dtype=payload.dtype, device=payload.device)
+        target_ranks, send_indices = metadata
         return pull_reduce(
             payload[self.ep_rank],
             peer_payload[self.ep_rank],
-            *metadata,
+            target_ranks,
+            send_indices,
             self.ep_rank,
             out,
             addend,

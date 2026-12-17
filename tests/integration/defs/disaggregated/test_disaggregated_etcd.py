@@ -14,31 +14,16 @@
 # limitations under the License.
 
 import os
-import platform
 import signal
 import subprocess
 import time
+import traceback
 
 import requests
-from defs.conftest import get_sm_version, llm_models_root
+from defs.common import single_host_ucx_env
+from defs.conftest import llm_models_root
 
 from tensorrt_llm.logger import logger
-
-
-def get_ucx_tls() -> str:
-    """Get UCX_TLS value based on GPU architecture.
-
-    Pre-Hopper GPUs need cuda_ipc excluded from UCX transports.
-    On some gb300 cluster, we need to set `cuda_copy,cuda_ipc,sm,self,tcp`
-    for UCX_TLS.
-    """
-    sm = get_sm_version()
-    if sm == 103 and "aarch" in platform.machine().lower():
-        return "cuda_copy,cuda_ipc,sm,self,tcp"
-    if sm < 90:
-        return "^cuda_ipc,ib,gdr_copy"
-    return "^ib,gdr_copy"
-
 
 # Configuration file paths
 EXAMPLES_DIR = "examples/disaggregated"
@@ -87,7 +72,7 @@ def start_context_server(config,
 
     server_env = env.copy() if env else os.environ.copy()
     server_env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
-    server_env["UCX_TLS"] = get_ucx_tls()
+    server_env.update(single_host_ucx_env())
 
     logger.info(f"Starting CONTEXT server on GPU {gpu_id} (port {port})...")
     process = subprocess.Popen(cmd,
@@ -113,7 +98,7 @@ def start_generation_server(config,
 
     server_env = env.copy() if env else os.environ.copy()
     server_env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
-    server_env["UCX_TLS"] = get_ucx_tls()
+    server_env.update(single_host_ucx_env())
 
     logger.info(f"Starting GENERATION server on GPU {gpu_id} (port {port})...")
     process = subprocess.Popen(cmd,
@@ -421,8 +406,8 @@ def run_automated_disaggregated_test(example_dir, env=None, cwd=None):
         logger.info("✅ All automated disaggregated tests passed successfully!")
         return True
 
-    except Exception as e:
-        logger.exception(f"Error during automated test: {e}")
+    except Exception:
+        logger.error("Error during automated test:\n%s", traceback.format_exc())
         return False
     finally:
         cleanup_processes(processes)

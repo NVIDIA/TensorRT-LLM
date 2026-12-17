@@ -39,7 +39,6 @@ import contextlib
 import math
 import os
 import signal
-import socket
 import subprocess
 import sys
 import time
@@ -446,8 +445,8 @@ def _run_one_rank() -> int:
     RANK, WORLD = rank, world
     assert WORLD == 4, f"the drafter runs at tp4, got {WORLD} ranks"
     try:
-        import tensorrt_llm._torch._experimental.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp4.modeling as _modeling  # noqa: E501
-        import tensorrt_llm._torch._experimental.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp4.ops.m3_mc_allreduce as _ar  # noqa: E501
+        import tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp4.modeling as _modeling  # noqa: E501
+        import tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp4.ops.m3_mc_allreduce as _ar  # noqa: E501
 
         modeling, ar_module = _modeling, _ar
         assert modeling.m3_mc_allreduce is ar_module, (
@@ -478,15 +477,18 @@ def _spawn_ranks() -> None:
     assert world_size == 4, (
         f"CUDA_VISIBLE_DEVICES names {world_size} device(s); the matrix runs at 4"
     )
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    # The launcher hosts the rendezvous store, so the port stays bound until
+    # the ranks are reaped. TORCHELASTIC_USE_AGENT_STORE makes every rank,
+    # rank 0 included, join it as a client (the switch torchrun sets).
+    store = dist.TCPStore("127.0.0.1", 0, is_master=True, wait_for_workers=False)
+    port = store.port
     env = dict(
         os.environ,
         MASTER_ADDR="127.0.0.1",
         MASTER_PORT=str(port),
         WORLD_SIZE=str(world_size),
         TLLM_DISABLE_MPI="1",
+        TORCHELASTIC_USE_AGENT_STORE="True",
     )
     env = {k: v for k, v in env.items() if not k.startswith(("PMIX_", "PMI_", "OMPI_", "SLURM_"))}
     children = []

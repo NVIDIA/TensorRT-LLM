@@ -113,7 +113,7 @@ llm = LLM("/path/to/target_model", speculative_config=speculative_config, disabl
 MTP is supported by DeepSeek models and other architectures that ship native MTP modules, including Qwen3.8 MoE, Qwen3.5 MoE, and Step-3.x. MTP can be tuned with the following configuration options:
 
 * `max_draft_len`: Maximum draft candidate length.
-* `num_nextn_predict_layers`: Number of MTP modules to use. Currently must match `max_draft_len`.
+* `use_mtp_vanilla`: Force vanilla MTP instead of MTP-Eagle for a checkpoint with one MTP layer (default: `False`).
 * `use_relaxed_acceptance_for_thinking`: If true, use relaxed decoding for reasoning models in the thinking phase. In this mode, speculation requirements are relaxed for the thinking phase - a draft token may be accepted if it appears in a candidate set constructed with `relaxed_topk` and `relaxed_delta`.
 * `relaxed_topk`: The top K tokens are sampled from the target model's logits to create the initial candidate set for relaxed decoding.
 * `relaxed_delta`: Used to further filter the top K candidate set for relaxed decoding. We remove tokens `t` for which `log(P(top 1 token)) - log(P(t)) > relaxed_delta`.
@@ -125,6 +125,22 @@ speculative_config = MTPDecodingConfig(max_draft_len=3)
 
 llm = LLM("/path/to/deepseek_model", speculative_config=speculative_config)
 ```
+
+The number of MTP layers is read from the checkpoint, rather than selected with
+`num_nextn_predict_layers`. That input name is deprecated: when supplied, it acts
+as an alias for `max_draft_len` only if the `max_draft_len` key is absent. If both
+keys are present, the deprecated value is ignored, even when `max_draft_len` is
+`null`.
+
+A checkpoint with exactly one MTP layer runs MTP-Eagle unless
+`use_mtp_vanilla=True`; a checkpoint with multiple MTP layers runs vanilla MTP.
+MTP-Eagle can reuse its MTP layer for multiple draft steps. The current
+checkpoint resolver caps vanilla MTP's requested `max_draft_len` at the number
+of available MTP layers. For linear drafting (`use_dynamic_tree=False`), omitting
+`max_draft_len` uses all checkpoint MTP layers in vanilla MTP and one draft step
+in MTP-Eagle. Dynamic-tree drafting (`use_dynamic_tree=True`) requires an explicit
+`max_draft_len` and a positive `dynamic_tree_max_topK`; it has no omitted-length
+default.
 
 MTP can be combined with the [Suffix Automaton enhancement](#suffix-automaton-sa-enhancement) for improved acceptance rates on repetitive content. See the SA section below for details.
 
@@ -173,6 +189,25 @@ speculative_config = DFlashDecodingConfig(
 llm = LLM("/path/to/target_model", speculative_config=speculative_config)
 ```
 
+#### DFlash drafts of another width
+
+A DFlash draft can have a hidden size other than its target's, usually a smaller
+one, as trained and exported by Model Optimizer or SpecForge. Its config sets
+`target_hidden_size` to the target's hidden size, and its checkpoint has these
+weights:
+
+* `input_adapter.weight` with shape `[hidden_size, target_hidden_size]`, which
+  maps the target's token embeddings to the draft's width.
+* `output_adapter.weight` with shape `[target_hidden_size, hidden_size]`, which
+  maps the draft's output back to the width of the target's LM head.
+* `fc.weight` with shape `[hidden_size, len(target_layer_ids) * target_hidden_size]`,
+  as for any DFlash draft.
+
+Both adapters are bias-free. A checkpoint that misses one of these fails at
+startup or at load time with an error that names it. Only plain DFlash drafts
+can differ in width from the target. DFlash 2, LiLiCorr, DSpark and Laguna
+drafts reject such a config.
+
 #### DFlash draft KV cache
 
 With `attention_backend="TRTLLM"`, TRTLLM target attention, and the default
@@ -180,7 +215,9 @@ With `attention_backend="TRTLLM"`, TRTLLM target attention, and the default
 manager. Target and draft layers share one page table, so one KV budget covers
 both and each request's draft pages are allocated, padded and freed with its
 target pages. The draft layers keep the drafter's own dtype, so an FP8 target KV
-cache (`kv_cache_config.dtype: fp8`) is paired with a BF16 draft cache.
+cache (`kv_cache_config.dtype: fp8`) is paired with a BF16 draft cache, unless
+the drafter declares another pool dtype (`draft_kv_dtype`, for example FP8 E4M3
+latents for an MLA drafter).
 
 In disaggregated serving, direct worker launches require
 `TRTLLM_DISAGG_SHARED_DRAFT_KV=1` (or `auto`, which shares wherever the layout
@@ -220,6 +257,43 @@ in disaggregated serving, a draft layout
 that cannot be transferred with the target's. When the layers are shared, the
 worker log reports `target and draft KV layers share one KV cache manager` at
 startup.
+
+#### Prefix-cache hits (`context_recompute_tail`)
+
+DFlash and standalone DSpark drafters attend to K/V projected from target hidden states, and
+the target only produces hidden states for tokens it runs a forward on. With KV-cache block
+reuse on, a request that hits a cached prefix skips those tokens, so the drafter sees only the
+uncached tail of its prompt and the acceptance length drops on every hit. A draft KV pool paired
+with the target's block reuse, separate or sharing the target's KV cache manager (above), hands
+the reused prefix's draft K/V back with the target's pages, but acceptance still drops on hits:
+on MiniMax-M3.1-Flash with 8000-token prompts, cold AL 4.56 fell to 4.10 on repeats at tail `0`
+and to 4.35 at the drafter's window, the same for both pool layouts. The tail trades TTFT for
+acceptance in either layout.
+
+`context_recompute_tail` (on `DFlashDecodingConfig` and `DSparkDecodingConfig`) caps the reuse
+claim so the target recomputes the last tokens of the prompt:
+
+* `0` (default): no recompute; the full cached prefix is reused.
+* a positive `N`: the last `N` prompt tokens are recomputed, rounded so the reused prefix ends on
+  a block boundary. A tail of the drafter's attention window gives the drafter the inputs it
+  would see without reuse; the recomputed target K/V can still differ numerically from a cold
+  prefill, so the output need not match it token for token.
+* `-1`: a prefix hit re-prefills the whole prompt.
+* `null`: resolved from the drafter config, differently per drafter:
+  * DSpark checks each layer: the tail is the widest attention window over the layers, or `-1`
+    when any layer uses full attention or the drafter is MLA-shaped (`0` for the embedded
+    DeepSeek-V4 drafter).
+  * DFlash reads only the drafter-wide `dflash_config.use_swa` and `swa_window_size`: the tail is
+    `swa_window_size` when `use_swa` is set, else `-1`. Per-layer `layer_types` are not
+    consulted, so a DFlash drafter that mixes sliding-window and full-attention layers resolves to
+    the window; set `-1` explicitly for it.
+
+The recomputed tokens cost TTFT and prefill throughput on every hit and are not loaded from a
+KV connector. A disaggregated context server recomputes only when the draft layers share the
+target's KV cache manager, since only then do its draft pages reach the generation server. The
+`KVCacheManagerV2` requires the `all_reusable` block-reuse policy; the V1 manager requires
+chunked prefill and no sliding-window target layers. Otherwise the managers disable the tail with
+a warning.
 
 [DFlash 2](https://inco.ai/blog/dflash2/) is also supported. The same `DFlashDecodingConfig` can be used for DFlash 2; no extra arguments are required.
 
@@ -433,17 +507,98 @@ The field name `speculative_model_dir` can also be used as an alias for `specula
       speculative_model_dir: /path/to/draft/model
 ```
 
+### CUDA graph sampling variants
+
+One-engine speculative decoding captures its decode CUDA graphs once per sampling variant: `greedy` for
+batches whose requests all decode greedily and none asks for
+[target logprobs](sampling.md#get-per-token-logprob-of-the-target-model), `advanced` for batches with a sampled request (one whose
+temperature, top-k, top-p or min-p does not resolve to greedy decoding; a seed or a penalty alone does not),
+and `temperature_only` for sampled batches whose sampled requests set only a temperature. `temperature_only`
+needs target tokens sampled from vocabulary-sharded logits: MTP-Eagle one-model decode on a model with the
+spec-decode fast paths (today Qwen3.5 checkpoints on SM 10.0/10.3 GPUs) with tensor parallelism and without
+attention DP, relaxed acceptance or `watermark_config`, or a DSpark draft embedded in the target checkpoint (the
+DeepSeek-V4 family) with tensor parallelism or with attention DP and `enable_lm_head_tp_in_adp`. Neither works with
+rejection sampling or penalties; elsewhere the first CUDA graph capture rejects it.
+`cuda_graph_config.sampling_variants` (prototype) captures only the listed variants, which shortens startup
+and saves graph memory:
+
+```yaml
+cuda_graph_config:
+  enable_padding: true
+  sampling_variants: [advanced]
+```
+
+- Without `temperature_only`, temperature-only batches replay the `advanced` graphs.
+- Without `greedy`, greedy batches replay the sampled graphs (`temperature_only` if listed, else `advanced`)
+  and still decode greedily, at a cost: they add sampling-parameter and RNG-state uploads, take the sampled
+  path in eager steps too, and on the `advanced` graphs exact ties can break differently than on the `greedy`
+  graphs. They also lose the argmax fast paths: with rejection sampling, argmax drafting and its LM-head-TP
+  path; and the vocabulary-sharded target argmax where the model has one. Models with the spec-decode fast
+  paths, and embedded DSpark drafts, keep that argmax by listing `temperature_only`, unless they use rejection
+  sampling; DFlash with tensor parallelism keeps its shard selection when it runs without rejection sampling
+  and with `advanced_sampling_mode: no_topk_no_topp`.
+- Without `advanced`, a sampled batch that `temperature_only` does not serve runs eagerly, and the first one
+  logs a warning. Under attention DP, every rank then runs that step eagerly.
+
 ### DSpark attention projection precision
 
 `TRTLLM_DSPARK_LINEAR_BACKEND=bf16|fp8` selects the attention projection
-precision of the embedded DeepSeek-V4 DSpark drafter. When unset, projections
-use FP8 on Rubin SM107 with TP=1 or attention DP, and BF16 otherwise. Set
-bf16 to use dequantized BF16 draft weights. An explicit fp8 selection
-requires TP=1 or attention DP; unsupported tensor-parallel mappings are
-rejected during initialization. Non-Rubin FP8 is opt-in and requires workload
-accuracy and acceptance-length validation. The variable applies only to
-DeepSeek-V4 drafters: DeepSeek-V4.1 DSpark always uses BF16 projections and
-rejects fp8.
+weight binder of the embedded DeepSeek-V4 DSpark drafter. When unset, projections
+use FP8 on SM107 with TP=1 or attention DP, and BF16 otherwise. Set `bf16` to use
+dequantized BF16 weights. An explicit `fp8` selection requires TP=1 or attention
+DP. Validate accuracy and acceptance length on your workload before opting into
+FP8 on other GPUs.
+
+DeepSeek-V4.1 uses BF16 fallback weights and rejects an explicit `fp8` selection.
+With the variable unset, eligible batched attention-DP steps on SM100 and SM103
+use the checkpoint's MXFP8 attention and capture projections. Set `bf16` to
+disable these attention-DP MXFP8 projections. The sharded attention-TP fast
+path uses the attention modules' native FP8 weights separately.
+
+### DSpark draft attention on GB300
+
+The native BF16 operator on GB300 (SM103) accepts eligible eight-head calls
+at per-rank batch sizes 1–4 and 8 or larger. DeepSeek-V4.1 attention TP also
+limits its fused caller to `batch × draft tokens <= 64`. To use CuTe DSL, set
+`TRTLLM_ENABLE_DSPARK_SM103_H8=0` before engine creation. The default enables
+the native kernel, as do `1` and `true`. CuTe-eligible calls use CuTe DSL if
+the native operator is unavailable or declines the call. The engine requires
+a build that supports its GPU. CUDA Graph replay keeps the path selected at
+capture time.
+
+### DSpark stage-0 token table
+
+Set `TRTLLM_DSPARK_STAGE0_TABLE=1` to enable the optional DeepSeek-V4.1 stage-0
+token table. The default `0` computes the projections live. The table
+requires SM100 or SM103, attention TP, batch-one CUDA graphs, split mHC
+boundaries, and a fused all-reduce workspace at every draft stage. It supports
+the Vanilla Markov head and the mode without a Markov head. Use a quoted
+`"1"` or `"0"` when setting it through `env_overrides`.
+
+For the 512-dimensional head with 64 RoPE dimensions and four residual
+streams, the table uses `(vocab_size + 1) * (1152 * local_heads + 1248)`
+bytes per GPU. For DeepSeek-V4.1 this is about 1.26 GiB at TP8, 2.37 GiB at TP4,
+and 4.59 GiB at TP2. The allocation reduces memory available for the KV cache.
+Look for the `stage-0 token table` log line to confirm that validation accepted
+the table.
+
+The first RL weight refit disables the enabled table and retires the
+one-generation speculative CUDA graphs that might read it. Those captures
+run eagerly for the rest of the process. Leave the table disabled to retain
+batch-one graph replay across refits.
+
+### DSpark Markov chain on SM103 (B300 and GB300)
+
+DeepSeek-V4.1 uses the native Markov hop for eligible batch-one greedy drafts
+on SM103. The path was tuned and validated on GB300 for a local full-vocabulary
+head, a Markov projection width of 256, 2–8 draft positions, and 4096 to 131072
+vocabulary entries. It uses the existing BF16 projection and FP32 score
+addition. Each hop also writes the embedding for the following hop. When the
+worker requests next-step inputs, the chain writes the bonus and draft tokens
+in the same order as the standard preparation path.
+
+Other architectures and shapes, vocabulary-sharded heads, attention-DP
+group-split heads, and builds that enable `FAST_MATH` use their existing paths.
 
 ### Packed FP4 MLA wave planning
 
@@ -465,3 +620,24 @@ parallelism, and MTP-Eagle does not pick them on the spec-decode fast paths.
 are numerically equivalent to the full layer's but not bitwise identical for
 MoE draft layers, whose kernels may round differently at another row count, so
 an occasional draft token can differ.
+
+### Native host loop acceleration (opt-in)
+
+The one-model speculative sampler and `PyExecutor._accumulate_spec_dec_stats`
+include optional C++20 nanobind host loops (`tensorrt_llm.bindings.internal.spec_host`)
+preserving bitwise identical behavior for standard integer or unset `py_end_id`. All
+paths default to **OFF**. Switches accept
+`1`/`true`/`yes`/`on` to enable and `0`/`false`/`no`/`off` to disable; empty values
+are treated as unset (inheriting `TLLM_SPEC_HOST_ACCEL`), and unrecognized values log
+a one-time warning and are ignored:
+
+* `TLLM_SPEC_HOST_ACCEL`: Master opt-in switch (default `0`).
+* `TLLM_SPEC_HOST_FUSED_UPDATE`: Per-loop override for `SpecSampler.update_requests`
+  (`fused_update`). Declines and falls back to Python on non-CPU/non-`int32`/non-contiguous
+  host snapshots, ragged `verify_lens` steps, target-logprob steps, or non-plain request subclasses
+  (`__setattr__`/`__getattr__`/`__slots__`/MRO descriptors).
+* `TLLM_SPEC_HOST_SCAN_SAMPLE`: Per-loop override for `SpecSampler.sample_async`
+  (`scan_sample2`).
+* `TLLM_SPEC_HOST_ACCUMULATE_STATS`: Per-loop override for
+  `PyExecutor._accumulate_spec_dec_stats` (a no-op on requests with no verified
+  draft tokens, including non-speculative models).

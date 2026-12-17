@@ -26,12 +26,12 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionInputType,
     PredefinedAttentionMask,
 )
-from tensorrt_llm._torch.attention.backends.prims_ts._block_sparse.config import (
-    _validate_block_sparse_static_profile,
-)
 from tensorrt_llm._torch.attention.backends.prims_ts.sage import (
     SageAttentionConfig,
     SageAttentionParams,
+)
+from tensorrt_llm._torch.attention.backends.prims_ts.variants.block_sparse.config import (
+    validate_block_sparse_static_profile,
 )
 from tensorrt_llm._torch.attention.backends.sparse.params import BlockSparseForwardInputs
 from tensorrt_llm.logger import logger
@@ -44,6 +44,7 @@ from .prims_ts import (
     get_paged_kv_policy_unsupported_reason,
     get_paged_kv_storage_unsupported_reason,
 )
+from .registry import fmha_lib
 from .utils import get_kv_page_offset, get_multi_processor_count_for_device
 
 if TYPE_CHECKING:
@@ -98,7 +99,7 @@ class _BlockSparsePlanKey:
         # A dense plan has no route capacity.
         capacity = {"max_blocks_per_row": self.max_blocks_per_row} if self.use_block_sparse else {}
         try:
-            _validate_block_sparse_static_profile(
+            validate_block_sparse_static_profile(
                 batch_size=self.batch_size,
                 seq_len_q=self.seq_len_q,
                 seq_len_kv=self.kv_capacity,
@@ -223,6 +224,7 @@ def _sage_recipe(
     return config, qk_dtype
 
 
+@fmha_lib("prims_ts_block_sparse")
 class PrimsTSBlockSparseFmha(PrimsTSFmha):
     """Contiguous context and fixed-Q paged generation block-sparse FMHA.
 
@@ -233,6 +235,7 @@ class PrimsTSBlockSparseFmha(PrimsTSFmha):
     PLAN_CACHE_KEY = "prims_ts_block_sparse"
 
     supports_block_sparse_inputs = True
+    supports_sage_smooth_v = True
     # VC-Attention is a dense recipe. The block-sparse library must not claim it, or the
     # VisualGen layer would accept the recipe without the dense PrimTS library enabled.
     supports_vc_attention = False

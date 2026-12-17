@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -20,6 +22,7 @@ import torch.nn.functional as F
 from tensorrt_llm._torch.attention.backends.interface import PredefinedAttentionMask
 from tensorrt_llm._torch.utils import unswizzle_sf
 from tensorrt_llm._torch.visual_gen.attention.backends import create_attention
+from tensorrt_llm._torch.visual_gen.attention.backends import cudnn as cudnn_backend
 from tensorrt_llm._torch.visual_gen.attention.backends.cudnn import (
     CuDNNAttention,
     _quantize_mxfp8_qk,
@@ -57,6 +60,11 @@ def _require_cudnn(quant_dtype: str | None) -> None:
         pytest.skip("cuDNN attention backend requires CUDA.")
     if quant_dtype is not None and torch.cuda.get_device_capability()[0] < 10:
         pytest.skip("cuDNN FP8/MXFP8 SDPA requires a Blackwell-class GPU (sm100+).")
+    if quant_dtype is not None and torch.cuda.get_device_capability()[0] == 12:
+        if torch.cuda.get_device_capability()[1] != 0:
+            pytest.skip("cuDNN quantized SDPA is not supported on SM12x other than SM120.")
+        if quant_dtype == "mxfp8":
+            pytest.skip("cuDNN MXFP8 SDPA is not validated on SM120; only per-tensor FP8 is.")
 
 
 def _make_qkv(batch, num_heads, num_kv_heads, seq_q, seq_kv, head_dim, device):
@@ -80,7 +88,7 @@ def _reference(q, k, v, is_causal):
         seq_q, seq_kv = q.shape[2], k.shape[2]
         causal_mask = torch.ones(seq_q, seq_kv, device=q.device, dtype=torch.bool)
         logits = logits.masked_fill(causal_mask.triu(seq_kv - seq_q + 1), float("-inf"))
-    return out.transpose(1, 2), torch.logsumexp(logits, dim=-1).transpose(1, 2)
+    return out.transpose(1, 2), torch.logsumexp(logits, dim=-1)
 
 
 @pytest.mark.parametrize("quant_dtype", list(QUANT_CONFIGS), ids=["unquantized", "fp8", "mxfp8"])
@@ -109,7 +117,7 @@ def test_cudnn_attention(quant_dtype, shape, is_causal):
     ref_out, ref_lse = _reference(q, k, v, is_causal)
     assert output.shape == (batch, seq_q, num_heads, head_dim)
     assert output.dtype == torch.bfloat16
-    assert lse.shape == (batch, seq_q, num_heads)
+    assert lse.shape == (batch, num_heads, seq_q)
 
     cosine = F.cosine_similarity(output.float().flatten(), ref_out.flatten(), dim=0).item()
     assert cosine > MIN_COSINE[quant_dtype], (
@@ -204,6 +212,70 @@ def test_cudnn_backend_wires_validated_quant_dtype():
     assert attention.quant_dtype == "mxfp8"
     assert attention.preferred_layout == AttentionTensorLayout.NHD
     assert attention.support_lse() and not attention.support_fused_qkv()
+
+
+FROST_ENV = "CUDNN_FRONTEND_ENABLE_FROST_ENGINES"
+
+
+def test_cudnn_sm120_rejects_mxfp8(monkeypatch):
+    """Only per-tensor FP8 is supported on SM120; MXFP8 is rejected up front (no GPU needed)."""
+    monkeypatch.setattr(cudnn_backend, "get_sm_version", lambda: 120)
+    with pytest.raises(RuntimeError, match="only supports fp8"):
+        CuDNNAttention.check_hardware_compatibility(torch.device("cpu"), "mxfp8")
+
+
+@pytest.mark.parametrize("value", ["0", "false", "", "off"])
+def test_cudnn_sm120_fp8_rejects_disabled_frost(monkeypatch, value):
+    """An explicit disable of the FROST engines names the cause instead of failing at build."""
+    monkeypatch.setattr(cudnn_backend, "get_sm_version", lambda: 120)
+    monkeypatch.setenv(FROST_ENV, value)
+    with pytest.raises(RuntimeError, match=FROST_ENV):
+        CuDNNAttention.check_hardware_compatibility(torch.device("cpu"), "fp8")
+    assert os.environ[FROST_ENV] == value
+
+
+@pytest.mark.parametrize("value", ["1", "true", "ON"])
+def test_cudnn_sm120_fp8_accepts_enabled_frost(monkeypatch, value):
+    monkeypatch.setattr(cudnn_backend, "get_sm_version", lambda: 120)
+    monkeypatch.setenv(FROST_ENV, value)
+    CuDNNAttention.check_hardware_compatibility(torch.device("cpu"), "fp8")
+    assert os.environ[FROST_ENV] == value
+
+
+def test_cudnn_sm120_check_does_not_set_frost_env(monkeypatch):
+    """The compatibility check must not leave the opt-in set for the rest of the process."""
+    monkeypatch.setattr(cudnn_backend, "get_sm_version", lambda: 120)
+    # Record the original state first so teardown restores it even if it was absent.
+    monkeypatch.setenv(FROST_ENV, "1")
+    monkeypatch.delenv(FROST_ENV)
+    CuDNNAttention.check_hardware_compatibility(torch.device("cpu"), "fp8")
+    assert FROST_ENV not in os.environ
+
+
+@pytest.mark.parametrize(
+    "preset,inside,after",
+    [(None, "1", None), ("0", "0", "0"), ("1", "1", "1")],
+    ids=["unset", "explicit_0", "explicit_1"],
+)
+def test_cudnn_frost_engines_offered_is_scoped(monkeypatch, preset, inside, after):
+    """The FROST opt-in is set only while the graph builds; a user value is never changed."""
+    monkeypatch.setenv(FROST_ENV, "0")  # records the original state for teardown
+    if preset is None:
+        monkeypatch.delenv(FROST_ENV)
+    else:
+        monkeypatch.setenv(FROST_ENV, preset)
+    with cudnn_backend._frost_engines_offered():
+        assert os.environ.get(FROST_ENV) == inside
+    assert os.environ.get(FROST_ENV) == after
+
+
+def test_cudnn_frost_engines_restored_when_build_fails(monkeypatch):
+    monkeypatch.setenv(FROST_ENV, "0")
+    monkeypatch.delenv(FROST_ENV)
+    with pytest.raises(ValueError):
+        with cudnn_backend._frost_engines_offered():
+            raise ValueError("graph build failed")
+    assert FROST_ENV not in os.environ
 
 
 @pytest.mark.parametrize("num_kv_heads", [8, 2], ids=["mha", "gqa"])

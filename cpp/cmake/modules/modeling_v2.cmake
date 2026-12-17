@@ -19,7 +19,7 @@
 Native (C++/CUDA) code of modeling_v2 targets.
 
 A model family's native code lives with its Python code, under
-tensorrt_llm/_torch/_experimental/modeling_v2/models/<family>/:
+tensorrt_llm/_torch/modeling_v2/models/<family>/:
 
   csrc/CMakeLists.txt       declares the family, its shared code and its targets
   csrc/*.cu|*.h|*.cpp       code several targets of the family share
@@ -28,7 +28,7 @@ tensorrt_llm/_torch/_experimental/modeling_v2/models/<family>/:
 Each family builds into one torch-op library, libth_modeling_v2_<family>.so,
 installed next to libth_common.so. Nothing in it is linked into
 libtensorrt_llm.so or libth_common.so; the Python loader
-(tensorrt_llm/_torch/_experimental/modeling_v2/_native.py) opens it only when
+(tensorrt_llm/_torch/modeling_v2/_native.py) opens it only when
 routing picks one of the family's targets. cpp/tensorrt_llm/modeling_v2/README.md
 is the guide for authors; cpp/tensorrt_llm/modeling_v2/ holds only what every
 family shares (this discovery, the common/ macros).
@@ -55,8 +55,13 @@ SOURCES   Paths or globs relative to the unit's csrc/ directory: the
           Source properties the family's CMakeLists.txt sets with
           set_source_files_properties (e.g. COMPILE_OPTIONS) apply to shared
           and target sources alike.
-DEPS      From a closed list: cublas, cublaslt, cuda_driver, internal_cutlass,
-          nccl, trtllm_gen_fmha_interface.
+DEPS      Existing tllm::kernel_<name> component targets, or predefined keys:
+          cublas, cublaslt, cuda_driver, flashmla, internal_cutlass,
+          kernel_communication, nccl, trtllm_gen_fmha_interface. On aarch64
+          builds with Clang, flashmla makes nvcc use GCC as the host compiler:
+          for the family's targets when a target declares it, for every
+          family's shared code when shared code does (see
+          _modeling_v2_host_compiler).
 REQUIRES  Build features: MULTI_DEVICE, NVSHMEM. Unmet requirements skip the
           target.
 
@@ -68,8 +73,6 @@ not empty.
 
 include_guard(GLOBAL)
 
-set(_MODELING_V2_KNOWN_DEPS cublas cublaslt cuda_driver internal_cutlass nccl
-                            trtllm_gen_fmha_interface)
 set(_MODELING_V2_KNOWN_REQUIRES MULTI_DEVICE NVSHMEM)
 
 # --- Naming ------------------------------------------------------------------
@@ -292,8 +295,19 @@ function(_modeling_v2_expand_sources out base)
 endfunction()
 
 function(_modeling_v2_check_deps)
+  set(_MODELING_V2_KNOWN_DEPS
+      cublas
+      cublaslt
+      cuda_driver
+      flashmla
+      internal_cutlass
+      kernel_communication
+      nccl
+      trtllm_gen_fmha_interface)
   foreach(dep IN LISTS ARGN)
-    if(NOT dep IN_LIST _MODELING_V2_KNOWN_DEPS)
+    if(dep MATCHES "^tllm::kernel_[A-Za-z0-9_]+$")
+      continue()
+    elseif(NOT dep IN_LIST _MODELING_V2_KNOWN_DEPS)
       message(
         FATAL_ERROR
           "modeling_v2: unknown DEPS '${dep}' (known: ${_MODELING_V2_KNOWN_DEPS})"
@@ -305,30 +319,76 @@ endfunction()
 # Compile-time usage requirements of DEPS on one OBJECT library.
 function(_modeling_v2_apply_compile_deps object_lib)
   foreach(dep IN LISTS ARGN)
-    if(dep STREQUAL "internal_cutlass")
+    if(dep MATCHES "^tllm::kernel_")
+      if(NOT TARGET ${dep})
+        message(FATAL_ERROR "modeling_v2: unknown kernel component '${dep}'")
+      endif()
+      target_link_libraries(${object_lib} PRIVATE ${dep})
+    elseif(dep STREQUAL "internal_cutlass")
       target_include_directories(
         ${object_lib}
         PRIVATE
           $<TARGET_PROPERTY:${INTERNAL_CUTLASS_KERNELS_TARGET},INTERFACE_INCLUDE_DIRECTORIES>
       )
+    elseif(dep STREQUAL "flashmla")
+      # The headers of the FlashMLA 3rdparty/fetch_content.json pins, for code
+      # that instantiates its kernels.
+      target_include_directories(
+        ${object_lib} PRIVATE "${flashmla_SOURCE_DIR}/csrc"
+                              "${flashmla_SOURCE_DIR}/csrc/kerutils/include")
     elseif(dep STREQUAL "trtllm_gen_fmha_interface")
       target_link_libraries(${object_lib} PRIVATE trtllm_gen_fmha_interface)
+    elseif(dep STREQUAL "kernel_communication")
+      target_link_libraries(${object_lib} PRIVATE tllm::kernel_communication)
     elseif(dep STREQUAL "nccl" AND ENABLE_MULTI_DEVICE)
       target_include_directories(${object_lib} PRIVATE ${MPI_C_INCLUDE_DIRS})
     endif()
   endforeach()
 endfunction()
 
+#[[
+The CUDA host compiler and flags for code that uses DEPS, or "" when the build's
+own apply. FlashMLA's headers keep PTX inline assembly in __host__ __device__
+functions, which nvcc hands to the host compiler as well; Clang checks their
+operand constraints against the host architecture and on aarch64 rejects "l".
+Such code compiles with GCC as the host compiler there, as
+cpp/tensorrt_llm/flash_mla does. CMake reads both variables per directory, so
+the caller sets them for the directory that creates the code's OBJECT library.
+#]]
+function(_modeling_v2_host_compiler out_compiler out_cuda_flags)
+  set(compiler "")
+  set(cuda_flags "${CMAKE_CUDA_FLAGS}")
+  if("flashmla" IN_LIST ARGN
+     AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64"
+     AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    find_program(GCC_EXECUTABLE NAMES g++ REQUIRED)
+    set(compiler "${GCC_EXECUTABLE}")
+    # PyTorch adds this Clang-only flag for Clang hosts; g++ rejects it.
+    string(REGEX REPLACE "-Xcompiler=-fclang-abi-compat=[0-9]+" "" cuda_flags
+                         "${cuda_flags}")
+  endif()
+  set(${out_compiler}
+      "${compiler}"
+      PARENT_SCOPE)
+  set(${out_cuda_flags}
+      "${cuda_flags}"
+      PARENT_SCOPE)
+endfunction()
+
 # Link-time libraries of DEPS, for the family library.
 function(_modeling_v2_link_libraries out)
   set(libraries "")
   foreach(dep IN LISTS ARGN)
-    if(dep STREQUAL "cublas")
+    if(dep MATCHES "^tllm::kernel_")
+      list(APPEND libraries ${dep})
+    elseif(dep STREQUAL "cublas")
       list(APPEND libraries ${CUBLAS_LIB})
     elseif(dep STREQUAL "cublaslt")
       list(APPEND libraries ${CUBLASLT_LIB})
     elseif(dep STREQUAL "cuda_driver")
       list(APPEND libraries ${CUDA_DRV_LIB})
+    elseif(dep STREQUAL "kernel_communication")
+      list(APPEND libraries tllm::kernel_communication)
     elseif(dep STREQUAL "nccl" AND ENABLE_MULTI_DEVICE)
       list(APPEND libraries ${NCCL_LIB} ${MPI_C_LIBRARIES})
     endif()
@@ -540,6 +600,17 @@ function(add_modeling_v2_target family target)
       "${archs}"
       "${sources}"
       "${arg_DEPS}")
+    # The target's objects are created in its family's directory, so this covers
+    # the family's other targets too.
+    _modeling_v2_host_compiler(host_compiler cuda_flags ${arg_DEPS})
+    if(host_compiler)
+      set(CMAKE_CUDA_HOST_COMPILER
+          "${host_compiler}"
+          PARENT_SCOPE)
+      set(CMAKE_CUDA_FLAGS
+          "${cuda_flags}"
+          PARENT_SCOPE)
+    endif()
   else()
     message(
       STATUS
@@ -682,7 +753,20 @@ endfunction()
 # cpp/tensorrt_llm/modeling_v2/CMakeLists.txt after it added the families.
 function(add_modeling_v2_family_libraries)
   get_property(families GLOBAL PROPERTY MODELING_V2_FAMILIES)
+  set(shared_deps "")
   foreach(family IN LISTS families)
     _modeling_v2_add_family_library("${family}")
+    get_property(deps GLOBAL PROPERTY MODELING_V2_${family}_SHARED_DEPS)
+    list(APPEND shared_deps ${deps})
   endforeach()
+  # Every family's shared objects are created in the caller's directory.
+  _modeling_v2_host_compiler(host_compiler cuda_flags ${shared_deps})
+  if(host_compiler)
+    set(CMAKE_CUDA_HOST_COMPILER
+        "${host_compiler}"
+        PARENT_SCOPE)
+    set(CMAKE_CUDA_FLAGS
+        "${cuda_flags}"
+        PARENT_SCOPE)
+  endif()
 endfunction()

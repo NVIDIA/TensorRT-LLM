@@ -15,20 +15,22 @@ import zlib
 import pytest
 import torch
 
-from tensorrt_llm._torch._experimental.modeling_v2.models.qwen4_exp.ops.attention.qsa_canonical_selection import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_canonical_selection import (  # noqa: E501
     qsa_canonical_selection,
 )
-from tensorrt_llm._torch._experimental.modeling_v2.models.qwen4_exp.ops.attention.qsa_expand_block_indices import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_expand_block_indices import (  # noqa: E501
     qsa_expand_block_indices,
 )
-from tensorrt_llm._torch._experimental.modeling_v2.models.qwen4_exp.ops.attention.qsa_topk_expand_decode import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_topk_expand_decode import (  # noqa: E501
     qsa_topk_expand_decode as op,
 )
-from tensorrt_llm._torch._experimental.modeling_v2.models.qwen4_exp.ops.attention.qsa_topk_select import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_topk_select import (  # noqa: E501
     qsa_topk_select,
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401 — path above; fixture by name
 
 assert torch.cuda.is_available(), "qsa_topk_expand_decode requires a CUDA device"
@@ -82,11 +84,50 @@ def _build(spec, seed):
     cols = torch.arange(W, device=DEV)
     scores = torch.where(cols[None, :] >= ends[:, None], 1.0e30, scores)
     scores = torch.where(cols[None, :] == ends[:, None] + 3, float("nan"), scores)
-    topk = torch.full((rows, K), -7, dtype=torch.int32, device=DEV)
-    return [scores, ends, pos, seqlen, topk, CR, TOKEN_TOPK]
+    k = spec.get("k", K)
+    topk = torch.full((rows, k), -7, dtype=torch.int32, device=DEV)
+    return [scores, ends, pos, seqlen, topk, CR, k * CR]
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+#: Qwen4's QSA table under NVFP4 KV at max_seq_len 262144: 8196 pages, 65568 score columns.
+_QWEN4_WIDTH = 65568
+#: MTP3 verify requests, 4 rows each: the first ending at position 262143, then one from 0, one
+#: straddling the budget, the rest spread over the table.
+_QWEN4_VERIFY_160 = ((262140, 4),) + tuple((1000 + 1637 * r, 4) for r in range(1, 160))
+_QWEN4_VERIFY_16 = tuple(
+    (s, 4) for s in (262140, 0, 2044, 99996) + tuple(4096 + 17000 * i for i in range(12))
+)
+
+#: The shapes both Qwen4 ModelCores call this entry with: the NVFP4-KV decode path's verify
+#: steps, the selection written through an exactly sized `out`.
+_QWEN4_CELLS = (
+    Cell(
+        why="Qwen4 tp1/dep2/dep4 MTP3 verify with NVFP4 KV: 640 rows (160 requests x 4) at the "
+        "65568-wide table, relu-sum, written through `out`",
+        spec=dict(
+            rows=640, requests=_QWEN4_VERIFY_160, relu_sum=True, out_margin=0, width=_QWEN4_WIDTH
+        ),
+    ),
+    Cell(
+        why="Qwen4 tp1/dep2/dep4 MTP3 verify with NVFP4 KV: 64 rows (16 requests x 4) at the "
+        "65568-wide table, relu-sum, written through `out`",
+        spec=dict(
+            rows=64, requests=_QWEN4_VERIFY_16, relu_sum=True, out_margin=0, width=_QWEN4_WIDTH
+        ),
+    ),
+)
+
+#: The shapes each Qwen4 ModelCore calls this entry with beyond its own cells, by ModelCore
+#: directory.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
+
+
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:44] for c in CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by name
     certifying(op)
     args = _build(cell.spec, seed=zlib.crc32(cell.why.encode()) % 2**31)
@@ -97,9 +138,7 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by
     else:
         # Rows [margin, margin + rows) of a step-sized selection; the rows around stay put.
         rows = args[0].shape[0]
-        whole = torch.full(
-            (rows + 2 * margin, TOKEN_TOPK + CR - 1), -9, dtype=torch.int32, device=DEV
-        )
+        whole = torch.full((rows + 2 * margin, args[6] + CR - 1), -9, dtype=torch.int32, device=DEV)
         sel = op(*args, out=whole[margin : margin + rows])
         assert sel.data_ptr() == whole[margin].data_ptr()
         assert (whole[:margin] == -9).all() and (whole[margin + rows :] == -9).all(), (
@@ -139,9 +178,38 @@ def test_wide_rows_equal_the_canonical_composition(width: int, distribution: str
     assert torch.equal(fused, composed), "fused token expansion"
 
 
+@pytest.mark.parametrize("rows", [149, 192, 288, 576, 1500])
+@pytest.mark.parametrize("distribution", ["relu_sum", "relu_sparse"])
+def test_wide_rows_past_one_wave_in_row_order(rows: int, distribution: str) -> None:
+    """A `row_order` past one wave of rows (longest window first, and an arbitrary permutation):
+    block lists and token selections equal the default launch's and the reference's, over
+    ragged windows with ties."""
+    g = torch.Generator(device=DEV).manual_seed(rows)
+    pos = torch.randint(1, 262143, (rows,), generator=g, device=DEV)
+    pos[::17] = 99999  # ties of window length
+    pos[3] = 262143
+    spec = dict(rows=rows, pos=pos.tolist(), width=65568, **{distribution: True})
+    ends = _build(spec, seed=rows + 1)[1]
+    orders = (
+        None,
+        torch.argsort(ends, descending=True, stable=True).to(torch.int32),
+        torch.randperm(rows, generator=g, device=DEV).to(torch.int32),
+    )
+    outs = []
+    for row_order in orders:
+        args = _build(spec, seed=rows + 1)
+        sel = op(*args, row_order=row_order)
+        torch.cuda.synchronize()
+        outs.append((args[4].clone(), sel.clone()))
+    want_topk, want_sel = op.reference(*_build(spec, seed=rows + 1))
+    for topk, sel in outs:
+        assert torch.equal(topk, want_topk), "block list vs reference"
+        assert torch.equal(sel, want_sel.to(torch.int32)), "token selection vs reference"
+
+
 # The decode-path shapes, captured in the decode CUDA graph: tp1's one row at 2560 columns,
-# the default target's relu-sparse decode and verify cells (1 and 128 rows at core's width, 1024
-# at MTP's), and the wide tables' decode cells (`graph` in their spec).
+# the relu-sparse decode and verify cells (1 and 128 rows at core's width, 1024 at MTP's, 2048
+# at 3104 one warp a row), and the wide tables' decode cells (`graph` in their spec).
 _GRAPH_SPECS = [dict(rows=1, pos=(8700,), width=2560)] + [
     c.spec
     for c in op.CELLS
@@ -177,6 +245,45 @@ def test_reads_after_the_wait_under_graph_replay(spec) -> None:
         assert torch.equal(graph_sel, sel) and torch.equal(got_topk, args[4]), f"replay {trial}"
         want_topk, want_sel = op.reference(src, *args[1:])
         assert torch.equal(got_topk, want_topk), f"replay {trial}: block list"
+        assert torch.equal(graph_sel, want_sel), f"replay {trial}: token selection"
+
+
+def test_row_order_sorted_in_the_graph_follows_the_replayed_metadata() -> None:
+    """The decode step's ordered launch: the row order sorted inside the graph from the row
+    ends, then read by the selection after the wait. Each replay refills the scores and the
+    rows' positions, lengths and ends (288 ragged rows at the 65568-wide table)."""
+    rows = 288
+    g = torch.Generator(device=DEV).manual_seed(rows)
+
+    def spec():
+        pos = torch.randint(1, 262143, (rows,), generator=g, device=DEV)
+        return dict(rows=rows, pos=pos.tolist(), width=65568, relu_sum=True)
+
+    args = _build(spec(), seed=21)
+    src = args[0].clone()
+
+    def step():
+        args[0].copy_(src * 1.0)
+        order = torch.argsort(args[1], descending=True, stable=True).to(torch.int32)
+        return op(*args, row_order=order)
+
+    warmup = torch.cuda.Stream()
+    warmup.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(warmup):
+        step()
+    torch.cuda.current_stream().wait_stream(warmup)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        graph_sel = step()
+    for trial in range(3):
+        fresh = _build(spec(), seed=100 + trial)
+        src.copy_(fresh[0])
+        for i in (1, 2, 3):
+            args[i].copy_(fresh[i])
+        graph.replay()
+        torch.cuda.synchronize()
+        want_topk, want_sel = op.reference(src, *args[1:])
+        assert torch.equal(args[4], want_topk), f"replay {trial}: block list"
         assert torch.equal(graph_sel, want_sel), f"replay {trial}: token selection"
 
 

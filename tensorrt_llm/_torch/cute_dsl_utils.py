@@ -13,14 +13,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import functools
 import math
+import os
 import platform
 import sys
 import types
+from collections.abc import Iterator
 from typing import TYPE_CHECKING, Optional, Union
 
 from ..logger import logger
+from .cute_dsl_file_cache import install_cute_dsl_file_cache
 
 if TYPE_CHECKING:
     import torch
@@ -46,10 +50,38 @@ IS_CUTLASS_DSL_AVAILABLE = False
 # Whether the installed CuTe DSL provides ``cutlass.utils.rubin_helpers``; set
 # by the import probe below. Rubin kernels stay disabled when it is absent.
 IS_CUTLASS_DSL_RUBIN_AVAILABLE = False
+# The Rubin MXFP8 fused FC1+FC2 MoE kernel (moe/kernels/rubin/
+# rubin_contiguous_grouped_blockscaled_gemm_fused_fc12_mxfp8.py) needs a newer
+# CuTe DSL build than the bare rubin_helpers probe guarantees: it reaches
+# ``cutlass.memory`` / ``cutlass.tensor_utils`` as real submodules, and older
+# builds (e.g. 0.3.0+20260518) that lack them also miscompile its MXFP8
+# block-scaled path even when the attribute access is shimmed. Treat the
+# presence of both submodules as the capability marker for that kernel.
+IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE = False
+# The SM100/SM103 (data-center Blackwell) port of the MXFP8 fused FC1+FC2 MoE
+# kernel (moe/kernels/blackwell/
+# blackwell_contiguous_grouped_blockscaled_gemm_fused_fc12_mxfp8.py) only needs
+# the public Blackwell helpers plus the same ``cutlass.memory`` /
+# ``cutlass.tensor_utils`` submodules; it does not need ``rubin_helpers``.
+IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE = False
+# Why the flag above is False (the failed import), for the MoE dependency
+# probe; empty while the flag is True or when CuTe DSL itself is absent.
+MXFP8_FUSED_FC12_BLACKWELL_UNAVAILABLE_REASON = ""
+
+# SM versions each MXFP8 fused FC12 op runs on. The op runners check them, and
+# the MoE leaf builds its SM table (TrtllmCutedslFusedFc12Mxfp8Impl.sm_specs)
+# from them.
+MXFP8_FUSED_FC12_RUBIN_SM_VERSIONS = (107, )
+MXFP8_FUSED_FC12_BLACKWELL_SM_VERSIONS = (100, 103)
+
+# The MXFP8 fused FC12 workspace reset indexes the output it zeroes and the raw
+# input it quantizes with Int32, so each holds at most this many elements.
+MXFP8_FUSED_FC12_RESET_MAX_ELEMENTS = 2**31 - 1
 
 if platform.system() != "Windows":
     try:
         from cutlass import cute  # noqa
+        from cutlass.cutlass_dsl import BaseDSL
         _skip_legacy_cutlass_mlir_helpers()
         logger.info("cutlass dsl is available")
         IS_CUTLASS_DSL_AVAILABLE = True
@@ -61,8 +93,58 @@ if platform.system() != "Windows":
         else:
             logger.info("cutlass dsl Rubin helpers are available")
             IS_CUTLASS_DSL_RUBIN_AVAILABLE = True
+
+        if IS_CUTLASS_DSL_RUBIN_AVAILABLE:
+            try:
+                import cutlass.memory  # noqa
+                import cutlass.tensor_utils  # noqa
+                logger.info(
+                    "cutlass dsl supports the Rubin MXFP8 fused FC12 MoE kernel"
+                )
+                IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE = True
+            except ImportError:
+                logger.info(
+                    "cutlass dsl build is too old for the Rubin MXFP8 fused "
+                    "FC12 MoE kernel (no cutlass.memory / cutlass.tensor_utils); "
+                    "MXFP8 CuTe DSL MoE is disabled")
+        try:
+            import cutlass.memory  # noqa
+            import cutlass.tensor_utils  # noqa
+            import cutlass.utils.blackwell_helpers  # noqa
+            import cutlass.utils.blockscaled_layout  # noqa
+            logger.info("cutlass dsl supports the Blackwell (SM100/SM103) "
+                        "MXFP8 fused FC12 MoE kernel")
+            IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE = True
+        except ImportError as e:
+            MXFP8_FUSED_FC12_BLACKWELL_UNAVAILABLE_REASON = (
+                "installed CuTe DSL lacks a module the Blackwell MXFP8 fused "
+                "FC12 kernel needs (cutlass.memory / cutlass.tensor_utils / "
+                "cutlass.utils.blackwell_helpers / "
+                f"cutlass.utils.blockscaled_layout): {e!r}")
+            logger.info(
+                f"{MXFP8_FUSED_FC12_BLACKWELL_UNAVAILABLE_REASON}; MXFP8 CuTe "
+                "DSL MoE on SM100/SM103 is disabled")
     except ImportError:
         pass
+
+if IS_CUTLASS_DSL_AVAILABLE:
+    install_cute_dsl_file_cache()
+
+_cute_dsl_process_target: str | None = None
+
+
+def cute_dsl_target_matches(capability: tuple[int, int]) -> bool:
+    """Whether the process target can run the H3 kernel on this device."""
+    global _cute_dsl_process_target
+    if not IS_CUTLASS_DSL_AVAILABLE:
+        return False
+    # The eager kernel-selection checks initialize the target. Compiled blocks
+    # then compare a string without tracing into the CuTe DSL singleton.
+    if _cute_dsl_process_target is None:
+        _cute_dsl_process_target = BaseDSL._get_dsl().get_arch_enum().name
+    major, minor = capability
+    return _cute_dsl_process_target == f"sm_{major}{minor}a" or (
+        capability == (10, 0) and _cute_dsl_process_target == "sm_100f")
 
 
 class _GraphSafeDlpack:
@@ -138,6 +220,40 @@ def install_cutlass_dsl_compatibility() -> None:
         cute.make_fragment = cute.make_rmem_tensor
 
 
+def load_flash_attn_cute_forward():
+    """FlashAttention-4's forward (``flash_attn.cute``) with the CuTe aliases it needs.
+
+    Raises ``ImportError``, ``OSError`` or ``AttributeError`` when the CuTe DSL interface
+    cannot be imported; callers decide whether that is fatal.
+    """
+    install_cutlass_dsl_compatibility()
+    from flash_attn.cute.interface import _flash_attn_fwd
+
+    return _flash_attn_fwd
+
+
+# The variable FA4 reads once, at its first import, to turn its 2-CTA kernels off ("1").
+FA_DISABLE_2CTA_ENV = "FA_DISABLE_2CTA"
+
+
+@contextlib.contextmanager
+def fa4_import_with_2cta_off() -> Iterator[None]:
+    """Import ``flash_attn.cute`` inside this block to default FA4's 2-CTA kernels to off.
+
+    FA4 reads ``FA_DISABLE_2CTA`` once, when it is first imported. When the operator has not set it,
+    it is "1" for the block only, so the environment that worker processes inherit stays the
+    operator's and each worker applies the same default when it imports FA4.
+    """
+    if FA_DISABLE_2CTA_ENV in os.environ:
+        yield
+        return
+    os.environ[FA_DISABLE_2CTA_ENV] = "1"
+    try:
+        yield
+    finally:
+        os.environ.pop(FA_DISABLE_2CTA_ENV, None)
+
+
 # SMs that a kernel resident for the whole step holds (the DWDP fabric gather;
 # ``DwdpManager`` sets it once, before the model is built). Persistent grids
 # leave them out, so CTAs that would land on those SMs do not run their static
@@ -195,6 +311,104 @@ def reserved_max_active_clusters(full: int, cluster_size: int,
     return max(1, full - math.ceil(reserve / max(1, cluster_size)))
 
 
+def _cuda_driver_check(result, operation: str):
+    from cuda.bindings import driver
+
+    err = result[0]
+    if err != driver.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(f"{operation} failed with CUDA error {err}")
+    if len(result) == 1:
+        return None
+    if len(result) == 2:
+        return result[1]
+    return result[1:]
+
+
+def _has_current_cuda_context() -> bool:
+    import torch
+
+    if not torch.cuda.is_available():
+        return True
+    try:
+        from cuda.bindings import driver
+    except ImportError:
+        return True
+    err, current_ctx = driver.cuCtxGetCurrent()
+    return (err == driver.CUresult.CUDA_SUCCESS and current_ctx is not None
+            and int(current_ctx) != 0)
+
+
+@contextlib.contextmanager
+def ensure_cuda_context(device_id: int = 0):
+    """Ensure a CUDA context for ``device_id`` is current on this thread.
+
+    CuTe DSL's ``HardwareInfo`` calls CUDA driver APIs such as
+    ``cuKernelGetFunction`` that require an active context on the calling
+    thread. No-op when CUDA is unavailable, when ``device_id`` is not a valid
+    device ordinal, or when the calling thread already has an active context on
+    ``device_id`` (preserving green contexts and CUDA graph capture). Otherwise
+    retains and pushes ``device_id``'s primary context for the scope and
+    restores the caller's prior context on exit.
+    """
+    import torch
+
+    if not torch.cuda.is_available():
+        yield
+        return
+    if (not isinstance(device_id, int) or isinstance(device_id, bool)
+            or not (0 <= device_id < torch.cuda.device_count())):
+        yield
+        return
+    try:
+        from cuda.bindings import driver
+    except ImportError:
+        yield
+        return
+
+    err, current_ctx = driver.cuCtxGetCurrent()
+    if (err == driver.CUresult.CUDA_SUCCESS and current_ctx is not None
+            and int(current_ctx) != 0):
+        dev_err, current_dev = driver.cuCtxGetDevice()
+        if (dev_err == driver.CUresult.CUDA_SUCCESS
+                and int(current_dev) == device_id):
+            yield
+            return
+
+    _cuda_driver_check(driver.cuInit(0), "cuInit")
+    cu_device = _cuda_driver_check(driver.cuDeviceGet(device_id), "cuDeviceGet")
+    primary_ctx = _cuda_driver_check(driver.cuDevicePrimaryCtxRetain(cu_device),
+                                     "cuDevicePrimaryCtxRetain")
+    pushed = False
+    body_exc = None
+    try:
+        _cuda_driver_check(driver.cuCtxPushCurrent(primary_ctx),
+                           "cuCtxPushCurrent")
+        pushed = True
+        yield
+    except BaseException as exc:
+        body_exc = exc
+        raise
+    finally:
+        cleanup_errors = []
+        if pushed:
+            try:
+                _cuda_driver_check(driver.cuCtxPopCurrent(), "cuCtxPopCurrent")
+            except RuntimeError as exc:
+                cleanup_errors.append(exc)
+        try:
+            _cuda_driver_check(driver.cuDevicePrimaryCtxRelease(cu_device),
+                               "cuDevicePrimaryCtxRelease")
+        except RuntimeError as exc:
+            cleanup_errors.append(exc)
+        if cleanup_errors:
+            cleanup_exc = (cleanup_errors[0] if len(cleanup_errors) == 1 else
+                           RuntimeError("; ".join(
+                               str(item) for item in cleanup_errors)))
+            if body_exc is not None:
+                raise cleanup_exc from body_exc
+            raise cleanup_exc
+
+
 def _install_sm_reserve() -> None:
     if not IS_CUTLASS_DSL_AVAILABLE:
         return
@@ -209,7 +423,11 @@ def _install_sm_reserve() -> None:
 
     def get_max_active_clusters(self, cluster_size: int, *args,
                                 **kwargs) -> int:
-        full = original(self, cluster_size, *args, **kwargs)
+        if _has_current_cuda_context():
+            full = original(self, cluster_size, *args, **kwargs)
+        else:
+            with ensure_cuda_context(getattr(self, "device_id", 0)):
+                full = original(self, cluster_size, *args, **kwargs)
         return reserved_max_active_clusters(full, cluster_size, sm_reserve())
 
     get_max_active_clusters._trtllm_sm_reserve_hook = True

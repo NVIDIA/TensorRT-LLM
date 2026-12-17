@@ -163,6 +163,10 @@ class StepInputPack:
     ALIGN = 16
     # The pinned window a graph's prologue copies (in_graph): the header, the descriptors and up to ~10 KB of data.
     GRAPH_WINDOW = 1 << 14
+    # A model's own pack (RuntimeHooks.step_input_pack_factory) may set this on its class; the stock pack keeps it
+    # off. The engine then issues the pack right after the step's input preparation, before it records the
+    # input-copy event, instead of at the graph replay, and the uploads routed through ``copy_metadata_`` join it.
+    issue_after_prepare = False
 
     def __init__(
         self,
@@ -172,12 +176,18 @@ class StepInputPack:
         early_copy: bool = False,
         step_epoch: bool = False,
         prologue_op: Optional[Callable[[torch.Tensor, Optional[torch.Tensor], int], None]] = None,
+        cpp_scatter: bool = False,
     ) -> None:
         self.parallel_scatter = parallel_scatter
+        # No Triton launch: every eager flush takes the native serial scatter, and the in-graph prologue runs only as
+        # the model's prologue_op (without one the pack is issued eagerly before the replay).
+        self.cpp_scatter = cpp_scatter
         self.in_graph = in_graph and parallel_scatter
         self.early_copy = early_copy and self.in_graph
         # The model's one-launch prologue (see the module docstring); None: the scatter launches and the header fill.
         self.prologue_op = prologue_op if self.early_copy else None
+        if cpp_scatter and self.prologue_op is None:
+            self.in_graph = self.early_copy = False
         # The step epoch (see the module docstring); None without step_epoch.
         self.epoch: Optional[torch.Tensor] = (
             torch.zeros(1, dtype=torch.int64, device=device)
@@ -218,7 +228,8 @@ class StepInputPack:
         self._graph_staged: list[torch.Tensor] = []
         self.used = self.data_start
         if parallel_scatter:
-            self._warm_up(device)
+            if not cpp_scatter:
+                self._warm_up(device)
             if self.in_graph:
                 self._warm_up_graph_kernel()
 
@@ -376,7 +387,7 @@ class StepInputPack:
         host[: 8 * len(desc)].view(torch.int64).copy_(torch.tensor(desc, dtype=torch.int64))
         # Descriptors and data in one upload; the gap between them is unused padding.
         self.dev[: self.used].copy_(host[: self.used], non_blocking=True)
-        if self.parallel_scatter and _parallel_ok(self.h2d, self.d2d):
+        if self.parallel_scatter and not self.cpp_scatter and _parallel_ok(self.h2d, self.d2d):
             stage_i64 = self.dev.view(torch.int64)
             if self.h2d:
                 _parallel_scatter_kernel[(len(self.h2d),)](
@@ -468,6 +479,18 @@ def copy_(dst: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
         out = dst.copy_(src, non_blocking=True)
         pack.begin()
         return out
+    return dst.copy_(src, non_blocking=True)
+
+
+def copy_metadata_(dst: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
+    """Copy metadata, allowing an open early pack to defer the copy to the end of input preparation.
+
+    The same staging contract as ``copy_`` applies. Callers must allow the destination to be updated as
+    late as the end of preparation. With a replay pack or no open pack, this is a direct nonblocking copy.
+    """
+    pack = _active.get()
+    if pack is not None and pack.open and pack.issue_after_prepare:
+        return copy_(dst, src)
     return dst.copy_(src, non_blocking=True)
 
 

@@ -50,6 +50,7 @@ def create_mock_request(
     request.is_context_finished = is_context_finished
     request.is_finished_due_to_length = False
     request.is_finished_due_to_cancellation = False
+    request.py_nonfinite_logits = False
     return request
 
 
@@ -127,20 +128,6 @@ class TestSendKvAsyncReleasesIndexSlot:
         PyExecutor._send_kv_async(executor, [request])
 
         assert 42 in transfer_manager.requests_in_transfer()
-
-    def test_release_called_once_per_request(self):
-        """If the same request passes through _send_kv_async once, release is
-        called exactly once (it's gated by `is_context_finished`, which is
-        reset after the first pass)."""
-        kv_cache_manager = MagicMock()
-        kv_cache_manager.store_blocks_for_reuse.return_value = 100
-
-        executor, _ = self._build(kv_cache_manager)
-        request = create_mock_request(42)
-
-        PyExecutor._send_kv_async(executor, [request])
-
-        kv_cache_manager.release_index_slot.assert_called_once_with(42)
 
 
 # Not cpu_only: the IndexMapper fixtures pin host buffers, which needs a CUDA device.

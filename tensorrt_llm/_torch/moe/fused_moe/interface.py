@@ -24,6 +24,8 @@ import torch
 from torch import nn
 
 from ...distributed.ops import reducescatter
+from ...pyexecutor.breakable_cuda_graph.context import \
+    is_parent_moe_graph_enabled
 from .activation import DEFAULT_MOE_ACTIVATION, MoEActivation
 from .impl_blocks import (MoEEplbWeightLayoutMixin, MoEExecutionContractMixin,
                           MoEWeightOwnerMixin)
@@ -345,6 +347,7 @@ class MoE(MoEExecutionContractMixin, MoEWeightOwnerMixin,
         self.intermediate_size_per_partition = intermediate_size // self.tp_size
 
         self.all_reduce = None
+        self.dummy_all_reduce = None
         # Debug function for eliminating imbalance during performance analysis.
         self.enable_dummy_allreduce = os.environ.get(
             "TRTLLM_ENABLE_DUMMY_ALLREDUCE", "0") == "1"
@@ -353,11 +356,15 @@ class MoE(MoEExecutionContractMixin, MoEWeightOwnerMixin,
                 mapping=self.mapping,
                 strategy=model_config.allreduce_strategy,
                 dtype=self.dtype)
-        elif self.enable_dummy_allreduce:
+        if self.enable_dummy_allreduce:
+            # Always NCCL: the model's strategy (e.g. TWOSHOT at TP 2/4)
+            # rejects the 4-element dummy tensor.
             from tensorrt_llm.functional import AllReduceStrategy
-            self.all_reduce = AllReduce(mapping=self.mapping,
-                                        strategy=AllReduceStrategy.NCCL,
-                                        dtype=self.dtype)
+            self.dummy_all_reduce = AllReduce(mapping=self.mapping,
+                                              strategy=AllReduceStrategy.NCCL,
+                                              dtype=self.dtype)
+            if self.all_reduce is None:
+                self.all_reduce = self.dummy_all_reduce
 
         # Initialize load balancer related attributes
         if init_load_balancer:
@@ -725,7 +732,7 @@ class MoE(MoEExecutionContractMixin, MoEWeightOwnerMixin,
             is_last_call: Whether this is the last call for the same weights
             ignore_allreduce: Whether to ignore allreduce, if True, only update local statistics, need call _load_balancer_get_local_statistic_tensor to get the local statistic tensor and then do external allgather and then call _load_balancer_update_statistic_with_gathered_statistic to update the global statistics. NVLINKTwoSided supports this.
         """
-        if self._using_dynamic_load_balancer():
+        if self._load_balancer_records_statistics():
             if ignore_allreduce:
                 self.layer_load_balancer.update_local_statistic(
                     token_selected_experts,
@@ -738,6 +745,18 @@ class MoE(MoEExecutionContractMixin, MoEWeightOwnerMixin,
                     is_last_stage=is_last_call,
                     allreduce=self.allreduce)
 
+    def _load_balancer_wait_for_statistic_allreduce(self) -> None:
+        """Order the current stream after the statistic allreduce.
+
+        Issued right before a fused-communication MoE kernel launch: by the
+        backend's ``run_moe`` through ``MoERunContext.before_launch`` when it
+        declares ``takes_before_launch``, otherwise by the scheduler before
+        ``run_moe``. See
+        SingleLayerMoeLoadBalancer.wait_for_statistic_allreduce.
+        """
+        if self._using_dynamic_load_balancer():
+            self.layer_load_balancer.wait_for_statistic_allreduce()
+
     @contextlib.contextmanager
     def load_balancer_overlap(self,
                               overlap_fn: Callable[[], None]) -> Iterator[None]:
@@ -749,12 +768,22 @@ class MoE(MoEExecutionContractMixin, MoEWeightOwnerMixin,
         helper-weight copy. Only the first route call consumes it, and it is
         cleared on every exit; if no route call consumes it, the caller still
         owns that work. Every EP rank must install the same function.
+
+        The scope brackets the layer's complete routed call, so it is also
+        that layer's parent MoE graph scope while the breakable prefill
+        runner warms up or captures one.
         """
         if not callable(overlap_fn):
             raise TypeError("overlap_fn must be callable")
         self._load_balancer_overlap_fn = overlap_fn
         try:
-            yield
+            balancer = self.layer_load_balancer
+            if is_parent_moe_graph_enabled() and getattr(
+                    balancer, "produces_replica_plan", False):
+                with balancer.use_parent_moe_graph():
+                    yield
+            else:
+                yield
         finally:
             self._load_balancer_overlap_fn = None
 
@@ -781,20 +810,38 @@ class MoE(MoEExecutionContractMixin, MoEWeightOwnerMixin,
         from .moe_warmup_placement import count_routing
         count_routing(token_selected_experts, counters, router_logits)
 
-    def _load_balancer_route(self, token_selected_experts: torch.Tensor,
-                             use_dp: bool) -> torch.Tensor:
-        """Route tokens and enqueue a per-layer dynamic replica plan when enabled."""
+    def _load_balancer_route(self,
+                             token_selected_experts: torch.Tensor,
+                             use_dp: bool,
+                             token_final_scales: Optional[torch.Tensor] = None,
+                             quantize: Optional[tuple] = None) -> torch.Tensor:
+        """Route tokens and enqueue a per-layer dynamic replica plan when enabled.
+
+        ``token_final_scales`` lets a balancer that stages routes for the
+        backend write the gate weights beside the slots; a balancer that does
+        not take them is called without them. ``quantize`` (a backend's
+        ``(x, global_scale, x_fp4, x_sf)``) is quantized in the route's launch
+        by such a balancer.
+        """
         if not self.layer_load_balancer:
             return token_selected_experts
 
+        kwargs = {}
+        if token_final_scales is not None and self.layer_load_balancer.stages_routes:
+            kwargs["token_final_scales"] = token_final_scales
+        if quantize is not None:
+            kwargs["quantize"] = quantize
         overlap_fn = self._load_balancer_overlap_fn
-        if overlap_fn is None:
-            return self.layer_load_balancer.route(token_selected_experts,
-                                                  use_dp)
-        self._load_balancer_overlap_fn = None
-        return self.layer_load_balancer.route(token_selected_experts,
-                                              use_dp,
-                                              overlap_fn=overlap_fn)
+        if overlap_fn is not None:
+            self._load_balancer_overlap_fn = None
+            kwargs["overlap_fn"] = overlap_fn
+        return self.layer_load_balancer.route(token_selected_experts, use_dp,
+                                              **kwargs)
+
+    def _load_balancer_records_statistics(self) -> bool:
+        """Whether the layer's load balancer records the routed experts."""
+        return bool(self.layer_load_balancer
+                    and self.layer_load_balancer.records_statistics())
 
     def _load_balancer_uses_replica_plan(self) -> bool:
         """Whether routing is produced by the per-layer dynamic device planner."""
@@ -1052,12 +1099,12 @@ class MoE(MoEExecutionContractMixin, MoEWeightOwnerMixin,
         return outputs
 
     def dummy_allreduce(self):
-        assert self.enable_dummy_allreduce and self.all_reduce is not None, "Dummy allreduce is not enabled"
+        assert self.enable_dummy_allreduce and self.dummy_all_reduce is not None, "Dummy allreduce is not enabled"
         """
         Debug function for eliminating imbalance during performance analysis.
         Creates a small dummy tensor and performs allreduce to synchronize processes
         and eliminate timing imbalances for more accurate profiling measurements.
         """
         dummy_tensor = torch.zeros(4, dtype=torch.float32, device="cuda")
-        dummy_tensor = self.all_reduce(dummy_tensor)
+        dummy_tensor = self.dummy_all_reduce(dummy_tensor)
         return dummy_tensor

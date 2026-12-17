@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""DecoderRunner and DecoderMetadata wiring of the step-loop hooks a model declares."""
+"""DecoderRunner and DecoderMetadata wiring of the step-loop hooks a model declares, and the attention backend it
+declares."""
 
 from types import SimpleNamespace
 
@@ -13,6 +14,8 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_backend import
     MiniMaxM3MsaSparseAttentionMetadata,
 )
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+from tensorrt_llm._torch.attention.backends.utils import get_attention_backend
+from tensorrt_llm._torch.pyexecutor.engine.model_setup import resolve_attention_backend
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import DecoderRunner
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.metadata import DecoderMetadata
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import (
@@ -123,3 +126,76 @@ def test_an_msa_policy_reaches_the_metadata_and_the_cache():
     assert metadata.attn_metadata.msa_policy is policy
     assert manager.skip_unchanged_block_offsets is True
     assert manager.reuse_pool_views is False
+    # The MSA skip does not arm the base class's draft block-offset guard.
+    assert manager.skip_unchanged_draft_block_offsets is False
+
+
+@pytest.mark.parametrize("high_layers", [{}, {0: 1}], ids=["uniform", "mixed_precision"])
+def test_the_draft_block_offset_skip_stays_off_when_offsets_are_redirected(high_layers):
+    """Dense attention rewrites a mixed-precision drafter's block offsets in place (the cold-page
+    window), so the unchanged-offset skip is armed only for a drafter without high layers."""
+    hooks = RuntimeHooks(
+        skip_unchanged_draft_block_offsets=True, patch_unchanged_draft_block_offsets=True
+    )
+    metadata = _metadata(hooks, object.__new__(TrtllmAttentionMetadata))
+    manager = object.__new__(MiniMaxM3KVCacheManagerV2)
+    manager.mixed_precision_high_layers = high_layers
+
+    metadata._arm_draft_block_offset_guard(manager)
+
+    armed = not high_layers
+    assert manager.skip_unchanged_draft_block_offsets is armed
+    assert manager.patch_unchanged_draft_block_offsets is armed
+
+
+# -- MsaRuntimePolicy.kv_update_tail ----------------------------------------------------------
+
+
+def _tail_metadata(tail_update, *, num_tokens=3, tail_start=3, buffer_rows=8):
+    """Only what MiniMaxM3MsaSparseAttentionMetadata._kv_update_with_tail reads."""
+    import torch
+
+    return SimpleNamespace(
+        msa_policy=MsaRuntimePolicy(kv_update_tail=tail_update),
+        _msa_fields_ready=True,
+        _msa_kv_lens_dynamic=True,
+        num_tokens=num_tokens,
+        num_seqs=1,
+        _msa_tail_start=tail_start,
+        msa_out_cache_loc=torch.zeros(buffer_rows, dtype=torch.int64),
+    )
+
+
+def _tail_op(*args):
+    return True
+
+
+def test_the_tail_update_is_taken_only_with_a_tail_to_fill():
+    take = MiniMaxM3MsaSparseAttentionMetadata._kv_update_with_tail
+
+    assert take(_tail_metadata(_tail_op)) is _tail_op
+    assert take(_tail_metadata(None)) is None
+    # No tail past the live rows, or a tail start inside them.
+    assert take(_tail_metadata(_tail_op, tail_start=8)) is None
+    assert take(_tail_metadata(_tail_op, num_tokens=4, tail_start=3)) is None
+
+
+def test_a_declared_attention_backend_must_subclass_the_resolved_one():
+    """Without a declaration the engine keeps the backend it resolves; a declared subclass of it replaces it; any
+    other declared class is refused."""
+
+    def model(declared):
+        cls = type("Model", (), {"runtime_hooks": RuntimeHooks(attention_backend_cls=declared)})
+        instance = cls()
+        instance.model_config = SimpleNamespace(
+            sparse_attention_config=None, pretrained_config=None
+        )
+        return instance
+
+    llm_args = SimpleNamespace(attn_backend="TRTLLM")
+    resolved = get_attention_backend("TRTLLM", sparse_params=None)
+    subclass = type("Subclass", (resolved,), {})
+    assert resolve_attention_backend(model(None), llm_args) is resolved
+    assert resolve_attention_backend(model(subclass), llm_args) is subclass
+    with pytest.raises(ValueError, match="not a subclass of"):
+        resolve_attention_backend(model(TrtllmAttentionMetadata), llm_args)

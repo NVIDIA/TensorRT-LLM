@@ -18,7 +18,7 @@ import copy
 import json
 import os
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, cast
 
@@ -26,7 +26,7 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
-from tensorrt_llm._utils import mpi_disabled
+from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter, mpi_disabled
 from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
 from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.logger import logger
@@ -44,7 +44,9 @@ from ..attention.backends.sparse.csa2.decoder_replay import (
 )
 from ..attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
 from ..attention.backends.sparse.csa2.module import DeepseekV41Attention as CSA2Attention
+from ..attention.backends.sparse.csa2.module import MhcPrefillInput
 from ..attention.backends.sparse.csa2.params import CSA2Mode
+from ..autotuner import AutoTuner
 from ..configs.deepseek_v41 import (
     DeepseekV41QuantLayout,
     assert_weight_layout,
@@ -52,25 +54,39 @@ from ..configs.deepseek_v41 import (
     decoder_bounded_replay_enabled,
     disagg_context_decoder_skipping_enabled,
     encoder_replay_enabled,
+    engram_table_is_mxfp4,
     quant_role_for_weight_key,
 )
 from ..distributed import AllReduce, AllReduceParams, AllReduceStrategy, allgather
 from ..model_config import ModelConfig
-from ..modules.engram import Engram, ShardedFp8MultiHeadEmbedding, adp_exchange, engram_gate
+from ..modules.engram import (
+    Engram,
+    EngramPreReplayHook,
+    ShardedFp8MultiHeadEmbedding,
+    adp_exchange,
+    engram_gate,
+)
 from ..modules.engram.projection import EngramFp8Projection
 from ..modules.mhc.hyper_connection import HCState, mHC
 from ..modules.mhc.mhc_lowm import (
+    LOWM_MAX_TOKENS,
+    MMA_SYNC_MAX_TOKENS,
+    MoeCombinePlane,
+    MoeSharedAdd,
     MoeUnfinalized,
     mhc_allreduce_post_collapse_norm,
     mhc_lamport_allreduce,
+    mhc_post_collapse_norm,
     mhc_split_enabled,
 )
 from ..modules.multi_stream_utils import do_multi_stream
+from ..moe.fused_moe.impl_contract import MOE_DECODE_OPTIONS, MoEDecodeOptions
 from ..moe.fused_moe.moe_scheduler import routes_padding_nowhere
 from ..pyexecutor.breakable_cuda_graph import eager_on_graph, is_in_breakable_cuda_graph
+from ..pyexecutor.runtime_hooks import RuntimeHooks
 from ..speculative import SpecMetadata
 from ..speculative.dspark import DSparkSpecMetadata
-from ..utils import AuxStreamType, MxFp8QuantizedTensor
+from ..utils import AuxStreamType, MxFp8QuantizedTensor, decode_stream_priority
 from .checkpoints.base_weight_loader import ConsumableWeightsDict
 from .deepseekv41_decoder_graph import (
     ENCODER_MAX_PAD,
@@ -86,6 +102,7 @@ from .modeling_deepseekv4 import (
     DeepseekV4WeightLoader,
     _deepseek_v4_layer_compress_ratio,
     _deepseek_v4_pos_embd_params,
+    _has_raw_deepseek_v4_keys,
     _remap_deepseek_v4_checkpoint_keys,
     weight_dequant,
 )
@@ -94,6 +111,7 @@ from .modeling_utils import register_auto_model
 if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
+    from ..distributed.ll_allgather import LowLatencyAllGather
     from ..pyexecutor.llm_request import LlmRequest
 
 
@@ -193,6 +211,35 @@ class DeepseekV41Attention(CSA2Attention):
         """``row_split`` (decoder-pass graphs) keeps the row-wise projections in the graph;
         ``live_rows`` (encoder-pass graphs) runs the whole module on the live rows, followed by
         ``after_live_rows`` in the same eager break."""
+        # O-B's TP reduction takes the caller's parameters, e.g. an early PDL trigger.
+        self.o_b_all_reduce_params = all_reduce_params
+        try:
+            return self._forward(
+                position_ids,
+                hidden_states,
+                attn_metadata,
+                all_reduce_params,
+                hidden_states_mxfp8,
+                row_split,
+                live_rows,
+                after_live_rows,
+                **kwargs,
+            )
+        finally:
+            self.o_b_all_reduce_params = None
+
+    def _forward(
+        self,
+        position_ids,
+        hidden_states,
+        attn_metadata,
+        all_reduce_params,
+        hidden_states_mxfp8,
+        row_split: PassRows | None,
+        live_rows: PassRows | None,
+        after_live_rows: Callable[[], None] | None,
+        **kwargs,
+    ):
         if kwargs.get("lora_params") is not None:
             raise NotImplementedError("DeepSeek-V4.1 CSA2 does not implement attention LoRA")
         # TP reduction is owned by the row-parallel output projection; ``enable_allreduce=False``
@@ -203,7 +250,7 @@ class DeepseekV41Attention(CSA2Attention):
             attended = torch.empty_like(projected[0])
 
             def attend_live_rows(*args):
-                self.attend_rows(*args, row_split.attn_metadata, row_split.rows)
+                self.attend_rows(*args, attn_metadata=row_split.attn_metadata, rows=row_split.rows)
 
             eager_on_graph(attend_live_rows)(hidden_states, positions, *projected, attended)
             return self._project_output(attended, positions)
@@ -232,6 +279,8 @@ class DeepseekV41Attention(CSA2Attention):
         """Keep a graph's padded shape while CSA2 attends only the live query rows, in an eager
         break: those of ``live_rows``, else the step's own. Padding rows come out zero."""
         output = torch.empty_like(hidden_states)
+        # Graph replays run this eager break outside forward: keep the caller's O-B parameters.
+        params = self.o_b_all_reduce_params
 
         def forward_live_rows(states, positions, destination):
             if live_rows is None:
@@ -241,9 +290,13 @@ class DeepseekV41Attention(CSA2Attention):
             if rows > states.shape[0]:
                 raise ValueError("CSA2 query rows exceed the padded graph input")
             if rows:
-                super(DeepseekV41Attention, self).forward(
-                    states[:rows], positions[:rows], metadata, out=destination[:rows]
-                )
+                previous, self.o_b_all_reduce_params = self.o_b_all_reduce_params, params
+                try:
+                    super(DeepseekV41Attention, self).forward(
+                        states[:rows], positions[:rows], metadata, out=destination[:rows]
+                    )
+                finally:
+                    self.o_b_all_reduce_params = previous
             if rows < destination.shape[0]:
                 destination[rows:].zero_()
             if after is not None:
@@ -252,11 +305,10 @@ class DeepseekV41Attention(CSA2Attention):
         eager_on_graph(forward_live_rows)(hidden_states, positions, output)
         return output
 
-    def load_weights(self, weights):
-        """Load one complete attention subtree with exact key coverage."""
-        if len(weights) != 1:
-            raise ValueError("CSA2 attention expects one checkpoint weight dictionary")
-        renamed = {}
+    def _rename_and_validate_weights(
+        self, raw: Dict[str, Any]
+    ) -> tuple[dict[str, torch.Tensor], set[str], set[str]]:
+        renamed: dict[str, torch.Tensor] = {}
         stems = {
             "q_a_proj": "wq_a",
             "q_b_proj": "wq_b",
@@ -265,7 +317,7 @@ class DeepseekV41Attention(CSA2Attention):
             "kv_a_layernorm": "kv_norm",
             "o_b_proj": "wo_b",
         }
-        for key, value in weights[0].items():
+        for key, value in raw.items():
             if key == "o_a_proj":
                 key = "wo_a.weight"
             elif key.startswith("o_a_proj."):
@@ -287,16 +339,41 @@ class DeepseekV41Attention(CSA2Attention):
             for name, _ in self.named_parameters()
             if not name.endswith("weight_scale")
         }
+        native = getattr(self, "projection_quantization", "bf16") == "mxfp8"
+        native_scale_weights = {
+            "wq_a.weight",
+            "wq_b.weight",
+            "wkv.weight",
+            "indexer.wq_b.weight",
+            "wo_b.weight",
+            "wo_a.weight",
+        }
         scales = {
             key.removesuffix("weight") + "weight_scale_inv"
             for key in expected
             if key.endswith("weight")
-            and key in renamed
-            and renamed[key].dtype == torch.float8_e4m3fn
+            and (
+                (native and key in native_scale_weights)
+                or (key in renamed and renamed[key].dtype == torch.float8_e4m3fn)
+            )
         }
+        return renamed, expected, scales
+
+    def missing_checkpoint_keys(self, raw: Dict[str, Any]) -> list[str]:
+        renamed, expected, scales = self._rename_and_validate_weights(raw)
+        return sorted((expected | scales) - set(renamed))
+
+    def load_weights(self, weights):
+        """Load one complete attention subtree with exact key coverage."""
+        if len(weights) != 1:
+            raise ValueError("CSA2 attention expects one checkpoint weight dictionary")
+        renamed, expected, scales = self._rename_and_validate_weights(weights[0])
         extras = set(renamed) - expected - scales
         if extras:
             raise ValueError(f"CSA2 attention weights have no consumer: {sorted(extras)}")
+        missing = sorted((expected | scales) - set(renamed))
+        if missing:
+            raise ValueError(f"CSA2 attention weights are missing required keys: {missing}")
         self.load_hf_weights(renamed)
         self._checkpoint_loaded_keys = frozenset(weights[0])
 
@@ -329,6 +406,12 @@ _ENGRAM_CONTEXT_SCHEDULE = {1: (0, None), 14: (6, 32)}
 _ENGRAM_PRECOMPUTE_MAX_ROWS = 64
 # Batches with fewer tokens on the busiest rank, decode included, keep the model-stream path.
 _ENGRAM_CONTEXT_MIN_TOKENS = 256
+# MoE calls of up to this many rows (decode sizes, where the 8-row FC2 cubin tiles run in rounds) take the CuTe DSL
+# FC2 (MoEDecodeOptions.cute_fc2_rows).
+_MOE_CUTE_FC2_ROWS = 16
+# On SM103, native low-M tcgen05 FC1/FC2 kernels serve un-finalized attention-TP MoE calls up to this many rows
+# (MoEDecodeOptions.sm103_lowm_moe_rows).
+_MOE_SM103_LOWM_ROWS = 48
 
 
 @dataclass(frozen=True)
@@ -347,6 +430,127 @@ class _EngramKvShard:
 
     def __init__(self, shard: torch.Tensor) -> None:
         self.shard = shard
+
+
+# Row counts up to which the initial one-hot ``pre`` mix is a kept, read-only buffer.
+_STATIC_PRE_MIX_MAX_ROWS = 64
+# SM107 pairs the small TP8 WKV projections and gathers on the consuming stream.
+_SM107_ENGRAM_PAIR_MAX_ROWS = 8
+# Grid cap of the Engram-stream WKV pair gather, which spins beside layer 0: that layer's all-reduce
+# boundaries (and resident PDL dependents) need free SMs on every rank, or ranks deadlock.
+_ENGRAM_WKV_GATHER_SIDE_MAX_PROGRAMS = 16
+
+
+class _EngramKvPair:
+    """Two Engram layers' WKV shards ``[rows, out / tp]``, gathered once for both consumers."""
+
+    __slots__ = ("gathered", "event", "_pending")
+
+    def __init__(
+        self,
+        gathered: tuple[torch.Tensor, torch.Tensor] | None,
+        event: torch.cuda.Event,
+        pending: Optional[tuple["LowLatencyAllGather", tuple[torch.Tensor, torch.Tensor]]] = None,
+    ) -> None:
+        self.gathered = gathered
+        self.event: torch.cuda.Event | None = event
+        self._pending = pending
+
+    @classmethod
+    def on_first_use(
+        cls,
+        gather: "LowLatencyAllGather",
+        shards: tuple[torch.Tensor, torch.Tensor],
+        ready: torch.cuda.Event,
+    ) -> "_EngramKvPair":
+        """Defer the gather until the consuming stream joins both projections."""
+        return cls(None, ready, (gather, shards))
+
+    @classmethod
+    def launch_on(
+        cls,
+        gather: "LowLatencyAllGather",
+        shards: tuple[torch.Tensor, torch.Tensor],
+        stream: torch.cuda.Stream,
+        event: torch.cuda.Event,
+    ) -> "_EngramKvPair":
+        """Gather the pair on ``stream``, behind both projections already queued there."""
+        # Every rank orders its gathers alike: the lookup pair feeds the projections, and the next
+        # forward's lookup gather waits for lookups queued behind this one.
+        caller = torch.cuda.current_stream()
+        programs = gather.pair_programs(*shards, max_programs=_ENGRAM_WKV_GATHER_SIDE_MAX_PROGRAMS)
+        with torch.cuda.stream(stream):
+            gathered = gather.gather_pair(*shards, max_programs=programs)
+            if gathered is None:
+                raise RuntimeError(
+                    "Engram WKV shard pair is not supported by the peer-memory gather"
+                )
+            event.record()
+        for out in gathered:
+            out.record_stream(caller)
+        return cls(gathered, event)
+
+    def take(self, index: int) -> torch.Tensor:
+        """Layer ``index``'s gathered ``[rows, out]``, on the current stream."""
+        if self.event is not None:
+            # The first reader joins; later readers run after it on the same stream.
+            torch.cuda.current_stream().wait_event(self.event)
+            self.event = None
+        if self._pending is not None:
+            gather, shards = self._pending
+            # The shards were allocated on the projection stream. This stream owns their
+            # final read, including when the pair has crossed a prologue stream.
+            consumer = torch.cuda.current_stream()
+            for shard in shards:
+                shard.record_stream(consumer)
+            self.gathered = gather.gather_pair(*shards)
+            self._pending = None
+        if self.gathered is None:
+            raise RuntimeError("Engram WKV shard pair is not supported by the peer-memory gather")
+        return self.gathered[index]
+
+
+class _EngramKvPairShard:
+    """One layer's entry of an ``_EngramKvPair`` in the forward's precomputed-kv dict."""
+
+    __slots__ = ("pair", "index")
+
+    def __init__(self, pair: _EngramKvPair, index: int) -> None:
+        self.pair = pair
+        self.index = index
+
+
+class _PrologueFork:
+    """A captured decode step's embedding and stacked residual, launched on the prologue stream from
+    the step's mark (``DeepseekV41Model.mark_prologue_start``), beside the input corrections."""
+
+    __slots__ = ("inputs_embeds", "_residual", "_done", "_model")
+
+    def __init__(self, model: "DeepseekV41Model", input_ids: torch.Tensor) -> None:
+        self._model = model
+        stream = model._prologue_stream
+        stream.wait_event(model._prologue_start)
+        with torch.cuda.stream(stream):
+            self.inputs_embeds = model.embed_tokens(input_ids)
+            self._residual = torch.stack([self.inputs_embeds] * model.hc_mult, dim=1)
+            self._done = torch.cuda.Event()
+            self._done.record()
+
+    def join(self, engram_embeddings: dict | None) -> torch.Tensor:
+        """The stacked residual, once the current stream waits for it."""
+        if self._done is not None:
+            caller = torch.cuda.current_stream()
+            caller.wait_event(self._done)
+            self._done = None
+            for tensor in (self.inputs_embeds, self._residual):
+                tensor.record_stream(caller)
+            # The join's edges must land on a plain launch: a PDL kernel would make them programmatic.
+            if (
+                engram_embeddings is None
+                or self._model._engram_lookup_pair(0, engram_embeddings)[1] is None
+            ):
+                self._residual.new_zeros(1)
+        return self._residual
 
 
 def _wkv_shard_projection(proj: EngramFp8Projection, rank: int, tp: int) -> EngramFp8Projection:
@@ -434,7 +638,8 @@ def _engram_table_share_key(checkpoint_dir: Optional[str], layer_id: int) -> Opt
 
 
 class DeepseekV41Engram(Engram):
-    """Pinned-CPU FP8 lookup, keys-first WKV and FP32 gating, without convolution.
+    """Pinned-CPU FP8 or MXFP4 (``table_mxfp4``) lookup, keys-first WKV and FP32 gating, without
+    convolution.
 
     WKV splits as ``[hc_mult * dim, dim] -> (keys, value)``. Table scales are
     UE8M0 per 32 values; the gate and residual update cast only at the output.
@@ -452,6 +657,7 @@ class DeepseekV41Engram(Engram):
         fp8_block_size: int = 32,
         allreduce_strategy: AllReduceStrategy = AllReduceStrategy.AUTO,
         table_share_key: Optional[str] = None,
+        table_mxfp4: bool = False,
     ):
         # The base constructor calls _make_multi_head_embedding with these fields.
         self.mapping = mapping
@@ -464,6 +670,7 @@ class DeepseekV41Engram(Engram):
         # Ranks [exchange_start, exchange_start + exchange_size) hold all heads and swap token rows.
         self.exchange_start, self.exchange_size = 0, self.tp_size
         self.table_share_key = table_share_key
+        self.table_mxfp4 = table_mxfp4
 
         super().__init__(
             layer_id=layer_id,
@@ -501,9 +708,19 @@ class DeepseekV41Engram(Engram):
 
     @torch.no_grad()
     def cache_derived_state(self) -> None:
-        self._gate_norm_product = (
-            self.query_norm_weight.float() * self.key_norm_weight.float()
-        ).contiguous()
+        if self.query_norm_weight.is_meta or self.key_norm_weight.is_meta:
+            return
+        product = self.query_norm_weight.float() * self.key_norm_weight.float()
+        existing = self._gate_norm_product
+        if (
+            existing is not None
+            and existing.shape == product.shape
+            and existing.dtype == product.dtype
+            and existing.device == product.device
+        ):
+            existing.copy_(product)
+        else:
+            self._gate_norm_product = product.contiguous()
 
     def post_load_weights(self) -> None:
         self.cache_derived_state()
@@ -538,7 +755,7 @@ class DeepseekV41Engram(Engram):
         return super()._load_from_state_dict(*args, **kwargs)
 
     def _make_multi_head_embedding(self, list_of_N: List[int], D: int) -> nn.Module:
-        """Shard the FP8 table without changing hash indices or checkpoint keys.
+        """Shard the FP8 or MXFP4 table without changing hash indices or checkpoint keys.
 
         Head count and TP size select the cut; table shards stay in pinned CPU memory.
         """
@@ -558,6 +775,7 @@ class DeepseekV41Engram(Engram):
             tp_size=self.exchange_size,
             tp_rank=self.tp_rank - self.exchange_start,
             share_key=self.table_share_key,
+            mxfp4=self.table_mxfp4,
         )
 
     def _exchange_ranks(self) -> list[int]:
@@ -659,6 +877,7 @@ class DeepseekV41Engram(Engram):
         dtype: Optional[torch.dtype] = None,
         *,
         all_rank_num_tokens: list[int] | None = None,
+        after: torch.cuda.Event | None = None,
     ) -> torch.Tensor | _AttentionDPEngramEmbeddings:
         """Launch the local lookup; leave its TP collective on the model stream.
 
@@ -669,12 +888,13 @@ class DeepseekV41Engram(Engram):
         The collective stays on the model stream because it shares communicator
         ordering and all-reduce workspaces with attention and MoE.
 
-        Attention DP gathers token rows before lookup and retains the local span.
+        Attention DP gathers token rows before lookup and retains the local span. With ``after``
+        the lookup waits only for that event instead of the caller's work so far.
         """
         hash_indices, local_start, local_num_tokens, group_num_tokens = self._gather_hash_indices(
             hash_indices, all_rank_num_tokens
         )
-        embeddings = self._lookup_embeddings(hash_indices, dtype)
+        embeddings = self._lookup_embeddings(hash_indices, dtype, after)
         if self.enable_attention_dp:
             return _AttentionDPEngramEmbeddings(
                 embeddings, local_start, local_num_tokens, group_num_tokens
@@ -760,7 +980,10 @@ class DeepseekV41Engram(Engram):
         return _PrecomputedEngramKV(kv)
 
     def _lookup_embeddings(
-        self, hash_indices: torch.Tensor, dtype: torch.dtype | None
+        self,
+        hash_indices: torch.Tensor,
+        dtype: torch.dtype | None,
+        after: torch.cuda.Event | None = None,
     ) -> torch.Tensor:
         if self.stream is None:
             embeddings = self.multi_head_embedding(hash_indices)
@@ -769,7 +992,10 @@ class DeepseekV41Engram(Engram):
 
         # Stream waits order work; record_stream also prevents allocator reuse.
         caller_stream = torch.cuda.current_stream()
-        self.stream.wait_stream(caller_stream)
+        if after is None:
+            self.stream.wait_stream(caller_stream)
+        else:
+            self.stream.wait_event(after)
         hash_indices.record_stream(self.stream)
         with torch.cuda.stream(self.stream):
             # Leave SM capacity for concurrent model work.
@@ -793,7 +1019,12 @@ class DeepseekV41Engram(Engram):
         caller_stream = torch.cuda.current_stream()
         caller_stream.wait_event(self.sync_event)
         # TP collectives share communicator ordering with attention and MoE.
-        embeddings = self._combine_embeddings(embeddings)
+        return self.project_combined(self._combine_embeddings(embeddings))
+
+    def project_combined(self, embeddings: torch.Tensor) -> torch.Tensor | _EngramKvShard:
+        """Launch the WKV projection of combined lookups ``[rows, H * D]`` on the Engram stream
+        after the caller's work so far; ``sync_event`` marks the result (as ``precompute_kv``)."""
+        caller_stream = torch.cuda.current_stream()
         projection, sharded = self._kv_projection_for(embeddings.shape[0])
         self.stream.wait_stream(caller_stream)
         embeddings.record_stream(self.stream)
@@ -815,7 +1046,7 @@ class DeepseekV41Engram(Engram):
         *,
         add_residual: bool = False,
         token_mask: Optional[torch.Tensor] = None,
-        precomputed_kv: torch.Tensor | _EngramKvShard | None = None,
+        precomputed_kv: torch.Tensor | _EngramKvShard | _EngramKvPairShard | None = None,
         out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Recombine lookup shards, project WKV, then run the fused FP32 gate.
@@ -823,8 +1054,8 @@ class DeepseekV41Engram(Engram):
         ``add_residual=True`` preserves the reference's single cast after the
         FP32 residual addition. The default returns a delta for standalone users.
         A supplied ``precomputed_kv`` must be ready on the caller's stream (a WKV shard is
-        gathered here, on the caller's stream); the gate writes into ``out`` (which may be
-        ``hidden_states``) when it fits.
+        gathered here, on the caller's stream; a shard pair's first reader waits for its gather);
+        the gate writes into ``out`` (which may be ``hidden_states``) when it fits.
         """
         if use_cache or conv_state is not None:
             raise ValueError(
@@ -853,6 +1084,8 @@ class DeepseekV41Engram(Engram):
         elif isinstance(precomputed_kv, _EngramKvShard):
             # precompute_kv shards only what the gather takes; every rank gathers the same shape.
             kv = self._ll_allgather.gather(precomputed_kv.shard)
+        elif isinstance(precomputed_kv, _EngramKvPairShard):
+            kv = precomputed_kv.pair.take(precomputed_kv.index)
         else:
             kv = precomputed_kv
             if hidden_states.shape[0] == 0:
@@ -931,8 +1164,12 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
         )
 
     def _make_engram(self, layer_idx: int, engram_config, vocab_sizes_flat, stream):
-        checkpoint_dir = self.model_config.pretrained_config.name_or_path
+        pretrained = self.model_config.pretrained_config
+        checkpoint_dir = pretrained.name_or_path
         share_key = _engram_table_share_key(checkpoint_dir, layer_idx)
+        # The checkpoint loader reads the same quantization_config to check the table's layout.
+        text = getattr(pretrained, "text_config", pretrained)
+        quantization_config = getattr(text, "quantization_config", None)
         return DeepseekV41Engram(
             layer_id=layer_idx,
             config=engram_config,
@@ -941,6 +1178,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             mapping=self.mapping,
             allreduce_strategy=self.model_config.allreduce_strategy,
             table_share_key=share_key,
+            table_mxfp4=engram_table_is_mxfp4(quantization_config, layer_idx),
         )
 
     def __init__(self, *args, **kwargs):
@@ -960,6 +1198,10 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
         # whose fused lagged entry (mHC.fused_hc_lagged) absorbs it. Set by
         # DeepseekV41ForCausalLM.post_load_weights once the neighbours are known.
         self._v41_defer_post_mapping = False
+        # Whether the immediate consumer of this layer's deferred MoE output can fold a
+        # lossless MoeCombinePlane / MoeSharedAdd directly into its split boundary.
+        self._v41_next_consumes_folded_moe = False
+        self._v41_is_last_layer = False
         # Whether the FFN boundary also writes the NVFP4 input of the routed experts; set by
         # DeepseekV41ForCausalLM.post_load_weights once the MoE backend is built.
         self._moe_nvfp4_input = False
@@ -1010,18 +1252,64 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
         eager_on_graph(apply)(residual)
         return residual
 
-    def _mhc_split(self, num_tokens: int) -> bool:
-        """Split this layer's boundaries: decode-sized rows under CUDA-graph multi-stream.
+    def _can_skip_attn_bf16(self, attn_metadata, kwargs: dict) -> bool:
+        """Whether SWA/REUSE attention consumes only ``hidden_states_mxfp8`` (safe to omit BF16)."""
+        return (
+            getattr(attn_metadata, "num_ctx_tokens", None) == 0
+            and kwargs.get("row_split") is None
+            and kwargs.get("live_rows") is None
+            and not is_in_breakable_cuda_graph()
+            and self.self_attn.layer.mode in (CSA2Mode.SWA, CSA2Mode.REUSE)
+        )
+
+    def _mhc_split(
+        self,
+        num_tokens: int,
+        post_update: bool = True,
+        coefficients: bool = True,
+        ffn: bool = False,
+    ) -> bool:
+        """Split a boundary of this layer: decode-sized rows under CUDA-graph multi-stream.
 
         The critical half then runs in one launch and the coefficients overlap the sublayer on
         the coefficient stream; without multi-stream they would serialize, and the fused
-        boundary is faster.
+        boundary is faster. Attention entries with a post update keep ``mega_mhc`` from 1024 rows
+        (see ``split_max_tokens``): their coefficient kernel would hold SMs the query projection
+        needs. Above ``LOWM_MAX_TOKENS`` rows the coefficients need the CuTe DSL coefficient
+        kernel of the boundary's module; above ``MMA_SYNC_MAX_TOKENS`` rows the boundary must not
+        all-reduce the sublayer output itself.
         """
         return (
             self._mhc_coeff_stream is not None
             and do_multi_stream()
-            and mhc_split_enabled(num_tokens, self.hidden_size, self.hc_attn.mult)
+            and mhc_split_enabled(
+                num_tokens,
+                self.hidden_size,
+                self.hc_attn.mult,
+                post_update and coefficients and not ffn,
+            )
+            and (
+                not coefficients
+                or num_tokens <= LOWM_MAX_TOKENS
+                or (self.hc_ffn if ffn else self.hc_attn).coefficient_kernel_ready(num_tokens)
+            )
+            and (num_tokens <= MMA_SYNC_MAX_TOKENS or self._mhc_fused_allreduce() is None)
         )
+
+    def _capture_pass_rows(self, residual: torch.Tensor, live: PassRows) -> None:
+        """Capture live decoder rows into this forward's speculative buffer."""
+
+        def capture(states: torch.Tensor) -> None:
+            metadata = live.spec_metadata
+            if not live.rows or metadata is None:
+                return
+            metadata.maybe_capture_hidden_states(
+                self.layer_idx,
+                states[: live.rows].reshape(live.rows, -1),
+                row_indices=live.attn_metadata.csa2_replay_query_rows,
+            )
+
+        eager_on_graph(capture)(residual)
 
     def _mhc_fused_allreduce(self):
         """Workspace for split boundaries that all-reduce the sublayer output in their own launch.
@@ -1036,6 +1324,17 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             )
             self._mhc_lamport_resolved = True
         return self._mhc_lamport
+
+    def _ob_weights(self) -> tuple:
+        """The MXFP8 o_b projection's weight and swizzled scales, as the attention's GEMM reads them."""
+        linear = self.self_attn.o_b_proj
+        if linear.weight.dtype != torch.float8_e4m3fn:
+            return ()
+        return tuple(
+            t
+            for t in (linear.weight, linear.weight_scale)
+            if t.is_contiguous() and t.data_ptr() % 16 == 0 and t.nbytes % 16 == 0
+        )
 
     def _moe_supports_unfinalized(self) -> bool:
         """Whether the routed experts can hand back their rows before the top-k combine."""
@@ -1069,6 +1368,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
         precomputed_engram_kv: torch.Tensor | None = None,
         after_attention_callback: Callable[[], None] | None = None,
         unrouted_rows: torch.Tensor | None = None,
+        capture_rows: PassRows | None = None,
         **kwargs,
     ) -> HCState:
         """Run Engram, attention and MoE with lagged mHC coefficients.
@@ -1152,22 +1452,30 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
         # (mHC.fused_hc_lagged / pre_mapping_lagged). Decode-sized rows under multi-stream split
         # it: post update + collapse + RMSNorm in one launch, the coefficients on the coefficient
         # stream until the next boundary (mHC.split_hc_lagged).
-        split = self._mhc_split(residual.shape[0])
+        split = self._mhc_split(residual.shape[0], post_update=deferred)
+        ffn_split = self._mhc_split(residual.shape[0], ffn=True)
         # Split boundaries can also all-reduce the sublayer output in their own launch.
         lamport = self._mhc_fused_allreduce() if split else None
         attn_coeff_event = None
         # The entry boundary (split or single-pass) also emits the MXFP8 input of the fused
         # query/SWA projection.
         layer_input_mxfp8 = None
+        skip_bf16 = False
         if split:
             entry_allreduce = None
             x_prev = None
             if deferred:
                 if lamport is not None and hc_state.x_prev_allreduce is not None:
                     x_prev, entry_allreduce = hc_state.x_prev, lamport
+                elif (
+                    isinstance(hc_state.x_prev, (MoeCombinePlane, MoeSharedAdd))
+                    and hc_state.x_prev_allreduce is None
+                ):
+                    x_prev = hc_state.x_prev
                 else:
                     x_prev = hc_state.reduced_x_prev()
             mxfp8 = self.self_attn.takes_mxfp8_input_for(residual.shape[0])
+            skip_bf16 = mxfp8 and self._can_skip_attn_bf16(attn_metadata, kwargs)
             boundary = self.hc_attn.split_hc_lagged(
                 x_prev,
                 residual,
@@ -1180,14 +1488,31 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 events=self._mhc_attn_events,
                 allreduce=entry_allreduce,
                 mxfp8=mxfp8,
+                skip_bf16=skip_bf16,
+                # The split FFN boundary reads these coefficients after its dependency wait.
+                coefficients_release_after_wait=ffn_split,
+                # The attention's o_b projection then reads its weights from L2.
+                l2_prefetch=self._ob_weights() if entry_allreduce is not None else (),
             )
             residual, attn_pre, post_mix, comb_mix, layer_input, attn_coeff_event = boundary[:6]
             if mxfp8:
                 layer_input_mxfp8 = MxFp8QuantizedTensor(*boundary[6], is_sf_swizzled=True)
+            del boundary
         elif deferred:
             # Previous layer's post update + this boundary in one fused pair; `residual`
             # becomes the materialized stream that this layer's post_mapping needs.
             mxfp8 = self.self_attn.takes_mxfp8_input_for(residual.shape[0])
+            skip_bf16 = mxfp8 and self._can_skip_attn_bf16(attn_metadata, kwargs)
+            # The context indexer and compressor can still read the normalized BF16 rows.
+            prefill_mxfp8 = (
+                not mxfp8
+                and attn_metadata.num_ctx_tokens == residual.shape[0]
+                and kwargs.get("row_split") is None
+                and kwargs.get("live_rows") is None
+                and not is_in_breakable_cuda_graph()
+                and self.self_attn.takes_mxfp8_prefill_input(residual)
+            )
+            mxfp8 = mxfp8 or prefill_mxfp8
             boundary = self.hc_attn.fused_hc_lagged(
                 hc_state.reduced_x_prev(),
                 residual,
@@ -1197,10 +1522,15 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 norm_weight=self.input_layernorm.weight,
                 norm_eps=self.input_layernorm.variance_epsilon,
                 mxfp8=mxfp8,
+                skip_bf16=skip_bf16,
             )
             residual, attn_pre, post_mix, comb_mix, layer_input = boundary[:5]
             if mxfp8 and boundary[5] is not None:
-                layer_input_mxfp8 = MxFp8QuantizedTensor(*boundary[5], is_sf_swizzled=True)
+                if prefill_mxfp8:
+                    layer_input_mxfp8 = MhcPrefillInput(boundary[5])
+                else:
+                    layer_input_mxfp8 = MxFp8QuantizedTensor(*boundary[5], is_sf_swizzled=True)
+            del boundary
         else:
             attn_pre, post_mix, comb_mix, layer_input = self.hc_attn.pre_mapping_lagged(
                 residual,
@@ -1208,8 +1538,15 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 norm_weight=self.input_layernorm.weight,
                 norm_eps=self.input_layernorm.variance_epsilon,
             )
+        if skip_bf16:
+            assert attn_metadata.num_ctx_tokens == 0, (
+                "skip_bf16 passes a stale BF16 layer_input and is only safe when "
+                "attn_metadata.num_ctx_tokens == 0"
+            )
         capture_done = None
-        if dspark_capture:
+        if capture_rows is not None:
+            self._capture_pass_rows(residual, capture_rows)
+        elif dspark_capture:
             # Capture the post-Engram entry state, not V4's post-MoE state, beside the attention.
             # DSpark averages the mult axis of the flat [N, mult * hidden] stream.
             capture_done = cast("DSparkSpecMetadata", spec_metadata).capture_on_side_stream(
@@ -1222,14 +1559,17 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             hidden_states=layer_input,
             attn_metadata=attn_metadata,
             hidden_states_mxfp8=layer_input_mxfp8,
-            # The split boundary's critical half prefetches its residual before its PDL wait,
-            # so the all-reduce may let it launch at its start.
+            # The split FFN boundary loads its constant inputs, and after a split entry also
+            # its residual, before its PDL wait, so the all-reduce may release it once its own
+            # wait returns.
             all_reduce_params=AllReduceParams(
                 enable_allreduce=not self.disable_attn_allreduce and lamport is None,
-                trigger_completion_at_end=not split,
+                trigger_completion_at_end=not ffn_split,
             ),
             **kwargs,
         )
+        # Release the entry activations before allocating the FFN workspace.
+        del layer_input_mxfp8, layer_input
         if after_attention_callback is not None:
             after_attention_callback()
         if capture_done is not None:
@@ -1239,9 +1579,9 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
         nvfp4_scale = (
             self.mlp.experts.backend.fc31_input_scale.view(1) if self._moe_nvfp4_input else None
         )
-        if split:
-            if attn_coeff_event is not None:
-                torch.cuda.current_stream().wait_event(attn_coeff_event)
+        if attn_coeff_event is not None:
+            torch.cuda.current_stream().wait_event(attn_coeff_event)
+        if ffn_split:
             residual, ffn_pre, post_mix, comb_mix, layer_input, ffn_coeff_event = (
                 self.hc_ffn.split_hc_lagged(
                     x_attn,
@@ -1255,6 +1595,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                     events=self._mhc_ffn_events,
                     allreduce=lamport,
                     nvfp4_scale=nvfp4_scale,
+                    residual_after_wait=attn_coeff_event is None,
                 )
             )
         else:
@@ -1269,9 +1610,11 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 nvfp4_scale=nvfp4_scale,
                 fp8_1x128=self._shared_fp8_1x128,
             )
-        # The next layer's split entry prefetches like the FFN boundary above, or all-reduces
-        # the MoE output itself.
-        trigger_allreduce_at_end = not (split and self._v41_defer_post_mapping)
+        # The next layer's split entry loads its residual before its PDL wait, or all-reduces the
+        # MoE output itself.
+        trigger_allreduce_at_end = not (
+            self._mhc_split(residual.shape[0]) and self._v41_defer_post_mapping
+        )
         moe_allreduce = getattr(self.mlp, "allreduce", None)
         moe_partial = (
             lamport is not None and self._v41_defer_post_mapping and moe_allreduce is not None
@@ -1285,6 +1628,20 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             and not spec_metadata.spec_dec_mode.is_dspark()
         )
         moe_unfinalized = moe_partial and self._moe_supports_unfinalized() and not materializes_next
+        final_close_blocked = (
+            self._v41_is_last_layer
+            and spec_metadata is not None
+            and spec_metadata.is_layer_capture(-1)
+        )
+        defer_moe_fold = (
+            self._v41_defer_post_mapping
+            and self._v41_next_consumes_folded_moe
+            and moe_allreduce is None
+            and not moe_partial
+            and not materializes_next
+            and not final_close_blocked
+            and self._mhc_split(residual.shape[0])
+        )
         x_ffn = self.forward_MoE(
             hidden_states=layer_input,
             attn_metadata=attn_metadata,
@@ -1295,6 +1652,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             skip_allreduce=moe_partial,
             trigger_allreduce_at_end=trigger_allreduce_at_end,
             unfinalized=moe_unfinalized,
+            defer_moe_fold=defer_moe_fold,
             **({"image_mask": image_mask} if image_mask is not None else {}),
         )
         if moe_unfinalized:
@@ -1351,6 +1709,7 @@ class DeepseekV41Model(DeepseekV4Model):
     decoder_layer_cls = DeepseekV41DecoderLayer
     uses_hc_head = False
     splits_mhc_boundaries = True
+    _mhc_graph_rows = 0
     # Whether this forward may / did close the stream with the fused boundary.
     _final_close_allowed = False
     _final_close_fused = False
@@ -1365,14 +1724,48 @@ class DeepseekV41Model(DeepseekV4Model):
     # Models built without __init__ (test stubs) run both bounded-replay passes eagerly.
     _decoder_pass_graph: DecoderPassGraph | None = None
     _encoder_pass_graph: EncoderPassGraph | None = None
+    _pass_capture_layer_ids: frozenset[int] = frozenset()
     # This forward's Engram context-overlap decision, taken at its entry.
     _engram_overlap_decision: bool | None = None
     # Models built without __init__ (test stubs) do not overlap the Engram context work.
     _engram_context_overlap = False
     _engram_projection_layers: dict[int, int] = {}
+    _engram_wkv_gather_event: torch.cuda.Event | None = None
+    _engram_pair_on_consumer = False
+    # A captured decode step's mark (``mark_prologue_start``); its Engram lookups and the
+    # ``_PrologueFork`` on ``_prologue_stream`` wait only for it.
+    _prologue_event: torch.cuda.Event | None = None
+    _prologue_pending = False
+    _prologue_start: torch.cuda.Event | None = None
+    _prologue_stream: torch.cuda.Stream | None = None
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig], *args, **kwargs):
+        # Its NVFP4 MoEs run the FC2 of small un-finalized calls as the CuTe DSL kernel and route decode
+        # steps in one cluster.
+        mapping = model_config.mapping
+        sm107_moe = (
+            mapping.tp_size == 8
+            and mapping.moe_tp_size == 4
+            and mapping.moe_ep_size == 2
+            and not mapping.enable_attention_dp
+        )
+        model_config.extra_attrs[MOE_DECODE_OPTIONS] = replace(
+            MoEDecodeOptions.of(model_config.extra_attrs),
+            cute_fc2_rows=0 if get_sm_version() == 107 and not sm107_moe else _MOE_CUTE_FC2_ROWS,
+            one_cluster_route=True,
+            sm103_lowm_moe_rows=_MOE_SM103_LOWM_ROWS,
+            sm103_lowm_route_quant=True,
+            sm103_fast_shared_fc1=True,
+        )
+        # Batch-1 attention-TP workers split each MoE call's experts over the two EP ranks.
+        model_config.extra_attrs["moe_dynamic_ep"] = True
+        # The router logits come as K-chunk partials from 12 rows per rank (SM100/SM103).
+        model_config.extra_attrs["moe_router_partials_small_m"] = True
         super().__init__(model_config, *args, **kwargs)
+        if model_config.use_cuda_graph:
+            spec = model_config.spec_config
+            tokens = spec.tokens_per_gen_step if spec is not None else 1
+            self._mhc_graph_rows = max(model_config.cuda_graph_batch_sizes, default=0) * tokens
         self._decoder_replay_observed = False
         self._decoder_replay_reuse_warning_emitted = False
         self.ced_kv_precompute = False
@@ -1386,12 +1779,17 @@ class DeepseekV41Model(DeepseekV4Model):
         )
         # The CSA2 cache manager and its estimator follow this decision.
         model_config.extra_attrs["csa2_encoder_replay"] = self.encoder_replay_enabled
-        mapping = model_config.mapping
-        # Measured on GB300 with head-sharded host tables (TP4 and TP8, up to 64 rows).
+        # Model-loop index -> Engram layers whose WKV projections it launches early, measured with
+        # head-sharded host tables (TP4 and TP8, up to 64 rows). The paired schedule launches
+        # both projections at index 0 after one gather of the lookups. Other Engram layer sets
+        # issue peer-memory gathers in layer order on every rank.
+        capability = torch.cuda.get_device_capability() if torch.cuda.is_available() else None
+        self._engram_pair_on_consumer = capability == (10, 7) and mapping.tp_size == 8
+        pair = capability == (10, 3) or self._engram_pair_on_consumer
         self._engram_projection_schedule = (
-            {0: 1, 2: 14}
-            if torch.cuda.is_available()
-            and torch.cuda.get_device_capability() == (10, 3)
+            ({0: (1, 14)} if pair else {0: (1,), 2: (14,)})
+            if capability in ((10, 3), (10, 7))
+            and tuple(getattr(self, "engram_layer_ids", None) or ()) == (1, 14)
             and mapping.tp_size in (4, 8)
             and not mapping.has_pp()
             and mapping.cp_size == 1
@@ -1399,6 +1797,11 @@ class DeepseekV41Model(DeepseekV4Model):
             and model_config.pretrained_config.hidden_size == 5120
             else {}
         )
+        if self.use_engram and self._engram_projection_schedule and is_blackwell_datacenter():
+            # The model stream joins this stream before layer 0: it runs at the decode priority.
+            self._prologue_stream = torch.cuda.Stream(
+                priority=decode_stream_priority(model_config.max_num_tokens)
+            )
         self._engram_context_overlap = self._supports_engram_context_overlap(model_config)
         schedule = _ENGRAM_CONTEXT_SCHEDULE if self._engram_context_overlap else {}
         layers = list(schedule)
@@ -1420,6 +1823,12 @@ class DeepseekV41Model(DeepseekV4Model):
         self.disagg_context_only = disagg_context_decoder_skipping_enabled(
             bounded_replay_on_generation
         )
+        spec = getattr(model_config, "spec_config", None)
+        if (
+            self.disagg_context_only
+            and getattr(getattr(spec, "spec_dec_mode", None), "is_dspark", lambda: False)()
+        ):
+            raise ValueError("Remote-tail context workers must disable DSpark")
         if self.disagg_context_only and not self.disagg_remote_tail_replay:
             raise ValueError(
                 "Context decoder skipping requires a supported remote-tail replay boundary"
@@ -1445,17 +1854,27 @@ class DeepseekV41Model(DeepseekV4Model):
         # With breakable prefill CUDA graphs, attention DP replays the decoder pass from its
         # own graphs. Everything that could decline a forward is fixed here, so every rank
         # takes the same path.
+        capture_layers = () if spec is None else None
+        if (
+            spec is not None
+            and spec.spec_dec_mode.is_dspark()
+            and spec.draft_is_embedded_in_target
+            and spec.target_layer_ids
+            and all(0 <= layer_id < self.num_hidden_layers for layer_id in spec.target_layer_ids)
+        ):
+            capture_layers = tuple(spec.target_layer_ids)
         if (
             model_config.extra_attrs.get("breakable_prefill_cuda_graph", False)
             and mapping.enable_attention_dp
             and self.decoder_replay_split is not None
             and not self.disagg_remote_tail_replay
-            and model_config.spec_config is None
+            and capture_layers is not None
             and all(
                 layer.self_attn.supports_row_split
                 for layer in self.layers[self.decoder_replay_split : self.num_hidden_layers]
             )
         ):
+            self._pass_capture_layer_ids = frozenset(capture_layers)
             pool = PassGraphPool()
             self._decoder_pass_graph = DecoderPassGraph(
                 self._run_decoder_pass, self.decoder_replay_window, pool
@@ -1467,30 +1886,147 @@ class DeepseekV41Model(DeepseekV4Model):
                 routes_padding_nowhere(layer.mlp.experts)
                 for layer in self.layers[: self.decoder_replay_split]
             )
-            self._encoder_pass_graph = EncoderPassGraph(
-                self._run_encoder_pass, max_pad=None if pads_freely else ENCODER_MAX_PAD, pool=pool
-            )
+            if all(layer_id >= self.decoder_replay_split for layer_id in capture_layers):
+                self._encoder_pass_graph = EncoderPassGraph(
+                    self._run_encoder_pass,
+                    max_pad=None if pads_freely else ENCODER_MAX_PAD,
+                    pool=pool,
+                )
+
+    def prewarm_decode_kernels(self, max_num_tokens: int, verify_batches: bool) -> int:
+        """Compile the mHC boundary kernels eager forwards choose by their row count, which a
+        request would otherwise build at the first size that reaches one. ``verify_batches``
+        changes nothing: eager verify batches take the same BF16, non-deferred boundaries."""
+        return sum(
+            hc.prewarm_boundary(max_num_tokens)
+            for layer in self.layers
+            for hc in (getattr(layer, "hc_attn", None), getattr(layer, "hc_ffn", None))
+            if isinstance(hc, mHC)
+        )
 
     def _precompute_engram_kv(
         self, layer_idx: int, embeddings: dict[int, torch.Tensor]
-    ) -> tuple[int, torch.Tensor] | None:
-        target = self._engram_projection_schedule.get(layer_idx)
-        if target is None or target not in embeddings:
-            return None
-        local_embeddings = embeddings[target]
-        engram = self.layers[target].engram
+    ) -> dict[int, object]:
+        targets, gather = self._engram_lookup_pair(layer_idx, embeddings)
+        if gather is not None:
+            return self._precompute_engram_kv_pair(targets, embeddings, gather)
+        return {
+            target: self.layers[target].engram.precompute_kv(embeddings[target])
+            for target in targets
+        }
+
+    def _engram_lookup_pair(
+        self, layer_idx: int, embeddings: dict[int, torch.Tensor]
+    ) -> tuple[list[int], "LowLatencyAllGather | None"]:
+        """The Engram layers whose projections layer ``layer_idx`` launches early, and the
+        peer-memory gather that takes their two lookups in one plain launch, else None."""
+        schedule = self._engram_projection_schedule
+        first_lookup = embeddings.get(1)
         if (
-            not 0 < local_embeddings.shape[0] <= _ENGRAM_PRECOMPUTE_MAX_ROWS
-            or engram.stream is None
-            or not engram.multi_head_embedding.shard_heads
-            or not isinstance(engram.kv_proj, EngramFp8Projection)
+            schedule
+            and self._engram_pair_on_consumer
+            and first_lookup is not None
+            and first_lookup.shape[0] > _SM107_ENGRAM_PAIR_MAX_ROWS
         ):
+            schedule = {0: (1,), 2: (14,)}
+        targets = [
+            target
+            for target in schedule.get(layer_idx, ())
+            if target in embeddings and self._engram_precompute_eligible(target, embeddings[target])
+        ]
+        if len(targets) == 2:
+            first, second = (self.layers[target].engram for target in targets)
+            gather = first._ll_allgather
+            if (
+                gather is not None
+                and second._ll_allgather is gather
+                and gather.supports_pair(embeddings[targets[0]], embeddings[targets[1]])
+            ):
+                return targets, gather
+        return targets, None
+
+    def _engram_precompute_eligible(self, target: int, local_embeddings: torch.Tensor) -> bool:
+        engram = self.layers[target].engram
+        return (
+            0 < local_embeddings.shape[0] <= _ENGRAM_PRECOMPUTE_MAX_ROWS
+            and engram.stream is not None
+            and engram.multi_head_embedding.shard_heads
+            and isinstance(engram.kv_proj, EngramFp8Projection)
+        )
+
+    def _precompute_engram_kv_pair(
+        self,
+        targets: list[int],
+        embeddings: dict[int, torch.Tensor],
+        gather: "LowLatencyAllGather",
+    ) -> dict[int, object]:
+        """Both lookups in one peer-memory gather, both projections on the Engram stream and both
+        WKV shards in one gather where it takes them."""
+        first, second = (self.layers[target].engram for target in targets)
+        lookups = (embeddings[targets[0]], embeddings[targets[1]])
+        caller_stream = torch.cuda.current_stream()
+        for engram in (first, second):
+            caller_stream.wait_event(engram.sync_event)
+        combined = gather.gather_pair(*lookups)
+        kv = [engram.project_combined(c) for engram, c in zip((first, second), combined)]
+        if all(isinstance(entry, _EngramKvShard) for entry in kv):
+            shards = (kv[0].shard, kv[1].shard)
+            # Both projections are queued on the one Engram stream the gather then joins.
+            if gather.supports_pair(*shards) and second.stream is first.stream:
+                if self._engram_pair_on_consumer:
+                    pair = _EngramKvPair.on_first_use(gather, shards, second.sync_event)
+                else:
+                    if self._engram_wkv_gather_event is None:
+                        self._engram_wkv_gather_event = torch.cuda.Event()
+                    pair = _EngramKvPair.launch_on(
+                        gather, shards, first.stream, self._engram_wkv_gather_event
+                    )
+                return {target: _EngramKvPairShard(pair, i) for i, target in enumerate(targets)}
+        return dict(zip(targets, kv))
+
+    def mark_prologue_start(self, attn_metadata) -> None:
+        """Called behind a step's first input correction: under the capture of a decode-only
+        attention-TP step, record where its Engram lookups, embedding and stacked residual start."""
+        # They read only graph inputs (cached hash rows, input ids), written before every replay.
+        self._prologue_pending = False
+        if (
+            self._prologue_stream is not None
+            and attn_metadata is not None
+            and attn_metadata.num_contexts == 0
+            and torch.cuda.is_current_stream_capturing()
+            and not is_in_breakable_cuda_graph()
+        ):
+            if self._prologue_event is None:
+                self._prologue_event = torch.cuda.Event()
+            self._prologue_event.record()
+            self._prologue_pending = True
+
+    def _fork_prologue(self, input_ids: torch.Tensor) -> _PrologueFork | None:
+        if self._prologue_start is None:
             return None
-        return target, engram.precompute_kv(local_embeddings)
+        return _PrologueFork(self, input_ids)
 
     def forward(self, attn_metadata, *args, **kwargs):
         from ..pyexecutor.ced_replay import uses_private_decoder_cache
 
+        # The native tuning pass runs without multi-stream, so it never takes _mhc_split.
+        # One local FFN boundary covers the coefficient shapes shared by all decoder layers.
+        if (
+            self._mhc_graph_rows
+            and not do_multi_stream()
+            and AutoTuner.get().is_tuning_mode
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            for layer in self.layers:
+                if (
+                    isinstance(layer, DeepseekV41DecoderLayer)
+                    and layer._mhc_coeff_stream is not None
+                ):
+                    layer.hc_ffn.tune_split_coefficients(self._mhc_graph_rows)
+                    break
+
+        self._prologue_start = self._prologue_event if self._prologue_pending else None
+        self._prologue_pending = False
         attn_metadata.begin_model_forward()
         spec_metadata = kwargs.get("spec_metadata")
         if isinstance(spec_metadata, DSparkSpecMetadata):
@@ -1535,7 +2071,11 @@ class DeepseekV41Model(DeepseekV4Model):
             self._engram_overlap_decision = self._use_engram_context_overlap(attn_metadata)
         try:
             output = super().forward(attn_metadata, *args, **kwargs)
+            join_swa_refresh = getattr(attn_metadata, "join_swa_refresh_fork", None)
+            if join_swa_refresh is not None:
+                join_swa_refresh()
         finally:
+            self._prologue_start = None
             self._engram_overlap_decision = None
             for engram, stream, event in engram_streams:
                 engram.stream = stream
@@ -1580,6 +2120,7 @@ class DeepseekV41Model(DeepseekV4Model):
             max_seq_len=getattr(attn_metadata.kv_cache_manager, "max_seq_len", None),
             padded_num_tokens=padded_num_tokens,
             **({"token_mask": token_mask[:real_num_tokens]} if token_mask is not None else {}),
+            **({} if refresh else {"graph_shape": getattr(attn_metadata, "is_cuda_graph", False)}),
         )
         if not refresh and self._engram_adp_exchange is not None:
             # The forward's first exchanged lookup sends every layer's rows in one launch.
@@ -1646,7 +2187,10 @@ class DeepseekV41Model(DeepseekV4Model):
             if exchanged is not None:
                 return exchanged
         return engram.precompute(
-            hash_indices, dtype=dtype, all_rank_num_tokens=attn_metadata.all_rank_num_tokens
+            hash_indices,
+            dtype=dtype,
+            all_rank_num_tokens=attn_metadata.all_rank_num_tokens,
+            after=self._prologue_start,
         )
 
     def _precompute_engram_exchange(
@@ -2151,7 +2695,6 @@ class DeepseekV41Model(DeepseekV4Model):
             return super()._run_replayed_layers(
                 start, attn_metadata, position_ids, input_ids, hc_state, **layer_kwargs
             )
-        # No speculative inputs: the graph exists only without speculative decoding.
         return graph.run(
             bucket,
             attn_metadata,
@@ -2159,6 +2702,7 @@ class DeepseekV41Model(DeepseekV4Model):
             position_ids,
             input_ids,
             image_mask=layer_kwargs.get("image_mask"),
+            spec_metadata=layer_kwargs.get("spec_metadata"),
         )
 
     def _run_decoder_pass(
@@ -2181,6 +2725,7 @@ class DeepseekV41Model(DeepseekV4Model):
                 attn_metadata=attn_metadata,
                 input_ids=input_ids,
                 row_split=row_split,
+                capture_rows=row_split if layer.layer_idx in self._pass_capture_layer_ids else None,
                 unrouted_rows=unrouted_rows,
                 **({"image_mask": image_mask} if image_mask is not None else {}),
             )
@@ -2221,10 +2766,20 @@ class DeepseekV41Model(DeepseekV4Model):
         of the streams being identical -- and would diverge the moment engram
         fires on layer 0.
         """
-        pre_mix = hidden_states.new_zeros(
-            (hidden_states.shape[0], self.hc_mult, 1), dtype=torch.float32
-        )
-        pre_mix[:, 0, :] = 1.0
+        rows = hidden_states.shape[0]
+        key = (rows, hidden_states.device)
+        cache = self.__dict__.setdefault("_identity_pre_mixes", {})
+        pre_mix = cache.get(key)
+        if pre_mix is None:
+            pre_mix = hidden_states.new_zeros((rows, self.hc_mult, 1), dtype=torch.float32)
+            pre_mix[:, 0, :] = 1.0
+            # Cached read-only, so a captured decode step launches no kernel for its seed.
+            if (
+                rows <= _STATIC_PRE_MIX_MAX_ROWS
+                and is_blackwell_datacenter()
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                cache[key] = pre_mix
         return HCState.resolved(hidden_states, pre_mix=pre_mix)
 
     def _finalize_hc_state(self, hc_state: HCState) -> torch.Tensor:
@@ -2245,21 +2800,35 @@ class DeepseekV41Model(DeepseekV4Model):
         return mHC.collapse(hc_state.residual, hc_state.pre_mix)
 
     def _fused_final_close(self, hc_state: HCState) -> Optional[torch.Tensor]:
-        """``norm(h)`` from one boundary launch (all-reduce of the last MoE partial, post
+        """``norm(h)`` from one boundary launch (all-reduce of the last MoE partial under TP, post
         update, collapse with the last ``pre``, final RMSNorm), or None where it does not apply:
-        the forward reads the un-normalized final state (``_final_close_allowed``), or the last
-        layer left no partial for an in-boundary all-reduce."""
-        if (
-            not self._final_close_allowed
-            or not hc_state.is_deferred
-            or hc_state.x_prev_allreduce is None
-            or hc_state.pre_mix is None
-        ):
+        the forward reads the un-normalized final state (``_final_close_allowed``), the state is
+        resolved, its rows do not take split boundaries, or a TP layer left no partial for an
+        in-boundary all-reduce."""
+        if not self._final_close_allowed or not hc_state.is_deferred or hc_state.pre_mix is None:
             return None
         rows = hc_state.residual.shape[0]
         last = self.layers[self.num_hidden_layers - 1]
-        if not last._mhc_split(rows):
+        if not last._mhc_split(rows, coefficients=False):
             return None
+        if hc_state.x_prev_allreduce is None:
+            if not self.model_config.mapping.enable_attention_dp:
+                return None
+            # Attention DP leaves no partial to all-reduce: the plain critical half closes the state.
+            joined = hc_state.coeff_event is not None
+            hc_state.wait_coefficients()
+            _, normalized = mhc_post_collapse_norm(
+                hc_state.x_prev,
+                hc_state.residual,
+                hc_state.post_mix,
+                hc_state.comb_mix,
+                hc_state.pre_mix,
+                self.norm.weight,
+                self.norm.variance_epsilon,
+                residual_after_wait=not joined,
+            )
+            self._final_close_fused = True
+            return normalized
         allreduce = last._mhc_fused_allreduce()
         if allreduce is None:
             return None
@@ -2418,8 +2987,8 @@ _V41_DROP_KEYS = ("image_start", "image_end", "image_newline")
 # Sub-trees whose `.weight`/`.scale` pair must NOT be dequantized:
 #   - routed experts are packed MXFP4 (int8 pairs + a ue8m0 scale per 32 lanes),
 #     consumed quantized by the MoE backend;
-#   - the engram table is 98 GiB of fp8 and stays fp8, row-sharded
-#     (`ShardedFp8MultiHeadEmbedding` dequantizes per lookup).
+#   - each engram table (98 GB of fp8, or half that as MXFP4) stays quantized and
+#     sharded (`ShardedFp8MultiHeadEmbedding` dequantizes per lookup).
 _V41_NO_DEQUANT = (".ffn.experts.", ".engram.embed.")
 
 _V41_FP8_BLOCK_SIZE = 32
@@ -2722,6 +3291,16 @@ class _V41ForwardedWeights(dict):
         return set(self.forwarded_keys) | self.synthesized_keys
 
 
+def _v41_split_compressor_target(structural: str, targets: set) -> str:
+    """A lone wkv/wgate half of a pooling compressor feeds its fused wkv_gate."""
+    for half in (".wkv.weight", ".wgate.weight"):
+        if structural.endswith(".compressor" + half):
+            fused = structural[: -len(half)] + ".wkv_gate.weight"
+            if fused in targets:
+                return fused
+    return structural
+
+
 def _v41_load_coverage(
     model: nn.Module, keys, *, skip_modules: Sequence[str] = ()
 ) -> Tuple[List[str], List[str]]:
@@ -2761,16 +3340,18 @@ def _v41_load_coverage(
 
     unexpected: List[str] = []
     fed: set = set()
+    structural_keys: set = set()
     for key in keys:
         missing_target = False
         for structural in _v41_structural_targets(key):
+            structural = _v41_split_compressor_target(structural, targets)
+            structural_keys.add(structural)
             owners = enclosing(structural)
             fed.update(owners)
             missing_target |= structural not in targets and not owners
         if missing_target:
             unexpected.append(key)
 
-    structural_keys = {target for key in keys for target in _v41_structural_targets(key)}
     unfed = [
         name
         for name in parameters
@@ -2789,6 +3370,7 @@ def _remap_deepseek_v41_checkpoint_keys(
     quantization_config: Optional[Dict[str, Any]] = None,
     context_only_split: int | None = None,
     context_only_precompute: bool = False,
+    routed_moe_scale_names: Optional[Dict[int, str]] = None,
 ) -> _V41ForwardedWeights:
     """V4.1 checkpoint keys -> model parameter keys, with a census of both.
 
@@ -2933,7 +3515,10 @@ def _remap_deepseek_v41_checkpoint_keys(
 
     return _V41ForwardedWeights(
         _remap_deepseek_v4_checkpoint_keys(
-            pre, num_hidden_layers=num_hidden_layers, kv_lora_rank=kv_lora_rank
+            pre,
+            num_hidden_layers=num_hidden_layers,
+            kv_lora_rank=kv_lora_rank,
+            routed_moe_scale_names=routed_moe_scale_names,
         ),
         census=census,
     )
@@ -3046,7 +3631,8 @@ class DeepseekV41WeightLoader(DeepseekV4WeightLoader):
       against its role before anything is dequantized, and a mismatch raises.
       V4.1 ships three different quantized layouts under one
       ``quantization_config`` (routed experts MXFP4 element block 1x32 stored
-      1x16, the Engram tables fp8 e4m3 1x32, everything else fp8 e4m3 32x32),
+      1x16, the Engram tables fp8 e4m3 1x32 or MXFP4 like the experts, everything
+      else fp8 e4m3 32x32),
       and ``weight_block_size`` in the config describes only the third.
     * **Census** -- ``consumed + deliberately_ignored`` must equal the number of
       tensors the checkpoint shipped, every ignored group with a name pattern and
@@ -3066,7 +3652,12 @@ class DeepseekV41WeightLoader(DeepseekV4WeightLoader):
         self._forwarded: Optional[_V41ForwardedWeights] = None
 
     def remap_checkpoint_keys(
-        self, weights: Dict, *, num_hidden_layers: int, kv_lora_rank: int = 448
+        self,
+        weights: Dict,
+        *,
+        num_hidden_layers: int,
+        kv_lora_rank: int = 448,
+        routed_moe_scale_names: Optional[Dict[int, str]] = None,
     ) -> _V41ForwardedWeights:
         """Remap checkpoint keys before the V4.1 attention-subtree load.
 
@@ -3079,6 +3670,8 @@ class DeepseekV41WeightLoader(DeepseekV4WeightLoader):
         # What the *model* built, not what the checkpoint ships: V4's remap only
         # routes `mtp.0.`, so one is the ceiling even if more were constructed.
         built = len(getattr(getattr(self.model, "model", None), "layers", ()))
+        if routed_moe_scale_names is None:
+            routed_moe_scale_names = self._build_routed_moe_scale_names()
         forwarded = _remap_deepseek_v41_checkpoint_keys(
             weights,
             num_hidden_layers=num_hidden_layers,
@@ -3092,16 +3685,80 @@ class DeepseekV41WeightLoader(DeepseekV4WeightLoader):
                 else None
             ),
             context_only_precompute=getattr(self.model.model, "ced_kv_precompute", False),
+            routed_moe_scale_names=routed_moe_scale_names,
         )
         self.census = forwarded.census
         self._forwarded = forwarded
         return forwarded
 
-    def _load_weights_impl(self, weights: Dict, skip_modules: Sequence[str] = ()) -> None:
+    def _stage_partial_raw_pairs(self, weights: Dict) -> Dict:
+        """Stage lone halves of V4.1 requant / Engram stems across partial buckets."""
+        pretrained = self.model_config.pretrained_config
+        text = getattr(pretrained, "text_config", pretrained)
+        built = len(getattr(getattr(self.model, "model", None), "layers", ()))
+        keep_mtp_layers = min(1, max(0, built - int(self.config.num_hidden_layers)))
+        load_vision_bias = bool(getattr(text, "use_vision_bias", False))
+        context_only_split = (
+            self.model.model.decoder_replay_split
+            if getattr(getattr(self.model, "model", None), "disagg_context_only", False)
+            else None
+        )
+        context_only_precompute = getattr(
+            getattr(self.model, "model", None), "ced_kv_precompute", False
+        )
+        staged = self.model.__dict__.setdefault("_v41_partial_raw_staging", {})
+        paired_tails = (*_V41_REQUANT_STEM_TAILS, ".engram.wkv", ".engram.embed")
+        merged: Dict[str, Any] = {}
+        for key, value in weights.items():
+            if (
+                _v41_ignore_reason(
+                    key,
+                    keep_mtp_layers=keep_mtp_layers,
+                    load_vision_bias=load_vision_bias,
+                    context_only_split=context_only_split,
+                    context_only_precompute=context_only_precompute,
+                )
+                is not None
+            ):
+                merged[key] = value
+                continue
+            suffix = (
+                ".weight"
+                if key.endswith(".weight")
+                else (".scale" if key.endswith(".scale") else None)
+            )
+            if suffix is None:
+                merged[key] = value
+                continue
+            stem = key[: -len(suffix)]
+            if not stem.endswith(paired_tails):
+                merged[key] = value
+                continue
+            partner_key = f"{stem}{'.scale' if suffix == '.weight' else '.weight'}"
+            if partner_key in weights:
+                merged[key] = value
+                staged.pop(key, None)
+            elif partner_key in staged:
+                merged[key] = value
+                merged[partner_key] = staged.pop(partner_key)
+            else:
+                tensor = value if isinstance(value, torch.Tensor) else value[:]
+                staged[key] = tensor.detach().to(device="cpu", copy=True)
+        return merged
+
+    def _load_weights_impl(
+        self,
+        weights: Dict,
+        skip_modules: Sequence[str] = (),
+        allow_partial_loading: bool = False,
+    ) -> None:
         """Load CSA2 subtrees locally, then reuse V4's walk for other modules."""
-        if any(key == "embed.weight" or key.startswith("layers.") for key in weights):
+        if _has_raw_deepseek_v4_keys(weights):
+            raw_input = self._stage_partial_raw_pairs(weights) if allow_partial_loading else weights
+            if allow_partial_loading and not raw_input:
+                return
             remapped = self.remap_checkpoint_keys(
-                weights,
+                raw_input,
                 num_hidden_layers=self.config.num_hidden_layers,
                 kv_lora_rank=self.config.kv_lora_rank,
             )
@@ -3128,6 +3785,11 @@ class DeepseekV41WeightLoader(DeepseekV4WeightLoader):
             self._forwarded = _V41ForwardedWeights(retained, census)
             weights = ConsumableWeightsDict.take_ownership(weights, self._forwarded)
         attention_subtrees = []
+        attn_staging = (
+            self.model.__dict__.setdefault("_v41_partial_attn_staging", {})
+            if allow_partial_loading
+            else None
+        )
         for name, module in self.model.named_modules():
             if name.startswith("draft_model") or any(skip in name for skip in skip_modules):
                 continue
@@ -3139,35 +3801,91 @@ class DeepseekV41WeightLoader(DeepseekV4WeightLoader):
                 for key, value in weights.items()
                 if key.startswith(prefix)
             }
+            if allow_partial_loading:
+                attention_subtrees.append(name)
+                if not selected:
+                    continue
+                bucket = attn_staging.setdefault(name, {})
+                for sub_key, val in selected.items():
+                    t = val if isinstance(val, torch.Tensor) else val[:]
+                    bucket[sub_key] = t.detach().to(device="cpu", copy=True)
+                # If a pooling compressor's wkv/wgate halves arrived in separate raw buckets,
+                # fuse them into wkv_gate.weight once both halves are present in staging.
+                for comp_prefix in ("compressor", "indexer.compressor"):
+                    wkv_k, wgate_k = f"{comp_prefix}.wkv.weight", f"{comp_prefix}.wgate.weight"
+                    if wkv_k in bucket and wgate_k in bucket:
+                        bucket[f"{comp_prefix}.wkv_gate.weight"] = torch.cat(
+                            [bucket.pop(wkv_k), bucket.pop(wgate_k)], dim=0
+                        )
+                if isinstance(weights, ConsumableWeightsDict):
+                    weights.mark_consumed(name)
+                if not module.missing_checkpoint_keys(bucket):
+                    ready = attn_staging.pop(name)
+                    module.load_weights([ready])
+                    del ready
+                continue
             module.load_weights([selected])
             del selected
             if isinstance(weights, ConsumableWeightsDict):
                 weights.mark_consumed(name)
             attention_subtrees.append(name)
+        if allow_partial_loading:
+            return super()._load_weights_impl(
+                weights,
+                skip_modules=[*skip_modules, *attention_subtrees],
+                allow_partial_loading=True,
+            )
         return super()._load_weights_impl(
             weights, skip_modules=[*skip_modules, *attention_subtrees]
         )
 
-    def load_weights(self, weights: Dict, skip_modules: List[str] = []):
-        for module in self.model.modules():
-            if isinstance(module, DeepseekV41Engram):
-                module._gate_norm_product = None
-        result = super().load_weights(weights, skip_modules=skip_modules)
-        self.assert_load_complete()
+    def load_weights(
+        self,
+        weights: Dict,
+        skip_modules: List[str] = [],
+        allow_partial_loading: bool = False,
+    ) -> None:
+        """Load DeepSeek-V4.1 weights and verify checkpoint key coverage.
+
+        Args:
+            weights: Mapping of raw or HF-style checkpoint keys to tensors or slices.
+            skip_modules: Substring patterns for module paths to skip.
+            allow_partial_loading: Allow incremental refit buckets; split requant pairs
+                and split CSA2 attention subtrees are staged across buckets until complete.
+        """
+        if not allow_partial_loading:
+            for module in self.model.modules():
+                if isinstance(module, DeepseekV41Engram):
+                    module._gate_norm_product = None
+        result = super().load_weights(
+            weights, skip_modules=skip_modules, allow_partial_loading=allow_partial_loading
+        )
+        self.assert_load_complete(allow_partial_loading=allow_partial_loading)
         return result
 
-    def assert_load_complete(self) -> None:
+    def assert_load_complete(self, allow_partial_loading: bool = False) -> None:
         """Raise unless every forwarded key had a consumer and every parameter a source.
 
         Full-model HF-style loads skip the remap and have no census to audit.
         Context-only HF-style loads audit their filtered parameter ownership.
+        Under ``allow_partial_loading=True``, untouched parameters (``unfed``) are
+        permitted while unexpected keys still raise.
         """
         if self._forwarded is None:
             return
         unexpected, unfed = _v41_load_coverage(
             self.model, self._forwarded.all_keys, skip_modules=("draft_model",)
         )
+        if allow_partial_loading:
+            unfed = []
         if not unexpected and not unfed:
+            if allow_partial_loading:
+                logger.debug(
+                    "DeepSeek-V4.1 partial bucket: %d keys consumed; "
+                    "parameter coverage not checked.",
+                    len(self._forwarded.forwarded_keys),
+                )
+                return
             logger.info(
                 "DeepSeek-V4.1 load coverage: "
                 f"{len(self._forwarded.forwarded_keys)} forwarded + "
@@ -3199,28 +3917,6 @@ class DeepseekV41WeightLoader(DeepseekV4WeightLoader):
         )
 
 
-def _candidate_prefilter_is_wired(model_config: ModelConfig[PretrainedConfig]) -> bool:
-    """Whether this build actually runs both prefilter levels for this config.
-
-    Inspect the lowered ``CSA2Params.layout`` rather than the checkpoint
-    config, because that is the ownership and candidate plan CSA2Indexer reads:
-    the two can disagree, and the interesting direction is a checkpoint that
-    carries the three fields against a ``to_sparse_params`` that does not forward
-    them. Reading the config directly would call the feature wired and drop the
-    length refusal while the runtime silently skipped level one.
-    """
-    sparse_config = model_config.sparse_attention_config
-    if sparse_config is None:
-        return False
-    params = sparse_config.to_sparse_params(pretrained_config=model_config.pretrained_config)
-    layout = params.layout
-    return (
-        layout.candidate_source_layer_id is not None
-        and layout.candidate_topk_blocks > 0
-        and layout.candidate_block_size > 0
-    )
-
-
 def _candidate_inert_up_to_positions(topk_blocks: int, block_size: int, ratio: int = 1) -> int:
     return topk_blocks * block_size * max(1, ratio)
 
@@ -3241,8 +3937,8 @@ def _candidate_source_ratio(text: PretrainedConfig, candidate_source: int) -> in
     return max(1, int(ratios[candidate_source]))
 
 
-def _assert_candidate_prefilter_inert(model_config: ModelConfig[PretrainedConfig]) -> None:
-    """Refuse a sequence length at which the missing candidate prefilter would matter.
+def _validate_candidate_prefilter(model_config: ModelConfig[PretrainedConfig]) -> None:
+    """Check candidate-consumer support and enforce the context limit without prefiltering.
 
     V4.1 runs a two-level selection: layer ``candidate_source_layer_id`` (20 in the
     release) publishes the top ``candidate_topk_blocks`` blocks of
@@ -3263,18 +3959,29 @@ def _assert_candidate_prefilter_inert(model_config: ModelConfig[PretrainedConfig
     ``max_position_embeddings`` (1 Mi) is far past the threshold, so that is
     refused too rather than assumed short.
     """
-    if _candidate_prefilter_is_wired(model_config):
-        # Both levels run, so the length ceiling this function exists to enforce
-        # no longer binds. Kept as a function rather than deleted: the refusal is
-        # still the correct behaviour for any configuration where the wiring is
-        # off, and "is it wired" is a property of the build, not of the request.
+    sparse_config = model_config.sparse_attention_config
+    if sparse_config is None:
         return
 
-    sparse_config = model_config.sparse_attention_config
     pretrained = model_config.pretrained_config
+    # The lowered layout is the candidate plan the indexer actually uses.
+    layout = sparse_config.to_sparse_params(pretrained_config=pretrained).layout
+    if layout.candidate_source_layer_id is not None:
+        if any(layout.layer(i).consumes_candidates for i in layout.index_source_layer_ids):
+            from ..attention.backends.sparse.csa2.indexer import candidate_consumer_requirement
+
+            missing = candidate_consumer_requirement(
+                layout.index_heads, layout.index_head_dim, layout.candidate_block_size
+            )
+            if missing is not None:
+                raise ValueError(
+                    f"DeepSeek-V4.1 checkpoints with CSA2 candidate-consumer layers require {missing}."
+                )
+        return
+
     text = getattr(pretrained, "text_config", pretrained)
     candidate_source = getattr(text, "candidate_source_layer_id", None)
-    if candidate_source is None or sparse_config is None:
+    if candidate_source is None:
         return
 
     blocks = int(getattr(text, "candidate_topk_blocks", 0) or 0)
@@ -3350,8 +4057,19 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
       and shared experts always use FP8.
     """
 
+    model: DeepseekV41Model
     model_cls = DeepseekV41Model
     weight_loader_cls = DeepseekV41WeightLoader
+    target_only_extra_attrs = (*DeepseekV4ForCausalLM.target_only_extra_attrs, MOE_DECODE_OPTIONS)
+
+    @property
+    def runtime_hooks(self) -> RuntimeHooks:
+        """Enable steady staging on SM100/SM103 and share tuned tactics across ranks."""
+        return replace(
+            super().runtime_hooks,
+            steady_decode_prepare=is_blackwell_datacenter(),
+            merge_tuned_tactics_across_ranks=True,
+        )
 
     def __pp_init__(self) -> None:
         super().__pp_init__()
@@ -3410,7 +4128,30 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
         )
         return self.model.layers[:end]
 
+    def _clear_partial_staging(self) -> None:
+        super()._clear_partial_staging()
+        for attr in ("_v41_partial_raw_staging", "_v41_partial_attn_staging"):
+            staged = self.__dict__.get(attr)
+            if staged:
+                staged.clear()
+
     def post_load_weights(self):
+        raw_staged = self.__dict__.get("_v41_partial_raw_staging")
+        attn_staged = self.__dict__.get("_v41_partial_attn_staging")
+        moe_staged = self.__dict__.get("_v4_partial_moe_staging")
+        leftover: list[str] = []
+        if raw_staged:
+            leftover.extend(f"raw:{k}" for k in sorted(raw_staged))
+        if attn_staged:
+            leftover.extend(f"attn:{k}" for k in sorted(attn_staged))
+        if moe_staged:
+            leftover.extend(f"moe:{k}" for k in sorted(moe_staged))
+        if leftover:
+            self._clear_partial_staging()
+            raise ValueError(
+                "DeepSeek-V4.1 partial weight update finished with incomplete staged "
+                f"weights: {leftover[:8]}"
+            )
         super().post_load_weights()
         # Cross-layer deferral of hc_ffn.post_mapping into the next layer's fused lagged
         # entry (mHC.fused_hc_lagged): one fewer kernel per layer at decode. An engram entry and
@@ -3436,6 +4177,11 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
             )
             layer._v41_defer_post_mapping = defer_ok and (
                 idx + 1 < len(layers) or not self.model.disagg_context_only
+            )
+            layer._v41_is_last_layer = idx + 1 == len(layers)
+            layer._v41_next_consumes_folded_moe = layer._v41_defer_post_mapping and (
+                (idx + 1 < len(layers) and layers[idx + 1].engram is None)
+                or (layer._v41_is_last_layer and self.model_config.mapping.enable_attention_dp)
             )
             # Look up the all-reduce workspace now rather than during CUDA-graph capture.
             layer._mhc_fused_allreduce()
@@ -3472,7 +4218,11 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
             )
         # WKV shards serve only projections launched ahead of their layer; they copy the loaded
         # scales, so every load refreshes them.
-        scheduled = set(self.model._engram_projection_schedule.values())
+        scheduled = {
+            target
+            for targets in self.model._engram_projection_schedule.values()
+            for target in targets
+        }
         sharded = [
             engram.layer_id
             for engram in engrams
@@ -3522,7 +4272,7 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
                 for e, t in zip(engrams, tables)
             }
             if len(geometry) != 1 or tables[0].dtype != torch.bfloat16:
-                reason = "the Engram tables are not equally shaped BF16-output FP8 head shards"
+                reason = "the Engram tables are not equally shaped BF16-output head shards"
         if reason is not None:
             logger.info(f"DeepSeek-V4.1 Engram ADP exchange off: {reason}")
             return
@@ -3581,7 +4331,7 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
             raise ValueError(
                 "Context decoder skipping requires speculative decoding to be disabled"
             )
-        _assert_candidate_prefilter_inert(model_config)
+        _validate_candidate_prefilter(model_config)
         super().__init__(model_config)
 
     def prepare_adp_inputs(
@@ -3622,11 +4372,12 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
         contexts = [
             request for request in scheduled_requests.context_requests if not request.is_dummy
         ]
-        contexts.extend(
-            request
-            for request in scheduled_requests.generation_requests
-            if not request.is_dummy and request.py_request_id in promoted_context_request_ids
-        )
+        if promoted_context_request_ids:
+            contexts.extend(
+                request
+                for request in scheduled_requests.generation_requests
+                if not request.is_dummy and request.py_request_id in promoted_context_request_ids
+            )
         if not contexts:
             return
         lookback = provider.config.max_ngram_size - 1
@@ -3737,7 +4488,10 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
 
     def register_cuda_graph_pre_replay_hooks(self, runner) -> None:
         """Refresh local hash rows before the captured DP gather and lookup."""
-        if not self.model.use_engram or self.model.engram_hash_provider is None:
+        if not self.model.use_engram:
+            return
+        provider = self.model.engram_hash_provider
+        if provider is None:
             return
 
         def _refresh(
@@ -3757,4 +4511,4 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
                 refresh=True,
             )
 
-        runner.register_pre_replay_hook(_refresh)
+        runner.register_pre_replay_hook(EngramPreReplayHook(provider, _refresh))

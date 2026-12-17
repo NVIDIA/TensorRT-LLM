@@ -105,6 +105,7 @@ def _receiving_from(
         params=DisaggregatedParams(disagg_request_id=rid),
         receiver=receiver,
         prompt_len=TOKENS,
+        prompt_embeds_digest=None,
     )
     session.receive(_sole_piece())
     task = session._kv_tasks[0]
@@ -459,6 +460,7 @@ def _unstarted_piece(rid: int) -> tuple[RxSession, TaskHandle]:
         params=DisaggregatedParams(disagg_request_id=rid),
         receiver=_stub_receiver(),
         prompt_len=TOKENS,
+        prompt_embeds_digest=None,
     )
     session.receive(_sole_piece())
     task = session._kv_tasks[0]
@@ -488,7 +490,9 @@ def test_who_asked_survives_the_mapping():
 
     session.cancel_local(by_peer=True)
 
-    assert handle.poll().by_peer is True
+    outcome = handle.poll()
+    assert isinstance(outcome, Cancelled)
+    assert outcome.by_peer is True
 
 
 def test_a_piece_that_broke_on_its_own_is_not_relabelled_by_a_later_cancel():
@@ -539,6 +543,7 @@ def _wired_receiver(owns_transfers: bool = False) -> Receiver:
     receiver._ownership_admission_lock = threading.Lock()
     receiver._ownership_poisoned = None
     receiver._dealers = {}
+    receiver._registrations = {}
     receiver._messenger = MagicMock()
     receiver.dispatch_task = MagicMock()
     receiver.send_cancel_to_senders = MagicMock()
@@ -578,6 +583,7 @@ def _receiving_over(receiver: Receiver, rid: int) -> RxSession:
         params=DisaggregatedParams(disagg_request_id=rid),
         receiver=receiver,
         prompt_len=TOKENS,
+        prompt_embeds_digest=None,
     )
 
 
@@ -715,7 +721,10 @@ def test_a_send_session_reads_a_parked_cancel_as_the_peers_too():
     _cancel_off_the_wire(sender, 20)
 
     session = TxSession(
-        request_id=20, params=DisaggregatedParams(disagg_request_id=20), sender=sender
+        request_id=20,
+        params=DisaggregatedParams(disagg_request_id=20),
+        sender=sender,
+        prompt_embeds_digest=None,
     )
 
     assert session.status is SessionStatus.CANCELLED
@@ -794,6 +803,7 @@ def test_receive_aux_failure_precedes_late_kv_success() -> None:
         ),
         receiver=_stub_receiver(),
         prompt_len=TOKENS,
+        prompt_embeds_digest=None,
     )
     session.receive(_sole_piece())
     task = session._kv_tasks[0]
@@ -823,7 +833,10 @@ def _sending_pieces(count: int = 1) -> tuple[Sender, TxSession]:
     sender._get_result_dealer = MagicMock()
     sender._instance_rank = 0
     session = TxSession(
-        request_id=30, params=DisaggregatedParams(disagg_request_id=30), sender=sender
+        request_id=30,
+        params=DisaggregatedParams(disagg_request_id=30),
+        sender=sender,
+        prompt_embeds_digest=None,
     )
     for _ in range(count):
         session.send(_sole_piece())
@@ -949,8 +962,9 @@ def test_delivered_outcome_precedes_later_session_terminal_events(ending: str) -
     else:
         session.cancel_local(by_peer=ending == "peer_cancel")
 
-    assert isinstance(handle.poll(), Delivered)
-    assert handle.poll().token_end == TOKENS
+    outcome = handle.poll()
+    assert isinstance(outcome, Delivered)
+    assert outcome.token_end == TOKENS
 
 
 def test_delivered_sender_piece_survives_a_direct_sibling_failure_without_polling() -> None:

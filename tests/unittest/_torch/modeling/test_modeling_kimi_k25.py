@@ -44,6 +44,10 @@ from unittest import mock
 import numpy as np
 import pytest
 import torch
+from _torch.modeling.test_modeling_multimodal import (
+    check_multimodal_constructor_admission,
+    tiny_text_config,
+)
 from transformers import AutoTokenizer, PretrainedConfig
 from utils.llm_data import llm_models_root
 from utils.util import skip_pre_blackwell_unittest
@@ -173,7 +177,7 @@ def _create_temp_video(
     try:
         import cv2
 
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")  # pyrefly: ignore [missing-attribute]
         writer = cv2.VideoWriter(path, fourcc, fps, (w, h))
         for frame in frames:
             # cv2 expects BGR
@@ -247,6 +251,7 @@ def test_kimi_k25_forward_with_attached_embeddings():
     with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
         torch.manual_seed(42)
         model = KimiK25ForConditionalGeneration(model_config)
+        # pyrefly: ignore [missing-argument]
         model = model.to(device="cuda", dtype=torch.bfloat16).eval()
         for name, parameter in model.named_parameters():
             if parameter.ndim > 1:
@@ -335,6 +340,65 @@ def test_kimi_k25_forward_with_attached_embeddings():
                     cache_manager.free_resources(request)
             finally:
                 cache_manager.shutdown()
+
+
+@pytest.mark.cpu_only
+def test_multimodal_constructor_admission(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The DeepSeek decoder allocates CUDA streams even with zero layers.
+    monkeypatch.setattr(torch.cuda, "Stream", mock.MagicMock())
+    config = PretrainedConfig(
+        text_config=PretrainedConfig(**tiny_text_config()),
+        vision_config=dict(vt_hidden_size=16, vt_num_hidden_layers=0, vt_num_attention_heads=1),
+    )
+    check_multimodal_constructor_admission("KimiK25ForConditionalGeneration", config)
+
+
+@pytest.mark.cpu_only
+def test_kimi_video_chunk_token_budgets():
+    from PIL import Image
+
+    class KimiK25VisionProcessor:
+        media_proc_cfg: dict[str, int | str]
+        __module__ = "kimi_k25_vision_processing"
+
+        def media_tokens_calculator(self, media):
+            assert all(isinstance(frame, Image.Image) for frame in media["video_chunk"])
+            return 11
+
+    class CustomProcessor(KimiK25VisionProcessor):
+        pass
+
+    cfg = dict(
+        config_type="media_proc.processors.moonvit.MoonViTMediaProcessorConfig",
+        temporal_merge_kernel_size=4,
+        patch_size=2,
+        merge_kernel_size=2,
+        patch_limit_on_one_side=256,
+        in_patch_limit=64,
+        in_patch_limit_each_frame=8,
+        in_patch_limit_video=None,
+        fixed_output_tokens=None,
+    )
+    frames = [np.zeros((16, 32, 3), dtype=np.uint8)] * 4 + [np.zeros((24, 16, 3), dtype=np.uint8)]
+    processor = KimiK25InputProcessor.__new__(KimiK25InputProcessor)
+    vision = KimiK25VisionProcessor()
+    processor._processor = SimpleNamespace(image_processor=vision)
+    with mock.patch.object(Image, "fromarray", side_effect=AssertionError("copied video pixels")):
+        for overrides, expected in [
+            ({}, 4),
+            ({"in_patch_limit_each_frame": None, "in_patch_limit_video": 48}, 15),
+            ({"in_patch_limit_each_frame": None, "patch_limit_on_one_side": 4}, 6),
+            ({"fixed_output_tokens": 5}, 10),
+        ]:
+            vision.media_proc_cfg = {**cfg, **overrides}
+            assert processor.get_num_tokens_per_video(video=frames) == expected
+
+    vision.media_tokens_calculator = mock.Mock(return_value=13)
+    assert processor.get_num_tokens_per_video(video=frames) == 26
+    custom = CustomProcessor()
+    custom.media_proc_cfg = cfg
+    processor._processor.image_processor = custom
+    assert processor.get_num_tokens_per_video(video=frames) == 22
 
 
 class TestKimiK25Structure(unittest.TestCase):
@@ -434,15 +498,17 @@ class TestKimiK25Structure(unittest.TestCase):
         """Pre-sampled VideoData frames keep timestamps from the original video."""
         from PIL import Image
 
-        frames = [Image.new("RGB", (16, 16), color=(i, i, i)) for i in range(4)]
-
-        _, prompt = _frames_to_chunks(
+        frames = np.arange(4 * 8 * 16 * 3, dtype=np.uint8).reshape(4, 8, 16, 3)
+        chunks, prompt = _frames_to_chunks(
             frames,
             temporal_merge_kernel_size=2,
             fps=10.0,
             frame_indices=[0, 5, 9, 12],
         )
 
+        decoded = [frame for chunk in chunks for frame in chunk["video_chunk"]]
+        self.assertTrue(all(isinstance(frame, Image.Image) for frame in decoded))
+        np.testing.assert_array_equal(np.stack(decoded), frames)
         self.assertIn("00:00:00.000<|media_begin|>video", prompt)
         self.assertIn("00:00:00.900<|media_begin|>video", prompt)
         self.assertNotIn("00:00:00.200<|media_begin|>video", prompt)
@@ -513,6 +579,7 @@ class TestKimiK25Structure(unittest.TestCase):
         """get_mm_token_ids returns the media_placeholder_token_id."""
         tokenizer = AutoTokenizer.from_pretrained(_KIMI_K25_MODEL_DIR, trust_remote_code=True)
         processor = create_input_processor(_KIMI_K25_MODEL_DIR, tokenizer=tokenizer)
+        assert isinstance(processor, KimiK25InputProcessor)
 
         mm_ids = processor.get_mm_token_ids()
         self.assertIsNotNone(mm_ids)
@@ -527,6 +594,7 @@ class TestKimiK25Structure(unittest.TestCase):
 
         tokenizer = AutoTokenizer.from_pretrained(_KIMI_K25_MODEL_DIR, trust_remote_code=True)
         processor = create_input_processor(_KIMI_K25_MODEL_DIR, tokenizer=tokenizer)
+        assert isinstance(processor, KimiK25InputProcessor)
 
         # 224x224 image with patch_size=14, merge_kernel_size=2:
         # patches = (224/14)^2 = 256, after merge = 256/4 = 64
@@ -548,6 +616,7 @@ class TestKimiK25Structure(unittest.TestCase):
 
         tokenizer = AutoTokenizer.from_pretrained(_KIMI_K25_MODEL_DIR, trust_remote_code=True)
         processor = create_input_processor(_KIMI_K25_MODEL_DIR, tokenizer=tokenizer)
+        assert isinstance(processor, KimiK25InputProcessor)
 
         # Non-square: wide image (896x448)
         img_wide = Image.new("RGB", (896, 448), color=(100, 150, 200))
@@ -586,6 +655,7 @@ class TestKimiK25Structure(unittest.TestCase):
 
         tokenizer = AutoTokenizer.from_pretrained(_KIMI_K25_MODEL_DIR, trust_remote_code=True)
         processor = create_input_processor(_KIMI_K25_MODEL_DIR, tokenizer=tokenizer)
+        assert isinstance(processor, KimiK25InputProcessor)
 
         img1 = Image.new("RGB", (224, 224), color=(128, 0, 0))
         img2 = Image.new("RGB", (448, 448), color=(0, 128, 0))
@@ -1032,6 +1102,7 @@ class TestKimiK25E2ESmoke(unittest.TestCase):
             # this assert. Resetting to None puts the framework back in the
             # first-try state, so it falls back (registry.py:929) to calling
             # KimiK25InputProcessor directly, which handles the file path.
+            assert isinstance(self.llm.input_processor, KimiK25InputProcessor)
             saved = self.llm.input_processor.multimodal_hashing_supported
             self.llm.input_processor.multimodal_hashing_supported = None
             try:

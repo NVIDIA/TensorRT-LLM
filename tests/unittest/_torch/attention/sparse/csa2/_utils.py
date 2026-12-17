@@ -2,8 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Independent CSA2 test fixtures and mathematical references."""
 
+import gc
+from collections.abc import Callable
 from copy import copy
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import torch
 
@@ -13,16 +16,43 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2.params import (
     CSA2ForwardState,
     CSA2Layout,
     CSA2Mode,
+    SwaCacheFormat,
 )
 from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import (
     INDEX_PAGE_BYTES,
     INDEX_PAGE_ROWS,
     gather_rows,
     pack_index_queries_split,
+    pack_rows,
     row_bytes,
     store_index_rows,
     store_rows,
+    write_packed_index_rows,
 )
+from tensorrt_llm.mapping import Mapping
+
+
+def _assert_allocation_free(run: Callable[[], object]) -> None:
+    """Assert that ``run`` makes no CUDA allocation, not even one it frees again.
+
+    The allocator's cumulative allocation counts only grow, so another tensor's release cannot
+    move them, while a temporary allocation does. The cyclic collector, whose finalizers could
+    run inside ``run``, runs first and stays off while it is measured.
+    """
+    counters = ("allocation.all.allocated", "allocated_bytes.all.allocated")
+    gc.collect()
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        torch.cuda.synchronize()
+        before = torch.cuda.memory_stats()
+        run()
+        torch.cuda.synchronize()
+        after = torch.cuda.memory_stats()
+    finally:
+        if collecting:
+            gc.enable()
+    assert {key: after[key] for key in counters} == {key: before[key] for key in counters}
 
 
 def _index_pages(rows: int, device="cpu") -> torch.Tensor:
@@ -33,29 +63,81 @@ def _index_pages(rows: int, device="cpu") -> torch.Tensor:
     )
 
 
-def _test_pools(swa, main, index):
+def _test_pools(swa, main, index, *, swa_cache_format: SwaCacheFormat = "swa"):
     """Synthetic byte pools for pure prediction tests; lifecycle has real-manager tests."""
 
     def write_global(owner, slots, values, keys, main_transform=None, index_transform=None):
         store_rows(main[owner], slots, values, "main", main_transform)
         store_index_rows(index[owner], slots, keys, index_transform)
 
-    def write_layer_rows(layer, slots, values, transform=None, *, global_rows=None, index_q=None):
-        store_rows(swa[layer], slots, values, "swa", transform)
+    def write_layer_rows(
+        layer,
+        slots,
+        values,
+        transform=None,
+        *,
+        global_rows=None,
+        index_q=None,
+        release_after_wait=False,
+    ):
+        store_rows(swa[layer], slots, values, swa_cache_format, transform)
         if global_rows is not None:
             write_global(*global_rows)
         return None if index_q is None else pack_index_queries_split(index_q)
 
     return SimpleNamespace(
+        swa_cache_format=swa_cache_format,
         write_layer_rows=write_layer_rows,
         get_swa_buffer=lambda layer: swa[layer],
         get_main_buffer=lambda owner: main[owner],
         get_index_pages=lambda owner: index[owner],
         write_swa=lambda layer, slots, values, transform=None: store_rows(
-            swa[layer], slots, values, "swa", transform
+            swa[layer], slots, values, swa_cache_format, transform
         ),
         write_global=write_global,
         indexers={},
+    )
+
+
+def _assert_fp8_close(actual: torch.Tensor, expected: torch.Tensor) -> None:
+    """Bound per-query FP8 pointwise error at the reference scale and relative L2 error."""
+    assert actual.shape == expected.shape, f"Shape mismatch: {actual.shape} != {expected.shape}"
+    assert actual.dtype == expected.dtype, f"Dtype mismatch: {actual.dtype} != {expected.dtype}"
+    assert actual.device == expected.device, (
+        f"Device mismatch: {actual.device} != {expected.device}"
+    )
+    actual_fp32, expected_fp32 = actual.float(), expected.float()
+    assert torch.isfinite(actual_fp32).all(), "FP8 output must be finite"
+    assert torch.isfinite(expected_fp32).all(), "FP8 reference must be finite"
+    actual_rows, expected_rows = actual_fp32.flatten(1), expected_fp32.flatten(1)
+    reference_scale = expected_rows.abs().amax(dim=1, keepdim=True).clamp_min(1.0)
+    error = actual_rows - expected_rows
+    error_norm = error.norm(dim=1)
+    reference_norm = expected_rows.norm(dim=1)
+    relative_l2 = torch.where(
+        reference_norm == 0,
+        torch.where(error_norm == 0, 0.0, torch.inf),
+        error_norm / reference_norm,
+    )
+    diagnostic = (
+        f"max_abs={error.abs().max().item()}, "
+        f"per_query_reference_scale={reference_scale.flatten().tolist()}, "
+        f"per_query_relative_l2={relative_l2.tolist()}; "
+        "normalized_atol=0.12, rtol=0.04, relative_l2_limit=0.05"
+    )
+    torch.testing.assert_close(
+        actual_rows / reference_scale,
+        expected_rows / reference_scale,
+        atol=0.12,
+        rtol=0.04,
+        msg=lambda message: f"FP8 pointwise error: {message}\n{diagnostic}",
+    )
+    zero_reference = (expected_rows == 0).all(dim=1)
+    assert (~zero_reference | (actual_rows == 0).all(dim=1)).all(), (
+        f"FP8 zero-reference queries must remain exactly zero: {diagnostic}"
+    )
+    assert (error_norm <= 0.05 * reference_norm).all(), (
+        f"FP8 per-query L2 error exceeds 0.05: {diagnostic}"
     )
 
 
@@ -154,7 +236,9 @@ def _prediction_reference(layout, layer, q, swa, sink, meta, **kwargs):
     logical = _run_indexer(layout, layer, state)
     manager = meta.kv_cache_manager
     swa_slots = meta.csa2_swa_indices[layer]
-    kv = gather_rows(manager.get_swa_buffer(layer), swa_slots, q.shape[-1], "swa")
+    kv = gather_rows(
+        manager.get_swa_buffer(layer), swa_slots, q.shape[-1], manager.swa_cache_format
+    )
     valid = swa_slots >= 0
     slots = meta.global_slot_tile(layer, 0, q.shape[0], logical)
     kv = torch.cat(
@@ -313,6 +397,9 @@ WINDOW = 128
 
 
 class _FakeManager:
+    enable_swa_scratch_reuse: bool
+    has_private_swa_suffix: Mock
+
     def __init__(self, enable_block_reuse: bool):
         self.enable_block_reuse = enable_block_reuse
         self.layout = SimpleNamespace(window_size=WINDOW)
@@ -427,3 +514,120 @@ class _FakeMetadata:
         self.csa2_positions = torch.cat(
             [torch.arange(s, s + n) for s, n in zip(starts.tolist(), lengths)]
         )
+
+
+# Paged decode batches of a candidate source and its consumer: requests, 128-position pages each.
+_DECODE_REQUESTS = 20
+_DECODE_PAGES = 192
+
+
+class _PagedIndexOwner:
+    """The source's GLOBAL index rows in native 64-row pages, one 128-position page per entry."""
+
+    tokens_per_block = 128
+
+    def __init__(self, layout, rows, draft):
+        self.layout = layout
+        self.max_total_draft_tokens = draft
+        pages = -(-rows.shape[0] // 64)
+        storage = torch.zeros(pages * 64 * 68, dtype=torch.uint8, device=rows.device)
+        write_packed_index_rows(storage, torch.arange(rows.shape[0], device=rows.device), rows)
+        self.pages = storage.view(pages, 64, 1, 68)
+
+    def get_index_pages(self, layer):
+        return self.pages
+
+    def batch_page_table_key(self, spec):
+        return spec
+
+    def index_pages_per_global_page(self, layer):
+        return self.tokens_per_block // 64
+
+
+def _paged_decode_batch(next_n, starts, width=_DECODE_PAGES * _PagedIndexOwner.tokens_per_block):
+    """Decode rows of ``next_n`` queries per request over a candidate source's paged index rows, at most
+    ``width`` positions: the first request reaches ``width``, the next ones start at ``starts``, the rest
+    at random."""
+    page = _PagedIndexOwner.tokens_per_block
+    rows = _DECODE_REQUESTS * next_n
+    layout = CSA2Layout(
+        (1, 1), (0,), (0, 1), 0, candidate_topk_blocks=2048, candidate_block_size=8, index_topk=512
+    )
+    keys = pack_rows(
+        torch.randn(
+            _DECODE_REQUESTS * _DECODE_PAGES * page, 128, device="cuda", dtype=torch.bfloat16
+        ),
+        "index",
+    )
+    owner = _PagedIndexOwner(layout, keys, next_n - 1)
+    lengths = torch.randint(700, width - next_n, (_DECODE_REQUESTS,)).tolist()
+    lengths[: 1 + len(starts)] = [width - next_n, *starts]
+    table = (
+        torch.randperm(_DECODE_REQUESTS * _DECODE_PAGES, device="cuda")
+        .view(_DECODE_REQUESTS, _DECODE_PAGES)
+        .int()
+    )
+    visible = torch.tensor(
+        [start + t + 1 for start in lengths for t in range(next_n)],
+        device="cuda",
+        dtype=torch.int32,
+    )
+    metadata = CSA2TrtllmMetadata(max_num_requests=_DECODE_REQUESTS, max_num_tokens=rows)
+    metadata.kv_cache_manager = owner
+    metadata.mapping = Mapping()
+    metadata.is_cuda_graph = True
+    metadata.csa2_kv_sources = {0: 0, 1: 0}
+    metadata.csa2_num_context_requests = 0
+    metadata.csa2_request_query_ranges = [
+        (r * next_n, (r + 1) * next_n) for r in range(_DECODE_REQUESTS)
+    ]
+    metadata.csa2_request_start_positions = lengths
+    metadata.csa2_request_lengths = [next_n] * _DECODE_REQUESTS
+    metadata.csa2_global_max_positions = {0: width}
+    metadata.csa2_global_page_sizes = {0: page}
+    metadata.csa2_global_page_tables = {0: table}
+    metadata.csa2_visible_lengths = {0: visible, 1: visible}
+    requests = torch.arange(_DECODE_REQUESTS, device="cuda").repeat_interleave(next_n)
+    metadata.csa2_token_requests = requests
+    metadata.csa2_decode_row_requests = requests.int()
+    metadata.csa2_indices = {}
+    metadata.csa2_candidates = {}
+    metadata.csa2_candidate_blocks = {}
+    metadata.csa2_candidate_counts = {}
+    metadata.indexer_max_chunk_size = 16
+    metadata.indexer_q_split_threshold = -1
+    _plan_indexer(metadata)
+    q = torch.randn(rows, 32, 128, device="cuda", dtype=torch.bfloat16)
+    state = CSA2ForwardState(
+        metadata=metadata,
+        swa_kv=torch.zeros(rows, 512, device="cuda", dtype=torch.bfloat16),
+        index_q=q,
+        index_weights=torch.rand(rows, 32, device="cuda") / 32,
+    )
+    return SimpleNamespace(
+        next_n=next_n,
+        rows=rows,
+        width=width,
+        layout=layout,
+        metadata=metadata,
+        state=state,
+        q=q,
+        visible=visible,
+        table=table,
+    )
+
+
+def _replay_paged_decode(batch, graph, check):
+    """Replay ``graph`` three times over shrinking visibilities, new page holes and negated
+    queries of ``batch``, calling ``check()`` after each replay."""
+    for step in range(3):
+        # A request's rows keep consecutive visibilities.
+        shrink = torch.randint(0, 600, (_DECODE_REQUESTS,), device="cuda", dtype=torch.int32)
+        batch.visible.sub_(shrink.repeat_interleave(batch.next_n)).clamp_(min=1)
+        holes = torch.rand(batch.table.shape, device="cuda") < 0.05 * step
+        holes[:, -1] = False
+        batch.table.masked_fill_(holes, -1)
+        batch.q.neg_()
+        graph.replay()
+        torch.cuda.synchronize()
+        check()

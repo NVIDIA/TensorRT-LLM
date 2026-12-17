@@ -17,7 +17,6 @@ all available backends (FMA, DeepGEMM split-K, DeepGEMM no-split) at warmup.
 Falls back to FMA when DeepGEMM is unavailable or autotuner cache misses.
 """
 
-import os
 from functools import lru_cache, partial
 from typing import Any, List
 
@@ -151,6 +150,11 @@ def _get_mega_mhc():
 _MEGA_MHC_CAPTURE_STREAMS: set[int] = set()
 
 
+# ``mega_mhc`` keeps a split task's X1 in tensor memory (up to 10 K blocks of 64), which every split choice
+# DeepGEMM makes meets up to this hidden size.
+_MEGA_MHC_MAX_HIDDEN = 5120
+
+
 def mhc_gemm_rms_dg_cuda(
     x: torch.Tensor,
     w_nk: torch.Tensor,
@@ -273,6 +277,16 @@ _BIGFUSE_BLOCK_SIZE_OPTIONS = (128, 256, 512)
 # DeepGEMM leaves them free. Isolated profiling cannot see that and prefers
 # FMA.
 _PRE_MAPPING_DG_ONLY_MAX_M = 16
+# Its bigfuse width for lagged (V4.1) pre-mappings on SM100/SM103: widths tied in isolation do not
+# tie in the decode graph; 128 wins.
+_PRE_MAPPING_DG_ONLY_BIGFUSE_BS = 128
+
+
+def _dg_only_bigfuse_widths(lagged: bool) -> tuple[int, ...]:
+    if lagged and get_sm_version() in (100, 103):
+        return (_PRE_MAPPING_DG_ONLY_BIGFUSE_BS,)
+    return _BIGFUSE_BLOCK_SIZE_OPTIONS
+
 
 # Tactic is a tuple: (backend, tile_n, tile_m, bigfuse_bs)
 #   backend: "fma", "dg_splitk", "dg_nosplit"
@@ -280,6 +294,22 @@ _PRE_MAPPING_DG_ONLY_MAX_M = 16
 #   tile_m:  FMA M-tile (only used for "fma" backend, 0 otherwise)
 #   bigfuse_bs: BigFuse block size {128, 256, 512}
 _FALLBACK_TACTIC = ("fma", 0, 0, 0)
+_PRE_MAPPING_DETERMINISTIC_BIGFUSE_BS = 256
+
+
+def _force_mhc_deterministic() -> bool:
+    from .mhc_lowm import force_mhc_deterministic
+
+    return force_mhc_deterministic()
+
+
+def _pre_mapping_deterministic_tactic(n_out: int) -> tuple[str, int, int, int]:
+    """Fixed single-split FMA + BigFuse-256 tactic with a single reduction order."""
+    tile_n = next(
+        (tn for tn in reversed(_FMA_TILE_N_OPTIONS) if tn <= 6 and n_out % tn == 0),
+        1,
+    )
+    return ("fma", tile_n, 1, _PRE_MAPPING_DETERMINISTIC_BIGFUSE_BS)
 
 
 class MhcPreMappingRunner(TunableRunner):
@@ -350,7 +380,8 @@ class MhcPreMappingRunner(TunableRunner):
         valid_tile_n = tuple(tn for tn in _FMA_TILE_N_OPTIONS if N % tn == 0)
 
         if inputs[0].shape[0] <= _PRE_MAPPING_DG_ONLY_MAX_M and _get_dg_fn() is not None:
-            return [("dg_splitk", 0, 0, bs) for bs in _BIGFUSE_BLOCK_SIZE_OPTIONS]
+            widths = _dg_only_bigfuse_widths(kwargs.get("pre_mix_ext") is not None)
+            return [("dg_splitk", 0, 0, bs) for bs in widths]
 
         tactics = []
         for tn in valid_tile_n:
@@ -388,6 +419,10 @@ class MhcPreMappingRunner(TunableRunner):
             y_acc, r_acc, num_splits = mhc_gemm_rms_dg_cuda(
                 x, w_t, M, N, K, num_splits=_DG_NUM_SPLITS
             )
+            # A cached tactic may carry a width these calls do not tune.
+            widths = _dg_only_bigfuse_widths(kwargs.get("pre_mix_ext") is not None)
+            if M <= _PRE_MAPPING_DG_ONLY_MAX_M and bigfuse_bs not in widths:
+                bigfuse_bs = _PRE_MAPPING_DG_ONLY_BIGFUSE_BS
         elif backend == "dg_nosplit":
             y_acc, r_acc, num_splits = mhc_gemm_rms_dg_cuda(x, w_t, M, N, K, num_splits=1)
         else:
@@ -524,6 +559,9 @@ def mhc_pre_mapping_fused(
 
     Backend selection is handled by the autotuner at warmup.
     Falls back to FMA when DeepGEMM is unavailable or cache misses.
+    With ``FORCE_DETERMINISTIC=1`` or ``FORCE_MHC_KERNEL_DETERMINISTIC=1`` the
+    autotuner is bypassed and a fixed single-split FMA + BigFuse-256 tactic runs
+    so the reduction order does not vary across token buckets or engine replicas.
 
     Args:
         w_t: [N, K] float32 weight (row-major, pre-transposed).
@@ -538,16 +576,21 @@ def mhc_pre_mapping_fused(
         sinkhorn_repeat=sinkhorn_repeat,
     )
 
-    tuner = AutoTuner.get()
-    _, best_tactic = tuner.choose_one(
-        "trtllm::mhc_pre_mapping",
-        [runner],
-        MhcPreMappingRunner.tuning_config,
-        [x, w_t, residual, hc_scale, hc_base],
-        norm_weight=norm_weight,
-        norm_eps=norm_eps,
-        pre_mix_ext=pre_mix_ext,
-    )
+    if _force_mhc_deterministic():
+        # Fixed single-split FMA + BigFuse-256 tactic: keeps one reduction order
+        # across token counts and ranks, bypassing timing-dependent autotuning.
+        best_tactic = _pre_mapping_deterministic_tactic(w_t.shape[0])
+    else:
+        tuner = AutoTuner.get()
+        _, best_tactic = tuner.choose_one(
+            "trtllm::mhc_pre_mapping",
+            [runner],
+            MhcPreMappingRunner.tuning_config,
+            [x, w_t, residual, hc_scale, hc_base],
+            norm_weight=norm_weight,
+            norm_eps=norm_eps,
+            pre_mix_ext=pre_mix_ext,
+        )
 
     return runner(
         inputs=[x, w_t, residual, hc_scale, hc_base],
@@ -943,11 +986,18 @@ _FUSED_HC_FALLBACK_TACTIC_MMA = ("fused_half_mma", 0, 0, 0, 1)
 _FUSED_HC_FALLBACK_TACTIC_FMA = ("fused_half_fma", 2, 1, 256, 1)
 
 
-def _get_fused_hc_fallback_tactic(hidden_size: int | None = None):
+def _get_fused_hc_fallback_tactic(hidden_size: int | None = None, num_tokens: int = 0):
     mma_ok = _fused_hc_mma_supported()
     if hidden_size is not None:
         mma_ok = mma_ok and hidden_size in _FUSED_HC_MMA_SUPPORTED_HIDDEN_SIZES
-    return _FUSED_HC_FALLBACK_TACTIC_MMA if mma_ok else _FUSED_HC_FALLBACK_TACTIC_FMA
+    if mma_ok:
+        return _FUSED_HC_FALLBACK_TACTIC_MMA
+    # Token counts above the tuned buckets (prefill chunks past
+    # _MHC_FINE_GRAINED_TUNING_LIMIT) land here; the FMA GEMM is several times
+    # slower than DeepGEMM's TF32 GEMM there.
+    if num_tokens > 32 and _get_dg_fn() is not None:
+        return ("split_dg", 0, 1 if num_tokens >= 4096 else _DG_NUM_SPLITS, 256, 1)
+    return _FUSED_HC_FALLBACK_TACTIC_FMA
 
 
 class MhcFusedHcRunner(TunableRunner):
@@ -990,6 +1040,8 @@ class MhcFusedHcRunner(TunableRunner):
             # comb_mix_prev (input[3]) dim 0 = M
             ConstraintSpec(input_idx=3, dim_idx=0, infer_shape=lambda shapes: shapes[0][0]),
         ),
+        # TP peers consume replicated residual streams and must use the same reduction order.
+        distributed_tuning_strategy=DistributedTuningStrategy.PARALLEL,
     )
 
     def __init__(
@@ -1011,7 +1063,7 @@ class MhcFusedHcRunner(TunableRunner):
         self.sinkhorn_repeat = sinkhorn_repeat
 
     def unique_id(self):
-        return (self.n, self.hidden_size)
+        return (self.n, self.hidden_size, self.tuning_config.distributed_tuning_strategy.value)
 
     def get_valid_tactics(self, inputs, profile: OptimizationProfile, **kwargs):
         M = inputs[0].shape[0]
@@ -1074,6 +1126,13 @@ class MhcFusedHcRunner(TunableRunner):
             for tn, ks in _FUSED_HC_HALF_FMA_TN_KS:
                 if ks == 1:
                     add(("fused_half_fma", tn, ks, bs, 1))
+            # Without tcgen05, large M runs the boundary unfused: post_mapping,
+            # then the DeepGEMM TF32 GEMM + sqrsum (SM90 tensor cores) and
+            # big_fuse. num_k_splits carries the DeepGEMM split-K count.
+            if _get_dg_fn() is not None:
+                for splits in (1, _DG_NUM_SPLITS):
+                    for bs in _FUSED_HC_BIGFUSE_BS:
+                        add(("split_dg", 0, splits, bs, 1))
 
         return tactics
 
@@ -1098,9 +1157,8 @@ class MhcFusedHcRunner(TunableRunner):
 
         pre_mix_ext = kwargs.get("pre_mix_ext")
         if tactic == -1:
-            tactic = _get_fused_hc_fallback_tactic(self.hidden_size)
+            tactic = _get_fused_hc_fallback_tactic(self.hidden_size, residual_prev.shape[0])
         backend, tile_n, num_k_splits, bigfuse_bs, tile_m = tactic
-        backend_code = _FUSED_HC_BACKEND_CODE[backend]
 
         # Fused next-layer RMSNorm on layer_input. All four backends support
         # it (Path B/E inside mhcBigFuseKernel, Path D/F inside the all-in-one
@@ -1112,6 +1170,23 @@ class MhcFusedHcRunner(TunableRunner):
             norm_weight = norm_weight.to(torch.bfloat16)
         if norm_weight is not None and not norm_weight.is_contiguous():
             norm_weight = norm_weight.contiguous()
+
+        if backend == "split_dg":
+            return self._forward_split_dg(
+                x_prev,
+                residual_prev,
+                post_mix_prev,
+                comb_mix_prev,
+                w_t_cur,
+                hc_scale_cur,
+                hc_base_cur,
+                num_k_splits,
+                bigfuse_bs,
+                norm_weight,
+                norm_eps,
+                pre_mix_ext,
+            )
+        backend_code = _FUSED_HC_BACKEND_CODE[backend]
 
         B = residual_prev.shape[0]
         residual_cur = torch.empty_like(residual_prev)
@@ -1170,6 +1245,74 @@ class MhcFusedHcRunner(TunableRunner):
             pre_mix_ext=pre_mix_ext,
             pre_mix_out=pre_mix_out,
         )
+        if pre_mix_out is not None:
+            return residual_cur, post_mix_cur, comb_mix_cur, layer_input_cur, pre_mix_out
+        return residual_cur, post_mix_cur, comb_mix_cur, layer_input_cur
+
+    def _forward_split_dg(
+        self,
+        x_prev,
+        residual_prev,
+        post_mix_prev,
+        comb_mix_prev,
+        w_t_cur,
+        hc_scale_cur,
+        hc_base_cur,
+        num_splits,
+        bigfuse_bs,
+        norm_weight,
+        norm_eps,
+        pre_mix_ext,
+    ):
+        """post_mapping, then pre_mapping's DeepGEMM GEMM + sqrsum and big_fuse."""
+        n, hidden = self.n, self.hidden_size
+        B = residual_prev.shape[0]
+        pre_mix_out = None
+        if pre_mix_ext is not None:
+            if pre_mix_ext.numel() != B * n:
+                # Autotuner bucket profiling (see MhcPreMappingRunner.forward).
+                pre_mix_ext = torch.ones((B, n), dtype=torch.float32, device=x_prev.device)
+            pre_mix_ext = pre_mix_ext.reshape(B, n).to(torch.float32).contiguous()
+            pre_mix_out = torch.empty((B, n), dtype=torch.float32, device=x_prev.device)
+        K = n * hidden
+        residual_cur = mhc_post_mapping_cuda(
+            residual_prev.view(B, n, hidden),
+            x_prev,
+            post_mix_prev.view(B, n),
+            comb_mix_prev.view(B, n, n),
+            n,
+        )
+        y_acc, r_acc, num_splits = mhc_gemm_rms_dg_cuda(
+            residual_cur.view(B, K), w_t_cur, B, w_t_cur.shape[0], K, num_splits=num_splits
+        )
+        post_mix_cur = torch.empty((B, n), dtype=torch.float32, device=x_prev.device)
+        comb_mix_cur = torch.empty((B, n * n), dtype=torch.float32, device=x_prev.device)
+        layer_input_cur = torch.empty_like(x_prev)
+        mhc_big_fuse_cuda(
+            y_acc,
+            r_acc,
+            residual_cur,
+            hc_scale_cur,
+            hc_base_cur,
+            post_mix_cur,
+            comb_mix_cur,
+            layer_input_cur,
+            B,
+            K,
+            hidden,
+            self.rms_eps,
+            self.hc_pre_eps,
+            self.hc_sinkhorn_eps,
+            self.hc_post_mult_value,
+            self.sinkhorn_repeat,
+            num_splits=num_splits,
+            block_size=bigfuse_bs,
+            norm_weight=norm_weight,
+            norm_eps=norm_eps,
+            pre_mix_ext=pre_mix_ext,
+            pre_mix_out=pre_mix_out,
+        )
+        residual_cur = residual_cur.view(B, n, hidden)
         if pre_mix_out is not None:
             return residual_cur, post_mix_cur, comb_mix_cur, layer_input_cur, pre_mix_out
         return residual_cur, post_mix_cur, comb_mix_cur, layer_input_cur
@@ -1233,6 +1376,7 @@ def mhc_fused_hc(
     pre_mix_ext: torch.Tensor | None = None,
     deterministic: bool = False,
     mxfp8: bool = False,
+    skip_bf16: bool = False,
 ):
     """Fuse the previous block's post_mapping with the current block's pre_mapping.
 
@@ -1263,14 +1407,15 @@ def mhc_fused_hc(
     explores the full tactic space regardless of ``norm_weight``.
 
     V4.1 boundaries of at least 1024 tokens (of any size with ``deterministic``) with a folded
-    RMSNorm run DeepGEMM's ``mega_mhc`` on SM100/SM103 instead: one launch with the same math.
-    Its split-K count follows the token count (DeepGEMM fits the split tasks to whole waves of
-    SMs), so a token's result can change in the last bits with its batch size; a given size
-    repeats bitwise. It allocates per-stream split barriers on its first launch, which graph capture
-    forbids, so once ``torch.cuda.graph`` has created its default capture stream, the next eager
-    launch also runs once there. A capture on another stream takes it once an eager launch ran on
-    that stream (as a pass graph's warm runs do), else keeps the backends above. The barriers
-    carry the launch's grid id, so a captured launch re-initializes them on every replay.
+    RMSNorm and a hidden size of at most 5120 run DeepGEMM's ``mega_mhc`` on SM100, SM103 and SM107
+    instead: one launch with the same math. Its split-K count follows the token count (DeepGEMM fits
+    the split tasks to whole waves of SMs), so a token's result can change in the last bits with its
+    batch size; a given size repeats bitwise. It allocates per-stream split barriers on its first
+    launch, which graph capture forbids, so the first eager launch also runs once on
+    ``torch.cuda.graph``'s default capture stream, creating that stream when no graph has yet. A
+    capture on another stream takes it once an eager launch ran on that stream (as a pass graph's
+    warm runs do), else keeps the backends above. The barriers carry the launch's grid id, so a
+    captured launch re-initializes them on every replay.
 
     With ``FORCE_DETERMINISTIC=1`` or ``FORCE_MHC_KERNEL_DETERMINISTIC=1`` every boundary runs one
     fixed FMA tactic instead, whose result for a token does not depend on its batch.
@@ -1283,19 +1428,22 @@ def mhc_fused_hc(
                                                 RMSNorm-normalized when norm_weight is given)
     ``mxfp8`` appends ``layer_input_cur`` as ``torch.ops.trtllm.mxfp8_quantize(layer_input_cur,
     True)`` returns it when ``mega_mhc`` ran and writes swizzled scales, else None.
+    When ``skip_bf16`` is set (requires ``mxfp8=True``), ``mega_mhc`` omits writing the BF16
+    ``layer_input_cur`` (returning ``x_prev`` as a placeholder) so callers must read only the
+    quantized MXFP8 output.
     """
-    force_deterministic = (
-        os.getenv("FORCE_DETERMINISTIC", "0") == "1"
-        or os.getenv("FORCE_MHC_KERNEL_DETERMINISTIC", "0") == "1"
-    )
+    if skip_bf16 and not mxfp8:
+        raise ValueError("mhc_fused_hc_cuda: skip_bf16=True requires mxfp8=True")
+    force_deterministic = _force_mhc_deterministic()
     if (
         not force_deterministic
         and pre_mix_ext is not None
         and norm_weight is not None
         and n == 4
         and hidden_size % 1024 == 0
+        and hidden_size <= _MEGA_MHC_MAX_HIDDEN
         and (1 if deterministic else 1024) <= residual_prev.shape[0] <= 1 << 20
-        and get_sm_version() in (100, 103)
+        and get_sm_version() in (100, 103, 107)
         and not AutoTuner.get().is_tuning_mode
         and (
             not torch.cuda.is_current_stream_capturing()
@@ -1304,19 +1452,19 @@ def mhc_fused_hc(
         and _get_mega_mhc() is not None
     ):
         B = residual_prev.shape[0]
+        dev = x_prev.device
         residual_cur = torch.empty_like(residual_prev)
-        post_mix_cur = torch.empty((B, n), dtype=torch.float32, device=x_prev.device)
-        comb_mix_cur = torch.empty((B, n * n), dtype=torch.float32, device=x_prev.device)
-        layer_input_cur = torch.empty_like(x_prev)
-        pre_mix_out = torch.empty((B, n), dtype=torch.float32, device=x_prev.device)
+        post_mix_cur = torch.empty((B, n), dtype=torch.float32, device=dev)
+        comb_mix_cur = torch.empty((B, n * n), dtype=torch.float32, device=dev)
+        pre_mix_out = torch.empty((B, n), dtype=torch.float32, device=dev)
+        omit_bf16 = bool(skip_bf16 and mxfp8)
+        layer_input_cur = x_prev if omit_bf16 else torch.empty_like(x_prev)
         layer_input_mxfp8 = None
         fp8_outputs = {}
         if mxfp8:
             sf_row_bytes = hidden_size // 32
             values = torch.empty_like(x_prev, dtype=torch.float8_e4m3fn)
-            scales = torch.empty(
-                -(-B // 128) * 128 * sf_row_bytes, dtype=torch.uint8, device=x_prev.device
-            )
+            scales = torch.empty(-(-B // 128) * 128 * sf_row_bytes, dtype=torch.uint8, device=dev)
             if B % 128:
                 # The kernel leaves the padding rows of the last 128-row tile; their scales are 0.
                 scales[B // 128 * 128 * sf_row_bytes :].zero_()
@@ -1346,13 +1494,17 @@ def mhc_fused_hc(
                 new_prev_mix=pre_mix_out.view(B, n, 1),
                 new_post_mix=post_mix_cur.view(B, n, 1),
                 new_comb_res_mix=comb_mix_cur.view(B, n, n),
-                y_bf16=layer_input_cur,
+                y_bf16=None if omit_bf16 else layer_input_cur,
                 **fp8_outputs,
             )
 
         launch()
         if not torch.cuda.is_current_stream_capturing():
             _MEGA_MHC_CAPTURE_STREAMS.add(torch.cuda.current_stream().cuda_stream)
+            if torch.cuda.graph.default_capture_stream is None:
+                # PyTorch creates its capture stream at the first graph; create it here so
+                # the barriers are on it before any capture.
+                torch.cuda.graph.default_capture_stream = torch.cuda.Stream(device=x_prev.device)
         capture_stream = torch.cuda.graph.default_capture_stream
         if (
             capture_stream is not None

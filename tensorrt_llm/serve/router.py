@@ -28,6 +28,7 @@ from tensorrt_llm.llmapi.disagg_utils import (MetadataServerConfig,
                                               RouterConfig, ServerRole)
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.conversation_id import get_request_routing_id
+from tensorrt_llm.serve.coordinator_auth import CoordinatorSession
 from tensorrt_llm.serve.metadata_server import JsonDictionary
 from tensorrt_llm.serve.openai_protocol import (ChatCompletionRequest,
                                                 ResponsesRequest)
@@ -52,6 +53,7 @@ COORDINATOR_FINISH_MAX_ATTEMPTS = 3
 COORDINATOR_FINISH_RETRY_DELAY_S = 0.1
 COORDINATOR_FINISH_TIMEOUT_S = 5.0
 COORDINATOR_FINISH_WORKERS = 16
+COORDINATOR_FINISH_BATCH_SIZE = 64
 COORDINATOR_FINISH_QUEUE_SIZE = 4096
 COORDINATOR_FINISH_DRAIN_TIMEOUT_S = 5.0
 # Backoff cap of a pooled /finish, which is retried until delivered (see _finish_async).
@@ -380,6 +382,15 @@ class Router(ABC):
         self._server_role = server_role
         self._lock = asyncio.Lock()
         self._monitor_task = None
+        # Wall-clock of the last poll that completed without error, used by
+        # ``monitoring_is_stale()``. ``None`` means monitoring was never
+        # started (a static server list), which is not staleness.
+        self._last_successful_poll: Optional[float] = None
+        # When the monitor task was created. Stands in for
+        # ``_last_successful_poll`` until the first poll lands, so a monitor
+        # whose every poll has failed still ages into staleness instead of
+        # holding the initial server list healthy forever.
+        self._monitor_started_at: Optional[float] = None
         self._session = None
         self._health_check_timeout = metadata_server_cfg.health_check_timeout if metadata_server_cfg else None
         self._server_preparation_func = server_preparation_func
@@ -415,6 +426,37 @@ class Router(ABC):
     @property
     def num_prepared_servers(self) -> int:
         return len(self._prepared_ready_servers)
+
+    def monitoring_is_stale(self, max_age_secs: float) -> bool:
+        """Whether metadata-driven monitoring has stopped keeping up.
+
+        True when the monitor task has ended, or when no poll has completed
+        within ``max_age_secs``. Both mean ``servers`` is no longer a
+        statement about the cluster, so a readiness probe must not trust it.
+
+        Before the first poll lands, the monitor's own start time is the
+        reference point. Otherwise a monitor whose every poll has failed since
+        startup would never age into staleness, and readiness would keep
+        trusting the initial server list -- the same fail-open this is meant
+        to close, just entered from startup rather than from a later death.
+
+        Always False when monitoring was never started -- a static server list
+        has no monitor to go stale, and its list is correct by construction.
+        """
+        if self._monitor_task is None:
+            return False
+        if self._monitor_task.done():
+            return True
+        # Explicit None checks throughout: 0.0 is a legitimate
+        # ``time.monotonic()`` value, and `or` would silently discard it.
+        reference = self._last_successful_poll
+        if reference is None:
+            reference = self._monitor_started_at
+        if reference is None:
+            # Task exists but was not created by ``start_server_monitoring()``.
+            # Nothing to measure against; do not invent staleness.
+            return False
+        return (time.monotonic() - reference) > max_age_secs
 
     @property
     def prepared_servers(self) -> set[str]:
@@ -516,6 +558,28 @@ class Router(ABC):
         logger.debug(
             f"Removed server {server}, current server list: {self._servers}")
 
+    async def mirror_servers(self, servers: List[str]) -> None:
+        """Replace the server list with ``servers`` without preparing them.
+
+        For a router whose servers are prepared elsewhere (the disaggregated
+        coordinator publishes the list): servers that leave lose their
+        prepared state and server info; servers that join are not prepared.
+        Unlike ``add_server``/``remove_server`` it fetches nothing and does
+        not stage servers.
+        """
+        async with self._lock:
+            old_servers = self._servers.copy()
+            if old_servers == servers:
+                return
+            self._servers = list(servers)
+            self._on_servers_updated(old_servers, self._servers)
+            self._prepared_ready_servers.intersection_update(servers)
+            self._server_info = {
+                server: info
+                for server, info in self._server_info.items()
+                if server in servers
+            }
+
     @abstractmethod
     async def get_next_server(self,
                               request: OpenAIRequest,
@@ -542,9 +606,20 @@ class Router(ABC):
 
     async def renew_request(self,
                             request: OpenAIRequest,
-                            req_id: Optional[int] = None) -> None:
-        """Extend a request reservation when retrying a backend request."""
-        del request, req_id
+                            req_id: Optional[int] = None,
+                            timeout_s: Optional[float] = None) -> None:
+        """Extend a request reservation while the backend request is active."""
+        del request, req_id, timeout_s
+
+    @property
+    def reservation_renewal_interval_s(self) -> Optional[float]:
+        """Interval in seconds for renewing active stream reservations, or None."""
+        return None
+
+    @property
+    def routing_key_is_cpu_bound(self) -> bool:
+        """Whether ``routing_key()`` does CPU-bound work and should run in a thread."""
+        return True
 
     @property
     def session(self) -> aiohttp.ClientSession:
@@ -559,6 +634,10 @@ class Router(ABC):
 
         logger.info(
             f"Starting server monitoring for {self._server_role} servers")
+        # Set before the task exists so staleness has a reference point from
+        # the very first poll onwards, including the polls that fail.
+        self._monitor_started_at = time.monotonic()
+        self._last_successful_poll = None
         self._monitor_task = asyncio.create_task(
             self._monitor_servers(poll_interval))
 
@@ -589,10 +668,15 @@ class Router(ABC):
                 role_specific_servers = self._filter_servers_by_role(
                     live_servers, server_key_map)
 
-                # Use filtered servers if available
+                # Use filtered servers if available. An empty list is a valid
+                # state -- every worker of this role is gone -- and must be
+                # published so readiness reflects it. Asserting here instead
+                # would kill the loop and leave a stale, healthy-looking list.
                 final_servers = role_specific_servers
-
-                assert final_servers, f"No {self._server_role} servers available"
+                if not final_servers:
+                    logger.warning(
+                        f"No live {self._server_role} servers; publishing an "
+                        "empty server list for this role")
 
                 # Update server list
                 async with self._lock:
@@ -619,17 +703,33 @@ class Router(ABC):
                         logger.debug(
                             f"No change in {self._server_role} server list: {len(self._servers)} servers"
                         )
-            except Exception as e:
-                logger.error(f"Error in server monitoring: {e}")
+                self._last_successful_poll = time.monotonic()
+            except asyncio.CancelledError:
                 raise
+            except Exception as e:
+                # Keep polling. Re-raising ends the loop, and a monitor that is
+                # no longer running leaves ``self._servers`` frozen on its last
+                # value -- which readiness would then read as healthy forever.
+                # ``_last_successful_poll`` is deliberately not updated, so
+                # ``monitoring_is_stale()`` starts reporting the gap.
+                logger.error(f"Error in server monitoring: {e}")
 
             # Wait before next poll
             await asyncio.sleep(poll_interval)
 
-    def _filter_servers_by_role(self, servers, server_key_map):
-        """Filter servers by role (context or generation)"""
+    def _filter_servers_by_role(self, servers: List[str],
+                                server_key_map: Dict[str, str]) -> List[str]:
+        """Filter servers by role (context or generation)
+
+        Returns an empty list when no server of this role is live. That is a
+        legitimate observation, not an error: callers such as a readiness
+        probe need to be able to see "this role has no workers left". Raising
+        here instead would kill the monitor loop and freeze ``self._servers``
+        on its last known-good value, which reports the role as healthy
+        forever.
+        """
         if not servers:
-            raise RuntimeError("No servers available")
+            return []
 
         filtered_servers = []
         # Invert to get {url: key} for lookup
@@ -846,6 +946,10 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
             await self._unregister_request(request)
 
     # ---- coordinator delegation -------------------------------------------------
+
+    @property
+    def routing_key_is_cpu_bound(self) -> bool:
+        return self._use_tokens
 
     def routing_key(self, request: OpenAIRequest) -> dict[str, int]:
         """Return the request's load weight for coordinator-side placement."""
@@ -1287,6 +1391,8 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
                  load_weight: float = 0.25,
                  load_cap: float = float("inf"),
                  enable_tokenization_cache: bool = False,
+                 checkpoint_format: Optional[str] = None,
+                 revision: Optional[str] = None,
                  **kwargs) -> None:
         super().__init__(server_role, servers, metadata_server_cfg,
                          metadata_server, **kwargs)
@@ -1296,7 +1402,9 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
             tokenizer_dir,
             use_harmony=use_harmony,
             model_path=model_path,
-            enable_tokenization_cache=enable_tokenization_cache)
+            enable_tokenization_cache=enable_tokenization_cache,
+            checkpoint_format=checkpoint_format,
+            revision=revision)
         self._init_load_balancing(servers, use_tokens)
         # TODO: use max_num_tokens? per server?
         self._max_batch_size = max_batch_size
@@ -1752,14 +1860,21 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
        conversation whose first request shares the longest block prefix
        with it (for example a subagent that starts from the context of an
        earlier sibling), when that prefix covers at least
-       ``new_conversation_min_match_blocks`` blocks and is specific to a
-       few conversations; else to the least-loaded server.  A prefix is
-       specific when one earlier conversation has it, or when the
-       conversations that have it are at most a 1/N share (N servers) of
-       the remembered conversations.  A prefix that more conversations
+       ``new_conversation_min_match_blocks`` blocks and
+       ``new_conversation_follow`` allows it; else to the least-loaded
+       server.  With ``"specific"`` (the default) the prefix must be
+       specific to a few conversations: one earlier conversation has it, or
+       the conversations that have it are at most a 1/N share (N servers)
+       of the remembered conversations.  A prefix that more conversations
        share, such as a common system prompt, is a preamble: following it
        would put more than one server's share of the new conversations on
-       one server.
+       one server.  With ``"always"`` every such match is followed, whatever
+       that server's load, and a server's load is its backlog: the
+       estimated uncached prompt tokens of the requests in flight on it.  A
+       request of a known conversation counts the growth of its prompt
+       since the conversation's previous request (at least one block), a
+       followed new conversation the part of its prompt past the matched
+       prefix, any other request its whole prompt.
     2. Implicit block-hash prefix matching — find the session whose
        stored block hashes share the longest prefix with the new request.
        If the match ratio exceeds ``match_threshold`` the request is
@@ -1801,6 +1916,7 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                  use_harmony: Optional[bool] = None,
                  enable_tokenization_cache: bool = False,
                  new_conversation_min_match_blocks: int = 32,
+                 new_conversation_follow: str = "specific",
                  **kwargs):
         super().__init__(server_role, servers, metadata_server_cfg,
                          metadata_server, **kwargs)
@@ -1812,17 +1928,43 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
 
         if new_conversation_min_match_blocks < 0:
             raise ValueError("new_conversation_min_match_blocks must be >= 0")
+        if new_conversation_follow not in ("specific", "always"):
+            raise ValueError("new_conversation_follow must be 'specific' or "
+                             f"'always', got {new_conversation_follow!r}")
         self._match_threshold = match_threshold
         self._use_token_ids = use_token_ids
         self._hash_skip_count = hash_skip_count
         self._max_sessions = max_sessions
         self._new_conv_min_match_blocks = new_conversation_min_match_blocks
+        # Follow every match and count load as the uncached-token backlog.
+        self._follow_every_match = (new_conversation_min_match_blocks > 0
+                                    and new_conversation_follow == "always")
         self._disagg_node_id = kwargs.get("disagg_node_id", 0)
 
         # conversation_id -> strided block hashes of its first request (LRU),
         # indexed by a prefix tree separate from the implicit-session one.
         self._conv_content: OrderedDict[str, list[int]] = OrderedDict()
         self._conv_content_trie = _BlockHashTrie()
+        # conversation_id -> estimated prompt tokens of its latest request,
+        # for the backlog load of its next request ("always" only).
+        self._conv_num_tokens: dict[str, int] = {}
+        # The requests in flight that set their conversation's entry above,
+        # chained in the order they set it: request key -> [conversation_id,
+        # the entry before it, key of the previous request in flight, key of
+        # the next]. A request that fails is taken out of the chain, so that
+        # a retry is not taken for a turn whose prompt the server holds.
+        # conversation_id -> key of the last request in its chain.
+        self._conv_tokens_undo: dict[object, list] = {}
+        self._conv_tokens_setter: dict[str, object] = {}
+        self._num_new_conversations = 0
+        self._num_new_conversations_followed = 0
+        if self._follow_every_match:
+            logger.info(
+                "ConversationRouter: new conversation_ids follow the longest "
+                "matching earlier conversation (min_match_blocks="
+                f"{self._new_conv_min_match_blocks}, tokens_per_block="
+                f"{self._tokens_per_block}); load is the backlog of "
+                "uncached prompt tokens")
 
         # conversation_id -> (server, block_hashes)  LRU-ordered
         self._session_table: OrderedDict[str,
@@ -2120,16 +2262,109 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         content_hashes = self._conv_content.pop(conv_id, None)
         if content_hashes is not None:
             self._conv_content_trie.remove(conv_id, content_hashes)
+        self._conv_num_tokens.pop(conv_id, None)
+        self._conv_tokens_setter.pop(conv_id, None)
 
-    def _place_conversation(self, conv_id: str,
-                            content_hashes: Optional[list[int]],
-                            exclude_server: Optional[str]) -> str:
+    def _record_conversation_tokens_setter(self, key: object, conv_id: str,
+                                           previous: Optional[int]):
+        """Note that the request *key* set *conv_id*'s prompt-token entry.
+
+        *previous* is the entry before it. Call with ``self._lock`` held.
+        """
+        prev_key = self._conv_tokens_setter.get(conv_id)
+        if prev_key is not None:
+            self._conv_tokens_undo[prev_key][3] = key
+        self._conv_tokens_undo[key] = [conv_id, previous, prev_key, None]
+        self._conv_tokens_setter[conv_id] = key
+
+    def _finish_conversation_tokens(self, key: object, success: bool):
+        """Settle the prompt-token entry the request *key* set, if any.
+
+        A request that succeeds leaves its entry, and the requests of its
+        conversation in flight before it no longer set the entry. One that
+        fails is taken out of its conversation's chain: if a later request is
+        in flight, that one puts back the entry from before the failed one
+        should it fail too; otherwise that entry is put back now. Call with
+        ``self._lock`` held.
+        """
+        undo = self._conv_tokens_undo.pop(key, None)
+        if undo is None:
+            return
+        conv_id, previous, prev_key, next_key = undo
+        if success:
+            if prev_key is not None:
+                self._conv_tokens_undo[prev_key][3] = None
+            if next_key is not None:
+                self._conv_tokens_undo[next_key][2] = None
+            elif self._conv_tokens_setter.get(conv_id) == key:
+                del self._conv_tokens_setter[conv_id]
+            return
+        if prev_key is not None:
+            self._conv_tokens_undo[prev_key][3] = next_key
+        if next_key is not None:
+            later = self._conv_tokens_undo[next_key]
+            later[1], later[2] = previous, prev_key
+            return
+        if self._conv_tokens_setter.get(conv_id) != key:
+            # A later request succeeded, or placing the conversation again
+            # dropped its entry, since.
+            return
+        if previous is None:
+            self._conv_num_tokens.pop(conv_id, None)
+        else:
+            self._conv_num_tokens[conv_id] = previous
+        if prev_key is None:
+            del self._conv_tokens_setter[conv_id]
+        else:
+            self._conv_tokens_setter[conv_id] = prev_key
+
+    def _request_tokens(self, request: OpenAIRequest) -> tuple[int, float]:
+        """``(estimated prompt tokens, tokens per hash block)`` of *request*.
+
+        Text is estimated at ``CHAR_PER_TOKEN`` characters per token, and so
+        is a hash block of code points; nothing is tokenized.
+        """
+        token_ids = self._try_extract_token_ids(request)
+        if token_ids is not None:
+            return (sum(len(ids)
+                        for ids in token_ids), float(self._tokens_per_block))
+        num_tokens = max(
+            len(self._extract_text(request)) // self.CHAR_PER_TOKEN, 1)
+        block_tokens = (self._tokens_per_block if self._use_token_ids else
+                        self._tokens_per_block / self.CHAR_PER_TOKEN)
+        return num_tokens, float(block_tokens)
+
+    def _known_conversation_load(self, conv_id: str,
+                                 num_tokens: Optional[int]) -> Optional[int]:
+        """Backlog of a request of a known conversation.
+
+        The growth of its prompt since the conversation's previous request,
+        which is what the context server has to compute; at least one block.
+        None without *num_tokens*.
+        """
+        if num_tokens is None:
+            return None
+        previous = self._conv_num_tokens.get(conv_id)
+        self._conv_num_tokens[conv_id] = num_tokens
+        if previous is None:
+            return num_tokens
+        return max(num_tokens - previous, self._tokens_per_block)
+
+    def _place_conversation(
+            self,
+            conv_id: str,
+            content_hashes: Optional[list[int]],
+            exclude_server: Optional[str],
+            num_tokens: Optional[int] = None,
+            block_tokens: Optional[float] = None) -> tuple[str, Optional[int]]:
         """Pin *conv_id*, which has no routable server, to a server.
 
         It follows the earlier conversation whose first request shares the
-        longest prefix with *content_hashes* when that prefix is long enough
-        and specific to a few conversations (see the class docstring), else
-        goes to the least-loaded server.  Call with ``self._lock`` held.
+        longest prefix with *content_hashes* when that prefix covers at least
+        ``new_conversation_min_match_blocks`` blocks and
+        ``new_conversation_follow`` allows it (see the class docstring), else
+        goes to the least-loaded server.  Returns the server and the request's
+        backlog (None without *num_tokens*).  Call with ``self._lock`` held.
         """
         self._forget_conversation_content(conv_id)
         match_id, depth = None, 0
@@ -2139,9 +2374,9 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                 lambda cid: self._is_routable_session(cid, exclude_server))
         match_blocks = depth * CONVERSATION_CONTENT_STRIDE
         sharers = 0
-        follow = False
-        if (match_id is not None
-                and match_blocks >= self._new_conv_min_match_blocks):
+        follow = (match_id is not None
+                  and match_blocks >= self._new_conv_min_match_blocks)
+        if follow and not self._follow_every_match:
             # Conversations whose first request has the matched prefix; it is
             # specific while they are one, or at most a server's share.
             sharers = self._conv_content_trie.session_count(
@@ -2160,10 +2395,26 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         self._update_session(conv_id, server, [])
         if content_hashes:
             self._remember_conversation_content(conv_id, content_hashes)
+        load = None
+        if num_tokens is not None:
+            self._conv_num_tokens[conv_id] = num_tokens
+            load = num_tokens
+            if follow:
+                match_tokens = int(match_blocks *
+                                   (block_tokens or self._tokens_per_block))
+                load = max(num_tokens - match_tokens, self._tokens_per_block)
         logger.debug(f"ConversationRouter: NEW conv_id={conv_id} -> "
                      f"server={server}, matched_blocks={match_blocks}, "
-                     f"sharers={sharers}")
-        return server
+                     f"sharers={sharers}, followed={follow}")
+        if self._new_conv_min_match_blocks > 0:
+            self._num_new_conversations += 1
+            self._num_new_conversations_followed += int(follow)
+            if self._num_new_conversations % 256 == 0:
+                logger.info("ConversationRouter: "
+                            f"{self._num_new_conversations_followed}/"
+                            f"{self._num_new_conversations} new conversations "
+                            "followed a matching earlier conversation")
+        return server, load
 
     # ── public interface ──
 
@@ -2183,7 +2434,11 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         # conversation_id without a routable server is hashed, to place it,
         # in a thread so that the event loop keeps dispatching meanwhile.
         if conv_id:
-            weight = self._estimate_content_weight(request)
+            num_tokens = block_tokens = weight = None
+            if self._follow_every_match:
+                num_tokens, block_tokens = self._request_tokens(request)
+            else:
+                weight = self._estimate_content_weight(request)
             content_hashes = None
             if self._needs_content(conv_id, exclude_server):
                 content_hashes = await asyncio.to_thread(
@@ -2193,12 +2448,21 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                     # Sticky hit: keep the pinned server, refresh LRU only.
                     server = self._session_table[conv_id][0]
                     self._session_table.move_to_end(conv_id)
+                    previous = self._conv_num_tokens.get(conv_id)
+                    load = self._known_conversation_load(conv_id, num_tokens)
                 else:
                     # New conversation_id (or its server is gone/excluded).
-                    server = self._place_conversation(conv_id, content_hashes,
-                                                      exclude_server)
+                    # Placing it drops its entry: the server holds none of it.
+                    previous = None
+                    server, load = self._place_conversation(
+                        conv_id, content_hashes, exclude_server, num_tokens,
+                        block_tokens)
+                if num_tokens is not None:
+                    self._record_conversation_tokens_setter(
+                        id(request), conv_id, previous)
                 await self._register_request(server, request)
-                self._add_content_load(server, request, weight)
+                self._add_content_load(server, request,
+                                       weight if load is None else load)
                 return server, {
                     "server_info": self._server_info.get(server, {})
                 }
@@ -2240,10 +2504,11 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                              session: Optional[aiohttp.ClientSession] = None,
                              success: bool = True,
                              req_id: Optional[int] = None):
-        del session, success, req_id
+        del session, req_id
         async with self._lock:
             server = await self._unregister_request(request)
             self._remove_content_load(server, request)
+            self._finish_conversation_tokens(id(request), success)
             loads = {s: self._get_content_load(s) for s in self._servers}
             logger.debug(f"ConversationRouter: FINISH server={server}, "
                          f"content_loads={loads}")
@@ -2256,16 +2521,34 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
     # and answers ROUTING_CONTENT_REQUIRED; the worker then repeats it with
     # content_routing_key(), so only those requests are hashed.
 
+    @property
+    def routing_key_is_cpu_bound(self) -> bool:
+        return self._follow_every_match
+
     def routing_key(self, request: OpenAIRequest):
-        """The conversation_id (or None); no tokenization on the worker."""
-        return self._get_conversation_id(request)
+        """The conversation_id (or None); no tokenization on the worker.
+
+        With ``new_conversation_follow="always"``:
+        ``{"conversation_id", "num_tokens"}`` with a character-count token
+        estimate for the backlog load, also for a request without a
+        conversation_id, so that every request counts in tokens.
+        """
+        conv_id = self._get_conversation_id(request)
+        if not self._follow_every_match:
+            return conv_id
+        num_tokens, _ = self._request_tokens(request)
+        return {"conversation_id": conv_id, "num_tokens": num_tokens}
 
     def content_routing_key(self, request: OpenAIRequest) -> dict:
         """Routing key carrying the content needed to place a new conversation."""
-        return {
+        key = {
             "conversation_id": self._get_conversation_id(request),
             "block_hashes": self._conversation_content_hashes(request),
         }
+        if self._follow_every_match:
+            key["num_tokens"], key["block_tokens"] = self._request_tokens(
+                request)
+        return key
 
     async def get_next_server_by_key(self,
                                      routing_key,
@@ -2278,46 +2561,63 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         placement needs the request content.
         """
         conv_id = routing_key
-        content_hashes = None
+        content_hashes = num_tokens = block_tokens = None
         if isinstance(routing_key, dict):
-            conv_id = routing_key["conversation_id"]
-            content_hashes = routing_key["block_hashes"]
+            conv_id = routing_key.get("conversation_id")
+            content_hashes = routing_key.get("block_hashes")
+            num_tokens = routing_key.get("num_tokens")
+            block_tokens = routing_key.get("block_tokens")
         self._validate_servers_available()
         async with self._lock:
+            load = previous = None
             if conv_id and self._is_routable_session(conv_id, exclude_server):
                 server = self._session_table[conv_id][0]
                 self._session_table.move_to_end(conv_id)
+                previous = self._conv_num_tokens.get(conv_id)
+                load = self._known_conversation_load(conv_id, num_tokens)
             elif conv_id:
                 if (content_hashes is None
                         and self._needs_content(conv_id, exclude_server)):
                     return None, {ROUTING_CONTENT_REQUIRED: True}, req_id
-                server = self._place_conversation(conv_id, content_hashes,
-                                                  exclude_server)
+                server, load = self._place_conversation(conv_id, content_hashes,
+                                                        exclude_server,
+                                                        num_tokens,
+                                                        block_tokens)
             else:
                 server = self._select_least_loaded(exclude_server)
                 if server is None:
                     raise ValueError(
                         f"No available servers after excluding {exclude_server}"
                     )
-            # Request-count load (no request object at the coordinator). Keyed by
-            # the disagg req_id -- the sole id crossing the HTTP hop on /finish.
+                load = num_tokens
+            # The backlog when the key carries a token count, else 1
+            # (request-count load: there is no request object at the
+            # coordinator). Keyed by the disagg req_id -- the sole id crossing
+            # the HTTP hop on /finish.
+            load = 1 if load is None else load
             self._server_content_load[server] = (
-                self._server_content_load.get(server, 0) + 1)
+                self._server_content_load.get(server, 0) + load)
             if req_id is not None:
-                self._coord_pending[req_id] = server
+                self._coord_pending[req_id] = (server, load)
+                if conv_id and num_tokens is not None:
+                    self._record_conversation_tokens_setter(("req_id", req_id),
+                                                            conv_id, previous)
         return server, {
             "server_info": self._server_info.get(server, {})
         }, req_id
 
     async def finish_request_by_id(self, req_id, success=True):
-        del success
         if req_id is None:
             return
         async with self._lock:
-            server = self._coord_pending.pop(req_id, None)
-            if server and server in self._server_content_load:
+            self._finish_conversation_tokens(("req_id", req_id), success)
+            pending = self._coord_pending.pop(req_id, None)
+            if pending is None:
+                return
+            server, load = pending
+            if server in self._server_content_load:
                 self._server_content_load[server] = max(
-                    0, self._server_content_load[server] - 1)
+                    0, self._server_content_load[server] - load)
 
 
 class _CoordinatorFinishError(RuntimeError):
@@ -2326,6 +2626,10 @@ class _CoordinatorFinishError(RuntimeError):
     def __init__(self, status: int, message: str):
         super().__init__(message)
         self.status = status
+
+
+class ReservationNotFoundError(ValueError):
+    """Raised when renewing a coordinator reservation that is no longer active."""
 
 
 class CoordinatorDelegatingRouter(Router):
@@ -2346,11 +2650,14 @@ class CoordinatorDelegatingRouter(Router):
     service needs no worker-specific branching.
     """
 
-    def __init__(self,
-                 coordinator_url: str,
-                 local_router: "Router",
-                 role: str,
-                 request_timeout_s: float = 5.0):
+    def __init__(
+            self,
+            coordinator_url: str,
+            local_router: "Router",
+            role: str,
+            request_timeout_s: float = 5.0,
+            session_provider: Optional[Callable[[],
+                                                CoordinatorSession]] = None):
         # Intentionally NOT calling Router.__init__: this is a thin proxy whose
         # server-pool state lives on the wrapped local router (see __getattr__).
         # coordinator_url may be a TCP URL or unix:/path (UDS avoids the TCP
@@ -2369,7 +2676,11 @@ class CoordinatorDelegatingRouter(Router):
                                   if self.pooled else request_timeout_s)
         # Ask /select for the output-length prediction (output_length_prediction).
         self._predict_output_length = False
-        self._session: Optional[aiohttp.ClientSession] = None
+        self._session: Optional[CoordinatorSession] = None
+        # The coordinator session of the owner, which signs the requests with the
+        # owner's key and closes the session; without one this router opens and
+        # closes an unsigned session of its own.
+        self._session_provider = session_provider
         # A pooled seat is a hard admission cap released only by its /finish: the pooled
         # queue is unbounded, and each finish is retried until the coordinator would have
         # expired the reservation itself.
@@ -2377,20 +2688,25 @@ class CoordinatorDelegatingRouter(Router):
             maxsize=0 if self.pooled else COORDINATOR_FINISH_QUEUE_SIZE)
         self._finish_workers: set[asyncio.Task] = set()
         self._dropped_finishes = 0
-        self._pooled_finish_window_s = None
-        if self.pooled:
-            from tensorrt_llm.serve.disagg_coordinator import (
-                pooled_reservation_timeout, reservation_timeout)
-
-            # The coordinator's own expiry of the seat (it gets the same request timeout).
-            self._pooled_finish_window_s = pooled_reservation_timeout(
-                reservation_timeout(request_timeout_s=request_timeout_s))
+        from tensorrt_llm.serve.disagg_coordinator import (
+            pooled_reservation_timeout, reservation_timeout)
+        base_reservation_timeout = reservation_timeout(
+            request_timeout_s=request_timeout_s)
+        self._reservation_timeout_s: Optional[float] = (
+            pooled_reservation_timeout(base_reservation_timeout)
+            if self.pooled else base_reservation_timeout)
+        # The coordinator's own expiry of the seat (it gets the same request timeout).
+        self._pooled_finish_window_s = (self._reservation_timeout_s
+                                        if self.pooled else None)
         # Coordinator HTTP-client API latency (includes network round-trip to the
         # coordinator + its in-process handler). Compare against the owner-side
         # [coord_api] to isolate the fleet /select|/finish HTTP overhead.
         from tensorrt_llm.serve.responses_utils import PeriodicLatencyLogger
         self._select_lat = PeriodicLatencyLogger(f"client.select[{role}]")
         self._finish_lat = PeriodicLatencyLogger(f"client.finish[{role}]")
+        self._finish_batch_lat = PeriodicLatencyLogger(
+            f"client.finish_batch[{role}]")
+        self._batch_finish_supported = True
 
     def __getattr__(self, name):
         # servers / prepare_servers / num_prepared_servers / start_server_monitoring
@@ -2398,7 +2714,9 @@ class CoordinatorDelegatingRouter(Router):
         return getattr(self._local, name)
 
     @property
-    def session(self) -> aiohttp.ClientSession:
+    def session(self) -> CoordinatorSession:
+        if self._session_provider is not None:
+            return self._session_provider()
         if self._session is None:
             from tensorrt_llm.serve.disagg_coordinator import \
                 make_coordinator_session
@@ -2410,18 +2728,18 @@ class CoordinatorDelegatingRouter(Router):
 
     async def sync_servers(self, servers: list[str]) -> None:
         """Mirror the coordinator server list without preparing worker state."""
-        async with self._local._lock:
-            old_servers = self._local._servers.copy()
-            if old_servers == servers:
-                return
-            self._local._servers = list(servers)
-            self._local._on_servers_updated(old_servers, self._local._servers)
-            self._local._prepared_ready_servers.intersection_update(servers)
-            self._local._server_info = {
-                server: info
-                for server, info in self._local._server_info.items()
-                if server in servers
-            }
+        await self._local.mirror_servers(servers)
+
+    async def mirror_servers(self, servers: List[str]) -> None:
+        """Mirror ``servers`` onto the wrapped local router.
+
+        The inherited ``Router.mirror_servers`` would run on this wrapper,
+        which holds no server-pool state of its own (``__init__`` skips
+        ``Router.__init__``): its reads would reach the wrapped router via
+        ``__getattr__`` but its assignments would create attributes on the
+        wrapper, silently splitting the state. Delegate explicitly instead.
+        """
+        await self._local.mirror_servers(servers)
 
     def set_unpredicted_priority(self, priority: float) -> None:
         # The local router computes the routing key's priority.
@@ -2480,10 +2798,12 @@ class CoordinatorDelegatingRouter(Router):
                               request: OpenAIRequest,
                               exclude_server: Optional[str] = None,
                               req_id: Optional[int] = None) -> tuple[str, dict]:
-        # routing_key() tokenizes + block-hashes the prompt (CPU-bound for
-        # kv_cache_aware); run it in a thread so it doesn't block the fleet worker
-        # event loop driving the concurrent streams.
-        key = await asyncio.to_thread(self._local.routing_key, request)
+        # Offload routing_key() to a worker thread only for routers that perform
+        # CPU-bound work (such as tokenization or block hashing).
+        if self._local.routing_key_is_cpu_bound:
+            key = await asyncio.to_thread(self._local.routing_key, request)
+        else:
+            key = self._local.routing_key(request)
         prediction_inputs = self._output_length_inputs(request)
         if prediction_inputs is not None and isinstance(key, dict):
             key[OUTPUT_LENGTH_KEY] = prediction_inputs
@@ -2548,6 +2868,10 @@ class CoordinatorDelegatingRouter(Router):
         if body["server"] is None:
             raise ValueError(f"coordinator /select placed no {self._role} "
                              f"server: {info}")
+        lease_s = body.get("reservation_timeout_s")
+        if (isinstance(lease_s, (int, float)) and not isinstance(lease_s, bool)
+                and lease_s > 0):
+            self._reservation_timeout_s = float(lease_s)
         # Only ConversationRouter asks for content, and it never asks for a prediction.
         prediction = info.get(OUTPUT_LENGTH_KEY)
         if isinstance(prediction, dict):
@@ -2615,17 +2939,41 @@ class CoordinatorDelegatingRouter(Router):
                     f"coordinator expiration will release dropped requests "
                     f"(dropped={self._dropped_finishes})")
 
+    @property
+    def reservation_renewal_interval_s(self) -> Optional[float]:
+        """Renew active stream reservations well before coordinator expiry."""
+        if (self._reservation_timeout_s is None
+                or self._reservation_timeout_s <= 0):
+            return None
+        return self._reservation_timeout_s / 3.0
+
     async def renew_request(self,
                             request: OpenAIRequest,
-                            req_id: Optional[int] = None) -> None:
+                            req_id: Optional[int] = None,
+                            timeout_s: Optional[float] = None) -> None:
         req_id = self._request_id(request, req_id)
         payload = {"role": self._role, "req_id": req_id}
-        async with self.session.post(f"{self._coordinator_url}/renew",
-                                     data=msgpack.packb(payload,
-                                                        use_bin_type=True),
-                                     headers=_MSGPACK_HEADERS,
-                                     timeout=self._request_timeout_s) as resp:
+        renew_timeout = (
+            min(self._request_timeout_s, COORDINATOR_FINISH_TIMEOUT_S)
+            if self._request_timeout_s > 0 else COORDINATOR_FINISH_TIMEOUT_S)
+        if (self._reservation_timeout_s is not None
+                and self._reservation_timeout_s > 0):
+            # Cap each /renew attempt at one renewal interval (lease / 3) so a
+            # timed-out attempt still leaves room to back off and retry before expiry.
+            renew_timeout = min(renew_timeout,
+                                self._reservation_timeout_s / 3.0)
+        if timeout_s is not None and timeout_s > 0:
+            renew_timeout = min(renew_timeout, timeout_s)
+        async with self.session.post(
+                f"{self._coordinator_url}/renew",
+                data=msgpack.packb(payload, use_bin_type=True),
+                headers=_MSGPACK_HEADERS,
+                timeout=aiohttp.ClientTimeout(total=renew_timeout)) as resp:
             body = msgpack.unpackb(await resp.read(), raw=False)
+            if resp.status == 404:
+                raise ReservationNotFoundError(
+                    f"coordinator /renew returned {resp.status}: "
+                    f"{body.get('error', body)}")
             if resp.status != 200:
                 raise ValueError(f"coordinator /renew returned {resp.status}: "
                                  f"{body.get('error', body)}")
@@ -2639,11 +2987,96 @@ class CoordinatorDelegatingRouter(Router):
 
     async def _finish_worker(self) -> None:
         while True:
-            req_id, success = await self._finish_queue.get()
+            first = await self._finish_queue.get()
+            if not self.pooled and self._batch_finish_supported:
+                batch = [first]
+                while len(batch) < COORDINATOR_FINISH_BATCH_SIZE:
+                    try:
+                        batch.append(self._finish_queue.get_nowait())
+                    except asyncio.QueueEmpty:
+                        break
+                try:
+                    if len(batch) == 1:
+                        await self._finish_async(*batch[0])
+                    else:
+                        await self._finish_batch_async(batch)
+                finally:
+                    for _ in batch:
+                        self._finish_queue.task_done()
+            else:
+                req_id, success = first
+                try:
+                    await self._finish_async(req_id, success)
+                finally:
+                    self._finish_queue.task_done()
+
+    @staticmethod
+    async def _read_finish_error(resp: aiohttp.ClientResponse) -> Any:
+        raw_body = await resp.read()
+        try:
+            body = msgpack.unpackb(raw_body, raw=False)
+        except Exception:  # noqa: BLE001
+            body = raw_body.decode(errors="replace")
+        return body.get("error", body) if isinstance(body, dict) else body
+
+    async def _finish_batch_async(self, batch: list[tuple[int, bool]]) -> None:
+        """POST a batched ``/finish`` payload with retries and single-item fallback."""
+        _t0 = time.monotonic()
+        try:
+            payload = msgpack.packb(
+                {
+                    "role": self._role,
+                    "items": [[rid, ok] for rid, ok in batch],
+                },
+                use_bin_type=True,
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(
+                f"CoordinatorDelegatingRouter failed to encode finish batch "
+                f"({len(batch)} items): {e}")
+            return
+        timeout_s = min(self._request_timeout_s, COORDINATOR_FINISH_TIMEOUT_S)
+        for attempt in range(1, COORDINATOR_FINISH_MAX_ATTEMPTS + 1):
             try:
-                await self._finish_async(req_id, success)
-            finally:
-                self._finish_queue.task_done()
+                fallback_single = False
+                async with self.session.post(f"{self._coordinator_url}/finish",
+                                             data=payload,
+                                             headers=_MSGPACK_HEADERS,
+                                             timeout=timeout_s) as resp:
+                    if resp.status == 400:
+                        error = await self._read_finish_error(resp)
+                        if self._batch_finish_supported:
+                            logger.warning(
+                                f"Disabling coordinator /finish batching after "
+                                f"HTTP 400 ({error}); falling back to per-item "
+                                f"/finish")
+                        self._batch_finish_supported = False
+                        fallback_single = True
+                    elif resp.status != 200:
+                        error = await self._read_finish_error(resp)
+                        raise _CoordinatorFinishError(
+                            resp.status,
+                            f"coordinator /finish batch returned {resp.status}: {error}"
+                        )
+                if fallback_single:
+                    for rid, ok in batch:
+                        await self._finish_async(rid, ok)
+                    return
+                self._finish_batch_lat.record(time.monotonic() - _t0)
+                return
+            except Exception as e:  # noqa: BLE001
+                if attempt == COORDINATOR_FINISH_MAX_ATTEMPTS:
+                    logger.warning(
+                        f"CoordinatorDelegatingRouter finish batch "
+                        f"({len(batch)} items) failed after {attempt} "
+                        f"attempts: {e}")
+                    return
+                delay = COORDINATOR_FINISH_RETRY_DELAY_S * (2**min(
+                    attempt - 1, 16))
+                logger.warning(
+                    f"CoordinatorDelegatingRouter finish batch attempt "
+                    f"{attempt} failed: {e}; retrying")
+                await asyncio.sleep(delay)
 
     async def _finish_async(self, req_id: int, success: bool):
         """POST /finish with retries.
@@ -2673,13 +3106,7 @@ class CoordinatorDelegatingRouter(Router):
                         timeout=min(self._request_timeout_s,
                                     COORDINATOR_FINISH_TIMEOUT_S)) as resp:
                     if resp.status != 200:
-                        raw_body = await resp.read()
-                        try:
-                            body = msgpack.unpackb(raw_body, raw=False)
-                        except Exception:  # noqa: BLE001
-                            body = raw_body.decode(errors="replace")
-                        error = body.get("error", body) if isinstance(
-                            body, dict) else body
+                        error = await self._read_finish_error(resp)
                         raise _CoordinatorFinishError(
                             resp.status,
                             f"coordinator /finish returned {resp.status}: {error}"
@@ -2694,10 +3121,12 @@ class CoordinatorDelegatingRouter(Router):
                 else:
                     delay = min(delay,
                                 COORDINATOR_POOLED_FINISH_MAX_RETRY_DELAY_S)
+                    # A malformed finish is never taken; a refused signature (401,
+                    # for example while clocks are apart) may be taken later.
                     give_up = (isinstance(e, _CoordinatorFinishError)
-                               and 400 <= e.status < 500) or (time.monotonic() +
-                                                              delay
-                                                              >= give_up_at)
+                               and 400 <= e.status < 500
+                               and e.status != 401) or (time.monotonic() + delay
+                                                        >= give_up_at)
                 if give_up:
                     logger.warning(
                         f"CoordinatorDelegatingRouter finish failed after "
@@ -2764,7 +3193,7 @@ def create_router(
     if router_class is None:
         raise ValueError(f"Unsupported router type: {router_type}. "
                          f"Supported types are: {list(router_map.keys())}")
-    extra_args = router_config.args if router_config else {}
+    extra_args = router_config.args.copy() if router_config else {}
     if extra_args.get("max_requests_per_server") is not None:
         if router_class is not LoadBalancingRouter:
             raise ValueError("max_requests_per_server needs the load_balancing "

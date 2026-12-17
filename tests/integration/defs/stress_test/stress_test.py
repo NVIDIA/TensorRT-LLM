@@ -39,16 +39,18 @@ import threading
 import time
 from dataclasses import dataclass, field
 from glob import glob
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 import pandas as pd
 import pytest
 import requests
 import yaml
 from defs.common import get_free_port_in_ci, parse_gsm8k_output
-from defs.conftest import get_device_count, get_device_memory, llm_models_root
+from defs.conftest import (get_device_count, get_device_memory, get_sm_version,
+                           is_sm_100f, is_sm_120f, llm_models_root)
 from defs.trt_test_alternative import (Popen, cleanup_process_tree, print_info,
                                        print_warning)
+from test_common.moe_tactics import fp8_block_scales_moe_tactic
 
 # Install aiperf in requirements-dev.txt will affect triton and pytorch version mismatch
 # def aiperf_install():
@@ -106,7 +108,7 @@ class ServerConfig:
     @property
     def url(self) -> str:
         """Get the server URL"""
-        return f"http://localhost:{self.port}"
+        return f"http://{self.host}:{self.port}"
 
 
 @dataclass(frozen=True)
@@ -666,34 +668,31 @@ def stress_test(config,
 
         extra_llm_options["enable_attention_dp"] = True
 
-        # Set MOE backend based on GPU architecture and checkpoint type
-        # B200/GB200 (Blackwell, SM100+) with FP8 checkpoints: use DEEPGEMM backend
-        # B200/GB200 (Blackwell, SM100+) with NVFP4 checkpoints: use CUTEDSL backend
-        # H100/H200 (Hopper, SM90) with FP8 checkpoints: use CUTLASS backend (default)
-        try:
-            import torch
-            if torch.cuda.is_available():
-                device_capability = torch.cuda.get_device_capability(0)
-                is_blackwell = device_capability[0] >= 10
-                is_nvfp4 = "FP4" in config.model_dir.upper()
+        # Pin the MoE tactic per GPU family and checkpoint type:
+        # SM100 family (B200/GB200/B300/GB300): CuteDSL grouped GEMM for NVFP4,
+        #   DeepGEMM grouped GEMM for FP8 block scales;
+        # SM120 family with NVFP4: CUTLASS (the b12x kernels do not support
+        #   the attention DP and expert parallelism set above);
+        # any other case (Hopper, SM120 family with FP8): the default AUTO
+        #   selection.
+        sm_version = get_sm_version()
+        is_nvfp4 = "FP4" in config.model_dir.upper()
+        moe_tactic = None
+        if is_sm_100f(sm_version):
+            moe_tactic = ("cutedsl.grouped_gemm"
+                          if is_nvfp4 else fp8_block_scales_moe_tactic())
+        elif is_sm_120f(sm_version) and is_nvfp4:
+            moe_tactic = "cutlass"
 
-                if is_blackwell:
-                    if is_nvfp4:
-                        moe_backend = "CUTEDSL"
-                    else:
-                        moe_backend = "DEEPGEMM"
-
-                    extra_llm_options["moe_config"] = {
-                        "backend": moe_backend,
-                    }
-                    checkpoint_type = "NVFP4" if is_nvfp4 else "FP8"
-                    print_info(
-                        f"Detected GPU architecture is SM{device_capability[0]}{device_capability[1]} (Blackwell), "
-                        f"using {moe_backend} MOE backend for DeepSeek-R1/DeepSeek-V3 with {checkpoint_type} checkpoints"
-                    )
-        except Exception as e:
-            print_warning(f"Failed to detect GPU architecture: {e}. "
-                          "Using default MOE backend (CUTLASS).")
+        if moe_tactic is not None:
+            extra_llm_options["moe_config"] = {
+                "tactic": moe_tactic,
+            }
+            checkpoint_type = "NVFP4" if is_nvfp4 else "FP8"
+            print_info(
+                f"Detected GPU architecture is SM{sm_version}, "
+                f"using MoE tactic {moe_tactic} for DeepSeek-R1/DeepSeek-V3 with {checkpoint_type} checkpoints"
+            )
 
         extra_llm_options.update({
             "cuda_graph_config": {
@@ -719,7 +718,7 @@ def stress_test(config,
                 "enable_padding": True,
             },
             "moe_config": {
-                "backend": "TRTLLM",
+                "tactic": "trtllm_gen",
             },
             "kv_cache_config": {
                 # FP8 KV cache is required on SM103 when chunked prefill or
@@ -948,7 +947,8 @@ def create_aiperf_command(model_name,
                           input_len_mean=PerformanceParams.input_len_mean,
                           input_len_std=PerformanceParams.input_len_std,
                           output_len_mean=PerformanceParams.output_len_mean,
-                          output_len_std=PerformanceParams.output_len_std):
+                          output_len_std=PerformanceParams.output_len_std,
+                          artifact_dir: Optional[str] = None):
     """
     Create a command list for aiperf with standardized parameters.
 
@@ -968,6 +968,7 @@ def create_aiperf_command(model_name,
         input_len_std: Standard deviation of input length
         output_len_mean: Mean output length
         output_len_std: Standard deviation of output length
+        artifact_dir: Optional per-run output directory.
 
     Returns:
         List of command-line arguments for aiperf
@@ -1004,7 +1005,7 @@ def create_aiperf_command(model_name,
         "--concurrency",
         str(concurrency),
         "--output-artifact-dir",
-        os.path.join(
+        artifact_dir if artifact_dir is not None else os.path.join(
             ARTIFACTS_DIR,
             f"{model_name}-openai-completions-concurrency{concurrency}"),
         # "--verbose",
@@ -1015,7 +1016,8 @@ def run_aiperf_process(cmd,
                        test_start_time,
                        test_timeout,
                        server_config,
-                       request_counter=None):
+                       request_counter=None,
+                       health_check: Optional[Callable[[], None]] = None):
     """
     Run a aiperf process and monitor both the process and server health.
 
@@ -1028,6 +1030,10 @@ def run_aiperf_process(cmd,
         test_timeout: Timeout for the test in seconds
         server_config: Server configuration object
         request_counter: Optional counter to track requests
+        health_check: Optional cluster check run on every 0.5 s poll and after
+            a zero exit; raises on failure. When supplied, cleanup immediately
+            kills the process tree instead of sending SIGTERM and waiting for
+            GRACEFUL_TERMINATION_TIMEOUT.
 
     Returns:
         Boolean indicating whether the process completed successfully
@@ -1070,6 +1076,8 @@ def run_aiperf_process(cmd,
         process_completed = False
 
         while process.poll() is None:
+            if health_check is not None:
+                health_check()
             current_time = time.time()
 
             elapsed_time = current_time - test_start_time
@@ -1114,6 +1122,8 @@ def run_aiperf_process(cmd,
                     f"--- aiperf stderr (last 50 lines) ---\n"
                     f"{captured_stderr}")
             else:
+                if health_check is not None:
+                    health_check()
                 print_info("aiperf completed successfully")
                 process_completed = True
         else:
@@ -1122,11 +1132,16 @@ def run_aiperf_process(cmd,
                 "aiperf did not complete normally, will terminate")
     finally:
         if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=GRACEFUL_TERMINATION_TIMEOUT)
-            except subprocess.TimeoutExpired:
+            if health_check is not None:
                 cleanup_process_tree(process, has_session=True)
+            else:
+                process.terminate()
+                try:
+                    process.wait(timeout=GRACEFUL_TERMINATION_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    cleanup_process_tree(process, has_session=True)
+        stdout_reader.join(timeout=5)
+        stderr_reader.join(timeout=5)
         if process.stdout:
             process.stdout.close()
         if process.stderr:

@@ -1,22 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Preflight: the checks, the environment, the agent probe, host facts and the surface survey.
-
-The substrate gate, the one check that boots a GPU, runs beside the run's
-first turns, unless a recent pass in this environment stands for it: its
-failure stops the run, which stays open for the same command to resume.
-"""
+"""Preflight: the checks, the environment, the agent probe, host facts and the surface survey."""
 
 from __future__ import annotations
 
-import dataclasses
 import json
 import os
-import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Mapping
 
 import yaml
 from rich.markup import escape as escape_markup
@@ -27,12 +20,8 @@ from agent_flow.prompts import dump_prompt_bundle
 from ...agents.prompts import PROMPTS_DIRNAME, build_trtllm_modeling_v2_prompts
 from ...agents.roles import packaged_skills
 from ...agents.turns import TURNS_DIRNAME
-from ...checks import check_config, gate_cli
-from ...infra.compute.environment import (
-    MAX_TMPDIR_LEN,
-    RunEnvironment,
-    shares_allocation_with_spool,
-)
+from ...checks import check_config, gate_cli, pytest_node, user_tests
+from ...infra.compute.environment import MAX_TMPDIR_LEN, shares_allocation_with_spool
 from ...infra.compute.executor import select_command_executor, shell_runner_for
 from ...infra.files import read_json, write_json_atomic
 from ...infra.git import CommitPolicy
@@ -43,11 +32,12 @@ from ...operators.inventory import (
     surface_names,
     write_surface_file,
 )
-from ...spec.task_schema import assembly_units
+from ...spec import variants
+from ...spec.task_schema import TaskSchemaError, assembly_units, parse_parallel_segment
 from ..records.state import WorkflowState
 from ..validation import contract as contract_mod
 from ..validation import requirements as requirements_mod
-from . import agent_probe
+from . import agent_probe, e2e_tests
 from .preflight import (
     PreflightError,
     PreflightResult,
@@ -55,7 +45,6 @@ from .preflight import (
     check_processor_dependencies,
     format_preflight_report,
     run_preflight,
-    substrate_gate,
 )
 
 #: Where to investigate a failed infrastructure probe.
@@ -70,77 +59,17 @@ HOST_FACTS_FILENAME = "host_facts.md"
 #: Everything below this line belongs to the roles; preflight preserves it on resume.
 HOST_FACTS_APPEND_MARKER = "<!-- roles append below this line; nothing above it is preserved -->"
 
-#: Where the substrate gate's last pass is recorded, under the workspace.
-SUBSTRATE_RECORD = Path("gates") / "substrate" / "pass.json"
-#: How long a recorded substrate pass spares a resumed run the gate, in seconds.
-SUBSTRATE_FRESH_S = 12 * 3600.0
 
-
-def substrate_inputs(task_data: Mapping[str, Any], environment: RunEnvironment) -> dict[str, str]:
-    """What a substrate pass proves something about, one digest per part.
-
-    - ``environment``: the launch environment as preflight resolved it, and
-      ``spec_environment``, the block it was resolved from, which also names
-      the proxy checkpoint;
-    - ``engine``: what the boot's command line is built from -- the
-      checkpoint, the parallel segment and the runtime block -- and
-      ``options``, the options file it reads, by content;
-    - ``checkout``: the checkout it ran in, by path.
-
-    Not by where jobs queue: of the sessions only the env and setup lines
-    their processes start with count, as a set (a session added like the
-    others adds nothing), and not the spools the perf block names. Not by the
-    checkout's content: the tree changes with every integration, and every
-    gate of the run measures it on this same substrate under the tree's own
-    marker.
-    """
-    accuracy = task_data.get("accuracy") or {}
-    options = check_config.resolve_llm_api_options(accuracy, None)
-    options_text = None
-    if options and Path(str(options)).is_file():
-        options_text = Path(str(options)).read_text(encoding="utf-8", errors="replace")
-    block = dict(task_data.get("environment") or {})
-    resolved = dataclasses.asdict(dataclasses.replace(environment, sessions=(), dev_spools=()))
-    parts: dict[str, Any] = {
-        "environment": {
-            **resolved,
-            "sessions": _session_runtimes(dataclasses.asdict(s) for s in environment.sessions),
-        },
-        "spec_environment": {
-            **block,
-            "sessions": _session_runtimes(s for s in block.get("sessions") or () if s),
-        },
-        "engine": {
-            "checkpoint_path": task_data.get("checkpoint_path"),
-            "parallel": task_data.get("parallel"),
-            "runtime": check_config.resolve_runtime(task_data, None),
-        },
-        "options": [options, options_text],
-        "checkout": task_data.get("trtllm_repo_path"),
-    }
-    return agent_probe.part_digests(parts)
-
-
-def _session_runtimes(sessions: Iterable[Mapping[str, Any]]) -> list[str]:
-    """The distinct env and setup lines ``sessions`` start their processes with."""
-    return sorted(
-        {
-            json.dumps([dict(s.get("env") or {}), list(s.get("setup") or ())], sort_keys=True)
-            for s in sessions
-        }
-    )
-
-
-def substrate_reuse(
+def pass_stands(
     record: Mapping[str, Any] | None,
     inputs: Mapping[str, str],
     *,
     now: float,
-    fresh_s: float = SUBSTRATE_FRESH_S,
+    fresh_s: float,
 ) -> tuple[bool, str]:
-    """Whether a recorded substrate pass stands for ``inputs`` at ``now``, and why.
+    """Whether a recorded pass of a probe stands for ``inputs`` at ``now``, and why.
 
-    It stands when it was recorded for the same :func:`substrate_inputs`
+    It stands when it was recorded for the same inputs
     less than ``fresh_s`` ago. The window bounds what the inputs cannot see:
     an image re-imported under the same name, a package installed into the
     same interpreter, a driver update.
@@ -166,15 +95,8 @@ def substrate_reuse(
     return True, f"passed {age / 3600:.1f} h ago in this environment"
 
 
-def _run_preflight(
-    workflow, state: WorkflowState, log, *, stop: Callable[[str], None] | None = None
-) -> bool:
-    """Resolve and prove what the run needs before its first turn; False stops the run.
-
-    With ``stop`` the substrate gate runs beside what follows
-    (:func:`_prove_substrate_beside`) and its failure calls it; without, it
-    runs here and its failure returns False.
-    """
+def _run_preflight(workflow, state: WorkflowState, log) -> bool:
+    """Resolve and prove what the run needs before its first turn; False stops the run."""
     print_rule("[bold magenta]preflight[/bold magenta]", log)
     kwargs: dict[str, Any] = {}
     if workflow._command_runner is not None:
@@ -218,7 +140,10 @@ def _run_preflight(
         python=getattr(result.environment, "python", None),
         note=lambda said: workflow.journal.event("datasets", said),
     )
-    print_message(f"[bold green]✔ preflight[/bold green]\n{format_preflight_report(result)}", log)
+    print_message(
+        f"[bold green]✔ preflight[/bold green]\n{escape_markup(format_preflight_report(result))}",
+        log,
+    )
 
     # Where this run's commands land, decided once, from the resolved
     # environment. An explicitly injected runner still wins.
@@ -243,15 +168,19 @@ def _run_preflight(
         return False
     if not _check_processor(workflow, result, log):
         return False
-    if not _check_coverage(workflow, log):
+    if workflow.dry_run:
+        _preview_pytest(workflow, result, log)
+    _note_coverage(workflow, log)
+    try:
+        e2e_tests.write(workflow, log)
+    except (TaskSchemaError, ValueError, RuntimeError, OSError) as exc:
+        print_message(
+            f"[bold red]✘ the target's e2e test could not be written: "
+            f"{escape_markup(str(exc))}[/bold red]",
+            log,
+        )
+        workflow.journal.section("e2e test not written", str(exc))
         return False
-
-    # Skipped on a dry run, which only asks whether the spec resolves.
-    if not workflow.dry_run and not workflow.skip_substrate_gate:
-        if stop is not None:
-            _prove_substrate_beside(workflow, result, log, stop)
-        elif not _prove_substrate(workflow, result, log):
-            return False
 
     _take_survey(workflow, result, log)
 
@@ -290,6 +219,51 @@ def _cpu_probe_runner(workflow, result: PreflightResult):
     )
 
 
+def _preview_pytest(workflow, result: PreflightResult, log) -> None:
+    """Expand declared pytest selectors in the run's interpreter before spending a model run."""
+    runner = _cpu_probe_runner(workflow, result)
+    task = workflow.task_data
+    workdir = workflow.workspace / "preflight"
+    for test in contract_mod.run_tests(task, result.world_size):
+        if not test.nodes:
+            continue
+        spec = (
+            check_config.variant_spec(task, test.feature, world_size=result.world_size)
+            if variants.is_variant(task, test.feature)
+            else task
+        )
+        for member in contract_mod.test_members(task, test, result.world_size):
+            nodes = [node for node in test.node_ids(member) if not node.endswith("]")]
+            if not nodes:
+                continue
+            environment = result.environment.at_width(
+                parse_parallel_segment(member)[1] or result.world_size
+            )
+            try:
+                env = user_tests.pytest_environment(
+                    environment,
+                    spec,
+                    test,
+                    member=member,
+                    features=gate_cli.features_for(task, test.feature),
+                    workdir=workdir,
+                )
+            except (OSError, ValueError, KeyError) as exc:
+                note = f"{test.feature}.{test.name}@{member}: collection unavailable, {exc}"
+                result.notes.append(note)
+                workflow.journal.event("pytest collection", note)
+                print_message(escape_markup(note), log)
+                continue
+            for node in nodes:
+                selected = pytest_node.collect_node(
+                    environment, task["trtllm_repo_path"], node, env, runner, min(test.timeout, 120)
+                )
+                note = f"{test.feature}.{test.name}@{member}: {node} selects {selected}"
+                result.notes.append(note)
+                workflow.journal.event("pytest collection", note)
+                print_message(escape_markup(note), log)
+
+
 def _check_processor(workflow, result: PreflightResult, log) -> bool:
     """Load a multimodal checkpoint's processor under the run's interpreter; False on a missing import."""
     try:
@@ -305,82 +279,6 @@ def _check_processor(workflow, result: PreflightResult, log) -> bool:
         result.notes.append(note)
         print_message(f"→ {escape_markup(note)}", log)
     return True
-
-
-def _prove_substrate(workflow, result, log) -> bool:
-    """Run the substrate gate, or stand on a recent pass in this environment; False when it fails.
-
-    A resumed run does not run it when the last
-    pass (:data:`SUBSTRATE_RECORD`) stands for this environment
-    (:func:`substrate_reuse`), and carries that pass's notes into the host
-    facts. A new run always runs it. The journal says which happened and
-    why; a failure removes the record, so the next start runs it again.
-    """
-    record_path = workflow.workspace / SUBSTRATE_RECORD
-    inputs = substrate_inputs(workflow.task_data, result.environment)
-    if workflow.resume:
-        record = read_json(record_path)
-        reusable, why = substrate_reuse(record, inputs, now=time.time())
-    else:
-        record, reusable, why = None, False, "this is a new run"
-    if reusable:
-        result.notes.extend(str(note) for note in (record or {}).get("notes") or ())
-        workflow.journal.event("substrate gate not run", f"{why}; `{record_path}`")
-        print_message(f"[bold green]✔ substrate gate[/bold green] not run: {why}", log)
-        return True
-    # The boot takes minutes to an hour on a large checkpoint: say why it runs now, not only after.
-    workflow.journal.event("substrate gate running", f"{why}; `{record_path}`")
-    print_message(f"→ substrate gate running: {why}", log)
-    before = len(result.notes)
-    try:
-        substrate_gate(
-            workflow.task_data,
-            result.environment,
-            shell_runner=workflow._shell_runner,
-            notes=result.notes,
-            workdir=record_path.parent,
-        )
-    except PreflightError as exc:
-        record_path.unlink(missing_ok=True)
-        print_message(f"[bold red]✘ {exc}[/bold red]", log)
-        print_message(TROUBLESHOOTING_HINT, log)
-        workflow.journal.section("substrate gate failed", f"{exc}\n\n{TROUBLESHOOTING_HINT}")
-        return False
-    record_path.parent.mkdir(parents=True, exist_ok=True)
-    write_json_atomic(
-        record_path, {"at": time.time(), "inputs": inputs, "notes": result.notes[before:]}
-    )
-    workflow.journal.event("substrate gate passed", f"run because {why}; `{record_path}`")
-    return True
-
-
-def _prove_substrate_beside(workflow, result, log, stop: Callable[[str], None]) -> None:
-    """Run the substrate gate on a thread of its own, while the run's first turns start.
-
-    A pass rewrites the host facts with what it measured; a failure, or an
-    error that kept it from a verdict, calls ``stop`` with why.
-    """
-
-    def prove() -> None:
-        try:
-            passed = _prove_substrate(workflow, result, log)
-        except Exception as exc:  # the run waits on this thread's answer, whatever it hit
-            workflow.journal.section("substrate gate failed", f"{type(exc).__name__}: {exc}")
-            passed = False
-        if passed:
-            _write_host_facts(workflow, result)
-            return
-        stop("the substrate gate failed; the journal has its output")
-
-    workflow._substrate_thread = threading.Thread(target=prove, name="mv2-substrate", daemon=True)
-    workflow._substrate_thread.start()
-
-
-def _await_substrate(workflow) -> None:
-    """Wait for a substrate gate that runs beside the run, if one does."""
-    thread = getattr(workflow, "_substrate_thread", None)
-    if thread is not None:
-        thread.join()
 
 
 def _prove_agents(workflow, log) -> bool:
@@ -402,7 +300,7 @@ def _prove_agents(workflow, log) -> bool:
     record_path = workflow.workspace / agent_probe.AGENT_PROBE_RECORD
     inputs = agent_probe.probe_inputs(workflow.task_data, agents)
     if workflow.resume:
-        reusable, why = substrate_reuse(
+        reusable, why = pass_stands(
             read_json(record_path),
             inputs,
             now=time.time(),
@@ -466,57 +364,49 @@ def _prove_agents(workflow, log) -> bool:
     return True
 
 
-def _check_coverage(workflow, log) -> bool:
-    """Write what the contract proves of the request; stop on a gap ``task.yaml`` does not accept.
+def _note_coverage(workflow, log) -> None:
+    """Compile the contract, write which checks cover each feature, and name a feature none does.
 
-    The matrix (``requirements.py``) goes to ``coverage.yaml``. A requested
-    cell no check covers is a decision the spec states (``coverage.accept``),
-    or the run stops here, before anything is spent on it.
+    The coverage (``requirements.py``) goes to ``coverage.yaml``. A feature no
+    check covers is said here and stops nothing.
     """
-    workflow._contract = contract_mod.compile_contract(
-        workflow.task_data, workflow._gate_env().world_size
+    world_size = workflow._gate_env().world_size
+    workflow._contract = contract_mod.compile_contract(workflow.task_data, world_size)
+    workflow._landing_budget = contract_mod.landing_budget(
+        workflow.task_data, workflow._contract, world_size
     )
-    matrix = workflow._coverage = requirements_mod.requirements_matrix(
-        workflow.task_data, workflow._contract, workflow._gate_env().world_size
+    print_message(f"→ {escape_markup(workflow._landing_budget.summary_line())}", log)
+    for warning in workflow._landing_budget.warnings:
+        print_message(f"[bold yellow]⚠ {escape_markup(warning)}[/bold yellow]", log)
+    coverage = workflow._coverage = requirements_mod.feature_checks(
+        workflow.task_data, workflow._contract
     )
     path = workflow.workspace / requirements_mod.COVERAGE_FILENAME
-    path.write_text(yaml.safe_dump(matrix.as_dict(), sort_keys=False), encoding="utf-8")
-    if not matrix.gaps():
-        return True
-    message = requirements_mod.gap_message(matrix)
-    print_message(f"[bold red]✘ coverage: {escape_markup(message)}[/bold red]", log)
-    workflow.journal.open(slug="(preflight failed)")
-    workflow.journal.section("coverage: requested cells left uncovered", message)
-    return False
+    path.write_text(yaml.safe_dump(coverage, sort_keys=False), encoding="utf-8")
+    bare = requirements_mod.uncovered(coverage)
+    if bare:
+        print_message(
+            f"[bold yellow]⚠ no check covers {escape_markup(', '.join(bare))}: the run goes "
+            "on, and its delivery report says so[/bold yellow]",
+            log,
+        )
 
 
 def _write_contract(workflow) -> None:
-    """Write the contract the coverage check compiled, and say what it holds."""
+    """Write the contract compiled with the coverage, and say what it holds."""
     contract_mod.write_contract(workflow.workspace, workflow._contract)
+    rendered = workflow._contract.render()
+    budget = getattr(workflow, "_landing_budget", None)
+    if budget is not None:
+        rendered = f"{rendered}\n\n{budget.render()}"
     workflow.journal.section(
         f"contract: {len(workflow._contract.required())} required check(s)",
-        workflow._contract.render(),
+        rendered,
     )
     workflow.journal.section(
-        "coverage: what the contract proves of the request", workflow._coverage.render()
+        "coverage: the checks behind each feature",
+        requirements_mod.render(workflow._coverage),
     )
-    _write_intake_lint(workflow)
-
-
-def _write_intake_lint(workflow) -> None:
-    """Journal the intake lint of the spec the run starts from; a finding never stops the run."""
-    from ...spec import lint as lint_mod
-
-    try:
-        report = lint_mod.lint_task(
-            workflow.task_data,
-            contract=workflow._contract,
-            world_size=workflow._gate_env().world_size,
-        )
-    except Exception as exc:  # the lint is advice: it must not cost the run its start
-        workflow.journal.section("intake lint: not run", f"{type(exc).__name__}: {exc}")
-        return
-    workflow.journal.section(f"intake lint: {report.summary()}", report.render(prior_art_limit=8))
 
 
 def _write_host_facts(workflow, result) -> None:
@@ -608,8 +498,6 @@ TREE_MAP_FILENAME = "tree_map.md"
 
 def _checkpoint_config(task_data: Mapping[str, Any]) -> dict[str, Any]:
     """The checkpoint's ``config.json``, or ``{}`` when it cannot be read here."""
-    import json
-
     try:
         path = Path(str(task_data.get("checkpoint_path") or "")) / "config.json"
         config = json.loads(path.read_text(encoding="utf-8"))

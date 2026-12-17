@@ -29,7 +29,7 @@ import pytest
 import requests
 from utils.util import skip_gpu_memory_less_than
 
-from ..test_llm import get_model_path
+from ..model_paths import get_model_path
 from .openai_server import RemoteEmbeddingServer
 
 pytestmark = pytest.mark.threadleak(enabled=False)
@@ -146,6 +146,22 @@ def test_empty_input_returns_400(server: RemoteEmbeddingServer):
         json={"model": BERT_MODEL, "input": []},
     )
     assert resp.status_code == 400
+
+
+@pytest.mark.parametrize(
+    "input_value",
+    [pytest.param([[]], id="token-ids"), pytest.param(["hello", " "], id="whitespace")],
+)
+def test_zero_token_item_returns_400(
+    server: RemoteEmbeddingServer, input_value: list[list[int]] | list[str]
+) -> None:
+    resp = requests.post(
+        server.url_for("v1", "embeddings"),
+        json={"model": BERT_MODEL, "input": input_value, "add_special_tokens": False},
+        timeout=30,
+    )
+    assert resp.status_code == 400
+    assert resp.json()["message"] == "Embedding input must contain at least one token."
 
 
 def test_oversized_input_returns_400(server: RemoteEmbeddingServer):

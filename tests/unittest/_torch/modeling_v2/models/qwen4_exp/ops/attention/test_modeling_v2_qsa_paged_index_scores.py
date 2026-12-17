@@ -26,15 +26,17 @@ import math
 import pytest
 import torch
 
-from tensorrt_llm._torch._experimental.modeling_v2.models.qwen4_exp.ops.attention import (
+from tensorrt_llm._torch.attention.backends.sparse.qsa import kernels as _qsa_kernels
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention import (
     qsa_paged_index_scores as _entry,
 )
-from tensorrt_llm._torch._experimental.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_index_scores import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_index_scores import (  # noqa: E501
     qsa_paged_index_scores as op,
 )
-from tensorrt_llm._torch.attention.backends.sparse.qsa import kernels as _qsa_kernels
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401
 
 assert torch.cuda.is_available(), "qsa_paged_index_scores requires a CUDA device"
@@ -311,7 +313,135 @@ def _visible(args):
     return blocks[None, :] < bound[:, None]
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+def _qwen4_spec(**overrides) -> dict:
+    """Qwen4's call: 4 index heads of 128 sliced from the packed `[T, 4 + 1 + 1, 128]` index
+    scratch, 32-token pages, 4-token groups, int64 positions and int32 request slots, visible
+    blocks only, over a plain index pool."""
+    spec = dict(
+        heads=4,
+        head_dim=128,
+        tokens_per_block=32,
+        compress_ratio=4,
+        dtype=torch.bfloat16,
+        positions_dtype=torch.int64,
+        request_dtype=torch.int32,
+        q_layout="scratch_slice",
+        only_visible_blocks=True,
+        context_rows=False,
+    )
+    return {**spec, **overrides}
+
+
+def _qwen4_positions(requests: int, rows_per_request: int) -> tuple[int, ...]:
+    """Request start positions over the 32772-page table (max_seq_len 1048576): the first
+    request's last row at the envelope's last position, the rest spread over it."""
+    return (1048576 - rows_per_request,) + tuple(
+        1 + (104729 * g) % 1000000 for g in range(1, requests)
+    )
+
+
+#: The shapes both Qwen4 ModelCores call this entry with. The tables: 32772 pages a slot at
+#: max_seq_len 1048576, 25448 / 25476 where a tp1 rank's KV pool caps it, 8196 at max_seq_len
+#: 262144; the slots are max_batch_size (16, 4 at the tp4 low-latency deployment, 160).
+_QWEN4_CELLS = (
+    Cell(
+        why="Qwen4 tp1/dep2/dep4 decode: 1 row at the [16, 25476] table's last position 815231",
+        spec=_qwen4_spec(
+            layout="decode",
+            gen_positions=(25476 * 32 - 1,),
+            rows_per_request=1,
+            slots=16,
+            pages=25476,
+            use_pdl=True,
+            branch="visible_split",
+        ),
+    ),
+    Cell(
+        why="Qwen4 tp2/tep2 decode: 16 requests x 1 row to position 1048575, [16, 32772] table",
+        spec=_qwen4_spec(
+            layout="decode",
+            gen_positions=_qwen4_positions(16, 1),
+            rows_per_request=1,
+            slots=16,
+            pages=32772,
+            use_pdl=True,
+            branch="visible_split",
+        ),
+    ),
+    Cell(
+        why="Qwen4 tp1/dep2/dep4 MTP3 verify: 16 requests x 4 rows to 814335, [16, 25448] table",
+        spec=_qwen4_spec(
+            layout="decode",
+            gen_positions=(25448 * 32 - 4,) + tuple(1 + (52981 * g) % 800000 for g in range(1, 16)),
+            rows_per_request=4,
+            call_rows_per_request=4,
+            slots=16,
+            pages=25448,
+            use_pdl=True,
+            branch="request_group",
+        ),
+    ),
+    Cell(
+        why="Qwen4 tp4/tep4 MTP3 verify: 4 requests x 4 rows scored row by row, [4, 32772] table",
+        spec=_qwen4_spec(
+            layout="decode",
+            gen_positions=(1048572, 30000, 2044, 9000),
+            rows_per_request=4,
+            slots=4,
+            pages=32772,
+            use_pdl=True,
+            branch="visible_split",
+        ),
+    ),
+    Cell(
+        why="Qwen4 tp1/dep2/dep4 MTP3 verify with NVFP4 KV: 160 requests x 4 = 640 rows, "
+        "[160, 8196] table",
+        spec=_qwen4_spec(
+            layout="decode",
+            gen_positions=(262140,) + tuple(29 + 199 * r for r in range(1, 160)),
+            rows_per_request=4,
+            call_rows_per_request=4,
+            slots=160,
+            pages=8196,
+            use_pdl=True,
+            branch="request_group",
+        ),
+    ),
+    Cell(
+        why="Qwen4 context step: 256 rows of a fresh prompt from position 0, [16, 32772] table",
+        spec=_qwen4_spec(
+            layout="capture",
+            lengths=(256,),
+            slots=16,
+            pages=32772,
+            context_rows=True,
+            branch="visible_split",
+        ),
+    ),
+    Cell(
+        why="Qwen4 tp1/dep2/dep4 MTP3 draft step: 7 requests x 1 row, no PDL, [16, 25476] table",
+        spec=_qwen4_spec(
+            layout="decode",
+            gen_positions=(25476 * 32 - 33, 2, 2047, 2051, 30000, 99999, 400001),
+            rows_per_request=1,
+            slots=16,
+            pages=25476,
+            branch="visible_split",
+        ),
+    ),
+)
+
+#: The shapes each Qwen4 ModelCore calls this entry with beyond its own cells, by ModelCore
+#: directory.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
+
+
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:44] for c in CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     certifying(op)
     args = _build(cell.spec, seed=sum(map(ord, cell.why)))
@@ -500,3 +630,148 @@ def test_rejects_metadata_shorter_than_the_rows(only_visible_blocks) -> None:
     args["query_positions"] = args["query_positions"][:4]
     with pytest.raises(ValueError, match="one entry per row"):
         op(**args)
+
+
+@pytest.mark.parametrize(
+    "bad, match",
+    [
+        (dict(tokens_per_block=0), "positive pages"),
+        (dict(compress_ratio=1), "compression ratio"),
+        ("float_positions", "integer storage"),
+        ("cpu_table", "one CUDA device"),
+        ("empty_table", "non-empty block table"),
+    ],
+    ids=["tokens_per_block-0", "compress_ratio-1", "float-positions", "cpu-table", "empty-table"],
+)
+def test_prefill_query_tile_rejects_what_the_engine_rejects(bad, match) -> None:
+    """The query-tiled launch refuses the operands the engine's launcher refuses."""
+    gen = torch.Generator(device=DEV).manual_seed(1703)
+    rows, tpb, cr = _entry._DECODE_ROW_LIMIT + 44, 32, 4
+    cache = (torch.randn(16, tpb, 1, 128, generator=gen, device=DEV) * 0.5).to(torch.bfloat16)
+    q = (torch.randn(rows, 4, 128, generator=gen, device=DEV) * 0.5).to(torch.bfloat16)
+    args = dict(
+        q=q,
+        index_cache=cache,
+        block_table=torch.arange(16, dtype=torch.int32, device=DEV).view(1, 16),
+        query_positions=torch.arange(rows, dtype=torch.int64, device=DEV),
+        request_indices=torch.zeros(rows, dtype=torch.int32, device=DEV),
+        tokens_per_block=tpb,
+        compress_ratio=cr,
+        only_visible_blocks=True,
+        context_rows=True,
+    )
+    assert _entry._takes_prefill_query_tile(q, True, True, False)
+    if bad == "float_positions":
+        args["query_positions"] = args["query_positions"].float()
+    elif bad == "cpu_table":
+        args["block_table"] = args["block_table"].cpu()
+    elif bad == "empty_table":
+        args["block_table"] = args["block_table"][:, :0]
+    else:
+        args.update(bad)
+    with pytest.raises(ValueError, match=match):
+        _entry._qsa_index_scores_prefill_query_tile(
+            **{k: v for k, v in args.items() if k not in ("only_visible_blocks", "context_rows")}
+        )
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [((67584, 8190),), ((5000, 300), (20000, 1700)), ((131072, 4093),)],
+    ids=["one-request-8190-at-67k", "two-requests", "ragged-4093-at-128k"],
+)
+def test_prefill_query_tile_is_bitwise_the_engine_launch(chunks) -> None:
+    """`prefill_query_tile` takes the deeper query-tiled launch, bitwise the engine's launch on
+    every visible column. `chunks`: `(position of the first row, rows)` per request."""
+    gen = torch.Generator(device=DEV).manual_seed(len(chunks) * 7919 + chunks[0][0])
+    tpb, cr, width = 32, 4, 8196
+    pages = [math.ceil((p + n) / tpb) for p, n in chunks]
+    pool = sum(pages) + 8
+    cache = (torch.randn(pool, tpb, 1, 128, generator=gen, device=DEV) * 0.5).to(torch.bfloat16)
+    table = torch.full((16, width), -1, dtype=torch.int32, device=DEV)
+    perm = 8 + torch.randperm(sum(pages), generator=gen, device=DEV).to(torch.int32)
+    slots = [3 + 5 * r for r in range(len(chunks))]
+    start = 0
+    for slot, n_pages in zip(slots, pages):
+        table[slot, :n_pages] = perm[start : start + n_pages]
+        start += n_pages
+    rows = sum(n for _, n in chunks)
+    q = (torch.randn(rows, 6, 128, generator=gen, device=DEV) * 0.5).to(torch.bfloat16)[:, :4]
+    positions = torch.cat(
+        [torch.arange(p, p + n, dtype=torch.int32, device=DEV) for p, n in chunks]
+    )
+    requests = torch.cat(
+        [torch.full((n,), s, dtype=torch.int32, device=DEV) for s, (_, n) in zip(slots, chunks)]
+    )
+    args = dict(
+        q=q,
+        index_cache=cache,
+        block_table=table,
+        query_positions=positions,
+        request_indices=requests,
+        tokens_per_block=tpb,
+        compress_ratio=cr,
+        only_visible_blocks=True,
+        context_rows=True,
+    )
+    assert _entry._takes_prefill_query_tile(q, True, True, False)
+    with _watch_launches() as watcher:
+        out = op(**args, prefill_query_tile=True)
+        torch.cuda.synchronize()
+    assert watcher.branch == "query_tile"
+    assert watcher.grid[0] == math.ceil(rows / _entry._PREFILL_QUERY_TILE)
+    with _watch_launches() as watcher:
+        default = op(**args)
+        torch.cuda.synchronize()
+    assert watcher.branch == "query_tile"
+    assert watcher.grid[0] != math.ceil(rows / _entry._PREFILL_QUERY_TILE)
+    ref = _engine_scores(**args)
+    vis = _visible(args)
+    assert torch.equal(torch.where(vis, out, 0.0), torch.where(vis, ref, 0.0))
+    assert torch.equal(torch.where(vis, default, 0.0), torch.where(vis, ref, 0.0))
+
+
+def test_visible_split_compiles_one_variant_up_to_a_row_tile() -> None:
+    """Launches of up to one row tile (`16 // heads` rows) share one compiled variant."""
+    dev = torch.cuda.current_device()
+    kernel = _entry._qsa_index_scores_visible_split_kernel
+    heads, dim, tpb, cr = 4, 128, 32, 4
+    g = torch.Generator(device=DEV).manual_seed(7)
+    cache = torch.randn(64, tpb, 1, dim, generator=g, device=DEV).to(torch.bfloat16)
+    table = torch.randint(0, 64, (8, 40), generator=g, device=DEV, dtype=torch.int32)
+    seen = []
+    for rows in (4, 1, 2, 3, 5, 8):
+        q = torch.randn(rows, heads, dim, generator=g, device=DEV).to(torch.bfloat16)
+        positions = torch.randint(100, 1279, (rows,), generator=g, device=DEV, dtype=torch.int64)
+        requests = torch.randint(0, 8, (rows,), generator=g, device=DEV, dtype=torch.int32)
+        args = (q, cache, table, positions, requests, tpb, cr, True, False)
+        _compare(op(*args), op.reference(*args))
+        seen.append(len(kernel.device_caches[dev][0]))
+    assert len(set(seen)) == 1, seen
+
+
+@pytest.mark.parametrize("rows", [32, 64, 96])
+def test_visible_split_wide_batch_programs_are_bitwise_the_narrow_split(rows: int) -> None:
+    """`wide_split` scores every visible column bitwise as the narrow split, over ragged windows."""
+    g = torch.Generator(device=DEV).manual_seed(rows)
+    tpb, cr, heads, dim = 32, 4, 4, 128
+    ctx = torch.randint(64, 200000, (rows,), generator=g, device=DEV)
+    pages = (ctx + tpb - 1) // tpb
+    max_pages = int(pages.max())
+    total = int(pages.sum())
+    cache = torch.randn(total, tpb, 1, dim, generator=g, device=DEV).to(torch.bfloat16)
+    perm = torch.randperm(total, generator=g, device=DEV).to(torch.int32)
+    bt = torch.zeros(rows, max_pages, dtype=torch.int32, device=DEV)
+    off = 0
+    for r in range(rows):
+        bt[r, : int(pages[r])] = perm[off : off + int(pages[r])]
+        off += int(pages[r])
+    q = torch.randn(rows, heads, dim, generator=g, device=DEV).to(torch.bfloat16)
+    pos = (ctx - 1).to(torch.int64)
+    req = torch.arange(rows, dtype=torch.int64, device=DEV)
+    wide = _entry._qsa_index_scores_visible_split(q, cache, bt, pos, req, tpb, cr, False, wide=True)
+    narrow = _entry._qsa_index_scores_visible_split(q, cache, bt, pos, req, tpb, cr, False)
+    torch.cuda.synchronize()
+    visible = torch.clamp((pos + 1) // cr, max=wide.shape[1])
+    mask = torch.arange(wide.shape[1], device=DEV)[None, :] < visible[:, None]
+    assert torch.equal(torch.where(mask, wide, 0.0), torch.where(mask, narrow, 0.0))

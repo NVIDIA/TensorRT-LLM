@@ -32,6 +32,27 @@ from .sampler_common import RequestSeeds, request_random_seed
 __all__ = ["_SeedManager"]
 
 
+def _sequence_position(request: LlmRequest) -> int:
+    """Position, in the whole sequence, of the next token ``request`` samples.
+
+    On a disaggregated Helix generation worker each CP rank holds only its
+    slice of the prompt, so ``get_num_tokens(0)`` counts that slice and can
+    differ between the ranks. Every rank holds the whole prompt's length in
+    ``total_input_len_cp`` and appends the same generated tokens to its
+    ``py_prompt_len`` prompt tokens, so the sum below is the same on every
+    rank. When the prompt is not sliced the two lengths are equal and this is
+    ``get_num_tokens(0)``. It subtracts ``py_prompt_len`` rather than
+    ``prompt_len`` because a non-recompute pause sets ``prompt_len`` to the
+    token count but leaves ``total_input_len_cp`` and ``py_prompt_len``
+    unchanged.
+    """
+    num_tokens = request.get_num_tokens(0)
+    total_input_len = getattr(request, "total_input_len_cp", None)
+    if total_input_len is None:
+        return num_tokens
+    return total_input_len + num_tokens - request.py_prompt_len
+
+
 class _SeedManager:
     """Per-row Philox ``(seed, offset)`` for the fused sampling kernel.
 
@@ -43,8 +64,12 @@ class _SeedManager:
     depend on that pair alone.
 
     - A seeded request uses its own seed, and an offset counted per sequence
-      slot. The counter restarts when a new request takes the slot, so the
-      stream depends only on how far the request has decoded.
+      slot. When a new request takes the slot, the counter starts at the
+      position of the next token it samples (``_sequence_position``), so with
+      one row per step a row's offset is the sequence position of the token it
+      samples. A request whose prompt ends with tokens that an earlier request
+      with the same seed sampled therefore continues that request's stream
+      rather than restarting it.
     - An unseeded request uses ``global_seed`` and an offset from a counter
       shared by all unseeded rows, which starts at ``UNSEEDED_OFFSET_BASE``
       and only ever grows. Unseeded requests therefore never replay each
@@ -70,10 +95,12 @@ class _SeedManager:
         """Seed any slot whose occupant changed.
 
         Called at the top of each sampling step rather than at slot-allocation
-        time, which keeps this state owned entirely by the sampler. Resetting
-        the offset on ownership change is what makes a seeded request start at
-        the beginning of its stream instead of wherever the slot's previous
-        occupant left off.
+        time, which keeps this state owned entirely by the sampler. Setting the
+        offset on ownership change is what makes a seeded request's stream
+        start from its own sequence position instead of wherever the slot's
+        previous occupant left off. The request has not sampled on this slot
+        yet, so its stream starts at the position of the next token it
+        samples (``_sequence_position``).
         """
         for request in requests:
             seq_slot = request.py_seq_slot
@@ -84,7 +111,7 @@ class _SeedManager:
                 self._slot_owner[seq_slot] = request_id
                 seed = request_random_seed(request)
                 self._seeds[seq_slot] = self._global_seed if seed is None else seed
-                self._offsets[seq_slot] = 0
+                self._offsets[seq_slot] = 0 if seed is None else _sequence_position(request)
                 self._slot_seeded[seq_slot] = seed is not None
 
     def take_row_seeds(

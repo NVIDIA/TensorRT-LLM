@@ -20,10 +20,10 @@ policy, default streaming usage, request-field to chat-template-kwarg
 derivation, and the K3 XTML placement of guided-decoding constraints.
 """
 
-import os
 import re
 from typing import Any, Dict, List, Optional
 
+from tensorrt_llm.serve import envs
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionMessageParam,
     ChatCompletionRequest,
@@ -48,7 +48,7 @@ def enforce_kimi_param_policy(request: ChatCompletionRequest) -> None:
     of rejected. Off unless ``TRTLLM_KIMI_PARAM_POLICY=1``, so deployments keep
     accepting the requests they accept without the policy.
     """
-    if os.getenv("TRTLLM_KIMI_PARAM_POLICY", "0") != "1":
+    if not envs.TRTLLM_KIMI_PARAM_POLICY:
         return
     if request.top_p is None or request.top_p == 1.0:
         # None would fall back to 1.0 in to_sampling_params; an explicit 1.0
@@ -141,7 +141,12 @@ def validate_kimi_dynamic_tools(request: ChatCompletionRequest) -> None:
 class KimiK3ServingExtension(ServingExtension):
     """Kimi/Moonshot API semantics for kimi_k3 chat requests."""
 
-    render_version = 2
+    render_version = 3
+
+    # The reference renderer keeps unparsable tool-call argument strings verbatim and renders a
+    # system message's tools as an in-conversation tool declaration.
+    lenient_tool_call_arguments = True
+    keeps_message_tools = True
 
     # Trailing tokens of the native K3 generation prompt (the channel opener
     # ``<|open|>think|response<|sep|>``) that are not reported as prompt usage.

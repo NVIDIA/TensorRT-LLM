@@ -28,6 +28,7 @@ import pytest
 from click.testing import CliRunner
 
 from tensorrt_llm.commands import serve
+from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
 
 pytestmark = pytest.mark.cpu_only
 
@@ -49,7 +50,7 @@ def _mock_llmapi_modules(
     )
     monkeypatch.setitem(
         sys.modules,
-        "tensorrt_llm.llmapi.mpi_session",
+        "tensorrt_llm.executor.mpi_session",
         SimpleNamespace(split_mpi_env=split_mpi_env),
     )
 
@@ -466,9 +467,10 @@ def test_launch_disaggregated_server_sets_worker_role(
 def test_native_auth_key_is_carried_by_transceiver_config():
     import pickle
 
-    args = {"cache_transceiver_config": {"backend": "NIXL"}}
+    args: dict[str, object] = {"cache_transceiver_config": {"backend": "NIXL"}}
     serve._set_native_auth_key(args, b"shared-key")
     config = args["cache_transceiver_config"]
+    assert isinstance(config, CacheTransceiverConfig)
     assert pickle.loads(pickle.dumps(config))._native_auth_key == b"shared-key"
     assert "_native_auth_key" not in args
     assert "_native_auth_key" not in config.model_dump()
@@ -498,7 +500,7 @@ def test_grpc_cli_propagates_native_auth_key(
     )
 
     launch.assert_called_once()
-    llm_args = launch.call_args.args[2]
+    llm_args = launch.call_args.kwargs["llm_args"]
     transceiver = llm_args.get("cache_transceiver_config")
     if not with_transceiver:
         assert transceiver is None
