@@ -92,6 +92,8 @@ class _ClientStreamState:
     is_streaming: bool = False
     prompt_len: int = 0
     effective_max_tokens: int = 0
+    # The caller's own limit, counted like effective_max_tokens; 0 when it gave none.
+    requested_max_tokens: int = 0
     max_tokens_emitted: bool = False
     emitted_tokens: dict[int, int] = dataclasses.field(default_factory=dict)
 
@@ -996,6 +998,7 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
                 is_beam=bool(getattr(sp, "use_beam_search", False)),
                 is_streaming=bool(dreq.streaming),
                 prompt_len=gen_req.prompt_len,
+                requested_max_tokens=_requested_max_tokens(sp),
             )
     return gen_req
 
@@ -1038,18 +1041,78 @@ def encode_profile_control_payload(request: object) -> tuple[int, bytes]:
         ack_endpoint = ack_addr
 
     if isinstance(request, StartProfileRequest):
-        cmd = pb.control_pb2.StartProfileCommand(start_step=int(request.start_step or 0))
-        if request.output_dir is not None:
-            cmd.output_dir = str(request.output_dir)
-        if request.num_steps is not None:
-            cmd.num_steps = int(request.num_steps)
-        if request.activities:
-            cmd.activities.extend(str(a) for a in request.activities)
+        valid_start = (
+            isinstance(request.start_step, int)
+            and not isinstance(request.start_step, bool)
+            and 0 <= request.start_step <= 0xFFFFFFFF
+        )
+        cmd = pb.control_pb2.StartProfileCommand(
+            start_step=request.start_step if valid_start else 0
+        )
+        resolved_output_dir: str | None = None
+        valid_output_dir = request.output_dir is None
+        if request.output_dir is not None and isinstance(request.output_dir, (str, os.PathLike)):
+            try:
+                candidate_dir = os.fspath(request.output_dir)
+                if isinstance(candidate_dir, str) and candidate_dir:
+                    resolved_output_dir = candidate_dir
+                    valid_output_dir = True
+            except TypeError:
+                pass
+        if resolved_output_dir is not None:
+            cmd.output_dir = resolved_output_dir
+        valid_num = (
+            isinstance(request.num_steps, int)
+            and not isinstance(request.num_steps, bool)
+            and 0 <= request.num_steps <= 0xFFFFFFFF
+        )
+        if valid_num:
+            cmd.num_steps = request.num_steps
+        valid_activities = (
+            isinstance(request.activities, (list, tuple))
+            and len(request.activities) > 0
+            and all(isinstance(a, str) for a in request.activities)
+        )
+        if valid_activities:
+            cmd.activities.extend(request.activities)
         admin_req = pb.control_pb2.AdminRequest(start_profile=cmd)
         sub_tag = _PROFILE_SUB_TAG_START
+
+        def _json_safe_invalid(value: object, sentinel: object) -> object:
+            try:
+                json.dumps(value)
+                return value
+            except (TypeError, ValueError):
+                return sentinel
+
+        extra_fields = {
+            "with_stack": request.with_stack
+            if isinstance(request.with_stack, bool)
+            else _json_safe_invalid(request.with_stack, 0),
+            "record_shapes": request.record_shapes
+            if isinstance(request.record_shapes, bool)
+            else _json_safe_invalid(request.record_shapes, 0),
+            "profile_memory": request.profile_memory
+            if isinstance(request.profile_memory, bool)
+            else _json_safe_invalid(request.profile_memory, 0),
+            "profile_prefix": request.profile_prefix
+            if request.profile_prefix is None or isinstance(request.profile_prefix, str)
+            else _json_safe_invalid(request.profile_prefix, 0),
+            "request_id": getattr(request, "request_id", None),
+        }
+
+        if not valid_output_dir:
+            extra_fields["raw_output_dir"] = _json_safe_invalid(request.output_dir, 0)
+        if not valid_start:
+            extra_fields["raw_start_step"] = _json_safe_invalid(request.start_step, -1)
+        if request.num_steps is not None and not valid_num:
+            extra_fields["raw_num_steps"] = _json_safe_invalid(request.num_steps, 0)
+        if request.activities is not None and not valid_activities:
+            extra_fields["raw_activities"] = _json_safe_invalid(request.activities, [])
     elif isinstance(request, StopProfileRequest):
         admin_req = pb.control_pb2.AdminRequest(stop_profile=pb.control_pb2.StopProfileCommand())
         sub_tag = _PROFILE_SUB_TAG_STOP
+        extra_fields = {"request_id": getattr(request, "request_id", None)}
     else:
         raise TypeError(f"Unsupported profile control request: {type(request).__name__}")
 
@@ -1058,6 +1121,7 @@ def encode_profile_control_payload(request: object) -> tuple[int, bytes]:
         "ack_endpoint": ack_endpoint,
         "ack_hmac_hex": ack_hmac_hex,
         "ack_is_tuple": ack_is_tuple,
+        **extra_fields,
     }
     return sub_tag, json.dumps(env, separators=(",", ":")).encode("utf-8")
 
@@ -1080,35 +1144,73 @@ def decode_profile_control_payload(sub_tag: int, payload: bytes) -> object:
     cmd_kind = admin_req.WhichOneof("command")
     if cmd_kind == "start_profile" and sub_tag == _PROFILE_SUB_TAG_START:
         sp = admin_req.start_profile
-        return StartProfileRequest(
-            output_dir=sp.output_dir if sp.HasField("output_dir") else None,
-            num_steps=int(sp.num_steps) if sp.HasField("num_steps") else None,
-            start_step=int(sp.start_step),
-            activities=list(sp.activities) if sp.activities else None,
+        start_step = env["raw_start_step"] if "raw_start_step" in env else int(sp.start_step)
+        num_steps = (
+            env["raw_num_steps"]
+            if "raw_num_steps" in env
+            else (int(sp.num_steps) if sp.HasField("num_steps") else None)
+        )
+        activities = (
+            env["raw_activities"]
+            if "raw_activities" in env
+            else (list(sp.activities) if sp.activities else None)
+        )
+        output_dir = (
+            env["raw_output_dir"]
+            if "raw_output_dir" in env
+            else (sp.output_dir if sp.HasField("output_dir") else None)
+        )
+        req = StartProfileRequest(
+            output_dir=output_dir,
+            num_steps=num_steps,
+            start_step=start_step,
+            activities=activities,
+            with_stack=env.get("with_stack", False),
+            record_shapes=env.get("record_shapes", True),
+            profile_memory=env.get("profile_memory", False),
+            profile_prefix=env.get("profile_prefix"),
             ack_addr=ack_addr,
         )
+        if env.get("request_id") is not None:
+            req.request_id = str(env["request_id"])
+        return req
     if cmd_kind == "stop_profile" and sub_tag == _PROFILE_SUB_TAG_STOP:
-        return StopProfileRequest(ack_addr=ack_addr)
+        req = StopProfileRequest(ack_addr=ack_addr)
+        if env.get("request_id") is not None:
+            req.request_id = str(env["request_id"])
+        return req
     raise StrictProtoWireError(
         f"Unsupported or mismatched CONTROL_REQUEST admin command {cmd_kind!r} "
         f"with sub_tag={sub_tag}"
     )
 
 
-def encode_profile_ack_payload(kind: str, error_msg: str | None) -> tuple[int, bytes]:
-    """Encode a (kind, error_msg) profile ack into (sub_tag, JSON payload bytes)."""
+def encode_profile_ack_payload(
+    kind: str,
+    error_msg: str | ValueError | None,
+    *,
+    request_id: str | None = None,
+) -> tuple[int, bytes]:
+    """Encode a (kind, error_msg[, request_id]) profile ack into (sub_tag, JSON payload bytes)."""
     sub_tag = _PROFILE_SUB_TAG_START if kind == "start" else _PROFILE_SUB_TAG_STOP
-    admin_rsp = pb.control_pb2.AdminResponse(message=str(error_msg) if error_msg else "ok")
-    env = {
+    is_value_error = isinstance(error_msg, ValueError)
+    err_text = str(error_msg) if error_msg is not None else None
+    admin_rsp = pb.control_pb2.AdminResponse(message=err_text if err_text else "ok")
+    env: dict[str, object] = {
         "kind": str(kind),
-        "error_msg": str(error_msg) if error_msg is not None else None,
+        "error_msg": err_text,
+        "error_is_value_error": is_value_error,
         "admin_rsp_hex": admin_rsp.SerializeToString().hex(),
     }
+    if request_id is not None:
+        env["request_id"] = str(request_id)
     return sub_tag, json.dumps(env, separators=(",", ":")).encode("utf-8")
 
 
-def decode_profile_ack_payload(sub_tag: int, payload: bytes) -> tuple[str, str | None]:
-    """Decode a ChannelTag.CONTROL_RESPONSE profile ack payload into (kind, error_msg)."""
+def decode_profile_ack_payload(
+    sub_tag: int, payload: bytes
+) -> tuple[str, str | ValueError | None] | tuple[str, str | ValueError | None, str]:
+    """Decode a ChannelTag.CONTROL_RESPONSE profile ack payload."""
     env = json.loads(payload.decode("utf-8"))
     admin_rsp = pb.control_pb2.AdminResponse()
     admin_rsp.ParseFromString(bytes.fromhex(env["admin_rsp_hex"]))
@@ -1116,14 +1218,25 @@ def decode_profile_ack_payload(sub_tag: int, payload: bytes) -> tuple[str, str |
     if not kind:
         kind = "start" if sub_tag == _PROFILE_SUB_TAG_START else "stop"
     error_msg = env.get("error_msg")
-    return str(kind), (str(error_msg) if error_msg is not None else None)
+    error: str | ValueError | None
+    if error_msg is None:
+        error = None
+    elif env.get("error_is_value_error"):
+        error = ValueError(str(error_msg))
+    else:
+        error = str(error_msg)
+    request_id = env.get("request_id")
+    if request_id is not None:
+        return str(kind), error, str(request_id)
+    return str(kind), error
 
 
 def send_profile_ack_frame(
     queue_obj: object,
     kind: str,
-    error_msg: str | None,
+    error_msg: str | ValueError | None,
     *,
+    request_id: str | None = None,
     strict: bool = False,
 ) -> bool:
     """Send a profile ack as a signed CONTROL_RESPONSE frame.
@@ -1131,7 +1244,7 @@ def send_profile_ack_frame(
     Returns True when sent as a raw frame, or False when ``strict`` is False and
     the queue has no HMAC key so the caller may fall back to pickle.
     """
-    sub_tag, payload = encode_profile_ack_payload(kind, error_msg)
+    sub_tag, payload = encode_profile_ack_payload(kind, error_msg, request_id=request_id)
     sent = send_raw_proto(
         queue_obj,
         ChannelTag.CONTROL_RESPONSE,
@@ -1147,7 +1260,7 @@ def decode_profile_ack_raw_frame(
     hmac_key: bytes,
     *,
     verify_hmac: bool = True,
-) -> tuple[str, str | None]:
+) -> tuple[str, str | ValueError | None] | tuple[str, str | ValueError | None, str]:
     """Decode a raw CONTROL_RESPONSE profile ack frame (verifying HMAC unless already verified)."""
     tag, sub_tag, payload = unpack_raw_frame(raw_bytes, hmac_key, verify_hmac=verify_hmac)
     if tag != ChannelTag.CONTROL_RESPONSE:
@@ -1448,6 +1561,14 @@ def _has_direct_prompt_logprobs(res: object) -> bool:
     return getattr(res, "prompt_logprobs", None) is not None
 
 
+def _requested_max_tokens(sampling_params: object) -> int:
+    """The caller's own generation limit, counted like the worker's; 0 when it gave none."""
+    max_tokens = getattr(sampling_params, "max_tokens", None)
+    if max_tokens is None:
+        return 0
+    return max_tokens - len(getattr(sampling_params, "_decoder_output_token_prefix", ()))
+
+
 def record_request_effective_max_tokens(
     worker: object, cid: int, effective_max_tokens: int
 ) -> None:
@@ -1488,11 +1609,13 @@ def _get_or_init_stream_state(
     is_streaming = False
     prompt_len = 0
     effective_max_tokens = 0
+    requested_max_tokens = 0
     gen_res = _lookup_worker_result(worker, cid)
     if gen_res is not _UNTRACKED and gen_res is not None:
         sp = getattr(gen_res, "sampling_params", None)
         if sp is not None:
             is_beam = bool(getattr(sp, "use_beam_search", False))
+            requested_max_tokens = _requested_max_tokens(sp)
         is_streaming = bool(getattr(gen_res, "_streaming", False))
         gen_req = getattr(gen_res, "_generation_request", None)
         if gen_req is not None:
@@ -1517,6 +1640,7 @@ def _get_or_init_stream_state(
         is_streaming=is_streaming,
         prompt_len=prompt_len,
         effective_max_tokens=effective_max_tokens,
+        requested_max_tokens=requested_max_tokens,
     )
     with _GLOBAL_LOCK:
         existing = _CLIENT_STREAM_STATE.get((worker_key, cid))
@@ -1624,7 +1748,7 @@ def _encode_lane_bytes(
     beam_cids: Optional[set[int]],
     streaming_cids: Optional[set[int]],
     prompt_len_by_client: Optional[Mapping[int, int]],
-    effective_max_tokens_by_client: Optional[Mapping[int, int]] = None,
+    effective_max_tokens_by_client: Optional[Mapping[int, tuple[int, bool]]] = None,
     prior_token_counts: Optional[Mapping[tuple[int, int], int]],
     max_inline_bytes: Optional[int] = None,
 ) -> tuple[bytes, list[ProtoMessage]]:
@@ -1890,7 +2014,7 @@ def worker_publish_responses(
     beam_cids_by_lane: dict[int, set[int]] = {}
     streaming_cids_by_lane: dict[int, set[int]] = {}
     prompt_len_by_lane: dict[int, dict[int, int]] = {}
-    effective_max_tokens_by_lane: dict[int, dict[int, int]] = {}
+    effective_max_tokens_by_lane: dict[int, dict[int, tuple[int, bool]]] = {}
     prior_tokens_by_lane: dict[int, dict[tuple[int, int], int]] = {}
     token_updates_by_lane: dict[int, list[tuple[int, int, int]]] = {}
     deferred_tok_cids_by_lane: dict[int, set[int]] = {}
@@ -1942,8 +2066,16 @@ def worker_publish_responses(
         if stream_state.prompt_len > 0:
             prompt_len_by_lane.setdefault(fid, {})[cid] = stream_state.prompt_len
         if stream_state.effective_max_tokens > 0 and not stream_state.max_tokens_emitted:
-            effective_max_tokens_by_lane.setdefault(fid, {})[cid] = (
-                stream_state.effective_max_tokens
+            # Admission can lower the recorded budget: the request's first response carries
+            # the limit it runs with. The limit is clamped when the caller asked for more.
+            admitted = getattr(inner_res, "admitted_max_tokens", None)
+            limit = (
+                admitted
+                if isinstance(admitted, int) and admitted > 0
+                else stream_state.effective_max_tokens
+            )
+            effective_max_tokens_by_lane.setdefault(fid, {}).setdefault(
+                cid, (limit, stream_state.requested_max_tokens > limit)
             )
 
         if has_wrapper_prompt_lp or has_direct_prompt_lp:
@@ -2196,6 +2328,8 @@ def worker_publish_responses(
     emit_ts = time.monotonic_ns()
     try:
         for fid, lane_rsps in by_lane.items():
+            smsg_bytes = None
+            written_shm = []
             seq = lane_seqs[fid]
             lane_suppress = suppress_ctx_chunks_by_lane.get(fid)
             lane_beam = beam_cids_by_lane.get(fid)
@@ -2529,6 +2663,8 @@ def worker_publish_responses(
                                     effective_max_tokens_by_client=lane_eff_max,
                                     prior_token_counts=lane_prior,
                                 )
+            if smsg_bytes is None:
+                raise RuntimeError(f"No response frame was encoded for lane {fid}")
             deferred_cids = deferred_tok_cids_by_lane.get(fid)
             if deferred_cids:
                 deferred_updates = _extract_frame_token_updates(

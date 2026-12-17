@@ -33,6 +33,8 @@ from tensorrt_llm._torch.models.modeling_gemma3 import Gemma3ForCausalLM
 from tensorrt_llm._torch.models.modeling_llama import LlamaForCausalLM
 from tensorrt_llm._torch.models.modeling_qwen3 import Qwen3ForCausalLM
 from tensorrt_llm._torch.peft.lora.config import LoraConfig
+from tensorrt_llm._torch.pyexecutor.runtime_hooks import (DFlashRuntimePolicy,
+                                                          RuntimeHooks)
 from tensorrt_llm._torch.virtual_memory import RestoreMode
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.commands.serve import get_llm_args, is_non_default_or_required
@@ -392,6 +394,8 @@ class TestMoeConfigPerLayerDynamicEplb:
         values = self._per_layer_dynamic()
         values["auxiliary_sms"] = auxiliary_sms
         config = MoeConfig(load_balancer=values)
+        assert isinstance(config.load_balancer,
+                          MoePerLayerDynamicLoadBalancerConfig)
         assert config.load_balancer.auxiliary_sms == auxiliary_sms
 
     def test_per_layer_dynamic_rejects_more_than_fused_copy_sm_limit(
@@ -407,6 +411,8 @@ class TestMoeConfigPerLayerDynamicEplb:
         values = self._per_layer_dynamic()
         values["helper_slot_mode"] = mode
         config = MoeConfig(load_balancer=values)
+        assert isinstance(config.load_balancer,
+                          MoePerLayerDynamicLoadBalancerConfig)
         assert config.load_balancer.helper_slot_mode == mode
 
     def test_per_layer_dynamic_rejects_unknown_helper_slot_mode(self) -> None:
@@ -426,6 +432,8 @@ class TestMoeConfigPerLayerDynamicEplb:
 
     def test_planner_defaults_to_halo_q(self) -> None:
         config = MoeConfig(load_balancer=self._per_layer_dynamic())
+        assert isinstance(config.load_balancer,
+                          MoePerLayerDynamicLoadBalancerConfig)
         assert config.load_balancer.planner == "halo_q"
 
     def test_accepts_halo_r_planner(self) -> None:
@@ -433,6 +441,8 @@ class TestMoeConfigPerLayerDynamicEplb:
         values["planner"] = "halo_r"
         values["helper_slot_mode"] = "shared_banks"
         config = MoeConfig(load_balancer=values)
+        assert isinstance(config.load_balancer,
+                          MoePerLayerDynamicLoadBalancerConfig)
         assert config.load_balancer.planner == "halo_r"
         assert config.backend == "MEGAMOE_CUTEDSL"
 
@@ -529,6 +539,8 @@ class TestMoeConfigPerLayerDynamicEplb:
         direct = MoePerLayerDynamicLoadBalancerConfig(**values)
         config = MoeConfig(load_balancer=values)
         assert direct.auxiliary_sms == default
+        assert isinstance(config.load_balancer,
+                          MoePerLayerDynamicLoadBalancerConfig)
         assert config.load_balancer.auxiliary_sms == default
         # Either planner's default leaves the field unset.
         assert "auxiliary_sms" not in direct.model_fields_set
@@ -552,6 +564,8 @@ class TestMoeConfigPerLayerDynamicEplb:
 
         config = MoeConfig(load_balancer=str(config_path))
 
+        assert isinstance(config.load_balancer,
+                          MoePerLayerDynamicLoadBalancerConfig)
         assert config.load_balancer.planner == "halo_r"
         assert config.load_balancer.auxiliary_sms == 16
 
@@ -766,6 +780,8 @@ class TestMoeConfigPerLayerDynamicEplb:
             "KEEP": "value",
             "CUDA_SCALE_LAUNCH_QUEUES": "4x",
         }
+        assert isinstance(config.load_balancer,
+                          MoePerLayerDynamicLoadBalancerConfig)
         assert config.load_balancer.mode == "per_layer_dynamic"
         monkeypatch.setattr(torch.cuda, "is_initialized", (lambda: True))
         assert configure_moe_launch_queues(config, overrides) == overrides
@@ -1081,6 +1097,7 @@ class TestMoeConfigAdaptiveEplb:
                                             "  num_slots: 512\n"
                                             "  balance: off\n"
                                             "  time_model: off\n"))
+        assert isinstance(config.load_balancer, MoeAdaptiveLoadBalancerConfig)
         assert config.load_balancer.balance == "off"
         assert config.load_balancer.time_model == "off"
         on = MoeAdaptiveLoadBalancerConfig(num_slots=512, balance=True)
@@ -1296,28 +1313,26 @@ def test_guided_decoding_rank_split_is_validated(kwargs, missing):
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize(
-    "cp_config",
-    [None,
-     CpConfig(),
-     CpConfig(cp_type="ULYSSES"),
-     CpConfig(cp_type="RING")],
-    ids=["no_cp_config", "default", "ulysses", "ring"])
-def test_context_parallelism_rejects_cp_config_other_than_helix(cp_config):
+@pytest.mark.parametrize("cp_config", [None, CpConfig(cp_type="RING")],
+                         ids=["no_cp_config", "ring"])
+def test_context_parallelism_rejects_unsupported_cp_config(cp_config):
     with pytest.raises(ValueError,
-                       match="supports context parallelism only with cp_type "
-                       "HELIX"):
+                       match="requires cp_config.cp_type HELIX or ULYSSES"):
         TorchLlmArgs(model="/tmp/dummy_model",
                      context_parallel_size=2,
                      cp_config=cp_config)
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize(
-    "context_parallel_size,cp_config",
-    [(1, CpConfig()), (1, CpConfig(cp_type="RING")), (1, None),
-     (2, CpConfig(cp_type="HELIX"))],
-    ids=["one_rank_default", "one_rank_ring", "one_rank_no_cp_config", "helix"])
+@pytest.mark.parametrize("context_parallel_size,cp_config",
+                         [(1, CpConfig()), (1, CpConfig(cp_type="RING")),
+                          (1, None), (2, CpConfig(cp_type="HELIX")),
+                          (2, CpConfig(cp_type="ULYSSES")), (2, CpConfig())],
+                         ids=[
+                             "one_rank_default", "one_rank_ring",
+                             "one_rank_no_cp_config", "helix", "ulysses",
+                             "default_ulysses"
+                         ])
 def test_context_parallelism_accepts_supported_cp_config(
         context_parallel_size, cp_config):
     args = TorchLlmArgs(model="/tmp/dummy_model",
@@ -1339,6 +1354,23 @@ def test_single_cp_rank_mapping_carries_no_cp_config(cp_config):
     assert mapping.cp_size == 1
     assert mapping.cp_config == {}
     assert args._kv_cache_estimation_runs()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("backend,skip_estimation,expected", [
+    ("TRTLLM", "0", True),
+    ("TRTLLM", "1", False),
+    ("VANILLA", "0", False),
+])
+def test_ulysses_cache_estimation_policy(monkeypatch, backend, skip_estimation,
+                                         expected):
+    monkeypatch.setenv("TRTLLM_SKIP_KV_CACHE_ESTIMATION", skip_estimation)
+    args = TorchLlmArgs(model="/tmp/dummy_model",
+                        context_parallel_size=2,
+                        cp_config=CpConfig(cp_type="ULYSSES"),
+                        attn_backend=backend)
+    assert args.parallel_config.to_mapping().attn_tp_size == 2
+    assert args._kv_cache_estimation_runs() is expected
 
 
 @pytest.mark.cpu_only
@@ -1604,6 +1636,7 @@ def test_dspark_block_size_resolved_from_checkpoint(tmp_path):
         speculative_config=spec_cfg,
     )
 
+    assert isinstance(args.speculative_config, DSparkDecodingConfig)
     assert args.speculative_config.block_size == 5
 
 
@@ -1674,6 +1707,119 @@ def test_dflash_spec_dec_variant_unknown_until_checkpoint_read():
 
 
 @pytest.mark.cpu_only
+def test_dspark_context_kv_only_requires_standalone_checkpoint(tmp_path):
+    (tmp_path / "config.json").write_text('{"model_type": "deepseek_v41"}')
+    spec_cfg = DSparkDecodingConfig(max_draft_len=3,
+                                    speculative_model=tmp_path,
+                                    context_kv_only=True)
+    with pytest.raises(ValueError,
+                       match="context_kv_only requires a standalone DSpark"):
+        spec_cfg.resolve_from_checkpoint()
+
+
+class _InstanceHooksTarget:
+
+    @property
+    def runtime_hooks(self) -> RuntimeHooks:
+        return RuntimeHooks(dflash_policy=DFlashRuntimePolicy(
+            supports_context_kv_only=True,
+            supports_helix_rejection_sampling=True))
+
+
+@pytest.mark.cpu_only
+def test_dspark_context_projection_requires_target_and_server_support(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+
+    class SupportedTarget:
+        runtime_hooks = RuntimeHooks(dflash_policy=DFlashRuntimePolicy(
+            supports_context_kv_only=True))
+
+    class UnsupportedTarget:
+        pass
+
+    (tmp_path / "config.json").write_text('{"dspark_block_size": 3}')
+    spec = DSparkDecodingConfig(max_draft_len=3, speculative_model=tmp_path)
+    args = TorchLlmArgs(model="/tmp/dummy_model",
+                        skip_tokenizer_init=True,
+                        speculative_config=spec)
+    config = SimpleNamespace(spec_config=args.speculative_config,
+                             modeling_v2_target=_InstanceHooksTarget)
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    args._validate_dflash_target(config)
+    config.spec_config.context_kv_only = True
+    for target in (UnsupportedTarget, _InstanceHooksTarget):
+        config.modeling_v2_target = target
+        with pytest.raises(ValueError, match=f"{target.__name__}.*Unset"):
+            args._validate_dflash_target(config)
+    config.modeling_v2_target = SupportedTarget
+    args._validate_dflash_target(config)
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "generation")
+    with pytest.raises(ValueError, match="requires a disaggregated context"):
+        args._validate_dflash_target(config)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("explicit", [False, True],
+                         ids=["inherited", "explicit"])
+def test_dspark_helix_uses_implicit_embedded_checkpoint(tmp_path: Path,
+                                                        explicit: bool) -> None:
+    index = tmp_path / "model.safetensors.index.json"
+    index.write_text('{"weight_map": {"mtp.0.weight": "model.safetensors"}}')
+    spec = DSparkDecodingConfig(max_draft_len=3, use_rejection_sampling=True)
+    if not explicit:
+        spec.model_fields_set.discard("use_rejection_sampling")
+    kwargs = dict(model=str(tmp_path),
+                  skip_tokenizer_init=True,
+                  context_parallel_size=2,
+                  cp_config=CpConfig(cp_type="HELIX"),
+                  speculative_config=spec)
+    if explicit:
+        with pytest.raises(ValueError, match="context parallelism is active"):
+            TorchLlmArgs(**kwargs)
+    else:
+        args = TorchLlmArgs(**kwargs)
+        resolved = args.speculative_config
+        assert isinstance(resolved, DSparkDecodingConfig)
+        assert resolved.speculative_model == args.model
+        assert resolved.draft_is_embedded_in_target
+        assert not resolved.use_rejection_sampling
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("supported,explicit", [(True, True), (False, True),
+                                                (False, False)])
+def test_dspark_helix_sampling_follows_resolved_target(tmp_path: Path,
+                                                       supported: bool,
+                                                       explicit: bool) -> None:
+
+    class SupportedTarget:
+        runtime_hooks = RuntimeHooks(dflash_policy=DFlashRuntimePolicy(
+            supports_helix_rejection_sampling=True))
+
+    (tmp_path / "config.json").write_text('{"dspark_block_size": 3}')
+    spec = DSparkDecodingConfig(max_draft_len=3,
+                                speculative_model=tmp_path,
+                                use_rejection_sampling=True)
+    if not explicit:
+        spec.model_fields_set.discard("use_rejection_sampling")
+    args = TorchLlmArgs(model="/tmp/dummy_model",
+                        skip_tokenizer_init=True,
+                        context_parallel_size=2,
+                        cp_config=CpConfig(cp_type="HELIX"),
+                        speculative_config=spec)
+    target = SupportedTarget if supported else _InstanceHooksTarget
+    config = SimpleNamespace(spec_config=args.speculative_config,
+                             modeling_v2_target=target)
+    assert config.spec_config.use_rejection_sampling
+    if explicit and not supported:
+        with pytest.raises(ValueError, match="sampled DSpark"):
+            args._validate_dflash_target(config)
+    else:
+        args._validate_dflash_target(config)
+        assert config.spec_config.use_rejection_sampling is supported
+
+
+@pytest.mark.cpu_only
 def test_dspark_target_layer_ids_resolved_from_checkpoint(tmp_path):
     # When the user leaves target_layer_ids unset, the checkpoint's ordered
     # dspark_target_layer_ids must be adopted verbatim.
@@ -1689,6 +1835,7 @@ def test_dspark_target_layer_ids_resolved_from_checkpoint(tmp_path):
     )
 
     # Order is preserved (projection columns are order-dependent).
+    assert isinstance(args.speculative_config, DSparkDecodingConfig)
     assert args.speculative_config.target_layer_ids == [3, 1, 2]
 
 
@@ -1719,6 +1866,7 @@ def test_dspark_nested_language_config(tmp_path: Path, spelling: str) -> None:
                                                 speculative_model=tmp_path),
     )
     spec = args.speculative_config
+    assert isinstance(spec, DSparkDecodingConfig)
     assert spec.target_layer_ids == [0, 20, 39]
     assert spec.mask_token_id == 0
     assert spec.block_size == 5
@@ -1743,6 +1891,7 @@ def test_dspark_language_scope_precedes_legacy_fallback(tmp_path: Path) -> None:
         speculative_config=DSparkDecodingConfig(max_draft_len=5,
                                                 speculative_model=tmp_path),
     )
+    assert isinstance(args.speculative_config, DSparkDecodingConfig)
     assert args.speculative_config.target_layer_ids == [0, 20, 39]
     assert args.speculative_config.mask_token_id == 0
     assert args.speculative_config.markov_rank == 256
@@ -1763,6 +1912,7 @@ def test_dspark_target_layer_ids_matching_override_accepted(tmp_path):
         speculative_config=spec_cfg,
     )
 
+    assert isinstance(args.speculative_config, DSparkDecodingConfig)
     assert args.speculative_config.target_layer_ids == [1, 2, 3]
 
 
@@ -2574,7 +2724,7 @@ class TestKvCacheManagerV2AutoResolution:
 @pytest.mark.parametrize(
     "offload_field",
     ["cold_tier_offload_min_priority", "secondary_offload_min_priority"])
-def test_KvCacheConfig_declaration(offload_field):
+def test_KvCacheConfig_declaration(offload_field: str) -> None:
     assert KvCacheConfig().mamba_state_cache_interval is None
     assert KvCacheConfig().mamba_state_config.periodic_snapshot_interval == 0
     assert KvCacheConfig().kv_cache_event_hash_algo == "auto"
@@ -2686,6 +2836,37 @@ def test_KvCacheConfig_defer_generation_only_release():
                        match="defer_generation_only_release requires"):
         KvCacheConfig(defer_generation_only_release=True,
                       use_kv_cache_manager_v2=False)
+
+
+@pytest.mark.cpu_only
+def test_KvCacheConfig_disagg_completion_reservation() -> None:
+    assert KvCacheConfig().enable_disagg_completion_reservation is False
+    field = KvCacheConfig.model_fields["enable_disagg_completion_reservation"]
+    assert field.json_schema_extra["status"] == "prototype"
+
+    config = KvCacheConfig(host_cache_size=0,
+                           enable_disagg_completion_reservation=True)
+    assert config.enable_disagg_completion_reservation is True
+    assert KvCacheConfig.model_validate(
+        config.model_dump()).enable_disagg_completion_reservation is True
+    assert KvCacheConfig.model_validate_json(
+        config.model_dump_json()).enable_disagg_completion_reservation is True
+    # The C++ config has no such field, and the conversion leaves it out.
+    pybind_config = config._to_pybind()
+    assert pybind_config.host_cache_size == 0
+    assert not hasattr(pybind_config, "enable_disagg_completion_reservation")
+
+    # The deployment path: a YAML extra-options file merged into the LLM args.
+    merged = update_llm_args_with_extra_dict(
+        {"model": "dummy"},
+        yaml.safe_load("kv_cache_config:\n"
+                       "  host_cache_size: 0\n"
+                       "  enable_disagg_completion_reservation: true\n"))
+    assert merged[
+        "kv_cache_config"].enable_disagg_completion_reservation is True
+    with pytest.raises(ValidationError,
+                       match="enable_disagg_completion_reservation"):
+        KvCacheConfig(enable_disagg_completion_reservation="sometimes")
 
 
 @pytest.mark.cpu_only
@@ -2923,14 +3104,14 @@ def test_KvCacheConfig_requires_v2_for_branch_snapshots():
 
 
 def test_KvCacheConfig_keeps_branch_snapshots_under_per_conversation():
-    """per_conversation zeroes the periodic interval but not this flag."""
+    """per_conversation preserves both branch snapshots and periodic intervals for model-level resolution."""
     config = KvCacheConfig(
         block_reuse_config=BlockReuseConfig(policy="per_conversation",
                                             enable_branch_snapshot=True),
         mamba_state_config=MambaStateConfig(periodic_snapshot_interval=64),
     )
 
-    assert config.mamba_state_config.periodic_snapshot_interval == 0
+    assert config.mamba_state_config.periodic_snapshot_interval == 64
     assert config.block_reuse_config.enable_branch_snapshot is True
 
 
@@ -2994,28 +3175,60 @@ def test_KvCacheConfig_rejects_conflicting_branch_snapshot_flags() -> None:
 @pytest.mark.cpu_only
 def test_KvCacheConfig_warns_when_disabling_periodic_conversation_snapshots(
         monkeypatch):
+    from unittest.mock import MagicMock
+
+    from tensorrt_llm._torch.pyexecutor import model_loader as model_loader_mod
+
     warnings_seen = []
-    monkeypatch.setattr(llm_args_mod.logger, "warning",
+    monkeypatch.setattr(model_loader_mod.logger, "warning",
                         (lambda message: warnings_seen.append(message)))
 
-    config = KvCacheConfig(
-        block_reuse_config=BlockReuseConfig(policy="per_conversation"),
-        mamba_state_config=MambaStateConfig(
-            periodic_snapshot_interval=64,
-            additional_snapshot_offsets_from_end=[0],
+    args = TorchLlmArgs(
+        model="/tmp/dummy_model",
+        kv_cache_config=KvCacheConfig(
+            block_reuse_config=BlockReuseConfig(policy="per_conversation"),
+            mamba_state_config=MambaStateConfig(
+                periodic_snapshot_interval=64,
+                additional_snapshot_offsets_from_end=[0],
+            ),
         ),
     )
+    fake_cfg = MagicMock()
+    fake_cfg.pretrained_config = MagicMock(
+        architectures=["Qwen3NextForCausalLM"])
+    fake_cfg.modeling_v2_target = None
 
-    assert config.mamba_state_config.periodic_snapshot_interval == 0
-    assert config.mamba_state_config.additional_snapshot_offsets_from_end == [0]
+    warnings_seen.clear()
+    model_loader_mod._validate_and_adjust_mamba_snapshot_config(fake_cfg, args)
+
+    assert args.kv_cache_config.mamba_state_config.periodic_snapshot_interval == 0
+    assert args.kv_cache_config.mamba_state_config.additional_snapshot_offsets_from_end == [
+        0
+    ]
     assert len(warnings_seen) == 1
     assert "periodic_snapshot_interval=64" in warnings_seen[0]
     assert ("block_reuse_config.policy=per_conversation" in warnings_seen[0])
     assert "setting it to 0" in warnings_seen[0]
 
+    args_midchunk = TorchLlmArgs(
+        model="/tmp/dummy_model",
+        kv_cache_config=KvCacheConfig(
+            block_reuse_config=BlockReuseConfig(policy="per_conversation"),
+            mamba_state_config=MambaStateConfig(
+                periodic_snapshot_interval=64,
+                additional_snapshot_offsets_from_end=[0],
+            ),
+        ),
+    )
+    fake_cfg_mc = MagicMock()
+    fake_cfg_mc.pretrained_config = MagicMock(
+        architectures=["Qwen3NextForCausalLM"])
+    fake_cfg_mc.modeling_v2_target = None
+    fake_cls_mc = MagicMock(supports_periodic_conversation_snapshots=True)
     warnings_seen.clear()
-    KvCacheConfig(block_reuse_config=BlockReuseConfig(
-        policy="per_conversation"))
+    model_loader_mod._validate_and_adjust_mamba_snapshot_config(
+        fake_cfg_mc, args_midchunk, fake_cls_mc)
+    assert args_midchunk.kv_cache_config.mamba_state_config.periodic_snapshot_interval == 64
     assert warnings_seen == []
 
 
@@ -3122,6 +3335,7 @@ def test_KvCacheConfig_remote_cache_validation(tmp_path):
     assert config.remote_cache_config.donor is None
     # The default transport is NIXL with its defaults.
     nixl = remote(directory=str(tmp_path), donor={"size": 1 << 30}).transport
+    assert isinstance(nixl, llm_args_mod.RemoteNixlTransportConfig)
     assert (nixl.kind, nixl.transfer_timeout_s,
             nixl.ucx_devices) == ("nixl", 30.0, None)
     assert KvCacheConfig().remote_cache_config is None
@@ -3243,22 +3457,26 @@ def test_KvCacheConfig_remote_cache_validation(tmp_path):
                    }),
     ):
         assert remote(**good.model_dump()) == good
-    assert remote(directory=str(tmp_path),
-                  donor={
-                      "size": 1 << 30
-                  },
-                  transport={
-                      "kind": "fabric",
-                      "donor_reserve_size": 8 << 30
-                  }).transport.donor_reserve_size == 8 << 30
-    assert remote(directory=str(tmp_path),
+    fabric = remote(directory=str(tmp_path),
+                    donor={
+                        "size": 1 << 30
+                    },
+                    transport={
+                        "kind": "fabric",
+                        "donor_reserve_size": 8 << 30
+                    }).transport
+    assert isinstance(fabric, llm_args_mod.RemoteFabricTransportConfig)
+    assert fabric.donor_reserve_size == 8 << 30
+    nixl = remote(directory=str(tmp_path),
                   donor={
                       "size": 1 << 30
                   },
                   transport={
                       "kind": "nixl",
                       "ucx_devices": "rdma_vf_rail{GPU}:1, mlx5_1"
-                  }).transport.ucx_devices
+                  }).transport
+    assert isinstance(nixl, llm_args_mod.RemoteNixlTransportConfig)
+    assert nixl.ucx_devices
     with pytest.raises(ValidationError):
         KvCacheConfig(remote_cache_config={
             "directory": str(tmp_path),
@@ -3693,6 +3911,35 @@ class TestMultimodalConfig:
 
         assert args.multimodal_config.encoder_cache_max_bytes == 0
         assert multimodal_config.encoder_cache_max_bytes == 1024**2
+
+    @pytest.mark.parametrize("mm_encoder_only", [False, True],
+                             ids=["prefill_worker", "encoder_worker"])
+    def test_mm_disaggregation_env_disables_mm_encoder_off_encoder_worker(
+            self, monkeypatch, mm_encoder_only):
+        monkeypatch.setenv("TLLM_MULTIMODAL_DISAGGREGATED", "1")
+        args = TorchLlmArgs(model=llama_model_path,
+                            checkpoint_format="HF",
+                            mm_encoder_only=mm_encoder_only)
+
+        cache_bytes = args.multimodal_config.encoder_cache_max_bytes
+        assert args.disable_mm_encoder is not mm_encoder_only
+        assert (cache_bytes == 0) is not mm_encoder_only
+
+    def test_multimodal_encoder_role_is_known_at_validation(self, monkeypatch):
+        """MultimodalEncoder keeps its encoder under TLLM_MULTIMODAL_DISAGGREGATED=1."""
+        monkeypatch.setenv("TLLM_MULTIMODAL_DISAGGREGATED", "1")
+
+        class Built(Exception):
+            pass
+
+        def build_model(encoder):
+            raise Built(encoder.args)
+
+        monkeypatch.setattr(MultimodalEncoder, "_build_model", build_model)
+        with pytest.raises(Built) as built:
+            MultimodalEncoder(model=llama_model_path)
+        args = built.value.args[0]
+        assert args.mm_encoder_only and not args.disable_mm_encoder
 
     @pytest.mark.parametrize(
         ("value", "expected"),
@@ -5144,6 +5391,7 @@ class TestTorchLlmArgs:
 
         with pytest.raises(ValueError):
             args = TorchLlmArgs(model=llama_model_path)
+            # pyrefly: ignore [missing-attribute]
             args.invalid_arg = 1
 
     @pytest.mark.cpu_only
@@ -6367,6 +6615,8 @@ def test_kv_cache_compression_config_dispatches_by_algorithm():
             "scale_checkpoint_path": "/tmp/nvfp4-kv-scales",
         },
     ).kv_cache_compression_config
+    assert isinstance(cold_config_with_scales,
+                      ColdPageQuantizationCompressionConfig)
     assert cold_config_with_scales.scale_checkpoint_path == "/tmp/nvfp4-kv-scales"
 
     for options, expected in [
@@ -6384,6 +6634,7 @@ def test_kv_cache_compression_config_dispatches_by_algorithm():
                 **options
             },
         ).kv_cache_compression_config
+        assert isinstance(config, ColdPageQuantizationCompressionConfig)
         assert (config.skip_rope_quantization,
                 config.nvfp4_residual_dim) == expected
         assert ColdPageQuantizationCompressionConfig.model_validate_json(
@@ -7117,7 +7368,7 @@ class TestMambaSnapshotConfigResolution:
         assert args.kv_cache_config.enable_block_reuse is expected_reuse
         assert bool(warnings) is expected_warning
         if expected_warning:
-            assert "no Mamba state snapshot policy" in warnings[0]
+            assert any("no Mamba state snapshot policy" in w for w in warnings)
 
     def test_hybrid_fixed_snapshot_rejects_auto_resolved_v1(self, monkeypatch):
         from tensorrt_llm._torch.models.modeling_utils import \
@@ -7142,11 +7393,65 @@ class TestMambaSnapshotConfigResolution:
     def test_non_hybrid_without_snapshot_policy_preserves_block_reuse(
             self, monkeypatch):
         args = TorchLlmArgs(model="/tmp/dummy_model")
-        warnings = self._capture_warnings(monkeypatch)
+        self._capture_warnings(monkeypatch)
 
         self._load_config(monkeypatch, args, "LlamaForCausalLM")
 
         assert args.kv_cache_config.enable_block_reuse is True
+
+    def test_load_config_preserves_periodic_conversation_snapshots_for_opt_in_target(
+            self, monkeypatch):
+        from unittest.mock import MagicMock
+
+        from tensorrt_llm._torch.pyexecutor import \
+            model_loader as model_loader_mod
+
+        class _OptInTarget:
+            supports_periodic_conversation_snapshots = True
+
+            @classmethod
+            def get_model_defaults(cls, llm_args):
+                return {}
+
+        monkeypatch.setattr(
+            model_loader_mod.AutoModelForCausalLM,
+            "_resolve_class",
+            staticmethod(lambda config: None),
+        )
+        monkeypatch.setattr(
+            model_loader_mod,
+            "get_registered_model_class",
+            lambda arch: None,
+        )
+        monkeypatch.setattr(
+            model_loader_mod,
+            "modeling_v2_resolve",
+            lambda config, llm_args: _OptInTarget,
+        )
+        fake_loader = MagicMock()
+        fake_config = MagicMock()
+        fake_config.modeling_v2_target = None
+        fake_config.pretrained_config.architectures = ["Qwen3NextForCausalLM"]
+        fake_config.pretrained_config.hybrid_override_pattern = None
+        fake_loader.load_config.return_value = fake_config
+
+        args = TorchLlmArgs(
+            model="/tmp/dummy_model",
+            kv_cache_config=KvCacheConfig(
+                block_reuse_config=BlockReuseConfig(policy="per_conversation",
+                                                    drop_extended_turns=True),
+                mamba_state_config=MambaStateConfig(
+                    periodic_snapshot_interval=16384),
+                use_kv_cache_manager_v2=True,
+            ),
+        )
+        warnings = self._capture_warnings(monkeypatch)
+        model_loader_mod.ModelLoader.load_config_and_apply_defaults(
+            "/tmp/dummy_model", args, fake_loader)
+
+        assert args.kv_cache_config.mamba_state_config.periodic_snapshot_interval == 16384
+        assert args.kv_cache_config.enable_block_reuse is True
+        assert warnings == []
         assert warnings == []
 
 
@@ -8027,3 +8332,48 @@ class TestDwdpLaunch:
         assert message.startswith("Dense DWDP (dwdp_config.enable_dense) ")
         assert message.endswith("Change the launch configuration or set "
                                 "dwdp_config.enable_dense=False.")
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("overrides", [
+    {
+        "use_kv_cache_manager_v2": False
+    },
+    {
+        "host_cache_size": 1
+    },
+    {
+        "disk_cache_size": 1,
+        "disk_cache_path": "/tmp"
+    },
+])
+def test_completion_reservation_rejects_incompatible_config(
+        overrides: dict[str, bool | int | str]) -> None:
+    with pytest.raises(ValueError,
+                       match="enable_disagg_completion_reservation"):
+        KvCacheConfig(enable_disagg_completion_reservation=True, **overrides)
+
+
+@pytest.mark.cpu_only
+def test_auto_v1_warns_when_completion_reservation_cannot_take_effect() -> None:
+    args = TorchLlmArgs(
+        model="/tmp/dummy_model",
+        kv_cache_config=KvCacheConfig(
+            use_kv_cache_manager_v2="auto",
+            enable_disagg_completion_reservation=True,
+            host_cache_size=0,
+        ),
+        cache_transceiver_config=CacheTransceiverConfig(
+            backend="NIXL", transceiver_runtime="CPP"),
+    )
+    with patch("tensorrt_llm.llmapi.llm_utils.logger.warning") as warning:
+        _resolve_kv_cache_manager_v2_auto(
+            args, TestKvCacheManagerV2AutoResolution._PreferV2)
+    assert args.kv_cache_config.use_kv_cache_manager_v2 is False
+    assert any(
+        "enable_disagg_completion_reservation will not take effect" in str(item)
+        for item in warning.call_args_list)
+    # The resolved config stays valid when reloaded.
+    assert args.kv_cache_config.enable_disagg_completion_reservation is False
+    reloaded = KvCacheConfig.model_validate(args.kv_cache_config.model_dump())
+    assert reloaded.use_kv_cache_manager_v2 is False

@@ -350,3 +350,80 @@ def test_compiled_call_keeps_the_write_to_the_output_buffer(name: str) -> None:
     assert not any(
         n.target in (auto_functionalized, auto_functionalized_v2) for n in gm.graph.nodes
     )
+
+
+@pytest.mark.skipif(
+    not hasattr(torch.ops.trtllm, "flashinfer_apply_rope_with_cos_sin_cache_inplace"),
+    reason="needs flashinfer",
+)
+def test_flashinfer_rope_fast_custom_op() -> None:
+    qualname = "trtllm::flashinfer_apply_rope_with_cos_sin_cache_inplace"
+    assert qualname in fast_custom_op_module._FAST_OPS
+    assert simple_registry.find(qualname).fake_impl.kernel is not None
+    assert not torch._C._dispatch_has_kernel_for_dispatch_key(qualname, "Autograd")
+    op = torch.ops.trtllm.flashinfer_apply_rope_with_cos_sin_cache_inplace.default
+    assert inplace_info()[op] == {1: "query", 2: "key"}
+    with FakeTensorMode():
+        positions = torch.zeros(4, dtype=torch.int32)
+        query = torch.empty(4, 128, dtype=torch.bfloat16)
+        key = torch.empty(4, 64, dtype=torch.bfloat16)
+        cos_sin = torch.empty(16, 64, dtype=torch.float32)
+        assert op(positions, query, key, 64, cos_sin, True) is None
+
+
+_CUTE_DSL_HOT_FAST_OPS = (
+    "trtllm::cute_dsl_nvfp4_grouped_gemm_finalize_inplace_blackwell",
+    "trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell",
+    "trtllm::cute_dsl_bf16_bmm_fp8out_blackwell",
+)
+
+
+def test_cute_dsl_nvfp4_and_bmm_fast_custom_ops() -> None:
+    from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+
+    if not IS_CUTLASS_DSL_AVAILABLE:
+        pytest.skip("needs nvidia-cutlass-dsl")
+    import tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops  # noqa: F401
+
+    for qualname in _CUTE_DSL_HOT_FAST_OPS:
+        assert qualname in fast_custom_op_module._FAST_OPS, f"{qualname} not in _FAST_OPS"
+        assert simple_registry.find(qualname).fake_impl.kernel is not None
+        assert not torch._C._dispatch_has_kernel_for_dispatch_key(qualname, "Autograd")
+
+    inplace_map = inplace_info()
+    bmm_op = torch.ops.trtllm.cute_dsl_bf16_bmm_fp8out_blackwell.default
+    fc2_inplace_op = torch.ops.trtllm.cute_dsl_nvfp4_grouped_gemm_finalize_inplace_blackwell.default
+    assert fc2_inplace_op in inplace_map
+    assert bmm_op not in inplace_map
+
+    # MLA absorption passes a transposed column slice as `output`; keeping bmm_op out of
+    # inplace_info() ensures remove_copy_for_mutates_args preserves the view under v2.
+    graphs = []
+
+    def capture(gm: torch.fx.GraphModule, example_inputs: list[torch.Tensor]) -> Callable:
+        graphs.append(gm)
+        raise RuntimeError("graph captured")
+
+    def run_bmm_view(a: torch.Tensor, b: torch.Tensor, full: torch.Tensor) -> torch.Tensor:
+        view = full[:, :, :4].transpose(0, 1)
+        bmm_op(a, b, view)
+        return full
+
+    torch._dynamo.reset()
+    with torch._inductor.config.patch({"enable_auto_functionalized_v2": True}):
+        compiled = torch.compile(
+            run_bmm_view, backend=aot_autograd(fw_compiler=capture), fullgraph=True
+        )
+        with torch.no_grad(), pytest.raises(Exception, match="graph captured"):
+            compiled(
+                torch.zeros(2, 3, 8, dtype=torch.bfloat16),
+                torch.zeros(2, 4, 8, dtype=torch.bfloat16),
+                torch.empty(3, 2, 6, dtype=torch.float8_e4m3fn),
+            )
+    (gm,) = graphs
+    remove_copy_for_mutates_args(gm.graph)
+    (func_call,) = (
+        n for n in gm.graph.nodes if n.target is auto_functionalized_v2 and n.args[0] is bmm_op
+    )
+    assert tuple(func_call.kwargs["_output_size"]) == (2, 3, 4)
+    assert tuple(func_call.kwargs["_output_stride"]) == (6, 12, 1)

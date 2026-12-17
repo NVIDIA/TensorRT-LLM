@@ -70,7 +70,8 @@ def _make_model(
             Gemma4ForCausalLM,
             Gemma4HfWeightMapper,
         )
-    reference = hf_cls(config).to(dtype=torch.bfloat16, device="cuda").eval()
+    reference: torch.nn.Module = hf_cls(config)
+    reference = reference.to(dtype=torch.bfloat16, device="cuda").eval()
     model_config = ModelConfig(
         pretrained_config=config,
         attn_backend="TRTLLM",

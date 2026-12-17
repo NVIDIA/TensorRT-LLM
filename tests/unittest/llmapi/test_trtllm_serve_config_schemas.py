@@ -1936,6 +1936,35 @@ def test_cross_field_rules_match_runtime(
             assert validator.is_valid({"generation_servers": {section: config}}) == valid
 
 
+@pytest.mark.parametrize(
+    "fields, valid",
+    [
+        ({"host_tier_chain": True, "exclusive_pool": True}, True),
+        ({"exclusive_pool": False}, True),
+        ({"exclusive_pool": True}, False),
+        ({"host_tier_chain": False, "exclusive_pool": True}, False),
+    ],
+)
+def test_mooncake_chain_options_need_the_chain(
+    schemas: dict[str, dict], fields: dict, valid: bool
+) -> None:
+    from tensorrt_llm.llmapi.llm_args import MooncakeStoreConfig
+
+    block = {"pool": "127.0.0.1:50051", "model_key": "model", **fields}
+    if valid:
+        MooncakeStoreConfig(**block)
+    else:
+        with pytest.raises(ValueError):
+            MooncakeStoreConfig(**block)
+
+    config = {"kv_connector_config": {"connector": "mooncake-store", "mooncake_store": block}}
+    for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):
+        validator = Draft202012Validator(schemas[filename])
+        assert validator.is_valid(config) == valid, filename
+        if filename == generator.DISAGG_SCHEMA:
+            assert validator.is_valid({"generation_servers": config}) == valid
+
+
 _DONOR_LATE_AUTO = {
     "host_budget_per_gpu": "256GiB",
     "store_per_gpu": "192GiB",
@@ -2362,6 +2391,27 @@ def test_per_layer_dynamic_eplb_breakable_bucket_applies_to_parent_graph_planner
 @pytest.mark.parametrize("value,valid", [(None, True), (1, True), (0, False), (1.5, False)])
 def test_dflash_spec_dec_variant_schema(schemas, filename, value, valid) -> None:
     config = {"speculative_config": {"decoding_type": "DFlash", "spec_dec_variant": value}}
+    if filename == generator.DISAGG_SCHEMA:
+        config = {"context_servers": config}
+    errors = list(Draft202012Validator(schemas[filename]).iter_errors(config))
+    assert (not errors) == valid, [error.message for error in errors]
+
+
+@pytest.mark.parametrize("filename", [generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA])
+@pytest.mark.parametrize(
+    "field,value,valid",
+    [
+        ("context_kv_only", False, True),
+        ("context_kv_only", True, True),
+        ("context_kv_only", "invalid", False),
+        ("context_kv_dtype", "auto", True),
+        ("context_kv_dtype", "fp8", False),
+    ],
+)
+def test_dspark_context_kv_schema(
+    schemas: dict[str, dict], filename: str, field: str, value: bool | str, valid: bool
+) -> None:
+    config = {"speculative_config": {"decoding_type": "DSpark", "max_draft_len": 7, field: value}}
     if filename == generator.DISAGG_SCHEMA:
         config = {"context_servers": config}
     errors = list(Draft202012Validator(schemas[filename]).iter_errors(config))
@@ -3075,7 +3125,7 @@ def test_runtime_only_fields_are_preserved(nullable: bool, union: bool) -> None:
         hook=(annotation, Field(alias="external_hook")),
     )
     value = None if nullable else RuntimeObject()
-    assert config_model(external_hook=value).hook is value
+    assert vars(config_model(external_hook=value))["hook"] is value
     schema = generator._schema_for(config_model)
     Draft202012Validator.check_schema(schema)
     _assert_model_fields_in_schema(config_model, schema["properties"])

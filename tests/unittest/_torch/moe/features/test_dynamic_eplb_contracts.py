@@ -16,9 +16,12 @@ import threading
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import Any, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 
 import pytest
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.arena import _EpComm
 
 pytestmark = pytest.mark.cpu_only
 
@@ -62,6 +65,7 @@ def _extract_class(
             keywords=[],
             body=body,
             decorator_list=[],
+            type_params=[],
         )
     module = ast.Module(
         body=[
@@ -600,7 +604,7 @@ def test_ep_collective_adapter_uses_the_resolved_process_group():
             for rank in range(len(values)):
                 values[rank] = (rank, value)
 
-    namespace = {
+    namespace: dict[str, Any] = {
         "Any": Any,
         "_disable_current_modes": nullcontext,
         "torch": SimpleNamespace(distributed=FakeDistributed),
@@ -614,7 +618,7 @@ def test_ep_collective_adapter_uses_the_resolved_process_group():
     )
     exec(compile(ast.fix_missing_locations(module), str(source), "exec"), namespace)
     process_group = FakeProcessGroup(rank=1, world=3, global_ranks=(11, 13, 17))
-    comm = namespace["_EpComm"](process_group)
+    comm: _EpComm = namespace["_EpComm"](process_group)
     comm.validate_geometry(expected_rank=1, expected_world=3)
     assert comm.allgather("handle") == [(0, "handle"), (1, "handle"), (2, "handle")]
     assert comm.bcast("payload", 2) == ("from", 17)
@@ -2156,6 +2160,7 @@ def _autotune_helpers(torch):
         "_MEGAMOE_QUANTIZED_COMBINE_TACTIC",
         "_MEGAMOE_NVFP4_COMBINE_BULK_MIN_TOKENS",
         "_MEGAMOE_NVFP4_COMBINE_BULK_TACTIC",
+        "_SM107_LARGE_PREFILL_TACTIC",
         "_SM107_DSV4_PRO_DEFAULT_TACTICS",
         "_SM107_DSV4_PRO_COMBINE_DEDUP_TOKENS",
         "_SM107_DSV41_FLASH_DEFAULT_TACTICS",
@@ -2296,6 +2301,7 @@ def _autotune_runner(helpers, sm):
             "get_valid_tactics",
             "unique_id",
             "_build_unique_id",
+            "_default_tactic",
             "_tactic_lookup_key",
             "_build_tactic_key",
             "_autotuner_inputs_pre_hook",

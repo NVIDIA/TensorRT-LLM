@@ -25,7 +25,11 @@ import pytest
 __extra_import_path__ = ["."]
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _zmq_wire_test_helpers import LocalBlobStore  # noqa: E402
+from _zmq_wire_test_helpers import (  # noqa: E402
+    LocalBlobStore,
+    require_row_extra,
+    require_step_result,
+)
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import wire_codec as wc
@@ -456,10 +460,10 @@ def test_context_done_row_carries_unsigned_handoff() -> None:
     assert row.finish == pb.common_pb2.FINISH_REASON_CONTEXT_DONE
     assert list(row.tokens) == []
     assert row.extra is not None
-    assert row.extra.handoff.mac == b"" and row.extra.handoff.key_id == ""
-    assert row.extra.final_info.usage.completion_tokens == 0
-    assert row.extra.final_info.prefill_usage.prompt_tokens == 4
-    assert row.extra.final_info.prefill_usage.cached_tokens == 2
+    assert require_row_extra(row).handoff.mac == b"" and require_row_extra(row).handoff.key_id == ""
+    assert require_row_extra(row).final_info.usage.completion_tokens == 0
+    assert require_row_extra(row).final_info.prefill_usage.prompt_tokens == 4
+    assert require_row_extra(row).final_info.prefill_usage.cached_tokens == 2
 
     (out,) = decode_step_frame(smsg, prefer_torch=False)
     r = out.result
@@ -489,7 +493,7 @@ def test_context_done_row_carries_unsigned_handoff() -> None:
     )
     (row2,) = wc.decode_frame(again.frame)
     assert row2.extra is not None
-    assert row2.extra.handoff == row.extra.handoff
+    assert require_row_extra(row2).handoff == require_row_extra(row).handoff
 
 
 def test_context_done_ctx_dp_rank_none_and_explicit_logits() -> None:
@@ -507,11 +511,11 @@ def test_context_done_ctx_dp_rank_none_and_explicit_logits() -> None:
     smsg = encode_step_responses([ZmqStepResponse(1, 1, result=res)], frame_seq=1)
     (row,) = wc.decode_frame(smsg.frame)
     assert row.extra is not None
-    handoff = pb.disagg_pb2.KvHandoff.FromString(row.extra.handoff.handoff_bytes)
+    handoff = pb.disagg_pb2.KvHandoff.FromString(require_row_extra(row).handoff.handoff_bytes)
     assert not handoff.HasField("ctx_dp_rank")
     assert not handoff.HasField("remote_tail_start")
     assert not handoff.HasField("multimodal")
-    assert not row.extra.final_info.HasField("prefill_usage")
+    assert not require_row_extra(row).final_info.HasField("prefill_usage")
     (out,) = decode_step_frame(smsg, prefer_torch=False)
     r = out.result
     assert r.context_phase_params.ctx_dp_rank is None
@@ -528,7 +532,7 @@ def test_context_phase_finished_by_end_id_keeps_tokens() -> None:
     assert row.finish == pb.common_pb2.FINISH_REASON_END_ID
     assert list(row.tokens) == [44]
     assert row.extra is not None
-    assert row.extra.HasField("handoff")
+    assert require_row_extra(row).HasField("handoff")
     (out,) = decode_step_frame(smsg, prefer_torch=False)
     assert out.result.output_token_ids == [[44]]
 
@@ -550,10 +554,10 @@ def test_prefill_usage_on_generation_side_rows() -> None:
     )
     rows = wc.decode_frame(smsg.frame)
     assert rows[0].extra is not None and rows[1].extra is not None
-    assert rows[0].extra.prompt_info.prefill_usage.cached_tokens == 4
-    assert not rows[0].extra.HasField("final_info")
-    assert rows[1].extra.final_info.prefill_usage.prompt_tokens == 9
-    assert not rows[1].extra.HasField("handoff")
+    assert require_row_extra(rows[0]).prompt_info.prefill_usage.cached_tokens == 4
+    assert not require_row_extra(rows[0]).HasField("final_info")
+    assert require_row_extra(rows[1]).final_info.prefill_usage.prompt_tokens == 9
+    assert not require_row_extra(rows[1]).HasField("handoff")
     outs = decode_step_frame(smsg, prefer_torch=False)
     for out in outs:
         assert out.result.ctx_usage["prompt_tokens"] == 9
@@ -984,9 +988,9 @@ def test_multi_beam_context_done_distributes_first_gen_tokens_per_beam() -> None
         )
     }
     (coalesced,) = proxy_decode_raw_frame(raw, key, results_map=results_map)
-    assert coalesced.result.output_token_ids == [[11], [22]]
-    assert coalesced.result.context_phase_params.first_gen_tokens == [11, 22]
-    assert coalesced.result.is_final is True
+    assert require_step_result(coalesced).output_token_ids == [[11], [22]]
+    assert require_step_result(coalesced).context_phase_params.first_gen_tokens == [11, 22]
+    assert require_step_result(coalesced).is_final is True
 
 
 def test_first_token_logprobs_sentinel_and_out_of_topk_ranks() -> None:
@@ -1025,7 +1029,8 @@ def test_first_token_logprobs_sentinel_and_out_of_topk_ranks() -> None:
         [999],
     )
     (decoded2,) = decode_first_token_logprobs(encoded2)
-    assert set(decoded2.keys()) == {10, 20, 999}
+    assert isinstance(decoded2, dict)
+    assert set(decoded2) == {10, 20, 999}
     assert decoded2[10].rank == 1 and decoded2[20].rank == 2 and decoded2[999].rank == 15
     assert decoded2[999].logprob == pytest.approx(-8.5)
 
@@ -1074,7 +1079,7 @@ def test_context_done_distributes_when_beam_width_exceeds_num_return_beams_and_i
         )
     }
     (coalesced,) = proxy_decode_raw_frame(raw, key, results_map=results_map)
-    assert coalesced.result.output_token_ids == [[11], [22]]
+    assert require_step_result(coalesced).output_token_ids == [[11], [22]]
 
     # Case 2: beam_width=4, num_return_beams=1 -> 1 CONTEXT_DONE row, 4 first_gen_tokens.
     res_single = _context_result(
@@ -1308,11 +1313,11 @@ def test_context_done_populates_log_probs_and_preserves_empty_and_none_rank() ->
         )
     }
     (coalesced_mb,) = proxy_decode_raw_frame(raw_mb, key, results_map=results_map)
-    assert coalesced_mb.result.output_token_ids == [[11], [22]]
-    assert coalesced_mb.result.log_probs is not None
-    assert len(coalesced_mb.result.log_probs) == 2
-    assert coalesced_mb.result.log_probs[0][0][11].logprob == pytest.approx(-0.2)
-    assert coalesced_mb.result.log_probs[1][0][22].logprob == pytest.approx(-0.6)
+    assert require_step_result(coalesced_mb).output_token_ids == [[11], [22]]
+    assert require_step_result(coalesced_mb).log_probs is not None
+    assert len(require_step_result(coalesced_mb).log_probs) == 2
+    assert require_step_result(coalesced_mb).log_probs[0][0][11].logprob == pytest.approx(-0.2)
+    assert require_step_result(coalesced_mb).log_probs[1][0][22].logprob == pytest.approx(-0.6)
 
 
 def test_ctx_chunk_stats_and_request_edge_cases() -> None:
@@ -1734,6 +1739,8 @@ def test_serialized_llm_result_direct_dict_tensors_checked_without_deserialize(
     from tensorrt_llm.executor.zmq_wire.codec import unsupported_result_tensor_reason
 
     class _SerializedTensorStub:
+        generation_logits: RawTensor | None
+
         def __init__(self) -> None:
             self._result: object = b"serialized-cpp-result"
             self._py_result = types.SimpleNamespace(
@@ -1996,7 +2003,7 @@ def test_encode_output_options_prompt_logprobs_simple_format_logprob_rank() -> N
     req_gen_topk = _MockGenerationRequest([1, 2], sp_gen_topk, id=971)
     assert uncarried_field_reason(req_gen_topk) is None
     out_gen_topk = _encode_output_options(sp_gen_topk, req_gen_topk)
-    assert out_gen_topk is not None
+    assert isinstance(out_gen_topk, pb.request_pb2.OutputOptions)
     assert not out_gen_topk.HasField("logprob_rank")
     assert out_gen_topk.HasField("prompt_logprob_rank")
     assert out_gen_topk.prompt_logprob_rank is False
@@ -2012,7 +2019,7 @@ def test_encode_output_options_prompt_logprobs_simple_format_logprob_rank() -> N
     req_prompt_topk = _MockGenerationRequest([1, 2], sp_prompt_topk, id=973)
     assert uncarried_field_reason(req_prompt_topk) is None
     out_prompt_topk = _encode_output_options(sp_prompt_topk, req_prompt_topk)
-    assert out_prompt_topk is not None
+    assert isinstance(out_prompt_topk, pb.request_pb2.OutputOptions)
     assert out_prompt_topk.HasField("logprob_rank") and out_prompt_topk.logprob_rank is False
     assert (
         out_prompt_topk.HasField("prompt_logprob_rank")
@@ -2352,7 +2359,7 @@ def test_additional_generation_routed_experts_uses_dedicated_wire_kind() -> None
     smsg_final = encode_step_responses([ZmqStepResponse(962, 962, result=res_final)], frame_seq=1)
     (row_final,) = wc.decode_frame(smsg_final.frame)
     assert row_final.extra is not None
-    final_tensors = list(row_final.extra.final_info.tensors)
+    final_tensors = list(require_row_extra(row_final).final_info.tensors)
     rexp_final_entries = [
         t for t in final_tensors if t.kind == pb.output_pb2.OUTPUT_TENSOR_KIND_ROUTED_EXPERTS
     ]
@@ -2389,7 +2396,7 @@ def test_additional_generation_routed_experts_uses_dedicated_wire_kind() -> None
     smsg_stream = encode_step_responses([ZmqStepResponse(963, 963, result=res_stream)], frame_seq=2)
     (row_stream,) = wc.decode_frame(smsg_stream.frame)
     assert row_stream.extra is not None
-    stream_tensors = list(row_stream.extra.tensors)
+    stream_tensors = list(require_row_extra(row_stream).tensors)
     rexp_stream_entries = [
         t for t in stream_tensors if t.kind == pb.output_pb2.OUTPUT_TENSOR_KIND_ROUTED_EXPERTS
     ]
@@ -2492,11 +2499,11 @@ def test_non_final_ctx_usage_emits_prompt_info_without_first_row_flag() -> None:
     smsg = encode_step_responses([ZmqStepResponse(1010, 1010, result=res)], frame_seq=1)
     (row,) = wc.decode_frame(smsg.frame)
     assert row.extra is not None
-    assert row.extra.HasField("prompt_info")
-    assert row.extra.prompt_info.HasField("prefill_usage")
-    assert row.extra.prompt_info.prefill_usage.prompt_tokens == 12
-    assert row.extra.prompt_info.prefill_usage.cached_tokens == 5
-    assert not row.extra.HasField("final_info")
+    assert require_row_extra(row).HasField("prompt_info")
+    assert require_row_extra(row).prompt_info.HasField("prefill_usage")
+    assert require_row_extra(row).prompt_info.prefill_usage.prompt_tokens == 12
+    assert require_row_extra(row).prompt_info.prefill_usage.cached_tokens == 5
+    assert not require_row_extra(row).HasField("final_info")
 
     (dec,) = decode_step_frame(smsg, prefer_torch=False)
     assert dec.result.ctx_usage == {
@@ -2522,11 +2529,11 @@ def test_non_final_ctx_usage_emits_prompt_info_without_first_row_flag() -> None:
     )
     (row_sf,) = wc.decode_frame(smsg_sf.frame)
     assert row_sf.extra is not None
-    assert row_sf.extra.HasField("prompt_info")
-    assert not row_sf.extra.prompt_info.HasField("prefill_usage")
-    assert row_sf.extra.HasField("final_info")
-    assert row_sf.extra.final_info.prefill_usage.prompt_tokens == 12
-    assert row_sf.extra.final_info.prefill_usage.cached_tokens == 5
+    assert require_row_extra(row_sf).HasField("prompt_info")
+    assert not require_row_extra(row_sf).prompt_info.HasField("prefill_usage")
+    assert require_row_extra(row_sf).HasField("final_info")
+    assert require_row_extra(row_sf).final_info.prefill_usage.prompt_tokens == 12
+    assert require_row_extra(row_sf).final_info.prefill_usage.cached_tokens == 5
 
 
 def test_decode_request_disagg_ctx_request_id_fallback_for_external_handoff() -> None:
@@ -2626,8 +2633,8 @@ def test_suppress_ctx_chunks_cids_skips_non_final_prompt_info_but_keeps_final() 
     # Without suppression, non-final row emits PromptInfo.ctx_chunks.
     (row_unsuppressed,) = _build_frame_rows([non_final])
     assert row_unsuppressed.extra is not None
-    assert row_unsuppressed.extra.HasField("prompt_info")
-    assert row_unsuppressed.extra.prompt_info.ctx_chunks.computed_tokens == 256
+    assert require_row_extra(row_unsuppressed).HasField("prompt_info")
+    assert require_row_extra(row_unsuppressed).prompt_info.ctx_chunks.computed_tokens == 256
 
     # With suppression, non-final row omits RowExtra / PromptInfo entirely.
     (row_suppressed,) = _build_frame_rows([non_final], suppress_ctx_chunks_cids={1020})
@@ -2656,10 +2663,10 @@ def test_suppress_ctx_chunks_cids_skips_non_final_prompt_info_but_keeps_final() 
     smsg_final.ParseFromString(raw_final)
     (wire_row_final,) = wc.decode_frame(smsg_final.frame)
     assert wire_row_final.extra is not None
-    assert wire_row_final.extra.HasField("final_info")
-    assert wire_row_final.extra.final_info.HasField("ctx_chunks")
-    assert wire_row_final.extra.final_info.ctx_chunks.computed_tokens == 256
-    assert wire_row_final.extra.final_info.ctx_chunks.num_chunks == 2
+    assert require_row_extra(wire_row_final).HasField("final_info")
+    assert require_row_extra(wire_row_final).final_info.HasField("ctx_chunks")
+    assert require_row_extra(wire_row_final).final_info.ctx_chunks.computed_tokens == 256
+    assert require_row_extra(wire_row_final).final_info.ctx_chunks.num_chunks == 2
 
 
 def test_same_frame_non_final_ctx_chunks_deduplication() -> None:
@@ -2709,21 +2716,21 @@ def test_same_frame_non_final_ctx_chunks_deduplication() -> None:
     # Identical ctx chunk stats on two non-final rows in the same batch: only the first emits PromptInfo.
     row_first, row_dup = _build_frame_rows([step1, step2_same])
     assert row_first.extra is not None
-    assert row_first.extra.HasField("prompt_info")
-    assert row_first.extra.prompt_info.ctx_chunks.computed_tokens == 256
-    assert row_first.extra.prompt_info.ctx_chunks.num_chunks == 2
+    assert require_row_extra(row_first).HasField("prompt_info")
+    assert require_row_extra(row_first).prompt_info.ctx_chunks.computed_tokens == 256
+    assert require_row_extra(row_first).prompt_info.ctx_chunks.num_chunks == 2
     assert row_dup.extra is None
 
     # Updated ctx chunk stats on the second non-final row in the same batch: both emit PromptInfo.ctx_chunks.
     row_a, row_b = _build_frame_rows([step1, step2_updated])
     assert row_a.extra is not None
-    assert row_a.extra.HasField("prompt_info")
-    assert row_a.extra.prompt_info.ctx_chunks.computed_tokens == 256
-    assert row_a.extra.prompt_info.ctx_chunks.num_chunks == 2
+    assert require_row_extra(row_a).HasField("prompt_info")
+    assert require_row_extra(row_a).prompt_info.ctx_chunks.computed_tokens == 256
+    assert require_row_extra(row_a).prompt_info.ctx_chunks.num_chunks == 2
     assert row_b.extra is not None
-    assert row_b.extra.HasField("prompt_info")
-    assert row_b.extra.prompt_info.ctx_chunks.computed_tokens == 512
-    assert row_b.extra.prompt_info.ctx_chunks.num_chunks == 4
+    assert require_row_extra(row_b).HasField("prompt_info")
+    assert require_row_extra(row_b).prompt_info.ctx_chunks.computed_tokens == 512
+    assert require_row_extra(row_b).prompt_info.ctx_chunks.num_chunks == 4
 
 
 def test_encode_multimodal_preserves_local_shared_tensor_handles_and_wraps_cuda_error(
@@ -3391,10 +3398,10 @@ def test_context_only_handoff_first_gen_logits_populated_in_handle_response() ->
     smsg = encode_step_responses([ZmqStepResponse(1051, 1051, result=ctx_res)], frame_seq=1)
     (wire_row,) = wc.decode_frame(smsg.frame)
     assert wire_row.extra is not None
-    assert wire_row.extra.HasField("handoff")
+    assert require_row_extra(wire_row).HasField("handoff")
     assert not any(
         t.kind == pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS
-        for t in wire_row.extra.final_info.tensors
+        for t in require_row_extra(wire_row).final_info.tensors
     )
 
     (dec,) = decode_step_frame(smsg, prefer_torch=False)
@@ -3420,8 +3427,9 @@ def test_context_result_takes_prompt_embeds_identity_from_the_request() -> None:
     import torch
 
     from tensorrt_llm.disaggregated_params import DisaggregatedParams
+    from tensorrt_llm.executor.request import GenerationRequest
     from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
-    from tensorrt_llm.llmapi.engine_client.result import GenerationResultBase
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResult
     from tensorrt_llm.sampling_params import SamplingParams
 
     _, embeds = build_prompt_embeds([1, 0, 2], torch.ones(1, 4), [False, True, False])
@@ -3430,9 +3438,11 @@ def test_context_result_takes_prompt_embeds_identity_from_the_request() -> None:
         [ZmqStepResponse(1061, 1061, result=_context_result())], frame_seq=1
     )
     (dec,) = decode_step_frame(smsg, prefer_torch=False)
-    gen_res = GenerationResultBase(1061, SamplingParams(max_tokens=1))
-    gen_res._generation_request = types.SimpleNamespace(prompt_embeds=identity)
-    gen_res._disaggregated_params = DisaggregatedParams(request_type="context_only")
+    request = GenerationRequest([1, 0, 2], SamplingParams(max_tokens=1), prompt_embeds=identity)
+    request.set_id(1061)
+    gen_res = GenerationResult(
+        request, disaggregated_params=DisaggregatedParams(request_type="context_only")
+    )
     gen_res._handle_response(dec)
     assert gen_res.disaggregated_params.prompt_embeds is identity
 
@@ -3759,13 +3769,13 @@ def test_length_finished_multibeam_context_preserves_first_gen_logprobs_without_
     sp = SamplingParams(max_tokens=1, use_beam_search=True, n=2, best_of=2, logprobs=None)
     results_map = {1120: types.SimpleNamespace(sampling_params=sp)}
     (decoded,) = proxy_decode_raw_frame(raw, key, results_map=results_map)
-    assert decoded.result is not None
-    assert decoded.result.output_token_ids == [[11], [22]]
-    assert decoded.result.log_probs is None
-    assert decoded.result.first_gen_log_probs is not None
-    assert len(decoded.result.first_gen_log_probs) == 2
-    assert decoded.result.first_gen_log_probs[0][11].logprob == pytest.approx(-0.2)
-    assert decoded.result.first_gen_log_probs[1][22].logprob == pytest.approx(-0.5)
+    result = require_step_result(decoded)
+    assert result.output_token_ids == [[11], [22]]
+    assert result.log_probs is None
+    assert result.first_gen_log_probs is not None
+    assert len(result.first_gen_log_probs) == 2
+    assert result.first_gen_log_probs[0][11].logprob == pytest.approx(-0.2)
+    assert result.first_gen_log_probs[1][22].logprob == pytest.approx(-0.5)
 
     # Feeding into GenerationResultBase._handle_response must not raise IndexError.
     gen_res = GenerationResultBase(1120, sp)
@@ -3818,35 +3828,35 @@ def test_single_row_context_done_beam_slices_tokens_and_gates_logprobs_on_sampli
     (dec_no_lp,) = proxy_decode_raw_frame(
         raw, key, results_map={1121: types.SimpleNamespace(sampling_params=sp_no_lp)}
     )
-    assert dec_no_lp.result is not None
-    assert dec_no_lp.result.output_token_ids == [[101]]
-    assert dec_no_lp.result.log_probs is None
-    assert dec_no_lp.result.first_gen_log_probs is not None
-    assert len(dec_no_lp.result.first_gen_log_probs) == 4
+    no_lp_result = require_step_result(dec_no_lp)
+    assert no_lp_result.output_token_ids == [[101]]
+    assert no_lp_result.log_probs is None
+    assert no_lp_result.first_gen_log_probs is not None
+    assert len(no_lp_result.first_gen_log_probs) == 4
 
     # 2. sp.logprobs=1: slices both output_token_ids to [[101]] and log_probs to [[lp0]].
     sp_with_lp = SamplingParams(max_tokens=4, use_beam_search=True, n=1, best_of=4, logprobs=1)
     (dec_with_lp,) = proxy_decode_raw_frame(
         raw, key, results_map={1121: types.SimpleNamespace(sampling_params=sp_with_lp)}
     )
-    assert dec_with_lp.result is not None
-    assert dec_with_lp.result.output_token_ids == [[101]]
-    assert dec_with_lp.result.log_probs is not None
-    assert len(dec_with_lp.result.log_probs) == 1
-    assert len(dec_with_lp.result.log_probs[0]) == 1
-    assert dec_with_lp.result.log_probs[0][0][101].logprob == pytest.approx(-0.1)
+    with_lp_result = require_step_result(dec_with_lp)
+    assert with_lp_result.output_token_ids == [[101]]
+    assert with_lp_result.log_probs is not None
+    assert len(with_lp_result.log_probs) == 1
+    assert len(with_lp_result.log_probs[0]) == 1
+    assert with_lp_result.log_probs[0][0][101].logprob == pytest.approx(-0.1)
 
     # 3. sp.logprobs=0: also slices both output_token_ids to [[101]] and log_probs to [[lp0]].
     sp_lp0 = SamplingParams(max_tokens=4, use_beam_search=True, n=1, best_of=4, logprobs=0)
     (dec_lp0,) = proxy_decode_raw_frame(
         raw, key, results_map={1121: types.SimpleNamespace(sampling_params=sp_lp0)}
     )
-    assert dec_lp0.result is not None
-    assert dec_lp0.result.output_token_ids == [[101]]
-    assert dec_lp0.result.log_probs is not None
-    assert len(dec_lp0.result.log_probs) == 1
-    assert len(dec_lp0.result.log_probs[0]) == 1
-    assert dec_lp0.result.log_probs[0][0][101].logprob == pytest.approx(-0.1)
+    lp0_result = require_step_result(dec_lp0)
+    assert lp0_result.output_token_ids == [[101]]
+    assert lp0_result.log_probs is not None
+    assert len(lp0_result.log_probs) == 1
+    assert len(lp0_result.log_probs[0]) == 1
+    assert lp0_result.log_probs[0][0][101].logprob == pytest.approx(-0.1)
 
     # 4. sp.n=2 (< best_of=4) with logprobs=1: splits into per-beam shape [[101], [102]]
     #    with matching finish_reasons and per-beam log_probs while preserving all 4
@@ -3855,14 +3865,14 @@ def test_single_row_context_done_beam_slices_tokens_and_gates_logprobs_on_sampli
     (dec_n2,) = proxy_decode_raw_frame(
         raw, key, results_map={1121: types.SimpleNamespace(sampling_params=sp_n2)}
     )
-    assert dec_n2.result is not None
-    assert dec_n2.result.output_token_ids == [[101], [102]]
-    assert len(dec_n2.result.finish_reasons) == 2
-    assert dec_n2.result.log_probs is not None
-    assert len(dec_n2.result.log_probs) == 2
-    assert dec_n2.result.log_probs[0][0][101].logprob == pytest.approx(-0.1)
-    assert dec_n2.result.log_probs[1][0][102].logprob == pytest.approx(-0.2)
-    assert dec_n2.result.context_phase_params is not None
-    assert dec_n2.result.context_phase_params.first_gen_tokens == [101, 102, 103, 104]
-    assert dec_n2.result.first_gen_log_probs is not None
-    assert len(dec_n2.result.first_gen_log_probs) == 4
+    n2_result = require_step_result(dec_n2)
+    assert n2_result.output_token_ids == [[101], [102]]
+    assert len(n2_result.finish_reasons) == 2
+    assert n2_result.log_probs is not None
+    assert len(n2_result.log_probs) == 2
+    assert n2_result.log_probs[0][0][101].logprob == pytest.approx(-0.1)
+    assert n2_result.log_probs[1][0][102].logprob == pytest.approx(-0.2)
+    assert isinstance(n2_result.context_phase_params, ZmqContextPhaseParams)
+    assert n2_result.context_phase_params.first_gen_tokens == [101, 102, 103, 104]
+    assert n2_result.first_gen_log_probs is not None
+    assert len(n2_result.first_gen_log_probs) == 4

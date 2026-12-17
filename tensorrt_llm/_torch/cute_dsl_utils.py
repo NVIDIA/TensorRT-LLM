@@ -16,9 +16,11 @@
 import contextlib
 import functools
 import math
+import os
 import platform
 import sys
 import types
+from collections.abc import Iterator
 from typing import TYPE_CHECKING, Optional, Union
 
 from ..logger import logger
@@ -79,6 +81,7 @@ MXFP8_FUSED_FC12_RESET_MAX_ELEMENTS = 2**31 - 1
 if platform.system() != "Windows":
     try:
         from cutlass import cute  # noqa
+        from cutlass.cutlass_dsl import BaseDSL
         _skip_legacy_cutlass_mlir_helpers()
         logger.info("cutlass dsl is available")
         IS_CUTLASS_DSL_AVAILABLE = True
@@ -126,6 +129,22 @@ if platform.system() != "Windows":
 
 if IS_CUTLASS_DSL_AVAILABLE:
     install_cute_dsl_file_cache()
+
+_cute_dsl_process_target: str | None = None
+
+
+def cute_dsl_target_matches(capability: tuple[int, int]) -> bool:
+    """Whether the process target can run the H3 kernel on this device."""
+    global _cute_dsl_process_target
+    if not IS_CUTLASS_DSL_AVAILABLE:
+        return False
+    # The eager kernel-selection checks initialize the target. Compiled blocks
+    # then compare a string without tracing into the CuTe DSL singleton.
+    if _cute_dsl_process_target is None:
+        _cute_dsl_process_target = BaseDSL._get_dsl().get_arch_enum().name
+    major, minor = capability
+    return _cute_dsl_process_target == f"sm_{major}{minor}a" or (
+        capability == (10, 0) and _cute_dsl_process_target == "sm_100f")
 
 
 class _GraphSafeDlpack:
@@ -211,6 +230,28 @@ def load_flash_attn_cute_forward():
     from flash_attn.cute.interface import _flash_attn_fwd
 
     return _flash_attn_fwd
+
+
+# The variable FA4 reads once, at its first import, to turn its 2-CTA kernels off ("1").
+FA_DISABLE_2CTA_ENV = "FA_DISABLE_2CTA"
+
+
+@contextlib.contextmanager
+def fa4_import_with_2cta_off() -> Iterator[None]:
+    """Import ``flash_attn.cute`` inside this block to default FA4's 2-CTA kernels to off.
+
+    FA4 reads ``FA_DISABLE_2CTA`` once, when it is first imported. When the operator has not set it,
+    it is "1" for the block only, so the environment that worker processes inherit stays the
+    operator's and each worker applies the same default when it imports FA4.
+    """
+    if FA_DISABLE_2CTA_ENV in os.environ:
+        yield
+        return
+    os.environ[FA_DISABLE_2CTA_ENV] = "1"
+    try:
+        yield
+    finally:
+        os.environ.pop(FA_DISABLE_2CTA_ENV, None)
 
 
 # SMs that a kernel resident for the whole step holds (the DWDP fabric gather;

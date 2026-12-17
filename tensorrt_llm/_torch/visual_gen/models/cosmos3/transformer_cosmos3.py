@@ -34,7 +34,7 @@ from tensorrt_llm._torch.visual_gen.attention.attention import Attention, QKVMod
 from tensorrt_llm._torch.visual_gen.attention.backends.parallel import UlyssesAttention
 from tensorrt_llm._torch.visual_gen.attention.backends.trtllm import TrtllmAttention
 from tensorrt_llm._torch.visual_gen.attention.backends.utils import get_quant_algorithm
-from tensorrt_llm._torch.visual_gen.cache import BlockCausalKVCacheManager, ForwardPlan
+from tensorrt_llm._torch.visual_gen.cache import ForwardPlan, PagedRolloutKVCache
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.models.cosmos3.checkpoint_keys import (
     remap_cosmos3_checkpoint_key,
@@ -1937,7 +1937,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
     @torch.no_grad()
     def write_prompt_kv(
         self,
-        kv_cache: BlockCausalKVCacheManager,
+        kv_cache: PagedRolloutKVCache,
         text_ids: torch.Tensor,
         text_len: int,
         tower_len: int,
@@ -2020,7 +2020,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         hidden_states: torch.Tensor,
         raw_timestep: Optional[torch.Tensor],
         *,
-        kv_cache: BlockCausalKVCacheManager,
+        kv_cache: PagedRolloutKVCache,
         first_frame: int,
         text_len: int,
         action_hidden: torch.Tensor,

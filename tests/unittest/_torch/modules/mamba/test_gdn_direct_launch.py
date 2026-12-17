@@ -10,6 +10,7 @@ layers that re-derive layouts and re-validate arguments on every call. A mixed
 batch through forward_core must reproduce the generic entries bit for bit on
 the same kernels."""
 
+from collections.abc import Callable
 from types import SimpleNamespace
 
 import pytest
@@ -59,6 +60,9 @@ def _make_mixer():
 
 
 class _CacheManager:
+    mamba_layer_cache: Callable[[int], SimpleNamespace]
+    is_speculative: Callable[[], bool]
+
     def __init__(self, slots):
         self.slots = slots
 

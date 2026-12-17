@@ -979,6 +979,7 @@ class HfWeightLoader(BaseWeightLoader):
         self._last_checkpoint_io_status.selected = CheckpointIOPolicy.RANK_STRIPED_READ_AHEAD
         session = None
         setup_error = None
+        plan = None
         try:
             plan = build_local_plan(file_sizes, local_rank, local_size)
             session = RankStripedReadAheadSession(
@@ -998,7 +999,7 @@ class HfWeightLoader(BaseWeightLoader):
                                             active_communicator,
                                             node_communicator, session,
                                             **kwargs), None
-        assert session is not None
+        assert session is not None and plan is not None
 
         status = self._last_checkpoint_io_status
         status.activated = True

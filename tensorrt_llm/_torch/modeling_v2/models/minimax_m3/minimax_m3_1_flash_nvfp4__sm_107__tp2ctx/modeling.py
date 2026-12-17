@@ -5321,6 +5321,8 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp2ctx(MiniMaxM3ForCausalLM):
         _enable_draft_fc_split(self, model_config.mapping)
         # _sp_init runs after weight load (setup_aliases): __init__ runs on the meta device.
         self._sp_init_mapping = model_config.mapping
+        # Text only, on the config the engine reads. Set last, so a refusal above falls back with the user's setting.
+        self.model_config.disable_mm_encoder = True
 
     def cache_derived_state(self) -> None:
         """The built-in model's derived state, then the features every M3.1 target turns on at load."""

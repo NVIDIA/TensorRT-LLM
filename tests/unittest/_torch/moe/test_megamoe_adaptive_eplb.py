@@ -107,6 +107,7 @@ def test_a_calibration_prices_any_gpu_and_its_identity_resolves_tactics_without_
         intermediate_size_per_partition=32,
         _select_launch_max_tokens=ladder,
         _maxt_buckets=[256, 1024, 4096],
+        _bucket_tactics={},
         _use_in_kernel_fc2_reduce=lambda max_tokens: False,
         apply_topk_in_fc1=False,
         combine_format="16e2m1xbf16",
@@ -117,13 +118,12 @@ def test_a_calibration_prices_any_gpu_and_its_identity_resolves_tactics_without_
         num_experts=6,
         _shared_expert=None,
     )
+    backend._decode_launch_hint = lambda tokens: IMPL._decode_launch_hint(backend, tokens)
     backend._decode_tactic = lambda tokens: IMPL._decode_tactic(backend, tokens)
     monkeypatch.setattr(mm, "get_sm_version", lambda: 103)
     from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
 
-    # A quantized (NVFP4) combine resolves to the quantized-combine tactic, and from the bulk
-    # threshold's tokens per rank on to the bulk-store tactic, as the launch does: by the tokens,
-    # not by the bucket, which holds both sides of the threshold.
+    # Without a sizing record, the fallback uses the live token count.
     small = repr(op._unpack_tactic(op._MEGAMOE_QUANTIZED_COMBINE_TACTIC))
     bulk = repr(op._unpack_tactic(op._MEGAMOE_NVFP4_COMBINE_BULK_TACTIC))
     threshold = op._MEGAMOE_NVFP4_COMBINE_BULK_MIN_TOKENS
@@ -142,6 +142,15 @@ def test_a_calibration_prices_any_gpu_and_its_identity_resolves_tactics_without_
     backend._shared_expert = None
     # No launch takes more tokens than the top bucket: such a bucket has no tactic.
     assert list(IMPL.decode_calibration_identity(backend, [32, 8192])["tactics"]) == ["32"]
+    # A sized bucket uses its resolved kernel across the bulk threshold.
+    backend._bucket_tactics[4096] = op._unpack_tactic(op._MEGAMOE_NVFP4_COMBINE_BULK_TACTIC)
+    assert IMPL.decode_calibration_identity(backend, [threshold - 1])["tactics"] == {
+        str(threshold - 1): bulk
+    }
+    backend._bucket_tactics[256] = op.default_megamoe_tactic(256)
+    sized = IMPL.decode_calibration_identity(backend, [32])
+    assert sized["tile_rows"] == {"32": 128}
+    assert sized["tactics"] == {"32": repr(backend._bucket_tactics[256])}
     # Autotuned, a bucket takes the tactic its last launch ran (the autotuner's choice), tile and
     # all; before any launch it has none.
     backend.tactic_autotune = True
@@ -271,6 +280,7 @@ def test_only_a_bucket_whose_kernel_has_the_adaptive_route_maps_routes_in_its_ro
         _genphase_direct_input_buckets=set(),
         _padding_drop_buckets=set(),
         _adaptive_router_buckets=set(),
+        _bucket_tactics={},
         layer_load_balancer=SimpleNamespace(router_route=object()),
         _slot_of_expert=None,
         _route_quant_fuses=lambda: True,
@@ -278,7 +288,10 @@ def test_only_a_bucket_whose_kernel_has_the_adaptive_route_maps_routes_in_its_ro
     )
     for bucket, has_route in ((2048, False), (4096, True)):
         properties = SimpleNamespace(
-            supports_direct_inputs=False, masks_invalid_routes=True, routes_adaptive=has_route
+            supports_direct_inputs=False,
+            masks_invalid_routes=True,
+            routes_adaptive=has_route,
+            resolved_tactic=None,
         )
         IMPL._record_bucket_kernel(backend, bucket, properties)
     assert backend._adaptive_router_buckets == {4096}
@@ -325,6 +338,7 @@ def test_home_slots_launch_the_kernel_and_weights_of_a_layer_without_a_balancer(
         _genphase_direct_input_buckets={256},
         _padding_drop_buckets={256},
         _adaptive_router_buckets={256},
+        _bucket_tactics={256: ("replica",)},
     )
     slot_count = lambda: IMPL.compute_slot_count.fget(backend)  # noqa: E731
     assert slot_count() == 6
@@ -334,7 +348,10 @@ def test_home_slots_launch_the_kernel_and_weights_of_a_layer_without_a_balancer(
         asked.append((max_T, world_size, slots))
         big = max_T > 256
         return SimpleNamespace(
-            supports_direct_inputs=big, masks_invalid_routes=big, routes_adaptive=False
+            supports_direct_inputs=big,
+            masks_invalid_routes=big,
+            routes_adaptive=False,
+            resolved_tactic=("home",) if big else None,
         )
 
     backend._kernel_properties = properties
@@ -342,6 +359,7 @@ def test_home_slots_launch_the_kernel_and_weights_of_a_layer_without_a_balancer(
     IMPL.serve_home_slots(backend)
     assert slot_count() == 4 and asked == [(256, 2, 4), (1024, 2, 4)]
     assert backend._genphase_direct_input_buckets == backend._padding_drop_buckets == {1024}
+    assert backend._bucket_tactics == {1024: ("home",)}
     assert not backend._adaptive_router_buckets
     names = ("mega_fc1_weight", "mega_fc1_weight_sf", "mega_fc2_weight", "mega_fc2_weight_sf")
     names += ("fc31_alpha", "fc2_alpha", "fc1_norm_const")
@@ -375,6 +393,7 @@ def _sizing_backend(monkeypatch, home_only: bool):
             supports_direct_inputs=False,
             masks_invalid_routes=False,
             routes_adaptive=True,
+            resolved_tactic=None,
         )
 
     backend = SimpleNamespace(
@@ -398,6 +417,7 @@ def _sizing_backend(monkeypatch, home_only: bool):
         _genphase_direct_input_buckets=set(),
         _padding_drop_buckets=set(),
         _adaptive_router_buckets=set(),
+        _bucket_tactics={},
     )
     backend._kernel_properties = properties
     backend._record_bucket_kernel = lambda max_T, p: IMPL._record_bucket_kernel(backend, max_T, p)
@@ -483,3 +503,191 @@ def test_an_sm107_generation_phase_bucket_takes_the_adaptive_route_in_its_kernel
     backend._adaptive_route_launch = None
     assert IMPL.try_fused_route_quant(backend, x, logits, adaptive_route=route) is None
     assert backend._adaptive_route_launch is None
+
+
+def test_prime_ladder_warms_adaptive_router_buckets_with_zero_rows_and_distinct_key(monkeypatch):
+    """``_prime_ladder`` warms both the unrouted (0-token rank or fallback) and 0-row,
+    ``first=False`` adaptive-router variants on ``_adaptive_router_buckets`` (including ``live_T``'s
+    complementary variant without touching its staged buffers), leaves buckets outside
+    ``_adaptive_router_buckets`` unrouted, restores the live launch's route, and keys
+    ``primed_ladders`` separately from a non-adaptive layer of the same geometry."""
+    monkeypatch.setattr(mm, "_routes_recorded_for_priming", lambda: False)
+    launches, route_calls, recorded = [], [], []
+
+    def make_backend(*, adaptive_buckets, balancer=None, live_route=None):
+        buckets = {}
+
+        def acquire_buffers(**kw):
+            max_t, k = kw["launch_max_T"], kw["top_k"]
+            if max_t not in buckets:
+                buckets[max_t] = SimpleNamespace(
+                    activation="act",
+                    activation_sf="sf",
+                    topk_idx_local=torch.full((max_t, k), 42, dtype=torch.int32),
+                    topk_weights=torch.full((max_t, k), 0.5, dtype=torch.float32),
+                    combine_output="out",
+                    shared_workspace="sw",
+                    peer_offsets=[0],
+                )
+            return buckets[max_t]
+
+        def stage_inputs(**kw):
+            assert kw["num_tokens"] == 0 and not kw["stage_activation"]
+            kw["bufs"].topk_idx_local.fill_(-1)
+            kw["bufs"].topk_weights.zero_()
+
+        backend = SimpleNamespace(
+            _maxt_buckets=[128, 512, 2048],
+            ep_size=8,
+            ep_rank=0,
+            num_experts=384,
+            intermediate_size_per_partition=256,
+            compute_slot_count=50,
+            combine_format="bf16",
+            act_clamp=None,
+            act_alpha=None,
+            act_beta=None,
+            apply_topk_in_fc1=False,
+            _shared_expert=None,
+            _ugpu_weight_layout="none",
+            tactic_autotune=False,
+            _slot_of_expert=None,
+            _adaptive_router_buckets=set(adaptive_buckets),
+            _adaptive_route_launch=live_route,
+            layer_load_balancer=balancer,
+            _acquire_buffers=acquire_buffers,
+            _stage_inputs=stage_inputs,
+        )
+
+        def launch(**kw):
+            route = backend._adaptive_route_launch
+            backend._adaptive_route_launch = None
+            launches.append((kw["launch_max_T"], kw["num_tokens"], kw["topk_idx"].clone(), route))
+
+        backend._launch_megamoe_kernel = launch
+        for name in (
+            "_can_prime_adaptive_route",
+            "_prime_ladder",
+            "_prime_adaptive_route",
+            "_prime_ladder_buckets",
+        ):
+            setattr(backend, name, getattr(IMPL, name).__get__(backend))
+        return backend, buckets
+
+    def summary():
+        assert all(n == 0 and bool((ids == -1).all()) for _, n, ids, _ in launches)
+        return [(cap, n, route) for cap, n, _, route in launches]
+
+    primed_ladders = set()
+    common = dict(
+        weight_view="w",
+        top_k=6,
+        hidden=64,
+        device=torch.device("cpu"),
+        output_dtype=torch.bfloat16,
+        primed_ladders=primed_ladders,
+    )
+    plain, plain_bufs = make_backend(adaptive_buckets=())
+    plain._prime_ladder(live_T=128, **common)
+    assert summary() == [(512, 0, None), (2048, 0, None)] and len(primed_ladders) == 1
+    assert 128 not in plain_bufs
+
+    launches.clear()
+    balancer = SimpleNamespace(
+        records_routed_rows=True,
+        router_route=lambda first, **kw: route_calls.append((first, kw))
+        or ("tbl", "rows", "fw", "off", first),
+        record_routed_rows=lambda ids: recorded.append(tuple(ids.shape)),
+    )
+    adaptive, adaptive_bufs = make_backend(
+        adaptive_buckets={128, 512}, balancer=balancer, live_route=None
+    )
+    adaptive._prime_ladder(live_T=2048, **common)
+    assert route_calls == [(False, {"records_rows": True})] and recorded == [(0, 6)]
+    assert summary() == [
+        (128, 0, None),
+        (128, 0, ("tbl", "rows", "fw", "off", 0, False)),
+        (512, 0, None),
+        (512, 0, ("tbl", "rows", "fw", "off", 0, False)),
+    ]
+    assert 2048 not in adaptive_bufs
+    assert bool((adaptive_bufs[128].topk_idx_local == -1).all())
+    assert not adaptive_bufs[128].topk_weights.any()
+    assert adaptive._adaptive_route_launch is None and len(primed_ladders) == 2
+    adaptive._prime_ladder(live_T=2048, **common)
+    assert len(launches) == 4  # adaptive_key hit
+
+    launches.clear()
+    route_calls.clear()
+    live_route = ("tbl", "rows", "fw", "on", 64, True)
+    handed, handed_bufs = make_backend(
+        adaptive_buckets={128, 512}, balancer=balancer, live_route=live_route
+    )
+    handed._acquire_buffers(launch_max_T=128, top_k=6)
+    handed._prime_ladder(live_T=128, **{**common, "primed_ladders": set()})
+    assert route_calls == []
+    assert summary() == [
+        (128, 0, None),
+        (512, 0, None),
+        (512, 0, ("tbl", "rows", "fw", "on", 0, False)),
+        (2048, 0, None),
+    ]
+    assert bool((handed_bufs[128].topk_idx_local == 42).all())
+    assert bool((handed_bufs[128].topk_weights == 0.5).all())
+    assert handed._adaptive_route_launch == live_route
+
+    launches.clear()
+    route_calls.clear()
+    recorded.clear()
+    empty_rank, empty_bufs = make_backend(
+        adaptive_buckets={128, 512}, balancer=balancer, live_route=None
+    )
+    empty_rank._acquire_buffers(launch_max_T=128, top_k=6)
+    empty_rank._prime_ladder(live_T=128, **{**common, "primed_ladders": set()})
+    assert route_calls == [(False, {"records_rows": True})] and recorded == [(0, 6)]
+    assert summary() == [
+        (128, 0, ("tbl", "rows", "fw", "off", 0, False)),
+        (512, 0, None),
+        (512, 0, ("tbl", "rows", "fw", "off", 0, False)),
+        (2048, 0, None),
+    ]
+    assert bool((empty_bufs[128].topk_idx_local == 42).all())
+    assert bool((empty_bufs[128].topk_weights == 0.5).all())
+    assert empty_rank._adaptive_route_launch is None
+
+    # When router_route returns None (e.g. a mixed batch without records_routed_rows), the unrouted
+    # ladder primes once under key and subsequent None calls hit key instead of re-priming; once
+    # router_route yields a route, the adaptive variants prime and cache adaptive_key.
+    launches.clear()
+    route_calls.clear()
+    maybe_route = [None]
+    deferred_balancer = SimpleNamespace(
+        records_routed_rows=False,
+        router_route=lambda first: route_calls.append(first) or maybe_route[0],
+    )
+    deferred_ladders = set()
+    deferred, _ = make_backend(
+        adaptive_buckets={128, 512}, balancer=deferred_balancer, live_route=None
+    )
+    deferred._prime_ladder(live_T=2048, **{**common, "primed_ladders": deferred_ladders})
+    assert summary() == [(128, 0, None), (512, 0, None)] and len(deferred_ladders) == 1
+    deferred._prime_ladder(live_T=2048, **{**common, "primed_ladders": deferred_ladders})
+    assert len(launches) == 2 and route_calls == [False, False]
+    maybe_route[0] = ("tbl", "rows", "fw", "off", False)
+    deferred._prime_ladder(live_T=2048, **{**common, "primed_ladders": deferred_ladders})
+    assert len(launches) == 6 and len(deferred_ladders) == 2
+    deferred._prime_ladder(live_T=2048, **{**common, "primed_ladders": deferred_ladders})
+    assert len(launches) == 6 and len(route_calls) == 3
+
+    # With route recording enabled (ExpertStatistic / calibrator), serving never launches the
+    # adaptive router variant, so priming builds only the unrouted ladder under key.
+    launches.clear()
+    route_calls.clear()
+    monkeypatch.setattr(mm, "_routes_recorded_for_priming", lambda: True)
+    recorded_ladders = set()
+    stat_backend, _ = make_backend(adaptive_buckets={128, 512}, balancer=balancer, live_route=None)
+    stat_backend._prime_ladder(live_T=2048, **{**common, "primed_ladders": recorded_ladders})
+    assert route_calls == [] and summary() == [(128, 0, None), (512, 0, None)]
+    assert len(recorded_ladders) == 1
+    stat_backend._prime_ladder(live_T=2048, **{**common, "primed_ladders": recorded_ladders})
+    assert len(launches) == 2

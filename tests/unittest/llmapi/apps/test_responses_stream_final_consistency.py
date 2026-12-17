@@ -25,6 +25,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from openai.types.responses import ResponseFunctionToolCall, ResponseReasoningItem
 from openai.types.responses.tool import FunctionTool
 
 from tensorrt_llm.serve.openai_protocol import ResponsesRequest
@@ -470,10 +471,9 @@ def test_non_streaming_items_are_completed_too():
         tools=[_tool()],
         streamed_item_ids=None,
     )
-    assert [(item.type, item.status) for item in items] == [
-        ("reasoning", "completed"),
-        ("function_call", "completed"),
-    ]
+    reasoning, call = items
+    assert reasoning.type == "reasoning" and reasoning.status == "completed"
+    assert call.type == "function_call" and call.status == "completed"
 
 
 @pytest.mark.parametrize(
@@ -495,5 +495,6 @@ def test_harmony_reasoning_and_function_call_items_are_completed(channel, recipi
 
     (item,) = _parse_output_message_harmony(message)
 
+    assert isinstance(item, (ResponseReasoningItem, ResponseFunctionToolCall))
     assert item.type == item_type
     assert item.status == "completed"

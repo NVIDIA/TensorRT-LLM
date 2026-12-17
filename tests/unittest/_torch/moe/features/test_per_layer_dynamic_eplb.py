@@ -30,6 +30,7 @@ pytestmark = pytest.mark.cpu_only
 
 
 class _Config:
+    helper_slot_mode: str
     mode = "per_layer_dynamic"
     num_slots = 24
     auxiliary_sms = 8

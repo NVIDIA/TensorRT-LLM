@@ -35,7 +35,12 @@ from .bindings import (
     openengine_pb2_grpc,
     server_pb2,
 )
-from .capabilities import remote_engine_capabilities, supported_guides, supports_image_routing
+from .capabilities import (
+    OpenEngineFacts,
+    RemoteCapabilitiesUnavailable,
+    resolve_engine_facts,
+    supports_image_routing,
+)
 from .coordinator import CoordinationError, FrontendClient, InvalidRequestIdError
 from .errors import AbortFailedError
 from .kv_events import data_parallel_size, events_config
@@ -45,9 +50,7 @@ __all__ = ["OpenEngineControlServicer"]
 
 _ENGINE_NAME = "tensorrt_llm"
 
-# Translation only. Which guides a backend can build is defined once, in
-# `servicer.GUIDE_SUPPORT_BY_BACKEND`, so the advertisement cannot drift from
-# what Generate enforces.
+# OpenEngine also defines choice, which the GuidedDecodingParams adapter cannot map.
 _MODE_BY_GUIDE_FIELD = {
     "json_schema": model_pb2.GUIDED_DECODING_MODE_JSON_SCHEMA,
     "regex": model_pb2.GUIDED_DECODING_MODE_REGEX,
@@ -174,6 +177,13 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
 
     # -- Runtime metadata ---------------------------------------------------
 
+    async def _engine_facts(self, context: grpc.aio.ServicerContext) -> OpenEngineFacts:
+        try:
+            return resolve_engine_facts(self._llm)
+        except RemoteCapabilitiesUnavailable as error:
+            await context.abort(grpc.StatusCode.UNAVAILABLE, str(error))
+            raise
+
     async def GetServerInfo(
         self,
         request: server_pb2.GetServerInfoRequest,
@@ -196,39 +206,12 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         )
 
         parallelism = server_pb2.ParallelismInfo()
-        args = self._llm.args
-        remote_caps = remote_engine_capabilities(self._llm)
-        if remote_caps is None:
-            tp, pp, cp = (
-                args.tensor_parallel_size,
-                args.pipeline_parallel_size,
-                args.context_parallel_size,
-            )
-            dp_size = data_parallel_size(self._llm)
-            routable_dp_size = dp_size
-            supports_dp_targeting = True
-            max_batch_size = args.max_batch_size
-            max_num_tokens = args.max_num_tokens
-            block_size = args.kv_cache_config.tokens_per_block
-        else:
-            topology = remote_caps.parallelism
-            tp, pp, cp = topology.tp, topology.pp, topology.cp
-            dp_size = topology.attention_dp_size
-            supports_dp_targeting = topology.supports_dp_targeting
-            # Engines that own rank placement expose a single routable worker.
-            routable_dp_size = 1 if dp_size is not None and not supports_dp_targeting else dp_size
-            model = remote_caps.model
-            max_batch_size = model.max_batch_size
-            max_num_tokens = model.max_num_tokens
-            block_size = remote_caps.capabilities.kv.tokens_per_block
+        facts = await self._engine_facts(context)
         for field, value in (
-            ("tensor_parallel_size", tp),
-            ("pipeline_parallel_size", pp),
-            ("decode_context_parallel_size", cp),
-            # One KV event publisher binds per attention-DP rank, so a client
-            # subscribing to GetKvEventSources needs this to tell a complete set
-            # of sources from a partial one.
-            ("data_parallel_size", routable_dp_size),
+            ("tensor_parallel_size", facts.tp),
+            ("pipeline_parallel_size", facts.pp),
+            ("decode_context_parallel_size", facts.cp),
+            ("data_parallel_size", facts.routable_dp_size),
         ):
             size = _positive_int(value)
             if size is not None:
@@ -255,13 +238,13 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
             )
 
         capacity = server_pb2.DeploymentCapacity()
-        max_batch_size = _positive_int(max_batch_size)
+        max_batch_size = _positive_int(facts.max_batch_size)
         if max_batch_size is not None:
             capacity.max_running_requests = max_batch_size
-        max_num_tokens = _positive_int(max_num_tokens)
+        max_num_tokens = _positive_int(facts.max_num_tokens)
         if max_num_tokens is not None:
             capacity.max_batched_tokens = max_num_tokens
-        block_size = _positive_int(block_size)
+        block_size = _positive_int(facts.tokens_per_block)
         if block_size is not None:
             capacity.kv_block_size = block_size
         executor = getattr(self._llm, "_executor", None)
@@ -269,9 +252,9 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         if callable(capacity_getter):
             kv_capacity = await asyncio.to_thread(capacity_getter)
             local_blocks = _positive_int(kv_capacity.get("maxNumBlocks"))
-            if local_blocks is not None and dp_size == 1:
+            if local_blocks is not None and facts.dp_size == 1:
                 capacity.total_kv_blocks = local_blocks
-            if remote_caps is not None:
+            if facts.remote is not None:
                 live_block_size = _positive_int(kv_capacity.get("tokensPerBlock"))
                 if live_block_size is not None:
                     capacity.kv_block_size = live_block_size
@@ -299,11 +282,11 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
 
         # A rank hint places the first turn; conversation affinity preserves
         # that binding on later turns, even if their hints differ.
-        info.extra.update({"trtllm_supports_dp_rank_targeting": supports_dp_targeting})
+        info.extra.update({"trtllm_supports_dp_rank_targeting": facts.supports_dp_targeting})
         info.extra.update(
             {
                 "trtllm_supports_subagent_affinity": bool(
-                    remote_caps is None
+                    facts.remote is None
                     and getattr(self._inference, "subagent_affinity_auth_key", None)
                     and conversation_affinity_enabled(self._llm)
                 )
@@ -315,7 +298,7 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
             snapshot = await self._get_kv_cache_load()
             if snapshot.get("ranks"):
                 info.capacity.total_kv_blocks = snapshot["totalKvBlocks"]
-            elif dp_size is not None and dp_size > 1:
+            elif facts.dp_size is not None and facts.dp_size > 1:
                 await context.abort(
                     grpc.StatusCode.UNAVAILABLE,
                     "Per-rank KV capacity is unavailable",
@@ -346,10 +329,8 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         if supports_image_routing(self._llm, media_modalities):
             info.extra.update({"trtllm_image_routing_version": 1})
 
-        remote_caps = remote_engine_capabilities(self._llm)
-        max_seq_len = _positive_int(
-            self._llm.args.max_seq_len if remote_caps is None else remote_caps.model.max_seq_len
-        )
+        facts = await self._engine_facts(context)
+        max_seq_len = _positive_int(facts.max_seq_len)
         if max_seq_len is not None:
             info.max_context_length = max_seq_len
         # max_output_tokens stays unset. max_seq_len is the combined input+output
@@ -373,21 +354,20 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         generation = model_pb2.GenerationCapabilities()
         output_top_n: int | None = MAX_TOP_LOGPROBS
         prompt_top_n: int | None = MAX_TOP_LOGPROBS
-        guided_backend = str(self._llm.args.guided_decoding_backend or "")
-        guides = supported_guides(guided_backend)
-        if remote_caps is not None:
-            logprobs = remote_caps.capabilities.logprobs
+        if facts.remote is not None:
+            logprobs = facts.remote.capabilities.logprobs
             output_top_n = logprobs.max_top_k if logprobs.HasField("max_top_k") else None
             prompt_top_n = logprobs.prompt.max_top_k if logprobs.prompt.supported else None
-            guides &= remote_caps.guided_modes
         generation.output_logprobs.CopyFrom(_logprob_capabilities(output_top_n))
         generation.prompt_logprobs.CopyFrom(_logprob_capabilities(prompt_top_n))
         modes = sorted(
-            _MODE_BY_GUIDE_FIELD[field] for field in guides if field in _MODE_BY_GUIDE_FIELD
+            _MODE_BY_GUIDE_FIELD[field]
+            for field in facts.guided_modes
+            if field in _MODE_BY_GUIDE_FIELD
         )
         generation.guided_decoding.CopyFrom(
             model_pb2.GuidedDecodingCapabilities(
-                supported=bool(guided_backend) if remote_caps is None else bool(modes),
+                supported=bool(modes),
                 modes=modes,
             )
         )
@@ -395,7 +375,7 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         # search, so max_beam_width is not its limit.
         generation.supports_priority = False  # Generate rejects openengine-priority
         generation.supports_stop_in_output = True
-        generation.supports_cache_salt = remote_caps is None or remote_caps.supports_cache_salt
+        generation.supports_cache_salt = facts.supports_cache_salt
         generation.supports_prefix_cache_bypass = False  # Generate rejects it
         info.generation.CopyFrom(generation)
 

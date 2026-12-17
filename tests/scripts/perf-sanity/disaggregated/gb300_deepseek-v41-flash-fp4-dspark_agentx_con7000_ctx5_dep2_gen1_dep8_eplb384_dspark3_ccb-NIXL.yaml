@@ -98,7 +98,7 @@ worker_config:
     kv_cache_config:
       enable_block_reuse: false
       free_gpu_memory_fraction: 0.6
-      dtype: fp8
+      dtype: fp8_ds_mla
       tokens_per_block: 128
       event_buffer_max_size: 0
       avg_seq_len: 160000
@@ -158,7 +158,7 @@ worker_config:
     kv_cache_config:
       enable_block_reuse: true
       free_gpu_memory_fraction: 0.9
-      dtype: fp8
+      dtype: fp8_ds_mla
       tokens_per_block: 128
       event_buffer_max_size: 0
       avg_seq_len: 160000
