@@ -20,7 +20,12 @@
   "torch_compile": false,
   "deterministic_algorithms": true,
   "lpips_net": "alex",
-  "lpips_threshold": 0.15,
+  "lpips_thresholds": {
+    "bf16-1gpu": 0.15,
+    "bf16-2gpu": 0.20,
+    "fp8-1gpu": 0.20,
+    "fp4-1gpu": 0.20
+  },
   "audio_metric": "multi_resolution_natural_log1p_stft_l1",
   "audio_log_stft_threshold": 0.10,
   "torch_version": "2.14.0a0+b2c75dd062.nv26.09",

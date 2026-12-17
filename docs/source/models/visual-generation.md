@@ -207,7 +207,17 @@ supplying only one is an error. The pipeline validates the path pair and cache s
 before it checks `TLLM_LTX2_FORCE_ONE_STAGE_PIPELINE=1`. This flag overrides a valid
 pair and logs a warning. To use TeaCache or Cache-DiT, remove both paths.
 
-Refinement uses resident original/LoRA-merged weights.
+Pass one prompt per request. Both height and width must be multiples of 64.
+Use `output_type="pt"` for decoded tensors or `"latent"` for final latents.
+
+Stage 1 runs `num_inference_steps` at half the requested height and width.
+Its video token count must be divisible by the sequence parallel size.
+Stage 2 doubles both dimensions and refines the video for three steps without changing the audio.
+
+The pipeline keeps both original and LoRA-merged weights resident.
+For NVFP4 layers, LTX-2.3 dequantizes the weights, merges the distilled LoRA, and requantizes the result to NVFP4.
+LTX-2 instead uses BF16 for those merged weights.
+
 Retake, caching, runtime LoRA, and CPU offloading are not supported in two-stage generation.
 TeaCache and Cache-DiT remain single-stage features; disable CUDA graphs when using
 Cache-DiT, as described in the feature matrix above.

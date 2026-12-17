@@ -1626,7 +1626,10 @@ class TestLTX2TwoStageLoRAHelpers:
     @pytest.mark.parametrize(
         "pipeline_class", [ltx2_two_stages.LTX2TwoStagesPipeline, LTX23TwoStagesPipeline]
     )
-    def test_two_stage_exclusions_preserve_local_step_metadata(self, pipeline_class):
+    def test_two_stage_exclusions_preserve_local_step_metadata(
+        self,
+        pipeline_class: type[ltx2_two_stages.LTX2TwoStagesPipeline] | type[LTX23TwoStagesPipeline],
+    ) -> None:
         from test_common.visual_gen_quantization import ToyDiT
 
         from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
@@ -1637,7 +1640,7 @@ class TestLTX2TwoStageLoRAHelpers:
         from tensorrt_llm.visual_gen.args import LinearQuantConfig, QuantAttentionConfig
 
         class Pipeline(pipeline_class):
-            def _init_transformer(self):
+            def _init_transformer(self) -> None:
                 self.transformer = ToyDiT(
                     block_count=1, model_config=self.pipeline_config.model_configs["transformer"]
                 )
@@ -1872,7 +1875,9 @@ class TestLTX2TwoStageLoRAHelpers:
         assert module.weight.data_ptr() == original_ptr
         assert torch.equal(module.weight, original)
 
-    def test_persistent_fp8_cache_reuses_weight_and_scale_storage(self, monkeypatch):
+    def test_persistent_fp8_cache_reuses_weight_and_scale_storage(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """Persistent FP8 cache swaps both quantized weight and scale storage."""
 
         class TinyModule(torch.nn.Module):
@@ -1905,7 +1910,9 @@ class TestLTX2TwoStageLoRAHelpers:
         dequantize = ltx_common._dequantize_fp8_weight
         requantize = ltx_common._requantize_fp8_weight
 
-        def verify_requantize(weight, **kwargs):
+        def verify_requantize(
+            weight: torch.Tensor, **kwargs: bool
+        ) -> tuple[torch.Tensor, torch.Tensor]:
             """Require LoRA addition to use the selected dtype before FP8 quantization."""
             assert weight.dtype == torch.float32
             return requantize(weight, **kwargs)
@@ -1959,8 +1966,8 @@ class TestLTX2TwoStageLoRAHelpers:
 
     @pytest.mark.parametrize("requantize_fp4", [False, True])
     def test_persistent_fp4_cache_swaps_quant_method_and_weight_storage(
-        self, monkeypatch, requantize_fp4
-    ):
+        self, monkeypatch: pytest.MonkeyPatch, requantize_fp4: bool
+    ) -> None:
         """FP4 cache preserves the default BF16 path and supports quantized merged state."""
 
         class TinyModule(torch.nn.Module):
@@ -2017,7 +2024,9 @@ class TestLTX2TwoStageLoRAHelpers:
             fake_dequantize_fp4_weight,
         )
 
-        def fake_requantize_fp4_weight(weight):
+        def fake_requantize_fp4_weight(
+            weight: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
             """Check the BF16 LoRA merge before returning known NVFP4 weights and scales."""
             assert requantize_fp4
             assert weight.dtype == torch.bfloat16
@@ -2244,8 +2253,8 @@ class TestLTX23TwoStagePipeline:
     @pytest.mark.parametrize("ignored_steps", [[], [0], [3], [8, 10]])
     @pytest.mark.parametrize("warmup", [False, True])
     def test_ltx23_refinement_uses_model_local_lora_and_text_cache(
-        self, fail, ignored_steps, warmup, tmp_path
-    ):
+        self, fail: bool, ignored_steps: list[int], warmup: bool, tmp_path: Path
+    ) -> None:
         """Exercise dual-model ownership, actual refinement routing and failure cleanup."""
         from unittest.mock import Mock, patch
 
@@ -2259,6 +2268,7 @@ class TestLTX23TwoStagePipeline:
         from tensorrt_llm._torch.visual_gen.models.ltx23 import (
             pipeline_ltx23_two_stages as two_stage,
         )
+        from tensorrt_llm._torch.visual_gen.models.ltx23.ltx23_core.modality import LTX23Modality
         from tensorrt_llm._torch.visual_gen.models.ltx23.pipeline_ltx23 import LTX23Pipeline
         from tensorrt_llm.visual_gen.args import LinearQuantConfig
 
@@ -2274,11 +2284,18 @@ class TestLTX23TwoStagePipeline:
                     self.proj.weight, 1.0 if model_config.quant_config.quant_algo else 2.0
                 )
 
-            def prepare_text_cache(self, **kwargs):
+            def prepare_text_cache(self, **kwargs: object) -> torch.Tensor:
                 prepared.append(self)
                 return self.proj.weight.detach().clone()
 
-            def forward(self, video, audio, *, text_cache, timestep):
+            def forward(
+                self,
+                video: LTX23Modality,
+                audio: LTX23Modality,
+                *,
+                text_cache: torch.Tensor,
+                timestep: torch.Tensor,
+            ) -> tuple[torch.Tensor, None]:
                 torch.testing.assert_close(self.proj.weight, originals[id(self)] + delta)
                 torch.testing.assert_close(text_cache, self.proj.weight)
                 assert audio.latent is audio_latents
@@ -2288,7 +2305,7 @@ class TestLTX23TwoStagePipeline:
                 return torch.zeros_like(video.latent), None
 
         class Pipeline(two_stage.LTX23TwoStagesPipeline):
-            def _init_transformer(self):
+            def _init_transformer(self) -> None:
                 self.transformer = Transformer(self.pipeline_config.model_configs["transformer"])
 
         auxiliary = {}
