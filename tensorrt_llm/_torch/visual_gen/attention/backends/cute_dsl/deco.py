@@ -39,6 +39,7 @@ from tensorrt_llm.visual_gen.args import DeCoQuantAttentionConfig
 
 from .....attention.backends.interface import PredefinedAttentionMask
 from ....cache import ForwardPlan, PagedKVTables
+from ..deco_basis import DenoiseBasis
 from ..interface import AttentionBackend, AttentionTensorLayout
 from ..paged_rollout import forward_over_paged_rollout, validate_paged_query
 from ..vanilla import VanillaAttention
@@ -226,7 +227,9 @@ class DeCoAttention(AttentionBackend):
         q = _as_kernel_input(q)
         config = self.quant_attention_config
         with torch.cuda.device(q.device):
-            operands = kernels.prepare_paged(
+            operands = DenoiseBasis.prepare(
+                self.layer_idx,
+                kernels.prepare_paged,
                 q,
                 kv_pool,
                 tables.page_table,
