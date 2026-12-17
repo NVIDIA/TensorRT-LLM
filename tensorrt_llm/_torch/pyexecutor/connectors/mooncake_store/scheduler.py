@@ -362,8 +362,11 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         iteration. An asynchronous offer parks the request, which
         `build_scheduler_output` then skips until its load lands, so its
         transfer is computed here from the lists, which hold every page of the
-        request by block ordinal. It is handed to the workers in the next
-        `build_connector_meta`, in the same iteration, and an offer honoured
+        request by block ordinal. The queued transfer is handed to the workers
+        exactly once, by whichever runs first: `dispatch_async_loads`, which the
+        runtime calls when it parks requests at admission (an iteration that
+        parks every request may build no metadata), or the next
+        `build_connector_meta`. Either one drains the queue. An offer honoured
         with no tokens still queues an empty transfer, because the runtime
         parks the request regardless and only the worker releases it.
 

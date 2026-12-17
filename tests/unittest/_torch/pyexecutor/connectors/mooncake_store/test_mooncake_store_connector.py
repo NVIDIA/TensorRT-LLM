@@ -5716,6 +5716,28 @@ def egm_env(monkeypatch):
     monkeypatch.setattr(worker_module, "record_segment", lambda *_a, **_kw: None)
 
 
+def test_store_transport_must_agree_across_ranks(monkeypatch):
+    def resolve(protocol=None, error=None):
+        def with_store_transport(rank):
+            if error is not None:
+                raise ValueError(error)
+            return SimpleNamespace(protocol=protocol), 1
+
+        return SimpleNamespace(with_store_transport=with_store_transport)
+
+    monkeypatch.setattr(worker_module, "mpi_allgather", lambda answer: [answer, ("nvlink", None)])
+    agree = worker_module._agreed_store_transport(resolve("nvlink"), 0, 2)
+    assert agree[0].protocol == "nvlink"
+    with pytest.raises(ValueError, match="disagree"):
+        worker_module._agreed_store_transport(resolve("rdma"), 0, 2)
+    # A rank that fails alone still joins the exchange, so its peers fail too.
+    monkeypatch.setattr(
+        worker_module, "mpi_allgather", lambda answer: [("rdma", None), (None, "half-switched")]
+    )
+    with pytest.raises(ValueError, match="rank 1: half-switched"):
+        worker_module._agreed_store_transport(resolve("rdma"), 0, 2)
+
+
 @contextlib.contextmanager
 def make_async_worker(fake_store, store_config, **settings):
     enable_async_load(store_config)

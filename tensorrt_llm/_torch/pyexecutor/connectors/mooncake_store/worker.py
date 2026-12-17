@@ -93,7 +93,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import torch
 
-from tensorrt_llm._utils import mpi_rank, mpi_world_size
+from tensorrt_llm._utils import mpi_allgather, mpi_rank, mpi_world_size
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.logger import logger
 
@@ -344,6 +344,47 @@ def _store_statuses(count: int, call, *args) -> List[Optional[int]]:
         value if isinstance(value, int) and not isinstance(value, bool) else None
         for value in result
     ]
+
+
+def _agreed_store_transport(
+    config: MooncakeStoreConnectorConfig, rank: int, world_size: int
+) -> Tuple[MooncakeStoreConnectorConfig, int]:
+    """`MooncakeStoreConnectorConfig.with_store_transport`, agreed by every rank.
+
+    Ranks that speak different protocols to one pool place pages where their
+    peers cannot read them, and a rank that fails alone would leave its peers in
+    the next startup collective. Every rank resolves, then all exchange their
+    protocol or error before any of them raises.
+    """
+    resolved, error = None, None
+    try:
+        resolved = config.with_store_transport(rank)
+    except ValueError as exc:
+        error = exc
+    if world_size <= 1:
+        if error is not None:
+            raise error
+        return resolved
+    answer = (
+        None if error is not None else resolved[0].protocol,
+        None if error is None else str(error),
+    )
+    answers = mpi_allgather(answer)
+    if not isinstance(answers, list):
+        # A build without multi-device support gathers nothing.
+        answers = [answer]
+    if error is not None:
+        raise error
+    failed = [f"rank {peer}: {message}" for peer, (_, message) in enumerate(answers) if message]
+    if failed:
+        raise ValueError("Mooncake store transport failed on other ranks: " + "; ".join(failed))
+    protocols = sorted({protocol for protocol, _ in answers})
+    if len(protocols) > 1:
+        raise ValueError(
+            f"Mooncake store ranks disagree on the store protocol ({', '.join(protocols)}); "
+            "set TLLM_MOONCAKE_STORE_EGM the same on every rank"
+        )
+    return resolved
 
 
 def _replicate_config(
@@ -672,7 +713,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._world_size = mpi_world_size()
         # Over EGM the store host donor provides this rank's segment; the
         # store bytes it stands for are unchanged.
-        self._config, store_bytes = self._config.with_store_transport(self._rank)
+        self._config, store_bytes = _agreed_store_transport(
+            self._config, self._rank, self._world_size
+        )
         enable_attention_dp = getattr(llm_args, "enable_attention_dp", False) is True
         # A stored page is one attention shard's KV. Every attention-DP owner
         # holds all heads, so all owners key shard 0 of 1 on the shared pool;
