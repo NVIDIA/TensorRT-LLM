@@ -849,11 +849,15 @@ def test_ce_output_wrapper_keeps_the_single_call_where_the_adapter_declines(
 # ---------------------------------------------------------------------------------------------
 
 
-def test_wrap_selects_the_copy_engine_output_by_rule() -> None:
+def test_wrap_selects_the_copy_engine_output_by_rule(monkeypatch: pytest.MonkeyPatch) -> None:
     """A peer-write layer returns the output of its first heads by copy engine when its adapter
     is FA4 with at least two heads a rank, whether or not its QKV GEMM pushes. A rank with one
     head has no head group to return ahead of the last head and keeps the store kernel, as
-    every other adapter would. The choice is the normal case and is not reported."""
+    every other adapter would. The choice is the normal case and is not reported. SM100 only:
+    FA4 declines to attend the last head apart on every other GPU."""
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 0))
 
     def wrap(inner, size, fused):
         mapping = SimpleNamespace(ulysses_size=size, ulysses_group=Group())
@@ -886,6 +890,12 @@ def test_wrap_selects_the_copy_engine_output_by_rule() -> None:
     select = peer_write_attention_module._select_ce_output
     assert not select(H3VanillaAttention(num_heads=7, head_dim=HEAD_DIM))
     assert select(H3FA4Attention(num_heads=7, head_dim=HEAD_DIM))
+    assert not select(H3FA4Attention(num_heads=1, head_dim=HEAD_DIM))
+    for capability in ((10, 3), (10, 7)):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda c=capability: c)
+        assert not select(H3FA4Attention(num_heads=7, head_dim=HEAD_DIM))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert not select(H3FA4Attention(num_heads=7, head_dim=HEAD_DIM))
     # The path stays one compiler-disabled call: a compiled block must not trace the host side
     # of the exchange.
     path = H3UlyssesPeerWriteAttention._peer_write_attend_ce_output
