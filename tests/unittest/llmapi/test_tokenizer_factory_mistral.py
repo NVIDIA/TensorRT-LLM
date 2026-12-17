@@ -95,7 +95,7 @@ def tokenizer_json_dir(tmp_path) -> Path:
     return tmp_path
 
 
-def test_hf_checkpoint_directory_keeps_the_transformers_path(tokenizer_json_dir):
+def test_hf_checkpoint_directory_keeps_the_transformers_path(tokenizer_json_dir, tmp_path_factory):
     expected = TransformersTokenizer.from_pretrained(str(tokenizer_json_dir)).encode(
         HF_TOKENIZER_TEXT
     )
@@ -106,6 +106,17 @@ def test_hf_checkpoint_directory_keeps_the_transformers_path(tokenizer_json_dir)
     ):
         assert type(tokenizer) is TransformersTokenizer
         assert tokenizer.encode(HF_TOKENIZER_TEXT) == expected
+
+    nested_root = tmp_path_factory.mktemp("nested_dual_format")
+    shutil.copytree(tokenizer_json_dir, nested_root / "tokenizer")
+    for force_download in (False, True):
+        nested_tok = TransformersTokenizer.from_pretrained(
+            str(nested_root),
+            subfolder="tokenizer",
+            force_download=force_download,
+        )
+        assert type(nested_tok) is TransformersTokenizer
+        assert nested_tok.encode(HF_TOKENIZER_TEXT) == HF_TOKENIZER_IDS
 
 
 def test_tokenizer_json_without_a_config_reads_through_mistral_common(
