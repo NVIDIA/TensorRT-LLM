@@ -27,6 +27,8 @@ TOKENS_PER_BLOCK = 128
 # Positions of Engram look-back history per request (the targets' ring, `engram_hash` re-exports it; kept here so
 # routing imports no modeling code).
 ENGRAM_RING = 16
+# Capacity of cep2's Engram request-slot map (`req_slot` in `flash_nvfp4__sm_103__cep2/modeling.py`).
+_CEP2_MAX_REQS = 4096
 # Environment switches the built-in model honors and the targets do not implement.
 _DETERMINISM_ENV = ("FORCE_DETERMINISTIC", "FORCE_MHC_KERNEL_DETERMINISTIC")
 _ONE_SIDED_A2A_ENV = (
@@ -421,6 +423,104 @@ def dep2_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = N
     heads = getattr(_text_config(model_config), "num_attention_heads", None)
     if heads is not None and heads != 64:
         refused.append(f"num_attention_heads {heads} (dep2's attention kernels run 64 query heads)")
+    return refused
+
+
+def cep2_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = None) -> List[str]:
+    """What the cep2 target (context role: 2 ranks scheduled as tensor parallelism, attention context
+    parallelism, CuTe-DSL grouped-GEMM experts over its own NVLink one-sided all-to-all) does not run."""
+    refused = _common_refused(model_config, llm_args)
+    if bounded_replay_on_generation(model_config, llm_args):
+        refused.append("bounded_replay_on_generation (cep2 has no remote-tail replay)")
+    if serves_images(model_config, llm_args):
+        refused.append(
+            "a checkpoint with a vision tower served with its image encoder (cep2 has no image "
+            "class; set disable_mm_encoder=True to run it on text requests)"
+        )
+    if getattr(llm_args, "enable_return_routed_experts", False) or getattr(
+        model_config, "enable_return_routed_experts", False
+    ):
+        refused.append(
+            "enable_return_routed_experts (cep2's MoE path does not populate RouteCapture)"
+        )
+    beam_width = getattr(llm_args, "max_beam_width", None)
+    if beam_width is None:
+        beam_width = getattr(model_config, "max_beam_width", 1)
+    if beam_width is not None and int(beam_width) > 1:
+        refused.append(f"max_beam_width {beam_width} (CSA2 and cep2 support beam width 1 only)")
+    max_batch_size = getattr(llm_args, "max_batch_size", None)
+    if max_batch_size is None:
+        max_batch_size = getattr(model_config, "max_batch_size", None)
+    if max_batch_size is not None and int(max_batch_size) > _CEP2_MAX_REQS:
+        refused.append(
+            f"max_batch_size {max_batch_size} (cep2's Engram request-slot map holds at most "
+            f"{_CEP2_MAX_REQS} requests)"
+        )
+    text = _text_config(model_config)
+    kv_cfg = getattr(llm_args, "kv_cache_config", None)
+    if kv_cfg is not None and bool(getattr(kv_cfg, "enable_block_reuse", True)):
+        from tensorrt_llm._torch.configs.deepseek_v41 import (
+            bounded_replay_tokens,
+            decoder_bounded_replay_enabled,
+            encoder_replay_enabled,
+        )
+
+        # With block reuse on and Encoder replay off, an odd partial-prefix hit (e.g. 255 -> 253)
+        # reads raw ratio-2 compressor state at an interior even position that only the writer rank
+        # computed (`_cp_state` publishes chunk endpoints only). Encoder replay adjusts odd hits to
+        # replay that partner row instead.
+        max_num_tokens = getattr(llm_args, "max_num_tokens", None)
+        window_size = int(getattr(text, "sliding_window", None) or TOKENS_PER_BLOCK)
+        if not decoder_bounded_replay_enabled():
+            encoder_on = False
+        else:
+            try:
+                replay_window = max(window_size, bounded_replay_tokens(window_size))
+                encoder_on = encoder_replay_enabled(
+                    max_num_tokens=max_num_tokens, replay_window=replay_window
+                )
+            except ValueError as exc:
+                refused.append(str(exc))
+                encoder_on = True
+        if not encoder_on:
+            refused.append(
+                "kv_cache_config.enable_block_reuse without Encoder replay "
+                "(TRTLLM_V41_ENCODER_REPLAY=0, TRTLLM_V41_DECODER_BOUNDED_REPLAY=0, or "
+                "max_num_tokens <= bounded replay window; odd partial-prefix hits would read "
+                "unpublished ratio-2 compressor state on the peer)"
+            )
+    spec_config = getattr(model_config, "spec_config", None)
+    if spec_config is not None:
+        refused.append(
+            f"speculative decoding {spec_config.spec_dec_mode.name} (cep2 is the context role and has no "
+            "speculative path)"
+        )
+    if model_config.extra_attrs.get("breakable_prefill_cuda_graph", False):
+        refused.append("breakable_prefill_cuda_graph (cep2 runs context steps eagerly)")
+    refused += _backend_refused(model_config, llm_args, ("CUTEDSL",), "cep2's MoE")
+    refused += _balancer_refused(model_config, llm_args, "cep2's MoE")
+    if _low_precision_moe_combine(model_config, llm_args):
+        refused.append(
+            "moe_config.use_low_precision_moe_combine (cep2's all-to-all combines in bf16)"
+        )
+    refused += _env_refused(_ONE_SIDED_A2A_ENV, "cep2's all-to-all")
+    # The experts exchange their rows only over the NVLink one-sided all-to-all, which needs MNNVL (the engine's
+    # strategy selection, `NVLinkOneSided.is_platform_supported`, asks the same; GB300 NVL72 always has it).
+    if _no_mnnvl():
+        refused.append(
+            "a platform without MNNVL (cep2's experts run over the NVLink one-sided all-to-all)"
+        )
+    # The attention block is replicated on both ranks (attention context parallelism), so every rank runs all the
+    # query heads: the sparse decode and shared-bank context kernels serve 64.
+    heads = getattr(text, "num_attention_heads", None)
+    if heads is not None and heads != 64:
+        refused.append(f"num_attention_heads {heads} (cep2's attention kernels run 64 query heads)")
+    window = getattr(text, "sliding_window", None)
+    if window is not None and int(window) != TOKENS_PER_BLOCK:
+        refused.append(
+            f"sliding_window {window} (cep2's SWA kernels and paged window plan run a "
+            f"{TOKENS_PER_BLOCK}-token window)"
+        )
     return refused
 
 

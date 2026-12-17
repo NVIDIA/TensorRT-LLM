@@ -234,7 +234,7 @@ async def _preprocess(
 
     captured = {}
 
-    def fake_parse(messages, model_config, multimodal_server_config=None, processor=None):
+    def fake_parse(messages, model_config, multimodal_server_config=None, *, processor=None):
         # A relayed turn never renders.
         assert not relayed, "a relayed turn rendered"
         captured["messages"] = list(messages)

@@ -29,6 +29,7 @@ The kernel takes sequences of at least one key tile (128 tokens).
 
 import torch
 
+from ...common.hot_tile import hot_buffers, hot_tile
 from ...constants import HEAD_DIM, QK_ROW_BYTES, QK_SCALE_ATOMS, key_tiles
 from ...inputs import Compensation
 from ...runtime import Layout
@@ -60,6 +61,7 @@ def layout(
         "v_flags": (torch.int32, (b, h, tiles)),
         **prep.scratch(b, s, sk, h, nsm, rank, bases, qk_smoothing),
         **launch.scratch(b, s, sk, h, nsm),
+        **(hot_buffers(b, h, sk) if hot_tile(sk) else {}),
     }
 
 

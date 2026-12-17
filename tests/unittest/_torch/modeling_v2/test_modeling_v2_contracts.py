@@ -141,13 +141,19 @@ def test_is_valid_accepts_everything_call_accepts():
 # `CELLS = certified_cells(op, TARGET_CELLS)`; the test function's own name
 # `test_certified_cells(` does not count as driving the cells.
 _DRIVES_TARGET_CELLS = re.compile(r"^CELLS\s*=\s*certified_cells\(\w+,\s*TARGET_CELLS\)", re.M)
+# A test of several entries passes each one's cells through `certified_cells(entry,
+# <ENTRY>_TARGET_CELLS)` in its table of (entry, cells, check).
+_DRIVES_ENTRY_TARGET_CELLS = re.compile(
+    r"certified_cells\(\s*[\w.]+,\s*\w*(?:TARGET_CELLS|target_cells)\s*\)"
+)
 
 
 def test_every_entry_with_cells_has_a_test_that_drives_them():
     """A cell list no test runs reads as coverage that does not exist.
 
     An entry that declares `Cell(` needs a test that names both the entry and
-    `.CELLS`, or assigns `CELLS = certified_cells(op, TARGET_CELLS)`,
+    `.CELLS`, or assigns `CELLS = certified_cells(op, TARGET_CELLS)` (in a test of
+    several entries, `certified_cells(entry, <ENTRY>_TARGET_CELLS)`),
     which drives the entry's cells and its targets'. This reads the source, so it
     shows that some test refers to the cells, not that they ran.
     VisualGen tests live under their catalog category, family or target.
@@ -171,7 +177,12 @@ def test_every_entry_with_cells_has_a_test_that_drives_them():
                 test_dir = _UNIT_ROOT.parent / "visual_gen" / "modeling_v2" / owner
                 sources = [t.read_text() for t in test_dir.rglob("test_*.py")]
         if not any(
-            entry.stem in src and (".CELLS" in src or _DRIVES_TARGET_CELLS.search(src))
+            entry.stem in src
+            and (
+                ".CELLS" in src
+                or _DRIVES_TARGET_CELLS.search(src)
+                or _DRIVES_ENTRY_TARGET_CELLS.search(src)
+            )
             for src in sources
         ):
             undriven.append(str(entry.relative_to(_ROOT.parent)))
