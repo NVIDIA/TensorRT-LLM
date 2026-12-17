@@ -33,12 +33,14 @@ namespace tensorrt_llm::executor::kv_cache::direct
 
 //! Largest copy that a merge makes.
 constexpr std::uint64_t kMaxCoalescedBytes = 16ULL << 20;
-//! Threads per CTA of the copy kernel: 16 warps. Each warp copies one plan unit at a time.
-constexpr std::uint32_t kCopyKernelThreads = 512;
+//! Threads per CTA of the copy kernel: 8 warps. Each warp copies one plan unit at a time.
+constexpr std::uint32_t kCopyKernelThreads = 256;
 constexpr std::uint32_t kCopyKernelUnitsPerCta = kCopyKernelThreads / 32;
 //! At most this many CTAs of the copy kernel share an SM. Reserved shared memory sets the cap, so the cap holds
 //! whatever the register count of the kernel is.
 constexpr std::uint32_t kCopyKernelMaxCtasPerSm = 2;
+//! The copy kernel uses bulk loads and mbarriers, which need compute capability 9.0 or newer.
+constexpr int kCopyKernelMinComputeMajor = 9;
 //! Largest plan unit. Small units keep the warps evenly loaded when segment sizes differ.
 constexpr std::uint32_t kCopyKernelMaxUnitBytes = 32U << 10;
 
@@ -99,7 +101,7 @@ using KernelPlan = std::vector<CopyUnit>;
 struct CopyKernel
 {
     CUfunction function{nullptr};
-    //! Dynamic shared memory of each launch, which the kernel does not use. It caps the CTAs on an SM at
+    //! Dynamic shared memory of each launch: the ring of the kernel, or more if needed to cap the CTAs on an SM at
     //! kCopyKernelMaxCtasPerSm. A freed SM takes as many waiting CTAs as fit. Thus the cap spreads the CTAs over more
     //! SMs while compute kernels hold most of them.
     std::uint32_t sharedBytes{0};
@@ -125,8 +127,8 @@ struct KernelLaunch
 //! Copy `plan`, which has at least one unit, with one launch of `kernel` on `stream`. The plan goes to a buffer from
 //! `pool` on `uploadStream`, and the kernel waits for it with an event. An upload from pageable memory above 64 KiB
 //! can block the caller until the earlier work on its stream is done. `uploadStream` runs only uploads, so the caller
-//! does not wait for the earlier copies on `stream`. A unit whose source, destination and size are 16-byte aligned is
-//! copied with 16-byte streaming loads; any other unit is copied byte by byte.
+//! does not wait for the earlier copies on `stream`. A unit whose source, destination and size are 16-byte aligned goes
+//! through shared memory, with bulk loads and 16-byte stores; any other unit is copied byte by byte.
 [[nodiscard]] KernelLaunch enqueueCopyKernel(CopyKernel const& kernel, CUmemoryPool pool, KernelPlan const& plan,
     std::uint32_t maxCtas, CUstream uploadStream, CUstream stream) noexcept;
 

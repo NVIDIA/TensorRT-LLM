@@ -439,13 +439,15 @@ protected:
         // Forced methods, each on the other's pattern.
         copyAndCheck(receiver, DirectPeerCopyMethod::kCOPY_ENGINE, slices, 3, /*expectKernel=*/false);
         copyAndCheck(receiver, DirectPeerCopyMethod::kSM_KERNEL, blocks, 4, /*expectKernel=*/true);
-        // Sizes and offsets that are not 16-byte aligned take the kernel's byte path.
-        std::vector<Piece> unaligned;
+        // One request mixes both kernel paths. Even pieces are 16-byte aligned, from 16 bytes to more than one unit,
+        // and most of them end in a part-full slot. Odd pieces are not aligned and take the byte path.
+        std::vector<Piece> mixed;
         for (std::uint64_t i = 0; i < 300; ++i)
         {
-            unaligned.push_back(Piece{i * 5003 + 1, i * 9001 + 7, 1000 + i});
+            mixed.push_back(i % 2 == 0 ? Piece{i * 40000, i * 40000, 16 * (1 + (i * 37) % 2100)}
+                                       : Piece{i * 40000 + 1, i * 40000 + 7, 1000 + i});
         }
-        copyAndCheck(receiver, DirectPeerCopyMethod::kSM_KERNEL, unaligned, 5, /*expectKernel=*/true);
+        copyAndCheck(receiver, DirectPeerCopyMethod::kSM_KERNEL, mixed, 5, /*expectKernel=*/true);
     }
 
     static constexpr std::size_t kSourceBytes = 64ULL << 20;

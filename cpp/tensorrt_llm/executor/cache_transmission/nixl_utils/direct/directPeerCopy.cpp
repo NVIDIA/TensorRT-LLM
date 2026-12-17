@@ -283,8 +283,15 @@ std::unique_ptr<DirectPeerCopy> DirectPeerCopy::create(
     };
     CUdevice device = 0;
     CUcontext context = nullptr;
+    int major = 0;
     CUresult result = cuInit(0);
     result = result == CUDA_SUCCESS ? cuDeviceGet(&device, deviceId) : result;
+    result = result == CUDA_SUCCESS ? cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device)
+                                    : result;
+    if (result == CUDA_SUCCESS && major < kCopyKernelMinComputeMajor)
+    {
+        return unavailable("the SM copy kernel needs compute capability 9.0 or newer");
+    }
     result = result == CUDA_SUCCESS ? cuDevicePrimaryCtxRetain(&context, device) : result;
     if (result != CUDA_SUCCESS)
     {
