@@ -47,6 +47,7 @@ asserts this; if it fails, claiming this prefix is no longer safe.
 from __future__ import annotations
 
 import posixpath
+import shlex
 from functools import cached_property
 from pathlib import Path, PurePosixPath
 from typing import Optional
@@ -69,12 +70,17 @@ from .modeling_v2_source import PACKAGE, routed_targets
 # TestsDefRule; the two rules' scopes combine via _TESTSONLY_FAMILY.
 # fused-DiT paths stay unclaimed: those diffs also touch `inplace_info()`
 # in `tensorrt_llm/_torch/compilation/utils.py`, which no VG rule claims.
+_VG_SERVE_PREFIX = "tensorrt_llm/serve/api/visual_gen/"
+_SERVE_IMPORT_ISOLATION_CHECK = (
+    "unittest/llmapi/apps/visual_gen/test_visual_gen_import_isolation.py"
+)
+
 _VG_SRC_PREFIXES: tuple[str, ...] = (
     "examples/visual_gen/",
     "scripts/visualgen_eval/",
     "tensorrt_llm/_torch/visual_gen/",
     "tensorrt_llm/media/",
-    "tensorrt_llm/serve/api/visual_gen/",
+    _VG_SERVE_PREFIX,
     "tensorrt_llm/visual_gen/",
 )
 
@@ -170,25 +176,71 @@ _PUBLIC_SERVING_CHECKS = (
 _VALUE_TAKING_SHORT_OPTIONS = frozenset({"c", "n", "o", "p", "r", "W"})
 
 
+def _entry_options(entry: str) -> Optional[list[str]]:
+    """Split a test-db entry like pytest/test_unittests, failing closed on bad quoting."""
+    try:
+        tokens = shlex.split(entry)
+    except ValueError:
+        return None
+    return tokens[1:]
+
+
 def _is_disallowed_selector_option(option: str) -> bool:
     """Whether ``option`` narrows pytest test selection (including attached/clustered -k/-m)."""
     if option == "SKIP":
         return True
     name = option.split("=", 1)[0]
-    if name in {"-k", "-m", "--ignore-glob", "--deselect"}:
+    if name in {
+        "-k",
+        "-m",
+        "-V",
+        "-h",
+        "--ignore-glob",
+        "--deselect",
+        "--collect-only",
+        "--collectonly",
+        "--co",
+        "--setup-only",
+        "--setup-plan",
+        "--fixtures",
+        "--funcargs",
+        "--fixtures-per-test",
+        "--markers",
+        "--cache-show",
+        "--version",
+        "--help",
+        "--lf",
+        "--last-failed",
+        "--lfnf",
+        "--last-failed-no-failures",
+        "--ff",
+        "--failed-first",
+        "--nf",
+        "--new-first",
+        "--sw",
+        "--stepwise",
+        "--sw-skip",
+        "--stepwise-skip",
+    }:
         return True
     if option.startswith("-") and not option.startswith("--") and len(option) > 1:
         for ch in option[1:]:
-            if ch in {"k", "m"}:
+            if ch in {"k", "m", "V", "h"}:
                 return True
             if ch in _VALUE_TAKING_SHORT_OPTIONS:
                 return False
     return False
 
 
+def _is_pre_merge_stage(stage_name: str, stage: Stage) -> bool:
+    return stage.mako.get("stage", "pre_merge") == "pre_merge" and "Post-Merge" not in stage_name
+
+
 def _covers_check(entry: str, check: str) -> bool:
     """Require an unfiltered test entry covering the complete validation target."""
-    options = entry.split()[1:]
+    options = _entry_options(entry)
+    if options is None:
+        return False
     if any(
         _is_disallowed_selector_option(option) or option.split("=", 1)[0] == "--ignore"
         for option in options
@@ -211,7 +263,9 @@ def _covering_entries_for_check(entries: list[str], check: str) -> list[str]:
     if covered or check not in _SPLITTABLE_PUBLIC_CPU_CHECKS:
         return covered
     for entry in entries:
-        options = entry.split()[1:]
+        options = _entry_options(entry)
+        if options is None:
+            continue
         ignored_paths: list[str] = []
         disallowed = False
         idx = 0
@@ -543,6 +597,8 @@ class VisualGenRule(Rule):
             for path in claimed
         ):
             required_checks[_CATALOG_CONTRACT_TEST] = "catalog contract"
+        if any(path.startswith(_VG_SERVE_PREFIX) for path in claimed):
+            required_checks[_SERVE_IMPORT_ISOLATION_CHECK] = "serve import isolation"
         check_filters_by_target: dict[str, dict[tuple[str, int], dict[str, set[str]]]] = {
             check: {} for check in required_checks
         }
@@ -551,6 +607,8 @@ class VisualGenRule(Rule):
             if not all_vg:
                 entries = _kept_entries(entries, selected)
             for check, filters in check_filters_by_target.items():
+                if check == _SERVE_IMPORT_ISOLATION_CHECK and block.yaml_stem != CPU_TEST_YAML_STEM:
+                    continue
                 for entry in block.tests:
                     if _covers_check(entry, check):
                         key = (block.yaml_stem, block.block_index)
@@ -620,6 +678,12 @@ class VisualGenRule(Rule):
             )
         for check, filters in check_filters_by_target.items():
             check_stages = resolve_affected_stages(filters, self.yaml_index, self._stages_by_yaml)
+            if check == _SERVE_IMPORT_ISOLATION_CHECK and not any(
+                _is_pre_merge_stage(name, stage)
+                for name, stage in self._stages_by_yaml.get(CPU_TEST_YAML_STEM, [])
+                if name in check_stages
+            ):
+                check_stages = set()
             if not check_stages:
                 return RuleResult(
                     handled_files=claimed,

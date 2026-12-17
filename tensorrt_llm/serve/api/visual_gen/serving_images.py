@@ -110,23 +110,30 @@ class ImageServing(VisualGenBaseServing):
 
     @staticmethod
     async def _settle_cancelled_result_loop(handle: "VisualGenResult") -> None:
-        """Let the executor loop run the cancellation queued by ``aresult()``."""
-        loop = getattr(getattr(handle, "executor", None), "_event_loop", None)
+        """Wait for the executor's result waiter to exit after ``aresult()`` cancellation."""
+        executor = getattr(handle, "executor", None)
+        loop = getattr(executor, "_event_loop", None)
+        on_exit = getattr(executor, "on_response_waiter_exit", None)
+        request_id = getattr(handle, "request_id", None)
         if (not isinstance(loop, asyncio.AbstractEventLoop) or loop.is_closed()
-                or not loop.is_running()):
+                or not loop.is_running() or not callable(on_exit)
+                or request_id is None):
             return
 
         caller_loop = asyncio.get_running_loop()
-        if loop is caller_loop:
-            for _ in range(3):
-                await asyncio.sleep(0)
-            return
-
         done: asyncio.Future[None] = caller_loop.create_future()
 
         def _resolve() -> None:
             if not done.done():
                 done.set_result(None)
+
+        if loop is caller_loop:
+            try:
+                loop.call_soon(on_exit, request_id, _resolve)
+            except RuntimeError:
+                return
+            await done
+            return
 
         def _notify_caller() -> None:
             try:
@@ -134,20 +141,8 @@ class ImageServing(VisualGenBaseServing):
             except RuntimeError:
                 pass
 
-        def _step(remaining: int) -> None:
-            if remaining <= 0:
-                _notify_caller()
-                return
-            try:
-                loop.call_soon(_step, remaining - 1)
-            except RuntimeError:
-                _notify_caller()
-
         try:
-            # Three callback turns after the queued ``waiter.cancel()`` let both
-            # direct awaits and one-level wrappers (``asyncio.wait_for``) unwind
-            # without creating any coroutine or task on the executor loop.
-            loop.call_soon_threadsafe(_step, 3)
+            loop.call_soon_threadsafe(on_exit, request_id, _notify_caller)
         except RuntimeError:
             return
         await done

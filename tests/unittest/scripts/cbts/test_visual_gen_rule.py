@@ -115,6 +115,187 @@ def test_mixed_change_falls_back() -> None:
 
 
 @pytest.mark.parametrize(
+    "case",
+    [
+        "missing",
+        "filtered-k",
+        "filtered-m",
+        "filtered-ignore",
+        "quoted-ignore",
+        "quoted-k",
+        "collect-only",
+        "setup-only",
+        "setup-plan",
+        "funcargs",
+        "fixtures-per-test",
+        "last-failed",
+        "malformed-quote",
+        "gpu-only",
+        "post-merge-only",
+    ],
+)
+def test_serve_visual_gen_falls_back_without_unfiltered_pre_merge_cpu_import_isolation(
+    case: str,
+) -> None:
+    """Narrowing tensorrt_llm/serve/api/visual_gen/ requires unfiltered import-isolation on pre-merge CPU."""
+    isolation = "unittest/llmapi/apps/visual_gen/test_visual_gen_import_isolation.py"
+    base_vg_entries = [entry for entry in VISUAL_GEN_ENTRIES if entry != isolation]
+    gpu_stage = "DGX_B200-PyTorch-1"
+    post_merge_cpu_stage = "CPU-Generic-Post-Merge-x86-1"
+    stages: dict[str, Stage] = {
+        CPU_STAGE: Stage(CPU_STAGE, "l0_cpu", "x86_64", 1, 1, mako={"stage": "pre_merge"}),
+    }
+    index = YAMLIndex()
+    if case == "missing":
+        index.blocks = [Block("l0_cpu", 0, {}, [*base_vg_entries, *OTHER_ENTRIES])]
+    elif case == "filtered-k":
+        index.blocks = [
+            Block(
+                "l0_cpu",
+                0,
+                {},
+                [*base_vg_entries, f"{isolation} -k test_isolation", *OTHER_ENTRIES],
+            )
+        ]
+    elif case == "filtered-m":
+        index.blocks = [
+            Block(
+                "l0_cpu",
+                0,
+                {},
+                [*base_vg_entries, f"{isolation} -m cpu_only", *OTHER_ENTRIES],
+            )
+        ]
+    elif case == "filtered-ignore":
+        index.blocks = [
+            Block(
+                "l0_cpu",
+                0,
+                {},
+                [*base_vg_entries, f"{isolation} --ignore=other.py", *OTHER_ENTRIES],
+            )
+        ]
+    elif case == "quoted-ignore":
+        index.blocks = [
+            Block(
+                "l0_cpu",
+                0,
+                {},
+                [*base_vg_entries, f'{isolation} -v "--ignore={isolation}"', *OTHER_ENTRIES],
+            )
+        ]
+    elif case == "quoted-k":
+        index.blocks = [
+            Block(
+                "l0_cpu",
+                0,
+                {},
+                [*base_vg_entries, f'{isolation} -v "-k" "not isolation"', *OTHER_ENTRIES],
+            )
+        ]
+    elif case == "collect-only":
+        index.blocks = [
+            Block(
+                "l0_cpu",
+                0,
+                {},
+                [*base_vg_entries, f"{isolation} --collect-only", *OTHER_ENTRIES],
+            )
+        ]
+    elif case == "setup-only":
+        index.blocks = [
+            Block(
+                "l0_cpu",
+                0,
+                {},
+                [*base_vg_entries, f"{isolation} --setup-only", *OTHER_ENTRIES],
+            )
+        ]
+    elif case == "setup-plan":
+        index.blocks = [
+            Block(
+                "l0_cpu",
+                0,
+                {},
+                [*base_vg_entries, f"{isolation} --setup-plan", *OTHER_ENTRIES],
+            )
+        ]
+    elif case == "funcargs":
+        index.blocks = [
+            Block(
+                "l0_cpu",
+                0,
+                {},
+                [*base_vg_entries, f"{isolation} --funcargs", *OTHER_ENTRIES],
+            )
+        ]
+    elif case == "fixtures-per-test":
+        index.blocks = [
+            Block(
+                "l0_cpu",
+                0,
+                {},
+                [*base_vg_entries, f"{isolation} --fixtures-per-test", *OTHER_ENTRIES],
+            )
+        ]
+    elif case == "last-failed":
+        index.blocks = [
+            Block(
+                "l0_cpu",
+                0,
+                {},
+                [*base_vg_entries, f"{isolation} --lf", *OTHER_ENTRIES],
+            )
+        ]
+    elif case == "malformed-quote":
+        index.blocks = [
+            Block(
+                "l0_cpu",
+                0,
+                {},
+                [*base_vg_entries, f'{isolation} -v "unterminated', *OTHER_ENTRIES],
+            )
+        ]
+    elif case == "gpu-only":
+        stages[gpu_stage] = Stage(gpu_stage, "l0_b200", "x86_64", 1, 1, mako={"stage": "pre_merge"})
+        index.blocks = [
+            Block("l0_cpu", 0, {}, [*base_vg_entries, *OTHER_ENTRIES]),
+            Block("l0_b200", 0, {}, [isolation]),
+        ]
+    elif case == "post-merge-only":
+        stages[post_merge_cpu_stage] = Stage(
+            post_merge_cpu_stage, "l0_cpu", "x86_64", 1, 1, mako={"stage": "post_merge"}
+        )
+        index.blocks = [
+            Block(
+                "l0_cpu",
+                0,
+                {"terms": {"stage": "pre_merge"}},
+                [*base_vg_entries, *OTHER_ENTRIES],
+            ),
+            Block("l0_cpu", 1, {"terms": {"stage": "post_merge"}}, [isolation]),
+        ]
+
+    rule = VisualGenRule(index, stages)
+    pr = PRInputs(changed_files=[SERVE_PACKAGE + "protocol.py"], diffs={})
+
+    rule_result = rule.apply(pr)
+    assert rule_result is not None
+    assert rule_result.scope is None
+    assert "serve import isolation" in rule_result.reason
+
+    decision = Selector(stages).run(pr, [rule])
+
+    assert decision.scope is None
+    assert any(
+        isinstance(reason, dict)
+        and reason.get("reason") == "forced_by_rules"
+        and "visualgen" in reason.get("rules", [])
+        for reason in decision.reasons
+    ), decision.reasons
+
+
+@pytest.mark.parametrize(
     "changed_file",
     [
         "tensorrt_llm/visual_gen/args.py",

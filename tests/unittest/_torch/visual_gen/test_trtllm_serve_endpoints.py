@@ -1897,28 +1897,69 @@ class TestImageEdit:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "case",
-        ["cancelled-aresult", "normal", "no-edits", "finite-submit", "finite-submit-failure"],
+        [
+            "cancelled-aresult",
+            "cancelled-delayed-unwind",
+            "normal",
+            "no-edits",
+            "finite-submit",
+            "finite-submit-failure",
+        ],
     )
     async def test_image_edit_lifespan_settles_owned_tasks(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
         case: Literal[
-            "cancelled-aresult", "normal", "no-edits", "finite-submit", "finite-submit-failure"
+            "cancelled-aresult",
+            "cancelled-delayed-unwind",
+            "normal",
+            "no-edits",
+            "finite-submit",
+            "finite-submit-failure",
         ],
     ) -> None:
         """Lifespan settles the edit owner before closing its result loop."""
-        from tensorrt_llm._torch.visual_gen.executor import DiffusionResponse
+        from tensorrt_llm._torch.visual_gen.executor import DiffusionRemoteClient, DiffusionResponse
         from tensorrt_llm._torch.visual_gen.output import PipelineOutput
         from tensorrt_llm.visual_gen.visual_gen import VisualGenResult
 
-        class _ResultExecutor:
-            def __init__(self) -> None:
+        class _DelayedUnwindEvent:
+            def __init__(self, inner: asyncio.Event) -> None:
+                self._inner = inner
+                self.cancel_armed = threading.Event()
+                self.unwind_entered = threading.Event()
+                self.release_unwind = asyncio.Event()
+                self.unwound = False
+
+            def set(self) -> None:
+                self._inner.set()
+
+            def clear(self) -> None:
+                self._inner.clear()
+
+            async def wait(self) -> bool:
+                try:
+                    return await self._inner.wait()
+                except asyncio.CancelledError:
+                    if self.cancel_armed.is_set():
+                        self.unwind_entered.set()
+                        await self.release_unwind.wait()
+                        self.unwound = True
+                    raise
+
+        class _ResultExecutor(DiffusionRemoteClient):
+            def __init__(self, delayed_unwind: bool = False) -> None:
                 self._event_loop = asyncio.new_event_loop()
                 self._stop = threading.Event()
                 self._ready = threading.Event()
                 self.waiting = threading.Event()
-                self.result_ready = asyncio.Event()
+                self._delayed_unwind = delayed_unwind
+                self.completed_responses: dict[int, DiffusionResponse] = {}
+                self._worker_failure = None
+                self._active_response_waiters = {}
+                self._waiter_exit_callbacks = {}
+                self._deferred_exit_callbacks = []
                 self.waiters: list[weakref.ReferenceType[asyncio.Task]] = []
                 self.response: DiffusionResponse | None = None
                 self.pending_at_close = -1
@@ -1927,6 +1968,11 @@ class TestImageEdit:
                 assert self._ready.wait(5)
 
             async def _serve(self) -> None:
+                base_event = asyncio.Event()
+                self.response_event = (
+                    _DelayedUnwindEvent(base_event) if self._delayed_unwind else base_event
+                )
+                self.lock = asyncio.Lock()
                 self._ready.set()
                 while not self._stop.is_set():
                     # Match the executor's poll cadence, not a cancellation ack.
@@ -1940,6 +1986,7 @@ class TestImageEdit:
                     self.pending_at_close = sum(
                         (waiter := ref()) is not None and not waiter.done() for ref in self.waiters
                     )
+                    self._cleanup_response_waiters()
                     self._event_loop.close()
 
             async def await_responses(
@@ -1949,18 +1996,30 @@ class TestImageEdit:
                 assert task is not None
                 self.waiters.append(weakref.ref(task))
                 self.waiting.set()
-                await self.result_ready.wait()
+                return await super().await_responses(request_id, timeout=timeout)
+
+            def publish_response(self) -> None:
                 assert self.response is not None
-                return self.response
+                self.completed_responses[self.response.request_id] = self.response
+                self.response_event.set()
 
             def shutdown(self) -> None:
+                if isinstance(self.response_event, _DelayedUnwindEvent):
+                    try:
+                        self._event_loop.call_soon_threadsafe(
+                            self.response_event.release_unwind.set
+                        )
+                    except RuntimeError:
+                        pass
                 self._stop.set()
                 self.thread.join(5)
                 assert not self.thread.is_alive()
 
         gen = self._generator()
         monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
-        executor = _ResultExecutor()
+        if case == "cancelled-delayed-unwind":
+            monkeypatch.setattr("tensorrt_llm._torch.visual_gen.executor.AWAIT_TIMEOUT", 60.0)
+        executor = _ResultExecutor(delayed_unwind=case == "cancelled-delayed-unwind")
         submit_entered = threading.Event()
         submit_finished = threading.Event()
         release_submit = threading.Event()
@@ -2033,13 +2092,27 @@ class TestImageEdit:
                 if not finite_submit:
                     assert await asyncio.to_thread(executor.waiting.wait, 5)
                 if case == "normal":
-                    executor._event_loop.call_soon_threadsafe(executor.result_ready.set)
+                    executor._event_loop.call_soon_threadsafe(executor.publish_response)
                     assert (await asyncio.wait_for(request_task, 5)).status_code == 200
                 else:
+                    if case == "cancelled-delayed-unwind":
+                        assert isinstance(executor.response_event, _DelayedUnwindEvent)
+                        executor.response_event.cancel_armed.set()
                     request_task.cancel()
                     with pytest.raises(asyncio.CancelledError):
                         await asyncio.wait_for(request_task, 5)
             exit_task = asyncio.create_task(lifespan.__aexit__(None, None, None))
+            if case == "cancelled-delayed-unwind":
+                assert isinstance(executor.response_event, _DelayedUnwindEvent)
+                await asyncio.wait_for(cleanup_entered.wait(), 5)
+                assert await asyncio.to_thread(executor.response_event.unwind_entered.wait, 5)
+                await asyncio.sleep(0.02)
+                assert not exit_task.done()
+                assert not edits_at_generator_shutdown
+                assert not executor.response_event.unwound
+                executor._event_loop.call_soon_threadsafe(
+                    executor.response_event.release_unwind.set
+                )
             if finite_submit:
                 await asyncio.wait_for(cleanup_entered.wait(), 5)
                 await asyncio.sleep(0)
@@ -2053,10 +2126,20 @@ class TestImageEdit:
             assert not images._image_edit_tasks
             assert not images._image_edit_submissions
             assert executor.pending_at_close == 0
+            if case == "cancelled-delayed-unwind":
+                assert isinstance(executor.response_event, _DelayedUnwindEvent)
+                assert executor.response_event.unwound
             if case == "finite-submit-failure":
                 assert any("synthetic submission failure" in message for message in errors), errors
         finally:
             release_submit.set()
+            if isinstance(executor.response_event, _DelayedUnwindEvent):
+                try:
+                    executor._event_loop.call_soon_threadsafe(
+                        executor.response_event.release_unwind.set
+                    )
+                except RuntimeError:
+                    pass
             try:
                 if entered and not exited:
                     if exit_task is None:
@@ -2085,11 +2168,11 @@ class TestImageEdit:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Shutdown logs a warning and cancels a task whose executor loop stopped polling."""
-        from tensorrt_llm._torch.visual_gen.executor import DiffusionResponse
+        from tensorrt_llm._torch.visual_gen.executor import DiffusionRemoteClient, DiffusionResponse
         from tensorrt_llm._torch.visual_gen.output import PipelineOutput
         from tensorrt_llm.visual_gen.visual_gen import VisualGenResult
 
-        class _StallingResultExecutor:
+        class _StallingResultExecutor(DiffusionRemoteClient):
             def __init__(self) -> None:
                 self._event_loop = asyncio.new_event_loop()
                 self._stop = threading.Event()
@@ -2097,12 +2180,18 @@ class TestImageEdit:
                 self.waiting = threading.Event()
                 self.stalled = threading.Event()
                 self.release_stall = threading.Event()
-                self.result_ready = asyncio.Event()
+                self.completed_responses: dict[int, DiffusionResponse] = {}
+                self._worker_failure = None
+                self._active_response_waiters = {}
+                self._waiter_exit_callbacks = {}
+                self._deferred_exit_callbacks = []
                 self.response: DiffusionResponse | None = None
                 self.thread = threading.Thread(target=self._run, daemon=True)
                 self.thread.start()
 
             async def _serve(self) -> None:
+                self.response_event = asyncio.Event()
+                self.lock = asyncio.Lock()
                 self._ready.set()
                 while not self._stop.is_set():
                     if self.waiting.is_set() and not self.release_stall.is_set():
@@ -2124,15 +2213,14 @@ class TestImageEdit:
                         self._event_loop.run_until_complete(
                             asyncio.gather(*pending, return_exceptions=True)
                         )
+                    self._flush_waiter_exit_callbacks()
                     self._event_loop.close()
 
             async def await_responses(
                 self, request_id: int, timeout: float | None = None
             ) -> DiffusionResponse:
                 self.waiting.set()
-                await self.result_ready.wait()
-                assert self.response is not None
-                return self.response
+                return await super().await_responses(request_id, timeout=timeout)
 
             def shutdown(self) -> None:
                 self.release_stall.set()
