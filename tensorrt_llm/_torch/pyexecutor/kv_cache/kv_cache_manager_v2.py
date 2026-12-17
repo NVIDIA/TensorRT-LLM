@@ -2836,6 +2836,13 @@ class KVCacheManagerV2(BaseResourceManager):
         numa_local_pinned_buffers: bool = False,
         **kwargs,
     ) -> None:
+        """Initialize the V2 KV cache manager.
+
+        Args:
+            numa_local_pinned_buffers: Prefer the GPU's NUMA node for the standard
+                pinned host block table. Custom layouts control their own allocation.
+                Defaults to False.
+        """
         # A donation started before this manager (remote_donor.start_donation) is owned from here and closed by
         # shutdown(). A draft manager gets the target's donation only to wait for it before measuring host memory.
         remote_config = kv_cache_config.remote_cache_config

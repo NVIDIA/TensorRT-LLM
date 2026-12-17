@@ -1530,8 +1530,8 @@ class TestBuildManagersBudgetGates:
         c._needs_gpu_kv_cache_budget_split.assert_not_called()
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_v2_host_page_table_numa_allocation(enabled: bool) -> None:
+@pytest.mark.parametrize("enabled, pin_memory", [(False, False), (True, False), (True, True)])
+def test_v2_host_page_table_numa_allocation(enabled: bool, pin_memory: bool) -> None:
     from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2
 
     init = partialmethod(
@@ -1541,9 +1541,19 @@ def test_v2_host_page_table_numa_allocation(enabled: bool) -> None:
         manager = make_host_cache_manager()
     manager.num_pools = 1
     manager._pool_layer_ids_by_role = {(0, kv_cache_manager_v2.Role.KEY): 0}
+    shape = (1, 6, 2, manager.max_blocks_per_seq)
+    placed = torch.ones(shape, dtype=torch.int32)
+    empty = torch.empty
 
     with (
-        patch.object(kv_cache_manager_v2, "prefer_pinned", return_value=False),
+        patch.object(kv_cache_manager_v2, "prefer_pinned", return_value=pin_memory),
+        # Keep the auxiliary scale and offset tensors pageable on a CPU-only host.
+        patch.object(
+            torch,
+            "empty",
+            side_effect=lambda *args, **kw: empty(*args, **kw | {"pin_memory": False}),
+        ),
+        patch.object(numa_pinned, "_local_tensor", return_value=placed) as allocate,
         patch.object(manager.impl, "get_page_index_scale", return_value=1),
         patch.object(manager, "_build_pool_mapping_tensors", return_value=(None, None)),
         patch.object(manager, "_prepare_page_table_materializer"),
@@ -1553,13 +1563,19 @@ def test_v2_host_page_table_numa_allocation(enabled: bool) -> None:
     ):
         manager._prepare_page_table_tensor(index_mapper_capacity=3)
 
+    table = manager.host_kv_cache_block_offsets
     if enabled:
-        zeros.assert_called_once()
-        assert zeros.call_args.kwargs["enabled"] is True
+        zeros.assert_called_once_with(
+            *shape, dtype=torch.int32, pin_memory=pin_memory, enabled=True
+        )
     else:
         zeros.assert_not_called()
-    table = manager.host_kv_cache_block_offsets
-    assert table.shape == (1, 6, 2, manager.max_blocks_per_seq)
+    if enabled and pin_memory:
+        allocate.assert_called_once_with(shape, torch.int32, None)
+        assert table is placed
+    else:
+        allocate.assert_not_called()
+    assert table.shape == shape
     assert table.device.type == "cpu" and table.dtype == torch.int32
     assert not table.count_nonzero()
 

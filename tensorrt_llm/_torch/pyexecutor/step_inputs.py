@@ -180,6 +180,12 @@ class StepInputPack:
         *,
         numa_local_pinned_buffers: bool = False,
     ) -> None:
+        """Create the pack for one engine.
+
+        Args:
+            numa_local_pinned_buffers: Prefer the GPU's NUMA node for the pinned host
+                ring and graph window. Defaults to False.
+        """
         self.parallel_scatter = parallel_scatter
         # No Triton launch: every eager flush takes the native serial scatter, and the in-graph prologue runs only as
         # the model's prologue_op (without one the pack is issued eagerly before the replay).

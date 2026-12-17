@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import ctypes
 import mmap
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from unittest.mock import patch
 
 import pytest
@@ -26,6 +26,7 @@ def test_default_and_pageable_buffers_do_not_query_numa() -> None:
     with (
         patch.object(numa_pinned, "_local_tensor") as allocate,
         patch.object(numa_pinned, "prefer_pinned", return_value=False),
+        patch.object(numa_pinned.logger, "info_once") as info,
     ):
         for enabled in (False, True):
             buf = numa_pinned.numa_pinned_zeros(2, 4, dtype=torch.int32, enabled=enabled)
@@ -34,6 +35,8 @@ def test_default_and_pageable_buffers_do_not_query_numa() -> None:
             numa_pinned.numa_pinned_empty(16, dtype=torch.uint8, pin_memory=True)
             native.assert_called_once_with((16,), dtype=torch.uint8, device="cpu", pin_memory=True)
         allocate.assert_not_called()
+        info.assert_called_once()
+        assert "pageable" in info.call_args.args[0]
 
 
 @pytest.mark.parametrize(
@@ -75,32 +78,49 @@ def two_nodes(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.usefixtures("two_nodes")
-def test_unsafe_placement_skips_both_allocators(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "refusal, reason",
+    [
+        (patch.dict("os.environ", TLLM_NUMA_AWARE_WORKER_AFFINITY="0"), "worker affinity"),
+        (patch.object(host_memory, "host_numa_nodes", return_value=[1]), "fewer than two"),
+        (patch.object(numa_pinned, "gpu_numa_node", return_value=None), "unknown"),
+        (patch.object(numa_pinned, "gpu_numa_node", return_value=2), "no available host memory"),
+        (patch.object(numa_pinned, "prefer_pinned", return_value=False), "pageable"),
+        (patch.object(torch.cuda, "is_current_stream_capturing", return_value=True), "capturing"),
+        (patch.object(remote_donor, "_launcher_allows_auto_numa", return_value=False), "prevents"),
+        (
+            patch.object(remote_donor, "_launcher_allows_auto_numa", return_value=None),
+            "could not read",
+        ),
+    ],
+    ids=[
+        "opt-out",
+        "one-node",
+        "unknown-node",
+        "missing-node",
+        "pageable",
+        "capture",
+        "policy-denied",
+        "policy-unavailable",
+    ],
+)
+def test_unsafe_placement_skips_both_allocators(
+    refusal: AbstractContextManager, reason: str
+) -> None:
     with (
+        refusal,
         patch.object(numa_pinned, "_vmm_slice") as vmm,
         patch.object(numa_pinned, "_registered_buffer") as register,
+        patch.object(numa_pinned.logger, "_appeared_keys", set()),
+        patch.object(numa_pinned.logger, "log") as log,
     ):
-
-        def check() -> None:
-            for elements in (16, 1 << 20):
-                assert numa_pinned._local_tensor((elements,), torch.int32, 0) is None
-
-        monkeypatch.setenv("TLLM_NUMA_AWARE_WORKER_AFFINITY", "0")
-        check()
-        monkeypatch.delenv("TLLM_NUMA_AWARE_WORKER_AFFINITY")
-        with patch.object(host_memory, "host_numa_nodes", return_value=[1]):
-            check()
-        with patch.object(numa_pinned, "gpu_numa_node", return_value=None):
-            check()
-        with patch.object(numa_pinned, "prefer_pinned", return_value=False):
-            check()
-        with patch.object(torch.cuda, "is_current_stream_capturing", return_value=True):
-            check()
-        for allowed in (False, None):
-            with patch.object(remote_donor, "_launcher_allows_auto_numa", return_value=allowed):
-                check()
+        for elements in (16, 1 << 20):
+            assert numa_pinned._local_tensor((elements,), torch.int32, 0) is None
         vmm.assert_not_called()
         register.assert_not_called()
+        log.assert_called_once()
+        assert log.call_args.args[0] == numa_pinned.logger.INFO
+        assert reason in log.call_args.args[1]
 
 
 @pytest.mark.usefixtures("two_nodes")
@@ -125,7 +145,16 @@ def test_arena_alignment_and_rounded_budget(monkeypatch: pytest.MonkeyPatch) -> 
     assert first.item() == 7 and second.count_nonzero().item() == 0
     assert numa_pinned._vmm_slice(2 << 20, 0, 1) is not None
     assert numa_pinned._vmm_slice(2 << 20, 0, 1) is None
-    assert len(numa_pinned._ARENAS[(0, 1)].chunks) == 1
+    chunks = numa_pinned._ARENAS[(0, 1)].chunks
+    assert len(chunks) == 1
+
+    monkeypatch.setattr(numa_pinned, "_ARENA_LIMIT", 8 << 20)
+    start = numa_pinned._vmm_slice(2 << 20, 0, 1)
+    assert len(chunks) == 2
+    assert start == (chunks[1], chunks[1].address)
+    assert numa_pinned._vmm_slice(2 << 20, 0, 1) == (chunks[1], chunks[1].address + (2 << 20))
+    assert numa_pinned._vmm_slice(2 << 20, 0, 1) is None
+    assert first.item() == 7
 
 
 @pytest.mark.usefixtures("two_nodes")
@@ -155,6 +184,7 @@ def test_registered_pages_survive_until_last_view(nbytes: int) -> None:
 
     with (
         patch.object(numa_pinned, "_vmm_slice", side_effect=MemoryError) as vmm,
+        patch.object(numa_pinned.logger, "warning_once") as warning,
         patch.object(remote_donor, "_mbind_numa_node", side_effect=bind),
         patch.object(host_memory, "populate", side_effect=place),
         patch.object(driver, "cuMemHostRegister", side_effect=register),
@@ -167,6 +197,7 @@ def test_registered_pages_survive_until_last_view(nbytes: int) -> None:
             nbytes // 4, dtype=torch.int32, device=0, enabled=True
         )
         assert vmm.call_count == int(nbytes <= 2 << 20)
+        assert warning.call_count == vmm.call_count
         assert events == ["bind", "populate", "register"]
         address = tensor.data_ptr()
         view = tensor[:-1].numpy()
@@ -191,8 +222,11 @@ def test_registration_fallback(bound: bool) -> None:
         patch.object(driver, "cuMemHostUnregister", return_value=(ok,)) as unregister,
         patch.object(torch.cuda, "synchronize"),
         patch.object(torch, "empty") as native,
+        patch.object(numa_pinned.logger, "warning_once") as warning,
     ):
         result = numa_pinned.numa_pinned_empty(32, device=0, dtype=torch.int32, enabled=True)
+        warning.assert_called_once()
+        assert "PyTorch" in warning.call_args.args[0]
         native.assert_called_once_with((32,), dtype=torch.int32, device="cpu", pin_memory=True)
         assert result is native.return_value
         if bound:

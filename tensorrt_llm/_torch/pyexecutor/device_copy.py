@@ -760,6 +760,14 @@ class DeviceCopier:
     def __init__(
         self, plan: CopyPlan, device: torch.device, *, numa_local_pinned_buffers: bool = False
     ) -> None:
+        """Create the copier for one engine.
+
+        Args:
+            plan: Copy sites and flush rules for the engine.
+            device: CUDA device that receives the copies.
+            numa_local_pinned_buffers: Prefer the GPU's NUMA node for the merge pack's
+                pinned host buffers. Defaults to False.
+        """
         self.plan = plan
         self.check = CHECK_MODE
         self._pack = (

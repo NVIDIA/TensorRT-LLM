@@ -115,8 +115,8 @@ def _registered_buffer(nbytes: int, device: int, node: int) -> tuple[HostRegiste
     from .kv_cache.host_memory import MADV_HUGEPAGE, populate
     from .kv_cache.remote_donor import _MPOL_PREFERRED, _mbind_numa_node
 
-    # HostRegisteredMem registers immediately. Place and fault the pages through a
-    # temporary mapping first, then let it register the same pages via the fd.
+    # The temporary mapping sets the NUMA policy before the first page fault.
+    # HostRegisteredMem then registers the same pages through the file descriptor.
     size = round_up(nbytes, mmap.PAGESIZE)
     fd = os.memfd_create("trtllm-staging", os.MFD_CLOEXEC)
     try:
@@ -139,39 +139,61 @@ def _registered_buffer(nbytes: int, device: int, node: int) -> tuple[HostRegiste
     return owner, owner.address
 
 
+def _fallback(reason: str) -> None:
+    """Log each refusal once. A None result selects the PyTorch allocator."""
+    logger.info_once(
+        f"NUMA staging falls back to PyTorch because {reason}.", key=f"numa_pinned:{reason}"
+    )
+
+
 def _local_tensor(
     shape: tuple[int, ...], dtype: torch.dtype, device: int | torch.device | None
 ) -> torch.Tensor | None:
-    if not worker_affinity_managed() or not prefer_pinned() or any(dim <= 0 for dim in shape):
-        return None
+    if not worker_affinity_managed():
+        return _fallback("TLLM_NUMA_AWARE_WORKER_AFFINITY disables worker affinity management")
+    if not prefer_pinned():
+        return _fallback("the runtime prefers pageable memory")
+    if any(dim <= 0 for dim in shape):
+        return _fallback("the buffer has a nonpositive dimension")
     if isinstance(device, torch.device):
         if device.type != "cuda":
-            return None
+            return _fallback("the target device is not a CUDA device")
         device = device.index
     if not torch.cuda.is_available():
-        return None
+        return _fallback("CUDA is unavailable")
     try:
         from .kv_cache.host_memory import host_numa_nodes
         from .kv_cache.remote_donor import _launcher_allows_auto_numa
 
         nodes = host_numa_nodes()
         if len(nodes) < 2:
-            return None
+            return _fallback("the host has fewer than two NUMA nodes with memory")
         index = torch.cuda.current_device() if device is None else device
         node = gpu_numa_node(index)
-        if node is None or node not in nodes or not _launcher_allows_auto_numa(node, nodes):
-            return None
+        if node is None:
+            return _fallback("the GPU's NUMA node is unknown")
+        if node not in nodes:
+            return _fallback("the GPU's NUMA node has no available host memory")
+        allowed = _launcher_allows_auto_numa(node, nodes)
+        if allowed is None:
+            return _fallback("the runtime could not read the launcher memory policy")
+        if not allowed:
+            return _fallback("the launcher memory policy prevents automatic placement")
 
         nbytes = math.prod(shape) * dtype.itemsize
         with torch.cuda.device(index):
             if torch.cuda.is_current_stream_capturing():
-                return None
+                return _fallback("the CUDA stream is capturing a graph")
             allocation = None
             if nbytes <= _CHUNK_BYTES:
                 try:
                     allocation = _vmm_slice(nbytes, index, node)
                 except (AttributeError, MemoryError, OSError, RuntimeError) as exc:
-                    logger.debug(f"NUMA VMM allocation unavailable: {exc}")
+                    logger.warning_once(
+                        f"NUMA staging could not allocate VMM memory ({type(exc).__name__}: {exc}). "
+                        "Trying registered host memory.",
+                        key=f"numa_pinned:vmm:{type(exc).__name__}",
+                    )
             owner, address = allocation or _registered_buffer(nbytes, index, node)
             # frombuffer retains the buffer object across Tensor and NumPy views.
             raw = (ctypes.c_ubyte * nbytes).from_address(address)
@@ -180,8 +202,12 @@ def _local_tensor(
             if tensor.is_pinned():
                 return tensor
     except (ImportError, AttributeError, MemoryError, OSError, RuntimeError) as exc:
-        logger.debug(f"NUMA host allocation unavailable: {exc}")
-    return None
+        logger.warning_once(
+            f"NUMA staging fell back to PyTorch ({type(exc).__name__}: {exc}).",
+            key=f"numa_pinned:allocation:{type(exc).__name__}",
+        )
+        return None
+    return _fallback("PyTorch does not recognize the host buffer as pinned")
 
 
 def numa_pinned_empty(
@@ -205,6 +231,8 @@ def numa_pinned_empty(
         tensor = _local_tensor(shape, dtype, device)
         if tensor is not None:
             return tensor
+    elif enabled:
+        _fallback("the allocation requests pageable memory")
     return torch.empty(shape, dtype=dtype, device="cpu", pin_memory=pin)
 
 
