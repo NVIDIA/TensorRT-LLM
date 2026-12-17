@@ -2361,10 +2361,10 @@
             ]
           },
           "then": {
-            "properties": {
-              "sm_kernel_max_ctas": {
-                "type": "null"
-              }
+            "not": {
+              "required": [
+                "sm_kernel_max_ctas"
+              ]
             }
           }
         }
@@ -2388,7 +2388,7 @@
         },
         "copy_method": {
           "default": "auto",
-          "description": "How the writing side copies. 'auto' uses the copy engine when the average descriptor size of a request, after adjacent descriptors are merged, is at least copy_engine_min_bytes, and the SM kernel otherwise. 'copy_engine' and 'sm_kernel' use only that method.",
+          "description": "How the writing side copies. 'auto' uses the copy engine when the average descriptor size of a request is at least copy_engine_min_bytes, and the SM kernel otherwise. The average counts adjacent descriptors that merge as one descriptor. 'copy_engine' and 'sm_kernel' use only that method.",
           "enum": [
             "auto",
             "copy_engine",
@@ -2407,7 +2407,7 @@
             }
           ],
           "default": null,
-          "description": "Turn on direct peer copy. None uses the default of the model, which is on only for MiniMax-M3.1-Flash NVFP4 on SM107 (the DEP and DEP2CTX targets). Set it on both the context and the generation servers: each side exports its KV pool, and the side that writes maps the pools of its peers. A peer that cannot be mapped (no shared NVLink domain or IMEX channel, no exportable memory, or direct peer copy off) uses the bounce buffer or standard NIXL.",
+          "description": "Turn on direct peer copy. None uses the default of the model (RuntimeHooks.kv_direct_peer_copy); most models leave it off. Set it on both the context and the generation servers. Each side exports its KV pool, and the side that writes maps the pools of its peers. A peer that cannot be mapped (no shared NVLink domain or IMEX channel, no exportable memory, or direct peer copy off) uses the bounce buffer or standard NIXL.",
           "title": "Enable"
         },
         "idle_unmap_timeout_s": {
@@ -2419,18 +2419,11 @@
           "type": "number"
         },
         "sm_kernel_max_ctas": {
-          "anyOf": [
-            {
-              "exclusiveMinimum": 0,
-              "type": "integer"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "The maximum number of CTAs that the SM kernel of a transfer agent uses at a time. Each rank has one transfer agent. Each CTA usually occupies one SM. None uses the built-in default of 8 CTAs. On GB200/GB300, 8 CTAs write about 400 GB/s and slow a concurrent GEMM by about 3%. More CTAs give more bandwidth (about 700 GB/s with 32 CTAs) and slow the GEMM more (up to about 14% with 32 CTAs). Do not set it with copy_method 'copy_engine'.",
-          "title": "Sm Kernel Max Ctas"
+          "default": 8,
+          "description": "The maximum number of CTAs that the SM kernel of a transfer agent uses at a time. Each rank has one transfer agent. Each CTA usually occupies one SM. On GB200/GB300, 8 CTAs write about 400 GB/s and slow a concurrent GEMM by about 3%. More CTAs give more bandwidth (about 700 GB/s with 32 CTAs) and slow the GEMM more (up to about 14% with 32 CTAs). Do not set it with copy_method 'copy_engine'.",
+          "exclusiveMinimum": 0,
+          "title": "Sm Kernel Max Ctas",
+          "type": "integer"
         }
       },
       "title": "DirectPeerCopyConfig",

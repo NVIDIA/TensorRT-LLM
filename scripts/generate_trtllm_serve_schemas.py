@@ -427,7 +427,7 @@ def _direct_peer_copy_schema(direct_peer_copy: dict) -> None:
         },
         {
             "if": _is_set_to("copy_method", {"const": "copy_engine"}),
-            "then": {"properties": {"sm_kernel_max_ctas": {"type": "null"}}},
+            "then": {"not": {"required": ["sm_kernel_max_ctas"]}},
         },
     ]
 

@@ -188,7 +188,7 @@
       "path": "cache_transceiver_config.direct_peer_copy.idle_unmap_timeout_s"
     },
     {
-      "capture_policy": "int|none",
+      "capture_policy": "int",
       "kind": "value",
       "path": "cache_transceiver_config.direct_peer_copy.sm_kernel_max_ctas"
     },

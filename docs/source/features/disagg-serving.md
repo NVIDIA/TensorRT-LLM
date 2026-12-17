@@ -197,7 +197,7 @@ Experimental in-flight cancellation (`TRTLLM_DISAGG_ENABLE_INFLIGHT_CANCEL=1`) s
 
 The Python transceiver (`transceiver_runtime: PYTHON`, `KvCacheTransceiverV2`) requires `use_kv_cache_manager_v2: true` in `kv_cache_config` and the NIXL backend. Using it with KV cache manager V1 raises an error during initialization. To use KV cache manager V1, set `use_kv_cache_manager_v2: false` and select `transceiver_runtime: CPP` for a model that supports V1.
 
-When a generation worker of the Python transceiver shuts down, it sends a departure message to each context rank that it knows. The context rank takes no new write to that generation rank, and drops its `RankInfo` and cached descriptors. It releases the transfer agent entry of the rank, and with it any direct peer copy mappings, when the last write to the rank ends. Run the same TensorRT-LLM build on every worker: a context rank of an older build logs an ERROR for each of these messages, because it does not know the message type.
+When a generation worker of the Python transceiver shuts down, it sends a departure message to each context rank that it knows. The context rank takes no new write to that generation rank, and drops its `RankInfo` and cached descriptors. It releases the transfer agent entry of the rank, and with it any direct peer copy mappings, when the last write to the rank ends. Run the same TensorRT-LLM build on every worker. A context rank of an older build does not know this message type, so it logs an ERROR for each message.
 
 `kv_cache_bounce_size_mb` (default `0`) sets the size, in MiB, of the KV-cache bounce buffer; `0` turns it off. Without the buffer, each KV fragment is a separate descriptor in the NIXL write. With it, the sender gathers an eligible write's fragments into the buffer and sends them in chunks, and the receiver scatters them into its KV cache. This helps when a write consists of many small fragments, which is typical when context and generation split attention heads differently (for example, context TP != generation TP, or attention DP).
 
@@ -221,7 +221,7 @@ Security notes:
 
 #### Direct peer copy (Python transceiver)
 
-`direct_peer_copy` (prototype) lets the C++ NIXL agent copy KV cache directly into the KV pool of a peer GPU. The writing rank maps the peer's KV pool into its own address space. Then it writes each request with a few SM kernel launches or copy-engine batch calls. One launch copies up to 1,536 units of at most 32 KiB, and one batch call copies up to 8,192 segments. Standard NIXL issues one copy for each KV fragment, so direct peer copy is much faster when the fragments are small, for example when context and generation split attention heads differently.
+`direct_peer_copy` (prototype) lets the C++ NIXL agent copy KV cache directly into the KV pool of a peer GPU. The writing rank maps the peer's KV pool into its own address space. Then it writes each request with a few SM kernel launches or copy-engine batch calls. Standard NIXL issues one copy for each KV fragment. Thus direct peer copy is much faster when the fragments are small, for example when context and generation split attention heads differently.
 
 Direct peer copy applies only when the two GPUs can map each other's memory:
 
@@ -239,31 +239,31 @@ cache_transceiver_config:
     enable: true                   # unset: the model default
     copy_method: auto              # auto | copy_engine | sm_kernel
     copy_engine_min_bytes: 128KiB  # copy_method auto only; an integer byte count is also accepted
-    sm_kernel_max_ctas: null       # null: the built-in default (8)
+    sm_kernel_max_ctas: 8          # copy_method auto or sm_kernel only
     idle_unmap_timeout_s: 300      # 0: keep each mapping until the peer leaves
 ```
 
-- `enable` (default `null`): `true` turns on direct peer copy, `false` turns it off, and `null` uses the default of the model. The default is on only for MiniMax-M3.1-Flash NVFP4 on SM107 (the DEP and DEP2CTX targets). Set it on both the context and the generation servers. Each side exports its KV pool, and the writing side maps the pools of its peers.
+- `enable` (default `null`): `true` turns on direct peer copy, `false` turns it off, and `null` uses the default of the model (`RuntimeHooks.kv_direct_peer_copy`). Most models leave it off. Set it on both the context and the generation servers. Each side exports its KV pool, and the writing side maps the pools of its peers.
 - `copy_method` (default `auto`): `auto` selects the copy method for each request. A request whose average descriptor size, after adjacent descriptors are merged, is at least `copy_engine_min_bytes` uses the copy engine. A smaller request uses the SM kernel. `copy_engine` and `sm_kernel` use only that method.
 - `copy_engine_min_bytes` (default `128KiB`): the copy-method threshold of `auto`. It accepts an integer or a string with a binary unit, such as `64KiB` or `1MiB`. `KB` and `KiB` both mean 1024 bytes. Set it only with `copy_method: auto`.
-- `sm_kernel_max_ctas` (default `null`): the maximum number of CTAs that the SM kernel of a transfer agent uses at a time. Each rank has one transfer agent. Each CTA usually occupies one SM. `null` uses 8 CTAs. On GB200/GB300 they write about 400 GB/s and slow a concurrent GEMM by about 3%. Set a larger value for more bandwidth at a larger cost to compute. Do not set it with `copy_method: copy_engine`.
+- `sm_kernel_max_ctas` (default `8`): the maximum number of CTAs that the SM kernel of a transfer agent uses at a time. Each rank has one transfer agent. Each CTA usually occupies one SM. On GB200/GB300, 8 CTAs write about 400 GB/s and slow a concurrent GEMM by about 3%. Set a larger value for more bandwidth at a larger cost to compute. Do not set it with `copy_method: copy_engine`.
 - `idle_unmap_timeout_s` (default `300`, at most one year): the writing side unmaps a peer's KV pool when no copy used it for this many seconds. This releases the GPU memory of a peer that stopped without notice. The next copy to that peer maps it again.
 
 Direct peer copy requires the Python transceiver with the C++ NIXL agent. The C++ transceiver ignores it. The pure-Python NIXL agent ignores it with a warning. When a generation rank shuts down, the context ranks release their mappings of its KV pool after their last write to it (see above).
 
 Deployment requirements:
 
-- Run the same TensorRT-LLM build on every worker. A rank that cannot read the export of a peer from another build logs a warning, and its writes to that peer use the bounce buffer or standard NIXL.
+- Run the same TensorRT-LLM build on every worker. A rank that cannot read the export of a peer from another build logs a warning. Its writes to that peer use the bounce buffer or standard NIXL.
 - After an unclean exit of a generation rank, for example a crash, the context ranks keep its KV pool allocated for up to `idle_unmap_timeout_s`. A new rank that starts on that GPU before then has that much less free memory. Wait for the timeout before such a restart, or lower `idle_unmap_timeout_s`.
 - Under a shared Kubernetes ComputeDomain, keep the IMEX daemon resident on each node. A context rank maps the whole KV pool of each generation rank that it loads, also on other nodes.
 
 To see if direct peer copy works:
 
-1. At startup, find the INFO line `TransferWorker: direct peer copy active on agent <name>`. A WARNING tells you when it was requested but is inactive. On a worker that cannot export its KV pool, for example without an IMEX channel, a WARNING `VRAM region ... is not exported` tells why.
+1. At startup, find the INFO line `DirectPeerCopy(<agent>): enabled on device <n> (...)`, which also shows the settings. A WARNING `direct peer copy is not available` tells you when it was requested but is inactive. On a worker that cannot export its KV pool, for example without an IMEX channel, a WARNING `VRAM region ... is not exported` tells why.
 2. On the context worker, find the INFO line `DirectPeerCopy(<agent>): peer <name> mapped via FABRIC` (or `POSIX_FD`) for each generation rank.
 3. At shutdown, find the INFO line `TransferWorker.shutdown: agent <name> direct_peer_copy_stats=...`.
 4. In the statistics, `sm_kernel_submits`, `copy_engine_submits` and their byte counts show the writes that direct peer copy submitted. A write that fails after its submission also counts there.
-5. `fallbacks` counts the other writes, which used the bounce buffer or standard NIXL. The first write for each reason logs a WARNING `DirectPeerCopy(<agent>): a write to peer <name> uses bounce or NIXL (<reason>)`. For example, `peer_unknown` means that this rank has no export of the peer: direct peer copy is off on the peer, or the peer is not loaded or has left. `peer_importing` means that the mapping of the peer is not ready yet. `src_not_registered` and `dst_not_mapped` mean that the request uses memory outside the registered local regions or the mapped regions of the peer. A WARNING `mapping peer <name> failed` tells why a peer is not mapped.
+5. `fallbacks` counts the VRAM writes that direct peer copy did not take. They used the bounce buffer or standard NIXL. The first write for each reason logs a WARNING `DirectPeerCopy(<agent>): a write to peer <name> uses bounce or NIXL (<reason>)`. For example, `peer_unknown` means that this rank has no export of the peer. Then direct peer copy is off on the peer, or the peer is not loaded or has left. `peer_importing` means that the mapping of the peer is not ready yet. `src_not_registered` and `dst_not_mapped` mean that the request uses memory outside the registered local regions or the mapped regions of the peer. A WARNING `mapping peer <name> failed` tells why a peer is not mapped.
 
 #### NIXL transfer agent tuning (Python transceiver)
 

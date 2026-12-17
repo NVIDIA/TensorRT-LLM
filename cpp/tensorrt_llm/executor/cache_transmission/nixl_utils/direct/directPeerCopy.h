@@ -50,7 +50,8 @@ struct DirectPeerCopyStats
     std::uint64_t smKernelBytes{0};
     std::uint64_t copyEngineSubmits{0};
     std::uint64_t copyEngineBytes{0};
-    //! Requests handed back to bounce or NIXL. The first request for each reason logs a WARNING that names it.
+    //! Candidate requests that direct peer copy did not take. The first one for each reason logs a WARNING that names
+    //! the reason.
     std::uint64_t fallbacks{0};
     std::uint32_t mappedPeers{0};
 };
@@ -67,13 +68,16 @@ struct DirectPeerCopyStats
 class DirectPeerCopy
 {
 public:
+    //! How long stop() waits for the copies in flight unless the caller says otherwise.
+    static constexpr std::chrono::milliseconds kStopTimeout{5000};
+
     //! Start the transport on device `deviceId`. Returns nullptr, after a WARNING that tells why, when it cannot run.
     //! The agent then works as without direct peer copy.
     [[nodiscard]] static std::unique_ptr<DirectPeerCopy> create(
         DirectPeerCopyConfig const& config, std::string agentName, int deviceId);
 
     //! Calls stop(). When stop() cannot prove that the copies are complete, the mappings, the streams and the context
-    //! stay: a copy can still use them.
+    //! stay for the rest of the process: a copy can still use them.
     ~DirectPeerCopy();
     DirectPeerCopy(DirectPeerCopy const&) = delete;
     DirectPeerCopy& operator=(DirectPeerCopy const&) = delete;
@@ -96,19 +100,17 @@ public:
     //! Remove `peer` and retire its mapping before this returns.
     void onInvalidateRemoteAgent(std::string const& peer);
 
-    //! Write `request` directly. nullptr: nothing was enqueued, and the caller uses bounce or NIXL. Otherwise the
-    //! returned status owns the write, and the caller must not submit the request elsewhere.
+    //! Write `request`, a VRAM-to-VRAM write without a sync message, directly. nullptr: nothing was enqueued, and the
+    //! caller uses bounce or NIXL. Otherwise the returned status owns the write, and the caller must not submit the
+    //! request elsewhere.
     [[nodiscard]] std::unique_ptr<TransferStatus> trySubmit(TransferRequest const& request);
 
     //! Stop direct peer copy for good: refuse later requests and loads, and stop the handle server. Then wait up to
     //! `timeout` until the copy streams are empty, and unmap every peer. Returns true when that is proven. A later
     //! call returns true at once after a proof, or else tries the proof again.
-    bool stop(std::chrono::milliseconds timeout);
+    bool stop(std::chrono::milliseconds timeout = kStopTimeout);
 
     [[nodiscard]] DirectPeerCopyStats stats() const;
-
-    //! Test observability hook: true when the memory of `peer` is mapped.
-    [[nodiscard]] bool peerReady(std::string const& peer) const;
 
 private:
     //! Stream 0 runs every SM kernel of this transport, so sm_kernel_max_ctas bounds the CTAs of this agent at any
@@ -130,16 +132,16 @@ private:
         std::uint64_t size{0};
         std::uint64_t chunkBase{0};
         CUdeviceptr va{0};
-        std::size_t reserved{0};
+        std::size_t reservedBytes{0};
         //! Bytes mapped from `va` on.
-        std::size_t mapped{0};
+        std::size_t mappedBytes{0};
     };
 
     enum class PeerState
     {
         kImporting,
         kReady,
-        //! Unmapped after idle time. The next write queues a new import.
+        //! Unmapped after idle time. The next write starts a new import.
         kIdle,
         //! The import failed. The peer stays on bounce or NIXL until it loads a different export.
         kFailed,
@@ -171,16 +173,26 @@ private:
         //! stop() proved the copy streams empty: unmap what is retired, then exit.
         kUnmapAll,
         //! Nothing proves the copies complete: exit and keep every mapping.
-        kLeak,
+        kKeepMappings,
+    };
+
+    //! The result of submitLocked: the status of an enqueued write, or why nothing was enqueued.
+    struct Submission
+    {
+        std::unique_ptr<TransferStatus> status;
+        char const* reason{nullptr};
     };
 
     DirectPeerCopy(DirectPeerCopyConfig const& config, std::string agentName, int deviceId, std::string pciBusId,
         std::shared_ptr<CUctx_st> context, std::array<CUstream, kStreams> streams, CUfunction copyKernel);
 
-    [[nodiscard]] std::unique_ptr<TransferStatus> fallback(char const* reason, std::string const& peer);
-    //! The part of trySubmit under the shared lock. Returns nullptr, with `reason` set, when nothing was enqueued.
-    [[nodiscard]] std::unique_ptr<TransferStatus> submitLocked(
-        TransferRequest const& request, Peer& peer, char const*& reason);
+    //! Why a write to `peer` (nullptr: an unknown peer) cannot go direct now, or nullptr when it can.
+    [[nodiscard]] char const* peerRejectReasonLocked(Peer const* peer) const;
+    //! The part of trySubmit under the shared lock, for a peer that can take the write.
+    [[nodiscard]] Submission submitLocked(TransferRequest const& request, Peer& peer);
+    //! Start a new import of `name` when it is still idle.
+    void remapIdlePeer(std::string const& name);
+    void logFallback(char const* reason, std::string const& peer);
     //! The export of [base, base + size), or nullopt with `reason` set.
     [[nodiscard]] std::optional<ExportedRegion> probeExport(
         std::uint64_t base, std::uint64_t size, std::string& reason) const;

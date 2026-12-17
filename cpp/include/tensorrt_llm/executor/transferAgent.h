@@ -452,9 +452,10 @@ struct DirectPeerCopyConfig
     /// bytes uses the copy engine; smaller ones use the SM kernel. The default is the measured
     /// crossover while the GPU also computes.
     uint64_t copyEngineMinBytes{128ULL << 10};
-    /// Upper bound on the CTAs (one per SM) the SM kernel may use; 0 picks the measured default. It
-    /// bounds the whole agent: every SM kernel copy runs on one stream, so their CTAs never add up.
-    uint32_t smKernelMaxCtas{0};
+    /// Upper bound on the CTAs (one per SM) the SM kernel may use. The default is the measured choice
+    /// while the GPU also computes. It bounds the whole agent: every SM kernel copy runs on one
+    /// stream, so their CTAs never add up.
+    uint32_t smKernelMaxCtas{8};
     /// Unmap a peer's mapping that no copy used for this many seconds (a crashed peer then stops
     /// holding its memory here); the next copy re-imports it. 0 disables the idle unmap.
     double idleUnmapTimeoutS{300.0};

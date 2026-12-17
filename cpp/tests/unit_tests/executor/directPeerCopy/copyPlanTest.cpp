@@ -111,8 +111,8 @@ TEST(DirectPeerCopyPlanTest, KernelPlansSplitSegmentsIntoUnits)
 
 TEST(DirectPeerCopyPlanTest, KernelCtasFollowUnitsAndBound)
 {
-    EXPECT_EQ(kernelCtas(1, 0), 1U);
-    EXPECT_EQ(kernelCtas(kCopyKernelUnitsPerCta * 3, 0), 3U);
-    EXPECT_EQ(kernelCtas(10000, 0), kDefaultSmKernelMaxCtas);
+    EXPECT_EQ(kernelCtas(1, 8), 1U);
+    EXPECT_EQ(kernelCtas(kCopyKernelUnitsPerCta * 3, 8), 3U);
+    EXPECT_EQ(kernelCtas(10000, 8), 8U);
     EXPECT_EQ(kernelCtas(10000, 24), 24U);
 }

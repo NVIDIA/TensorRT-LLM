@@ -23,7 +23,6 @@
 #include "tensorrt_llm/executor/transferAgent.h"
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -45,12 +44,11 @@ namespace bounce
 struct NixlBounceState;
 
 /// Why NixlTransferAgent::shouldUseBounce declined a request (bounce enabled + built). `!mBounce`
-/// is "disabled", not a rejection, and is not counted. Order is the evaluation order of the gate.
+/// is "disabled", not a rejection, and is not counted. A request that is not a VRAM-to-VRAM write
+/// without a sync message is not a fast-path candidate: it never reaches the gate and is not
+/// counted either. Order is the evaluation order of the gate.
 enum class BounceRejectReason : std::uint8_t
 {
-    kNotWrite,
-    kNotVram,
-    kSyncMessage,
     kNoPeerHandshake,
     kDescriptorCount,
     kSourceDevice,
@@ -253,24 +251,19 @@ public:
         return mLastSubmittedDescCount.load(std::memory_order_relaxed);
     }
 
-    /// How long shutdown() waits for in-flight direct peer copies.
-    static constexpr std::chrono::milliseconds kDirectPeerCopyShutdownTimeout{5000};
-
     [[nodiscard]] bool isDirectPeerCopyEnabled() const noexcept
     {
         return mDirectPeerCopy != nullptr;
     }
 
     /// Stop direct peer copy for good: later requests use bounce or NIXL, and the POSIX_FD handle server stops. Then
-    /// wait up to `timeoutMs` for the copies in flight. When they are proven complete, unmap every peer and return
-    /// true. Also true when direct peer copy is off. Call it at shutdown, before the local KV memory is freed.
-    [[nodiscard]] bool quiesceDirectPeerCopy(int64_t timeoutMs);
+    /// wait up to DirectPeerCopy::kStopTimeout for the copies in flight. When they are proven complete, unmap every
+    /// peer and return true. Also true when direct peer copy is off. Call it at shutdown, before the local KV memory is
+    /// freed.
+    [[nodiscard]] bool stopDirectPeerCopy();
 
     /// Direct peer copy counters (all zero when it is off).
     [[nodiscard]] direct::DirectPeerCopyStats getDirectPeerCopyStats() const;
-
-    /// Test observability hook: true when direct peer copy has mapped the memory of `name`.
-    [[nodiscard]] bool isDirectPeerCopyPeerReady(std::string const& name) const;
 
 private:
     /// Counts requests admitted by shouldUseBounce (see getBounceSubmitCount).

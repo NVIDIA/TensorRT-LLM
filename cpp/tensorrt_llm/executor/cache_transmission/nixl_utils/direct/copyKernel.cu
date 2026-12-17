@@ -147,9 +147,8 @@ std::vector<KernelPlan> buildKernelPlans(CopySegments const& segments)
 
 std::uint32_t kernelCtas(std::uint32_t units, std::uint32_t maxCtas) noexcept
 {
-    std::uint32_t const bound = maxCtas == 0 ? kDefaultSmKernelMaxCtas : maxCtas;
     std::uint32_t const needed = (units + kCopyKernelUnitsPerCta - 1) / kCopyKernelUnitsPerCta;
-    return std::max<std::uint32_t>(1, std::min(needed, bound));
+    return std::max<std::uint32_t>(1, std::min(needed, maxCtas));
 }
 
 cudaError_t getCopyKernel(CUfunction* function)

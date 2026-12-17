@@ -389,11 +389,11 @@ protected:
         std::uint64_t const poolBase = exported->regions.at(0).base;
         ctx->onLoadRemoteAgent("gen", receiver.exportBlob());
         auto const deadline = std::chrono::steady_clock::now() + 30s;
-        while (!ctx->peerReady("gen") && std::chrono::steady_clock::now() < deadline)
+        while (ctx->stats().mappedPeers < 1 && std::chrono::steady_clock::now() < deadline)
         {
             std::this_thread::sleep_for(5ms);
         }
-        ASSERT_TRUE(ctx->peerReady("gen")) << "import did not finish";
+        ASSERT_EQ(ctx->stats().mappedPeers, 1U) << "import did not finish";
 
         std::vector<std::uint8_t> host(kSourceBytes, 0);
         std::vector<MemoryDesc> srcs;
@@ -496,11 +496,11 @@ TEST_F(DirectPeerCopyGpuTest, RetiringTheMappingReleasesTheReceiverMemory)
     ASSERT_NE(ctx, nullptr);
     ctx->onLoadRemoteAgent("gen", receiver.exportBlob());
     auto const deadline = std::chrono::steady_clock::now() + 30s;
-    while (!ctx->peerReady("gen") && std::chrono::steady_clock::now() < deadline)
+    while (ctx->stats().mappedPeers < 1 && std::chrono::steady_clock::now() < deadline)
     {
         std::this_thread::sleep_for(5ms);
     }
-    ASSERT_TRUE(ctx->peerReady("gen"));
+    ASSERT_EQ(ctx->stats().mappedPeers, 1U);
     std::uint64_t const poolBytes = decodeExport(receiver.exportBlob())->regions.at(0).size;
     // The receiver frees its pool, but this process still maps it.
     std::uint64_t const freeWhileMapped = receiver.freeBytes(kFree);

@@ -189,7 +189,7 @@ def _wait_until_peers_mapped(transfer_worker: TransferWorker) -> None:
     peers = list(transfer_worker._sender._loaded_remote_agents)
     assert peers, "the context rank loaded no generation rank"
     deadline = time.monotonic() + 60
-    while not all(agent.direct_peer_copy_peer_ready(peer) for peer in peers):
+    while agent.direct_peer_copy_stats()["mapped_peers"] < len(peers):
         assert time.monotonic() < deadline, agent.direct_peer_copy_stats()
         time.sleep(0.01)
 
