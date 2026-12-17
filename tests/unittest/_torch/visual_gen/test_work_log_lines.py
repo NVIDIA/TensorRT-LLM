@@ -16,6 +16,7 @@
 
 import datetime
 import json
+import queue
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -23,7 +24,9 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.visual_gen import executor as executor_module
+from tensorrt_llm._torch.visual_gen.batching import BatchInfo
 from tensorrt_llm._torch.visual_gen.executor import DiffusionExecutor, DiffusionRequest
+from tensorrt_llm._torch.visual_gen.output import PipelineOutput
 from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
 from tensorrt_llm._torch.visual_gen.profiler import VisualGenProfiler
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -137,6 +140,7 @@ def test_denoise_line_names_the_request_its_parameters_and_steps(loops, complete
         "completed": completed,
         "total": total,
         "loops": len(loops),
+        "from_output": False,
     }
     # The prompt never reaches the line.
     assert "a prompt" not in info.call_args_list[0].args[0]
@@ -156,6 +160,97 @@ def test_denoise_line_per_request_of_a_batch():
     # Each request logs the seed its noise came from, not the merged call's first seed.
     lines = _lines(info, "visual_gen_denoise: ")
     assert [(line["request_id"], line["seed"]) for line in lines] == [(3, 1), (4, 9)]
+
+
+class _RunPipeline(_Pipeline):
+    """Runs a request like Wan I2V: 16 frames asked for come back as 17, at its own 16 FPS."""
+
+    default_generation_params = {}
+    extra_param_specs = {}
+    _warmed_up_shapes = set()
+
+    def __init__(self, fail=False):
+        super().__init__(torch.bfloat16)
+        self.fail = fail
+
+    def prepare_request(self, req):
+        pass
+
+    def request_warmup_cache_key(self, req):
+        return (None,)
+
+    def run_inference(self, req):
+        self.denoise_progress.append([3, 3])
+        if self.fail:
+            raise RuntimeError("decode failed")
+        batch = sum(req.batch_info.sample_counts) if req.batch_info else 1
+        return PipelineOutput(
+            video=torch.zeros(batch, 17, 48, 64, 3, dtype=torch.uint8), frame_rate=16.0
+        )
+
+    def classify_request_failure(self, exc):
+        return None
+
+
+def _run(pipeline, request):
+    executor = _executor(VisualGenArgs(), pipeline)
+    executor.rank = 0
+    executor.device_id = 0
+    executor.in_client_process = True
+    executor.response_queue = queue.Queue()
+    executor.memory_monitor = SimpleNamespace(report_error=lambda exc: None)
+    with patch.object(executor_module.logger, "info") as info:
+        executor._run_request(request)
+    responses = []
+    while not executor.response_queue.empty():
+        response = executor.response_queue.get_nowait()
+        if response.output is not None:
+            response.output.to_tensor()  # takes the handed-off media back
+        responses.append(response)
+    assert executor._output_media is None and pipeline.denoise_progress is None
+    return _lines(info, "visual_gen_denoise: "), responses
+
+
+_ASKED = dict(width=32, height=32, num_frames=16, frame_rate=24.0, num_inference_steps=3)
+
+
+@pytest.mark.parametrize("merged", [False, True], ids=["single", "merged_batch"])
+def test_denoise_line_records_the_media_each_request_got_back(merged):
+    """The line gives the size, frames and FPS of the output, not the ones the request asked
+    for, for every request of a merged call."""
+    request = DiffusionRequest(
+        request_id=3,
+        prompt=["a", "b"] if merged else ["a"],
+        params=VisualGenParams(seed=1, **_ASKED),
+        batch_info=BatchInfo(request_ids=(3, 4), sample_counts=(1, 1), seeds=(1, 9))
+        if merged
+        else None,
+    )
+    lines, responses = _run(_RunPipeline(), request)
+    expected_ids = [(3, 1), (4, 9)] if merged else [(3, 1)]
+    assert [(line["request_id"], line["seed"]) for line in lines] == expected_ids
+    for line in lines:
+        assert (line["width"], line["height"], line["num_frames"], line["fps"]) == (
+            64,
+            48,
+            17,
+            16.0,
+        )
+        assert line["from_output"] is True
+        assert (line["completed"], line["total"], line["loops"]) == (3, 3, 1)
+    # The record is read before the handoff and leaves the media the client gets as it was.
+    assert [tuple(r.output.video.shape) for r in responses] == [(1, 17, 48, 64, 3)] * len(lines)
+
+
+def test_denoise_line_after_a_failure_gives_the_requested_values():
+    request = DiffusionRequest(request_id=5, prompt=["a"], params=VisualGenParams(seed=2, **_ASKED))
+    lines, responses = _run(_RunPipeline(fail=True), request)
+    [line] = lines
+    assert (line["width"], line["height"], line["num_frames"], line["fps"]) == (32, 32, 16, 24.0)
+    assert line["from_output"] is False
+    assert (line["completed"], line["total"]) == (3, 3)
+    [response] = responses
+    assert response.error_msg == "decode failed"
 
 
 def test_request_line_maps_the_job_to_its_engine_request():

@@ -135,7 +135,7 @@ The asynchronous `/v1/videos` job advances through `GET /v1/videos/{id}`: `queue
 
 `response_format="path"` returns the generated file's server-side path (under `TRTLLM_MEDIA_STORAGE_PATH`) for co-located clients, enabled by default. Set `TRTLLM_MEDIA_DISABLE_PATH_RESPONSE=1` to reject such requests with HTTP 400; a VisualGen server refuses to start if the variable holds any value other than `0`, `1` or empty. The former name `TRTLLM_DISALLOW_LOCAL_MEDIA_PATH` is no longer read: a VisualGen server started with it set to a value other than `0` or empty refuses to start and names the new variable. A reference sent with `format="path"` is the other direction, the server reading a file: it is read only when the server is started with `TRTLLM_MEDIA_ALLOWED_INPUT_DIR=<directory>` and the file is a regular file inside that directory, the same policy `/v1/chat/completions` applies to local media URLs. See the [serve examples](https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/visual_gen/serve) for the full `response_format` reference.
 
-`video_encoding_config` sets libx264 for every MP4 the server encodes: `x264_preset` (`ultrafast` to `placebo`, default `medium`) and `x264_crf`, the constant rate factor (an integer from 0, lossless, to 51; default 23).
+MP4 output needs an `ffmpeg` with the libx264 encoder on the server's `PATH`; check that your runtime has one. `video_encoding_config` sets the libx264 preset (default `medium`) and constant rate factor (`x264_crf`, 0 to 51, default 23) of the MP4s the server encodes:
 
 ```yaml
 video_encoding_config:
@@ -143,9 +143,16 @@ video_encoding_config:
   x264_crf: 18
 ```
 
-A video request can override either setting for its own MP4 with `x264_preset` and `x264_crf`; a field it leaves out keeps the server's value. The settings apply to the MP4s that VisualGen outputs save. A direct call to `save_video` in `tensorrt_llm.media.encoding` uses `medium` and CRF 23. A request that sets them for an output that is not an MP4 (`avi`, a tensor format, or `auto` on a server without ffmpeg) is rejected with HTTP 400.
+A video request can override either setting for its own MP4 with `x264_preset` and `x264_crf`. A request that sets them for an output that is not an MP4 is rejected with HTTP 400.
 
-The server log records the work it did as JSON lines, so a run can be checked against its configuration without the prompts: `visual_gen_args:` (selected resolved settings, including the MP4 encoder settings, once at startup; it leaves out the model location and the LoRA adapter settings except whether one is enabled; it shows each free-form dict or list, such as `pipeline_config`, only as its number of entries, and other free-form text as `<hidden>`), `visual_gen_engine:` (what the loaded pipeline runs with, including the transformers' parameter dtypes and the quantization that each transformer runs with, also when only the checkpoint declares it, once from rank 0), `visual_gen_request:` (the engine request id of each `/v1/videos` job) and `visual_gen_denoise:` (each request's resolved size, frame count, frame rate, step count and seed, and the denoise steps it completed, from rank 0).
+`TRTLLM_VIDEO_ENCODING_X264_PRESET` is no longer read: move its value to `video_encoding_config.x264_preset`. A direct call to `save_video` in `tensorrt_llm.media.encoding` has no preset argument and uses `medium` and CRF 23.
+
+The server logs its work as JSON lines, without prompts or model paths:
+
+- `visual_gen_args:` the resolved settings, once at startup;
+- `visual_gen_engine:` what the loaded pipeline runs with, including parameter dtypes and quantization;
+- `visual_gen_request:` the engine request id of each `/v1/videos` job;
+- `visual_gen_denoise:` per request, the size, frame count and frame rate of its output (`from_output`; the requested values after a failure), its step count and seed, and the denoise steps it completed.
 
 ### Reference Inputs
 

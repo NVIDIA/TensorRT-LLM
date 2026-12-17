@@ -405,6 +405,28 @@ def visual_gen_args_log_record(args: VisualGenArgs) -> Dict[str, Any]:
     return record
 
 
+def _output_media_record(output: PipelineOutput) -> Dict[str, Any]:
+    """The size, frame count and frame rate of the media one request gets back.
+
+    A pipeline can change what a request asked for (Wan I2V rounds the frame count and sets
+    its own frame rate), so the denoise line reads them from the output.
+    """
+    video = output.video
+    if isinstance(video, torch.Tensor) and video.dim() == 5:
+        _, num_frames, height, width, _ = video.shape
+        return {
+            "width": width,
+            "height": height,
+            "num_frames": num_frames,
+            "fps": output.frame_rate,
+        }
+    image = output.image
+    if isinstance(image, torch.Tensor) and image.dim() == 4:
+        _, height, width, _ = image.shape
+        return {"width": width, "height": height}
+    return {}
+
+
 def _detect_external_launch() -> Optional[Tuple[int, int, int, str, int]]:
     """Detect whether the process was launched by an external distributed launcher.
 
@@ -565,6 +587,10 @@ class DiffusionResponse:
 
 class DiffusionExecutor:
     """Execution engine for diffusion models running in worker processes."""
+
+    # Rank 0: what each request of the current pipeline call got back, by request id, for its
+    # denoise line. None outside a request.
+    _output_media: Optional[Dict[int, Dict[str, Any]]] = None
 
     def __init__(
         self,
@@ -782,13 +808,19 @@ class DiffusionExecutor:
                     f"Dynamic batch: requests={req.batch_info.request_ids}, "
                     f"images={sum(req.batch_info.sample_counts)}"
                 )
-            self.pipeline.denoise_progress = []
-            try:
-                self.process_request(req)
-            finally:
-                if self.rank == 0:
-                    self._log_denoise(req)
-                self.pipeline.denoise_progress = None
+            self._run_request(req)
+
+    def _run_request(self, req: DiffusionRequest) -> None:
+        """Run one pipeline call, then log what it did for each of its requests."""
+        self.pipeline.denoise_progress = []
+        self._output_media = {}
+        try:
+            self.process_request(req)
+        finally:
+            if self.rank == 0:
+                self._log_denoise(req)
+            self.pipeline.denoise_progress = None
+            self._output_media = None
 
     def _log_engine(self) -> None:
         """One ``visual_gen_engine`` line: the settings the loaded pipeline runs with.
@@ -839,31 +871,43 @@ class DiffusionExecutor:
 
     def _log_denoise(self, req: DiffusionRequest) -> None:
         """One ``visual_gen_denoise`` line per request: the parameters it ran with and the
-        denoise steps it completed, keyed by the id the server logged for its job."""
+        denoise steps it completed, keyed by the id the server logged for its job.
+
+        Size, frame count and frame rate come from the request's output when it has one
+        (``from_output``), so they match the media the client receives; otherwise, as after a
+        failure, they are the request's values after defaults.
+        """
         params = req.params
         loops = self.pipeline.denoise_progress or []
-        record = {
+        requested = {
             "width": params.width,
             "height": params.height,
             "num_frames": params.num_frames,
             "fps": params.frame_rate,
+        }
+        steps = {
             "num_inference_steps": params.num_inference_steps,
             "completed": sum(completed for completed, _ in loops),
             "total": sum(total for _, total in loops),
             "loops": len(loops),
         }
+        output_media = self._output_media or {}
         # A merged batch runs the first request's params, but each request keeps its own seed.
         if req.batch_info:
             seeds = zip(req.batch_info.request_ids, req.batch_info.seeds, strict=True)
         else:
             seeds = ((req.request_id, params.seed),)
         for request_id, seed in seeds:
-            logger.info(
-                "visual_gen_denoise: "
-                + json.dumps(
-                    {"request_id": request_id, "seed": seed, **record}, default=str, sort_keys=True
-                )
-            )
+            media = output_media.get(request_id, {})
+            record = {
+                "request_id": request_id,
+                "seed": seed,
+                **requested,
+                **media,
+                "from_output": bool(media),
+                **steps,
+            }
+            logger.info("visual_gen_denoise: " + json.dumps(record, default=str, sort_keys=True))
 
     def _merge_defaults(self, req: DiffusionRequest):
         """Fill ``None`` fields in *req.params* with pipeline-specific defaults.
@@ -946,6 +990,9 @@ class DiffusionExecutor:
                 # CUDA IPC handles are invalid within the producing process, so
                 # a same-process client takes the media via in-process handoff.
                 for request_id, request_output in zip(request_ids, outputs, strict=True):
+                    if self._output_media is not None:
+                        # Before the handoff, which can replace the tensors with handles.
+                        self._output_media[request_id] = _output_media_record(request_output)
                     try:
                         request_output.to_handle(local=self.in_client_process)
                     except Exception as e:

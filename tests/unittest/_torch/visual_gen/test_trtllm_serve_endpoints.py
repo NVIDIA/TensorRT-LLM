@@ -21,6 +21,7 @@ import base64
 import gc
 import json
 import os
+import subprocess
 import tempfile
 import threading
 import time
@@ -42,6 +43,7 @@ from pydantic import ValidationError
 from test_common.interface_checks import mock_target
 
 from tensorrt_llm._utils import AdjustedSteadyClock
+from tensorrt_llm.media import encoding as media_encoding
 from tensorrt_llm.serve.openai_protocol import ImageGenerationRequest, VideoJob
 from tensorrt_llm.serve.openai_server import OpenAIServer, _normalize_image_output
 from tensorrt_llm.serve.visual_gen_metrics import SERVER_TIMING_HEADER
@@ -57,6 +59,22 @@ if TYPE_CHECKING:
     from tensorrt_llm.serve.openai_protocol import ImageEditRequest, VideoGenerationRequest
 
 pytestmark = pytest.mark.cpu_only
+
+# The real encoder entry points, taken before the autouse fixture replaces them, for the one
+# test that encodes an MP4.
+_REAL_SAVE_ENCODED_VIDEO = media_encoding._save_encoded_video
+_REAL_CHECK_FFMPEG_AVAILABLE = media_encoding._check_ffmpeg_available
+
+
+def _ffmpeg_with_libx264() -> Optional[str]:
+    """The path of an ffmpeg that has the libx264 encoder, or None."""
+    if not _REAL_CHECK_FFMPEG_AVAILABLE():
+        return None
+    ffmpeg = media_encoding._get_ffmpeg_path()
+    encoders = subprocess.run(
+        [ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True, check=False
+    )
+    return ffmpeg if "libx264" in encoders.stdout else None
 
 
 # ---------------------------------------------------------------------------
@@ -3488,6 +3506,77 @@ class TestVideoRequestX264:
         assert [(c["format"], c["x264_preset"], c["x264_crf"]) for c in saves] == [
             ("mp4", "veryfast", 30)
         ]
+
+    @pytest.mark.threadleak(enabled=False)  # offloaded encode uses a worker thread
+    @pytest.mark.asyncio
+    async def test_async_route_encodes_an_mp4_with_the_request_settings(self, tmp_path):
+        """A real encode: the request's preset and CRF reach ffmpeg, and the downloaded MP4
+        decodes to the frames the pipeline returned."""
+        ffmpeg = _ffmpeg_with_libx264()
+        if ffmpeg is None:
+            pytest.skip("needs ffmpeg with the libx264 encoder")
+        num_frames, height, width = 6, 32, 48
+        levels = [16 + 32 * i for i in range(num_frames)]
+        video = torch.stack(
+            [torch.full((height, width, 3), level, dtype=torch.uint8) for level in levels]
+        )
+        os.environ["TRTLLM_MEDIA_STORAGE_PATH"] = str(tmp_path)
+        client = _create_async_client(MockVisualGen(video_output=video))
+        try:
+            with (
+                patch.object(media_encoding, "_save_encoded_video", _REAL_SAVE_ENCODED_VIDEO),
+                patch.object(
+                    media_encoding, "_check_ffmpeg_available", _REAL_CHECK_FFMPEG_AVAILABLE
+                ),
+                patch.object(media_encoding.subprocess, "Popen", wraps=subprocess.Popen) as popen,
+            ):
+                resp = await client.post(
+                    "/v1/videos",
+                    json=self._body(
+                        size=f"{width}x{height}", format="mp4", x264_preset="ultrafast", x264_crf=0
+                    ),
+                    headers={"content-type": "application/json"},
+                )
+                assert resp.status_code == 202, resp.text
+                video_id = resp.json()["id"]
+                assert (
+                    await _adrive_job_to_completion(client, video_id, timeout=60.0) == "completed"
+                )
+                content = await client.get(f"/v1/videos/{video_id}/content")
+        finally:
+            await client.aclose()
+            os.environ.pop("TRTLLM_MEDIA_STORAGE_PATH", None)
+        assert content.status_code == 200
+        assert content.headers["content-type"] == "video/mp4"
+
+        [cmd] = [call.args[0] for call in popen.call_args_list if "-crf" in call.args[0]]
+        assert (cmd[cmd.index("-preset") + 1], cmd[cmd.index("-crf") + 1]) == ("ultrafast", "0")
+
+        downloaded = tmp_path / "downloaded.mp4"
+        downloaded.write_bytes(content.content)
+        decoded = subprocess.run(
+            [
+                ffmpeg,
+                "-v",
+                "error",
+                "-i",
+                str(downloaded),
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-",
+            ],
+            capture_output=True,
+            check=True,
+        ).stdout
+        frames = torch.frombuffer(bytearray(decoded), dtype=torch.uint8).reshape(
+            -1, height, width, 3
+        )
+        assert frames.shape[0] == num_frames
+        # CRF 0 is lossless in YUV; the RGB round trip moves a flat level by a step or two.
+        means = frames.float().mean(dim=(1, 2, 3))
+        assert torch.allclose(means, torch.tensor(levels, dtype=torch.float32), atol=2.0)
 
     @staticmethod
     def _multipart(**fields):
