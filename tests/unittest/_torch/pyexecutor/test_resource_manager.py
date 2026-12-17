@@ -1439,6 +1439,46 @@ class TestKVCacheManagerConnectorReporting(unittest.TestCase):
             scheduler.request_reset.assert_not_called()
             manager.impl.remove_sequence.assert_called_once()
 
+    def test_reset_failure_preserves_sampler_and_slot(self) -> None:
+        scheduler = ConnectorAdapterMock()
+        with connector_mpi():
+            connector = KvCacheConnectorManager(ConnectorAdapterMock(),
+                                                scheduler)
+            manager = self._make_manager(connector)
+            request = connector_request(1)
+            self._report_allocation(manager, connector, request)
+            slots = MagicMock()
+            executor = object.__new__(PyExecutor)
+            executor.enable_attention_dp = False
+            executor.kv_connector_manager = connector
+            executor.kv_cache_manager = manager
+            executor.resource_manager = ResourceManager({
+                ResourceManagerType.KV_CACHE_MANAGER:
+                manager,
+                ResourceManagerType.SEQ_SLOT_MANAGER:
+                slots,
+            })
+            executor.sampler = MagicMock()
+            executor.model_engine = executor.draft_model_engine = None
+            executor._disagg_coordinator = MagicMock()
+            executor._prefetched_request_ids = set()
+
+            scheduler.request_reset.side_effect = RuntimeError("reset failed")
+            with self.assertRaisesRegex(RuntimeError, "reset failed"):
+                executor._free_request_resources(request)
+            executor.sampler.release_request.assert_not_called()
+            slots.free_resources.assert_not_called()
+            manager.impl.remove_sequence.assert_not_called()
+            self.assertFalse(request.py_request_resources_released)
+
+            scheduler.request_reset.side_effect = None
+            executor._free_request_resources(request)
+            self.assertEqual(scheduler.request_reset.call_count, 2)
+            executor.sampler.release_request.assert_called_once_with(request)
+            slots.free_resources.assert_called_once_with(request)
+            manager.impl.remove_sequence.assert_called_once()
+            self.assertTrue(request.py_request_resources_released)
+
     def test_a_capacity_only_connector_is_told_of_no_allocation(self):
         """It cannot reach these blocks, so gathering indices is wasted."""
         connector = MagicMock(capacity_only=True)
