@@ -104,6 +104,7 @@ from tensorrt_llm._torch.custom_ops.torch_custom_ops import (
     MXFP8QuantizeRunner,
 )
 from tensorrt_llm._torch.distributed import AllReduce, AllReduceFusionOp, AllReduceParams
+from tensorrt_llm._torch.distributed.ops import mcast_group_supported
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import (
@@ -1781,7 +1782,14 @@ def _mc_allreduce_norm(core, x, x2, residual, norm_w, *, quant=False, prepushed=
     without a workspace or for operands the kernel does not take (the same on every rank). With ``quant`` the normed
     rows are also published, MXFP8-quantized, to ``m3_prequant.SLOT`` for the next MXFP8 projection; ``capture`` =
     (out, fc_norm weight, eps) also writes the layer's Eagle3 capture norm of the updated residual."""
-    workspace = m3_mc_allreduce.get_workspace(core.mapping, x.shape[-1])
+    if not getattr(core, "mc_supported", True):
+        return None
+    workspace = m3_mc_allreduce.get_workspace(
+        core.mapping,
+        x.shape[-1],
+        store=getattr(core, "_mc_workspaces", None),
+        mc_supported=getattr(core, "mc_supported", None),
+    )
     if workspace is None:
         return None
     return m3_mc_allreduce.m3_mc_allreduce_norm(
@@ -2595,6 +2603,8 @@ class MiniMaxM3Tp8ModelingV2(DecoderModel):
         mapping = model_config.mapping
         _pin_allreduce_heuristic(mapping.tp_rank)
         self.mapping = mapping
+        self._mc_workspaces: dict = {}
+        self.mc_supported = mcast_group_supported(mapping, mapping.is_multi_node())
         # Whether the 9..16-row generation router takes the TF32 tensor-core kernel (set by prebuild_kernels).
         self.router_tc_cluster16 = False
         self.vocab_size = cfg.vocab_size
@@ -3463,7 +3473,7 @@ class PrefillTarget:
         """A generic layer boundary: the multicast all-reduce + residual + RMSNorm on the rows it takes (with the
         shared + routed add folded in), else the built-in fused all-reduce."""
         core = self.core
-        if _can_mc(x, folded=x2 is not None):
+        if getattr(core, "mc_supported", True) and _can_mc(x, folded=x2 is not None):
             fused = _mc_allreduce_norm(core, x, x2, residual, norm_w)
             if fused is not None:
                 return fused
@@ -3485,7 +3495,7 @@ class PrefillTarget:
             residual = hidden
             hidden = flashinfer_rmsnorm(hidden, core.w[f"l{i}_in_norm"], core.rms_eps)
         hidden, _ = self._attention(i, position_ids, hidden, step)
-        if _can_mc(hidden):
+        if getattr(core, "mc_supported", True) and _can_mc(hidden):
             fused = _mc_allreduce_norm(core, hidden, None, residual, core.w[f"l{i}_post_norm"])
             hidden, residual = (
                 fused
@@ -3506,7 +3516,11 @@ class PrefillTarget:
                 else _native_allreduce_norm(core, hidden, residual, core.w[f"l{i}_post_norm"])
             )
         if i in core.moe_layers:
-            out, routed = self._moe(i, hidden, return_parts=_can_mc(hidden, folded=True))
+            out, routed = self._moe(
+                i,
+                hidden,
+                return_parts=getattr(core, "mc_supported", True) and _can_mc(hidden, folded=True),
+            )
         else:
             out = self._swiglu_mlp(hidden, f"l{i}_mlp", True, dense=True)
             routed = None
@@ -3706,6 +3720,10 @@ class DecodeTarget:
         if kernels:
             num_tokens = int(input_ids.numel())
             plan = plan_for(num_tokens)
+            if not getattr(self.core, "mc_supported", True):
+                plan = dataclasses.replace(
+                    plan, attn_mc_ar=False, moe_mc_ar=False, qkv_prequant=False
+                )
             if plan.name == "wide":
                 taken("VR-BANDS wide decode step", num_tokens)
             hidden, residual = self._embed(input_ids, num_tokens)
@@ -3773,7 +3791,12 @@ class DecodeTarget:
 
     def _bucket_flags(self, num_tokens: int):
         """(bucket workspace, its 8-CTA call counters) of the boundary all-reduce for ``num_tokens``, or None."""
-        workspace = m3_mc_allreduce.get_workspace(self.core.mapping, self.core.hidden)
+        workspace = m3_mc_allreduce.get_workspace(
+            self.core.mapping,
+            self.core.hidden,
+            store=getattr(self.core, "_mc_workspaces", None),
+            mc_supported=getattr(self.core, "mc_supported", None),
+        )
         workspace = None if workspace is None else m3_mc_allreduce._bucket(workspace, num_tokens)
         flags = None if workspace is None else workspace.flags_for(8)
         return None if flags is None else (workspace, flags)
@@ -3861,7 +3884,12 @@ class DecodeTarget:
                     ("x + x2" if x2 is not None else "x") + (", MXFP8 copy" if quant else ""),
                 )
                 return fused
-            workspace = m3_mc_allreduce.get_workspace(core.mapping, x.shape[-1])
+            workspace = m3_mc_allreduce.get_workspace(
+                core.mapping,
+                x.shape[-1],
+                store=getattr(core, "_mc_workspaces", None),
+                mc_supported=getattr(core, "mc_supported", None),
+            )
             missed(
                 MC_ALLREDUCE.path,
                 x.shape[0],
@@ -4125,7 +4153,7 @@ class DecodeTarget:
         """A generic layer boundary: the multicast all-reduce + residual + RMSNorm on the rows it takes (with the
         shared + routed add folded in), else the built-in fused all-reduce."""
         core = self.core
-        if _can_mc(x, folded=x2 is not None):
+        if getattr(core, "mc_supported", True) and _can_mc(x, folded=x2 is not None):
             fused = _mc_allreduce_norm(core, x, x2, residual, norm_w)
             if fused is not None:
                 return fused
@@ -4143,7 +4171,7 @@ class DecodeTarget:
             residual = hidden
             hidden = flashinfer_rmsnorm(hidden, core.w[f"l{i}_in_norm"], core.rms_eps)
         hidden, _ = self._attention(i, position_ids, hidden, step)
-        if _can_mc(hidden):
+        if getattr(core, "mc_supported", True) and _can_mc(hidden):
             fused = _mc_allreduce_norm(core, hidden, None, residual, core.w[f"l{i}_post_norm"])
             hidden, residual = (
                 fused
@@ -4155,7 +4183,11 @@ class DecodeTarget:
                 core, hidden, residual, core.w[f"l{i}_post_norm"]
             )
         if i in core.moe_layers:
-            out, routed, _, _ = self._moe(i, hidden, return_parts=_can_mc(hidden, folded=True))
+            out, routed, _, _ = self._moe(
+                i,
+                hidden,
+                return_parts=getattr(core, "mc_supported", True) and _can_mc(hidden, folded=True),
+            )
         else:
             out, _ = self._swiglu_mlp(hidden, f"l{i}_mlp", True, dense=True)
             routed = None

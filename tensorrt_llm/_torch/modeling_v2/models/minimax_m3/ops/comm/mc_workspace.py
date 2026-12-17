@@ -28,23 +28,25 @@ class McAllReduceWorkspace:
     max_tokens: int = 8
 
     @classmethod
-    def create(cls, mapping, hidden: int, max_tokens: int = 8) -> "McAllReduceWorkspace":
+    def create(
+        cls, mapping, hidden: int, max_tokens: int = 8, *, comm=None
+    ) -> "McAllReduceWorkspace":
         from tensorrt_llm._torch.distributed.ops import (
+            _borrow_tp_collective_comm,
             _make_mnnvl_mcast_buffer,
             _mnnvl_workspace_all_succeeded,
         )
-        from tensorrt_llm._utils import mpi_comm
 
-        session = mpi_comm()
-        session_group = session.Get_group()
-        group = session_group.Incl(mapping.tp_group)
-        session_group.Free()
-        comm = session.Create_group(group)
-        group.Free()
+        if comm is None:
+            comm = _borrow_tp_collective_comm(mapping)
+            if comm is None:
+                raise RuntimeError(
+                    "McAllReduceWorkspace.create requires a validated full-world MPI communicator "
+                    "or matching TP ProcessGroup"
+                )
         words = 4 * max_tokens * mapping.tp_size * (hidden // 2)  # two exchange sets of two halves
         ok = not torch.cuda.is_current_stream_capturing()
         if not _mnnvl_workspace_all_succeeded(comm, ok):
-            comm.Free()
             raise RuntimeError(
                 "McAllReduceWorkspace.create must run outside CUDA-graph capture on every rank"
             )

@@ -12,12 +12,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import functools
 import math
 import os
 import platform
 import threading
 import typing
-from typing import Dict, List, Optional, Protocol, Tuple, TypedDict, Union
+from typing import Any, Dict, List, Optional, Protocol, Tuple, TypedDict, Union
 
 import torch
 from torch import nn
@@ -221,20 +222,60 @@ def _initialize_allreduce_mnnvl_protocol(workspace: _MnnvlWorkspace,
         raise local_error
 
 
-def _get_mnnvl_workspace_comm(mapping: Mapping):
-    """Return the TP-group communicator used to set up an MNNVL workspace.
+def _is_valid_tp_group_pg(mapping: Mapping, pg: Any) -> bool:
+    """Whether ``pg`` is a ProcessGroup covering ``mapping.tp_group`` at ``mapping.tp_rank``."""
+    if pg is None:
+        return False
+    has_tp_group = hasattr(mapping, "tp_group")
+    tp_group = tuple(mapping.tp_group) if has_tp_group else ()
+    tp_size = getattr(mapping, "tp_size", len(tp_group))
+    if tp_size <= 0 or pg.size() != tp_size:
+        return False
+    if has_tp_group and len(tp_group) != tp_size:
+        return False
+    if hasattr(pg, "rank") and hasattr(mapping, "tp_rank"):
+        if pg.rank() != mapping.tp_rank:
+            return False
+    if (has_tp_group and isinstance(pg, torch.distributed.ProcessGroup)
+            and torch.distributed.is_initialized()):
+        if tuple(torch.distributed.get_process_group_ranks(pg)) != tp_group:
+            return False
+    return True
 
-    Under MPI this is a fresh split of the session communicator keyed on TP rank. Under a non-MPI
+
+def _get_mnnvl_workspace_comm(mapping: Mapping):
+    """Return a TP-group-scoped communicator for MNNVL workspace setup and agreement.
+
+    Under MPI this creates a communicator over ``mapping.tp_group`` via ``Create_group``
+    (collective over that TP group only, never the whole parent communicator). Under a non-MPI
     orchestrator (Ray) there is no MPI communicator, so the TP ProcessGroup from the mapping's
     device mesh plays the same role.
     """
     if mpi_disabled():
         pg = mapping.tp_group_pg
         assert pg is not None, "TP ProcessGroup not initialised"
+        if not _is_valid_tp_group_pg(mapping, pg):
+            raise RuntimeError(
+                f"TP ProcessGroup (size={pg.size()}) does not match mapping TP group "
+                f"{list(getattr(mapping, 'tp_group', ()))}")
         return pg
-    return mpi_comm().Split(
-        int(mapping.pp_rank * mapping.cp_size + mapping.cp_rank),
-        mapping.tp_rank)
+    session = mpi_comm()
+    tp_group = list(mapping.tp_group)
+    session_size = session.Get_size()
+    if (not tp_group or session_size < len(tp_group) or min(tp_group) < 0
+            or max(tp_group) >= session_size):
+        raise RuntimeError(
+            f"MPI communicator size ({session_size}) cannot form TP group {tp_group}"
+        )
+    session_group = session.Get_group()
+    try:
+        group = session_group.Incl(tp_group)
+    finally:
+        session_group.Free()
+    try:
+        return session.Create_group(group)
+    finally:
+        group.Free()
 
 
 def _mnnvl_device_index(mapping: Mapping) -> int:
@@ -251,6 +292,170 @@ def use_mnnvl_fabric_handle(mapping: Mapping) -> bool:
     """Whether MNNVL multicast buffers of ``mapping`` use fabric handles (else POSIX FD IPC)."""
     return (os.environ.get("TRTLLM_FORCE_MNNVL_AR", "0") == "1"
             or mapping.is_multi_node())
+
+
+@functools.lru_cache(maxsize=None)
+def _mcast_device_supported_cached(device_idx: int,
+                                   use_fabric_handle: bool) -> bool:
+    try:
+        from cuda.bindings import driver as cuda
+    except ImportError:
+        from cuda import cuda
+
+    err, = cuda.cuInit(0)
+    if err != cuda.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(f"CUDA Driver API error in cuInit: {repr(err)}")
+    err, cu_dev = cuda.cuDeviceGet(device_idx)
+    if err != cuda.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(f"CUDA Driver API error in cuDeviceGet: {repr(err)}")
+    err, multicast_supported = cuda.cuDeviceGetAttribute(
+        cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED,
+        cu_dev,
+    )
+    if err != cuda.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(
+            "CUDA Driver API error in cuDeviceGetAttribute"
+            f"(CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED): {repr(err)}")
+    if not multicast_supported:
+        return False
+    if use_fabric_handle:
+        err, fabric_supported = cuda.cuDeviceGetAttribute(
+            cuda.CUdevice_attribute.
+            CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED,
+            cu_dev,
+        )
+        if err != cuda.CUresult.CUDA_SUCCESS:
+            raise RuntimeError(
+                "CUDA Driver API error in cuDeviceGetAttribute"
+                f"(CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED): {repr(err)}"
+            )
+        if not fabric_supported:
+            return False
+    return True
+
+
+def mcast_device_supported(device_idx: Optional[int] = None,
+                           use_fabric_handle: bool = False) -> bool:
+    """Whether ``device_idx`` supports CUDA multicast (and fabric handles when requested).
+
+    Mirrors the capability validation in ``McastDeviceMemory::McastDeviceMemory``.
+    Driver errors propagate without poisoning the cache.
+    """
+    if not torch.cuda.is_available():
+        return False
+    resolved_device = (torch.cuda.current_device()
+                       if device_idx is None else int(device_idx))
+    return _mcast_device_supported_cached(resolved_device,
+                                          bool(use_fabric_handle))
+
+
+def _borrow_tp_collective_comm(mapping: Mapping) -> Any:
+    """Return a borrowed TP-group communicator matching ``mapping.tp_group``, or None.
+
+    Borrows ``mapping.tp_group_pg`` under non-MPI or the parent ``mpi_comm()`` when it already
+    covers ``mapping.tp_group`` at ``mapping.tp_rank`` (full-world TP). Never creates an MPI
+    subgroup.
+    """
+    tp_size = getattr(mapping, "tp_size", 1)
+    tp_group = tuple(getattr(mapping, "tp_group", ()))
+    if mpi_disabled():
+        try:
+            pg = mapping.tp_group_pg
+        except (AttributeError, NotImplementedError):
+            pg = None
+        return pg if _is_valid_tp_group_pg(mapping, pg) else None
+    parent = mpi_comm()
+    if (parent is not None and bool(tp_group) and len(tp_group) == tp_size
+            and parent.Get_size() == tp_size
+            and tp_group == tuple(range(tp_size))
+            and hasattr(parent, "Get_rank") and hasattr(parent, "allreduce")
+            and parent.Get_rank() == getattr(mapping, "tp_rank", -1)):
+        return parent
+    return None
+
+
+def _resolve_tp_collective_comm(mapping: Mapping) -> Tuple[Any, bool]:
+    """Return ``(comm, owns_comm)`` for a validated TP-group collective.
+
+    Borrows ``mapping.tp_group_pg`` under non-MPI or the parent ``mpi_comm()`` when it already
+    matches ``mapping.tp_group`` (``owns_comm=False``). Otherwise creates a TP-scoped MPI group
+    communicator that the caller must release via ``comm.Free()`` (``owns_comm=True``).
+    Returns ``(None, False)`` if no valid peer communicator covers ``mapping.tp_group``.
+    """
+    borrowed = _borrow_tp_collective_comm(mapping)
+    if borrowed is not None:
+        return borrowed, False
+    if mpi_disabled():
+        return None, False
+    tp_size = getattr(mapping, "tp_size", 1)
+    tp_group = tuple(getattr(mapping, "tp_group", ()))
+    parent = mpi_comm()
+    parent_valid = (parent is not None and bool(tp_group)
+                    and len(tp_group) == tp_size
+                    and parent.Get_size() >= len(tp_group)
+                    and min(tp_group) >= 0
+                    and max(tp_group) < parent.Get_size())
+    if not parent_valid:
+        return None, False
+    return _get_mnnvl_workspace_comm(mapping), True
+
+
+def _tp_group_agree_or_raise(mapping: Mapping,
+                             local_probe: typing.Callable[[], bool],
+                             error_context: str) -> bool:
+    """Evaluate ``local_probe`` across ``mapping``'s TP group with consistent participation.
+
+    Every rank in the TP group enters the collective whether ``local_probe`` returns True,
+    returns False, or raises an exception. If any rank raised, the failing rank re-raises its
+    original exception and healthy peers raise ``RuntimeError``.
+    """
+    tp_size = getattr(mapping, "tp_size", 1)
+    enable_adp = getattr(mapping, "enable_attention_dp", False)
+    if tp_size <= 1 or enable_adp:
+        return bool(local_probe())
+
+    local_ok = False
+    local_err: Optional[Exception] = None
+    try:
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing(
+        ):
+            raise RuntimeError(
+                f"{error_context} must run outside CUDA-graph capture")
+        local_ok = bool(local_probe())
+    except Exception as exc:
+        local_err = exc
+
+    comm, owns_comm = _resolve_tp_collective_comm(mapping)
+    if comm is None:
+        if local_err is not None:
+            raise local_err
+        return False
+
+    try:
+        size = _mnnvl_workspace_size(comm)
+        vote = -(size + 1) if local_err is not None else (1 if local_ok else 0)
+        total = _mnnvl_workspace_allreduce_int(comm, vote)
+    finally:
+        if owns_comm and hasattr(comm, "Free"):
+            comm.Free()
+
+    if total < 0:
+        if local_err is not None:
+            raise local_err
+        raise RuntimeError(f"{error_context} failed on another TP rank")
+    return total == size
+
+
+def mcast_group_supported(mapping: Mapping,
+                          use_fabric_handle: Optional[bool] = None) -> bool:
+    """Whether every rank in ``mapping``'s TP group supports CUDA multicast."""
+    fabric = (use_mnnvl_fabric_handle(mapping)
+              if use_fabric_handle is None else bool(use_fabric_handle))
+    return _tp_group_agree_or_raise(
+        mapping,
+        lambda: mcast_device_supported(_mnnvl_device_index(mapping), fabric),
+        "mcast_group_supported",
+    )
 
 
 def _make_mnnvl_mcast_buffer(comm, workspace_size_bytes: int, mapping: Mapping,
@@ -282,14 +487,10 @@ def _mnnvl_workspace_size(comm) -> int:
     return comm.size() if mpi_disabled() else comm.Get_size()
 
 
-def _mnnvl_workspace_all_succeeded(comm, local_success: bool) -> bool:
-    """Whether every rank of the workspace communicator reported success.
-
-    Workspace setup either happens on all ranks or on none: a rank that quietly skips MNNVL while
-    its peers went ahead leaves them waiting on a handle exchange that will never complete.
-    """
+def _mnnvl_workspace_allreduce_int(comm, value: int) -> int:
+    """Sum a single host integer across ``comm`` without going through torch.distributed."""
     if mpi_disabled():
-        flag = torch.tensor([1 if local_success else 0], dtype=torch.int32)
+        flag = torch.tensor([int(value)], dtype=torch.int32)
         # Reach the CPU backend directly rather than going through torch.distributed: the public
         # collectives are c10d operators, and workspaces are set up while the model is still under
         # MetaInitMode, which redirects their dispatched at::empty to the meta device and then
@@ -297,8 +498,18 @@ def _mnnvl_workspace_all_succeeded(comm, local_success: bool) -> bool:
         # backend is always there.
         work = comm._get_backend(torch.device("cpu")).allreduce([flag])
         work.wait()
-        return int(flag.item()) == _mnnvl_workspace_size(comm)
-    return comm.allreduce(int(local_success)) == comm.Get_size()
+        return int(flag.item())
+    return int(comm.allreduce(int(value)))
+
+
+def _mnnvl_workspace_all_succeeded(comm, local_success: bool) -> bool:
+    """Whether every rank of the workspace communicator reported success.
+
+    Workspace setup either happens on all ranks or on none: a rank that quietly skips MNNVL while
+    its peers went ahead leaves them waiting on a handle exchange that will never complete.
+    """
+    return (_mnnvl_workspace_allreduce_int(
+        comm, 1 if local_success else 0) == _mnnvl_workspace_size(comm))
 
 
 def get_or_scale_allreduce_mnnvl_workspace(
@@ -1004,7 +1215,9 @@ class MNNVLAllReduce(nn.Module):
     @staticmethod
     def is_mnnvl(mapping: Mapping,
                  dtype: torch.dtype,
-                 explicitly_requested: bool = False) -> bool:
+                 explicitly_requested: bool = False,
+                 require_multicast: bool = True,
+                 local_only: bool = False) -> bool:
         """Whether MNNVL AllReduce can and should be used for this mapping.
 
         Args:
@@ -1012,19 +1225,40 @@ class MNNVLAllReduce(nn.Module):
                 rather than letting AUTO decide. AUTO only opts in when the group spans nodes,
                 where MNNVL is the clear win; an explicit request is honoured on a single node too,
                 as long as the hardware supports it.
+            require_multicast: True for multicast-backed paths (``McastDeviceMemory``); False for
+                unicast peer-memory callers (such as ``PeerBuffers``) that only use fabric handles.
+            local_only: True when the caller performs its own collective agreement over all
+                participating ranks after probing local eligibility.
         """
         from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
 
-        arch = platform.machine().lower()
-        is_on_aarch64 = "aarch64" in arch
         # Add a bypass so that we can run the unittest on single-node
         is_testing = os.environ.get("TLLM_TEST_MNNVL", "0") == "1"
         if is_testing:
             return True
-        supported = (dtype in MNNVLAllReduce.get_supported_dtypes()
-                     and not mapping.has_cp() and MnnvlMemory.supports_mnnvl()
-                     and is_on_aarch64)
-        return supported and (explicitly_requested or mapping.is_multi_node())
+        if (dtype not in MNNVLAllReduce.get_supported_dtypes()
+                or mapping.has_cp()
+                or not (explicitly_requested or mapping.is_multi_node())):
+            return False
+
+        fabric = use_mnnvl_fabric_handle(mapping)
+
+        def _local_eligible() -> bool:
+            if "aarch64" not in platform.machine().lower():
+                return False
+            if not MnnvlMemory.supports_mnnvl():
+                return False
+            if not require_multicast:
+                return True
+            return mcast_device_supported(_mnnvl_device_index(mapping), fabric)
+
+        if not require_multicast or local_only:
+            return _local_eligible()
+        return _tp_group_agree_or_raise(
+            mapping,
+            _local_eligible,
+            "MNNVLAllReduce.is_mnnvl",
+        )
 
     @staticmethod
     def get_required_workspace_size(num_tokens: int, hidden_dim: int,

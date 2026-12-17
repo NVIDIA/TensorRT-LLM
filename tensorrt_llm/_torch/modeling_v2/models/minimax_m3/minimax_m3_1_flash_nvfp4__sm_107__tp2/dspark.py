@@ -28,6 +28,7 @@ import torch
 from torch import nn
 
 from tensorrt_llm._torch.distributed import AllReduce, AllReduceStrategy, allgather
+from tensorrt_llm._torch.distributed.ops import mcast_group_supported, use_mnnvl_fabric_handle
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops import native_swiglu
@@ -303,7 +304,7 @@ def _s9b_count_op(mapping, inner):
     return op
 
 
-def _s9b_mc_op(mapping):
+def _s9b_mc_op(mapping, store=None, mc_supported=None):
     """The fused AR + norm op S9B-MC installs: (normed, residual + reduced) from the multicast all-reduce + norm, or
     None (the stock fused all-reduce runs) for operands it does not take. Shapes and the collectively created workspace
     decide, so every TP rank agrees."""
@@ -315,7 +316,9 @@ def _s9b_mc_op(mapping):
         wide = rows > S9B_MC_BASE_ROWS
         if wide and not _s9b_mc_wide_ready():
             return None
-        workspace = m3_mc_allreduce.get_workspace(mapping, partial.shape[-1])
+        workspace = m3_mc_allreduce.get_workspace(
+            mapping, partial.shape[-1], store=store, mc_supported=mc_supported
+        )
         if workspace is None:
             return None
         try:
@@ -788,6 +791,8 @@ class M3DSparkWorker(TailBookkeepMixin, S4WorkerMixin, DSparkWorker):
     (switches ``TRTLLM_M31_DISABLE_VERIFY_LOGITS_COPY_FUSED`` / ``TRTLLM_M31_DISABLE_VERIFY_LOGITS_ALLGATHER_MC``).
     TAILBK R1 / Z1 (``TailBookkeepMixin``, the TP4 worker's exact overrides; armed by modeling.TAILBK through
     ``spec_metadata.tail_bookkeep``). Everything else is the in-tree path."""
+
+    _mc_supported: bool = False
 
     def _static_arange(self, start: int, end: int) -> torch.Tensor:
         """The in-tree worker's cached arange; under S10 (lean glue) each call counts the S10 work counter (the lean
@@ -1380,6 +1385,8 @@ class M3DSparkWorker(TailBookkeepMixin, S4WorkerMixin, DSparkWorker):
         w = shard.w_shard
         if not rows or w.dtype != torch.bfloat16 or w.shape[0] % 8 != 0:
             return None
+        if not self._mc_supported:
+            return None
         cols = w.shape[0] // 2
         if not _allgather_cast.precompile_f32(mapping, cols, rows, w.device, agree=self._a1_all_ok):
             logger.warning(
@@ -1623,6 +1630,11 @@ class M3DSparkWorker(TailBookkeepMixin, S4WorkerMixin, DSparkWorker):
                 f"({len(missing)} of {len(_WORKER_HOOKS)} missing); the in-tree DSpark worker paths run"
             )
             return None
+        if not hasattr(self, "_mc_workspaces"):
+            self._mc_workspaces: dict = {}
+        self._mc_supported = (
+            mcast_group_supported(self.mapping) if self.mapping is not None else False
+        )
         # S10: the drafter's strided-view glue (bitwise; kill switch TRTLLM_M31_DISABLE_DRAFTER_LEAN_GLUE, read at
         # import).
         k = getattr(getattr(self, "spec_config", None), "max_draft_len", 0) or 0
@@ -1687,13 +1699,28 @@ class M3DSparkWorker(TailBookkeepMixin, S4WorkerMixin, DSparkWorker):
         )
         # S9B-MC: the multicast workspace is the target's (created collectively at its first eager boundary, the
         # warmup forward, before any capture); until it exists the op declines on every rank alike.
+        mc_ar_ok = (
+            self._mc_supported
+            if self.mapping is not None
+            and use_mnnvl_fabric_handle(self.mapping) == self.mapping.is_multi_node()
+            else (
+                mcast_group_supported(self.mapping, self.mapping.is_multi_node())
+                if self.mapping is not None
+                else False
+            )
+        )
         installed = self.enable_fused_ar_norm_op(
             draft_model,
-            _s9b_count_op(self.mapping, _s9b_mc_op(self.mapping) if S9B_MC else None)
+            _s9b_count_op(
+                self.mapping,
+                _s9b_mc_op(self.mapping, self._mc_workspaces, mc_ar_ok)
+                if (S9B_MC and mc_ar_ok)
+                else None,
+            )
             if s9b
             else None,
         )
-        s9b_mc = bool(installed) and S9B_MC
+        s9b_mc = bool(installed) and S9B_MC and mc_ar_ok
         logger.info(
             f"M3.1 DSpark S9B-MC: drafter all-reduce + norm on the multicast kernel (<= {S9B_MC_MAX_ROWS} rows) "
             f"{'on' if s9b_mc else 'off'} on rank {rank}"
@@ -2047,6 +2074,7 @@ class M3DSparkWorker(TailBookkeepMixin, S4WorkerMixin, DSparkWorker):
             return None
         cols = int(getattr(lm_head, "out_features", 0))
         sms = torch.cuda.get_device_properties(lm_head.weight.device).multi_processor_count
+        mc_ok = self._mc_supported
         # Why this rank would not set A1 up (empty: it would). The grid is a function of rows and the SM count:
         # requiring every SM up to the workspace's MAX_GRID makes it a function of rows alone, the same on every rank.
         off = [
@@ -2080,6 +2108,10 @@ class M3DSparkWorker(TailBookkeepMixin, S4WorkerMixin, DSparkWorker):
                 (
                     f"{sms} SMs (fewer than {_allgather_cast.MAX_GRID})",
                     sms < _allgather_cast.MAX_GRID,
+                ),
+                (
+                    "device does not support CUDA multicast",
+                    not mc_ok,
                 ),
             )
             if bad
@@ -2402,6 +2434,7 @@ def build_dspark(
     # construction sets it.
     draft.logits_processor = shell.logits_processor
     worker = M3DSparkWorker(spec, model_config.mapping, use_separate_draft_kv_cache=use_separate)
+    worker._mc_workspaces = shell.model._mc_workspaces
     worker.set_draft_model(draft)
     shell.epilogue.append(draft)
     shell.epilogue.append(worker)

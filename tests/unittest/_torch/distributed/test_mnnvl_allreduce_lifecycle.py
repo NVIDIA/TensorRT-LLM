@@ -111,7 +111,21 @@ class _FakeWorld:
         self.comm = _FakeComm()
         self.split_count = 0
 
-    def Split(self, color: int, key: int) -> _FakeComm:
+    def Get_size(self) -> int:
+        return 1
+
+    def Get_group(self):
+        class _FakeGroup:
+            def Incl(self, ranks):
+                return self
+
+            def Free(self) -> None:
+                return None
+
+        return _FakeGroup()
+
+    def Create_group(self, group) -> _FakeComm:
+        del group
         self.split_count += 1
         return self.comm
 

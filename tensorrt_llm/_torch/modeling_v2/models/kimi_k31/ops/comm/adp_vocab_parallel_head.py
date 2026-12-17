@@ -185,18 +185,36 @@ def _key(mapping: Mapping) -> tuple:
     return (tuple(mapping.tp_group), mapping.tp_rank)
 
 
-def exchange_supported(mapping: Mapping) -> bool:
-    """Whether the exchange kernels can run over this group: 2..32 ranks of SM100 / SM103 GPUs on one NVLink
-    domain whose memory the ranks can map (the engine's MNNVL condition, single node included)."""
+def _local_exchange_supported(mapping: Mapping) -> tuple[Optional[bool], Optional[Exception]]:
+    """Probe local exchange eligibility: ``(bool, None)`` on success/NVML fallback, ``(None, exc)`` on error."""
+    local_err: Optional[Exception] = None
+    local: Optional[bool] = False
     try:
         local = (
             2 <= mapping.tp_size <= _x.MAX_WORLD
             and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
-            and MNNVLAllReduce.is_mnnvl(mapping, torch.bfloat16, explicitly_requested=True)
+            and MNNVLAllReduce.is_mnnvl(
+                mapping, torch.bfloat16, explicitly_requested=True, local_only=True
+            )
         )
     except pynvml.NVMLError:
         local = False
-    return all(MnnvlMemory.get_comm(mapping).allgather(local))
+    except Exception as exc:
+        local = None
+        local_err = exc
+    return local, local_err
+
+
+def exchange_supported(mapping: Mapping) -> bool:
+    """Whether the exchange kernels can run over this group: 2..32 ranks of SM100 / SM103 GPUs on one NVLink
+    domain whose memory the ranks can map (the engine's MNNVL condition, single node included)."""
+    local, local_err = _local_exchange_supported(mapping)
+    gathered = MnnvlMemory.get_comm(mapping).allgather(local)
+    if any(v is None for v in gathered):
+        if local_err is not None:
+            raise local_err
+        raise RuntimeError("adp_vocab_parallel_head.exchange_supported failed on another rank")
+    return all(gathered)
 
 
 def reserve_tray_exchange(
@@ -218,12 +236,22 @@ def reserve_tray_exchange(
     world = mapping.tp_size
     if comm.Get_size() != world:
         return None
-    local_ok = (
-        bool(enabled)
-        and torch.cuda.is_available()
-        and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
-    )
-    info = comm.allgather((socket.gethostname(), int(mapping.local_rank), bool(local_ok)))
+    local_err: Optional[Exception] = None
+    local_ok: Optional[bool] = False
+    try:
+        local_ok = (
+            bool(enabled)
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
+        )
+    except Exception as exc:
+        local_ok = None
+        local_err = exc
+    info = comm.allgather((socket.gethostname(), int(mapping.local_rank), local_ok))
+    if any(ok is None for _, _, ok in info):
+        if local_err is not None:
+            raise local_err
+        raise RuntimeError("adp_vocab_parallel_head.reserve_tray_exchange failed on another rank")
     if not all(ok for _, _, ok in info):
         return None
     num_trays = world // 4
@@ -233,13 +261,23 @@ def reserve_tray_exchange(
         lrs = [lr for _, lr, _ in group_info]
         if len(hosts) != 1 or lrs != [0, 1, 2, 3]:
             return None
+
+    def _parent_exchange_supported(sub_mapping: Mapping) -> bool:
+        local, local_err = _local_exchange_supported(sub_mapping)
+        gathered = comm.allgather(local)
+        if any(v is None for v in gathered):
+            if local_err is not None:
+                raise local_err
+            raise RuntimeError("adp_vocab_parallel_head.exchange_supported failed on another rank")
+        return all(gathered)
+
     # Prefer 8-way two-tray NVLink sharding on DEP40 and 16-way on DEP16/DEP32
     # when MNNVL supports it, falling back to 4-way tray sharding.
     if world == 40:
         head_group = Mapping(
             world_size=world, rank=mapping.rank, gpus_per_node=4, tp_size=8, pp_size=5
         )
-        if all(comm.allgather(exchange_supported(head_group))):
+        if _parent_exchange_supported(head_group):
             reserve_exchange(head_group, max_rows)
             return head_group
     if world in (16, 32):
@@ -250,7 +288,7 @@ def reserve_tray_exchange(
             tp_size=16,
             pp_size=world // 16,
         )
-        if all(comm.allgather(exchange_supported(group16))):
+        if _parent_exchange_supported(group16):
             reserve_exchange(group16, max_rows)
             return group16
     tray_mapping = Mapping(
@@ -260,7 +298,7 @@ def reserve_tray_exchange(
         tp_size=4,
         pp_size=num_trays,
     )
-    if not all(comm.allgather(exchange_supported(tray_mapping))):
+    if not _parent_exchange_supported(tray_mapping):
         return None
     ws = reserve_exchange(tray_mapping, max_rows)
     if world == 28:
