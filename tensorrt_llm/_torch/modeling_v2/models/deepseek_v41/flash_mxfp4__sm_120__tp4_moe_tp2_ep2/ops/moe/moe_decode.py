@@ -207,12 +207,12 @@ class Dsv4FusedRouterSm12xMoe(OpWrapper):
 
         m, hidden = x.shape
         local, inter = w31.shape[0], w31.shape[1] // 2
-        buf, q1, sf1, out = out_buffers(m, 6, local, inter, hidden, x.device)
+        zeroed, q1, sf1, out = out_buffers(m, 6, local, inter, hidden, x.device)
         ws = routed_scratch(x.device)
         r = route_buffers(x, 6, local, route_memory(x.device, local, hidden))
         ids, weights, _ = native_ops.dsv4_fused_router_route(
             x, gate_weight, gate_bias, ws["router_counter"], route_scale, slot_start, local, r.offsets, r.token_map,
-            r.token_weights, r.dst_rows, r.scale_dst_rows, r.q_out, r.scale_out, buf,
+            r.token_weights, r.dst_rows, r.scale_dst_rows, r.q_out, r.scale_out, zeroed,
         )  # fmt: skip
         route = (r.offsets, r.token_map, r.token_weights, r.q_out, r.scale_out)
         run_fc12(

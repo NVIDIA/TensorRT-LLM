@@ -14,6 +14,7 @@ MoE backend / load balancer / combine format it does not run, CSA2 options that 
 the Engram ring, LoRA, and image input with the encoder on.
 """
 
+import importlib
 import tempfile
 
 import pytest
@@ -195,11 +196,31 @@ def _sm120_config(overrides=None, composite=False):
     return _config({**_SM120_FIELDS, **(overrides or {})}, composite=composite)
 
 
+def _sm120_missing():
+    """None when this build carries the sm120 target's native library, else the loader's reason (a build that
+    omitted the target: routing imports it, so its cases cannot run). A broken library still raises."""
+    from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+
+    try:
+        importlib.import_module(
+            "tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2"
+        )
+    except NoTarget as error:
+        return str(error)
+    return None
+
+
+_SM120_MISSING = _sm120_missing()
+
+
 def _sm120(id, refuse=None, *, model=None, pretrained=_sm120_config, **kw):
-    """A case on the sm120 target's deployment: RTX PRO 6000, the native release's MXFP4 experts."""
-    return _case(id, "sm120", refuse, sm=_SM120, mnnvl=False, pretrained=pretrained,
+    """A case on the sm120 target's deployment: RTX PRO 6000, the native release's MXFP4 experts. Skipped on a build
+    without the target."""
+    case = _case(id, "sm120", refuse, sm=_SM120, mnnvl=False, pretrained=pretrained,
                  model={"quant_config_dict": _experts(QuantAlgo.W4A8_MXFP4_MXFP8, group_size=32), **(model or {})},
                  **kw)  # fmt: skip
+    skip = pytest.mark.skipif(_SM120_MISSING is not None, reason=_SM120_MISSING or "")
+    return pytest.param(*case.values, id=case.id, marks=skip)
 
 
 def _sm120_vision_config():

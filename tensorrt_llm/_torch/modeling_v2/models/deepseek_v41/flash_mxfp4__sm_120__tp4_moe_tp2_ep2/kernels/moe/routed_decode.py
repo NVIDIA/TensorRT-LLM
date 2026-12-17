@@ -896,11 +896,20 @@ def make_args(
 #     fc1 epilogue (fence.proxy.async.shared::cta first).
 #   * Counters are reset in-kernel, no memset node: the CTA that draws the last claim resets the
 #     claim counter, and the last of an expert's fc2 loaders to finish its acquires (both loaders
-#     of each of its fc2 tiles count in) resets that expert's.
+#     of each of its fc2 tiles count in, acq_rel) resets that expert's.
+#   * q1 / sf1 keep a gap of Q1_GAP rows after each expert's rows (expert e's rows start Q1_GAP * e
+#     rows later than in the route): an fc2 tile's 32-row TMA copies of q1 and of its scales then
+#     read only rows of its own expert, which no other CTA writes during the copy. Rows past the
+#     expert's last row (q1: whatever the buffer held, sf1: zero-filled) reach only accumulator rows
+#     that the scatter skips (`store_wg_scatter_valid`).
 
 
 PHASE2_BIT = 24
 PREFETCH_BIT = 25
+FC2_TILE_M = (
+    32  # fc2's tile rows (`cute_dsl_sm12x_fc12_fused_mxfp8_mxfp4` asserts its 32 x 128 tile)
+)
+Q1_GAP = FC2_TILE_M - 1  # q1 / sf1 rows left free after each expert's rows
 TRANS_BAR_ID = 5
 # The control words (``make_sync_workspace``), int32, all 0 between launches:
 #   [0]                                  the work-claim counter
@@ -1061,13 +1070,18 @@ def acquire_cols(
 def release_reads(sync_base: Int64, kbase: Int64, group, loads, nnb):
     """Whole warp, after its fc2 loader's last acquire on expert `group`: count this loader in; the last of the
     expert's `loads` loaders (activation and weight loader of each of its fc2 tiles) puts the expert's column
-    counters [kbase, kbase + nnb) and its read counter back to 0, after every loader that polls them is done."""
+    counters [kbase, kbase + nnb) and its read counter back to 0, after every loader that polls them is done.
+    Ordering: each loader's polls (its lanes' ld.acquire, then the warp barrier that ends `acquire_cols`) come
+    before its acq_rel arrival; the last arrival reads from all of them, and the warp barrier after it orders the
+    resetting lanes' stores after that arrival."""
     lane = cute.arch.lane_idx()
     raddr = sync_base + Int64(READ_BASE + group) * Int64(4)
     rd = Int32(0)
+    cute.arch.sync_warp()
     if lane == Int32(0):
-        rd = atom_add_relaxed_i32(raddr, Int32(1))
+        rd = atom_add_acqrel_i32(raddr, Int32(1))
     rd = cute.arch.shuffle_sync(rd, Int32(0))
+    cute.arch.sync_warp()
     if rd == loads - Int32(1):
         if lane < nnb:
             st_i32(kbase + Int64(lane) * Int64(4), Int32(0))
@@ -1158,6 +1172,84 @@ def load_a_sfa_kacq(
 
 
 # --------------------------------------------------------------------- work tile + pipe
+def q1_rows(tile):
+    """`tile` with its row range moved into q1 / sf1, where expert e's rows start Q1_GAP * e rows later."""
+    shift = tile.group * Int32(Q1_GAP)
+    return FusedWorkTile(
+        tile.m_block,
+        tile.n_block,
+        tile.group,
+        tile.m_offset + shift,
+        tile.m_boundary + shift,
+        tile.valid,
+        tile.unit,
+    )
+
+
+@cute.jit
+def stage_scatter_meta_valid(sTok, sWt, gTok, gWt, m_base, m_valid, tidx, bm):
+    """FlashInfer's stage_scatter_meta, but an invalid slot gets token -1 (skipped) instead of the last valid
+    token with weight 0: 0 * a non-finite accumulator would still add NaN to that token."""
+    i32 = cutlass.Int32
+    assert bm & (bm - 1) == 0, f"bm={bm} is not a power of two, so the mask below is not a modulo"
+    slot = tidx & (bm - 1)
+    tok = i32(-1)
+    wt = cutlass.Float32(0.0)
+    if slot < m_valid:
+        tok = gTok[m_base + slot]
+        wt = gWt[m_base + slot]
+    sTok[slot] = tok
+    sWt[slot] = wt
+
+
+@cute.jit
+def smem_to_gmem_scatter_valid(thr_s2r, sC, sTok, sWt, gOut, tile_mn, n_base, hidden):
+    """FlashInfer's smem_to_gmem_scatter, skipping the rows of invalid slots (token -1)."""
+    bm, bn = tile_mn
+    f32 = cutlass.Float32
+    tDsC = thr_s2r.partition_S(sC)
+    tDcD = thr_s2r.partition_S(cute.make_identity_tensor((bm, bn)))
+    m_iters, n_iters = cute.size(tDsC, mode=[1]), cute.size(tDsC, mode=[2])
+    for mi in cutlass.range_constexpr(m_iters):
+        local = tDcD[0, mi, 0][0]
+        tok32 = sTok[local]
+        tok = tok32.to(cutlass.Int64)
+        w = sWt[local].to(f32)
+        if tok32 >= cutlass.Int32(0):
+            for ni in cutlass.range_constexpr(n_iters):
+                src = tDsC[None, mi, ni]
+                reg = cute.make_fragment_like(src)
+                cute.autovec_copy(src, reg)
+                col = n_base + tDcD[0, mi, ni][1]
+                base = tok * hidden.to(cutlass.Int64) + col.to(cutlass.Int64)
+                v0, v1 = w * reg[0].to(f32), w * reg[1].to(f32)
+                v2, v3 = w * reg[2].to(f32), w * reg[3].to(f32)
+                v4, v5 = w * reg[4].to(f32), w * reg[5].to(f32)
+                v6, v7 = w * reg[6].to(f32), w * reg[7].to(f32)
+                moe_epilogue.emit_scatter(gOut, base, v0, v1, v2, v3, v4, v5, v6, v7)
+
+
+@cute.jit
+def store_wg_scatter_valid(
+    acc, thr_r2s, thr_s2r, sC, sTok, sWt, gTok, gWt, gOut, tile, tile_mn, hidden, out_dtype, epi_empty, epi_bar_id,
+    mma_threads, tidx,
+):  # fmt: skip
+    """FlashInfer's store_wg_scatter with the two functions above: the rows of a tile past its expert's last row
+    (read from the expert's q1 gap) never reach the output."""
+    bm, bn = tile_mn
+    i32 = cutlass.Int32
+    cute.arch.barrier(barrier_id=epi_bar_id, number_of_threads=mma_threads)
+    moe_epilogue.rmem_to_smem(moe_epilogue.convert_acc(acc, out_dtype), thr_r2s, sC)
+    m_base = tile.m_offset + tile.m_block * bm
+    stage_scatter_meta_valid(
+        sTok, sWt, gTok, gWt, m_base, min(max(tile.m_boundary - m_base, i32(0)), i32(bm)), tidx, bm
+    )
+    cute.arch.barrier(barrier_id=epi_bar_id, number_of_threads=mma_threads)
+    smem_to_gmem_scatter_valid(thr_s2r, sC, sTok, sWt, gOut, (bm, bn), tile.n_block * bn, hidden)
+    cute.arch.barrier(barrier_id=epi_bar_id, number_of_threads=mma_threads)
+    cute.arch.mbarrier_arrive(epi_empty)
+
+
 class FusedWorkTile:
     FIELDS = 7
     VALID = 5
@@ -1871,7 +1963,7 @@ class CuteDslSm120MoeMxfp8Mxfp4Fc12Fused:
                         sA2,
                         sSFA2,
                         c2.TILE,
-                        tile,
+                        q1_rows(tile),
                         a_full2,
                         a_empty2,
                         self.a_bytes2,
@@ -2050,7 +2142,7 @@ class CuteDslSm120MoeMxfp8Mxfp4Fc12Fused:
                         sC1,
                         gQ1_t,
                         gSFQ,
-                        tile,
+                        q1_rows(tile),
                         (bm1, bn1),
                         c1.epi.out_dtype,
                         self.qcfg,
@@ -2110,7 +2202,7 @@ class CuteDslSm120MoeMxfp8Mxfp4Fc12Fused:
                 )
                 with cute.arch.elect_one():
                     cute.arch.mbarrier_arrive(tdone)
-                moe_epilogue.store_wg_scatter(
+                store_wg_scatter_valid(
                     acc2,
                     thr_r2s2,
                     thr_s2r2,
@@ -2168,7 +2260,8 @@ def cute_dsl_sm12x_fc12_fused_mxfp8_mxfp4(
     split_counters: torch.Tensor,
 ):
     """fc1 (+ SwiGLU + MXFP8 q1) and fc2 (+ routing-weight scatter) in one PDL launch (decode shapes: <= 32 rows
-    per expert). ``out_q`` / ``out_sf`` / ``out`` must start zeroed (the route kernel zero-fills them). w1_scale /
+    per expert). ``out_sf`` and ``out`` must start zeroed (the route kernel zero-fills them); ``out_q`` /
+    ``out_sf`` hold each expert's rows followed by Q1_GAP free rows (``out_buffers``). w1_scale /
     w2_scale: TensorRT-LLM's stored 128x4-swizzled UE8M0 weight scales, read in place. ``sync`` / ``split_*``: the
     load-time workspaces (``make_sync_workspace``, ``make_workspace``), zero between launches."""
     swiglu_limit = fc1h._normalize_swiglu_limit(ActivationType.Swiglu, swiglu_limit)
@@ -2182,7 +2275,7 @@ def cute_dsl_sm12x_fc12_fused_mxfp8_mxfp4(
     grid_x, sm_version = props.multi_processor_count, f"sm_{props.major}{props.minor}"
     tile1 = fc1h.select_tile(total_rows=m, n=n1, k=k1, num_experts=num_experts, num_sms=grid_x)
     tile2 = fc2h.select_tile(total_rows=m, n=n2, num_experts=num_experts, num_sms=grid_x)
-    assert tuple(tile1[:2]) == (8, 128) and tuple(tile2[:2]) == (32, 128), (tile1, tile2)
+    assert tuple(tile1[:2]) == (8, 128) and tuple(tile2[:2]) == (FC2_TILE_M, 128), (tile1, tile2)
     op1 = fc1h._op(
         n1,
         k1,
@@ -2266,20 +2359,23 @@ def route_buffers(x: torch.Tensor, top_k: int, num_experts: int, memory: tuple):
 
 
 def out_buffers(m: int, top_k: int, num_experts: int, inter: int, hidden: int, device):
-    """(buf, q1, sf1, out): one uint8 buffer holding the fc1 output codes q1 [m * top_k, I] (E4M3), their scale
-    words sf1 and the BF16 output [m, H]. The route launch zero-fills all of it: fc2 reads q1 rows fc1 leaves
-    unwritten and scatter-adds into out."""
+    """(zeroed, q1, sf1, out), views of one uint8 buffer: the fc1 output codes q1 [m * top_k + Q1_GAP * E, I]
+    (E4M3, each expert's rows followed by its gap), their scale words sf1 and the BF16 output [m, H]. `zeroed` is sf1
+    and out, the part the route launch zero-fills: fc1 stores only the scale bytes of real K blocks, and fc2 reads a
+    word's other bytes as the scales of q1's zero-filled out-of-range columns (0 x a garbage scale can be NaN); fc2
+    scatter-adds into out. q1 rows fc1 does not write are read only into accumulator rows the scatter skips."""
     pairs = m * top_k
-    sf1_shape = fc1h.out_sf_shape(pairs, inter, num_experts)
-    n_q1 = pairs * inter
+    q1_rows_n = pairs + Q1_GAP * num_experts
+    sf1_shape = fc1h.out_sf_shape(q1_rows_n, inter, num_experts)
+    n_q1 = q1_rows_n * inter
     n_sf1 = sf1_shape[0] * sf1_shape[1] * 4
     off_sf1 = _align(n_q1, 256)
     off_out = _align(off_sf1 + n_sf1, 256)
     buf = torch.empty(off_out + m * hidden * 2, dtype=torch.uint8, device=device)
-    q1 = buf[:n_q1].view(torch.float8_e4m3fn).view(pairs, inter)
+    q1 = buf[:n_q1].view(torch.float8_e4m3fn).view(q1_rows_n, inter)
     sf1 = buf[off_sf1 : off_sf1 + n_sf1].view(torch.int32).view(sf1_shape)
     out = buf[off_out:].view(torch.bfloat16).view(m, hidden)
-    return buf, q1, sf1, out
+    return buf[off_sf1:], q1, sf1, out
 
 
 def make_scratch(device) -> dict:

@@ -14,6 +14,10 @@ the chain's, relative L2 below 3e-2 -- the band the earlier sm_120 implementatio
 reference (the reference keeps the fc1 output and activation in fp32, and fc2 adds each pick's bf16 row with
 atomics). The workspace's counters are back at 0 after the launches.
 
+Tail rows: an fc2 tile reads 32 q1 rows from its expert's first row on; the rows past the expert's last row must never
+reach the output, whatever they hold (the reviewer's case: four tokens on local experts 0 and 1, expert 1's q1 and
+expert 0's down weights large enough that their product overflows to Inf in bf16; the exact output is 0).
+
 Input checks: inputs the kernels would compute wrongly are refused before a launch (a strided counter of the router,
 a hidden width the split gate | up launch does not cover with whole unrolled steps, strided scales).
 
@@ -208,3 +212,50 @@ def test_moe_decode_refuses_inputs_the_kernels_would_compute_wrongly(monkeypatch
         _SHARED.is_valid(
             torch.zeros(1, 1536, dtype=torch.bfloat16, device=DEV), w13, wide, w2, s2, 10.0
         )
+
+
+def _mxfp4(rows, k, e, set_ones, exps_of):
+    """MXFP4 experts [e, rows, k] in the stored layout: E2M1 1.0 at `set_ones` ((expert, row, col) list, written at
+    col and col + 1 so either nibble order holds it), zero elsewhere; UE8M0 exponents `exps_of(exps)` (default 127)."""
+    nib = torch.zeros(e, rows, k, dtype=torch.uint8, device=DEV)
+    for ex, r, c in set_ones:
+        nib[ex, r, c] = nib[ex, r, c + 1] = 2  # E2M1 1.0
+    packed = (nib[..., 0::2] | (nib[..., 1::2] << 4)).contiguous()
+    exps = torch.full((e, rows, k // 32), 127, dtype=torch.uint8, device=DEV)
+    exps_of(exps)
+    swz = (
+        torch.ops.trtllm.block_scale_interleave(exps.contiguous())
+        .view(exps.shape)
+        .view(torch.int32)
+    )
+    return packed.view(torch.int64), swz
+
+
+def test_routed_tail_rows_never_reach_the_output():
+    s = _ROUTED.CELLS[0].spec
+    h, inter, local = s["hidden"], s["inter"], s["local"]
+    gw = torch.zeros(s["experts"], h, dtype=torch.bfloat16, device=DEV)
+    gb = torch.zeros(s["experts"], dtype=torch.float32, device=DEV)
+    # every row picks local experts 0, 1 and four remote ones
+    gb[[0, 1]] = 1.0
+    gb[[200, 201, 202, 203]] = 0.5
+    # expert 1: up and gate rows 32 j, 32 j + 1 read x's first columns, so its q1 is large at those columns
+    rows = [r for j in range(10) for r in (32 * j, 32 * j + 1)]
+    up_gate = [(1, r, 0) for r in rows] + [(1, inter + r, 0) for r in rows]
+    w31, w31_sf = _mxfp4(2 * inter, h, local, up_gate, lambda ex: None)
+
+    def down_exps(ex):
+        for j in range(10):
+            ex[0, 0, j] = 248 - j  # expert 0, output column 0, K block j: 2**(121 - j)
+
+    w2, w2_sf = _mxfp4(h, inter, local, [(0, 0, 32 * j) for j in range(10)], down_exps)
+    x = torch.zeros(4, h, dtype=torch.bfloat16, device=DEV)
+    x[:, :2] = 8.0
+    args = (x, gw, gb, s["scale"], w31, w31_sf, w2, w2_sf, s["limit"], 0)
+    # the tail rows' contents depend on timing and on what the buffer held before
+    for _ in range(20):
+        _, _, y = _ROUTED(*args)
+        torch.cuda.synchronize()
+        assert bool(torch.isfinite(y).all()) and not bool(y.any()), "a tail row reached the output"
+    _, _, ref = _ROUTED.reference(*args)
+    assert not bool(ref.any())
