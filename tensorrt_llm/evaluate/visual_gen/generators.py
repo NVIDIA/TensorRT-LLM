@@ -49,7 +49,8 @@ def validate_generator_config(
         if unknown:
             raise ValueError(f"Unknown VisualGenParams fields: {sorted(unknown)}")
         args = VisualGenArgs.from_dict(args_config) if args_config else None
-        VisualGenParams(**params_config)
+        params = VisualGenParams(**params_config)
+        params_config = {key: getattr(params, key) for key in params_config}
     except (ValueError, TypeError, click.BadParameter) as exc:
         raise click.BadParameter(str(exc), param_hint=param_hint) from exc
     return args, params_config

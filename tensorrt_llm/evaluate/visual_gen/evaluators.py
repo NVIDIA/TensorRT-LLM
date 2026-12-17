@@ -247,9 +247,11 @@ def build_video_evaluator(
         paths = ordered_artifact_paths(
             directory, len(prompt_ids), VIDEO_EVALUATORS[name].artifact.suffix
         )
-    if output_paths is not None and planned_references is None:
+    if output_paths is not None:
         resolved_references = {path.resolve() for path in paths}
-        reference_files = {(path.stat().st_dev, path.stat().st_ino) for path in paths}
+        reference_files = {
+            (stat.st_dev, stat.st_ino) for path in paths if path.exists() for stat in (path.stat(),)
+        }
         for path in output_paths:
             aliases_reference = path.resolve() in resolved_references
             if path.exists():

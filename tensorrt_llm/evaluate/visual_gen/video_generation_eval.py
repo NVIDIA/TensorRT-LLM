@@ -180,6 +180,13 @@ class VideoGenerationEval:
         artifact = VIDEO_EVALUATORS[evaluator].artifact
         if not existing:
             validate_generator_config(generator_config, param_hint="--config")
+            configured_model = generator_config.get("model")
+            if configured_model and root.get("model") and configured_model != root["model"]:
+                click.echo(
+                    f"Warning: ignoring model {configured_model!r} in --config; "
+                    f"using --model {root['model']!r} for target generation.",
+                    err=True,
+                )
             if artifact.latent:
                 _validate_rmse_dimensions(generator_config, "--config")
         suffix = artifact.suffix
@@ -190,7 +197,11 @@ class VideoGenerationEval:
         if reference_config:
             from tensorrt_llm._torch.visual_gen.executor import _detect_external_launch
 
-            if _detect_external_launch() is not None:
+            try:
+                external_launch = _detect_external_launch()
+            except (RuntimeError, ValueError) as exc:
+                raise click.UsageError(f"Invalid external launcher configuration: {exc}") from exc
+            if external_launch is not None:
                 raise click.UsageError(
                     "--reference-config does not support external multi-rank torchrun/srun "
                     "launches: reference workers exit before target generation. Run without "
@@ -243,6 +254,9 @@ class VideoGenerationEval:
         results = []
         generation_params = None
         try:
+            output.mkdir(parents=True, exist_ok=True)
+            for report in ("results.json", "results.jsonl"):
+                (output / report).unlink(missing_ok=True)
             if reference_config:
                 reference_params = _generate_references(
                     reference_model, reference_options, evaluator, ids, texts, reference_paths
@@ -252,8 +266,6 @@ class VideoGenerationEval:
                 _prepare_params(params, evaluator)
                 generation_params = params.model_dump(mode="json", exclude_none=True)
                 media.mkdir(parents=True, exist_ok=True)
-            output.mkdir(parents=True, exist_ok=True)
-            (output / "results.json").unlink(missing_ok=True)
             with (output / "results.jsonl").open("w", encoding="utf-8") as stream:
                 for index, (prompt_id, prompt, path) in enumerate(
                     zip(ids, texts, paths, strict=True)

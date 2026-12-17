@@ -500,6 +500,9 @@ class H3PipelineBase(BasePipeline):
                 raise ValueError("MiniMax-H3 initial support accepts one prompt per request.")
             prompt = prompt[0]
 
+        output_type = (req.params.extra_params or {}).get("output_type")
+        if output_type is None:
+            output_type = "pt"
         return self.forward(
             prompt=prompt,
             seed=req.params.seed,
@@ -508,7 +511,7 @@ class H3PipelineBase(BasePipeline):
             num_frames=req.params.num_frames,
             frame_rate=req.params.frame_rate,
             num_inference_steps=req.params.num_inference_steps,
-            output_type=(req.params.extra_params or {}).get("output_type", "pt"),
+            output_type=output_type,
             **self._request_conditions(req),
         )
 

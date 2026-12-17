@@ -116,7 +116,7 @@ command, supply the following inputs:
 | --- | --- | --- |
 | Target model | `--model` | Checkpoint used for target generation; placed before the subcommand. |
 | Target generation YAML | `--config` | Target runtime settings and `generation_params`. |
-| Reference generation YAML | `--reference-config` | Baseline runtime settings and `generation_params`; optional `model` overrides the target checkpoint. |
+| Reference generation YAML | `--reference-config` | Baseline runtime settings and `generation_params`; optional `model` selects the reference checkpoint instead of root `--model`. |
 | Evaluation YAML | `--evaluator-options` | Optional metric settings; omit to use defaults. |
 | Prompt list | `--prompts` | The same ordered prompts are used for both generations. |
 | Report directory | `--output-dir` | Destination for JSON reports. |

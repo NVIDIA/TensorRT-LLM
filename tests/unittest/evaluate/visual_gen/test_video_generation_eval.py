@@ -484,8 +484,19 @@ def test_other_evaluators_still_require_model():
     assert "--model" in result.output
 
 
-@pytest.mark.parametrize("alias", ["direct", "symlink", "hardlink", "cross_index"])
-def test_generation_cannot_overwrite_references(tmp_path, monkeypatch, alias):
+@pytest.mark.parametrize(
+    "alias,planned",
+    [
+        ("direct", False),
+        ("symlink", False),
+        ("hardlink", False),
+        ("cross_index", False),
+        ("missing", True),
+        ("symlink", True),
+        ("hardlink", True),
+    ],
+)
+def test_generation_cannot_overwrite_references(tmp_path, monkeypatch, alias, planned):
     references = tmp_path / "reference"
     references.mkdir()
     baseline = references / "0000.mp4"
@@ -493,8 +504,10 @@ def test_generation_cannot_overwrite_references(tmp_path, monkeypatch, alias):
     output = tmp_path / "generated"
     output.mkdir()
     target = output / "0000.mp4"
-    if alias == "direct":
+    if alias in ("direct", "missing"):
         target = baseline
+        if alias == "missing":
+            baseline.unlink()
     elif alias == "symlink":
         target.symlink_to(baseline)
     elif alias == "hardlink":
@@ -510,9 +523,15 @@ def test_generation_cannot_overwrite_references(tmp_path, monkeypatch, alias):
     ids = ["first", "second"] if alias == "cross_index" else ["first"]
     with pytest.raises(click.BadParameter, match="would overwrite a reference artifact"):
         evaluators.build_video_evaluator(
-            "lpips", {"reference_dir": "reference"}, tmp_path, ids, output_paths=[target]
+            "lpips",
+            {"reference_dir": "reference"},
+            tmp_path,
+            ids,
+            output_paths=[target],
+            planned_references=[baseline] if planned else None,
         )
-    assert baseline.read_bytes() == b"baseline"
+    if alias != "missing":
+        assert baseline.read_bytes() == b"baseline"
 
 
 def test_existing_video_self_comparison_is_allowed(tmp_path, monkeypatch):
@@ -598,7 +617,9 @@ def test_generator_config_is_read_once_and_telemetry_is_consumed(tmp_path, monke
     options = tmp_path / "options.yaml"
     options.write_text("reference_dir: .\n")
     config = tmp_path / "generator.yaml"
-    config.write_text("telemetry_config:\n  disabled: true\ngeneration_params:\n  seed: 123\n")
+    config.write_text(
+        "model: ignored-model\ntelemetry_config:\n  disabled: true\ngeneration_params:\n  seed: 123\n"
+    )
     original_open = builtins.open
     reads = []
 
@@ -643,6 +664,8 @@ def test_generator_config_is_read_once_and_telemetry_is_consumed(tmp_path, monke
         ],
     )
     assert result.exit_code == 0, result.output
+    assert "ignoring model 'ignored-model' in --config" in result.output
+    assert "using --model 'unused' for target generation" in result.output
     assert len(reads) == 1 and len(saved) == 1
     assert params.seed == 123
 
@@ -1098,7 +1121,14 @@ def test_reference_generation_two_passes(tmp_path, monkeypatch, evaluator, retai
 
 
 @pytest.mark.parametrize(
-    "failure,retain", [("reference", False), ("target", False), ("score", True)]
+    "failure,retain",
+    [
+        ("reference", False),
+        ("target", False),
+        ("score", True),
+        ("reference_build", False),
+        ("target_build", False),
+    ],
 )
 def test_reference_generation_cleans_up_on_failure(tmp_path, monkeypatch, failure, retain):
     from pathlib import Path
@@ -1111,10 +1141,18 @@ def test_reference_generation_cleans_up_on_failure(tmp_path, monkeypatch, failur
     prompts.write_text("A fox")
     closed, artifacts = [], []
     builds = []
+    output = tmp_path / "out"
+    output.mkdir()
+    for report in ("results.json", "results.jsonl"):
+        (output / report).write_text('{"stale": true}')
 
     def build(model, config):
         phase = "reference" if not builds else "target"
         builds.append(phase)
+        assert not (output / "results.json").exists()
+        assert not (output / "results.jsonl").exists()
+        if failure == f"{phase}_build":
+            raise RuntimeError("build failed")
 
         def generate(**kwargs):
             if failure == phase:
@@ -1161,13 +1199,23 @@ def test_reference_generation_cleans_up_on_failure(tmp_path, monkeypatch, failur
         obj={"model": "model"},
     )
     assert result.exit_code == 1
-    assert (
-        "Reference prompt index 0" if failure == "reference" else "Prompt index 0"
-    ) in result.output
-    assert "reference" in closed
-    assert closed == (
-        ["reference", "metric"] if failure == "reference" else ["reference", "target", "metric"]
-    )
+    if failure.endswith("_build"):
+        assert str(result.exception) == "build failed"
+    else:
+        assert (
+            "Reference prompt index 0" if failure == "reference" else "Prompt index 0"
+        ) in result.output
+    assert not (output / "results.json").exists()
+    if (output / "results.jsonl").exists():
+        assert "stale" not in (output / "results.jsonl").read_text()
+    expected_closed = {
+        "reference_build": ["metric"],
+        "target_build": ["reference", "metric"],
+        "reference": ["reference", "metric"],
+        "target": ["reference", "target", "metric"],
+        "score": ["reference", "target", "metric"],
+    }
+    assert closed == expected_closed[failure]
     assert artifacts and all(path.exists() == retain for path in artifacts)
     if retain:
         assert str(artifacts[0]) in result.output
@@ -1555,3 +1603,46 @@ def test_video_eval_requires_reference_source(tmp_path):
     )
     assert result.exit_code == 2
     assert "Specify --evaluator-options or --reference-config." in result.output
+
+
+def test_generator_applies_normalized_overrides_and_preserves_defaults(monkeypatch):
+    from tensorrt_llm.evaluate.visual_gen import generators
+    from tensorrt_llm.visual_gen import VisualGenParams
+
+    defaults = VisualGenParams(height=128, width=256, num_inference_steps=7)
+    backend = SimpleNamespace(default_params=defaults, close=lambda: None)
+    monkeypatch.setattr(generators, "VisualGenGeneratorBackend", lambda **kwargs: backend)
+    _, params = generators.build_visual_generator(
+        "model", {"generation_params": {"height": "512", "seed": "17"}}
+    )
+    assert params.height == 512 and isinstance(params.height, int)
+    assert params.seed == 17 and isinstance(params.seed, int)
+    assert params.width == 256 and params.num_inference_steps == 7
+
+
+@pytest.mark.parametrize("world_size", ["2", "invalid"])
+def test_reference_generation_reports_invalid_launcher(tmp_path, monkeypatch, world_size):
+    for key in ("SLURM_PROCID", "SLURM_NTASKS", "MASTER_ADDR"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("WORLD_SIZE", world_size)
+    prompts = tmp_path / "prompts.txt"
+    prompts.write_text("A fox")
+    reference = tmp_path / "reference.yaml"
+    reference.write_text("{}")
+    monkeypatch.setattr(cli, "build_visual_generator", lambda *args: pytest.fail("loaded model"))
+    result = CliRunner().invoke(
+        cli.VideoGenerationEval.command,
+        [
+            "--reference-config",
+            str(reference),
+            "--prompts",
+            str(prompts),
+            "--output-dir",
+            str(tmp_path / "out"),
+        ],
+        obj={"model": "model"},
+    )
+    assert result.exit_code == 2, result.output
+    assert "Invalid external launcher configuration" in result.output
+    assert ("MASTER_ADDR" if world_size == "2" else "invalid") in result.output

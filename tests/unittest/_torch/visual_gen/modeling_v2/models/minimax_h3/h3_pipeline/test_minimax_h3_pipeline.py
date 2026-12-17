@@ -1240,8 +1240,13 @@ def test_infer_supports_a_last_frame_without_a_first_frame(
     assert captured["keyframe_anchors"] == ("last",)
 
 
-@pytest.mark.parametrize("output_type", [None, "latent"])
-def test_infer_unwraps_the_executor_single_prompt_list(output_type: str | None) -> None:
+@pytest.mark.parametrize(
+    "extra_params,expected",
+    [(None, "pt"), ({"output_type": None}, "pt"), ({"output_type": "latent"}, "latent")],
+)
+def test_infer_unwraps_the_executor_single_prompt_list(
+    extra_params: dict | None, expected: str
+) -> None:
     pipeline = _SyntheticMiniMaxH3Pipeline()
     captured: dict[str, object] = {}
 
@@ -1257,7 +1262,7 @@ def test_infer_unwraps_the_executor_single_prompt_list(output_type: str | None) 
             negative_prompt=None,
             num_images_per_prompt=1,
             image_reference=None,
-            extra_params={"output_type": output_type} if output_type else None,
+            extra_params=extra_params,
             seed=0,
             height=128,
             width=128,
@@ -1269,7 +1274,7 @@ def test_infer_unwraps_the_executor_single_prompt_list(output_type: str | None) 
 
     assert pipeline.infer(request) == "output"
     assert captured["prompt"] == "one public API prompt"
-    assert captured["output_type"] == (output_type or "pt")
+    assert captured["output_type"] == expected
 
 
 def test_prepare_request_derives_default_canvas_from_last_only_keyframe(
