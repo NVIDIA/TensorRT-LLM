@@ -112,6 +112,7 @@ def _manager(offload: bool) -> Mock:
         mixed_precision_high_layers={},
         get_disagg_role_mapper_kinds=lambda: {Role.ALL: MapperKind.REPLICATED},
         get_disagg_role_layouts=lambda: {},
+        get_disagg_draft_layout=lambda: None,
         num_locality_domains=1,
     )
 
@@ -228,6 +229,10 @@ def test_dkv_page_table_uses_one_physical_page_per_target_buffer():
     manager.impl.get_page_index_converter = Mock(return_value=SimpleNamespace(expansion=1))
     table = build_page_table_from_manager(manager)
     assert table.tokens_per_block == 64
+    manager.dkv.life_cycles = ()
+    with pytest.raises(ValueError, match="has no DKV page owner"):
+        build_page_table_from_manager(manager)
+    manager.dkv.life_cycles = (0,)
     manager.impl.get_page_index_converter.return_value = SimpleNamespace(expansion=2)
     with pytest.raises(ValueError, match="one physical page per slot"):
         build_page_table_from_manager(manager)
@@ -337,7 +342,9 @@ def test_dkv_transfers_only_owned_uncached_pages(size, rank, cp, peer, slots, ds
 def test_dkv_rejects_inconsistent_prompt_lengths(cp: int) -> None:
     table = build_page_table_from_manager(_manager(False))
     with pytest.raises(ValueError, match="same prompt"):
-        _sender_and_meta(table, table, [np.array([0, 1])], [np.array([0])], dkv_size=2, cp_size=cp)
+        _sender_and_meta(
+            table, table, [np.array([0, 1])], [np.arange(2 // cp)], dkv_size=2, cp_size=cp
+        )
 
 
 @pytest.mark.parametrize(
@@ -347,12 +354,17 @@ def test_transfer_groups_keep_the_same_byte_ranges(offload: bool, dkv: bool) -> 
     src = build_page_table_from_manager(_manager(False))
     dst = build_page_table_from_manager(_manager(offload))
     if dkv:
-        # The even pages are contiguous on both sides, so each pool forms one run.
+        # Consecutive slots and adjacent registrations must reach the agent separately.
+        for table in (src, dst):
+            pools = table.pool_groups[0].pools
+            for left, right in zip(pools, pools[1:]):
+                right.base_address = left.base_address + 2 * left.slot_bytes
+                left.num_slots = 2
         sender, meta = _sender_and_meta(
             src, dst, [np.array([0, 1])], [np.array([0, 2, 1, 3])], dkv_size=2
         )
         if not offload:
-            # A fabric copy must stay within the cap even when the agent can merge two slots.
+            # Fabric copies also respect the size cap.
             cap = max(p.slot_bytes for p in src.pool_groups[0].pools)
             _, _, sizes = coalesce(meta.src_ptrs, meta.dst_ptrs, meta.sizes, cap)
             assert sizes.max() <= cap
@@ -380,7 +392,9 @@ def test_transfer_groups_keep_the_same_byte_ranges(offload: bool, dkv: bool) -> 
                 for desc in getattr(req, side).descs
             ]
             assert sorted(copies) == sorted(
-                (p.base_address, 2 * p.slot_bytes) for p in dst.pool_groups[0].pools
+                (p.base_address + i * p.slot_bytes, p.slot_bytes)
+                for p in dst.pool_groups[0].pools
+                for i in (0, 1)
             )
     assert len(requests) == (2 if offload else 1)
     assert {r.src_descs.type for r in requests} == {MemoryType.VRAM}

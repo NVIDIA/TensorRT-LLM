@@ -16,16 +16,20 @@
 
 from __future__ import annotations
 
+import threading
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
+from tensorrt_llm._torch.disaggregation.base import TokenRange
 from tensorrt_llm._torch.disaggregation.base.region import MemRegionGroup
+from tensorrt_llm._torch.disaggregation.native.extent import Chunk
 from tensorrt_llm._torch.disaggregation.native.mixers.attention.peer import AttentionPolicy
 from tensorrt_llm._torch.disaggregation.native.mixers.attention.spec import AttentionInfo
 from tensorrt_llm._torch.disaggregation.native.peer import PeerRegistrar
 from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo
+from tensorrt_llm._torch.disaggregation.native.transfer import KVSendTask, RecvReqInfo, Sender
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import (
     KVRegionExtractorV1,
     build_page_table_from_manager,
@@ -33,6 +37,7 @@ from tensorrt_llm._torch.disaggregation.resource.kv_extractor import (
 from tensorrt_llm._torch.disaggregation.resource.page import (
     BUFFER_ENTRY_DTYPE,
     AttentionLayerGroup,
+    DisaggDraftLayout,
     KVCachePageTable,
     LocalLayer,
     MambaLayerGroup,
@@ -46,6 +51,7 @@ from tensorrt_llm._torch.disaggregation.resource.utils import (
     is_standalone_draft_group,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
+from tensorrt_llm.disaggregated_params import DisaggregatedParams
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BufferId, CacheTier
 
 pytestmark = pytest.mark.cpu_only
@@ -243,6 +249,50 @@ def test_request_group_receives_target_pages_draft_heads_and_aux(ctx_size, dp, c
                     _check_draft_copy(sender, peer, plane, shared)
 
 
+def test_helix_receives_one_target_page_and_both_draft_positions() -> None:
+    """Replay the sender's writes into CPU buffers for the second Helix rank."""
+
+    def buffers(table: KVCachePageTable) -> tuple[np.ndarray, np.ndarray]:
+        draft, target = [group.pools[0] for group in table.pool_groups]
+        target.base_address = draft.base_address + 2 * draft.slot_bytes
+        data = np.zeros(2 * (draft.slot_bytes + target.slot_bytes), dtype=np.uint8)
+        return data, data.reshape(-1, 2 * BYTES_PER_HEAD)[:4]
+
+    ctx = _rank_info(tp=2, tp_rank=1, head_tp=(2, 1), page_table=_transfer_table(2))
+    ctx.dkv_size = 2
+    gen = _rank_info(cp=2, cp_rank=1, head_tp=(2, 1), page_table=_transfer_table(2, cp=2))
+    source, draft = buffers(ctx.page_table)
+    target, received = buffers(gen.page_table)
+    draft[:] = np.arange(1, 5)[:, None]
+    target_start = draft.nbytes
+    target_bytes = ctx.page_table.pool_groups[1].pools[0].slot_bytes
+    source[target_start : target_start + target_bytes] = 5
+
+    sender = object.__new__(Sender)
+    sender._shutdown = True
+    sender._sessions_lock = threading.Lock()
+    sender._registrar = PeerRegistrar(ctx, KVRegionExtractorV1(ctx.page_table))
+    sender._registrar.register(
+        gen.instance_name, gen.instance_rank, RankInfo.from_bytes(gen.to_bytes())
+    )
+    chunk = Chunk(
+        [np.array([0, 1]), np.array([-1, 0])],
+        [group.kind for group in ctx.page_table.layer_groups],
+        TokenRange(0, 64),
+        True,
+    )
+    task = KVSendTask(chunk, DisaggregatedParams(disagg_request_id=7), 0, 64)
+    task._unique_rid = 7
+    request = RecvReqInfo(1, "gen", 1, [np.array([1, 0]), np.array([0])], 7)
+    writes = sender._build_kv_write_meta(task, request)
+    for src, dst, length in zip(writes.src_ptrs, writes.dst_ptrs, writes.sizes, strict=True):
+        start, end = dst - DRAFT_BASE, dst - DRAFT_BASE + length
+        assert not target[start:end].any()
+        target[start:end] = source[src - DRAFT_BASE : src - DRAFT_BASE + length]
+    np.testing.assert_array_equal(received, draft[[2, 3, 0, 1]])
+    np.testing.assert_array_equal(target[target_start:], source[target_start:])
+
+
 def test_validate_peer_compatible_accepts_matching_draft_groups() -> None:
     local = _page_table(_group(cp_as_tp=True))
     # Different page sizes can have the same byte count per token.
@@ -260,7 +310,7 @@ def test_validate_peer_compatible_accepts_matching_draft_groups() -> None:
         (_group(cp_as_tp=False), "disagree on standalone draft storage"),
         (_group(cp_as_tp=True, total_heads=2), "different global KV head counts"),
         (_group(cp_as_tp=True, window=1024), "different drafter history windows"),
-        (_group(cp_as_tp=True, bytes_per_layer=2048), "context_kv_dtype"),
+        (_group(cp_as_tp=True, bytes_per_layer=2048), "draft KV dtype"),
     ],
 )
 def test_validate_peer_compatible_rejects_mismatched_draft_groups(peer_group, match) -> None:
@@ -290,6 +340,14 @@ def test_registration_requires_one_owner_per_draft_head(head_tp, message):
         PeerRegistrar(sender, KVRegionExtractorV1(table)).register("gen", 0, receiver)
 
 
+def test_registration_rejects_duplicate_draft_owners_with_valid_head_counts() -> None:
+    table = _page_table(_group(cp_as_tp=True, total_heads=1))
+    receiver = _rank_info(cp=1, head_tp=(1, 0), page_table=table)
+    sender = _rank_info(tp=2, tp_rank=1, head_tp=(1, 0), page_table=table)
+    with pytest.raises(ValueError, match="exactly one owner"):
+        PeerRegistrar(receiver, KVRegionExtractorV1(table)).register("ctx", 1, sender)
+
+
 def _draft_manager(expansion):
     heads = DRAFT_HEADS // expansion
     page_bytes = 64 * heads * 64 * 2
@@ -313,11 +371,18 @@ def _draft_manager(expansion):
         def get_disagg_global_layer_ids(self, layer_group_id: int) -> list[int]:
             return [61, 62]
 
-        def get_disagg_draft_layout(self):
-            return SimpleNamespace(
+        def get_draft_page_indices(self, layer: int, slots: list[int]) -> list[int]:
+            return [
+                slot * len(buffers) * expansion + i if slot >= 0 else -1
+                for slot in slots
+                for i in range(expansion)
+            ]
+
+        def get_disagg_draft_layout(self) -> DisaggDraftLayout:
+            return DisaggDraftLayout(
                 layer_ids=frozenset({2, 3}),
-                num_kv_heads=DRAFT_HEADS,
-                window_size=2048,
+                num_kv_heads=np.int64(DRAFT_HEADS),
+                window_size=np.int64(2048),
                 pages_per_block=expansion,
             )
 
@@ -340,7 +405,7 @@ def test_draft_transfer_preserves_each_physical_page(expansion):
     manager = _draft_manager(expansion)
     page_bytes = 64 * (DRAFT_HEADS // expansion) * 64 * 2
     table = build_page_table_from_manager(manager)
-    (group,) = table.layer_groups
+    (group,) = RankInfo.from_bytes(_rank_info(page_table=table).to_bytes()).page_table.layer_groups
     assert isinstance(group, AttentionLayerGroup)
     assert is_standalone_draft_group(group)
     assert group.total_kv_head_num == DRAFT_HEADS
@@ -360,6 +425,13 @@ def test_draft_transfer_preserves_each_physical_page(expansion):
         for layer, entry in enumerate(view.buffer_entries):
             expected = DRAFT_BASE + (indices + (2 * layer + plane) * expansion) * page_bytes
             np.testing.assert_array_equal(regions.ptrs + entry["offset"], expected)
+
+
+def test_draft_registration_requires_page_mapping() -> None:
+    manager = _draft_manager(expansion=1)
+    manager.get_draft_page_indices = None
+    with pytest.raises(ValueError, match="physical page mapping"):
+        build_page_table_from_manager(manager)
 
 
 def test_draft_pages_must_cover_the_ledger_block():

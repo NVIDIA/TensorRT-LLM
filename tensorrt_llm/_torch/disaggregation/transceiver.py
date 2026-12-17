@@ -725,6 +725,9 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         """
         tp_paged = paged_bytes * self._kv_size_rank_factor
         tp_uniform = uniform_bytes * self._kv_size_rank_factor
+        if self._ctx_sync_over_cp:
+            # Ulysses splits heads across TP and CP. Each rank holds all prompt positions.
+            return (tp_paged + tp_uniform) * self._mapping.cp_size
         return self._request_paged_bytes(req, tp_paged) + tp_uniform * self._mapping.cp_size
 
     def _request_paged_bytes(self, req: LlmRequest, paged_bytes: int) -> int:
@@ -752,6 +755,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         # Ulysses CP ranks hold TP shares of every request, so they sync with the TP ranks.
         self._ctx_sync_over_cp = m.cp_size > 1 and m.has_cp_ulysses()
         ctx_sync_size = m.tp_size * (m.cp_size if self._ctx_sync_over_cp else 1)
+        # Ulysses exposes the combined TP and CP ranks as one transfer TP group.
         self._ctx_need_tp_sync = ctx_sync_size > 1 and not m.enable_attention_dp
         self._ctx_need_pp_sync = m.pp_size > 1
         if m.enable_attention_dp:
@@ -801,21 +805,19 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             and mapping.world_size == mapping.tp_size * mapping.cp_size
         )
 
-    def _any_rank_has_recv_sessions(self) -> bool:
-        """Whether any rank of the group has a receive in progress.
-
-        Counts what the full consensus would act on, as the idle-poll skip does
-        (_consensus_outcome's local_session_count): sessions, receives admitted
-        but not started yet, RankInfo admissions that start their session only
-        inside _poll_rank_info_admissions, and coordinated start failures.
-        """
-        local = (
+    def _local_receive_count(self) -> int:
+        """Count active, deferred, registering and retiring generation receives."""
+        return (
             len(self._recv_sessions)
             + self._gen_deferred_receives
             + len(self._pending_rank_info_admissions or {})
             + len(self._rank_info_start_failures or {})
-            + int(not self._local_agent_ready())
+            + len(self._cancelled_gen_receives)
         )
+
+    def _any_rank_has_recv_sessions(self) -> bool:
+        """Keep polling if a rank owns a receive or its agent needs recovery."""
+        local = self._local_receive_count() + int(not self._local_agent_ready())
         counts = self._dist.tp_cp_allgather_int64([local])
         return bool(counts.any())
 
@@ -978,15 +980,10 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
     def _describe_local(self, req: LlmRequest) -> Chunk:
         """The blocks this rank holds, one list per layer group.
 
-        Every paged group gets ``ceil(prompt_len / tpb)`` entries indexed by block ordinal: the
-        local pool slot, or -1 where this side has nothing there. Eviction and allocation state
-        come straight from the cache manager (``get_block_ordinals``), so ctx and gen never have
-        to agree on *when* a block left the window -- the sender simply pairs the ordinals both
-        sides still hold. The only request-derived bound is prompt_len, which drops the
-        speculative tail and the ctx first-token block (num_extra_kv_tokens slots are not
-        transferred; both sides use prompt_len, so the ranges stay consistent). On the receiver
-        the already-cached prefix is masked so the sender skips it. A STATE group carries one
-        slot, or nothing when this rank has none.
+        Target pages span the prompt on this rank. DKV owners leave holes for other ranks.
+        Each draft head spans the global prompt, including on Helix receivers.
+        Both layouts preserve holes for evicted or unallocated pages and mask the cached prefix.
+        A recurrent group contributes one slot when this rank holds its state.
         """
         adapter = self._reuse_adapter
         tpb = adapter.tokens_per_block
@@ -1042,7 +1039,11 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 ordinals = adapter.get_block_ordinals(req, idx, lg)
                 if dkv is not None and idx in dkv.life_cycles:
                     group = self._positional_window(
-                        ordinals, prompt_blocks, 0, rank=dkv.rank, stride=dkv.size
+                        ordinals,
+                        prompt_blocks,
+                        cached_per_lg[idx] // tpb,
+                        rank=dkv.rank,
+                        stride=dkv.size,
                     )
                 else:
                     group = self._positional_window(
@@ -1069,9 +1070,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
     ) -> np.ndarray:
         """Fit a manager block table into the prompt's ordinal range.
 
-        Pads with -1 when fewer blocks are allocated than the prompt spans
-        (incremental ctx allocation), truncates the speculative / first-token
-        tail, and masks the receiver's cached prefix.
+        Place local page i at position rank + i * stride. Leave other positions at -1.
+        Drop pages past the prompt and mask cached positions across the full window.
         """
         window = np.full(prompt_blocks, -1, dtype=np.int64)
         # Each DKV rank owns one page per stride. Other positions stay empty.
@@ -1127,7 +1127,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             self._context_first_ownership_logged = True
         return True
 
-    def _ctx_sync_allgather(self, obj) -> list:
+    def _ctx_sync_allgather(self, obj: object) -> list:
         """Allgather over the context-side sync group: TP, or TP x CP under Ulysses."""
         if self._ctx_sync_over_cp:
             return self._dist.tp_cp_allgather(obj)
@@ -1374,15 +1374,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             self._gen_need_sync,
             locally_retirable,
             locally_verified,
-            local_session_count=(
-                len(sessions)
-                + self._gen_deferred_receives
-                + len(self._pending_rank_info_admissions or {})
-                + len(self._rank_info_start_failures or {})
-                + len(self._cancelled_gen_receives)
-                if idle_skip
-                else None
-            ),
+            local_session_count=self._local_receive_count() if idle_skip else None,
             locally_timed_out=[
                 rid
                 for rid in candidates
@@ -2731,9 +2723,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
     def has_pending_gen_receives(self) -> bool:
         # A receive can wait for peer registration or fail before it has a session.
         return bool(
-            self._gen_deferred_receives
-            or self._pending_rank_info_admissions
-            or self._rank_info_start_failures
+            self._local_receive_count()
             or self._recv_reqs
             or self._receive_cancellation_intents
             or not self.check_gen_transfer_complete()
@@ -3450,13 +3440,12 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 f"context parallelism when pp_size > 1 (got pp_size={m.pp_size}). "
                 "Set pipeline_parallel_size=1 or enable_attention_dp=False."
             )
-        if m.has_cp_helix() and m.enable_attention_dp and m.tp_size > 1 and m.helix_adp_local_tp:
-            # Without a declared head group the peer assumes replicated recurrent state.
-            get_head_tp = getattr(self._kv_cache_manager, "get_disagg_head_tp", None)
-            if get_head_tp is None or get_head_tp() != (m.cp_size, m.cp_rank):
+        if m.has_cp_helix() and m.enable_attention_dp:
+            group = self._kv_cache_manager.get_disagg_head_tp()
+            if group is not None and tuple(group) != (m.cp_size, m.cp_rank):
                 raise ValueError(
-                    "Helix KV transfer with helix_adp_local_tp=True requires the cache manager "
-                    "to declare the local CP group size and rank with get_disagg_head_tp()."
+                    "Helix with attention DP requires the draft head group to match "
+                    "the local CP group size and rank."
                 )
 
     def _resolve_pipelined_transfer(self, cfg: CacheTransceiverConfig) -> bool:

@@ -67,21 +67,30 @@ def uses_async_gen_transfer() -> bool:
     )
 
 
-#: ``1``: on a disaggregated context-only server, skip the per-iteration generation-receive
-#: collectives (``poll_gen_transfers`` receive consensus and ``align_gen_admission_across_cp``).
-#: A context server never receives KV and admits no generation-init request, so these collectives
-#: only exchange empty sets. Off by default.
+# A context server can also accept generation-only requests. Only dedicated
+# context workers can omit generation collectives and reject those requests.
 CTX_ONLY_SKIP_GEN_SYNC_ENV = "TLLM_DISAGG_CTX_ONLY_SKIP_GEN_SYNC"
 
 
-def ctx_only_skip_gen_sync_enabled(is_context_server: bool) -> bool:
-    """Whether a context-only server skips per-iteration generation-receive collectives.
-
-    ``is_context_server`` is the server's disaggregated role (``disagg_role(llm_args) == "context"``)
-    and the switch is an environment variable; both are identical on every rank of a worker so
-    every rank in a collective group takes the same branch.
-    """
-    return bool(is_context_server) and os.environ.get(CTX_ONLY_SKIP_GEN_SYNC_ENV, "0") == "1"
+def ctx_only_skip_gen_sync_enabled(role: str | None) -> bool:
+    """All ranks of a worker must use the same role and switch value."""
+    if os.environ.get(CTX_ONLY_SKIP_GEN_SYNC_ENV, "0") != "1":
+        return False
+    if role == "context":
+        logger.info_once(
+            f"{CTX_ONLY_SKIP_GEN_SYNC_ENV}=1 on a context worker. "
+            "Skipping generation collectives and rejecting generation-only requests.",
+            key="context_only_skip_gen_sync",
+        )
+        return True
+    if role is None:
+        logger.warning_once(
+            f"Ignoring {CTX_ONLY_SKIP_GEN_SYNC_ENV}=1 because TRTLLM_DISAGG_ROLE is unset "
+            "or unrecognized. For dedicated context workers, set TRTLLM_DISAGG_ROLE=context "
+            f"and {CTX_ONLY_SKIP_GEN_SYNC_ENV}=1 in context_servers.env_overrides.",
+            key="context_only_skip_gen_sync_unknown_role",
+        )
+    return False
 
 
 def transfer_window_bypass_eligible(transceiver, dist, is_kv_manager_v2: bool) -> bool:
@@ -655,6 +664,18 @@ class DisaggTransferCoordinator:
             common_ids.intersection_update(peer_ids)
         return [request for request in requests if request.py_request_id in common_ids]
 
+    @property
+    def skips_gen_sync(self) -> bool:
+        """Whether this worker rejects generation-only requests before scheduling."""
+        return self._skip_gen_sync
+
+    def _check_gen_admission(self, admitted: list[LlmRequest]) -> None:
+        if self._skip_gen_sync and admitted:
+            raise RuntimeError(
+                f"{CTX_ONLY_SKIP_GEN_SYNC_ENV}=1 on a context-only server "
+                f"with generation-init requests {[req.py_request_id for req in admitted]}"
+            )
+
     @nvtx_range("align_gen_admission_across_cp")
     def align_gen_admission_across_cp(self, admitted: List[LlmRequest]) -> List[LlmRequest]:
         """Align GEN admission over CP and, without attention DP, TP as well.
@@ -665,11 +686,7 @@ class DisaggTransferCoordinator:
         Deferred V2 candidates return their speculative KV allocation.
         """
         if self._skip_gen_sync:
-            if admitted:
-                raise RuntimeError(
-                    f"{CTX_ONLY_SKIP_GEN_SYNC_ENV}=1 on a context-only server "
-                    f"with generation-init requests {[req.py_request_id for req in admitted]}"
-                )
+            self._check_gen_admission(admitted)
             return admitted
         aligned = self._align_gen_requests(admitted)
         reason = (
@@ -701,7 +718,8 @@ class DisaggTransferCoordinator:
         shells); they never run a replicated batch, so no consensus is required.
         """
         return (
-            not self._enable_attention_dp
+            not self._skip_gen_sync
+            and not self._enable_attention_dp
             and self._dist is not None
             and self._dist.pp_size == 1
             and self._dist.world_size > 1
@@ -856,6 +874,7 @@ class DisaggTransferCoordinator:
         """
         if not admitted:
             return
+        self._check_gen_admission(admitted)
         if defer and self._is_kv_manager_v2 and uses_async_gen_transfer():
             self._effects.prepare_gen_resources(admitted)
             self._emit_admission_diagnostics(admitted)

@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, Set
+from typing import Dict, List, Set, TypeGuard
 
 from .page import (
     AttentionLayerGroup,
@@ -29,7 +29,17 @@ from .page import (
 )
 
 
-def is_standalone_draft_group(layer_group: object) -> bool:
+def find_rank_overlap(
+    size: int, peer_size: int, rank: int, peer_dp_rank: int = 0
+) -> tuple[int, int, int]:
+    """Return the number and half-open range of peer ranks that overlap a contiguous shard."""
+    count = max(1, peer_size // size)
+    start = rank * count if size <= peer_size else rank // (size // peer_size)
+    start += peer_dp_rank * peer_size
+    return count, start, start + count
+
+
+def is_standalone_draft_group(layer_group: object) -> TypeGuard[AttentionLayerGroup]:
     """Whether the layer group transfers standalone drafter KV on its own rank grid."""
     return isinstance(layer_group, AttentionLayerGroup) and layer_group.cp_as_tp is True
 

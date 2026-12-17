@@ -25,10 +25,10 @@ from tensorrt_llm._torch.disaggregation.native.auxiliary import AuxTransferLayou
 from tensorrt_llm._torch.disaggregation.native.mixers.attention.peer import AttentionPolicy
 from tensorrt_llm._torch.disaggregation.native.mixers.ssm.peer import MambaPolicy
 from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo, validate_protocol_version
-from tensorrt_llm._torch.disaggregation.resource.dkv import dkv_helix_shares_pages
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
 from tensorrt_llm._torch.disaggregation.resource.page import CacheKind, MapperKind, PoolView
 from tensorrt_llm._torch.disaggregation.resource.utils import (
+    find_rank_overlap,
     get_layer_byte_ranges,
     get_layer_to_layer_group,
     get_pool_view_global_layer_ids,
@@ -691,20 +691,6 @@ class PeerRegistrar:
             )
         return distinct.pop()
 
-    @staticmethod
-    def _find_overlap(self_val, peer_val, self_rank, peer_rank=None):
-        if self_val <= peer_val:
-            overlap = peer_val // self_val
-            start = self_rank * overlap + (peer_rank * peer_val if peer_rank is not None else 0)
-            end = start + overlap
-        else:
-            ratio = self_val // peer_val
-            start = (self_rank // ratio) + (peer_rank * peer_val if peer_rank is not None else 0)
-            overlap = 1
-            end = start + overlap
-
-        return overlap, start, end
-
     def get_peer_overlap(self, peer_rank_info: RankInfo, peer_dp_rank: int) -> PeerOverlap:
         peer_ri = peer_rank_info
         # Per-view duplication factors depend on the specific peer rank's page table.
@@ -738,10 +724,10 @@ class PeerRegistrar:
         peer_tp_per_dp = peer_ri.tp_size_per_dp_group
         self_tp_rank_in_dp = self._ri.tp_rank % self_tp_per_dp
 
-        overlap_tp_size, peer_start_tp, peer_end_tp = self._find_overlap(
+        overlap_tp_size, peer_start_tp, peer_end_tp = find_rank_overlap(
             self_tp_per_dp, peer_tp_per_dp, self_tp_rank_in_dp, peer_dp_rank
         )
-        overlap_cp_size, peer_start_cp, peer_end_cp = self._find_overlap(
+        overlap_cp_size, peer_start_cp, peer_end_cp = find_rank_overlap(
             self._ri.cp_size, peer_ri.cp_size, self._ri.cp_rank
         )
 
@@ -818,16 +804,14 @@ class PeerRegistrar:
         ):
             if other.attention.enable_attention_dp:
                 # Each selected DP group owns a whole request across its CP ranks.
-                if other.tp_size_per_dp_group == 1 and (
-                    cp == 1 or other.head_tp == (cp, other.cp_rank)
-                ):
+                if other.tp_size_per_dp_group == 1:
                     return
             elif cp > 1 and other.tp_size == 1:
                 return
         raise ValueError(
-            f"DKV group of {dkv.dkv_size} ranks requires an MLA peer with matching page size "
+            f"DKV group of {dkv.dkv_size} ranks requires an MLA receiver with matching page size "
             f"and attention DP or Helix CP. Helix CP must be a multiple or a divisor of "
-            f"{dkv.dkv_size} (peer TP={other.tp_size}, CP={other.cp_size}, PP={other.pp_size})."
+            f"{dkv.dkv_size} (receiver TP={other.tp_size}, CP={other.cp_size}, PP={other.pp_size})."
         )
 
     def _owns_tp_fan_in(self, peer_rank_info: RankInfo) -> bool:
@@ -856,35 +840,18 @@ class PeerRegistrar:
     ) -> bool:
         """Return whether this rank owns the transfer of one view pair.
 
-        ``pool_idx`` indexes the layer group's ``pool_views`` list (one view
-        per role class; several views may share a physical pool). Each view
-        is kind-homogeneous, so ownership is a single per-view decision:
-        replicated views use one sender per fan-in group (the policy returns
-        None for them), sharded views retain head-duplication routing.
-
-        For mamba layer groups, ownership is based on mamba's own TP routing
-        (independent of attention's duplicate-head logic):
-        - If mamba_tp == 1 (attention_dp enabled): fan-in election (one sender)
-        - Otherwise: always send (each rank owns unique TP-sharded state)
+        Each DKV sender owns its target pages. The destination CP rank must also own them.
+        A standalone drafter sends the full window for each overlapping head.
+        Recurrent state follows its own shard group. Other views use the policy for their cache kind.
+        Replicated views elect one sender for each destination.
         """
         layer_group = self._self_ext_cache.page_table.layer_groups[layer_group_id]
         pool_view = layer_group.pool_views[pool_idx]
-        if is_standalone_draft_group(layer_group):
-            # Registration validates the two head grids and their divisibility.
-            assert self._ri.head_tp is not None and peer_rank_info.head_tp is not None
-            size, rank = self._ri.head_tp
-            peer_size, peer_rank = peer_rank_info.head_tp
-            _, start, end = self._find_overlap(size, peer_size, rank)
-            return start <= peer_rank < end
-        if layer_group.kind == CacheKind.PAGED and self._ri.dkv_size > 1:
-            # With CP1 every DKV rank contributes pages to the selected DP rank.
-            return dkv_helix_shares_pages(
-                self._ri.dkv_size, self._ri.tp_rank, peer_rank_info.cp_size, peer_rank_info.cp_rank
-            )
         # Delegate to the policy's should_send. None means fan-in election.
         policy = self._get_policy(layer_group.kind)
         kwargs = {}
         if layer_group.kind == CacheKind.PAGED:
+            kwargs["layer_group"] = layer_group
             # The sending-side duplication factor of this view pair, not one
             # factor for the whole rank.
             kwargs["duplicate_head_factor"] = peer_overlap.duplicate_head_factors_for(

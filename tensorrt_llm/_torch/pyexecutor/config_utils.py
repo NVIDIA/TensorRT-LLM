@@ -33,14 +33,18 @@ class _NamedLayerType(Protocol):
 _LayerType = Union[str, _NamedLayerType]
 
 
-def disagg_role(llm_args: Optional[Union["TorchLlmArgs", dict]]) -> str:
-    """Resolve the worker role from argument overrides before the environment."""
-    overrides = (llm_args.get("env_overrides") if isinstance(llm_args, dict)
-                 else getattr(llm_args, "env_overrides", None))
+def configured_disagg_role(llm_args: "TorchLlmArgs | None") -> str | None:
+    """Resolve an explicit worker role from argument overrides before the environment."""
+    overrides = getattr(llm_args, "env_overrides", None)
     role = (overrides or {}).get("TRTLLM_DISAGG_ROLE")
     if role is None:
         role = os.environ.get("TRTLLM_DISAGG_ROLE")
-    return normalize_disagg_role(role) or "generation"
+    return normalize_disagg_role(role)
+
+
+def disagg_role(llm_args: "TorchLlmArgs | None") -> str:
+    """Default to generation when the worker has no recognized role."""
+    return configured_disagg_role(llm_args) or "generation"
 
 
 def resolve_cache_transceiver_config(
