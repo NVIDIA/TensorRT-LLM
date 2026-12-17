@@ -43,6 +43,8 @@ from ._arch_index import (MODEL_ARCH_TO_MODULE, SPEC_MODE_TO_MODULE,
                           is_builtin_zoo_module)
 
 if TYPE_CHECKING:
+    from ...llmapi.llm_args import TorchLlmArgs
+    from ..modeling_v2._router_index import RecurrentStateDtypePolicy
     from ..recurrent_state_spec import RecurrentStateSpec
     # The checkpoints package imports this module, so import its loader base
     # classes for type checking only.
@@ -677,6 +679,14 @@ class DecoderModelForCausalLM(nn.Module,
     # The model-specific TorchLlmArgs fields this model implements; the loader
     # rejects a set one that is not listed.
     model_specific_llm_args: ClassVar[frozenset[str]] = frozenset()
+    # Set this flag when the model splits the sequence across Ulysses CP ranks.
+    # Ulysses does not prescribe the persistent KV cache layout. The default
+    # MHA/GQA cache manager assumes each rank stores the full sequence for
+    # its share of KV heads across TP x CP. For other layouts, a model can
+    # supply a compatible manager through ``RuntimeHooks.kv_cache_manager_cls``.
+    # Verify that KV estimation, allocation, and attention writes use the
+    # same layout on each rank.
+    supports_cp_ulysses: ClassVar[bool] = False
     # Opt in once ``forward`` computes the same output from ``inputs_embeds`` as
     # from ids and every layer that reads ids after the input embedding treats an
     # embedding row like an image row (``prompt_embeds_model_inputs``).
@@ -776,6 +786,7 @@ class DecoderModelForCausalLM(nn.Module,
         self.model = model
         self.pp_rank = config.mapping.pp_rank
         self.pp_size = config.mapping.pp_size
+        weight = None
         self.has_custom_lm_head = False
 
         # Quant config for lm_head (applies to both the attention-DP replicated
@@ -827,7 +838,7 @@ class DecoderModelForCausalLM(nn.Module,
                 output_dtype=config.lm_head_output_dtype,
             )
 
-            if self.has_custom_lm_head:
+            if weight is not None:
                 with torch.no_grad():
                     if config.mapping.tp_size > 1:
                         weight = split_matrix_tp(
@@ -947,6 +958,18 @@ class DecoderModelForCausalLM(nn.Module,
             pretrained_config: The loaded Hugging Face config.
         """
         return False
+
+    @staticmethod
+    def get_recurrent_state_dtype(
+            pretrained_config: Any, requested_dtype: Optional[torch.dtype],
+            stochastic_rounding: bool) -> Optional[torch.dtype]:
+        """Choose or validate the SSM cache dtype during loading and plane construction.
+
+        Raise to reject a request. Returning None preserves an explicit
+        request and lets auto use checkpoint defaults. VLM wrappers forward
+        the request to the text model that declares their state.
+        """
+        return requested_dtype
 
     @staticmethod
     def get_recurrent_kv_cache_manager_cls(
@@ -1445,6 +1468,50 @@ def resolve_model_class(pretrained_config: Any) -> Optional[type]:
     if not architectures:
         return None
     return get_registered_model_class(architectures[0])
+
+
+def _resolve_recurrent_state_dtype_provider(
+        pretrained_config: Any) -> "RecurrentStateDtypePolicy":
+    """Resolve the same callable for plane construction and cache invalidation."""
+    model_cls = resolve_model_class(pretrained_config)
+    default = DecoderModelForCausalLM.get_recurrent_state_dtype
+    policy = getattr(model_cls, "get_recurrent_state_dtype", default)
+    if policy is default:
+        from ..modeling_v2._router_index import get_recurrent_state_dtype_policy
+        return get_recurrent_state_dtype_policy(pretrained_config) or default
+    return policy
+
+
+def resolve_recurrent_state_dtype(
+        pretrained_config: Any, requested_dtype: Optional[torch.dtype],
+        stochastic_rounding: bool) -> Optional[torch.dtype]:
+    """Apply the registered model's cache policy, leaving None for the caller's auto fallback."""
+    policy = _resolve_recurrent_state_dtype_provider(pretrained_config)
+    return policy(pretrained_config, requested_dtype,
+                  stochastic_rounding) or requested_dtype
+
+
+def resolve_text_recurrent_state_dtype(
+        pretrained_config: Any,
+        requested_dtype: Optional[torch.dtype],
+        stochastic_rounding: bool,
+        *,
+        text_field: str = "text_config") -> Optional[torch.dtype]:
+    """Prefer the selected decoder's model dtype after both cache declarations."""
+    from ..pyexecutor.config_utils import (resolve_hf_torch_dtype,
+                                           resolve_ssm_cache_dtype)
+
+    text_config = getattr(pretrained_config, text_field, None)
+    if text_config is None:
+        return requested_dtype
+    dtype = resolve_recurrent_state_dtype(text_config, requested_dtype,
+                                          stochastic_rounding)
+    if dtype is not None:
+        return dtype
+    cache_dtype = resolve_ssm_cache_dtype(pretrained_config,
+                                          text_config=text_config)
+    return (cache_dtype or resolve_hf_torch_dtype(text_config)
+            or resolve_hf_torch_dtype(pretrained_config))
 
 
 def _resolve_recurrent_state_spec_provider(
