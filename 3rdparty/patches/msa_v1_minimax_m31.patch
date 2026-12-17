@@ -249,7 +249,7 @@ index b148d83..8b025cb 100644
  except ImportError:
      pass
 diff --git a/inference/msa_v1/attention/decode/q8kv4/csrc/api/decode_attention_api.cpp b/inference/msa_v1/attention/decode/q8kv4/csrc/api/decode_attention_api.cpp
-index 54398bb..1c69c69 100644
+index 54398bb..3b30ca4 100644
 --- a/inference/msa_v1/attention/decode/q8kv4/csrc/api/decode_attention_api.cpp
 +++ b/inference/msa_v1/attention/decode/q8kv4/csrc/api/decode_attention_api.cpp
 @@ -16,11 +16,23 @@
@@ -300,7 +300,19 @@ index 54398bb..1c69c69 100644
  constexpr int64_t kStreamKMergeBytesPerHead = 128 * sizeof(at::BFloat16) + sizeof(float);
  
  struct StreamKSchedule {
-@@ -152,10 +167,16 @@ static inline uint64_t pack_work_range_host(int begin, int end) {
+@@ -142,6 +157,11 @@ struct StreamKSchedule {
+   int tail_items = 0;
+ };
+ 
++// TensorRT-LLM: the largest batch index or KV head a packed work item holds (16 bits each).
++constexpr int kMaxPackedWorkIndex = 0xffff;
++// TensorRT-LLM: the largest grid.y of a launch, which the split-KV reductions use for packed rows.
++constexpr int kMaxReductionGridRows = 65535;
++
+ static inline uint64_t pack_work_info_host(int qo_tile, int head, int batch) {
+   return (static_cast<uint64_t>(static_cast<uint32_t>(qo_tile)) << 32) |
+          (static_cast<uint64_t>(head & 0xffff) << 16) | static_cast<uint64_t>(batch & 0xffff);
+@@ -152,10 +172,16 @@ static inline uint64_t pack_work_range_host(int begin, int end) {
           static_cast<uint64_t>(static_cast<uint32_t>(begin));
  }
  
@@ -318,7 +330,7 @@ index 54398bb..1c69c69 100644
    // Kernel tiles per item (one per page) and per plan tile.
    int const kernel_tile = 128;
    int const tiles_per_plan_tile = kv_tile_size / kernel_tile;
-@@ -192,15 +213,17 @@ static StreamKSchedule build_stream_k_schedule(const std::vector<int32_t> &packe
+@@ -192,15 +218,17 @@ static StreamKSchedule build_stream_k_schedule(const std::vector<int32_t> &packe
    std::vector<int> segments(tail_items, 0);
    int const pieces =
        tail_items > 0
@@ -340,7 +352,7 @@ index 54398bb..1c69c69 100644
        if (end <= begin)
          continue;
        per_cta[local * pieces + piece].push_back(
-@@ -281,6 +304,9 @@ static std::vector<int32_t> tensor_to_vec_i32(const at::Tensor &t) {
+@@ -281,6 +309,9 @@ static std::vector<int32_t> tensor_to_vec_i32(const at::Tensor &t) {
  // ============================================================================
  // VariantManager — loads and caches JIT-compiled kernel .so files
  // ============================================================================
@@ -350,7 +362,7 @@ index 54398bb..1c69c69 100644
  class VariantManager {
  public:
    static VariantManager &instance() {
-@@ -294,7 +320,7 @@ public:
+@@ -294,7 +325,7 @@ public:
      if (it != plan_fn_cache_.end())
        return it->second;
      auto jit_fn =
@@ -359,7 +371,7 @@ index 54398bb..1c69c69 100644
      auto fn = jit_fn((int64_t)device).cast<tvm::ffi::Function>();
      plan_fn_cache_[device] = fn;
      return fn;
-@@ -305,11 +331,22 @@ public:
+@@ -305,11 +336,22 @@ public:
      if (it != reduction_fn_cache_.end())
        return it->second;
      auto jit_fn =
@@ -383,7 +395,7 @@ index 54398bb..1c69c69 100644
    tvm::ffi::Function get_fmha_fwd_sparse_variant(int topk, bool split_kv, int device,
                                                   int gqa_ratio, bool output_mxfp8) {
      uint64_t const split_key = split_kv ? 1 : 0;
-@@ -324,7 +361,7 @@ public:
+@@ -324,7 +366,7 @@ public:
          return it->second;
      }
      auto jit_fn = tvm::ffi::Function::GetGlobalRequired(
@@ -392,7 +404,7 @@ index 54398bb..1c69c69 100644
      auto fn = jit_fn((int64_t)topk, split_kv, (int64_t)device, (int64_t)gqa_ratio,
                       output_mxfp8 ? "mxfp8" : "bf16")
                    .cast<tvm::ffi::Function>();
-@@ -340,10 +377,12 @@ private:
+@@ -340,10 +382,12 @@ private:
  
    std::unordered_map<int, tvm::ffi::Function> plan_fn_cache_;
    std::unordered_map<int, tvm::ffi::Function> reduction_fn_cache_;
@@ -405,7 +417,7 @@ index 54398bb..1c69c69 100644
  
  static void call_plan(at::Tensor qo_segment_offsets, at::Tensor qo_segment_lens,
                        at::Tensor kv_segment_lens, at::Tensor packed_work_range,
-@@ -403,6 +442,14 @@ PlanInfo _make_decode_plan_impl(at::Tensor qo_segment_lens, at::Tensor kv_segmen
+@@ -403,6 +447,14 @@ PlanInfo _make_decode_plan_impl(at::Tensor qo_segment_lens, at::Tensor kv_segmen
    int num_ctas = get_num_cta(device);
    if (usable_SM_count > 0)
      num_ctas = std::min(usable_SM_count, num_ctas);
@@ -420,7 +432,20 @@ index 54398bb..1c69c69 100644
  
    int orig_num_qo_heads = num_qo_heads;
    int const pack_factor = num_qo_heads / num_kv_heads;
-@@ -472,18 +519,50 @@ PlanInfo _make_decode_plan_impl(at::Tensor qo_segment_lens, at::Tensor kv_segmen
+@@ -426,6 +478,12 @@ PlanInfo _make_decode_plan_impl(at::Tensor qo_segment_lens, at::Tensor kv_segmen
+ 
+   // Build offsets
+   int batch_len = qo_lens.size();
++  // TensorRT-LLM: every schedule (static, stream-K and the device planner) packs the batch index and
++  // the KV head of a work item into 16 bits each.
++  TORCH_CHECK(batch_len <= kMaxPackedWorkIndex + 1 && num_qo_heads <= kMaxPackedWorkIndex + 1,
++              "Q8KV4 sparse decode schedules at most ", kMaxPackedWorkIndex + 1,
++              " requests and KV heads; got ", batch_len, " requests and ", num_qo_heads,
++              " KV heads");
+   std::vector<int32_t> qo_offsets(batch_len + 1);
+   qo_offsets[0] = 0;
+   for (int i = 0; i < batch_len; ++i)
+@@ -472,18 +530,50 @@ PlanInfo _make_decode_plan_impl(at::Tensor qo_segment_lens, at::Tensor kv_segmen
    int64_t lse_total = 0;
    bool use_stream_k = false;
  
@@ -475,7 +500,7 @@ index 54398bb..1c69c69 100644
                    "stream-K schedule cut an item into ", schedule.max_splits,
                    " segments; the in-kernel merge stages at most ", kStreamKMergeMaxSlots);
        num_kv_splits = schedule.max_splits;
-@@ -510,7 +589,67 @@ PlanInfo _make_decode_plan_impl(at::Tensor qo_segment_lens, at::Tensor kv_segmen
+@@ -510,7 +600,67 @@ PlanInfo _make_decode_plan_impl(at::Tensor qo_segment_lens, at::Tensor kv_segmen
      // Otherwise the caller's split choice stands and the legacy plan below is used.
    }
  
@@ -544,7 +569,20 @@ index 54398bb..1c69c69 100644
      // ---- Fixed split or no-split plan ----
      packed_work_range = allocate_plan_buffer(num_ctas, device, torch::kInt64);
      int64_t query_tiles = 0;
-@@ -612,20 +751,31 @@ at::Tensor _run_decode_impl(at::Tensor q, at::Tensor k, at::Tensor v, PlanInfo &
+@@ -546,6 +696,12 @@ PlanInfo _make_decode_plan_impl(at::Tensor qo_segment_lens, at::Tensor kv_segmen
+               nkv_per_row, ws_lse, lse_total, pack_factor, stream_int, device);
+   }
+   info.stream_k = use_stream_k;
++  // TensorRT-LLM: a split plan that does not merge in the kernel runs a separate reduction launch
++  // with one grid row (grid.y) per packed query row.
++  TORCH_CHECK(num_kv_splits <= 1 || !workspace_o.defined() || use_stream_k ||
++                  total_qo_len <= kMaxReductionGridRows,
++              "Q8KV4 split-KV decode reduces at most ", kMaxReductionGridRows,
++              " packed query rows (query tokens x Q heads per KV head); got ", total_qo_len);
+ 
+   info.packed_work_range = packed_work_range;
+   info.packed_work_info = packed_work_info;
+@@ -612,20 +768,31 @@ at::Tensor _run_decode_impl(at::Tensor q, at::Tensor k, at::Tensor v, PlanInfo &
    // reduction launch is skipped.
    bool const in_kernel_merge = plan.stream_k;
    bool const output_mxfp8 = out_scale.numel() != 0;
@@ -581,7 +619,7 @@ index 54398bb..1c69c69 100644
          tensor_or_null(plan.qo_offset),
          run_num_kv_splits,
          in_kernel_split_kv ? tvm::ffi::Tensor(nullptr) : tensor_or_null(plan.kv_tile_begin_indices),
-@@ -638,7 +788,8 @@ at::Tensor _run_decode_impl(at::Tensor q, at::Tensor k, at::Tensor v, PlanInfo &
+@@ -638,7 +805,8 @@ at::Tensor _run_decode_impl(at::Tensor q, at::Tensor k, at::Tensor v, PlanInfo &
          torch_to_tvm(topk_indices), torch_to_tvm(k_scale), torch_to_tvm(v_scale),
          (int64_t)pack_factor, (int64_t)plan.q_tokens_per_batch, plan.qo_len_uniform,
          use_uniform_full_page_kv_len, tensor_or_null(plan.kv_split_count),
@@ -591,7 +629,7 @@ index 54398bb..1c69c69 100644
    };
  
    int fmha_fwd_runtime_topk = static_cast<int>(topk_indices.size(2));
-@@ -668,7 +819,7 @@ at::Tensor _run_decode_impl(at::Tensor q, at::Tensor k, at::Tensor v, PlanInfo &
+@@ -668,7 +836,7 @@ at::Tensor _run_decode_impl(at::Tensor q, at::Tensor k, at::Tensor v, PlanInfo &
    if (fmha_fwd_sparse_candidate) {
      auto variant_fn =
          mgr.get_fmha_fwd_sparse_variant(fmha_fwd_runtime_topk, use_split_kv, device, pack_factor,
@@ -600,7 +638,7 @@ index 54398bb..1c69c69 100644
      call_fmha_variant(variant_fn, fmha_fwd_run_kv_splits, fmha_fwd_in_kernel_split,
                        fmha_fwd_uniform_full_pages);
    } else {
-@@ -682,7 +833,23 @@ at::Tensor _run_decode_impl(at::Tensor q, at::Tensor k, at::Tensor v, PlanInfo &
+@@ -682,7 +850,23 @@ at::Tensor _run_decode_impl(at::Tensor q, at::Tensor k, at::Tensor v, PlanInfo &
    }
  
    // Split-KV reduction (separate launch); the balanced schedule merges in the kernel.
