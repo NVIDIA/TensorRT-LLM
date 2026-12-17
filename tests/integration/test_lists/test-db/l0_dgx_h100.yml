@@ -43,6 +43,8 @@ l0_dgx_h100:
   - llmapi/test_llm_api_connector_mooncake.py::test_mooncake_e2e_prefix_reuse_across_tensor_parallel_ranks
   # ------------- Disaggregated serving tests ---------------
   - accuracy/test_disaggregated_serving.py::TestDeepSeekV3Lite::test_gen_only_sync
+  - disaggregated/test_disaggregated_beam_search.py::test_disaggregated_beam_search_v2[beam2-reuse]
+  - disaggregated/test_disaggregated_beam_search.py::test_disaggregated_beam_search_v2[beam4-no-reuse]
   - unittest/llmapi/apps/test_disagg_serving_perf_metrics.py
   - disaggregated/test_workers.py::test_workers_conversation_router
   - disaggregated/test_auto_scaling.py::test_service_discovery[http-kv_cache_aware]
