@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Private build directory for generated kernel sources and extensions.
+"""Private build directory for generated kernel sources and extensions, and the loader of the generated modules.
 
 Every level of `<temp dir>/<name>-<uid>/...` must be a real directory owned by this user and not writable by group
 or others, so no other user can plant a module or library that this process loads.
@@ -8,12 +8,23 @@ or others, so no other user can plant a module or library that this process load
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import stat
+import sys
 import tempfile
+import threading
 from pathlib import Path
+from types import ModuleType
 
-__all__ = ["UnsafeBuildDirectoryError", "private_directory", "write_private_file"]
+__all__ = [
+    "UnsafeBuildDirectoryError",
+    "load_private_module",
+    "private_directory",
+    "write_private_file",
+]
+
+_LOAD_LOCK = threading.RLock()
 
 
 class UnsafeBuildDirectoryError(RuntimeError):
@@ -59,3 +70,23 @@ def write_private_file(path: Path, text: str) -> None:
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+
+
+def load_private_module(name: str, path: Path) -> ModuleType:
+    """Import the file at `path` as module `name`, once per process.
+
+    Concurrent first calls wait for one import, so no caller sees a module whose body has not finished. A failed
+    import leaves no entry in `sys.modules`, so the next call imports again.
+    """
+    with _LOAD_LOCK:
+        module = sys.modules.get(name)
+        if module is None:
+            spec = importlib.util.spec_from_file_location(name, path)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[name] = module
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                sys.modules.pop(name, None)
+                raise
+    return module

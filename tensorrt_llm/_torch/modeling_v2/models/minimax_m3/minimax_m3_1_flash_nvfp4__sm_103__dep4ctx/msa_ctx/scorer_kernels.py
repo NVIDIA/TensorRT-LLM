@@ -22,16 +22,14 @@ from __future__ import annotations
 
 import functools
 import hashlib
-import importlib.util
 import struct
-import sys
 from pathlib import Path
 
 import numpy as np
 import triton
 import triton.language as tl
 
-from .private_files import private_directory, write_private_file
+from .private_files import load_private_module, private_directory, write_private_file
 
 __all__ = [
     "CHUNK_CHOICES",
@@ -246,16 +244,7 @@ def _load_variant(tag: str, src: str, class_name: str):
     path = private_directory("msa_ctx_scorer") / f"q8kv8_indexer_prefill_{tag}_{digest}.py"
     write_private_file(path, src)
     name = f"msa_ctx_q8kv8_indexer_prefill_{tag}_{digest}"
-    module = sys.modules.get(name)
-    if module is None:
-        spec = importlib.util.spec_from_file_location(name, path)
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[name] = module
-        try:
-            spec.loader.exec_module(module)
-        except BaseException:
-            sys.modules.pop(name, None)
-            raise
+    module = load_private_module(name, path)
     cls = getattr(module, class_name)
     cls.kernel.set_name_prefix(cls.__name__, remove_cutlass_symbol=True, keep_mangled_name=False)
     return cls
