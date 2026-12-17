@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 # SPDX-License-Identifier: Apache-2.0
+# Reference: vllm-project/vllm-omni at 4f62d6809d8082040aa79d18c8d44f3bab3e833b
+# vllm_omni/diffusion/models/cosmos3_nano_sim_bimanual/pipeline_cosmos3_nano_sim_transfer.py
 """Offline causal control-video generation with a bounded request-local KV cache."""
 
 from __future__ import annotations
@@ -8,25 +10,40 @@ from __future__ import annotations
 import json
 import math
 from io import BytesIO
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
+from diffusers.utils.torch_utils import randn_tensor
 from torchvision.transforms import InterpolationMode
 from torchvision.transforms.functional import resize
 
+from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
 from tensorrt_llm._torch.visual_gen.pipeline import ExtraParamSchema, RefSlotSpec
 from tensorrt_llm._torch.visual_gen.pipeline_registry import register_pipeline
+from tensorrt_llm._torch.visual_gen.quantization.transformer_quant_dispatcher import (
+    TransformerQuantSchedule,
+)
+from tensorrt_llm._torch.visual_gen.utils import make_noise_generator
+from tensorrt_llm.logger import logger
 
-from .defaults import COSMOS3_EXTRA_SPECS, VIDEO_RES_SIZE_INFO, _validate_precomputed_control_hint
+from .defaults import (
+    COSMOS3_DEFAULT_RESOLUTION_TEMPLATE,
+    COSMOS3_DURATION_TEMPLATE,
+    COSMOS3_EXTRA_SPECS,
+    _validate_precomputed_control_hint,
+    find_closest_target_size,
+)
 from .guardrails import check_video_safety
+from .parameter_resolver import SIM_TRANSFER_HINTS, Cosmos3TransferSettings
 from .pipeline_cosmos3 import (
     COSMOS3_GENERATOR_OFFLOAD_COMPONENT,
     COSMOS3_REASONER_OFFLOAD_COMPONENT,
     COSMOS3_VIDEO_GUARDRAIL_OFFLOAD_COMPONENT,
     Cosmos3OmniMoTPipeline,
+    _aspect_ratio_bucket,
 )
+from .sampling import SamplingSchedule
 from .transfer import CONTROL_DIRECTIVE_TEMPLATE, pad_temporal_frames, uint8_cthw_to_normalized_5d
 from .transformer_sim_transfer import Cosmos3SimTransferTransformer, TransferHistory
 
@@ -34,6 +51,21 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.visual_gen.executor import DiffusionRequest
 
 Control = bytes | dict[str, object] | bool | None
+
+MAX_CONTROL_FRAME_PIXELS = 3840 * 2160
+MAX_CONTROL_CLIP_BYTES = 4 * 1024**3
+
+
+def validate_control_budget(
+    source_width: int, source_height: int, height: int, width: int, num_frames: int
+) -> None:
+    """Bound source-frame decoding and aggregate resized storage before allocation."""
+    if source_width * source_height > MAX_CONTROL_FRAME_PIXELS:
+        raise ValueError("Sim-Transfer control frames may contain at most 3840x2160 pixels")
+    # Depth resize uses FP32; reserve that larger footprint for every control type.
+    if height * width * num_frames * 3 * 4 > MAX_CONTROL_CLIP_BYTES:
+        raise ValueError("Sim-Transfer resized control clip exceeds the 4 GiB decoded-media budget")
+
 
 SYSTEM_PROMPT = (
     "You are a helpful assistant that generates images or videos following the user's instructions"
@@ -44,6 +76,7 @@ SYSTEM_PROMPT = (
 def format_transfer_prompt(
     prompt: str, hint: str, num_frames: int, fps: float, height: int, width: int, emphasize: bool
 ) -> str:
+    """Apply the checkpoint prompt metadata and optional control directive."""
     fps = round(fps)
     if fps <= 0:
         raise ValueError("Prompt FPS must round to a positive integer")
@@ -58,23 +91,14 @@ def format_transfer_prompt(
             obj.pop("duration", None)
             obj.pop("fps", None)
         obj["resolution"] = {"H": height, "W": width}
-        ratio = next(
-            (
-                r
-                for sizes in VIDEO_RES_SIZE_INFO.values()
-                for r, size in sizes.items()
-                if size == (width, height)
-            ),
-            None,
-        )
-        if ratio is not None:
-            obj["aspect_ratio"] = ratio
+        obj["aspect_ratio"] = _aspect_ratio_bucket(height, width)
         formatted = json.dumps(obj)
     else:
         formatted = (
-            f"{prompt.strip().rstrip('.')}. The video is {num_frames / fps:.1f} "
-            f"seconds long and is of {fps:.0f} FPS. "
-            f"This video is of {height}x{width} resolution."
+            f"{prompt.strip().rstrip('.')}. "
+            + COSMOS3_DURATION_TEMPLATE.format(duration=num_frames / fps, fps=fps)
+            + " "
+            + COSMOS3_DEFAULT_RESOLUTION_TEMPLATE.format(height=height, width=width)
         )
     if emphasize:
         formatted += CONTROL_DIRECTIVE_TEMPLATE.format(hints=hint)
@@ -82,9 +106,13 @@ def format_transfer_prompt(
 
 
 def validate_transfer_control(value: object) -> None:
-    """Only precomputed, unit-weight controls are supported by this student."""
+    """Only precomputed, unit-weight controls are supported by Sim-Transfer."""
     if value is None or value is False:
         return
+    if value is True:
+        raise ValueError(
+            "Sim-Transfer requires precomputed control bytes; automatic extraction is unsupported"
+        )
     if isinstance(value, dict):
         unknown = set(value) - {"control", "control_weight"}
         if unknown:
@@ -92,6 +120,43 @@ def validate_transfer_control(value: object) -> None:
         if value.get("control_weight", 1.0) != 1.0:
             raise ValueError("Sim-Transfer single-control weight must equal 1.0")
     _validate_precomputed_control_hint(value)
+
+
+def control_video_info(data: bytes) -> tuple[int, int, float]:
+    """Read width, height and frame rate from the control stream header."""
+    import av
+
+    with av.open(BytesIO(data)) as container:
+        if not container.streams.video:
+            raise ValueError("Control media contains no video stream")
+        stream = container.streams.video[0]
+        rate = stream.average_rate or stream.guessed_rate
+        if rate is None or not math.isfinite(float(rate)) or float(rate) <= 0.5:
+            raise ValueError("Control video must declare an FPS greater than 0.5")
+        validate_control_budget(stream.width, stream.height, 1, 1, 1)
+        return stream.width, stream.height, float(rate)
+
+
+def resolve_control_size(
+    source_width: int, source_height: int, height: int | None, width: int | None
+) -> tuple[int, int]:
+    """Choose a 480-tier, patch-aligned size without stretching the control geometry."""
+    if source_width <= 0 or source_height <= 0:
+        raise ValueError("Control video must declare positive dimensions")
+    if (height is None) != (width is None):
+        raise ValueError("Specify both height and width, or omit both")
+    ratio = source_width / source_height
+    if height is None:
+        width, height = find_closest_target_size(source_height, source_width, 480)
+        if abs((width / height) / ratio - 1) > 0.03:
+            # Off-table ratios retain the 480 short side, rounded to the VAE patch grid.
+            height = 480 if ratio >= 1 else max(32, round(480 / ratio / 32) * 32)
+            width = max(32, round(height * ratio / 32) * 32)
+    if height <= 0 or width <= 0 or height % 32 or width % 32:
+        raise ValueError("Sim-Transfer dimensions must be positive multiples of 32")
+    if abs((width / height) / ratio - 1) > 0.03:
+        raise ValueError("Requested dimensions distort the control aspect ratio by more than 3%")
+    return height, width
 
 
 def decode_control(
@@ -114,7 +179,13 @@ def decode_control(
     }
     frames = []
     with av.open(BytesIO(data)) as container:
+        if not container.streams.video:
+            raise ValueError("Control media contains no video stream")
+        stream = container.streams.video[0]
+        validate_control_budget(stream.width, stream.height, height, width, num_frames)
         for frame in container.decode(video=0):
+            if (frame.width, frame.height) != (stream.width, stream.height):
+                raise ValueError("Control frame dimensions differ from the stream header")
             pixels = torch.from_numpy(frame.to_ndarray(format="rgb24")).permute(2, 0, 1)
             if hint == "depth":
                 pixels = pixels.float()
@@ -136,10 +207,48 @@ def decode_control(
 @register_pipeline(
     "Cosmos3NanoSimTransferPipeline",
     hf_ids=["nvidia/Cosmos3-Nano-Sim-Transfer"],
+    defaults={"kv_cache_inference_size": None, "attention_sink_size": None},
     doc="Causal Cosmos3 control-video generation with bounded KV history.",
 )
 class Cosmos3NanoSimTransferPipeline(Cosmos3OmniMoTPipeline):
     transformer: Cosmos3SimTransferTransformer
+    supports_control_video = True
+
+    def __init__(self, pipeline_config: DiffusionPipelineConfig) -> None:
+        self._check_serving_config(pipeline_config)
+        try:
+            import av  # noqa: F401
+        except ImportError as exc:
+            raise ImportError("Install PyAV (pip install 'av>=16,<20') for Sim-Transfer") from exc
+        self.transfer_settings: Cosmos3TransferSettings | None = None
+        self.window_frames: int | None = None
+        self.sink_frames: int | None = None
+        super().__init__(pipeline_config)
+
+    @staticmethod
+    def _check_serving_config(config: DiffusionPipelineConfig) -> None:
+        """Reject unsupported engine features before allocating model weights."""
+        model = config.model_configs["transformer"]
+        if config.visual_gen_mapping is not None and config.visual_gen_mapping.world_size != 1:
+            raise ValueError("Sim-Transfer currently requires a single GPU")
+        if config.cuda_graph.enable or config.torch_compile.enable:
+            raise ValueError(
+                "Sim-Transfer requires cuda_graph_config.enable=false and torch_compile_config.enable=false"
+            )
+        schedule = TransformerQuantSchedule.from_config(model)
+        if schedule.linear or schedule.attention:
+            raise ValueError("Sim-Transfer does not support per-step quantization ignore_steps")
+        quant = model.quant_config
+        if (
+            quant.quant_algo is not None
+            or quant.kv_cache_quant_algo is not None
+            or model.quant_config_dict
+        ):
+            raise ValueError("Sim-Transfer supports only unquantized BF16 checkpoints")
+        if model.attention.quant_attention_config or model.attention.sparse_attention_config:
+            raise ValueError("Sim-Transfer requires dense, unquantized attention")
+        if model.cache is not None:
+            raise ValueError("Sim-Transfer does not support denoiser cache acceleration")
 
     def resolve_warmup_plan(self) -> tuple[list[tuple[int, int, int]], int]:
         """Skip synthetic warmup, including explicitly configured shapes."""
@@ -154,43 +263,22 @@ class Cosmos3NanoSimTransferPipeline(Cosmos3OmniMoTPipeline):
 
     def _read_checkpoint_settings(self, checkpoint_dir: str) -> None:
         super()._read_checkpoint_settings(checkpoint_dir)
-        index = json.loads((Path(checkpoint_dir) / "model_index.json").read_text())
-        self.manifest = index["_cosmos3_nano_sim_bimanual"]
-        if self.manifest["schema_version"] != 1:
-            raise ValueError("Unsupported Sim-Transfer manifest schema version")
-        if self.manifest["chunk_size"] != 1 or not self.manifest["video_temporal_causal"]:
-            raise ValueError("Sim-Transfer requires a causal one-frame checkpoint")
-        if self.manifest["fixed_step_sampler_config"]["sample_type"] != "sde":
-            raise ValueError("Sim-Transfer currently requires the distilled SDE sampler")
-        transformer_config = json.loads(
-            (Path(checkpoint_dir) / "transformer/config.json").read_text()
+        self.transfer_settings = self.resolver.config().transfer
+        if self.transfer_settings is None:
+            raise ValueError("Sim-Transfer requires a control_video checkpoint")
+        settings = self.transfer_settings
+        self.window_frames = self.pipeline_config.extra_attrs.get("kv_cache_inference_size")
+        self.sink_frames = self.pipeline_config.extra_attrs.get("attention_sink_size")
+        if self.window_frames is None:
+            self.window_frames = settings.window_frames
+        if self.sink_frames is None:
+            self.sink_frames = settings.sink_frames
+        TransferHistory(self.window_frames, self.sink_frames, 1)
+        logger.info(
+            f"Sim-Transfer bounded history: kv_cache_inference_size={self.window_frames}, "
+            f"attention_sink_size={self.sink_frames}; export no_eviction={settings.no_eviction} "
+            "is not used by this bounded runtime."
         )
-        transformer_manifest = transformer_config["cosmos3_nano_sim_bimanual"]
-        for key, value in self.manifest.items():
-            if key in transformer_manifest and transformer_manifest[key] != value:
-                raise ValueError(f"Conflicting Sim-Transfer manifest field: {key}")
-        conditioning = transformer_manifest["conditioning"]
-        if (
-            conditioning["mode"] != "control_video"
-            or not conditioning["share_vision_temporal_positions"]
-            or conditioning["transfer_control_attention_mode"] != "causal_control_with_rgb_history"
-        ):
-            raise ValueError("Unsupported Sim-Transfer conditioning contract")
-        if (
-            self.manifest["latent_patch_size"] != 2
-            or self.manifest["vae_spatial_compression_factor"] != 16
-            or self.manifest["temporal_compression_factor"] != 4
-        ):
-            raise ValueError(
-                "Sim-Transfer requires patch size 2 and 16x spatial / 4x temporal VAE compression"
-            )
-        scheduler = json.loads(
-            (Path(checkpoint_dir) / "scheduler/scheduler_config.json").read_text()
-        )
-        if scheduler["fixed_step_sampler_config"] != self.manifest["fixed_step_sampler_config"]:
-            raise ValueError(
-                "Sim-Transfer manifest and scheduler disagree on the distilled schedule"
-            )
 
     @property
     def default_generation_params(self) -> dict[str, int | float]:
@@ -207,27 +295,20 @@ class Cosmos3NanoSimTransferPipeline(Cosmos3OmniMoTPipeline):
     def extra_param_specs(self) -> dict[str, ExtraParamSchema]:
         specs = {
             key: COSMOS3_EXTRA_SPECS[key]
-            for key in ("depth", "seg", "edge", "blur", "emphasize_control_in_prompt")
+            for key in (*SIM_TRANSFER_HINTS, "emphasize_control_in_prompt")
         }
-        for hint in ("depth", "seg", "edge", "blur"):
+        for hint in SIM_TRANSFER_HINTS:
             specs[hint] = specs[hint].model_copy(
                 update={
                     "validator": validate_transfer_control,
                     "description": "Precomputed control video as encoded MP4/AVI bytes; weight must be 1.0.",
                 }
             )
+        specs["emphasize_control_in_prompt"] = specs["emphasize_control_in_prompt"].model_copy(
+            update={"default": None}
+        )
         specs.update(
-            window_frames=ExtraParamSchema(
-                type="int",
-                default=30,
-                description="Total latent-frame KV window, including sinks and current frame.",
-            ),
-            sink_frames=ExtraParamSchema(
-                type="int",
-                default=3,
-                description="Initial latent-frame pairs retained throughout generation.",
-            ),
-            max_prompt_tokens=ExtraParamSchema(
+            max_sequence_length=ExtraParamSchema(
                 type="int",
                 default=4096,
                 description="Reject prompts exceeding this token count; never truncate.",
@@ -244,12 +325,15 @@ class Cosmos3NanoSimTransferPipeline(Cosmos3OmniMoTPipeline):
             raise ValueError("The distilled Sim-Transfer model does not use a negative prompt")
         if req.params.image_reference or req.params.video_reference:
             raise ValueError("Supply one precomputed depth, seg, edge, or blur control")
+        specified = req.params.model_fields_set
         return self.forward(
             prompt=req.prompt,
-            height=req.params.height,
-            width=req.params.width,
+            height=req.params.height if "height" in specified else None,
+            width=req.params.width if "width" in specified else None,
             num_frames=req.params.num_frames,
-            frame_rate=req.params.frame_rate,
+            frame_rate=req.params.frame_rate
+            if "frame_rate" in specified or "num_frames" not in specified
+            else None,
             seed=req.params.seed,
             guidance_scale=req.params.guidance_scale,
             num_inference_steps=req.params.num_inference_steps,
@@ -261,14 +345,12 @@ class Cosmos3NanoSimTransferPipeline(Cosmos3OmniMoTPipeline):
         self,
         prompt: str | list[str],
         *,
-        height: int = 480,
-        width: int = 832,
+        height: int | None = None,
+        width: int | None = None,
         num_frames: int = 121,
-        frame_rate: float = 30.0,
+        frame_rate: float | None = None,
         seed: int = 42,
-        window_frames: int = 30,
-        sink_frames: int = 3,
-        max_prompt_tokens: int = 4096,
+        max_sequence_length: int = 4096,
         guidance_scale: float = 1.0,
         num_inference_steps: int = 4,
         emphasize_control_in_prompt: bool | None = None,
@@ -280,23 +362,11 @@ class Cosmos3NanoSimTransferPipeline(Cosmos3OmniMoTPipeline):
             prompt = prompt[0]
         if not isinstance(prompt, str):
             raise ValueError("Sim-Transfer requires a text prompt")
-        if (
-            height < 1
-            or width < 1
-            or num_frames < 1
-            or not math.isfinite(frame_rate)
-            or frame_rate <= 0
-        ):
-            raise ValueError("Video dimensions, frame count, and FPS must be positive")
-        if height % 32 or width % 32:
-            raise ValueError("Sim-Transfer dimensions must be multiples of 32")
-        schedule = self.manifest["fixed_step_sampler_config"]["t_list"]
-        if guidance_scale != 1.0 or num_inference_steps != len(schedule):
-            raise ValueError(
-                "Sim-Transfer requires guidance_scale=1 and its fixed four-step schedule"
-            )
+        if num_frames < 1:
+            raise ValueError("Video frame count must be positive")
+        self.sampling.validate_request(num_inference_steps, guidance_scale)
         active = [(k, v) for k, v in controls.items() if v is not None and v is not False]
-        if len(active) != 1 or active[0][0] not in ("depth", "seg", "edge", "blur"):
+        if len(active) != 1 or active[0][0] not in SIM_TRANSFER_HINTS:
             raise ValueError(
                 "Exactly one precomputed depth, seg, edge, or blur control is required"
             )
@@ -304,7 +374,21 @@ class Cosmos3NanoSimTransferPipeline(Cosmos3OmniMoTPipeline):
         validate_transfer_control(control)
         if isinstance(control, dict):
             control = control.get("control")
-        history = TransferHistory(window_frames, sink_frames, (height // 32) * (width // 32))
+        if not isinstance(control, bytes):
+            raise ValueError("Supply the precomputed control video as encoded bytes")
+        source_width, source_height, source_fps = control_video_info(control)
+        height, width = resolve_control_size(source_width, source_height, height, width)
+        validate_control_budget(source_width, source_height, height, width, num_frames)
+        frame_rate = source_fps if frame_rate is None else frame_rate
+        if not math.isfinite(frame_rate) or frame_rate <= 0.5:
+            raise ValueError("Video FPS must be finite and greater than 0.5")
+        settings = self.transfer_settings
+        if settings is None or self.window_frames is None or self.sink_frames is None:
+            raise RuntimeError("Load the Sim-Transfer checkpoint before inference")
+        stride = settings.spatial_stride
+        history = TransferHistory(
+            self.window_frames, self.sink_frames, (height // stride) * (width // stride)
+        )
         formatted = format_transfer_prompt(
             prompt,
             hint,
@@ -312,22 +396,13 @@ class Cosmos3NanoSimTransferPipeline(Cosmos3OmniMoTPipeline):
             frame_rate,
             height,
             width,
-            emphasize_control_in_prompt is not False,
+            settings.emphasize_control_in_prompt
+            if emphasize_control_in_prompt is None
+            else emphasize_control_in_prompt,
         )
-        ids = self.tokenizer.apply_chat_template(
-            [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": formatted}],
-            tokenize=True,
-            add_generation_prompt=True,
-            return_dict=False,
+        ids = self._prompt_token_ids(
+            formatted, max_sequence_length, True, SYSTEM_PROMPT, truncate=False
         )
-        ids += [
-            self.tokenizer.eos_token_id,
-            self.tokenizer.convert_tokens_to_ids("<|vision_start|>"),
-        ]
-        if max_prompt_tokens < 1 or len(ids) > max_prompt_tokens:
-            raise ValueError(f"Prompt has {len(ids)} tokens; limit is {max_prompt_tokens}")
-        if not isinstance(control, bytes):
-            raise ValueError("Supply the precomputed control video as encoded bytes")
         if self._is_text_blocked([prompt], None, getattr(self, "safety_checker", None) is not None):
             return PipelineOutput()
         timer = CudaPhaseTimer()
@@ -344,37 +419,42 @@ class Cosmos3NanoSimTransferPipeline(Cosmos3OmniMoTPipeline):
         del frames
         timer.mark_denoise_start()
         generated = []
-        zero = torch.zeros(1, device=self.device)
+        steps = self.sampling.fixed_stochastic_schedule(
+            self.scheduler, self.device, SamplingSchedule(grid="fixed", flow_shift=1.0)
+        )
         with self.offloader.context_if_requested(COSMOS3_GENERATOR_OFFLOAD_COMPONENT):
             for index in range(control_latents.shape[2]):
                 history.trim()
-                kwargs = dict(text_kv=text_kv, history=history, frame_index=index, fps=frame_rate)
+                rope = self.transformer.frame_rope(
+                    control_latents[:, :, index : index + 1], text_kv, index, frame_rate
+                )
+                kwargs = dict(
+                    text_kv=text_kv, history=history, frame_index=index, fps=frame_rate, rope=rope
+                )
                 prediction, kv = self.transformer.forward_frame(
-                    control_latents[:, :, index : index + 1], zero, clean=True, **kwargs
+                    control_latents[:, :, index : index + 1], None, clean=True, **kwargs
                 )
                 history.append(kv)
                 del prediction, kv
-                generator = torch.Generator(device=self.device).manual_seed(seed + index)
-                latent = torch.randn(
+                generator = make_noise_generator((int(seed) + index) % (2**64), self.device)
+                latent = randn_tensor(
                     control_latents[:, :, index : index + 1].shape,
                     generator=generator,
                     device=self.device,
                     dtype=self.dtype,
                 ).float()
-                self.scheduler.set_timesteps(sigmas=list(schedule), device=self.device)
-                for timestep in self.scheduler.timesteps:
+                for step, timestep in enumerate(steps.timesteps):
                     velocity, noisy_kv = self.transformer.forward_frame(
                         latent.to(self.dtype), timestep.reshape(1), clean=False, **kwargs
                     )
-                    latent = self.scheduler.step(
-                        velocity.float(), timestep, latent, generator=generator, return_dict=False
-                    )[0]
+                    assert velocity is not None
+                    latent = steps.step(step, velocity.float(), latent, generator)
                     del velocity, noisy_kv
                 latent = latent.to(self.dtype)
                 generated.append(latent)
                 if index + 1 < control_latents.shape[2]:
                     prediction, kv = self.transformer.forward_frame(
-                        latent, zero, clean=True, **kwargs
+                        latent, None, clean=True, **kwargs
                     )
                     history.append(kv)
                     del prediction, kv

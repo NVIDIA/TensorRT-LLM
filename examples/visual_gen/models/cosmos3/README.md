@@ -112,6 +112,10 @@ export TRTLLM_DISABLE_COSMOS3_GUARDRAILS=1
 
 ## Media I/O dependencies
 
+Sim-Transfer uses optional PyAV (`pip install 'av>=16,<20'`) for control-video
+decoding and the system FFmpeg encoder for output. The NVDEC dependency guidance
+below applies to the other family pipelines. See [Sim-Transfer](SIM_TRANSFER.md).
+
 - Saving `.mp4` output, including video with audio, requires the `ffmpeg` CLI on `PATH` (`apt-get install -y ffmpeg`). An explicit `output.save("output.mp4")` raises if ffmpeg is unavailable. Only automatic format selection falls back to `.avi`, which drops audio. This applies to BF16 and FP8.
 - Decoding MP4/AVI reference videos (V2V) happens in the worker processes on NVDEC via PyNvVideoCodec, a declared TensorRT-LLM dependency — nothing extra to install. Tested combinations: H.264 in MP4 and H.264 in AVI; other containers/codecs/profiles depend on the demuxer and the GPU's NVDEC capabilities and are best-effort.
 - Transfer's `edge`/`blur` controls are derived on the GPU from the reference video — nothing extra to install. Precomputed controls (`depth`/`seg`/`wsm`, or a precomputed `edge`/`blur`) are decoded like any other reference video.

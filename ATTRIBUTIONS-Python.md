@@ -67179,3 +67179,62 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
 <!-- End of NIXL Attributions -->
+
+## vLLM-Omni — Cosmos3-Nano-Sim-Transfer reference
+
+License: `Apache-2.0`
+
+Copyright contributors to the vLLM-Omni project.
+
+Source: https://github.com/vllm-project/vllm-omni/tree/4f62d6809d8082040aa79d18c8d44f3bab3e833b/vllm_omni/diffusion/models/cosmos3_nano_sim_bimanual
+
+The Sim-Transfer pipeline and transformer are adapted from the conditioning,
+causal generation and cache semantics in `pipeline_cosmos3_nano_sim_transfer.py`,
+`transformer_cosmos3_nano_sim_transfer.py`, `transformer_cosmos3_nano_sim_bimanual.py`,
+and `conditioning_control.py` at that revision. Local files:
+`tensorrt_llm/_torch/visual_gen/models/cosmos3/pipeline_sim_transfer.py` and
+`tensorrt_llm/_torch/visual_gen/models/cosmos3/transformer_sim_transfer.py`.
+The implementation uses TensorRT-LLM components and bounded offline history.
+
+The Apache License, Version 2.0, reproduced above, applies.
+
+## PyAV (19.1.0; optional Sim-Transfer decoder)
+
+License: `BSD-3-Clause`
+
+Source: https://github.com/PyAV-Org/PyAV
+
+```
+Copyright retained by original committers. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+    * Redistributions of source code must retain the above copyright
+      notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above copyright
+      notice, this list of conditions and the following disclaimer in the
+      documentation and/or other materials provided with the distribution.
+    * Neither the name of the project nor the names of its contributors may be
+      used to endorse or promote products derived from this software without
+      specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS BE LIABLE FOR ANY DIRECT,
+INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
+BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE,
+EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+```
+
+PyAV binary wheels also bundle FFmpeg and codec libraries. Their licenses and
+source obligations are separate from the Python wrapper; review the exact wheel
+used for distribution. The inspected Linux aarch64 19.1.0 wheel reports
+`LGPL version 3 or later` for libavcodec, with libavcodec 63.24.100 and
+libavformat 63.16.100. FFmpeg source and license information:
+https://ffmpeg.org/legal.html. This notice does not certify the bundled native
+libraries or replace the container compliance report.

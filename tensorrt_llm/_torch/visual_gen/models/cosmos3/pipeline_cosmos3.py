@@ -400,6 +400,8 @@ class _PreparedLatents:
     doc="Cosmos3 Omnimodal world models.",
 )
 class Cosmos3OmniMoTPipeline(BasePipeline):
+    supports_control_video = False
+
     def __init__(self, pipeline_config):
         primary_pretrained_config = pipeline_config.primary_pretrained_config
         self.audio_gen = False
@@ -569,6 +571,8 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
             checkpoint_dir, self.family, log=self.rank == 0
         )
         cfg = self.resolver.config()
+        if cfg.transfer is not None and not self.supports_control_video:
+            raise ValueError("Control-video checkpoints require Cosmos3NanoSimTransferPipeline")
         if self.rank == 0:
             logger.info(cfg.describe())
         self.use_native_flow_schedule = cfg.sampling.native_flow_schedule
@@ -1157,6 +1161,8 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         max_sequence_length: int,
         use_system_prompt: bool = False,
         system_prompt: Optional[str] = None,
+        *,
+        truncate: bool = True,
     ) -> list[int]:
         """Token ids of a prompt under the Qwen2 chat template, cut to
         ``max_sequence_length`` including the two closing tokens. Unpadded."""
@@ -1178,6 +1184,10 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
         if max_sequence_length < reserved_tokens:
             raise ValueError(
                 f"max_sequence_length must be at least {reserved_tokens}, got {max_sequence_length}"
+            )
+        if not truncate and len(token_ids) + reserved_tokens > max_sequence_length:
+            raise ValueError(
+                f"Prompt has {len(token_ids) + reserved_tokens} tokens; limit is {max_sequence_length}"
             )
         token_ids = token_ids[: max_sequence_length - reserved_tokens]
         token_ids.append(self.tokenizer.eos_token_id)  # 151645

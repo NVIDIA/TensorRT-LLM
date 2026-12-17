@@ -9,16 +9,16 @@ This implementation targets single-GPU BF16 inference with eager execution.
 Synthetic warmup is skipped even when compilation resolutions or frame counts
 are configured, because generation requires a real control clip.
 
-Install PyAV (`pip install av`) and the system `ffmpeg` encoder before running.
+Install PyAV (`pip install 'av>=16,<20'`) and the system `ffmpeg` encoder before running.
 
 ```bash
-TRTLLM_DISABLE_COSMOS3_GUARDRAILS=1 python examples/visual_gen/models/cosmos3_sim_transfer.py \
+TRTLLM_DISABLE_COSMOS3_GUARDRAILS=1 python examples/visual_gen/models/cosmos3/cosmos3_sim_transfer.py \
   --model nvidia/Cosmos3-Nano-Sim-Transfer \
   --control example1_depth.mp4 --hint depth \
   --prompt example1_upsampled_prompt.json \
   --height 640 --width 640 --num-frames 600 --fps 30 --seed 42 \
-  --window-frames 30 --sink-frames 3 --no-emphasize-control \
-  --output depth_rgb.mp4
+  --kv_cache_inference_size 30 --attention_sink_size 3 --no-emphasize-control \
+  --output_path depth_rgb.mp4
 ```
 
 The example accepts either a plain text prompt, a structured JSON caption, or the
@@ -34,27 +34,76 @@ Generation parameters and encoded control bytes are passed through the existing
 
 ## Bounded history
 
-`window_frames` counts latent-frame pairs, including sink frames and the current
-frame. Each pair contains control and clean RGB KV; the text KV is retained
-separately. Before each new pair, the pipeline keeps the first `sink_frames` pairs
-and the most recent `window_frames - sink_frames - 1` pairs. Noisy denoising KV is
-never committed. RoPE positions remain absolute after eviction. The default is a
-30-frame window with three sinks, matching the vLLM comparison configuration.
-Require `0 <= sink_frames < window_frames`.
+Set engine-level `pipeline_config.kv_cache_inference_size` and
+`pipeline_config.attention_sink_size` through `--visual_gen_args` YAML or the
+example's corresponding flags. An omitted value comes from the checkpoint
+(51 and 1 in the pinned export). The window counts latent-frame pairs, including
+sinks and the current frame; require `0 <= attention_sink_size <= kv_cache_inference_size - 2`.
+The runtime always evicts beyond this window, even though the export declares
+`conditioning.no_eviction=true`. The **30/3 settings above are an explicit
+vLLM-Omni comparison recipe**, not checkpoint defaults.
 
-Text is encoded once per request. `max_prompt_tokens` defaults to 4096; oversized
-prompts are rejected without truncation. Every request starts a fresh cache.
-This is an offline API: the full control clip and completed output video still
-occupy memory proportional to clip length, while attention history stays bounded.
+Text KV stays resident. Before each new frame pair, the cache keeps the first sink
+pairs and the most recent remaining pairs. Only clean control/RGB KV is committed;
+noisy denoising KV uses scratch space. Absolute rotary positions do not change
+when old frames are evicted. Each request starts with a fresh cache.
+
+The prompt limit uses the family parameter `extra_params.max_sequence_length`;
+oversized prompts fail instead of being truncated. Supported request controls
+and defaults are declared in the pipeline's `extra_param_specs`.
+
+When both dimensions are omitted, the control header selects a patch-aligned
+480-tier size with at most 3% aspect-ratio distortion. Explicit dimensions must
+also meet that limit; specify both or neither. With an explicit frame count and
+omitted FPS, the output uses the control's FPS. If neither frame count nor FPS
+is specified, the family duration defaults stay paired. Direct `forward` calls
+with omitted FPS use the control header.
+
+This offline API stores the full control clip and completed output video, so
+these still occupy memory proportional to clip length. Attention history is bounded.
+Before decoding, the pipeline caps source frames at 3840x2160 pixels and resized
+control storage at 4 GiB (counted as RGB FP32). These are allocation limits, not
+a guarantee that every admitted request fits available device memory.
+Streaming, multi-GPU execution, quantization, sparse attention, CUDA graphs,
+torch.compile and denoiser cache acceleration are unsupported; incompatible
+engine configurations fail at startup. Use the dedicated example in this guide.
+
+## Shared YAML configuration
+
+The dedicated example accepts `--visual_gen_args sim_transfer.yaml`. Use the same
+file with `trtllm-serve nvidia/Cosmos3-Nano-Sim-Transfer --visual_gen_args sim_transfer.yaml`:
+
+```yaml
+torch_compile_config:
+  enable: false
+cuda_graph_config:
+  enable: false
+attention_config:
+  backend: TRTLLM
+pipeline_config:
+  kv_cache_inference_size: 30
+  attention_sink_size: 3
+```
+
+The existing VisualGen serving API carries encoded control media through
+`extra_params`, for example `{"edge": {"control": "<base64-encoded video bytes>",
+"control_weight": 1.0}}`. Send one control and a text prompt; never a local filesystem
+path as control bytes. See the family serving guide for the request endpoint and
+media encoding contract. The offline example is the validated entry point for this PR.
 
 ## Validation
 
-CPU tests cover exact sink/recent-pair retention over repeated eviction, empty-tail
-windows, prompt metadata, segmentation label preservation, and fractional depth
-resizing. A single-GPU pre-merge test runs the standalone edge example through
-the public API and compares frames 0, 60, and 120 to pinned vLLM-Omni reference
-images using LPIPS (mean <= 0.10, maximum <= 0.15). Its 31 latent frames cross the
-30-frame eviction boundary. The reference provenance and inputs live under
-`tests/integration/defs/examples/visual_gen/test_data/sim_transfer`.
+CPU tests cover request contracts, real video headers and resize semantics,
+prompt limits, padding, seed wrapping, and exact cache contents across eviction.
+The single-GPU pre-merge test exercises this example across an eviction boundary
+and compares against pinned vLLM-Omni images. Its sampled frames and acceptance
+thresholds are defined in `test_visual_gen_sim_transfer.py`; reference settings
+and hashes live in `test_data/sim_transfer/provenance.json` beside that test.
 The GPU test expects the checkpoint at
-`$LLM_MODELS_ROOT/Cosmos3-Nano-Sim-Transfer`.
+`$LLM_MODELS_ROOT/Cosmos3-Nano-Sim-Transfer` and the pinned official sample files
+in the Hugging Face cache (pre-download them for offline runs).
+
+The example requests the TRTLLM attention backend. Text self-attention uses
+TRTLLM kernels; the generator selects the shared cuDNN fused attention backend
+because its text and frame history make K/V longer than Q. Explicit VANILLA
+attention remains available as a correctness reference.

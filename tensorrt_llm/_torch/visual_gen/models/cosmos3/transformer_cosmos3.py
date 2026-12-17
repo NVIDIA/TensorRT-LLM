@@ -818,6 +818,15 @@ class Cosmos3CrossAttention(Attention):
                 model_config.attention.quant_attention_config,
             )
         )
+        sim_config = getattr(model_config.pretrained_config, SIM_CONFIG_KEY, None)
+        if (
+            original_backend == "TRTLLM"
+            and sim_config is not None
+            and sim_config.get("conditioning", {}).get("mode") == "control_video"
+        ):
+            # Dense control-video attention has more K/V tokens than queries.
+            # cuDNN accepts these separate lengths without packing Q/K/V together.
+            resolved_backend = "CUDNN"
         if resolved_backend != original_backend:
             model_config.attention.backend = resolved_backend
             # Warn once per (module class, requested, resolved) triple so the

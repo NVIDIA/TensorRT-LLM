@@ -422,6 +422,20 @@ class Cosmos3RolloutSettings:
         return tuple(ids)
 
 
+SIM_TRANSFER_HINTS = ("depth", "seg", "edge", "blur")
+
+
+@dataclass(frozen=True)
+class Cosmos3TransferSettings:
+    """Validated control-video checkpoint contract; history is always bounded at runtime."""
+
+    window_frames: int
+    sink_frames: int
+    spatial_stride: int
+    emphasize_control_in_prompt: bool
+    no_eviction: bool
+
+
 @dataclass(frozen=True)
 class Cosmos3CheckpointSettings:
     vae: Cosmos3VAESettings
@@ -430,8 +444,9 @@ class Cosmos3CheckpointSettings:
     action: Cosmos3ActionSettings
     resolved: Mapping[str, Resolved]
     """Every setting by dotted name (``vae.temporal_compression``), with origin."""
+    transfer: Optional[Cosmos3TransferSettings] = None
     rollout: Optional[Cosmos3RolloutSettings] = None
-    """``None`` unless the checkpoint generates chunk by chunk."""
+    """``None`` unless the checkpoint generates action-conditioned chunks."""
 
     def require_rollout(self) -> Cosmos3RolloutSettings:
         """The rollout settings; raises for a checkpoint that does not generate chunk by
@@ -646,17 +661,73 @@ def _rollout_embodiments(fields: _RolloutFields) -> tuple[dict[str, Cosmos3Embod
     return embodiments, default
 
 
+def _resolve_transfer(
+    files: CheckpointFiles, resolved: dict[str, Resolved], fixed_sigmas: Any
+) -> Optional[Cosmos3TransferSettings]:
+    """Validate the control-video contract through the shared conflict-aware reader."""
+    mode = files.value(f"{TRANSFORMER_FILE}:{SIM_CONFIG_KEY}.conditioning.mode")
+    if mode != "control_video":
+        return None
+    fields = _RolloutFields(files, resolved)
+
+    def read(key: str) -> Any:
+        return fields.read(
+            f"transfer.{key}", *_rollout_keys(key, *_ROLLOUT_FILES), conflict=Conflict.ERROR
+        )
+
+    expected = {
+        "schema_version": 1,
+        "chunk_size": 1,
+        "video_temporal_causal": True,
+        "latent_patch_size": 2,
+        "vae_spatial_compression_factor": 16,
+        "temporal_compression_factor": 4,
+        "conditioning.mode": "control_video",
+        "conditioning.share_vision_temporal_positions": True,
+        "conditioning.transfer_control_attention_mode": "causal_control_with_rgb_history",
+        "conditioning.system_prompt_id": "cosmos3_transfer_v1",
+        "fixed_step_sampler_config.sample_type": "sde",
+    }
+    for key, value in expected.items():
+        actual = read(key)
+        if type(actual) is not type(value) or actual != value:
+            raise ValueError(f"Unsupported Sim-Transfer {key}: {actual!r}; expected {value!r}")
+    if not fixed_sigmas:
+        raise ValueError("Sim-Transfer requires a fixed denoising schedule")
+    hints = read("conditioning.hints")
+    if (
+        not isinstance(hints, list)
+        or any(not isinstance(hint, str) for hint in hints)
+        or sorted(hints) != sorted(SIM_TRANSFER_HINTS)
+    ):
+        raise ValueError(f"Unsupported Sim-Transfer conditioning.hints: {hints!r}")
+    emphasize = read("conditioning.emphasize_control_in_prompt")
+    no_eviction = read("conditioning.no_eviction")
+    if not isinstance(emphasize, bool) or not isinstance(no_eviction, bool):
+        raise ValueError("Sim-Transfer emphasize_control_in_prompt and no_eviction must be bool")
+    size, sinks = _rollout_window(fields)
+    if size is None:
+        raise ValueError("Sim-Transfer requires a finite kv_cache_inference_size")
+    return Cosmos3TransferSettings(
+        size,
+        sinks,
+        read("latent_patch_size") * read("vae_spatial_compression_factor"),
+        emphasize,
+        no_eviction,
+    )
+
+
 def _resolve_rollout(
     files: CheckpointFiles, resolved: dict[str, Resolved], fixed_sigmas: Any
 ) -> Optional[Cosmos3RolloutSettings]:
-    """The settings of a checkpoint whose ``transformer/config.json`` carries the
-    rollout block, each recorded in ``resolved`` under ``rollout.*``; ``None`` for
-    any other checkpoint."""
+    """Action-conditioned rollout settings, recorded under ``rollout.*``.
+
+    Control-video checkpoints use ``transfer`` settings instead.
+    """
     if files.value(f"{TRANSFORMER_FILE}:{SIM_CONFIG_KEY}") is None:
         return None
     if files.value(f"{TRANSFORMER_FILE}:{SIM_CONFIG_KEY}.conditioning.mode") == "control_video":
-        # Sim-Transfer shares the metadata block but validates its control-video
-        # contract in its pipeline; it has no action rows or robot embodiments.
+        # Control-video settings are resolved separately; there are no action rows.
         return None
     if not fixed_sigmas:
         raise ValueError(
@@ -796,6 +867,7 @@ def resolve_checkpoint(checkpoint_dir: str, *, log: bool = True) -> Cosmos3Check
             f"Cosmos3 config: {SCHEDULER_FILE}:flow_shift must be a positive finite number, "
             f"got {flow_shift!r}."
         )
+    transfer = _resolve_transfer(files, resolved, sigmas)
     rollout = _resolve_rollout(files, resolved, sigmas)
     return Cosmos3CheckpointSettings(
         vae=Cosmos3VAESettings(
@@ -811,6 +883,7 @@ def resolve_checkpoint(checkpoint_dir: str, *, log: bool = True) -> Cosmos3Check
         action=Cosmos3ActionSettings(policy=get("action.policy")),
         resolved=resolved,
         rollout=rollout,
+        transfer=transfer,
     )
 
 

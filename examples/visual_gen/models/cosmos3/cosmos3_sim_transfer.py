@@ -18,15 +18,16 @@ def main() -> None:
     parser.add_argument(
         "--prompt", type=Path, required=True, help="Text or official JSON prompt file"
     )
-    parser.add_argument("--height", type=int, default=480)
-    parser.add_argument("--width", type=int, default=832)
-    parser.add_argument("--num-frames", type=int, default=121)
-    parser.add_argument("--fps", type=float, default=30)
+    parser.add_argument("--height", type=int)
+    parser.add_argument("--width", type=int)
+    parser.add_argument("--num-frames", "--num_frames", type=int)
+    parser.add_argument("--fps", type=float)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--window-frames", type=int, default=30)
-    parser.add_argument("--sink-frames", type=int, default=3)
+    parser.add_argument("--kv_cache_inference_size", type=int)
+    parser.add_argument("--attention_sink_size", type=int)
     parser.add_argument("--no-emphasize-control", action="store_true")
-    parser.add_argument("--output", default="sim_transfer.mp4")
+    parser.add_argument("--output_path", "--output", default="sim_transfer.mp4")
+    parser.add_argument("--visual_gen_args", type=Path)
     args = parser.parse_args()
     prompt = args.prompt.read_text()
     try:
@@ -35,27 +36,38 @@ def main() -> None:
         metadata = None
     if isinstance(metadata, dict):
         prompt = metadata.get("prompt", json.dumps(metadata))
-    engine = VisualGen(
-        model=args.model,
-        args=VisualGenArgs(
+    config = (
+        VisualGenArgs.from_yaml(str(args.visual_gen_args))
+        if args.visual_gen_args
+        else VisualGenArgs(
             torch_compile_config={"enable": False},
             cuda_graph_config={"enable": False},
             compilation_config={"skip_warmup": True},
-            attention_config={"backend": "VANILLA"},
-        ),
+            attention_config={"backend": "TRTLLM"},
+        )
     )
+    for name in ("kv_cache_inference_size", "attention_sink_size"):
+        if getattr(args, name) is not None:
+            config.pipeline_config[name] = getattr(args, name)
+    engine = VisualGen(model=args.model, args=config)
     params = engine.default_params
-    params.height, params.width = args.height, args.width
-    params.num_frames, params.frame_rate, params.seed = args.num_frames, args.fps, args.seed
+    for name, value in (
+        ("height", args.height),
+        ("width", args.width),
+        ("num_frames", args.num_frames),
+        ("frame_rate", args.fps),
+        ("seed", args.seed),
+    ):
+        if value is not None:
+            setattr(params, name, value)
     params.extra_params = {
         args.hint: args.control.read_bytes(),
-        "window_frames": args.window_frames,
-        "sink_frames": args.sink_frames,
-        "max_prompt_tokens": 4096,
         "emphasize_control_in_prompt": not args.no_emphasize_control,
     }
-    engine.generate(inputs=prompt, params=params).save(args.output)
-    engine.shutdown()
+    try:
+        engine.generate(inputs=prompt, params=params).save(args.output_path)
+    finally:
+        engine.shutdown()
 
 
 if __name__ == "__main__":
