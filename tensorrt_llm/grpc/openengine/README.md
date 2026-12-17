@@ -125,16 +125,21 @@ An empty request selects the server's single loaded model.
 The version 1 object contains `version: 1`, `model_path`, `tokenizer_path`, and
 an optional `chat_template` string. The paths identify resolved local metadata
 directories, including the selected snapshot when revisions are pinned. The
-tokenizer directory can differ from the model directory, and the template is
-the loaded tokenizer's effective default template.
+tokenizer directory can differ from the model directory. The tokenizer loader
+captures the resolved snapshot on the loaded object before Transformers discards
+the commit hash. Discovery reads the effective tokenizer after input processor
+setup, rather than an earlier configured directory. The optional template is the
+effective default for standard Transformers prompt formatting.
 
 Consumers must be able to read these directories. This advertisement does not
 transfer files or model weights. When a directory cannot be determined, such
 as an in-memory tokenizer without a reproducible source, the object contains
 `version` and `unavailable_reason` instead. Consumers should require an explicit
 metadata source rather than guessing a path from the public model name. Older
-servers omit the object entirely. Multiple named chat templates also require an
-explicit source so consumers retain their conditional template selection.
+servers omit the object entirely. Multiple named chat templates, a named template
+without a default, and custom Python prompt formatting also require an explicit
+consumer configuration. Discovery reports these cases as unavailable. A checkpoint
+template does not describe custom renderers such as the DeepSeek tokenizer wrappers.
 
 ### Media capability discovery
 

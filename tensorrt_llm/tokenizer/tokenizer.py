@@ -363,6 +363,31 @@ class TransformersTokenizer(TokenizerBase):
         # with KeyError: '-' before the model is ever built.
         import tensorrt_llm._torch.configs  # noqa: F401
 
+        metadata_path = None
+        local_dir = Path(pretrained_model_dir) / kwargs.get('subfolder', '')
+        if local_dir.is_dir():
+            metadata_path = str(local_dir.resolve())
+        else:
+            from huggingface_hub import try_to_load_from_cache
+            from transformers.models.auto.tokenization_auto import \
+                get_tokenizer_config
+
+            config = get_tokenizer_config(pretrained_model_dir, **kwargs)
+            commit = config.get('_commit_hash')
+            if isinstance(commit, str):
+                # Pin the load to the configuration snapshot before Transformers
+                # consumes the commit hash during tokenizer initialization.
+                kwargs['_commit_hash'] = commit
+                filename = str(Path(kwargs.get('subfolder', '')) /
+                               'tokenizer_config.json')
+                cached = try_to_load_from_cache(
+                    str(pretrained_model_dir),
+                    filename,
+                    cache_dir=kwargs.get('cache_dir'),
+                    revision=commit)
+                if isinstance(cached, str):
+                    metadata_path = str(Path(cached).parent)
+
         try:
             with _hf_remote_code_guard(kwargs.get('trust_remote_code', False)):
                 tokenizer = AutoTokenizer.from_pretrained(
@@ -390,6 +415,9 @@ class TransformersTokenizer(TokenizerBase):
         tokenizer = maybe_fix_byte_level_tokenizer(tokenizer,
                                                    pretrained_model_dir,
                                                    **kwargs)
+        # Keep the source on the object preserved by wrapper serialization and
+        # selected by the final input processor.
+        tokenizer._trtllm_metadata_path = metadata_path
         return cls(tokenizer)
 
     def save_pretrained(self, pretrained_model_dir: str, **kwargs):

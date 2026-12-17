@@ -6,6 +6,10 @@
 from pathlib import Path
 from typing import Any
 
+from transformers import PreTrainedTokenizerBase
+
+from tensorrt_llm.tokenizer import TransformersTokenizer
+
 
 def model_source(llm: Any) -> dict[str, str | int]:
     """Describe files actually selected by the loaded engine, without downloading.
@@ -23,28 +27,28 @@ def model_source(llm: Any) -> dict[str, str | int]:
         result["unavailable_reason"] = "The engine has no resolved local model metadata directory"
         return result
 
-    tokenizer = getattr(llm, "tokenizer", None)
-    tokenizer = getattr(tokenizer, "tokenizer", tokenizer)
-    tokenizer_dir = getattr(llm, "_tokenizer_dir", None)
+    loaded = getattr(llm, "tokenizer", None)
+    if not isinstance(loaded, TransformersTokenizer) or any(
+        getattr(getattr(loaded, method), "__func__", None)
+        is not getattr(TransformersTokenizer, method)
+        for method in ("apply_chat_template", "get_chat_template")
+    ):
+        result["unavailable_reason"] = "The loaded tokenizer uses custom prompt formatting"
+        return result
+    tokenizer = loaded.tokenizer
+    if any(
+        getattr(getattr(tokenizer, method, None), "__func__", None)
+        is not getattr(PreTrainedTokenizerBase, method)
+        for method in ("apply_chat_template", "get_chat_template")
+    ):
+        result["unavailable_reason"] = "The loaded tokenizer uses custom prompt formatting"
+        return result
+
+    # Input processors can replace the configured tokenizer. Read provenance
+    # from the effective object, never from an earlier LLM configuration.
+    tokenizer_dir = getattr(tokenizer, "_trtllm_metadata_path", None)
     if tokenizer_dir is None:
         tokenizer_dir = getattr(tokenizer, "name_or_path", None)
-        commit = getattr(tokenizer, "init_kwargs", {}).get("_commit_hash")
-        if (
-            isinstance(tokenizer_dir, str)
-            and isinstance(commit, str)
-            and not Path(tokenizer_dir).is_dir()
-        ):
-            from huggingface_hub import try_to_load_from_cache
-
-            cached = try_to_load_from_cache(tokenizer_dir, "tokenizer_config.json", revision=commit)
-            if isinstance(cached, str):
-                tokenizer_dir = Path(cached).parent
-        # A separately pinned tokenizer must never silently use the model's
-        # snapshot. A local name_or_path or _tokenizer_dir is already resolved.
-        if tokenizer_dir == getattr(llm.args, "model", None) and not getattr(
-            llm.args, "tokenizer_revision", None
-        ):
-            tokenizer_dir = model_dir
     if not isinstance(tokenizer_dir, (str, Path)) or not Path(tokenizer_dir).is_dir():
         result["unavailable_reason"] = (
             "The loaded tokenizer has no resolved local metadata directory"
@@ -53,12 +57,14 @@ def model_source(llm: Any) -> dict[str, str | int]:
 
     template = getattr(tokenizer, "chat_template", None)
     if isinstance(template, dict):
-        # A single template is unambiguous. Do not collapse conditional tool/RAG
-        # templates into one default and silently change prompt formatting.
+        # Conditional templates cannot be represented by one default string.
         if len(template) != 1:
             result["unavailable_reason"] = "The loaded tokenizer has multiple named chat templates"
             return result
-        template = next(iter(template.values()))
+        if "default" not in template:
+            result["unavailable_reason"] = "The loaded tokenizer has no default chat template"
+            return result
+        template = template["default"]
     result.update(
         model_path=str(Path(model_dir).resolve()),
         tokenizer_path=str(Path(tokenizer_dir).resolve()),

@@ -203,10 +203,10 @@ async def test_server_info_omits_kv_connector_without_a_transceiver():
 
 
 @pytest.mark.asyncio
-async def test_model_info_reports_the_context_window_and_capabilities(tmp_path):
+async def test_model_info_reports_the_context_window_and_capabilities(tmp_path, metadata_tokenizer):
     control = _servicer()
     control._llm.args.model = str(tmp_path)
-    control._llm.tokenizer = SimpleNamespace(name_or_path=str(tmp_path))
+    control._llm.tokenizer = metadata_tokenizer
     info = await control.GetModelInfo(
         model_pb2.GetModelInfoRequest(model=MODEL), FakeServicerContext()
     )
