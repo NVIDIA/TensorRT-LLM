@@ -908,10 +908,18 @@ def _validate_core_weight_contracts(
         assert_nvfp4_gated_mlp_weights_match_layout(layer.mlp, d.mlp_layout)
         if layer.moe is not None:
             assert_trtllm_gen_nvfp4_weights_match_layout(layer.moe, d.moe_launch_layout)
+            assert layer.moe.local_num_experts == d.local_slots, (
+                f"layer.moe.local_num_experts ({layer.moe.local_num_experts}) "
+                f"must equal d.local_slots ({d.local_slots})"
+            )
     if core._mtp is not None:
         assert_mla_attention_weights_match_layout(core._mtp.attn, d.attn_layout)
         assert_unquantized_gated_mlp_weights_match_layout(core._mtp.shared, d.mtp_shared_layout)
         assert_cutlass_unquantized_weights_match_layout(core._mtp.moe, d.mtp_moe_launch_layout)
+        assert core._mtp.moe.local_num_experts == d.local_slots, (
+            f"core._mtp.moe.local_num_experts ({core._mtp.moe.local_num_experts}) "
+            f"must equal d.local_slots ({d.local_slots})"
+        )
 
 
 @MoeLoadBalancer.supported(when=_static_or_online_eplb)

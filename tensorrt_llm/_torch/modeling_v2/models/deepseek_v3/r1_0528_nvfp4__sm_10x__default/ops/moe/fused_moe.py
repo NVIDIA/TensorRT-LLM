@@ -271,12 +271,15 @@ class FusedMoe(OpWrapper):
             expected_layout = build_cutlass_unquantized_launch_layout(
                 act_dtype=weights.dtype,
                 is_gated=is_gated,
-                with_fc1_bias=weights.fc1_bias is not None,
-                with_fc2_bias=weights.fc2_bias is not None,
+                with_bias=weights.fc1_bias is not None,
             )
             assert_cutlass_unquantized_weights_match_layout(weights, expected_layout)
             assert weights.dtype == input.dtype, (
                 f"weights.dtype ({weights.dtype}) must equal input.dtype ({input.dtype})"
+            )
+            assert input.shape[-1] == weights.hidden_size, (
+                f"input.shape[-1] ({input.shape[-1]}) must equal weights.hidden_size "
+                f"({weights.hidden_size})"
             )
             fc1_expert_weights = weights.fc1_weight
 

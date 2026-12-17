@@ -583,7 +583,50 @@ def test_r1_layer_and_mtp_bind_attention_mlp_and_moe_layouts(nvfp4_layer, monkey
     )
     with pytest.raises(AssertionError, match="CUTLASS unquantized MoE weight layout mismatch"):
         M._validate_core_weight_contracts(core, layers)
+
+    trimmed_slots = d.local_slots - 1
+    trimmed_trunk = replace(
+        layers[i].moe,
+        fc1_weight=layers[i].moe.fc1_weight[:trimmed_slots].contiguous(),
+        fc1_weight_scale=layers[i].moe.fc1_weight_scale[:trimmed_slots].contiguous(),
+        fc2_weight=layers[i].moe.fc2_weight[:trimmed_slots].contiguous(),
+        fc2_weight_scale=layers[i].moe.fc2_weight_scale[:trimmed_slots].contiguous(),
+        fc1_alpha=layers[i].moe.fc1_alpha[:trimmed_slots].contiguous(),
+        fc1_scale_c=layers[i].moe.fc1_scale_c[:trimmed_slots].contiguous(),
+        fc2_alpha=layers[i].moe.fc2_alpha[:trimmed_slots].contiguous(),
+    )
+    with pytest.raises(AssertionError, match=r"layer\.moe\.local_num_experts.*d\.local_slots"):
+        M._validate_core_weight_contracts(
+            core, [*layers[:i], layers[i]._replace(moe=trimmed_trunk), *layers[i + 1 :]]
+        )
+
+    trimmed_mtp = replace(
+        mtp.moe,
+        fc1_weight=mtp.moe.fc1_weight[:trimmed_slots].contiguous(),
+        fc2_weight=mtp.moe.fc2_weight[:trimmed_slots].contiguous(),
+    )
+    core._mtp = mtp._replace(moe=trimmed_mtp)
+    with pytest.raises(AssertionError, match=r"core\._mtp\.moe\.local_num_experts.*d\.local_slots"):
+        M._validate_core_weight_contracts(core, layers)
     core._mtp = mtp
+
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v3.r1_0528_nvfp4__sm_10x__default.ops.moe.fused_moe import (  # noqa: E501
+        fused_moe,
+    )
+
+    with pytest.raises(AssertionError, match=r"input\.shape\[-1\].*weights\.hidden_size"):
+        fused_moe.is_valid(
+            torch.empty((1, d.hidden // 2), dtype=d.dtype),
+            torch.zeros((1, 2), dtype=torch.int32),
+            torch.ones((1, 2), dtype=torch.float32),
+            None,
+            None,
+            None,
+            None,
+            d.dtype,
+            [],
+            weights=mtp.moe,
+        )
 
     # _mtp_experts forwards the tagged CutlassUnquantizedMoEWeights bundle to fused_moe.
     hidden = torch.empty(1, d.hidden, dtype=torch.bfloat16)

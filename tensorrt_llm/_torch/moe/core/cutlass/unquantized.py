@@ -93,6 +93,13 @@ def validate_cutlass_unquantized_packed_layout(
         "Expected positive (local_num_experts, hidden_size, intermediate_size_per_partition), "
         f"got ({num_experts}, {hidden}, {inter})"
     )
+    assert hidden % 8 == 0 and inter % 8 == 0, (
+        "CUTLASS unquantized MoE requires hidden_size and intermediate_size_per_partition "
+        f"divisible by 8, got ({hidden}, {inter})"
+    )
+    assert (weights.fc1_bias is None) == (weights.fc2_bias is None), (
+        "fc1_bias and fc2_bias must both be provided or both be None"
+    )
 
     fc1_rows = (2 if is_gated else 1) * inter
     expected_fc1 = (num_experts, fc1_rows, hidden)

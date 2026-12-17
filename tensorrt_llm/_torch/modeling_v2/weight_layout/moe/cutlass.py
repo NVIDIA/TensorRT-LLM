@@ -77,22 +77,20 @@ def build_cutlass_unquantized_launch_layout(
     *,
     act_dtype: torch.dtype = _BF16,
     is_gated: bool = True,
-    with_fc1_bias: bool = False,
-    with_fc2_bias: bool = False,
+    with_bias: bool = False,
 ) -> MoEWeightLayout:
     """Build the ``MoEWeightLayout`` contract for CUTLASS unquantized MoE weights."""
     if act_dtype not in (_BF16, _FP16):
         raise TypeError(f"Cutlass unquantized MoE requires bfloat16 or float16, got {act_dtype}")
     weight = _transform(act_dtype, ROW_MAJOR_2D)
-    fc1_bias = _transform(act_dtype, wt.DtypeView(act_dtype)) if with_fc1_bias else None
-    fc2_bias = _transform(act_dtype, wt.DtypeView(act_dtype)) if with_fc2_bias else None
+    bias = _transform(act_dtype, wt.DtypeView(act_dtype)) if with_bias else None
     return MoEWeightLayout(
         "up_gate" if is_gated else "single",
         MoEAlignments(),
         weight,
         weight,
-        fc1_bias=fc1_bias,
-        fc2_bias=fc2_bias,
+        fc1_bias=bias,
+        fc2_bias=bias,
     )
 
 
@@ -102,6 +100,9 @@ def assert_cutlass_unquantized_weights_match_layout(
     """Assert that a ``CutlassUnquantizedMoEWeights`` bundle matches ``layout``'s contract."""
     assert isinstance(layout, MoEWeightLayout), (
         f"layout must be MoEWeightLayout, got {type(layout).__name__}"
+    )
+    assert (layout.fc1_bias is None) == (layout.fc2_bias is None), (
+        "CUTLASS unquantized MoE layout must enable both fc1_bias and fc2_bias or neither"
     )
     is_gated = layout.fc1_half_order != "single"
     validate_cutlass_unquantized_packed_layout(weights, is_gated=is_gated)

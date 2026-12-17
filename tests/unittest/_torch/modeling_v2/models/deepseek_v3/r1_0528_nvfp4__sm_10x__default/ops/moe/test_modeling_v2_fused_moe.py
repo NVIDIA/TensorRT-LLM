@@ -273,6 +273,10 @@ def test_wrapper_validates_unquantized_moe_bundle() -> None:
         with validating(fused_moe):
             fused_moe(*args, weights=non_contig)
 
+    with pytest.raises(AssertionError, match="weights.hidden_size"):
+        with validating(fused_moe):
+            fused_moe(x[:, :64].contiguous(), *args[1:], weights=bundle)
+
 
 def test_op_rejects_unsupported_domains() -> None:
     x, ids, scales, w31, w2 = _make(8, 128, 64, 8, 2, seed=43)

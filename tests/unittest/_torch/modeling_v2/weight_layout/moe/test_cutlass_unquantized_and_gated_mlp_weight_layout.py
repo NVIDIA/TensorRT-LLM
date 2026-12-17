@@ -103,6 +103,34 @@ def test_cutlass_unquantized_moe_layout_and_fingerprint_checks() -> None:
             layout,
         )
 
+    fc1_bias = torch.zeros((num_experts, 2 * inter), dtype=torch.bfloat16)
+    fc2_bias = torch.zeros((num_experts, hidden), dtype=torch.bfloat16)
+    bias_layout = build_cutlass_unquantized_launch_layout(with_bias=True)
+    assert_cutlass_unquantized_weights_match_layout(
+        replace(bundle, fc1_bias=fc1_bias, fc2_bias=fc2_bias, layout=bias_layout),
+        bias_layout,
+    )
+    with pytest.raises(AssertionError, match="fc1_bias and fc2_bias must both"):
+        assert_cutlass_unquantized_weights_match_layout(
+            replace(bundle, fc1_bias=fc1_bias, layout=None), bias_layout
+        )
+    with pytest.raises(AssertionError, match="fc1_bias and fc2_bias must both"):
+        assert_cutlass_unquantized_weights_match_layout(
+            replace(bundle, fc2_bias=fc2_bias, layout=None), bias_layout
+        )
+
+    for bad_hidden, bad_inter in ((132, 72), (128, 66)):
+        bad_bundle = CutlassUnquantizedMoEWeights(
+            fc1_weight=torch.empty((num_experts, 2 * bad_inter, bad_hidden), dtype=torch.bfloat16),
+            fc2_weight=torch.empty((num_experts, bad_hidden, bad_inter), dtype=torch.bfloat16),
+            hidden_size=bad_hidden,
+            intermediate_size_per_partition=bad_inter,
+            dtype=torch.bfloat16,
+            layout=layout,
+        )
+        with pytest.raises(AssertionError, match="divisible by 8"):
+            assert_cutlass_unquantized_weights_match_layout(bad_bundle, layout)
+
 
 def test_nvfp4_and_unquantized_gated_mlp_layouts_and_validation() -> None:
     hidden, inter = 256, 128

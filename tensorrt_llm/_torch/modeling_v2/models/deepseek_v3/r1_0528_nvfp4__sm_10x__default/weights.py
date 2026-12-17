@@ -687,8 +687,7 @@ class MtpMoEWeightsSpec:
         return build_cutlass_unquantized_launch_layout(
             act_dtype=dtype,
             is_gated=True,
-            with_fc1_bias=False,
-            with_fc2_bias=False,
+            with_bias=False,
         )
 
     def bind_layer(
