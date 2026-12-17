@@ -808,8 +808,8 @@ def test_beam_scale_identity_uses_the_effective_file(
     config.write_text("max_seq_len: 69632\nbeam_kv_cache_scale_file: scales.json\n")
     bundled = recipe / "scales.json"
     override = tmp_path / "scales.json"
-    bundled.write_text('{"draft": 2}')
-    override.write_text('{"draft": 4}')
+    bundled.write_text('{"target": {"layers": 52, "scale": 2}}')
+    override.write_text('{"target": {"layers": 52, "scale": 4}}')
     args = eval_gsm8k.build_parser().parse_args(
         ["--model", "model", "--config", str(config), "--output-dir", "out", "--dataset-dir", "."]
     )
@@ -833,7 +833,7 @@ def test_managed_environment_values_are_private_and_rotation_resumes(tmp_path, m
     monkeypatch.delenv("TRTLLM_MODELING_V2_KV_CACHE_SCALES", raising=False)
     config.write_text("max_batch_size: 1\nmax_seq_len: 69632\nbeam_kv_cache_scale_file: kv.json\n")
     scales = tmp_path / "kv.json"
-    scales.write_text('{"draft": 2}')
+    scales.write_text('{"target": {"layers": 52, "scale": 2}}')
     output = tmp_path / "results"
     problems = [_problem(0), _problem(1)]
     monkeypatch.setattr(protocol, "load_problems", lambda *args: (problems, {}))
@@ -897,11 +897,11 @@ def test_managed_environment_values_are_private_and_rotation_resumes(tmp_path, m
         == 2
     )
     # Reject a calibration change before launching another server or reusing replies.
-    scales.write_text('{"draft": 4}')
+    scales.write_text('{"target": {"layers": 52, "scale": 4}}')
     rotated = ["--server-env", "MODE=second", "--server-env", "HF_TOKEN=fake-new-secret"]
     assert eval_gsm8k.main(common + rotated) == 2
     assert len(launches) == 1
-    scales.write_text('{"draft": 2}')
+    scales.write_text('{"target": {"layers": 52, "scale": 2}}')
     # Reordering overrides and rotating their values preserve the resume identity.
     assert eval_gsm8k.main(common + rotated) == 0
     manifest = json.loads((output / "run_manifest.json").read_text())
