@@ -11,7 +11,8 @@ An image is never resized. It is padded at the bottom and right to whole tiles w
 0-255 scale, then normalized to [-1, 1] as `(x - 127.5) / 127.5`. An image that reaches the
 processor with transparency is first composited onto a checkerboard of 8-pixel squares, grays 204
 and 153. transformers 5.23's `Inkling2ImageProcessor` and `Inkling2Processor` do the same; the
-pinned transformers has neither.
+pinned transformers has neither. This processor also refuses an image with a side over
+`MAX_IMAGE_SIDE` pixels, which transformers' processor takes.
 
 Only an LLM API caller can hand over an image with transparency, as a PIL image or an array with
 an alpha channel. `trtllm-serve` loads each image through the shared loader
@@ -47,6 +48,8 @@ from tensorrt_llm.inputs.registry import (
 from tensorrt_llm.inputs.tokenization import tokenize_prompt
 from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.tokenizer import TransformersTokenizer
+
+from .config import MAX_IMAGE_SIDE
 
 ARCHITECTURE = "Inkling2ForConditionalGeneration"
 MODEL_TYPE = "inkling2"
@@ -334,10 +337,16 @@ class Inkling2InputProcessor(BaseMultimodalInputProcessor):
                 )
             return token_ids, None
         tiles, grids = [], []
-        for image in images:
+        for item, image in enumerate(images):
             rgb = to_rgb(image)
+            height, width = rgb.shape[1], rgb.shape[2]
+            if max(height, width) > MAX_IMAGE_SIDE:
+                raise ValueError(
+                    f"Inkling2: image {item} is {width}x{height} pixels; an image's side is at "
+                    f"most {MAX_IMAGE_SIDE} pixels, so send it at a lower resolution"
+                )
             tiles.append(image_tiles(rgb))
-            grids.append(image_grid(rgb.shape[1], rgb.shape[2]))
+            grids.append(image_grid(height, width))
         expanded, _ = self.expand_prompt_token_ids_for_mm(
             token_ids, [rows * cols for rows, cols in grids]
         )
