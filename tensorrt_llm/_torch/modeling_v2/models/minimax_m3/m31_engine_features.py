@@ -38,8 +38,11 @@ M31_ENGINE_FEATURES = dict(
 #: The disaggregated generation workers' features (the TP2, TP4 and TP8 targets): the windowed draft pool's sizing and
 #: resize fixes with the drafter's reserve guard, the drafter's index_fill one-hot rows, one request's KV prefetched
 #: while the batch decodes, each admitted request's decode headroom reserved (no tier below GPU), the NIXL bounce
-#: scatter on the order stream, GPU timestamps and the post-launch admission.
+#: scatter on the order stream, GPU timestamps, the post-launch admission, resident decode seats (where max_batch_size
+#: exceeds the largest decode CUDA graph) and the drafter's batch maps re-uploaded only when they change.
 M31_GEN_WORKER = dict(
+    resident_decode_seats=True,
+    spec_batch_map_changed_only=True,
     draft_pool_fixes=True,
     draft_kv_reserve_guard=True,
     context_onehot_index_fill=True,

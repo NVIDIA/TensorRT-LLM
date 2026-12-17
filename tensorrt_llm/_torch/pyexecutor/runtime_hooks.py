@@ -190,23 +190,6 @@ class MsaRuntimePolicy:
     # calls the model's one-launch update that also fills the out-cache-loc tail; the engine builds that metadata and
     # hands it the policy before the model runs.
     kv_update_tail: Optional[MsaKvUpdateTail] = None
-    # Prefill indexer proxy plan (the max-score fmha_sm100 pass) of a backend that reads these (a model's own MSA
-    # backend, RuntimeHooks.sparse_attention). Max-score plans need no split merge, so every option below gives the
-    # same score table bits. prefill_proxy_qo_tile: maxscore_qo_tile for a step whose longest planned query span
-    # exceeds 128 rows, when the loaded planner accepts it; prefill_proxy_kv_splits is then that plan's num_kv_splits.
-    # prefill_proxy_kv_splits_by_rows: ((max_rows, top_split, min_kv_pages_per_split), ...) in ascending max_rows: the
-    # first entry covering the step's longest planned query span gives S and F, and the plan takes S halved until
-    # ceil(max kv_len / page) / S >= F (down to 1), over every planned request. A span of at most 128 rows takes it
-    # under the planner's own tile; a longer span takes it only with the tile.
-    prefill_proxy_qo_tile: Optional[int] = None
-    prefill_proxy_kv_splits: Optional[int] = None
-    prefill_proxy_kv_splits_by_rows: Optional[Tuple[Tuple[int, int, int], ...]] = None
-    # Fill the per-request block-id table by slice-copying each request's page-index view instead of
-    # building a Python list of the whole padded row (max_seq_len / tokens_per_block entries) first.
-    block_ids_from_views: bool = False
-    # Expand the sub-page block table on the device inside the forward and invalidate the unused out-cache-loc tail
-    # there too, instead of between the decode graphs in prepare(); the tables a forward reads are the same.
-    forward_staging: bool = False
 
 
 @dataclass(frozen=True)
@@ -342,8 +325,8 @@ class RuntimeHooks:
     # after the forward's KV-length correction, instead of also before it: the first pass's device writes are all
     # rewritten by the second.
     kv_lens_update_once: bool = False
-    # With kv_lens_update_once: a step with no generation rows and no chunked generation rows (a pure context step)
-    # skips the overlap correction, whose slices are then empty, and its KV-length metadata pass: nothing moved the
+    # A step with no generation rows and no chunked generation rows (a pure context step) skips the overlap
+    # correction, whose slices are then empty, and its KV-length metadata pass: nothing moved the
     # KV lengths prepare() staged, so the pass would rewrite every buffer with the values prepare() staged.
     context_skip_kv_lens_update: bool = False
     # The overlap scheduler's speculative step correction (position_ids += position offsets, kv_lens += KV-length
@@ -375,25 +358,6 @@ class RuntimeHooks:
     mxfp8_pinned_tactics: bool = False
     # After warmup, log every CuTe DSL / Triton compile as a late compile (tensorrt_llm/_torch/late_compile.py).
     late_compile_detect: bool = False
-    # Saturate the MSA backend's E4M3 cache writes and dense-decode query cast to +-448, as the CUDA FP8 writers do
-    # (bitwise the plain cast for every finite in-range value). Armed process-wide by the executor.
-    fp8_saturating_casts: bool = False
-    # MiniMax-M3 MSA KV cache: zero the KV pools once at allocation and price the manager's real per-token footprint
-    # in the pre-allocation estimate (attention/backends/sparse/minimax_m3/cache_manager.py). Armed process-wide by
-    # the KV-cache creator before any sizing.
-    msa_kv_cache_fixes: bool = False
-    # Hand a context-only request's prompt tokens to LlmRequest as the executor request's int32 array instead of a
-    # list (llm_request.py).
-    context_token_array: bool = False
-    # With context_token_array: every request type takes the int32 path (a disaggregated generation worker's requests
-    # are generation-only).
-    token_array_all_requests: bool = False
-    # On SM107, run the MSA NVFP4 sparse prefill through the fmha_sm100 BF16X / E4M3X fork when it is installed and
-    # the geometry matches (attention/backends/fmha/msa_prefill.py). Kill switch TRTLLM_M31_DISABLE_TP2CTX_BF16X.
-    msa_prefill_fork: bool = False
-    # Reuse the step's MSA indexer proxy max-score buffer across sparse layers (msa_indexer.py). Kill switch
-    # TRTLLM_M31_DISABLE_PROXY_MS_REUSE.
-    proxy_ms_reuse: bool = False
     # Skip the per-step Philox seed and offset uploads on all-greedy
     # one-model speculative batches (the argmax path never reads them).
     skip_greedy_rng_upload: bool = False
@@ -405,9 +369,6 @@ class RuntimeHooks:
     # counts join the step-input pack, and the spec sampler keeps its slot ids in
     # a device buffer it re-uploads only when they change.
     spec_small_h2d: bool = False
-    # Skip the per-step accepted-draft-count upload (spec_metadata.num_accepted_draft_tokens is then None). Only for a
-    # model whose forward and drafter never read that tensor.
-    skip_accepted_draft_upload: bool = False
     # The DFlash / standalone DSpark drafter re-uploads its batch_indices and batch-to-slot map only when they change
     # (steady decode keeps both), instead of copying both every step.
     spec_batch_map_changed_only: bool = False
@@ -466,9 +427,6 @@ class RuntimeHooks:
     # its scheduled context cost under this model and the most expensive rank shortens its started, non-final context
     # chunks toward the next rank's cost (scheduler/adp_ctx_balance.py, PyExecutor._balance_adp_ctx_step).
     adp_ctx_step_cost: Optional[ContextStepCostModel] = None
-    # Attention-DP context server: place new context-only requests on the rank with the fewest context tokens left to
-    # compute instead of by request count and prompt length (DefaultADPRouter.enable_context_work_routing).
-    adp_ctx_work_route: bool = False
     # Device memory, in bytes, the executor leaves outside the PyTorch cap for driver allocations made after
     # setup (streams, events, copy launches of the KV cache manager and transfer agents, CUDA IPC mappings of
     # peer buffers, kernel attribute and module loads), up to the memory free at that point. None keeps the
@@ -540,12 +498,6 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine executor loop - gpu_timestamps: executor timing with %globaltimer stamps instead
     # of CUDA events; perf metrics are recorded by the executor.
     gpu_timestamps: bool = False
-    # Shortest-uncached-first context scheduling also counts the prompt prefix a KV connector can load when it ranks a
-    # first chunk, and charges a store-served first chunk only the tokens its forward computes (context fill). Passed
-    # to the KV cache manager V2 scheduler; TLLM_CTX_SHORTEST_FIRST_STORE_AWARE=1 / 0 turns it on / off either way.
-    # Needs a connector scheduler that implements probe_num_matched_tokens (and, for context fill, declares
-    # loads_async); inert otherwise.
-    ctx_store_aware_ranking: bool = False
     # Re-probe the stored prefix of waiting first-chunk requests so a store that leases looked-up keys keeps it
     # (attention DP with a loading KV connector only). Passed to the KV cache manager V2 scheduler;
     # TLLM_STORE_LEASE_TOUCH=1 / 0 turns it on / off either way. Needs a connector whose probe_num_matched_tokens

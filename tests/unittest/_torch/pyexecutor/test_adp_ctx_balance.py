@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Attention-DP context step balance (scheduler/adp_ctx_balance.py) and its executor side
-(PyExecutor._balance_adp_ctx_step), plus the context-work placement engagement."""
+(PyExecutor._balance_adp_ctx_step)."""
 
 from types import SimpleNamespace
 
@@ -27,7 +27,6 @@ from tensorrt_llm._torch.pyexecutor.scheduler.adp_ctx_balance import (
     plan_context_trim,
     rank_context_cost_us,
 )
-from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import DefaultADPRouter
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
 
 pytestmark = pytest.mark.cpu_only
@@ -221,26 +220,3 @@ def test_scheduler_prefix_estimate_uses_the_store_probe_for_a_first_chunk():
     probed.prompt_len = 100_000
     assert scheduler.context_prefix_estimate(probed) == 96_000
     assert scheduler.context_prefix_estimate(_req(8, 4096, 2_048, first=True)) == 2_048
-
-
-@pytest.mark.parametrize(
-    "executor_kwargs, router_kwargs, requested, want",
-    [
-        ({}, {}, True, True),
-        ({}, {}, False, False),
-        ({"enable_attention_dp": False}, {}, True, False),
-        ({}, {"kv_balanced_admission": True}, True, False),
-    ],
-)
-def test_context_work_routing_engagement(executor_kwargs, router_kwargs, requested, want):
-    router = DefaultADPRouter(
-        SimpleNamespace(tp_rank=0, tp_size=2, pp_size=1, has_cp_helix=False), **router_kwargs
-    )
-    fields = dict(
-        enable_attention_dp=True,
-        dist=SimpleNamespace(tp_size=2, tp_rank=0, has_cp_helix=False),
-        adp_router=router,
-    )
-    fields.update(executor_kwargs)
-    executor = SimpleNamespace(**fields)
-    assert PyExecutor._adp_ctx_work_route_engaged(executor, requested) is want

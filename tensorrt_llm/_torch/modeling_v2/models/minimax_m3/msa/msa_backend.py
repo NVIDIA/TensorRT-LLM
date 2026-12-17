@@ -308,6 +308,9 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
     msa_q_batch_row: Optional[torch.Tensor] = None
     msa_q_intra: Optional[torch.Tensor] = None
     msa_kv_lens_staged: Optional[torch.Tensor] = None
+    # MsaRuntimePolicy.lazy_context_kv_update_inputs: the host inputs of the three buffers above, staged on the first
+    # on_update_kv_lens of the step (None: staged, or nothing to stage).
+    _msa_kv_update_inputs_pending: Optional[Tuple[torch.Tensor, torch.Tensor, int, int]] = None
 
     # _msa_buffers_ready gates the once-only device buffers;
     # _msa_fields_ready marks that the current step's buffers are populated.
@@ -1152,6 +1155,8 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
         total_q = int(self.num_tokens)
         if batch <= 0 or total_q <= 0:
             return
+        if self._msa_kv_update_inputs_pending is not None:
+            self._stage_kv_update_inputs(*self._msa_kv_update_inputs_pending)
         page = int(self.kv_cache_manager.tokens_per_block)
         n_valid_buf = (
             self._msa_prefill_n_valid_blocks
@@ -1590,7 +1595,18 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
             self._msa_fields_ready = True
             return
 
-        self._stage_kv_update_inputs(qo_lens_cpu, kv_lens_cpu, total_new_tokens, batch_size)
+        if (
+            self.msa_policy.lazy_context_kv_update_inputs
+            and int(self.num_contexts or 0) == batch_size
+        ):
+            self._msa_kv_update_inputs_pending = (
+                qo_lens_cpu,
+                kv_lens_cpu,
+                total_new_tokens,
+                batch_size,
+            )
+        else:
+            self._stage_kv_update_inputs(qo_lens_cpu, kv_lens_cpu, total_new_tokens, batch_size)
         self._msa_fields_ready = True
 
     def _stage_splitfree_bounds(
@@ -1644,6 +1660,7 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
         batch_size: int,
     ) -> None:
         """Stage on_update_kv_lens' inputs for this step's rows (see msa_q_batch_row)."""
+        self._msa_kv_update_inputs_pending = None
         # Inputs for on_update_kv_lens: each query token's (request row, offset
         # in request). Pinned and non-blocking so the copies do not synchronize
         # the stream. The slots themselves come from msa_block_table above.

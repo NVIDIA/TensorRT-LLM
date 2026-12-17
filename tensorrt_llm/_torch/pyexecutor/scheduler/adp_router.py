@@ -185,19 +185,6 @@ def _int64_payload(values: List[int]) -> Tuple[List[int], List[object]]:
     return out, invalid
 
 
-# Context-work placement remembers each conversation's last prompt length (see
-# DefaultADPRouter.enable_context_work_routing); this many conversations at most.
-CTX_WORK_MAX_CONVERSATIONS = 1 << 16
-
-
-def _is_context_only_request(req_item) -> bool:
-    """Context-only (disaggregated prefill) request without child requests."""
-    request = req_item.request
-    if request is None or req_item.child_req_ids:
-        return False
-    return request.request_type == RequestType.REQUEST_TYPE_CONTEXT_ONLY
-
-
 def _prompt_trimmed_prefix(request) -> int:
     """Prompt ids a prompt-tail transport left out (llmapi/engine_client/prompt_tail.py)."""
     trimmed = getattr(request, "py_prompt_trimmed_prefix", 0) if request is not None else 0
@@ -995,9 +982,6 @@ class DefaultADPRouter(ADPRouter):
     follows the predicted step cost (see ``plan_kv_balanced_admission``) with
     ``ADMISSION_SCORE_DEFAULT_TOKENS``.
 
-    With context-work placement (``enable_context_work_routing``), context-only
-    requests go to the rank with the fewest context tokens still to compute.
-
     A model may replace the admission window and planner through
     ``RuntimeHooks.kv_balanced_admission_planner``.
     """
@@ -1010,12 +994,6 @@ class DefaultADPRouter(ADPRouter):
         kv_balanced_admission_planner=None,
     ):
         super().__init__(dist, has_seq_slot_headroom=has_seq_slot_headroom)
-        # Context-work placement (off until enable_context_work_routing).
-        self._ctx_work_route = False
-        # Conversation id -> prompt length of its last routed request.
-        self._ctx_conv_prompt: "OrderedDict[str, int]" = OrderedDict()
-        # Request id -> its context tokens to compute, estimated when routed.
-        self._ctx_work_estimates: Dict[int, int] = {}
         self.kv_balanced_admission = kv_balanced_admission
         # A model's RuntimeHooks.kv_balanced_admission_planner; None: the window
         # and plan_kv_balanced_admission below.
@@ -1047,89 +1025,12 @@ class DefaultADPRouter(ADPRouter):
         # Request id -> admitting rounds it was passed over in the window.
         self._kv_balance_skipped_rounds: Dict[int, int] = {}
 
-    def enable_context_work_routing(self) -> None:
-        """Place context-only requests by the context tokens each rank still computes.
-
-        With attention DP a context step lasts as long as its busiest rank. A
-        rank's prompt lengths and request count say little about the work left
-        on it when most of each prompt comes from a prefix cache: one rank can
-        hold a long uncached prompt for many steps while the other drains its
-        short ones and runs part-empty. In this mode every rank reports, as its
-        ``num_active_tokens``, the context tokens its requests have left to
-        compute, and each new context-only request (largest first) goes to the
-        rank with the fewest, as long as the rank is under
-        ``max_num_active_requests``. A request's work is its prompt length
-        minus the prompt length of its conversation's previous request (that
-        prefix is expected to be cached), or its whole prompt for a new
-        conversation; once it runs, its remaining context length bounds it.
-        Every rank routes the same requests from the same gathered states and
-        updates the same conversation memory, so all ranks agree on the
-        placement. Placement only: no request's tokens or results change.
-        """
-        self._ctx_work_route = True
-
-    def _pending_context_tokens(self, active_requests: list[LlmRequest]) -> int:
-        """Context tokens this rank's requests have left to compute (estimate)."""
-        estimates = self._ctx_work_estimates
-        live: Dict[int, int] = {}
-        pending = 0
-        for req in active_requests:
-            if req.is_dummy:
-                continue
-            remaining = req.context_remaining_length
-            if remaining <= 0:
-                continue
-            estimate = estimates.get(req.py_request_id)
-            if estimate is not None:
-                live[req.py_request_id] = estimate
-                remaining = min(remaining, estimate)
-            pending += remaining
-        self._ctx_work_estimates = live
-        return pending
-
-    def _estimate_context_work(self, req_item: RequestQueueItem) -> int:
-        """Context tokens ``req_item`` is expected to compute; records its conversation's prompt length."""
-        tokens = _item_num_input_tokens(req_item)
-        conv_id = ConversationAwareADPRouter._conversation_id(req_item)
-        if conv_id is None:
-            return tokens
-        previous = self._ctx_conv_prompt.pop(conv_id, None)
-        self._ctx_conv_prompt[conv_id] = tokens
-        while len(self._ctx_conv_prompt) > CTX_WORK_MAX_CONVERSATIONS:
-            self._ctx_conv_prompt.popitem(last=False)
-        if previous is not None and previous <= tokens:
-            return max(1, tokens - previous)
-        return tokens
-
-    def _route_by_context_work(
-        self,
-        requests: List[RequestQueueItem],
-        all_ranks_new_requests: Dict[int, List[RequestQueueItem]],
-        all_ranks_num_active_requests: List[int],
-        all_ranks_pending_tokens: List[int],
-        max_num_active_requests: int,
-    ) -> None:
-        """Place ``requests`` (context-only) by pending context tokens; mutates the accumulators."""
-        work = list(all_ranks_pending_tokens)
-        counts = all_ranks_num_active_requests
-        estimated = [(self._estimate_context_work(item), item) for item in requests]
-        estimated.sort(key=lambda pair: -pair[0])
-        for tokens, item in estimated:
-            ranks = [r for r in range(len(counts)) if counts[r] < max_num_active_requests]
-            rank = min(ranks or range(len(counts)), key=lambda r: (work[r], counts[r], r))
-            all_ranks_new_requests[rank].append(item)
-            work[rank] += tokens
-            counts[rank] += 1
-            self._ctx_work_estimates[item.id] = tokens
-
     def create_rank_state(
         self,
         active_requests: list[LlmRequest],
         new_requests: list[RequestQueueItem],
     ) -> RankState:
-        if self._ctx_work_route:
-            num_active_tokens = self._pending_context_tokens(active_requests)
-        elif self.dist.has_cp_helix:
+        if self.dist.has_cp_helix:
             num_active_tokens = sum(req.total_input_len_cp for req in active_requests)
         else:
             num_active_tokens = sum(req.py_orig_prompt_len for req in active_requests)
@@ -1244,23 +1145,6 @@ class DefaultADPRouter(ADPRouter):
             all_ranks_num_active_requests,
             max_num_active_requests,
         )
-
-        if (
-            self._ctx_work_route
-            and remaining_unscheduled
-            and all(_is_context_only_request(item) for item in remaining_unscheduled)
-        ):
-            self._route_by_context_work(
-                remaining_unscheduled,
-                all_ranks_new_requests,
-                all_ranks_num_active_requests,
-                all_ranks_num_active_tokens,
-                max_num_active_requests,
-            )
-            expected_num_active_requests = self._expected_num_active_requests(
-                all_ranks_num_active_requests, 0, tp_size, hard_cap=max_num_active_requests
-            )
-            return all_ranks_new_requests, expected_num_active_requests
 
         num_new_requests_all_ranks = len(remaining_unscheduled)
         # Cap at max_num_active_requests so the per-rank target never

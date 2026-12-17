@@ -198,15 +198,10 @@ def dep_runtime_hooks() -> RuntimeHooks:
         pack_parallel_scatter=parallel_scatter,
         pack_in_graph=in_graph,
         pack_early_copy=early_copy,
-        skip_accepted_draft_upload=step,
         spec_batch_map_changed_only=step,
-        context_token_array=True,
-        token_array_all_requests=True,
         # The graph-shape exchange also agrees on the generation-only graph to replay, so a speculative step skips
         # the all-gather of the per-rank input counts that graph fixes.
         skip_adp_count_gather=step,
-        fp8_saturating_casts=fixes,
-        msa_kv_cache_fixes=fixes,
         pack_step_epoch=prologue,
         pack_prologue_op=_step_hooks.step_prologue if prologue else None,
         step_input_pack_factory=_step_hooks.cpp_step_pack(
@@ -249,8 +244,6 @@ def dep_runtime_hooks() -> RuntimeHooks:
         msa=MsaRuntimePolicy(
             skip_unchanged_block_offsets=msa,
             reuse_pool_views=msa,
-            block_ids_from_views=msa,
-            forward_staging=msa,
             kv_update=_step_hooks.msa_kv_update if kv_update else None,
         ),
     )

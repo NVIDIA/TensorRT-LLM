@@ -188,8 +188,7 @@ from .scheduler import (MultimodalScheduler, RequestScheduler,
                         WaitingQueue, create_waiting_queue)
 from .scheduler.adp_ctx_balance import (ContextChunk, plan_context_trim,
                                         rank_context_cost_us)
-from .scheduler.adp_router import (ADPRouter, DefaultADPRouter,
-                                   RankIterStatsPayload, RankState,
+from .scheduler.adp_router import (ADPRouter, RankIterStatsPayload, RankState,
                                    count_retiring_requests, is_retiring_request)
 from .scheduler.ctx_decoder_batch import (CtxDecoderBatcher,
                                           install_ctx_decoder_batch)
@@ -12997,33 +12996,6 @@ class PyExecutor:
             f"attention-DP context step balance engaged: {cost_model}, rank "
             f"{self.dist.tp_rank}")
         return cost_model
-
-    def _adp_ctx_work_route_engaged(self, requested: bool) -> bool:
-        """Whether the attention-DP router places context requests by pending context work.
-
-        Every input is configuration, identical on every rank, so every rank
-        routes the same way.
-        """
-        if not requested:
-            return False
-        blockers = []
-        if not self.enable_attention_dp or self.dist.tp_size < 2:
-            blockers.append("attention DP over 2+ ranks")
-        if self.dist.has_cp_helix:
-            blockers.append("no helix CP")
-        if not isinstance(self.adp_router, DefaultADPRouter):
-            blockers.append("the default attention-DP router")
-        elif self.adp_router.kv_balanced_admission:
-            blockers.append("enable_kv_balanced_admission off")
-        if blockers:
-            logger.info(
-                "attention-DP context-work placement not engaged: needs " +
-                ", ".join(blockers))
-            return False
-        logger.info(
-            f"attention-DP context-work placement engaged, rank {self.dist.tp_rank}"
-        )
-        return True
 
     def _adp_ctx_chunk(self, req: LlmRequest, align: int) -> ContextChunk:
         """``req``'s scheduled context chunk as the step balance sees it."""
