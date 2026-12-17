@@ -204,16 +204,10 @@ def _test(task_data: Mapping[str, Any], unit: str, name: str, world: int) -> ver
 
 def target_identity(task_data: Mapping[str, Any]) -> tuple[str, str]:
     """The run's ``(family, target_rel)``, as preflight resolves them."""
-    from ..run.startup.preflight import PreflightError, check_checkpoint, resolve_target_identity
+    from ..run.startup.preflight import PreflightError, target_identity_from_spec
 
     try:
-        # A declared family resolves without mounting the checkpoint on the CLI host.
-        config = (
-            {}
-            if (task_data.get("target") or {}).get("family")
-            else check_checkpoint(task_data["checkpoint_path"])
-        )
-        return resolve_target_identity(task_data, config)
+        return target_identity_from_spec(task_data)
     except PreflightError as exc:
         raise TaskSchemaError(str(exc)) from exc
 

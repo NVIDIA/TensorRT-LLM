@@ -18,7 +18,7 @@ from typing import Sequence
 
 import yaml
 
-from ..checks import check_config, e2e
+from ..checks import boot, check_config, e2e
 from ..infra.compute import ledger as ledger_mod
 from ..infra.compute.environment import resolve_environment
 from ..infra.files import read_json, write_json_atomic
@@ -60,7 +60,16 @@ def _input_dirs(task: dict, world: int) -> set[Path]:
         )
         options = check_config.merge_options(config["llm"], test.config or {})
         draft = options.get("speculative_config") or {}
-        for path in [*paths, draft.get("speculative_model"), draft.get("speculative_model_dir")]:
+        # An image a boot prompt names by an absolute path is outside the checkout's identity.
+        images = [
+            i for item in boot.resolve_boot_spec(spec, test.feature).items for i in item.images
+        ]
+        for path in [
+            *paths,
+            *images,
+            draft.get("speculative_model"),
+            draft.get("speculative_model_dir"),
+        ]:
             if isinstance(path, str) and path:
                 actual = Path(path.replace(e2e.MODELS_ROOT_PREFIX, str(root)) if root else path)
                 if actual.is_absolute():

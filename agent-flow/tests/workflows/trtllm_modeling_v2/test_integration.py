@@ -481,7 +481,7 @@ def test_only_a_commit_a_gate_can_see_changes_the_marker(checkout, name, seen):
     assert (workflow._target_marker() != before) is seen
 
 
-def test_a_verdict_stops_holding_once_the_native_libraries_are_rebuilt(checkout):
+def test_a_verdict_stops_holding_once_the_native_libraries_are_rebuilt(checkout, monkeypatch):
     """A rebuild under the same commit changes what every check ran, though no commit moved."""
     with (checkout / ".git" / "info" / "exclude").open("a") as exclude:
         exclude.write("*.so\n")
@@ -507,6 +507,15 @@ def test_a_verdict_stops_holding_once_the_native_libraries_are_rebuilt(checkout)
     assert workflow._verdict_holds(verdict)
 
     library.write_bytes(b"\x7fELF, rebuilt")
+    assert not workflow._verdict_holds(verdict)
+
+    # A generated binding a rebuild removes while it is read leaves the verdict unknown.
+    def removed(repo):
+        raise FileNotFoundError(repo)
+
+    monkeypatch.setattr(
+        sys.modules[TrtllmModelingV2Workflow.__module__], "native_libraries", removed
+    )
     assert not workflow._verdict_holds(verdict)
 
 

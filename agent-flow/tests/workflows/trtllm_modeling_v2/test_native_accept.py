@@ -78,6 +78,16 @@ def test_accept_never_adopts_old_state(tmp_path: Path) -> None:
     assert not (tmp_path / ownership.NATIVE).exists()
 
 
+def test_a_boot_image_outside_the_checkout_is_an_input(tmp_path, task_file):
+    task = native_accept.load_run_task(task_file, tmp_path / "evidence")
+    image = tmp_path / "images" / "probe.png"
+    task["accuracy"]["boot"] = {"prompts": [{"prompt": "Describe it.", "images": [str(image)]}]}
+    assert image in native_accept._input_dirs(task, 1)
+    # A relative image is read from the checkout, which the commit already identifies.
+    task["accuracy"]["boot"]["prompts"][0]["images"] = ["tests/input.png"]
+    assert not any(p.name == "input.png" for p in native_accept._input_dirs(task, 1))
+
+
 def test_workspace_ownership_is_shared_with_planner(tmp_path: Path) -> None:
     with ownership.claim(tmp_path):
         with pytest.raises(BlockingIOError):

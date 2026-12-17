@@ -360,9 +360,10 @@ def _advisory(check: Check, why: str = TARGET_LOCAL_TEST_ADVISORY) -> Check:
 def changed_paths(repo_root: Path, base: str) -> frozenset[str] | None:
     """Files the branch changed since ``base``, committed or not; ``None`` when git cannot say.
 
-    ``None`` keeps every check owed: an unknown change set never excuses a gap.
+    ``None`` keeps every check owed: an unknown change set never excuses a gap. Rename
+    detection is off, so a file the branch moved counts at its old path as well as its new.
     """
-    committed = git_output(repo_root, "diff", "--name-only", "-z", f"{base}...HEAD")
+    committed = git_output(repo_root, "diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD")
     pending = git_output(repo_root, "status", "--porcelain=v1", "-z", "--untracked-files=all")
     if committed is None or pending is None:
         return None
@@ -626,11 +627,18 @@ def _dependency_checks(
             f"entry:{rel}", not problems, "; ".join(problems) or _contract_detail(contract)
         )
         test = _test_check(repo_root, tests_dir, label, entry.stem)
+        # The entry's own test files, not its category directory: a change to another entry's
+        # test there leaves this entry as it was.
+        own_tests = {
+            f"{tests_dir}/{filename}"
+            for filename in (
+                *collected_test_names(entry.stem),
+                f"_{entry.stem}{OP_MATRIX_SUFFIX}.py",
+            )
+        }
         if own:
             checks += [entry_check, _advisory(test)]
-        elif changed is not None and not (
-            rel.as_posix() in changed or any(p.startswith(f"{tests_dir}/") for p in changed)
-        ):
+        elif changed is not None and not ({rel.as_posix(), *own_tests} & changed):
             checks += [_advisory(c, UNCHANGED_ENTRY_ADVISORY) for c in (entry_check, test)]
         else:
             checks += [entry_check, test]

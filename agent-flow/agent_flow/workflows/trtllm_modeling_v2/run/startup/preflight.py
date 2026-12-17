@@ -1215,6 +1215,17 @@ def resolve_target_identity(
     return family, target_rel
 
 
+def target_identity_from_spec(task_data: Mapping[str, Any]) -> tuple[str, str]:
+    """``(family, target_rel)`` as :func:`resolve_target_identity` gives it, on any host.
+
+    A declared ``target.family`` resolves without the checkpoint, so a host that does not
+    mount it (a CLI host, a CPU node) gets the same answer as the run's.
+    """
+    declared = (task_data.get("target") or {}).get("family")
+    config = {} if declared else check_checkpoint(task_data["checkpoint_path"])
+    return resolve_target_identity(task_data, config)
+
+
 def format_preflight_report(result: PreflightResult) -> str:
     """A human-readable summary for the journal and the console."""
     lines = [
@@ -1263,4 +1274,5 @@ __all__ = [
     "probe_device_alone",
     "query_devices",
     "run_preflight",
+    "target_identity_from_spec",
 ]

@@ -21,8 +21,13 @@ from agent_flow.console import print_message, print_rule
 
 from ...checks import e2e, test_results
 from ...checks.accuracy import resolve_model_key
+from ...checks.delivery import (
+    UNCHANGED_ENTRY_ADVISORY,
+    DeliveryReport,
+    accuracy_test_path,
+    verify_delivery,
+)
 from ...checks.delivery import Check as DeliveryCheck
-from ...checks.delivery import DeliveryReport, accuracy_test_path, verify_delivery
 from ...infra.git import CommitPolicy, git_output
 from ...operators.coverage import model_ops_tests_dir
 from ...spec.task_schema import (
@@ -353,7 +358,12 @@ def tests_check(workflow, report: DeliveryReport, *, run: bool = False) -> Deliv
     repo = Path(str(workflow.task_data["trtllm_repo_path"]))
     paths = [model_ops_tests_dir(workflow._preflight.target_rel)]
     for check in report.checks:
-        if check.name.startswith("test:") and check.passed:
+        # An entry the branch leaves alone is reported, not delivered: its test does not run.
+        if (
+            check.name.startswith("test:")
+            and check.passed
+            and check.waived != UNCHANGED_ENTRY_ADVISORY
+        ):
             try:
                 paths.append(Path(check.detail).resolve().relative_to(repo.resolve()).as_posix())
             except (OSError, ValueError):

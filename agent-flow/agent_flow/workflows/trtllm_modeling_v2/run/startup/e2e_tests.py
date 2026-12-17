@@ -148,12 +148,10 @@ def for_spec(
     From the spec and the checkout alone: no device is claimed and nothing
     runs, so it gives on any host what preflight gives on the run's.
     """
-    from .preflight import PreflightError, check_checkpoint, resolve_target_identity
+    from .preflight import PreflightError, target_identity_from_spec
 
     try:
-        family, target_rel = resolve_target_identity(
-            task_data, check_checkpoint(task_data["checkpoint_path"])
-        )
+        family, target_rel = target_identity_from_spec(task_data)
     except PreflightError as exc:
         raise ValueError(str(exc)) from exc
     world = widest_world_size(task_data, DEFAULT_UNIFIED_WORLD_SIZE)

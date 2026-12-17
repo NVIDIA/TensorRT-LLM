@@ -850,7 +850,16 @@ def test_delivery_runs_the_delivered_tests_at_head_and_holds_on_their_passing(
     tmp_path, monkeypatch
 ):
     report = DeliveryReport(
-        checks=(DeliveryCheck("test:gemm/x", True, str(tmp_path / "tests/test_modeling_v2_x.py")),)
+        checks=(
+            DeliveryCheck("test:gemm/x", True, str(tmp_path / "tests/test_modeling_v2_x.py")),
+            # An entry the branch leaves alone is reported, and its test is not run.
+            DeliveryCheck(
+                "test:gemm/y",
+                True,
+                str(tmp_path / "tests/test_modeling_v2_y.py"),
+                waived=delivery.UNCHANGED_ENTRY_ADVISORY,
+            ),
+        )
     )
     test = "tests/test_modeling_v2_x.py"
     asked = {}
@@ -865,7 +874,7 @@ def test_delivery_runs_the_delivered_tests_at_head_and_holds_on_their_passing(
     stage = _Delivery(tmp_path)
     # Not run at HEAD yet: nothing to say before delivery runs it.
     assert delivered_tests(stage, report) is None
-    assert asked["paths"][1] == test
+    assert asked["paths"][1:] == [test]
     jobs = []
 
     def record_at(commit, files, **job):
@@ -916,6 +925,7 @@ _requires_git = pytest.mark.skipif(shutil.which("git") is None, reason="git is n
 
 @_requires_git
 def test_a_family_entry_the_branch_leaves_alone_is_reported_not_owed(tmp_path):
+    from ._helpers import _ENTRY_TEST
     from ._helpers import _git as git
 
     root = _build_repo(tmp_path, modeling="from ..ops.norm.shared import Entry\n")
@@ -952,6 +962,26 @@ def test_a_family_entry_the_branch_leaves_alone_is_reported_not_owed(tmp_path):
     assert not [c for c in report.failures if "shared" in c.name], report.render()
     assert waived(report) == {"test:ops/norm/shared", f"entry:{entry.relative_to(root)}"}
     assert "missing:" in next(c.detail for c in report.checks if c.name == "test:ops/norm/shared")
+    # Another entry's new test in the same category directory leaves this entry alone.
+    start = git(root, "rev-parse", "HEAD")
+    tests_dir = root / catalog_paths.model_ops_tests_dir(str((family / "x").relative_to(root)))
+    sibling = tests_dir.parent / "ops/norm/test_modeling_v2_other.py"
+    sibling.parent.mkdir(parents=True)
+    sibling.write_text("def test_other(): ...\n", encoding="utf-8")
+    git(root, "add", ".")
+    git(root, "commit", "-qsm", "test another entry")
+    assert "test:ops/norm/shared" in waived(verify())
+    # Moving the entry's own test away is a change to it: its gap is owed.
+    own_test = sibling.parent / "test_modeling_v2_shared.py"
+    own_test.write_text(_ENTRY_TEST, encoding="utf-8")
+    git(root, "add", ".")
+    git(root, "commit", "-qsm", "the entry's test")
+    git(root, "branch", "-qf", "main")
+    git(root, "mv", str(own_test), str(tests_dir.parent / "test_modeling_v2_shared.py"))
+    git(root, "commit", "-qsm", "move the entry's test")
+    assert "test:ops/norm/shared" in owed(verify())
+    git(root, "reset", "-q", "--hard", start)
+    git(root, "branch", "-qf", "main", start)
     # Changed on the branch, committed or not, its gaps are owed again.
     entry.write_text(entry.read_text() + "\n# changed\n", encoding="utf-8")
     assert {"test:ops/norm/shared", f"entry:{entry.relative_to(root)}"} <= set(owed(verify()))

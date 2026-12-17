@@ -512,7 +512,11 @@ class TrtllmModelingV2Workflow:
             return False
         repo = str(self.task_data.get("trtllm_repo_path") or "")
         lists = (workspace or self.workspace) / READS_DIRNAME
-        libraries = tuple(native_libraries(Path(repo))) if repo else ()
+        try:
+            libraries = tuple(native_libraries(Path(repo))) if repo else ()
+        except OSError:
+            # A binding a rebuild removed while it was read: unknown, so the verdict does not hold.
+            return False
         key = (head, verdict.reads, str(lists), libraries)
         cache = self.__dict__.setdefault("_narrowed_now", {})
         if key not in cache:

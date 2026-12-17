@@ -92,12 +92,13 @@ def test_strict_proposal_load_and_kernel_ref_validation_catch_schema_mistakes(tm
 
 def test_revision_cannot_reassign_live_workers_or_bypass_file_ownership():
     active = _t("live", kind="assemble", status="running", touches=["models/a.py"])
+    active.satisfies = ["core:boot@tp1"]
     stale = _t("live", kind="assemble", touches=["models/b.py"], gpus=0)
+    stale.satisfies = ["core:e2e@tp1"]
     other = _t("other", kind="feature", touches=["models/a.py"])
     adopted, errors = g.apply_revision(_graph(active), _graph(stale, other), "replan")
     assert not errors and not g.next_to_start(adopted, free_gpus=2)
-    active.satisfies = ["core:boot@tp1"]
-    assert adopted.by_id()["live"].satisfies == active.satisfies
+    assert adopted.by_id()["live"].satisfies == ["core:boot@tp1"]
     other.touches = ["models/../elsewhere/file.py"]
     assert g.validate(_graph(other), allowed_paths=["models/"])
 

@@ -111,6 +111,13 @@ def test_target_directory_can_cover_multiple_chips_and_layouts(tmp_path):
             preflight.resolve_target_identity({**task, "arch": arch}, config)
     with pytest.raises(preflight.PreflightError, match="does not include"):
         preflight.resolve_target_identity({**task, "target": {"arch_segment": "sm_100"}}, config)
+    # A declared family resolves on a host that does not mount the checkpoint.
+    unmounted = {**task, "checkpoint_path": str(tmp_path / "absent")}
+    with pytest.raises(preflight.PreflightError):
+        preflight.target_identity_from_spec(unmounted)
+    declared = {**unmounted, "target": {**task["target"], "family": "gpt_oss"}}
+    family, target = preflight.target_identity_from_spec(declared)
+    assert family == "gpt_oss" and target.endswith("/gpt_oss/absent__sm_10x__default")
 
 
 def test_a_routed_architecture_takes_the_directory_of_the_family_that_routes_it(tmp_path):
