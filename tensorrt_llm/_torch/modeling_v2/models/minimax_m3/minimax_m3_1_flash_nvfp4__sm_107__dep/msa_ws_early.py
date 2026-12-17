@@ -13,7 +13,7 @@ the same values. ``end`` joins the side stream if no reader took the workspace (
 
 Generation-only forwards whose metadata carries the workspace build; any other forward is unchanged.
 
-``begin`` also runs a caller's ``extra(main_stream)`` on the side stream right after the build (DEP_PAD_EARLY:
+``begin`` also runs a caller's ``side_fn(main_stream)`` on the side stream right after the build (DEP_PAD_EARLY:
 ``pad_mask.PadMask.begin_early``), inside the same fork and join; ``pending`` / ``join`` let a consumer of that work
 join it before the reader does.
 """
@@ -56,12 +56,12 @@ class EarlyWorkspace:
     def begin(
         self,
         attn_metadata,
-        extra: Optional[Callable[[torch.cuda.Stream], None]] = None,
+        side_fn: Optional[Callable[[torch.cuda.Stream], None]] = None,
         tokens: Optional[int] = None,
     ) -> bool:
         """Fork the workspace build for a generation-only forward whose metadata builds it, followed on the side
-        stream by ``extra(main_stream)`` when given. Returns whether it forked (``extra`` ran only then). ``tokens``:
-        the step's query rows (DEP_MAINST ``ws`` runs the build on the current stream at its widths)."""
+        stream by ``side_fn(main_stream)`` when given. Returns whether it forked (``side_fn`` ran only then).
+        ``tokens``: the step's query rows (DEP_MAINST ``ws`` runs the build on the current stream at its widths)."""
         self.end()
         if self.stream is None or attn_metadata is None:
             return False
@@ -81,8 +81,8 @@ class EarlyWorkspace:
         stream.wait_event(forked)
         with torch.cuda.stream(stream):
             build(rows, tiles)
-            if extra is not None:
-                extra(current)
+            if side_fn is not None:
+                side_fn(current)
         done = torch.cuda.Event()
         done.record(stream)
         self._metadata, self._done = attn_metadata, done

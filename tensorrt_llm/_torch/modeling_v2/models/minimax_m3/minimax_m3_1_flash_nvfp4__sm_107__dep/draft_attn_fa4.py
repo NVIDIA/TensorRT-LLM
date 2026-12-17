@@ -161,7 +161,7 @@ def _prefix_prewait_load(base):
         import tempfile
         import types
 
-        digest = hashlib.md5(text.encode()).hexdigest()[:12]
+        digest = hashlib.md5(text.encode(), usedforsecurity=False).hexdigest()[:12]
         # A private directory of this process: nothing another user wrote is ever compiled.
         path = os.path.join(tempfile.mkdtemp(prefix="m31_fa4_prefix_load_"), f"load_{digest}.py")
         with open(path, "w") as f:
@@ -173,7 +173,7 @@ def _prefix_prewait_load(base):
         )
         mod.__file__ = path
         sys.modules[name] = mod
-        exec(compile(text, path, "exec"), mod.__dict__)
+        exec(compile(text, path, "exec"), mod.__dict__)  # nosec B102 - our own generated source
     except Exception as err:  # noqa: BLE001 - the wait-first form keeps serving
         _PREFIX_WHY.append(f"patched load does not compile ({type(err).__name__}: {err})")
         return None
@@ -272,7 +272,10 @@ def _pdl_forward(fwd, trigger: Optional[bool] = None):
             attrs["kernel"] = property(kernel)
             cls = type("FlashAttentionForwardSm100Pdl", (base,), attrs)
             tag = hashlib.md5(
-                (inspect.getsource(_pdl_forward) + inspect.getsource(_prefix_prewait_load)).encode()
+                (
+                    inspect.getsource(_pdl_forward) + inspect.getsource(_prefix_prewait_load)
+                ).encode(),
+                usedforsecurity=False,
             ).hexdigest()[:8]
             pre = "_pre" if prefix and not _PREFIX_WHY else ""
             built = (cls, get_jit_cache(f"fwd_m31pdl_{tag}_{int(trigger)}{pre}"))
