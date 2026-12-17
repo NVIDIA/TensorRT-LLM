@@ -21,7 +21,10 @@ import pytest
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import (
     check_helix_plan_consistency,
 )
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
+from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.py_executor_creator import _check_agg_helix_sparse_attention
+from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
 
 pytestmark = pytest.mark.cpu_only
 
@@ -103,3 +106,37 @@ def test_check_helix_plan_consistency():
         SimpleNamespace(num_contexts=0, helix_agg_plan_summary=lambda: plan), dist
     )
     assert dist.calls == 0
+
+
+def test_whole_prompt_first_chunk_waits_for_budget():
+    """A second prompt that does not fit the budget left waits instead of being split."""
+    init = LlmRequestState.CONTEXT_INIT.value
+    scheduler = SimpleNamespace(whole_prompt_context=True, _context_init_state_value=init)
+    req = SimpleNamespace(state_value=init, is_first_context_chunk=True, context_remaining_length=4160)
+    waits = KVCacheV2Scheduler._first_chunk_waits_for_budget
+    assert waits(scheduler, req, SimpleNamespace(remaining_tokens=4096))
+    assert not waits(scheduler, req, SimpleNamespace(remaining_tokens=4160))
+
+
+class _Batch:
+    def __init__(self, context_requests):
+        self.context_requests = context_requests
+
+    def reset_context_requests(self, requests):
+        self.context_requests = requests
+
+
+def test_fail_split_helix_dsa_prompts():
+    """A split prompt fails alone, without charging the error budget; whole prompts stay."""
+    whole = SimpleNamespace(is_first_context_chunk=True, is_last_context_chunk=True)
+    split = SimpleNamespace(is_first_context_chunk=True, is_last_context_chunk=False)
+    failed = []
+    executor = SimpleNamespace(
+        _handle_errors=lambda msg, *, requests, charge_budget: failed.append(
+            (requests, charge_budget)
+        )
+    )
+    batch = _Batch([whole, split])
+    PyExecutor._fail_split_helix_dsa_prompts(executor, batch)
+    assert batch.context_requests == [whole]
+    assert failed == [([split], False)]

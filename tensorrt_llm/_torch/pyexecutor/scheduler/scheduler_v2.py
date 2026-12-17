@@ -353,6 +353,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         connector_admission: Optional[KvCacheConnectorAdmissionConfig] = None,
         block_aligned_context_chunks: bool = False,
         lend_prefix_wait_budget: bool = False,
+        whole_prompt_context: bool = False,
     ) -> None:
         """Build the scheduler.
 
@@ -743,6 +744,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._ctx_demote_probe = self._ctx_demote_uncached_tokens > 0 and bool(
             context_demotion_probe
         )
+        # A first chunk waits for a pass whose budget holds its whole prompt (see _first_chunk_waits_for_budget).
+        self.whole_prompt_context = whole_prompt_context
         if self._ctx_demote_uncached_tokens:
             logger.info(
                 f"KVCacheV2Scheduler: context demotion requires an estimate above "
@@ -3166,8 +3169,16 @@ class KVCacheV2Scheduler(RequestScheduler):
         shortest-uncached-first the uncached remainder from the reuse probe
         (_uncached_tokens) must fit instead, and a first chunk that already
         holds a cache does not wait here: only preparation releases that claim.
+        Under whole_prompt_context a first chunk waits unless its whole remaining
+        prompt fits, whatever the chunking policy.
         """
         remaining = budget.remaining_tokens
+        if (
+            self.whole_prompt_context
+            and req.state_value == self._context_init_state_value
+            and req.is_first_context_chunk
+        ):
+            return remaining is not None and req.context_remaining_length > remaining
         if not (
             self.chunking_policy == ContextChunkingPolicy.FORCE_CHUNK
             and req.state_value == self._context_init_state_value
