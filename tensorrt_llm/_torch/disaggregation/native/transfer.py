@@ -1002,6 +1002,8 @@ _SENDER_FABRIC_WORKER_DRAIN_S = 60.0
 
 
 class Sender(SenderBase):
+    # Per-slice send deadline in ms (set_model_send_slice_deadline); None: every slice is waited for.
+    _slice_deadline_ms: Optional[int] = None
     # Time-to-live for orphaned RecvReqInfo entries (seconds).
     # In gen-first ADP broadcast, non-assigned DP ranks accumulate
     # RecvReqInfo that never gets consumed.  Entries older than this
@@ -1112,8 +1114,7 @@ class Sender(SenderBase):
         self._pending_settlements: list[dict[tuple[SendTaskBase, int], _PendingSettlement]] = [
             {} for _ in range(self._num_threads)
         ]
-        # Per-slice send deadline in ms (set_model_send_slice_deadline); None: every slice is waited for.
-        self._slice_deadline_ms: Optional[int] = (
+        self._slice_deadline_ms = (
             None
             if _model_send_slice_deadline_s is None
             else max(1, int(_model_send_slice_deadline_s * 1000))
@@ -2028,7 +2029,10 @@ class Sender(SenderBase):
         *,
         agent_generation: Optional[int] = None,
         session: Optional["TxSession"] = None,
+        may_park: bool = False,
     ) -> tuple[bool, Optional[str]]:
+        """Submit ``request`` and wait for it. With ``may_park`` (KV slices only; the caller parks the slice), a
+        single fallback request still in flight past the send deadline raises ``_TransferDeadlineExpired``."""
         if isinstance(request, fabric_writer.FabricJob):
             # A failed fabric write re-enters this path with its transfer-agent request, so the
             # retry takes the same admission, agent generation check, recovery fencing and bounce
@@ -2052,7 +2056,7 @@ class Sender(SenderBase):
             if not owned and getattr(self, "_peer_refresh_enabled", False)
             else nullcontext()
         )
-        if self._can_park() and not owned and len(requests) == 1:
+        if may_park and self._can_park() and not owned and len(requests) == 1:
             with ExitStack() as stack:
                 stack.enter_context(peer_lease)
                 try:
@@ -2293,35 +2297,48 @@ class Sender(SenderBase):
         CUASSERT(cudart.cudaSetDevice(device_id))
 
         task_queue = self._send_task_queues[thread_idx]
-        self._thread_local.worker_idx = thread_idx
-        parked = self._parked_sends[thread_idx]
-        held = self._parked_blocked[thread_idx]
+        parking = self._slice_deadline_ms is not None
+        parked = self._parked_sends[thread_idx] if parking else []
+        held = self._parked_blocked[thread_idx] if parking else {}
+        if parking:
+            self._thread_local.worker_idx = thread_idx
+        # Set by the stop sentinel while slices are still parked: the worker settles them (and delivers the slices
+        # held behind them) before it exits, as a worker waiting for a slice would.
+        stopping = False
         try:
             while True:
                 if parked:
                     self._poll_parked_kv_sends(thread_idx)
                 if self._pending_settlements[thread_idx]:
                     self._poll_in_doubt_transfers(thread_idx)
-                    if any(
-                        pending.initial_report is not None
-                        for pending in self._pending_settlements[thread_idx].values()
-                    ):
+                    if self._has_unsent_initial_report(thread_idx):
                         # A later queued FAILED may describe only an unsubmitted
                         # chunk. It must never overtake the earlier IN_DOUBT.
                         time.sleep(0.01)
                         continue
-                    try:
-                        write_meta = task_queue.get(timeout=0.01)
-                    except queue.Empty:
-                        continue
+                if stopping:
+                    if not parked and not held:
+                        break
+                    time.sleep(_SEND_PARK_POLL_S)
+                    continue
+                if len(parked) >= _SEND_PARK_MAX:
+                    # No room to park another slice: settle parked ones before taking more work.
+                    time.sleep(_SEND_PARK_POLL_S)
+                    continue
+                if self._pending_settlements[thread_idx]:
+                    timeout = 0.01
                 elif parked:
-                    try:
-                        write_meta = task_queue.get(timeout=_SEND_PARK_POLL_S)
-                    except queue.Empty:
-                        continue
+                    timeout = _SEND_PARK_POLL_S
                 else:
-                    write_meta = task_queue.get()
+                    timeout = None
+                try:
+                    write_meta = task_queue.get(timeout=timeout)
+                except queue.Empty:
+                    continue
                 if write_meta is None:
+                    if parked or held:
+                        stopping = True
+                        continue
                     break
                 if isinstance(write_meta, _SessionQuiescence):
                     if not self._send_session_quiesced(write_meta):
@@ -2397,27 +2414,45 @@ class Sender(SenderBase):
             f"parked_on_worker={len(self._parked_sends[idx])}"
         )
 
+    def _has_unsent_initial_report(self, thread_idx: int) -> bool:
+        """Whether an in-doubt settlement of this worker still has its first report to send."""
+        return any(
+            pending.initial_report is not None
+            for pending in self._pending_settlements[thread_idx].values()
+        )
+
     def _poll_parked_kv_sends(self, thread_idx: int) -> None:
-        """Settle parked slices whose transfer reached a terminal state, then release the slices held behind them."""
+        """Settle parked slices whose transfer reached a terminal state, then deliver, in order, the slices held
+        behind streams that no longer have a parked slice, while the worker has room to park."""
         parked = self._parked_sends[thread_idx]
         held = self._parked_blocked[thread_idx]
         for rec in list(parked):
             status = rec.expired.status
             completed = status.wait(0)
-            if not completed and status.in_progress is True:
+            if not completed and getattr(status, "in_progress", False) is True:
                 continue
             parked.remove(rec)
             self._settle_parked_kv_send(rec, completed)
-            key = (rec.write_meta.unique_rid, rec.write_meta.peer_rank)
-            if any((r.write_meta.unique_rid, r.write_meta.peer_rank) == key for r in parked):
+
+        def stream_parked(key: tuple[int, int]) -> bool:
+            return any((r.write_meta.unique_rid, r.write_meta.peer_rank) == key for r in parked)
+
+        for key in list(held):
+            if stream_parked(key):
                 continue
-            queued = held.pop(key, [])
-            for write_meta in queued:
-                if key in held:
+            queued = held[key]
+            # An earlier slice's unsent IN_DOUBT report goes first (see _process_task_queue).
+            while (
+                queued
+                and len(parked) < _SEND_PARK_MAX
+                and not self._has_unsent_initial_report(thread_idx)
+            ):
+                self._dispatch_write_meta(queued.pop(0))
+                if stream_parked(key):
                     # One of them parked again: the rest stay behind it, in order.
-                    held[key].append(write_meta)
-                    continue
-                self._dispatch_write_meta(write_meta)
+                    break
+            if not queued and not stream_parked(key):
+                del held[key]
 
     def _settle_parked_kv_send(self, rec: _ParkedKvSend, completed: bool) -> None:
         """Finish a parked slice as ``_submit_fallback_transfer`` and ``_deliver_kv_to_agent`` would have."""
@@ -2762,6 +2797,7 @@ class Sender(SenderBase):
                     on_submitted=submission_callback,
                     agent_generation=write_meta.agent_generation,
                     session=session,
+                    may_park=True,
                 )
             except (_DestinationDrainUnproven, _TransferNotSubmittedError) as error:
                 transfer_result = error
