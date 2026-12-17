@@ -32,6 +32,7 @@ by CBTS.
 
 from __future__ import annotations
 
+import configparser
 import json
 import os
 import re
@@ -502,6 +503,43 @@ def _run_git(
         return None
 
 
+def _collection_paths(repo: Path, db_commit: str, pr_head: str) -> dict | None:
+    """Read rename and collection evidence while the patch repository has both trees."""
+    result = _run_git(
+        [
+            "diff",
+            "--no-ext-diff",
+            "--find-renames",
+            "--diff-filter=R",
+            "--name-status",
+            "-z",
+            db_commit,
+            pr_head,
+            "--",
+            "*.py",
+        ],
+        cwd=repo,
+    )
+    if result is None or result.returncode:
+        return None
+    fields = result.stdout.decode("utf-8", "surrogateescape").split("\0")
+    renames = dict(zip(fields[2::3], fields[1::3]))
+    config_path = "jenkins/scripts/cbts/cbts/coverage/collection/coveragerc.template"
+    template = _run_git(["show", f"{db_commit}:{config_path}"], cwd=repo)
+    if template is None or template.returncode:
+        return None
+    try:
+        config = configparser.ConfigParser(interpolation=None)
+        config.read_string(template.stdout.decode("utf-8"))
+        include = config.get("run", "include")
+    except (UnicodeDecodeError, configparser.Error):
+        return None
+    return {
+        "renames": renames,
+        "include": [line.strip() for line in include.splitlines() if line.strip()],
+    }
+
+
 def _patch_apply_status(
     pr_base_commit: str,
     pr_head: str,
@@ -509,6 +547,8 @@ def _patch_apply_status(
     repo_root: Path = Path("."),
     upstream_url: Optional[str] = None,
     relevant_paths: Optional[list[str]] = None,
+    *,
+    selection: dict | None = None,
 ) -> _PatchApplyStatus:
     """Check the relevant paths of a squashed PR commit against the DB revision."""
     repo_source = repo_root.resolve()
@@ -551,6 +591,9 @@ def _patch_apply_status(
                 file=sys.stderr,
             )
             return "unknown"
+
+        if selection is not None:
+            selection["collection_paths"] = _collection_paths(repo, db_commit, pr_head)
 
         checked_out_db = _run_git(["checkout", "--detach", db_commit], cwd=repo)
         if checked_out_db is None or checked_out_db.returncode != 0:
@@ -617,6 +660,7 @@ def _selection_accepts_pr_diff(
         pr_head,
         sel["commit"],
         relevant_paths=relevant_paths,
+        selection=sel,
     )
     if sel["patch_apply_status"] == "clean":
         sel["coverage_decline_reason"] = ""

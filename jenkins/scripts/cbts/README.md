@@ -13,7 +13,6 @@ run, based on what the PR changed. New rules are added in Python only.
 | Tier | Where | Basis |
 |---|---|---|
 | **1. Rules** | `cbts/rules/` | Path patterns and diffs. Each rule claims the files it understands and narrows to the blocks they affect. |
-| **Import sanity** | `cbts/rules/import_sanity.py` | Tier 1 examines unclaimed product modules for all authors. Unresolved import effects keep full `l0_sanity_check` and `l0_cpu` suites. Bounded imports and mixed runtime edits retain coverage selection. |
 | **2. Coverage** | `cbts/coverage/selection/`, `cbts/coverage/tier.py` | Maps residual Python changes to tests using the touch DB. Only files in the collection scope may contribute zero local cases when rows are absent. Coverage keeps package sanity and known hits. Global pytest hook changes require a full run. See `cbts/coverage/selection/SELECTION.md`. |
 
 The touch DB is produced by the post-merge collection under
@@ -47,7 +46,6 @@ Rules registered in `cbts/command/main.py::RULE_CLASSES`:
 | Rule | Scope | Files |
 |---|---|---|
 | `PythonFormattingRule` | `noop` | Python files whose patch is a verified pure reformat: identical complete ASTs (docstrings and type comments included) and unchanged comments |
-| `ImportSanityRule` | `importsanityonly` | Unclaimed package modules only. Keep known consumers, package sanity, and all eligible CPU tests. |
 | `WaivesRule` | `waiveonly` | `tests/integration/test_lists/waives.txt` |
 | `VendorRule` | `noop` / `coverage` | Match lock and patch updates to managed sources. Use [whole-tree coverage](cbts/rules/README.md#vendorrule) when source edits alone cannot bound the update. |
 | `TestsDefRule` | `testdefonly` | `tests/**/*` (.py via AST; data files via dir walk-up) |
@@ -66,7 +64,6 @@ See `cbts/rules/README.md` for per-rule logic.
 
 | Scope | Meaning |
 |---|---|
-| `importsanityonly` | Unresolved import effects keep package sanity and all eligible CPU tests. |
 | `waiveonly` | `WaivesRule` fired solo: PR only edits `waives.txt`. |
 | `testdefonly` | `TestsDefRule` fired solo: PR only edits files under `tests/**/*`. |
 | `testlistonly` | `TestListRule` fired solo: PR only adds entries under `tests/integration/test_lists/test-db/*.yml`. |
@@ -76,12 +73,13 @@ See `cbts/rules/README.md` for per-rule logic.
 | `agentflowonly` | `AgentFlowRule` fired solo: PR only touches `agent-flow/**` source or test files (excl. docs). Runs `CPU-AgentFlow-UnitTest`. |
 | `openengineonly` | `OpenEngineRule` fired solo: PR only touches `tensorrt_llm/grpc/openengine/**` source files (excl. docs). Narrows to the registered OpenEngine unit tests: the stub-based ones on matching `CPU-Generic-*` stages, plus `test_capability_conformance.py` on `A10-PyTorch-*`, which needs a GPU. |
 | `docsonly` | `DocsRule` fired solo: all documentation changes run `CPU-Build_Docs`; changes under `docs/**` also run registered documentation-related CPU tests on matching `CPU-Generic-*` stages. Docs-only orchestration skips the SBSA track, so its resolved ARM stage is not launched. |
-| `testsonly` | Multiple rules from the testsonly family fired (`importsanityonly`, `waiveonly`, `testdefonly`, `testlistonly`, `visualgenonly`, `specdeconly`, `modelingv2only`, `agentflowonly`, `openengineonly`, `docsonly`); their narrows union. |
+| `testsonly` | Multiple rules from the testsonly family fired (`waiveonly`, `testdefonly`, `testlistonly`, `visualgenonly`, `specdeconly`, `modelingv2only`, `agentflowonly`, `openengineonly`, `docsonly`); their narrows union. |
 | `noop` | Rule(s) claimed files without contributing tests. No implicit CPU tests. CBTS infrastructure changes explicitly select CPU scripts tests with `testsonly` scope. |
 | `null` (fallback) | A rule cannot decide, scopes don't combine, or there are unhandled files. Groovy defers to baseline filter chain. |
 
-Import sanity and coverage selection keep all eligible `l0_cpu` stages with their original splits.
-Other rules select their own CPU tests. A mixed rule cannot narrow `l0_cpu` when import sanity requires it.
+Coverage selection keeps all eligible `l0_cpu` stages with their original splits.
+Tier 1 rules select their own CPU tests. Tier 2 analyzes import effects and runtime changes together.
+An unbounded module or class effect requires the baseline pipeline, even with a separate runtime edit.
 
 `_combine_scopes` (`cbts/command/main.py`): rules with `scope="noop"` give way to any
 actionable rule that also fired. Identical actionable scopes pass through;
@@ -115,7 +113,6 @@ jenkins/scripts/cbts/                  outer vendor dir — put on PYTHONPATH fo
 │   │   ├── README.md      per-rule logic
 │   │   ├── base.py        Rule ABC + PRInputs + RuleResult
 │   │   ├── _helpers.py    diff iteration + lookup-into-block_filters + stages_by_yaml_stem
-│   │   ├── import_sanity.py
 │   │   ├── vendor.py
 │   │   ├── waives.py
 │   │   ├── tests_def.py

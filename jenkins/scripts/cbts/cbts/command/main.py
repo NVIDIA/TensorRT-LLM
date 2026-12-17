@@ -60,8 +60,7 @@ from cbts.python_docstring_analysis import split_docstring_diff
 from cbts.rules._helpers import iter_diff_changes, strip_noop_diff_lines
 from cbts.rules.agent_flow import AgentFlowRule
 from cbts.rules.base import PRInputs, Rule, RuleResult, format_reason
-from cbts.rules.docs import CPU_TEST_YAML_STEM, DocsRule
-from cbts.rules.import_sanity import ImportSanityRule
+from cbts.rules.docs import DocsRule
 from cbts.rules.modeling_v2 import ModelingV2Rule
 from cbts.rules.openengine import OpenEngineRule
 from cbts.rules.out_of_scope import OutOfScopeRule, is_out_of_scope
@@ -81,7 +80,6 @@ COVERAGE_NEEDS_DIFF_FOR: tuple[str, ...] = ("**/*.py",)
 # Classes are used for `--list-needed-diffs` (no need to construct).
 RULE_CLASSES: list[type[Rule]] = [
     PythonFormattingRule,
-    ImportSanityRule,
     VendorRule,
     WaivesRule,
     TestsDefRule,
@@ -103,7 +101,6 @@ def build_rules(
 ) -> list[Rule]:
     return [
         PythonFormattingRule(),
-        ImportSanityRule(repo_root),
         VendorRule(repo_root),
         WaivesRule(yaml_index, stages),
         TestsDefRule(yaml_index, stages, repo_root=repo_root),
@@ -213,6 +210,9 @@ def _coverage_decline_category(reason: str) -> str:
         ("no residual", "no_residual"),
         ("non-core-Python residual file", "non_core_python"),
         ("non-Python residual file", "non_python"),
+        ("function-local class", "local_class"),
+        ("collection path metadata", "collection_paths"),
+        ("unbounded test reference", "test_reference"),
         ("outside coverage collection", "outside_collection"),
         ("shared test infrastructure change", "shared_test_infrastructure"),
         ("no usable diff", "no_usable_diff"),
@@ -235,8 +235,6 @@ def _rule_reason(rule, r) -> dict:
         "blocks": len(r.block_filters),
         **({"reason": r.reason} if r.scope is None else {}),
         "stages": len(r.affected_stages),
-        **({"files": sorted(r.import_sanity_files)} if r.import_sanity_files else {}),
-        **({"coverage_files": sorted(r.import_coverage_files)} if r.import_coverage_files else {}),
     }
 
 
@@ -245,7 +243,6 @@ def _rule_reason(rule, r) -> dict:
 _TESTSONLY_FAMILY: frozenset[str] = frozenset(
     {
         "testsonly",
-        "importsanityonly",
         "waiveonly",
         "testdefonly",
         "testlistonly",
@@ -295,13 +292,8 @@ class Selector:
         )
         pairs: list[tuple[Rule, RuleResult]] = []
         handled: set[str] = set()
-        for rule in sorted(rules, key=lambda item: isinstance(item, ImportSanityRule)):
-            inputs = pr if rule.handles_docstrings else code_pr
-            if isinstance(rule, ImportSanityRule):
-                inputs = replace(
-                    inputs, changed_files=[p for p in inputs.changed_files if p not in handled]
-                )
-            result = rule.apply(inputs)
+        for rule in rules:
+            result = rule.apply(pr if rule.handles_docstrings else code_pr)
             if result is not None:
                 pairs.append((rule, result))
                 handled.update(result.handled_files)
@@ -342,16 +334,7 @@ class Selector:
         for _, r in pairs:
             affected_stages |= r.affected_stages
 
-        # Jenkins retains eligible package sanity jobs through sanity_required.
-        # Import sanity also needs all eligible CPU splits for API contract checks.
-        package_sanity = any(r.import_sanity_files and r.sanity_relevant for _, r in pairs)
-        if package_sanity:
-            affected_stages.update(
-                name for name, stage in self.stages.items() if stage.yaml_stem == CPU_TEST_YAML_STEM
-            )
-
-        # Noop and package sanity can both succeed without named stages.
-        if not affected_stages and scope != "noop" and not package_sanity:
+        if not affected_stages and scope != "noop":
             return SelectionResult(
                 scope=None,
                 reasons=rule_reasons + [{"source": "fallback", "reason": "no_stages_resolved"}],
@@ -361,9 +344,6 @@ class Selector:
         block_filters: dict[tuple[str, int], dict[str, set[str]]] = {}
         for _, r in pairs:
             for key, prefix_to_waives in r.block_filters.items():
-                # Other rules must not narrow either suite for import sanity.
-                if package_sanity and key[0] in ("l0_sanity_check", CPU_TEST_YAML_STEM):
-                    continue
                 dst = block_filters.setdefault(key, {})
                 for prefix, waives in prefix_to_waives.items():
                     dst.setdefault(prefix, set()).update(waives)
@@ -593,7 +573,8 @@ def _run(args: _Args) -> int:
                 repo_root,
                 db,
                 no_data_policy=args.no_data_policy,
-                coverage_commit=result.coverage_db_commit,
+                collection_paths=meta.get("collection_paths"),
+                require_collection_paths=bool(args.coverage_db_meta),
             )
         except Exception as e:  # noqa: BLE001 — CBTS must never break CI
             note = f"coverage tier errored: {e}"
