@@ -10795,14 +10795,23 @@ class PyExecutor:
         # so validation also works on executors that do not define it.
         PyExecutor._validate_context_only_connector(self, request)
 
-        if (getattr(request, "py_apply_batched_logits_processor", False)
-                and self.llm_args.batched_logits_processor is None):
-            # LLM refuses this up front; a request submitted to the executor
-            # directly fails here alone rather than generating unprocessed.
-            raise ValueError(
-                "apply_batched_logits_processor=True requires "
-                "LLM(batched_logits_processor=...): there is no batched logits "
-                "processor to apply.")
+        if getattr(request, "py_apply_batched_logits_processor", False):
+            # LLM refuses both up front; a request submitted to the executor
+            # directly (GenerationExecutor.generate_async) fails here alone.
+            if self.llm_args.batched_logits_processor is None:
+                raise ValueError(
+                    "apply_batched_logits_processor=True requires "
+                    "LLM(batched_logits_processor=...): there is no batched "
+                    "logits processor to apply.")
+            if self.llm_args.speculative_config is not None:
+                # The drafter-based modes sample 1 + draft_len rows per
+                # request while the post-processor walk steps by beam width,
+                # so the processor would edit another request's rows; the
+                # one-model modes sample inside the forward, so its edits
+                # would never reach the tokens.
+                raise ValueError(
+                    "apply_batched_logits_processor=True is not supported "
+                    "with speculative decoding on the PyTorch backend.")
 
         if getattr(self.model_engine, "_dspark_context_worker", False) is True:
             # Overlap can schedule another step before the context KV is sent.

@@ -1057,6 +1057,23 @@ def test_embedding_bias_rejection_is_per_request(bad_id: int) -> None:
     )
 
 
+def test_batched_logits_flag_under_speculative_decoding_fails_only_its_request() -> None:
+    # A request submitted to the executor directly skips LLM's check. Admitted,
+    # its processor would edit the draft rows of the request scheduled before it.
+    requests = [_make_admission_request(i) for i in range(3)]
+    requests[1].py_apply_batched_logits_processor = True
+    executor = _make_admission_executor(None, requests)
+    executor.llm_args = types.SimpleNamespace(
+        batched_logits_processor=Mock(), speculative_config=object()
+    )
+
+    assert PyExecutor._fetch_and_activate_new_requests(executor) == [requests[0], requests[2]]
+    assert executor.active_requests == [requests[0], requests[2]]
+    executor._handle_errors.assert_called_once()
+    assert executor._handle_errors.call_args.kwargs["requests"] == [requests[1]]
+    assert "speculative decoding" in executor._handle_errors.call_args.args[0]
+
+
 def test_model_validation_fails_only_the_request_it_rejects() -> None:
     requests = [_make_admission_request(i) for i in range(3)]
 
