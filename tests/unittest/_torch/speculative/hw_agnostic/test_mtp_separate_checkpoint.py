@@ -459,6 +459,46 @@ def test_mtp_two_draft_tokens_share_one_checkpoint_layer() -> None:
 
 
 @pytest.mark.cpu_only
+def test_model_loader_passes_v2_target_cls_for_replacement_mtp_heads(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from unittest.mock import Mock
+
+    from tensorrt_llm._torch.pyexecutor import model_loader
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+
+    draft_dir = tmp_path / "draft"
+    draft_dir.mkdir()
+    (draft_dir / "config.json").write_text("{}")
+
+    class _RepeatedMtpTarget:
+        @staticmethod
+        def get_num_mtp_layers(pretrained_config: object) -> int:
+            return 1
+
+    pretrained = PretrainedConfig(
+        architectures=["UnregisteredV2Arch"],
+        num_nextn_predict_layers=2,
+    )
+    spec = MTPDecodingConfig(max_draft_len=2, speculative_model=str(draft_dir))
+    update_spec_config_from_model_config(spec, pretrained, _RepeatedMtpTarget)
+    assert spec.uses_replacement_heads
+    assert spec.num_nextn_predict_layers == 1
+
+    config = ModelConfig(pretrained_config=pretrained, mapping=Mapping(), spec_config=spec)
+    llm_args = TorchLlmArgs(model="/tmp/dummy_model", speculative_config=spec)
+    monkeypatch.setattr(
+        model_loader, "modeling_v2_resolve_on_all_ranks", lambda *_args: _RepeatedMtpTarget
+    )
+    checkpoint_loader = Mock(load_config=Mock(return_value=config))
+    loader = model_loader.ModelLoader(llm_args, config.mapping, spec, None, 128, 128)
+    loader._load_and_validate_config("/tmp/dummy_model", checkpoint_loader)
+
+    assert spec.num_nextn_predict_layers == 1
+    assert spec.spec_dec_mode.is_mtp_eagle_one_model()
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "moe_selection",
     [{"moe_backend": "CUTLASS"}, {"moe_tactic": "cutlass"}],

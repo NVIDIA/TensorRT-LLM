@@ -376,14 +376,29 @@ def test_multimodal_forwards_model_declaration_hooks_to_llm_class() -> None:
         llm_class = _DeclaredLlm
         mm_encoder_specs = _TinyModel.mm_encoder_specs
 
+    class _CustomConfigLlm(_DeclaredLlm):
+        @staticmethod
+        def get_language_model_config(pretrained_config: PretrainedConfig) -> PretrainedConfig:
+            return getattr(pretrained_config, "llm_config", None) or pretrained_config
+
+    class _CustomConfigVlm(MultimodalModelForCausalLM):
+        llm_class = _CustomConfigLlm
+        mm_encoder_specs = _TinyModel.mm_encoder_specs
+
     text_config = PretrainedConfig(hidden_size=64, num_nextn_predict_layers=1)
-    composite = PretrainedConfig(text_config=text_config)
+    llm_config = PretrainedConfig(hidden_size=32, num_nextn_predict_layers=2)
+    composite = PretrainedConfig(text_config=text_config, llm_config=llm_config)
 
     assert resolve_language_model_config(composite, model_cls=_DeclaredVlm) is text_config
     assert resolve_num_mtp_layers(composite, model_cls=_DeclaredVlm) == 1
     assert resolve_num_mtp_layers(text_config, model_cls=_DeclaredVlm) == 1
     assert resolve_mtp_hidden_size(composite, model_cls=_DeclaredVlm) == 256
     assert resolve_mamba_lora_projection_dims(composite, model_cls=_DeclaredVlm) == (128, 64)
+
+    assert resolve_language_model_config(composite, model_cls=_CustomConfigVlm) is llm_config
+    assert resolve_num_mtp_layers(composite, model_cls=_CustomConfigVlm) == 2
+    assert resolve_mtp_hidden_size(composite, model_cls=_CustomConfigVlm) == 128
+    assert resolve_mamba_lora_projection_dims(composite, model_cls=_CustomConfigVlm) == (64, 32)
 
     assert resolve_num_mtp_layers(composite, model_cls=_TinyModel) is None
     assert resolve_mtp_hidden_size(composite, model_cls=_TinyModel) is None

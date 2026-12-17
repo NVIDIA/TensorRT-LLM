@@ -2085,7 +2085,8 @@ class ModelLoader:
             # (head count, block pattern) come from `speculative_model` and
             # have to reach the config the model is actually built from.
             update_spec_config_from_model_config(self.spec_config,
-                                                 config.pretrained_config)
+                                                 config.pretrained_config,
+                                                 config.modeling_v2_target)
 
         # Store nvfp4 config in extra_attrs for Linear layer access
         config.extra_attrs[
