@@ -52,7 +52,9 @@ def test_megamoe_submission_timeout_stops_profiling(monkeypatch, graph):
 
     if not graph and not op.IS_MEGAMOE_OP_AVAILABLE:
         pytest.skip(str(op.MEGAMOE_OP_UNAVAILABLE_REASON))
-    tuner = AutoTuner.get()
+    # Avoid the profiling cache's CUDA queries and share this tuner with the eager runner.
+    tuner = object.__new__(AutoTuner)
+    monkeypatch.setattr(AutoTuner, "_instance", tuner)
     attempts = []
 
     def gather(code):
