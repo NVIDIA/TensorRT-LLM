@@ -296,9 +296,23 @@ def _read_no_xdist_tests(path: str) -> Optional[list[str]]:
     return nodeids
 
 
+def _unittest_args(case: str, unittest_markexpr: Optional[str]) -> list[str]:
+    arg_list = shlex.split(case)
+    if unittest_markexpr:
+        if "-m" in arg_list:
+            markexpr_index = arg_list.index("-m") + 1
+            case_markexpr = arg_list[markexpr_index]
+            arg_list[markexpr_index] = (
+                f"({case_markexpr}) and ({unittest_markexpr})")
+        else:
+            arg_list += ["-m", unittest_markexpr]
+    return arg_list
+
+
 def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
     import pandas as pd
     import pynvml
+    from test_common.visual_gen import unittest_batch
     try:
         pynvml.nvmlInit()
         gpu_handle = pynvml.nvmlDeviceGetHandleByIndex(0)
@@ -363,16 +377,6 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
 
     ignore_opt = f"--ignore={test_root}/integration"
 
-    import shlex
-    arg_list = shlex.split(case)
-    if unittest_markexpr:
-        if "-m" in arg_list:
-            markexpr_index = arg_list.index("-m") + 1
-            case_markexpr = arg_list[markexpr_index]
-            arg_list[markexpr_index] = (
-                f"({case_markexpr}) and ({unittest_markexpr})")
-        else:
-            arg_list += ["-m", unittest_markexpr]
     case_fn = _unittest_case_filename(case)
     # MoE entries expand to too many sub-tests, which introduces noise into
     # the overall TRT-LLM test quality metrics. Skip per-sub-test reporting
@@ -393,7 +397,18 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
     else:
         output_xml = os.path.join(output_dir,
                                   f'results-sub-unittests-{case_fn}.xml')
-    report_id = str(uuid.uuid4())
+    peers = []
+    cached = None
+    if (case.startswith("unittest/_torch/visual_gen/")
+            and gpu_name == "NVIDIA B200" and num_workers == 1 and not run_ray):
+        if unittest_batch.RESULT in request.node.stash:
+            cached = request.node.stash[unittest_batch.RESULT]
+            del request.node.stash[unittest_batch.RESULT]
+        else:
+            peers = unittest_batch.peers(
+                request, case, my_test_prefix, lambda name: parallel_dict.get(
+                    (gpu_name, _parallel_config_key(name)), 1))
+    report_id = cached[0] if cached else str(uuid.uuid4())
     request.node.user_properties.extend([
         ("unittest_report", os.path.basename(output_xml)),
         ("unittest_report_id", report_id),
@@ -436,11 +451,9 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
         from test_common import s3_output as s3_output_module
 
         inner_output_dir = os.path.join(output_dir, "inner-s3", case_fn)
-        inner_upload_path = os.path.join(s3_upload_path, "inner", case_fn)
         command += [
             "--capture=fd",
             f"--output-dir={inner_output_dir}",
-            f"--s3-upload-path={inner_upload_path}",
             "--s3-upload-mode=deferred",
         ]
         inline_output_max_bytes = request.config.getoption(
@@ -455,9 +468,22 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
         s3_secret_key = request.config.getoption("--s3-secret-key",
                                                  default=None)
 
-    command += arg_list
+    def case_args(name):
+        args = _unittest_args(name, unittest_markexpr)
+        if s3_upload_path:
+            # Share the local spool for one drain, but keep per-entry log URLs.
+            path = os.path.join(s3_upload_path, "inner",
+                                _unittest_case_filename(name))
+            args.insert(0, f"--s3-upload-path={path}")
+        return args
 
-    print(f"Running unit test:\"python {' '.join(command)}\"")
+    if cached:
+        print(f"Using shared process result for {case}")
+    elif peers:
+        print(f"Running {case} and {len(peers)} more entries in one process")
+    else:
+        command += case_args(case)
+        print(f"Running unit test:\"python {' '.join(command)}\"")
 
     def build_pythonpath():
         pythonpath = os.environ.get("PYTHONPATH", "")
@@ -547,10 +573,18 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
 
     # CI reruns a failed test in the same directory: a report left by the
     # earlier run of this case must not stand for this one.
-    if os.path.exists(output_xml):
+    if not cached and os.path.exists(output_xml):
         os.remove(output_xml)
 
-    if num_workers == 1:
+    if cached:
+        exit_code = cached[1]
+        passed = exit_code == 0 and os.path.isfile(output_xml)
+    elif peers:
+        exit_code = unittest_batch.run(peers, command, case, report_id,
+                                       output_xml, _unittest_case_filename,
+                                       case_args, run_command)
+        passed = exit_code == 0 and os.path.isfile(output_xml)
+    elif num_workers == 1:
         # Do not bother with pytest-xdist at all if we don't need parallel execution
         command += ["-p", "no:xdist", f"--periodic-junit-xmlpath={output_xml}"]
         exit_code = run_command(command)

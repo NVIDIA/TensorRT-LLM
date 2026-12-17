@@ -21,6 +21,7 @@ import warnings
 from pathlib import Path
 from subprocess import CalledProcessError
 from types import SimpleNamespace
+from unittest.mock import Mock
 from xml.etree import ElementTree
 
 import pytest
@@ -688,3 +689,191 @@ def test_report_from_an_earlier_run_is_not_blamed_for_a_crash(
 
     assert "old" not in str(error.value)
     assert not stale.exists()
+
+
+def _visual_gen_item(name, marker=None):
+    return Mock(
+        spec=pytest.Function,
+        originalname="test_unittests_v2",
+        callspec=SimpleNamespace(params={"case": f"unittest/_torch/visual_gen/{name}"}),
+        get_closest_marker=lambda key: key == marker,
+        stash=pytest.Stash(),
+        user_properties=[],
+    )
+
+
+def test_visual_gen_batch_uses_final_shard_and_respects_execution_boundaries(monkeypatch):
+    from test_common.visual_gen import unittest_batch
+
+    monkeypatch.delenv("LLM_TEST_PARALLEL_OVERRIDE", raising=False)
+    monkeypatch.delenv("CBTS_COVERAGE_CONFIG", raising=False)
+    previous = _visual_gen_item("test_quant_ops.py")
+    node = _visual_gen_item("test_cosmos3_action.py")
+    peer = _visual_gen_item("test_wan_dup_up3d.py")
+    items = [
+        previous,
+        node,
+        _visual_gen_item("test_warmup.py", "timeout"),
+        _visual_gen_item("test_offloading.py", "skip"),
+        _visual_gen_item("test_qwen_image_registry.py"),
+        _visual_gen_item("test_cosmos3_distilled.py::test_one"),
+        _visual_gen_item("test_flux3_transformer.py"),
+        peer,
+    ]
+    request = SimpleNamespace(
+        node=node, session=SimpleNamespace(items=items), config=SimpleNamespace()
+    )
+
+    def eligible(stage):
+        return unittest_batch.peers(
+            request,
+            node.callspec.params["case"],
+            stage,
+            lambda name: 4 if "registry" in name else 1,
+        )
+
+    stage = "DGX_B200-PyTorch-4"
+    assert eligible(stage) == [(peer, peer.callspec.params["case"])]
+    assert not eligible("DGX_B200-PyTorch-Post-Merge-4")
+    assert not eligible("DGX_B200-2_GPUs-PyTorch-1")
+    assert not eligible("CPU-Generic-x86-1")
+    request.config.workerinput = {}
+    assert not eligible(stage)
+    del request.config.workerinput
+    monkeypatch.setenv("CBTS_COVERAGE_CONFIG", "enabled")
+    assert not eligible(stage)
+    monkeypatch.delenv("CBTS_COVERAGE_CONFIG")
+    monkeypatch.setenv("LLM_TEST_PARALLEL_OVERRIDE", "1")
+    assert not eligible(stage)
+
+
+@pytest.mark.parametrize("upload", [False, True])
+def test_visual_gen_batch_keeps_case_filters_reports_and_retry(tmp_path, monkeypatch, upload):
+    import json
+
+    from test_common.visual_gen import unittest_batch
+
+    monkeypatch.delenv("LLM_TEST_PARALLEL_OVERRIDE", raising=False)
+    monkeypatch.delenv("CBTS_COVERAGE_CONFIG", raising=False)
+    nvml = SimpleNamespace(
+        nvmlInit=lambda: None,
+        nvmlDeviceGetHandleByIndex=lambda _: 0,
+        nvmlDeviceGetName=lambda _: "NVIDIA B200",
+    )
+    monkeypatch.setitem(sys.modules, "pynvml", nvml)
+    first = _visual_gen_item('multi_gpu/test_token_sharded_tp_collectives.py -k "nccl and [8]"')
+    second = _visual_gen_item('multi_gpu/test_wan_token_sharded_tp.py -m "gpu8"')
+    session = SimpleNamespace(items=[first, second])
+    options = {"--test-prefix": "DGX_B200-8_GPUs-PyTorch-2", "--unittest-markexpr": "not cpu_only"}
+    if upload:
+        options["--s3-upload-path"] = "stage"
+        monkeypatch.setattr(
+            "test_common.s3_output",
+            SimpleNamespace(drain_pending_uploads=Mock(return_value=True)),
+            raising=False,
+        )
+    config = SimpleNamespace(getoption=lambda name, default=None: options.get(name, default))
+    calls = []
+
+    def launch(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[1] == "pytest":
+            assert second.callspec.params["case"] == kwargs["env"]["TRTLLM_UNITTEST_ENTRY"]
+            path = next(
+                s.partition("=")[2] for s in cmd if s.startswith("--periodic-junit-xmlpath=")
+            )
+            Path(path).write_text('<testsuite><testcase name="retry"/></testsuite>')
+            return
+        assert cmd[1] == unittest_batch.__name__
+        jobs = json.loads(cmd[3])
+        if upload:
+            for name, _, _, args in jobs:
+                assert (
+                    args.pop(0) == f"--s3-upload-path=stage/inner/{_unittest_case_filename(name)}"
+                )
+        assert jobs[0][3][1:] == ["-k", "nccl and [8]", "-m", "(not cpu_only) and not post_merge"]
+        assert jobs[1][3][1:] == ["-m", "(gpu8) and ((not cpu_only) and not post_merge)"]
+        assert jobs[0][1] != jobs[1][1]
+        for (_, _, xml, _), outcome in zip(jobs, ("", "<failure/>")):
+            assert not Path(xml).exists()
+            Path(xml).write_text(
+                f'<testsuite><testcase name="inner">{outcome}</testcase></testsuite>'
+            )
+        Path(cmd[2]).write_text("[0,1]")
+
+    def run(item):
+        request = SimpleNamespace(config=config, node=item, session=session)
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="Cannot find parallel config entry")
+            _TEST_UNITTESTS.test_unittests_v2(
+                str(tmp_path),
+                SimpleNamespace(run_cmd=launch),
+                item.callspec.params["case"],
+                str(tmp_path),
+                request,
+            )
+
+    run(first)
+    with pytest.raises(AssertionError, match="inner"):
+        run(second)
+    assert len(calls) == 1
+    for item, job in zip(session.items, json.loads(calls[0][3])):
+        props = dict(item.user_properties)
+        assert props["unittest_report_id"] == job[1]
+        assert props["unittest_report"] == Path(job[2]).name
+    run(second)
+    assert len(calls) == 2
+
+
+def test_visual_gen_batch_stops_on_interruption_and_preserves_completed_report(tmp_path):
+    from test_common.visual_gen import unittest_batch
+
+    second = _visual_gen_item("test_wan_dup_up3d.py")
+    third = _visual_gen_item("test_warmup.py")
+    later = [(item, item.callspec.params["case"]) for item in (second, third)]
+    case = "unittest/_torch/visual_gen/test_quant_ops.py"
+
+    def interrupt(cmd):
+        Path(cmd[2]).write_text("[0]")
+        return -9
+
+    code = unittest_batch.run(
+        later,
+        ["-m", "pytest"],
+        case,
+        "first",
+        str(tmp_path / "first.xml"),
+        _unittest_case_filename,
+        lambda entry: [entry],
+        interrupt,
+    )
+    assert code == 0
+    assert second.stash[unittest_batch.RESULT][1] == -9
+    assert unittest_batch.RESULT not in third.stash
+
+
+def test_visual_gen_batch_restores_environment_and_rejects_missing_report(tmp_path, monkeypatch):
+    from test_common.visual_gen import unittest_batch
+
+    monkeypatch.delenv("TLLM_DISABLE_MPI", raising=False)
+    seen = []
+
+    def run(args):
+        import os
+
+        assert "TLLM_DISABLE_MPI" not in os.environ
+        assert "/test-path" not in sys.path
+        seen.append((os.environ["TRTLLM_UNITTEST_ENTRY"], os.environ["TRTLLM_UNITTEST_REPORT_ID"]))
+        os.environ["TLLM_DISABLE_MPI"] = "1"
+        sys.path.insert(0, "/test-path")
+        return pytest.ExitCode.OK
+
+    monkeypatch.setattr(pytest, "main", run)
+    status = tmp_path / "status.json"
+    jobs = [
+        (name, name + "-id", str(tmp_path / f"{name}.xml"), [name]) for name in ("first", "later")
+    ]
+    unittest_batch._main(str(status), jobs, [])
+    assert status.read_text() == f"[{int(pytest.ExitCode.INTERNAL_ERROR)}]"
+    assert seen == [("first", "first-id")]
+    assert "/test-path" not in sys.path
