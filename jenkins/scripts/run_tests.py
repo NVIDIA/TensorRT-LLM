@@ -26,6 +26,7 @@ import shlex
 import sys
 import time
 import traceback
+from pathlib import Path
 
 # ci_test_runner and test_rerun live next to this script; import them from here
 # even when Python does not put the script's directory on sys.path (-P).
@@ -43,9 +44,11 @@ from ci_test_runner.execution import (  # noqa: E402
 )
 from ci_test_runner.render import render_test_list  # noqa: E402
 from ci_test_runner.results import (  # noqa: E402
+    count_xml_results,
     create_cbts_empty_results_xml,
     create_empty_results_xml,
     merge_results,
+    print_xml_failure_summary,
 )
 from test_rerun import load_rerun_policy  # noqa: E402
 
@@ -58,6 +61,24 @@ EXIT_INTERNAL_ERROR = 3
 # Failures that were never rerun: unfinished (crashed/timed out) tests, or tests
 # the stage's rerun policy (jenkins/config/rerun_policy.yml) does not rerun.
 EXIT_TESTS_NOT_RERUN = 4
+
+
+def _find_xml_failures(output_dir):
+    """Return sorted ``(xml_path, failed_count)`` pairs for failing stage JUnit XMLs."""
+    result_dir = Path(output_dir)
+    if not result_dir.is_dir():
+        return []
+    paths = sorted(
+        set(result_dir.glob("results*.xml"))
+        | set(result_dir.glob("moe-results-sub-unittests-*.xml"))
+    )
+    failing = []
+    for path in paths:
+        if path.is_file():
+            _, failed = count_xml_results(str(path))
+            if failed > 0:
+                failing.append((str(path), failed))
+    return failing
 
 
 def parse_args(argv=None):
@@ -211,6 +232,14 @@ def run(args):
             "policy (the rerun list log says why), please check the test report."
         )
         return EXIT_TESTS_NOT_RERUN
+    failing_xmls = _find_xml_failures(output_dir)
+    if failing_xmls:
+        print("  Result          : FAILED")
+        print("\nFinal JUnit XML report(s) contain failing tests despite zero pytest exit status:")
+        for xml_path, failed_count in failing_xmls:
+            print(f"  - {os.path.basename(xml_path)} ({failed_count} failed)")
+            print_xml_failure_summary(xml_path)
+        return EXIT_TESTS_FAILED
     print("  Result          : PASSED")
     print("\nAll tests passed.")
     return 0
