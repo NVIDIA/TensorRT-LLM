@@ -240,15 +240,38 @@ def _collect_attention_workspace_pointers(
         "_csa2_family_workspaces",
         "_csa2_prims_ts_arenas",
         "_csa2_indexer_workspaces",
-        "_csa2_buffers",
     ):
         container = getattr(metadata, dict_attr, None)
         if isinstance(container, dict):
             _collect_nested_tensors(container, found, label, device_index)
+    # CSA2TrtllmMetadata._bind_swa_pages also caches views of kv_cache_block_offsets
+    # in _csa2_buffers; claim only the buffers CSA2 allocates, which own their storage.
+    scratch = getattr(metadata, "_csa2_buffers", None)
+    if isinstance(scratch, dict):
+        for val in list(scratch.values()):
+            if (
+                isinstance(val, torch.Tensor)
+                and val.storage_offset() == 0
+                and val.untyped_storage().nbytes() == val.numel() * val.element_size()
+            ):
+                _append_storage_span(found, val, label, device_index=device_index)
     # FMHA plan caches (PrimTS sparse MLA / DSA / CSA2 / block-sparse / shared-prefix).
     plan_caches = getattr(metadata, "fmha_plan_caches", None)
     if isinstance(plan_caches, dict):
         _collect_nested_tensors(plan_caches, found, label, device_index)
+    # beam_shared_prefix._float_workspace keeps one float workspace per KV cache manager;
+    # look up only this claimed metadata's manager to avoid cross-executor leakage and
+    # concurrent WeakKeyDictionary iteration races.
+    beam_mod = sys.modules.get("tensorrt_llm._torch.attention.backends.fmha.beam_shared_prefix")
+    beam_workspaces = getattr(beam_mod, "_float_workspace", None) if beam_mod is not None else None
+    manager = getattr(metadata, "kv_cache_manager", None)
+    if beam_workspaces is not None and manager is not None:
+        try:
+            workspace = beam_workspaces.get(manager)
+        except TypeError:
+            workspace = None
+        if isinstance(workspace, torch.Tensor):
+            _append_storage_span(found, workspace, label, device_index=device_index)
 
 
 def _collect_attention_cross_buffer_pointers(
@@ -305,14 +328,6 @@ def _collect_process_backend_workspaces(
                             _append_storage_span(
                                 found, val, ATTENTION_WORKSPACE, device_index=device_index
                             )
-
-    beam_mod = sys.modules.get("tensorrt_llm._torch.attention.backends.fmha.beam_shared_prefix")
-    beam_ws = getattr(beam_mod, "_float_workspace", None) if beam_mod is not None else None
-    if beam_ws is not None:
-        for val in list(beam_ws.values()):
-            if isinstance(val, torch.Tensor):
-                _append_storage_span(found, val, ATTENTION_WORKSPACE, device_index=device_index)
-
     gqa_split_mod = sys.modules.get(
         "tensorrt_llm._torch.attention.backends.fmha.gqa_split_kv_decode"
     )
