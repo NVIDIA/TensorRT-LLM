@@ -354,12 +354,20 @@ def test_explicit_inductor_compile_pool_quiesce_setting_takes_precedence(
     assert os.environ[_bootstrap._INDUCTOR_QUIESCE_POOL_ENV] == "1"
 
 
-@pytest.mark.parametrize("explicit_launcher, hint", [(False, "env"), (True, "PMIX_ENVAR")])
+@pytest.mark.parametrize(
+    "hint, hint_launcher, explicit_launcher",
+    [
+        pytest.param("env", None, False, id="clear-parent-launcher"),
+        pytest.param("env", "sccache", False, id="spawn-hint"),
+        pytest.param("PMIX_ENVAR", "sccache", True, id="worker-override"),
+    ],
+)
 def test_mpi_pool_environment_forwards_unified_cache_variables(
     monkeypatch: pytest.MonkeyPatch,
     flashinfer_env: dict[str, str],
-    explicit_launcher: bool,
     hint: str,
+    hint_launcher: str | None,
+    explicit_launcher: bool,
 ) -> None:
     _bootstrap._setup_flashinfer_ccache()
     for name in _bootstrap._UNIFIED_CACHE_ENV_VARS:
@@ -373,6 +381,11 @@ def test_mpi_pool_environment_forwards_unified_cache_variables(
         hint: "CCACHE_READONLY=1\nNVCC_CCBIN=/worker/g++\nNVCC_PREPEND_FLAGS=-DX=1\n"
         "NVCC_APPEND_FLAGS=-DY=1\nUNRELATED_CACHE_DIR=/local"
     }
+    flags = "-I/worker/include -DMODE=1"
+    if hint_launcher:
+        info[hint] += (
+            f"\nFLASHINFER_NVCC_LAUNCHER={hint_launcher}\nFLASHINFER_EXTRA_CUDAFLAGS={flags}"
+        )
     overrides = {"TRTLLM_CACHE_DIR": "/worker", "NVCC_APPEND_FLAGS": "-DY=2"}
     if explicit_launcher:
         overrides["FLASHINFER_NVCC_LAUNCHER"] = parent["FLASHINFER_NVCC_LAUNCHER"]
@@ -385,10 +398,12 @@ def test_mpi_pool_environment_forwards_unified_cache_variables(
     worker_env = pool.call_args.kwargs["env"]
     assert worker_env[_bootstrap._UNIFIED_CACHE_ROOT_ENV] == "/worker"
     assert worker_env[_bootstrap._TRTLLM_DG_DUMP_CUBIN_ENV] == "1"
-    assert worker_env.get("FLASHINFER_NVCC_LAUNCHER") == overrides.get("FLASHINFER_NVCC_LAUNCHER")
+    assert worker_env.get("FLASHINFER_NVCC_LAUNCHER") == overrides.get(
+        "FLASHINFER_NVCC_LAUNCHER", hint_launcher
+    )
     assert "TRTLLM_FLASHINFER_CCACHE_MANAGED_LAUNCHER" not in worker_env
     assert "TRTLLM_FLASHINFER_CCACHE_COMMAND" not in worker_env
-    assert worker_env["FLASHINFER_EXTRA_CUDAFLAGS"] == "-lineinfo"
+    assert worker_env["FLASHINFER_EXTRA_CUDAFLAGS"] == (flags if hint_launcher else "-lineinfo")
     assert worker_env["CCACHE_DISABLE"] == "1"
     assert worker_env["CCACHE_READONLY"] == "1"
     assert worker_env["NVCC_CCBIN"] == "/worker/g++"

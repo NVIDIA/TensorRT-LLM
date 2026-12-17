@@ -467,9 +467,10 @@ and line-info builds or unrecognized options. It also bypasses ccache if
 For managed builds, ccache uses NVCC's `PATH` to find the host compiler,
 even when `CCACHE_PATH` or ccache's `path` setting specifies another directory.
 
-Each MPI pool takes the three NVCC variables above and `CCACHE_*` from the
-current parent environment. Open MPI's `env` and `PMIX_ENVAR` spawn hints
-override those values. Explicit `env_overrides` take precedence over both.
+Each MPI pool forwards the three NVCC variables above, `CCACHE_*`,
+`FLASHINFER_NVCC_LAUNCHER` and `FLASHINFER_EXTRA_CUDAFLAGS` from the parent.
+Open MPI's `env` and `PMIX_ENVAR` spawn hints override those values, even when
+automatic caching is off. Explicit `env_overrides` take precedence over both.
 
 Each slot keeps its own sources, headers and build files. The launcher
 resolves symlinks in the active workspace before making
