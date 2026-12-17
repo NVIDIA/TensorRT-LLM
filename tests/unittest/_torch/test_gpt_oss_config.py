@@ -46,55 +46,39 @@ def _init_gpt_oss(config: GptOssConfig) -> modeling_gpt_oss.GptOssForCausalLM:
         return modeling_gpt_oss.GptOssForCausalLM(ModelConfig(pretrained_config=config))
 
 
-def test_native_gpt_oss_config_preserves_experts_and_rope() -> None:
-    config = _make_hf_gpt_oss_config()
+@pytest.mark.parametrize(
+    "extra_kwargs",
+    [
+        {},
+        {"rope_scaling_factor": 8.0},
+        {
+            "rope_scaling_factor": 8.0,
+            "rope_ntk_beta": 16.0,
+            "rope_ntk_alpha": 2.0,
+            "initial_context_length": 2048,
+        },
+        {"experts_per_token": 4, "initial_context_length": 4096},
+        {"experts_per_token": 4, "rope_scaling_factor": 8.0},
+    ],
+    ids=[
+        "native_hf",
+        "partial_rope_only",
+        "all_rope_without_experts_per_token",
+        "official_hf_config_shape",
+        "experts_per_token_with_partial_rope",
+    ],
+)
+def test_native_and_incomplete_legacy_gpt_oss_configs_preserve_experts_and_rope(
+    extra_kwargs: dict,
+) -> None:
+    """Native HF configs (including official checkpoints with experts_per_token) stay untouched."""
+    config = _make_hf_gpt_oss_config(**extra_kwargs)
     before_rope = deepcopy(config.rope_scaling)
 
     model = _init_gpt_oss(config)
 
     assert model.config.num_local_experts == 16
     assert model.config.num_experts_per_tok == 2
-    assert model.config.rope_scaling == before_rope
-    assert get_hf_rope_theta(model.config) == 150000.0
-
-
-def test_partial_legacy_rope_field_preserves_native_rope() -> None:
-    config = _make_hf_gpt_oss_config(rope_scaling_factor=8.0)
-    before_rope = deepcopy(config.rope_scaling)
-
-    model = _init_gpt_oss(config)
-
-    assert model.config.rope_scaling == before_rope
-    assert get_hf_rope_theta(model.config) == 150000.0
-
-
-def test_native_experts_with_legacy_rope_fields_retain_native_theta() -> None:
-    config = _make_hf_gpt_oss_config(
-        rope_scaling_factor=8.0,
-        rope_ntk_beta=16.0,
-        rope_ntk_alpha=2.0,
-        initial_context_length=2048,
-    )
-    before_rope = deepcopy(config.rope_scaling)
-
-    model = _init_gpt_oss(config)
-
-    assert model.config.rope_scaling == before_rope
-    assert get_hf_rope_theta(model.config) == 150000.0
-
-
-def test_legacy_expert_names_preserve_native_rope() -> None:
-    config = _make_hf_gpt_oss_config(
-        num_experts=32,
-        experts_per_token=8,
-        rope_scaling_factor=8.0,
-    )
-    before_rope = deepcopy(config.rope_scaling)
-
-    model = _init_gpt_oss(config)
-
-    assert model.config.num_local_experts == 32
-    assert model.config.num_experts_per_tok == 8
     assert model.config.rope_scaling == before_rope
     assert get_hf_rope_theta(model.config) == 150000.0
 

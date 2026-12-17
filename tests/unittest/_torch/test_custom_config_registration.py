@@ -30,6 +30,7 @@ from tensorrt_llm._torch.configs import (
     Cosmos3EdgeTextConfig,
     Cosmos3EdgeVisionConfig,
     DeepseekV3Config,
+    DeepseekV4Config,
     DeepseekV41Config,
     DeepseekV41TextConfig,
     DeepseekV41VisionConfig,
@@ -588,6 +589,29 @@ def test_load_hf_model_config_uses_autoconfig_dispatch(tmp_path, model_type):
     assert cfg.max_position_embeddings == 16384
 
 
+def test_load_pretrained_config_uses_trtllm_deepseek_v4_config(tmp_path: Path) -> None:
+    """load_pretrained_config must preserve DeepSeek-V4 compress_ratios, n_hash_layers, and kv_lora_rank."""
+    from tensorrt_llm._torch.pyexecutor.config_utils import load_pretrained_config
+
+    model_dir = _write_config(
+        tmp_path,
+        "deepseek_v4",
+        {
+            "model_type": "deepseek_v4",
+            "num_hidden_layers": 4,
+            "compress_ratios": [0, 4, 128, 4],
+            "num_hash_layers": 2,
+            "kv_lora_rank": 512,
+        },
+    )
+
+    cfg = load_pretrained_config(model_dir)
+    assert isinstance(cfg, DeepseekV4Config)
+    assert cfg.compress_ratios == [0, 4, 128, 4]
+    assert cfg.n_hash_layers == 2
+    assert cfg.kv_lora_rank == 512
+
+
 # The published nvidia/NVIDIA-Nemotron-Nano-9B-v2 pattern: "-" marks MLP layers.
 _NEMOTRON_H_DENSE_PATTERN = "M-M-M-MM-M-M-M*-M-M-M*-M-M-M-M*-M-M-M-M*-M-MM-M-M-M-M-M-"
 
@@ -901,7 +925,7 @@ def test_mistral_large4_index_sharing_rejects_unknown_role():
         _ = cfg.index_topk_pattern
 
 
-def test_explicit_cosmos3_edge_registration_is_preserved_in_fresh_process() -> None:
+def test_explicit_cosmos3_edge_registration_is_preserved_in_fresh_process(tmp_path: Path) -> None:
     """Application AutoConfig.register providers are not overwritten by TRT-LLM imports."""
     script = """
 from transformers import AutoConfig, PretrainedConfig
@@ -914,7 +938,13 @@ AutoConfig.register("cosmos3_edge", AppCosmos3EdgeConfig, exist_ok=True)
 import tensorrt_llm._torch.configs  # noqa: F401
 assert CONFIG_MAPPING["cosmos3_edge"] is AppCosmos3EdgeConfig
 """
-    subprocess.run([sys.executable, "-c", script], check=True)
+    subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=tmp_path,
+        capture_output=True,
+        timeout=120,
+        check=True,
+    )
 
 
 def test_exaone4_5_trailing_mtp_config_loads_in_fresh_process(tmp_path: Path) -> None:
@@ -949,4 +979,10 @@ loaded = load_pretrained_config({str(tmp_path)!r})
 assert len(loaded.text_config.layer_types) == 4
 assert "tensorrt_llm._torch.models.modeling_exaone4_5" not in sys.modules
 """
-    subprocess.run([sys.executable, "-c", script], check=True)
+    subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=tmp_path,
+        capture_output=True,
+        timeout=120,
+        check=True,
+    )

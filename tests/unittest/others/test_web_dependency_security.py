@@ -180,10 +180,19 @@ def test_abseil_cpp_fetch_content_floor() -> None:
 @pytest.mark.parametrize("is_ngc_release", ["0", "1"])
 def test_rockylinux_git_lfs_gated_on_is_ngc_release(tmp_path, is_ngc_release: str) -> None:
     script = REPO_ROOT / "docker/common/install_base.sh"
+    lines = script.read_text().splitlines()
+    start = next(
+        i for i, line in enumerate(lines) if line.startswith("install_gcctoolset_rockylinux()")
+    )
+    end = next((i for i in range(start + 1, len(lines)) if lines[i] == "}"), None)
+    assert end is not None, "Missing closing brace for install_gcctoolset_rockylinux()"
+    fn_body = "\n".join(lines[start : end + 1])
+    assert "cleanup" not in fn_body
+    assert "init_ubuntu" not in fn_body
     env_file = tmp_path / "env"
     log_file = tmp_path / "dnf.log"
     driver = (
-        f'source <(sed "/^# Install base packages/q" "{script}"); '
+        f"{fn_body}\n"
         f'ENV="{env_file}"; '
         f'dnf() {{ printf "%s\n" "$*" >> "{log_file}"; }}; '
         f"IS_NGC_RELEASE={is_ngc_release} install_gcctoolset_rockylinux"

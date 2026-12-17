@@ -267,23 +267,29 @@ _HF_FILE_PROBE_KEYS = (
 
 def _has_hf_tokenizer_files(pretrained_model_dir: str,
                             kwargs: Dict[str, Any]) -> bool:
-    """Return whether a local or Hub checkpoint provides HF config and tokenizer files without downloading them."""
-    from huggingface_hub.errors import HFValidationError
-    from transformers.utils.hub import has_file
-
+    """Return whether a local or Hub checkpoint provides HF config.json and tokenizer.json."""
     probe_kwargs = {k: kwargs[k] for k in _HF_FILE_PROBE_KEYS if k in kwargs}
-    subfolder = str(kwargs.get("subfolder") or "").strip("/")
+    subfolder = str(kwargs.get("subfolder") or "").strip("/") or None
 
-    def _exists(filename: str) -> bool:
-        rel_path = f"{subfolder}/{filename}" if subfolder else filename
-        try:
-            return has_file(
+    if kwargs.get("force_download"):
+        from transformers.utils.hub import has_file
+
+        def _exists(filename: str) -> bool:
+            rel_path = f"{subfolder}/{filename}" if subfolder else filename
+            return has_file(pretrained_model_dir, rel_path, **probe_kwargs)
+    else:
+        from transformers.utils import cached_file
+
+        def _exists(filename: str) -> bool:
+            return (cached_file(
                 pretrained_model_dir,
-                rel_path,
+                filename,
+                subfolder=subfolder,
+                _raise_exceptions_for_missing_entries=False,
+                _raise_exceptions_for_connection_errors=False,
+                _raise_exceptions_for_gated_repo=False,
                 **probe_kwargs,
-            )
-        except HFValidationError:
-            return False
+            ) is not None)
 
     return _exists("config.json") and _exists("tokenizer.json")
 
@@ -396,12 +402,10 @@ class TransformersTokenizer(TokenizerBase):
         # with KeyError: '-' before the model is ever built.
         import tensorrt_llm._torch.configs  # noqa: F401
 
-        # AutoTokenizer prefers tekken.json over HF tokenizer files when
-        # mistral-common is installed. Use a metadata-only check for config.json
-        # and tokenizer.json so complete HF checkpoints keep HF precedence
-        # without downloading tekken.json or swallowing repository/cache errors,
-        # while preserving Tekken-only auto-detection and explicit
-        # mistral_format overrides.
+        # AutoTokenizer prefers tekken.json when mistral-common is installed.
+        # Check config.json and tokenizer.json so HF checkpoints keep precedence
+        # without fetching tekken.json. Tekken-only checkpoints and explicit
+        # mistral_format overrides keep their upstream behavior.
         auto_kwargs = dict(kwargs)
         if (auto_kwargs.get('mistral_format') is None
                 and _has_hf_tokenizer_files(pretrained_model_dir, auto_kwargs)):

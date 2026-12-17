@@ -6,11 +6,7 @@ from typing import List, Optional, Tuple
 import torch
 from transformers import AutoTokenizer, PretrainedConfig, PreTrainedModel
 
-from tensorrt_llm._torch.configs.exaone4_5 import Exaone4_5_VisionConfig as Exaone4_5_VisionConfig
 from tensorrt_llm._torch.configs.exaone4_5 import Exaone4_5Config as Exaone4_5Config
-from tensorrt_llm._torch.configs.exaone4_5 import (
-    _normalize_exaone4_5_mtp_layer_types as _normalize_exaone4_5_mtp_layer_types,
-)
 from tensorrt_llm._torch.models.checkpoints.base_weight_mapper import BaseWeightMapper
 
 from ...inputs import (

@@ -1678,9 +1678,8 @@ def test_cosmos3_prepares_all_video_frames_by_default(processor_cls) -> None:
     from tensorrt_llm.inputs.registry import INPUT_PROCESSOR_REGISTRY
 
     base = _make_qwen_media_processor("qwen3")
-    with patch.object(
-        modeling_qwen2vl.AutoProcessor, "from_pretrained", return_value=base.processor
-    ):
+    processor_loader = processor_cls.hf_processor_class or modeling_qwen2vl.AutoProcessor
+    with patch.object(processor_loader, "from_pretrained", return_value=base.processor):
         processor = processor_cls("unused", base.config, base.processor.tokenizer)
 
     clip = VideoData(np.zeros((12, 32, 32, 3), dtype=np.uint8), {"fps": 30})
@@ -2018,9 +2017,8 @@ def test_qwen_mixed_media_rescale(model, image_kind, video_kind):
         ids = actual["input_ids"][0].tolist()
         vs = processor.processor.tokenizer.convert_tokens_to_ids("<|vision_start|>")
         ve = processor.processor.tokenizer.convert_tokens_to_ids("<|vision_end|>")
-        vp = processor.processor.tokenizer.convert_tokens_to_ids("<|video_pad|>")
-        first_vp = ids.index(vp)
-        assert ids[first_vp - 1] == vs
+        expected_markers = int(actual["video_grid_thw"][0, 0]) + 1
+        assert ids.count(vs) == ids.count(ve) == expected_markers
         assert ids[-2:] != [ve, ve]
 
 

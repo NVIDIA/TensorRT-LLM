@@ -19,7 +19,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from torchvision.transforms import InterpolationMode
-from transformers import AutoProcessor, AutoTokenizer, PretrainedConfig
+from transformers import AutoTokenizer, PretrainedConfig
 from transformers.feature_extraction_utils import BatchFeature
 from transformers.image_utils import ChannelDimension, PILImageResampling, SizeDict, get_image_size
 from transformers.models.qwen3_vl.processing_qwen3_vl import Qwen3VLProcessor
@@ -938,21 +938,6 @@ class Cosmos3EdgeProcessor(Qwen3VLProcessor):
         return [image_processor, tokenizer, video_processor]
 
 
-def register_cosmos3_edge_processor() -> None:
-    """Register the Edge processor so ``AutoProcessor.from_pretrained`` finds it."""
-    from tensorrt_llm._torch.configs.cosmos3_edge import Cosmos3EdgeConfig
-
-    try:
-        AutoProcessor.register(Cosmos3EdgeConfig, Cosmos3EdgeProcessor, exist_ok=True)
-    except TypeError:
-        try:
-            AutoProcessor.register(Cosmos3EdgeConfig, Cosmos3EdgeProcessor)
-        except ValueError:
-            return
-    except ValueError:
-        return
-
-
 PLACEHOLDER_METADATA = MultimodalPlaceholderMetadata(
     placeholder_map={
         "image": "<|vision_start|><|image_pad|><|vision_end|>",
@@ -967,10 +952,7 @@ PLACEHOLDER_METADATA = MultimodalPlaceholderMetadata(
 class Cosmos3EdgeInputProcessor(Qwen3VLInputProcessorBase):
     # Keep the frames of an already sampled clip unless the request asks for sampling.
     video_frame_sampler = VideoFrameSampler(default_enabled=False)
-
-    def __init__(self, *args, **kwargs):
-        register_cosmos3_edge_processor()
-        super().__init__(*args, **kwargs)
+    hf_processor_class = Cosmos3EdgeProcessor
 
     def get_preferred_media_io_kwargs(self) -> Dict[str, Dict[str, Any]]:
         # Benchmark clips are already sampled. Do not resample them to the

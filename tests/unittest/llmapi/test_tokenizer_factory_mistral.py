@@ -29,7 +29,7 @@ import json
 import os
 import shutil
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -200,12 +200,7 @@ def local_hub_server(tokenizer_json_dir: Path, monkeypatch):
     class _HubHandler(BaseHTTPRequestHandler):
         def _serve(self, send_body: bool) -> None:
             requests_log.append((self.command, self.path))
-            if server_state["gated"]:
-                self.send_response(403)
-                self.send_header("X-Error-Code", "GatedRepo")
-                self.end_headers()
-                return
-            if self.path.startswith("/api/"):
+            if self.path.startswith(f"/api/models/{repo_id}/"):
                 entries = (
                     []
                     if "additional_chat_templates" in self.path
@@ -228,11 +223,18 @@ def local_hub_server(tokenizer_json_dir: Path, monkeypatch):
                     self.wfile.write(body)
                 return
             prefix = f"/{repo_id}/resolve/main/"
+            if server_state["gated"] and self.path.startswith(f"/{repo_id}/resolve/"):
+                self.send_response(403)
+                self.send_header("X-Error-Code", "GatedRepo")
+                self.end_headers()
+                return
             filename = unquote(self.path[len(prefix) :]) if self.path.startswith(prefix) else ""
             payload = files.get(filename)
             if payload is None:
                 self.send_response(404)
-                self.send_header("X-Error-Code", "EntryNotFound")
+                if self.path.startswith(prefix):
+                    self.send_header("X-Repo-Commit", commit_sha)
+                    self.send_header("X-Error-Code", "EntryNotFound")
                 self.end_headers()
                 return
             etag = hashlib.sha256(payload).hexdigest()
@@ -253,7 +255,7 @@ def local_hub_server(tokenizer_json_dir: Path, monkeypatch):
         def log_message(self, format: str, *args) -> None:
             return
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _HubHandler)
+    server = HTTPServer(("127.0.0.1", 0), _HubHandler)
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -282,16 +284,36 @@ def local_hub_server(tokenizer_json_dir: Path, monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+        thread.join(timeout=5)
 
 
 def test_transformers_tokenizer_cold_hub_cache_skips_tekken_download(
     tmp_path_factory, local_hub_server
 ) -> None:
-    """Cold Hub loads select HF tokenizer via metadata check without fetching tekken.json."""
+    """Cold Hub loads check HF files without downloading tekken.json."""
     repo_id, requests_log, _ = local_hub_server
     cold_cache = tmp_path_factory.mktemp("hf_cold_cache")
     cold_tok = TransformersTokenizer.from_pretrained(repo_id, cache_dir=str(cold_cache))
     assert cold_tok.encode(HF_TOKENIZER_TEXT) == HF_TOKENIZER_IDS
+    assert not any(method == "GET" and "tekken.json" in path for method, path in requests_log)
+
+    requests_log.clear()
+    forced_tok = TransformersTokenizer.from_pretrained(
+        repo_id, cache_dir=str(cold_cache), force_download=True
+    )
+    assert forced_tok.encode(HF_TOKENIZER_TEXT) == HF_TOKENIZER_IDS
+    assert (
+        sum(1 for method, path in requests_log if method == "GET" and path.endswith("/config.json"))
+        == 1
+    )
+    assert (
+        sum(
+            1
+            for method, path in requests_log
+            if method == "GET" and path.endswith("/tokenizer.json")
+        )
+        == 1
+    )
     assert not any(method == "GET" and "tekken.json" in path for method, path in requests_log)
 
 
@@ -332,24 +354,28 @@ def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
             blobs_dir.chmod(0o755)
 
 
-def test_transformers_tokenizer_gated_hub_repo_surfaces_access_error(
+def test_transformers_tokenizer_gated_hub_repo_uses_warm_cache_and_fails_cold(
     tmp_path_factory, local_hub_server, mistral_common_ids
 ) -> None:
-    """Gated Hub 403 responses propagate instead of falling back to cached tekken.json."""
+    """Gated Hub 403 responses serve a warm HF cache (matching AutoTokenizer) and fail on a cold cache."""
     repo_id, _, server_state = local_hub_server
-    gated_cache = tmp_path_factory.mktemp("hf_gated_cache")
+    warm_cache = tmp_path_factory.mktemp("hf_gated_warm_cache")
     explicit_mistral = TransformersTokenizer.from_pretrained(
-        repo_id, cache_dir=str(gated_cache), mistral_format=True
+        repo_id, cache_dir=str(warm_cache), mistral_format=True
     )
     assert explicit_mistral.encode(PROMPT) == mistral_common_ids
-    hf_tok = TransformersTokenizer.from_pretrained(repo_id, cache_dir=str(gated_cache))
+    hf_tok = TransformersTokenizer.from_pretrained(repo_id, cache_dir=str(warm_cache))
     assert hf_tok.encode(HF_TOKENIZER_TEXT) == HF_TOKENIZER_IDS
 
     server_state["gated"] = True
-    with pytest.raises(OSError, match="gated repository"):
-        TransformersTokenizer.from_pretrained(repo_id, cache_dir=str(gated_cache))
+    warm_online = TransformersTokenizer.from_pretrained(repo_id, cache_dir=str(warm_cache))
+    assert warm_online.encode(HF_TOKENIZER_TEXT) == HF_TOKENIZER_IDS
 
     offline_tok = TransformersTokenizer.from_pretrained(
-        repo_id, cache_dir=str(gated_cache), local_files_only=True
+        repo_id, cache_dir=str(warm_cache), local_files_only=True
     )
     assert offline_tok.encode(HF_TOKENIZER_TEXT) == HF_TOKENIZER_IDS
+
+    cold_cache = tmp_path_factory.mktemp("hf_gated_cold_cache")
+    with pytest.raises(OSError, match="gated repo"):
+        TransformersTokenizer.from_pretrained(repo_id, cache_dir=str(cold_cache))

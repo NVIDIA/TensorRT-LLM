@@ -3,10 +3,10 @@
 
 import copy
 
+from huggingface_hub.dataclasses import strict
 from transformers.models.exaone4_5.configuration_exaone4_5 import (
     Exaone4_5_Config as HFExaone4_5Config,
 )
-from transformers.models.exaone4_5.configuration_exaone4_5 import Exaone4_5_VisionConfig
 
 from tensorrt_llm.logger import logger
 
@@ -36,6 +36,7 @@ def _normalize_exaone4_5_mtp_layer_types(text_config: dict) -> None:
 
 
 # AutoProcessor resolves configs through the native class name.
+@strict
 class Exaone4_5_Config(HFExaone4_5Config):
     """EXAONE 4.5 config that normalizes trailing MTP layer_types before validation."""
 
@@ -53,6 +54,4 @@ Exaone4_5Config = Exaone4_5_Config
 __all__ = [
     "Exaone4_5Config",
     "Exaone4_5_Config",
-    "Exaone4_5_VisionConfig",
-    "_normalize_exaone4_5_mtp_layer_types",
 ]

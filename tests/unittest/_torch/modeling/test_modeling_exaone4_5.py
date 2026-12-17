@@ -280,6 +280,12 @@ def test_exaone4_5_config_preserves_unexpected_layer_type_mismatch():
 
 
 @pytest.mark.cpu_only
+def test_exaone4_5_config_preserves_strict_class_validation() -> None:
+    with pytest.raises(StrictDataclassClassValidationError, match="output_attentions"):
+        Exaone4_5Config(output_attentions=True, attn_implementation="sdpa")
+
+
+@pytest.mark.cpu_only
 def test_exaone4_5_language_model_shares_attention_registry(monkeypatch) -> None:
     """The language model registers its attention layers where the engine looks them up."""
     from tensorrt_llm._torch.model_config import ModelConfig
