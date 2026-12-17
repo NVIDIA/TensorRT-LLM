@@ -1093,7 +1093,9 @@ def test_test_jobs_fit_the_gate_sessions_and_keep_the_test_budget(tmp_path, monk
             )
 
     monkeypatch.setattr(test_jobs, "select_command_executor", lambda *args, **kwargs: Executor())
-    wf = SimpleNamespace(task_data={"trtllm_repo_path": str(tmp_path)}, _gate_env=lambda: env)
+    wf = SimpleNamespace(
+        task_data={"trtllm_repo_path": str(tmp_path)}, _gate_env=lambda: env, workspace=tmp_path
+    )
     tree_at, run, python = test_jobs.job_runner(wf, "delivery-tests")
     files = [f"tests/test_{i}.py" for i in range(6)]
 

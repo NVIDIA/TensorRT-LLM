@@ -17,7 +17,7 @@ import yaml
 from agent_flow.workflows.trtllm_modeling_v2 import cli
 from agent_flow.workflows.trtllm_modeling_v2.checks import delivery, e2e, test_results
 from agent_flow.workflows.trtllm_modeling_v2.checks.harness import test_driver
-from agent_flow.workflows.trtllm_modeling_v2.infra.compute import ledger, scheduler, spoolctl
+from agent_flow.workflows.trtllm_modeling_v2.infra.compute import scheduler, spoolctl
 from agent_flow.workflows.trtllm_modeling_v2.infra.compute.commands import CommandResult
 from agent_flow.workflows.trtllm_modeling_v2.infra.files import write_json_atomic
 from agent_flow.workflows.trtllm_modeling_v2.run import native_accept
@@ -63,16 +63,17 @@ def test_local_snapshot_observes_the_package_actually_loaded(tmp_path, monkeypat
         result = pin.runner(default_shell_runner)(command, {"PYTHONPATH": ""}, 10)
         assert result.ok and pin.imported() == origin
         assert bool(pin.void()) == (origin == (str(other),))
-        jobs = test_jobs.SessionJobs(RunEnvironment("local", sys.executable), "delivery")
-        with ledger.JobLedger(tmp_path / "jobs").scope(code):
-            rc, _ = jobs(command, target)
-            assert (rc == 0) == (not pin.void())
+        jobs = test_jobs.SessionJobs(
+            RunEnvironment("local", sys.executable), "delivery", resolve_dir=tmp_path / "jobs"
+        )
+        rc, _ = jobs(command, target)
+        assert (rc == 0) == (not pin.void())
 
 
 def test_accept_never_adopts_old_state(tmp_path: Path) -> None:
     old = tmp_path / contract.STATUS_FILENAME
     old.write_text("unreadable old state")
-    with pytest.raises(ValueError, match="cold workspace"):
+    with pytest.raises(ValueError, match="new evidence directory"):
         native_accept.accept(tmp_path / "no-task", tmp_path)
     assert old.read_text() == "unreadable old state"
     assert not (tmp_path / ownership.NATIVE).exists()
@@ -226,7 +227,7 @@ def test_cold_acceptance_requires_gate_and_delivery(local_run, task_file, monkey
     status = contract.ContractStatus.load(workspace)
     if refused:
         assert not status.verdicts
-        with pytest.raises(ValueError, match="local acceptance cannot reattach"):
+        with pytest.raises(ValueError, match="not resumed"):
             native_accept.accept(task_file, workspace)
         return
     [v] = status.verdicts
@@ -267,13 +268,12 @@ def _change_task(path: Path) -> None:
     path.write_text(yaml.safe_dump(data))
 
 
-@pytest.mark.parametrize("lost", [False, True], ids=["pending", "node-lost"])
-def test_two_node_resume_never_requeues(tmp_path, repo, task_file, checkpoint, monkeypatch, lost):
+@pytest.fixture
+def two_nodes(tmp_path, repo, task_file, monkeypatch):
+    """A two-node acceptance on a spool whose watchers are alive."""
     paths = scheduler.SpoolPaths(tmp_path / "spool")
     paths.ensure()
     head = _integrated(repo, task_file, spool=paths.root)
-    workspace = tmp_path / "evidence"
-    tree = workspace / "snapshots" / head
     for name in ("node0", "node1", "lead"):
         write_json_atomic(
             paths.watchers / f"{name}.json",
@@ -285,83 +285,74 @@ def test_two_node_resume_never_requeues(tmp_path, repo, task_file, checkpoint, m
                 lead=name == "lead",
             ),
         )
-    submit = spoolctl.queue_job
-
-    def interrupt(*args, **kwargs):
-        submit(*args, **kwargs)
-        raise KeyboardInterrupt
-
-    queue = Mock(side_effect=interrupt)
-    monkeypatch.setattr(spoolctl, "queue_job", queue)
     monkeypatch.setattr(completion, "tests_check", lambda *a, **kw: None)
-    with pytest.raises(KeyboardInterrupt):
-        _accept(task_file, workspace)
-    [script] = paths.pending.glob("*.sh")
-    name, text = script.stem, script.read_text()
-    job = scheduler.job_spec_from_script(name, text)
-    assert job.nodes == 2 and job.lead and not job.retry_on_loss and job.tree == str(tree)
-    assert not contract.ContractStatus.load(workspace).verdicts
-    if not lost:
-        _reject_drift(workspace, task_file, checkpoint, repo, tree, monkeypatch)
+    return paths, head, tmp_path / "evidence"
 
-    def finish(rc, reason):
-        script.rename(paths.done / script.name)
-        write_json_atomic(
-            paths.record(name), dict(name=name, token=job.token, rc=rc, reason=reason)
-        )
-        paths.receipt(name).write_text(f"{rc}\n")
 
+def _finish(paths, name: str, token: str, rc: int, reason: str) -> None:
+    (paths.pending / f"{name}.sh").rename(paths.done / f"{name}.sh")
+    write_json_atomic(paths.record(name), dict(name=name, token=token, rc=rc, reason=reason))
+    paths.receipt(name).write_text(f"{rc}\n")
+
+
+def test_two_node_acceptance_runs_one_engine_across_the_nodes(two_nodes, task_file, monkeypatch):
+    paths, head, workspace = two_nodes
+    tree = workspace / "snapshots" / head
+    wait = spoolctl.wait_for_job
+
+    def answered(spool, name, **kwargs):
+        text = (paths.pending / f"{name}.sh").read_text()
+        job = scheduler.job_spec_from_script(name, text)
+        assert job.nodes == 2 and job.lead and job.tree == str(tree)
+        paths.log(name).write_text(e2e_answer(text).stdout + _origin(tree))
+        _finish(paths, name, kwargs["token"], 0, "exit")
+        return wait(spool, name, **kwargs)
+
+    monkeypatch.setattr(spoolctl, "wait_for_job", answered)
+    assert _accept(task_file, workspace) == 0
+    [verdict] = contract.ContractStatus.load(workspace).verdicts
+    assert (verdict.unit, verdict.gate, verdict.member) == ("core", "e2e", "tep8")
+    assert verdict.passed and verdict.imported == [head]
+    assert load_state(workspace / STATE_FILENAME).verdict == "delivered"
+
+
+@pytest.mark.parametrize("lost", [False, True], ids=["interrupted", "node-lost"])
+def test_an_acceptance_measures_once_and_is_never_resumed(two_nodes, task_file, monkeypatch, lost):
+    paths, _, workspace = two_nodes
+    submit = spoolctl.queue_job
+    queue = Mock(side_effect=submit)
+    monkeypatch.setattr(spoolctl, "queue_job", queue)
+    wait = spoolctl.wait_for_job
+
+    def interrupted(spool, name, **kwargs):
+        if not lost:
+            raise KeyboardInterrupt
+        _finish(paths, name, kwargs["token"], scheduler.RC_NODE_LOST, "node_lost")
+        return wait(spool, name, **kwargs)
+
+    monkeypatch.setattr(spoolctl, "wait_for_job", interrupted)
     if lost:
-        finish(scheduler.RC_NODE_LOST, "node_lost")
-        assert _accept(task_file, workspace) == _accept(task_file, workspace) == 2
-        assert not contract.ContractStatus.load(workspace).verdicts
+        # A job its session lost is unconfirmed: no verdict, and nothing submitted again.
+        assert _accept(task_file, workspace) == 2
     else:
-        wait = spoolctl.wait_for_job
-
-        def reattach(*args, **kwargs):
-            assert script.is_file() and kwargs["token"] == job.token
-            paths.log(name).write_text(e2e_answer(text).stdout + _origin(tree))
-            finish(0, "exit")
-            return wait(*args, **kwargs)
-
-        monkeypatch.setattr(spoolctl, "wait_for_job", reattach)
-        assert _accept(task_file, workspace) == 0
-        [verdict] = contract.ContractStatus.load(workspace).verdicts
-        assert (verdict.unit, verdict.gate, verdict.member) == ("core", "e2e", "tep8")
-        assert verdict.passed and verdict.imported == [head]
-        assert load_state(workspace / STATE_FILENAME).verdict == "delivered"
+        with pytest.raises(KeyboardInterrupt):
+            _accept(task_file, workspace)
+    [name] = [call.args[1] for call in queue.call_args_list]
+    # The journal names the job where it was queued, so the operator can find it.
+    assert f"{name} queued on {paths.root}" in (workspace / "journal.md").read_text()
+    assert not contract.ContractStatus.load(workspace).verdicts
+    assert _accept(task_file, workspace) == 2
     queue.assert_called_once()
 
 
-def _reject_drift(workspace, task_file, checkpoint, repo, tree, monkeypatch):
-    copy = workspace / "task.yaml"
-    original = copy.read_text()
-    _change_task(copy)
-    for _ in range(2):
-        with pytest.raises(ValueError, match="inputs changed"):
-            native_accept.accept(copy, workspace)
-    copy.write_text("# same resolved task\n" + original)
-    with monkeypatch.context() as patch:
-        patch.setattr(
-            native_accept.TrtllmModelingV2Workflow, "_target_marker", lambda self: "new-build"
-        )
-        with pytest.raises(ValueError, match="native build changed"):
-            native_accept.accept(task_file, workspace)
-    weights = checkpoint / "model.safetensors"
-    weights.write_bytes(b"different checkpoint")
-    with pytest.raises(ValueError, match="inputs changed"):
-        native_accept.accept(task_file, workspace)
-    weights.unlink()
-    marker = tree / native_accept.snapshots.READY_FILENAME
-    marker.unlink()
-    with pytest.raises(ValueError, match="snapshot changed"):
-        native_accept.accept(task_file, workspace)
-    marker.write_text(tree.name)
-    base = _git(repo, "rev-parse", "main")
-    _git(repo, "branch", "-f", "main", tree.name)
-    with pytest.raises(ValueError, match="base"):
-        native_accept.accept(task_file, workspace)
-    _git(repo, "branch", "-f", "main", base)
+def test_changed_inputs_are_caught_before_any_job(tmp_path, repo, task_file, checkpoint):
+    _integrated(repo, task_file)
+    task = native_accept.load_run_task(task_file, tmp_path / "evidence")
+    world = 1
+    spec = contract.compile_contract(task, world)
+    identity = native_accept._identity(task, spec, world)
+    (checkpoint / "model.safetensors").write_bytes(b"different checkpoint")
+    assert native_accept._identity(task, spec, world) != identity
 
 
 def test_accept_refuses_uncommitted_bytes_even_when_size_and_seconds_match(
@@ -385,15 +376,14 @@ def test_accept_refuses_uncommitted_bytes_even_when_size_and_seconds_match(
         native_accept.accept(task_file, tmp_path / "evidence")
 
 
-def test_delivery_multi_batch_reattach_resumes_running_second_batch(tmp_path: Path) -> None:
+def test_a_timed_out_delivery_batch_yields_to_the_next_and_a_rejection_overrides_passes(
+    tmp_path: Path,
+) -> None:
     cache = tmp_path / "cache"
-    out = tmp_path / "selections"
+    commit = "a" * 40
+    items = ["tests/test_a.py", "tests/test_b.py"]
     tree = tmp_path / "tree"
     tree.mkdir()
-    commit = "a" * 40
-    items = ["tests/test_a.py", "tests/test_b.py", "tests/test_c.py"]
-    book = ledger.JobLedger(tmp_path / "jobs")
-    calls: list[tuple[str, str]] = []
 
     def record_file(file: str) -> None:
         test_driver._write(
@@ -408,55 +398,32 @@ def test_delivery_multi_batch_reattach_resumes_running_second_batch(tmp_path: Pa
             ),
         )
 
-    interrupted = False
+    batches = []
 
     def run_job(command: str, _tree: Path, timeout_s: float | None = None) -> tuple[int, str]:
-        nonlocal interrupted
-        entry = book.entry().name
-        calls.append((entry, command))
         if "--environment" in command:
             return 0, "MV2FLOW_TEST_ENV 0123456789abcdef\n"
-        if "batch-1" in entry:
-            record_file("tests/test_a.py")
-            return 124, "timed out after test_a\n"
-        assert "batch-2" in entry
-        # Simulate test_b finishing mid-batch before controller crash, and test_c finishing on reattach.
-        record_file("tests/test_b.py")
-        if not interrupted:
-            interrupted = True
-            raise KeyboardInterrupt
-        record_file("tests/test_c.py")
-        return 0, "ok\n"
+        batches.append(command)
+        # The first batch runs out of time after one file; the next runs the rest.
+        record_file(items[len(batches) - 1])
+        return (124, "timed out after test_a\n") if len(batches) == 1 else (0, "ok\n")
 
     args = dict(
         cache_dir=cache,
-        out=out,
+        out=tmp_path / "selections",
         tree_at=lambda _: contextlib.nullcontext(tree),
         python="/venv/bin/python",
     )
-    with pytest.raises(KeyboardInterrupt), book.scope("delivery"):
-        test_jobs.record_at(commit, items, run_job=run_job, **args)
-    # Restart after one file from batch 2 was already recorded.
-    with book.scope("delivery"):
-        results, ran_jobs, code, _ = test_jobs.record_at(commit, items, run_job=run_job, **args)
-    assert code == 0 and ran_jobs == 2
+    results, ran_jobs, code, _ = test_jobs.record_at(commit, items, run_job=run_job, **args)
+    assert (ran_jobs, code) == (2, 0)
     assert test_results.head_results(results, items).verdict == "CLEAN"
-    assert calls[:3] == calls[3:]
 
-    # A terminal rejection cannot be erased by a later batch or by an already full cache.
-    def rejected(command, tree, timeout_s=None):
+    # A scheduler rejection is not erased by results the cache already holds.
+    def rejected(command, _tree, timeout_s=None):
         if "--environment" in command:
-            return run_job(command, tree, timeout_s)
-        assert "batch-1" in command
+            return 0, "MV2FLOW_TEST_ENV 0123456789abcdef\n"
         return 217, "mixed_checkout"
 
-    args["run_job"] = rejected
-    with book.scope("delivery"):
-        _, ran_jobs, code, _ = test_jobs.record_at(commit, items, **args)
-        assert (ran_jobs, code) == (1, 217)
-    (out / f"{commit[:12]}.batch-1.txt").unlink()
-    with book.scope("delivery"), book.scope("batch-1"):
-        book.directory.mkdir(exist_ok=True)
-        book.entry().write_text("{}")
-    with pytest.raises(ledger.JobUnknown, match="selection"), book.scope("delivery"):
-        test_jobs.record_at(commit, items, **args)
+    cache_items = ["tests/test_a.py", "tests/test_c.py"]
+    _, ran_jobs, code, _ = test_jobs.record_at(commit, cache_items, run_job=rejected, **args)
+    assert (ran_jobs, code) == (1, 217)

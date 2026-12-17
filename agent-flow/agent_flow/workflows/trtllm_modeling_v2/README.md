@@ -106,19 +106,14 @@ Report the measured commit, score and threshold, delivered tests, elapsed time a
    checks and delivered tests,
    and confirms the final tree. **Exit 0 and `delivered` in `journal.md` mean success.** The
    individual results are in `contract_status.jsonl`. A boot, a debug `gate --tree` run or a
-   worker's report is not delivery. On `session_spool`, every job `accept` submits is recorded
-   in the evidence directory before it is queued. If the process is lost (a dropped login, a
-   rebooted host), run the same command again: it keeps the verdicts already recorded and waits
-   for a recorded spool job that is still queued or running instead of submitting another. A job
-   its session lost, a void measurement, or a record it cannot find in its spool is reported as
-   unconfirmed and is never submitted again; decide yourself whether to start over in a new
-   directory. A changed HEAD, commit audit base, build, check input or task also needs a
-   new directory. Keep the original task and the workspace copy intact. For local model and
-   dataset directories, acceptance compares file paths, sizes and timestamps, not every
-   byte of the weights. Use immutable inputs throughout the run.
-   A local process has no spool receipt. If interrupted, check that the previous process
-   has stopped before starting a fresh local acceptance. Use the same flow version for
-   the controller and watchers; formal jobs request `retry_on_loss=0`.
+   worker's report is not delivery. Each acceptance starts in a new evidence directory and
+   measures each required check once; an interrupted acceptance is not resumed. If the process is
+   lost (a dropped login, a rebooted host), the spool job it was waiting on goes on: `journal.md`
+   names each job where it was queued, so wait for it or cancel it with `spoolctl.py wait|cancel
+   <name>`, then run `accept` again in a new directory. A job its session lost or a void
+   measurement is reported as unconfirmed, not submitted again. Keep the original task intact.
+   For local model and dataset directories, acceptance compares file paths, sizes and
+   timestamps, not every byte of the weights. Use immutable inputs throughout the run.
 
 To validate the onboarding workflow itself, start from a checkout without this ModelCore. Time one
 run from the initial request to the first passing core accuracy check and to `delivered`. Record
@@ -294,7 +289,7 @@ readable; neither the file nor an existing `-best` branch is updated on resume.
 | Location | Responsibility |
 |---|---|
 | [`cli.py`](cli.py), [`spec/`](spec/) | CLI dispatch; task schema, derivation and configuration variants |
-| [`run/native_accept.py`](run/native_accept.py), [`infra/compute/ledger.py`](infra/compute/ledger.py) | One-shot acceptance of a committed implementation; the record of its jobs that a restart reattaches to |
+| [`run/native_accept.py`](run/native_accept.py) | One-shot acceptance of a committed implementation |
 | [`agents/`](agents/) | Graph roles, turns, prompts and the packaged entry and features skills |
 | [`operators/`](operators/) | Optional survey output (`vocabulary.yaml`); locates accuracy references and launchers in the checkout |
 | [`run/workflow.py`](run/workflow.py), [`run/orchestrator.py`](run/orchestrator.py), [`run/graph.py`](run/graph.py), [`run/inbox.py`](run/inbox.py) | Lifecycle, scheduling, graph rules and operator feedback |

@@ -1445,14 +1445,6 @@ def test_a_check_runs_its_case_and_a_placeholder_row_becomes_its_first_score(tmp
         seen.append(command)
         return e2e_answer(command, score=88.0)
 
-    from agent_flow.workflows.trtllm_modeling_v2.infra.compute import ledger
-
-    # Losing the controller after scoring but before publication must reproduce the job.
-    for _ in range(2):
-        with ledger.JobLedger(workflow.workspace / "jobs").scope(check.key):
-            assert CheckRunner(workflow)._gate_call(check)(shell).passed
-    assert seen[0] == seen[1]
-    seen.clear()
     first = CheckRunner(workflow)._gate_call(check)(shell)
     assert first.passed and first.name == "e2e" and first.measured == 88.0, first.detail
     node = e2e.node_id(FAMILY, TARGET, "core", "e2e", "tep4")

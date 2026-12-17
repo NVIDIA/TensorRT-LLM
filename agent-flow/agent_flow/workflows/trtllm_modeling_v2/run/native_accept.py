@@ -3,8 +3,7 @@
 
 """Verify a clean commit without a planner, locally (one rank) or on running sessions.
 
-Resume an interrupted spool acceptance in its original workspace. The job ledger
-reattaches to recorded jobs; neither a local process nor a different commit can resume.
+Every acceptance starts in a new evidence directory and measures each required check once.
 """
 
 from __future__ import annotations
@@ -19,13 +18,12 @@ from typing import Sequence
 import yaml
 
 from ..checks import boot, check_config, e2e
-from ..infra.compute import ledger as ledger_mod
 from ..infra.compute.environment import resolve_environment
-from ..infra.files import read_json, write_json_atomic
+from ..infra.files import write_json_atomic
 from ..infra.git import DEFAULT_BASE_REFS, git_checked, resolve_base, resolve_commit
 from ..spec.task_schema import parse_parallel_segment, widest_world_size
 from ..spec.verification import RUN_DISAGG
-from .records.state import STAGE_EXECUTION, WorkflowState, load_state
+from .records.state import STAGE_EXECUTION, WorkflowState
 from .startup import bootstrap, e2e_tests
 from .startup.preflight import DEFAULT_UNIFIED_WORLD_SIZE
 from .validation import completion, contract
@@ -139,7 +137,7 @@ def _check_scope(task: dict, world: int, spec: contract.Contract) -> None:
             raise ValueError("on a local host accept verifies a single rank; use running sessions")
 
 
-def _measure(workflow, state, checks, jobs, head: str, marker: str) -> bool:
+def _measure(workflow, state, checks, head: str, marker: str) -> bool:
     spec = workflow._contract
     bringup = contract.bringup_checks(spec)
     status = workflow._contract_status()
@@ -149,8 +147,7 @@ def _measure(workflow, state, checks, jobs, head: str, marker: str) -> bool:
         if verdict is None:
             if check.after and not contract.verdict_on(status, check.after, marker):
                 raise ValueError(f"{check.key}: missing prerequisite {check.after}")
-            with jobs.scope(f"check-{check.key}"):
-                result = checks._prioritized_check(check, None)
+            result = checks._prioritized_check(check, None)
             if (result.name, result.member) != (check.gate, check.member):
                 raise ValueError(f"{check.key}: result names a different check")
             if result.void or result.infrastructure:
@@ -199,16 +196,6 @@ def _verify(workflow: TrtllmModelingV2Workflow, state: WorkflowState, source: Pa
     identity = _identity(task, spec, world)
     pin = workflow.workspace / ownership.NATIVE
     tree = workflow.workspace / snapshots.SNAPSHOTS_DIRNAME / head
-    saved = read_json(pin) if workflow.resume else None
-    if workflow.resume:
-        if not saved or saved.get("head") != head or saved.get("inputs") != identity:
-            raise ValueError("acceptance identity missing or inputs changed; use a new directory")
-        if saved.get("base") != base:
-            raise ValueError("commit audit base changed; use a new directory")
-        if (tree.exists() or state.stage == STAGE_EXECUTION) and not _clean(
-            tree, head, snapshot=True
-        ):
-            raise ValueError("acceptance snapshot changed; use a new directory")
     if load_run_task(workflow.task_path, workflow.workspace) != task:
         raise ValueError("workspace task inputs changed; use a new directory")
     stale = e2e_tests.stale(repo, head, task, spec)
@@ -223,23 +210,17 @@ def _verify(workflow: TrtllmModelingV2Workflow, state: WorkflowState, source: Pa
     marker = workflow._target_marker()
     if not marker or env.world_size != world or workflow._head() != head:
         raise ValueError("could not establish the requested commit, build and topology")
-    if saved is not None:
-        if saved.get("marker") != marker:
-            raise ValueError("native build changed since acceptance started; use a new directory")
-    else:
-        write_json_atomic(pin, {"head": head, "base": base, "marker": marker, "inputs": identity})
+    write_json_atomic(pin, {"head": head, "base": base, "marker": marker, "inputs": identity})
     bootstrap._write_contract(workflow, None)
-    jobs = ledger_mod.JobLedger(workflow.workspace / ledger_mod.JOBS_DIRNAME)
-    with jobs.scope("processor"):
-        if not bootstrap._check_processor(workflow, env, None):
-            return False
-    checks = CheckRunner.for_execution(workflow, pinned_commit=head)
+    if not bootstrap._check_processor(workflow, env, None):
+        return False
+    checks = CheckRunner.for_execution(workflow, pinned_commit=head, measure_once=True)
     if workflow._snapshots is None:
         raise ValueError("no commit snapshot for acceptance")
     with workflow._snapshots.lease(head):
         state.stage = STAGE_EXECUTION
         workflow._checkpoint(state)
-    if not _measure(workflow, state, checks, jobs, head, marker):
+    if not _measure(workflow, state, checks, head, marker):
         return False
 
     def assessment(files: Sequence[str]) -> completion.Completion:
@@ -263,8 +244,7 @@ def _verify(workflow: TrtllmModelingV2Workflow, state: WorkflowState, source: Pa
             gaps.append("required measurements do not identify the accepted commit")
         return completion.assess(evaluated, files=gaps)
 
-    with jobs.scope("delivery"):
-        result = completion.run_deliver_phase(workflow, state, None, assessment, audit_base=base)
+    result = completion.run_deliver_phase(workflow, state, None, assessment, audit_base=base)
     if result is None:
         return False
     workflow._mark_correct(marker, result.evaluation)
@@ -273,7 +253,12 @@ def _verify(workflow: TrtllmModelingV2Workflow, state: WorkflowState, source: Pa
 
 
 def accept(task: Path, workspace: Path) -> bool:
-    """Measure a clean commit, or reattach to the same unfinished spool acceptance."""
+    """Measure a clean commit in a new evidence directory.
+
+    An acceptance is not resumed. When its process is lost, the spool job it was waiting on goes
+    on; the journal names it where it was submitted, so the operator can wait for or cancel it
+    (``spoolctl.py wait|cancel <name>``) before starting over in a new directory.
+    """
     workspace, task = Path(workspace).resolve(), Path(task)
     data = load_run_task(task, workspace) if task.is_file() else None
     if data is not None:
@@ -282,31 +267,20 @@ def accept(task: Path, workspace: Path) -> bool:
             raise ValueError("accept needs a Git checkout and a workspace outside it")
     with ownership.claim(workspace):
         workflow = TrtllmModelingV2Workflow(workspace)
-        pin = workspace / ownership.NATIVE
-        if not (workflow.resume and pin.is_file()):
-            allowed = {workspace / ownership.LOCK}
-            if task.absolute() == workflow.task_path and not task.is_symlink():
-                allowed.add(workflow.task_path)
-            for path in workspace.iterdir():
-                if path not in allowed:
-                    raise ValueError(f"accept requires a cold workspace; found {path.name}")
+        allowed = {workspace / ownership.LOCK}
+        if task.absolute() == workflow.task_path and not task.is_symlink():
+            allowed.add(workflow.task_path)
+        for path in workspace.iterdir():
+            if path not in allowed:
+                raise ValueError(
+                    f"accept requires a new evidence directory; found {path.name}. An "
+                    "interrupted acceptance is not resumed: start it again in a new directory"
+                )
         if data is None:
             raise FileNotFoundError(task)
         workflow.task_data = data
-        if workflow.resume:
-            # Graph resume refreshes task.yaml. Acceptance must verify it unchanged.
-            state = load_state(workflow.state_path)
-            if state.done:
-                raise ValueError(
-                    f"acceptance already closed {state.verdict!r}; use a new directory"
-                )
-            if data["environment"].get("kind", "local") == "local":
-                raise ValueError(
-                    "interrupted local acceptance cannot reattach; use a new directory"
-                )
-        else:
-            pin.touch(exist_ok=False)
-            state = workflow._new_state(task)
+        (workspace / ownership.NATIVE).touch(exist_ok=False)
+        state = workflow._new_state(task)
         return _verify(workflow, state, task)
 
 
@@ -314,7 +288,7 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="trtllm-modeling-v2 accept", description=__doc__)
     parser.add_argument("--task", type=Path, required=True)
     parser.add_argument(
-        "--workspace", type=Path, required=True, help="New or interrupted evidence directory"
+        "--workspace", type=Path, required=True, help="New evidence directory, outside the checkout"
     )
     args = parser.parse_args(argv)
     try:

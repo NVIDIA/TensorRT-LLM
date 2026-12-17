@@ -44,7 +44,6 @@ from typing import Any, Callable, Iterable, Iterator, Mapping
 from ...checks import check_runtime
 from ...checks import verdict as check_result
 from ...checks.harness import workload_io
-from ...infra.compute import ledger
 from ...infra.compute.provenance import checkout_root
 from ...infra.git import git_output, link_native, repo_lock
 from .integration import _CHECKOUT, SPARSE_ON, _drop_cone, _last_line, cone
@@ -315,23 +314,20 @@ class CheckTree:
         inside = check_runtime.in_tree(runner, self.tree)
 
         def run(command: str, env: Mapping[str, str] | None = None, timeout: int = 1800) -> Any:
-            reads = self.tree.parent / READS_DIRNAME / (ledger.name(32) or uuid.uuid4().hex)
+            reads = self.tree.parent / READS_DIRNAME / uuid.uuid4().hex
             hook = shlex.quote(str(check_runtime.RANK_HOOK_DIR))
             prefix = (
                 f"export {READS_DIR_ENV}={shlex.quote(str(reads))} "
                 f"{TREE_ENV}={shlex.quote(str(Path(self.tree).resolve()))} "
                 f'PYTHONPATH={hook}"${{PYTHONPATH:+:$PYTHONPATH}}" && '
             )
-            completed = False
             try:
                 result = inside(prefix + command, env, timeout)
                 output = f"{getattr(result, 'stdout', '')}\n{getattr(result, 'stderr', '')}"
                 if self.observe(output):
                     self.read(reads)
-                completed = True
             finally:
-                if completed or ledger.active() is None:
-                    shutil.rmtree(reads, ignore_errors=True)
+                shutil.rmtree(reads, ignore_errors=True)
             return result
 
         return run
@@ -431,13 +427,13 @@ class CheckTree:
         self,
         measure: Callable[[], check_result.GateResult],
         note: Callable[[str], None] = lambda message: None,
+        *,
+        reruns: int = VOID_RERUNS,
     ) -> check_result.GateResult:
-        """``measure()`` stamped; a void result is measured again, :data:`VOID_RERUNS` times at most.
+        """``measure()`` stamped; a void result is measured again, ``reruns`` times at most.
 
-        ``note`` hears why each void one is measured again. Under an acceptance's job
-        ledger a void result is returned as it is: measuring again would submit again.
+        ``note`` hears why each void one is measured again.
         """
-        reruns = 0 if ledger.active() is not None else VOID_RERUNS
         for attempt in range(reruns + 1):
             with self._lock:
                 self.commands.clear()

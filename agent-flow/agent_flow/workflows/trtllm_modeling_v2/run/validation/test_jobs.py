@@ -10,28 +10,20 @@ files it finished, and the next runs the rest.
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import math
 import os
 import re
 import shlex
-import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable, ContextManager, Sequence
 
 from ...checks import test_results
-from ...infra.compute import ledger, placement, provenance
+from ...infra.compute import provenance
 from ...infra.compute.commands import TIMEOUT_RETURNCODE, CommandSpec
 from ...infra.compute.executor import FEATURE, select_command_executor
-from ...infra.compute.scheduler import (
-    HANDOVER_MARGIN_S,
-    RC_MIXED_CHECKOUT,
-    RESOLVE_HOOK_DIR,
-    WATCHER_STALE_S,
-    parse_duration,
-)
+from ...infra.compute.scheduler import RC_MIXED_CHECKOUT, RESOLVE_HOOK_DIR, parse_duration
 from ...infra.compute.sessions import GATE_ROLES
-from ...infra.files import read_json
 
 #: Where the selections of test jobs go, under the workspace: ``<this>/<name>/``.
 SELECTIONS_DIRNAME = "test_jobs"
@@ -101,15 +93,23 @@ def max_jobs(timeout_s: float) -> int:
 class SessionJobs:
     """A :data:`RunJob` on the run's devices: each job allowed :func:`job_timeout`, or less.
 
-    A long wait on a job is said to ``note``.
+    A long wait on a job is said to ``note``. A local job records which ``tensorrt_llm`` its
+    processes imported under ``resolve_dir``, and one that did not import the tree it ran in
+    fails as a mixed checkout, as the session's scheduler fails a spool job.
     """
 
     def __init__(
-        self, environment: Any, name: str, note: Callable[[str], None] | None = None
+        self,
+        environment: Any,
+        name: str,
+        note: Callable[[str], None] | None = None,
+        *,
+        resolve_dir: Path | None = None,
     ) -> None:
         self.environment = environment
         self.name = name
         self.note = note
+        self.resolve_dir = resolve_dir
         #: How long one job may run (:func:`job_timeout`).
         self.timeout_s = job_timeout(environment)
 
@@ -123,16 +123,13 @@ class SessionJobs:
             note=self.note,
         )
         wall = self.timeout_s if timeout_s is None else min(self.timeout_s, timeout_s)
-        book = ledger.active()
-        if book and self.environment.kind == "session_spool":
-            wall = self._batch_wall(book, wall)
         resolve = None
         local_env: dict[str, str] | None = None
         if getattr(self.environment, "kind", "") == "local":
             local_env = dict(getattr(self.environment, "launch_env", {}) or {})
-            if book:
-                book.directory.mkdir(exist_ok=True, parents=True)
-                resolve = book.job_path(1).with_suffix(".resolve.jsonl")
+            if self.resolve_dir is not None:
+                self.resolve_dir.mkdir(exist_ok=True, parents=True)
+                resolve = self.resolve_dir / f"{self.name}-{uuid.uuid4().hex[:12]}.resolve.jsonl"
                 inherited = local_env.get("PYTHONPATH", os.environ.get("PYTHONPATH", ""))
                 local_env.update(
                     MV2FLOW_RESOLVE_LOG=str(resolve),
@@ -149,39 +146,7 @@ class SessionJobs:
             judged = provenance.check(provenance.read_records(resolve), tree=str(tree))
             if not judged.ok:
                 return RC_MIXED_CHECKOUT, judged.message
-        if book and done.infrastructure:
-            raise ledger.JobUnknown(done.infrastructure)
         return done.returncode, (done.stdout + done.stderr)[-2000:]
-
-    def _batch_wall(self, book: ledger.JobLedger, limit: float) -> int:
-        """Only delivery batches can shrink to fit a running allocation; pin the command on resume."""
-        path = book.job_path(1)
-        if path.exists():
-            wall = (read_json(path) or {}).get("wall")
-            if not isinstance(wall, int) or not 0 < wall <= limit:
-                raise ledger.JobUnknown(f"invalid test wall limit in {path}")
-            return wall
-        spools = {
-            self.environment.spool,
-            *(s.spool for s in self.environment.sessions if s.role in GATE_ROLES),
-        }
-        now = time.time()
-        windows = []
-        for spool in spools:
-            view = placement.assess(
-                spool, placement.JobNeeds(None, 1, True), stale_s=WATCHER_STALE_S, now=now
-            )
-            if view.can_take:
-                remaining = view.remaining_s
-                windows.append(
-                    limit
-                    if remaining is None
-                    else int(remaining - HANDOVER_MARGIN_S - WATCHER_STALE_S)
-                )
-        wall = int(min(limit, max(windows, default=limit)))
-        if wall <= 0:
-            raise ledger.JobUnknown("no time left for a delivery test job")
-        return wall
 
 
 def job_runner(workflow: Any, name: str) -> tuple[TreeAt, RunJob, str]:
@@ -199,7 +164,10 @@ def job_runner(workflow: Any, name: str) -> tuple[TreeAt, RunJob, str]:
 
     python = str((workflow.task_data.get("environment") or {}).get("python") or "python3")
     jobs = SessionJobs(
-        workflow._gate_env(), name, note=lambda said: workflow.journal.event("waiting", said)
+        workflow._gate_env(),
+        name,
+        note=lambda said: workflow.journal.event("waiting", said),
+        resolve_dir=Path(workflow.workspace) / SELECTIONS_DIRNAME / name,
     )
     return tree_at, jobs, python
 
@@ -221,9 +189,7 @@ def record_at(
     Returns results, test jobs run, and the last job's exit code and output tail.
     A failed probe returns empty results, never historical results.
     """
-    book = ledger.active()
-    probe_ctx = book.scope("probe") if book is not None else contextlib.nullcontext()
-    with probe_ctx, tree_at(commit) as tree:
+    with tree_at(commit) as tree:
         command = f"{python} {shlex.quote(str(test_results.DRIVER))} --environment"
         code, tail = run_job(command, tree, timeout_s=PROBE_TIMEOUT_S)
     match = re.search(r"^MV2FLOW_TEST_ENV ([0-9a-f]{16})$", tail, re.MULTILINE)
@@ -259,33 +225,15 @@ def _run_unrun(
     does.
     """
     allowed = max_jobs(getattr(run_job, "timeout_s", JOB_TIMEOUT_S))
-    book = ledger.active()
     results = test_results.recorded(cache_dir, commit, env_digest)
     jobs, code, tail = 0, 0, ""
     while jobs < allowed:
-        # A running job may already have published some (or all) file results.
-        # Reattach using its original selection before acting on the cache.
-        batch = f"batch-{jobs + 1}"
-        listed = out / (f"{commit[:12]}.{batch}.txt" if book else f"{commit[:12]}.txt")
-        if book and listed.exists():
-            selected = listed.read_text(encoding="utf-8").splitlines()
-            if not selected or not set(selected).issubset(items):
-                raise ledger.JobUnknown(f"unexpected test selection in {listed}")
-        else:
-            if book:
-                with book.scope(batch):
-                    if book.job_path(1).exists():
-                        raise ledger.JobUnknown(f"missing test selection {listed}")
-            selected = results.unrun(items)
-            if not selected:
-                break
-            test_results.write_selection(listed, selected)
-        with book.scope(batch) if book else contextlib.nullcontext(), tree_at(commit) as tree:
+        selected = results.unrun(items)
+        if not selected:
+            break
+        listed = test_results.write_selection(out / f"{commit[:12]}.txt", selected)
+        with tree_at(commit) as tree:
             command = test_results.driver_command(python, cache_dir, tree, listed)
-            if book:
-                # The selection path alone does not identify the contents of the job.
-                digest = hashlib.sha256(listed.read_bytes()).hexdigest()
-                command += f"  # selection={digest} environment={env_digest}"
             code, tail = run_job(command, tree)
         jobs += 1
         results = test_results.recorded(cache_dir, commit, env_digest)

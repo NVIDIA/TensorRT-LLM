@@ -316,7 +316,6 @@ HEADER_KEYS: dict[str, tuple[str, Callable[[str], object]]] = {
     "wall": ("wall_s", parse_duration),
     "owner": ("owner", _parse_word),
     "token": ("token", _parse_word),
-    "retry_on_loss": ("retry_on_loss", _parse_flag),
     "tree": ("tree", _parse_tree),
 }
 
@@ -343,7 +342,6 @@ class JobSpec:
     submitted: float = 0.0
     #: Times the job has run again after lost allocations (its ``#spool-rerun:`` line).
     reruns: int = 0
-    retry_on_loss: bool = True
     #: Why the job cannot run at all; a non-empty list refuses it.
     errors: list[str] = field(default_factory=list)
 
@@ -1679,7 +1677,6 @@ class Scheduler:
                 "started": utc_iso(now),
                 "started_epoch": now,
                 "wall_s": job.wall_s,
-                "retry_on_loss": spec.retry_on_loss,
                 "owner": spec.owner,
                 "token": spec.token,
                 "slurm_job": self.slurm_job,
@@ -2078,9 +2075,6 @@ class Scheduler:
         except OSError:
             text, submitted = "", 0.0
         spec = job_spec_from_script(name, text, submitted=submitted)
-        # A missing header is not permission to repeat a job, even on an old spool.
-        if not text or spec.errors or (meta or {}).get("retry_on_loss") is False:
-            spec.retry_on_loss = False
         spec.owner = spec.owner or str((meta or {}).get("owner") or "")
         spec.token = spec.token or str((meta or {}).get("token") or "")
         return spec
@@ -2100,8 +2094,6 @@ class Scheduler:
         spec = self._spec_of(name, script, meta)
         if (self.paths.cancel / name).exists():
             stop = "its cancel was requested"
-        elif not spec.retry_on_loss:
-            stop = "the submitter requires a single execution"
         elif spec.reruns >= MAX_RERUNS:
             stop = f"it already ran again {spec.reruns} time(s), all it may"
         elif (self.paths.pending / f"{name}.sh").exists():

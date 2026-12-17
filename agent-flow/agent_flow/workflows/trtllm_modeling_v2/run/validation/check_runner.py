@@ -18,7 +18,6 @@ from agent_flow.console import print_message
 
 from ...checks import check_config, disagg, gate_cli
 from ...checks import verdict as check_result
-from ...infra.compute import ledger
 from ...infra.compute.environment import RunEnvironment
 from ...infra.compute.executor import (
     ACCURACY,
@@ -52,19 +51,24 @@ class _SessionLost(RuntimeError):
 class CheckRunner:
     """Execute framework-owned checks, with isolated snapshot state and shared evidence."""
 
-    def __init__(self, workflow) -> None:
+    def __init__(self, workflow, *, measure_once: bool = False) -> None:
         self.workflow = workflow
         self.task_data = workflow.task_data
         self.workspace = workflow.workspace
         self.journal = workflow.journal
         self.gate_log = workflow.gate_log
+        #: Each check is submitted once: a void result or a lost session is reported as it is,
+        #: not measured again. Acceptance runs so; a graph run measures again within bounds.
+        self.measure_once = measure_once
         self._member_runners = {}
         self._session = threading.local()
         self.pin = None
         self._tests: dict[tuple[str, str], verification_mod.Test] | None = None
 
     @classmethod
-    def for_execution(cls, workflow, *, pinned_commit: str | None = None) -> CheckRunner:
+    def for_execution(
+        cls, workflow, *, pinned_commit: str | None = None, measure_once: bool = False
+    ) -> CheckRunner:
         """Prepare sparse commit snapshots shared by contract gates and delivery tests."""
         repo = Path(workflow.task_data["trtllm_repo_path"])
         if (repo / ".git").exists():
@@ -81,7 +85,7 @@ class CheckRunner:
             workflow.journal.event(
                 "snapshots", f"checks measure {repo} as it is: not a git checkout"
             )
-        return cls(workflow)
+        return cls(workflow, measure_once=measure_once)
 
     def _member_env(self, member: str | None) -> RunEnvironment:
         """The run's environment at ``member``'s own world size, on the nodes it spans.
@@ -151,7 +155,11 @@ class CheckRunner:
         while True:
             self._session.loss = ""
             result = (
-                self.pin.settle(run, lambda why: self.journal.event("void verdict", why))
+                self.pin.settle(
+                    run,
+                    lambda why: self.journal.event("void verdict", why),
+                    reruns=0 if self.measure_once else snapshots_mod.VOID_RERUNS,
+                )
                 if self.pin
                 else run()
             )
@@ -169,9 +177,7 @@ class CheckRunner:
                 f"{escape_markup(reason)}[/bold yellow]",
                 log,
             )
-            if ledger.active() is not None:
-                # An acceptance never submits a check again on its own: what the lost job
-                # did is unconfirmed, and the operator decides whether to run it again.
+            if self.measure_once:
                 raise _SessionLost(f"{label} was lost to its session and is unconfirmed: {reason}")
             if lost_in_a_row > SESSION_LOSS_RERUNS:
                 raise _SessionLost(
@@ -349,26 +355,24 @@ class CheckRunner:
         dispatch: Callable[..., check_result.GateResult],
         runner: Any,
     ) -> check_result.GateResult:
-        """Relative variants use their base score. Only graph runs learn new anchors."""
+        """Relative variants use their base score; a placeholder row is replaced by the first score."""
         unit, member = check.unit, check.member
         relative = contract_mod.relative_benchmark(self.task_data, test, self._run_tests().values())
         references = {}
         said = []
         placeholders = []
-        # A one-shot acceptance must reproduce the original command on reattachment.
-        if ledger.active() is None:
-            candidates = (d for d in test.benchmarks if d != relative)
-            for dataset, row, own in anchors_mod.placeholders(
-                self.workspace, spec, test, member, candidates
-            ):
-                if own is None:
-                    placeholders.append(dataset)
-                else:
-                    references[dataset] = own.score
-                    said.append(
-                        f"{dataset} anchored to {unit}'s own first measured score {own.score:.2f} "
-                        f"(tree {own.tree}), which replaced the placeholder {row:g}"
-                    )
+        candidates = (d for d in test.benchmarks if d != relative)
+        for dataset, row, own in anchors_mod.placeholders(
+            self.workspace, spec, test, member, candidates
+        ):
+            if own is None:
+                placeholders.append(dataset)
+            else:
+                references[dataset] = own.score
+                said.append(
+                    f"{dataset} anchored to {unit}'s own first measured score {own.score:.2f} "
+                    f"(tree {own.tree}), which replaced the placeholder {row:g}"
+                )
 
         def _resolve_relative(dataset: str) -> tuple[Any, str]:
             score, why = self._unit_score(check, runner)

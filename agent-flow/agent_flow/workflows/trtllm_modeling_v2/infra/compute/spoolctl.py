@@ -147,7 +147,6 @@ def wait_for_job(
     unwatched_s: float | None = None,
     submitted_at: float | None = None,
     note: Callable[[str], None] | None = None,
-    strict_token: bool = False,
 ) -> dict:
     """Block until ``name`` has a receipt (matching ``token`` when given) and return its record.
 
@@ -163,42 +162,16 @@ def wait_for_job(
     paths = _sched.SpoolPaths(spool)
     submitted = time.time() if submitted_at is None else submitted_at
     noted = submitted
-    incomplete_since = None
     while True:
         receipt = paths.receipt(name)
         if receipt.exists():
             record = _files.read_json(paths.record(name)) or {}
-            if strict_token and (
-                not token or record.get("token") != token or record.get("name") != name
-            ):
-                raise SpoolError(f"job {name!r}: receipt name or token is missing or different")
             if not token or not record.get("token") or record.get("token") == token:
                 try:
-                    rc = int(receipt.read_text(encoding="utf-8").strip())
-                except (OSError, ValueError) as exc:
-                    if strict_token:
-                        raise SpoolError(f"job {name!r}: unreadable receipt") from exc
-                else:
-                    if strict_token and record.get("rc") != rc:
-                        raise SpoolError(
-                            f"job {name!r}: receipt disagrees with the recorded exit code"
-                        )
-                    record.setdefault("rc", rc)
+                    record.setdefault("rc", int(receipt.read_text(encoding="utf-8").strip()))
                     return record
-        # The scheduler publishes the record before the receipt. A different live
-        # watcher cannot finish that write if the original watcher died between them.
-        if strict_token and (
-            paths.record(name).exists()
-            or not (
-                (paths.pending / f"{name}.sh").exists() or (paths.running / f"{name}.sh").exists()
-            )
-        ):
-            if incomplete_since is None:
-                incomplete_since = time.monotonic()
-            elif time.monotonic() - incomplete_since >= grace_s:
-                raise SpoolError(f"job {name!r}: missing final receipt")
-        else:
-            incomplete_since = None
+                except (OSError, ValueError):
+                    pass  # created but not yet written: keep waiting
         now = time.time()
         meta = _files.read_json(paths.running / f"{name}.json") or {}
         started = float(meta["started_epoch"]) if meta.get("started_epoch") else None
