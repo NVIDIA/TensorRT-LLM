@@ -825,13 +825,14 @@ class DiffusionExecutor:
 
         ``dit_dtypes`` are the dtypes of the transformers' floating-point parameters as loaded,
         so a quantized or cast checkpoint shows here whatever the config asked for.
-        ``quant_algo`` and ``quant_algos`` come from the loaded pipeline's configs, which include
-        the quantization a checkpoint declares when the server config leaves it unset.
+        ``quant_algo``, ``quant_algos`` and the attention fields come from the loaded pipeline's
+        configs, which include what a checkpoint or pipeline resolves at load when the server
+        config leaves it unset.
         """
         args = self.visual_gen_args
         pipeline = self.pipeline
-        attention = args.attention_config
         pipeline_config = pipeline.pipeline_config
+        attention = pipeline_config.attention
         components = list(getattr(pipeline, "transformer_components", None) or ())
         quant_algos = {}
         for name in components:

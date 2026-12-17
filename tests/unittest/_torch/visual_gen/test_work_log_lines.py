@@ -33,7 +33,13 @@ from tensorrt_llm._torch.visual_gen.profiler import VisualGenProfiler
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.serve import openai_video_routes
-from tensorrt_llm.visual_gen import TeaCacheConfig, VisualGenArgs, VisualGenParams
+from tensorrt_llm.visual_gen import (
+    AttentionConfig,
+    TeaCacheConfig,
+    VideoSparseAttentionConfig,
+    VisualGenArgs,
+    VisualGenParams,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -82,13 +88,16 @@ def _lines(info, prefix):
 class _Pipeline(torch.nn.Module):
     transformer_components = ["transformer"]
 
-    def __init__(self, dtype, quant_config=None, model_configs=None):
+    def __init__(self, dtype, quant_config=None, model_configs=None, attention=None):
         super().__init__()
         self.transformer = torch.nn.Linear(2, 2).to(dtype)
         self.denoise_progress = None
-        # The loaded configs: the quantization the server config and the checkpoint resolve to.
+        # The loaded configs: the quantization and attention the server config, the checkpoint
+        # and the pipeline resolve to.
         self.pipeline_config = SimpleNamespace(
-            quant_config=quant_config or QuantConfig(), model_configs=model_configs or {}
+            quant_config=quant_config or QuantConfig(),
+            model_configs=model_configs or {},
+            attention=attention or AttentionConfig(),
         )
 
 
@@ -106,8 +115,9 @@ def test_engine_line_records_the_loaded_dtypes_and_resolved_settings():
         parallel_config={"ulysses_size": 4},
         cuda_graph_config={"enable": False},
     )
+    pipeline = _Pipeline(torch.bfloat16, attention=args.attention_config)
     with patch.object(executor_module.logger, "info") as info:
-        _executor(args, _Pipeline(torch.bfloat16))._log_engine()
+        _executor(args, pipeline)._log_engine()
     [engine] = _lines(info, "visual_gen_engine: ")
     assert engine["schema_version"] == 1
     assert engine["dit_dtypes"] == ["bfloat16"]
@@ -120,6 +130,22 @@ def test_engine_line_records_the_loaded_dtypes_and_resolved_settings():
         for key in ("quant_attention", "sparse_attention", "step_cache", "lora", "cpu_offload")
     )
     assert engine["cuda_graphs"] is False
+
+
+def test_engine_line_shows_the_attention_the_pipeline_resolved_at_load():
+    # The server config keeps the default attention; the pipeline resolves TRTLLM with video
+    # sparse attention when it loads, as FastH3 does.
+    loaded = AttentionConfig(
+        backend="TRTLLM", sparse_attention_config=VideoSparseAttentionConfig(vsa_sparsity=0.8)
+    )
+    args = VisualGenArgs()
+    with patch.object(executor_module.logger, "info") as info:
+        _executor(args, _Pipeline(torch.bfloat16, attention=loaded))._log_engine()
+    [engine] = _lines(info, "visual_gen_engine: ")
+    assert args.attention_config.backend != "TRTLLM"
+    assert engine["attention_backend"] == "TRTLLM"
+    assert engine["sparse_attention"] is True
+    assert engine["quant_attention"] is False
 
 
 def test_engine_line_shows_the_quantization_a_checkpoint_declares():
