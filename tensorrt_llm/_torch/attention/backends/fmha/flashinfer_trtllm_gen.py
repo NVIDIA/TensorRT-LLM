@@ -319,10 +319,9 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
         (torch.float8_e4m3fn, DataType.FP8, torch.bfloat16),
         (torch.bfloat16, DataType.FP8, torch.bfloat16),
         (torch.float16, DataType.FP8, torch.float16),
-        # e4m3:nvfp4:*
+        # FlashInfer ships NVFP4 decode kernels with FP8 output only.
+        # The native TRTLLM-Gen backend handles BF16 output.
         (torch.float8_e4m3fn, DataType.NVFP4, torch.float8_e4m3fn),
-        (torch.float8_e4m3fn, DataType.NVFP4, torch.float16),
-        (torch.float8_e4m3fn, DataType.NVFP4, torch.bfloat16),
     }
 
     # 96 is excluded because trtllm-gen does not ship context kernels for it.

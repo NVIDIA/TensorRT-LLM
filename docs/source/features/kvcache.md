@@ -74,6 +74,8 @@ The following example shows the quantization fields for two Qwen3 layers.
 Each layer uses the same format for keys and values. Other layers keep the model dtype.
 KV cache manager V2 allocates each layer's data and NVFP4 block scales at their native sizes.
 The recipe leaves weight quantization unchanged. Each NVFP4 layer needs a QKV projection that supplies KV scales.
+For NVFP4 KV with an unquantized attention output, use BF16 and the default 32 tokens per block.
+The PyTorch backend uses unit FP8 KV scales.
 
 For Nemotron-H, use attention names such as `backbone.layers.5.mixer` from the checkpoint.
 Keep the original layer numbers. Recurrent layers retain their own state layout.
