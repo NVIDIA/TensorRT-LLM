@@ -550,18 +550,15 @@ class FlashinferCutedslNvfp4Impl(CuteDslB12xFusedMoEBase, TrtllmCutlassNvfp4Impl
             # rejected at the kernel epilogue with "Invalid output type Byte").
             # ``ConfigurableMoE.forward`` always fills ``output_dtype``, so this
             # only narrows the type for anything driving ``run_moe`` without it.
-            _HIGH_PRECISION = {torch.float16, torch.bfloat16, torch.float32}
-            cutlass_output_dtype = ctx.output_dtype
-            if cutlass_output_dtype is None:
+            if ctx.output_dtype is None:
+                high_precision = (torch.float16, torch.bfloat16, torch.float32)
                 cutlass_output_dtype = (
                     ctx.x.dtype
-                    if isinstance(ctx.x, torch.Tensor) and ctx.x.dtype in _HIGH_PRECISION
+                    if isinstance(ctx.x, torch.Tensor) and ctx.x.dtype in high_precision
                     else torch.bfloat16
                 )
-            return super().run_moe(
-                replace(ctx, output_dtype=cutlass_output_dtype),
-                workspace=workspace,
-            )
+                ctx = replace(ctx, output_dtype=cutlass_output_dtype)
+            return super().run_moe(ctx, workspace=workspace)
         del workspace  # The b12x wrapper allocates its own intermediates.
         return self._run_b12x_decode(ctx)
 
