@@ -1170,7 +1170,15 @@ class Glm5NextVLM(MultimodalModelMixin, PreTrainedModel):
         pretrained_config: Any,
         attn_backend: str = "TRTLLM",
     ) -> Optional[type]:
-        """Return the text decoder's attention backend class."""
+        """Forward the workspace attention backend lookup to the text decoder.
+
+        Args:
+            pretrained_config: Loaded checkpoint configuration.
+            attn_backend: Configured attention backend name.
+
+        Returns:
+            The backend class that the text decoder's layers build, or ``None``.
+        """
         return Glm5NextForCausalLM.get_attention_backend_cls(pretrained_config, attn_backend)
 
     @property

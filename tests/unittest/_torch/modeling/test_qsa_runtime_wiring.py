@@ -297,6 +297,22 @@ def test_qsa_rejects_non_hybrid_models(use_v2: bool) -> None:
         )
 
 
+def test_qsa_rejects_zero_recurrent_layer_hybrid_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.pyexecutor import _util
+
+    monkeypatch.setattr(_util, "declares_recurrent_state", lambda config: True)
+    model_config = SimpleNamespace(
+        pretrained_config=SimpleNamespace(architectures=["Qwen4ExpForCausalLM"]),
+        sparse_attention_config=QSASparseAttentionConfig(),
+        get_num_mamba_layers=lambda: 0,
+        mapping=None,
+        spec_config=None,
+    )
+
+    with pytest.raises(ValueError, match="at least one recurrent layer"):
+        get_kv_cache_manager_cls(model_config, KvCacheConfig(use_kv_cache_manager_v2=True))
+
+
 @pytest.mark.parametrize(
     "sparse_config",
     [None, QSASparseAttentionConfig(), SkipSoftmaxAttentionConfig(threshold_scale_factor=1.0)],

@@ -724,14 +724,20 @@ def test_kv_cache_reserve_covers_every_planned_call(capacities, fp8):
         assert max(_call_costs(backend, calls)) * 4 <= reserve
 
 
-def test_kv_cache_sizing_reserves_the_context_score_bound():
+def test_kv_cache_sizing_reserves_the_context_score_bound() -> None:
     from tensorrt_llm._torch.pyexecutor._util import get_attention_workspace_fixed_bytes
 
     capacities = dict(
         max_batch_size=64, max_num_tokens=16384, max_seq_len=131072, enable_cuda_graph=True
     )
 
-    def reserve(architecture, model_type, *, attn_backend="TRTLLM", modeling_v2_target=None):
+    def reserve(
+        architecture: str,
+        model_type: str,
+        *,
+        attn_backend: str = "TRTLLM",
+        modeling_v2_target: type | None = None,
+    ) -> int:
         config = SimpleNamespace(
             attn_backend=attn_backend,
             sparse_attention_config=None,
@@ -751,12 +757,16 @@ def test_kv_cache_sizing_reserves_the_context_score_bound():
 
     class _CustomBackend:
         @classmethod
-        def runtime_workspace_fixed_bytes(cls, model_config, mapping, **kwargs):
+        def runtime_workspace_fixed_bytes(
+            cls, model_config: object, mapping: object, **kwargs: object
+        ) -> int:
             return 12345
 
     class _CustomTarget:
         @staticmethod
-        def get_attention_backend_cls(pretrained_config, attn_backend="TRTLLM"):
+        def get_attention_backend_cls(
+            pretrained_config: object, attn_backend: str = "TRTLLM"
+        ) -> type:
             return _CustomBackend
 
     assert reserve("LlamaForCausalLM", "llama", modeling_v2_target=_CustomTarget) == 12345

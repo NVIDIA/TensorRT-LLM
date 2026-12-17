@@ -501,131 +501,249 @@ def test_skip_softmax_model_selects_its_dense_kv_cache_manager(
     )
 
 
-def test_resolve_sparse_attn_kv_cache_manager_hybrid_and_non_hybrid() -> None:
-    """Sparse-manager resolution keys off manager recurrent support and registry policy."""
+@pytest.mark.parametrize(
+    ("config_cls", "use_v2", "hybrid_manager_name", "model_declares_manager", "expected_name"),
+    [
+        ("SkipSoftmaxAttentionConfig", True, None, False, "KVCacheManagerV2"),
+        ("SkipSoftmaxAttentionConfig", False, None, False, "KVCacheManager"),
+        (
+            "SkipSoftmaxAttentionConfig",
+            True,
+            "KimiK3HybridCacheManager",
+            False,
+            "KimiK3HybridCacheManager",
+        ),
+        (
+            "QSASparseAttentionConfig",
+            True,
+            "MambaHybridCacheManagerV2",
+            False,
+            "Qwen4ExpHybridCacheManager",
+        ),
+        (
+            "QSASparseAttentionConfig",
+            True,
+            "Qwen4ExpHybridCacheManager",
+            False,
+            "Qwen4ExpHybridCacheManager",
+        ),
+        ("DeepSeekSparseAttentionConfig", True, None, False, "DSACacheManagerV2"),
+        ("DeepSeekSparseAttentionConfig", False, None, False, "DSACacheManager"),
+        (
+            "DeepSeekSparseAttentionConfig",
+            True,
+            "KimiK3HybridCacheManager",
+            True,
+            "KimiK3HybridCacheManager",
+        ),
+    ],
+    ids=[
+        "skip_softmax_non_hybrid_v2",
+        "skip_softmax_non_hybrid_v1",
+        "skip_softmax_hybrid_v2",
+        "qsa_hybrid_base_v2",
+        "qsa_hybrid_qwen4_v2",
+        "dsa_non_hybrid_v2",
+        "dsa_non_hybrid_v1",
+        "dsa_hybrid_declared_v2",
+    ],
+)
+def test_resolve_sparse_attn_kv_cache_manager_valid_routes(
+    config_cls: str,
+    use_v2: bool,
+    hybrid_manager_name: str | None,
+    model_declares_manager: bool,
+    expected_name: str,
+) -> None:
+    """Resolve sparse KV cache managers for valid non-hybrid and hybrid combinations."""
     from tensorrt_llm._torch.attention.backends.sparse import resolve_sparse_attn_kv_cache_manager
     from tensorrt_llm._torch.attention.backends.sparse.dsa import DSACacheManager, DSACacheManagerV2
     from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KimiK3HybridCacheManager
     from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import Qwen4ExpHybridCacheManager
-    from tensorrt_llm._torch.pyexecutor._util import get_kv_cache_manager_cls
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
     from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
         MambaHybridCacheManagerV2,
     )
     from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
-    from tensorrt_llm.llmapi.llm_args import (
-        CSA2SparseAttentionConfig,
-        DeepSeekSparseAttentionConfig,
-        DeepSeekV4SparseAttentionConfig,
-        KvCacheConfig,
-        MiniMaxM3SparseAttentionConfig,
-        QSASparseAttentionConfig,
-        RocketSparseAttentionConfig,
-        SkipSoftmaxAttentionConfig,
-    )
+    from tensorrt_llm.llmapi import llm_args
 
-    qsa = QSASparseAttentionConfig()
-    dsa = DeepSeekSparseAttentionConfig()
-    skip_softmax = SkipSoftmaxAttentionConfig()
+    managers: dict[str, type] = {
+        "KVCacheManager": KVCacheManager,
+        "KVCacheManagerV2": KVCacheManagerV2,
+        "MambaHybridCacheManagerV2": MambaHybridCacheManagerV2,
+        "KimiK3HybridCacheManager": KimiK3HybridCacheManager,
+        "Qwen4ExpHybridCacheManager": Qwen4ExpHybridCacheManager,
+        "DSACacheManager": DSACacheManager,
+        "DSACacheManagerV2": DSACacheManagerV2,
+    }
+    sparse_cfg = getattr(llm_args, config_cls)()
+    hybrid_cls = managers[hybrid_manager_name] if hybrid_manager_name is not None else None
 
-    # Algorithms keeping the dense KV cache preserve the dense or hybrid manager on V1 and V2.
-    assert (
-        resolve_sparse_attn_kv_cache_manager(skip_softmax, use_kv_cache_manager_v2=True)
-        is KVCacheManagerV2
+    resolved = resolve_sparse_attn_kv_cache_manager(
+        sparse_cfg,
+        use_kv_cache_manager_v2=use_v2,
+        hybrid_manager_cls=hybrid_cls,
+        model_declares_manager=model_declares_manager,
     )
-    assert (
-        resolve_sparse_attn_kv_cache_manager(skip_softmax, use_kv_cache_manager_v2=False)
-        is KVCacheManager
-    )
-    for use_v2 in (True, False):
-        assert (
-            resolve_sparse_attn_kv_cache_manager(
-                skip_softmax,
-                use_kv_cache_manager_v2=use_v2,
-                hybrid_manager_cls=KimiK3HybridCacheManager,
-            )
-            is KimiK3HybridCacheManager
-        )
+    assert resolved is managers[expected_name]
 
-    # QSA manager keeps recurrent state: hybrid V2 returns it; V1 and non-hybrid are rejected.
-    assert (
+
+@pytest.mark.parametrize(
+    ("config_cls", "use_v2", "hybrid_manager_name", "model_declares_manager", "error_pattern"),
+    [
+        (
+            "SkipSoftmaxAttentionConfig",
+            False,
+            "KimiK3HybridCacheManager",
+            False,
+            "resolve hybrid V1 managers through get_kv_cache_manager_cls",
+        ),
+        (
+            "QSASparseAttentionConfig",
+            False,
+            "MambaHybridCacheManagerV2",
+            False,
+            "QSA with hybrid .* requires use_kv_cache_manager_v2=True",
+        ),
+        (
+            "QSASparseAttentionConfig",
+            True,
+            None,
+            False,
+            "QSA sparse attention requires a hybrid .* at least one recurrent layer",
+        ),
+        (
+            "QSASparseAttentionConfig",
+            False,
+            None,
+            False,
+            "QSA sparse attention requires a hybrid .* at least one recurrent layer",
+        ),
+        (
+            "QSASparseAttentionConfig",
+            True,
+            "KimiK3HybridCacheManager",
+            False,
+            "requires Qwen4ExpHybridCacheManager, which is incompatible with KimiK3HybridCacheManager",
+        ),
+        (
+            "DeepSeekSparseAttentionConfig",
+            False,
+            "KimiK3HybridCacheManager",
+            True,
+            "DSA with hybrid .* requires use_kv_cache_manager_v2=True",
+        ),
+        (
+            "DeepSeekSparseAttentionConfig",
+            True,
+            "KimiK3HybridCacheManager",
+            False,
+            "'dsa' is not supported with hybrid",
+        ),
+        (
+            "CSA2SparseAttentionConfig",
+            True,
+            "KimiK3HybridCacheManager",
+            False,
+            "'csa2' is not supported with hybrid",
+        ),
+        (
+            "CSA2SparseAttentionConfig",
+            True,
+            "KimiK3HybridCacheManager",
+            True,
+            "'csa2' is not supported with hybrid",
+        ),
+        (
+            "RocketSparseAttentionConfig",
+            True,
+            "KimiK3HybridCacheManager",
+            False,
+            "'rocket' is not supported with hybrid",
+        ),
+        (
+            "RocketSparseAttentionConfig",
+            True,
+            "KimiK3HybridCacheManager",
+            True,
+            "'rocket' is not supported with hybrid",
+        ),
+        (
+            "DeepSeekV4SparseAttentionConfig",
+            True,
+            "KimiK3HybridCacheManager",
+            False,
+            "'deepseek_v4' is not supported with hybrid",
+        ),
+        (
+            "DeepSeekV4SparseAttentionConfig",
+            True,
+            "KimiK3HybridCacheManager",
+            True,
+            "'deepseek_v4' is not supported with hybrid",
+        ),
+        (
+            "MiniMaxM3SparseAttentionConfig",
+            True,
+            "KimiK3HybridCacheManager",
+            False,
+            "'minimax_m3' is not supported with hybrid",
+        ),
+        (
+            "MiniMaxM3SparseAttentionConfig",
+            True,
+            "KimiK3HybridCacheManager",
+            True,
+            "'minimax_m3' is not supported with hybrid",
+        ),
+    ],
+    ids=[
+        "skip_softmax_hybrid_v1",
+        "qsa_hybrid_v1",
+        "qsa_non_hybrid_v2",
+        "qsa_non_hybrid_v1",
+        "qsa_incompatible_family",
+        "dsa_hybrid_v1",
+        "dsa_hybrid_undeclared",
+        "csa2_hybrid_undeclared",
+        "csa2_hybrid_declared",
+        "rocket_hybrid_undeclared",
+        "rocket_hybrid_declared",
+        "deepseek_v4_hybrid_undeclared",
+        "deepseek_v4_hybrid_declared",
+        "minimax_m3_hybrid_undeclared",
+        "minimax_m3_hybrid_declared",
+    ],
+)
+def test_resolve_sparse_attn_kv_cache_manager_rejects_invalid_routes(
+    config_cls: str,
+    use_v2: bool,
+    hybrid_manager_name: str | None,
+    model_declares_manager: bool,
+    error_pattern: str,
+) -> None:
+    """Reject unsupported sparse and hybrid KV cache manager combinations."""
+    from tensorrt_llm._torch.attention.backends.sparse import resolve_sparse_attn_kv_cache_manager
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KimiK3HybridCacheManager
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
+        MambaHybridCacheManagerV2,
+    )
+    from tensorrt_llm.llmapi import llm_args
+
+    managers: dict[str, type] = {
+        "MambaHybridCacheManagerV2": MambaHybridCacheManagerV2,
+        "KimiK3HybridCacheManager": KimiK3HybridCacheManager,
+    }
+    sparse_cfg = getattr(llm_args, config_cls)()
+    hybrid_cls = managers[hybrid_manager_name] if hybrid_manager_name is not None else None
+
+    with pytest.raises(ValueError, match=error_pattern):
         resolve_sparse_attn_kv_cache_manager(
-            qsa, use_kv_cache_manager_v2=True, hybrid_manager_cls=MambaHybridCacheManagerV2
+            sparse_cfg,
+            use_kv_cache_manager_v2=use_v2,
+            hybrid_manager_cls=hybrid_cls,
+            model_declares_manager=model_declares_manager,
         )
-        is Qwen4ExpHybridCacheManager
-    )
-    with pytest.raises(
-        ValueError, match="QSA with hybrid .* requires use_kv_cache_manager_v2=True"
-    ):
-        resolve_sparse_attn_kv_cache_manager(
-            qsa, use_kv_cache_manager_v2=False, hybrid_manager_cls=MambaHybridCacheManagerV2
-        )
-    for use_v2 in (True, False):
-        with pytest.raises(ValueError, match="QSA sparse attention currently requires a hybrid"):
-            resolve_sparse_attn_kv_cache_manager(qsa, use_kv_cache_manager_v2=use_v2)
-
-    # Degenerate 0-mamba-layer hybrid routes through non-hybrid sparse resolution and rejects QSA.
-    zero_mamba = SimpleNamespace(
-        pretrained_config=SimpleNamespace(architectures=["Qwen4ExpForCausalLM"]),
-        sparse_attention_config=qsa,
-        get_num_mamba_layers=lambda: 0,
-        mapping=None,
-        spec_config=None,
-    )
-    with patch("tensorrt_llm._torch.pyexecutor._util.declares_recurrent_state", return_value=True):
-        with pytest.raises(ValueError, match="QSA sparse attention currently requires a hybrid"):
-            get_kv_cache_manager_cls(zero_mamba, KvCacheConfig(use_kv_cache_manager_v2=True))
-
-    # DSA works on non-hybrid V1/V2, and on hybrid V2 only when the model declares its subclass.
-    assert (
-        resolve_sparse_attn_kv_cache_manager(dsa, use_kv_cache_manager_v2=True) is DSACacheManagerV2
-    )
-    assert (
-        resolve_sparse_attn_kv_cache_manager(dsa, use_kv_cache_manager_v2=False) is DSACacheManager
-    )
-    assert (
-        resolve_sparse_attn_kv_cache_manager(
-            dsa,
-            use_kv_cache_manager_v2=True,
-            hybrid_manager_cls=KimiK3HybridCacheManager,
-            model_declares_manager=True,
-        )
-        is KimiK3HybridCacheManager
-    )
-    with pytest.raises(
-        ValueError, match="DSA with hybrid .* requires use_kv_cache_manager_v2=True"
-    ):
-        resolve_sparse_attn_kv_cache_manager(
-            dsa,
-            use_kv_cache_manager_v2=False,
-            hybrid_manager_cls=KimiK3HybridCacheManager,
-            model_declares_manager=True,
-        )
-    with pytest.raises(ValueError, match="'dsa' is not supported with hybrid"):
-        resolve_sparse_attn_kv_cache_manager(
-            dsa,
-            use_kv_cache_manager_v2=True,
-            hybrid_manager_cls=KimiK3HybridCacheManager,
-            model_declares_manager=False,
-        )
-
-    # Other sparse KV managers stay rejected on hybrid models even with model_declares_manager.
-    for sparse_cfg in (
-        CSA2SparseAttentionConfig(),
-        RocketSparseAttentionConfig(),
-        DeepSeekV4SparseAttentionConfig(),
-        MiniMaxM3SparseAttentionConfig(),
-    ):
-        for model_declares_manager in (False, True):
-            with pytest.raises(
-                ValueError, match=f"{sparse_cfg.algorithm!r} is not supported with hybrid"
-            ):
-                resolve_sparse_attn_kv_cache_manager(
-                    sparse_cfg,
-                    use_kv_cache_manager_v2=True,
-                    hybrid_manager_cls=KimiK3HybridCacheManager,
-                    model_declares_manager=model_declares_manager,
-                )
 
 
 @pytest.mark.parametrize("backend_name", ["FLASHINFER", "unknown"])

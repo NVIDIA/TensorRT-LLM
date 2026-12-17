@@ -163,14 +163,18 @@ def _validate_and_adjust_mamba_snapshot_config(
             "the model configuration.")
 
     has_periodic_snapshots = state_config.periodic_snapshot_interval > 0
+    has_branch_snapshots = (
+        kv_cache_config.block_reuse_config.enable_branch_snapshot
+        and kv_cache_config.use_kv_cache_manager_v2 is True)
     if (kv_cache_config.enable_block_reuse and not has_periodic_snapshots
-            and not has_additional_snapshots):
+            and not has_additional_snapshots and not has_branch_snapshots):
         logger.warning(
             "Disabling KV cache block reuse for the hybrid Mamba model "
             "because no Mamba state snapshot policy is configured. Set "
             "kv_cache_config.mamba_state_config.periodic_snapshot_interval "
-            "to a positive value or provide additional snapshot offsets to "
-            "enable block reuse.")
+            "to a positive value, provide additional snapshot offsets, or "
+            "enable kv_cache_config.block_reuse_config.enable_branch_snapshot "
+            "to enable block reuse.")
         kv_cache_config.enable_block_reuse = False
 
 

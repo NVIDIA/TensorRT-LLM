@@ -77,28 +77,35 @@ def resolve_sparse_attn_kv_cache_manager(
 
     Args:
         sparse_attention_config: Sparse attention configuration selecting the
-            algorithm and whether it keeps the dense KV cache layout.
+            algorithm and KV cache layout.
         use_kv_cache_manager_v2: Whether KV cache manager V2 is active.
-        hybrid_manager_cls: Model-declared V2 recurrent KV cache manager class
-            for a hybrid model, or ``None`` for non-hybrid models.
+        hybrid_manager_cls: Model-declared V2 recurrent manager class for a
+            hybrid model, or ``None`` for non-hybrid models.
         model_declares_manager: Whether the model provides its own
-            ``RuntimeHooks.kv_cache_manager_cls`` subclass for algorithms that
-            accept one on hybrid models (such as DSA).
+            ``RuntimeHooks.kv_cache_manager_cls`` subclass for DSA.
 
     Returns:
-        The KV cache manager class to instantiate for the model.
+        The KV cache manager class to instantiate.
 
     Raises:
-        ValueError: If the algorithm is unknown, if a recurrent-only sparse
-            algorithm is requested on a non-hybrid model, if an unsupported
-            sparse algorithm is combined with a hybrid model, or if a hybrid
-            sparse route requires ``use_kv_cache_manager_v2=True``.
+        ValueError: When the algorithm is unknown.
+        ValueError: When a dense-KV algorithm requests a hybrid V1 manager.
+        ValueError: When a recurrent sparse algorithm has no hybrid model.
+        ValueError: When a sparse algorithm does not match the hybrid manager.
+        ValueError: When a hybrid sparse route sets
+            ``use_kv_cache_manager_v2=False``.
     """
-    if (
-        getattr(sparse_attention_config, "uses_dense_kv_cache", False)
-        and hybrid_manager_cls is not None
-    ):
-        return hybrid_manager_cls
+    if getattr(sparse_attention_config, "uses_dense_kv_cache", False):
+        if hybrid_manager_cls is not None:
+            if not use_kv_cache_manager_v2:
+                raise ValueError(
+                    f"{sparse_attention_config.algorithm.upper()} keeps the dense KV "
+                    "cache; resolve hybrid V1 managers through get_kv_cache_manager_cls."
+                )
+            return hybrid_manager_cls
+        return get_sparse_attn_kv_cache_manager(
+            sparse_attention_config, use_kv_cache_manager_v2=use_kv_cache_manager_v2
+        )
 
     algorithm = sparse_attention_config.algorithm
     v2_manager_cls = get_sparse_attn_kv_cache_manager(
@@ -109,8 +116,8 @@ def resolve_sparse_attn_kv_cache_manager(
     if hybrid_manager_cls is None:
         if keeps_recurrent:
             raise ValueError(
-                f"{algorithm.upper()} sparse attention currently requires "
-                "a hybrid Mamba / linear-attention model."
+                f"{algorithm.upper()} sparse attention requires a hybrid "
+                "Mamba / linear-attention model with at least one recurrent layer."
             )
         if use_kv_cache_manager_v2:
             return v2_manager_cls
@@ -119,6 +126,12 @@ def resolve_sparse_attn_kv_cache_manager(
         )
 
     if keeps_recurrent:
+        if not issubclass(v2_manager_cls, hybrid_manager_cls):
+            raise ValueError(
+                f"Sparse attention algorithm {algorithm!r} requires "
+                f"{v2_manager_cls.__name__}, which is incompatible with "
+                f"{hybrid_manager_cls.__name__}."
+            )
         resolved_cls = v2_manager_cls
     elif model_declares_manager and algorithm in _MODEL_DECLARED_HYBRID_SPARSE_ALGORITHMS:
         resolved_cls = hybrid_manager_cls

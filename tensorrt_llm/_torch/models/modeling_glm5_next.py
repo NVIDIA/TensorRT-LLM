@@ -646,12 +646,21 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
         pretrained_config: Any,
         attn_backend: str = "TRTLLM",
     ) -> type | None:
-        """Return the glm_kpool backend constructed directly by GLM-5.3-Flash sparse-MLA layers."""
+        """Resolve the glm_kpool backend that GLM-5.3-Flash sparse-MLA layers build.
+
+        Args:
+            pretrained_config: Loaded checkpoint configuration.
+            attn_backend: Configured attention backend name.
+
+        Returns:
+            The backend class resolved from the sparse registry for ``TRTLLM``,
+            or ``None`` for other backends.
+        """
         if (attn_backend or "").upper() != "TRTLLM":
             return None
-        from ..attention.backends.sparse.glm_kpool import GlmKpoolSparseAttention
+        from ..attention.backends.utils import get_attention_backend
 
-        return GlmKpoolSparseAttention
+        return get_attention_backend("TRTLLM", sparse_params=GlmKpoolSparseParams())
 
     # -- whole-model materialization --------------------------------------
 

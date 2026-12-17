@@ -7214,6 +7214,15 @@ class TestMambaSnapshotConfigResolution:
             (
                 KvCacheConfig(
                     block_reuse_config=BlockReuseConfig(
+                        enable_branch_snapshot=True),
+                    use_kv_cache_manager_v2=True,
+                ),
+                True,
+                False,
+            ),
+            (
+                KvCacheConfig(
+                    block_reuse_config=BlockReuseConfig(
                         policy="per_conversation"),
                     mamba_state_config=MambaStateConfig(
                         periodic_snapshot_interval=64),
@@ -7223,7 +7232,13 @@ class TestMambaSnapshotConfigResolution:
                 True,
             ),
         ],
-        ids=["none", "periodic", "fixed", "per-conversation-no-fixed"],
+        ids=[
+            "none",
+            "periodic",
+            "fixed",
+            "branch-snapshot",
+            "per-conversation-no-fixed",
+        ],
     )
     def test_hybrid_snapshot_policy_controls_block_reuse(
         self,
@@ -7269,9 +7284,22 @@ class TestMambaSnapshotConfigResolution:
                 match="use_kv_cache_manager_v2=True after resolving"):
             self._load_config(monkeypatch, args, "Qwen3NextForCausalLM")
 
+    @pytest.mark.parametrize(
+        "kv_cache_config",
+        [
+            KvCacheConfig(),
+            KvCacheConfig(
+                mamba_state_config=MambaStateConfig(
+                    additional_snapshot_offsets_from_end=[0]),
+                use_kv_cache_manager_v2="auto",
+            ),
+        ],
+        ids=["default", "v1-auto-with-mamba-offsets"],
+    )
     def test_non_hybrid_without_snapshot_policy_preserves_block_reuse(
-            self, monkeypatch):
-        args = TorchLlmArgs(model="/tmp/dummy_model")
+            self, monkeypatch, kv_cache_config):
+        args = TorchLlmArgs(model="/tmp/dummy_model",
+                            kv_cache_config=kv_cache_config)
         self._capture_warnings(monkeypatch)
 
         self._load_config(monkeypatch, args, "LlamaForCausalLM")

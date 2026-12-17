@@ -55,8 +55,7 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization import QuantAlgo
 from tensorrt_llm.runtime.kv_cache_manager_v2 import ReusePolicy
 
-from ..attention.backends import (  # noqa: F401
-    get_sparse_attn_kv_cache_manager, resolve_sparse_attn_kv_cache_manager)
+from ..attention.backends import resolve_sparse_attn_kv_cache_manager
 from ..attention.backends.interface import AttentionRuntimeFeatures
 from ..attention.backends.sparse.params import \
     get_indexer_mqa_logits_workspace_bytes
@@ -73,11 +72,12 @@ from ..model_config import ModelConfig, _get_kv_cache_layer_specs
 from ..models.modeling_multimodal_mixin import (MultimodalModelMixin,
                                                 _active_encoder_layout,
                                                 _run_encoder_on_replica)
-from ..models.modeling_utils import (declares_recurrent_state,
+from ..models.modeling_utils import (_resolve_target_or_model_hook,
+                                     declares_recurrent_state,
                                      get_model_config_recurrent_state_spec,
                                      resolve_attention_backend_cls,
-                                     resolve_model_class,
-                                     resolve_recurrent_kv_cache_manager_cls)
+                                     resolve_recurrent_kv_cache_manager_cls,
+                                     resolve_requires_kv_cache_manager_v2)
 from ..modules.dwdp.dense.manager import DenseDwdpManager
 from ..nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
 from ..speculative import (draft_prompt_lookahead, get_draft_block_width,
@@ -353,9 +353,10 @@ def get_kv_cache_manager_cls(
 
     For hybrid mamba models the choice between
     ``MambaHybridCacheManagerV2`` and compatibility managers is made here.
-    The V2 class is the one the model class declares for its recurrent
-    family. Callers that don't care about disagg can omit ``is_disagg`` and
-    get the unified-pool default.
+    The V2 class comes from ``modeling_v2_target``, the registered model class,
+    or the Modeling V2 routing registry, with sparse-hybrid routes resolved
+    through ``resolve_sparse_attn_kv_cache_manager``. Callers that don't care
+    about disagg can omit ``is_disagg`` and get the unified-pool default.
 
     Model loading resolves ``use_kv_cache_manager_v2="auto"`` to V2 for
     supported hybrid Mamba models. An explicit ``False`` selects a
@@ -375,24 +376,27 @@ def get_kv_cache_manager_cls(
         if (model_config.get_num_mamba_layers() == 0
                 and not declares_recurrent_state(model_config)):
             architectures = getattr(config, 'architectures', None)
+            _, declaring_cls, _ = _resolve_target_or_model_hook(
+                model_config, 'get_recurrent_kv_cache_manager_cls')
+            if declaring_cls is None:
+                raise ValueError(
+                    f"{family_cls.__name__} is declared for this config "
+                    f"(architectures={architectures!r}), but no recurrent "
+                    "state is declared. Declare it with "
+                    "@recurrent_state_specs beside "
+                    "@recurrent_kv_cache_managers.")
             raise ValueError(
-                f"{family_cls.__name__} is declared for this hybrid Mamba / "
-                "linear-attention config, but its model class declares no "
-                f"recurrent state (architectures={architectures!r}). A model "
-                "class declares it with get_recurrent_state_spec.")
+                f"{family_cls.__name__} is declared by "
+                f"{declaring_cls.__name__} for this hybrid Mamba / "
+                f"linear-attention config, but {declaring_cls.__name__} "
+                f"declares no recurrent state (architectures={architectures!r}). "
+                "A model class declares it with get_recurrent_state_spec.")
     elif declares_recurrent_state(model_config):
         architectures = getattr(config, 'architectures', None)
-        target = getattr(model_config, 'modeling_v2_target', None)
-        declaring_cls = None
-        if isinstance(target, type):
-            target_get_spec = getattr(target, 'get_recurrent_state_spec', None)
-            if (target_get_spec is not None and target_get_spec(
-                    config,
-                    quant_config=getattr(model_config, 'quant_config', None))
-                    is not None):
-                declaring_cls = target
-        if declaring_cls is None:
-            declaring_cls = resolve_model_class(config)
+        _, declaring_cls, _ = _resolve_target_or_model_hook(
+            model_config,
+            'get_recurrent_state_spec',
+            quant_config=getattr(model_config, 'quant_config', None))
         if declaring_cls is None:
             raise ValueError(
                 "Recurrent state is declared for this config "
@@ -445,16 +449,20 @@ def get_kv_cache_manager_cls(
         # Degenerate case: model is flagged as hybrid but the config has zero
         # mamba layers. Fall through to the standard non-hybrid routes.
         if model_config.get_num_mamba_layers() == 0:
+            if uses_sparse_kv_cache_manager:
+                non_hybrid_cls = resolve_sparse_attn_kv_cache_manager(
+                    sparse_attn_config, use_kv_cache_manager_v2=use_v2)
+                logger.info("Hybrid linear model has 0 mamba layers; using "
+                            "KV cache manager without mamba caching")
+                return non_hybrid_cls
             logger.info("Hybrid linear model has 0 mamba layers; using "
                         "KV cache manager without mamba caching")
-            if uses_sparse_kv_cache_manager:
-                return resolve_sparse_attn_kv_cache_manager(
-                    sparse_attn_config, use_kv_cache_manager_v2=use_v2)
             return _non_hybrid_kv_cache_manager_cls(model_config,
                                                     kv_cache_config)
 
+        manager_cls = family_cls
         if uses_sparse_kv_cache_manager:
-            family_cls = resolve_sparse_attn_kv_cache_manager(
+            manager_cls = resolve_sparse_attn_kv_cache_manager(
                 sparse_attn_config,
                 use_kv_cache_manager_v2=use_v2,
                 hybrid_manager_cls=family_cls,
@@ -479,15 +487,12 @@ def get_kv_cache_manager_cls(
                              "linear-attention models requires "
                              "kv_cache_config.use_kv_cache_manager_v2=True.")
 
-        model_cls = resolve_model_class(config)
-        get_requires_v2 = getattr(model_cls, "requires_kv_cache_manager_v2",
-                                  None)
-        if (model_cls is None
-                or (get_requires_v2 is not None and get_requires_v2(config))):
-            # A family declared only through Modeling V2 has no V1 model.
+        requires_v2, v2_owner_cls = resolve_requires_kv_cache_manager_v2(
+            model_config)
+        if requires_v2:
             # Reject settings that would select a non-V2 manager.
-            model_name = (model_cls.__name__
-                          if model_cls is not None else family_cls.__name__)
+            model_name = (v2_owner_cls.__name__
+                          if v2_owner_cls is not None else family_cls.__name__)
             if use_py_mamba_cache_manager() or os.environ.get(
                     'TLLM_MAMBA_MANAGER_PREFERENCE'):
                 raise ValueError(
@@ -504,7 +509,7 @@ def get_kv_cache_manager_cls(
                     "to True.")
             # V2-only families also enforce the shared hybrid cache constraints.
             _validate_v2_mamba_block_reuse_without_rebalance(kv_cache_config)
-            return family_cls
+            return manager_cls
 
         # Helix x speculation bookkeeping (per-token verify groups on the
         # superblock ledger, py_helix_decode_group_index advancement) exists
@@ -630,7 +635,7 @@ def get_kv_cache_manager_cls(
             return CppMambaHybridCacheManager
 
         _validate_v2_mamba_block_reuse_without_rebalance(kv_cache_config)
-        return family_cls
+        return manager_cls
     elif uses_sparse_kv_cache_manager:
         return resolve_sparse_attn_kv_cache_manager(
             sparse_attn_config, use_kv_cache_manager_v2=use_v2)

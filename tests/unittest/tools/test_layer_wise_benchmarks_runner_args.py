@@ -155,7 +155,9 @@ def test_balanced_routing_routes_logits_routed_backends_on_the_host():
     assert backend._requires_separated_routing() is False
 
 
-def test_create_kv_cache_manager_excludes_declared_recurrent_mla_from_pure_mla(monkeypatch):
+def test_create_kv_cache_manager_excludes_declared_recurrent_mla_from_pure_mla(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Pure-MLA selection excludes any recurrent MLA model via declares_recurrent_state."""
     from types import SimpleNamespace
 
@@ -165,16 +167,16 @@ def test_create_kv_cache_manager_excludes_declared_recurrent_mla_from_pure_mla(m
         RecurrentStateSpec,
     )
 
-    created = []
+    created: list[tuple[tuple[object, ...], dict[str, object]]] = []
 
     class _PureMlaManager:
-        def __init__(self, *args, **kwargs):
+        def __init__(self, *args: object, **kwargs: object) -> None:
             created.append((args, kwargs))
 
-        def add_dummy_requests(self, *args, **kwargs):
+        def add_dummy_requests(self, *args: object, **kwargs: object) -> bool:
             return True
 
-    def _run_with_model_config(model_config):
+    def _run_with_model_config(model_config: SimpleNamespace) -> object:
         created.clear()
         monkeypatch.setattr(
             runner_module.ModelConfig,
@@ -200,7 +202,9 @@ def test_create_kv_cache_manager_excludes_declared_recurrent_mla_from_pure_mla(m
             vision_config="keep",
         )
 
-    def _mla_model_config(architecture, *, modeling_v2_target=None):
+    def _mla_model_config(
+        architecture: str, *, modeling_v2_target: type | None = None
+    ) -> SimpleNamespace:
         pretrained = SimpleNamespace(
             architectures=[architecture],
             kv_lora_rank=32,

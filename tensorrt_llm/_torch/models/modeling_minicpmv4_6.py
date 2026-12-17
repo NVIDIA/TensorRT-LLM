@@ -918,6 +918,20 @@ class MiniCPMV4_6Model(PreTrainedModel):
         """The Mamba metadata class of the language model's recurrent layers."""
         return getattr(self.llm, "mamba_metadata_cls", None)
 
+    @classmethod
+    def get_model_defaults(cls, llm_args: Any) -> dict:
+        """Forward the hybrid Qwen3.5 text decoder's default settings.
+
+        Args:
+            llm_args: Engine configuration arguments being defaulted.
+
+        Returns:
+            Default overrides from ``Qwen3NextForCausalLM``.
+        """
+        from .modeling_qwen3_next import Qwen3NextForCausalLM
+
+        return Qwen3NextForCausalLM.get_model_defaults(llm_args)
+
     get_recurrent_state_dtype = staticmethod(resolve_text_recurrent_state_dtype)
 
     @staticmethod
