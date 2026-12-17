@@ -26,7 +26,9 @@ The engine is ``moe_bf16_engine``'s design (``moe_persistent_engine`` schedules 
   FC2 multiplies both parts on the tensor cores (the ``lo`` rows are the MMA's second half of N) and adds
   ``hi + lo / 16``.
 * **Combine.** FC2 writes each (row, pick) partial in FP32; once every CTA is done with its units (a grid counter),
-  every row is summed in a fixed order (shared expert, then picks 0..7) and rounded to BF16 once.
+  every row is summed in a fixed order (shared expert, then picks 0..7) and rounded to BF16 once. Without the
+  combine (``combine=False``) each CTA ends after its last unit and the partials are the result: the decode step's
+  fused all-reduce boundary (``ops/comm/mhc_ar_boundary.py``) sums them in that order before its push.
 
 Every result is a function of its own row only (each MMA column and each sum is computed the same way whatever the
 other rows are), the order of every sum is fixed, and the scratch (quantized rows, routing, tables are per CTA in
@@ -687,6 +689,7 @@ class MoeFp8DecodeEngine(PersistentMoeEngine):
         scaling: Float32,
         limit: Float32,
         act_scale: Float32,
+        combine: Int32,
         grid_ctas: Int32,
         stream: cuda.CUstream,
     ):
@@ -723,6 +726,7 @@ class MoeFp8DecodeEngine(PersistentMoeEngine):
             scaling,
             limit,
             act_scale,
+            combine,
         ).launch(
             grid=[grid_ctas, 1, 1],
             block=[THREADS, 1, 1],
@@ -763,6 +767,7 @@ class MoeFp8DecodeEngine(PersistentMoeEngine):
         scaling: Float32,
         limit: Float32,
         act_scale: Float32,
+        combine: Int32,
     ):
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         tidx, _, _ = cute.arch.thread_idx()
@@ -1031,20 +1036,22 @@ class MoeFp8DecodeEngine(PersistentMoeEngine):
                     m,
                     route_cnt,
                 )
-        # ---- every CTA done with its units: the combine ----
+        # ---- every CTA done with its units: the combine (or, without it, the CTA is done) ----
         cute.arch.barrier()
         gen_all = s_misc[3]
-        done_cnt = ws_addr + Int64(WS_DONE_CNT) + Int64(gen_all & Int32(1)) * 128
         if tidx == 0:
             self._stamp(ws_addr, bidx, 9)
-            _red_release_add(done_cnt, Int32(1))
-            ready = Int32(0)
-            while ready == 0:
-                if _ld_acquire_u32(done_cnt) >= gdx:
-                    ready = Int32(1)
-            self._stamp(ws_addr, bidx, 10)
-        cute.arch.barrier()
-        self.combine(tidx, bidx, gdx, m, ws_addr, out_addr)
+        if combine != Int32(0):
+            done_cnt = ws_addr + Int64(WS_DONE_CNT) + Int64(gen_all & Int32(1)) * 128
+            if tidx == 0:
+                _red_release_add(done_cnt, Int32(1))
+                ready = Int32(0)
+                while ready == 0:
+                    if _ld_acquire_u32(done_cnt) >= gdx:
+                        ready = Int32(1)
+                self._stamp(ws_addr, bidx, 10)
+            cute.arch.barrier()
+            self.combine(tidx, bidx, gdx, m, ws_addr, out_addr)
         if tidx == 0:
             self._stamp(ws_addr, bidx, 11)
         self.end_call(warp_idx, tidx, gdx, tmem_base_smem_ptr, state_addr, gen_all)
@@ -1873,13 +1880,19 @@ def fp8_decode_engine(
     ss2: torch.Tensor,
     workspace: torch.Tensor,
     out: Optional[torch.Tensor] = None,
+    combine: bool = True,
 ) -> torch.Tensor:
     """Run the engine on the current stream: BF16 ``[M, H]`` = scaling-weighted routed experts + the shared expert
     for each row of ``x`` (see the module docstring). The first call per device compiles (before any graph
     capture: see :func:`precompile`).
+
+    Without ``combine`` the kernel skips its last phase (the grid-wide wait and the sum of each row's partials) and
+    returns the partials instead: FP32 ``[M, SLOTS, H]``, a view of ``workspace`` that the next call overwrites, whose
+    row ``t`` is ``bf16(slot SHARED_SLOT + slot 0 + ... + slot TOP_K - 1)`` summed in that order (what the combine
+    computes): each CTA ends with its last unit, and the caller's next kernel adds the partials.
     """
     _check(x, logits, bias, w31, s31, w2, s2, sw31, ss31, sw2, ss2, workspace)
-    if out is None:
+    if out is None and combine:
         out = torch.empty(x.shape, dtype=torch.bfloat16, device=x.device)
     num_stages = _num_stages(x.device)
     # FP8_DECODE_ENGINE_DEBUG=1: the build with progress marks and phase stamps (its own compile key)
@@ -1897,12 +1910,13 @@ def fp8_decode_engine(
         Int64(x.data_ptr()),
         Int64(logits.data_ptr()),
         Int64(bias.data_ptr()),
-        Int64(out.data_ptr()),
+        Int64(out.data_ptr() if out is not None else 0),
         Int64(workspace.data_ptr()),
         Int32(x.shape[0]),
         Float32(scaling),
         Float32(limit),
         Float32(activation_scale(limit, scaling)),
+        Int32(1 if combine else 0),
     )
     launch(
         lambda: MoeFp8DecodeEngine(num_stages, debug),
@@ -1911,7 +1925,14 @@ def fp8_decode_engine(
         x.device,
         spare_sms=OBJECT_COLLECTIVE_SMS,
     )
-    return out
+    if combine:
+        return out
+    m = x.shape[0]
+    return (
+        workspace[WS_PART : WS_PART + m * SLOTS * HIDDEN * 4]
+        .view(torch.float32)
+        .view(m, SLOTS, HIDDEN)
+    )
 
 
 def precompile(rows: int, device: torch.device) -> None:

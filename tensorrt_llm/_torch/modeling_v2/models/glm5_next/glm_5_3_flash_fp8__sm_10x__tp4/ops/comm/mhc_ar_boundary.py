@@ -12,8 +12,9 @@ columns and loads its slice of the mixer weights before the grid-dependency wait
 partial sums go to one CTA of the cluster, which adds them in a fixed order and sends every CTA
 the row's coefficients, over distributed shared memory. Between two calls the Sinkhorn
 normalization of the stream combination can move into the second call (``comb_logits_out`` /
-``comb_logits_in``), where it runs while the all-reduce is in flight. The kernel is in
-``csrc/mhcArBoundary.cu``.
+``comb_logits_in``), where it runs while the all-reduce is in flight. After the decode MoE engine
+the partial can be the experts' FP32 partials, which the kernel adds (the engine's combine) before its
+push, so the engine ends without its own grid-wide combine. The kernel is in ``csrc/mhcArBoundary.cu``.
 """
 
 from __future__ import annotations
@@ -36,6 +37,20 @@ MULT = 4
 HIDDEN = 4096
 #: From this many rows on the mixer reads the BF16-rounded streams; below, the FP32 streams.
 ROUNDED_ROWS = 32
+#: A partial given before its last sum: FP32 ``[rows, SLOTS, 4096]``, the decode MoE engine's experts.
+SLOTS = 9
+
+
+def sum_slots(partial: torch.Tensor) -> torch.Tensor:
+    """The BF16 partial of a partial given as FP32 slots (unchanged if it is BF16 already): slot 8, then slots 0 to 7
+    added in that order in FP32, rounded once to BF16 (the decode MoE engine's combine: the shared expert, then the
+    picks)."""
+    if partial.dtype != torch.float32:
+        return partial
+    acc = partial[:, SLOTS - 1].clone()
+    for s in range(SLOTS - 1):
+        acc = acc + partial[:, s]
+    return acc.to(torch.bfloat16)
 
 
 def comb_logits(
@@ -59,11 +74,13 @@ class MhcArBoundary(OpWrapper):
     """The mHC boundary after a block whose output each of the 4 ranks holds a partial of.
 
     ``partial`` is this rank's ``[M, 4096]`` BF16 share of the block output; their sum over the group,
-    rounded to BF16 like the library's one-shot all-reduce, is the block output ``x``. ``residual``
-    ``[M, 4, 4096]`` BF16 holds the streams, ``post`` ``[M, 4]`` and ``comb`` ``[M, 4, 4]`` FP32 the
-    previous block's coefficients; ``fn``, ``scale`` and ``base`` are the next block's mixer and
-    ``norm_weight`` its input RMSNorm. ``workspace`` is the group's all-reduce workspace and ``rank``
-    this rank in it.
+    rounded to BF16 like the library's one-shot all-reduce, is the block output ``x``. A share may also be
+    given before its last sum, as the FP32 ``[M, 9, 4096]`` partials of the decode MoE engine's experts
+    (``decode_moe_engine(..., combine=False)``), which the kernel first adds as the engine's combine does
+    (``sum_slots``), bit for bit. ``residual`` ``[M, 4, 4096]`` BF16 holds the streams, ``post``
+    ``[M, 4]`` and ``comb`` ``[M, 4, 4]`` FP32 the previous block's coefficients; ``fn``, ``scale``
+    and ``base`` are the next block's mixer and ``norm_weight`` its input RMSNorm. ``workspace`` is
+    the group's all-reduce workspace and ``rank`` this rank in it.
 
     Returns ``(residual_out, post_out, comb_out, layer_input)``: the streams ``post * x + comb^T
     streams`` (BF16), the next block's ``post`` and Sinkhorn-normalized ``comb`` (FP32, ``[M, 4]`` and
@@ -147,7 +164,7 @@ class MhcArBoundary(OpWrapper):
         residual_out = torch.empty_like(residual)
         post_out = torch.empty((rows, MULT), dtype=torch.float32, device=partial.device)
         comb_out = torch.empty((rows, MULT, MULT), dtype=torch.float32, device=partial.device)
-        layer_input = torch.empty_like(partial)
+        layer_input = torch.empty((rows, HIDDEN), dtype=torch.bfloat16, device=partial.device)
         native_ops.mhc_ar_boundary(
             partial,
             workspace,
@@ -204,7 +221,7 @@ class MhcArBoundary(OpWrapper):
         before its RMSNorm. ``comb`` is first normalized with ``comb_logits_in``, and with
         ``comb_logits_out`` the returned ``comb`` is its logits (``comb_logits``).
         """
-        x = torch.stack([p.float() for p in partial]).sum(0).to(torch.bfloat16)
+        x = torch.stack([sum_slots(p).float() for p in partial]).sum(0).to(torch.bfloat16)
         rows = x.shape[0]
         if comb_logits_in:
             comb = sinkhorn(comb.float().reshape(rows, MULT, MULT), sinkhorn_iters, sinkhorn_eps)
@@ -254,15 +271,24 @@ class MhcArBoundary(OpWrapper):
         comb_logits_in: bool,
         comb_logits_out: bool,
     ) -> None:
-        rows, hidden = partial.shape
+        rows, hidden = partial.shape[0], partial.shape[-1]
         assert 1 <= rows <= MAX_ROWS, f"{rows} rows; at most {MAX_ROWS}"
+        if partial.dtype == torch.float32:
+            assert partial.shape == (rows, SLOTS, HIDDEN) and partial.is_contiguous(), (
+                "a partial given as FP32 slots is [rows, 9, 4096]"
+            )
+            assert partial.data_ptr() % 16 == 0
         assert hidden == HIDDEN and residual.shape == (rows, MULT, HIDDEN), (
             "the kernel is compiled for hc_mult 4 and hidden 4096"
         )
         assert workspace.numel() == 3 * WORLD + 2 and 0 <= rank < WORLD, (
             f"the kernel is compiled for {WORLD} ranks (a workspace of {3 * WORLD + 2} pointers)"
         )
-        for t in (partial, residual, norm_weight):
+        for t in (
+            (residual, norm_weight)
+            if partial.dtype == torch.float32
+            else (partial, residual, norm_weight)
+        ):
             assert t.dtype == torch.bfloat16 and t.is_contiguous()
         for t in (post, comb, fn, scale, base):
             assert t.dtype == torch.float32 and t.is_contiguous()

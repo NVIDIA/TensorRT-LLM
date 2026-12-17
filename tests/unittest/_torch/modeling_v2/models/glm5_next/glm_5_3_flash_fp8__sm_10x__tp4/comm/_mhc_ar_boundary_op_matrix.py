@@ -573,6 +573,58 @@ def check_max_rows_is_the_devices() -> None:
         raise AssertionError(f"a call of {rows} rows launched past the device's {HELD}")
 
 
+def check_slotted_partial_is_its_sum() -> None:
+    """A partial given as the decode MoE engine's FP32 slots gives the same bits on every output as the BF16 partial
+    those slots sum to (``sum_slots``: slot 8, then slots 0 to 7, rounded once), in every cell and in a CUDA graph;
+    the reference sums them the same way. Slot values span several binades and include exact zeros, so the order
+    of the FP32 adds and the single rounding are what the bits test."""
+    from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.ops.comm.mhc_ar_boundary import (  # noqa: E501
+        SLOTS,
+        sum_slots,
+    )
+
+    def slots(rank: int, rows: int, seed: int) -> torch.Tensor:
+        gen = torch.Generator(device="cuda").manual_seed(seed * 977 + rank + 1)
+        mag = torch.exp2(
+            torch.randint(-6, 3, (rows, SLOTS, 1), generator=gen, device="cuda").float()
+        )
+        out = torch.randn(rows, SLOTS, HIDDEN, generator=gen, device="cuda") * mag * 0.1
+        out[:, 3, ::7] = 0.0
+        return out.contiguous()
+
+    for cell in _cells():
+        rows = cell.spec["rows"]
+        inputs = _boundary_inputs(rows, 90)
+        scalars = _scalars(cell)
+        mine = slots(RANK, rows, 90)
+        out = entry(mine, WORKSPACE, RANK, **inputs, **scalars)
+        flat = entry(sum_slots(mine), WORKSPACE, RANK, **inputs, **scalars)
+        for name, u, v in zip(OUTPUTS, out, flat):
+            assert torch.equal(u, v), f"{name} at {rows} rows: the slotted partial is not its sum"
+        ref = entry.reference(
+            [slots(r, rows, 90) for r in range(WORLD)], WORKSPACE, RANK, **inputs, **scalars
+        )
+        _compare(out, ref, f"rows {rows} slotted")
+    cell = {c.spec["rows"]: c for c in _cells()}[max(c.spec["rows"] for c in _cells())]
+    rows = cell.spec["rows"]
+    inputs = _boundary_inputs(rows, 91)
+    mine = slots(RANK, rows, 91)
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        eager = entry(mine, WORKSPACE, RANK, **inputs, **_scalars(cell))
+    torch.cuda.current_stream().wait_stream(side)
+    dist.barrier()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = entry(mine, WORKSPACE, RANK, **inputs, **_scalars(cell))
+    dist.barrier()
+    graph.replay()
+    torch.cuda.synchronize()
+    for name, u, v in zip(OUTPUTS, captured, eager):
+        assert torch.equal(u, v), f"{name}: the slotted partial's replay differs from eager"
+
+
 def check_is_valid_rejects_what_the_kernel_cannot_take() -> None:
     cell = entry.CELLS[0]
     rows = entry.CELLS[-1].spec["rows"] + 1
@@ -596,6 +648,7 @@ CHECKS = (
     check_tuned_fused_hc_tactic_is_shared,
     check_matches_the_unfused_boundary,
     check_max_rows_is_the_devices,
+    check_slotted_partial_is_its_sum,
     check_is_valid_rejects_what_the_kernel_cannot_take,
 )
 

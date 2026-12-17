@@ -185,7 +185,9 @@ class DenseMlp:
         self.hidden = dims.hidden
         self.layer_idx = layer_idx
 
-    def partial(self, x: torch.Tensor) -> torch.Tensor:
+    def partial(self, x: torch.Tensor, unreduced: bool = False) -> torch.Tensor:
+        """This rank's BF16 partial (``unreduced`` is MoeLayer.partial's; a dense layer's partial is the same
+        either way)."""
         flat = x.reshape(-1, self.hidden)
         x_fp8, x_scale = fp8_quantize_1x128(flat)
         return _gated_from_fp8(self.w, x_fp8, x_scale, self.limit).view_as(x)
@@ -233,17 +235,24 @@ class MoeLayer:
         """FP32 ``[rows, E]`` router logits: the BF16 router GEMM with FP32 output."""
         return dsv3_router_gemm(x, self.w.router.t(), None, torch.float32)
 
-    def partial(self, x: torch.Tensor) -> torch.Tensor:
-        """Routed experts plus the shared expert, this rank's partial, for a generation step."""
+    def partial(self, x: torch.Tensor, unreduced: bool = False) -> torch.Tensor:
+        """Routed experts plus the shared expert, this rank's partial, for a generation step.
+
+        With ``unreduced``, a step on ``decode_moe_engine`` returns the partial before its last sum: the experts'
+        FP32 ``[rows, 9, hidden]`` slots, a view of the engine's workspace that the next MoE call overwrites,
+        which ``mhc_ar_boundary`` takes as its partial (and sums in the engine's order). Other steps return the
+        BF16 partial either way."""
         w = self.w
         flat = x.reshape(-1, self.hidden)
-        logits = self.router_logits(flat)
         rows = flat.shape[0]
         # The persistent decode kernels assume 288 experts of local width 512.
-        if not self._expert_parallel and (
-            rows <= self._decode_rows
-            or (rows <= DECODE_MOE_ENGINE_ROWS and self.engine_workspace is not None)
-        ):
+        engine = (
+            not self._expert_parallel
+            and self._decode_rows < rows <= DECODE_MOE_ENGINE_ROWS
+            and self.engine_workspace is not None
+        )
+        logits = self.router_logits(flat)
+        if not self._expert_parallel and (rows <= self._decode_rows or engine):
             operands = (
                 flat.contiguous(),
                 logits,
@@ -257,10 +266,9 @@ class MoeLayer:
                 *w.shared_decode,
             )
             if rows <= self._decode_rows:
-                out = decode_moe(*operands)
-            else:
-                out = decode_moe_engine(*operands, self.engine_workspace)
-            return out.view_as(x)
+                return decode_moe(*operands).view_as(x)
+            out = decode_moe_engine(*operands, self.engine_workspace, combine=not unreduced)
+            return out if unreduced else out.view_as(x)
         x_fp8, x_scale = fp8_quantize_1x128(flat)
         if rows <= _OVERLAP_MAX_ROWS:
             routed, shared = self.aux.fork_join(

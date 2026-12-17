@@ -172,6 +172,12 @@ greedy outputs can change. The kernel needs its clusters of 16 CTAs resident at 
 steps run the separate path. `TRTLLM_GLM53_FUSED_BOUNDARY=0` keeps every step on the
 separate all-reduce and `Mhc.fused_hc`.
 
+After an MoE layer that runs on the decode MoE engine (8 to 128 rows), the boundary takes
+the experts' FP32 partials and adds them before its push, in the engine's order (the shared
+expert, then the eight picks, rounded once to BF16). The engine's CTAs then end with their
+last unit instead of waiting for each other to combine; the partial, and every output, is
+the engine's combine bit for bit.
+
 ## Decode GEMMs on GB300
 
 The BF16 projections of steps of up to 128 rows run FlashInfer's low-M CuTe DSL GEMMs (the

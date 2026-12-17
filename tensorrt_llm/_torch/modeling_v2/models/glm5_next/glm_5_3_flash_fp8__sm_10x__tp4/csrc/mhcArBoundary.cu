@@ -40,6 +40,10 @@
 // trace), the sigmoid gates, the Sinkhorn normalization (by the owner, or deferred to the next boundary, whose aux warp
 // runs it while its all-reduce is in flight) and the collapsed row rounded to BF16 before its RMSNorm. A warp whose
 // weights are all BF16 values multiplies their roundings alone, which is the same arithmetic.
+//
+// After the decode MoE engine the partial can come as the experts' FP32 slots (the engine then leaves its last sum to
+// this kernel): each CTA first sums its columns of them in the engine's fixed order, rounded once to BF16, and pushes
+// that.
 #include "glm5_next/glm_5_3_flash_fp8__sm_10x__tp4/csrc/mhcArBoundary.h"
 
 #include <cooperative_groups.h>
@@ -110,6 +114,7 @@ constexpr int kN = kMhcArBoundaryMult;
 constexpr int kMix = kMhcArBoundaryMix;
 constexpr int kGram = kN * (kN + 1) / 2;    // the Gram matrix's upper triangle
 constexpr int kH = kMhcArBoundaryHidden, kNH = kN * kH, kRanks = kMhcArBoundaryRanks;
+constexpr int kSlots = kMhcArBoundarySlots; // FP32 slots of a partial given before its last sum
 constexpr int kCtas = 16;                   // CTAs per cluster
 constexpr int kCols = kH / kCtas;           // columns per CTA
 constexpr int kColThreads = 2 * kCols;      // two threads per column
@@ -209,6 +214,7 @@ struct Params
     float liEps;                  //!< the layer input's RMSNorm epsilon
     int combLogitsIn;             //!< nonzero: normalize combPrev first
     int combLogitsOut;            //!< nonzero: write the Sinkhorn input to combOut
+    float const* slots;           //!< [M, kSlots, H] the partial before its last sum (read instead of partial), or null
 };
 
 __device__ __forceinline__ constexpr int gramIdx(int j, int k)
@@ -225,6 +231,41 @@ __device__ __forceinline__ constexpr int mixSlot(int n)
 __device__ __forceinline__ bool isNegZero(uint32_t v)
 {
     return v == 0x80000000u;
+}
+
+//! 16-byte chunk `q` of this CTA's columns of row `m` of a partial given as its kSlots FP32 slots: slot kSlots - 1,
+//! then slots 0 .. kSlots - 2 added in that order in FP32 (not fused), rounded once to BF16.
+__device__ __forceinline__ uint4 sumSlots(float const* slots, int m, int c)
+{
+    float4 v[kSlots][2];
+    float const* const row = slots + static_cast<size_t>(m) * kSlots * kH + c;
+#pragma unroll
+    for (int s = 0; s < kSlots; s++)
+    {
+        v[s][0] = __ldcg(reinterpret_cast<float4 const*>(row + static_cast<size_t>(s) * kH));
+        v[s][1] = __ldcg(reinterpret_cast<float4 const*>(row + static_cast<size_t>(s) * kH + 4));
+    }
+    float acc[8] = {v[kSlots - 1][0].x, v[kSlots - 1][0].y, v[kSlots - 1][0].z, v[kSlots - 1][0].w, v[kSlots - 1][1].x,
+        v[kSlots - 1][1].y, v[kSlots - 1][1].z, v[kSlots - 1][1].w};
+#pragma unroll
+    for (int s = 0; s < kSlots - 1; s++)
+    {
+        float const b[8] = {v[s][0].x, v[s][0].y, v[s][0].z, v[s][0].w, v[s][1].x, v[s][1].y, v[s][1].z, v[s][1].w};
+#pragma unroll
+        for (int e = 0; e < 8; e++)
+        {
+            acc[e] = __fadd_rn(acc[e], b[e]);
+        }
+    }
+    uint4 o;
+    uint32_t* const w = reinterpret_cast<uint32_t*>(&o);
+#pragma unroll
+    for (int e = 0; e < 4; e++)
+    {
+        __nv_bfloat162 const h = __floats2bfloat162_rn(acc[2 * e], acc[2 * e + 1]);
+        w[e] = *reinterpret_cast<uint32_t const*>(&h);
+    }
+    return o;
 }
 
 __device__ __forceinline__ uint4 ldVolatile(uint4 const* p)
@@ -490,7 +531,8 @@ __device__ __forceinline__ uint32_t f2ToBf2(float2 v)
     return *reinterpret_cast<uint32_t const*>(&h);
 }
 
-template <int kRows, bool kUnrounded>
+//! kSlotted: the partial is given as FP32 slots (Params::slots), summed before the push.
+template <int kRows, bool kUnrounded, bool kSlotted>
 __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhcArKernel(Params p)
 {
     using L = Layout<kRows, kUnrounded>;
@@ -616,7 +658,15 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
             int const i = t + u * kColThreads;
             if (i < rows * kChunks)
             {
-                v[u] = reinterpret_cast<uint4 const*>(p.partial)[((row0 + i / kChunks) * kH + c0) / 8 + i % kChunks];
+                if constexpr (kSlotted)
+                {
+                    v[u] = sumSlots(p.slots, row0 + i / kChunks, c0 + 8 * (i % kChunks));
+                }
+                else
+                {
+                    v[u]
+                        = reinterpret_cast<uint4 const*>(p.partial)[((row0 + i / kChunks) * kH + c0) / 8 + i % kChunks];
+                }
             }
         }
         uint8_t* dataBufs[kRanks];
@@ -1343,8 +1393,8 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
 }
 
 //! How many clusters of the configuration `dev` holds at once, queried once per device.
-template <int kRows, bool kUnrounded>
-cudaError_t maxClusters(int dev, int& count)
+template <int kRows, bool kUnrounded, bool kSlotted>
+cudaError_t maxClustersOf(int dev, int& count)
 {
     using L = Layout<kRows, kUnrounded>;
     constexpr int kMaxDevices = 64;
@@ -1355,7 +1405,7 @@ cudaError_t maxClusters(int dev, int& count)
     }
     if (cached[dev] == 0)
     {
-        auto* kernel = mhcArKernel<kRows, kUnrounded>;
+        auto* kernel = mhcArKernel<kRows, kUnrounded, kSlotted>;
         cudaError_t err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, L::kBytes);
         if (err == cudaSuccess)
         {
@@ -1378,6 +1428,20 @@ cudaError_t maxClusters(int dev, int& count)
     }
     count = cached[dev] > 0 ? cached[dev] : 0;
     return cudaSuccess;
+}
+
+//! The clusters of the kRows-row configuration the device holds at once with either form of the partial.
+template <int kRows, bool kUnrounded>
+cudaError_t maxClusters(int dev, int& count)
+{
+    int slotted = 0;
+    cudaError_t err = maxClustersOf<kRows, kUnrounded, false>(dev, count);
+    if (err == cudaSuccess)
+    {
+        err = maxClustersOf<kRows, kUnrounded, true>(dev, slotted);
+    }
+    count = count < slotted ? count : slotted;
+    return err;
 }
 
 //! The configurations: 8-row groups multiplying the unrounded streams, then 8-, 12-, 16- and 20-row groups.
@@ -1426,8 +1490,8 @@ int configFor(int const (&clusters)[kConfigs], int rows)
     return -1;
 }
 
-template <int kRows, bool kUnrounded>
-cudaError_t launch(Params const& p, bool pdl, cudaStream_t stream)
+template <int kRows, bool kUnrounded, bool kSlotted>
+cudaError_t launchOf(Params const& p, bool pdl, cudaStream_t stream)
 {
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = dim3((p.numRows + kRows - 1) / kRows * kCtas);
@@ -1439,7 +1503,14 @@ cudaError_t launch(Params const& p, bool pdl, cudaStream_t stream)
     attr[0].val.programmaticStreamSerializationAllowed = pdl ? 1 : 0;
     cfg.attrs = attr;
     cfg.numAttrs = 1;
-    return cudaLaunchKernelEx(&cfg, mhcArKernel<kRows, kUnrounded>, p);
+    return cudaLaunchKernelEx(&cfg, mhcArKernel<kRows, kUnrounded, kSlotted>, p);
+}
+
+template <int kRows, bool kUnrounded>
+cudaError_t launch(Params const& p, bool pdl, cudaStream_t stream)
+{
+    return p.slots != nullptr ? launchOf<kRows, kUnrounded, true>(p, pdl, stream)
+                              : launchOf<kRows, kUnrounded, false>(p, pdl, stream);
 }
 
 } // namespace
@@ -1482,7 +1553,7 @@ cudaError_t mhcArBoundary(MhcArBoundaryArgs const& args, cudaStream_t stream)
         static_cast<__nv_bfloat16 const*>(args.normWeight), static_cast<__nv_bfloat16*>(args.residualOut), args.postOut,
         args.combOut, static_cast<__nv_bfloat16*>(args.layerInput), args.rows, args.sinkhornIters, args.normEps,
         args.hcEps, args.sinkhornEps, args.postMult, args.layerInputEps, args.combLogitsIn ? 1 : 0,
-        args.combLogitsOut ? 1 : 0};
+        args.combLogitsOut ? 1 : 0, args.partialSlots};
     switch (configFor(clusters, args.rows))
     {
     case 0: return launch<8, true>(p, args.pdl, stream);

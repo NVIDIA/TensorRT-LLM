@@ -10,7 +10,9 @@ FP32 accumulator promoted by its weight block scale and its row's 1 x 128 scale 
 the routing weight are applied in FP32 and the FC1 -> FC2 activation travels as ``decode_moe_wide``'s two e4m3
 parts, which FC2 multiplies on the tensor cores. The experts' FP32 partials of each row are summed in a fixed
 order (the shared expert, then the picks in order) before the single BF16 rounding. The rank's result is the
-moe_tp partial the caller all-reduces. Each distinct expert of a launch is read from HBM once.
+moe_tp partial the caller all-reduces. Each distinct expert of a launch is read from HBM once. With
+``combine=False`` the kernel ends without that sum (and without the grid-wide wait before it) and returns the
+partials, which the decode step's fused all-reduce boundary sums in the same order.
 """
 
 from __future__ import annotations
@@ -77,22 +79,84 @@ class DecodeMoeEngine(DecodeMoeWide):
     """
 
     def __call__(
-        self, x, logits, bias, scaling, limit, w31, s31, w2, s2, sw31, ss31, sw2, ss2, workspace
+        self,
+        x,
+        logits,
+        bias,
+        scaling,
+        limit,
+        w31,
+        s31,
+        w2,
+        s2,
+        sw31,
+        ss31,
+        sw2,
+        ss2,
+        workspace,
+        combine=True,
     ):
+        """With ``combine=False`` the experts' FP32 partials ``[M, 9, H]`` before their last sum (a view of
+        ``workspace``; ``mhc_ar_boundary`` takes them as its partial and sums them in the kernel's order)."""
         return _engine.fp8_decode_engine(
-            x, logits, bias, scaling, limit, w31, s31, w2, s2, sw31, ss31, sw2, ss2, workspace
+            x,
+            logits,
+            bias,
+            scaling,
+            limit,
+            w31,
+            s31,
+            w2,
+            s2,
+            sw31,
+            ss31,
+            sw2,
+            ss2,
+            workspace,
+            combine=combine,
         )
 
     def reference(
-        self, x, logits, bias, scaling, limit, w31, s31, w2, s2, sw31, ss31, sw2, ss2, workspace
+        self,
+        x,
+        logits,
+        bias,
+        scaling,
+        limit,
+        w31,
+        s31,
+        w2,
+        s2,
+        sw31,
+        ss31,
+        sw2,
+        ss2,
+        workspace,
+        combine=True,
     ):
-        """``decode_moe_wide``'s reference, which holds for any row count. ``workspace`` is not read."""
+        """``decode_moe_wide``'s reference, which holds for any row count. ``workspace`` is not read; without
+        ``combine`` it is still the combined rows (what ``sum_slots`` makes of the partials)."""
         return super().reference(
             x, logits, bias, scaling, limit, w31, s31, w2, s2, sw31, ss31, sw2, ss2, workspace
         )
 
     def is_valid(
-        self, x, logits, bias, scaling, limit, w31, s31, w2, s2, sw31, ss31, sw2, ss2, workspace
+        self,
+        x,
+        logits,
+        bias,
+        scaling,
+        limit,
+        w31,
+        s31,
+        w2,
+        s2,
+        sw31,
+        ss31,
+        sw2,
+        ss2,
+        workspace,
+        combine=True,
     ):
         m, h = x.shape
         assert 1 <= m <= MAX_ROWS, f"expected 1 to {MAX_ROWS} rows, got {m}"

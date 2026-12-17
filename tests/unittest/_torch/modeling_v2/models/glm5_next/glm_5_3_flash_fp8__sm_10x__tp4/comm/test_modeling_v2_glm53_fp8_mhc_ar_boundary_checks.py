@@ -114,6 +114,23 @@ def test_rejects_a_misaligned_coefficient_output(name):
         native_ops.mhc_ar_boundary(*call.values())
 
 
+# A partial given as FP32 slots (the decode MoE engine's experts) is [rows, 9, hidden], contiguous, 16-byte aligned.
+_BAD_SLOTS = {
+    "flat": lambda: torch.empty(ROWS, HIDDEN, device="cuda"),
+    "eight slots": lambda: torch.empty(ROWS, boundary.SLOTS - 1, HIDDEN, device="cuda"),
+    "strided": lambda: torch.empty(ROWS, HIDDEN, boundary.SLOTS, device="cuda").transpose(1, 2),
+    "misaligned": lambda: _misaligned(ROWS, boundary.SLOTS, HIDDEN, dtype=torch.float32),
+}
+
+
+@pytest.mark.parametrize("case", list(_BAD_SLOTS))
+def test_rejects_a_slotted_partial_the_kernel_cannot_read(case):
+    call = _call()
+    call["partial"] = _BAD_SLOTS[case]()
+    with pytest.raises(RuntimeError, match="mhc_ar_boundary: partial must"):
+        native_ops.mhc_ar_boundary(*call.values())
+
+
 def test_rejects_more_rows_than_the_kernel_holds():
     rows = boundary.MAX_ROWS + 1
     call = _call()

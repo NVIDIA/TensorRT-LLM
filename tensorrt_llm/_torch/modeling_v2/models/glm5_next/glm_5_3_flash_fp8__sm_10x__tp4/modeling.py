@@ -631,8 +631,9 @@ class DecodeTarget:
             del partial
             if fused and not last:
                 nxt = layers[i + 1]
+                # an engine step's experts are summed by the boundary
                 residual, post, comb, x = self._fused_boundary(
-                    layer.mlp.partial(x),
+                    layer.mlp.partial(x, unreduced=True),
                     residual,
                     post,
                     comb,

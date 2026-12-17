@@ -40,6 +40,8 @@ constexpr int kMhcArBoundaryMult = 4;
 constexpr int kMhcArBoundaryRanks = 4;
 //! The mixer's outputs: pre and post (one per stream) and comb (one per pair of streams).
 constexpr int kMhcArBoundaryMix = (2 + kMhcArBoundaryMult) * kMhcArBoundaryMult;
+//! The FP32 slots of a partial given before its last sum (MhcArBoundaryArgs::partialSlots).
+constexpr int kMhcArBoundarySlots = 9;
 //! The pointers in the all-reduce workspace's table: three buffer sets per rank, the flag and the layout buffers.
 constexpr int kMhcArBoundaryWorkspacePointers = 3 * kMhcArBoundaryRanks + 2;
 
@@ -48,9 +50,13 @@ constexpr int kMhcArBoundaryWorkspacePointers = 3 * kMhcArBoundaryRanks + 2;
 //! separate tensor: none of them may alias an input.
 struct MhcArBoundaryArgs
 {
-    void** workspace;       //!< the TP group's TensorRT-LLM all-reduce workspace (Lamport buffers, flag, sizes)
-    int rank;               //!< this rank in the group of 4
-    void const* partial;    //!< [M, 4096] bf16 this rank's partial output of the block
+    void** workspace;    //!< the TP group's TensorRT-LLM all-reduce workspace (Lamport buffers, flag, sizes)
+    int rank;            //!< this rank in the group of 4
+    void const* partial; //!< [M, 4096] bf16 this rank's partial output of the block (unless partialSlots)
+    //! or null; else the partial is given before its last sum, as [M, 9, 4096] fp32 slots, and is
+    //! bf16(slot 8 + slot 0 + slot 1 + ... + slot 7), added in that order (the decode MoE engine's experts: the shared
+    //! one, then the picks); `partial` is then not read
+    float const* partialSlots;
     void const* residual;   //!< [M, 4, 4096] bf16 the streams before the block's post-mapping
     float const* postPrev;  //!< [M, 4]
     float const* combPrev;  //!< [M, 4, 4] Sinkhorn-normalized, or with combLogitsIn its input (the logits)

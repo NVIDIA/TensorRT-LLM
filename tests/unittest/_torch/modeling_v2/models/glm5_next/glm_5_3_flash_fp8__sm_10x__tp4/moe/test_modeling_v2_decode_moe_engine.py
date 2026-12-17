@@ -160,6 +160,23 @@ def test_batch_invariant() -> None:
     assert torch.equal(permuted, full[perm])
 
 
+@pytest.mark.parametrize("m", [8, 9, 33, MAX_ROWS])
+def test_partials_sum_to_the_combine(m: int) -> None:
+    """Without the combine the kernel returns each row's FP32 partials, which ``sum_slots`` (the fused
+    boundary's sum: the shared slot, then the picks, rounded once) turns into the combined output bit for
+    bit; calls of both kinds share one workspace."""
+    from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.ops.comm.mhc_ar_boundary import (  # noqa: E501
+        sum_slots,
+    )
+
+    args = (*_build(m, seed=47 + m), _workspace())
+    combined = op(*args)
+    slots = op(*args, combine=False)
+    assert slots.dtype == torch.float32 and slots.shape == (m, engine.SLOTS, SPEC["h"])
+    assert torch.equal(sum_slots(slots), combined)
+    assert torch.equal(op(*args), combined)
+
+
 def test_workspace_carries_the_calls_state() -> None:
     """The call state lives in the workspace: two workspaces used in turn on one stream by calls of
     changing row counts, with decode_moe calls between them, keep every result right."""
@@ -258,6 +275,9 @@ def test_moe_layer_takes_the_engine_from_eight_rows(engine: bool) -> None:
     from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.layers.streams import (  # noqa: E501
         AuxStream,
     )
+    from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.ops.comm.mhc_ar_boundary import (  # noqa: E501
+        sum_slots,
+    )
 
     g = torch.Generator(device="cuda").manual_seed(83)
     w31, s31, w2, s2, sw31, ss31, sw2, ss2 = _weights(g, SPEC)
@@ -293,3 +313,7 @@ def test_moe_layer_takes_the_engine_from_eight_rows(engine: bool) -> None:
         else:
             want = decode_moe(*args)
         assert torch.equal(layer.partial(x), want), m
+        # the unreduced partial: the engine's FP32 slots, decode_moe's BF16 partial
+        unreduced = layer.partial(x, unreduced=True)
+        assert unreduced.dtype == (torch.float32 if engine and m > 7 else torch.bfloat16), m
+        assert torch.equal(sum_slots(unreduced), want), m

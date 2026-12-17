@@ -161,10 +161,12 @@ void mhcArBoundary(at::Tensor const& partial, at::Tensor const& workspace, int64
     at::Tensor& combOut, at::Tensor& layerInput, bool combLogitsIn, bool combLogitsOut, bool pdl)
 {
     char const* const op = "mhc_ar_boundary";
-    TORCH_CHECK(partial.is_cuda() && partial.dim() == 2 && partial.size(0) >= 1
+    // partial: BF16 [rows, hidden], or FP32 [rows, slots, hidden] that the kernel sums first (MhcArBoundaryArgs)
+    bool const slotted = partial.scalar_type() == at::kFloat;
+    TORCH_CHECK(partial.is_cuda() && partial.dim() == (slotted ? 3 : 2) && partial.size(0) >= 1
             && partial.size(0) <= kernels::kMhcArBoundaryMaxRows,
-        "mhc_ar_boundary: partial must be a CUDA [rows, hidden] tensor of 1 to ", kernels::kMhcArBoundaryMaxRows,
-        " rows");
+        "mhc_ar_boundary: partial must be a CUDA [rows, hidden] BF16 or [rows, ", kernels::kMhcArBoundarySlots,
+        ", hidden] FP32 tensor of 1 to ", kernels::kMhcArBoundaryMaxRows, " rows");
     TORCH_CHECK(rank >= 0 && rank < kernels::kMhcArBoundaryRanks, "mhc_ar_boundary: rank must be in [0, ",
         kernels::kMhcArBoundaryRanks, "), got ", rank);
     TORCH_CHECK(sinkhornIters >= 1, "mhc_ar_boundary: sinkhorn_iters must be at least 1, got ", sinkhornIters);
@@ -177,7 +179,15 @@ void mhcArBoundary(at::Tensor const& partial, at::Tensor const& workspace, int64
     // The workspace is the pointer table of the group's all-reduce workspace, one int64 per pointer.
     checkOperand(
         op, "workspace", workspace, device, at::kLong, {kernels::kMhcArBoundaryWorkspacePointers}, Alignment::kAny);
-    checkOperand(op, "partial", partial, device, at::kBFloat16, {rows, hidden}, Alignment::k16Bytes);
+    if (slotted)
+    {
+        checkOperand(op, "partial", partial, device, at::kFloat, {rows, kernels::kMhcArBoundarySlots, hidden},
+            Alignment::k16Bytes);
+    }
+    else
+    {
+        checkOperand(op, "partial", partial, device, at::kBFloat16, {rows, hidden}, Alignment::k16Bytes);
+    }
     checkOperand(op, "residual", residual, device, at::kBFloat16, {rows, mult, hidden}, Alignment::k16Bytes);
     checkOperand(op, "post", post, device, at::kFloat, {rows, mult}, Alignment::k16Bytes);
     checkOperand(op, "comb", comb, device, at::kFloat, {rows, mult, mult}, Alignment::k16Bytes);
@@ -194,7 +204,8 @@ void mhcArBoundary(at::Tensor const& partial, at::Tensor const& workspace, int64
     kernels::MhcArBoundaryArgs args{};
     args.workspace = static_cast<void**>(workspace.data_ptr());
     args.rank = static_cast<int>(rank);
-    args.partial = partial.data_ptr();
+    args.partial = slotted ? nullptr : partial.data_ptr();
+    args.partialSlots = slotted ? partial.data_ptr<float>() : nullptr;
     args.residual = residual.data_ptr();
     args.postPrev = post.data_ptr<float>();
     args.combPrev = comb.data_ptr<float>();
