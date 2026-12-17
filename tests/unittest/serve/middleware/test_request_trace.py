@@ -1324,7 +1324,7 @@ async def test_oversized_content_length_skips_preread_so_app_rejects_413_unread(
     assert req["body"] is None
     assert req["body_truncated"] is True
     assert req["body_bytes"] == 100
-    assert req["body_complete"] is False
+    assert "body_complete" not in req
     assert "body_sha256" not in req
     assert resp["status"] == "rejected_413" and resp["http_status"] == 413
 
@@ -1370,7 +1370,7 @@ async def test_oversized_chunked_body_stops_preread_before_draining_remaining_ch
     assert req["body"] is None
     assert req["body_truncated"] is True
     assert req["body_bytes"] == 40
-    assert req["body_complete"] is False
+    assert "body_complete" not in req
     assert resp["status"] == "rejected_413"
 
 
@@ -1467,7 +1467,7 @@ async def test_many_tiny_or_empty_chunks_hit_preread_message_cap_and_replay_inta
     (req,), (resp,) = lines(tmp_path, "requests"), lines(tmp_path, "responses")
     assert req["body"] is None
     assert req["body_truncated"] is True
-    assert req["body_complete"] is False
+    assert "body_complete" not in req
     assert resp["status"] == "completed"
 
 
@@ -1586,9 +1586,52 @@ def test_non_finite_floats_in_json_and_msgpack_fall_back_to_parse_error(tmp_path
             ).status_code
             == 200
         )
+        assert (
+            client.post(
+                CHAT,
+                content=msgspec.msgpack.encode({float("inf"): 1}),
+                headers={"content-type": "application/json", "x-trtllm-msgpack": "1"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                CHAT,
+                content=msgspec.msgpack.encode({"prompt": b"hello"}),
+                headers={"content-type": "application/json", "x-trtllm-msgpack": "1"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                CHAT,
+                content=msgspec.msgpack.encode({"ext": msgspec.msgpack.Ext(2, b"a")}),
+                headers={"content-type": "application/json", "x-trtllm-msgpack": "1"},
+            ).status_code
+            == 200
+        )
 
     reqs, resps = lines(tmp_path, "requests"), lines(tmp_path, "responses")
-    assert len(reqs) == len(resps) == 3
+    assert len(reqs) == len(resps) == 6
     for req in reqs:
         assert req["body_parse_error"].startswith("ValueError:")
+    assert trace.writer.dropped["unserializable"] == 0
+
+
+def test_sse_frame_with_non_finite_float_keeps_response_line_and_skips_bad_summary(tmp_path):
+    trace = make_trace(tmp_path)
+    app = traced_app(trace)
+
+    @app.post(CHAT)
+    async def chat(request: Request):
+        return sse(['data: {"object":"chat.completion.chunk","usage":{"x":1e400}}\n\n'])
+
+    with TestClient(app) as client:
+        assert client.post(CHAT, json={"messages": []}).status_code == 200
+
+    (resp,) = lines(tmp_path, "responses")
+    assert resp["status"] == "completed"
+    assert resp["response"]["kind"] == "sse_text"
+    assert "1e400" in resp["response"]["body"]
+    assert "usage" not in resp
     assert trace.writer.dropped["unserializable"] == 0

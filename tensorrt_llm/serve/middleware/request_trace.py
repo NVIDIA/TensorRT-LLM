@@ -427,7 +427,7 @@ def _parse_finite_float(token: str) -> float:
     return value
 
 
-def _parse_json_strict(raw: bytes) -> Any:
+def _parse_json_strict(raw: bytes | str) -> Any:
     return json.loads(
         raw,
         parse_constant=_reject_json_constant,
@@ -435,19 +435,26 @@ def _parse_json_strict(raw: bytes) -> Any:
     )
 
 
-def _contains_non_finite_float(value: Any) -> bool:
-    """Iterative check for NaN/Inf floats inside a decoded msgpack object."""
+def _is_json_serializable(value: Any) -> bool:
+    """Iterative check that a decoded msgpack value fits strict JSON (``allow_nan=False``)."""
     stack = [value]
     while stack:
         current = stack.pop()
+        if current is None or isinstance(current, (bool, int, str)):
+            continue
         if isinstance(current, float):
             if not math.isfinite(current):
-                return True
-        elif isinstance(current, dict):
-            stack.extend(current.values())
+                return False
         elif isinstance(current, list):
             stack.extend(current)
-    return False
+        elif isinstance(current, dict):
+            for key, item in current.items():
+                if not isinstance(key, str):
+                    return False
+                stack.append(item)
+        else:
+            return False
+    return True
 
 
 def decode_request_body(raw: bytes, headers: Mapping[str, str]) -> tuple[Any, Optional[str]]:
@@ -456,8 +463,9 @@ def decode_request_body(raw: bytes, headers: Mapping[str, str]) -> tuple[Any, Op
     Returns ``(value, None)``, or ``(text, error)`` for a body that did not decode -- the
     text is kept because such a request is on its way to a validation rejection, and its
     body exists nowhere else. An empty body is ``(None, None)``. A body nested deeper than
-    the decoder can follow (``RecursionError``) or containing non-finite floats (``NaN``,
-    ``Infinity``, overflowed exponents) falls back to text so strict JSONL serialization
+    the decoder can follow (``RecursionError``) or containing values strict JSON cannot
+    encode (``NaN``, ``Infinity``, overflowed exponents, msgpack ``bytes``/``Ext`` or
+    non-string map keys) falls back to text so strict JSONL serialization
     (``allow_nan=False``) never drops the request line.
     """
     if not raw:
@@ -465,8 +473,8 @@ def decode_request_body(raw: bytes, headers: Mapping[str, str]) -> tuple[Any, Op
     try:
         if headers.get(_MSGPACK_HEADER) == "1":
             decoded = _msgpack_decoder.decode(raw)
-            if _contains_non_finite_float(decoded):
-                raise ValueError("Non-finite float in msgpack")
+            if not _is_json_serializable(decoded):
+                raise ValueError("Non-JSON-compatible value in msgpack")
             return decoded, None
         return _parse_json_strict(raw), None
     except (ValueError, RecursionError) as error:  # msgspec.DecodeError is a ValueError
@@ -641,8 +649,8 @@ def _parse_frame(frame: str) -> Optional[tuple[Optional[str], dict[str, Any]]]:
             event_type = line[len("event: ") :].strip()
         elif line.startswith("data: "):
             try:
-                data = json.loads(line[len("data: ") :])
-            except ValueError:
+                data = _parse_json_strict(line[len("data: ") :])
+            except (ValueError, RecursionError):
                 data = None
     return (event_type, data) if isinstance(data, dict) else None
 
@@ -743,8 +751,8 @@ def _chat_chunks(text: str, pattern: re.Pattern[str]) -> Iterable[dict[str, Any]
             if not line.startswith("data: ") or line.startswith("data: [DONE]"):
                 continue
             try:
-                data = json.loads(line[len("data: ") :])
-            except ValueError:
+                data = _parse_json_strict(line[len("data: ") :])
+            except (ValueError, RecursionError):
                 continue
             if isinstance(data, dict) and data.get("object") == "chat.completion.chunk":
                 yield data
@@ -1054,12 +1062,12 @@ class RequestTrace:
         }
         if parse_error is not None:
             record["body_parse_error"] = parse_error
-        if not body_complete:
-            record["body_complete"] = False
         if body_truncated:
             record["body_truncated"] = True
             if body_bytes is not None:
                 record["body_bytes"] = body_bytes
+        elif not body_complete:
+            record["body_complete"] = False
         sampling = sampling_as_sent(body)
         if sampling is not None:
             record["sampling"] = sampling

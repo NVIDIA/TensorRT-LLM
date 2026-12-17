@@ -79,7 +79,7 @@ the process does not survive is still on disk.
 | `headers` | Request headers as ordered `[name, value]` pairs, repeats kept, credential values replaced by `[redacted]`. |
 | `body` | The decoded body: JSON, or msgpack when the request carried `x-trtllm-msgpack: 1`. A body that does not decode is recorded as text with a `body_parse_error` field. `null` when the body exceeds the pre-read cap (32 MiB), in which case `body_truncated` is `true` and `body_bytes` records the declared or observed byte count. |
 | `body_sha256` | SHA-256 of the body bytes as received, so a retry can be told from a new request. Absent when `body_truncated` is `true`. |
-| `body_complete` | Present and `false` only when the handler answered before the body was fully received. |
+| `body_complete` | Present and `false` only when a non-truncated body was cut short before being fully received (absent when `body_truncated` is `true`, since pre-reading stopped at the cap ahead of the handler). |
 | `sampling` | The generation knobs the client sent (`max_tokens`, `max_output_tokens`, `temperature`, `top_p`, `stream`, `reasoning_effort`, `tool_choice`, ...), keyed as sent and only when sent. |
 
 ## The response line
