@@ -186,8 +186,13 @@ CBTS. Sanity and coverage-tier multi-GPU stages are retained only if they
 are in that scope.
 Explicitly selected OnDemand and Post-Merge stages are eligible as well.
 
-`--disable-cbts` remains the explicit kill switch. Official post-merge jobs
-and infrastructure dry runs retain their existing bypasses. Auto-trigger
+`/bot run --disable-cbts` disables both tiers for one run.
+To disable only Tier 2 for new runs, set `CBTS_DISABLE_COVERAGE_SELECTION=true`
+in the Jenkins job environment. Jenkins skips coverage DB preparation.
+Tier 1 and post-merge coverage collection remain active. Unset the variable
+to restore normal Tier 2 selection.
+
+Official post-merge jobs and infrastructure dry runs bypass CBTS selection. Auto-trigger
 retention policies remain in effect within the selected scope.
 
 A null decision or selector failure runs the full command-selected scope.

@@ -1545,10 +1545,14 @@ def _cbtsCoverageDecline(String reason)
     ]
 }
 
-// Fetch and audit the touch DB for every Tier-2 residual, regardless of PR author.
-// Return the DB metadata, including compatibility declines, or null on failure.
+// Return the Tier 2 DB metadata, a decline reason, or null on an unexpected error.
 def _cbtsCoverageAudit(pipeline, globalVars, String residualPath)
 {
+    if ((env.CBTS_DISABLE_COVERAGE_SELECTION ?: "").trim().equalsIgnoreCase("true")) {
+        pipeline.echo("CBTS audit: Tier 2 disabled by CBTS_DISABLE_COVERAGE_SELECTION")
+        return _cbtsCoverageDecline("disabled by CBTS_DISABLE_COVERAGE_SELECTION")
+    }
+
     def artifactoryNetrc = ""
     try {
         // Read the original payload because globalVars supplies main when target_branch is absent.

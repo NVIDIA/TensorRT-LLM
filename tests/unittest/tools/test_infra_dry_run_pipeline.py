@@ -270,9 +270,12 @@ class InfraDryRunPipelineTest(unittest.TestCase):
         self.assertIn("trtllm_utils.uploadArtifacts(", audit)
         self.assertNotIn("curl --noproxy", audit)
 
-    def test_cbts_coverage_requires_main_before_preparing_artifacts(self) -> None:
+    def test_cbts_coverage_checks_job_switch_and_target_before_preparing_artifacts(self) -> None:
         audit = _function_body(L0_PARENT, "_cbtsCoverageAudit", "_cbtsPrNumber")
 
+        switch = audit.index("env.CBTS_DISABLE_COVERAGE_SELECTION")
+        disabled = audit.index("return _cbtsCoverageDecline(", switch)
+        self.assertLess(disabled, audit.index("readJSON("))
         self.assertIn("readJSON(text: env.gitlabTriggerPhrase, returnPojo: true)", audit)
         self.assertIn(".get('target_branch') : null", audit)
         self.assertIn("env.gitlabTargetBranch ?: (env.gitlabBranch ?: botTargetBranch)", audit)
