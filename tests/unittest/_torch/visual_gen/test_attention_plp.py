@@ -364,15 +364,21 @@ def test_plp_backend_delegates_another_head_dimension() -> None:
 
 
 @pytest.mark.parametrize("qk_dtype", QK_DTYPES)
-def test_plp_launchers_refuse_another_gpu(monkeypatch: pytest.MonkeyPatch, qk_dtype: str) -> None:
+@pytest.mark.parametrize(
+    "capability", [(9, 0), (10, 7), (12, 0)], ids=["sm_90", "sm_107", "sm_120"]
+)
+def test_plp_launchers_refuse_another_gpu(
+    monkeypatch: pytest.MonkeyPatch, capability: tuple[int, int], qk_dtype: str
+) -> None:
     """On a GPU the kernels do not run on, the first launch raises and names the GPU."""
     device = _require_blackwell()
     q, k, v = _random_qkv(64, 64, device=device)
     out = torch.empty_like(q)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (9, 0))
+    arch = f"sm_{capability[0]}{capability[1]}a"
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
     # The launchers of the FP6 and FP8 kernels look at the GPU in their first launch on a device.
     monkeypatch.setattr(fp6_fp8, "_SIDE_STREAMS", {})
-    with pytest.raises(ValueError, match="Unsupported GPU architecture sm_90a"):
+    with pytest.raises(ValueError, match=f"Unsupported GPU architecture {arch}. Supported"):
         plp_attention_launcher(qk_dtype)(q, k, v, out)
 
 

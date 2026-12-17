@@ -423,7 +423,7 @@ def test_wide_score_product_gives_identical_output(shape, producer, dtype, monke
     _require_blackwell()
     from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plp import nvfp4
 
-    if nvfp4._get_gpu_arch(torch.device("cuda")) != nvfp4.WIDE_QK_ARCH:
+    if nvfp4.plp_gpu_arch(torch.device("cuda")) != nvfp4.WIDE_QK_ARCH:
         pytest.skip("The 96-channel score product requires sm_103.")
     q, k, v = _inputs("gaussian", *shape, seed=14)
 

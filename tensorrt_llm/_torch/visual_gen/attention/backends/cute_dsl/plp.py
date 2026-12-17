@@ -118,8 +118,9 @@ class PlpAttention(AttentionBackend):
         on another backend.
 
         Raises:
-            ValueError: for a valid sequence length or a K/V cache plan, and for operands of a
-                full attention call that the kernels do not take.
+            ValueError: for a valid sequence length or a K/V cache plan, for operands of a
+                full attention call that the kernels do not take, and on a GPU the kernels do
+                not run on.
             NotImplementedError: with qk_dtype nvfp4, for a batch of more than one entry whose
                 queries x query heads is not a multiple of 4.
         """

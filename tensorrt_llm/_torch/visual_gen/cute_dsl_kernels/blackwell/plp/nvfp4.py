@@ -39,11 +39,10 @@ import torch.nn.functional as F
 from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl.fmha import (
     _check_cute_runtime_available,
     _cute_dsl_import_error,
-    _get_gpu_arch,
 )
 from tensorrt_llm.logger import logger
 
-from . import HEAD_DIM
+from . import HEAD_DIM, plp_gpu_arch
 
 if _cute_dsl_import_error is None:
     import cutlass
@@ -769,7 +768,7 @@ def cute_dsl_fmha_plp_fwd(
         kv_multicast,
         is_persistent,
         o.dtype,
-        _get_gpu_arch(o.device),
+        plp_gpu_arch(o.device),
         (batch, num_queries, num_keys, heads_q, heads_k, sms),
         packed_tail,
         inputs.wide_qk,
@@ -810,7 +809,7 @@ _PACK_CACHE: dict = {}
 def _wide_qk(device: torch.device, heads_q: int, num_queries: int, num_keys: int) -> bool:
     """Whether the kernel runs with the 96-channel score product for this problem."""
     return (
-        _get_gpu_arch(device) == WIDE_QK_ARCH
+        plp_gpu_arch(device) == WIDE_QK_ARCH
         and heads_q * num_queries * num_keys >= WIDE_QK_MIN_WORK
     )
 
@@ -893,7 +892,7 @@ def _launch_pack_kv(
         cute_typing.Int32(heads_k),
         cuda_driver.CUstream(stream.cuda_stream),
     )
-    key = (_get_gpu_arch(device), wide_qk)
+    key = (plp_gpu_arch(device), wide_qk)
     compiled = _PACK_CACHE.get(key)
     if compiled is None:
         compiled = cute.compile(launch_pack_kv, *args, None, wide_qk)
@@ -930,7 +929,7 @@ def _pack_query_tail(
         cute_typing.Int32(heads_q),
     )
     cu_stream = cuda_driver.CUstream(stream.cuda_stream)
-    key = (_get_gpu_arch(device), "query_tail", heads_k)
+    key = (plp_gpu_arch(device), "query_tail", heads_k)
     compiled = _PACK_CACHE.get(key)
     if compiled is None:
         compiled = cute.compile(launch_pack_query_tail, *args, heads_k, cu_stream)
@@ -1049,7 +1048,7 @@ def plp_prepare(
     query_tiles_per_cta = group * -(-num_queries // TILE) // query_pack_ctas
     queries_on_tensor_cores = query_tiles_per_cta >= QUERY_PACK_MIN_TILES
     wide_qk = packed and _wide_qk(device, heads_q, num_queries, num_keys)
-    key = (group, _get_gpu_arch(device), packed, queries_on_tensor_cores, wide_qk)
+    key = (group, plp_gpu_arch(device), packed, queries_on_tensor_cores, wide_qk)
     kernels = _PREPARE_CACHE.get(key)
     # Once the centers are known, the keys and the values depend on nothing the queries
     # produce: they run on a second stream, joined before returning.

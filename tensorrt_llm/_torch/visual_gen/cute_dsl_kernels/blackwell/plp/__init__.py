@@ -23,7 +23,23 @@ kernels/   — the CuTe DSL kernels
 
 from collections.abc import Callable
 
+import torch
+
 HEAD_DIM = 128
+# The GPU architectures the kernels run on.
+GPU_ARCHS = ("sm_100a", "sm_103a")
+
+
+def plp_gpu_arch(device: torch.device | None = None) -> str:
+    """The architecture of a GPU the PLP kernels run on, one of GPU_ARCHS; raises ValueError
+    for another GPU."""
+    major, minor = torch.cuda.get_device_capability(device)
+    arch = f"sm_{major}{minor}a"
+    if arch not in GPU_ARCHS:
+        raise ValueError(
+            f"Unsupported GPU architecture {arch}. Supported architectures: {', '.join(GPU_ARCHS)}."
+        )
+    return arch
 
 
 def plp_attention_launcher(qk_dtype: str) -> Callable:
