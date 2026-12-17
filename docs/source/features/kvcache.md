@@ -53,6 +53,31 @@ See [this example](../examples/kvcacheconfig.md) for an example of how to use Kv
 
 Perhaps the most important property is ```dtype``` which specifies what data type is held in KV cache. The default 'auto' specifies that data type should be inferred from model config.
 
+#### ModelOpt layer-wise KV cache
+
+Leave `kv_cache_config.dtype` at `auto` to use the checkpoint's KV recipe.
+An explicit KV dtype overrides the recipe for all layers.
+ModelOpt stores the recipe in `hf_quant_config.json` or in the `quantization_config` field of `config.json`.
+The following example shows the quantization fields for two Qwen3 layers.
+
+```json
+{
+  "kv_cache_quant_algo": "MIXED_PRECISION",
+  "kv_cache_schema_version": 1,
+  "kv_cache_quantized_layers": {
+    "model.layers.0.self_attn": {"quant_algo": "FP8"},
+    "model.layers.1.self_attn": {"quant_algo": "NVFP4"}
+  }
+}
+```
+
+Each layer uses the same format for keys and values. Other layers keep the model dtype.
+KV cache manager V2 allocates each layer's data and NVFP4 block scales at their native sizes.
+The recipe leaves weight quantization unchanged. Each NVFP4 layer needs a QKV projection that supplies KV scales.
+
+Use dense Qwen3 with the TRTLLM attention backend, head dimension 128 and 32 or 64 tokens per block.
+NVFP4 requires SM100 or SM103. Use one pipeline stage without speculative decoding, cache transfer or offload.
+
 ### How Much Memory is Allocated to KV Cache
 
 Property ```free_gpu_memory_fraction``` is a ratio > 0 and < 1 that specifies how much of free GPU memory should be allocated to KV cache. The default is 90% (ratio of 0.9). If ```max_tokens``` is also set, KV cache will determine how much memory is needed to hold ```max_tokens``` and will allocate the lesser of ```max_tokens``` and ```free_gpu_memory_fraction```.

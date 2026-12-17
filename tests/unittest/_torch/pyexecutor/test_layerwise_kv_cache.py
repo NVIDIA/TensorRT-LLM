@@ -1,0 +1,115 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+from types import SimpleNamespace
+from weakref import ref
+
+import pytest
+import torch
+from transformers import Qwen3Config
+
+from tensorrt_llm._torch.attention.attention import Attention
+from tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen import (
+    FlashInferTrtllmGenFmha,
+)
+from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.models.modeling_utils import apply_layerwise_kv_cache_quant_config
+from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
+from tensorrt_llm._torch.pyexecutor.model_loader import (
+    _resolve_layerwise_kv_cache,
+    validate_and_set_kv_cache_quant,
+)
+from tensorrt_llm.bindings import DataType
+from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+from tensorrt_llm.models.modeling_utils import QuantConfig
+
+pytestmark = pytest.mark.cpu_only
+
+
+def test_explicit_dtype_overrides_recipe():
+    config = ModelConfig(
+        layerwise_kv_cache_quant_algos={"model.layers.0.self_attn": "NVFP4"},
+        quant_config_dict={"proj": QuantConfig(quant_algo="FP8")},
+    )
+    assert not config.quant_config.quant_mode.has_fp8_kv_cache()
+    assert not config.quant_config_dict["proj"].layer_quant_mode.has_fp8_kv_cache()
+    args = SimpleNamespace(kv_cache_config=KvCacheConfig(dtype="fp8"))
+    resolved = _resolve_layerwise_kv_cache(config, args)
+    validate_and_set_kv_cache_quant(resolved, args.kv_cache_config.dtype)
+    assert not resolved.layerwise_kv_cache_quant_algos
+    assert resolved.quant_config.quant_mode.has_fp8_kv_cache()
+    assert resolved.quant_config_dict["proj"].layer_quant_mode.has_fp8_kv_cache()
+    assert config.quant_config.kv_cache_quant_algo is None
+
+
+def _attention(index, quant):
+    # Construct only the modules that receive the recipe. No weights or CUDA context.
+    layer = Attention.__new__(Attention)
+    torch.nn.Module.__init__(layer)
+    layer.layer_idx = index
+    layer.num_key_value_heads = 2
+    layer.head_dim = 128
+    layer.quant_config = quant
+    layer.qkv_proj = torch.nn.Module()
+    layer.qkv_proj.quant_config = quant
+    return layer
+
+
+def test_layerwise_kv_data_and_scales():
+    shared = QuantConfig(quant_algo="FP8")
+    assert not shared.layer_quant_mode.has_fp4_kv_cache()
+    layers = {f"model.layers.{i}.self_attn": _attention(i, shared) for i in (2, 0, 1)}
+    recipe = {"model.layers.0.self_attn": "FP8", "model.layers.1.self_attn.attn": "NVFP4"}
+    apply_layerwise_kv_cache_quant_config(recipe, iter(layers.items()))
+    for layer in layers.values():
+        assert layer.qkv_proj.quant_config == layer.quant_config
+        assert layer.quant_config.quant_algo == shared.quant_algo
+        layer.attn = SimpleNamespace(quant_mode=layer.quant_config.layer_quant_mode)
+    assert shared.kv_cache_quant_algo is None
+    config = ModelConfig(
+        pretrained_config=Qwen3Config(num_hidden_layers=3, dtype=torch.bfloat16),
+        layerwise_kv_cache_quant_algos=recipe,
+    )
+    config.extra_attrs["attn_layers"] = {name: ref(layer) for name, layer in layers.items()}
+    creator = KvCacheCreator.__new__(KvCacheCreator)
+    creator._model_engine = SimpleNamespace(model=SimpleNamespace(model_config=config))
+    creator._kv_cache_manager_cls = KVCacheManagerV2
+    with pytest.raises(ValueError, match="NVFP4 KV scales"):
+        creator._build_layerwise_kv_cache_specs()
+    projection = layers["model.layers.1.self_attn"].qkv_proj
+    projection.kv_scales = projection.inv_kv_scales = torch.ones(3)
+    specs = creator._build_layerwise_kv_cache_specs()
+    assert specs is not None
+    assert [s.dtype for s in specs] == [DataType.FP8, DataType.NVFP4, DataType.BF16]
+    assert [s.bytes_per_token() for s in specs] == [512, 288, 1024]
+    assert specs[1].buffer_roles == (
+        Role.KEY,
+        Role.VALUE,
+        Role.KEY_BLOCK_SCALE,
+        Role.VALUE_BLOCK_SCALE,
+    )
+    cost, _ = KVCacheManagerV2.get_cache_size_per_token(
+        config, config.mapping, layer_specs=specs, tokens_per_block=32, max_seq_len=1024
+    )
+    assert cost == 512 + 288 + 1024
+
+    manager = KVCacheManagerV2.__new__(KVCacheManagerV2)
+    manager.layer_specs = specs
+    manager.layer_offsets = {s.global_layer_id: i for i, s in enumerate(specs)}
+    manager.dtype = DataType.BF16
+    metadata = SimpleNamespace(kv_cache_manager=manager, is_cross=False)
+    fmha = SimpleNamespace(attn=SimpleNamespace(layer_idx=1))
+    assert FlashInferTrtllmGenFmha._get_kv_cache_dtype(fmha, metadata) == DataType.NVFP4
+    metadata.is_cross = True
+    assert FlashInferTrtllmGenFmha._get_kv_cache_dtype(fmha, metadata) == DataType.BF16
+
+
+def test_layerwise_kv_rejects_unresolved_and_conflicting_layers():
+    layer = _attention(0, QuantConfig())
+    with pytest.raises(ValueError, match="unknown attention layers"):
+        apply_layerwise_kv_cache_quant_config({"typo": "FP8"}, iter([("layer", layer)]))
+    with pytest.raises(ValueError, match="Conflicting"):
+        apply_layerwise_kv_cache_quant_config(
+            {"layer": "FP8", "layer.attn": "NVFP4"}, iter([("layer", layer)])
+        )

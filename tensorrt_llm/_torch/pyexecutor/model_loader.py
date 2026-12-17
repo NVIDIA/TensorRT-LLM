@@ -37,7 +37,7 @@ from tensorrt_llm.llmapi.llm_utils import (_resolve_kv_cache_manager_v2_auto,
                                            apply_model_defaults_to_llm_args)
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
-from tensorrt_llm.models.modeling_utils import QuantAlgo
+from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 from tensorrt_llm.quantization.utils.fp4_utils import float4_e2m1x2
 
 from ...llmapi.llm_args import CheckpointIOPolicy, LoadFormat
@@ -228,6 +228,62 @@ def validate_and_set_mamba_ssm_cache_dtype(
     config.quant_config.mamba_ssm_cache_dtype = mamba_ssm_cache_dtype
     config.quant_config.mamba_ssm_stochastic_rounding = mamba_ssm_stochastic_rounding
     config.quant_config.mamba_ssm_philox_rounds = mamba_ssm_philox_rounds
+
+
+def _resolve_layerwise_kv_cache(model_config: ModelConfig,
+                                llm_args: TorchLlmArgs) -> ModelConfig:
+    if not model_config.layerwise_kv_cache_quant_algos:
+        return model_config
+    cache = llm_args.kv_cache_config
+    if cache.dtype != "auto":
+        # The explicit override mutates these configs. Drop cached quantization modes.
+        per_layer = model_config.quant_config_dict
+        return model_config.copy_with(
+            layerwise_kv_cache_quant_algos={},
+            quant_config=QuantConfig.model_validate(
+                model_config.quant_config.model_dump()),
+            quant_config_dict={
+                name: QuantConfig.model_validate(quant.model_dump())
+                for name, quant in per_layer.items()
+            } if per_layer is not None else None)
+
+    from ._util import is_disagg_enabled
+
+    config = model_config.pretrained_config
+    mapping = model_config.mapping
+    if (config.architectures != ["Qwen3ForCausalLM"]
+            or model_config.modeling_v2_target is not None
+            or model_config.attn_backend != "TRTLLM"
+            or model_config.sparse_attention_config is not None
+            or getattr(config, "use_sliding_window", False)):
+        raise UnsupportedError(
+            "Layer-wise KV cache currently requires dense Qwen3 with TRTLLM attention."
+        )
+    if (cache.use_kv_cache_manager_v2 is not True
+            or cache.tokens_per_block not in (32, 64)
+            or getattr(config, "head_dim", None) != 128):
+        raise UnsupportedError(
+            "Layer-wise KV cache requires KVCacheManagerV2, 32 or 64 tokens per block "
+            "and head dimension 128.")
+    if (mapping.pp_size != 1 or mapping.cp_size != 1
+            or mapping.enable_attention_dp or llm_args.max_beam_width != 1
+            or llm_args.speculative_config is not None
+            or llm_args.sleep_config is not None
+            or llm_args.kv_connector_config is not None
+            or llm_args.kv_cache_compression_config is not None
+            or is_disagg_enabled(llm_args.cache_transceiver_config)
+            or llm_args.enable_locality_domains or cache.host_cache_size
+            or cache.disk_cache_size or cache.remote_cache_config is not None
+            or cache.max_attention_window is not None):
+        raise UnsupportedError(
+            "Layer-wise KV cache currently supports ordinary single-stage "
+            "serving without speculation, context parallelism, window overrides, "
+            "offload or cache transfer.")
+    if ("NVFP4" in model_config.layerwise_kv_cache_quant_algos.values()
+            and get_sm_version() not in (100, 103)):
+        raise UnsupportedError(
+            "Layer-wise NVFP4 KV cache currently requires SM100 or SM103.")
+    return model_config
 
 
 def validate_and_set_kv_cache_quant(model_config: ModelConfig,
@@ -2153,6 +2209,7 @@ class ModelLoader:
         validate_encoder_decoder_tp_scope(config)
         validate_encoder_decoder_kv_cache_config(config,
                                                  self.llm_args.kv_cache_config)
+        config = _resolve_layerwise_kv_cache(config, self.llm_args)
         validate_and_set_kv_cache_quant(config,
                                         self.llm_args.kv_cache_config.dtype)
         validate_fp4_mla_config(config, self.llm_args)
