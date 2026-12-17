@@ -7,7 +7,7 @@ from __future__ import annotations
 import weakref
 from collections import Counter
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pytest
 import torch
@@ -42,6 +42,7 @@ if TYPE_CHECKING:
         AttentionForwardArgs,
         AttentionInputType,
     )
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.backend import CSA2TrtllmAttention
     from tensorrt_llm._torch.attention.backends.sparse.csa2.module import DeepseekV41Attention
     from tensorrt_llm._torch.distributed import AllReduceStrategy
     from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
@@ -4225,7 +4226,10 @@ def test_context_query_stays_unit_scale_fp8(monkeypatch, fused_context_cache, kv
     # BF16 staging of the same weights is the higher-precision reference.
     reference_layers, _ = _native_context_layers(manager.layout, "auto", weights)
     for model, reference in zip(layers, reference_layers, strict=True):
-        assert model.backend.fused_context and not reference.backend.native_fp8
+        assert (
+            cast("CSA2TrtllmAttention", model.backend).fused_context
+            and not cast("CSA2TrtllmAttention", reference.backend).native_fp8
+        )
         for norm in (model.kv_norm, reference.kv_norm):
             norm.weight.data.fill_(kv_magnitude)
     hidden = torch.randn(
@@ -4282,10 +4286,12 @@ def test_prims_ts_context_reads_projected_unit_scale_query(monkeypatch, fused_co
     layers, _ = _native_context_layers(
         manager.layout, sparse_options={"compute_backend": "prims_ts"}
     )
-    assert all(model.backend.compute_backend == "prims_ts" for model in layers)
+    assert all(
+        cast("CSA2TrtllmAttention", model.backend).compute_backend == "prims_ts" for model in layers
+    )
     # PrimTS takes the fused context kernel on the fp8 KV cache only, so it attends these
     # fp8_ds_mla context tiles itself.
-    assert not any(model.backend.fused_context for model in layers)
+    assert not any(cast("CSA2TrtllmAttention", model.backend).fused_context for model in layers)
     hidden = torch.randn(
         sum(request.prompt_len for request in requests), 256, device="cuda", dtype=torch.bfloat16
     )
@@ -4424,8 +4430,14 @@ def test_prims_ts_context_runs_fused_kernel(monkeypatch, fused_context_cache):
         manager.layout, kv_cache_dtype, weights, sparse_options={"compute_backend": "prims_ts"}
     )
     for model in layers:
-        assert model.backend.compute_backend == "prims_ts" and model.backend.fused_context
-        assert model.backend.kv_input_mode == "packed" and not model.backend.native_fp8
+        assert (
+            cast("CSA2TrtllmAttention", model.backend).compute_backend == "prims_ts"
+            and cast("CSA2TrtllmAttention", model.backend).fused_context
+        )
+        assert (
+            cast("CSA2TrtllmAttention", model.backend).kv_input_mode == "packed"
+            and not cast("CSA2TrtllmAttention", model.backend).native_fp8
+        )
     hidden = torch.randn(
         sum(request.prompt_len for request in requests), 256, device="cuda", dtype=torch.bfloat16
     )
@@ -4461,7 +4473,7 @@ def test_prims_ts_context_runs_fused_kernel(monkeypatch, fused_context_cache):
         torch.testing.assert_close(value[~tied], reference[~tied], atol=0, rtol=0)
     calls.clear()
     for model in layers:
-        model.backend.fused_context = False
+        cast("CSA2TrtllmAttention", model.backend).fused_context = False
     own, own_metadata = _prefill(layers, manager, requests, hidden)
     assert not calls and attended == [hidden.shape[0]] * len(layers)
     bf16, _ = _native_context_layers(
@@ -4506,7 +4518,7 @@ def test_prims_ts_reuse_layer_reads_its_owners_main_bank(monkeypatch, fused_cont
     )
     for model in layers:
         # PrimTS attends the context tiles itself, from the context MAIN bank.
-        model.backend.fused_context = False
+        cast("CSA2TrtllmAttention", model.backend).fused_context = False
     hidden = torch.randn(
         sum(request.prompt_len for request in requests), 256, device="cuda", dtype=torch.bfloat16
     )
