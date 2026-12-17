@@ -811,6 +811,15 @@ def install_kernel_class() -> None:
     megamoe_kernels.BlackwellInferenceMegaMoE = DepBlackwellMegaMoeKernel
 
 
+def uninstall_kernel_class() -> None:
+    """Give the MegaMoE op back its stock Blackwell kernel class if this ModelCore's class is installed; for a
+    construction that failed after installing it."""
+    from tensorrt_llm._torch.moe.kernels import megamoe_kernels
+
+    if megamoe_kernels.BlackwellInferenceMegaMoE is DepBlackwellMegaMoeKernel:
+        megamoe_kernels.BlackwellInferenceMegaMoE = BlockScaledSwapAbMegaMoeKernel
+
+
 def kernel_class_installed() -> bool:
     from tensorrt_llm._torch.moe.kernels import megamoe_kernels
 

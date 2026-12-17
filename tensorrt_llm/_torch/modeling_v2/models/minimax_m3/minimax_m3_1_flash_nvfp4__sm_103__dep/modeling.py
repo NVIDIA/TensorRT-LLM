@@ -89,21 +89,29 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm103Dep(MiniMaxM3VLForConditionalGeneration
             raise NoTarget(
                 f"the MiniMax-M3.1-Flash sm_103 DEP ModelCore does not serve this deployment: {cap_refusal}"
             )
-        for _, area in _AREAS:
-            area.prepare(plan)
-        super().__init__(model_config)
-        self.runtime_hooks = dep_runtime_hooks()
-        _, moe_layer_ids = get_moe_layer_ids(get_text_config(model_config.pretrained_config))
-        refused = moe_identity_refusals(
-            self.model.layers, moe_layer_ids, MoESchedulerKind.FUSED_COMM
-        )
-        if refused:
-            raise RuntimeError(
-                "the MiniMax-M3.1-Flash sm_103 DEP ModelCore requires every MoE layer on the MegaMoE CuTe DSL NVFP4 "
-                "implementation with fused communication; refused: " + "; ".join(refused)
+        # The MegaMoE kernel class is set for the process; a construction that fails puts the stock class back if
+        # this construction set it.
+        sets_kernel_class = not _megamoe.prepared()
+        try:
+            for _, area in _AREAS:
+                area.prepare(plan)
+            super().__init__(model_config)
+            self.runtime_hooks = dep_runtime_hooks()
+            _, moe_layer_ids = get_moe_layer_ids(get_text_config(model_config.pretrained_config))
+            refused = moe_identity_refusals(
+                self.model.layers, moe_layer_ids, MoESchedulerKind.FUSED_COMM
             )
-        self._dep_plan = plan
-        self._dep_installed = {name: area.install(self, plan) for name, area in _AREAS}
+            if refused:
+                raise RuntimeError(
+                    "the MiniMax-M3.1-Flash sm_103 DEP ModelCore requires every MoE layer on the MegaMoE CuTe DSL "
+                    "NVFP4 implementation with fused communication; refused: " + "; ".join(refused)
+                )
+            self._dep_plan = plan
+            self._dep_installed = {name: area.install(self, plan) for name, area in _AREAS}
+        except BaseException:
+            if sets_kernel_class:
+                _megamoe.release()
+            raise
         self._dep_transformed: Dict[str, int] = {}
         self._dep_finalized: Dict[str, Dict[str, int]] = {}
 

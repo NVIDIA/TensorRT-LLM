@@ -183,14 +183,20 @@ class DepMoE(MiniMaxM3MoE):
 
         if self.shared_experts is None:
             return _compute_routed_output()
-        routed_output, shared_output = maybe_execute_in_parallel(
-            _compute_routed_output,
-            lambda: self._shared_expert(hidden_states, lora_params),
-            self.event_dict[EventType.Main],
-            self.event_dict[EventType.MoeShared],
-            self.aux_stream,
-            disable_on_compile=True,
-        )
+        try:
+            routed_output, shared_output = maybe_execute_in_parallel(
+                _compute_routed_output,
+                lambda: self._shared_expert(hidden_states, lora_params),
+                self.event_dict[EventType.Main],
+                self.event_dict[EventType.MoeShared],
+                self.aux_stream,
+                disable_on_compile=True,
+            )
+        except BaseException:
+            # A failed forward leaves no deferred request behind for a later launch to find.
+            if defer_backend is not None:
+                defer_backend.m31_clear_deferred_topk_reduce()
+            raise
         deferred = (
             defer_backend.m31_take_deferred_topk_reduce() if defer_backend is not None else None
         )

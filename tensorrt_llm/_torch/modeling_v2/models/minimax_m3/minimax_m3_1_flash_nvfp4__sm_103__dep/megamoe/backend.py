@@ -449,6 +449,13 @@ class DepMegaMoe(TrtllmCutedslMegaMoeNvfp4Impl):
         self._pending_unreduced_slot = [None]
         return True
 
+    def m31_clear_deferred_topk_reduce(self) -> None:
+        """Drop the request and whatever the launch recorded for it, without reducing; for a forward that failed
+        before taking the plane."""
+        self._pending_unreduced_slot = None
+        self._dep_defer_rows = None
+        self._dep_last_launch = None
+
     def m31_take_deferred_topk_reduce(self):
         """The `layers.kernels.m31_moe_tail.DeferredTopkReduce` of the launch the last request deferred (its plane,
         the scores the reduce applies, and the launch's epoch arrival words), or None; clears the request."""
