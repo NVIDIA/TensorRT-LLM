@@ -21,8 +21,8 @@ kv_cache_config:
   # Pages and recurrent-state slots are split for this average sequence length.
   avg_seq_len: 65536
   mamba_ssm_cache_dtype: bfloat16
-  # Prefix caching. The architecture defaults to no block reuse; reuse needs recurrent-state
-  # snapshots: one two tokens before each prompt's end, kept for the conversation's last 3 turns.
+  # Block reuse. The architecture defaults to reuse off; it requires recurrent-state snapshots.
+  # Snapshot two tokens before each prompt's end and retain the conversation's last 3 turns.
   enable_block_reuse: true
   block_reuse_config:
     policy: per_conversation

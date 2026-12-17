@@ -194,3 +194,16 @@ def test_block_major_decode_moe_condition():
     ):
         spec = None if draft is None else SimpleNamespace(max_draft_len=draft)
         assert moe_tpb_enabled(mapping(member), mbs, spec) is expected
+
+
+def test_set_guided_decoder_forwards_to_spec_worker():
+    """Guided decoding installs on the spec worker when MTP is enabled and returns False otherwise."""
+    shell = TARGET.__new__(TARGET)
+    shell.spec_worker = None
+    sentinel = object()
+    assert shell.set_guided_decoder(sentinel) is False
+
+    seen = []
+    shell.spec_worker = SimpleNamespace(set_guided_decoder=lambda gd: (seen.append(gd), True)[1])
+    assert shell.set_guided_decoder(sentinel) is True
+    assert seen == [sentinel]

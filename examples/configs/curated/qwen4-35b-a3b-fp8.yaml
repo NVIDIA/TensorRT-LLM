@@ -12,7 +12,8 @@
 trust_remote_code: true
 max_batch_size: 16
 enable_chunked_prefill: true
-# The vision encoder runs on a separate budget from the decoder.
+# Sizes the built-in encoder on fallback; the sm_103 ModelCore runs the vision tower inline in
+# prefill and ignores these.
 encoder_max_batch_size: 8
 encoder_max_num_tokens: 65536
 cuda_graph_config:
@@ -20,8 +21,8 @@ cuda_graph_config:
   max_batch_size: 16
 kv_cache_config:
   free_gpu_memory_fraction: 0.5
-  # Prefix caching. The architecture defaults to no block reuse; reuse needs recurrent-state
-  # snapshots, without an interval the engine turns it off again.
+  # Block reuse. The architecture defaults to reuse off; it requires recurrent-state snapshots,
+  # and without a snapshot placement (an interval or offsets) the engine turns it off again.
   enable_block_reuse: true
   mamba_state_config:
     periodic_snapshot_interval: 256

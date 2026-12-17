@@ -255,6 +255,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.pyexecutor.guided_decoder import CapturableGuidedDecoder
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
 from .. import ple_host_table as _ple_host
@@ -6430,6 +6431,11 @@ class ModelingV2Qwen435bA3bBf16Sm103Default(
             max_positions=getattr(model, "max_positions", None),
             disable_mm_encoder=bool(getattr(model, "disable_mm_encoder", False)),
         )
+
+    def set_guided_decoder(self, guided_decoder: "CapturableGuidedDecoder") -> bool:
+        if self.spec_worker is not None:
+            return self.spec_worker.set_guided_decoder(guided_decoder)
+        return False
 
     def forward(
         self,

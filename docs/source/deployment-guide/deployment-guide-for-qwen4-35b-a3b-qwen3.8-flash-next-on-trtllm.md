@@ -1,10 +1,10 @@
-# Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware
+# Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell & Hopper Hardware
 
 ## Introduction
 
 This guide describes how to serve Qwen4-35B-A3B and Qwen3.8-Flash-Next with the TensorRT LLM PyTorch backend. It covers the BF16, block-scaled FP8, and NVFP4 checkpoints, aggregated and disaggregated serving, MTP speculative decoding, and image- and video-language input.
 
-The Hugging Face checkpoints are composite vision-language models registered as `Qwen4ExpForConditionalGeneration` (`model_type: qwen4_moe` for Qwen4-35B-A3B, `qwen4_exp` for Qwen3.8-Flash-Next). Language-only serving flattens them to the text decoder, which TensorRT LLM registers as `Qwen4ExpForCausalLM`. The same decoder serves both modes; the vision tower is loaded unless `disable_mm_encoder: true` is set.
+The Hugging Face checkpoints are composite vision-language models mapped to `Qwen4ExpForConditionalGeneration` (`Qwen4MoeForConditionalGeneration` with `model_type: qwen4_moe` for Qwen4-35B-A3B; `model_type: qwen4_exp` for Qwen3.8-Flash-Next). Language-only serving flattens them to the text decoder, which TensorRT LLM registers as `Qwen4ExpForCausalLM`. The same decoder serves both modes; the vision tower is loaded unless `disable_mm_encoder: true` is set.
 
 The decoder is a hybrid model rather than a plain MoE transformer. It interleaves Gated DeltaNet (GDN) linear-attention layers with QSA sparse full-attention layers, routes tokens through routed experts (256 experts with top-8 routing on Qwen4-35B-A3B; 512 experts with top-10 routing on Qwen3.8-Flash-Next) plus a shared expert, mixes several residual streams with Hyper-Connections, and adds a PLE n-gram side path. One recurrent MTP module ships with the checkpoint.
 
@@ -14,9 +14,9 @@ The BF16, block-FP8, and NVFP4 checkpoints support the same feature set:
 
 | Capability | Status |
 |---|---|
-| Aggregated and disaggregated serving | Supported |
+| Aggregated and disaggregated serving | Supported (text-only for disaggregated) |
 | MTP speculative decoding with draft length 3 | Supported |
-| Image- and video-language input | Supported |
+| Image- and video-language input | Supported (aggregated; precomputed embeddings require `modeling_v2: off` on `sm_103`) |
 | Tensor, expert, and attention data parallelism (TP, EP, ADP) | Supported |
 | Chunked prefill | Supported |
 | FP8 and NVFP4 KV cache | Supported |
@@ -49,7 +49,7 @@ The FP8 checkpoint is pre-quantized. It is not produced by enabling an FP8 optio
 
 ## GPU Requirements
 
-The following table lists the minimum resources for each checkpoint. Configurations that enable PLE host offload or a host KV cache tier require additional host memory.
+The following table lists the minimum resources for each checkpoint. These minimums assume the PLE n-gram table stays in host memory (always on host for the Qwen4-35B-A3B `sm_103` ModelCore, or via `TRTLLM_QWEN4_EXP_PLE_HOST_OFFLOAD=1` on the built-in model). Configurations that also add a host KV cache tier require additional host memory.
 
 | Checkpoint | Platform | Minimum GPUs | GPU memory per GPU | Host memory |
 |---|---|---:|---:|---:|
@@ -87,13 +87,17 @@ If you want to use latest main branch, you can choose to build from source to in
 
 ### PLE Table Host Offload
 
-The PLE n-gram table is a large weight that is read once per token. Offloading it to pinned host memory frees device memory for the KV cache at the cost of host memory and a host-to-device read. Enable it in the environment of every worker before starting the server:
+The PLE n-gram table is a large weight read once per token. Keeping it in pinned host memory frees GPU memory for the KV cache at the cost of host memory and a host-to-device read.
+
+Under `modeling_v2: auto`, routing builds the Qwen4-35B-A3B ModelCore on `sm_103` when it admits the deployment. The ModelCore always keeps the PLE table in pinned host memory, ignores `TRTLLM_QWEN4_EXP_PLE_HOST_OFFLOAD`, and logs `ple n-gram table: ...` at startup. Set `TRTLLM_MODELING_V2_PLE_HOST_TABLE` to choose one copy per `node` (default, shared among one user's processes in one network namespace, falling back to `server` or `rank` with a warning), per `server`, or per `rank`.
+
+On the built-in model (for example Qwen3.8-Flash-Next, RTX PRO 6000, or `modeling_v2: off`), enable host offload in the environment of every worker before starting the server (or via `env_overrides` as in [`qwen4-35b-a3b-bf16-rtx-pro-6000.yaml`](../../../examples/configs/curated/qwen4-35b-a3b-bf16-rtx-pro-6000.yaml)):
 
 ```shell
 export TRTLLM_QWEN4_EXP_PLE_HOST_OFFLOAD=1
 ```
 
-This is an environment-only option (for example via `env_overrides` in [`qwen4-35b-a3b-bf16-rtx-pro-6000.yaml`](../../../examples/configs/curated/qwen4-35b-a3b-bf16-rtx-pro-6000.yaml)); the Qwen4-35B-A3B GB300 configurations keep the PLE table on GPU and leave it unset. It moves the table only. The per-request PLE short-convolution state and n-gram context stay in the cache manager on the device, and remain part of every disaggregated handoff.
+In both implementations, offloading moves the n-gram table only. The per-request PLE short-convolution state and n-gram context stay in the cache manager on the device and remain part of every disaggregated handoff.
 
 ### Recommended Performance Settings
 
@@ -118,12 +122,12 @@ EXTRA_LLM_API_FILE=${TRTLLM_DIR}/examples/configs/curated/qwen3.8-flash-next.yam
 | Qwen3.8-Flash-Next disaggregated context worker | [`qwen3.8-flash-next-disagg-ctx.yaml`](../../../examples/configs/curated/qwen3.8-flash-next-disagg-ctx.yaml) |
 | Qwen3.8-Flash-Next disaggregated generation worker | [`qwen3.8-flash-next-disagg-gen.yaml`](../../../examples/configs/curated/qwen3.8-flash-next-disagg-gen.yaml) |
 
-`Qwen4ExpForCausalLM` already selects QSA sparse attention and KV cache manager V2, and already disables block reuse, so these files set only what differs from those defaults. They target the block-FP8 and NVFP4 checkpoints on one GPU; size `max_batch_size`, `max_num_tokens`, and `max_seq_len` for your workload before treating them as a performance baseline.
+`Qwen4ExpForCausalLM` already selects QSA sparse attention and KV cache manager V2, and already disables block reuse, so these files set only what differs from those defaults. Size `max_batch_size`, `max_num_tokens`, and `max_seq_len` for your workload before treating them as a performance baseline.
 
-To adapt them:
+To adapt the `qwen3.8-flash-next*.yaml` files (which target block-FP8 and NVFP4 on one GPU):
 
-* **BF16**: set `tensor_parallel_size: 2` and `moe_config.backend: CUTLASS`.
-* **Four GPUs**: set `tensor_parallel_size: 4` and `moe_expert_parallel_size: 4`, and leave `moe_tensor_parallel_size` at `1` so each expert keeps its complete intermediate dimension. Add `enable_attention_dp: true` with `enable_lm_head_tp_in_adp: true` for the throughput-oriented layout.
+* **Qwen3.8-Flash-Next BF16**: set `tensor_parallel_size: 2` and `moe_config.backend: CUTLASS`. (For Qwen4-35B-A3B BF16 on one B300/GB300 GPU, use `qwen4-35b-a3b-bf16.yaml` directly; setting `moe_config.backend: CUTLASS` or `DEEPGEMM` on Qwen4-35B-A3B falls back to the built-in model.)
+* **Four GPUs**: set `tensor_parallel_size: 4` and `moe_expert_parallel_size: 4`, and leave `moe_tensor_parallel_size` at `1` so each expert keeps its complete intermediate dimension. Add `enable_attention_dp: true` with `enable_lm_head_tp_in_adp: true` for the throughput-oriented layout (note: `enable_lm_head_tp_in_adp` falls back to the built-in model on Qwen4-35B-A3B).
 * **No speculative decoding**: remove the `speculative_config` block.
 
 #### Non-greedy MTP
@@ -169,9 +173,9 @@ The chat template pre-injects a `<think>` block, so reasoning starts at the begi
 
 ### Disaggregated Serving
 
-Disaggregated serving separates prefill (context) and decode (generation) onto different workers. For this model the transferred request state is larger than an attention KV cache: it also carries the QSA index state, the GDN recurrent state, and the PLE n-gram context and short-convolution state. Only the Python NIXL transceiver can move that state, and this model does not declare a preferred runtime, so both workers must set `cache_transceiver_config.transceiver_runtime` to `PYTHON` explicitly. Leaving it at its `auto` default selects the C++ transceiver, and KV cache manager V2 then rejects the configuration rather than serving wrong results.
+Disaggregated serving separates prefill (context) and decode (generation) onto different workers (text requests only; image and video requests require aggregated serving). For this model the transferred request state is larger than an attention KV cache: it also carries the QSA index state, the GDN recurrent state, and the PLE n-gram context and short-convolution state. Only the Python NIXL transceiver can move that state, and this model does not declare a preferred runtime, so both workers must set `cache_transceiver_config.transceiver_runtime` to `PYTHON` explicitly. Leaving it at its `auto` default selects the C++ transceiver, and KV cache manager V2 then rejects the configuration rather than serving wrong results.
 
-Use [`qwen3.8-flash-next-disagg-ctx.yaml`](../../../examples/configs/curated/qwen3.8-flash-next-disagg-ctx.yaml) and [`qwen3.8-flash-next-disagg-gen.yaml`](../../../examples/configs/curated/qwen3.8-flash-next-disagg-gen.yaml) for the two workers (for Qwen4-35B-A3B, pass `--set moe_config.backend=AUTO` on both workers). Both must load the same checkpoint revision, use the same parallel layout, and use the same PLE host-offload setting. Add `speculative_config` to the generation worker only. For long generations, raise `cache_transceiver_config.kv_transfer_timeout_ms` above the expected request duration.
+Use [`qwen3.8-flash-next-disagg-ctx.yaml`](../../../examples/configs/curated/qwen3.8-flash-next-disagg-ctx.yaml) and [`qwen3.8-flash-next-disagg-gen.yaml`](../../../examples/configs/curated/qwen3.8-flash-next-disagg-gen.yaml) for the two workers (for Qwen4-35B-A3B, pass `--set moe_config.backend=AUTO` on both workers). Both must load the same checkpoint revision and use the same parallel layout. Add `speculative_config` to the generation worker only. For long generations, raise `cache_transceiver_config.kv_transfer_timeout_ms` above the expected request duration.
 
 The orchestrator is launched with a disaggregated config that lists the worker URLs:
 
@@ -201,14 +205,16 @@ Clients then send OpenAI-compatible requests to the orchestrator on port `8000`.
 
 ### Image-Language Serving
 
-The same configurations serve image input; the vision tower is loaded unless `disable_mm_encoder: true` is set. For image workloads, size the encoder separately from the decoder:
+The same configurations serve image input; the vision tower is loaded unless `disable_mm_encoder: true` is set. On the built-in model (and Qwen3.8-Flash-Next), size the encoder separately from the decoder:
 
 ```yaml
 encoder_max_batch_size: 8
 encoder_max_num_tokens: 65536
 ```
 
-Image input is supported in aggregated serving with a local encoder. A separate encoder-to-prefill handoff is not part of this guide.
+For Qwen4-35B-A3B on `sm_103`, the default ModelCore runs the vision tower inline during prefill, does not read `encoder_max_batch_size` or `encoder_max_num_tokens`, does not maintain a cross-request encoder cache, and rejects precomputed image/video embeddings. Set `modeling_v2: off` to use the built-in path instead; setting `encoder_cuda_graph`, `encoder_side_stream_max_ahead`, or `encoder_scheduling_policy: EAGER` selects the built-in model under `auto` (and fails at routing under `require`).
+
+Image and video input is supported in aggregated serving with a local encoder. Disaggregated serving is text-only.
 
 ### Key Configuration Options
 
@@ -261,7 +267,7 @@ Controls CUDA graph capture and padding. The model defaults to eager execution, 
 
 Controls MoE execution:
 
-* `backend`: Selects the MoE backend. Use `CUTLASS` for BF16 and `TRTLLM` for the FP8 and NVFP4 checkpoints; `DEEPGEMM` is an alternative for block-scaled FP8 on SM100 or later.
+* `backend`: Selects the MoE backend. On the built-in model, use `CUTLASS` for BF16 and `TRTLLM` for FP8 and NVFP4 (`DEEPGEMM` is an alternative for block-scaled FP8 on SM100+). The Qwen4-35B-A3B `sm_103` ModelCore accepts `AUTO` or `TRTLLM`; other values fall back to the built-in model.
 * `max_num_tokens`: Limits the tokens processed by one fused MoE invocation before chunking.
 * `disable_finalize_fusion`: Uses the separate deterministic finalization path on the CUTLASS BF16 backend. The fused path is numerically valid but not bitwise reproducible, so set this only when exact run-to-run replay is required.
 
@@ -270,7 +276,7 @@ Controls MoE execution:
 Configures MTP speculative decoding:
 
 * `decoding_type`: Set to `MTP`.
-* `max_draft_len`: Draft length; the checkpoint's recurrent MTP module supports up to `3`.
+* `max_draft_len`: Draft length; typically `3` (the Qwen4-35B-A3B `sm_103` ModelCore supports `1` to `7`).
 * `use_rejection_sampling` and `advanced_sampling_mode`: See [Non-greedy MTP](#non-greedy-mtp).
 
 #### `cache_transceiver_config`
@@ -413,7 +419,7 @@ Complete initialization, CUDA graph capture, and warmup before measuring; the fi
 
 ## Troubleshooting Tips
 
-* If you encounter CUDA out-of-memory errors, try reducing `max_batch_size`, `max_num_tokens`, or `kv_cache_config.free_gpu_memory_fraction`. If the error occurs during CUDA graph capture, also reduce `cuda_graph_config.max_batch_size`. Enabling `TRTLLM_QWEN4_EXP_PLE_HOST_OFFLOAD=1` frees additional device memory at the cost of host memory.
+* If you encounter CUDA out-of-memory errors, try reducing `max_batch_size`, `max_num_tokens`, or `kv_cache_config.free_gpu_memory_fraction`. If the error occurs during CUDA graph capture, also reduce `cuda_graph_config.max_batch_size`. On the built-in model, enabling `TRTLLM_QWEN4_EXP_PLE_HOST_OFFLOAD=1` frees additional device memory at the cost of host memory (the Qwen4-35B-A3B `sm_103` ModelCore already keeps the PLE table in host memory).
 * If weight loading fails on the FP8 or NVFP4 checkpoint after a multi-GPU change, check that `moe_tensor_parallel_size` is `1`. A pure MoE tensor-parallel split of 2 or 4 cuts the routed experts' quantization blocks.
 * If block reuse appears to have no effect, check the effective LLM arguments for `enable_block_reuse`. The runtime turns it off when `kv_cache_config.mamba_state_config` configures no snapshot placement, because the recurrent state cannot be restored from attention blocks alone.
 * If a disaggregated worker fails to start with a KV cache manager V2 error, check that both workers set `cache_transceiver_config.backend: NIXL` and `transceiver_runtime: PYTHON`.
