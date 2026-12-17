@@ -1083,8 +1083,12 @@ def run_preflight(
     *,
     runner: CommandRunner = _default_runner,
     compiled: contract_mod.Contract | None = None,
+    tmpdirs: Sequence[str] = environment_mod.AGENT_TMPDIRS,
 ) -> PreflightResult:
-    """Assert every precondition in order and resolve the run's identity."""
+    """Assert every precondition in order and resolve the run's identity.
+
+    ``tmpdirs`` are the scratch variables the run needs; acceptance starts no agent.
+    """
     notes: list[str] = []
 
     checkpoint_config = check_checkpoint(task_data["checkpoint_path"])
@@ -1121,7 +1125,7 @@ def run_preflight(
     env_block = dict(task_data.get("environment") or {})
     declared_env = {str(k): str(v) for k, v in (env_block.get("env") or {}).items()}
     try:
-        environment_mod.check_tmpdir(declared_env)
+        environment_mod.check_tmpdir(declared_env, names=tmpdirs)
     except environment_mod.EnvironmentError as exc:
         raise PreflightError(str(exc)) from exc
 

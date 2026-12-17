@@ -85,11 +85,19 @@ def pass_stands(
 
 
 def prepare_environment(
-    workflow, state: WorkflowState, log, compiled: contract_mod.Contract | None = None
+    workflow,
+    state: WorkflowState,
+    log,
+    compiled: contract_mod.Contract | None = None,
+    *,
+    agents: bool = True,
 ) -> PreflightResult | None:
-    """Resolve the target, validate its spec and configure the real gate executor."""
+    """Resolve the target, validate its spec and configure the real gate executor.
+
+    ``agents=False`` is acceptance, which starts no agent and needs no agent scratch directory.
+    """
     print_rule("[bold magenta]preflight[/bold magenta]", log)
-    kwargs: dict[str, Any] = {}
+    kwargs: dict[str, Any] = {} if agents else {"tmpdirs": ("TMPDIR",)}
     if workflow._command_runner is not None:
         kwargs["runner"] = workflow._command_runner
     try:

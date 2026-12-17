@@ -462,20 +462,26 @@ RPC_SOCKET_BASENAME_LEN = 45
 MAX_TMPDIR_LEN = UNIX_SOCKET_PATH_MAX - RPC_SOCKET_BASENAME_LEN - len("/")
 
 
+#: The scratch variables a run that starts agents needs: ``TMPDIR`` and the agent CLI's own.
+AGENT_TMPDIRS: tuple[str, ...] = ("TMPDIR", "CLAUDE_CODE_TMPDIR")
+
+
 class EnvironmentError(ValueError):
     """A declared environment cannot safely run the workload."""
 
 
-def check_tmpdir(env: Mapping[str, str], *, require_set: bool = True) -> None:
-    """Assert ``TMPDIR`` and ``CLAUDE_CODE_TMPDIR`` are set, short, and not ``/tmp``.
+def check_tmpdir(
+    env: Mapping[str, str], *, require_set: bool = True, names: Sequence[str] = ("TMPDIR",)
+) -> None:
+    """Assert each of ``names`` (``TMPDIR``, or also ``CLAUDE_CODE_TMPDIR``) is set, short, not ``/tmp``.
 
     The length bound (:data:`MAX_TMPDIR_LEN`, a unix socket's path) applies to
-    ``TMPDIR`` alone: ``CLAUDE_CODE_TMPDIR`` binds no socket. ``env`` is the
-    environment **declared in task.yaml**; this check does *not* fall back to
-    the orchestrator's own ``os.environ``. ``require_set=False`` checks only
-    the variables that are set.
+    ``TMPDIR`` alone: ``CLAUDE_CODE_TMPDIR`` binds no socket. Only runs that start
+    agents need ``CLAUDE_CODE_TMPDIR``. ``env`` is the environment **declared in
+    task.yaml**; this check does *not* fall back to the orchestrator's own
+    ``os.environ``. ``require_set=False`` checks only the variables that are set.
     """
-    for name in ("TMPDIR", "CLAUDE_CODE_TMPDIR"):
+    for name in names:
         value = env.get(name)
         if not value:
             if not require_set:
@@ -504,6 +510,7 @@ def check_tmpdir(env: Mapping[str, str], *, require_set: bool = True) -> None:
 
 
 __all__ = [
+    "AGENT_TMPDIRS",
     "MAX_TMPDIR_LEN",
     "check_tmpdir",
     "EnvironmentError",

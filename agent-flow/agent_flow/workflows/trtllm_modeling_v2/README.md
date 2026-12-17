@@ -67,7 +67,22 @@ Report the measured commit, score and threshold, delivered tests, elapsed time a
 
    It writes `test_e2e.py` and `e2e_cases.yaml` under
    `tests/integration/defs/accuracy/modeling_v2/<family>/<target>/`, needs no GPU and commits
-   nothing. Do not edit them by hand; write them again after changing the task. To register the
+   nothing. Do not edit them by hand; write them again after changing the task.
+
+   While you develop, run one check yourself on the GPU host. This runs the boot prompts of
+   core's `e2e` test at `tp1` on the uncommitted checkout, usually in a few minutes:
+
+   ```bash
+   trtllm-modeling-v2 gate e2e --task "$TASK" --unit core --member tp1 \
+       --tree "$REPO" --datasets generate --workdir "$RUN/gate"
+   ```
+
+   It uses the task's environment and launch settings and confirms which ModelCore each rank
+   loaded. `--unit` and `--member` pick another check; `--datasets gsm8k` adds the benchmark.
+   Without `--tree` it measures a snapshot of the committed HEAD. Its result is for debugging,
+   not delivery.
+
+   To register the
    target in CI, list its cases in `tests/integration/test_lists/test-db/` by case ID
    (`accuracy/modeling_v2/<family>/<target>/test_e2e.py::TestModelingV2<Cls>::test_e2e[<case-id>]`):
    choose a list with the hardware the case needs. A whole-file entry is allowed only for
@@ -197,7 +212,9 @@ must change before that.
 
 **Existing families.** Leave sibling files untouched during the run. Sharing a change across
 ModelCores can be decided during PR clean-up. Record a fix outside `modeling_v2/` in the task
-receipt so it can be split out.
+receipt so it can be split out. Delivery holds a family or catalog entry the target uses to its
+contract (`CELLS`, `ARCHS`, a test named by it) only when the branch changes the entry or its
+test. An entry the branch leaves alone is listed as advisory; name its gaps in the pull request.
 
 ### How the graph runs
 

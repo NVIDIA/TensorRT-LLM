@@ -160,8 +160,9 @@ environment:
   # It must exist at launch.
   python: /path/to/TensorRT-LLM/.venv-3.12/bin/python
 
-  # Exported to every command. Preflight requires TMPDIR and CLAUDE_CODE_TMPDIR outside /tmp, and
-  # TMPDIR at most 61 characters (the LLM API binds a unix socket under it). Putting
+  # Exported to every command. Preflight requires TMPDIR outside /tmp and at most 61 characters
+  # (the LLM API binds a unix socket under it); graph runs, which start agents, also require
+  # CLAUDE_CODE_TMPDIR outside /tmp. Putting
   # checkpoint_path under LLM_MODELS_ROOT makes e2e_cases.yaml portable across CI runners.
   env:
     TMPDIR: /path/to/scratch/tmp

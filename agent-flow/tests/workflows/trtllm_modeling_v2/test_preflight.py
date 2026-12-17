@@ -87,6 +87,18 @@ def test_run_preflight_resolves_identity(tmp_path):
     assert result.checkpoint_config["architectures"] == ["Qwen3MoeForCausalLM"]
 
 
+def test_only_runs_that_start_agents_need_the_agent_scratch_directory(tmp_path):
+    task = _task(tmp_path, parallel="tp1")
+    del task["environment"]["env"]["CLAUDE_CODE_TMPDIR"]
+    runner = make_runner(smi=_smi_rows(_healthy_row(0)))
+    with pytest.raises(PreflightError, match="CLAUDE_CODE_TMPDIR is not set"):
+        preflight.run_preflight(task, runner=runner)
+    assert preflight.run_preflight(task, runner=runner, tmpdirs=("TMPDIR",)).world_size == 1
+    task["environment"]["env"]["TMPDIR"] = "/tmp/run"
+    with pytest.raises(PreflightError, match="TMPDIR=/tmp/run points into /tmp"):
+        preflight.run_preflight(task, runner=runner, tmpdirs=("TMPDIR",))
+
+
 def test_target_directory_can_cover_multiple_chips_and_layouts(tmp_path):
     task = _task(
         tmp_path, parallel="dep4", target={"arch_segment": "sm_10x", "parallel_segment": "default"}
@@ -153,18 +165,21 @@ def test_a_gate_longer_than_one_gates_allocation_is_refused_before_it_waits_for_
         },
         "accuracy": {},
     }
-    with pytest.raises(preflight.PreflightError, match="verification.core.e2e.timeout is 14400s"):
+    task["environment"]["sessions"][0]["time_limit"] = "01:00:00"
+    with pytest.raises(preflight.PreflightError, match="verification.core.e2e.timeout is 7200s"):
         preflight.check_gate_budgets(task)
+    # The default fits a common allocation of a few hours.
+    task["environment"]["sessions"][0]["time_limit"] = "03:00:00"
+    assert "verification.core.e2e.timeout 7200s" in preflight.check_gate_budgets(task)[0]
+    task["environment"]["sessions"][0]["time_limit"] = "02:00:00"
     task["verification"] = {"core": {"e2e": {"timeout": 5400}}}
     (note,) = preflight.check_gate_budgets(task)
     assert "verification.core.e2e.timeout 5400s" in note and "7080s" in note
     # The flow's own e2e limit equal to the allocation can never be admitted either: the spool
-    # admits a job only with a margin left before the allocation ends (as on 4-hour sessions).
-    task["environment"]["sessions"][0]["time_limit"] = "04:00:00"
+    # admits a job only with a margin left before the allocation ends.
     task["verification"] = {}
-    with pytest.raises(preflight.PreflightError, match="e2e.timeout is 14400s.*14280s"):
+    with pytest.raises(preflight.PreflightError, match="e2e.timeout is 7200s.*7080s"):
         preflight.check_gate_budgets(task)
-    task["environment"]["sessions"][0]["time_limit"] = "02:00:00"
     # A test the spec gives a timeout of its own is held to the same bound.
     task["verification"] = {
         "core": {

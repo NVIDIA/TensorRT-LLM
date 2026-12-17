@@ -222,7 +222,7 @@ built), and say so in `notes`; a benchmark you start by hand runs captured too.
   | `devices` | per-node GPU count for a single-process module / disagg `pytest` test |
   | `nodes` | node count for per-node gang `pytest` mode (one pytest process per node) |
   | `stage` | `landing` (default: runs when claimed or at end of work) or `delivery` (passes on the final code, with reuse when measured inputs match) |
-  | `timeout` | per-member / per-node timeout in seconds (defaults: `14400` for flow `e2e`/`boot`, `1800` for `serve`, `7200` for `deployment`, `3600` for custom tests) |
+  | `timeout` | per-member / per-node timeout in seconds (defaults: `7200` for flow `e2e`/`boot`, `1800` for `serve`, `7200` for `deployment`, `3600` for custom tests) |
   | `env` | extra environment variables for this test |
   | `enabled` | `false` to drop a flow-derived test; `true` to enable `serve` / `serve_one_rank` |
   | `config` | per-test LLM-API options laid over the feature's options (`max_seq_len`, `enable_chunked_prefill`, ...) |

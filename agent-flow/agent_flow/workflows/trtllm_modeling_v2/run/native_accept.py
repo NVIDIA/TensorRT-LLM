@@ -208,7 +208,7 @@ def _verify(workflow: TrtllmModelingV2Workflow, state: WorkflowState, source: Pa
             f"HEAD {head[:10]} does not hold the e2e test the spec gives ({'; '.join(stale)}): "
             "run `trtllm-modeling-v2 intake e2e --task <task.yaml>` and commit what it writes"
         )
-    env = bootstrap.prepare_environment(workflow, state, None, spec)
+    env = bootstrap.prepare_environment(workflow, state, None, spec, agents=False)
     if env is None:
         return False
     marker = workflow._target_marker()

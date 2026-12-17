@@ -89,7 +89,8 @@ MILESTONE_CORRECTNESS = "correctness"
 #: The benchmark of a unit whose spec names none.
 DEFAULT_BENCHMARK = verification_mod.DEFAULT_BENCHMARK
 #: Seconds one of the flow's e2e tests may take at one member, unless ``verification`` says.
-E2E_TIMEOUT_S = 4 * 60 * 60
+#: A job is admitted only where this limit fits in its allocation.
+E2E_TIMEOUT_S = 2 * 60 * 60
 
 #: What each of the flow's tests proves, as the contract and the report say it.
 _PURPOSE: dict[str, str] = {

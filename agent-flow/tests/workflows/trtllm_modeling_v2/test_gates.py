@@ -37,6 +37,7 @@ from agent_flow.workflows.trtllm_modeling_v2.infra.compute.environment import (
     RunEnvironment,
     resolve_environment,
 )
+from agent_flow.workflows.trtllm_modeling_v2.infra.git import CommitPolicy
 from agent_flow.workflows.trtllm_modeling_v2.operators import coverage as catalog_paths
 from agent_flow.workflows.trtllm_modeling_v2.run.validation import test_jobs
 from agent_flow.workflows.trtllm_modeling_v2.run.validation.check_runner import CheckRunner
@@ -906,6 +907,57 @@ def test_delivery_counts_the_targets_test_modules_and_warns_past_twenty(tmp_path
 
 
 _requires_git = pytest.mark.skipif(shutil.which("git") is None, reason="git is not available")
+
+
+@_requires_git
+def test_a_family_entry_the_branch_leaves_alone_is_reported_not_owed(tmp_path):
+    from ._helpers import _git as git
+
+    root = _build_repo(tmp_path, modeling="from ..ops.norm.shared import Entry\n")
+    family = (root / TARGET_REL).parent
+    entry = family / "ops/norm/shared.py"
+    entry.parent.mkdir(parents=True)
+    # A family entry already on the base branch, with no test of its own and no CELLS.
+    entry.write_text(_ENTRY.replace("    CELLS =", "    _CELLS ="), encoding="utf-8")
+    git(root, "init", "-q", "-b", "main")
+    git(root, "add", ".")
+    git(root, "commit", "-qsm", "base")
+    git(root, "checkout", "-qb", "target")
+    policy = CommitPolicy(base_ref="main")
+
+    def owed(report):
+        return sorted(c.name for c in report.failures)
+
+    def waived(report):
+        return {c.name for c in report.checks if c.waived == delivery.UNCHANGED_ENTRY_ADVISORY}
+
+    def verify():
+        return delivery.verify_delivery(
+            repo_root=root,
+            target_rel=TARGET_REL,
+            family="gpt_oss",
+            reference_yaml=f"{delivery.ACCURACY_REFERENCES_DIR}/gsm8k.yaml",
+            model_key="openai/gpt-oss-120b",
+            accuracy_test=delivery.accuracy_test_path(root, "gpt_oss", TARGET_REL),
+            commit_policy=policy,
+        )
+
+    # Unchanged on the branch: reported with its gaps, not owed.
+    report = verify()
+    assert not [c for c in report.failures if "shared" in c.name], report.render()
+    assert waived(report) == {"test:ops/norm/shared", f"entry:{entry.relative_to(root)}"}
+    assert "missing:" in next(c.detail for c in report.checks if c.name == "test:ops/norm/shared")
+    # Changed on the branch, committed or not, its gaps are owed again.
+    entry.write_text(entry.read_text() + "\n# changed\n", encoding="utf-8")
+    assert {"test:ops/norm/shared", f"entry:{entry.relative_to(root)}"} <= set(owed(verify()))
+    git(root, "commit", "-qsam", "change the family entry")
+    assert "test:ops/norm/shared" in owed(verify())
+    # With no base to compare with, nothing is excused.
+    policy = CommitPolicy(base_ref="no-such-base")
+    git(root, "branch", "-q", "-D", "main")
+    for ref in delivery.DEFAULT_BASE_REFS:
+        assert git(root, "branch", "--list", ref) == ""
+    assert "test:ops/norm/shared" in owed(verify())
 
 
 def _git(repo: Path, *args: str, env: dict | None = None) -> str:

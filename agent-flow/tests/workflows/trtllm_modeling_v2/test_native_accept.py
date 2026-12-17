@@ -101,7 +101,9 @@ def _integrated(repo: Path, task_file: Path, *, spool: Path | None = None) -> st
     """A committed test and target, without graph agents or a device."""
     spec = yaml.safe_load(task_file.read_text())
     spec["profile"] = "bringup"
+    # Acceptance starts no agent: neither agent settings nor its scratch directory.
     spec.pop("agents", None)
+    spec["environment"]["env"].pop("CLAUDE_CODE_TMPDIR", None)
     if spool:
         spec["parallel"] = "tep8"
         spec["target"]["parallel_segment"] = "tp1"

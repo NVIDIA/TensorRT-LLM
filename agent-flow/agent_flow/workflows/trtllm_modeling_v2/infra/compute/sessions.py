@@ -491,13 +491,13 @@ def load_session_config(path: str | Path) -> dict[str, Any]:
 
 def check_session_tmpdir(task: dict[str, Any], name: str) -> None:
     """Hold the environment session ``name`` exports to preflight's ``TMPDIR`` rule."""
-    from .environment import EnvironmentError, check_tmpdir
+    from .environment import AGENT_TMPDIRS, EnvironmentError, check_tmpdir
 
     session = session_by_name(task, name)
     env = {str(k): str(v) for k, v in (task["environment"].get("env") or {}).items()}
     env.update(session.env)
     try:
-        check_tmpdir(env, require_set=False)
+        check_tmpdir(env, require_set=False, names=AGENT_TMPDIRS)
     except EnvironmentError as exc:
         raise SessionConfigError(f"session {name!r}: {exc}") from exc
 
