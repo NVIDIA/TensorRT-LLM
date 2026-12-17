@@ -543,7 +543,13 @@ def apply_layerwise_kv_cache_quant_config(
     for name, module in named_modules:
         if not isinstance(module, Attention):
             continue
-        aliases = [key for key in (name, f"{name}.attn") if key in recipe]
+        prefixes = [name]
+        if name.startswith("model.layers.") and name.endswith(".mixer"):
+            prefixes.append(f"backbone.{name.removeprefix('model.')}")
+        aliases = [
+            key for prefix in prefixes for key in (prefix, f"{prefix}.attn")
+            if key in recipe
+        ]
         if not aliases:
             continue
         if len({recipe[key] for key in aliases}) != 1:

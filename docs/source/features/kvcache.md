@@ -75,7 +75,10 @@ Each layer uses the same format for keys and values. Other layers keep the model
 KV cache manager V2 allocates each layer's data and NVFP4 block scales at their native sizes.
 The recipe leaves weight quantization unchanged. Each NVFP4 layer needs a QKV projection that supplies KV scales.
 
-Use dense Qwen3 with the TRTLLM attention backend, head dimension 128 and 32 or 64 tokens per block.
+For Nemotron-H, use attention names such as `backbone.layers.5.mixer` from the checkpoint.
+Keep the original layer numbers. Recurrent layers retain their own state layout.
+
+Use dense Qwen3 or Nemotron-H with the TRTLLM attention backend, head dimension 128 and 32 or 64 tokens per block.
 NVFP4 requires SM100 or SM103. Use one pipeline stage without speculative decoding, cache transfer or offload.
 
 ### How Much Memory is Allocated to KV Cache

@@ -251,13 +251,14 @@ def _resolve_layerwise_kv_cache(model_config: ModelConfig,
 
     config = model_config.pretrained_config
     mapping = model_config.mapping
-    if (config.architectures != ["Qwen3ForCausalLM"]
+    if (config.architectures not in (["Qwen3ForCausalLM"
+                                      ], ["NemotronHForCausalLM"])
             or model_config.modeling_v2_target is not None
             or model_config.attn_backend != "TRTLLM"
             or model_config.sparse_attention_config is not None
             or getattr(config, "use_sliding_window", False)):
         raise UnsupportedError(
-            "Layer-wise KV cache currently requires dense Qwen3 with TRTLLM attention."
+            "Layer-wise KV cache currently requires Qwen3 or Nemotron-H with TRTLLM attention."
         )
     if (cache.use_kv_cache_manager_v2 is not True
             or cache.tokens_per_block not in (32, 64)

@@ -42,6 +42,8 @@ from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, DeviceCopyBuffe
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     _RESERVED_REQUEST_IDS,
     BlockReusePolicy,
+    KVCacheLayerOwner,
+    KVCacheLayerSpec,
     KVCacheManagerV2,
     PagePriorityCallback,
     Role,
@@ -99,6 +101,23 @@ if TYPE_CHECKING:
     from tensorrt_llm.sampling_params import SamplingParams
 
 GB = 1 << 30
+
+
+def _bind_target_attention_specs(
+    pp_layers: Sequence[int],
+    attention_mask: Sequence[bool],
+    specs: Sequence[KVCacheLayerSpec],
+) -> dict[int, KVCacheLayerSpec]:
+    """Map model layer IDs to local slots shared by attention and recurrent layers."""
+    local_ids = {layer: i for i, layer in enumerate(pp_layers) if attention_mask[layer]}
+    by_id = {spec.global_layer_id: spec for spec in specs}
+    if (
+        len(by_id) != len(specs)
+        or by_id.keys() != local_ids.keys()
+        or any(spec.owner != KVCacheLayerOwner.TARGET for spec in specs)
+    ):
+        raise ValueError("Expected exactly one KV cache spec per local target attention layer.")
+    return {local_id: by_id[layer] for layer, local_id in local_ids.items()}
 
 
 def _equal_state_slices(capacity: int, num_states: int) -> List[KVCacheDesc]:
@@ -230,6 +249,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         is_draft: bool = False,
         conv_state_layout: Literal["x_b_c", "q_k_v"] | None = None,
         conv_section_widths: Optional[List[int]] = None,
+        target_attention_layer_specs: Sequence[KVCacheLayerSpec] | None = None,
         **kwargs: Any,
     ) -> None:
         """Initialize the hybrid V2 cache manager.
@@ -248,6 +268,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             conv_section_widths: Optional explicit global convolution section widths. Each section
                 must be positive, divide evenly over the effective TP size, and sum to the global
                 convolution width.
+            target_attention_layer_specs: Rank-local storage for each target attention layer.
         """
         if (state_layout is None) == (mamba_params is None):
             raise ValueError(
@@ -384,6 +405,10 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             layer_idx for layer_idx in self.pp_layers if resolved_mamba_mask[layer_idx]
         ]
         self.local_num_mamba_layers = len(self.mamba_pp_layers)
+        if target_attention_layer_specs is not None:
+            self._target_attention_layer_specs = _bind_target_attention_specs(
+                self.pp_layers, full_attention_layer_mask, target_attention_layer_specs
+            )
         self._bind_appended_layers()
 
         if self.local_num_mamba_layers == 0:
@@ -740,6 +765,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         *,
         max_batch_size: int,
         tokens_per_block: int,
+        target_attention_layer_specs: Sequence[KVCacheLayerSpec] | None = None,
         **kwargs,
     ) -> Tuple[Optional[int], int, int]:
         """Attention cost of a manager not yet built, for a layout of its own.
@@ -754,6 +780,8 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             sequences; and the bytes of per-sequence attention state that a
             retained partial page also pins.
         """
+        if target_attention_layer_specs is not None:
+            return sum(layer.bytes_per_token() for layer in target_attention_layer_specs), 0, 0
         return None, 0, 0
 
     @classmethod

@@ -16,6 +16,7 @@ from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.modeling_utils import apply_layerwise_kv_cache_quant_config
 from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
+from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.model_loader import (
     _resolve_layerwise_kv_cache,
     validate_and_set_kv_cache_quant,
@@ -81,6 +82,8 @@ def test_layerwise_kv_data_and_scales():
     projection.kv_scales = projection.inv_kv_scales = torch.ones(3)
     specs = creator._build_layerwise_kv_cache_specs()
     assert specs is not None
+    creator._layerwise_kv_specs = specs
+    assert creator._layerwise_kv_cache_kwargs() == {"layer_specs": specs}
     assert [s.dtype for s in specs] == [DataType.FP8, DataType.NVFP4, DataType.BF16]
     assert [s.bytes_per_token() for s in specs] == [512, 288, 1024]
     assert specs[1].buffer_roles == (
@@ -103,6 +106,27 @@ def test_layerwise_kv_data_and_scales():
     assert FlashInferTrtllmGenFmha._get_kv_cache_dtype(fmha, metadata) == DataType.NVFP4
     metadata.is_cross = True
     assert FlashInferTrtllmGenFmha._get_kv_cache_dtype(fmha, metadata) == DataType.BF16
+
+
+def test_nemotron_recipe_uses_global_attention_ids():
+    layer = _attention(2, QuantConfig())
+    recipe = {"backbone.layers.2.mixer": "FP8"}
+    apply_layerwise_kv_cache_quant_config(recipe, iter([("model.layers.2.mixer", layer)]))
+    layer.attn = SimpleNamespace(quant_mode=layer.quant_config.layer_quant_mode)
+    state = SimpleNamespace(attention_layer_mask=[False, False, True])
+    config = SimpleNamespace(
+        layerwise_kv_cache_quant_algos=recipe,
+        get_recurrent_state_spec=lambda: state,
+        extra_attrs={"attn_layers": {"mixer": ref(layer)}},
+    )
+    creator = KvCacheCreator.__new__(KvCacheCreator)
+    creator._model_engine = SimpleNamespace(model=SimpleNamespace(model_config=config))
+    creator._kv_cache_manager_cls = MambaHybridCacheManagerV2
+    specs = creator._build_layerwise_kv_cache_specs()
+    assert specs is not None
+    assert [(s.global_layer_id, s.dtype) for s in specs] == [(2, DataType.FP8)]
+    creator._layerwise_kv_specs = specs
+    assert creator._layerwise_kv_cache_kwargs() == {"target_attention_layer_specs": specs}
 
 
 def test_layerwise_kv_rejects_unresolved_and_conflicting_layers():

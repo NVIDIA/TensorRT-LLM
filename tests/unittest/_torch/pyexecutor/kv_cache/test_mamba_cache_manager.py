@@ -3468,6 +3468,104 @@ def test_v2_hybrid_fp4_mla_snapshot_realignment_logs_once(
     assert len(messages) == 1
 
 
+def _layerwise_attention_specs() -> list[KVCacheStorageLayerSpec]:
+    return [
+        KVCacheStorageLayerSpec(
+            global_layer_id=layer,
+            owner=KVCacheLayerOwner.TARGET,
+            dtype=dtype,
+            num_kv_heads=2,
+            head_dim=128,
+            buffer_roles=KvCacheCreator._layer_spec_roles(dtype, k_only=False),
+        )
+        for layer, dtype in ((1, DataType.FP8), (3, DataType.NVFP4))
+    ]
+
+
+@pytest.mark.cpu_only
+def test_v2_hybrid_layerwise_kv_cost_includes_scales() -> None:
+    model_config = _hybrid_cache_sizing_model_config(
+        ["linear_attention", "full_attention", "linear_attention", "full_attention"]
+    )
+    cost, fixed = MambaHybridCacheManagerV2.get_cache_size_per_token(
+        model_config,
+        Mapping(),
+        max_batch_size=2,
+        tokens_per_block=64,
+        kv_cache_config=KvCacheConfig(enable_block_reuse=False),
+        target_attention_layer_specs=_layerwise_attention_specs(),
+    )
+    assert cost == 512 + 256 + 32  # FP8 data, NVFP4 data and scales.
+    assert fixed > 0  # Recurrent state.
+
+
+@skip_no_cuda
+def test_v2_nemotron_layerwise_kv_reuses_attention_and_recurrent_prefix() -> None:
+    specs = _layerwise_attention_specs()
+    mgr = NemotronHybridCacheManager(
+        mamba_params=MambaKVCacheParams(
+            state_size=8,
+            conv_kernel=4,
+            num_heads=4,
+            n_groups=1,
+            head_dim=8,
+            mamba_layer_mask=[True, False, False, False],
+            target_full_attention_layer_mask=[False, True, False, True],
+            num_mamba_layers=1,
+            num_draft_layers=0,
+            dtype=torch.bfloat16,
+            mamba_ssm_cache_dtype=torch.float32,
+        ),
+        kv_cache_config=KvCacheConfig(
+            max_tokens=1024,
+            avg_seq_len=256,
+            enable_block_reuse=True,
+            enable_partial_reuse=False,
+            mamba_state_config=MambaStateConfig(additional_snapshot_offsets_from_end=[0]),
+        ),
+        kv_cache_type=CacheTypeCpp.SELF,
+        num_kv_heads=2,
+        head_dim=128,
+        tokens_per_block=64,
+        max_seq_len=512,
+        max_batch_size=2,
+        mapping=Mapping(),
+        dtype=DataType.BF16,
+        target_attention_layer_specs=specs,
+    )
+    prompt_tokens = 2 * mgr.tokens_per_block
+    request = _make_v2_prompt_request(1, list(range(prompt_tokens)))
+    probe = _make_v2_prompt_request(2, list(range(prompt_tokens + 1)))
+    try:
+        assert mgr.pp_layers == [0, 1, 3]
+        assert mgr.has_per_layer_kv_dtype
+        assert mgr._attention_cache_bytes_per_token() == 800
+        assert mgr._use_per_layer_page_tables
+        assert mgr.get_layer_dtype(1) == DataType.FP8
+        assert mgr.get_layer_dtype(3) == DataType.NVFP4
+        assert mgr.get_buffers(0) is None
+        assert mgr.get_buffers(1).shape[-1] == 128
+        assert mgr.get_buffers(3).shape[-1] == 64
+        assert mgr.get_layer_buffer_roles(3) == specs[1].buffer_roles
+
+        _run_v2_hybrid_context(mgr, request, state_value=7)
+        mgr.free_resources(request)
+        mgr.prepare_expect_snapshot_points([probe])
+        assert mgr.prepare_context(probe)
+        batch = ScheduledRequests()
+        batch.append_context_request(probe)
+        mgr.prepare_resources(batch)
+        assert probe.prepopulated_prompt_len == prompt_tokens
+        state_index = mgr.get_state_indices([probe.py_request_id], [False])[0]
+        for buffer in (*mgr.all_ssm_states, *mgr.all_conv_states):
+            assert torch.all(buffer[state_index] == 7)
+    finally:
+        for req in (request, probe):
+            if req.py_request_id in mgr.kv_cache_map:
+                mgr.free_resources(req)
+        mgr.shutdown()
+
+
 @skip_no_cuda
 def test_v2_hybrid_fp4_mla_reuses_prefix_at_aligned_snapshot(
     monkeypatch: pytest.MonkeyPatch,
