@@ -21,7 +21,8 @@ What this module gives the target (`modeling.py` attaches it in a few lines, see
 
 Per pass (``mtp.*`` names are the per-rank tensors of ``weights.py``)::
 
-    e = gemma_norm(embed(ids), pre_fc_norm_embedding);  h = gemma_norm(hidden, pre_fc_norm_hidden)
+    e = allreduce(embed_shard(ids))                                # vocab-sharded table
+    e = gemma_norm(e, pre_fc_norm_embedding);  h = gemma_norm(hidden, pre_fc_norm_hidden)
     x = allreduce(concat(e, h)[:, rank chunk] @ fc_shard.T)        # row-parallel fc, bf16
     x, r = gemma_add_rmsnorm(x, 0, input_layernorm)                # r = x
     x = allreduce(o_proj(sigmoid(gate) * attention(qkv_norm_rope(qkv_proj(x)))))
@@ -44,7 +45,9 @@ Integration (target side)::
 
 
     aux_stream_dict = {}  # MTPForCausalLM passes it on
-    embed_tokens = MtpEmbedTokens(lambda: self.w["embed_tokens.weight"])
+    embed_tokens = MtpEmbedTokens(
+        lambda: self.w["embed_tokens.weight"], rank * vocab // tp, self._allreduce
+    )
     # in post_load_weights, after load_weights and ``build_runtime``:
     services = MtpHostServices(
         weights=self.w,
@@ -148,7 +151,7 @@ def make_attention_step_builder(spec: Optional[SpecDecodeParams]) -> Callable[[A
 class MtpHostServices:
     """What the drafter layer takes from the target; all of it exists once the weights are loaded.
 
-    ``weights``: the per-rank dict of ``weights.py`` (``mtp.*``, ``embed_tokens.weight``,
+    ``weights``: the per-rank dict of ``weights.py`` (``mtp.*``, ``embed_tokens.weight`` (the vocab shard),
     ``lm_head.weight``). ``fp8(x, name)``: the target's FP8 GEMM of ``name.weight`` /
     ``name.weight_scale``. ``allreduce(x)``: the TP sum. ``attention_step(md)``: see
     ``build_attention_step``. ``pool_row(md)``: the draft layer's row in the KV pool mapping.
@@ -171,19 +174,29 @@ class MtpHostServices:
 
 
 class MtpEmbedTokens(nn.Module):
-    """The ``embed_tokens`` the drafter passes to its layer: a gather from the target's replicated
-    table (``table()`` is read at call time, so a weight reload applies)."""
+    """The ``embed_tokens`` of the target and of its drafters: a lookup in this rank's vocab shard of
+    the table (ids outside the shard read as zero rows), then the TP sum, which gives every rank the
+    full embedding. ``table()`` is read at call time, so a weight reload applies. ``vocab_start`` is
+    the first token id of the shard; ``allreduce`` is the target's TP sum of a 2-D bf16 tensor."""
 
-    def __init__(self, table: Callable[[], torch.Tensor]) -> None:
+    def __init__(
+        self,
+        table: Callable[[], torch.Tensor],
+        vocab_start: int,
+        allreduce: Callable[[torch.Tensor], torch.Tensor],
+    ) -> None:
         super().__init__()
         self._table = table
+        self._vocab_start = vocab_start
+        self._allreduce = allreduce
 
     @property
     def weight(self) -> Optional[torch.Tensor]:
         return self._table()
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return masked_embedding_gather(input_ids, self._table())
+        rows = masked_embedding_gather(input_ids.reshape(-1), self._table(), self._vocab_start)
+        return self._allreduce(rows).reshape(*input_ids.shape, rows.shape[-1])
 
 
 class Qwen3527BMtpHead(nn.Module):
@@ -289,7 +302,8 @@ class Qwen3527BMtpLayer(nn.Module):
         w, eps = host.weights, host.eps
         step = host.attention_step(md)
 
-        emb = masked_embedding_gather(input_ids, w["embed_tokens.weight"])
+        table = w["embed_tokens.weight"]
+        emb = yield masked_embedding_gather(input_ids, table, host.tp_rank * table.shape[0])
         zero = torch.zeros_like(emb)
         emb, _ = gemma_add_rmsnorm(emb, zero, w["mtp.pre_fc_norm_embedding.weight"], eps, False)
         hid = hidden_states.clone()

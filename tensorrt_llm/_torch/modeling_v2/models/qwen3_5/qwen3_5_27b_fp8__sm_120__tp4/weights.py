@@ -26,7 +26,8 @@ API (what ``modeling.py`` calls)
 Names (per rank, no module prefix; ``L`` is the layer index, ``mtp.layers.0`` for the MTP
 layer, which is a full-attention layer with a dense MLP)::
 
-    embed_tokens.weight                 bf16 [vocab, hidden]  replicated
+    embed_tokens.weight                 bf16 [vocab/tp, hidden]  vocab-sharded, rank r owns
+                                        ids [r*vocab/tp, (r+1)*vocab/tp)
     norm.weight                         bf16 [hidden]
     lm_head.weight                      bf16 [vocab/tp, hidden]  vocab-sharded, rank r owns
                                         ids [r*vocab/tp, (r+1)*vocab/tp)
@@ -306,7 +307,7 @@ def weight_manifest(
             m[f"{p}.linear_attn.norm.weight"] = ((d.lin_v_dim,), bf16)
             fp8(f"{p}.linear_attn.out_proj", d.hidden, d.lv)
 
-    m["embed_tokens.weight"] = ((d.vocab, d.hidden), bf16)
+    m["embed_tokens.weight"] = ((d.vocab_r, d.hidden), bf16)
     m["norm.weight"] = ((d.hidden,), bf16)
     m["lm_head.weight"] = ((d.vocab_r, d.hidden), bf16)
     for i in range(d.num_layers):
@@ -467,7 +468,10 @@ def iter_rank_weights(
     assert 0 <= rank < dims.tp
     rd = _tracker or _Tracked(reader)
     d = dims
-    yield "embed_tokens.weight", _bf16(rd, f"{_LM}.embed_tokens.weight", device)
+    yield (
+        "embed_tokens.weight",
+        _bf16(rd, f"{_LM}.embed_tokens.weight", device, _rows(rank * d.vocab_r, d.vocab_r)),
+    )
     yield "norm.weight", _bf16(rd, f"{_LM}.norm.weight", device)
     yield (
         "lm_head.weight",

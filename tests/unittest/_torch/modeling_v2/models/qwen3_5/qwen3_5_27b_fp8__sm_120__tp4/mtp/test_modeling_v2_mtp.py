@@ -83,9 +83,13 @@ def _replicated(seed=0):
     }
 
 
-def _rank_weights(rank, shared):
+def _rank_weights(rank, shared, tp=1):
+    """The tensors of one rank of a ``tp``-way group: the replicated ones as they are, the embedding table as the
+    rank's vocabulary shard (the whole table for ``tp=1``)."""
     g = torch.Generator(device="cuda").manual_seed(100 + rank)
     w = dict(shared)
+    rows = V // tp
+    w["embed_tokens.weight"] = shared["embed_tokens.weight"][rank * rows : (rank + 1) * rows]
     p = "mtp.layers.0"
     for name, (n, k) in {
         f"{p}.self_attn.qkv_proj": ((2 * HQ + 2 * HKV) * D, H),
@@ -318,8 +322,11 @@ def test_positions_layouts():
 def test_tp4_passes_match_reference_over_context_verify_decode():
     tp, cs = 4, _cos_sin(N_ALL)
     shared = _replicated()
-    ws = [_rank_weights(r, shared) for r in range(tp)]
+    ws = [_rank_weights(r, shared, tp) for r in range(tp)]
     ref_ws = [dict(w) for w in ws]  # the layers pop/replace the fc entry of their dicts
+    ref_ws[0]["embed_tokens.weight"] = shared[
+        "embed_tokens.weight"
+    ]  # the reference looks up the whole table
     envs = [RankEnv() for _ in range(tp)]
     layers = [_layer(_services(ws[r], envs[r], tp, r, cs, lambda x: x)) for r in range(tp)]
     g = torch.Generator(device="cuda").manual_seed(7)
@@ -394,7 +401,7 @@ def test_head_returns_last_row_shard_logits():
 
 def test_embed_tokens_reads_the_target_table():
     table = _replicated()["embed_tokens.weight"]
-    emb = M.MtpEmbedTokens(lambda: table)
+    emb = M.MtpEmbedTokens(lambda: table, 0, lambda x: x)
     ids = torch.tensor([0, 5, V - 1], dtype=torch.int32, device="cuda")
     assert torch.equal(emb(ids), table[ids.long()])
     assert emb.weight is table
@@ -402,12 +409,38 @@ def test_embed_tokens_reads_the_target_table():
     # after the drafter is built) is what the next gather and `.weight` return.
     other = table + 1
     holder = {"t": table}
-    live = M.MtpEmbedTokens(lambda: holder["t"])
+    live = M.MtpEmbedTokens(lambda: holder["t"], 0, lambda x: x)
     assert live.weight is table
     holder["t"] = other
     assert live.weight is other
     assert torch.equal(live(ids), other[ids.long()])
     assert not torch.equal(live(ids), table[ids.long()])
+
+
+def test_embed_tokens_looks_up_a_vocab_shard_and_sums_over_the_ranks():
+    """Each rank holds a quarter of the table. A rank's lookup is zero for ids of the other shards and the sum over
+    the four ranks is the full lookup, bit for bit (the other three terms are zero). The sum runs on 2-D rows."""
+    tp, rows = 4, V // 4
+    table = _replicated()["embed_tokens.weight"]
+    ids = torch.tensor(
+        [[0, rows - 1, rows], [2 * rows + 3, V - 1, 7]], dtype=torch.int32, device="cuda"
+    )
+    seen, partials = [], []
+    for rank in range(tp):
+        shard = table[rank * rows : (rank + 1) * rows]
+
+        def allreduce(x):
+            seen.append(tuple(x.shape))
+            return x
+
+        emb = M.MtpEmbedTokens(lambda s=shard: s, rank * rows, allreduce)
+        out = emb(ids)
+        assert out.shape == (2, 3, H)
+        partials.append(out)
+        inside = (ids >= rank * rows) & (ids < (rank + 1) * rows)
+        assert torch.equal(out[~inside], torch.zeros_like(out[~inside]))
+    assert seen == [(6, H)] * tp
+    assert torch.equal(sum(p.float() for p in partials).to(torch.bfloat16), table[ids.long()])
 
 
 def _engine_like_md(env, cached, new, context, kv_lens_cuda):

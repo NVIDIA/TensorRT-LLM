@@ -31,7 +31,7 @@ Integration (target side). The target keeps its forward and adds three things.
            dims,
            rank=mapping.tp_rank,
            allreduce=self._sum_allreduce,
-           embed_tokens=MtpEmbedTokens(lambda: self.w["embed_tokens.weight"]),
+           embed_tokens=self.model.embed_tokens,
        )
        drafter.load_weights(draft_weights)  # the draft checkpoint's dict (or load_checkpoint)
        drafter.load_weights_from_target_model(shell)  # lm_head, logits_processor

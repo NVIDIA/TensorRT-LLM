@@ -185,7 +185,7 @@ class Qwen3DFlashDrafter(nn.Module):
         self.load_rank_tensors(load_rank_weights(reader, self.dims, self.rank, self._device))
 
     def set_embed_tokens(self, embed_tokens: Callable[[torch.Tensor], torch.Tensor]) -> None:
-        """The target's token embedding (a gather from its replicated table); the worker embeds the block with it."""
+        """The target's token embedding (its vocab-shard lookup and the TP sum); the worker embeds the block with it."""
         self._embed_tokens = embed_tokens
         if self.model is not None:
             self.model.embed_tokens = embed_tokens

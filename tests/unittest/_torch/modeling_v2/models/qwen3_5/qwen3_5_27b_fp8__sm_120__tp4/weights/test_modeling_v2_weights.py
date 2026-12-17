@@ -4,7 +4,7 @@
 
 Layers 0 (Gated-DeltaNet), 3 (full attention), the MTP layer and the global tensors are
 reconstructed for all four ranks, each test loading only the layer or the globals it inspects (the
-replicated 2.5 GiB embedding is read once, not per rank and per case); the ranks' slices must tile the
+2.5 GiB embedding table is read once per test, not per rank and per case); the ranks' slices must tile the
 checkpoint tensors exactly. Set ``QWEN36_FP8_FULL_LOAD=1`` (with a CUDA device) to also load every
 layer for rank 0 (about 9 GB on the GPU).
 """
@@ -106,10 +106,15 @@ def _fp8_tiles(reader, ranks, name, ckpt_keys, dim):
 
 def test_global_tensors(reader, dims):
     heads = []
+    table = _full(reader, f"{_LM}.embed_tokens.weight")
     for rank in range(TP):
         g = _globals(reader, dims, rank)
-        if rank == 0:  # replicated: one rank's embedding is compared, the others are not kept
-            _same(g["embed_tokens.weight"].cpu(), _full(reader, f"{_LM}.embed_tokens.weight"))
+        # vocab-sharded like the LM head: rank r owns ids [r * vocab / tp, (r + 1) * vocab / tp)
+        assert g["embed_tokens.weight"].shape == (dims.vocab // TP, dims.hidden)
+        _same(
+            g["embed_tokens.weight"].cpu(),
+            table[rank * dims.vocab_r : (rank + 1) * dims.vocab_r],
+        )
         if rank == 3:
             _same(g["norm.weight"].cpu(), _full(reader, f"{_LM}.norm.weight"))
         assert g["lm_head.weight"].shape == (dims.vocab // TP, dims.hidden)
@@ -351,8 +356,8 @@ def test_full_load_rank0(reader, dims, keep):
     print("GiB", sum(t.numel() * t.element_size() for t in out.values()) / 2**30)
 
 
-def _tiny_dims_and_checkpoint():
-    """One rank, no layers: the globals only. Needs no checkpoint and no GPU."""
+def _tiny_dims_and_checkpoint(tp=1):
+    """No layers: the globals only, for a group of ``tp`` ranks. Needs no checkpoint and no GPU."""
     dims = W.Qwen35Dims(
         hidden=16,
         inter=128,
@@ -367,7 +372,7 @@ def _tiny_dims_and_checkpoint():
         lin_k_dim=128,
         lin_v_dim=128,
         conv_kernel=4,
-        tp=1,
+        tp=tp,
         has_mtp=False,
     )
     g = torch.Generator().manual_seed(0)
@@ -398,3 +403,21 @@ def test_default_options_keep_qkvz_in_fp8(reader, dims):
     default = _layer_ranks(reader, dims, 0, Sm120Tp4Options())[1]
     assert default["layers.0.linear_attn.in_proj_qkvz.weight"].dtype == torch.float8_e4m3fn
     assert "layers.0.linear_attn.in_proj_qkvz.weight_scale" in default
+
+
+@pytest.mark.cpu_only
+def test_embedding_is_sharded_by_vocabulary_like_the_lm_head():
+    """Two ranks of a tiny group: each loads its half of the rows of the embedding table (and of the LM head),
+    the halves tile the checkpoint table, and the manifest declares the shard shape."""
+    dims, ckpt = _tiny_dims_and_checkpoint(tp=2)
+    manifest = W.weight_manifest(dims, Sm120Tp4Options(), include_mtp=False)
+    assert manifest["embed_tokens.weight"][0] == (4, 16) == manifest["lm_head.weight"][0]
+    table = ckpt[f"{_LM}.embed_tokens.weight"]
+    shards = []
+    for rank in range(2):
+        out = W.load_rank_weights(W.DictReader(ckpt), dims, rank, device="cpu")
+        shard = out["embed_tokens.weight"]
+        assert shard.shape == (4, 16)
+        assert torch.equal(shard, table[rank * 4 : (rank + 1) * 4])
+        shards.append(shard)
+    assert torch.equal(torch.cat(shards), table)

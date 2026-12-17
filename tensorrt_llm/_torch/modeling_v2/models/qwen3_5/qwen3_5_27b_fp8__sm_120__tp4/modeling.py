@@ -55,7 +55,6 @@ from .ops.attention.qkv_gemma_rmsnorm_rope_gate import qkv_gemma_rmsnorm_rope_ga
 from .ops.comm.host_mailbox_allreduce import host_mailbox_allreduce
 from .ops.comm.tp_allreduce import NONE as _AR_NONE
 from .ops.comm.tp_allreduce import allreduce_group_args, tp_allreduce
-from .ops.embedding.masked_embedding_gather import masked_embedding_gather
 from .ops.gemm.fp8_block_scale_mm import fp8_block_scale_mm
 from .ops.gemm.sm120_inproj_ba import sm120_inproj_ba
 from .ops.norm.gemma_add_rmsnorm import gemma_add_rmsnorm
@@ -242,7 +241,11 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
             assert 1 <= self.draft_len <= 7, self.draft_len
         # The drafter (`MTPForCausalLM`) reads these from its target.
         self.aux_stream_dict: dict = {}
-        self.embed_tokens = MtpEmbedTokens(lambda: self.w.get("embed_tokens.weight"))
+        self.embed_tokens = MtpEmbedTokens(
+            lambda: self.w.get("embed_tokens.weight"),
+            self.mapping.tp_rank * d.vocab_r,
+            self._allreduce,
+        )
         self._layer_caches: dict | None = None
         self._arange: torch.Tensor | None = None
         # The GDN prefill op; `finalize_load` fixes it (FlashInfer or Triton) before the first step.
@@ -741,11 +744,7 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         st = self._step
         w = self.w
         positions = position_ids.reshape(3, -1)
-        h = (
-            inputs_embeds
-            if inputs_embeds is not None
-            else masked_embedding_gather(input_ids, w["embed_tokens.weight"])
-        )
+        h = inputs_embeds if inputs_embeds is not None else self.embed_tokens(input_ids)
         # Layer 0's input norm: x = h, residual = 0 gives norm(h) and residual = h.
         residual = torch.zeros_like(h)
         x = h.clone()

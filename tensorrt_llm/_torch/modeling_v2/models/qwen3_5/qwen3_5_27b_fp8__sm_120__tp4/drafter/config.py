@@ -4,7 +4,8 @@
 
 The drafter is a 5-layer Qwen3-style bf16 decoder (hidden 5120, 32 query / 8 KV heads of 128, MLP 17408) plus
 ``fc`` (5 captured target layers, ``5 * hidden`` -> ``hidden``) and ``hidden_norm``. Under TP the query / KV
-heads and the MLP intermediate are split across ranks; ``fc``, the norms and the embedding stay replicated.
+heads and the MLP intermediate are split across ranks; ``fc`` and the norms stay replicated.
+The drafter has no embedding: it uses the target's, which is vocab-sharded.
 
 Block attention per layer, as the engine's DFlash drafter resolves it: a sliding-window layer attends the block
 causally over the last ``window`` positions; a full-attention layer attends the whole context and block without a
