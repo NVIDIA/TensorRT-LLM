@@ -36,6 +36,7 @@ from tensorrt_llm.llmapi import (
 from .....conftest import llm_models_root, skip_no_rubin
 from ....accuracy_core import LlmapiAccuracyTestHarness
 from ..._env import scoped_env_overrides
+from ..._hardware import require_multicast
 
 _TP_SIZE = 16
 _NUM_SAMPLES = 1319
@@ -221,6 +222,7 @@ class TestModelingV2Glm52Nvfp4Sm107HighThroughput(LlmapiAccuracyTestHarness):
         monkeypatch: pytest.MonkeyPatch,
         tmp_path: Path,
     ) -> None:
+        require_multicast(_TP_SIZE)
         assert os.environ.get("INTEGRATION_TEST") != "1", "This guard requires all 1319 samples"
         monkeypatch.setenv("TLLM_EVAL_MAX_IN_FLIGHT", str(_TP_SIZE * batch_size))
         monkeypatch.setenv("TLLM_EVAL_PARTIAL_SCORES_EVERY", "100")

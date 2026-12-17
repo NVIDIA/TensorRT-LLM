@@ -52,6 +52,7 @@ from tensorrt_llm.llmapi import (
 from .....conftest import llm_models_root, skip_no_rubin
 from ....accuracy_core import LlmapiAccuracyTestHarness, acceptance_length_from_iteration_stats
 from ..._env import scoped_env_overrides
+from ..._hardware import require_multicast
 
 _TP_SIZE = 16
 _NUM_SAMPLES = 1319
@@ -488,6 +489,7 @@ def run_accuracy_case(
     assert modeling_v2 in ("require", "off")
     assert os.environ.get("INTEGRATION_TEST") != "1", "This guard requires all 1319 samples"
     if modeling_v2 == "require":
+        require_multicast(case.tp_size)
         assert case.al_reference is not None, (
             f"{case.name}: run and review the matched full1319 modeling_v2=off baseline, "
             "then freeze its independent AL reference before running the repository target test"

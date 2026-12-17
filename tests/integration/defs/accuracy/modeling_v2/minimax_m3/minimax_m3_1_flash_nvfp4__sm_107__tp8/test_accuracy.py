@@ -26,6 +26,7 @@ class TestModelingV2MiniMaxM31FlashNvfp4Sm107Tp8(_MiniMaxM31Target):
     """MiniMax-M3.1-Flash NVFP4 / sm_107 / tp8: eight Rubin GPUs, tensor-parallel attention and experts."""
 
     DEPLOYMENT = dict(tensor_parallel_size=8, moe_expert_parallel_size=1)
+    REQUIRES_MULTICAST = True
 
     @skip_not_sm107
     @pytest.mark.skip_less_mpi_world_size(8)

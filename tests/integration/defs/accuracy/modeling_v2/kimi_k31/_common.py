@@ -59,6 +59,7 @@ from ...accuracy_core import (
     compute_acceptance_length,
 )
 from .._env import scoped_env_overrides
+from .._hardware import require_multicast
 
 # Certification is per GPU architecture: the perf targets on sm_103, the general target on sm_103 and sm_107.
 skip_not_sm103 = pytest.mark.skipif(
@@ -163,10 +164,13 @@ class _K31Target(LlmapiAccuracyTestHarness):
     DSPARK_PATH = f"{llm_models_root()}/Kimi-K3.1-Pro-DSpark"
     # Test name -> the deployments it runs at.
     DEPLOYMENTS = {}
+    REQUIRES_MULTICAST = False
 
     def _llm_kwargs(self, deployment: str, max_seq_len: int, rank_env: dict, **kwargs) -> dict:
         """The LLM arguments of ``deployment`` after the model path."""
         layout = deployment.removesuffix("_bf16kv")
+        if self.REQUIRES_MULTICAST:
+            require_multicast(_LAYOUTS[layout]["tensor_parallel_size"])
         return dict(
             modeling_v2="require",
             max_seq_len=max_seq_len,

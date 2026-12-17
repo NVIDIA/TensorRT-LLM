@@ -25,6 +25,7 @@ from tensorrt_llm._torch.modeling_v2 import MODELING_V2_VALIDATE_ENV
 from .....conftest import skip_no_rubin
 from ....accuracy_core import GSM8K, LlmapiAccuracyTestHarness, assert_acceptance_length_for_llm
 from ..._env import scoped_env_overrides
+from ..._hardware import require_multicast
 from .._common import NVFP4_MODEL_NAME, NVFP4_PATH, nvfp4_aggregated
 
 
@@ -40,6 +41,7 @@ class TestModelingV2KimiK31ProNvfp4Sm107Tep8(LlmapiAccuracyTestHarness):
     @pytest.mark.skip_less_device_memory(250000)
     def test_gsm8k_tep8(self):
         """GSM8K on TEP8 with DFlash2 (draft length 7), FC12 at batch 8, and the acceptance length."""
+        require_multicast(8)
         kwargs = nvfp4_aggregated(8, False, "CUTEDSL_FC12", max_batch_size=8)
         with (
             scoped_env_overrides({MODELING_V2_VALIDATE_ENV: "1"}) as rank_env,

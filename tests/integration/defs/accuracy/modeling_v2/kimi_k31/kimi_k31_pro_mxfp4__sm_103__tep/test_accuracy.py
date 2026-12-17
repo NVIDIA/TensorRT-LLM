@@ -30,6 +30,7 @@ class TestModelingV2KimiK31ProMxfp4Sm103Tep(_K31Target):
     """kimi-k3.1-pro-mxfp4 / sm_103 / tep, the language model."""
 
     pytestmark = skip_not_sm103
+    REQUIRES_MULTICAST = True
     # The acceptance-length floor of DFlash2 at verify width 5 (four drafts), the claimed width.
     DFLASH2_W5_KEY = "ModelingV2KimiK31ProMxfp4Sm103Tep::dflash2_w5"
     DEPLOYMENTS = {"test_gsm8k": ("tep8",), "test_gsm8k_dflash2": ("tep8",)}
