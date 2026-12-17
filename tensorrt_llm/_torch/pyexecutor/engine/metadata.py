@@ -15,6 +15,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionRuntimeFeatures,
 )
 from tensorrt_llm._torch.attention.backends.sparse.hooks import has_sparse_mla_hooks
+from tensorrt_llm._torch.memory.monitor.claims import claim_attention_metadata
 from tensorrt_llm._torch.model_config import ModelConfig, _get_kv_cache_layer_specs
 from tensorrt_llm.mapping import Mapping
 
@@ -118,7 +119,7 @@ def build_attention_metadata(
                 f"backend; got {metadata_type.__name__}"
             )
         metadata_kwargs["enable_ragged_verification"] = True
-    return attention_backend.Metadata(
+    metadata = attention_backend.Metadata(
         max_num_requests=max_batch_size,
         max_num_tokens=max_num_tokens,
         max_num_sequences=max_batch_size * max_beam_width,
@@ -133,3 +134,5 @@ def build_attention_metadata(
         sparse_metadata_params=sparse_metadata_params,
         **metadata_kwargs,
     )
+    claim_attention_metadata(metadata)
+    return metadata

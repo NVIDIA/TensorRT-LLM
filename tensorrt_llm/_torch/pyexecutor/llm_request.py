@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Python extensions for executor requests."""
 
+import itertools
 import operator
 from copy import copy, deepcopy
 from dataclasses import dataclass, field
@@ -908,6 +909,8 @@ class LlmResult:
         # Whether the request asked for perf metrics.
         self.return_perf_metrics = False
         self.cached_tokens = 0
+        # The generation limit the request runs with, after admission.
+        self.admitted_max_tokens: Optional[int] = None
         # Cumulative (accepted, drafted) speculative-decoding draft-token
         # totals from the PyTorch executor; used to backfill
         # RequestPerfMetrics.speculative_decoding on the client side
@@ -995,6 +998,10 @@ class LlmResponse:
             py_result = self.result._py_result
             if hasattr(py_result, '_context_logits'):
                 py_result._context_logits = None
+
+
+# Creation order of requests, which is the order they arrive in.
+_ARRIVAL_SEQ = itertools.count()
 
 
 class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
@@ -1130,6 +1137,7 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.reset_teardown_state(clear_terminal_intent=True)
         self.py_client_id = client_id
         self.py_request_id = self.request_id
+        self.py_arrival_seq = next(_ARRIVAL_SEQ)
         self.py_llm_request_type = self.llm_request_type
         self.py_min_length = self.sampling_config.min_tokens
         # Whether the sampler's in-graph fast tier can sample this request;
@@ -1441,6 +1449,15 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
                                          clear_draft_tokens=True)
         # The replay prefills against the prefix cache as it is now.
         self.py_uncached_prefill_probed = False
+
+    @property
+    def py_admitted_max_tokens(self) -> int:
+        """The generation limit the request runs with, counted from its original prompt.
+
+        A replay (``reset_for_recompute``) moves the generated tokens into the
+        prompt and leaves the rest of the budget in ``py_max_new_tokens``.
+        """
+        return self.py_max_new_tokens + self.py_orig_prompt_len - self.orig_prompt_len
 
     @property
     def is_generation_only_request(self):
@@ -2317,6 +2334,30 @@ def get_draft_token_length(request: LlmRequest) -> int:
     if request.py_draft_tokens is not None:
         return len(request.py_draft_tokens)
     return 0
+
+
+def get_effective_draft_token_length(request: LlmRequest,
+                                     actual_draft_len: Optional[int] = None
+                                     ) -> int:
+    """Get the pre-padding draft token count for a request, clamped to its buffer.
+
+    Drafter-fed flows may pad ``py_draft_tokens`` to the static max for CUDA
+    graphs and record the real proposal count in
+    ``py_draft_tokens_effective_len``. Clamping to ``actual_draft_len`` guards
+    against a stale count when the draft buffer was cleared.
+
+    Args:
+        request: The LlmRequest to inspect.
+        actual_draft_len: Optional precomputed ``get_draft_token_length(request)``.
+
+    Returns:
+        The effective draft token count for this step.
+    """
+    draft_len = (get_draft_token_length(request)
+                 if actual_draft_len is None else actual_draft_len)
+    effective_len = request.py_draft_tokens_effective_len
+    return (min(effective_len, draft_len)
+            if effective_len is not None else draft_len)
 
 
 def get_request_tokens_per_gen_step(request: LlmRequest,

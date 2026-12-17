@@ -32,6 +32,7 @@
 #include <torch/extension.h>
 #include <vector>
 
+#include "direct_grpc/ringBridge.h"
 #include "engineWire.h"
 #include "tensorrt_llm/batch_manager/peftCacheManagerConfig.h"
 #include "tensorrt_llm/common/cudaArchitectures.h"
@@ -56,6 +57,7 @@
 #include "tensorrt_llm/nanobind/kvCacheCompression/bindings.h"
 #include "tensorrt_llm/nanobind/process_group/bindings.h"
 #include "tensorrt_llm/nanobind/runtime/bindings.h"
+#include "tensorrt_llm/nanobind/specHost/specHost.h"
 #include "tensorrt_llm/nanobind/suffixAutomaton/bindings.h"
 #include "tensorrt_llm/nanobind/testing/kvCacheManagerTestUtilBinding.h"
 #include "tensorrt_llm/nanobind/thop/bindings.h"
@@ -570,8 +572,14 @@ NB_MODULE(TRTLLM_NB_MODULE, m)
     auto mSuffixAutomaton = mInternal.def_submodule("suffix_automaton", "Suffix automaton internal bindings");
     tensorrt_llm::nanobind::suffix_automaton::initBindings(mSuffixAutomaton);
 
+    auto mSpecHost = mInternal.def_submodule("spec_host", "Speculative sampler and PyExecutor host loop bindings");
+    tensorrt_llm::nanobind::spec_host::initBindings(mSpecHost);
+
     auto mEngineWire = mInternal.def_submodule("engine_wire", "Native codec of the trtllm.engine.v1 wire");
     tensorrt_llm::nanobind::engine_wire::initBindings(mEngineWire);
+
+    auto mDirectRing = mInternal.def_submodule("_direct_ring", "Lock-free ring bridge for direct rank-0 gRPC");
+    tensorrt_llm::nanobind::direct_ring::initDirectRingBindings(mDirectRing);
 
     auto mCsa2HostPrep
         = mInternal.def_submodule("csa2_host_prep", "CSA2 and forward host preparation internal bindings");

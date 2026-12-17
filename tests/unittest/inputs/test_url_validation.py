@@ -270,6 +270,29 @@ class TestAllowPrivateUrlsOptIn:
 
 
 class TestSafeRequestGet:
+    @pytest.mark.parametrize(
+        "url",
+        [
+            pytest.param(r"https://exa\mple.com/image.jpg", id="authority"),
+            pytest.param(r"http://127.0.0.1:9999\@example.com/secret", id="userinfo-authority"),
+            pytest.param(r"https://example.com/images\photo.jpg", id="path"),
+        ],
+    )
+    def test_rejects_backslashes_before_network_access(
+        self, url: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("TRTLLM_MEDIA_ALLOW_PRIVATE_URLS", "1")
+        with (
+            patch(
+                "tensorrt_llm.inputs.media_io.socket.getaddrinfo", return_value=PUBLIC_DNS
+            ) as dns,
+            patch("tensorrt_llm.inputs.media_io.requests.get") as fetch,
+        ):
+            with pytest.raises(RuntimeError, match="Backslashes are not allowed in media URLs"):
+                _safe_request_get(url)
+        dns.assert_not_called()
+        fetch.assert_not_called()
+
     @patch("tensorrt_llm.inputs.media_io.socket.getaddrinfo", return_value=PUBLIC_DNS)
     @patch("tensorrt_llm.inputs.media_io.requests.get")
     def test_returns_response_on_success(self, mock_get, _):

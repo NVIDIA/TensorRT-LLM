@@ -112,7 +112,14 @@ After a recipe meets the quality target, benchmark its end-to-end throughput wit
 | `k_sample_rate` | float in `(0, 1]` | `1/64` | Fraction of the sequence length used for the K Gram sample budget. |
 | `min_sample_rows` | int ≥ 1 | `1024` | Minimum sample budget per Gram matrix. |
 
-A configuration written for an earlier release maps onto these fields as follows: a recipe with nonzero `q_block_size`/`k_block_size` adds `algorithm: sage_attention`; `v_block_size: 1` becomes `v_scale_granularity: per_channel` and `v_block_size: 0` is dropped; `vc_attention: true` becomes `algorithm: vc_attention` and `vc_repair_budget` becomes `repair_budget`; `deco_attention: true` becomes `algorithm: deco_attention`.
+To migrate a configuration from an earlier release:
+
+- For VC-Attention, replace `vc_attention: true` with `algorithm: vc_attention` (`VCQuantAttentionConfig` in Python) and rename `vc_repair_budget` to `repair_budget`. Remove any explicit block-size fields because the algorithm fixes their values.
+- For DeCo-Attention, replace `deco_attention: true` with `algorithm: deco_attention` (`DeCoQuantAttentionConfig` in Python) and remove any explicit block-size fields.
+- On `TRTLLM`, a recipe with nonzero `q_block_size` and `k_block_size` and neither legacy flag enabled uses SageAttention. Add `algorithm: sage_attention` (`SageQuantAttentionConfig` in Python) and keep the Q and K block sizes. Remove `v_block_size` because SageAttention always uses per-channel V scaling.
+- For other recipes, use the default recipe (`QuantAttentionConfig` in Python). For `CUTEDSL` MXFP8 and NVFP4 recipes, first replace `v_block_size: 1` with `v_scale_granularity: per_channel`. Then remove any remaining legacy block-size fields.
+
+Remove any remaining `vc_attention`, `deco_attention`, and `vc_repair_budget` fields, including values set to `false` or `0.0`. Keep `smooth_k` and `smooth_v` only for SageAttention.
 
 Routing (`tensorrt_llm/_torch/visual_gen/attention/backends/utils.py`) forwards the validated `quant_attention_config` into the backend constructor: `TrtllmAttention` for `TRTLLM`, `CuDNNAttention` for `CUDNN`, `FlashInferAttention` for `FLASHINFER`, and for `CUTEDSL` the dense `CuTeDSLAttention` FMHA backend, or `DeCoAttention` for a `DeCoQuantAttentionConfig`.
 

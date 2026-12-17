@@ -5,7 +5,7 @@ import os
 import unittest
 import weakref
 from contextlib import ExitStack
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -30,7 +30,6 @@ class _ScratchMetadata:
     is_cuda_graph: bool = False
     workspace_reclaimable: bool = True
     cuda_graph_workspace: torch.Tensor | None = None
-    context_plan: object | None = None
 
 
 class TestWorkspaceShrinkPolicy(unittest.TestCase):
@@ -100,10 +99,10 @@ class TestEagerWorkspaceReclaimer(unittest.TestCase):
         previous = weakref.ref(self.metadata.workspace)
         pointer = self.metadata.workspace.data_ptr()
         real_empty = torch.empty
-        alloc_observations: list[tuple[bool, bool]] = []
+        alloc_observations: list[bool] = []
 
         def checked_empty(*args: object, **kwargs: object) -> torch.Tensor:
-            alloc_observations.append((self.metadata.context_plan is None, previous() is None))
+            alloc_observations.append(previous() is None)
             return real_empty(*args, **kwargs)
 
         with patch("torch.empty", side_effect=checked_empty):
@@ -115,14 +114,8 @@ class TestEagerWorkspaceReclaimer(unittest.TestCase):
                     self.assertEqual(self.metadata.workspace.numel(), 8192)
                     self.assertEqual(self.metadata.workspace.data_ptr(), pointer)
                     self.assertEqual(self.metadata.workspace.untyped_storage().nbytes(), 16384)
-                    # Simulate a cached per-forward context plan referencing the eager workspace.
-                    self.metadata.context_plan = SimpleNamespace(workspace=self.metadata.workspace)
                 self.assertEqual(self.reclaimer.policy.remaining, remaining)
-                if remaining != 3:
-                    self.assertIsNotNone(self.metadata.context_plan)
-        self.assertIn("context_plan", {f.name for f in fields(TrtllmAttentionMetadata)})
-        self.assertEqual(alloc_observations, [(True, True)])
-        self.assertIsNone(self.metadata.context_plan)
+        self.assertEqual(alloc_observations, [True])
         self.assertIsNone(previous())
         self.assertEqual(self.metadata.workspace.dtype, torch.int8)
         self.assertEqual(self.metadata.workspace.untyped_storage().nbytes(), 8192)
@@ -179,7 +172,6 @@ class TestEagerWorkspaceReclaimer(unittest.TestCase):
                     orig_empty(4096, dtype=torch.int8),
                 ],
             )
-            eager_md.context_plan = SimpleNamespace(workspace=eager_md.workspace)
 
             graph_ws = eager_md.cuda_graph_workspace
             graph_ld_ws = eager_md.locality_domain_cuda_graph_workspaces
@@ -190,14 +182,12 @@ class TestEagerWorkspaceReclaimer(unittest.TestCase):
 
         self.assertIsNone(graph_md.workspace)
         self.assertIsNone(graph_md.locality_domain_workspaces)
-        self.assertIsNone(graph_md.context_plan)
         self.assertIs(graph_md.cuda_graph_workspace, graph_ws)
         self.assertIs(graph_md.effective_workspace, graph_ws)
         self.assertIs(graph_md.locality_domain_cuda_graph_workspaces, graph_ld_ws)
 
         old_eager_ws = weakref.ref(eager_md.workspace)
         old_eager_ld_ws = [weakref.ref(t) for t in eager_md.locality_domain_workspaces]
-        eager_md.context_plan = None
         eager_md.locality_domain_workspaces = None
         for _ in range(3):
             with reclaimer.forward(eager_md):
