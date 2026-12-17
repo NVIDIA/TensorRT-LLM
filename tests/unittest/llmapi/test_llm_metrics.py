@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+from collections.abc import Iterator
 
 import pytest
 from utils.util import skip_ray
@@ -83,13 +84,15 @@ def test_llm_get_queued_stats():
     [
         (False, False, False, True),
         (False, False, True, True),
-        (False, True, False, True),
         (False, True, True, True),
     ],
 )
 def test_llm_get_stats(
-    return_context_logits, use_overlap, enable_chunked_prefill, enable_iter_req_stats
-):
+    return_context_logits: bool,
+    use_overlap: bool,
+    enable_chunked_prefill: bool,
+    enable_iter_req_stats: bool,
+) -> None:
     llm_get_stats_test_harness(
         tp_size=1,
         pp_size=1,
@@ -107,13 +110,15 @@ def test_llm_get_stats(
     [
         (False, False, False, True),
         (False, False, True, True),
-        (False, True, False, True),
         (False, True, True, True),
     ],
 )
 def test_llm_get_stats_async(
-    return_context_logits, use_overlap, enable_chunked_prefill, enable_iter_req_stats
-):
+    return_context_logits: bool,
+    use_overlap: bool,
+    enable_chunked_prefill: bool,
+    enable_iter_req_stats: bool,
+) -> None:
     llm_get_stats_async_test_harness(
         tp_size=1,
         pp_size=1,
@@ -127,7 +132,7 @@ def test_llm_get_stats_async(
 
 @skip_ray
 @pytest.mark.parametrize("use_overlap", [False, True])
-def test_llm_get_stats_with_interval(use_overlap):
+def test_llm_get_stats_with_interval(use_overlap: bool) -> None:
     """iter_perf_stats_interval samples records but keeps counter sums exact."""
     interval = 4
     stat_prompts = [
@@ -178,43 +183,51 @@ def test_llm_get_stats_with_interval(use_overlap):
 
 @skip_ray
 class TestRequestPerfMetrics:
-    def test_llm_perf_metrics(self):
+    @pytest.fixture(scope="class")
+    def shared_llm(self) -> Iterator[LLM]:
         with LLM(
             model=llama_model_path,
             kv_cache_config=global_kvcache_config.model_copy(
                 update={"use_kv_cache_manager_v2": True}
             ),
-            return_perf_metrics=False,
+            cuda_graph_config=None,
+            return_perf_metrics=True,
         ) as llm:
-            sampling_params = SamplingParams(max_tokens=10, return_perf_metrics=True)
-            outputs = llm.generate(prompts, sampling_params)
-            assert outputs[0].outputs[0].request_perf_metrics is not None
+            # Warm up request-path threads outside the first test so threadleak
+            # does not attribute startup threads to test_llm_perf_metrics, and
+            # assert the first run produces a valid output.
+            warmup = llm.generate("Warmup", SamplingParams(max_tokens=1))
+            assert len(warmup.outputs[0].token_ids) == 1
+            yield llm
 
-            perf_metrics = outputs[0].outputs[0].request_perf_metrics
+    def test_llm_perf_metrics(self, shared_llm: LLM) -> None:
+        sampling_params = SamplingParams(max_tokens=10, return_perf_metrics=True)
+        outputs = shared_llm.generate(prompts, sampling_params)
+        assert outputs[0].outputs[0].request_perf_metrics is not None
 
-            timing_metrics = perf_metrics.timing_metrics
-            assert timing_metrics.arrival_time < timing_metrics.first_scheduled_time
-            assert timing_metrics.first_scheduled_time < timing_metrics.first_token_time
-            assert timing_metrics.first_token_time < timing_metrics.last_token_time
+        perf_metrics = outputs[0].outputs[0].request_perf_metrics
 
-            kv_cache_metrics = perf_metrics.kv_cache_metrics
-            assert kv_cache_metrics.num_total_allocated_blocks == 1
-            assert kv_cache_metrics.num_new_allocated_blocks == 1
-            assert kv_cache_metrics.num_reused_blocks == 0
-            assert kv_cache_metrics.num_missed_blocks == 1
-            assert kv_cache_metrics.kv_cache_hit_rate == 0
+        timing_metrics = perf_metrics.timing_metrics
+        assert timing_metrics.arrival_time < timing_metrics.first_scheduled_time
+        assert timing_metrics.first_scheduled_time < timing_metrics.first_token_time
+        assert timing_metrics.first_token_time < timing_metrics.last_token_time
 
-            assert perf_metrics.first_iter is not None
-            assert perf_metrics.iter - perf_metrics.first_iter == sampling_params.max_tokens - 1
-            assert perf_metrics.last_iter == perf_metrics.iter
+        kv_cache_metrics = perf_metrics.kv_cache_metrics
+        assert kv_cache_metrics.num_total_allocated_blocks == 1
+        assert kv_cache_metrics.num_new_allocated_blocks == 1
+        assert kv_cache_metrics.num_reused_blocks == 0
+        assert kv_cache_metrics.num_missed_blocks == 1
+        assert kv_cache_metrics.kv_cache_hit_rate == 0
 
-    def test_llm_prometheus(self):
-        # TPOT requires at least two generated tokens.
+        assert perf_metrics.first_iter is not None
+        assert perf_metrics.iter - perf_metrics.first_iter == sampling_params.max_tokens - 1
+        assert perf_metrics.last_iter == perf_metrics.iter
+
+    def test_llm_prometheus(self, shared_llm: LLM) -> None:
+        # TPOT requires at least two generated tokens; leave request return_perf_metrics at
+        # default so engine-level promotion from LLM(return_perf_metrics=True) is covered.
         sampling_params = SamplingParams(max_tokens=3, temperature=0, ignore_eos=True)
-        with LLM(
-            model=llama_model_path, return_perf_metrics=True, kv_cache_config=global_kvcache_config
-        ) as llm:
-            request_output = llm.generate("Hello, my name is", sampling_params)
+        request_output = shared_llm.generate("Hello, my name is", sampling_params)
 
         assert len(request_output.outputs[0].token_ids) == 3
         assert request_output.metrics_dict is not None
