@@ -3027,48 +3027,6 @@ def test_handle_special_queue_items(mock_executor):
     assert 2 in mock_executor.canceled_req_ids
 
 
-def test_collective_model_cleanup_waits_for_the_last_attention_dp_rank() -> None:
-    group = FakeDistGroup(world_size=2, tp_size=2)
-    engines = [
-        make_partial_executor(
-            dist=group.rank(rank),
-            enable_attention_dp=True,
-            requires_model_cleanup=True,
-            _disagg_coordinator=Mock(has_retiring_gen_receives=False),
-        )
-        for rank in range(2)
-    ]
-    for engine in engines:
-        engine._handle_special_queue_items([RequestQueueItem(SHUTDOWN_REQUEST_ID)])
-
-    def stop(rank: int) -> bool:
-        return engines[rank]._should_stop_scheduling()
-
-    engines[1].active_requests.append(Mock())
-    assert group.run(stop) == [False, False]
-    engines[1].active_requests.clear()
-    engines[1].previous_batch = Mock()
-    assert group.run(stop) == [False, False]
-    engines[1].previous_batch = None
-    assert group.run(stop) == [True, True]
-
-
-@pytest.mark.parametrize("model_cleanup", [False, True])
-def test_shutdown_vote_requires_both_model_cleanup_and_a_sentinel(model_cleanup: bool) -> None:
-    dist = Mock(pp_size=1, world_size=2)
-    engine = make_partial_executor(
-        dist=dist,
-        enable_attention_dp=True,
-        requires_model_cleanup=model_cleanup,
-        is_shutdown=model_cleanup,
-        _disagg_coordinator=Mock(has_retiring_gen_receives=False),
-    )
-    if not model_cleanup:
-        engine._handle_special_queue_items([RequestQueueItem(SHUTDOWN_REQUEST_ID)])
-    assert engine._should_stop_scheduling()
-    dist.allreduce.assert_not_called()
-
-
 def test_clear_canceled_req_ids(mock_executor):
     """Test clearing canceled request IDs."""
     mock_executor.canceled_req_ids = [1, 2, 3]

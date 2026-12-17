@@ -8,9 +8,6 @@ import sys
 import threading
 import types
 import weakref
-from collections.abc import Callable, Iterator
-from concurrent.futures import Future, wait
-from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -60,11 +57,6 @@ _uses_collective_shutdown = _extract_function(
     _ROOT / "tensorrt_llm/executor/_load_balance_env.py",
     "uses_collective_shutdown",
     {"Any": object},
-)
-_guard_model_shutdown = _extract_function(
-    _ROOT / "tensorrt_llm/executor/worker.py",
-    "_guard_model_shutdown",
-    {"Callable": Callable, "Iterator": Iterator, "contextmanager": contextmanager},
 )
 
 
@@ -329,8 +321,6 @@ class _RemoteCall:
 
 
 class _RpcClient:
-    drain_requests: Callable[[], SimpleNamespace]
-
     def __init__(self, calls, shutdown_error=None):
         self.calls = calls
         self.shutdown_error = shutdown_error
@@ -349,110 +339,18 @@ def _rpc_proxy(per_layer_dynamic=True):
     cls = _extract_class(
         _ROOT / "tensorrt_llm/llmapi/engine_client/rpc_proxy.py",
         "GenerationExecutorRpcProxy",
-        {
-            "_uses_collective_shutdown",
-            "_drain_requests",
-            "_shutdown_model_workers",
-            "shutdown_remote",
-            "shutdown",
-            "_shutdown_rank_local",
-        },
+        {"_uses_collective_shutdown", "shutdown_remote", "shutdown", "_shutdown_rank_local"},
         {
             "uses_collective_shutdown": _uses_collective_shutdown,
             "logger_debug": lambda *args, **kwargs: None,
             "logger": SimpleNamespace(warning=lambda *args, **kwargs: None),
             "threading": threading,
-            "wait": wait,
-            "MpiPoolSession": type("MpiPoolSession", (), {}),
-            "MpiCommSession": type("MpiCommSession", (), {}),
         },
     )
     cls._COLLECTIVE_SHUTDOWN_TIMEOUT_S = 300.0
     proxy = cls()
-    proxy.doing_shutdown = False
-    proxy._requires_model_cleanup = False
     proxy.worker_kwargs = {"llm_args": _llm_args(per_layer_dynamic)}
     return proxy
-
-
-@pytest.mark.parametrize("failure", [None, "worker", "remote", "lost-rpc", "release", "timeout"])
-def test_model_rpc_cleanup_clock_starts_after_execution(failure: str | None) -> None:
-    ticks = []
-    calls = []
-    proxy = _rpc_proxy(per_layer_dynamic=False)
-    proxy._requires_model_cleanup = True
-    proxy._shutdown_event = threading.Event()
-    # Only the engine can report when execution stops, even with a pending client result.
-    proxy._results = {7: object()}
-    proxy.main_loop = proxy.main_loop_thread = None
-    proxy._owns_mpi_session = False
-    proxy.rpc_client = _RpcClient(calls)
-    proxy.mpi_session = SimpleNamespace(retire=lambda: calls.append("retire"))
-    task = Future()
-    proxy.worker_futures = [task] if failure in ("worker", "timeout") else []
-    proxy.model_world_size = 1
-    if not proxy.worker_futures:
-        proxy.mpi_session.check_worker_error = lambda: (
-            RuntimeError("remote failed") if ticks and failure == "remote" else None
-        )
-
-    def poll(timeout: float) -> bool:
-        assert proxy.doing_shutdown and proxy._shutdown_event.is_set()
-        ticks.append(timeout)
-        if failure == "worker":
-            task.set_exception(RuntimeError("worker failed"))
-        return sum(ticks) >= 310
-
-    executor_cls = _extract_class(
-        _ROOT / "tensorrt_llm/_torch/pyexecutor/py_executor.py",
-        "PyExecutor",
-        {"request_shutdown"},
-        {},
-    )
-    engine = executor_cls()
-    engine.worker_started = True
-    engine.executor_request_queue = SimpleNamespace(
-        enqueue_shutdown_request=lambda: calls.append("sentinel")
-    )
-    engine.shutdown_event = SimpleNamespace(wait=poll)
-    engine.execution_error = None
-    engine.hang_detector = SimpleNamespace(detected=lambda: False)
-    worker_cls = _extract_class(
-        _ROOT / "tensorrt_llm/executor/rpc_worker.py", "RpcWorker", {"drain_requests"}, {}
-    )
-    worker = worker_cls()
-    worker._requires_model_cleanup = True
-    worker.engine = engine
-
-    def finish() -> None:
-        calls.append(("release", sum(ticks)))
-        if failure == "release":
-            raise RuntimeError("model cleanup failed")
-        if failure == "timeout":
-            proxy._COLLECTIVE_SHUTDOWN_TIMEOUT_S = 0
-
-    worker._finish_model_shutdown = finish
-
-    def drain(*, timeout: float) -> bool:
-        assert timeout == 300
-        if failure == "lost-rpc":
-            raise TimeoutError("drain not acknowledged")
-        return worker.drain_requests()
-
-    proxy.rpc_client.drain_requests = lambda: SimpleNamespace(remote=drain)
-    if failure is None:
-        proxy.shutdown()
-        assert calls == [
-            "sentinel",
-            ("release", 310),
-            ("cleanup", False, None),
-            ("close", True, None),
-        ]
-    else:
-        with pytest.raises((RuntimeError, TimeoutError), match="failed|not acknowledged|Timed out"):
-            proxy.shutdown()
-        assert calls[-3:] == [("cleanup", False, None), "retire", ("close", True, None)]
-    assert proxy._shutdown_event.is_set()
 
 
 def test_rpc_proxy_requires_cleanup_and_commit_responses():
@@ -489,7 +387,6 @@ def test_rpc_proxy_cleanup_failure_keeps_retry_gate_and_resources_live():
         proxy.shutdown()
 
     assert not proxy._shutdown_event.is_set()
-    assert not proxy.doing_shutdown
     assert proxy.mpi_session is not None
     assert calls == [("cleanup", True, 300.0)]
 
@@ -781,17 +678,9 @@ def test_mpi_worker_background_error_keeps_shutdown_committed(monkeypatch):
     assert cleanups == [True]
 
 
-@pytest.mark.parametrize("failure", ["local_cleanup", "provider"])
-def test_rank_local_worker_without_model_hook(
-    monkeypatch: pytest.MonkeyPatch, failure: str
-) -> None:
+def test_mpi_worker_without_per_layer_eplb_keeps_best_effort_teardown(monkeypatch):
     events = []
     module_name = "test_best_effort_megamoe_symm_release"
-
-    def local_cleanup() -> None:
-        events.append("local_cleanup")
-        if failure == "local_cleanup":
-            raise TimeoutError("local cleanup timed out")
 
     def release_symm_buffer_cache():
         events.append("release_symm")
@@ -814,10 +703,8 @@ def test_rank_local_worker_without_model_hook(
     worker_cls = _extract_class(
         _ROOT / "tensorrt_llm/executor/worker.py",
         "GenerationExecutorWorker",
-        {"shutdown", "_shutdown_rank_local", "_release_rank_local_resources"},
+        {"shutdown", "_shutdown_rank_local"},
         {
-            "Callable": Callable,
-            "_guard_model_shutdown": _guard_model_shutdown,
             "uses_collective_shutdown": _uses_collective_shutdown,
             "logger_debug": lambda *args, **kwargs: None,
             "logger": SimpleNamespace(error=lambda *args, **kwargs: events.append("logged")),
@@ -833,21 +720,14 @@ def test_rank_local_worker_without_model_hook(
     worker = worker_cls()
     worker.doing_shutdown = False
     worker.rpc_server = None
-    engine = worker.engine = SimpleNamespace(
+    worker.engine = SimpleNamespace(
         can_enqueue_requests=lambda: False,
         shutdown=lambda: events.append("engine_shutdown"),
-        local_cleanup=local_cleanup,
+        local_cleanup=lambda: events.append("local_cleanup"),
         terminal_cleanup=lambda **kwargs: events.append("terminal_cleanup"),
     )
     worker.llm_args = _llm_args(per_layer_dynamic=False, backend="pytorch")
     worker._handle_background_error = lambda: events.append("background")
-
-    if failure == "local_cleanup":
-        with pytest.raises(TimeoutError, match="local cleanup timed out"):
-            worker.shutdown()
-        assert events == ["engine_shutdown", "local_cleanup"]
-        assert worker.engine is engine
-        return
 
     worker.shutdown()
 
@@ -921,10 +801,8 @@ def test_mpi_worker_teardown_frees_engine_before_empty_cache(
     worker_cls = _extract_class(
         _ROOT / "tensorrt_llm/executor/worker.py",
         "GenerationExecutorWorker",
-        {"shutdown", "_shutdown_rank_local", "_release_rank_local_resources"},
+        {"shutdown", "_shutdown_rank_local"},
         {
-            "Callable": Callable,
-            "_guard_model_shutdown": _guard_model_shutdown,
             "uses_collective_shutdown": _uses_collective_shutdown,
             "logger_debug": lambda *args, **kwargs: None,
             "mpi_rank": lambda: 0,

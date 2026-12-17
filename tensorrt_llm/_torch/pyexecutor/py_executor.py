@@ -1114,8 +1114,6 @@ class PyExecutor:
     shutdown_all_ranks = True
     # Defaults for executors built without __init__ (test stubs); __init__ sets
     # the real values.
-    requires_model_cleanup = False
-    _draining_for_model_cleanup = False
     _packed_sync_enabled = False
     _stage_timing = False
     # Set on a rank that reports completions while requests its first-token
@@ -1274,7 +1272,6 @@ class PyExecutor:
             self._num_embeddings = None
 
         hooks = runtime_hooks_of(model_engine.model)
-        self.requires_model_cleanup = hooks.release_model_resources is not None
         self._execution_stream_loop_armed = hooks.loop_on_execution_stream
         self._executor_events = hooks.executor_events
         self._enable_adp_dummy_fixes = enable_adp_dummy_fixes
@@ -1935,8 +1932,6 @@ class PyExecutor:
             reset_fmha_step_stats(self.kv_cache_manager)
 
         self.is_shutdown = False
-        self._shutdown_requested = False
-        self._draining_for_model_cleanup = False
         # Set at the executor loops' normal-exit `break` sites, and ONLY
         # there. It answers exactly one question for _event_loop_wrapper:
         # "did event_loop() reach its own termination?" -- which decides
@@ -3896,28 +3891,6 @@ class PyExecutor:
                 "store_host_donor: retiring the lent host memory failed; it "
                 "stays registered with the store")
 
-    def request_shutdown(self) -> None:
-        """Close admission and publish the sentinel before waiting for execution to stop."""
-        if getattr(self, "_shutdown_requested", False):
-            return
-        node_server = getattr(self, "_openengine_node_server", None)
-        if node_server is not None:
-            node_server.close()
-            self._openengine_node_server = None
-        if self.worker_started:
-            checkpoint = getattr(self, "checkpoint", None)
-            if checkpoint is not None:
-                try:
-                    checkpoint.close()
-                except TimeoutError:
-                    logger.error(
-                        "Checkpoint control has not retired; retaining engine "
-                        "resources. The external supervisor must terminate the "
-                        "entire worker job before retrying startup.")
-                    raise
-            self.executor_request_queue.enqueue_shutdown_request()
-            self._shutdown_requested = True
-
     def _release_execution_resources(
             self,
             *,
@@ -3938,8 +3911,22 @@ class PyExecutor:
         # registration would keep the next executor in this process from
         # being monitored.
         try:
-            self.request_shutdown()
+            node_server = getattr(self, "_openengine_node_server", None)
+            if node_server is not None:
+                node_server.close()
+                self._openengine_node_server = None
             if self.worker_started:
+                checkpoint = getattr(self, "checkpoint", None)
+                if checkpoint is not None:
+                    try:
+                        checkpoint.close()
+                    except TimeoutError:
+                        logger.error(
+                            "Checkpoint control has not retired; retaining engine "
+                            "resources. The external supervisor must terminate the "
+                            "entire worker job before retrying startup.")
+                        raise
+                self.executor_request_queue.enqueue_shutdown_request()
                 self.shutdown_event.wait()
             if (self.enable_attention_dp
                     and self.kv_connector_manager is not None and
@@ -4214,16 +4201,11 @@ class PyExecutor:
         self._terminal_model_engines = ()
 
     def local_cleanup(self) -> None:
-        """Finish worker teardown without a collective load balancer.
+        """Rank-local teardown for executors without collective EP resources.
 
-        Only a completed executor loop can coordinate model-owned teardown.
-        Keep the snapshot if the model cannot safely release its resources.
+        Drops the terminal model snapshot so the engines release their model
+        state through their own finalizers, as before collective cleanup.
         """
-        for engine in getattr(self, "_terminal_model_engines", ()):
-            model = getattr(engine, "model", None)
-            release = runtime_hooks_of(model).release_model_resources
-            if release is not None:
-                release(self._closed and self._event_loop_completed)
         try:
             self.release_rank_local_caches()
         finally:
@@ -4691,15 +4673,6 @@ class PyExecutor:
             not self._has_pending_native_sends() and \
             not self.disagg.has_retiring_gen_receives and \
             not self._has_pending_context_retirement()
-
-    def _should_stop_scheduling(self) -> bool:
-        """Do not start collective model cleanup while a peer still needs a forward."""
-        ready = self.should_stop_processing
-        if not (self._draining_for_model_cleanup and self.enable_attention_dp):
-            return ready
-        # Overlap scheduling still owes the previous batch a sampler update.
-        ready = ready and self.previous_batch is None
-        return bool(self.dist.allreduce(int(ready), op=ReduceOp.MIN))
 
     def _has_pending_context_retirement(self) -> bool:
         """Keep qualified source retirement live after the logical result leaves.
@@ -7743,7 +7716,7 @@ class PyExecutor:
         self._release_unused_connector_reservations()
         self._poll_encoder_steps()
         new_requests = self._fetch_and_activate_new_requests()
-        if self._should_stop_scheduling():
+        if self.should_stop_processing:
             self._kv_connector_drain_shutdown()
             return None, None
 
@@ -12467,8 +12440,6 @@ class PyExecutor:
                 finished_prefix_load_ids.extend(
                     req_item.finished_prefix_load_ids)
             elif req_item.is_shutdown_request:
-                # Only the common sentinel, not a rank-local error, permits a vote.
-                self._draining_for_model_cleanup = self.requires_model_cleanup
                 # Response waiters wait for a response or for shutdown, and an
                 # empty response batch does not wake them, so wake them here.
                 mark_shutdown(self, getattr(self, "_response_channel", None))

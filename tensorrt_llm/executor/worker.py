@@ -22,10 +22,8 @@ import time
 import traceback
 from collections.abc import Callable, Iterator
 from concurrent.futures import ProcessPoolExecutor
-from contextlib import contextmanager
 from pathlib import Path
-from types import TracebackType
-from typing import TYPE_CHECKING, List, Optional
+from typing import List, Optional
 
 import zmq
 
@@ -54,10 +52,6 @@ from .utils import (ErrorResponse, IntraProcessQueue, PostprocWorkerConfig,
 from .worker_process_monitor import capture_worker_process_identity
 from .zmq_wire.transport import StrictProtoWireError, get_zmq_wire_mode
 
-if TYPE_CHECKING:
-    from .._torch.pyexecutor.model_engine import ModelEngine
-    from .._torch.pyexecutor.py_executor import PyExecutor
-
 __all__ = [
     "GenerationExecutorWorker",
 ]
@@ -80,53 +74,6 @@ _PY_EXECUTOR_MODULE = "tensorrt_llm._torch.pyexecutor.py_executor"
 # worker stubs without running GenerationExecutorWorker.__init__.
 _START_THREAD_LOCK = threading.Lock()
 
-# A failed MPI task drops its worker. Keep the model and executor alive until
-# process exit because a missing peer can still access their shared storage.
-_failed_model_shutdowns: list[tuple["PyExecutor", "ModelEngine"]] = []
-
-
-@contextmanager
-def _guard_model_shutdown(
-        engine: object) -> Iterator[Callable[[bool], None] | None]:
-    """Keep model-owned transports alive if an IPC or RPC worker task fails."""
-    if getattr(engine, "model_engine", None) is not None:
-        from .._torch.pyexecutor.py_executor import PyExecutor
-        from .._torch.pyexecutor.runtime_hooks import runtime_hooks_of
-        if isinstance(engine, PyExecutor):
-            release = runtime_hooks_of(
-                engine.model_engine.model).release_model_resources
-            if release is not None:
-                owner = engine.model_engine
-                try:
-                    yield release
-                except BaseException:
-                    _failed_model_shutdowns.append((engine, owner))
-                    raise
-                return
-    del engine
-    yield None
-
-
-def _shutdown_model_engine(engine: "PyExecutor",
-                           release_model: Callable[[bool], None]) -> None:
-    """Only a clean loop exit and graph release allow model teardown."""
-    try:
-        engine.shutdown()
-        error = engine.execution_error
-        if error is not None:
-            raise error
-        if not engine._closed or not engine._event_loop_completed:
-            raise RuntimeError("Model engine did not quiesce")
-    except BaseException:
-        # Reject transport reuse without entering a collective or masking
-        # the original failure.
-        try:
-            release_model(False)
-        except Exception as failure:
-            logger.error(f"Unsafe model shutdown: {failure}")
-        raise
-    engine.local_cleanup()
-
 
 class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
 
@@ -148,7 +95,6 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
             llm_args=llm_args,
         )
         self.rpc_server = None
-        self._model_shutdown_error: BaseException | None = None
 
         if (self.llm_args is not None
                 and getattr(self.llm_args, "enable_resource_governor", False)):
@@ -224,10 +170,6 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
     def shutdown(self):
 
         if self.doing_shutdown:
-            error = getattr(self, "_model_shutdown_error", None)
-            if error is not None:
-                raise RuntimeError(
-                    "Model shutdown failed. Restart the worker.") from error
             return
         if not uses_collective_shutdown(getattr(self, "llm_args", None)):
             self._shutdown_rank_local()
@@ -375,20 +317,12 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
             if not shutdown_succeeded:
                 self.doing_shutdown = False
 
-    def __exit__(self, exc_type: type[BaseException] | None,
-                 exc_value: BaseException | None,
-                 tb: TracebackType | None) -> bool:
-        try:
-            return super().__exit__(exc_type, exc_value, tb)
-        except Exception as error:
-            if (exc_type in (None, self.WorkerExit)
-                    or getattr(self, "_model_shutdown_error", None) is None):
-                raise
-            logger.error(f"Model shutdown also failed: {error}")
-            return False
+    def _shutdown_rank_local(self):
+        """Best-effort teardown for configurations without collective EP resources."""
+        self.doing_shutdown = True
 
-    def _release_rank_local_resources(
-            self, release_model: Callable[[bool], None] | None) -> None:
+        logger_debug(f'Worker {mpi_rank()} shutdown...\n', "yellow")
+
         # The server references this worker; a long-lived worker process would
         # otherwise keep one server, its threads and sockets per LLM it hosted.
         if self.rpc_server is not None:
@@ -401,36 +335,20 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
                 thread.stop()
                 thread.join()
 
-            if release_model is not None:
-                _shutdown_model_engine(self.engine, release_model)
-            else:
-                self.engine.shutdown()
-                if getattr(self.engine, "local_cleanup", None) is not None:
-                    self.engine.local_cleanup()
-                self.engine = None
+            self.engine.shutdown()
+            # Call the hook without binding it to a local: a bound method
+            # would keep the engine reachable through the gc.collect() below,
+            # so its reference cycles, and the GPU memory they hold, would
+            # outlive this shutdown.
+            if getattr(self.engine, "local_cleanup", None) is not None:
+                self.engine.local_cleanup()
+            self.engine = None
 
             if (self.llm_args.backend == "pytorch"
                     and hasattr(self, "checkpoint_loader")
                     and self.checkpoint_loader is not None):
                 self.checkpoint_loader.cleanup()
                 self.checkpoint_loader = None
-
-    def _shutdown_rank_local(self) -> None:
-        """Stop the worker without a collective load balancer."""
-        self.doing_shutdown = True
-        logger_debug(f'Worker {mpi_rank()} shutdown...\n', "yellow")
-
-        with _guard_model_shutdown(self.engine) as release_model:
-            try:
-                self._release_rank_local_resources(release_model)
-            except BaseException as error:
-                if release_model is not None:
-                    self._model_shutdown_error = error
-                    self._collective_shutdown_failed = True
-                raise
-        # Drop all local owners before collecting engine cycles below.
-        del release_model
-        self.engine = None
 
         # MegaMoE's NVLink symmetric-memory activation workspaces are
         # rendezvoused over the EP group, so they must go before the
@@ -1047,12 +965,7 @@ def worker_main(
                         control_server.start()
 
                     # Send ready signal with confirmation
-                    if getattr(worker.engine, "requires_model_cleanup",
-                               False) is True:
-                        ready_msg = (ready_signal, None,
-                                     worker_process_identities,
-                                     response_shm_token, True)
-                    elif response_shm_token is not None:
+                    if response_shm_token is not None:
                         ready_msg = (ready_signal, None,
                                      worker_process_identities,
                                      response_shm_token)

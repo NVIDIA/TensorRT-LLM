@@ -14,11 +14,10 @@
 # limitations under the License.
 import json
 import threading
-from concurrent.futures import wait
 from typing import List, Optional, Union
 
 from ...executor._load_balance_env import uses_collective_shutdown
-from ...executor.mpi_session import (MpiCommSession, MpiPoolSession, MpiSession,
+from ...executor.mpi_session import (MpiPoolSession, MpiSession,
                                      validate_session_world_size)
 from ...executor.rpc.rpc_common import RPCError
 from ...executor.rpc_worker import RpcWorker
@@ -78,7 +77,7 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
 
         # Invoke model creation on the remote
         # TBD: Move model creation to the mpi task, or left in RPC?
-        self._requires_model_cleanup = self.setup_engine_remote() is True
+        self.setup_engine_remote()
 
         # Setup main loop after engine is ready
         self._setup_mainloop_with_tasks()
@@ -314,51 +313,6 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
         return uses_collective_shutdown(
             getattr(self, "worker_kwargs", {}).get("llm_args"))
 
-    def _drain_requests(self) -> None:
-        """Bound a lost RPC, not the total time a healthy generation can take."""
-        timeout = self._COLLECTIVE_SHUTDOWN_TIMEOUT_S
-        check = getattr(self.mpi_session, "check_worker_error", None)
-        while True:
-            for future in self.worker_futures:
-                if future.done():
-                    future.result()
-            if check is not None:
-                error = check()
-                if error is not None:
-                    raise error
-            drained = self.rpc_client.drain_requests().remote(timeout=timeout)
-            if drained is True:
-                return
-            if drained is not False:
-                raise RuntimeError("Invalid RPC model cleanup acknowledgment")
-
-    def _shutdown_model_workers(self) -> None:
-        """Finish model-owned collectives before returning a reusable worker pool."""
-        try:
-            self._drain_requests()
-        except BaseException:
-            # Let the server exit even if a peer failed before the last vote.
-            try:
-                self.shutdown_remote()
-            except Exception as error:
-                logger.warning(f"Failed to stop the RPC worker: {error}")
-            raise
-        self.shutdown_remote()
-        # Remote launchers return no futures. The final drain reply already
-        # confirmed the model's all-rank release in that case.
-        futures = self.worker_futures
-        if not futures and not isinstance(self.mpi_session,
-                                          (MpiPoolSession, MpiCommSession)):
-            return
-        if len(futures) != self.model_world_size:
-            raise RuntimeError("Incomplete MPI task submission during shutdown")
-        done, pending = wait(futures,
-                             timeout=self._COLLECTIVE_SHUTDOWN_TIMEOUT_S)
-        for future in done:
-            future.result()
-        if pending:
-            raise TimeoutError("Timed out waiting for RPC model workers")
-
     def shutdown_remote(self):
         logger_debug("Shutting down rpc remote", color="yellow")
         if not self._uses_collective_shutdown():
@@ -402,34 +356,22 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
     def shutdown(self):
         if self._shutdown_event.is_set():
             return
-        model_cleanup = getattr(self, "_requires_model_cleanup", False)
-        if not model_cleanup and not self._uses_collective_shutdown():
+        if not self._uses_collective_shutdown():
             self._shutdown_rank_local()
             return
         self._shutdown_event.set()
         logger_debug("Shutting down GenerationExecutorRpcProxy", color="yellow")
 
-        shutdown_errors = []
-        if model_cleanup:
-            self.doing_shutdown = True
-            try:
-                self._shutdown_model_workers()
-            except BaseException as error:
-                shutdown_errors.append(error)
-                if self.mpi_session is not None:
-                    try:
-                        self.mpi_session.retire()
-                    except Exception as failure:
-                        logger.warning(
-                            f"Failed to retire MPI session: {failure}")
-        else:
-            # Only the load balancer supports a retry before commit.
-            try:
-                self.shutdown_remote()
-            except BaseException:
-                self._shutdown_event.clear()
-                raise
+        # Keep the server, MPI workers, and retry gate live until every rank has
+        # acknowledged cleanup. RpcWorker resets its engine shutdown guard on a
+        # failed attempt, so the caller may invoke shutdown() again explicitly.
+        try:
+            self.shutdown_remote()
+        except BaseException:
+            self._shutdown_event.clear()
+            raise
 
+        # Stop the response loop only after cleanup and commit are acknowledged.
         if self.main_loop and self.main_loop_task_obj:
             logger_debug("Cancelling main loop task.", color="yellow")
             try:
@@ -445,13 +387,15 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
             if self.main_loop_thread.is_alive():
                 logger.warning("Main loop thread did not exit gracefully")
 
-        if not model_cleanup:
-            # Followers must observe the load-balancer commit before pool reuse.
-            for future in getattr(self, "worker_futures", []):
-                try:
-                    future.result()
-                except BaseException as error:
-                    shutdown_errors.append(error)
+        shutdown_errors = []
+        # Worker futures complete only after followers observe the commit and
+        # rank zero has joined its RPC server. Always converge them, including
+        # for an externally owned pool, before allowing that pool to be reused.
+        for future in getattr(self, "worker_futures", []):
+            try:
+                future.result()
+            except BaseException as error:
+                shutdown_errors.append(error)
 
         if self.mpi_session is not None:
             if self._owns_mpi_session:

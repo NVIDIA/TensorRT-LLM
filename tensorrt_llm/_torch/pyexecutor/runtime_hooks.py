@@ -311,10 +311,6 @@ class RuntimeHooks:
     )
     decode_prologue: Optional[DecodePrologue] = None
     executor_events: Optional[ExecutorEvents] = None
-    # local_cleanup reports whether this rank closed after a normal loop exit.
-    # A peer may fail before reaching the hook. Collective load balancers use
-    # terminal_cleanup instead.
-    release_model_resources: Optional[Callable[[bool], None]] = field(default=None, kw_only=True)
     # Skip host-to-device metadata copies whose values the destination already holds.
     skip_unchanged_h2d: bool = False
     # With skip_unchanged_h2d: a changed packed 2-D upload stages only each row's changed column span (a page table that

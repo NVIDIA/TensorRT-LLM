@@ -208,7 +208,6 @@ def test_mpi_pool_session_concurrent_submits_keep_copies_contiguous():
     session = types.SimpleNamespace(
         n_workers=n_workers,
         mpi_pool=types.SimpleNamespace(submit=fake_submit),
-        _retired=False,
         _submit_lock=threading.Lock(),
     )
     tasks = [f"task{i}" for i in range(8)]
@@ -542,62 +541,6 @@ def _forbid_client_sends(monkeypatch: pytest.MonkeyPatch,
         side_effect=AssertionError("unexpected send after worker death"))
     monkeypatch.setattr(client.queue, "put", fail_send)
     monkeypatch.setattr(client.queue, "send_raw", fail_send)
-
-
-@pytest.mark.cpu_only
-def test_only_retirement_blocks_other_comm_sessions(
-        monkeypatch: pytest.MonkeyPatch) -> None:
-    from tensorrt_llm.executor import mpi_session as mpi
-
-    dispatcher = mpi._Rank0Dispatcher()
-    pool = Mock()
-    manager = pool._pool.thread
-    registry = {manager: object()}
-    monkeypatch.setitem(sys.modules, "mpi4py.futures._lib",
-                        Mock(THREADS_QUEUES=registry))
-
-    def start(session: mpi.MpiCommSession) -> None:
-        session.mpi_pool = pool
-        session._rank0_dispatcher = dispatcher
-
-    monkeypatch.setattr(mpi, "ENABLE_MULTI_DEVICE", False)
-    monkeypatch.setattr(mpi.MpiCommSession, "_start_mpi_pool", start)
-    monkeypatch.setattr(mpi, "_run_on_each_rank", lambda fn: fn())
-    first = mpi.MpiCommSession(n_workers=2)
-    alias = mpi.MpiCommSession(n_workers=2)
-    try:
-        first.release_exit_joins()
-        assert alias.submit(dict)[0].result(timeout=2) == {}
-        pool.submit.assert_called_once()
-        first.retire()
-        first.shutdown()
-        # mpi4py sends the stop sentinel only to registered managers.
-        assert manager in registry
-        pool.shutdown.assert_not_called()
-        with pytest.raises(RuntimeError, match="failed MPI pool"):
-            alias.submit(dict)
-        pool.submit.assert_called_once()
-    finally:
-        alias.shutdown()
-        dispatcher.executor.shutdown()
-
-
-@pytest.mark.cpu_only
-def test_remote_retirement_blocks_reuse_without_another_task(
-        monkeypatch: pytest.MonkeyPatch) -> None:
-
-    def peer(server: ZeroMqQueue, release: threading.Event) -> None:
-        assert server.get(timeout=10).task is abs
-        server.put([1, 1])
-        assert release.wait(10)
-        assert not server.poll(0.05)
-
-    with _remote_mpi_pair_session(monkeypatch, peer) as (client, _):
-        _bound_client_poll(monkeypatch, client)
-        assert client.submit_sync(abs, -1) == [1, 1]
-        client.retire()
-        with pytest.raises(RuntimeError, match="failed MPI pool"):
-            client.submit(dict)
 
 
 @pytest.mark.cpu_only
@@ -1590,7 +1533,6 @@ def _collect_identities(monkeypatch,
         mpi_pool=types.SimpleNamespace(submit=lambda *args, **kwargs: next(it),
                                        shutdown=lambda wait=True: None),
         submit=lambda task: MpiPoolSession.submit(stand_in, task),
-        _retired=False,
         _submit_lock=threading.Lock(),
         _teardown_unidentified_pool=lambda ids: MpiPoolSession.
         _teardown_unidentified_pool(stand_in, ids),

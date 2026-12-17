@@ -182,11 +182,9 @@ def test_lazy_context_consumes_checked_comm_and_preserves_refcount(
     runtime.ep.Group.create.assert_called_once()
     assert runtime.ep.Group.create.call_args.args[0] is runtime.comm
     runtime.core.Communicator.init.assert_called_once()
-    assert first.release_state() == (False, False, 2)
-    assert first.destroy()
-    assert second.release_state() == (False, False, 1)
+    first.destroy()
     runtime.comm.destroy.assert_not_called()
-    assert second.destroy()
+    second.destroy()
     runtime.comm.finalize.assert_called_once()
     runtime.comm.destroy.assert_called_once()
 
@@ -196,8 +194,7 @@ def test_unused_comm_cleanup(runtime: SimpleNamespace, finalize_fails: bool) -> 
     strategy = NcclEP(runtime.mapping, 4, 512, max_num_tokens=8, top_k=2)
     if finalize_fails:
         runtime.comm.finalize.side_effect = _NativeError("finalize failed")
-    assert strategy.release_state() == (False, True, None)
-    assert strategy.destroy() is not finalize_fails
+    strategy.destroy()
     runtime.comm.finalize.assert_called_once()
     runtime.comm.destroy.assert_called_once()
     runtime.mpi.Free.assert_called_once()
@@ -316,40 +313,6 @@ def test_unsupported_gate_and_cache_reset(runtime: SimpleNamespace) -> None:
     ep_utils.destroy_all_nccl_ep_contexts()
     assert ep_utils.is_nccl_ep_installed(runtime.mapping)
     assert runtime.core.Communicator.init.call_count == 2
-
-
-def test_auto_cannot_fall_back_after_failed_nccl_ep_shutdown(
-    runtime: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from tensorrt_llm._torch.moe.fused_moe.communication import communication_factory as factory
-
-    monkeypatch.delenv("TRTLLM_FORCE_COMM_METHOD", raising=False)
-    monkeypatch.setenv("TRTLLM_CAN_USE_DEEP_EP", "0")
-    for backend in ("NVLinkOneSided", "NVLinkTwoSided"):
-        monkeypatch.setattr(factory, backend, Mock(side_effect=RuntimeError("unavailable")))
-    monkeypatch.setattr(factory, "nccl_ep_supports_group_timeout", lambda: True)
-    mapping = runtime.mapping
-    mapping.moe_tp_size, mapping.dp_size = 1, 2
-    mapping.enable_attention_dp, mapping.has_cp_helix = True, lambda: False
-    config = SimpleNamespace(
-        mapping=mapping,
-        torch_dtype=torch.bfloat16,
-        quant_config=None,
-        max_num_tokens=8,
-        moe_max_num_tokens=None,
-        use_cuda_graph=False,
-        use_low_precision_moe_combine=False,
-        moe_load_balancer=None,
-    )
-    strategy = factory.CommunicationFactory.create_strategy(config, 4, 4, 2, 2, hidden_size=512)
-    assert isinstance(strategy, NcclEP)
-    runtime.comm.finalize.side_effect = _NativeError("finalize failed")
-    assert not strategy.destroy()
-    strategy.block_reuse()
-    assert not ep_utils.is_nccl_ep_installed(mapping)
-    with pytest.raises(RuntimeInitError, match="Restart the worker"):
-        factory.CommunicationFactory.create_strategy(config, 4, 4, 2, 2, hidden_size=512)
-    runtime.core.Communicator.init.assert_called_once()
 
 
 @pytest.mark.parametrize("failure", ["init", "query"])

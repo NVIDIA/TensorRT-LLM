@@ -40,7 +40,7 @@ NCCL runtimes can register additional windows during capture when needed.
 
 from enum import Enum
 from types import SimpleNamespace
-from typing import List, NamedTuple, Optional, Tuple
+from typing import List, Optional, Tuple
 
 import torch
 
@@ -52,12 +52,6 @@ from tensorrt_llm.quantization import QuantMode
 from .base import Communication
 
 _NCCL_RUNTIME_ERRORS = (RuntimeError, OSError)
-
-
-class _ReleaseState(NamedTuple):
-    has_handle: bool
-    pending_comm: bool
-    references: int | None
 
 
 class _TransportMode(Enum):
@@ -82,7 +76,11 @@ class NcclEP(Communication):
     ) -> None:
         super().__init__(mapping)
 
-        from tensorrt_llm._torch.moe.fused_moe.nccl_ep_utils import _ep_comm_key, require_nccl_ep
+        from tensorrt_llm._torch.moe.fused_moe.nccl_ep_utils import (
+            _ep_comm_key,
+            get_nccl_ep_unavailable_reason,
+            is_nccl_ep_installed,
+        )
 
         self.num_slots = num_slots
         self.num_experts = num_slots
@@ -116,7 +114,8 @@ class NcclEP(Communication):
 
         # Validate local arguments before retaining any native communicator.
         self._comm_key = _ep_comm_key(mapping)
-        require_nccl_ep(mapping)
+        if not is_nccl_ep_installed(mapping):
+            raise RuntimeError(f"NCCL EP unavailable: {get_nccl_ep_unavailable_reason(mapping)}")
 
     def set_quant_config(self, quant_config: Optional[QuantConfig]) -> None:
         """Apply a layer's resolved format before allocating its communication context."""
@@ -539,44 +538,27 @@ class NcclEP(Communication):
         self._dispatch_state = {}
         return combine_output
 
-    def release_state(self) -> _ReleaseState:
-        """Describe the handle, pending communicator and shared ownership before teardown."""
-        from tensorrt_llm._torch.moe.fused_moe.nccl_ep_utils import nccl_ep_release_state
-
-        pending, refs = nccl_ep_release_state(self._comm_key, self._ctx)
-        return _ReleaseState(self._handle is not None, pending, refs)
-
-    def block_reuse(self) -> None:
-        """Prevent a new strategy from reusing this EP group after a failed shutdown."""
-        from tensorrt_llm._torch.moe.fused_moe.nccl_ep_utils import block_nccl_ep_reuse
-
-        block_nccl_ep_reuse(self._comm_key)
-
-    def destroy(self) -> bool:
+    def destroy(self) -> None:
         """Release resources during coordinated teardown on all EP ranks.
 
         NcclEpContext is shared across instances and released through a
         refcounted cache. This also releases any pending communicator shared by
-        strategies with the same EP membership and CUDA device. Return False
-        if a native release failed.
+        strategies with the same EP membership and CUDA device.
         """
+        if self._handle is not None:
+            try:
+                self._handle.destroy()
+            except _NCCL_RUNTIME_ERRORS as e:
+                logger.warning(f"Handle.destroy error during destroy: {e}")
+            self._handle = None
+
         from tensorrt_llm._torch.moe.fused_moe.nccl_ep_utils import (
             release_nccl_ep_context,
             release_pending_nccl_ep_comm,
         )
 
-        complete = True
-        try:
-            if self._handle is not None:
-                self._handle.destroy()
-        except _NCCL_RUNTIME_ERRORS as e:
-            complete = False
-            logger.warning(f"Handle.destroy error during destroy: {e}")
-        finally:
-            # Peers still enter the native collectives if a local handle fails.
-            self._handle = None
-            context_released = release_nccl_ep_context(self._ctx)
-            self._ctx = None
-            pending_released = release_pending_nccl_ep_comm(self._comm_key)
-            self._dispatch_state = {}
-        return complete and context_released and pending_released
+        if self._ctx is not None:
+            release_nccl_ep_context(self._ctx)
+        self._ctx = None
+        release_pending_nccl_ep_comm(self._comm_key)
+        self._dispatch_state = {}

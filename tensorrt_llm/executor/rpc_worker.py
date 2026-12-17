@@ -1,18 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-# http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 from pathlib import Path
 from queue import Queue
 from threading import Event
@@ -93,7 +80,6 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
             None)
         self.shutdown_event = Event()
         self._rpc_collective_shutdown = False
-        self._requires_model_cleanup = False
         self._rpc_shutdown_attempted = False
         self._rpc_shutdown_ready = False
         self._rpc_shutdown_committed = False
@@ -105,44 +91,13 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
         # to avoid thread leaks. Instead, we use asyncio.to_thread() which
         # manages threads internally.
 
-    def setup_engine(self) -> bool:
+    def setup_engine(self):
         # Force all the ranks to wait here, and start creating the executor simultaneously.
         # Only call barrier if we have multiple ranks to avoid hanging in single-process tests
         if mpi_comm().Get_size() > 1:
             mpi_comm().barrier()
 
         super().setup_engine()
-        self._requires_model_cleanup = not self._rpc_collective_shutdown and getattr(
-            self.engine, "requires_model_cleanup", False) is True
-        return self._requires_model_cleanup
-
-    def drain_requests(self) -> bool:
-        """Acknowledge model cleanup only after the executor and its peers have stopped."""
-        if not self._requires_model_cleanup:
-            raise RuntimeError("Request drain requires a model cleanup hook")
-        engine = self.engine
-        engine.request_shutdown()
-        if not engine.shutdown_event.wait(timeout=1.0):
-            if engine.execution_error is not None:
-                raise RuntimeError(
-                    "Execution failed") from engine.execution_error
-            detector = engine.hang_detector
-            if detector is not None and detector.detected():
-                raise RuntimeError("Executor stopped making progress")
-            return False
-        # The reply also carries cleanup errors to launchers without MPI futures.
-        self._finish_model_shutdown()
-        return True
-
-    def _finish_model_shutdown(self) -> None:
-        from .worker import _guard_model_shutdown, _shutdown_model_engine
-
-        self._rpc_shutdown_attempted = True
-        with _guard_model_shutdown(self.engine) as release:
-            if release is None:
-                raise RuntimeError("Missing model cleanup hook")
-            _shutdown_model_engine(self.engine, release)
-        self._rpc_shutdown_ready = True
 
     def shutdown(self):
         if getattr(self, "_rpc_shutdown_committed", False):
@@ -152,8 +107,7 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
                      color="yellow")
         if not getattr(self, "_rpc_collective_shutdown", False):
             self.shutdown_event.set()
-            if not self._requires_model_cleanup:
-                super().shutdown()
+            super().shutdown()
             return
 
         # Followers wait between attempts. Wake them only when rank zero is
@@ -249,10 +203,8 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
             # Rank zero publishes the shutdown request. Every follower waits
             # for its broadcast sentinel, then runs the same finalize path so
             # model-owned EP collectives remain rank-aligned.
-            if worker._rpc_collective_shutdown or worker._requires_model_cleanup:
+            if worker._rpc_collective_shutdown:
                 worker.engine.wait_shutdown()
-            if worker._requires_model_cleanup:
-                worker._finish_model_shutdown()
             while worker._rpc_collective_shutdown:
                 shutdown_error = None
                 try:
@@ -292,16 +244,6 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
                 color="yellow")
             worker.shutdown_event.wait()
             rpc_server.shutdown()
-            if worker._requires_model_cleanup and not worker._rpc_shutdown_ready:
-                if not worker._rpc_shutdown_attempted:
-                    # The drain RPC failed before graph teardown. A peer may
-                    # still be running, so retain the owner without a vote.
-                    from .worker import _guard_model_shutdown
-                    with _guard_model_shutdown(worker.engine) as release:
-                        if release is not None:
-                            release(False)
-                        raise RuntimeError("RPC request drain did not complete")
-                raise RuntimeError("RPC model cleanup did not complete")
 
     def __enter__(self):
         return self

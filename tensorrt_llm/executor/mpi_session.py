@@ -340,16 +340,14 @@ class MpiSession(abc.ABC):
         fut.set_result(None)
         killer.join()
 
-    def release_exit_joins(self) -> None:
-        """Avoid blocking at exit without revoking the owner's right to submit.
+    def release_exit_joins(self):
+        """Mark the worker world dead and release anything that would join it.
 
-        A failed engine need not mean the MPI workers died. Only the owner
-        may shut down the session.
+        Non-destructive, so it may be called by a component that does not
+        own the session. Must not tear the session down -- only ensure that
+        nothing (interpreter exit, a later blocking ``shutdown()`` by the
+        owner) waits forever on the dead world. Default: no-op.
         """
-
-    def retire(self) -> None:
-        """Prevent reuse of a failed worker world without taking ownership."""
-        self.release_exit_joins()
 
     def abandon(self):
         """Tear the session down without waiting on a dead worker world."""
@@ -500,7 +498,6 @@ class _Rank0Dispatcher:
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
-        self.pool_dead = False
         self.executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="MpiCommSessionRank0")
 
@@ -546,8 +543,6 @@ class MpiPoolSession(MpiSession):
         self._env_overrides = dict(env_overrides) if env_overrides else {}
         self._mpi_info = mpi_info
         self._worker_identities: Tuple = ()
-        self._pool_dead = False
-        self._retired = False
         # Keeps the copies of one submission contiguous in the pool's queue.
         self._submit_lock = threading.Lock()
         self.mpi_pool: Optional[MPIPoolExecutor] = None
@@ -571,8 +566,6 @@ class MpiPoolSession(MpiSession):
             One future per worker, in arbitrary order.
         """
         with self._submit_lock:
-            if self._retired:
-                raise RuntimeError("Cannot reuse a failed MPI pool")
             return [
                 self.mpi_pool.submit(_run_on_each_worker, task, *args, **kwargs)
                 for i in range(self.n_workers)
@@ -693,14 +686,10 @@ class MpiPoolSession(MpiSession):
         return RuntimeError(
             "MPI pool manager thread died (worker spawn failed?)")
 
-    def release_exit_joins(self) -> None:
-        self._pool_dead = True
+    def release_exit_joins(self):
         if self.mpi_pool is not None:
             _abandon_mpi_pool_threads(self.mpi_pool)
-
-    def retire(self) -> None:
-        self._retired = True
-        self.release_exit_joins()
+        self._pool_dead = True
 
     def abort(self):
         self.get_comm().Abort(1)
@@ -816,8 +805,6 @@ class MpiCommSession(MpiSession):
         assert self.mpi_pool is not None, 'MPI session not started'
         dispatcher = self._rank0_dispatcher
         with dispatcher.lock:
-            if dispatcher.pool_dead:
-                raise RuntimeError("Cannot reuse a failed MPI pool")
             worker_futures = [
                 self.mpi_pool.submit(_run_on_each_rank, task, *args, **kwargs)
                 for i in range(self.n_workers - 1)
@@ -837,26 +824,7 @@ class MpiCommSession(MpiSession):
         futures = self.submit(task, *args, **kwargs)
         return [future.result() for future in futures]
 
-    @property
-    def _pool_dead(self) -> bool:
-        return (self._rank0_dispatcher is not None
-                and self._rank0_dispatcher.pool_dead)
-
-    def retire(self) -> None:
-        # All COMM_WORLD handles share the dispatcher, including new ones.
-        if self._rank0_dispatcher is not None:
-            self._rank0_dispatcher.pool_dead = True
-        self.release_exit_joins()
-
-    def release_exit_joins(self) -> None:
-        # A borrowed COMM_WORLD pool still needs mpi4py's exit hook to
-        # send the stop sentinel to peers after a task raises.
-        if self.mpi_pool is not None and self.owns_mpi_pool:
-            _abandon_mpi_pool_threads(self.mpi_pool)
-
     def shutdown(self, wait=True):
-        if self._pool_dead:
-            wait = False
         # Only shutdown the mpi_pool if this instance created it
         # For shared global mpi_pool, we don't shut it down
         if self.mpi_pool is not None and self.owns_mpi_pool:
@@ -1005,13 +973,6 @@ class RemoteMpiCommSessionClient(MpiSession):
         if self._worker_death is None:
             self._worker_death = death
             self._worker_death_unreported = True
-
-    def retire(self) -> None:
-        # Preserve any earlier failure forwarded by the launcher.
-        with self._io_lock:
-            self._record_worker_death_locked(
-                RemoteWorkerDeath("RuntimeError",
-                                  "Cannot reuse a failed MPI pool"))
 
     def submit(self,
                task: Callable[..., T],

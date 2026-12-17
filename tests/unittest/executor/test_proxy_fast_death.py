@@ -673,21 +673,6 @@ def test_shutdown_keeps_blocking_semantics_when_engine_alive():
     assert proxy.workers_started is False
 
 
-def test_worker_cleanup_error_precedes_done_callback() -> None:
-    proxy = _teardown_proxy(engine_dead=False)
-    proxy._requires_model_cleanup = True
-    proxy._owns_mpi_session = False
-    failed = _Future()
-    failed.set_exception(RuntimeError("failed to close model transport"))
-    proxy.mpi_futures = [failed]
-    proxy._stop_dispatch_thread = _Mock(return_value=True)
-    with pytest.raises(RuntimeError, match="failed to close model transport"):
-        proxy.shutdown()
-    proxy.mpi_session.retire.assert_called_once_with()
-    proxy.mpi_session.shutdown.assert_not_called()
-    proxy.result_queue.close.assert_called_once_with()
-
-
 def test_shutdown_bounds_wait_on_worker_that_never_finishes(monkeypatch):
     """A worker that never completes (with no error queued) cannot wedge shutdown.
 
@@ -1141,19 +1126,13 @@ def test_pool_session_shutdown_never_blocks_after_release():
     # __init__ is bypassed above; seed the attributes that shutdown() reads
     # so the test exercises the release/shutdown contract, not attribute
     # lookup on a raw-constructed session. Keep them minimal:
+    #   * n_workers is only used by shutdown()'s log line.
     #   * _wait_shutdown gates the post-shutdown worker-exit barrier;
     #     the test targets the blocking-join guard, so leave it off.
     session.n_workers = 1
     session._wait_shutdown = False
-    session._submit_lock = threading.Lock()
-    session._retired = False
 
     session.release_exit_joins()
-    assert len(session.submit(dict)) == 1
-    session.retire()
-    with pytest.raises(RuntimeError, match="failed MPI pool"):
-        session.submit(dict)
-    pool.submit.assert_called_once()
     session.shutdown()  # owner asks for the default blocking shutdown
 
     pool.shutdown.assert_called_once_with(wait=False)
@@ -1410,47 +1389,17 @@ def test_non_ready_status_reports_worker_rank_stage_and_root_cause():
     assert log_startup_error(excinfo.value, "LLM initialization failed") is None
 
 
-@pytest.mark.parametrize("peer", ["reported", "pending", "failed", "reported-first", "missing"])
-def test_reported_startup_failure_on_borrowed_pool(
-    monkeypatch: pytest.MonkeyPatch, peer: str
-) -> None:
-    from tensorrt_llm.executor.mpi_session import MpiPoolSession
+def test_non_ready_status_during_init_does_not_abort_borrowed_session():
+    proxy = _proxy_awaiting_worker_init(
+        owns_session=False, ready_status=(ValueError("worker init failed"), "trace")
+    )
 
-    status = (ValueError("worker init failed"), "trace")
-    proxy = _proxy_awaiting_worker_init(owns_session=False, ready_status=status)
-    proxy.model_world_size = 3 if peer == "missing" else 2
-    proxy._FAILED_WORKER_GRACE_S = 0
-    monkeypatch.setattr(MpiPoolSession, "_start_mpi_pool", lambda self: None)
-    session = MpiPoolSession(n_workers=2)
-    pool = _Mock()
-    pool._pool.thread = None
-    session.mpi_pool = pool
-    proxy.mpi_session = session
-    leader, follower = _Future(), _Future()
-    pool.submit.side_effect = [leader, follower, _Future(), _Future()]
-    if peer == "reported-first":
-        proxy.worker_init_status_queue.poll.side_effect = [False, True]
-    if peer.startswith("reported") or peer == "missing":
-        info = StartupErrorInfo("unsupported", "unsupported configuration", rank=1)
-        follower.set_exception(wrap_worker_startup_error("Rejected", info))
-    elif peer == "failed":
-        follower.set_exception(RuntimeError("worker lost"))
-    proxy.worker_init_status_queue.put.side_effect = lambda ack: leader.set_result(None)
+    with pytest.raises(RuntimeError, match="returned error"):
+        proxy._start_executor_workers({})
 
-    try:
-        with pytest.raises(RuntimeError, match="returned error"):
-            proxy._start_executor_workers({})
-        proxy.worker_init_status_queue.put.assert_called_once_with("ACK")
-        assert proxy._engine_dead is True
-        pool.shutdown.assert_not_called()
-        if peer.startswith("reported"):
-            assert len(session.submit(dict)) == 2
-        else:
-            assert pool.submit.call_count == 2
-    finally:
-        proxy.workers_started = False
-        session.shutdown()
-    pool.shutdown.assert_called_once_with(wait=peer.startswith("reported"))
+    assert proxy._engine_dead is True
+    proxy.mpi_session.shutdown_abort.assert_not_called()
+    proxy.mpi_session.release_exit_joins.assert_called_once_with()
 
 
 def test_finish_pending_requests_isolates_per_result_queue_error() -> None:

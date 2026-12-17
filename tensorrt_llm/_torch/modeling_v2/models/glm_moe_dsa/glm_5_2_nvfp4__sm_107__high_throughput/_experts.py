@@ -18,10 +18,8 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from datetime import timedelta
 
 import torch
-import torch.distributed as dist
 from torch import nn
 
 from tensorrt_llm._torch.autotuner import AutoTuner
@@ -42,6 +40,7 @@ from tensorrt_llm._torch.moe.fused_moe.communication import (
     AllGatherReduceScatter,
     Communication,
     CommunicationFactory,
+    DeepEP,
     DeepEPLowLatency,
     NcclEP,
     NVLinkOneSided,
@@ -49,7 +48,7 @@ from tensorrt_llm._torch.moe.fused_moe.communication import (
 from tensorrt_llm.functional import AllReduceStrategy
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
-from tensorrt_llm.math_utils import pad_up
+from tensorrt_llm.math_utils import ceil_div, pad_up
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.tools.layer_wise_benchmarks import get_calibrator
 from tensorrt_llm.tools.layer_wise_benchmarks.calibrator import Mode
@@ -358,6 +357,7 @@ class Glm52CutlassBf16Experts(nn.Module):
         super().__init__()
         self.routing = routing
         self.mapping = model_config.mapping
+        self._max_num_tokens = model_config.max_num_tokens
         self._capacity = cutlass_rows_per_rank(model_config)
         self.moe_max_num_tokens = model_config.moe_max_num_tokens
         self._weight_loader = GlmCutlassBf16WeightLoader(
@@ -394,6 +394,7 @@ class Glm52CutlassBf16Experts(nn.Module):
         )
         self.dummy_all_reduce = _profiling_fence(self.mapping)
         self.comm: Communication | None = None
+        self._gather: AllGatherReduceScatter | None = None
         if not model_config.skip_create_weights_in_init:
             self.create_weights()
 
@@ -401,7 +402,7 @@ class Glm52CutlassBf16Experts(nn.Module):
         if self.comm is not None:
             return
         is_oss = getattr(torch.ops.trtllm, "is_oss_cutlass_moe", None)
-        self.comm = CommunicationFactory.create_strategy(
+        comm = CommunicationFactory.create_strategy(
             model_config=self._comm_config,
             num_experts=self.routing.num_experts,
             num_slots=self.routing.num_experts,
@@ -411,11 +412,24 @@ class Glm52CutlassBf16Experts(nn.Module):
             payload_in_workspace=True,
             allow_alltoall=is_oss is None or is_oss(),
         )
-        if self.comm is None:
+        if comm is None:
             raise RuntimeError("GLM BF16 MTP requires EP dispatch and combine")
-        if not isinstance(self.comm, AllGatherReduceScatter):
-            # Keep the primary workspace alive for previously captured graphs.
+        if isinstance(comm, NcclEP):
+            # The first draft step can use every context row. Decide before any
+            # dispatch creates a handle that a decode graph can reference.
+            counts = [self._max_num_tokens] * self.mapping.moe_ep_size
+            chunks = ceil_div(self._max_num_tokens, self._capacity)
+            if not comm.is_workload_feasible(counts, chunks):
+                logger.warning(
+                    f"NcclEP cannot serve the GLM BF16 MTP limit of {self._max_num_tokens} "
+                    f"tokens per rank in one chunk (capacity {self._capacity}). "
+                    "Using AllGatherReduceScatter for all draft batches."
+                )
+                comm.destroy()
+                comm = AllGatherReduceScatter(self.mapping)
+        elif isinstance(comm, (DeepEP, DeepEPLowLatency)):
             self._gather = AllGatherReduceScatter(self.mapping)
+        self.comm = comm
 
     def load_weights(self, weights: ExpertWeights) -> None:
         self._weight_loader.load(self, weights)
@@ -423,73 +437,23 @@ class Glm52CutlassBf16Experts(nn.Module):
     def cache_derived_state(self) -> None:
         self.create_weights()
 
-    def _agree_on_release(self, state: tuple[int, ...]) -> bool:
-        # The trunk uses WORLD == EP. A failed worker may never reach this hook.
-        # Use Gloo when available, including the MPI and Ray launchers.
-        world = dist.group.WORLD
-        if world is None or world.size() != self.mapping.moe_ep_size:
-            raise RuntimeError("GLM MTP transport release needs the original EP group")
-        timeout = timedelta(seconds=60)
-        use_gloo = "cpu:gloo" in dist.get_backend_config(world).split(",")
-        device = torch.device("cpu") if use_gloo else self.w2_weight.device
-        vote = torch.tensor(state, dtype=torch.int64, device=device)
-        votes = [torch.empty_like(vote) for _ in range(self.mapping.moe_ep_size)]
-        work = dist.all_gather(votes, vote, async_op=True)
-        if work is None or not work.wait(timeout=timeout):
-            raise TimeoutError("GLM MTP transport release timed out")
-        if use_gloo:
-            # A late peer can complete a Gloo gather after another worker timed out.
-            # The mixed CUDA/CPU group dispatches this barrier to Gloo.
-            world.monitored_barrier(timeout=timeout)
-        return all(torch.equal(peer, vote) for peer in votes)
-
-    def shutdown(self, local_safe: bool) -> None:
-        """Retire the draft transport after every worker has released its graphs."""
-        comm = self.comm
-        if not isinstance(comm, NcclEP):
-            return
-        try:
-            if not local_safe:
-                raise RuntimeError("GLM MTP cannot release its transport before worker shutdown")
-            # Only the last reference releases the shared context collectively.
-            state = comm.release_state()
-            owner = (
-                self.routing.layer_idx,
-                self._capacity,
-                state.has_handle,
-                state.pending_comm,
-                state.references if state.references is not None else -1,
-            )
-            if not self._agree_on_release(owner):
-                raise RuntimeError(f"GLM MTP transport ownership differs across ranks: {owner}")
-            if state.references == 0:
-                raise RuntimeError("GLM MTP lost its NCCL EP context reference")
-            error = None
-            try:
-                self.destroy()
-            except Exception as exc:
-                # A local failure must still participate in the peers' completion check.
-                error = exc
-            if not self._agree_on_release((error is None,)) or error is not None:
-                raise RuntimeError(
-                    "GLM MTP transport release failed. Restart the worker."
-                ) from error
-        except Exception:
-            comm.block_reuse()
-            raise
-
     def destroy(self) -> None:
         """Release the draft transport on already coordinated EP ranks."""
         if self.comm is not None:
-            if self.comm.destroy() is False:
-                raise RuntimeError("GLM MTP transport cleanup failed")
+            self.comm.destroy()
             self.comm = None
+            self._gather = None
 
     def local_rows(self, rows: int, counts: list[int] | None) -> int:
         if self.comm is None:
             raise RuntimeError("GLM BF16 MTP must create its EP communication before forward")
         if counts is None or len(counts) != self.mapping.moe_ep_size:
             raise ValueError("GLM BF16 MTP requires one token count per EP rank")
+        if isinstance(self.comm, NcclEP) and max(counts) > self._max_num_tokens:
+            raise ValueError(
+                f"GLM BF16 MTP NcclEP received {counts} rows, exceeding "
+                f"max_num_tokens={self._max_num_tokens} per rank"
+            )
         return _checked_local_rows(rows, counts, self.mapping.moe_ep_rank)
 
     def _chunk(
@@ -554,9 +518,12 @@ class Glm52CutlassBf16Experts(nn.Module):
         assert comm is not None
         # DeepEP LL expands the single chunk it supports into one row per
         # expert per source token, not one row per rank per source token.
-        if not comm.is_workload_feasible(counts, len(steps)) or (
-            isinstance(comm, DeepEPLowLatency)
-            and self.routing.num_experts * max(counts) > self.moe_max_num_tokens
+        if self._gather is not None and (
+            not comm.is_workload_feasible(counts, len(steps))
+            or (
+                isinstance(comm, DeepEPLowLatency)
+                and self.routing.num_experts * max(counts) > self.moe_max_num_tokens
+            )
         ):
             logger.warning_once(
                 f"{type(comm).__name__} cannot dispatch this GLM MTP batch "
