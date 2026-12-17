@@ -755,11 +755,13 @@ class TestServingChatTemplateGather:
 
         import tensorrt_llm.serve.resource_governor as rg
 
-        governor = object.__new__(rg.ResourceGovernor)
-        governor.model_config = Mock()
-        governor.tokenizer = Mock()
-        governor.processor = None
-        governor.multimodal_server_config = object()
+        server_config = object()
+        governor = rg.ResourceGovernor(
+            resource_governor_queue=None,
+            tokenizer=Mock(),
+            model_config=Mock(),
+            multimodal_server_config=server_config,
+        )
         parsed_with = []
 
         async def fake_mm_coroutine():
@@ -768,7 +770,7 @@ class TestServingChatTemplateGather:
             return ({"image": ["data"]}, None)
 
         def fake_parse(
-            messages: list, model_config: object, multimodal_server_config: object
+            messages: list, model_config: object, multimodal_server_config: object, *, processor
         ) -> tuple:
             parsed_with.append(multimodal_server_config)
             return [], fake_mm_coroutine(), [{}], None
@@ -803,7 +805,7 @@ class TestServingChatTemplateGather:
         assert captured["model_type"] == "resolved-model-type"
         assert captured["mm_placeholder_counts"] == [{}]
         # The server's embeddings limit reaches the parser.
-        assert parsed_with == [governor.multimodal_server_config]
+        assert parsed_with == [server_config]
 
     @staticmethod
     def _stub_responses_rendering(monkeypatch, conversation, mm_result, item_order=None):
@@ -821,7 +823,7 @@ class TestServingChatTemplateGather:
         monkeypatch.setattr(
             ru,
             "parse_chat_messages_coroutines",
-            lambda messages, model_config, multimodal_server_config=None: (
+            lambda messages, model_config, multimodal_server_config=None, *, processor: (
                 conversation,
                 fake_mm_coroutine(),
                 [{}],

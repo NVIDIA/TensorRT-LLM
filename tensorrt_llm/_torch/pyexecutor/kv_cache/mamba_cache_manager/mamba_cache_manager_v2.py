@@ -160,6 +160,9 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     """
 
     _supports_additional_snapshot_offsets = True
+    # Subclasses whose models capture interior periodic checkpoints in-forward
+    # under `per_conversation` (e.g. Kimi K3.1 KdaMidchunkCacheMixin) opt in.
+    _supports_periodic_conversation_snapshots = False
     # Families that need to rebuild slot mappings every step can opt out.
     _skips_steady_state_index_upload = True
     # Scheduled request IDs, SSM slots and dummy flags. A forward may reorder or pad the mask.
@@ -539,6 +542,21 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                 # SSM reuse is valid only at explicit snapshot boundaries.
                 kv_cache_config.block_reuse_config = block_reuse_config.model_copy(
                     update={"policy": str(BlockReusePolicy.PER_REQUEST)}
+                )
+            elif (
+                block_reuse_policy == BlockReusePolicy.PER_CONVERSATION
+                and kv_cache_config.mamba_state_config.periodic_snapshot_interval != 0
+                and not self._supports_periodic_conversation_snapshots
+            ):
+                interval = kv_cache_config.mamba_state_config.periodic_snapshot_interval
+                logger.warning(
+                    f"'kv_cache_config.mamba_state_config.periodic_snapshot_interval={interval}' "
+                    "is ignored because "
+                    "'kv_cache_config.block_reuse_config.policy=per_conversation' disables "
+                    "periodic Mamba snapshots; setting it to 0."
+                )
+                kv_cache_config.mamba_state_config = kv_cache_config.mamba_state_config.model_copy(
+                    update={"periodic_snapshot_interval": 0}
                 )
         self._attention_cache_layout_policy = None
         kv_cache_config = self._configure_attention_cache_layout(
