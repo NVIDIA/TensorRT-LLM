@@ -31,7 +31,11 @@ import torch
 from safetensors.torch import load_file, save_file
 
 from tensorrt_llm._torch.peft.lora.config import LoraConfig
-from tensorrt_llm._torch.peft.lora.loaders import HfLoraLoader, get_all_hf_lora_weights
+from tensorrt_llm._torch.peft.lora.loaders import (
+    HfLoraLoader,
+    get_all_hf_lora_weights,
+    get_hf_lora_alphas,
+)
 from tensorrt_llm._torch.peft.lora.manager import (
     LoraManager,
     load_torch_hf_lora,
@@ -345,6 +349,23 @@ def test_alpha_pattern_overrides_lora_alpha(tmp_path: Path, use_rslora: bool) ->
     }
     divisor = rank**0.5 if use_rslora else rank
     assert scales == {key: [alpha / divisor] for key, alpha in expected_alphas.items()}
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "alpha_pattern,expected_alpha",
+    [
+        pytest.param({"self_attn.q_proj": 4, "q_proj": 16}, 4, id="specific-first"),
+        pytest.param({"q_proj": 16, "self_attn.q_proj": 4}, 16, id="general-first"),
+    ],
+)
+def test_alpha_pattern_order_sets_precedence(
+    alpha_pattern: dict[str, int], expected_alpha: int
+) -> None:
+    """The first matching pattern applies, also when a later pattern is more specific."""
+    key = "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight"
+    adapter_config = {"lora_alpha": 8, "alpha_pattern": alpha_pattern}
+    assert get_hf_lora_alphas(adapter_config, [key]) == {key: expected_alpha}
 
 
 @pytest.mark.cpu_only
