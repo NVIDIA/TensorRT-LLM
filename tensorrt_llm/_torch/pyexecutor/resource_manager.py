@@ -1968,7 +1968,7 @@ class KVCacheManager(BaseResourceManager):
             # make sure all ranks use same value for maxTokens
             dist = Distributed.get(mapping)
             max_tokens = dist.allreduce(
-                max_tokens,
+                float(max_tokens),
                 op=ReduceOp.MIN,
             )
 

@@ -46,5 +46,11 @@ This feature introduces new classes such as [RayExecutor](source:tensorrt_llm/ll
 | `TRTLLM_RAY_PER_WORKER_GPUS` | `1.0` | GPUs reserved for each worker actor. A fraction lets several actors share one GPU (colocated use). `ray_placement_config.per_worker_gpu_share` takes precedence. |
 | `TRTLLM_RAY_BUNDLE_INDICES` | unset | Comma-separated placement-group bundle indices, one per rank (unique, in range). Must be set from inside a Ray placement group. `ray_placement_config` takes precedence. |
 | `RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES`, `RAY_DEDUP_LOGS` | set by the orchestrator (`1`, `0`) | Keep Ray from restricting `CUDA_VISIBLE_DEVICES` per worker and from collapsing duplicate log lines across ranks. Export them yourself before `ray start` on a manually launched cluster, as the [multi-node example](source:examples/ray_orchestrator/multi_nodes/run_cluster.sh) does. |
-| `TLLM_CUDA_OBJECT_COLLECTIVES` | `1` | Without MPI, small Python-object collectives (attention-DP votes, response gathers) are staged through CUDA tensors on dedicated NCCL communicators. `0` falls back to the gloo CPU backend. Must be identical on every rank. |
+| `TLLM_CUDA_OBJECT_COLLECTIVES` | unset | Multi-rank Ray engines running MegaMoE with overlap use Gloo by default. Set `1` on every rank to opt into copy-engine votes. Other engines retain the dedicated NCCL default. Set `0` to use Gloo. |
 | `TLLM_REFIT_DEDUP_MODULES` | `1` | During RL weight refit, each module's refit hook runs once even if a `torch.compile` wrapper exposes it twice. `0` disables this, for bisecting. |
+
+### MegaMoE and overlapping execution
+
+Persistent MegaMoE kernels can occupy every SM while a peer waits for an executor vote. The Ray orchestrator uses Gloo during model loading and checks the built target and draft layers before KV-cache sizing. If any rank uses MegaMoE with overlap, the executor keeps its votes on Gloo unless every rank explicitly sets `TLLM_CUDA_OBJECT_COLLECTIVES=1`. A mixed opt-in fails startup.
+
+The opt-in requires a single host with mutual NVLink peer access across the whole worker group, pinned memory, asynchronous CUDA launches, 64-bit stream waits and remote-write flush. Startup verifies the transport under GPU saturation. If the check fails, unset the variable and start a fresh executor. An active transport failure terminates the worker group. Model collectives retain their own communicators.

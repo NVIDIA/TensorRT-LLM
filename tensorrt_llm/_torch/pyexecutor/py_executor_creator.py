@@ -650,6 +650,22 @@ def _rank_dspark_on_host_without_overlap(
         spec_config.enable_fused_confidence_scheduler = False
 
 
+def _uses_megamoe(model) -> bool:
+    """Inspect the actual target and embedded draft leaves, after fallback.
+
+    A family or tactic can resolve to a different implementation depending
+    on format, hardware and layer shape. ConfigurableMoE registers its
+    backend as a child module, as do the MTP and DSpark wrappers.
+    """
+    from tensorrt_llm._torch.moe.fused_moe.moe_resolution import BACKEND_FAMILY
+
+    if not isinstance(model, torch.nn.Module):
+        return True  # An opaque model cannot rule out a persistent kernel.
+    persistent = tuple(cls for family, impls in BACKEND_FAMILY.items()
+                       if family.startswith("MEGAMOE") for cls in impls)
+    return any(isinstance(layer, persistent) for layer in model.modules())
+
+
 def _snapshot_ctx_chunk_config(
     ctx_chunk_config: Optional[tuple],
     kv_cache_manager: Optional[BaseResourceManager],
@@ -1368,6 +1384,13 @@ def _create_py_executor(
             startup_timer=_startup_timer,
         )
         model_engine_slot[0] = model_engine
+
+    # All object votes during model loading used Gloo. Finalize the same
+    # cached communicator before KV sizing or an overlapping forward.
+    if Distributed.vote_setup is not None:
+        dist.vote_batch_fill = bool(llm_args.batch_wait_timeout_ms)
+        Distributed.vote_setup.configure(dist,
+                                         _uses_megamoe(model_engine.model))
 
     # Model loading can disable reuse after runtime features were created.
     model_engine.attn_runtime_features.cache_reuse = (

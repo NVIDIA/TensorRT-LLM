@@ -1919,6 +1919,33 @@ class TestBroadcasterClock:
         hd.pause.return_value.__exit__ = Mock(return_value=False)
         return hd
 
+    @pytest.mark.parametrize("hint", [True, False])
+    @pytest.mark.parametrize("count", [0, 1])
+    def test_copy_engine_payload_waits_for_cpu_fetch_completion(self, hint, count):
+        from contextlib import nullcontext
+
+        dist = self._dist(rank=1)
+        dist.sm_free_votes_active = dist.supports_single_round_broadcast = True
+        dist.vote_batch_fill = True
+        dist.request_header.return_value = nullcontext()
+        dist.broadcast_int64.return_value = [count]
+        dist.broadcast.return_value = [1]
+        broadcaster = RequestBroadcaster(dist, self._hang_detector())
+        assert broadcaster.broadcast([], known_nonempty=hint) == ([1] if count else [])
+        dist.broadcast_int64.assert_called_once_with([0], root=0, prefer_cpu=True)
+        assert dist.broadcast.call_count == count
+        dist.broadcast_or_none_with_header.assert_not_called()
+
+    def test_busy_copy_engine_fetch_without_batch_fill_keeps_fast_path(self):
+        dist = self._dist(rank=1)
+        dist.sm_free_votes_active = True
+        dist.vote_batch_fill = False
+        dist.broadcast.return_value = [1]
+        broadcaster = RequestBroadcaster(dist, self._hang_detector())
+        assert broadcaster.broadcast([], known_nonempty=True) == [1]
+        dist.request_header.assert_not_called()
+        dist.broadcast_int64.assert_not_called()
+
     def test_default_probe_unchanged(self):
         dist = self._dist(rank=1)
         dist.broadcast_int64 = Mock(return_value=[0])

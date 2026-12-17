@@ -2,11 +2,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 from collections.abc import Sequence
-from typing import Any, List, Optional
+from typing import TYPE_CHECKING, Any, List, Optional, cast
 
 from .llm import LLM
 from .llm_args import ExecutorMemoryType, RayPlacementConfig, RuntimeMemoryStatus
+
+if TYPE_CHECKING:
+    from .engine_client.ray_executor import RayExecutor
 
 
 class AsyncLLM(LLM):
@@ -37,13 +41,24 @@ class AsyncLLM(LLM):
 
         super().__init__(*args, **kwargs)
         self._async_initialized = False
+        self._setup_started = False
         self._paused = False
 
     async def setup_async(self):
         """Setup the LLM asynchronously."""
         if not self._async_initialized:
-            await self._executor.init_workers_async()
-            await self._executor.setup_engine_remote_async()
+            if self._setup_started:
+                raise RuntimeError("AsyncLLM setup is already in progress or failed")
+            self._setup_started = True
+            try:
+                executor = cast("RayExecutor", self._executor)
+                await executor.init_workers_async()
+                await executor.setup_engine_remote_async()
+            except BaseException:
+                if self.mpi_session is not None and self._owns_mpi_session:
+                    await asyncio.shield(asyncio.to_thread(self.mpi_session.shutdown))
+                    self.mpi_session = None
+                raise
             self._async_initialized = True
         return self
 

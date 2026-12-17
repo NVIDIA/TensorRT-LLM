@@ -7,6 +7,7 @@ import dataclasses
 import os
 import time
 from collections.abc import Iterator
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Optional, cast
 
 if TYPE_CHECKING:
@@ -531,13 +532,21 @@ class RequestBroadcaster:
                 broadcast directly. Must be passed with the same value on all
                 ranks.
         """
+        # A positive hint can precede a long batch-fill wait. Keep all ranks
+        # on CPU until rank zero has actually finished fetching the batch.
+        parked = getattr(self.dist, "sm_free_votes_active", False) is True and (
+            prefer_cpu or self.dist.has_pp or self.dist.vote_batch_fill
+        )
+        if parked:
+            known_nonempty, prefer_cpu = False, True
         if not known_nonempty:
             if self._single_round(prefer_cpu):
                 return self._broadcast_single_round(new_requests)
             request_count = len(new_requests) if self.dist.rank == 0 else 0
             # Idle non-root ranks can wait here while rank 0 blocks in the
             # pause-wrapped request queue fetch, so keep the probe pause-wrapped too.
-            with self.hang_detector.pause():
+            handoff = self.dist.request_header() if parked else nullcontext()
+            with self.hang_detector.pause(), handoff:
                 request_count = self._broadcast_request_count(request_count, prefer_cpu=prefer_cpu)
 
             if request_count == 0:
