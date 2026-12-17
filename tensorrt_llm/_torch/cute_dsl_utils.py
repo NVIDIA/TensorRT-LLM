@@ -338,6 +338,22 @@ def _has_current_cuda_context() -> bool:
             and int(current_ctx) != 0)
 
 
+def _forget_functions_of_released_context(driver, cu_device,
+                                          device_id: int) -> None:
+    # HardwareInfo caches its dummy-kernel CUfunction per device and reuses it
+    # while the current CUcontext handle matches. Releasing the last reference
+    # destroys the primary context, and the next primary context can get the
+    # same handle, so the cached CUfunction would pass that check while invalid.
+    err, _, active = driver.cuDevicePrimaryCtxGetState(cu_device)
+    if err == driver.CUresult.CUDA_SUCCESS and active:
+        return
+    hardware_info = getattr(sys.modules.get("cutlass.utils"), "HardwareInfo",
+                            None)
+    cache = getattr(hardware_info, "_device_function_cache", None)
+    if cache is not None:
+        cache.pop(device_id, None)
+
+
 @contextlib.contextmanager
 def ensure_cuda_context(device_id: int = 0):
     """Ensure a CUDA context for ``device_id`` is current on this thread.
@@ -400,6 +416,8 @@ def ensure_cuda_context(device_id: int = 0):
                                "cuDevicePrimaryCtxRelease")
         except RuntimeError as exc:
             cleanup_errors.append(exc)
+        else:
+            _forget_functions_of_released_context(driver, cu_device, device_id)
         if cleanup_errors:
             cleanup_exc = (cleanup_errors[0] if len(cleanup_errors) == 1 else
                            RuntimeError("; ".join(
