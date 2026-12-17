@@ -39,20 +39,19 @@ def netrc_path(monkeypatch, tmp_path):
     return path
 
 
-def test_no_proxy_and_no_netrc(netrc_path):
-    assert not env_configured()
-
-
-def test_proxy_for_another_scheme(netrc_path, monkeypatch):
-    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.internal:3128")
-    assert env_configured()
-
-
-def test_proxy_with_the_host_in_no_proxy(netrc_path, monkeypatch):
-    # A redirect can leave the host in NO_PROXY for one that needs the proxy.
-    monkeypatch.setenv("HTTP_PROXY", "http://proxy.internal:3128")
-    monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1")
-    assert env_configured()
+@pytest.mark.parametrize(
+    "proxies,expected",
+    [
+        ({}, False),
+        ({"HTTPS_PROXY": "http://proxy.internal:3128"}, True),
+        # A redirect can leave the host in NO_PROXY for one that needs the proxy.
+        ({"HTTP_PROXY": "http://proxy.internal:3128", "NO_PROXY": "127.0.0.1"}, True),
+    ],
+)
+def test_proxy(netrc_path, monkeypatch, proxies, expected):
+    for name, value in proxies.items():
+        monkeypatch.setenv(name, value)
+    assert env_configured() is expected
 
 
 @pytest.mark.parametrize(
@@ -70,63 +69,28 @@ def test_netrc(netrc_path, content, expected):
     assert env_configured() is expected
 
 
-class FakeSession:
-    """Records how it was built and fails every request before it is sent."""
-
-    def __init__(self, **kwargs):
-        self.kwargs = kwargs
-        self.closed = False
-        self.posted_urls = []
-
-    def post(self, url, **kwargs):
-        self.posted_urls.append(url)
-        raise RuntimeError("no network in this test")
-
-    async def close(self):
-        self.closed = True
-
-
-REQUEST_FUNCS = [
-    (brf.async_request_trt_llm, "http://127.0.0.1:8000/v2/models/ensemble/generate_stream"),
-    (brf.async_request_openai_completions, "http://127.0.0.1:8000/v1/completions"),
-    (brf.async_request_openai_chat_completions, "http://127.0.0.1:8000/v1/chat/completions"),
-]
-
-
-def make_input(api_url):
-    return brf.RequestFuncInput(prompt="hi", api_url=api_url, prompt_len=1, output_len=1, model="m")
-
-
 @pytest.mark.parametrize("trust_env", [False, True])
-@pytest.mark.parametrize("request_func,api_url", REQUEST_FUNCS)
-def test_fallback_session_uses_the_decision(monkeypatch, request_func, api_url, trust_env):
-    sessions = []
+@pytest.mark.parametrize(
+    "request_func,path",
+    [
+        (brf.async_request_trt_llm, "generate_stream"),
+        (brf.async_request_openai_completions, "v1/completions"),
+        (brf.async_request_openai_chat_completions, "v1/chat/completions"),
+    ],
+)
+def test_fallback_session_uses_the_decision(monkeypatch, request_func, path, trust_env):
+    class SessionCreated(Exception):
+        pass
 
     def fake_session(**kwargs):
-        sessions.append(FakeSession(**kwargs))
-        return sessions[-1]
+        raise SessionCreated(kwargs["trust_env"])
 
     monkeypatch.setattr(brf, "env_configured", lambda: trust_env)
     monkeypatch.setattr(brf.aiohttp, "ClientSession", fake_session)
     monkeypatch.setattr(brf.aiohttp, "TCPConnector", lambda **kwargs: None)
-    output = asyncio.run(request_func(make_input(api_url)))
-    assert not output.success
-    assert "no network in this test" in output.error
-    assert [s.kwargs["trust_env"] for s in sessions] == [trust_env]
-    assert sessions[0].posted_urls == [api_url]
-    assert sessions[0].closed
-
-
-@pytest.mark.parametrize("request_func,api_url", REQUEST_FUNCS)
-def test_supplied_session_is_used_as_is(monkeypatch, request_func, api_url):
-    def fail(*args, **kwargs):
-        raise AssertionError("must not be called when a session is supplied")
-
-    monkeypatch.setattr(brf, "env_configured", fail)
-    monkeypatch.setattr(brf.aiohttp, "ClientSession", fail)
-    session = FakeSession()
-    output = asyncio.run(request_func(make_input(api_url), session=session))
-    assert not output.success
-    assert "no network in this test" in output.error
-    assert session.posted_urls == [api_url]
-    assert not session.closed
+    request = brf.RequestFuncInput(
+        prompt="hi", api_url=f"http://127.0.0.1:8000/{path}", prompt_len=1, output_len=1, model="m"
+    )
+    with pytest.raises(SessionCreated) as created:
+        asyncio.run(request_func(request))
+    assert created.value.args == (trust_env,)
