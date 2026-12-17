@@ -77,15 +77,15 @@ def uses_static_fp8(model_config: DiffusionModelConfig) -> bool:
 
 
 def _cosmos3_cute_dsl_backend(quant_attention_config: Optional[Any]) -> str:
-    """Return CUTEDSL; DeCo-Attention on SM120 raises (its kernels serve SM100, SM103 and SM107)."""
-    if get_quant_algorithm(quant_attention_config) == "deco_attention":
-        from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.deco_attention import target
-
-        if target.kernel_family() == "sm120":
-            raise ValueError(
-                "Cosmos3 with DeCo-Attention is not supported on SM120. Use attention backend "
-                "VANILLA."
-            )
+    """Return CUTEDSL; DeCo-Attention with NVFP4 PV (SM120 only) raises."""
+    if (
+        get_quant_algorithm(quant_attention_config) == "deco_attention"
+        and quant_attention_config.v_dtype == "nvfp4"
+    ):
+        raise ValueError(
+            "Cosmos3 with DeCo-Attention does not support v_dtype nvfp4. Use v_dtype fp8 or "
+            "attention backend VANILLA."
+        )
     return "CUTEDSL"
 
 

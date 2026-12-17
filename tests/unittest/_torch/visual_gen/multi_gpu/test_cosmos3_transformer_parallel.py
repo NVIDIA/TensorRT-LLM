@@ -29,7 +29,6 @@ from tensorrt_llm._torch.visual_gen.config import (
     TorchCompileConfig,
     create_attention_metadata_state,
 )
-from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.deco_attention import target
 from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
 from tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 import (
     COSMOS3_EDGE_BACKBONE_TYPE,
@@ -185,15 +184,14 @@ ATOL = 1e-2
         ),
     ],
 )
-def test_cosmos3_cross_attention_backend_resolution(backend, mapping, expected, monkeypatch):
+def test_cosmos3_cross_attention_backend_resolution(backend, mapping, expected):
     assert _resolve_cosmos3_cross_attention_backend(backend, mapping) == expected
-    # With DeCo-Attention, CUTEDSL stays on SM100, SM103 and SM107 and raises on SM120.
+    # DeCo-Attention keeps CUTEDSL with FP8 PV and raises with NVFP4 PV.
     recipe = DeCoQuantAttentionConfig()
-    monkeypatch.setattr(target, "kernel_family", lambda: "tcgen05")
     assert _resolve_cosmos3_cross_attention_backend(backend, mapping, recipe) == expected
-    monkeypatch.setattr(target, "kernel_family", lambda: "sm120")
+    recipe = DeCoQuantAttentionConfig(v_dtype="nvfp4")
     if expected == "CUTEDSL":
-        with pytest.raises(ValueError, match="not supported on SM120"):
+        with pytest.raises(ValueError, match="does not support v_dtype nvfp4"):
             _resolve_cosmos3_cross_attention_backend(backend, mapping, recipe)
     else:
         assert _resolve_cosmos3_cross_attention_backend(backend, mapping, recipe) == expected
@@ -202,8 +200,6 @@ def test_cosmos3_cross_attention_backend_resolution(backend, mapping, expected, 
 def test_cosmos3_deco_cross_attention(require_deco_kernels):
     """A fused generation projection still attends to a separate text prefix."""
     device = require_deco_kernels()
-    if target.kernel_family() == "sm120":
-        pytest.skip("Cosmos3 with DeCo-Attention is not supported on SM120")
 
     from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl import DeCoAttention
     from tensorrt_llm._torch.visual_gen.attention.backends.vanilla import VanillaAttention
@@ -267,11 +263,10 @@ def test_cute_dsl_ulysses_backend_rejected():
     assert config.attention.backend == "CUTEDSL"
 
 
-def test_cosmos3_deco_rejected_on_sm120(monkeypatch):
+def test_cosmos3_deco_nvfp4_pv_rejected():
     config = _make_model_config(_COSMOS3_TEST_CONFIG, backend="CUTEDSL")
-    config.attention.quant_attention_config = DeCoQuantAttentionConfig()
-    monkeypatch.setattr(target, "kernel_family", lambda: "sm120")
-    with pytest.raises(ValueError, match="Use attention backend VANILLA"):
+    config.attention.quant_attention_config = DeCoQuantAttentionConfig(v_dtype="nvfp4")
+    with pytest.raises(ValueError, match="does not support v_dtype nvfp4"):
         Cosmos3CrossAttention(
             hidden_size=_COSMOS3_TEST_CONFIG["hidden_size"],
             num_attention_heads=_COSMOS3_TEST_CONFIG["num_attention_heads"],
