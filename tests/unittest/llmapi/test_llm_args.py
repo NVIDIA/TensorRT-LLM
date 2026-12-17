@@ -1311,28 +1311,26 @@ def test_guided_decoding_rank_split_is_validated(kwargs, missing):
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize(
-    "cp_config",
-    [None,
-     CpConfig(),
-     CpConfig(cp_type="ULYSSES"),
-     CpConfig(cp_type="RING")],
-    ids=["no_cp_config", "default", "ulysses", "ring"])
-def test_context_parallelism_rejects_cp_config_other_than_helix(cp_config):
+@pytest.mark.parametrize("cp_config", [None, CpConfig(cp_type="RING")],
+                         ids=["no_cp_config", "ring"])
+def test_context_parallelism_rejects_unsupported_cp_config(cp_config):
     with pytest.raises(ValueError,
-                       match="supports context parallelism only with cp_type "
-                       "HELIX"):
+                       match="requires cp_config.cp_type HELIX or ULYSSES"):
         TorchLlmArgs(model="/tmp/dummy_model",
                      context_parallel_size=2,
                      cp_config=cp_config)
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize(
-    "context_parallel_size,cp_config",
-    [(1, CpConfig()), (1, CpConfig(cp_type="RING")), (1, None),
-     (2, CpConfig(cp_type="HELIX"))],
-    ids=["one_rank_default", "one_rank_ring", "one_rank_no_cp_config", "helix"])
+@pytest.mark.parametrize("context_parallel_size,cp_config",
+                         [(1, CpConfig()), (1, CpConfig(cp_type="RING")),
+                          (1, None), (2, CpConfig(cp_type="HELIX")),
+                          (2, CpConfig(cp_type="ULYSSES")), (2, CpConfig())],
+                         ids=[
+                             "one_rank_default", "one_rank_ring",
+                             "one_rank_no_cp_config", "helix", "ulysses",
+                             "default_ulysses"
+                         ])
 def test_context_parallelism_accepts_supported_cp_config(
         context_parallel_size, cp_config):
     args = TorchLlmArgs(model="/tmp/dummy_model",
@@ -1354,6 +1352,23 @@ def test_single_cp_rank_mapping_carries_no_cp_config(cp_config):
     assert mapping.cp_size == 1
     assert mapping.cp_config == {}
     assert args._kv_cache_estimation_runs()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("backend,skip_estimation,expected", [
+    ("TRTLLM", "0", True),
+    ("TRTLLM", "1", False),
+    ("VANILLA", "0", False),
+])
+def test_ulysses_cache_estimation_policy(monkeypatch, backend, skip_estimation,
+                                         expected):
+    monkeypatch.setenv("TRTLLM_SKIP_KV_CACHE_ESTIMATION", skip_estimation)
+    args = TorchLlmArgs(model="/tmp/dummy_model",
+                        context_parallel_size=2,
+                        cp_config=CpConfig(cp_type="ULYSSES"),
+                        attn_backend=backend)
+    assert args.parallel_config.to_mapping().attn_tp_size == 2
+    assert args._kv_cache_estimation_runs() is expected
 
 
 @pytest.mark.cpu_only
@@ -2943,14 +2958,14 @@ def test_KvCacheConfig_requires_v2_for_branch_snapshots():
 
 
 def test_KvCacheConfig_keeps_branch_snapshots_under_per_conversation():
-    """per_conversation zeroes the periodic interval but not this flag."""
+    """per_conversation preserves both branch snapshots and periodic intervals for model-level resolution."""
     config = KvCacheConfig(
         block_reuse_config=BlockReuseConfig(policy="per_conversation",
                                             enable_branch_snapshot=True),
         mamba_state_config=MambaStateConfig(periodic_snapshot_interval=64),
     )
 
-    assert config.mamba_state_config.periodic_snapshot_interval == 0
+    assert config.mamba_state_config.periodic_snapshot_interval == 64
     assert config.block_reuse_config.enable_branch_snapshot is True
 
 
@@ -3011,31 +3026,84 @@ def test_KvCacheConfig_rejects_conflicting_branch_snapshot_flags() -> None:
             mamba_state_config=MambaStateConfig(enable_branch_snapshot=True))
 
 
+def _make_fake_snapshot_model_config(architecture: str) -> SimpleNamespace:
+    if architecture == "Qwen3NextForCausalLM":
+        pretrained_config = SimpleNamespace(
+            architectures=[architecture],
+            model_type="qwen3_next",
+            hybrid_override_pattern=None,
+            num_hidden_layers=2,
+            layer_types=["linear_attention", "full_attention"],
+            linear_key_head_dim=8,
+            linear_conv_kernel_dim=4,
+            linear_num_value_heads=4,
+            linear_num_key_heads=1,
+            linear_value_head_dim=8,
+            torch_dtype=torch.bfloat16,
+        )
+    else:
+        pretrained_config = SimpleNamespace(
+            architectures=[architecture],
+            hybrid_override_pattern=None,
+        )
+    return SimpleNamespace(
+        pretrained_config=pretrained_config,
+        quant_config=QuantConfig(),
+        modeling_v2_target=None,
+    )
+
+
 @pytest.mark.cpu_only
 def test_KvCacheConfig_warns_when_disabling_periodic_conversation_snapshots(
         monkeypatch):
+    from unittest.mock import MagicMock
+
+    from tensorrt_llm._torch.pyexecutor import model_loader as model_loader_mod
+
     warnings_seen = []
-    monkeypatch.setattr(llm_args_mod.logger, "warning",
+    monkeypatch.setattr(model_loader_mod.logger, "warning",
                         (lambda message: warnings_seen.append(message)))
 
-    config = KvCacheConfig(
-        block_reuse_config=BlockReuseConfig(policy="per_conversation"),
-        mamba_state_config=MambaStateConfig(
-            periodic_snapshot_interval=64,
-            additional_snapshot_offsets_from_end=[0],
+    args = TorchLlmArgs(
+        model="/tmp/dummy_model",
+        kv_cache_config=KvCacheConfig(
+            block_reuse_config=BlockReuseConfig(policy="per_conversation"),
+            mamba_state_config=MambaStateConfig(
+                periodic_snapshot_interval=64,
+                additional_snapshot_offsets_from_end=[0],
+            ),
         ),
     )
+    fake_cfg = _make_fake_snapshot_model_config("Qwen3NextForCausalLM")
 
-    assert config.mamba_state_config.periodic_snapshot_interval == 0
-    assert config.mamba_state_config.additional_snapshot_offsets_from_end == [0]
+    warnings_seen.clear()
+    model_loader_mod._validate_and_adjust_mamba_snapshot_config(fake_cfg, args)
+
+    assert args.kv_cache_config.mamba_state_config.periodic_snapshot_interval == 0
+    assert args.kv_cache_config.mamba_state_config.additional_snapshot_offsets_from_end == [
+        0
+    ]
     assert len(warnings_seen) == 1
     assert "periodic_snapshot_interval=64" in warnings_seen[0]
     assert ("block_reuse_config.policy=per_conversation" in warnings_seen[0])
     assert "setting it to 0" in warnings_seen[0]
 
+    args_midchunk = TorchLlmArgs(
+        model="/tmp/dummy_model",
+        kv_cache_config=KvCacheConfig(
+            block_reuse_config=BlockReuseConfig(policy="per_conversation"),
+            mamba_state_config=MambaStateConfig(
+                periodic_snapshot_interval=64,
+                additional_snapshot_offsets_from_end=[0],
+            ),
+        ),
+    )
+    fake_cfg_mc = _make_fake_snapshot_model_config("Qwen3NextForCausalLM")
+    fake_cls_mc = MagicMock(supports_periodic_conversation_snapshots=True)
     warnings_seen.clear()
-    KvCacheConfig(block_reuse_config=BlockReuseConfig(
-        policy="per_conversation"))
+    model_loader_mod._validate_and_adjust_mamba_snapshot_config(
+        fake_cfg_mc, args_midchunk, fake_cls_mc)
+    assert args_midchunk.kv_cache_config.mamba_state_config.periodic_snapshot_interval == 64
     assert warnings_seen == []
 
 
@@ -7104,29 +7172,8 @@ class TestMambaSnapshotConfigResolution:
             (staticmethod(lambda config: _NoModelDefaults)),
         )
         fake_loader = MagicMock()
-        if architecture == "Qwen3NextForCausalLM":
-            pretrained_config = SimpleNamespace(
-                architectures=[architecture],
-                model_type="qwen3_next",
-                hybrid_override_pattern=None,
-                num_hidden_layers=2,
-                layer_types=["linear_attention", "full_attention"],
-                linear_key_head_dim=8,
-                linear_conv_kernel_dim=4,
-                linear_num_value_heads=4,
-                linear_num_key_heads=1,
-                linear_value_head_dim=8,
-                torch_dtype=torch.bfloat16,
-            )
-        else:
-            pretrained_config = SimpleNamespace(
-                architectures=[architecture],
-                hybrid_override_pattern=None,
-            )
-        fake_loader.load_config.return_value = SimpleNamespace(
-            pretrained_config=pretrained_config,
-            quant_config=QuantConfig(),
-        )
+        fake_loader.load_config.return_value = _make_fake_snapshot_model_config(
+            architecture)
         return model_loader_mod.ModelLoader.load_config_and_apply_defaults(
             "/tmp/dummy_model", args, (fake_loader))
 
@@ -7194,7 +7241,7 @@ class TestMambaSnapshotConfigResolution:
         assert args.kv_cache_config.enable_block_reuse is expected_reuse
         assert bool(warnings) is expected_warning
         if expected_warning:
-            assert "no Mamba state snapshot policy" in warnings[0]
+            assert any("no Mamba state snapshot policy" in w for w in warnings)
 
     def test_hybrid_fixed_snapshot_rejects_auto_resolved_v1(self, monkeypatch):
         from tensorrt_llm._torch.models.modeling_qwen3_next import \
@@ -7225,11 +7272,62 @@ class TestMambaSnapshotConfigResolution:
     def test_non_hybrid_without_snapshot_policy_preserves_block_reuse(
             self, monkeypatch):
         args = TorchLlmArgs(model="/tmp/dummy_model")
-        warnings = self._capture_warnings(monkeypatch)
+        self._capture_warnings(monkeypatch)
 
         self._load_config(monkeypatch, args, "LlamaForCausalLM")
 
         assert args.kv_cache_config.enable_block_reuse is True
+
+    def test_load_config_preserves_periodic_conversation_snapshots_for_opt_in_target(
+            self, monkeypatch):
+        from unittest.mock import MagicMock
+
+        from tensorrt_llm._torch.pyexecutor import \
+            model_loader as model_loader_mod
+
+        class _OptInTarget:
+            supports_periodic_conversation_snapshots = True
+
+            @classmethod
+            def get_model_defaults(cls, llm_args):
+                return {}
+
+        monkeypatch.setattr(
+            model_loader_mod.AutoModelForCausalLM,
+            "_resolve_class",
+            staticmethod(lambda config: None),
+        )
+        monkeypatch.setattr(
+            model_loader_mod,
+            "get_registered_model_class",
+            lambda arch: None,
+        )
+        monkeypatch.setattr(
+            model_loader_mod,
+            "modeling_v2_resolve",
+            lambda config, llm_args: _OptInTarget,
+        )
+        fake_loader = MagicMock()
+        fake_loader.load_config.return_value = _make_fake_snapshot_model_config(
+            "Qwen3NextForCausalLM")
+
+        args = TorchLlmArgs(
+            model="/tmp/dummy_model",
+            kv_cache_config=KvCacheConfig(
+                block_reuse_config=BlockReuseConfig(policy="per_conversation",
+                                                    drop_extended_turns=True),
+                mamba_state_config=MambaStateConfig(
+                    periodic_snapshot_interval=16384),
+                use_kv_cache_manager_v2=True,
+            ),
+        )
+        warnings = self._capture_warnings(monkeypatch)
+        model_loader_mod.ModelLoader.load_config_and_apply_defaults(
+            "/tmp/dummy_model", args, fake_loader)
+
+        assert args.kv_cache_config.mamba_state_config.periodic_snapshot_interval == 16384
+        assert args.kv_cache_config.enable_block_reuse is True
+        assert warnings == []
         assert warnings == []
 
 
