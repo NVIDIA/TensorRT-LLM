@@ -260,6 +260,9 @@ CASES = [
     _sm120("sm120-hash-layers", "n_hash_layers 3", pretrained=lambda: _sm120_config(dict(n_hash_layers=3))),
     _sm120("sm120-two-shared-experts", "n_shared_experts 2",
            pretrained=lambda: _sm120_config(dict(n_shared_experts=2))),
+    *(_sm120(f"sm120-swiglu-limit-{v}", f"swiglu_limit {v}",
+             pretrained=lambda v=v: _sm120_config(dict(swiglu_limit=v)))
+      for v in (0.0, -1.0, float("nan"), float("inf"))),
     # ---- layouts and shapes no target was written for ----------------------------------------------------------
     _case("other-width", "tep8", r"shape \(40, 7168, 384, 1280\)", spec=None,
           pretrained=lambda: _config(dict(hidden_size=7168))),

@@ -895,7 +895,8 @@ def make_args(
 #     CTA changes phase once, behind a named barrier its math warps arrive at after their last
 #     fc1 epilogue (fence.proxy.async.shared::cta first).
 #   * Counters are reset in-kernel, no memset node: the CTA that draws the last claim resets the
-#     claim counter, and each expert's last fc2 tile (after its acquires) resets that expert's.
+#     claim counter, and the last of an expert's fc2 loaders to finish its acquires (both loaders
+#     of each of its fc2 tiles count in) resets that expert's.
 
 
 PHASE2_BIT = 24
@@ -903,7 +904,7 @@ PREFETCH_BIT = 25
 TRANS_BAR_ID = 5
 # The control words (``make_sync_workspace``), int32, all 0 between launches:
 #   [0]                                  the work-claim counter
-#   [READ_BASE + e]                      fc2 tiles of expert e past their acquires
+#   [READ_BASE + e]                      fc2 loaders of expert e past their acquires (2 per fc2 tile)
 #   [KDONE_BASE + e * KCOLS_MAX + n]     fc1 m-blocks of expert e whose column tile n is released
 MAX_GROUPS = 1024
 KCOLS_MAX = 32
@@ -1054,6 +1055,24 @@ def acquire_cols(
                 ok = Int32(1)
         allok = vote_all(ok)
     cute.arch.sync_warp()
+
+
+@cute.jit
+def release_reads(sync_base: Int64, kbase: Int64, group, loads, nnb):
+    """Whole warp, after its fc2 loader's last acquire on expert `group`: count this loader in; the last of the
+    expert's `loads` loaders (activation and weight loader of each of its fc2 tiles) puts the expert's column
+    counters [kbase, kbase + nnb) and its read counter back to 0, after every loader that polls them is done."""
+    lane = cute.arch.lane_idx()
+    raddr = sync_base + Int64(READ_BASE + group) * Int64(4)
+    rd = Int32(0)
+    if lane == Int32(0):
+        rd = atom_add_relaxed_i32(raddr, Int32(1))
+    rd = cute.arch.shuffle_sync(rd, Int32(0))
+    if rd == loads - Int32(1):
+        if lane < nnb:
+            st_i32(kbase + Int64(lane) * Int64(4), Int32(0))
+        if lane == Int32(0):
+            st_i32(raddr, Int32(0))
 
 
 @cute.jit
@@ -1868,19 +1887,13 @@ class CuteDslSm120MoeMxfp8Mxfp4Fc12Fused:
                         kcols2,
                         self.sleep_ns,
                     )
-                    # The expert's last fc2 tile past its acquires puts the counters back.
-                    rd = i32(0)
-                    if lane == i32(0):
-                        raddr = sync_base + Int64(READ_BASE + tile.group) * Int64(4)
-                        rd = atom_add_relaxed_i32(raddr, i32(1))
-                    rd = cute.arch.shuffle_sync(rd, i32(0))
-                    t2e = ceil_div(tile.m_boundary - tile.m_offset, pm2) * nnb2
-                    if rd == t2e - i32(1):
-                        if lane < nnb1:
-                            st_i32(kbase + Int64(lane) * Int64(4), i32(0))
-                        if lane == i32(0):
-                            raddr0 = sync_base + Int64(READ_BASE + tile.group) * Int64(4)
-                            st_i32(raddr0, i32(0))
+                    release_reads(
+                        sync_base,
+                        kbase,
+                        tile.group,
+                        ceil_div(tile.m_boundary - tile.m_offset, pm2) * nnb2 * i32(2),
+                        nnb1,
+                    )
                     tile = cons.get_next_tile(sWork, sfull, sempty)
 
             if warp_idx == c1.load_warp_1:
@@ -1928,9 +1941,9 @@ class CuteDslSm120MoeMxfp8Mxfp4Fc12Fused:
                     if first_w2 != i32(0):
                         wait_b = i32(0)
                     first_w2 = i32(0)
+                    kbase_b = sync_base + Int64(KDONE_BASE + tile.group * KCOLS_MAX) * Int64(4)
                     if wait_b != i32(0):
                         # No early weight stream for this launch: wait for the expert too.
-                        kbase_b = sync_base + Int64(KDONE_BASE + tile.group * KCOLS_MAX) * Int64(4)
                         acquire_cols(
                             kbase_b,
                             i32(0),
@@ -1939,6 +1952,13 @@ class CuteDslSm120MoeMxfp8Mxfp4Fc12Fused:
                             ceil_div(tile.m_boundary - tile.m_offset, pm1),
                             self.sleep_ns,
                         )
+                    release_reads(
+                        sync_base,
+                        kbase_b,
+                        tile.group,
+                        ceil_div(tile.m_boundary - tile.m_offset, pm2) * nnb2 * i32(2),
+                        nnb1,
+                    )
                     cute.arch.mbarrier_wait(epi_empty2, epi_phase)
                     epi_phase ^= 1
                     b_phase2 = fc2k.load_b_sfb(
@@ -2111,8 +2131,8 @@ class CuteDslSm120MoeMxfp8Mxfp4Fc12Fused:
                 )
                 tile = cons.get_next_tile(sWork, sfull, sempty)
 
-        # No exit protocol: the last claimer resets the claim counter, and the last fc2 tile
-        # of each expert (after its acquires) resets that expert's read and column counters.
+        # No exit protocol: the last claimer resets the claim counter, and the last fc2 loader
+        # of each expert past its acquires (`release_reads`) resets that expert's read and column counters.
 
 
 # --------------------------------------------------------------------------- host side

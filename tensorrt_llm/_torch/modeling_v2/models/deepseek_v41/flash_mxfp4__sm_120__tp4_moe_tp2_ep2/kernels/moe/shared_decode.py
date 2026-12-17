@@ -202,6 +202,20 @@ def _down_kernel(
     )
 
 
+def shapes_fit(m: int, hidden: int, inter: int) -> bool:
+    """Whether the launch configuration of `m` rows covers a piece of `inter` columns on `hidden` exactly: the gate |
+    up K loop's whole SPLIT x SUB unrolled steps of 128 columns, whole BN tiles of the 2P gate | up rows and of the
+    H down rows, whole 128-column blocks of the piece, and one counter per split tile."""
+    gu_bn, gu_sub, split, _, _, dn_bn, _, _ = _CFG[_tm(m)]
+    return (
+        hidden % (128 * split * gu_sub) == 0
+        and inter % 128 == 0
+        and (2 * inter) % gu_bn == 0
+        and hidden % dn_bn == 0
+        and (split == 1 or 2 * inter // gu_bn <= COUNTER_WORDS)
+    )
+
+
 def shared_decode_mlp(
     x: torch.Tensor,
     w13: torch.Tensor,

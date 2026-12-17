@@ -14,6 +14,9 @@ the chain's, relative L2 below 3e-2 -- the band the earlier sm_120 implementatio
 reference (the reference keeps the fc1 output and activation in fp32, and fc2 adds each pick's bf16 row with
 atomics). The workspace's counters are back at 0 after the launches.
 
+Input checks: inputs the kernels would compute wrongly are refused before a launch (a strided counter of the router,
+a hidden width the split gate | up launch does not cover with whole unrolled steps, strided scales).
+
 ``shared_decode_fp8_1x128``: this rank's shared-expert piece at 1..128 rows on three small Triton
 launches, against the fp64 product of the dequantized weights and the quantized activations.
 
@@ -37,6 +40,9 @@ if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
     # before the target import, which loads the sm_120 native library
     pytest.skip("the sm_120 target's native router and MoE decode kernels", allow_module_level=True)
 
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2.ops.moe import (  # noqa: E402,E501
+    moe_decode,
+)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2.ops.moe.moe_decode import (  # noqa: E402,E501
     dsv4_fused_router_sm12x_moe,
     routed_scratch,
@@ -170,3 +176,35 @@ def test_shared_decode_fp8_1x128_cells(cell, certifying):  # noqa: F811
     assert_within_ulp(y, ref, element_ulp=8, rms_ulp=2)
     torch.cuda.synchronize()
     assert not bool(shared_counters(x.device).any()), "the kernel resets its tile counters"
+
+
+def test_moe_decode_refuses_inputs_the_kernels_would_compute_wrongly(monkeypatch):
+    # The router's counter must be dense: a strided view is refused before the launch.
+    gen = torch.Generator(device=DEV).manual_seed(0)
+    gw, gb = router(gen, 384, 5120)
+    w31, w31_sf, w2r, w2r_sf = experts(gen, 192, 1152, 5120)
+    scratch = routed_scratch(torch.device(DEV))
+    strided = torch.zeros(6, dtype=torch.int32, device=DEV)[::2]
+    monkeypatch.setattr(
+        moe_decode, "routed_scratch", lambda d: {**scratch, "router_counter": strided}
+    )
+    x = torch.randn(1, 5120, generator=gen, device=DEV).bfloat16()
+    with pytest.raises(RuntimeError, match="counter must be a contiguous"):
+        _ROUTED(x, gw, gb, 1.5, w31, w31_sf, w2r, w2r_sf, 10.0, 0)
+    # Shared expert at hidden 1536 (12 blocks of 128): 16 rows run unsplit in steps of 2 blocks (covered); 17 rows
+    # split four ways in steps of 2 (3 blocks per split: the unrolled loop would read a block twice) are refused.
+    w13, s13 = _proj(256, 1536, gen)
+    w2, s2 = _proj(1536, 128, gen)
+    for rows, ok in ((16, True), (17, False)):
+        xs = torch.zeros(rows, 1536, dtype=torch.bfloat16, device=DEV)
+        if ok:
+            _SHARED.is_valid(xs, w13, s13, w2, s2, 10.0)
+        else:
+            with pytest.raises(AssertionError, match="no whole-tile launch"):
+                _SHARED.is_valid(xs, w13, s13, w2, s2, 10.0)
+    # A scale view with a column stride of 2 has the right shape but reads every other scale.
+    wide = torch.cat([s13, s13], dim=1)[:, ::2]
+    with pytest.raises(AssertionError):
+        _SHARED.is_valid(
+            torch.zeros(1, 1536, dtype=torch.bfloat16, device=DEV), w13, wide, w2, s2, 10.0
+        )

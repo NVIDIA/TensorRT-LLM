@@ -7,9 +7,14 @@ and adds the two partials."""
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2 import (
-    modeling,
-)
+from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+
+try:
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2 import (
+        modeling,
+    )
+except NoTarget as error:  # a build without this target's library; a broken library still fails
+    pytest.skip(str(error), allow_module_level=True)
 
 pytestmark = pytest.mark.cpu_only
 

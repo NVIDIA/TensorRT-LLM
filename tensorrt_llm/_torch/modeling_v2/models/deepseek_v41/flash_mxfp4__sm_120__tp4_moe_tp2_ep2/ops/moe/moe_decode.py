@@ -17,7 +17,7 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from ... import native_ops
 from ...kernels.moe.shared_decode import COUNTER_WORDS as SHARED_COUNTER_WORDS
-from ...kernels.moe.shared_decode import MAX_TOKENS, shared_decode_mlp
+from ...kernels.moe.shared_decode import MAX_TOKENS, shapes_fit, shared_decode_mlp
 from .cutlass_w4a8_mxfp4_moe import dequant_mxfp4_prepared
 from .dsv4_gate_route import dsv4_gate_route
 
@@ -41,6 +41,9 @@ ROUTER_COUNTER_WORDS = 3  # the router's arrival, meeting and exit words
 # kernels count finished pieces of work in these int32 counters; a launch cannot zero them at its start (its CTAs start
 # at different times), so every launch puts its counters back to 0 at its end and the next launch reuses them. The
 # shared expert runs on its own stream at the same time as the routed experts, so it has counters of its own.
+# Calls of one op on one GPU must therefore run one after another in stream order, as the target's forward runs them
+# (one model per GPU, eager steps and graph replays on one stream; the layer joins the shared expert's side stream
+# before its next call): two calls running at the same time on independent streams would share the counters.
 _ROUTED_SCRATCH: dict = {}
 _SHARED_SCRATCH: dict = {}
 
@@ -99,9 +102,10 @@ _ROUTED_GEOMETRY = dict(
 
 
 def mxfp8_round_trip(t: torch.Tensor) -> torch.Tensor:
-    """MXFP8 quantize-dequantize along the last dim (UE8M0 scale per 32: amax / 448 rounded up to a power of two,
-    amax floored at 1e-4), in fp32."""
-    g = t.float().unflatten(-1, (-1, 32))
+    """The chain's activation quantize-dequantize along the last dim, in fp32: E4M3 with one UE8M0 scale per 128
+    columns (amax / 448 rounded up to a power of two, amax floored at 1e-4), as the router writes q0 and the fc1
+    epilogue writes q1 (FlashInfer's ``GRANK_A``)."""
+    g = t.float().unflatten(-1, (-1, 128))
     bits = (g.abs().amax(-1).clamp_min(1e-4) / 448.0).view(torch.int32)
     exp = (((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).int()).clamp(1, 254)
     scale = (exp << 23).view(torch.float32).unsqueeze(-1)
@@ -137,7 +141,7 @@ class Dsv4FusedRouterSm12xMoe(OpWrapper):
     `ffn.gate.bias`) as global ids, their unbiased scores normalized to sum 1 (`+ 1e-20`) times `route_scale`; and
     `routed` this rank's partial sum `sum_k w[t, k] * W2_e(mxfp8(act(W31_e mxfp8(x_t))))` over the picks `e` inside its
     window `[slot_start, slot_start + E)` (other picks contribute nothing), `act(up | gate) = silu(min(gate, limit)) *
-    clamp(up, -limit, limit)`, `mxfp8` one UE8M0 scale per 32 rounded up, on the experts as
+    clamp(up, -limit, limit)`, `mxfp8` E4M3 with one UE8M0 scale per 128 columns rounded up, on the experts as
     `moe_weights.load_routed_experts` stores them. The kernels' counters and scratch are this file's
     (`routed_scratch`)."""
 
@@ -371,10 +375,16 @@ class SharedDecodeFp81x128(OpWrapper):
         assert x.dtype == torch.bfloat16 and x.dim() == 2 and 0 < x.shape[0] <= MAX_TOKENS
         assert x.stride(1) == 1 and w13.is_contiguous() and w2.is_contiguous()
         p = w2.shape[1]
-        assert p % K_BLOCK == 0 and w13.shape == (2 * p, x.shape[1]) and w2.shape[0] == x.shape[1]
-        # Above 16 rows gate | up splits K four ways over whole 128-column blocks; a remainder would be dropped.
-        assert x.shape[1] % (4 * K_BLOCK) == 0, "the hidden width must be a multiple of 512"
+        h = x.shape[1]
+        assert p % K_BLOCK == 0 and w13.shape == (2 * p, h) and w2.shape[0] == h
+        # The launch for these rows must cover the shape with whole tiles: a remainder would be dropped or read twice.
+        assert shapes_fit(x.shape[0], h, p), (
+            f"no whole-tile launch of {x.shape[0]} rows for hidden {h}, piece {p}"
+        )
+        # The kernels index the scales as dense rows of one fp32 per 128 columns.
         assert s13.dtype == s2.dtype == torch.float32, "per-row fp32 power-of-two scales"
+        assert s13.shape == (2 * p, h // K_BLOCK) and s13.stride(1) == 1
+        assert s2.shape == (h, p // K_BLOCK) and s2.stride(1) == 1
         counters = shared_counters(x.device)
         assert (
             counters.dtype == torch.int32
