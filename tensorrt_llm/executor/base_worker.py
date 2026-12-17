@@ -12,7 +12,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import contextlib
 import dataclasses
 import datetime
 import enum
@@ -1825,11 +1824,6 @@ class BaseWorker(GenerationExecutor):
         self.shutdown()
 
 
-_DirectResponse = Union[LlmResponse, tllm.Response, ResponseWrapper,
-                        ErrorResponse]
-_DirectBatchCallback = Callable[[Sequence[_DirectResponse]], None]
-
-
 class AwaitResponseHelper:
     ''' Multiple-implementations for await_response for performance. '''
 
@@ -1837,14 +1831,11 @@ class AwaitResponseHelper:
         unknown = 0
         single_process_worker = 1
         ipc_batched = 2
-        direct_batched = 3
 
     # TLLM_ENGINE_PROTO_MODE mode of the result queues. worker_main sets it when
     # it gives rank 0 the ZeroMQ IPC result queues; workers with other result
     # queues (RPC, Ray) keep "off".
     serve_engine_wire_mode = "off"
-    direct_batch_handler: Optional[_DirectBatchCallback] = None
-    direct_error_handler: Optional[Callable[[BaseException], bool]] = None
 
     def __init__(self, worker: "BaseWorker"):
         # TODO: make worker weakref
@@ -1853,18 +1844,6 @@ class AwaitResponseHelper:
         self.enable_postprocprocess_parallel = self.worker.enable_postprocess_parallel
         # The error responses when submit request failed will be put here
         self.temp_error_responses = Queue()
-
-    def set_direct_batch_handler(
-        self,
-        handler: Optional[_DirectBatchCallback],
-        error_handler: Optional[Callable[[BaseException], bool]] = None,
-    ) -> None:
-        self.direct_batch_handler = handler
-        self.direct_error_handler = error_handler
-        if handler is not None:
-            self.handler_kind = self.HandlerKind.direct_batched
-        elif self.handler_kind is self.HandlerKind.direct_batched:
-            self.handler_kind = self.HandlerKind.unknown
 
     def _resolve_handler_kind(self) -> "AwaitResponseHelper.HandlerKind":
         """Determine (and memoise) which side of the IPC boundary we are on.
@@ -1877,9 +1856,6 @@ class AwaitResponseHelper:
         HandlerKind = AwaitResponseHelper.HandlerKind
 
         if self.handler_kind is HandlerKind.unknown:
-            if self.direct_batch_handler is not None:
-                self.handler_kind = HandlerKind.direct_batched
-                return self.handler_kind
             has_ipc_queues = (self.worker.result_queue is not None
                               or self.worker.postproc_queues is not None
                               or self.worker.frontend_result_queues is not None)
@@ -1906,8 +1882,6 @@ class AwaitResponseHelper:
                 return self.handle_for_worker(responses)
             case HandlerKind.ipc_batched:
                 return self.handle_for_ipc_batched(responses)
-            case HandlerKind.direct_batched:
-                return self.handle_for_direct_batched(responses)
             case _:
                 raise NotImplementedError
 
@@ -1995,31 +1969,9 @@ class AwaitResponseHelper:
         clear and the kill fires, which is the safe direction: a spurious
         world-kill costs a traceback, a missed one costs the job.
         """
-        handler_kind = self._resolve_handler_kind()
-        err_cb = self.direct_error_handler
-        if (handler_kind is AwaitResponseHelper.HandlerKind.direct_batched
-                or err_cb is not None):
-            woken_direct = False
-            try:
-                if err_cb is not None:
-                    woken_direct = bool(err_cb(error))
-            except Exception as cb_err:
-                logger.error(f"Direct error handler failed: {cb_err}")
-            finally:
-                with (getattr(self.worker, "_results_lock", None)
-                      or contextlib.nullcontext()):
-                    pending_ids = list(self.worker._results)
-                for cid in pending_ids:
-                    self.worker._pop_result(cid)
-            if woken_direct and (gate := getattr(
-                    self.worker.engine, "_event_loop_error_delivered", None)):
-                gate.set()
-            return False
-
         error_msg = f"Event loop terminated with error: {error}"
-
         can_reach_client = (
-            handler_kind
+            self._resolve_handler_kind()
             is AwaitResponseHelper.HandlerKind.single_process_worker)
         pending_client_ids = list(self.worker._results.keys())
         if not pending_client_ids:
@@ -2119,34 +2071,6 @@ class AwaitResponseHelper:
         # Notify the events in bulk for performance.
         if async_queues:
             _SyncQueue.notify_many(event_loop, async_queues)
-
-    def handle_for_direct_batched(self, responses: List[tllm.Response]) -> None:
-        handler = self.direct_batch_handler
-        prepared: List[_DirectResponse] = []
-        terminal_ids: List[int] = []
-        for rsp in responses:
-            assert rsp is not None
-            if not isinstance(rsp, ErrorResponse):
-                if _drop_refused_response(self.worker, rsp):
-                    continue
-                if handler is None or self.worker._has_background_error():
-                    release_undelivered_response(rsp)
-                    if handler is not None:
-                        rsp = self.worker._create_error_response(rsp)
-                elif not rsp.has_error():
-                    rsp = _maybe_wrap_response(self.worker, rsp)
-            if (rsp.client_id is not None
-                    and (isinstance(rsp, ErrorResponse) or rsp.has_error() or
-                         (rsp.result is not None and rsp.result.is_final))):
-                terminal_ids.append(rsp.client_id)
-            if handler is not None:
-                prepared.append(rsp)
-        try:
-            if prepared and handler is not None:
-                handler(prepared)
-        finally:
-            for cid in terminal_ids:
-                self.worker._pop_result(cid)
 
     def handle_for_ipc_batched(self, responses: List[tllm.Response]) -> None:
         ''' Perform the IPC in batch explicitly. '''
