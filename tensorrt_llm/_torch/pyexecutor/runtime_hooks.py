@@ -379,10 +379,10 @@ class RuntimeHooks:
     # the KV-cache creator before any sizing.
     msa_kv_cache_fixes: bool = False
     # Hand a context-only request's prompt tokens to LlmRequest as the executor request's int32 array instead of a
-    # list (llm_request.py). Kill switch TRTLLM_M31_DISABLE_L1_TOKEN_ARRAY.
+    # list (llm_request.py).
     context_token_array: bool = False
-    # With context_token_array: every request type takes the int32 path, as TRTLLM_M31_ENABLE_L1_TOKEN_ARRAY=1 does
-    # (a disaggregated generation worker's requests are generation-only).
+    # With context_token_array: every request type takes the int32 path (a disaggregated generation worker's requests
+    # are generation-only).
     token_array_all_requests: bool = False
     # On SM107, run the MSA NVFP4 sparse prefill through the fmha_sm100 BF16X / E4M3X fork when it is installed and
     # the geometry matches (attention/backends/fmha/msa_prefill.py). Kill switch TRTLLM_M31_DISABLE_TP2CTX_BF16X.

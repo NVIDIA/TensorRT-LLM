@@ -5,7 +5,7 @@
 * slots: only installed o_projs of the hand-off method with an E4M3 [6144, 8192] weight whose router does not fold
   beside o_proj; one memset per armed step zeroes the step's slots and nothing else; a slot serves one call of its
   layer per step and only at the armed rows; outside the row band or with the kill switch nothing arms;
-* the band starts at 32 rows; TRTLLM_M31_DEP_OSKN_MIN_ROWS moves it (1..MAX_ROWS + 1, anything else raises at import);
+* the band is ``oskn.MIN_ROWS``..``oskn.MAX_ROWS`` (32..128) rows;
 * the provider runs split-K 2 into the slot for o_proj at the band's rows and keeps its route otherwise;
 * DEP_OSKN_PRESTAGE: with PDL the provider asks for the PDL launch with 4 prestaged weight stages, without PDL or
   with its kill switch for the plain launch;

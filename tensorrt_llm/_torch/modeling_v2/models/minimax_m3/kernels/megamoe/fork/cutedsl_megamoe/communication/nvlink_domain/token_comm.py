@@ -5,7 +5,6 @@
 """Metadata-push routing and fused non-deterministic token communication."""
 
 import dataclasses
-import os
 from typing import Callable, ClassVar, Literal, Optional, Tuple, Union
 
 import cuda.bindings.driver as cuda
@@ -3354,16 +3353,6 @@ class TokenCommNonDeterministic(KernelComponent):
             epilogue_grid_sync=False,
         )
         iket.range_pop()
-        if cutlass.const_expr(os.environ.get("MEGA_USE_NCU", "0") == "1"):
-            iket.range_push("tail.ncu_finalize")
-            self._nvlink_barrier.finalize(
-                2,
-                self.transfer_thread_count,
-                Int32(self.promised_launchable_sm_count),
-                self._linear_cta_idx,
-                transfer_thread_idx,
-            )
-            iket.range_pop()
 
 
 __all__ = ["TokenBackMode", "TokenBackScheduleMode", "TokenCommArgs", "TokenCommNonDeterministic"]

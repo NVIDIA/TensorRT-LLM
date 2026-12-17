@@ -168,8 +168,7 @@ def _stalled_sys_streams():
         logger._handler.stream, sys.stdout, sys.stderr = saved
 
 
-def test_logger_and_hook_prints_do_not_block_on_a_stalled_stdout(monkeypatch):
-    monkeypatch.delenv(AsyncOutput.ENV_SWITCH, raising=False)
+def test_logger_and_hook_prints_do_not_block_on_a_stalled_stdout():
     with _stalled_sys_streams() as (gate, sink):
         output = logger.enable_async_output()
         assert output is not None and logger.async_output is output

@@ -93,7 +93,7 @@ if TYPE_CHECKING:
 _SM = (10, 7)
 
 # DEP_REPLICAS: redundant expert slots for 32-way expert parallelism (6 slots a rank), one assignment per MoE layer,
-# built by ``megamoe_replica_plan`` from decode step-census expert histograms (v4: the bucket-32 shares refit on the
+# built offline from decode expert-routing histograms (v4: the bucket-32 shares refit on the
 # high-concurrency decode row mix). Every plan only picks which copy of a logical expert a row reaches, so the routed
 # output is the same. The MegaMoE layers built at construction take it where their EP size and expert count match.
 REPLICA_PLAN_PATH = _replicas.registered_plan_path(

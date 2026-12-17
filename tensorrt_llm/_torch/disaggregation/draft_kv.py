@@ -24,10 +24,9 @@ The draft set ships only when all of these hold:
 * the target model opts in through ``RuntimeHooks.disagg_draft_kv`` (off for every model by default);
 * a separate draft KV cache manager exists on both peers (if only one side engages, registration
   still succeeds: only the target KV moves, the request is counted as ``peer_not_engaged``, and the
-  generation worker drafts from an empty window);
-* ``TRTLLM_DISABLE_DISAGG_DRAFT_KV`` is unset or false.
+  generation worker drafts from an empty window).
 
-This module reads no model or manager state at import, so the environment contract is testable alone.
+This module reads no model or manager state at import.
 """
 
 import threading
@@ -35,15 +34,7 @@ import time
 from collections import Counter
 from typing import List, Optional, Tuple
 
-from tensorrt_llm._utils import env_switch
 from tensorrt_llm.logger import logger
-
-DISABLE_DISAGG_DRAFT_KV_ENV = "TRTLLM_DISABLE_DISAGG_DRAFT_KV"
-
-
-def disagg_draft_kv_disabled() -> bool:
-    """Whether ``TRTLLM_DISABLE_DISAGG_DRAFT_KV`` turns the draft-window transfer off."""
-    return env_switch(DISABLE_DISAGG_DRAFT_KV_ENV) is True
 
 
 def select_disagg_draft_kv_cache_manager(model: object, draft_kv_cache_manager: Optional[object]):
@@ -60,8 +51,6 @@ def select_disagg_draft_kv_cache_manager(model: object, draft_kv_cache_manager: 
     from tensorrt_llm._torch.pyexecutor.runtime_hooks import runtime_hooks_of
 
     if not runtime_hooks_of(model).disagg_draft_kv:
-        return None
-    if disagg_draft_kv_disabled():
         return None
     worker = getattr(model, "spec_worker", None)
     if worker is None or not hasattr(worker, "engage_disagg_draft_kv"):

@@ -171,10 +171,9 @@ class AsyncOutput:
     without blocking and written by one daemon thread, so lines of both
     streams keep their order within the process. When the queue is full a
     line is dropped and counted, and the writer reports the count once the
-    stream drains again. ``TRTLLM_LOG_ASYNC=0`` keeps the blocking output.
+    stream drains again.
     """
 
-    ENV_SWITCH = "TRTLLM_LOG_ASYNC"
     DEFAULT_MAX_LINES = 8192
     # A partial line longer than this is queued without waiting for its newline.
     _MAX_PARTIAL = 1 << 16
@@ -428,15 +427,13 @@ class Logger(metaclass=Singleton):
         self.rank = rank
         self.enable_async_output()
 
-    def enable_async_output(self) -> Optional[AsyncOutput]:
+    def enable_async_output(self) -> AsyncOutput:
         """Route this logger, ``sys.stdout`` and ``sys.stderr`` through one ``AsyncOutput``.
 
-        Idempotent; returns None when ``TRTLLM_LOG_ASYNC=0`` keeps the blocking output.
+        Idempotent.
         """
         if self._async_output is not None:
             return self._async_output
-        if os.environ.get(AsyncOutput.ENV_SWITCH, "1") == "0":
-            return None
         output = AsyncOutput()
         proxies = {}
 

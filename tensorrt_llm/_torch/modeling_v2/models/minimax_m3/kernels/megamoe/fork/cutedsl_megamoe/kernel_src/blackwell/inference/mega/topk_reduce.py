@@ -20,7 +20,6 @@ activation load stays in the topk loop (too large to hoist); the small scale and
 score loads are hoisted ahead of the loop when topk is small.
 """
 
-import os
 from typing import ClassVar, Dict, Optional
 
 import cuda.bindings.driver as cuda
@@ -86,63 +85,6 @@ def cvt_e2m1_to_fp32_cvt_ptx(e2m1_reg: cute.Tensor, fp32_reg: cute.Tensor) -> No
         )
         for i in cutlass.range_constexpr(8):
             fp32_reg[w * 8 + i] = Float32(llvm.extractvalue(T.f32(), res, [i]))
-
-
-@cute.jit
-def cvt_e2m1_to_fp32_optimal_ptx(e2m1_reg: cute.Tensor, fp32_reg: cute.Tensor) -> None:
-    """Decode via a register-resident bf16 LUT + PRMT, landing fp32 directly.
-
-    The 8 e2m1 magnitudes ``{0,.5,1,1.5,2,3,4,6}`` are exact bf16, so a PRMT
-    byte-gather of the per-magnitude hi/lo bytes builds the bf16; ``fp32 =
-    bf16 << 16`` makes the widen free. Sign (nibble bit3) is spread to the 4
-    output-byte MSBs with one ``prmt`` of ``{word<<4, word}`` (selector 0x5140),
-    avoiding the non-uniform shift the 4-bit-vs-8-bit stride would otherwise need.
-    """
-    src_words = cute.recast_tensor(e2m1_reg, Int32)  # (N,) e2m1 -> (N/8,) b32
-    dst_words = cute.recast_tensor(fp32_reg, Int32)  # write fp32 bit patterns
-    for w in cutlass.range_constexpr(cute.size(src_words)):
-        res = llvm.inline_asm(
-            llvm.StructType.get_literal([T.i32()] * 8),
-            [src_words[w].ir_value()],
-            "{\n"
-            "  .reg .b32 ha, hb, la, lb, inh, wl, ih, il, hl, ll, hh, lh, sl, sh, p0, p1, p2, p3;\n"
-            "  mov.b32 ha, 0x3F3F3F00;\n"  # hi byte LUT, magnitudes 0..3
-            "  mov.b32 hb, 0x40404040;\n"  # hi byte LUT, magnitudes 4..7
-            "  mov.b32 la, 0xC0800000;\n"  # lo byte LUT, magnitudes 0..3
-            "  mov.b32 lb, 0xC0804000;\n"  # lo byte LUT, magnitudes 4..7
-            "  shr.b32 inh, $8, 16;\n"  # high 4 elements -> low 16 bits
-            "  and.b32 il, $8, 0x00007777;\n"  # low 4 magnitude indices (clear sign)
-            "  and.b32 ih, inh, 0x00007777;\n"  # high 4 magnitude indices
-            "  prmt.b32 hl, ha, hb, il;\n"  # hi bytes for e0..e3
-            "  prmt.b32 ll, la, lb, il;\n"  # lo bytes for e0..e3
-            "  prmt.b32 hh, ha, hb, ih;\n"  # hi bytes for e4..e7
-            "  prmt.b32 lh, la, lb, ih;\n"  # lo bytes for e4..e7
-            "  shl.b32 wl, $8, 4;\n"
-            "  prmt.b32 sl, wl, $8, 0x5140;\n"  # gather s0..s3 to byte MSBs
-            "  and.b32 sl, sl, 0x80808080;\n"
-            "  or.b32  hl, hl, sl;\n"
-            "  shl.b32 wl, inh, 4;\n"
-            "  prmt.b32 sh, wl, inh, 0x5140;\n"  # gather s4..s7 to byte MSBs
-            "  and.b32 sh, sh, 0x80808080;\n"
-            "  or.b32  hh, hh, sh;\n"
-            "  prmt.b32 p0, ll, hl, 0x5140;\n"  # {bf16(e0), bf16(e1)}
-            "  prmt.b32 p1, ll, hl, 0x7362;\n"  # {bf16(e2), bf16(e3)}
-            "  prmt.b32 p2, lh, hh, 0x5140;\n"  # {bf16(e4), bf16(e5)}
-            "  prmt.b32 p3, lh, hh, 0x7362;\n"  # {bf16(e6), bf16(e7)}
-            "  shl.b32 $0, p0, 16;\n"
-            "  and.b32 $1, p0, 0xFFFF0000;\n"
-            "  shl.b32 $2, p1, 16;\n"
-            "  and.b32 $3, p1, 0xFFFF0000;\n"
-            "  shl.b32 $4, p2, 16;\n"
-            "  and.b32 $5, p2, 0xFFFF0000;\n"
-            "  shl.b32 $6, p3, 16;\n"
-            "  and.b32 $7, p3, 0xFFFF0000;\n"
-            "}",
-            "=r,=r,=r,=r,=r,=r,=r,=r,r",
-            has_side_effects=False,
-        )
-        for i in cutlass.range_constexpr(8):
-            dst_words[w * 8 + i] = Int32(llvm.extractvalue(T.i32(), res, [i]))
 
 
 class TopkReduce:
@@ -492,14 +434,7 @@ class TopkReduce:
                     term,
                 )
                 value = cute.make_rmem_tensor((hidden_per_thread,), cutlass.Float32)
-                # Dev-only knob (MEGA_F4CVT_USE_MANUAL): manual LUT/PRMT decode vs
-                # the HW cvt path, so both SASS forms can be compared on device;
-                # one is kept once chosen. Read inline on purpose -- never a
-                # customer-facing option. Both decoders are bit-exact.
-                if cutlass.const_expr(os.environ.get("MEGA_F4CVT_USE_MANUAL", "0") == "1"):
-                    cvt_e2m1_to_fp32_optimal_ptx(term, value)
-                else:
-                    cvt_e2m1_to_fp32_cvt_ptx(term, value)
+                cvt_e2m1_to_fp32_cvt_ptx(term, value)
 
                 if cutlass.const_expr(not prefetch):
                     scale_reg[k] = sf[k, 0]
