@@ -153,3 +153,185 @@ def test_cached_forks_keep_older_plans_within_the_limit(native_cache: SimpleName
     assert native_cache.manager.probe_reuse(scope, a_tokens) == 0
     assert native_cache.manager.probe_reuse(scope, b_tokens) == len(b_tokens)
     assert native_cache.manager.probe_reuse(scope, c_tokens) == len(c_tokens)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("media_kind", ["multimodal_hashes", "prompt_embeds"])
+def test_drop_extended_turns_text_fast_path_then_media_and_tail_replace(media_kind: str) -> None:
+    """Fast-path text turn extended by media or edited in its tail.
+
+    Appending media or prompt embeddings after the old tail drops the extended
+    text turn and preserves an unrelated older branch under max_num_turns=2;
+    replacing a token inside the old tail does not match.
+    """
+    conv = ConversationManager(max_num_turns=2, drop_extended_turns=True)
+    scope = object()
+    tpb = 4
+
+    def _req(
+        rid: int,
+        tokens: list[int],
+        *,
+        with_media: bool = False,
+    ) -> SimpleNamespace:
+        return SimpleNamespace(
+            py_request_id=rid,
+            is_dummy_request=False,
+            py_conversation_params=SimpleNamespace(conversation_id="shared"),
+            cache_salt="s",
+            lora_task_id=None,
+            multimodal_hashes=(
+                [[1]] if (with_media and media_kind == "multimodal_hashes") else None
+            ),
+            multimodal_positions=None,
+            multimodal_lengths=None,
+            py_prompt_embeds=(object() if (with_media and media_kind == "prompt_embeds") else None),
+            get_tokens_view=lambda beam=0: list(tokens),
+        )
+
+    def _fake_cache(tokens: list[object]) -> SimpleNamespace:
+        handle = MagicMock()
+
+        def _prefix_key(length: int) -> bytes | None:
+            if length == 0 or length > len(tokens) or length % tpb != 0:
+                return None
+            return repr(tuple(tokens[:length])).encode()
+
+        return SimpleNamespace(
+            tokens_per_block=tpb,
+            num_committed_tokens=len(tokens),
+            reuse_scope=scope,
+            committed_tokens=list(tokens),
+            plan_committed_block_drop=lambda: handle,
+            _get_committed_prefix_key=_prefix_key,
+            handle=handle,
+        )
+
+    # 1) Unrelated older branch + fast-path text turn (1 full block + 2-token tail).
+    other_tokens = [100, 101, 102, 103, 104, 105]
+    text_tokens = [1, 2, 3, 4, 5, 6]
+    other_req = _req(1, other_tokens)
+    text_req = _req(2, text_tokens)
+    other_cache = _fake_cache(other_tokens)
+    text_cache = _fake_cache(text_tokens)
+
+    conv.prepare_request(other_req)
+    conv.save_drop_plan(other_req, other_cache)
+    conv.prepare_request(text_req)
+    conv.save_drop_plan(text_req, text_cache)
+    state = conv._conversation_states[("shared", None, "s")]
+    assert len(state.retained_turns) == 2
+    assert state.retained_turns[1].committed_digest == b""
+    assert state.retained_turns[1].full_prefix_key is not None
+
+    # Appending media after the old tail extends the fast-path text turn: drop text_req,
+    # preserve other_req under max_num_turns=2.
+    media_ext_tokens: list[object] = [*text_tokens, b"img-0", b"img-1"]
+    media_ext_req = _req(3, text_tokens + [999, 999], with_media=True)
+    media_ext_cache = _fake_cache(media_ext_tokens)
+    conv.prepare_request(media_ext_req)
+    conv.save_drop_plan(media_ext_req, media_ext_cache)
+
+    text_cache.handle.drop.assert_called_once_with()
+    other_cache.handle.drop.assert_not_called()
+    assert len(state.retained_turns) == 2
+
+    # 2) Replacing a token inside the old text tail (either with another text token or media)
+    # must NOT drop the old text turn as extended.
+    for replacement in (99, b"img-in-tail"):
+        conv2 = ConversationManager(max_num_turns=2, drop_extended_turns=True)
+        o_req = _req(10, other_tokens)
+        t_req = _req(11, text_tokens)
+        o_cache = _fake_cache(other_tokens)
+        t_cache = _fake_cache(text_tokens)
+        conv2.prepare_request(o_req)
+        conv2.save_drop_plan(o_req, o_cache)
+        conv2.prepare_request(t_req)
+        conv2.save_drop_plan(t_req, t_cache)
+
+        edited_tokens: list[object] = [1, 2, 3, 4, 5, replacement, b"img-after"]
+        ed_req = _req(12, [1, 2, 3, 4, 5, 99, 999], with_media=True)
+        ed_cache = _fake_cache(edited_tokens)
+        conv2.prepare_request(ed_req)
+        conv2.save_drop_plan(ed_req, ed_cache)
+
+        t_cache.handle.drop.assert_not_called()
+        o_cache.handle.drop.assert_called_once_with()
+
+
+def test_drop_extended_turns_native_text_then_media_and_tail_replace(
+    native_cache: SimpleNamespace,
+) -> None:
+    """Native C++ prefix-key and tail check when media follows a fast-path text turn.
+
+    Appending media drops the extended text turn and keeps an older unrelated
+    branch under max_num_turns=2; replacing a token inside the tail does not.
+    """
+    scope = native.ReuseScope(salt="scope")
+    mm_after = native.gen_multimodal_cache_key_tokens(0, b"\xab" * 32, 2)
+    mm_in_tail = native.gen_multimodal_cache_key_tokens(0, b"\xcd" * 32, 1)
+
+    other_tokens = list(range(100, 108))
+    text_tokens = list(range(10))  # tpb=4 -> 2 full blocks (8) + 2-token tail [8, 9]
+
+    def _mm_req(rid: int, tokens: list[int], *, with_media: bool = False) -> SimpleNamespace:
+        return SimpleNamespace(
+            py_request_id=rid,
+            is_dummy_request=False,
+            py_conversation_params=SimpleNamespace(conversation_id="shared"),
+            cache_salt="scope",
+            lora_task_id=None,
+            multimodal_hashes=[[1]] if with_media else None,
+            multimodal_positions=None,
+            multimodal_lengths=None,
+            py_prompt_embeds=None,
+            get_tokens_view=lambda beam=0: list(tokens),
+        )
+
+    # Case 1: append media after old tail -> drops text turn, preserves older unrelated branch.
+    conv = ConversationManager(max_num_turns=2, drop_extended_turns=True)
+    c_other = native_cache.create(other_tokens, "scope")
+    conv.prepare_request(_mm_req(1, other_tokens))
+    conv.save_drop_plan(_mm_req(1, other_tokens), c_other)
+    c_other.close()
+
+    c_text = native_cache.create(text_tokens, "scope")
+    conv.prepare_request(_mm_req(2, text_tokens))
+    conv.save_drop_plan(_mm_req(2, text_tokens), c_text)
+    c_text.close()
+
+    ext_tokens = [*text_tokens, *mm_after]
+    c_ext = native_cache.create(ext_tokens, "scope")
+    conv.prepare_request(_mm_req(3, text_tokens + [0, 0], with_media=True))
+    conv.save_drop_plan(_mm_req(3, text_tokens + [0, 0], with_media=True), c_ext)
+    c_ext.close()
+
+    assert native_cache.manager.probe_reuse(scope, other_tokens) == len(other_tokens)
+    assert native_cache.manager.probe_reuse(scope, ext_tokens) == len(ext_tokens)
+    conv.clear()
+
+    # Case 2: replace token inside old tail (index 9) with media -> does not match old text turn,
+    # so the 2-turn cap evicts the older unrelated branch while keeping the unextended text turn.
+    conv2 = ConversationManager(max_num_turns=2, drop_extended_turns=True)
+    other_tokens_2 = list(range(200, 208))
+    text_tokens_2 = list(range(300, 310))
+    c_other2 = native_cache.create(other_tokens_2, "scope")
+    conv2.prepare_request(_mm_req(4, other_tokens_2))
+    conv2.save_drop_plan(_mm_req(4, other_tokens_2), c_other2)
+    c_other2.close()
+
+    c_text2 = native_cache.create(text_tokens_2, "scope")
+    conv2.prepare_request(_mm_req(5, text_tokens_2))
+    conv2.save_drop_plan(_mm_req(5, text_tokens_2), c_text2)
+    c_text2.close()
+
+    edited_tokens_2 = [*text_tokens_2[:-1], *mm_in_tail, *mm_after]
+    c_edit2 = native_cache.create(edited_tokens_2, "scope")
+    conv2.prepare_request(_mm_req(6, text_tokens_2 + [0, 0], with_media=True))
+    conv2.save_drop_plan(_mm_req(6, text_tokens_2 + [0, 0], with_media=True), c_edit2)
+    c_edit2.close()
+
+    assert native_cache.manager.probe_reuse(scope, other_tokens_2) == 0
+    assert native_cache.manager.probe_reuse(scope, text_tokens_2) >= 8
+    assert native_cache.manager.probe_reuse(scope, edited_tokens_2) == len(edited_tokens_2)
+    conv2.clear()

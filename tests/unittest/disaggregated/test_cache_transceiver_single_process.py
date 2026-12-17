@@ -185,6 +185,7 @@ class KvCacheConfigV2:
     free_gpu_memory_fraction: Optional[float] = None
     host_cache_size: Optional[int] = None
     host_cache_bind_to_gpu_numa_node: bool = False
+    disk_write_behind_mib: int = 0
     disk_cache_size: Optional[int] = None
     disk_cache_path: Optional[str] = None
     disk_io_threads: int = 0

@@ -2847,6 +2847,38 @@ def test_KvCacheConfig_defer_generation_only_release():
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("field,on", [
+    ("defer_context_only_release", True),
+    ("context_prefetch_blocks", 24000),
+])
+def test_KvCacheConfig_host_helper_fields_need_v2(field, on):
+    assert getattr(KvCacheConfig(), field) in (False, 0)
+    assert getattr(KvCacheConfig(**{field: on}), field) == on
+    with pytest.raises(ValidationError, match=f"{field} requires"):
+        KvCacheConfig(**{field: on, "use_kv_cache_manager_v2": False})
+
+
+@pytest.mark.cpu_only
+def test_KvCacheConfig_deferred_release_thread_needs_a_deferral():
+    assert KvCacheConfig().deferred_release_thread is False
+    for defer in ("defer_generation_only_release",
+                  "defer_context_only_release"):
+        assert KvCacheConfig(deferred_release_thread=True, **{
+            defer: True
+        }).deferred_release_thread
+    with pytest.raises(ValidationError, match="needs defer_generation_only"):
+        KvCacheConfig(deferred_release_thread=True)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("field", ["context_prefetch_blocks"])
+def test_KvCacheConfig_context_helpers_need_block_reuse(field):
+    with pytest.raises(ValidationError, match="requires enable_block_reuse"):
+        KvCacheConfig(**{field: 8, "enable_block_reuse": False})
+    KvCacheConfig(**{field: 0, "enable_block_reuse": False})
+
+
+@pytest.mark.cpu_only
 def test_KvCacheConfig_disagg_completion_reservation() -> None:
     assert KvCacheConfig().enable_disagg_completion_reservation is False
     field = KvCacheConfig.model_fields["enable_disagg_completion_reservation"]
@@ -3675,6 +3707,84 @@ def test_KvCacheConfig_disk_offload_options(tmp_path):
 
 
 @pytest.mark.cpu_only
+def test_KvCacheConfig_disk_write_behind(tmp_path):
+    assert KvCacheConfig().disk_write_behind_mib == 0
+    disk = {
+        "disk_cache_size": 2048,
+        "disk_cache_path": str(tmp_path),
+        "host_cache_size": 4096,
+    }
+    config = KvCacheConfig(**disk,
+                           disk_io_threads=16,
+                           disk_write_behind_mib=4096)
+    assert config.disk_write_behind_mib == 4096
+    # Explicit host_cache_size=0 disables the host tier while allowing write-behind.
+    assert KvCacheConfig(disk_cache_size=2048,
+                         disk_cache_path=str(tmp_path),
+                         host_cache_size=0,
+                         disk_io_threads=4,
+                         disk_write_behind_mib=64).disk_write_behind_mib == 64
+    # Staged pages are written by the I/O pool, so write-behind needs it.
+    with pytest.raises(ValidationError,
+                       match="disk_write_behind_mib requires disk_io_threads"):
+        KvCacheConfig(**disk, disk_write_behind_mib=4096)
+    with pytest.raises(
+            ValidationError,
+            match="disk_write_behind_mib requires an explicit host_cache_size"):
+        KvCacheConfig(disk_cache_size=2048,
+                      disk_cache_path=str(tmp_path),
+                      disk_io_threads=4,
+                      disk_write_behind_mib=4096)
+    with pytest.raises(ValidationError,
+                       match="disk_write_behind_mib requires disk_cache_size"):
+        KvCacheConfig(host_cache_size=4096,
+                      disk_io_threads=4,
+                      disk_write_behind_mib=4096)
+    with pytest.raises(ValidationError):
+        KvCacheConfig(**disk, disk_io_threads=4, disk_write_behind_mib=-1)
+    KvCacheConfig(**disk, disk_io_threads=4, disk_write_behind_mib=1 << 20)
+    with pytest.raises(ValidationError):
+        KvCacheConfig(**disk,
+                      disk_io_threads=4,
+                      disk_write_behind_mib=(1 << 20) + 1)
+    KvCacheConfig(context_prefetch_blocks=(1 << 31) - 1)
+    with pytest.raises(ValidationError):
+        KvCacheConfig(context_prefetch_blocks=1 << 31)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("field, value", [("context_prefetch_blocks", 24000)])
+@pytest.mark.parametrize("use_v2", [True, "auto"])
+def test_host_helper_options_need_the_resolved_v2_manager(field, value, use_v2):
+    """Reject V2-only host-helper options once the creator resolves to V1.
+
+    A KvCacheConfig that requests V2 (or "auto") passes these at parse time; once model
+    loading has picked V1 they would be ignored, so the creator rejects them.
+    """
+    from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
+    from tensorrt_llm.mapping import Mapping
+
+    kv_cache_config = KvCacheConfig(use_kv_cache_manager_v2=use_v2,
+                                    **{field: value})
+    llm_args = SimpleNamespace(disable_overlap_scheduler=False)
+
+    def creator(is_v2):
+        return SimpleNamespace(_kv_cache_config=kv_cache_config,
+                               _is_kv_cache_manager_v2=is_v2,
+                               _kv_cache_manager_cls=type(
+                                   "KVCacheManager", (), {}),
+                               _is_disagg=False)
+
+    KvCacheCreator._reject_unused_v2_only_fields(creator(True), Mapping(),
+                                                 llm_args)
+    with pytest.raises(
+            ValueError,
+            match=f"kv_cache_config.{field} requires KVCacheManagerV2"):
+        KvCacheCreator._reject_unused_v2_only_fields(creator(False), Mapping(),
+                                                     llm_args)
+
+
+@pytest.mark.cpu_only
 class TestMultimodalEncoderCudaGraphConfig:
 
     def test_automatic_buckets_need_only_max_batch_size(self):
@@ -4256,9 +4366,20 @@ def test_gen_preemption_rejects_pp_and_attention_dp(parallel) -> None:
 }, {
     "disable_overlap_scheduler": True
 }])
-def test_defer_generation_only_release_needs_the_overlap_loop(loop) -> None:
+@pytest.mark.parametrize("kv", [
+    {
+        "defer_generation_only_release": True
+    },
+    {
+        "defer_context_only_release": True
+    },
+    {
+        "context_prefetch_blocks": 24000
+    },
+])
+def test_defer_generation_only_release_needs_the_overlap_loop(loop, kv) -> None:
     """Rejected at parse time, before any rank loads the checkpoint."""
-    defer = KvCacheConfig(defer_generation_only_release=True)
+    defer = KvCacheConfig(**kv)
     with pytest.raises(ValueError, match="overlap scheduler loop"):
         TorchLlmArgs(model=llama_model_path, kv_cache_config=defer, **loop)
     TorchLlmArgs(model=llama_model_path, kv_cache_config=defer)

@@ -220,7 +220,8 @@ public:
     void refreshRetention();
 
     // Move reuse-matched pages without claiming or extending their request retention policy.
-    bool prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens, CacheLevel target, bool knownNoDigest);
+    bool prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens, CacheLevel target, bool knownNoDigest,
+        std::optional<LocalityDomainId> localityDomainId = std::nullopt);
 
     // knownNoDigest: from external text_only knowledge, never a scan (see Hasher::update).
     // Defaults false (safe: the scanning path is taken).

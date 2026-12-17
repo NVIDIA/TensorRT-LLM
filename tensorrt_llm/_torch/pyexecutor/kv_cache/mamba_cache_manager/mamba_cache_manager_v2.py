@@ -995,6 +995,15 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             for buffer in self._get_recurrent_buffer_configs(layer_id)
         )
 
+    @override
+    def committed_prompt_depth(self, prompt_len: int) -> int:
+        """Disable inferred no-walk depth for recurrent caches.
+
+        Recurrent-state snapshot placement depends on model-specific alignment and rounding
+        beyond prompt length, so the scheduler falls back to the live reuse probe.
+        """
+        return 0
+
     def _num_ssm_snapshots_for_capacity(
         self,
         capacity: int,

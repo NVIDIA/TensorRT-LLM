@@ -1848,15 +1848,16 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def("validate", &kv::HostMemBackingConfig::validate) DEF_COPY(kv::HostMemBackingConfig);
 
     nb::class_<kv::DiskCacheTierConfig>(m, "DiskCacheTierConfig")
-        .def(nb::init<size_t, std::string, int, bool, bool, float>(), nb::arg("quota"), nb::arg("path"),
+        .def(nb::init<size_t, std::string, int, bool, bool, float, size_t>(), nb::arg("quota"), nb::arg("path"),
             nb::arg("num_io_threads") = 0, nb::arg("keep_copy_after_restore") = false, nb::arg("write_through") = false,
-            nb::arg("protected_copy_fraction") = 1.0F)
+            nb::arg("protected_copy_fraction") = 1.0F, nb::arg("write_behind_bytes") = 0)
         .def_rw("quota", &kv::DiskCacheTierConfig::quota)
         .def_rw("path", &kv::DiskCacheTierConfig::path)
         .def_rw("num_io_threads", &kv::DiskCacheTierConfig::numIoThreads)
         .def_rw("keep_copy_after_restore", &kv::DiskCacheTierConfig::keepCopyAfterRestore)
         .def_rw("write_through", &kv::DiskCacheTierConfig::writeThrough)
         .def_rw("protected_copy_fraction", &kv::DiskCacheTierConfig::protectedCopyFraction)
+        .def_rw("write_behind_bytes", &kv::DiskCacheTierConfig::writeBehindBytes)
         .def_prop_ro("tier", &kv::DiskCacheTierConfig::tier)
         .def("validate", &kv::DiskCacheTierConfig::validate) DEF_COPY(kv::DiskCacheTierConfig);
 
@@ -2529,9 +2530,51 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         "inject_disk_write_failures_for_testing", [](uint64_t count) { kv::injectDiskWriteFailuresForTesting(count); },
         nb::arg("count"), "Make the next `count` disk write pieces fail without writing.");
     mIntrospection.def(
+        "disk_write_behind_pages_for_testing", []() { return kv::diskWriteBehindPagesForTesting(); },
+        "Pages in disk write-behind staging (pending a flush, or kept after a failed one).");
+    mIntrospection.def(
+        "set_disk_write_behind_for_testing", [](size_t bytes) { kv::setDiskWriteBehindForTesting(bytes); },
+        nb::arg("bytes"), "Set the disk write-behind staging capacity in bytes (0: off) whatever was configured.");
+    mIntrospection.def(
+        "delay_disk_write_behind_flushes_for_testing",
+        [](double seconds) { kv::delayDiskWriteBehindFlushesForTesting(seconds); }, nb::arg("seconds"),
+        "A disk write-behind flush starts only once it has been queued for `seconds`.");
+    mIntrospection.def(
+        "wait_for_disk_io_for_testing", []() { kv::waitForDiskIo(); }, nb::call_guard<nb::gil_scoped_release>(),
+        "Return once the async disk I/O pool has no piece queued or running (at once without the pool).");
+    mIntrospection.def(
         "delay_background_disk_writes_for_testing",
         [](double seconds) { kv::delayBackgroundDiskWritesForTesting(seconds); }, nb::arg("seconds"),
         "The async disk I/O pool starts a background write piece only once it has been queued for `seconds`.");
+    mIntrospection.def(
+        "disk_io_write_cap_stats_for_testing",
+        [](bool reset)
+        {
+            auto const s = kv::diskIoWriteCapStatsForTesting(reset);
+            nb::dict stats;
+            stats["threads"] = s.threads;
+            stats["max_writers"] = s.maxWriters;
+            stats["peak_writers"] = s.peakWriters;
+            stats["reads_past_capped_writes"] = s.readsPastCappedWrites;
+            stats["expired_write_holds"] = s.expiredWriteHolds;
+            stats["reads_queued_behind_writes"] = s.readsQueuedBehindWrites;
+            return stats;
+        },
+        nb::arg("reset") = false,
+        "The async disk I/O pool's worker count (threads), write cap (max_writers, 0: none), peak concurrent "
+        "writers (peak_writers), reads started while a write waited at the cap (reads_past_capped_writes), held "
+        "write pieces released by their deadline (expired_write_holds), and read transfers queued while every "
+        "worker ran a write piece (reads_queued_behind_writes); `reset` zeroes the event counters and restarts "
+        "peak_writers at the currently running write pieces.");
+    mIntrospection.def(
+        "set_disk_io_max_write_threads_for_testing",
+        [](size_t maxWriters) { return kv::setDiskIoMaxWriteThreadsForTesting(maxWriters); }, nb::arg("max_writers"),
+        "Cap the async disk I/O pool's workers in write pieces (0: no cap); returns the old cap.");
+    mIntrospection.def(
+        "hold_disk_write_pieces_for_testing", [](double seconds) { kv::holdDiskWritePiecesForTesting(seconds); },
+        nb::arg("seconds"),
+        "For the next `seconds`, an async disk I/O worker that starts a write piece waits before writing (0: "
+        "release).");
 
     nb::class_<EventManagerTestBlock>(mIntrospection, "TestBlock").def("close", &EventManagerTestBlock::close);
 
@@ -3751,17 +3794,25 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def("refresh_retention", &kv::KvCacheManager::refreshRetention, nb::call_guard<nb::gil_scoped_release>())
         .def(
             "prefetch_reuse",
-            [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens, int target)
+            [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens, int target,
+                std::optional<int> localityDomainId)
             {
                 auto reuseScope = castReuseScope(std::move(reuseScopeObj));
+                std::optional<kv::LocalityDomainId> domainId;
+                if (localityDomainId.has_value())
+                {
+                    domainId = kv::LocalityDomainId{*localityDomainId};
+                }
                 return withTokens(inputTokens,
                     [&](kv::TokenSpan view, bool knownNoDigest)
                     {
                         nb::gil_scoped_release release;
-                        return self->prefetchReuse(std::move(reuseScope), view, kv::CacheLevel{target}, knownNoDigest);
+                        return self->prefetchReuse(
+                            std::move(reuseScope), view, kv::CacheLevel{target}, knownNoDigest, domainId);
                     });
             },
-            nb::arg("reuse_scope"), nb::arg("input_tokens"), nb::arg("target"))
+            nb::arg("reuse_scope"), nb::arg("input_tokens"), nb::arg("target"),
+            nb::arg("locality_domain_id").none() = std::nullopt)
         .def("release_gpu_memory", &kv::KvCacheManager::releaseGpuMemory, nb::arg("discard") = false,
             nb::call_guard<nb::gil_scoped_release>())
         .def("validate_memory_release", &kv::KvCacheManager::validateMemoryRelease, nb::arg("discard") = false,
