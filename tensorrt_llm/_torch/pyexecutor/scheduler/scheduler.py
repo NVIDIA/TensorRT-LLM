@@ -430,12 +430,14 @@ class RequestScheduler(ABC):
         pass
 
     def take_lost_kv_requests(self) -> list[tuple[LlmRequest, str]]:
-        """Requests the scheduler could not schedule (lost remote KV pages or an
-        oversized uncomputed bidirectional MM block), which the executor must fail
-        per request, with their error messages.
+        """Requests the scheduler could not schedule, which the executor must
+        fail one by one, with their error messages: requests whose KV pages a
+        failed remote cache level took, requests that hit an oversized
+        uncomputed bidirectional MM block, and requests whose completion no
+        longer fits the KV cache.
 
-        Only the KV cache manager V2 scheduler loses pages this way; the
-        default has none.
+        Only the KV cache manager V2 scheduler reports these; the default has
+        none.
         """
         return []
 

@@ -151,11 +151,14 @@ ARTIFACTORY_CREDENTIALS_ID = "trtllm-artifactory-credentials"
 // trtllm_utils.writeArtifactoryNetrc puts in the helper's netrc.
 LLM_ARTIFACTS_CREDENTIALS_ID = LLM_ARTIFACTS_LOCATIONS.aws.credential
 
+// Proxy for nvcr.io on artifactory.nvidia.com. Its "docker" repository does not proxy nvcr.io.
+NVCR_PROXY_PREFIX = "${ARTIFACTORY_DOCKER_HOST}/nvcr-remote/"
+
 // DLFW torch image
-DLFW_IMAGE = "urm.nvidia.com/docker/nvidia/pytorch:26.11-py3"
+DLFW_IMAGE = "${NVCR_PROXY_PREFIX}nvidia/pytorch:26.11-py3"
 
 MODEL_EXPRESS_VERSION = "0.5.1"
-MODEL_EXPRESS_SERVER_IMAGE = "urm.nvidia.com/docker/nvidia/ai-dynamo/modelexpress-server:${MODEL_EXPRESS_VERSION}"
+MODEL_EXPRESS_SERVER_IMAGE = "${NVCR_PROXY_PREFIX}nvidia/ai-dynamo/modelexpress-server:${MODEL_EXPRESS_VERSION}"
 MODEL_EXPRESS_REDIS_IMAGE = "artifactory.pdx.nvidia.com/docker-remote/redis:7-alpine"
 
 //Ubuntu base image
@@ -223,8 +226,10 @@ TESTER_CORES = "12"
 TESTER_MEMORY = "96Gi"
 
 // Whole-core budget shared by pod CPU limits and CPU-only pytest thread limits.
-TESTER_CPU_ONLY_CORES = "2"
-TESTER_CPU_ONLY_MEMORY = "12Gi"
+TESTER_CPU_ONLY_CORES = "8"
+// CPU the scheduler reserves for a CPU-only pod; the pod uses idle node CPU up to its limit.
+TESTER_CPU_ONLY_CORES_REQUEST = "4"
+TESTER_CPU_ONLY_MEMORY = "64Gi"
 
 CCACHE_DIR = env.targetArch == AARCH64_TRIPLE ?
     "/mnt/sw-tensorrt-pvc/scratch.trt_ccache/llm_ccache_aarch64" :
@@ -376,8 +381,8 @@ def isCbtsStage(String stageName) {
     if (!(testFilter[(CBTS_COVERAGE)] ?: false)) {
         return false
     }
-    // PerfSanity stages skip coverage to avoid skewing measurements.
-    if (stageName.contains("Perf")) {
+    // Skip performance measurements and keep functional-only disaggregated tests eligible.
+    if (stageName.contains("Perf") && !stageName.contains("-Disagg-PerfSanity-FUNCTIONAL-ONLY-")) {
         return false
     }
     if (stageName.contains("-Ray-")) {
@@ -385,10 +390,6 @@ def isCbtsStage(String stageName) {
     }
     // Skip stages with no product Python coverage: TensorRT (legacy) and CPP (gtest).
     if (stageName.contains("TensorRT") || stageName.contains("CPP")) {
-        return false
-    }
-    // The context channel is limited to a single node.
-    if (stageName.contains("_Nodes")) {
         return false
     }
     return !CBTS_EXCLUDE_STAGES.contains(stageName)
@@ -418,6 +419,31 @@ def scpFromRemoteCmd(Map remote, String remotePath, String localPath) {
         return "scp -i ${remote.privateKeyPath} ${portOpt}-r -p ${COMMON_SSH_OPTIONS} ${remote.user}@${remote.host}:${remotePath} ${localPath}"
     }
     return "sshpass -p '${remote.passwd}' scp ${portOpt}-r -p ${COMMON_SSH_OPTIONS} ${remote.user}@${remote.host}:${remotePath} ${localPath}"
+}
+
+// Return-status failures need an explicit retry loop; only publish validated archives.
+def pullCbtsCoverageArchive(pipeline, Map remote, String remoteArchive, String localArchive, String stageName) {
+    def gotArchive = false
+    for (int attempt = 1; attempt <= 3 && !gotArchive; attempt++) {
+        def partial = "${localArchive}.partial"
+        sh "rm -f '${partial}'"
+        def transferStatus = Utils.exec(
+            pipeline,
+            script: scpFromRemoteCmd(remote, remoteArchive, partial),
+            returnStatus: true,
+            numRetries: 1,
+        )
+        gotArchive = transferStatus == 0 && sh(
+            returnStatus: true,
+            script: "tar tzf '${partial}' >/dev/null && " +
+                "mv '${partial}' '${localArchive}'",
+        ) == 0
+        if (!gotArchive && attempt < 3) {
+            echo "CBTS: coverage transfer attempt ${attempt} failed for ${stageName}; retrying."
+            sleep(time: 5 * attempt, unit: 'SECONDS')
+        }
+    }
+    return gotArchive
 }
 
 // Print the last `lines` lines of the remote Slurm job log file to the console when the Slurm job fails.
@@ -683,12 +709,9 @@ def uploadResults(def pipeline, SlurmCluster cluster, String clusterName, String
                             if (archiveStatus != 0) {
                                 echo "CBTS: no coverage archive created for ${stageName} (remote status ${archiveStatus})."
                             } else {
-                                def gotArchive = Utils.exec(
-                                    pipeline,
-                                    script: scpFromRemoteCmd(remote, "${remoteWs}/${cbtsArchive}", "${cbtsLocalDir}/"),
-                                    returnStatus: true,
-                                    numRetries: 3,
-                                ) == 0
+                                def gotArchive = pullCbtsCoverageArchive(
+                                    pipeline, remote, "${remoteWs}/${cbtsArchive}",
+                                    "${cbtsLocalDir}/${cbtsArchive}", stageName)
                                 if (gotArchive) {
                                     // Aggregation flattens directories; tag retry filenames too.
                                     def coverageTransformOpt = postTag ? "--transform 's|[.]sqlite\$|${postTag}.sqlite|'" : ""
@@ -1944,6 +1967,7 @@ def getPytestBaseCommandLine(
     def extraInternalEnv = ""
     def pytestTestTimeout = "3600"
     def cbtsMode = isCbtsStage(stageName)
+    def cbtsMpiLauncher = cbtsMode && pytestUtil.endsWith("/trtllm-llmapi-launch")
 
     // TRT uses half of the host logic cores for engine building which is bad for multi-GPU machines.
     extraInternalEnv = "__LUNOWUD=\"-thread_pool_size=${TESTER_CORES}\""
@@ -1979,7 +2003,9 @@ def getPytestBaseCommandLine(
         // process is. sitecustomize.py consumes the role, so the pool workers and servers this
         // pytest spawns start unlabelled and are treated as product processes.
         extraInternalEnv += " CBTS_STAGE=${stageName}"
-        extraInternalEnv += " CBTS_PROCESS_ROLE=outer_pytest"
+        if (!cbtsMpiLauncher) {
+            extraInternalEnv += " CBTS_PROCESS_ROLE=outer_pytest"
+        }
     }
 
     // Container port allocation environment variables for avoiding port conflicts
@@ -2002,7 +2028,7 @@ def getPytestBaseCommandLine(
         extraInternalEnv,
         portEnvVars,
         pytestUtil,
-        "pytest",
+        cbtsMpiLauncher ? "env CBTS_PROCESS_ROLE=outer_pytest pytest" : "pytest",
         "-vv",
         testFilter[(DETAILED_LOG)] ? "-s" : "",
         "--timeout-method=thread",
@@ -4765,7 +4791,7 @@ def createKubernetesPodConfig(image, type, arch = "amd64", gpuCount = 1, modelEx
                     tty: true
                     resources:
                       requests:
-                        cpu: ${TESTER_CPU_ONLY_CORES}
+                        cpu: ${TESTER_CPU_ONLY_CORES_REQUEST}
                         memory: ${TESTER_CPU_ONLY_MEMORY}
                         ephemeral-storage: 300Gi
                       limits:
@@ -5314,8 +5340,6 @@ def getMakoArgsFromStageName(stageName, parseSysinfo=false) {
     }
     if (stageName.contains("-DeepSeek-")) {
         makoArgs += ["auto_trigger=deepseek"]
-    } else if (stageName.contains("-GptOss-")) {
-        makoArgs += ["auto_trigger=gpt_oss"]
     } else {
         makoArgs += ["auto_trigger=others"]
     }
@@ -6111,7 +6135,11 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
         // setup HF_HOME to cache model and datasets
         // init the huggingface cache from nfs, since the nfs is read-only, and HF_HOME needs to be writable, otherwise it will fail at creating file lock
         sh "mkdir -p ${HF_HOME} && ls -alh ${HF_HOME}"
-        trtllm_utils.llmExecStepWithRetry(pipeline, script: "rsync -r ${MODEL_CACHE_DIR}/hugging-face-cache/ ${HF_HOME}/ && ls -lh ${HF_HOME}")
+        // The package sanity tests load their models from LLM_MODELS_ROOT and read nothing
+        // from the Hugging Face cache, which holds datasets.
+        if (!stageName.contains("PackageSanityCheck")) {
+            trtllm_utils.llmExecStepWithRetry(pipeline, script: "rsync -r ${MODEL_CACHE_DIR}/hugging-face-cache/ ${HF_HOME}/ && ls -lh ${HF_HOME}")
+        }
         sh "df -h"
 
         // install package
@@ -6573,6 +6601,9 @@ def runLLMTestlistOnPlatform(pipeline, platform, testList, config=VANILLA_CONFIG
         // Copy CPP test result
         sh "cp ${llmSrc}/cpp/build_backup/*.xml ${stageName} || true"
         sh "ls -al ${stageName}/"
+        if (platform?.toString()?.toLowerCase() != "cpu" && !stageName?.startsWith("CPU-")) {
+            uploadPhaseTimeline(llmSrc, "${stageName}/phase_timeline.jsonl", stageName, "k8s", postTag)
+        }
     }, false, postTag, isFinalAttempt, retryContext)
 }
 
@@ -7626,13 +7657,13 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         "DGX_A100-FMHA-Post-Merge-1": ["auto:dgx-a100-x1", "l0_a100", 1, 1, 1, 1, true],
         "DGX_H100-2_GPUs-PyTorch-Others-1": ["auto:dgx-h100-x2", "l0_dgx_h100", 1, 2, 2],
         "DGX_H100-2_GPUs-PyTorch-Others-2": ["auto:dgx-h100-x2", "l0_dgx_h100", 2, 2, 2],
-        "DGX_H100-2_GPUs-PyTorch-GptOss-1": ["auto:dgx-h100-x2", "l0_dgx_h100", 1, 1, 2],
         "DGX_H100-2_GPUs-PyTorch-Ray-1": ["auto:dgx-h100-x2", "l0_dgx_h100", 1, 1, 2],
         "DGX_H100-4_GPUs-PyTorch-DeepSeek-1": ["auto:dgx-h100-x4", "l0_dgx_h100", 1, 1, 4],
         "DGX_H100-4_GPUs-PyTorch-Others-1": ["auto:dgx-h100-x4", "l0_dgx_h100", 1, 2, 4],
         "DGX_H100-4_GPUs-PyTorch-Others-2": ["auto:dgx-h100-x4", "l0_dgx_h100", 2, 2, 4],
         "DGX_H100-4_GPUs-PyTorch-Ray-1": ["auto:dgx-h100-x4", "l0_dgx_h100", 1, 1, 4],
         "DGX_H100-4_GPUs-PyTorch-Post-Merge-1": ["auto:dgx-h100-x4", "l0_dgx_h100", 1, 1, 4],
+        "DGX_H100-4_GPUs-PyTorch-Ray-Post-Merge-1": ["auto:dgx-h100-x4", "l0_dgx_h100", 1, 1, 4],
         "DGX_B200-CPP-1": ["auto:dgx-b200-flex", "l0_b200", 1, 1, 1, 1, true],
         "DGX_B200-PyTorch-1": ["auto:dgx-b200-flex", "l0_b200", 1, 9, 1, 1, true],
         "DGX_B200-PyTorch-2": ["auto:dgx-b200-flex", "l0_b200", 2, 9, 1, 1, true],
@@ -7647,7 +7678,8 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         "DGX_B200-PyTorch-Post-Merge-2": ["auto:dgx-b200-flex", "l0_b200", 2, 4, 1, 1, true],
         "DGX_B200-PyTorch-Post-Merge-3": ["auto:dgx-b200-flex", "l0_b200", 3, 4, 1, 1, true],
         "DGX_B200-PyTorch-Post-Merge-4": ["auto:dgx-b200-flex", "l0_b200", 4, 4, 1, 1, true],
-        "DGX_B200-2_GPUs-PyTorch-1": ["auto:dgx-b200-flex", "l0_dgx_b200", 1, 1, 2, 1, true],
+        "DGX_B200-2_GPUs-PyTorch-1": ["auto:dgx-b200-flex", "l0_dgx_b200", 1, 2, 2, 1, true],
+        "DGX_B200-2_GPUs-PyTorch-2": ["auto:dgx-b200-flex", "l0_dgx_b200", 2, 2, 2, 1, true],
         // ModelExpress on Blackwell: Redis and the ModelExpress server run as extra steps of the
         // Slurm job (see jenkins/scripts/slurm_model_express_services.sh); no Kubernetes sidecars.
         "DGX_B200-2_GPUs-PyTorch-ModelExpress-OnDemand-1": ["auto:dgx-b200-flex", "l0_model_express", 1, 1, 2, 1, true],
@@ -7660,10 +7692,8 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         "DGX_B200-4_GPUs-PyTorch-Post-Merge-2": ["auto:dgx-b200-flex", "l0_dgx_b200", 2, 4, 4, 1, true],
         "DGX_B200-4_GPUs-PyTorch-Post-Merge-3": ["auto:dgx-b200-flex", "l0_dgx_b200", 3, 4, 4, 1, true],
         "DGX_B200-4_GPUs-PyTorch-Post-Merge-4": ["auto:dgx-b200-flex", "l0_dgx_b200", 4, 4, 4, 1, true],
-        "DGX_B200-8_GPUs-PyTorch-1": ["auto:dgx-b200-flex", "l0_dgx_b200", 1, 4, 8, 1, true],
-        "DGX_B200-8_GPUs-PyTorch-2": ["auto:dgx-b200-flex", "l0_dgx_b200", 2, 4, 8, 1, true],
-        "DGX_B200-8_GPUs-PyTorch-3": ["auto:dgx-b200-flex", "l0_dgx_b200", 3, 4, 8, 1, true],
-        "DGX_B200-8_GPUs-PyTorch-4": ["auto:dgx-b200-flex", "l0_dgx_b200", 4, 4, 8, 1, true],
+        "DGX_B200-8_GPUs-PyTorch-1": ["auto:dgx-b200-flex", "l0_dgx_b200", 1, 2, 8, 1, true],
+        "DGX_B200-8_GPUs-PyTorch-2": ["auto:dgx-b200-flex", "l0_dgx_b200", 2, 2, 8, 1, true],
         "DGX_B200-8_GPUs-PyTorch-Post-Merge-1": ["auto:dgx-b200-flex", "l0_dgx_b200", 1, 1, 8, 1, true],
         // M3 CTX TP2/EP2 -> GEN TP4/EP1 C++ NIXL bounce accuracy (6 GPUs).
         "DGX_B200-6_GPUs-PyTorch-M3-Post-Merge-1": ["auto:dgx-b200-flex", "l0_dgx_b200_m3_6gpu", 1, 1, 6, 1, true],
@@ -7671,12 +7701,14 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         "DGX_B300-PyTorch-2": ["auto:dgx-b300-flex", "l0_b300", 2, 4, 1, 1, true],
         "DGX_B300-PyTorch-3": ["auto:dgx-b300-flex", "l0_b300", 3, 4, 1, 1, true],
         "DGX_B300-PyTorch-4": ["auto:dgx-b300-flex", "l0_b300", 4, 4, 1, 1, true],
-        "DGX_B300-PyTorch-Post-Merge-1": ["auto:dgx-b300-flex", "l0_b300", 1, 1, 1, 1, true],
+        "DGX_B300-PyTorch-Post-Merge-1": ["auto:dgx-b300-flex", "l0_b300", 1, 2, 1, 1, true],
+        "DGX_B300-PyTorch-Post-Merge-2": ["auto:dgx-b300-flex", "l0_b300", 2, 2, 1, 1, true],
         "DGX_B300-4_GPUs-PyTorch-1": ["auto:dgx-b300-flex", "l0_dgx_b300", 1, 1, 4, 1, true],
         // Keep this functional stage on AWS-PDX for EFA coverage.
         "DGX_B300-2_GPUs-2_Nodes-PyTorch-Disagg-PerfSanity-FUNCTIONAL-ONLY-1": ["b300-flex-aws-pdx", "l0_dgx_b300_efa_multi_nodes", 1, 1, 2, 2, true],
         "DGX_B300-4_GPUs-PyTorch-Post-Merge-1": ["auto:dgx-b300-flex", "l0_dgx_b300", 1, 2, 4, 1, true],
         "DGX_B300-4_GPUs-PyTorch-Post-Merge-2": ["auto:dgx-b300-flex", "l0_dgx_b300", 2, 2, 4, 1, true],
+        "DGX_B300-8_GPUs-CPP-Post-Merge-1": ["auto:dgx-b300-flex", "l0_dgx_b300", 1, 1, 8, 1, true],
         // VisualGen PerfSanity post-merge test.
         // See the "-k_of_N" scheduling rules above the GB300 PerfSanity stage definitions.
         "DGX_B200-8_GPUs-PyTorch-VisualGen-PerfSanity-Post-Merge-4_of_4": ["auto:dgx-b200-flex", "l0_b200_visual_gen_perf_sanity", 1, 1, 8, 1, true],
@@ -7743,9 +7775,10 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         "GB200-4_GPUs-PyTorch-Post-Merge-1": ["auto:gb200-x4", "l0_gb200_multi_gpus", 1, 2, 4, 1, false, true],
         "GB200-4_GPUs-PyTorch-Post-Merge-2": ["auto:gb200-x4", "l0_gb200_multi_gpus", 2, 2, 4, 1, false, true],
         "GB10-PyTorch-Post-Merge-1": ["gb10x-single", "l0_gb10", 1, 1],
-        "GB300-4_GPUs-PyTorch-1": ["auto:gb300-x4", "l0_gb300", 1, 3, 4, 1, true, false],
-        "GB300-4_GPUs-PyTorch-2": ["auto:gb300-x4", "l0_gb300", 2, 3, 4, 1, true, false],
-        "GB300-4_GPUs-PyTorch-3": ["auto:gb300-x4", "l0_gb300", 3, 3, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-1": ["auto:gb300-x4", "l0_gb300", 1, 4, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-2": ["auto:gb300-x4", "l0_gb300", 2, 4, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-3": ["auto:gb300-x4", "l0_gb300", 3, 4, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-4": ["auto:gb300-x4", "l0_gb300", 4, 4, 4, 1, true, false],
         "GB300-4_GPUs-PyTorch-Post-Merge-1": ["auto:gb300-x4", "l0_gb300_multi_gpus", 1, 5, 4, 1, true, false],
         "GB300-4_GPUs-PyTorch-Post-Merge-2": ["auto:gb300-x4", "l0_gb300_multi_gpus", 2, 5, 4, 1, true, false],
         "GB300-4_GPUs-PyTorch-Post-Merge-3": ["auto:gb300-x4", "l0_gb300_multi_gpus", 3, 5, 4, 1, true, false],
@@ -8488,7 +8521,7 @@ pipeline {
         //Workspace normally is: /home/jenkins/agent/workspace/LLM/L0_MergeRequest@tmp/
         HF_HOME="${env.WORKSPACE_TMP}/.cache/huggingface"
         CCACHE_DIR="${CCACHE_DIR}"
-        GITHUB_MIRROR="https://urm.nvidia.com/artifactory/github-go-remote"
+        GITHUB_MIRROR="https://artifactory.nvidia.com/artifactory/github-go-remote"
         PIP_INDEX_URL="https://artifactory.pdx.nvidia.com/artifactory/api/pypi/pypi-remote/simple"
         // force datasets to be offline mode, to prevent CI jobs are downloading HF dataset causing test failures
         HF_DATASETS_OFFLINE=1

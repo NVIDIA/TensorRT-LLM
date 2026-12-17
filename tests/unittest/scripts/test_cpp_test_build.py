@@ -52,12 +52,16 @@ def test_build_targets_match_collected_tests_for_one_architecture():
         _item("test_unit_tests", "80", test_group="runtime"),
         _item("test_cache_transceiver", nprocs=2),
         _item("test_cache_transceiver", nprocs=8),
+        _item("test_prefill_reducescatter", "103", case_name="DisabledByDefault"),
         SimpleNamespace(fixturenames=[]),
     ]
     assert _load("build_targets").selected_build_targets(items, "90") == [
         "cacheTransceiverTest",
         "cpp-tests-batch_manager",
         "cpp-tests-executor-bounce",
+    ]
+    assert _load("build_targets").selected_build_targets(items, "103") == [
+        "reduceScatterPrefillTest",
     ]
 
 

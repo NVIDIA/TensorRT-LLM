@@ -9,7 +9,9 @@ The kernel tests run the Triton kernels' own program text against a pure-torch s
 on real ranks are in ``test_ulysses_peer_write_multi_gpu.py``.
 """
 
+import ctypes
 import shlex
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -18,6 +20,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import yaml
+from cuda.bindings import runtime as cudart
 
 from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.comm.ulysses_peer_write import (
     ulysses_peer_write_output,
@@ -44,7 +47,9 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.ulysses_qk
     ulysses_qkv_all_to_all,
 )
 from tensorrt_llm._torch.visual_gen.parallel import _ulysses_peer_write_kernels as kernels
+from tensorrt_llm._torch.visual_gen.parallel import symm_mem_pool
 from tensorrt_llm._torch.visual_gen.parallel import ulysses_peer_write as peer_write_module
+from tensorrt_llm._torch.visual_gen.parallel.ce_transport import _peer_atomics_error
 from tensorrt_llm._torch.visual_gen.parallel.ulysses_peer_write import UlyssesPeerWrite
 from tensorrt_llm.logger import logger
 
@@ -60,6 +65,7 @@ from .._peer_write_fixtures import (
     gathered_recovery_states,
     one_cpu_thread,
     push_wrapper,
+    skip_without_ce_output,
     words,
 )
 
@@ -345,6 +351,34 @@ def test_peer_write_exchange_host_logic(size: int, monkeypatch) -> None:
         lone.release()
         other.arm(lone)
         assert lone.exchange_qkv(q, k, v).shape == (3, 1, 2 * 3, q.shape[2] // 2, 16)
+
+
+def test_cross_host_pool_declines_growth_without_dropping_its_reservation(monkeypatch) -> None:
+    size, heads, dim = 2, 14, 128
+    _, exchanges = build_cpu_exchanges(monkeypatch)(size)
+    for exchange in exchanges:
+        exchange.spans_hosts = True
+        runtime = H3UlyssesPeerWriteExchanges()
+        runtime.exchanges["world"] = exchange
+        runtime.prepare((size * 150, heads, dim))
+    generator = torch.Generator().manual_seed(29)
+    short = _cpu_inputs(size, 3, heads, dim, generator)
+    trunk = _cpu_inputs(size, 150, heads, dim, generator)
+    too_large = _cpu_inputs(size, 300, heads, dim, generator)
+    reason = "the call exceeds the initial cross-host peer-write pool capacity"
+    with torch.inference_mode():
+        assert all(e.push_decline_reason(1, 3, heads, dim) is None for e in exchanges)
+        _exchange_and_compare(exchanges, short)
+        assert all(e.push_decline_reason(1, 150, heads, dim) is None for e in exchanges)
+        _exchange_and_compare(exchanges, trunk)
+        for exchange, qkv in zip(exchanges, too_large, strict=True):
+            assert exchange.decline_reason(*qkv) == reason
+            assert exchange.push_decline_reason(1, 300, heads, dim) == reason
+            with pytest.raises(RuntimeError, match=reason):
+                exchange.exchange_qkv(*qkv)
+            assert exchange.available and exchange.reallocations == 1
+        _exchange_and_compare(exchanges, short)
+    assert all(e.reallocations == 1 for e in exchanges)
 
 
 def test_reservation_the_driver_refused_is_retried_once_by_every_rank(monkeypatch) -> None:
@@ -753,14 +787,19 @@ def test_peer_write_operator_fakes_give_the_exchanged_shapes() -> None:
 
 def test_wrap_selects_the_peer_write_exchange_by_rule() -> None:
     """A sync-Ulysses FA4 layer with a runtime gets the one exchange of its group; async
-    Ulysses, a layer without a runtime and another adapter keep the stock wrapper."""
+    Ulysses, a layer without a runtime or with peer write off, and another adapter keep the
+    stock wrapper."""
     group = Group()
     mapping = SimpleNamespace(ulysses_size=2, ulysses_group=group)
     runtime, other = H3AttentionRuntime(), H3AttentionRuntime()
 
-    def wrap(inner, *, async_ulysses=False, runtime=runtime):
+    def wrap(inner, *, async_ulysses=False, runtime=runtime, peer_write=True):
         return wrap_parallel_attention(
-            inner, visual_gen_mapping=mapping, async_ulysses=async_ulysses, runtime=runtime
+            inner,
+            visual_gen_mapping=mapping,
+            async_ulysses=async_ulysses,
+            runtime=runtime,
+            peer_write=peer_write,
         )
 
     def fa4():
@@ -782,6 +821,8 @@ def test_wrap_selects_the_peer_write_exchange_by_rule() -> None:
         # Async Ulysses and a layer without a runtime: the stock wrapper, and nothing to own.
         assert type(wrap(fa4(), async_ulysses=True, runtime=other)) is H3UlyssesAttention
         assert type(wrap(fa4(), runtime=None)) is H3UlyssesAttention
+        # pipeline_config["ulysses_peer_write"] = False: the stock wrapper, no exchange to prepare.
+        assert type(wrap(fa4(), peer_write=False, runtime=other)) is H3UlyssesAttention
         # One line so far, for all layers of the group: they do not run the fused QKV kernel,
         # so their QKV GEMM does not store into the head owners.
         assert emitted.call_count == 1 and not first.peer_push and not second.peer_push
@@ -802,10 +843,173 @@ def test_wrap_selects_the_peer_write_exchange_by_rule() -> None:
     assert "keeps the all-to-all exchange: H3VanillaAttention has no peer-write path" in line[1]
 
 
+class _FabricInfo(ctypes.Structure):
+    _fields_ = [
+        ("clusterUuid", ctypes.c_ubyte * 16),
+        ("status", ctypes.c_int),
+        ("cliqueId", ctypes.c_uint),
+        ("state", ctypes.c_ubyte),
+    ]
+
+
+_CLUSTER = bytes(range(1, 17))
+
+
+def _fake_fabric(
+    monkeypatch,
+    *,
+    init=0,
+    supported=1,
+    state=3,
+    status=0,
+    cluster=_CLUSTER,
+    error: Exception | None = None,
+    backend="CUDA",
+    retain=0,
+    export=0,
+    release=0,
+) -> list[object]:
+    """Stand in the CUDA driver, NVML and symmetric memory that ``_fabric_domain`` queries.
+
+    Returns the NVML and allocation-handle calls, in order.
+    """
+    calls: list[object] = []
+
+    def fabric_info(handle, ref) -> None:
+        if error is not None:
+            raise error
+        info = ref._obj
+        info.clusterUuid[:] = cluster
+        info.cliqueId, info.state, info.status = 7, state, status
+
+    driver = SimpleNamespace(
+        cuInit=lambda flags: (init,),
+        cuDeviceGet=lambda index: (0, index),
+        cuDeviceGetAttribute=lambda attribute, device: (0, supported),
+        CUdevice_attribute=SimpleNamespace(CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED=0),
+        CUmemAllocationHandleType=SimpleNamespace(CU_MEM_HANDLE_TYPE_FABRIC="fabric"),
+        cuMemRetainAllocationHandle=lambda pointer: (
+            calls.append("retain") or (retain, "allocation")
+        ),
+        cuMemExportToShareableHandle=lambda handle, kind, flags: (
+            calls.append(("export", handle, kind)) or (export, b"")
+        ),
+        cuMemRelease=lambda handle: calls.append(("release", handle)) or (release,),
+    )
+    symm = SimpleNamespace(
+        get_backend=lambda device: backend,
+        empty=lambda size, dtype, device: torch.empty(size, dtype=dtype),
+    )
+    nvml = SimpleNamespace(
+        nvmlInit=lambda: calls.append("init"),
+        nvmlShutdown=lambda: calls.append("shutdown"),
+        nvmlDeviceGetHandleByUUID=lambda uuid: calls.append(uuid) or "handle",
+        c_nvmlGpuFabricInfo_v3_t=_FabricInfo,
+        nvmlDeviceGetGpuFabricInfoV=fabric_info,
+        NVML_GPU_FABRIC_STATE_COMPLETED=3,
+        NVML_SUCCESS=0,
+    )
+    monkeypatch.setattr(peer_write_module, "cu", driver)
+    monkeypatch.setattr(peer_write_module, "pynvml", nvml)
+    monkeypatch.setattr(peer_write_module, "_symm_mem", lambda: symm)
+    monkeypatch.setattr(symm_mem_pool, "_symm_mem", lambda: symm)
+    return calls
+
+
+_NVML_CALLS = ["init", b"GPU-abc", "shutdown"]
+_EXPORT_CALLS = [("export", "allocation", "fabric"), ("release", "allocation")]
+
+
+@pytest.mark.parametrize(
+    ("fabric", "domain", "reason", "calls"),
+    [
+        ({}, f"{_CLUSTER.hex()}/7", "", [*_NVML_CALLS, "retain", *_EXPORT_CALLS]),
+        ({"init": 100}, "", "cuInit failed (100)", []),
+        ({"supported": 0}, "", "the GPU does not support CUDA fabric handles", []),
+        (
+            {"state": 1},
+            "",
+            "the GPU's fabric registration is not complete (state 1)",
+            ["init", b"GPU-abc", "shutdown"],
+        ),
+        (
+            {"status": 5},
+            "",
+            "the GPU's fabric registration failed (status 5)",
+            ["init", b"GPU-abc", "shutdown"],
+        ),
+        (
+            {"cluster": bytes(16)},
+            "",
+            "the GPU is in no fabric cluster",
+            ["init", b"GPU-abc", "shutdown"],
+        ),
+        (
+            {"error": RuntimeError("no fabric manager")},
+            "",
+            "cannot query the GPU fabric: RuntimeError: no fabric manager",
+            ["init", b"GPU-abc", "shutdown"],
+        ),
+        (
+            {"backend": "NVSHMEM"},
+            "",
+            "torch's symmetric-memory backend for cuda devices is 'NVSHMEM'; the pool's signal "
+            "channels need the default 'CUDA' backend (one flag per channel and rank on each "
+            "block's own pad)",
+            _NVML_CALLS,
+        ),
+        (
+            {"retain": 1},
+            "",
+            "cannot retain the symmetric-memory allocation (1)",
+            [*_NVML_CALLS, "retain"],
+        ),
+        (
+            {"export": 1},
+            "",
+            "symmetric memory cannot be exported as a CUDA fabric handle (1); the process may "
+            "lack an IMEX channel",
+            [*_NVML_CALLS, "retain", *_EXPORT_CALLS],
+        ),
+        (
+            {"release": 1},
+            "",
+            "cannot release the retained symmetric-memory handle (1)",
+            [*_NVML_CALLS, "retain", *_EXPORT_CALLS],
+        ),
+    ],
+    ids=[
+        "domain",
+        "no-cuinit",
+        "no-fabric-handles",
+        "incomplete",
+        "failed",
+        "no-cluster",
+        "raises",
+        "not-cuda-backend",
+        "no-retain",
+        "no-fabric-export",
+        "no-release",
+    ],
+)
+def test_fabric_domain_reads_the_driver_and_nvml(
+    monkeypatch, fabric: dict, domain: str, reason: str, calls: list
+) -> None:
+    """Every outcome of the fabric query, with NVML shut down and a retained handle released.
+
+    A process that cannot export its symmetric memory as a fabric handle (no IMEX channel) has
+    no domain: its rendezvous would pass file descriptors only within a host and hang.
+    """
+    made = _fake_fabric(monkeypatch, **fabric)
+    assert peer_write_module._fabric_domain(torch.device("cuda", 0), "abc") == (domain, reason)
+    assert made == calls
+
+
 def test_prepare_declines_by_rule() -> None:
-    """``prepare`` admits a group of 2, 4 or 8 SM100 ranks that is the whole world, sits on one
-    node and can store into its peers. Every other group stays unavailable on every rank, and
-    rank 0 reports the reason in one line."""
+    """``prepare`` admits a group of 2, 4 or 8 SM100, SM103 or SM107 ranks that is the whole
+    world and can store into its peers: on one node, or on nodes of one multi-node NVLink
+    domain. Every other group stays unavailable on every rank, and rank 0 reports the reason in
+    one line."""
     eligible = dict(
         size=2,
         world=2,
@@ -815,7 +1019,9 @@ def test_prepare_declines_by_rule() -> None:
         peer_access=True,
         atomics="",
         verdicts=None,
+        domains=None,
         probe=(True, ""),
+        imports="",
     )
 
     def prepare(rank: int = 0, **changes) -> SimpleNamespace:
@@ -825,10 +1031,19 @@ def test_prepare_declines_by_rule() -> None:
 
         def gather(out, mine, group):
             gathers.append(mine)
-            if isinstance(mine, tuple):
+            if isinstance(mine, tuple) and len(mine) == 2:
+                # Ranks on several hosts: every rank's multi-node NVLink domain. A case names
+                # them when they differ between the ranks.
+                out[:] = facts["domains"] or [mine] * size
+            elif isinstance(mine, tuple):
                 # Round one: the node, GPU, architecture and local error of every rank.
                 out[:] = [
-                    (facts["hosts"][peer], f"GPU-{peer}", facts["archs"][peer], "")
+                    (
+                        facts["hosts"][peer],
+                        f"GPU-{peer}",
+                        facts["archs"][peer],
+                        "",
+                    )
                     for peer in range(size)
                 ]
                 out[rank] = mine
@@ -854,7 +1069,15 @@ def test_prepare_declines_by_rule() -> None:
             patch.object(torch.cuda, "device_count", return_value=size),
             patch.object(torch.cuda, "get_device_properties", properties),
             patch.object(torch.cuda, "can_device_access_peer", return_value=facts["peer_access"]),
-            patch.object(peer_write_module, "_peer_atomics_error", lambda uuids: facts["atomics"]),
+            patch.object(
+                peer_write_module, "_peer_atomics_error", lambda uuids, ranks: facts["atomics"]
+            ),
+            patch.object(
+                peer_write_module, "_fabric_domain", lambda device, uuid: ("cluster/0", "")
+            ),
+            patch.object(
+                UlyssesPeerWrite, "_fabric_import_reason", lambda self, hosts: facts["imports"]
+            ),
             patch.object(
                 peer_write_module, "probe_symmetric_memory", lambda *args, **kwargs: facts["probe"]
             ),
@@ -865,6 +1088,7 @@ def test_prepare_declines_by_rule() -> None:
             result = SimpleNamespace(
                 available=exchange.available,
                 reason=exchange.unavailable_reason,
+                spans_hosts=exchange.spans_hosts,
                 collectives=len(gathers),
                 lines=[call.args for call in emitted.call_args_list],
             )
@@ -873,7 +1097,7 @@ def test_prepare_declines_by_rule() -> None:
             if result.available:
                 # Released, the exchange is as it was before prepare() and can be prepared again.
                 exchange.release()
-                assert not exchange.available
+                assert not exchange.available and not exchange.spans_hosts
                 exchange.prepare()
                 assert exchange.available and len(gathers) == 2 * result.collectives
                 exchange.release()
@@ -883,11 +1107,19 @@ def test_prepare_declines_by_rule() -> None:
 
     ready = prepare()
     assert ready.available and ready.reason is None and ready.collectives == 2
+    assert not ready.spans_hosts
     assert len(ready.lines) == 1 and "is ready for ulysses: 2 ranks" in ready.lines[0]
     assert prepare(rank=1).available and not prepare(rank=1).lines
     for size in (4, 8):
         hosts, archs = ("node",) * size, ((10, 0),) * size
         assert prepare(size=size, world=size, hosts=hosts, archs=archs).available
+    for arch in ((10, 3), (10, 7)):
+        assert prepare(archs=(arch, arch)).available
+    # Two nodes of one multi-node NVLink domain: one more collective, for the domains.
+    spanning = prepare(hosts=("node", "other"))
+    assert spanning.available and spanning.collectives == 3 and spanning.spans_hosts
+    peer = prepare(rank=1, hosts=("node", "other"))
+    assert peer.available and peer.collectives == 3 and peer.spans_hosts
 
     declines = (
         # what differs from the eligible group, the reason, collectives before the verdict
@@ -896,9 +1128,36 @@ def test_prepare_declines_by_rule() -> None:
         (dict(size=16, world=16), "validated for groups of (2, 4, 8) ranks, the group has 16", 0),
         (dict(world=4), "symmetric memory does not support this subgroup", 0),
         (dict(device="cpu"), "rank 0: device cpu is not a CUDA device", 1),
-        (dict(hosts=("node", "other")), "ranks must be on one node", 1),
-        (dict(archs=((10, 3), (10, 3))), "validated on SM100 only, the ranks have [(10, 3)]", 1),
-        (dict(archs=((10, 0), (9, 0))), "validated on SM100 only, the ranks have", 1),
+        (
+            dict(
+                hosts=("node", "other"),
+                domains=[("cluster/0", ""), ("", "no fabric")],
+            ),
+            "ranks span hosts without a multi-node NVLink fabric: rank 1: no fabric",
+            2,
+        ),
+        (
+            dict(
+                hosts=("node", "other"),
+                domains=[("a/0", ""), ("b/0", "")],
+            ),
+            "ranks span hosts in different multi-node NVLink domains",
+            2,
+        ),
+        (
+            dict(
+                hosts=("node", "other"),
+                imports="ranks span hosts but cannot map each other's fabric memory: rank 1: x",
+            ),
+            "cannot map each other's fabric memory: rank 1: x",
+            2,
+        ),
+        (
+            dict(archs=((9, 0), (9, 0))),
+            "validated on SM100, SM103, SM107 only, the ranks have [(9, 0)]",
+            1,
+        ),
+        (dict(archs=((10, 0), (10, 3))), "validated on SM100, SM103, SM107 only, the ranks", 1),
         (dict(peer_access=False), "rank 0: no peer access to the GPU of rank 1", 2),
         # One rank alone reports the failure: the others read it from the collective.
         (dict(verdicts=("", "no peer access to the GPU of rank 0")), "rank 1: no peer access", 2),
@@ -914,6 +1173,127 @@ def test_prepare_declines_by_rule() -> None:
         # Another rank reaches the same verdict and leaves the line to rank 0.
         peer = prepare(rank=1, **changes)
         assert not peer.available and not peer.lines, changes
+
+
+@pytest.mark.parametrize(
+    ("imports", "peers", "reason"),
+    [
+        ({}, ("", "", ""), ""),
+        (
+            {b"h3": 1},
+            ("", "", ""),
+            "ranks span hosts but cannot map each other's fabric memory: rank 0: rank 3's handle: "
+            "cannot import the fabric handle (1)",
+        ),
+        (
+            {},
+            ("", "rank 0's handle: cannot import the fabric handle (1)", ""),
+            "ranks span hosts but cannot map each other's fabric memory: rank 2: rank 0's handle: "
+            "cannot import the fabric handle (1)",
+        ),
+    ],
+    ids=["imports", "own-import-fails", "peer-import-fails"],
+)
+def test_fabric_import_reason_declines_on_every_rank(
+    monkeypatch, imports: dict, peers: tuple, reason: str
+) -> None:
+    """Rank 0 of two hosts imports and releases the handles of the other host's ranks only, and
+    keeps its own block allocated until every rank's verdict is gathered. A failed import on any
+    rank declines on every rank before a rendezvous could strand the others."""
+    hosts = ["a", "a", "b", "b"]
+    exchange = UlyssesPeerWrite.__new__(UlyssesPeerWrite)
+    exchange.size, exchange.rank, exchange.group = 4, 0, Group()
+    exchange.device = torch.device("cuda", 0)
+    blocks: list[weakref.ref] = []
+    calls: list[object] = []
+
+    def empty(size, dtype, device):
+        block = torch.empty(size, dtype=dtype)
+        blocks.append(weakref.ref(block))
+        return block
+
+    driver = SimpleNamespace(
+        CUmemAllocationHandleType=SimpleNamespace(CU_MEM_HANDLE_TYPE_FABRIC="fabric"),
+        cuMemRetainAllocationHandle=lambda pointer: (0, "own"),
+        cuMemExportToShareableHandle=lambda handle, kind, flags: (0, b"h0"),
+        cuMemImportFromShareableHandle=lambda handle, kind: (
+            calls.append(("import", bytes(handle))) or (imports.get(bytes(handle), 0), "imported")
+        ),
+        cuMemRelease=lambda handle: calls.append(("release", handle)) or (0,),
+    )
+    gathers: list[object] = []
+
+    def gather(out, mine, group):
+        gathers.append(mine)
+        if len(gathers) == 1:
+            out[:] = [mine, b"h1", b"h2", b"h3"]
+        else:
+            assert blocks[0]() is not None, "the block outlives every peer's import"
+            out[:] = [mine, *peers]
+
+    monkeypatch.setattr(peer_write_module, "cu", driver)
+    monkeypatch.setattr(peer_write_module, "_symm_mem", lambda: SimpleNamespace(empty=empty))
+    monkeypatch.setattr(dist, "all_gather_object", gather)
+    assert exchange._fabric_import_reason(hosts) == reason
+    assert gathers[0] == b"h0" and len(gathers) == 2
+    imported = [call for call in calls if call[0] == "import"]
+    assert imported == [("import", b"h2"), ("import", b"h3")][: len(imported)]
+    assert ("import", b"h1") not in calls
+    assert calls.count(("release", "own")) == 1
+    assert calls.count(("release", "imported")) == len(imported) - len(imports)
+    assert blocks[0]() is None
+
+
+def test_peer_atomics_message_names_the_group_rank(monkeypatch) -> None:
+    """On a group that spans hosts, this host's members keep their group ranks in the message."""
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 4)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda i: SimpleNamespace(uuid=f"GPU-{i}")
+    )
+    # Only the GPU at local index 2 lacks native atomics.
+    monkeypatch.setattr(
+        cudart, "cudaDeviceGetP2PAttribute", lambda attr, src, dst: (0, int(dst != 2))
+    )
+    local = [f"GPU-{i}" for i in range(4)]
+    assert _peer_atomics_error(local) == "native peer atomics unavailable to rank 2"
+    assert _peer_atomics_error(local, [4, 5, 6, 7]) == "native peer atomics unavailable to rank 6"
+    assert _peer_atomics_error(local[:2], [4, 5]) == ""
+
+
+def test_ce_output_keeps_the_store_kernel_for_a_group_on_several_hosts(monkeypatch) -> None:
+    """A group that spans hosts returns the whole output with the store kernel: no run has shown
+    copy-engine copies reaching the peers' mappings on other hosts."""
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
+        ulysses_peer_write_attention as module,
+    )
+
+    layer = module.H3UlyssesPeerWriteAttention.__new__(module.H3UlyssesPeerWriteAttention)
+    layer.peer_write = SimpleNamespace(spans_hosts=True)
+    layer.inner = Mock(num_heads=2, head_dim=8)
+    layer.inner.forward.return_value = torch.zeros(1, 4, 2, 8)
+    layer.group = object()
+    layer._ce_output_declines = {}
+    declines = []
+    monkeypatch.setattr(module, "_log_decline", lambda group, keeps, why: declines.append(why))
+    monkeypatch.setattr(module, "ulysses_peer_write_output", lambda exchange, out: ("stored", out))
+    q = k = v = torch.zeros(1, 4, 2, 8)
+
+    stored, out = layer._peer_write_attend_ce_output(q, k, v, {})
+    assert stored == "stored" and out.shape == (1, 4, 2, 8)
+    layer.inner.last_head_apart_decline.assert_not_called()
+    layer.inner.forward_last_head_apart.assert_not_called()
+    assert declines == [module._CE_OUTPUT_SPANS_HOSTS]
+
+
+def test_ce_output_skip_asks_for_cuda_before_the_gpu(monkeypatch) -> None:
+    """Without a CUDA GPU the copy-engine cases skip before they query a device."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", Mock(side_effect=AssertionError("queried a GPU"))
+    )
+    with pytest.raises(pytest.skip.Exception, match="needs a CUDA GPU"):
+        skip_without_ce_output()
 
 
 def test_every_admitted_group_size_runs_on_real_ranks_in_ci() -> None:
@@ -951,11 +1331,16 @@ def test_h3_pipeline_prepares_the_exchanges_after_load() -> None:
     pipeline.post_load_weights()
     assert pipeline.attention_runtime.find_resource(H3UlyssesPeerWriteExchanges) is None
 
+    pipeline.transformer.config.num_attention_heads = 48
+    pipeline.transformer.config.attention_head_dim = 128
     exchange = Mock(spec=UlyssesPeerWrite)
     resource = pipeline.attention_runtime.get_resource(H3UlyssesPeerWriteExchanges)
     resource.exchanges["group"] = exchange
     pipeline.post_load_weights()
     exchange.prepare.assert_called_once_with()
+    exchange.reserve_cross_host.assert_called_once()
+    rows, heads, dim = exchange.reserve_cross_host.call_args.args
+    assert rows > 0 and (heads, dim) == (48, 128)
     exchange.release.assert_not_called()
     pipeline._release_attention_runtimes()
     exchange.release.assert_called_once_with()

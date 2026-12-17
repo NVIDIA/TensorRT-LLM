@@ -137,6 +137,33 @@ CONTRACTS = (
         ),
     ),
     Contract(
+        name="openai_protocol imports no handler module",
+        importers=("tensorrt_llm.serve.openai_protocol",),
+        forbidden=(
+            "tensorrt_llm.serve.openai_server",
+            "tensorrt_llm.serve.openai_disagg_server",
+            "tensorrt_llm.serve.openai_disagg_service",
+            "tensorrt_llm.serve.openai_service",
+            "tensorrt_llm.serve.coordinator_server",
+            "tensorrt_llm.serve.openai_video_routes",
+            "tensorrt_llm.serve.responses_utils",
+            "tensorrt_llm.serve.postprocess_handlers",
+            "tensorrt_llm.serve.harmony_adapter",
+            "tensorrt_llm.serve.anthropic_adapter",
+            "tensorrt_llm.serve.anthropic_batches",
+            "tensorrt_llm.serve.api",
+            "tensorrt_llm.serve.app",
+            "tensorrt_llm.serve.disagg",
+        ),
+        include_type_checking=True,
+        fix=(
+            "serve/openai_protocol/ holds request and response models and the helpers that turn "
+            "them into engine parameters; servers, handlers and routers import it, never the "
+            "reverse. Move the code that needs the handler module out of the "
+            "protocol package, or have the caller pass the value in."
+        ),
+    ),
+    Contract(
         name="serve/_base depends on no server or endpoint module",
         importers=("tensorrt_llm.serve._base",),
         forbidden=(

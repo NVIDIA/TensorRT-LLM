@@ -200,8 +200,8 @@ def test_create_kv_cache_swa_endpoint_priority(
         assert kwargs["custom_priority_callback"](255, AttnLifeCycle(4096, 0)) == 70
 
 
-@pytest.mark.parametrize("rewind", [0, 1024])
-def test_create_kv_cache_forwards_custom_priority_callback(rewind: int) -> None:
+@pytest.mark.parametrize(("is_dummy", "rewind"), [(False, 0), (False, 1024), (True, 1024)])
+def test_create_kv_cache_forwards_custom_priority_callback(is_dummy: bool, rewind: int) -> None:
     """A caller's priority callback (a subclass's _context_priority_callback) reaches the backend.
 
     With SWA endpoint priorities on, attention pages keep them and every other
@@ -229,13 +229,15 @@ def test_create_kv_cache_forwards_custom_priority_callback(rewind: int) -> None:
         0,
         None,
         None,
-        is_dummy=False,
+        is_dummy=is_dummy,
         expected_prompt_length=8192,
         custom_priority_callback=callback,
     )
 
     kwargs = manager.impl.create_kv_cache.call_args.kwargs
-    if rewind == 0:
+    if is_dummy:
+        assert "custom_priority_callback" not in kwargs
+    elif rewind == 0:
         assert kwargs["custom_priority_callback"] is callback
     else:
         priority = kwargs["custom_priority_callback"]
@@ -1863,13 +1865,15 @@ def test_one_model_prompt_lookahead_configures_reuse_backoff(
     [
         (False, False, False, False, 1, 1, [6]),
         (True, False, False, False, 1, TOKENS_PER_BLOCK, [6]),
-        # `drops_reuse_match_backoff` cannot disable the runtime backoff.
-        (True, True, False, False, 1, TOKENS_PER_BLOCK, [6]),
+        # A dropped backoff has no rewind, so the SWA window is not widened; the match
+        # still aligns to whole blocks, since trimming it to an SWA layer's pages can end
+        # it mid-block.
+        (True, True, False, False, 0, TOKENS_PER_BLOCK, [5]),
         (True, True, True, False, 1, 1, [6]),
         # A paired draft pool keeps its backoff but aligns with the target.
         (True, True, False, True, 1, TOKENS_PER_BLOCK, [6]),
     ],
-    ids=["no_declaration", "align", "legacy_override_ignored", "capacity_only", "joint_draft"],
+    ids=["no_declaration", "align", "drop", "capacity_only", "joint_draft"],
 )
 @pytest.mark.parametrize(
     "spec_config",
@@ -1905,6 +1909,7 @@ def test_kv_connector_reuse_declarations_shape_the_core_match(
         capacity_only=capacity_only,
         requires_block_aligned_reuse=requires and not capacity_only,
         drops_reuse_match_backoff=drops and not capacity_only,
+        requires_completion_reservation=False,
         reports_failed_loads=False,
     )
     manager, _ = _make_manager_for_cache_tier_test(
@@ -2889,6 +2894,7 @@ def test_record_branch_snapshot_point(
     request.expect_snapshot_points = points
     kv_cache = Mock(num_committed_tokens=0)
     kv_cache._get_num_reusable_tokens_before_pruning.return_value = 512
+    kv_cache._get_num_reusable_tokens_before_hybrid_pruning.return_value = 512
 
     manager._record_branch_snapshot_point(
         request,
@@ -6495,6 +6501,7 @@ def _native_config_with_sparse_arena(
     kv_cache_config: KvCacheConfig | None = None,
     host_history_budget: int = 0,
     host_pinnable_bytes: float = float("inf"),
+    kv_connector_manager: object | None = None,
 ) -> KVCacheManagerConfig:
     """Construct a manager that reserves ``arena_bytes`` for its arena and
     ``batch_buffer_bytes`` for its offload buffers, and plans
@@ -6620,6 +6627,7 @@ def _native_config_with_sparse_arena(
             execution_stream=Mock(),
             is_disagg=True,
             sparse_kv_offload_config=sparse_kv_offload_config,
+            kv_connector_manager=kv_connector_manager,
         )
     # A lease follows Batch membership, so the arena is sized by the rows rather than by
     # the 5 indices the mapper can hand out -- disagg doubling and padding included.
@@ -6784,6 +6792,30 @@ def test_automatic_host_tier_gets_what_offload_leaves(monkeypatch) -> None:
     assert isinstance(host_tier, HostCacheTierConfig)
     assert host_tier.quota == int((10 << 20) * 0.8)
     assert not any("cache tier" in c.args[0] for c in warning.call_args_list)
+
+
+@pytest.mark.cpu_only
+def test_automatic_host_tier_leaves_what_the_connector_pins(monkeypatch) -> None:
+    """Two ranks share 136 MiB; each connector pins 64 MiB once the manager is built."""
+    monkeypatch.setattr(
+        kv_cache_v2_module,
+        "get_host_memory_limits",
+        (lambda mapping: HostMemoryLimits(2, float(2 * ((64 << 20) + (4 << 20))), float("inf"))),
+    )
+    connector = SimpleNamespace(
+        capacity_only=False,
+        accepts_cache_tiers_below_gpu=True,
+        requires_block_aligned_reuse=False,
+        requires_completion_reservation=False,
+        pinned_host_bytes=64 << 20,
+    )
+
+    config = _native_config_with_sparse_arena(
+        arena_bytes=0, budget=16 << 20, kv_connector_manager=connector
+    )
+
+    _, host_tier = config.cache_tiers
+    assert host_tier.quota == int((4 << 20) * kv_cache_v2_module.AUTO_HOST_MEMORY_SHARE)
 
 
 @pytest.mark.cpu_only
@@ -10024,3 +10056,63 @@ class TestVetoedContextChunk:
         assert cache.capacity == cache.history_length == long_turn.context_current_position
         for request in (long_turn, short_turn):
             manager.free_resources(request)
+
+
+# Ranks 1 through 5 have the same history and active state for these lengths.
+@pytest.mark.parametrize("rank", [0, 1, 6, 7])
+def test_helix_generation_dummy_cache_covers_speculative_positions(
+    monkeypatch: pytest.MonkeyPatch, rank: int
+) -> None:
+    """Every warmup token addresses history backed by the global cache ledger."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    dist = SimpleNamespace(allreduce=lambda value, op: value, local_world_size=1)
+    monkeypatch.setattr(Distributed, "get", lambda mapping: dist)
+    cp_size, page_size, draft_len = 8, 64, 7
+    token_counts = [8, 64, 385, 513]
+    manager = KVCacheManagerV2(
+        KvCacheConfig(enable_block_reuse=False, max_gpu_total_bytes=4 << 20),
+        CacheType.SELFKONLY,
+        num_layers=1,
+        num_kv_heads=1,
+        head_dim=576,
+        tokens_per_block=page_size,
+        max_seq_len=1024,
+        max_batch_size=len(token_counts),
+        max_num_tokens=len(token_counts) * (draft_len + 1),
+        mapping=Mapping(
+            world_size=cp_size,
+            cp_size=cp_size,
+            tp_size=1,
+            rank=rank,
+            cp_config={"cp_type": "HELIX"},
+        ),
+        dtype=DataType.FP8,
+    )
+    requests = None
+    try:
+        requests = manager.add_dummy_requests(
+            list(range(len(token_counts))),
+            token_nums=token_counts,
+            is_gen=True,
+            max_num_draft_tokens=draft_len,
+        )
+        assert requests is not None
+        for request, token_count in zip(requests, token_counts):
+            generated_len = request.max_beam_num_tokens - request.py_prompt_len
+            base = request.total_input_len_cp + generated_len - 1
+            assert base == token_count - 1
+            assert generated_len == 1
+            local_history = sum(
+                (position // page_size) % cp_size == rank for position in range(base)
+            )
+            assert request.py_prompt_len == local_history
+            active = (base // page_size) % cp_size == rank
+            assert request.py_helix_is_inactive_rank == (not active)
+            assert request.seqlen_this_rank_cp == local_history + int(active)
+            cache = manager.kv_cache_map[request.py_request_id]
+            assert cache.capacity >= base + draft_len + 1
+    finally:
+        for request in requests or []:
+            manager.free_resources(request)
+        manager.shutdown()

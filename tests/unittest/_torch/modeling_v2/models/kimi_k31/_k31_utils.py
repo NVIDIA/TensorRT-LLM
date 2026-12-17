@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Shared helpers of the Kimi K3.1 family tests: skip markers, the deterministic sample of an entry's certified
-cells, and the MPI-pool helpers.
+"""Shared Kimi K3.1 fixtures, skip markers, deterministic sampling and MPI helpers.
 
 An SM version is the CUDA device's compute capability as ``major * 10 + minor``: 107 is sm_107
 (VR200), 103 is sm_103 (GB300). A builder reads the device when it is called, that is when the
@@ -33,15 +32,114 @@ next one) waits on a rank that never joins. Collecting the results through ``one
 ``run_per_rank`` does) turns that into an immediate failure that names the ranks the pool ran.
 """
 
+import os
 import sys
 import types
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 
 import pytest
 import torch
 
 __extra_import_path__ = ["../.."]
 from _validating import ULP  # noqa: E402 — needs the path declared above
+
+
+@pytest.fixture(scope="module", name="tp_simulation")
+def tp_simulation_fixture():
+    """Bound the lifetime of CUDA workers even when a rank stalls inside a driver call."""
+    import importlib
+    import multiprocessing
+
+    with multiprocessing.get_context("spawn").Pool(
+        1, initializer=importlib.import_module, initargs=("test_common.magic_import",)
+    ) as pool:
+
+        def run(fn, arg):
+            try:
+                pool.apply_async(fn, (arg,)).get(timeout=180)
+            except multiprocessing.TimeoutError:
+                pool.terminate()
+                pool.join()
+                pytest.fail(f"{fn.__name__} timed out")
+
+        yield run
+
+
+@pytest.fixture(autouse=True)
+def isolate_pp_hooks(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    from tensorrt_llm._torch.disaggregation.native.peer import PeerRegistrar
+    from tensorrt_llm._torch.disaggregation.orchestration.coordinator import (
+        DisaggTransferCoordinator,
+    )
+    from tensorrt_llm._torch.disaggregation.orchestration.pp_termination import (
+        DisaggPPTerminationHandler,
+    )
+    from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.ops.common import (
+        pp_runtime,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import (
+        K31ConversationPrefixADPRouter,
+    )
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import DecoderInputPreparer
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm._torch.pyexecutor.request_utils import RequestBroadcaster
+    from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import ADPRouter, KVCacheAwareADPRouter
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import SerializableSchedulerOutput
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+    from tensorrt_llm._torch.pyexecutor.seq_slot_manager import SeqSlotManager
+
+    owners = (
+        PeerRegistrar,
+        DisaggTransferCoordinator,
+        DisaggPPTerminationHandler,
+        KvCacheTransceiverV2,
+        K31ConversationPrefixADPRouter,
+        DecoderInputPreparer,
+        KVCacheManagerV2,
+        PyExecutor,
+        RequestBroadcaster,
+        ADPRouter,
+        KVCacheAwareADPRouter,
+        SerializableSchedulerOutput,
+        KVCacheV2Scheduler,
+        SeqSlotManager,
+    )
+    monkeypatch.setenv("TRTLLM_K31_PP_PIPELINE_OVERLAP", "1")
+    # Preserve descriptors, including classmethods and any wrappers installed before the test.
+    methods = {owner: dict(vars(owner)) for owner in owners}
+    config = pp_runtime._PP_RUNTIME_CFG.copy()
+    defaults = (
+        "TRTLLM_PP_MULTI_STREAM_SAMPLE",
+        "TLLM_PP_ASYNC_BROADCAST_SAMPLE_STATE",
+        "TLLM_PP_MPI_PROGRESS_INTERVAL_US",
+        "TLLM_PP_MPI_PROGRESS_POLL_MS",
+        "TRTLLM_MLA_Q_QUANT_GRID_USE_Q_LEN",
+    )
+    old = {k: os.environ.get(k) for k in defaults}
+    try:
+        yield
+    finally:
+        for owner, before in methods.items():
+            for name, value in list(vars(owner).items()):
+                if name in before and value is before[name]:
+                    continue
+                if (
+                    name.startswith("_k31_")
+                    or getattr(value, "__module__", None) == pp_runtime.__name__
+                ):
+                    if name in before:
+                        setattr(owner, name, before[name])
+                    else:
+                        delattr(owner, name)
+        pp_runtime._PP_RUNTIME_CFG.clear()
+        pp_runtime._PP_RUNTIME_CFG.update(config)
+        for key, setting in old.items():
+            if setting is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = setting
 
 
 def _sm_version() -> int | None:
