@@ -35,9 +35,10 @@ lookahead runs past the prompt is neither offered nor saved.
 
 With `async_load`, every hit is offered asynchronously: the runtime parks the
 request outside the batch, and the transfer is computed from the request's full
-page lists when its allocation is reported, then handed to the workers in the
-same iteration's metadata, which they bind after the KV cache manager's
-allocation fence.
+page lists when its allocation is reported, then handed to the workers once,
+either directly when the runtime parks requests at admission or in the same
+iteration's metadata. Workers bind it after the KV cache manager's allocation
+fence.
 """
 
 from collections import OrderedDict
@@ -243,9 +244,10 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         # Chunk-tail blocks those saves left out; see `_saves_for`. Committed
         # with them, so a pass that never ran excludes nothing.
         self._unconfirmed_unsafe: Dict[int, Set[int]] = {}
-        # Asynchronous offers park the request. Their transfers travel in the
-        # next metadata, which every worker binds after the KV cache manager has
-        # published the allocation fence for the batch. Under tensor parallelism
+        # Asynchronous offers park the request. Their transfers reach the
+        # workers once, through `dispatch_async_loads` at admission or in the
+        # next metadata, and every worker binds them after the KV cache manager
+        # has published the allocation fence for the batch. Under tensor parallelism
         # this adapter exists on rank 0 only and every rank loads its own shard;
         # under attention DP each owner loads its own pages.
         self._async_load = self._config.async_load and self._config.role.loads

@@ -1990,6 +1990,8 @@ _DONOR_LATE_AUTO = {
         ({"startup_size_per_node": "64GiB", "master_timeout": -1}, False),
         ({"startup_size_per_node": "64GiB", "local_buffer_size": 0}, False),
         ({"startup_size_per_node": -1}, False),
+        ({"hbm_lend_size_per_gpu": "16GiB"}, True),
+        ({"hbm_lend_size_per_gpu": -1}, False),
         (
             {"late_size_per_node": "auto", "late_auto": {**_DONOR_LATE_AUTO, "granularity": 0}},
             False,

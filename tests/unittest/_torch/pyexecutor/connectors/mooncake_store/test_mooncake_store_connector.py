@@ -5736,6 +5736,21 @@ def test_store_transport_must_agree_across_ranks(monkeypatch):
     )
     with pytest.raises(ValueError, match="rank 1: half-switched"):
         worker_module._agreed_store_transport(resolve("rdma"), 0, 2)
+    # The failing rank itself still joins before it raises (an environment
+    # latch refusal is a RuntimeError).
+    gathered = []
+    monkeypatch.setattr(
+        worker_module, "mpi_allgather", lambda answer: gathered.append(answer) or [answer]
+    )
+
+    def latch_refused(rank):
+        raise RuntimeError("latched")
+
+    with pytest.raises(RuntimeError, match="latched"):
+        worker_module._agreed_store_transport(
+            SimpleNamespace(with_store_transport=latch_refused), 0, 2
+        )
+    assert gathered == [(None, "latched")]
 
 
 @contextlib.contextmanager

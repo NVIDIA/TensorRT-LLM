@@ -359,7 +359,7 @@ def _agreed_store_transport(
     resolved, error = None, None
     try:
         resolved = config.with_store_transport(rank)
-    except ValueError as exc:
+    except (ValueError, RuntimeError) as exc:
         error = exc
     if world_size <= 1:
         if error is not None:
