@@ -6237,7 +6237,7 @@
         },
         "disagg_gen_prealloc_tokens": {
           "default": 0,
-          "description": "Extra KV cache tokens preallocated on disaggregated generation admission (default 0 disables preallocation). Consumed as credit across early decode steps, returning speculative rewind tokens to credit instead of shrinking preallocated blocks, and falls back to the base target under tight GPU memory. Only used by KV cache manager v2 (non-draft, without block reuse, helix CP, sparse KV offload, or history-managing KV compression); ignored with a warning on unsupported generation worker configurations.",
+          "description": "Extra KV cache tokens preallocated on disaggregated generation admission (default 0 disables preallocation). Consumed as credit across early decode steps, returning speculative rewind tokens to credit instead of shrinking preallocated blocks, and falls back to the base target under tight GPU memory. Only used by KV cache manager v2 (non-draft, without block reuse, pipeline parallelism, helix CP, sparse KV offload, history-managing KV compression, or a custom gen-init admission gate); ignored with a warning on unsupported generation worker configurations.",
           "minimum": 0,
           "status": "prototype",
           "title": "Disagg Gen Prealloc Tokens",

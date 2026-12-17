@@ -7922,12 +7922,16 @@ class KVCacheManagerV2(BaseResourceManager):
             return "is_draft=True"
         if self.enable_block_reuse:
             return "enable_block_reuse=True"
+        if getattr(self.mapping, "pp_size", 1) > 1:
+            return f"pipeline parallelism enabled (pp_size={self.mapping.pp_size})"
         if self._has_cp_helix:
             return "helix context parallelism enabled"
         if self._sparse_kv_offload is not None:
             return "sparse KV offload enabled"
         if self.kv_compression_manages_history:
             return "kv_compression_manages_history=True"
+        if type(self).prepare_disagg_gen_init is not KVCacheManagerV2.prepare_disagg_gen_init:
+            return f"{type(self).__name__} overrides prepare_disagg_gen_init"
         return None
 
     def _get_disagg_prealloc_tokens(self) -> int:
@@ -9872,7 +9876,10 @@ class KVCacheManagerV2(BaseResourceManager):
                         )
                 extra_tokens = 0
             else:
-                extra_tokens = min(extra_tokens, max(0, req.max_new_tokens))
+                # Prefill produces the first output token. The last output token ends
+                # the request without another forward, leaving at most
+                # max_new_tokens - 1 generation writes.
+                extra_tokens = min(extra_tokens, max(0, req.max_new_tokens - 1))
             if extra_tokens > 0:
                 max_cap = (
                     self._lazy_max_cap

@@ -7697,9 +7697,10 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         "across early decode steps, returning speculative rewind tokens to "
         "credit instead of shrinking preallocated blocks, and falls back to "
         "the base target under tight GPU memory. Only used by KV cache "
-        "manager v2 (non-draft, without block reuse, helix CP, sparse KV "
-        "offload, or history-managing KV compression); ignored with a warning "
-        "on unsupported generation worker configurations.")
+        "manager v2 (non-draft, without block reuse, pipeline parallelism, "
+        "helix CP, sparse KV offload, history-managing KV compression, or a "
+        "custom gen-init admission gate); ignored with a warning on "
+        "unsupported generation worker configurations.")
 
     enable_kv_pool_rebalance: bool = Field(
         default=False,
