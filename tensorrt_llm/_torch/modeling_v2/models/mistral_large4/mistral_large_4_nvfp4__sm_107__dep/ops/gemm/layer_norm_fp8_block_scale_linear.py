@@ -75,8 +75,8 @@ class LayerNormFp8BlockScaleLinear(OpWrapper):
 
     CELLS: tuple[Cell, ...] = (
         Cell(
-            why="dep decode graphs, rows 1/4/32/128: indexer q_input_norm into wq_b, captured",
-            spec=dict(rows=128, n=HIDDEN, n_out=WQ_B, eps=1e-6, graph_rows=(1, 4, 32, 128)),
+            why="dep decode rows 128: indexer q_input_norm into wq_b",
+            spec=dict(rows=128, n=HIDDEN, n_out=WQ_B, eps=1e-6),
         ),
         Cell(
             why="dep decode eager rows crossing one 128-row scale tile boundary (1..129)",

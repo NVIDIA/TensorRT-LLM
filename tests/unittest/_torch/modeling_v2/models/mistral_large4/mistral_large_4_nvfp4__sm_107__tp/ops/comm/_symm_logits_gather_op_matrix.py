@@ -139,7 +139,9 @@ def _run_one_rank(mpi: bool) -> int:
     build_workspace = symm_logits_gather.build_workspace
     _lamport.ensure_process_group(rank, world)
     assert dist.is_initialized() and dist.get_world_size() == world
-    for shard in sorted({cell.spec["shard"] for cell in _mine()}):
+    mine = _mine()
+    assert mine, f"SymmLogitsGatherSoftcap.CELLS has no entries for world={WORLD}"
+    for shard in sorted({cell.spec["shard"] for cell in mine}):
         WORKSPACES[shard] = build_workspace(ROWS, shard, rank, world)
     torch.cuda.synchronize()
 

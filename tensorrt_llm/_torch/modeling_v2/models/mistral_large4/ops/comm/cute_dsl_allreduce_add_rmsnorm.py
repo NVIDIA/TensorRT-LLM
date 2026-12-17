@@ -428,6 +428,10 @@ class CuteDslAllreduceAddRmsnormNvfp4(OpWrapper):
             spec=dict(_ML4_32_TEP8, rows=16, graph=True),
         ),
         Cell(
+            why="world=16 decode batch 4 (captured): parallel-wave peer polling with NVFP4 output",
+            spec=dict(_ML4_32_TP16, rows=4, graph=True),
+        ),
+        Cell(
             why="world=4 >ONE_SHOT_ROWS (4096 rows): two-shot AR+RMSNorm + fp4_quantize fallback",
             spec=dict(_ML4_32, rows=4096),
         ),
@@ -529,6 +533,10 @@ class CuteDslAllreduceAdd2Rmsnorm(OpWrapper):
         Cell(
             why="world=8 decode batch 16 (captured): parallel-wave peer polling over two inputs",
             spec=dict(_ML4_32_TEP8, rows=16, graph=True),
+        ),
+        Cell(
+            why="world=16 decode batch 4 (captured): parallel-wave peer polling over two inputs",
+            spec=dict(_ML4_32_TP16, rows=4, graph=True),
         ),
         Cell(
             why="world=4 >ONE_SHOT_ROWS (4096 rows): add + two-shot AR+RMSNorm fallback",

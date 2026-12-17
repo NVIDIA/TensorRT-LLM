@@ -543,6 +543,20 @@ if _dsl_user_op is not None:
             )
         )
 
+    @_dsl_user_op
+    def _fence_acq_rel_sys(*, loc=None, ip=None):
+        """System-scope acquire-release memory fence."""
+        _llvm.inline_asm(
+            None,
+            [],
+            "fence.acq_rel.sys;",
+            "~{memory}",
+            has_side_effects=True,
+            asm_dialect=0,
+            loc=loc,
+            ip=ip,
+        )
+
 else:  # pragma: no cover - older DSL packages
 
     def _multimem_st_v4_b32(*args, **kwargs):
@@ -577,6 +591,9 @@ else:  # pragma: no cover - older DSL packages
 
     def _add_bf16x2_word_to_u32(*args, **kwargs):
         raise RuntimeError("packed bf16x2 add requires cutlass._mlir.dialects.llvm")
+
+    def _fence_acq_rel_sys(*args, **kwargs):
+        raise RuntimeError("system fence requires cutlass._mlir.dialects.llvm")
 
 
 @cute.jit
@@ -1725,6 +1742,8 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
                         evict_policy,
                     )
                 clear_vector_idx = clear_vector_idx + clear_stride
+            if clear_vectors > cutlass.Int32(0):
+                _fence_acq_rel_sys()
         else:
             clear_count_ptr = (
                 signal_state.iterator
@@ -1775,6 +1794,12 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
                                 is_volatile=True,
                             )
                 clear_vector_idx = clear_vector_idx + clear_stride
+            if clear_vectors > cutlass.Int32(0):
+                _fence_acq_rel_sys()
+        # Synchronize the CTA so all threads finish reading signal_state and
+        # clearing clear_slot before any warp publishes ping_slot or advances
+        # the shared device signal state.
+        prims.barrier_cta_sync(0)
 
     if IKET_PHASES:
         cute.experimental.iket.range_pop()
@@ -2818,6 +2843,8 @@ def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row_ke
                         evict_policy,
                     )
                 clear_vector_idx = clear_vector_idx + clear_stride
+            if clear_vectors > cutlass.Int32(0):
+                _fence_acq_rel_sys()
         else:
             clear_count_ptr = (
                 signal_state.iterator
@@ -2868,6 +2895,12 @@ def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row_ke
                                 is_volatile=True,
                             )
                 clear_vector_idx = clear_vector_idx + clear_stride
+            if clear_vectors > cutlass.Int32(0):
+                _fence_acq_rel_sys()
+        # Synchronize the CTA so all threads finish reading signal_state and
+        # clearing clear_slot before any warp publishes ping_slot or advances
+        # the shared device signal state.
+        prims.barrier_cta_sync(0)
 
     if IKET_PHASES:
         cute.experimental.iket.range_pop()
@@ -4204,7 +4237,23 @@ def _tp_allreduce_residual_rms_norm_twoshot_nvls_kernel(
         cutlass.Int64(ping_slot) * cutlass.Int64(_TWOSHOT_FLAG_REGIONS) * num_flag_blocks_i64
     )
     active_vectors_i32 = (m_rows * cutlass.Int32(N)) // cutlass.Int32(_BF16_VEC_SIZE)
+    clear_vectors = cutlass.Int32(0)
     if USE_DEVICE_SIGNAL_STATE:
+        if cutlass.const_expr(_TWOSHOT_DEBUG_PHASE != 3):
+            clear_count_ptr = (
+                signal_state.iterator
+                + cutlass.Int64(_SIGNAL_SLOT_COUNTS_INDEX)
+                + cutlass.Int64(clear_slot)
+            ).llvm_ptr
+            clear_vectors = cute.arch.load(
+                clear_count_ptr,
+                cutlass.Int32,
+                sem="acquire",
+                scope="gpu",
+            )
+        # Ensure every thread finishes reading signal_state before thread 0
+        # advances the shared slot counter and state_signal_ptr.
+        prims.barrier_cta_sync(0)
         if tidx == 0:
             _advance_signal_if_last_cta(
                 state_counter_ptr,
@@ -4221,8 +4270,10 @@ def _tp_allreduce_residual_rms_norm_twoshot_nvls_kernel(
             if tidx == 0:
                 cute.arch.griddepcontrol_launch_dependents()
 
-    # Clear the slot the next launch will use back to the sentinel, exactly as
-    # the one-shot kernels do, so a decode one-shot launch can follow.
+    # Clear the slot the next launch will use back to the sentinel, so a decode
+    # one-shot launch can follow. In split-role mode, only producer CTAs clear
+    # clear_slot and fence before staging; consumer CTAs never signal peers, so
+    # leaving clears on consumers allows a peer's next launch to race with them.
     neg_zero_vec = cutlass.Array(
         cutlass.BFloat16,
         _BF16_VEC_SIZE,
@@ -4233,35 +4284,33 @@ def _tp_allreduce_residual_rms_norm_twoshot_nvls_kernel(
         neg_zero_vec[lane] = neg_zero_bits.bitcast(cutlass.BFloat16)
     if cutlass.const_expr(_TWOSHOT_DEBUG_PHASE != 3):
         if USE_DEVICE_SIGNAL_STATE:
-            clear_count_ptr = (
-                signal_state.iterator
-                + cutlass.Int64(_SIGNAL_SLOT_COUNTS_INDEX)
-                + cutlass.Int64(clear_slot)
-            ).llvm_ptr
-            clear_vectors = cute.arch.load(
-                clear_count_ptr,
-                cutlass.Int32,
-                sem="acquire",
-                scope="gpu",
+            clear_ctas = (
+                grid_x - cutlass.Int32(_TWOSHOT_CONSUMER_CTAS)
+                if cutlass.const_expr(_TWOSHOT_CONSUMER_CTAS > 0)
+                else grid_x
             )
-            clear_vector_idx = bidx * THREADS_PER_BLOCK + tidx
-            clear_stride = grid_x * THREADS_PER_BLOCK
-            while clear_vector_idx < clear_vectors:
-                clear_vector_idx_i64 = cutlass.Int64(clear_vector_idx)
-                for source_rank in cutlass.range_constexpr(WORLD_SIZE):
-                    clear_offset = (
-                        clear_base
-                        + cutlass.Int64(source_rank) * numel_i64
-                        + clear_vector_idx_i64 * cutlass.Int64(_BF16_VEC_SIZE)
-                    )
-                    local_buffer.store(
-                        neg_zero_vec[0:_BF16_VEC_SIZE, cutlass.align(_ALIGNMENT_BYTES)],
-                        clear_offset,
-                        _BF16_VEC_SIZE,
-                        alignment=_ALIGNMENT_BYTES,
-                        is_volatile=True,
-                    )
-                clear_vector_idx = clear_vector_idx + clear_stride
+            if bidx < clear_ctas:
+                clear_vector_idx = bidx * THREADS_PER_BLOCK + tidx
+                clear_stride = clear_ctas * THREADS_PER_BLOCK
+                while clear_vector_idx < clear_vectors:
+                    clear_vector_idx_i64 = cutlass.Int64(clear_vector_idx)
+                    for source_rank in cutlass.range_constexpr(WORLD_SIZE):
+                        clear_offset = (
+                            clear_base
+                            + cutlass.Int64(source_rank) * numel_i64
+                            + clear_vector_idx_i64 * cutlass.Int64(_BF16_VEC_SIZE)
+                        )
+                        local_buffer.store(
+                            neg_zero_vec[0:_BF16_VEC_SIZE, cutlass.align(_ALIGNMENT_BYTES)],
+                            clear_offset,
+                            _BF16_VEC_SIZE,
+                            alignment=_ALIGNMENT_BYTES,
+                            is_volatile=True,
+                        )
+                    clear_vector_idx = clear_vector_idx + clear_stride
+                if clear_vectors > cutlass.Int32(0):
+                    _fence_acq_rel_sys()
+                prims.barrier_cta_sync(0)
 
     # Persistent CTAs over row-block GROUPS (group g = blocks g*WORLD_SIZE+r,
     # this rank owns block g*WORLD_SIZE+LOCAL_RANK). Each CTA walks groups bidx, bidx+grid, ...

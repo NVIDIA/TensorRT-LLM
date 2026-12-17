@@ -304,12 +304,19 @@ class MistralLarge4DSparkWorker(DSparkWorker):
         positions = compute_gen_ctx_positions(slots, self._ctx_len, width)
         fork_ev.record(main)
         aux.wait_event(fork_ev)
-        with torch.cuda.stream(aux):
-            gen_start = attn_metadata.num_ctx_tokens
-            gen_hs = captured_hs[gen_start : gen_start + num_gens * width]
-            projected = draft_model.project_target_hidden(gen_hs.reshape(-1, gen_hs.shape[-1]))
-            k_new, v_new = draft_model.precompute_context_kv(projected.to(cache_dtype), positions)
+        try:
+            with torch.cuda.stream(aux):
+                gen_start = attn_metadata.num_ctx_tokens
+                gen_hs = captured_hs[gen_start : gen_start + num_gens * width]
+                projected = draft_model.project_target_hidden(gen_hs.reshape(-1, gen_hs.shape[-1]))
+                k_new, v_new = draft_model.precompute_context_kv(
+                    projected.to(cache_dtype), positions
+                )
+                join_ev.record(aux)
+        except Exception:
             join_ev.record(aux)
+            main.wait_event(join_ev)
+            raise
         if not torch.cuda.is_current_stream_capturing():
             positions.record_stream(aux)
             for tensor in (k_new, v_new):
@@ -384,6 +391,7 @@ class MistralLarge4DSparkWorker(DSparkWorker):
             and num_contexts == 0
             and num_gens > 0
             and self.guided_decoder is None
+            and self._fused_gen_prepare_applies(spec_metadata)
         ):
             self._pending_ctx_projection = self._launch_gen_ctx_projection(
                 draft_model,

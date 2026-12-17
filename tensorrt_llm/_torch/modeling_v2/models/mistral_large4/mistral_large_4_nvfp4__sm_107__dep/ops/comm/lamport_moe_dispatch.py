@@ -89,9 +89,8 @@ class LamportMoeDispatch(OpWrapper):
         counts: Sequence[int],
         workspace: MoeCommWorkspace,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        n = codes.shape[0]
         total, widest = sum(counts), max(counts)
-        widths = (codes.shape[1] // 2, scales.numel() // n // 2, ids.shape[1] * 2, ids.shape[1])
+        widths = (codes.shape[1] // 2, codes.shape[1] // 16, ids.shape[1] * 2, ids.shape[1])
         row = triton.cdiv(sum(widths), _ROW_ALIGN) * _ROW_ALIGN
         out_codes = codes.new_empty((total, codes.shape[1]))
         out_scales = scales.new_empty((total * widths[1] * 2,))
@@ -153,12 +152,21 @@ class LamportMoeDispatch(OpWrapper):
     ) -> None:
         n = codes.shape[0]
         assert len(counts) == workspace.world <= _MAX_WORLD, (len(counts), workspace.world)
+        assert max(counts) > 0, "at least one rank must send a row"
         assert counts[workspace.rank] == n == ids.shape[0] == weights.shape[0], (
             f"counts[{workspace.rank}]={counts[workspace.rank]} must be this rank's rows ({n}); "
             "the kernel sends that many rows whatever the inputs hold"
         )
+        assert codes.shape[1] % 16 == 0, (
+            f"codes width {codes.shape[1]} must be a multiple of 16 bytes (32 NVFP4 elements)"
+        )
         assert scales.numel() == n * codes.shape[1] // 8, (
             "scales must be the linear layout, one per 16 inputs, n * hidden / 16 bytes"
+        )
+        widths = (codes.shape[1] // 2, codes.shape[1] // 16, ids.shape[1] * 2, ids.shape[1])
+        row = triton.cdiv(sum(widths), _ROW_ALIGN) * _ROW_ALIGN
+        assert row <= workspace.hidden, (
+            f"packed row width {row} exceeds workspace hidden {workspace.hidden}"
         )
         assert max(counts) <= workspace.max_rows, (
             f"{max(counts)} rows exceed the workspace's {workspace.max_rows}: the stores would "

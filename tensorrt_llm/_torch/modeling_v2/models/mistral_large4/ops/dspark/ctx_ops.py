@@ -39,7 +39,7 @@ _SPEC_OFFSETS_BLOCK = 256
 class ScatterContextLatents(OpWrapper):
     """Scatter single-latent context vectors ``[N, L, D]`` into paged drafter pools in one launch."""
 
-    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="DSpark prefill scatter crossing page boundaries (12 tokens, 3 layers, page 64)",
@@ -145,7 +145,7 @@ class ScatterContextLatents(OpWrapper):
 class ComputeGenCtxPositions(OpWrapper):
     """Compute ``(ctx_len[slots, None] + arange(width)).reshape(-1)`` in one Triton launch."""
 
-    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="DSpark B1/B3 generation context positions (width=4)",
@@ -188,15 +188,15 @@ class ComputeGenCtxPositions(OpWrapper):
 class PrepareNextNewTokens(OpWrapper):
     """Compute ``concat([accepted[i, max(num_accepted[i] - 1, 0)], next_draft[i]], dim=1)``."""
 
-    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(
-            why="DSpark B2 captured overlap token assembly (draft_len=3)",
-            spec=dict(batch_size=2, draft_len=3, graph=True),
+            why="DSpark B2 overlap token assembly (draft_len=3)",
+            spec=dict(batch_size=2, draft_len=3),
         ),
         Cell(
             why="DSpark multi-block batch exceeding BLOCK_B=128 (batch=160, draft_len=3)",
-            spec=dict(batch_size=160, draft_len=3, graph=False),
+            spec=dict(batch_size=160, draft_len=3),
         ),
     )
 
@@ -272,7 +272,7 @@ class FusedSpecOffsets(OpWrapper):
     match the fused fast path, preserving the ``RuntimeHooks.spec_offsets_op`` fallback contract.
     """
 
-    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="DSpark B4 overlap step int32 position/kv_len offsets (16 pos, 4 seqs)",

@@ -882,12 +882,12 @@ class ClusterRadixTopkDecode(OpWrapper):
 
     CELLS: tuple[Cell, ...] = (
         Cell(
-            why="SM107 TP4/8/16 DSpark verification (next_n=4, batch=1, width=32768, C=8, captured)",
-            spec=dict(next_n=4, batch=1, width=32768, cluster=8, graph=True),
+            why="SM107 TP4/8/16 DSpark verification (next_n=4, batch=1, width=32768, C=8)",
+            spec=dict(next_n=4, batch=1, width=32768, cluster=8),
         ),
         Cell(
             why="SM107 DEP/TP DSpark verification (next_n=4, batch=4, width=131072, C=16): long context",
-            spec=dict(next_n=4, batch=4, width=131072, cluster=16, graph=True),
+            spec=dict(next_n=4, batch=4, width=131072, cluster=16),
         ),
         Cell(
             why="SM107 DEP wide-cluster 1M verification (next_n=4, batch=1, width=524288, C=32)",

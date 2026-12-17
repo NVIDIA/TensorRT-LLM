@@ -156,6 +156,7 @@ class LamportMoeCombine(OpWrapper):
         workspace: MoeCommWorkspace,
     ) -> None:
         assert len(counts) == workspace.world <= _MAX_WORLD, (len(counts), workspace.world)
+        assert max(counts) > 0, "at least one rank must combine a row"
         assert partial.shape == (sum(counts), workspace.hidden), (
             f"partial {tuple(partial.shape)} must be every rank's rows, "
             f"({sum(counts)}, {workspace.hidden})"

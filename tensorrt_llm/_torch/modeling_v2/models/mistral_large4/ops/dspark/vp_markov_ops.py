@@ -72,7 +72,7 @@ def _pair_buffer_reference(
 class LocalArgmaxSoftcap(OpWrapper):
     """Per-split local shard argmax with optional exact ``cap * tanh(x / cap)`` into ``layout.buffer``."""
 
-    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="TP4 shard (51200 cols), 4 rows, softcap=30.0 (with saturation tie)",
@@ -155,7 +155,7 @@ class LocalArgmaxSoftcap(OpWrapper):
 class LocalSampleSoftcap(OpWrapper):
     """Per-split local shard greedy/Gumbel-max token draw with optional exact tanh soft-cap."""
 
-    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="TP4 shard greedy draw (temperature=0.0, softcap=30.0)",
@@ -255,7 +255,7 @@ class LocalSampleSoftcap(OpWrapper):
 class RnnMarkovReduceInput(OpWrapper):
     """Fused pair reduction + RNN-Markov joint input ``[state | emb(prev) | hidden]`` assembly."""
 
-    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="step 0 from anchor (with out-of-vocab -1 sentinel, no state)",
@@ -413,7 +413,7 @@ class RnnMarkovReduceInput(OpWrapper):
 class RnnMarkovAddLocalArgmax(OpWrapper):
     """Fused optional soft-cap + Markov bias add + per-split local argmax pair reduction."""
 
-    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="TP4 shard softcap=30.0 + bias add + local argmax (greedy, no biased_out)",

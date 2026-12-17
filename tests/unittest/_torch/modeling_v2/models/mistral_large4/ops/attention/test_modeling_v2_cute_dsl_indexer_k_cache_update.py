@@ -11,6 +11,9 @@ import torch
 
 from tensorrt_llm._torch.attention.backends.sparse.dsa.cache_manager import DSACacheManagerV2
 from tensorrt_llm._torch.attention.backends.sparse.dsa.indexer import _compute_slot_mappings
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels import (
+    _indexer_k_cache_update_kernel as _kernel,
+)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_indexer_k_cache_update import (  # noqa: E501
     NORM_EPS,
     build,
@@ -118,15 +121,28 @@ def _identity_table(positions: int, device: str | None = None) -> torch.Tensor:
 
 
 def _keys_and_norm(spec, tokens: int, g: torch.Generator):
-    """`(indexer_k, norm_weight, norm_bias)`: bf16 keys (misaligned when the spec says so)."""
+    """`(indexer_k, norm_weight, norm_bias)`: bf16 keys (misaligned or strided per spec)."""
     keys = torch.randn(tokens, HEAD_DIM, generator=g, device="cuda") * 3.0 + 0.5
-    if spec["misalign"]:
+    row_stride = spec.get("row_stride")
+    if row_stride is not None:
+        assert not spec["misalign"], "row_stride and misalign are mutually exclusive"
+        storage = torch.full(
+            (tokens, row_stride), float("nan"), dtype=torch.bfloat16, device="cuda"
+        )
+        indexer_k = storage[:, :HEAD_DIM]
+        indexer_k.copy_(keys)
+        assert indexer_k.stride() == (row_stride, 1)
+        expected_vec = (indexer_k.data_ptr() % 8 == 0) and ((row_stride * 2) % 8 == 0)
+        assert _kernel._can_vectorize_loads(indexer_k) == expected_vec
+    elif spec["misalign"]:
         storage = torch.empty(tokens * HEAD_DIM + 1, dtype=torch.bfloat16, device="cuda")
         indexer_k = storage[1:].view(tokens, HEAD_DIM)
         indexer_k.copy_(keys)
         assert indexer_k.data_ptr() % 8 != 0
+        assert not _kernel._can_vectorize_loads(indexer_k)
     else:
         indexer_k = keys.to(torch.bfloat16)
+        assert _kernel._can_vectorize_loads(indexer_k)
     norm_weight = 1.0 + 0.1 * torch.randn(HEAD_DIM, generator=g, device="cuda")
     norm_bias = 0.1 * torch.randn(HEAD_DIM, generator=g, device="cuda")
     return indexer_k, norm_weight, norm_bias

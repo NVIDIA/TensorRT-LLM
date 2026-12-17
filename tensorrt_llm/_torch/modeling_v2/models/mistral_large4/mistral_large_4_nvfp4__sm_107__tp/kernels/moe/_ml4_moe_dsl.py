@@ -2035,7 +2035,8 @@ def ml4_moe_kernel(
                     prims.mbarrier_init(x_bar.subview(1), EPI_THREADS)
         if warp == MMA_WARP:
             prims.tcgen05_alloc(tmem_ptr_i32, TMEM_COLS)
-            prims.tcgen05_relinquish_alloc_permit()
+            if cutlass.const_expr(not (LOCALITY_MODE > 0 and SHARED)):
+                prims.tcgen05_relinquish_alloc_permit()
         if warp == W_WARP:
             if cutlass.const_expr(LOCALITY_MODE == 1):
                 if is_d1:
@@ -2133,6 +2134,9 @@ def ml4_moe_kernel(
                         run_routed = cutlass.Boolean(False)
 
         if run_routed:
+            if cutlass.const_expr(LOCALITY_MODE > 0 and SHARED):
+                if warp == MMA_WARP:
+                    prims.tcgen05_relinquish_alloc_permit()
             tmem_raw = tmem_ptr_i32.load()
             base_col = tmem_raw & 0xFFFF
             base_row = tmem_raw >> 16

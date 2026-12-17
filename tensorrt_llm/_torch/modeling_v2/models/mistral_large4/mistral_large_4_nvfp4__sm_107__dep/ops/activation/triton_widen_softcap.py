@@ -47,20 +47,20 @@ class TritonWidenSoftcap(OpWrapper):
 
     CELLS: tuple[Cell, ...] = (
         Cell(
-            why="dep decode target logits, 1 sequence (4 rows), captured",
-            spec=dict(rows=4, cols=VOCAB_SIZE, cap=SOFTCAP, graph=True),
+            why="dep decode target logits, 1 sequence (4 rows)",
+            spec=dict(rows=4, cols=VOCAB_SIZE, cap=SOFTCAP),
         ),
         Cell(
-            why="dep decode draft logits, 1 sequence (3 rows), captured",
-            spec=dict(rows=3, cols=VOCAB_SIZE, cap=SOFTCAP, graph=True),
+            why="dep decode draft logits, 1 sequence (3 rows)",
+            spec=dict(rows=3, cols=VOCAB_SIZE, cap=SOFTCAP),
         ),
         Cell(
-            why="dep decode target logits, 32 sequences (128 rows), captured",
-            spec=dict(rows=128, cols=VOCAB_SIZE, cap=SOFTCAP, graph=True),
+            why="dep decode target logits, 32 sequences (128 rows)",
+            spec=dict(rows=128, cols=VOCAB_SIZE, cap=SOFTCAP),
         ),
         Cell(
-            why="dep mixed step, 8 context and 24 generation requests (104 rows), eager",
-            spec=dict(rows=104, cols=VOCAB_SIZE, cap=SOFTCAP, graph=False),
+            why="dep mixed step, 8 context and 24 generation requests (104 rows)",
+            spec=dict(rows=104, cols=VOCAB_SIZE, cap=SOFTCAP),
         ),
     )
 

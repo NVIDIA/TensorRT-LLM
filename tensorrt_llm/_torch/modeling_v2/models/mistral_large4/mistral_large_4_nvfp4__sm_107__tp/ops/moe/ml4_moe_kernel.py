@@ -1417,6 +1417,14 @@ class Ml4MoeEngine(OpWrapper):
     ARCHS = frozenset({Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(
+            why="ML4 SM107 TP4 (I=1536), M=1, locality=none",
+            spec=dict(tokens=1, inter=1536, locality_mode="none"),
+        ),
+        Cell(
+            why="ML4 SM107 TP4 (I=1536), M=4, locality=n_split (DSpark B1 TP4 uGPU path)",
+            spec=dict(tokens=4, inter=1536, locality_mode="n_split"),
+        ),
+        Cell(
             why="ML4 SM107 TP8 (I=768), M=1, locality=none",
             spec=dict(tokens=1, inter=768, locality_mode="none"),
         ),

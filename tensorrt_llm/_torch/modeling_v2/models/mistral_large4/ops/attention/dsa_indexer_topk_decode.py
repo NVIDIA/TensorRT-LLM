@@ -135,7 +135,7 @@ class DsaIndexerTopkDecode(OpWrapper):
     3. :data:`indexer_topk_decode` for all remaining decode/verify shapes.
     """
 
-    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="SM107 DSpark verify cluster radix path (next_n=4, batch=1, width=32768)",

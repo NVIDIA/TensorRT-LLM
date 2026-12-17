@@ -156,16 +156,22 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     aux_i = torch.empty((rows, 10, TOP_K), dtype=torch.int32, device="cuda")
     aux_l = torch.empty((rows, 10, TOP_K), dtype=torch.float32, device="cuda")
     edges = [next_n, 2048, 2049, min(32769, width), width - 1, width]
-    lengths = [edges[b % len(edges)] for b in range(batch)]
-    lens = torch.tensor(lengths, dtype=torch.int32, device="cuda")
     kind = spec.get("scores", "ordinary")
-    _fill_scores(logits, lengths, next_n, cell.seed_base(), kind)
-
     certifying(cluster_radix_topk_decode)
-    got = cluster_radix_topk_decode(logits, lens, output, aux_i, aux_l, compiled=compiled)
-    assert got is output
-    ref = cluster_radix_topk_decode.reference(logits, lens, output, aux_i, aux_l, compiled=compiled)
-    _check_against_reference(logits, lengths, output, ref, next_n)
+    if batch == 1:
+        length_sweeps = [[edge] for edge in (next_n, 2049, width - 1, width)]
+    else:
+        length_sweeps = [[edges[b % len(edges)] for b in range(batch)]]
+    for sweep_idx, lengths in enumerate(length_sweeps):
+        lens = torch.tensor(lengths, dtype=torch.int32, device="cuda")
+        output.fill_(-7)
+        _fill_scores(logits, lengths, next_n, cell.seed_base() + sweep_idx, kind)
+        got = cluster_radix_topk_decode(logits, lens, output, aux_i, aux_l, compiled=compiled)
+        assert got is output
+        ref = cluster_radix_topk_decode.reference(
+            logits, lens, output, aux_i, aux_l, compiled=compiled
+        )
+        _check_against_reference(logits, lengths, output, ref, next_n)
 
 
 @_requires_sm107

@@ -18,8 +18,6 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.cache.cache_manag
     MistralLarge4CacheManager,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.runtime_hooks import (
-    MistralLarge4PerfCacheManager,
-    MistralLarge4SteadyDSABackend,
     build_dep_runtime_hooks,
     build_tep_runtime_hooks,
     build_tp_runtime_hooks,
@@ -123,42 +121,38 @@ def test_check_deployment_matrix(core_key, sm, mapping_spec, llm_kw, spec_cfg, m
 
 
 def test_runtime_hooks_builders_preserve_cache_manager() -> None:
-    """Family runtime-hooks builders wire `MistralLarge4CacheManager` (or its perf subclass),
-    fused spec-offset op, steady-decode backend, and keep cyclic GC under framework control."""
+    """Family runtime-hooks builders wire `MistralLarge4CacheManager`, fused spec-offset op,
+    and orthogonal non-legacy switches while leaving legacy step-input packing disabled."""
     mapping = SimpleNamespace(local_rank=1, enable_attention_dp=True)
 
-    dep_graph = build_dep_runtime_hooks(mapping, use_cuda_graph=True)
-    assert dep_graph.kv_cache_manager_cls is MistralLarge4PerfCacheManager
-    assert issubclass(dep_graph.kv_cache_manager_cls, MistralLarge4CacheManager)
-    assert dep_graph.attention_backend_cls is None
-    assert dep_graph.steady_decode_prepare is False
-    assert dep_graph.spec_offsets_op is fused_spec_offsets_op
-    assert not hasattr(dep_graph.executor_events, "disable_gc")
-
-    dep_eager = build_dep_runtime_hooks(mapping, use_cuda_graph=False)
-    assert dep_eager.kv_cache_manager_cls is MistralLarge4CacheManager
-    assert dep_eager.pack_step_inputs is False
-    assert dep_eager.skip_unchanged_h2d is False
-    assert not hasattr(dep_eager.executor_events, "disable_gc")
-
-    for builder in (build_tp_runtime_hooks, build_tep_runtime_hooks):
-        hooks = builder(SimpleNamespace(local_rank=0), use_cuda_graph=True)
-        assert hooks.kv_cache_manager_cls is MistralLarge4PerfCacheManager
-        assert issubclass(hooks.kv_cache_manager_cls, MistralLarge4CacheManager)
-        assert hooks.attention_backend_cls is MistralLarge4SteadyDSABackend
-        assert hooks.steady_decode_prepare is True
+    for hooks in (
+        build_dep_runtime_hooks(mapping, use_cuda_graph=True),
+        build_dep_runtime_hooks(mapping, use_cuda_graph=False),
+        build_tp_runtime_hooks(SimpleNamespace(local_rank=0), use_cuda_graph=True),
+        build_tep_runtime_hooks(SimpleNamespace(local_rank=0), use_cuda_graph=True),
+    ):
+        assert hooks.kv_cache_manager_cls is MistralLarge4CacheManager
+        assert hooks.attention_backend_cls is None
         assert hooks.spec_offsets_op is fused_spec_offsets_op
+        assert hooks.kv_lens_update_once is True
+        assert hooks.loop_on_execution_stream is True
+        assert hooks.iteration_timing_one_event is True
+        assert hooks.perf_metrics_timing_side_stream is True
+        assert hooks.pack_step_inputs is False
+        assert hooks.pack_parallel_scatter is False
+        assert hooks.pack_in_graph is False
+        assert hooks.pack_early_copy is False
+        assert hooks.skip_unchanged_h2d is False
+        assert hooks.h2d_changed_span is False
+        assert hooks.steady_decode_prepare is False
+        assert hooks.pack_spec_rng_uploads is False
+        assert not hasattr(hooks.executor_events, "disable_gc")
 
 
 def test_runtime_hooks_numa_fallback_helpers(monkeypatch) -> None:
     """NUMA helper fallbacks and executor thread pinning honor opt-out, core bounds, and restore."""
     assert rh.gpu_numa_node() is None or isinstance(rh.gpu_numa_node(), int)
     assert rh.numa_node_cpus(0) is None or isinstance(rh.numa_node_cpus(0), set)
-    buf = rh.numa_pinned_empty(16, dtype=torch.int32, device=torch.device("cpu"), pin_memory=False)
-    assert buf.shape == (16,)
-    assert buf.dtype == torch.int32
-    assert buf.device.type == "cpu"
-    assert not buf.is_pinned()
 
     monkeypatch.setattr(rh, "smt_siblings", lambda cpu: {cpu})
     assert rh.pin_executor_cpu({0, 1, 2, 3}, gpu_index=1, numa_cpus=set()) == 2
@@ -200,88 +194,6 @@ def test_runtime_hooks_numa_fallback_helpers(monkeypatch) -> None:
     assert masks[100] == {0, 1, 2, 3}
     assert masks[101] == {0, 1, 2, 3}
     assert masks[102] == {0, 1, 2, 3}
-
-
-@pytest.mark.parametrize("mode", ["no_current", "no_generation", "with_generation"])
-def test_perf_cache_manager_block_offset_patcher_gating(monkeypatch, mode: str) -> None:
-    """Incremental block-offset patching activates only when H2DSkipCache exposes generation."""
-    mgr = object.__new__(MistralLarge4PerfCacheManager)
-    mgr.max_copy_beam_width = 1
-    mgr.kv_cache_type = None
-    mgr._use_per_layer_page_tables = False
-    mgr._page_table_materializer = SimpleNamespace(uses_device_expansion=False)
-    mgr.index_mapper = SimpleNamespace(
-        get_copy_index=lambda req_ids, num_ctx, beam, is_cross: torch.tensor([0], dtype=torch.int32)
-    )
-    mgr.host_kv_cache_block_offsets = torch.zeros(1, 2, 2, 4, dtype=torch.int32)
-    mgr._index_scale_ints = [1]
-    mgr._kv_offset_ints = [0]
-    mgr.index_scales = torch.tensor([1], dtype=torch.int32)
-    mgr.kv_offset = torch.tensor([0], dtype=torch.int32)
-    mgr._stream = SimpleNamespace(cuda_stream=0)
-    mgr._uncached_block_offset_gen = 0
-
-    patch_calls: list[tuple] = []
-    full_calls: list[int] = []
-    mgr._block_offset_patcher = SimpleNamespace(
-        copy_block_offsets=lambda *args, **kwargs: patch_calls.append(kwargs["cache_key"])
-    )
-    monkeypatch.setattr(
-        rh,
-        "copy_batch_block_offsets_to_device",
-        lambda *args, **kwargs: full_calls.append(len(args)),
-    )
-
-    if mode == "no_current":
-        monkeypatch.setattr(rh, "h2d_cache", SimpleNamespace())
-    elif mode == "no_generation":
-        cache_obj = SimpleNamespace()
-        monkeypatch.setattr(rh, "h2d_cache", SimpleNamespace(current=lambda: cache_obj))
-    else:
-        cache_obj = SimpleNamespace(generation=7)
-        monkeypatch.setattr(rh, "h2d_cache", SimpleNamespace(current=lambda: cache_obj))
-
-    dst = torch.zeros(1, 1, 2, 4, dtype=torch.int32)
-    mgr.copy_batch_block_offsets(dst, [42], beam_width=1, num_contexts=0, num_seqs=1)
-
-    if mode == "with_generation":
-        assert len(patch_calls) == 1
-        assert patch_calls[0][1] == 7
-        assert full_calls == []
-        assert mgr._uncached_block_offset_gen == 0
-    else:
-        assert patch_calls == []
-        assert len(full_calls) == 1
-        assert mgr._uncached_block_offset_gen == 1
-
-
-def test_block_offset_patcher_fences_staging_slots() -> None:
-    """Reusing a staging ring slot waits on its recorded completion event."""
-    patcher = rh._IncrementalBlockOffsetPatcher()
-    synced: list[int] = []
-
-    class _FakeEvent:
-        def __init__(self, idx: int) -> None:
-            self.idx = idx
-            self.done = False
-
-        def query(self) -> bool:
-            return self.done
-
-        def synchronize(self) -> None:
-            synced.append(self.idx)
-            self.done = True
-
-    slot0, _ = patcher._get_stage(4, torch.device("cpu"))
-    assert slot0 == 0
-    patcher._stage_events[0] = _FakeEvent(0)
-    for expected in (1, 2, 3):
-        slot, _ = patcher._get_stage(4, torch.device("cpu"))
-        assert slot == expected
-    assert synced == []
-    reused, _ = patcher._get_stage(4, torch.device("cpu"))
-    assert reused == 0
-    assert synced == [0]
 
 
 def test_dspark_worker_keeps_pending_projection_on_embedding_error(monkeypatch) -> None:
@@ -818,18 +730,6 @@ def test_single_radix_topk_requires_eight_aligned_width_and_stride(monkeypatch) 
     assert calls == ["radix" if aligned.data_ptr() % 32 == 0 else "fallback", "fallback"]
 
 
-def test_steady_dsa_metadata_checks_base_config_gate() -> None:
-    """`MistralLarge4SteadyDSAMetadata.supports_steady_decode_step` honors base config support."""
-    md = object.__new__(rh.MistralLarge4SteadyDSAMetadata)
-    md._ml4_steady_dsa_snapshot = object()
-    md._steady_decode_config_supported = lambda: False
-    assert md.supports_steady_decode_step is False
-    md._steady_decode_config_supported = lambda: True
-    assert md.supports_steady_decode_step is True
-    md._ml4_steady_dsa_snapshot = None
-    assert md.supports_steady_decode_step is False
-
-
 def test_dspark_worker_clears_ctx_kv_ptrs_on_manager_rebind(monkeypatch) -> None:
     """Rebinding the draft KV cache manager clears cached `_ctx_kv_ptrs` and `_ctx_batch_arange`."""
     from tensorrt_llm._torch.modeling_v2.models.mistral_large4.dspark import worker as wmod
@@ -937,3 +837,232 @@ def test_sm107_symm_workspaces_run_fabric_preflight_before_rendezvous(monkeypatc
     with pytest.raises(RuntimeError, match="fabric unavailable"):
         tp_ws.build_workspace(rows=16, shard=12800, rank=0, world=16)
     assert events == ["ensure", "empty:(1,)", "preflight"]
+
+
+def test_lamport_moe_dispatch_and_combine_is_valid_guards() -> None:
+    """`lamport_moe_dispatch` / `lamport_moe_combine` enforce positive counts, width alignment,
+    and workspace hidden bounds, and accept a zero-row local rank when peers carry rows."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.comm.lamport_moe_combine import (  # noqa: E501
+        lamport_moe_combine,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.comm.lamport_moe_dispatch import (  # noqa: E501
+        lamport_moe_dispatch,
+    )
+
+    ws = SimpleNamespace(rank=0, world=4, hidden=6144, max_rows=512, programs=148)
+    # Local rank has 0 rows while peer 1 has 4 rows -> valid.
+    codes0 = torch.empty((0, 3072), dtype=torch.uint8)
+    scales0 = torch.empty((0,), dtype=torch.uint8)
+    ids0 = torch.empty((0, 4), dtype=torch.int32)
+    weights0 = torch.empty((0, 4), dtype=torch.bfloat16)
+    lamport_moe_dispatch.is_valid(codes0, scales0, ids0, weights0, (0, 4, 0, 0), ws)
+
+    # All-zero counts rejected on both dispatch and combine.
+    with pytest.raises(AssertionError, match="at least one rank"):
+        lamport_moe_dispatch.is_valid(codes0, scales0, ids0, weights0, (0, 0, 0, 0), ws)
+    with pytest.raises(AssertionError, match="at least one rank"):
+        lamport_moe_combine.is_valid(
+            torch.empty((0, 6144), dtype=torch.bfloat16),
+            torch.empty((0, 6144), dtype=torch.bfloat16),
+            None,
+            None,
+            1e-5,
+            (0, 0, 0, 0),
+            ws,
+        )
+
+    # Codes width not divisible by 16 bytes rejected.
+    with pytest.raises(AssertionError, match="multiple of 16"):
+        lamport_moe_dispatch.is_valid(
+            torch.empty((1, 24), dtype=torch.uint8),
+            torch.empty((3,), dtype=torch.uint8),
+            torch.empty((1, 4), dtype=torch.int32),
+            torch.empty((1, 4), dtype=torch.bfloat16),
+            (1, 0, 0, 0),
+            ws,
+        )
+
+    # Packed row wider than workspace.hidden rejected.
+    small_ws = SimpleNamespace(rank=0, world=4, hidden=128, max_rows=512, programs=148)
+    with pytest.raises(AssertionError, match="exceeds workspace hidden"):
+        lamport_moe_dispatch.is_valid(
+            torch.empty((1, 3072), dtype=torch.uint8),
+            torch.empty((384,), dtype=torch.uint8),
+            torch.empty((1, 4), dtype=torch.int32),
+            torch.empty((1, 4), dtype=torch.bfloat16),
+            (1, 0, 0, 0),
+            small_ws,
+        )
+
+
+def test_dspark_worker_gates_and_drains_aux_projection(monkeypatch) -> None:
+    """`sample_and_accept_draft_tokens` gates `_launch_gen_ctx_projection` on
+    `_fused_gen_prepare_applies`, and `_launch_gen_ctx_projection` joins `aux` if an
+    exception fires mid-projection."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.dspark import worker as wmod
+
+    worker = object.__new__(wmod.MistralLarge4DSparkWorker)
+    worker._step_draft_model = object()
+    worker._step_total_target_tokens = 4
+    worker._pending_ctx_projection = None
+    worker.guided_decoder = None
+
+    launched: list[int] = []
+    monkeypatch.setattr(worker, "_fused_gen_prepare_applies", lambda _sm: False)
+    monkeypatch.setattr(
+        worker,
+        "_launch_gen_ctx_projection",
+        lambda *args, **kwargs: launched.append(1) or {"ev": None},
+    )
+    monkeypatch.setattr(
+        wmod.DSparkWorker,
+        "sample_and_accept_draft_tokens",
+        lambda self, logits, am, sm: "base_result",
+    )
+    am = SimpleNamespace(num_contexts=0, num_seqs=2)
+    sm = SimpleNamespace(runtime_draft_len=3)
+    assert worker.sample_and_accept_draft_tokens(None, am, sm) == "base_result"
+    assert launched == []
+
+    # Now verify aux stream is joined on exception mid-projection (use a fresh worker so the
+    # earlier monkeypatch on `_launch_gen_ctx_projection` does not shadow the real method).
+    worker = object.__new__(wmod.MistralLarge4DSparkWorker)
+    events: list[str] = []
+
+    class _FakeEvent:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def record(self, stream) -> None:
+            events.append(f"record:{self.name}:{stream.name}")
+
+    class _FakeStream:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.device = torch.device("cpu")
+
+        def wait_event(self, ev) -> None:
+            events.append(f"wait:{self.name}:{ev.name}")
+
+    class _StreamCtx:
+        def __init__(self, stream) -> None:
+            self.stream = stream
+
+        def __enter__(self):
+            return self.stream
+
+        def __exit__(self, *args):
+            return False
+
+    main_s = _FakeStream("main")
+    aux_s = _FakeStream("aux")
+    worker._ctx_buf_inited = True
+    worker._ctx_paged = True
+    worker._ctx_kv_buf = [torch.empty(1, dtype=torch.bfloat16)]
+    worker._ctx_projection_stream = aux_s
+    worker._ctx_proj_fork_event = _FakeEvent("fork")
+    worker._ctx_proj_join_event = _FakeEvent("join")
+    worker._batch_to_slot_buffer = SimpleNamespace(tensor=torch.zeros(4, dtype=torch.int32))
+    worker._ctx_len = torch.zeros(4, dtype=torch.int32)
+    monkeypatch.setattr(wmod.MistralLarge4DSparkWorker, "_draft_tokens_per_req", 4, raising=False)
+    monkeypatch.setattr(wmod.torch.cuda, "current_stream", lambda: main_s)
+    monkeypatch.setattr(wmod.torch.cuda, "stream", lambda s: _StreamCtx(s))
+    monkeypatch.setattr(
+        wmod,
+        "compute_gen_ctx_positions",
+        lambda slots, ctx_len, width: torch.zeros(slots.shape[0] * width, dtype=torch.int64),
+    )
+
+    class _FakeCudaTensor:
+        is_cuda = True
+
+        def __init__(self, t: torch.Tensor) -> None:
+            self._t = t
+
+        def __getitem__(self, item):
+            return self._t[item]
+
+    class _FailingDraftModel:
+        def project_target_hidden(self, hs):
+            return hs
+
+        def precompute_context_kv(self, proj, pos):
+            raise RuntimeError("simulated OOM")
+
+    hs = _FakeCudaTensor(torch.zeros((8, 64), dtype=torch.bfloat16))
+    spec_md = SimpleNamespace(get_hidden_states=lambda _n: hs)
+    attn_md = SimpleNamespace(num_ctx_tokens=0)
+    with pytest.raises(RuntimeError, match="simulated OOM"):
+        worker._launch_gen_ctx_projection(_FailingDraftModel(), spec_md, attn_md, 8, 2, 3)
+    assert events == [
+        "record:fork:main",
+        "wait:aux:fork",
+        "record:join:aux",
+        "wait:main:join",
+    ]
+
+
+def test_sm107_weight_manifests_tp_and_dep() -> None:
+    """Custom SM107 TP (TP4/TP8/TP16) and DEP weight manifests expose `draft_w13`,
+    K-sharded `draft_target_projection`, and vocab-sharded `draft_markov_output`."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.weights import (  # noqa: E501
+        MODEL_WEIGHTS as DEP_WEIGHTS,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp.weights import (  # noqa: E501
+        MistralLarge4Sm107TpWeights,
+    )
+
+    tp_weights = MistralLarge4Sm107TpWeights()
+    tp_names = {entry.name for entry in tp_weights.DRAFT_WEIGHTS}
+    assert {"draft_w13", "draft_target_projection", "draft_markov_output"} <= tp_names
+    assert "draft_w1" not in tp_names and "draft_w3" not in tp_names
+
+    dep_names = {entry.name for entry in DEP_WEIGHTS.DRAFT_WEIGHTS}
+    assert "draft_w13" in dep_names
+    assert "draft_w1" not in dep_names and "draft_w3" not in dep_names
+
+    for world in (4, 8, 16):
+        pretrained = SimpleNamespace(
+            num_hidden_layers=72,
+            hidden_size=6144,
+            num_attention_heads=64,
+            n_routed_experts=128,
+            n_shared_experts=1,
+            moe_intermediate_size=6144,
+            intermediate_size=24576,
+            vocab_size=204800,
+            kv_lora_rank=512,
+            q_lora_rank=1536,
+            qk_nope_head_dim=128,
+            qk_rope_head_dim=64,
+            v_head_dim=128,
+            index_n_heads=64,
+            index_head_dim=128,
+            index_topk=2048,
+            first_k_dense_replace=1,
+            nope_layer_flags=[False] * 72,
+            kv_source_layers=list(range(72)),
+            index_sharing=["full"] * 72,
+            vision_config=None,
+        )
+        spec_cfg = SimpleNamespace(
+            _draft_model_config={
+                "n_layers": 3,
+                "depth": 3,
+                "dspark": {"markov_rank": 512},
+            },
+            target_layer_ids=[23, 47, 71],
+        )
+        core = SimpleNamespace(
+            model_config=SimpleNamespace(
+                pretrained_config=pretrained,
+                mapping=_mapping("tp", world),
+                spec_config=spec_cfg,
+                torch_dtype=torch.bfloat16,
+            ),
+        )
+        d = tp_weights.dims(core)
+        assert d.draft_split_target_proj is True
+        assert d.draft_target_proj_k == (6144 * 3) // world
+        assert d.draft_shard_markov_out is True
+        assert d.draft_markov_out_vocab == 204800 // world

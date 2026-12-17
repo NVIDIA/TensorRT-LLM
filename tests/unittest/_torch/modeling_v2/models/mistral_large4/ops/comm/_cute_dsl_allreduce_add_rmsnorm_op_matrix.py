@@ -774,6 +774,83 @@ def check_guards_refuse_a_row_count_above_the_budget() -> None:
         dist.barrier()
 
 
+_E2M1_TABLE = (
+    0.0,
+    0.5,
+    1.0,
+    1.5,
+    2.0,
+    3.0,
+    4.0,
+    6.0,
+    -0.0,
+    -0.5,
+    -1.0,
+    -1.5,
+    -2.0,
+    -3.0,
+    -4.0,
+    -6.0,
+)
+
+
+def _dequantize_nvfp4(
+    codes: torch.Tensor, scales: torch.Tensor, global_scale: torch.Tensor
+) -> torch.Tensor:
+    """Dequantize linear-layout NVFP4 `(codes, scales)` back to FP32 `[rows, hidden]`."""
+    rows, half_hidden = codes.shape
+    hidden = half_hidden * 2
+    lut = torch.tensor(_E2M1_TABLE, dtype=torch.float32, device=codes.device)
+    lo = (codes & 0x0F).long()
+    hi = ((codes >> 4) & 0x0F).long()
+    vals = torch.stack((lut[lo], lut[hi]), dim=-1).view(rows, hidden // 16, 16)
+    sf = scales.view(torch.float8_e4m3fn).float().view(rows, hidden // 16, 1)
+    return (vals * sf / global_scale.float()).view(rows, hidden)
+
+
+def _gate_nvfp4_outputs(
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    ref_codes: torch.Tensor,
+    ref_scales: torch.Tensor,
+    ref_norm: torch.Tensor,
+    global_scale: torch.Tensor,
+    where: str,
+) -> None:
+    """Verify NVFP4 shapes, finite scales, and dequantized accuracy against the reference."""
+    assert codes.shape == ref_codes.shape and codes.dtype == torch.uint8, (
+        where,
+        codes.shape,
+        ref_codes.shape,
+        codes.dtype,
+    )
+    assert scales.shape == ref_scales.shape and scales.dtype == torch.float8_e4m3fn, (
+        where,
+        scales.shape,
+        ref_scales.shape,
+        scales.dtype,
+    )
+    got_sf = scales.float()
+    ref_sf = ref_scales.float()
+    assert bool(torch.isfinite(got_sf).all()), f"{where}: non-finite NVFP4 scales"
+    # Scale bytes match or stay within 1 e4m3 step from 1-ULP norm rounding.
+    scale_rel = (got_sf - ref_sf).abs() / ref_sf.abs().clamp_min(1e-6)
+    assert float(scale_rel.max()) <= 0.15, (
+        f"{where}: NVFP4 scale max rel diff {float(scale_rel.max())}"
+    )
+    got_dq = _dequantize_nvfp4(codes, scales, global_scale)
+    ref_dq = _dequantize_nvfp4(ref_codes, ref_scales, global_scale)
+    ref_f32 = ref_norm.float()
+    denom = ref_f32.norm().clamp_min(1e-12)
+    got_rel = float((got_dq - ref_f32).norm() / denom)
+    ref_rel = float((ref_dq - ref_f32).norm() / denom)
+    dq_diff = float((got_dq - ref_dq).norm() / denom)
+    assert got_rel <= ref_rel + 0.02 and dq_diff <= 0.03, (
+        f"{where}: NVFP4 dequant mismatch (got_rel={got_rel:.4f}, ref_rel={ref_rel:.4f}, "
+        f"dq_diff={dq_diff:.4f})"
+    )
+
+
 def check_nvfp4_and_add2_cells() -> None:
     """Drive `allreduce_add_rmsnorm_nvfp4.CELLS` and `allreduce_add2_rmsnorm.CELLS` at `WORLD`."""
     if torch.cuda.get_device_capability() != (10, 7):
@@ -805,14 +882,15 @@ def check_nvfp4_and_add2_cells() -> None:
             else:
                 assert_within_ulp(residual, ref_res, element_ulp=4.0, rms_ulp=2.0)
                 assert_within_ulp(norm, ref_norm, element_ulp=8.0, rms_ulp=2.0)
-            assert codes.shape == ref_codes.shape and scales.shape == ref_scales.shape
+            _gate_nvfp4_outputs(codes, scales, ref_codes, ref_scales, ref_norm, gscale, cell.why)
         _assert_same_on_every_rank(norm, cell.why)
         _assert_same_on_every_rank(codes, cell.why)
+        _assert_same_on_every_rank(scales.view(torch.uint8), f"{cell.why} (scales)")
         if spec.get("graph"):
             p_buf, r_buf = partials[RANK].clone(), res_in.clone()
             g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g):
-                g_norm, g_codes, _ = nvfp4_op(p_buf, r_buf, weight, gscale, ws)
+                g_norm, g_codes, g_scales = nvfp4_op(p_buf, r_buf, weight, gscale, ws)
             p2 = _partials(rows, seed + 1)
             r2 = _residual(rows, seed + 1)
             p_buf.copy_(p2[RANK])
@@ -821,10 +899,23 @@ def check_nvfp4_and_add2_cells() -> None:
             mirror.launched(rows)
             with _rank_local(f"{cell.why} (graph)"):
                 mirror.check(f"{cell.why} (graph)")
-                ref_norm2, _, _, ref_res2 = nvfp4_op.reference(p2, r2, weight, gscale, ws)
+                ref_norm2, ref_codes2, ref_scales2, ref_res2 = nvfp4_op.reference(
+                    p2, r2, weight, gscale, ws
+                )
                 assert torch.equal(r_buf, ref_res2)
                 _gate_norm_one_shot(g_norm, ref_norm2, f"{cell.why} (graph)")
-            _assert_same_on_every_rank(g_codes, f"{cell.why} (graph)")
+                _gate_nvfp4_outputs(
+                    g_codes,
+                    g_scales,
+                    ref_codes2,
+                    ref_scales2,
+                    ref_norm2,
+                    gscale,
+                    f"{cell.why} (graph)",
+                )
+            _assert_same_on_every_rank(g_norm, f"{cell.why} (graph norm)")
+            _assert_same_on_every_rank(g_codes, f"{cell.why} (graph codes)")
+            _assert_same_on_every_rank(g_scales.view(torch.uint8), f"{cell.why} (graph scales)")
 
     # allreduce_add2_rmsnorm.CELLS
     for cell in add2_op.CELLS:

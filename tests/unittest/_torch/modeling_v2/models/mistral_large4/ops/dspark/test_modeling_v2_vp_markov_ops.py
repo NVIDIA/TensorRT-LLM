@@ -80,13 +80,32 @@ def test_local_sample_softcap_cells(cell, certifying) -> None:  # noqa: F811
     if spec["temperature"] <= 1e-6:
         assert torch.equal(got, ref)
     else:
-        assert got.shape == ref.shape and got.dtype == ref.dtype
-        for split in range(layout.splits):
-            slot = layout.slot0 + split
-            vals = got[:, slot * 2]
-            idxs = got[:, slot * 2 + 1].to(torch.int64)
-            assert bool(torch.isfinite(vals).all())
-            assert bool(((idxs >= col_base) & (idxs < col_base + shard)).all())
+        capped = (
+            torch.tanh(local.float() / float(spec["softcap"])) * float(spec["softcap"])
+            if spec["softcap"]
+            else local.float()
+        ).contiguous()
+        ref_layout = ex.layout(rows, shard, local.device)
+        vp._local_sample_kernel[(rows, ref_layout.splits)](
+            capped,
+            capped.stride(0),
+            shard,
+            col_base,
+            ref_layout.chunk,
+            temps,
+            seeds,
+            offsets,
+            1e-6,
+            ref_layout.buffer,
+            ref_layout.buffer.stride(0),
+            ref_layout.slot0,
+            ref_layout.zero_lo,
+            ref_layout.zero_hi,
+            ZERO_WIDTH=ref_layout.zero_width,
+            BLOCK_V=vp._LOCAL_BLOCK_V,
+            num_warps=8,
+        )
+        assert torch.equal(got, ref_layout.buffer)
 
 
 @pytest.mark.parametrize(

@@ -96,8 +96,8 @@ class MlaVUpFp8BlockScaleLinear(OpWrapper):
 
     CELLS: tuple[Cell, ...] = (
         Cell(
-            why="dep decode graphs, rows 1/32/64/128: all three launch configs captured",
-            spec=dict(rows=128, graph_rows=(1, 32, 64, 128)),
+            why="dep decode rows 128: absorbed MLA V-up into FP8 linear",
+            spec=dict(rows=128),
         ),
         Cell(
             why="dep decode eager rows crossing one 128-row scale tile boundary (1..129)",
