@@ -38,11 +38,13 @@ from ..prep.basis import (
     bf16_f32,
     group16,
     key_count,
+    kv_rows,
     row_addr,
     scan_max,
     scan_max_word,
     store_slot,
     tok_addr,
+    v_partition,
     v_rows,
     vpass_tiles,
     vscan_tiles,
@@ -102,7 +104,18 @@ def _scan_item(it, H, TK):
 
 @cute.jit
 def _vscan_gs(
-    vr, vmax_p: Int64, B: Int32, cta: Int32, ncta: Int32, tid: Int32, sb: Int32, lens_p, vtiles=None
+    vr,
+    vmax_p: Int64,
+    B: Int32,
+    cta: Int32,
+    ncta: Int32,
+    tid: Int32,
+    sb: Int32,
+    lens_p,
+    grouped: cutlass.Constexpr,
+    pages,
+    page_size: cutlass.Constexpr,
+    vtiles=None,
 ):
     """Scan all of V (vr, as in stage_rows) for max|v - vbar|, grid-stride, and write slot cta.
     Item = (batch, tile, head, 8-channel chunk, 16-key group), the 8 groups of a tile in lanes 8 j .. 8 j + 7: a warp
@@ -112,27 +125,53 @@ def _vscan_gs(
     TK = (SK + 127) >> 7
     # the scan counts its key tiles itself
     vr = vr._replace(TK=TK)
-    nitems = B * TK * H * 128
+    slot = cta
+    if cutlass.const_expr(grouped):
+        ncta = ncta // (B * H)
+        bh = cta // ncta
+        cta = cta % ncta
+        nitems = TK * 128
+    else:
+        nitems = B * TK * H * 128
     mx = Float32(0.0)
     for it in cutlass.range(cta * EIG_THREADS + tid, nitems, ncta * EIG_THREADS, unroll=1):
-        bb, tt, hh, cc, grp = _scan_item(it, H, TK)
+        grp = it & 7
+        cc = (it >> 3) & 15
+        rest = it >> 7
+        if cutlass.const_expr(grouped):
+            hh = bh % H
+            bb = bh // H
+            tt = rest
+        else:
+            hh = rest % H
+            rest = rest // H
+            tt = rest % TK
+            bb = rest // TK
         k0 = tt * 128 + 16 * grp
         nk = valid_len(lens_p, bb, SK)
         cnt = key_count(k0, nk)
         hv = hh // vr.head_groups
-        base = tok_addr(v_p, bb, cutlass.min(k0, SK - 1), hv, SK, VP) + Int64(cc * 16)
-        # with lengths: a tile without a valid key is skipped
         live = cutlass.const_expr(lens_p is None) or tt * 128 < nk
         if live:
-            t = vr.tile(bb, hv, tt)
-            sums, vmx, vmn = group16(base, Int64(VP), cnt, vr.group(t, cc, grp, k0))
+            kb = cutlass.min(k0, SK - 1)
+            if cutlass.const_expr(pages is not None):
+                base, base8, valid, valid8 = kv_rows(
+                    v_p, bb, kb, hv, SK, VP, Int64(cc * 16), pages, page_size
+                )
+                sums, vmx, vmn = group16(
+                    base, Int64(VP), cnt, base8=base8, page_valid=(valid, valid8)
+                )
+            else:
+                base = tok_addr(v_p, bb, kb, hv, SK, VP) + Int64(cc * 16)
+                t = vr.tile(bb, hv, tt)
+                sums, vmx, vmn = group16(base, Int64(VP), cnt, vr.group(t, cc, grp, k0))
             if cutlass.const_expr(vtiles is None):
                 mx = _tile_fold(sums, vmx, vmn, cnt, mx)
             else:
                 wmx = warp_max(_tile_fold(sums, vmx, vmn, cnt, Float32(0.0)))
                 if (tid & 31) == 0:
                     cute.arch.store(gptr(Float32, vtiles + Int64(it >> 5) * 4), wmx)
-    store_slot(mx, tid, sb, vmax_p, cta)
+    store_slot(mx, tid, sb, vmax_p, slot)
 
 
 @cute.kernel
@@ -308,6 +347,9 @@ def basis_kernel(
     k_mean_p=None,
     hot=None,
     vtiles=None,
+    grouped: cutlass.Constexpr = False,
+    pages=None,
+    page_size: cutlass.Constexpr = 0,
 ):
     """Run the basis launch of the FP8-PV kernel: basis_cta with the scan and the pass of the smoothed V.
     head_groups: the Q heads per head of k and v (chain.make_host). lens: None, or the valid lengths
@@ -330,7 +372,9 @@ def basis_kernel(
         (ut_q_p, ut_k_p, rows_q_p, rows_k_p, NQ, NK, neig, weight_q, weight_k, rows_mode),
         grams,
         FUSED,
-        lambda cta, tid, sb: _vscan_gs(vr, vmax_p, B, cta, nspare, tid, sb, lens_p, vtiles),
+        lambda cta, tid, sb: _vscan_gs(
+            vr, vmax_p, B, cta, nspare, tid, sb, lens_p, grouped, pages, page_size, vtiles
+        ),
         # thread = (8-channel chunk, 16-key group), the groups of a chunk in lanes 8 j .. 8 j + 7
         lambda ntiles, tid, sb: vscan_tiles(
             vr, done_p, ntiles, tid, sb, lens_p, lambda u: (u & 7, u >> 3), _tile_fold
@@ -365,12 +409,18 @@ def v_kernel(
     *,
     head_groups: cutlass.Constexpr,
     hot=None,
+    grouped: cutlass.Constexpr = False,
+    pages=None,
+    page_size: cutlass.Constexpr = 0,
 ):
     """Run the V pass as its own launch, one 128-key tile of one (batch, head) per iteration; lens_p as in _vpass.
     Thread = (16-key group, 8-channel chunk), the groups of the tile in lanes 8 j .. 8 j + 7: 16 x 16 bytes
     per thread. head_groups: as in stage_rows. hot: as in prep/basis.v_rows."""
     tid, _, _ = cute.arch.thread_idx()
     cta, _, _ = cute.arch.block_idx()
+    cta, nspare, vmax_p, v8s_p, item_lo, item_hi = v_partition(
+        cta, ncta, nitems, TK, nspare, vmax_p, v8s_p, grouped
+    )
     smem = SmemAllocator()
     buf = smem.allocate_array(Uint32, 64, byte_alignment=128)
     red = Int32(buf.toint())
@@ -385,8 +435,6 @@ def v_kernel(
     SP16 = TK * 8
     rstride = Int64(VP)
     vr = v_rows(v_p, SK, VP, H, head_groups, TK, hot)
-    item_lo = (cta * nitems) // ncta
-    item_hi = ((cta + 1) * nitems) // ncta
     for item in cutlass.range(item_lo, item_hi, unroll=1):
         bh = item // TK
         tile = item - bh * TK
@@ -398,17 +446,24 @@ def v_kernel(
         cnt = cnt_s if cutlass.const_expr(lens_p is None) else key_count(k0, nk)
         kb = cutlass.min(k0, SK - 1)
         hv = hh // head_groups
-        base = tok_addr(v_p, bb, kb, hv, SK, VP) + Int64(cc * 16)
+        base, base8, valid, valid8 = kv_rows(
+            v_p, bb, kb, hv, SK, VP, Int64(cc * 16), pages, page_size
+        )
         live = cutlass.const_expr(lens_p is None) or tile * 128 < nk
         if live:
             t = vr.tile(bb, hv, tile)
             wv = cute.make_rmem_tensor((64,), Uint32)
             sums = [Float32(0.0)] * 8
             for kk in cutlass.range_constexpr(16):
-                src = base + rstride * kk
-                if cutlass.const_expr(vr.perm is not None):
-                    src = vr.addr(t, vr.row(t, 16 * grp + kk, k0 + kk), cc)
-                w = ld_global_nc_b32_hint_pred(src, Int32(kk < cnt), "evict_first", 4)
+                if cutlass.const_expr(pages is not None):
+                    src = (base8 if kk >= 8 else base) + rstride * (kk % 8)
+                    pred = Int32(kk < cnt) & (valid8 if kk >= 8 else valid)
+                else:
+                    src = base + rstride * kk
+                    if cutlass.const_expr(vr.perm is not None):
+                        src = vr.addr(t, vr.row(t, 16 * grp + kk, k0 + kk), cc)
+                    pred = Int32(kk < cnt)
+                w = ld_global_nc_b32_hint_pred(src, pred, "evict_first", 4)
                 for e in cutlass.range_constexpr(4):
                     wv[kk * 4 + e] = w[e]
                     sums[2 * e] = sums[2 * e] + bf16_f32(w[e], 0)

@@ -414,6 +414,7 @@ def attn_kernel(
     lens_ptr,
     *,
     rescale_threshold: cutlass.Constexpr,
+    grouped: cutlass.Constexpr,
 ):
     """One work unit per CTA, NTHREADS threads: thread (warp, g, t) holds the query rows 16 warp + g and + 8 of the
     unit's tile, as the warp-level MMAs lay out their fragments. SQ, SK: the sequence lengths of q and of k and v.
@@ -513,6 +514,9 @@ def attn_kernel(
             )
         )
 
+    if cutlass.const_expr(grouped):
+        score_scale_ptr = score_scale_ptr + bh
+        vs_ptr = vs_ptr + bh
     c = load_invariant(Float32, score_scale_ptr.toint())
     vscale = load_invariant(Float32, vs_ptr.toint())
     # c * 2^-139: a subnormal multiplier (exact for a power-of-two c >= 2^-10)

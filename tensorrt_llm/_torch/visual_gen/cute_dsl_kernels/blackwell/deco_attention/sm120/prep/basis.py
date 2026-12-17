@@ -1466,6 +1466,49 @@ def tok_addr(p, bb, row, hh, S, pitch):
     return p + (Int64(bb) * Int64(S) + Int64(row)) * Int64(pitch) + Int64(hh) * 256
 
 
+def kv_rows(p, bb, row, hh, sk, pitch, offset, pages, page_size):
+    """Addresses of rows row and row + 8 within a 16-key fragment, at byte offset within a head.
+    A paged HND plane has contiguous BF16 rows within each head. A fragment needs a second
+    lookup only for 8-token pages. Clamp speculative table reads in the last, partial tile.
+    The two predicates zero-fill loads from invalid page IDs, including live ones.
+    """
+    if pages is None:
+        base = tok_addr(p, bb, row, hh, sk, pitch) + offset
+        return base, base + Int64(pitch) * 8, Int32(1), Int32(1)
+
+    table_p, page_stride, num_pages = pages
+
+    def address(r):
+        logical = Int64(bb) * (sk // page_size) + cutlass.min(r, sk - 1) // page_size
+        physical = load_invariant(Int32, table_p + logical * 4)
+        valid = (physical >= 0) & (physical < num_pages)
+        page = Int64(cutlass.select_(valid, physical, Int32(0)))
+        in_page = hh * page_size + r % page_size
+        return p + page * page_stride + Int64(in_page) * 256 + offset, Int32(valid)
+
+    base, valid = address(row)
+    base8, valid8 = address(row + 8) if page_size == 8 else (base + 8 * 256, valid)
+    return base, base8, valid, valid8
+
+
+def v_partition(cta, ncta, nitems, tk, nspare, vmax_p, scale_p, grouped):
+    """Local CTA index, scan slots, scale and tile range of one V-pass CTA."""
+    start = Int32(0)
+    if grouped:
+        bh = nitems // tk
+        ncta = ncta // bh
+        group = cta // ncta
+        cta = cta % ncta
+        nspare = nspare // bh
+        vmax_p = vmax_p + Int64(group * nspare) * 4
+        scale_p = scale_p + Int64(group) * 4
+        nitems = tk
+        start = group * tk
+    lo = start + (cta * nitems) // ncta
+    hi = start + ((cta + 1) * nitems) // ncta
+    return cta, nspare, vmax_p, scale_p, lo, hi
+
+
 def row_addr(p, bb, row, hh, S, H, pitch):
     """Global address of row `row` of (batch bb, head hh) of a [B, S, H] tensor of `pitch` bytes per row at p."""
     return p + ((Int64(bb) * Int64(S) + Int64(row)) * Int64(H) + Int64(hh)) * pitch
@@ -1541,16 +1584,22 @@ def bf16_f32(w, j):
     return u2f(w << Uint32(16)) if j == 0 else u2f(w & Uint32(0xFFFF0000))
 
 
-def group16(base, rstride, cnt, addr=None):
+def group16(base, rstride, cnt, addr=None, *, base8=None, page_valid=None):
     """A lane's 8-channel sums, maxima and minima of V over the cnt valid keys of its 16-key group (rows rstride bytes
-    apart from base, or at addr(kk))."""
+    apart from base, or at addr(kk)). For paged V, each half has its own address and validity flag."""
     sums = [Float32(0.0)] * 8
     vmx = [Float32(-3.0e38)] * 8
     vmn = [Float32(3.0e38)] * 8
     for kk in range(16):
         ok = Int32(kk < cnt)
-        a = base + rstride * kk if addr is None else addr(kk)
-        w = ld_global_nc_b32_hint_pred(a, ok, "evict_last", 4)
+        if addr is not None:
+            a = addr(kk)
+        elif kk >= 8 and base8 is not None:
+            a = base8 + rstride * (kk - 8)
+        else:
+            a = base + rstride * kk
+        pred = ok if page_valid is None else ok & page_valid[kk // 8]
+        w = ld_global_nc_b32_hint_pred(a, pred, "evict_last", 4)
         for e in range(4):
             lo_ = bf16_f32(w[e], 0)
             hi_ = bf16_f32(w[e], 1)

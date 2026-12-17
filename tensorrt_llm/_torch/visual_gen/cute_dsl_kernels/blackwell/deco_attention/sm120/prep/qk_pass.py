@@ -61,7 +61,7 @@ from ..ptx.shared import (
     st_global_b32_v2_hint,
 )
 from ..valid_len import valid_len
-from .basis import of_side, row_addr, tok_addr
+from .basis import kv_rows, of_side, row_addr, tok_addr
 
 QK_THREADS = 256
 # most Q heads per K/V head for which the Q'/K' pass scores the keys (register limit)
@@ -238,6 +238,21 @@ def _body_block(bo, x, side, proj, uts, stg, sst, g, t):
     return cute.arch.fmax(sc0, sc1)
 
 
+def _group_range(cta, ncta, bh, T, TK):
+    # Group consecutive CTA maxima by (batch, head). Each CTA covers either Q or K,
+    # so its run stays contiguous in the side-major provisional scale buffer.
+    count = ncta // bh
+    group = cta // count
+    local = cta % count
+    q_ctas = cutlass.max(count - TK, cutlass.min(T, count // 2))
+    on_k = local >= q_ctas
+    first = Int32(cutlass.select_(on_k, bh * T + group * TK, group * T))
+    tiles = Int32(cutlass.select_(on_k, TK, T))
+    idx = Int32(cutlass.select_(on_k, local - q_ctas, local))
+    units = Int32(cutlass.select_(on_k, count - q_ctas, q_ctas))
+    return first + (idx * tiles) // units, first + ((idx + 1) * tiles) // units
+
+
 def _item_coords(item, T, TK, BH, H):
     """The coordinates of an item: the T tiles of every (batch, head) of q, then the TK tiles of every one of k."""
     side = Int32(item >= BH * T)
@@ -248,12 +263,35 @@ def _item_coords(item, T, TK, BH, H):
     return side * BH + bh, tile, side, bh, bb, bh - bb * H
 
 
-def _rows_base(qk, pitches, head_groups, side, bb, hh, rg, S, t):
-    """The address of rows rg, rg + 8 of the side's tensor: qk, pitches = (those of q, those of k)."""
+@cute.jit
+def _rows_base(
+    qk,
+    pitches,
+    head_groups: cutlass.Constexpr,
+    side,
+    bb,
+    hh,
+    rg,
+    seqs,
+    t,
+    B,
+    pages,
+    page_size: cutlass.Constexpr,
+):
+    """Addresses of rows rg, rg + 8. The one-item lookahead can be past the last batch."""
     head = of_side(Int32, (hh, hh // head_groups), side)
-    return (
-        tok_addr(of_side(Int64, qk, side), bb, rg, head, S, of_side(Int64, pitches, side)) + t * 8
+    pitch = of_side(Int64, pitches, side)
+    base = (
+        tok_addr(of_side(Int64, qk, side), bb, rg, head, of_side(Int32, seqs, side), pitch) + t * 8
     )
+    base8 = base + pitch * 8
+    valid, valid8 = Int32(1), Int32(1)
+    if cutlass.const_expr(pages is not None):
+        if side != 0:
+            base, base8, valid, valid8 = kv_rows(
+                qk[1], cutlass.min(bb, B - 1), rg, head, seqs[1], pitch, t * 8, pages, page_size
+            )
+    return base, base8, valid, valid8
 
 
 def _side_len(lens, b, side, seqs):
@@ -275,15 +313,17 @@ def _item_len(item, T, TK, BH, H, B, lens, seqs):
     return _side_len(lens, cutlass.min(bb, B - 1), side, seqs)
 
 
-def _load_rows(afn, base, rstride, rg, nv, live=None):
+def _load_rows(afn, bases, rg, nv, live=None):
     """A fragments of rows rg, rg + 8 into afn[4a + 0/1], afn[4a + 2/3] (channels 16a + 4t + 0..3); zero from row nv."""
+
+    base, base8, valid, valid8 = bases
 
     def ok(row):
         return Int32(row < nv) if live is None else live & Int32(row < nv)
 
     for a in range(8):
-        wa = ld_global_nc_b32_hint_pred(base + a * 32, ok(rg), "evict_first", 2)
-        wb = ld_global_nc_b32_hint_pred(base + rstride * 8 + a * 32, ok(rg + 8), "evict_first", 2)
+        wa = ld_global_nc_b32_hint_pred(base + a * 32, ok(rg) & valid, "evict_first", 2)
+        wb = ld_global_nc_b32_hint_pred(base8 + a * 32, ok(rg + 8) & valid8, "evict_first", 2)
         afn[4 * a] = wa[0]
         afn[4 * a + 1] = wa[1]
         afn[4 * a + 2] = wb[0]
@@ -389,6 +429,9 @@ def qk_kernel(
     qk_smoothing: cutlass.Constexpr = False,
     tr_p=None,
     hot_score=None,
+    grouped: cutlass.Constexpr = False,
+    pages=None,
+    page_size: cutlass.Constexpr = 0,
 ):
     """Run the Q'/K' pass of the CTA's share of the nitems items (side, batch, head, tile).
 
@@ -454,8 +497,11 @@ def qk_kernel(
     fast = Int32(cute.arch.load(sptr(Uint32, flag), Uint32))
     gm = cute.make_rmem_tensor((6,), Float32)
     gm.fill(0.0)
-    item_lo = (cta * nitems) // ncta
-    item_hi = ((cta + 1) * nitems) // ncta
+    if cutlass.const_expr(grouped):
+        item_lo, item_hi = _group_range(cta, ncta, B * H, T, TK)
+    else:
+        item_lo = (cta * nitems) // ncta
+        item_hi = ((cta + 1) * nitems) // ncta
     cur = Int32(-1)
     pitches = (QP, KP)
     seqs = (SQ, SK)
@@ -485,10 +531,12 @@ def qk_kernel(
                 bb0,
                 hh0,
                 rg0,
-                of_side(Int32, seqs, side0),
+                seqs,
                 t,
+                B,
+                pages,
+                page_size,
             ),
-            of_side(Int64, pitches, side0),
             rg0,
             nv0,
         )
@@ -517,10 +565,12 @@ def qk_kernel(
                 nbb,
                 nhh,
                 nrg,
-                of_side(Int32, seqs, nside),
+                seqs,
                 t,
+                B,
+                pages,
+                page_size,
             ),
-            of_side(Int64, pitches, nside),
             nrg,
             nvn,
             nok,

@@ -99,11 +99,15 @@ def workspace_size(
     bases: str,
     qk: str = DEFAULT_QK,
     qk_smoothing: bool = False,
+    *,
+    grouped: bool = False,
 ) -> int:
     """Return the bytes of the workspace of one call of this shape (s query and sk key tokens), PV/QK format, rank,
     bases and qk_smoothing on `device`."""
     return workspace_bytes(
-        _KERNELS[pv].layout(b, s, sk, h, rank, bases, num_sms(device), qk, qk_smoothing)
+        _KERNELS[pv].layout(
+            b, s, sk, h, rank, bases, num_sms(device), qk, qk_smoothing, grouped=grouped
+        )
     )
 
 
@@ -116,17 +120,32 @@ def prepare(
     lens: Lens | None,
     comp: Compensation,
     qk: str = DEFAULT_QK,
+    *,
+    grouped: bool = False,
+    page_table: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     """Carve the buffers of a call from the workspace and fill the operands from raw q, k, v, on the current stream."""
     b, s, h, _ = q.shape
+    if page_table is not None:
+        comp.check_paged(grouped, k.shape[2])
+    sk = k.shape[1] if page_table is None else page_table.shape[1] * k.shape[2]
     kernel = _KERNELS[pv]
     layout = kernel.layout(
-        b, s, k.shape[1], h, comp.rank, comp.bases, num_sms(q.device), qk, comp.qk_smoothing
+        b,
+        s,
+        sk,
+        h,
+        comp.rank,
+        comp.bases,
+        num_sms(q.device),
+        qk,
+        comp.qk_smoothing,
+        grouped=grouped,
     )
     buffers = carve(workspace, layout)
     if comp.basis is not None:
         check_caller_basis(comp.basis, kernel.basis(buffers, comp.bases), workspace, layout)
-    kernel.prepare(q, k, v, buffers, lens, comp, qk)
+    kernel.prepare(q, k, v, buffers, lens, comp, qk, page_table=page_table)
     return buffers
 
 

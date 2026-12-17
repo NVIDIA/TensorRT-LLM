@@ -33,7 +33,7 @@ from .api import (
     token_rows,
     workspace_size,
 )
-from .constants import MIN_SAMPLE_ROWS, SAMPLE_FRAC
+from .constants import MIN_SAMPLE_ROWS, PAGE_SIZES, SAMPLE_FRAC
 from .inputs import (
     basis_inputs,
     capture_graph,
@@ -45,6 +45,7 @@ from .inputs import (
     sample_rows,
     smoothing_basis_inputs,
 )
+from .paged import paged_workspace_size, prepare_paged
 from .target import default_rank
 
 
@@ -216,6 +217,7 @@ def run_self_attention(
 __all__ = [
     "CROSS_ATTENTION_MIN_SEQ_LEN",
     "HEAD_DIM",
+    "PAGE_SIZES",
     "SELF_ATTENTION_MIN_SEQ_LEN",
     "TENSOR_ALIGNMENT",
     "attention",
@@ -228,7 +230,9 @@ __all__ = [
     "modality_grams",
     "modality_grams_and_k_mean",
     "modality_k_mean",
+    "paged_workspace_size",
     "prepare",
+    "prepare_paged",
     "pv_formats",
     "qk_formats",
     "rank_pair",

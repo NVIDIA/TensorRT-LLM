@@ -33,6 +33,7 @@ MIN_GRAM_TRACE = 2.0**-100
 # this weight. The mean outer product of the text and audio rows takes the remaining weight.
 VISUAL_WEIGHT = 0.7
 
+PAGE_SIZES = (8, 16, 32, 64, 128)  # supported page lengths divide one 128-key tile
 HEAD_DIM = 128  # channels of q, k, v and o per head
 KEY_TILE = 128  # keys of a KV tile of the attention, and of a block of the preparation passes
 INV_SQRT_HEAD_DIM = HEAD_DIM**-0.5

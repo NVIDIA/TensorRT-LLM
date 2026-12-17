@@ -101,6 +101,8 @@ l0_rtx_pro_6000:
   - accuracy/modeling_v2/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/test_accuracy.py::TestModelingV2Qwen3827BNvfp4Sm120Tp1::test_shared_prefix_retrieval_two_before_end
   - unittest/_torch/visual_gen/test_attention_flashinfer.py
   - unittest/_torch/visual_gen/test_attention_deco.py
+  - unittest/_torch/visual_gen/test_attention_deco_paged.py
+  - unittest/_torch/visual_gen/test_attention_deco_rollout.py
 
 - condition:
     ranges:
