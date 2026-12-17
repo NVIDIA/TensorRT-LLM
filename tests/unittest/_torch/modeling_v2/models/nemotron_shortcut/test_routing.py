@@ -36,7 +36,12 @@ pytestmark = pytest.mark.cpu_only
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    for var in ("TLLM_DISABLE_MPI", "RAY_LOCAL_WORLD_SIZE", "FORCE_DETERMINISTIC"):
+    for var in (
+        "TLLM_DISABLE_MPI",
+        "RAY_LOCAL_WORLD_SIZE",
+        "FORCE_DETERMINISTIC",
+        "TLLM_SHORTCUT_BREAKABLE_PREFILL",
+    ):
         monkeypatch.delenv(var, raising=False)
 
 
@@ -299,7 +304,7 @@ def test_rejects_torch_compile_and_piecewise_prefill(
         )
 
 
-def test_accepts_breakable_prefill() -> None:
+def test_accepts_breakable_prefill(monkeypatch: pytest.MonkeyPatch) -> None:
     cls = _route(None, 4, 2, prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE)
     assert cls.__module__.split(".")[-2] == "bf16__sm_103__default"
     config = ModelConfig(pretrained_config=NemotronShortcutTextConfig())
@@ -307,12 +312,60 @@ def test_accepts_breakable_prefill() -> None:
         model="/tmp/dummy_model",
         prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
     )
-    # The shared resolver warns about eager prefill instead of declining the target.
+    refusals, warnings = AdvancedFeature.partition_gaps(cls, config, args)
+    assert refusals == []
+    assert warnings == []
+    # Opting out via env warns on PrefillTarget while DecodeTarget stays silent.
+    monkeypatch.setenv("TLLM_SHORTCUT_BREAKABLE_PREFILL", "0")
     refusals, warnings = AdvancedFeature.partition_gaps(cls, config, args)
     assert refusals == []
     assert warnings == [
         f"{cls.__name__}'s PrefillTarget does not support prefill_cuda_graph_backend='breakable'"
     ]
+
+
+@pytest.mark.parametrize(
+    "overrides,match",
+    [
+        (
+            {
+                "quant": QuantAlgo.MIXED_PRECISION,
+                "moe_tp": 1,
+                "moe_load_balancer": MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=1),
+            },
+            "online expert placement",
+        ),
+        (
+            {"quant": None, "moe_tp": 2, "lora_config": LoraConfig(lora_target_modules=["attn_q"])},
+            "LoRA adapters",
+        ),
+    ],
+)
+def test_rejects_incompatible_breakable_prefill_combinations(
+    overrides: dict[str, object], match: str
+) -> None:
+    opts = dict(overrides)
+    quant = opts.pop("quant")
+    moe_tp = opts.pop("moe_tp")
+    with pytest.raises(NoTarget, match=match):
+        _route(
+            quant,
+            4,
+            moe_tp,
+            prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
+            **opts,
+        )
+
+
+def test_force_deterministic_rejects_breakable_prefill(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    with pytest.raises(NoTarget, match="breakable prefill CUDA graphs"):
+        _route(
+            QuantAlgo.MIXED_PRECISION,
+            4,
+            2,
+            prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
+        )
 
 
 @pytest.mark.parametrize(
