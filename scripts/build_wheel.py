@@ -1790,7 +1790,9 @@ def add_arguments(parser: ArgumentParser):
         "--linker",
         default="lld",
         help="Linker to use, passed to CMake as CMAKE_LINKER_TYPE "
-        "in uppercase (default: lld; e.g., bfd, gold, mold, system)")
+        "in uppercase (default: lld; e.g., bfd, gold, mold, system). "
+        "Use --linker system to preserve -fuse-ld= settings in LDFLAGS or "
+        "CMAKE_*_LINKER_FLAGS. Other linker types can override these settings.")
     parser.add_argument(
         "--cuda_architectures",
         "-a",
