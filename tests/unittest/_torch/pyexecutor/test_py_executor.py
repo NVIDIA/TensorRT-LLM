@@ -27,6 +27,7 @@ import pytest
 import torch
 from _torch.disaggregation.fake_dist import FakeDistGroup
 from _torch.pyexecutor.executor_test_utils import make_partial_executor
+from _torch.pyexecutor.llm_request_factory import make_llm_request
 from engine_test_utils import DummyModel
 from test_common.host_cache_manager import make_host_cache_manager
 from test_common.interface_checks import mock_target, verify_instance
@@ -1461,6 +1462,69 @@ def test_inline_encoder_admission_rejects_only_incomplete_distributed_requests(r
     else:
         assert admitted == requests
         executor._handle_errors.assert_not_called()
+
+
+class DummyCausalLM(torch.nn.Module):
+    def __init__(self, *, disable_mm_encoder: bool = True, support_mm_disagg: bool = False) -> None:
+        super().__init__()
+        self.model_config = ModelConfig(disable_mm_encoder=disable_mm_encoder)
+        self.support_mm_disagg = support_mm_disagg
+
+
+def _mm_request(
+    data: dict | None,
+    request_id: int = 0,
+    kind: RequestType = RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION,
+) -> LlmRequest:
+    request = make_llm_request(request_id, kind, max_tokens=1)
+    request.py_multimodal_data = data
+    return request
+
+
+_NO_ENCODER = "has no local multimodal encoder"
+
+
+def test_raw_image_admission_follows_disable_mm_encoder() -> None:
+    image = _mm_request({"image": {"pixel_values": torch.ones(1)}})
+    text = _mm_request(None, request_id=1)
+    local = _make_admission_executor(DummyCausalLM(disable_mm_encoder=False), [])
+    local._validate_request(image)
+    audio = _mm_request(
+        {"audio": {"encoder_input_features": torch.ones(1), "encoder_output_len": torch.ones(1)}}
+    )
+    local._validate_request(audio)
+
+    executor = _make_admission_executor(DummyCausalLM(), [image, text])
+    assert PyExecutor._fetch_and_activate_new_requests(executor) == [text]
+    executor._handle_errors.assert_called_once_with(
+        "DummyCausalLM has no local multimodal encoder for image",
+        requests=[image],
+        charge_budget=False,
+    )
+
+
+def test_raw_audio_prefill_is_rejected_without_an_encoder() -> None:
+    audio = _mm_request({"audio": {"input_audio_features": torch.ones(1, 1, 1)}})
+    with pytest.raises(ValueError, match=_NO_ENCODER):
+        _make_admission_executor(DummyCausalLM(), [])._validate_request(audio)
+
+
+def test_attached_embeddings_need_model_support_without_an_encoder() -> None:
+    request = _mm_request(
+        {"multimodal_embedding": torch.ones(1, 2)}, kind=RequestType.REQUEST_TYPE_CONTEXT_ONLY
+    )
+    supported = DummyCausalLM(support_mm_disagg=True)
+    _make_admission_executor(supported, [])._validate_request(request)
+    with pytest.raises(ValueError, match="does not accept precomputed multimodal embeddings"):
+        _make_admission_executor(DummyCausalLM(), [])._validate_request(request)
+
+
+def test_generation_only_request_skips_encoder_admission() -> None:
+    executor = _make_admission_executor(DummyCausalLM(), [])
+    image = {"image": {"pixel_values": torch.ones(1)}}
+    executor._validate_request(_mm_request(image, kind=RequestType.REQUEST_TYPE_GENERATION_ONLY))
+    with pytest.raises(ValueError, match=_NO_ENCODER):
+        executor._validate_request(_mm_request(image, kind=RequestType.REQUEST_TYPE_CONTEXT_ONLY))
 
 
 def test_encoder_input_above_max_num_tokens_fails_only_that_request() -> None:
@@ -5690,9 +5754,12 @@ def test_update_request_states_uses_common_dummy_cleanup():
     stub._terminate_attention_dp_dummy_requests.assert_called_once_with()
 
 
-@pytest.mark.parametrize("cp_type", [CpType.ULYSSES, CpType.RING, CpType.HELIX])
-def test_update_request_states_single_cp_rank_takes_tp_path(cp_type):
-    stub = Mock(dist=Mock(cp_config={"cp_type": cp_type}, cp_size=1))
+@pytest.mark.parametrize(
+    "cp_type,cp_size",
+    [(CpType.ULYSSES, 1), (CpType.RING, 1), (CpType.HELIX, 1), (CpType.ULYSSES, 2)],
+)
+def test_update_request_states_takes_tp_path(cp_type, cp_size):
+    stub = Mock(dist=Mock(cp_config={"cp_type": cp_type}, cp_size=cp_size))
     scheduled_requests = Mock(context_requests=[])
 
     PyExecutor._update_request_states(stub, scheduled_requests)
@@ -5701,9 +5768,9 @@ def test_update_request_states_single_cp_rank_takes_tp_path(cp_type):
 
 
 def test_update_request_states_rejects_unsupported_cp_type_with_context_parallelism():
-    stub = Mock(dist=Mock(cp_config={"cp_type": CpType.ULYSSES}, cp_size=2))
+    stub = Mock(dist=Mock(cp_config={"cp_type": CpType.RING}, cp_size=2))
 
-    with pytest.raises(NotImplementedError, match="Unsupported cp type ULYSSES"):
+    with pytest.raises(NotImplementedError, match="Unsupported cp type RING"):
         PyExecutor._update_request_states(stub, Mock(context_requests=[]))
 
     stub._update_request_states_tp.assert_not_called()

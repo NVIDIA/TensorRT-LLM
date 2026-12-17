@@ -11,6 +11,7 @@ import torch
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, true_fp32_matmul
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.mxfp8_quantize import mxfp8_quantize
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import archs
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.gemm.fp8 import fp8_projection
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.gemm.mxfp8 import (
     mxfp8_gemm,
@@ -24,8 +25,8 @@ __extra_import_path__ = ["../../../.."]
 from _validating import certifying  # noqa: E402,F401
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
-    reason="block-scaled grouped GEMMs require Blackwell SM100/SM103",
+    not torch.cuda.is_available() or not archs.served(torch.cuda.get_device_capability()),
+    reason=f"block-scaled grouped GEMMs require {archs.served_names()}",
 )
 
 
