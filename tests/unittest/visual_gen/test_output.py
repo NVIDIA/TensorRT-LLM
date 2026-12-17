@@ -4,6 +4,7 @@
 
 import asyncio
 import math
+import re
 import subprocess
 from contextlib import ExitStack
 from dataclasses import fields, is_dataclass
@@ -312,23 +313,35 @@ def test_save_video_kwarg_overrides_rate(tmp_path):
 @pytest.mark.parametrize("real_ffmpeg", [False, True], ids=["mocked-ffmpeg", "real-ffmpeg"])
 @pytest.mark.parametrize("batch_size", [None, 1, 2], ids=["single", "list", "batch-list"])
 @pytest.mark.parametrize(
-    "audio_samples, frame_rate",
-    [(96480, 24.0), (98000, 24.0), (100000, 24.0), (77000, 30000 / 1001)],
-    ids=["short-audio", "equal-audio", "long-audio", "fractional-fps"],
+    "num_frames, sample_rate, audio_samples, frame_rate",
+    [
+        (49, 48000, 96480, 24.0),
+        (49, 48000, 98000, 24.0),
+        (49, 48000, 100000, 24.0),
+        (49, 48000, 77000, 30000 / 1001),
+        # 124 frames at 24 fps and 32 kHz: the clip needs 161.46 AAC frames of audio.
+        (124, 32000, 165334, 24.0),
+    ],
+    ids=["short-audio", "equal-audio", "long-audio", "fractional-fps", "partial-aac-frame"],
 )
 def test_save_video_preserves_frames_and_raw_audio(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     batch_size: int | None,
+    num_frames: int,
+    sample_rate: int,
     audio_samples: int,
     frame_rate: float,
     real_ffmpeg: bool,
 ) -> None:
-    """Public single/list saves retain every frame without padding the scoring waveform."""
+    """Public single/list saves keep every frame and the clip's full audio.
+
+    The MP4 has every audio sample of the clip's length and ends with the video, and the
+    scoring waveform is unchanged.
+    """
     if real_ffmpeg and not encoding._check_ffmpeg_available():
         pytest.skip("ffmpeg is required for the real audio/video round-trip")
-    num_frames, height, width = 49, 16, 16
-    sample_rate = 48000
+    height, width = 16, 16
     video = torch.arange(num_frames, dtype=torch.uint8)[:, None, None, None]
     video = video.expand(num_frames, height, width, 3).contiguous()
     audio = torch.linspace(-0.25, 0.25, audio_samples).repeat(2, 1)
@@ -358,19 +371,29 @@ def test_save_video_preserves_frames_and_raw_audio(
             # process takes the clip in the serial path's single communicate() call.
             monkeypatch.setenv(encoding._PIPE_MODE_ENV, "serial")
             stack.enter_context(patch.object(encoding, "_get_ffmpeg_path", return_value="ffmpeg"))
-            stack.enter_context(patch.object(encoding.subprocess, "Popen", return_value=process))
+            popen = stack.enter_context(
+                patch.object(encoding.subprocess, "Popen", return_value=process)
+            )
         saved = output.save(paths)
     required_samples = math.ceil(num_frames * sample_rate / frame_rate)
     assert write_wav.call_count == (batch_size or 1)
     for i, call in enumerate(write_wav.call_args_list):
         saved_audio = torch.from_numpy(call.args[1])
-        assert saved_audio.shape == (max(audio_samples, required_samples), 2)
+        # Short audio is padded with silence and long audio is trimmed to the video's length.
+        assert saved_audio.shape == (required_samples, 2)
         audio_i = raw_audio if batch_size is None else raw_audio[i]
-        expected_audio = (audio_i.T * 32767).to(torch.int16)
-        torch.testing.assert_close(saved_audio[:audio_samples], expected_audio, rtol=0, atol=0)
-        assert torch.count_nonzero(saved_audio[audio_samples:]) == 0
+        expected_audio = (audio_i.T * 32767).to(torch.int16)[:required_samples]
+        kept = expected_audio.shape[0]
+        torch.testing.assert_close(saved_audio[:kept], expected_audio, rtol=0, atol=0)
+        assert torch.count_nonzero(saved_audio[kept:]) == 0
     if real_ffmpeg:
         for path in saved if isinstance(saved, list) else [saved]:
+            decoded_samples, duration = _decoded_audio_samples_and_duration(path, sample_rate)
+            # Every sample of the clip's length is kept; AAC adds less than one frame (1024
+            # samples) of padding at the end.
+            assert required_samples <= decoded_samples < required_samples + 1024
+            # The container ends with the video; the duration is printed in centiseconds.
+            assert duration <= num_frames / frame_rate + 1024 / sample_rate + 0.01
             decoded = subprocess.run(
                 [
                     encoding._get_ffmpeg_path(),
@@ -396,10 +419,40 @@ def test_save_video_preserves_frames_and_raw_audio(
         for i, call in enumerate(process.communicate.call_args_list):
             video_i = raw_video if batch_size is None else raw_video[i]
             assert bytes(call.kwargs["input"]) == video_i.numpy().tobytes()
+        for call in popen.call_args_list:
+            assert "-shortest" not in call.args[0]
     assert output.audio is audio
     assert output.video is video
     torch.testing.assert_close(output.audio, raw_audio, rtol=0, atol=0)
     torch.testing.assert_close(output.video, raw_video, rtol=0, atol=0)
+
+
+def _decoded_audio_samples_and_duration(path: Path, sample_rate: int) -> tuple[int, float]:
+    """The audio samples ffmpeg decodes from ``path`` and the container duration it reports."""
+    decoded = subprocess.run(
+        [
+            encoding._get_ffmpeg_path(),
+            "-i",
+            str(path),
+            "-map",
+            "0:a:0",
+            "-f",
+            "s16le",
+            "-ac",
+            "1",
+            "-ar",
+            str(sample_rate),
+            "-",
+        ],
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+    hours, minutes, seconds = re.search(
+        rb"Duration: (\d+):(\d+):(\d+\.\d+)", decoded.stderr
+    ).groups()
+    duration = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+    return len(decoded.stdout) // 2, duration
 
 
 def test_ffmpeg_encoder_pipes_noncontiguous_video_without_numpy_copy(
