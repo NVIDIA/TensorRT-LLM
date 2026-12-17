@@ -75,6 +75,11 @@ def _exporting_rsp(
     py_res = PyResult(prompt_len=1, max_new_tokens=4)
     py_res.append_mm_embeddings(torch.ones(2, 1024), [1, 1])
     py_res.set_mrope_position(torch.zeros(3, 1024), torch.zeros(1024))
+    assert len(py_res.mm_embedding_handles or ()) == 2
+    assert (
+        py_res.mrope_position_ids_handle is not None
+        and py_res.mrope_position_deltas_handle is not None
+    )
     handles = [
         *(py_res.mm_embedding_handles or ()),
         py_res.mrope_position_ids_handle,
@@ -83,7 +88,6 @@ def _exporting_rsp(
     files = {
         Path("/dev/shm") / base64.b64decode(h["storage_handle"]).decode().lstrip("/")
         for h in handles
-        if h is not None
     }
     raw: bytes | tllm.Result = (
         b"corrupt"
@@ -115,9 +119,12 @@ class _Sink:
 
 class _FakeWorker(BaseWorker):
     def __init__(
-        self, on_submit: Callable[[GenerationRequest, _FakeWorker], object] | None = None
+        self,
+        on_submit: Callable[[GenerationRequest, _FakeWorker], object] | None = None,
+        on_before_store: Callable[[GenerationRequest, _FakeWorker], object] | None = None,
     ) -> None:
-        self._last_client_id, self.rank, self._on_submit = 0, 0, on_submit
+        self._last_client_id, self.rank = 0, 0
+        self._on_submit, self._on_before_store = on_submit, on_before_store
         self.postproc_config = PostprocWorkerConfig()
         self.result_queue = self.postproc_queues = self.frontend_result_queues = None
         self.proxy_holds_results, self._collective_shutdown_failed = False, True
@@ -144,6 +151,8 @@ class _FakeWorker(BaseWorker):
             cast(worker_mod.GenerationExecutorWorker, self), self._fake_thread
         )
         assert request.id is not None
+        if self._on_before_store is not None:
+            self._on_before_store(request, self)
         res = GenerationResult(
             request, background_error_handler=self._handle_background_error, executor=self
         )
@@ -169,8 +178,9 @@ class _FakeWorker(BaseWorker):
 def _open(
     sinks: dict[str, _Sink],
     on_submit: Callable[[GenerationRequest, _FakeWorker], object] | None = None,
+    on_before_store: Callable[[GenerationRequest, _FakeWorker], object] | None = None,
 ) -> Iterator[tuple[_FakeWorker, dg.DirectWorkerAdapter]]:
-    worker = _FakeWorker(on_submit)
+    worker = _FakeWorker(on_submit, on_before_store)
     adapter = dg.DirectWorkerAdapter(worker)
     try:
         for sid, sink in sinks.items():
@@ -278,24 +288,27 @@ def test_validation_duplicate_handles_and_overlapping_adapter() -> None:
 @pytest.mark.parametrize("during_submit", ["cancel", "unregister"])
 def test_blocked_submit_races(during_submit: str) -> None:
     entered, release = threading.Event(), threading.Event()
+    wait_ok: list[bool] = []
 
     def _block(_r: GenerationRequest, _w: _FakeWorker) -> None:
         entered.set()
-        release.wait(2.0)
+        wait_ok.append(release.wait(5.0))
 
     with _open({"r": _Sink()}, _block) as (w, a):
         cids: list[int] = []
         t = threading.Thread(target=lambda: cids.append(a.submit_request("r", 0, _req())))
         t.start()
-        assert entered.wait(2.0)
-        if during_submit == "cancel":
-            assert a.cancel("r", 0) is CO.DEFERRED_TO_SUBMIT
-            assert a.cancel("r", 0) is CO.CANCEL_PENDING
-        else:
-            a.unregister_stream("r")
-        release.set()
-        t.join(2.0)
-        assert not t.is_alive() and len(cids) == 1
+        try:
+            assert entered.wait(5.0)
+            if during_submit == "cancel":
+                assert a.cancel("r", 0) is CO.DEFERRED_TO_SUBMIT
+                assert a.cancel("r", 0) is CO.CANCEL_PENDING
+            else:
+                a.unregister_stream("r")
+        finally:
+            release.set()
+            t.join(5.0)
+        assert not t.is_alive() and wait_ok == [True] and len(cids) == 1
         assert w.aborted == cids
 
 
@@ -561,20 +574,9 @@ def test_direct_worker_main_lifecycle_and_validation(monkeypatch: pytest.MonkeyP
     assert built[-1].engine.peer_response_packer is not None
 
 
-def test_start_thread_surfaces_event_loop_error_before_and_while_alive() -> None:
+def test_start_thread_preserves_alive_path_and_raises_after_crash_exit() -> None:
     stub = _FakeWorker()
     stop_ev, err_q = threading.Event(), queue.Queue[Exception]()
-    unstarted = ManagedThread(
-        lambda: not stop_ev.wait(0.05), error_queue=err_q, name="cold_start", stop_event=stop_ev
-    )
-    setattr(stub.engine, "_event_loop_error", RuntimeError("kv oom"))
-    with pytest.raises(RequestError, match="kv oom"):
-        worker_mod.GenerationExecutorWorker.start_thread(
-            cast(worker_mod.GenerationExecutorWorker, stub), unstarted
-        )
-    assert unstarted.ident is None and not unstarted.is_alive()
-
-    setattr(stub.engine, "_event_loop_error", None)
     alive = ManagedThread(
         lambda: not stop_ev.wait(0.05), error_queue=err_q, name="alive_crash", stop_event=stop_ev
     )
@@ -584,13 +586,76 @@ def test_start_thread_surfaces_event_loop_error_before_and_while_alive() -> None
     try:
         assert alive.is_alive()
         setattr(stub.engine, "_event_loop_error", RuntimeError("mid-flight crash"))
-        with pytest.raises(RequestError, match="mid-flight crash"):
-            worker_mod.GenerationExecutorWorker.start_thread(
-                cast(worker_mod.GenerationExecutorWorker, stub), alive
-            )
+        # Default ZMQ path: alive response thread returns without raising so errors are not parked.
+        worker_mod.GenerationExecutorWorker.start_thread(
+            cast(worker_mod.GenerationExecutorWorker, stub), alive
+        )
     finally:
         alive.stop()
         alive.join(timeout=2.0)
+    assert not alive.is_alive() and alive.ident is not None
+    with pytest.raises(RequestError, match="mid-flight crash"):
+        worker_mod.GenerationExecutorWorker.start_thread(
+            cast(worker_mod.GenerationExecutorWorker, stub), alive
+        )
+    assert not alive.is_alive()
+
+    setattr(stub.engine, "_event_loop_error", None)
+    worker_mod.GenerationExecutorWorker.start_thread(
+        cast(worker_mod.GenerationExecutorWorker, stub), alive
+    )
+    assert not alive.is_alive()
+
+    # Direct adapter rejects requests immediately once _event_loop_error is set and releases handles.
+    sink = _Sink()
+    with _open({"s": sink}) as (w, a):
+        req_q, rel_q = _req(), MagicMock()
+        setattr(req_q, "multimodal_params", SimpleNamespace(release_handles=rel_q))
+        a.submit_request("s", 0, req_q, queued=True)
+        setattr(w.engine, "_event_loop_error", RuntimeError("kv oom"))
+        assert a.flush_queued() == 1 and rel_q.call_count == 1
+        assert len(sink.items) == 1 and sink.items[0].is_error
+        assert "kv oom" in (sink.items[0].error_message or "") and not w._results
+
+
+@pytest.mark.parametrize("with_existing", [False, True], ids=["alone", "with_in_flight"])
+def test_mid_submit_crash_before_results_store_delivers_single_error(with_existing: bool) -> None:
+    sink = _Sink()
+    triggered = False
+
+    def _crash_before_store(_req: GenerationRequest, wk: _FakeWorker) -> None:
+        nonlocal triggered
+        if triggered:
+            return
+        triggered = True
+        setattr(wk.engine, "_event_loop_error", RuntimeError("kv oom"))
+        assert wk._await_response_helper(timeout=0.01) is False
+
+    w = _FakeWorker()
+    a = dg.DirectWorkerAdapter(w)
+    try:
+        a.register_stream("s", sink)
+        c0 = a.submit_request("s", 0, _req()) if with_existing else None
+        w._on_before_store = _crash_before_store
+        c1 = a.submit_request("s", 1, _req())
+        expected = {0, 1} if with_existing else {1}
+        assert {i.handle for i in sink.items} == expected and len(sink.items) == len(expected)
+        assert all(i.is_error and "kv oom" in (i.error_message or "") for i in sink.items)
+        assert c1 not in w._results and (c0 is None or c0 not in w._results)
+    finally:
+        a.close()
+
+    # Concurrent broadcast + _finish on the same entry produces exactly one terminal item.
+    sink_dup = _Sink()
+
+    def _crash_after_store(_req: GenerationRequest, wk: _FakeWorker) -> None:
+        setattr(wk.engine, "_event_loop_error", RuntimeError("race oom"))
+        assert wk._await_response_helper(timeout=0.01) is False
+
+    with _open({"s": sink_dup}, on_submit=_crash_after_store) as (wd, ad):
+        cid = ad.submit_request("s", 0, _req())
+        assert len(sink_dup.items) == 1 and sink_dup.items[0].is_error
+        assert cid not in wd._results
 
 
 def test_step_batch_suppresses_post_final_and_aborts_non_final_decode_error(
@@ -662,12 +727,13 @@ def test_unsubmitted_request_multimodal_handles_released() -> None:
 def test_retiring_blocks_handle_reuse_and_avoids_close_duplicate() -> None:
     in_push, allow_ret = threading.Event(), threading.Event()
     pushed: list[dg.DirectResponseItem] = []
+    wait_ok: list[bool] = []
 
     class _BlockingSink:
         def try_push_batch(self, items: Sequence[dg.DirectResponseItem]) -> bool:
             if any(i.handle == 0 and not i.is_error for i in items):
                 in_push.set()
-                allow_ret.wait(2.0)
+                wait_ok.append(allow_ret.wait(5.0))
             pushed.extend(items)
             return True
 
@@ -677,21 +743,120 @@ def test_retiring_blocks_handle_reuse_and_avoids_close_duplicate() -> None:
     w = _FakeWorker()
     a = dg.DirectWorkerAdapter(w)
     a.register_stream("s", _BlockingSink())
+    stream = a._streams["s"]
     c0, c1 = a.submit_request("s", 0, _req()), a.submit_request("s", 1, _req())
     t = threading.Thread(target=lambda: w.deliver([_rsp(c0, [7], final=True)]))
     t.start()
-    assert in_push.wait(2.0)
-    assert a.resolve_client_id("s", 0) is None and a.cancel("s", 0) is CO.NOT_FOUND
-    with pytest.raises(ValueError, match="Duplicate handle"):
-        a.submit_request("s", 0, _req())
-    a.close()
-    allow_ret.set()
-    t.join(2.0)
-    assert not t.is_alive() and c1 in w.aborted and c0 not in w.aborted
+    try:
+        assert in_push.wait(5.0)
+        assert a.resolve_client_id("s", 0) is None and a.cancel("s", 0) is CO.NOT_FOUND
+        with pytest.raises(ValueError, match="Duplicate handle"):
+            a.submit_request("s", 0, _req())
+        a.close()
+    finally:
+        allow_ret.set()
+        t.join(5.0)
+    assert not t.is_alive() and wait_ok == [True] and stream.pushing == 0
+    assert c1 in w.aborted and c0 not in w.aborted
     by_h0 = [i for i in pushed if i.handle == 0]
     by_h1 = [i for i in pushed if i.handle == 1]
     assert len(by_h0) == 1 and by_h0[0].token_ids == ((7,),) and not by_h0[0].is_error
     assert len(by_h1) == 1 and by_h1[0].error_message == "adapter closed"
+    assert pushed[-1].error_message == "adapter closed"
+
+
+def test_close_ordering_after_in_flight_pushes_and_rejecting_close_sink() -> None:
+    # 1. Multi-stream step behind a slow sink + concurrent close(): every downstream stream
+    #    receives its decided non-final token BEFORE its deferred "adapter closed" error.
+    slow_entered, slow_release = threading.Event(), threading.Event()
+    wait_ok: list[bool] = []
+    slow_items: list[dg.DirectResponseItem] = []
+
+    class _SlowSink:
+        def try_push_batch(self, items: Sequence[dg.DirectResponseItem]) -> bool:
+            if any(not i.is_error for i in items):
+                slow_entered.set()
+                wait_ok.append(slow_release.wait(5.0))
+            slow_items.extend(items)
+            return True
+
+        def on_backpressure_disconnect(self, _reason: str) -> None:
+            pass
+
+    w = _FakeWorker()
+    a = dg.DirectWorkerAdapter(w)
+    a.register_stream("slow", _SlowSink())
+    s_slow = a._streams["slow"]
+    downstream_sinks = {f"d{i}": _Sink() for i in range(6)}
+    downstream_streams = []
+    for sid, sink in downstream_sinks.items():
+        a.register_stream(sid, sink)
+        downstream_streams.append(a._streams[sid])
+    c_slow = a.submit_request("slow", 0, _req())
+    c_down = [a.submit_request(sid, 0, _req()) for sid in downstream_sinks]
+    batch = [_rsp(c_slow, [1], final=False)] + [_rsp(c, [2], final=False) for c in c_down]
+    t = threading.Thread(target=lambda: w.deliver(batch))
+    t.start()
+    try:
+        assert slow_entered.wait(5.0)
+        a.close()
+    finally:
+        slow_release.set()
+        t.join(5.0)
+    assert not t.is_alive() and wait_ok == [True] and s_slow.pushing == 0
+    assert [i.error_message for i in slow_items] == [None, "adapter closed"]
+    for sid, s_obj in zip(downstream_sinks, downstream_streams):
+        items = downstream_sinks[sid].items
+        assert s_obj.pushing == 0
+        assert len(items) == 2 and not items[0].is_error and items[0].token_ids == ((2,),)
+        assert items[1].is_error and items[1].error_message == "adapter closed"
+
+    # 2. Crash with two queued entries on one stream + concurrent close(): no duplicate error,
+    #    terminal close item for remaining entry arrives last, pushing == 0.
+    q_entered, q_release = threading.Event(), threading.Event()
+    q_wait_ok: list[bool] = []
+    q_items: list[dg.DirectResponseItem] = []
+
+    class _QueuedCrashSink:
+        def try_push_batch(self, items: Sequence[dg.DirectResponseItem]) -> bool:
+            if {i.handle for i in items} == {1, 2}:
+                q_entered.set()
+                q_wait_ok.append(q_release.wait(5.0))
+            q_items.extend(items)
+            return True
+
+        def on_backpressure_disconnect(self, _reason: str) -> None:
+            pass
+
+    w2 = _FakeWorker()
+    a2 = dg.DirectWorkerAdapter(w2)
+    a2.register_stream("s", _QueuedCrashSink())
+    s2 = a2._streams["s"]
+    a2.submit_request("s", 0, _req())
+    a2.submit_request("s", 1, _req(), queued=True)
+    a2.submit_request("s", 2, _req(), queued=True)
+    setattr(w2.engine, "_event_loop_error", RuntimeError("kv oom"))
+    t2 = threading.Thread(target=lambda: w2._await_response_helper(timeout=0.01))
+    t2.start()
+    try:
+        assert q_entered.wait(5.0)
+        a2.close()
+    finally:
+        q_release.set()
+        t2.join(5.0)
+    assert not t2.is_alive() and q_wait_ok == [True] and s2.pushing == 0
+    assert {i.handle for i in q_items} == {0, 1, 2} and len(q_items) == 3
+    assert all(i.is_error and "kv oom" in (i.error_message or "") for i in q_items)
+
+    # 3. Rejecting or raising sink during close() still receives disconnect notice and aborts work.
+    for boom in (False, True):
+        bad = _Sink(reject=not boom, boom=boom)
+        w3 = _FakeWorker()
+        a3 = dg.DirectWorkerAdapter(w3)
+        a3.register_stream("bad", bad)
+        c3 = a3.submit_request("bad", 0, _req())
+        a3.close()
+        assert len(bad.disconnects) == 1 and c3 in w3.aborted
 
 
 def test_release_failure_does_not_abort_healthy_stream_delivery(
