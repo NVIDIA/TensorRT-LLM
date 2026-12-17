@@ -3478,12 +3478,20 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         finally:
             if getattr(self, "_is_supervised", False):
                 stopped = self._stop_dispatch_thread(drain=False)
+                close_result_queue = False
                 with self._get_admission_lock():
                     if stopped or getattr(self, "_dispatcher_exited", False):
-                        if getattr(self, "result_queue", None) is not None:
-                            self.result_queue.close()
+                        close_result_queue = True
                     else:
                         self._result_queue_close_deferred = True
+                result_queue = getattr(self, "result_queue", None)
+                if result_queue is not None:
+                    if close_result_queue:
+                        result_queue.close()
+                    else:
+                        abandon = getattr(result_queue, "abandon_on_del", None)
+                        if callable(abandon):
+                            abandon()
             # Drain submitted postprocessing tasks, then fail requests whose
             # terminal reply did not arrive before the pool closed.
             error = EngineDeadError(RuntimeError("Attached frontend shut down"))

@@ -432,8 +432,6 @@ class SupervisedWorkerConfig:
     bounded_send_timeout_ms: int = 1000
     sndhwm: int = 128
     rcvhwm: int = 128
-    forbid_frontend_cancel_all: bool = True
-    forbid_frontend_shutdown: bool = True
 
     def __post_init__(self) -> None:
         for limit in (self.bounded_send_timeout_ms, self.sndhwm, self.rcvhwm):
@@ -574,9 +572,7 @@ class SupervisedEngineConfig(SupervisedWorkerConfig):
             supervised_config=SupervisedWorkerConfig(
                 bounded_send_timeout_ms=self.bounded_send_timeout_ms,
                 sndhwm=self.sndhwm,
-                rcvhwm=self.rcvhwm,
-                forbid_frontend_cancel_all=self.forbid_frontend_cancel_all,
-                forbid_frontend_shutdown=self.forbid_frontend_shutdown))
+                rcvhwm=self.rcvhwm))
 
 
 class WorkerCommIpcAddrs(NamedTuple):

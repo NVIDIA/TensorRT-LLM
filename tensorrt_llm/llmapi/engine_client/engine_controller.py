@@ -563,7 +563,8 @@ class EngineController:
                 name="engine_owner_shutdown",
             )
         ) as owner:
-            if not send_shutdown_sentinel(owner, strict=True, timeout_ms=0):
+            send_timeout_ms = min(500, max(0, int((deadline - time.monotonic()) * 1000)))
+            if not send_shutdown_sentinel(owner, strict=True, timeout_ms=send_timeout_ms):
                 raise RuntimeError("Owner shutdown delivery failed")
             self._wait_for_exit(deadline, owner, leader_only=leader_only)
 

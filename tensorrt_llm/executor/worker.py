@@ -712,16 +712,39 @@ def worker_main(
         if owner_queue is None:
             return
         with closing(owner_queue):
-            request_queue.close()
-            worker_init_status_queue.close()
-            if publisher_stopped and frontend_result_queues is not None:
-                for lane in frontend_result_queues:
-                    lane.close()
-            if owner_stopped and publisher_stopped:
-                from .zmq_wire.worker_bridge import send_shutdown_sentinel
-                if not send_shutdown_sentinel(
-                        owner_queue, sub_tag=1, strict=True):
-                    logger.warning("Owner shutdown ACK delivery failed")
+            try:
+                owner_identity = getattr(
+                    getattr(owner_queue, "queue", owner_queue),
+                    "_last_identity", None)
+                if owner_stopped and publisher_stopped and owner_identity is not None:
+                    from .zmq_wire.worker_bridge import send_shutdown_sentinel
+                    if not send_shutdown_sentinel(
+                            owner_queue, sub_tag=1, strict=True):
+                        logger.warning("Owner shutdown ACK delivery failed")
+            finally:
+                try:
+                    request_queue.close()
+                finally:
+                    try:
+                        worker_init_status_queue.close()
+                    finally:
+                        if frontend_result_queues is not None:
+                            if publisher_stopped:
+                                first_err: Optional[BaseException] = None
+                                for lane in frontend_result_queues:
+                                    try:
+                                        lane.close()
+                                    except Exception as exc:
+                                        if first_err is None:
+                                            first_err = exc
+                                if first_err is not None:
+                                    raise first_err
+                            else:
+                                for lane in frontend_result_queues:
+                                    abandon = getattr(lane, "abandon_on_del",
+                                                      None)
+                                    if callable(abandon):
+                                        abandon()
 
     def notify_proxy_threads_to_quit(raise_on_failure: bool = True) -> None:
         nonlocal notified_proxy_threads, worker_publisher_stopped, all_result_lanes_failed
@@ -1160,11 +1183,11 @@ def worker_main(
         if is_leader and supervised is not None:
             owner_stopped = True
     finally:
-        close_supervised_queues(publisher_stopped=worker_publisher_stopped)
+        resp_thread = getattr(worker, "await_response_thread", None)
+        publisher_stopped = worker_publisher_stopped or (
+            resp_thread is None or not resp_thread.is_alive())
+        close_supervised_queues(publisher_stopped=publisher_stopped)
         if is_leader and response_shm_token is not None:
-            resp_thread = getattr(worker, "await_response_thread", None)
-            publisher_stopped = worker_publisher_stopped or (
-                resp_thread is None or not resp_thread.is_alive())
             if publisher_stopped:
                 # Sweep rank 0's response SHM token only when no proxy consumer
                 # can still be draining buffered frames (all result lanes failed

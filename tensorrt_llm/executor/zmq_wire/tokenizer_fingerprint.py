@@ -127,7 +127,11 @@ def compute_local_tokenizer_fingerprint(
             if path.is_file():
                 files[name] = _file_sha256_hex(path)
     bos_raw = getattr(hf_tokenizer, "bos_token_id", None)
-    bos = int(bos_raw) if isinstance(bos_raw, int) and not isinstance(bos_raw, bool) else None
+    bos = (
+        int(bos_raw)
+        if isinstance(bos_raw, int) and not isinstance(bos_raw, bool) and 0 <= bos_raw < (1 << 31)
+        else None
+    )
     return LocalTokenizerFingerprint(
         vocab_size=int(vocab_size),
         eos_token_ids=tuple(sorted(eos_ids)),

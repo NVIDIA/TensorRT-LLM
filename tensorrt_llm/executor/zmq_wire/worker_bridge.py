@@ -1302,7 +1302,7 @@ def worker_decode_raw_frame(
     tag, sub_tag, payload = unpack_raw_frame(raw_bytes, hmac_key, verify_hmac=verify_hmac)
     config = getattr(worker, "supervised_config", None)
     if tag == ChannelTag.SHUTDOWN_SENTINEL:
-        if config is not None and config.forbid_frontend_shutdown:
+        if config is not None:
             raise FrontendPermissionError("Frontend shutdown is forbidden")
         _bump_stat("proto_frames_recv")
         return [None]
@@ -1333,7 +1333,7 @@ def worker_decode_raw_frame(
             for req in requests
         ]
     if kind == "cancel_batch":
-        if config is not None and config.forbid_frontend_cancel_all and cmsg.cancel_batch.all:
+        if config is not None and cmsg.cancel_batch.all:
             raise FrontendPermissionError("Frontend cancel-all is forbidden")
         cb = decode_cancel_batch(cmsg.cancel_batch)
         handles: list[int] = []

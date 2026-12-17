@@ -4630,3 +4630,175 @@ def test_mpi_comm_submit_forwards_fn_kwarg_and_avoids_peer_desync_on_rank0_start
         assert peer_calls[0][1][2] == {}
     finally:
         session2.shutdown(wait=True)
+
+
+def test_get_info_tolerates_null_or_non_int_token_ids_and_stub_sampler(tmp_path: Path):
+    worker = _Worker()
+    worker._hf_model_dir = tmp_path
+    (tmp_path / "config.json").write_text('{"bos_token_id":1,"pad_token_id":0,"eos_token_id":2}')
+    (tmp_path / "generation_config.json").write_text(
+        '{"bos_token_id":[1,2],"pad_token_id":null,"eos_token_id":2}'
+    )
+    (tmp_path / "tokenizer.json").write_bytes(b"{}")
+    worker.llm_args.enable_chunked_prefill = True
+    mode = SimpleNamespace(use_one_engine=lambda: True, is_sa=lambda: False)
+    worker.llm_args.speculative_config = SimpleNamespace(spec_dec_mode=mode)
+    worker.engine.sampler = object()
+    server = ZmqControlServer(worker, "inproc://info-null", b"test")
+    worker.supervised_config = True
+    server.prepare_metadata()
+    caps = server._get_info().capabilities
+    assert caps.model.HasField("bos_token_id") and caps.model.bos_token_id == 1
+    assert caps.model.HasField("pad_token_id") and caps.model.pad_token_id == 0
+    assert caps.model.chunked_prefill
+    assert caps.tokenizer.files_sha256
+    assert list(caps.sampling.min_p.values) == [0]
+
+    # Non-int/negative/out-of-range values across all sources must be ignored without aborting metadata.
+    (tmp_path / "config.json").write_text(
+        '{"bos_token_id":2147483648,"pad_token_id":true,"eos_token_id":2}'
+    )
+    (tmp_path / "generation_config.json").write_text('{"bos_token_id":"bad","pad_token_id":-1}')
+    server.prepare_metadata()
+    caps2 = server._get_info().capabilities
+    assert not caps2.model.HasField("bos_token_id")
+    assert not caps2.model.HasField("pad_token_id")
+    assert caps2.model.chunked_prefill
+
+
+def test_stop_workers_passes_bounded_positive_timeout_ms(session, monkeypatch):
+    controller = EngineController(mpi_session=session, shutdown_timeout_s=2.0)
+    seen_timeouts: list[int] = []
+
+    def fake_send(_owner, *, strict=None, timeout_ms=500):
+        assert strict is True
+        seen_timeouts.append(timeout_ms)
+        return True
+
+    monkeypatch.setattr(controller_mod, "send_shutdown_sentinel", fake_send)
+    monkeypatch.setattr(controller, "_wait_for_exit", Mock())
+    controller._stop_workers(time.monotonic() + 5.0)
+    controller._stop_workers(time.monotonic() + 0.12)
+    controller._stop_workers(time.monotonic() - 1.0)
+    assert seen_timeouts[0] == 500
+    assert 0 < seen_timeouts[1] <= 120
+    assert seen_timeouts[2] == 0
+
+
+def test_attached_supervised_shutdown_abandons_deferred_result_queue():
+    proxy: Any = GenerationExecutorFrontendProxy.__new__(GenerationExecutorFrontendProxy)
+    proxy._is_supervised = True
+    proxy.doing_shutdown = False
+    proxy._fatal_error = None
+    proxy._results = {}
+    proxy._thinking_requests = {}
+    proxy._thinking_lock = threading.Lock()
+    proxy._admission_lock = threading.RLock()
+    proxy._frontend_postproc_pool = None
+    proxy._proto_admin_client = None
+    proxy._proto_control_client = None
+    proxy._dispatcher_exited = False
+    proxy._result_queue_close_deferred = False
+    proxy._request_sender = None
+    proxy.request_queue = None
+    proxy.rpc_client = None
+    proxy._worker_process_monitor = None
+    proxy._error_queue = None
+    proxy._worker_confirmed_dead = False
+    proxy._wait_inflight_submits = Mock()
+    proxy._stop_dispatch_thread = Mock(return_value=False)
+    proxy._close_request_sender = Mock()
+    proxy._abandon_request_queue_if_sender_alive = Mock(return_value=False)
+    proxy._check_supervised_engine_dead_marker = Mock()
+    proxy._reset_proxy_wire_state = Mock()
+    proxy.result_queue = SimpleNamespace(close=Mock(), abandon_on_del=Mock())
+
+    proxy.shutdown()
+    assert proxy._result_queue_close_deferred is True
+    proxy.result_queue.close.assert_not_called()
+    proxy.result_queue.abandon_on_del.assert_called_once()
+
+
+def test_supervised_worker_exit_and_live_lanes_teardown(session, monkeypatch):
+    # 1. Queue-close failure after owner shutdown still delivers the owner shutdown ACK first.
+    real_ipc_queue = worker_mod.IpcQueue
+    real_send_sentinel = worker_bridge.send_shutdown_sentinel
+    events: list[str] = []
+    ack_results: list[bool] = []
+
+    def _recording_send_sentinel(queue_obj, sub_tag=0, **kwargs):
+        res = real_send_sentinel(queue_obj, sub_tag=sub_tag, **kwargs)
+        if sub_tag == 1:
+            events.append("ack")
+            ack_results.append(res)
+        return res
+
+    def _failing_request_close_queue(*args, **kwargs):
+        q = real_ipc_queue(*args, **kwargs)
+        if kwargs.get("name") == "worker_request_queue":
+            real_close = q.close
+
+            def _close_and_fail():
+                q.close = real_close
+                events.append("request_close")
+                real_close()
+                raise RuntimeError("request_queue close failed")
+
+            q.close = _close_and_fail
+        return q
+
+    monkeypatch.setattr(worker_bridge, "send_shutdown_sentinel", _recording_send_sentinel)
+    monkeypatch.setattr(worker_mod, "IpcQueue", _failing_request_close_queue)
+    controller = EngineController(mpi_session=session, shutdown_timeout_s=2.0)
+    worker = _Worker()
+    controller.start(worker_cls=Mock(return_value=worker))
+    controller.shutdown()
+    assert events == ["ack", "request_close"]
+    assert ack_results == [True]
+
+    # 2. WorkerExit before notify_proxy_threads_to_quit with a dead await_response_thread
+    # computes publisher_stopped=True, closes lanes, and skips ROUTER ACK when no owner connected.
+    monkeypatch.setattr(worker_bridge, "send_shutdown_sentinel", real_send_sentinel)
+    monkeypatch.setattr(worker_mod, "IpcQueue", real_ipc_queue)
+
+    class _SuppressWorkerExit(_Worker):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.await_response_thread = SimpleNamespace(is_alive=lambda: False)
+
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            return exc_type is worker_mod.GenerationExecutorWorker.WorkerExit
+
+        def abort_request(self, handle):
+            raise worker_mod.GenerationExecutorWorker.WorkerExit()
+
+    controller_we = EngineController(mpi_session=session, shutdown_timeout_s=2.0)
+    worker_we = _SuppressWorkerExit()
+    controller_we.start(worker_cls=Mock(return_value=worker_we))
+    req_q = IpcQueue(
+        (controller_we.config.request_addr, controller_we.config.hmac_key),
+        is_server=False,
+        socket_type=zmq.PUSH,
+    )
+    try:
+        worker_bridge.send_raw_proto(req_q, ChannelTag.CLIENT_MESSAGE, 0, encode_cancel_batch([99]))
+        # Worker must exit cleanly without ValueError("ROUTER socket requires identity").
+        assert controller_we.mpi_futures[0].result(timeout=5) is None
+        assert all(lane.queue.socket is None for lane in worker_we.frontend_result_queues)
+    finally:
+        req_q.close()
+        controller_we.shutdown()
+
+    # 3. Live publisher timeout abandons result lanes on GC instead of leaving them to __del__.
+    controller2 = EngineController(mpi_session=session, shutdown_timeout_s=2.0)
+    worker2 = _Worker()
+    live_thread = Mock()
+    live_thread.is_alive.return_value = True
+    worker2.await_response_thread = live_thread
+    controller2.start(worker_cls=Mock(return_value=worker2))
+    controller2.shutdown()
+    assert not controller2._owner_ack_received
+    assert all(getattr(lane, "_skip_del_close", False) for lane in worker2.frontend_result_queues)
+    for lane in worker2.frontend_result_queues:
+        lane.close()
+    worker_bridge.reset_worker_wire_state()

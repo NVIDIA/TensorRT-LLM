@@ -578,13 +578,15 @@ def _model_metadata(worker: BaseWorker, model: object, caps: capabilities_pb2.Ca
         )
     hf = getattr(tokenizer, "tokenizer", None) or tokenizer
     for name in ("bos_token_id", "pad_token_id"):
-        value = generation.get(name, config.get(name))
-        if value is None:
-            value = getattr(pretrained, name, None)
-        if value is None:
-            value = getattr(hf, name, None)
-        if value is not None:
-            setattr(caps.model, name, value)
+        for value in (
+            generation.get(name),
+            config.get(name),
+            getattr(pretrained, name, None),
+            getattr(hf, name, None),
+        ):
+            if type(value) is int and 0 <= value < (1 << 31):
+                setattr(caps.model, name, value)
+                break
     eos_ids = []
     for source in (
         config.get("eos_token_id"),
@@ -656,7 +658,8 @@ def _generation_capabilities(worker: BaseWorker, caps: capabilities_pb2.Capabili
         lp.prompt.cached_prefix = capabilities_pb2.PROMPT_LOGPROBS_CACHED_PREFIX_BYPASS_REUSE
     if one_model:
         sampler = getattr(worker.engine, "sampler", None)
-        features = sampler.sampling_capabilities() if sampler is not None else None
+        get_caps = getattr(sampler, "sampling_capabilities", None)
+        features = get_caps() if callable(get_caps) else None
 
         sampling.max_num_sequences = 1
         for field in (stop.min_tokens, sampling.no_repeat_ngram_size):
