@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from _inkling2_cpu_manager import cpu_manager, small_text_config, stub_pages
+from _inkling2_cpu_manager import cpu_manager, give_slots, small_text_config, stub_pages
 
 from tensorrt_llm._torch.modeling_v2.models.inkling2.config import InklingDims
 from tensorrt_llm._torch.modeling_v2.models.inkling2.inkling_2_small_nvfp4__sm_103__tep4 import (
@@ -42,9 +42,7 @@ def _decode_step(monkeypatch):
         sliding=[[-1, -1, -1, 3, 4, 5], [0, 1], [7]],
         full=[list(range(6)), [0, 1], [7]],
     )
-    manager.prepare_resources(
-        SimpleNamespace(all_requests=lambda: [SimpleNamespace(py_request_id=r) for r in range(3)])
-    )
+    give_slots(manager, {0: 6, 1: 2, 2: 4})
     dims = InklingDims.from_config(small_text_config(sliding_window_size=8))
     kv_lens = [c + 1 for c in _CACHED]
 
@@ -108,7 +106,7 @@ def test_the_pre_replay_hook_stages_the_step_in_place(monkeypatch):
     hook(key=None, num_tokens=3, static_tensors={}, current_inputs={"attn_metadata": metadata(0)})
     assert manager.step_slots.data_ptr() == slots_ptr
     assert manager.step_tables.data_ptr() == tables_ptr
-    assert manager.step_slots[:3].tolist() == manager._conv_slots.lookup([0, 1, 2])
+    assert manager.step_slots[:3].tolist() == [6, 2, 4]
     assert manager.step_tables[0, 0, :6].tolist() == [-1, -1, -1, 3, 4, 5]
 
 

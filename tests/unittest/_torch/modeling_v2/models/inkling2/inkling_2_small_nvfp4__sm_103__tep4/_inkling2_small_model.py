@@ -52,6 +52,7 @@ from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadat
 from tensorrt_llm._torch.configs import Inkling2Config
 from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2.models.inkling2.config import InklingDims
 from tensorrt_llm._torch.modeling_v2.models.inkling2.inkling_2_small_nvfp4__sm_103__tep4 import (
     cache,
     modeling,
@@ -110,6 +111,52 @@ def assert_logits_agree(actual: torch.Tensor, expected: torch.Tensor) -> None:
     assert agreement >= MIN_AGREEMENT, f"most likely tokens agree for {agreement:.1%}"
 
 
+def small_config(directory: str) -> Inkling2Config:
+    """The small geometry's config, as loaded from a checkpoint in `directory`."""
+    config = Inkling2Config(
+        text_config=dict(SMALL_TEXT), vision_config=dict(SMALL_VISION), image_token_id=IMAGE_ID
+    )
+    config._name_or_path = directory
+    config.torch_dtype = BF16
+    return config
+
+
+def small_manager(
+    config: Inkling2Config,
+    mapping: Mapping,
+    *,
+    disable_overlap_scheduler: bool = True,
+    is_disagg: bool = False,
+) -> cache.Inkling2KVCacheManager:
+    """The target's KV cache manager for the small geometry, built as the engine builds it: the
+    attention layers' geometry and their windows. The engine also tells it whether the overlap
+    scheduler runs and whether the server is disaggregated."""
+    dims = InklingDims.from_config(config.text_config)
+    windows = [MAX_SEQ_LEN if dims.is_global(layer) else WINDOW for layer in range(dims.num_layers)]
+    return cache.Inkling2KVCacheManager(
+        KvCacheConfig(
+            max_tokens=MAX_BATCH_SIZE * MAX_SEQ_LEN,
+            max_attention_window=windows,
+            enable_block_reuse=False,
+            enable_swa_scratch_reuse=False,
+            host_cache_size=0,
+        ),
+        CacheTypeCpp.SELF,
+        num_layers=dims.num_layers,
+        num_kv_heads=dims.num_kv_heads,
+        head_dim=dims.head_dim,
+        tokens_per_block=TOKENS_PER_BLOCK,
+        max_seq_len=MAX_SEQ_LEN,
+        max_batch_size=MAX_BATCH_SIZE,
+        mapping=mapping,
+        dtype=DataType.BF16,
+        vocab_size=dims.vocab_size,
+        pretrained_config=config,
+        disable_overlap_scheduler=disable_overlap_scheduler,
+        is_disagg=is_disagg,
+    )
+
+
 class SmallModel:
     """The target's shell on the small geometry at TP1/EP1, its KV cache manager, and requests
     stepped through them; see the module docstring. Close it (or use it as a context manager) to
@@ -121,11 +168,7 @@ class SmallModel:
         self._dir = tempfile.TemporaryDirectory(prefix="inkling2-small-")
         with open(os.path.join(self._dir.name, "hf_quant_config.json"), "w") as f:
             json.dump(small_quant_config(), f)
-        config = Inkling2Config(
-            text_config=dict(SMALL_TEXT), vision_config=dict(SMALL_VISION), image_token_id=IMAGE_ID
-        )
-        config._name_or_path = self._dir.name
-        config.torch_dtype = BF16
+        config = small_config(self._dir.name)
         self.config = config
         self.mapping = Mapping(world_size=1, tp_size=1, rank=0, moe_ep_size=1, moe_tp_size=1)
         self.model_config = ModelConfig(
@@ -143,31 +186,7 @@ class SmallModel:
         )
         self.model.post_load_weights()
         self.model.eval()
-        windows = [
-            MAX_SEQ_LEN if self.dims.is_global(layer) else WINDOW
-            for layer in range(self.dims.num_layers)
-        ]
-        self.manager = cache.Inkling2KVCacheManager(
-            KvCacheConfig(
-                max_tokens=MAX_BATCH_SIZE * MAX_SEQ_LEN,
-                max_attention_window=windows,
-                enable_block_reuse=False,
-                enable_swa_scratch_reuse=False,
-                host_cache_size=0,
-            ),
-            CacheTypeCpp.SELF,
-            num_layers=self.dims.num_layers,
-            num_kv_heads=self.dims.num_kv_heads,
-            head_dim=self.dims.head_dim,
-            tokens_per_block=TOKENS_PER_BLOCK,
-            max_seq_len=MAX_SEQ_LEN,
-            max_batch_size=MAX_BATCH_SIZE,
-            mapping=self.mapping,
-            dtype=DataType.BF16,
-            vocab_size=self.dims.vocab_size,
-            pretrained_config=config,
-            disable_overlap_scheduler=True,
-        )
+        self.manager = small_manager(config, self.mapping)
 
     def __enter__(self) -> "SmallModel":
         return self
@@ -195,7 +214,8 @@ class SmallModel:
 
     def conv_slot(self, request: LlmRequest) -> int:
         """The convolution-window slot the request holds."""
-        return self.manager._conv_slots.lookup([request.py_request_id])[0]
+        (slot,) = self.manager.state_slots([request.py_request_id])
+        return slot
 
     def release(self, request: LlmRequest) -> None:
         torch.cuda.synchronize()

@@ -1,17 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""`KVCacheManagerV2` with Inkling 2's short-convolution windows and the per-step buffers the
-forward reads.
+"""The KV cache with Inkling 2's short-convolution windows as recurrent state, and the per-step
+buffers the forward reads.
 
 Every decoder layer convolves four streams over the last 4 tokens: its keys and values (this
 rank's KV heads) and its attention and MoE outputs (the full hidden width). A request's step
-needs the 3 inputs of each stream before its first new token, so the manager keeps them, per
-layer and request, in a slot of four tensors `[slots, 3, C]` (bf16): `k`, `v`, `attn`, `mlp`.
+needs the 3 inputs of each stream before its first new token. `MambaHybridCacheManagerV2` keeps
+either attention pages or recurrent state on a layer, so the manager gives decoder layer `L` a
+recurrent twin, layer `num_layers + L`, whose state is `L`'s windows: four buffers of `[3, C]`
+(bf16) per slot, `k`, `v`, `attn` and `mlp` (`CONV_ROLES`). The base manager owns the slots: a
+request holds one from when the engine first prepares resources for it (`prepare_resources`, or
+`add_dummy_requests` for its warmup and CUDA-graph padding requests) until it frees the request's
+KV cache, and its slot is its row in every layer's windows. The slots are sized and budgeted with
+the attention pages: one for every request the KV cache's index pool admits (`resident_requests`)
+and one for every reserved dummy.
 
-A request takes a slot when the engine first prepares resources for it (`prepare_resources`, or
-`add_dummy_requests` for its warmup and CUDA-graph padding requests) and keeps it until the
-engine frees its KV cache. The windows are not part of the KV cache's prefix reuse, so block
-reuse must be off.
+The windows are not part of the KV cache's prefix reuse, so block reuse must be off.
 
 The forward reads each step's rows from buffers at fixed addresses, which a captured CUDA graph
 keeps. `step_slots` holds each row's slot. `step_tables` holds each row's page table per window
@@ -23,151 +27,257 @@ pre-replay hook calls it.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Iterable, List, Optional, Sequence
+from typing import Optional, Sequence
 
 import numpy as np
 import torch
 
-from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
+from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
+from tensorrt_llm._torch.pyexecutor.disagg_gen_prefetch import disagg_gen_prefetch_leases
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import _max_admissible_sequences
+from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
+    MambaHybridCacheManagerV2,
+    _get_num_cuda_graph_padding_dummy_slots,
+)
 from tensorrt_llm._utils import prefer_pinned
+from tensorrt_llm.runtime.kv_cache_manager_v2 import BufferConfig, DataRole
 
 from ..config import InklingDims, text_config_of
 
-if TYPE_CHECKING:
-    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
-    from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
-
-#: Slots beyond the resident requests: CUDA-graph padding and warmup requests.
-SPARE_SLOTS = 8
+#: Step rows beyond `max_batch_size`: the CUDA-graph padding and warmup batches.
+SPARE_ROWS = 8
 #: Inputs a width-4 window keeps.
 WINDOW = 3
+#: The buffer role of each convolved stream's windows on a layer's recurrent twin.
+CONV_ROLES = {name: DataRole(f"inkling_conv_{name}") for name in ("k", "v", "attn", "mlp")}
+_BYTES_PER_VALUE = torch.bfloat16.itemsize
+#: The request `KVCacheManagerV2` splits its pools for when `kv_cache_config.avg_seq_len` is unset:
+#: 2048 tokens of history and the next one.
+FALLBACK_TYPICAL_TOKENS = 2049
 
 
-class ConvSlots:
-    """Which short-convolution slot each live request owns.
+def window_widths(dims: InklingDims, tp_size: int) -> dict[str, int]:
+    """The channels of each stream's windows on one rank: its KV heads, or the hidden width."""
+    kv_width = dims.num_kv_heads * dims.head_dim // tp_size
+    return {"k": kv_width, "v": kv_width, "attn": dims.hidden_size, "mlp": dims.hidden_size}
 
-    A request keeps its slot, and so its windows, from its first step until it is released, also
-    while it is paused; a released slot goes to the next new request.
+
+def window_bytes_per_slot(dims: InklingDims, tp_size: int) -> int:
+    """The bytes one slot's windows take over every layer, on one rank."""
+    per_layer = sum(window_widths(dims, tp_size).values()) * WINDOW * _BYTES_PER_VALUE
+    return dims.num_layers * per_layer
+
+
+def resident_requests(
+    max_batch_size: int,
+    mapping,
+    *,
+    is_disagg: bool,
+    disable_overlap_scheduler: bool,
+    gen_preemption_headroom: int = 0,
+) -> int:
+    """The requests that hold a slot of windows at once: every sequence the KV cache's index pool
+    admits (`KVCacheManagerV2.max_admissible_sequences`).
+
+    A request holds its slot for as long as it holds its KV cache. The index pool admits
+    `max_batch_size` requests for each pipeline stage, and the requests that GEN preemption pauses.
+    It admits `max_batch_size` more under the overlap scheduler without pipeline parallelism: a
+    request that retires keeps its cache while the request that replaces it starts. In
+    disaggregated serving it admits the same number more, and the requests that a generation
+    server prefetches.
+    """
+    return _max_admissible_sequences(
+        max_batch_size,
+        mapping,
+        is_disagg=is_disagg,
+        disable_overlap_scheduler=disable_overlap_scheduler,
+        gen_preemption_headroom=gen_preemption_headroom,
+        prefetch_headroom=disagg_gen_prefetch_leases(is_disagg=is_disagg, mapping=mapping),
+    )
+
+
+class Inkling2StateMetadata(Mamba2Metadata):
+    """The Mamba metadata the engine builds beside a recurrent-state cache manager.
+
+    The forward reads each row's slot from the manager's step buffers (`stage_step`), so a step
+    prepares nothing here.
     """
 
-    def __init__(self, num_slots: int):
-        self.num_slots = num_slots
-        self._slot_of: dict[int, int] = {}
-        self._free = list(range(num_slots - 1, -1, -1))
+    def prepare(self, attn_metadata) -> None:
+        pass
 
-    def acquire(self, request_ids: Iterable[int]) -> list[int]:
-        """Each request's slot; a request seen for the first time gets a free one."""
-        slots = []
-        for request_id in request_ids:
-            slot = self._slot_of.get(request_id)
-            if slot is None:
-                if not self._free:
-                    raise RuntimeError(
-                        f"all {self.num_slots} short-convolution slots are in use; "
-                        "more requests are live than the KV cache manager admits"
-                    )
-                slot = self._free.pop()
-                self._slot_of[request_id] = slot
-            slots.append(slot)
-        return slots
-
-    def lookup(self, request_ids: Iterable[int]) -> list[int]:
-        """Each request's slot; a request that holds none is an error."""
-        try:
-            return [self._slot_of[request_id] for request_id in request_ids]
-        except KeyError as missing:
-            raise RuntimeError(
-                f"request {missing.args[0]} holds no short-convolution slot: the KV cache manager "
-                "prepared no resources for it"
-            ) from None
-
-    def release(self, request_id: int) -> None:
-        """Free the request's slot; a request that never got one is ignored."""
-        slot = self._slot_of.pop(request_id, None)
-        if slot is not None:
-            self._free.append(slot)
+    def prepare_steady_gen_step(self, attn_metadata) -> None:
+        pass
 
 
-class Inkling2KVCacheManager(KVCacheManagerV2):
+class Inkling2KVCacheManager(MambaHybridCacheManagerV2):
     """The KV cache plus each request's short-convolution windows, for every rank-local layer.
 
-    Block reuse is refused: a reused prefix would come without the convolution windows of the
-    tokens it covers.
+    The engine builds it as it builds `KVCacheManagerV2`, from the attention layers' geometry;
+    the manager adds the layers' recurrent twins. Block reuse is refused: a reused prefix would
+    come without the convolution windows of the tokens it covers.
     """
 
+    #: A twin's slots are addressed through its keys' windows.
+    _state_anchor_role = CONV_ROLES["k"]
+    #: See `Inkling2StateMetadata`.
+    mamba_metadata_cls = Inkling2StateMetadata
+
     def __init__(
-        self, *args, pretrained_config=None, mapping=None, max_batch_size: int = 1, **kwargs
+        self,
+        kv_cache_config,
+        kv_cache_type,
+        *,
+        num_layers: int,
+        num_kv_heads,
+        mapping,
+        pretrained_config=None,
+        max_batch_size: int = 1,
+        layer_mask: Optional[Sequence[bool]] = None,
+        **kwargs,
     ):
-        super().__init__(
-            *args,
-            pretrained_config=pretrained_config,
-            mapping=mapping,
-            max_batch_size=max_batch_size,
-            **kwargs,
-        )
-        if self.enable_block_reuse:
+        if kv_cache_config.enable_block_reuse:
             raise ValueError(
                 "Inkling2KVCacheManager does not support KV cache block reuse: a reused prefix "
                 "comes without its short-convolution windows. Set "
                 "kv_cache_config.enable_block_reuse to false."
             )
         dims = InklingDims.from_config(text_config_of(pretrained_config))
-        tp = mapping.tp_size if mapping is not None else 1
-        kv_width = dims.num_kv_heads * dims.head_dim // tp
-        # Every sequence the manager admits holds its windows: a retiring request keeps its slot
-        # one more iteration under the overlap scheduler, and a request paused by GEN preemption
-        # keeps its slot, so the base manager's own count sizes the pool.
-        self.num_conv_slots = self.max_admissible_sequences + SPARE_SLOTS
-        widths = {"k": kv_width, "v": kv_width, "attn": dims.hidden_size, "mlp": dims.hidden_size}
-        device = torch.device("cuda", torch.cuda.current_device())
-        self._conv_state = [
-            {
-                name: torch.zeros(
-                    self.num_conv_slots, WINDOW, width, dtype=torch.bfloat16, device=device
-                )
-                for name, width in widths.items()
-            }
-            for _ in range(dims.num_layers)
-        ]
-        self._conv_slots = ConvSlots(self.num_conv_slots)
+        if num_layers != dims.num_layers or layer_mask is not None:
+            raise ValueError(
+                f"Inkling2KVCacheManager keeps the {dims.num_layers} decoder layers of the model; "
+                f"got num_layers={num_layers} and a layer mask {layer_mask}"
+            )
+        self._widths = window_widths(dims, mapping.tp_size)
+        n = self._num_layers = dims.num_layers
+        if not isinstance(num_kv_heads, int):
+            num_kv_heads = [*num_kv_heads, *([0] * n)]
+        super().__init__(
+            # A geometry the base manager checks against the TP split but allocates nothing for:
+            # the twins declare their buffers themselves (`_get_recurrent_buffer_configs`).
+            mamba_params=MambaKVCacheParams(
+                state_size=1,
+                conv_kernel=WINDOW + 1,
+                num_heads=mapping.tp_size,
+                n_groups=mapping.tp_size,
+                head_dim=1,
+                mamba_layer_mask=[False] * n + [True] * n,
+                target_full_attention_layer_mask=[True] * n + [False] * n,
+                num_mamba_layers=n,
+                num_draft_layers=0,
+                dtype=torch.bfloat16,
+                mamba_ssm_cache_dtype=torch.bfloat16,
+            ),
+            kv_cache_config=kv_cache_config,
+            kv_cache_type=kv_cache_type,
+            num_kv_heads=num_kv_heads,
+            mapping=mapping,
+            pretrained_config=pretrained_config,
+            max_batch_size=max_batch_size,
+            **kwargs,
+        )
         # Window kinds: 0 sliding, 1 global; each kind's first layer stands for its table.
-        self._num_layers = dims.num_layers
         self._sliding_window = dims.sliding_window
         self._global_layers = frozenset(dims.global_layers)
         self._kind_layers = [
-            next((n for n in range(dims.num_layers) if self._kind_of(n) == kind), None)
+            next((layer for layer in range(n) if self._kind_of(layer) == kind), None)
             for kind in (0, 1)
         ]
         self._tables_checked = False
-        rows = max_batch_size + SPARE_SLOTS
+        device = torch.device("cuda", torch.cuda.current_device())
+        rows = max_batch_size + SPARE_ROWS
         max_blocks = -(-self.max_seq_len // self.tokens_per_block)
         self.step_slots = torch.zeros(rows, dtype=torch.int32, device=device)
         self.step_tables = torch.full((2, rows, max_blocks), -1, dtype=torch.int32, device=device)
         self.step_iota = torch.arange(rows + 1, dtype=torch.int32, device=device)
 
+    @classmethod
+    def get_cache_size_per_token(
+        cls, model_config, mapping, *, max_batch_size: int, kv_cache_config, **kwargs
+    ):
+        """The attention pages' (bytes per token, fixed bytes), plus every slot the manager
+        holds windows in as fixed bytes: one per resident request (`resident_requests`) and
+        reserved dummy."""
+        slope, fixed = super(MambaHybridCacheManagerV2, cls).get_cache_size_per_token(
+            model_config,
+            mapping,
+            max_batch_size=max_batch_size,
+            kv_cache_config=kv_cache_config,
+            **kwargs,
+        )
+        dims = InklingDims.from_config(text_config_of(model_config.pretrained_config))
+        slots = (
+            resident_requests(
+                max_batch_size,
+                mapping,
+                is_disagg=bool(kwargs.get("is_disagg", False)),
+                disable_overlap_scheduler=bool(kwargs.get("disable_overlap_scheduler", False)),
+                gen_preemption_headroom=int(kwargs.get("gen_preemption_headroom", 0)),
+            )
+            + _get_num_cuda_graph_padding_dummy_slots(kwargs.get("spec_config"), max_batch_size)
+            + int(mapping.enable_attention_dp)
+        )
+        return slope, fixed + slots * window_bytes_per_slot(dims, mapping.tp_size)
+
+    def _max_resident_sequences(self) -> int:
+        """Every sequence the index pool admits holds a slot of windows (`resident_requests`).
+
+        The count follows `max_batch_size`, which the base manager changes while it searches for
+        the largest batch size that a quota holds.
+        """
+        return resident_requests(
+            self.max_batch_size,
+            self.mapping,
+            is_disagg=self.is_disagg,
+            disable_overlap_scheduler=self._disable_overlap_scheduler,
+            gen_preemption_headroom=self.gen_preemption_headroom,
+        )
+
+    def _get_typical_request_capacity(self, kv_cache_config) -> int:
+        """The tokens of the typical request the pools are split for: `avg_seq_len`, else the
+        request `KVCacheManagerV2` falls back to. A request holds one slot of windows whatever its
+        length, so the windows' share of the pools needs no estimate of it."""
+        if kv_cache_config.avg_seq_len is not None:
+            return kv_cache_config.avg_seq_len
+        return min(FALLBACK_TYPICAL_TOKENS, self.max_seq_len)
+
+    def _get_recurrent_buffer_configs(self, global_layer_id: int) -> list[BufferConfig]:
+        return [
+            BufferConfig(role=CONV_ROLES[name], size=WINDOW * width * _BYTES_PER_VALUE)
+            for name, width in self._widths.items()
+        ]
+
+    def _setup_states(self) -> None:
+        self.all_ssm_states = []
+        self.all_conv_states = []
+        # Decoder layer `L`'s windows are the state of its twin, layer `num_layers + L`.
+        self._conv_state = {
+            twin - self._num_layers: {
+                name: self._get_state_buffer(
+                    self.layer_offsets[twin], CONV_ROLES[name], torch.bfloat16, [WINDOW, width]
+                )
+                for name, width in self._widths.items()
+            }
+            for twin in self.mamba_pp_layers
+        }
+
     def _kind_of(self, layer: int) -> int:
         return int(layer in self._global_layers)
 
     def conv_state(self, layer: int) -> dict:
-        """Layer `layer`'s windows: `k`, `v`, `attn`, `mlp`, each `[slots, 3, C]` bf16."""
+        """Decoder layer `layer`'s windows: `k`, `v`, `attn`, `mlp`, each `[slots, 3, C]` bf16."""
         return self._conv_state[layer]
 
-    def prepare_resources(self, scheduled_batch: ScheduledRequests) -> None:
-        super().prepare_resources(scheduled_batch)
-        # Before the step's forward, so that a replayed CUDA graph finds every row's slot.
-        self._conv_slots.acquire(r.py_request_id for r in scheduled_batch.all_requests())
-
-    def add_dummy_requests(
-        self, request_ids: List[int], *args, **kwargs
-    ) -> Optional[List[LlmRequest]]:
-        requests = super().add_dummy_requests(request_ids, *args, **kwargs)
-        if requests:
-            self._conv_slots.acquire(r.py_request_id for r in requests)
-        return requests
-
-    def free_resources(self, request: LlmRequest, pin_on_release: bool = False) -> None:
-        self._conv_slots.release(request.py_request_id)
-        super().free_resources(request, pin_on_release)
+    def state_slots(self, request_ids: Sequence[int]) -> list[int]:
+        """Each request's slot; a request that holds none is an error."""
+        try:
+            return [self._request_id_to_state_index[request_id] for request_id in request_ids]
+        except KeyError as missing:
+            raise RuntimeError(
+                f"request {missing.args[0]} holds no short-convolution slot: the KV cache manager "
+                "prepared no resources for it"
+            ) from None
 
     def stage_step(
         self, request_ids: Sequence[int], cached: Sequence[int], lengths: Sequence[int]
@@ -199,9 +309,7 @@ class Inkling2KVCacheManager(KVCacheManagerV2):
         # reuses a block only after its copy finishes; `copy_` reads a pageable source before it
         # returns.
         pin = prefer_pinned()
-        slots = torch.tensor(
-            self._conv_slots.lookup(request_ids), dtype=torch.int32, pin_memory=pin
-        )
+        slots = torch.tensor(self.state_slots(request_ids), dtype=torch.int32, pin_memory=pin)
         tables = torch.full((2, rows, width), -1, dtype=torch.int32, pin_memory=pin)
         for kind, layer in enumerate(self._kind_layers):
             # A row the manager holds fewer blocks for keeps -1 at the end, which the check sees.

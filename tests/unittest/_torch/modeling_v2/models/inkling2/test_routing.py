@@ -261,6 +261,14 @@ def test_admits_the_encoder_options_it_does_not_read() -> None:
         (
             dict(
                 kv_cache_config=KvCacheConfig(
+                    enable_block_reuse=False, enable_kv_pool_rebalance=True
+                )
+            ),
+            "no KV cache pool rebalancing",
+        ),
+        (
+            dict(
+                kv_cache_config=KvCacheConfig(
                     enable_block_reuse=False, enable_swa_scratch_reuse=True
                 )
             ),
@@ -284,8 +292,8 @@ def test_admits_the_encoder_options_it_does_not_read() -> None:
             "KV cache manager V2",
         ),
         (
-            dict(kv_cache_config=KvCacheConfig(enable_block_reuse=False, pool_ratio=[1.0])),
-            "a kv_cache_config.pool_ratio with one entry per attention window (2)",
+            dict(kv_cache_config=KvCacheConfig(enable_block_reuse=False, pool_ratio=[0.25, 0.75])),
+            "no kv_cache_config.pool_ratio",
         ),
         (
             dict(cache_transceiver_config=CacheTransceiverConfig(backend="DEFAULT")),
@@ -326,11 +334,12 @@ def test_admits_the_encoder_options_it_does_not_read() -> None:
         "tp2_ep2",
         "attention_dp",
         "speculative_decoding",
+        "kv_pool_rebalance",
         "swa_scratch_reuse",
         "fp8_kv_cache",
         "explicit_bfloat16_kv_cache",
         "kv_cache_manager_v1",
-        "pool_ratio_arity",
+        "pool_ratio",
         "disaggregated_serving",
         "kv_cache_connector",
         "flashinfer_attention",
@@ -348,11 +357,6 @@ def test_admits_the_encoder_options_it_does_not_read() -> None:
 def test_refuses_each_other_deployment_naming_the_condition(kwargs: dict, condition: str) -> None:
     message = _refusal(**kwargs)
     assert _lacks(message, condition), message
-
-
-def test_admits_a_pool_ratio_with_one_entry_per_window() -> None:
-    kv_cache_config = KvCacheConfig(enable_block_reuse=False, pool_ratio=[0.25, 0.75])
-    assert _route(kv_cache_config=kv_cache_config).__name__ == _TARGET
 
 
 def test_admits_the_released_expert_formats(tmp_path: Path) -> None:

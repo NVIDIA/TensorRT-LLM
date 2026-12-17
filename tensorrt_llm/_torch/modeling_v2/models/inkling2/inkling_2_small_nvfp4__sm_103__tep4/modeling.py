@@ -24,16 +24,16 @@ shell's vocab-parallel lm_head GEMM writes bf16 logits, which the shell upcasts 
 Hugging Face implementation does); they are soft-capped in fp32 (30 tanh(x / 30)) and cut to
 the tokenizer's 200058 entries (the padded rows are set to -inf).
 
-The KV cache is the engine's `KVCacheManagerV2` (BF16, 2 KV heads of 128 per rank, a 1024-token
-window on the 40 sliding layers) extended with each request's short-convolution windows
-(`Inkling2KVCacheManager`, `cache.py`). A context may arrive in chunks: a chunk's requests have
-cached tokens, so the step reads their convolution windows and the KV pages the previous chunk
-left, as a decode step does. A decode step plans on the device, from the engine's KV lengths and
-the manager's step buffers, so the engine may capture it in a CUDA graph. The engine runs a final
-one-token context (a one-token prompt or last chunk) as a decode row, which a graph may replay too.
-Any other step with context requests runs eagerly. Every step may run under the overlap scheduler.
-The target serves no KV cache block reuse (`KvCacheBlockReuse.unsupported`), and routing refuses
-speculative decoding.
+The KV cache (`Inkling2KVCacheManager`, `cache.py`) is the engine's `MambaHybridCacheManagerV2`:
+BF16 attention pages (2 KV heads of 128 per rank, a 1024-token window on the 40 sliding layers),
+and each request's short-convolution windows as recurrent state. A context may arrive in chunks:
+a chunk's requests have cached tokens, so the step reads their convolution windows and the KV
+pages the previous chunk left, as a decode step does. A decode step plans on the device, from the
+engine's KV lengths and the manager's step buffers, so the engine may capture it in a CUDA graph.
+The engine runs a final one-token context (a one-token prompt or last chunk) as a decode row, which
+a graph may replay too. Any other step with context requests runs eagerly. Every step may run
+under the overlap scheduler. The target serves no KV cache block reuse
+(`KvCacheBlockReuse.unsupported`), and routing refuses speculative decoding.
 
 Images: the shell runs the vision tower (`vision.py`) on a step's images before the decoder, and
 the core writes its rows over the normalized embeddings of their placeholder tokens, before the
