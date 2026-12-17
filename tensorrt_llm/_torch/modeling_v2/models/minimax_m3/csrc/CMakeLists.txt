@@ -122,6 +122,22 @@ print(';'.join([os.path.dirname(flashinfer.__file__), str(env.FLASHINFER_CUBIN_D
   )
 endif()
 
+# The sm103 TP4 / TP8 disaggregated decode workers.
+add_modeling_v2_target(
+  minimax_m3 minimax_m3_1_flash_nvfp4__sm_103__tp4
+  ARCHS 100f
+  SOURCES *.cu *.cpp
+  REQUIRES MULTI_DEVICE)
+add_modeling_v2_target(
+  minimax_m3 minimax_m3_1_flash_nvfp4__sm_103__tp8
+  ARCHS 100f
+  SOURCES *.cu *.cpp
+  REQUIRES MULTI_DEVICE)
+# The block verification is compiled without FMA contraction.
+set_source_files_properties(
+  ${CMAKE_CURRENT_SOURCE_DIR}/../minimax_m3_1_flash_nvfp4__sm_103__tp8/csrc/blockVerifyFastSm103.cu
+  PROPERTIES COMPILE_OPTIONS "-fmad=false")
+
 # The MiniMax-M3 targets call the shared kernels in m3/ (family_ops()), so a
 # build that selects only them still builds the family library.
 add_modeling_v2_target(

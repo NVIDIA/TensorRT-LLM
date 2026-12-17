@@ -6,6 +6,8 @@ produces the runner's gemm2 rows bit for bit and returns its ``do_finalize=False
 
 * ``ENGINE``: a pre-routed SwiGLU call, FC1 -> SwiGLU -> NVFP4 -> FC2 in one persistent launch (``moe_nvfp4_engine``);
   given the router GEMM's per-tile candidates it also routes the call (:func:`engine_routes`).
+  :func:`run_minimax2_engine` runs it with the SwiGLU-OAI activation on MiniMax2 routing, outside :func:`select`, for
+  the calls :func:`minimax2_engine_serves` accepts.
 * ``CUTE_FC2``: up to :data:`MAX_TOKENS` tokens whose FC2 cubin ``moe_lowm_fc2`` reproduces: the runner's FC1, then
   FC2 on ``moe_lowm_fc2`` (two smaller CTAs per SM); on SM103, eligible calls run the native SM103 low-M tcgen05 FC1
   and packed-sSFB FC2 kernels bit for bit.
@@ -455,6 +457,240 @@ def run_engine(
         local_start=local_start,
     )
     return [out]
+
+
+#: Rows of the un-finalized MiniMax2-routed SwiGLU-OAI calls :func:`run_minimax2_engine` serves (inclusive).
+MINIMAX2_ENGINE_MIN_ROWS, MINIMAX2_ENGINE_MAX_ROWS = 9, 48
+
+
+def _is_expert_scalar(t: Optional[torch.Tensor], num_experts: int) -> bool:
+    return (
+        t is not None
+        and t.dtype == torch.float32
+        and t.is_contiguous()
+        and t.dim() == 1
+        and t.numel() == num_experts
+    )
+
+
+def minimax2_engine_serves(
+    routing_logits: torch.Tensor,
+    routing_bias: Optional[torch.Tensor],
+    hidden_states: torch.Tensor,
+    hidden_states_scale: torch.Tensor,
+    gemm1_weights: torch.Tensor,
+    gemm1_weights_scale: torch.Tensor,
+    gemm1_alpha: Optional[torch.Tensor],
+    gemm1_beta: Optional[torch.Tensor],
+    gemm1_clamp_limit: Optional[torch.Tensor],
+    gemm2_weights: torch.Tensor,
+    gemm2_weights_scale: torch.Tensor,
+    output1_scale_scalar: Optional[torch.Tensor],
+    output1_scale_gate_scalar: Optional[torch.Tensor],
+    output2_scale_scalar: Optional[torch.Tensor],
+    *,
+    num_experts: int,
+    top_k: int,
+    intermediate_size: int,
+) -> bool:
+    """Whether :func:`run_minimax2_engine` serves this call, from shapes and dtypes only (no device work).
+
+    It requires SM100 / SM103 with the CuTe DSL, :data:`MINIMAX2_ENGINE_MIN_ROWS` .. :data:`MINIMAX2_ENGINE_MAX_ROWS`
+    NVFP4 rows, fp32 router logits [M, E] and an fp32 or bf16 bias [E], every operand contiguous, every expert local
+    (at most the engine's `MAX_LOCAL_EXPERTS`), the six per-expert scalars [E] fp32, the call's (expert, row chunk)
+    segments within the engine's segment table and the engine's K tile dividing both GEMMs' K. Arguments as
+    :func:`run_minimax2_engine` takes them.
+    """
+    if not IS_CUTLASS_DSL_AVAILABLE or get_sm_version() not in (100, 103):
+        return False
+    x, x_sf, w13, w13_sf = hidden_states, hidden_states_scale, gemm1_weights, gemm1_weights_scale
+    w2, w2_sf = gemm2_weights, gemm2_weights_scale
+    if x.dim() != 2 or w13.dim() != 3 or w2.dim() != 3:
+        return False
+    m = x.shape[0]
+    if not MINIMAX2_ENGINE_MIN_ROWS <= m <= MINIMAX2_ENGINE_MAX_ROWS or top_k < 1:
+        return False
+    packed = (x, x_sf, w13, w13_sf, w2, w2_sf)
+    if any(t.element_size() != 1 for t in packed):
+        return False
+    # The routing kernel and the engine address every operand from its base pointer with packed row strides.
+    if not all(t.is_contiguous() for t in (routing_logits, *packed)):
+        return False
+    if routing_logits.dtype != torch.float32 or tuple(routing_logits.shape) != (m, num_experts):
+        return False
+    if routing_bias is None or routing_bias.dtype not in (torch.float32, torch.bfloat16):
+        return False
+    if (
+        routing_bias.dim() != 1
+        or routing_bias.numel() != num_experts
+        or not routing_bias.is_contiguous()
+    ):
+        return False
+    from tensorrt_llm._torch.kernels.blackwell.moe_nvfp4_engine import MAX_LOCAL_EXPERTS, SEG_CAP
+
+    e = w13.shape[0]
+    hidden, inter = 2 * w13.shape[2], w13.shape[1] // 2
+    if e != num_experts or e > MAX_LOCAL_EXPERTS or inter != intermediate_size:
+        return False
+    if (
+        w13.shape[1] != 2 * inter
+        or tuple(w2.shape) != (e, hidden, inter // 2)
+        or x.shape[1] * 2 != hidden
+        or x_sf.numel() != m * hidden // 16
+        or w13_sf.numel() != e * 2 * inter * hidden // 16
+        or w2_sf.numel() != e * hidden * inter // 16
+    ):
+        return False
+    scalars = (
+        output1_scale_scalar,
+        output1_scale_gate_scalar,
+        output2_scale_scalar,
+        gemm1_alpha,
+        gemm1_beta,
+        gemm1_clamp_limit,
+    )
+    if not all(_is_expert_scalar(t, e) for t in scalars):
+        return False
+    n_max = n_max_for(m)
+    if e + -(-m * top_k // n_max) > SEG_CAP:
+        return False
+    tile_k = tile_k_for(n_max, hidden, inter)
+    return hidden % tile_k == 0 and inter % tile_k == 0
+
+
+def run_minimax2_engine(
+    routing_logits: torch.Tensor,
+    routing_bias: torch.Tensor,
+    hidden_states: torch.Tensor,
+    hidden_states_scale: torch.Tensor,
+    gemm1_weights: torch.Tensor,
+    gemm1_weights_scale: torch.Tensor,
+    gemm1_alpha: torch.Tensor,
+    gemm1_beta: torch.Tensor,
+    gemm1_clamp_limit: torch.Tensor,
+    gemm2_weights: torch.Tensor,
+    gemm2_weights_scale: torch.Tensor,
+    output1_scale_scalar: torch.Tensor,
+    output1_scale_gate_scalar: torch.Tensor,
+    output2_scale_scalar: torch.Tensor,
+    *,
+    num_experts: int,
+    top_k: int,
+    routed_scaling_factor: float,
+    intermediate_size: int,
+    fc2_cubin_tile_k: int,
+    state: torch.Tensor,
+    spare_sms: int,
+    release_after_wait: bool,
+    lamport_out: Optional[torch.Tensor] = None,
+) -> List[torch.Tensor]:
+    """An un-finalized MiniMax2-routed NVFP4 MoE call with the SwiGLU-OAI activation, every expert local, where
+    :func:`minimax2_engine_serves` holds: `moe_topk_sort`'s MiniMax2 routing at token tile :data:`TILE_N`, then
+    `ENGINE` with `act_oai` (`moe_nvfp4_engine`) on its tables. It stands in for the FP4 runner's tactic of token
+    tile 8, whose FC1 cubin is the tile-8 clamped SwiGLU E2m1 cubin and whose FC2 cubin has tile K
+    `fc2_cubin_tile_k` (:func:`fc2_cubin_tile_k`): FC2 re-applies that cubin's zero-filled K tail where the tile K
+    does not divide the intermediate size.
+
+    Arguments as `fp4_block_scale_moe_runner` takes them (`hidden_states` E2m1 [M, H/2], its linear scales,
+    `gemm1_alpha` / `gemm1_beta` / `gemm1_clamp_limit` and the three output scales [E] fp32); `state`: the engine's
+    call state (`moe_persistent_engine.new_state`), stream-ordered with every other engine call on it; `spare_sms`:
+    SMs the persistent grid leaves free for work on another stream; `release_after_wait`: the engine's PDL release
+    point (:func:`run_engine`); `lamport_out`: write the gemm2 rows into the Lamport FC2 buffer
+    (:class:`LamportFc2Buffer`). The first call of a shape compiles the engine and must precede CUDA graph capture.
+
+    Returns the runner's `do_finalize=False` outputs: [gemm2 rows [max tiles x 8, H] bf16, expert weights
+    [M, top_k] bf16, expanded -> permuted index [M, top_k] int32].
+    """
+    from tensorrt_llm._torch.kernels.blackwell.moe_nvfp4_engine import moe_nvfp4_engine
+
+    x = hidden_states
+    m = x.shape[0]
+    e2p, p2e, cta_batch, cta_limit, nct, weights = minimax2_route(
+        routing_logits,
+        routing_bias,
+        num_experts=num_experts,
+        top_k=top_k,
+        routed_scaling_factor=routed_scaling_factor,
+    )
+    p2t = p2e // top_k
+    w13, w2 = gemm1_weights, gemm2_weights
+    hidden, inter = w2.shape[1], w13.shape[1] // 2
+    cap = cta_batch.numel() * TILE_N
+    dev = x.device
+    h = torch.empty((cap, inter // 2), dtype=torch.uint8, device=dev)
+    hsf = torch.empty((cap * inter // 16,), dtype=torch.uint8, device=dev)
+    if lamport_out is not None:
+        out = _lamport_out_view(lamport_out, cap, hidden)
+    else:
+        out = torch.empty((cap, hidden), dtype=torch.bfloat16, device=dev)
+    n_max = n_max_for(m)
+    moe_nvfp4_engine(
+        x.view(torch.uint8),
+        hidden_states_scale.view(torch.uint8).reshape(m, -1),
+        p2t,
+        cta_batch,
+        cta_limit,
+        nct.view(-1),
+        w13.view(torch.uint8),
+        gemm1_weights_scale.view(torch.uint8),
+        w2.view(torch.uint8),
+        gemm2_weights_scale.view(torch.uint8),
+        output1_scale_scalar,
+        output1_scale_gate_scalar,
+        output2_scale_scalar,
+        h,
+        hsf,
+        out,
+        state,
+        tile=TILE_N,
+        n_max=n_max,
+        tile_k=tile_k_for(n_max, hidden, inter),
+        release_after_wait=release_after_wait,
+        spare_sms=spare_sms,
+        act=(gemm1_alpha, gemm1_beta, gemm1_clamp_limit),
+        fc2_zero_tail=inter % fc2_cubin_tile_k != 0,
+    )
+    return [out, weights, e2p]
+
+
+def minimax2_route(
+    routing_logits: torch.Tensor,
+    routing_bias: torch.Tensor,
+    *,
+    num_experts: int,
+    top_k: int,
+    routed_scaling_factor: float,
+) -> Tuple[torch.Tensor, ...]:
+    """`moe_topk_sort`'s MiniMax2 routing of every expert at token tile :data:`TILE_N` as the engine's tables:
+    (expanded -> permuted index [M, top_k], permuted index -> expanded index, CTA -> local expert, CTA -> row limit,
+    CTA count [1], expert weights [M, top_k] bf16). The engine reads the permuted -> expanded index only below each
+    CTA's row limit, the rows the routing writes."""
+    from ..routing import RoutingMethodType
+
+    outs = torch.ops.trtllm.moe_topk_sort(
+        routing_logits,
+        routing_bias,
+        num_experts,
+        top_k,
+        None,
+        None,
+        0,
+        num_experts,
+        routed_scaling_factor,
+        TILE_N,
+        int(RoutingMethodType.MiniMax2),
+    )
+    cta_batch, cta_limit, e2p, p2e, _, nct, weights = outs
+    return e2p, p2e, cta_batch, cta_limit, nct, _routing_weights_bf16(weights)
+
+
+def _routing_weights_bf16(weights: torch.Tensor) -> torch.Tensor:
+    """The routing kernel's top-k weights [M, top_k] as bf16. The kernel writes bf16 words; `moe_topk_sort` sizes
+    the buffer by the routing bias dtype, so an fp32 buffer holds them in its first M x top_k bf16 elements."""
+    if weights.dtype == torch.bfloat16:
+        return weights
+    m, top_k = weights.shape
+    return weights.view(-1).view(torch.bfloat16)[: m * top_k].view(m, top_k)
 
 
 #: Positions of ``gemm2_bias``, ``do_finalize`` and ``output`` in the runner's ``run_moe`` / ``run_moe_prerouted``

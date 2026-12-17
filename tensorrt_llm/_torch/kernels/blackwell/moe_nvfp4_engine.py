@@ -10,6 +10,13 @@ SwiGLU E2m1 epilogue operation for operation and FC2's is ``moe_lowm_fc2``'s (:f
 each token's top ``route_top_k`` keys of each of its ``route_lists`` 128-expert tiles (``moe_router_gemm``'s
 ``route_top_k`` epilogue), and writes the top-k ids, the BF16 weights and the pre-routed tables bit for bit as the
 route front (``moe_route_front``) would.
+
+`act_oai` (compile time): FC1's epilogue is trtllm-gen's clamped SwiGLU-OAI E2m1 epilogue (the runner's
+`gemm1_alpha` / `gemm1_beta` / `gemm1_clamp_limit`, per expert), operation for operation as the tile-8 FC1 cubins
+run it: on the FC1 accumulators, gate <= limit and up in [-limit, limit], then
+`(up * a + beta * a) * gate * sigmoid(gate * a * alpha)` with `a` the expert's `output1_scale_gate_scalar`.
+`fc2_zero_tail` (compile time): FC2's epilogue first adds the +0 of an FC2 cubin's zero-filled K tail (a -0
+accumulator becomes +0), for a cubin whose tile K does not divide the intermediate size (`moe_lowm_fc2`'s).
 """
 
 from __future__ import annotations
@@ -200,6 +207,40 @@ def _e2m1x2(hi, lo):
     )
 
 
+def _min_sel_f32(x, lim):
+    """x > lim ? lim : x (the clamped SwiGLU's upper select, as the FC1 cubins compare)."""
+    return cute.arch.inline_ptx(
+        "{ .reg .pred q; setp.gt.ftz.f32 q, {$r0}, {$r1}; selp.f32 {$w0}, {$r1}, {$r0}, q; }",
+        write_only_types=[cutlass.Float32],
+        read_only_args=[x, lim],
+    )
+
+
+def _max_sel_f32(x, lo):
+    """x < lo ? lo : x (the clamped SwiGLU's lower select, as the FC1 cubins compare: NaN keeps x)."""
+    return cute.arch.inline_ptx(
+        "{ .reg .pred q; setp.geu.ftz.f32 q, {$r0}, {$r1}; selp.f32 {$w0}, {$r0}, {$r1}, q; }",
+        write_only_types=[cutlass.Float32],
+        read_only_args=[x, lo],
+    )
+
+
+def _neg_f32(x):
+    return cute.arch.inline_ptx(
+        "neg.f32 {$w0}, {$r0};", write_only_types=[cutlass.Float32], read_only_args=[x]
+    )
+
+
+def _scale_pack_bf16x2_tail(lo, hi, s):
+    """`_scale_pack_bf16x2` after the +0 of an FC2 cubin's zero-filled K-tail MMAs (`moe_lowm_fc2`'s)."""
+    return cute.arch.inline_ptx(
+        "{ .reg .f32 a, b; add.rn.f32 a, {$r0}, 0f00000000; add.rn.f32 b, {$r1}, 0f00000000;"
+        " mul.rn.f32 a, a, {$r2}; mul.rn.f32 b, b, {$r2}; cvt.rn.satfinite.bf16x2.f32 {$w0}, b, a; }",
+        write_only_types=[Int32],
+        read_only_args=[lo, hi, s],
+    )
+
+
 def _sel_f32(p, a, b):
     """p != 0 ? a : b."""
     return cute.arch.inline_ptx(
@@ -264,7 +305,7 @@ class MoeNvfp4Engine(PersistentMoeEngine):
     """Compile-time configuration: ``n_max`` (MMA N, rows per segment), ``num_stages`` (ring depth), ``tile`` (the
     routing tables' token tile), ``tile_k`` (K per ring stage), ``release_after_wait`` (PDL release point:
     ``Release.AFTER_WAIT``, else ``Release.POOL_SPENT``), ``route_top_k`` / ``route_lists`` (0: tables given; else the
-    engine routes the call, module doc).
+    engine routes the call, module doc), `act_oai` and `fc2_zero_tail` (module doc).
 
     The scheduler queues an FC2 unit once its segment's FC1 counter is complete. Warps: 0 weight TMA, 1 activation
     loader, 2 MMA, 3 unit scheduler, 4-11 two epilogue groups taking alternate units.
@@ -286,9 +327,13 @@ class MoeNvfp4Engine(PersistentMoeEngine):
         release_after_wait: bool,
         route_top_k: int = 0,
         route_lists: int = 0,
+        act_oai: bool = False,
+        fc2_zero_tail: bool = False,
     ):
         assert tile_k in (256, 512) and n_max in N_MAX
         super().__init__(hidden, inter, n_max, num_stages, tile_k)
+        self.act_oai = act_oai
+        self.fc2_zero_tail = fc2_zero_tail
         self.release = Release.AFTER_WAIT if release_after_wait else Release.POOL_SPENT
         self.route = route_top_k > 0
         self.route_top_k = route_top_k
@@ -402,6 +447,9 @@ class MoeNvfp4Engine(PersistentMoeEngine):
         scale_c_addr: Int64,
         alpha1_addr: Int64,
         alpha2_addr: Int64,
+        act_alpha_addr: Int64,
+        act_beta_addr: Int64,
+        act_limit_addr: Int64,
         h_addr: Int64,
         hsf_addr: Int64,
         out_addr: Int64,
@@ -460,6 +508,9 @@ class MoeNvfp4Engine(PersistentMoeEngine):
             scale_c_addr,
             alpha1_addr,
             alpha2_addr,
+            act_alpha_addr,
+            act_beta_addr,
+            act_limit_addr,
             h_addr,
             hsf_addr,
             out_addr,
@@ -510,6 +561,9 @@ class MoeNvfp4Engine(PersistentMoeEngine):
         scale_c_addr: Int64,
         alpha1_addr: Int64,
         alpha2_addr: Int64,
+        act_alpha_addr: Int64,
+        act_beta_addr: Int64,
+        act_limit_addr: Int64,
         h_addr: Int64,
         hsf_addr: Int64,
         out_addr: Int64,
@@ -532,6 +586,9 @@ class MoeNvfp4Engine(PersistentMoeEngine):
         Stages = self.num_stages
         NT = THREADS
 
+        # Alpha, beta and clamp limit per expert (act_oai).
+        act_words = 3 * 128 if self.act_oai else 1
+
         @cute.struct
         class SharedStorage:
             ab_bars: cute.struct.MemRange[cutlass.Int64, Stages * 2]
@@ -553,6 +610,7 @@ class MoeNvfp4Engine(PersistentMoeEngine):
             ex_a1: cute.struct.MemRange[cutlass.Float32, 128]
             ex_c: cute.struct.MemRange[cutlass.Float32, 128]
             ex_a2: cute.struct.MemRange[cutlass.Float32, 128]
+            ex_act: cute.struct.MemRange[cutlass.Float32, act_words]
 
         smem = cutlass.utils.SmemAllocator()
         storage = smem.allocate(SharedStorage)
@@ -630,6 +688,7 @@ class MoeNvfp4Engine(PersistentMoeEngine):
         s_a1 = storage.ex_a1.get_tensor(cute.make_layout(128))
         s_c = storage.ex_c.get_tensor(cute.make_layout(128))
         s_a2 = storage.ex_a2.get_tensor(cute.make_layout(128))
+        s_act = storage.ex_act.get_tensor(cute.make_layout(act_words))
         if tidx >= 128:
             if tidx < 256:
                 ei = tidx - 128
@@ -638,6 +697,11 @@ class MoeNvfp4Engine(PersistentMoeEngine):
                     s_a1[ei] = _ld_nc_f32(alpha1_addr + Int64(ei) * 4)
                     s_c[ei] = _ld_nc_f32(scale_c_addr + Int64(ei) * 4)
                     s_a2[ei] = _ld_nc_f32(alpha2_addr + Int64(ei) * 4)
+                    if cutlass.const_expr(self.act_oai):
+                        # SwiGLU-OAI alpha, beta and clamp limit per expert, constant like the scales.
+                        s_act[ei] = _ld_nc_f32(act_alpha_addr + Int64(ei) * 4)
+                        s_act[128 + ei] = _ld_nc_f32(act_beta_addr + Int64(ei) * 4)
+                        s_act[256 + ei] = _ld_nc_f32(act_limit_addr + Int64(ei) * 4)
         # gen is loaded here and used after the table scan, so its latency overlaps the scan's loads
         gen = self.wait_dependency(state_addr, route_done)
 
@@ -889,6 +953,7 @@ class MoeNvfp4Engine(PersistentMoeEngine):
                 s_a1,
                 s_c,
                 s_a2,
+                s_act,
                 h_addr,
                 hsf_addr,
                 out_addr,
@@ -1462,6 +1527,7 @@ class MoeNvfp4Engine(PersistentMoeEngine):
         s_a1: cute.Tensor,
         s_c: cute.Tensor,
         s_a2: cute.Tensor,
+        s_act: cute.Tensor,
         h_addr,
         hsf_addr,
         out_addr,
@@ -1503,6 +1569,14 @@ class MoeNvfp4Engine(PersistentMoeEngine):
                 a = s_a1[ex]
                 c = s_c[ex]
                 c1 = _mul_rn(a, cutlass.Float32(LOG2E))  # a * (alpha * log2e), alpha = 1
+                ab = _mul_rn(a, cutlass.Float32(0.0))  # a * beta, beta = 0 unless act_oai
+                lim = cutlass.Float32(0.0)
+                nlim = cutlass.Float32(0.0)
+                if cutlass.const_expr(self.act_oai):
+                    c1 = _mul_rn(a, _mul_rn(s_act[ex], cutlass.Float32(LOG2E)))
+                    ab = _mul_rn(a, s_act[128 + ex])
+                    lim = s_act[256 + ex]
+                    nlim = _neg_f32(lim)
                 for ch in cutlass.range(nch, unroll=1):
                     self.load_acc(
                         tmem_ptr, tCtAcc_fake, tiled_copy_t2r, thr_copy_t2r, rAcc, buf, ch
@@ -1511,10 +1585,16 @@ class MoeNvfp4Engine(PersistentMoeEngine):
                         nrow = ch * 8 + t
                         xv = rAcc[t]
                         gate = cute.arch.shuffle_sync_bfly(xv, 8)
-                        # trtllm-gen swiGlu E2m1 epilogue (no clamp: the selects of the clamped variant are identities)
+                        if cutlass.const_expr(self.act_oai):
+                            # The clamped variant's selects: gate in [-FLT_MAX, limit], up in [-limit, limit].
+                            gate = _max_sel_f32(
+                                _min_sel_f32(gate, lim), cutlass.Float32(-3.4028234663852886e38)
+                            )
+                            xv = _max_sel_f32(_min_sel_f32(xv, lim), nlim)
+                        # trtllm-gen swiGlu E2m1 epilogue (without act_oai the clamped selects are identities).
                         sgm = _rcp(_add_rn(_ex2(-_mul_rn(gate, c1)), cutlass.Float32(1.0)))
                         gs = _mul_rn(gate, sgm)
-                        hv = _mul_rn(_fma_rn(xv, a, _mul_rn(a, cutlass.Float32(0.0))), gs)
+                        hv = _mul_rn(_fma_rn(xv, a, ab), gs)
                         hv = _sel_f32(is_up, hv, cutlass.Float32(0.0))
                         # |h c| = |h| c (c >= 0); gate lanes 0
                         amax = _redux_max_abs_f32(_mul_rn(hv, c))
@@ -1560,9 +1640,13 @@ class MoeNvfp4Engine(PersistentMoeEngine):
                         if lead:
                             if nrow < rows:
                                 r = r0 + nrow
+                                if cutlass.const_expr(self.fc2_zero_tail):
+                                    packed = _scale_pack_bf16x2_tail(rAcc[t], partner, s)
+                                else:
+                                    packed = _scale_pack_bf16x2(rAcc[t], partner, s)
                                 _st_global_b32_hint(
                                     out_addr + (Int64(r) * Int64(self.hidden) + col) * 2,
-                                    _scale_pack_bf16x2(rAcc[t], partner, s),
+                                    packed,
                                     op,
                                 )
                 cute.arch.fence_view_async_tmem_load()
@@ -1603,6 +1687,8 @@ def moe_nvfp4_engine(
     e2p: Optional[torch.Tensor] = None,
     num_padded: Optional[torch.Tensor] = None,
     local_start: int = 0,
+    act: Optional[tuple] = None,
+    fc2_zero_tail: bool = False,
 ) -> torch.Tensor:
     """Run the engine. ``xq`` [m, H/2] u8, ``xsf`` [m, H/16] u8 (linear), tables int32 for token tile ``tile``,
     ``w31`` [E, 2I, H/2] u8, ``w31_sf`` [E, 2I, H/16] u8 (128x4), ``w2`` [E, H, I/2] u8, ``w2_sf`` [E, H, I/16] u8,
@@ -1614,7 +1700,11 @@ def moe_nvfp4_engine(
     ``candidates`` [m, lists, top_k] int32 (m <= ROUTE_MAX_ROWS, ``moe_router_gemm``'s ``route_top_k`` epilogue over
     lists x 128 experts): the engine routes the call for the local experts from ``local_start`` and writes
     ``topk_ids`` [m, top_k] int32, ``topk_weights`` [m, top_k] bf16, ``e2p`` [m * top_k], ``p2t``, the tile tables
-    and ``num_ctas`` / ``num_padded`` (``prerouted_table_views`` of one buffer) before it reads them."""
+    and `num_ctas` / `num_padded` (`prerouted_table_views` of one buffer) before it reads them.
+
+    `act` (alpha, beta, clamp limit), each [E] fp32 (the runner's `gemm1_alpha` / `gemm1_beta` /
+    `gemm1_clamp_limit`): the SwiGLU-OAI FC1 epilogue (`act_oai`, module doc); None: SwiGLU. `fc2_zero_tail`: see the
+    module doc."""
     e, two_i, half_h = w31.shape
     hidden, inter = 2 * half_h, two_i // 2
     assert e <= MAX_LOCAL_EXPERTS, "per-expert scalars are staged for <= 128 local experts"
@@ -1636,6 +1726,7 @@ def moe_nvfp4_engine(
         Int64(scale_c.data_ptr()),
         Int64(alpha1.data_ptr()),
         Int64(alpha2.data_ptr()),
+        *(Int64(t.data_ptr()) for t in (act if act is not None else (alpha2, alpha2, alpha2))),
         Int64(h.data_ptr()),
         Int64(hsf.data_ptr()),
         Int64(out.data_ptr()),
@@ -1677,7 +1768,13 @@ def moe_nvfp4_engine(
         release_after_wait,
         route_top_k,
         route_lists,
+        act is not None,
+        bool(fc2_zero_tail),
     )
+    if act is not None:
+        assert len(act) == 3 and all(
+            t.dtype == torch.float32 and t.is_contiguous() and t.numel() == e for t in act
+        ), "act: alpha, beta, clamp limit, each [E] fp32"
     launch(
         lambda: MoeNvfp4Engine(*config),
         (MoeNvfp4Engine, e, *config),
