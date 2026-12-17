@@ -1233,6 +1233,19 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             return False
         return not self._use_in_kernel_fc2_reduce(launch_max_T)
 
+    def supports_engram_fp4_fold(self, num_tokens: int) -> bool:
+        """Accept only an existing packed combine buffer with scores applied at FC1."""
+        return (
+            self.combine_format == "16e2m1xbf16"
+            and get_sm_version() == 103
+            and self.apply_topk_in_fc1
+            and self.hidden_size == 5120
+            and self._shared_expert is None
+            and 4096 <= num_tokens <= self.max_num_tokens
+            and not torch.compiler.is_compiling()
+            and not AutoTuner.get().is_tuning_mode
+        )
+
     @contextmanager
     def defer_bf16_topk_reduce(self) -> Iterator[List[Any]]:
         """Scope one single-chunk BF16 MegaMoE forward to skip standalone top-k reduce and return
@@ -3108,7 +3121,10 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             and not live_rows.in_part_of_the_forward()
             and not torch.compiler.is_compiling()
             and num_tokens > 0
-            and self.combine_format == "bf16"
+            and (
+                self.combine_format == "bf16"
+                or (top_k == 6 and self.supports_engram_fp4_fold(num_tokens))
+            )
             and not in_kernel_fc2_reduce
         )
         # An adaptive balancer's routes staged as expert ids: the router of this launch maps and counts them.

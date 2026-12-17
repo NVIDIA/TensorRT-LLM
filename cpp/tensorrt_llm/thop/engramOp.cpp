@@ -191,7 +191,9 @@ void engramFusedGateCollapseNorm(std::optional<at::Tensor> const& xPrev, at::Ten
     std::optional<at::Tensor> const& kv, at::Tensor const& gateNormProd, at::Tensor const& preMix,
     at::Tensor const& normWeight, at::Tensor& residualOut, std::optional<at::Tensor> const& yBf16,
     std::optional<at::Tensor> const& yFp8, std::optional<at::Tensor> const& ySf,
-    std::optional<at::Tensor> const& tokenMask, double engramEps, double normEps, int64_t validRows)
+    std::optional<at::Tensor> const& tokenMask, double engramEps, double normEps, int64_t validRows,
+    std::optional<at::Tensor> const& packed, std::optional<at::Tensor> const& scales,
+    std::optional<at::Tensor> const& experts, int64_t numExperts)
 {
     TORCH_CHECK(hiddenIn.is_cuda() && hiddenIn.scalar_type() == at::kBFloat16 && hiddenIn.is_contiguous()
             && hiddenIn.dim() == 3 && hiddenIn.size(1) == ek::kEngramHcMult
@@ -297,6 +299,23 @@ void engramFusedGateCollapseNorm(std::optional<at::Tensor> const& xPrev, at::Ten
 
     c10::cuda::CUDAGuard const deviceGuard(hiddenIn.device());
     ek::FusedEngramGateCollapseNormParams params{};
+    if (packed || scales || experts)
+    {
+        auto valid = [&](std::optional<at::Tensor> const& t, at::ScalarType type)
+        {
+            return t && t->device() == dev && t->scalar_type() == type && t->is_contiguous()
+                && (reinterpret_cast<uintptr_t>(t->data_ptr()) & 15U) == 0U;
+        };
+        TORCH_CHECK(hasPost && valid(packed, at::kByte) && valid(scales, at::kBFloat16) && valid(experts, at::kLong)
+                && packed->sizes() == at::IntArrayRef({batchSize, 6, 2560})
+                && scales->sizes() == at::IntArrayRef({batchSize, 6, 320})
+                && experts->sizes() == at::IntArrayRef({batchSize, 6}) && numExperts > 0 && numExperts <= INT32_MAX,
+            "Invalid Engram FP4 combine plane");
+        params.packed = packed->data_ptr<uint8_t>();
+        params.scales = reinterpret_cast<__nv_bfloat16 const*>(scales->data_ptr());
+        params.experts = experts->data_ptr<int64_t>();
+        params.numExperts = static_cast<int32_t>(numExperts);
+    }
     params.xPrev = hasPost ? reinterpret_cast<__nv_bfloat16 const*>(xPrev->data_ptr()) : nullptr;
     params.hiddenIn = reinterpret_cast<__nv_bfloat16 const*>(hiddenIn.data_ptr());
     params.postMixPrev = hasPost ? postMix->data_ptr<float>() : nullptr;
@@ -525,7 +544,8 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
         "Tensor? kv, Tensor gate_norm_prod, Tensor pre_mix, Tensor norm_weight, "
         "Tensor(a!) residual_out, Tensor(b!)? y_bf16=None, Tensor(c!)? y_fp8=None, "
         "Tensor(d!)? y_sf=None, Tensor? token_mask=None, "
-        "float engram_eps=1e-5, float norm_eps=1e-6, int valid_rows=-1) -> ()");
+        "float engram_eps=1e-5, float norm_eps=1e-6, int valid_rows=-1, Tensor? packed=None, "
+        "Tensor? scales=None, Tensor? experts=None, int num_experts=0) -> ()");
     m.def(
         "engram_gate_sm103("
         "Tensor hidden, Tensor kv, Tensor weight_prod, Tensor(a!) output, "

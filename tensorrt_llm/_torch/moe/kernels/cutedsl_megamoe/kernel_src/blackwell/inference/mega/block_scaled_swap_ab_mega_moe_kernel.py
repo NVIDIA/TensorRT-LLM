@@ -753,8 +753,11 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             raise ValueError("skip_topk_reduce does not expose internode partials.")
         if self.skip_topk_reduce and self.topk_reduce_persistent:
             raise ValueError("skip_topk_reduce and topk_reduce_persistent are mutually exclusive.")
-        if self.skip_topk_reduce and (self.reduce_topk_in_kernel or self.combine_format.is_quantized):
-            raise ValueError("skip_topk_reduce requires BF16 combine and reduce_topk_in_kernel=False.")
+        if self.skip_topk_reduce and (
+            self.reduce_topk_in_kernel
+            or (self.combine_format.is_quantized and not self.supports_engram_fp4_fold())
+        ):
+            raise ValueError("Deferred reduction requires BF16 or Engram E2M1 rows and no in-kernel reduction.")
         static_expert_dimensions = (
             isinstance(self.expert_count, int),
             isinstance(self.intermediate_gateup_size, int),
@@ -1160,8 +1163,17 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
     def require_zero_workspace_leading_bytes(self) -> Tuple[int, int]:
         return self._device_workspace.require_zero_workspace_leading_bytes
 
+    def supports_engram_fp4_fold(self) -> bool:
+        return (
+            self.combine_format.name == "16e2m1xbf16"
+            and self.hidden_size == 5120
+            and self.topk == 6
+            and self.apply_topk_at_fc1
+            and not self.fuse_shared
+        )
+
     def topk_reduce_input_region(self) -> dict:
-        """Describe borrowed BF16 partials in the shared workspace.
+        """Describe borrowed BF16 or packed E2M1 partials in the shared workspace.
 
         If apply_routing_weights is true, multiply by top-k scores before
         summing. Otherwise the scores were already applied in FC1. For routes
@@ -1172,6 +1184,15 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         if not self.skip_topk_reduce:
             raise RuntimeError("skip_topk_reduce mode is not enabled")
         region = self.token_comm.pre_reduced_activation_region
+        if self.combine_format.name == "16e2m1xbf16":
+            sf = self.token_comm.pre_reduced_activation_sf_region
+            return {
+                "byte_offset": self._device_workspace.offset(region),
+                "nbytes": self._device_workspace.nbytes(region),
+                "scale_offset": self._device_workspace.offset(sf),
+                "scale_bytes": self._device_workspace.nbytes(sf),
+                "apply_routing_weights": not self.apply_topk_at_fc1,
+            }
         return {
             "name": region,
             "byte_offset": self._device_workspace.offset(region),
