@@ -410,10 +410,10 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             )
     media = bool(getattr(cfg, "media_config", None))
     if llm_args.prefill_cuda_graph_backend == PrefillCudaGraphBackend.BREAKABLE:
-        if media and not llm_args.disable_mm_encoder:
+        if media and not llm_args.disable_mm_encoder and mapping.pp_size > 1:
             raise NoTarget(
-                "Breakable prefill CUDA graphs do not support enabled multimodal encoders; "
-                "set disable_mm_encoder=True or prefill_cuda_graph_backend='disabled'."
+                "Breakable prefill CUDA graphs support multimodal encoders only with a single "
+                "pipeline stage; set disable_mm_encoder=True or prefill_cuda_graph_backend='disabled'."
             )
         if online_eplb:
             raise NoTarget(
