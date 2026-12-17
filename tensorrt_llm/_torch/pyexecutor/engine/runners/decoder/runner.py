@@ -1574,7 +1574,13 @@ class DecoderRunner(ScheduledModelRunner):
                         ]
                     else:
                         token_ids = [request.get_tokens(beam_idx) for beam_idx in range(beam_width)]
-                    if is_context_request and not request.is_last_context_chunk:
+                    if is_context_request and (
+                        not request.is_last_context_chunk
+                        # A remote-tail source hands its prompt off before the
+                        # decoder layers: its rows are placeholders, and the
+                        # generation worker samples the first real token.
+                        or getattr(request, "py_csa2_remote_tail_mode", None) == "source"
+                    ):
                         # Only the last chunk's row is sampled from. get_tokens(0)
                         # is the whole prompt during chunked prefill, and after a
                         # pause the prompt also holds the tokens generated so far,

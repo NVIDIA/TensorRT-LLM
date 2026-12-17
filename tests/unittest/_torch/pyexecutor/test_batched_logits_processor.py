@@ -242,6 +242,45 @@ def test_a_request_whose_beams_all_finished_reaches_no_processor():
     assert torch.equal(logits, _logits(2))
 
 
+@pytest.mark.parametrize("batched", [True, False], ids=["batched", "own"])
+def test_a_remote_tail_source_reaches_no_processor(batched):
+    # Its rows are placeholders: the generation worker samples the first real
+    # token after replaying the tail, so an edit here could only end the
+    # request before its handoff.
+    processor = _Recorder()
+    own = _Recorder()
+    source = _request(
+        1, batched=batched, processors=None if batched else [lambda *args: own.calls.append(args)]
+    )
+    source.py_csa2_remote_tail_mode = "source"
+    logits = torch.zeros(1, VOCAB)
+
+    _engine(processor)._execute_logit_post_processors(
+        _scheduled(context=[source]), {"logits": logits}
+    )
+
+    assert processor.calls == []
+    assert own.calls == []
+    assert torch.equal(logits, torch.zeros(1, VOCAB))
+
+
+def test_a_remote_tail_destination_keeps_its_processor():
+    # The generation worker samples the request's first real token from the
+    # last replayed row.
+    processor = _Recorder()
+    destination = _request(1, batched=True)
+    destination.py_csa2_remote_tail_mode = "destination"
+    generation = _request(2, batched=True)
+    logits = _logits(2)
+
+    _engine(processor)._execute_logit_post_processors(
+        _scheduled(context=[destination], generation=[generation]), {"logits": logits}
+    )
+
+    assert processor.calls[0][0] == [1, 2]
+    assert torch.equal(logits[:, 0], torch.tensor([1.0, 2.0]))
+
+
 def test_a_prompt_with_context_logits_hands_over_its_last_row():
     # A prompt request that returns context logits keeps every row of its
     # chunk, and the token is sampled from the last of them.
