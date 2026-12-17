@@ -37,7 +37,7 @@ from tensorrt_llm.llmapi.llm_utils import (_resolve_kv_cache_manager_v2_auto,
                                            apply_model_defaults_to_llm_args)
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
-from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
+from tensorrt_llm.models.modeling_utils import QuantAlgo
 from tensorrt_llm.quantization.utils.fp4_utils import float4_e2m1x2
 
 from ...llmapi.llm_args import CheckpointIOPolicy, LoadFormat
@@ -240,11 +240,9 @@ def _resolve_layerwise_kv_cache(model_config: ModelConfig,
         per_layer = model_config.quant_config_dict
         return model_config.copy_with(
             layerwise_kv_cache_quant_algos={},
-            quant_config=QuantConfig.model_validate(
-                model_config.quant_config.model_dump(exclude_unset=True)),
+            quant_config=model_config.quant_config._copy_for_kv_cache(),
             quant_config_dict={
-                name:
-                QuantConfig.model_validate(quant.model_dump(exclude_unset=True))
+                name: quant._copy_for_kv_cache()
                 for name, quant in per_layer.items()
             } if per_layer is not None else None)
 
