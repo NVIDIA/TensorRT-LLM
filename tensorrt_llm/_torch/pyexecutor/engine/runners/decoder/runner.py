@@ -1042,8 +1042,10 @@ class DecoderRunner(ScheduledModelRunner):
                 speculative_model = get_speculative_model(self._model)
                 spec_worker = getattr(speculative_model, "spec_worker", None)
                 if spec_worker is not None:
+                    draft_model = getattr(speculative_model, "draft_model", None)
+                    spec_worker.prepare_capture(draft_model, spec_metadata)
                     spec_worker.prepare_managed_draft_cache(
-                        getattr(speculative_model, "draft_model", None),
+                        draft_model,
                         spec_metadata,
                         attn_metadata,
                         resource_manager,
@@ -1434,27 +1436,33 @@ class DecoderRunner(ScheduledModelRunner):
             # logits instead whenever a request needed them.
             return
 
-        vocab_shard = outputs.get("logits_vocab_shard", False)
-        if vocab_shard and self._mapping.enable_attention_dp:
-            raise RuntimeError(
-                "vocabulary-sharded spec-worker logits need every TP rank "
-                "to schedule the same requests, which attention DP does "
-                "not"
-            )
         if not any(
             getattr(request, "py_logits_post_processors", None)
             for request in scheduled_requests.all_requests()
         ):
             return
 
+        vocab_shard = outputs.get("logits_vocab_shard", False)
+        gather_mapping = self._mapping
+        if vocab_shard and gather_mapping.enable_attention_dp:
+            if gather_mapping.has_cp_helix():
+                gather_mapping = gather_mapping.repurpose_helix_cp_to_tp()
+            if not gather_mapping.tp_group_shares_requests:
+                raise RuntimeError(
+                    "vocabulary-sharded spec-worker logits require a TP group that shares "
+                    "requests under attention DP"
+                )
+
         if vocab_shard:
             # The spec worker kept the logits vocabulary-sharded (this TP
             # rank's columns). A post-processor sees the whole vocabulary, so
-            # gather them first, only when a request has one. Every TP rank
-            # schedules the same requests, so all of them take the gather.
+            # gather them only for requests with processors. The ranks in
+            # gather_mapping's TP group schedule the same requests.
             from tensorrt_llm._torch.distributed import allgather
 
-            logits_tensor = allgather(logits_tensor, self._mapping, dim=-1).float()
+            gathered = allgather(logits_tensor, gather_mapping, dim=-1)
+            assert isinstance(gathered, torch.Tensor)
+            logits_tensor = gathered.float()
             # Drop the vocabulary's TP padding, as the LM head's own gather
             # does.
             vocab_size = getattr(getattr(self._model, "lm_head", None), "num_embeddings", None)
@@ -1483,14 +1491,12 @@ class DecoderRunner(ScheduledModelRunner):
                         request, context_logits_handled=context_logits_handled
                     )
                 else:
-                    # Generation rows are laid out at the static admission
-                    # width, so that is the stride between requests, while
-                    # only the leading beam_width rows hold live beams under
-                    # a variable beam width array. Advancing the offset by the
-                    # narrower width would make every request after the first
-                    # rewrite another request's logits rows in place.
+                    # Verification packs the sampled row followed by its draft rows.
+                    # Beam search reserves the full admission width even when fewer
+                    # beams are live. Only the leading live rows are processed.
                     beam_width = request.get_beam_width_by_iter(for_next_iteration=False)
-                    row_stride = request.py_beam_width
+                    draft_tokens = getattr(request, "py_draft_tokens", None)
+                    row_stride = 1 + len(draft_tokens) if draft_tokens else request.py_beam_width
 
                 logits_processors = getattr(request, "py_logits_post_processors", None)
                 if logits_processors:
@@ -1531,6 +1537,14 @@ class DecoderRunner(ScheduledModelRunner):
                         else logits_row_offset,
                     )
                 logits_row_offset += row_stride
+
+        if vocab_shard:
+            # Graph replay reuses the output buffers. Preserve the shard and its
+            # padding, copying back only this rank's processed vocabulary columns.
+            shard = outputs["logits"]
+            start = gather_mapping.tp_rank * shard.shape[-1]
+            local = logits_tensor[..., start : start + shard.shape[-1]]
+            shard[..., : local.shape[-1]].copy_(local)
 
     def _cuda_graph_metadata_prepare_scope(
         self,

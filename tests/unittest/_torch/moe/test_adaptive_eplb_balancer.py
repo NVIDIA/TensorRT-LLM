@@ -2194,6 +2194,7 @@ def test_attention_tp_calibration_uses_unhinted_full_rung(monkeypatch):
             apply_topk_in_fc1=True,
             _shared_expert=None,
             _maxt_buckets=[256, 1024],
+            _bucket_tactics={},
             routing_method=SimpleNamespace(experts_per_token=6),
             mapping=SimpleNamespace(enable_attention_dp=adp),
             _use_in_kernel_fc2_reduce=lambda max_t: False,

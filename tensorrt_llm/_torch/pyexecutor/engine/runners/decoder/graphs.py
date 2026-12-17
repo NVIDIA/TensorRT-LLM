@@ -842,7 +842,11 @@ class DecoderCudaGraphs:
         into the per-sequence cache before graph lookup. An MRoPE request with
         real MM payload remains eager until its delta is available.
         """
-        final_prompt_token = request.get_tokens(0)[request.context_current_position]
+        final_prompt_token = (
+            request.get_token(0, request.context_current_position)
+            if isinstance(request, LlmRequest)
+            else request.get_tokens(0)[request.context_current_position]
+        )
         _, mm_token_indices = prepare_multimodal_indices([final_prompt_token], model=self.model)
         if mm_token_indices.numel() != 0:
             return False
@@ -954,6 +958,7 @@ class DecoderCudaGraphs:
                 # real eager or BCG warmup or PCG
                 outputs = run_model(inputs)
         else:
+            capture_outputs = None
             needs_capture = self.cuda_graph_runner.needs_capture(key)
             if needs_capture:
 
@@ -973,6 +978,8 @@ class DecoderCudaGraphs:
                 )
 
             if self.cuda_graph_runner.is_warmup_only:
+                if not needs_capture:
+                    raise RuntimeError("Warmup-only execution requires graph capture")
                 outputs = capture_outputs
             elif needs_capture:
                 if self._capturing_in_one_pass:
@@ -1237,12 +1244,19 @@ class DecoderCudaGraphs:
         graphs_to_capture = self._get_graphs_to_capture(cuda_graph_batch_sizes)
         graphs_to_capture = sorted(graphs_to_capture, reverse=True)
         # Create CUDA graphs for short and long sequences separately for sparse attention.
-        # self.max_seq_len is the global max sequence length. For Helix CP each
+        # V2 reserves Helix dummy requests in global tokens. With the legacy Helix manager, each
         # rank only holds max_seq_len / cp_size tokens, so scale accordingly to
         # avoid creating warmup requests whose position_ids exceed the RoPE
         # table (max_position_embeddings).
         effective_max_seq_len = self._config.max_seq_len
-        if self.mapping.has_cp_helix():
+        kv_cache_manager = resource_manager.get_resource_manager(
+            ResourceManagerType.KV_CACHE_MANAGER
+        )
+        if (
+            self.mapping is not None
+            and self.mapping.has_cp_helix()
+            and not isinstance(kv_cache_manager, KVCacheManagerV2)
+        ):
             effective_max_seq_len = self._config.max_seq_len // self.mapping.cp_size
 
         short_long_seq_len_threshold = self.cuda_graph_runner.short_long_seq_len_threshold

@@ -418,6 +418,16 @@ When its layers carry recurrent state, a function decorated with
 `get_recurrent_state_spec` does for a Modeling V1 model class.
 A function decorated with `@recurrent_kv_cache_managers(...)` returns the
 family's recurrent KV cache manager class.
+
+Use `@recurrent_state_dtypes(...)` in `routing.py` to declare an SSM cache
+dtype policy by checkpoint `model_type`. A model class that overrides
+`get_recurrent_state_dtype` takes precedence. The registry also serves
+Modeling V1 classes that inherit the base hook and checkpoints with no
+architecture name. A family can register architecture aliases with the
+`architectures` argument for configs that omit `model_type`. A nonempty
+`model_type` always takes precedence.
+Routing can query the automatic dtype before it selects a target. The loader
+validates explicit requests and checks the resulting state planes.
 [Nemotron Shortcut routing](models/nemotron_shortcut/routing.py) is an example.
 
 `route` reads no MoE tactic (`moe_config.tactic`, `speculative_config.moe_tactic`),

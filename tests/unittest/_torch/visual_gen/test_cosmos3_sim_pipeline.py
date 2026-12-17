@@ -33,7 +33,7 @@ from tensorrt_llm._torch.visual_gen.attention.backends.interface import (
     AttentionBackend,
     AttentionTensorLayout,
 )
-from tensorrt_llm._torch.visual_gen.cache import BlockCausalKVCacheManager, RolloutSpec
+from tensorrt_llm._torch.visual_gen.cache import PagedRolloutKVCache, RolloutSpec
 from tensorrt_llm._torch.visual_gen.models.cosmos3 import pipeline_sim
 from tensorrt_llm._torch.visual_gen.models.cosmos3.parameter_resolver import (
     Cosmos3Embodiment,
@@ -158,14 +158,14 @@ def test_window_tokens_invert_the_pool_size():
         max_pin_tokens=520,
     )
     # The spec's own window is ignored; the smallest pool is one with a one-token window.
-    least = BlockCausalKVCacheManager.pool_tokens_for(spec, tokens_per_page=tpp)
+    least = PagedRolloutKVCache.pool_tokens_for(spec, tokens_per_page=tpp)
     for pool in range(least, least + 40 * tpp, tpp):
-        window = BlockCausalKVCacheManager.window_tokens_for(pool, spec, tokens_per_page=tpp)
+        window = PagedRolloutKVCache.window_tokens_for(pool, spec, tokens_per_page=tpp)
         fits = replace(spec, window_tokens=window)
-        assert BlockCausalKVCacheManager.pool_tokens_for(fits, tokens_per_page=tpp) <= pool
+        assert PagedRolloutKVCache.pool_tokens_for(fits, tokens_per_page=tpp) <= pool
         wider = replace(spec, window_tokens=window + 1)
-        assert BlockCausalKVCacheManager.pool_tokens_for(wider, tokens_per_page=tpp) > pool
-    assert BlockCausalKVCacheManager.window_tokens_for(least - tpp, spec, tokens_per_page=tpp) == 0
+        assert PagedRolloutKVCache.pool_tokens_for(wider, tokens_per_page=tpp) > pool
+    assert PagedRolloutKVCache.window_tokens_for(least - tpp, spec, tokens_per_page=tpp) == 0
 
 
 def test_settings_require_the_checkpoint_keys():
@@ -986,8 +986,8 @@ def test_pool_built_without_warmup_takes_its_share_of_free_memory(monkeypatch):
     free then, and built once over the transformer's K/V geometry. An attention
     backend with no kernel for the page size gets no pool."""
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *args, **kwargs: (40 * GIB, 80 * GIB))
-    build = Mock(wraps=pipeline_sim.BlockCausalKVCacheManager, return_value=object())
-    monkeypatch.setattr(pipeline_sim, "BlockCausalKVCacheManager", build)
+    build = Mock(wraps=pipeline_sim.PagedRolloutKVCache, return_value=object())
+    monkeypatch.setattr(pipeline_sim, "PagedRolloutKVCache", build)
 
     def pipe_on_backend(reads_pages):
         pipe = _sizing_pipe(fraction=0.5)

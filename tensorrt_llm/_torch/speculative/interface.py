@@ -2524,6 +2524,10 @@ class SpecWorkerBase(nn.Module, ABC):
             handler.commit_speculative_states(num_accepted_tokens,
                                               state_indices, num_contexts)
 
+    def prepare_capture(self, draft_model: object,
+                        spec_metadata: SpecMetadata) -> None:
+        """Bind any drafter projection before the target captures this step's hidden states."""
+
     def prepare_managed_draft_cache(self, draft_model, spec_metadata,
                                     attn_metadata, resource_manager) -> None:
         """Runtime hook before each forward (eager, CUDA graph capture or replay) for a worker whose

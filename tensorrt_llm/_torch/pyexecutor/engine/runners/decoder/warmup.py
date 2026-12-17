@@ -48,7 +48,7 @@ from tensorrt_llm._torch.speculative.utils import get_draft_len_for_batch_size, 
 from tensorrt_llm._utils import global_mpi_rank
 from tensorrt_llm.llmapi.llm_args import MiniMaxM3SparseAttentionConfig
 from tensorrt_llm.logger import logger
-from tensorrt_llm.mapping import CpType, Mapping
+from tensorrt_llm.mapping import Mapping
 
 from .metadata import resolve_mamba_metadata_cls
 
@@ -618,7 +618,7 @@ class DecoderWarmup:
 
         if self.mapping.cp_size > 1:
             cp_type = self.mapping.cp_config.get("cp_type", None)
-            if cp_type != CpType.HELIX:
+            if not (self.mapping.has_cp_helix() or self.mapping.has_cp_ulysses()):
                 logger.info(
                     f"[ModelEngine::warmup] Skipping warmup for cp_type: {None if cp_type is None else cp_type.name}."
                 )
