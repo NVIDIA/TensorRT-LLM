@@ -84,9 +84,7 @@ def test_prepare_sparse_runtime_params_from_predictions() -> None:
     attention._sparse_kv_offsets = torch.tensor([0, 1], dtype=torch.int32)
     attention._sparse_attn_indices = torch.tensor([2], dtype=torch.int32)
     attention._sparse_attn_offsets = None
-    forward_args = AttentionForwardArgs(
-        sparse_runtime_params=SparseRuntimeParams(sparse_attn_kv_lens=torch.tensor([3]))
-    )
+    forward_args = AttentionForwardArgs()
 
     runtime_params = prepare_sparse_runtime_params(
         attention, torch.empty(0), None, None, None, forward_args
@@ -97,9 +95,7 @@ def test_prepare_sparse_runtime_params_from_predictions() -> None:
     assert runtime_params.sparse_attn_indices is attention._sparse_attn_indices
     assert runtime_params.sparse_attn_offsets is None
     assert runtime_params.sparse_attn_indices_block_size == 1
-    assert (
-        runtime_params.sparse_attn_kv_lens is forward_args.sparse_runtime_params.sparse_attn_kv_lens
-    )
+    assert runtime_params is forward_args.sparse_runtime_params
 
 
 def test_sparse_attn_hook_registration() -> None:
@@ -197,7 +193,7 @@ def test_prepare_sparse_runtime_params_without_predictions(sparse_params) -> Non
         None,
         AttentionForwardArgs(sparse_runtime_params=populated),
     )
-    assert cleared is not populated
+    assert cleared is populated
     assert cleared.sparse_kv_indices is None
     assert cleared.sparse_attn_indices_block_size == 0
     assert cleared.sparse_attn_kv_lens is caller_kv_lens
@@ -236,33 +232,40 @@ def test_prepare_sparse_runtime_params_runs_index_hooks_once() -> None:
 
 
 def test_prepare_sparse_runtime_params_schedules_skip_softmax_thresholds() -> None:
-    from tensorrt_llm._torch.attention.backends.sparse.skip_softmax import SkipSoftmaxParams
+    from tensorrt_llm._torch.attention.backends.sparse.skip_softmax import (
+        SkipSoftmaxParams,
+        SkipSoftmaxScheduler,
+    )
 
     attention = TrtllmAttention.__new__(TrtllmAttention)
-    attention.sparse_params = SkipSoftmaxParams()
-    scheduler = attention.sparse_params.scheduler
-    timestep = torch.tensor(0.5)
-    forward_args = AttentionForwardArgs(timestep=timestep)
-
-    with patch.object(
-        scheduler, "get_runtime_params", wraps=scheduler.get_runtime_params
-    ) as schedule:
-        runtime_params = prepare_sparse_runtime_params(
-            attention, torch.empty(0), None, None, None, forward_args
-        )
-
-    schedule.assert_called_once_with(
-        runtime_params=SparseRuntimeParams(), timestep=timestep, graph_phase=None
+    scheduler = SkipSoftmaxScheduler(
+        threshold_scale_factor_prefill=0.25,
+        threshold_scale_factor_decode=0.5,
+        disabled_until_timestep=0.6,
     )
-    assert runtime_params == scheduler.get_runtime_params(timestep=timestep)
+    attention.sparse_params = SkipSoftmaxParams(scheduler=scheduler)
+    timestep = torch.tensor(0.75)
+    forward_args = AttentionForwardArgs(timestep=timestep)
+    params = forward_args.sparse_runtime_params
+    params.threshold_scale_factor_prefill = 1.0
+    params.threshold_scale_factor_decode = 1.0
+    result = prepare_sparse_runtime_params(
+        attention, torch.empty(0), None, None, None, forward_args
+    )
+    assert result is params
+    assert params.threshold_scale_factor_prefill == 0.0
+    assert params.threshold_scale_factor_decode == 0.0
 
-    # A caller-resolved phase reaches the scheduler, which then never reads the timestep.
-    forward_args = AttentionForwardArgs(timestep=timestep, sparse_attn_phase=1)
-    with patch.object(
-        scheduler, "get_runtime_params", wraps=scheduler.get_runtime_params
-    ) as schedule:
-        prepare_sparse_runtime_params(attention, torch.empty(0), None, None, None, forward_args)
-    assert schedule.call_args.kwargs["graph_phase"] == 1
+    # A resolved phase must bypass the timestep read. A meta tensor fails on .item().
+    forward_args = AttentionForwardArgs(
+        timestep=torch.empty((), device="meta"), sparse_attn_phase=1
+    )
+    result = prepare_sparse_runtime_params(
+        attention, torch.empty(0), None, None, None, forward_args
+    )
+    assert result is forward_args.sparse_runtime_params
+    assert result.threshold_scale_factor_prefill == 0.25
+    assert result.threshold_scale_factor_decode == 0.5
 
 
 def _make_block_sparse_inputs() -> BlockSparseForwardInputs:
@@ -542,8 +545,9 @@ class _ConfiguredSparseBackend(AttentionBackend):
 
 @pytest.mark.cpu_only
 def test_prepare_sparse_runtime_params_reuses_unchanged_and_requires_block_size() -> None:
+    kv_lens = torch.tensor([3])
     base = SparseRuntimeParams(
-        sparse_attn_kv_lens=torch.tensor([3]),
+        sparse_attn_kv_lens=kv_lens,
         aux_kv_cache_pool_ptr=42,
         max_num_ctas_per_seq_kv=8,
         threshold_scale_factor_prefill=0.25,
@@ -564,10 +568,10 @@ def test_prepare_sparse_runtime_params_reuses_unchanged_and_requires_block_size(
     updated = prepare_sparse_runtime_params(
         predicting_backend, torch.empty(0), None, None, None, forward_args
     )
-    assert updated is not base
+    assert updated is base
     assert updated.sparse_attn_indices is attn_indices
     assert updated.sparse_attn_indices_block_size == 1
-    assert updated.sparse_attn_kv_lens is base.sparse_attn_kv_lens
+    assert updated.sparse_attn_kv_lens is kv_lens
     assert updated.aux_kv_cache_pool_ptr == 42
     assert updated.max_num_ctas_per_seq_kv == 8
     assert updated.threshold_scale_factor_prefill == 0.25

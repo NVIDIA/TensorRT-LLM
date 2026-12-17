@@ -14,7 +14,7 @@
 # limitations under the License.
 """Skip-softmax parameter and calibration types."""
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Any, Dict, Literal, Optional, Union
 
 from pydantic import ConfigDict, model_validator
@@ -359,7 +359,7 @@ class SkipSoftmaxScheduler:
         timestep: Any = None,
         graph_phase: Optional[int] = None,
     ) -> SparseRuntimeParams:
-        """Return runtime parameters with skip-softmax thresholds.
+        """Set skip-softmax thresholds on the supplied per-call parameters or a new instance.
 
         ``graph_phase`` lets a caller that already resolved the dense-prefix
         phase host-side (the CUDA-graph runner does, to build its key) pass it
@@ -374,16 +374,12 @@ class SkipSoftmaxScheduler:
                 disabled_until_timestep=self.disabled_until_timestep,
             )
         if graph_phase == 0:
-            return replace(
-                runtime_params,
-                threshold_scale_factor_prefill=0.0,
-                threshold_scale_factor_decode=0.0,
-            )
-        return replace(
-            runtime_params,
-            threshold_scale_factor_prefill=self.threshold_scale_factor_prefill,
-            threshold_scale_factor_decode=self.threshold_scale_factor_decode,
-        )
+            runtime_params.threshold_scale_factor_prefill = 0.0
+            runtime_params.threshold_scale_factor_decode = 0.0
+        else:
+            runtime_params.threshold_scale_factor_prefill = self.threshold_scale_factor_prefill
+            runtime_params.threshold_scale_factor_decode = self.threshold_scale_factor_decode
+        return runtime_params
 
 
 @dataclass(frozen=True)
