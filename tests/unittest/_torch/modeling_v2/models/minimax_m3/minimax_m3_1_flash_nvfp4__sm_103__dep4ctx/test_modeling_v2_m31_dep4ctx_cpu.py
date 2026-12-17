@@ -7,6 +7,8 @@ NVFP4 KV and index-K caches, the fused QKV and index projection, no speculative 
 value per rule with its reason. The same layout on sm_107 still routes to the sm_107 ModelCore.
 """
 
+import os
+import stat
 import sys
 import types
 from types import SimpleNamespace
@@ -20,6 +22,7 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4_
     expert_placement,
 )
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_103__dep4ctx.msa_ctx import (  # noqa: E501
+    private_files,
     producer,
 )
 from tensorrt_llm.mapping import Mapping
@@ -41,6 +44,11 @@ def _sparse(**overrides):
         indexer_kv_dtype="nvfp4",
         fuse_qkv_index_projection=True,
         sparse_disable_index_value=True,
+        sparse_topk_blocks=16,
+        sparse_init_blocks=0,
+        sparse_local_blocks=1,
+        sparse_index_dim=128,
+        sparse_num_index_heads=4,
     )
     fields.update(overrides)
     return SimpleNamespace(get_kv_cache_offload_config=lambda: None, **fields)
@@ -59,12 +67,25 @@ def _deployment(
         moe_layer_freq=[0] * 3 + [1] * 57,
         qk_norm_type="per_head",
         use_gemma_norm=True,
+        head_dim=128,
+        rotary_dim=64,
+        rope_theta=10_000_000,
+        sparse_attention_config={
+            "use_sparse_attention": True,
+            "sparse_attention_freq": [1] * 60,
+            "sparse_index_dim": 128,
+            "sparse_num_index_heads": 4,
+        },
     )
+    quantization_config = {"moe_quant_algo": "NVFP4", "moe_quant_format": "nvfp4-pack-quantized"}
     model_config = SimpleNamespace(
-        pretrained_config=SimpleNamespace(text_config=text_config),
+        pretrained_config=SimpleNamespace(
+            text_config=text_config, quantization_config=quantization_config
+        ),
         mapping=Mapping(**(mapping_kwargs or _DEP4)),
         spec_config=spec_config,
         moe_backend=moe_backend,
+        moe_load_balancer=None,
     )
     llm_args = SimpleNamespace(
         sparse_attention_config=_sparse(),
@@ -75,9 +96,9 @@ def _deployment(
 
 @pytest.fixture
 def m31_checkpoint(monkeypatch):
-    """The M3.1-Flash checkpoint facts, an NVFP4 KV cache, the context role, and stand-in ModelCore modules."""
+    """The checkpoint's declared MXFP8 quantization, an NVFP4 KV cache, the context role, and stand-in ModelCore
+    modules. Routing classifies the rest of the checkpoint (RoPE base, sparse layers, expert format) itself."""
     monkeypatch.setattr(routing, "_quant_algo", lambda pretrained_config: QuantAlgo.MXFP8)
-    monkeypatch.setattr(routing, "_m31_mismatch", lambda *args: None)
     monkeypatch.setattr(routing, "engine_kv_cache_quant_algo", lambda *args: QuantAlgo.NVFP4)
     monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
     for name, cls in (
@@ -109,7 +130,10 @@ def test_the_deployment_is_admitted(m31_checkpoint):
     "change, reason",
     [
         (dict(moe_backend="CUTLASS"), "MoE backend CUTLASS"),
-        (dict(spec_config=SimpleNamespace()), "speculative decoding"),
+        (
+            dict(spec_config=SimpleNamespace()),
+            "speculative decoding, which this context worker does not run",
+        ),
         (dict(transceiver=False), "not the context server"),
     ],
     ids=["moe_backend", "speculation", "aggregated"],
@@ -120,15 +144,37 @@ def test_other_engine_choices_are_refused(m31_checkpoint, change, reason):
         routing.route(model_config, llm_args, _SM103)
 
 
+def test_an_expert_load_balancer_is_refused(m31_checkpoint):
+    model_config, llm_args = _deployment()
+    model_config.moe_load_balancer = SimpleNamespace(num_slots=128)
+    with pytest.raises(NoTarget, match="an expert load balancer"):
+        routing.route(model_config, llm_args, _SM103)
+
+
 @pytest.mark.parametrize(
     "change, reason",
     [
         (dict(implementation="triton"), "implementation other than msa"),
         (dict(indexer_kv_dtype="fp8"), "index-K cache other than NVFP4"),
-        (dict(fuse_qkv_index_projection=False), "fused QKV and index projection"),
+        (dict(fuse_qkv_index_projection=False), "no fused QKV and index projection"),
         (dict(sparse_disable_index_value=False), "index values on"),
+        (dict(sparse_topk_blocks=8), "sparse_local_blocks 8 / 0 / 1, not 16 / 0 / 1"),
+        (dict(sparse_init_blocks=1), "sparse_local_blocks 16 / 1 / 1, not 16 / 0 / 1"),
+        (dict(sparse_local_blocks=2), "sparse_local_blocks 16 / 0 / 2, not 16 / 0 / 1"),
+        (dict(sparse_index_dim=64), "sparse_index_dim 64, not 128"),
+        (dict(sparse_num_index_heads=8), "sparse_num_index_heads 8, not one per KV head"),
     ],
-    ids=["implementation", "index_k_dtype", "fused_projection", "index_values"],
+    ids=[
+        "implementation",
+        "index_k_dtype",
+        "fused_projection",
+        "index_values",
+        "topk",
+        "init_blocks",
+        "local_blocks",
+        "index_dim",
+        "index_heads",
+    ],
 )
 def test_other_sparse_attention_is_refused(m31_checkpoint, change, reason):
     model_config, llm_args = _deployment()
@@ -148,14 +194,29 @@ def test_the_generation_role_is_refused(m31_checkpoint, monkeypatch):
     "field, value, reason",
     [
         ("moe_layer_freq", [0] * 4 + [1] * 56, "MoE layers other than 3-59"),
+        ("moe_layer_freq", [0] * 3 + [1] * 57 + [0], "moe_layer_freq of 61 entries"),
         ("qk_norm_type", "per_layer", "qk_norm_type other than per_head"),
         ("use_gemma_norm", False, "Gemma RMSNorm"),
+        ("head_dim", 64, "head_dim 64, not 128"),
+        ("rotary_dim", 128, "RoPE dimension 128, not 64"),
+        ("sparse_attention_config", dict(sparse_index_dim=64), "checkpoint sparse_index_dim 64"),
     ],
-    ids=["moe_layers_4_59", "per_layer_qk_norm", "plain_qk_norm"],
+    ids=[
+        "moe_layers_4_59",
+        "moe_layer_freq_length",
+        "per_layer_qk_norm",
+        "plain_qk_norm",
+        "head_dim",
+        "rope_dim",
+        "index_dim",
+    ],
 )
 def test_other_checkpoint_layouts_are_refused(m31_checkpoint, field, value, reason):
     model_config, llm_args = _deployment()
-    setattr(model_config.pretrained_config.text_config, field, value)
+    text_config = model_config.pretrained_config.text_config
+    if isinstance(value, dict):
+        value = {**getattr(text_config, field), **value}
+    setattr(text_config, field, value)
     with pytest.raises(NoTarget, match=reason):
         routing.route(model_config, llm_args, _SM103)
 
@@ -167,7 +228,16 @@ def test_another_kv_cache_is_refused(m31_checkpoint, monkeypatch):
         routing.route(model_config, llm_args, _SM103)
 
 
-def test_sm107_keeps_its_dep_generation_target(m31_checkpoint):
+def test_rope_dim_follows_rope_params():
+    """The RoPE dim routing checks is the one `RopeParams.from_config` builds."""
+    config = SimpleNamespace(head_dim=128, rope_parameters={"partial_rotary_factor": 0.5})
+    assert routing._rope_dim(config) == 64
+    assert routing._rope_dim(SimpleNamespace(head_dim=128, rotary_dim=64)) == 64
+    assert routing._rope_dim(SimpleNamespace(head_dim=128)) == 128
+
+
+def test_sm107_keeps_its_dep_generation_target(m31_checkpoint, monkeypatch):
+    monkeypatch.setenv("TRTLLM_M3_KV_POOL_ZERO_INIT", "1")
     model_config, llm_args = _deployment()
     target = routing.route(model_config, llm_args, _SM107)
     assert target.__name__ == "ModelingV2MiniMaxM31FlashNvfp4Sm107Dep"
@@ -177,8 +247,12 @@ _LAYER = 3
 _PREFIX = f"language_model.model.layers.{_LAYER}.block_sparse_moe"
 
 
-def test_experts_and_router_rows_move_to_their_slots():
-    """Slot `s` of a placed layer holds expert `SLOT_EXPERTS[layer][s]` in the expert weights and router rows."""
+@pytest.mark.parametrize(
+    "bias_key", ["e_score_correction_bias", "gate.e_score_correction_bias"], ids=["moe", "gate"]
+)
+def test_experts_and_router_rows_move_to_their_slots(bias_key):
+    """Slot `s` of a placed layer holds expert `SLOT_EXPERTS[layer][s]` in the expert weights and router rows, with
+    the score-correction bias stored beside the gate or inside it."""
     weights = {
         f"{_PREFIX}.experts.{expert}.{tensor}": torch.full((2,), float(expert))
         for expert in range(expert_placement.NUM_EXPERTS)
@@ -186,7 +260,7 @@ def test_experts_and_router_rows_move_to_their_slots():
     }
     experts = torch.arange(expert_placement.NUM_EXPERTS, dtype=torch.float32)
     weights[f"{_PREFIX}.gate.weight"] = experts.unsqueeze(1).repeat(1, 4)
-    weights[f"{_PREFIX}.e_score_correction_bias"] = experts.clone()
+    weights[f"{_PREFIX}.{bias_key}"] = experts.clone()
     weights["language_model.model.layers.0.mlp.gate_up_proj.weight"] = torch.zeros(3)
     count = len(weights)
 
@@ -196,7 +270,7 @@ def test_experts_and_router_rows_move_to_their_slots():
         for tensor in ("w1.weight", "w2.weight_scale"):
             assert placed[f"{_PREFIX}.experts.{slot}.{tensor}"][0].item() == expert
     assert placed[f"{_PREFIX}.gate.weight"][:, 0].tolist() == order
-    assert placed[f"{_PREFIX}.e_score_correction_bias"].tolist() == order
+    assert placed[f"{_PREFIX}.{bias_key}"].tolist() == order
     assert torch.equal(
         placed["language_model.model.layers.0.mlp.gate_up_proj.weight"], torch.zeros(3)
     )
@@ -266,6 +340,19 @@ def _set_kv_scale_dtype(layer):
     layer.qkv_proj.inv_kv_scales = _DeviceTensor((3,), torch.bfloat16)
 
 
+def test_producer_takes_the_layer_operands_in_order():
+    layer = _attention_layer()
+    producer.resolve(layer)
+    kv_quant_scale, static_args = layer.__dict__[producer._ARGS_ATTR]
+    assert kv_quant_scale is layer.qkv_proj.inv_kv_scales
+    assert static_args[:6] == (64, 4, 4, 128, 64, 1e-6)
+    for got, norm in zip(
+        static_args[6:10], (layer.q_norm, layer.k_norm, layer.index_q_norm, layer.index_k_norm)
+    ):
+        assert got is norm.weight
+    assert static_args[10] is layer.rotary_emb.rotary_cos_sin
+
+
 @pytest.mark.parametrize(
     "change, problem",
     [
@@ -282,3 +369,28 @@ def test_producer_refuses_another_layer_geometry(change, problem):
     with pytest.raises(ValueError, match="layer 3") as error:
         producer.resolve(layer)
     assert problem in str(error.value)
+
+
+def test_private_directory_is_reused_when_owned_and_private(tmp_path, monkeypatch):
+    monkeypatch.setattr(private_files.tempfile, "gettempdir", lambda: str(tmp_path))
+    first = private_files.private_directory("dep4ctx_test", "build")
+    assert stat.S_IMODE(os.lstat(first).st_mode) == 0o700
+    assert private_files.private_directory("dep4ctx_test", "build") == first
+
+
+def test_private_directory_refuses_a_group_writable_directory(tmp_path, monkeypatch):
+    monkeypatch.setattr(private_files.tempfile, "gettempdir", lambda: str(tmp_path))
+    root = tmp_path / f"dep4ctx_test-{os.getuid()}"
+    root.mkdir(mode=0o700)
+    os.chmod(root, 0o770)
+    with pytest.raises(private_files.UnsafeBuildDirectoryError, match="writable by its group"):
+        private_files.private_directory("dep4ctx_test")
+
+
+def test_private_directory_refuses_a_link(tmp_path, monkeypatch):
+    monkeypatch.setattr(private_files.tempfile, "gettempdir", lambda: str(tmp_path))
+    target = tmp_path / "elsewhere"
+    target.mkdir(mode=0o700)
+    (tmp_path / f"dep4ctx_test-{os.getuid()}").symlink_to(target)
+    with pytest.raises(private_files.UnsafeBuildDirectoryError, match="not a directory"):
+        private_files.private_directory("dep4ctx_test")

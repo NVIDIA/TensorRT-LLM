@@ -309,6 +309,30 @@ def _m31_sm103_dep4ctx_topology(m) -> bool:
 
 # MoE layers the DEP4 context expert placement covers.
 _M31_SM103_DEP4CTX_MOE_LAYERS = tuple(range(3, 60))
+# Attention geometry of the DEP4 context producer and MSA kernels: head and index dims, RoPE dim, and the indexer's
+# top-k with its forced leading / trailing blocks.
+_M31_SM103_DEP4CTX_HEAD_DIM = 128
+_M31_SM103_DEP4CTX_ROPE_DIM = 64
+_M31_SM103_DEP4CTX_TOPK_INIT_LOCAL = (16, 0, 1)
+
+
+def _rope_dim(text_config: Any) -> Optional[int]:
+    """The RoPE dimension `RopeParams.from_config` gives the attention layers, without changing the config."""
+    rope = _field(text_config, "rope_parameters") or {}
+
+    def read(name: str) -> Any:
+        return rope[name] if isinstance(rope, dict) and name in rope else _field(text_config, name)
+
+    head_dim = read("head_dim")
+    if not isinstance(head_dim, int):
+        hidden, heads = read("hidden_size"), read("num_attention_heads")
+        head_dim = hidden // heads if hidden and heads else None
+    explicit = read("rotary_dim") or read("rotary_emb_base") or read("qk_rope_head_dim")
+    if explicit:
+        return int(explicit)
+    if head_dim is None:
+        return None
+    return int(head_dim * (read("rotary_pct") or read("partial_rotary_factor") or 1.0))
 
 
 def _m31_sm103_dep4ctx_checkpoint_refused(text_config: Any) -> List[str]:
@@ -316,6 +340,8 @@ def _m31_sm103_dep4ctx_checkpoint_refused(text_config: Any) -> List[str]:
     refused = []
     freq = _field(text_config, "moe_layer_freq")
     layers = int(_field(text_config, "num_hidden_layers") or 0)
+    if freq is not None and len(freq) != layers:
+        refused.append(f"moe_layer_freq of {len(freq)} entries, not num_hidden_layers {layers}")
     moe_layers = (
         tuple(range(layers))
         if freq is None
@@ -329,6 +355,56 @@ def _m31_sm103_dep4ctx_checkpoint_refused(text_config: Any) -> List[str]:
         refused.append("a qk_norm_type other than per_head")
     if not _field(text_config, "use_gemma_norm"):
         refused.append("Q/K norms other than Gemma RMSNorm (use_gemma_norm)")
+    head_dim = _field(text_config, "head_dim") or (
+        int(_field(text_config, "hidden_size") or 0)
+        // max(int(_field(text_config, "num_attention_heads") or 1), 1)
+    )
+    if head_dim != _M31_SM103_DEP4CTX_HEAD_DIM:
+        refused.append(f"head_dim {head_dim}, not {_M31_SM103_DEP4CTX_HEAD_DIM}")
+    rope_dim = _rope_dim(text_config)
+    if rope_dim != _M31_SM103_DEP4CTX_ROPE_DIM:
+        refused.append(f"RoPE dimension {rope_dim}, not {_M31_SM103_DEP4CTX_ROPE_DIM}")
+    sparse = _field(text_config, "sparse_attention_config") or {}
+    index_dim = _field(sparse, "sparse_index_dim") or _M31_SM103_DEP4CTX_HEAD_DIM
+    if int(index_dim) != _M31_SM103_DEP4CTX_HEAD_DIM:
+        refused.append(
+            f"checkpoint sparse_index_dim {index_dim}, not {_M31_SM103_DEP4CTX_HEAD_DIM}"
+        )
+    index_heads = _field(sparse, "sparse_num_index_heads") or 4
+    if int(index_heads) != int(_field(text_config, "num_key_value_heads") or 0):
+        refused.append(f"checkpoint sparse_num_index_heads {index_heads}, not one per KV head")
+    return refused
+
+
+def _m31_sm103_dep4ctx_sparse_refused(sparse: Any, num_kv_heads: int) -> List[str]:
+    """What the DEP4 context MSA kernels do not run in the deployment's sparse attention config."""
+    refused = []
+    if getattr(sparse, "implementation", None) != "msa":
+        refused.append("a sparse attention implementation other than msa")
+    if getattr(sparse, "indexer_kv_dtype", None) != "nvfp4":
+        refused.append("an index-K cache other than NVFP4 (indexer_kv_dtype)")
+    if not getattr(sparse, "fuse_qkv_index_projection", False):
+        refused.append("no fused QKV and index projection (fuse_qkv_index_projection)")
+    if not getattr(sparse, "sparse_disable_index_value", False):
+        refused.append("index values on (sparse_disable_index_value off)")
+    blocks = tuple(
+        getattr(sparse, name, None)
+        for name in ("sparse_topk_blocks", "sparse_init_blocks", "sparse_local_blocks")
+    )
+    if blocks != _M31_SM103_DEP4CTX_TOPK_INIT_LOCAL:
+        refused.append(
+            "sparse_topk_blocks / sparse_init_blocks / sparse_local_blocks "
+            f"{' / '.join(str(b) for b in blocks)}, not "
+            f"{' / '.join(str(b) for b in _M31_SM103_DEP4CTX_TOPK_INIT_LOCAL)}"
+        )
+    if getattr(sparse, "sparse_index_dim", None) != _M31_SM103_DEP4CTX_HEAD_DIM:
+        refused.append(
+            f"sparse_index_dim {getattr(sparse, 'sparse_index_dim', None)}, not {_M31_SM103_DEP4CTX_HEAD_DIM}"
+        )
+    if getattr(sparse, "sparse_num_index_heads", None) != num_kv_heads:
+        refused.append(
+            f"sparse_num_index_heads {getattr(sparse, 'sparse_num_index_heads', None)}, not one per KV head"
+        )
     return refused
 
 
@@ -350,9 +426,8 @@ def _m31_sm103_dep4ctx_refused(
 ) -> List[str]:
     """Why the sm103 DEP4 context ModelCore declines this deployment; empty when it is admitted."""
     mapping = model_config.mapping
-    refused = _m31_sm103_dep4ctx_checkpoint_refused(
-        getattr(model_config.pretrained_config, "text_config", None)
-    )
+    text_config = getattr(model_config.pretrained_config, "text_config", None)
+    refused = _m31_sm103_dep4ctx_checkpoint_refused(text_config)
     if compute_capability != _SM:
         refused.append("not sm103 (GB300)")
     if not _m31_sm103_dep4ctx_topology(mapping):
@@ -360,16 +435,13 @@ def _m31_sm103_dep4ctx_refused(
     backend = str(getattr(model_config, "moe_backend", "") or "").upper()
     if backend != _M31_SM103_DEP4CTX_MOE_BACKEND:
         refused.append(f"MoE backend {backend or 'unset'}, not {_M31_SM103_DEP4CTX_MOE_BACKEND}")
+    if getattr(model_config, "moe_load_balancer", None) is not None:
+        refused.append("an expert load balancer (moe_config.load_balancer)")
     if kv_cache_quant_algo != QuantAlgo.NVFP4:
         refused.append("a KV cache other than NVFP4")
-    if getattr(sparse, "implementation", None) != "msa":
-        refused.append("a sparse attention implementation other than msa")
-    if getattr(sparse, "indexer_kv_dtype", None) != "nvfp4":
-        refused.append("an index-K cache other than NVFP4 (indexer_kv_dtype)")
-    if not getattr(sparse, "fuse_qkv_index_projection", False):
-        refused.append("no fused QKV and index projection (fuse_qkv_index_projection)")
-    if not getattr(sparse, "sparse_disable_index_value", False):
-        refused.append("index values on (sparse_disable_index_value off)")
+    refused += _m31_sm103_dep4ctx_sparse_refused(
+        sparse, int(_field(text_config, "num_key_value_heads") or 0)
+    )
     if model_config.spec_config is not None:
         refused.append("speculative decoding, which this context worker does not run")
     if not _m31_disagg_context(llm_args):
@@ -555,9 +627,10 @@ def route(
                 raise NoTarget(
                     f"MiniMax-M3.1-Flash sm103 DEP4 context worker: {'; '.join(sm103_dep4ctx_refused)}; the "
                     "sm103 (GB300) DEP4 ModelCore serves the context server of a disaggregated deployment with "
-                    "attention DP and EP4 MEGAMOE_CUTEDSL experts over 4 ranks, an NVFP4 KV cache, the msa sparse "
-                    "attention with an NVFP4 index-K cache, the fused QKV and index projection and index values "
-                    "off, and no speculative decoding"
+                    "attention DP and EP4 MEGAMOE_CUTEDSL experts over 4 ranks and no expert load balancer, an "
+                    "NVFP4 KV cache, the msa sparse attention with an NVFP4 index-K cache, the fused QKV and index "
+                    "projection, index values off, top-16 blocks with 0 leading and 1 trailing forced block, head "
+                    "and index dims 128 with a RoPE dim of 64, and no speculative decoding"
                 )
             from .minimax_m3_1_flash_nvfp4__sm_103__dep4ctx.modeling import (
                 ModelingV2MiniMaxM31FlashNvfp4Sm103Dep4ctx,

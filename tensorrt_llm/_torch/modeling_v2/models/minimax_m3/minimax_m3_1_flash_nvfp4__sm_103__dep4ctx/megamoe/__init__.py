@@ -83,7 +83,7 @@ def install(model: torch.nn.Module) -> str:
         if backend.layer_load_balancer is not None or not backend.supports_fused_prepare():
             raise RuntimeError(
                 f"MoE layer {backend.layer_idx}: the MegaMoE launch does not prepare its inputs in one step (a load "
-                "balancer, or no megamoe_stage_inputs op)"
+                "balancer, a per-channel pre-quant scale fc31_act_scale, or no megamoe_stage_inputs op)"
             )
         backend.prime_workspaces()
     buckets = backends[0]._maxt_buckets
