@@ -4,6 +4,7 @@
 # Multi-Head Hyper-Connection (mHC) module
 # Based on: "Hyper-Connections" (https://arxiv.org/abs/2409.19606)
 import functools
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Optional, Union
 
