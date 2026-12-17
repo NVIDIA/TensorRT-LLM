@@ -2651,13 +2651,16 @@ def test_cba_group_host_gathers_generated_window_independent_of_prompt_spread(
         _copy_to_host,
     )
     assert cba_group is not None
-    # Active-beam D2H width is max_generated (3), not long_prompt + long_gen - short_prompt (199).
+    # Active-beam D2H width is max_generated (3), not long_prompt + long_gen - short_prompt (199);
+    # CBA snapshot width is snap_width = max_generated + 1 (4).
     assert cba_group.active_tokens.shape == (2, num_beams, short_gen)
     assert cba_group.active_log_probs is not None
     assert cba_group.active_log_probs.shape == (2, num_beams, short_gen)
-    for copied in copied_tensors:
-        if copied.ndim == 3:
-            assert copied.shape[-1] <= short_gen
+    copied_3d_widths = sorted(t.shape[-1] for t in copied_tensors
+                              if t.ndim == 3)
+    assert copied_3d_widths == [
+        short_gen, short_gen, short_gen + 1, short_gen + 1
+    ]
 
     b_short = _prepare_beam_history_cba(req_short, cba_group=cba_group)
     b_long = _prepare_beam_history_cba(req_long, cba_group=cba_group)
