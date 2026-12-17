@@ -24,16 +24,18 @@ CONV = 2 * KEY + VALUE
 
 @pytest.mark.cpu_only
 def test_verify_launches_the_replay_with_pdl(monkeypatch):
-    """`_gdn_verify` hands the replay `launch_with_pdl=True` (Modeling V1 does the same)."""
+    """`_gdn_verify` runs the conv with the trigger and the wait and the replay with PDL, as Modeling V1 does."""
     n, t = 2, 4
-    seen = {}
+    seen, conv_seen = {}, {}
 
     def fake_replay(*args, **kwargs):
         seen.update(kwargs)
         return "out"
 
     monkeypatch.setattr(modeling, "cached_replay", fake_replay)
-    monkeypatch.setattr(modeling, "causal_conv1d_verify", lambda x, *a, **k: x.clone())
+    monkeypatch.setattr(
+        modeling, "causal_conv1d_verify", lambda x, *a, **k: conv_seen.update(k) or x.clone()
+    )
     layer_cache = SimpleNamespace(
         intermediate_conv_window=None,
         old_x=None,
@@ -77,6 +79,7 @@ def test_verify_launches_the_replay_with_pdl(monkeypatch):
         step,
     )
     assert result == "out"
+    assert conv_seen == {"launch_dependent_kernels": True, "launch_with_pdl_wait": True}
     assert seen["launch_with_pdl"] is True
     assert seen["replay_value_tile"] == 32
 
@@ -137,32 +140,47 @@ def test_pdl_replay_is_bitwise_equal_to_the_plain_launch(n, t):
 
 
 @gpu
-@pytest.mark.parametrize("trigger", [False, True], ids=["conv-plain", "conv-triggers-dependents"])
+@pytest.mark.parametrize(
+    "trigger,wait",
+    [(False, False), (True, False), (True, True)],
+    ids=["conv-plain", "conv-triggers", "conv-triggers-and-waits"],
+)
 @pytest.mark.parametrize("n", [1, 4, 8])
-def test_pdl_replay_after_the_conv_verify_is_bitwise_equal(n, trigger):
-    """The verify chain of one layer: the conv verify, then the replay reading its output as `packed_qkv`.
+def test_pdl_verify_chain_is_bitwise_equal(n, trigger, wait):
+    """The whole verify chain of one layer: a GEMM (the in-projection) -> the conv verify -> the replay.
 
-    The replay is a PDL dependent of the conv kernel; it must read the conv output only after the wait. Many
-    repeats make a read before the wait likely to show.
+    The conv is a PDL dependent of the GEMM and reads x after its wait. The replay is a PDL dependent of the
+    conv and reads the conv output after its wait. With the flags on, every output (replay output, committed
+    state, history, conv state, saved windows) must equal the plain chain bitwise. Many repeats make a read
+    before a wait likely to show.
     """
     t = 4
     g = torch.Generator(device=DEV).manual_seed(n)
     weight = torch.randn(CONV, 4, generator=g, device=DEV).to(torch.bfloat16)
-    raw = torch.randn(n * t, CONV, generator=g, device=DEV).to(torch.bfloat16)
+    inp = torch.randn(n * t, 256, generator=g, device=DEV).to(torch.bfloat16)
+    proj = (torch.randn(CONV, 256, generator=g, device=DEV) * 0.1).to(torch.bfloat16)
     conv0 = torch.randn(SLOTS, CONV, 3, generator=g, device=DEV).to(torch.bfloat16)
     base = _replay_inputs(n, t, seed=n)
     for k in ("q", "k", "v"):
         del base[k]
     ab = torch.randn(n, t, HV, generator=g, device=DEV).to(torch.bfloat16)
 
-    def chain(trigger, pdl):
+    def chain(trigger, wait, pdl):
         conv = conv0.clone()
         window = torch.zeros(SLOTS, t, CONV, 3, device=DEV, dtype=torch.bfloat16)
         slots = torch.arange(n, dtype=torch.int32, device=DEV)
         a = _clone(base)
+        raw = torch.nn.functional.linear(inp, proj)  # the producer of the conv input
         x = raw.reshape(n, t, CONV).transpose(1, 2)
         y = causal_conv1d_verify(
-            x, conv, weight, slots, window, slots, launch_dependent_kernels=trigger
+            x,
+            conv,
+            weight,
+            slots,
+            window,
+            slots,
+            launch_dependent_kernels=trigger,
+            launch_with_pdl_wait=wait,
         )
         packed = y.transpose(1, 2).reshape(n * t, CONV)
         q, k, v = torch.split(packed, [KEY, KEY, VALUE], 1)
@@ -187,10 +205,11 @@ def test_pdl_replay_after_the_conv_verify_is_bitwise_equal(n, trigger):
             packed_qkv=packed,
             launch_with_pdl=pdl,
         )
-        return out, a["ssm_states"], a["old_u"]
+        return out, a["ssm_states"], a["old_u"], a["old_k"], a["old_G"], conv, window
 
-    want = chain(False, False)
+    names = ("output", "ssm_states", "old_u", "old_k", "old_G", "conv_state", "windows")
+    want = chain(False, False, False)
     for _ in range(20):
-        got = chain(trigger, True)
-        for name, w, o in zip(("output", "ssm_states", "old_u"), want, got):
+        got = chain(trigger, wait, True)
+        for name, w, o in zip(names, want, got):
             assert torch.equal(w, o), f"{name} differs with PDL"

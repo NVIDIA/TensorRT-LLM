@@ -683,8 +683,17 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         n, t = st.num_gen_seqs, st.gen_rows_per_seq
         lc = self._layer_caches[i]
         x = mq.reshape(n, t, self.conv_dim).transpose(1, 2)
+        # PDL chain: the in-projection -> this conv (reads x after the wait, lets the replay launch at its start)
+        # -> the replay below (reads the conv output after its own wait).
         y = causal_conv1d_verify(
-            x, conv, conv_w, st.si_d, lc.intermediate_conv_window, self._arange[:n]
+            x,
+            conv,
+            conv_w,
+            st.si_d,
+            lc.intermediate_conv_window,
+            self._arange[:n],
+            launch_dependent_kernels=True,
+            launch_with_pdl_wait=True,
         )
         packed = y.transpose(1, 2).reshape(n * t, self.conv_dim)
         q, k, v = self._split_qkv(packed, n, t)
