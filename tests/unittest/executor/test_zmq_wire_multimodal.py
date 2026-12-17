@@ -40,6 +40,7 @@ from tensorrt_llm.executor.zmq_wire.codec import (
 from tensorrt_llm.executor.zmq_wire.tensor_handles import (
     decode_external_tensor_handle,
     encode_external_tensor_handle,
+    release_external_tensor_handle,
 )
 from tensorrt_llm.executor.zmq_wire.worker_bridge import (
     get_global_wire_stats,
@@ -3067,3 +3068,161 @@ def test_worker_decode_base_exception_releases_external_tensor_handles(
     with pytest.raises(KeyError, match="unexpected decode bug"):
         worker_decode_raw_frame(raw, queue.hmac_key, strict=True)
     assert released == [_with_host(handle)]
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        pytest.param(
+            getattr(torch, "float8_e5m2", None),
+            id="float8_e5m2",
+            marks=pytest.mark.skipif(
+                not hasattr(torch, "float8_e5m2"), reason="torch.float8_e5m2 unavailable"
+            ),
+        ),
+        pytest.param(torch.complex64, id="complex64"),
+    ],
+)
+def test_strict_wire_unsupported_dtype_releases_native_cpu_exports(
+    monkeypatch: pytest.MonkeyPatch,
+    dtype: torch.dtype,
+) -> None:
+    released = _record_releases(monkeypatch)
+    embed_handle = SharedTensorContainer.from_tensor(torch.zeros(4, dtype=dtype)).dump_to_dict()
+    ids_handle = SharedTensorContainer.from_tensor(torch.zeros(4, dtype=dtype)).dump_to_dict()
+    deltas_handle = SharedTensorContainer.from_tensor(torch.zeros(4, dtype=dtype)).dump_to_dict()
+    mm = MultimodalParams(multimodal_data={"multimodal_embedding": [embed_handle]})
+    dp = DisaggregatedParams(
+        request_type="context_only",
+        multimodal_embedding_handles=[embed_handle],
+        mrope_position_ids_handle=ids_handle,
+        mrope_position_deltas_handle=deltas_handle,
+        multimodal_hashes=[[1] * 8],
+    )
+    queue = _Queue()
+    with pytest.raises(StrictProtoWireError, match="Unsupported external tensor dtype"):
+        proxy_send_request(queue, _request(mm, dp, request_id=606), mode="strict")
+    assert queue.sent == []
+    assert {h["storage_handle"] for h in released} == {
+        embed_handle["storage_handle"],
+        ids_handle["storage_handle"],
+        deltas_handle["storage_handle"],
+    }
+    assert len(released) == 3
+
+    released.clear()
+    dp_only_mrope = SharedTensorContainer.from_tensor(torch.zeros(4, dtype=dtype)).dump_to_dict()
+    dp_only = DisaggregatedParams(
+        request_type="context_only",
+        mrope_position_ids_handle=dp_only_mrope,
+    )
+    with pytest.raises(StrictProtoWireError, match="Unsupported external tensor dtype"):
+        proxy_send_request(queue, _request(dp=dp_only, request_id=608), mode="strict")
+    assert queue.sent == []
+    assert released == [_with_host(dp_only_mrope)]
+
+    released.clear()
+    res_embed = SharedTensorContainer.from_tensor(torch.zeros(4, dtype=dtype)).dump_to_dict()
+    res_ids = SharedTensorContainer.from_tensor(torch.zeros(4, dtype=dtype)).dump_to_dict()
+    res_deltas = SharedTensorContainer.from_tensor(torch.zeros(4, dtype=dtype)).dump_to_dict()
+    pub_queue = _Queue()
+    worker = _publishing_worker(pub_queue, {607})
+    rsp = ZmqStepResponse(
+        607,
+        607,
+        result=ZmqStepResult(
+            output_token_ids=[[]],
+            is_final=True,
+            is_request_done=True,
+            mm_embedding_handles=[res_embed],
+            mrope_position_ids_handle=res_ids,
+            mrope_position_deltas_handle=res_deltas,
+        ),
+    )
+    with pytest.raises(StrictProtoWireError, match="Unsupported external tensor dtype"):
+        worker_publish_responses(worker, [rsp], mode="strict")
+    assert pub_queue.sent == []
+    assert {h["storage_handle"] for h in released} == {
+        res_embed["storage_handle"],
+        res_ids["storage_handle"],
+        res_deltas["storage_handle"],
+    }
+    assert len(released) == 3
+
+
+def test_release_external_tensor_handle_retains_safety_checks_without_wire_dtype(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    released: list[dict] = []
+    monkeypatch.setattr(
+        SharedTensorContainer,
+        "release_dict",
+        staticmethod(lambda handle: released.append(dict(handle))),
+    )
+    non_wire_dtype = "torch.float8_e5m2" if hasattr(torch, "float8_e5m2") else "torch.complex64"
+    itemsize = 1 if non_wire_dtype == "torch.float8_e5m2" else 8
+    valid_cuda = {
+        **_cuda_handle(),
+        "dtype": non_wire_dtype,
+        "tensor_size": [2, 2],
+        "tensor_stride": [2, 1],
+        "storage_size_bytes": 4 * itemsize,
+        "expires_at_unix_ms": 1,
+    }
+    for bad_updates in (
+        {"host_id": "other-host"},
+        {"dtype": "torch.bogus"},
+        {"dtype": "torch.Tensor"},
+        {"dtype": "float8_e5m2"},
+        {"storage_handle": valid_cuda["storage_handle"] + " "},
+        {"tensor_offset": 1},
+        {"storage_device": 128},
+        {"ref_counter_offset": 10000},
+        {"device_uuid": "not-a-uuid"},
+        {"extra": 1},
+    ):
+        release_external_tensor_handle({**valid_cuda, **bad_updates})
+    release_external_tensor_handle(_nixl_handle())
+    release_external_tensor_handle(_blob_handle())
+    release_external_tensor_handle(
+        {"method_key": 3, "local_token": 1, "producer_pid": os.getpid() + 1}
+    )
+    assert released == []
+
+    release_external_tensor_handle(valid_cuda)
+    assert released == [_with_host(valid_cuda)]
+
+    released.clear()
+    valid_cpu = {
+        "method_key": 2,
+        "tensor_size": [2, 2],
+        "tensor_stride": [2, 1],
+        "tensor_storage_offset": 0,
+        "manager_handle": _b64(b"mgr"),
+        "storage_handle": _b64(b"shm"),
+        "storage_size": 4,
+        "storage_dtype": non_wire_dtype,
+        "expires_at_unix_ms": 1,
+    }
+    overflow_cpu_complex = {
+        **valid_cpu,
+        "storage_dtype": "torch.complex64",
+    }
+    for bad_cpu in (
+        {"host_id": "other-host"},
+        {"storage_dtype": "torch.bogus"},
+        {"storage_dtype": "torch.Tensor"},
+        {"manager_handle": ""},
+        {"manager_handle": _b64(b"mgr") + "\n"},
+        {"storage_handle": ""},
+        {"tensor_storage_offset": 1},
+        {"storage_size": 2**63},
+        {"extra": 1},
+    ):
+        release_external_tensor_handle({**valid_cpu, **bad_cpu})
+    for bad_storage_size in (2**61, 2**61 - 8):
+        release_external_tensor_handle({**overflow_cpu_complex, "storage_size": bad_storage_size})
+    assert released == []
+
+    release_external_tensor_handle(valid_cpu)
+    assert released == [_with_host(valid_cpu)]

@@ -495,6 +495,24 @@ class SharedTensorContainer:
                 base64.b64decode(tensor_info['ref_counter_handle']),
                 tensor_info['ref_counter_offset'],
                 device=tensor_info['storage_device'])
+        elif (tensor_info['method_key']
+              == _SharedTensorRebuildMethodRegistry.REBUILD_CPU
+              and tensor_info['storage_dtype'] not in DTYPE_MAPPING):
+            dtype_name = tensor_info['storage_dtype']
+            attr = (dtype_name.removeprefix("torch.")
+                    if isinstance(dtype_name, str)
+                    and dtype_name.startswith("torch.") else "")
+            dtype = getattr(torch, attr, None) if attr.isidentifier() else None
+            if not isinstance(dtype, torch.dtype):
+                raise ValueError(f"Unsupported dtype: {dtype_name}")
+            storage = reductions.rebuild_storage_filename(
+                torch.storage.TypedStorage,
+                base64.b64decode(tensor_info['manager_handle']),
+                base64.b64decode(tensor_info['storage_handle']),
+                tensor_info['storage_size'],
+                dtype,
+            )
+            del storage
         else:
             if "expires_at_unix_ms" in tensor_info:
                 tensor_info = dict(tensor_info)

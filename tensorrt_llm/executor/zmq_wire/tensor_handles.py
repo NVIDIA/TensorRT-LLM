@@ -10,7 +10,7 @@ import math
 import os
 import socket
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from uuid import UUID
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
@@ -206,13 +206,41 @@ def _check_device_uuid(device_uuid: str) -> None:
         raise ValueError("Invalid CUDA IPC device_uuid") from exc
 
 
-def _check_storage(msg: pb.common_pb2.ExternalTensorHandle, offset: int, size: int) -> None:
+def _check_storage_bounds(
+    shape: Sequence[int],
+    strides: Sequence[int],
+    itemsize: int,
+    byte_size: int,
+    offset: int,
+    size: int,
+) -> None:
     extent = 0
-    if msg.byte_size:
-        extent = 1 + sum((n - 1) * s for n, s in zip(msg.shape, msg.strides))
-    itemsize = DTYPE_INFO[msg.dtype][2]
+    if byte_size:
+        extent = 1 + sum((n - 1) * s for n, s in zip(shape, strides))
     if (offset + extent) * itemsize > size:
         raise ValueError("External tensor view exceeds its storage")
+
+
+def _check_storage(msg: pb.common_pb2.ExternalTensorHandle, offset: int, size: int) -> None:
+    _check_storage_bounds(
+        msg.shape, msg.strides, DTYPE_INFO[msg.dtype][2], msg.byte_size, offset, size
+    )
+
+
+def _native_dtype_itemsize(dtype_name: str) -> int:
+    if dtype_name in _TORCH_DTYPES:
+        return DTYPE_INFO[_TORCH_DTYPES[dtype_name]][2]
+    if not dtype_name.startswith("torch."):
+        raise ValueError(f"Unsupported external tensor dtype: {dtype_name}")
+    attr = dtype_name.removeprefix("torch.")
+    if not attr.isidentifier():
+        raise ValueError(f"Unsupported external tensor dtype: {dtype_name}")
+    import torch
+
+    dtype = getattr(torch, attr, None)
+    if not isinstance(dtype, torch.dtype) or dtype.itemsize <= 0:
+        raise ValueError(f"Unsupported external tensor dtype: {dtype_name}")
+    return dtype.itemsize
 
 
 def _validate_handle(msg: pb.common_pb2.ExternalTensorHandle, *, for_release: bool = False) -> str:
@@ -265,7 +293,10 @@ def _validate_handle(msg: pb.common_pb2.ExternalTensorHandle, *, for_release: bo
             _check_host(desc)
             if blob.blob_id or blob.digest or not desc.manager_handle or not desc.storage_handle:
                 raise ValueError("Invalid PyTorch shared storage handle")
-            _check_storage(msg, desc.tensor_storage_offset, desc.storage_size * itemsize)
+            storage_size_bytes = desc.storage_size * itemsize
+            if storage_size_bytes > _MAX_NATIVE_OFFSET:
+                raise ValueError("PyTorch shared storage range exceeds native bounds")
+            _check_storage(msg, desc.tensor_storage_offset, storage_size_bytes)
         elif not blob.blob_id or len(blob.digest) not in (0, 32):
             raise ValueError("Invalid external tensor blob handle")
         if blob.size != msg.byte_size:
@@ -531,13 +562,146 @@ def is_local_tensor_handle(value: object) -> bool:
     return isinstance(value, Mapping) and value.get("method_key") == _LOCAL
 
 
+def _validate_native_release_descriptor(value: object) -> VerifiedTensorHandle | None:
+    """Validate a native shared-tensor dict for local cleanup without wire dtype restrictions."""
+    if not isinstance(value, Mapping):
+        raise TypeError("External tensor handle must be a mapping")
+    if "method_key" not in value:
+        if value.get("transport") in ("nixl", "shm_or_blob"):
+            return None
+        raise TypeError("Unknown external tensor handle transport or method_key")
+    method = _uint(value["method_key"], "method_key")
+    descriptor = VerifiedTensorHandle()
+    if "expires_at_unix_ms" in value:
+        descriptor["expires_at_unix_ms"] = _uint(value["expires_at_unix_ms"], "expires_at_unix_ms")
+    if "host_id" in value:
+        host_id = _text(value["host_id"], "host_id")
+        if host_id != socket.gethostname():
+            raise ValueError("External tensor handle belongs to another host")
+    else:
+        host_id = socket.gethostname()
+
+    if method == _CUDA:
+        _check_fields(value, _CUDA_FIELDS, "expires_at_unix_ms", "host_id", "device_uuid")
+        storage_handle = _from_base64(value["storage_handle"], "storage_handle")
+        ref_counter_handle = _from_base64(value["ref_counter_handle"], "ref_counter_handle")
+        event_handle = _from_base64(value["event_handle"], "event_handle")
+        storage_offset_bytes = _uint(value["storage_offset_bytes"], "storage_offset_bytes")
+        storage_device = _uint(value["storage_device"], "storage_device", 32)
+        storage_size_bytes = _uint(value["storage_size_bytes"], "storage_size_bytes")
+        tensor_offset = _uint(value["tensor_offset"], "tensor_offset")
+        requires_grad = _bool(value["requires_grad"], "requires_grad")
+        ref_counter_offset = _uint(value["ref_counter_offset"], "ref_counter_offset")
+        event_sync_required = _bool(value["event_sync_required"], "event_sync_required")
+        dtype_name = _text(value["dtype"], "dtype")
+        shape = _dimensions(value["tensor_size"], "shape")
+        strides = _dimensions(value["tensor_stride"], "strides")
+        if len(shape) != len(strides):
+            raise ValueError("Invalid external tensor dtype, shape or strides")
+        itemsize = _native_dtype_itemsize(dtype_name)
+        byte_size = _uint(math.prod(shape) * itemsize, "byte_size")
+        if storage_device > 127:  # PyTorch c10::DeviceIndex is signed int8.
+            raise ValueError("Invalid CUDA IPC storage_device")
+        if not (
+            1 <= len(storage_handle) <= _MAX_IPC_HANDLE_BYTES
+            and 1 <= len(ref_counter_handle) <= _MAX_IPC_HANDLE_BYTES
+        ):
+            raise ValueError("Invalid CUDA IPC storage or reference counter handle")
+        if ref_counter_offset >= _CUDA_IPC_REF_COUNTER_FILE_SIZE:
+            raise ValueError("Invalid CUDA IPC ref_counter_offset")
+        if len(event_handle) > _MAX_IPC_HANDLE_BYTES or (
+            event_sync_required and len(event_handle) != 64
+        ):
+            raise ValueError("Invalid CUDA IPC event handle")
+        if storage_offset_bytes + storage_size_bytes > _MAX_NATIVE_OFFSET:
+            raise ValueError("CUDA IPC storage range exceeds native bounds")
+        _check_storage_bounds(
+            shape, strides, itemsize, byte_size, tensor_offset, storage_size_bytes
+        )
+        descriptor.update(
+            method_key=_CUDA,
+            tensor_size=shape,
+            tensor_stride=strides,
+            dtype=dtype_name,
+            tensor_offset=tensor_offset,
+            storage_device=storage_device,
+            storage_handle=_to_base64(storage_handle),
+            storage_size_bytes=storage_size_bytes,
+            storage_offset_bytes=storage_offset_bytes,
+            requires_grad=requires_grad,
+            ref_counter_handle=_to_base64(ref_counter_handle),
+            ref_counter_offset=ref_counter_offset,
+            event_handle=_to_base64(event_handle),
+            event_sync_required=event_sync_required,
+            host_id=host_id,
+        )
+        if "device_uuid" in value:
+            device_uuid = _text(value["device_uuid"], "device_uuid")
+            _check_device_uuid(device_uuid)
+            descriptor["device_uuid"] = device_uuid
+        return descriptor
+
+    if method == _CPU:
+        _check_fields(value, _CPU_FIELDS, "expires_at_unix_ms", "host_id")
+        manager_handle = _from_base64(value["manager_handle"], "manager_handle")
+        storage_handle = _from_base64(value["storage_handle"], "storage_handle")
+        if not manager_handle or not storage_handle:
+            raise ValueError("Invalid PyTorch shared storage handle")
+        storage_size = _uint(value["storage_size"], "storage_size")
+        tensor_storage_offset = _uint(value["tensor_storage_offset"], "tensor_storage_offset")
+        dtype_name = _text(value["storage_dtype"], "storage_dtype")
+        shape = _dimensions(value["tensor_size"], "shape")
+        strides = _dimensions(value["tensor_stride"], "strides")
+        if len(shape) != len(strides):
+            raise ValueError("Invalid external tensor dtype, shape or strides")
+        itemsize = _native_dtype_itemsize(dtype_name)
+        byte_size = _uint(math.prod(shape) * itemsize, "byte_size")
+        storage_size_bytes = storage_size * itemsize
+        if storage_size_bytes > _MAX_NATIVE_OFFSET:
+            raise ValueError("PyTorch shared storage range exceeds native bounds")
+        _check_storage_bounds(
+            shape, strides, itemsize, byte_size, tensor_storage_offset, storage_size_bytes
+        )
+        descriptor.update(
+            method_key=_CPU,
+            tensor_size=shape,
+            tensor_stride=strides,
+            storage_dtype=dtype_name,
+            tensor_storage_offset=tensor_storage_offset,
+            manager_handle=_to_base64(manager_handle),
+            storage_handle=_to_base64(storage_handle),
+            storage_size=storage_size,
+            host_id=host_id,
+        )
+        return descriptor
+
+    if method == _LOCAL:
+        _check_fields(value, _LOCAL_FIELDS, "expires_at_unix_ms", "host_id")
+        local_token = _uint(value["local_token"], "local_token")
+        producer_pid = _uint(value["producer_pid"], "producer_pid", 32)
+        if producer_pid != os.getpid():
+            raise ValueError("Process-local tensor handle belongs to another process")
+        descriptor.update(
+            method_key=_LOCAL,
+            local_token=local_token,
+            producer_pid=producer_pid,
+            host_id=host_id,
+        )
+        return descriptor
+
+    raise TypeError("Unknown external tensor handle transport or method_key")
+
+
 def release_external_tensor_handle(value: object) -> None:
     """Reclaim a dropped export after validating the descriptor for native release."""
     try:
-        descriptor = decode_external_tensor_handle(
-            encode_external_tensor_handle(value, for_release=True), for_release=True
-        )
-        if "method_key" in descriptor:
+        if isinstance(value, pb.common_pb2.ExternalTensorHandle):
+            descriptor: VerifiedTensorHandle | None = decode_external_tensor_handle(
+                value, for_release=True
+            )
+        else:
+            descriptor = _validate_native_release_descriptor(value)
+        if descriptor is not None and "method_key" in descriptor:
             from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 
             SharedTensorContainer.release_dict(descriptor)
