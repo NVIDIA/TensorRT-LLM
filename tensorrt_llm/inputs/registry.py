@@ -69,6 +69,7 @@ if TYPE_CHECKING:
 N = TypeVar("N", bound=Type[nn.Module])
 
 ExtraProcessedInputs = Dict[str, Any]
+_ProcessorResult = tuple[list[int], ExtraProcessedInputs | None]
 _PromptMasks = tuple[torch.Tensor, torch.Tensor, torch.Tensor,
                      torch.Tensor | None]
 
@@ -1922,8 +1923,12 @@ def maybe_compute_mm_embed_cumsum(
 class _InputProcessorCallable(Protocol):
 
     def __call__(
-        self, inputs: TextPrompt, sampling_params: SamplingParams
-    ) -> tuple[list[int], ExtraProcessedInputs | None]:
+        self,
+        inputs: TextPrompt,
+        sampling_params: SamplingParams,
+        *,
+        capture: list[_ProcessorResult | None] | None = None,
+    ) -> _ProcessorResult:
         ...
 
 
@@ -2019,8 +2024,11 @@ def create_input_processor_with_hash(
             "get_mm_item_metadata() returning MultimodalItemMetadata instead.")
 
     def input_processor_wrapper(
-        inputs: TextPrompt, sampling_params: SamplingParams
-    ) -> Tuple[List[int], Optional[ExtraProcessedInputs]]:
+        inputs: TextPrompt,
+        sampling_params: SamplingParams,
+        *,
+        capture: list[_ProcessorResult | None] | None = None,
+    ) -> _ProcessorResult:
         media = {
             m: items
             for m, items in (inputs.get("multi_modal_data") or {}).items()
@@ -2054,6 +2062,9 @@ def create_input_processor_with_hash(
                 items = _media_items(modality, payload)
                 if items is not payload:
                     media[modality] = decoded[modality] = items
+        # None marks a prepared input until the processor starts.
+        if capture is not None:
+            capture.append(None)
         item_counts = _mm_data_to_counts(media)
         if uuids := inputs.get("multi_modal_uuids"):
             MultimodalHasher.validate_mm_uuids(item_counts, uuids)
@@ -2205,7 +2216,12 @@ def create_input_processor_with_hash(
                 # Reported once the processor accepted the request and its
                 # items were placed, so a rejected request leaves the latch.
                 hashing_error = error
+        # A processor failure leaves no result. A placement failure keeps it.
+        if capture is not None:
+            capture.clear()
         prompt_ids, extra = input_processor(inputs, sampling_params)
+        if capture is not None:
+            capture.append((prompt_ids, extra))
         # Read the processor's own output, before the wrapper adds to it.
         processed = extra.get("multimodal_data") if extra else None
         used = isinstance(processed, dict) and bool(processed)
