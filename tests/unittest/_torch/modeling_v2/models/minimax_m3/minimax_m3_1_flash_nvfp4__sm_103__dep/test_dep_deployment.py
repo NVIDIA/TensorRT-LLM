@@ -52,6 +52,16 @@ def _sparse(**overrides):
     return SimpleNamespace(**fields)
 
 
+class _OtherMode(_Mode):
+    name = "EAGLE3_ONE_MODEL"
+
+    def is_dspark(self):
+        return False
+
+
+_DSPARK = object()
+
+
 def _mismatch(
     mapping=None,
     backend="MEGAMOE_CUTEDSL",
@@ -59,8 +69,11 @@ def _mismatch(
     kv="NVFP4",
     sparse=None,
     capability=(10, 3),
+    spec=_DSPARK,
+    mode=None,
 ):
-    spec = SimpleNamespace(spec_dec_mode=_Mode(), max_draft_len=draft_len)
+    if spec is _DSPARK:
+        spec = SimpleNamespace(spec_dec_mode=mode or _Mode(), max_draft_len=draft_len)
     return deployment.deployment_mismatch(
         capability, mapping or _mapping(), backend, spec, kv, sparse or _sparse()
     )
@@ -81,6 +94,9 @@ def test_dep16_and_dep32_are_served(world):
         (dict(backend="CUTLASS"), "moe_backend CUTLASS"),
         (dict(draft_len=3), "max_draft_len 3"),
         (dict(kv="FP8"), "KV cache FP8"),
+        (dict(kv=None), "KV cache None"),
+        (dict(spec=None), "no speculative decoding"),
+        (dict(mode=_OtherMode()), "speculative decoding EAGLE3_ONE_MODEL, not standalone DSpark"),
         (dict(sparse=_sparse(indexer_kv_dtype="fp8")), "indexer_kv_dtype fp8"),
         (dict(sparse=_sparse(fuse_qkv_index_projection=False)), "fuse_qkv_index_projection"),
         (dict(sparse=_sparse(implementation="triton")), "implementation triton"),
@@ -143,6 +159,39 @@ def test_plan_derives_the_step_sizes(world, batch, moe_tokens, max_tokens, rows,
     assert plan.megamoe_per_rank_cap == cap
 
 
+def _model_config(**overrides):
+    fields = dict(
+        mapping=_mapping(16),
+        spec_config=SimpleNamespace(max_draft_len=7),
+        max_batch_size=24,
+        max_num_tokens=64,
+        moe_max_num_tokens=None,
+        cuda_graph_batch_sizes=[1, "2", 4.0],
+    )
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
+
+
+@pytest.mark.parametrize("moe_tokens", [None, 0])
+def test_plan_from_model_config_falls_back_to_max_num_tokens(moe_tokens):
+    plan = deployment.DepPlan.from_model_config(_model_config(moe_max_num_tokens=moe_tokens))
+    assert (plan.world_size, plan.rank, plan.max_batch_size, plan.max_draft_len) == (16, 3, 24, 7)
+    assert plan.moe_max_num_tokens == 64 and plan.megamoe_per_rank_cap == 64
+    assert plan.cuda_graph_batch_sizes == (1, 2, 4)
+    assert deployment.megamoe_cap_refusal(plan.megamoe_per_rank_cap, 8) is None
+
+
+def test_plan_from_model_config_defaults_missing_fields():
+    plan = deployment.DepPlan.from_model_config(
+        SimpleNamespace(mapping=_mapping(32), spec_config=None)
+    )
+    assert (plan.world_size, plan.max_batch_size, plan.max_draft_len) == (32, 0, 0)
+    assert (plan.max_num_tokens, plan.moe_max_num_tokens, plan.cuda_graph_batch_sizes) == (0, 0, ())
+    # No cap from the engine: MegaMoE sizes its top bucket by the stock default.
+    assert plan.megamoe_per_rank_cap == 0
+    assert deployment.megamoe_cap_refusal(plan.megamoe_per_rank_cap, 8) is not None
+
+
 @pytest.mark.parametrize("cap, refused", [(2048, False), (2049, True), (0, True)])
 def test_the_megamoe_cap_fits_one_router_data_cta(cap, refused):
     reason = deployment.megamoe_cap_refusal(cap, 8)
@@ -173,11 +222,17 @@ def test_a_request_avoids_raising_the_busiest_rank():
     assert _plan([1000], [10_000, 900_000, 20_000], [5, 3, 3]) == [(0, 2)]
 
 
-def test_a_large_request_prefers_a_count_rise_over_a_larger_kv_rise():
-    # Every rank holds 2 requests. Rank 0 is at the KV maximum; adding 2T tokens to rank 1 raises the maximum by
-    # about 2T, adding them to rank 0 raises it by 2T too, so the tie goes to the lower tokens + T x requests.
+def test_equal_rises_go_to_the_lower_tokens_plus_requests_key():
+    # Both ranks hold 2 requests, so either one raises the request maximum by T. Rank 0 holds the KV maximum, so 2T
+    # tokens raise it by 2T there and not at all on rank 1: rank 1 has the lower rise and the lower key.
     plan = _plan([2 * T], [3 * T, 0], [2, 2])
     assert plan == [(0, 1)]
+
+
+def test_the_rise_decides_before_the_tokens_plus_requests_key():
+    # Rank 0 has the lower key (3T against 4T) but holds the most requests, so a request there raises the request
+    # maximum by T; on rank 1 it raises only the KV maximum, by 10 tokens.
+    assert _plan([10], [0, 2 * T], [3, 2]) == [(0, 1)]
 
 
 def test_requests_are_placed_largest_first_and_spread():
