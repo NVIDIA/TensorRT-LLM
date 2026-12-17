@@ -58,6 +58,7 @@ turns every skip (too few GPUs, no MNNVL, a case built for another EP size)
 into a failure, for runs that must exercise every case.
 """
 
+import contextlib
 import ctypes
 import faulthandler
 import os
@@ -1886,7 +1887,9 @@ def _run_on_every_rank(monkeypatch: pytest.MonkeyPatch, case: str) -> list:
         try:
             results = list(executor.map(_run_worker, [case] * _EP_SIZE))
         except BaseException:
-            _close_rank_pool()
+            # A failed shutdown must not hide the case's own error.
+            with contextlib.suppress(Exception):
+                _close_rank_pool()
             raise
         if any(rank_result for _, rank_result in results):
             # A failed case may leave its ranks in a bad state; the next case starts new ones.
