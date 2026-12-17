@@ -185,6 +185,10 @@ metadata also includes local source/destination block IDs and pool block indices
 pool index, requested/copied token counts, tokens per block, and layer count.
 These are local descriptors, not stable generation identities.
 
+V1 uses the same byte counts for `getAndResetTransferStats()` and profiler events.
+For layer-first pools, a partial request still copies a full block.
+For INT4 and FP4 pools, V1 counts the packed bytes in each block.
+
 V2 byte counts describe the device-backed hot-pool payload, excluding
 host-backed sparse pools. They do not measure a custom codec's encoded size or
 physical transfer volume.
