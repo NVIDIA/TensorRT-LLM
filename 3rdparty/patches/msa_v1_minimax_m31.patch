@@ -339,7 +339,7 @@ index 54398bb..3b30ca4 100644
    // Kernel tiles per item (one per page) and per plan tile.
    int const kernel_tile = 128;
    int const tiles_per_plan_tile = kv_tile_size / kernel_tile;
-@@ -192,15 +218,17 @@ static StreamKSchedule build_stream_k_schedule(const std::vector<int32_t> &packe
+@@ -192,15 +218,17 @@ static StreamKSchedule build_stream_k_schedule(
    std::vector<int> segments(tail_items, 0);
    int const pieces =
        tail_items > 0
