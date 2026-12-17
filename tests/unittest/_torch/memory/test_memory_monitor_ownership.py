@@ -622,6 +622,8 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
     csa2_own_scratch_addr = 0x8004_0000
     csa2_swa_view_addr = 0x8008_0000
     fmha_plan_addr = 0x8020_0000
+    fmha_plan_stale_ws_addr = 0x8024_0000
+    fmha_plan_lengths_addr = 0x8028_0000
     fmha_bs_route_addr = 0x8040_0000
     fmha_bs_offsets_addr = 0x8060_0000
     fmha_bs_dummy_addr = 0x8080_0000
@@ -729,7 +731,15 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
             "swa_pages/0": _fake_cuda(csa2_swa_view_addr),
         },
         fmha_plan_caches={
-            "prims_ts_sparse_mla_ws": {"buffer": _fake_cuda(fmha_plan_addr, nbytes=size)},
+            "prims_ts_sparse_mla.workspace": {"buffer": _fake_cuda(fmha_plan_addr, nbytes=size)},
+            "prims_ts_dsa_sparse_mla": {
+                ("k",): SimpleNamespace(
+                    wrapper=SimpleNamespace(
+                        workspace_buffer=_fake_cuda(fmha_plan_stale_ws_addr, nbytes=size)
+                    ),
+                    lengths=_fake_cuda(fmha_plan_lengths_addr, nbytes=size),
+                )
+            },
             "prims_ts_block_sparse": {("k",): bs_wrapper},
             "sampling_shared_prefix": sp_state,
         },
@@ -746,6 +756,8 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
     assert (csa2_own_scratch_addr, ATTENTION_WORKSPACE) in backend_claims
     assert (csa2_swa_view_addr, ATTENTION_WORKSPACE) not in backend_claims
     assert (fmha_plan_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (fmha_plan_stale_ws_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (fmha_plan_lengths_addr, ATTENTION_WORKSPACE) in backend_claims
     assert (fmha_bs_route_addr, ATTENTION_WORKSPACE) in backend_claims
     assert (fmha_bs_offsets_addr, ATTENTION_WORKSPACE) in backend_claims
     assert (fmha_bs_dummy_addr, ATTENTION_WORKSPACE) in backend_claims
