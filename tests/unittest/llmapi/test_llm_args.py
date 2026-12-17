@@ -2488,6 +2488,46 @@ class TestKvCacheManagerV2AutoResolution:
         with pytest.raises(ValueError, match="use_kv_cache_manager_v2=False"):
             _resolve_kv_cache_manager_v2_auto(llm_args, self._RequireV2)
 
+    def test_routing_only_recurrent_manager_requires_v2(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Routing-only recurrent families resolve 'auto' to V2 and reject V1."""
+        from types import SimpleNamespace
+
+        from tensorrt_llm._torch.modeling_v2 import _router_index
+
+        class _RoutingOnlyManager:
+            pass
+
+        arch = "RoutingOnlyRecurrentForCausalLM"
+        _router_index.registered_routes()
+        monkeypatch.setattr(_router_index, "_RECURRENT_KV_CACHE_MANAGERS",
+                            dict(_router_index._RECURRENT_KV_CACHE_MANAGERS))
+
+        @_router_index.recurrent_kv_cache_managers(arch)
+        def _declare_manager(_config: object) -> type:
+            return _RoutingOnlyManager
+
+        pretrained_config = SimpleNamespace(architectures=[arch])
+
+        auto_args = TorchLlmArgs(
+            model="/tmp/dummy_model",
+            kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2="auto"),
+        )
+        assert _resolve_kv_cache_manager_v2_auto(
+            auto_args, model_cls=None,
+            pretrained_config=pretrained_config) is True
+        assert auto_args.kv_cache_config.use_kv_cache_manager_v2 is True
+
+        explicit_v1_args = TorchLlmArgs(
+            model="/tmp/dummy_model",
+            kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=False),
+        )
+        with pytest.raises(ValueError, match="requires KV cache manager v2"):
+            _resolve_kv_cache_manager_v2_auto(
+                explicit_v1_args,
+                model_cls=None,
+                pretrained_config=pretrained_config)
+
     @pytest.mark.parametrize(("user_setting", "model_cls"), [
         pytest.param(False, _PreferV2, id="explicit-v1"),
         pytest.param(True, _PreferV1, id="explicit-v2"),
@@ -7192,7 +7232,8 @@ class TestMambaSnapshotConfigResolution:
     @pytest.mark.parametrize(
         ("kv_cache_config", "expected_reuse", "expected_warning"),
         [
-            (KvCacheConfig(), False, True),
+            (KvCacheConfig(), False, False),
+            (KvCacheConfig(enable_block_reuse=True), False, True),
             (
                 KvCacheConfig(
                     mamba_state_config=MambaStateConfig(
@@ -7234,6 +7275,7 @@ class TestMambaSnapshotConfigResolution:
         ],
         ids=[
             "none",
+            "explicit-reuse",
             "periodic",
             "fixed",
             "branch-snapshot",

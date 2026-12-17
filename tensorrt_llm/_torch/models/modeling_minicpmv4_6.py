@@ -918,38 +918,6 @@ class MiniCPMV4_6Model(PreTrainedModel):
         """The Mamba metadata class of the language model's recurrent layers."""
         return getattr(self.llm, "mamba_metadata_cls", None)
 
-    @classmethod
-    def get_model_defaults(cls, llm_args: Any) -> dict:
-        """Disable block reuse by default when no snapshot policy is configured.
-
-        Args:
-            llm_args: Engine configuration arguments being defaulted.
-
-        Returns:
-            Default overrides from ``Qwen3NextForCausalLM`` when no snapshot
-            policy is configured, or an empty dict otherwise.
-        """
-        kv_cache_config = getattr(llm_args, "kv_cache_config", None)
-        if kv_cache_config is not None:
-            state_config = getattr(kv_cache_config, "mamba_state_config", None)
-            block_reuse_config = getattr(kv_cache_config, "block_reuse_config", None)
-            has_snapshot_policy = bool(
-                getattr(block_reuse_config, "enable_branch_snapshot", False)
-                or (
-                    state_config is not None
-                    and (
-                        state_config.periodic_snapshot_interval > 0
-                        or state_config.additional_snapshot_offsets_from_start
-                        or state_config.additional_snapshot_offsets_from_end
-                    )
-                )
-            )
-            if has_snapshot_policy:
-                return {}
-        from .modeling_qwen3_next import Qwen3NextForCausalLM
-
-        return Qwen3NextForCausalLM.get_model_defaults(llm_args)
-
     get_recurrent_state_dtype = staticmethod(resolve_text_recurrent_state_dtype)
 
     @staticmethod

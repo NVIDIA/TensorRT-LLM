@@ -133,13 +133,15 @@ def _validate_and_adjust_mamba_snapshot_config(
 
     kv_cache_config = llm_args.kv_cache_config
     state_config = kv_cache_config.mamba_state_config
+    block_reuse_config = kv_cache_config.block_reuse_config
     target = (model_cls if model_cls is not None else getattr(
         config, "modeling_v2_target", None))
+    cleared_periodic_snapshot = False
     # Models that opt into `supports_periodic_conversation_snapshots = True` can
     # capture interior periodic checkpoints in-forward without forcing extra
     # chunk boundaries; all other models keep explicit stable-boundary-only
     # conversation reuse.
-    if (kv_cache_config.block_reuse_config.policy == "per_conversation"
+    if (block_reuse_config.policy == "per_conversation"
             and state_config.periodic_snapshot_interval != 0
             and getattr(target, "supports_periodic_conversation_snapshots",
                         False) is not True):
@@ -151,7 +153,10 @@ def _validate_and_adjust_mamba_snapshot_config(
             "periodic Mamba snapshots; setting it to 0.")
         state_config = state_config.model_copy(
             update={"periodic_snapshot_interval": 0})
-        kv_cache_config.mamba_state_config = state_config
+        kv_cache_config = kv_cache_config.model_copy(
+            update={"mamba_state_config": state_config})
+        llm_args.kv_cache_config = kv_cache_config
+        cleared_periodic_snapshot = True
     has_additional_snapshots = bool(
         state_config.additional_snapshot_offsets_from_start
         or state_config.additional_snapshot_offsets_from_end)
@@ -163,19 +168,48 @@ def _validate_and_adjust_mamba_snapshot_config(
             "the model configuration.")
 
     has_periodic_snapshots = state_config.periodic_snapshot_interval > 0
-    has_branch_snapshots = (
-        kv_cache_config.block_reuse_config.enable_branch_snapshot
-        and kv_cache_config.use_kv_cache_manager_v2 is True)
+    has_branch_snapshots = (block_reuse_config.enable_branch_snapshot
+                            and kv_cache_config.use_kv_cache_manager_v2 is True)
     if (kv_cache_config.enable_block_reuse and not has_periodic_snapshots
             and not has_additional_snapshots and not has_branch_snapshots):
-        logger.warning(
-            "Disabling KV cache block reuse for the hybrid Mamba model "
-            "because no Mamba state snapshot policy is configured. Set "
-            "kv_cache_config.mamba_state_config.periodic_snapshot_interval "
-            "to a positive value, provide additional snapshot offsets, or "
-            "enable kv_cache_config.block_reuse_config.enable_branch_snapshot "
-            "to enable block reuse.")
-        kv_cache_config.enable_block_reuse = False
+        updates: dict[str, Any] = {"enable_block_reuse": False}
+        if block_reuse_config.swa_endpoint_rewind_tokens > 0:
+            rewind_tokens = block_reuse_config.swa_endpoint_rewind_tokens
+            logger.warning(
+                "Clearing kv_cache_config.block_reuse_config."
+                f"swa_endpoint_rewind_tokens={rewind_tokens} because KV cache "
+                "block reuse is disabled for the hybrid Mamba model.")
+            updates["block_reuse_config"] = block_reuse_config.model_copy(
+                update={"swa_endpoint_rewind_tokens": 0})
+        if (kv_cache_config.disk_keep_copy_after_restore
+                or kv_cache_config.disk_write_through):
+            logger.warning(
+                "kv_cache_config.disk_keep_copy_after_restore and "
+                "disk_write_through have no effect with "
+                "enable_block_reuse=False: they act only on reusable blocks.")
+        has_explicit_reuse_option = (
+            "enable_block_reuse" in kv_cache_config.model_fields_set
+            or cleared_periodic_snapshot
+            or block_reuse_config.swa_endpoint_rewind_tokens > 0
+            or "policy" in block_reuse_config.model_fields_set
+            or "max_num_turns" in block_reuse_config.model_fields_set
+            or block_reuse_config.drop_extended_turns
+            or kv_cache_config.disk_keep_copy_after_restore
+            or kv_cache_config.disk_write_through)
+        if has_explicit_reuse_option:
+            logger.warning(
+                "Disabling KV cache block reuse for the hybrid Mamba model "
+                "because no Mamba state snapshot policy is configured. Set "
+                "kv_cache_config.mamba_state_config."
+                "periodic_snapshot_interval to a positive value, provide "
+                "additional snapshot offsets, or enable "
+                "kv_cache_config.block_reuse_config.enable_branch_snapshot "
+                "to enable block reuse.")
+        else:
+            logger.info(
+                "Disabling KV cache block reuse for the hybrid Mamba model "
+                "because no Mamba state snapshot policy is configured.")
+        llm_args.kv_cache_config = kv_cache_config.model_copy(update=updates)
 
 
 def effective_mamba_ssm_cache_dtype(config: ModelConfig,
@@ -1408,6 +1442,7 @@ class ModelLoader:
             # No config to resolve a model class from; still resolve the
             # "auto" sentinel so it never leaks past config loading.
             _resolve_transceiver_runtime_auto(llm_args)
+            llm_args.kv_cache_config = llm_args.kv_cache_config.model_copy()
             _resolve_kv_cache_manager_v2_auto(llm_args)
             return llm_args, None
 
@@ -1493,6 +1528,7 @@ class ModelLoader:
         # Resolve "auto" sentinel values after model defaults are applied.
         _resolve_transceiver_runtime_auto(llm_args, preference_cls,
                                           config.pretrained_config)
+        llm_args.kv_cache_config = llm_args.kv_cache_config.model_copy()
         if (original_kv_cache_manager_setting == "auto" and
             (llm_args.kv_cache_config.dtype == "nvfp4" or
              (llm_args.kv_cache_config.dtype == "auto"

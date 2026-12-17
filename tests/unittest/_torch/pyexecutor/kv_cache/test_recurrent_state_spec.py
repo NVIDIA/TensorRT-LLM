@@ -629,11 +629,16 @@ def test_snapshot_config_validation_covers_vlm_composite_configs(architecture: s
     assert no_policy.kv_cache_config.enable_block_reuse is False
 
 
-def test_vlm_branch_snapshot_preserves_block_reuse_and_minicpm_defaults() -> None:
-    """V2 branch snapshots preserve VLM block reuse, and MiniCPM-V 4.6 respects snapshot policies."""
-    from tensorrt_llm._torch.models.modeling_minicpmv4_6 import MiniCPMV4_6Model
-    from tensorrt_llm.llmapi.llm_args import MambaStateConfig
-    from tensorrt_llm.llmapi.llm_utils import apply_model_defaults_to_llm_args
+def test_vlm_branch_snapshot_preserves_block_reuse_and_minicpm_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """VLM snapshot policies preserve reuse, and MiniCPM-V 4.6 avoids default rebuilds."""
+    from collections import defaultdict
+
+    from tensorrt_llm._torch.pyexecutor import model_loader as model_loader_mod
+    from tensorrt_llm._torch.virtual_memory import RestoreMode
+    from tensorrt_llm.llmapi import llm_args as llm_args_mod
+    from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType, MambaStateConfig, SleepConfig
 
     qwen35_vl = ModelConfig(
         pretrained_config=_wrapper_config("Qwen3_5ForConditionalGeneration", mirrored=False)
@@ -652,14 +657,64 @@ def test_vlm_branch_snapshot_preserves_block_reuse_and_minicpm_defaults() -> Non
     minicpm_vl = ModelConfig(
         pretrained_config=_wrapper_config("MiniCPMV4_6ForConditionalGeneration", mirrored=False)
     )
-    default_args = TorchLlmArgs(model="/tmp/dummy_model")
-    assert MiniCPMV4_6Model.get_model_defaults(default_args) == {
-        "kv_cache_config": {"enable_block_reuse": False}
-    }
-    apply_model_defaults_to_llm_args(
-        default_args, MiniCPMV4_6Model.get_model_defaults(default_args)
+    checkpoint_loader = SimpleNamespace(load_config=lambda *args, **kwargs: minicpm_vl)
+    warnings_seen: list[str] = []
+    monkeypatch.setattr(
+        model_loader_mod.logger,
+        "warning",
+        lambda msg, *args: warnings_seen.append(msg % args if args else msg),
+    )
+    monkeypatch.setattr(llm_args_mod, "prefer_pinned", lambda: True)
+
+    def _reuse_warnings() -> list[str]:
+        return [
+            msg
+            for msg in warnings_seen
+            if any(term in msg.lower() for term in ("block reuse", "snapshot", "rewind"))
+        ]
+
+    sleep_config = SleepConfig(
+        restore_modes=defaultdict(
+            lambda: RestoreMode.CPU,
+            {ExecutorMemoryType.KV_CACHE: RestoreMode.NONE},
+        )
+    )
+    default_kv = KvCacheConfig()
+    default_args = TorchLlmArgs(
+        model="/tmp/dummy_model",
+        kv_cache_config=default_kv,
+        sleep_config=sleep_config,
+    )
+    model_loader_mod.ModelLoader.load_config_and_apply_defaults(
+        "/tmp/dummy_model", default_args, checkpoint_loader
     )
     assert default_args.kv_cache_config.enable_block_reuse is False
+    assert default_kv.enable_block_reuse is True
+    assert _reuse_warnings() == []
+    assert default_args.sleep_config is not None
+    assert default_args.sleep_config.restore_modes[ExecutorMemoryType.KV_CACHE] == RestoreMode.NONE
+    assert (
+        default_args.sleep_config.restore_modes[ExecutorMemoryType.MODEL_WEIGHTS_MAIN]
+        == RestoreMode.CPU
+    )
+
+    warnings_seen.clear()
+    original_block_reuse = BlockReuseConfig(policy="all_reusable", swa_endpoint_rewind_tokens=32)
+    original_kv = KvCacheConfig(
+        block_reuse_config=original_block_reuse,
+        use_kv_cache_manager_v2=True,
+    )
+    rewind_args = TorchLlmArgs(model="/tmp/dummy_model", kv_cache_config=original_kv)
+    model_loader_mod.ModelLoader.load_config_and_apply_defaults(
+        "/tmp/dummy_model", rewind_args, checkpoint_loader
+    )
+    assert rewind_args.kv_cache_config.enable_block_reuse is False
+    assert rewind_args.kv_cache_config.block_reuse_config.swa_endpoint_rewind_tokens == 0
+    assert rewind_args.kv_cache_config is not original_kv
+    assert rewind_args.kv_cache_config.block_reuse_config is not original_block_reuse
+    assert original_kv.enable_block_reuse is True
+    assert original_block_reuse.swa_endpoint_rewind_tokens == 32
+    assert any("swa_endpoint_rewind_tokens=32" in msg for msg in warnings_seen)
 
     for kv_cfg in (
         KvCacheConfig(
@@ -675,12 +730,13 @@ def test_vlm_branch_snapshot_preserves_block_reuse_and_minicpm_defaults() -> Non
             use_kv_cache_manager_v2=True,
         ),
     ):
+        warnings_seen.clear()
         policy_args = TorchLlmArgs(model="/tmp/dummy_model", kv_cache_config=kv_cfg)
-        defaults = MiniCPMV4_6Model.get_model_defaults(policy_args)
-        assert defaults == {}
-        apply_model_defaults_to_llm_args(policy_args, defaults)
-        _validate_and_adjust_mamba_snapshot_config(minicpm_vl, policy_args)
+        model_loader_mod.ModelLoader.load_config_and_apply_defaults(
+            "/tmp/dummy_model", policy_args, checkpoint_loader
+        )
         assert policy_args.kv_cache_config.enable_block_reuse is True
+        assert _reuse_warnings() == []
 
 
 @pytest.mark.parametrize(
