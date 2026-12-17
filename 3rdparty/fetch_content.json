@@ -8,6 +8,13 @@
       "git_shallow": true
     },
     {
+      "name": "c-ares",
+      "git_repository": "https://github.com/c-ares/c-ares",
+      "git_tag": "v1.34.9",
+      "use_url": true,
+      "source_subdir": "dont-add-this-project-with-add-subdirectory"
+    },
+    {
       "name": "cppzmq",
       "git_repository": "https://github.com/zeromq/cppzmq",
       "git_tag": "v4.10.0",
@@ -99,10 +106,9 @@
       "name": "grpc",
       "git_repository": "https://github.com/grpc/grpc",
       "git_tag": "v1.80.0",
-      "git_shallow": true,
-      "git_submodules": "third_party/cares/cares;third_party/zlib",
+      "use_url": true,
       "source_subdir": "dont-add-this-project-with-add-subdirectory",
-      "_comment": "Builds on the abseil-cpp and protobuf entries, so its own abseil-cpp (third_party/abseil-cpp) must match the abseil-cpp entry's tag."
+      "_comment": "Built against TRT-LLM's abseil-cpp (20250512.1) and protobuf (v33.6) targets instead of gRPC's submodules. Enforced by 3rdparty/CMakeLists.txt."
     },
     {
       "name": "json",
@@ -172,6 +178,13 @@
       "git_repository": "https://github.com/mlc-ai/xgrammar",
       "git_tag": "v0.2.8",
       "git_shallow": true,
+      "source_subdir": "dont-add-this-project-with-add-subdirectory"
+    },
+    {
+      "name": "zlib",
+      "git_repository": "https://github.com/madler/zlib",
+      "git_tag": "v1.4",
+      "use_url": true,
       "source_subdir": "dont-add-this-project-with-add-subdirectory"
     }
   ]

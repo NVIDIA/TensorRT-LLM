@@ -15,22 +15,18 @@
 # the License.
 #
 
-# Native codec of the trtllm.engine.v1 wire and static insecure gRPC build
-# support for the rank-0 engine service, compiled into the bindings module. The
-# eight contract protos under contracts/engine/v1/ plus
-# grpc/health/v1/health.proto are compiled with protoc into C++. protobuf,
-# abseil, and gRPC are linked statically with hidden visibility so their symbols
-# stay inside the module.
+# Native codec of the trtllm.engine.v1 wire, compiled into the bindings module
+# as tensorrt_llm.bindings.internal.engine_wire. The eight contract protos under
+# contracts/engine/v1/ are compiled with protoc into C++. protobuf and abseil
+# are linked statically with hidden visibility so their symbols stay inside the
+# module.
 #
-# Exports ENGINE_WIRE_SOURCES, ENGINE_WIRE_INCLUDE_DIRS,
-# ENGINE_WIRE_LINK_LIBRARIES, and ENGINE_SERVICE_HEALTH_PB_SOURCES to the parent
-# scope when included via add_subdirectory(); the consumer must depend on the
-# engine_wire_proto target and link ENGINE_WIRE_LINK_LIBRARIES.
+# Sets ENGINE_WIRE_SOURCES and ENGINE_WIRE_INCLUDE_DIRS in the parent scope; the
+# consumer must depend on the engine_wire_proto target and link libprotobuf.
+# When TRTLLM_ENABLE_ENGINE_GRPC is ON, also defines trtllm_engine_grpc.
 
-option(
-  TRTLLM_ENABLE_ENGINE_GRPC
-  "Fetch and configure static insecure gRPC (grpc++_unsecure) for native engine service targets"
-  ON)
+option(TRTLLM_ENABLE_ENGINE_GRPC
+       "Enable building static insecure gRPC (trtllm_engine_grpc target)" OFF)
 
 function(engine_wire_fetch_protobuf)
   set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -52,18 +48,18 @@ if(NOT TARGET libprotobuf)
   engine_wire_fetch_protobuf()
 endif()
 
-# gRPC's C++ library without TLS (grpc++_unsecure). It builds on the abseil and
-# protobuf above; its c-ares and zlib are its own (re2 is unused by insecure
-# targets). Only what consumers link is built (EXCLUDE_FROM_ALL).
+# Static insecure gRPC (grpc++_unsecure) using TRT-LLM's abseil and protobuf.
+# Standalone c-ares and zlib are passed via CARES_ROOT_DIR and ZLIB_ROOT_DIR.
+# Only targets linked by consumers are built (EXCLUDE_FROM_ALL).
 function(engine_service_fetch_grpc)
   set(CMAKE_POSITION_INDEPENDENT_CODE ON)
   set(CMAKE_C_VISIBILITY_PRESET hidden)
   set(CMAKE_CXX_VISIBILITY_PRESET hidden)
   set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
-  # gRPC's set(CACHE) and option() keep the values set here
+  # CMP0077 lets c-ares (max policy 3.10) honor normal variables in option().
+  # CMP0126 keeps gRPC's set(CACHE) calls from overriding normal variables here.
   set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
   set(CMAKE_POLICY_DEFAULT_CMP0126 NEW)
-  set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
   set(BUILD_SHARED_LIBS OFF)
   set(gRPC_BUILD_TESTS OFF)
   set(gRPC_BUILD_CODEGEN OFF)
@@ -71,39 +67,42 @@ function(engine_service_fetch_grpc)
   set(gRPC_DOWNLOAD_ARCHIVES OFF)
   set(gRPC_USE_SYSTEMD OFF)
   set(gRPC_BUILD_GRPCPP_OTEL_PLUGIN OFF)
-  foreach(
-    plugin
-    CPP
-    CSHARP
-    NODE
-    OBJECTIVE_C
-    PHP
-    PYTHON
-    RUBY)
-    set(gRPC_BUILD_GRPC_${plugin}_PLUGIN OFF)
-  endforeach()
-  # abseil's targets exist already, which gRPC takes as they are; protobuf is
-  # libprotobuf, given by hand
-  set(gRPC_ABSL_PROVIDER module)
+  # abseil targets already exist and are reused automatically by gRPC. Pass
+  # libprotobuf directly so gRPC does not add a second protobuf build.
   set(gRPC_PROTOBUF_PROVIDER none)
-  FetchContent_GetProperties(protobuf)
   set(_gRPC_PROTOBUF_LIBRARIES libprotobuf)
-  set(_gRPC_PROTOBUF_WELLKNOWN_INCLUDE_DIR ${protobuf_SOURCE_DIR}/src)
   set(gRPC_SSL_PROVIDER none)
-  set(gRPC_CARES_PROVIDER module)
   set(gRPC_RE2_PROVIDER none)
+  set(gRPC_CARES_PROVIDER module)
+  set(CARES_BUILD_TOOLS OFF)
+  set(CARES_INSTALL OFF)
+  set(CARES_STATIC_PIC ON)
   set(gRPC_ZLIB_PROVIDER module)
-  set(gRPC_BENCHMARK_PROVIDER none)
-  FetchContent_MakeAvailable(grpc)
+  set(RENAME_ZCONF OFF)
+  set(ZLIB_BUILD_EXAMPLES OFF)
+  set(ZLIB_BUILD_TESTING OFF)
+  set(ZLIB_BUILD_SHARED OFF)
+  set(ZLIB_INSTALL OFF)
+  FetchContent_MakeAvailable(c-ares zlib grpc)
+  set(CARES_ROOT_DIR "${c-ares_SOURCE_DIR}")
+  set(ZLIB_ROOT_DIR "${zlib_SOURCE_DIR}")
   add_subdirectory(${grpc_SOURCE_DIR} ${grpc_BINARY_DIR} EXCLUDE_FROM_ALL)
 endfunction()
 
-set(ENGINE_WIRE_LINK_LIBRARIES libprotobuf)
 if(TRTLLM_ENABLE_ENGINE_GRPC)
   if(NOT TARGET grpc++_unsecure)
     engine_service_fetch_grpc()
   endif()
-  list(APPEND ENGINE_WIRE_LINK_LIBRARIES grpc++_unsecure)
+  if(NOT TARGET trtllm_engine_grpc)
+    add_library(trtllm_engine_grpc INTERFACE)
+    target_link_libraries(trtllm_engine_grpc INTERFACE grpc++_unsecure)
+    if(UNIX AND NOT APPLE)
+      # Keep archive symbols hidden inside the consumer shared module. c-ares
+      # exports default-visibility symbols that would otherwise leak.
+      target_link_options(trtllm_engine_grpc INTERFACE
+                          "LINKER:--exclude-libs,ALL")
+    endif()
+  endif()
 endif()
 
 get_filename_component(ENGINE_WIRE_PROTO_ROOT
@@ -144,26 +143,6 @@ add_custom_command(
   COMMENT "Generating C++ for trtllm.engine.v1"
   VERBATIM)
 
-set(ENGINE_SERVICE_HEALTH_PROTO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/proto")
-set(ENGINE_SERVICE_HEALTH_PROTO
-    "${ENGINE_SERVICE_HEALTH_PROTO_ROOT}/grpc/health/v1/health.proto")
-set(ENGINE_SERVICE_HEALTH_PB_CC
-    "${ENGINE_WIRE_GENERATED_DIR}/grpc/health/v1/health.pb.cc")
-set(ENGINE_SERVICE_HEALTH_PB_H
-    "${ENGINE_WIRE_GENERATED_DIR}/grpc/health/v1/health.pb.h")
-
-add_custom_command(
-  OUTPUT "${ENGINE_SERVICE_HEALTH_PB_CC}" "${ENGINE_SERVICE_HEALTH_PB_H}"
-  COMMAND "${CMAKE_COMMAND}" -E make_directory "${ENGINE_WIRE_GENERATED_DIR}"
-  COMMAND
-    $<TARGET_FILE:protobuf::protoc> -I "${ENGINE_SERVICE_HEALTH_PROTO_ROOT}"
-    "--cpp_out=${ENGINE_WIRE_GENERATED_DIR}" "${ENGINE_SERVICE_HEALTH_PROTO}"
-  DEPENDS "${ENGINE_SERVICE_HEALTH_PROTO}" protobuf::protoc
-  COMMENT "Generating C++ for grpc.health.v1"
-  VERBATIM)
-
-list(APPEND ENGINE_WIRE_PB_SOURCES "${ENGINE_SERVICE_HEALTH_PB_CC}")
-
 if(NOT Python3_EXECUTABLE)
   find_package(
     Python3
@@ -186,25 +165,13 @@ add_custom_command(
   VERBATIM)
 
 # The outputs of a custom command get a build rule only in this directory, so
-# other directories depend on these targets instead of on the files.
-add_custom_target(
-  engine_service_health_proto DEPENDS "${ENGINE_SERVICE_HEALTH_PB_CC}"
-                                      "${ENGINE_SERVICE_HEALTH_PB_H}")
+# other directories depend on this target instead of on the files.
 add_custom_target(engine_wire_proto DEPENDS ${ENGINE_WIRE_PB_OUTPUTS}
                                             ${ENGINE_WIRE_PY_OUTPUTS})
-add_dependencies(engine_wire_proto engine_service_health_proto)
 
-if(NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-  set(ENGINE_WIRE_SOURCES
-      ${CMAKE_CURRENT_SOURCE_DIR}/engineWire.cpp ${ENGINE_WIRE_PB_SOURCES}
-      PARENT_SCOPE)
-  set(ENGINE_WIRE_INCLUDE_DIRS
-      ${CMAKE_CURRENT_SOURCE_DIR} ${ENGINE_WIRE_GENERATED_DIR}
-      PARENT_SCOPE)
-  set(ENGINE_SERVICE_HEALTH_PB_SOURCES
-      "${ENGINE_SERVICE_HEALTH_PB_CC}"
-      PARENT_SCOPE)
-  set(ENGINE_WIRE_LINK_LIBRARIES
-      ${ENGINE_WIRE_LINK_LIBRARIES}
-      PARENT_SCOPE)
-endif()
+set(ENGINE_WIRE_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/engineWire.cpp ${ENGINE_WIRE_PB_SOURCES}
+    PARENT_SCOPE)
+set(ENGINE_WIRE_INCLUDE_DIRS
+    ${CMAKE_CURRENT_SOURCE_DIR} ${ENGINE_WIRE_GENERATED_DIR}
+    PARENT_SCOPE)

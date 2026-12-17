@@ -5,9 +5,9 @@ abseil-cpp/20250512.1:
 address-sorting/v1.80.0:
   license: a8cf95f2e752bd51127345058faa2c55
   source: https://github.com/grpc/grpc/tree/v1.80.0/third_party/address_sorting
-cares/v1.34.5:
+c-ares/v1.34.9:
   license: 5c808fdd59a9bb9d47de779cf72f96c9
-  source: https://github.com/c-ares/c-ares/tree/v1.34.5
+  source: https://github.com/c-ares/c-ares/tree/v1.34.9
 cppzmq/v4.10.0:
   license: bd784f7765275865fbdb1bcb522b3c0a
   source: https://github.com/zeromq/cppzmq/tree/v4.10.0
@@ -114,6 +114,9 @@ upb/v1.80.0:
 utf8-range/v1.80.0:
   license: ede0a330a5d972c5e2c59a93d16f738a
   source: https://github.com/grpc/grpc/tree/v1.80.0/third_party/utf8_range
+utf8-range/v33.6:
+  license: ede0a330a5d972c5e2c59a93d16f738a
+  source: https://github.com/protocolbuffers/protobuf/tree/v33.6/third_party/utf8_range
 xgrammar/v0.2.8:
   copyright: 989a9441d689f61fba9f797cc253e51b
   license: 8e1c96809a7467593130ecc62ae12be9
@@ -125,7 +128,7 @@ zeromq/4.3.4-3.el8:
   license: a89669f666e2b445210665d4523c04d6
 zeromq/4.3.5-1build2:
   license: e920bef1781be7c5fdaeca506cfbf679
-zlib/v1.3.1-12-gf1f503d:
-  copyright: 64a1613b5eae4a60ccc5d9eabb2bd09a
-  license: eb9a67b9fe7ff2c91635388198e1832a
-  source: https://github.com/madler/zlib/tree/f1f503da85d52e56aae11557b4d79a42bcaa2b86
+zlib/v1.4:
+  copyright: 89a40d07b173a5aee8ca7a2f4dff726f
+  license: 52b9e5c10d22d460c97f8889e0895ce3
+  source: https://github.com/madler/zlib/tree/v1.4
