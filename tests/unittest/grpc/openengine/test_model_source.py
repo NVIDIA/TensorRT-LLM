@@ -74,6 +74,7 @@ def test_tokenizer_load_captures_and_pins_snapshot(
     def load(source, **kwargs):
         assert source == "org/tokenizer"
         assert kwargs["_commit_hash"] == "b" * 40
+        assert kwargs["revision"] == "b" * 40
         tokenizer = original_load(str(snapshot), **kwargs)
         tokenizer.name_or_path = source
         return tokenizer
@@ -107,11 +108,13 @@ def test_tokenizer_load_captures_and_pins_snapshot(
         assert "tokenizer_path" not in metadata
 
 
-@pytest.mark.parametrize("commit", [None, "b" * 40])
+@pytest.mark.parametrize(
+    "source, commit", [("org/model", None), ("org/model", "b" * 40), ("", None)]
+)
 def test_model_source_never_substitutes_same_repo_model_snapshot(
-    tmp_path, metadata_tokenizer, commit
+    tmp_path, metadata_tokenizer, source, commit
 ):
-    metadata_tokenizer.tokenizer.name_or_path = "org/model"
+    metadata_tokenizer.tokenizer.name_or_path = source
     metadata_tokenizer.tokenizer.init_kwargs["_commit_hash"] = commit
     llm = SimpleNamespace(
         args=SimpleNamespace(model="org/model", tokenizer_revision=None),

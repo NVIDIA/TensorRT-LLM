@@ -378,6 +378,7 @@ class TransformersTokenizer(TokenizerBase):
                 # Pin the load to the configuration snapshot before Transformers
                 # consumes the commit hash during tokenizer initialization.
                 kwargs['_commit_hash'] = commit
+                kwargs['revision'] = commit
                 filename = str(Path(kwargs.get('subfolder', '')) /
                                'tokenizer_config.json')
                 cached = try_to_load_from_cache(

@@ -49,7 +49,11 @@ def model_source(llm: Any) -> dict[str, str | int]:
     tokenizer_dir = getattr(tokenizer, "_trtllm_metadata_path", None)
     if tokenizer_dir is None:
         tokenizer_dir = getattr(tokenizer, "name_or_path", None)
-    if not isinstance(tokenizer_dir, (str, Path)) or not Path(tokenizer_dir).is_dir():
+    if (
+        not isinstance(tokenizer_dir, (str, Path))
+        or not tokenizer_dir
+        or not Path(tokenizer_dir).is_dir()
+    ):
         result["unavailable_reason"] = (
             "The loaded tokenizer has no resolved local metadata directory"
         )
