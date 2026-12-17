@@ -1888,7 +1888,7 @@ def test_peer_registrar_rejects_head_range_past_local_buffer(kind: MapperKind) -
     )
     registrar = _make_peer_registrar(local)
     # The peer would read two heads starting at local head 1, crossing the K/V boundary.
-    with pytest.raises(ValueError, match=r"HND head range \[1, 3\) leaves the local side"):
+    with pytest.raises(ValueError, match=r"KV head range \[1, 3\) leaves the local side"):
         registrar.register(peer.instance_name, peer.instance_rank, peer)
 
 

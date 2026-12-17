@@ -82,6 +82,16 @@ class MapperKind(IntEnum):
 
 
 @dataclass(frozen=True)
+class DisaggDraftLayout:
+    """Physical layout of the drafter's independent, head-sharded KV buffers."""
+
+    layer_ids: frozenset[int]
+    num_kv_heads: int
+    window_size: int
+    pages_per_block: int
+
+
+@dataclass(frozen=True)
 class RoleLayout:
     """Resharding geometry a cache manager declares for one role.
 
@@ -361,8 +371,6 @@ class AttentionLayerGroup(LayerGroup):
             "pool_views": [pv.to_dict() for pv in self.pool_views],
         }
         if self.cp_as_tp:
-            # Only standalone draft groups carry these keys, so every other
-            # group serializes exactly as before.
             data.update(
                 cp_as_tp=True,
                 total_kv_head_num=self.total_kv_head_num,
@@ -372,8 +380,6 @@ class AttentionLayerGroup(LayerGroup):
 
     @classmethod
     def from_dict(cls, data: dict) -> "AttentionLayerGroup":
-        if data.get("cp_as_tp_shards", 1) != 1:
-            raise ValueError("Page-sharded draft KV cannot be transferred as complete heads")
         return cls(
             pool_group_idx=int(data["pool_group_idx"]),
             local_layers=[LocalLayer.from_dict(x) for x in data.get("local_layers", [])],

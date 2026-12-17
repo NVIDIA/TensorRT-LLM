@@ -14,6 +14,7 @@
 # limitations under the License.
 
 from dataclasses import asdict, dataclass, fields
+from operator import index
 from typing import List, Optional
 
 import msgpack
@@ -99,12 +100,15 @@ class RankInfo:
     fabric_export: Optional[bytes] = None
     # Each rank in the DKV group sends the target pages that it owns.
     dkv_size: int = 1
-    # Model-declared (size, rank) of the group sharding recurrent and draft heads.
+    # The mapping determines whether each Helix attention DP group shards recurrent state.
+    helix_adp_local_tp: bool = False
+    # The drafter declares the size and rank of its own head group.
     head_tp: tuple[int, int] | None = None
 
     def __post_init__(self) -> None:
         if self.head_tp is not None:
             size, rank = self.head_tp
+            self.head_tp = index(size), index(rank)
             if not 0 <= rank < size:
                 raise ValueError(f"Invalid head TP size and rank: {self.head_tp}")
 
@@ -132,6 +136,8 @@ class RankInfo:
             data.pop("dkv_size")
         if self.head_tp is None:
             data.pop("head_tp")
+        if not self.helix_adp_local_tp:
+            data.pop("helix_adp_local_tp")
         data["attention"] = self.attention.to_dict() if self.attention is not None else None
         data["aux_meta"] = self.aux_meta.to_dict() if self.aux_meta is not None else None
         data["page_table"] = self.page_table.to_dict() if self.page_table is not None else None
@@ -185,6 +191,11 @@ class RankInfo:
         if draft_layer_ids:
             dtype = kvm.get_layer_dtype(draft_layer_ids[0])
             draft_kv_dtype = getattr(dtype, "name", str(dtype))
+        dkv = get_dkv_layout(kvm)
+        if dkv is not None and (dkv.size, dkv.rank) != (tp_size, tp_rank):
+            raise ValueError(
+                f"DKV group {(dkv.size, dkv.rank)} must match the transfer group {(tp_size, tp_rank)}"
+            )
         get_head_tp = getattr(kvm, "get_disagg_head_tp", None)
         return cls(
             instance_name=instance_name,
@@ -218,7 +229,8 @@ class RankInfo:
             draft_layers_reshard_across_tp=bool(draft_layer_ids)
             and getattr(kvm, "hosts_unified_draft_layers", False),
             swa_fp8_scale_exponent=getattr(kvm, "swa_fp8_scale_exponent", None),
-            dkv_size=dkv.size if (dkv := get_dkv_layout(kvm)) is not None else 1,
+            dkv_size=index(dkv.size) if dkv is not None else 1,
+            helix_adp_local_tp=getattr(m, "helix_adp_local_tp", False) is True,
             head_tp=get_head_tp() if get_head_tp is not None else None,
         )
 

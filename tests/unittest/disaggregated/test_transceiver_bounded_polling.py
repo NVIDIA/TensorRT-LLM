@@ -569,20 +569,27 @@ def test_consensus_outcome_uses_single_batched_allgather() -> None:
     assert new_quiesced == [7]
 
 
-@pytest.mark.parametrize("peer_failed", [False, True])
-def test_ctx_tp_consensus_does_not_complete_when_peer_times_out(peer_failed) -> None:
+@pytest.mark.parametrize("peer_failed,ulysses", [(False, False), (True, False), (True, True)])
+def test_ctx_tp_consensus_does_not_complete_when_peer_times_out(peer_failed, ulysses) -> None:
     transceiver = object.__new__(KvCacheTransceiverV2)
     req = SimpleNamespace(py_kv_transfer_timed_out=False, py_kv_transfer_committed_cause=None)
     transceiver._send_sessions = {}
     transceiver._send_reqs = {21: req}
-    transceiver._ctx_need_tp_sync = True
-    transceiver._ctx_need_pp_sync = False
-    transceiver._dist = SimpleNamespace(
-        tp_allgather=lambda payload: [
-            payload,
-            [[], [21], [], [21], [21]] if peer_failed else [[], [], [], [], [21]],
-        ],
+    transceiver._mapping = (
+        Mapping(world_size=2, cp_size=2, cp_config={"cp_type": "ULYSSES"})
+        if ulysses
+        else Mapping(world_size=2, tp_size=2)
     )
+
+    def gather(payload: list) -> list:
+        return [payload, [[], [21], [], [21], [21]] if peer_failed else [[], [], [], [], [21]]]
+
+    transceiver._dist = SimpleNamespace(allgather=Mock())
+    if ulysses:
+        transceiver._dist.tp_cp_allgather = gather
+    else:
+        transceiver._dist.tp_allgather = gather
+    transceiver._init_sync_policy()
 
     cancelled, failed, completed, quiesced, _ = transceiver._ctx_consensus_outcome(
         [21], [], [], [21], [21]
@@ -1786,6 +1793,43 @@ def test_helix_receive_verifies_local_pages_and_reports_global_bytes(slots, cach
     np.testing.assert_array_equal(draft, expected)
     assert fetches.fetch.call_args.kwargs["expected_write_bytes"] == 2 * 100 + draft_bytes
     assert req.py_kv_cache_xfer_bytes == 5 * 100 + 4 * draft_bytes
+
+
+@pytest.mark.parametrize("dkv", [False, True], ids=["ulysses", "dkv-cached-prefix"])
+def test_receive_verifies_uncached_pages_and_reports_transfer_bytes(dkv: bool) -> None:
+    manager = Mock(spec=KVCacheManagerV2, tokens_per_block=64, enable_block_reuse=True, dkv=None)
+    if dkv:
+        manager.dkv = SimpleNamespace(size=2, rank=1, tokens_per_block=64, life_cycles=(0,))
+    manager.kv_cache_map = {
+        7: SimpleNamespace(
+            is_active=True,
+            num_blocks=4,
+            num_committed_tokens=128,
+            reuse_status=[SimpleNamespace(complete=True, endpoint=128)],
+            get_base_page_indices=lambda group: [4, 5, 6, 7],
+        )
+    }
+    _, (receiver,) = _make_gen_ranks(1, manager=manager)
+    if not dkv:
+        receiver._mapping = Mapping(world_size=2, cp_size=2, cp_config={"cp_type": "ULYSSES"})
+        receiver._dist.allgather = Mock()
+        receiver._init_sync_policy()
+    view = PoolView(pool_idx=0, buffer_entries=np.array([(0, 0, 100)], dtype=BUFFER_ENTRY_DTYPE))
+    receiver._page_table = SimpleNamespace(
+        layer_groups=[AttentionLayerGroup(pool_group_idx=0, pool_views=[view])]
+    )
+    fetches = SimpleNamespace(fetch=Mock(), session=_RecvSession())
+    receiver._open_peer_source = lambda req: fetches
+    req = _gen_request(7)
+    req.is_generation_only_request = True
+    req.prompt_len = 256
+    receiver.request_and_receive_async(req)
+
+    (extent,) = fetches.fetch.call_args.args
+    (pages,) = extent.local.block_ids_per_layer_groups
+    np.testing.assert_array_equal(pages, [-1, -1, -1, 5] if dkv else [-1, -1, 6, 7])
+    assert fetches.fetch.call_args.kwargs["expected_write_bytes"] == (100 if dkv else 200)
+    assert req.py_kv_cache_xfer_bytes == (100 if dkv else 400)
 
 
 def test_gen_idle_skip_session_on_one_rank_keeps_every_rank_polling() -> None:

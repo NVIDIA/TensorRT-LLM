@@ -27,6 +27,7 @@ from tensorrt_llm._torch.disaggregation.base.region import (
     SpecRegionPair,
 )
 from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo
+from tensorrt_llm._torch.disaggregation.resource.dkv import dkv_helix_shares_pages
 from tensorrt_llm._torch.disaggregation.resource.page import (
     AttentionLayerGroup,
     CacheKind,
@@ -35,8 +36,10 @@ from tensorrt_llm._torch.disaggregation.resource.page import (
     PoolView,
 )
 from tensorrt_llm._torch.disaggregation.resource.utils import (
+    find_rank_overlap,
     find_replicated_role_mismatch,
     get_layer_to_layer_group,
+    is_standalone_draft_group,
 )
 from tensorrt_llm._utils import nvtx_range
 
@@ -455,9 +458,9 @@ class HNDHeadMismatchMapper(RegionMapperBase):
             ("local", src_head_idx, self_kv_heads),
             ("peer", dst_head_idx, peer_kv_heads),
         ):
-            if not 0 <= first or first + heads > kv_heads:
+            if first + heads > kv_heads:
                 raise ValueError(
-                    f"HND head range [{first}, {first + heads}) leaves the {side} side's "
+                    f"KV head range [{first}, {first + heads}) leaves the {side} side's "
                     f"{kv_heads} KV heads (local tp_per_dp={self_tp_per_dp} rank={self_tp_rank} "
                     f"heads={self_kv_heads}, peer tp_per_dp={peer_tp_per_dp} rank={peer_tp_rank} "
                     f"heads={peer_kv_heads})"
@@ -655,8 +658,9 @@ class AttentionPolicy:
         *,
         mapper_kind: Optional[MapperKind] = None,
         duplicate_head_factor: Optional[int] = None,
+        layer_group: AttentionLayerGroup | None = None,
     ) -> "bool | None":
-        """Attention uses head-duplication routing.
+        """Route complete draft heads, distributed target pages or ordinary attention views.
 
         ``duplicate_head_factor`` is the sending-side factor of the matched
         view pair; the overlap's rank-wide factor is the default for callers
@@ -664,6 +668,17 @@ class AttentionPolicy:
         identical bytes on every TP rank, so they return None to defer to
         fan-in election instead.
         """
+        if is_standalone_draft_group(layer_group):
+            # Registration validates both head groups and their divisibility.
+            assert self._ri.head_tp is not None and peer_rank_info.head_tp is not None
+            size, rank = self._ri.head_tp
+            peer_size, peer_rank = peer_rank_info.head_tp
+            _, start, end = find_rank_overlap(size, peer_size, rank)
+            return start <= peer_rank < end
+        if self._ri.dkv_size > 1:
+            return dkv_helix_shares_pages(
+                self._ri.dkv_size, self._ri.tp_rank, peer_rank_info.cp_size, peer_rank_info.cp_rank
+            )
         if mapper_kind == MapperKind.REPLICATED:
             return None
         dup = (
@@ -740,17 +755,10 @@ class AttentionPolicy:
         self_tokens_per_block: Optional[int] = None,
         peer_tokens_per_block: Optional[int] = None,
     ) -> None:
-        """Reject a peer whose PAGED groups declare different replicated roles.
+        """Check the replicated roles and standalone draft storage of shared layers.
 
-        Pool matching drops a view with no counterpart silently, so an
-        index-key side cache the peer never declares would leave the receiver
-        holding zeroed state instead of raising. Standalone draft
-        (``cp_as_tp``) groups on overlapping layers must also agree on their
-        rank grid and global head count and, given both sides' tokens per
-        block, on bytes per token: draft pages are copied as bytes, so a
-        storage dtype that differs between the peers (a drafter's
-        ``speculative_config.context_kv_dtype``) would be reinterpreted.
-        Standalone draft peers must retain the same history window.
+        Draft peers must agree on head count, history window and bytes per token.
+        Use each peer's physical page width to compare draft buffers.
         """
         differing = find_replicated_role_mismatch(self_page_table, peer_page_table, CacheKind.PAGED)
         if differing:
@@ -760,10 +768,6 @@ class AttentionPolicy:
             )
         if self_page_table is None or peer_page_table is None:
             return
-        if self_tokens_per_block is None:
-            self_tokens_per_block = self_page_table.tokens_per_block
-        if peer_tokens_per_block is None:
-            peer_tokens_per_block = peer_page_table.tokens_per_block
         local_layers = get_layer_to_layer_group(self_page_table, CacheKind.PAGED)
         peer_layers = get_layer_to_layer_group(peer_page_table, CacheKind.PAGED)
         checked = set()
@@ -774,13 +778,11 @@ class AttentionPolicy:
             checked.add(pair)
             local = self_page_table.layer_groups[pair[0]]
             peer = peer_page_table.layer_groups[pair[1]]
-            if not isinstance(local, AttentionLayerGroup) or not isinstance(
-                peer, AttentionLayerGroup
-            ):
+            local_draft = is_standalone_draft_group(local)
+            peer_draft = is_standalone_draft_group(peer)
+            if not local_draft and not peer_draft:
                 continue
-            if not local.cp_as_tp and not peer.cp_as_tp:
-                continue
-            if local.cp_as_tp != peer.cp_as_tp:
+            if not local_draft or not peer_draft:
                 raise ValueError(
                     f"Attention peers disagree on standalone draft storage of layer {layer}"
                 )
@@ -794,16 +796,16 @@ class AttentionPolicy:
                     f"Standalone draft peers keep different drafter history windows on layer "
                     f"{layer} (local {local.draft_window_size}, peer {peer.draft_window_size})"
                 )
-            if self_tokens_per_block and peer_tokens_per_block:
-                local_bytes = AttentionPolicy._draft_bytes_per_token(local, self_tokens_per_block)
-                peer_bytes = AttentionPolicy._draft_bytes_per_token(peer, peer_tokens_per_block)
-                if local_bytes != peer_bytes:
-                    raise ValueError(
-                        f"Standalone draft peers store layer {layer} with different bytes "
-                        f"per token (local {local_bytes}, peer {peer_bytes}); set the same "
-                        "speculative_config.context_kv_dtype on the context and generation "
-                        "servers."
-                    )
+            if not self_tokens_per_block or not peer_tokens_per_block:
+                raise ValueError("Standalone draft transfer requires both physical page widths")
+            local_bytes = AttentionPolicy._draft_bytes_per_token(local, self_tokens_per_block)
+            peer_bytes = AttentionPolicy._draft_bytes_per_token(peer, peer_tokens_per_block)
+            if local_bytes != peer_bytes:
+                raise ValueError(
+                    f"Standalone draft peers store layer {layer} with different bytes "
+                    f"per token (local {local_bytes}, peer {peer_bytes}). "
+                    "Run the same drafter and draft KV dtype on the context and generation servers."
+                )
 
     @staticmethod
     def _draft_bytes_per_token(layer_group: AttentionLayerGroup, tokens_per_block: int) -> dict:
@@ -820,8 +822,18 @@ class AttentionPolicy:
         """Require one owner for each draft head within the request group."""
         if rank_info.head_tp is None:
             raise ValueError("Standalone draft transfer requires the head TP size and rank")
-        if rank_info.head_tp[0] * layer_group.kv_head_num_per_rank != layer_group.total_kv_head_num:
-            raise ValueError("Every draft KV head must have exactly one owner per request")
+        size = rank_info.tp_size_per_dp_group * rank_info.cp_size
+        rank = (
+            rank_info.tp_rank % rank_info.tp_size_per_dp_group
+        ) * rank_info.cp_size + rank_info.cp_rank
+        if (
+            rank_info.head_tp != (size, rank)
+            or size * layer_group.kv_head_num_per_rank != layer_group.total_kv_head_num
+        ):
+            raise ValueError(
+                "Every draft KV head must have exactly one owner per request. "
+                f"Expected head group {(size, rank)}, got {rank_info.head_tp}."
+            )
         return rank_info.head_tp
 
     def validate_view_head_range(
@@ -834,7 +846,7 @@ class AttentionPolicy:
     ) -> None:
         """Check the same head range that the HND or NHD mapper will copy."""
         heads, peer_heads = self._head_counts(peer_ri, self_pv, peer_pv)
-        if local.cp_as_tp:
+        if is_standalone_draft_group(local):
             size, rank = self._draft_head_tp(self._ri, local)
             peer_size, peer_rank = self._draft_head_tp(peer_ri, peer)
             if max(size, peer_size) % min(size, peer_size):
@@ -852,7 +864,7 @@ class AttentionPolicy:
             )
 
     @staticmethod
-    def draft_group_rank_info(rank_info: RankInfo, layer_group: AttentionLayerGroup) -> RankInfo:
+    def _draft_group_rank_info(rank_info: RankInfo, layer_group: AttentionLayerGroup) -> RankInfo:
         """Map a draft group using the head placement advertised by its manager."""
         tp_size, tp_rank = AttentionPolicy._draft_head_tp(rank_info, layer_group)
         return replace(
@@ -1014,16 +1026,11 @@ class AttentionPolicy:
         whose run merging degrades to a single whole-region copy per block
         when the selected layers are contiguous on both sides.
         """
-        if (
-            isinstance(self_lg, AttentionLayerGroup)
-            and self_lg.cp_as_tp
-            and isinstance(peer_lg, AttentionLayerGroup)
-            and peer_lg.cp_as_tp
-        ):
+        if is_standalone_draft_group(self_lg) and is_standalone_draft_group(peer_lg):
             return AttentionPolicy(
-                AttentionPolicy.draft_group_rank_info(self._ri, self_lg)
+                AttentionPolicy._draft_group_rank_info(self._ri, self_lg)
             ).build_mapper(
-                peer_ri=AttentionPolicy.draft_group_rank_info(peer_ri, peer_lg),
+                peer_ri=AttentionPolicy._draft_group_rank_info(peer_ri, peer_lg),
                 mapper_kind=mapper_kind,
                 self_layer_offsets=self_layer_offsets,
                 peer_layer_offsets=peer_layer_offsets,

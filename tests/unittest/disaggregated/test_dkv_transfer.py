@@ -25,10 +25,11 @@ import pytest
 from tensorrt_llm._torch.disaggregation.base.region import MemRegionGroup, SpecRegion
 from tensorrt_llm._torch.disaggregation.native.mixers.attention.spec import AttentionInfo
 from tensorrt_llm._torch.disaggregation.native.mixers.ssm.peer import MambaPolicy
-from tensorrt_llm._torch.disaggregation.native.peer import PeerRegistrar
+from tensorrt_llm._torch.disaggregation.native.peer import PeerOverlap, PeerRegistrar
 from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo
 from tensorrt_llm._torch.disaggregation.resource.page import (
     BUFFER_ENTRY_DTYPE,
+    MambaLayerGroup,
     MapperKind,
     PoolView,
 )
@@ -62,7 +63,6 @@ def _rank_info(*, tp=1, rank=0, cp=1, cp_rank=0, dkv=False, adp=False):
         pytest.param(_rank_info(tp=2), id="plain-tp"),
         pytest.param(_rank_info(cp=3), id="incompatible-widths"),
         pytest.param(_rank_info(tp=2, cp=2), id="tp-inside-helix"),
-        pytest.param(_rank_info(tp=2, cp=2, adp=True), id="missing-local-head-group"),
     ],
 )
 def test_registration_rejects_incompatible_dkv_peers(peer):
@@ -111,10 +111,16 @@ def test_kda_transfers_each_head_once_per_section(size, helix_size, kind):
     received = []
     for rank in range(size):
         ri = _rank_info(tp=size, rank=rank, dkv=True)
+        state = MambaLayerGroup(pool_group_idx=0, pool_views=[src_view])
+        registrar = PeerRegistrar(
+            ri, SimpleNamespace(page_table=SimpleNamespace(layer_groups=[state]))
+        )
         for cp_rank in range(helix_size):
             helix = _rank_info(cp=helix_size, cp_rank=cp_rank)
             if not MambaPolicy.is_paired(ri, helix):
                 continue
+            # A paired rank sends recurrent state even when it owns no target page for this peer.
+            assert registrar.should_send_pool(PeerOverlap(), helix, 0, 0)
             mapper = MambaPolicy(ri).build_mapper(
                 peer_ri=helix,
                 mapper_kind=kind,

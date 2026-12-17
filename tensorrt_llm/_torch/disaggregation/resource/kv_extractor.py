@@ -15,6 +15,7 @@
 
 from collections import defaultdict
 from dataclasses import replace
+from operator import index
 from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -47,7 +48,12 @@ from tensorrt_llm._torch.disaggregation.resource.utils import (
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from tensorrt_llm._utils import nvtx_range
-from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheTier, DataRole, SsmLayerConfig
+from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+    CacheTier,
+    DataRole,
+    SlotDescVariant,
+    SsmLayerConfig,
+)
 
 # Mapper kinds a V2 manager may declare via get_disagg_role_mapper_kinds().
 # A physical pool may mix kinds (V2 storage coalesces buffers purely by
@@ -362,17 +368,15 @@ def _mapped_ranges_of(pool) -> Optional[Tuple[Tuple[int, int], ...]]:
 
 
 def _build_draft_pool_views(
-    manager, variant, physical_group: PhysicalPoolGroup, pages_per_block: int
-):
-    """Expose a standalone draft layer group's buffers as physical-token pages.
+    manager: KVCacheManagerV2,
+    variant: SlotDescVariant,
+    physical_group: PhysicalPoolGroup,
+    pages_per_block: int,
+) -> tuple[PhysicalPoolGroup, list[PoolView]]:
+    """Expose each physical page of a draft layer as a transfer slot.
 
-    A draft slot holds ``pages_per_block`` physical pages per buffer
-    (one per ledger subpage), K subpages then V subpages. The transfer
-    addresses single physical pages, so the pool is re-described with one
-    page per slot, and each role gets its own view: the head mapper then
-    copies one physical page per block without treating the intervening
-    subpages as part of its payload. Block ids for this group are the
-    expanded page indices (``CacheReuseAdapter.get_block_ordinals``).
+    Each ledger slot holds all K pages followed by all V pages for each layer.
+    The head mapper copies one physical page per role. The reuse adapter supplies its page index.
     """
     if len(variant.coalesced_buffers) != 1 or len(physical_group.pools) != 1:
         raise ValueError("Standalone draft layers must share one equal-sized K/V pool")
@@ -415,7 +419,7 @@ def _build_draft_pool_views(
     return pool_group, views
 
 
-def _build_page_table_v2(manager) -> KVCachePageTable:
+def _build_page_table_v2(manager: KVCacheManagerV2) -> KVCachePageTable:
     """Build a KVCachePageTable from a KVCacheManagerV2.
 
     Uses KVCacheManagerV2's public ``pool_group_descs`` layout API and
@@ -536,9 +540,15 @@ def _build_page_table_v2(manager) -> KVCachePageTable:
     storage_pg_to_list_idx: Dict[int, int] = {}
     layer_groups_by_id: List[LayerGroup | None] = [None] * len(manager.impl.buffer_grouping)
 
-    get_layout = getattr(manager, "get_disagg_draft_layout", None)
-    draft = get_layout() if get_layout is not None else None
+    draft = manager.get_disagg_draft_layout()
     draft_ids = frozenset(draft.layer_ids) if draft is not None else frozenset()
+    independent = getattr(manager, "independent_draft_layer_ids", None)
+    if independent and independent != draft_ids:
+        raise ValueError(
+            "KV transfer requires a head-sharded view for each independent draft layer"
+        )
+    if draft is not None and not callable(manager.get_draft_page_indices):
+        raise ValueError("Standalone draft transfer requires a physical page mapping")
 
     dkv = get_dkv_layout(manager)
     dkv_life_cycles = dkv.life_cycles if dkv is not None else ()
@@ -591,11 +601,16 @@ def _build_page_table_v2(manager) -> KVCachePageTable:
             if is_draft:
                 # The drafter addresses its pages on its own rank grid.
                 assert draft is not None
+                if (
+                    not draft_ids.issuperset(all_internal_layer_ids)
+                    or layer_group_id in dkv_life_cycles
+                ):
+                    raise ValueError("Standalone draft layers require a separate life cycle")
                 draft_pool_group, pool_views = _build_draft_pool_views(
                     manager,
                     variant,
                     pool_groups[storage_pg_to_list_idx[storage_pg_idx]],
-                    draft.pages_per_block,
+                    index(draft.pages_per_block),
                 )
                 draft_pool_group_idx = len(pool_groups)
                 pool_groups.append(draft_pool_group)
@@ -606,8 +621,8 @@ def _build_page_table_v2(manager) -> KVCachePageTable:
                     kv_head_num_per_rank=int(manager.num_kv_heads_per_layer[first_layer_id]),
                     sliding_window_size=_window_size_for_layer(first_layer_id),
                     cp_as_tp=True,
-                    total_kv_head_num=draft.num_kv_heads,
-                    draft_window_size=draft.window_size,
+                    total_kv_head_num=index(draft.num_kv_heads),
+                    draft_window_size=index(draft.window_size),
                 )
                 continue
 
@@ -671,6 +686,9 @@ def _build_page_table_v2(manager) -> KVCachePageTable:
                 )
                 continue
 
+            if dkv is not None and pool_views and layer_group_id not in dkv_life_cycles:
+                raise ValueError(f"Target layer group {layer_group_id} has no DKV page owner")
+
             # The group field describes its first head-sharded view; each
             # view carries the actual geometry used for transfer.
             first_local_layer = all_internal_layer_ids[0]
@@ -696,7 +714,9 @@ def _build_page_table_v2(manager) -> KVCachePageTable:
 
     return KVCachePageTable(
         # Peers address physical pages even when a logical block spans several ranks.
-        tokens_per_block=dkv.tokens_per_block if dkv is not None else config.tokens_per_block,
+        tokens_per_block=index(dkv.tokens_per_block)
+        if dkv is not None
+        else config.tokens_per_block,
         layer_groups=layer_groups,
         pool_groups=pool_groups,
     )

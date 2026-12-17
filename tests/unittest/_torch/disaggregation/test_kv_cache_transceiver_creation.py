@@ -98,13 +98,11 @@ def test_python_runtime_rejects_unsupported_cp_at_creation() -> None:
         )
 
 
-@pytest.mark.parametrize("head_tp", [None, (4, 0)])
-def test_python_runtime_requires_matching_helix_head_group(head_tp: tuple[int, int] | None) -> None:
+def test_python_runtime_requires_matching_helix_head_group() -> None:
     config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime="PYTHON")
     manager = Mock(spec=MambaHybridCacheManagerV2)
-    if head_tp is not None:
-        manager.get_disagg_head_tp = lambda: head_tp
-    with pytest.raises(ValueError, match="helix_adp_local_tp=True"):
+    manager.get_disagg_head_tp = lambda: (4, 0)
+    with pytest.raises(ValueError, match="draft head group to match"):
         transceiver_module.create_kv_cache_transceiver(
             _local_tp_helix(), Mock(), manager, Mock(), config, mamba_cache_manager=manager
         )
@@ -118,9 +116,12 @@ def test_python_runtime_accepts_supported_cp_at_creation(
     mapping: Mapping, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime="PYTHON")
-    manager = Mock(spec=MambaHybridCacheManagerV2, max_batch_size=1, pp_layers=[0])
-    if mapping.has_cp_helix():
-        manager.get_disagg_head_tp = lambda: (mapping.cp_size, mapping.cp_rank)
+    manager = Mock(
+        spec=MambaHybridCacheManagerV2,
+        max_batch_size=1,
+        pp_layers=[0],
+        get_disagg_head_tp=lambda: None,
+    )
     dist = Mock(rank=mapping.rank)
     dist.allgather.side_effect = lambda value: [value] * mapping.world_size
     dist.pp_allgather.side_effect = lambda value: [value]

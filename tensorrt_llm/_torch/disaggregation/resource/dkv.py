@@ -21,6 +21,7 @@ Standalone draft layers use their own head mapping and window.
 """
 
 import math
+from numbers import Integral
 from typing import Protocol
 
 
@@ -33,16 +34,25 @@ class _DkvLayout(Protocol):
     life_cycles: tuple[int, ...]
 
 
-def get_dkv_layout(manager) -> _DkvLayout | None:
+def get_dkv_layout(manager: object) -> _DkvLayout | None:
     """Return the manager's live layout when it advertises a DKV group."""
     dkv = getattr(manager, "dkv", None)
-    return dkv if isinstance(getattr(dkv, "size", None), int) else None
+    if dkv is None:
+        return None
+    if (
+        not isinstance(getattr(dkv, "size", None), Integral)
+        or not isinstance(getattr(dkv, "rank", None), Integral)
+        or not isinstance(getattr(dkv, "tokens_per_block", None), Integral)
+        or getattr(dkv, "life_cycles", None) is None
+        or dkv.size < 2
+        or not 0 <= dkv.rank < dkv.size
+        or dkv.tokens_per_block <= 0
+    ):
+        raise ValueError("Invalid DKV group size, rank, page width or life cycles")
+    return dkv
 
 
 def dkv_helix_shares_pages(size: int, rank: int, helix_size: int, helix_rank: int) -> bool:
-    """Whether DKV rank ``rank`` of ``size`` owns a page Helix CP rank ``helix_rank`` of
-    ``helix_size`` stores: some global page ``g`` with ``g % size == rank`` and
-    ``g % helix_size == helix_rank``, which is the two ranks agreeing modulo
-    ``gcd(size, helix_size)``."""
+    """The two ranks share a page if their indices agree modulo the greatest common divisor."""
     common = math.gcd(size, helix_size)
     return rank % common == helix_rank % common

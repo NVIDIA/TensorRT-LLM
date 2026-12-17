@@ -112,7 +112,6 @@ def _validate_disagg_inflight_cancel_config(
 
 
 def mapping_to_world_config(mapping: Mapping) -> WorldConfig:
-    validate_transfer_mapping(mapping)
     return WorldConfig(tensor_parallelism=mapping.tp_size,
                        pipeline_parallelism=mapping.pp_size,
                        context_parallelism=mapping.cp_size,
@@ -697,6 +696,7 @@ class BindKvCacheTransceiver(KvCacheTransceiver):
             "https://github.com/NVIDIA/TensorRT-LLM#deprecation-policy",
             key="deprecated_cpp_cache_transceiver")
         _validate_disagg_inflight_cancel_config(cache_transceiver_config)
+        validate_transfer_mapping(mapping)
         world_config = mapping_to_world_config(mapping)
         # Filter out mamba/recurrent state layers (kv_heads == 0) so that
         # CacheState::ModelConfig::mNbKvHeadsPerLayer only contains attention

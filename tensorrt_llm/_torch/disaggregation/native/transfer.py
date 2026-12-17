@@ -415,7 +415,6 @@ class WriteMeta:
     requires_destination_drain: bool = False
     # Snapshot for this descriptor; a task's per-peer timer may be reused by a later dispatch.
     transfer_bytes: Optional[int] = None
-    coalesce_agent_copies: bool = False
 
 
 def _capture_transfer_bytes(
@@ -2375,18 +2374,17 @@ class Sender(SenderBase):
             span = slice(group.start, group.stop)
             src_dev = device_id if group.src_memory_type == "VRAM" else 0
             dst_dev = write_meta.dst_device_id if group.dst_memory_type == "VRAM" else 0
-            src, dst, sizes = (
-                write_meta.src_ptrs[span],
-                write_meta.dst_ptrs[span],
-                write_meta.sizes[span],
-            )
-            if write_meta.coalesce_agent_copies:
-                src, dst, sizes = fabric_writer.coalesce(src, dst, sizes, cap=None)
             src_memory_descs = MemoryDescs.from_arrays_uniform_device(
-                memory_types[group.src_memory_type], src, sizes, src_dev
+                memory_types[group.src_memory_type],
+                write_meta.src_ptrs[span],
+                write_meta.sizes[span],
+                src_dev,
             )
             dst_memory_descs = MemoryDescs.from_arrays_uniform_device(
-                memory_types[group.dst_memory_type], dst, sizes, dst_dev
+                memory_types[group.dst_memory_type],
+                write_meta.dst_ptrs[span],
+                write_meta.sizes[span],
+                dst_dev,
             )
             # TransferRequest moves the descriptors; do not access them afterwards.
             requests.append(
@@ -3100,7 +3098,6 @@ class Sender(SenderBase):
             receiver_slice_id=req_info.slice_id if req_info.slice_id is not None else 0,
             is_last_slice=task._chunk.is_last,
             transfer_groups=tuple(transfer_groups),
-            coalesce_agent_copies=self_ri.dkv_size > 1,
             kv_result_report_token=req_info.kv_result_report_token,
             requires_destination_drain=req_info.wants_no_submission_result,
             transfer_bytes=transfer_bytes,
