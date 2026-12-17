@@ -58,6 +58,14 @@ from collections.abc import Callable, Iterable
 import torch
 from torch.library import Library, infer_schema, register_fake
 
+_Tensor = torch.Tensor
+_is_compiling = torch.compiler.is_compiling
+_len_dispatch_stack = torch._C._len_torch_dispatch_stack
+_is_torch_function_mode_enabled = torch._C._is_torch_function_mode_enabled
+_peek_functorch_stack = torch._C._functorch.peek_interpreter_stack
+_is_jit_tracing = torch.jit.is_tracing
+_profiler_enabled = torch.autograd._profiler_enabled
+
 _LIBS: dict[tuple[str, str], Library] = {}
 
 # Every op registered through the fast path, keyed by qualname.
@@ -110,6 +118,79 @@ def _get_library(namespace: str, kind: str = "FRAGMENT") -> Library:
     return lib
 
 
+def _can_run_direct_eager(
+    args: tuple[object, ...],
+    kwargs: dict[str, object],
+    cuda_only: bool,
+    allowed_devices: frozenset[str] | None,
+) -> bool:
+    if (
+        _is_compiling()
+        or _len_dispatch_stack()
+        or _is_torch_function_mode_enabled()
+        or _peek_functorch_stack() is not None
+        or _is_jit_tracing()
+        or _profiler_enabled()
+    ):
+        return False
+    for val in args:
+        val_type = type(val)
+        if val_type is _Tensor:
+            if cuda_only:
+                if not val.is_cuda:
+                    return False
+            elif allowed_devices is None:
+                if val.is_meta:
+                    return False
+            elif val.device.type not in allowed_devices:
+                return False
+        elif isinstance(val, _Tensor):
+            return False
+        elif val_type is list or val_type is tuple:
+            for item in val:
+                item_type = type(item)
+                if item_type is _Tensor:
+                    if cuda_only:
+                        if not item.is_cuda:
+                            return False
+                    elif allowed_devices is None:
+                        if item.is_meta:
+                            return False
+                    elif item.device.type not in allowed_devices:
+                        return False
+                elif isinstance(item, _Tensor):
+                    return False
+    if kwargs:
+        for val in kwargs.values():
+            val_type = type(val)
+            if val_type is _Tensor:
+                if cuda_only:
+                    if not val.is_cuda:
+                        return False
+                elif allowed_devices is None:
+                    if val.is_meta:
+                        return False
+                elif val.device.type not in allowed_devices:
+                    return False
+            elif isinstance(val, _Tensor):
+                return False
+            elif val_type is list or val_type is tuple:
+                for item in val:
+                    item_type = type(item)
+                    if item_type is _Tensor:
+                        if cuda_only:
+                            if not item.is_cuda:
+                                return False
+                        elif allowed_devices is None:
+                            if item.is_meta:
+                                return False
+                        elif item.device.type not in allowed_devices:
+                            return False
+                    elif isinstance(item, _Tensor):
+                        return False
+    return True
+
+
 def fast_custom_op(
     qualname: str,
     *,
@@ -117,6 +198,7 @@ def fast_custom_op(
     device_types: str | tuple[str, ...] | None = "CUDA",
     tags: tuple[torch.Tag, ...] = (),
     disable_grad: bool = False,
+    direct_eager: bool = False,
 ) -> Callable[[Callable], FastCustomOp | torch.library.CustomOpDef]:
     """Register a Python function as a fast custom torch op.
 
@@ -132,6 +214,12 @@ def fast_custom_op(
         ``pt2_compliant_tag``, which ``custom_op`` always adds.
       disable_grad: run the body with grad mode off when the caller has it on,
         as ``custom_op`` does for every op.
+      direct_eager: when True, ``FastCustomOp.__call__`` invokes the Python
+        kernel directly in plain eager mode (bypassing the C++ dispatcher) and
+        falls back to the dispatcher for compilation, FakeTensor/meta/subclass
+        tracing, TorchDispatch/TorchFunction modes, functorch transforms, JIT
+        tracing, profiling, mismatched device types, and
+        ``TLLM_VALIDATE_CUSTOM_OPS=1``.
 
     With ``TLLM_VALIDATE_CUSTOM_OPS=1`` set when the decorator runs, this
     returns a ``torch.library.custom_op`` instead.
@@ -171,7 +259,21 @@ def fast_custom_op(
         kernel = _run_without_grad(fn) if disable_grad else fn
         for key in dispatch_keys:
             lib.impl(op_name, kernel, key)
-        op = FastCustomOp(qualname=qualname, lib=lib, python_fn=fn)
+        allowed_devices = (
+            None
+            if device_types is None
+            else frozenset(
+                _DEVICE_TYPE_FOR_DISPATCH_KEY.get(key, key).lower() for key in dispatch_keys
+            )
+        )
+        op = FastCustomOp(
+            qualname=qualname,
+            lib=lib,
+            python_fn=fn,
+            eager_fn=kernel,
+            direct_eager=direct_eager,
+            allowed_devices=allowed_devices,
+        )
         _FAST_OPS[qualname] = op
         return op
 
@@ -187,12 +289,37 @@ class FastCustomOp:
     records for it, so graph passes can match the op as they would any other.
     """
 
-    __slots__ = ("qualname", "namespace", "op_name", "_python_fn", "_op", "_lib", "_abstract_fn")
+    __slots__ = (
+        "qualname",
+        "namespace",
+        "op_name",
+        "_python_fn",
+        "_eager_fn",
+        "_direct_eager",
+        "_direct_cuda_only",
+        "_direct_devices",
+        "_op",
+        "_lib",
+        "_abstract_fn",
+    )
 
-    def __init__(self, qualname: str, lib: Library, python_fn: Callable):
+    def __init__(
+        self,
+        qualname: str,
+        lib: Library,
+        python_fn: Callable,
+        *,
+        eager_fn: Callable | None = None,
+        direct_eager: bool = False,
+        allowed_devices: frozenset[str] | None = None,
+    ):
         self.qualname = qualname
         self.namespace, self.op_name = qualname.split("::", 1)
         self._python_fn = python_fn
+        self._eager_fn = python_fn if eager_fn is None else eager_fn
+        self._direct_eager = direct_eager
+        self._direct_devices = allowed_devices
+        self._direct_cuda_only = allowed_devices == frozenset(("cuda",))
         self._op = getattr(getattr(torch.ops, self.namespace), self.op_name).default
         # Holding the Library keeps its finalizer from unregistering the op.
         self._lib = lib
@@ -201,6 +328,10 @@ class FastCustomOp:
         self._abstract_fn: Callable | None = None
 
     def __call__(self, *args, **kwargs):
+        if self._direct_eager and _can_run_direct_eager(
+            args, kwargs, self._direct_cuda_only, self._direct_devices
+        ):
+            return self._eager_fn(*args, **kwargs)
         return self._op(*args, **kwargs)
 
     def register_fake(self, fake_fn: Callable) -> Callable:

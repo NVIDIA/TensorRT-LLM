@@ -10190,7 +10190,12 @@ if IS_CUTLASS_DSL_AVAILABLE:
     # Guard the one-time debug log below.
     _logged_fp8_paged_mqa_logits_inputs = False
 
-    def run_cute_dsl_fp8_paged_mqa_logits(
+    @fast_custom_op(
+        "trtllm::cute_dsl_fp8_paged_mqa_logits",
+        mutates_args=(),
+        direct_eager=True,
+    )
+    def cute_dsl_fp8_paged_mqa_logits(
         q: torch.Tensor,
         kv_fused: torch.Tensor,
         weights: torch.Tensor,
@@ -10262,11 +10267,6 @@ if IS_CUTLASS_DSL_AVAILABLE:
             output_dtype=output_dtype,
             num_next_n_atoms=num_next_n_atoms,
             atom=atom)
-
-    cute_dsl_fp8_paged_mqa_logits = fast_custom_op(
-        "trtllm::cute_dsl_fp8_paged_mqa_logits",
-        mutates_args=(),
-    )(run_cute_dsl_fp8_paged_mqa_logits)
 
     @torch.library.register_fake("trtllm::cute_dsl_fp8_paged_mqa_logits")
     def _(
@@ -14004,7 +14004,14 @@ if IS_CUTLASS_DSL_AVAILABLE:
     # Guard the one-time debug log below.
     _logged_fp4_paged_mqa_logits_inputs = False
 
-    def run_cute_dsl_fp4_paged_mqa_logits(
+    # NOTE: the optional emission tensors ARE written by the kernel but must
+    # stay out of mutates_args (torch.library IndexErrors on None defaults).
+    @fast_custom_op(
+        "trtllm::cute_dsl_fp4_paged_mqa_logits",
+        mutates_args=(),
+        direct_eager=True,
+    )
+    def cute_dsl_fp4_paged_mqa_logits(
         q: torch.Tensor,
         sf_q: torch.Tensor,
         kv_fused: torch.Tensor,
@@ -14045,18 +14052,32 @@ if IS_CUTLASS_DSL_AVAILABLE:
             epi_dtype: Epilogue compute dtype.
             output_dtype: Output logits dtype.
             remove_online_sf_transpose: Whether scale factors are pre-transposed.
-            block_max_out: Optional caller-owned ``[num_rows, nb_pad * 4]`` ``float32`` block-max output.
-            seed_thr: Optional ``[num_rows, 3]`` ``float32`` seed thresholds.
-            cand_out: Optional caller-owned ``[num_rows, accept_cap * 2]`` ``int32`` candidate output.
-            cand_idx_out: Optional caller-owned bucketed ``int32`` candidate index output.
-            cand_ctl_out: Optional caller-owned ``[num_rows, 2]`` ``int32`` candidate control buffer.
-            cand_cur_out: Optional caller-owned ``[num_rows, 4]`` ``int32`` candidate cursor buffer.
-            accept_cap: Candidate acceptance capacity.
+            block_max_out: Optional caller-owned contiguous ``[B * next_n, nb_pad * 4]`` ``float32``
+                block-max output (mutually exclusive with ``block_max32_out``).
+            seed_thr: Optional contiguous ``[B * next_n, 8]`` ``float32`` packed seed buffer
+                (thresholds at cols ``0..2``, counts accumulated in place as ``float32`` at cols
+                ``3..5``; caller zeroes cols ``3..7`` each step). Requires ``block_max_out``.
+            cand_out: Optional caller-owned contiguous ``[B * next_n, W]`` ``float32`` bucketed
+                SoA candidate values buffer with ``W > 2 * accept_cap`` (``2 * segA + capC``).
+                Requires ``seed_thr``.
+            cand_idx_out: Optional caller-owned contiguous ``int32`` bucketed SoA candidate
+                positions buffer with the same shape as ``cand_out`` (required when ``cand_out``
+                is provided).
+            cand_ctl_out: Optional caller-owned caller-zeroed contiguous ``[B * next_n, 4]``
+                ``int32`` bucketed candidate control buffer ``{n0, void, n1, n2}`` (required when
+                ``cand_out`` is provided).
+            cand_cur_out: Optional caller-owned caller-zeroed contiguous ``[B * next_n, 4]``
+                ``int32`` bucketed candidate cursor buffer (required when ``cand_out`` is
+                provided).
+            accept_cap: Per-segment bucketed candidate acceptance capacity (``segA``).
             num_next_n_atoms: Number of in-kernel ``next_n`` split atoms.
             atom: Fixed tile width, required when ``num_next_n_atoms`` does not divide ``next_n``.
             row_heads: Split-head row width (0 for unsplit).
-            block_max32_out: Optional caller-owned ``[num_rows, >= aligned_ctx // 32]`` ``float32`` buffer.
-            row_visible: Optional ``[num_rows]`` ``int32`` per-row visible lengths.
+            block_max32_out: Optional caller-owned ``[B * next_n * split_rows, >= aligned_ctx // 32]``
+                ``float32`` buffer with unit last-dim stride (mutually exclusive with
+                ``block_max_out``; requires ``row_visible``).
+            row_visible: Optional contiguous ``[B * next_n * split_rows]`` ``int32`` per-row
+                visible lengths (provided together with ``block_max32_out``).
 
         Returns:
             Logits view ``[B * next_n * (H // row_heads if row_heads else 1), max_context_len]``
@@ -14121,14 +14142,6 @@ if IS_CUTLASS_DSL_AVAILABLE:
         # with emission on the runner returns a tuple; the op returns
         # logits only (emission buffers are caller-owned)
         return ret[0] if isinstance(ret, tuple) else ret
-
-    # NOTE: the optional emission tensors ARE written by the kernel but must
-    # stay out of mutates_args (torch.library IndexErrors on None defaults).
-    cute_dsl_fp4_paged_mqa_logits = torch.library.custom_op(
-        "trtllm::cute_dsl_fp4_paged_mqa_logits",
-        mutates_args=(),
-        device_types="cuda",
-    )(run_cute_dsl_fp4_paged_mqa_logits)
 
     @torch.library.register_fake("trtllm::cute_dsl_fp4_paged_mqa_logits")
     def _(

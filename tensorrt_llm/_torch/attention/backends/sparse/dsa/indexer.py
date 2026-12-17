@@ -21,8 +21,8 @@ from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 
 if IS_CUTLASS_DSL_AVAILABLE:
     from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import (
-        run_cute_dsl_fp4_paged_mqa_logits,
-        run_cute_dsl_fp8_paged_mqa_logits,
+        cute_dsl_fp4_paged_mqa_logits,
+        cute_dsl_fp8_paged_mqa_logits,
     )
 from tensorrt_llm._torch.distributed.ops import allgather
 from tensorrt_llm._torch.modules.layer_norm import LayerNorm
@@ -2410,12 +2410,7 @@ class Indexer(nn.Module):
                     elif dsl_kernel_split:
                         dsl_schedule_meta = metadata.scheduler_metadata_buffer_expanded
 
-                    _fp4_mqa_fn = (
-                        torch.ops.trtllm.cute_dsl_fp4_paged_mqa_logits
-                        if torch.compiler.is_compiling()
-                        else run_cute_dsl_fp4_paged_mqa_logits
-                    )
-                    logits_decode = _fp4_mqa_fn(
+                    logits_decode = cute_dsl_fp4_paged_mqa_logits(
                         dsl_q,
                         decode_q_scale,
                         k_cache,
@@ -2447,12 +2442,7 @@ class Indexer(nn.Module):
                         fp8_schedule_meta = metadata.scheduler_metadata_buffer_expanded
                     elif dsl_kernel_split:
                         fp8_schedule_meta = metadata.scheduler_metadata_buffer_expanded
-                    _fp8_mqa_fn = (
-                        torch.ops.trtllm.cute_dsl_fp8_paged_mqa_logits
-                        if torch.compiler.is_compiling()
-                        else run_cute_dsl_fp8_paged_mqa_logits
-                    )
-                    logits_decode = _fp8_mqa_fn(
+                    logits_decode = cute_dsl_fp8_paged_mqa_logits(
                         dsl_q,
                         k_cache,
                         weights_decode,

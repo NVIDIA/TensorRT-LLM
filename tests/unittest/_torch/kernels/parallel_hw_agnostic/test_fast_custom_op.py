@@ -139,6 +139,106 @@ def test_disable_grad_runs_the_body_without_grad() -> None:
     assert not out.requires_grad
 
 
+def test_direct_eager_bypasses_dispatcher_in_eager_and_keeps_modes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from torch.overrides import TorchFunctionMode
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    op = _register_add_one(device_types=None, direct_eager=True)
+
+    # Plain eager runs the Python body without entering the C++ op handle.
+    def fail_op(*args, **kwargs):
+        raise AssertionError("plain eager call should bypass self._op")
+
+    monkeypatch.setattr(op, "_op", fail_op)
+    torch.testing.assert_close(op(torch.zeros(3)), torch.ones(3))
+    monkeypatch.undo()
+
+    # torch.compile still traces to the registered OpOverload.
+    targets = []
+
+    def capture(gm: torch.fx.GraphModule, example_inputs: list[torch.Tensor]) -> Callable:
+        targets.extend(n.target for n in gm.graph.nodes if n.op == "call_function")
+        return gm.forward
+
+    torch._dynamo.reset()
+    compiled = torch.compile(lambda x: op(x) * 2, backend=capture, fullgraph=True)
+    torch.testing.assert_close(compiled(torch.zeros(3)), torch.full((3,), 2.0))
+    assert op._op in targets
+
+    # FakeTensorMode and standalone FakeTensors route through the dispatcher.
+    with FakeTensorMode():
+        fake_in = torch.empty(3)
+        fake_out = op(fake_in)
+        assert fake_out.shape == (3,)
+    # Outside FakeTensorMode, passing a FakeTensor still goes through the dispatcher (and fails
+    # via dispatcher/fake mismatch rather than executing the real body on a FakeTensor).
+    dispatched: list[str] = []
+    real_op = op._op
+    monkeypatch.setattr(op, "_op", lambda *a, **kw: dispatched.append("fake") or fake_out)
+    assert op(fake_in) is fake_out
+    assert dispatched == ["fake"]
+    monkeypatch.setattr(op, "_op", real_op)
+
+    # Meta tensors route through the dispatcher (invoking the registered fake).
+    meta_out = op(torch.empty(3, device="meta"))
+    assert meta_out.device.type == "meta" and meta_out.shape == (3,)
+
+    # TorchDispatchMode sees the op through the dispatcher.
+    seen_dispatch = []
+
+    class RecordDispatch(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            seen_dispatch.append(func)
+            return func(*args, **(kwargs or {}))
+
+    with RecordDispatch():
+        torch.testing.assert_close(op(torch.zeros(3)), torch.ones(3))
+    assert op._op in seen_dispatch
+
+    # TorchFunctionMode sees the op through the dispatcher.
+    seen_fn = []
+
+    class RecordFn(TorchFunctionMode):
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            seen_fn.append(func)
+            return func(*args, **(kwargs or {}))
+
+    with RecordFn():
+        torch.testing.assert_close(op(torch.zeros(3)), torch.ones(3))
+    assert op._op in seen_fn
+
+    # Device mismatch on a CUDA-only direct_eager op falls back to dispatcher NotImplementedError.
+    cuda_op = _register_add_one(direct_eager=True)
+    with pytest.raises(NotImplementedError):
+        cuda_op(torch.zeros(3))
+
+
+def test_direct_eager_honors_disable_grad_and_validate_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    op = _register_mm_out(disable_grad=True, direct_eager=True)
+    a = torch.randn(2, 3, requires_grad=True)
+    b = torch.randn(3, 4)
+    out = torch.empty(2, 4)
+    with torch.enable_grad():
+        op(a, b, out)
+    torch.testing.assert_close(out, (a @ b).detach())
+    assert not out.requires_grad
+
+    monkeypatch.setenv("TLLM_VALIDATE_CUSTOM_OPS", "1")
+    qualname = _qualname("direct_eager_validate")
+
+    @fast_custom_op(qualname, device_types=None, direct_eager=True)
+    def returns_input(x: torch.Tensor) -> torch.Tensor:
+        return x
+
+    assert isinstance(returns_input, torch.library.CustomOpDef)
+    with pytest.raises(RuntimeError, match="alias"):
+        returns_input(torch.zeros(3))
+
+
 def test_validate_mode_restores_the_alias_check(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TLLM_VALIDATE_CUSTOM_OPS", "1")
 
