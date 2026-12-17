@@ -1550,10 +1550,10 @@ index 375e4a4..e37ca6f 100644
 +
  }  // namespace minimax::msa_v1::attention::decode::q8kv4::sm100::device
 diff --git a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/kernel/sm100_fmha_fwd_kernel_tma_warpspecialized.hpp b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/kernel/sm100_fmha_fwd_kernel_tma_warpspecialized.hpp
-index 6ec544b..c546c0e 100644
+index 6ec544b..177ed3c 100644
 --- a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/kernel/sm100_fmha_fwd_kernel_tma_warpspecialized.hpp
 +++ b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/kernel/sm100_fmha_fwd_kernel_tma_warpspecialized.hpp
-@@ -23,7 +23,7 @@ namespace cutlass::fmha::kernel {
+@@ -23,14 +23,14 @@ namespace cutlass::fmha::kernel {
  using namespace cutlass::fmha::collective;
  
  template <class Traits>
@@ -1562,6 +1562,14 @@ index 6ec544b..c546c0e 100644
      CUTE_GRID_CONSTANT Sm100FmhaFwdKernelParams<Traits> const params) {
    extern __shared__ uint8_t smem[];
    Sm100FmhaFwdMainloopTmaWarpspecialized<Traits>::run_device(params, smem);
+ }
+ 
+ template <class Traits> struct Sm100FmhaFwdQ8Kv4KernelTmaWarpspecialized {
+-  using Storage = SharedStorage<Traits>;
++  using Storage = collective::SharedStorage<Traits>;
+   using SharedStorage = Storage;
+   using Arguments = FMHACutlassSM100Params;
+   using Params = Sm100FmhaFwdKernelParams<Traits>;
 @@ -38,7 +38,7 @@ template <class Traits> struct Sm100FmhaFwdQ8Kv4KernelTmaWarpspecialized {
    using ArchTag = cutlass::arch::Sm100;
  
