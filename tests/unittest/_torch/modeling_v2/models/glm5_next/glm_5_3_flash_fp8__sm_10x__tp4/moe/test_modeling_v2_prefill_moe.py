@@ -150,7 +150,10 @@ def test_expert_layout_with_empty_segments_and_partial_histogram():
     # With the caller's counts buffer: the same layout, and the counts come back zero.
     buf = torch.zeros(len(counts), dtype=torch.int32, device="cuda")
     again = _expert_layout(ids, len(counts), len(tiles) * 128, counts=buf)
-    assert all(torch.equal(a, b) for a, b in zip(again, (cursor, tile_expert, tile_rows)))
+    assert torch.equal(again[0], cursor)
+    assert torch.equal(again[1], tile_expert)
+    # The rows of the two padding tiles past the routed ones are never written.
+    assert torch.equal(again[2][: len(rows)], tile_rows[: len(rows)])
     assert not bool(buf.any())
 
 
