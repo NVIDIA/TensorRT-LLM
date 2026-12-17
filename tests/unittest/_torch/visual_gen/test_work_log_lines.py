@@ -316,7 +316,6 @@ def test_args_record_keeps_paths_and_free_form_maps_out(dict_quant):
         attention_config={"backend": "FA4"},
         parallel_config={"ulysses_size": 2},
         vae_config={"quant_conv_config": {"quant_algo": "FP8", "tables": {sentinel: 1}}},
-        video_encoding_config={"x264_preset": "ultrafast", "x264_crf": 18},
         runtime_lora_config={"path": sentinel, "scale": 0.5, "target_components": ["transformer"]},
         pipeline_config={
             "text_encoder_path": sentinel,
@@ -327,7 +326,6 @@ def test_args_record_keeps_paths_and_free_form_maps_out(dict_quant):
     record = executor_module.visual_gen_args_log_record(args)
     assert "sentinel" not in json.dumps(record, sort_keys=True)
     assert "model" not in record and "revision" not in record
-    assert record["video_encoding_config"] == {"x264_preset": "ultrafast", "x264_crf": 18}
     assert record["attention_config"]["backend"] == "FA4"
     assert record["parallel_config"]["ulysses_size"] == 2
     # A LoRA adapter shows as enabled, without its location or other settings.

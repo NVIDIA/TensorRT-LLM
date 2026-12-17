@@ -18,7 +18,7 @@ from abc import ABC, abstractmethod
 from contextvars import ContextVar
 from io import BytesIO
 from pathlib import Path
-from typing import IO, Any, List, Literal, NamedTuple, Optional, Tuple, Union
+from typing import IO, Any, List, Literal, NamedTuple, Optional, Tuple, Union, get_args
 
 import torch
 from PIL import Image
@@ -72,26 +72,30 @@ X264Preset = Literal[
 
 
 class X264Settings(NamedTuple):
-    """libx264 settings of one MP4 encode (``VideoEncodingConfig``)."""
+    """libx264 settings of one MP4 encode."""
 
     preset: str = "medium"
     crf: int = 23
 
 
-# libx264 settings of the current save; VisualGenOutput.save sets them from VideoEncodingConfig.
-_x264_settings: ContextVar[X264Settings] = ContextVar("x264_settings", default=X264Settings())
-
-# Removed in favour of VideoEncodingConfig; a deployment that still sets it is told once.
-_REMOVED_PRESET_ENV = "TRTLLM_VIDEO_ENCODING_X264_PRESET"
-
-
-def _warn_if_removed_preset_env_set() -> None:
-    if os.environ.get(_REMOVED_PRESET_ENV):
-        logger.warning_once(
-            f"{_REMOVED_PRESET_ENV} is ignored. Set video_encoding_config.x264_preset in the "
-            "VisualGen configuration instead.",
-            key=_REMOVED_PRESET_ENV,
+def _x264_preset() -> str:
+    """libx264 preset; ``TRTLLM_VIDEO_ENCODING_X264_PRESET`` overrides the medium default."""
+    preset = os.environ.get("TRTLLM_VIDEO_ENCODING_X264_PRESET", "medium").strip().lower()
+    if preset not in get_args(X264Preset):
+        raise ValueError(
+            f"TRTLLM_VIDEO_ENCODING_X264_PRESET={preset!r} is not a libx264 preset; "
+            f"expected one of {get_args(X264Preset)}"
         )
+    return preset
+
+
+def _default_x264_settings() -> X264Settings:
+    """The MP4 settings a save uses for what it does not set: the preset above and CRF 23."""
+    return X264Settings(preset=_x264_preset())
+
+
+# libx264 settings of the current save, set by VisualGenOutput.save; None: the defaults.
+_x264_settings: ContextVar[Optional[X264Settings]] = ContextVar("x264_settings", default=None)
 
 
 _PIPE_MODE_ENV = "TRTLLM_VIDEO_ENCODING_PIPE"
@@ -420,9 +424,11 @@ class _FfmpegCliEncoder(_VideoEncoder):
                 audio_output_args = ["-c:a", "aac", "-shortest"]
 
             ffmpeg_path = _get_ffmpeg_path()
-            _warn_if_removed_preset_env_set()
-            # VideoEncodingConfig is for MP4 output; other containers keep the defaults.
-            x264 = _x264_settings.get() if output_path.lower().endswith(".mp4") else X264Settings()
+            # The x264 settings are for MP4 output; other containers keep medium and CRF 23.
+            if output_path.lower().endswith(".mp4"):
+                x264 = _x264_settings.get() or _default_x264_settings()
+            else:
+                x264 = X264Settings()
             cmd = [
                 ffmpeg_path,
                 "-y",

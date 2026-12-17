@@ -11,7 +11,7 @@ on every successful output and is ``None`` on error outputs.
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import ClassVar, List, Optional, Union, get_args
+from typing import List, Optional, Union, get_args
 
 import torch
 
@@ -21,6 +21,7 @@ from tensorrt_llm.media.encoding import (
     X264Settings,
     _resolve_batch_paths,
     _writes_mp4,
+    _x264_preset,
     _x264_settings,
 )
 
@@ -115,8 +116,6 @@ class VisualGenOutput:
     audio_sample_rate: Optional[int] = None
     error: Optional[str] = None
     metrics: Optional[VisualGenMetrics] = None
-    # VideoEncodingConfig of the VisualGen that made the output. Not a dataclass field.
-    _x264: ClassVar[X264Settings] = X264Settings()
 
     def save(
         self,
@@ -148,10 +147,9 @@ class VisualGenOutput:
                 ``self.audio_sample_rate`` when not provided.
             quality: Quality for lossy image formats (1-100).
             x264_preset: libx264 preset of an MP4 written by this call. Defaults
-                to the ``video_encoding_config`` of the VisualGen that made the
-                output.
+                to ``TRTLLM_VIDEO_ENCODING_X264_PRESET``, else ``medium``.
             x264_crf: libx264 constant rate factor (0-51) of an MP4 written by
-                this call, with the same default.
+                this call. Defaults to 23.
 
         Returns:
             :class:`pathlib.Path` when ``path`` is a single path, or a list
@@ -216,16 +214,18 @@ class VisualGenOutput:
                 )
             asr = audio_sample_rate if audio_sample_rate is not None else self.audio_sample_rate
             asr_value = asr if asr is not None else 24000
-            x264 = X264Settings(
-                preset=self._x264.preset if x264_preset is None else x264_preset,
-                crf=self._x264.crf if x264_crf is None else x264_crf,
-            )
-            # The settings are checked only when this call writes an MP4, before any file.
+            # The settings are resolved and checked only when this call writes an MP4,
+            # before any file.
+            x264 = None
             paths = [str(p) for p in path] if is_batch else [str(path)]
             if is_batch:
                 batch_size = self.video.shape[0] if self.video.dim() == 5 else 1
                 paths = _resolve_batch_paths(paths, batch_size, f".{format}" if format else ".mp4")
             if _writes_mp4(paths, format):
+                x264 = X264Settings(
+                    preset=_x264_preset() if x264_preset is None else x264_preset,
+                    crf=X264Settings().crf if x264_crf is None else x264_crf,
+                )
                 _check_x264(x264)
             token = _x264_settings.set(x264)
             try:

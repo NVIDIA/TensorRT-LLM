@@ -333,7 +333,6 @@ _LOGGED_ARGS_FIELDS = (
     "quant_config",
     "torch_compile_config",
     "vae_config",
-    "video_encoding_config",
 )
 
 

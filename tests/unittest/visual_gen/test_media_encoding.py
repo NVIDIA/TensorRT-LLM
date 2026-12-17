@@ -286,11 +286,29 @@ def test_save_videos_path_list_no_extension_appends(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# libx264 settings (VideoEncodingConfig)
+# libx264 settings (TRTLLM_VIDEO_ENCODING_X264_PRESET and per-save settings)
 # ---------------------------------------------------------------------------
 
+_PRESET_ENV = "TRTLLM_VIDEO_ENCODING_X264_PRESET"
 
-def _encoded_command(tmp_path) -> list:
+
+def test_x264_preset_default_is_medium(monkeypatch):
+    monkeypatch.delenv(_PRESET_ENV, raising=False)
+    assert encoding._x264_preset() == "medium"
+
+
+def test_x264_preset_override_normalizes_case_and_whitespace(monkeypatch):
+    monkeypatch.setenv(_PRESET_ENV, "  UltraFast ")
+    assert encoding._x264_preset() == "ultrafast"
+
+
+def test_x264_preset_rejects_unknown_value(monkeypatch):
+    monkeypatch.setenv(_PRESET_ENV, "turbo")
+    with pytest.raises(ValueError, match="not a libx264 preset"):
+        encoding._x264_preset()
+
+
+def _encoded_command(tmp_path, name="out.mp4") -> list:
     # The mocked process takes the clip in the serial path's single communicate() call.
     process = mock.Mock(returncode=0)
     process.communicate.return_value = (b"", b"")
@@ -300,43 +318,43 @@ def _encoded_command(tmp_path) -> list:
         mock.patch.object(encoding.subprocess, "Popen", return_value=process) as popen,
     ):
         encoding._FfmpegCliEncoder().encode_video(
-            _dummy_video(), str(tmp_path / "out.mp4"), frame_rate=16.0
+            _dummy_video(), str(tmp_path / name), frame_rate=16.0
         )
     return popen.call_args.args[0]
 
 
-def test_ffmpeg_encoder_defaults_to_medium_and_crf_23(tmp_path):
-    cmd = _encoded_command(tmp_path)
-    assert cmd[cmd.index("-preset") + 1] == "medium"
-    assert cmd[cmd.index("-crf") + 1] == "23"
+def _preset_and_crf(cmd) -> tuple:
+    return cmd[cmd.index("-preset") + 1], cmd[cmd.index("-crf") + 1]
 
 
-def test_ffmpeg_encoder_passes_the_saves_preset_and_crf(tmp_path):
+def test_ffmpeg_encoder_defaults_to_medium_and_crf_23(tmp_path, monkeypatch):
+    monkeypatch.delenv(_PRESET_ENV, raising=False)
+    assert _preset_and_crf(_encoded_command(tmp_path)) == ("medium", "23")
+
+
+def test_ffmpeg_encoder_passes_the_preset_variable_to_an_mp4(tmp_path, monkeypatch):
+    monkeypatch.setenv(_PRESET_ENV, "veryfast")
+    assert _preset_and_crf(_encoded_command(tmp_path)) == ("veryfast", "23")
+
+
+def test_an_ffmpeg_avi_keeps_medium_and_crf_23(tmp_path, monkeypatch):
+    monkeypatch.setenv(_PRESET_ENV, "veryfast")
+    token = encoding._x264_settings.set(encoding.X264Settings(preset="slow", crf=18))
+    try:
+        cmd = _encoded_command(tmp_path, "out.avi")
+    finally:
+        encoding._x264_settings.reset(token)
+    assert _preset_and_crf(cmd) == ("medium", "23")
+
+
+def test_ffmpeg_encoder_passes_the_saves_preset_and_crf(tmp_path, monkeypatch):
+    monkeypatch.setenv(_PRESET_ENV, "slow")
     token = encoding._x264_settings.set(encoding.X264Settings(preset="veryfast", crf=18))
     try:
         cmd = _encoded_command(tmp_path)
     finally:
         encoding._x264_settings.reset(token)
-    assert cmd[cmd.index("-preset") + 1] == "veryfast"
-    assert cmd[cmd.index("-crf") + 1] == "18"
-
-
-@pytest.mark.parametrize("value", ["ultrafast", "", None], ids=["set", "empty", "unset"])
-def test_the_removed_preset_variable_is_named_once_and_not_used(tmp_path, monkeypatch, value):
-    if value is None:
-        monkeypatch.delenv(encoding._REMOVED_PRESET_ENV, raising=False)
-    else:
-        monkeypatch.setenv(encoding._REMOVED_PRESET_ENV, value)
-    monkeypatch.setattr(encoding.logger, "_appeared_keys", set())
-    with mock.patch.object(encoding.logger, "log") as log:
-        commands = [_encoded_command(tmp_path) for _ in range(2)]
-    messages = [" ".join(map(str, call.args[1:])) for call in log.call_args_list]
-    named = [m for m in messages if encoding._REMOVED_PRESET_ENV in m]
-    assert len(named) == (1 if value else 0)
-    # The warning names the setting to use and never echoes the value.
-    assert all("video_encoding_config.x264_preset" in m and "ultrafast" not in m for m in named)
-    for cmd in commands:
-        assert cmd[cmd.index("-preset") + 1] == "medium"
+    assert _preset_and_crf(cmd) == ("veryfast", "18")
 
 
 # ---------------------------------------------------------------------------

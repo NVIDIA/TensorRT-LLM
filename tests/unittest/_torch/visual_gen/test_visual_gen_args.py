@@ -26,7 +26,6 @@ from tensorrt_llm.visual_gen.args import (
     TorchCompileConfig,
     VAEConfig,
     VCQuantAttentionConfig,
-    VideoEncodingConfig,
     VideoSparseAttentionConfig,
     VisualGenArgs,
 )
@@ -1312,33 +1311,3 @@ class TestVisualGenInputParsing:
 
         with pytest.raises(ValueError, match="Invalid inputs type"):
             vg.generate_async(inputs=12345)
-
-
-class TestVideoEncodingConfig:
-    def test_defaults_are_medium_and_crf_23(self):
-        config = VisualGenArgs().video_encoding_config
-        assert (config.x264_preset, config.x264_crf) == ("medium", 23)
-
-    def test_preset_from_a_settings_dict(self):
-        args = VisualGenArgs(video_encoding_config={"x264_preset": "ultrafast", "x264_crf": 18})
-        assert args.video_encoding_config.x264_preset == "ultrafast"
-
-    @pytest.mark.parametrize("value", ["turbo", "UltraFast", " ultrafast", "", None, 1])
-    def test_unknown_preset_rejected(self, value):
-        with pytest.raises(ValidationError):
-            VideoEncodingConfig(x264_preset=value)
-
-    def test_crf_from_a_settings_dict(self):
-        args = VisualGenArgs(video_encoding_config={"x264_crf": 18})
-        assert args.video_encoding_config.x264_crf == 18
-        assert VideoEncodingConfig(x264_crf=0).x264_crf == 0
-        assert VideoEncodingConfig(x264_crf=51).x264_crf == 51
-
-    @pytest.mark.parametrize("value", [-1, 52, 18.0, 18.5, "18", True])
-    def test_crf_outside_libx264_range_or_not_an_integer_rejected(self, value):
-        with pytest.raises(ValidationError):
-            VideoEncodingConfig(x264_crf=value)
-
-    def test_unknown_encoding_field_rejected(self):
-        with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
-            VideoEncodingConfig(x264_tune="film")

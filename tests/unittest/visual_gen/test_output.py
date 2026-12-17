@@ -8,7 +8,6 @@ import subprocess
 from contextlib import ExitStack
 from dataclasses import fields, is_dataclass
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -991,33 +990,25 @@ def test_batch_failure_never_raises_regardless_of_error_class(error_type):
         fx.stop()
 
 
-@pytest.mark.parametrize("batch_size", [None, 2], ids=["single", "batch"])
-def test_mp4_settings_come_from_the_client_video_encoding_config(tmp_path, batch_size):
-    from tensorrt_llm.visual_gen import VideoEncodingConfig, VisualGenArgs
-    from tensorrt_llm.visual_gen.visual_gen import VisualGenResult
+_PRESET_ENV = "TRTLLM_VIDEO_ENCODING_X264_PRESET"
 
-    response = DiffusionResponse(
-        request_id=9,
-        output=PipelineOutput(
-            video=torch.zeros(batch_size or 1, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24
-        ),
-    )
-    args = VisualGenArgs(
-        video_encoding_config=VideoEncodingConfig(x264_preset="ultrafast", x264_crf=18)
-    )
-    client = SimpleNamespace(args=args)
-    resolved = VisualGenResult(9, client, batch_size)._build_resolved(response)
-    outputs = [resolved] if batch_size is None else resolved
-    default = VisualGenResult(9, SimpleNamespace(), batch_size)._build_resolved(response)
-    defaults = [default] if batch_size is None else default
-    assert len(outputs) == len(defaults) == (batch_size or 1)
-    for output in defaults:
-        assert output._x264 == encoding.X264Settings("medium", 23)
 
-    for index, output in enumerate(outputs):
-        assert _saved_x264(output, tmp_path / f"out{index}.mp4") == ("ultrafast", "18")
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [(None, ("medium", "23")), (" UltraFast", ("ultrafast", "23"))],
+    ids=["unset", "set"],
+)
+def test_an_mp4_save_defaults_to_the_preset_variable_and_crf_23(
+    tmp_path, monkeypatch, env, expected
+):
+    if env is None:
+        monkeypatch.delenv(_PRESET_ENV, raising=False)
+    else:
+        monkeypatch.setenv(_PRESET_ENV, env)
+    output = VisualGenOutput(video=torch.zeros(1, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24)
+    assert _saved_x264(output, tmp_path / "out.mp4") == expected
     # The settings apply to that save only.
-    assert encoding._x264_settings.get() == encoding.X264Settings()
+    assert encoding._x264_settings.get() is None
 
 
 def _saved_x264(output, path, **save_kwargs):
@@ -1056,32 +1047,46 @@ def _saved_x264_per_file(output, path, **save_kwargs):
     ],
     ids=["explicit-avi", "inferred-avi", "mixed-batch"],
 )
-def test_mp4_settings_leave_avi_on_the_ffmpeg_defaults(tmp_path, names, save_kwargs, expected):
+def test_mp4_settings_leave_avi_on_the_ffmpeg_defaults(
+    tmp_path, monkeypatch, names, save_kwargs, expected
+):
+    monkeypatch.setenv(_PRESET_ENV, "ultrafast")
     batch = len(names) if isinstance(names, list) else 1
     output = VisualGenOutput(video=torch.zeros(batch, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24)
-    output._x264 = encoding.X264Settings("ultrafast", 18)
     path = [tmp_path / n for n in names] if isinstance(names, list) else tmp_path / names
-    assert _saved_x264_per_file(output, path, **save_kwargs) == expected
-    assert encoding._x264_settings.get() == encoding.X264Settings()
+    assert _saved_x264_per_file(output, path, x264_crf=18, **save_kwargs) == expected
+    assert encoding._x264_settings.get() is None
 
 
 @pytest.mark.parametrize(
-    ("save_kwargs", "expected"),
+    ("env", "save_kwargs", "expected"),
     [
-        ({}, ("ultrafast", "18")),
-        ({"x264_preset": "veryslow"}, ("veryslow", "18")),
-        ({"x264_crf": 30}, ("ultrafast", "30")),
-        ({"x264_preset": "fast", "x264_crf": 0}, ("fast", "0")),
+        ("ultrafast", {}, ("ultrafast", "23")),
+        ("ultrafast", {"x264_preset": "veryslow"}, ("veryslow", "23")),
+        ("ultrafast", {"x264_crf": 30}, ("ultrafast", "30")),
+        ("ultrafast", {"x264_preset": "fast", "x264_crf": 0}, ("fast", "0")),
+        ("turbo", {"x264_preset": "fast"}, ("fast", "23")),
     ],
-    ids=["server", "preset", "crf", "both"],
+    ids=["server", "preset", "crf", "both", "preset-replaces-a-bad-variable"],
 )
-def test_save_keywords_override_the_mp4_settings_of_that_save(tmp_path, save_kwargs, expected):
+def test_save_keywords_override_the_mp4_settings_of_that_save(
+    tmp_path, monkeypatch, env, save_kwargs, expected
+):
+    monkeypatch.setenv(_PRESET_ENV, env)
     output = VisualGenOutput(video=torch.zeros(1, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24)
-    output._x264 = encoding.X264Settings("ultrafast", 18)
     assert _saved_x264(output, tmp_path / "out.mp4", **save_kwargs) == expected
-    # The output keeps its own settings for the next save.
-    assert output._x264 == encoding.X264Settings("ultrafast", 18)
-    assert encoding._x264_settings.get() == encoding.X264Settings()
+    assert encoding._x264_settings.get() is None
+
+
+def test_a_bad_preset_variable_is_refused_before_an_mp4_is_written(tmp_path, monkeypatch):
+    monkeypatch.setenv(_PRESET_ENV, "turbo")
+    output = VisualGenOutput(video=torch.zeros(1, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24)
+    with (
+        patch.object(encoding, "_get_video_encoder") as get_encoder,
+        pytest.raises(ValueError, match="not a libx264 preset"),
+    ):
+        output.save(tmp_path / "out.mp4")
+    get_encoder.assert_not_called()
 
 
 def test_an_upstream_error_comes_before_the_mp4_settings(tmp_path):

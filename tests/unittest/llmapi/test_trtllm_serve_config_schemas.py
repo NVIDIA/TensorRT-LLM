@@ -456,19 +456,6 @@ _COLD_PAGE_FORMAT_CASES = [
         (generator.VISUAL_GEN_SCHEMA, {"parallel_config": {"text_encoder_tp_size": 2}}, True),
         (generator.VISUAL_GEN_SCHEMA, {"parallel_config": {"text_encoder_tp_size": 0}}, False),
         (generator.VISUAL_GEN_SCHEMA, {"attention_config": {"backend": "not-a-backend"}}, False),
-        (
-            generator.VISUAL_GEN_SCHEMA,
-            {"video_encoding_config": {"x264_preset": "ultrafast", "x264_crf": 18}},
-            True,
-        ),
-        (generator.VISUAL_GEN_SCHEMA, {"video_encoding_config": {"x264_crf": 0}}, True),
-        (generator.VISUAL_GEN_SCHEMA, {"video_encoding_config": {"x264_crf": 51}}, True),
-        (generator.VISUAL_GEN_SCHEMA, {"video_encoding_config": {"x264_crf": 52}}, False),
-        (generator.VISUAL_GEN_SCHEMA, {"video_encoding_config": {"x264_crf": -1}}, False),
-        (generator.VISUAL_GEN_SCHEMA, {"video_encoding_config": {"x264_crf": "18"}}, False),
-        (generator.VISUAL_GEN_SCHEMA, {"video_encoding_config": {"x264_crf": True}}, False),
-        (generator.VISUAL_GEN_SCHEMA, {"video_encoding_config": {"x264_preset": "turbo"}}, False),
-        (generator.VISUAL_GEN_SCHEMA, {"video_encoding_config": {"x264_crff": 18}}, False),
         # quant_attention_config: `algorithm` selects the config of that algorithm; a mapping
         # without it is a QuantAttentionConfig and takes none of the algorithm fields.
         (

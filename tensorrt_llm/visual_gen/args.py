@@ -29,7 +29,6 @@ from pydantic import Discriminator, Tag, field_validator, model_serializer, mode
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.llmapi.llm_args import Field
 from tensorrt_llm.llmapi.utils import StrictBaseModel, set_api_status
-from tensorrt_llm.media.encoding import X264Preset
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
 from .sparse_attention import (
@@ -728,27 +727,6 @@ class VAEConfig(StrictBaseModel):
     )
 
 
-class VideoEncodingConfig(StrictBaseModel):
-    """libx264 settings of every MP4 that the server encodes from a finished video."""
-
-    x264_preset: X264Preset = Field(
-        "medium",
-        status="prototype",
-        description="libx264 preset of every MP4 VisualGen encodes; faster presets give larger files.",
-    )
-    x264_crf: int = Field(
-        23,
-        ge=0,
-        le=51,
-        strict=True,
-        status="prototype",
-        description=(
-            "libx264 constant rate factor of every MP4 VisualGen encodes: 0 is lossless, 51 "
-            "the smallest file; libx264's default is 23."
-        ),
-    )
-
-
 class ParallelConfig(StrictBaseModel):
     """Configuration for distributed parallelism across DiT-shaped models.
 
@@ -1360,11 +1338,6 @@ class VisualGenArgs(StrictBaseModel):
         default_factory=VAEConfig,
         status="prototype",
         description="Configuration for VAE execution.",
-    )
-    video_encoding_config: VideoEncodingConfig = Field(
-        default_factory=VideoEncodingConfig,
-        status="prototype",
-        description="Encoder settings for MP4 outputs.",
     )
     parallel_config: ParallelConfig = Field(
         default_factory=ParallelConfig,

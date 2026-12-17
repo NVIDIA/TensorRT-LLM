@@ -1531,42 +1531,6 @@
       "title": "VCQuantAttentionConfig",
       "type": "object"
     },
-    "VideoEncodingConfig": {
-      "additionalProperties": false,
-      "description": "libx264 settings of every MP4 that the server encodes from a finished video.",
-      "properties": {
-        "x264_crf": {
-          "default": 23,
-          "description": "libx264 constant rate factor of every MP4 VisualGen encodes: 0 is lossless, 51 the smallest file; libx264's default is 23.",
-          "maximum": 51,
-          "minimum": 0,
-          "status": "prototype",
-          "title": "X264 Crf",
-          "type": "integer"
-        },
-        "x264_preset": {
-          "default": "medium",
-          "description": "libx264 preset of every MP4 VisualGen encodes; faster presets give larger files.",
-          "enum": [
-            "ultrafast",
-            "superfast",
-            "veryfast",
-            "faster",
-            "fast",
-            "medium",
-            "slow",
-            "slower",
-            "veryslow",
-            "placebo"
-          ],
-          "status": "prototype",
-          "title": "X264 Preset",
-          "type": "string"
-        }
-      },
-      "title": "VideoEncodingConfig",
-      "type": "object"
-    },
     "VideoSparseAttentionConfig": {
       "additionalProperties": false,
       "description": "Video Sparse Attention (VSA) sparse-attention recipe.\n\nTwo-stage hybrid attention: a coarse mean-pooled stage over (4,4,4) cubes\nand a block-sparse fine stage over the top-K cubes selected per head.\nvsa_sparsity controls the fraction of cubes dropped on the fine stage.\nThe fine stage may run on either the CuTeDSL backend or the TRTLLM PrimTS\nbackend, while the user-facing sparsity semantics stay the same.",
@@ -1914,11 +1878,6 @@
     "vae_config": {
       "$ref": "#/$defs/VAEConfig",
       "description": "Configuration for VAE execution.",
-      "status": "prototype"
-    },
-    "video_encoding_config": {
-      "$ref": "#/$defs/VideoEncodingConfig",
-      "description": "Encoder settings for MP4 outputs.",
       "status": "prototype"
     }
   },

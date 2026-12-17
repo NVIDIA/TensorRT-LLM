@@ -60,7 +60,6 @@ if TYPE_CHECKING:
         TorchCompileConfig,
         VAEConfig,
         VCQuantAttentionConfig,
-        VideoEncodingConfig,
         VideoSparseAttentionConfig,
         VisualGenArgs,
     )
@@ -113,7 +112,6 @@ _LAZY_ATTRS = {
     "TorchCompileConfig": "tensorrt_llm.visual_gen.args",
     "VideoSparseAttentionConfig": "tensorrt_llm.visual_gen.args",
     "VAEConfig": "tensorrt_llm.visual_gen.args",
-    "VideoEncodingConfig": "tensorrt_llm.visual_gen.args",
     "SessionConfig": "tensorrt_llm.visual_gen.streaming_args",
     "StreamingVisualGenArgs": "tensorrt_llm.visual_gen.streaming_args",
     "StreamingVisualGen": "tensorrt_llm.visual_gen.streaming",
@@ -222,7 +220,6 @@ __all__ = [
     "VideoSparseAttentionConfig",
     "SolAttentionConfig",
     "VAEConfig",
-    "VideoEncodingConfig",
     "CacheConfig",
     "TeaCacheConfig",
     "CacheDiTConfig",

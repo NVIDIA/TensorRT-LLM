@@ -28,7 +28,6 @@ from tensorrt_llm._torch.visual_gen.executor import (
 from tensorrt_llm._torch.visual_gen.output import split_visual_gen_output, to_visual_gen_output
 from tensorrt_llm._torch.visual_gen.pipeline import ExtraParamSchema, RefSlotSpec
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PIPELINE_REGISTRY, AutoPipeline
-from tensorrt_llm.media.encoding import X264Settings
 from tensorrt_llm.visual_gen.args import VisualGenArgs
 from tensorrt_llm.visual_gen.output import VisualGenOutput
 from tensorrt_llm.visual_gen.params import (
@@ -163,21 +162,9 @@ class VisualGenResult:
         # Failure class travels on the result object, not on the public
         # ``VisualGenOutput`` — no new public field for an error taxonomy.
         self._error_type = getattr(response, "error_type", None)
-        args = getattr(self.executor, "args", None)
-        encoding = None if args is None else args.video_encoding_config
-        x264 = (
-            X264Settings()
-            if encoding is None
-            else X264Settings(preset=encoding.x264_preset, crf=encoding.x264_crf)
-        )
-        outputs = (
-            [to_visual_gen_output(response)]
-            if self._batch_size is None
-            else split_visual_gen_output(response, self._batch_size)
-        )
-        for output in outputs:
-            output._x264 = x264
-        return outputs[0] if self._batch_size is None else outputs
+        if self._batch_size is None:
+            return to_visual_gen_output(response)
+        return split_visual_gen_output(response, self._batch_size)
 
     def _resolved_value(self):
         # For single prompts, surface engine-side failure as a built-in

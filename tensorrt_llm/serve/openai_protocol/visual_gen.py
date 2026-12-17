@@ -325,11 +325,12 @@ class VideoGenerationRequest(OpenAIBaseModel):
     negative_prompt: Optional[str] = None
 
     # MP4 encoder settings of this request; unset fields keep the server's
-    # ``video_encoding_config``.
+    # defaults.
     x264_preset: Optional[X264Preset] = Field(
         default=None,
-        description=("libx264 preset of this request's MP4. Defaults to the "
-                     "server's video_encoding_config.x264_preset."),
+        description=(
+            "libx264 preset of this request's MP4. Defaults to the "
+            "server's TRTLLM_VIDEO_ENCODING_X264_PRESET, else medium."),
     )
     x264_crf: Optional[int] = Field(
         default=None,
@@ -337,8 +338,7 @@ class VideoGenerationRequest(OpenAIBaseModel):
         le=51,
         strict=True,
         description=("libx264 constant rate factor of this request's MP4, 0 to "
-                     "51. Defaults to the server's "
-                     "video_encoding_config.x264_crf."),
+                     "51. Defaults to 23."),
     )
 
     # Model-specific overflow

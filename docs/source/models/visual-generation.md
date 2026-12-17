@@ -135,17 +135,7 @@ The asynchronous `/v1/videos` job advances through `GET /v1/videos/{id}`: `queue
 
 `response_format="path"` returns the generated file's server-side path (under `TRTLLM_MEDIA_STORAGE_PATH`) for co-located clients, enabled by default. Set `TRTLLM_MEDIA_DISABLE_PATH_RESPONSE=1` to reject such requests with HTTP 400; a VisualGen server refuses to start if the variable holds any value other than `0`, `1` or empty. The former name `TRTLLM_DISALLOW_LOCAL_MEDIA_PATH` is no longer read: a VisualGen server started with it set to a value other than `0` or empty refuses to start and names the new variable. A reference sent with `format="path"` is the other direction, the server reading a file: it is read only when the server is started with `TRTLLM_MEDIA_ALLOWED_INPUT_DIR=<directory>` and the file is a regular file inside that directory, the same policy `/v1/chat/completions` applies to local media URLs. See the [serve examples](https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/visual_gen/serve) for the full `response_format` reference.
 
-MP4 output needs an `ffmpeg` with the libx264 encoder on the server's `PATH`; check that your runtime has one. `video_encoding_config` sets the libx264 preset (default `medium`) and constant rate factor (`x264_crf`, 0 to 51, default 23) of the MP4s the server encodes:
-
-```yaml
-video_encoding_config:
-  x264_preset: ultrafast
-  x264_crf: 18
-```
-
-A video request can override either setting for its own MP4 with `x264_preset` and `x264_crf`. A request that sets them for an output that is not an MP4 is rejected with HTTP 400. An AVI encoded with ffmpeg always uses `medium` and CRF 23; without ffmpeg, AVI is written as Motion JPEG.
-
-`TRTLLM_VIDEO_ENCODING_X264_PRESET` is ignored, with a one-time warning when it is set: move its value to `video_encoding_config.x264_preset`, as the lowercase preset name without surrounding whitespace, for example `ultrafast`. A direct call to `save_video` in `tensorrt_llm.media.encoding` has no preset argument and uses `medium` and CRF 23.
+MP4 output needs an `ffmpeg` with the libx264 encoder on the server's `PATH`; check that your runtime has one. The server encodes MP4s with the libx264 preset from `TRTLLM_VIDEO_ENCODING_X264_PRESET` (default `medium`) and constant rate factor 23. A video request can set either for its own MP4 with `x264_preset` and `x264_crf` (0 to 51). A request that sets them for an output that is not an MP4 is rejected with HTTP 400. An AVI encoded with ffmpeg always uses `medium` and CRF 23; without ffmpeg, AVI is written as Motion JPEG.
 
 The server logs its work as JSON lines, without prompts or model paths:
 
