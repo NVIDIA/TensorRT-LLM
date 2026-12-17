@@ -38,7 +38,12 @@ from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Sched
 from tensorrt_llm._torch.virtual_memory import RestoreMode
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.internal.batch_manager import CacheType
-from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy, KvCacheConfig, KVEventsConfig
+from tensorrt_llm.llmapi.llm_args import (
+    CapacitySchedulerPolicy,
+    KvCacheConfig,
+    KVEventsConfig,
+    MTPDecodingConfig,
+)
 from tensorrt_llm.mapping import CpType, Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     AttentionLayerConfig,
@@ -46,6 +51,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     CacheTier,
     KVCacheManagerConfig,
     LayerId,
+    PageIndexMode,
     ReusePolicy,
     TokenId,
 )
@@ -241,6 +247,22 @@ def test_dkv_disagg_refuses_one_page_per_draft_head(peers: Mock, context: bool) 
         _manager(mapping, enable_dkv=context, is_disagg=True, layer_specs=_draft_layers(128))
 
 
+def test_dkv_helix_shards_one_model_draft_pages_with_target(peers: Mock) -> None:
+    manager = _manager(
+        Mapping(world_size=2, cp_size=2, cp_config={"cp_type": CpType.HELIX}),
+        enable_dkv=False,
+        is_disagg=True,
+        spec_config=MTPDecodingConfig(max_draft_len=1),
+    )
+    try:
+        (draft_id,) = manager.draft_layer_ids
+        draft = manager.get_buffers(draft_id)
+        assert draft is not None and draft.shape[2] == 64
+        assert manager.impl.init_config.tokens_per_block == 128
+    finally:
+        manager.shutdown()
+
+
 class _WindowedDraftManager(KVCacheManagerV2):
     """Register a virtual target and a windowed draft after the model layers."""
 
@@ -251,6 +273,11 @@ class _WindowedDraftManager(KVCacheManagerV2):
     def _prepare_page_table_tensor(self, index_mapper_capacity: int) -> None:
         # This backend uses separate tables for the target's index and K/V buffers.
         pass
+
+    def get_disagg_global_layer_ids(self, layer_group_id: int) -> list[int]:
+        return list(
+            dict.fromkeys(int(b.layer_id) for b in self.impl.buffer_grouping[layer_group_id])
+        )
 
     def _lay_out_regions(self, config: KVCacheManagerConfig) -> KVCacheManagerConfig:
         target = config.layers[0]
@@ -274,6 +301,8 @@ class _WindowedDraftManager(KVCacheManagerV2):
             sliding_window_size=2048,
         )
         self._appended_draft_layer_specs = {2: spec}
+        self.num_kv_heads_per_layer.extend([1, spec.num_kv_heads])
+        self.head_dim_per_layer.extend([self.head_dim_per_layer[0], spec.head_dim])
         draft = AttentionLayerConfig(
             layer_id=LayerId(2),
             buffers=[
@@ -322,6 +351,35 @@ def test_dkv_rejects_mixed_storage(peers: Mock, options: dict, reason: str) -> N
         _disagg_manager(Mapping(world_size=2, tp_size=2), context=True, **options)
 
 
+@pytest.mark.parametrize("max_tokens", [256, 512], ids=["local-limit", "peer-limit"])
+def test_dkv_windowed_draft_quota_and_plane_boundaries(peers: Mock, max_tokens: int) -> None:
+    peers.allreduce.side_effect = lambda value, op: min(value, 256) if op == ReduceOp.MIN else value
+    manager = _disagg_manager(Mapping(world_size=2, tp_size=2), context=True, max_tokens=max_tokens)
+    try:
+        config = manager.impl.init_config
+        # Two logical blocks, including the virtual target and its split index.
+        target_bytes = 2 * 64 * 64 * 2
+        draft_bytes = 2 * 128 * 128 * 2
+        assert config.cache_tiers[0].quota == 2 * (2 * target_bytes + 4096 + draft_bytes)
+        assert manager.get_num_available_tokens(token_num_upper_bound=256) == 256
+        target = manager.get_buffers(0)
+        draft = manager.get_buffers(1)
+        assert target is not None and target.shape[2] == 64
+        assert draft is not None and draft.shape[2:] == (128, 1, 128)
+        assert draft[0, 1].data_ptr() == manager.impl.get_mem_pool_base_address(
+            LayerId(2), Role.VALUE, PageIndexMode.SHARED
+        )
+        draft[0, :, -1, 0, 0] = torch.tensor([1, 2], device="cuda")
+        draft[1, :, 0, 0, 0] = torch.tensor([3, 4], device="cuda")
+        assert draft[0, :, -1, 0, 0].tolist() == [1, 2]
+        assert draft[1, :, 0, 0, 0].tolist() == [3, 4]
+        hnd = manager.get_buffers(1, "HND")
+        assert hnd is not None and hnd.shape[2:] == (1, 128, 128)
+        assert hnd[0, :, 0, -1, 0].tolist() == [1, 2]
+    finally:
+        manager.shutdown()
+
+
 @pytest.mark.parametrize("size", [8, 16])
 def test_dkv_disagg_maps_only_split_target_groups(peers: Mock, size: int) -> None:
     manager = _disagg_manager(Mapping(world_size=size, cp_size=size), context=True)
@@ -349,7 +407,7 @@ def test_dkv_disagg_maps_only_split_target_groups(peers: Mock, size: int) -> Non
             )
         with pytest.raises(ValueError, match="KV sharing"):
             manager.page_table_spec()
-        with pytest.raises(ValueError, match="per-group ownership"):
+        with pytest.raises(ValueError, match="physical page width|head-sharded view"):
             build_page_table_from_manager(manager)
     finally:
         manager.shutdown()
@@ -368,7 +426,7 @@ def test_dkv_disagg_generation_keeps_windowed_draft_local(peers: Mock, cp: int) 
             LayerId(2), Role.KEY
         ) != manager.impl.get_buffer_group_id(LayerId(0), Role.KEY)
         if cp > 1:
-            with pytest.raises(ValueError, match="per-group ownership"):
+            with pytest.raises(ValueError, match="head-sharded view"):
                 build_page_table_from_manager(manager)
     finally:
         manager.shutdown()
@@ -385,13 +443,13 @@ def test_dkv_rejects_mixed_pool_before_export() -> None:
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("failure", ["export", "import", "map", "access", "peer"])
-def test_dkv_mapping_releases_all_pools_on_failure(
-    monkeypatch: pytest.MonkeyPatch, failure: str
+@pytest.mark.parametrize("failure", [None, "export", "import", "map", "access", "peer"])
+def test_dkv_maps_target_pools_and_releases_reservations(
+    monkeypatch: pytest.MonkeyPatch, failure: str | None
 ) -> None:
     from tensorrt_llm._torch.modules.dwdp import vmm
 
-    # Fail in the second pool after both ranks have mapped the first pool.
+    # Inject failures in the second target pool after both ranks have mapped the first.
     driver = Mock()
     monkeypatch.setattr(vmm, "cuda", driver)
     monkeypatch.setattr(vmm, "get_allocation_granularity", lambda device: 4096)
@@ -428,26 +486,28 @@ def test_dkv_mapping_releases_all_pools_on_failure(
             return [result, (None, "peer failure")]
         return [result, result]
 
-    group = SimpleNamespace(
-        num_slots=1,
-        slot_desc=SimpleNamespace(variants=[SimpleNamespace(layer_group_id=0)]),
-        pools=[
-            SimpleNamespace(base_address=addr, slot_bytes=4096, storage_medium=CacheTier.GPU_MEM)
-            for addr in (4096, 8192)
-        ],
+    def group(index: int, address: int, slot_bytes: int) -> SimpleNamespace:
+        return SimpleNamespace(
+            num_slots=4096 // slot_bytes,
+            slot_desc=SimpleNamespace(variants=[SimpleNamespace(layer_group_id=index)]),
+            pools=[
+                SimpleNamespace(
+                    base_address=address, slot_bytes=slot_bytes, storage_medium=CacheTier.GPU_MEM
+                )
+            ],
+        )
+
+    dkv = Dkv(2, 0, 64, gather, life_cycles=(0, 2))
+    manager = Mock(
+        pool_group_descs=[group(0, 4096, 4096), group(1, 12288, 4096), group(2, 8192, 2048)]
     )
-    dkv = Dkv(2, 0, 64, gather, life_cycles=(0,))
-    draft = SimpleNamespace(
-        num_slots=1,
-        slot_desc=SimpleNamespace(variants=[SimpleNamespace(layer_group_id=1)]),
-        pools=[
-            SimpleNamespace(base_address=12288, slot_bytes=4096, storage_medium=CacheTier.GPU_MEM)
-        ],
-    )
-    manager = Mock(pool_group_descs=[draft, group])
-    reason = "rank 1.*peer failure" if failure == "peer" else "rank 0.*CUDA error"
-    with pytest.raises(RuntimeError, match=reason), map_peer_regions(dkv, manager):
-        pytest.fail("A failed mapping cannot expose any pools")
+    if failure is None:
+        with map_peer_regions(dkv, manager) as regions:
+            assert [region.slot_bytes for region in regions] == [4096, 2048]
+    else:
+        reason = "rank 1.*peer failure" if failure == "peer" else "rank 0.*CUDA error"
+        with pytest.raises(RuntimeError, match=reason), map_peer_regions(dkv, manager):
+            pytest.fail("A failed mapping cannot expose any pools")
 
     assert driver.cuMemGetAddressRange.call_args_list == [call(4096), call(8192)]
     released = [args[0] for args, _ in driver.cuMemRelease.call_args_list]
@@ -458,4 +518,7 @@ def test_dkv_mapping_releases_all_pools_on_failure(
     assert driver.cuMemUnmap.call_args_list == [
         call(8192 + i * 4096, 4096) for i in reversed(range(mapped))
     ]
-    assert driver.cuMemAddressFree.call_count == driver.cuMemAddressReserve.call_count
+    reservations = [call(8192, 8192)]
+    if failure != "export":
+        reservations.append(call(16384, 8192))
+    assert driver.cuMemAddressFree.call_args_list == reservations[::-1]

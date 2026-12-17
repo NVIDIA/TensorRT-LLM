@@ -104,12 +104,14 @@ class PeerRegion:
         stride: Byte distance between ranks, including alignment padding.
         ranks: Number of ranks in the mapping.
         slot_bytes: Size of one native slot in bytes.
+        pool_bytes: Bytes in each rank's pool, excluding alignment padding.
     """
 
     base: int
     stride: int
     ranks: int
     slot_bytes: int
+    pool_bytes: int
 
     @property
     def rows_per_rank(self) -> int:
@@ -117,7 +119,7 @@ class PeerRegion:
         return self.stride // self.slot_bytes
 
     def tensor(self) -> torch.Tensor:
-        """Expose the range as a read-only uint8 tensor on the reader's GPU."""
+        """Return a read-only uint8 view with one row of usable pool bytes per rank."""
         import torch
 
         from tensorrt_llm._dlpack_utils import pack_strided_memory
@@ -125,12 +127,12 @@ class PeerRegion:
         # Imported pointers name the owner's device. DLPack lets us specify the reader.
         return pack_strided_memory(
             self.base,
-            self.stride,
+            self.pool_bytes,
             self.stride,
             self.ranks,
             torch.uint8,
             torch.cuda.current_device(),
-        ).view(-1)
+        )
 
 
 _T = TypeVar("_T")
@@ -236,7 +238,7 @@ def _map_pool(stack: ExitStack, pool: _Pool, exports: list[list[tuple[int, bytes
             stack.callback(vmm.unmap_va, address, length)
             vmm.check_cu_result(cuda.cuMemSetAccess(address, length, [access], 1))
             address += length
-    return PeerRegion(base, stride, len(exports), pool.slot_bytes)
+    return PeerRegion(base, stride, len(exports), pool.slot_bytes, pool.size)
 
 
 def _verify(dkv: Dkv, pool: _Pool, peer: PeerRegion, lengths: list[int]) -> None:
@@ -260,7 +262,7 @@ def _verify(dkv: Dkv, pool: _Pool, peer: PeerRegion, lengths: list[int]) -> None
     def read() -> None:
         everyone = peer.tensor()
         for rank in range(dkv.size):
-            if not torch.equal(everyone[offsets + rank * peer.stride], pattern(rank)):
+            if not torch.equal(everyone[rank, offsets], pattern(rank)):
                 raise RuntimeError(f"Incorrect data from rank {rank}")
 
     def clear() -> None:
@@ -287,7 +289,10 @@ def map_peer_regions(
         manager: Native cache manager with fixed GPU pools.
         verify: Write and clear test patterns. Use only before the pools hold data.
     """
-    layouts = _collective(dkv, "pool discovery", lambda: _pools(dkv, manager))
+    plans = _collective(dkv, "pool discovery", lambda: (_pools(dkv, manager), verify))
+    if any(setting != verify for _, setting in plans):
+        raise RuntimeError("DKV requires the same verify setting on all ranks")
+    layouts = [pools for pools, _ in plans]
     geometry = [[(p.size, p.slot_bytes) for p in pools] for pools in layouts]
     if not geometry[0] or any(layout != geometry[0] for layout in geometry[1:]):
         raise RuntimeError("DKV requires matching, nonempty attention pools on all ranks")

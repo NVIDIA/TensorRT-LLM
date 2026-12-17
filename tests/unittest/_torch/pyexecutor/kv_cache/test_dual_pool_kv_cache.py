@@ -1034,7 +1034,7 @@ class TestKVCacheV2SchedulerCrossParam:
     """KVCacheV2Scheduler should accept and store cross_kv_cache_manager."""
 
     def _make_mock_kv_mgr(self, tokens_per_block=64):
-        mgr = Mock(spec=KVCacheManagerV2)
+        mgr = Mock(spec=KVCacheManagerV2, dkv=None)
         mgr.tokens_per_block = tokens_per_block
         mgr._has_cp_helix = False
         mgr.enable_joint_kv_cache_reuse = False

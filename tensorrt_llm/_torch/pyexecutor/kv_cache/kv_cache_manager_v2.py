@@ -1103,6 +1103,12 @@ def _disk_tier_init_error(cache_tiers: Sequence[object], error: Exception) -> Ru
     )
 
 
+def _swa_window_blocks(window_size: int, headroom: int, tokens_per_block: int) -> int:
+    # The live interval contains window_size + headroom - 1 tokens.
+    # Include the extra block that an unaligned interval can touch.
+    return ceil_div(window_size + headroom - 2, tokens_per_block) + 1
+
+
 def _estimate_swa_cache_size(
     layer_sizes: Sequence[int],
     attention_windows: Sequence[Optional[int]],
@@ -1122,11 +1128,8 @@ def _estimate_swa_cache_size(
         if window_size is not None and window_size > 0:
             layer = layer_specs[layer_idx] if layer_specs is not None else None
             sink_blocks = math.ceil((layer.num_sink_tokens or 0) / tokens_per_block) if layer else 0
-            # Match AttnLifeCycle.get_stale_range(): the live interval contains
-            # window_size + generation_capacity_headroom - 1 tokens. Across all
-            # page offsets, that interval touches at most the count below.
-            window_blocks = (
-                math.ceil((window_size + generation_capacity_headroom - 2) / tokens_per_block) + 1
+            window_blocks = _swa_window_blocks(
+                window_size, generation_capacity_headroom, tokens_per_block
             )
             window_tokens = (sink_blocks + window_blocks) * tokens_per_block
             if not context:
@@ -2594,7 +2597,8 @@ class KVCacheManagerV2(BaseResourceManager):
     inforward_snapshot_rows: int = 0
     # The group sharing this manager's target attention blocks.
     dkv: Optional[Dkv] = None
-    has_independent_draft_kv: bool = False
+    # Native layer IDs whose local heads store all tokens in each logical block.
+    independent_draft_layer_ids: frozenset[int] = frozenset()
     # Block width of a drafter whose layers share this manager, else 0.
     _shared_draft_block_width: int = 0
     # Deferred KvCache closes of finished generation-only requests (enable_deferred_close);
@@ -3503,6 +3507,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     f"Reserved {reserved} from the device KV budget. "
                     f"New quota is {quota / (1 << 30)}GiB"
                 )
+        gpu_byte_limit = quota
         if kv_cache_config.max_tokens is not None:
             quota_from_max_tokens = self._gpu_quota_for_max_tokens(
                 kv_cache_config.max_tokens, max_util_for_resume
@@ -3546,6 +3551,7 @@ class KVCacheManagerV2(BaseResourceManager):
         # Sync resumable token capacity across ranks so the scheduler produces
         # identical batches. Normalize to tokens because cache costs vary
         # across PP ranks, including fixed per-rank costs.
+        local_quota = quota
         quota = self._sync_gpu_quota_across_ranks(quota, max_util_for_resume)
 
         logger.info(f"KV cache manager v2 device quota set to {quota / (1 << 30)}GiB")
@@ -3737,7 +3743,7 @@ class KVCacheManagerV2(BaseResourceManager):
         config = self._lay_out_regions(config)
         # A model can append draft layers after virtual target layers during region registration.
         independent_draft = self._independent_draft_layers()
-        self.has_independent_draft_kv = bool(independent_draft)
+        self.independent_draft_layer_ids = frozenset(independent_draft)
         arena_bytes = sparse_arena_bytes(config, self.max_batch_size)
         if arena_bytes > reserved_arena_bytes:
             raise RuntimeError(
@@ -3787,14 +3793,13 @@ class KVCacheManagerV2(BaseResourceManager):
             if isinstance(self.event_manager, StreamingKVCacheEventManager)
             else self.event_manager
         )
-        # DKV and aggregated Helix ranks must agree on allocation success before
-        # the first collective. Remote donations and claims can also fail on one rank.
+        # All pipeline stages must enter the same collective. Only some stages
+        # may have independent draft layers to validate.
         sync_init_status = (
             has_host_cache_tier
             or kv_cache_config.remote_cache_config is not None
             or self.dkv is not None
-            or self.has_independent_draft_kv
-            or (self._has_cp_helix and not is_disagg)
+            or self._has_cp_helix
         )
         if not sync_init_status:
             try:
@@ -3815,6 +3820,18 @@ class KVCacheManagerV2(BaseResourceManager):
                 try:
                     if independent_draft:
                         self._validate_draft_storage(config, independent_draft)
+                        if kv_cache_config.max_tokens is not None:
+                            # Only the final layout includes layers appended after virtual targets.
+                            gpu = config.cache_tiers[0]
+                            tokens = kv_cache_config.max_tokens
+                            if quota < local_quota:
+                                # Respect the smaller token limit from another pipeline stage.
+                                synced_tokens = self._max_tokens_for_gpu_quota(
+                                    quota, max_util_for_resume
+                                )
+                                tokens = int(min(tokens, synced_tokens))
+                            required = self._attention_quota_for_tokens(config, tokens)
+                            gpu.quota = min(gpu_byte_limit, max(gpu.quota, required))
                     candidate = self._allocate_cache_pools(
                         config,
                         event_manager=event_sink,
@@ -4499,11 +4516,14 @@ class KVCacheManagerV2(BaseResourceManager):
         """Return native draft IDs that require a separate window and full logical blocks."""
         if self.dkv is None and not self._has_cp_helix:
             return set()
-        # Helix can shard K-only draft latents by page with the target.
+        draft = {self.layer_offsets[layer] for layer in self.draft_layer_ids}
+        if self.dkv is not None:
+            return draft
+        # Helix shards implicit model layers and K-only draft latents with the target.
         return {
-            self.layer_offsets[layer]
-            for layer in self.draft_layer_ids
-            if self.dkv is not None or self.get_layer_kv_factor(layer) != 1
+            local_id
+            for local_id in draft
+            if (spec := self._explicit_layer_spec(local_id)) is not None and spec.kv_factor == 2
         }
 
     def _validate_draft_storage(self, config: KVCacheManagerConfigPy, draft: set[int]) -> None:
@@ -4536,6 +4556,27 @@ class KVCacheManagerV2(BaseResourceManager):
                 raise ValueError(
                     f"Draft layer {local_id} must store a full logical block for each local head"
                 )
+
+    def _attention_quota_for_tokens(self, config: KVCacheManagerConfigPy, max_tokens: int) -> int:
+        """Price each attention slot at its registered width before the native pool split."""
+        width = config.tokens_per_block
+        blocks = ceil_div(max_tokens, width)
+        context_blocks = ceil_div(min(max_tokens, self.max_num_tokens), width)
+        total = 0
+        for layer in config.layers:
+            if not isinstance(layer, AttentionLayerConfig):
+                continue
+            slots = blocks
+            if layer.sliding_window_size is not None:
+                # Retain one context chunk and the live windows of resident requests.
+                window = _swa_window_blocks(
+                    layer.sliding_window_size, self._generation_kv_capacity_headroom, width
+                ) + ceil_div(layer.num_sink_tokens or 0, width)
+                slots = min(
+                    blocks, context_blocks + self._get_generation_request_capacity() * window
+                )
+            total += slots * sum(buffer.size for buffer in layer.buffers)
+        return math.ceil(total / config.max_util_for_resume) + self._fixed_region_quota()
 
     def _configure_sharded_groups(
         self, config: KVCacheManagerConfigPy, impl: KVCacheManagerPy, draft: set[int]
@@ -7079,7 +7120,7 @@ class KVCacheManagerV2(BaseResourceManager):
         KV it names the layers (``_mixed_precision_layer_ids``)."""
         if self.dkv is not None:
             raise ValueError("KV sharing cannot describe DKV page ownership")
-        if self.has_independent_draft_kv:
+        if self.independent_draft_layer_ids:
             raise ValueError("KV sharing cannot describe independent draft K/V pages")
         latent = self.kv_factor == 1 and all(
             int(layer.kv_factor) == 1 for layer in explicit_layer_specs(self).values()
@@ -7409,11 +7450,15 @@ class KVCacheManagerV2(BaseResourceManager):
             dtype = torch.int8
 
         layer_head_dim = self.head_dim_per_layer[layer_offset]
+        # A draft head can retain every token while the target stores one page per rank.
+        plane_tokens = self.tokens_per_block
+        if layer_offset in self.independent_draft_layer_ids:
+            plane_tokens = self._ledger_tokens_per_block
         if kv_layout == "NHD":
             shape = [
                 self.impl.get_page_index_upper_bound(layer_offset, Role.KEY) // layer_kv_factor,
                 layer_kv_factor,
-                self.tokens_per_block,
+                plane_tokens,
                 self.num_kv_heads_per_layer[layer_offset],
                 layer_head_dim // element_per_container,
             ]
@@ -7422,7 +7467,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 self.impl.get_page_index_upper_bound(layer_offset, Role.KEY) // layer_kv_factor,
                 layer_kv_factor,
                 self.num_kv_heads_per_layer[layer_offset],
-                self.tokens_per_block,
+                plane_tokens,
                 layer_head_dim // element_per_container,
             ]
 

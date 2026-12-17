@@ -43,7 +43,6 @@ from tensorrt_llm._torch.disaggregation.resource.utils import (
     get_layer_byte_ranges,
     get_physical_pool,
 )
-from tensorrt_llm._torch.pyexecutor.kv_cache.dkv import Dkv
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from tensorrt_llm._utils import nvtx_range
 from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheTier, DataRole, SsmLayerConfig
@@ -374,11 +373,6 @@ def _build_page_table_v2(manager) -> KVCachePageTable:
     by layer_group_id while ``pool_group_idx`` points at the shared
     physical pool group entry, so per-window transfer logic keeps working.
     """
-    # This table uses one page width and one ownership rule for all attention groups.
-    if isinstance(manager.dkv, Dkv) or manager.has_independent_draft_kv is True:
-        raise ValueError(
-            "Python KV transfer requires a page table that describes per-group ownership"
-        )
     config = manager.impl.init_config
     pool_group_descs = manager.impl.pool_group_descs
 
@@ -617,4 +611,20 @@ def build_page_table_from_manager(manager: KVCacheManagerV2) -> KVCachePageTable
     """Build a KVCachePageTable from a V2 cache manager."""
     if not isinstance(manager, KVCacheManagerV2):
         raise ValueError("Python KV cache transfer requires KVCacheManagerV2; V1 is unsupported.")
-    return _build_page_table_v2(manager)
+    table = _build_page_table_v2(manager)
+    # A DKV transfer addresses individual physical pages, even for a TP-only group.
+    if manager.dkv is not None and table.tokens_per_block != manager.dkv.tokens_per_block:
+        raise ValueError("DKV transfer requires a page table with the physical page width")
+    draft = manager.independent_draft_layer_ids
+    if draft:
+        head_sharded = {
+            layer.local_layer_id
+            for group in table.layer_groups
+            if getattr(group, "cp_as_tp", False)
+            for layer in group.local_layers
+        }
+        if head_sharded != draft:
+            raise ValueError(
+                "KV transfer requires a head-sharded view for each independent draft layer"
+            )
+    return table

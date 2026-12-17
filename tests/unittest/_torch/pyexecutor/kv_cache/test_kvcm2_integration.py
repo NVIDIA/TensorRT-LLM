@@ -2651,16 +2651,21 @@ class TestRemoteTierInitStatus:
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("enable_dkv", [False, True], ids=["helix", "dkv"])
+@pytest.mark.parametrize("mode", ["helix", "dkv", "disagg-helix-pp"])
 @pytest.mark.parametrize("peer_failed", [False, True])
-def test_gpu_only_init_syncs_status_across_ranks(peer_failed: bool, enable_dkv: bool) -> None:
+def test_gpu_only_init_syncs_status_across_ranks(peer_failed: bool, mode: str) -> None:
     """A GPU allocation failure on one rank must stop every rank before peer access."""
     local_impl = Mock()
-    mapping = (
-        Mapping(world_size=2, tp_size=2)
-        if enable_dkv
-        else Mapping(world_size=2, cp_size=2, cp_config={"cp_type": CpType.HELIX})
-    )
+    enable_dkv = mode == "dkv"
+    is_disagg = mode == "disagg-helix-pp"
+    if enable_dkv:
+        mapping = Mapping(world_size=2, tp_size=2)
+    else:
+        # The first pipeline stage must join even if only the last stage has draft layers.
+        pp = 2 if is_disagg else 1
+        mapping = Mapping(
+            world_size=2 * pp, cp_size=2, pp_size=pp, cp_config={"cp_type": CpType.HELIX}
+        )
     module = "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2"
     status = _KVCacheManagerInitStatus.ABORT if peer_failed else _KVCacheManagerInitStatus.OK
     dist = Mock()
@@ -2682,12 +2687,16 @@ def test_gpu_only_init_syncs_status_across_ranks(peer_failed: bool, enable_dkv: 
         if peer_failed:
             with pytest.raises(RuntimeError, match="failed on another rank"):
                 _make_manager_for_cache_tier_test(
-                    config, [local_impl], mapping=mapping, enable_dkv=enable_dkv
+                    config,
+                    [local_impl],
+                    mapping=mapping,
+                    enable_dkv=enable_dkv,
+                    is_disagg=is_disagg,
                 )
             local_impl.shutdown.assert_called_once_with()
         else:
             _make_manager_for_cache_tier_test(
-                config, [local_impl], mapping=mapping, enable_dkv=enable_dkv
+                config, [local_impl], mapping=mapping, enable_dkv=enable_dkv, is_disagg=is_disagg
             )
 
     sync.assert_called_once_with(_KVCacheManagerInitStatus.OK, mapping)

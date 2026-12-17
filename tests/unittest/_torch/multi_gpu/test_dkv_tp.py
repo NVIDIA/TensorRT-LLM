@@ -183,7 +183,7 @@ def _schedule(mapping: Mapping) -> None:
 
 @contextmanager
 def _mapped_pool(
-    mapping: Mapping, *, host: bool
+    mapping: Mapping, *, host: bool, verify: bool = True
 ) -> Iterator[tuple[KVCacheManager, PeerRegion, torch.Tensor]]:
     # Two GPU chunks exercise the mapping stride. A single chunk suffices for eviction.
     quota = (2 if host else 4) << 20
@@ -211,9 +211,16 @@ def _mapped_pool(
         (group,) = manager.pool_group_descs
         base = int(manager.get_mem_pool_base_address(LayerId(0), key))
         size = int(group.num_slots) * PAGE_BYTES
-        with cache_manager.map_dkv_pools(verify=True) as regions:
+        with cache_manager.map_dkv_pools(verify=verify) as regions:
             (region,) = regions
             assert region.slot_bytes == PAGE_BYTES
+            pool = region.tensor()
+            assert pool.shape == (RANKS, size)
+            assert pool.stride() == (region.stride, 1)
+            # A full copy must skip the unmapped gap between the two owners.
+            assert pool.clone().is_contiguous()
+            torch.cuda.synchronize()
+            MPI.COMM_WORLD.Barrier()
             own = convert_to_torch_tensor(TensorWrapper(base, torch.uint8, [size]))
             yield manager, region, own.view(-1, PAGE_TOKENS, ROW)
     finally:
@@ -248,9 +255,9 @@ def _check_rows(
     tables = gathered.view(RANKS, -1)
     pos = torch.arange(len(expected), device="cuda")
     owner = pos // PAGE_TOKENS % RANKS
-    page = owner * peers.rows_per_rank + tables[owner, pos // BLOCK]
+    page = tables[owner, pos // BLOCK]
     src = page * PAGE_TOKENS + pos % PAGE_TOKENS
-    actual = peers.tensor().view(-1, ROW).index_select(0, src)
+    actual = peers.tensor().view(RANKS, -1, ROW)[owner, src]
     # Keep every reader's mapping alive until all peers finish checking the rows.
     assert MPI.COMM_WORLD.allgather(torch.equal(actual, expected)) == [True] * RANKS
 
@@ -336,6 +343,12 @@ def _host_restore(mapping: Mapping) -> None:
 
 def _verification_failure(mapping: Mapping) -> None:
     """A bad read on just one rank must stop both ranks before they use the pool."""
+    with (
+        pytest.raises(RuntimeError, match="same verify setting"),
+        _mapped_pool(mapping, host=False, verify=mapping.rank == 0),
+    ):
+        pytest.fail("All ranks must agree on verification before mapping")
+
     tensor = PeerRegion.tensor
 
     def read(region: PeerRegion) -> torch.Tensor:
