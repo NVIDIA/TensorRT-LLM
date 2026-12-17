@@ -5295,20 +5295,30 @@ class Linear(nn.Module):
                                         and lora_params is None)
             if use_fused_gemm_allreduce and all_reduce_params is not None:
                 use_fused_gemm_allreduce = all_reduce_params.enable_allreduce and all_reduce_params.fusion_op == AllReduceFusionOp.NONE
-            if (use_fused_gemm_allreduce
-                    and self._fused_gemm_allreduce_workspace_size > 0):
+            if use_fused_gemm_allreduce:
                 if isinstance(input, Fp4QuantizedTensor):
                     input_tensor = input.fp4_tensor
                 elif isinstance(input, tuple):
                     input_tensor = input[0]
                 else:
                     input_tensor = input
-                output_bytes = (math.prod(input_tensor.shape[:-1]) *
-                                self.weight.shape[0] * self.dtype.itemsize)
+                rows = math.prod(input_tensor.shape[:-1])
+                output_bytes = rows * self.weight.shape[0] * self.dtype.itemsize
                 # Capacity is agreed during setup. An oversized input falls
                 # back for this call without discarding the prepared binding.
                 use_fused_gemm_allreduce = (
+                    self._fused_gemm_allreduce_workspace_size == 0 or
                     output_bytes <= self._fused_gemm_allreduce_workspace_size)
+                # H100 eager measurements favor native GEMM + all-reduce for
+                # these FP8 shapes. Keep the prepared binding for smaller calls.
+                # Global dimensions keep the decision identical across ranks.
+                if (self.quant_config is not None
+                        and self.quant_config.quant_algo
+                        == QuantAlgo.FP8_BLOCK_SCALES and rows == 4096
+                        and self.out_features == 3072 and
+                    (self.tp_size, self._gemm_allreduce_global_in_features)
+                        in ((2, 3072), (2, 12288), (4, 12288))):
+                    use_fused_gemm_allreduce = False
 
             bias = None if (self.tp_rank > 0) else self.bias
             fused_norm = None
@@ -5525,7 +5535,7 @@ class Linear(nn.Module):
                            False):
                 return
             unquantized = self.quant_config is None or self.quant_config.quant_algo is None
-            if unquantized and self.tp_size > 8:
+            if self.tp_size > 8:
                 return
             fp8_block_scaled = (self.quant_config is not None
                                 and self.quant_config.quant_algo

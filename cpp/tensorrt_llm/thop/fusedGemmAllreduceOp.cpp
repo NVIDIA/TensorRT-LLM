@@ -565,6 +565,8 @@ public:
         , mRendezvous(tensorrt_llm::runtime::makeTorchDistIpcNvlsRendezvous(std::move(processGroup)))
         , mRank(mRendezvous->rank())
     {
+        constexpr int kMaxRanks = 8;
+        TORCH_CHECK(mRendezvous->size() <= kMaxRanks, "FP8 block-scale GEMM+allreduce supports at most eight ranks");
         for (int rank = 0; rank < mRendezvous->size(); ++rank)
         {
             mGroup.insert(rank);
