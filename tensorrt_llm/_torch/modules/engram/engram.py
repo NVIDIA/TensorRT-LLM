@@ -53,10 +53,12 @@ from tensorrt_llm._torch.kernels.blackwell.engram.lookup import (
 from tensorrt_llm._utils import CUASSERT, is_blackwell_datacenter, prefer_pinned
 from tensorrt_llm.logger import logger
 
+from ._fabric import FabricShard
 from ._host_memory import (
     HostNumaMem,
     HostNumaOutOfMemoryError,
     HostRegisteredMem,
+    ImportedFabricMem,
     ImportedHostMem,
     host_numa_mem,
     host_numa_node,
@@ -67,6 +69,7 @@ from .functional import engram_history_scatter
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
+    from tensorrt_llm.llmapi.llm_args import EngramFabricConfig
 
 # Decode rows up to which one single-CTA launch scatters and hashes every layer (per-layer above).
 DECODE_REFRESH_MAX_ROWS = 64
@@ -1394,7 +1397,9 @@ def _bucket_offsets(list_of_N: List[int]) -> torch.Tensor:
 class _CudaArrayInterfaceView:
     """Expose a device pointer as bytes; NumPy typestr has no FP8 spelling."""
 
-    def __init__(self, ptr: int, shape: Tuple[int, ...]):
+    def __init__(self, ptr: int, shape: Tuple[int, ...], owner: ImportedFabricMem | None = None):
+        # PyTorch keeps the interface object until the last tensor view disappears.
+        self.owner = owner
         self.__cuda_array_interface__ = {
             "shape": tuple(shape),
             "typestr": "|u1",
@@ -1494,16 +1499,21 @@ def _join_off_home(share: NodeShare) -> tuple[list[int], dict] | None:
         _off_home_waited_s += time.monotonic() - start
 
 
-def _shared_table_home_node(own: Optional[int], tp_rank: int, tp_size: int) -> Optional[int]:
+def _shared_table_home_node(
+    own: Optional[int], tp_rank: int, tp_size: int, *, group_size: int = 1, layer: int | None = None
+) -> Optional[int]:
     """Host NUMA node a node-shared table belongs on: the owner's own (``own``) if the split has one
     shard, which has nothing to spread, or a shard per GPU, else the ``tp_rank``-th GPU host node
     (modulo), as workers on several may share it."""
-    if own is None or tp_size == 1:
+    if own is None or (tp_size == 1 and layer is None):
         return own
     gpu_nodes = node_gpu_numa_nodes()
     homes = sorted({node for node in gpu_nodes if node >= 0})
     if len(homes) < 2 or tp_size >= len(gpu_nodes):
         return own
+    if layer is not None and group_size >= len(gpu_nodes):
+        # An entire tray owns one shard. Distribute its layers across NUMA nodes.
+        return homes[(layer - 1) % len(homes)]
     return homes[tp_rank % len(homes)]
 
 
@@ -1939,6 +1949,8 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
         tp_rank: int = 0,
         share_key: Optional[str] = None,
         mxfp4: bool = False,
+        fabric_config: Optional["EngramFabricConfig"] = None,
+        replica: int = 0,
     ):
         super().__init__()
         if D % block_size != 0:
@@ -2007,6 +2019,15 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
             digest = hashlib.blake2b(f"{os.getuid()} {self._share_spec}".encode(), digest_size=16)
             self._share_name = f"trtllm-engram-{digest.hexdigest()}"
 
+        self._share_key = share_key
+        self._fabric_config = fabric_config
+        self._replica = replica
+        self._fabric: FabricShard | None = None
+        self._fabric_source: dict | None = None
+        self._fabric_views: tuple[torch.Tensor, torch.Tensor] | None = None
+        if fabric_config is not None and share_key is not None:
+            self._fabric = self._fabric_shard(share_key, list_of_N, fabric_config)
+
         # Override the model's CUDA construction context for table storage.
         if not prefer_pinned():
             raise RuntimeError("Engram tables require the pinned-memory runtime policy")
@@ -2056,18 +2077,85 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
             self._materialize_pinned()
         return result
 
+    def _fabric_shard(
+        self, share_key: str, buckets: list[int], config: "EngramFabricConfig"
+    ) -> FabricShard | None:
+        """Group complete heads without changing any rank's local row offsets."""
+        tp = config.export_tp
+        if (
+            (self.tp_size > 1 and not self.shard_heads)
+            or self.tp_size % tp
+            or (config.role == "ctx_import" and self.tp_size != tp)
+        ):
+            logger.warning("Engram: incompatible fabric sharding, loading locally")
+            return None
+        # Local checkpoint staging changes the path, device, inode and modification time.
+        parts = share_key.rsplit(":", 5)
+        if len(parts) != 6 or not parts[-1].removeprefix("layer").isdecimal():
+            logger.warning("Engram: no checkpoint identity for fabric, loading locally")
+            return None
+        path, _, _, file_size, _, layer = parts
+        rank = self.tp_rank // (self.tp_size // tp)
+        width = self.num_heads // tp
+        start = sum(buckets[: rank * width])
+        end = start + sum(buckets[rank * width : (rank + 1) * width])
+        identity = (
+            f"{os.path.basename(path)}:{file_size} {buckets} {tp} "
+            f"{self.embedding_dim} {self.block_size} {self.mxfp4}"
+        )
+        return FabricShard(
+            config.directory, identity, rank, start, end, int(layer.removeprefix("layer"))
+        )
+
+    def _import_fabric(self, weights: dict) -> bool:
+        config, shard = self._fabric_config, self._fabric
+        assert config is not None and shard is not None
+        try:
+            device = torch.cuda.current_device()
+            CUASSERT(cudart.cudaSetDevice(device))
+            nbytes = self._table_bytes()
+            descriptor = shard.wait(nbytes, config.replicas, config.timeout_s)
+            mapping = ImportedFabricMem(*descriptor, device)
+            data = torch.as_tensor(
+                _CudaArrayInterfaceView(mapping.address, (nbytes,), mapping),
+                device=torch.device("cuda", device),
+            )
+            if data.data_ptr() != mapping.address:
+                raise RuntimeError("Engram requires a zero-copy CUDA mapping")
+            views = self._split_table(data, self.part_num_embeddings)
+            if not self._rows_match(views, weights):
+                raise ValueError("checkpoint rows differ")
+        except (OSError, RuntimeError, ValueError, TypeError, AttributeError) as error:
+            logger.warning(f"Engram: fabric import failed ({error}), loading locally")
+            return False
+        self._fabric_views = views
+        logger.info(f"Engram: mapped {nbytes} bytes read-only over fabric, checkpoint rows match")
+        return True
+
     def load_weights(self, weights: List[Dict]) -> None:
         """Load this rank's rows from full-height checkpoint weights and scales.
 
         Slice safetensors lazily so unowned rows are not read into host memory.
         """
         weights = weights[0] if isinstance(weights, list) else weights
+        if self._fabric is not None and self._fabric_config is not None:
+            if not self.weight.is_meta or self._fabric_views is not None:
+                self._release_shared()
+            if self._fabric_config.role == "ctx_import":
+                # Do not wait for another worker while loading other layers.
+                self._fabric_source = weights
+                return
+            if self._load_node_shared(weights, self._fabric):
+                return
+        self._load_local(weights)
+
+    def _load_local(self, weights: dict) -> None:
         if self._share_name is not None and self._load_node_shared(weights):
             return
         self._materialize_pinned()
         self._load_rows(weights)
 
-    def _load_node_shared(self, weights: Dict) -> bool:
+    def _load_node_shared(self, weights: Dict, export: FabricShard | None = None) -> bool:
         """Map the node's copy of this table, or allocate, serve and fill it if this process is
         elected its owner; False, after one warning, if this process must load a private copy.
 
@@ -2076,17 +2164,35 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
         ``post_load_weights``: a rank of a multi-rank worker never waits on another worker's
         weight load while its own peers may still need it in a collective of the weight load.
         """
-        share = NodeShare(self._share_name)
+        name = self._share_name
+        assert name is not None
+        rows = self.part_num_embeddings
+        rank, tp = self.tp_rank, self.tp_size
+        if export is not None:
+            assert self._fabric_config is not None
+            rank, tp = export.rank, self._fabric_config.export_tp
+            rows = export.end - export.start
+            assert self._share_key is not None
+            name = export.node_share_name(self._share_key, self._replica)
+        share = NodeShare(name)
+        nbytes = self._table_bytes(rows)
         device = torch.cuda.current_device()
         # The driver API maps memory in the context current on this thread.
         CUASSERT(cudart.cudaSetDevice(device))
         try:
             own = host_numa_node(device)
-            home = _shared_table_home_node(own, self.tp_rank, self.tp_size)
+            if export is not None and own is None:
+                raise RuntimeError("host NUMA VMM is unavailable")
+            home = _shared_table_home_node(
+                own, rank, tp, group_size=self.tp_size // tp, layer=export.layer if export else None
+            )
             # CUDA allocates host-NUMA memory only on the owner's node, so off-home workers let a home one claim.
             received = _join_off_home(share) if home != own else share.join(0.0)
             if received is None:
-                host = _shareable_host_mem(self._table_bytes(), device)
+                if export is not None and own is not None:
+                    host = host_numa_mem(nbytes, device, own, shareable=True, fabric=True)
+                else:
+                    host = _shareable_host_mem(nbytes, device)
                 registered = isinstance(host, HostRegisteredMem)
                 # A memfd has no VMM granularity; importers map it instead.
                 share.publish(
@@ -2094,10 +2200,25 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
                     {"size": host.size, "granularity": None if registered else host.granularity},
                 )
             else:
-                host = _import_host_mem(*received, self._table_bytes(), device)
-            views = self._table_views(host)
-        except (OSError, RuntimeError, ValueError) as error:
+                host = _import_host_mem(*received, nbytes, device)
+            table = self._split_table(_host_bytes(host, nbytes), rows)
+            views = table
+            if export is not None:
+                offset = self.vocab_start_idx - export.start
+                local = slice(offset, offset + self.part_num_embeddings)
+                views = table[0][local], table[1][local]
+        except (
+            OSError,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            HostNumaOutOfMemoryError,
+        ) as error:
             share.close()
+            if export is not None:
+                logger.warning(f"Engram: fabric allocation failed ({error}), loading locally")
+                return False
             logger.warning(
                 f"Engram: cannot share table ({self._share_spec}): {error}; loading a private copy"
             )
@@ -2110,12 +2231,24 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
             self._share_source = weights
             return True
         try:
-            self._load_rows(weights)
+            if export is None:
+                self._load_rows(weights)
+            else:
+                self._load_rows(weights, table, export)
+                torch.cuda.synchronize(device)
         except BaseException:
             # Processes waiting for this owner elect another one.
-            share.close()
+            self._release_shared()
             raise
         share.mark_ready()
+        if export is not None and isinstance(host, HostNumaMem):
+            try:
+                export.publish(host, self._replica)
+            except (OSError, RuntimeError, ValueError, TypeError, AttributeError) as error:
+                # The local POSIX mapping remains valid for every generation rank.
+                logger.warning(
+                    f"Engram: cannot publish fabric handle ({error}), keeping local table"
+                )
         place = "in registered memory" if registered else f"on NUMA node {host.numa_node}"
         logger.info(
             f"Engram: serving node-shared table ({self._share_spec}), "
@@ -2130,6 +2263,11 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
         """Importer of a node-shared table: wait until its owner marks the table ready and check
         it against this process's checkpoint; elect again if the owner left first, and load a
         private copy if the rows differ, the owner is too late or this process cannot share."""
+        if self._fabric_source is not None:
+            weights, self._fabric_source = self._fabric_source, None
+            if self._import_fabric(weights):
+                return
+            self._load_local(weights)
         while self._share_source is not None:
             weights, self._share_source = self._share_source, None
             try:
@@ -2165,6 +2303,9 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
 
     def _release_shared(self) -> None:
         """Drop this process's mapping of a node-shared table; the table is meta until reloaded."""
+        self._fabric_views = None
+        self._fabric_source = None
+        self._share_source = None
         if self._share is not None:
             self._share.close()
             self._share = None
@@ -2174,16 +2315,16 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
             self.register_parameter(name, nn.Parameter(meta, requires_grad=False))
         self._views = self._views_src = None
 
-    def _table_bytes(self) -> int:
-        return self.part_num_embeddings * (self._row_bytes + self.embedding_dim // self.block_size)
+    def _table_bytes(self, rows: int | None = None) -> int:
+        count = self.part_num_embeddings if rows is None else rows
+        return count * (self._row_bytes + self.embedding_dim // self.block_size)
 
-    def _table_views(self, host: object) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Weight rows, then scale rows, of one host mapping."""
-        data = _host_bytes(host, self._table_bytes())
-        split = self.part_num_embeddings * self._row_bytes
+    def _split_table(self, data: torch.Tensor, rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Weight rows, then scale rows, of one host or device mapping."""
+        split = rows * self._row_bytes
         return (
-            data[:split].view(self._weight_dtype).view(self.part_num_embeddings, -1),
-            data[split:].view(torch.float8_e8m0fnu).view(self.part_num_embeddings, -1),
+            data[:split].view(self._weight_dtype).view(rows, -1),
+            data[split:].view(torch.float8_e8m0fnu).view(rows, -1),
         )
 
     def _rows_match(self, views: Tuple[torch.Tensor, torch.Tensor], weights: Dict) -> bool:
@@ -2195,19 +2336,27 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
         for name, view in zip(("weight", "scale"), views):
             rows = [torch.as_tensor(weights[name][start + row : start + row + 1]) for row in picks]
             expected = torch.cat(rows).to(view.dtype).view(torch.uint8)
-            actual = _uva_device_view(view).view(torch.uint8)[index]
+            device_view = view if view.is_cuda else _uva_device_view(view)
+            actual = device_view.view(torch.uint8)[index]
             if not torch.equal(actual, expected.to(actual.device)):
                 return False
         return True
 
-    def _load_rows(self, weights: Dict) -> None:
+    def _load_rows(
+        self,
+        weights: Dict,
+        table: tuple[torch.Tensor, torch.Tensor] | None = None,
+        export: FabricShard | None = None,
+    ) -> None:
         missing = [name for name in ("weight", "scale") if name not in weights]
         if missing:
             raise KeyError(
                 f"Engram table requires both 'weight' and 'scale' before writing; missing {missing}"
             )
         start, end = self.vocab_start_idx, self.vocab_end_idx
-        for name, param in (("weight", self.weight), ("scale", self.scale)):
+        if export is not None:
+            start, end = export.start, export.end
+        for name, param in zip(("weight", "scale"), table or (self.weight, self.scale)):
             src = weights[name]
             shard = src[start:end]
             if not isinstance(shard, torch.Tensor):
@@ -2232,6 +2381,8 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
     def storage(self) -> Tuple[torch.Tensor, torch.Tensor]:
         """Return cached UVA ``(weight, scale)`` views, refreshed if host addresses change."""
         self.wait_shared_ready()
+        if self._fabric_views is not None:
+            return self._fabric_views
         src = (self.weight.data_ptr(), self.scale.data_ptr())
         if self._views_src != src:
             self._views = (

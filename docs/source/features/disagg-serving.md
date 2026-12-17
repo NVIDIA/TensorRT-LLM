@@ -11,6 +11,7 @@
   - [trtllm-serve](#trtllm-serve)
   - [Multiple Instances](#multiple-instances)
   - [Coordinator and Worker Fleet](#coordinator-and-worker-fleet)
+  - [DeepSeek-V4.1 host Engram sharing](#deepseek-v41-host-engram-sharing)
 - [Environment Variables](#environment-variables)
 - [Troubleshooting and FAQ](#troubleshooting-and-faq)
 
@@ -452,6 +453,60 @@ generation_servers:
 ```{note}
 A fleet worker fails fast if its coordinator is unreachable: on startup it probes `/cluster_info` with bounded retry (up to `--server_start_timeout` seconds) and exits with an error rather than coming up and returning `Cluster is not ready` for every request. Authentication mismatches exit immediately without waiting for the timeout.
 ```
+
+### DeepSeek-V4.1 host Engram sharing
+
+The PyTorch DeepSeek-V4.1 model can share host Engram tables across nodes in
+one multi-node NVLink (MNNVL) domain. This feature is off by default.
+Generation workers load the weights and scales into host NUMA memory.
+Context GPUs read those bytes directly through a read-only CUDA mapping.
+Each successful import avoids a local copy and a full checkpoint read for that shard.
+
+Use identical, immutable checkpoints and the same user ID on both workers.
+Enable host NUMA virtual memory management and grant both workers access to the same IMEX channel.
+Keep node-local table sharing enabled. Use a new private directory on a shared filesystem for each launch.
+Create it with mode `0700` before starting either worker. Do not use symbolic links in its path.
+Treat handle files as credentials. Restrict directory access to trusted workers.
+
+For generation TP4 and context TP2, add this block to the generation worker's
+`--config` file.
+
+```yaml
+engram_fabric_config:
+  role: gen_export
+  directory: /shared/run-42/engram
+  export_tp: 2
+```
+
+Use the same directory in the context worker's `--config` file.
+
+```yaml
+engram_fabric_config:
+  role: ctx_import
+  directory: /shared/run-42/engram
+  export_tp: 2
+  replicas: 1
+  timeout_s: 60
+```
+
+- Set `export_tp` to the context table parallelism on both workers. It defaults to two.
+  It must divide the generation table parallelism. Place each group of consecutive generation ranks on one node.
+  The ranks share one allocation through POSIX file descriptors.
+- For attention DP, each Engram exchange group supplies one replica.
+  Set `replicas` on context workers to the number of groups (1 to 64).
+  For example, 24 heads and generation DEP16 give two groups of eight ranks.
+  Context workers use their hostname to select a preferred replica and check the others for available handles.
+- Generation workers publish mode `0600` files after they fill the table.
+  A context worker waits up to `timeout_s` seconds per shard (0 to 3600, default 60).
+  Zero checks once. The timeout bounds polling, not filesystem calls, CUDA calls or local loading.
+- The importer checks the shard layout and compares up to 64 evenly spaced rows of both tensors against its checkpoint.
+  This sample cannot detect every checkpoint difference. Never share a directory between model versions.
+- The worker logs a warning and loads locally on timeout, unsafe files, unavailable fabric access or failed verification.
+  Reserve enough host memory for this fallback. A failed publication preserves the generation worker's local table.
+
+Keep generation workers running while context workers use their tables.
+Stop context workers first. Remove the launch directory after all workers exit.
+To disable sharing, omit `engram_fabric_config` on both sides and restart.
 
 ### DeepSeek-V4.1 DSpark context KV
 
