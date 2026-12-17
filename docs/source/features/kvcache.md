@@ -79,7 +79,11 @@ For Nemotron-H, use attention names such as `backbone.layers.5.mixer` from the c
 Keep the original layer numbers. Recurrent layers retain their own state layout.
 
 Use dense Qwen3 or Nemotron-H with the TRTLLM attention backend, head dimension 128 and 32 or 64 tokens per block.
-NVFP4 requires SM100 or SM103. Use one pipeline stage without speculative decoding, cache transfer or offload.
+NVFP4 requires SM100 or SM103. Use one pipeline stage without speculative decoding or external cache transfer.
+
+Set `kv_cache_config.host_cache_size` in bytes to enable built-in host offload.
+The cache manager copies KV data, NVFP4 block scales and recurrent snapshots in their original formats.
+Layer-wise recipes do not support disk or remote cache tiers.
 
 ### How Much Memory is Allocated to KV Cache
 

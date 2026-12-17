@@ -273,13 +273,13 @@ def _resolve_layerwise_kv_cache(model_config: ModelConfig,
             or llm_args.kv_connector_config is not None
             or llm_args.kv_cache_compression_config is not None
             or is_disagg_enabled(llm_args.cache_transceiver_config)
-            or llm_args.enable_locality_domains or cache.host_cache_size
-            or cache.disk_cache_size or cache.remote_cache_config is not None
+            or llm_args.enable_locality_domains or cache.disk_cache_size
+            or cache.remote_cache_config is not None
             or cache.max_attention_window is not None):
         raise UnsupportedError(
             "Layer-wise KV cache currently supports ordinary single-stage "
             "serving without speculation, context parallelism, window overrides, "
-            "offload or cache transfer.")
+            "disk/remote cache tiers or external cache transfer.")
     if ("NVFP4" in model_config.layerwise_kv_cache_quant_algos.values()
             and get_sm_version() not in (100, 103)):
         raise UnsupportedError(

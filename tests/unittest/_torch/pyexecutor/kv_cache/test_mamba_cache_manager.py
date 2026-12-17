@@ -180,7 +180,12 @@ from tensorrt_llm._torch.speculative.mtp import MTPWorker
 from tensorrt_llm._torch.speculative.mtp_dynamic_tree import MTPEagleDynamicTreeWorker
 from tensorrt_llm._torch.speculative.sa_worker import SAWorker
 from tensorrt_llm._torch.virtual_memory import MemoryReleaseAbortedError, RestoreMode
-from tensorrt_llm._utils import get_sm_version, torch_dtype_to_binding
+from tensorrt_llm._utils import (
+    TensorWrapper,
+    convert_to_torch_tensor,
+    get_sm_version,
+    torch_dtype_to_binding,
+)
 from tensorrt_llm.bindings.executor import KvCacheRetentionConfig
 from tensorrt_llm.bindings.internal.batch_manager import LinearCacheType
 from tensorrt_llm.conversation_params import ConversationParams
@@ -3500,15 +3505,19 @@ def test_v2_hybrid_layerwise_kv_cost_includes_scales() -> None:
 
 
 @skip_no_cuda
-def test_v2_nemotron_layerwise_kv_reuses_attention_and_recurrent_prefix() -> None:
+@pytest.mark.parametrize("host_cache_size", [0, 16 << 20], ids=["gpu", "host-roundtrip"])
+def test_v2_nemotron_layerwise_kv_reuses_attention_and_recurrent_prefix(
+    host_cache_size: int,
+) -> None:
     specs = _layerwise_attention_specs()
     mgr = NemotronHybridCacheManager(
         mamba_params=MambaKVCacheParams(
-            state_size=8,
+            # Larger states keep the number of slots small at the GPU allocation granularity.
+            state_size=128,
             conv_kernel=4,
-            num_heads=4,
+            num_heads=16,
             n_groups=1,
-            head_dim=8,
+            head_dim=64,
             mamba_layer_mask=[True, False, False, False],
             target_full_attention_layer_mask=[False, True, False, True],
             num_mamba_layers=1,
@@ -3518,6 +3527,9 @@ def test_v2_nemotron_layerwise_kv_reuses_attention_and_recurrent_prefix() -> Non
         ),
         kv_cache_config=KvCacheConfig(
             max_tokens=1024,
+            host_cache_size=host_cache_size,
+            cold_tier_offload_min_priority=0,
+            max_util_for_resume=1.0,
             avg_seq_len=256,
             enable_block_reuse=True,
             enable_partial_reuse=False,
@@ -3532,10 +3544,22 @@ def test_v2_nemotron_layerwise_kv_reuses_attention_and_recurrent_prefix() -> Non
         mapping=Mapping(),
         dtype=DataType.BF16,
         target_attention_layer_specs=specs,
+        enable_stats=True,
     )
     prompt_tokens = 2 * mgr.tokens_per_block
     request = _make_v2_prompt_request(1, list(range(prompt_tokens)))
     probe = _make_v2_prompt_request(2, list(range(prompt_tokens + 1)))
+
+    def attention_pages(req: LlmRequest) -> Iterable[torch.Tensor]:
+        cache = mgr.kv_cache_map[req.py_request_id]
+        slots = cache.get_base_page_indices(attention_group)[:2]
+        assert len(slots) == 2 and min(slots) >= 0
+        for pool in attention_pool.pools:
+            size = int(pool.slot_bytes)
+            for slot in slots:
+                address = int(pool.base_address) + int(slot) * size
+                yield convert_to_torch_tensor(TensorWrapper(address, torch.uint8, [size]))
+
     try:
         assert mgr.pp_layers == [0, 1, 3]
         assert mgr.has_per_layer_kv_dtype
@@ -3548,14 +3572,50 @@ def test_v2_nemotron_layerwise_kv_reuses_attention_and_recurrent_prefix() -> Non
         assert mgr.get_buffers(3).shape[-1] == 64
         assert mgr.get_layer_buffer_roles(3) == specs[1].buffer_roles
 
+        attention_group = mgr.impl.get_buffer_group_id(LayerId(1), Role.KEY)
+        state_group = mgr.ssm_layer_group_id
+        assert state_group is not None
+        pools = mgr.impl.get_life_cycle_pool_group_indices(GPU_LEVEL)
+        attention_pool = mgr.impl.pool_group_descs[pools[attention_group]]
+        # The three pools hold FP8 data, NVFP4 data and NVFP4 block scales.
+        assert sorted(pool.slot_bytes for pool in attention_pool.pools) == [
+            n * mgr.tokens_per_block for n in (32, 256, 512)
+        ]
         _run_v2_hybrid_context(mgr, request, state_value=7)
+        for index, page in enumerate(attention_pages(request), 1):
+            page.fill_(index)
+        torch.cuda.synchronize()
         mgr.free_resources(request)
+        if host_cache_size:
+            # Fill both GPU pools with uncommitted pages. Only the saved prefix can move.
+            mgr.impl.get_and_reset_iteration_stats()
+            storage = mgr.impl.get_storage_statistics(GPU_LEVEL)
+            with contextlib.ExitStack() as stack:
+                for slot in range(storage[pools[state_group]].available):
+                    cache = mgr.impl.create_kv_cache()
+                    stack.callback(cache.close)
+                    assert cache.resume(mgr._stream.cuda_stream)
+                    if slot == 0:
+                        capacity = storage[pools[attention_group]].available * mgr.tokens_per_block
+                        assert cache.resize(capacity)
+                torch.cuda.synchronize()
+                stats = mgr.impl.get_and_reset_iteration_stats()
+                assert stats[attention_group].iter_offload_blocks == 2
+                assert stats[state_group].iter_offload_blocks > 0
+
         mgr.prepare_expect_snapshot_points([probe])
         assert mgr.prepare_context(probe)
         batch = ScheduledRequests()
         batch.append_context_request(probe)
         mgr.prepare_resources(batch)
         assert probe.prepopulated_prompt_len == prompt_tokens
+        if host_cache_size:
+            torch.cuda.synchronize()
+            stats = mgr.impl.get_and_reset_iteration_stats()
+            assert stats[attention_group].iter_onboard_blocks == 2
+            assert stats[state_group].iter_onboard_blocks > 0
+        for index, page in enumerate(attention_pages(probe), 1):
+            assert torch.all(page == index)
         state_index = mgr.get_state_indices([probe.py_request_id], [False])[0]
         for buffer in (*mgr.all_ssm_states, *mgr.all_conv_states):
             assert torch.all(buffer[state_index] == 7)

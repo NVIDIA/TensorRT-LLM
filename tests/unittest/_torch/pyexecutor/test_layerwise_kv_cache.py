@@ -8,6 +8,7 @@ import pytest
 import torch
 from transformers import Qwen3Config
 
+from tensorrt_llm._errors import UnsupportedError
 from tensorrt_llm._torch.attention.attention import Attention
 from tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen import (
     FlashInferTrtllmGenFmha,
@@ -42,6 +43,34 @@ def test_explicit_dtype_overrides_recipe():
     assert resolved.quant_config.quant_mode.has_fp8_kv_cache()
     assert resolved.quant_config_dict["proj"].layer_quant_mode.has_fp8_kv_cache()
     assert config.quant_config.kv_cache_quant_algo is None
+
+
+def test_recipe_accepts_host_tier_but_not_disk(monkeypatch):
+    monkeypatch.setattr("tensorrt_llm._torch.pyexecutor.model_loader.get_sm_version", lambda: 100)
+    model_config = ModelConfig(
+        pretrained_config=Qwen3Config(head_dim=128, architectures=["Qwen3ForCausalLM"]),
+        attn_backend="TRTLLM",
+        layerwise_kv_cache_quant_algos={"model.layers.0.self_attn": "NVFP4"},
+    )
+    cache = KvCacheConfig(
+        dtype="auto", tokens_per_block=64, use_kv_cache_manager_v2=True, host_cache_size=8 << 20
+    )
+    args = SimpleNamespace(
+        kv_cache_config=cache,
+        max_beam_width=1,
+        speculative_config=None,
+        sleep_config=None,
+        kv_connector_config=None,
+        kv_cache_compression_config=None,
+        cache_transceiver_config=None,
+        enable_locality_domains=False,
+    )
+    assert _resolve_layerwise_kv_cache(model_config, args) is model_config
+    args.kv_cache_config = cache.model_copy(
+        update={"disk_cache_size": 8 << 20, "disk_cache_path": "/tmp"}
+    )
+    with pytest.raises(UnsupportedError, match="disk/remote"):
+        _resolve_layerwise_kv_cache(model_config, args)
 
 
 def _attention(index, quant):
