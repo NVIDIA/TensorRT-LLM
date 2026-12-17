@@ -8395,10 +8395,11 @@ class DirectPeerCopyConfig(StrictBaseModel):
         description=
         "The maximum number of CTAs that the SM kernel of a transfer agent "
         "uses at a time. Each rank has one transfer agent. "
-        "Each CTA usually occupies one SM. On GB200/GB300, 8 CTAs write about "
-        "400 GB/s and slow a concurrent GEMM by about 3%. More CTAs give more "
-        "bandwidth (about 700 GB/s with 32 CTAs) and slow the GEMM more (up "
-        "to about 14% with 32 CTAs). copy_method 'copy_engine' ignores it.")
+        "Each CTA usually occupies one SM. On GB300, 8 CTAs write about 380 "
+        "GB/s alone. Beside a large GEMM, they write about 120 GB/s and slow "
+        "the GEMM by about 3%. More CTAs give more bandwidth (about 700 GB/s "
+        "with 32 CTAs) and slow the GEMM more (up to about 14% with 32 CTAs). "
+        "copy_method 'copy_engine' ignores it.")
 
     idle_unmap_timeout_s: NonNegativeFloat = Field(
         default=300.0,
