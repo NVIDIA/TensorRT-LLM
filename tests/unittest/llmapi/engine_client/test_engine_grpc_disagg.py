@@ -1210,7 +1210,10 @@ def test_r4_retry_scope_cancel_d_reject_release_handoffs_and_metrics_dedup() -> 
                 r_err.result(timeout=5.0)
             assert exc_row.value.code == _C.ERROR_CODE_INTERNAL
 
-            # 5. D SubmitAck rejection notifies handoff release callback & P explicit release works.
+            # 5. Rejections:
+            #    - P ALREADY_EXISTS SubmitAck rejection must NEVER call ReleaseHandoffs;
+            #    - D HANDOFF_INVALID SubmitAck rejection must NEVER fire on_release_handoff;
+            #    - D OVERLOADED SubmitAck rejection notifies callback & P explicit release works.
             p_state.context_mode = "context_done"
             p_ok = p_proxy.submit(
                 GenerationRequest(
@@ -1227,7 +1230,39 @@ def test_r4_retry_scope_cancel_d_reject_release_handoffs_and_metrics_dedup() -> 
             p_dp = p_ok.outputs[0].disaggregated_params
             assert p_dp is not None
 
+            p_state.reject_submit_code = _C.ERROR_CODE_ALREADY_EXISTS
+            r_p_dup = p_proxy.submit(
+                GenerationRequest(
+                    prompt_token_ids=[10, 11],
+                    sampling_params=sp,
+                    disaggregated_params=DisaggregatedParams(
+                        request_type="context_only",
+                        disagg_request_id=8820,
+                        schedule_style=DisaggScheduleStyle.CONTEXT_FIRST,
+                    ),
+                )
+            )
+            with pytest.raises(EngineRequestError) as exc_p_dup:
+                r_p_dup.result(timeout=5.0)
+            assert exc_p_dup.value.code == _C.ERROR_CODE_ALREADY_EXISTS
+            p_state.reject_submit_code = None
+            time.sleep(0.05)
+            assert ("ctx-r4", 8820) not in p_state.released
+
             d_state.slow_delay_s = 0.0
+            d_state.reject_submit_code = _C.ERROR_CODE_HANDOFF_INVALID
+            r_d_bad = d_proxy.submit(
+                GenerationRequest(
+                    prompt_token_ids=[10, 11],
+                    sampling_params=sp,
+                    disaggregated_params=dataclasses.replace(p_dp, request_type="generation_only"),
+                )
+            )
+            with pytest.raises(EngineRequestError) as exc_d_bad:
+                r_d_bad.result(timeout=5.0)
+            assert exc_d_bad.value.code == _C.ERROR_CODE_HANDOFF_INVALID
+            assert ("ctx-r4", 8820) not in d_released_callbacks
+
             d_state.reject_submit_code = _C.ERROR_CODE_OVERLOADED
             r_d_rej = d_proxy.submit(
                 GenerationRequest(
@@ -1281,13 +1316,16 @@ def test_r4_retry_scope_cancel_d_reject_release_handoffs_and_metrics_dedup() -> 
             ttl_proxy.shutdown()
 
 
-def _make_kv_stored_event(event_id: int, block_hash: int) -> pb.stats_pb2.KvEvent:
+def _make_kv_stored_event(
+    event_id: int, block_hash: int, *, hash_algo: str | None = "sha256"
+) -> pb.stats_pb2.KvEvent:
     ev = pb.stats_pb2.KvEvent(
         event_id=event_id,
         window_size=0,
         kind=pb.stats_pb2.KV_EVENT_KIND_STORED,
-        hash_algo="sha256",
     )
+    if hash_algo is not None:
+        ev.hash_algo = hash_algo
     blk = ev.stored.blocks.add(block_hash=block_hash, cache_level=0, priority=1)
     blk.tokens.add(token_id=10, token_extra_id=0)
     return ev
@@ -1328,7 +1366,7 @@ def test_c4_transceiver_state_and_c5_kv_events_push_pull_recovery() -> None:
                 ),
                 pb.stats_pb2.KvEventBatch(
                     truncated=True,
-                    events=[_make_kv_stored_event(10, 2001)],
+                    events=[_make_kv_stored_event(10, 2001, hash_algo=None)],
                 ),
             ],
         ],
@@ -1412,6 +1450,22 @@ def test_c4_transceiver_state_and_c5_kv_events_push_pull_recovery() -> None:
             )
             state.update_with_events(collected)
             assert 2001 in state._block_table("sha256")
+
+            # Bounded buffer invariant holds even across repeated cursor gaps.
+            launcher._kv_events_max_buffered = 3
+            for eid in (20, 25, 30, 35, 40):
+                launcher._ingest_kv_event_batch(
+                    pb.stats_pb2.KvEventBatch(
+                        events=[_make_kv_stored_event(eid, 9000 + eid, hash_algo=None)]
+                    )
+                )
+            assert len(launcher._kv_events_buf_obj()) <= 3
+            gap_drained = launcher.get_kv_events(timeout=0.0)
+            assert any(
+                cast("dict[str, object]", ev["data"])["type"] == "all_cleared"
+                and ev.get("truncated") is True
+                for ev in gap_drained
+            )
 
             # C5 Pull: GetKvEvents deduplicates overlapping event_id=1 and works via aget_kv_events(0).
             pull_1 = pull_proxy.get_kv_events(timeout=0.0)
@@ -1687,7 +1741,7 @@ def test_llm_remote_context_only_preserves_sampling_max_tokens(
         monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", p_eng.endpoint)
         monkeypatch.setenv("TLLM_ENGINE_READY_TIMEOUT", "10")
         monkeypatch.setenv("TLLM_ENGINE_CONTROL_TIMEOUT", "3")
-        monkeypatch.setenv("TLLM_DISAGG_ROLE", "context")
+        monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
         tok = _SimpleTokenizer()
         llm = LLM(model=str(model_dir), tokenizer=tok)
         try:

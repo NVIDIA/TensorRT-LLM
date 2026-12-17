@@ -60,11 +60,13 @@ from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
 from tensorrt_llm.llmapi.engine_client.grpc.capabilities import (
     CapabilityCache,
     LocalTokenizerFingerprint,
+    validate_disagg_integrity,
     validate_reconnect_compatibility,
     validate_server_role,
 )
 from tensorrt_llm.llmapi.engine_client.grpc.control import (
     ControlClient,
+    DisaggLoadSnapshot,
     iteration_stats_proto_to_native,
     kv_event_proto_to_native,
     load_info_proto_to_iteration_stat,
@@ -222,6 +224,32 @@ _DEFAULT_MAX_QUEUED_RESPONSES = 16384
 _PENDING_STATS_MAXLEN = 1024
 _DEFAULT_KV_EVENTS_MAXLEN = 4096
 _MAX_KV_EVENTS_MAXLEN = 65536
+_MAX_PENDING_HANDOFF_RELEASES = 4096
+_HANDOFF_RELEASE_BATCH_SIZE = 256
+_NO_RELEASE_GEN_ERROR_CODES = frozenset(
+    {
+        int(pb.common_pb2.ERROR_CODE_HANDOFF_INVALID),
+        int(pb.common_pb2.ERROR_CODE_ALREADY_EXISTS),
+    }
+)
+
+
+def _is_eligible_for_handoff_release(phase: int, accepted: bool) -> bool:
+    """Return whether a request in ``phase`` owns a handoff eligible for best-effort release."""
+    if phase == int(pb.common_pb2.PHASE_CONTEXT_ONLY):
+        return accepted
+    return phase == int(pb.common_pb2.PHASE_GENERATION_ONLY)
+
+
+def _make_kv_events_reset_marker(event_id: int | None) -> dict[str, object]:
+    return {
+        "event_id": event_id or 0,
+        "window_size": 0,
+        "data": {"type": "all_cleared"},
+        "truncated": True,
+    }
+
+
 _UINT64_MAX = (1 << 64) - 1
 _TERMINAL_NON_HANDOFF_FINISHES = frozenset(
     {
@@ -619,6 +647,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
     _verified_caps_snapshot: pb.capabilities_pb2.Capabilities | None = None
     _on_release_handoff: Callable[[str, int], None] | None = None
     _kv_events_task: asyncio.Task[None] | None = None
+    _release_drainer_task: asyncio.Task[None] | None = None
     _kv_events_last_id: int | None = None
     _kv_events_buf_overflowed: bool = False
     _kv_events_push_fallback_pull: bool = False
@@ -703,7 +732,9 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         self._health_task: asyncio.Task[None] | None = None
         self._kv_events_task: asyncio.Task[None] | None = None
         self._ack_tasks: set[asyncio.Task[None]] = set()
-        self._release_tasks: set[asyncio.Task[None]] = set()
+        self._release_drainer_task: asyncio.Task[None] | None = None
+        self._pending_release_keys: deque[tuple[str, int]] = deque()
+        self._pending_release_keys_set: set[tuple[str, int]] = set()
         self._results: dict[int, GenerationResult] = {}
         self._results_lock = threading.Lock()
         self._client_id_lock = threading.Lock()
@@ -712,6 +743,9 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         self._client_session_gen: dict[int, int] = {}
         self._client_phase: dict[int, int] = {}
         self._client_handoff_key: dict[int, tuple[str, int]] = {}
+        self._client_accepted: set[int] = set()
+        self._client_cancel_requested: set[int] = set()
+        self._client_streams: dict[int, RequestStream] = {}
         self._stop_entries_by_client: dict[
             int, tuple[list[tuple[int | str, tuple[int, ...]]], set[int]]
         ] = {}
@@ -732,7 +766,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         self._capabilities = CapabilityCache()
         self._verified_caps_snapshot: pb.capabilities_pb2.Capabilities | None = None
         self._last_iter_seen_by_rank: dict[int | None, int] = {}
-        self._last_load_stat_key: tuple[int, int, int, int, tuple[int, ...]] | None = None
+        self._last_load_stat_key: tuple[int, int, int, int, DisaggLoadSnapshot | None] | None = None
         self._pending_stats_deque: deque[dict[str, object]] = deque()
         self._kv_events_lock = threading.Lock()
         self._kv_events_buf: deque[dict[str, object]] = deque()
@@ -884,12 +918,37 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             self._client_handoff_key = keys
         return keys
 
-    def _release_task_set(self) -> set[asyncio.Task[None]]:
-        tasks = self.__dict__.get("_release_tasks")
-        if not isinstance(tasks, set):
-            tasks = set()
-            self._release_tasks = tasks
-        return tasks
+    def _client_accepted_set(self) -> set[int]:
+        accepted = self.__dict__.get("_client_accepted")
+        if not isinstance(accepted, set):
+            accepted = set()
+            self._client_accepted = accepted
+        return accepted
+
+    def _client_cancel_requested_set(self) -> set[int]:
+        cancelled = self.__dict__.get("_client_cancel_requested")
+        if not isinstance(cancelled, set):
+            cancelled = set()
+            self._client_cancel_requested = cancelled
+        return cancelled
+
+    def _client_streams_map(self) -> dict[int, RequestStream]:
+        streams = self.__dict__.get("_client_streams")
+        if not isinstance(streams, dict):
+            streams = {}
+            self._client_streams = streams
+        return streams
+
+    def _pending_release_state(self) -> tuple[deque[tuple[str, int]], set[tuple[str, int]]]:
+        q = self.__dict__.get("_pending_release_keys")
+        if not isinstance(q, deque):
+            q = deque()
+            self._pending_release_keys = q
+        s = self.__dict__.get("_pending_release_keys_set")
+        if not isinstance(s, set):
+            s = set()
+            self._pending_release_keys_set = s
+        return q, s
 
     def _kv_events_lock_obj(self) -> threading.Lock:
         lock = self.__dict__.get("_kv_events_lock")
@@ -1061,6 +1120,8 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 raise EngineStartupError("Engine session closed during tokenizer verification")
             if self._server_role is not None:
                 validate_server_role(self._capabilities, self._server_role)
+            elif self._capabilities.supports_disagg:
+                validate_disagg_integrity(self._capabilities)
             self._snapshot_verified_caps()
         except BaseException:
             if self._session is not None:
@@ -1222,10 +1283,11 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         if fetched_caps is not None and self._cap_notice_gen == cap_gen_before:
             self._capabilities.update(fetched_caps)
         await self._verify_session_tokenizer()
-        if self._closing:
+        if self._closing or self._engine_is_lost():
             return
         self._snapshot_verified_caps()
         self._build_request_mapper()
+        self._kv_events_push_fallback_pull = False
         self._maybe_start_kv_events_task(restart=True)
 
     def _on_session_notice(self, notice: ProtoMessage) -> None:
@@ -1259,8 +1321,19 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                     log_detail=f"CAPABILITIES_CHANGED compatibility check failed: {exc}",
                 )
                 return
+            prev_kv_mode = (
+                int(self._verified_caps_snapshot.kv.events.mode)
+                if (
+                    self._verified_caps_snapshot is not None
+                    and self._verified_caps_snapshot.HasField("kv")
+                    and self._verified_caps_snapshot.kv.HasField("events")
+                )
+                else None
+            )
             self._snapshot_verified_caps()
             self._build_request_mapper()
+            if prev_kv_mode != self._capabilities.kv_events_mode:
+                self._kv_events_push_fallback_pull = False
             self._maybe_start_kv_events_task()
 
     def _clear_client_state_locked(self, client_id: int) -> tuple[int, int] | None:
@@ -1270,6 +1343,9 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         session_gen = self._client_session_gen.pop(client_id, None)
         self._client_phase_map().pop(client_id, None)
         self._client_handoff_key_map().pop(client_id, None)
+        self._client_accepted_set().discard(client_id)
+        self._client_cancel_requested_set().discard(client_id)
+        self._client_streams_map().pop(client_id, None)
         if handle is not None:
             if self._handle_to_client.get(handle) == client_id:
                 self._handle_to_client.pop(handle, None)
@@ -1307,13 +1383,26 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 return False
             pending = list(self._results.items())
             phase_map = self._client_phase_map()
+            ho_map = self._client_handoff_key_map()
+            accepted_set = self._client_accepted_set()
             pending_phases = dict(phase_map)
+            pending_handoffs = [
+                ho_key
+                for cid, ho_key in ho_map.items()
+                if _is_eligible_for_handoff_release(
+                    phase_map.get(cid, int(pb.common_pb2.PHASE_AGGREGATED)),
+                    cid in accepted_set,
+                )
+            ]
             self._results.clear()
             self._client_to_handle.clear()
             self._handle_to_client.clear()
             self._client_session_gen.clear()
             phase_map.clear()
-            self._client_handoff_key_map().clear()
+            ho_map.clear()
+            accepted_set.clear()
+            self._client_cancel_requested_set().clear()
+            self._client_streams_map().clear()
             self._stop_entries_by_client.clear()
             self._frag_states.clear()
             self._wire_decode_logged_handles.clear()
@@ -1365,6 +1454,9 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                     )
         finally:
             self._results_lock.release()
+
+        for ho_key in pending_handoffs:
+            self._schedule_handoff_release(ho_key)
 
         for ev_loop, queues in async_queues_by_loop.items():
             try:
@@ -1434,6 +1526,13 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             kv_task = self._kv_events_task
             if kv_task is not None and not kv_task.done() and kv_task is not asyncio.current_task():
                 kv_task.cancel()
+            rel_task = self._release_drainer_task
+            if (
+                rel_task is not None
+                and not rel_task.done()
+                and rel_task is not asyncio.current_task()
+            ):
+                rel_task.cancel()
             session = self._session
             if session is not None and not self._closing and self._engine_lost_close_task is None:
                 close_task = loop.create_task(session.close(cancel_inflight=True))
@@ -1478,6 +1577,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         logger.error(f"GenerationExecutorGrpcProxy lost engine {self.endpoint}: {detail}")
         self._healthy = False
         self._verified_ready = False
+        self._kv_events_wake_obj().set()
         self._set_fatal_error(RuntimeError(reason))
         self._stop_background_after_engine_lost()
         if callback is not None:
@@ -1784,11 +1884,14 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                     req_phase = self._client_phase_map().get(
                         client_id, int(pb.common_pb2.PHASE_AGGREGATED)
                     )
+                    was_accepted = client_id in self._client_accepted_set()
                     ho_key = self._client_handoff_key_map().get(client_id)
                     cleared = self._clear_client_state_locked(client_id)
                     if cleared is not None:
                         overflow_handles_to_abort.append(cleared)
-                    if ho_key is not None:
+                    if ho_key is not None and _is_eligible_for_handoff_release(
+                        req_phase, was_accepted
+                    ):
                         handoffs_to_release.append(ho_key)
                     overflow_err = ErrorResponse(
                         client_id,
@@ -2010,6 +2113,23 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         stripped.extra = cleaned_extra
         return stripped
 
+    def _decode_inline_row(
+        self,
+        row: wire_codec.FrameRow,
+        frame_seq: int,
+        row_errors: list[tuple[int, Exception]],
+    ) -> list[ZmqStepResponse]:
+        decoded_batch = _decode_frame_rows(
+            [row],
+            frame_seq,
+            unlink_shm=False,
+            failed_handles_out=row_errors,
+        )
+        for step_rsp in decoded_batch:
+            if not step_rsp.has_error():
+                self._reassemble_step_fragments(step_rsp)
+        return decoded_batch
+
     def _decode_context_row(
         self,
         row: wire_codec.FrameRow,
@@ -2027,18 +2147,12 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             prefer_torch=True,
         )
         stripped_row = self._strip_row_extra_handoff(row, parsed_extra)
-        decoded_batch = _decode_frame_rows(
-            [stripped_row],
-            frame_seq,
-            unlink_shm=False,
-            failed_handles_out=row_errors,
-        )
+        decoded_batch = self._decode_inline_row(stripped_row, frame_seq, row_errors)
         sp = getattr(gen_res, "sampling_params", None)
         length_reason = _get_finish_reason_map()[int(pb.common_pb2.FINISH_REASON_LENGTH)]
         for step_rsp in decoded_batch:
             if step_rsp.has_error():
                 continue
-            self._reassemble_step_fragments(step_rsp)
             res = step_rsp.result
             if not isinstance(res, ZmqStepResult):
                 continue
@@ -2067,11 +2181,18 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         with self._results_lock:
             results_snapshot = dict(self._results)
             client_phases = dict(self._client_phase_map())
-            client_handoff_keys = dict(self._client_handoff_key_map())
+            ho_map = self._client_handoff_key_map()
+            accepted_set = self._client_accepted_set()
+            streams_map = self._client_streams_map()
             for row in rows:
                 client_id = self._handle_to_client.get(int(row.handle))
                 if client_id is None or client_id not in self._results:
                     continue
+                # Locally synthesized unsent cancels mark stream.done=True before invoking
+                # frame_sink; real engine rows arrive while stream.done is still False.
+                stream = streams_map.get(client_id)
+                if stream is None or not (stream.cancelled_by_client and stream.done):
+                    accepted_set.add(client_id)
                 client_row_flags[client_id] = client_row_flags.get(client_id, 0) | int(
                     row.row_flags
                 )
@@ -2082,6 +2203,8 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                     row = remapped
                 row = self._resolve_stop_sequence_row(row, stop_meta)
                 remapped_rows.append(row)
+            client_accepted = set(accepted_set)
+            client_handoff_keys = dict(ho_map)
 
         if not remapped_rows:
             if fatal_row is not None:
@@ -2095,39 +2218,44 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         failed_cids: set[int] = set()
         step_rsps: list[ZmqStepResponse] = []
         handoffs_to_release: list[tuple[str, int]] = []
+        released_cids: set[int] = set()
         for row in remapped_rows:
             cid = int(row.handle)
             if cid in failed_cids:
                 continue
             req_phase = client_phases.get(cid, int(pb.common_pb2.PHASE_AGGREGATED))
             finish_code = int(row.finish)
+            is_context_only = req_phase == int(pb.common_pb2.PHASE_CONTEXT_ONLY)
+            is_context_done = finish_code == int(pb.common_pb2.FINISH_REASON_CONTEXT_DONE)
             try:
                 gen_res = results_snapshot.get(cid)
                 self._validate_frame_row_bounds(row, gen_res)
                 self._validate_inline_row_extra(row.extra)
 
                 if finish_code in _TERMINAL_NON_HANDOFF_FINISHES:
-                    ho_key = client_handoff_keys.get(cid)
-                    if ho_key is not None:
-                        handoffs_to_release.append(ho_key)
-                    stripped = self._strip_row_extra_handoff(row, row.parsed_extra())
-                    decoded_batch = _decode_frame_rows(
-                        [stripped],
-                        frame_seq,
-                        unlink_shm=False,
-                        failed_handles_out=row_errors,
+                    parsed_extra = row.parsed_extra()
+                    row_err_code = (
+                        int(parsed_extra.error.code)
+                        if (parsed_extra is not None and parsed_extra.HasField("error"))
+                        else None
                     )
-                    for step_rsp in decoded_batch:
-                        if not step_rsp.has_error():
-                            self._reassemble_step_fragments(step_rsp)
-                    step_rsps.extend(decoded_batch)
-                elif finish_code == int(pb.common_pb2.FINISH_REASON_CONTEXT_DONE) or (
-                    req_phase == int(pb.common_pb2.PHASE_CONTEXT_ONLY)
-                    and finish_code in _EARLY_STOP_FINISHES
-                ):
-                    if finish_code == int(
-                        pb.common_pb2.FINISH_REASON_CONTEXT_DONE
-                    ) and req_phase != int(pb.common_pb2.PHASE_CONTEXT_ONLY):
+                    skip_gen_release = (
+                        req_phase == int(pb.common_pb2.PHASE_GENERATION_ONLY)
+                        and row_err_code in _NO_RELEASE_GEN_ERROR_CODES
+                    )
+                    ho_key = client_handoff_keys.get(cid)
+                    if (
+                        ho_key is not None
+                        and cid not in released_cids
+                        and not skip_gen_release
+                        and _is_eligible_for_handoff_release(req_phase, cid in client_accepted)
+                    ):
+                        released_cids.add(cid)
+                        handoffs_to_release.append(ho_key)
+                    stripped = self._strip_row_extra_handoff(row, parsed_extra)
+                    step_rsps.extend(self._decode_inline_row(stripped, frame_seq, row_errors))
+                elif is_context_done or (is_context_only and finish_code in _EARLY_STOP_FINISHES):
+                    if is_context_done and not is_context_only:
                         raise EngineProtocolError(
                             "Received FINISH_REASON_CONTEXT_DONE for non-context-only request"
                         )
@@ -2138,16 +2266,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                         raise EngineProtocolError(
                             f"Unexpected RowExtra.handoff on finish={finish_code} row"
                         )
-                    decoded_batch = _decode_frame_rows(
-                        [row],
-                        frame_seq,
-                        unlink_shm=False,
-                        failed_handles_out=row_errors,
-                    )
-                    for step_rsp in decoded_batch:
-                        if not step_rsp.has_error():
-                            self._reassemble_step_fragments(step_rsp)
-                    step_rsps.extend(decoded_batch)
+                    step_rsps.extend(self._decode_inline_row(row, frame_seq, row_errors))
             except (
                 OSError,
                 ValueError,
@@ -2162,7 +2281,12 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 failed_cids.add(cid)
                 row_errors.append((cid, decode_exc))
                 ho_key = client_handoff_keys.get(cid)
-                if ho_key is not None:
+                if (
+                    ho_key is not None
+                    and cid not in released_cids
+                    and _is_eligible_for_handoff_release(req_phase, cid in client_accepted)
+                ):
+                    released_cids.add(cid)
                     handoffs_to_release.append(ho_key)
                 # The request fails here; no later row will clean up its fragment state.
                 self._drop_frag_states(cid)
@@ -2327,8 +2451,21 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             fatal = isinstance(exc, EngineRequestError) and exc.engine_fatal
             with self._results_lock:
                 still_pending = client_id in self._results
-                ho_key = self._client_handoff_key_map().get(client_id)
-            if ho_key is not None:
+                req_phase = self._client_phase_map().get(
+                    client_id, int(pb.common_pb2.PHASE_AGGREGATED)
+                )
+                ho_key = self._client_handoff_key_map().pop(client_id, None)
+            # Never release a context_only handoff whose SubmitAck was rejected (it may belong
+            # to another active request on ALREADY_EXISTS); for generation_only, skip release on
+            # invalid/duplicate handoff rejections so forged requests cannot evict a victim handoff.
+            skip_gen_release = (
+                isinstance(exc, EngineRequestError) and int(exc.code) in _NO_RELEASE_GEN_ERROR_CODES
+            )
+            if (
+                ho_key is not None
+                and req_phase == int(pb.common_pb2.PHASE_GENERATION_ONLY)
+                and not skip_gen_release
+            ):
                 self._schedule_handoff_release(ho_key)
             if still_pending and not (self._engine_dead or self._fatal_error is not None):
                 error: EngineRequestError
@@ -2355,6 +2492,20 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                     PUBLIC_ENGINE_FATAL_MESSAGE,
                     log_detail=f"Engine rejected request {client_id} with engine_fatal: {exc}",
                 )
+            return
+
+        # Real server acceptance (exclude locally synthesized unsent cancels where
+        # cancelled_by_client and done are both True before wait_accepted resumes).
+        if stream.cancelled_by_client and stream.done:
+            return
+        deferred_ho_key: tuple[str, int] | None = None
+        with self._results_lock:
+            if client_id in self._results:
+                self._client_accepted_set().add(client_id)
+                if client_id in self._client_cancel_requested_set():
+                    deferred_ho_key = self._client_handoff_key_map().pop(client_id, None)
+        if deferred_ho_key is not None:
+            self._schedule_handoff_release(deferred_ho_key)
 
     async def _async_submit(
         self,
@@ -2526,6 +2677,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             stream = session.submit(mapped.request, validate=False)
             submitted = True
             with self._results_lock:
+                self._client_streams_map()[client_id] = stream
                 still_live = (
                     client_id in self._results
                     and not self._closing
@@ -2545,12 +2697,22 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             with self._results_lock:
                 self._client_to_handle.pop(client_id, None)
                 self._client_session_gen.pop(client_id, None)
-                self._client_phase_map().pop(client_id, None)
+                req_phase = self._client_phase_map().pop(
+                    client_id, int(pb.common_pb2.PHASE_AGGREGATED)
+                )
+                was_accepted = client_id in self._client_accepted_set()
+                self._client_accepted_set().discard(client_id)
+                self._client_cancel_requested_set().discard(client_id)
+                self._client_streams_map().pop(client_id, None)
                 ho_key = self._client_handoff_key_map().pop(client_id, None)
                 if self._handle_to_client.get(handle) == client_id:
                     self._handle_to_client.pop(handle, None)
                 self._stop_entries_by_client.pop(client_id, None)
-            if ho_key is not None and submitted:
+            if (
+                ho_key is not None
+                and submitted
+                and _is_eligible_for_handoff_release(req_phase, was_accepted)
+            ):
                 self._schedule_handoff_release(ho_key)
             if submitted:
                 if self._session_gen == session_gen:
@@ -2627,7 +2789,19 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 timeout=max(self._control_timeout, 5.0),
             )
         except BaseException:
-            orphaned = self._pop_result_mapping(client_id)
+            with self._results_lock:
+                req_phase = self._client_phase_map().get(
+                    client_id, int(pb.common_pb2.PHASE_AGGREGATED)
+                )
+                was_accepted = client_id in self._client_accepted_set()
+                ho_key = self._client_handoff_key_map().get(client_id)
+                orphaned = self._clear_client_state_locked(client_id)
+            if (
+                orphaned is not None
+                and ho_key is not None
+                and _is_eligible_for_handoff_release(req_phase, was_accepted)
+            ):
+                self._schedule_handoff_release(ho_key)
             if orphaned is not None:
                 orphaned_handle, orphaned_gen = orphaned
                 loop = self._loop
@@ -2657,11 +2831,19 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
 
     def abort_request(self, request_id: int) -> None:
         """Send a CancelBatch for ``request_id`` with stop-string or disconnect reason."""
+        ho_key: tuple[str, int] | None = None
         with self._results_lock:
             result = self._results.get(request_id)
             handle = self._client_to_handle.get(request_id)
             session_gen = self._client_session_gen.get(request_id)
-            ho_key = self._client_handoff_key_map().get(request_id)
+            req_phase = self._client_phase_map().get(
+                request_id, int(pb.common_pb2.PHASE_AGGREGATED)
+            )
+            was_accepted = request_id in self._client_accepted_set()
+            if _is_eligible_for_handoff_release(req_phase, was_accepted):
+                ho_key = self._client_handoff_key_map().pop(request_id, None)
+            elif request_id in self._client_handoff_key_map():
+                self._client_cancel_requested_set().add(request_id)
         if ho_key is not None:
             self._schedule_handoff_release(ho_key)
         if handle is None:
@@ -2680,6 +2862,31 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         except RuntimeError:
             pass
 
+    async def _drain_handoff_releases(self) -> None:
+        """Drain deduplicated pending handoff keys in bounded batches via ``ReleaseHandoffs``."""
+        pending_q, pending_set = self._pending_release_state()
+        while pending_q and not self._closing and not self._engine_is_lost():
+            control = self._control
+            if control is None:
+                pending_q.clear()
+                pending_set.clear()
+                return
+            batch: list[tuple[str, int]] = []
+            while pending_q and len(batch) < _HANDOFF_RELEASE_BATCH_SIZE:
+                item = pending_q.popleft()
+                pending_set.discard(item)
+                batch.append(item)
+            if not batch:
+                continue
+            try:
+                await control.release_handoffs(batch, timeout=self._control_timeout)
+            except (grpc.aio.AioRpcError, ValueError, TypeError, RuntimeError) as exc:
+                logger.debug(
+                    "Best-effort ReleaseHandoffs batch (%d item(s)) failed (ignored): %r",
+                    len(batch),
+                    exc,
+                )
+
     def _schedule_handoff_release(self, handoff_key: tuple[str, int]) -> None:
         """Trigger best-effort ``ReleaseHandoffs`` or registered callback for ``handoff_key``."""
         ctx_instance_id, disagg_request_id = handoff_key
@@ -2694,42 +2901,40 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             or not ctx_instance_id
             or ctx_instance_id != self._capabilities.disagg_instance_id
             or self._closing
+            or self._engine_is_lost()
         ):
             return
         loop = self._loop
         if loop is None or loop.is_closed():
             return
 
-        async def _run_release() -> None:
-            control = self._control
-            if control is None or self._closing:
+        def _enqueue() -> None:
+            if self._closing or self._engine_is_lost() or self._control is None:
                 return
-            try:
-                await control.release_handoffs(
-                    [(ctx_instance_id, disagg_request_id)],
-                    timeout=self._control_timeout,
-                )
-            except (grpc.aio.AioRpcError, ValueError, TypeError, RuntimeError) as exc:
+            pending_q, pending_set = self._pending_release_state()
+            if handoff_key in pending_set:
+                return
+            if len(pending_q) >= _MAX_PENDING_HANDOFF_RELEASES:
                 logger.debug(
-                    f"Best-effort ReleaseHandoffs for ({ctx_instance_id!r}, {disagg_request_id}) "
-                    f"failed (ignored): {exc!r}"
+                    "ReleaseHandoffs queue full (%d); relying on engine TTL for (%r, %d)",
+                    _MAX_PENDING_HANDOFF_RELEASES,
+                    ctx_instance_id,
+                    disagg_request_id,
                 )
-
-        def _spawn() -> None:
-            if self._closing or self._control is None:
                 return
-            task = asyncio.create_task(
-                _run_release(), name=f"grpc-proxy-release-{disagg_request_id}"
-            )
-            release_tasks = self._release_task_set()
-            release_tasks.add(task)
-            task.add_done_callback(release_tasks.discard)
+            pending_q.append(handoff_key)
+            pending_set.add(handoff_key)
+            drainer = self._release_drainer_task
+            if drainer is None or drainer.done():
+                self._release_drainer_task = asyncio.create_task(
+                    self._drain_handoff_releases(), name="grpc-proxy-release-drainer"
+                )
 
         if self._thread is not None and threading.current_thread() is self._thread:
-            _spawn()
+            _enqueue()
         else:
             try:
-                loop.call_soon_threadsafe(_spawn)
+                loop.call_soon_threadsafe(_enqueue)
             except RuntimeError:
                 pass
 
@@ -2863,30 +3068,12 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 return []
             load = cast("_LoadInfoProto", raw_load)
             disagg = parse_disagg_load_info(raw_load)
-            disagg_key: tuple[int, ...] = (
-                (
-                    disagg.accepted_aggregated,
-                    disagg.accepted_context_only,
-                    disagg.accepted_generation_only,
-                    disagg.context_done_emitted,
-                    disagg.active_handoffs,
-                    disagg.expired_handoffs,
-                    disagg.released_handoffs,
-                    disagg.released_undelivered_handoffs,
-                    disagg.pending_cancelled_handoffs,
-                    disagg.consumed_handoffs,
-                    disagg.failed_handoffs,
-                    disagg.gen_watchdog_fired,
-                )
-                if disagg is not None
-                else ()
-            )
             key = (
                 int(load.running_requests),
                 int(load.queued_requests),
                 int(load.kv_blocks_used),
                 int(load.kv_blocks_total),
-                disagg_key,
+                disagg,
             )
             is_idle = (
                 key[0] == 0 and key[1] == 0 and (disagg is None or disagg.active_handoffs == 0)
@@ -3008,13 +3195,11 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
 
     def _kv_events_uses_push(self) -> bool:
         mode = self._capabilities.kv_events_mode
-        return (
-            self._is_launcher
-            and not self._kv_events_push_fallback_pull
-            and mode
-            in (
-                int(pb.capabilities_pb2.KV_EVENTS_MODE_PUSH),
-                int(pb.capabilities_pb2.KV_EVENTS_MODE_BOTH),
+        return self._is_launcher and (
+            mode == int(pb.capabilities_pb2.KV_EVENTS_MODE_PUSH)
+            or (
+                mode == int(pb.capabilities_pb2.KV_EVENTS_MODE_BOTH)
+                and not self._kv_events_push_fallback_pull
             )
         )
 
@@ -3047,31 +3232,48 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         )
 
     def _ingest_kv_event_batch(self, batch: pb.stats_pb2.KvEventBatch) -> int:
+        max_buf = self._kv_events_max_buffered
+        caps = self._capabilities.capabilities
+        default_hash_algo = (
+            str(caps.kv.hash_algo) if (caps.HasField("kv") and caps.kv.hash_algo) else None
+        )
+        raw_events = list(batch.events)
+        truncated = bool(batch.truncated)
+        if len(raw_events) > max_buf:
+            truncated = True
+            raw_events = raw_events[-max_buf:]
+        converted_events: list[tuple[int, dict[str, object] | None]] = [
+            (
+                int(raw_ev.event_id),
+                kv_event_proto_to_native(raw_ev, default_hash_algo=default_hash_algo),
+            )
+            for raw_ev in raw_events
+        ]
+
         added = 0
         buf = self._kv_events_buf_obj()
+
+        def _append_bounded(entry: dict[str, object]) -> None:
+            while len(buf) >= max_buf:
+                buf.popleft()
+                self._kv_events_buf_overflowed = True
+            buf.append(entry)
+
         with self._kv_events_lock_obj():
             reset_emitted = False
-            if batch.truncated:
+            if truncated:
                 logger.warning(
                     "Remote engine KV event buffer overflowed (truncated=true); "
                     "emitting all_cleared reset marker"
                 )
                 buf.clear()
                 self._kv_events_buf_overflowed = False
-                buf.append(
-                    {
-                        "event_id": self._kv_events_last_id or 0,
-                        "window_size": 0,
-                        "data": {"type": "all_cleared"},
-                        "truncated": True,
-                    }
-                )
+                _append_bounded(_make_kv_events_reset_marker(self._kv_events_last_id))
                 self._kv_events_last_id = None
                 added += 1
                 reset_emitted = True
-            for raw_ev in batch.events:
-                eid = int(raw_ev.event_id)
-                if not batch.truncated and self._kv_events_last_id is not None:
+            for eid, native_ev in converted_events:
+                if not truncated and self._kv_events_last_id is not None:
                     if eid <= self._kv_events_last_id:
                         continue
                     if not reset_emitted and eid > self._kv_events_last_id + 1:
@@ -3081,24 +3283,13 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                             self._kv_events_last_id,
                             eid,
                         )
-                        buf.append(
-                            {
-                                "event_id": self._kv_events_last_id,
-                                "window_size": 0,
-                                "data": {"type": "all_cleared"},
-                                "truncated": True,
-                            }
-                        )
+                        _append_bounded(_make_kv_events_reset_marker(self._kv_events_last_id))
                         added += 1
                         reset_emitted = True
-                native_ev = kv_event_proto_to_native(raw_ev)
                 self._kv_events_last_id = eid
                 if native_ev is None:
                     continue
-                if len(buf) >= self._kv_events_max_buffered:
-                    buf.popleft()
-                    self._kv_events_buf_overflowed = True
-                buf.append(native_ev)
+                _append_bounded(native_ev)
                 added += 1
             if added > 0:
                 self._kv_events_wake_obj().set()
@@ -3110,14 +3301,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             out: list[dict[str, object]] = []
             if self._kv_events_buf_overflowed:
                 self._kv_events_buf_overflowed = False
-                out.append(
-                    {
-                        "event_id": self._kv_events_last_id or 0,
-                        "window_size": 0,
-                        "data": {"type": "all_cleared"},
-                        "truncated": True,
-                    }
-                )
+                out.append(_make_kv_events_reset_marker(self._kv_events_last_id))
             while buf:
                 out.append(buf.popleft())
             self._kv_events_wake_obj().clear()
@@ -3134,10 +3318,10 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             stream = None
             try:
                 stream = control.subscribe_kv_events(from_event_id=cursor, timeout=None)
-                backoff = 0.05
                 async for batch in stream:
                     if self._closing or self._engine_is_lost():
                         return
+                    backoff = 0.05
                     self._ingest_kv_event_batch(batch)
             except asyncio.CancelledError:
                 if stream is not None:
@@ -3178,7 +3362,10 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         if control is None or self._closing or self._engine_is_lost():
             return self._drain_kv_events_buf()
         try:
-            batch = await control.get_kv_events(timeout=rpc_timeout)
+            batch = await control.get_kv_events(
+                max_count=self._kv_events_max_buffered,
+                timeout=rpc_timeout,
+            )
             self._ingest_kv_event_batch(batch)
         except grpc.aio.AioRpcError as exc:
             logger.debug(f"GetKvEvents RPC failed ({exc.code().name}): {exc.details()}")
@@ -3190,7 +3377,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             return []
         if self._kv_events_uses_pull():
             loop = self._loop
-            if loop is None or self._closing or loop.is_closed():
+            if loop is None or self._closing or self._engine_is_lost() or loop.is_closed():
                 return self._drain_kv_events_buf()
             if self._thread is not None and threading.current_thread() is self._thread:
                 return self._drain_kv_events_buf()
@@ -3213,7 +3400,13 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 return self._drain_kv_events_buf()
 
         drained = self._drain_kv_events_buf()
-        if drained or timeout is None or float(timeout) <= 0.0:
+        if (
+            drained
+            or self._closing
+            or self._engine_is_lost()
+            or timeout is None
+            or float(timeout) <= 0.0
+        ):
             return drained
         self._kv_events_wake_obj().wait(timeout=float(timeout))
         return self._drain_kv_events_buf()
@@ -3223,7 +3416,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             return []
         if self._kv_events_uses_pull():
             loop = self._loop
-            if loop is None or self._closing or loop.is_closed():
+            if loop is None or self._closing or self._engine_is_lost() or loop.is_closed():
                 return self._drain_kv_events_buf()
             eff_timeout = (
                 self._control_timeout
@@ -3245,7 +3438,13 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 return self._drain_kv_events_buf()
 
         drained = self._drain_kv_events_buf()
-        if drained or timeout is None or float(timeout) <= 0.0:
+        if (
+            drained
+            or self._closing
+            or self._engine_is_lost()
+            or timeout is None
+            or float(timeout) <= 0.0
+        ):
             return drained
         await asyncio.to_thread(self._kv_events_wake_obj().wait, float(timeout))
         return self._drain_kv_events_buf()
@@ -3260,12 +3459,34 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
 
     def get_disaggregated_params(self) -> dict[str, object]:
         """Synthesize ``/server_info.disaggregated_params`` from ``Capabilities.disagg.rendezvous``."""
-        if not self._capabilities.supports_disagg:
+        if (
+            not self._verified_ready
+            or self._reconnecting
+            or self._closing
+            or self._engine_is_lost()
+            or not self._capabilities.supports_disagg
+            or int(pb.common_pb2.PHASE_CONTEXT_ONLY) not in self._capabilities.disagg_phases
+            or int(pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST)
+            not in self._capabilities.disagg_schedule_styles
+        ):
             return {}
+        caps = self._capabilities.capabilities
+        disagg = caps.disagg
+        scheme = int(disagg.integrity.scheme)
+        require_mac = scheme == int(pb.capabilities_pb2.INTEGRITY_SCHEME_HMAC_SHA256)
+        valid_key_ids = (
+            frozenset(str(k) for k in disagg.integrity.key_ids if str(k).strip())
+            if require_mac
+            else None
+        )
         max_ho = self._capabilities.disagg_max_handoff_bytes or None
         return build_generation_first_server_info_params(
             self._capabilities.disagg_rendezvous_tickets,
             max_handoff_bytes=max_ho,
+            expected_instance_id=self._capabilities.disagg_instance_id,
+            expected_transfer_backend=self._capabilities.disagg_transfer_backend,
+            require_mac=require_mac,
+            valid_key_ids=valid_key_ids,
         )
 
     def get_kv_cache_capacity(self) -> dict[str, int]:
@@ -3419,6 +3640,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         self._closing = True
         self._healthy = False
         self._verified_ready = False
+        self._kv_events_wake_obj().set()
         task = self._health_task
         self._health_task = None
         if task is not None and not task.done():
@@ -3435,14 +3657,17 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 await kv_task
             except (asyncio.CancelledError, Exception):
                 pass
-        release_tasks_set = self._release_task_set()
-        release_tasks = list(release_tasks_set)
-        release_tasks_set.clear()
-        for rt in release_tasks:
-            if not rt.done():
-                rt.cancel()
-        if release_tasks:
-            await asyncio.gather(*release_tasks, return_exceptions=True)
+        rel_task = self._release_drainer_task
+        self._release_drainer_task = None
+        pending_q, pending_set = self._pending_release_state()
+        pending_q.clear()
+        pending_set.clear()
+        if rel_task is not None and not rel_task.done():
+            rel_task.cancel()
+            try:
+                await rel_task
+            except (asyncio.CancelledError, Exception):
+                pass
         session = self._session
         channel = self._channel
         try:
@@ -3508,6 +3733,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             self.doing_shutdown = True
             self._healthy = False
             self._verified_ready = False
+            self._kv_events_wake_obj().set()
 
             loop = self._loop
             thread = self._thread

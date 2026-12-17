@@ -37,6 +37,8 @@ __all__ = [
     "compute_local_tokenizer_fingerprint",
     "describe_param_domain",
     "param_domain_accepts",
+    "prompt_tail_omission_blocker",
+    "validate_disagg_integrity",
     "validate_pd_peer_pair",
     "validate_reconnect_compatibility",
     "validate_server_role",
@@ -866,57 +868,11 @@ class CapabilityCache:
             or req.disagg.prompt_tail_omitted_tokens <= 0
         ):
             return
-        c = pb.common_pb2
-        err_da = c.ERROR_CODE_UNSUPPORTED_IN_DISAGG
-        field = "disagg.prompt_tail_omitted_tokens"
-        if kv_handoff is not None and (
-            kv_handoff.HasField("remote_tail_start")
-            or int(kv_handoff.schedule_style) == c.SCHEDULE_STYLE_GENERATION_FIRST
-            or bool(kv_handoff.request_digest)
-            or int(kv_handoff.digest_version) != 0
-        ):
+        if (reason := prompt_tail_omission_blocker(req, kv_handoff)) is not None:
             _fail_validation(
-                field,
-                "prompt_tail_omitted_tokens is incompatible with remote_tail_start, "
-                "GENERATION_FIRST, or request_digest handoffs",
-                err_da,
-            )
-        if req.HasField("sampling"):
-            sp = req.sampling
-            if (
-                (sp.HasField("repetition_penalty") and sp.repetition_penalty != 1.0)
-                or (sp.HasField("presence_penalty") and sp.presence_penalty != 0.0)
-                or (sp.HasField("frequency_penalty") and sp.frequency_penalty != 0.0)
-                or (sp.HasField("no_repeat_ngram_size") and sp.no_repeat_ngram_size > 0)
-                or (sp.HasField("prompt_ignore_length") and sp.prompt_ignore_length > 0)
-            ):
-                _fail_validation(
-                    field,
-                    "prompt_tail_omitted_tokens is incompatible with prompt-dependent penalties",
-                    err_da,
-                )
-        if req.HasField("output") and req.output.HasField("prompt_logprobs"):
-            _fail_validation(
-                field,
-                "prompt_tail_omitted_tokens is incompatible with output.prompt_logprobs",
-                err_da,
-            )
-        if req.HasField("mm") and req.mm.mode != pb.request_pb2.MULTIMODAL_MODE_NONE:
-            _fail_validation(
-                field,
-                "prompt_tail_omitted_tokens is incompatible with multimodal inputs",
-                err_da,
-            )
-        if (
-            req.encoder_input_tokens
-            or req.logits_processors
-            or (req.HasField("stop") and bool(req.stop.bad_sequences))
-        ):
-            _fail_validation(
-                field,
-                "prompt_tail_omitted_tokens is incompatible with encoder inputs, "
-                "logits_processors, or bad_sequences",
-                err_da,
+                "disagg.prompt_tail_omitted_tokens",
+                reason,
+                pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG,
             )
 
     def _validate_phase_and_disagg(
@@ -1608,6 +1564,60 @@ def validate_server_role(caps: CapabilityCache | ProtoMessage, expected_role: st
         err.append(dig_err)
     if err:
         _fail_peer_startup(f"Server role mismatch (role={role_key!r})", err)
+
+
+def prompt_tail_omission_blocker(
+    req: pb.request_pb2.Request,
+    kv_handoff: pb.disagg_pb2.KvHandoff | None,
+) -> str | None:
+    """Return an incompatibility reason when ``prompt_tail_omitted_tokens > 0`` is disallowed."""
+    c = pb.common_pb2
+    if kv_handoff is not None and (
+        kv_handoff.HasField("remote_tail_start")
+        or int(kv_handoff.schedule_style) == c.SCHEDULE_STYLE_GENERATION_FIRST
+        or bool(kv_handoff.request_digest)
+        or int(kv_handoff.digest_version) != 0
+    ):
+        return (
+            "prompt_tail_omitted_tokens is incompatible with remote_tail_start, "
+            "GENERATION_FIRST, or request_digest handoffs"
+        )
+    if req.HasField("sampling"):
+        sp = req.sampling
+        if (
+            (sp.HasField("repetition_penalty") and sp.repetition_penalty != 1.0)
+            or (sp.HasField("presence_penalty") and sp.presence_penalty != 0.0)
+            or (sp.HasField("frequency_penalty") and sp.frequency_penalty != 0.0)
+            or (sp.HasField("no_repeat_ngram_size") and sp.no_repeat_ngram_size > 0)
+            or (sp.HasField("prompt_ignore_length") and sp.prompt_ignore_length > 0)
+        ):
+            return "prompt_tail_omitted_tokens is incompatible with prompt-dependent penalties"
+    if req.HasField("output") and req.output.HasField("prompt_logprobs"):
+        return "prompt_tail_omitted_tokens is incompatible with output.prompt_logprobs"
+    if req.HasField("mm") and req.mm.mode != pb.request_pb2.MULTIMODAL_MODE_NONE:
+        return "prompt_tail_omitted_tokens is incompatible with multimodal inputs"
+    if (
+        req.encoder_input_tokens
+        or req.logits_processors
+        or (req.HasField("stop") and bool(req.stop.bad_sequences))
+    ):
+        return (
+            "prompt_tail_omitted_tokens is incompatible with encoder inputs, "
+            "logits_processors, or bad_sequences"
+        )
+    return None
+
+
+def validate_disagg_integrity(caps: CapabilityCache | ProtoMessage) -> None:
+    """Raise ``EngineStartupError(fatal=True)`` on invalid disagg integrity or digest metadata."""
+    _, _, _, _, d = _disagg_view(_unwrap_caps(caps))
+    err: list[str] = []
+    if (int_err := _parse_integrity(d)[2]) is not None:
+        err.append(int_err)
+    if (dig_err := _parse_digest_versions(d)[1]) is not None:
+        err.append(dig_err)
+    if err:
+        _fail_peer_startup("Invalid disaggregated capabilities", err)
 
 
 def validate_reconnect_compatibility(
