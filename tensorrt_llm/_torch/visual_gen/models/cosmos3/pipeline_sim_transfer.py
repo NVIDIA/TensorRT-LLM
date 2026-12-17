@@ -332,7 +332,7 @@ class Cosmos3NanoSimTransferPipeline(Cosmos3OmniMoTPipeline):
             width=req.params.width if "width" in specified else None,
             num_frames=req.params.num_frames,
             frame_rate=req.params.frame_rate
-            if "frame_rate" in specified or "num_frames" not in specified
+            if "frame_rate" in specified or "num_frames" in specified
             else None,
             seed=req.params.seed,
             guidance_scale=req.params.guidance_scale,

@@ -246,8 +246,8 @@ def test_prompt_limit_includes_closing_tokens(tokens, limit, accepted):
             pipeline._prompt_token_ids("prompt", limit, truncate=False)
 
 
-@pytest.mark.parametrize("count", [2, 5, 21])
-def test_forward_pads_trims_and_commits_only_clean_frames(monkeypatch, count):
+@pytest.fixture
+def cpu_transfer_pipeline(monkeypatch):
     from contextlib import nullcontext
     from types import SimpleNamespace
 
@@ -309,6 +309,12 @@ def test_forward_pads_trims_and_commits_only_clean_frames(monkeypatch, count):
     pipeline.transformer = SimpleNamespace(
         encode_text=lambda ids: [], forward_frame=forward, frame_rope=lambda *a: None
     )
+    return pipeline, encoded, calls
+
+
+@pytest.mark.parametrize("count", [2, 5, 21])
+def test_forward_pads_trims_and_commits_only_clean_frames(cpu_transfer_pipeline, count):
+    pipeline, encoded, calls = cpu_transfer_pipeline
     result = pipeline.forward(
         "robot",
         seg=_lossless_video(count),
@@ -324,6 +330,67 @@ def test_forward_pads_trims_and_commits_only_clean_frames(monkeypatch, count):
         i for i in range((count - 1 + 3) // 4 + 1) for _ in range(2)
     ]
     assert result.frame_rate == 30
+
+
+@pytest.mark.parametrize(
+    "timing,expected_frames,expected_fps",
+    [
+        ({}, 121, 24),
+        ({"num_frames": 5}, 5, 30),
+        ({"frame_rate": 12}, 121, 12),
+        ({"num_frames": 5, "frame_rate": 12}, 5, 12),
+    ],
+)
+def test_infer_preserves_timing_intent(
+    cpu_transfer_pipeline, timing: dict[str, int], expected_frames: int, expected_fps: int
+) -> None:
+    from tensorrt_llm._torch.visual_gen.executor import DiffusionExecutor, DiffusionRequest
+    from tensorrt_llm.visual_gen.params import VisualGenParams
+
+    pipeline, _, _ = cpu_transfer_pipeline
+    params = VisualGenParams(
+        height=32,
+        width=32,
+        num_inference_steps=2,
+        seed=0,
+        extra_params={"seg": _lossless_video(expected_frames, rate=24)},
+        **timing,
+    )
+    request = DiffusionRequest(request_id=1, prompt=["robot"], params=params)
+    executor = object.__new__(DiffusionExecutor)
+    executor.pipeline = pipeline
+    executor._merge_defaults(request)
+    assert params.model_fields_set & {"num_frames", "frame_rate"} == set(timing)
+
+    output = pipeline.infer(request)
+    assert output.frame_rate == expected_fps
+    assert output.video.shape[1] == expected_frames
+
+
+@pytest.mark.parametrize("tokens", [2, 3])
+def test_forward_checks_prompt_limit_before_encoding(cpu_transfer_pipeline, tokens: int) -> None:
+    from unittest.mock import Mock
+
+    pipeline, _, _ = cpu_transfer_pipeline
+    pipeline.tokenizer.apply_chat_template = lambda *args, **kwargs: list(range(tokens))
+    encode_text = Mock(return_value=[])
+    pipeline.transformer.encode_text = encode_text
+    kwargs = dict(
+        seg=_lossless_video(),
+        height=32,
+        width=32,
+        num_frames=1,
+        num_inference_steps=2,
+        max_sequence_length=4,
+    )
+    if tokens == 2:
+        pipeline.forward("robot", **kwargs)
+        encode_text.assert_called_once()
+        assert encode_text.call_args.args[0].shape == (1, 4)
+    else:
+        with pytest.raises(ValueError, match="Prompt has 5 tokens; limit is 4"):
+            pipeline.forward("robot", **kwargs)
+        encode_text.assert_not_called()
 
 
 @pytest.mark.parametrize("controls", [{}, {"depth": b"x", "seg": b"x"}])

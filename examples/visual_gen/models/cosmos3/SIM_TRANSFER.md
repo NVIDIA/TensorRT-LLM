@@ -54,9 +54,9 @@ and defaults are declared in the pipeline's `extra_param_specs`.
 
 When both dimensions are omitted, the control header selects a patch-aligned
 480-tier size with at most 3% aspect-ratio distortion. Explicit dimensions must
-also meet that limit; specify both or neither. With an explicit frame count and
-omitted FPS, the output uses the control's FPS. If neither frame count nor FPS
-is specified, the family duration defaults stay paired. Direct `forward` calls
+also meet that limit; specify both or neither. When frame count and FPS are
+omitted, the output uses the control's FPS. An explicit frame count keeps the
+configured FPS unless the request also specifies FPS. Direct `forward` calls
 with omitted FPS use the control header.
 
 This offline API stores the full control clip and completed output video, so

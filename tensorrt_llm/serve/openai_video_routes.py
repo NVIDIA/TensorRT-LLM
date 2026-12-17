@@ -178,7 +178,8 @@ class _VideoRoutesMixin:
                 )
                 resolved_encoder_fmt = _preflight_encoder_format(request_format)
                 logger.info(
-                    f"Generating video: {video_id} with params: {params} and prompt: {request.prompt}"
+                    f"Generating video: {video_id}, size={params.width}x{params.height}, "
+                    f"num_frames={params.num_frames}, frame_rate={params.frame_rate}"
                 )
                 sync_video_start = time.perf_counter()
                 # Awaited, not fire-and-forget: bad media / bad params must
@@ -413,7 +414,8 @@ class _VideoRoutesMixin:
             )
             _preflight_encoder_format(request_format)
             logger.info(
-                f"Generating video: {video_id} with params: {params} and prompt: {request.prompt}"
+                f"Generating video: {video_id}, size={params.width}x{params.height}, "
+                f"num_frames={params.num_frames}, frame_rate={params.frame_rate}"
             )
 
             # Awaited before the 202, so bad media / unknown extra_params are a
