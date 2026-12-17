@@ -365,13 +365,15 @@ def gen_sparse_attention(
     sinks: torch.Tensor,
     output: torch.Tensor | None,
     mxfp8: tuple[torch.Tensor, ...] | None = None,
-    *,
-    counter_reset_by_staging: bool = False,
 ) -> None:
     """Attend ``q8`` (E4M3 ``[T, 64, 512]``) over each token's published staging rows into ``output``
     (BF16 ``[T, 64, 512]``), reading the tile's ``prepared_indices`` / ``prepared_lens`` (bank rows)
     and BMM scales. With ``mxfp8`` = (E4M3 ``[8, T, 4096]``, UE8M0 scales, int32 positions, inverse-RoPE
-    cos / sin), the core writes the grouped MXFP8 O-A input there instead (``epi="rope_mxfp8"``)."""
+    cos / sin), the core writes the grouped MXFP8 O-A input there instead (``epi="rope_mxfp8"``).
+
+    Bank staging must clear ``metadata.prepared_counter`` before each call, including graph replays.
+    The dynamic CuTe schedule reuses that reset. Metadata without a counter selects static scheduling.
+    """
     from tensorrt_llm._torch.kernels.blackwell.utils import TRTLLM_ENABLE_PDL
 
     tokens = q8.shape[0]
@@ -445,8 +447,8 @@ def gen_sparse_attention(
             if mxfp8 is None
             else dict(
                 epi="rope_mxfp8",
-                work_counter=metadata.prepared_counter,
-                counter_reset_by_staging=counter_reset_by_staging,
+                work_counter=getattr(metadata, "prepared_counter", None),
+                counter_is_zero=True,
                 out_fp8=mxfp8[0],
                 out_scale=mxfp8[1],
                 positions=mxfp8[2],

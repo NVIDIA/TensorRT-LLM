@@ -88,6 +88,7 @@ class Csa2GenFmhaTile:
             (capacity, self.num_sparse_topk), -1, dtype=torch.int32, device=device
         )
         self.prepared_lens = torch.empty(capacity, dtype=torch.int32, device=device)
+        # Bank staging clears this counter before each dynamic gen_fmha launch, including graph replay.
         self.prepared_counter = torch.zeros(1, dtype=torch.uint32, device=device)
         self.mla_bmm1_scale = torch.empty(2, dtype=torch.float32, device=device)
         self.mla_bmm2_scale = torch.empty(1, dtype=torch.float32, device=device)

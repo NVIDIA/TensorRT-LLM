@@ -26,7 +26,7 @@ def sparse_mla_attention_gb300(
     out_scale: torch.Tensor | None = None,
     pdl: bool = False,
     work_counter: torch.Tensor | None = None,
-    counter_reset_by_staging: bool = False,
+    counter_is_zero: bool = False,
 ) -> None:
     """Attention of ``q`` ``[T, 64, 512]`` E4M3 over each token's bank rows ``indices[t, :lengths[t]]``.
 
@@ -41,10 +41,14 @@ def sparse_mla_attention_gb300(
     (padding rows zero), from ``positions`` int32 ``[T]`` and the layer's inverse-RoPE ``rope_table`` FP32
     ``[max_pos, 2, 32]`` (cos, sin).
 
-    The global kernel uses ``work_counter`` for batches of at least 512 queries.
+    Align Q and indices to 16 bytes. Require 1 <= W <= min(row stride, 640) and 0 <= lengths[t] <= W.
+    The kernel reads unit-stride lengths. The caller must bound each length before launch.
+    On SM103, ``rope_mxfp8`` with 32-byte aligned ``out_fp8`` selects direct stores.
+    Widths up to 128 select SWA. Wider lists select the global kernel.
+    The global kernel uses dynamic scheduling with ``work_counter`` and at least 512 tokens.
     Supply a private 32-bit integer on the query device for each concurrent launch. The kernel returns it to zero.
-    Set ``counter_reset_by_staging`` only if the preceding staging operation clears
-    this counter on every invocation, including graph replay. Static schedules ignore both arguments.
+    Set ``counter_is_zero`` only if the caller guarantees zero on each launch and replay.
+    Static schedules ignore both arguments.
 
     ``pdl``: launch with a programmatic edge to the preceding kernel; the kernel's setup runs before it waits for
     that kernel, and it releases its dependents after its last store.
@@ -74,8 +78,9 @@ def sparse_mla_attention_gb300(
         or not 0 < logical_width <= min(width, _k.LIST_COLS)
     ):
         raise ValueError(
-            f"indices rows must be contiguous with a row stride that is a multiple of {_k.KEYS}, "
-            f"and at most {_k.LIST_COLS} wide"
+            f"indices require unit column stride, row stride divisible by {_k.KEYS}, "
+            f"and 1 <= width <= min(row stride, {_k.LIST_COLS}). "
+            f"Got shape {tuple(indices.shape)}, stride {indices.stride()}"
         )
     if q.data_ptr() % 16 or indices.data_ptr() % 16:
         raise ValueError("Q and indices must be 16-byte aligned")
@@ -85,7 +90,10 @@ def sparse_mla_attention_gb300(
         or lengths.shape[0] < tokens
         or lengths.stride(0) != 1
     ):
-        raise ValueError("lengths must be an int32 [T] tensor")
+        raise ValueError(
+            f"lengths require int32, rank 1, unit stride and at least {tokens} entries. "
+            f"Got {lengths.dtype}, shape {tuple(lengths.shape)}, stride {lengths.stride()}"
+        )
     rope = epi == "rope_mxfp8"
     scale_m = (tokens + 127) // 128 * 128
     if rope:
@@ -135,9 +143,17 @@ def sparse_mla_attention_gb300(
     # Both direct epilogues store 32 bytes per instruction. A sliced output can
     # meet the TMA contract without meeting this stronger alignment.
     direct = rope and (major, minor) == (10, 3) and out_fp8.data_ptr() % 32 == 0
-    use_swa128_mx8 = direct and logical_width <= 128
-    use_global_mx8 = direct and not use_swa128_mx8
-    dyn_steal = use_global_mx8 and tokens >= 512 and work_counter is not None
+    dyn_steal = False
+    if not direct:
+        kernel = _k.SparseMlaAttentionGB300
+        options = dict(epi=epi)
+    elif logical_width <= _k.SparseMlaSwa128SM103.list_cols:
+        kernel = _k.SparseMlaSwa128SM103
+        options = {}
+    else:
+        kernel = _k.SparseMlaGlobalSM103
+        dyn_steal = tokens >= kernel.min_dynamic_tokens and work_counter is not None
+        options = dict(dyn_steal=dyn_steal)
     inputs = (
         make_ptr(cutlass.Float8E4M3FN, q.data_ptr(), gmem, assumed_align=16),
         make_ptr(cutlass.Float8E4M3FN, bank_ptr, gmem, assumed_align=16),
@@ -168,7 +184,8 @@ def sparse_mla_attention_gb300(
         cuda.CUstream(torch.cuda.current_stream(q.device).cuda_stream),
     )
     if direct:
-        counter = lengths
+        # Static specializations never dereference this argument.
+        counter_or_placeholder = lengths
         if dyn_steal:
             if (
                 work_counter.dtype not in (torch.uint32, torch.int32)
@@ -176,33 +193,26 @@ def sparse_mla_attention_gb300(
                 or work_counter.numel() != 1
             ):
                 raise ValueError("work_counter must be one 32-bit integer on the Q device")
-            counter = work_counter
+            counter_or_placeholder = work_counter
         args = (
             *inputs,
             *outputs,
-            make_ptr(cutlass.Int32, counter.data_ptr(), gmem, assumed_align=4),
+            make_ptr(cutlass.Int32, counter_or_placeholder.data_ptr(), gmem, assumed_align=4),
             *launch,
         )
-        kernel = _k.SparseMlaSwa128SM103 if use_swa128_mx8 else _k.SparseMlaGlobalSM103
     else:
         out_ptr = make_ptr(
             cutlass.BFloat16, (out_fp8 if rope else out).data_ptr(), gmem, assumed_align=16
         )
         args = (*inputs, out_ptr, *outputs, *launch)
-        kernel = _k.SparseMlaAttentionGB300
     key = (arch, kernel, epi, bool(pdl), dyn_steal)
     fn = _COMPILED.get(key)
     if fn is None:
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("Compile the sm_103 sparse MLA kernel before CUDA graph capture")
-        if use_swa128_mx8:
-            op = _k.SparseMlaSwa128SM103(arch, pdl=pdl)
-        elif use_global_mx8:
-            op = _k.SparseMlaGlobalSM103(arch, pdl=pdl, dyn_steal=dyn_steal)
-        else:
-            op = _k.SparseMlaAttentionGB300(arch, epi=epi, pdl=pdl)
+        op = kernel(arch, pdl=pdl, **options)
         fn = _COMPILED[key] = cute.compile(op, *args)
-    if dyn_steal and not counter_reset_by_staging:
+    if dyn_steal and not counter_is_zero:
         # Standalone calls must capture the reset. Staging clears the counter
         # before the dependency wait completes and needs no intervening fill.
         work_counter.zero_()

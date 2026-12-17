@@ -629,8 +629,6 @@ class CSA2TrtllmAttention(TrtllmAttention):
             if mxfp8 is not None
             else forward_args.output.view(count, self.num_heads, _HEAD_DIM),
             mxfp8,
-            # The bank staging operation clears prepared_counter on each replay.
-            counter_reset_by_staging=True,
         )
         if mxfp8 is not None:
             state.output_mxfp8_written = True
