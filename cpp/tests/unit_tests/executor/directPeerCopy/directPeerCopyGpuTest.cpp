@@ -419,13 +419,14 @@ protected:
             ASSERT_STRNE(handleType, "posix_fd") << "the receiver exported no POSIX_FD pool";
             GTEST_SKIP() << "the receiver cannot export a FABRIC pool: no IMEX channel";
         }
-        // Head slices: 4 KiB sources packed, destinations every 12 KiB, across chunk boundaries. Auto picks the
-        // SM kernel. The plan has more than 8,192 units, so each of its arrays is larger than 64 KiB, the largest
-        // upload from pageable memory that the driver copies during the call.
+        // Head slices: 8 KiB sources packed, destinations every 24 KiB, across chunk boundaries. Auto picks the
+        // SM kernel. The plan is larger than 64 KiB. Above that size, the upload call can wait for the earlier work
+        // of the upload stream.
+        constexpr std::uint64_t kSlices = (64 << 10) / sizeof(CopyUnit) + 1;
         std::vector<Piece> slices;
-        for (std::uint64_t i = 0; i < 9216; ++i)
+        for (std::uint64_t i = 0; i < kSlices; ++i)
         {
-            slices.push_back(Piece{i * (4 << 10), i * (12 << 10) + 4096, 4 << 10});
+            slices.push_back(Piece{i * (8 << 10), i * (24 << 10) + 4096, 8 << 10});
         }
         copyAndCheck(receiver, DirectPeerCopyMethod::kAUTO, slices, 1, /*expectKernel=*/true);
         // Whole blocks: 1 MiB segments at scattered destinations. Auto picks the copy engine.

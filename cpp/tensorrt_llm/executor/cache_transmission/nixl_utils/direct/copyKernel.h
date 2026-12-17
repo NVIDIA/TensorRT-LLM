@@ -20,10 +20,10 @@
 #include "tensorrt_llm/executor/transferAgent.h"
 
 #include <cuda.h>
-#include <cuda_runtime_api.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 //! The copy plan of one request: which pieces merge, which copy method runs, and the SM copy kernel.
@@ -36,6 +36,9 @@ constexpr std::uint64_t kMaxCoalescedBytes = 16ULL << 20;
 //! Threads per CTA of the copy kernel: 16 warps. Each warp copies one plan unit at a time.
 constexpr std::uint32_t kCopyKernelThreads = 512;
 constexpr std::uint32_t kCopyKernelUnitsPerCta = kCopyKernelThreads / 32;
+//! At most this many CTAs of the copy kernel share an SM. Reserved shared memory sets the cap, so the cap holds
+//! whatever the register count of the kernel is.
+constexpr std::uint32_t kCopyKernelMaxCtasPerSm = 2;
 //! Largest plan unit. Small units keep the warps evenly loaded when segment sizes differ.
 constexpr std::uint32_t kCopyKernelMaxUnitBytes = 32U << 10;
 
@@ -75,14 +78,16 @@ enum class CopyPath
 [[nodiscard]] CopyPath chooseCopyPath(
     DirectPeerCopyMethod method, std::uint64_t copyEngineMinBytes, CopySegments const& segments);
 
-//! The units of one request: unit i copies sizes[i] bytes from srcs[i] to dsts[i]. One kernel launch copies all of
-//! them.
-struct KernelPlan
+//! One unit of the copy kernel: copy `size` bytes from `src` to `dst`.
+struct CopyUnit
 {
-    std::vector<std::uint64_t> srcs;
-    std::vector<std::uint64_t> dsts;
-    std::vector<std::uint64_t> sizes;
+    std::uint64_t src{0};
+    std::uint64_t dst{0};
+    std::uint64_t size{0};
 };
+
+//! The units of one request. One kernel launch copies all of them.
+using KernelPlan = std::vector<CopyUnit>;
 
 //! Split every copy into units of at most kCopyKernelMaxUnitBytes.
 [[nodiscard]] KernelPlan buildKernelPlan(CopySegments const& segments);
@@ -94,32 +99,34 @@ struct KernelPlan
 struct CopyKernel
 {
     CUfunction function{nullptr};
-    //! More than a third of the shared memory of an SM, which the kernel does not use. Thus at most two CTAs of the
-    //! kernel share an SM, and the CTAs spread over more SMs when compute kernels hold most of them.
+    //! Dynamic shared memory of each launch, which the kernel does not use. It caps the CTAs on an SM at
+    //! kCopyKernelMaxCtasPerSm. A freed SM takes as many waiting CTAs as fit. Thus the cap spreads the CTAs over more
+    //! SMs while compute kernels hold most of them.
     std::uint32_t sharedBytes{0};
 };
 
-//! Get the copy kernel for `device`. Get it once, with the context current: the lookup can load the module, which a
-//! CUDA graph capture on another thread refuses.
-[[nodiscard]] CUresult getCopyKernel(CUdevice device, CopyKernel* kernel);
+//! Get the copy kernel for `device`. Returns an empty string, or what failed. Get it once, with the context current:
+//! the lookup can load the module, which a CUDA graph capture on another thread refuses.
+[[nodiscard]] std::string getCopyKernel(CUdevice device, CopyKernel* kernel);
 
-//! A memory pool on `device` for the plan buffers of the copy kernel. Freed buffers stay in the pool for later plans.
+//! A memory pool on `device` for the plan buffers of the copy kernel (see enqueueCopyKernel). It is not the default
+//! pool of the device, because its attributes would apply to every user of that pool. On failure, `*pool` can hold a
+//! pool that the caller destroys.
 [[nodiscard]] CUresult createPlanPool(CUdevice device, CUmemoryPool* pool);
 
-//! The result of enqueueCopyKernel.
+//! The result of enqueueCopyKernel. When `failedCall` is nullptr, the kernel is on the stream. Otherwise the calls
+//! wrote only the plan buffer, and `result` tells why `failedCall` failed.
 struct KernelLaunch
 {
     CUresult result{CUDA_SUCCESS};
-    //! The first call that failed, or nullptr.
     char const* failedCall{nullptr};
-    //! The copy kernel is on the stream. Until then, the calls wrote only the plan buffer.
-    bool launched{false};
 };
 
-//! Copy `plan` with one launch of `kernel` on `stream`. Take a plan buffer from `pool` and upload the plan on
-//! `uploadStream`, so that the upload overlaps the earlier copies on `stream`. Then, on `stream`, launch the kernel
-//! after the upload and give the buffer back. A unit whose source, destination and size are 16-byte aligned is copied
-//! with 16-byte streaming loads; any other unit is copied byte by byte. `plan` must have at least one unit.
+//! Copy `plan`, which has at least one unit, with one launch of `kernel` on `stream`. The plan goes to a buffer from
+//! `pool` on `uploadStream`, and the kernel waits for it with an event. An upload from pageable memory above 64 KiB
+//! can block the caller until the earlier work on its stream is done. `uploadStream` runs only uploads, so the caller
+//! does not wait for the earlier copies on `stream`. A unit whose source, destination and size are 16-byte aligned is
+//! copied with 16-byte streaming loads; any other unit is copied byte by byte.
 [[nodiscard]] KernelLaunch enqueueCopyKernel(CopyKernel const& kernel, CUmemoryPool pool, KernelPlan const& plan,
     std::uint32_t maxCtas, CUstream uploadStream, CUstream stream) noexcept;
 

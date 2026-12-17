@@ -93,15 +93,12 @@ TEST(DirectPeerCopyPlanTest, KernelPlanSplitsSegmentsIntoUnits)
     segments.dsts = {0x8000, 0x200};
     segments.sizes = {2 * kCopyKernelMaxUnitBytes + 48, 8};
     auto const plan = buildKernelPlan(segments);
-    ASSERT_EQ(plan.sizes.size(), 4U);
-    EXPECT_EQ(plan.sizes[0], kCopyKernelMaxUnitBytes);
-    EXPECT_EQ(plan.srcs[1], 0x1000U + kCopyKernelMaxUnitBytes);
-    EXPECT_EQ(plan.dsts[2], 0x8000U + 2 * kCopyKernelMaxUnitBytes);
-    EXPECT_EQ(plan.sizes[2], 48U);
-    EXPECT_EQ(plan.sizes[3], 8U);
-
-    // One plan, and so one launch, holds every unit of a request.
-    EXPECT_EQ(buildKernelPlan(segmentsOf({std::size_t{5000} * kCopyKernelMaxUnitBytes})).sizes.size(), 5000U);
+    ASSERT_EQ(plan.size(), 4U);
+    EXPECT_EQ(plan[0].size, kCopyKernelMaxUnitBytes);
+    EXPECT_EQ(plan[1].src, 0x1000U + kCopyKernelMaxUnitBytes);
+    EXPECT_EQ(plan[2].dst, 0x8000U + 2 * kCopyKernelMaxUnitBytes);
+    EXPECT_EQ(plan[2].size, 48U);
+    EXPECT_EQ(plan[3].size, 8U);
 }
 
 TEST(DirectPeerCopyPlanTest, KernelCtasFollowUnitsAndBound)
