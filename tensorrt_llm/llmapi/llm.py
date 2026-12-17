@@ -521,6 +521,13 @@ def _resnapshot_prompt_embeds(snapshot: object,
     return rebuilt
 
 
+def _carries_prompt_embeds(inputs: object) -> bool:
+    """Whether a raw prompt dict carries prompt_embeds or prompt_embeds_mask."""
+    return isinstance(
+        inputs, dict) and (inputs.get("prompt_embeds") is not None
+                           or inputs.get("prompt_embeds_mask") is not None)
+
+
 def _check_prompt_embeds_execution_mode(llm: "BaseLLM") -> None:
     """Refuse prompt_embeds on an LLM that does not generate from a decoder-only model."""
     if llm.args.backend != "pytorch":
@@ -1253,10 +1260,7 @@ class BaseLLM:
                 self._configure_bart_decoder_prefix(sampling_params)
 
             prompt_embeds = None
-            if isinstance(
-                    inputs,
-                    dict) and (inputs.get("prompt_embeds") is not None
-                               or inputs.get("prompt_embeds_mask") is not None):
+            if _carries_prompt_embeds(inputs):
                 inputs, prompt_embeds = self._split_prompt_embeds(inputs)
 
             if isinstance(inputs, PreprocessedInputs):
@@ -1484,9 +1488,7 @@ class BaseLLM:
                     "decoder_input_token_ids is not supported. Pass decoder "
                     "token IDs as inputs.")
 
-        if isinstance(inputs,
-                      dict) and (inputs.get("prompt_embeds") is not None or
-                                 inputs.get("prompt_embeds_mask") is not None):
+        if _carries_prompt_embeds(inputs):
             # Callers split the rows off first (_split_prompt_embeds); the
             # result here would drop them.
             raise ValueError("prompt_embeds must be split off before "
@@ -1717,10 +1719,7 @@ class BaseLLM:
         try:
             sampling_params = self._prepare_sampling_params(sampling_params)
             prompt_embeds = None
-            if isinstance(
-                    inputs,
-                    dict) and (inputs.get("prompt_embeds") is not None
-                               or inputs.get("prompt_embeds_mask") is not None):
+            if _carries_prompt_embeds(inputs):
                 inputs, prompt_embeds = self._split_prompt_embeds(inputs)
             (prompt_token_ids, _prompt, multimodal_params,
              encoder_input_token_ids) = self._preprocess(
@@ -1814,8 +1813,7 @@ class BaseLLM:
         batch_multi_item_part_lens = []
         for inp in inputs:
             inp = prompt_inputs(inp)
-            if (inp.get("prompt_embeds") is not None
-                    or inp.get("prompt_embeds_mask") is not None):
+            if _carries_prompt_embeds(inp):
                 raise ValueError("prompt_embeds is not supported by encode().")
             if "prompt_token_ids" in inp:
                 inp_tok = cast(TokensPrompt, inp)

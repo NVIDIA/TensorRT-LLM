@@ -364,8 +364,9 @@ def _split_prompt_embeds(inputs: Dict[str, Any], **overrides: Any) -> Any:
         {"_is_encoder_decoder_model": lambda: True},
         {"args": SimpleNamespace(backend="pytorch", mm_encoder_only=True)},
         {"_encode_only": True},
+        {"args": SimpleNamespace(backend="tensorrt", mm_encoder_only=False)},
     ],
-    ids=["decoder_only", "encoder_decoder", "mm_encoder_only", "encode_only"],
+    ids=["decoder_only", "encoder_decoder", "mm_encoder_only", "encode_only", "tensorrt_backend"],
 )
 def test_prompt_embeds_needs_a_decoder_only_generation_model(overrides: Dict[str, Any]) -> None:
     """Only a decoder-only generation model takes prompt_embeds."""
@@ -377,7 +378,9 @@ def test_prompt_embeds_needs_a_decoder_only_generation_model(overrides: Dict[str
     if not overrides:
         _split_prompt_embeds(inputs)
         return
-    with pytest.raises(ValueError, match="decoder-only generation model"):
+    backend = getattr(overrides.get("args"), "backend", "pytorch")
+    match = "decoder-only generation model" if backend == "pytorch" else "with the tensorrt backend"
+    with pytest.raises(ValueError, match=match):
         _split_prompt_embeds(inputs, **overrides)
 
 
