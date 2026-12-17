@@ -270,12 +270,20 @@ def _groovy_function(name: str) -> str:
     return text[start : text.index("\n}\n", start)]
 
 
-def test_l0_test_adds_to_the_store_from_every_pipeline():
+def test_l0_test_adds_to_the_store_from_post_merge_pipelines_only():
     body = _groovy_function("getKernelCacheLaunch")
-    # Pre-merge and post-merge runs both add kernels, under names that tell them apart.
-    assert ":ro" not in body
-    assert "export TRTLLM_CI_KERNEL_CACHE_NAME=${run}-${jobName}" in body
-    assert "globalVars[POST_MERGE_BUILD_NUMBER]" in body and '"build-${env.BUILD_NUMBER' in body
+    # Other pipelines get the store read-only and no run name, so their stages only load.
+    assert 'mount: "${hostDir}:${KERNEL_CACHE_STORE_MOUNT}:ro"' in body
+    assert body.count("export TRTLLM_CI_KERNEL_CACHE_NAME=") == 1
+    assert "export TRTLLM_CI_KERNEL_CACHE_NAME=${postMergeBuildNumber}-${jobName}" in body
+    assert body.index(":ro") < body.index("export TRTLLM_CI_KERNEL_CACHE_NAME=")
+    assert "globalVars[POST_MERGE_BUILD_NUMBER]" in body and "build-" not in body
+    # Only post-merge jobs have a post-merge build number, whatever stages a pull request runs.
+    merge_request = (REPO_ROOT / "jenkins" / "L0_MergeRequest.groovy").read_text()
+    assert (
+        "(POST_MERGE_BUILD_NUMBER): (env.JOB_NAME ==~ /.*PostMerge.*/) ? env.BUILD_NUMBER : null"
+        in merge_request
+    )
     # runLLMTestlistWithSbatch has no globalVars parameter: only a script field reaches it there.
     assert re.search(r"^@Field\ndef globalVars = \[", L0_TEST.read_text(), re.M)
     assert "isInfraDryRun()" in body

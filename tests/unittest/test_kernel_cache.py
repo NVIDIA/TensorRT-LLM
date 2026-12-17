@@ -109,7 +109,7 @@ def _load(
 
 
 def _publish(kc: ModuleType, store: Path, root: Path, name: str, **kwargs) -> bool:
-    args = dict(scope=SCOPE, node=0, commit="abc", keep_days=10.0, max_bytes=1 << 30, timeout=60.0)
+    args = dict(scope=SCOPE, node=0, commit="abc", max_bytes=1 << 30, timeout=60.0)
     args.update(kwargs)
     return kc.publish_units(store, name=name, source=root, **args)
 
@@ -394,7 +394,7 @@ def test_store_adds_nothing_over_the_size_limit(kc: ModuleType, store: Path, tmp
     assert not (store / "layout-2").exists()
 
 
-def test_store_keeps_the_units_that_jobs_added_or_read_in_the_last_days(
+def test_prune_keeps_the_units_that_jobs_added_or_read_in_the_last_days(
     kc: ModuleType, store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     def run(
@@ -408,19 +408,30 @@ def test_store_keeps_the_units_that_jobs_added_or_read_in_the_last_days(
         for kernel, data in kernels.items():
             (triton / kernel).mkdir(parents=True)
             (triton / kernel / "kernel.cubin").write_bytes(data)
-        assert _publish_days_ago(kc, monkeypatch, days_ago, store, run_dir, name, keep_days=10)
+        assert _publish_days_ago(kc, monkeypatch, days_ago, store, run_dir, name)
+
+    def prune(days_ago: float = 0.0) -> None:
+        """Prune the store as a job of its own does after a run."""
+        _prune_later(kc, monkeypatch, store, hours=-24 * days_ago)
 
     run("1-job", {"abc": b"abc", "old": b"old"}, days_ago=12)
+    prune(days_ago=12)
     run("2-job", {"def": b"def"}, days_ago=5)
+    prune(days_ago=5)
     # Objects that no record names go when they are a day old.
     day_ago = time.time() - 2 * 24 * 3600
     for data in (b"abc", b"old"):
         os.utime(_object(store, data), (day_ago, day_ago))
     # A job that only reads units adds no record, which loads read, but a list of the units, which
-    # its prune takes into the index of when a job last added or read each unit.
+    # the next prune takes into the index of when a job last added or read each unit.
     run("3-job", {}, read=("abc",))
     assert _records(store, "3-job") == []
     triton = _triton_record(store, "1-job").parents[1]
+    assert len(list((triton / "used").iterdir())) == 1
+    # A store removes nothing, though no job added or read "old" in the last 10 days.
+    assert set(json.loads(_records(store, "1-job")[0].read_text())["units"]) == {"abc/", "old/"}
+    assert _object(store, b"old").is_file()
+    prune()
     assert not list((triton / "used").iterdir())
     last_used = json.loads((triton / "INDEX.json").read_text())["last_used"]
     now = time.time()
@@ -440,7 +451,7 @@ def test_store_keeps_the_units_that_jobs_added_or_read_in_the_last_days(
         _object(store, b"old")
 
 
-def test_one_store_at_most_every_hour_prunes_every_type_of_the_store(
+def test_stores_prune_nothing_and_one_prune_an_hour_prunes_every_type_of_the_store(
     kc: ModuleType, versions: dict, store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     pruned = []
@@ -455,17 +466,21 @@ def test_one_store_at_most_every_hour_prunes_every_type_of_the_store(
     _load(kc, store, run_dir)
     _fill(kc, run_dir)
     assert _publish(kc, store, run_dir, "1-job")
+    assert pruned == []
+    assert kc.main(["prune", "--store", str(store)]) == 0
     assert len(pruned) == len(kc.CACHES)
-    # The other jobs of the hour leave the pool alone.
-    assert _publish(kc, store, run_dir, "2-job", node=1)
+    # The other prunes of the hour leave the pool alone.
+    assert kc.main(["prune", "--store", str(store)]) == 0
     assert len(pruned) == len(kc.CACHES)
-    # A later job prunes the types of the versions that no node has any more too.
+    # A later prune takes the types of the versions that no node has any more too.
     versions["triton"] = "3.6"
-    assert _publish_days_ago(kc, monkeypatch, -2 / 24, store, run_dir, "3-job")
+    assert _publish(kc, store, run_dir, "3-job")
+    assert len(pruned) == len(kc.CACHES)
     assert len(kc.store_unit_types(store)) > len(kc.CACHES)
+    _prune_later(kc, monkeypatch, store, hours=2)
     assert len(pruned) == len(kc.CACHES) + len(kc.store_unit_types(store))
 
-    # Of the jobs that store at the same time, the first to take the hour's turn prunes; in the
+    # Of the jobs that prune at the same time, the first to take the hour's turn prunes; in the
     # next hour, none does, so that a prune ends before the next one starts.
     unit_type = kc.store_unit_types(store)[0]
     turns = []
@@ -486,7 +501,10 @@ def test_a_prune_without_an_index_keeps_every_unit_for_another_window(
     with monkeypatch.context() as patch:
         patch.setattr(kc.time, "time", lambda: then)
         _first_run(kc, store, tmp_path)
-    for index in list((store / "layout-2").rglob("INDEX.json")):
+        assert kc.main(["prune", "--store", str(store)]) == 0
+    indexes = list((store / "layout-2").rglob("INDEX.json"))
+    assert len(indexes) == len(kc.CACHES)
+    for index in indexes:
         index.unlink()
         if damage == "invalid":
             index.write_text('{"format": 1, "last_used": []}')
@@ -624,6 +642,34 @@ def test_load_refuses_a_store_that_others_can_write(
     assert _load(kc, store, dest)[0] == "cold"
     assert _files(dest) == {kc.MARKER}
     assert not list(tmp_path.glob("dest.partial-*"))
+
+
+def test_load_changes_nothing_in_a_store_it_cannot_write(
+    kc: ModuleType, store: Path, tmp_path: Path
+):
+    _first_run(kc, store, tmp_path)
+    paths = [store, *store.rglob("*")]
+    modes = {path: path.lstat().st_mode & 0o7777 for path in paths}
+
+    def snapshot() -> dict[Path, tuple[int, int, int]]:
+        return {
+            path: (info.st_mode, info.st_size, info.st_mtime_ns)
+            for path in [store, *store.rglob("*")]
+            for info in [path.lstat()]
+        }
+
+    # As in a pipeline that mounts the store read-only.
+    for path in paths:
+        path.chmod(modes[path] & ~0o222)
+    try:
+        before = snapshot()
+        dest = tmp_path / "dest"
+        assert _load(kc, store, dest)[0] == "warm:1-job"
+        assert "triton/abc/kernel.cubin" in _files(dest)
+        assert snapshot() == before
+    finally:
+        for path in paths:
+            path.chmod(modes[path])
 
 
 @pytest.mark.parametrize("timeout, reserve_bytes", [(0.0, 0), (60.0, 1 << 62)])

@@ -19,8 +19,8 @@
 # functions. Nothing here runs unless the launch script sets TRTLLM_CI_KERNEL_CACHE_STORE (the
 # store, mounted in the container) together with TRTLLM_CI_KERNEL_CACHE_SCOPE (the stage).
 # TRTLLM_CI_KERNEL_CACHE_NAME names the run whose kernels the job adds; without it, the job only
-# loads. No function here fails the job: a step that fails leaves the run cold, as it is without a
-# store.
+# loads, which a read-only store allows. L0_Test.groovy sets it in post-merge pipelines only. No
+# function here fails the job: a step that fails leaves the run cold, as it is without a store.
 #
 # Callers set jobWorkspace.
 

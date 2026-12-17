@@ -25,7 +25,7 @@ path (some caches record absolute paths), given the same GPU architecture, CUDA 
 and JIT library versions.
 
 Run as a script, the module shares such directories between jobs through a store, which keeps one
-pool of kernel units that every job loads and adds to, whatever it runs and on whichever node:
+pool of kernel units that jobs load and add to, whatever they run and on whichever node:
 ``<store>/layout-2/<architecture>-<Python ABI>/<cache>/<type key>/``. A unit is what one build
 makes and a load copies whole (:func:`unit_key`), such as a Triton kernel's directory. The type key
 names what the cache's own keys leave out (:attr:`Cache.pool_key`), so an upgrade of one library
@@ -36,10 +36,10 @@ starts afresh only the units of its caches.
   units, it leaves the directory empty and prints ``cold``. Either way, the directory is then one
   that ``load`` may replace again.
 * ``store`` adds the units of the directory that the pool lacks, in a record of the job's own, and
-  lists the units of the pool that the job read, which loads do not read. Then, unless another job
-  pruned the store in the last hour or so, it prunes every type of the store: it removes the units
-  that no job added or read in the last ``--keep-days`` days.
-* ``prune`` prunes the same way without storing.
+  lists the units of the pool that the job read, which loads do not read. It removes nothing.
+* ``prune`` removes from every type of the store the units that no job added or read in the last
+  ``--keep-days`` days, unless another prune did so in the last hour or so. Nothing else removes
+  units, so a store that no job prunes only grows.
 * ``quarantine`` keeps later loads from using the units that the jobs of one run added.
 * ``usage`` reports which of the files that ``load`` copied the processes read since, and which
   they added.
@@ -1040,7 +1040,6 @@ def publish_units(
     name: str,
     source: Path,
     commit: str,
-    keep_days: float,
     max_bytes: int,
     timeout: float,
 ) -> bool:
@@ -1048,8 +1047,8 @@ def publish_units(
 
     The units of each type go into a record of their own, named after the run ``name``, ``scope``
     and ``node``, and the units of the pool that the job read into a list of that name. A job that
-    would add more than ``max_bytes`` bytes adds nothing. Then :func:`prune_store` keeps the units
-    that jobs added or read in the last ``keep_days`` days.
+    would add more than ``max_bytes`` bytes adds nothing. Nothing of the pool is removed or
+    replaced; :func:`prune_store` removes what no job added or read lately.
 
     Returns:
         Whether a record or list was written for each type that has new or read units.
@@ -1108,10 +1107,6 @@ def publish_units(
         log(f"not storing: {error}")
         return False
     log(f"stored {new_bytes} new bytes as {publisher}, {time.monotonic() - start:.1f} s")
-    try:
-        prune_store(store, keep_days, deadline=deadline)
-    except (OSError, StoreError) as error:
-        log(f"not pruning: {error}")
     return stored
 
 
@@ -1292,7 +1287,7 @@ def prune_store(
 ) -> int:
     """Prune each type of units in ``store`` whose turn this job takes (:func:`prune_pool`).
 
-    Of the jobs that store at the same time, one prunes a type, at most once every ``interval``
+    Of the jobs that prune at the same time, one prunes a type, at most once every ``interval``
     seconds (:data:`PRUNE_INTERVAL` by default; :func:`_prune_turn`). Every type is pruned, so the
     units of versions that no node has any more go too. No type is pruned after ``deadline``
     (:func:`time.monotonic`).
@@ -1445,7 +1440,6 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     sub.add_argument("--scope", default="", help="What the job ran, such as a CI stage.")
     sub.add_argument("--node-index", type=int, default=0, help="Index of this node in the job.")
     sub.add_argument("--commit", default="", help="Commit that the run tested.")
-    keep_days_arg(sub)
     sub.add_argument(
         "--max-bytes",
         type=int,
@@ -1463,7 +1457,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
 
     sub = commands.add_parser(
         "prune",
-        help="Remove the units that no job added or read lately, as a store does once an hour.",
+        help="Remove the units that no job added or read lately, at most once an hour; "
+        "store removes none.",
     )
     store_arg(sub)
     keep_days_arg(sub)
@@ -1511,7 +1506,6 @@ def main(argv: list[str] | None = None) -> int:
                 args.name,
                 args.dir,
                 args.commit,
-                args.keep_days,
                 args.max_bytes,
                 args.timeout,
             )
