@@ -3447,3 +3447,30 @@ def test_the_rank_state_rows_are_unchanged_without_a_payload(planners, admission
     assert rows[0] == plain_row
     assert [state.planner_payload for state in states] == [[], []]
     assert all(getattr(planner, "calls", 0) == 0 for planner in planners)
+
+
+def test_the_planner_gets_every_rank_payload_at_admission():
+    calls = {}
+
+    class Planner(_RankPayloadPlanner):
+        def window(self, max_new_requests, free_slots):
+            return 2
+
+        def plan(self, **kwargs):
+            calls["plan"] = kwargs
+            return [(1, 0)]
+
+    router = ADPRouter.create(
+        dist=_mock_dist(tp_size=2),
+        has_seq_slot_headroom=False,
+        attention_dp_config=AttentionDpConfig(enable_kv_balanced_admission=True),
+        kv_balanced_admission_planner=Planner(rank=0),
+    )
+    states = _states([20000, 21000], [6, 7])
+    states[0].planner_payload = [100, 6]
+    states[1].planner_payload = [101, 7]
+
+    chosen, placement = router.pop_requests(_gen_queue([8000, 300, 400]), states, 4, 8)
+
+    assert (_ids(chosen), placement) == ([1], {1: 0})
+    assert calls["plan"]["rank_payloads"] == [[100, 6], [101, 7]]

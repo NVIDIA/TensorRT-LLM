@@ -5,22 +5,28 @@ nothing, and does what its field says when declared. Device-free: the engine obj
 their constructors and given only the state the code under test reads."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 
 from tensorrt_llm._torch.distributed import ops as distributed_ops
+from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_module
 from tensorrt_llm._torch.pyexecutor import runtime_hooks as runtime_hooks_module
 from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kvcm2
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor, _arm_runtime_opt_ins
+from tensorrt_llm._torch.pyexecutor.py_executor import (
+    PyExecutor,
+    _arm_runtime_opt_ins,
+    _num_inflight_kv_sends,
+)
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.pyexecutor.sampler.ops import flashinfer as sampler_flashinfer
 from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import DefaultADPRouter
 from tensorrt_llm._torch.pyexecutor.scheduler.rank_state import RankState
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
 from tensorrt_llm._torch.speculative import interface as spec_interface
-from tensorrt_llm._torch.speculative.interface import SpecMetadata
+from tensorrt_llm._torch.speculative.interface import SpecMetadata, SpecWorkerBase
 
 pytestmark = pytest.mark.cpu_only
 
@@ -80,6 +86,58 @@ def test_the_resize_guard_clamps_or_skips_an_update_that_does_not_fit(
     ) == counts
 
 
+class _Cache:
+    def __init__(self, capacity, history_length):
+        self.is_active = True
+        self.capacity = capacity
+        self.history_length = history_length
+        self.resizes = []
+
+    def resize(self, capacity, history_length):
+        self.resizes.append((capacity, history_length))
+        if capacity is not None:
+            self.capacity = capacity
+        self.history_length = history_length
+        return True
+
+
+def test_a_skipped_update_consumes_its_step_and_leaves_the_next_one_usable():
+    manager = _guarded_manager()
+    manager.is_draft = True  # Leaves out the target's draft-token relocation.
+    manager.kv_cache_type = None
+    manager._keep_growth_block = False
+    manager._sharing = None
+    cache = _Cache(capacity=40, history_length=20)
+    manager.kv_cache_map = {7: cache}
+    manager._inflight_draft_lens = {7: [3, 3]}
+    manager._allocated_draft_lens = {7: 3}
+    commits = []
+    manager.try_commit_generation_blocks = commits.append
+    histories = iter([45, 22])
+    manager._generation_history_length = lambda req: next(histories)
+    request = SimpleNamespace(
+        py_request_id=7,
+        is_attention_dp_dummy=False,
+        is_dummy_request=False,
+        state=kvcm2.LlmRequestState.GENERATION_IN_PROGRESS,
+        py_num_accepted_draft_tokens=1,
+        py_rewind_len=0,
+    )
+    batch = SimpleNamespace(generation_requests=[request])
+
+    # The cache (capacity 40) is shorter than the requested history (45): skipped.
+    manager.update_resources(batch)
+    assert cache.resizes == [] and commits == []
+    assert manager._inflight_draft_lens == {7: [3]}
+    assert 7 not in manager._allocated_draft_lens
+    assert manager._resize_guard_counts["skipped"] == 1
+
+    # The next step's update fits and goes through, with its own in-flight width.
+    manager.update_resources(batch)
+    assert cache.resizes == [(40 - 2, 22)] and commits == [request]
+    assert manager._inflight_draft_lens == {}
+
+
 # ---- kv_send_reap --------------------------------------------------------------------------------
 
 
@@ -89,7 +147,7 @@ def _reap_executor(armed: bool) -> PyExecutor:
     executor.kv_cache_transceiver = object()
     executor._pending_transfer_responses = [object()]
     executor._pending_response_terminations = [object(), object()]
-    executor.disagg = SimpleNamespace(_pending_timed_out_requests=[object()])
+    executor._disagg_coordinator = SimpleNamespace(_pending_timed_out_requests=[object()])
     executor.async_transfer_manager = SimpleNamespace(
         requests_in_transfer=lambda: {1: object(), 2: object(), 3: object()}
     )
@@ -98,7 +156,11 @@ def _reap_executor(armed: bool) -> PyExecutor:
 
 @pytest.mark.parametrize("armed, expected", [(False, 0), (True, 1 + 2 + 1 + 3)])
 def test_in_flight_sends_and_buffered_responses_count_only_with_the_opt_in(armed, expected):
-    assert _reap_executor(armed)._num_inflight_kv_sends() == expected
+    assert _num_inflight_kv_sends(_reap_executor(armed)) == expected
+
+
+def test_an_executor_stand_in_without_the_opt_in_counts_no_sends():
+    assert _num_inflight_kv_sends(SimpleNamespace()) == 0
 
 
 def test_the_rank_state_counts_in_flight_sends_as_retiring():
@@ -139,6 +201,45 @@ def test_unchanged_slot_ids_are_not_copied_again_with_the_opt_in(monkeypatch):
     assert copies == [[3, 1], [3, 1, 4], [3, 1, 4]]
 
 
+def test_slot_ids_staged_by_a_discarded_step_are_copied_again(monkeypatch):
+    metadata, copies = _slot_metadata(monkeypatch, changed_only=True)
+    metadata._upload_batch_slot_ids([3, 1])
+    # The step failed and its staged copies were discarded (DecoderRunner.forward).
+    metadata.forget_batch_slot_ids_upload()
+    metadata._upload_batch_slot_ids([3, 1])
+    metadata._upload_batch_slot_ids([3, 1])
+
+    assert copies == [[3, 1], [3, 1]]
+
+
+# ---- block verification override -----------------------------------------------------------------
+
+
+def test_the_block_verify_override_gets_the_gathered_rows_or_declines(monkeypatch):
+    stock = (torch.tensor([[1, 2, 0]]), torch.tensor([2]))
+    monkeypatch.setattr(spec_interface, "counter_uniforms", lambda seed, offset, num_drafts: None)
+    monkeypatch.setattr(spec_interface, "block_verify", lambda *args, **kwargs: stock)
+    sampler = object()
+    seen = []
+    handled = (torch.tensor([[3, 0, 0]]), torch.tensor([0]))
+    worker = SimpleNamespace(
+        _block_verify_emitted_sampler=lambda spec_metadata, seed, offset: sampler,
+        _block_verify_override=lambda *args: seen.append(args) or handled,
+    )
+    draft_tokens = torch.zeros(2, 2, dtype=torch.int32)
+    draft_probs, target_probs = torch.zeros(2, 2, 3), torch.zeros(2, 3, 3)
+    seed, offset = torch.zeros(2), torch.ones(2)
+    args = (None, draft_tokens, draft_probs, target_probs, seed, offset)
+
+    assert SpecWorkerBase._block_verify(worker, *args) is handled
+    (call,) = seen
+    expected = (draft_probs, None, draft_tokens, target_probs, seed, offset, sampler)
+    assert len(call) == len(expected) and all(a is b for a, b in zip(call, expected))
+
+    worker._block_verify_override = lambda *args: None
+    assert SpecWorkerBase._block_verify(worker, *args) is stock
+
+
 # ---- allreduce_size_heuristic --------------------------------------------------------------------
 
 
@@ -149,6 +250,34 @@ def test_the_allreduce_heuristic_is_armed_only_by_the_opt_in(monkeypatch):
     assert distributed_ops._ALLREDUCE_SIZE_HEURISTIC is False
     _arm_runtime_opt_ins(RuntimeHooks(allreduce_size_heuristic=True))
     assert distributed_ops._ALLREDUCE_SIZE_HEURISTIC is True
+    # A later executor whose model does not opt in turns it back off.
+    _arm_runtime_opt_ins(RuntimeHooks())
+    assert distributed_ops._ALLREDUCE_SIZE_HEURISTIC is False
+
+
+# ---- lean_request_admission ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("lean", [False, True])
+@pytest.mark.parametrize("in_range", [False, True])
+def test_admission_checks_the_token_range_in_one_pass_only_with_the_opt_in(lean, in_range):
+    executor = object.__new__(PyExecutor)
+    executor._num_embeddings = 100
+    executor._lean_request_admission = lean
+    executor.model_engine = SimpleNamespace(
+        model=Mock(spec=py_executor_module.DecoderModelForCausalLM)
+    )
+    request = Mock(py_end_id=None, py_prompt_token_bound=None, py_multimodal_data=None)
+    request.check_token_id_range.return_value = in_range
+
+    if in_range:
+        executor._validate_token_id_range(request)
+    else:
+        with pytest.raises(ValueError, match="Token ID out of range"):
+            executor._validate_token_id_range(request)
+
+    expected_kwargs = {"single_pass": True} if lean else {}
+    request.check_token_id_range.assert_called_once_with(100, **expected_kwargs)
 
 
 # ---- no_mix_steps --------------------------------------------------------------------------------
@@ -182,6 +311,18 @@ def test_the_decode_interval_holds_context_back():
     assert scheduler._no_mix_pre_phase2(ctx, gen, None) == (False, [])
     assert scheduler._no_mix_interval_remaining == 0
     assert scheduler._no_mix_pre_phase2(ctx, gen, None) == (True, ctx)
+
+
+def test_the_generation_rows_of_a_context_step_give_back_their_growth():
+    scheduler = _no_mix_scheduler()
+    scheduler.kv_cache_manager = Mock()
+    scheduler._joint_draft_manager = Mock()
+    rows = [SimpleNamespace(py_batch_idx=0), SimpleNamespace(py_batch_idx=1)]
+
+    assert scheduler._no_mix_split(rows) == []
+    for manager in (scheduler.kv_cache_manager, scheduler._joint_draft_manager):
+        assert [call.args[0] for call in manager.revert_allocate_generation.call_args_list] == rows
+    assert [row.py_batch_idx for row in rows] == [None, None]
 
 
 # ---- compute-probs override ----------------------------------------------------------------------
@@ -271,6 +412,7 @@ def test_the_early_fetch_hands_its_requests_and_counts_to_the_next_schedule():
         seen_active.append(list(executor.active_requests))
         executor.num_fetch_requests += 2
         executor.num_fetch_requests_cur_rank += 1
+        executor.active_requests.extend(fetched)
         return fetched
 
     executor._fetch_and_activate_new_requests = fetch
@@ -279,7 +421,7 @@ def test_the_early_fetch_hands_its_requests_and_counts_to_the_next_schedule():
 
     # The pad dummy is set aside during the fetch and stays last.
     assert seen_active == [[running]]
-    assert executor.active_requests == [running, dummy]
+    assert executor.active_requests == [running, *fetched, dummy]
     # The counters advance only when the requests are scheduled.
     assert (executor.num_fetch_requests, executor.num_fetch_requests_cur_rank) == (10, 4)
     assert executor._adp_fetched_early
@@ -287,3 +429,25 @@ def test_the_early_fetch_hands_its_requests_and_counts_to_the_next_schedule():
     assert executor._take_adp_early_fetch() == fetched
     assert (executor.num_fetch_requests, executor.num_fetch_requests_cur_rank) == (12, 5)
     assert not executor._adp_fetched_early and executor._take_adp_early_fetch() == []
+
+
+def test_requests_failed_after_the_early_fetch_are_not_scheduled():
+    executor = _early_fetch_executor()
+    live, failed = object(), object()
+    executor.active_requests = []
+    executor.num_fetch_requests = 0
+    executor.num_fetch_requests_cur_rank = 0
+
+    def fetch():
+        executor.num_fetch_requests += 2
+        executor.num_fetch_requests_cur_rank += 2
+        executor.active_requests.extend([live, failed])
+        return [live, failed]
+
+    executor._fetch_and_activate_new_requests = fetch
+    executor._adp_fetch_after_launch()
+    # The step's error handling fails one of them, taking it out of the active requests.
+    executor.active_requests.remove(failed)
+
+    assert executor._take_adp_early_fetch() == [live]
+    assert (executor.num_fetch_requests, executor.num_fetch_requests_cur_rank) == (2, 2)
