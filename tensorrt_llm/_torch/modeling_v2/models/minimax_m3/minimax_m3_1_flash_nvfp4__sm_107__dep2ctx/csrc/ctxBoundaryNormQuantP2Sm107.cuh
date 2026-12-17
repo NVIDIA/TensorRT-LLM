@@ -42,22 +42,35 @@ constexpr int kCbnqP2Chunks = 2;       // 8-element chunks per thread
 constexpr int kCbnqP2MaxThreads = 384; // hidden / 16 at hidden 6144; the launch bound below
 constexpr int kCbnqP2MinBlocks = 2;    // CTAs per SM: 768 of sm_107's 1024 threads
 
-//! cbnqBlockReduceSum over the virtual 2 x blockDim.x threads: acc0 is virtual thread threadIdx.x's partial sum, acc1
-//! virtual thread threadIdx.x + blockDim.x's. Returns the one-chunk kernel's sum bit for bit (blockDim.x % 32 == 0,
-//! 2 x blockDim.x / 32 <= 32 virtual warps).
-__device__ __forceinline__ float cbnqBlockReduceSumP2(float acc0, float acc1)
+// CBNQ_PN: the same kernel at kChunks = 3 or 4 chunks per thread (hidden / 24 or hidden / 32 threads), so three or
+// four CTAs share an SM (their rings at 2 stages) and three or four rows' serial chains overlap. The virtual-thread
+// argument above holds for any kChunks: physical warp p, half h holds virtual warp p + (blockDim.x / 32) * h, and
+// blockDim.x % 32 == 0 keeps the 4-lane MXFP8 and 2-lane NVFP4 groups inside one chunk-aligned half.
+
+//! cbnqBlockReduceSum over the virtual kChunks x blockDim.x threads: acc[h] is virtual thread
+//! threadIdx.x + h * blockDim.x's partial sum. Returns the one-chunk kernel's sum bit for bit (blockDim.x % 32 == 0,
+//! kChunks x blockDim.x / 32 <= 32 virtual warps).
+template <int kChunks>
+__device__ __forceinline__ float cbnqBlockReduceSumPn(float const (&acc)[kChunks])
 {
     __shared__ float smem[kCbnqWarp];
     int const laneId = threadIdx.x % kCbnqWarp;
     int const warpId = threadIdx.x / kCbnqWarp;
     int const physWarps = blockDim.x / kCbnqWarp;
-    int const virtWarps = kCbnqP2Chunks * physWarps;
-    acc0 = cbnqWarpReduceSum(acc0);
-    acc1 = cbnqWarpReduceSum(acc1);
+    int const virtWarps = kChunks * physWarps;
+    float red[kChunks];
+#pragma unroll
+    for (int h = 0; h < kChunks; ++h)
+    {
+        red[h] = cbnqWarpReduceSum(acc[h]);
+    }
     if (laneId == 0)
     {
-        smem[warpId] = acc0;
-        smem[warpId + physWarps] = acc1;
+#pragma unroll
+        for (int h = 0; h < kChunks; ++h)
+        {
+            smem[warpId + physWarps * h] = red[h];
+        }
     }
     __syncthreads();
     float val = laneId < virtWarps ? smem[laneId] : 0.f;
@@ -65,16 +78,16 @@ __device__ __forceinline__ float cbnqBlockReduceSumP2(float acc0, float acc1)
     return val;
 }
 
-//! The P2 form of ctxBoundaryNormQuantKernel (same template flags, same arguments): block = hidden / 16 threads, two
-//! chunks per thread.
-template <int kStages, bool kAdd, bool kNorm, bool kMx, bool kF32, bool kFp4>
-__global__ void __launch_bounds__(kCbnqP2MaxThreads, kCbnqP2MinBlocks) ctxBoundaryNormQuantP2Kernel(CbnqArgs const args)
+//! The kChunks form of ctxBoundaryNormQuantKernel (same template flags, same arguments): block = hidden / (8 x kChunks)
+//! threads, kChunks chunks per thread. kChunks = 2 is the CBNQ_P2 kernel.
+template <int kChunks, int kStages, bool kAdd, bool kNorm, bool kMx, bool kF32, bool kFp4>
+__global__ void __launch_bounds__(kCbnqMaxThreads / kChunks, kChunks) ctxBoundaryNormQuantPnKernel(CbnqArgs const args)
 {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
     extern __shared__ __align__(128) uint8_t cbnqSmem[];
     int const rows = args.rows;
     int const hidden = args.hidden;
-    int const half = blockDim.x; // = hidden / 16: virtual thread c = threadIdx.x + half * h
+    int const half = blockDim.x; // = hidden / (8 x kChunks): virtual thread c = threadIdx.x + half * h
     int const colThreads = hidden / kCbnqPacked;
     int const numKTiles = hidden / 128;
     int const numQuads = cbnqNumQuads(rows);
@@ -99,9 +112,9 @@ __global__ void __launch_bounds__(kCbnqP2MaxThreads, kCbnqP2MinBlocks) ctxBounda
     cudaGridDependencySynchronize();
 
     float const fp4SfScale = kFp4 ? args.fp4GlobalScale[0] : 1.0f;
-    CbnqPackedBf16 weightVec[kCbnqP2Chunks];
+    CbnqPackedBf16 weightVec[kChunks];
 #pragma unroll
-    for (int h = 0; h < kCbnqP2Chunks; ++h)
+    for (int h = 0; h < kChunks; ++h)
     {
         weightVec[h].packed = *reinterpret_cast<int4 const*>(args.weight + (threadIdx.x + half * h) * kCbnqPacked);
     }
@@ -142,7 +155,7 @@ __global__ void __launch_bounds__(kCbnqP2MaxThreads, kCbnqP2MinBlocks) ctxBounda
                 if constexpr (kMx)
                 {
 #pragma unroll
-                    for (int h = 0; h < kCbnqP2Chunks; ++h)
+                    for (int h = 0; h < kChunks; ++h)
                     {
                         int const c = threadIdx.x + half * h;
                         if (c % 4 == 0)
@@ -159,9 +172,9 @@ __global__ void __launch_bounds__(kCbnqP2MaxThreads, kCbnqP2MinBlocks) ctxBounda
             ++consumed;
             cbnqWait(&bars[s], parity);
             uint8_t const* const stage = ring + s * stageBytes;
-            CbnqPackedBf16 interVec[kCbnqP2Chunks];
+            CbnqPackedBf16 interVec[kChunks];
 #pragma unroll
-            for (int h = 0; h < kCbnqP2Chunks; ++h)
+            for (int h = 0; h < kChunks; ++h)
             {
                 int const offset = (threadIdx.x + half * h) * kCbnqPacked;
                 interVec[h].packed = *reinterpret_cast<int4 const*>(stage + offset * 2);
@@ -173,9 +186,9 @@ __global__ void __launch_bounds__(kCbnqP2MaxThreads, kCbnqP2MinBlocks) ctxBounda
                 }
             }
             cbnqFenceProxyAsync();
-            float acc[kCbnqP2Chunks];
+            float acc[kChunks];
 #pragma unroll
-            for (int h = 0; h < kCbnqP2Chunks; ++h)
+            for (int h = 0; h < kChunks; ++h)
             {
                 if constexpr (kAdd)
                 {
@@ -185,7 +198,7 @@ __global__ void __launch_bounds__(kCbnqP2MaxThreads, kCbnqP2MinBlocks) ctxBounda
                 }
                 acc[h] = cbnqAccumulate(0.f, interVec[h]);
             }
-            float const sum = cbnqBlockReduceSumP2(acc[0], acc[1]);
+            float const sum = cbnqBlockReduceSumPn<kChunks>(acc);
             // Every thread has read stage s (its reads precede the reduction's barrier): refill it kStages rows ahead.
             if (threadIdx.x == 0 && pq < numQuads)
             {
@@ -196,7 +209,7 @@ __global__ void __launch_bounds__(kCbnqP2MaxThreads, kCbnqP2MinBlocks) ctxBounda
             }
             float const denom = rsqrtf(sum / hidden + args.eps);
 #pragma unroll
-            for (int h = 0; h < kCbnqP2Chunks; ++h)
+            for (int h = 0; h < kChunks; ++h)
             {
                 int const c = threadIdx.x + half * h;
                 int64_t const rowOffset = static_cast<int64_t>(row) * hidden + c * kCbnqPacked;
@@ -238,11 +251,11 @@ __global__ void __launch_bounds__(kCbnqP2MaxThreads, kCbnqP2MinBlocks) ctxBounda
                         = tensorrt_llm::kernels::cvt_warp_fp16_to_fp4<__nv_bfloat16, 16, false>(fp4In, fp4SfScale, sf4);
                 }
             }
-            // cbnqBlockReduceSumP2's shared memory and the staged NVFP4 scale row are written again by the next row.
+            // cbnqBlockReduceSumPn's shared memory and the staged NVFP4 scale row are written again by the next row.
             __syncthreads();
             if constexpr (kFp4)
             {
-                // hidden / 256 <= hidden / 16 threads: one pass.
+                // hidden / 256 <= hidden / (8 x kChunks) threads: one pass.
                 if (threadIdx.x < hidden / 256)
                 {
                     reinterpret_cast<int4*>(args.fp4SfOut + static_cast<int64_t>(row) * args.fp4SfStride)[threadIdx.x]
@@ -252,7 +265,8 @@ __global__ void __launch_bounds__(kCbnqP2MaxThreads, kCbnqP2MinBlocks) ctxBounda
         }
         if constexpr (kMx)
         {
-            // hidden / 128 <= hidden / 16 threads: one pass (get_sf_out_offset_128x4's 16-byte group mResidue).
+            // hidden / 128 <= hidden / (8 x kChunks) threads (kChunks <= 16): one pass (get_sf_out_offset_128x4's
+            // 16-byte group mResidue).
             __syncthreads();
             if (threadIdx.x < numKTiles)
             {

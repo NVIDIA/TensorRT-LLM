@@ -56,11 +56,14 @@ def _layer(backend):
     return SimpleNamespace(block_sparse_moe=SimpleNamespace(experts=_Experts(backend)))
 
 
-def _metadata(slots, dummy=DUMMY, num_contexts=0):
+def _metadata(slots, dummy=DUMMY, num_contexts=0, num_ctx_tokens=None):
     spec = SimpleNamespace(
         batch_slot_ids=torch.tensor(slots), dummy_slot_row=dummy, is_ragged_verify=False
     )
-    return SimpleNamespace(num_contexts=num_contexts, num_seqs=len(slots)), spec
+    ctx_tokens = num_contexts if num_ctx_tokens is None else num_ctx_tokens
+    return SimpleNamespace(
+        num_contexts=num_contexts, num_seqs=len(slots), num_ctx_tokens=ctx_tokens
+    ), spec
 
 
 def test_the_mask_marks_the_padding_requests_rows():
@@ -74,12 +77,23 @@ def test_the_mask_marks_the_padding_requests_rows():
     assert state.mask is None
 
 
-@pytest.mark.parametrize("case", ["context", "uneven", "unpublished", "no_spec", "no_attn"])
+@pytest.mark.parametrize("slots", [[3, DUMMY, DUMMY, 1], [DUMMY], [1, 2]])
+def test_the_one_launch_masks_are_the_stock_masks(slots):
+    """The row mask (uint8, contiguous) and the request mask, from one comparison launch, are the stock masks."""
+    state = pad_mask.PadMask()
+    attn, spec = _metadata(slots)
+    state.begin(attn, spec, len(slots) * ROWS)
+    want = torch.tensor([s == DUMMY for s in slots])
+    assert state.mask.dtype == torch.uint8 and state.mask.is_contiguous()
+    assert torch.equal(state.mask, want.to(torch.uint8).repeat_interleave(ROWS))
+    assert state.requests.dtype == torch.bool and torch.equal(state.requests, want)
+
+
+@pytest.mark.parametrize("case", ["uneven", "unpublished", "no_spec", "no_attn"])
 def test_no_mask_outside_a_uniform_generation_step(case):
     attn, spec = _metadata(
         [3, DUMMY, DUMMY, 1],
         dummy=0 if case == "unpublished" else DUMMY,
-        num_contexts=1 if case == "context" else 0,
     )
     state = pad_mask.PadMask()
     state.begin(
@@ -88,6 +102,19 @@ def test_no_mask_outside_a_uniform_generation_step(case):
         4 * ROWS + (1 if case == "uneven" else 0),
     )
     assert state.mask is None
+
+
+def test_a_mixed_step_masks_only_its_generation_padding_rows():
+    """A mixed step (context rows first, as the start-up warm-up runs one) masks its generation padding rows only; the
+    LC2 skip stays off there."""
+    state = pad_mask.PadMask()
+    state.lc2_layers = 60
+    attn, spec = _metadata([5, 6, 2, DUMMY, 3], num_contexts=2, num_ctx_tokens=7)
+    state.begin(attn, spec, 7 + 3 * ROWS)
+    assert state.mask.tolist() == [0] * 7 + [0] * ROWS + [1] * ROWS + [0] * ROWS
+    assert state.requests is None
+    seq_lens = torch.tensor([8, 8, 8], dtype=torch.int32)
+    assert state.lc2_seq_lens(seq_lens) is seq_lens
 
 
 def test_a_launch_of_the_mask_rows_takes_it_and_others_take_none():
@@ -131,6 +158,9 @@ def test_a_taken_lc2_call_reads_the_masked_lengths(monkeypatch):
     calls = []
     monkeypatch.setattr(lc2_decode, "lc2_op", lambda: lambda *args: calls.append(args))
     monkeypatch.setattr(lc2_decode, "decline_reason", lambda *args: None)
+    # Only LC2 takes the call: the FlashInfer-derived MSA program and OWN-T are not built here.
+    monkeypatch.setattr(lc2_decode, "msa_fi_op", lambda: None)
+    monkeypatch.setattr(lc2_decode, "own_t_op", lambda: None)
     monkeypatch.setattr(pad_mask, "LC2_PAD_SKIP", True)
     monkeypatch.setattr(lc2_decode, "_PAD_ROWS", None)
     state = pad_mask.PadMask()

@@ -33,7 +33,8 @@
 // block, so the result is the same top-16 set.
 //
 // On sm_107, tiles of at most kNarrowMaxBlocks blocks take selectPrefillNarrowKernel instead (same table, 8 lanes per
-// row; see its comment).
+// row; see its comment). On sm_107 the row-major launch takes the warp-per-row selects of selectPrefillLeanSm107.cuh /
+// selectPrefillKeyedSm107.cuh instead of both (same table).
 //
 // Row-major scores (DEP2CTX_TSEL_ROWS, invokeMinimaxM3SelectPrefillTileRows): element (head, block, query) at
 // scores[head * headStride + block + query * queryStride], the layout the Q8KV8 prefill scorer writes ([T * H, pitch],
@@ -42,6 +43,10 @@
 // below the tile's longest row and the 32 stride-class minima per row) is the same as the head-major staging leaves,
 // so the select phase, and the table, are the same bit for bit; see the kRowMajor branch.
 
+#include "minimax_m3/csrc/m31/selectPrefillGkeySm107.cuh"
+#include "minimax_m3/csrc/m31/selectPrefillKeyedSm107.cuh"
+#include "minimax_m3/csrc/m31/selectPrefillLeanSm107.cuh"
+#include "minimax_m3/csrc/m31/selectPrefillRegSm107.cuh"
 #include "minimax_m3/csrc/m31/selectPrefillTileSm103.h"
 #include "tensorrt_llm/modeling_v2/common/namespace.h"
 
@@ -937,6 +942,80 @@ cudaError_t launchSelectPrefillTile(float const* scores, int64_t headStride, int
                     narrowAllowed ? "not sm_107" : "TRTLLM_M31_DISABLE_TSEL_NARROW=1");
             }
         });
+    if constexpr (kRowMajor)
+    {
+        // Row-major scores on sm_107 (unit block stride): one warp per (query, head) row, no shared-memory staging.
+        // TSEL_LEAN (16-byte aligned rows of at most 12 float4s per lane): the keyed body with the row loads issued
+        // before the row's count, a rung per 128 blocks and the output order from per-group ballots; TSEL_KEYED
+        // otherwise: a bit-mask candidate gather, a warp-reduction trim and a 16-wide final sort, register rungs up to
+        // kRegMaxBlocks blocks, wider rows streamed. Same table as the tile / narrow kernels below, bit for bit.
+        if (narrowArch && blockStride == 1)
+        {
+            namespace sr = minimaxM31SelectReg;
+            namespace sk = minimaxM31SelectKeyed;
+            namespace sl = minimaxM31SelectLean;
+            int64_t const rows = static_cast<int64_t>(totalQ) * numKvHeads;
+            dim3 const grid(static_cast<unsigned>((rows + sr::kRegWarps - 1) / sr::kRegWarps));
+            dim3 const block(sr::kRegWarps * 32);
+            auto launchReg = [&](auto kernel, char const* name)
+            {
+                common::launchWithPdlWhenEnabled(name, kernel, grid, block, 0, stream, scores, headStride, queryStride,
+                    nValidBlocks, out, outQueryStride, outHeadStride, numKvHeads, numBlocks, totalQ, initBlocks,
+                    localBlocks);
+            };
+            bool const rowsAligned
+                = (reinterpret_cast<uintptr_t>(scores) & 15) == 0 && headStride % 4 == 0 && queryStride % 4 == 0;
+            if (rowsAligned)
+            {
+                bool launched = true;
+                char const* const kLeanName = "minimaxM31SelectPrefillRowsLean";
+                // Rungs of up to sl::kLeanSpecMaxVec float4s issue the row loads early; the widest caps the registers
+                // at 7 CTAs per SM.
+                static_assert(sl::kLeanSpecMaxVec == 7, "the switch below spells the rung policy out");
+                switch (sl::leanVecFor(numBlocks))
+                {
+                case 1: launchReg(sl::selectPrefillRowsLeanKernel<1, true, true>, kLeanName); break;
+                case 2: launchReg(sl::selectPrefillRowsLeanKernel<2, true, true>, kLeanName); break;
+                case 3: launchReg(sl::selectPrefillRowsLeanKernel<3, true, true>, kLeanName); break;
+                case 4: launchReg(sl::selectPrefillRowsLeanKernel<4, true, true>, kLeanName); break;
+                case 5: launchReg(sl::selectPrefillRowsLeanKernel<5, true, true>, kLeanName); break;
+                case 6: launchReg(sl::selectPrefillRowsLeanKernel<6, true, true>, kLeanName); break;
+                case 7: launchReg(sl::selectPrefillRowsLeanKernel<7, true, true>, kLeanName); break;
+                case 8: launchReg(sl::selectPrefillRowsLeanKernel<8, false, true>, kLeanName); break;
+                case 9: launchReg(sl::selectPrefillRowsLeanKernel<9, false, true>, kLeanName); break;
+                case 10: launchReg(sl::selectPrefillRowsLeanKernel<10, false, true>, kLeanName); break;
+                case 11: launchReg(sl::selectPrefillRowsLeanKernel<11, false, true>, kLeanName); break;
+                case 12: launchReg(sl::selectPrefillRowsLeanKernel<12, false, true, 7>, kLeanName); break;
+                default: launched = false; break;
+                }
+                if (launched)
+                {
+                    return cudaGetLastError();
+                }
+            }
+            switch (numBlocks <= sr::kRegMaxBlocks ? sr::regVecFor2(numBlocks) : 0)
+            {
+            case 1: launchReg(sk::selectPrefillRowsRegKeyedKernel<1>, "minimaxM3SelectPrefillRowsKeyed"); break;
+            case 2: launchReg(sk::selectPrefillRowsRegKeyedKernel<2>, "minimaxM3SelectPrefillRowsKeyed"); break;
+            case 4: launchReg(sk::selectPrefillRowsRegKeyedKernel<4>, "minimaxM3SelectPrefillRowsKeyed"); break;
+            case 6: launchReg(sk::selectPrefillRowsRegKeyedKernel<6>, "minimaxM3SelectPrefillRowsKeyed"); break;
+            case 8: launchReg(sk::selectPrefillRowsRegKeyedKernel<8>, "minimaxM3SelectPrefillRowsKeyed"); break;
+            case 10: launchReg(sk::selectPrefillRowsRegKeyedKernel<10>, "minimaxM3SelectPrefillRowsKeyed"); break;
+            case 12: launchReg(sk::selectPrefillRowsRegKeyedKernel<12>, "minimaxM3SelectPrefillRowsKeyed"); break;
+            default:
+                if (numBlocks <= sk::kKeyedStreamTightBlocks)
+                {
+                    launchReg(sk::selectPrefillRowsStreamKeyedKernel<8>, "minimaxM3SelectPrefillRowsStreamKeyed");
+                }
+                else
+                {
+                    launchReg(sk::selectPrefillRowsStreamKeyedKernel<6>, "minimaxM3SelectPrefillRowsStreamKeyed");
+                }
+                break;
+            }
+            return cudaGetLastError();
+        }
+    }
     if (narrow && numBlocks <= kNarrowMaxBlocks)
     {
         dim3 const grid((totalQ + kNarrowRowsPerCta - 1) / kNarrowRowsPerCta, numKvHeads);
@@ -980,6 +1059,28 @@ cudaError_t invokeMinimaxM3SelectPrefillTileRows(float const* scores, int64_t he
 {
     return launchSelectPrefillTile<true>(scores, headStride, /*blockStride=*/1, queryStride, nValidBlocks, out,
         outQueryStride, outHeadStride, numKvHeads, numBlocks, totalQ, initBlocks, localBlocks, stream, narrow);
+}
+
+cudaError_t invokeMinimaxM31SelectPrefillGkeyRows(float const* scores, int64_t headStride, int64_t queryStride,
+    int32_t const* groupKeys, int64_t keyHeadStride, int64_t keyQueryStride, int32_t const* nValidBlocks, int32_t* out,
+    int64_t outQueryStride, int64_t outHeadStride, int32_t numKvHeads, int32_t numBlocks, int32_t totalQ,
+    cudaStream_t stream)
+{
+    if (totalQ == 0 || numKvHeads == 0)
+    {
+        return cudaSuccess;
+    }
+    namespace sg = minimaxM31SelectGkey;
+    int64_t const rows = static_cast<int64_t>(totalQ) * numKvHeads;
+    dim3 const grid(static_cast<unsigned>((rows + sg::kGkeyWarps - 1) / sg::kGkeyWarps));
+    dim3 const block(sg::kGkeyWarps * 32);
+    // Rows past the lane-bound caps take the exact tie-aware bound; rows of at most sg::kRegKeyGroups groups keep
+    // their group keys in registers between the bound and the qualifying-group pass. Same table either way.
+    common::launchWithPdlWhenEnabled("minimaxM31SelectPrefillRowsGkey",
+        sg::selectPrefillRowsGkeyKernel<8, true, true, true>, grid, block, 0, stream, scores, headStride, queryStride,
+        groupKeys, keyHeadStride, keyQueryStride, nValidBlocks, out, outQueryStride, outHeadStride, numKvHeads,
+        numBlocks, totalQ);
+    return cudaGetLastError();
 }
 
 } // namespace kernels::minimaxM31Sm103

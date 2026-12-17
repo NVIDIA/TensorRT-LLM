@@ -46,14 +46,13 @@ def _kv_diagnostics(snapshot: Mapping[MetricKey, MetricValue], *, movement_fresh
         )
 
     hot_pools, movements = kv_pool_rows(snapshot)
-    groups = (
-        None
-        if hot_pools is None and movements is None
-        else tuple(sorted(set(hot_pools or ()) | set(movements or ())))
-    )
-    fields["kv_pool_group_ids"] = (
-        "N/A" if groups is None else "/".join(map(str, groups)) if groups else "[]"
-    )
+    if hot_pools is None and movements is None:
+        # No pool rows at all (e.g. KV cache manager v2): the per-pool fields would all read N/A. Leaving them out
+        # keeps the line under the 1024-byte message Slurm's stdio relay forwards; a longer line is split there and
+        # interleaved with the other ranks' lines of the same output file.
+        return ", ".join(f"{name} = {value}" for name, value in fields.items())
+    groups = tuple(sorted(set(hot_pools or ()) | set(movements or ())))
+    fields["kv_pool_group_ids"] = "/".join(map(str, groups)) if groups else "[]"
     for name, source in (
         ("kv_free_blocks", "freeNumBlocks"),
         ("kv_evictable_blocks", "evictableNumBlocks"),

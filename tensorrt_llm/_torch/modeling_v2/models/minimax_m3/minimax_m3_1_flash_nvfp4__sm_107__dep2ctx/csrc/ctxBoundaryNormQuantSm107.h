@@ -40,7 +40,7 @@ struct CtxBoundaryNormQuantParams
     __nv_bfloat16 const* residual = nullptr; //!< [rows, hidden], or null: inter already holds the sum (norm only)
     __nv_bfloat16 const* weight = nullptr;   //!< [hidden]
     __nv_bfloat16* normOut = nullptr;        //!< [rows, hidden] BF16 norm, optional
-    uint64_t* qOut = nullptr;                //!< [rows, hidden] E4M3 (with residual: required)
+    uint64_t* qOut = nullptr;                //!< [rows, hidden] E4M3 (with residual: see invoke)
     uint8_t* sfOut = nullptr;                //!< swizzled 128x4 UE8M0 scales of ceil(rows / 128) * 128 rows
     float* f32Out = nullptr;                 //!< [rows, hidden] FP32 widening of the norm, optional
     uint32_t* fp4Out = nullptr;              //!< NVFP4 rows (hidden / 2 bytes each), optional
@@ -70,7 +70,8 @@ struct CtxBoundaryNormQuantParams
 bool ctxBoundaryNormQuantSupported(int hidden);
 
 //! Launches the boundary on stream. Returns cudaErrorInvalidValue for a combination of outputs it has no form for
-//! (with residual: qOut / sfOut required; without: normOut only), cudaErrorNotSupported on an unsupported hidden size
+//! (with residual: qOut / sfOut required, except the stage form fp4Out + exactly one of normOut / f32Out; without:
+//! normOut only), cudaErrorNotSupported on an unsupported hidden size
 //! or device (sm_10x only), else the launch's error.
 cudaError_t invokeCtxBoundaryNormQuant(CtxBoundaryNormQuantParams const& params, bool enablePdl, cudaStream_t stream);
 
@@ -78,8 +79,9 @@ cudaError_t invokeCtxBoundaryNormQuant(CtxBoundaryNormQuantParams const& params,
 cudaError_t ctxBoundaryNormQuantLaunchShape(
     CtxBoundaryNormQuantParams const& params, int* ctasPerSm, int* grid, int* smemBytes);
 
-//! The launch form as well: chunks per thread (2: the CBNQ_P2 kernel at hidden / 16 threads, two CTAs per SM; 1: the
-//! hidden / 8-thread kernel) and the ring depth, with the launch shape; for tests and the MB.
+//! The launch form as well: chunks per thread (3: the CBNQ_PN kernel at hidden / 24 threads, three CTAs per SM; 2: the
+//! CBNQ_P2 kernel at hidden / 16 threads, two CTAs per SM; 1: the hidden / 8-thread kernel) and the ring depth, with
+//! the launch shape; for tests and the MB.
 cudaError_t ctxBoundaryNormQuantLaunchForm(CtxBoundaryNormQuantParams const& params, int* chunksPerThread,
     int* ctasPerSm, int* grid, int* smemBytes, int* stages);
 

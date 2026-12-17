@@ -4193,7 +4193,7 @@ index 830343e..cf49dc2 100644
  
  def run_build_k2q_csr(
 diff --git a/python/fmha_sm100/cute/src/sm100/build_k2q_csr/build_k2q_csr.cu b/python/fmha_sm100/cute/src/sm100/build_k2q_csr/build_k2q_csr.cu
-index 8ee5457..720fa4b 100644
+index 8ee5457c50cd4d0bab15c8f02b10210ec418d215..43925fe6eb14033c455ba90fe04808e5d712f7ee 100644
 --- a/python/fmha_sm100/cute/src/sm100/build_k2q_csr/build_k2q_csr.cu
 +++ b/python/fmha_sm100/cute/src/sm100/build_k2q_csr/build_k2q_csr.cu
 @@ -1,4 +1,5 @@
@@ -4798,7 +4798,7 @@ index 8ee5457..720fa4b 100644
      };
  
      if (kWarps_pick == 4) {
-@@ -821,7 +1256,687 @@ void run_build_k2q_csr_with_schedule(
+@@ -821,7 +1256,1247 @@ void run_build_k2q_csr_with_schedule(
      }
  }
  
@@ -4859,7 +4859,9 @@ index 8ee5457..720fa4b 100644
 +}
 +
 +
-+// MiniMax-M3.1 K2Q-FAST: the LPT issue order by RANK (the same unique key as k2q_lpt_sort_kernel). Each CTA loads every live
++// MiniMax-M3.1 K2Q-FAST: the LPT issue order by RANK (the same unique key as k2q_lpt_sort_kernel). s_q == 0 drops the
++// row index from the key (K2Q_WIDE: the emitted work items are unique in (head_kv, row_linear, q_begin), so the index
++// never decides their order and the ranks are the same permutation); the bitonic kernel needs it to gather. Each CTA loads every live
 +// key into SMEM; a WARP owns a row (< work_count): its lanes count the live keys smaller than the row's key, reduce, and
 +// lanes 0-5 copy the row to that rank. Keys are unique, so the ranks are the bitonic sort's permutation exactly; rows at or
 +// past work_count are not touched (the bitonic kernel rewrites them unchanged). 256-thread CTAs of 32 rows (8 warps x 4).
@@ -4873,7 +4875,7 @@ index 8ee5457..720fa4b 100644
 +    for (int i = threadIdx.x; i < wc; i += blockDim.x) {
 +        int const* r = src + (size_t)i * 6;
 +        lpt_rank_keys[i] = ((qcap - (long long)r[3]) << s_c) | ((long long)r[0] << s_h) | ((long long)r[1] << s_r)
-+            | ((long long)r[2] << s_q) | (long long)i;
++            | ((long long)r[2] << s_q) | (s_q > 0 ? (long long)i : 0LL);
 +    }
 +    __syncthreads();
 +    int const warp = threadIdx.x >> 5;
@@ -4907,6 +4909,7 @@ index 8ee5457..720fa4b 100644
 +    TORCH_CHECK(work_count.is_cuda() && work_count.scalar_type() == at::kInt && work_count.numel() >= 1,
 +                "work_count must be int32 on CUDA");
 +    int const n = (int)scheduler_metadata.size(0);
++    if (s_q == 0 && !k2q_fast_enabled()) return false;  // the bitonic kernel gathers through the index field
 +    int npad = 2;
 +    while (npad < n) npad <<= 1;
 +    size_t const smem = (size_t)npad * sizeof(long long);
@@ -4969,14 +4972,15 @@ index 8ee5457..720fa4b 100644
 +    return rb_self > level ? rows_before + active_before : -1;
 +}
 +
-+template <int kTopK, int kBlockK, int kWarps, int kIters>
++template <int kTopK, int kBlockK, int kWarps, int kIters, bool kHeadGrid = false>
 +__global__ void k2q_fused_hist_kernel(
 +    int const* __restrict__ q2k, int const* __restrict__ cu_q, int const* __restrict__ cu_k,
 +    int* __restrict__ row_map, int* __restrict__ row_coords,
 +    int* __restrict__ row_counts, int* __restrict__ tile_counts, short* __restrict__ edge_rank,
 +    int* __restrict__ q_idx, int* __restrict__ row_ptr, int* __restrict__ scheduler_metadata,
 +    int* __restrict__ work_count, int work_capacity,
-+    int H, int B, int S_Q, int total_rows, int max_kv_blocks, int q_per_cta, int q_per_warp)
++    int H, int B, int S_Q, int total_rows, int max_kv_blocks, int q_per_cta, int q_per_warp,
++    int* __restrict__ edge_pack)
 +{
 +    constexpr int kQPerIter = kWarpSize / kTopK;
 +    constexpr int kThreads = kWarps * kWarpSize;
@@ -4988,10 +4992,11 @@ index 8ee5457..720fa4b 100644
 +    int lane = tid & 31;
 +    int c = blockIdx.x;
 +
-+    // The memsets' fills and the row map / row coords tables (k2q_build_row_map_kernel), grid-stride.
++    // The memsets' fills and the row map / row coords tables (k2q_build_row_map_kernel), grid-stride over every CTA.
 +    {
-+        long long const gt = (long long)blockIdx.x * kThreads + tid;
-+        long long const gs = (long long)gridDim.x * kThreads;
++        long long const cta = (long long)blockIdx.y * gridDim.x + blockIdx.x;
++        long long const gt = cta * kThreads + tid;
++        long long const gs = (long long)gridDim.x * gridDim.y * kThreads;
 +        long long const nq = (long long)H * S_Q * kTopK;
 +        for (long long i = gt; i < nq; i += gs) q_idx[i] = -1;
 +        long long const nm = (long long)work_capacity * 6;
@@ -5030,7 +5035,10 @@ index 8ee5457..720fa4b 100644
 +    int packed_per_warp = (total_rows + 1) >> 1;
 +    int* my_hist = smem_hist_int + warp_id * packed_per_warp;
 +
-+    for (int h = 0; h < H; ++h) {
++    // kHeadGrid: one CTA per (q tile, head), blockIdx.y = head; otherwise one CTA walks every head.
++    int const h_begin = kHeadGrid ? (int)blockIdx.y : 0;
++    int const h_end = kHeadGrid ? (int)blockIdx.y + 1 : H;
++    for (int h = h_begin; h < h_end; ++h) {
 +        for (int i = lane; i < packed_per_warp; i += kWarpSize) my_hist[i] = 0;
 +        __syncwarp();
 +        int const* head_q2k = q2k + (size_t)h * S_Q * kTopK;
@@ -5086,26 +5094,44 @@ index 8ee5457..720fa4b 100644
 +            }
 +        }
 +        __syncthreads();
-+        short* head_rank = edge_rank + (size_t)h * S_Q * kTopK;
-+        #pragma unroll
-+        for (int it = 0; it < kIters; ++it) {
-+            int qi = q_start_warp + it * kQPerIter + q_in_iter;
-+            if (row[it] >= 0)
-+                head_rank[(size_t)qi * kTopK + slot_in_q] = (short)(rank[it] + read_int16_packed(my_hist, row[it]));
++        if (edge_pack != nullptr) {
++            // K2Q_ROWPACK: (row << 16) | rank for every element of the tile, -1 for an element without a row.
++            int* head_pack = edge_pack + (size_t)h * S_Q * kTopK;
++            #pragma unroll
++            for (int it = 0; it < kIters; ++it) {
++                int qi = q_start_warp + it * kQPerIter + q_in_iter;
++                if (qi < q_end_warp)
++                    head_pack[(size_t)qi * kTopK + slot_in_q]
++                        = row[it] >= 0 ? (row[it] << 16) | (rank[it] + read_int16_packed(my_hist, row[it])) : -1;
++            }
++        } else {
++            short* head_rank = edge_rank + (size_t)h * S_Q * kTopK;
++            #pragma unroll
++            for (int it = 0; it < kIters; ++it) {
++                int qi = q_start_warp + it * kQPerIter + q_in_iter;
++                if (row[it] >= 0)
++                    head_rank[(size_t)qi * kTopK + slot_in_q] = (short)(rank[it] + read_int16_packed(my_hist, row[it]));
++            }
 +        }
-+        if (h + 1 < H) __syncthreads();
++        if (h + 1 < h_end) __syncthreads();
 +    }
 +}
 +
 +constexpr int kFusedMidThreads = 1024;
 +constexpr int kFusedPtRows = 32;  // tile-prefix rows per 1024-thread block (one warp per row)
++constexpr int kBlkRankCap = 4096;  // K2Q_BLKRANK: most work items per emission block (else the rank sort runs)
++constexpr int kBlkRankMinItems = 4096;  // K2Q_BLKRANK: smallest schedule capacity that takes it
++constexpr int kBlkRankMaxTarget = 8190;  // K2Q_BLKRANK: largest target_q_per_cta (SMEM histogram of target + 2)
 +
 +__global__ void __launch_bounds__(kFusedMidThreads) k2q_fused_mid_kernel(
 +    int const* __restrict__ row_counts, int* __restrict__ row_ptr, int const* __restrict__ row_coords,
 +    int* __restrict__ lpt_scratch, int* __restrict__ work_count, int* __restrict__ tile_counts,
-+    int H, int total_rows, int G_total, int target_q_per_cta, int work_capacity)
++    int H, int total_rows, int G_total, int target_q_per_cta, int work_capacity,
++    long long* __restrict__ lpt_keys, long long qcap, int s_c, int s_h, int s_r, int s_q, int pt_stride,
++    int* __restrict__ blk_desc, int* __restrict__ blk_suf, int* __restrict__ blk_cnt, int* __restrict__ blk_fallback,
++    int rel_base, int pt_rows)
 +{
-+    extern __shared__ int smem_mid[];
++    extern __shared__ __align__(16) int smem_mid[];
 +    __shared__ int red[kFusedMidThreads / kWarpSize];
 +    k2q_pdl_wait();
 +    k2q_pdl_trigger();
@@ -5113,7 +5139,7 @@ index 8ee5457..720fa4b 100644
 +    int const lane = tid & 31;
 +    int const warp_id = tid >> 5;
 +    int const emit_per_h = (total_rows + kFusedMidThreads - 1) / kFusedMidThreads;
-+    int const pt_per_h = (total_rows + kFusedPtRows - 1) / kFusedPtRows;
++    int const pt_per_h = (total_rows + pt_rows - 1) / pt_rows;
 +    int bid = blockIdx.x;
 +
 +    if (bid < H) {
@@ -5143,6 +5169,101 @@ index 8ee5457..720fa4b 100644
 +        return;
 +    }
 +    bid -= H;
++    if (bid < H * emit_per_h && blk_desc != nullptr) {
++        // K2Q_BLKRANK emission: the block claims ONE contiguous work-index range for its rows (block scan of the
++        // chunk counts, one atomic) and writes the same rows and keys in row order, plus each item's q_count; it then
++        // publishes a suffix table over q_count, suf[v] = items of the block with q_count >= v (v in [0, cap + 1]).
++        int const h = bid / emit_per_h;
++        int const i = (bid - h * emit_per_h) * kFusedMidThreads + tid;
++        int const nv = target_q_per_cta + 2;
++        int* shist = smem_mid;
++        for (int v = tid; v < nv; v += kFusedMidThreads) shist[v] = 0;
++        int const row_count = i < total_rows ? row_counts[(size_t)h * total_rows + i] : 0;
++        int const num_chunks = row_count > 0 ? (row_count + target_q_per_cta - 1) / target_q_per_cta : 0;
++        int x = num_chunks;
++#pragma unroll
++        for (int off = 1; off < 32; off <<= 1) {
++            int nbr = __shfl_up_sync(0xFFFFFFFFu, x, off);
++            if (lane >= off) x += nbr;
++        }
++        __shared__ int blk_tot, blk_base;
++        if (lane == 31) red[warp_id] = x;
++        __syncthreads();
++        if (warp_id == 0) {
++            int const v = red[lane];
++            int y = v;
++#pragma unroll
++            for (int off = 1; off < 32; off <<= 1) {
++                int nbr = __shfl_up_sync(0xFFFFFFFFu, y, off);
++                if (lane >= off) y += nbr;
++            }
++            red[lane] = y - v;
++            if (lane == 31) {
++                blk_tot = y;
++                blk_base = y > 0 ? atomicAdd(work_count, y) : 0;
++            }
++        }
++        __syncthreads();
++        int const tot = blk_tot;
++        int const wbase = blk_base;
++        int const loc = red[warp_id] + x - num_chunks;
++        if (tid == 0) {
++            blk_desc[2 * bid] = wbase;
++            blk_desc[2 * bid + 1] = tot;
++            if (tot > kBlkRankCap || wbase + tot > work_capacity) *blk_fallback = 1;
++        }
++        if (num_chunks > 0) {
++            int const batch_idx = row_coords[(size_t)i * 2];
++            int const kv_block_idx = row_coords[(size_t)i * 2 + 1];
++            for (int cc = 0; cc < num_chunks; ++cc) {
++                int const work_idx = wbase + loc + cc;
++                int const q_begin = cc * target_q_per_cta;
++                int const q_count = min(target_q_per_cta, row_count - q_begin);
++                atomicAdd(&shist[q_count], 1);
++                if (work_idx < work_capacity) {
++                    int* meta = lpt_scratch + (size_t)work_idx * 6;
++                    meta[0] = h;
++                    meta[1] = i;
++                    meta[2] = q_begin;
++                    meta[3] = q_count;
++                    meta[4] = batch_idx;
++                    meta[5] = kv_block_idx;
++                    lpt_keys[work_idx] = ((qcap - (long long)q_count) << s_c) | ((long long)h << s_h)
++                        | ((long long)i << s_r) | ((long long)q_begin << s_q) | (s_q > 0 ? (long long)work_idx : 0LL);
++                    blk_cnt[work_idx] = q_count;
++                }
++            }
++        }
++        __syncthreads();
++        // Suffix sums over v = nv - 1 .. 0: thread t owns the reversed indices [t * per, t * per + per).
++        int const per = (nv + kFusedMidThreads - 1) / kFusedMidThreads;
++        int run = 0;
++        for (int k = 0; k < per; ++k) {
++            int const r = tid * per + k;
++            if (r < nv) run += shist[nv - 1 - r];
++        }
++        int y = run;
++#pragma unroll
++        for (int off = 1; off < 32; off <<= 1) {
++            int nbr = __shfl_up_sync(0xFFFFFFFFu, y, off);
++            if (lane >= off) y += nbr;
++        }
++        __syncthreads();  // every warp has read red[] (loc) and shist for its own range
++        if (lane == 31) red[warp_id] = y;
++        __syncthreads();
++        int wex = 0;
++        for (int w = 0; w < warp_id; ++w) wex += red[w];
++        int acc = wex + y - run;
++        int* suf = blk_suf + (size_t)bid * nv;
++        for (int k = 0; k < per; ++k) {
++            int const r = tid * per + k;
++            if (r < nv) {
++                acc += shist[nv - 1 - r];
++                suf[nv - 1 - r] = acc;
++            }
++        }
++        return;
++    }
 +    if (bid < H * emit_per_h) {
 +        // Work-item emission: k2q_sched_emit_kernel (one atomic claim per warp; the LPT sort fixes the order).
 +        int h = bid / emit_per_h;
@@ -5173,37 +5294,49 @@ index 8ee5457..720fa4b 100644
 +                meta[3] = min(target_q_per_cta, row_count - q_begin);
 +                meta[4] = batch_idx;
 +                meta[5] = kv_block_idx;
++                if (lpt_keys != nullptr) {
++                    lpt_keys[work_idx] = ((qcap - (long long)meta[3]) << s_c) | ((long long)h << s_h)
++                        | ((long long)i << s_r) | ((long long)q_begin << s_q) | (s_q > 0 ? (long long)work_idx : 0LL);
++                }
 +            }
 +        }
 +        return;
 +    }
 +    bid -= H * emit_per_h;
-+    // Tile prefix: k2q_tile_prefix_smem_kernel with 32 rows per block; row_ptr[h][r] = sum of row_counts[h][0..r).
++    // Tile prefix: k2q_tile_prefix_smem_kernel with pt_rows rows per block (32, or a multiple of 32 with K2Q_RELBASE:
++    // K2Q_PTWIDE); row_ptr[h][r] = sum of row_counts[h][0..r).
 +    int h = bid / pt_per_h;
 +    if (h >= H) return;
-+    int base_r = (bid - h * pt_per_h) * kFusedPtRows;
++    int base_r = (bid - h * pt_per_h) * pt_rows;
 +    if (base_r >= total_rows) return;
-+    int actual_M = min(kFusedPtRows, total_rows - base_r);
++    int actual_M = min(pt_rows, total_rows - base_r);
 +    int const* head_counts = row_counts + (size_t)h * total_rows;
-+    int part = 0;
-+    for (int i = tid; i < base_r; i += kFusedMidThreads) part += head_counts[i];
-+    #pragma unroll
-+    for (int off = 16; off > 0; off >>= 1) part += __shfl_xor_sync(0xFFFFFFFFu, part, off);
-+    if (lane == 0) red[warp_id] = part;
++    if (!rel_base) {
++        int part = 0;
++        for (int i = tid; i < base_r; i += kFusedMidThreads) part += head_counts[i];
++        #pragma unroll
++        for (int off = 16; off > 0; off >>= 1) part += __shfl_xor_sync(0xFFFFFFFFu, part, off);
++        if (lane == 0) red[warp_id] = part;
++    }
 +    size_t stride_g = (size_t)H * total_rows;
 +    int* base_ptr = tile_counts + (size_t)h * total_rows + base_r;
 +    int total_elems = G_total * actual_M;
++    // pt_stride = G_total (stock) or G_total + 1 (K2Q_PAR: no bank conflicts on the transposes). Same sums.
 +    for (int i = tid; i < total_elems; i += kFusedMidThreads) {
 +        int r_off = i % actual_M;
 +        int g = i / actual_M;
-+        smem_mid[r_off * G_total + g] = base_ptr[g * stride_g + r_off];
++        smem_mid[r_off * pt_stride + g] = base_ptr[g * stride_g + r_off];
 +    }
 +    __syncthreads();
-+    if (warp_id < actual_M) {
++    // One warp per row (K2Q_PTWIDE: warp w takes rows w, w + 32, ...; only with K2Q_RELBASE, so rp = 0 past row 31).
++    for (int row_w = warp_id; row_w < actual_M; row_w += kFusedMidThreads / kWarpSize) {
++        // K2Q_RELBASE: the prefix over tiles only; the tail adds row_ptr[h][r] (the same integer sum).
 +        int rp = 0;
-+        for (int w = 0; w < kFusedMidThreads / kWarpSize; ++w) rp += red[w];
-+        for (int r = 0; r < warp_id; ++r) rp += head_counts[base_r + r];
-+        int* my_smem = smem_mid + warp_id * G_total;
++        if (!rel_base) {
++            for (int w = 0; w < kFusedMidThreads / kWarpSize; ++w) rp += red[w];
++            for (int r = 0; r < row_w; ++r) rp += head_counts[base_r + r];
++        }
++        int* my_smem = smem_mid + row_w * pt_stride;
 +        int running = rp;
 +        for (int g0 = 0; g0 < G_total; g0 += kWarpSize) {
 +            int g = g0 + lane;
@@ -5224,7 +5357,7 @@ index 8ee5457..720fa4b 100644
 +    for (int i = tid; i < total_elems; i += kFusedMidThreads) {
 +        int r_off = i % actual_M;
 +        int g = i / actual_M;
-+        base_ptr[g * stride_g + r_off] = smem_mid[r_off * G_total + g];
++        base_ptr[g * stride_g + r_off] = smem_mid[r_off * pt_stride + g];
 +    }
 +}
 +
@@ -5283,7 +5416,7 @@ index 8ee5457..720fa4b 100644
 +    for (int i = threadIdx.x; i < wc; i += blockDim.x) {
 +        int const* r = lpt_src + (size_t)i * 6;
 +        lpt_keys_f[i] = ((qcap - (long long)r[3]) << s_c) | ((long long)r[0] << s_h) | ((long long)r[1] << s_r)
-+            | ((long long)r[2] << s_q) | (long long)i;
++            | ((long long)r[2] << s_q) | (s_q > 0 ? (long long)i : 0LL);
 +    }
 +    __syncthreads();
 +    int const warp = threadIdx.x >> 5;
@@ -5300,7 +5433,274 @@ index 8ee5457..720fa4b 100644
 +    }
 +}
 +
++constexpr int kParKeyTile = 2048;  // LPT keys staged per SMEM tile by the K2Q_PAR sort blocks (16 KB)
++constexpr int kParScatterElems = 4;  // q2k elements per thread in the K2Q_PAR scatter blocks
++
++// K2Q_PAR tail: blocks [0, sort_blocks) rank 32 work items each (k2q_lpt_rank_sort_kernel's rank: the number of keys
++// strictly smaller, over all wc keys), reading the keys the emission wrote instead of rebuilding them from the rows;
++// blocks [sort_blocks, sort_blocks + scatter blocks) are k2q_scatter_rank_kernel. Both halves only need K2's outputs,
++// so they run side by side in one launch with a 16 KB static SMEM tile instead of a 8 B x capacity dynamic one.
++template <int kTopK>
++__global__ void __launch_bounds__(256) k2q_par_tail_kernel(
++    int const* __restrict__ q2k, int const* __restrict__ cu_q, int const* __restrict__ row_map,
++    int const* __restrict__ abs_base, short const* __restrict__ edge_rank,
++    int* __restrict__ q_idx, int* __restrict__ qsplit_idx, int* __restrict__ split_counts,
++    int H, int B, int S_Q, int total_rows, int max_kv_blocks, int q_per_cta, int sort_blocks,
++    int const* __restrict__ lpt_src, int* __restrict__ lpt_dst, int const* __restrict__ work_count, int n,
++    long long const* __restrict__ lpt_keys, int const* __restrict__ blk_desc, int const* __restrict__ blk_suf,
++    int const* __restrict__ blk_cnt, int const* __restrict__ blk_fallback, int n_blk, int emit_per_h, int nv,
++    int const* __restrict__ edge_pack, int const* __restrict__ rel_row_ptr)
++{
++    __shared__ long long key_tile[kParKeyTile];
++    k2q_pdl_wait();
++    k2q_pdl_trigger();
++    if ((int)blockIdx.x >= sort_blocks && edge_pack != nullptr) {
++        // K2Q_ROWPACK scatter: the hist wrote each element's (row, rank), so the element's slot is one load away
++        // (no q2k / row map lookups); 32-bit indices (the host takes this path only for H * S_Q * kTopK < 2^31).
++        int const block_base = ((int)blockIdx.x - sort_blocks) * (int)blockDim.x * kParScatterElems;
++        int const ne = H * S_Q * kTopK;
++        int const lane = threadIdx.x & 31;
++        unsigned int const gmask = (kTopK >= 32) ? 0xFFFFFFFFu : (((1u << kTopK) - 1u) << ((lane / kTopK) * kTopK));
++        unsigned int const lower = lane == 0 ? 0u : ((1u << lane) - 1u);
++        int e[kParScatterElems], pk[kParScatterElems], q[kParScatterElems], h[kParScatterElems];
++        int lo[kParScatterElems];
++#pragma unroll
++        for (int j = 0; j < kParScatterElems; ++j) {
++            e[j] = block_base + j * (int)blockDim.x + (int)threadIdx.x;
++            bool const in = e[j] < ne;
++            pk[j] = in ? edge_pack[e[j]] : -1;
++            int const hq = e[j] / kTopK;
++            h[j] = in ? hq / S_Q : 0;
++            q[j] = in ? hq - h[j] * S_Q : 0;
++            int l = 0, hi = B - 1;
++            while (l < hi) { int mid = (l + hi + 1) >> 1; if (cu_q[mid] <= q[j]) l = mid; else hi = mid - 1; }
++            lo[j] = l;
++        }
++        int pos[kParScatterElems];
++#pragma unroll
++        for (int j = 0; j < kParScatterElems; ++j) {
++            pos[j] = 0;
++            if (pk[j] >= 0) {
++                int const row = pk[j] >> 16;
++                int const c = q[j] / q_per_cta;
++                pos[j] = abs_base[((size_t)c * H + h[j]) * total_rows + row] + (pk[j] & 0xFFFF);
++                if (rel_row_ptr != nullptr) pos[j] += rel_row_ptr[(size_t)h[j] * (total_rows + 1) + row];
++            }
++        }
++#pragma unroll
++        for (int j = 0; j < kParScatterElems; ++j) {
++            bool const valid = pk[j] >= 0;
++            unsigned int const vmask = __ballot_sync(0xFFFFFFFFu, valid);
++            int const split_slot = __popc(vmask & gmask & lower);
++            if (e[j] >= ne) continue;
++            if (split_counts != nullptr && (e[j] % kTopK) == 0)
++                split_counts[(size_t)q[j] * H + h[j]] = __popc(vmask & gmask);
++            if (!valid) continue;
++            int const qloc = q[j] - cu_q[lo[j]];
++            size_t const o = (size_t)h[j] * S_Q * kTopK + pos[j];
++            q_idx[o] = qloc;
++            if (qsplit_idx != nullptr) qsplit_idx[o] = qloc | ((split_slot & 0xFF) << 24);
++        }
++        return;
++    }
++    if ((int)blockIdx.x >= sort_blocks) {
++        // k2q_scatter_rank_kernel, kParScatterElems elements per thread (element j of the thread at
++        // block_base + j * blockDim.x + tid, so every warp-wide step still covers 32 consecutive elements); each stage
++        // issues the loads of all elements before the next dependent stage.
++        long long const block_base = (long long)((int)blockIdx.x - sort_blocks) * blockDim.x * kParScatterElems;
++        long long const ne = (long long)H * S_Q * kTopK;
++        int const lane = threadIdx.x & 31;
++        unsigned int const gmask = (kTopK >= 32) ? 0xFFFFFFFFu : (((1u << kTopK) - 1u) << ((lane / kTopK) * kTopK));
++        unsigned int const lower = lane == 0 ? 0u : ((1u << lane) - 1u);
++        long long e[kParScatterElems];
++        int q[kParScatterElems], h[kParScatterElems], lo[kParScatterElems], kvb[kParScatterElems];
++        int row[kParScatterElems];
++#pragma unroll
++        for (int j = 0; j < kParScatterElems; ++j) {
++            e[j] = block_base + (long long)j * blockDim.x + threadIdx.x;
++            bool const in = e[j] < ne;
++            long long const hq = e[j] / kTopK;
++            q[j] = in ? (int)(hq % S_Q) : 0;
++            h[j] = in ? (int)(hq / S_Q) : 0;
++            kvb[j] = in ? q2k[e[j]] : -1;
++            int l = 0, hi = B - 1;
++            while (l < hi) { int mid = (l + hi + 1) >> 1; if (cu_q[mid] <= q[j]) l = mid; else hi = mid - 1; }
++            lo[j] = l;
++        }
++#pragma unroll
++        for (int j = 0; j < kParScatterElems; ++j) {
++            row[j] = -1;
++            if (kvb[j] >= 0 && kvb[j] < max_kv_blocks) {
++                int const r = row_map[(size_t)lo[j] * max_kv_blocks + kvb[j]];
++                if (r >= 0 && r < total_rows) row[j] = r;
++            }
++        }
++        int base[kParScatterElems], rank[kParScatterElems];
++#pragma unroll
++        for (int j = 0; j < kParScatterElems; ++j) {
++            base[j] = 0;
++            rank[j] = 0;
++            if (row[j] >= 0) {
++                int const c = q[j] / q_per_cta;
++                base[j] = abs_base[((size_t)c * H + h[j]) * total_rows + row[j]];
++                if (rel_row_ptr != nullptr) base[j] += rel_row_ptr[(size_t)h[j] * (total_rows + 1) + row[j]];
++                rank[j] = (int)edge_rank[e[j]];
++            }
++        }
++#pragma unroll
++        for (int j = 0; j < kParScatterElems; ++j) {
++            bool const in = e[j] < ne;
++            bool const valid = row[j] >= 0;
++            unsigned int const vmask = __ballot_sync(0xFFFFFFFFu, valid);
++            int const split_slot = __popc(vmask & gmask & lower);
++            if (!in) continue;
++            int const slot = (int)(e[j] % kTopK);
++            if (split_counts != nullptr && slot == 0) split_counts[(size_t)q[j] * H + h[j]] = __popc(vmask & gmask);
++            if (!valid) continue;
++            int const qloc = q[j] - cu_q[lo[j]];
++            size_t const o = (size_t)h[j] * S_Q * kTopK + base[j] + rank[j];
++            q_idx[o] = qloc;
++            if (qsplit_idx != nullptr) qsplit_idx[o] = qloc | ((split_slot & 0xFF) << 24);
++        }
++        return;
++    }
++    int const wc = min(*work_count, n);
++    int const row0 = (int)blockIdx.x * 32;
++    if (row0 >= wc) return;
++    int const warp = threadIdx.x >> 5;
++    int const lane = threadIdx.x & 31;
++    unsigned cnt[4] = {0u, 0u, 0u, 0u};
++    if (blk_desc != nullptr && *blk_fallback == 0) {
++        // K2Q_BLKRANK: the keys order work items by q_count descending, then (head, row, q_begin) ascending, and the
++        // emission blocks hold consecutive (head, row) ranges in that order with their items in that order. So the
++        // rank (number of keys strictly smaller) = items of every block with a larger q_count + items with the same
++        // q_count in earlier blocks + items with the same q_count at an earlier index of the item's own block.
++        int qc[4], own[4], loc[4], obase[4];
++#pragma unroll
++        for (int t = 0; t < 4; ++t) {
++            int const i = row0 + warp * 4 + t;
++            bool const live = i < wc;
++            qc[t] = live ? lpt_src[(size_t)i * 6 + 3] : 1;
++            own[t] = live ? lpt_src[(size_t)i * 6] * emit_per_h + lpt_src[(size_t)i * 6 + 1] / kFusedMidThreads : 0;
++        }
++#pragma unroll
++        for (int t = 0; t < 4; ++t) {
++            obase[t] = blk_desc[2 * own[t]];
++            loc[t] = (row0 + warp * 4 + t < wc) ? row0 + warp * 4 + t - obase[t] : 0;
++        }
++        for (int b = lane; b < n_blk; b += 32) {
++            int const* sb = blk_suf + (size_t)b * nv;
++#pragma unroll
++            for (int t = 0; t < 4; ++t) {
++                int const gt = sb[qc[t] + 1];
++                cnt[t] += (unsigned)(b < own[t] ? sb[qc[t]] : gt);
++            }
++        }
++#pragma unroll
++        for (int t = 0; t < 4; ++t) {
++            int const* oc = blk_cnt + obase[t];
++            for (int j = lane; j < loc[t]; j += 32) cnt[t] += oc[j] == qc[t];
++        }
++#pragma unroll
++        for (int t = 0; t < 4; ++t) {
++            int const i = row0 + warp * 4 + t;
++            int const rank = (int)__reduce_add_sync(0xffffffffu, cnt[t]);
++            if (i < wc && lane < 6) lpt_dst[(size_t)rank * 6 + lane] = lpt_src[(size_t)i * 6 + lane];
++        }
++        return;
++    }
++    long long mine[4];
++#pragma unroll
++    for (int t = 0; t < 4; ++t) {
++        int const i = row0 + warp * 4 + t;
++        mine[t] = i < wc ? lpt_keys[i] : 0LL;
++    }
++    for (int base = 0; base < wc; base += kParKeyTile) {
++        int const len = min(kParKeyTile, wc - base);
++        __syncthreads();
++        for (int j = threadIdx.x; j < len; j += blockDim.x) key_tile[j] = lpt_keys[base + j];
++        __syncthreads();
++        for (int j = lane; j < len; j += 32) {
++            long long const k = key_tile[j];
++#pragma unroll
++            for (int t = 0; t < 4; ++t) cnt[t] += k < mine[t];
++        }
++    }
++#pragma unroll
++    for (int t = 0; t < 4; ++t) {
++        int const i = row0 + warp * 4 + t;
++        int const rank = (int)__reduce_add_sync(0xffffffffu, cnt[t]);
++        if (i < wc && lane < 6) lpt_dst[(size_t)rank * 6 + lane] = lpt_src[(size_t)i * 6 + lane];
++    }
++}
++
 +}  // anonymous namespace
++
++// MV2-EXCEPTION(kernel): the k2q_*_enabled() constants below select the MiniMax-M3.1 fused-build paths (each exact
++// against the path it replaced); the replaced paths stay behind them so this file remains a reviewable delta against
++// the msa package.
++// MiniMax-M3.1 K2Q_PAR (exact): in the fused build, (1) the hist kernel runs one CTA per (q tile, head) instead of one
++// per q tile walking the heads in turn (same tiles, same per-warp ranks, same tile_counts / row_counts / edge ranks),
++// (2) the emission writes each work item's packed LPT key, and (3) the scatter and the LPT rank sort run in one launch
++// (the sort streams the emitted keys through a 16 KB SMEM tile) instead of two chained launches when the keys exceed
++// 48 KB. The fused entry then also takes schedules past the single-CTA sort's SMEM budget (long histories), where the
++// caller otherwise runs the two-call build and the torch LPT sort; the keys are unique, so every sort gives the same
++// order. Every output is bitwise the K2Q_FUSE / two-call path's.
++static constexpr bool k2q_par_enabled()
++{
++    return true;
++}
++
++// MiniMax-M3.1 K2Q_BLKRANK (exact): with K2Q_PAR, each emission block of the fused mid kernel (1024 consecutive rows
++// of one head) claims one contiguous work-index range for its items (instead of one claim per warp), so its items sit
++// in (head, row, q_begin) order, and publishes a suffix table of its items' q_counts. The LPT key orders items by
++// q_count descending, then (head, row, q_begin): the tail ranks each item as the items with a larger q_count in every
++// block, plus those with the same q_count in earlier blocks, plus those with the same q_count earlier in its own block,
++// instead of comparing it with every key (O(n x blocks + block size) instead of O(n) per item). The keys are unique,
++// so the rank, and so scheduler_metadata, is bitwise the K2Q_PAR rank sort's; the emission writes the same rows (only
++// their pre-sort scratch positions change). A block with more than 4096 items (or a capacity overflow) sets a flag
++// and the tail runs the K2Q_PAR rank sort; schedules under 4096 slots keep the K2Q_PAR rank sort.
++static constexpr bool k2q_blkrank_enabled()
++{
++    return true;
++}
++
++// MiniMax-M3.1 K2Q_ROWPACK (exact): with K2Q_PAR, the hist kernel stores each q2k element's (row << 16) | rank in
++// one int (-1 without a row) instead of its rank alone, so the tail's scatter reads it with one coalesced load and no
++// longer chains q2k -> row map lookups before the tile-base load; the scatter also indexes in 32 bits. Same slots,
++// same outputs. Taken for fewer than 32768 rows and H * S_Q * 16 < 2^31.
++static constexpr bool k2q_rowpack_enabled()
++{
++    return true;
++}
++
++// MiniMax-M3.1 K2Q_RELBASE (exact): with K2Q_PAR, the mid kernel's tile-prefix blocks scan the per-tile counts of
++// their rows from zero instead of first summing every earlier row's count (O(rows) per block, O(rows^2) per head);
++// the tail adds row_ptr[h][row], which the same mid kernel's row-prefix blocks write, beside the tile-base load.
++// Same integer sums, same outputs.
++static constexpr bool k2q_relbase_enabled()
++{
++    return true;
++}
++
++// MiniMax-M3.1 K2Q_PTWIDE (exact): with K2Q_RELBASE, the mid kernel's tile-prefix blocks take 32 x m rows each
++// (m <= 5) instead of 32, m the smallest that leaves at most one tile-prefix block per SM; long histories otherwise
++// need several waves of short tile-prefix blocks. Same per-row scans, same outputs.
++static constexpr bool k2q_ptwide_enabled()
++{
++    return true;
++}
++
++// MiniMax-M3.1 K2Q_HISTOCC (exact): with K2Q_PAR, the hist kernel picks its tile shape from the SM occupancy of each
++// candidate (16 warps x 128 q, 8 warps x 128 q, 16 warps x 256 q): 2 x 8K tokens x 4 heads take two rounds of
++// 16-warp 128-q tiles on a 1024-thread-per-SM part but one round of 8-warp tiles; long histories, whose per-warp
++// histograms leave one 16-warp CTA per SM, take 8-warp tiles while those fit one round and 256-q tiles after that
++// (half the per-tile count table the mid and tail kernels walk). Each warp owns a contiguous q range and ranks run in q order, so the tiling does not change any rank,
++// count or output.
++static constexpr bool k2q_histocc_enabled()
++{
++    return true;
++}
 +
 +static bool k2q_fuse_enabled()
 +{
@@ -5315,6 +5715,23 @@ index 8ee5457..720fa4b 100644
 +}
 +
 +static torch::Tensor* const k2q_fused_arena_slots = new torch::Tensor[64];
++
++// MiniMax-M3.1 K2Q_HIST_PDL (exact): the fused build zeroes its row counts with a small PDL kernel instead of
++// cudaMemsetAsync and launches the hist kernel with PDL, so neither waits for a full stream serialization. The zero
++// kernel writes only the arena's row counts (no earlier kernel in flight touches them), then waits on its own
++// predecessor before it exits, so the hist kernel's griddepcontrol.wait still orders it after the select that wrote
++// q2k. Same zeros, same launches otherwise.
++static constexpr bool k2q_hist_pdl_enabled()
++{
++    return true;
++}
++
++__global__ void __launch_bounds__(256) k2q_zero_counts_kernel(int* __restrict__ counts, long long n)
++{
++    for (long long i = (long long)blockIdx.x * 256 + threadIdx.x; i < n; i += (long long)gridDim.x * 256) counts[i] = 0;
++    k2q_pdl_trigger();
++    k2q_pdl_wait();
++}
 +
 +template <typename Kern, typename... Args>
 +static void k2q_launch_pdl(Kern kern, dim3 grid, dim3 block, size_t smem, cudaStream_t stream, Args... args)
@@ -5394,22 +5811,89 @@ index 8ee5457..720fa4b 100644
 +    if (q_per_warp > 32) return false;
 +    int rw = 16;
 +    while (rw > 4 && ((size_t)rw * per_warp_smem > 200 * 1024 || (q_per_cta + rw - 1) / rw < 2)) rw >>= 1;
++    // K2Q_HISTOCC: with K2Q_PAR, the head-grid hist tile shape: 16 warps x 128 q when its CTAs fit one round on the
++    // SMs, else 8 warps x 128 q when those fit one round (an 8-warp CTA takes ~1.4x as long), else 16 warps x 256 q
++    // when that takes no more rounds (same hist time; half the tiles, so the mid tile prefix and the tail's tile-base
++    // table shrink). Rounds = ceil(CTAs / (SMs x CTAs per SM)), CTAs per SM from the threads, SMEM and registers per SM.
++    bool wide = false;  // 16 warps x 16 q per warp
++    if (k2q_par_enabled() && k2q_histocc_enabled() && rw == 16 && q_per_cta == 128) {
++        static int dattr[64][4] = {};
++        if (dattr[dev & 63][0] == 0) {
++            AT_CUDA_CHECK(cudaDeviceGetAttribute(&dattr[dev & 63][1], cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
++            AT_CUDA_CHECK(cudaDeviceGetAttribute(&dattr[dev & 63][2], cudaDevAttrReservedSharedMemoryPerBlock, dev));
++            AT_CUDA_CHECK(cudaDeviceGetAttribute(&dattr[dev & 63][3], cudaDevAttrMaxRegistersPerMultiprocessor, dev));
++            AT_CUDA_CHECK(cudaDeviceGetAttribute(&dattr[dev & 63][0], cudaDevAttrMaxThreadsPerMultiProcessor, dev));
++        }
++        int const* da = dattr[dev & 63];
++        auto per_sm = [&](void const* fn, int threads, int smem) {
++            static std::mutex mu;
++            static std::unordered_map<void const*, int> regs_of;
++            int regs = 0;
++            {
++                std::lock_guard<std::mutex> lock(mu);
++                auto it = regs_of.find(fn);
++                if (it == regs_of.end()) {
++                    cudaFuncAttributes fa;
++                    AT_CUDA_CHECK(cudaFuncGetAttributes(&fa, fn));
++                    it = regs_of.emplace(fn, fa.numRegs).first;
++                }
++                regs = it->second;
++            }
++            int const by_thr = da[0] / threads;
++            int const by_smem = da[1] / std::max(1, smem + da[2]);
++            int const by_regs = da[3] / std::max(1, (regs + 7) / 8 * 8 * threads);
++            return std::min({by_thr, by_smem, by_regs, 32});
++        };
++        auto rounds = [&](int ctas, int ps) { return ps < 1 ? (1 << 20) : (ctas + num_sms * ps - 1) / (num_sms * ps); };
++        int const g_wide = (S_Q + 255) / 256;
++        int const ra = rounds(G * H, per_sm((void const*)k2q_fused_hist_kernel<16, 128, 16, 4, true>, 512,
++                                            16 * per_warp_smem));
++        int const rb = rounds(G * H, per_sm((void const*)k2q_fused_hist_kernel<16, 128, 8, 8, true>, 256,
++                                            8 * per_warp_smem));
++        int const rc = rounds(g_wide * H, per_sm((void const*)k2q_fused_hist_kernel<16, 128, 16, 8, true>, 512,
++                                                 16 * per_warp_smem));
++        int const pick = ra <= 1 ? 0 : rb <= 1 ? 1 : rc <= ra ? 2 : 0;
++        if (pick == 1) {
++            rw = 8;
++        } else if (pick == 2) {
++            wide = true;
++            q_per_cta = (S_Q + g_wide - 1) / g_wide;
++            G = (S_Q + q_per_cta - 1) / q_per_cta;
++        }
++    }
 +    int qpw = (q_per_cta + rw - 1) / rw;
 +    int const n = capacity;
-+    {
-+        // run_lpt_reorder's budget (npad = next power of two >= n), so the fused entry declines exactly where it does
++    bool const par = k2q_par_enabled();
++    if (!par) {
++        // run_lpt_reorder's budget (npad = next power of two >= n), so the fused entry declines exactly where it does.
++        // K2Q_PAR's sort streams the keys through a fixed SMEM tile and has no such budget.
 +        int npad = 2;
 +        while (npad < n) npad <<= 1;
 +        if ((size_t)npad * sizeof(long long) > 200 * 1024) return false;
 +    }
 +
-+    // Arena: row_counts | row_map | row_coords | tile_counts | edge_rank | lpt scratch.
++    // Arena: row_counts (+ the K2Q_BLKRANK fallback flag) | row_map | row_coords | tile_counts | edge_rank |
++    // lpt scratch | LPT keys | K2Q_BLKRANK block (base, count) pairs | K2Q_BLKRANK per-block sorted keys.
 +    auto opts = torch::TensorOptions().dtype(torch::kInt32).device(q2k.device());
 +    auto pad = [](int64_t w) { return (w + 31) / 32 * 32; };
++    // K2Q_BLKRANK keeps a (target + 2)-entry q_count histogram in the mid kernel's SMEM.
++    // Below kBlkRankMinItems schedule slots the K2Q_PAR rank sort is already short and the histogram costs more.
++    bool const blkrank = par && n >= kBlkRankMinItems && target <= kBlkRankMaxTarget && k2q_blkrank_enabled();
++    int const emit_per_h = (tr + kFusedMidThreads - 1) / kFusedMidThreads;
++    int const n_blk = blkrank ? H * emit_per_h : 0;
 +    int64_t const n_rc = (int64_t)H * tr, n_rm = (int64_t)B * mkv, n_co = (int64_t)tr * 2;
-+    int64_t const n_tc = (int64_t)G * H * tr, n_er = ((int64_t)H * S_Q * 16 + 1) / 2, n_ls = (int64_t)n * 6;
-+    int64_t const o_rm = pad(n_rc), o_co = o_rm + pad(n_rm), o_tc = o_co + pad(n_co), o_er = o_tc + pad(n_tc),
-+                  o_ls = o_er + pad(n_er), words = o_ls + pad(n_ls);
++    long long const ne = (long long)H * S_Q * 16;
++    bool const rowpack = par && tr < 32768 && ne < (1LL << 31) && k2q_rowpack_enabled();
++    bool const relbase = par && k2q_relbase_enabled();
++    // K2Q_ROWPACK: one int per q2k element ((row << 16) | rank); otherwise one short (rank).
++    int64_t const n_tc = (int64_t)G * H * tr, n_er = rowpack ? (int64_t)ne : (ne + 1) / 2, n_ls = (int64_t)n * 6;
++    int64_t const n_lk = par ? (int64_t)n * 2 : 0;  // K2Q_PAR: one 8 B packed LPT key per work item
++    int64_t const n_zero = n_rc + (blkrank ? 1 : 0);  // row counts, then the K2Q_BLKRANK fallback flag
++    int const nv = target + 2;  // K2Q_BLKRANK suffix table entries per block (q_count 0 .. target + 1)
++    int64_t const n_bd = (int64_t)n_blk * 2, n_bs = (int64_t)n_blk * nv, n_bc = blkrank ? (int64_t)n : 0;
++    int64_t const o_rm = pad(n_zero), o_co = o_rm + pad(n_rm), o_tc = o_co + pad(n_co), o_er = o_tc + pad(n_tc),
++                  o_ls = o_er + pad(n_er), o_lk = o_ls + pad(n_ls), o_bd = o_lk + pad(n_lk), o_bs = o_bd + pad(n_bd),
++                  o_bc = o_bs + pad(n_bs), words = o_bc + pad(n_bc);
 +    torch::Tensor& a = k2q_fused_arena_slots[dev & 63];
 +    if (!a.defined() || a.numel() < words) {
 +        int64_t const grow = a.defined() ? std::max<int64_t>(words, a.numel() + a.numel() / 2) : words;
@@ -5421,31 +5905,98 @@ index 8ee5457..720fa4b 100644
 +    int* row_coords = base + o_co;
 +    int* tile_counts = base + o_tc;
 +    short* edge_rank = reinterpret_cast<short*>(base + o_er);
++    int* edge_pack = rowpack ? base + o_er : nullptr;
 +    int* lpt_scratch = base + o_ls;
-+    AT_CUDA_CHECK(cudaMemsetAsync(row_counts, 0, (size_t)n_rc * sizeof(int), stream));
++    long long* lpt_keys = par ? reinterpret_cast<long long*>(base + o_lk) : nullptr;
++    int* blk_fallback = blkrank ? row_counts + n_rc : nullptr;
++    int* blk_desc = blkrank ? base + o_bd : nullptr;
++    int* blk_suf = blkrank ? base + o_bs : nullptr;
++    int* blk_cnt = blkrank ? base + o_bc : nullptr;
++    bool const hist_pdl = k2q_hist_pdl_enabled();
++    if (hist_pdl) {
++        int const zero_blocks = (int)std::min<int64_t>((n_zero + 255) / 256, 1024);
++        k2q_launch_pdl(k2q_zero_counts_kernel, dim3(std::max(zero_blocks, 1)), dim3(256), 0, stream, row_counts,
++                       (long long)n_zero);
++    } else {
++        AT_CUDA_CHECK(cudaMemsetAsync(row_counts, 0, (size_t)n_zero * sizeof(int), stream));
++    }
 +
 +    size_t sb = (size_t)rw * per_warp_smem;
-+    auto k1 = [&](auto kern, int warps) {
-+        k2q_set_max_dyn_smem(true, dev, (void const*)kern, (int)sb);
++    auto k1 = [&](auto kern, auto kern_heads, int warps) {
++        void const* fn = par ? (void const*)kern_heads : (void const*)kern;
++        k2q_set_max_dyn_smem(true, dev, fn, (int)sb);
++        if (par && hist_pdl) {
++            k2q_launch_pdl(kern_heads, dim3(G, H), dim3(warps * kWarpSize), sb, stream, (int const*)q2k.data_ptr<int>(),
++                           (int const*)cu_q.data_ptr<int>(), (int const*)cu_k.data_ptr<int>(), row_map, row_coords,
++                           row_counts, tile_counts, edge_rank, q_idx.data_ptr<int>(), row_ptr.data_ptr<int>(),
++                           scheduler_metadata.data_ptr<int>(), work_count.data_ptr<int>(), n, H, B, S_Q, tr, mkv,
++                           q_per_cta, (q_per_cta + warps - 1) / warps, edge_pack);
++            return;
++        }
++        if (par) {
++            kern_heads<<<dim3(G, H), warps * kWarpSize, sb, stream>>>(
++                q2k.data_ptr<int>(), cu_q.data_ptr<int>(), cu_k.data_ptr<int>(), row_map, row_coords, row_counts,
++                tile_counts, edge_rank, q_idx.data_ptr<int>(), row_ptr.data_ptr<int>(),
++                scheduler_metadata.data_ptr<int>(), work_count.data_ptr<int>(), n, H, B, S_Q, tr, mkv, q_per_cta,
++                (q_per_cta + warps - 1) / warps, edge_pack);
++            return;
++        }
++        if (hist_pdl) {
++            k2q_launch_pdl(kern, dim3(G), dim3(warps * kWarpSize), sb, stream, (int const*)q2k.data_ptr<int>(),
++                           (int const*)cu_q.data_ptr<int>(), (int const*)cu_k.data_ptr<int>(), row_map, row_coords,
++                           row_counts, tile_counts, edge_rank, q_idx.data_ptr<int>(), row_ptr.data_ptr<int>(),
++                           scheduler_metadata.data_ptr<int>(), work_count.data_ptr<int>(), n, H, B, S_Q, tr, mkv,
++                           q_per_cta, (q_per_cta + warps - 1) / warps, (int*)nullptr);
++            return;
++        }
 +        kern<<<G, warps * kWarpSize, sb, stream>>>(
 +            q2k.data_ptr<int>(), cu_q.data_ptr<int>(), cu_k.data_ptr<int>(), row_map, row_coords, row_counts,
 +            tile_counts, edge_rank, q_idx.data_ptr<int>(), row_ptr.data_ptr<int>(), scheduler_metadata.data_ptr<int>(),
-+            work_count.data_ptr<int>(), n, H, B, S_Q, tr, mkv, q_per_cta, (q_per_cta + warps - 1) / warps);
++            work_count.data_ptr<int>(), n, H, B, S_Q, tr, mkv, q_per_cta, (q_per_cta + warps - 1) / warps,
++            (int*)nullptr);
 +    };
-+    if (rw == 16 && qpw <= 8) k1(k2q_fused_hist_kernel<16, 128, 16, 4>, 16);
-+    else if (rw >= 8 && (q_per_cta + 7) / 8 <= 16) k1(k2q_fused_hist_kernel<16, 128, 8, 8>, 8);
-+    else k1(k2q_fused_hist_kernel<16, 128, 4, 16>, 4);
++    if (wide)
++        k1(k2q_fused_hist_kernel<16, 128, 16, 8>, k2q_fused_hist_kernel<16, 128, 16, 8, true>, 16);
++    else if (rw == 16 && qpw <= 8)
++        k1(k2q_fused_hist_kernel<16, 128, 16, 4>, k2q_fused_hist_kernel<16, 128, 16, 4, true>, 16);
++    else if (rw >= 8 && (q_per_cta + 7) / 8 <= 16)
++        k1(k2q_fused_hist_kernel<16, 128, 8, 8>, k2q_fused_hist_kernel<16, 128, 8, 8, true>, 8);
++    else k1(k2q_fused_hist_kernel<16, 128, 4, 16>, k2q_fused_hist_kernel<16, 128, 4, 16, true>, 4);
 +
-+    int const emit_per_h = (tr + kFusedMidThreads - 1) / kFusedMidThreads;
-+    int const pt_per_h = (tr + kFusedPtRows - 1) / kFusedPtRows;
-+    size_t const mid_smem = std::max((size_t)kFusedPtRows * G, (size_t)kFusedMidThreads) * sizeof(int);
++    int const pt_stride = par ? G + 1 : G;
++    // K2Q_PTWIDE: with K2Q_RELBASE, each tile-prefix block takes 32 x pt_m rows, pt_m the smallest that leaves at most
++    // one tile-prefix block per SM (pt_m <= 5: 5 x 32 x (G + 1) ints of SMEM).
++    int pt_m = 1;
++    if (relbase && k2q_ptwide_enabled()) {
++        while (pt_m < 5 && H * ((tr + kFusedPtRows * pt_m - 1) / (kFusedPtRows * pt_m)) > num_sms
++               && (size_t)kFusedPtRows * (pt_m + 1) * pt_stride * sizeof(int) <= 100 * 1024)
++            ++pt_m;
++    }
++    int const pt_rows = kFusedPtRows * pt_m;
++    size_t mid_smem = std::max((size_t)pt_rows * pt_stride, (size_t)kFusedMidThreads) * sizeof(int);
++    if (blkrank) mid_smem = std::max(mid_smem, (size_t)nv * sizeof(int));
 +    k2q_set_max_dyn_smem(true, dev, (void const*)k2q_fused_mid_kernel, (int)mid_smem);
++    int const pt_per_h = (tr + pt_rows - 1) / pt_rows;
 +    k2q_launch_pdl(k2q_fused_mid_kernel, dim3(H + H * emit_per_h + H * pt_per_h), dim3(kFusedMidThreads), mid_smem,
 +                   stream, (int const*)row_counts, row_ptr.data_ptr<int>(), (int const*)row_coords, lpt_scratch,
-+                   work_count.data_ptr<int>(), tile_counts, H, tr, G, target, n);
++                   work_count.data_ptr<int>(), tile_counts, H, tr, G, target, n, lpt_keys, (long long)qcap, (int)s_c,
++                   (int)s_h, (int)s_r, (int)s_q, pt_stride, blk_desc, blk_suf, blk_cnt, blk_fallback, (int)relbase, pt_rows);
 +
-+    long long const ne = (long long)H * S_Q * 16;
 +    int const scatter_blocks = (int)((ne + 255) / 256);
++    if (par) {
++        int const sort_blocks = (n + 31) / 32;
++        int const par_scatter_blocks = (int)((ne + 256 * kParScatterElems - 1) / (256 * kParScatterElems));
++        k2q_launch_pdl(k2q_par_tail_kernel<16>, dim3(sort_blocks + par_scatter_blocks), dim3(256), 0, stream,
++                       (int const*)q2k.data_ptr<int>(), (int const*)cu_q.data_ptr<int>(), (int const*)row_map,
++                       (int const*)tile_counts, (short const*)edge_rank, q_idx.data_ptr<int>(),
++                       qsplit_idx.data_ptr<int>(), split_counts.data_ptr<int>(), H, B, S_Q, tr, mkv, q_per_cta,
++                       sort_blocks, (int const*)lpt_scratch, scheduler_metadata.data_ptr<int>(),
++                       (int const*)work_count.data_ptr<int>(), n, (long long const*)lpt_keys,
++                       (int const*)blk_desc, (int const*)blk_suf, (int const*)blk_cnt, (int const*)blk_fallback, n_blk,
++                       emit_per_h, nv, (int const*)edge_pack, relbase ? (int const*)row_ptr.data_ptr<int>() : nullptr);
++        AT_CUDA_CHECK(cudaGetLastError());
++        return true;
++    }
 +    size_t const tail_smem = (size_t)n * sizeof(long long);
 +    k2q_set_max_dyn_smem(true, dev, (void const*)k2q_fused_tail_kernel<16>, (int)std::max<size_t>(tail_smem, 1));
 +    // Up to 48 KB of LPT keys the scatter and the LPT sort share one launch; above it the scatter CTAs would carry the
@@ -5471,6 +6022,15 @@ index 8ee5457..720fa4b 100644
 +}
 +
  PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
++    // K2Q_WIDE: the rank sorts accept s_q == 0 (the index-free LPT key); callers check this before passing it.
++    m.attr("k2q_index_free_keys") = true;
++    // K2Q_PAR, K2Q_BLKRANK, K2Q_ROWPACK, K2Q_RELBASE, K2Q_PTWIDE and K2Q_HISTOCC are built in.
++    m.attr("k2q_par") = true;
++    m.attr("k2q_blkrank") = true;
++    m.attr("k2q_rowpack") = true;
++    m.attr("k2q_relbase") = true;
++    m.attr("k2q_ptwide") = true;
++    m.attr("k2q_histocc") = true;
 +    m.def("run_build_k2q_csr_lpt_fused", &run_build_k2q_csr_lpt_fused,
 +          "MiniMax-M3.1 K2Q_FUSE: run_build_k2q_csr_with_schedule + run_lpt_reorder in 1 memset + 3 launches "
 +          "(returns false, launching nothing, outside its shapes)",
@@ -6589,7 +7149,7 @@ index ba930a6..545d135 100644
                                  o0 = tOrO_mn[r, c_base]
                                  o1 = tOrO_mn[r, c_base + Int32(1)]
 diff --git a/python/fmha_sm100/cute/src/sm100/fwd/combine.py b/python/fmha_sm100/cute/src/sm100/fwd/combine.py
-index b9e6bbb..97c6795 100644
+index b9e6bbb7103237880ef9fb2957084869b06e85b9..91d0c76d3133205b2727b307abcb497f9abe82ea 100644
 --- a/python/fmha_sm100/cute/src/sm100/fwd/combine.py
 +++ b/python/fmha_sm100/cute/src/sm100/fwd/combine.py
 @@ -1,4 +1,5 @@
@@ -6609,9 +7169,12 @@ index b9e6bbb..97c6795 100644
  from typing import Type, Optional
  from functools import partial
  
-@@ -21,13 +25,14 @@ import torch
+@@ -20,14 +24,17 @@ import cutlass.cute as cute
+ import torch
  from cutlass.cute.nvgpu import cpasync
  from cutlass import Float32, Int32, Int64, Boolean, const_expr
++from cutlass.cutlass_dsl import T, dsl_user_op
++from cutlass._mlir.dialects import llvm
  
 -from src.common import utils
 -from src.common.cute_dsl_utils import assume_tensor_aligned, torch2cute_dtype_map
@@ -6629,7 +7192,7 @@ index b9e6bbb..97c6795 100644
      stg128_fake_col_to_real_col,
      stg128_fp8_fake_col_to_real_col,
      stg128_half_fake_col_to_real_col,
-@@ -47,6 +52,7 @@ class SparseAttentionForwardCombine:
+@@ -47,6 +54,7 @@ class SparseAttentionForwardCombine:
          stages: int = 4,
          use_pdl: bool = False,
          min_blocks_per_mp: int = 0,
@@ -6637,7 +7200,7 @@ index b9e6bbb..97c6795 100644
      ):
          """
          Forward combine kernel for split attention computation.
-@@ -72,6 +78,10 @@ class SparseAttentionForwardCombine:
+@@ -72,6 +80,10 @@ class SparseAttentionForwardCombine:
          self.stages = stages
          self.use_pdl = use_pdl
          self.min_blocks_per_mp = min_blocks_per_mp
@@ -6648,7 +7211,7 @@ index b9e6bbb..97c6795 100644
          self.use_stg128_half_layout = dtype_partial in (cutlass.BFloat16, cutlass.Float16)
          self.use_stg128_fp8_layout = dtype_partial is cutlass.Float8E4M3FN
  
-@@ -256,6 +266,8 @@ class SparseAttentionForwardCombine:
+@@ -256,6 +268,8 @@ class SparseAttentionForwardCombine:
          mSplitCounts: Optional[cute.Tensor] = None,
          mOutputScale: Optional[cute.Tensor] = None,
          qhead_per_kvhead: Int32 = Int32(1),
@@ -6657,7 +7220,7 @@ index b9e6bbb..97c6795 100644
          # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
          stream: cuda.CUstream = None,
      ):
-@@ -432,6 +444,8 @@ class SparseAttentionForwardCombine:
+@@ -432,6 +446,8 @@ class SparseAttentionForwardCombine:
              mSplitCounts,
              mOutputScale,
              qhead_per_kvhead,
@@ -6666,7 +7229,7 @@ index b9e6bbb..97c6795 100644
              SharedStorage,
              self.smem_layout_lse,
              self.smem_layout_o,
-@@ -480,6 +494,8 @@ class SparseAttentionForwardCombine:
+@@ -480,6 +496,8 @@ class SparseAttentionForwardCombine:
          mSplitCounts: Optional[cute.Tensor],
          mOutputScale: Optional[cute.Tensor],
          qhead_per_kvhead: Int32,
@@ -6675,7 +7238,7 @@ index b9e6bbb..97c6795 100644
          SharedStorage: cutlass.Constexpr,
          smem_layout_lse: cute.Layout | cute.ComposedLayout,
          smem_layout_o: cute.Layout | cute.ComposedLayout,
-@@ -1110,19 +1126,94 @@ class SparseAttentionForwardCombine:
+@@ -1110,19 +1128,94 @@ class SparseAttentionForwardCombine:
                          if const_expr(self.is_even_k) or tOpO_store[k]:
                              cute.autovec_copy(tOsO_store[None, m, k], rO[None, m, k])
  
@@ -6783,7 +7346,7 @@ index b9e6bbb..97c6795 100644
  
      @cute.jit
      def load_O_partial(
-@@ -1197,6 +1288,1230 @@ def _get_cpasync_smem_layout_atom(dtype: Type[cutlass.Numeric], k_dim: int) -> c
+@@ -1197,6 +1290,1297 @@ def _get_cpasync_smem_layout_atom(dtype: Type[cutlass.Numeric], k_dim: int) -> c
      )
  
  
@@ -6792,6 +7355,38 @@ index b9e6bbb..97c6795 100644
 +# partials, varlen, no output_scale / seqused. combine() routes eligible calls here (TRTLLM_MSA_DISABLE_COMBINE_DEVCLASS=1
 +# restores SparseAttentionForwardCombine for every call). Plus our MXFP8 o_proj epilogue and write_bf16 gate.
 +# -----------------------------------------------------------------------------
++
++@dsl_user_op
++def bf16x2_lo_to_f32(word: Int32, *, loc=None, ip=None) -> Float32:
++    """The low BF16 of a packed pair as FP32: its 16 bits moved to the top half (exact), by PRMT on the ALU pipe."""
++    return Float32(
++        llvm.inline_asm(
++            T.f32(),
++            [Int32(word).ir_value(loc=loc, ip=ip), Int32(0).ir_value(loc=loc, ip=ip)],
++            "prmt.b32 $0, $1, $2, 0x1044;",
++            "=f,r,r",
++            has_side_effects=False,
++            is_align_stack=False,
++            asm_dialect=llvm.AsmDialect.AD_ATT,
++        )
++    )
++
++
++@dsl_user_op
++def bf16x2_hi_to_f32(word: Int32, *, loc=None, ip=None) -> Float32:
++    """The high BF16 of a packed pair as FP32: the low 16 bits cleared (exact), by LOP3 on the ALU pipe."""
++    return Float32(
++        llvm.inline_asm(
++            T.f32(),
++            [Int32(word).ir_value(loc=loc, ip=ip)],
++            "and.b32 $0, $1, 0xFFFF0000;",
++            "=f,r",
++            has_side_effects=False,
++            is_align_stack=False,
++            asm_dialect=llvm.AsmDialect.AD_ATT,
++        )
++    )
++
 +
 +# One tile is 64 flat (query, head) rows of 256 B, a 16 KB chunk per split; four slots keep
 +# 64 KB in flight per CTA and leave room for three CTAs per SM.
@@ -6871,6 +7466,7 @@ index b9e6bbb..97c6795 100644
 +        num_domains: int = 0,
 +        lse_split_aligned: bool = True,
 +        write_bf16: bool = True,
++        alu_unpack: bool = False,
 +    ):
 +        """Forward combine kernel for split attention computation.
 +
@@ -6889,6 +7485,8 @@ index b9e6bbb..97c6795 100644
 +            a 16-byte aligned split stride and box start
 +        :param num_domains: memory locality domains the tiles are claimed by (0: tile = CTA index)
 +        :param write_bf16: store the BF16/F16 O; False only with the MXFP8 output and no other reader of O
++        :param alu_unpack: widen the BF16 partials to FP32 with PRMT / LOP3 (ALU pipe) instead of the compiler's
++            IMAD shifts, which share the FMA-heavy pipe with the FFMA2 accumulate; the FP32 values are the same
 +        """
 +        if dtype not in (cutlass.BFloat16, cutlass.Float16):
 +            raise TypeError("the combine writes BF16 or F16 outputs")
@@ -6930,6 +7528,7 @@ index b9e6bbb..97c6795 100644
 +        self.num_domains = num_domains
 +        self.lse_split_aligned = lse_split_aligned
 +        self.write_bf16 = write_bf16
++        self.alu_unpack = alu_unpack and dtype_partial is cutlass.BFloat16
 +
 +    def _setup_attributes(self):
 +        copy_bits = 128
@@ -7482,6 +8081,7 @@ index b9e6bbb..97c6795 100644
 +        tOrO_partial = cute.make_rmem_tensor_like(tOsO[None, None, None, 0])
 +        tOrO = cute.make_rmem_tensor_like(tOrO_partial, Float32)
 +        tOrO.fill(0.0)
++        tOrO_widened = cute.make_rmem_tensor_like(tOrO_partial, Float32)
 +        for s in cutlass.range(block_max_valid_split + 1, unroll=2):
 +            stage = s % Int32(self.stages)
 +            phase = (s // Int32(self.stages)) & Int32(1)
@@ -7492,10 +8092,21 @@ index b9e6bbb..97c6795 100644
 +            cute.autovec_copy(tOsO[None, None, None, stage], tOrO_partial)
 +            for m in cutlass.range(num_rows, unroll_full=True):
 +                if scale[m] > 0.0:
-+                    tOrO[None, m, None].store(
-+                        tOrO[None, m, None].load()
-+                        + scale[m] * tOrO_partial[None, m, None].load().to(Float32)
-+                    )
++                    if const_expr(self.alu_unpack):
++                        # Same FP32 values as .to(Float32): element 2j is the low half of word j.
++                        for k in cutlass.range_constexpr(cute.size(tOrO_partial, mode=[2])):
++                            words = cute.recast_tensor(tOrO_partial[None, m, k], Int32)
++                            for j in cutlass.range_constexpr(cute.size(words)):
++                                tOrO_widened[2 * j, m, k] = bf16x2_lo_to_f32(words[j])
++                                tOrO_widened[2 * j + 1, m, k] = bf16x2_hi_to_f32(words[j])
++                        tOrO[None, m, None].store(
++                            tOrO[None, m, None].load() + scale[m] * tOrO_widened[None, m, None].load()
++                        )
++                    else:
++                        tOrO[None, m, None].store(
++                            tOrO[None, m, None].load()
++                            + scale[m] * tOrO_partial[None, m, None].load().to(Float32)
++                        )
 +            # Every thread has copied this slot to registers before it is refilled.
 +            cute.arch.sync_threads()
 +            split_to_load = s + Int32(self.stages)
@@ -7752,7 +8363,15 @@ index b9e6bbb..97c6795 100644
 +# class. Empty: every call takes dev's default launch (TILE_M, NUM_THREADS, STAGES / STAGES_INTERLEAVED on SM107, 0).
 +# Every entry must keep 4 threads per LSE row (num_threads == 4 * tile_m), which keeps the merge order bitwise.
 +# TRTLLM_MSA_DISABLE_COMBINE_TUNE=1 ignores it too.
-+_COMBINE_DEVCLASS_TUNED_LAUNCH = {}
++# (10, 7) with the MXFP8 output (TEP2 / DEP2 sparse prefill): 32-row tiles, 128 threads, a 6-slot ring (VR microbench,
++# bitwise the default launch: TEP2 4K rows on 128K -3.0..-4.1 %, 1K rows -1.4..+0.2 %, DEP2 16K rows -0.4 %).
++_COMBINE_DEVCLASS_TUNED_LAUNCH = {
++    ((10, 7), True, True): (32, 128, 6, 0),
++    ((10, 7), True, False): (32, 128, 6, 0),
++}
++# COMBINE_ALU_UNPACK: the TMA-ring class widens the BF16 partials with PRMT / LOP3 on the ALU pipe; the compiler's
++# IMAD shifts ran on the FMA-heavy pipe beside the FFMA2 accumulate, which then throttled the split loop (VR
++# microbench). The FP32 values and the accumulate are unchanged, so O / LSE / MXFP8 are bitwise the same.
 +for _cfg in _COMBINE_DEVCLASS_TUNED_LAUNCH.values():
 +    assert _cfg[1] == 4 * _cfg[0], "a TMA-ring combine launch must keep 4 threads per row (num_threads == 4 * tile_m)"
 +_COMBINE_DEVCLASS_LOGGED: set = set()
@@ -7771,6 +8390,11 @@ index b9e6bbb..97c6795 100644
 +        if tuned is not None:
 +            assert tuned[1] == 4 * tuned[0], "a TMA-ring combine launch must keep 4 threads per row"
 +            launch = tuned
++            _log_devclass_once(
++                ("tile32", cc, bool(emit_mxfp8), bool(write_bf16)),
++                "[MSA COMBINE_TILE32] taken: cc=%d.%d mxfp8=%s write_bf16=%s launch(tile_m, threads, stages, mbpm)=%s",
++                cc[0], cc[1], bool(emit_mxfp8), bool(write_bf16), tuned,
++            )
 +    return launch
 +
 +
@@ -7846,6 +8470,9 @@ index b9e6bbb..97c6795 100644
 +    has_split_counts = split_counts is not None
 +    emit_mxfp8 = o_fp8 is not None
 +    tile_m, num_threads, stages, min_blocks_per_mp = launch
++    alu_unpack = partial_dtype is cutlass.BFloat16
++    if alu_unpack:
++        _log_devclass_once(("alu_unpack", cc), "[MSA COMBINE_ALU_UNPACK] taken: cc=%d.%d", cc[0], cc[1])
 +    # One 2-D TMA box per tile loads the LSEs when every split's FP32 LSE slab starts 16-byte aligned (head_q % 4 == 0).
 +    lse_split_aligned = head_q % 4 == 0
 +    key = (
@@ -7869,6 +8496,8 @@ index b9e6bbb..97c6795 100644
 +    )
 +    if num_domains:
 +        key += (("num_domains", num_domains),)
++    if alu_unpack:
++        key += (("alu_unpack", True),)
 +    if key not in _combine_compile_cache:
 +        from ...common.aot_cache import try_load_aot, save_aot
 +
@@ -7891,6 +8520,7 @@ index b9e6bbb..97c6795 100644
 +                num_domains=num_domains,
 +                lse_split_aligned=lse_split_aligned,
 +                write_bf16=write_bf16,
++                alu_unpack=alu_unpack,
 +            )
 +            total_q_sym, nheads_sym = (cute.sym_int64() for _ in range(2))
 +            mO_partial = make_fake_tensor(
@@ -8014,7 +8644,7 @@ index b9e6bbb..97c6795 100644
  def combine(
      o_partial_fake,
      lse_partial,
-@@ -1210,6 +2525,10 @@ def combine(
+@@ -1210,6 +2594,10 @@ def combine(
      split_counts=None,
      output_scale=None,
      use_pdl=False,
@@ -8025,7 +8655,7 @@ index b9e6bbb..97c6795 100644
  ):
      """K2: merge sparse forward split partials into the final output.
  
-@@ -1245,7 +2564,37 @@ def combine(
+@@ -1245,7 +2633,37 @@ def combine(
              provided, the final O accumulator is multiplied once before store.
          use_pdl: When True, wait on PDL dependencies from the producer K1
              kernel. When False, launch without PDL waits.
@@ -8063,7 +8693,7 @@ index b9e6bbb..97c6795 100644
      D = o_partial_fake.shape[-1]
      num_splits = o_partial_fake.shape[0]
      return_temperature_lse = (
-@@ -1327,20 +2676,69 @@ def combine(
+@@ -1327,20 +2745,69 @@ def combine(
          if not seqused.is_contiguous():
              raise ValueError("seqused must be contiguous")
  
@@ -8133,7 +8763,7 @@ index b9e6bbb..97c6795 100644
          num_splits,
          partial_dtype,
          out_dtype,
-@@ -1352,9 +2750,11 @@ def combine(
+@@ -1352,9 +2819,11 @@ def combine(
          has_output_scale,
          use_pdl,
          min_blocks_per_mp,
@@ -8146,7 +8776,7 @@ index b9e6bbb..97c6795 100644
  
          loaded = try_load_aot(key)
          if loaded is not None:
-@@ -1369,14 +2769,14 @@ def combine(
+@@ -1369,14 +2838,14 @@ def combine(
                  tile_m=tile_m,
                  k_block_size=k_block_size,
                  topk=num_splits,
@@ -8165,7 +8795,7 @@ index b9e6bbb..97c6795 100644
              )
              div = 128 // partial_dtype.width
              if has_cu_seqlens:
-@@ -1452,6 +2852,16 @@ def combine(
+@@ -1452,6 +2921,16 @@ def combine(
                  if has_output_scale
                  else None
              )
@@ -8182,7 +8812,7 @@ index b9e6bbb..97c6795 100644
              stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
  
              _combine_compile_cache[key] = cute.compile(
-@@ -1474,6 +2884,8 @@ def combine(
+@@ -1474,6 +2953,8 @@ def combine(
                  mSplitCounts,
                  mOutputScale,
                  Int32(qheadperkv),
@@ -8191,7 +8821,7 @@ index b9e6bbb..97c6795 100644
                  stream,
                  options="--enable-tvm-ffi",
              )
-@@ -1495,4 +2907,6 @@ def combine(
+@@ -1495,4 +2976,6 @@ def combine(
              split_counts,
              output_scale,
              qheadperkv,
@@ -8417,7 +9047,7 @@ index 599dace..8fda2fe 100644
                  cute.arch.issue_clc_query(
                      mbarrier_addr, response_ptr, loc=loc, ip=ip)
 diff --git a/python/fmha_sm100/cute/src/sm100/prepare_k2q_csr.py b/python/fmha_sm100/cute/src/sm100/prepare_k2q_csr.py
-index e65c189..7ddd695 100644
+index e65c18944760294fda5a875ba71e14b27ec0319c..2a5c47eb8e82da96af4686d1b5a2947d0e688f1c 100644
 --- a/python/fmha_sm100/cute/src/sm100/prepare_k2q_csr.py
 +++ b/python/fmha_sm100/cute/src/sm100/prepare_k2q_csr.py
 @@ -1,4 +1,5 @@
@@ -8426,7 +9056,7 @@ index e65c189..7ddd695 100644
  # SPDX-License-Identifier: MIT
  
  """Sparse k2q CSR builder for SM100.
-@@ -15,13 +16,156 @@ from typing import Optional
+@@ -15,13 +16,205 @@ from typing import Optional
  
  import torch
  
@@ -8449,6 +9079,23 @@ index e65c189..7ddd695 100644
 +    triton = None
 +
 +_LPT_MAX_ROWS = 16384  # one Triton program sorts up to this many scheduler rows; more falls back to the torch sort
++# K2Q_WIDE: when the packed LPT key with the row index does not fit 61 bits, the C++ rank sorts take the key without it
++# (s_q = 0): the emitted work items are unique in (head_kv, row_linear, q_begin) -- one item per (head, row, chunk), at
++# q_begin = chunk * q_cap -- so the index never decides their order and the issue order is the same.
++
++
++def _lpt_shifts(bc: int, bh: int, br: int, bq: int, bi: int, ext=None):
++    """(s_c, s_h, s_r, s_q) of the packed LPT key, or None when it does not fit 61 bits. s_q == 0: the index-free key,
++    only for an extension that declares it takes one (k2q_index_free_keys)."""
++    if bc + bh + br + bq + bi <= 61:
++        s_q = bi
++    elif getattr(ext, "k2q_index_free_keys", False) and bc + bh + br + bq <= 61:
++        s_q = 0
++    else:
++        return None
++    s_r = s_q + bq
++    s_h = s_r + br
++    return s_h + bh, s_h, s_r, s_q
 +
 +if triton is not None:
 +
@@ -8495,6 +9142,41 @@ index e65c189..7ddd695 100644
 +    return _ext if hasattr(_ext, "run_lpt_reorder") else None
 +
 +
++# LPT_TORCH_SWAP: the torch-sort LPT order (schedules past the single-CTA rank sort, over 16384 rows) gathers the
++# sorted rows into a second buffer kept on the schedule and swaps the two, instead of gathering into a temporary and
++# copying it back, and the key takes 6 launches instead of 12 (a weighted row sum: the fields occupy disjoint bit
++# ranges, so their sum is their OR). Same key values, same sort, same rows in the tensor the forward reads. A capture
++# (or a host schedule) keeps the in-place sort below.
++_LPT_SWAP_LOGGED = False
++_LPT_LIVE_INDEX: dict = {}
++_LPT_KEY_WEIGHTS: dict = {}
++
++
++def _lpt_torch_swap(schedule, n: int, bc: int, bh: int, br: int, bq: int) -> None:
++    """The torch-sort LPT order of ``schedule.scheduler_metadata`` ([n, 6] int32) into the schedule's second buffer,
++    which then becomes ``scheduler_metadata`` (the old one is kept as the next call's destination)."""
++    global _LPT_SWAP_LOGGED
++    md = schedule.scheduler_metadata
++    spare = getattr(schedule, "_lpt_spare", None)
++    if spare is None or spare.shape != md.shape or spare.device != md.device or spare.data_ptr() == md.data_ptr():
++        spare = torch.empty_like(md)
++    rows = _LPT_LIVE_INDEX.get((md.device, n))
++    if rows is None:
++        rows = _LPT_LIVE_INDEX[(md.device, n)] = torch.arange(n, device=md.device, dtype=torch.int32)
++    weights = _LPT_KEY_WEIGHTS.get((md.device, bh, br, bq))
++    if weights is None:
++        weights = _LPT_KEY_WEIGHTS[(md.device, bh, br, bq)] = torch.tensor(
++            [1 << (br + bq), 1 << bq, 1, -(1 << (bh + br + bq)), 0, 0], dtype=torch.int64, device=md.device
++        )
++    key = (md.to(torch.int64) * weights).sum(dim=1).add_(((1 << bc) - 1) << (bh + br + bq))
++    key = torch.where(rows < schedule.work_count, key, 1 << 62)
++    torch.index_select(md, 0, torch.sort(key).indices, out=spare)
++    schedule.scheduler_metadata, schedule._lpt_spare = spare, md
++    if not _LPT_SWAP_LOGGED:
++        _LPT_SWAP_LOGGED = True
++        print(f"[fmha_sm100] build_k2q_csr: LPT_TORCH_SWAP taken ({n} schedule rows, no copy-back)", flush=True)
++
++
 +def _lpt_reorder(schedule, *, q_cap: int, q_bound: int, total_rows: int, head_kv: int) -> None:
 +    """Heaviest-work-item-first (LPT) issue order for the sparse forward schedule, on device (no host sync).
 +
@@ -8518,13 +9200,10 @@ index e65c189..7ddd695 100644
 +    block = 1 << max(n - 1, 1).bit_length()
 +    bi = block.bit_length()                          # row index < block
 +    fits = bc + bh + br + bq + bi <= 61
-+    s_q = bi
-+    s_r = s_q + bq
-+    s_h = s_r + br
-+    s_c = s_h + bh
 +    ext = _lpt_ext()
-+    if fits and ext is not None and md.is_cuda and md.is_contiguous() and ext.run_lpt_reorder(
-+        md, schedule.work_count, (1 << bc) - 1, s_c, s_h, s_r, s_q
++    shifts = _lpt_shifts(bc, bh, br, bq, bi, ext)
++    if shifts is not None and ext is not None and md.is_cuda and md.is_contiguous() and ext.run_lpt_reorder(
++        md, schedule.work_count, (1 << bc) - 1, *shifts
 +    ):
 +        pass  # one launch from C++ (+ a D2D copy): the in-builder path
 +    elif triton is not None and md.is_cuda and md.is_contiguous() and block <= _LPT_MAX_ROWS and fits:
@@ -8539,11 +9218,14 @@ index e65c189..7ddd695 100644
 +    else:
 +        if bq + br + bh + bc > 62:
 +            raise ValueError(f"LPT key needs {bq + br + bh + bc} bits (> 62): q {q_bound}, rows {total_rows}, heads {head_kv}")
-+        live = torch.arange(n, device=md.device, dtype=torch.int32) < schedule.work_count
-+        m = md.to(torch.int64)
-+        key = ((((1 << bc) - 1 - m[:, 3]) << (bh + br + bq)) | (m[:, 0] << (br + bq)) | (m[:, 1] << bq) | m[:, 2])
-+        key = torch.where(live, key, torch.full_like(key, (1 << 62)))
-+        md.copy_(md.index_select(0, torch.sort(key).indices))
++        if md.is_cuda and not torch.cuda.is_current_stream_capturing():
++            _lpt_torch_swap(schedule, n, bc, bh, br, bq)
++        else:
++            live = torch.arange(n, device=md.device, dtype=torch.int32) < schedule.work_count
++            m = md.to(torch.int64)
++            key = ((((1 << bc) - 1 - m[:, 3]) << (bh + br + bq)) | (m[:, 0] << (br + bq)) | (m[:, 1] << bq) | m[:, 2])
++            key = torch.where(live, key, torch.full_like(key, (1 << 62)))
++            md.copy_(md.index_select(0, torch.sort(key).indices))
 +    if not _LPT_LOGGED:
 +        _LPT_LOGGED = True
 +        print("[fmha_sm100] build_k2q_csr: LPT schedule order (heaviest work item first) in effect", flush=True)
@@ -8567,13 +9249,10 @@ index e65c189..7ddd695 100644
 +    bh = max(int(head_kv), 1).bit_length()
 +    bc = max(int(q_cap), 1).bit_length() + 1
 +    bi = (1 << max(n - 1, 1).bit_length()).bit_length()
-+    if bc + bh + br + bq + bi > 61:
++    shifts = _lpt_shifts(bc, bh, br, bq, bi, ext)
++    if shifts is None:
 +        return False
-+    s_q = bi
-+    s_r = s_q + bq
-+    s_h = s_r + br
-+    s_c = s_h + bh
-+    if not fused(*args, (1 << bc) - 1, s_c, s_h, s_r, s_q):
++    if not fused(*args, (1 << bc) - 1, *shifts):
 +        return False
 +    if not _K2Q_FUSE_LOGGED:
 +        _K2Q_FUSE_LOGGED = True
@@ -8584,7 +9263,7 @@ index e65c189..7ddd695 100644
  def _ceil_div(x: int, y: int) -> int:
      return (x + y - 1) // y
  
-@@ -44,7 +188,7 @@ class SparseK2qCsrBuilderSm100:
+@@ -44,7 +237,7 @@ class SparseK2qCsrBuilderSm100:
  
      def _ensure_loaded(self) -> None:
          if self._run is None:
@@ -8593,7 +9272,7 @@ index e65c189..7ddd695 100644
                  run_build_k2q_csr,
                  run_build_k2q_csr_with_schedule,
              )
-@@ -64,7 +208,12 @@ class SparseK2qCsrBuilderSm100:
+@@ -64,7 +257,12 @@ class SparseK2qCsrBuilderSm100:
          total_rows: Optional[int] = None,
          qhead_per_kv: int = 1,
          return_schedule: bool = False,
@@ -8606,7 +9285,7 @@ index e65c189..7ddd695 100644
          # ---- Validation ----------------------------------------------------
          if blk_kv != _SUPPORTED_BLK_KV:
              raise ValueError(
-@@ -204,6 +353,29 @@ class SparseK2qCsrBuilderSm100:
+@@ -204,6 +402,29 @@ class SparseK2qCsrBuilderSm100:
                      max_kv_blocks,
                  )
              else:
@@ -8636,7 +9315,7 @@ index e65c189..7ddd695 100644
                  self._run_with_schedule(
                      q2k_indices,
                      cu_seqlens_q,
-@@ -222,6 +394,9 @@ class SparseK2qCsrBuilderSm100:
+@@ -222,6 +443,9 @@ class SparseK2qCsrBuilderSm100:
                      schedule.work_capacity,
                      max_seqlen_q,
                  )

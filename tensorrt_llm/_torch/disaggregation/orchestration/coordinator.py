@@ -98,6 +98,12 @@ class DisaggTransferCoordinator:
     # Class-level default, so a coordinator assembled without ``__init__``
     # keeps the blocking receive fence.
     _defer_unready_gen_receives = False
+    # Whether the pre-launch transfer poll publishes deferred receives. The
+    # executor turns it off while its post-launch admission publishes them.
+    _publish_from_poll = True
+    # Whether the error vote and the timeout vote ride on the executor's
+    # attention-DP rank-state exchange (see enable_rank_state_votes).
+    _votes_on_rank_state = False
     # Since take_gen_receive_counters: most deferred receives pending at once, and the wait (s).
     _max_deferred_gen_receives = 0
     _gen_receive_ready_wait_s = 0.0
@@ -287,7 +293,14 @@ class DisaggTransferCoordinator:
             if pending_requests:
                 self._check_transfer_errors("context requests")
             return False
+        if self._votes_on_rank_state:
+            # The vote runs after the rank-state exchange, when any rank flags
+            # error requests (apply_rank_state_votes).
+            return False
+        return self._vote_on_transfer_errors()
 
+    def _vote_on_transfer_errors(self) -> bool:
+        """ADP vote on failed request IDs; fails the matching local replicas together."""
         local_error_requests = [
             req
             for req in self._registry.active_requests()
@@ -357,7 +370,7 @@ class DisaggTransferCoordinator:
                 self._check_transfer_errors("generation requests")
             return
         self._progress_gen_cancellation_intents()
-        if self._defer_unready_gen_receives:
+        if self._defer_unready_gen_receives and self._publish_from_poll:
             self._publish_ready_gen_receives()
         # Gen-transfer status performs cross-rank consensus internally. Enter
         # it symmetrically; ranks with no ready local future contribute an
@@ -991,6 +1004,28 @@ class DisaggTransferCoordinator:
         if take is None:
             return {}
         return {req.py_request_id: take(req) for req in requests}
+
+    def set_publish_from_poll(self, enabled: bool) -> None:
+        """Choose whether ``poll_gen_transfers`` publishes deferred receives.
+
+        The caller that turns it off must call ``publish_ready_gen_receives``
+        once per iteration instead. Publication involves no collective, so
+        ranks may publish at different points of their loops.
+        """
+        self._publish_from_poll = bool(enabled)
+
+    def has_unpublished_gen_receives(self) -> bool:
+        """Whether an admitted receive still waits for its readiness event."""
+        return bool(getattr(self, "_unpublished_gen_receives", None))
+
+    def publish_ready_gen_receives(self) -> int:
+        """Publish every deferred receive whose readiness event completed;
+        return how many started."""
+        if not (self._defer_unready_gen_receives and self.has_unpublished_gen_receives()):
+            return 0
+        before = len(self._unpublished_gen_receives)
+        self._publish_ready_gen_receives()
+        return before - len(self._unpublished_gen_receives)
 
     def _publish_ready_gen_receives(self) -> None:
         """Start the asynchronous receive of each waiting request whose
@@ -1793,13 +1828,69 @@ class DisaggTransferCoordinator:
         """
         if not (self._enable_attention_dp and self._dist.world_size != 1):
             return
+        if self._votes_on_rank_state:
+            # Decided from the next rank-state exchange (apply_rank_state_votes).
+            return
         timed_out = self._pending_timed_out_requests
         self._pending_timed_out_requests = []
         any_timed_out = bool(self._dist.tp_allgather_int64([bool(timed_out)]).any())
         if any_timed_out:
-            self._effects.fail_requests(
-                "Request timed out (KV transfer)", timed_out, charge_budget=False
-            )
+            self._fail_timed_out_requests(timed_out)
+
+    def _fail_timed_out_requests(self, timed_out: List[LlmRequest]) -> None:
+        self._effects.fail_requests(
+            "Request timed out (KV transfer)", timed_out, charge_budget=False
+        )
+
+    # -- votes folded into the attention-DP rank-state exchange --------------
+
+    def enable_rank_state_votes(self) -> None:
+        """Let the executor's rank-state exchange carry the error and timeout votes.
+
+        Without this, every iteration enters two extra rank-synchronized
+        exchanges: the error-ID vote at the loop head (a pickled all-gather)
+        and the timeout vote at the loop tail. With it, ``handle_errors_synced``
+        and ``handle_timeouts_synced`` exchange nothing; each rank instead
+        sends ``rank_state_vote_flags`` on the next rank-state exchange, and
+        ``apply_rank_state_votes`` runs the error vote, and fails the timed-out
+        requests, only when a gathered row asks for it. Both decisions come
+        from the gathered rows, so every rank enters the same collectives.
+        The executor must call the two methods around every rank-state
+        exchange, and only under multi-rank attention DP.
+        """
+        self._votes_on_rank_state = True
+
+    def rank_state_vote_flags(self) -> List[int]:
+        """The flags this rank sends on the rank-state exchange.
+
+        ``[has error requests, has timed-out requests, has retiring
+        generation receives]``. The last flag keeps
+        ``has_retiring_gen_receives`` fleet-wide on every exchange, as the
+        error vote does when it runs.
+        """
+        has_errors = any(
+            req.state == LlmRequestState.DISAGG_TRANS_ERROR
+            for req in self._registry.active_requests()
+        )
+        return [
+            int(has_errors),
+            int(bool(self._pending_timed_out_requests)),
+            int(bool(self._retiring_gen_receives)),
+        ]
+
+    def apply_rank_state_votes(self, rows: List[List[int]]) -> None:
+        """Act on every rank's ``rank_state_vote_flags``, gathered in ``rows``.
+
+        Timeouts first: their vote used to close the previous iteration, ahead
+        of the error vote at the head of this one.
+        """
+        self._fleet_has_retiring_gen_receives = any(row[2] for row in rows)
+        if any(row[1] for row in rows):
+            timed_out = self._pending_timed_out_requests
+            self._pending_timed_out_requests = []
+            self._fail_timed_out_requests(timed_out)
+        if any(row[0] for row in rows):
+            self._vote_on_transfer_errors()
 
     def take_pending_timed_out(self) -> List[LlmRequest]:
         """Drain the ADP timeout buffer without voting.
@@ -2181,6 +2272,16 @@ class NoopDisaggCoordinator(DisaggTransferCoordinator):
     def handle_timeouts_synced(self) -> None:
         return None
 
+    def enable_rank_state_votes(self) -> None:
+        # Its two vote handlers above exchange nothing either way.
+        return None
+
+    def rank_state_vote_flags(self) -> List[int]:
+        return [0, 0, 0]
+
+    def apply_rank_state_votes(self, rows: List[List[int]]) -> None:
+        return None
+
     def take_pending_timed_out(self) -> List[LlmRequest]:
         return []
 
@@ -2198,3 +2299,12 @@ class NoopDisaggCoordinator(DisaggTransferCoordinator):
 
     def pace_idle(self) -> None:
         return None
+
+    def set_publish_from_poll(self, enabled: bool) -> None:
+        return None
+
+    def has_unpublished_gen_receives(self) -> bool:
+        return False
+
+    def publish_ready_gen_receives(self) -> int:
+        return 0

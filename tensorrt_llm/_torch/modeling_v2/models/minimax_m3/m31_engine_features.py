@@ -27,13 +27,21 @@ M31_ENGINE_FEATURES = dict(
     ctx_srpt_aging=True,
     ctx_oop_retry_gate=True,
     kv_cache_gil_fast_path=True,
+    # The sampler's top-p renorm in FlashInfer's deterministic mode: every rank that samples on its own gets
+    # bit-identical probabilities, which the fused verify override needs.
+    top_p_renorm_deterministic=True,
+    # ADP-ONE: the attention-DP host exchanges folded into fewer collectives per step (engaged only on attention DP,
+    # when every rank requests it).
+    adp_one=True,
 )
 
 #: The disaggregated generation workers' features (the TP2, TP4 and TP8 targets): the windowed draft pool's sizing and
 #: resize fixes with the drafter's reserve guard, the drafter's index_fill one-hot rows, one request's KV prefetched
 #: while the batch decodes, each admitted request's decode headroom reserved (no tier below GPU), the NIXL bounce
-#: scatter on the order stream, GPU timestamps and the post-launch admission.
+#: scatter on the order stream, GPU timestamps, the post-launch admission and resident decode seats (where
+#: max_batch_size exceeds the largest decode CUDA graph).
 M31_GEN_WORKER = dict(
+    resident_decode_seats=True,
     draft_pool_fixes=True,
     draft_kv_reserve_guard=True,
     context_onehot_index_fill=True,
@@ -47,8 +55,13 @@ M31_GEN_WORKER = dict(
 #: The disaggregated context workers' features (the DEP2 and TP2 context targets): context-only preemption with the
 #: least-progress victim, the windowed draft pool's sizing and resize fixes with the drafter's reserve guard, the
 #: drafter's index_fill one-hot rows, the NIXL bounce scatter on the order stream, GPU timestamps, the post-launch
-#: admission and no batch wait while context work is pending.
+#: admission, no batch wait while context work is pending, and device memory kept free for the transfer agent.
 M31_CTX_WORKER = dict(
+    # The transfer agent's fragment pools and peer mappings grow after setup. With a small setup slack they meet a full
+    # device: a peer mapping fails (NIXL_ERR_BACKEND), and a PyTorch segment map racing them fails with a driver
+    # out-of-memory error. The KV cache leaves 18 GiB free, and the PyTorch cap stays 4 GiB below the free memory.
+    context_only_kv_free_memory=18 << 30,
+    torch_mem_safety_margin=4 << 30,
     ctx_batch_wait_skip=True,
     postlaunch_admission=True,
     gpu_timestamps=True,

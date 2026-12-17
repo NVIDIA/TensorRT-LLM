@@ -477,6 +477,9 @@ class M3QkvGemmNormRopeKvInsert:
         debug_gemm_out: bool = False,
         enable_pdl: bool = True,
         epi_wgs: int = 1,
+        tail_sets: bool = False,
+        l1_stage: bool = False,
+        epi_head_loop: bool = False,
     ):
         if mma_m not in (128, 256):
             raise ValueError("mma_m must be 128 (1-CTA) or 256 (2-CTA pair)")
@@ -498,6 +501,15 @@ class M3QkvGemmNormRopeKvInsert:
         if inst_n not in (128, 256) or self.tile_n % inst_n:
             raise ValueError("mma_n must be 128 or 256 and divide the tile N")
         self.n_sets = self.tile_n // inst_n
+        # tail_sets (QKV_TAILSET): the last N tile holds num_slots % heads_per_tile head slots; its MMA N sets that
+        # cover only the zero-filled slots past num_slots are not issued (their accumulator columns are never stored),
+        # so the tile costs its live sets only. Every stored output is the same MMA sequence, bit for bit.
+        tail_heads = self.num_slots % self.heads_per_tile
+        self.tail_n_tile = (self.num_slots + self.heads_per_tile - 1) // self.heads_per_tile - 1
+        self.tail_set_count = (
+            (tail_heads * HEAD_DIM + inst_n - 1) // inst_n if tail_heads else self.n_sets
+        )
+        self.tail_skip = bool(tail_sets) and self.tail_set_count < self.n_sets
         self.mma_inst_shape = (mma_m, inst_n, 64)
         self.mma_tiler = (mma_m, self.tile_n, 128)
         self.use_2cta_instrs = mma_m == 256
@@ -520,6 +532,14 @@ class M3QkvGemmNormRopeKvInsert:
             raise ValueError("epi_wgs must be 1 or 2 and divide heads_per_tile")
         self.epi_wgs = int(epi_wgs)
         self.heads_per_wg = self.heads_per_tile // self.epi_wgs
+        # l1_stage (QKV_L1_STAGE): one A/B stage fewer than fit in shared memory; its bytes stay L1 for the epilogue's
+        # global loads and stores (the mainloop needs no more than the remaining stages to stay fed).
+        self.l1_stage = bool(l1_stage)
+        # epi_head_loop (QKV_EPI_LOOP): the epilogue walks a tile's head slots in a runtime loop instead of unrolling
+        # them. The fully unrolled epilogue is larger than the instruction cache, and its single warp per sub-partition
+        # stalls on instruction fetch while the accumulator is held. Same per-head op sequence and stores, bit for bit.
+        # A dead head slot of the last N tile (tail_sets) is neither read from TMEM nor processed.
+        self.epi_head_loop = bool(epi_head_loop)
 
         self.acc_dtype = cutlass.Float32
         self.sf_vec_size = 32
@@ -573,6 +593,7 @@ class M3QkvGemmNormRopeKvInsert:
             return mma
 
         # A stays in the collector across the tile's N sets of one k-block.
+        tiled_mma_solo = make(CollectorOp.DISCARD, CollectorOp.DISCARD)
         if self.n_sets == 1:
             tiled_mma_first = make(CollectorOp.DISCARD, CollectorOp.DISCARD)
             tiled_mma_mid = tiled_mma_first
@@ -595,7 +616,7 @@ class M3QkvGemmNormRopeKvInsert:
         )
         tiled_mma_sfb.set(tcgen05.Field.NEGATE_A, False)
         tiled_mma_sfb.set(tcgen05.Field.NEGATE_B, False)
-        return (tiled_mma_first, tiled_mma_mid, tiled_mma_last), tiled_mma_sfb
+        return (tiled_mma_first, tiled_mma_mid, tiled_mma_last, tiled_mma_solo), tiled_mma_sfb
 
     def _cluster_layouts(self, tiled_mma, tiled_mma_sfb):
         vmnk = cute.tiled_divide(
@@ -620,7 +641,7 @@ class M3QkvGemmNormRopeKvInsert:
             self.mma_tiler[1],
             self.mma_tiler[2],
         )
-        (tiled_mma, _, _), _ = self._make_tiled_mmas()
+        (tiled_mma, _, _, _), _ = self._make_tiled_mmas()
         self.cta_tile_shape_mnk = (
             self.mma_tiler[0] // cute.size(tiled_mma.thr_id.shape),
             self.mma_tiler[1],
@@ -643,6 +664,8 @@ class M3QkvGemmNormRopeKvInsert:
         # barriers, CLC response, (1 + w) table (4 x 128 fp32) and slack
         helpers_bytes = 1024 + 4 * HEAD_DIM * 4 + 1024
         self.num_ab_stage = (self.smem_capacity // self.occupancy - helpers_bytes) // stage_bytes
+        if self.l1_stage and self.num_ab_stage > 3:
+            self.num_ab_stage -= 1
 
         self.a_smem_layout_staged = sm100_utils.make_smem_layout_a(
             tiled_mma, self.mma_tiler, self.a_dtype, self.num_ab_stage
@@ -816,6 +839,7 @@ class M3QkvGemmNormRopeKvInsert:
             tiled_mmas[0],
             tiled_mmas[1],
             tiled_mmas[2],
+            tiled_mmas[3],
             tiled_mma_sfb,
             tma_atoms,
             tma_tensors,
@@ -909,6 +933,7 @@ class M3QkvGemmNormRopeKvInsert:
         tiled_mma: cute.TiledMma,
         tiled_mma_mid: cute.TiledMma,
         tiled_mma_last: cute.TiledMma,
+        tiled_mma_solo: cute.TiledMma,
         tiled_mma_sfb: cute.TiledMma,
         tma_atoms: Tuple,
         tma_tensors: Tuple,
@@ -1159,6 +1184,21 @@ class M3QkvGemmNormRopeKvInsert:
             pos_addr = position_ids.iterator.toint().to(cutlass.Int64)
             loc_addr = out_cache_loc.iterator.toint().to(cutlass.Int64)
             g_addr = gemm_out.iterator.toint().to(cutlass.Int64)
+            # Per-launch values the per-head producer math reads (see _produce_head).
+            epi_args = (
+                s_w_addr,
+                eps,
+                sl_k,
+                sl_v,
+                rcp_six,
+                q_addr,
+                iq_addr,
+                kvd_addr,
+                kvs_addr,
+                ik_addr,
+                g_addr,
+                cache_strides,
+            )
 
             # TMEM -> register copy: thread t owns tile row t, 32 columns per load.
             tCtAcc_all = cute.make_tensor(acc_tmem_ptr, tCtAcc_fake.layout)
@@ -1191,6 +1231,9 @@ class M3QkvGemmNormRopeKvInsert:
                 row_c = cutlass.Int32(cutlass.select_(row_ok, row, m_i32 - cutlass.Int32(1)))
                 row64 = row_c.to(cutlass.Int64)
 
+                if cutlass.const_expr(self.debug_gemm_out):
+                    # The GEMM-only handle stores bf16 words and reads no rope / cache state.
+                    cs, page, within, cache_ok = None, None, None, None
                 if cutlass.const_expr(not self.debug_gemm_out):
                     position = _ldg_s32(pos_addr + row64 * cutlass.Int64(4))
                     slot = _ldg_s32(loc_addr + row64 * cutlass.Int64(4))
@@ -1237,102 +1280,152 @@ class M3QkvGemmNormRopeKvInsert:
                     nvvm.tcgen05_fence(nvvm.Tcgen05FenceKind.BEFORE_THREAD_SYNC)
                     acc_pipeline.consumer_release(acc_consumer_state)
 
-                for hl in cutlass.range_constexpr(self.heads_per_wg):
-                    h = epi_wg * cutlass.Int32(self.heads_per_wg) + cutlass.Int32(hl)
-                    head = head0 + h
-                    words = load_head(h)
-                    if cutlass.const_expr(hl == self.heads_per_wg - 1):
-                        release_acc()
+                if cutlass.const_expr(self.epi_head_loop):
+                    # QKV_EPI_LOOP: one copy of the per-head code, walked at run time (see __init__).
+                    for hl in cutlass.range(self.heads_per_wg, unroll=1):
+                        h = epi_wg * cutlass.Int32(self.heads_per_wg) + hl
+                        head = head0 + h
+                        is_last = hl == cutlass.Int32(self.heads_per_wg - 1)
+                        if head < cutlass.Int32(self.num_slots):
+                            words = []
+                            for c in cutlass.range_constexpr(self.chunks_per_head):
+                                cute.copy(
+                                    tiled_copy_t2r,
+                                    tTR_tAcc[
+                                        (
+                                            None,
+                                            None,
+                                            None,
+                                            0,
+                                            h * cutlass.Int32(self.chunks_per_head)
+                                            + cutlass.Int32(c),
+                                            acc_consumer_state.index,
+                                        )
+                                    ],
+                                    tTR_rAcc,
+                                )
+                                for p in cutlass.range_constexpr(self.epi_chunk // 2):
+                                    a0, a1 = cute.arch.mul_packed_f32x2(
+                                        (tTR_rAcc_flat[2 * p], tTR_rAcc_flat[2 * p + 1]),
+                                        (alpha_v, alpha_v),
+                                    )
+                                    words.append(_bf16x2_rn(a0, a1))
+                            if is_last:
+                                cute.arch.fence_view_async_tmem_load()
+                                nvvm.tcgen05_fence(nvvm.Tcgen05FenceKind.BEFORE_THREAD_SYNC)
+                                acc_pipeline.consumer_release(acc_consumer_state)
+                            self._produce_head(
+                                words, head, row_ok, row64, cache_ok, page, within, cs, epi_args
+                            )
+                        else:
+                            # A head slot past num_slots (only in the last N tile): no TMEM read, no stores.
+                            if is_last:
+                                cute.arch.fence_view_async_tmem_load()
+                                nvvm.tcgen05_fence(nvvm.Tcgen05FenceKind.BEFORE_THREAD_SYNC)
+                                acc_pipeline.consumer_release(acc_consumer_state)
+                else:
+                    # The unrolled epilogue, as written before the head loop existed (other callers trace the same IR).
+                    for hl in cutlass.range_constexpr(self.heads_per_wg):
+                        h = epi_wg * cutlass.Int32(self.heads_per_wg) + cutlass.Int32(hl)
+                        head = head0 + h
+                        words = load_head(h)
+                        if cutlass.const_expr(hl == self.heads_per_wg - 1):
+                            release_acc()
 
-                    if cutlass.const_expr(self.debug_gemm_out):
-                        if row_ok & (head < cutlass.Int32(self.num_slots)):
-                            base = g_addr + (
-                                row64 * cutlass.Int64(self.n_total)
-                                + head.to(cutlass.Int64) * cutlass.Int64(HEAD_DIM)
-                            ) * cutlass.Int64(2)
-                            for v in cutlass.range_constexpr(HEAD_DIM // 8):
-                                _stg_v4(
-                                    base + cutlass.Int64(16 * v),
-                                    words[4 * v],
-                                    words[4 * v + 1],
-                                    words[4 * v + 2],
-                                    words[4 * v + 3],
-                                )
-                    else:
-                        valid = head < cutlass.Int32(self.num_slots)
-                        is_v = (head >= cutlass.Int32(self.v_begin)) & (
-                            head < cutlass.Int32(self.iq_begin)
-                        )
-                        not_v = (head < cutlass.Int32(self.v_begin)) | (
-                            head >= cutlass.Int32(self.iq_begin)
-                        )
-                        if valid & is_v:
-                            dw, sb = self._nvfp4_pack(self._unpack(words), False, sl_v, rcp_six)
-                            if cache_ok:
-                                self._store_kv(
-                                    dw,
-                                    sb,
-                                    False,
-                                    kvd_addr,
-                                    kvs_addr,
-                                    (head - cutlass.Int32(self.v_begin)).to(cutlass.Int64),
-                                    page,
-                                    within,
-                                    cache_strides,
-                                )
-                        if valid & not_v:
-                            e = self._norm_rope(words, head, cs, s_w_addr, eps)
-                            if (head >= cutlass.Int32(self.k_begin)) & (
-                                head < cutlass.Int32(self.v_begin)
-                            ):
-                                dw, sb = self._nvfp4_pack(e, True, sl_k, rcp_six)
+                        if cutlass.const_expr(self.debug_gemm_out):
+                            if row_ok & (head < cutlass.Int32(self.num_slots)):
+                                base = g_addr + (
+                                    row64 * cutlass.Int64(self.n_total)
+                                    + head.to(cutlass.Int64) * cutlass.Int64(HEAD_DIM)
+                                ) * cutlass.Int64(2)
+                                for v in cutlass.range_constexpr(HEAD_DIM // 8):
+                                    _stg_v4(
+                                        base + cutlass.Int64(16 * v),
+                                        words[4 * v],
+                                        words[4 * v + 1],
+                                        words[4 * v + 2],
+                                        words[4 * v + 3],
+                                    )
+                        else:
+                            valid = head < cutlass.Int32(self.num_slots)
+                            is_v = (head >= cutlass.Int32(self.v_begin)) & (
+                                head < cutlass.Int32(self.iq_begin)
+                            )
+                            not_v = (head < cutlass.Int32(self.v_begin)) | (
+                                head >= cutlass.Int32(self.iq_begin)
+                            )
+                            if valid & is_v:
+                                dw, sb = self._nvfp4_pack(self._unpack(words), False, sl_v, rcp_six)
                                 if cache_ok:
                                     self._store_kv(
                                         dw,
                                         sb,
-                                        True,
+                                        False,
                                         kvd_addr,
                                         kvs_addr,
-                                        (head - cutlass.Int32(self.k_begin)).to(cutlass.Int64),
+                                        (head - cutlass.Int32(self.v_begin)).to(cutlass.Int64),
                                         page,
                                         within,
                                         cache_strides,
                                     )
-                            else:
-                                packed = []
-                                for i in cutlass.range_constexpr(HEAD_DIM // 4):
-                                    packed.append(
-                                        _e4m3x4(e[4 * i], e[4 * i + 1], e[4 * i + 2], e[4 * i + 3])
-                                    )
-                                is_q = head < cutlass.Int32(self.k_begin)
-                                is_iq = head < cutlass.Int32(self.ik_slot)
-                                q_dst = q_addr + (
-                                    row64 * cutlass.Int64(self.num_heads_q) + head.to(cutlass.Int64)
-                                ) * cutlass.Int64(HEAD_DIM)
-                                iq_dst = iq_addr + (
-                                    row64 * cutlass.Int64(self.num_heads_index)
-                                    + (head - cutlass.Int32(self.iq_begin)).to(cutlass.Int64)
-                                ) * cutlass.Int64(HEAD_DIM)
-                                ik_dst = (
-                                    ik_addr + page * index_page_stride + within * index_token_stride
-                                )
-                                dst = cutlass.Int64(
-                                    cutlass.select_(
-                                        is_q,
-                                        q_dst,
-                                        cutlass.Int64(cutlass.select_(is_iq, iq_dst, ik_dst)),
-                                    )
-                                )
-                                ok = cutlass.Boolean(cutlass.select_(is_iq, row_ok, cache_ok))
-                                if ok:
-                                    for v in cutlass.range_constexpr(HEAD_DIM // 16):
-                                        _stg_v4(
-                                            dst + cutlass.Int64(16 * v),
-                                            packed[4 * v],
-                                            packed[4 * v + 1],
-                                            packed[4 * v + 2],
-                                            packed[4 * v + 3],
+                            if valid & not_v:
+                                e = self._norm_rope(words, head, cs, s_w_addr, eps)
+                                if (head >= cutlass.Int32(self.k_begin)) & (
+                                    head < cutlass.Int32(self.v_begin)
+                                ):
+                                    dw, sb = self._nvfp4_pack(e, True, sl_k, rcp_six)
+                                    if cache_ok:
+                                        self._store_kv(
+                                            dw,
+                                            sb,
+                                            True,
+                                            kvd_addr,
+                                            kvs_addr,
+                                            (head - cutlass.Int32(self.k_begin)).to(cutlass.Int64),
+                                            page,
+                                            within,
+                                            cache_strides,
                                         )
+                                else:
+                                    packed = []
+                                    for i in cutlass.range_constexpr(HEAD_DIM // 4):
+                                        packed.append(
+                                            _e4m3x4(
+                                                e[4 * i], e[4 * i + 1], e[4 * i + 2], e[4 * i + 3]
+                                            )
+                                        )
+                                    is_q = head < cutlass.Int32(self.k_begin)
+                                    is_iq = head < cutlass.Int32(self.ik_slot)
+                                    q_dst = q_addr + (
+                                        row64 * cutlass.Int64(self.num_heads_q)
+                                        + head.to(cutlass.Int64)
+                                    ) * cutlass.Int64(HEAD_DIM)
+                                    iq_dst = iq_addr + (
+                                        row64 * cutlass.Int64(self.num_heads_index)
+                                        + (head - cutlass.Int32(self.iq_begin)).to(cutlass.Int64)
+                                    ) * cutlass.Int64(HEAD_DIM)
+                                    ik_dst = (
+                                        ik_addr
+                                        + page * index_page_stride
+                                        + within * index_token_stride
+                                    )
+                                    dst = cutlass.Int64(
+                                        cutlass.select_(
+                                            is_q,
+                                            q_dst,
+                                            cutlass.Int64(cutlass.select_(is_iq, iq_dst, ik_dst)),
+                                        )
+                                    )
+                                    ok = cutlass.Boolean(cutlass.select_(is_iq, row_ok, cache_ok))
+                                    if ok:
+                                        for v in cutlass.range_constexpr(HEAD_DIM // 16):
+                                            _stg_v4(
+                                                dst + cutlass.Int64(16 * v),
+                                                packed[4 * v],
+                                                packed[4 * v + 1],
+                                                packed[4 * v + 2],
+                                                packed[4 * v + 3],
+                                            )
 
                 acc_consumer_state.advance()
                 clc_pipeline.consumer_wait(clc_consumer_state)
@@ -1450,35 +1543,102 @@ class M3QkvGemmNormRopeKvInsert:
                     acc_pipeline.producer_acquire(acc_producer_state)
                 tCtAcc_stage = tCtAcc_base[(None, None, None, acc_producer_state.index)]
 
+                is_tail = cutlass.Boolean(False)
+                if cutlass.const_expr(self.tail_skip):
+                    is_tail = work_tile.tile_idx[1] == cutlass.Int32(self.tail_n_tile)
+
                 for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
                     if is_leader_cta:
                         ab_pipeline.consumer_wait(ab_consumer_state, peek_ab_full_status)
                         self._mainloop_s2t_copies(ab_consumer_state.index, sfa_s2t, sfb_s2t)
                         num_kblocks = cute.size(tCrA, mode=[2])
-                        for k_block in cutlass.range(num_kblocks, unroll_full=True):
-                            a_kblk_crd = (None, 0, k_block, ab_consumer_state.index)
-                            sfa_kblk_crd = (None, 0, k_block)
-                            for n_set in cutlass.range_constexpr(self.n_sets):
-                                b_kblk_crd = (None, n_set, k_block, ab_consumer_state.index)
-                                sfb_kblk_crd = (None, n_set, k_block)
-                                tCtAcc_set = tCtAcc_stage[(None, 0, n_set)]
-                                mma_op = (
-                                    tiled_mma
-                                    if n_set == 0
-                                    else (
-                                        tiled_mma_last
-                                        if n_set == self.n_sets - 1
-                                        else tiled_mma_mid
+                        if cutlass.const_expr(self.tail_skip):
+                            if is_tail:
+                                # QKV_TAILSET: the last N tile issues its live N sets only (a single live set
+                                # uses the discard-collector MMA).
+                                for k_block in cutlass.range(num_kblocks, unroll_full=True):
+                                    a_kblk_crd = (None, 0, k_block, ab_consumer_state.index)
+                                    sfa_kblk_crd = (None, 0, k_block)
+                                    for n_set in cutlass.range_constexpr(self.tail_set_count):
+                                        b_kblk_crd = (None, n_set, k_block, ab_consumer_state.index)
+                                        sfb_kblk_crd = (None, n_set, k_block)
+                                        tCtAcc_set = tCtAcc_stage[(None, 0, n_set)]
+                                        if cutlass.const_expr(self.tail_set_count == 1):
+                                            mma_op = tiled_mma_solo
+                                        else:
+                                            mma_op = (
+                                                tiled_mma
+                                                if n_set == 0
+                                                else (
+                                                    tiled_mma_last
+                                                    if n_set == self.tail_set_count - 1
+                                                    else tiled_mma_mid
+                                                )
+                                            )
+                                        mma_op.set(
+                                            tcgen05.Field.ACCUMULATE, k_tile != 0 or k_block != 0
+                                        )
+                                        cute.gemm(
+                                            mma_op,
+                                            tCtAcc_set,
+                                            [tCrA[a_kblk_crd], tCtSFA[sfa_kblk_crd]],
+                                            [tCrB[b_kblk_crd], tCtSFB[sfb_kblk_crd]],
+                                            tCtAcc_set,
+                                        )
+                            else:
+                                for k_block in cutlass.range(num_kblocks, unroll_full=True):
+                                    a_kblk_crd = (None, 0, k_block, ab_consumer_state.index)
+                                    sfa_kblk_crd = (None, 0, k_block)
+                                    for n_set in cutlass.range_constexpr(self.n_sets):
+                                        b_kblk_crd = (None, n_set, k_block, ab_consumer_state.index)
+                                        sfb_kblk_crd = (None, n_set, k_block)
+                                        tCtAcc_set = tCtAcc_stage[(None, 0, n_set)]
+                                        mma_op = (
+                                            tiled_mma
+                                            if n_set == 0
+                                            else (
+                                                tiled_mma_last
+                                                if n_set == self.n_sets - 1
+                                                else tiled_mma_mid
+                                            )
+                                        )
+                                        mma_op.set(
+                                            tcgen05.Field.ACCUMULATE, k_tile != 0 or k_block != 0
+                                        )
+                                        cute.gemm(
+                                            mma_op,
+                                            tCtAcc_set,
+                                            [tCrA[a_kblk_crd], tCtSFA[sfa_kblk_crd]],
+                                            [tCrB[b_kblk_crd], tCtSFB[sfb_kblk_crd]],
+                                            tCtAcc_set,
+                                        )
+                        else:
+                            for k_block in cutlass.range(num_kblocks, unroll_full=True):
+                                a_kblk_crd = (None, 0, k_block, ab_consumer_state.index)
+                                sfa_kblk_crd = (None, 0, k_block)
+                                for n_set in cutlass.range_constexpr(self.n_sets):
+                                    b_kblk_crd = (None, n_set, k_block, ab_consumer_state.index)
+                                    sfb_kblk_crd = (None, n_set, k_block)
+                                    tCtAcc_set = tCtAcc_stage[(None, 0, n_set)]
+                                    mma_op = (
+                                        tiled_mma
+                                        if n_set == 0
+                                        else (
+                                            tiled_mma_last
+                                            if n_set == self.n_sets - 1
+                                            else tiled_mma_mid
+                                        )
                                     )
-                                )
-                                mma_op.set(tcgen05.Field.ACCUMULATE, k_tile != 0 or k_block != 0)
-                                cute.gemm(
-                                    mma_op,
-                                    tCtAcc_set,
-                                    [tCrA[a_kblk_crd], tCtSFA[sfa_kblk_crd]],
-                                    [tCrB[b_kblk_crd], tCtSFB[sfb_kblk_crd]],
-                                    tCtAcc_set,
-                                )
+                                    mma_op.set(
+                                        tcgen05.Field.ACCUMULATE, k_tile != 0 or k_block != 0
+                                    )
+                                    cute.gemm(
+                                        mma_op,
+                                        tCtAcc_set,
+                                        [tCrA[a_kblk_crd], tCtSFA[sfa_kblk_crd]],
+                                        [tCrB[b_kblk_crd], tCtSFB[sfb_kblk_crd]],
+                                        tCtAcc_set,
+                                    )
                         ab_pipeline.consumer_release(ab_consumer_state)
                     ab_consumer_state.advance()
                     peek_ab_full_status = cutlass.Boolean(1)
@@ -1516,6 +1676,113 @@ class M3QkvGemmNormRopeKvInsert:
 
         if warp_idx == self.pad_warp_id:
             cute.arch.setmaxregister_decrease(self.mainloop_reg_count)
+
+    @cute.jit
+    def _produce_head(self, words, head, row_ok, row64, cache_ok, page, within, cs, epi_args):
+        """The producer math and stores of one head slot of one row from its bf16 GEMM words (or, for
+        ``debug_gemm_out``, the bf16 words themselves)."""
+        (
+            s_w_addr,
+            eps,
+            sl_k,
+            sl_v,
+            rcp_six,
+            q_addr,
+            iq_addr,
+            kvd_addr,
+            kvs_addr,
+            ik_addr,
+            g_addr,
+            cache_strides,
+        ) = epi_args
+        index_page_stride = cache_strides[7]
+        index_token_stride = cache_strides[8]
+        if cutlass.const_expr(self.debug_gemm_out):
+            if row_ok & (head < cutlass.Int32(self.num_slots)):
+                base = g_addr + (
+                    row64 * cutlass.Int64(self.n_total)
+                    + head.to(cutlass.Int64) * cutlass.Int64(HEAD_DIM)
+                ) * cutlass.Int64(2)
+                for v in cutlass.range_constexpr(HEAD_DIM // 8):
+                    _stg_v4(
+                        base + cutlass.Int64(16 * v),
+                        words[4 * v],
+                        words[4 * v + 1],
+                        words[4 * v + 2],
+                        words[4 * v + 3],
+                    )
+        else:
+            valid = head < cutlass.Int32(self.num_slots)
+            is_v = (head >= cutlass.Int32(self.v_begin)) & (head < cutlass.Int32(self.iq_begin))
+            not_v = (head < cutlass.Int32(self.v_begin)) | (head >= cutlass.Int32(self.iq_begin))
+            if valid & is_v:
+                dw, sb = self._nvfp4_pack(self._unpack(words), False, sl_v, rcp_six)
+                if cache_ok:
+                    self._store_kv(
+                        dw,
+                        sb,
+                        False,
+                        kvd_addr,
+                        kvs_addr,
+                        (head - cutlass.Int32(self.v_begin)).to(cutlass.Int64),
+                        page,
+                        within,
+                        cache_strides,
+                    )
+            if valid & not_v:
+                e = self._norm_rope(words, head, cs, s_w_addr, eps)
+                if (head >= cutlass.Int32(self.k_begin)) & (head < cutlass.Int32(self.v_begin)):
+                    dw, sb = self._nvfp4_pack(e, True, sl_k, rcp_six)
+                    if cache_ok:
+                        self._store_kv(
+                            dw,
+                            sb,
+                            True,
+                            kvd_addr,
+                            kvs_addr,
+                            (head - cutlass.Int32(self.k_begin)).to(cutlass.Int64),
+                            page,
+                            within,
+                            cache_strides,
+                        )
+                else:
+                    packed = []
+                    for i in cutlass.range_constexpr(HEAD_DIM // 4):
+                        packed.append(
+                            _e4m3x4(
+                                e[4 * i],
+                                e[4 * i + 1],
+                                e[4 * i + 2],
+                                e[4 * i + 3],
+                            )
+                        )
+                    is_q = head < cutlass.Int32(self.k_begin)
+                    is_iq = head < cutlass.Int32(self.ik_slot)
+                    q_dst = q_addr + (
+                        row64 * cutlass.Int64(self.num_heads_q) + head.to(cutlass.Int64)
+                    ) * cutlass.Int64(HEAD_DIM)
+                    iq_dst = iq_addr + (
+                        row64 * cutlass.Int64(self.num_heads_index)
+                        + (head - cutlass.Int32(self.iq_begin)).to(cutlass.Int64)
+                    ) * cutlass.Int64(HEAD_DIM)
+                    ik_dst = ik_addr + page * index_page_stride + within * index_token_stride
+                    dst = cutlass.Int64(
+                        cutlass.select_(
+                            is_q,
+                            q_dst,
+                            cutlass.Int64(cutlass.select_(is_iq, iq_dst, ik_dst)),
+                        )
+                    )
+                    ok = cutlass.Boolean(cutlass.select_(is_iq, row_ok, cache_ok))
+                    if ok:
+                        for v in cutlass.range_constexpr(HEAD_DIM // 16):
+                            _stg_v4(
+                                dst + cutlass.Int64(16 * v),
+                                packed[4 * v],
+                                packed[4 * v + 1],
+                                packed[4 * v + 2],
+                                packed[4 * v + 3],
+                            )
 
     # ------------------------------------------------------------------
     # Straight-line epilogue helpers (plain Python: traced inline, no
@@ -1772,6 +2039,9 @@ def compile(
     debug_gemm_out: bool = False,
     enable_pdl: bool = True,
     epi_wgs: int = 1,
+    tail_sets: bool = False,
+    l1_stage: bool = False,
+    epi_head_loop: bool = False,
 ):
     """Compile one handle serving every M (and any cache geometry).
 
@@ -1794,6 +2064,9 @@ def compile(
         debug_gemm_out,
         enable_pdl,
         epi_wgs,
+        bool(tail_sets),
+        bool(l1_stage),
+        bool(epi_head_loop),
     )
     cache_key = (aot_name, key)
     if cache_key in _COMPILE_CACHE:
@@ -1812,6 +2085,9 @@ def compile(
         debug_gemm_out=debug_gemm_out,
         enable_pdl=enable_pdl,
         epi_wgs=epi_wgs,
+        tail_sets=tail_sets,
+        l1_stage=l1_stage,
+        epi_head_loop=epi_head_loop,
     )
 
     def compile_fn():

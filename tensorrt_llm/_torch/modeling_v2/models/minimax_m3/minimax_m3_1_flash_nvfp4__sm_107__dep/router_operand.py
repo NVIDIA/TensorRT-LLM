@@ -19,8 +19,8 @@ per step width, whether a gate took the operand or missed a published one. Where
 shared expert's gate_up_proj hand-off, the same launch (``add_rmsnorm_replicated_mxfp8``) also writes the normalized
 rows' MXFP8 form and publishes it there.
 
-``TRTLLM_M31_DISABLE_DEP_ROUTER_OPERAND=1`` wraps no norm and no gate, so nothing is reserved or published. Read at
-import.
+The gate's GEMM on the operand runs as DEP_ROUTER_SPLITK_REDUCE's two launches where that item serves it
+(``router_splitk.logits``, bit for bit the stock GEMM), else as the stock GEMM.
 """
 
 from __future__ import annotations
@@ -36,12 +36,10 @@ from tensorrt_llm._torch.modules.rms_norm import RMSNorm
 from tensorrt_llm._torch.utils import is_torch_compiling
 from tensorrt_llm.logger import logger
 
+from . import router_splitk as _rs
 from . import shared_mxfp8 as _shared
-from .m31_switches import m31_disabled
 from .merge_mxfp8 import MAX_ROWS
 from .tail import flashinfer_norm_decline_reason
-
-DEP_ROUTER_OPERAND = not m31_disabled("DEP_ROUTER_OPERAND")
 
 #: Copies of the normalized rows in the gate's operand.
 TERMS = ROUTER_BF16_SPLIT_TERMS
@@ -96,9 +94,7 @@ def kernel():
 
 def reserve(device: torch.device, hidden_size: int) -> int:
     """Allocate the operand buffer of ``hidden_size``-wide rows on ``device`` once, outside any graph capture; returns
-    its bytes (0 with TRTLLM_M31_DISABLE_DEP_ROUTER_OPERAND=1)."""
-    if not DEP_ROUTER_OPERAND:
-        return 0
+    its bytes."""
     key = (device, hidden_size)
     if key not in _BUFFERS:
         _BUFFERS[key] = torch.empty(
@@ -178,8 +174,22 @@ def _runs_the_cat_gemm(gate: MiniMaxM3Gate, x: torch.Tensor) -> bool:
 
 
 def _router_gemm(operand: torch.Tensor, split_weight: torch.Tensor) -> torch.Tensor:
-    """``MiniMaxM3Gate.forward``'s GEMM with the ``cat`` replaced by ``operand``."""
+    """``MiniMaxM3Gate.forward``'s GEMM with the ``cat`` replaced by ``operand`` (DEP_ROUTER_SPLITK_REDUCE's two
+    launches where it serves the call)."""
+    logits = _rs.logits(operand, split_weight)
+    if logits is not None:
+        return logits
     return torch.ops.trtllm.cublas_mm(operand, split_weight.t(), bias=None, out_dtype=torch.float32)
+
+
+def calibrate_splitk(layers: Iterable[torch.nn.Module]) -> str:
+    """DEP_ROUTER_SPLITK_REDUCE's split counts for the gates ``install`` wrapped (``router_splitk.calibrate``), outside
+    any graph capture; returns the engagement line."""
+    for layer in layers:
+        if is_site(layer):
+            weight = layer.block_sparse_moe.gate.split_weight
+            return _rs.status(_rs.calibrate(weight.device, weight.shape[1], weight.shape[0]))
+    return "no operand gate"
 
 
 def _gate_forward(self: MiniMaxM3Gate, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -235,10 +245,7 @@ def site_decline_reason(layer: torch.nn.Module) -> Optional[str]:
 
 def install(layers: Iterable[torch.nn.Module]) -> int:
     """Wrap the post-attention norm and the gate of each MoE layer ``site_decline_reason`` admits; returns how many
-    layers carry the operand, including any an earlier call installed (0 with TRTLLM_M31_DISABLE_DEP_ROUTER_OPERAND=1).
-    Logs each distinct decline once."""
-    if not DEP_ROUTER_OPERAND:
-        return 0
+    layers carry the operand, including any an earlier call installed. Logs each distinct decline once."""
     count = 0
     for layer in layers:
         reason = site_decline_reason(layer)

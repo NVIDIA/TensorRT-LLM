@@ -38,6 +38,7 @@ from ..models.modeling_utils import (
     declares_recurrent_state,
     timing_metric,
 )
+from ..modules.logits_processor import has_logits_keep, set_logits_keep_installed
 from ..moe.fused_moe.moe_comm_timeout_guard import set_moe_comm_warmup
 from ..moe.fused_moe.moe_load_balancer import BaseMoeLoadBalancer
 from ..route_capture import ROUTE_CAPTURE_ATTR, RouteCapture
@@ -84,7 +85,9 @@ from .model_loader import ModelLoader, release_localized_moe_weights
 from .resource_manager import ResourceManager, ResourceManagerType
 from .runtime_hooks import apply_prefill_capture_hooks, runtime_hooks_of
 from .sampler import SampleStateTensors
+from .sampler.ops.flashinfer import set_top_p_renorm_deterministic
 from .scheduler import ScheduledRequests
+from .scheduler.resident_decode import resolve_forward_cap
 
 
 def _language_model_flag(model: torch.nn.Module, name: str) -> bool:
@@ -317,8 +320,20 @@ class ModelEngine:
                 self.moe_load_balancer = moe_load_balancer
         else:
             self.model = model
+        # The model's sampling settings. They are process globals read by the
+        # sampler and the spec worker, so apply_sampling_settings writes them
+        # before each forward step and each sampling call of this engine.
+        self._top_p_renorm_deterministic = runtime_hooks_of(self.model).top_p_renorm_deterministic
+        self._logits_keep_installed = has_logits_keep(self.model)
+        self.apply_sampling_settings()
         self.spec_decode_fast_paths = _spec_decode_fast_paths(self.model)
         self.spec_samples_sharded_temperature = _spec_samples_sharded_temperature(self.model)
+
+    def apply_sampling_settings(self) -> None:
+        """Make the sampler and the spec worker use this engine's model settings
+        (deterministic top-p renorm, logits kept in the LM head dtype)."""
+        set_top_p_renorm_deterministic(self._top_p_renorm_deterministic)
+        set_logits_keep_installed(self._logits_keep_installed)
 
     def _init_from_model(self) -> None:
         """Copy the loaded model's facts onto the engine, rewriting the requested
@@ -346,13 +361,14 @@ class ModelEngine:
                 "parallel ranks and cannot be sampled in-graph."
             )
             self.enable_in_graph_sampling = False
+        self._kv_cache_manager_is_v2 = resolved_kv_cache_manager_is_v2(
+            self.llm_args.kv_cache_config,
+            self.max_beam_width,
+        )
         self.enable_overlap_headroom = should_enable_overlap_headroom(
             self.mapping,
             self.llm_args.disable_overlap_scheduler,
-            kv_cache_manager_is_v2=resolved_kv_cache_manager_is_v2(
-                self.llm_args.kv_cache_config,
-                self.max_beam_width,
-            ),
+            kv_cache_manager_is_v2=self._kv_cache_manager_is_v2,
             is_hybrid=declares_recurrent_state(self.model.model_config),
             has_mrope_delta_cache=resolve_mrope_position_deltas_cache(self.model) is not None,
         )
@@ -367,10 +383,7 @@ class ModelEngine:
             has_pp=self.mapping.has_pp(),
             is_hybrid=declares_recurrent_state(self.model.model_config),
             has_mrope_delta_cache=resolve_mrope_position_deltas_cache(self.model) is not None,
-            kv_cache_manager_is_v2=resolved_kv_cache_manager_is_v2(
-                self.llm_args.kv_cache_config,
-                self.max_beam_width,
-            ),
+            kv_cache_manager_is_v2=self._kv_cache_manager_is_v2,
         )
         from .scheduler.gen_preemption import headroom_for_args
 
@@ -472,6 +485,21 @@ class ModelEngine:
         self._cuda_graph_batch_sizes = plan.batch_sizes
         self.max_cuda_graph_batch_size = plan.max_batch_size
         self._prefill_cuda_graph_num_tokens = plan.prefill_num_tokens
+        from ._util import is_disagg_enabled
+
+        # Resident decode seats: generation requests per forward step, below
+        # max_batch_size (0: every admitted request steps; see
+        # scheduler/resident_decode.py).
+        self.decode_forward_cap = resolve_forward_cap(
+            armed=runtime_hooks_of(self.model).resident_decode_seats,
+            is_disagg=is_disagg_enabled(getattr(self.llm_args, "cache_transceiver_config", None)),
+            enable_attention_dp=self.mapping.enable_attention_dp,
+            has_pp=self.mapping.has_pp(),
+            kv_cache_manager_is_v2=self._kv_cache_manager_is_v2,
+            max_batch_size=self.batch_size,
+            max_cuda_graph_batch_size=self.max_cuda_graph_batch_size,
+            warn=self.mapping.rank == 0,
+        )
         # On the breakable backend a model may add buckets or cap the list; the one list then feeds both the
         # piecewise backend and the runners.
         self._prefill_cuda_graph_num_tokens, _, _ = apply_prefill_capture_hooks(
@@ -537,7 +565,11 @@ class ModelEngine:
         self._lora_model: torch.nn.Module | None = None
         self._warmup_timer = _WarmupTimer(self.mapping.rank)
 
-        self._runner = self._initialize_runner(runner_cls)
+        runner = self._initialize_runner(runner_cls)
+        # The warmup's pure-generation batch follows the forward cap: a
+        # resident-seat worker never steps more generation requests than that.
+        runner.decode_forward_cap = self.decode_forward_cap
+        self._runner = runner
 
         layer_quant_mode = self.model.model_config.quant_config.layer_quant_mode
         if layer_quant_mode.has_fp4_kv_cache():
@@ -547,7 +579,7 @@ class ModelEngine:
         else:
             self.kv_cache_dtype_byte_size = 2
 
-    def _initialize_runner(self, runner_cls: type[ModelRunner]) -> ModelRunner:
+    def _initialize_runner(self, runner_cls: type[ModelRunner]) -> DecoderRunner:
         assert self._model_caller is not None
         if issubclass(runner_cls, EncoderDecoderRunner):
             return self._initialize_encoder_decoder_runner(runner_cls)
@@ -970,6 +1002,8 @@ class ModelEngine:
         """
         self._configure_allreduce_tuning()
         assert resource_manager is not None, "scheduled warmup requires a resource manager"
+        # Graphs captured in warmup bake in the sampling settings.
+        self.apply_sampling_settings()
         assert isinstance(self._runner, ScheduledModelRunner)
         self._runner.warmup(resource_manager)
 
@@ -1312,6 +1346,7 @@ class ModelEngine:
         runtime_draft_len: int = 0,
     ):
         assert resource_manager is not None, "scheduled execution requires a resource manager"
+        self.apply_sampling_settings()
         inputs = make_scheduled_inputs(
             batch,
             new_tensors_device,
@@ -1382,3 +1417,8 @@ class ModelEngine:
         """
         if self._runner is not None:
             self._runner.wait_for_input_copy()
+
+    def input_copy_pending(self) -> bool:
+        """Whether the input copy that ``wait_for_input_copy`` waits for is
+        known to be still running (non-blocking query)."""
+        return self._runner is not None and self._runner.input_copy_pending()

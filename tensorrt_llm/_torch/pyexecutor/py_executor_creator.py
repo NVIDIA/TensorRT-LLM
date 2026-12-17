@@ -1632,6 +1632,13 @@ def _create_py_executor(
         # the actual manager too, since incompatible features can select V1.
         v2_selection = kv_cache_config.use_kv_cache_manager_v2
 
+        if (kv_connector_config.context_only
+                and not is_disagg_enabled(cache_transceiver_config)):
+            logger.warning(
+                "kv_connector_config.context_only is meant for a disaggregated "
+                "context server; requests other than context-only or one-token "
+                "requests are rejected at admission.")
+
         # V1 registers a single pool. V2 checks its resolved layer groups
         # during executor initialization.
         max_attention_window = kv_cache_config.max_attention_window

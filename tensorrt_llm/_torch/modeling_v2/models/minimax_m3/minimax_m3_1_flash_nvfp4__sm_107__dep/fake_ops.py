@@ -111,3 +111,6 @@ torch.library.register_fake(f"{_NS}::minimax_m3_sm107_sparse_decode_own_t_prepar
     _sparse_decode_own_t_prepare_fake
 )
 _in_place("minimax_m3_sm107_sparse_decode_own_t")
+_in_place("minimax_m31_dep_msa_fi_decode")
+_in_place("minimax_m31_pre_glue_embed")
+_in_place("minimax_m31_pre_glue_history")

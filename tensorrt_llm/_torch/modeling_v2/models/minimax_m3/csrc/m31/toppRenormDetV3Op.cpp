@@ -49,8 +49,8 @@ static void checkV3Operands(torch::Tensor const& probs, torch::Tensor const& top
             && out.size(0) == rows && out.size(1) == d && reinterpret_cast<uintptr_t>(out.data_ptr()) % 16 == 0
             && out.get_device() == probs.get_device(),
         "minimax_m31_topp_renorm_det_v3: out must be a contiguous, 16-byte aligned float32 [rows, d] on probs' device");
-    TORCH_CHECK(ctasPerRow >= 1 && ctasPerRow <= 1024 && 1024 % ctasPerRow == 0,
-        "minimax_m31_topp_renorm_det_v3: ctas_per_row must divide 1024");
+    TORCH_CHECK(
+        ctasPerRow >= 1 && ctasPerRow <= 1024, "minimax_m31_topp_renorm_det_v3: ctas_per_row must be in 1 .. 1024");
     auto const wsBytesPerRow
         = static_cast<int64_t>(TRTLLM_MV2_NS::kernels::minimaxM31::toppRenormDetV3WorkspaceBytesPerRow());
     TORCH_CHECK(workspace.is_cuda() && workspace.is_contiguous() && workspace.get_device() == probs.get_device()
@@ -88,7 +88,7 @@ static void launchV3(torch::Tensor const& probs, torch::Tensor const& topP, torc
 //! TOPP_DET v3 (see csrc/m31/toppRenormDetV3Sm103.h): minimax_m31_topp_renorm_det's renorm, bitwise its
 //! output, with the redundant per-CTA selection and an optional programmatic dependent launch. workspace: a
 //! zero-initialized byte buffer of at least rows x minimax_m31_topp_renorm_det_v3_ws_bytes(), reused across calls;
-//! ctas_per_row divides 1024 and rows x ctas_per_row must not exceed the SM count when ctas_per_row > 1.
+//! ctas_per_row is in 1 .. 1024 and rows x ctas_per_row must not exceed the SM count when ctas_per_row > 1.
 //! list_path (V4) / wide_hist (K8): the one-sync list path and 8 privatized pass histograms; both bitwise the same.
 //! Both default to off, so a caller that does not pass them runs the v3 kernel unchanged.
 //! chain_prefetch (TOPP_V6, default on): the sm_107 chain-prefetch summation; off, the staged loop (the same bits).

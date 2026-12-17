@@ -16,7 +16,9 @@
  */
 
 #pragma once
+#include "tensorrt_llm/common/config.h"
 #include "tensorrt_llm/modeling_v2/common/namespace.h"
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 TRTLLM_MV2_NAMESPACE_BEGIN
 
@@ -33,6 +35,11 @@ constexpr int kSoftmaxPathBVocab = 200064;
 //! Uses one stream-ordered CTA per row, no workspace and no PDL. All pointers belong to the stream's device.
 cudaError_t invokeSoftmaxPathB(
     float* logits, float* output, float* temperature, float temperatureValue, int rows, cudaStream_t stream);
+//! invokeSoftmaxPathB on BF16 logits [129..448, 200064] with row stride ld elements (ld >= 200064, ld % 4 == 0, 8-byte
+//! aligned rows): each value is widened to fp32 exactly on load and takes the fp32 path's arithmetic, so the output is
+//! bitwise invokeSoftmaxPathB(logits.float()).
+cudaError_t invokeSoftmaxPathBBf16(__nv_bfloat16 const* logits, size_t ld, float* output, float* temperature,
+    float temperatureValue, int rows, cudaStream_t stream);
 } // namespace minimaxM31
 } // namespace kernels
 

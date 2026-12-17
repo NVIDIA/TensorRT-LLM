@@ -908,6 +908,60 @@ def install_modeling_v2_libs(mv2_build_dir: Path, lib_dir: Path,
             stale.unlink()
 
 
+# The MiniMax-M3.1 SM107 sparse-prefill modules (the family's csrc/msa_aot) are
+# prebuilt only: the MSA package's prefill_bf16x/jit.py loads them from
+# tensorrt_llm/libs/msa_fmha_sm100/prefill_bf16x and has no run-time build.
+MSA_PREFILL_BF16X_MODULES = tuple(
+    f"_fmha_sm100_prefill_attention_bf16x_e4m3x_{variant}shift0_fp16_107a.so"
+    for variant in ("", "persist_", "fp8p_", "fp8p_persist_"))
+
+
+def install_msa_prebuilt_modules(build_dir: Path, lib_dir: Path,
+                                 install_file) -> None:
+    """Install the MSA modules built ahead of time (libs/msa_fmha_sm100).
+
+    As for the modeling_v2 libraries, a configure-time manifest decides what is
+    installed: msa_fmha_sm100_modules.txt lists the modules this configure
+    builds, one path relative to the module directory per line. Only these are
+    installed, so the modules of an earlier configure that are still in the
+    build directory are not, and the modules an earlier build installed are
+    removed. A build that targets SM107 (msa_prefill_bf16x_prebuilt.txt, written
+    at configure time, reads ON) must carry every sparse-prefill module: a
+    missing one raises instead of shipping a wheel whose context path silently
+    loses it.
+    """
+    msa_aot_dir = build_dir / "tensorrt_llm/modeling_v2/minimax_m3/msa_aot"
+    msa_out = msa_aot_dir / "msa_fmha_sm100"
+    manifest = msa_aot_dir / "msa_fmha_sm100_modules.txt"
+    modules = manifest.read_text().split() if manifest.is_file() else []
+    marker = build_dir / "msa_prefill_bf16x_prebuilt.txt"
+    if marker.is_file() and marker.read_text().strip() == "ON":
+        missing = [
+            name for name in MSA_PREFILL_BF16X_MODULES
+            if f"prefill_bf16x/{name}" not in modules
+        ]
+        if missing:
+            raise FileNotFoundError(
+                "This build targets SM107 but its configure does not build the "
+                f"MiniMax-M3.1 sparse-prefill modules {missing} ({manifest}).")
+    for module in modules:
+        if Path(module).is_absolute() or ".." in Path(module).parts:
+            raise ValueError(
+                f"Invalid MSA module path {module!r} in {manifest}")
+        if not (msa_out / module).is_file():
+            raise FileNotFoundError(
+                f"Missing MSA module {msa_out / module} listed in {manifest}")
+    target = lib_dir / "msa_fmha_sm100"
+    if target.exists():
+        rmtree(target)
+    for module in modules:
+        (target / module).parent.mkdir(parents=True, exist_ok=True)
+        install_file(msa_out / module, target / module)
+    if modules:
+        print(f"Installed {len(modules)} MSA prebuilt modules from {msa_out} "
+              f"into {target}")
+
+
 def install_visual_gen_libs(vg_build_dir: Path, lib_dir: Path,
                             install_file) -> None:
     """Install every VisualGen library selected by this configure and its scope manifest."""
@@ -1464,6 +1518,7 @@ def main(*,
                      lib_dir / "libth_common.so")
         install_modeling_v2_libs(build_dir / "tensorrt_llm/modeling_v2",
                                  lib_dir, install_file)
+        install_msa_prebuilt_modules(build_dir, lib_dir, install_file)
         if os.path.exists(
                 build_dir /
                 "tensorrt_llm/executor/cache_transmission/ucx_utils/libtensorrt_llm_ucx_wrapper.so"

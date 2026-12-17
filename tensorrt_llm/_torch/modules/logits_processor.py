@@ -44,6 +44,53 @@ def set_logits_widen_override(fn: Optional[_LogitsWidenOverride]) -> None:
     _LOGITS_WIDEN_OVERRIDE = fn
 
 
+# A model's replacement of the head GEMM, installed on its own LogitsProcessor
+# instances at load time, so it lives and dies with that model:
+# fn(processor, hidden_states, lm_head, attn_metadata) returns exactly
+# ``lm_head(hidden_states)`` (the same values, dtype and layout) or None, and
+# the head then runs. None (the default) keeps the head.
+_LmHeadOverride = Callable[
+    ["LogitsProcessor", torch.Tensor, Linear, Optional[AttentionMetadata]],
+    Optional[torch.Tensor]]
+
+
+def install_lm_head_override(processor: "LogitsProcessor",
+                             fn: Optional[_LmHeadOverride]) -> None:
+    """Install (or, with None, remove) the head override of ``processor``."""
+    processor.lm_head_override = fn
+
+
+# A model's choice to keep its lm_head output in the head's own dtype,
+# installed on one LogitsProcessor instance at load time (the target's, not a
+# drafter's): fn(logits) is True when every consumer of that processor's logits
+# reads the dtype with the same values as its exact float32 widening (each
+# widens on load), and the logits are then returned unwidened.
+_LogitsKeep = Callable[[torch.Tensor], bool]
+# Whether the model of the running engine has a logits keep predicate, so
+# consumers that only read float32 widen first. Each engine sets it from its own
+# model before it runs a forward step or samples (set_logits_keep_installed).
+LOGITS_KEEP_INSTALLED = False
+
+
+def install_logits_keep(processor: "LogitsProcessor",
+                        fn: Optional[_LogitsKeep]) -> None:
+    """Install (or, with None, remove) the logits keep predicate of ``processor``."""
+    processor.logits_keep = fn
+
+
+def has_logits_keep(model: nn.Module) -> bool:
+    """Whether ``model``'s own logits processor has a logits keep predicate."""
+    processor = getattr(model, "logits_processor", None)
+    return (isinstance(processor, LogitsProcessor)
+            and processor.logits_keep is not None)
+
+
+def set_logits_keep_installed(installed: bool) -> None:
+    """Set LOGITS_KEEP_INSTALLED for the engine that runs next."""
+    global LOGITS_KEEP_INSTALLED
+    LOGITS_KEEP_INSTALLED = installed
+
+
 def scale_and_soft_cap_logits(logits: torch.Tensor, multiplier: float,
                               soft_cap: Optional[float]) -> torch.Tensor:
     """Return `soft_cap * tanh(logits * multiplier / soft_cap)` in FP32.
@@ -66,6 +113,8 @@ class LogitsProcessor(nn.Module):
     def __init__(self, *, allow_context_logits_plan: bool = True):
         super().__init__()
         self.allow_context_logits_plan = allow_context_logits_plan
+        self.logits_keep: Optional[_LogitsKeep] = None
+        self.lm_head_override: Optional[_LmHeadOverride] = None
 
     @nvtx_range("LogitsProcessor")
     def forward(self,
@@ -95,8 +144,15 @@ class LogitsProcessor(nn.Module):
             else:
                 hidden_states = hidden_states[-1]
 
-        logits = lm_head(hidden_states)
+        logits = None
+        if self.lm_head_override is not None:
+            logits = self.lm_head_override(self, hidden_states, lm_head,
+                                           attn_metadata)
+        if logits is None:
+            logits = lm_head(hidden_states)
         if keep_lm_head_dtype:
+            return logits
+        if self.logits_keep is not None and self.logits_keep(logits):
             return logits
         widened = (None if _LOGITS_WIDEN_OVERRIDE is None else
                    _LOGITS_WIDEN_OVERRIDE(logits))

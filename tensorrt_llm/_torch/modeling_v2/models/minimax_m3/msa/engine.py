@@ -25,7 +25,7 @@ from tensorrt_llm.logger import logger
 
 __all__ = [
     "arm_target_paths",
-    "backend_classes",
+    "attention_backend_cls",
     "create_msa_attention",
     "family_msa_enabled",
     "indexer_prewarm",
@@ -70,6 +70,16 @@ def backend_classes(prefill_proxy: Optional[Any] = None) -> Tuple[Optional[type]
     if prefill_proxy is not None:
         backend = backend.with_prefill_proxy(prefill_proxy)
     return backend, MiniMaxM31KVCacheManagerV2
+
+
+def attention_backend_cls() -> Optional[type]:
+    """The ``RuntimeHooks.attention_backend_cls`` value: the family backend, so the step metadata the engine builds is
+    its ``Metadata`` (the one the family backend's layers read), or None on an engine without the family classes."""
+    if not family_msa_enabled():
+        return None
+    from .msa_backend import MiniMaxM31MsaSparseAttention
+
+    return MiniMaxM31MsaSparseAttention
 
 
 def create_msa_attention(

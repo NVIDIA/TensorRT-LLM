@@ -1882,6 +1882,18 @@ class KvCacheCreator:
 
         before_fraction = total_gpu_memory - peak_memory + allocated_bytes
         available_kv_mem = before_fraction * fraction
+        ctx_kv_free_memory = runtime_hooks_of(
+            self._model_engine.model).context_only_kv_free_memory
+        ctx_kv_mem = context_only_kv_cache_memory(
+            int(available_kv_mem), int(before_fraction),
+            ctx_kv_free_memory if is_context_only_server(
+                self._model_engine, self._kv_connector_manager) else None)
+        if ctx_kv_mem < int(available_kv_mem):
+            logger.info(
+                f"Context-only server: KV cache memory lowered from {available_kv_mem / (GB):.2f} "
+                f"to {ctx_kv_mem / (GB):.2f} GiB to keep {(before_fraction - ctx_kv_mem) / (GB):.2f} GiB "
+                "free after setup")
+            available_kv_mem = ctx_kv_mem
         logger.info(
             f"Peak memory during memory usage profiling (torch + non-torch): {peak_memory / (GB):.2f} GiB, "
             f"available KV cache memory when calculating max tokens: {available_kv_mem / (GB):.2f} GiB, "
@@ -3124,10 +3136,13 @@ class KvCacheCreator:
         manager's disaggregated workers must all decide alike, so a setting
         each worker sets on its own raises here instead of falling back.
         """
+        if (self._speculative_config is not None
+                and self._model_keeps_separate_draft_kv()):
+            return False
         blocker, worker_local = self._dflash_unify_blocker_and_scope()
         if blocker is not None:
             if (worker_local and self._is_disagg
-                    and os.environ.get("TRTLLM_DISAGG_SHARED_DRAFT_KV") != "0"):
+                    and self._shared_draft_kv_setting(None) != "0"):
                 raise ValueError(
                     f"{self._unified_drafter_name()}: disaggregated workers "
                     "keep the draft KV in the target's KV cache manager "
@@ -3145,8 +3160,33 @@ class KvCacheCreator:
             return False
         default = "auto" if self._kv_cache_manager_hosts_draft_layers(
         ) else None
-        return not (self._is_disagg and os.environ.get(
-            "TRTLLM_DISAGG_SHARED_DRAFT_KV", default) not in ("1", "auto"))
+        return not (self._is_disagg and self._shared_draft_kv_setting(default)
+                    not in ("1", "auto"))
+
+    def _model_keeps_separate_draft_kv(self) -> bool:
+        """Whether the model keeps its drafter's KV in a separate pool, aggregated or disaggregated.
+
+        A model class that sets ``shares_draft_kv_by_default = False`` keeps the separate draft pool unless
+        TRTLLM_DISAGG_SHARED_DRAFT_KV is set (then the disaggregated rules below apply).
+        """
+        if os.environ.get("TRTLLM_DISAGG_SHARED_DRAFT_KV") is not None:
+            return False
+        model = getattr(self._model_engine, "model", None)
+        return getattr(model, "shares_draft_kv_by_default", True) is False
+
+    def _shared_draft_kv_setting(self, default: Optional[str]) -> Optional[str]:
+        """TRTLLM_DISAGG_SHARED_DRAFT_KV, else the model's default, else ``default``.
+
+        A model whose class sets ``shares_draft_kv_by_default = False`` keeps a
+        separate draft KV cache unless the variable is set.
+        """
+        value = os.environ.get("TRTLLM_DISAGG_SHARED_DRAFT_KV")
+        if value is not None:
+            return value
+        model = getattr(self._model_engine, "model", None)
+        if getattr(model, "shares_draft_kv_by_default", True) is False:
+            return "0"
+        return default
 
     def _kv_cache_manager_v2_flag(self, attr: str) -> bool:
         """Read a boolean class declaration on the selected V2 KV cache manager class."""
@@ -3609,6 +3649,14 @@ class KvCacheCreator:
         lookahead = draft_prompt_lookahead(self._speculative_config)
         if lookahead is None:
             return False
+        spec_dec_mode = getattr(self._speculative_config, "spec_dec_mode", None)
+        if (spec_dec_mode is not None
+                and (spec_dec_mode.is_dflash() or spec_dec_mode.is_dspark()) and
+                self._get_draft_tokens_per_block() != self._tokens_per_block):
+            # Only a standalone drafter gets its own page size; and
+            # KVCacheV2Scheduler._try_allocate_generation pairs the two pools
+            # block for block, which needs one page size.
+            return False
         if lookahead > 0 and not getattr(self._kv_cache_manager_cls,
                                          "_supports_draft_reuse_match_backoff",
                                          False):
@@ -3620,6 +3668,49 @@ class KvCacheCreator:
             # holds only the speculation layers.
             return False
         return True
+
+    def _draft_tokens_per_block(self) -> int:
+        """Page size of the separate one-model draft KV pool.
+
+        The target's, unless the drafter reading the pool cannot address pages
+        of that size. A standalone DFlash/DSpark drafter on the TRTLLM backend
+        runs the shared trtllm-gen op set, which accepts only
+        ``FlashInferTrtllmGenFmha.SUPPORTED_TOKENS_PER_BLOCK``, while the
+        target's page size follows the target (MiniMax-M3 MSA and FP4 MLA pin
+        128). The drafter validates the page size of the pool it is handed
+        (``validate_dflash_trtllm_gen_runtime``) once that pool is carved, so
+        the pool is carved at the largest size it accepts instead.
+
+        The two page sizes are independent: the draft manager mirrors the
+        target per token (``KVCacheManagerV2._prepare_draft_resources``) and
+        the drafter builds its block tables from its own pool
+        (``DFlashDrafter._init_ctx_block_tables``). Joint block reuse is the
+        one pairing that assumes equal page sizes; ``_joint_reuse_supported``
+        declines it when they differ.
+        """
+        tokens_per_block = self._tokens_per_block
+        draft_model = getattr(self._model_engine.model, "draft_model", None)
+        if draft_model is None:
+            return tokens_per_block
+        # Only drafters running the shared DFlash op sets read pages with
+        # trtllm-gen; the MLA DSpark drafter names its own kernels "TRTLLM".
+        if not getattr(draft_model, "_uses_worker_attention_backend", False):
+            return tokens_per_block
+        if getattr(draft_model, "dflash_attention_backend", None) != "TRTLLM":
+            return tokens_per_block
+        from ..attention.backends.fmha.flashinfer_trtllm_gen import \
+            FlashInferTrtllmGenFmha
+        supported = FlashInferTrtllmGenFmha.SUPPORTED_TOKENS_PER_BLOCK
+        if tokens_per_block in supported:
+            return tokens_per_block
+        smaller = [size for size in supported if size < tokens_per_block]
+        draft_tokens_per_block = max(smaller) if smaller else min(supported)
+        logger.info_once(
+            f"Separate draft KV cache uses tokens_per_block="
+            f"{draft_tokens_per_block}: the DFlash TRTLLM attention backend "
+            f"supports {sorted(supported)}, not the target's {tokens_per_block}.",
+            key="draft_tokens_per_block")
+        return draft_tokens_per_block
 
     def _get_draft_mapping(self) -> Mapping:
         """Mapping the drafter's KV is sized and allocated with.
@@ -3841,9 +3932,17 @@ class KvCacheCreator:
         the split charges one page granularity and the pool uses another.
         """
         spec_dec_mode = self._speculative_config.spec_dec_mode
-        if ((spec_dec_mode.is_dflash() or spec_dec_mode.is_dspark()) and
-                self._tokens_per_block not in _DRAFTER_KERNEL_TOKENS_PER_BLOCK):
-            return _STANDALONE_DRAFT_TOKENS_PER_BLOCK
+        if spec_dec_mode.is_dflash() or spec_dec_mode.is_dspark():
+            draft_model = getattr(self._model_engine.model, "draft_model", None)
+            if (draft_model is not None and getattr(
+                    draft_model, "_uses_worker_attention_backend", False)
+                    and getattr(draft_model, "dflash_attention_backend",
+                                None) == "TRTLLM"):
+                # A drafter on the shared trtllm-gen op set: the largest page
+                # size those kernels accept (see _draft_tokens_per_block).
+                return self._draft_tokens_per_block()
+            if self._tokens_per_block not in _DRAFTER_KERNEL_TOKENS_PER_BLOCK:
+                return _STANDALONE_DRAFT_TOKENS_PER_BLOCK
         return self._tokens_per_block
 
     def _get_num_draft_layers(self) -> int:
@@ -6875,6 +6974,34 @@ def _try_infer_num_experts(model_config: ModelConfig) -> int:
 
 
 _DEFAULT_TORCH_MEM_SAFETY_MARGIN = 1024**3
+
+
+def is_context_only_server(model_engine, kv_connector_manager) -> bool:
+    """Whether this executor serves only the disaggregated context phase.
+
+    The same static signals as ``PyExecutor._is_disagg_context_server``: a model built
+    ``disagg_context_only``, or a KV connector declared ``context_only``.
+    """
+    model = getattr(getattr(model_engine, "model", None), "model", None)
+    return (getattr(model, "disagg_context_only", False) is True
+            or getattr(kv_connector_manager, "context_only", False) is True)
+
+
+def context_only_kv_cache_memory(available_kv_mem: int, kv_base_mem: int,
+                                 free_memory: Optional[int]) -> int:
+    """The KV cache budget, lowered so that ``free_memory`` bytes of ``kv_base_mem`` stay free
+    after setup (``RuntimeHooks.context_only_kv_free_memory`` on a context-only server).
+
+    ``kv_base_mem`` is the memory the fraction is applied to. ``available_kv_mem`` is returned
+    unchanged when ``free_memory`` is None, when the budget already leaves it free, or when
+    the lowered budget would not be positive.
+    """
+    if free_memory is None:
+        return available_kv_mem
+    lowered = kv_base_mem - free_memory
+    if lowered <= 0:
+        return available_kv_mem
+    return min(available_kv_mem, lowered)
 
 
 def _adjust_torch_mem_fraction(

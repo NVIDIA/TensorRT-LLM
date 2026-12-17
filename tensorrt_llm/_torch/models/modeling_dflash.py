@@ -143,7 +143,7 @@ def dflash_trtllm_windowed_block_attention(
     """
     B, block_size, num_heads, head_dim = query.shape
     window_left, window_right = window_size
-    merge_future = not causal and window_left >= 0
+    merge_future = not causal and window_left >= 0 and block_size > 1
     decoded = trtllm_gen_ops.batch_decode_with_kv_cache(
         query=query.reshape(-1, num_heads, head_dim),
         kv_cache=(layer_cache[:, 0], layer_cache[:, 1]),
@@ -256,6 +256,33 @@ def dflash_trtllm_folded_block_attention(
         )
 
 
+#: A target's whole-window block attention, installed on its own drafter (install_block_attention): called by the
+#: TRTLLM backend for a non-causal windowed layer (block size above 1, BF16 cache) once the block's K / V are in the
+#: paged cache, as ``hook(query [B, blk, Hq, D], layer_cache, block_tables, seq_lens, window_size (left, right), scale,
+#: out [B, blk, Hq, D])``; returns True when it wrote ``out`` (the paged causal decode and the later-key merge then do
+#: not run), else False.
+_BlockAttention = Callable[
+    [
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        tuple[int, int],
+        float,
+        torch.Tensor,
+    ],
+    bool,
+]
+
+
+def install_block_attention(
+    draft_model: "DFlashForCausalLM", hook: Optional[_BlockAttention]
+) -> None:
+    """Install (or, with None, remove) ``draft_model``'s whole-window block attention (see _BlockAttention). The hook
+    lives on the drafter, so it lives and dies with its model."""
+    draft_model._dflash_block_attention = hook
+
+
 def declares_lilicorr(config: PretrainedConfig) -> bool:
     """Whether the checkpoint requires the LiLiCorr candidate scorer."""
     return is_lilicorr_checkpoint(
@@ -360,6 +387,19 @@ def dflash2_walk_candidate_paths(
         realized[:, step] = scores
         predecessor = scores.argmax(-1).view(batch, 1, 1)
     return realized
+
+
+def context_kv_gemm(
+    draft_model, projected: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]
+) -> torch.Tensor:
+    """The fused context K/V GEMM ``F.linear(projected, weight, bias)``, or the drafter's ``_context_kv_gemm`` output
+    when it takes the call."""
+    hook = getattr(draft_model, "_context_kv_gemm", None)
+    if hook is not None:
+        out = hook(projected)
+        if out is not None:
+            return out
+    return F.linear(projected, weight, bias)
 
 
 class DFlash2BlockConv(nn.Module):
@@ -683,6 +723,8 @@ class DFlashForCausalLM(nn.Module):
     # the page table holding this step's rows when the worker knows they are contiguous.
     _dflash_lean_glue = False
     _dflash_cache_rows = None
+    # The target's whole-window block attention (install_block_attention); None keeps the paged decode + merge.
+    _dflash_block_attention: Optional[_BlockAttention] = None
     # One-launch replacements for the paged decode's index prelude and the q / k norm + RoPE (with or without the
     # block's K / V append); each returns None for a layout it does not reproduce.
     _dflash_fused_indices = None
@@ -968,6 +1010,9 @@ class DFlashForCausalLM(nn.Module):
         # Lazy-built after weights load (see _build_fused_kv_buffers).
         self._fused_kv_weight = None
         self._fused_kv_bias = None
+        # Optional replacement of the fused context K/V GEMM: a callable on the [N, hidden] rows returning the
+        # [N, L * 2 * nkv * hd] output, or None for a call it does not take (see context_kv_gemm).
+        self._context_kv_gemm = None
         self._k_norm_stacked = None
         self._k_norm_eps = None
         self._num_attn_layers = 0
@@ -1577,7 +1622,9 @@ class DFlashForCausalLM(nn.Module):
         elif projected_hidden.dtype != weight_dtype:
             projected_hidden = projected_hidden.to(weight_dtype)
 
-        kv_flat = F.linear(projected_hidden, self._fused_kv_weight, self._fused_kv_bias)
+        kv_flat = context_kv_gemm(
+            self, projected_hidden, self._fused_kv_weight, self._fused_kv_bias
+        )
         # Per-layer layout [L0_K|L0_V|L1_K|L1_V|...] keeps K and V contiguous
         # after the select() splits — no extra copy required.
         kv = kv_flat.view(N, L, 2, nkv, hd)
@@ -1916,7 +1963,11 @@ class DFlashForCausalLM(nn.Module):
     ) -> None:
         trtllm_gen_ops = self._dflash_trtllm_gen_ops
         shapes = [(max_batch_size * block_size, num_heads)]
-        if DFLASH_FOLDED_DECODE_LOWERING in self.validate_block_attention_windows():
+        # The per-layer lowerings are fixed by the config; resolve (and log) them once, not every draft step.
+        lowerings = getattr(self, "_dflash_block_lowerings", None)
+        if lowerings is None:
+            lowerings = self._dflash_block_lowerings = self.validate_block_attention_windows()
+        if DFLASH_FOLDED_DECODE_LOWERING in lowerings:
             folded_chunk_size = get_dflash_folded_decode_chunk_size(
                 block_size, num_heads, num_kv_heads
             )
@@ -1935,6 +1986,8 @@ class DFlashForCausalLM(nn.Module):
             )
             for tokens, heads in shapes
         )
+        # Softmax stats flashinfer carves off the front when the decode returns its log-sum-exp.
+        workspace_bytes += 8 * num_heads * max_batch_size * 256 * -(-block_size // 256) + (1 << 20)
         device = torch.device(device)
         is_capturing = torch.cuda.is_current_stream_capturing()
         if self._dflash_trtllm_gen_device != device:
@@ -2062,6 +2115,7 @@ class DFlashForCausalLM(nn.Module):
                 noise_embedding.to(self.input_adapter.weight.dtype)
             )
         is_paged = self.dflash_attention_backend in ("TRTLLM", "FA4")
+        trtllm_gen_ops = None
         if is_paged:
             if ctx_kv_cache is None or ctx_page_table is None:
                 raise RuntimeError(
@@ -2383,10 +2437,27 @@ class DFlashForCausalLM(nn.Module):
                 q_flat = Q_bshd.reshape(-1, num_heads_per_rank, head_dim)
                 out_flat = out.reshape(-1, num_heads_per_rank, head_dim)
                 window_left = window_size[0]
-                if causal or window_left >= 0:
+                block_attention = self._dflash_block_attention
+                if (
+                    not causal
+                    and window_left >= 0
+                    and block_size > 1
+                    and block_attention is not None
+                    and block_attention(
+                        Q_bshd,
+                        layer_cache,
+                        block_tables,
+                        seq_lens_after,
+                        window_size,
+                        head_dim**-0.5,
+                        out,
+                    )
+                ):
+                    pass
+                elif causal or window_left >= 0:
                     dflash_trtllm_windowed_block_attention(
                         trtllm_gen_ops,
-                        q_flat.view_as(Q_bshd),
+                        Q_bshd,
                         k_noise_bshd,
                         v_noise_bshd,
                         layer_cache,

@@ -18,12 +18,17 @@
 // DSPARK_GLUE_CPP: C++ / CUDA replacements of two DSpark drafter Triton kernels (see dsparkGlueSm107.h for the exact
 // contracts). The kernel bodies are the ones gated in SpecTail's DGLUE oracle / MB (bitwise vs the
 // Triton kernels on every output; _advance 15.9 -> 7.1 us at the in-model block-table width).
-// ADV_PAR (advance-only + read-view copy; median -0.93 us vs the Triton pair)
+// ADV_PAR (advance-only + read-view copy; median -0.93 us vs the Triton pair), ADV_ONE (the two in one launch)
 // and the drafter block's q / k RMSNorm + RoPE (+ paged K / V append) (VAR 1 / pre 0 / PDL / 4 warps),
 // both bitwise vs the Triton kernels they replace on R1; the Triton kernels are deleted.
 
 #include "minimax_m3/csrc/m31/dsparkGlueSm107.h"
 #include "tensorrt_llm/modeling_v2/common/namespace.h"
+
+#include <cuda_fp8.h>
+
+#include <algorithm>
+#include <cstdlib>
 
 TRTLLM_MV2_NAMESPACE_BEGIN
 
@@ -263,6 +268,189 @@ __global__ void __launch_bounds__(kParThreads) dsparkReadViewKernel(int64_t cons
     }
 }
 
+// ADV_ONE: the advance and the read-view copy in one launch, grid (n, column chunks). Every CTA of a request computes
+// the rebase from the request's context length as it was before the step; the last CTA of the request to have read it
+// (an arrival count per request, left at zero for the next launch) stores the advanced length.
+template <typename NaccT>
+__global__ void __launch_bounds__(kParThreads) dsparkAdvanceOneKernel(int64_t const* __restrict__ slots,
+    int64_t const* __restrict__ rows, NaccT const* __restrict__ nacc, int64_t* ctxLen,
+    int64_t const* __restrict__ counts, int64_t const* __restrict__ basePages, int32_t const* __restrict__ tables,
+    int32_t* __restrict__ readView, int64_t* __restrict__ out, int32_t* arrive, int64_t width, int64_t tablesStride,
+    int64_t readStride, int64_t maxCtx, int64_t dummySlot, int64_t page, int64_t blockSize)
+{
+    __shared__ int64_t sRebase;
+    __shared__ int64_t sRow;
+    pdlWaitThenRelease();
+    int64_t const r = blockIdx.x;
+    if (threadIdx.x == 0)
+    {
+        int64_t const slot = slots[r];
+        int64_t const row = rows[r];
+        bool const isDummy = slot == dummySlot;
+        int64_t const advanced = min(ctxLen[slot] + static_cast<int64_t>(nacc[r]), maxCtx);
+        int64_t const newLen = isDummy ? 0 : advanced;
+        int64_t const allocated = max(counts[row] * page - blockSize, int64_t{0});
+        int64_t const numCtx = min(newLen, allocated);
+        int64_t const base = basePages[slot];
+        sRebase = min(base, numCtx / page);
+        sRow = row;
+        if (blockIdx.y == 0)
+        {
+            out[r] = max(numCtx - base * page, int64_t{0});
+            if (r == 0)
+            {
+                ctxLen[dummySlot] = 0; // the dummy slot's length is never read back (its rows read 0)
+            }
+        }
+        // The read of ctxLen[slot] above is complete before the arrival; the last arrival stores after every CTA
+        // of the request has read.
+        __threadfence();
+        if (atomicAdd(arrive + r, 1) == static_cast<int32_t>(gridDim.y) - 1)
+        {
+            __threadfence();
+            if (!isDummy)
+            {
+                ctxLen[slot] = advanced;
+            }
+            arrive[r] = 0;
+        }
+    }
+    __syncthreads();
+    int64_t const rb = sRebase;
+    int64_t const c0 = static_cast<int64_t>(blockIdx.y) * kParCols;
+    int64_t const c1 = min(c0 + kParCols, width);
+    int64_t const last = width - 1;
+    int32_t const* src = tables + sRow * tablesStride;
+    int32_t* dst = readView + sRow * readStride;
+    int32_t v[kParItems];
+#pragma unroll
+    for (int i = 0; i < kParItems; ++i)
+    {
+        int64_t const j = c0 + threadIdx.x + i * kParThreads;
+        if (j < c1)
+        {
+            v[i] = src[min(j + rb, last)];
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < kParItems; ++i)
+    {
+        int64_t const j = c0 + threadIdx.x + i * kParThreads;
+        if (j < c1)
+        {
+            dst[j] = v[i];
+        }
+    }
+}
+
+// ADV_IDX: dsparkAdvanceOneKernel plus the drafter forward's index prelude (dsparkIndicesKernel) of the same requests.
+// The first CTA of request r (blockIdx.y == 0), which stores out[r], also writes the prelude's per-request entries from
+// that value and the request's row (the indices kernel reads both back from out / rows), and its first qblock threads
+// the request's qblock append / query positions. Every expression is the two kernels' own.
+template <typename NaccT, typename QT>
+__global__ void __launch_bounds__(kParThreads) dsparkAdvanceOneIdxKernel(int64_t const* __restrict__ slots,
+    int64_t const* __restrict__ rows, NaccT const* __restrict__ nacc, int64_t* ctxLen,
+    int64_t const* __restrict__ counts, int64_t const* __restrict__ basePages, int32_t const* __restrict__ tables,
+    int32_t* __restrict__ readView, int64_t* __restrict__ out, int32_t* arrive, int64_t width, int64_t tablesStride,
+    int64_t readStride, int64_t maxCtx, int64_t dummySlot, int64_t page, int64_t blockSize, QT const* __restrict__ qpos,
+    int64_t q0, int64_t q1, int32_t* __restrict__ seqlens, int32_t* __restrict__ batchOut, int32_t* __restrict__ after,
+    int32_t* __restrict__ indptr, int32_t* __restrict__ lastLen, int32_t* __restrict__ append,
+    int32_t* __restrict__ qflat, int32_t qblock, int32_t pagesPerSlot, int32_t pageSize)
+{
+    __shared__ int64_t sRebase;
+    __shared__ int64_t sRow;
+    __shared__ int32_t sSeq;
+    pdlWaitThenRelease();
+    int64_t const r = blockIdx.x;
+    if (threadIdx.x == 0)
+    {
+        int64_t const slot = slots[r];
+        int64_t const row = rows[r];
+        bool const isDummy = slot == dummySlot;
+        int64_t const advanced = min(ctxLen[slot] + static_cast<int64_t>(nacc[r]), maxCtx);
+        int64_t const newLen = isDummy ? 0 : advanced;
+        int64_t const allocated = max(counts[row] * page - blockSize, int64_t{0});
+        int64_t const numCtx = min(newLen, allocated);
+        int64_t const base = basePages[slot];
+        sRebase = min(base, numCtx / page);
+        sRow = row;
+        if (blockIdx.y == 0)
+        {
+            int64_t const numOut = max(numCtx - base * page, int64_t{0});
+            out[r] = numOut;
+            if (r == 0)
+            {
+                ctxLen[dummySlot] = 0; // the dummy slot's length is never read back (its rows read 0)
+            }
+            // dsparkIndicesKernel's per-request lines for b = r, from the value just stored and the request's row.
+            int32_t const b = static_cast<int32_t>(r);
+            int32_t const s = static_cast<int32_t>(numOut);
+            indptr[b] = b * pagesPerSlot;
+            if (r == 0)
+            {
+                int32_t const B = static_cast<int32_t>(gridDim.x);
+                indptr[B] = B * pagesPerSlot;
+            }
+            seqlens[b] = s;
+            batchOut[b] = static_cast<int32_t>(row);
+            int32_t const a = s + qblock;
+            after[b] = a;
+            int32_t m = (a - 1) % pageSize;
+            m = m < 0 ? m + pageSize : m; // torch's floored modulo for a positive divisor
+            lastLen[b] = m + 1;
+            sSeq = s;
+        }
+        // The read of ctxLen[slot] above is complete before the arrival; the last arrival stores after every CTA
+        // of the request has read.
+        __threadfence();
+        if (atomicAdd(arrive + r, 1) == static_cast<int32_t>(gridDim.y) - 1)
+        {
+            __threadfence();
+            if (!isDummy)
+            {
+                ctxLen[slot] = advanced;
+            }
+            arrive[r] = 0;
+        }
+    }
+    __syncthreads();
+    if (blockIdx.y == 0)
+    {
+        int32_t const rb = static_cast<int32_t>(r);
+        for (int32_t j = threadIdx.x; j < qblock; j += kParThreads)
+        {
+            int32_t const t = rb * qblock + j;
+            append[t] = sSeq + j;
+            qflat[t] = static_cast<int32_t>(qpos[rb * q0 + j * q1]);
+        }
+    }
+    int64_t const rb = sRebase;
+    int64_t const c0 = static_cast<int64_t>(blockIdx.y) * kParCols;
+    int64_t const c1 = min(c0 + kParCols, width);
+    int64_t const last = width - 1;
+    int32_t const* src = tables + sRow * tablesStride;
+    int32_t* dst = readView + sRow * readStride;
+    int32_t v[kParItems];
+#pragma unroll
+    for (int i = 0; i < kParItems; ++i)
+    {
+        int64_t const j = c0 + threadIdx.x + i * kParThreads;
+        if (j < c1)
+        {
+            v[i] = src[min(j + rb, last)];
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < kParItems; ++i)
+    {
+        int64_t const j = c0 + threadIdx.x + i * kParThreads;
+        if (j < c1)
+        {
+            dst[j] = v[i];
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // q / k RMSNorm + partial NeoX RoPE (+ paged HND K / V append). Every float op is inline PTX (nothing contracted or
 // reordered), so the bits are the Triton kernel's (and flashinfer's) independent of the compile flags.
@@ -350,15 +538,29 @@ __device__ __forceinline__ void qknrLane(int lane, int d0, int half, bool roped,
     }
 }
 
+//! DRAFT_KV_FP8: 4 bf16 values -> 4 packed E4M3 bytes, round-to-nearest-even, saturating (scale 1.0).
+__device__ __forceinline__ uint32_t qknrFp8x4(__nv_bfloat16 const* v)
+{
+    __nv_fp8x2_storage_t const lo = __nv_cvt_float2_to_fp8x2(
+        make_float2(__bfloat162float(v[0]), __bfloat162float(v[1])), __NV_SATFINITE, __NV_E4M3);
+    __nv_fp8x2_storage_t const hi = __nv_cvt_float2_to_fp8x2(
+        make_float2(__bfloat162float(v[2]), __bfloat162float(v[3])), __NV_SATFINITE, __NV_E4M3);
+    return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+}
+
 //! One warp per (row t, head h); lane l owns output elements [4 l, 4 l + 4). kVec: unconditional read-only vector
-//! loads with lane-clamped in-bounds indices (VAR 1); else element loads (any alignment, same bits).
+//! loads with lane-clamped in-bounds indices; else element loads (any alignment, same bits). Every load that does not
+//! read the predecessor's output is issued before the PDL wait. The norm weights, the position's cos / sin row and (K
+//! heads, with the append) the page-table chain batch_indices -> kv_indptr -> kv_indices are written before the step's
+//! drafter layers run, so under PDL they overlap the qkv GEMM instead of following its rows; only the qkv row (and the
+//! V column) is read after the wait.
 template <bool kVec>
-__global__ void __launch_bounds__(32 * kQknrWarps) dsparkQkNormRopeKernel(__nv_bfloat16 const* __restrict__ qkv,
+__global__ void __launch_bounds__(32 * kQknrWarps) dsparkQkNormRopePreWaitKernel(__nv_bfloat16 const* __restrict__ qkv,
     int64_t qkvStride, int32_t const* __restrict__ pos, float const* __restrict__ cs, int64_t csStride,
     __nv_bfloat16 const* __restrict__ wq, __nv_bfloat16 const* __restrict__ wk, __nv_bfloat16* __restrict__ qOut,
-    __nv_bfloat16* __restrict__ kOut, float epsQ, float epsK, __nv_bfloat16* __restrict__ cache,
-    int64_t cachePageStride, void const* bidx, void const* apos, void const* kvi, void const* kvp, int32_t idx64,
-    int64_t vCol, int32_t T, int32_t HQ, int32_t HKV, int32_t half, int32_t ps, bool store)
+    __nv_bfloat16* __restrict__ kOut, float epsQ, float epsK, void* __restrict__ cacheRaw, int64_t cachePageStride,
+    void const* bidx, void const* apos, void const* kvi, void const* kvp, int32_t idx64, int64_t vCol, int32_t T,
+    int32_t HQ, int32_t HKV, int32_t half, int32_t ps, bool store, bool cacheFp8, uint8_t* __restrict__ qFp8Out)
 {
     int const lane = threadIdx.x & 31;
     int64_t const prog = static_cast<int64_t>(blockIdx.x) * kQknrWarps + (threadIdx.x >> 5);
@@ -375,24 +577,44 @@ __global__ void __launch_bounds__(32 * kQknrWarps) dsparkQkNormRopeKernel(__nv_b
     float const eps = isQ ? epsQ : epsK;
     int const d0 = lane * 4;
     bool const roped = d0 < 2 * half;
-    int const i0 = d0 < half ? d0 : d0 - half; // the RoPE pair index of d0 (pair groups are 4-aligned: half % 4 == 0)
-    int const ic = roped ? i0 : 0;             // clamped: every lane loads in bounds, selects afterwards
-    pdlWaitThenRelease();
+    int const i0 = d0 < half ? d0 : d0 - half;
+    int const ic = roped ? i0 : 0;
+    bool const append = store && !isQ;
+
+    // Pre-wait: the operands the predecessor grid does not write.
+    int64_t kOff = 0;
+    int64_t vOff = 0;
+    if (append)
+    {
+        int64_t const hk = h - HQ;
+        auto ld = [&](void const* ptr, int bit, int64_t k) -> int64_t
+        {
+            return ((idx64 >> bit) & 1) ? static_cast<int64_t const*>(ptr)[k]
+                                        : static_cast<int64_t>(static_cast<int32_t const*>(ptr)[k]);
+        };
+        int64_t const b = ld(bidx, 0, t);
+        int64_t const p = ld(apos, 1, t);
+        int64_t const page = ld(kvi, 2, ld(kvp, 3, b) + p / ps);
+        int64_t const slot = p % ps;
+        kOff = page * cachePageStride + (hk * ps + slot) * kQknrHeadDim;
+        vOff = page * cachePageStride + ((HKV + hk) * ps + slot) * kQknrHeadDim;
+    }
 
     alignas(8) __nv_bfloat16 outv[4];
     if constexpr (kVec)
     {
-        int const ls = lane & 15;
-        uint4 sraw = __ldg(reinterpret_cast<uint4 const*>(base + ls * 8));
-        uint2 const xs = __ldg(reinterpret_cast<uint2 const*>(base + d0));
-        uint2 const xa = __ldg(reinterpret_cast<uint2 const*>(base + ic));
-        uint2 const xb = __ldg(reinterpret_cast<uint2 const*>(base + half + ic));
         uint2 const ws = __ldg(reinterpret_cast<uint2 const*>(w + d0));
         uint2 const wa = __ldg(reinterpret_cast<uint2 const*>(w + ic));
         uint2 const wb = __ldg(reinterpret_cast<uint2 const*>(w + half + ic));
         float const* csr = cs + static_cast<int64_t>(__ldg(pos + t)) * csStride;
         float4 const cs4 = __ldg(reinterpret_cast<float4 const*>(csr + ic));
         float4 const sn4 = __ldg(reinterpret_cast<float4 const*>(csr + half + ic));
+        pdlWaitThenRelease();
+        int const ls = lane & 15;
+        uint4 sraw = __ldg(reinterpret_cast<uint4 const*>(base + ls * 8));
+        uint2 const xs = __ldg(reinterpret_cast<uint2 const*>(base + d0));
+        uint2 const xa = __ldg(reinterpret_cast<uint2 const*>(base + ic));
+        uint2 const xb = __ldg(reinterpret_cast<uint2 const*>(base + half + ic));
         if (lane >= 16)
         {
             sraw = make_uint4(0u, 0u, 0u, 0u);
@@ -408,23 +630,28 @@ __global__ void __launch_bounds__(32 * kQknrWarps) dsparkQkNormRopeKernel(__nv_b
     {
         __nv_bfloat16 e8[8], xe[4], we[4], xae[4], xbe[4], wae[4], wbe[4];
         float cv[4], sv[4];
+        float const* csr = cs + static_cast<int64_t>(pos[t]) * csStride;
+#pragma unroll
+        for (int e = 0; e < 4; ++e)
+        {
+            we[e] = w[d0 + e];
+            wae[e] = w[ic + e];
+            wbe[e] = w[half + ic + e];
+            cv[e] = csr[ic + e];
+            sv[e] = csr[half + ic + e];
+        }
+        pdlWaitThenRelease();
 #pragma unroll
         for (int j = 0; j < 8; ++j)
         {
             e8[j] = lane < 16 ? base[lane * 8 + j] : __float2bfloat16_rn(0.f);
         }
-        float const* csr = cs + static_cast<int64_t>(pos[t]) * csStride;
 #pragma unroll
         for (int e = 0; e < 4; ++e)
         {
             xe[e] = base[d0 + e];
-            we[e] = w[d0 + e];
             xae[e] = base[ic + e];
             xbe[e] = base[half + ic + e];
-            wae[e] = w[ic + e];
-            wbe[e] = w[half + ic + e];
-            cv[e] = csr[ic + e];
-            sv[e] = csr[half + ic + e];
         }
         qknrLane(lane, d0, half, roped, eps, e8, xe, we, xae, xbe, wae, wbe, cv, sv, outv);
     }
@@ -442,22 +669,30 @@ __global__ void __launch_bounds__(32 * kQknrWarps) dsparkQkNormRopeKernel(__nv_b
             obase[d0 + e] = outv[e];
         }
     }
-    if (store && !isQ)
+    if (isQ && qFp8Out != nullptr)
+    {
+        *reinterpret_cast<uint32_t*>(qFp8Out + (t * HQ + h) * kQknrHeadDim + d0) = qknrFp8x4(outv);
+    }
+    if (append)
     {
         int64_t const hk = h - HQ;
-        // idx64 bit j: the j-th index tensor (bidx, apos, kvi, kvp) is int64, else int32 (any mix).
-        auto ld = [&](void const* ptr, int bit, int64_t k) -> int64_t
-        {
-            return ((idx64 >> bit) & 1) ? static_cast<int64_t const*>(ptr)[k]
-                                        : static_cast<int64_t>(static_cast<int32_t const*>(ptr)[k]);
-        };
-        int64_t const b = ld(bidx, 0, t);
-        int64_t const p = ld(apos, 1, t);
-        int64_t const page = ld(kvi, 2, ld(kvp, 3, b) + p / ps);
-        int64_t const slot = p % ps;
-        __nv_bfloat16* kdst = cache + page * cachePageStride + (hk * ps + slot) * kQknrHeadDim;
-        __nv_bfloat16* vdst = cache + page * cachePageStride + ((HKV + hk) * ps + slot) * kQknrHeadDim;
         __nv_bfloat16 const* vsrc = qkv + t * qkvStride + vCol + hk * kQknrHeadDim;
+        if (cacheFp8)
+        {
+            uint8_t* cache8 = static_cast<uint8_t*>(cacheRaw);
+            __nv_bfloat16 vv[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e)
+            {
+                vv[e] = vsrc[d0 + e];
+            }
+            *reinterpret_cast<uint32_t*>(cache8 + kOff + d0) = qknrFp8x4(outv);
+            *reinterpret_cast<uint32_t*>(cache8 + vOff + d0) = qknrFp8x4(vv);
+            return;
+        }
+        __nv_bfloat16* cache = static_cast<__nv_bfloat16*>(cacheRaw);
+        __nv_bfloat16* kdst = cache + kOff;
+        __nv_bfloat16* vdst = cache + vOff;
         if constexpr (kVec)
         {
             *reinterpret_cast<uint2*>(kdst + d0) = *reinterpret_cast<uint2 const*>(outv);
@@ -548,11 +783,86 @@ cudaError_t invokeDsparkAdvancePar(int64_t const* slots, int64_t const* rows, vo
         static_cast<int64_t const*>(rebase), tables, readView, width, tablesStride, readStride);
 }
 
+cudaError_t invokeDsparkAdvanceOne(int64_t const* slots, int64_t const* rows, void const* nacc, bool naccIs64,
+    int64_t* ctxLen, int64_t const* counts, int64_t const* basePages, int32_t const* tables, int32_t* readView,
+    int64_t* out, int32_t* arrive, int64_t n, int64_t width, int64_t tablesStride, int64_t readStride, int64_t maxCtx,
+    int64_t dummySlot, int64_t page, int64_t blockSize, bool enablePdl, cudaStream_t stream)
+{
+    if (n <= 0)
+    {
+        return cudaSuccess;
+    }
+    int64_t const chunks = std::max<int64_t>((width + kParCols - 1) / kParCols, 1);
+    if (page < 1 || width < 0 || chunks > 65535 || n > 0x7fffffff)
+    {
+        return cudaErrorInvalidValue;
+    }
+    cudaLaunchAttribute attr[1];
+    cudaLaunchConfig_t cfg = pdlLaunchConfig(
+        dim3(static_cast<unsigned>(n), static_cast<unsigned>(chunks)), dim3(kParThreads), enablePdl, stream, attr);
+    return naccIs64 ? cudaLaunchKernelEx(&cfg, dsparkAdvanceOneKernel<int64_t>, slots, rows,
+               static_cast<int64_t const*>(nacc), ctxLen, counts, basePages, tables, readView, out, arrive, width,
+               tablesStride, readStride, maxCtx, dummySlot, page, blockSize)
+                    : cudaLaunchKernelEx(&cfg, dsparkAdvanceOneKernel<int32_t>, slots, rows,
+                        static_cast<int32_t const*>(nacc), ctxLen, counts, basePages, tables, readView, out, arrive,
+                        width, tablesStride, readStride, maxCtx, dummySlot, page, blockSize);
+}
+
+namespace
+{
+
+template <typename NaccT>
+cudaError_t launchAdvanceOneIdx(cudaLaunchConfig_t const& cfg, int64_t const* slots, int64_t const* rows,
+    void const* nacc, int64_t* ctxLen, int64_t const* counts, int64_t const* basePages, int32_t const* tables,
+    int32_t* readView, int64_t* out, int32_t* arrive, int64_t width, int64_t tablesStride, int64_t readStride,
+    int64_t maxCtx, int64_t dummySlot, int64_t page, int64_t blockSize, void const* qpos, bool qposIs64, int64_t q0,
+    int64_t q1, int32_t* seqlens, int32_t* batchOut, int32_t* after, int32_t* indptr, int32_t* lastLen, int32_t* append,
+    int32_t* qflat, int32_t qblock, int32_t pagesPerSlot, int32_t pageSize)
+{
+    auto const* n = static_cast<NaccT const*>(nacc);
+    return qposIs64 ? cudaLaunchKernelEx(&cfg, dsparkAdvanceOneIdxKernel<NaccT, int64_t>, slots, rows, n, ctxLen,
+               counts, basePages, tables, readView, out, arrive, width, tablesStride, readStride, maxCtx, dummySlot,
+               page, blockSize, static_cast<int64_t const*>(qpos), q0, q1, seqlens, batchOut, after, indptr, lastLen,
+               append, qflat, qblock, pagesPerSlot, pageSize)
+                    : cudaLaunchKernelEx(&cfg, dsparkAdvanceOneIdxKernel<NaccT, int32_t>, slots, rows, n, ctxLen,
+                        counts, basePages, tables, readView, out, arrive, width, tablesStride, readStride, maxCtx,
+                        dummySlot, page, blockSize, static_cast<int32_t const*>(qpos), q0, q1, seqlens, batchOut, after,
+                        indptr, lastLen, append, qflat, qblock, pagesPerSlot, pageSize);
+}
+
+} // namespace
+
+cudaError_t invokeDsparkAdvanceOneIdx(int64_t const* slots, int64_t const* rows, void const* nacc, bool naccIs64,
+    int64_t* ctxLen, int64_t const* counts, int64_t const* basePages, int32_t const* tables, int32_t* readView,
+    int64_t* out, int32_t* arrive, int64_t n, int64_t width, int64_t tablesStride, int64_t readStride, int64_t maxCtx,
+    int64_t dummySlot, int64_t page, int64_t blockSize, void const* qpos, bool qposIs64, int64_t q0, int64_t q1,
+    int32_t* seqlens, int32_t* batchOut, int32_t* after, int32_t* indptr, int32_t* lastLen, int32_t* append,
+    int32_t* qflat, int32_t qblock, int32_t pagesPerSlot, int32_t pageSize, bool enablePdl, cudaStream_t stream)
+{
+    if (n <= 0)
+    {
+        return cudaSuccess;
+    }
+    int64_t const chunks = std::max<int64_t>((width + kParCols - 1) / kParCols, 1);
+    if (page < 1 || width < 0 || chunks > 65535 || n > 0x7fffffff || qblock < 1 || pagesPerSlot < 1 || pageSize < 1
+        || n * qblock > 0x7fffffff)
+    {
+        return cudaErrorInvalidValue;
+    }
+    cudaLaunchAttribute attr[1];
+    cudaLaunchConfig_t cfg = pdlLaunchConfig(
+        dim3(static_cast<unsigned>(n), static_cast<unsigned>(chunks)), dim3(kParThreads), enablePdl, stream, attr);
+    auto const launch = naccIs64 ? launchAdvanceOneIdx<int64_t> : launchAdvanceOneIdx<int32_t>;
+    return launch(cfg, slots, rows, nacc, ctxLen, counts, basePages, tables, readView, out, arrive, width, tablesStride,
+        readStride, maxCtx, dummySlot, page, blockSize, qpos, qposIs64, q0, q1, seqlens, batchOut, after, indptr,
+        lastLen, append, qflat, qblock, pagesPerSlot, pageSize);
+}
+
 cudaError_t invokeDsparkQkNormRope(__nv_bfloat16 const* qkv, int64_t qkvStride, int32_t const* pos, float const* cs,
     int64_t csStride, __nv_bfloat16 const* wq, __nv_bfloat16 const* wk, __nv_bfloat16* qOut, __nv_bfloat16* kOut,
-    float epsQ, float epsK, __nv_bfloat16* cache, int64_t cachePageStride, void const* bidx, void const* apos,
-    void const* kvi, void const* kvp, int32_t idx64, int64_t vCol, int32_t T, int32_t HQ, int32_t HKV, int32_t half,
-    int32_t ps, bool store, bool enablePdl, cudaStream_t stream)
+    float epsQ, float epsK, void* cache, int64_t cachePageStride, void const* bidx, void const* apos, void const* kvi,
+    void const* kvp, int32_t idx64, int64_t vCol, int32_t T, int32_t HQ, int32_t HKV, int32_t half, int32_t ps,
+    bool store, bool enablePdl, cudaStream_t stream, bool cacheFp8, uint8_t* qFp8Out)
 {
     if (T <= 0)
     {
@@ -568,15 +878,18 @@ cudaError_t invokeDsparkQkNormRope(__nv_bfloat16 const* qkv, int64_t qkvStride, 
     bool const vec = !misaligned(qkv, 15) && (qkvStride & 7) == 0 && !misaligned(cs, 15) && (csStride & 3) == 0
         && (vCol & 3) == 0 && !misaligned(wq, 7) && !misaligned(wk, 7) && !misaligned(qOut, 7) && !misaligned(kOut, 7)
         && (!store || (!misaligned(cache, 7) && (cachePageStride & 3) == 0));
+    // DRAFT_KV_FP8: the E4M3 stores are 4-byte words (4 elements per lane).
+    if ((store && cacheFp8 && (misaligned(cache, 3) || (cachePageStride & 3) != 0)) || misaligned(qFp8Out, 3))
+    {
+        return cudaErrorInvalidValue;
+    }
     int64_t const progs = static_cast<int64_t>(T) * (HQ + HKV);
     cudaLaunchAttribute attr[1];
     cudaLaunchConfig_t cfg = pdlLaunchConfig(dim3(static_cast<unsigned>((progs + kQknrWarps - 1) / kQknrWarps)),
         dim3(32 * kQknrWarps), enablePdl, stream, attr);
-    return vec
-        ? cudaLaunchKernelEx(&cfg, dsparkQkNormRopeKernel<true>, qkv, qkvStride, pos, cs, csStride, wq, wk, qOut, kOut,
-            epsQ, epsK, cache, cachePageStride, bidx, apos, kvi, kvp, idx64, vCol, T, HQ, HKV, half, ps, store)
-        : cudaLaunchKernelEx(&cfg, dsparkQkNormRopeKernel<false>, qkv, qkvStride, pos, cs, csStride, wq, wk, qOut, kOut,
-            epsQ, epsK, cache, cachePageStride, bidx, apos, kvi, kvp, idx64, vCol, T, HQ, HKV, half, ps, store);
+    auto const kernel = vec ? dsparkQkNormRopePreWaitKernel<true> : dsparkQkNormRopePreWaitKernel<false>;
+    return cudaLaunchKernelEx(&cfg, kernel, qkv, qkvStride, pos, cs, csStride, wq, wk, qOut, kOut, epsQ, epsK, cache,
+        cachePageStride, bidx, apos, kvi, kvp, idx64, vCol, T, HQ, HKV, half, ps, store, cacheFp8, qFp8Out);
 }
 
 } // namespace minimaxM31

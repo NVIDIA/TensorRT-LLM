@@ -46,6 +46,7 @@ from tensorrt_llm._torch.disaggregation.orchestration.admission import (
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
 from tensorrt_llm._torch.disaggregation.orchestration.transfer_manager import AsyncTransferManager
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
+from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_module
 from tensorrt_llm._torch.pyexecutor.llm_request import (
     LlmRequest,
     LlmRequestState,
@@ -218,6 +219,51 @@ def test_gen_ingress_uses_full_cp_prompt_length(monkeypatch: pytest.MonkeyPatch)
     assert event.args == ("gen_ingress",)
     assert event.kwargs["prompt_tokens"] == 257
     assert event.kwargs["cp_rank"] == 3
+
+
+def test_gen_ingress_is_emitted_once_per_request_on_every_admission_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each admitted generation request emits gen_ingress exactly once on every admission path."""
+    requests = []
+    for local_id in (20, 21, 22):
+        request = _disagg_request(local_id, 1000 + local_id)
+        request.is_disagg_generation_init_state = True
+        request.state = LlmRequestState.DISAGG_GENERATION_INIT
+        requests.append(request)
+    fetched, staged_in_fetch, staged_post_launch = requests
+    built = {"in_fetch": [staged_in_fetch], "post_launch": [staged_post_launch]}
+    monkeypatch.setattr(
+        py_executor_module, "merge_requests", lambda items, **kwargs: built[items[0]]
+    )
+    executor = object.__new__(PyExecutor)
+    executor.waiting_queue = []
+    executor.active_requests = []
+    executor._fetch_new_requests = Mock(return_value=[fetched])
+    executor._validate_request = Mock()
+    executor._mm_encoder_item_scheduling_enabled = False
+    executor._should_exclude_last_generation_logits = Mock(return_value=False)
+    executor.kv_cache_transceiver = None
+    executor.track_unique_tokens = False
+    executor._num_embeddings = 8
+    executor.is_shutdown = False
+    executor.control_requests = [object()]
+    executor.global_rank = 0
+    executor.dist = SimpleNamespace(
+        tp_rank=0, pp_rank=0, cp_rank=0, cp_config={}, cp_size=1, rank=0
+    )
+    emit_event = Mock()
+    monkeypatch.setattr(diagnostics, "DISAGG_TRANSFER_DIAGNOSTICS_ENABLED", True)
+    monkeypatch.setattr(diagnostics, "emit_event", emit_event)
+
+    executor._postlaunch_items = ["in_fetch"]
+    assert executor._fetch_and_activate_new_requests() == [fetched, staged_in_fetch]
+    executor._postlaunch_items = ["post_launch"]
+    assert executor._build_staged_requests() == [staged_post_launch]
+
+    assert executor.active_requests == requests
+    assert [call.args for call in emit_event.call_args_list] == [("gen_ingress",)] * 3
+    assert [call.kwargs["local_request_id"] for call in emit_event.call_args_list] == [20, 21, 22]
 
 
 def test_scheduler_reports_only_first_failed_kv_preparation(

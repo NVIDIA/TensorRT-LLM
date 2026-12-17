@@ -37,6 +37,7 @@
 #include "tensorrt_llm/common/cudaUtils.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 
 TRTLLM_MV2_NAMESPACE_BEGIN
 
@@ -116,13 +117,48 @@ __device__ __forceinline__ void st4(uint16_t* p, Bf4 const& v)
     *reinterpret_cast<uint2*>(p) = w;
 }
 
+// DRAFT_KV_FP8: bf16 bits -> E4M3 byte (round-to-nearest-even, saturating; scale 1.0).
+__device__ __forceinline__ uint8_t f8(uint16_t x)
+{
+    return static_cast<uint8_t>(__nv_cvt_float_to_fp8(wid(x), __NV_SATFINITE, __NV_E4M3));
+}
+
+__device__ __forceinline__ void st4f8(uint8_t* p, Bf4 const& v)
+{
+    *reinterpret_cast<uint32_t*>(p) = static_cast<uint32_t>(f8(v.e[0])) | (static_cast<uint32_t>(f8(v.e[1])) << 8)
+        | (static_cast<uint32_t>(f8(v.e[2])) << 16) | (static_cast<uint32_t>(f8(v.e[3])) << 24);
+}
+
+// K_NORM_FOLD: torch's F.rms_norm of one 128-wide K head (no weight), as the vendored quack kernel computes it on this
+// shape: thread t of 16 owns the contiguous values [8 t, 8 t + 8) (bf16 -> fp32) and sums their squares in order (each
+// square of a bf16 value is exact in fp32, so a mul + add and an fma chain agree), then an xor butterfly over the 16
+// threads with offsets 8, 4, 2, 1; rstd = rsqrt.approx.ftz(sum / 128 + eps) (sum / 128 is exact). Every lane of the
+// warp returns the row's rstd (lane l plays thread l % 16; the two half-warps agree).
+__device__ __forceinline__ float kNormRstd(uint16_t const* row, int lane, float eps)
+{
+    uint16_t const* t = row + (lane & 15) * 8;
+    float acc = 0.0f;
+#pragma unroll
+    for (int e = 0; e < 8; ++e)
+    {
+        float const v = wid(t[e]);
+        acc = __fadd_rn(acc, mulRn(v, v));
+    }
+#pragma unroll
+    for (int o = 8; o >= 1; o >>= 1)
+        acc = __fadd_rn(acc, __shfl_xor_sync(0xFFFFFFFFu, acc, o));
+    float y;
+    asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(__fadd_rn(mulRn(acc, 0.0078125f), eps)));
+    return y;
+}
+
 constexpr int kServedHeadDim = 128;
 constexpr int kServedEpl = kServedHeadDim / 32; // elements per lane
 
 // The served build (see the file comment). Host-guaranteed: headDim 128, colFromPos, (rot / 2) % 4 == 0, the K / V /
 // weight / stacked cache 8-byte aligned with row strides multiples of 4 elements, cos / sin 16-byte aligned, int64
 // positions / rows / counts, int32 block table (numAccepted int32 or int64).
-template <int KP1, int PS, bool PTR, bool BOUND, bool FOLD>
+template <int KP1, int PS, bool PTR, bool BOUND, bool FOLD, bool F8, bool NK>
 __global__ void __launch_bounds__(32) dsparkCtxStoreServedKernel(DsparkCtxStoreParams const a)
 {
     constexpr int HD = kServedHeadDim;
@@ -148,11 +184,12 @@ __global__ void __launch_bounds__(32) dsparkCtxStoreServedKernel(DsparkCtxStoreP
         if (roped)
             wpar = ld4(wbase + p0);
     }
-    uint16_t* cache;
+    constexpr int ESZ = F8 ? 1 : 2; // cache bytes per element
+    char* cache;
     if constexpr (PTR)
-        cache = reinterpret_cast<uint16_t*>(static_cast<int64_t const*>(a.cache)[layer]);
+        cache = reinterpret_cast<char*>(static_cast<int64_t const*>(a.cache)[layer]);
     else
-        cache = static_cast<uint16_t*>(a.cache) + static_cast<int64_t>(layer) * a.cacheStrideLayer;
+        cache = static_cast<char*>(a.cache) + static_cast<int64_t>(layer) * a.cacheStrideLayer * ESZ;
     pdlEntry();
 
     // ---- round trip 1: every independent load
@@ -166,14 +203,29 @@ __global__ void __launch_bounds__(32) dsparkCtxStoreServedKernel(DsparkCtxStoreP
     int64_t const pNxt = pos[rn];
     int64_t const nacc = ldIdx(a.numAccepted, (a.idxBits >> 1) & 1, req);
     int64_t const row = static_cast<int64_t const*>(a.requestRows)[req];
-    uint16_t const* kbase = static_cast<uint16_t const*>(a.k) + ((r * a.numLayers + layer) * a.numKvHeads + h) * HD;
+    uint16_t const* kbase = NK
+        ? static_cast<uint16_t const*>(a.kv) + r * a.kvStrideRow
+            + (static_cast<int64_t>(layer) * 2 * a.numKvHeads + h) * HD
+        : static_cast<uint16_t const*>(a.k) + ((r * a.numLayers + layer) * a.numKvHeads + h) * HD;
     uint16_t const* vbase = static_cast<uint16_t const*>(a.kv) + r * a.kvStrideRow
         + (static_cast<int64_t>(layer) * 2 * a.numKvHeads + a.numKvHeads + h) * HD;
-    Bf4 const kSelf = ld4(kbase + d0);
+    Bf4 kSelf = ld4(kbase + d0);
     Bf4 const vown = ld4(vbase + d0);
     Bf4 kPeer = kSelf;
     if (roped)
         kPeer = ld4(kbase + p0);
+    if constexpr (NK)
+    {
+        // K_NORM_FOLD: the stock k_norm (F.rms_norm, bf16 out) of the raw K slot; every lane takes part (no early exit
+        // before this point).
+        float const rstd = kNormRstd(kbase, lane, a.kNormEps);
+#pragma unroll
+        for (int e = 0; e < EPL; ++e)
+        {
+            kSelf.e[e] = nar(mulRn(wid(kSelf.e[e]), rstd));
+            kPeer.e[e] = nar(mulRn(wid(kPeer.e[e]), rstd));
+        }
+    }
 
     // ---- round trip 2: cos / sin, the page id (+ the counts on the bound pool)
     float cv[EPL] = {}, sv[EPL] = {};
@@ -242,8 +294,18 @@ __global__ void __launch_bounds__(32) dsparkCtxStoreServedKernel(DsparkCtxStoreP
         vout.e[e] = nar(mulRn(wid(vown.e[e]), m));
     }
     int64_t const slot = col % PS;
-    st4(cache + ((page * 2 * a.numKvHeads + h) * PS + slot) * HD + d0, kout);
-    st4(cache + ((page * 2 * a.numKvHeads + a.numKvHeads + h) * PS + slot) * HD + d0, vout);
+    int64_t const kOff = ((page * 2 * a.numKvHeads + h) * PS + slot) * HD + d0;
+    int64_t const vOff = ((page * 2 * a.numKvHeads + a.numKvHeads + h) * PS + slot) * HD + d0;
+    if constexpr (F8)
+    {
+        st4f8(reinterpret_cast<uint8_t*>(cache) + kOff, kout);
+        st4f8(reinterpret_cast<uint8_t*>(cache) + vOff, vout);
+    }
+    else
+    {
+        st4(reinterpret_cast<uint16_t*>(cache) + kOff, kout);
+        st4(reinterpret_cast<uint16_t*>(cache) + vOff, vout);
+    }
 }
 
 // The generic build: any supported shape, mode and index dtypes, one element per lane per step.
@@ -256,8 +318,9 @@ __global__ void __launch_bounds__(32) dsparkCtxStoreGenericKernel(DsparkCtxStore
     int const h = blockIdx.z;
     int const layer = blockIdx.y;
     int64_t const r = blockIdx.x;
-    uint16_t* cache = a.ptrList ? reinterpret_cast<uint16_t*>(static_cast<int64_t const*>(a.cache)[layer])
-                                : static_cast<uint16_t*>(a.cache) + static_cast<int64_t>(layer) * a.cacheStrideLayer;
+    int const esz = a.cacheFp8 ? 1 : 2;
+    char* cache = a.ptrList ? reinterpret_cast<char*>(static_cast<int64_t const*>(a.cache)[layer])
+                            : static_cast<char*>(a.cache) + static_cast<int64_t>(layer) * a.cacheStrideLayer * esz;
     pdlEntry();
     if (lane >= HD)
     {
@@ -292,6 +355,13 @@ __global__ void __launch_bounds__(32) dsparkCtxStoreGenericKernel(DsparkCtxStore
         col = ldIdx(a.cols, bit(3), r);
         nxt = ldIdx(a.cols, bit(3), rn);
     }
+    auto const* kbase = a.normK
+        ? static_cast<uint16_t const*>(a.kv) + r * a.kvStrideRow
+            + (static_cast<int64_t>(layer) * 2 * a.numKvHeads + h) * HD
+        : static_cast<uint16_t const*>(a.k) + ((r * a.numLayers + layer) * a.numKvHeads + h) * HD;
+    // K_NORM_FOLD (host-guaranteed headDim 128): every lane takes part in the row's butterfly before any exit.
+    float const rstd = a.normK ? kNormRstd(kbase, lane, a.kNormEps) : 0.0f;
+    auto const kIn = [&](int d) -> uint16_t { return a.normK ? nar(mulRn(wid(kbase[d]), rstd)) : kbase[d]; };
     if (!(last || nxt != col))
     {
         return;
@@ -299,16 +369,19 @@ __global__ void __launch_bounds__(32) dsparkCtxStoreGenericKernel(DsparkCtxStore
     int64_t const page = ldIdx(a.table, bit(5), row * a.tableStride + col / a.pageSize);
     int64_t const slot = col % a.pageSize;
     float const m = off < nacc ? 1.0f : 0.0f;
-    auto const* kbase = static_cast<uint16_t const*>(a.k) + ((r * a.numLayers + layer) * a.numKvHeads + h) * HD;
     auto const* vbase = static_cast<uint16_t const*>(a.kv) + r * a.kvStrideRow
         + (static_cast<int64_t>(layer) * 2 * a.numKvHeads + a.numKvHeads + h) * HD;
     auto const* wbase = static_cast<uint16_t const*>(a.w) + static_cast<int64_t>(layer) * HD;
     float const* csr = a.cosSin + p * rot;
-    uint16_t* kdst = cache + ((page * 2 * a.numKvHeads + h) * a.pageSize + slot) * HD;
-    uint16_t* vdst = cache + ((page * 2 * a.numKvHeads + a.numKvHeads + h) * a.pageSize + slot) * HD;
+    int64_t const kOff = ((page * 2 * a.numKvHeads + h) * a.pageSize + slot) * HD;
+    int64_t const vOff = ((page * 2 * a.numKvHeads + a.numKvHeads + h) * a.pageSize + slot) * HD;
+    uint16_t* kdst = reinterpret_cast<uint16_t*>(cache) + kOff;
+    uint16_t* vdst = reinterpret_cast<uint16_t*>(cache) + vOff;
+    uint8_t* kdst8 = reinterpret_cast<uint8_t*>(cache) + kOff;
+    uint8_t* vdst8 = reinterpret_cast<uint8_t*>(cache) + vOff;
     for (int d = lane; d < HD; d += 32)
     {
-        uint16_t x = kbase[d];
+        uint16_t x = kIn(d);
         if (a.foldW)
             x = nar(mulRn(wid(x), wid(wbase[d])));
         uint16_t ko;
@@ -317,7 +390,7 @@ __global__ void __launch_bounds__(32) dsparkCtxStoreGenericKernel(DsparkCtxStore
             bool const lo = d < rhalf;
             int const q = lo ? d + rhalf : d - rhalf;
             int const i = lo ? d : d - rhalf;
-            uint16_t y = kbase[q];
+            uint16_t y = kIn(q);
             if (a.foldW)
                 y = nar(mulRn(wid(y), wid(wbase[q])));
             float const c = csr[i];
@@ -331,8 +404,17 @@ __global__ void __launch_bounds__(32) dsparkCtxStoreGenericKernel(DsparkCtxStore
         {
             ko = nar(mulRn(wid(x), m));
         }
-        kdst[d] = ko;
-        vdst[d] = nar(mulRn(wid(vbase[d]), m));
+        uint16_t const vo = nar(mulRn(wid(vbase[d]), m));
+        if (a.cacheFp8)
+        {
+            kdst8[d] = f8(ko);
+            vdst8[d] = f8(vo);
+        }
+        else
+        {
+            kdst[d] = ko;
+            vdst[d] = vo;
+        }
     }
 }
 
@@ -352,20 +434,32 @@ void launchPdl(Kernel kernel, DsparkCtxStoreParams const& p, cudaStream_t stream
     TLLM_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, p));
 }
 
-template <int KP1, int PS>
-void launchServedModes(DsparkCtxStoreParams const& p, cudaStream_t stream)
+template <int KP1, int PS, bool F8, bool NK>
+void launchServedModesN(DsparkCtxStoreParams const& p, cudaStream_t stream)
 {
     // the two in-model pairings: the bound pool = per-layer list, the private arena = one stacked tensor
     if (p.bound)
     {
-        p.foldW ? launchPdl(dsparkCtxStoreServedKernel<KP1, PS, true, true, true>, p, stream)
-                : launchPdl(dsparkCtxStoreServedKernel<KP1, PS, true, true, false>, p, stream);
+        p.foldW ? launchPdl(dsparkCtxStoreServedKernel<KP1, PS, true, true, true, F8, NK>, p, stream)
+                : launchPdl(dsparkCtxStoreServedKernel<KP1, PS, true, true, false, F8, NK>, p, stream);
     }
     else
     {
-        p.foldW ? launchPdl(dsparkCtxStoreServedKernel<KP1, PS, false, false, true>, p, stream)
-                : launchPdl(dsparkCtxStoreServedKernel<KP1, PS, false, false, false>, p, stream);
+        p.foldW ? launchPdl(dsparkCtxStoreServedKernel<KP1, PS, false, false, true, F8, NK>, p, stream)
+                : launchPdl(dsparkCtxStoreServedKernel<KP1, PS, false, false, false, F8, NK>, p, stream);
     }
+}
+
+template <int KP1, int PS, bool F8>
+void launchServedModesT(DsparkCtxStoreParams const& p, cudaStream_t stream)
+{
+    p.normK ? launchServedModesN<KP1, PS, F8, true>(p, stream) : launchServedModesN<KP1, PS, F8, false>(p, stream);
+}
+
+template <int KP1, int PS>
+void launchServedModes(DsparkCtxStoreParams const& p, cudaStream_t stream)
+{
+    p.cacheFp8 ? launchServedModesT<KP1, PS, true>(p, stream) : launchServedModesT<KP1, PS, false>(p, stream);
 }
 
 bool aligned(void const* ptr, uintptr_t bytes)
@@ -384,9 +478,10 @@ bool served(DsparkCtxStoreParams const& p)
 {
     return p.headDim == kServedHeadDim && p.colFromPos && p.bound == p.ptrList && (p.kp1 == 4 || p.kp1 == 8)
         && (p.pageSize == 32 || p.pageSize == 64) && (p.rot / 2) % kServedEpl == 0 && servedIndices(p)
-        && aligned(p.kv, 8) && aligned(p.k, 8) && (!p.foldW || aligned(p.w, 8)) && aligned(p.cosSin, 16)
+        && aligned(p.kv, 8) && (p.normK || aligned(p.k, 8)) && (!p.foldW || aligned(p.w, 8)) && aligned(p.cosSin, 16)
         && p.kvStrideRow % kServedEpl == 0
-        && (p.ptrList || (aligned(p.cache, 8) && p.cacheStrideLayer % kServedEpl == 0));
+        && (p.ptrList || (aligned(p.cache, 8) && p.cacheStrideLayer % kServedEpl == 0))
+        && (!p.cacheFp8 || p.ptrList || aligned(p.cache, 4));
 }
 
 } // namespace
@@ -401,6 +496,7 @@ void invokeDsparkCtxStore(DsparkCtxStoreParams const& p, cudaStream_t stream)
             && p.numKvHeads <= 65535 && p.headDim >= 16 && p.headDim <= 256 && (p.headDim & (p.headDim - 1)) == 0
             && p.rot >= 2 && p.rot % 2 == 0 && p.rot <= p.headDim && p.pageSize >= 1,
         "dspark ctx_store: unsupported shape");
+    TLLM_CHECK_WITH_INFO(!p.normK || p.headDim == kServedHeadDim, "dspark ctx_store: K_NORM_FOLD needs head_dim 128");
     if (served(p))
     {
         if (p.kp1 == 8)

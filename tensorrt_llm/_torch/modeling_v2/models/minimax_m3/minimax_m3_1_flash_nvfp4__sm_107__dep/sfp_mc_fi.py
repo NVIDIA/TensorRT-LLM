@@ -12,8 +12,7 @@ depend on where the drawn token lies.
 
 The override returns None, and the sampler keeps the stock FlashInfer call, on a build without the op, past MAX_ROWS
 rows, for an input outside the kernel's contract, or when the workspace is first needed inside a capture. Each distinct
-reason logs one line per process: ``[M3.1 DEP] SFP_MC_FI not taken: <reason> (first: <value>)``. Kill switch:
-``TRTLLM_M31_DISABLE_DEP_SFP_MC_FI=1`` installs no override. Read at import.
+reason logs one line per process: ``[M3.1 DEP] SFP_MC_FI not taken: <reason> (first: <value>)``.
 
 Workspace: one zero-initialized byte buffer per device, MAX_ROWS rows of
 ``minimax_m31_sampling_from_probs_mc_fi_ws_bytes()``, kept for the life of the process (captured graphs keep its
@@ -31,10 +30,6 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4_
     native_ops,
 )
 from tensorrt_llm.logger import logger
-
-from .m31_switches import m31_disabled
-
-DEP_SFP_MC_FI = not m31_disabled("DEP_SFP_MC_FI")
 
 #: The most rows one call takes: one draw per request at DEP8's widest CUDA-graph bucket per rank.
 MAX_ROWS = 48  # capacity: fixed: DEP8's top graph bucket
@@ -183,8 +178,6 @@ def sampling_from_probs_mc_fi(
 
 def engagement() -> str:
     """The log line's state: whether the override is installed in this process."""
-    if not DEP_SFP_MC_FI:
-        return "off (TRTLLM_M31_DISABLE_DEP_SFP_MC_FI=1); stock FlashInfer sampling_from_probs"
     if sfp_mc_fi_op() is None:
         return "not taken: the op is not built; stock FlashInfer sampling_from_probs"
     return f"engaged (FlashInfer-bitwise, rows <= {MAX_ROWS})"

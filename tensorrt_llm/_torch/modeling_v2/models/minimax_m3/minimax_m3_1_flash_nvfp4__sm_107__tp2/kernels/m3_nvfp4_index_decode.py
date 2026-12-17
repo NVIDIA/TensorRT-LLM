@@ -20,6 +20,11 @@ PAGE = 128
 
 
 def _interface():
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.kernels.msa_utils import (
+        install_msa_cutlass_compatibility,
+    )
+
+    install_msa_cutlass_compatibility()  # legacy CuTe aliases the Q8KV4 reader / quack still name
     from fmha_sm100_q8kv8 import q8_indexer_interface as qi
 
     return qi

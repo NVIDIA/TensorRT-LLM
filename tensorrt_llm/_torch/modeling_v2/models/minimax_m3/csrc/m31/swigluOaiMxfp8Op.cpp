@@ -41,8 +41,8 @@ void minimaxM31SwigluOaiMxfp8(torch::Tensor const& x, torch::Tensor& q, torch::T
         "minimax_m31_swiglu_oai_mxfp8: x must be a contiguous 2-D bfloat16 CUDA tensor");
     int64_t const rows = x.size(0);
     int64_t const d = x.size(1) / 2;
-    TORCH_CHECK(x.size(1) % 2 == 0 && d % 256 == 0 && d <= 8192 && reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0,
-        "minimax_m31_swiglu_oai_mxfp8: the half width must be a multiple of 256 (at most 8192), x 16-byte aligned");
+    TORCH_CHECK(x.size(1) % 2 == 0 && d % 256 == 0 && d <= 32768 && reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0,
+        "minimax_m31_swiglu_oai_mxfp8: the half width must be a multiple of 256 (at most 32768), x 16-byte aligned");
     TORCH_CHECK(q.is_cuda() && q.scalar_type() == torch::kFloat8_e4m3fn && q.dim() == 2 && q.is_contiguous()
             && q.size(0) == rows && q.size(1) == d && reinterpret_cast<uintptr_t>(q.data_ptr()) % 8 == 0,
         "minimax_m31_swiglu_oai_mxfp8: q must be a contiguous float8_e4m3fn [rows, d]");

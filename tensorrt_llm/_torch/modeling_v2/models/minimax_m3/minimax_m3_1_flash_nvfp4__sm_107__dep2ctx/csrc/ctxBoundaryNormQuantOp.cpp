@@ -179,7 +179,8 @@ minimaxM31CtxBoundaryNormQ(torch::Tensor& inter, torch::Tensor const& residual, 
 //!   1-D buffers or 2-D row-strided ones (a MegaMoE input stage: [>= rows, hidden / 2] and [>= rows, hidden / 16],
 //!   unit column stride, 16-byte-aligned scale rows); stage_ids / stage_weights with stage_topk > 0 also write the
 //!   stage's padded tail (rows [rows, size(0)), first stage_topk columns: -1 / 0), as
-//!   noaux_tc_fp4_quantize_stage_out does.
+//!   noaux_tc_fp4_quantize_stage_out does. q_out / sf_out may both be left out when the NVFP4 rows and exactly one of
+//!   norm_out / f32_out are written (a stage boundary whose MXFP8 copy has no reader).
 //! - residual None: inter already holds inter + residual (a boundary that ran with norm_out None); only norm_out is
 //!   written, the BF16 norm that boundary would have written, bit for bit.
 void minimaxM31CtxBoundaryNormQOut(torch::Tensor& inter, std::optional<torch::Tensor> const& residual,
@@ -216,11 +217,19 @@ void minimaxM31CtxBoundaryNormQOut(torch::Tensor& inter, std::optional<torch::Te
         return;
     }
     p.residual = reinterpret_cast<__nv_bfloat16 const*>(residual->data_ptr());
-    TORCH_CHECK(qOut.has_value() && sfOut.has_value(), op, ": q_out and sf_out are required with residual");
-    checkOut(op, *qOut, rows * hidden, "q_out", device);
-    checkOut(op, *sfOut, sfBytes(rows, hidden), "sf_out", device);
-    p.qOut = reinterpret_cast<uint64_t*>(qOut->data_ptr());
-    p.sfOut = reinterpret_cast<uint8_t*>(sfOut->data_ptr());
+    // A MegaMoE stage boundary whose MXFP8 copy has no reader (the shared expert runs inside the MegaMoE launch)
+    // leaves q_out / sf_out out; it writes the NVFP4 rows and exactly one of norm_out / f32_out.
+    bool const mx = qOut.has_value() || sfOut.has_value();
+    TORCH_CHECK(qOut.has_value() == sfOut.has_value(), op, ": q_out and sf_out are given together");
+    TORCH_CHECK(mx || (fp4GlobalScale.has_value() && normOut.has_value() != f32Out.has_value()), op,
+        ": without q_out / sf_out the boundary writes the NVFP4 rows and exactly one of norm_out / f32_out");
+    if (mx)
+    {
+        checkOut(op, *qOut, rows * hidden, "q_out", device);
+        checkOut(op, *sfOut, sfBytes(rows, hidden), "sf_out", device);
+        p.qOut = reinterpret_cast<uint64_t*>(qOut->data_ptr());
+        p.sfOut = reinterpret_cast<uint8_t*>(sfOut->data_ptr());
+    }
     if (f32Out.has_value())
     {
         TORCH_CHECK(f32Out->scalar_type() == at::kFloat, op, ": f32_out must be float32");
@@ -376,8 +385,9 @@ std::tuple<int64_t, int64_t, int64_t> minimaxM31CtxBoundaryNormQShape(torch::Ten
     return {ctas, grid, smem};
 }
 
-//! (chunks per thread, CTAs per SM, grid, dynamic shared memory bytes, ring depth) of that launch: chunks 2 is the
-//! CBNQ_P2 kernel (hidden / 16 threads), 1 the hidden / 8-thread kernel. For the UT and the MB receipts.
+//! (chunks per thread, CTAs per SM, grid, dynamic shared memory bytes, ring depth) of that launch: chunks 3 is the
+//! CBNQ_PN kernel (hidden / 24 threads), 2 the CBNQ_P2 kernel (hidden / 16 threads), 1 the hidden / 8-thread kernel.
+//! For the UT and the MB receipts.
 std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t> minimaxM31CtxBoundaryNormQForm(torch::Tensor const& inter,
     bool add, bool writeNorm, bool writeF32, bool fp4, bool p2, bool twoCta, int64_t stages, int64_t p2Stages)
 {

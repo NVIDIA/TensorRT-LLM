@@ -39,6 +39,7 @@ from ..attention.backends.trtllm import (AttentionBackend, TrtllmAttention,
                                          TrtllmAttentionMetadata)
 from ..distributed import AllReduceStrategy
 from ..flashinfer_utils import IS_FLASHINFER_AVAILABLE
+from ..modules import logits_processor as _logits_processor
 from ..modules.bf16_draft_head import BF16DraftHead, build_bf16_draft_head
 from ..modules.logits_processor import LogitsProcessor
 from ..pyexecutor import device_copy, step_inputs
@@ -231,6 +232,28 @@ def set_chain_speculative_sampling_slot_override(
     _CHAIN_SPEC_SLOT_OVERRIDE = fn
 
 
+# A target's fused verify of a decode-only rejection accept, installed on its
+# own spec worker at load time, so it lives and dies with that model:
+# fn(logits, temperatures, top_ps, draft_token_ids, draft_buf, slot_ids,
+# padding_slot, seed, offset) computes the target distribution (softmax at the
+# row temperature, then the top-p renorm, uniform on the requests whose slot id
+# is padding_slot; padding_slot -1: none) straight from the [requests x
+# (num_draft + 1), vocab] logits and runs the slot-indexed chain sampling on
+# it, returning the (accepted_tokens, num_tokens) of the steps it replaces, or
+# None (those steps then run). None (the default) keeps the steps.
+_FusedVerifyOverride = Callable[[
+    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.
+    Tensor, int, torch.Tensor, torch.Tensor
+], Optional[tuple[torch.Tensor, torch.Tensor]]]
+
+
+def install_fused_verify_override(worker: "SpecWorkerBase",
+                                  fn: Optional[_FusedVerifyOverride]) -> None:
+    """Install (or, with None, remove) the decode-only fused verify override
+    of ``worker`` (see _FusedVerifyOverride)."""
+    worker.fused_verify_override = fn
+
+
 def set_chain_speculative_sampling_override(
         fn: Optional[_ChainSpecOverride]) -> None:
     """Install (or, with None, remove) the chain speculative sampling override
@@ -245,9 +268,10 @@ def set_chain_speculative_sampling_override(
 # ``col0_value`` when that is not None), leaves the other rows untouched, and
 # returns ``rows``, or None (the stock masked fills then run). The padding rows
 # get exactly the stock fills' values. _zero_padding_rows hands it a copy of
-# the logits, so the caller's logits stay unchanged as with the stock
-# out-of-place fill; _uniform_padding_probs hands it the probs it fills in
-# place. None (the default) keeps the stock fills.
+# the logits (the caller's logits with ``fn.logits_in_place``), so the
+# caller's logits stay unchanged as with the stock out-of-place fill;
+# _uniform_padding_probs hands it the probs it fills in place. None (the
+# default) keeps the stock fills.
 _PaddingFillOverride = Callable[
     [torch.Tensor, torch.Tensor, float, Optional[float]],
     Optional[torch.Tensor]]
@@ -256,7 +280,19 @@ _PADDING_FILL_OVERRIDE: Optional[_PaddingFillOverride] = None
 
 def set_padding_rows_fill_override(fn: Optional[_PaddingFillOverride]) -> None:
     """Install (or, with None, remove) the padding-row fill override used by
-    ``SpecWorkerBase._zero_padding_rows`` and ``_uniform_padding_probs``."""
+    ``SpecWorkerBase._zero_padding_rows`` and ``_uniform_padding_probs``.
+
+    Two optional attributes of ``fn`` (both False when absent):
+    ``logits_in_place``: ``_zero_padding_rows`` hands it the caller's logits
+    instead of a copy. The fill writes only the padding rows, which belong to
+    CUDA-graph padding requests whose results nobody reads, so every real row
+    stays the caller's; for models with no reader of the padding rows' logits
+    after the sampler.
+    ``padding_mask_memo``: within one spec-worker forward,
+    ``_padding_row_mask`` returns the mask it already built for the same
+    layout (the verify logits and the target probs share it). The mask is a
+    function of the step's slot ids, which the forward does not change.
+    """
     global _PADDING_FILL_OVERRIDE
     _PADDING_FILL_OVERRIDE = fn
 
@@ -1163,6 +1199,11 @@ class SpecMetadata:
     # the reason _sampling_params_signature is one: the graph views share the tensor.
     _logprob_state: list = field(default_factory=lambda: [None, None],
                                  repr=False)
+    # Padding-row masks built during one forward, by layout; a dict only while
+    # a padding fill that declares ``padding_mask_memo`` runs the forward.
+    _padding_mask_memo: Optional[dict] = field(default=None,
+                                               init=False,
+                                               repr=False)
     # Describe what the sampling-parameter buffers currently hold, so a step
     # that reproduces them can skip the refill. Two entries because the two
     # buffer groups depend on different things:
@@ -1895,6 +1936,37 @@ class SpecMetadata:
         """
         self.prepare_rejection_sampling_buffers()
 
+    # DEFER_SPEC_PREP: True on a metadata class whose per-step host prepare (populate_sampling_params_for_one_model,
+    # prepare(), write_padding_onehot_draft_probs) writes only state that the drafter and the sampler read, never the
+    # target model. The engine may then hand that work to defer_host_prepare on an eligible step, and the spec worker
+    # runs it when its forward starts: after the target layers are enqueued, so the host does it while the GPU runs them
+    # instead of before the first layer. The same calls run with the same arguments in the same order, only later on
+    # the host; their device copies stay on the forward stream ahead of every drafter and sampler kernel.
+    # Class attributes (no annotation), not dataclass fields.
+    defer_host_prepare_ok = False
+    _deferred_host_prepare = None
+
+    def defer_host_prepare(self, fn: Callable[[], None]) -> None:
+        """Hold ``fn`` (this step's spec host prepare) until run_deferred_host_prepare."""
+        self._deferred_host_prepare = fn
+
+    def run_deferred_host_prepare(self) -> bool:
+        """Run and clear the held host prepare, if any; returns whether one ran."""
+        fn = self._deferred_host_prepare
+        if fn is None:
+            return False
+        self._deferred_host_prepare = None
+        fn()
+        return True
+
+    def discard_deferred_host_prepare(self) -> None:
+        """Drop a held host prepare (its forward failed); the next step's prepare rebuilds the same state."""
+        self._deferred_host_prepare = None
+
+    @property
+    def has_deferred_host_prepare(self) -> bool:
+        return self._deferred_host_prepare is not None
+
     def create_cuda_graph_metadata(self, max_batch_size: int):
         """
         Creates metadata for CUDA graph execution.
@@ -2452,6 +2524,9 @@ class SpecWorkerBase(nn.Module, ABC):
     # Keep a block sampler's int32 tokens as int32 when no d2t map applies
     # (skips an int32 -> int64 -> int32 round trip); False keeps the widening.
     _block_tokens_keep_int32: bool = False
+    # The model's fused verify of a decode-only accept
+    # (install_fused_verify_override); None keeps the stock steps.
+    fused_verify_override: Optional[_FusedVerifyOverride] = None
 
     # Whether the worker's acceptance reads the target logits of a greedy or
     # temperature-only batch only through ``_sample_tokens_for_batch``, so
@@ -2672,9 +2747,22 @@ class SpecWorkerBase(nn.Module, ABC):
         # Read before the worker's passes, which may leave the field changed.
         num_contexts = (attn_metadata.num_contexts
                         if attn_metadata is not None else None)
+        if spec_metadata is not None:
+            # DEFER_SPEC_PREP: this step's spec host prepare, held by the engine
+            # until the target layers were enqueued.
+            run_deferred = getattr(spec_metadata, "run_deferred_host_prepare",
+                                   None)
+            if run_deferred is not None:
+                run_deferred()
+        memo = spec_metadata is not None and getattr(_PADDING_FILL_OVERRIDE,
+                                                     "padding_mask_memo", False)
+        if memo:
+            spec_metadata._padding_mask_memo = {}
         try:
             outputs = self._forward_impl(*args, **kwargs)
         finally:
+            if memo:
+                spec_metadata._padding_mask_memo = None
             self._ensure_spec_dec_state_restored(attn_metadata, spec_metadata)
         if (spec_metadata is not None and spec_metadata.sharded_target_logits
                 and isinstance(outputs, dict)):
@@ -3668,7 +3756,10 @@ class SpecWorkerBase(nn.Module, ABC):
         # The flashinfer chain computes in its input dtype. It draws a greedy
         # row at the sentinel temperature, so exactly tied logits are drawn at
         # random there; only the fused sampler (FULL) takes the exact argmax.
-        logits = logits.float()
+        # A target that kept its logits in BF16 (install_logits_keep) samples
+        # them as they are.
+        if not _logits_processor.LOGITS_KEEP_INSTALLED:
+            logits = logits.float()
         top_ks, top_ps = flashinfer_sampling.resolve_advanced_sampling_filters(
             advanced_sampling_mode, top_ks, top_ps)
         return flashinfer_sampling.sample_from_logits_op(logits,
@@ -3700,7 +3791,8 @@ class SpecWorkerBase(nn.Module, ABC):
                 seed=seed,
                 offset=offset,
                 greedy_threshold=GREEDY_TEMPERATURE_THRESHOLD)
-        logits = logits.float()
+        if not _logits_processor.LOGITS_KEEP_INSTALLED:
+            logits = logits.float()
         top_ks, top_ps = flashinfer_sampling.resolve_advanced_sampling_filters(
             advanced_sampling_mode, top_ks, top_ps)
         return flashinfer_sampling.sampling_batch_spec_dec_one_model_for_rejection(
@@ -3716,6 +3808,9 @@ class SpecWorkerBase(nn.Module, ABC):
         min_ps: Optional[torch.Tensor],
     ) -> torch.Tensor:
         if advanced_sampling_mode.is_fused:
+            if logits.dtype != torch.float32 and _logits_processor.LOGITS_KEEP_INSTALLED:
+                # Logits a target kept in BF16 (install_logits_keep): the fused op reads float32.
+                logits = logits.float()
             return fused_sampling.fused_compute_probs_from_logits(
                 logits,
                 temperatures,
@@ -3723,7 +3818,11 @@ class SpecWorkerBase(nn.Module, ABC):
                 top_ps,
                 min_ps,
                 greedy_threshold=GREEDY_TEMPERATURE_THRESHOLD)
-        logits = logits.float()
+        if not _logits_processor.LOGITS_KEEP_INSTALLED:
+            # Logits in the LM head's dtype (reads_lm_head_dtype_logits); a
+            # target that kept them in BF16 (install_logits_keep) hands them to
+            # its softmax as they are.
+            logits = logits.float()
         top_ks, top_ps = flashinfer_sampling.resolve_advanced_sampling_filters(
             advanced_sampling_mode, top_ks, top_ps)
         return flashinfer_sampling.compute_probs_from_logits(
@@ -3745,6 +3844,27 @@ class SpecWorkerBase(nn.Module, ABC):
         num_gens = batch_size - num_contexts
         if slot_ids is None or dummy_slot_row <= 0 or num_gens <= 0:
             return None
+        memo = getattr(spec_metadata, "_padding_mask_memo", None)
+        if memo is not None:
+            key = (slot_ids.data_ptr(), dummy_slot_row, num_rows, num_contexts,
+                   batch_size, rows_per_request, packed_verify)
+            if key not in memo:
+                memo[key] = SpecWorkerBase._build_padding_row_mask(
+                    spec_metadata, slot_ids, dummy_slot_row, num_rows,
+                    num_contexts, batch_size, rows_per_request, packed_verify)
+            return memo[key]
+        return SpecWorkerBase._build_padding_row_mask(spec_metadata, slot_ids,
+                                                      dummy_slot_row, num_rows,
+                                                      num_contexts, batch_size,
+                                                      rows_per_request,
+                                                      packed_verify)
+
+    @staticmethod
+    def _build_padding_row_mask(spec_metadata, slot_ids, dummy_slot_row,
+                                num_rows: int, num_contexts: int,
+                                batch_size: int, rows_per_request: int,
+                                packed_verify: bool) -> Optional[torch.Tensor]:
+        num_gens = batch_size - num_contexts
         is_padding = slot_ids[num_contexts:batch_size] == dummy_slot_row
         if packed_verify and spec_metadata.is_ragged_verify:
             lens = spec_metadata.verify_lens
@@ -3801,7 +3921,8 @@ class SpecWorkerBase(nn.Module, ABC):
             return logits
         if _PADDING_FILL_OVERRIDE is not None:
             filled = _PADDING_FILL_OVERRIDE(
-                logits.clone(), is_padding, 0.0,
+                logits if getattr(_PADDING_FILL_OVERRIDE, "logits_in_place",
+                                  False) else logits.clone(), is_padding, 0.0,
                 _PADDING_ONEHOT_LOGIT if _CHEAP_PADDING_ROWS else None)
             if filled is not None:
                 return filled
@@ -4090,6 +4211,12 @@ class SpecWorkerBase(nn.Module, ABC):
         if logits.dim() == 1:
             logits = logits.unsqueeze(0)
 
+        fused = self._fused_verify(logits, draft_tokens, draft_probs,
+                                   num_contexts, batch_size, spec_metadata,
+                                   draft_probs_slot_rows)
+        if fused is not None:
+            return fused
+
         # On a decode-only step with tail bookkeeping the acceptance kernel's
         # outputs are the whole result, so they are returned as they are (see
         # below) and the result buffers are allocated only if they cannot be.
@@ -4374,6 +4501,63 @@ class SpecWorkerBase(nn.Module, ABC):
                                    has_drafts=True)
         return accepted_tokens, num_accepted_tokens
 
+    def _fused_verify(self, logits, draft_tokens, draft_probs,
+                      num_contexts: int, batch_size: int, spec_metadata,
+                      draft_probs_slot_rows: Optional[tuple]):
+        """A decode-only rejection accept through the worker's fused verify
+        override (install_fused_verify_override), or None.
+
+        Taken only where the steps it replaces are the softmax, the
+        deterministic top-p renorm (no top-k), the padding requests' uniform
+        probs and the slot-indexed chain sampling: no context or ragged rows,
+        slot-indexed draft rows of the target vocabulary, token-level
+        verification, no draft-to-target vocabulary map. The forced-acceptance
+        steps then run as after the chain sampling.
+        """
+        fused_verify = self.fused_verify_override
+        if (fused_verify is None or num_contexts != 0 or batch_size <= 0
+                or draft_probs is not None or draft_probs_slot_rows is None
+                or spec_metadata.is_ragged_verify or self._d2t is not None
+                or spec_metadata.rejection_sample_method == "block"
+                or _watermark_active(spec_metadata)
+                or spec_metadata.advanced_sampling_mode.is_fused
+                or not flashinfer_sampling.TOP_P_RENORM_DETERMINISTIC):
+            return None
+        runtime_draft_len = draft_tokens.shape[1]
+        num_rows = batch_size * (runtime_draft_len + 1)
+        buf, slot_ids, slot_draft_len, slot_vocab = draft_probs_slot_rows
+        if (logits.dim() != 2 or logits.shape[0] != num_rows
+                or slot_vocab != logits.shape[-1]
+                or slot_draft_len != runtime_draft_len
+                or slot_ids.shape[0] != batch_size):
+            return None
+        top_ks, top_ps = flashinfer_sampling.resolve_advanced_sampling_filters(
+            spec_metadata.advanced_sampling_mode,
+            spec_metadata.top_ks[:num_rows], spec_metadata.top_ps[:num_rows])
+        if top_ks is not None or top_ps is None:
+            return None
+        dummy_slot_row = getattr(spec_metadata, "dummy_slot_row", 0)
+        if dummy_slot_row > 0 and not _CHEAP_PADDING_ROWS:
+            return None
+        seed, offset = self._rng_state_per_request(
+            spec_metadata, 0, batch_size, slot=spec_metadata.rng_accept_slot)
+        draft_token_ids = draft_tokens.to(torch.int32).contiguous()
+        out = fused_verify(logits, spec_metadata.temperatures[:num_rows],
+                           top_ps, draft_token_ids, buf, slot_ids,
+                           dummy_slot_row if dummy_slot_row > 0 else -1, seed,
+                           offset)
+        if out is None:
+            return None
+        accepted_tokens, num_accepted_tokens = out
+        if self.force_num_accepted_tokens != 0.0:
+            accepted_tokens[:, 1:runtime_draft_len + 1].copy_(draft_token_ids)
+        num_accepted_tokens = self._apply_force_accepted_tokens(
+            num_accepted_tokens,
+            num_contexts,
+            runtime_draft_len,
+            spec_metadata=spec_metadata)
+        return accepted_tokens, num_accepted_tokens
+
     @staticmethod
     def _tail_bookkeep_takes_outputs(gen_accepted, gen_num_accepted,
                                      batch_size: int, runtime_draft_len: int,
@@ -4388,8 +4572,9 @@ class SpecWorkerBase(nn.Module, ABC):
         outputs = ((gen_accepted, (batch_size, runtime_draft_len + 1)),
                    (gen_num_accepted, (batch_size, )))
         for t, shape in outputs:
-            if (t.dtype != torch.int or tuple(t.shape) != shape
-                    or not t.is_contiguous() or t.device != device):
+            if (not isinstance(t, torch.Tensor) or t.dtype != torch.int
+                    or tuple(t.shape) != shape or not t.is_contiguous()
+                    or t.device != device):
                 return False
         return True
 

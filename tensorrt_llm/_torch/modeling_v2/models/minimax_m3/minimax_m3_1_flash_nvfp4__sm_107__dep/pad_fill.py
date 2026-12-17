@@ -13,10 +13,15 @@ ones. The fill is the family CUDA C++ op ``mv2_minimax_m3::minimax_m31_fill_padd
 (``minimax_m3/ops/row_ops``): up to 2048 rows of whole 16-byte vectors take one CTA wave that lists the padded rows
 from the mask, so the launch does not scale with the real rows; other rows take a per-row grid.
 
+The fill declares two capabilities to a sampler that reads them (``logits_in_place``, ``padding_mask_memo``; a
+sampler without them ignores them): the logits fill may run on the caller's logits instead of a full copy (a 32 MB
+device copy per verify step at 80 rows of 200,064 BF16; only padding rows are written and their logits have no reader
+after the sampler), and within one spec-worker forward the padding mask of a layout may be built once (the verify
+logits fill and the target probs fill share it). Every real row, sampled token and stored proposal is the stock one.
+
 Contract: a contiguous 2-D float32 / bfloat16 / float16 CUDA ``rows`` and a contiguous bool ``is_padding`` with one
 entry per row on the same device, on a build that carries the op. Anything else returns None, and the stock fills
-(``masked_fill`` and the column-0 write) run. Kill switch:
-``TRTLLM_M31_DISABLE_DEP_PAD_FILL=1`` installs no override. Read at import.
+(``masked_fill`` and the column-0 write) run.
 """
 
 from __future__ import annotations
@@ -28,9 +33,6 @@ import torch
 from tensorrt_llm.logger import logger
 
 from ..ops import row_ops
-from .m31_switches import m31_disabled
-
-DEP_PAD_FILL = not m31_disabled("DEP_PAD_FILL")
 
 _DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 
@@ -65,14 +67,18 @@ def pad_rows_fill(
     return rows
 
 
+# Read by the sampler through the override (``speculative/interface.set_padding_rows_fill_override``).
+pad_rows_fill.logits_in_place = True
+pad_rows_fill.padding_mask_memo = True
+
+
 def engagement() -> str:
     """The log line's state: what the override does in this process."""
-    if not DEP_PAD_FILL:
-        return "off (TRTLLM_M31_DISABLE_DEP_PAD_FILL=1); stock full-vocab masked fills"
     if row_ops.fill_padding_rows_op() is None:
         return "engaged, but mv2_minimax_m3::minimax_m31_fill_padding_rows is not built; stock full-vocab masked fills"
     return (
-        "engaged (CUDA-graph padding rows filled in place; the real rows are not read or written)"
+        "engaged (CUDA-graph padding rows filled in place; the real rows are not read or written; logits in "
+        "place, one padding mask per layout and forward)"
     )
 
 

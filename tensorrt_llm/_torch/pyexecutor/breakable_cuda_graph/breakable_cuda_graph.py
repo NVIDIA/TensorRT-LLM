@@ -225,11 +225,16 @@ class _GraphedBreak:
 
 def eager_on_graph(
     inner: Optional[Callable] = None,
+    replay_impl: Optional[Callable] = None,
     *,
     graph_key: Optional[Callable[..., Optional[Hashable]]] = None,
     graph_body: Optional[Callable] = None,
 ) -> Callable:
     """Run a callable eagerly between captured CUDA graph segments.
+
+    ``replay_impl``, when given, is what a replay calls in place of ``inner``: a function computing exactly what
+    ``inner`` computes on the same arguments (e.g. the Python body of a custom op ``inner`` dispatches to), so the
+    replay skips ``inner``'s call overhead. Capture always calls ``inner``.
 
     With ``graph_key``, the break can replay as CUDA graphs instead. Called with
     the break's arguments at each replay, ``graph_key`` returns a key naming
@@ -239,7 +244,10 @@ def eager_on_graph(
     replays run ``inner`` for a key without one.
     """
     if inner is None:
-        return functools.partial(eager_on_graph, graph_key=graph_key, graph_body=graph_body)
+        return functools.partial(
+            eager_on_graph, replay_impl=replay_impl, graph_key=graph_key, graph_body=graph_body
+        )
+    replay_call = inner if replay_impl is None else replay_impl
 
     @functools.wraps(inner)
     def wrapper(*args, **kwargs):
@@ -260,7 +268,7 @@ def eager_on_graph(
         captured_kwargs = {key: make_weak_ref(value) for key, value in kwargs.items()}
         captured_output = output
 
-        def replay_fn(fn: Callable = inner) -> Any:
+        def replay_fn(fn: Callable = replay_call) -> Any:
             new_output = fn(*captured_args, **captured_kwargs)
             return _copy_output(captured_output, new_output)
 

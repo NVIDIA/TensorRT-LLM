@@ -147,6 +147,7 @@ from ..config_utils import (
 from ..connectors.kv_cache_connector import KvCacheConnectorManager
 from ..conversation_activity import request_conversation_key
 from ..disagg_gen_prefetch import disagg_gen_prefetch_leases
+from ..event_pool import pooled_event
 from ..kv_cache_events import StreamingKVCacheEventManager, validate_streaming_support
 from ..kv_cache_stats import (
     KVCacheV2IterationStatsReport,
@@ -7231,7 +7232,7 @@ class KVCacheManagerV2(BaseResourceManager):
         ]
         if not adopted:
             return
-        ready = torch.cuda.Event()
+        ready = pooled_event()
         ready.record(self._allocation_stream)
         for request_id in adopted:
             self._on_allocation_stream.discard(request_id)
@@ -9457,7 +9458,7 @@ class KVCacheManagerV2(BaseResourceManager):
         # RDMA cannot observe cache-stream ordering. Capture readiness here so
         # receive publication waits for admission's copies and recycled-slot
         # dependencies without waiting for later execution-stream work.
-        ready = torch.cuda.Event()
+        ready = pooled_event()
         ready.record(self._stream)
         self._disagg_receive_ready[req.py_request_id] = ready
         return True
@@ -10433,8 +10434,9 @@ class KVCacheManagerV2(BaseResourceManager):
         (a fresh one has no page at all) hands that write a table entry with no
         page behind it (``BAD_PAGE_INDEX`` on the python V2 backend, another
         request's block 0 on the cpp one). There is no per-request way to skip
-        drafting, so the failure stays explicit. The message carries the pool
-        diagnostic.
+        drafting, so the failure stays explicit; the pool funding
+        (``KvCacheCreator._standalone_draft_pool_cost``) is what keeps it
+        from happening. The message carries the pool diagnostic.
         """
         return RuntimeError(
             f"Draft KV cache {phase} resize failed for request {req.py_request_id}: "

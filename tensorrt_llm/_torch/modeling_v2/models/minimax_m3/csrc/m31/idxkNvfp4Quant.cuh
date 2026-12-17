@@ -73,8 +73,11 @@ __device__ __forceinline__ void idxkNvfp4RoundToBf16(float const (&in)[4], float
 
 // Called by a whole warp for one token: lane l holds elements [4l, 4l + 4) of group l / 4 in x (values exactly
 // representable in bf16). Writes the token's 32 E2M1 bytes (one u16 per lane, the warp's 64 contiguous bytes) and its
-// 8 scale bytes (lanes l % 4 == 0) into the page at pageBase (16-byte aligned), token t of the page.
-__device__ __forceinline__ void idxkNvfp4QuantStore(float const (&x)[4], int lane, uint8_t* pageBase, int t)
+// 8 scale bytes (lanes l % 4 == 0) into the page at pageBase (16-byte aligned), token t of the page. lane names the
+// element position, not the physical lane: a caller whose warp holds several tokens passes the shuffle mask of the
+// physical lanes that hold this token's 4-lane groups (shflMask), the default being the whole warp.
+__device__ __forceinline__ void idxkNvfp4QuantStore(
+    float const (&x)[4], int lane, uint8_t* pageBase, int t, unsigned shflMask = 0xffffffffu)
 {
     float amax = 0.f;
 #pragma unroll
@@ -83,8 +86,8 @@ __device__ __forceinline__ void idxkNvfp4QuantStore(float const (&x)[4], int lan
         amax = fmaxf(amax, fabsf(x[i]));
     }
     // Group max over the 4 lanes of the 16-element group.
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(shflMask, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(shflMask, amax, 2));
     constexpr float kRcp6 = 0x1.555556p-3f; // RN(1 / 6)
     __nv_fp8_e4m3 const sf(fmaxf(__fmul_rn(amax, kRcp6), 0x1p-9f));
     float const sfRcp = idxkNvfp4RcpApproxFtz(float(sf));

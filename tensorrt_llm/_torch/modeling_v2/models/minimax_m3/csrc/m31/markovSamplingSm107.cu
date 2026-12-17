@@ -44,6 +44,7 @@
 #include "minimax_m3/csrc/m31/markovSamplingSm107.h"
 #include "tensorrt_llm/modeling_v2/common/namespace.h"
 
+#include <cstdlib>
 #include <cuda_bf16.h>
 #include <math.h>
 
@@ -320,32 +321,137 @@ __device__ __forceinline__ void proposalChunk(int64_t row, int64_t posIdx, int64
     int64_t probsSlotStride, int64_t probsPosStride, int64_t vocab, int64_t numChunks, bool vecPath, float* maxS,
     float* sumS);
 
-//! The draw of position `pos`: grid (numGens, numChunks), 128 threads. Mirrors _draw_kernel. v2: the four quarters'
-//! block reductions are batched (one shared-memory round for the argmaxes and maxes, one for the sums; each value
-//! keeps its v1 / Triton reduction order), and with vecPath the 4 lanes of a thread move as one 16-byte (fp32) or
-//! 8-byte (bf16) access.
-template <typename TLogit, typename TBias>
-__global__ void __launch_bounds__(kThreads) drawKernel(TLogit const* __restrict__ logits, float* __restrict__ biased,
-    TBias const* __restrict__ bias, float const* __restrict__ temps, int64_t const* __restrict__ seeds,
-    int64_t const* __restrict__ offsets, int64_t const* __restrict__ slots, float* __restrict__ keyOut,
-    int32_t* __restrict__ indexOut, float* __restrict__ maxOut, float* __restrict__ sumOut, int64_t pos, int64_t numPos,
-    int64_t offsetStep, int64_t paddingSlot, int64_t vocab, int64_t numChunks, bool vecPath,
-    int32_t* __restrict__ arrivals, int32_t* __restrict__ tokensOut, TBias const* __restrict__ w1, int64_t w1Stride,
-    TBias* __restrict__ emb, int64_t rank, bool pdl, float* __restrict__ probs, int64_t probsSlotStride,
-    int64_t probsPosStride, bool propVec)
+//! DRAW_WIDE: drawKernel with its four 512-lane quarters on four 128-thread groups of one 512-thread CTA (group j =
+//! quarter j, its thread t = drawKernel's thread t) instead of one 128-thread loop over the quarters. Every value keeps
+//! drawKernel's arithmetic and order: the same Philox calls (each group computes thread t's four and takes word j),
+//! the per-quarter block reductions into the same [quarter][warp] shared arrays, then the cross-quarter chains (argmax
+//! with the earlier quarter winning ties, running max, running sum) in quarter order, which every group recomputes from
+//! the shared arrays; the fused pick runs on group 0 only, under a 128-thread named barrier. Bit for bit drawKernel's
+//! outputs (keys, indices, statistics, biased, tokens, emb); 4x the warps per chunk for the latency-bound Gumbel chain.
+constexpr int kWideThreads = 4 * kThreads;
+constexpr int kPickBarrier = 1;
+
+__device__ __forceinline__ void groupBarrier()
 {
-    __shared__ float keyS[4][4], maxS[4][4], sumS[4][4];
-    __shared__ float pMaxS[4], pSumS[4];
-    __shared__ bool isLast;
-    pdlWait(pdl);
-    // v4 fused proposal (probs != nullptr): this chunk CTA also writes q of position pos - 1 (its statistics are
-    // final).
-    if (probs != nullptr && pos > 0)
-        proposalChunk(blockIdx.x, pos - 1, static_cast<int64_t>(blockIdx.x) * numPos + pos - 1, blockIdx.y, biased,
-            temps, maxOut, sumOut, slots, probs, probsSlotStride, probsPosStride, vocab, numChunks, propVec, pMaxS,
-            pSumS);
-    __shared__ int idxS[4][4];
+    asm volatile("bar.sync %0, %1;" ::"n"(kPickBarrier), "n"(kThreads) : "memory");
+}
+
+//! blockArgmaxFresh for the first 128 threads only (named barrier instead of __syncthreads).
+__device__ __forceinline__ void groupArgmaxFresh(float& key, int& idx, float* fsm, int* ism)
+{
     int const lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+#pragma unroll
+    for (int m = 16; m >= 1; m >>= 1)
+    {
+        float const k2 = __shfl_xor_sync(0xFFFFFFFFu, key, m);
+        int const i2 = __shfl_xor_sync(0xFFFFFFFFu, idx, m);
+        if (k2 > key || (k2 == key && i2 < idx))
+        {
+            key = k2;
+            idx = i2;
+        }
+    }
+    if (lane == 0)
+    {
+        fsm[warp] = key;
+        ism[warp] = idx;
+    }
+    groupBarrier();
+    key = fsm[0];
+    idx = ism[0];
+#pragma unroll
+    for (int w = 1; w < 4; ++w)
+        if (fsm[w] > key || (fsm[w] == key && ism[w] < idx))
+        {
+            key = fsm[w];
+            idx = ism[w];
+        }
+}
+
+//! A chunk winner as one 64-bit word whose unsigned order is the pick's order: the key's total order in the high half
+//! (-0 folded onto +0, as the float compare ties them) and 0x7FFFFFFF - index in the low half, so the larger word has
+//! the larger key and, on equal keys, the lower index. Keys are finite or +-inf here (never NaN), indices in [0, 2^31).
+__device__ __forceinline__ unsigned long long packWinner(float key, int idx)
+{
+    uint32_t const u = __float_as_uint(key == 0.0f ? 0.0f : key);
+    uint32_t const ordered = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+    return (static_cast<unsigned long long>(ordered) << 32) | (0x7FFFFFFFu - static_cast<uint32_t>(idx));
+}
+
+__device__ __forceinline__ int unpackWinnerIndex(unsigned long long w)
+{
+    return static_cast<int>(0x7FFFFFFFu - static_cast<uint32_t>(w & 0xFFFFFFFFull));
+}
+
+//! Pull a w1 row into L2 (the fused pick's gather of the winning row then hits L2).
+template <typename TW>
+__device__ __forceinline__ void prefetchRowL2(TW const* row, int64_t rank)
+{
+    char const* p = reinterpret_cast<char const*>(row);
+    int64_t const bytes = rank * static_cast<int64_t>(sizeof(TW));
+    for (int64_t b = 0; b < bytes; b += 128)
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(p + b));
+}
+
+//! The fast draw's arrival: a CTA counts itself in after publishing its winner; the row's last CTA takes the winner
+//! word. DRAW_PICK_RELACQ (relAcq): one atom.add.acq_rel and one atom.exch.acquire carry the ordering; otherwise
+//! __threadfence() before each of the two atomics. The same operations on the same words, so the same token.
+__device__ __forceinline__ bool drawArrive(
+    int32_t* arrival, int64_t numChunks, unsigned long long* packedRow, bool relAcq, int& winner)
+{
+    bool last;
+    if (relAcq)
+    {
+        int old;
+        asm volatile("atom.add.acq_rel.gpu.s32 %0, [%1], 1;" : "=r"(old) : "l"(arrival) : "memory");
+        last = old == static_cast<int32_t>(numChunks) - 1;
+        if (last)
+        {
+            unsigned long long w;
+            asm volatile("atom.exch.acquire.gpu.b64 %0, [%1], 0;" : "=l"(w) : "l"(packedRow) : "memory");
+            winner = unpackWinnerIndex(w);
+        }
+        return last;
+    }
+    __threadfence();
+    last = atomicAdd(arrival, 1) == static_cast<int32_t>(numChunks) - 1;
+    if (last)
+    {
+        __threadfence();
+        winner = unpackWinnerIndex(atomicExch(packedRow, 0ull));
+    }
+    return last;
+}
+
+//! kSharePhilox (DRAW_PHILOX_SHARE): group j computes Philox call e = j only and the CTA swaps the words through
+//! shared memory, so each call runs once per CTA instead of once per group (drawKernel's calls and words, bit for
+//! bit); the logits / bias loads and the biased store are issued before the swap's barrier.
+//! kFast (DRAW_PACKED_PICK, needs kSharePhilox and the fused pick): the same values in another order. (1) Everything
+//! that does not read the bias (the Philox words, the Gumbel terms log(-log1p(-u)), the base logits) runs before
+//! griddepcontrol.wait, so a PDL launch overlaps it with the bias GEMM's tail. (2) The fused pick takes the row's
+//! winner from one 64-bit word per row (packWinner): every chunk CTA atomicMax-es its winner into packed[row] before
+//! its arrival and pulls its winner's w1 row into L2; the row's last chunk CTA reads and clears the word with one
+//! atomicExch (no key scan, no index load). packed[row] is zero on entry and zero again after the draw.
+template <typename TLogit, typename TBias, bool kSharePhilox, bool kFast = false>
+__global__ void __launch_bounds__(kWideThreads)
+    drawWideKernel(TLogit const* __restrict__ logits, float* __restrict__ biased, TBias const* __restrict__ bias,
+        float const* __restrict__ temps, int64_t const* __restrict__ seeds, int64_t const* __restrict__ offsets,
+        int64_t const* __restrict__ slots, float* __restrict__ keyOut, int32_t* __restrict__ indexOut,
+        float* __restrict__ maxOut, float* __restrict__ sumOut, int64_t pos, int64_t numPos, int64_t offsetStep,
+        int64_t paddingSlot, int64_t vocab, int64_t numChunks, bool vecPath, int32_t* __restrict__ arrivals,
+        int32_t* __restrict__ tokensOut, TBias const* __restrict__ w1, int64_t w1Stride, TBias* __restrict__ emb,
+        int64_t rank, bool pdl, unsigned long long* __restrict__ packed = nullptr, bool relAcq = false)
+{
+    static_assert(!kFast || kSharePhilox, "the fast draw shares the Philox calls");
+    __shared__ float keyS[4][4], maxS[4][4], sumS[4][4];
+    __shared__ int idxS[4][4];
+    __shared__ bool isLast;
+    __shared__ int winnerS;
+    if constexpr (!kFast)
+        pdlWait(pdl);
+    int const tid = threadIdx.x & (kThreads - 1);
+    int const j = threadIdx.x / kThreads;
+    int const lane = threadIdx.x & 31, warp = tid >> 5;
     int64_t const row = blockIdx.x;
     int64_t const chunk = blockIdx.y;
     float const invT = divFull(1.0f, temps[row]);
@@ -354,20 +460,96 @@ __global__ void __launch_bounds__(kThreads) drawKernel(TLogit const* __restrict_
     uint64_t const seed = static_cast<uint64_t>(seeds[row]);
     uint32_t const offLo = static_cast<uint32_t>(offset & 0xFFFFFFFFll);
     uint32_t const offHi = static_cast<uint32_t>((offset >> 32) & 0xFFFFFFFFll);
-    // Thread t holds lanes 4t .. 4t + 3 of each 512-lane quarter.
-    uint32_t bits[4][4]; // [lane e][quarter j]
+    uint32_t bitsJ[4];
+    __shared__ uint32_t philoxS[kSharePhilox ? 4 : 1][4][kSharePhilox ? kThreads : 1];
+    if constexpr (kSharePhilox)
+    {
+        uint32_t w[4];
+        philox(seed, static_cast<uint32_t>(chunk * kQuarter + 4 * tid + j), kTag, offLo, offHi, w);
 #pragma unroll
-    for (int e = 0; e < 4; ++e)
-        philox(seed, static_cast<uint32_t>(chunk * kQuarter + 4 * threadIdx.x + e), kTag, offLo, offHi, bits[e]);
+        for (int q = 0; q < 4; ++q)
+            philoxS[j][q][tid] = w[q];
+    }
+    else
+    {
+#pragma unroll
+        for (int e = 0; e < 4; ++e)
+        {
+            uint32_t w[4];
+            philox(seed, static_cast<uint32_t>(chunk * kQuarter + 4 * tid + e), kTag, offLo, offHi, w);
+            bitsJ[e] = j == 0 ? w[0] : (j == 1 ? w[1] : (j == 2 ? w[2] : w[3]));
+        }
+    }
     int64_t const rowStart = (row * numPos + pos) * vocab;
     TBias const* biasRow = bias + row * vocab;
-    float scaled[4][4];
-    float qKey[4], qMax[4];
-    int qIdx[4];
-#pragma unroll
-    for (int j = 0; j < 4; ++j)
+    float scaled[4];
+    float qKey, qMax;
+    int qIdx;
+    if constexpr (kFast)
     {
-        int64_t const c0 = chunk * kBlock + j * kQuarter + 4 * threadIdx.x;
+        // Before the wait: the Gumbel terms and the base logits (nothing here reads the bias).
+        int64_t const c0 = chunk * kBlock + j * kQuarter + 4 * tid;
+        bool const vec4 = vecPath && c0 + 3 < vocab;
+        float base[4], gum[4];
+        if (vec4)
+            load4(logits + rowStart + c0, base);
+        else
+#pragma unroll
+            for (int e = 0; e < 4; ++e)
+                base[e] = c0 + e < vocab ? ldf(logits + rowStart + c0 + e) : 0.0f;
+        __syncthreads();
+#pragma unroll
+        for (int e = 0; e < 4; ++e)
+        {
+            float const u = fminf(
+                __fmul_rn(__fadd_rn(__uint2float_rn(philoxS[e][j][tid]), 0.5f), 2.3283064365386963e-10f), 0.99999994f);
+            gum[e] = logf(-log1pf(-u));
+        }
+        pdlWait(pdl);
+        float lg[4];
+        if (vec4)
+        {
+            float bv[4];
+            load4(biasRow + c0, bv);
+#pragma unroll
+            for (int e = 0; e < 4; ++e)
+                lg[e] = __fadd_rn(isPadding ? 0.0f : base[e], bv[e]);
+            *reinterpret_cast<float4*>(biased + rowStart + c0) = make_float4(lg[0], lg[1], lg[2], lg[3]);
+        }
+        else
+        {
+#pragma unroll
+            for (int e = 0; e < 4; ++e)
+            {
+                bool const mask = c0 + e < vocab;
+                lg[e] = __fadd_rn(isPadding ? 0.0f : base[e], mask ? ldf(biasRow + c0 + e) : 0.0f);
+                if (mask)
+                    biased[rowStart + c0 + e] = lg[e];
+            }
+        }
+        float laneKey = -INFINITY, laneMax = -INFINITY;
+        int laneIdx = 0x7FFFFFFF;
+#pragma unroll
+        for (int e = 0; e < 4; ++e)
+        {
+            int64_t const col = c0 + e;
+            bool const mask = col < vocab;
+            scaled[e] = mask ? mulRnFtz(lg[e], invT) : -INFINITY;
+            float const key = __fsub_rn(scaled[e], gum[e]);
+            if (key > laneKey || (key == laneKey && static_cast<int>(col) < laneIdx))
+            {
+                laneKey = key;
+                laneIdx = static_cast<int>(col);
+            }
+            laneMax = fmaxf(laneMax, scaled[e]);
+        }
+        qKey = laneKey;
+        qIdx = laneIdx;
+        qMax = laneMax;
+    }
+    else
+    {
+        int64_t const c0 = chunk * kBlock + j * kQuarter + 4 * tid;
         float base[4], bv[4], lg[4];
         if (vecPath && c0 + 3 < vocab)
         {
@@ -392,6 +574,13 @@ __global__ void __launch_bounds__(kThreads) drawKernel(TLogit const* __restrict_
                     biased[rowStart + c0 + e] = lg[e];
             }
         }
+        if constexpr (kSharePhilox)
+        {
+            __syncthreads();
+#pragma unroll
+            for (int e = 0; e < 4; ++e)
+                bitsJ[e] = philoxS[e][j][tid];
+        }
         float laneKey = -INFINITY, laneMax = -INFINITY;
         int laneIdx = 0x7FFFFFFF;
 #pragma unroll
@@ -399,99 +588,92 @@ __global__ void __launch_bounds__(kThreads) drawKernel(TLogit const* __restrict_
         {
             int64_t const col = c0 + e;
             bool const mask = col < vocab;
-            scaled[j][e] = mask ? mulRnFtz(lg[e], invT) : -INFINITY;
+            scaled[e] = mask ? mulRnFtz(lg[e], invT) : -INFINITY;
             float const u
-                = fminf(__fmul_rn(__fadd_rn(__uint2float_rn(bits[e][j]), 0.5f), 2.3283064365386963e-10f), 0.99999994f);
-            float const key = __fsub_rn(scaled[j][e], logf(-log1pf(-u)));
+                = fminf(__fmul_rn(__fadd_rn(__uint2float_rn(bitsJ[e]), 0.5f), 2.3283064365386963e-10f), 0.99999994f);
+            float const key = __fsub_rn(scaled[e], logf(-log1pf(-u)));
             if (key > laneKey || (key == laneKey && static_cast<int>(col) < laneIdx))
             {
                 laneKey = key;
                 laneIdx = static_cast<int>(col);
             }
-            laneMax = fmaxf(laneMax, scaled[j][e]);
+            laneMax = fmaxf(laneMax, scaled[e]);
         }
-        qKey[j] = laneKey;
-        qIdx[j] = laneIdx;
-        qMax[j] = laneMax;
+        qKey = laneKey;
+        qIdx = laneIdx;
+        qMax = laneMax;
     }
-    // Round 1: the 4 quarters' (key, index) argmaxes and maxes, each in blockArgmax / blockMax order.
 #pragma unroll
     for (int m = 16; m >= 1; m >>= 1)
     {
-#pragma unroll
-        for (int j = 0; j < 4; ++j)
+        float const k2 = __shfl_xor_sync(0xFFFFFFFFu, qKey, m);
+        int const i2 = __shfl_xor_sync(0xFFFFFFFFu, qIdx, m);
+        if (k2 > qKey || (k2 == qKey && i2 < qIdx))
         {
-            float const k2 = __shfl_xor_sync(0xFFFFFFFFu, qKey[j], m);
-            int const i2 = __shfl_xor_sync(0xFFFFFFFFu, qIdx[j], m);
-            if (k2 > qKey[j] || (k2 == qKey[j] && i2 < qIdx[j]))
-            {
-                qKey[j] = k2;
-                qIdx[j] = i2;
-            }
-            qMax[j] = fmaxf(qMax[j], __shfl_xor_sync(0xFFFFFFFFu, qMax[j], m));
+            qKey = k2;
+            qIdx = i2;
         }
+        qMax = fmaxf(qMax, __shfl_xor_sync(0xFFFFFFFFu, qMax, m));
     }
     if (lane == 0)
     {
-#pragma unroll
-        for (int j = 0; j < 4; ++j)
-        {
-            keyS[j][warp] = qKey[j];
-            idxS[j][warp] = qIdx[j];
-            maxS[j][warp] = qMax[j];
-        }
+        keyS[j][warp] = qKey;
+        idxS[j][warp] = qIdx;
+        maxS[j][warp] = qMax;
     }
     __syncthreads();
+    // The cross-quarter chains in quarter order (drawKernel's loop), recomputed by every group.
     float bestKey = -INFINITY;
     int bestIndex = 0;
     float runMax = -INFINITY;
-    float prevMax[4], newMax[4], local[4];
+    float prevMax[4], newMax[4];
 #pragma unroll
-    for (int j = 0; j < 4; ++j)
+    for (int jj = 0; jj < 4; ++jj)
     {
-        float k = keyS[j][0];
-        int i = idxS[j][0];
+        float k = keyS[jj][0];
+        int i = idxS[jj][0];
 #pragma unroll
         for (int w = 1; w < 4; ++w)
-            if (keyS[j][w] > k || (keyS[j][w] == k && idxS[j][w] < i))
+            if (keyS[jj][w] > k || (keyS[jj][w] == k && idxS[jj][w] < i))
             {
-                k = keyS[j][w];
-                i = idxS[j][w];
+                k = keyS[jj][w];
+                i = idxS[jj][w];
             }
         if (k > bestKey)
             bestIndex = i;
         bestKey = fmaxf(bestKey, k);
-        float mw = maxS[j][lane & 3];
+        float mw = maxS[jj][lane & 3];
         mw = fmaxf(mw, __shfl_xor_sync(0xFFFFFFFFu, mw, 2));
         mw = fmaxf(mw, __shfl_xor_sync(0xFFFFFFFFu, mw, 1));
-        prevMax[j] = runMax;
-        newMax[j] = fmaxf(runMax, mw);
-        runMax = newMax[j];
-        float ex[4];
-#pragma unroll
-        for (int e = 0; e < 4; ++e)
-            ex[e] = tritonExp(__fsub_rn(scaled[j][e], newMax[j]));
-        local[j] = __fadd_rn(__fadd_rn(ex[0], ex[2]), __fadd_rn(ex[1], ex[3]));
+        prevMax[jj] = runMax;
+        newMax[jj] = fmaxf(runMax, mw);
+        runMax = newMax[jj];
     }
-    // Round 2: the 4 quarters' sums, each in blockSum order.
+    float const nmj = j == 0 ? newMax[0] : (j == 1 ? newMax[1] : (j == 2 ? newMax[2] : newMax[3]));
+    float ex[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e)
+        ex[e] = tritonExp(__fsub_rn(scaled[e], nmj));
+    float local = __fadd_rn(__fadd_rn(ex[0], ex[2]), __fadd_rn(ex[1], ex[3]));
 #pragma unroll
     for (int m = 16; m >= 1; m >>= 1)
-#pragma unroll
-        for (int j = 0; j < 4; ++j)
-            local[j] = __fadd_rn(local[j], __shfl_xor_sync(0xFFFFFFFFu, local[j], m));
+        local = __fadd_rn(local, __shfl_xor_sync(0xFFFFFFFFu, local, m));
     if (lane == 0)
-#pragma unroll
-        for (int j = 0; j < 4; ++j)
-            sumS[j][warp] = local[j];
+        sumS[j][warp] = local;
     __syncthreads();
+    if (threadIdx.x >= kThreads)
+    {
+        pdlTrigger(pdl);
+        return;
+    }
     float runSum = 0.0f;
 #pragma unroll
-    for (int j = 0; j < 4; ++j)
+    for (int jj = 0; jj < 4; ++jj)
     {
-        float w = sumS[j][lane & 3];
+        float w = sumS[jj][lane & 3];
         w = __fadd_rn(w, __shfl_xor_sync(0xFFFFFFFFu, w, 2));
         w = __fadd_rn(w, __shfl_xor_sync(0xFFFFFFFFu, w, 1));
-        runSum = __fmaf_rn(tritonExp(__fsub_rn(prevMax[j], newMax[j])), runSum, w);
+        runSum = __fmaf_rn(tritonExp(__fsub_rn(prevMax[jj], newMax[jj])), runSum, w);
     }
     if (threadIdx.x == 0)
     {
@@ -506,27 +688,53 @@ __global__ void __launch_bounds__(kThreads) drawKernel(TLogit const* __restrict_
         pdlTrigger(pdl);
         return;
     }
-    // v3 fused pick (arrivals != nullptr): the row's last-arriving chunk CTA runs pickKernel's fromDraw body, so the
-    // block needs no pick launch per position. arrivals[row] is zero on entry and is reset by that CTA.
-    if (threadIdx.x == 0)
+    if constexpr (kFast)
+    {
+        if (threadIdx.x == 0)
+        {
+            atomicMax(packed + row, packWinner(bestKey, bestIndex));
+            prefetchRowL2(w1 + static_cast<int64_t>(bestIndex) * w1Stride, rank);
+            int winner = 0;
+            bool const last = drawArrive(arrivals + row, numChunks, packed + row, relAcq, winner);
+            if (last)
+                winnerS = winner;
+            isLast = last;
+        }
+        groupBarrier();
+        if (!isLast)
+        {
+            pdlTrigger(pdl);
+            return;
+        }
+    }
+    else
+    {
+        if (threadIdx.x == 0)
+        {
+            __threadfence();
+            isLast = atomicAdd(arrivals + row, 1) == static_cast<int32_t>(numChunks) - 1;
+        }
+        groupBarrier();
+        if (!isLast)
+        {
+            pdlTrigger(pdl);
+            return;
+        }
+    }
+    int64_t token;
+    if constexpr (kFast)
+        token = winnerS;
+    else
     {
         __threadfence();
-        isLast = atomicAdd(arrivals + row, 1) == static_cast<int32_t>(numChunks) - 1;
+        __shared__ float fsm[4];
+        __shared__ int ism[4];
+        float key;
+        int idx;
+        threadChunkArgmax<true>(keyOut + row * numChunks, numChunks, key, idx);
+        groupArgmaxFresh(key, idx, fsm, ism);
+        token = __ldcg(indexOut + row * numChunks + idx);
     }
-    __syncthreads();
-    if (!isLast)
-    {
-        pdlTrigger(pdl);
-        return;
-    }
-    __threadfence();
-    __shared__ float fsm[4];
-    __shared__ int ism[4];
-    float key;
-    int idx;
-    threadChunkArgmax<true>(keyOut + row * numChunks, numChunks, key, idx);
-    blockArgmaxFresh(key, idx, fsm, ism);
-    int64_t const token = __ldcg(indexOut + row * numChunks + idx);
     if (threadIdx.x == 0)
     {
         tokensOut[row * numPos + pos] = static_cast<int32_t>(token);
@@ -786,11 +994,22 @@ template <typename TLogit, typename TBias>
 cudaError_t draw(MarkovDrawArgs const& a, bool vec, cudaStream_t stream)
 {
     dim3 const grid(static_cast<unsigned>(a.numGens), static_cast<unsigned>(a.numChunks));
-    return launch(drawKernel<TLogit, TBias>, grid, stream, a.pdl, static_cast<TLogit const*>(a.logits), a.biased,
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = grid;
+    cfg.blockDim = dim3(kWideThreads);
+    cfg.stream = stream;
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = a.pdl ? 1 : 0;
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+    bool const fast = a.packed != nullptr && a.arrivals != nullptr;
+    auto* const kernel = fast ? drawWideKernel<TLogit, TBias, true, true> : drawWideKernel<TLogit, TBias, true, false>;
+    return cudaLaunchKernelEx(&cfg, kernel, static_cast<TLogit const*>(a.logits), a.biased,
         static_cast<TBias const*>(a.bias), a.temps, a.seeds, a.offsets, a.slots, a.keys, a.indices, a.runMax, a.runSum,
         a.pos, a.numPos, a.offsetStep, a.paddingSlot, a.vocab, a.numChunks, vec, a.arrivals, a.tokens,
         static_cast<TBias const*>(a.w1), a.w1Stride, static_cast<TBias*>(a.emb), a.rank, a.pdl,
-        static_cast<float*>(nullptr), int64_t{0}, int64_t{0}, false);
+        fast ? a.packed : nullptr, fast);
 }
 
 } // namespace

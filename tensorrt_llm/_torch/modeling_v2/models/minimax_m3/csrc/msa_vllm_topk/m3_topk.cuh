@@ -9,7 +9,9 @@
 // write_row / write_row_keys emit the 16 ids in ascending order (the order this target's selects hand the sparse
 // decode, whose split merge sums the 16 partials in table order). For the attention-DP decode select: a row's
 // length is read at its row within its group (row % rows_per_group), so the groups (the KV heads) share one length
-// per query row; a launch of one group reads it at the row, as before.
+// per query row; a launch of one group reads it at the row, as before. The non-template kernel and device functions are
+// static (internal linkage), so more than one translation unit of the device-linked kernel library can include this
+// header (the DEP decode select and OWN-T's fused top-k + union); write_row returns the id it writes to its slot.
 
 // m3_topk -- top-K select over one row of scores.
 //
@@ -181,7 +183,8 @@ __device__ __forceinline__ void wait_for_scores()
 
 // The 15 ranked ids, then the forced tail in the last slot.
 // Ascending order of the 16 ids held by lanes 0..15 of the calling warp (every lane calls it), written to the row.
-__device__ __forceinline__ void write_sorted_ids(int* __restrict__ out_ids, int row, int slot, int id)
+// Returns the id written to `slot` (slot < kTopK).
+__device__ __forceinline__ int write_sorted_ids(int* __restrict__ out_ids, int row, int slot, int id)
 {
     int const lane = slot & 31;
     unsigned v = (slot < kTopK) ? static_cast<unsigned>(id) : 0xFFFFFFFFu;
@@ -198,13 +201,36 @@ __device__ __forceinline__ void write_sorted_ids(int* __restrict__ out_ids, int 
     }
     if (slot < kTopK)
         out_ids[row * kTopK + slot] = static_cast<int>(v);
+    return static_cast<int>(v);
 }
 
-// The 15 ranked ids and the forced tail, ascending. Every thread of the calling warps calls it.
-__device__ __forceinline__ void write_row(
+// The 15 ranked ids and the forced tail, ascending. Every thread of the calling warps calls it; returns the id written
+// to `slot` (slot < kTopK).
+__device__ __forceinline__ int write_row(
     int* __restrict__ out_ids, int row, int slot, int nvm, int const* __restrict__ sel)
 {
-    write_sorted_ids(out_ids, row, slot, slot < kTopK ? ((slot == kSelK) ? nvm : sel[slot]) : 0);
+    return write_sorted_ids(out_ids, row, slot, slot < kTopK ? ((slot == kSelK) ? nvm : sel[slot]) : 0);
+}
+
+// DEP_TOPK_WRANK: write_row's row without its 16-lane sorting network. The ids are distinct (the tail nvm is above
+// every ranked id), so thread slot < kSelK stores its id at the count of ranked ids below it and the tail goes to the
+// last slot: the same ascending row. sel is the CTA's shared sel_ids (read by every thread after the rank barrier).
+__device__ __forceinline__ void write_row_ranked(
+    int* __restrict__ out_ids, int row, int slot, int nvm, int const* __restrict__ sel)
+{
+    if (slot >= kTopK)
+        return;
+    if (slot == kSelK)
+    {
+        out_ids[row * kTopK + kSelK] = nvm;
+        return;
+    }
+    int const id = sel[slot];
+    int rank = 0;
+#pragma unroll
+    for (int j = 0; j < kSelK; ++j)
+        rank += (sel[j] < id) ? 1 : 0;
+    out_ids[row * kTopK + rank] = id;
 }
 
 // write_row for a warp_peel_row result: sel holds keys, the id is ~key's low half.
@@ -332,20 +358,101 @@ __device__ __noinline__ void warp_peel_row(
     __syncwarp(); // lane 0's writes visible to the rest of this warp
 }
 
-// One row, one CTA: take the narrowest rung that covers this row's nvm.
-template <int I>
+// One row, one CTA: take the narrowest rung that covers this row's nvm. kWarpMerge selects block_topk_warpmerge
+// (same ids, fewer block barriers) instead of block_topk_atomicmax.
+template <int I, bool kWarpMerge = false>
 __device__ __forceinline__ void block_rank_row(int nvm, float const* __restrict__ p, SelectSmem& s)
 {
     constexpr int KPT = kRung[I];
     constexpr bool kLast = (I + 1 == kRungs); // covers kMaxNvm by static_assert
     if (kLast || nvm <= KPT * kThreads)
     {
-        block_topk_atomicmax<KPT>(nvm, p, s);
+        if constexpr (kWarpMerge)
+            block_topk_warpmerge<KPT>(nvm, p, s);
+        else
+            block_topk_atomicmax<KPT>(nvm, p, s);
     }
     else if constexpr (!kLast)
     { // discarded at the last rung, so it terminates
-        block_rank_row<I + 1>(nvm, p, s);
+        block_rank_row<I + 1, kWarpMerge>(nvm, p, s);
     }
+}
+
+// DEP_TOPK_SPEC: a block-family row's first kSpecKpt * kThreads scores are loaded before its length (row_n) arrives,
+// so the two dependent global loads of a row overlap instead of running back to back. Any rung that covers a row ranks
+// it to the same ids (padding keys are 0 and every real key is at least 1 << 16), so the kSpecKpt rung serves every
+// row up to kSpecNvm candidates; longer rows take block_rank_row.
+constexpr int kSpecKpt = 8;
+constexpr int kSpecNvm = kSpecKpt * kThreads;
+
+// The speculative loads of block_rank_row_spec: this thread's columns of the row's first min(n_cols, kSpecNvm), as raw
+// bits (columns past the row's own length are loaded but never ranked).
+__device__ __forceinline__ void spec_load_row(float const* __restrict__ p, int n_cols, unsigned (&raw)[kSpecKpt])
+{
+    int const tid = static_cast<int>(threadIdx.x);
+    int const lim = n_cols < kSpecNvm ? n_cols : kSpecNvm;
+#pragma unroll
+    for (int i = 0; i < kSpecKpt; ++i)
+    {
+        int const id = tid + i * kThreads;
+        raw[i] = (id < lim) ? __float_as_uint(__ldcg(p + id)) : 0u;
+    }
+}
+
+// block_rank_row<0, true> (warp merge) for a row whose first scores spec_load_row already loaded: the same ids.
+__device__ __forceinline__ void block_rank_row_spec(
+    int nvm, float const* __restrict__ p, unsigned (&raw)[kSpecKpt], SelectSmem& s)
+{
+    if (nvm <= kSpecNvm)
+        block_topk_warpmerge_raw<kSpecKpt>(nvm, raw, s);
+    else
+        block_rank_row<0, true>(nvm, p, s);
+}
+
+// The first rung wider than kSpecNvm: a row past it never takes a narrower one.
+constexpr int firstRungAbove(int nvm, int i = 0)
+{
+    return (i + 1 >= kRungs || kRung[i] * kThreads > nvm) ? i : firstRungAbove(nvm, i + 1);
+}
+
+// DEP_TOPK_FASTRANGE, a row past kSpecNvm: the narrowest rung that covers it keeps the kSpecKpt spec registers (the
+// same columns tid + i * kThreads) and loads only its other keys, then ranks with quantize_raw_keys_fast.
+template <int I>
+__device__ __forceinline__ void block_rank_row_reuse(
+    int nvm, float const* __restrict__ p, unsigned const (&raw)[kSpecKpt], SelectSmem& s)
+{
+    constexpr int KPT = kRung[I];
+    constexpr bool kLast = (I + 1 == kRungs);
+    static_assert(KPT > kSpecKpt, "the reuse rungs start past the spec rung");
+    if (kLast || nvm <= KPT * kThreads)
+    {
+        int const tid = static_cast<int>(threadIdx.x);
+        unsigned key[KPT];
+#pragma unroll
+        for (int i = 0; i < kSpecKpt; ++i)
+            key[i] = raw[i];
+#pragma unroll
+        for (int i = kSpecKpt; i < KPT; ++i)
+        {
+            int const id = tid + i * kThreads;
+            key[i] = __float_as_uint((id < nvm) ? __ldcg(p + id) : -INFINITY);
+        }
+        block_topk_warpmerge_raw<KPT, true>(nvm, key, s);
+    }
+    else if constexpr (!kLast)
+    {
+        block_rank_row_reuse<I + 1>(nvm, p, raw, s);
+    }
+}
+
+// block_rank_row_spec with DEP_TOPK_FASTRANGE: the same ids.
+__device__ __forceinline__ void block_rank_row_spec_fast(
+    int nvm, float const* __restrict__ p, unsigned (&raw)[kSpecKpt], SelectSmem& s)
+{
+    if (nvm <= kSpecNvm)
+        block_topk_warpmerge_raw<kSpecKpt, true>(nvm, raw, s);
+    else
+        block_rank_row_reuse<firstRungAbove(kSpecNvm)>(nvm, p, raw, s);
 }
 
 // One warp per row: take the narrowest width that covers this row's nvm, among
@@ -434,22 +541,57 @@ inline int m3_rows_per_block(int n_max, int rows)
 // WIDTH comes from that row's own nvm: per CTA in the block family, per warp in
 // the warp family. A short row in a block-family launch takes the narrowest
 // block width rather than a warp path -- correct, just wider than it needs.
-template <int kWarpMax>
+// The kernel's shared memory: the block family's SelectSmem in a union with the warp family's per-row lists. A
+// DEP_TOPK_FASTRANGE kernel is block-family only, so it declares SelectSmem alone: a smaller footprint for CTAs that
+// launch early under PDL and share SMs with the kernels around them.
+union KernelSmemBoth
+{
+    SelectSmem s;
+
+    struct
+    {
+        int sel[kRowsPerBlock][kSelK];
+        WarpSelectSmem select[kRowsPerBlock];
+    } w;
+};
+
+struct KernelSmemBlock
+{
+    SelectSmem s;
+};
+
+template <bool kBlockOnly>
+struct KernelSmem
+{
+    using type = KernelSmemBoth;
+};
+
+template <>
+struct KernelSmem<true>
+{
+    using type = KernelSmemBlock;
+};
+
+// kFastRange (DEP_TOPK_FASTRANGE, block family with spec): the row's score address and length pointer are computed
+// before the PDL wait (they read only launch parameters), the row [min, max] takes quantize_raw_keys_fast, a row
+// past kSpecNvm keeps its spec registers (block_rank_row_spec_fast) and the kernel declares only the block family's
+// shared memory. The same ids.
+template <int kWarpMax, bool kWarpMerge = false, bool kSpec = false, bool kRank = false, bool kFastRange = false>
 __global__ __launch_bounds__(kThreads) void m3_topk_kernel(float const* __restrict__ scores,
     int const* __restrict__ row_n, int* __restrict__ out_ids, int n_max, RowLayout layout, int rows)
 {
-    __shared__ union Smem
-    {
-        SelectSmem s;
-
-        struct
-        {
-            int sel[kRowsPerBlock][kSelK];
-            WarpSelectSmem select[kRowsPerBlock];
-        } w;
-    } u;
+    __shared__ typename KernelSmem<kFastRange>::type u;
 
     int const tid = static_cast<int>(threadIdx.x);
+    static_assert(!kFastRange || (kWarpMax == 0 && kSpec), "DEP_TOPK_FASTRANGE is a block-family spec path");
+    [[maybe_unused]] float const* pre_p = nullptr;
+    [[maybe_unused]] int const* pre_n = nullptr;
+    if constexpr (kFastRange)
+    {
+        int const row = static_cast<int>(blockIdx.x);
+        pre_p = row_scores(scores, row, layout);
+        pre_n = row_n + row % layout.rows_per_group;
+    }
     wait_for_scores();
 
     if constexpr (kWarpMax > 0)
@@ -478,11 +620,54 @@ __global__ __launch_bounds__(kThreads) void m3_topk_kernel(float const* __restri
         // thread of the CTA reads the same n -- the branch below is CTA-uniform,
         // which is what keeps the __syncthreads() inside block_rank_row convergent.
         int const row = static_cast<int>(blockIdx.x);
-        int const nvm = row_nvm(row_n, out_ids, row, tid, n_max, layout.rows_per_group);
-        if (nvm > 0)
+        if constexpr (kFastRange)
         {
-            block_rank_row<0>(nvm, row_scores(scores, row, layout), u.s);
-            write_row(out_ids, row, tid, nvm, u.s.sel_ids);
+            static_assert(kWarpMerge, "DEP_TOPK_FASTRANGE ranks with the warp merge");
+            unsigned raw[kSpecKpt];
+            spec_load_row(pre_p, n_max, raw);
+            int const n0 = __ldg(pre_n);
+            int const n = n0 < n_max ? n0 : n_max;
+            if (n > kTopK)
+            {
+                int const nvm = n - 1; // column n-1 is forced-selected, never ranked
+                block_rank_row_spec_fast(nvm, pre_p, raw, u.s);
+                if constexpr (kRank)
+                    write_row_ranked(out_ids, row, tid, nvm, u.s.sel_ids);
+                else
+                    write_row(out_ids, row, tid, nvm, u.s.sel_ids);
+            }
+            else if (tid < kTopK)
+            {
+                out_ids[row * kTopK + tid] = (tid < n) ? tid : -1;
+            }
+        }
+        else if constexpr (kSpec)
+        {
+            static_assert(kWarpMerge, "DEP_TOPK_SPEC ranks with the warp merge");
+            float const* p = row_scores(scores, row, layout);
+            unsigned raw[kSpecKpt];
+            spec_load_row(p, n_max, raw);
+            int const nvm = row_nvm(row_n, out_ids, row, tid, n_max, layout.rows_per_group);
+            if (nvm > 0)
+            {
+                block_rank_row_spec(nvm, p, raw, u.s);
+                if constexpr (kRank)
+                    write_row_ranked(out_ids, row, tid, nvm, u.s.sel_ids);
+                else
+                    write_row(out_ids, row, tid, nvm, u.s.sel_ids);
+            }
+        }
+        else
+        {
+            int const nvm = row_nvm(row_n, out_ids, row, tid, n_max, layout.rows_per_group);
+            if (nvm > 0)
+            {
+                block_rank_row<0, kWarpMerge>(nvm, row_scores(scores, row, layout), u.s);
+                if constexpr (kRank)
+                    write_row_ranked(out_ids, row, tid, nvm, u.s.sel_ids);
+                else
+                    write_row(out_ids, row, tid, nvm, u.s.sel_ids);
+            }
         }
     }
 }
@@ -579,7 +764,7 @@ __device__ __forceinline__ float group_min(float v, unsigned gm)
 // The kSelK rounds, one copy for every K: head = this thread's largest key,
 // its next 7 in lst[slot * kThreads] (a [slot][thread] column, conflict-free)
 // then a 0 sentinel. Returns false if a thread that may hold a 9th key ran dry.
-__device__ __noinline__ bool rounds(
+static __device__ __noinline__ bool rounds(
     unsigned head, unsigned const* __restrict__ lst, int j, unsigned gm, int* __restrict__ o, int nvm, bool can_run_dry)
 {
     constexpr int kMine = (kSelK + kG - 1) / kG;
@@ -763,7 +948,7 @@ __device__ __forceinline__ void rank_dispatch(float const* rs, int nvm, int j, u
     }
 }
 
-__global__ __launch_bounds__(kThreads, kMinBlocks) void narrow_kernel(float const* __restrict__ scores,
+static __global__ __launch_bounds__(kThreads, kMinBlocks) void narrow_kernel(float const* __restrict__ scores,
     int const* __restrict__ row_n, int* __restrict__ out_ids, RowLayout layout, int rows, int n_cols)
 {
     __shared__ unsigned lst[8 * kThreads];
@@ -841,7 +1026,7 @@ __device__ __forceinline__ float4 load4(float4 const* __restrict__ p, int k, int
     return narrow::load4_upto(p, k * 32 + lane, nvm - (k * 32 + lane) * 4);
 }
 
-__device__ __noinline__ bool rounds(
+static __device__ __noinline__ bool rounds(
     unsigned head, unsigned const* __restrict__ lst, int lane, int* __restrict__ o, int nvm, bool can_run_dry)
 {
     unsigned mine = 0u; // lane r keeps round r's winner
@@ -873,7 +1058,7 @@ __device__ __noinline__ bool rounds(
 
 // Exact slow path: kSelK rounds, each lane re-deriving its largest key below the
 // last winner from the row (rare; the row is in L2).
-__device__ __noinline__ void redo_row(
+static __device__ __noinline__ void redo_row(
     float const* __restrict__ rs, int nvm, int lane, int* __restrict__ o, float scale, float bias)
 {
     float4 const* p = reinterpret_cast<float4 const*>(rs);
@@ -1200,7 +1385,7 @@ __device__ __forceinline__ float half_min(float v)
 
 // The kSelK rounds of both rows: per round two full-warp reduxes, each seeing
 // only its half's heads. Returns a mask of halves (1, 2) that may owe a 9th key.
-__device__ __noinline__ int rounds_half(
+static __device__ __noinline__ int rounds_half(
     unsigned head, unsigned const* __restrict__ lst, int lane, int* __restrict__ o, int nvm, bool can_run_dry)
 {
     bool const hi = lane >= 16;
@@ -1485,7 +1670,8 @@ inline void launch(void (*kernel)(Params...), int grid, int block, cudaStream_t 
 // resident rows), or the block family at one kThreads CTA per row.
 template <int kWarpMax>
 inline void m3_launch_impl(float const* scores, int const* row_n, int* out, int n_max, RowLayout const& layout,
-    int rows, cudaStream_t st, bool pdl)
+    int rows, cudaStream_t st, bool pdl, bool block_warp_merge = false, bool block_spec = false,
+    bool block_rank = false, bool block_fast_range = false)
 {
     if constexpr (kWarpMax == kWarpSmallNvm)
     {
@@ -1516,11 +1702,41 @@ inline void m3_launch_impl(float const* scores, int const* row_n, int* out, int 
     bool const packed = kWarpMax > 0 && rows >= kWarpPackedMinRows;
     int const block = packed ? 32 * kRowsPerBlock : kThreads;
     int const grid = packed ? (rows + kRowsPerBlock - 1) / kRowsPerBlock : rows;
+    if constexpr (kWarpMax == 0)
+    {
+        if (block_warp_merge && block_spec && block_rank && block_fast_range)
+        {
+            launch(m3_topk_kernel<0, true, true, true, true>, grid, block, st, pdl, scores, row_n, out, n_max, layout,
+                rows);
+            return;
+        }
+        if (block_warp_merge && block_spec && block_rank)
+        {
+            launch(m3_topk_kernel<0, true, true, true>, grid, block, st, pdl, scores, row_n, out, n_max, layout, rows);
+            return;
+        }
+        if (block_warp_merge && block_spec)
+        {
+            launch(m3_topk_kernel<0, true, true>, grid, block, st, pdl, scores, row_n, out, n_max, layout, rows);
+            return;
+        }
+        if (block_warp_merge && block_rank)
+        {
+            launch(m3_topk_kernel<0, true, false, true>, grid, block, st, pdl, scores, row_n, out, n_max, layout, rows);
+            return;
+        }
+        if (block_warp_merge)
+        {
+            launch(m3_topk_kernel<0, true>, grid, block, st, pdl, scores, row_n, out, n_max, layout, rows);
+            return;
+        }
+    }
     launch(m3_topk_kernel<kWarpMax>, grid, block, st, pdl, scores, row_n, out, n_max, layout, rows);
 }
 
 inline void m3_launch(float const* scores, int const* row_n, int* out, int n_max, int row_stride, int rows,
-    int rows_per_group, int64_t group_stride, cudaStream_t st, bool pdl = true)
+    int rows_per_group, int64_t group_stride, cudaStream_t st, bool pdl = true, bool block_warp_merge = false,
+    bool block_spec = false, bool block_rank = false, bool block_fast_range = false)
 {
     const RowLayout layout{row_stride, rows_per_group, group_stride};
     switch (m3_warp_max(n_max, rows))
@@ -1528,7 +1744,10 @@ inline void m3_launch(float const* scores, int const* row_n, int* out, int n_max
     case kWarpSmallNvm: m3_launch_impl<kWarpSmallNvm>(scores, row_n, out, n_max, layout, rows, st, pdl); break;
     case kWarpNarrowNvm: m3_launch_impl<kWarpNarrowNvm>(scores, row_n, out, n_max, layout, rows, st, pdl); break;
     case kWarpMaxNvm: m3_launch_impl<kWarpMaxNvm>(scores, row_n, out, n_max, layout, rows, st, pdl); break;
-    default: m3_launch_impl<0>(scores, row_n, out, n_max, layout, rows, st, pdl); break;
+    default:
+        m3_launch_impl<0>(scores, row_n, out, n_max, layout, rows, st, pdl, block_warp_merge, block_spec, block_rank,
+            block_fast_range);
+        break;
     }
 }
 

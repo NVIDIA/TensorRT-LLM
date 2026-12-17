@@ -4,7 +4,8 @@
 columns noaux_tc_fp4_quantize_stage_out writes for the same logits: the live rows' top-k ids and weights (both expert
 tiers, a masked 144-slot layout, ties, strided logits), -1 / 0 on pad-mask rows, the appended slot / 1.0 in column
 topk (SeAppendRouting.stage_appended), nothing past the live rows or the routing columns, and CUDA graph replay with
-PDL. GPU (SM107)."""
+PDL. minimax_m31_route_stage_terms (DEP2CTX_ROUTER_TERMS_FOLD) on the two-term router output: the summed logits bit for
+bit the stock reduce and the routing minimax_m31_route_stage's on them. GPU (SM107)."""
 
 import pytest
 import torch
@@ -167,3 +168,23 @@ def test_cuda_graph_replay_with_pdl(rows):
         graph.replay()
         torch.cuda.synchronize()
         _assert_live_rows_equal(ref, (ids, w), rows)
+
+
+@pytest.mark.parametrize("rows, pattern", [(1, None), (8193, "some")])
+def test_route_stage_terms_equals_reduce_then_route_stage(rows, pattern):
+    """DEP2CTX_ROUTER_TERMS_FOLD: the two-term fold writes out.view(M, 2, E).sum(1) bit for bit and routes from it as
+    minimax_m31_route_stage does."""
+    e, topk = 128, 4
+    gen = torch.Generator(device="cuda").manual_seed(rows)
+    terms = torch.randn(rows, 2 * e, generator=gen, device="cuda") * 2.0
+    terms[:, e:] *= 2.0**-9  # the second BF16 term is the first's residual
+    _, bias = _inputs(rows, e, 3 + rows)
+    pm = _pad_mask(rows, pattern)
+    summed = terms.view(rows, 2, e).sum(dim=1)
+    ref = _route_stage(summed, bias, topk, rows + 5, -1, pm)
+    ids, w = _stage(rows + 5, topk)
+    out = torch.full((rows, e), float("nan"), device="cuda")
+    native_ops.minimax_m31_route_stage_terms(terms, out, bias, pm, topk, RSF, -1, ids, w, False)
+    torch.cuda.synchronize()
+    assert torch.equal(out.view(torch.int32), summed.view(torch.int32)), "summed logits"
+    _assert_live_rows_equal(ref, (ids, w), rows)

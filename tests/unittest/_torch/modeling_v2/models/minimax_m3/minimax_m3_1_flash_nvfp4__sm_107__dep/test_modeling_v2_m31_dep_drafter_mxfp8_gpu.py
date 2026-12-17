@@ -5,8 +5,8 @@
 A routed projection is the reference MXFP8 product (``trtllm::mxfp8_quantize`` of the rows, dequantized, times the
 exactly recovered MXFP8 weight, in fp32) up to the GEMM's accumulation order and one BF16 rounding, and differs from
 the BF16 GEMM by the MXFP8 activation alone (rel-L2 inside a band); the routed MLP is the same reference with the
-SwiGLU (``silu_and_mul`` constants) quantized; graph replay is the eager output bit for bit; rows outside the band and
-TRTLLM_M31_DISABLE_DEP_DRAFTER_MXFP8=1 are the BF16 path bit for bit.
+SwiGLU (``silu_and_mul`` constants) quantized. Rows: the low-M band (CuTe DSL / low-M MXFP8 kernels) and the cuBLASLt
+band; the split-K route's own numerics are test_modeling_v2_m31_dep_draft_splitk_gpu's.
 """
 
 import types
@@ -29,7 +29,7 @@ pytestmark = pytest.mark.skipif(not _sm107(), reason="needs an SM107 GPU")
 
 HIDDEN, Q_HEADS, KV_HEADS, HEAD_DIM, FFN = 6144, 64, 4, 128, 12288
 QKV = (Q_HEADS + 2 * KV_HEADS) * HEAD_DIM
-ROWS = (33, 128)
+ROWS = (7, 28, 33, 128, 448)
 #: The routed output vs the fp32 MXFP8 reference: accumulation order + one BF16 rounding.
 REF_TOL = 4e-3
 #: The routed output vs the BF16 GEMM: the MXFP8 activation's error (MB: 2.66e-2..2.68e-2).
@@ -117,6 +117,12 @@ def _drafter(gen):
     return types.SimpleNamespace(
         model=types.SimpleNamespace(layers=[types.SimpleNamespace(self_attn=attn, mlp=mlp)])
     )
+
+
+@pytest.fixture(autouse=True)
+def _no_split_k(monkeypatch):
+    # The algo 66 route (one BF16 rounding) in the split-K band too.
+    monkeypatch.setattr(drafter_mxfp8, "SPLITK_SHAPES", {})
 
 
 @pytest.fixture(scope="module")

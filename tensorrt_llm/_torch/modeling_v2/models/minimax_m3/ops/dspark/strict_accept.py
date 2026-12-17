@@ -115,7 +115,10 @@ def _spec_next_new_tokens(
     num_accepted: torch.Tensor,
     batch_idx: torch.Tensor,
     next_draft: torch.Tensor,
+    prewait: bool = False,
 ) -> torch.Tensor:
+    """``prewait``: the kernel loads each request's last accepted token before its PDL wait; the caller
+    guarantees accepted / num_accepted / batch_idx are final when the kernel starts (see strict_accept_kernel)."""
     import cuda.bindings.driver as cuda_driver
 
     from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
@@ -153,14 +156,17 @@ def _spec_next_new_tokens(
         next_draft.dtype,
         draft_len,
         use_pdl,
+        bool(prewait),
     )
-    fn = _compiled_fn("next_new_tokens", key, args, scalars, (draft_len, use_pdl), stream)
+    fn = _compiled_fn(
+        "next_new_tokens", key, args, scalars, (draft_len, use_pdl, bool(prewait)), stream
+    )
     fn(*args, *scalars, stream)
     return out
 
 
 @_spec_next_new_tokens.register_fake
-def _(accepted, num_accepted, batch_idx, next_draft):
+def _(accepted, num_accepted, batch_idx, next_draft, prewait=False):
     n_req, draft_len = next_draft.shape
     return accepted.new_empty(
         (n_req, draft_len + 1), dtype=torch.promote_types(accepted.dtype, next_draft.dtype)
@@ -273,6 +279,23 @@ def precompile_kv_rewind(device, dtypes: Sequence[torch.dtype] = (torch.int32,))
     torch.cuda.synchronize()
 
 
+def precompile_next_new_tokens(
+    draft_len: int,
+    device,
+    draft_dtypes: Sequence[torch.dtype] = (torch.int32,),
+    prewait: bool = False,
+) -> None:
+    """Compile the next_new_tokens variants a DFlash worker's rejection path passes (int32 accepted / num_accepted /
+    batch indices, the given draft dtypes; ``prewait`` the NNT_PREWAIT form) outside capture."""
+    accepted = torch.zeros(1, draft_len + 1, dtype=torch.int32, device=device)
+    num = torch.ones(1, dtype=torch.int32, device=device)
+    batch_idx = torch.zeros(1, dtype=torch.int32, device=device)
+    for d_dtype in draft_dtypes:
+        draft = torch.zeros(1, draft_len, dtype=d_dtype, device=device)
+        _spec_next_new_tokens(accepted, num, batch_idx, draft, prewait)
+    torch.cuda.synchronize()
+
+
 def precompile(
     draft_lens: Sequence[int], device, dtypes: Sequence[torch.dtype] = _INT_DTYPES
 ) -> None:
@@ -300,7 +323,9 @@ def is_compiled_strict_accept(target: torch.Tensor, draft: torch.Tensor) -> bool
     return key in _compiled
 
 
-def is_compiled_next_new_tokens(accepted, num_accepted, batch_idx, next_draft) -> bool:
+def is_compiled_next_new_tokens(
+    accepted, num_accepted, batch_idx, next_draft, prewait=False
+) -> bool:
     from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 
     key = (
@@ -311,6 +336,7 @@ def is_compiled_next_new_tokens(accepted, num_accepted, batch_idx, next_draft) -
         next_draft.dtype,
         next_draft.shape[1],
         get_env_enable_pdl(),
+        bool(prewait),
     )
     return key in _compiled
 
@@ -416,8 +442,8 @@ class SpecNextNewTokens(OpWrapper):
     Index copies only: the reference is exact. The op does not bound batch_idx or num_accepted; is_valid states them.
     """
 
-    def __call__(self, accepted, num_accepted, batch_idx, next_draft):
-        return _spec_next_new_tokens(accepted, num_accepted, batch_idx, next_draft)
+    def __call__(self, accepted, num_accepted, batch_idx, next_draft, prewait=False):
+        return _spec_next_new_tokens(accepted, num_accepted, batch_idx, next_draft, prewait)
 
     def reference(self, accepted, num_accepted, batch_idx, next_draft):
         """The in-tree ``SpecWorkerBase._prepare_next_new_tokens``."""
@@ -425,7 +451,8 @@ class SpecNextNewTokens(OpWrapper):
         first = accepted[batch_idx[:n_req], num_accepted[:n_req] - 1].unsqueeze(1)
         return torch.concat([first, next_draft], dim=1)
 
-    def is_valid(self, accepted, num_accepted, batch_idx, next_draft) -> None:
+    def is_valid(self, accepted, num_accepted, batch_idx, next_draft, prewait=False) -> None:
+        # ``prewait`` only moves the last-accepted-token load ahead of the PDL wait; the bounds are the same.
         n_req = next_draft.shape[0]
         assert bool(((batch_idx[:n_req] >= 0) & (batch_idx[:n_req] < accepted.shape[0])).all())
         assert bool(

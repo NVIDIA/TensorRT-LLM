@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 
     from tensorrt_llm.mapping import Mapping
 
+    from .scheduler.adp_ctx_balance import ContextStepCostModel
     from .step_inputs import StepInputPack
 
 
@@ -173,6 +174,10 @@ class MsaRuntimePolicy:
     # instead of a scoring plan, and decode CUDA graphs are keyed by short and
     # long contexts.
     short_sequence_identity: bool = False
+    # A pure context step stages on_update_kv_lens' inputs (each query token's request row and offset, the staged KV
+    # lengths) on the pass's first call instead of in prepare(): a step that skips the pass
+    # (RuntimeHooks.context_skip_kv_lens_update) never uploads them, and any call still reads this step's values.
+    lazy_context_kv_update_inputs: bool = False
     # The model's one-launch replacement for the update after the KV lengths move.
     kv_update: Optional[MsaKvUpdate] = None
     # Skip a block-table copy whose inputs equal the previous step's.
@@ -320,6 +325,10 @@ class RuntimeHooks:
     # after the forward's KV-length correction, instead of also before it: the first pass's device writes are all
     # rewritten by the second.
     kv_lens_update_once: bool = False
+    # A step with no generation rows and no chunked generation rows (a pure context step) skips the overlap
+    # correction, whose slices are then empty, and its KV-length metadata pass: nothing moved the
+    # KV lengths prepare() staged, so the pass would rewrite every buffer with the values prepare() staged.
+    context_skip_kv_lens_update: bool = False
     # The overlap scheduler's speculative step correction (position_ids += position offsets, kv_lens += KV-length
     # offsets) as the model's one launch, called as ``op(positions, position_offsets, kv_lens, kv_lens_offsets)`` on the
     # generation rows; it returns False to decline (the two in-tree adds run).
@@ -406,11 +415,24 @@ class RuntimeHooks:
     dspark_ancestral_override: bool = False
     # MiniMax-M3 MSA metadata preparation.
     msa: MsaRuntimePolicy = MsaRuntimePolicy()
+    # Disaggregated generation worker: hold up to max_batch_size generation requests resident and run at most the
+    # largest captured decode CUDA graph batch of them per step, in a two-level priority order that pauses long
+    # decodes for short ones (pyexecutor/scheduler/resident_decode.py). Engages only when max_batch_size exceeds that
+    # forward cap.
+    resident_decode_seats: bool = False
+    # Attention-DP context server: balance each context step's estimated cost across the ranks. Every rank all-gathers
+    # its scheduled context cost under this model and the most expensive rank shortens its started, non-final context
+    # chunks toward the next rank's cost (scheduler/adp_ctx_balance.py, PyExecutor._balance_adp_ctx_step).
+    adp_ctx_step_cost: Optional[ContextStepCostModel] = None
     # Device memory, in bytes, the executor leaves outside the PyTorch cap for driver allocations made after
     # setup (streams, events, copy launches of the KV cache manager and transfer agents, CUDA IPC mappings of
     # peer buffers, kernel attribute and module loads), up to the memory free at that point. None keeps the
     # engine's default margin (1 GiB). The KV cache budget does not change.
     torch_mem_safety_margin: Optional[int] = None
+    # Disaggregated context-only server: device memory, in bytes, the KV cache budget leaves free after setup for the
+    # driver allocations that follow it (transfer-agent fragment pools and peer mappings, store transfer streams). A
+    # budget that already leaves it free, or that it would make non-positive, does not change. None keeps the budget.
+    context_only_kv_free_memory: Optional[int] = None
     # With long-prefill demotion on (TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS > 0), the
     # KV cache manager V2 scheduler classifies context requests by the prefix cache rather than
     # the router's estimate alone: an estimate above the threshold is checked once against the
@@ -421,6 +443,10 @@ class RuntimeHooks:
     # Replaces the attention-DP KV-balanced admission's window and planner
     # (attention_dp_config.enable_kv_balanced_admission); None keeps the engine's.
     kv_balanced_admission_planner: Optional[KvBalancedAdmissionPlanner] = None
+    # Attention-DP generation worker with KV-balanced admission: each step, the most expensive rank holds requests out
+    # of the step when that shortens the step enough (scheduler/adp_decode_defer.py). Its step cost model is fitted on
+    # the model that sets this field.
+    adp_decode_defer: bool = False
     # A subclass of the KV cache manager class the engine resolves for the model's own KV cache; the
     # engine builds this subclass instead (KvCacheCreator rejects a class that is not a subclass). A
     # separate draft model's KV cache manager is resolved from the draft model and does not use it.
@@ -508,6 +534,15 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine KV cache manager - kv_cache_gil_fast_path: probe_reuse / no-alloc resize run with
     # the GIL held when the manager lock is free; the manager's locking is engine-owned.
     kv_cache_gil_fast_path: bool = False
+    # The sampler's top-p renorm in FlashInfer's deterministic mode, so every rank that samples on its own gets
+    # bit-identical probs (needed by the fused verify override); set by the engine for this model only.
+    top_p_renorm_deterministic: bool = False
+    # ADP-ONE: fewer rank-synchronized host exchanges per attention-DP iteration (PyExecutor._agree_adp_exchanges):
+    # the disaggregated error and timeout votes ride on the rank-state exchange, the pre-forward first-token gather
+    # runs only on steps where a rank has a first-token response, and the CUDA graph padding and graph-shape
+    # exchanges become one whenever the padded size repeats. Engaged at loop start only on multi-rank attention DP
+    # when every rank requests it; it also fills idle ranks' KV cache stats in the attention-DP iteration stats.
+    adp_one: bool = False
     # Generation-only requests a disaggregated generation worker admits beyond max_batch_size so their KV lands while
     # the batch decodes (disagg_gen_prefetch.py; where it applies). Read by the engine before any pool is sized;
     # TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS overrides it.

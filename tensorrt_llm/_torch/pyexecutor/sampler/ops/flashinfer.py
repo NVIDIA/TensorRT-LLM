@@ -116,6 +116,20 @@ def set_sampling_from_probs_override(
     _SAMPLING_FROM_PROBS_OVERRIDE = fn
 
 
+# Deterministic top-p renorm (RuntimeHooks.top_p_renorm_deterministic, off by default): every TP rank runs this
+# sampler on its own and gets bit-identical probs (the default mode aggregates with order-dependent float atomics, so
+# near-threshold accept/sample decisions can differ across ranks). Only a model that requests it takes it; every
+# other model keeps FlashInfer's default mode. Each engine sets it from its model's hooks before it runs a forward step
+# or samples, so two engines in one process each use their own value.
+TOP_P_RENORM_DETERMINISTIC = False
+
+
+def set_top_p_renorm_deterministic(enabled: bool) -> None:
+    """Turn the deterministic top-p renorm on or off for this process (RuntimeHooks.top_p_renorm_deterministic)."""
+    global TOP_P_RENORM_DETERMINISTIC
+    TOP_P_RENORM_DETERMINISTIC = bool(enabled)
+
+
 def _softmax(logits: torch.Tensor, temperature: Optional[torch.Tensor]) -> torch.Tensor:
     if _SOFTMAX_OVERRIDE is not None:
         overridden = _SOFTMAX_OVERRIDE(logits, temperature)
@@ -129,7 +143,13 @@ def _top_p_renorm_probs(probs: torch.Tensor, top_p: torch.Tensor) -> torch.Tenso
         overridden = _TOP_P_RENORM_OVERRIDE(probs, top_p)
         if overridden is not None:
             return overridden
-    return flashinfer.sampling.top_p_renorm_probs(probs, top_p)
+    if TOP_P_RENORM_DETERMINISTIC:
+        renormed: torch.Tensor = flashinfer.sampling.top_p_renorm_probs(
+            probs, top_p, is_deterministic=True
+        )
+    else:
+        renormed = flashinfer.sampling.top_p_renorm_probs(probs, top_p)
+    return renormed
 
 
 @_compiler_disable

@@ -27,39 +27,69 @@ compiles or loads the scorer's kernels before the server is ready. Per step:
 
 Declines (the proxy runs) under CUDA-graph capture, for non-FP8 operands, for a page / head size other than 128, for an
 index-Q that is not contiguous or not 16-byte aligned, for rows whose causal offset is not bottom-right aligned, past
-8192 pages per row, and when the scorer is not the exact K = 32 build. Kill switch:
-``TRTLLM_M31_DISABLE_DEP2CTX_IDX_SCORER=1`` (``TRTLLM_M31_DISABLE_DEP2CTX_TSEL_ROWS=1`` turns it off too).
+8192 pages per row, and when the scorer is not the exact K = 32 build. ``TRTLLM_M31_DISABLE_DEP2CTX_TSEL_ROWS=1``
+turns it off.
 Registration: ``IDX_SCORER_REGISTERED:`` (vs
 ``IDX_SCORER_OFF:``); engagement (a step taken): ``IDX_SCORER_ON:`` and the family's ``MSA_PREFILL_SCORER taken``.
 
-DEP2CTX_IDX_SCORER_K64 (not bitwise, off by default): ``TRTLLM_M31_ENABLE_DEP2CTX_IDX_SCORER_K64=1`` also accepts the
-scorer built with the sm_107 FP8 MMA at K = 64 (``TRTLLM_M31_IDX_SCORER_MMA_K=64``, part of its compile key): page
-maxima may differ by 1-3 ulp, so a top-16 table may differ.
+Select (``select_split``, the indexer's ``prefill_scorer_selector``), every table the one-launch row-major table bit
+for bit:
+
+- TSEL_SPLIT: a step whose requests' page counts fall in different launch classes of the row-major select (its
+  register rungs of 128, 256, 512, 768, 1024, 1280 and 1536 blocks, streaming past them) selects each run of requests
+  of one class with its own launch, over that run's rows and its longest request's pages, so short requests no longer
+  pay the longest one's rung. Every row's count is at most its request's pages (bottom-right causal rows: the
+  scorer's own precondition). Requests whose classes are neighbouring rungs (e.g. 1024 and 1280 blocks) stay in one
+  launch, which is faster than two there; a run spans at most two neighbouring rungs. One class: one launch.
+- TSEL_GKEY: when the scorer build writes group keys (``run_scores_group_keys``), steps whose longest row has more
+  than ``GKEY_MIN_PAGES`` pages also get, per row and 8-page group, the smallest ordered key of the row's scored pages
+  (the plan rounds its page chunk to a multiple of 8, which moves no page's score), and the select takes
+  ``minimax_m31_select_prefill_gkey_rows`` (init_blocks 0, local_blocks 1; one index head per KV head), reading the
+  keys and only the groups that can hold a pick instead of every score.
+
+DEP2CTX_IDX_SCORER_K64 (not bitwise): the scorer is built with the sm_107 FP8 MMA at K = 64
+(``TRTLLM_M31_IDX_SCORER_MMA_K=64``, part of its compile key) unless the process set another value; the exact K = 32
+build is taken too. Same FP8 inputs, another accumulation order: page maxima differ by 1-3 ulp on 0.01-0.08 % of the
+pages, so a top-16 table may differ (on a 196-position check the top-20 logprobs stayed bitwise identical).
 """
 
 import functools
 import importlib
+import os
 from typing import Optional
 
 import torch
 
+from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_utils import (
+    MSA_REQUIRED_TOPK,
+)
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.kernels.msa_utils import (
     install_msa_cutlass_compatibility,
 )
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm._utils import maybe_pin_memory
 from tensorrt_llm.logger import logger
 
-from .m31_switches import m31_disabled, m31_enabled
-
-IDX_SCORER = not m31_disabled("DEP2CTX_IDX_SCORER")
-# Not bitwise: an opt-in (see the header).
-IDX_SCORER_K64 = m31_enabled("DEP2CTX_IDX_SCORER_K64")
+# TRTLLM_M31_IDX_SCORER_MMA_K (DEP2CTX_IDX_SCORER_K64, see the header): the scorer reads its MMA K once, when it is
+# first imported (lazily, after this module); request the K = 64 build unless the process already set a value.
+# Why: K = 64 accumulates the FP8 page scores in another order (page maxima 1-3 ulp off on 0.01-0.08 % of the pages,
+#   so a top-16 table may differ); it is part of the DEP2 prefill speed.
+# Default: 64.
+# Turn off when: an accuracy or acceptance-length regression points at the prefill block selection; set the variable
+#   to 32 before load for the exact K = 32 build.
+os.environ.setdefault("TRTLLM_M31_IDX_SCORER_MMA_K", "64")
 # The scorer's interface module (MSA's Q8KV8 indexer package, fetched as the msa_vllm dependency).
 SCORER_MODULE = "fmha_sm100_q8kv8.q8_indexer_interface"
 PAGE = 128  # capacity: fixed: the index-K cache page size the scorer is built for
 HEAD_DIM = 128  # capacity: fixed: the index head size the scorer is built for
 MAX_PAGES = 8192  # capacity: fixed: the scorer's block-table width bound (it raises past it)
 Q_ALIGN = 16  # capacity: fixed: the scorer's TMA alignment of index-Q (it raises below it)
+# TSEL_GKEY takes steps whose longest row is past the row-major select's register rungs (1536 blocks, its streaming
+# kernel): below them the register select reads every score in one round and stays faster (microbenchmark at
+# 128K: +60 %).
+GKEY_MIN_PAGES = 1536
+# The row-major select's register rungs (float4s per lane; 128 blocks each), smallest first (TSEL_SPLIT).
+_RUNGS = (1, 2, 4, 6, 8, 10, 12)
 
 _STATE: dict = {}
 
@@ -72,7 +102,9 @@ def _log_once(key: str, msg: str) -> None:
 
 def _release_plan() -> None:
     """Drop the kept plan (its [T * H, pitch] score buffer and block table); the next taken step plans anew."""
-    _STATE["wrapper"] = _STATE["key"] = _STATE["gather"] = _STATE["table_src"] = None
+    _STATE["wrapper"] = _STATE["key"] = _STATE["gather"] = _STATE["table_src"] = _STATE["gkey"] = (
+        None
+    )
 
 
 def _decline(reason: str) -> None:
@@ -86,8 +118,8 @@ def _decline(reason: str) -> None:
 
 
 def _module():
-    """The vendored interface module when it is importable and exact (K = 32 on sm_107; K = 64 with the opt-in), else
-    None. Decided once."""
+    """The vendored interface module when it is importable and its sm_107 build is K = 32 (exact) or K = 64, else None.
+    Decided once."""
     if "module" in _STATE:
         return _STATE["module"]
     mod = None
@@ -100,11 +132,11 @@ def _module():
         mma_k = prefill.mma_inst_k((10, 7))
         exact = not prefill.uses_sm107_fp8_mma((10, 7)) and mma_k == 32
         _STATE["mma_k"] = mma_k
-        if not exact and not (IDX_SCORER_K64 and mma_k == 64):
+        if not exact and mma_k != 64:
             _log_once(
                 "not_exact",
-                f"[M3.1 dep2ctx] IDX_SCORER_OFF: the scorer is not the exact K=32 build (K={mma_k}; K=64 needs "
-                "TRTLLM_M31_ENABLE_DEP2CTX_IDX_SCORER_K64=1) (proxy kept)",
+                f"[M3.1 dep2ctx] IDX_SCORER_OFF: the scorer is neither the exact K=32 build nor the K=64 build "
+                f"(K={mma_k}) (proxy kept)",
             )
             mod = None
         elif not exact:
@@ -120,6 +152,30 @@ def _module():
         mod = None
     _STATE["module"] = mod
     return mod
+
+
+def _gkey_op():
+    """``family_ops().minimax_m31_select_prefill_gkey_rows`` on sm_107 when the scorer build writes group keys, else
+    None. Decided once."""
+    if "gkey_op" not in _STATE:
+        op = None
+        mod = _module()
+        wrapper = getattr(mod, "BatchPrefillIndexerQ8KV8Wrapper", None) if mod is not None else None
+        if hasattr(wrapper, "run_scores_group_keys") and torch.cuda.get_device_capability() == (
+            10,
+            7,
+        ):
+            op = getattr(family_ops(), "minimax_m31_select_prefill_gkey_rows", None)
+        _STATE["gkey_op"] = op
+        logger.info(
+            "[M3.1 dep2ctx] TSEL_GKEY group-key select: "
+            + (
+                "engaged"
+                if op is not None
+                else "not taken: no group-key scorer, not sm_107 or no op"
+            )
+        )
+    return _STATE["gkey_op"]
 
 
 def _to_device(host: torch.Tensor, device: torch.device) -> torch.Tensor:
@@ -160,7 +216,16 @@ def _step_lengths(qo_lens_cpu, kv_lens_cpu, qo_offset_cpu):
     return info
 
 
-def _wrapper(mod, num_heads: int, key: tuple, qo, kv, kv_indices: torch.Tensor, step):
+def _wrapper(
+    mod,
+    num_heads: int,
+    key: tuple,
+    qo,
+    kv,
+    kv_indices: torch.Tensor,
+    step,
+    group_keys: bool = False,
+):
     """The planned wrapper for these lengths (the plan reads only the lengths; reused for the same ``key``), with its
     block table gathered from ``kv_indices`` once per step (``step`` is the step's length-objects tuple): the scorer
     kernel reads it at run time."""
@@ -215,6 +280,7 @@ def _wrapper(mod, num_heads: int, key: tuple, qo, kv, kv_indices: torch.Tensor, 
         total_q=int(sum(qo)),
         max_seqlen_q=max(qo),
         max_seqlen_k=max(kv),
+        **({"group_keys": True} if group_keys else {}),
     )
     _STATE["wrapper"], _STATE["key"], _STATE["gather"] = w, key, (gather, valid, block_table)
     _STATE["table_src"] = (kv_indices, step)
@@ -264,11 +330,19 @@ def score(
     if mod is None:
         return None
     num_heads = int(idx_q.shape[1])
-    w = _wrapper(mod, num_heads, (*lens_key, num_heads), qo, kv, kv_indices, step)
-    scores = w.run_scores(
-        idx_q, idx_k_paged.view(idx_k_paged.shape[0], PAGE, HEAD_DIM)
-    )  # [T * H, pages], row t * H + h
+    group = num_heads // num_kv_heads
+    gkey = group == 1 and max(-(-k // PAGE) for k in kv) > GKEY_MIN_PAGES and _gkey_op() is not None
+    w = _wrapper(mod, num_heads, (*lens_key, num_heads, gkey), qo, kv, kv_indices, step, gkey)
+    k_pages = idx_k_paged.view(idx_k_paged.shape[0], PAGE, HEAD_DIM)
     total_q = idx_q.shape[0]
+    _STATE["gkey"] = None
+    if gkey:
+        # TSEL_GKEY: scores [T * H, pages] and keys [T * H, groups], row t * H + h; select_split reads the keys.
+        scores, keys = w.run_scores_group_keys(idx_q, k_pages)
+        view = scores.view(total_q, num_heads, -1).permute(1, 2, 0)
+        _STATE["gkey"] = (view, keys.view(total_q, num_heads, -1).permute(1, 2, 0))
+        return view
+    scores = w.run_scores(idx_q, k_pages)  # [T * H, pages], row t * H + h
     _log_once(
         f"taken_{num_heads}",
         f"[M3.1 dep2ctx] IDX_SCORER_ON: "
@@ -277,11 +351,92 @@ def score(
     )
     # Index head h belongs to KV head h // group (contiguous groups, as _group_max_reduce): dep2ctx has 4 index heads
     # and 4 KV heads per rank (group 1), so an amax over all the rank's heads would merge KV heads.
-    group = num_heads // num_kv_heads
     if group == 1:
         # Zero copy: [T, H, pages] -> [H, pages, T], unit block stride; tile_select's row-major op reads it as is.
         return scores.view(total_q, num_heads, -1).permute(1, 2, 0)
     return scores.view(total_q, num_kv_heads, group, -1).amax(dim=2).permute(1, 2, 0).contiguous()
+
+
+def _launch_class(pages: int) -> int:
+    """The row-major select's launch class for rows of ``pages`` blocks: its register rung (float4s per lane) up to
+    1536 blocks, else 0 (streaming)."""
+    v = -(-pages // 128)
+    for rung in _RUNGS:
+        if v <= rung:
+            return rung
+    return 0
+
+
+def _adjacent(a: int, b: int) -> bool:
+    """Whether launch classes a and b are the same or neighbouring register rungs."""
+    return a != 0 and b != 0 and abs(_RUNGS.index(a) - _RUNGS.index(b)) <= 1
+
+
+def split_runs(qo, kv, num_blocks: int):
+    """TSEL_SPLIT: [first query, end query, pages, smallest class] per launch of a step with query lengths ``qo`` and
+    KV lengths ``kv``: consecutive requests of one launch class, or of two neighbouring register rungs, share one."""
+    runs = []
+    t0 = 0
+    for q_len, kv_len in zip(qo, kv):
+        pages = min(-(-kv_len // PAGE), num_blocks)
+        cls = _launch_class(pages)
+        last = runs[-1] if runs else None
+        if last is not None and (
+            _launch_class(last[2]) == cls
+            or (_adjacent(last[3], cls) and _adjacent(last[3], _launch_class(max(last[2], pages))))
+        ):
+            last[1] += q_len
+            last[2] = max(last[2], pages)
+            last[3] = min(last[3], cls, key=_RUNGS.index) if cls and last[3] else 0
+        else:
+            runs.append([t0, t0 + q_len, pages, cls])
+        t0 += q_len
+    return runs
+
+
+def select_split(tile_select, max_score_kv, n_valid_blocks, init_blocks, local_blocks):
+    """The indexer's prefill_scorer_selector: ``tile_select.select_rows``' table, from the group-key select when this
+    layer's scorer wrote group keys (TSEL_GKEY), else with one launch per run of requests in one launch class when the
+    step's requests span several (TSEL_SPLIT), else ``tile_select.select_rows`` itself."""
+    if not tile_select._in_range(max_score_kv) or max_score_kv.stride(1) != 1:
+        return tile_select.select_rows(max_score_kv, n_valid_blocks, init_blocks, local_blocks)
+    num_kv_heads, num_blocks, total_q = max_score_kv.shape
+    gk = _STATE.get("gkey")
+    gkey = (
+        gk is not None
+        and gk[0] is max_score_kv
+        and int(init_blocks) == 0
+        and int(local_blocks) == 1
+    )
+    lens = _STATE.get("lens")
+    runs = None
+    if not gkey and lens is not None:
+        qo, kv = lens[3][0], lens[3][1]
+        if len(qo) >= 2 and sum(qo) == total_q:
+            runs = split_runs(qo, kv, num_blocks)
+    op = tile_select.rows_op()
+    if not gkey and (op is None or runs is None or len(runs) < 2):
+        return tile_select.select_rows(max_score_kv, n_valid_blocks, init_blocks, local_blocks)
+    out = torch.empty(
+        (num_kv_heads, total_q, MSA_REQUIRED_TOPK), dtype=torch.int32, device=max_score_kv.device
+    ).permute(1, 0, 2)
+    nvb = n_valid_blocks.to(device=max_score_kv.device, dtype=torch.int32).contiguous()
+    if gkey:
+        _gkey_op()(max_score_kv, gk[1], nvb, out, 0, 1)
+        _log_once("tsel_gkey", "[M3.1 dep2ctx] TSEL_GKEY taken")
+        return out
+    narrow = tile_select.settings.narrow
+    for begin, end, pages, _ in runs:
+        op(
+            max_score_kv[:, :pages, begin:end],
+            nvb[begin:end],
+            out[begin:end],
+            int(init_blocks),
+            int(local_blocks),
+            narrow=narrow,
+        )
+    _log_once("tsel_split", f"[M3.1 dep2ctx] TSEL_SPLIT taken ({len(runs)} launches)")
+    return out
 
 
 def accepts(qo_lens_cpu, kv_lens_cpu, qo_offset_cpu) -> bool:
@@ -323,8 +478,6 @@ def prewarm(num_heads: int, device: Optional[torch.device] = None) -> None:
 
 def _off_reason(model, tile_select) -> Optional[str]:
     """Why the scorer must not register on this model, or None."""
-    if not IDX_SCORER:
-        return "TRTLLM_M31_DISABLE_DEP2CTX_IDX_SCORER=1"
     if not tile_select.settings.enabled or tile_select.rows_op() is None:
         # Without the row-major tile select the zero-copy view would go to the one-CTA-per-row built-in select.
         return "the row-major tile select is off or not built (DEP2CTX_TSEL / DEP2CTX_TSEL_ROWS)"
@@ -340,7 +493,7 @@ def _off_reason(model, tile_select) -> Optional[str]:
 
 def register(model, tile_select) -> int:
     """Register ``score`` (bound to the indexer's per-rank KV head count) on every layer's MSA indexer that has an
-    unset scorer hook, with ``tile_select.select_rows`` (the target's ``TileSelect``) as its
+    unset scorer hook, with ``select_split`` over ``tile_select`` (the target's ``TileSelect``) as its
     ``prefill_scorer_selector`` when that is unset, and arm the family's lazy proxy plan (with ``accepts`` and
     ``prewarm``); the number registered."""
     reason = _off_reason(model, tile_select)
@@ -355,7 +508,7 @@ def register(model, tile_select) -> int:
                 score, num_kv_heads=int(indexer.config.num_kv_heads)
             )
             if getattr(indexer, "prefill_scorer_selector", False) is None:
-                indexer.prefill_scorer_selector = tile_select.select_rows
+                indexer.prefill_scorer_selector = functools.partial(select_split, tile_select)
             registered += 1
     if not registered:
         logger.info(

@@ -31,6 +31,8 @@ namespace torch_ext
 namespace
 {
 
+using TRTLLM_MV2_NS::kernels::minimaxM31::kDflashMergeHeadDim;
+
 bool aligned8(torch::Tensor const& t, int outerDims)
 {
     if (reinterpret_cast<uintptr_t>(t.data_ptr()) % 8 != 0)
@@ -47,14 +49,10 @@ bool aligned8(torch::Tensor const& t, int outerDims)
     return true;
 }
 
-} // namespace
-
-//! The DFlash / DSpark non-causal block merge (modeling_dflash.dflash_merge_later_block_keys_), in place on out (see
-//! dflashMergeLaterKeys.h). out: bf16 [B * blk, Hq, 128]; lse_log2: float32 [B * blk, Hq]; query: bf16 [B, blk, Hq,
-//! 128]; block_key / block_value: bf16 [B, blk, Hkv, 128]; every last dim unit-stride, every bf16 base 8-byte aligned
-//! with outer strides a multiple of 4; blk <= 16.
-void minimaxM31DflashMergeLaterKeys(torch::Tensor& out, torch::Tensor const& lseLog2, torch::Tensor const& query,
-    torch::Tensor const& blockKey, torch::Tensor const& blockValue, double scale, int64_t windowRight, bool pdl)
+//! The merge's kernel operands after the op contract checks (see minimaxM31DflashMergeLaterKeys).
+TRTLLM_MV2_NS::kernels::minimaxM31::DflashMergeParams mergeParams(torch::Tensor& out, torch::Tensor const& lseLog2,
+    torch::Tensor const& query, torch::Tensor const& blockKey, torch::Tensor const& blockValue, double scale,
+    int64_t windowRight)
 {
     using TRTLLM_MV2_NS::kernels::minimaxM31::kDflashMergeHeadDim;
     using TRTLLM_MV2_NS::kernels::minimaxM31::kDflashMergeMaxBlock;
@@ -105,10 +103,50 @@ void minimaxM31DflashMergeLaterKeys(torch::Tensor& out, torch::Tensor const& lse
     p.group = static_cast<int>(hq / hkv);
     p.windowRight = static_cast<int>(windowRight);
     p.scale = static_cast<float>(scale);
+    return p;
+}
+
+} // namespace
+
+//! The DFlash / DSpark non-causal block merge (modeling_dflash.dflash_merge_later_block_keys_), in place on out (see
+//! dflashMergeLaterKeys.h). out: bf16 [B * blk, Hq, 128]; lse_log2: float32 [B * blk, Hq]; query: bf16 [B, blk, Hq,
+//! 128]; block_key / block_value: bf16 [B, blk, Hkv, 128]; every last dim unit-stride, every bf16 base 8-byte aligned
+//! with outer strides a multiple of 4; blk <= 16.
+void minimaxM31DflashMergeLaterKeys(torch::Tensor& out, torch::Tensor const& lseLog2, torch::Tensor const& query,
+    torch::Tensor const& blockKey, torch::Tensor const& blockValue, double scale, int64_t windowRight, bool pdl)
+{
+    auto const p = mergeParams(out, lseLog2, query, blockKey, blockValue, scale, windowRight);
     at::cuda::CUDAGuard const guard(out.device());
     cudaError_t const e = TRTLLM_MV2_NS::kernels::minimaxM31::invokeDflashMergeLaterKeys(
         p, pdl, at::cuda::getCurrentCUDAStream(out.get_device()));
     TORCH_CHECK(e == cudaSuccess, "minimax_m31_dflash_merge_later_keys launch: ", cudaGetErrorString(e));
+}
+
+//! minimax_m31_dflash_merge_later_keys, and the merged rows' MXFP8 form (DRAFT_MERGE_MXFP8): out must be contiguous
+//! [B * blk, Hq, 128]; q8: float8_e4m3fn [B * blk, Hq * 128] contiguous; sf: uint8, the swizzled scales of B * blk
+//! rows of Hq * 128 (ceil(B * blk / 128) * 128 * Hq * 4 bytes), 4-byte aligned. Both bit for bit
+//! trtllm::mxfp8_quantize(out.view(B * blk, -1), True) after the merge, the padding rows' scales zeroed.
+void minimaxM31DflashMergeLaterKeysMxfp8(torch::Tensor& out, torch::Tensor const& lseLog2, torch::Tensor const& query,
+    torch::Tensor const& blockKey, torch::Tensor const& blockValue, double scale, int64_t windowRight,
+    torch::Tensor& q8, torch::Tensor& sf, bool pdl)
+{
+    auto const p = mergeParams(out, lseLog2, query, blockKey, blockValue, scale, windowRight);
+    int64_t const rows = out.size(0), hq = out.size(1);
+    TORCH_CHECK(out.is_contiguous(), "minimax_m31_dflash_merge_later_keys_mxfp8: out must be contiguous");
+    TORCH_CHECK(q8.scalar_type() == at::ScalarType::Float8_e4m3fn && q8.dim() == 2 && q8.is_contiguous()
+            && q8.size(0) == rows && q8.size(1) == hq * kDflashMergeHeadDim && q8.device() == out.device()
+            && reinterpret_cast<uintptr_t>(q8.data_ptr()) % 4 == 0,
+        "minimax_m31_dflash_merge_later_keys_mxfp8: q8 float8_e4m3fn [B * blk, Hq * 128] contiguous on out's device");
+    TORCH_CHECK(sf.scalar_type() == at::kByte && sf.is_contiguous() && sf.device() == out.device()
+            && sf.numel() == (rows + 127) / 128 * 128 * hq * 4 && reinterpret_cast<uintptr_t>(sf.data_ptr()) % 4 == 0,
+        "minimax_m31_dflash_merge_later_keys_mxfp8: sf uint8 swizzled scales of B * blk rows, 4-byte aligned");
+    TRTLLM_MV2_NS::kernels::minimaxM31::DflashMergeMxfp8Out mx{};
+    mx.q = reinterpret_cast<uint32_t*>(q8.data_ptr());
+    mx.sfWords = reinterpret_cast<uint32_t*>(sf.data_ptr());
+    at::cuda::CUDAGuard const guard(out.device());
+    cudaError_t const e = TRTLLM_MV2_NS::kernels::minimaxM31::invokeDflashMergeLaterKeysMxfp8(
+        p, mx, pdl, at::cuda::getCurrentCUDAStream(out.get_device()));
+    TORCH_CHECK(e == cudaSuccess, "minimax_m31_dflash_merge_later_keys_mxfp8 launch: ", cudaGetErrorString(e));
 }
 
 } // namespace torch_ext
@@ -120,9 +158,13 @@ TRTLLM_MV2_LIBRARY_FRAGMENT(m)
     m.def(
         "minimax_m31_dflash_merge_later_keys(Tensor(a!) out, Tensor lse_log2, Tensor query, Tensor block_key, Tensor "
         "block_value, float scale, int window_right, bool pdl=True) -> ()");
+    m.def(
+        "minimax_m31_dflash_merge_later_keys_mxfp8(Tensor(a!) out, Tensor lse_log2, Tensor query, Tensor block_key, "
+        "Tensor block_value, float scale, int window_right, Tensor(b!) q8, Tensor(c!) sf, bool pdl=True) -> ()");
 }
 
 TRTLLM_MV2_LIBRARY_IMPL(CUDA, m)
 {
     m.impl("minimax_m31_dflash_merge_later_keys", &TRTLLM_MV2_NS::torch_ext::minimaxM31DflashMergeLaterKeys);
+    m.impl("minimax_m31_dflash_merge_later_keys_mxfp8", &TRTLLM_MV2_NS::torch_ext::minimaxM31DflashMergeLaterKeysMxfp8);
 }

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""DEP_MARKOV_GLUE: the DSpark ancestral draft loop's per-position glue (``DSparkWorker._sample_block_draft_tokens``)
+"""DEP_MARKOV_GLUE: the DSpark ancestral draft loop's per-position glue (``DSparkWorker._sample_block_ancestrally``)
 in three launches a position, through the ancestral glue override (``speculative/dspark.set_ancestral_glue_override``).
 
 Around the Markov w2 GEMV and the sampler, each of the K draft positions runs the stock lines
@@ -19,10 +19,7 @@ bit for bit. The CUDA-graph padding requests share one scratch slot, which no re
 proposals.
 
 Contract: each method's ``*_outside_contract`` names the layouts it takes; anything else returns None (False for
-``store_probs``), logs a "not taken" line once per reason, and the stock line runs. Kill switches:
-``TRTLLM_M31_DISABLE_DEP_MARKOV_GLUE=1`` installs no override; ``TRTLLM_M31_DISABLE_NATIVE_WIDEN_ADD=1`` keeps the
-override but declines ``biased_logits``, so the stock ``gen_logits[:, step] + bias.to(float32)`` runs. Read at
-import.
+``store_probs``), logs a "not taken" line once per reason, and the stock line runs.
 """
 
 from __future__ import annotations
@@ -38,10 +35,6 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.dspark import dspark_
 from tensorrt_llm.logger import logger
 
 from ..ops import row_ops
-from .m31_switches import m31_disabled
-
-DEP_MARKOV_GLUE = not m31_disabled("DEP_MARKOV_GLUE")
-NATIVE_WIDEN_ADD = not m31_disabled("NATIVE_WIDEN_ADD")
 
 _INT = (torch.int32, torch.int64)
 _BIAS = (torch.bfloat16, torch.float32)
@@ -87,9 +80,7 @@ def logits_outside_contract(
 ) -> Optional[str]:
     """Why the widening add does not take these operands, or None: a 3-D float32 CUDA ``gen_logits`` [rows, K, vocab]
     with a unit inner stride, ``0 <= step < K``, at most 65535 rows, and a contiguous bf16 / float32 ``bias``
-    [rows, vocab] on its device; NATIVE_WIDEN_ADD on and ``mv2_minimax_m3::minimax_m31_widen_add_rows`` built."""
-    if not NATIVE_WIDEN_ADD:
-        return "off (TRTLLM_M31_DISABLE_NATIVE_WIDEN_ADD=1)"
+    [rows, vocab] on its device; ``mv2_minimax_m3::minimax_m31_widen_add_rows`` built."""
     if row_ops.widen_add_rows_op() is None:
         return "mv2_minimax_m3::minimax_m31_widen_add_rows is not built"
     if not isinstance(gen_logits, torch.Tensor) or not isinstance(bias, torch.Tensor):
@@ -218,14 +209,12 @@ class MarkovGlue:
 
 def engagement() -> str:
     """The log line's state: what the override does in this process."""
-    if not DEP_MARKOV_GLUE:
-        return "off (TRTLLM_M31_DISABLE_DEP_MARKOV_GLUE=1); the stock gather, widening add and index_put"
     store = (
         "row copy" if scatter_rows_op() is not None else "stock index_put (scatter_rows not built)"
     )
     add = (
         "one-launch widening add"
-        if NATIVE_WIDEN_ADD and row_ops.widen_add_rows_op() is not None
+        if row_ops.widen_add_rows_op() is not None
         else "stock widening add"
     )
     return f"engaged (one-launch gather, {add}, {store})"

@@ -32,7 +32,9 @@ l0_gr100:
   - unittest/_torch/modeling_v2/models/minimax_m3/ops/spec/test_m31_flash_slot_scatter.py
   - unittest/_torch/modeling_v2/models/minimax_m3/ops/spec/test_m31_flash_step_gather.py
   - unittest/_torch/modeling_v2/models/minimax_m3/ops/test_m31_add_rmsnorm_gpu.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/ops/test_m31_markov_sampling_gpu.py
   - unittest/_torch/modeling_v2/models/minimax_m3/ops/test_m31_native_swiglu_gpu.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/ops/test_m31_spec_bookkeep_gpu.py
   - unittest/_torch/modeling_v2/models/minimax_m3/ops/test_m31_tp_gumbel_draft_gpu.py
   - unittest/_torch/modeling_v2/models/minimax_m3/test_m3_fixed_e8m0.py
   - unittest/_torch/modeling_v2/models/minimax_m3/kernels/megamoe

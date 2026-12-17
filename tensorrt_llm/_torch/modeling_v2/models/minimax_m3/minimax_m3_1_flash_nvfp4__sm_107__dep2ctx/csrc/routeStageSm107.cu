@@ -16,7 +16,7 @@
  */
 
 // routeStageKernel / invokeRouteStage bit for bit as in addRmsNormSm107.cu of the router fold (see routeStageSm107.h).
-#include "minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__dep2ctx/csrc/routeQuantDevice.cuh"
+#include "minimax_m3/csrc/m31/routeQuantDevice.cuh"
 #include "minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__dep2ctx/csrc/routeStageSm107.h"
 #include "tensorrt_llm/modeling_v2/common/namespace.h"
 
@@ -36,7 +36,7 @@ namespace cg = cooperative_groups;
 //! non-group branch via route_quant::topkWarp0, as the boundary norm does on the fold's logits).
 constexpr int kRouteRowsPerCta = 4;
 
-template <int MaxE, bool Fp32W>
+template <int MaxE, bool Fp32W, bool kTerms2>
 __global__ void __launch_bounds__(32 * kRouteRowsPerCta) routeStageKernel(RouteStageParams p, bool pdl)
 {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
@@ -57,7 +57,18 @@ __global__ void __launch_bounds__(32 * kRouteRowsPerCta) routeStageKernel(RouteS
     float const* logits = p.logits + row * p.logitStride;
     for (int j = lane; j < p.numExperts; j += 32)
     {
-        float const sg = route_quant::sigmoidAccurate(logits[j]);
+        float logit;
+        if constexpr (kTerms2)
+        {
+            // The stock reduce's sum over the two terms: (0 + t0) + t1, each add rounded to nearest.
+            logit = __fadd_rn(__fadd_rn(0.F, logits[j]), logits[p.numExperts + j]);
+            p.logitsOut[row * p.outStride + j] = logit;
+        }
+        else
+        {
+            logit = logits[j];
+        }
+        float const sg = route_quant::sigmoidAccurate(logit);
         sSig[w][j] = sg;
         sBiased[w][j] = sg + static_cast<float>(p.bias[j]);
     }
@@ -76,6 +87,16 @@ __global__ void __launch_bounds__(32 * kRouteRowsPerCta) routeStageKernel(RouteS
     {
         route_quant::topkWarp0<MaxE, Fp32W>(
             warp, sSig[w], sBiased[w], p.numExperts, p.topk, p.routedScalingFactor, ids, weights);
+        if (p.routedPerRank > 0)
+        {
+            // B18 at EP > 1: the routed id in the expert layout with one shared-expert copy at the end of each rank.
+            __syncwarp();
+            for (int k = lane; k < p.topk; k += 32)
+            {
+                int const id = ids[k];
+                ids[k] = id + id / p.routedPerRank;
+            }
+        }
     }
     if (p.appendedSlot >= 0 && lane == 0)
     {
@@ -85,7 +106,7 @@ __global__ void __launch_bounds__(32 * kRouteRowsPerCta) routeStageKernel(RouteS
 #endif
 }
 
-template <int MaxE, bool Fp32W>
+template <int MaxE, bool Fp32W, bool kTerms2>
 cudaError_t launchRouteStage(RouteStageParams const& p, bool pdl, cudaStream_t stream)
 {
     cudaLaunchConfig_t cfg{};
@@ -97,7 +118,7 @@ cudaError_t launchRouteStage(RouteStageParams const& p, bool pdl, cudaStream_t s
     attr[0].val.programmaticStreamSerializationAllowed = pdl ? 1 : 0;
     cfg.attrs = attr;
     cfg.numAttrs = 1;
-    return cudaLaunchKernelEx(&cfg, routeStageKernel<MaxE, Fp32W>, p, pdl);
+    return cudaLaunchKernelEx(&cfg, routeStageKernel<MaxE, Fp32W, kTerms2>, p, pdl);
 }
 
 } // namespace
@@ -113,18 +134,32 @@ cudaError_t invokeRouteStage(RouteStageParams const& params, bool pdl, cudaStrea
         || params.topk > 32 || params.topk > params.numExperts || params.logitStride < params.numExperts
         || (params.numRows > 1
             && (params.indexStride < params.topk + (params.appendedSlot >= 0 ? 1 : 0)
-                || params.weightStride < params.topk + (params.appendedSlot >= 0 ? 1 : 0))))
+                || params.weightStride < params.topk + (params.appendedSlot >= 0 ? 1 : 0)))
+        || params.routedPerRank < 0 || params.terms < 1 || params.terms > 2
+        || (params.terms == 2
+            && (params.logitsOut == nullptr || params.logitStride < 2 * params.numExperts
+                || params.outStride < params.numExperts)))
     {
         return cudaErrorInvalidValue;
+    }
+    if (params.terms == 2)
+    {
+        if (params.numExperts <= 128)
+        {
+            return params.fp32Weight ? launchRouteStage<128, true, true>(params, pdl, stream)
+                                     : launchRouteStage<128, false, true>(params, pdl, stream);
+        }
+        return params.fp32Weight ? launchRouteStage<256, true, true>(params, pdl, stream)
+                                 : launchRouteStage<256, false, true>(params, pdl, stream);
     }
     // The stock route-quant's expert tier (128 up to 128 experts, else 256) and weight form.
     if (params.numExperts <= 128)
     {
-        return params.fp32Weight ? launchRouteStage<128, true>(params, pdl, stream)
-                                 : launchRouteStage<128, false>(params, pdl, stream);
+        return params.fp32Weight ? launchRouteStage<128, true, false>(params, pdl, stream)
+                                 : launchRouteStage<128, false, false>(params, pdl, stream);
     }
-    return params.fp32Weight ? launchRouteStage<256, true>(params, pdl, stream)
-                             : launchRouteStage<256, false>(params, pdl, stream);
+    return params.fp32Weight ? launchRouteStage<256, true, false>(params, pdl, stream)
+                             : launchRouteStage<256, false, false>(params, pdl, stream);
 }
 
 } // namespace minimaxM31
