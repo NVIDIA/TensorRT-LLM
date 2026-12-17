@@ -590,6 +590,220 @@ def test_routed_targets_opt_in_to_multimodal_breakable_cuda_graphs() -> None:
         assert vars(cls)["supports_multimodal_breakable_cuda_graph"] is True
 
 
+def _encoder_dp_text_config(num_layers: int = 1) -> NemotronShortcutTextConfig:
+    text = NemotronShortcutTextConfig(
+        dtype=torch.bfloat16,
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=64,
+        index_topk=16,
+        index_head_dim=64,
+        gdp_num_heads=4,
+        gdp_num_groups=4,
+        gdp_head_dim=32,
+        gdp_key_head_dim=128,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=64,
+        moe_shared_expert_intermediate_size=64,
+        moe_latent_size=32,
+        block_types=["shortcut_moe_attn"] * num_layers,
+        residual_in_fp32=True,
+        moe_router_bias_space="logit",
+        gdp_g_clamp_value=20.0,
+    )
+    text.media_config = {
+        "vision_config": _small_media_config().vision_config.to_dict(),
+        "vision_feature_layer": -1,
+        "multimodal_projector_bias": False,
+        "projector_hidden_act": "gelu",
+        "projector_norm_eps": 1e-5,
+        "spatial_merge_size": 2,
+        "image_token_id": 1,
+    }
+    return text
+
+
+def _make_encoder_dp_model(
+    rank: int,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    attention_dp: bool = False,
+    disable_encoder: bool = False,
+    pp_size: int = 1,
+    encoder_dp_size: int = 2,
+):
+    from types import SimpleNamespace
+
+    import tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder as dec_mod
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_10x__default.multimodal import (
+        ShortcutBf16ForConditionalGenerationV2,
+    )
+    from tensorrt_llm.llmapi.llm_args import MultimodalConfig
+    from tensorrt_llm.mapping import Mapping
+
+    monkeypatch.setattr(dec_mod, "allreduce_group_args", lambda mapping, strategy=0: {})
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device=0: SimpleNamespace(
+            multi_processor_count=1, major=10, minor=3, name="NVIDIA GB300"
+        ),
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    model_config = ModelConfig(
+        pretrained_config=_encoder_dp_text_config(num_layers=pp_size),
+        mapping=Mapping(
+            world_size=2 * pp_size,
+            rank=rank,
+            tp_size=2,
+            pp_size=pp_size,
+            moe_tp_size=2,
+            moe_ep_size=1,
+            enable_attention_dp=attention_dp,
+        ),
+        multimodal_config=MultimodalConfig(encoder_data_parallel_size=encoder_dp_size),
+        disable_mm_encoder=disable_encoder,
+        modeling_v2_target=ShortcutBf16ForConditionalGenerationV2,
+    )
+    return ShortcutBf16ForConditionalGenerationV2(model_config)
+
+
+def _initialize_shared_vision_weights(model) -> None:
+    generator = torch.Generator().manual_seed(23)
+    with torch.no_grad():
+        for name, parameter in model.mm_encoders["vision"].w.items():
+            base = (
+                torch.ones(parameter.shape, dtype=torch.float32)
+                if name == "ln_pre" or name.endswith("norm")
+                else torch.zeros(parameter.shape, dtype=torch.float32)
+            )
+            noise = torch.randn(parameter.shape, generator=generator, dtype=torch.float32) * 0.02
+            parameter.copy_((base + noise).to(torch.bfloat16))
+    model.mm_encoders["vision"].cache_derived_state()
+
+
+def test_encoder_data_parallel_splits_items_and_restores_prompt_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    models = [_make_encoder_dp_model(rank, monkeypatch) for rank in (0, 1)]
+    for model in models:
+        assert model._encoder_dp_configured is True
+        layout = model.model_config._mm_encoder_parallel_layout
+        assert layout is not None
+        assert layout.dp_size == 2
+        assert layout.tp_size == 1
+        assert layout.distributes_items is True
+        assert layout.collective is False
+        _initialize_shared_vision_weights(model)
+
+    generator = torch.Generator().manual_seed(31)
+
+    def patches(rows: int) -> torch.Tensor:
+        return torch.randn((rows, 12), generator=generator, dtype=torch.float32).to(torch.bfloat16)
+
+    image_large = _param("image", patches(8), size=(4, 8))
+    video = _param("video", patches(8), size=(4, 4), frames=2)
+    image_small = _param("image", patches(4), size=(4, 4))
+    params = [image_large, video, image_small]
+
+    replicated = models[0].encode_multimodal_inputs(params)
+    expected_local = [
+        models[0].encode_multimodal_inputs([image_large, image_small]),
+        models[1].encode_multimodal_inputs([video]),
+    ]
+    gathered = torch.cat(expected_local)
+    expected_calls = [
+        [((("image", 0),), (8,)), ((("image", 0),), (4,))],
+        [((("video", 0),), (8,))],
+    ]
+
+    for rank, model in enumerate(models):
+        calls = []
+        group = model.mm_encoder_groups[0]
+        original_builder = group.build_batched_input
+
+        def build_batched_input(batch, original_builder=original_builder, calls=calls):
+            calls.append(
+                [
+                    (param.item_metadata.item_refs, param.item_metadata.encoder_token_lengths)
+                    for param in batch
+                ]
+            )
+            return original_builder(batch)
+
+        model.mm_encoder_groups = (replace(group, build_batched_input=build_batched_input),)
+
+        def exchange(values, rank=rank):
+            rows = [[0] * len(values) for _ in range(2)]
+            rows[rank] = list(values)
+            return rows
+
+        def allgather(tensor, row_counts, rank=rank):
+            assert row_counts == [3, 2]
+            torch.testing.assert_close(tensor, expected_local[rank], rtol=0, atol=0)
+            return gathered
+
+        monkeypatch.setattr(model, "_exchange_encoder_status", exchange)
+        monkeypatch.setattr(model, "_allgather_encoder_dp_output", allgather)
+        output = model._run_multimodal_encoder(params)
+        assert calls == [expected_calls[rank]]
+        torch.testing.assert_close(output, replicated, rtol=0, atol=0)
+
+
+def test_encoder_data_parallel_attention_dp_layout_and_disabled_encoder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.models.modeling_multimodal_mixin import _active_encoder_layout
+
+    attention_dp_model = _make_encoder_dp_model(0, monkeypatch, attention_dp=True)
+    layout = attention_dp_model.model_config._mm_encoder_parallel_layout
+    assert layout is not None
+    assert layout.dp_size == 2
+    assert layout.tp_size == 1
+    assert layout.distributes_items is False
+    assert layout.collective is False
+
+    disabled = _make_encoder_dp_model(0, monkeypatch, disable_encoder=True)
+    assert disabled.model_config._mm_encoder_parallel_layout is None
+    assert _active_encoder_layout(disabled) is None
+
+    disabled_mismatch = _make_encoder_dp_model(
+        0, monkeypatch, disable_encoder=True, encoder_dp_size=1
+    )
+    assert disabled_mismatch.model_config._mm_encoder_parallel_layout is None
+    assert _active_encoder_layout(disabled_mismatch) is None
+
+    pp1_stage = _make_encoder_dp_model(2, monkeypatch, pp_size=2, encoder_dp_size=2)
+    assert not pp1_stage.mm_encoders
+    assert pp1_stage.model_config._mm_encoder_parallel_layout is None
+    assert _active_encoder_layout(pp1_stage) is None
+
+
+def test_replicated_vision_frontend_rejects_encoder_tensor_parallelism() -> None:
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_10x__default.multimodal import (
+        ShortcutBf16ForConditionalGenerationV2,
+    )
+    from tensorrt_llm.llmapi.llm_args import MultimodalConfig
+    from tensorrt_llm.mapping import Mapping
+
+    model_config = ModelConfig(
+        pretrained_config=_encoder_dp_text_config(),
+        mapping=Mapping(world_size=2, rank=0, tp_size=2, moe_tp_size=2, moe_ep_size=1),
+        multimodal_config=MultimodalConfig(encoder_data_parallel_size=1),
+        modeling_v2_target=ShortcutBf16ForConditionalGenerationV2,
+    )
+    with pytest.raises(ValueError, match="encoder_data_parallel_size == tensor_parallel_size"):
+        ShortcutBf16ForConditionalGenerationV2(model_config)
+
+
 def _small_media_config() -> NemotronShortcutConfig:
     text = NemotronShortcutTextConfig(hidden_size=8, dtype=torch.bfloat16)
     return NemotronShortcutConfig(
