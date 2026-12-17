@@ -20,7 +20,8 @@
   with strided query positions, and declines strided context lengths.
 * The vocab-parallel LM head's shard GEMM, at the cuBLASLt configuration its setup fixes for each row count, gives the
   stock head's bits for that row count's rows on the first, a middle and the last vocab shard, node-local (4 shards)
-  and wide (16 shards).
+  and wide (16 shards). Dropping the hand-offs of a failed step waits for a pull still writing a head output before
+  the current stream reuses that output.
 * The fused fp32 LM head gives `lm_head(x).float()` bit for bit at this ModelCore's head shape for the row counts
   it takes, and declines one row and a head that writes fp32 logits.
 * `later_key_merge.merge_later_keys` agrees with a float64 merge of the same operands, and FP8 E4M3 block keys and
@@ -417,6 +418,28 @@ def test_vocab_parallel_shard_gemm_matches_stock_head(group, rows):
                 assert torch.equal(
                     y[b * m : (b + 1) * m].view(torch.int16), expected.view(torch.int16)
                 ), (m, cfgs[m], j, b)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_discarded_pull_finishes_before_the_output_is_reused(monkeypatch):
+    # A per-position pull still writing a head output on its side stream when the step fails.
+    dest = torch.zeros(1 << 20, device="cuda")
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        torch.cuda._sleep(200_000_000)
+        dest.fill_(1.0)
+        pulled = torch.cuda.Event()
+        pulled.record(side)
+    monkeypatch.setitem(lmhead_tp._PENDING, dest.data_ptr(), [pulled])
+    shards_key = object()
+    monkeypatch.setitem(lmhead_tp._SHARDS, shards_key, ("state", 8, 7))
+    lmhead_tp.discard_handoffs()
+    assert not lmhead_tp._PENDING and not lmhead_tp._SHARDS
+    # The memory's next user writes it on the current stream, after the pull.
+    dest.fill_(2.0)
+    torch.cuda.synchronize()
+    assert bool((dest == 2.0).all())
 
 
 # -- drafter later-key merge and windowed decode -----------------------------------------------------------------------

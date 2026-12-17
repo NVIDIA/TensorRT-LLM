@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The host-side planning of the sm_103 DEP ModelCore's sparse attention, CPU only: the Q8KV4 decode indexer's
-cost-aware page partition, the decode producer's cache-layout check and the Q8KV4 decode's layout gate."""
+cost-aware page partition, the decode producer's cache-layout check and the Q8KV4 decode's layout gate, also through
+its entry points."""
 
 import math
 
@@ -144,3 +145,50 @@ def test_decode_layout_gate_declines_unpacked_or_mismatched_pages():
     # Scale pages not packed below the page dimension.
     gapped = torch.empty(4, 4, 128, 16, dtype=torch.uint8)[..., :8]
     assert not q8kv4_decode._layout_supported(q, output, k, v, gapped, gapped, "bf16")
+
+
+class _Planned(Exception):
+    """Raised by the stubbed scale check and planner: the call got past the layout gate."""
+
+
+def _reach_planning(*args, **kwargs):
+    raise _Planned
+
+
+@pytest.mark.parametrize("output_mode", ["bf16", "mxfp8"])
+@pytest.mark.parametrize("misaligned", [False, True], ids=["aligned", "misaligned"])
+def test_decode_entry_point_declines_a_misaligned_q_before_planning(
+    monkeypatch, output_mode, misaligned
+):
+    monkeypatch.setattr(q8kv4_decode, "_device_supported", lambda device: True)
+    monkeypatch.setattr(q8kv4_decode, "_unit_scale", _reach_planning)
+    monkeypatch.setattr(q8kv4_decode, "_get_or_plan", _reach_planning)
+    q, output, k, v, k_scale, v_scale = [_offset(t, 0) for t in _decode_operands()]
+    q = q.view(torch.float8_e4m3fn)
+    if misaligned:
+        q = _offset(q, 8)
+    total_q, kv_heads = q.shape[0], k.shape[1]
+    decode = q8kv4_decode.try_decode if output_mode == "bf16" else q8kv4_decode.try_decode_mxfp8
+    call = lambda: decode(  # noqa: E731
+        q,
+        k,
+        v,
+        torch.zeros(kv_heads, total_q, 16, dtype=torch.int32),
+        torch.zeros(total_q, 4, dtype=torch.int32),
+        torch.ones(total_q, dtype=torch.int32),
+        sm_scale=1.0,
+        output=output,
+        decode_query_len=1,
+        k_block_scale=k_scale,
+        v_block_scale=v_scale,
+        k_global_scale=torch.ones(1),
+        v_global_scale=torch.ones(1),
+        plan_cache={},
+    )
+    if misaligned:
+        # Declined before the scales are read or a plan is built: the caller runs the stock decode.
+        assert not call()
+    else:
+        # The same operands with an aligned q pass the gate, so the misaligned case declines on q alone.
+        with pytest.raises(_Planned):
+            call()

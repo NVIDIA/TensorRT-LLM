@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The host-side planning of the MiniMax-M3.1 sm_103 DEP ModelCore's LM heads and speculative decoding: the wide head
-group's vocab-slice layout, the top-p renorm's launch plan, the DSpark worker's preconditions and the drafter merge
-hooks' operand checks. CPU only."""
+group's vocab-slice layout, the top-p renorm's launch plan, the DSpark worker's preconditions and failed-step cleanup,
+the sampler's workspace reservation and the vocab-parallel Markov block's setup after a failure, and the drafter
+merge hooks' operand checks. CPU only."""
 
 from types import SimpleNamespace
 
@@ -16,6 +17,7 @@ try:
         decode_merge,
         later_key_merge,
         lmhead_tp,
+        markov_vp,
         sampler,
         worker,
     )
@@ -125,3 +127,113 @@ def test_decode_merge_declines_strided_metadata():
     assert not decode_merge.takes(query, key, value, cache, tables, strided_lens, window, out)
     strided_tables = torch.zeros(2, 4, dtype=torch.int32)[:, ::2]
     assert not decode_merge.takes(query, key, value, cache, strided_tables, seq_lens, window, out)
+
+
+class _StepFailed(Exception):
+    pass
+
+
+@pytest.mark.parametrize("fails", [True, False], ids=["failed-step", "successful-step"])
+def test_dspark_worker_drops_the_head_handoff_of_a_failed_step(monkeypatch, fails):
+    def base_forward(self, *args, **kwargs):
+        if fails:
+            raise _StepFailed
+        return "step"
+
+    monkeypatch.setattr(worker.DSparkWorker, "forward", base_forward)
+    handoff_key = object()
+    monkeypatch.setitem(lmhead_tp._SHARDS, handoff_key, ("state", 8, 7))
+    dep_worker = worker.DepDSparkWorker.__new__(worker.DepDSparkWorker)
+    if fails:
+        with pytest.raises(_StepFailed):
+            dep_worker.forward()
+        assert handoff_key not in lmhead_tp._SHARDS
+    else:
+        assert dep_worker.forward() == "step"
+        # A step that succeeds leaves the hand-off for its draw.
+        assert handoff_key in lmhead_tp._SHARDS
+
+
+def _stub_sampler_state(monkeypatch):
+    for name, value in (("topp_ws_bytes", 8), ("workspace", None), ("partials", None), ("sms", 0)):
+        monkeypatch.setattr(sampler._State, name, value)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(multi_processor_count=148),
+    )
+
+
+def _sampler_overrides_decline() -> bool:
+    probs = torch.zeros(2, 8, dtype=torch.float32)
+    top_p = torch.ones(2, dtype=torch.float32)
+    return sampler.top_p_renorm(probs, top_p) is None and sampler.softmax(probs, None) is None
+
+
+def test_a_failed_sampler_reservation_keeps_the_overrides_off_until_a_retry_completes(monkeypatch):
+    _stub_sampler_state(monkeypatch)
+    cpu = torch.device("cpu")
+    with monkeypatch.context() as failing:
+
+        def no_memory(*args, **kwargs):
+            raise RuntimeError("out of memory")
+
+        # The workspace is allocated; the softmax partials are not.
+        failing.setattr(torch, "empty", no_memory)
+        with pytest.raises(RuntimeError, match="out of memory"):
+            sampler.reserve(cpu)
+    assert sampler._State.workspace is not None and sampler._State.sms == 0
+    assert _sampler_overrides_decline()
+    reserved = sampler.reserve(cpu)
+    assert sampler._State.sms == 148 and sampler._State.partials is not None
+    assert reserved == (
+        sampler._State.workspace.numel()
+        + sampler._State.partials.numel() * sampler._State.partials.element_size()
+    )
+
+
+def _stub_markov_setup(monkeypatch, *, local_error, remote_failure_at_call):
+    """Stub the Markov block's setup down to its preparation and agreement steps; returns the errors each
+    agreement step was given."""
+    monkeypatch.setattr(markov_vp, "_SETUP_DONE", False)
+    monkeypatch.setattr(markov_vp, "_VP", None)
+    monkeypatch.setattr(
+        lmhead_tp,
+        "node_state",
+        lambda: SimpleNamespace(me=0, V=16, gname="group", st=torch.zeros(1), ps=[]),
+    )
+    monkeypatch.setattr(markov_vp, "_local_reason", lambda *args: "")
+    monkeypatch.setattr(markov_vp, "_state", lambda *args: SimpleNamespace())
+    monkeypatch.setattr(markov_vp, "_buffer_shapes", lambda vp: ())
+    monkeypatch.setattr(markov_vp, "_attach", lambda *args: None)
+
+    def precompile(vp):
+        if local_error:
+            raise RuntimeError("compile failed")
+
+    monkeypatch.setattr(markov_vp, "_precompile_q", precompile)
+    agreed = []
+
+    def all_ranks_ok(err, dev):
+        # Every rank's agreement: False when this rank or (at the given call) a peer reports an error.
+        agreed.append(err)
+        return not err and len(agreed) != remote_failure_at_call
+
+    monkeypatch.setattr(markov_vp, "_all_ranks_ok", all_ranks_ok)
+    return agreed
+
+
+@pytest.mark.parametrize("local_error", [True, False], ids=["local-failure", "peer-failure"])
+def test_markov_setup_publishes_nothing_after_a_failed_preparation(monkeypatch, local_error):
+    # The allocation is agreed at the first call and the local preparation at the second.
+    agreed = _stub_markov_setup(
+        monkeypatch, local_error=local_error, remote_failure_at_call=None if local_error else 2
+    )
+    weight = torch.zeros(16, 4, dtype=torch.bfloat16)
+    markov_vp.setup(weight, weight)
+    assert markov_vp._VP is None
+    assert len(agreed) == 2 and agreed[0] == ""
+    if local_error:
+        assert "local preparation failed" in agreed[1]
+    else:
+        assert agreed[1] == ""

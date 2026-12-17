@@ -222,11 +222,17 @@ def test_a_request_avoids_raising_the_busiest_rank():
     assert _plan([1000], [10_000, 900_000, 20_000], [5, 3, 3]) == [(0, 2)]
 
 
-def test_equal_rises_go_to_the_lower_tokens_plus_requests_key():
+def test_the_lower_rise_wins_when_both_ranks_hold_two_requests():
     # Both ranks hold 2 requests, so either one raises the request maximum by T. Rank 0 holds the KV maximum, so 2T
-    # tokens raise it by 2T there and not at all on rank 1: rank 1 has the lower rise and the lower key.
+    # tokens raise it by 2T more there (3T in total) and only by T on rank 1: rank 1 has the lower rise.
     plan = _plan([2 * T], [3 * T, 0], [2, 2])
     assert plan == [(0, 1)]
+
+
+def test_equal_rises_go_to_the_lower_tokens_plus_requests_key():
+    # Rank 2 holds the request and KV maxima, so a 10-token request raises neither on rank 0 or rank 1: both rises are
+    # 0. Rank 1's key (50 + 2T) is below rank 0's (100 + 2T), so rank 1 wins although rank 0 is the lower rank.
+    assert _plan([10], [100, 50, 1000], [2, 2, 3]) == [(0, 1)]
 
 
 def test_the_rise_decides_before_the_tokens_plus_requests_key():
