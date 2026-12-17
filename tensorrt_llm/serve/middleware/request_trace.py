@@ -45,7 +45,6 @@ import functools
 import hashlib
 import importlib
 import json
-import os
 import re
 import sys
 import uuid
@@ -59,6 +58,7 @@ from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from tensorrt_llm.logger import logger
+from tensorrt_llm.serve import envs
 from tensorrt_llm.serve._base.sharded_jsonl_writer import ShardedJsonlRecordWriter
 from tensorrt_llm.serve.conversation_id import extract_conversation_id_from_headers
 
@@ -873,10 +873,10 @@ class RequestTrace:
         called, not at import time, so a setting made before the server is constructed
         is seen. A plugin that cannot load raises ``ValueError``.
         """
-        output_dir = os.environ.get(REQUEST_TRACE_DIR_ENV, "").strip()
+        output_dir = envs.TRTLLM_REQUEST_TRACE_DIR.strip()
         if not output_dir:
             return None
-        identity_spec = os.environ.get(REQUEST_TRACE_IDENTITY_ENV, "").strip()
+        identity_spec = envs.TRTLLM_REQUEST_TRACE_IDENTITY.strip()
         identity = load_identity_plugin(identity_spec) if identity_spec else None
         return cls(RequestTraceWriter(output_dir), identity=identity)
 

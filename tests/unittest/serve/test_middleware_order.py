@@ -173,7 +173,7 @@ def test_request_trace_sits_inside_the_arrival_stamp_when_its_directory_is_set(s
     expected = [
         _ARRIVAL_WITH_CLOCK,
         _REQUEST_TRACE,
-        _perf(["adjusted_clock", "expose_headers", "writer"], True),
+        _perf(["adjusted_clock", "expose_headers", "input_processing_observer", "writer"], True),
     ]
     assert snapshot == expected, _failure("llm_request_trace", expected, snapshot)
 
