@@ -211,7 +211,7 @@ class Attention(nn.Module):
         )
         if get_quant_algorithm(recipe) == "plp_attention" and not self._quantization_excluded:
             self._check_plp_layer(
-                config, sequence_parallel=enable_sequence_parallel and ulysses_size * cp_size > 1
+                sequence_parallel=enable_sequence_parallel and ulysses_size * cp_size > 1
             )
         self.eps = eps
 
@@ -380,25 +380,14 @@ class Attention(nn.Module):
         # The FP8 attention output is quantized with to_out's static input scale; BF16 while False.
         self._fp8_output = False
 
-    def _check_plp_layer(self, config: DiffusionModelConfig, *, sequence_parallel: bool) -> None:
+    def _check_plp_layer(self, *, sequence_parallel: bool) -> None:
         """Raise for a layer PLP attention does not serve: one whose sequence is sharded
-        across ranks, or one of a model that runs a statically quantized FP8 checkpoint."""
-        layer = self.module_name or f"layer {self.layer_idx}"
+        across ranks."""
         if sequence_parallel:
+            layer = self.module_name or f"layer {self.layer_idx}"
             raise ValueError(
                 "PLP attention (algorithm='plp_attention') attends a whole sequence on one "
                 f"rank; {layer} is sharded by sequence parallelism (Ulysses, Attention2D or Ring)."
-            )
-        layer_quant_mode = getattr(self.quant_config, "layer_quant_mode", None)
-        if (
-            layer_quant_mode is not None
-            and layer_quant_mode.has_fp8_qdq()
-            and not self.force_dynamic_quantization
-            and not config.dynamic_weight_quant
-        ):
-            raise ValueError(
-                "PLP attention (algorithm='plp_attention') does not run with a statically "
-                f"quantized FP8 checkpoint ({layer})."
             )
 
     def _create_attention_backends(

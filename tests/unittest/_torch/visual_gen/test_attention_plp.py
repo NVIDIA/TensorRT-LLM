@@ -377,8 +377,8 @@ def test_plp_attention_module_passes_its_tensors_through(
 
 @pytest.mark.cpu_only
 def test_plp_refuses_layers_it_does_not_serve() -> None:
-    """A layer whose sequence is sharded across ranks and a model on a statically quantized
-    FP8 checkpoint raise when the layer is built."""
+    """A layer whose sequence is sharded across ranks raises when it is built; a layer of a
+    model on a statically quantized FP8 checkpoint is served."""
     recipe = _recipe("nvfp4")
     sharded = SimpleNamespace(ulysses_size=2, cp_size=1)
     config = _model_config(recipe, visual_gen_mapping=sharded)
@@ -389,15 +389,8 @@ def test_plp_refuses_layers_it_does_not_serve() -> None:
     assert type(whole.attn) is PlpAttention
 
     static_fp8 = _model_config(recipe, quant_config=QuantConfig(quant_algo=QuantAlgo.FP8))
-    with pytest.raises(ValueError, match="statically quantized FP8 checkpoint"):
-        Attention(HIDDEN_SIZE, NUM_HEADS, module_name="blocks.0.attn", config=static_fp8)
-    # FP8 projections quantized at load or per call carry no static scales.
-    layer = Attention(HIDDEN_SIZE, NUM_HEADS, config=_model_config(recipe))
-    layer.quant_config = static_fp8.quant_config
-    for dynamic in (dict(dynamic_weight_quant=True), dict(force_dynamic_quantization=True)):
-        dynamic_fp8 = static_fp8.model_copy(update=dynamic)
-        layer.force_dynamic_quantization = dynamic_fp8.force_dynamic_quantization
-        layer._check_plp_layer(dynamic_fp8, sequence_parallel=False)
+    layer = Attention(HIDDEN_SIZE, NUM_HEADS, module_name="blocks.0.attn", config=static_fp8)
+    assert type(layer.attn) is PlpAttention
 
 
 @pytest.mark.parametrize("qk_dtype", QK_DTYPES)
