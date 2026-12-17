@@ -281,6 +281,7 @@ def _held_behind_a_report(sender, reports_before_sent: int):
     return queued
 
 
+@pytest.mark.timeout(60)
 def test_a_held_slice_goes_out_once_the_report_is_sent_without_another_queue_item(monkeypatch):
     sender = _worker_sender(monkeypatch)
     queued = _held_behind_a_report(sender, reports_before_sent=1)
@@ -297,6 +298,7 @@ def test_a_held_slice_goes_out_once_the_report_is_sent_without_another_queue_ite
     assert dispatched == [queued] and sender._parked_blocked[0] == {}
 
 
+@pytest.mark.timeout(60)
 def test_a_stopping_worker_delivers_its_held_slices_and_exits(monkeypatch):
     sender = _worker_sender(monkeypatch)
     queued = _held_behind_a_report(sender, reports_before_sent=2)
