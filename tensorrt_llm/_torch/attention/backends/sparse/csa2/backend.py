@@ -439,6 +439,9 @@ class CSA2TrtllmAttention(TrtllmAttention):
         if self.gen_fmha_applies(q, metadata, args):
             return self._forward_gen_fmha(q, metadata, args)
         if args.attention_input_type == AttentionInputType.context_only:
+            # Each FP8 context call needs a fresh AttentionForwardArgs: the sparse
+            # hook writes quant_scale_qkv (and optional quant_q_buffer) in place,
+            # so reusing the same carrier hits the check below.
             if args.quant_scale_qkv is not None or args.quant_q_buffer is not None:
                 raise ValueError("CSA2 FP8 context expects unquantized BF16 Q")
             if self.runs_fused_context(metadata):
@@ -1073,9 +1076,12 @@ class CSA2TrtllmAttention(TrtllmAttention):
             # scales serve Q: the staging KV scale is derived here instead, since
             # a unit one clamps every channel the packed pools decode above 448.
             context = forward_args.attention_input_type == AttentionInputType.context_only
-            # Repeating a forward on one carrier is fine: it hands back the very
-            # buffers derived below. Any other scale describes a KV cache this path
-            # never reads, so it could only contradict the staging pool.
+            # Generation forwards may reuse a carrier because they hand back the
+            # metadata-owned staging buffers derived below (FP8 context calls need
+            # a fresh AttentionForwardArgs because this hook sets quant_scale_qkv
+            # in place, which forward() rejects on entry). Any other scale describes
+            # a KV cache this path never reads, so it could only contradict the
+            # staging pool.
             owned = metadata.stage_kv_scales
             for scale in (forward_args.kv_scale_orig_quant, forward_args.kv_scale_quant_orig):
                 if scale is not None and not any(scale is buffer for buffer in owned):
