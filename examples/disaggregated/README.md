@@ -277,36 +277,75 @@ generation_servers:
       - "localhost:8003"
 ```
 
-Native Python RankInfo authentication is optional. When `internal_request_auth_key`
+Native Python transfer authentication is optional. When `internal_request_auth_key`
 is configured, HTTP/gRPC serving forwards it to the native transfer workers;
 communicating peers must use the same key. The MPI launcher reads it from the
 disaggregated serving config; separately launched servers read their own configs.
-Without a key, workers warn and retain unauthenticated RankInfo exchange.
-No key is generated automatically, and configured peers never downgrade to an
-unauthenticated exchange.
+Without a key, workers warn and keep the unauthenticated control plane.
+No key is generated automatically, and configured peers never downgrade to
+unauthenticated messages. The key must be at least 16 bytes; 32 random bytes are
+recommended (for example `openssl rand -hex 32`). A native transfer worker that is
+given a shorter key fails at startup with an error that names
+`internal_request_auth_key`.
 
-Upgrade communicating context and generation workers together before enabling
-native authentication. Existing deployments that already set
+With a key, every native Python messenger connection between context and generation
+workers uses ZeroMQ CURVE authentication and encryption. This includes RankInfo
+requests/replies, peer registration, KV data requests, KV/aux transfer results,
+cancels, and session-quiesced notices. Workers derive separate client and server
+long-term CURVE key pairs from `internal_request_auth_key` with purpose-specific
+HMAC-SHA256 derivation. Users configure the same shared key on all communicating
+workers; no certificate files or manually maintained public-key lists are needed.
+DEALER sockets pin the derived server public key. Each ROUTER runs a local ZAP
+authenticator that accepts only the derived client public key.
+
+Authentication establishes membership in the deployment: every holder of the
+shared key is trusted and can act as any worker. Revoking a member requires
+rotating the shared key on all workers. CURVE requires a libzmq build with CURVE
+support; workers with authentication enabled fail at startup if it is unavailable.
+Each messenger owns and releases its sockets, context, and ZAP thread.
+
+libzmq establishes fresh transient keys and independent replay protection for each
+transport connection, including reconnects. Security checks happen before messages
+reach Python queues. There is no Python sequence-number window that can reject an
+already received message because a later connection delivered newer messages.
+CURVE protects the connection; application retries still need the request's
+existing state checks to avoid repeating an operation. Connection failures can
+still lose messages, and requests retain their configured transfer timeout.
+
+KV data itself moves over NIXL/UCX and is outside this protection. The control
+channel of the KV-cache bounce buffer (when
+`cache_transceiver_config.kv_cache_bounce_size_mb` is above 0) and the C++
+transceiver (`cache_transceiver_config.transceiver_runtime: CPP`) do not use
+these CURVE credentials. A worker warns when authentication and the bounce buffer
+are both enabled; securing that internal C++ channel is follow-up work.
+
+Upgrade communicating context and generation workers together, whether native
+authentication is enabled or disabled. RankInfo protocol version 7 uses typed
+discovery replies and target endpoints; mixed discovery versions are rejected.
+CURVE connections are incompatible with older native
+HMAC-over-frames authentication. Existing deployments that already set
 `internal_request_auth_key` for HTTP hand-off signing enable native authentication
-on upgrade as well. Set the same key on all communicating context/generation
-workers, or leave it unset on all of them; mixed configurations fail KV transfers.
-Older generation workers cannot decode the authenticated challenge.
+on upgrade as well. Native transfer workers require at least 16 bytes; replace
+shorter keys before upgrading. Mixed keys or authentication settings fail the ZMQ
+security handshake. The RankInfo client reports a connection authentication error
+that names `internal_request_auth_key`; an unavailable peer can instead reach the
+RankInfo deadline. HTTP hand-off signing continues to use its existing key path.
 
-For gRPC, `internal_request_auth_key` is now accepted and forwarded to native
-transfer workers; previously the serving command rejected this field in gRPC mode.
-The RankInfo exchange uses the configured KV transfer timeout as one deadline for
-both replies (60 seconds for direct callers without a transfer timeout).
-The server retains at most 4096 pending challenges, each valid for 10 seconds.
-An unauthenticated client can still exhaust this cache using fresh identities and
-cause legitimate requests to fail with "server busy"; the bound and expiry limit
-resource use but do not prevent sustained denial of service.
+For gRPC, `internal_request_auth_key` is accepted and forwarded to native transfer
+workers. RankInfo requests and replies use the native connection directly, protected
+by CURVE when the key is configured.
+Each request includes the expected target endpoint, which the server checks against
+its own bound endpoint before returning metadata. The application keeps no pending
+authentication-challenge table. RankInfo does not require a second independent
+credential in addition to the CURVE credentials.
 
 Clients can then send requests to the disaggregated server at `localhost:8000`, which is an OpenAI API compatible endpoint.
 Set `internal_request_auth_key` to the same non-empty secret in the disaggregated
-server config and in each context/generation worker config. The proxy signs internal
-generation requests with this key, and generation workers reject request-supplied
-disaggregated metadata such as `ctx_info_endpoint` or `encoded_opaque_state` when
-the internal handoff does not carry a valid signature.
+server config and in each context/generation worker config; native transfer workers
+require at least 16 bytes (see above). The proxy signs internal generation requests
+with this key, and generation workers reject request-supplied disaggregated metadata
+such as `ctx_info_endpoint` or `encoded_opaque_state` when the internal handoff does
+not carry a valid signature.
 
 
 #### Sending requests to the disaggregated server

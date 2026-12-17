@@ -32,7 +32,8 @@ from tensorrt_llm._utils import get_size_in_bytes
 # Version 6 adds the optional prompt_embeds_digest key to REQUEST_DATA, the
 # report-token frame to every AUX_AGENT_RESULT, and the optional first-token
 # logprobs frame to an auxiliary SUCCESS.
-NATIVE_TRANSFER_PROTOCOL_VERSION = 6
+# Version 7 adds the discovery target endpoint and typed RankInfo replies.
+NATIVE_TRANSFER_PROTOCOL_VERSION = 7
 # A peer whose RankInfo carries no version field predates the versioned frames.
 _LEGACY_PROTOCOL_VERSION = 1
 

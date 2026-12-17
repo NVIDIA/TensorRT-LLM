@@ -329,7 +329,10 @@ def test_csa2_draft_handoff_recovers_after_same_endpoint_rollout(
         sender._rank_info_server.shutdown()
         address = urlsplit(endpoint)
         sender._rank_info_server = RankInfoServer(
-            sender._rank_info, addr=address.hostname, port=address.port
+            sender._rank_info,
+            addr=address.hostname,
+            port=address.port,
+            curve_auth=sender._curve_auth,
         )
         assert sender.rank_info_server_endpoint == endpoint
 

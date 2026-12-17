@@ -63,7 +63,7 @@ from tensorrt_llm._torch.disaggregation.native.transfer import (
     TransferWorker,
     TransferWorkerConfig,
     TxSession,
-    _validate_rank_info_auth_key,
+    _validate_native_auth_key,
     agent_recovery_supported,
 )
 from tensorrt_llm._torch.disaggregation.orchestration.cancellation import (
@@ -475,7 +475,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             else None
         )
         self._check_compatible()
-        _validate_rank_info_auth_key(cache_transceiver_config._rank_info_auth_key)
+        _validate_native_auth_key(cache_transceiver_config._native_auth_key)
         (
             enforce_physical_ownership,
             self._context_first_ownership,
@@ -579,7 +579,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 ),
                 agent_num_workers=cache_transceiver_config.nixl_num_workers,
                 agent_enable_numa_affinity=cache_transceiver_config.enable_nixl_numa_affinity,
-                rank_info_auth_key=cache_transceiver_config._rank_info_auth_key,
+                native_auth_key=cache_transceiver_config._native_auth_key,
                 recovery_fatal_callback=(
                     self._fail_unproven_transfer if recovery_enabled else None
                 ),
@@ -629,7 +629,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         # Keyed multi-rank receives agree on admission before publication.
         self._pending_rank_info_admissions = (
             {}
-            if cache_transceiver_config._rank_info_auth_key is not None and self._gen_need_sync
+            if cache_transceiver_config._native_auth_key is not None and self._gen_need_sync
             else None
         )
 

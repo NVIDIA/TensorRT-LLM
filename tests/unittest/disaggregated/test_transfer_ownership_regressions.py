@@ -5492,7 +5492,7 @@ def test_registration_raced_by_agent_recovery(monkeypatch, recovery_at: str) -> 
     receiver._incompatible_peers = {}
     receiver._sender_ep_instance_map = {}
     receiver._registrations = {}
-    receiver._rank_info_auth_key = None
+    receiver._curve_auth = None
     receiver._rank_info_timeout_s = 60.0
     sender_info = SimpleNamespace(sender_endpoints=["ctx0", "ctx1"], page_table=None)
     registrations = {"ctx0": [], "ctx1": []}
@@ -5503,10 +5503,10 @@ def test_registration_raced_by_agent_recovery(monkeypatch, recovery_at: str) -> 
             receiver._sender_ep_instance_map.clear()
             sender._agent_generation += 1
 
-    def make_messenger(*, mode, endpoint=None):
+    def make_messenger(*, mode, endpoint=None, auth, monitor_auth_failures=False):
         if endpoint == "ctx-info":
             messenger = Mock()
-            messenger.receive.return_value = [b"rank-info"]
+            messenger.receive.return_value = [MessageType.RANK_INFO_RESPONSE, b"rank-info"]
             return messenger
 
         def send(message):

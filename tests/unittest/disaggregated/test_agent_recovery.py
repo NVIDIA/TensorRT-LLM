@@ -359,7 +359,7 @@ def test_peer_replacement_is_enabled_only_for_ucx(
     agent = Mock(supports_handle_retirement=True, bounce_enabled=local_bounce)
     agent.peer_supports_bounce.return_value = False
     registrar = Mock(self_rank_info=SimpleNamespace(device_id=0, instance_rank=0))
-    sender = transfer.Sender(registrar, agent)
+    sender = transfer.Sender(registrar, agent, curve_auth=None)
     sender.shutdown = Mock()
 
     assert sender._peer_refresh_enabled is enabled

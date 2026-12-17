@@ -643,11 +643,20 @@ def _make_receiver_for_view_validation(
 
     messengers = {}
 
-    def make_messenger(*, mode: str, endpoint: str | None = None) -> Mock:
+    def make_messenger(
+        *,
+        mode: str,
+        endpoint: str | None = None,
+        auth: transfer_module.CurveAuth | None = None,
+        monitor_auth_failures: bool = False,
+    ) -> Mock:
         messenger = Mock()
         messenger.endpoint = endpoint or "tcp://receiver"
         if endpoint in sender_infos:
-            messenger.receive.return_value = [sender_infos[endpoint].to_bytes()]
+            messenger.receive.return_value = [
+                transfer_module.MessageType.RANK_INFO_RESPONSE,
+                sender_infos[endpoint].to_bytes(),
+            ]
         elif mode == "DEALER":
             messenger.receive.return_value = [transfer_module.MessageType.REGISTER_RANK_INFO_ACK]
         messengers[endpoint] = messenger
@@ -667,6 +676,7 @@ def _make_receiver_for_view_validation(
         registrar,
         Mock(),
         enforce_physical_ownership=enforce_physical_ownership,
+        curve_auth=None,
     )
     receiver._build_recv_req_info = Mock()
     receiver._request_sender_data = Mock()
@@ -759,7 +769,9 @@ def test_receiver_rejects_view_mismatch_before_registration(
         assert receiver._dealers == {}
         assert messenger_factory.call_count == 2  # Receiver listener and one info lookup.
         receiver._request_sender_data.assert_not_called()
-        messengers[bad_endpoint].send.assert_called_once_with([MessageType.REQUEST_INSTANCE_INFO])
+        messengers[bad_endpoint].send.assert_called_once_with(
+            [MessageType.REQUEST_INSTANCE_INFO, bad_endpoint.encode()]
+        )
         messengers[bad_endpoint].receive.assert_called_once_with(timeout_ms=ANY)
         messengers[bad_endpoint].stop.assert_called_once_with()
         with pytest.raises(KeyError):
@@ -983,19 +995,24 @@ def test_receiver_revalidates_incompatible_nonzero_ctx_pp_stage(
     ctx1_reg = _make_peer_registrar(ctx1_ri)
     gen_reg = _make_peer_registrar(gen_ri)
 
-    ctx0_sender = Sender(ctx0_reg, Mock(), enforce_physical_ownership=enforce_physical_ownership)
-    ctx1_sender = Sender(ctx1_reg, Mock(), enforce_physical_ownership=enforce_physical_ownership)
+    ctx0_sender = Sender(
+        ctx0_reg, Mock(), enforce_physical_ownership=enforce_physical_ownership, curve_auth=None
+    )
+    ctx1_sender = Sender(
+        ctx1_reg, Mock(), enforce_physical_ownership=enforce_physical_ownership, curve_auth=None
+    )
     ctx0_ri.self_endpoint = ctx0_sender.endpoint
     ctx1_ri.self_endpoint = ctx1_sender.endpoint
     ctx0_ri.sender_endpoints = [ctx0_sender.endpoint, ctx1_sender.endpoint]
     ctx1_ri.sender_endpoints = [ctx0_sender.endpoint, ctx1_sender.endpoint]
-    info_server = RankInfoServer(ctx0_ri)
+    info_server = RankInfoServer(ctx0_ri, curve_auth=None)
     discover = Mock(wraps=info_server._handle_rank_info_request)
     monkeypatch.setattr(info_server, "_handle_rank_info_request", discover)
     receiver = Receiver(
         gen_reg,
         Mock(),
         enforce_physical_ownership=enforce_physical_ownership,
+        curve_auth=None,
         rank_info_timeout_s=10.0,
     )
     gen_ri.self_endpoint = receiver.endpoint
@@ -1046,7 +1063,7 @@ def test_receiver_revalidates_incompatible_nonzero_ctx_pp_stage(
         )
         ctx1_reg = _make_peer_registrar(ctx1_ri)
         ctx1_sender = Sender(
-            ctx1_reg, Mock(), enforce_physical_ownership=enforce_physical_ownership
+            ctx1_reg, Mock(), enforce_physical_ownership=enforce_physical_ownership, curve_auth=None
         )
         ctx1_ri.self_endpoint = ctx1_sender.endpoint
         ctx0_ri.sender_endpoints = ctx1_ri.sender_endpoints = [
@@ -1144,11 +1161,13 @@ def test_receiver_transient_sender_load_failure_fails_promptly_and_is_retryable(
     flaky_sender = Sender(
         _make_peer_registrar(flaky_ri),
         flaky_agent,
+        curve_auth=None,
         enforce_physical_ownership=enforce_physical_ownership,
     )
     healthy_sender = Sender(
         _make_peer_registrar(healthy_ri),
         healthy_agent,
+        curve_auth=None,
         enforce_physical_ownership=enforce_physical_ownership,
     )
     flaky_ri.self_endpoint = flaky_sender.endpoint
@@ -1156,12 +1175,13 @@ def test_receiver_transient_sender_load_failure_fails_promptly_and_is_retryable(
     healthy_ri.self_endpoint = healthy_sender.endpoint
     healthy_ri.sender_endpoints = [healthy_sender.endpoint]
 
-    flaky_info = RankInfoServer(flaky_ri)
-    healthy_info = RankInfoServer(healthy_ri)
+    flaky_info = RankInfoServer(flaky_ri, curve_auth=None)
+    healthy_info = RankInfoServer(healthy_ri, curve_auth=None)
     receiver = Receiver(
         _make_peer_registrar(gen_ri),
         Mock(),
         enforce_physical_ownership=enforce_physical_ownership,
+        curve_auth=None,
         rank_info_timeout_s=30.0,
     )
     gen_ri.self_endpoint = receiver.endpoint
@@ -1269,11 +1289,17 @@ def test_receiver_registration_timeout_is_retryable(
 
     first_attempt = {"timed_out": False}
 
-    def make_dealer(*, mode: str, endpoint: str | None = None) -> Mock:
+    def make_dealer(
+        *,
+        mode: str,
+        endpoint: str | None = None,
+        auth: transfer_module.CurveAuth | None,
+        monitor_auth_failures: bool = False,
+    ) -> Mock:
         messenger = Mock()
         messenger.endpoint = endpoint or "tcp://receiver"
         if endpoint == "tcp://info":
-            messenger.receive.return_value = [sender_ri.to_bytes()]
+            messenger.receive.return_value = [MessageType.RANK_INFO_RESPONSE, sender_ri.to_bytes()]
         elif endpoint == "tcp://sender-0" and not first_attempt["timed_out"]:
             messenger.receive.return_value = [first_reply]
         elif endpoint == "tcp://sender-1" and not first_attempt["timed_out"]:
@@ -1369,12 +1395,13 @@ def test_gen_admits_healthy_peer_while_another_registration_waits(
         RankInfoServer,
         Receiver,
         TransferWorker,
+        _make_native_curve_auth,
     )
     from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
     from tensorrt_llm.disaggregated_params import DisaggregatedParams
 
     direct = path != "keyed-multi-rank"
-    key = None if direct else b"k" * 32
+    auth = _make_native_curve_auth(None if direct else b"k" * 32)
     ranks = 1 if direct else 2
     barrier = threading.Barrier(2, timeout=5)
     votes = [None, None]
@@ -1416,7 +1443,7 @@ def test_gen_admits_healthy_peer_while_another_registration_waits(
         receiver = Receiver(
             _make_peer_registrar(rank_info("gen", rank)),
             Mock(),
-            rank_info_auth_key=key,
+            curve_auth=auth,
             rank_info_timeout_s=10.0,
         )
         receiver._sender_ep_instance_map["tcp://healthy"] = rank_info("healthy")
@@ -1477,12 +1504,12 @@ def test_gen_admits_healthy_peer_while_another_registration_waits(
             worker.shutdown()
 
     with (
-        ZMQMessenger("ROUTER", "tcp://127.0.0.1:*") as fast,
-        ZMQMessenger("ROUTER", "tcp://127.0.0.1:*") as slow,
+        ZMQMessenger("ROUTER", "tcp://127.0.0.1:*", auth=auth) as fast,
+        ZMQMessenger("ROUTER", "tcp://127.0.0.1:*", auth=auth) as slow,
     ):
         ctx = rank_info("ctx")
         ctx.sender_endpoints = [fast.endpoint, slow.endpoint]
-        server = RankInfoServer(ctx, rank_info_auth_key=key)
+        server = RankInfoServer(ctx, curve_auth=auth)
         try:
             with ThreadPoolExecutor(max_workers=ranks) as pool:
                 futures = [pool.submit(run_gen, rank) for rank in range(ranks)]
@@ -1746,13 +1773,16 @@ def test_peer_registrar_incompatible_peer_raises():
         reg.register(peer_ri.instance_name, peer_ri.instance_rank, peer_ri)
 
 
-def test_peer_registrar_rejects_mismatched_protocol_version():
+@pytest.mark.parametrize(
+    "peer_version", [NATIVE_TRANSFER_PROTOCOL_VERSION - 1, NATIVE_TRANSFER_PROTOCOL_VERSION + 1]
+)
+def test_peer_registrar_rejects_mismatched_protocol_version(peer_version):
     # A peer whose native transfer protocol version differs is rejected at
     # registration, before any other RankInfo field is trusted.
     self_rankinfo = make_rankinfo(instance_name="local")
     reg = _make_peer_registrar(self_rankinfo)
     peer_ri = make_rankinfo(instance_name="peer", instance_rank=4, page_table=make_page_table())
-    peer_ri.protocol_version = NATIVE_TRANSFER_PROTOCOL_VERSION + 1
+    peer_ri.protocol_version = peer_version
     with pytest.raises(ValueError, match="protocol version"):
         reg.register(peer_ri.instance_name, peer_ri.instance_rank, peer_ri)
 
