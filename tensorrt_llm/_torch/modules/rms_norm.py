@@ -14,7 +14,8 @@
 # limitations under the License.
 
 import enum
-from types import EllipsisType  # https://stackoverflow.com/a/66636313
+# https://stackoverflow.com/a/66636313
+from types import EllipsisType, ModuleType
 from typing import NamedTuple, Optional, Tuple, TypeAlias, Union, cast
 
 import torch
@@ -41,6 +42,7 @@ _WS_MAX_N = 16384
 # Measured at N=7168 on GB200 (ws first overtakes at M=4096, ~6% faster;
 # M<=3072 favors reduce_fusion).
 _WS_M_THRESHOLD = 4096
+_custom_ops: Optional[ModuleType] = None
 
 
 class Fp8NormOutput(NamedTuple):
@@ -217,26 +219,25 @@ class RMSNorm(nn.Module):
                 )
         elif IS_FLASHINFER_AVAILABLE and hidden_states.dtype in (
                 torch.float16, torch.bfloat16):
-            from ..custom_ops import (flashinfer_fused_add_rmsnorm,
-                                      flashinfer_gemma_fused_add_rmsnorm,
-                                      flashinfer_gemma_rmsnorm,
-                                      flashinfer_rmsnorm)
+            global _custom_ops
+            if _custom_ops is None:
+                from .. import custom_ops
+                _custom_ops = custom_ops
             if residual is not None:
                 if not self.use_gemma:
-                    flashinfer_fused_add_rmsnorm(hidden_states, residual,
-                                                 self.weight,
-                                                 self.variance_epsilon)
+                    _custom_ops.flashinfer_fused_add_rmsnorm(
+                        hidden_states, residual, self.weight,
+                        self.variance_epsilon)
                 else:
-                    flashinfer_gemma_fused_add_rmsnorm(hidden_states, residual,
-                                                       self.weight,
-                                                       self.variance_epsilon)
+                    _custom_ops.flashinfer_gemma_fused_add_rmsnorm(
+                        hidden_states, residual, self.weight,
+                        self.variance_epsilon)
             else:
                 if not self.use_gemma:
-                    hidden_states = flashinfer_rmsnorm(hidden_states,
-                                                       self.weight,
-                                                       self.variance_epsilon)
+                    hidden_states = _custom_ops.flashinfer_rmsnorm(
+                        hidden_states, self.weight, self.variance_epsilon)
                 else:
-                    hidden_states = flashinfer_gemma_rmsnorm(
+                    hidden_states = _custom_ops.flashinfer_gemma_rmsnorm(
                         hidden_states, self.weight, self.variance_epsilon)
         else:
             input_dtype = hidden_states.dtype

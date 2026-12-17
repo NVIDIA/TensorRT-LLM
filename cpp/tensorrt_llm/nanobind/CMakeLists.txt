@@ -20,6 +20,10 @@ set(TRTLLM_NB_MODULE
 # Native codec of the trtllm.engine.v1 wire, built from its own directory
 add_subdirectory(${TRT_LLM_ROOT_DIR}/tensorrt_llm/executor/native engine_wire)
 
+# Lock-free direct rank-0 gRPC ring bridge (pure C++20, no protobuf/gRPC dep)
+set(DIRECT_RING_SOURCES
+    ${TRT_LLM_ROOT_DIR}/tensorrt_llm/executor/native/direct_grpc/ringBridge.cpp)
+
 set(SRCS
     batch_manager/algorithms.cpp
     batch_manager/bindings.cpp
@@ -30,6 +34,7 @@ set(SRCS
     batch_manager/kvCacheManagerV2.cpp
     common/tllmExceptions.cpp
     csa2HostPrep/csa2HostPrep.cpp
+    ${DIRECT_RING_SOURCES}
     ${ENGINE_WIRE_SOURCES}
     executor/bindings.cpp
     executor/executorConfig.cpp
@@ -39,6 +44,7 @@ set(SRCS
     runtime/bindings.cpp
     runtime/hostfunc.cpp
     runtime/moeBindings.cpp
+    specHost/specHost.cpp
     suffixAutomaton/bindings.cpp
     testing/kvCacheManagerTestUtilBinding.cpp
     userbuffers/bindings.cpp
@@ -62,6 +68,69 @@ if(ENABLE_BOLT_COMPATIBLE)
   nanobind_add_module(${TRTLLM_NB_MODULE} NOSTRIP ${SRCS})
 else()
   nanobind_add_module(${TRTLLM_NB_MODULE} ${SRCS})
+endif()
+
+target_include_directories(
+  ${TRTLLM_NB_MODULE} PRIVATE ${TRT_LLM_ROOT_DIR}/tensorrt_llm/executor/native)
+
+if(ENABLE_NANOBIND_PROFILING)
+  file(STRINGS "${nanobind_SOURCE_DIR}/src/nb_func.cpp" TRTLLM_NB_HOOK
+       REGEX "vectorcall = nb_observed_dispatch<")
+  file(STRINGS "${nanobind_SOURCE_DIR}/src/common.cpp" TRTLLM_NB_PROPERTY_HOOK
+       REGEX "^# *include NB_PROPERTY_OBSERVER_HEADER")
+  if(NOT TRTLLM_NB_HOOK OR NOT TRTLLM_NB_PROPERTY_HOOK)
+    message(
+      FATAL_ERROR
+        "ENABLE_NANOBIND_PROFILING requires the nanobind profiler patch; apply 3rdparty/patches/nanobind_pytorch_profiler.patch to the nanobind source override"
+    )
+  endif()
+  set(TRTLLM_NB_PROFILING_RUNTIME nanobind-trtllm-profiled-static)
+  nanobind_build_library(${TRTLLM_NB_PROFILING_RUNTIME})
+  # Keep the default runtime unprofiled for other modules, including the
+  # transfer agent.
+  get_target_property(TRTLLM_NB_LINK_LIBRARIES ${TRTLLM_NB_MODULE}
+                      LINK_LIBRARIES)
+  list(FIND TRTLLM_NB_LINK_LIBRARIES "nanobind-static"
+       TRTLLM_NB_DEFAULT_RUNTIME_INDEX)
+  if(TRTLLM_NB_DEFAULT_RUNTIME_INDEX EQUAL -1)
+    message(
+      FATAL_ERROR
+        "ENABLE_NANOBIND_PROFILING requires the bindings module to link nanobind-static; unsupported nanobind runtime"
+    )
+  endif()
+  list(TRANSFORM TRTLLM_NB_LINK_LIBRARIES
+       REPLACE "^nanobind-static$" "${TRTLLM_NB_PROFILING_RUNTIME}")
+  set_property(TARGET ${TRTLLM_NB_MODULE}
+               PROPERTY LINK_LIBRARIES "${TRTLLM_NB_LINK_LIBRARIES}")
+  target_compile_features(${TRTLLM_NB_PROFILING_RUNTIME} PRIVATE cxx_std_20)
+  target_sources(${TRTLLM_NB_PROFILING_RUNTIME} PRIVATE common/callObserver.cpp)
+  target_compile_definitions(
+    ${TRTLLM_NB_PROFILING_RUNTIME}
+    PRIVATE NB_CALL_OBSERVER_HEADER="observedDispatch.h"
+            NB_PROPERTY_OBSERVER_HEADER="callObserver.h"
+            NB_NAME_PROPERTY_ACCESSORS)
+  target_compile_definitions(${TRTLLM_NB_MODULE}
+                             PRIVATE NB_NAME_PROPERTY_ACCESSORS)
+  target_include_directories(
+    ${TRTLLM_NB_PROFILING_RUNTIME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/common"
+                                           "${nanobind_SOURCE_DIR}/src")
+  target_include_directories(
+    ${TRTLLM_NB_PROFILING_RUNTIME} PRIVATE ${PROJECT_SOURCE_DIR}/include
+                                           ${TORCH_INCLUDE_DIRS})
+  target_include_directories(${TRTLLM_NB_PROFILING_RUNTIME} SYSTEM
+                             PRIVATE "${json_SOURCE_DIR}/include")
+  # The final consumer supplies the profiler implementation. The bindings module
+  # links the shared core; profilerTest links tllm::common_profiler_metadata.
+  target_link_libraries(${TRTLLM_NB_PROFILING_RUNTIME}
+                        PRIVATE ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIB})
+endif()
+
+# Override nanobind's default -Os with -O3 for host hot-loop bindings in
+# non-Debug builds.
+if(NOT MSVC)
+  set_source_files_properties(
+    specHost/specHost.cpp PROPERTIES COMPILE_OPTIONS
+                                     "$<$<NOT:$<CONFIG:Debug>>:-O3>")
 endif()
 
 # SHA-256 symbols are provided by tllm_kv_cache through the shared library. Its
@@ -96,10 +165,14 @@ target_link_libraries(
          ${CUDA_DRV_LIB}
          th_common
          pg_utils)
+target_link_libraries(
+  ${TRTLLM_NB_MODULE} PRIVATE tllm::kernel_communication tllm::kernel_stream
+                              tllm::kernel_speculative_decoding)
 target_compile_definitions(
   ${TRTLLM_NB_MODULE}
   PUBLIC TRTLLM_NB_MODULE=${TRTLLM_NB_MODULE} PYBIND11_DETAILED_ERROR_MESSAGES=1
-  PRIVATE TRTLLM_ENABLE_NCCL_PROFILING=$<BOOL:${ENABLE_NCCL_PROFILING}>)
+  PRIVATE TRTLLM_ENABLE_NCCL_PROFILING=$<BOOL:${ENABLE_NCCL_PROFILING}>
+          TRTLLM_ENABLE_NANOBIND_PROFILING=$<BOOL:${ENABLE_NANOBIND_PROFILING}>)
 
 if(NOT WIN32)
   set(TRTLLM_NB_MODULE_RPATH_LIST

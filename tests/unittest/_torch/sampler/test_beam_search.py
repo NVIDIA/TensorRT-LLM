@@ -21,13 +21,14 @@ import types
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from typing import Any, Callable, cast
+from unittest.mock import Mock
 
 import pytest
 import torch
 from test_beam_search_util import (BeamSearchTestOutput, DummyConfig,
                                    DummyConfigLoader, DummyWeightLoader,
                                    get_expected_outputs)
-from utils.util import assert_no_cuda_sync, force_ampere
+from utils.util import assert_no_cuda_sync
 
 from tensorrt_llm import LLM, DisaggregatedParams, SamplingParams, TorchLlmArgs
 from tensorrt_llm._torch.models.checkpoints import HfCheckpointLoader
@@ -1951,7 +1952,6 @@ def create_default_sampler(test_params: GeneralTestParams) -> TorchSampler:
     return sampler
 
 
-@force_ampere
 def test_beam_groups_split_context_and_generation_rows() -> None:
     """A context and a generation request with the same beam widths are sampled
     in separate steps.
@@ -2227,7 +2227,8 @@ def test_vbws_rejects_decreasing_beam_width_array(beam_width_array: list[int],
     executor = types.SimpleNamespace(
         _is_kv_manager_v2=True,
         max_beam_width=request.py_beam_width,
-        kv_cache_manager=None,
+        kv_cache_manager=types.SimpleNamespace(
+            validate_completion_capacity=Mock()),
         kv_cache_transceiver=None,
         _configure_csa2_remote_tail=lambda _request: None,
         _validate_token_id_range=lambda _request: None,

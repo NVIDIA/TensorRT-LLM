@@ -261,6 +261,7 @@ class TestTransformersGuard:
 def test_native_minicpmv4_6_config_available():
     # Once transformers>=5.7.0 is pinned, the local MiniCPMV4_6Config shim can
     # be dropped in favor of this native config.
+    # pyrefly: ignore [missing-module-attribute]
     from transformers import MiniCPMV4_6Config as HFMiniCPMV4_6Config
 
     assert HFMiniCPMV4_6Config.model_type == "minicpmv4_6"

@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Combine-deduplicating token communication: dispatch as in token_comm, combine reduces a token's expert copies
 on the destination rank and pushes one row per (src_rank, src_token)."""
 
@@ -2721,7 +2723,7 @@ class TokenCommDedup(KernelComponent):
         return current_token + global_worker_count
 
     @cute.jit
-    def reset_tail(self) -> None:
+    def reset_tail(self, pdl_after_drain: bool = False) -> None:
         """Reset communication state with the four token-in transfer warps."""
         transfer_warp_idx = self._transfer_warp_idx
         lane_idx = self._lane_idx
@@ -2755,6 +2757,8 @@ class TokenCommDedup(KernelComponent):
             epilogue_grid_sync=False,
         )
         iket.range_pop()
+        if cutlass.const_expr(pdl_after_drain):
+            cute.arch.griddepcontrol_launch_dependents()
         if cutlass.const_expr(os.environ.get("MEGA_USE_NCU", "0") == "1"):
             iket.range_push("tail.ncu_finalize")
             self._nvlink_barrier.finalize(

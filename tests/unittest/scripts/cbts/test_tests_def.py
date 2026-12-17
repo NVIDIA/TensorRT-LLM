@@ -24,7 +24,7 @@ from pathlib import Path
 import pytest
 
 __extra_import_path__ = ["~/jenkins/scripts/cbts"]
-from cbts.blocks import Stage, YAMLIndex, parse_stages_from_groovy
+from cbts.blocks import Stage, YAMLIndex, parse_stages_from_groovy, write_filtered_test_db
 from cbts.rules._helpers import strip_noop_diff_lines
 from cbts.rules.base import PRInputs, RuleResult
 from cbts.rules.tests_def import (
@@ -798,6 +798,62 @@ def _make_cohort_rule(
             name = f"{stem}-{mode}"
             stages[name] = Stage(name, stem, "x86_64", 1, 1, {"stage": mode})
     return CbtsTestsDefRule(YAMLIndex.load(test_db), stages, tmp_path)
+
+
+@pytest.mark.parametrize("register_shared_module", [True, False])
+def test_shared_test_module_selects_b200_tp1_importer(
+    tmp_path: Path, register_shared_module: bool
+) -> None:
+    # #23597 changes the helper in the TP2 test module. The TP1 wrapper
+    # is registered separately and calls the helper through a sibling import.
+    shared = "unittest/disaggregated/test_transfer_lifecycle_gpu.py"
+    tp1 = "unittest/disaggregated/test_transfer_lifecycle_tp1_gpu.py"
+    unrelated = "unittest/disaggregated/test_unrelated.py"
+    tests_dir = tmp_path / "tests/unittest/disaggregated"
+    tests_dir.mkdir(parents=True)
+    source = "def _run_transfer_lifecycle_gpu():\n    return {'UCX_NET_DEVICES': 'lo'}\n"
+    (tmp_path / "tests" / shared).write_text(source, encoding="utf-8")
+    (tmp_path / "tests" / tp1).write_text(
+        "import test_transfer_lifecycle_gpu as lifecycle\n\n"
+        "def test_cancel_late_kv_tp1():\n    lifecycle._run_transfer_lifecycle_gpu()\n",
+        encoding="utf-8",
+    )
+    test_db = tmp_path / "test-db"
+    test_db.mkdir()
+    yaml_path = test_db / "l0_dgx_b200.yml"
+    yaml_path.write_text(
+        "l0_dgx_b200:\n- condition:\n    terms:\n      system_gpu_count: 2\n  tests:\n"
+        f"  - {tp1}\n  - {unrelated}\n"
+        + (
+            f"- condition:\n    terms:\n      system_gpu_count: 4\n  tests:\n  - {shared}\n"
+            if register_shared_module
+            else ""
+        )
+        + "- condition:\n    terms:\n      system_gpu_count: 8\n  tests:\n"
+        f"  - {unrelated}\n",
+        encoding="utf-8",
+    )
+    stages = {}
+    for gpus in (2, 4, 8):
+        name = f"DGX_B200-{gpus}_GPUs-PyTorch-1"
+        stages[name] = Stage(name, "l0_dgx_b200", "x86_64", 1, 1, {"system_gpu_count": str(gpus)})
+    git_path = f"tests/{shared}"
+    diff = "@@ -1,2 +1,2 @@\n def _run_transfer_lifecycle_gpu():\n-    return {}\n"
+    diff += "+    return {'UCX_NET_DEVICES': 'lo'}\n"
+    result = CbtsTestsDefRule(YAMLIndex.load(test_db), stages, tmp_path).apply(
+        PRInputs(changed_files=[git_path], diffs={git_path: diff})
+    )
+    assert result is not None
+    expected = {"DGX_B200-2_GPUs-PyTorch-1"}
+    if register_shared_module:
+        expected.add("DGX_B200-4_GPUs-PyTorch-1")
+    assert result.affected_stages == expected
+    output = tmp_path / "filtered"
+    write_filtered_test_db(test_db, output, result.block_filters)
+    rendered = (output / yaml_path.name).read_text(encoding="utf-8")
+    assert tp1 in rendered
+    assert unrelated not in rendered
+    assert (shared in rendered) is register_shared_module
 
 
 def _m3_target(tp_size: int, sm: int = 107) -> str:

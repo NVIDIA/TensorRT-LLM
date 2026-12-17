@@ -5,6 +5,7 @@ import asyncio
 import dataclasses
 import json
 import math
+import os
 import time
 import traceback
 import weakref
@@ -124,6 +125,11 @@ class CompletionOutput:
     _incremental_states: Optional[dict] = field(default=None,
                                                 init=False,
                                                 repr=False)
+    _wire_prompt_len: int = field(default=0, init=False, repr=False)
+    _wire_prompt_text: Optional[str] = field(default=None,
+                                             init=False,
+                                             repr=False)
+    _text_append_only: bool = field(default=True, init=False, repr=False)
     # the result of result_handler passed to postprocess workers
     _postprocess_result: Any = None
     # this sequence's own spec-decode counters; see _handle_sequence
@@ -145,15 +151,22 @@ class CompletionOutput:
             for name in getattr(klass, "__slots__", ()) if hasattr(self, name)
         }
         state["_incremental_states"] = None
+        state.pop("_text_append_only", None)
+        if (self._wire_prompt_len, self._wire_prompt_text) == (0, None):
+            state.pop("_wire_prompt_len", None)
+            state.pop("_wire_prompt_text", None)
         return state
 
     def __setstate__(self, state: dict) -> None:
+        state.setdefault("_wire_prompt_len", 0)
+        state.setdefault("_wire_prompt_text", None)
+        state.setdefault("_text_append_only", True)
         for name, value in state.items():
             object.__setattr__(self, name, value)
 
     @property
     def length(self) -> int:
-        return len(self.token_ids)
+        return max(0, len(self.token_ids) - self._wire_prompt_len)
 
     @property
     def routed_experts(self) -> Optional[torch.Tensor]:
@@ -185,6 +198,36 @@ class CompletionOutput:
     @property
     def logprobs_diff(self) -> TokenLogprobs | SimpleTokenLogprobs:
         return self.logprobs[self._last_logprobs_len:]
+
+
+def _apply_completion_delta(
+    target: CompletionOutput,
+    delta: "PostprocWorker.CompletionDelta",
+) -> CompletionOutput:
+    target.index = delta.index
+    target.text += delta.text_delta
+    target.token_ids.extend(delta.token_ids_delta)
+    if delta.logprobs_delta:
+        if target.logprobs is None:
+            target.logprobs = list(delta.logprobs_delta)
+        else:
+            target.logprobs.extend(delta.logprobs_delta)
+    target._last_text_len = delta.last_text_len
+    target._last_token_ids_len = delta.last_token_ids_len
+    target._last_logprobs_len = delta.last_logprobs_len
+    target.cumulative_logprob = delta.cumulative_logprob
+    target.prompt_logprobs = delta.prompt_logprobs
+    target.finish_reason = delta.finish_reason
+    target.stop_reason = delta.stop_reason
+    target.generation_logits = delta.generation_logits
+    target.additional_context_outputs = delta.additional_context_outputs
+    target.additional_generation_outputs = delta.additional_generation_outputs
+    target.disaggregated_params = delta.disaggregated_params
+    target.request_perf_metrics = delta.request_perf_metrics
+    target._wire_prompt_len = delta.wire_prompt_len
+    target._wire_prompt_text = delta.wire_prompt_text
+    target._spec_dec_counters = delta.spec_dec_counters
+    return target
 
 
 class GenerationResultBase:
@@ -219,6 +262,7 @@ class GenerationResultBase:
         # is permanently failed: result()/aresult()/_exception() re-raise it on
         # every subsequent call instead of looking successful.
         self._terminal_error: Optional[BaseException] = None
+        self._prompt_logprob_tail_id: int | None = None
         self._aborted = False
         # Per-output string stop reasons matched during detokenization.
         self._str_stopped_outputs: Dict[int, str] = {}
@@ -226,11 +270,17 @@ class GenerationResultBase:
         self.candidate_metrics: list[dict] = []
         self.candidate_metric_records: list[PerfMetricsRecord] = []
         self.trace_headers: Optional[dict[str, str]] = None
-        # Multi-beam search does not report logprobs incrementally: each response
-        # carries the full list, so it is sliced against _last_logprobs_len rather
-        # than appended wholesale.
-        self._logprobs_reported_cumulatively = (sampling_params.use_beam_search
-                                                and sampling_params.best_of > 1)
+        # Multi-beam search (including variable-width schedules that widen
+        # beyond 1 via beam_width_array, matching C++ checkBeamWidthArray)
+        # reports tokens/logprobs cumulatively rather than incrementally.
+        beam_width_array = getattr(sampling_params, "beam_width_array", None)
+        base_beam_width = (sampling_params.best_of
+                           if sampling_params.use_beam_search else 1)
+        effective_beam_width = max(
+            base_beam_width,
+            max(beam_width_array) if beam_width_array else 1,
+        )
+        self._logprobs_reported_cumulatively = effective_beam_width > 1
 
         if has_event_loop():
             self.aqueue = AsyncQueue()
@@ -381,18 +431,59 @@ class GenerationResultBase:
         output._last_logprobs_len = len(output.logprobs)
         output._spec_dec_counters = _SpecDecCounters()
         decoder_output_prefix = ()
-        if (self.sampling_params.exclude_input_from_output
-                or getattr(self, "_streaming", False)):
+        prompt_prefix = ()
+        wire_generated_only = bool(
+            getattr(getattr(self, "_generation_request", None),
+                    "_wire_generated_only", False))
+        # A sequence cancelled before its first token reports no output, so
+        # it gets no forced decoder prefix (and no prefix logprob to match).
+        cancelled_without_tokens = (finish_reasons and finish_reasons[src_idx]
+                                    == tllm.FinishReason.CANCELLED
+                                    and not output.token_ids
+                                    and not output_token_ids[src_idx])
+        if (not cancelled_without_tokens and
+            (self.sampling_params.exclude_input_from_output
+             or getattr(self, "_streaming", False) or wire_generated_only)):
             decoder_output_prefix = \
                 self.sampling_params._decoder_output_token_prefix
-        if self.sampling_params.use_beam_search:
+        if ((not cancelled_without_tokens
+             or not getattr(self, "_streaming", False))
+                and not self.sampling_params.exclude_input_from_output
+                and wire_generated_only):
+            prompt_prefix = getattr(self, "prompt_token_ids", ())
+            # When the forced decoder prefix (e.g. BART/mBART BOS) is already
+            # the tail of prompt_token_ids, strip it from the echoed prompt so
+            # decoder_output_prefix emits it once and keeps it counted in
+            # output.length and output.logprobs.
+            if (decoder_output_prefix
+                    and len(prompt_prefix) >= len(decoder_output_prefix)
+                    and tuple(prompt_prefix[-len(decoder_output_prefix):])
+                    == tuple(decoder_output_prefix)):
+                prompt_prefix = prompt_prefix[:-len(decoder_output_prefix)]
+            output._wire_prompt_len = len(prompt_prefix)
+        if self._logprobs_reported_cumulatively:
             # Beam search enforces returning all generated tokens
+            previous_token_ids = output.token_ids
             output.token_ids = [
+                *prompt_prefix,
                 *decoder_output_prefix,
                 *output_token_ids[src_idx],
             ]
+            if prompt_prefix or previous_token_ids:
+                common_len = 0
+                for prev_id, cur_id in zip(previous_token_ids,
+                                           output.token_ids):
+                    if prev_id != cur_id:
+                        break
+                    common_len += 1
+                output._last_token_ids_len = min(output._last_token_ids_len,
+                                                 common_len)
+                output._last_logprobs_len = min(
+                    output._last_logprobs_len,
+                    max(0, common_len - output._wire_prompt_len))
         else:
-            if decoder_output_prefix and not output.token_ids:
+            if not output.token_ids:
+                output.token_ids.extend(prompt_prefix)
                 output.token_ids.extend(decoder_output_prefix)
             output.token_ids.extend(output_token_ids[src_idx])
 
@@ -406,11 +497,18 @@ class GenerationResultBase:
         # prompt logprobs handling
         if logprobs_result and logprobs_result.prompt is not None:
             output.prompt_logprobs = logprobs_result.prompt
+        # The last prompt row targets the first generated token, even when
+        # a stop sequence later hides it from the visible completion.
+        if (seq_idx == 0 and output.prompt_logprobs
+                and self._prompt_logprob_tail_id is None):
+            idx = output._wire_prompt_len + len(decoder_output_prefix)
+            if idx < len(output.token_ids):
+                self._prompt_logprob_tail_id = output.token_ids[idx]
         # Generation logprobs are computed by the sampler.
         if has_sampler_outputs and (log_probs :=
                                     response_tensors.log_probs) is not None:
             # handle logprobs directly from response tensors given by sampler
-            if decoder_output_prefix and self.sampling_params.use_beam_search:
+            if decoder_output_prefix and self._logprobs_reported_cumulatively:
                 output.logprobs = [
                     *self._get_decoder_output_prefix_logprobs(),
                     *log_probs[src_idx],
@@ -419,8 +517,7 @@ class GenerationResultBase:
                 assert output._last_logprobs_len <= len(log_probs[src_idx]), (
                     f"_last_logprobs_len ({output._last_logprobs_len}) > log_probs length ("
                     f"{len(log_probs[src_idx])})")
-                output.logprobs += log_probs[src_idx][output.
-                                                      _last_logprobs_len:]
+                output.logprobs = list(log_probs[src_idx])
             else:
                 if decoder_output_prefix and not output.logprobs:
                     output.logprobs.extend(
@@ -504,12 +601,31 @@ class GenerationResultBase:
                 output.finish_reason = 'stop'
             elif finish_reasons[src_idx] == tllm.FinishReason.STOP_WORDS:
                 output.finish_reason = 'stop'
+                prompt_ids = getattr(self, "prompt_token_ids", None)
+                min_tokens = self.sampling_params.min_tokens or 0
                 for stop_reason, stop_ids in self.sampling_params._get_stop_reasons_and_words(
                 ):
-                    if output.token_ids[-len(stop_ids):] == stop_ids:
+                    if not stop_ids:
+                        continue
+                    if len(stop_ids) == 1 and output.length - 1 < min_tokens:
+                        continue
+                    trim_len = 0
+                    if output.length >= len(stop_ids) and output.token_ids[
+                            -len(stop_ids):] == stop_ids:
+                        trim_len = len(stop_ids)
+                    elif (prompt_ids and 0 < output.length < len(stop_ids)
+                          and len(prompt_ids) + output.length >= len(stop_ids)):
+                        prompt_part = len(stop_ids) - output.length
+                        gen_part = output.length
+                        if (list(prompt_ids[-prompt_part:])
+                                == stop_ids[:prompt_part]
+                                and output.token_ids[-gen_part:]
+                                == stop_ids[prompt_part:]):
+                            trim_len = gen_part
+                    if trim_len:
                         output.stop_reason = stop_reason
                         if not self.sampling_params.include_stop_str_in_output:
-                            self._trim_stop_word_outputs(output, len(stop_ids))
+                            self._trim_stop_word_outputs(output, trim_len)
                         break
             elif finish_reasons[src_idx] == tllm.FinishReason.LENGTH:
                 output.finish_reason = 'length'
@@ -600,11 +716,21 @@ class GenerationResultBase:
                                                0)
             self.ctx_first_begin = getattr(response, 'ctx_first_begin', -1)
             self.ctx_num_chunks = getattr(response, 'ctx_num_chunks', 0)
-            if isinstance(response.res, CompletionOutput):
-                # in streaming mode
+            if isinstance(response.res, PostprocWorker.SequenceOutputs):
+                for seq_idx, output in enumerate(response.res.outputs):
+                    if isinstance(output, PostprocWorker.CompletionDelta):
+                        _apply_completion_delta(self._outputs[seq_idx], output)
+                    else:
+                        self._outputs[seq_idx] = output
+            elif isinstance(response.res, PostprocWorker.CompletionDelta):
+                _apply_completion_delta(self._outputs[0], response.res)
+            elif isinstance(response.res, CompletionOutput):
                 self._outputs[0] = response.res
             else:
                 self._outputs[0]._postprocess_result = response.res
+
+            if getattr(response, 'context_logits', None) is not None:
+                self._context_logits = response.context_logits
 
             self._outputs[
                 0].request_perf_metrics = response.request_perf_metrics
@@ -635,7 +761,10 @@ class GenerationResultBase:
                     response.request_perf_metrics)
                 # On the non-streaming path, response.res is not a CompletionOutput, so
                 # token_ids/finish_reason must be carried separately and applied here.
-                if not isinstance(response.res, CompletionOutput):
+                if not isinstance(
+                        response.res,
+                    (CompletionOutput, PostprocWorker.CompletionDelta,
+                     PostprocWorker.SequenceOutputs)):
                     if response.finish_reason is not None:
                         self._outputs[0].finish_reason = response.finish_reason
                     if response.num_generated_tokens is not None:
@@ -644,7 +773,9 @@ class GenerationResultBase:
                         ] * response.num_generated_tokens  # placeholder for tracing token_ids.length
                 self.do_tracing(self._outputs[0], req_perf_metrics_dict)
 
-            if response.should_abort and not self._aborted:
+            if response.abort_sent:
+                self._aborted = True
+            elif response.should_abort and not self._aborted:
                 self.abort()
 
         elif is_llm_response(response):
@@ -810,7 +941,7 @@ class GenerationResultBase:
                     handler := self._background_error_handler()):
                 handler()
         elif isinstance(response, ErrorResponse):
-            self._error_msg = response.error_msg
+            self._error_msg = str(response.error_msg)
             self._done = True
             if self._background_error_handler is not None and (
                     handler := self._background_error_handler()):
@@ -848,8 +979,7 @@ class GenerationResultBase:
         metrics_stats = {}
         if output.finish_reason:
             metrics_stats.update({FINISH_REASON_LABEL: output.finish_reason})
-        processed_metrics_stat = _process_req_perf_metrics(
-            stats, len(output.token_ids))
+        processed_metrics_stat = _process_req_perf_metrics(stats, output.length)
         # Count the transfer once on the generation endpoint.
         if sequence_index != 0 or (self.disaggregated_params is not None
                                    and self.disaggregated_params.request_type
@@ -895,12 +1025,16 @@ class GenerationResultBase:
             if output.prompt_logprobs and prompt_token_ids:
                 try:
                     prompt_lps = []
-                    for i, entry in enumerate(output.prompt_logprobs):
-                        if i >= len(prompt_token_ids):
+                    # Each row predicts the next token. The last row
+                    # predicts the first token that the engine generates.
+                    for pos, entry in enumerate(output.prompt_logprobs, 1):
+                        if pos > len(prompt_token_ids):
                             break
-                        token_id = prompt_token_ids[i]
                         if isinstance(entry, dict):
-                            if token_id in entry:
+                            token_id = (prompt_token_ids[pos]
+                                        if pos < len(prompt_token_ids) else
+                                        self._prompt_logprob_tail_id)
+                            if token_id is not None and token_id in entry:
                                 lp_obj = entry[token_id]
                                 lp = lp_obj.logprob if hasattr(
                                     lp_obj, 'logprob') else float(lp_obj)
@@ -912,7 +1046,7 @@ class GenerationResultBase:
                         ppl = math.exp(-mean_lp)
                         if math.isfinite(ppl):
                             metrics_stats[MetricNames.PREFILL_PERPLEXITY] = ppl
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, OverflowError):
                     logger.debug("Failed to compute prefill perplexity:\n"
                                  f"{traceback.format_exc()}")
 
@@ -928,7 +1062,8 @@ class GenerationResultBase:
                     gen_lps = []
                     for i, entry in enumerate(output.logprobs):
                         if isinstance(entry, dict):
-                            token_id = output.token_ids[i] if i < len(
+                            idx = i + output._wire_prompt_len
+                            token_id = output.token_ids[idx] if idx < len(
                                 output.token_ids) else None
                             if token_id is not None and token_id in entry:
                                 lp_obj = entry[token_id]
@@ -1060,6 +1195,14 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
     # import once and avoid cyclic import
     from .postproc_worker import PostprocWorker
 
+    # Frontend postprocessing can retain the original prompt locally.
+    _generation_request: Optional["GenerationRequest"] = None
+
+    @property
+    def prompt_token_ids(self) -> List[int]:
+        request = self._generation_request
+        return request.prompt_token_ids if request is not None else []
+
     def __init__(self,
                  id: int,
                  sampling_params: SamplingParams,
@@ -1135,8 +1278,8 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
 
             can_decode_incrementally = (
                 hasattr(self.tokenizer, 'decode_incrementally')
-                and self._streaming
-                and not self.sampling_params.use_beam_search)
+                and self._streaming and not self.sampling_params.use_beam_search
+                and not self._logprobs_reported_cumulatively)
             for seq_idx, beam_output in enumerate(self._outputs):
                 output_key = id(beam_output)
                 if (not self.sampling_params.use_beam_search
@@ -1179,6 +1322,7 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
                         and token_ids[-1] == self.sampling_params.end_id
                         and token_ids[-1] == self.tokenizer.eos_token_id):
                     token_ids = token_ids[:-1]
+                previous_text = beam_output.text
                 if use_incremental:
                     beam_output.text, beam_output._incremental_states = self.tokenizer.decode_incrementally(
                         token_ids,
@@ -1188,9 +1332,11 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
                                or beam_output.finish_reason is not None),
                         stream_interval=self.sampling_params._stream_interval,
                         **kwargs)
+                    beam_output._text_append_only = True
                 else:
                     beam_output.text = self.tokenizer.decode(
                         token_ids, **kwargs)
+                    beam_output._text_append_only = False
                     if trimmed_streamed_ids:
                         # Drop the pending flush, and move the watermark to the
                         # kept ids so that later responses for sibling
@@ -1213,12 +1359,26 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
                                         (self._done or len(self._outputs) == 1)
                                         and allow_stop_check)
 
+                if beam_output._wire_prompt_len:
+                    if beam_output._wire_prompt_text is None:
+                        beam_output._wire_prompt_text = self.tokenizer.decode(
+                            beam_output.token_ids[:beam_output.
+                                                  _wire_prompt_len], **kwargs)
+                    if self.sampling_params.use_beam_search:
+                        beam_output._last_text_len = len(
+                            os.path.commonprefix(
+                                (previous_text, beam_output.text)))
                 if allow_stop_check:
+                    prompt_text_len = len(
+                        os.path.commonprefix((beam_output._wire_prompt_text
+                                              or "", beam_output.text)))
                     for stop_reason, _ in self.sampling_params._get_stop_reasons_and_words(
                     ):
-                        if isinstance(stop_reason,
-                                      str) and stop_reason in beam_output.text:
-                            stop_pos = beam_output.text.find(stop_reason)
+                        if not isinstance(stop_reason, str):
+                            continue
+                        stop_pos = beam_output.text.find(
+                            stop_reason, prompt_text_len)
+                        if stop_pos != -1:
                             if not self.sampling_params.include_stop_str_in_output:
                                 beam_output.text = beam_output.text[:stop_pos]
                             else:

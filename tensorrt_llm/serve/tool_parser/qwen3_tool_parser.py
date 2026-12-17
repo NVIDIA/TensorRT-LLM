@@ -1,6 +1,11 @@
 # Adapted from https://github.com/sgl-project/sglang/blob/083629c23564e1a64deaa052f1df5c5d914358d8/python/sglang/srt/function_call/qwen25_detector.py
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 import json
-from typing import List
+import re
+from typing import Any, List, Optional
+
+from partial_json_parser.core.options import Allow
 
 from tensorrt_llm.logger import logger
 
@@ -8,7 +13,8 @@ from ..openai_protocol import ChatCompletionToolsParam as Tool
 from .base_tool_parser import BaseToolParser
 from .core_types import (StreamingParseResult, StructureInfo, ToolCallItem,
                          _GetInfoFunc)
-from .utils import iter_delimited_spans
+from .utils import (_NON_STRICT_JSON_DECODER, _STRICT_JSON_DECODER,
+                    partial_json_loads)
 
 
 class Qwen3ToolParser(BaseToolParser):
@@ -38,6 +44,10 @@ class Qwen3ToolParser(BaseToolParser):
     _STREAM_MODE_UNDECIDED = "undecided"
     _STREAM_MODE_WRAPPED = "wrapped"
     _STREAM_MODE_BARE_JSON = "bare_json"
+    _strict_json: bool = False
+    _NON_WS_RE = re.compile(r"\S")
+    _JSON_OUTSIDE_RE = re.compile(r'["{}\[\]<\\]')
+    _JSON_STRING_RE = re.compile(r'["\\]')
 
     def __init__(self):
         """
@@ -48,9 +58,11 @@ class Qwen3ToolParser(BaseToolParser):
         self.eot_token = "\n</tool_call>"  # nosec B105
         self.tool_call_separator = "\n"
         self._normal_text_buffer = ""  # Buffer for handling partial end tokens
+        self._calls_started = False
         # Bare-JSON streaming fallback state (see NVBug 6240584).
         self._bare_json_buffer = ""
         self._stream_mode = self._STREAM_MODE_UNDECIDED
+        self._deferred_bare_json: Optional[tuple[Any, int, int]] = None
 
     def has_tool_call(self, text: str) -> bool:
         """Check if the text contains a Qwen 3 format tool call.
@@ -71,63 +83,465 @@ class Qwen3ToolParser(BaseToolParser):
         :param tools: List of available tools.
         :return: ParseResult indicating success or failure, consumed text, leftover text, and parsed calls.
         """
-        idx = text.find(self.bot_token)
-        normal_text = text[:idx].strip() if idx != -1 else text
-        if self.bot_token not in text:
+        search_start = 0
+        leading_ws = len(text) - len(text.lstrip())
+        if leading_ws < len(text) and text[leading_ws] in "{[":
             # Some Qwen3 chat templates (e.g. Qwen3.6 FP8 with thinking enabled)
-            # emit tool calls as bare JSON without a <tool_call> wrapper. Try
-            # to recover those before dropping the text into normal_text. Use
-            # an explicit type guard to avoid relying on AttributeError to
-            # catch scalar JSON like "42" or null.
-            #
-            # Use `raw_decode` (not `json.loads`) so a valid leading JSON
-            # object followed by trailing content is still recognized as a
-            # tool call — `json.loads` would raise `Extra data` and drop the
-            # entire text into normal_text (see NVBug 6240584 review).
-            stripped = text.strip()
-            try:
-                parsed, _end = json.JSONDecoder().raw_decode(stripped)
-            except json.JSONDecodeError:
-                return StreamingParseResult(normal_text=normal_text, calls=[])
-            if isinstance(parsed, (dict, list)):
-                calls = self.parse_base_json(parsed, tools)
-                if calls:
-                    # Match the wrapped-form convention: text outside the tool
-                    # call is not surfaced as normal_text.
-                    return StreamingParseResult(normal_text="", calls=calls)
-            return StreamingParseResult(normal_text=normal_text, calls=[])
+            # emit tool calls as bare JSON without a <tool_call> wrapper. Decode
+            # against the original text so trailing opener whitespace stays intact
+            # and any subsequent wrapped scan starts after the decoded value.
+            parsed, end, used_non_strict = self._decode_leading_json(
+                text, leading_ws)
+            if parsed is not None:
+                is_candidate = (self._is_declared_bare_tool_call(parsed, tools)
+                                if used_non_strict else
+                                self._is_tool_call_payload(parsed))
+                if is_candidate and text.find(self.bot_token, end) == -1:
+                    calls = self.parse_base_json(parsed, tools)
+                    if calls:
+                        # Match the wrapped-form convention: text outside the
+                        # tool call is not surfaced as normal_text.
+                        return StreamingParseResult(normal_text="", calls=calls)
+                search_start = end
 
-        match_result_list = [
-            body for _, _, body in iter_delimited_spans(text, self.bot_token,
-                                                        self.eot_token)
-        ]
-        calls = []
-        for match_result in match_result_list:
-            try:
-                parsed_call = json.loads(match_result.strip())
-                calls.extend(self.parse_base_json(parsed_call, tools))
-            except json.JSONDecodeError as e:
-                logger.warning(
-                    f"Failed to parse JSON part: {match_result}, JSON parse error: {str(e)}"
-                )
-                continue
+        idx = text.find(self.bot_token, search_start)
+        if idx == -1:
+            return StreamingParseResult(normal_text=text, calls=[])
+
+        normal_text = text[:idx].strip()
+        calls = self._parse_wrapped_blocks(text, idx, tools)
         return StreamingParseResult(normal_text=normal_text, calls=calls)
+
+    @staticmethod
+    def _decode_leading_json(text: str, start: int) -> tuple[Any, int, bool]:
+        try:
+            parsed, end = _STRICT_JSON_DECODER.raw_decode(text, start)
+            return parsed, end, False
+        except json.JSONDecodeError as exc:
+            if exc.msg.startswith("Invalid control character"):
+                try:
+                    parsed, end = _NON_STRICT_JSON_DECODER.raw_decode(
+                        text, start)
+                    return parsed, end, True
+                except (ValueError, RecursionError):
+                    pass
+        except (ValueError, RecursionError):
+            pass
+        return None, 0, False
+
+    @staticmethod
+    def _is_tool_call_payload(parsed: Any) -> bool:
+        return isinstance(parsed, dict) or (isinstance(parsed, list) and all(
+            isinstance(item, dict) for item in parsed))
+
+    @staticmethod
+    def _has_valid_bare_arguments(item: dict) -> bool:
+        has_args = "arguments" in item
+        has_params = "parameters" in item
+        if has_args and has_params:
+            return False
+        if has_args:
+            value = item["arguments"]
+            return value is None or isinstance(value, dict)
+        if has_params:
+            value = item["parameters"]
+            return value is None or isinstance(value, dict)
+        return len(item) == 1
+
+    def _is_declared_bare_tool_call(self, parsed: Any,
+                                    tools: List[Tool]) -> bool:
+        items = parsed if isinstance(parsed, list) else [parsed]
+        if not items or not all(isinstance(item, dict) for item in items):
+            return False
+        tool_indices = self._get_tool_indices(tools)
+        return all(
+            isinstance(item.get("name"), str) and item["name"] in tool_indices
+            and self._has_valid_bare_arguments(item) for item in items)
+
+    @classmethod
+    def _unclosed_string_state(cls, stripped: str) -> Optional[tuple[int, int]]:
+        depth = 0
+        cursor = 0
+        length = len(stripped)
+        in_string = False
+        open_pos = -1
+        while cursor < length:
+            if in_string:
+                match = cls._JSON_STRING_RE.search(stripped, cursor)
+                if match is None:
+                    return (open_pos, depth) if depth > 0 else None
+                if match.group() == "\\":
+                    cursor = match.end() + 1
+                    continue
+                in_string = False
+                cursor = match.end()
+                ws = cls._NON_WS_RE.search(stripped, cursor)
+                if ws is not None and stripped[ws.start()] not in ",}]:":
+                    return None
+            else:
+                match = cls._JSON_OUTSIDE_RE.search(stripped, cursor)
+                if match is None:
+                    return None
+                char = match.group()
+                cursor = match.end()
+                if char == '"':
+                    if depth <= 0:
+                        return None
+                    in_string = True
+                    open_pos = match.start()
+                elif char in "{[":
+                    depth += 1
+                elif char in "}]":
+                    depth -= 1
+                    if depth <= 0:
+                        return None
+                else:
+                    return None
+        return (open_pos, depth) if in_string and depth > 0 else None
+
+    def _scan_quote_segment(self, text: str, quote_pos: int,
+                            no_quote_from: int) -> tuple[tuple, int]:
+        cursor = quote_pos
+        length = len(text)
+        if no_quote_from != -1 and cursor >= no_quote_from:
+            return ("end", None, 0, 0), no_quote_from
+        while cursor < length:
+            match = self._JSON_STRING_RE.search(text, cursor)
+            if match is None:
+                new_no_quote = (cursor if no_quote_from == -1 else min(
+                    no_quote_from, cursor))
+                return ("end", None, 0, 0), new_no_quote
+            if match.group() == "\\":
+                cursor = match.end() + 1
+                continue
+            cursor = match.end()
+            break
+        else:
+            return ("end", None, 0, 0), no_quote_from
+
+        ws = self._NON_WS_RE.search(text, cursor)
+        if ws is None or text[ws.start()] not in ",}]:":
+            return ("end", None, 0, 0), no_quote_from
+
+        delta = 0
+        min_delta = 0
+        last_close_pos = -1
+        last_close_delta = 0
+        min_before_last_close = 0
+        while cursor < length:
+            match = self._JSON_OUTSIDE_RE.search(text, cursor)
+            if match is None:
+                return ("end", None, 0, 0), no_quote_from
+            char = match.group()
+            cursor = match.end()
+            if char == '"':
+                return ("jump", cursor, delta, min_delta), no_quote_from
+            if char in "{[":
+                delta += 1
+                last_close_pos = -1
+            elif char in "}]":
+                min_before_last_close = min_delta
+                delta -= 1
+                if delta < min_delta:
+                    min_delta = delta
+                last_close_pos = cursor
+                last_close_delta = delta
+            elif char == "<":
+                if (last_close_pos != -1 and last_close_delta == min_delta
+                        and min_before_last_close > last_close_delta):
+                    eot_pos = text.find(self.eot_token, last_close_pos)
+                    if (eot_pos != -1
+                            and text[last_close_pos:eot_pos].strip() == ""):
+                        return ("end", -last_close_delta, last_close_pos,
+                                eot_pos), no_quote_from
+                return ("end", None, 0, 0), no_quote_from
+            else:
+                return ("end", None, 0, 0), no_quote_from
+        return ("end", None, 0, 0), no_quote_from
+
+    def _resolve_quote_chain(
+            self, text: str, start_quote: int, start_depth: int,
+            quote_segments: dict[int, tuple],
+            no_quote_from: int) -> tuple[Optional[tuple[int, int]], int]:
+        trail: list[tuple[int, int, int]] = []
+        quote_pos = start_quote
+        depth = start_depth
+        is_first = True
+        while True:
+            if is_first:
+                seg, no_quote_from = self._scan_quote_segment(
+                    text, quote_pos, no_quote_from)
+            else:
+                seg = quote_segments.get(quote_pos)
+                if seg is None:
+                    seg, no_quote_from = self._scan_quote_segment(
+                        text, quote_pos, no_quote_from)
+                    quote_segments[quote_pos] = seg
+            if seg[0] == "jump":
+                _, next_quote, delta, min_delta = seg
+                if depth + min_delta <= 0:
+                    acc_delta = 0
+                    acc_min = 0
+                    for prev_quote, step_delta, step_min in reversed(trail):
+                        acc_min = min(step_min, step_delta + acc_min)
+                        acc_delta = step_delta + acc_delta
+                        quote_segments[prev_quote] = ("jump", quote_pos,
+                                                      acc_delta, acc_min)
+                    return None, no_quote_from
+                if not is_first:
+                    trail.append((quote_pos, delta, min_delta))
+                depth += delta
+                quote_pos = next_quote
+                is_first = False
+            else:
+                _, close_depth, json_end, eot_pos = seg
+                acc_delta = 0
+                acc_min = 0
+                for prev_quote, step_delta, step_min in reversed(trail):
+                    acc_min = min(step_min, step_delta + acc_min)
+                    acc_delta = step_delta + acc_delta
+                    if close_depth is not None:
+                        req_depth = close_depth - acc_delta
+                        if req_depth > 0 and req_depth + acc_min > 0:
+                            quote_segments[prev_quote] = ("end", req_depth,
+                                                          json_end, eot_pos)
+                            continue
+                    quote_segments[prev_quote] = ("end", None, 0, 0)
+                if close_depth is not None and depth == close_depth:
+                    return (json_end, eot_pos), no_quote_from
+                return None, no_quote_from
+
+    def _parse_wrapped_blocks(self, text: str, start: int,
+                              tools: List[Tool]) -> List[ToolCallItem]:
+        calls: List[ToolCallItem] = []
+        pos = start
+        bot_len = len(self.bot_token)
+        eot_len = len(self.eot_token)
+        quote_segments: dict[int, tuple] = {}
+        no_quote_from = -1
+        failed_ends: dict[tuple[int, str], int] = {}
+
+        while True:
+            bot_pos = text.find(self.bot_token, pos)
+            if bot_pos == -1:
+                break
+            body_start = bot_pos + bot_len
+            first_eot = text.find(self.eot_token, body_start)
+            if first_eot == -1:
+                break
+
+            body = text[body_start:first_eot]
+            stripped = body.strip()
+            try:
+                parsed_call = _NON_STRICT_JSON_DECODER.decode(stripped)
+            except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+                recovered = False
+                if (stripped and stripped[0] in "{["
+                        and isinstance(exc, json.JSONDecodeError)):
+                    state = self._unclosed_string_state(stripped)
+                    if state is not None and exc.pos >= state[0]:
+                        open_pos, open_depth = state
+                        non_ws = self._NON_WS_RE.search(text, body_start)
+                        if non_ws is not None:
+                            json_start = non_ws.start()
+                            found, no_quote_from = self._resolve_quote_chain(
+                                text, json_start + open_pos + 1, open_depth,
+                                quote_segments, no_quote_from)
+                            if found is not None:
+                                json_end, eot_pos = found
+                                end_key = (json_end, text[json_start])
+                                parsed_call = None
+                                decode_ok = False
+                                if not (open_depth == 1 and failed_ends.get(
+                                        end_key, -1) > first_eot):
+                                    try:
+                                        parsed_call = _NON_STRICT_JSON_DECODER.decode(
+                                            text[json_start:json_end])
+                                        decode_ok = True
+                                    except json.JSONDecodeError as dec_exc:
+                                        if (open_depth == 1
+                                                and json_start + dec_exc.pos
+                                                > first_eot):
+                                            failed_ends[end_key] = (json_start +
+                                                                    dec_exc.pos)
+                                    except (ValueError, RecursionError):
+                                        pass
+                                if decode_ok:
+                                    if self._is_tool_call_payload(parsed_call):
+                                        calls.extend(
+                                            self.parse_base_json(
+                                                parsed_call, tools))
+                                    else:
+                                        logger.warning(
+                                            f"Failed to parse JSON part: {text[body_start:eot_pos]}, "
+                                            "expected JSON object or list of objects"
+                                        )
+                                    pos = eot_pos + eot_len
+                                    recovered = True
+                if not recovered:
+                    logger.warning(
+                        f"Failed to parse JSON part: {body}, JSON parse error: {exc}"
+                    )
+                    pos = first_eot + eot_len
+                continue
+
+            if self._is_tool_call_payload(parsed_call):
+                calls.extend(self.parse_base_json(parsed_call, tools))
+            else:
+                logger.warning(f"Failed to parse JSON part: {body}, "
+                               "expected JSON object or list of objects")
+            pos = first_eot + eot_len
+
+        return calls
+
+    def finish(self, tools: List[Tool]) -> StreamingParseResult:
+        if (self._stream_mode == self._STREAM_MODE_UNDECIDED
+                and self._bare_json_buffer):
+            first = self._resolve_undecided_buffer(tools, final=True)
+            if self._stream_mode == self._STREAM_MODE_BARE_JSON:
+                return first
+            if self._stream_mode == self._STREAM_MODE_WRAPPED:
+                rest = super().finish(tools)
+                return StreamingParseResult(
+                    normal_text=first.normal_text + rest.normal_text,
+                    calls=first.calls + rest.calls,
+                )
+        return super().finish(tools)
+
+    def _emit_bare_streaming_calls(
+            self, calls: List[ToolCallItem]) -> StreamingParseResult:
+        streaming_calls: List[ToolCallItem] = []
+        for i, call_item in enumerate(calls):
+            streaming_calls.append(
+                ToolCallItem(
+                    tool_index=i,
+                    name=call_item.name,
+                    parameters="",
+                ))
+            if call_item.parameters:
+                streaming_calls.append(
+                    ToolCallItem(
+                        tool_index=i,
+                        parameters=call_item.parameters,
+                    ))
+        self._stream_mode = self._STREAM_MODE_BARE_JSON
+        self._bare_json_buffer = ""
+        self._deferred_bare_json = None
+        self.current_tool_id = max(0, len(calls) - 1)
+        self.current_tool_name_sent = True
+        return StreamingParseResult(normal_text="", calls=streaming_calls)
+
+    def _switch_to_wrapped_after_prefix(
+            self, accumulated: str, end: int,
+            tools: List[Tool]) -> StreamingParseResult:
+        # Decoded prefix is content before any wrapped call; forward only the
+        # tail so markers inside the decoded JSON value are not re-scanned.
+        self._stream_mode = self._STREAM_MODE_WRAPPED
+        prefix = accumulated[:end]
+        tail = accumulated[end:]
+        self._bare_json_buffer = ""
+        self._deferred_bare_json = None
+        wrapped = self._wrapped_streaming(tail, tools)
+        return StreamingParseResult(
+            normal_text=prefix + wrapped.normal_text,
+            calls=wrapped.calls,
+        )
+
+    def _resolve_undecided_buffer(self,
+                                  tools: List[Tool],
+                                  *,
+                                  final: bool = False) -> StreamingParseResult:
+        accumulated = self._bare_json_buffer
+        if self._deferred_bare_json is not None:
+            parsed, end, scan_pos = self._deferred_bare_json
+            if accumulated.find(self.bot_token, scan_pos) != -1:
+                return self._switch_to_wrapped_after_prefix(
+                    accumulated, end, tools)
+            if not final:
+                next_scan = max(end, len(accumulated) - len(self.bot_token) + 1)
+                self._deferred_bare_json = (parsed, end, next_scan)
+                return StreamingParseResult()
+            self._deferred_bare_json = None
+            calls = self.parse_base_json(parsed, tools)
+            if calls:
+                return self._emit_bare_streaming_calls(calls)
+            return self._switch_to_wrapped_after_prefix(accumulated, end, tools)
+
+        leading_ws = len(accumulated) - len(accumulated.lstrip())
+        if leading_ws >= len(accumulated):
+            return StreamingParseResult()
+
+        if accumulated[leading_ws] not in "{[":
+            if (not final and self.bot_token not in accumulated and
+                    self._ends_with_partial_token(accumulated, self.bot_token)):
+                return StreamingParseResult()
+
+            return self._switch_to_wrapped_after_prefix(accumulated, 0, tools)
+
+        parsed, end, used_non_strict = self._decode_leading_json(
+            accumulated, leading_ws)
+        if parsed is None:
+            if accumulated.find(self.bot_token, leading_ws) != -1:
+                if final:
+                    return self._switch_to_wrapped_after_prefix(
+                        accumulated, 0, tools)
+                try:
+                    partial_json_loads(accumulated[leading_ws:],
+                                       Allow.ALL,
+                                       strict=False)
+                except (ValueError, IndexError, AssertionError, RecursionError):
+                    return self._switch_to_wrapped_after_prefix(
+                        accumulated, 0, tools)
+            return StreamingParseResult()
+
+        has_bot_in_tail = accumulated.find(self.bot_token, end) != -1
+        if not has_bot_in_tail:
+            if used_non_strict:
+                if self._is_declared_bare_tool_call(parsed, tools):
+                    if not final:
+                        next_scan = max(
+                            end,
+                            len(accumulated) - len(self.bot_token) + 1)
+                        self._deferred_bare_json = (parsed, end, next_scan)
+                        return StreamingParseResult()
+                    calls = self.parse_base_json(parsed, tools)
+                    if calls:
+                        return self._emit_bare_streaming_calls(calls)
+            else:
+                if (not final and self._ends_with_partial_token(
+                        accumulated[end:], self.bot_token)):
+                    return StreamingParseResult()
+                if self._is_tool_call_payload(parsed):
+                    calls = self.parse_base_json(parsed, tools)
+                    if calls:
+                        return self._emit_bare_streaming_calls(calls)
+
+        return self._switch_to_wrapped_after_prefix(accumulated, end, tools)
 
     def parse_streaming_increment(self, new_text: str,
                                   tools: List[Tool]) -> StreamingParseResult:
         r"""
-        Streaming incremental parsing for Qwen 3 tool calls.
+        Parse Qwen 3 tool calls incrementally from streamed text.
 
-        Handles two shapes:
-        - Wrapped: `<tool_call>\n{...}\n</tool_call>` — delegates to the base
-          class implementation, which streams the name first and then the
-          arguments incrementally. Applies the same partial-end-token
-          scrubbing as before.
-        - Bare JSON (NVBug 6240584): when the stream never contains
-          `<tool_call>` but the accumulated buffer is a complete JSON object
-          matching `{"name": ..., "arguments"/"parameters": ...}`, parse it
-          via `parse_base_json` and emit the calls in the same
-          name-first-then-arguments pattern used by the base class.
+        Handle two shapes:
+        - Wrapped: `<tool_call>\n{...}\n</tool_call>` delegates to the base
+          streaming loop and scrubs partial end tokens. Streaming suppresses
+          text after the first `<tool_call>\n` opener (matching
+          `detect_and_parse`) and skips closed non-object or invalid-name
+          frames, while syntactically malformed frames stay unskipped (unlike
+          `detect_and_parse`). When a frame's final `name` differs from the
+          name already returned, or its final `arguments` JSON does not start
+          with the arguments already returned, the call ends without the rest
+          of its arguments and advances to later frames; earlier deltas are not
+          retracted.
+        - Bare JSON: strict leading JSON tool calls emit when the value closes,
+          if no `<tool_call>\n` has arrived in the undecided buffer; once
+          emitted, the parser stays in `bare_json` mode and drops later
+          increments. Non-strict bare calls require declared tool names with
+          unambiguous arguments/parameters (or a name-only zero-argument object)
+          and wait for `finish()`. While still
+          undecided, a `<tool_call>\n` routes the
+          decoded prefix to normal text and switches to wrapped mode.
 
         The parser picks a mode once and stays in it for the remainder of the
         stream. Modes:
@@ -138,98 +552,20 @@ class Qwen3ToolParser(BaseToolParser):
         if self._stream_mode == self._STREAM_MODE_WRAPPED:
             return self._wrapped_streaming(new_text, tools)
         if self._stream_mode == self._STREAM_MODE_BARE_JSON:
-            # Tool call already emitted; ignore any trailing text.
             return StreamingParseResult()
 
-        # Undecided: buffer and decide.
         self._bare_json_buffer += new_text
-        accumulated = self._bare_json_buffer
-
-        if self.bot_token in accumulated:
-            # Wrapped form: replay the accumulated buffer through the base
-            # streaming path.
-            self._stream_mode = self._STREAM_MODE_WRAPPED
-            replay = accumulated
-            self._bare_json_buffer = ""
-            return self._wrapped_streaming(replay, tools)
-
-        if self._ends_with_partial_token(accumulated, self.bot_token):
-            # Could still resolve into a wrapped form — keep buffering.
-            return StreamingParseResult()
-
-        stripped = accumulated.lstrip()
-        if not stripped:
-            # Only whitespace so far — keep buffering.
-            return StreamingParseResult()
-
-        if stripped[0] not in "{[":
-            # Not JSON-like at all — flush as normal text via wrapped path.
-            self._stream_mode = self._STREAM_MODE_WRAPPED
-            replay = accumulated
-            self._bare_json_buffer = ""
-            return self._wrapped_streaming(replay, tools)
-
-        # Leading `{` or `[` — could be a bare JSON tool call, or partial.
-        # Use `raw_decode` (not `json.loads`) so a complete JSON prefix
-        # followed by trailing text is emitted immediately. `json.loads`
-        # would raise `Extra data` and keep buffering forever (NVBug 6240584
-        # follow-up review).
-        try:
-            parsed, _end = json.JSONDecoder().raw_decode(stripped)
-        except json.JSONDecodeError:
-            # Not yet complete — buffer more.
-            return StreamingParseResult()
-
-        if isinstance(parsed, (dict, list)):
-            calls = self.parse_base_json(parsed, tools)
-            if calls:
-                streaming_calls: List[ToolCallItem] = []
-                for i, call_item in enumerate(calls):
-                    # Emit name first with empty parameters, then the full
-                    # arguments — mirrors the base class streaming pattern.
-                    streaming_calls.append(
-                        ToolCallItem(
-                            tool_index=i,
-                            name=call_item.name,
-                            parameters="",
-                        ))
-                    if call_item.parameters:
-                        streaming_calls.append(
-                            ToolCallItem(
-                                tool_index=i,
-                                parameters=call_item.parameters,
-                            ))
-                self._stream_mode = self._STREAM_MODE_BARE_JSON
-                self._bare_json_buffer = ""
-                # Best-effort bookkeeping for callers that inspect these.
-                # NOTE: This intentionally diverges from `BaseToolParser`,
-                # which increments `current_tool_id` past the last completed
-                # tool. The bare-JSON path emits all calls in a single batch
-                # and never falls back to wrapped streaming afterwards, so
-                # we leave `current_tool_id` at the last emitted index and
-                # `current_tool_name_sent = True` as best-effort state for
-                # any downstream inspection.
-                self.current_tool_id = max(0, len(calls) - 1)
-                self.current_tool_name_sent = True
-                # Any content after the parsed JSON value is trailing text
-                # (e.g. prose after the tool call). Drop it: `_STREAM_MODE_BARE_JSON`
-                # already suppresses subsequent chunks, and surfacing this
-                # tail as `normal_text` would flip `finish_reason` back to
-                # `stop`.
-                return StreamingParseResult(normal_text="",
-                                            calls=streaming_calls)
-
-        # Parsed as JSON but not a tool call — flush as normal text via
-        # wrapped path.
-        self._stream_mode = self._STREAM_MODE_WRAPPED
-        replay = accumulated
-        self._bare_json_buffer = ""
-        return self._wrapped_streaming(replay, tools)
+        return self._resolve_undecided_buffer(tools, final=False)
 
     def _wrapped_streaming(self, new_text: str,
                            tools: List[Tool]) -> StreamingParseResult:
         """Wrapped-form streaming: base implementation + partial-end-token scrubbing."""
+        calls_started = self._calls_started
+        self._calls_started = (calls_started
+                               or self.bot_token in self._buffer + new_text)
         result = super().parse_streaming_increment(new_text, tools)
+        if calls_started:
+            result.normal_text = ""
 
         # Handle partial end tokens that are streamed character by character.
         if result.normal_text:
@@ -257,6 +593,10 @@ class Qwen3ToolParser(BaseToolParser):
                     # No partial match, return all buffered text
                     result.normal_text = self._normal_text_buffer
                     self._normal_text_buffer = ""
+
+        if self._calls_started and not calls_started:
+            result.normal_text += self._normal_text_buffer
+            self._normal_text_buffer = ""
 
         return result
 

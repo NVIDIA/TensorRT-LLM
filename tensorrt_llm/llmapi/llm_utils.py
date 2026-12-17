@@ -39,7 +39,129 @@ from .llm_args import (CalibConfig, CudaGraphConfig, DecodeCudaGraphConfig,
 # yapf: enable
 from .tokenizer import TransformersTokenizer, load_hf_tokenizer
 # TODO[chunweiy]: move the following symbols back to utils scope, and remove the following import
-from .utils import download_hf_model, print_traceback_on_error
+from .utils import (download_hf_model, download_hf_partial,
+                    print_traceback_on_error)
+
+_REMOTE_METADATA_PATTERNS: list[str] = [
+    "config.json",
+    "generation_config.json",
+    "tokenizer*",
+    "special_tokens_map.json",
+    "added_tokens.json",
+    "vocab*",
+    "merges.txt",
+    "*.model",
+    "*.tiktoken",
+    "chat_template*",
+    "*.jinja",
+    "preprocessor_config.json",
+    "processor_config.json",
+    "image_processor_config.json",
+    "video_preprocessor_config.json",
+    "feature_extractor_config.json",
+    "tekken.json",
+    "params.json",
+]
+
+
+def tokenizer_source(spec: object) -> Path | str | None:
+    """Normalize a tokenizer or model specification for source comparison.
+
+    Args:
+        spec: Local directory path, HuggingFace Hub repo identifier, or other value.
+
+    Returns:
+        Resolved ``Path`` when ``spec`` points to an existing local directory, a
+        trimmed Hub identifier string with trailing slashes removed, or ``None``
+        when ``spec`` is empty or not a ``str``/``Path``.
+    """
+    if not isinstance(spec, (str, Path)) or not (raw := str(spec).strip()):
+        return None
+    path = Path(os.path.expanduser(raw))
+    return path.resolve() if path.is_dir() else raw.rstrip("/")
+
+
+def resolve_remote_tokenizer_dir(
+    tokenizer_spec: str | Path,
+    *,
+    model_spec: object,
+    revision: str | None,
+    tokenizer_revision: str | None,
+    trust_remote_code: bool,
+    strict_revision: bool = True,
+) -> Path | None:
+    """Resolve a tokenizer directory by downloading metadata files without weights.
+
+    Args:
+        tokenizer_spec: Local tokenizer directory or HuggingFace Hub repo ID.
+        model_spec: Associated model directory or Hub repo ID; used to inherit
+            ``revision`` when ``tokenizer_spec`` refers to the same source.
+        revision: Optional model revision pin inherited when ``tokenizer_revision``
+            is unset and ``tokenizer_spec`` matches ``model_spec``.
+        tokenizer_revision: Explicit tokenizer revision pin (takes precedence over
+            ``revision``).
+        trust_remote_code: Whether to also download ``*.py`` files for custom
+            tokenizers.
+        strict_revision: When ``True`` and a revision pin is active, raise
+            ``ValueError`` if downloading or resolving the pinned snapshot fails;
+            when ``False`` (or unpinned), log a warning and return ``None``.
+
+    Returns:
+        Local directory ``Path`` containing tokenizer metadata, or ``None`` when
+        ``tokenizer_spec`` is a non-existent local-looking path or metadata
+        download fails in non-strict/unpinned mode.
+
+    Raises:
+        ValueError: If ``strict_revision`` is ``True``, an effective revision pin is
+            present, and the Hub metadata snapshot cannot be resolved to a directory.
+    """
+    source = tokenizer_source(tokenizer_spec)
+    if isinstance(source, Path):
+        return source
+    if not source or source.startswith((".", "/", "~")):
+        return None
+
+    from huggingface_hub.errors import HfHubHTTPError
+
+    from .utils import download_hf_partial as download_metadata
+
+    download_errors: tuple[type[Exception], ...] = (
+        OSError,
+        RuntimeError,
+        ValueError,
+        HfHubHTTPError,
+    )
+    try:
+        from httpx import HTTPError as HttpxError
+    except ImportError:
+        pass
+    else:
+        download_errors = (*download_errors, HttpxError)
+
+    same_as_model = source == tokenizer_source(model_spec)
+    pin = tokenizer_revision or (revision if same_as_model else None)
+    patterns = list(_REMOTE_METADATA_PATTERNS)
+    if trust_remote_code:
+        patterns.append("*.py")
+    try:
+        snapshot = download_metadata(source,
+                                     allow_patterns=patterns,
+                                     revision=pin)
+    except download_errors as exc:
+        if strict_revision and pin is not None:
+            raise ValueError(
+                f"Failed to resolve tokenizer snapshot for {source!r} "
+                f"at revision {pin!r}: {exc}") from exc
+        logger.warning(
+            f"Failed to download tokenizer metadata for {source!r}: {exc}")
+        return None
+    if snapshot.is_dir():
+        return snapshot
+    if strict_revision and pin is not None:
+        raise ValueError(
+            f"Tokenizer snapshot for {source!r} at revision {pin!r} "
+            f"did not resolve to a local directory: {snapshot}")
+    return None
 
 
 class ModelLoader:
@@ -399,10 +521,12 @@ class CachedModelLoader:
     def __init__(self,
                  llm_args: LlmArgs,
                  mpi_session: Optional[MpiSession] = None,
-                 is_attached_frontend: bool = False):
+                 is_attached_frontend: bool = False,
+                 metadata_only_download: bool = False) -> None:
         self.llm_args = llm_args
         self.mpi_session = mpi_session
         self._is_attached_frontend = is_attached_frontend
+        self._metadata_only_download = metadata_only_download
         self._hf_model_dir: Optional[Path] = None
 
     def _submit_to_all_workers(
@@ -424,7 +548,14 @@ class CachedModelLoader:
         Also updates the model_obj.model_dir with the local model dir.
         """
         if model_obj.is_hub_model:
-            if self._is_attached_frontend:
+            if self._metadata_only_download:
+                patterns = list(_REMOTE_METADATA_PATTERNS)
+                if getattr(self.llm_args, "trust_remote_code", False):
+                    patterns.append("*.py")
+                model_dir = download_hf_partial(model_obj.model_name,
+                                                allow_patterns=patterns,
+                                                revision=revision)
+            elif self._is_attached_frontend:
                 # Attached frontends have no MPI session; resolve the cached
                 # snapshot locally, independent of their CUDA device index.
                 model_dir = download_hf_model(model_obj.model_name, revision)
@@ -441,7 +572,8 @@ class CachedModelLoader:
     def __call__(self) -> Optional[Path]:
 
         # Download speculative model from HuggingFace if needed (all backends)
-        if (self.llm_args.speculative_config is not None and
+        if (not self._metadata_only_download
+                and self.llm_args.speculative_config is not None and
                 self.llm_args.speculative_config.speculative_model is not None):
             spec_model_obj = _ModelWrapper(
                 self.llm_args.speculative_config.speculative_model)
@@ -475,13 +607,14 @@ class CachedModelLoader:
         self._hf_model_dir = self._download_hf_model_if_needed(
             self.model_loader.model_obj, revision=self.llm_args.revision)
 
-        if self.llm_args.quant_config.quant_algo is not None:
-            logger.warning(
-                "QuantConfig for pytorch backend is ignored. You can load "
-                "quantized model with hf_quant_config.json directly.")
-        # Currently, this is to make updated quant_config visible by llm.args.quant_config
-        # TODO: Unify the logics with those in tensorrt_llm/_torch/model_config.py
-        self.model_loader._update_from_hf_quant_config()
+        if not self._metadata_only_download:
+            if self.llm_args.quant_config.quant_algo is not None:
+                logger.warning(
+                    "QuantConfig for pytorch backend is ignored. You can load "
+                    "quantized model with hf_quant_config.json directly.")
+            # Currently, this is to make updated quant_config visible by llm.args.quant_config
+            # TODO: Unify the logics with those in tensorrt_llm/_torch/model_config.py
+            self.model_loader._update_from_hf_quant_config()
 
         return self._hf_model_dir
 
@@ -523,6 +656,8 @@ __all__ = [
     'update_llm_args_with_extra_dict',
     'update_llm_args_with_extra_options',
     'apply_model_defaults_to_llm_args',
+    'tokenizer_source',
+    'resolve_remote_tokenizer_dir',
 ]
 
 
@@ -759,6 +894,15 @@ def _resolve_kv_cache_manager_v2_auto(llm_args: 'TorchLlmArgs',
             "block_reuse_config.enable_branch_snapshot requires KV cache "
             "manager v2, but use_kv_cache_manager_v2='auto' resolved to V1. "
             "Set kv_cache_config.use_kv_cache_manager_v2=True explicitly.")
+    if not use_v2 and llm_args.kv_cache_config.enable_disagg_completion_reservation:
+        logger.warning(
+            "use_kv_cache_manager_v2='auto' resolved to V1; "
+            "enable_disagg_completion_reservation will not take effect. "
+            "Select a supported V2 configuration to reserve completion capacity."
+        )
+        # V1 plus the opt-in is invalid, so a reloaded dump of the resolved
+        # config would fail validation.
+        llm_args.kv_cache_config.enable_disagg_completion_reservation = False
     llm_args.kv_cache_config.use_kv_cache_manager_v2 = use_v2
     return use_v2
 

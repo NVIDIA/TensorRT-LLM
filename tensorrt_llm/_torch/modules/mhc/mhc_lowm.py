@@ -77,6 +77,14 @@ def split_max_tokens(mega_mhc: bool = True) -> int:
     return MMA_SYNC_MAX_TOKENS if mega_mhc else _SPLIT_MAX_TOKENS
 
 
+def force_mhc_deterministic() -> bool:
+    """Return True when deterministic single-tactic mHC dispatch is enabled."""
+    return (
+        os.getenv("FORCE_DETERMINISTIC", "0") == "1"
+        or os.getenv("FORCE_MHC_KERNEL_DETERMINISTIC", "0") == "1"
+    )
+
+
 def mhc_split_enabled(num_tokens: int, hidden_size: int, mult: int, mega_mhc: bool = True) -> bool:
     """Whether a boundary of ``num_tokens`` rows can take the split (critical + coefficient) path
     (``mega_mhc``: see :func:`split_max_tokens`); above ``LOWM_MAX_TOKENS`` rows its coefficients
@@ -85,11 +93,8 @@ def mhc_split_enabled(num_tokens: int, hidden_size: int, mult: int, mega_mhc: bo
         return False
     if mult != 4 or hidden_size % 256 or hidden_size // 8 > 1024:
         return False
-    # FORCE_DETERMINISTIC keeps every boundary size on mhc_fused_hc's pinned tactic.
-    return (
-        0 < num_tokens <= split_max_tokens(mega_mhc)
-        and os.getenv("FORCE_DETERMINISTIC", "0") != "1"
-    )
+    # Deterministic mHC keeps every boundary size on mhc_fused_hc's pinned tactic.
+    return 0 < num_tokens <= split_max_tokens(mega_mhc) and not force_mhc_deterministic()
 
 
 @functools.lru_cache(maxsize=None)
@@ -183,14 +188,12 @@ def _quantized_outputs(
     (``torch.ops.trtllm.mxfp8_quantize(x, True)`` / ``fp4_quantize(x, scale, 16, False, False)``),
     and the global-scale address."""
     if mxfp8:
-        return (
-            "mxfp8",
-            (
-                torch.empty((m, hidden), dtype=torch.float8_e4m3fn, device=device),
-                torch.empty((pad_up(m, 128) * hidden // 32,), dtype=torch.uint8, device=device),
-            ),
-            0,
-        )
+        from ..mxfp8_swapab import alloc_tma_padded
+
+        q, _ = alloc_tma_padded(m, hidden, dtype=torch.float8_e4m3fn, device=device)
+        # The kernel zeroes padding scale rows [m, pad_up(m, 128)).
+        sf = torch.empty((pad_up(m, 128) * hidden // 32,), dtype=torch.uint8, device=device)
+        return ("mxfp8", (q, sf), 0)
     if nvfp4_scale is not None:
         assert nvfp4_scale.dtype == torch.float32 and nvfp4_scale.numel() == 1
         return (
@@ -830,7 +833,8 @@ def mhc_post_collapse_norm(
     (when ``skip_bf16=True`` with ``mxfp8=True`` on the SM103 Cluster path, BF16 ``layer_input``
     is intentionally left unwritten and only the quantized MXFP8 output is valid).
     With ``mxfp8`` a third element holds ``torch.ops.trtllm.mxfp8_quantize(layer_input, True)``
-    (the scales of the swizzled layout's padding rows, which no product reads, are left unwritten);
+    (padding rows' scales in the 128x4 swizzled layout are zeroed in-kernel on the CuTe DSL path
+    and left unwritten on the SM103 C++ Cluster path);
     with an FP32 ``nvfp4_scale [1]`` it holds ``fp4_quantize(layer_input, nvfp4_scale, 16, False,
     False)``. With a post update the kernel reads ``residual_prev`` before its
     programmatic-dependency wait unless ``residual_after_wait`` (see ``mHC.split_hc_lagged``).
