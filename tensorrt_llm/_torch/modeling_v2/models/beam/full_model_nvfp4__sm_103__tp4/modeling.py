@@ -269,8 +269,8 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
     """The engine-facing Beam NVFP4 full model (one rank of four).
 
     The KV cache is BF16, or FP8 when the configuration's ``kv_cache_quant_algo`` is FP8
-    (``kv_cache_config.dtype="fp8"``): then the target's and the drafter's caches both hold E4M3
-    codes, each layer with its own FP32 scale from the calibration file.
+    (``kv_cache_config.dtype="fp8"``): then the target uses per-layer FP8 scales.
+    The DFlash drafter always stores its own KV in BF16.
     """
 
     # A non-speculative prefill requesting context logits projects every packed token.
@@ -318,7 +318,6 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
     def _build_dflash(self, model_config: ModelConfig, checkpoint_config: dict) -> None:
         """Compose the native DFlash drafter, worker and draft-cache choice on this target."""
         from tensorrt_llm._torch.models.modeling_speculative import (
-            _set_draft_kv_cache_quant_algo,
             external_drafter_config_kwargs,
             get_draft_model,
         )
@@ -340,7 +339,8 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
             spec_config.speculative_model,
             **external_drafter_config_kwargs(model_config, spec_config),
         )
-        _set_draft_kv_cache_quant_algo(self.draft_config, model_config)
+        # DFlash stores KV in the drafter activation dtype, independently of target FP8.
+        self.draft_config.quant_config.kv_cache_quant_algo = None
         self.draft_config.extra_attrs = model_config.extra_attrs
         check_drafter_config(
             read_config(spec_config.speculative_model),
@@ -354,23 +354,12 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
             draft.max_position_embeddings,
             spec_config,
         )
-        draft_algo = self.draft_config.quant_config.kv_cache_quant_algo
-        if (None if draft_algo is None else QuantAlgo(draft_algo)) != self.kv_cache_quant_algo:
-            raise ValueError(
-                f"the drafter's KV cache would be {draft_algo or 'BF16'} and the target's "
-                f"{self.kv_cache_quant_algo or 'BF16'}; the Beam DFlash deployment keeps both "
-                "caches in one precision"
-            )
         # The draft pages live in a KV cache manager apart from the drafter (the target's,
         # when it owns the draft layers), which the worker reads through its own pool views
         # (TRTLLM draft attention).
         self.use_separate_draft_kv_cache = should_use_separate_draft_kv_cache(spec_config)
         self.draft_model = get_draft_model(model_config, self.draft_config, None, self)
         self.draft_model.logits_processor = LogitsProcessor()
-        if self.kv_cache_quant_algo == QuantAlgo.FP8:
-            reason = self.draft_model.fp8_kv_cache_unsupported_reason()
-            if reason is not None:
-                raise ValueError(f"the drafter cannot keep an FP8 KV cache: {reason}")
         self.spec_worker = get_spec_worker(
             spec_config,
             model_config,
@@ -433,7 +422,7 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
     def _check_kv_cache_scales(self, table: Optional[dict]) -> None:
         from tensorrt_llm._torch.distributed import Distributed
 
-        from .weights import table_identity, validate_scale_count, validate_scale_selection
+        from .weights import table_identity, validate_scale_selection
 
         # Agree before entering the component's collective weight load.
         identities = Distributed.get(self.model_config.mapping).allgather(table_identity(table))
@@ -442,30 +431,19 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
             raise ValueError(
                 f"the ranks hold different FP8 KV-cache scale tables (sha256 per rank: {digests})"
             )
-        validate_scale_selection(
-            table,
-            fp8=self.kv_cache_quant_algo == QuantAlgo.FP8,
-            has_drafter=self.draft_model is not None,
-        )
-        if table is not None and self.draft_model is not None:
-            validate_scale_count(table, "draft", self.draft_model.config.num_hidden_layers)
+        validate_scale_selection(table, fp8=self.kv_cache_quant_algo == QuantAlgo.FP8)
 
     def _apply_kv_cache_scales(self, table: Optional[dict]) -> None:
         if self.kv_cache_quant_algo != QuantAlgo.FP8:
             self.kv_cache_record = {"dtype": "bf16"}
             return
         self.model.set_kv_cache_fp8(table["target"])
-        if self.draft_model is not None:
-            self.draft_model.set_kv_cache_scales(table["draft"])
         self.kv_cache_record = {
             "dtype": "fp8",
             "format": "float8_e4m3fn, one FP32 scale per logical layer shared by K and V",
             "source": table.get("source"),
             "source_sha256": table.get("sha256"),
             "target_scales": list(self.model.kv_cache_scales),
-            "draft_scales": (
-                list(self.draft_model.kv_cache_scales) if self.draft_model is not None else None
-            ),
         }
         logger.info(f"[modeling_v2] FP8 KV cache: {self.kv_cache_record}")
 

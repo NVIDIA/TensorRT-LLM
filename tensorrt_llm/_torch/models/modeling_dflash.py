@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 import math
-from collections.abc import Iterable
 from dataclasses import replace
 from typing import Callable, Dict, Optional
 
@@ -14,11 +13,9 @@ from transformers import PretrainedConfig
 from tensorrt_llm._errors import ConfigInputError, UnsupportedError
 from tensorrt_llm.llmapi.llm_args import is_dflash2_checkpoint, is_lilicorr_checkpoint
 from tensorrt_llm.logger import logger
-from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ...functional import AllReduceFusionOp, AllReduceParams, RotaryScalingType
 from ..attention.rotary_embedding import RotaryEmbedding
-from ..kv_cache_scales import fp8_kv_scale_pairs
 
 try:
     from ..custom_ops import flashinfer_apply_rope_with_cos_sin_cache_inplace as _flashinfer_rope
@@ -27,12 +24,10 @@ except ImportError:
 from ..distributed import AllReduce
 from ..modules.logits_processor import scale_and_soft_cap_logits
 from ..pyexecutor.config_utils import (
-    dflash_attention_mask_args,
-    dflash_fp8_window_refusal,
-    dflash_swa_windows,
+    _is_sliding_attention_layer,
+    dspark_layer_window_size,
     get_layer_attention_window,
 )
-from ..pyexecutor.config_utils import dspark_layer_window_size as dspark_layer_window_size
 from ..speculative.dflash_attention import (
     DFLASH_FOLDED_DECODE_LOWERING,
     DFlashTrtllmGenOps,
@@ -125,7 +120,6 @@ def dflash_trtllm_windowed_block_attention(
     out: torch.Tensor,
     enable_pdl: bool = False,
     merge_future_op: Optional[Callable[..., bool]] = None,
-    kv_scale: Optional[float] = None,
 ) -> None:
     """Block attention through the trtllm-gen decode kernel, into ``out``.
 
@@ -146,10 +140,7 @@ def dflash_trtllm_windowed_block_attention(
             same kernel and inputs, overlapping the previous kernel's tail).
         merge_future_op: the drafter's one-launch form of the non-causal merge
             (``DFlashForCausalLM._dflash_merge_future_op``), or None for the built-in one.
-        kv_scale: Per-layer E4M3 dequantization scale for both K and V. When set,
-            block_key and block_value contain the same codes written to the pool.
     """
-    scale = 1.0 if kv_scale is None else kv_scale
     B, block_size, num_heads, head_dim = query.shape
     window_left, window_right = window_size
     merge_future = not causal and window_left >= 0
@@ -160,9 +151,8 @@ def dflash_trtllm_windowed_block_attention(
         block_tables=block_tables,
         seq_lens=seq_lens,
         max_seq_len=max_seq_len,
-        # Apply K's scale before softmax and V's scale to the weighted sum.
-        bmm1_scale=head_dim**-0.5 * scale,
-        bmm2_scale=scale,
+        bmm1_scale=head_dim**-0.5,
+        bmm2_scale=1.0,
         window_left=window_left,
         out=out,
         sinks=None,
@@ -179,17 +169,12 @@ def dflash_trtllm_windowed_block_attention(
         multi_ctas_kv_counter_buffer=counters,
     )
     if merge_future:
-        if kv_scale is not None:
-            # Only the current block needs explicit decoding for the non-causal merge.
-            block_key = block_key.float() * kv_scale
-            block_value = block_value.float() * kv_scale
-        else:
-            block_key = block_key.to(layer_cache.dtype)
-            block_value = block_value.to(layer_cache.dtype)
-            if merge_future_op is not None and merge_future_op(
-                out, decoded[1], query, block_key, block_value, head_dim**-0.5, window_right
-            ):
-                return
+        block_key = block_key.to(layer_cache.dtype)
+        block_value = block_value.to(layer_cache.dtype)
+        if merge_future_op is not None and merge_future_op(
+            out, decoded[1], query, block_key, block_value, head_dim**-0.5, window_right
+        ):
+            return
         lse = decoded[1] * TRTLLM_GEN_LSE_LN2
         out.copy_(
             dflash_merge_future_block_attention(
@@ -375,44 +360,6 @@ def dflash2_walk_candidate_paths(
         realized[:, step] = scores
         predecessor = scores.argmax(-1).view(batch, 1, 1)
     return realized
-
-
-#: Largest finite magnitude of ``torch.float8_e4m3fn``.
-FP8_E4M3_MAX = 448.0
-
-
-def dflash_quantize_kv(x: torch.Tensor, kv_scale: float) -> torch.Tensor:
-    """E4M3 codes of ``x / kv_scale``: ``e4m3(clamp(fp32(x) * fp32(1 / kv_scale), +-448))``.
-
-    The write half of the drafter's FP8 KV contract; ``x * kv_scale`` read back from the codes
-    in FP32 is the stored value. The clamp saturates out-of-range values instead of leaving
-    them to the cast, whose overflow behavior differs between torch versions.
-    """
-    scaled = x.float() * (1.0 / kv_scale)
-    return scaled.clamp_(-FP8_E4M3_MAX, FP8_E4M3_MAX).to(torch.float8_e4m3fn)
-
-
-def dflash_store_fp8_kv(
-    layer_cache: torch.Tensor,
-    pages: torch.Tensor,
-    offsets: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    kv_scale: float,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize ``k``/``v`` ``[N, Hkv, D]`` and store them in one layer's FP8 HND pool.
-
-    ``layer_cache`` is ``[pages, 2, Hkv, page_size, D]`` ``float8_e4m3fn``; row ``i`` lands at
-    page ``pages[i]``, in-page slot ``offsets[i]``. The codes are copied as bytes, so the pool
-    holds exactly the returned codes used for the future-block merge.
-    """
-    cache = layer_cache.view(torch.uint8)
-    pages, offsets = pages.long(), offsets.long()
-    k_codes = dflash_quantize_kv(k, kv_scale)
-    v_codes = dflash_quantize_kv(v, kv_scale)
-    cache[pages, 0, :, offsets] = k_codes.view(torch.uint8)
-    cache[pages, 1, :, offsets] = v_codes.view(torch.uint8)
-    return k_codes, v_codes
 
 
 class DFlash2BlockConv(nn.Module):
@@ -958,8 +905,18 @@ class DFlashForCausalLM(nn.Module):
         # leave use_swa unset get all-(-1,-1) windows, i.e. a no-op.
         self._use_swa = bool(dflash_config.get("use_swa", False))
         self._swa_window = int(dflash_config.get("swa_window_size", 0) or 0)
+        if self._use_swa and self._swa_window < 1:
+            raise ValueError(
+                "DFlash drafter sets use_swa but swa_window_size="
+                f"{dflash_config.get('swa_window_size')} is invalid."
+            )
+        # Per-layer flash-attn window for the block decode, resolved once.
+        num_draft_layers = getattr(pretrained_config, "num_hidden_layers", 0)
         layer_types = getattr(pretrained_config, "layer_types", None)
-        self._layer_windows = dflash_swa_windows(pretrained_config, dflash_config)
+        self._layer_windows = [
+            dspark_layer_window_size(self._use_swa, self._swa_window, layer_types, i)
+            for i in range(num_draft_layers)
+        ]
         # A wrong resolution costs acceptance without raising, and the inputs
         # come from three config fields, so log what was resolved.
         logger.info(
@@ -1042,72 +999,8 @@ class DFlashForCausalLM(nn.Module):
         # non-causal block attention). Subclasses opt in.
         self._context_input_layernorm = False
         self._sliding_layers_causal = False
-        # Per-layer FP8 KV-cache scales (set_kv_cache_scales); None stores the context cache
-        # in the activation dtype.
-        self._configured_kv_scales: tuple[float, ...] = ()
-        self._kv_cache_scales: Optional[tuple[float, ...]] = None
         self._validate_gqa_shape()
         self._warn_inferred_attention_windows()
-
-    def fp8_kv_cache_unsupported_reason(self) -> Optional[str]:
-        """Why this drafter cannot keep its context cache in FP8, or None when it can.
-
-        Only the TRTLLM symmetric non-causal window path handles both scaled
-        paged decode and a future-block merge over the same quantized K/V.
-        """
-        if not self._uses_worker_attention_backend:
-            return f"{type(self).__name__} brings its own block decode"
-        if self.dflash_attention_backend != "TRTLLM":
-            return f"attention_backend {self.dflash_attention_backend!r} is not TRTLLM"
-        num_layers = getattr(self.config, "num_hidden_layers", None) or len(self.model.layers)
-        return dflash_fp8_window_refusal(
-            self._resolve_block_attention(i) for i in range(num_layers)
-        )
-
-    def set_kv_cache_scales(self, scales: Iterable[float]) -> None:
-        """Store the context cache in FP8 with one FP32 scale per draft layer, K and V alike.
-
-        ``scales[l]`` is draft layer ``l``'s scale ``s``: a key or value ``x`` is stored as the
-        E4M3 code of ``x / s`` and read as ``code * s``. Requires a drafter whose every read
-        path supports FP8 (``fp8_kv_cache_unsupported_reason``) and an FP8 KV-cache
-        configuration. The scales are fixed for the drafter's lifetime: a later call must
-        repeat them exactly.
-        """
-        values = tuple(float(s) for s in scales)
-        num_layers = getattr(self.config, "num_hidden_layers", None) or len(self.model.layers)
-        if len(values) != num_layers or not all(0.0 < s < float("inf") for s in values):
-            raise ValueError(
-                f"FP8 draft KV cache needs {num_layers} finite positive per-layer scales, "
-                f"got {list(values)}"
-            )
-        read, _ = fp8_kv_scale_pairs(values, "FP8 draft KV cache", device="cpu")
-        quant_config = getattr(self.model_config, "quant_config", None)
-        if getattr(quant_config, "kv_cache_quant_algo", None) != QuantAlgo.FP8:
-            raise ValueError(
-                "draft KV-cache scales are given but the draft KV cache is not configured as FP8"
-            )
-        reason = self.fp8_kv_cache_unsupported_reason()
-        if reason is not None:
-            raise ValueError(f"this drafter cannot store its KV cache in FP8: {reason}")
-        if self._kv_cache_scales is not None and self._configured_kv_scales != values:
-            raise ValueError(
-                f"the draft KV-cache scales are fixed at {list(self._configured_kv_scales)}; "
-                f"got {list(values)}"
-            )
-        # Keep exact input identity across repeated configuration, but give every
-        # read and write the FP32 scale whose reciprocal was validated above.
-        self._configured_kv_scales = values
-        self._kv_cache_scales = tuple(read.tolist())
-
-    @property
-    def kv_cache_scales(self) -> Optional[tuple]:
-        """Per-layer FP8 KV-cache scales, or None for a context cache in the activation dtype."""
-        return self._kv_cache_scales
-
-    @property
-    def draft_kv_dtype(self) -> Optional[torch.dtype]:
-        """Declare scaled FP8 to the KV manager, otherwise inherit the weights dtype."""
-        return torch.float8_e4m3fn if self._kv_cache_scales is not None else None
 
     def _validate_gqa_shape(self):
         """Reject a backbone the block decode cannot express.
@@ -1934,13 +1827,38 @@ class DFlashForCausalLM(nn.Module):
 
     def _get_attention_mask_args(self, layer_idx):
         """Return FlashAttention causal and local-window arguments for a layer."""
-        return dflash_attention_mask_args(
-            self.config,
-            layer_idx,
-            is_dflash2=self._is_dflash2,
-            uses_lilicorr=self._uses_lilicorr,
-            sliding_layers_causal=self._sliding_layers_causal,
-        )
+        layer_types = getattr(self.config, "layer_types", None)
+        is_sliding_layer = False
+        if layer_types:
+            layer_type = layer_types[layer_idx % len(layer_types)]
+            is_sliding_layer = _is_sliding_attention_layer(layer_type)
+
+        sliding_window = get_layer_attention_window(self.config, layer_idx)
+        is_sliding_layer = is_sliding_layer or sliding_window is not None
+
+        # LiLiCorr uses non-causal block attention with symmetric sliding windows.
+        # DFlash 2 honors explicit is_causal metadata when present; otherwise,
+        # causality follows the layer-type default.
+        explicit_causal = getattr(self.config, "is_causal", None) if self._is_dflash2 else None
+        if self._uses_lilicorr:
+            causal = False
+        elif explicit_causal is not None:
+            causal = bool(explicit_causal)
+        elif not is_sliding_layer:
+            return False, (-1, -1)
+        else:
+            causal = self._sliding_layers_causal or sliding_window is not None
+
+        if sliding_window is None:
+            # Legacy drafters without an explicit window preserve their prior
+            # non-windowed behavior.
+            return causal, (-1, -1)
+        # FlashAttention's bounds are inclusive: W tokens are current + W-1 left.
+        # A non-causal sliding layer windows both sides, matching the HF flash
+        # path these drafters are trained under (see dspark_layer_window_size).
+        if not causal:
+            return False, (sliding_window - 1, sliding_window - 1)
+        return True, (sliding_window - 1, 0)
 
     def _resolve_block_attention(self, layer_idx: int) -> tuple[bool, tuple[int, int]]:
         causal, window_size = self._get_attention_mask_args(layer_idx)
@@ -1969,16 +1887,10 @@ class DFlashForCausalLM(nn.Module):
         num_layers = getattr(self.config, "num_hidden_layers", None)
         if num_layers is None:
             num_layers = len(self.model.layers)
-        if self._kv_cache_scales is not None:
-            reason = self.fp8_kv_cache_unsupported_reason()
-            if reason is not None:
-                raise ValueError(f"FP8 draft KV cache is unsupported: {reason}")
         lowerings = []
         for layer_idx in range(num_layers):
             causal, window_size = self._resolve_block_attention(layer_idx)
-            if self._kv_cache_scales is not None:
-                lowering = "scaled FP8 causal decode + future-block merge"
-            elif causal:
+            if causal:
                 lowering = "causal decode"
             elif window_size[0] >= 0:
                 lowering = "causal decode + future-block merge"
@@ -2150,25 +2062,16 @@ class DFlashForCausalLM(nn.Module):
                 noise_embedding.to(self.input_adapter.weight.dtype)
             )
         is_paged = self.dflash_attention_backend in ("TRTLLM", "FA4")
-        kv_scales = self._kv_cache_scales
-        if kv_scales is not None and self.dflash_attention_backend != "TRTLLM":
-            raise RuntimeError("FP8 draft KV cache requires the TRTLLM attention backend")
         if is_paged:
             if ctx_kv_cache is None or ctx_page_table is None:
                 raise RuntimeError(
                     f"DFlash {self.dflash_attention_backend} requires a paged "
                     "context cache and page table."
                 )
-            cache_dtype = noise_embedding.dtype if kv_scales is None else torch.float8_e4m3fn
-            if any(cache.dtype != cache_dtype for cache in ctx_kv_cache):
-                required_dtype = (
-                    f"the draft activation dtype {cache_dtype}"
-                    if kv_scales is None
-                    else str(cache_dtype)
-                )
+            if any(cache.dtype != noise_embedding.dtype for cache in ctx_kv_cache):
                 raise ValueError(
-                    f"DFlash paged KV cache must use {required_dtype} on every layer "
-                    f"(FP8 scales {'configured' if kv_scales is not None else 'unset'})."
+                    "DFlash paged KV cache must use the draft activation dtype; "
+                    "quantized context-cache writes are not supported."
                 )
         elif self.dflash_attention_backend != "VANILLA":
             raise ValueError(
@@ -2212,8 +2115,6 @@ class DFlashForCausalLM(nn.Module):
         _rope = RotaryEmbedding.apply_rotary_pos_emb
 
         # cache_seqlens BEFORE the block's K/V are stored.
-        paged = None
-        fp8_append = None
         paged_indices = (
             self._dflash_fused_indices(
                 num_ctx_per_req[:B],
@@ -2226,6 +2127,7 @@ class DFlashForCausalLM(nn.Module):
             if is_paged and self._dflash_fused_indices is not None
             else None
         )
+        paged_layout = None
         if is_paged:
             max_batch_size = ctx_page_table.size(0)
             if self.dflash_attention_backend == "TRTLLM":
@@ -2264,25 +2166,22 @@ class DFlashForCausalLM(nn.Module):
                 block_tables = ctx_page_table[rows[0] : rows[1]]
             else:
                 block_tables = ctx_page_table.index_select(0, cache_batch_idx_i32.long())
+            pages_per_slot = block_tables.size(1)
             # Index the layer first: ctx_kv_cache is an [L, ...] tensor for the
             # private arena but a per-layer list when bound to the draft KV
             # cache manager's pool. page_size sits at -2 either way.
             page_size = ctx_kv_cache[0].size(-2)
             kv_indices = block_tables.flatten()
-            paged = (block_tables, page_size, kv_indices, kv_indptr, kv_last_page_len)
+            paged_layout = (
+                block_tables,
+                pages_per_slot,
+                page_size,
+                kv_indices,
+                kv_indptr,
+                kv_last_page_len,
+            )
             batch_indices = self._dflash_batch_indices
             append_batch_indices = batch_indices[:B].reshape(-1)
-            if kv_scales is not None:
-                # Where the paged append would put each block row: the row's page from its
-                # block table, and the slot within that page.
-                block_positions = append_positions.view(B, block_size).long()
-                append_pages = (
-                    block_tables.long()
-                    .gather(1, torch.div(block_positions, page_size, rounding_mode="floor"))
-                    .reshape(-1)
-                )
-                append_slots = append_positions.long() % page_size
-                fp8_append = (append_pages, append_slots)
         else:  # VANILLA
             cache_seqlens_i32 = num_ctx_per_req[:B].to(torch.int32)
             cache_batch_idx_i32 = ctx_cache_batch_idx.to(torch.int32)
@@ -2366,11 +2265,10 @@ class DFlashForCausalLM(nn.Module):
                 fused_qk = None
                 if (
                     self._dflash_fused_qk_norm_rope_append is not None
-                    and paged is not None
-                    and kv_scales is None
                     and self.dflash_attention_backend == "TRTLLM"
                 ):
-                    _, _, kv_indices, kv_indptr, _ = paged
+                    assert paged_layout is not None
+                    _, _, _, kv_indices, kv_indptr, _ = paged_layout
                     fused_qk = self._dflash_fused_qk_norm_rope_append(
                         qkv_query,
                         q_size,
@@ -2459,13 +2357,14 @@ class DFlashForCausalLM(nn.Module):
             # Per-layer view into the pooled ctx cache.
             causal, window_size = self._resolve_block_attention(layer_idx)
             if self.dflash_attention_backend == "TRTLLM":
-                assert paged is not None
-                block_tables, page_size, kv_indices, kv_indptr, kv_last_page_len = paged
+                assert paged_layout is not None
                 trtllm_gen_ops = self._dflash_trtllm_gen_ops
                 assert trtllm_gen_ops is not None
+                block_tables, pages_per_slot, page_size, kv_indices, kv_indptr, kv_last_page_len = (
+                    paged_layout
+                )
                 layer_cache = ctx_kv_cache[layer_idx]
-                kv_scale = None if kv_scales is None else kv_scales[layer_idx]
-                if kv_scale is None and not kv_appended:
+                if not kv_appended:
                     v_rows = v_noise_bshd.reshape(-1, num_kv_heads_per_rank, head_dim)
                     trtllm_gen_ops.append_paged_kv_cache(
                         append_key=k_noise_bshd.reshape(
@@ -2480,29 +2379,10 @@ class DFlashForCausalLM(nn.Module):
                         kv_last_page_len=kv_last_page_len,
                         kv_layout="HND",
                     )
-                elif kv_scale is not None:
-                    # FP8 pool: the block's K/V are quantized with the layer's scale and
-                    # stored at the same pages and slots the paged append would use.
-                    assert fp8_append is not None
-                    append_pages, append_slots = fp8_append
-                    k_codes, v_codes = dflash_store_fp8_kv(
-                        layer_cache,
-                        append_pages,
-                        append_slots,
-                        k_noise_bshd.reshape(-1, num_kv_heads_per_rank, head_dim),
-                        v_noise_bshd.reshape(-1, num_kv_heads_per_rank, head_dim),
-                        kv_scale,
-                    )
-                    k_noise_bshd = k_codes.view_as(k_noise_bshd)
-                    v_noise_bshd = v_codes.view_as(v_noise_bshd)
                 out = torch.empty_like(Q_bshd)
                 q_flat = Q_bshd.reshape(-1, num_heads_per_rank, head_dim)
                 out_flat = out.reshape(-1, num_heads_per_rank, head_dim)
                 window_left = window_size[0]
-                if kv_scale is not None and (
-                    causal or window_left < 0 or window_left != window_size[1]
-                ):
-                    raise RuntimeError("FP8 draft KV reads require a symmetric non-causal window")
                 if causal or window_left >= 0:
                     dflash_trtllm_windowed_block_attention(
                         trtllm_gen_ops,
@@ -2513,7 +2393,7 @@ class DFlashForCausalLM(nn.Module):
                         block_tables,
                         seq_lens_after,
                         self._decode_max_seq_len(
-                            block_tables.size(1) * page_size, window_left, block_size, page_size, B
+                            pages_per_slot * page_size, window_left, block_size, page_size, B
                         ),
                         causal,
                         window_size,
@@ -2522,7 +2402,6 @@ class DFlashForCausalLM(nn.Module):
                         out_flat,
                         enable_pdl=self._dflash_attn_pdl,
                         merge_future_op=self._dflash_merge_future_op,
-                        kv_scale=kv_scale,
                     )
                 else:
                     dflash_trtllm_folded_block_attention(
@@ -2531,15 +2410,17 @@ class DFlashForCausalLM(nn.Module):
                         layer_cache,
                         block_tables,
                         seq_lens_after,
-                        block_tables.size(1) * page_size,
+                        pages_per_slot * page_size,
                         self._dflash_trtllm_gen_workspace,
                         self._dflash_trtllm_gen_counters,
                         out_flat,
                         enable_pdl=self._dflash_attn_pdl,
                     )
             elif self.dflash_attention_backend == "FA4":
-                assert paged is not None
-                block_tables, page_size, kv_indices, kv_indptr, kv_last_page_len = paged
+                assert paged_layout is not None
+                block_tables, pages_per_slot, page_size, kv_indices, kv_indptr, kv_last_page_len = (
+                    paged_layout
+                )
                 layer_cache = ctx_kv_cache[layer_idx]
                 v_rows = v_noise_bshd.reshape(-1, num_kv_heads_per_rank, head_dim)
                 self._dflash_paged_append(

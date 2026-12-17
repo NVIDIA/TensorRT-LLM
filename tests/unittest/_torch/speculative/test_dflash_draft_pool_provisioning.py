@@ -11,15 +11,15 @@ pages goes through a block-table entry the manager never allocated, which the de
 (cpp) V2 offsets carry as 0 and the drafter therefore decodes to pool page 0 -- a live page
 that another request (or this one) owns.
 
-The test runs that step on a real draft ``KVCacheManagerV2`` (FP8, one layer, 32-token
+The test runs that step on a real draft ``KVCacheManagerV2`` (BF16, one layer, 32-token
 pages) and on a target ``KVCacheManagerV2`` whose explicit layer specs also hold the
-drafter's FP8 layer (one KV cache for the target and the drafter; its block table comes
+drafter's BF16 layer (one KV cache for the target and the drafter; its block table comes
 from the target's block offsets): request A is created first and owns pool page 0, holding
 committed drafter context; request B is a long prompt whose draft history ends just before
 a page boundary.
 B's step grows the manager exactly as the scheduler does (``try_allocate_generation``), the
 draft block table is decoded by ``DFlashWorker``'s own refresh, and the block is stored by
-the drafter's own FP8 store at full acceptance. A's page-0 codes and B's committed codes
+the drafter's paged append at full acceptance. A's page-0 codes and B's committed codes
 must be unchanged and every block row must land inside B's allocation. Needs one CUDA
 device; no model files.
 """
@@ -31,7 +31,6 @@ import types
 import pytest
 import torch
 
-from tensorrt_llm._torch.models.modeling_dflash import dflash_store_fp8_kv
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheLayerOwner,
     KVCacheLayerSpec,
@@ -40,6 +39,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
 )
 from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp, DataType
 from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+from tensorrt_llm._torch.speculative.dflash_attention import get_dflash_paged_append
 from tensorrt_llm.llmapi.llm_args import DFlashDecodingConfig, KvCacheConfig
 from tensorrt_llm.mapping import Mapping
 
@@ -56,30 +56,6 @@ def _spec() -> DFlashDecodingConfig:
     return DFlashDecodingConfig(max_draft_len=K, attention_backend="TRTLLM")
 
 
-@pytest.mark.parametrize("missing", [True, False], ids=["missing", "wrong-dtype"])
-def test_scaled_draft_cannot_fall_back_to_private_arena(missing: bool) -> None:
-    worker = DFlashWorker(_spec(), Mapping(world_size=1, tp_size=1, rank=0))
-    draft = types.SimpleNamespace(
-        dflash_attention_backend="TRTLLM",
-        kv_cache_scales=(2.0,),
-        fp8_kv_cache_unsupported_reason=lambda: None,
-        _build_fused_kv_buffers=lambda: None,
-        _num_attn_layers=1,
-        _num_heads=8,
-        _num_kv_heads=KV_HEADS,
-        _head_dim=HEAD_DIM,
-    )
-    pool = torch.empty((1, 2, KV_HEADS, PAGE, HEAD_DIM), dtype=torch.bfloat16)
-    manager = None if missing else types.SimpleNamespace(get_buffers=lambda layer, kv_layout: pool)
-    with pytest.raises(RuntimeError, match="calibrated FP8 draft KV requires"):
-        worker._lazy_init_ctx_buffers(
-            draft,
-            types.SimpleNamespace(num_seq_slots=1),
-            types.SimpleNamespace(draft_kv_cache_block_offsets=None),
-            manager,
-        )
-
-
 def _manager() -> KVCacheManagerV2:
     return KVCacheManagerV2(
         KvCacheConfig(max_tokens=512 * PAGE, enable_block_reuse=False),
@@ -91,14 +67,14 @@ def _manager() -> KVCacheManagerV2:
         max_seq_len=8192,
         max_batch_size=2,
         mapping=Mapping(world_size=1, tp_size=1, rank=0),
-        dtype=DataType.FP8,
+        dtype=DataType.BF16,
         spec_config=_spec(),
         is_draft=True,
         layer_specs=[
             KVCacheLayerSpec(
                 global_layer_id=0,
                 owner=KVCacheLayerOwner.DRAFT,
-                dtype=DataType.FP8,
+                dtype=DataType.BF16,
                 num_kv_heads=KV_HEADS,
                 head_dim=HEAD_DIM,
                 buffer_roles=(Role.KEY, Role.VALUE),
@@ -112,15 +88,16 @@ DRAFT_LAYER = 1
 
 
 def _unified_manager(draft_window) -> KVCacheManagerV2:
-    """One manager for a target layer and the drafter's layer, both FP8.
+    """One manager for a BF16 drafter and either an FP8 or BF16 target.
 
     ``draft_window`` None gives both layers one lifecycle, so their equal-size pages coalesce
     into one pool; 4096 gives the drafter its own sliding-window lifecycle and pool.
     """
+    target_dtype = DataType.FP8 if draft_window is not None else DataType.BF16
     target = KVCacheLayerSpec(
         global_layer_id=0,
         owner=KVCacheLayerOwner.TARGET,
-        dtype=DataType.FP8,
+        dtype=target_dtype,
         num_kv_heads=KV_HEADS,
         head_dim=HEAD_DIM,
         buffer_roles=(Role.KEY, Role.VALUE),
@@ -128,7 +105,7 @@ def _unified_manager(draft_window) -> KVCacheManagerV2:
     draft = KVCacheLayerSpec(
         global_layer_id=DRAFT_LAYER,
         owner=KVCacheLayerOwner.DRAFT,
-        dtype=DataType.FP8,
+        dtype=DataType.BF16,
         num_kv_heads=KV_HEADS,
         head_dim=HEAD_DIM,
         buffer_roles=(Role.KEY, Role.VALUE),
@@ -144,7 +121,7 @@ def _unified_manager(draft_window) -> KVCacheManagerV2:
         max_seq_len=8192,
         max_batch_size=2,
         mapping=Mapping(world_size=1, tp_size=1, rank=0),
-        dtype=DataType.FP8,
+        dtype=target_dtype,
         spec_config=_spec(),
         layer_specs=[target, draft],
     )
@@ -173,12 +150,12 @@ def _generation_request(mgr: KVCacheManagerV2, request_id: int, history: int):
 
 
 def _draft_pool_and_tables(mgr: KVCacheManagerV2):
-    """The drafter's FP8 pool view and this step's draft block table, both as the DFlash
+    """The drafter's BF16 pool view and this step's draft block table, both as the DFlash
     worker binds and decodes them (from the target's block offsets when ``mgr`` also holds
     the target's layer)."""
     worker = DFlashWorker(_spec(), Mapping(world_size=1, tp_size=1, rank=0))
     worker._ctx_unified_cache = not mgr.is_draft
-    pool = worker._managed_ctx_pool(mgr, 1, KV_HEADS, HEAD_DIM, torch.float8_e4m3fn, 2)
+    pool = worker._managed_ctx_pool(mgr, 1, KV_HEADS, HEAD_DIM, torch.bfloat16, 2)
     assert pool is not None
     assert worker._init_ctx_block_tables(mgr, pool, 2, 1, KV_HEADS, HEAD_DIM, PAGE)
     num_pools = getattr(mgr, "num_attention_op_pools", mgr.num_pools)
@@ -197,7 +174,19 @@ def _store(cache: torch.Tensor, table_row: torch.Tensor, positions: torch.Tensor
     k = torch.randn(positions.numel(), KV_HEADS, HEAD_DIM, device="cuda", generator=gen)
     v = torch.randn(positions.numel(), KV_HEADS, HEAD_DIM, device="cuda", generator=gen)
     pages = table_row.gather(0, torch.div(positions, PAGE, rounding_mode="floor"))
-    dflash_store_fp8_kv(cache, pages, positions % PAGE, k, v, 1.0)
+    get_dflash_paged_append()(
+        append_key=k.bfloat16(),
+        append_value=v.bfloat16(),
+        batch_indices=torch.zeros_like(positions, dtype=torch.int32),
+        positions=positions.int(),
+        paged_kv_cache=cache,
+        kv_indices=table_row.int(),
+        kv_indptr=torch.tensor([0, table_row.numel()], device="cuda", dtype=torch.int32),
+        kv_last_page_len=torch.tensor([PAGE], device="cuda", dtype=torch.int32),
+        kv_layout="HND",
+    )
+    assert torch.equal(cache[pages, 0, :, positions % PAGE], k.bfloat16())
+    assert torch.equal(cache[pages, 1, :, positions % PAGE], v.bfloat16())
     return pages
 
 
@@ -233,7 +222,7 @@ def test_full_acceptance_block_stays_on_its_own_pages(layout, b_history):
         assert mgr.try_allocate_generation(req_b)
         capacity = mgr.kv_cache_map[B_ID].capacity
         cache, tables = _draft_pool_and_tables(mgr)
-        assert cache.dtype == torch.float8_e4m3fn
+        assert cache.dtype == torch.bfloat16
         a_row, b_row = tables[0], tables[1]
         if layout == "draft-manager":
             # The premise: A owns pool page 0 and holds committed drafter context on it.

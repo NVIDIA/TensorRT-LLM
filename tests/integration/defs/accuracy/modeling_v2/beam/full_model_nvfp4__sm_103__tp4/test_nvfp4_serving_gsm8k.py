@@ -67,18 +67,14 @@ def _checkpoint(directory: Path, *, target: bool) -> dict:
     }
 
 
-def _check_scales(path: Path, target: dict, draft: dict) -> None:
+def _check_scales(path: Path, target: dict) -> None:
     from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.weights import (
-        scale_section,
+        read_kv_cache_scales,
     )
 
-    table = json.loads(path.read_text())
-    assert isinstance(table, dict), f"Expected a scale table in {path}"
-    for name, checkpoint in (("target", target), ("draft", draft)):
-        scales = scale_section(table, name, str(path))
-        assert scales is not None, f"Missing {name} scales in {path}"
-        if checkpoint["layers"] is not None:
-            assert len(scales) == checkpoint["layers"], f"Wrong number of {name} scales in {path}"
+    scales = read_kv_cache_scales(str(path))["target"]
+    if target["layers"] is not None:
+        assert len(scales) == target["layers"], f"Wrong number of target scales in {path}"
 
 
 def _build_id(root: Path) -> str:
@@ -152,7 +148,7 @@ def test_gsm8k_first100(request, tmp_path, timeout_from_marker, timeout_from_com
         scales = recipe.parent / config["beam_kv_cache_scale_file"]
     target_info = _checkpoint(target, target=True)
     draft_info = _checkpoint(draft, target=False)
-    _check_scales(scales, target_info, draft_info)
+    _check_scales(scales, target_info)
     # The evaluator writes the YAML in a different directory.
     config["beam_kv_cache_scale_file"] = str(scales.absolute())
     config["per_request_spec_decode_stats"] = True
