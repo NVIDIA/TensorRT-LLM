@@ -241,9 +241,10 @@ def _resolve_layerwise_kv_cache(model_config: ModelConfig,
         return model_config.copy_with(
             layerwise_kv_cache_quant_algos={},
             quant_config=QuantConfig.model_validate(
-                model_config.quant_config.model_dump()),
+                model_config.quant_config.model_dump(exclude_unset=True)),
             quant_config_dict={
-                name: QuantConfig.model_validate(quant.model_dump())
+                name:
+                QuantConfig.model_validate(quant.model_dump(exclude_unset=True))
                 for name, quant in per_layer.items()
             } if per_layer is not None else None)
 
