@@ -15,7 +15,7 @@ from google.protobuf.message import Message as ProtoMessage
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.disaggregated_params import DisaggregatedParams
 
-from .capabilities import CapabilityCache, param_domain_accepts
+from .capabilities import CapabilityCache, param_domain_accepts, prompt_tail_omission_blocker
 from .errors import EngineValidationError
 from .handoff import (
     GenerationRequestHandoff,
@@ -588,38 +588,13 @@ class RequestMapper:
 
     @staticmethod
     def _can_omit_prompt_tail(req: pb.request_pb2.Request, kv: pb.disagg_pb2.KvHandoff) -> bool:
-        if (
-            kv.HasField("remote_tail_start")
-            or int(kv.schedule_style) == int(pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST)
-            or bool(kv.request_digest)
-            or int(kv.digest_version) != 0
-            or (kv.HasField("expanded_prompt_tokens") and bool(kv.expanded_prompt_tokens.tokens))
-        ):
+        if kv.HasField("expanded_prompt_tokens") and bool(kv.expanded_prompt_tokens.tokens):
             return False
         if req.HasField("sampling"):
             sp = req.sampling
-            if (
-                (sp.HasField("repetition_penalty") and sp.repetition_penalty != 1.0)
-                or (sp.HasField("presence_penalty") and sp.presence_penalty != 0.0)
-                or (sp.HasField("frequency_penalty") and sp.frequency_penalty != 0.0)
-                or (sp.HasField("no_repeat_ngram_size") and sp.no_repeat_ngram_size > 0)
-                or (sp.HasField("prompt_ignore_length") and sp.prompt_ignore_length > 0)
-                or sp.use_beam_search
-                or sp.beam_width > 1
-                or sp.num_sequences > 1
-            ):
+            if sp.use_beam_search or sp.beam_width > 1 or sp.num_sequences > 1:
                 return False
-        if req.HasField("output") and req.output.HasField("prompt_logprobs"):
-            return False
-        if req.HasField("mm") and req.mm.mode != pb.request_pb2.MULTIMODAL_MODE_NONE:
-            return False
-        if (
-            req.encoder_input_tokens
-            or req.logits_processors
-            or (req.HasField("stop") and bool(req.stop.bad_sequences))
-        ):
-            return False
-        return True
+        return prompt_tail_omission_blocker(req, kv) is None
 
     def _fill_disagg(
         self,

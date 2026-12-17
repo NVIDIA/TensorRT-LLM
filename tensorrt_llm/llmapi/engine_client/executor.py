@@ -709,9 +709,9 @@ class GenerationExecutor(ABC):
             if raw_role is None and llm_args is not None:
                 env_ov = getattr(llm_args, "env_overrides", None)
                 if isinstance(env_ov, dict):
-                    raw_role = env_ov.get("TLLM_DISAGG_ROLE")
+                    raw_role = env_ov.get("TRTLLM_DISAGG_ROLE")
             if raw_role is None:
-                raw_role = os.getenv("TLLM_DISAGG_ROLE")
+                raw_role = os.getenv("TRTLLM_DISAGG_ROLE")
             if raw_role is None:
                 resolved_role: str | None = None
             elif hasattr(raw_role, "name"):

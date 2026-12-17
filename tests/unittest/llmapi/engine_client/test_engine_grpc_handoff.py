@@ -562,6 +562,46 @@ def test_generation_first_rendezvous_builder_and_template_stamping() -> None:
             h.apply_generation_request_disagg(_req(), bad_dp)
         assert exc.value.code == common_pb2.ERROR_CODE_HANDOFF_INVALID
 
+    # Unstamped /server_info template with missing or zero disagg_request_id is rejected.
+    for missing_id in (None, 0):
+        with pytest.raises(EngineValidationError) as exc_zero:
+            h.apply_generation_request_disagg(
+                _req(), dataclasses.replace(gen_dp, disagg_request_id=missing_id)
+            )
+        assert exc_zero.value.code == common_pb2.ERROR_CODE_HANDOFF_INVALID
+        assert exc_zero.value.field == "disagg.request_id"
+
+    # Pre-stamped GENERATION_FIRST handoffs still verify ctx_info_endpoint and ctx_dp_rank mirrors.
+    prestamped_opaque = h.wrap_signed_handoff_as_opaque_state(signed.SerializeToString())
+    prestamped_dp = DisaggregatedParams(
+        request_type="generation_only",
+        disagg_request_id=777,
+        ctx_request_id=777,
+        ctx_info_endpoint="10.0.0.1:9001",
+        ctx_dp_rank=0,
+        schedule_style=DisaggScheduleStyle.GENERATION_FIRST,
+        opaque_state=prestamped_opaque,
+    )
+    assert h.apply_generation_request_disagg(_req(), prestamped_dp).disagg_request_id == 777
+    for bad_pre in (
+        dataclasses.replace(prestamped_dp, ctx_info_endpoint="10.0.0.9:9001"),
+        dataclasses.replace(prestamped_dp, ctx_dp_rank=2),
+    ):
+        with pytest.raises(EngineValidationError) as exc_pre:
+            h.apply_generation_request_disagg(_req(), bad_pre)
+        assert exc_pre.value.code == common_pb2.ERROR_CODE_HANDOFF_INVALID
+
+    # /server_info synthesis filters mismatched identity/integrity and handles oversized tickets.
+    assert (
+        h.build_generation_first_server_info_params([bcast], expected_instance_id="other-ctx") == {}
+    )
+    assert (
+        h.build_generation_first_server_info_params(
+            [bcast], require_mac=True, valid_key_ids=frozenset({"k2"})
+        )
+        == {}
+    )
+    assert h.build_generation_first_server_info_params([bcast], max_handoff_bytes=8) == {}
     assert h.build_generation_first_server_info_params([]) == {}
 
 

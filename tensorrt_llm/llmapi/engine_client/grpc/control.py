@@ -338,7 +338,11 @@ def _disagg_load_snapshot_to_camel_dict(disagg: DisaggLoadSnapshot) -> dict[str,
     }
 
 
-def kv_event_proto_to_native(event: ProtoMessage) -> dict[str, object] | None:
+def kv_event_proto_to_native(
+    event: ProtoMessage,
+    *,
+    default_hash_algo: str | None = None,
+) -> dict[str, object] | None:
     """Convert ``stats_pb2.KvEvent`` to the native dict consumed by ``KvCacheAwareRouter``."""
     ev = cast("pb.stats_pb2.KvEvent", event)
     if ev.WhichOneof("data") is None:
@@ -354,9 +358,14 @@ def kv_event_proto_to_native(event: ProtoMessage) -> dict[str, object] | None:
                 row["attention_dp_rank"] = int(ev.dp_rank)
             if ev.HasField("hash_algo"):
                 row["hash_algo"] = str(ev.hash_algo)
+            elif default_hash_algo:
+                row["hash_algo"] = default_hash_algo
             return row
         return None
-    return cast("dict[str, object]", kv_event_to_native(ev))
+    converted = cast("dict[str, object]", kv_event_to_native(ev))
+    if default_hash_algo and not converted.get("hash_algo"):
+        converted["hash_algo"] = default_hash_algo
+    return converted
 
 
 def load_info_proto_to_iteration_stat(load: ProtoMessage) -> dict[str, object]:

@@ -587,10 +587,59 @@ def build_generation_first_handoff(
     return signed
 
 
+_GEN_FIRST_ALLOWED_FIELDS = frozenset(
+    {
+        "disagg_request_id",
+        "ctx_instance_id",
+        "transfer_backend",
+        "schedule_style",
+        "ctx_endpoint",
+        "ctx_dp_rank",
+        "rendezvous_ticket",
+    }
+)
+
+
+def _validate_gen_first_kv_and_mirrors(
+    kv: disagg_pb2.KvHandoff,
+    params: DisaggregatedParams,
+) -> disagg_pb2.RendezvousTicket:
+    """Validate 7-field GENERATION_FIRST KvHandoff and outer mirror consistency against ticket."""
+    if not kv.HasField("rendezvous_ticket"):
+        raise _herr("GENERATION_FIRST KvHandoff requires rendezvous_ticket.")
+    extras = [fd.name for fd, _ in kv.ListFields() if fd.name not in _GEN_FIRST_ALLOWED_FIELDS]
+    if extras:
+        raise _herr(f"GENERATION_FIRST KvHandoff carries disallowed field(s): {extras}.")
+    ticket = _validate_rendezvous_ticket(kv.rendezvous_ticket)
+    if (
+        kv.ctx_instance_id != ticket.ctx_instance_id
+        or kv.transfer_backend != ticket.transfer_backend
+        or kv.ctx_endpoint != ticket.endpoint
+    ):
+        raise _herr("GENERATION_FIRST KvHandoff routing fields conflict with RendezvousTicket.")
+    if kv.HasField("ctx_dp_rank") != ticket.HasField("attention_dp_rank") or (
+        kv.HasField("ctx_dp_rank") and int(kv.ctx_dp_rank) != int(ticket.attention_dp_rank)
+    ):
+        raise _herr("GENERATION_FIRST KvHandoff ctx_dp_rank conflicts with RendezvousTicket.")
+    if params.ctx_info_endpoint is not None and params.ctx_info_endpoint != ticket.endpoint:
+        raise _herr("Mirror ctx_info_endpoint conflicts with RendezvousTicket.", "disagg.handoff")
+    if params.ctx_dp_rank is not None:
+        if not ticket.HasField("attention_dp_rank") or (
+            _uint(params.ctx_dp_rank, _U32_MAX, "disagg.handoff", "ctx_dp_rank")
+            != int(ticket.attention_dp_rank)
+        ):
+            raise _herr("Mirror ctx_dp_rank conflicts with RendezvousTicket.", "disagg.handoff")
+    return ticket
+
+
 def build_generation_first_server_info_params(
     rendezvous_tickets: Sequence[disagg_pb2.RendezvousTicket],
     *,
     max_handoff_bytes: int | None = None,
+    expected_instance_id: str | None = None,
+    expected_transfer_backend: str | None = None,
+    require_mac: bool | None = None,
+    valid_key_ids: frozenset[str] | None = None,
 ) -> dict[str, object]:
     """Synthesize ``/server_info.disaggregated_params`` from ``Capabilities.disagg.rendezvous``.
 
@@ -598,21 +647,39 @@ def build_generation_first_server_info_params(
     are advertised, then wraps a template 7-field unsigned ``SignedHandoff``
     (``disagg_request_id=0``) inside ``encoded_opaque_state`` so the orchestrator can
     relay the signed ``RendezvousTicket`` to the generation frontend without HTTP schema
-    changes. Returns an empty dict when no valid ticket is present.
+    changes. Returns an empty dict when no valid matching ticket is present.
     """
     valid_tickets: list[disagg_pb2.RendezvousTicket] = []
     for raw_ticket in rendezvous_tickets:
         try:
-            valid_tickets.append(_validate_rendezvous_ticket(raw_ticket))
+            ticket = _validate_rendezvous_ticket(raw_ticket)
         except EngineValidationError:
             continue
+        if expected_instance_id is not None and ticket.ctx_instance_id != expected_instance_id:
+            continue
+        if (
+            expected_transfer_backend is not None
+            and ticket.transfer_backend != expected_transfer_backend
+        ):
+            continue
+        if require_mac is True:
+            if len(ticket.mac) != 32 or not ticket.key_id.strip():
+                continue
+            if valid_key_ids is not None and ticket.key_id not in valid_key_ids:
+                continue
+        elif require_mac is False and (ticket.mac or ticket.key_id):
+            continue
+        valid_tickets.append(ticket)
     if not valid_tickets:
         return {}
     chosen = next(
         (t for t in valid_tickets if not t.HasField("attention_dp_rank")),
         valid_tickets[0],
     )
-    template = build_generation_first_handoff(chosen, 0, max_handoff_bytes=max_handoff_bytes)
+    try:
+        template = build_generation_first_handoff(chosen, 0, max_handoff_bytes=max_handoff_bytes)
+    except EngineValidationError:
+        return {}
     wrapped = wrap_signed_handoff_as_opaque_state(template.SerializeToString())
     return {
         "ctx_dp_rank": int(chosen.attention_dp_rank)
@@ -658,40 +725,26 @@ def apply_generation_request_disagg(
     if outer_style is not None and schedule_style_to_proto(outer_style) != envelope_style:
         raise _herr("Mirror schedule_style conflicts with SignedHandoff.", "disagg.schedule_style")
 
-    # For generation-first, /server_info seeds an unsigned 7-field template with
-    # disagg_request_id=0 carrying the context host's signed RendezvousTicket; stamp
-    # the per-request disagg_request_id here while preserving the ticket verbatim.
-    if (
-        envelope_style == int(common_pb2.SCHEDULE_STYLE_GENERATION_FIRST)
-        and int(kv.disagg_request_id) == 0
-        and kv.HasField("rendezvous_ticket")
-        and params.disagg_request_id is not None
-        and params.disagg_request_id != 0
-    ):
-        ticket = _validate_rendezvous_ticket(kv.rendezvous_ticket)
-        if (
-            kv.ctx_instance_id != ticket.ctx_instance_id
-            or kv.transfer_backend != ticket.transfer_backend
-            or kv.ctx_endpoint != ticket.endpoint
-        ):
-            raise _herr("Template KvHandoff routing fields conflict with RendezvousTicket.")
-        if params.ctx_info_endpoint is not None and params.ctx_info_endpoint != ticket.endpoint:
-            raise _herr(
-                "Mirror ctx_info_endpoint conflicts with RendezvousTicket.", "disagg.handoff"
+    # For generation-first, verify RendezvousTicket subset and mirrors whenever a ticket
+    # is present (both /server_info templates and pre-stamped envelopes), and never allow
+    # an unstamped template sentinel (disagg_request_id=0) onto the wire.
+    if envelope_style == int(common_pb2.SCHEDULE_STYLE_GENERATION_FIRST):
+        if int(kv.disagg_request_id) == 0:
+            ticket = _validate_gen_first_kv_and_mirrors(kv, params)
+            if params.disagg_request_id is None or params.disagg_request_id == 0:
+                raise _herr(
+                    "GENERATION_FIRST template requires a non-zero disagg_request_id.",
+                    "disagg.request_id",
+                )
+            stamped_id = _uint(
+                params.disagg_request_id, _U64_MAX, "disagg.request_id", "disagg_request_id"
             )
-        if params.ctx_dp_rank is not None:
-            if not ticket.HasField("attention_dp_rank") or (
-                _uint(params.ctx_dp_rank, _U32_MAX, "disagg.handoff", "ctx_dp_rank")
-                != int(ticket.attention_dp_rank)
-            ):
-                raise _herr("Mirror ctx_dp_rank conflicts with RendezvousTicket.", "disagg.handoff")
-        stamped_id = _uint(
-            params.disagg_request_id, _U64_MAX, "disagg.request_id", "disagg_request_id"
-        )
-        signed = build_generation_first_handoff(ticket, stamped_id, max_handoff_bytes=limit)
-        raw = signed.SerializeToString()
-        kv = disagg_pb2.KvHandoff()
-        kv.ParseFromString(signed.handoff_bytes)
+            signed = build_generation_first_handoff(ticket, stamped_id, max_handoff_bytes=limit)
+            raw = signed.SerializeToString()
+            kv = disagg_pb2.KvHandoff()
+            kv.ParseFromString(signed.handoff_bytes)
+        elif kv.HasField("rendezvous_ticket"):
+            _validate_gen_first_kv_and_mirrors(kv, params)
 
     envelope_request_id = int(kv.disagg_request_id)
     expected_ctx_request_id = (
