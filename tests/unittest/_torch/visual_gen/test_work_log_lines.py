@@ -169,9 +169,10 @@ class _RunPipeline(_Pipeline):
     extra_param_specs = {}
     _warmed_up_shapes = set()
 
-    def __init__(self, fail=False):
+    def __init__(self, fail=False, frame_rate=16.0):
         super().__init__(torch.bfloat16)
         self.fail = fail
+        self.frame_rate = frame_rate
 
     def prepare_request(self, req):
         pass
@@ -185,7 +186,7 @@ class _RunPipeline(_Pipeline):
             raise RuntimeError("decode failed")
         batch = sum(req.batch_info.sample_counts) if req.batch_info else 1
         return PipelineOutput(
-            video=torch.zeros(batch, 17, 48, 64, 3, dtype=torch.uint8), frame_rate=16.0
+            video=torch.zeros(batch, 17, 48, 64, 3, dtype=torch.uint8), frame_rate=self.frame_rate
         )
 
     def classify_request_failure(self, exc):
@@ -251,6 +252,40 @@ def test_denoise_line_after_a_failure_gives_the_requested_values():
     assert (line["completed"], line["total"]) == (3, 3)
     [response] = responses
     assert response.error_msg == "decode failed"
+
+
+def test_denoise_line_keeps_the_requested_fps_when_the_output_has_none():
+    # The save falls back to the requested rate too, so the line matches the download.
+    request = DiffusionRequest(request_id=6, prompt=["a"], params=VisualGenParams(seed=2, **_ASKED))
+    [line], _ = _run(_RunPipeline(frame_rate=None), request)
+    assert (line["width"], line["height"], line["num_frames"], line["fps"]) == (64, 48, 17, 24.0)
+    assert line["from_output"] is True
+
+
+def test_denoise_line_of_a_request_whose_handoff_failed_gives_the_requested_values():
+    """In a merged call, the request whose handoff fails gets an error and a line with its
+    requested values; the other request's line still reads its output."""
+    request = DiffusionRequest(
+        request_id=3,
+        prompt=["a", "b"],
+        params=VisualGenParams(seed=1, **_ASKED),
+        batch_info=BatchInfo(request_ids=(3, 4), sample_counts=(1, 1), seeds=(1, 9)),
+    )
+    to_handle = PipelineOutput.to_handle
+    calls = []
+
+    def second_handoff_fails(output, local=False):
+        calls.append(output)
+        if len(calls) == 2:
+            raise RuntimeError("handoff failed")
+        to_handle(output, local=local)
+
+    with patch.object(PipelineOutput, "to_handle", second_handoff_fails):
+        lines, responses = _run(_RunPipeline(), request)
+    by_id = {line["request_id"]: line for line in lines}
+    assert (by_id[3]["num_frames"], by_id[3]["fps"], by_id[3]["from_output"]) == (17, 16.0, True)
+    assert (by_id[4]["num_frames"], by_id[4]["fps"], by_id[4]["from_output"]) == (16, 24.0, False)
+    assert [(r.request_id, r.error_msg) for r in responses] == [(3, None), (4, "handoff failed")]
 
 
 def test_request_line_maps_the_job_to_its_engine_request():

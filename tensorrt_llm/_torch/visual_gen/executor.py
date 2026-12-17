@@ -414,12 +414,11 @@ def _output_media_record(output: PipelineOutput) -> Dict[str, Any]:
     video = output.video
     if isinstance(video, torch.Tensor) and video.dim() == 5:
         _, num_frames, height, width, _ = video.shape
-        return {
-            "width": width,
-            "height": height,
-            "num_frames": num_frames,
-            "fps": output.frame_rate,
-        }
+        record = {"width": width, "height": height, "num_frames": num_frames}
+        # Without a rate of its own, the output is saved at the requested one.
+        if output.frame_rate is not None:
+            record["fps"] = output.frame_rate
+        return record
     image = output.image
     if isinstance(image, torch.Tensor) and image.dim() == 4:
         _, height, width, _ = image.shape
@@ -990,9 +989,9 @@ class DiffusionExecutor:
                 # CUDA IPC handles are invalid within the producing process, so
                 # a same-process client takes the media via in-process handoff.
                 for request_id, request_output in zip(request_ids, outputs, strict=True):
-                    if self._output_media is not None:
-                        # Before the handoff, which can replace the tensors with handles.
-                        self._output_media[request_id] = _output_media_record(request_output)
+                    # Read before the handoff, which replaces the tensors with handles; kept
+                    # only if the request gets its output.
+                    media = _output_media_record(request_output)
                     try:
                         request_output.to_handle(local=self.in_client_process)
                     except Exception as e:
@@ -1003,6 +1002,8 @@ class DiffusionExecutor:
                             error_type=self.pipeline.classify_request_failure(e),
                         )
                     else:
+                        if self._output_media is not None:
+                            self._output_media[request_id] = media
                         response = DiffusionResponse(
                             request_id=request_id,
                             output=request_output,

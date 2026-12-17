@@ -21,6 +21,7 @@ import base64
 import gc
 import json
 import os
+import re
 import subprocess
 import tempfile
 import threading
@@ -3554,11 +3555,10 @@ class TestVideoRequestX264:
 
         downloaded = tmp_path / "downloaded.mp4"
         downloaded.write_bytes(content.content)
-        decoded = subprocess.run(
+        decode = subprocess.run(
             [
                 ffmpeg,
-                "-v",
-                "error",
+                "-hide_banner",
                 "-i",
                 str(downloaded),
                 "-f",
@@ -3569,8 +3569,12 @@ class TestVideoRequestX264:
             ],
             capture_output=True,
             check=True,
-        ).stdout
-        frames = torch.frombuffer(bytearray(decoded), dtype=torch.uint8).reshape(
+        )
+        # The stream's own size, as ffmpeg reports the input: "Video: h264 (...), ..., 48x32".
+        stream = re.search(r"Input #0.*?Video: h264.*?, (\d+)x(\d+)", decode.stderr.decode(), re.S)
+        assert stream is not None, decode.stderr.decode()
+        assert (int(stream.group(1)), int(stream.group(2))) == (width, height)
+        frames = torch.frombuffer(bytearray(decode.stdout), dtype=torch.uint8).reshape(
             -1, height, width, 3
         )
         assert frames.shape[0] == num_frames
