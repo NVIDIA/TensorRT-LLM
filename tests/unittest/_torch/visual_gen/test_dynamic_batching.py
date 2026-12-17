@@ -394,6 +394,8 @@ def test_executor_routes_each_success_or_failure_and_continues(failure):
 def test_receive_loop_broadcasts_a_single_merged_request():
     requests = _Queue([(0, _request(1)), (0, _request(2)), (0, None)])
     executor = DiffusionExecutor.__new__(DiffusionExecutor)
+    executor._sender_failure_callback = None
+    executor._sender_failure_event = threading.Event()
     executor.rank, executor.world_size, executor.device_id = 0, 2, 0
     executor.sender_thread = None
     executor.visual_gen_args = VisualGenArgs(batching_config={"max_batch_size": 2})
@@ -413,6 +415,8 @@ def test_receive_loop_broadcasts_a_single_merged_request():
 def test_unsupported_pipeline_or_cache_uses_singletons(supports_batching, cache):
     requests = _Queue([(0, _request(1)), (0, _request(2)), (0, None)])
     executor = DiffusionExecutor.__new__(DiffusionExecutor)
+    executor._sender_failure_callback = None
+    executor._sender_failure_event = threading.Event()
     executor.rank, executor.world_size, executor.device_id = 0, 1, 0
     executor.sender_thread = None
     executor.visual_gen_args = SimpleNamespace(
