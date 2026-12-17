@@ -1567,6 +1567,8 @@ class MhcAllReduceBoundaryKernel(MhcPostCollapseNormKernel):
     kernel's -- so the attention boundary equals the MNNVL all-reduce followed by
     :class:`MhcPostCollapseNormKernel` bit for bit.
 
+    With ``store_residual=False`` the kernel keeps the BF16 rounding before normalization and skips the residual write.
+
     With ``moe_topk`` the partial is not read from ``gX`` but finalized from an un-finalized MoE
     output (as TensorRT-LLM's MoE-finalize all-reduce): ``sum_k scale[t, k] * fc2[perm[t, k]]`` plus
     the shared-expert output, accumulated in FP32 and rounded to BF16 once (``perm < 0`` rows are

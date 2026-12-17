@@ -7663,8 +7663,8 @@ class KVCacheManagerV2(BaseResourceManager):
         self._inflight_draft_lens.setdefault(request_id, []).append(draft_slots)
         return True
 
-    def reserve_generation_graph(self, req: LlmRequest, extra_tokens: int) -> bool:
-        """Add space for follow-up graph steps to an already allocated generation step."""
+    def reserve_generation_tokens(self, req: LlmRequest, extra_tokens: int) -> bool:
+        """Extend the ordinary allocation for follow-up steps of a single-request batch."""
         request_id = req.py_request_id
         cache = self.kv_cache_map.get(request_id)
         if (
@@ -7687,17 +7687,19 @@ class KVCacheManagerV2(BaseResourceManager):
             self._fill_fresh_kv_pages(request_id)
         except RuntimeError:
             try:
-                if cache.capacity != capacity and not cache.resize(capacity):
-                    raise RuntimeError("The cache rejected its previous capacity")
+                if cache.capacity != capacity:
+                    if not cache.resize(capacity):
+                        raise RuntimeError("The cache rejected its previous capacity")
+                    self._after_shrink(request_id, cache)
             except RuntimeError as error:
                 raise AssertionError(
-                    f"Could not restore DSpark KV capacity after reservation for request {request_id}"
+                    f"Could not restore multi-step KV capacity after reservation for request {request_id}"
                 ) from error
             raise
         return True
 
-    def release_generation_graph(self, req: LlmRequest, unused_tokens: int) -> None:
-        """Reclaim the group's unused space, leaving the final step to update_resources."""
+    def release_generation_tokens(self, req: LlmRequest, unused_tokens: int) -> None:
+        """Reclaim unused prefix slots for one request. update_resources handles the last step."""
         if unused_tokens == 0:
             return
         cache = self.kv_cache_map.get(req.py_request_id)
@@ -7708,6 +7710,8 @@ class KVCacheManagerV2(BaseResourceManager):
                 f"Failed to release {unused_tokens} of the generation graph's KV slots "
                 f"for request {req.py_request_id}"
             )
+
+        self._after_shrink(req.py_request_id, cache)
 
     def _undo_generation_step(self, req: LlmRequest) -> None:
         """Unwind per-step state a subclass keeps for `req`'s skipped generation step.

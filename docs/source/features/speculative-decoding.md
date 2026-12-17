@@ -583,10 +583,11 @@ Look for the `stage-0 token table` log line to confirm that validation accepted
 the table.
 
 On SM103, the drafter automatically selects a fused kernel for a validated
-table and supported inputs. It builds the block embeddings, RoPE phases and
-stage-0 attention inputs in a single launch and preserves the BF16 table values
-and validated FP32 RoPE arithmetic. Unsupported inputs use separate block
-preparation and table gather kernels when the table is available.
+table with hidden size 5120 and four residual streams. It builds the block
+embeddings, RoPE phases and stage-0 attention inputs in one launch.
+It preserves the BF16 table values and validated FP32 RoPE arithmetic.
+Unsupported inputs and `FAST_MATH` builds use separate preparation and gather
+kernels when the table is available.
 
 On SM103, the embedded DSpark draft head automatically omits the final
 residual write at the fused TP MoE boundary. The head consumes only the
@@ -612,26 +613,40 @@ group-split heads, and builds that enable `FAST_MATH` use their existing paths.
 
 ### Experimental multi-step DSpark CUDA graph
 
-Set `TRTLLM_DSPARK_MULTISTEP_GRAPH=1` to opt into eight-step DSpark decode on
-SM103 with DeepSeek-V4.1 Modeling V2. The default is `0`. The executor runs
-the first step normally and replays up to seven follow-up steps in one CUDA
-graph launch. Each follow-up uses the previous step's accepted tokens and
-drafts. The executor reserves KV capacity before launching the group and
-reclaims unused capacity when it reads the results. The first token is
-published through the ordinary overlap scheduler before multi-step replay
-starts. After a replay, the sampler stages the final tokens and the group's
-combined offset for the next forward while the executor commits the saved
-per-step results in order.
+Set `TRTLLM_DSPARK_MULTISTEP_GRAPH=1` to request eight-step decode on SM103
+with DeepSeek-V4.1 Modeling V2. The default is off. The switch accepts
+`1/true/on/yes` and `0/false/off/no` in any case. Empty values disable it.
+Other values raise a configuration error. Set the same value on every rank
+through `env_overrides` or the launcher. Before warmup, pure TP ranks check
+their settings once. If they disagree, all ranks use single-step decode.
 
-The graph requires an embedded DSpark draft that uses the target's KV
-manager. Standalone drafts with a separate paged cache use single-step
-decode. The graph also requires `max_batch_size=1`, tensor-parallel attention,
-KV cache manager V2, and the overlap scheduler. The active request must use
-non-streaming greedy sampling, ignore EOS, and have no stop sequences.
-Requests that approach their token limit, cross a graph boundary, or cannot reserve the
-required capacity use the ordinary single-step path. All tensor-parallel
-ranks must agree before launching the follow-up graph. Look for the
-`DSpark multi-step CUDA graph launched` log message to confirm activation.
+The overlap scheduler publishes the first token before grouping steps.
+Each group runs one ordinary step and exactly seven follow-ups in one
+additional CUDA graph launch. Each follow-up uses the previous step's
+accepted tokens and drafts. The sampler stages the final tokens and combined
+offset for the next forward. The executor commits the saved results in order
+and reclaims unused KV capacity.
+
+Use the following settings for multi-step decode.
+
+- Use an embedded DSpark draft with the target's KV manager,
+  `kv_cache_config.use_kv_cache_manager_v2=True`, `max_batch_size=1` and
+  overlap scheduling. Use pure TP without attention DP, PP or CP.
+- Enable a batch-one decode graph without LoRA, M-RoPE, host callbacks
+  or external input copies. Disable disaggregated serving, KV connectors,
+  KV cache events, guided decoding, acceptance-rate gating, step folding
+  and confidence scheduling.
+- Disable `enable_iter_perf_stats` and `return_perf_metrics`. These metrics
+  require individual forward and sampling boundaries.
+- Use a non-streaming greedy request that ignores EOS and has no stop
+  sequences. Do not request log probabilities, generation logits or additional
+  outputs. The request must occupy sequence slot zero and use the full draft length.
+
+All TP ranks must agree on the KV reservation and parent graph. The executor
+uses single-step decode if the request lacks token or KV capacity.
+It also falls back if the group can cross `short_long_seq_len_threshold`
+after accounting for speculative KV headroom. Look for
+`Multi-step CUDA graph launched` to confirm activation.
 
 ### Packed FP4 MLA wave planning
 

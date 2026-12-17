@@ -928,6 +928,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         *,
         pending_multistep_request_id: int | None = None,
     ) -> SchedulerOutput:
+        """Schedule the next batch. Only single-request decode can have a pending multi-step group."""
         held_requests, self._transfer_held_requests = self._transfer_held_requests, []
         self._sched_iter += 1
         self._oop_gate_iter += 1

@@ -27,44 +27,46 @@ namespace tensorrt_llm::kernels
 //! One-request DeepSeek-V4.1 DSpark stage-0 preparation. All operands are contiguous.
 struct DSparkStage0Params
 {
-    int64_t const* bonus;
-    int64_t const* startPos;
-    __nv_bfloat16 const* embedding;
-    float const* frequencies;
-    __nv_bfloat16 const* queryNope;
-    float const* queryRope;
-    __nv_bfloat16 const* kvNope;
-    float const* kvRope;
-    float const* coefficients;
-    int64_t* ids;
-    __nv_bfloat16* residual;
-    float* mainFrequencies;
-    float* blockFrequencies;
-    float* mix;
-    __nv_bfloat16* query;
-    __nv_bfloat16* draftBlock;
-    float* ropeTable;
-    float* pre;
-    float* post;
-    float* combine;
-    int64_t noise;
-    int64_t vocab;
-    int64_t numPositions;
-    int hidden;
-    int hc;
-    int block;
-    int heads;
-    int nope;
-    int rope;
-    int queryRealMode;
-    int queryImagMode;
-    int kvRealMode;
-    int kvImagMode;
+    int64_t const* bonus;           //!< Bonus token ID.
+    int64_t const* startPos;        //!< First position of the block.
+    __nv_bfloat16 const* embedding; //!< BF16 token embeddings.
+    float const* frequencies;       //!< Interleaved cosine and sine pairs.
+    __nv_bfloat16 const* queryNope; //!< Query table without RoPE.
+    float const* queryRope;         //!< FP32 query table for RoPE.
+    __nv_bfloat16 const* kvNope;    //!< KV table without RoPE.
+    float const* kvRope;            //!< FP32 KV table for RoPE.
+    float const* coefficients;      //!< Optional packed mHC coefficients.
+    int64_t* ids;                   //!< Output block token IDs.
+    __nv_bfloat16* residual;        //!< Output residual streams.
+    float* mainFrequencies;         //!< RoPE for the first position.
+    float* blockFrequencies;        //!< RoPE for all block positions.
+    float* mix;                     //!< Initial residual mixing weights.
+    __nv_bfloat16* query;           //!< Flattened query heads.
+    __nv_bfloat16* draftBlock;      //!< KV rows with fixed storage.
+    float* ropeTable;               //!< RoPE pairs with separate real and imaginary planes.
+    float* pre;                     //!< Pre-mix coefficients.
+    float* post;                    //!< Post-mix coefficients.
+    float* combine;                 //!< Residual combination coefficients.
+    int64_t noise;                  //!< Token ID for the remaining positions.
+    int64_t vocab;                  //!< Vocabulary size without the sentinel.
+    int64_t numPositions;           //!< Number of frequency rows.
+    int hidden;                     //!< Embedding width.
+    int hc;                         //!< Number of residual streams.
+    int block;                      //!< Number of active block positions.
+    int heads;                      //!< Number of local query heads.
+    int nope;                       //!< Head dimensions without RoPE.
+    int rope;                       //!< Head dimensions with RoPE.
+    int queryRealMode;              //!< Real query contraction mode.
+    int queryImagMode;              //!< Imaginary query contraction mode.
+    int kvRealMode;                 //!< Real KV contraction mode.
+    int kvImagMode;                 //!< Imaginary KV contraction mode.
 };
 
 constexpr int kDSparkStage0Storage = 8;
 
+//! Return true when this build supports the fused SM103 kernel.
 bool isDSparkStage0Compiled();
+//! Launch one block of draft tokens on stream. Enable programmatic dependent launch when pdl is true.
 cudaError_t invokeDSparkStage0(DSparkStage0Params const& params, bool pdl, cudaStream_t stream);
 
 } // namespace tensorrt_llm::kernels

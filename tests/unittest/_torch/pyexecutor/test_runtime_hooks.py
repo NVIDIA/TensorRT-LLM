@@ -787,7 +787,7 @@ def test_executor_loop_cleanup_calls_at_shutdown_after_a_completed_loop(complete
     assert events.calls == (["at_shutdown"] if completed else [])
 
 
-@pytest.mark.parametrize("events", ["none", "without", "with"])
+@pytest.mark.parametrize("events", ["none", "without", "with", "multistep"])
 def test_the_overlap_loop_calls_the_events_optional_per_iteration_call(
     monkeypatch: pytest.MonkeyPatch, events: str
 ) -> None:
@@ -799,13 +799,21 @@ def test_the_overlap_loop_calls_the_events_optional_per_iteration_call(
         before_overlap_loop=lambda: log.append("before_overlap_loop"),
         on_iteration=lambda iteration: log.append(f"on_iteration {iteration}"),
     )
-    declared = {"none": None, "without": _Events(), "with": callbacks}[events]
+    declared = {"none": None, "without": _Events(), "with": callbacks, "multistep": None}[events]
+    policy = None
+    if events == "multistep":
+        from tensorrt_llm._torch.pyexecutor.multistep_decode import MultistepDecode
+
+        policy = MultistepDecode()
+        policy.retry_pending = True
 
     monkeypatch.setattr(torch.cuda, "set_device", Mock())
     monkeypatch.setattr(py_executor, "CUASSERT", Mock())
     monkeypatch.setattr(py_executor.cudart, "cudaSetDevice", Mock())
     executor = Mock(
         spec=PyExecutor,
+        _multistep=policy,
+        dist=Mock(),
         device_id=0,
         iter_counter=7,
         is_benchmark_disagg=False,
@@ -831,7 +839,9 @@ def test_the_overlap_loop_calls_the_events_optional_per_iteration_call(
     executor.disagg.handle_errors_synced.return_value = False
     executor._check_benchmark_disagg_gate.return_value = (True, False)
     executor._can_queue.return_value = (False, False)
-    batch = types.SimpleNamespace(paused_requests=[], encoder_requests=[])
+    batch = types.SimpleNamespace(paused_requests=[], encoder_requests=[], context_requests=[])
+    if policy is not None:
+        executor.dist.tp_allgather_int64.side_effect = lambda row, **_: torch.tensor([row])
 
     def schedule(**_: object) -> tuple[types.SimpleNamespace, None]:
         log.append(f"schedule {executor.iter_counter}")
@@ -849,6 +859,9 @@ def test_the_overlap_loop_calls_the_events_optional_per_iteration_call(
         expected.append(f"schedule {iteration}")
     assert log == expected
     assert executor.iter_counter == 9
+    if policy is not None:
+        assert executor.dist.tp_allgather_int64.call_count == 2
+        assert policy.retry_pending
 
 
 # -- a model's own step-input pack --------------------------------------------------------------

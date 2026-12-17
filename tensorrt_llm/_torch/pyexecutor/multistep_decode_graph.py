@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Compose a single-request DSpark decode graph with its device-side state advance."""
+"""Compose a single-request decode graph with its device-side state advance."""
 
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -12,12 +12,7 @@ import triton
 import triton.language as tl
 from cuda.bindings import driver
 
-
-def _checked(result):
-    status, *values = result
-    if status != driver.CUresult.CUDA_SUCCESS:
-        raise RuntimeError(f"DSpark CUDA graph operation failed: {status}")
-    return values[0] if values else None
+from ..cute_dsl_utils import _cuda_driver_check
 
 
 @dataclass(frozen=True)
@@ -47,11 +42,14 @@ class DecodeGraphOutputs:
     def row_width(self) -> int:
         return self.tokens.numel() + self.accepted.numel() + self.draft_tokens.numel()
 
-    def snapshot(self, row: torch.Tensor) -> None:
-        width = self.tokens.numel()
-        row[:width].copy_(self.tokens)
-        row[width : width + 1].copy_(self.accepted)
-        row[width + 1 :].copy_(self.draft_tokens)
+    @staticmethod
+    def unpack(row: torch.Tensor, width: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Read one transition snapshot in token, count and draft order."""
+        return (
+            row[:width].view(width, 1, 1),
+            row[width : width + 1],
+            row[width + 1 :].view(1, width - 1),
+        )
 
 
 @triton.jit
@@ -146,7 +144,7 @@ def _can_fuse_transition(inputs: DecodeGraphInputs, outputs: DecodeGraphOutputs)
     )
 
 
-class DSparkDecodeGraph:
+class MultistepDecodeGraph:
     """Own the extra replays and the device rows used by the sampler.
 
     The sampler takes its own host snapshot before the parent can replay again.
@@ -167,7 +165,6 @@ class DSparkDecodeGraph:
         self._outputs = outputs
         self._parent = None
         self._exec = None
-        self.accepted_total: torch.Tensor | None = None
         stream = torch.cuda.Stream()
 
         def capture(launch: Callable[[], None]) -> torch.cuda.CUDAGraph:
@@ -180,73 +177,72 @@ class DSparkDecodeGraph:
                     graph.capture_end()
             return graph
 
-        if followups and _can_fuse_transition(inputs, outputs):
-            accepted_total = torch.empty_like(outputs.accepted)
-            self.accepted_total = accepted_total
-            # Load the kernels outside capture without updating the live replay inputs.
-            scratch = DecodeGraphInputs(
-                torch.empty_like(inputs.input_ids),
-                torch.empty_like(inputs.draft_tokens),
-                torch.empty_like(inputs.position_offsets),
-                torch.empty_like(inputs.kv_offsets),
+        if not followups or not _can_fuse_transition(inputs, outputs):
+            raise ValueError("Expected fixed-width contiguous integer decode buffers")
+        accepted_total = torch.empty_like(outputs.accepted)
+        self.accepted_total = accepted_total
+        # Load the kernels outside capture without updating the live replay inputs.
+        scratch = DecodeGraphInputs(
+            torch.empty_like(inputs.input_ids),
+            torch.empty_like(inputs.draft_tokens),
+            torch.empty_like(inputs.position_offsets),
+            torch.empty_like(inputs.kv_offsets),
+        )
+        scratch_row = torch.empty_like(self.rows[0])
+        scratch_total = torch.empty_like(accepted_total)
+        for advance, snapshot in ((True, False), (True, True), (False, True)):
+            _launch_transition(
+                scratch, outputs, scratch_row, scratch_total, advance=advance, snapshot=snapshot
             )
-            scratch_row = torch.empty_like(self.rows[0])
-            scratch_total = torch.empty_like(accepted_total)
-            for advance, snapshot in ((True, False), (True, True), (False, True)):
-                _launch_transition(
-                    scratch, outputs, scratch_row, scratch_total, advance=advance, snapshot=snapshot
-                )
-            first = capture(
-                lambda: _launch_transition(
-                    inputs, outputs, self.rows[0], accepted_total, advance=True, snapshot=False
-                )
+        first = capture(
+            lambda: _launch_transition(
+                inputs, outputs, self.rows[0], accepted_total, advance=True, snapshot=False
             )
-            children = [first]
-            for step, row in enumerate(self.rows.unbind()):
-                advance = step + 1 < followups
-                transition = partial(
-                    _launch_transition,
-                    inputs,
-                    outputs,
-                    row,
-                    accepted_total,
-                    advance=advance,
-                    snapshot=True,
-                )
-                children.extend((decode, capture(transition)))
-        else:
-            advance_graph = capture(lambda: inputs.advance(outputs))
-            children = []
-            for row in self.rows.unbind():
-                children.extend((advance_graph, decode, capture(partial(outputs.snapshot, row))))
+        )
+        children = [first]
+        for step, row in enumerate(self.rows.unbind()):
+            advance = step + 1 < followups
+            transition = partial(
+                _launch_transition,
+                inputs,
+                outputs,
+                row,
+                accepted_total,
+                advance=advance,
+                snapshot=True,
+            )
+            children.extend((decode, capture(transition)))
         self._children = tuple(children)
-        parent = _checked(driver.cuGraphCreate(0))
+        parent = _cuda_driver_check(driver.cuGraphCreate(0), "cuGraphCreate")
         self._parent = parent
         try:
             previous = []
             for child in self._children:
-                node = _checked(
+                node = _cuda_driver_check(
                     driver.cuGraphAddChildGraphNode(
                         parent,
                         previous or None,
                         len(previous),
                         driver.CUgraph(child.raw_cuda_graph()),
-                    )
+                    ),
+                    "cuGraphAddChildGraphNode",
                 )
                 previous = [node]
-            self._exec = _checked(driver.cuGraphInstantiate(parent, 0))
+            self._exec = _cuda_driver_check(
+                driver.cuGraphInstantiate(parent, 0), "cuGraphInstantiate"
+            )
         except BaseException:
             self.close()
             raise
 
     def replay(self) -> None:
         stream = driver.CUstream(torch.cuda.current_stream().cuda_stream)
-        _checked(driver.cuGraphLaunch(self._exec, stream))
+        _cuda_driver_check(driver.cuGraphLaunch(self._exec, stream), "cuGraphLaunch")
 
     def close(self) -> None:
         exec_graph, self._exec = self._exec, None
         parent, self._parent = self._parent, None
         if exec_graph is not None:
-            _checked(driver.cuGraphExecDestroy(exec_graph))
+            _cuda_driver_check(driver.cuGraphExecDestroy(exec_graph), "cuGraphExecDestroy")
         if parent is not None:
-            _checked(driver.cuGraphDestroy(parent))
+            _cuda_driver_check(driver.cuGraphDestroy(parent), "cuGraphDestroy")
