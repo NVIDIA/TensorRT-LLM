@@ -661,3 +661,33 @@ def test_dflash_failed_forward_rolls_the_context_back_when_the_model_rewind_rais
 
     assert worker._ctx_len.tolist() == [1, 2] and worker._ctx_len_host == [1, 2]
     assert worker._ctx_len_restore_pending is False
+
+
+def test_dflash_stock_context_store_appends_saturated_fp8_k_and_v() -> None:
+    """On an FP8 E4M3 draft pool the worker's stock context store hands both K and V to the paged append converted
+    to the pool dtype, saturated at its finite range, for every layer."""
+    import torch
+
+    from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+
+    appended = []
+    num_layers = 2
+    fp8_max = torch.finfo(torch.float8_e4m3fn).max
+    worker = object.__new__(DFlashWorker)
+    worker._ctx_kv_converts = True
+    worker._ctx_kv_buf = [torch.zeros(2, 2, 1, 4, 2, dtype=torch.float8_e4m3fn)] * num_layers
+    worker._ctx_paged_append = lambda **kwargs: appended.append(kwargs)
+    worker._ctx_block_tables = torch.zeros(1, 2, dtype=torch.int32)
+    worker._ctx_block_indptr = torch.tensor([0, 2], dtype=torch.int32)
+    worker._ctx_kv_last_page_len = torch.ones(1, dtype=torch.int32)
+    # [tokens, layers, kv heads, head dim], one value past the E4M3 range in each of K and V.
+    k = torch.tensor([[[[1.0, 1000.0]]] * num_layers], dtype=torch.bfloat16)
+    v = torch.tensor([[[[-1000.0, 2.0]]] * num_layers], dtype=torch.bfloat16)
+
+    worker._store_context_kv_paged(k, v, torch.zeros(1), torch.zeros(1))
+
+    assert len(appended) == num_layers
+    for call in appended:
+        assert call["append_key"].dtype == call["append_value"].dtype == torch.float8_e4m3fn
+        assert call["append_key"].float().tolist() == [[[1.0, fp8_max]]]
+        assert call["append_value"].float().tolist() == [[[-fp8_max, 2.0]]]
