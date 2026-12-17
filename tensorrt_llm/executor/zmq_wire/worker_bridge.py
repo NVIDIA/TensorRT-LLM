@@ -92,6 +92,8 @@ class _ClientStreamState:
     is_streaming: bool = False
     prompt_len: int = 0
     effective_max_tokens: int = 0
+    # The caller's own limit, counted like effective_max_tokens; 0 when it gave none.
+    requested_max_tokens: int = 0
     max_tokens_emitted: bool = False
     emitted_tokens: dict[int, int] = dataclasses.field(default_factory=dict)
 
@@ -996,6 +998,7 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
                 is_beam=bool(getattr(sp, "use_beam_search", False)),
                 is_streaming=bool(dreq.streaming),
                 prompt_len=gen_req.prompt_len,
+                requested_max_tokens=_requested_max_tokens(sp),
             )
     return gen_req
 
@@ -1558,6 +1561,14 @@ def _has_direct_prompt_logprobs(res: object) -> bool:
     return getattr(res, "prompt_logprobs", None) is not None
 
 
+def _requested_max_tokens(sampling_params: object) -> int:
+    """The caller's own generation limit, counted like the worker's; 0 when it gave none."""
+    max_tokens = getattr(sampling_params, "max_tokens", None)
+    if max_tokens is None:
+        return 0
+    return max_tokens - len(getattr(sampling_params, "_decoder_output_token_prefix", ()))
+
+
 def record_request_effective_max_tokens(
     worker: object, cid: int, effective_max_tokens: int
 ) -> None:
@@ -1598,11 +1609,13 @@ def _get_or_init_stream_state(
     is_streaming = False
     prompt_len = 0
     effective_max_tokens = 0
+    requested_max_tokens = 0
     gen_res = _lookup_worker_result(worker, cid)
     if gen_res is not _UNTRACKED and gen_res is not None:
         sp = getattr(gen_res, "sampling_params", None)
         if sp is not None:
             is_beam = bool(getattr(sp, "use_beam_search", False))
+            requested_max_tokens = _requested_max_tokens(sp)
         is_streaming = bool(getattr(gen_res, "_streaming", False))
         gen_req = getattr(gen_res, "_generation_request", None)
         if gen_req is not None:
@@ -1627,6 +1640,7 @@ def _get_or_init_stream_state(
         is_streaming=is_streaming,
         prompt_len=prompt_len,
         effective_max_tokens=effective_max_tokens,
+        requested_max_tokens=requested_max_tokens,
     )
     with _GLOBAL_LOCK:
         existing = _CLIENT_STREAM_STATE.get((worker_key, cid))
@@ -1734,7 +1748,7 @@ def _encode_lane_bytes(
     beam_cids: Optional[set[int]],
     streaming_cids: Optional[set[int]],
     prompt_len_by_client: Optional[Mapping[int, int]],
-    effective_max_tokens_by_client: Optional[Mapping[int, int]] = None,
+    effective_max_tokens_by_client: Optional[Mapping[int, tuple[int, bool]]] = None,
     prior_token_counts: Optional[Mapping[tuple[int, int], int]],
     max_inline_bytes: Optional[int] = None,
 ) -> tuple[bytes, list[ProtoMessage]]:
@@ -2000,7 +2014,7 @@ def worker_publish_responses(
     beam_cids_by_lane: dict[int, set[int]] = {}
     streaming_cids_by_lane: dict[int, set[int]] = {}
     prompt_len_by_lane: dict[int, dict[int, int]] = {}
-    effective_max_tokens_by_lane: dict[int, dict[int, int]] = {}
+    effective_max_tokens_by_lane: dict[int, dict[int, tuple[int, bool]]] = {}
     prior_tokens_by_lane: dict[int, dict[tuple[int, int], int]] = {}
     token_updates_by_lane: dict[int, list[tuple[int, int, int]]] = {}
     deferred_tok_cids_by_lane: dict[int, set[int]] = {}
@@ -2052,8 +2066,16 @@ def worker_publish_responses(
         if stream_state.prompt_len > 0:
             prompt_len_by_lane.setdefault(fid, {})[cid] = stream_state.prompt_len
         if stream_state.effective_max_tokens > 0 and not stream_state.max_tokens_emitted:
-            effective_max_tokens_by_lane.setdefault(fid, {})[cid] = (
-                stream_state.effective_max_tokens
+            # Admission can lower the recorded budget: the request's first response carries
+            # the limit it runs with. The limit is clamped when the caller asked for more.
+            admitted = getattr(inner_res, "admitted_max_tokens", None)
+            limit = (
+                admitted
+                if isinstance(admitted, int) and admitted > 0
+                else stream_state.effective_max_tokens
+            )
+            effective_max_tokens_by_lane.setdefault(fid, {}).setdefault(
+                cid, (limit, stream_state.requested_max_tokens > limit)
             )
 
         if has_wrapper_prompt_lp or has_direct_prompt_lp:

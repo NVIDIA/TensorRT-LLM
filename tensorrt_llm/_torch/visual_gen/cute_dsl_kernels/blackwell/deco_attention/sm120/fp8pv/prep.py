@@ -23,9 +23,9 @@ import torch
 from ...inputs import Compensation
 from ..prep import chain
 from .softmax import MIN_SCORE_LOG2
-from .v_pass import V_THREADS, basis_kernel, v_kernel
+from .v_pass import V_THREADS, basis_kernel, v_fix_kernel, v_kernel
 
-_host = chain.make_host(basis_kernel, v_kernel, V_THREADS, 4)
+_host = chain.make_host(basis_kernel, v_kernel, V_THREADS, 4, v_fix_kernel=v_fix_kernel)
 _compiled = {}
 
 # Workspace buffers in host argument order, after Q/K/V, sampled rows, Grams, bases and the rotation.
