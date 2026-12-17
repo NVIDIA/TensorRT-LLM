@@ -130,6 +130,8 @@ class SharedGraphPool:
 
     def __init__(self):
         self.handle = None
+        # Serialized runners also share stream-keyed communication workspaces.
+        self._capture_stream: Optional[torch.cuda.Stream] = None
 
 
 class CUDAGraphRunner:
@@ -172,6 +174,7 @@ class CUDAGraphRunner:
         self._graph_output_refs: Dict[KeyType, Any] = {}
         self.static_inputs: Dict[KeyType, Tuple[List[Any], Dict[str, Any]]] = {}
         self.memory_pool = config.cuda_graph_mem_pool
+        self._capture_stream: Optional[torch.cuda.Stream] = None
         # Pipelines with external scratch can order replay after the last eager or
         # graph use before static inputs are copied and the graph is launched.
         self.before_replay: Optional[Callable[[], None]] = None
@@ -314,17 +317,27 @@ class CUDAGraphRunner:
             resolved_extra_keys_scope(getattr(self, "_last_resolved_extra_keys", {})),
             ce_graph_runner_scope(self._ce_replay_hook is not None),
         ):
-            for _ in range(warmup_steps):
-                with discard_nccl_window_tensor_outputs((static_args, static_kwargs)):
-                    fn(*static_args, **static_kwargs)
-                torch.cuda.synchronize()
-                if release_memory:
-                    gc.collect()
-                    torch.cuda.empty_cache()
+            caller_stream = torch.cuda.current_stream()
+            stream_owner = self._shared_pool if self._shared_pool is not None else self
+            if stream_owner._capture_stream is None:
+                stream_owner._capture_stream = torch.cuda.Stream()
+            capture_stream = stream_owner._capture_stream
+            capture_stream.wait_stream(caller_stream)
+            try:
+                with torch.cuda.stream(capture_stream):
+                    for _ in range(warmup_steps):
+                        with discard_nccl_window_tensor_outputs((static_args, static_kwargs)):
+                            fn(*static_args, **static_kwargs)
+                        torch.cuda.synchronize()
+                        if release_memory:
+                            gc.collect()
+                            torch.cuda.empty_cache()
+            finally:
+                caller_stream.wait_stream(capture_stream)
 
             graph_pool = self._get_pool() or torch.cuda.graph_pool_handle()
             ce_before = self._ce_use_counts() if self._ce_use_counts is not None else {}
-            with nccl_window_graph_capture(graph, graph_pool):
+            with nccl_window_graph_capture(graph, graph_pool, stream=capture_stream):
                 output = fn(*static_args, **static_kwargs)
             self._record_ce_capture(key, ce_before)
 

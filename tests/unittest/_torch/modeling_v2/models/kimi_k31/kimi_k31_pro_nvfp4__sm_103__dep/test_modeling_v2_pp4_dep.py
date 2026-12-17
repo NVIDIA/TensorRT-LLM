@@ -1020,6 +1020,8 @@ def test_pp2_megamoe_online_subgroups(mpi_pool_executor):
 
 @pytest.mark.cpu_only
 def test_pp_first_chunk_persistent_refusal_recovers_and_nominates_terminal_failure():
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
+
     class _MockScheduler:
         max_num_tokens = 8192
         max_num_requests = 4
@@ -1032,6 +1034,7 @@ def test_pp_first_chunk_persistent_refusal_recovers_and_nominates_terminal_failu
         _lost_kv_requests = ()
         _async_transfer_manager = None
         _retiring_gen_receives_probe = staticmethod(lambda: False)
+        _disagg_gen_init_state_value = LlmRequestState.DISAGG_GENERATION_INIT.value
         _TRANSFER_HOLDING_STATE_VALUES = KVCacheV2Scheduler._TRANSFER_HOLDING_STATE_VALUES
         _detect_deadlock = KVCacheV2Scheduler._detect_deadlock
         _summarize_stall = KVCacheV2Scheduler._summarize_stall

@@ -29,6 +29,7 @@ import torch.nn as nn
 from pydantic import ConfigDict, Field, model_validator
 
 from tensorrt_llm._torch.autotuner import autotune
+from tensorrt_llm._torch.modules.linear import Linear
 from tensorrt_llm._torch.nccl_window_graph import release_nccl_window_graph_owner
 from tensorrt_llm._torch.nccl_window_tensor_scope import (
     discard_nccl_window_tensor_outputs,
@@ -1274,6 +1275,17 @@ class BasePipeline(nn.Module):
         context = getattr(self, "_ulysses_ce_context", None)
         if context is not None:
             context.prepare()
+
+    def prepare_fused_gemm_allreduce(self, device: torch.device) -> None:
+        """Prepare native Linear bindings in the same model order on all ranks."""
+        visited: set[int] = set()
+        for _, model in self.transformer_quant_models():
+            if model is None:
+                continue
+            for module in model.modules():
+                if isinstance(module, Linear) and id(module) not in visited:
+                    visited.add(id(module))
+                    module.prepare_fused_gemm_allreduce(device)
 
     def default_offload_stages(self) -> tuple[OffloadPipelineStage, ...]:
         """Return model-specific offload stages requested by shorthand config.

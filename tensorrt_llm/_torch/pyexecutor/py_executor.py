@@ -1577,6 +1577,14 @@ class PyExecutor:
             ResourceManagerType.DRAFT_KV_CACHE_MANAGER)
         self._is_kv_manager_v2 = isinstance(self.kv_cache_manager,
                                             KVCacheManagerV2)
+        # A request its transferred first token ends never decodes, so its
+        # completion bound need not cover a decode step; see
+        # `_finish_gen_requests_ended_by_first_token`.
+        first_token_close_out = (self.kv_cache_transceiver is not None
+                                 and not self._kv_connector_moves_kv)
+        for manager in (self.kv_cache_manager, self.draft_kv_cache_manager):
+            if isinstance(manager, KVCacheManagerV2):
+                manager.set_first_token_close_out(first_token_close_out)
         self._defer_generation_only_release = (
             self._is_kv_manager_v2
             and self._execution_config.defer_generation_only_release)
@@ -3739,6 +3747,10 @@ class PyExecutor:
         """Retire the lent host memory; on failure keep the reference to retry."""
         if self.store_host_donor is None:
             return
+        if getattr(self, "_kv_connector_failed", False):
+            # A transfer the connector did not drain may still use the lent
+            # memory; keep it registered until process exit, like the KV pools.
+            return
         from .store_host_donor import close_active_donor
         if close_active_donor(self.store_host_donor):
             self.store_host_donor = None
@@ -3823,13 +3835,18 @@ class PyExecutor:
                 pin_stop.set()
             if self.kv_connector_manager is not None and not self._kv_connector_failed:
                 try:
-                    self.kv_connector_manager.shutdown()
+                    drained = self.kv_connector_manager.shutdown() is not False
+                    reason = "it did not drain its transfers"
                 except KvCacheConnectorShutdownIncomplete as exc:
                     # The KV cache manager would free memory the connector still uses.
+                    drained, reason = False, str(exc)
+                if not drained:
+                    # A transfer may still use the KV pools, so they must not be
+                    # freed below.
                     self._kv_connector_failed = True
                     _failed_kv_connector_executors[id(self)] = self
                     logger.error(
-                        f"KV connector shutdown incomplete ({exc}); retaining "
+                        f"KV connector shutdown incomplete ({reason}); retaining "
                         "DMA resources until process exit. Process restart is "
                         "required.")
             # The worker loop has exited; nothing in this process uses the
@@ -3998,6 +4015,11 @@ class PyExecutor:
         engines = getattr(self, "_terminal_model_engines", ())
         if not engines:
             return
+        # A failed or undrained KV connector may still DMA into memory the
+        # graphs and pools use: vote unsafe, but still join the collectives so
+        # peer ranks do not hang.
+        local_safe = bool(local_safe) and not getattr(
+            self, "_kv_connector_failed", False)
 
         prepare_errors = []
         if local_safe:
@@ -10792,6 +10814,12 @@ class PyExecutor:
 
         _validate_connector_admission(
             getattr(self, "kv_connector_manager", None), request)
+        # GUARANTEED_NO_EVICT rejects an impossible request on arrival through
+        # `_validate_request_budget`; the manager checks it again at admission.
+        if self._is_kv_manager_v2 and getattr(self.kv_cache_manager,
+                                              "reserves_completion",
+                                              False) is not True:
+            self.kv_cache_manager.validate_completion_capacity(request)
         if getattr(self.model_engine, "_dspark_confidence_enabled", False):
             from ..speculative.dspark import validate_confidence_request
 

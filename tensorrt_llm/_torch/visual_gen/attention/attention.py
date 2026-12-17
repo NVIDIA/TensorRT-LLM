@@ -299,6 +299,7 @@ class Attention(nn.Module):
                     force_dynamic_quantization=self.force_dynamic_quantization,
                     tensor_parallel_mode=TensorParallelMode.ROW if self.tp_size > 1 else None,
                     reduce_output=(self.tp_size > 1),
+                    enable_gemm_allreduce_fusion=not config.parallel.token_sharded_tp,
                     allreduce_strategy=self.allreduce_strategy,
                     override_tp_sharding=(self.local_q_dim_start, self.local_q_dim_end),
                 )

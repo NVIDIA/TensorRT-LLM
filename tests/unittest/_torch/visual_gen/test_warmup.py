@@ -22,6 +22,7 @@ from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
     CUDAGraphRunner,
     CUDAGraphRunnerConfig,
     ModelForwardContext,
+    SharedGraphPool,
 )
 from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransportUnrecoverableError
 from tensorrt_llm._torch.visual_gen.parallel.symm_mem_pool import SymmMemAllocationError
@@ -30,35 +31,93 @@ from tensorrt_llm.functional import AllReduceStrategy
 from tensorrt_llm.visual_gen.args import CompilationConfig, VisualGenArgs
 
 
-def test_graph_capture_warmups_discard_outputs(monkeypatch):
+@pytest.mark.parametrize("shared_pool", [False, True])
+@pytest.mark.parametrize("fail_warmup", [False, True])
+def test_graph_capture_warmups_discard_outputs(
+    monkeypatch, fail_warmup: bool, shared_pool: bool
+) -> None:
     discarded = []
+    events = []
+    caller_stream = MagicMock()
+    capture_stream = MagicMock()
+    current_stream = caller_stream
+    caller_stream.wait_stream.side_effect = lambda other: events.append(("caller_wait", other))
+    capture_stream.wait_stream.side_effect = lambda other: events.append(("capture_wait", other))
+
+    @contextlib.contextmanager
+    def stream_scope(stream):
+        nonlocal current_stream
+        previous = current_stream
+        current_stream = stream
+        try:
+            yield
+        finally:
+            current_stream = previous
 
     @contextlib.contextmanager
     def discard(inputs):
         discarded.append(inputs)
         yield
 
+    @contextlib.contextmanager
+    def capture(graph, pool, *, stream):
+        assert stream is capture_stream
+        events.append(("capture", stream))
+        with stream_scope(stream):
+            yield
+
+    def forward(marker):
+        assert current_stream is capture_stream
+        events.append(("forward", marker))
+        if fail_warmup:
+            raise ValueError("warmup failed")
+        return marker
+
     monkeypatch.setattr(graph_runner_module, "discard_nccl_window_tensor_outputs", discard)
     monkeypatch.setattr(graph_runner_module.torch.cuda, "CUDAGraph", MagicMock)
+    monkeypatch.setattr(graph_runner_module.torch.cuda, "current_stream", lambda: current_stream)
+    create_stream = MagicMock(return_value=capture_stream)
+    monkeypatch.setattr(graph_runner_module.torch.cuda, "Stream", create_stream)
+    monkeypatch.setattr(graph_runner_module.torch.cuda, "stream", stream_scope)
     monkeypatch.setattr(graph_runner_module.torch.cuda, "synchronize", lambda: None)
     monkeypatch.setattr(graph_runner_module.torch.cuda, "empty_cache", lambda: None)
     monkeypatch.setattr(graph_runner_module.torch.cuda, "graph_pool_handle", lambda: (1, 2))
-    monkeypatch.setattr(
-        graph_runner_module, "nccl_window_graph_capture", lambda *args: contextlib.nullcontext()
-    )
+    monkeypatch.setattr(graph_runner_module, "nccl_window_graph_capture", capture)
     monkeypatch.setattr(graph_runner_module.gc, "collect", lambda: None)
 
-    runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
-    runner.capture((), lambda marker: marker, (1,), {})
+    pool = SharedGraphPool() if shared_pool else None
+    config = CUDAGraphRunnerConfig(use_cuda_graph=True)
+    runner = CUDAGraphRunner(config, shared_pool=pool)
+    if fail_warmup:
+        with pytest.raises(ValueError, match="warmup failed"):
+            runner.capture((), forward, (1,), {})
+    else:
+        runner.capture((), forward, (1,), {})
 
-    assert len(discarded) == runner.WARMUP_STEPS
+    warmup_count = 1 if fail_warmup else runner.WARMUP_STEPS
+    expected = [("capture_wait", caller_stream)]
+    expected += [("forward", 1)] * warmup_count
+    expected += [("caller_wait", capture_stream)]
+    if not fail_warmup:
+        expected += [("capture", capture_stream), ("forward", 1)]
+    assert events == expected
+    assert current_stream is caller_stream
+    assert len(discarded) == warmup_count
+
+    if not fail_warmup:
+        # Another block in the same pool must reuse the warmed stream, rather
+        # than allocate another stream-keyed native communication workspace.
+        next_runner = CUDAGraphRunner(config, shared_pool=pool) if shared_pool else runner
+        next_runner.capture((), forward, (1,), {})
+        assert events == expected * 2
+    create_stream.assert_called_once_with()
 
 
 def _mock_cuda_capture(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     state = SimpleNamespace(capturing=False)
 
     @contextlib.contextmanager
-    def capture(*_args: object) -> Iterator[None]:
+    def capture(*_args: object, **_kwargs: object) -> Iterator[None]:
         state.capturing = True
         try:
             yield
@@ -66,6 +125,9 @@ def _mock_cuda_capture(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             state.capturing = False
 
     monkeypatch.setattr(graph_runner_module.torch.cuda, "CUDAGraph", MagicMock)
+    monkeypatch.setattr(graph_runner_module.torch.cuda, "current_stream", MagicMock())
+    monkeypatch.setattr(graph_runner_module.torch.cuda, "Stream", MagicMock())
+    monkeypatch.setattr(graph_runner_module.torch.cuda, "stream", lambda _stream: contextlib.nullcontext())
     monkeypatch.setattr(graph_runner_module.torch.cuda, "synchronize", lambda: None)
     monkeypatch.setattr(graph_runner_module.torch.cuda, "empty_cache", lambda: None)
     monkeypatch.setattr(graph_runner_module.torch.cuda, "graph_pool_handle", lambda: (1, 2))
