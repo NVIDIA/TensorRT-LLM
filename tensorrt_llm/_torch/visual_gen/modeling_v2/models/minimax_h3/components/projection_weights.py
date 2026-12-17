@@ -149,6 +149,7 @@ def load_projection(
                 for w, s in zip(values, scales)
             ]
         inputs = [p["input_scale"].reshape(()).to(device) for p in parts if "input_scale" in p]
+        module.has_static_input_scale = bool(inputs)
         if inputs:
             input_scale = torch.stack(inputs).max()
             _set_scale(module, "input_scale", input_scale)

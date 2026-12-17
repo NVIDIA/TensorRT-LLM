@@ -768,6 +768,7 @@ def test_h3_attention_layer_pushes_or_projects_locally() -> None:
             return self.result
 
     layer = SimpleNamespace(
+        _h3_scenario=None,
         use_async_ulysses=False,
         _peer_push=True,
         attn=Wrapper(),
