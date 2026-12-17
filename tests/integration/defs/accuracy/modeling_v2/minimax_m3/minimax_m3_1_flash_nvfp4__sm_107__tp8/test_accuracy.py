@@ -28,11 +28,11 @@ class TestModelingV2MiniMaxM31FlashNvfp4Sm107Tp8(_MiniMaxM31Target):
     DEPLOYMENT = dict(tensor_parallel_size=8, moe_expert_parallel_size=1)
 
     @skip_not_sm107
-    @pytest.mark.skip_less_device(8)
+    @pytest.mark.skip_less_mpi_world_size(8)
     def test_gsm8k(self):
         self._gsm8k(dspark=False)
 
     @skip_not_sm107
-    @pytest.mark.skip_less_device(8)
+    @pytest.mark.skip_less_mpi_world_size(8)
     def test_dspark_gsm8k(self):
         self._gsm8k(dspark=True)
