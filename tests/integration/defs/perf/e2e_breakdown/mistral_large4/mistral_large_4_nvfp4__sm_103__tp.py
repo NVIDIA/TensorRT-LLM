@@ -5,16 +5,19 @@
 This file is the breakdown module of the target (see ``tensorrt_llm/tools/e2e_breakdown/spec.py``). The
 breakdown tool loads it from the directory that ``--breakdown-dir`` names. A served engine does not load it.
 
-:func:`breakdown_spec` names the calls of the forward where the segments start. The decoder model of the target
-gives its dummy weights their state (its ``initialize_dummy_state``). Thus this module has no
-``initialize_dummy_state``.
+* :func:`breakdown_spec` names the calls of the forward where the segments start.
+* :func:`initialize_dummy_state` gives the DSA indexer of ``load_format: DUMMY`` values of unit gain. Thus its
+  scores spread over many FP16 values.
 """
 
 from __future__ import annotations
 
+import math
+import zlib
 from types import SimpleNamespace
 from typing import Dict
 
+import torch
 from torch import nn
 
 from tensorrt_llm.tools.e2e_breakdown.spec import (
@@ -135,3 +138,51 @@ def breakdown_spec(model: nn.Module) -> BreakdownSpec:
         layer_calls=tuple(f"module.{target}._attention" for target in TARGETS),
         layers_end=tuple(f"module.{target}.forward" for target in TARGETS),
     )
+
+
+#: The byte of each packed UE8M0 block scale of the FP8 query projection of the DSA indexer: 2^-7. The dummy E4M3
+#: weights are uniform in [-3, 3], with an RMS of 1.7. Thus the projection of a unit-scale input of 6144 features has a
+#: gain of 1.7 * 2^-7 * sqrt(6144): 1.06.
+DUMMY_UE8M0_SCALE = 120
+
+
+def initialize_dummy_state(model: nn.Module, *, seed: int) -> None:
+    """Give the DSA indexer of the decoder model ``model`` values of unit gain, in place.
+
+    The tool calls this function after the generic fill of the engine. That fill gives each BF16 and FP32 weight a
+    value in [-1e-3, 1e-3], and the decoder model sets each packed UE8M0 scale to 1. Thus the indexer scores are
+    near 1e-8, and most of them have the same FP16 value. On such scores, the decode top-k selection runs more radix
+    passes than on spread scores. This function sets these values:
+
+    * The input norm of each layer, and the query and key norms of the indexer: weight 1, bias 0.
+    * The SSMax scale of the indexer: s 0 and b 1. Thus SSMax keeps the query of the indexer.
+    * The key and head-weight projection of the indexer (``ix_wk_wp``): uniform with unit gain, ``U(-sqrt(3 / K),
+      sqrt(3 / K))`` for ``K`` input features. The seed comes from the name of the weight. Thus each rank holds the
+      same values.
+    * The block scales of the FP8 query projection of the indexer: :data:`DUMMY_UE8M0_SCALE`.
+
+    Then the indexer scores spread over many FP16 values. The other weights keep their values.
+    """
+    core = model.model
+    weights = core.w
+    packed_scale = int.from_bytes(bytes([DUMMY_UE8M0_SCALE]) * 4, "little", signed=True)
+    with torch.no_grad():
+        for index in range(core.num_layers):
+            weights[f"l{index}_attn_norm"].fill_(1.0)
+            if not core.full_indexer[index]:
+                continue
+            prefix = f"l{index}_ix_"
+            for name in ("q_norm_w", "k_norm_w", "ssmax_b"):
+                weights[prefix + name].fill_(1.0)
+            for name in ("q_norm_b", "k_norm_b", "ssmax_s"):
+                weights[prefix + name].zero_()
+            weights[prefix + "wq_b_s"].fill_(packed_scale)
+            _fill_unit_gain(weights[prefix + "wk_wp"], prefix + "wk_wp", seed)
+
+
+def _fill_unit_gain(tensor: torch.Tensor, name: str, seed: int) -> None:
+    """Fill the matrix ``tensor`` ``[..., K]`` from ``U(-sqrt(3 / K), sqrt(3 / K))``, with a seed from ``name``."""
+    generator = torch.Generator(device=tensor.device)
+    generator.manual_seed(seed * 1_000_003 + zlib.crc32(name.encode()))
+    bound = math.sqrt(3.0 / tensor.shape[-1])
+    tensor.uniform_(-bound, bound, generator=generator)
