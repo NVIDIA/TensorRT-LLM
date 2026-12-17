@@ -757,7 +757,7 @@ async def test_openai_http_client_post_json_stamps_internal_disagg_hop_header():
             return _FakeResponse()
 
     class _FakeReq:
-        def model_dump(self, mode="json", exclude_none=True):
+        def model_dump(self, mode="json", exclude_unset=True, by_alias=True, **kwargs):
             return {"model": "m", "messages": []}
 
     class _FakeResp:

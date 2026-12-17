@@ -45,6 +45,7 @@ import functools
 import hashlib
 import importlib
 import json
+import math
 import re
 import sys
 import uuid
@@ -369,9 +370,12 @@ def redact_headers(raw_headers: Iterable[tuple[bytes, bytes]]) -> list[list[str]
 
 def sanitize_session_key(value: Optional[str]) -> str:
     """Reduce a client-supplied conversation id to a stable, bounded key."""
-    if not value:
+    if not isinstance(value, str) or not value:
         return _NO_SESSION
-    cleaned = _SESSION_UNSAFE.sub("_", str(value).strip())[:_MAX_SESSION_LEN]
+    stripped = value.strip()
+    if not stripped:
+        return _NO_SESSION
+    cleaned = _SESSION_UNSAFE.sub("_", stripped[:_MAX_SESSION_LEN])
     if not cleaned or cleaned.startswith("."):
         return _NO_SESSION
     return cleaned
@@ -412,21 +416,59 @@ def is_internal_disaggregated_hop(body: Any, headers: Optional[Mapping[str, str]
     return isinstance(request_type, str) and request_type in _INTERNAL_DISAGG_REQUEST_TYPES
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant: {token}")
+
+
+def _parse_finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"Non-finite float in JSON: {token}")
+    return value
+
+
+def _parse_json_strict(raw: bytes) -> Any:
+    return json.loads(
+        raw,
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_float,
+    )
+
+
+def _contains_non_finite_float(value: Any) -> bool:
+    """Iterative check for NaN/Inf floats inside a decoded msgpack object."""
+    stack = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, float):
+            if not math.isfinite(current):
+                return True
+        elif isinstance(current, dict):
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
+    return False
+
+
 def decode_request_body(raw: bytes, headers: Mapping[str, str]) -> tuple[Any, Optional[str]]:
     """The request body as the server decodes it: JSON, or msgpack when the header says so.
 
     Returns ``(value, None)``, or ``(text, error)`` for a body that did not decode -- the
     text is kept because such a request is on its way to a validation rejection, and its
     body exists nowhere else. An empty body is ``(None, None)``. A body nested deeper than
-    the decoder can follow (``RecursionError``) is a body that did not decode, as it is for
-    the server, which answers it with a 400.
+    the decoder can follow (``RecursionError``) or containing non-finite floats (``NaN``,
+    ``Infinity``, overflowed exponents) falls back to text so strict JSONL serialization
+    (``allow_nan=False``) never drops the request line.
     """
     if not raw:
         return None, None
     try:
         if headers.get(_MSGPACK_HEADER) == "1":
-            return _msgpack_decoder.decode(raw), None
-        return json.loads(raw), None
+            decoded = _msgpack_decoder.decode(raw)
+            if _contains_non_finite_float(decoded):
+                raise ValueError("Non-finite float in msgpack")
+            return decoded, None
+        return _parse_json_strict(raw), None
     except (ValueError, RecursionError) as error:  # msgspec.DecodeError is a ValueError
         return raw.decode("utf-8", "replace"), f"{type(error).__name__}: {error}"
 
@@ -577,7 +619,7 @@ def response_payload(
         }
     if kind == "json":
         try:
-            return {"kind": kind, "body": json.loads(data)}
+            return {"kind": kind, "body": _parse_json_strict(data)}
         except (ValueError, RecursionError):
             kind = "text"
     return {"kind": kind, "body": data.decode("utf-8", "replace")}
@@ -902,6 +944,7 @@ class RequestTrace:
             "body_bytes",
             "body_sha256",
             "sampling",
+            _DEFERRED_FIELDS,
         )
     )
 

@@ -1517,3 +1517,78 @@ async def test_skipped_worker_hop_retains_no_body_or_response_chunks(tmp_path):
 
     assert lines(tmp_path, "requests") == []
     assert lines(tmp_path, "responses") == []
+
+
+def test_sanitize_session_key_rejects_non_string_and_truncates_before_regex():
+    assert sanitize_session_key(12345) == "_no_session"  # type: ignore[arg-type]
+    assert sanitize_session_key({"k": "v"}) == "_no_session"  # type: ignore[arg-type]
+    assert sanitize_session_key("!" * 10_000) == "_" * 128
+
+
+@pytest.mark.asyncio
+async def test_identity_plugin_cannot_override_internal_deferred_field_on_truncated_body(tmp_path):
+    def plugin(headers, body, route):
+        return {"_complete": "not-a-callable", "tenant": "acme"}
+
+    trace = make_trace(tmp_path, identity=plugin)
+
+    async def app(scope, app_receive, app_send):
+        await app_send(start_message(status=413, content_type=b"application/json"))
+        await app_send(chunk_message(b'{"error":"too large"}', more_body=False))
+
+    scope = http_scope(headers=[("content-length", "100")])
+    send, _ = collecting_send()
+    await trace.start()
+    try:
+        await RequestTraceMiddleware(app, trace, max_preread_bytes=32)(
+            scope, queued_receive(body_message(b"x" * 100)), send
+        )
+    finally:
+        await trace.close()
+
+    (req,), (resp,) = lines(tmp_path, "requests"), lines(tmp_path, "responses")
+    assert req["tenant"] == "acme"
+    assert "_complete" not in req
+    assert req["body_truncated"] is True
+    assert resp["trace_id"] == req["trace_id"]
+
+
+def test_non_finite_floats_in_json_and_msgpack_fall_back_to_parse_error(tmp_path):
+    trace = make_trace(tmp_path)
+    app = traced_app(trace)
+
+    @app.post(CHAT)
+    async def chat(request: Request):
+        return {"ok": True}
+
+    with TestClient(app) as client:
+        assert (
+            client.post(
+                CHAT,
+                content=b'{"temperature": 1e400}',
+                headers={"content-type": "application/json"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                CHAT,
+                content=b'{"temperature": NaN}',
+                headers={"content-type": "application/json"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                CHAT,
+                content=msgspec.msgpack.encode({"temperature": float("inf")}),
+                headers={"content-type": "application/json", "x-trtllm-msgpack": "1"},
+            ).status_code
+            == 200
+        )
+
+    reqs, resps = lines(tmp_path, "requests"), lines(tmp_path, "responses")
+    assert len(reqs) == len(resps) == 3
+    for req in reqs:
+        assert req["body_parse_error"].startswith("ValueError:")
+    assert trace.writer.dropped["unserializable"] == 0
