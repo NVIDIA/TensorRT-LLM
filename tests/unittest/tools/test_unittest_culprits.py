@@ -436,14 +436,20 @@ def _run_wrapper(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     venv: _ScriptedVenv,
-    workers: int = 2,
+    workers: int | None = 2,
     *,
     case: str = _FAKE_CASE,
     test_prefix: str | None = None,
     markexpr: str | None = None,
 ) -> Path:
-    """Run the wrapper on a fake case and return its final report."""
-    monkeypatch.setenv("LLM_TEST_PARALLEL_OVERRIDE", str(workers))
+    """Run the wrapper on a fake case and return its final report.
+
+    ``workers=None`` leaves the worker count to the worker file.
+    """
+    if workers is None:
+        monkeypatch.delenv("LLM_TEST_PARALLEL_OVERRIDE", raising=False)
+    else:
+        monkeypatch.setenv("LLM_TEST_PARALLEL_OVERRIDE", str(workers))
     monkeypatch.setitem(sys.modules, "pynvml", _no_nvml())
     options = {"--run-ray": False, "--test-prefix": test_prefix, "--unittest-markexpr": markexpr}
     request = SimpleNamespace(
@@ -488,6 +494,44 @@ def test_wrapper_uses_explicit_marker_filters_with_a_reporting_prefix(
     assert [args[i + 1] for i, arg in enumerate(args) if arg == "-m"] == (
         [] if expected is None else [expected]
     )
+
+
+def test_worker_file_row_sets_the_workers_without_an_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    row = SimpleNamespace(case=f"{_FAKE_CASE}/**", gpu="CPU", workers=4, line=2, subtree=_FAKE_CASE)
+    monkeypatch.setattr(_TEST_UNITTESTS, "read_rows", lambda path: [row])
+    venv = _ScriptedVenv([{"serial_list": [], "tests": {"test_example": "passed"}}])
+
+    _run_wrapper(tmp_path, monkeypatch, venv, workers=None)
+
+    (command,) = venv.commands
+    assert command[command.index("-n") + 1] == "4"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ValueError("agg_unit_mem_df.csv:2: parallel_factor 'four' is not an integer"),
+        FileNotFoundError("agg_unit_mem_df.csv"),
+    ],
+)
+def test_unreadable_worker_file_runs_the_entry_serially(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    def unreadable(path: str):
+        raise error
+
+    monkeypatch.setattr(_TEST_UNITTESTS, "read_rows", unreadable)
+    venv = _ScriptedVenv([{"tests": {"test_example": "passed"}}])
+
+    with pytest.warns(UserWarning, match="Cannot read agg_unit_mem_df.csv"):
+        report = _run_wrapper(tmp_path, monkeypatch, venv, workers=None)
+
+    (command,) = venv.commands
+    assert "no:xdist" in command
+    assert "-n" not in command
+    assert _report_outcomes(report) == {"test_example": "passed"}
 
 
 def test_worker_run_without_no_xdist_tests_is_one_phase(

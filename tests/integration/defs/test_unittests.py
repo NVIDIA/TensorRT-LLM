@@ -299,7 +299,14 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
     # directory tree on one GPU. unittest_workers.py describes the rules.
     worker_file = os.path.join(test_root, "integration", "defs", CSV_FILE_NAME)
     print(f'Loading unittest parallel config from: {worker_file}')
-    worker_rows = read_rows(worker_file)
+    try:
+        worker_rows = read_rows(worker_file)
+    except (OSError, ValueError) as e:
+        # scripts/check_test_list.py rejects an invalid file. A run that does not
+        # go through that check, or cannot read the file, runs without workers.
+        warnings.warn(
+            f'Cannot read {CSV_FILE_NAME}: {e}. Fallback to serial test.')
+        worker_rows = []
     if isinstance(gpu_name, bytes):
         gpu_name = gpu_name.decode()
     print(f'GPU name from NVML (index 0): {gpu_name!r}')
