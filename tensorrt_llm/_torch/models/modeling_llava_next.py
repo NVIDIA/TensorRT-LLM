@@ -289,6 +289,9 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
         mm_split_idx = 0
         for i, split in enumerate(input_ids_splits):
             if torch.isin(split, mm_tokens).any().item():
+                if mm_split_idx >= len(mm_ids_splits):
+                    raise ValueError(
+                        "Attached embeddings do not match the prompt")
                 input_ids_splits[i] = mm_ids_splits[mm_split_idx]
                 mm_split_idx += 1
         assert mm_split_idx == len(
