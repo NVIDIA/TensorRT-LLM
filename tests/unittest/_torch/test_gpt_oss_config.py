@@ -84,7 +84,11 @@ def test_native_experts_with_legacy_rope_fields_retain_native_theta() -> None:
 
 
 def test_legacy_expert_names_preserve_native_rope() -> None:
-    config = _make_hf_gpt_oss_config(num_experts=32, experts_per_token=8)
+    config = _make_hf_gpt_oss_config(
+        num_experts=32,
+        experts_per_token=8,
+        rope_scaling_factor=8.0,
+    )
     before_rope = deepcopy(config.rope_scaling)
 
     model = _init_gpt_oss(config)

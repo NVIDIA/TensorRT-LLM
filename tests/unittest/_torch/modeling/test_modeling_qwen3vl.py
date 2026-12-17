@@ -1917,6 +1917,8 @@ def test_qwen3_mixed_video_timestamps_use_explicit_source_indices() -> None:
     assert result.video_grid_thw[:, 0].tolist() == [3, 2]
     (prompt,) = tokenize.call_args.args[0]
     assert re.findall(r"<([\d.]+) seconds>", prompt) == ["1.0", "7.5", "10.0", "0.5", "1.9"]
+    assert prompt.count("<|vision_start|>") == 5
+    assert prompt.count("<|vision_end|>") == 5
     assert options["videos_kwargs"]["video_metadata"] == records
 
 
