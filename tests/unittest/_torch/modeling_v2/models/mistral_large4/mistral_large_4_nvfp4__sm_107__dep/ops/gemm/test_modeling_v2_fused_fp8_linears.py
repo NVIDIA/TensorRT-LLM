@@ -98,11 +98,12 @@ def _vup_inputs(rows: int, seed: int):
 def test_layer_norm_fp8_linear_cells(cell, certifying) -> None:  # noqa: F811
     certifying(ln_op)
     spec, seed = cell.spec, cell.seed_base()
-    row_list = (
-        list(range(spec["sweep_rows"][0], spec["sweep_rows"][1] + 1, 16)) + [spec["sweep_rows"][1]]
-        if "sweep_rows" in spec
-        else []
-    ) + list(spec.get("graph_rows", ()))
+    if "sweep_rows" in spec:
+        row_list = list(range(spec["sweep_rows"][0], spec["sweep_rows"][1] + 1, 16)) + [
+            spec["sweep_rows"][1]
+        ]
+    else:
+        row_list = [spec["rows"]]
     for rows in sorted(set(row_list)):
         args = _ln_inputs(spec, rows, seed + rows)
         x, nw, nb, eps, w, ws = args
@@ -127,11 +128,12 @@ def test_layer_norm_fp8_linear_cells(cell, certifying) -> None:  # noqa: F811
 def test_mla_v_up_fp8_linear_cells(cell, certifying) -> None:  # noqa: F811
     certifying(vup_op)
     spec, seed = cell.spec, cell.seed_base()
-    row_list = (
-        list(range(spec["sweep_rows"][0], spec["sweep_rows"][1] + 1, 16)) + [spec["sweep_rows"][1]]
-        if "sweep_rows" in spec
-        else []
-    ) + list(spec.get("graph_rows", ()))
+    if "sweep_rows" in spec:
+        row_list = list(range(spec["sweep_rows"][0], spec["sweep_rows"][1] + 1, 16)) + [
+            spec["sweep_rows"][1]
+        ]
+    else:
+        row_list = [spec["rows"]]
     k = HEADS * V_DIM
     for rows in sorted(set(row_list)):
         lat, v_b_t, w, ws = _vup_inputs(rows, seed + rows)
