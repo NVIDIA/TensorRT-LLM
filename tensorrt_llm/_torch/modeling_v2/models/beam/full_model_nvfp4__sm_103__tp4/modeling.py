@@ -70,9 +70,10 @@ if TYPE_CHECKING:
 
     from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
     from tensorrt_llm._torch.models.checkpoints.base_weight_mapper import BaseWeightMapper
+    from tensorrt_llm._torch.pyexecutor.guided_decoder import CapturableGuidedDecoder
     from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
     from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager
-    from tensorrt_llm._torch.speculative.interface import SpecMetadata
+    from tensorrt_llm._torch.speculative.interface import SpecMetadata, SpecWorkerBase
 
 
 def _checkpoint_config(pretrained_config: PretrainedConfig | None) -> tuple:
@@ -294,7 +295,7 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
         self.spec_config = getattr(model_config, "spec_config", None)
         self.draft_config: Optional[ModelConfig] = None
         self.draft_model: Optional[nn.Module] = None
-        self.spec_worker: Optional[nn.Module] = None
+        self.spec_worker: Optional[SpecWorkerBase] = None
         self.use_separate_draft_kv_cache = False
         self.extra_kv_tokens = 0
         self.draft_load_record: Optional[dict] = None
@@ -373,6 +374,11 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
             raise ValueError(f"no speculative worker serves {spec_config.spec_dec_mode!r}")
         self.spec_worker.set_draft_model(self.draft_model)
         self.extra_kv_tokens = get_num_extra_kv_tokens(spec_config)
+
+    def set_guided_decoder(self, guided_decoder: CapturableGuidedDecoder) -> bool:
+        if self.spec_worker is None:
+            return False
+        return self.spec_worker.set_guided_decoder(guided_decoder)
 
     @property
     def config(self) -> PretrainedConfig | None:
