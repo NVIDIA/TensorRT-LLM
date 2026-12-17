@@ -3730,18 +3730,32 @@ class TestFailedEncodeLeavesNoFiles:
         assert content.status_code == 200
         assert content.content.startswith(b"\x00\x00\x00\x1cftypisom")
 
-    def test_a_file_already_at_a_request_path_is_kept(self, tmp_path, encodes):
+    @pytest.mark.parametrize("entry", ["file", "symlink", "dangling_symlink"])
+    def test_an_occupied_request_path_is_refused_before_any_encode(self, tmp_path, encodes, entry):
         from tensorrt_llm.serve.openai_video_routes import _save_video_files
 
-        earlier = tmp_path / "vid_0.mp4"
-        earlier.write_bytes(b"earlier")
-        encodes["fail_on"] = 2
+        target = tmp_path / "target.bin"
+        occupied = tmp_path / "vid_1.mp4"
+        if entry == "file":
+            occupied.write_bytes(b"earlier")
+        else:
+            if entry == "symlink":
+                target.write_bytes(b"earlier")
+            occupied.symlink_to(target)
+        before = sorted(p.name for p in tmp_path.iterdir())
         output = VisualGenOutput(
             video=_make_dummy_video_tensor().repeat(2, 1, 1, 1, 1), frame_rate=8
         )
-        with pytest.raises(RuntimeError, match="No space left"):
+        with pytest.raises(FileExistsError, match="vid_1.mp4"):
             _save_video_files(output, [tmp_path / "vid_0", tmp_path / "vid_1"], {"format": "mp4"})
-        assert sorted(p.name for p in tmp_path.iterdir()) == ["vid_0.mp4"]
+        assert encodes["calls"] == 0
+        assert sorted(p.name for p in tmp_path.iterdir()) == before
+        if entry == "file":
+            assert occupied.read_bytes() == b"earlier"
+        elif entry == "symlink":
+            assert occupied.is_symlink() and target.read_bytes() == b"earlier"
+        else:
+            assert occupied.is_symlink() and not target.exists()
 
 
 class TestVideoTimingValidation:

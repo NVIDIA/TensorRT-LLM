@@ -148,24 +148,26 @@ def _x264_save_kwargs(request: VideoGenerationRequest) -> dict:
 
 
 def _save_video_files(output: "VisualGenOutput", paths_in: list, save_kwargs: dict) -> list:
-    """Encode one request's videos to its own paths; if the save fails, remove what it wrote.
+    """Encode one request's videos to its own new paths; if the save fails, remove what it wrote.
 
-    The paths are new per request, so a file at one of them after a failed save is a partial
-    encode or an earlier item of the same batch. A file that was there before is kept.
+    An occupied path (a file or a link, even a dangling one) is refused before anything is
+    encoded, so the save never writes over or through it. A file at one of the paths after a
+    failed save is then a partial encode or an earlier item of the same batch.
     """
     fmt = save_kwargs.get("format")
     targets = _resolve_batch_paths(
         [str(p) for p in paths_in], len(paths_in), f".{fmt}" if fmt else ".mp4"
     )
     written = [_video_container(p, fmt)[1] for p in targets]
-    earlier = {p for p in written if os.path.lexists(p)}
+    occupied = [p for p in written if os.path.lexists(p)]
+    if occupied:
+        raise FileExistsError(f"Video output path already exists: {occupied[0]}")
     try:
         return output.save(paths_in, **save_kwargs)
     except Exception:
         for path in written:
-            if path not in earlier:
-                with contextlib.suppress(OSError):
-                    os.unlink(path)
+            with contextlib.suppress(OSError):
+                os.unlink(path)
         raise
 
 
