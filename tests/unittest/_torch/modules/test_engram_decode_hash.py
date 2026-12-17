@@ -21,7 +21,7 @@ pytestmark = [
 
 @pytest.fixture
 def providers(monkeypatch):
-    def create(ngram=4, heads=3, layers=(1, 15), pad=0):
+    def create(ngram=4, heads=3, layers=(1, 15), pad=0, *, ring=False):
         # Large odd multipliers exercise exact int64 arithmetic rather than
         # float approximations. Negative padding also exercises signed modulo.
         bound = torch.iinfo(torch.int64).max // 256
@@ -46,7 +46,8 @@ def providers(monkeypatch):
             (lambda **kwargs: mapping),
         )
         config = EngramConfig(layer_ids=list(layers), max_ngram_size=ngram, n_head_per_ngram=heads)
-        candidate, reference = EngramHashProvider(config), EngramHashProvider(config)
+        candidate = EngramHashProvider(config, use_ring_history=ring)
+        reference = EngramHashProvider(config)
         monkeypatch.setattr(reference, "_compute_decode_hashes", lambda *args: None)
         return candidate, reference
 
@@ -149,9 +150,9 @@ def test_engram_decode_hash_matches_general_history(
     torch.testing.assert_close(candidate._history, reference._history, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("masked", [False, True])
-def test_engram_decode_hash_refreshes_padded_graph_buffers(providers, masked):
-    candidate, reference = providers()
+@pytest.mark.parametrize("masked,ring", [(False, False), (True, False), (True, True)])
+def test_engram_decode_hash_refreshes_padded_graph_buffers(providers, masked, ring):
+    candidate, reference = providers(ring=ring)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     initial = _arguments([10, 20, 30, 40], [0] * 4, [1, 2, 3, 4], padded=4)
@@ -620,3 +621,50 @@ def test_engram_decode_padded_batches_take_the_fused_path(
     # The fused refresh runs up to its row limit, the one-launch scatter beyond it.
     fused = refresh if num_tokens <= engram_module.DECODE_REFRESH_MAX_ROWS else scatter
     assert fused.call_count >= 4, (refresh.call_count, scatter.call_count)
+
+
+def test_engram_ring_history(providers) -> None:
+    """Compare wrapped rows with dense Torch history across admission, rollback and growth."""
+    ring, dense = providers(ring=True, pad=-7)
+    limit = 1 << 18
+    width = ring.RING_TOKEN_BUDGET
+
+    def check(requests: list[int], starts: list[int], length: int = 1) -> None:
+        positions = [p + i for p in starts for i in range(length)]
+        args = _arguments(
+            [(p + 17 * i) % 256 for i, p in enumerate(positions)],
+            positions,
+            requests,
+            mask=[p != width - 2 for p in positions],
+            dtype=torch.int32,
+        )
+        args["seq_lens_host"].fill_(length)
+        args["max_seq_len"] = limit
+        _assert_hashes(ring.compute_hashes(**args), dense.compute_hashes(**args))
+
+    for provider in (ring, dense):
+        provider.queue_history_seed(7, width - 4, [21, 24, 27], [True, False, True])
+    check([7], [width - 1], 4)
+    check([7], [width + 1])  # Resume after rejecting the last two draft tokens.
+    check([8, 7], [0, width + 2])
+    check([8], [width + 1])  # A stale tag at slot zero must not enter this hash.
+    assert ring._history.shape == (2, width)
+    for provider in (ring, dense):
+        provider.release_request_state(8)
+        provider.seed_context_history(
+            [7], {7: (2 * width, [41, 42, 43])}, max_seq_len=limit, device=provider._history.device
+        )
+    # The full chunk needs extra space for its prefix. Keep the other row dirty during growth.
+    check([7], [2 * width], width)
+    assert ring._history.shape == (2, 2 * width)
+    check([9, 7], [width + 2, 3 * width])
+    # Strided positions force the general path. Padding must leave the last slot intact.
+    check([9], [2 * width - 1])
+    args = _arguments([31, 37], [-1, 3 * width + 1], [9, 7])
+    args["max_seq_len"] = limit
+    args["position_ids"] = args["position_ids"].repeat_interleave(2)[::2]
+    _assert_hashes(ring.compute_hashes(**args), dense.compute_hashes(**args))
+    check([9, 7], [2 * width, 3 * width + 2])
+    ring.queue_history_seed(10, limit, [11])
+    with pytest.raises(ValueError, match="sequence length"):
+        check([10], [1])

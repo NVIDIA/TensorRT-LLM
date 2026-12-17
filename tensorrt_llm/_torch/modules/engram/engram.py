@@ -422,6 +422,9 @@ class EngramHashProvider:
     ``NgramHashMapping`` is used only at init to derive constants
     (lookup table, multipliers, moduli) and then discarded.
 
+    With ``use_ring_history``, consecutive tokens and their n-gram prefix must fit in one ring.
+    Call ``seed_context_history`` before resuming a context outside the retained window.
+
     Usage:
         # At model initialization
         hash_provider = EngramHashProvider(config)
@@ -434,8 +437,12 @@ class EngramHashProvider:
         output = engram_layer(hidden_states, precomputed=precomputed)
     """
 
-    def __init__(self, config: EngramConfig):
+    # Keep a full speculative step plus the n-gram prefix. Context restarts supply a fresh prefix.
+    RING_TOKEN_BUDGET = 4096
+
+    def __init__(self, config: EngramConfig, *, use_ring_history: bool = False) -> None:
         self.config = config
+        self._use_ring_history = use_ring_history
 
         # Use NgramHashMapping only to derive constants, then discard it.
         hash_mapping = NgramHashMapping(
@@ -503,9 +510,8 @@ class EngramHashProvider:
         # the reference implementation, which keeps the same per-sequence buffer
         # for the same reason.
         #
-        # Rows are grown on demand rather than sized from `max_batch_size` up
-        # front: the column count is `max_seq_len`, so a fixed allocation costs
-        # hundreds of MiB on a long-context config that may never use it.
+        # Dense rows store int32 IDs. Ring cells store the absolute position in the high
+        # 32 bits and the same signed int32 ID in the low bits. A stale tag means a gap.
         self._history: Optional[torch.Tensor] = None
         self._history_row_of: Dict[int, int] = {}
         self._history_free_rows: List[int] = []
@@ -583,9 +589,20 @@ class EngramHashProvider:
         compressed = self._lookup_table[raw_ids]
         if text_mask:
             compressed = torch.where(packed[3].bool(), compressed, self._DEAD)
-        self._history[row_ids, position_ids] = compressed.to(torch.int32)
+        self._scatter_history(row_ids, position_ids, compressed)
 
-    def _consume_history_seeds(self, request_ids: list[int], rows: list[int]) -> None:
+    def _scatter_history(
+        self, rows: torch.Tensor, positions: torch.Tensor, compressed: torch.Tensor
+    ) -> None:
+        if self._use_ring_history:
+            cells = (positions << 32) | (compressed.long() & 0xFFFFFFFF)
+            self._history[rows, positions & (self._history.shape[1] - 1)] = cells
+        else:
+            self._history[rows, positions] = compressed.to(torch.int32)
+
+    def _consume_history_seeds(
+        self, request_ids: list[int], rows: list[int], max_seq_len: int
+    ) -> None:
         if not self._pending_history_seeds:
             return
         slots, positions, raw, text_mask, consumed = [], [], [], [], []
@@ -595,7 +612,7 @@ class EngramHashProvider:
                 continue
             start, token_ids, token_mask = seed
             end = start + len(token_ids)
-            if end > self._history.shape[1]:
+            if end > (max_seq_len if self._use_ring_history else self._history.shape[1]):
                 raise ValueError("Engram history seed exceeds the configured sequence length")
             slots.extend([row] * len(token_ids))
             positions.extend(range(start, end))
@@ -611,6 +628,7 @@ class EngramHashProvider:
         request_ids: List[int],
         min_columns: int,
         device: torch.device,
+        num_tokens: int = 0,
     ) -> List[int]:
         """Reserve rows without discarding requests absent from this forward.
 
@@ -618,6 +636,9 @@ class EngramHashProvider:
         Recycled rows start with ``_DEAD`` cells so a completed request's tokens
         cannot enter another request's hash.
         """
+        if self._use_ring_history:
+            # Scatter can write the entire chunk before the first token reads its prefix.
+            min_columns = max(self.RING_TOKEN_BUDGET, num_tokens + self.config.max_ngram_size - 1)
         history = self._history
         if history is not None and history.device == device and history.shape[1] >= min_columns:
             try:
@@ -636,15 +657,28 @@ class EngramHashProvider:
         while needed_columns < min_columns:
             needed_columns *= 2
 
-        if self._history is None or needed_rows > rows or needed_columns > columns:
+        if (
+            history is None
+            or history.device != device
+            or needed_rows > rows
+            or needed_columns > columns
+        ):
             grown = torch.full(
                 (needed_rows, needed_columns),
                 self._DEAD,
-                dtype=torch.int32,
+                dtype=torch.int64 if self._use_ring_history else torch.int32,
                 device=device,
             )
-            if self._history is not None and self._history.device == device:
-                grown[:rows, :columns] = self._history
+            if history is not None and history.device == device:
+                if self._use_ring_history and needed_columns > columns:
+                    # A wider mask preserves each old slot's low bits. Empty slots use
+                    # their old indices so all scatter destinations remain distinct.
+                    tags = history >> 32
+                    slots = torch.arange(columns, device=device)
+                    targets = torch.where(tags < 0, slots, tags & (needed_columns - 1))
+                    grown[:rows].scatter_(1, targets, history)
+                else:
+                    grown[:rows, :columns] = history
             else:
                 # A device change invalidates the row map along with the buffer.
                 self._history_row_of = {}
@@ -735,8 +769,8 @@ class EngramHashProvider:
         min_columns = max_seq_len
         if min_columns is None:
             min_columns = int(positions.max().item()) + 1 if num_tokens else 1
-        rows = self._reserve_history_rows(request_ids, min_columns, device)
-        self._consume_history_seeds(request_ids, rows)
+        rows = self._reserve_history_rows(request_ids, min_columns, device, num_tokens)
+        self._consume_history_seeds(request_ids, rows, min_columns)
         # Expanded on the host and copied once, rather than by a device-side
         # `repeat_interleave`: the latter has to read the counts back to size its
         # output, which is a full sync on the critical path.
@@ -752,7 +786,12 @@ class EngramHashProvider:
             f"forward carries {num_tokens}"
         )
 
-        self._history[row_of_token, positions] = compressed.to(torch.int32)
+        if self._use_ring_history:
+            # Padding positions must never evict a real cell at the end of the ring.
+            live = (positions >= 0).nonzero(as_tuple=True)[0]
+            self._scatter_history(row_of_token[live], positions[live], compressed[live])
+        else:
+            self._scatter_history(row_of_token, positions, compressed)
 
         shifts: List[torch.Tensor] = []
         # `blocked` accumulates: once a shorter look-back is unusable every longer
@@ -760,7 +799,12 @@ class EngramHashProvider:
         # leaving a hole in the middle of it. This is the reference's rule.
         blocked = torch.zeros(num_tokens, dtype=torch.bool, device=device)
         for shift in range(self.config.max_ngram_size):
-            source = self._history[row_of_token, (positions - shift).clamp_min(0)]
+            previous = (positions - shift).clamp_min(0)
+            if self._use_ring_history:
+                cells = self._history[row_of_token, previous & (self._history.shape[1] - 1)]
+                source = torch.where((cells >> 32) == previous, cells.int(), self._DEAD)
+            else:
+                source = self._history[row_of_token, previous]
             blocked = blocked | (positions < shift) | (source == self._DEAD)
             shifts.append(
                 torch.where(
@@ -813,6 +857,7 @@ class EngramHashProvider:
             or len(request_ids) == num_tokens
             or num_tokens > DECODE_REFRESH_MAX_ROWS
             or type(max_seq_len) is not int
+            or self._use_ring_history  # The fused TP staging kernel requires dense int32 rows.
             or history.shape[1] < max_seq_len
             or self._pending_history_seeds.keys() & set(request_ids)
         ):
@@ -874,6 +919,7 @@ class EngramHashProvider:
             or self._pad_id is None
             or num_tokens > DECODE_REFRESH_MAX_ROWS
             or type(max_seq_len) is not int
+            or self._use_ring_history  # The fused TP staging kernel requires dense int32 rows.
             or history.shape[1] < max_seq_len
         ):
             return None
@@ -1029,14 +1075,18 @@ class EngramHashProvider:
         # Repeated IDs (CUDA graph padding) share one row; each distinct ID needs a row of its own.
         unique_ids = len(set(request_ids))
         scatter_first = unique_ids != len(request_ids) or len(request_ids) != input_ids.numel()
-        # Off SM100/SM103 repeated IDs keep the Torch scatter.
-        torch_scatter = unique_ids != len(request_ids) and not is_blackwell_datacenter()
-        rows = self._reserve_history_rows(request_ids, max_seq_len, input_ids.device)
+        # Off SM100/SM103 repeated IDs in dense rows keep the Torch scatter.
+        torch_scatter = (
+            unique_ids != len(request_ids)
+            and not is_blackwell_datacenter()
+            and not self._use_ring_history
+        )
+        rows = self._reserve_history_rows(request_ids, max_seq_len, input_ids.device, num_tokens)
         if len(set(rows)) != unique_ids:
             return None
         # Row assignment and seed consumption must happen even on a map hit:
         # a released request can immediately reuse the same physical row.
-        self._consume_history_seeds(request_ids, rows)
+        self._consume_history_seeds(request_ids, rows, max_seq_len)
         row_map = self._decode_history_rows(rows, lengths, input_ids.device)
         if token_mask is not None:
             token_mask = token_mask.to(device=input_ids.device)
@@ -1067,6 +1117,7 @@ class EngramHashProvider:
                 token_mask is not None,
                 input_ids.dtype,
                 position_ids.dtype,
+                use_ring_history=self._use_ring_history,
             )(
                 input_ids.view(-1),
                 position_ids.view(-1),
@@ -1109,6 +1160,7 @@ class EngramHashProvider:
                 mask is not None,
                 input_ids.dtype,
                 position_ids.dtype,
+                use_ring_history=self._use_ring_history,
             )(
                 input_ids.view(-1),
                 position_ids.view(-1),

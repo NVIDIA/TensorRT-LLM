@@ -383,10 +383,18 @@ def _history_scatter_kernel(
         compressed = tl.where(keep, compressed, DEAD)
     rows = tl.load(rows_ptr + tokens, live, 0).to(tl.int64)
     positions = tl.load(positions_ptr + tokens, live, 0).to(tl.int64)
-    # Negative positions index from the end, as the Torch scatter does.
-    positions = tl.where(positions < 0, positions + history_columns, positions)
-    live = live & (positions >= 0) & (positions < history_columns)
-    tl.store(history_ptr + rows * history_stride + positions, compressed.to(tl.int32), live)
+    if history_ptr.dtype.element_ty == tl.int64:
+        cell = (positions << 32) | (compressed.to(tl.int64) & 0xFFFFFFFF)
+        tl.store(
+            history_ptr + rows * history_stride + (positions & (history_columns - 1)),
+            cell,
+            live & (positions >= 0),
+        )
+    else:
+        # Negative positions index from the end, as the Torch scatter does.
+        positions = tl.where(positions < 0, positions + history_columns, positions)
+        live = live & (positions >= 0) & (positions < history_columns)
+        tl.store(history_ptr + rows * history_stride + positions, compressed.to(tl.int32), live)
 
 
 def engram_history_scatter(
@@ -398,19 +406,21 @@ def engram_history_scatter(
     history: torch.Tensor,
     dead: int,
 ) -> None:
-    """``history[rows, position_ids] = where(token_mask, lookup_table[clamp(input_ids)], dead)``
-    in one launch, as Torch's scatter: int32 truncation, indexing, unspecified collision winner."""
+    """Scatter compressed IDs into dense int32 rows or position-tagged int64 rings."""
     num_tokens = input_ids.numel()
     if num_tokens == 0:
         return
     vectors = [input_ids, position_ids, rows] + ([token_mask] if token_mask is not None else [])
     if (
-        history.dtype != torch.int32
+        history.dtype not in (torch.int32, torch.int64)
+        or (history.dtype == torch.int64 and history.shape[1].bit_count() != 1)
         or history.stride(1) != 1
         or not lookup_table.is_contiguous()
         or any(v.numel() != num_tokens or not v.is_contiguous() for v in vectors)
     ):
-        raise ValueError("Engram history scatter takes contiguous token vectors and int32 history")
+        raise ValueError(
+            "Engram history scatter requires contiguous vectors and dense int32 or power-of-two int64 rows"
+        )
     block = 128
     _history_scatter_kernel[(triton.cdiv(num_tokens, block),)](
         input_ids,

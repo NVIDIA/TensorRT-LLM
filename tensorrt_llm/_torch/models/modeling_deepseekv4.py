@@ -3750,7 +3750,14 @@ class DeepseekV4Model(DecoderModel):
                 norm_eps=config.rms_norm_eps,
                 dtype=config.torch_dtype,
             )
-            self.engram_hash_provider = EngramHashProvider(engram_config)
+            token_budget = model_config.max_num_tokens or 0
+            self.engram_hash_provider = EngramHashProvider(
+                engram_config,
+                use_ring_history=(
+                    model_config.mapping.enable_attention_dp
+                    and 0 < token_budget <= EngramHashProvider.RING_TOKEN_BUDGET
+                ),
+            )
             self.engram_layer_ids = engram_config.layer_ids
             # Store engram config and per-layer vocab sizes on the pretrained config so
             # DeepseekV4DecoderLayer can read them directly from model_config without extra params.
