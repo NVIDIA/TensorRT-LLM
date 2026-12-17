@@ -72,13 +72,6 @@ from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import (
 )
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep2.ops.engram.engram_packed import (
-    engram_lookup_packed,
-    engram_packed_projection,
-)
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep2.ops.moe.cute_dsl_moe_nvfp4 import (
-    cute_dsl_moe_nvfp4,
-)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_decoder_replay import (
     csa2_complete_encoder_replay,
     csa2_encoder_recovery,
@@ -117,9 +110,16 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_histo
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_image_rows import (
     engram_image_rows,
 )
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_packed import (
+    engram_lookup_packed,
+    engram_packed_projection,
+)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_table.table import (
     ShardedFp8MultiHeadEmbedding,
     engram_table_mxfp4,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.cute_dsl_moe_nvfp4 import (
+    cute_dsl_moe_nvfp4,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.dsv4_route_image import (
     dsv4_route_image,
@@ -175,7 +175,7 @@ from tensorrt_llm.logger import logger
 
 from ..common import Fp8Rows, KvPools, text_model_config
 from ..engram_hash import ENGRAM_RING, EngramHash, engram_buckets
-from ..limits import checkpoint_dir, dep2_refused
+from ..limits import checkpoint_dir, dep2_refused, require_peer_memory
 from ..loaders import dequant_block32, load_head
 from ..shared_expert import SharedExpertFp8
 from ..swa_tables import engine_swa_tables
@@ -1515,6 +1515,7 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Dep2(
         refused = dep2_refused(model_config)
         if refused:
             raise NoTarget(f"the deepseek_v41 dep2 target does not implement: {'; '.join(refused)}")
+        require_peer_memory(model_config)
         model_config = text_model_config(model_config)
         cfg = model_config.pretrained_config
         super().__init__(

@@ -32,15 +32,15 @@ import torch.nn.functional as F
 if TYPE_CHECKING:
     from ...mapping import VisualGenMapping
 
+from tensorrt_llm._torch.cute_dsl_utils import install_cutlass_dsl_compatibility
 from tensorrt_llm._torch.distributed import all_to_all_4d, all_to_all_5d
 
 from ....attention.backends.interface import PredefinedAttentionMask
-from .flash_attn4 import _install_cutlass_dsl_compatibility
 from .interface import AttentionBackend, AttentionTensorLayout
 
 _flash_attn_combine_import_error = None
 try:
-    _install_cutlass_dsl_compatibility()
+    install_cutlass_dsl_compatibility()
     from flash_attn.cute.interface import flash_attn_combine as _flash_attn_combine
 except (AttributeError, ImportError, OSError) as e:
     _flash_attn_combine = None
@@ -443,6 +443,14 @@ class UlyssesAttention(AttentionBackend):
             if process_group is not None:
                 self._pg_boxed = process_group.boxed()
 
+    @property
+    def local_kv_heads(self) -> slice:
+        """The K/V heads this rank holds after the all-to-all, as a slice of the heads
+        before it. K/V that every rank computes whole (a prompt's, read from a cache or
+        passed replicated) are cut to this slice."""
+        start = self._ulysses_rank * self.sharded_num_kv_heads
+        return slice(start, start + self.sharded_num_kv_heads)
+
     def forward(
         self,
         q: torch.Tensor,
@@ -615,15 +623,14 @@ class UlyssesAttention(AttentionBackend):
         kv_seq_len_full = k.shape[1]
 
         if replicated_k is not None:
-            head_start = self._ulysses_rank * self.sharded_num_kv_heads
-            head_end = head_start + self.sharded_num_kv_heads
+            heads = self.local_kv_heads
             if replicated_k.shape[2] != self.num_kv_heads:
                 raise ValueError(
                     "Replicated K/V head count must match the pre-Ulysses head count, got "
                     f"{replicated_k.shape[2]} and {self.num_kv_heads}."
                 )
-            replicated_k = replicated_k[:, :, head_start:head_end]
-            replicated_v = replicated_v[:, :, head_start:head_end]
+            replicated_k = replicated_k[:, :, heads]
+            replicated_v = replicated_v[:, :, heads]
 
             if isinstance(self.inner_backend, Attention2DAttention):
                 kwargs.update(

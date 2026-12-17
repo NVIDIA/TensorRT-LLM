@@ -98,6 +98,9 @@ withCredentials([string(credentialsId: 'gitlab-llm-repo-id', variable: 'GITLAB_P
 
 // K8s secret in namespace sw-tensorrt for pulling from artifactory.nvidia.com
 ARTIFACTORY_IMAGE_PULL_SECRET = "trtllm-artifactory"
+// Docker Hub image, pulled through the proxy, for the pods of preparation() and of the
+// OSS-Compliance-Check lookup
+BUILDPACK_SCM_IMAGE = "artifactory.pdx.nvidia.com/docker-remote/buildpack-deps:trixie-scm"
 
 // Container configuration
 def getContainerURIs()
@@ -822,7 +825,7 @@ def getMaintenanceStageList(pipeline, globalVars, Map targetBranchInfo)
 
 def preparation(pipeline, testFilter, globalVars)
 {
-    def image = "artifactory.pdx.nvidia.com/docker-remote/buildpack-deps:trixie-scm"
+    def image = BUILDPACK_SCM_IMAGE
     def setupPipelineSpec = createKubernetesPodConfig(image, "package", "amd64", "Setup Environment")
     trtllm_utils.launchKubernetesPod(pipeline, setupPipelineSpec, "trt-llm", {
         def targetBranchInfo = [:]
@@ -1369,7 +1372,6 @@ def getAutoTriggerTagList(pipeline, testFilter, globalVars) {
         "tests/integration/defs/triton_server/": ["-Triton-"],
         "triton_backend/": ["-Triton-"],
         "cpp/kernels/fmha_v2/": ["-FMHA-"],
-        "tensorrt_llm/_torch/models/modeling_gpt_oss.py": ["-GptOss-"],
     ]
     for (file in changedFileList) {
         for (String key : specialFileToTagMap.keySet()) {
@@ -1908,6 +1910,7 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
     def relatedFileList = [
         "cpp/include/tensorrt_llm/batch_manager/",
         "cpp/include/tensorrt_llm/executor/",
+        "cpp/include/tensorrt_llm/runtime/ncclCommunicator.h",
         "cpp/include/tensorrt_llm/runtime/utils/mpiUtils.h",
         "cpp/include/tensorrt_llm/runtime/utils/multiDeviceUtils.h",
         "cpp/include/tensorrt_llm/runtime/worldConfig.h",
@@ -1941,6 +1944,9 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "cpp/tensorrt_llm/thop/allreduceOp.cpp",
         "cpp/tensorrt_llm/thop/moe/cuteDsl/",
         "cpp/tensorrt_llm/thop/moe/loadBalance/",
+        "cpp/tensorrt_llm/thop/ncclCommunicatorOp.cpp",
+        "cpp/tensorrt_llm/thop/ncclCommunicatorOp.h",
+        "cpp/tensorrt_llm/thop/ncclProfilerUtils.h",
         "cpp/tensorrt_llm/thop/phasedFmha",
         "cpp/tensorrt_llm/thop/reducescatterOp.cpp",
         "cpp/tests/unit_tests/multi_gpu/",
@@ -2004,12 +2010,14 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "tensorrt_llm/serve/api/ops/",
         "tensorrt_llm/serve/cluster_storage.py",
         "tensorrt_llm/serve/disagg_auto_scaling.py",
+        "tensorrt_llm/serve/envs.py",
         "tensorrt_llm/serve/extensions/",
         "tensorrt_llm/serve/metadata_server.py",
         "tensorrt_llm/serve/middleware/",
         "tensorrt_llm/serve/openai_client.py",
         "tensorrt_llm/serve/openai_disagg_server.py",
         "tensorrt_llm/serve/openai_disagg_service.py",
+        "tensorrt_llm/serve/openai_protocol/",
         "tensorrt_llm/serve/openai_server.py",
         // The shared prompt-preparation core and its callers (chat, completions,
         // multimodal-encoder routes, count_tokens, KV-cache governor, Responses, router).
@@ -2038,13 +2046,17 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "tests/integration/test_lists/test-db/l0_model_express.yml",
         "tests/integration/test_lists/test-db/l0_rtx_pro_6000.yml",
         "tests/unittest/_torch/attention/multi_gpu/",
+        "tests/unittest/_torch/distributed/test_nccl_profiler.py",
         "tests/unittest/_torch/multi_gpu/",
-        "tests/unittest/_torch/moe/halo_r_reference.py",
+        "tests/unittest/_torch/moe/features/halo_r_reference.py",
+        "tests/unittest/_torch/moe/features/test_halo_r_breakable_graph.py",
+        "tests/unittest/_torch/moe/features/test_halo_r_relay.py",
         "tests/unittest/_torch/moe/multi_gpu/",
         "tests/unittest/_torch/moe/test_megamoe_before_launch.py",
         "tests/unittest/_torch/moe/test_megamoe_live_rows_gpu.py",
         "tests/unittest/kv_cache_manager_v2_tests/",
         "tests/unittest/_torch/multi_gpu_modeling/",
+        "tests/unittest/_torch/visual_gen/conftest.py",
         "tests/unittest/_torch/visual_gen/multi_gpu/",
         "tests/unittest/disaggregated/",
         "tests/unittest/llmapi/test_llm_multi_gpu.py",
@@ -2352,7 +2364,7 @@ def collectTestResults(pipeline, testFilter, globalVars)
         }
         parallelTasks["Test Coverage"] = {
             try {
-            timeout(time: 10, unit: 'MINUTES') {
+            timeout(time: 30, unit: 'MINUTES') {
             try {
                 stage("Test Coverage") {
                     sh "ls"
@@ -2372,6 +2384,7 @@ def collectTestResults(pipeline, testFilter, globalVars)
                             --glob 'cov/.cbtscov.*.sqlite' \
                             --out-sqlite cov/cbts_touchmap.sqlite \
                             --out-dir cov/cbts_report \
+                            --expected-junit '*/results*.xml' \
                             --source-root llm
                     """
                     // Upload compressed only: the guardword scanner byte-matches raw files but not archives.
@@ -2389,7 +2402,7 @@ def collectTestResults(pipeline, testFilter, globalVars)
             {
                 pipeline.echo("Test coverage failed execution.")
             }
-            } // timeout 10 min
+            } // timeout 30 min
             } catch (Exception e) {
                 echo "Test Coverage failed or timed out: ${e.toString()}"
             }
@@ -2830,7 +2843,7 @@ def launchStages(pipeline, reuseBuild, testFilter, enableFailFast, globalVars)
                         // pod instead (same image used by preparation()'s mergeWaiveList.py call).
                         def scanMode = isNightlyRelease ? 'release' : 'pre_merge'
                         def cached
-                        def packageImage = "urm.nvidia.com/docker/buildpack-deps:trixie-scm"
+                        def packageImage = BUILDPACK_SCM_IMAGE
                         trtllm_utils.launchKubernetesPod(pipeline, createKubernetesPodConfig(packageImage, "package", "amd64", "OSS-Compliance-Check"), "trt-llm", {
                             trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, true, true)
                             cached = findCachedPLCSourceScanResult(env.gitlabCommit, scanMode)

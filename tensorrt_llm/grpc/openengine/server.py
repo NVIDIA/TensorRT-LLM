@@ -88,7 +88,8 @@ def _is_loopback(host: str) -> bool:
 def _kv_transfer_backend(llm: Any) -> str:
     """Name of the KV cache transfer backend, or "" when disaggregation is off.
 
-    Presence is decided by the config object, not by `backend`: that field is
+    Remote frontends serve aggregated requests only. For local engines,
+    presence is decided by the config object. Its `backend` field is
     Optional and defaults to None, and leaving it unset is the documented way to
     take the default transceiver. Keying on it would make a correctly configured
     disagg worker advertise kv_connector.enabled=False, so a router doing

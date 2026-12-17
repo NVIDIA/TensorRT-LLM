@@ -257,7 +257,6 @@ class ADPRouter(ABC):
                         -> dict[rank, list[Request]]
     """
 
-    needs_prefix_matches: bool = False
     # Whether routing reads prompt token ids; if not, ranks receive only the prompts they own.
     reads_prompt_tokens: bool = False
 
@@ -621,6 +620,12 @@ class ADPRouter(ABC):
         )
         return min(expected, hard_cap) if hard_cap is not None else expected
 
+    def gather_prefix_matches(self, new_requests: list[RequestQueueItem]) -> None:
+        """Prepare prefix matches before routing a nonempty batch on every rank.
+
+        Only cache-aware routing needs a collective here.
+        """
+
     @abstractmethod
     def route_requests(
         self,
@@ -914,7 +919,6 @@ class KVCacheAwareADPRouter(ADPRouter):
     (see ADPRouter.create).
     """
 
-    needs_prefix_matches: bool = True
     reads_prompt_tokens: bool = True
 
     def __init__(

@@ -47,7 +47,7 @@ from tensorrt_llm._torch.configs.inkling2 import (
 )
 from tensorrt_llm._torch.configs.k3_dspark import K3DsparkConfig
 from tensorrt_llm._torch.configs.kimi_k3 import KimiK3Config, KimiK3VisionConfig
-from tensorrt_llm._torch.configs.kimi_k31 import KimiK31Config
+from tensorrt_llm._torch.configs.kimi_k31 import KimiK31Config, KimiK31TextConfig
 from tensorrt_llm._torch.configs.kimi_linear import KimiLinearConfig
 from tensorrt_llm._torch.configs.laguna import LagunaConfig
 from tensorrt_llm._torch.configs.lara_mini import LaraMiniConfig
@@ -202,6 +202,7 @@ __all__ = [
     "KimiK3Config",
     "KimiK3VisionConfig",
     "KimiK31Config",
+    "KimiK31TextConfig",
     "KimiLinearConfig",
     "LagunaConfig",
     "LaraMiniConfig",

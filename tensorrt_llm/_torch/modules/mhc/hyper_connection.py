@@ -4,7 +4,6 @@
 # Multi-Head Hyper-Connection (mHC) module
 # Based on: "Hyper-Connections" (https://arxiv.org/abs/2409.19606)
 import functools
-import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Optional, Union
 
@@ -344,7 +343,9 @@ class mHC(nn.Module):
     def prewarm_boundary(self, max_tokens: int) -> int:
         """Compile the CuTe DSL kernels of :meth:`_single_pass_boundary` for eager boundaries of up
         to ``max_tokens`` tokens; returns how many were not compiled yet."""
-        if self._boundary_weight is None or os.getenv("FORCE_DETERMINISTIC", "0") == "1":
+        from .mhc_lowm import force_mhc_deterministic
+
+        if self._boundary_weight is None or force_mhc_deterministic():
             return 0
         kernel = _boundary_kernel(self.fn.device, self.hidden_size)
         if kernel is None:
@@ -374,8 +375,10 @@ class mHC(nn.Module):
         """
         if self._boundary_weight is None or norm_weight is None:
             return None
-        # FORCE_DETERMINISTIC keeps every boundary size on mhc_fused_hc's pinned tactic.
-        if os.getenv("FORCE_DETERMINISTIC", "0") == "1":
+        from .mhc_lowm import force_mhc_deterministic
+
+        # Deterministic mHC keeps every boundary size on mhc_fused_hc's pinned tactic.
+        if force_mhc_deterministic():
             return None
         kernel = _boundary_kernel(residual.device, self.hidden_size)
         tokens = residual.shape[0]
@@ -662,6 +665,45 @@ class mHC(nn.Module):
             layer_input.view(*outer_shape, self.hidden_size),
         )
 
+    def _use_tc_v2(self, num_tokens: int) -> bool:
+        """Select the same pipeline for capture readiness and launch."""
+        from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc_v2 as v2
+
+        from .mhc_lowm import mhc_split_enabled
+
+        return (
+            not self.replicated
+            and TC_MIN_ROWS <= num_tokens <= v2.TUNING_BUCKETS[-1]
+            and self.fn.dtype == torch.float32
+            and self.fn.is_cuda
+            and self.fn.device.index == torch.cuda.current_device()
+            and torch.cuda.get_device_capability() == (10, 3)
+            and mhc_split_enabled(num_tokens, self.hidden_size, self.mult, mega_mhc=False)
+            and v2.MhcCoefficientTcV2Kernel.supports(self.hidden_size)
+        )
+
+    def tune_split_coefficients(self, max_tokens: int) -> None:
+        """Profile grid caps if the largest decode graph (``max_tokens`` rows) can use both."""
+        if self._coeff_counters is None or self.replicated:
+            return
+        from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc_v2 as v2
+
+        rows = v2.SINGLE_GRID_ROWS + 1
+        if (
+            max_tokens < rows
+            or not self._use_tc_v2(rows)
+            or not self.coefficient_kernel_ready(rows)
+        ):
+            return
+        # Visit every bucket even when a partially loaded cache hits on the first one.
+        sample = torch.zeros(
+            (v2.TUNING_BUCKETS[-1], self.mult, self.hidden_size),
+            dtype=torch.bfloat16,
+            device=self.fn.device,
+        )
+        for rows in v2.TUNING_BUCKETS:
+            self.lagged_coefficients(sample[:rows])
+
     def coefficient_kernel_ready(self, num_tokens: int) -> bool:
         """Whether :meth:`lagged_coefficients` can run the CuTe DSL coefficient kernel of
         ``num_tokens`` rows now."""
@@ -674,9 +716,17 @@ class mHC(nn.Module):
         if num_tokens >= _tc_min_rows():
             # Built in the warm-up that precedes capture at the same shape.
             if self._tc_weight is not None or (not capturing and self._build_tc_state()):
+                if not capturing:
+                    return True
                 from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
+                from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc_v2 as v2
 
-                return not capturing or tc.compiled(self.hidden_size, self.sinkhorn_iters)
+                cls = (
+                    v2.MhcCoefficientTcV2Kernel
+                    if self._use_tc_v2(num_tokens)
+                    else tc.MhcCoefficientTcKernel
+                )
+                return tc.compiled(self.hidden_size, self.sinkhorn_iters, cls)
             if num_tokens > MMA_SYNC_MAX_TOKENS:
                 return False
         if self._coeff_counters is None:
@@ -744,14 +794,14 @@ class mHC(nn.Module):
         - Deterministic override disabled (``FORCE_DETERMINISTIC != "1"``).
         - CUDA FP32 mixer weights ``self.fn`` (split into 3 exact BF16 parts in registers).
         """
-        from .mhc_lowm import _sm103_mhc_supported
+        from .mhc_lowm import _sm103_mhc_supported, force_mhc_deterministic
 
         return (
             _sm103_mhc_supported()
             and self.mult == 4
             and 0 < num_tokens <= 128
             and self.hidden_size in (4096, 5120, 7168)
-            and os.getenv("FORCE_DETERMINISTIC", "0") != "1"
+            and not force_mhc_deterministic()
             and self.fn.is_cuda
             and self.fn.dtype == torch.float32
         )
@@ -848,8 +898,10 @@ class mHC(nn.Module):
         # mma.sync kernel up to MMA_SYNC_MAX_TOKENS rows, else the bigfuse path below.
         if self.tc_rows(m):
             from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
+            from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc_v2 as v2
 
-            pre, post, comb = tc.mhc_coefficients_tc(
+            launch = v2.mhc_coefficients_tc_v2 if self._use_tc_v2(m) else tc.mhc_coefficients_tc
+            pre, post, comb = launch(
                 residual.view(m, n, self.hidden_size),
                 self._tc_weight,
                 self.scale,
@@ -976,6 +1028,7 @@ class mHC(nn.Module):
         early = (
             x_prev is None and coeff_stream is not None and res_in.shape[0] > MMA_SYNC_MAX_TOKENS
         )
+        early_coeffs = None
         if early:
             fork, done = events
             fork.record()
@@ -983,6 +1036,7 @@ class mHC(nn.Module):
                 fork.wait()
                 pre, post, comb = self.lagged_coefficients(res_in)
                 done.record()
+            early_coeffs = (pre, post, comb, done)
         if allreduce is not None and x_prev is not None:
             assert not residual_after_wait, "the all-reduce boundary reads its residual early"
             residual, layer_input, *quantized = mhc_allreduce_post_collapse_norm(
@@ -1018,7 +1072,8 @@ class mHC(nn.Module):
             layer_input = Fp4QuantizedTensor(
                 fp4, scales, is_sf_swizzled=False, unquantized_hidden_states=layer_input
             )
-        if early:
+        if early_coeffs is not None:
+            pre, post, comb, done = early_coeffs
             return residual, pre, post, comb, layer_input, done, *quantized
         if coeff_stream is None:
             pre, post, comb = self.lagged_coefficients(residual)

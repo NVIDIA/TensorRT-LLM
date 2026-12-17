@@ -221,7 +221,7 @@ def test_mrope_config():
     mrope_position_deltas = torch.tensor([-50])
     config = trtllm.MropeConfig(mrope_rotary_cos_sin, mrope_position_deltas)
     assert (config.mrope_rotary_cos_sin == mrope_rotary_cos_sin).all()
-    assert (config.mrope_position_deltas == mrope_position_deltas).all()
+    assert config.mrope_position_deltas == mrope_position_deltas.item()
 
 
 def test_lora_config():
@@ -236,7 +236,9 @@ def test_lora_config():
     config = torch.ones(1, 2, dtype=torch.int32)
     lora_config = trtllm.LoraConfig(task_id, weights, config)
     assert lora_config.task_id == task_id
+    assert isinstance(lora_config.weights, torch.Tensor)
     assert (lora_config.weights == weights).all()
+    assert isinstance(lora_config.config, torch.Tensor)
     assert (lora_config.config == config).all()
 
 
@@ -290,6 +292,7 @@ def test_request():
         if "config" not in k:
             attr_value = getattr(request, k)
             if isinstance(attr_value, torch.Tensor):
+                assert isinstance(v, torch.Tensor)
                 assert (attr_value == v).all()
             else:
                 assert attr_value == v
@@ -982,7 +985,7 @@ def test_allotted_time_ms():
 
 @pytest.mark.cpu_only
 def test_executor_version():
-    assert trtllm.__version__ == trtllm_version.__version__
+    assert trtllm.__version__ == trtllm_version.__version__  # pyrefly: ignore [missing-attribute]
 
 
 def get_all_field_names_of_class(cls: type) -> list[str]:

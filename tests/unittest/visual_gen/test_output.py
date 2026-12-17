@@ -317,6 +317,7 @@ def test_save_video_kwarg_overrides_rate(tmp_path):
     ids=["short-audio", "equal-audio", "long-audio", "fractional-fps"],
 )
 def test_save_video_preserves_frames_and_raw_audio(
+    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     batch_size: int | None,
     audio_samples: int,
@@ -353,7 +354,9 @@ def test_save_video_preserves_frames_and_raw_audio(
             patch.object(encoder, "_write_wav", wraps=encoder._write_wav)
         )
         if not real_ffmpeg:
-            # Exercise the encoder and real WAV writing without an external binary.
+            # Exercise the encoder and real WAV writing without an external binary. The mocked
+            # process takes the clip in the serial path's single communicate() call.
+            monkeypatch.setenv(encoding._PIPE_MODE_ENV, "serial")
             stack.enter_context(patch.object(encoding, "_get_ffmpeg_path", return_value="ffmpeg"))
             stack.enter_context(patch.object(encoding.subprocess, "Popen", return_value=process))
         saved = output.save(paths)
@@ -399,8 +402,12 @@ def test_save_video_preserves_frames_and_raw_audio(
     torch.testing.assert_close(output.video, raw_video, rtol=0, atol=0)
 
 
-def test_ffmpeg_encoder_pipes_noncontiguous_video_without_numpy_copy(tmp_path: Path) -> None:
+def test_ffmpeg_encoder_pipes_noncontiguous_video_without_numpy_copy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """A non-contiguous video reaches ffmpeg in frame order without a NumPy copy."""
+    # The mocked process takes the clip in the serial path's single communicate() call.
+    monkeypatch.setenv(encoding._PIPE_MODE_ENV, "serial")
     num_frames, height, width = 5, 6, 8
     planar = torch.arange(3 * num_frames * height * width).remainder(251).to(torch.uint8)
     video = planar.reshape(3, num_frames, height, width).permute(1, 2, 3, 0)
@@ -920,6 +927,7 @@ def test_pipeline_output_default_construction():
 def test_media_output_unimportable():
     """``MediaOutput`` is not importable from any path."""
     with pytest.raises(ImportError):
+        # pyrefly: ignore [missing-module-attribute]
         from tensorrt_llm._torch.visual_gen.output import MediaOutput  # noqa: F401
 
 

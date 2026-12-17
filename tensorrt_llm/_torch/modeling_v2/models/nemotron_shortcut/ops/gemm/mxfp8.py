@@ -6,7 +6,8 @@ from __future__ import annotations
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.archs import SERVED_ARCHS
 
 from .block_scaled import mxfp8_dequantize, mxfp8_roundtrip
 
@@ -14,7 +15,7 @@ from .block_scaled import mxfp8_dequantize, mxfp8_roundtrip
 class Mxfp8Gemm(OpWrapper):
     """Multiply quantized rows by an MXFP8 matrix with 128x4-swizzled scales."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = SERVED_ARCHS
     CELLS = (
         Cell(why="decode matrix with nonuniform UE8M0 weight scales", spec=dict(rows=1)),
         Cell(why="prefill spans two activation-scale swizzle row tiles", spec=dict(rows=129)),
@@ -61,7 +62,7 @@ class Mxfp8Gemm(OpWrapper):
 class Mxfp8MaskedGemm(OpWrapper):
     """Project each group's active prefix; inactive output rows are unspecified."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = SERVED_ARCHS
     CELLS = (
         Cell(why="empty and partially populated experts share one masked batch", spec=dict(rows=7)),
         Cell(why="a complete 128-row masked expert tile", spec=dict(rows=128)),

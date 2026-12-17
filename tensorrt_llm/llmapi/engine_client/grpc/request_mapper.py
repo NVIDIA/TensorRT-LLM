@@ -40,7 +40,7 @@ _LOGPROBS_MODE_TO_PROTO: dict[str, int] = {
 class MappedRequest:
     """Mapped trtllm.engine.v1.Request together with frontend-side stop metadata."""
 
-    request: ProtoMessage  # request_pb2.Request
+    request: pb.request_pb2.Request
     # Index-aligned metadata for Frame.stop_index -> stop_reason resolution:
     # each entry is (stop_reason_value: int | str, token_ids: tuple[int, ...])
     stop_sequence_entries: list[tuple[int | str, tuple[int, ...]]] = dataclasses.field(
@@ -100,10 +100,10 @@ def apply_prompt_truncation(
     return ids
 
 
-def _encode_text_no_special(tokenizer: object, text: str) -> list[int]:
+def _encode_text_no_special(tokenizer: object, text: str, *, field: str | None = None) -> list[int]:
     """Encode a stop/bad string without special tokens using HF/TRT-LLM tokenizer."""
     if tokenizer is None:
-        raise EngineValidationError(f"Tokenizer is required to encode string {text!r}")
+        raise EngineValidationError(f"Tokenizer is required to encode string {text!r}", field=field)
 
     inner_tok = getattr(tokenizer, "tokenizer", None)
     candidates: list[object] = [tokenizer]
@@ -158,13 +158,17 @@ def tokenize_stop_sequences(
 
     if stop_strings is not None:
         strs = [stop_strings] if isinstance(stop_strings, str) else list(stop_strings)
+        seen_strings: set[str] = set()
         for s in strs:
             if not isinstance(s, str) or not s:
                 raise EngineValidationError(
                     f"stop strings must be non-empty strings, got {s!r}",
                     field=field,
                 )
-            ids = tuple(_encode_text_no_special(tokenizer, s))
+            if s in seen_strings:
+                continue
+            seen_strings.add(s)
+            ids = tuple(_encode_text_no_special(tokenizer, s, field=field))
             if ids and ids not in seen_seqs:
                 seen_seqs.add(ids)
                 entries.append((s, ids))
@@ -831,9 +835,15 @@ class RequestMapper:
                 if sp is not None
                 else []
             )
-            extra_eos = [
-                x for x in (*self._extra_eos_token_ids, *sp_model_extra_eos) if x != end_id
-            ]
+            # An explicit end_id (including -1) replaces all model EOS defaults.
+            use_model_eos = getattr(sp, "end_id", None) is None or getattr(
+                sp, "_uses_model_eos", False
+            )
+            extra_eos = (
+                [x for x in (*self._extra_eos_token_ids, *sp_model_extra_eos) if x != end_id]
+                if use_model_eos
+                else []
+            )
             seen_seqs = {seq for _label, seq in user_entries}
             dedup_extra: list[int] = []
             for tid in extra_eos:
@@ -1061,6 +1071,10 @@ class RequestMapper:
                         field="sched.attention_dp_rank",
                     )
             dp_relax = getattr(scheduling_params, "attention_dp_relax", None)
+            if dp_relax is not None and not isinstance(dp_relax, bool):
+                raise EngineValidationError(
+                    "attention_dp_relax must be a bool", field="sched.attention_dp_relax"
+                )
             # Without attention DP, rank 0 and the relax flag have no effect (the
             # native executor ignores them too), so they are left off the wire
             # rather than tripping the engine's dp_targeting capability check.
@@ -1075,14 +1089,26 @@ class RequestMapper:
                     sched.attention_dp_relax = bool(dp_relax)
                     any_set = True
             hierarchy = getattr(scheduling_params, "agent_hierarchy", None)
-            if hierarchy:
-                for agent_type, node_id in hierarchy:
-                    sched.agent_hierarchy.append(
-                        pb.request_pb2.AgentHierarchyNode(
-                            agent_type=str(agent_type), node_id=int(node_id)
-                        )
+            if hierarchy is not None:
+                if not isinstance(hierarchy, (list, tuple)):
+                    raise EngineValidationError(
+                        "agent_hierarchy must be a sequence", field="sched.agent_hierarchy"
                     )
-                any_set = True
+                for node in hierarchy:
+                    if (
+                        not isinstance(node, (list, tuple))
+                        or len(node) != 2
+                        or not isinstance(node[0], str)
+                        or isinstance(node[1], bool)
+                        or not isinstance(node[1], int)
+                        or not -(1 << 63) <= node[1] < (1 << 63)
+                    ):
+                        raise EngineValidationError(
+                            "agent_hierarchy entries must be (str, int64) pairs",
+                            field="sched.agent_hierarchy",
+                        )
+                    sched.agent_hierarchy.add(agent_type=node[0], node_id=node[1])
+                    any_set = True
             affinity = getattr(scheduling_params, "subagent_affinity_id", None)
             if affinity is not None:
                 sched.subagent_affinity_id = str(affinity)
@@ -1091,8 +1117,12 @@ class RequestMapper:
             cid = getattr(conversation_params, "conversation_id", None)
             if isinstance(conversation_params, str):
                 cid = conversation_params
-            if cid:
-                sched.conversation_id = str(cid)
+            if cid is not None and not isinstance(cid, str):
+                raise EngineValidationError(
+                    "conversation_id must be a string", field="sched.conversation_id"
+                )
+            if cid and self._caps.supports_conversation_id:
+                sched.conversation_id = cid
                 any_set = True
         if any_set:
             req.sched.CopyFrom(sched)

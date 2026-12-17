@@ -511,7 +511,7 @@ def test_prepare_reseeds_the_slots_of_a_cuda_graph_warmup_batch(
 
     metadata = object.__new__(DFlashSpecMetadata)
     metadata._batch_indices_buffer = _Buffer()
-    metadata._dflash_worker = worker
+    setattr(metadata, "_dflash_worker", worker)
     metadata.request_ids = [7, 8]
     metadata.num_generations = 2
     metadata.seq_lens = [2, 2]

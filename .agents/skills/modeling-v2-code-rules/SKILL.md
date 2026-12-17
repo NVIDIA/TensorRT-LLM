@@ -1,6 +1,6 @@
 ---
 name: modeling-v2-code-rules
-description: Use when a TensorRT-LLM Modeling V2 pull request is being cleaned up for merge or reviewed. Covers checking code under tensorrt_llm/_torch/modeling_v2/ (routing, ModelCore, Target, ops, kernels) and its unit and accuracy tests against tensorrt_llm/_torch/modeling_v2/CODE_RULES.md, deciding whether something is a rule, a suggestion or an exception, and writing the pull request description. Do not use while Modeling V2 code is still being written or its performance explored. The rules do not apply before the clean-up.
+description: Use when a TensorRT-LLM Modeling V2 pull request is being cleaned up for merge or reviewed. Covers checking code under tensorrt_llm/_torch/modeling_v2/ (routing, ModelCore, Target, ops, kernels), its unit and accuracy tests, and the user-facing support matrix (docs/source/models/supported-models.md and tensorrt_llm/usage/architecture_allowlist.py) against tensorrt_llm/_torch/modeling_v2/CODE_RULES.md, deciding whether something is a rule, a suggestion or an exception, and writing the pull request description. Do not use while Modeling V2 code is still being written or its performance explored. The rules do not apply before the clean-up.
 license: Apache-2.0
 metadata:
   author: NVIDIA Corporation
@@ -46,9 +46,16 @@ or in its first step, is intended.
 2. Suggestions were left to the author and the model owner. Point them out when
    useful. Do not change code only to follow a suggestion, and do not report code
    that ignores a suggestion as a defect.
-3. The pull request description says what the "Pull request description" section
+3. Both the author and the reviewer confirmed that the
+   [Support matrix](../../../tensorrt_llm/_torch/modeling_v2/CODE_RULES.md#support-matrix)
+   rules were checked: `docs/source/models/supported-models.md` (and
+   `tensorrt_llm/usage/architecture_allowlist.py` for new public architectures)
+   was updated in step with any newly routed architecture, promoted side-branch
+   model, or newly supported hardware, modality or matrix feature, or the pull
+   request description states why no update applies.
+4. The pull request description says what the "Pull request description" section
    below lists.
-4. The tests that the author and the model owner chose pass after the clean-up,
+5. The tests that the author and the model owner chose pass after the clean-up,
    with no regression in accuracy or acceptance length. The rules do not say
    which tests to run. If nobody has said, ask.
 
@@ -111,6 +118,10 @@ item that does not apply.
   uncovered on purpose, with the reason.
 - How many test functions were added, how many GPU-minutes each CI stage gains
   (GPU count times timeout), and why each accuracy case is in its stage.
+- Support matrix status (for author and reviewer confirmation): which entries in
+  `docs/source/models/supported-models.md` (and
+  `tensorrt_llm/usage/architecture_allowlist.py`, if applicable) were updated, or
+  why no support-matrix update is needed.
 
 ## Examples
 

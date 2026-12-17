@@ -3,6 +3,8 @@
 
 """Worker-side assertions for the native V2 sleep integration tests."""
 
+from typing import TYPE_CHECKING
+
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm.executor.worker import GenerationExecutorWorker
 from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType
@@ -12,6 +14,9 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     GpuCacheTierConfig,
     HostCacheTierConfig,
 )
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 
 
 def assert_v2_gpu_pool_bytes(replies: list[tuple[int, int]], expected: dict[int, int]) -> None:
@@ -27,6 +32,9 @@ def assert_v2_gpu_pool_bytes(replies: list[tuple[int, int]], expected: dict[int,
 
 
 class V2SleepWorkerExtension(WorkerExtension):
+    engine: "PyExecutor"
+    global_rank: int
+
     def assert_v2_cache_manager(self) -> None:
         assert isinstance(self.engine.kv_cache_manager, KVCacheManagerV2)
 

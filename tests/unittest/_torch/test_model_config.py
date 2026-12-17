@@ -26,7 +26,7 @@ from tensorrt_llm.llmapi.llm_args import (
     MiniMaxM3SparseAttentionConfig,
 )
 from tensorrt_llm.logger import logger
-from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.mapping import CpType, Mapping
 from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 from tensorrt_llm.quantization.modelopt_config import read_modelopt_quant_config
 
@@ -68,21 +68,24 @@ def make_pretrained_config(
         pytest.param([8, 20], id="kv_heads_per_layer_varied"),
     ],
 )
-@pytest.mark.parametrize("enable_attention_dp", [False, True])
+@pytest.mark.parametrize(
+    "cp_type,enable_attention_dp", [(CpType.ULYSSES, False), (CpType.HELIX, True)]
+)
 @pytest.mark.parametrize(
     "mapping_kwargs",
     [
-        # Same tp/cp sizes, but different ways of setting attention TP:
-        # - No explicit attn_tp_size: Mapping infers it.
-        # - Explicit attn_tp_size: Mapping uses the provided value.
-        dict(world_size=8, tp_size=4, cp_size=2),
-        dict(world_size=4, tp_size=2, cp_size=2, attn_tp_size=4),
+        pytest.param(dict(world_size=8, tp_size=4, cp_size=2), id="inferred_attn_tp"),
+        pytest.param(
+            dict(world_size=4, tp_size=2, cp_size=2, attn_tp_size=4), id="explicit_attn_tp"
+        ),
     ],
 )
 def test_get_bindings_model_config_attention_dp_attn_tp_override(
-    enable_attention_dp, mapping_kwargs, num_key_value_heads
+    cp_type, enable_attention_dp, mapping_kwargs, num_key_value_heads
 ):
-    mapping = Mapping(enable_attention_dp=enable_attention_dp, **mapping_kwargs)
+    mapping = Mapping(
+        cp_config={"cp_type": cp_type}, enable_attention_dp=enable_attention_dp, **mapping_kwargs
+    )
     cfg = make_pretrained_config(
         # Keep values consistent:
         # hidden_size = num_attention_heads * head_dim.
@@ -1535,6 +1538,7 @@ def test_mistral_large4_native_checkpoint(tmp_path, kv_cache_dtype):
     )
     assert model_config.pretrained_config.max_seq_len == 1048576
     assert model_config.max_seq_len == 32768
+    assert isinstance(model_config.sparse_attention_config, DeepSeekSparseAttentionConfig)
     assert model_config.sparse_attention_config.index_n_heads == 32
     assert model_config.sparse_attention_config.index_topk == 2048
     assert model_config.sparse_attention_config.indexer_rope_interleave is True
