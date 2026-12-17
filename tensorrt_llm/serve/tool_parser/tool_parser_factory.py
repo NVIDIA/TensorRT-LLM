@@ -15,6 +15,7 @@ from .gemma4_parser import Gemma4ToolParser
 from .glm4_parser import Glm4ToolParser
 from .glm47_parser import Glm47ToolParser
 from .inkling_tool_parser import InklingToolParser
+from .k_exaone_tool_parser import KExaoneToolParser
 from .kimi_k2_tool_parser import KimiK2ToolParser
 from .kimi_k3_tool_parser import KimiK3ToolParser
 from .minimax_m2_parser import MiniMaxM2ToolParser
@@ -44,6 +45,7 @@ MODEL_TYPE_TO_TOOL_PARSER: dict[str, str] = {
     "glm4": "glm4",
     "glm4_moe": "glm47",
     "glm4_moe_lite": "glm47",
+    "exaone_moe": "k_exaone",
     "glm_moe_dsa": "glm47",
     "gemma4": "gemma4",
     "gemma4_text": "gemma4",
@@ -94,6 +96,7 @@ class ToolParserFactory:
         "inkling": InklingToolParser,
         "glm4": Glm4ToolParser,
         "glm47": Glm47ToolParser,
+        "k_exaone": KExaoneToolParser,
         "minimax_m2": MiniMaxM2ToolParser,
         "minimax_m3": MiniMaxM3ToolParser,
         "mistral_large_4": MistralLarge4ToolParser,
