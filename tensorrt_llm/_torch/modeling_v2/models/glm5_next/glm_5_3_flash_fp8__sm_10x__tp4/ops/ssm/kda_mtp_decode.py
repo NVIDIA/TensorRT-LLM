@@ -9,7 +9,7 @@ from __future__ import annotations
 import torch
 
 import tensorrt_llm._torch.custom_ops.cute_dsl_kimi_k3_kda_mtp_ops  # noqa: F401 -- registers trtllm::kda_mtp_decode
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 
 from ...kernels.ssm.kda_mtp_verify import kda_mtp_verify
 
@@ -432,3 +432,213 @@ class KdaMtpDecode(OpWrapper):
 
 
 kda_mtp_decode = KdaMtpDecode()
+
+
+class KdaMtpDecodeGated(OpWrapper):
+    """``kda_mtp_decode`` with the gates' up projections in the same launch: the forget-gate and output-gate logits
+    are ``g = gate_in[:, :128] @ f_b^T`` and ``onorm_g = gate_in[:, 128:256] @ g_b^T`` (bf16 products, fp32
+    accumulation rounded once to bf16), then the verify of ``kda_mtp_decode`` on them.
+
+    Args:
+        x_q .. A_log, dt_bias, recurrent_state .. scale, onorm_weight, onorm_eps, replay_state_indices, out: as
+            ``kda_mtp_decode``.
+        gate_in: bf16 ``[T, >= 256]``, the new tokens' ``[f_a | g_a]`` rows (columns 0 .. 255), unit column
+            stride (a column section of the fused input projection).
+        beta: bf16 ``[1, T, H]`` beta logits, unit head stride.
+        f_b, g_b: bf16 ``[H * 128, 128]``, this rank's rows of the gates' up projections.
+
+    Returns:
+        The bf16 ``[1, T, H, 128]`` output, as ``kda_mtp_decode``.
+    """
+
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    # The calls the GLM target makes (MTP-3, an fp32 state) run the target's tensor-core verify with the gate
+    # projections fused; any other call computes the gates with a batched GEMM and runs ``kda_mtp_decode``.
+    CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="MTP-3 verify of one request, all three drafts pending: the fused kernel's smallest grid",
+            spec=dict(batch=1, num_spec=3, pending=(3,), state_dtype=torch.float32, pool=4),
+        ),
+        Cell(
+            why="MTP-3 verify of eight requests, 0..3 drafts pending, replay caches in a pool of their own",
+            spec=dict(
+                batch=8,
+                num_spec=3,
+                pending=(3, 0, 2, 1, 1, 3, 0, 2),
+                state_dtype=torch.float32,
+                pool=12,
+                replay_pool=10,
+            ),
+        ),
+        Cell(
+            why="MTP-4 verify: outside the fused kernel, the batched GEMM and kda_mtp_decode",
+            spec=dict(batch=3, num_spec=4, pending=(0, 2, 4), state_dtype=torch.float32, pool=8),
+        ),
+    )
+    note = """
+    The gate logits are the bf16 rounding of fp32 tensor-core sums over k-steps 0 .. 7
+    in order (m16n8k16 MMAs), the arithmetic of the batched GEMM layers/kda.py runs
+    otherwise: on GB300 the two give the same bits (cuBLAS's bmm against tensor-core
+    sums of 16..128-wide K blocks, 4..128 rows, every element), so the call returns
+    what bmm + kda_mtp_decode return. The fused kernel is a programmatic dependent
+    launch: it reads the state, the replay caches, the conv windows and the weights
+    before its grid-dependency wait, so none of them may be written by the kernel
+    before it in the stream; the token rows, beta and gate_in are read after it.
+    One CTA per (head, request) with 181 KB of shared memory: one CTA per SM.
+    """
+
+    def __call__(
+        self,
+        x_q: torch.Tensor,
+        x_k: torch.Tensor,
+        x_v: torch.Tensor,
+        w_q: torch.Tensor,
+        w_k: torch.Tensor,
+        w_v: torch.Tensor,
+        cs_q: torch.Tensor,
+        cs_k: torch.Tensor,
+        cs_v: torch.Tensor,
+        gate_in: torch.Tensor,
+        beta: torch.Tensor,
+        A_log: torch.Tensor,
+        dt_bias: torch.Tensor,
+        recurrent_state: torch.Tensor,
+        k_cache: torch.Tensor,
+        g_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        beta_cache: torch.Tensor,
+        ssm_state_indices: torch.Tensor,
+        num_accepted_tokens: torch.Tensor,
+        num_spec: int,
+        lower_bound: float,
+        scale: float,
+        f_b: torch.Tensor,
+        g_b: torch.Tensor,
+        onorm_weight: torch.Tensor,
+        onorm_eps: float,
+        replay_state_indices: torch.Tensor | None = None,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        kwargs = dict(
+            x_q=x_q,
+            x_k=x_k,
+            x_v=x_v,
+            w_q=w_q,
+            w_k=w_k,
+            w_v=w_v,
+            cs_q=cs_q,
+            cs_k=cs_k,
+            cs_v=cs_v,
+            beta=beta,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            recurrent_state=recurrent_state,
+            k_cache=k_cache,
+            g_cache=g_cache,
+            v_cache=v_cache,
+            beta_cache=beta_cache,
+            ssm_state_indices=ssm_state_indices,
+            num_accepted_tokens=num_accepted_tokens,
+            num_spec=num_spec,
+            lower_bound=lower_bound,
+            scale=scale,
+            onorm_weight=onorm_weight,
+            onorm_eps=onorm_eps,
+            replay_state_indices=replay_state_indices,
+            out=out,
+        )
+        result = kda_mtp_verify(g=None, onorm_g=None, gate_in=gate_in, f_b=f_b, g_b=g_b, **kwargs)
+        if result is not None:
+            return result
+        g, onorm_g = _gate_logits(gate_in, f_b, g_b)
+        return kda_mtp_decode(g=_per_head(g), onorm_g=_per_head(onorm_g), **kwargs)
+
+    def reference(self, *args: torch.Tensor, **kwargs) -> tuple[torch.Tensor, ...]:
+        """``kda_mtp_decode.reference`` on the gate logits of fp32 products rounded once to bf16; mutates
+        nothing."""
+        call = _bind_gated(*args, **kwargs)
+        gate_in, f_b, g_b = call.pop("gate_in"), call.pop("f_b"), call.pop("g_b")
+        with true_fp32_matmul():
+            g = (gate_in[:, :_HEAD_DIM].float() @ f_b.float().t()).to(torch.bfloat16)
+            onorm_g = (gate_in[:, _HEAD_DIM : 2 * _HEAD_DIM].float() @ g_b.float().t()).to(
+                torch.bfloat16
+            )
+        return kda_mtp_decode.reference(g=_per_head(g), onorm_g=_per_head(onorm_g), **call)
+
+    def is_valid(self, *args: torch.Tensor, **kwargs) -> None:
+        call = _bind_gated(*args, **kwargs)
+        gate_in, f_b, g_b = call.pop("gate_in"), call.pop("f_b"), call.pop("g_b")
+        tokens, heads = call["x_q"].shape[1], call["A_log"].shape[0]
+        assert (
+            gate_in.dim() == 2 and gate_in.shape[0] == tokens and gate_in.shape[1] >= 2 * _HEAD_DIM
+        ), f"gate_in must be [T, >= {2 * _HEAD_DIM}] with T = {tokens}, not {tuple(gate_in.shape)}"
+        assert (
+            gate_in.stride(1) == 1
+            and gate_in.data_ptr() % _ALIGN == 0
+            and (gate_in.stride(0) * gate_in.element_size()) % _ALIGN == 0
+        ), (
+            "gate_in's rows must be unit-stride and 16-byte aligned: the kernel copies 16-byte chunks"
+        )
+        for name, t in (("f_b", f_b), ("g_b", g_b)):
+            assert t.shape == (heads * _HEAD_DIM, _HEAD_DIM) and t.dtype == torch.bfloat16, (
+                f"{name} must be bf16 [{heads * _HEAD_DIM}, {_HEAD_DIM}], not {t.dtype} {tuple(t.shape)}"
+            )
+        kda_mtp_decode.is_valid(g=gate_in, onorm_g=gate_in, **call)
+
+
+_GATED_ARGS = (
+    "x_q",
+    "x_k",
+    "x_v",
+    "w_q",
+    "w_k",
+    "w_v",
+    "cs_q",
+    "cs_k",
+    "cs_v",
+    "gate_in",
+    "beta",
+    "A_log",
+    "dt_bias",
+    "recurrent_state",
+    "k_cache",
+    "g_cache",
+    "v_cache",
+    "beta_cache",
+    "ssm_state_indices",
+    "num_accepted_tokens",
+    "num_spec",
+    "lower_bound",
+    "scale",
+    "f_b",
+    "g_b",
+    "onorm_weight",
+    "onorm_eps",
+    "replay_state_indices",
+    "out",
+)
+
+
+def _bind_gated(*args, **kwargs) -> dict:
+    """``KdaMtpDecodeGated``'s arguments by name."""
+    call = dict(zip(_GATED_ARGS, args))
+    call.update(kwargs)
+    call.setdefault("replay_state_indices", None)
+    call.setdefault("out", None)
+    return call
+
+
+def _gate_logits(gate_in: torch.Tensor, f_b: torch.Tensor, g_b: torch.Tensor):
+    """``(gate_in[:, :128] @ f_b^T, gate_in[:, 128:256] @ g_b^T)`` as one batched GEMM, bf16 ``[T, H * 128]``
+    each (the layer's unfused form)."""
+    pair = gate_in[:, : 2 * _HEAD_DIM].reshape(-1, 2, _HEAD_DIM).transpose(0, 1)
+    weights = torch.stack((f_b, g_b)).transpose(1, 2)
+    gates = torch.bmm(pair, weights)
+    return gates[0], gates[1]
+
+
+def _per_head(cols: torch.Tensor) -> torch.Tensor:
+    return cols.unflatten(-1, (-1, _HEAD_DIM)).unsqueeze(0)
+
+
+kda_mtp_decode_gated = KdaMtpDecodeGated()

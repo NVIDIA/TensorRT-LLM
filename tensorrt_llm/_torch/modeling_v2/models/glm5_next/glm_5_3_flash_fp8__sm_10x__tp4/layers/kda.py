@@ -32,7 +32,10 @@ Rows of a step are packed context first, and each kind of row runs one recurrenc
   norm in one launch, the conv window and state row updated in place;
 * MTP verify rows (``1 + num_spec`` per request): ``kda_mtp_decode``, which replays the previous
   round's accepted drafts, runs the new rows, commits the state and the conv window after the
-  golden (first) row and caches the new drafts for the next round.
+  golden (first) row and caches the new drafts for the next round. A generation-only verify step of
+  at most ``_GATED_VERIFY_MAX_REQUESTS`` requests on the one-GEMM projection runs
+  ``kda_mtp_decode_gated`` instead, which also computes the ``f_b`` / ``g_b`` gate logits (the same
+  bits as the batched GEMM) in its launch.
 
 Cache contract (``kv_cache_manager.mamba_layer_cache(layer)``): ``conv`` is the live
 ``[slots, 3D, 3]`` BF16 conv pool (``[q | k | v]`` sections), ``temporal`` the
@@ -81,7 +84,7 @@ from ..ops.ssm.kda_mixed_graph import (
     kda_mixed_epilogue,
     kda_reset_fresh_rows,
 )
-from ..ops.ssm.kda_mtp_decode import kda_mtp_decode
+from ..ops.ssm.kda_mtp_decode import kda_mtp_decode, kda_mtp_decode_gated
 from ..ops.ssm.kda_prefill import kda_prefill, kda_prefill_planned, plan_kda_prefill
 from ..ops.ssm.kda_prefill_conv import (
     kda_prefill_conv,
@@ -110,6 +113,9 @@ _OVERLAP_MAX_ROWS = 128
 #: Generation steps of at most this many rows on GB300 (``gb300_gemms``) run the layer's input
 #: projections as one GEMM.
 _FUSED_MAX_ROWS = 128
+#: Generation-only verify steps of at most this many requests (on the one-GEMM projection) compute the gates' up
+#: projections inside the verify kernel (``kda_mtp_decode_gated``, one CTA per (head, request) and SM).
+_GATED_VERIFY_MAX_REQUESTS = 9
 
 
 @dataclass
@@ -426,6 +432,14 @@ class KdaLayer:
         """
         n = step.num_ctx_tokens
         assert x.shape[0] == n + step.num_generation_tokens
+        if (
+            n == 0
+            and step.gen_tokens_per_request > 1
+            and step.num_generations <= _GATED_VERIFY_MAX_REQUESTS
+            and x.shape[0] <= _FUSED_MAX_ROWS
+            and gb300_gemms()
+        ):
+            return low_m_bf16_gemm(self._verify_gated(x, step, attn_metadata), self.w.o_proj)
         context = self.project(x[:n]) if n else None
         generation = self.project(x[n:], generation=True) if step.num_generations else None
         core = self.recurrent_core(step, attn_metadata, context, generation)
@@ -476,6 +490,62 @@ class KdaLayer:
                     )
                 )
         return cores[0] if len(cores) == 1 else torch.cat(cores)
+
+    def _verify_gated(
+        self, x: torch.Tensor, step: StepSchedule, attn_metadata: AttentionMetadata
+    ) -> torch.Tensor:
+        """The gated core ``[N, D]`` of a generation-only verify step's rows ``x``: one GEMM over ``proj``, then
+        the verify with the gates' up projections in its launch (``kda_mtp_decode_gated``); what
+        ``recurrent_core(step, attn_metadata, None, self.project(x, generation=True))`` returns."""
+        hybrid = attn_metadata.mamba_metadata
+        cache = attn_metadata.kv_cache_manager.mamba_layer_cache(self.layer_idx)
+        if not getattr(cache, "has_kda_replay_caches", False):
+            raise RuntimeError(
+                f"KDA layer {self.layer_idx}: a verify step needs the KDA replay caches, which the "
+                "cache manager allocates for speculative decoding the fused verify kernel supports"
+            )
+        batch = step.num_generations
+        slots = hybrid.generation_state_indices
+        if slots is None:
+            slots = hybrid.state_indices[:batch]
+        replay_slots = hybrid.generation_replay_state_indices
+        if replay_slots is None:
+            replay_slots = hybrid.replay_state_indices[:batch]
+        w = self.w
+        d, hd = self.channels, self.head_dim
+        projected = low_m_bf16_gemm(x, w.proj)
+        gates = projected[:, 3 * d :]
+        out = kda_mtp_decode_gated(
+            x_q=self._heads(projected[:, :d]),
+            x_k=self._heads(projected[:, d : 2 * d]),
+            x_v=self._heads(projected[:, 2 * d : 3 * d]),
+            w_q=w.conv_f32[0],
+            w_k=w.conv_f32[1],
+            w_v=w.conv_f32[2],
+            cs_q=cache.kda_conv_q,
+            cs_k=cache.kda_conv_k,
+            cs_v=cache.kda_conv_v,
+            gate_in=gates[:, : 2 * hd],
+            beta=gates[:, 2 * hd : 2 * hd + self.heads].unsqueeze(0),
+            A_log=w.a_log,
+            dt_bias=w.dt_bias,
+            recurrent_state=cache.temporal,
+            k_cache=cache.kda_k_cache,
+            g_cache=cache.kda_g_cache,
+            v_cache=cache.kda_v_cache,
+            beta_cache=cache.kda_beta_cache,
+            ssm_state_indices=slots,
+            num_accepted_tokens=cache.prev_num_accepted_tokens,
+            num_spec=step.gen_tokens_per_request - 1,
+            lower_bound=self.lower_bound,
+            scale=self.scale,
+            f_b=w.fb_gb[:d],
+            g_b=w.fb_gb[d:],
+            onorm_weight=w.o_norm_f32,
+            onorm_eps=self.norm_eps,
+            replay_state_indices=replay_slots,
+        )
+        return out.view(x.shape[0], d)
 
     def graph_prologue(self, state: KdaGraphState, cache: MambaLayerCache) -> None:
         """Inside the graph, before the break: zero the state rows of the step's fresh context requests

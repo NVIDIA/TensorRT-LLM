@@ -21,6 +21,12 @@ copies sit in different bank groups. Phases (CTA barriers between them):
 * **Load.** Every operand but the state with ``cp.async``, the slot-independent ones under the slot loads. Once
   they are in, the gate warps bulk-copy each warp's 8 KB of state rows into shared memory (half of them rotated by
   64 bytes), each warp waiting on an mbarrier of its own: the state streams in under the next three phases.
+  With ``FUSE_GATES`` the kernel is a programmatic dependent launch: before its grid-dependency wait it loads
+  everything no earlier kernel of the step writes (the state rows, this head's ``f_b`` / ``g_b`` rows, the taps,
+  the replay caches and conv windows), after it the new tokens' rows, beta logits and ``[f_a | g_a]`` rows.
+* **Gate logits** (``FUSE_GATES``). ``g = f_a f_b^T`` (warps 0 .. 3) and ``onorm_g = g_a g_b^T`` (warps 4 .. 7)
+  for this head's 128 channels: bf16 m16n8k16 MMAs over k-steps 0 .. 7 in order from zero accumulators, rounded
+  once to bf16, the arithmetic of the batched GEMM they replace.
 * **Per-token values.** The v2 kernel's precompute, each value by the same instructions (warps 0 .. 3: q and the
   gate, warps 4 .. 7: k, beta and v), so q, k, the gates, beta and v -- and the replay caches and conv windows
   written from them -- are bitwise those of the shared kernels.
@@ -40,6 +46,8 @@ copies sit in different bank groups. Phases (CTA barriers between them):
   next chunk's MMAs.
 
 Every (head, request) tile runs the same instructions whatever the grid, so results do not depend on the batch.
+With ``FUSE_GATES`` the kernel releases its programmatic dependent (``o_proj``, whose weight loads do not wait)
+after the precompute.
 """
 
 from __future__ import annotations
@@ -65,6 +73,10 @@ MAX_NUM_SPEC = 3
 NUM_THREADS = 256
 #: Largest chunk-total log-decay magnitude: the unfactored coupling keys carry e^{-G_s}, finite in fp32.
 MAX_LOG_DECAY = 80.0
+#: Shared-memory row strides (bf16 elements) of the fused gate projections' operands: this head's f_b / g_b rows
+#: and the new tokens' f_a / g_a rows, padded by 16 bytes so the MMA fragment reads are bank-conflict free.
+_GW_STRIDE = HEAD_DIM + 8
+_FA_STRIDE = 2 * HEAD_DIM + 8
 
 
 def _words(n, asm, constraints, operands, *, loc, ip):
@@ -262,6 +274,52 @@ def _cvt_bf16x2(hi: cutlass.Float32, lo: cutlass.Float32, *, loc=None, ip=None) 
     )
 
 
+@dsl_user_op
+def _ld_shared_b32(addr, *, loc=None, ip=None) -> cutlass.Int32:
+    """One 32-bit word from shared memory."""
+    return _words(
+        1,
+        "ld.shared.b32 $0, [$1];",
+        "=r,r",
+        [cutlass.Int32(addr).ir_value(loc=loc, ip=ip)],
+        loc=loc,
+        ip=ip,
+    )[0]
+
+
+@dsl_user_op
+def _st_shared_bf16_rn(addr, x, *, loc=None, ip=None):
+    """``x`` rounded to the nearest bf16 (ties to even) into shared memory."""
+    _void(
+        "{\n\t.reg .b16 r;\n\tcvt.rn.bf16.f32 r, $1;\n\tst.shared.b16 [$0], r;\n\t}",
+        "r,f",
+        [cutlass.Int32(addr).ir_value(loc=loc, ip=ip), cutlass.Float32(x).ir_value(loc=loc, ip=ip)],
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _mma_bf16_k16(a, b, c, *, loc=None, ip=None):
+    """``D = A B + C`` of one m16n8k16 BF16 MMA (fp32 accumulators); ``a`` four and ``b`` two bf16x2 words,
+    ``c`` four fp32 values, in the PTX fragment order."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32()] * 4),
+        [cutlass.Int32(x).ir_value(loc=loc, ip=ip) for x in a]
+        + [cutlass.Int32(x).ir_value(loc=loc, ip=ip) for x in b]
+        + [cutlass.Float32(x).ir_value(loc=loc, ip=ip) for x in c],
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {$0, $1, $2, $3}, {$4, $5, $6, $7}, {$8, $9}, "
+        "{$10, $11, $12, $13};",
+        "=f,=f,=f,=f,r,r,r,r,r,r,f,f,f,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return [cutlass.Float32(llvm.extractvalue(T.f32(), res, [i], loc=loc, ip=ip)) for i in range(4)]
+
+
 def _tf32_hi(x):
     """``x`` rounded to the tf32 grid (to nearest on mantissa bit 13): exact in tf32, ``x - hi`` exact in fp32."""
     b = x.bitcast(cutlass.Int32)
@@ -300,6 +358,19 @@ def _state_chunk(warp, gq, rr, c):
     return 16 * warp * 128 + blk * 1024 + ((rb * 128 + 4 * c + 16 * blk) & 1023)
 
 
+def _load_state_rows(sState, mbar, tile_addr, mt):
+    """By one thread: warp ``mt``'s 16 state rows (8 KB) from the tile at ``tile_addr`` into the staged state,
+    completing on the warp's mbarrier (rows ``16 mt .. + 7`` as they are, rows ``16 mt + 8 .. + 15`` rotated by 64
+    bytes within their 4 KB, see _state_chunk)."""
+    row_bytes = HEAD_DIM * 4
+    src = tile_addr + (16 * mt) * row_bytes
+    dst = _saddr(sState, 16 * mt * HEAD_DIM)
+    mbar_addr = (mbar + mt).toint()
+    _bulk_copy_g2s(dst, src, 8 * row_bytes, mbar_addr)
+    _bulk_copy_g2s(dst + 8 * row_bytes + 64, src + 8 * row_bytes, 8 * row_bytes - 64, mbar_addr)
+    _bulk_copy_g2s(dst + 8 * row_bytes, src + 16 * row_bytes - 64, 64, mbar_addr)
+
+
 def _st_row4(tensor, coord, v):
     """Four fp32 values ``v`` as consecutive elements of ``tensor`` at ``coord`` (bf16: rounded to nearest
     even)."""
@@ -335,10 +406,14 @@ def kda_mtp_verify_kernel(
     ssm_state_indices: cute.Tensor,
     replay_state_indices: cute.Tensor,
     num_accepted_tokens: cute.Tensor,
+    gate_in: cute.Tensor,
+    f_b: cute.Tensor,
+    g_b: cute.Tensor,
     scale: cutlass.Constexpr[float],
     NUM_SPEC: cutlass.Constexpr[int],
     lower_bound: cutlass.Constexpr[float],
     onorm_eps: cutlass.Constexpr[float],
+    FUSE_GATES: cutlass.Constexpr[bool],
 ):
     """Grid ``(H, N)``, ``NUM_THREADS`` threads: CTA ``(h, n)`` verifies request ``n`` on head ``h``. Warp ``w``
     holds state rows ``16 w + g`` and ``16 w + g + 8`` (``g = lane / 4``), columns ``16 m + 4 t .. + 3`` (``t =
@@ -426,90 +501,160 @@ def kda_mtp_verify_kernel(
     sRepV = cute.make_tensor(
         cute.recast_ptr(sR1.iterator + 2560, dtype=bf16), cute.make_layout((NUM_SPEC * V,))
     )
+    sGw = None
+    sFa = None
+    if cutlass.const_expr(FUSE_GATES):
+        # this head's f_b rows, then its g_b rows: [256][_GW_STRIDE]; the new tokens' [f_a | g_a]: [NEW_TOK][_FA_STRIDE]
+        sGw = smem.allocate_tensor(bf16, cute.make_layout((2 * K * _GW_STRIDE,)), 16)
+        sFa = smem.allocate_tensor(bf16, cute.make_layout((NEW_TOK * _FA_STRIDE,)), 16)
     # The outputs for the epilogue in the state region (once every thread has its state rows in registers).
     sO = cute.make_tensor(
         sState.iterator + 0, cute.make_layout((NEW_TOK * V,))
     )  # outputs [token][row]
 
-    # ---- load phase: this warp's bulk-copy barrier, then the slot-independent copies (conv taps, dt_bias, the
-    #      norm weight, the new tokens' rows)
+    # ---- load phase. Each warp's 16 state rows come by bulk copy on the warp's own mbarrier (8 KB each,
+    #      contiguous: rows 16 w .. 16 w + 7 as they are, rows 16 w + 8 .. 16 w + 15 rotated by 64 bytes within their
+    #      4 KB, see _state_chunk); everything else by cp.async.
     warp_mbar = mbar + warp
     if lane == 0:
         cute.arch.mbarrier_init(warp_mbar, 1)
         cute.arch.mbarrier_init_fence()
         cute.arch.mbarrier_arrive_and_expect_tx(warp_mbar, 16 * K * 4)
-    if half == 0:
-        _cp_async_16(_saddr(sW, (0 * K + ch128) * CONV_WIDTH), _gaddr(w_q, (hk + ch128, 0)))
-        _cp_async_16(_saddr(sW, (2 * K + ch128) * CONV_WIDTH), _gaddr(w_v, (hk + ch128, 0)))
-    else:
-        _cp_async_16(_saddr(sW, (1 * K + ch128) * CONV_WIDTH), _gaddr(w_k, (hk + ch128, 0)))
-    if tidx < K // 4:
-        _cp_async_16(_saddr(sDt, 4 * tidx), _gaddr(dt_bias, (hk + 4 * tidx,)))
-    if (tidx >= K // 4) & (tidx < K // 2):
-        c4 = tidx - K // 4
-        _cp_async_16(_saddr(sOnW, 4 * c4), _gaddr(onorm_weight, (4 * c4,)))
-    # new token j: 16 chunks of 8 bf16 per row and stream
-    new_chunks = NEW_TOK * 16
-    for s_ in cutlass.range_constexpr(5):
-        for it in cutlass.range_constexpr((new_chunks + NT - 1) // NT):
-            c = it * NT + tidx
-            if c < new_chunks:
-                j = c // 16
-                ch = 8 * (c % 16)
-                tok = i_n * NEW_TOK + j
-                if cutlass.const_expr(s_ < 3):
-                    src = (x_q, x_k, x_v)[s_]
-                    dst = _saddr(sRaw, (s_ * RAW_ROWS + WINDOW + NUM_SPEC + j) * K + ch)
-                    _cp_async_16(dst, _gaddr(src, (0, tok, i_h, ch)))
-                elif cutlass.const_expr(s_ == 3):
-                    _cp_async_16(_saddr(sNewG, j * K + ch), _gaddr(g, (0, tok, i_h, ch)))
-                else:
-                    _cp_async_16(_saddr(sNewOg, j * V + ch), _gaddr(onorm_g, (0, tok, i_h, ch)))
-    slot = Int64(slot32)
-    replay = Int64(replay32)
-    commit_len = num_accepted_tokens[replay]
-    # ---- slot-dependent copies: every pending draft (accepted or not) and the committed conv windows
-    rep_chunks = NUM_SPEC * 16
-    for s_ in cutlass.range_constexpr(6):
-        for it in cutlass.range_constexpr((rep_chunks + NT - 1) // NT):
-            c = it * NT + tidx
-            if c < rep_chunks:
-                r = c // 16
-                ch = 8 * (c % 16)
-                if cutlass.const_expr(s_ < 3):
-                    src = (cs_q, cs_k, cs_v)[s_]
-                    dst = _saddr(sRaw, (s_ * RAW_ROWS + WINDOW + r) * K + ch)
-                    _cp_async_16(dst, _gaddr(src, (replay, hk + ch, WINDOW + r)))
-                elif cutlass.const_expr(s_ == 3):
-                    _cp_async_16(_saddr(sRepK, r * K + ch), _gaddr(k_cache, (replay, r, hk + ch)))
-                elif cutlass.const_expr(s_ == 4):
-                    _cp_async_16(_saddr(sRepV, r * V + ch), _gaddr(v_cache, (replay, r, hk + ch)))
-                else:
-                    # fp32 gates: 32 chunks of 4 per row
-                    ch4 = 4 * (c % 16)
-                    _cp_async_16(_saddr(sRepG, r * K + ch4), _gaddr(g_cache, (replay, r, hk + ch4)))
-                    _cp_async_16(
-                        _saddr(sRepG, r * K + 64 + ch4), _gaddr(g_cache, (replay, r, hk + 64 + ch4))
-                    )
-    win_chunks = WINDOW * 16
-    for s_ in cutlass.range_constexpr(3):
-        for it in cutlass.range_constexpr((win_chunks + NT - 1) // NT):
-            c = it * NT + tidx
-            if c < win_chunks:
-                w_ = c // 16
-                ch = 8 * (c % 16)
-                src = (cs_q, cs_k, cs_v)[s_]
+
+    def load_static():
+        # the conv taps, dt_bias, the norm weight
+        if half == 0:
+            _cp_async_16(_saddr(sW, (0 * K + ch128) * CONV_WIDTH), _gaddr(w_q, (hk + ch128, 0)))
+            _cp_async_16(_saddr(sW, (2 * K + ch128) * CONV_WIDTH), _gaddr(w_v, (hk + ch128, 0)))
+        else:
+            _cp_async_16(_saddr(sW, (1 * K + ch128) * CONV_WIDTH), _gaddr(w_k, (hk + ch128, 0)))
+        if tidx < K // 4:
+            _cp_async_16(_saddr(sDt, 4 * tidx), _gaddr(dt_bias, (hk + 4 * tidx,)))
+        if (tidx >= K // 4) & (tidx < K // 2):
+            c4 = tidx - K // 4
+            _cp_async_16(_saddr(sOnW, 4 * c4), _gaddr(onorm_weight, (4 * c4,)))
+
+    def load_new_tokens():
+        # new token j: 16 chunks of 8 bf16 per row and stream (the gates' logits unless they are computed here)
+        new_chunks = NEW_TOK * 16
+        for s_ in cutlass.range_constexpr(3 if FUSE_GATES else 5):
+            for it in cutlass.range_constexpr((new_chunks + NT - 1) // NT):
+                c = it * NT + tidx
+                if c < new_chunks:
+                    j = c // 16
+                    ch = 8 * (c % 16)
+                    tok = i_n * NEW_TOK + j
+                    if cutlass.const_expr(s_ < 3):
+                        src = (x_q, x_k, x_v)[s_]
+                        dst = _saddr(sRaw, (s_ * RAW_ROWS + WINDOW + NUM_SPEC + j) * K + ch)
+                        _cp_async_16(dst, _gaddr(src, (0, tok, i_h, ch)))
+                    elif cutlass.const_expr(s_ == 3):
+                        _cp_async_16(_saddr(sNewG, j * K + ch), _gaddr(g, (0, tok, i_h, ch)))
+                    else:
+                        _cp_async_16(_saddr(sNewOg, j * V + ch), _gaddr(onorm_g, (0, tok, i_h, ch)))
+        if cutlass.const_expr(FUSE_GATES):
+            # the new tokens' f_a and g_a rows: 32 chunks of 8 bf16 each
+            if tidx < NEW_TOK * 32:
+                j = tidx // 32
+                c8 = 8 * (tidx % 32)
                 _cp_async_16(
-                    _saddr(sRaw, (s_ * RAW_ROWS + w_) * K + ch), _gaddr(src, (replay, hk + ch, w_))
+                    _saddr(sFa, j * _FA_STRIDE + c8), _gaddr(gate_in, (i_n * NEW_TOK + j, c8))
                 )
-    # scalars: the pending drafts' betas, the new tokens' beta logits, A_log (stored once they arrive)
+
+    def load_replay():
+        # every pending draft (accepted or not) and the committed conv windows
+        rep_chunks = NUM_SPEC * 16
+        for s_ in cutlass.range_constexpr(6):
+            for it in cutlass.range_constexpr((rep_chunks + NT - 1) // NT):
+                c = it * NT + tidx
+                if c < rep_chunks:
+                    r = c // 16
+                    ch = 8 * (c % 16)
+                    if cutlass.const_expr(s_ < 3):
+                        src = (cs_q, cs_k, cs_v)[s_]
+                        dst = _saddr(sRaw, (s_ * RAW_ROWS + WINDOW + r) * K + ch)
+                        _cp_async_16(dst, _gaddr(src, (replay, hk + ch, WINDOW + r)))
+                    elif cutlass.const_expr(s_ == 3):
+                        _cp_async_16(
+                            _saddr(sRepK, r * K + ch), _gaddr(k_cache, (replay, r, hk + ch))
+                        )
+                    elif cutlass.const_expr(s_ == 4):
+                        _cp_async_16(
+                            _saddr(sRepV, r * V + ch), _gaddr(v_cache, (replay, r, hk + ch))
+                        )
+                    else:
+                        # fp32 gates: 32 chunks of 4 per row
+                        ch4 = 4 * (c % 16)
+                        _cp_async_16(
+                            _saddr(sRepG, r * K + ch4), _gaddr(g_cache, (replay, r, hk + ch4))
+                        )
+                        _cp_async_16(
+                            _saddr(sRepG, r * K + 64 + ch4),
+                            _gaddr(g_cache, (replay, r, hk + 64 + ch4)),
+                        )
+        win_chunks = WINDOW * 16
+        for s_ in cutlass.range_constexpr(3):
+            for it in cutlass.range_constexpr((win_chunks + NT - 1) // NT):
+                c = it * NT + tidx
+                if c < win_chunks:
+                    w_ = c // 16
+                    ch = 8 * (c % 16)
+                    src = (cs_q, cs_k, cs_v)[s_]
+                    _cp_async_16(
+                        _saddr(sRaw, (s_ * RAW_ROWS + w_) * K + ch),
+                        _gaddr(src, (replay, hk + ch, w_)),
+                    )
+
     scal = cutlass.Float32(0.0)
-    if tidx < NUM_SPEC:
-        scal = cutlass.Float32(beta_cache[replay, tidx, i_h])
-    if (tidx >= NUM_SPEC) & (tidx < NUM_SPEC + NEW_TOK):
-        scal = cutlass.Float32(beta[0, i_n * NEW_TOK + tidx - NUM_SPEC, i_h])
-    if tidx == NUM_SPEC + NEW_TOK:
-        scal = A_log[i_h]
+    if cutlass.const_expr(FUSE_GATES):
+        # A dependent launch (PDL): first everything no earlier kernel of the step writes -- the state rows, the
+        # gates' up projections of this head, the conv taps, dt_bias, the norm weight, the replay caches and conv
+        # windows, the pending drafts' betas and A_log -- then, after the grid-dependency wait, the new tokens'
+        # rows and beta logits.
+        slot = Int64(slot32)
+        replay = Int64(replay32)
+        tile_addr = _gaddr(h0, (slot, i_h, 0, 0))
+        if lane == 0:
+            _load_state_rows(sState, mbar, tile_addr, warp)
+        # f_b then g_b rows of this head's channels (16 chunks of 8 bf16 per row): rows [0, 128) / [128, 256)
+        for it in cutlass.range_constexpr(2 * K * 16 // NT):
+            w_row = (it * NT + tidx) // 16
+            w_col = 8 * (tidx % 16)
+            if cutlass.const_expr(it * NT < K * 16):
+                _cp_async_16(
+                    _saddr(sGw, w_row * _GW_STRIDE + w_col), _gaddr(f_b, (hk + w_row, w_col))
+                )
+            else:
+                _cp_async_16(
+                    _saddr(sGw, w_row * _GW_STRIDE + w_col), _gaddr(g_b, (hk + w_row - K, w_col))
+                )
+        load_static()
+        commit_len = num_accepted_tokens[replay]
+        load_replay()
+        if tidx < NUM_SPEC:
+            scal = cutlass.Float32(beta_cache[replay, tidx, i_h])
+        if tidx == NUM_SPEC + NEW_TOK:
+            scal = A_log[i_h]
+        cute.arch.griddepcontrol_wait()
+        load_new_tokens()
+        if (tidx >= NUM_SPEC) & (tidx < NUM_SPEC + NEW_TOK):
+            scal = cutlass.Float32(beta[0, i_n * NEW_TOK + tidx - NUM_SPEC, i_h])
+    else:
+        # the slot-independent copies under the slot loads, then the slot-dependent ones; the state once the
+        # operands are in
+        load_static()
+        load_new_tokens()
+        slot = Int64(slot32)
+        replay = Int64(replay32)
+        commit_len = num_accepted_tokens[replay]
+        load_replay()
+        # scalars: the pending drafts' betas, the new tokens' beta logits, A_log (stored once they arrive)
+        if tidx < NUM_SPEC:
+            scal = cutlass.Float32(beta_cache[replay, tidx, i_h])
+        if (tidx >= NUM_SPEC) & (tidx < NUM_SPEC + NEW_TOK):
+            scal = cutlass.Float32(beta[0, i_n * NEW_TOK + tidx - NUM_SPEC, i_h])
+        if tidx == NUM_SPEC + NEW_TOK:
+            scal = A_log[i_h]
     if tidx <= NUM_SPEC + NEW_TOK:
         sScal[tidx] = scal
     # Only NUM_SPEC drafts can be pending: a larger count is clamped (as the shared kernels do).
@@ -518,19 +663,50 @@ def kda_mtp_verify_kernel(
     T_loop = commit_len + NEW_TOK
     _cp_async_wait_all()
     cute.arch.barrier()
-    # ---- once the operands are in (the state is needed from GEMM1 on), the 16 state rows of warps w - 4 and w
-    #      (8 KB each, contiguous) by lane 0 of gate warp w: rows 16 w' .. 16 w' + 7 as they are, rows
-    #      16 w' + 8 .. 16 w' + 15 rotated by 64 bytes within their 4 KB (see _state_chunk)
-    tile_addr = _gaddr(h0, (slot, i_h, 0, 0))
-    if (lane == 0) & (warp >= NW // 2):
-        for half_w in cutlass.range_constexpr(2):
-            mt = warp - NW // 2 + (NW // 2) * half_w
-            src = tile_addr + (16 * mt) * (K * 4)
-            dst = _saddr(sState, 16 * mt * K)
-            mbar_addr = (mbar + mt).toint()
-            _bulk_copy_g2s(dst, src, 8 * K * 4, mbar_addr)
-            _bulk_copy_g2s(dst + 8 * K * 4 + 64, src + 8 * K * 4, 8 * K * 4 - 64, mbar_addr)
-            _bulk_copy_g2s(dst + 8 * K * 4, src + 16 * K * 4 - 64, 64, mbar_addr)
+    if cutlass.const_expr(not FUSE_GATES):
+        # once the operands are in (the state is needed from GEMM1 on): lane 0 of gate warp w copies the rows of
+        # warps w - 4 and w
+        tile_addr = _gaddr(h0, (slot, i_h, 0, 0))
+        if (lane == 0) & (warp >= NW // 2):
+            for half_w in cutlass.range_constexpr(2):
+                _load_state_rows(sState, mbar, tile_addr, warp - NW // 2 + (NW // 2) * half_w)
+    else:
+        # ---- the gates' up projections on tensor cores (bf16 m16n8k16, fp32 accumulators from zero over k-steps
+        #      0 .. 7 in order, rounded once to bf16): warps 0 .. 3 the forget-gate logits (f_b rows), warps 4 .. 7
+        #      the output-gate logits (g_b rows), 32 channels each, N = the new tokens (columns NEW_TOK .. 7 zero)
+        role_gate = warp // 4
+        gate_rows = role_gate * K
+        g_acc = [[cutlass.Float32(0.0)] * 4 for _ in range(2)]
+        fa_row = _saddr(sFa, gq * _FA_STRIDE + role_gate * K + 2 * tq)
+        for g_ks in cutlass.range_constexpr(K // 16):
+            g_b0 = cutlass.Int32(0)
+            g_b1 = cutlass.Int32(0)
+            if gq < NEW_TOK:
+                g_b0 = _ld_shared_b32(fa_row + 32 * g_ks)
+                g_b1 = _ld_shared_b32(fa_row + 32 * g_ks + 16)
+            for g_mt in cutlass.range_constexpr(2):
+                g_row = gate_rows + 32 * (warp % 4) + 16 * g_mt + gq
+                g_addr = _saddr(sGw, g_row * _GW_STRIDE + 16 * g_ks + 2 * tq)
+                g_a = [
+                    _ld_shared_b32(g_addr),
+                    _ld_shared_b32(g_addr + 8 * _GW_STRIDE * 2),
+                    _ld_shared_b32(g_addr + 16),
+                    _ld_shared_b32(g_addr + 8 * _GW_STRIDE * 2 + 16),
+                ]
+                g_acc[g_mt] = _mma_bf16_k16(g_a, [g_b0, g_b1], g_acc[g_mt])
+        for g_e in cutlass.range_constexpr(4):
+            g_tok = 2 * tq + g_e % 2
+            if g_tok < NEW_TOK:
+                for g_mt in cutlass.range_constexpr(2):
+                    g_ch = 32 * (warp % 4) + 16 * g_mt + gq + 8 * (g_e // 2)
+                    if role_gate == 0:
+                        _st_shared_bf16_rn(_saddr(sNewG, g_tok * K + g_ch), g_acc[g_mt][g_e])
+                    else:
+                        _st_shared_bf16_rn(_saddr(sNewOg, g_tok * V + g_ch), g_acc[g_mt][g_e])
+        # the forget-gate logits are read by warps 0 .. 3 only (the precompute below); the output-gate logits by
+        # the epilogue, after the next CTA barrier
+        if role_gate == 0:
+            cute.arch.barrier(barrier_id=1, number_of_threads=128)
 
     # ---- per-token values (the v2 kernel's precompute, each value by the same instructions): warp w < 4
     #      computes the conv, SiLU and L2 norm of q and the gate of new token w, warp 4 + w the conv, SiLU and L2
@@ -646,6 +822,10 @@ def kda_mtp_verify_kernel(
                 if ch128 == 0:
                     sBeta[t] = cutlass.Float32(0.0)
     cute.arch.barrier()
+    if cutlass.const_expr(FUSE_GATES):
+        # o_proj (the dependent) streams its weights from here on: earlier, its stream would slow the input
+        # projection before this kernel and this kernel's loads
+        cute.arch.griddepcontrol_launch_dependents()
 
     # ---- chunk coefficients per channel kq (thread kq the keys, kq + 128 the queries): cumulative gates, K~ and
     #      Q~ (tf32 hi / lo), Kb, e^{G_c} and Kbar (zero past the golden token); padding tokens have zero keys, so
@@ -989,12 +1169,16 @@ def _launch(
     ssm_state_indices: cute.Tensor,
     replay_state_indices: cute.Tensor,
     num_accepted_tokens: cute.Tensor,
+    gate_in: cute.Tensor,
+    f_b: cute.Tensor,
+    g_b: cute.Tensor,
     N: cutlass.Int32,
     scale: cutlass.Constexpr[float],
     HV: cutlass.Constexpr[int],
     NUM_SPEC: cutlass.Constexpr[int],
     lower_bound: cutlass.Constexpr[float],
     onorm_eps: cutlass.Constexpr[float],
+    FUSE_GATES: cutlass.Constexpr[bool],
     stream: cuda.CUstream,
 ):
     kda_mtp_verify_kernel(
@@ -1022,11 +1206,21 @@ def _launch(
         ssm_state_indices,
         replay_state_indices,
         num_accepted_tokens,
+        gate_in,
+        f_b,
+        g_b,
         scale,
         NUM_SPEC,
         lower_bound,
         onorm_eps,
-    ).launch(grid=(HV, N, 1), block=[NUM_THREADS, 1, 1], stream=stream, min_blocks_per_mp=2)
+        FUSE_GATES,
+    ).launch(
+        grid=(HV, N, 1),
+        block=[NUM_THREADS, 1, 1],
+        stream=stream,
+        min_blocks_per_mp=2,
+        use_pdl=FUSE_GATES,
+    )
 
 
 def _fits_32bit(tensor: torch.Tensor) -> bool:
@@ -1153,12 +1347,29 @@ def _supported(
 
 #: Assumed operand alignment (bytes) in the kernel's argument order: 16 B for the rows and pools it copies or
 #: loads as vectors, the element size for the scalars, the beta rows and the output.
-_ALIGNS = (16,) * 10 + (4, 16, 16, 2, 16, 16, 2, 16, 16, 16, 2, 4, 4, 4)
+_ALIGNS = (16,) * 10 + (4, 16, 16, 2, 16, 16, 2, 16, 16, 16, 2, 4, 4, 4, 16, 16, 16)
 
 # compile key -> compiled launcher
 _compiled = {}
 # argument signature -> compiled launcher, or None for a call the kernel does not take
 _plans = {}
+
+
+def _gates_supported(gate_in, f_b, g_b, tokens: int, heads: int) -> bool:
+    """Whether the kernel can compute the gate logits itself: ``gate_in`` bf16 ``[T, >= 2 * 128]`` with 16-byte
+    aligned unit-stride rows, ``f_b`` / ``g_b`` bf16 ``[H * 128, 128]`` with 16-byte aligned unit-stride rows."""
+    bf16 = torch.bfloat16
+    return (
+        gate_in.dtype == bf16
+        and gate_in.dim() == 2
+        and gate_in.shape[0] == tokens
+        and gate_in.shape[1] >= 2 * HEAD_DIM
+        and _aligned(gate_in, 16)
+        and all(
+            t.dtype == bf16 and t.shape == (heads * HEAD_DIM, HEAD_DIM) and _aligned(t, 16)
+            for t in (f_b, g_b)
+        )
+    )
 
 
 def kda_mtp_verify(
@@ -1191,12 +1402,28 @@ def kda_mtp_verify(
     onorm_eps,
     replay_state_indices=None,
     out=None,
+    gate_in=None,
+    f_b=None,
+    g_b=None,
 ):
     """Launch the kernel on the current stream and return its bf16 ``[1, T, H, 128]`` output (``out`` when given,
     which must be contiguous; a new tensor otherwise), or None when it does not take the call (see
     ``_supported``). The first call per operand layout compiles (CuTe DSL); later calls with the same argument
-    signature launch the compiled kernel without checks."""
+    signature launch the compiled kernel without checks.
+
+    With ``gate_in`` (the new tokens' ``[f_a | g_a]`` rows, bf16 ``[T, >= 256]``), ``f_b`` and ``g_b`` (bf16
+    ``[H * 128, 128]``) the kernel computes the forget-gate and output-gate logits itself, ``g = gate_in[:, :128]
+    @ f_b^T`` and ``onorm_g = gate_in[:, 128:256] @ g_b^T`` rounded once to bf16 (``g`` and ``onorm_g`` are then
+    not read and may be None), and launches as a programmatic dependent of the kernel before it."""
+    fused = gate_in is not None
     replay = ssm_state_indices if replay_state_indices is None else replay_state_indices
+    if fused:
+        heads = A_log.shape[0]
+        g = onorm_g = x_q
+        gate_ops = (gate_in, f_b, g_b)
+    else:
+        row = x_q[0, :, 0, :]
+        gate_ops = (row, row, row)
     operands = (
         recurrent_state,
         x_q,
@@ -1221,8 +1448,9 @@ def kda_mtp_verify(
         ssm_state_indices,
         replay,
         num_accepted_tokens,
+        *gate_ops,
     )
-    scalars = (int(num_spec), float(lower_bound), float(scale), float(onorm_eps))
+    scalars = (int(num_spec), float(lower_bound), float(scale), float(onorm_eps), fused)
     signature = (
         scalars,
         tuple((t.dtype, t.shape, t.stride(), t.data_ptr() & 15) for t in operands),
@@ -1257,7 +1485,7 @@ def kda_mtp_verify(
             num_accepted_tokens,
             int(num_spec),
             float(lower_bound),
-        ):
+        ) and (not fused or _gates_supported(gate_in, f_b, g_b, x_q.shape[1], heads)):
             plan = _compile(operands, x_q, scalars)
         _plans[signature] = plan
     if plan is None:
@@ -1273,7 +1501,7 @@ def kda_mtp_verify(
 
 
 def _compile(operands, x_q, scalars):
-    num_spec, lower_bound, scale, onorm_eps = scalars
+    num_spec, lower_bound, scale, onorm_eps, fused = scalars
     heads = operands[10].shape[0]
     out = torch.empty((1, x_q.shape[1], heads, HEAD_DIM), dtype=torch.bfloat16, device=x_q.device)
     args = (*operands[:16], out, *operands[16:])
@@ -1287,7 +1515,9 @@ def _compile(operands, x_q, scalars):
     )
     plan = _compiled.get(key)
     if plan is None:
-        logger.info(f"glm53 kda_mtp_verify: compiling num_spec={num_spec} heads={heads}")
+        logger.info(
+            f"glm53 kda_mtp_verify: compiling num_spec={num_spec} heads={heads} fused_gates={fused}"
+        )
         plan = cute.compile(
             _launch,
             *[_cute_arg(t, a) for t, a in zip(args, _ALIGNS)],
@@ -1297,6 +1527,7 @@ def _compile(operands, x_q, scalars):
             NUM_SPEC=num_spec,
             lower_bound=lower_bound,
             onorm_eps=onorm_eps,
+            FUSE_GATES=fused,
             stream=cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
             options="--enable-tvm-ffi",
         )

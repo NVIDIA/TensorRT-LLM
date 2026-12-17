@@ -207,6 +207,15 @@ largest entry), and about 4% of the BF16 outputs differ from the shared kernels'
 can change. Other verify calls (a BF16 state, more drafts) run the shared kernels. The kernel compiles on its
 first call per operand layout, in the engine's warmup.
 
+On GB300, generation-only verify steps of at most 9 requests (one CTA per SM) run the kernel in its gated form
+(`ops/ssm/kda_mtp_decode.py`, `kda_mtp_decode_gated`): it computes the forget-gate and output-gate logits from
+the one-GEMM projection's `[f_a; g_a]` columns itself (bf16 tensor-core MMAs over K in order, fp32
+accumulation rounded once: the bits of the batched GEMM it replaces), launches as a programmatic dependent of
+the input projection and reads the state, the replay caches and the weights before its grid-dependency wait.
+The gated kernel releases `o_proj` after its precompute, so `o_proj` streams its weights into shared memory
+while the verify runs. Outputs, states and caches are those of
+the unfused layer bit for bit.
+
 ## Sparse MLA decode selection
 
 Generation rows (decode, verify windows and the MTP draft passes) select their top-2048 positions on
