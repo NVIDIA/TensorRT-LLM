@@ -2245,7 +2245,7 @@ class TestQwen3ToolParser(BaseToolParserTestClass):
                 "<tool_call>\n"
                 '{"name": "get_weather", "arguments": {"location": "LA"}}\n'
                 "</tool_call>",
-                "\n",
+                "",
                 [("get_weather", {
                     "location": "LA"
                 })],
@@ -2257,7 +2257,7 @@ class TestQwen3ToolParser(BaseToolParserTestClass):
                 "<tool_call>\n"
                 '{"name": "get_weather", "arguments": {"location": "LA"}}\n'
                 "</tool_call>",
-                "\n",
+                "",
                 [("get_weather", {
                     "location": "LA"
                 })],
@@ -2269,7 +2269,7 @@ class TestQwen3ToolParser(BaseToolParserTestClass):
                 "<tool_call>\n"
                 '{"name": "get_weather", "arguments": {"location": "LA"}}\n'
                 "</tool_call>",
-                "\n",
+                "",
                 [("get_weather", {
                     "location": "LA"
                 })],
@@ -2281,7 +2281,7 @@ class TestQwen3ToolParser(BaseToolParserTestClass):
                 "<tool_call>\n"
                 '{"name": "get_weather", "arguments": {"location": "LA"}}\n'
                 "</tool_call>",
-                "\n",
+                "",
                 [("get_weather", {
                     "location": "LA"
                 })],
@@ -2293,7 +2293,7 @@ class TestQwen3ToolParser(BaseToolParserTestClass):
                 "<tool_call>\n"
                 '{"name": "get_weather", "arguments": {"location": "LA"}}\n'
                 "</tool_call>",
-                "\n",
+                "",
                 [("get_weather", {
                     "location": "LA"
                 })],
@@ -2305,7 +2305,7 @@ class TestQwen3ToolParser(BaseToolParserTestClass):
                 "<tool_call>\n"
                 '{"name": "get_weather", "arguments": {"location": "LA"}}\n'
                 "</tool_call>",
-                "\n",
+                "",
                 [("get_weather", {
                     "location": "LA"
                 })],
@@ -2315,7 +2315,15 @@ class TestQwen3ToolParser(BaseToolParserTestClass):
                 '{"name": false}\n'
                 "</tool_call>\n"
                 "Notes.",
-                "\nNotes.",
+                "",
+                [],
+            ),
+            (
+                "HEAD </to<tool_call>\n"
+                "{}\n"
+                "</tool_call>\n"
+                "Here you go.",
+                "HEAD </to",
                 [],
             ),
             (
@@ -2360,14 +2368,18 @@ class TestQwen3ToolParser(BaseToolParserTestClass):
             "closed_multiline_array_then_valid",
             "closed_empty_object_then_valid",
             "closed_falsy_name_then_prose",
+            "prefix_partial_closer_before_closed_empty_object_then_prose",
             "valid_call_then_closed_empty_object_then_prose",
             "valid_call_then_closed_empty_object_then_valid",
         ],
     )
     def test_streaming_skips_closed_rejected_wrapped_frames(
-            self, sample_tools, text, expected_content, expected_calls):
-        """Closed non-object or invalid-name wrapped frames are skipped without blocking later calls."""
+            self, sample_tools, parser, text, expected_content, expected_calls):
+        """Closed non-object or invalid-name wrapped frames are skipped without leaking post-opener prose or blocking later calls."""
         from unittest.mock import patch
+
+        assert parser.detect_and_parse(
+            text, sample_tools).normal_text == expected_content
 
         closer_ends = []
         pos = 0

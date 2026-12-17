@@ -58,6 +58,7 @@ class Qwen3ToolParser(BaseToolParser):
         self.eot_token = "\n</tool_call>"  # nosec B105
         self.tool_call_separator = "\n"
         self._normal_text_buffer = ""  # Buffer for handling partial end tokens
+        self._calls_started = False
         # Bare-JSON streaming fallback state (see NVBug 6240584).
         self._bare_json_buffer = ""
         self._stream_mode = self._STREAM_MODE_UNDECIDED
@@ -524,9 +525,15 @@ class Qwen3ToolParser(BaseToolParser):
 
         Handle two shapes:
         - Wrapped: `<tool_call>\n{...}\n</tool_call>` delegates to the base
-          streaming loop and scrubs partial end tokens. Streaming skips closed
-          non-object or invalid-name frames, while syntactically malformed
-          frames stay unskipped (unlike `detect_and_parse`).
+          streaming loop and scrubs partial end tokens. Streaming suppresses
+          text after the first `<tool_call>\n` opener (matching
+          `detect_and_parse`) and skips closed non-object or invalid-name
+          frames, while syntactically malformed frames stay unskipped (unlike
+          `detect_and_parse`). When a frame's final `name` differs from the
+          name already returned, or its final `arguments` JSON does not start
+          with the arguments already returned, the call ends without the rest
+          of its arguments and advances to later frames; earlier deltas are not
+          retracted.
         - Bare JSON: strict leading JSON tool calls emit when the value closes,
           if no `<tool_call>\n` has arrived in the undecided buffer; once
           emitted, the parser stays in `bare_json` mode and drops later
@@ -553,7 +560,12 @@ class Qwen3ToolParser(BaseToolParser):
     def _wrapped_streaming(self, new_text: str,
                            tools: List[Tool]) -> StreamingParseResult:
         """Wrapped-form streaming: base implementation + partial-end-token scrubbing."""
+        calls_started = self._calls_started
+        self._calls_started = (calls_started
+                               or self.bot_token in self._buffer + new_text)
         result = super().parse_streaming_increment(new_text, tools)
+        if calls_started:
+            result.normal_text = ""
 
         # Handle partial end tokens that are streamed character by character.
         if result.normal_text:
@@ -581,6 +593,10 @@ class Qwen3ToolParser(BaseToolParser):
                     # No partial match, return all buffered text
                     result.normal_text = self._normal_text_buffer
                     self._normal_text_buffer = ""
+
+        if self._calls_started and not calls_started:
+            result.normal_text += self._normal_text_buffer
+            self._normal_text_buffer = ""
 
         return result
 
