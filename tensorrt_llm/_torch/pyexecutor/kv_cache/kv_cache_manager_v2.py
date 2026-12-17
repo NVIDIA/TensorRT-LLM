@@ -11634,6 +11634,8 @@ class KVCacheManagerV2(BaseResourceManager):
                 kv_cache.close()
             finally:
                 self.impl.clear_stats_excluded(request_id)
+        if self._cache_levels_runtime is not None:
+            self._cache_levels_runtime.wake_retries()
         return True
 
     def free_resources(self, request: LlmRequest, pin_on_release: bool = False):

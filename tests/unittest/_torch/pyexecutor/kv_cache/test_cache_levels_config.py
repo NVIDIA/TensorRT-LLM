@@ -308,8 +308,10 @@ def _fake_reuse_manager(stats, page_levels, pools_fn=lambda _level: [0]):
         num_committed_tokens=len(page_levels) * 32,
         get_page_info=lambda _g: {
             "level": np.array(page_levels, dtype=np.int8),
+            "slot": np.arange(len(page_levels), dtype=np.int32),
+            "num_lockers": np.zeros(len(page_levels), dtype=np.uint16),
+            "committed": np.ones(len(page_levels), dtype=bool),
             "restore_level": np.array(restore, dtype=np.int8),
-            "queued": np.array([lv == 1 for lv in page_levels], dtype=bool),
         },
     )
     return SimpleNamespace(impl=native, tokens_per_block=32, _encoded_gpu_level=1), kv_cache
@@ -493,8 +495,9 @@ def test_chunked_window_rule_rejects_delayed_commit_policies(monkeypatch):
         assert runtime.chunked_window_rule(mgr) is expected
 
 
-def test_reuse_fit_cut_does_not_double_count_locked_resident_low_pages(monkeypatch):
-    """T11: resident non-evictable (queued=False) gpu.lo pages must not be subtracted from free+evictable."""
+def test_reuse_fit_cut_uses_public_num_lockers_for_evictable_vs_locked_low_pages(monkeypatch):
+    """M1 + T11: using only public 5-key get_page_info, unlocked (evictable) resident gpu.lo pages
+    consume avail1 while locked (num_lockers>0) resident gpu.lo pages do not."""
     from types import SimpleNamespace
 
     import numpy as np
@@ -503,25 +506,83 @@ def test_reuse_fit_cut_does_not_double_count_locked_resident_low_pages(monkeypat
 
     monkeypatch.setattr(reuse, "has_explicit_levels", lambda _native: True)
     monkeypatch.setattr(reuse, "read_in_place_layer_groups", lambda _native: [0])
-    # free=3, evictable=0, 2 locked resident gpu.lo pages (queued=False), 2 incoming host.lo pages -> fits cleanly!
-    stats = {
+
+    # T11: free=3, evictable=0, 2 locked resident gpu.lo pages (num_lockers=1), 2 incoming host.lo pages -> fits!
+    stats_locked = {
         0: [SimpleNamespace(total=20, free=20, evictable=0)],
         1: [SimpleNamespace(total=10, free=3, evictable=0)],
     }
-    native = SimpleNamespace(
-        get_storage_statistics=lambda lv: stats[int(lv)],
+    native_locked = SimpleNamespace(
+        get_storage_statistics=lambda lv: stats_locked[int(lv)],
         get_life_cycle_pool_group_indices=lambda _lv: [0],
     )
-    kv_cache = SimpleNamespace(
+    kc_locked = SimpleNamespace(
         num_committed_tokens=128,
         get_page_info=lambda _g: {
-            "level": np.array([1, 1, 2, 2], dtype=np.int32),
-            "restore_level": np.array([1, 1, 1, 1], dtype=np.int32),
-            "queued": np.array([False, False, False, False], dtype=bool),
+            "level": np.array([1, 1, 2, 2], dtype=np.int8),
+            "slot": np.array([0, 1, 0, 1], dtype=np.int32),
+            "num_lockers": np.array([1, 1, 0, 0], dtype=np.uint16),
+            "committed": np.array([True, True, True, True], dtype=bool),
+            "restore_level": np.array([1, 1, 1, 1], dtype=np.int8),
         },
     )
-    mgr = SimpleNamespace(impl=native, _encoded_gpu_level=1, tokens_per_block=32)
-    assert reuse.reuse_fit_cut(mgr, kv_cache, prompt_tokens=160) is None
+    mgr_locked = SimpleNamespace(impl=native_locked, _encoded_gpu_level=1, tokens_per_block=32)
+    assert reuse.reuse_fit_cut(mgr_locked, kc_locked, prompt_tokens=160) is None
+
+    # M1: free=0, evictable=2, 2 unlocked/evictable resident gpu.lo pages (num_lockers=0), 2 incoming -> cut at 64!
+    stats_evict = {
+        0: [SimpleNamespace(total=20, free=20, evictable=0)],
+        1: [SimpleNamespace(total=10, free=0, evictable=2)],
+    }
+    native_evict = SimpleNamespace(
+        get_storage_statistics=lambda lv: stats_evict[int(lv)],
+        get_life_cycle_pool_group_indices=lambda _lv: [0],
+    )
+    kc_evict = SimpleNamespace(
+        num_committed_tokens=128,
+        get_page_info=lambda _g: {
+            "level": np.array([1, 1, 2, 2], dtype=np.int8),
+            "slot": np.array([0, 1, 0, 1], dtype=np.int32),
+            "num_lockers": np.array([0, 0, 0, 0], dtype=np.uint16),
+            "committed": np.array([True, True, True, True], dtype=bool),
+            "restore_level": np.array([1, 1, 1, 1], dtype=np.int8),
+        },
+    )
+    mgr_evict = SimpleNamespace(impl=native_evict, _encoded_gpu_level=1, tokens_per_block=32)
+    assert reuse.reuse_fit_cut(mgr_evict, kc_evict, prompt_tokens=257) == 64
+
+
+def test_strict_mixed_route_does_not_enable_pressure_eviction_into_gpu_lo():
+    """M2: under strict reuse (or first_n=0) with host_low_precision_fraction=1.0, gpu.hi keeps transfer=[gpu.lo]
+    but must not evict protected suspended pages into gpu.lo under memory pressure."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels import plan
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import GpuCacheTierConfig, HostCacheTierConfig
+
+    base_tiers = [GpuCacheTierConfig(quota=100 << 20), HostCacheTierConfig(quota=100 << 20)]
+    shares = SimpleNamespace(
+        gpu_low_precision_fraction=0.5,
+        host_low_precision_fraction=1.0,
+        disk_low_precision_fraction=None,
+    )
+    for reuse_mode, window, expect_evict in [
+        ("default", (64, 64), [1]),
+        ("strict", (64, 64), []),
+        ("default", (0, 64), []),
+    ]:
+        choice = plan.LevelChoice(
+            plan.MIXED_DTYPE, True, "fp8rope", "mixed_nvfp4_fp8", window=window
+        )
+        mgr = SimpleNamespace(
+            _cache_levels_kv_cache_config=SimpleNamespace(
+                cache_levels=shares, mixed_precision_reuse=reuse_mode
+            ),
+            tokens_per_block=32,
+        )
+        built_tiers = plan.build_cache_tiers(mgr, choice, base_tiers)
+        assert built_tiers[0].transfer == [1]
+        assert built_tiers[0].evict == expect_evict
 
 
 def test_self_suspend_of_already_suspended_gen_request_does_not_count_as_eviction_progress():

@@ -311,13 +311,15 @@ class CacheLevelsRuntime:
         ):
             self._move_window([request])
 
+    def wake_retries(self) -> None:
+        if self._retry:
+            self._retry = {rid: (self.window_steps, 2) for rid in self._retry}
+
     def forget_request(self, request_id: int) -> None:
         req_id = int(request_id)
         self._covered_end.pop(req_id, None)
         self._retry.pop(req_id, None)
-        # Wake waiting owners immediately once a peer releases shared locks or gpu.lo slots.
-        if self._retry:
-            self._retry = {rid: (self.window_steps, 2) for rid in self._retry}
+        self.wake_retries()
         if self.method is not None and hasattr(self.method, "forget_request"):
             self.method.forget_request(req_id)
 
@@ -329,6 +331,7 @@ class CacheLevelsRuntime:
             self.method.on_request_resumed(req_id)
 
     def on_request_suspended(self, request: object) -> None:
+        self.wake_retries()
         if self.method is not None and hasattr(self.method, "on_request_suspended"):
             self.method.on_request_suspended(request)
 

@@ -341,6 +341,7 @@ def _populate_routes(
     choice: LevelChoice,
     has_window: bool,
     extra_restore_to_0: Sequence[int] = (),
+    strict_mixed: bool = False,
 ) -> list:
     n = len(tiers)
     keys = [_tier_key(t.tier) for t in tiers]
@@ -371,7 +372,11 @@ def _populate_routes(
     if choice.feature == MIXED_DTYPE:
         if gpu_lo is not None:
             tiers[0].transfer = [gpu_lo]
-            if any(is_encoded[i] and keys[i] != "gpu" for i in range(1, n)) and not high_below:
+            if (
+                not strict_mixed
+                and any(is_encoded[i] and keys[i] != "gpu" for i in range(1, n))
+                and not high_below
+            ):
                 tiers[0].evict = [gpu_lo]
     elif choice.gpu_lo:
         tiers[0].evict = [i for i in (gpu_lo, host_hi) if i is not None]
@@ -410,7 +415,14 @@ def build_cache_tiers(
     manager._cache_levels_shares = shares
     manager._cache_levels_hot_window_blocks = hot_window_blocks
     tiers = _split_tier_configs(cache_tiers, shares, choice, hot_window_blocks)
-    return _populate_routes(tiers, choice, bool(getattr(method, "has_window", False)))
+    kv_cfg = getattr(manager, "_cache_levels_kv_cache_config", None)
+    strict_mixed = choice.feature == MIXED_DTYPE and (
+        getattr(kv_cfg, "mixed_precision_reuse", "default") == "strict"
+        or (choice.window is not None and int(choice.window[0]) == 0)
+    )
+    return _populate_routes(
+        tiers, choice, bool(getattr(method, "has_window", False)), strict_mixed=strict_mixed
+    )
 
 
 def native_levels(native: object) -> list:

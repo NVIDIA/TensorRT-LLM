@@ -92,17 +92,16 @@ def reuse_fit_cut(
         incoming = [0] * blocks
         for g in groups:
             info = kv_cache.get_page_info(g)
-            queued = info.get("queued")
-            queued_list = queued[:blocks].tolist() if queued is not None else [False] * blocks
-            for block_idx, (level, restore_level, is_queued) in enumerate(
+            lockers = info["num_lockers"][:blocks].tolist()
+            for block_idx, (level, restore_level, num_lockers) in enumerate(
                 zip(
                     info["level"][:blocks].tolist(),
                     info["restore_level"][:blocks].tolist(),
-                    queued_list,
+                    lockers,
                 )
             ):
                 if level == enc_level:
-                    if is_queued:
+                    if int(num_lockers) == 0:
                         in_level1 += 1
                 elif level > 0 and restore_level == enc_level:
                     incoming[block_idx] += 1
