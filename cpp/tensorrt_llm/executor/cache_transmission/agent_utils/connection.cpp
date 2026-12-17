@@ -634,54 +634,21 @@ AgentConnection const* AgentConnectionManager::recvConnectionAndRequestInfo(
                         requestInfo = requestAndBufferInfo.mRequestInfo;
                         auto const& peerCacheState = requestInfo.getTransState().getCacheState().value();
                         auto const peerSelfIdx = requestInfo.getTransState().getCommState()->getSelfIdx();
+                        std::optional<std::pair<size_t, size_t>> kvOffsetRatio;
+                        std::optional<std::pair<size_t, size_t>> indexerOffsetRatio;
+                        std::optional<std::pair<size_t, size_t>> rnnOffsetRatio;
+                        std::vector<std::pair<size_t, size_t>> offsetRatios;
+                        offsetRatios.reserve(bufferKindsRef.size());
+
                         for (auto const kind : bufferKindsRef)
                         {
                             switch (static_cast<batch_manager::BufferKind>(kind))
                             {
                             case batch_manager::BufferKind::kKV:
-                                validateConnectionIdx(connectionIdx,
-                                    targetIRanks(mCacheState, peerCacheState, peerSelfIdx), "KV", remoteAgentName);
-                                break;
-                            case batch_manager::BufferKind::kKV_INDEXER:
-                                validateConnectionIdx(connectionIdx,
-                                    targetIRanksForIndexerKCache(mCacheState, peerCacheState, peerSelfIdx), "IndexerK",
-                                    remoteAgentName);
-                                break;
-                            case batch_manager::BufferKind::kRNN:
-                                validateConnectionIdx(connectionIdx,
-                                    targetIRanksForRnn(mCacheState, peerCacheState, peerSelfIdx), "RNN",
-                                    remoteAgentName);
-                                break;
-                            }
-                        }
-                        TLLM_LOG_DEBUG(" recv Address:%s", address.c_str());
-                        connectAttempted = true;
-                        connection = connect(remoteAgentName, address, metadataOpt, true);
-                        TLLM_CHECK_WITH_INFO(
-                            m_Agent->checkRemoteDescs(remoteAgentName, MemoryDescs{MemoryType::kVRAM, bufferDescsRef}),
-                            "AgentConnectionManager received unregistered destination descriptors from agent '%s'",
-                            remoteAgentName.c_str());
-                        auto bufferDescs = std::move(requestAndBufferInfo.mBufferDescs);
-                        auto bufferKinds = std::move(requestAndBufferInfo.mBufferKinds);
-
-                        std::optional<std::pair<size_t, size_t>> kvOffsetRatio;
-                        std::optional<std::pair<size_t, size_t>> indexerOffsetRatio;
-                        std::optional<std::pair<size_t, size_t>> rnnOffsetRatio;
-                        std::vector<std::pair<size_t, size_t>> offsetRatios;
-                        offsetRatios.reserve(bufferDescs.size());
-
-                        for (size_t bi = 0; bi < bufferDescs.size(); bi++)
-                        {
-                            auto kind = static_cast<batch_manager::BufferKind>(bufferKinds[bi]);
-                            switch (kind)
-                            {
-                            case batch_manager::BufferKind::kKV:
                             {
                                 if (!kvOffsetRatio)
                                 {
-                                    auto kvTargetInfo
-                                        = targetIRanks(mCacheState, requestInfo.getTransState().getCacheState().value(),
-                                            requestInfo.getTransState().getCommState()->getSelfIdx());
+                                    auto kvTargetInfo = targetIRanks(mCacheState, peerCacheState, peerSelfIdx);
                                     validateConnectionIdx(connectionIdx, kvTargetInfo, "KV", remoteAgentName);
                                     kvOffsetRatio = computeSendOffsetRatio(kvTargetInfo, connectionIdx);
                                 }
@@ -697,9 +664,8 @@ AgentConnection const* AgentConnectionManager::recvConnectionAndRequestInfo(
                                     // slices its recv buffer at indexer-layer prefix offsets, so the
                                     // write offset must use the indexer layer counts (identical to
                                     // the attention counts for dense models).
-                                    auto indexerTargetInfo = targetIRanksForIndexerKCache(mCacheState,
-                                        requestInfo.getTransState().getCacheState().value(),
-                                        requestInfo.getTransState().getCommState()->getSelfIdx());
+                                    auto indexerTargetInfo
+                                        = targetIRanksForIndexerKCache(mCacheState, peerCacheState, peerSelfIdx);
                                     validateConnectionIdx(
                                         connectionIdx, indexerTargetInfo, "IndexerK", remoteAgentName);
                                     indexerOffsetRatio = computeSendOffsetRatio(indexerTargetInfo, connectionIdx);
@@ -711,23 +677,25 @@ AgentConnection const* AgentConnectionManager::recvConnectionAndRequestInfo(
                             {
                                 if (!rnnOffsetRatio)
                                 {
-                                    auto rnnTargetInfo = targetIRanksForRnn(mCacheState,
-                                        requestInfo.getTransState().getCacheState().value(),
-                                        requestInfo.getTransState().getCommState()->getSelfIdx());
+                                    auto rnnTargetInfo = targetIRanksForRnn(mCacheState, peerCacheState, peerSelfIdx);
                                     validateConnectionIdx(connectionIdx, rnnTargetInfo, "RNN", remoteAgentName);
-                                    size_t rnnOffsetLayer = 0;
-                                    for (int ri = 0; ri < connectionIdx; ri++)
-                                    {
-                                        rnnOffsetLayer += rnnTargetInfo.getPeerPPDomainLayerNum(ri);
-                                    }
-                                    size_t rnnSendLayer = rnnTargetInfo.getPeerPPDomainLayerNum(connectionIdx);
-                                    rnnOffsetRatio = std::make_pair(rnnOffsetLayer, rnnSendLayer);
+                                    rnnOffsetRatio = computeSendOffsetRatio(rnnTargetInfo, connectionIdx);
                                 }
                                 offsetRatios.push_back(*rnnOffsetRatio);
                                 break;
                             }
                             }
                         }
+
+                        TLLM_LOG_DEBUG(" recv Address:%s", address.c_str());
+                        connectAttempted = true;
+                        connection = connect(remoteAgentName, address, metadataOpt, true);
+                        TLLM_CHECK_WITH_INFO(
+                            m_Agent->checkRemoteDescs(remoteAgentName, MemoryDescs{MemoryType::kVRAM, bufferDescsRef}),
+                            "AgentConnectionManager received unregistered destination descriptors from agent '%s'",
+                            remoteAgentName.c_str());
+                        auto bufferDescs = std::move(requestAndBufferInfo.mBufferDescs);
+                        auto bufferKinds = std::move(requestAndBufferInfo.mBufferKinds);
                         connection->setSenderState(
                             std::move(bufferDescs), connectionIdx, std::move(offsetRatios), std::move(bufferKinds));
                     }
