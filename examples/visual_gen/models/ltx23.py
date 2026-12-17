@@ -20,6 +20,10 @@ Usage:
     python ltx23.py --visual_gen_args ../configs/ltx23-t2v-bf16-1gpu.yaml
     # Optional: override the default HuggingFace model with a local checkpoint.
     python ltx23.py --model /path/to/ltx-2.3-22b-dev.safetensors
+    # Two-stage generation with local auxiliary weights:
+    python ltx23.py --visual_gen_args ../configs/ltx23-t2v-two-stage-fp8-1gpu.yaml \
+        --spatial_upsampler_path /path/to/ltx-2.3-spatial-upscaler-x2-1.1.safetensors \
+        --distilled_lora_path /path/to/ltx-2.3-22b-distilled-lora-384-1.1.safetensors
 """
 
 import argparse
@@ -56,6 +60,14 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--spatial_upsampler_path",
+        help="Two-stage spatial upsampler path. Overrides pipeline_config.spatial_upsampler_path.",
+    )
+    parser.add_argument(
+        "--distilled_lora_path",
+        help="Two-stage distilled LoRA path. Overrides pipeline_config.distilled_lora_path.",
+    )
+    parser.add_argument(
         "--output_path",
         type=str,
         default="ltx23_t2v_output.mp4",
@@ -64,12 +76,13 @@ def main() -> None:
     args = parser.parse_args()
 
     extra_args = VisualGenArgs.from_yaml(args.visual_gen_args)
-    text_encoder_path = args.text_encoder_path
-    if text_encoder_path is not None:
-        extra_args.pipeline_config = {
-            **extra_args.pipeline_config,
-            "text_encoder_path": text_encoder_path,
-        }
+    for key, path in (
+        ("text_encoder_path", args.text_encoder_path),
+        ("spatial_upsampler_path", args.spatial_upsampler_path),
+        ("distilled_lora_path", args.distilled_lora_path),
+    ):
+        if path is not None:
+            extra_args.pipeline_config[key] = path
     extra_args.compilation_config.resolutions = [(512, 768)]
     extra_args.compilation_config.num_frames = [49]
     visual_gen = VisualGen(model=args.model, args=extra_args)

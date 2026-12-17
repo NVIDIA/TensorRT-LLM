@@ -211,7 +211,8 @@ def _generate_ltx23_av(rank, world_size, *, video_out_path, audio_out_path, conf
 
     video = audio = audio_rate = None
     two_stage = config_name.startswith("two-stage-")
-    config_name = config_name.removeprefix("two-stage-")
+    if config_name.startswith("two-stage-bf16-"):
+        config_name = config_name.removeprefix("two-stage-")
     with (
         _lpips_deterministic_algorithms(),
         patch.dict(
@@ -238,6 +239,8 @@ def _generate_ltx23_av(rank, world_size, *, video_out_path, audio_out_path, conf
                 ("spatial_upsampler_path", "spatial_upsampler"),
                 ("distilled_lora_path", "distilled_lora"),
             ):
+                if key in args.pipeline_config:
+                    assert args.pipeline_config[key] == reference[asset]
                 path = os.path.join(os.path.dirname(model_path), reference[asset])
                 _require_exists(path, f"LTX-2.3 two-stage {asset}")
                 args.pipeline_config[key] = path
