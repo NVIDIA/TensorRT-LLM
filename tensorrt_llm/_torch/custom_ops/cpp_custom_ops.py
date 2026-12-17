@@ -553,17 +553,35 @@ def _register_fake():
           heads: int,
           sleep_ns: int = 128,
           gathered: Optional[torch.Tensor] = None,
-          max_count: int = 0) -> None:
+          max_count: int = 0,
+          cuda_rlx: bool = False) -> None:
         return None
 
     @torch.library.register_fake("trtllm::engram_adp_owner_push")
-    def _(weight: torch.Tensor, scale: torch.Tensor, offsets: torch.Tensor,
-          counts: torch.Tensor, state: torch.Tensor, ticket: torch.Tensor,
-          peers: torch.Tensor, rows_byte_base: int, flags_byte_base: int,
-          max_count: int, num_rows: int, grid: int, rank: int, nranks: int,
-          layer: int, num_layers: int, capacity: int, heads: int,
-          local_heads: int, head_start: int, dim: int, rpt: int,
-          mxfp4: bool) -> None:
+    def _(weight: torch.Tensor,
+          scale: torch.Tensor,
+          offsets: torch.Tensor,
+          counts: torch.Tensor,
+          state: torch.Tensor,
+          ticket: torch.Tensor,
+          peers: torch.Tensor,
+          rows_byte_base: int,
+          flags_byte_base: int,
+          max_count: int,
+          num_rows: int,
+          grid: int,
+          rank: int,
+          nranks: int,
+          layer: int,
+          num_layers: int,
+          capacity: int,
+          heads: int,
+          local_heads: int,
+          head_start: int,
+          dim: int,
+          rpt: int,
+          mxfp4: bool,
+          cuda_rlx: bool = False) -> None:
         return None
 
     @torch.library.register_fake("trtllm::engram_adp_receive_wait")
@@ -575,7 +593,8 @@ def _register_fake():
           cols: int,
           rank: int,
           nranks: int,
-          sleep_ns: int = 64) -> torch.Tensor:
+          sleep_ns: int = 64,
+          cuda_rlx: bool = False) -> torch.Tensor:
         return state.new_empty((local_count, cols), dtype=torch.bfloat16)
 
     @torch.library.register_fake("trtllm::engram_fused_gate_collapse_norm")

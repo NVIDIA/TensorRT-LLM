@@ -114,6 +114,7 @@ def _hash_provider(num_heads: int) -> EngramHashProvider:
     provider._cached_hash_stacks = {}
     provider._multiplier_stack = None
     provider._moduli_stack = (provider._moduli_keys[0],)
+    provider._use_ring_history = False
     provider._history = None
     provider._history_row_of = {}
     provider._history_free_rows = []
@@ -1685,3 +1686,59 @@ def test_ep2_engram_p2p_and_adp_v256() -> None:
         skip_reasons = [r for r in executor.map(_run_ep2_p2p_and_adp_v256_rank, range(2)) if r]
         if skip_reasons:
             pytest.skip(skip_reasons[0])
+
+
+@torch.inference_mode()
+def _run_engram_posted_flags() -> None:
+    from tensorrt_llm._torch.distributed.peer_buffers import PeerBuffers, PeerTransport
+    from tensorrt_llm._torch.modules.engram.engram import ShardedFp8MultiHeadEmbedding
+
+    rank = tensorrt_llm.mpi_rank()
+    torch.cuda.set_device(rank)
+    mapping = Mapping(world_size=2, rank=rank, tp_size=2, gpus_per_node=2, enable_attention_dp=True)
+    heads = 6
+    checkpoint = _exchange_checkpoint(heads, mxfp4=True)
+    with torch.device("cuda"):
+        table = ShardedFp8MultiHeadEmbedding(
+            _buckets(heads), _HEAD_DIM, tp_size=2, tp_rank=rank, mxfp4=True
+        )
+    table.load_weights([checkpoint])
+    for capacity in (256, 257):
+        size = adp_exchange.EngramAdpExchange.buffer_bytes(2, capacity, heads, _HEAD_DIM, 2)
+        buffers = PeerBuffers.create(mapping, size, transport=PeerTransport.MNNVL)
+        assert buffers is not None
+        exchange = adp_exchange.EngramAdpExchange(
+            rank, 2, buffers.peer_ptrs, capacity, heads, _HEAD_DIM, 2, keepalive=buffers
+        )
+        assert exchange._use_sm103_cuda and exchange._cuda_rlx == (capacity == 256)
+        exchange._state[0] = -2  # The next epoch wraps from 0xFFFFFFFE to 1.
+        for step, counts in enumerate(([capacity, 3], [0, 7], [11, 13])):
+            indices = [_indices(rank + 7 * step + layer, counts[rank], heads) for layer in range(2)]
+            round_ = exchange.exchange_hashes(indices, counts)
+            for layer in range(2):
+                exchange.push(round_, layer, table)
+            received = [exchange.receive(round_, layer) for layer in range(2)]
+            assert round_.counts.tolist() == counts
+            for layer, rows in enumerate(received):
+                for peer, count in enumerate(counts):
+                    expected = _indices(peer + 7 * step + layer, count, heads)
+                    assert torch.equal(round_.gathered[peer, layer, :count], expected)
+                reference = _dense_lookup(indices[layer], heads, checkpoint)
+                assert torch.equal(rows.view(torch.int16), reference.view(torch.int16))
+        assert exchange._state[0].item() == 3
+        torch.cuda.synchronize()
+        MPI.COMM_WORLD.Barrier()
+
+
+@pytest.mark.parametrize("parallel_moe_executor", [pytest.param(2, id="world2")], indirect=True)
+def test_engram_posted_flags(parallel_moe_executor: tuple[MPIPoolExecutor, int] | None) -> None:
+    """Check SM103 MNNVL hash and BF16 payloads on both sides of the capacity limit."""
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("Requires SM103")
+    if parallel_moe_executor is None:
+        _run_engram_posted_flags()
+        return
+    executor, world_size = parallel_moe_executor
+    results = [executor.submit(_run_engram_posted_flags) for _ in range(world_size)]
+    for result in results:
+        result.result()

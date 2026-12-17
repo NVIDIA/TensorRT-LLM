@@ -17,15 +17,43 @@ except ImportError:
 Int32, Int64, Uint8 = cutlass.Int32, cutlass.Int64, cutlass.Uint8
 
 
+@cute.jit
+def _load_history(history: cute.Tensor, row: Int64, position: Int64, dead: Int64) -> Int64:
+    columns = Int64(history.shape[1])
+    value = dead
+    if cutlass.const_expr(history.element_type == Int64):
+        if position >= 0:
+            cell = history[row, position & (columns - Int64(1))]
+            if (cell >> Int64(32)) == position:
+                value = Int64(Int32(cell))
+    else:
+        if (position >= 0) & (position < columns):
+            value = Int64(history[row, position])
+    return value
+
+
+@cute.jit
+def _store_history(history: cute.Tensor, row: Int64, position: Int64, compressed: Int64) -> None:
+    columns = Int64(history.shape[1])
+    if cutlass.const_expr(history.element_type == Int64):
+        if position >= 0:
+            cell = (position << Int64(32)) | (compressed & Int64(0xFFFFFFFF))
+            history[row, position & (columns - Int64(1))] = cell
+    else:
+        target = position
+        if target < 0:
+            target = target + columns
+        if (target >= 0) & (target < columns):
+            history[row, target] = Int32(compressed)
+
+
 class EngramDecodeHashKernel:
     """Hash each token's n-grams against ``history[row, position - offset]``.
 
-    Grid ``y`` selects the n-gram order, so every head's modulus is a
-    compile-time constant. Without ``read_current_history`` the token's own
-    compressed id comes from the lookup table (and order 0 writes it to
-    history with PyTorch's negative-index semantics); with it, the caller has
-    already scattered the step's tokens and the kernel reads them back. Output
-    rows past ``num_tokens`` are zero.
+    Grid ``y`` selects the n-gram order, so each head has a constant modulus.
+    With ``read_current_history``, the kernel reads the IDs that the caller scattered.
+    Otherwise, the kernel looks up each ID and order zero can write it to history.
+    Output rows past ``num_tokens`` are zero.
     """
 
     num_threads = 32
@@ -92,16 +120,11 @@ class EngramDecodeHashKernel:
         token = cta * self.num_threads + tidx
         if token < output.shape[0]:
             if token < num_tokens:
-                columns = Int64(history.shape[1])
                 position = Int64(positions[token])
                 row = Int64(rows[token])
                 compressed = Int64(self.dead)
                 if cutlass.const_expr(self.read_current_history):
-                    if position < columns:
-                        current = position
-                        if current < 0:
-                            current = Int64(0)
-                        compressed = Int64(history[row, current])
+                    compressed = _load_history(history, row, position, Int64(self.dead))
                 else:
                     raw = Int64(input_ids[token])
                     if raw < 0:
@@ -115,11 +138,8 @@ class EngramDecodeHashKernel:
                     # History stores int32, so hash the truncated value.
                     compressed = Int64(Int32(compressed))
                 if cutlass.const_expr(self.write_history):
-                    if (order == 0) & (position >= -columns) & (position < columns):
-                        target = position
-                        if target < 0:
-                            target = target + columns
-                        history[row, target] = Int32(compressed)
+                    if order == 0:
+                        _store_history(history, row, position, compressed)
 
                 blocked = (position < 0) | (compressed == self.dead)
                 source = compressed
@@ -129,9 +149,7 @@ class EngramDecodeHashKernel:
                 for offset in cutlass.range_constexpr(1, self.max_ngram):
                     if order >= offset - 1:
                         previous = position - offset
-                        source = Int64(self.dead)
-                        if (previous >= 0) & (previous < columns):
-                            source = Int64(history[row, previous])
+                        source = _load_history(history, row, previous, Int64(self.dead))
                         blocked = blocked | (previous < 0) | (source == self.dead)
                         if blocked:
                             source = Int64(self.pad_id)
@@ -213,7 +231,6 @@ class EngramDecodeRefreshKernel:
         num_tokens: Int32,
     ):
         tidx, _, _ = cute.arch.thread_idx()
-        columns = Int64(history.shape[1])
         for token in cutlass.range(tidx, num_tokens, self.num_threads, unroll=1):
             raw = Int64(input_ids[token])
             if raw < 0:
@@ -224,22 +241,13 @@ class EngramDecodeRefreshKernel:
             if cutlass.const_expr(self.has_mask):
                 if Uint8(token_mask[token]) == 0:
                     compressed = Int64(self.dead)
-            target = Int64(positions[token])
-            if target < 0:
-                target = target + columns
-            if (target >= 0) & (target < columns):
-                history[Int64(rows[token]), target] = Int32(compressed)
+            _store_history(history, Int64(rows[token]), Int64(positions[token]), compressed)
         cute.arch.sync_threads()
         for token in cutlass.range(tidx, outputs.shape[1], self.num_threads, unroll=1):
             if token < num_tokens:
                 position = Int64(positions[token])
                 row = Int64(rows[token])
-                compressed = Int64(self.dead)
-                if position < columns:
-                    current = position
-                    if current < 0:
-                        current = Int64(0)
-                    compressed = Int64(history[row, current])
+                compressed = _load_history(history, row, position, Int64(self.dead))
                 for layer in cutlass.range_constexpr(self.layers):
                     blocked = (position < 0) | (compressed == self.dead)
                     source = compressed
@@ -248,9 +256,7 @@ class EngramDecodeRefreshKernel:
                     mix = source * Int64(multipliers[layer, 0])
                     for offset in cutlass.range_constexpr(1, self.max_ngram):
                         previous = position - offset
-                        source = Int64(self.dead)
-                        if (previous >= 0) & (previous < columns):
-                            source = Int64(history[row, previous])
+                        source = _load_history(history, row, previous, Int64(self.dead))
                         blocked = blocked | (previous < 0) | (source == self.dead)
                         if blocked:
                             source = Int64(self.pad_id)
@@ -267,6 +273,14 @@ class EngramDecodeRefreshKernel:
                         outputs[layer, token, column] = Int64(0)
 
 
+EngramDecodeHashKernel.kernel.set_name_prefix(
+    EngramDecodeHashKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+EngramDecodeRefreshKernel.kernel.set_name_prefix(
+    EngramDecodeRefreshKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 _INDEX_DTYPES = {torch.int32: Int32, torch.int64: Int64}
 
 
@@ -280,6 +294,7 @@ def compile_engram_decode_hash(
     has_mask: bool,
     ids_dtype: torch.dtype,
     positions_dtype: torch.dtype,
+    use_ring_history: bool = False,
 ):
     """Compile one layer's hash; tensors use TVM-FFI calling and the mask is uint8."""
     tokens = cute.sym_int()
@@ -297,7 +312,7 @@ def compile_engram_decode_hash(
     )
     lookup = cute.runtime.make_fake_compact_tensor(Int64, (cute.sym_int(),), stride_order=(0,))
     history = cute.runtime.make_fake_compact_tensor(
-        Int32, (cute.sym_int(), cute.sym_int()), stride_order=(1, 0)
+        Int64 if use_ring_history else Int32, (cute.sym_int(), cute.sym_int()), stride_order=(1, 0)
     )
     multipliers = cute.runtime.make_fake_compact_tensor(
         Int64, (len(moduli) + 1,), stride_order=(0,)
@@ -332,6 +347,7 @@ def compile_engram_decode_refresh(
     has_mask: bool,
     ids_dtype: torch.dtype,
     positions_dtype: torch.dtype,
+    use_ring_history: bool = False,
 ):
     """Compile the one-launch scatter + hashes of ``len(moduli)`` layers (TVM-FFI calling)."""
     tokens = cute.sym_int()
@@ -349,7 +365,7 @@ def compile_engram_decode_refresh(
     )
     lookup = cute.runtime.make_fake_compact_tensor(Int64, (cute.sym_int(),), stride_order=(0,))
     history = cute.runtime.make_fake_compact_tensor(
-        Int32, (cute.sym_int(), cute.sym_int()), stride_order=(1, 0)
+        Int64 if use_ring_history else Int32, (cute.sym_int(), cute.sym_int()), stride_order=(1, 0)
     )
     layers, orders, heads = len(moduli), len(moduli[0]), len(moduli[0][0])
     multipliers = cute.runtime.make_fake_compact_tensor(
