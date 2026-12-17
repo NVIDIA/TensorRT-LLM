@@ -1353,7 +1353,7 @@ class Qwen4ExpHybridCacheManager(
         )
         if kwargs.get("is_draft", False):
             return ring_bytes
-        params, _, _ = _get_local_mamba_cache_layout(
+        params, _, local_attention_layers = _get_local_mamba_cache_layout(
             model_config,
             mapping,
             spec_config=kwargs.get("spec_config"),
@@ -1368,26 +1368,16 @@ class Qwen4ExpHybridCacheManager(
             use_separate_draft_kv_cache=kwargs.get("use_separate_draft_kv_cache", False),
         )
         c1_tail_bytes = 0
-        if qsa_hot_compact_index_enabled():
-            from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
-                resolve_mamba_layer_masks,
-            )
-            from tensorrt_llm._torch.recurrent_state_spec import RecurrentStateSpec
-
-            pretrained_config = getattr(model_config, "pretrained_config", None)
-            if isinstance(params, RecurrentStateSpec):
-                _, full_attn_mask = resolve_mamba_layer_masks(
-                    params,
-                    spec_config=kwargs.get("spec_config"),
-                    is_draft=False,
-                    use_separate_draft_kv_cache=kwargs.get("use_separate_draft_kv_cache", False),
-                )
-            else:
-                _, full_attn_mask = params.get_layer_masks(
-                    is_draft=False,
-                    use_separate_draft_kv_cache=kwargs.get("use_separate_draft_kv_cache", False),
-                )
-            n_tail = sum(full_attn_mask) + int(kwargs.get("use_separate_draft_kv_cache", False))
+        sparse = getattr(model_config, "sparse_attention_config", None)
+        pretrained_config = getattr(model_config, "pretrained_config", None)
+        if (
+            qsa_hot_compact_index_enabled()
+            and getattr(sparse, "algorithm", None) == "qsa"
+            and is_qwen4_exp(pretrained_config)
+        ):
+            # Match _qsa_tail_buffer_configs on this PP rank. The layout
+            # helper already partitions the masks, including speculative layers.
+            n_tail = local_attention_layers + int(kwargs.get("use_separate_draft_kv_cache", False))
             idx_dim = int(getattr(pretrained_config, "indexer_head_dim", 128) or 128)
             c1_tail_bytes = _qsa_c1_tail_bytes_per_slot(n_tail, idx_dim)
         return ring_bytes + ple_bytes + c1_tail_bytes

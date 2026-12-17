@@ -392,6 +392,65 @@ def test_copy_changed_block_offsets_reuses_keys_and_guards_beam_width(monkeypatc
     assert md._precomputed_steady_block_table_keys == ("t0", None)
 
 
+@_CUDA
+def test_row_diff_uva_ring_wrap_and_growth(monkeypatch):
+    """Keep the GPU behind the writer across a wrap and a capacity change."""
+    monkeypatch.setattr(qsa_metadata, "_QSA_COPY_INCR", True)
+    monkeypatch.setattr(qsa_metadata, "prefer_pinned", lambda: True)
+    md = _metadata(QsaRuntimePolicy(steady_decode=True, steady_replay_gap=True), draft=False)
+    md.beam_width = 1
+    md._qsa_attention_pool_id = 0
+    md._qsa_page_index_scale = 1
+    rows, width = 514, 8
+    idx = _pinned(torch.arange(rows, dtype=torch.int32))
+    host = _pinned(
+        torch.arange(1, rows + 1, dtype=torch.int32)
+        .view(1, rows, 1, 1)
+        .expand(1, rows, 2, width)
+        .contiguous()
+    )
+    keys = [(4, 0)] * rows
+    md.kv_cache_manager = SimpleNamespace(
+        can_fuse_block_offsets_copy=lambda dst: True,
+        batch_block_table_key=lambda ids: tuple(keys[: len(ids)]),
+        host_kv_cache_block_offsets=host,
+        index_mapper=SimpleNamespace(get_copy_index=lambda ids, *args: idx[: len(ids)]),
+        index_scales=_pinned(torch.ones(1, dtype=torch.int32)),
+        kv_offset=_pinned(torch.zeros(1, dtype=torch.int32)),
+    )
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        md.kv_cache_block_offsets = torch.full_like(host, -1, device="cuda")
+        md.qsa_block_table = torch.full((rows, width), -1, dtype=torch.int32, device="cuda")
+
+        def step(size: int, changed: range) -> None:
+            md._seq_lens = torch.ones(size, dtype=torch.int32)
+            md.request_ids = list(range(size))
+            md._qsa_prev_req_ids = [tuple(md.request_ids), None]
+            last = (tuple(keys[:size]), None)
+            for row in changed:
+                keys[row] = (4, keys[row][1] + 1)
+            assert md._copy_changed_block_offsets(last) == (True, False)
+
+        # Warm the JIT before delaying this non-default stream. Each row is
+        # written once, so a late read of a recycled slot misses a unique row.
+        step(32, range(1))
+        stream.synchronize()
+        torch.cuda._sleep(50_000_000)
+        for row in range(1, 19):
+            step(32, range(row, row + 1))
+        wrapped = md.kv_cache_block_offsets[:, :19].clone()
+        torch.cuda._sleep(50_000_000)
+        before_growth = stream.record_event()
+        step(32, range(19, 20))
+        step(rows, range(1, rows))
+        assert before_growth.query()
+    stream.synchronize()
+    assert torch.equal(wrapped.cpu(), host[:, :19])
+    assert torch.equal(md.kv_cache_block_offsets.cpu(), host)
+    assert torch.equal(md.qsa_block_table.cpu(), host[0, :, 0])
+
+
 @pytest.mark.cpu_only
 def test_row_diff_copy_grows_staging_buffer_past_512(monkeypatch):
     md = _metadata(QsaRuntimePolicy(steady_decode=True, steady_replay_gap=True), draft=False)

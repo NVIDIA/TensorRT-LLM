@@ -37,6 +37,57 @@ _QSA_COPY_TRUNC = os.environ.get("TRTLLM_QWEN4_EXP_QSA_COPY_TRUNC", "1").strip()
 )
 
 
+class _ChangedRowRing:
+    """Own the row indices until Triton has finished reading them through UVA."""
+
+    _SLOTS = 16
+
+    def __init__(self, capacity: int, device: torch.device) -> None:
+        self.events: list[Optional[torch.cuda.Event]] = [None] * self._SLOTS
+        self.device = device
+        self.slot = 0
+        self.host = torch.empty(
+            (self._SLOTS, capacity),
+            dtype=torch.int32,
+            pin_memory=device.type == "cuda" and prefer_pinned(),
+        )
+        # Confidential Compute may require staging instead of a direct UVA read.
+        self.staging = (
+            torch.empty_like(self.host, device=device)
+            if device.type == "cuda" and not self.host.is_pinned()
+            else None
+        )
+
+    def drain(self) -> None:
+        for i, event in enumerate(self.events):
+            if event is not None:
+                event.synchronize()
+                self.events[i] = None
+
+    def __del__(self) -> None:
+        # The host allocator cannot see a raw Triton load, even on the last step.
+        self.drain()
+
+    def prepare(self, rows: list[int]) -> torch.Tensor:
+        event = self.events[self.slot]
+        if event is not None:
+            event.synchronize()
+        host = self.host[self.slot, : len(rows)]
+        host.numpy()[:] = rows
+        if self.staging is None:
+            return host
+        return self.staging[self.slot, : len(rows)].copy_(host)
+
+    def record(self) -> None:
+        if self.device.type == "cuda":
+            event = self.events[self.slot]
+            if event is None:
+                event = torch.cuda.Event()
+                self.events[self.slot] = event
+            event.record(torch.cuda.current_stream(self.device))
+        self.slot = (self.slot + 1) % self._SLOTS
+
+
 # Keep inherited dataclass fields while intercepting one QSA-only constructor arg.
 @dataclass(init=False)
 class QSAAttentionMetadata(TrtllmAttentionMetadata):
@@ -539,6 +590,7 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
             _lw = None
             _cs = 0
             _chg_t = None
+            ring = None
             _prev_rids = getattr(self, "_qsa_prev_req_ids", None)
             if _prev_rids is None:
                 _prev_rids = [None, None]
@@ -569,52 +621,21 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
                     _cs = max(0, _min_bc - 4)
                     _lw = _max_bc + 4
                     if len(_chg) < num_seqs:
-                        _bufs = getattr(self, "_qsa_chg_host_bufs", None)
-                        if _bufs is None or _bufs[0][0].shape[0] < num_seqs:
-                            _cap = max(512, num_seqs)
-                            _bufs = [
-                                [
-                                    torch.empty(
-                                        (_cap,), dtype=torch.int32, pin_memory=prefer_pinned()
-                                    )
-                                    for _ in range(16)
-                                ]
-                                for _ in range(2)
-                            ]
-                            self._qsa_chg_host_bufs = _bufs
-                            self._qsa_chg_host_idx = [0, 0]
-                            self._qsa_chg_dev_bufs = None
-                        _slot = self._qsa_chg_host_idx[i]
-                        self._qsa_chg_host_idx[i] = (_slot + 1) & 15
-                        _b = _bufs[i][_slot]
-                        for _ci, _rv in enumerate(_chg):
-                            _b[_ci] = _rv
-                        _chg_t = _b[: len(_chg)]
-                        # Triton dereferences changed_seqs on the GPU; when pinned
-                        # host memory is unavailable (e.g. Confidential Compute),
-                        # stage the slice onto a CUDA buffer on block_offsets.device.
-                        if block_offsets.is_cuda and not _chg_t.is_pinned():
-                            _dev_bufs = getattr(self, "_qsa_chg_dev_bufs", None)
-                            if (
-                                _dev_bufs is None
-                                or _dev_bufs[0][0].shape[0] < _b.shape[0]
-                                or _dev_bufs[0][0].device != block_offsets.device
-                            ):
-                                _dev_bufs = [
-                                    [
-                                        torch.empty(
-                                            (_b.shape[0],),
-                                            dtype=torch.int32,
-                                            device=block_offsets.device,
-                                        )
-                                        for _ in range(16)
-                                    ]
-                                    for _ in range(2)
-                                ]
-                                self._qsa_chg_dev_bufs = _dev_bufs
-                            _db = _dev_bufs[i][_slot][: len(_chg)]
-                            _db.copy_(_chg_t)
-                            _chg_t = _db
+                        rings = getattr(self, "_qsa_changed_rows", None)
+                        if rings is None:
+                            rings = self._qsa_changed_rows = [None, None]
+                        ring = rings[i]
+                        if (
+                            ring is None
+                            or ring.host.shape[1] < num_seqs
+                            or ring.device != block_offsets.device
+                        ):
+                            if ring is not None:
+                                ring.drain()
+                            ring = rings[i] = _ChangedRowRing(
+                                max(512, num_seqs), block_offsets.device
+                            )
+                        _chg_t = ring.prepare(_chg)
             if (
                 _lw is None
                 and _QSA_COPY_TRUNC
@@ -642,6 +663,8 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
                 col_start=_cs,
                 changed_seqs=_chg_t,
             )
+            if ring is not None:
+                ring.record()
             _prev_rids[i] = _cur_rids
             keys[i] = key
             taken[i] = True

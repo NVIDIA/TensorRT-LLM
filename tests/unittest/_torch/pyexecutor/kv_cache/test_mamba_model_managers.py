@@ -2405,6 +2405,45 @@ def test_qwen4_attention_pool_layout_validates_backend_contract(invalid):
             manager.get_qsa_attention_pool_layout()
 
 
+@pytest.mark.parametrize("rank, local_layers", [(0, 1), (1, 2)])
+def test_qwen4_c1_tail_bytes_per_pp_rank(monkeypatch, rank, local_layers):
+    from tensorrt_llm._torch.configs import Qwen4ExpTextConfig
+    from tensorrt_llm._torch.models.modeling_utils import ModelConfig
+    from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import (
+        HOT_COMPACT_INDEX_ENV,
+        _qsa_c1_tail_bytes_per_slot,
+    )
+    from tensorrt_llm.llmapi.llm_args import QSASparseAttentionConfig
+
+    monkeypatch.setenv(HOT_COMPACT_INDEX_ENV, "1")
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_INDEX_KEY_FP8", "1")
+    monkeypatch.delenv("TRTLLM_QWEN4_EXP_CTX_COLDIDX", raising=False)
+    mapping = Mapping(world_size=2, tp_size=1, pp_size=2, rank=rank)
+    config = Qwen4ExpTextConfig(
+        architectures=["Qwen4ExpForCausalLM"],
+        num_hidden_layers=8,
+        layer_types=["full_attention" if i in (3, 5, 7) else "linear_attention" for i in range(8)],
+        ple_layer_ids=[],
+        ple_conv_kernel_size=4,
+        ngram_size=3,
+        indexer_n_heads=4,
+        indexer_kv_heads=1,
+        indexer_head_dim=128,
+        indexer_budget=2048,
+        indexer_compress_ratio=4,
+        torch_dtype="bfloat16",
+    )
+    model = ModelConfig(
+        pretrained_config=config,
+        mapping=mapping,
+        sparse_attention_config=QSASparseAttentionConfig(),
+    )
+    estimate = Qwen4ExpHybridCacheManager._extra_state_bytes_per_rank
+    assert estimate(model, mapping) == _qsa_c1_tail_bytes_per_slot(local_layers)
+    model.sparse_attention_config = None
+    assert estimate(model, mapping) == 0
+
+
 def test_qwen4_requires_one_mapping_and_skips_nonlocal_layers():
     manager = object.__new__(Qwen4ExpHybridCacheManager)
     manager.qsa_position_layer_id = 42
