@@ -491,7 +491,7 @@ def _set_sage_recipe(args: AttentionForwardArgs) -> None:
 
 @pytest.mark.cpu_only
 def test_attention_core_quantizes_sage_inputs_ahead_of_the_fmha(monkeypatch) -> None:
-    attention, _fmha, q, k, v, metadata, args = _contiguous_case()
+    attention, fmha, q, k, v, metadata, args = _contiguous_case()
     # The core quantizes whichever libraries the layer has; each library decides whether it
     # takes the quantized inputs.
     attention._fmha_manager = SimpleNamespace(fmha_libs=[])
@@ -537,6 +537,12 @@ def test_attention_core_quantizes_sage_inputs_ahead_of_the_fmha(monkeypatch) -> 
     assert actual.k_summary is summary.k.view.return_value
     assert actual.v_summary is summary.v.view.return_value
     assert actual.k_summary_scale is summary.k_scale
+    wrapper = Mock()
+    monkeypatch.setattr(block_sparse_fmha, "_BlockSparseTSWrapper", Mock(return_value=wrapper))
+    args.sage_quantized = actual._replace(q=q, k=k, v=v)
+    fmha._forward_contiguous(q, k, v, metadata, args)
+    assert wrapper.run.call_args.kwargs["k_summary"] is actual.k_summary
+    assert wrapper.run.call_args.kwargs["v_summary"] is actual.v_summary
     sage_quantize.side_effect = None
 
     # Dense calls keep the attention op's quantization unless they need V smoothing, which

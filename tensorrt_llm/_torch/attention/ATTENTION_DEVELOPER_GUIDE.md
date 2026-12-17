@@ -701,11 +701,15 @@ cache arena (§3.2.5).
 
 Each FMHA library exposes `is_available()`
 for module/static environment checks and `is_supported()` for per-forward
-request checks. `AttentionForwardArgs.sparse_runtime_params` is the sole
-per-call lowered sparse runtime carrier and defaults to an empty
-`SparseRuntimeParams()`. The core forward installs the predicted carrier in a new arguments object,
-leaving the caller's `sparse_runtime_params` unchanged. The carrier holds both flat `AttentionOp` parameters and optional
-`BlockSparseForwardInputs` in its nested `block_sparse_inputs` field.
+request checks. Create a new `AttentionForwardArgs` for each backend call.
+Its default factory creates a separate `SparseRuntimeParams` for that call.
+If you supply `sparse_runtime_params`, give each call its own instance.
+The backend can update both objects in place, even if the call fails.
+Read output fields after the call. Do not reuse the objects for another call.
+
+The sparse hooks write predictions to `sparse_runtime_params`. It holds flat
+`AttentionOp` parameters and optional `BlockSparseForwardInputs` in
+`block_sparse_inputs`.
 `Fmha.is_supported()` rejects a request that carries routes for every library
 that does not declare `supports_block_sparse_inputs`, so no dense kernel can
 silently drop the routing semantics. Likewise a generation call whose
