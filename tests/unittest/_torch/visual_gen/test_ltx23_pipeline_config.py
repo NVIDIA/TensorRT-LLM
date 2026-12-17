@@ -247,6 +247,8 @@ def test_ltx23_two_stage_accepts_weight_quantization(
         ("ltx23-t2v-bf16-1gpu.yaml", "generation", None),
         ("ltx23-t2v-fp8-1gpu.yaml", "generation", "FP8_BLOCK_SCALES"),
         ("ltx23-t2v-fp4-1gpu.yaml", "generation", "NVFP4"),
+        ("ltx23-t2v-two-stage-fp8-1gpu.yaml", "generation", "FP8_BLOCK_SCALES"),
+        ("ltx23-t2v-two-stage-fp4-1gpu.yaml", "generation", "NVFP4"),
         ("ltx23-retake-bf16-1gpu.yaml", "retake", None),
         ("ltx23-t2v-bf16-2gpu.yaml", "generation", None),
         ("ltx23-retake-bf16-2gpu.yaml", "retake", None),
@@ -274,7 +276,8 @@ def test_ltx23_example_recipe_config(
         assert args.parallel_config.ulysses_size == 2
         assert args.parallel_config.parallel_vae_size == 2
         assert args.attention_config.backend == "VANILLA"
-    if quant_algo is not None:
+    two_stage = "two-stage" in recipe
+    if quant_algo is not None and not two_stage:
         assert args.attention_config.backend == "FLASHINFER"
         expected_qk = "nvfp4" if quant_algo == "NVFP4" else "mxfp8"
         assert args.attention_config.quant_attention_config.qk_dtype == expected_qk
@@ -287,7 +290,12 @@ def test_ltx23_example_recipe_config(
     assert config.quant_config.quant_algo == quant_algo
     assert config.dynamic_weight_quant is (quant_algo is not None)
     assert config.extra_attrs["workflow"] == workflow
-    if workflow == "retake":
+    if two_stage:
+        assert args.attention_config.backend == "VANILLA"
+        assert args.attention_config.quant_attention_config is None
+        assert config.quant_config.exclude_modules
+        assert LTX23Pipeline.resolve_variant(config) is LTX23TwoStagesPipeline
+    elif workflow == "retake":
         assert LTX23Pipeline.resolve_variant(config) is LTX23RetakePipeline
         assert (
             config.attention.quant_attention_config == args.attention_config.quant_attention_config

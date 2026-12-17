@@ -187,19 +187,26 @@ The same fields carry references over `trtllm-serve`; see [`examples/visual_gen/
 
 ## LTX-2.3 Two-Stage Generation
 
-Two-stage generation is an explicit opt-in: set both `pipeline_config.spatial_upsampler_path`
-(`ltx-2.3-spatial-upscaler-x2-1.1.safetensors`) and `pipeline_config.distilled_lora_path`
-(`ltx-2.3-22b-distilled-lora-384-1.1.safetensors`) in your existing generation YAML.
-Auxiliary files are not discovered or downloaded automatically, whether the model is a local
-file, directory, or Hub ID. Without both paths, generation stays single-stage; supplying only
-one is an error. `TLLM_LTX2_FORCE_ONE_STAGE_PIPELINE=1` explicitly forces single-stage and warns
-if it overrides those paths.
+Two-stage generation requires both `pipeline_config.spatial_upsampler_path` and
+`pipeline_config.distilled_lora_path`. The FP8 and NVFP4 two-stage recipes use filenames
+relative to the working directory. Override them on the command line to use local weights
+elsewhere:
 
 ```bash
-python examples/visual_gen/models/ltx23.py --model /path/to/ltx-2.3-22b-dev.safetensors --visual_gen_args /path/to/generation.yaml
+python examples/visual_gen/models/ltx23.py \
+    --model /path/to/ltx-2.3-22b-dev.safetensors \
+    --visual_gen_args examples/visual_gen/configs/ltx23-t2v-two-stage-fp8-1gpu.yaml \
+    --spatial_upsampler_path /path/to/ltx-2.3-spatial-upscaler-x2-1.1.safetensors \
+    --distilled_lora_path /path/to/ltx-2.3-22b-distilled-lora-384-1.1.safetensors
 ```
 
-Refinement uses resident original/LoRA-merged weights with BF16, FP8, or NVFP4 execution.
+For NVFP4, use `ltx23-t2v-two-stage-fp4-1gpu.yaml` instead. For BF16, use
+`ltx23-t2v-bf16-1gpu.yaml` with the same two auxiliary paths. The pipeline does not
+discover or download auxiliary files. Omitting both paths selects single-stage generation;
+supplying only one is an error. `TLLM_LTX2_FORCE_ONE_STAGE_PIPELINE=1` forces single-stage
+and warns if it overrides the configured paths.
+
+Refinement uses resident original/LoRA-merged weights.
 Retake, caching, runtime LoRA, and CPU offloading are not supported in two-stage generation.
 TeaCache and Cache-DiT remain single-stage features; disable CUDA graphs when using
 Cache-DiT, as described in the feature matrix above.
