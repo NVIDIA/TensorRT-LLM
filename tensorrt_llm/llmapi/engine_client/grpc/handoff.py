@@ -8,6 +8,7 @@ the raw ``SignedHandoff`` envelope verbatim without computing or verifying diges
 
 from __future__ import annotations
 
+import base64
 import dataclasses
 import enum
 import math
@@ -40,6 +41,8 @@ __all__ = [
     "SIGNED_HANDOFF_OPAQUE_MAGIC",
     "apply_context_request_disagg",
     "apply_generation_request_disagg",
+    "build_generation_first_handoff",
+    "build_generation_first_server_info_params",
     "decode_context_response",
     "decode_prefill_usage",
     "encode_prefill_usage",
@@ -114,7 +117,7 @@ class GenerationRequestHandoff:
     """Authoritative envelope metadata resolved when mapping a generation-only request."""
 
     disagg_request_id: int
-    schedule_style: int
+    schedule_style: DisaggScheduleStyle
     raw_signed_handoff: bytes = dataclasses.field(repr=False)
     kv_handoff: disagg_pb2.KvHandoff = dataclasses.field(repr=False)
 
@@ -536,6 +539,90 @@ def decode_context_response(
     )
 
 
+def _validate_rendezvous_ticket(ticket: object) -> disagg_pb2.RendezvousTicket:
+    if not isinstance(ticket, disagg_pb2.RendezvousTicket):
+        raise _herr("rendezvous_ticket must be a RendezvousTicket proto.")
+    if not ticket.ctx_instance_id.strip():
+        raise _herr("RendezvousTicket.ctx_instance_id must be non-empty.")
+    if not ticket.transfer_backend.strip():
+        raise _herr("RendezvousTicket.transfer_backend must be non-empty.")
+    if not ticket.endpoint.strip():
+        raise _herr("RendezvousTicket.endpoint must be non-empty.")
+    if (
+        (ticket.mac and len(ticket.mac) != 32)
+        or (ticket.key_id and not ticket.mac)
+        or (ticket.mac and not ticket.key_id.strip())
+    ):
+        raise _herr("RendezvousTicket mac/key_id pairing is invalid.")
+    return ticket
+
+
+def build_generation_first_handoff(
+    ticket: disagg_pb2.RendezvousTicket,
+    disagg_request_id: int,
+    *,
+    max_handoff_bytes: int | None = None,
+) -> disagg_pb2.SignedHandoff:
+    """Assemble the 7-field unsigned ``GENERATION_FIRST`` rendezvous ``SignedHandoff`` subset.
+
+    Copies ``ticket`` verbatim into ``KvHandoff.rendezvous_ticket`` and derives
+    ``ctx_instance_id``, ``ctx_dp_rank``, ``ctx_endpoint``, and ``transfer_backend``
+    from ``ticket`` so outer routing fields match the signed ticket.
+    """
+    valid_ticket = _validate_rendezvous_ticket(ticket)
+    limit = _validate_max_handoff_bytes(max_handoff_bytes)
+    req_id = _uint(disagg_request_id, _U64_MAX, "disagg.request_id", "disagg_request_id")
+    kv = disagg_pb2.KvHandoff(
+        disagg_request_id=req_id,
+        ctx_instance_id=valid_ticket.ctx_instance_id,
+        ctx_endpoint=valid_ticket.endpoint,
+        transfer_backend=valid_ticket.transfer_backend,
+        schedule_style=common_pb2.SCHEDULE_STYLE_GENERATION_FIRST,
+    )
+    if valid_ticket.HasField("attention_dp_rank"):
+        kv.ctx_dp_rank = int(valid_ticket.attention_dp_rank)
+    kv.rendezvous_ticket.CopyFrom(valid_ticket)
+    signed = disagg_pb2.SignedHandoff(handoff_bytes=kv.SerializeToString())
+    _check_handoff_size(signed.ByteSize(), limit, proto_err=False)
+    return signed
+
+
+def build_generation_first_server_info_params(
+    rendezvous_tickets: Sequence[disagg_pb2.RendezvousTicket],
+    *,
+    max_handoff_bytes: int | None = None,
+) -> dict[str, object]:
+    """Synthesize ``/server_info.disaggregated_params`` from ``Capabilities.disagg.rendezvous``.
+
+    Prefers a broadcast ticket (without ``attention_dp_rank``) when multiple tickets
+    are advertised, then wraps a template 7-field unsigned ``SignedHandoff``
+    (``disagg_request_id=0``) inside ``encoded_opaque_state`` so the orchestrator can
+    relay the signed ``RendezvousTicket`` to the generation frontend without HTTP schema
+    changes. Returns an empty dict when no valid ticket is present.
+    """
+    valid_tickets: list[disagg_pb2.RendezvousTicket] = []
+    for raw_ticket in rendezvous_tickets:
+        try:
+            valid_tickets.append(_validate_rendezvous_ticket(raw_ticket))
+        except EngineValidationError:
+            continue
+    if not valid_tickets:
+        return {}
+    chosen = next(
+        (t for t in valid_tickets if not t.HasField("attention_dp_rank")),
+        valid_tickets[0],
+    )
+    template = build_generation_first_handoff(chosen, 0, max_handoff_bytes=max_handoff_bytes)
+    wrapped = wrap_signed_handoff_as_opaque_state(template.SerializeToString())
+    return {
+        "ctx_dp_rank": int(chosen.attention_dp_rank)
+        if chosen.HasField("attention_dp_rank")
+        else None,
+        "ctx_info_endpoint": [chosen.endpoint],
+        "encoded_opaque_state": base64.b64encode(wrapped).decode("ascii"),
+    }
+
+
 def apply_generation_request_disagg(
     req: request_pb2.Request,
     params: DisaggregatedParams,
@@ -559,6 +646,53 @@ def apply_generation_request_disagg(
     signed, kv = _parse_handoff_readonly(
         raw, proto_err=False, max_handoff_bytes=limit, require_unsigned_gen_first=True
     )
+    envelope_style = int(kv.schedule_style)
+    outer_style = params.schedule_style
+    if envelope_style not in PROTO_SCHEDULE_STYLE_TO_NATIVE:
+        raise _herr(f"Invalid KvHandoff schedule_style: {envelope_style}.", "disagg.schedule_style")
+    if outer_style is None and envelope_style == int(common_pb2.SCHEDULE_STYLE_GENERATION_FIRST):
+        raise _herr(
+            "GENERATION_FIRST requires explicit schedule_style.",
+            "disagg.schedule_style",
+        )
+    if outer_style is not None and schedule_style_to_proto(outer_style) != envelope_style:
+        raise _herr("Mirror schedule_style conflicts with SignedHandoff.", "disagg.schedule_style")
+
+    # For generation-first, /server_info seeds an unsigned 7-field template with
+    # disagg_request_id=0 carrying the context host's signed RendezvousTicket; stamp
+    # the per-request disagg_request_id here while preserving the ticket verbatim.
+    if (
+        envelope_style == int(common_pb2.SCHEDULE_STYLE_GENERATION_FIRST)
+        and int(kv.disagg_request_id) == 0
+        and kv.HasField("rendezvous_ticket")
+        and params.disagg_request_id is not None
+        and params.disagg_request_id != 0
+    ):
+        ticket = _validate_rendezvous_ticket(kv.rendezvous_ticket)
+        if (
+            kv.ctx_instance_id != ticket.ctx_instance_id
+            or kv.transfer_backend != ticket.transfer_backend
+            or kv.ctx_endpoint != ticket.endpoint
+        ):
+            raise _herr("Template KvHandoff routing fields conflict with RendezvousTicket.")
+        if params.ctx_info_endpoint is not None and params.ctx_info_endpoint != ticket.endpoint:
+            raise _herr(
+                "Mirror ctx_info_endpoint conflicts with RendezvousTicket.", "disagg.handoff"
+            )
+        if params.ctx_dp_rank is not None:
+            if not ticket.HasField("attention_dp_rank") or (
+                _uint(params.ctx_dp_rank, _U32_MAX, "disagg.handoff", "ctx_dp_rank")
+                != int(ticket.attention_dp_rank)
+            ):
+                raise _herr("Mirror ctx_dp_rank conflicts with RendezvousTicket.", "disagg.handoff")
+        stamped_id = _uint(
+            params.disagg_request_id, _U64_MAX, "disagg.request_id", "disagg_request_id"
+        )
+        signed = build_generation_first_handoff(ticket, stamped_id, max_handoff_bytes=limit)
+        raw = signed.SerializeToString()
+        kv = disagg_pb2.KvHandoff()
+        kv.ParseFromString(signed.handoff_bytes)
+
     envelope_request_id = int(kv.disagg_request_id)
     expected_ctx_request_id = (
         int(kv.ctx_engine_request_id)
@@ -594,12 +728,6 @@ def apply_generation_request_disagg(
             expected_val is None or _uint(mirror_val, max_val, field_name, label) != expected_val
         ):
             raise _herr(f"Mirror {label} conflicts with SignedHandoff.", field_name)
-    envelope_style = int(kv.schedule_style)
-    outer_style = params.schedule_style
-    if envelope_style not in PROTO_SCHEDULE_STYLE_TO_NATIVE:
-        raise _herr(f"Invalid KvHandoff schedule_style: {envelope_style}.", "disagg.schedule_style")
-    if outer_style is not None and schedule_style_to_proto(outer_style) != envelope_style:
-        raise _herr("Mirror schedule_style conflicts with SignedHandoff.", "disagg.schedule_style")
     # request_digest hashes the full context prompt; omitting leading prompt tokens
     # on the wire replaces them with zeros and would break host digest verification.
     if omitted_tokens > 0 and (
@@ -624,4 +752,6 @@ def apply_generation_request_disagg(
         req.disagg.prefill_usage.CopyFrom(prefill)
     if omitted_tokens:
         req.disagg.prompt_tail_omitted_tokens = omitted_tokens
-    return GenerationRequestHandoff(envelope_request_id, envelope_style, raw, kv)
+    return GenerationRequestHandoff(
+        envelope_request_id, PROTO_SCHEDULE_STYLE_TO_NATIVE[envelope_style], raw, kv
+    )

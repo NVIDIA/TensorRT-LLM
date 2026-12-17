@@ -513,6 +513,11 @@ class GenerationExecutor(ABC):
         self._iter_kv_events_result.set_timeout(timeout)
         return self._iter_kv_events_result
 
+    @property
+    def disagg_transfer_backend(self) -> str:
+        """Return the remote KV transfer backend name, or ``""`` when unavailable."""
+        return ""
+
     def get_disaggregated_params(self) -> dict:
         return {}
 
@@ -700,6 +705,28 @@ class GenerationExecutor(ABC):
                         f"Tokenizer source {source!r} could not be resolved to local files. "
                         "The fingerprint check compares vocab size and special token ids only."
                     )
+            raw_role = args.get("server_role")
+            if raw_role is None and llm_args is not None:
+                env_ov = getattr(llm_args, "env_overrides", None)
+                if isinstance(env_ov, dict):
+                    raw_role = env_ov.get("TLLM_DISAGG_ROLE")
+            if raw_role is None:
+                raw_role = os.getenv("TLLM_DISAGG_ROLE")
+            if raw_role is None:
+                resolved_role: str | None = None
+            elif hasattr(raw_role, "name"):
+                resolved_role = str(raw_role.name).strip().lower() or None
+            else:
+                resolved_role = str(raw_role).strip().lower() or None
+
+            raw_fe_id = os.getenv("TLLM_EXECUTOR_FRONTEND_ID", "0")
+            try:
+                frontend_id = int(raw_fe_id)
+            except ValueError as exc:
+                raise ValueError(
+                    f"TLLM_EXECUTOR_FRONTEND_ID must be an integer, got {raw_fe_id!r}"
+                ) from exc
+
             logger.info(
                 f"Connecting to external trtllm.engine.v1 server at {engine_endpoint!r}"
             )
@@ -715,7 +742,9 @@ class GenerationExecutor(ABC):
                 want_iteration_stats=bool(
                     getattr(llm_args, "enable_iter_perf_stats", False)),
                 postproc_worker_config=postproc_worker_config,
-                is_llm_executor=is_llm_executor)
+                is_llm_executor=is_llm_executor,
+                server_role=resolved_role,
+                frontend_id=frontend_id)
 
         if world_size == 0:
             world_size = mpi_world_size()

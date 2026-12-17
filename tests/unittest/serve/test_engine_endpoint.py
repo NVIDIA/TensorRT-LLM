@@ -47,7 +47,6 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
     [
         (False, "kv_connector_config", False),
         (True, "kv_connector_config", False),
-        (False, "enable_kv_cache_events", False),
         (True, "enable_kv_cache_events", False),
         (True, "enable_kv_cache_events", True),
     ],
@@ -88,6 +87,105 @@ def test_remote_frontend_rejects_local_kv_config_before_launch(
     assert "TLLM_ENGINE_ENDPOINT does not support" in result.output
     assert option in result.output
     launch.assert_not_called()
+
+
+def test_remote_http_frontend_allows_kv_events_and_disagg_cli_options(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Allow HTTP remote disagg CLI options (--server_role, auth key, cluster, kv events)."""
+    from tensorrt_llm.llmapi.disagg_utils import ServerRole
+
+    captured: dict[str, object] = {}
+
+    def _fake_launch(**kwargs: object) -> None:
+        captured.clear()
+        captured.update(kwargs)
+
+    monkeypatch.setattr(serve_mod, "launch_server", _fake_launch)
+    monkeypatch.setattr(serve_mod, "get_is_diffusion_only_model", lambda _model: False)
+    runner = CliRunner()
+
+    # HTTP remote frontend allows enable_kv_cache_events (gated by remote Capabilities.kv.events).
+    kv_cfg = tmp_path / "kv_events.yaml"
+    kv_cfg.write_text(
+        "kv_cache_config:\n  kv_events_config:\n    enable_kv_cache_events: true\n",
+        encoding="utf-8",
+    )
+    res_kv = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--config", str(kv_cfg)],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert res_kv.exit_code == 0, res_kv.exception or res_kv.output
+
+    # --server_role CONTEXT + --disagg_cluster_uri + internal_request_auth_key succeeds.
+    auth_cfg = tmp_path / "auth.yaml"
+    auth_cfg.write_text("internal_request_auth_key: test-shared-secret\n", encoding="utf-8")
+    res_ctx = runner.invoke(
+        serve_mod.serve,
+        [
+            str(tmp_path),
+            "--server_role",
+            "context",
+            "--disagg_cluster_uri",
+            "http://127.0.0.1:9000",
+            "--config",
+            str(auth_cfg),
+        ],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert res_ctx.exit_code == 0, res_ctx.exception or res_ctx.output
+    assert captured["server_role"] == ServerRole.CONTEXT
+    assert captured["internal_disagg_auth_key"] == "test-shared-secret"
+    assert captured["disagg_cluster_config"] is not None
+
+    # --server_role GENERATION with internal_request_auth_key succeeds.
+    res_gen_ok = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--server_role", "generation", "--config", str(auth_cfg)],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert res_gen_ok.exit_code == 0, res_gen_ok.exception or res_gen_ok.output
+    assert captured["server_role"] == ServerRole.GENERATION
+    assert captured["internal_disagg_auth_key"] == "test-shared-secret"
+
+    # --server_role GENERATION without internal_request_auth_key fails fast at startup.
+    res_gen_no_key = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--server_role", "generation"],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert res_gen_no_key.exit_code == 2
+    assert "internal_request_auth_key" in res_gen_no_key.output
+
+    # --disagg_cluster_uri without --server_role fails fast.
+    res_no_role = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--disagg_cluster_uri", "http://127.0.0.1:9000"],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert res_no_role.exit_code == 2
+    assert "--server_role" in res_no_role.output
+
+    # Unsupported role (mm_encoder) and local cache_transceiver_config are still rejected.
+    res_mm = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--server_role", "mm_encoder"],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert res_mm.exit_code == 2
+    assert "--server_role" in res_mm.output
+
+    xt_cfg = tmp_path / "cache_transceiver.yaml"
+    xt_cfg.write_text("cache_transceiver_config:\n  backend: DEFAULT\n", encoding="utf-8")
+    res_xt = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--server_role", "context", "--config", str(xt_cfg)],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert res_xt.exit_code == 2
+    assert "cache_transceiver_config" in res_xt.output
 
 
 def test_serve_env_endpoint_validation_and_dispatch(
@@ -201,7 +299,7 @@ def test_serve_env_endpoint_validation_and_dispatch(
 
     res_role = runner.invoke(
         serve_mod.serve,
-        [str(tmp_path), "--server_role", "context"],
+        [str(tmp_path), "--server_role", "mm_encoder"],
         env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
     )
     assert res_role.exit_code != 0
@@ -2399,7 +2497,9 @@ def test_external_engine_frontend_prometheus_metrics_without_engine_perf(
 def test_remote_engine_rejects_disagg_cluster_config(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Reject a YAML cluster before the CLI starts a remote engine frontend."""
+    """Require --server_role when a YAML disagg_cluster is given for a remote engine frontend."""
+    from tensorrt_llm.llmapi.disagg_utils import ServerRole
+
     monkeypatch.setattr(serve_mod, "get_is_diffusion_only_model", Mock(return_value=False))
     launch = Mock()
     monkeypatch.setattr(serve_mod, "launch_server", launch)
@@ -2411,8 +2511,18 @@ def test_remote_engine_rejects_disagg_cluster_config(
         env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
     )
     assert result.exit_code == 2, result.output
-    assert "TLLM_ENGINE_ENDPOINT serves aggregated requests only" in result.output
+    assert "TLLM_ENGINE_ENDPOINT requires --server_role" in result.output
     launch.assert_not_called()
+
+    result_ok = CliRunner().invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--server_role", "context", "--config", str(config)],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert result_ok.exit_code == 0, result_ok.exception or result_ok.output
+    launch.assert_called_once()
+    assert launch.call_args.kwargs["server_role"] == ServerRole.CONTEXT
+    assert launch.call_args.kwargs["disagg_cluster_config"] is not None
 
 
 @pytest.mark.parametrize(

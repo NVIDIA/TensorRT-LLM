@@ -1869,9 +1869,6 @@ def serve(
             "--openengine-enable-load-metrics": openengine_enable_load_metrics,
             "--enable_sleep_mode": enable_sleep_mode,
             "--enable_checkpoint_mode": enable_checkpoint_mode,
-            "--metadata_server_config_file": metadata_server_config_file,
-            "--disagg_cluster_uri": disagg_cluster_uri,
-            "--server_role": server_role,
             "--visual_gen_args": visual_gen_args,
             "--enable_visual_gen": enable_visual_gen,
             "--media_io_kwargs": media_io_kwargs is not None,
@@ -1884,6 +1881,11 @@ def serve(
             raise click.UsageError(
                 f"TLLM_ENGINE_ENDPOINT cannot be combined with {', '.join(used)}"
             )
+        if server_role is not None and server_role.strip().upper() not in (
+                "CONTEXT", "GENERATION"):
+            raise click.UsageError(
+                "TLLM_ENGINE_ENDPOINT only supports --server_role CONTEXT or "
+                f"GENERATION, got {server_role!r}")
 
         if gpus_per_node is None:
             # No executor runs here, so the node needs no GPU.
@@ -2118,6 +2120,12 @@ def serve(
         # Reapply to the effective mapping so --set remains the final source
         # even when an explicit convenience flag targets the same nested field.
         llm_args = _apply_config_overrides(llm_args, parsed_config_overrides)
+        if "internal_request_auth_key" in llm_args:
+            try:
+                internal_disagg_auth_key = validate_internal_request_auth_key(
+                    llm_args.pop("internal_request_auth_key"))
+            except ValueError as exc:
+                raise click.UsageError(str(exc)) from exc
         if enable_sleep_mode and llm_args.get("sleep_config") is None:
             llm_args = {**llm_args, "sleep_config": SleepConfig()}
         if enable_checkpoint_mode:
@@ -2194,15 +2202,25 @@ def serve(
             if llm_args.get("kv_connector_config") is not None:
                 raise click.UsageError(
                     "TLLM_ENGINE_ENDPOINT does not support kv_connector_config")
-            if _kv_events_enabled(llm_args.get("kv_cache_config")):
+            if grpc and _kv_events_enabled(llm_args.get("kv_cache_config")):
                 raise click.UsageError(
                     "TLLM_ENGINE_ENDPOINT does not support "
-                    "kv_cache_config.kv_events_config.enable_kv_cache_events")
-            if (internal_disagg_auth_key is not None
-                    or llm_args.get("internal_request_auth_key") is not None):
+                    "kv_cache_config.kv_events_config.enable_kv_cache_events "
+                    "in --grpc mode")
+            if (server_role is not None
+                    and server_role.strip().upper() == "GENERATION"
+                    and internal_disagg_auth_key is None
+                    and not envs.TRTLLM_DISAGG_BENCHMARK_GEN_ONLY):
                 raise click.UsageError(
-                    "TLLM_ENGINE_ENDPOINT does not support internal_request_auth_key"
-                )
+                    "TLLM_ENGINE_ENDPOINT with --server_role GENERATION "
+                    "requires internal_request_auth_key")
+            if ((metadata_server_config_file is not None or disagg_cluster_uri
+                 is not None or llm_args.get("disagg_cluster") is not None)
+                    and server_role is None):
+                raise click.UsageError(
+                    "TLLM_ENGINE_ENDPOINT requires --server_role (CONTEXT or "
+                    "GENERATION) when disagg_cluster or "
+                    "metadata_server_config_file is provided")
             if llm_args.get("sleep_config") is not None:
                 raise click.UsageError(
                     "TLLM_ENGINE_ENDPOINT does not support sleep_config")
@@ -2252,10 +2270,6 @@ def serve(
             if "max_beam_width" in updated_llm_args:
                 updated_llm_args["max_beam_width"] = beam_width
             llm_args = updated_llm_args
-            if llm_args.get("disagg_cluster") is not None:
-                raise click.UsageError(
-                    "TLLM_ENGINE_ENDPOINT serves aggregated requests only; "
-                    "do not set disagg_cluster or --server_role")
         else:
             llm_args = _resolve_default_num_serve_frontends(
                 llm_args,
