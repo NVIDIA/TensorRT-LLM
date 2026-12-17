@@ -2554,10 +2554,10 @@ index b47f591..1c00721 100644
  
    static cudaError_t run(IndexerGemmParams const &params, cudaStream_t stream) {
 diff --git a/inference/msa_v1/indexer/decode/q8kv4/interface.py b/inference/msa_v1/indexer/decode/q8kv4/interface.py
-index 4850a0f..c2e91ac 100644
+index 4850a0f..7ac3db7 100644
 --- a/inference/msa_v1/indexer/decode/q8kv4/interface.py
 +++ b/inference/msa_v1/indexer/decode/q8kv4/interface.py
-@@ -4,12 +4,9 @@ from __future__ import annotations
+@@ -4,15 +4,11 @@ from __future__ import annotations
  
  import torch
  
@@ -2572,11 +2572,59 @@ index 4850a0f..c2e91ac 100644
 +from ....indexer.decode.q8kv4.jit import load_extension
  
  _PAGE_SIZE = 128
- _TOP_K = 16
-@@ -348,45 +345,5 @@ class BatchDecodeIndexerWithPagedKVCacheWrapper:
+-_TOP_K = 16
+ 
+ 
+ def _check_workspace_buffer(workspace_buffer: torch.Tensor) -> None:
+@@ -273,7 +269,13 @@ class _BatchDecodeProxyScoreWrapper:
+ 
+ 
+ class BatchDecodeIndexerWithPagedKVCacheWrapper:
+-    """Compose Q8KV4 proxy scores with the forced-tail TopK selection."""
++    """Plan the Q8KV4 proxy scores of a decode step.
++
++    TensorRT-LLM: this package stages the proxy-score stage only, not upstream's TopK selector, so the
++    wrapper has no ``run()``. After ``plan()``, the caller scores a layer with the planned proxy-score
++    wrapper into the planned score buffer and selects pages from the scores and the planned valid-page
++    counts with its own TopK.
++    """
+ 
+     def __init__(
+         self,
+@@ -291,7 +293,6 @@ class BatchDecodeIndexerWithPagedKVCacheWrapper:
+         )
+         self._proxy_scores: torch.Tensor | None = None
+         self._num_valid_pages: torch.Tensor | None = None
+-        self._topk_indices: torch.Tensor | None = None
+ 
+     @staticmethod
+     def workspace_size(batch_size: int) -> int:
+@@ -308,7 +309,7 @@ class BatchDecodeIndexerWithPagedKVCacheWrapper:
+         query_length: int = 8,
+         shared_plan: BatchDecodeIndexerPlan | None = None,
+     ) -> None:
+-        """Prepare reusable metadata, scores, lengths, and TopK output."""
++        """Prepare reusable metadata, the score buffer and the valid-page counts."""
+ 
+         self._proxy_score.plan(
+             page_table,
+@@ -335,58 +336,7 @@ class BatchDecodeIndexerWithPagedKVCacheWrapper:
+                 dtype=torch.float32,
                  **options,
              )
- 
+-        row_count = batch_size * self._query_length
+         self._num_valid_pages = self._proxy_score._shared_plan._num_valid_pages
+-        if (
+-            self._topk_indices is None
+-            or self._topk_indices.shape != (num_index_heads, row_count, _TOP_K)
+-            or self._topk_indices.device != page_table.device
+-        ):
+-            self._topk_indices = torch.empty(
+-                (num_index_heads, row_count, _TOP_K),
+-                dtype=torch.int32,
+-                **options,
+-            )
+-
 -    def run(
 -        self,
 -        q: torch.Tensor,
@@ -2616,7 +2664,7 @@ index 4850a0f..c2e91ac 100644
 -            compact_grid=True,
 -        )
 -        return topk_out
--
+ 
  
  __all__ = ["BatchDecodeIndexerWithPagedKVCacheWrapper"]
 diff --git a/inference/msa_v1/indexer/decode/q8kv4/jit.py b/inference/msa_v1/indexer/decode/q8kv4/jit.py
