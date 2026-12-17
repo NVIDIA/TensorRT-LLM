@@ -1759,8 +1759,21 @@ def test_multistep_nonfinite_logits_fail_before_response(failed_step):
 
     executor.sampler.update_requests.side_effect = report_failure
     batch = Mock(multistep_prefix=states[:-1], sample_state=states[-1])
+    executor.previous_batch = batch
+    executor.model_engine = Mock()
+    executor.enable_iter_perf_stats = False
+    executor.enable_early_first_token_response = False
+    executor._take_capturable_guided_failures = Mock(return_value=None)
+    batch.scheduled_requests.all_requests.return_value = [request]
+
+    def build_responses(**kwargs):
+        assert request not in executor.active_requests
+        return []
+
+    executor._handle_responses = Mock(side_effect=build_responses)
     executor._commit_overlap_samples(batch)
-    executor._handle_nonfinite_logits(batch.sample_state)
+    executor._process_previous_batch()
+    executor._handle_responses.assert_called_once()
 
     assert [(rid, response.error_msg) for rid, response in responses] == [
         (4, NONFINITE_LOGITS_ERROR)

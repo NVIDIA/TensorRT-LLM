@@ -52,10 +52,10 @@ def test_multistep_requires_opted_in_embedded_dspark(monkeypatch):
     monkeypatch.setenv("TRTLLM_DSPARK_MULTISTEP_GRAPH", "True")
     assert step_hooks(config).multistep_decode_graph
     config.draft_is_embedded_in_target = False
-    assert not step_hooks(config).multistep_decode_graph
+    assert step_hooks(config).multistep_decode_graph is False
     config.draft_is_embedded_in_target = True
     monkeypatch.setattr(module, "get_sm_version", lambda: 100)
-    assert not step_hooks(config).multistep_decode_graph
+    assert step_hooks(config).multistep_decode_graph is False
     monkeypatch.setenv("TRTLLM_DSPARK_MULTISTEP_GRAPH", "invalid")
     with pytest.raises(ValueError, match="TRTLLM_DSPARK_MULTISTEP_GRAPH"):
         step_hooks(config)

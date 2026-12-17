@@ -7,6 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from triton.errors import TritonError
 
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import DecoderRunner
@@ -113,11 +114,14 @@ def test_multistep_skips_votes_for_ineligible_previous_request(can_queue, field)
 
 
 @pytest.mark.cpu_only
-def test_multistep_parent_vote_failure_releases_without_replay():
+@pytest.mark.parametrize("local_failure", [False, True])
+def test_multistep_parent_vote_failure_releases_without_replay(local_failure):
     request = _request()
     chain = Mock()
     engine = _engine()
     engine.model_engine.prepare_multistep_decode = Mock(return_value=chain)
+    if local_failure:
+        engine.model_engine.prepare_multistep_decode.side_effect = TritonError("Compile failed")
     engine.max_draft_len = 5
     engine.canceled_req_ids = set()
     engine.dist.tp_allgather_int64 = Mock(return_value=torch.tensor([[0], [1]]))
@@ -125,7 +129,9 @@ def test_multistep_parent_vote_failure_releases_without_replay():
     engine._wait_for_model_engine_input_copy = Mock()
     sample = Mock(spec=SampleStateSpec, runtime_draft_len=5)
     assert MultistepDecode.launch(cast(PyExecutor, engine), request, {}, sample, 42) == []
-    engine.dist.tp_allgather_int64.assert_called_once_with([1], prefer_cpu=True)
+    engine.dist.tp_allgather_int64.assert_called_once_with(
+        [int(not local_failure)], prefer_cpu=True
+    )
     engine._wait_for_model_engine_input_copy.assert_called_once()
     engine.kv_cache_manager.release_generation_tokens.assert_called_once_with(request, 42)
     chain.replay.assert_not_called()
@@ -522,6 +528,38 @@ def test_multistep_retires_parent_before_child(monkeypatch, graph_runner):
     assert build.call_count == 2
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("fail_exec", [True, False])
+def test_multistep_close_retries_only_live_handles(monkeypatch, graph_runner, fail_exec):
+    from tensorrt_llm._torch.pyexecutor import multistep_decode_graph as module
+
+    chain = object.__new__(MultistepDecodeGraph)
+    executable, parent = object(), object()
+    chain._exec, chain._parent = executable, parent
+    graph_runner._multistep_chain = chain
+    graph_runner._multistep_chain_signature = ("decode",)
+    driver = Mock()
+    monkeypatch.setattr(module, "driver", driver)
+    check = Mock(
+        side_effect=[RuntimeError("Destroy failed"), None, None]
+        if fail_exec
+        else [None, RuntimeError("Destroy failed"), None]
+    )
+    monkeypatch.setattr(module, "_cuda_driver_check", check)
+
+    with pytest.raises(RuntimeError, match="Destroy failed"):
+        graph_runner._close_multistep_chain()
+    assert graph_runner._multistep_chain_signature is None
+    assert graph_runner._multistep_chain is chain
+    assert chain._exec is (executable if fail_exec else None)
+    assert chain._parent is parent
+    assert driver.cuGraphDestroy.call_count == int(not fail_exec)
+    graph_runner._close_multistep_chain()
+    assert driver.cuGraphExecDestroy.call_count == 1 + int(fail_exec)
+    assert driver.cuGraphDestroy.call_count == 1 + int(not fail_exec)
+    assert chain._exec is chain._parent is None
+
+
 @pytest.mark.parametrize("fail_twice", [False, True])
 @pytest.mark.cpu_only
 def test_multistep_capture_only_caches_success_and_bounds_retries(
@@ -533,7 +571,7 @@ def test_multistep_capture_only_caches_success_and_bounds_retries(
     build = Mock(
         side_effect=[
             RuntimeError("Capture failed"),
-            RuntimeError("Failed again") if fail_twice else graph,
+            TritonError("Failed again") if fail_twice else graph,
         ]
     )
     monkeypatch.setattr(multistep_decode_graph, "MultistepDecodeGraph", build)
@@ -546,7 +584,7 @@ def test_multistep_capture_only_caches_success_and_bounds_retries(
         prepare()
     assert runner._multistep_chain_signature is None
     if fail_twice:
-        with pytest.raises(RuntimeError, match="Failed again"):
+        with pytest.raises(TritonError, match="Failed again"):
             prepare()
         assert prepare() is None
     else:

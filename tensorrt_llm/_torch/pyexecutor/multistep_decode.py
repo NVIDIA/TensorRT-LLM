@@ -231,7 +231,9 @@ class MultistepDecode:
                 chain = executor.model_engine.prepare_multistep_decode(
                     request, batch_outputs, cls.FOLLOWUPS
                 )
-            except (AttributeError, KeyError, RuntimeError, ValueError) as error:
+            except Exception as error:
+                # Even a rank-local compiler failure must reach the TP vote.
+                # Replay itself is outside this recoverable preparation step.
                 logger.warning(f"Could not prepare Multi-step replay: {error}")
         else:
             logger.info_once(

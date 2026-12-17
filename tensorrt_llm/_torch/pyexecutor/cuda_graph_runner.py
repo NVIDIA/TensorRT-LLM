@@ -1824,7 +1824,7 @@ class CUDAGraphRunner:
             try:
                 self._multistep_chain = MultistepDecodeGraph(
                     self.graphs[key], inputs, outputs, followups)
-            except (AttributeError, RuntimeError, ValueError):
+            except Exception:
                 self._multistep_capture_failure = (signature, attempts + 1)
                 raise
             self._multistep_chain_signature = signature
@@ -1832,10 +1832,11 @@ class CUDAGraphRunner:
         return self._multistep_chain
 
     def _close_multistep_chain(self) -> None:
+        # A partial close can destroy the executable but leave the parent.
+        self._multistep_chain_signature = None
         if self._multistep_chain is not None:
             self._multistep_chain.close()
-        self._multistep_chain = None
-        self._multistep_chain_signature = None
+            self._multistep_chain = None
 
     def _max_padded_batch_size(self) -> int:
         """Largest padded batch size ``_get_padded_batch`` may choose.

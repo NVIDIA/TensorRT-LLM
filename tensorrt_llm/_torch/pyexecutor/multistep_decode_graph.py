@@ -240,9 +240,9 @@ class MultistepDecodeGraph:
         _cuda_driver_check(driver.cuGraphLaunch(self._exec, stream), "cuGraphLaunch")
 
     def close(self) -> None:
-        exec_graph, self._exec = self._exec, None
-        parent, self._parent = self._parent, None
-        if exec_graph is not None:
-            _cuda_driver_check(driver.cuGraphExecDestroy(exec_graph), "cuGraphExecDestroy")
-        if parent is not None:
-            _cuda_driver_check(driver.cuGraphDestroy(parent), "cuGraphDestroy")
+        if self._exec is not None:
+            _cuda_driver_check(driver.cuGraphExecDestroy(self._exec), "cuGraphExecDestroy")
+            self._exec = None
+        if self._parent is not None:
+            _cuda_driver_check(driver.cuGraphDestroy(self._parent), "cuGraphDestroy")
+            self._parent = None
