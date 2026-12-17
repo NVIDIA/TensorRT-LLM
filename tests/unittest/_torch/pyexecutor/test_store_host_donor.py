@@ -1885,7 +1885,7 @@ def test_start_vote_fails_every_rank_before_model_load(monkeypatch):
             order.append("allgather")
             return super().allgather(obj)
 
-    broken = OrderedDist([[None, (host, None, False)], [None, None]])
+    broken = OrderedDist([[None, (host, None, False, False)], [None, None]])
     with pytest.raises(OSError, match="no sysfs"):
         creator._start_store_host_donor(detect, broken, 0)
     assert order == ["split", "allgather", "allgather"] and broken.answers == []
@@ -1895,7 +1895,7 @@ def test_start_vote_fails_every_rank_before_model_load(monkeypatch):
     started.clear()
     monkeypatch.setattr(creator, "local_mpi_size", lambda: 8)
     monkeypatch.setattr(creator, "local_mpi_comm", lambda: SimpleNamespace(Get_rank=lambda: 5))
-    ok = ScriptedDist([[None, (host, None, False)], [None, None]])
+    ok = ScriptedDist([[None, (host, None, False, False)], [None, None]])
     assert creator._start_store_host_donor(fixed, ok, 5) == "donor"
     assert (started[0]["local_rank"], started[0]["local_size"]) == (5, 8)
 
@@ -1908,7 +1908,7 @@ def test_mpi_disabled_rank_refuses_before_planning(monkeypatch):
     host = creator.platform.node()
     fixed = SimpleNamespace(numa_nodes=[0, 1])
     # Node-local rank and size are not consistent without MPI: refuse before planning.
-    dist = ScriptedDist([[None, (host, None, False)], [None, None]])
+    dist = ScriptedDist([[None, (host, None, False, False)], [None, None]])
     with pytest.raises(ValueError, match="TLLM_DISABLE_MPI"):
         creator._start_store_host_donor(fixed, dist, 0)
     assert started == []

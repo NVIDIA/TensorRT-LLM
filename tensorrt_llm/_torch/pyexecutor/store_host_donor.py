@@ -1584,8 +1584,14 @@ class StoreHostDonor:
         segment (an AUTO late share) also keeps the reserves its fit kept.
         """
         node = reg.share.numa_node
+        requested = reg.bytes
         reg.bytes = reg.bytes // EGM_ALIGN * EGM_ALIGN
         if reg.bytes <= 0:
+            if requested > 0:
+                logger.warning(
+                    f"{EGM_TAG}: the {reg.phase} share of {requested} bytes on NUMA node "
+                    f"{node} is below one {EGM_ALIGN}-byte EGM segment; nothing is lent"
+                )
             return
         if self._egm_stop == "egm_uncharged" and _egm_kind(reg.phase) == "late":
             raise RuntimeError(
