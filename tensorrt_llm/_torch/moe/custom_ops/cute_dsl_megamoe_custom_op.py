@@ -3209,8 +3209,6 @@ if IS_MEGAMOE_OP_AVAILABLE:
         and validates each against the kernel-side constraints.
         """
 
-        supports_timing_cache = False
-
         # Keep metadata with its successful compiled kernel; failed traces are not cached.
         kernel_cache: dict = {}
         # Module-scope resolved (kernel descriptor, tactic) cache, same sharing.

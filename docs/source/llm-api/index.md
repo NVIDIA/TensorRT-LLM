@@ -372,20 +372,14 @@ the caches whose keys cover what a kernel was built from:
 | `CUDA_CACHE_PATH` | `cuda` |
 | `TRTLLM_GEN_JIT_CACHE_DIR` | `trtllm_gen/<digest>` |
 | `DG_JIT_CACHE_DIR` | `deep_gemm/<digest>` |
-| `TRTLLM_AUTOTUNER_TIMING_CACHE_DIR` | `autotuner_timings` |
 
 The keys of the TRTLLM-Gen and DeepGEMM caches do not cover all of their
 headers, so `<digest>` names the headers of the installed wheel, from the
 SHA-256 values in its `RECORD`. Without a `RECORD`, as after a source or
-editable install, these two caches are left out. `TRTLLM_AUTOTUNER_TIMING_CACHE_DIR`
-stores per-kernel AutoTuner timing measurements (not winning tactics) keyed by
-each kernel's implementation hash so modified kernels re-time automatically while
-unchanged kernels reuse their recorded timings; topology-dependent collective
-operations are excluded, and newer runs overwrite older timings for the same
-kernel. An individually configured variable takes precedence, and
-`TRTLLM_CACHE_DIR` still supplies the other caches, such as
-`TLLM_AUTOTUNER_CACHE_PATH`, whose winner-only results apply only to the setup
-that tuned them.
+editable install, these two caches are left out. An individually configured
+variable takes precedence, and `TRTLLM_CACHE_DIR` still supplies the other
+caches, such as the AutoTuner's, whose results apply only to the setup that
+tuned them.
 
 The `tensorrt_llm.kernel_cache` commands share the directory between jobs
 through a store directory:

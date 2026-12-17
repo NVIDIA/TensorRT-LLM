@@ -3093,7 +3093,6 @@ _AR_TUNE_NCCL_SYMMETRIC_LOGGED = False
 
 
 class AllReduceRunner(TunableRunner):
-    supports_timing_cache = False
     _prealloc_lock: ClassVar[threading.Lock] = threading.Lock()
     # Set from AllReduce.__init__ via extra_attrs when the model is built.
     _prealloc_max_num_tokens: ClassVar[Optional[int]] = None
@@ -3553,7 +3552,6 @@ def record_stream(tensor: torch.Tensor, stream_id: int) -> None:
 
 
 class Fp4GemmAllreduceRunner(TunableRunner):
-    supports_timing_cache = False
     runner_dict = dict()
     tuning_config = TuningConfig(dynamic_tensor_specs=(DynamicTensorSpec(
         0, 0, get_last_power_of_2_num_tokens_buckets,

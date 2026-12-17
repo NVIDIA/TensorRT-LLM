@@ -46,7 +46,6 @@ DIGESTS = {
 }
 VERSIONS = {
     "architecture": "sm100",
-    "gpu": "NVIDIA GB300",
     "driver": "580.1",
     "cuda": "13.1",
     "abi": "cpython-312-x86_64-linux-gnu",
@@ -61,7 +60,7 @@ MTIME_NS = 1_600_000_000_000_000_000
 # A FlashInfer JIT build in a rank's workspace.
 OP = ".cache/flashinfer/0.7.3/103a/cached_ops/op"
 # The units of the files that _fill writes.
-FILLED_UNITS = 9
+FILLED_UNITS = 8
 
 
 def _module() -> ModuleType:
@@ -155,7 +154,6 @@ def _fill(kc: ModuleType, root: Path) -> dict[str, Path]:
         dirs["CUDA_CACHE_PATH"] / "ComputeCache" / "0" / "entry": b"ptx",
         dirs["TRTLLM_GEN_JIT_CACHE_DIR"] / "fmha.cubin": b"fmha",
         dirs["DG_JIT_CACHE_DIR"] / "cache" / "kernel.cubin": b"gemm",
-        dirs["TRTLLM_AUTOTUNER_TIMING_CACHE_DIR"] / "ab" / "ab12.json": b'{"v":1,"tactics":{}}',
         # Left out: a module's kernels, locks and temporary files.
         dirs["TRTLLM_CUTE_DSL_CACHE_DIR"] / "kernels" / "mod" / "k.bin": b"kernels",
         workspaces / "rank-0" / ".lock": b"",
@@ -255,13 +253,12 @@ def test_store_then_load_round_trip(
         "cuda/ComputeCache/0/entry",
         "trtllm_gen/1111111111111111/fmha.cubin",
         "deep_gemm/2222222222222222/cache/kernel.cubin",
-        "autotuner_timings/ab/ab12.json",
     }
     summary = json.loads(summary_path.read_text())
     assert (summary["state"], summary["units"], summary["files"], summary["failed_units"]) == (
         "warm:3118-job",
         FILLED_UNITS,
-        10,
+        9,
         0,
     )
     loaded = dest / "triton" / "abc" / "kernel.cubin"
@@ -528,15 +525,11 @@ def test_types_follow_the_versions_of_each_cache(
     kc: ModuleType, versions: dict, store: Path, tmp_path: Path
 ):
     _first_run(kc, store, tmp_path)
-    # Triton's version keys the units of Triton, Inductor, and autotuner timings.
+    # Triton's version keys the units of Triton and of Inductor.
     versions["triton"] = "3.6"
     state, summary = _load(kc, store, tmp_path / "dest")
-    assert (state, summary["units"]) == ("warm:1-job", FILLED_UNITS - 3)
-    assert not {
-        "triton/abc/kernel.cubin",
-        "inductor/fxgraph/ab/graph",
-        "autotuner_timings/ab/ab12.json",
-    } & _files(tmp_path / "dest")
+    assert (state, summary["units"]) == ("warm:1-job", FILLED_UNITS - 2)
+    assert not {"triton/abc/kernel.cubin", "inductor/fxgraph/ab/graph"} & _files(tmp_path / "dest")
     versions["architecture"] = "sm103"
     assert _load(kc, store, tmp_path / "other")[0] == "cold"
 
@@ -740,24 +733,17 @@ def test_ninja_keeps_a_loaded_build_of_reinstalled_sources(
 
 def test_node_versions_name_the_gpu_and_the_libraries(monkeypatch: pytest.MonkeyPatch):
     module = _module()
-    monkeypatch.setattr(module, "_query_gpu", lambda *fields: ["10.3", "580.1", "NVIDIA GB300"])
+    monkeypatch.setattr(module, "_query_gpu", lambda *fields: ["10.3", "580.1"])
     monkeypatch.setattr(module, "_cuda_version", lambda: "13.1.0")
     monkeypatch.setattr(module, "_distribution_versions", lambda: {"torch": "2.10"})
     assert module.node_versions() == {
         "architecture": "sm103",
-        "gpu": "NVIDIA GB300",
         "driver": "580.1",
         "cuda": "13.1.0",
         "abi": sysconfig.get_config_var("SOABI"),
         "torch": "2.10",
     }
-    for gpu in (
-        None,
-        ["10.3", "[N/A]", "NVIDIA GB300"],
-        ["unknown", "580.1", "NVIDIA GB300"],
-        ["10.3", "580.1", "[N/A]"],
-        ["10.3", "580.1", ""],
-    ):
+    for gpu in (None, ["10.3", "[N/A]"], ["unknown", "580.1"]):
         monkeypatch.setattr(module, "_query_gpu", lambda *fields, gpu=gpu: gpu)
         assert module.node_versions() is None
 
@@ -776,7 +762,6 @@ def test_configure_points_the_caches_that_are_not_set_into_the_directory(
         "CUDA_CACHE_PATH": str(root / "cuda"),
         "TRTLLM_GEN_JIT_CACHE_DIR": str(root / "trtllm_gen" / "1111111111111111"),
         "DG_JIT_CACHE_DIR": str(root / "deep_gemm" / "2222222222222222"),
-        "TRTLLM_AUTOTUNER_TIMING_CACHE_DIR": str(root / "autotuner_timings"),
     }
     assert environ == {kc.KERNEL_CACHE_DIR_ENV: "~/kernels", "TRITON_CACHE_DIR": "/mine", **changed}
     assert kc.flashinfer_workspace_root(environ) == changed["FLASHINFER_WORKSPACE_BASE"]
@@ -898,78 +883,3 @@ def test_usage_tells_the_loaded_files_that_processes_read_from_new_ones(
     assert (rows["triton"]["used_bytes"], rows["triton"]["new_bytes"]) == (5, 3)
     cute = rows["trtllm_cute_dsl"]
     assert (cute["loaded_files"], cute["used_files"], cute["new_files"]) == (1, 0, 0)
-
-
-def test_newest_wins_cache_overwrites_updated_timings_and_tracks_unchanged_as_used(
-    kc: ModuleType, store: Path, tmp_path: Path
-):
-    run1 = tmp_path / "run1"
-    assert _load(kc, store, run1)[0] == "cold"
-    timings1 = _dirs(kc, run1)["TRTLLM_AUTOTUNER_TIMING_CACHE_DIR"]
-    for sub, payload in (("aa/u1.json", b'{"ms":1.0}'), ("bb/u2.json", b'{"ms":2.0}')):
-        p = timings1 / sub
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(payload)
-        os.utime(p, ns=(MTIME_NS, MTIME_NS))
-    assert _publish(kc, store, run1, "1-job")
-
-    # Run 2 loads warm, reads bb/u2.json without modifying it, and overwrites aa/u1.json with a
-    # newer timing written after load_pool.
-    run2 = tmp_path / "run2"
-    assert _load(kc, store, run2)[0] == "warm:1-job"
-    timings2 = _dirs(kc, run2)["TRTLLM_AUTOTUNER_TIMING_CACHE_DIR"]
-    _read_later(timings2 / "bb" / "u2.json")
-    (timings2 / "aa" / "u1.json").write_bytes(b'{"ms":0.5}')
-    assert _publish(kc, store, run2, "2-job", node=1)
-
-    rec2 = next(r for r in _records(store, "2-job") if "/autotuner_timings/" in str(r))
-    data2 = json.loads(rec2.read_text())
-    assert set(data2["units"]) == {"aa/u1.json"}
-    assert json.loads((rec2.parents[1] / "used" / rec2.name).read_text())["used"] == ["bb/u2.json"]
-
-    # Run 3 loads the overwritten timing for aa/u1.json and the preserved timing for bb/u2.json.
-    run3 = tmp_path / "run3"
-    assert _load(kc, store, run3)[0] == "warm:2-job"
-    assert (run3 / "autotuner_timings" / "aa" / "u1.json").read_bytes() == b'{"ms":0.5}'
-    assert (run3 / "autotuner_timings" / "bb" / "u2.json").read_bytes() == b'{"ms":2.0}'
-
-
-def test_newest_wins_prune_drops_superseded_timing_records_and_objects(
-    kc: ModuleType, store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    def run(name: str, data: bytes, days_ago: float = 0.0) -> None:
-        run_dir = tmp_path / name
-        _load(kc, store, run_dir)
-        timings = _dirs(kc, run_dir)["TRTLLM_AUTOTUNER_TIMING_CACHE_DIR"]
-        p = timings / "aa" / "u1.json"
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(data)
-        assert _publish_days_ago(kc, monkeypatch, days_ago, store, run_dir, name, keep_days=10)
-
-    run("1-job", b'{"ms":3.0}', days_ago=12)
-    run("2-job", b'{"ms":2.0}', days_ago=5)
-    day_ago = time.time() - 2 * 24 * 3600
-    os.utime(_object(store, b'{"ms":3.0}'), (day_ago, day_ago))
-    run("3-job", b'{"ms":1.0}')
-
-    # 1-job stored more than 10 days ago and 3-job superseded its timings, so both its record and
-    # old object go.
-    assert _records(store, "1-job") == []
-    with pytest.raises(StopIteration):
-        _object(store, b'{"ms":3.0}')
-    dest = tmp_path / "dest"
-    assert _load(kc, store, dest)[0] == "warm:3-job"
-    assert (dest / "autotuner_timings" / "aa" / "u1.json").read_bytes() == b'{"ms":1.0}'
-
-
-def test_autotuner_timing_type_key_separates_gpu_models(
-    kc: ModuleType, versions: dict, store: Path, tmp_path: Path
-):
-    _first_run(kc, store, tmp_path)
-    # Different GPU SKU with the same architecture keeps JIT caches but isolates timings.
-    versions["gpu"] = "NVIDIA B200"
-    dest = tmp_path / "dest"
-    state, summary = _load(kc, store, dest)
-    assert (state, summary["units"]) == ("warm:1-job", FILLED_UNITS - 1)
-    assert "autotuner_timings/ab/ab12.json" not in _files(dest)
-    assert "triton/abc/kernel.cubin" in _files(dest)
