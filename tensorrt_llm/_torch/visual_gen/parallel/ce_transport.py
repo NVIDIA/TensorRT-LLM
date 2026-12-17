@@ -25,8 +25,11 @@ from tensorrt_llm.logger import logger
 from .symm_mem_pool import SymmMemPool, probe_symmetric_memory
 
 
-def _peer_atomics_error(member_ids: list[str]) -> str:
-    """Check outgoing system-scope atomics to each member using this process's CUDA ordinals."""
+def _peer_atomics_error(member_ids: list[str], ranks: list[int] | None = None) -> str:
+    """Check outgoing system-scope atomics to each member using this process's CUDA ordinals.
+
+    ``ranks`` names the members in messages (group ranks); by default their list positions.
+    """
     if not all(member_ids) or len(set(member_ids)) != len(member_ids):
         return "the group does not identify distinct CUDA devices"
     try:
@@ -38,7 +41,7 @@ def _peer_atomics_error(member_ids: list[str]) -> str:
         }
         # The pool probe requires the target device to be this rank's current CUDA device.
         src = torch.cuda.current_device()
-        for rank, uuid in enumerate(member_ids):
+        for rank, uuid in zip(ranks if ranks is not None else range(len(member_ids)), member_ids):
             dst = visible.get(uuid)
             if dst is None:
                 return f"rank {rank} GPU is not visible locally; CE requires single-node peer visibility"
