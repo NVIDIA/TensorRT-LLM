@@ -330,3 +330,26 @@ def test_torch_compile_leaves_a_skipped_vae_alone(monkeypatch):
     pipeline.pipeline_config = SimpleNamespace(torch_compile=SimpleNamespace(enable_fullgraph=True))
     pipeline.vae = None
     pipeline.torch_compile()
+
+
+@requires_cuda
+def test_decoder_cuda_graph_replay_matches_eager_and_separates_autocast_dtypes():
+    vae = _tiny_vae()
+    _prepare_vae_decoder(vae)
+    vae.decoder_graph_max_shapes = 2
+    z = _latent(vae, frames=2, tiles=1)
+    with torch.inference_mode(), torch.autocast("cuda", torch.float16):
+        expected = _reference_decode_clip(vae, z)
+        # First call warms, second captures, third replays.
+        warm = vae._decode_clip(z)
+        captured = vae._decode_clip(z)
+        replayed = vae._decode_clip(z)
+    assert torch.equal(warm, expected)
+    assert torch.equal(captured, expected)
+    assert torch.equal(replayed, expected)
+    assert len(vae._vae_graphs) == 1
+
+    # Different autocast dtype gets a distinct key rather than reusing the FP16 graph.
+    with torch.inference_mode(), torch.autocast("cuda", torch.bfloat16):
+        vae._decode_clip(z)
+    assert len(vae._vae_graphs) == 2

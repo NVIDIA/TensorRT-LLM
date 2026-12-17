@@ -14,6 +14,7 @@ from torch import nn
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.nvfp4_gemm import nvfp4_gemm
 from tensorrt_llm._torch.modules.low_m_gemm import low_m_gemm_dispatcher, low_m_gemm_takes_rows
+from tensorrt_llm._torch.utils import Fp4QuantizedTensor
 from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.gemm.bf16_gemm_quack import bf16_gemm_quack
 from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.quantization.fp8_block_weight_layout import (
     fp8_block_weight_layout,
@@ -253,18 +254,30 @@ class H3Nvfp4LinearStrategy(H3LinearStrategy):
             linear.weight.data = F.pad(linear.weight, (0, pad_k, 0, pad_n))
 
     def forward(
-        self, linear: Linear, x: torch.Tensor | tuple, bias: torch.Tensor | None
+        self,
+        linear: Linear,
+        x: torch.Tensor | tuple | Fp4QuantizedTensor,
+        bias: torch.Tensor | None,
     ) -> torch.Tensor:
-        assert isinstance(x, torch.Tensor)
         orig = x.shape
-        x = x.reshape(-1, orig[-1])
-        if linear.has_static_input_scale and not linear.force_dynamic_quantization:
-            scale, alpha = linear.input_scale, linear.alpha
+        if isinstance(x, Fp4QuantizedTensor):
+            if not linear.has_static_input_scale or linear.force_dynamic_quantization:
+                raise ValueError("Packed NVFP4 inputs require a static calibrated consumer")
+            if not x.is_sf_swizzled or x.reciprocal_scale is not None:
+                raise ValueError("H3 packed NVFP4 inputs require static swizzled scales")
+            q = x.fp4_tensor.reshape(-1, orig[-1])
+            sf = x.scaling_factor
+            alpha = linear.alpha
         else:
-            amax = x.abs().amax().float()
-            scale = (448.0 * 6.0) / amax
-            alpha = (amax / (448.0 * 6.0)) * linear.weight_scale_2
-        q, sf = tunable_fp4_quantize(x, scale, 16)
+            assert isinstance(x, torch.Tensor)
+            x = x.reshape(-1, orig[-1])
+            if linear.has_static_input_scale and not linear.force_dynamic_quantization:
+                scale, alpha = linear.input_scale, linear.alpha
+            else:
+                amax = x.abs().amax().float()
+                scale = (448.0 * 6.0) / amax
+                alpha = (amax / (448.0 * 6.0)) * linear.weight_scale_2
+            q, sf = tunable_fp4_quantize(x, scale, 16)
         kind, group = linear.output_allocation()
         fuse_bias = (
             bias is not None

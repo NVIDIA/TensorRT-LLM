@@ -54,6 +54,9 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.att
     H3PaddingDelivery,
     H3PrimsRoutedAttention,
 )
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.cudnn_prefix import (
+    H3CudnnPrefixAttention,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.ulysses_attention import (
     H3UlyssesAttention,
 )
@@ -135,6 +138,54 @@ def _make_model_config(
         mapping=Mapping(),
         attention=AttentionConfig(backend="VANILLA"),
     )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("scenario", [None, "nvfp4_sm107_u1_u4", "fp8_sm103_107_u4"])
+def test_scenario_refiner_geometry_is_chosen_during_construction(monkeypatch, scenario):
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 4)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group: 0)
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention._cudnn_sdpa._library_version",
+        lambda: 90100,
+    )
+    config = _make_model_config(
+        num_layers=1, num_refiner_layers=1, num_attention_heads=56, attention_head_dim=128
+    )
+    group = object()
+    mapping = SimpleNamespace(
+        ulysses_size=4,
+        cp_size=1,
+        ring_size=1,
+        cfg_size=1,
+        seq_size=4,
+        seq_rank=0,
+        seq_group=lambda: group,
+        ulysses_group=group,
+    )
+    config.visual_gen_mapping = mapping
+    config.parallel = ParallelConfig(ulysses_size=4)
+    config.attention = AttentionConfig(
+        backend="CUDNN", quant_attention_config=QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8")
+    )
+    model = h3.MiniMaxH3Transformer3DModel(config, scenario=scenario)
+    trunk = model.transformer_blocks[0].attn.attn
+    refiner = model.token_refiner.refiner_blocks[0].attn.attn
+    assert model.sharder.size == 4
+    assert isinstance(trunk, H3UlyssesAttention)
+    assert trunk.inner.num_heads == 14
+    assert trunk.inner.runner.num_heads == 14
+    if scenario == "fp8_sm103_107_u4":
+        assert model.token_refiner.sharder.size == 1
+        assert not isinstance(refiner, H3UlyssesAttention)
+        assert refiner.num_heads == 56
+        assert refiner.runner.num_heads == 56
+    else:
+        assert model.token_refiner.sharder.size == 4
+        assert isinstance(refiner, H3UlyssesAttention)
+        assert refiner.inner.num_heads == 14
+        assert refiner.inner.runner.num_heads == 14
+    assert config.visual_gen_mapping is mapping
 
 
 def _make_dynamic_fp8_model_config(**overrides: object) -> DiffusionModelConfig:
@@ -1694,6 +1745,66 @@ def test_bf16_blocks_run_the_fused_swiglu_epilogue(monkeypatch: pytest.MonkeyPat
     torch.cuda.synchronize()
 
 
+@pytest.mark.parametrize("scenario", ["nvfp4_sm107_u1_u4", "fp8_sm107_u1", "fp8_sm103_107_u4"])
+def test_admitted_scenario_takes_the_mask_and_a_prefix_refiner(scenario: str) -> None:
+    """An admitted scenario turns on mask delivery that plain CUDNN attention declines."""
+    config = _make_model_config()
+    config.attention = _attention_config("CUDNN+FP8")
+    model = h3.MiniMaxH3Transformer3DModel(config, scenario=scenario)
+    assert not model._supports_key_padding_mask
+    assert not model.token_refiner._supports_key_padding_mask
+
+    model.configure_scenario(scenario)
+
+    refiner = model.token_refiner
+    assert model._padding_delivery is H3PaddingDelivery.MASK
+    assert model._supports_key_padding_mask and model._requires_trailing_padding
+    assert refiner._padding_delivery is H3PaddingDelivery.MASK
+    assert refiner._mask_with_prefix_length
+    for block in refiner.refiner_blocks:
+        assert isinstance(block.attn.attn, H3CudnnPrefixAttention)
+    assert all(block._h3_scenario == scenario for block in model.transformer_blocks)
+
+
+@pytest.mark.parametrize("sequence_length", [7, 8])
+def test_scenario_refiner_passes_the_prefix_length_beside_the_mask(sequence_length: int) -> None:
+    world_size = 4
+    hidden = torch.arange(sequence_length * 4, dtype=torch.float32).reshape(1, sequence_length, 4)
+    padded = sequence_length != 8
+    seen = []
+
+    class Sharder:
+        size = world_size
+
+        def shard(self, tensor, dim):
+            return tensor.chunk(world_size, dim=dim)[0]
+
+        def gather(self, tensor, dim, unpad_to):
+            assert unpad_to == sequence_length
+            return tensor
+
+    class Block(nn.Module):
+        def forward(self, tensor, key_padding_mask, valid_seq_len):
+            seen.append((key_padding_mask, valid_seq_len))
+            return tensor
+
+    refiner = h3.MiniMaxH3TokenRefiner.__new__(h3.MiniMaxH3TokenRefiner)
+    nn.Module.__init__(refiner)
+    refiner._padding_delivery = H3PaddingDelivery.MASK
+    refiner._mask_with_prefix_length = True
+    refiner.sharder = Sharder()
+    refiner.refiner_blocks = nn.ModuleList([Block()])
+    refiner.final_norm = nn.Identity()
+    refiner(hidden)
+
+    mask, valid_seq_len = seen[0]
+    if padded:
+        assert valid_seq_len == sequence_length
+        assert mask.tolist() == [[True] * sequence_length + [False]]
+    else:
+        assert mask is None and valid_seq_len is None
+
+
 @pytest.mark.parametrize("world_size", [2, 4, 8])
 @pytest.mark.parametrize("sequence_length", [1, 7, 8, 9, 16])
 @pytest.mark.parametrize("backend", ["VANILLA", "TRTLLM", "FLASHINFER"])
@@ -2189,6 +2300,21 @@ def test_static_nvfp4_forward_passes_the_checkpoint_activation_scale(
         expected_alpha = 8.0 / (448.0 * 6.0) * 0.5
     torch.testing.assert_close(calls["scale"], torch.tensor(expected_scale))
     torch.testing.assert_close(calls["alpha"], torch.tensor(expected_alpha))
+
+    packed = linear_strategies.Fp4QuantizedTensor(
+        torch.zeros(1, 2, 16, dtype=torch.uint8), torch.ones(512, dtype=torch.uint8)
+    )
+    monkeypatch.setattr(
+        linear_strategies,
+        "tunable_fp4_quantize",
+        lambda *args: pytest.fail("packed input was requantized"),
+    )
+    if static:
+        assert projection(packed).shape == (1, 2, 32)
+        torch.testing.assert_close(calls["alpha"], torch.tensor(expected_alpha))
+    else:
+        with pytest.raises(ValueError, match="static calibrated consumer"):
+            projection(packed)
 
 
 @pytest.mark.parametrize("quant_algo", [QuantAlgo.NVFP4, QuantAlgo.FP8])

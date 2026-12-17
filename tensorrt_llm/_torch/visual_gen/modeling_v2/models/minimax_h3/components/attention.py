@@ -32,6 +32,7 @@ from .attention_adapters.dispatch import create_h3_attention
 from .attention_adapters.runtime import H3AttentionRuntime
 from .linear import Linear, shard_bounds
 from .norm import PerHeadRMSNorm
+from .nvfp4_scenario import forward_nvfp4_attention
 from .ulysses_attention import H3UlyssesAttention, wrap_parallel_attention
 from .ulysses_peer_write_attention import H3UlyssesPeerWriteAttention
 
@@ -101,6 +102,8 @@ class MiniMaxH3Attention(nn.Module):
         attention_runtime: H3AttentionRuntime | None = None,
     ) -> None:
         super().__init__()
+        self._h3_scenario = None
+        self.layer_idx = layer_idx
         self.head_dim = attention_head_dim
         self.qk_norm = True
         self.fuse_qk_norm_rope = True
@@ -270,6 +273,10 @@ class MiniMaxH3Attention(nn.Module):
         vsa_metadata: H3VSAMetadata | None = None,
         token_tags: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if self._h3_scenario == "nvfp4_sm107_u1_u4":
+            return forward_nvfp4_attention(
+                self, hidden_states, rotary_emb, key_padding_mask, valid_seq_len
+            )
         if self.use_async_ulysses:
             return self.forward_async(
                 hidden_states,
