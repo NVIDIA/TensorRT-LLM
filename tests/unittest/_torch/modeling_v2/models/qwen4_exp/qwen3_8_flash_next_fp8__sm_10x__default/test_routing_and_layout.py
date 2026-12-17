@@ -309,6 +309,14 @@ def test_every_layout_is_admitted_on_every_served_gpu(on_sm103, monkeypatch, gpu
             {},
             "draft length",
         ),
+        (
+            dict(
+                member="tp1",
+                spec_config=MTPDecodingConfig(max_draft_len=3, draft_len_schedule={4: 3, 8: 0}),
+            ),
+            {},
+            "draft length",
+        ),
         (dict(world_size=2, tp_size=1, pp_size=2), {}, "the qwen4_exp targets serve"),
         (dict(MEMBERS["tep4"], gpus_per_node=2), {}, "the qwen4_exp targets serve"),
         (dict(MEMBERS["dep4"], enable_lm_head_tp_in_adp=True), {}, "the qwen4_exp targets serve"),
