@@ -1330,6 +1330,8 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
     @override
     def release_request(self, request: LlmRequest) -> None:
         self._finish_reasons_handler.release_request(request)
+        if self._embedding_bias_cache is not None:
+            self._embedding_bias_cache.release_request(request)
         # The staged batch is reused only by the same requests on a later step, which a released
         # request never joins again; dropping it keeps it from holding the request (and the
         # outputs it owns, such as generation logits) after its output was returned.
@@ -2780,20 +2782,23 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         seq_slots_cuda = seq_slots_host.to(device="cuda", dtype=torch.int64, non_blocking=True)
         seq_lens_cuda = seq_lens_host.to(device="cuda", non_blocking=True)
 
-        # Handle embedding bias
-        if self._embedding_bias_cache is None:
-            # Always initializing to ensure correct KV cache sizing
-            self._embedding_bias_cache = EmbeddingBiasCache(
-                logit_dtype=logits_cuda.dtype,
-                vocab_size=logits_cuda.size(-1),
-                max_seq_slots=self.max_num_sequences,
-                device=logits_cuda.device,
+        # Handle embedding bias (only instantiate the cache on first biased request;
+        # sparse buffers are small and allocated per biased request).
+        if self._embedding_bias_cache is not None or any(
+            req.py_embedding_bias for req in sampling_requests
+        ):
+            if self._embedding_bias_cache is None:
+                self._embedding_bias_cache = EmbeddingBiasCache(
+                    logit_dtype=logits_cuda.dtype,
+                    vocab_size=logits_cuda.size(-1),
+                    max_seq_slots=self.max_num_sequences,
+                    device=logits_cuda.device,
+                )
+            self._embedding_bias_cache.apply_bias(
+                logits_cuda,
+                sampling_requests,
+                sampling_requests_metadata.req_num_generated_tokens,
             )
-        self._embedding_bias_cache.apply_bias(
-            logits_cuda,
-            sampling_requests,
-            sampling_requests_metadata.req_num_steps,
-        )
 
         # Apply repetition/presence/frequency penalties in place, before the greedy fast
         # path, so both greedy and grouped-sampling logits are penalized. With beam search
