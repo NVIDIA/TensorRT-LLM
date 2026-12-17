@@ -15,7 +15,6 @@ import torch
 ray = pytest.importorskip("ray")
 
 
-@ray.remote(num_gpus=1, max_restarts=1)
 class VoteWorker:
     def __init__(self, rank):
         from tensorrt_llm.executor.ray.gpu_worker import RayWorkerWrapper
@@ -124,6 +123,9 @@ class VoteWorker:
         return True
 
 
+RemoteVoteWorker = ray.remote(num_gpus=1, max_restarts=1)(VoteWorker)
+
+
 def _driver(workers):
     from tensorrt_llm.llmapi.engine_client.ray_executor import RayExecutor
 
@@ -147,7 +149,6 @@ def _driver(workers):
     return driver
 
 
-@ray.remote(num_cpus=0)
 class _Blocked:
     def __init__(self):
         self.entered = asyncio.Event()
@@ -160,7 +161,9 @@ class _Blocked:
         await self.entered.wait()
 
 
-@ray.remote(num_cpus=0.25, max_restarts=1)
+_RemoteBlocked = ray.remote(num_cpus=0)(_Blocked)
+
+
 class _StartingWorker:
     def __init__(self, rank, signal):
         self.rank, self.signal = rank, signal
@@ -175,13 +178,16 @@ class _StartingWorker:
             raise SymmetricMemoryRendezvousError("injected import failure")
 
 
+_RemoteStartingWorker = ray.remote(num_cpus=0.25, max_restarts=1)(_StartingWorker)
+
+
 @pytest.mark.gpu2
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 def test_native_rendezvous_failure_stops_all_ray_workers(setup_ray_cluster, asynchronous):
     from tensorrt_llm._errors import SymmetricMemoryRendezvousError
 
-    signal = _Blocked.remote()
-    workers = [_StartingWorker.remote(rank, signal) for rank in range(2)]
+    signal = _RemoteBlocked.remote()
+    workers = [_RemoteStartingWorker.remote(rank, signal) for rank in range(2)]
     driver = _driver(workers)
     client = driver.rpc_client
     try:
@@ -208,9 +214,9 @@ def test_native_rendezvous_failure_stops_all_ray_workers(setup_ray_cluster, asyn
 @pytest.mark.parametrize("fault", ["put_error", "missing_peer", "blocked_receiver"])
 def test_live_vote_failure_stops_worker_group(fault, setup_ray_cluster):
     from tensorrt_llm.executor.utils import EngineDeadError
-    from tensorrt_llm.llmapi.engine_client.ray_executor import _VoteGate
+    from tensorrt_llm.llmapi.engine_client.ray_executor import _RemoteVoteGate
 
-    worker = VoteWorker.options(
+    worker = RemoteVoteWorker.options(
         runtime_env={"env_vars": {"TLLM_DISABLE_MPI": "1", "TLLM_CUDA_OBJECT_COLLECTIVES": "1"}}
     )
     workers = [worker.remote(rank) for rank in range(2)]
@@ -221,7 +227,7 @@ def test_live_vote_failure_stops_worker_group(fault, setup_ray_cluster):
         port = ray.get(workers[0].start_store.remote(driver.master_address), timeout=90)
         ray.get([w.prepare.remote(driver.master_address, port) for w in workers], timeout=150)
         driver._vote_port = port
-        driver._gate = _VoteGate.remote(2)
+        driver._gate = _RemoteVoteGate.remote(2)
         if fault == "blocked_receiver":
             asyncio.run(driver.setup_engine_remote_async())
         else:

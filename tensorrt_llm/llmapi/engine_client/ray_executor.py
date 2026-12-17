@@ -57,7 +57,6 @@ __all__ = [
 _MEMORY_OPERATION_TIMEOUT_S = 300.0
 
 
-@ray.remote(num_cpus=0)
 class _VoteGate:
     """One-shot rendezvous. The driver also watches the setup RPCs for actor loss."""
 
@@ -88,6 +87,9 @@ class _VoteGate:
 
     async def acknowledge(self):
         self.ready.set()
+
+
+_RemoteVoteGate = ray.remote(num_cpus=0)(_VoteGate)
 
 
 class RayExecutor(RpcExecutorMixin, GenerationExecutor):
@@ -305,7 +307,7 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
         with self._shutdown_lock:
             self._transition("starting", "workers")
             if any(requested):
-                self._gate = _VoteGate.remote(len(self.workers))
+                self._gate = _RemoteVoteGate.remote(len(self.workers))
 
     def _setup_engine(self):
         gate = self._gate
