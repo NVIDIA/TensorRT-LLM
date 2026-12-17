@@ -408,7 +408,8 @@ class _FfmpegCliEncoder(_VideoEncoder):
                 audio_output_args = ["-c:a", "aac", "-shortest"]
 
             ffmpeg_path = _get_ffmpeg_path()
-            x264 = _x264_settings.get()
+            # VideoEncodingConfig is for MP4 output; other containers keep the defaults.
+            x264 = _x264_settings.get() if output_path.lower().endswith(".mp4") else X264Settings()
             cmd = [
                 ffmpeg_path,
                 "-y",

@@ -1022,6 +1022,12 @@ def test_mp4_settings_come_from_the_client_video_encoding_config(tmp_path, batch
 
 def _saved_x264(output, path, **save_kwargs):
     """The libx264 preset and CRF of the ffmpeg command one ``save`` runs."""
+    (settings,) = _saved_x264_per_file(output, path, **save_kwargs)
+    return settings
+
+
+def _saved_x264_per_file(output, path, **save_kwargs):
+    """The libx264 preset and CRF of each ffmpeg command one ``save`` runs, in file order."""
     commands = []
     process = MagicMock(returncode=0)
     process.communicate.return_value = (b"", b"")
@@ -1038,8 +1044,25 @@ def _saved_x264(output, path, **save_kwargs):
         stack.enter_context(patch.object(encoding.subprocess, "Popen", side_effect=popen))
         stack.enter_context(patch.dict("os.environ", {encoding._PIPE_MODE_ENV: "serial"}))
         output.save(path, **save_kwargs)
-    (cmd,) = commands
-    return cmd[cmd.index("-preset") + 1], cmd[cmd.index("-crf") + 1]
+    return [(cmd[cmd.index("-preset") + 1], cmd[cmd.index("-crf") + 1]) for cmd in commands]
+
+
+@pytest.mark.parametrize(
+    ("names", "save_kwargs", "expected"),
+    [
+        ("out.avi", {"format": "avi"}, [("medium", "23")]),
+        ("out.avi", {}, [("medium", "23")]),
+        (["a.avi", "b.mp4"], {}, [("medium", "23"), ("ultrafast", "18")]),
+    ],
+    ids=["explicit-avi", "inferred-avi", "mixed-batch"],
+)
+def test_mp4_settings_leave_avi_on_the_ffmpeg_defaults(tmp_path, names, save_kwargs, expected):
+    batch = len(names) if isinstance(names, list) else 1
+    output = VisualGenOutput(video=torch.zeros(batch, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24)
+    output._x264 = encoding.X264Settings("ultrafast", 18)
+    path = [tmp_path / n for n in names] if isinstance(names, list) else tmp_path / names
+    assert _saved_x264_per_file(output, path, **save_kwargs) == expected
+    assert encoding._x264_settings.get() == encoding.X264Settings()
 
 
 @pytest.mark.parametrize(

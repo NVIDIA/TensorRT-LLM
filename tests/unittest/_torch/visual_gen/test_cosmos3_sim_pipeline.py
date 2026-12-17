@@ -1830,3 +1830,54 @@ def test_decode_gpu_needs_the_chunks_decoded_during_the_rollout():
     for conflict in (dict(offloaded=["vae"]), dict(parallel_vae_size=2)):
         with pytest.raises(ValueError, match="needs the chunks decoded during the rollout"):
             pipe_with(gpu1, **conflict)._check_decode_device()
+
+
+def _chunk_pipe():
+    """A pipeline with what ``_rollout_chunk`` reads: a transformer that returns ones,
+    the profiler off, and a request's work log."""
+    pipe = Cosmos3SimPipeline.__new__(Cosmos3SimPipeline)
+    pipe._device = torch.device("cpu")
+    pipe.pipeline_config = SimpleNamespace(torch_dtype=torch.float32)
+    pipe._profiler = SimpleNamespace(enabled=False)
+    pipe._is_warmup = False
+    pipe.denoise_progress = []
+    pipe._tf = Mock()
+    pipe._tf.forward_causal.side_effect = lambda x, t, **kw: SimpleNamespace(
+        video=torch.ones_like(x)
+    )
+    return pipe
+
+
+@pytest.mark.parametrize("commit", [False, True], ids=["last", "committed"])
+def test_rollout_chunk_records_each_generated_chunk_once(commit):
+    """A generated chunk records one loop of the whole schedule; its clean pass is not a
+    step. A first frame the request gives records nothing."""
+    pipe = _chunk_pipe()
+    steps = SimpleNamespace(
+        timesteps=torch.tensor([900.0, 500.0, 100.0]), step=lambda i, v, x, g: x + v
+    )
+    ro = SimpleNamespace(
+        kv_cache=Mock(),
+        request=SimpleNamespace(frame_rate=24.0, action_fps=24.0),
+        steps=steps,
+        text_len=3,
+        null_actions=False,
+        offload=None,
+        first_frame=None,
+        latent_shape=(2, 2, 2),
+        seed=0,
+    )
+    action = torch.zeros(1, 4, 8)
+
+    x = pipe._rollout_chunk(ro, 1, 3, action, commit=commit)
+    assert x.shape == (1, 2, 2, 2, 2)
+    assert pipe.denoise_progress == [[3, 3]]
+    assert pipe._tf.forward_causal.call_count == 3 + commit
+    assert ro.kv_cache.commit.call_count == commit
+
+    pipe.denoise_progress.clear()
+    pipe._tf.forward_causal.reset_mock()
+    ro.first_frame = torch.zeros(1, 2, 1, 2, 2)
+    assert pipe._rollout_chunk(ro, 0, 1, action, commit=commit) is ro.first_frame
+    assert pipe.denoise_progress == []
+    assert pipe._tf.forward_causal.call_count == commit
