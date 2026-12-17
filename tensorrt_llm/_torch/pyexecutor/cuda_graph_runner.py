@@ -24,7 +24,8 @@ from ..attention.backends.interface import GraphVariant
 from ..attention.backends.trtllm import TrtllmAttentionMetadata
 from ..distributed import Distributed
 from ..hostfunc import HOSTFUNC_USER_DATA_HANDLES, record_hostfunc_graph_replay
-from ..memory_buffer_utils import Buffers, get_memory_buffers
+from ..memory.monitor.claims import claim_attention_metadata, claim_buffer_pool
+from ..memory_buffer_utils import Buffers, get_memory_buffers, release_guard
 from ..modules.multi_stream_utils import with_multi_stream
 from ..moe.expert_statistic import ExpertStatistic
 from ..nccl_window_graph import (nccl_window_graph_capture,
@@ -458,11 +459,14 @@ class CUDAGraphRunner:
 
         self.shared_static_tensors: Dict[str, torch.Tensor] = {}
         self.forward_scratch_buffers = Buffers()
+        claim_buffer_pool(self.forward_scratch_buffers)
         if self.enabled:
             self._create_shared_static_tensors()
         self.cuda_graph_meta_buffers = (Buffers()
                                         if config.private_metadata_buffers else
                                         get_memory_buffers())
+        if self.cuda_graph_meta_buffers is not get_memory_buffers():
+            claim_buffer_pool(self.cuda_graph_meta_buffers)
 
         # On-the-fly capture is disabled by default to prevent workspace
         # tensor reallocation from invalidating addresses baked into existing
@@ -1288,6 +1292,7 @@ class CUDAGraphRunner:
             )
             graph_attn_metadata.num_contexts = key.num_contexts
         assert graph_attn_metadata.is_cuda_graph
+        claim_attention_metadata(graph_attn_metadata)
 
         if enable_spec_decode:
             graph_spec_metadata = spec_metadata.create_cuda_graph_metadata(
@@ -1697,8 +1702,8 @@ class CUDAGraphRunner:
         finally:
             if prologue_pack is not None:
                 prologue_pack.on_graph_replay()
-            if prologue_copier is not None:
-                prologue_copier.on_graph_replay()
+        if prologue_copier is not None:
+            prologue_copier.on_graph_replay()
         if key in self._hostfunc_graph_keys:
             record_hostfunc_graph_replay()
         output_ref = self.graph_outputs[key]
@@ -2340,6 +2345,22 @@ class CUDAGraphRunner:
                 scheduled_requests.generation_requests = scheduled_requests.generation_requests[:
                                                                                                 -padding_size]
 
+    def retire_graphs(self, matches: Callable[[KeyType], bool]) -> None:
+        """Retire selected captures after their last replay has completed."""
+        for key in tuple(self.graphs):
+            if not matches(key):
+                continue
+            self.graphs[key].reset()
+            del self.graphs[key]
+            self.graph_outputs.pop(key, None)
+            with release_guard():
+                self.graph_metadata.pop(key, None)
+            self._step_input_prologue_keys.pop(key, None)
+            self._prologue_copiers.pop(key, None)
+            self._hostfunc_graph_keys.discard(key)
+            if self._adp_replay_key == key:
+                self._adp_replay_key = None
+
     def clear(self, *, release_nccl_window_owners: bool = True):
         """Releases all captured graphs and the associated memory pool."""
         graph_pool = self.memory_pool
@@ -2357,8 +2378,9 @@ class CUDAGraphRunner:
             graph.reset()
         self.graphs.clear()
         self.graph_outputs.clear()
-        self.graph_metadata.clear()
-        self.forward_scratch_buffers.buffers.clear()
+        with release_guard():
+            self.graph_metadata.clear()
+            self.forward_scratch_buffers.buffers.clear()
         self._hostfunc_graph_keys.clear()
         self._pre_replay_position_ids = None
         self._step_input_prologue_keys.clear()
@@ -2818,6 +2840,8 @@ class EncoderCUDAGraphRunner:
             self._create_shared_static_tensors()
         self.cuda_graph_meta_buffers = (Buffers() if self.is_encoder_decoder
                                         else get_memory_buffers())
+        if self.cuda_graph_meta_buffers is not get_memory_buffers():
+            claim_buffer_pool(self.cuda_graph_meta_buffers)
 
         self._capture_allowed = False
         self.is_warmup_only = False
@@ -3442,6 +3466,7 @@ class EncoderCUDAGraphRunner:
             encode_only=True,
         )
         assert graph_attn_metadata.is_cuda_graph
+        claim_attention_metadata(graph_attn_metadata)
 
         # Lock FMHA kernel launch params to the padded max_seq_len so the
         # cubin + grid dims stay constant across replays for this key.
@@ -3907,7 +3932,8 @@ class EncoderCUDAGraphRunner:
             graph.reset()
         self.graphs.clear()
         self.graph_outputs.clear()
-        self.graph_metadata.clear()
+        with release_guard():
+            self.graph_metadata.clear()
         del self.memory_pool
         self.memory_pool = None
         if release_nccl_window_owners and graph_pool is not None:

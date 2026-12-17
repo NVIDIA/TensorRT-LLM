@@ -149,6 +149,9 @@ class ExecutorRequestQueue:
         self._checkpoint_session: Optional[str] = None
         self._checkpoint_validation_token: Optional[str] = None
         self.batch_wait_timeout_ms = batch_wait_timeout_ms
+        # Optional predicate: when it returns True on a non-blocking fetch, the
+        # batch_wait_timeout_ms wait for more requests is skipped.
+        self.skip_batch_wait_when: Optional[Callable[[], bool]] = None
 
     def close_checkpoint_admission(self, session: str) -> None:
         """Latch public admission independently of memory sleep/wakeup.
@@ -565,6 +568,13 @@ class ExecutorRequestQueue:
             pass
 
         if not wait_for_batch or self.batch_wait_timeout_ms == 0:
+            return items
+
+        # A non-blocking fetch returns what the queue holds when the caller
+        # already has work for its next step.
+        if (timeout_secs is not None and timeout_secs <= 0
+                and self.skip_batch_wait_when is not None
+                and self.skip_batch_wait_when()):
             return items
 
         if len(items) >= self.max_batch_size:

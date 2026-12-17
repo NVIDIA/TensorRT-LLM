@@ -103,6 +103,24 @@ class H3NormMod(OpWrapper):
     ARCHS = frozenset({Arch.SM_100})
     CELLS = _CELLS
 
+    def can_use(
+        self,
+        *,
+        enabled: bool,
+        hidden_states: torch.Tensor,
+        norm_weight: torch.Tensor | None,
+        mod_out: torch.Tensor | None = None,
+    ) -> bool:
+        return (
+            enabled
+            and hidden_states.numel() > 0
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_cuda
+            and norm_weight is not None
+            and norm_weight.dtype == torch.bfloat16
+            and (mod_out is None or mod_out.dtype == torch.bfloat16)
+        )
+
     def __call__(self, x, w, mod, idx, eps, scale_col, shift_col):
         return fused_adaln.h3_norm_mod(x, w, mod, idx, eps, scale_col, shift_col)
 
@@ -116,6 +134,9 @@ class H3NormMod(OpWrapper):
 class H3GateResNormMod(OpWrapper):
     ARCHS = frozenset({Arch.SM_100})
     CELLS = _CELLS
+
+    def can_use(self, *, enabled: bool, hidden_states: torch.Tensor) -> bool:
+        return enabled and hidden_states.dtype == torch.bfloat16 and hidden_states.is_cuda
 
     def __call__(self, x, a, w, mod, idx, eps, gate_col, scale_col, shift_col):
         if _can_use_adaln_gate_res_norm_mod_cute(
@@ -161,6 +182,26 @@ class H3GateResNormModFinal(OpWrapper):
     ARCHS = frozenset({Arch.SM_100})
     CELLS = _CELLS
 
+    def can_use(
+        self,
+        *,
+        enabled: bool,
+        hidden_states: torch.Tensor,
+        norm_weight: torch.Tensor | None,
+        mod_out: torch.Tensor,
+    ) -> bool:
+        return (
+            enabled
+            and hidden_states.numel() > 0
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_cuda
+            and norm_weight is not None
+            and norm_weight.dtype == torch.bfloat16
+            and mod_out.dtype == torch.bfloat16
+            and mod_out.ndim == 2
+            and mod_out.shape[1] == 2 * hidden_states.shape[-1]
+        )
+
     def __call__(self, x, a, gate, w, mod, gate_idx, mod_idx, eps, scale_col, shift_col):
         return fused_adaln.h3_gate_res_norm_mod_final(
             x, a, gate, w, mod, gate_idx, mod_idx, eps, scale_col, shift_col
@@ -189,6 +230,11 @@ class H3GateResNormModFinal(OpWrapper):
         assert 0 <= scale_col < 2 and 0 <= shift_col < 2
         assert bool(((gate_idx >= 0) & (gate_idx < gate.shape[0])).all())
         assert bool(((mod_idx >= 0) & (mod_idx < mod.shape[0])).all())
+
+
+def h3_adaln_supported(hidden_size: int, dtype: torch.dtype) -> bool:
+    """Return True when fused H3 AdaLN kernels support ``hidden_size`` and ``dtype``."""
+    return fused_adaln.h3_adaln_supported(hidden_size, dtype)
 
 
 norm_mod = H3NormMod()

@@ -44,7 +44,9 @@ from ..attention.backends.sparse.csa2.decoder_replay import (
 )
 from ..attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
 from ..attention.backends.sparse.csa2.module import DeepseekV41Attention as CSA2Attention
+from ..attention.backends.sparse.csa2.module import MhcPrefillInput
 from ..attention.backends.sparse.csa2.params import CSA2Mode
+from ..autotuner import AutoTuner
 from ..configs.deepseek_v41 import (
     DeepseekV41QuantLayout,
     assert_weight_layout,
@@ -247,7 +249,7 @@ class DeepseekV41Attention(CSA2Attention):
             attended = torch.empty_like(projected[0])
 
             def attend_live_rows(*args):
-                self.attend_rows(*args, row_split.attn_metadata, row_split.rows)
+                self.attend_rows(*args, attn_metadata=row_split.attn_metadata, rows=row_split.rows)
 
             eager_on_graph(attend_live_rows)(hidden_states, positions, *projected, attended)
             return self._project_output(attended, positions)
@@ -382,6 +384,9 @@ _ENGRAM_CONTEXT_MIN_TOKENS = 256
 # MoE calls of up to this many rows (decode sizes, where the 8-row FC2 cubin tiles run in rounds) take the CuTe DSL
 # FC2 (MoEDecodeOptions.cute_fc2_rows).
 _MOE_CUTE_FC2_ROWS = 16
+# On SM103, native low-M tcgen05 FC1/FC2 kernels serve un-finalized attention-TP MoE calls up to this many rows
+# (MoEDecodeOptions.sm103_lowm_moe_rows).
+_MOE_SM103_LOWM_ROWS = 48
 
 
 @dataclass(frozen=True)
@@ -1457,11 +1462,22 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             residual, attn_pre, post_mix, comb_mix, layer_input, attn_coeff_event = boundary[:6]
             if mxfp8:
                 layer_input_mxfp8 = MxFp8QuantizedTensor(*boundary[6], is_sf_swizzled=True)
+            del boundary
         elif deferred:
             # Previous layer's post update + this boundary in one fused pair; `residual`
             # becomes the materialized stream that this layer's post_mapping needs.
             mxfp8 = self.self_attn.takes_mxfp8_input_for(residual.shape[0])
             skip_bf16 = mxfp8 and self._can_skip_attn_bf16(attn_metadata, kwargs)
+            # The context indexer and compressor can still read the normalized BF16 rows.
+            prefill_mxfp8 = (
+                not mxfp8
+                and attn_metadata.num_ctx_tokens == residual.shape[0]
+                and kwargs.get("row_split") is None
+                and kwargs.get("live_rows") is None
+                and not is_in_breakable_cuda_graph()
+                and self.self_attn.takes_mxfp8_prefill_input(residual)
+            )
+            mxfp8 = mxfp8 or prefill_mxfp8
             boundary = self.hc_attn.fused_hc_lagged(
                 hc_state.reduced_x_prev(),
                 residual,
@@ -1475,7 +1491,11 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             )
             residual, attn_pre, post_mix, comb_mix, layer_input = boundary[:5]
             if mxfp8 and boundary[5] is not None:
-                layer_input_mxfp8 = MxFp8QuantizedTensor(*boundary[5], is_sf_swizzled=True)
+                if prefill_mxfp8:
+                    layer_input_mxfp8 = MhcPrefillInput(boundary[5])
+                else:
+                    layer_input_mxfp8 = MxFp8QuantizedTensor(*boundary[5], is_sf_swizzled=True)
+            del boundary
         else:
             attn_pre, post_mix, comb_mix, layer_input = self.hc_attn.pre_mapping_lagged(
                 residual,
@@ -1513,6 +1533,8 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             ),
             **kwargs,
         )
+        # Release the entry activations before allocating the FFN workspace.
+        del layer_input_mxfp8, layer_input
         if after_attention_callback is not None:
             after_attention_callback()
         if capture_done is not None:
@@ -1652,6 +1674,7 @@ class DeepseekV41Model(DeepseekV4Model):
     decoder_layer_cls = DeepseekV41DecoderLayer
     uses_hc_head = False
     splits_mhc_boundaries = True
+    _mhc_graph_rows = 0
     # Whether this forward may / did close the stream with the fused boundary.
     _final_close_allowed = False
     _final_close_fused = False
@@ -1695,12 +1718,19 @@ class DeepseekV41Model(DeepseekV4Model):
             MoEDecodeOptions.of(model_config.extra_attrs),
             cute_fc2_rows=0 if get_sm_version() == 107 and not sm107_moe else _MOE_CUTE_FC2_ROWS,
             one_cluster_route=True,
+            sm103_lowm_moe_rows=_MOE_SM103_LOWM_ROWS,
+            sm103_lowm_route_quant=True,
+            sm103_fast_shared_fc1=True,
         )
         # Batch-1 attention-TP workers split each MoE call's experts over the two EP ranks.
         model_config.extra_attrs["moe_dynamic_ep"] = True
         # The router logits come as K-chunk partials from 12 rows per rank (SM100/SM103).
         model_config.extra_attrs["moe_router_partials_small_m"] = True
         super().__init__(model_config, *args, **kwargs)
+        if model_config.use_cuda_graph:
+            spec = model_config.spec_config
+            tokens = spec.tokens_per_gen_step if spec is not None else 1
+            self._mhc_graph_rows = max(model_config.cuda_graph_batch_sizes, default=0) * tokens
         self._decoder_replay_observed = False
         self._decoder_replay_reuse_warning_emitted = False
         self.ced_kv_precompute = False
@@ -1943,6 +1973,22 @@ class DeepseekV41Model(DeepseekV4Model):
 
     def forward(self, attn_metadata, *args, **kwargs):
         from ..pyexecutor.ced_replay import uses_private_decoder_cache
+
+        # The native tuning pass runs without multi-stream, so it never takes _mhc_split.
+        # One local FFN boundary covers the coefficient shapes shared by all decoder layers.
+        if (
+            self._mhc_graph_rows
+            and not do_multi_stream()
+            and AutoTuner.get().is_tuning_mode
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            for layer in self.layers:
+                if (
+                    isinstance(layer, DeepseekV41DecoderLayer)
+                    and layer._mhc_coeff_stream is not None
+                ):
+                    layer.hc_ffn.tune_split_coefficients(self._mhc_graph_rows)
+                    break
 
         self._prologue_start = self._prologue_event if self._prologue_pending else None
         self._prologue_pending = False
@@ -3828,6 +3874,7 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
       and shared experts always use FP8.
     """
 
+    model: DeepseekV41Model
     model_cls = DeepseekV41Model
     weight_loader_cls = DeepseekV41WeightLoader
     target_only_extra_attrs = (*DeepseekV4ForCausalLM.target_only_extra_attrs, MOE_DECODE_OPTIONS)

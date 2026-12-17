@@ -31,7 +31,6 @@ so it reaches the ranks the way the rest of the arguments do.
 import contextlib
 import json
 import os
-import socket
 import threading
 import time
 from pathlib import Path
@@ -53,6 +52,7 @@ from ...accuracy_core import (
     assert_acceptance_length,
 )
 from .._env import scoped_env_overrides
+from .._peer_memory import skip_unsupported_peer_placement
 from . import llguidance_panel, multimodal
 
 # Certification is per GPU architecture, and a receipt from another one says nothing here:
@@ -70,8 +70,7 @@ skip_not_sm107 = pytest.mark.skipif(
 REASONING_PARSER = "mistral_large_4"
 
 
-# The eight-rank and sixteen-rank deployments: over two or four nodes of four (one NVL72
-# segment). Each node sees four devices, so the gate is the MPI world the launcher started.
+# Count launched ranks when each tray only sees its four local GPUs.
 _EIGHT_RANKS = pytest.mark.skip_less_mpi_world_size(8)
 _SIXTEEN_RANKS = pytest.mark.skip_less_mpi_world_size(16)
 
@@ -175,44 +174,6 @@ def _phase_timing(timings: dict, phase: str):
         print(f"Accuracy phase {phase}: {timings[phase]:.3f} s", flush=True)
 
 
-def _worker_lamport_placement() -> tuple[str, bool]:
-    import torch
-    from cuda.bindings import driver as cuda
-    from mpi4py import MPI
-    from test_common.cluster_env import gpu_type_from_stage_name
-
-    from tensorrt_llm._utils import CUASSERT
-
-    # Match the executor's binding even when each host exposes more GPUs than it runs ranks.
-    ordinal = MPI.COMM_WORLD.rank % torch.cuda.device_count()
-    gpu = gpu_type_from_stage_name(torch.cuda.get_device_name(ordinal))
-    host = socket.gethostname()
-    if gpu != "B300":
-        return host, False
-    (device,) = CUASSERT(cuda.cuDeviceGet(ordinal))
-    (fabric,) = CUASSERT(
-        cuda.cuDeviceGetAttribute(
-            cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, device
-        )
-    )
-    return host, not fabric
-
-
-def _skip_unsupported_lamport_placement() -> None:
-    from tensorrt_llm.executor.mpi_session import get_mpi_world_size
-    from tensorrt_llm.executor.utils import create_mpi_comm_session, get_spawn_proxy_process_env
-
-    # The launcher runs pytest in a separate single-process proxy. Only its workers know
-    # where the eight ranks were placed. A locally spawned single-host run needs no gate.
-    if get_spawn_proxy_process_env() and get_mpi_world_size() == 8:
-        placement = create_mpi_comm_session(8).submit_sync(_worker_lamport_placement)
-        hosts = {host for host, _ in placement}
-        if len(hosts) > 1 and all(unsupported for _, unsupported in placement):
-            pytest.skip(
-                "Cross-host HGX B300 has no CUDA fabric handles for Mistral Large 4 Lamport"
-            )
-
-
 class _Nvfp4Target(LlmapiAccuracyTestHarness):
     """The gate of one target: every test runs at each deployment the target serves.
 
@@ -247,7 +208,7 @@ class _Nvfp4Target(LlmapiAccuracyTestHarness):
         name, _, ctx = deployment.partition("_")
         ranks = int(name.removeprefix(cls.LAYOUT))
         if ranks == 8 and cls.LAYOUT in ("tp", "tep"):
-            _skip_unsupported_lamport_placement()
+            skip_unsupported_peer_placement(ranks, "Mistral Large 4 Lamport")
         layout = cls.LAYOUTS[ranks]
         return layout, (_BOUNDS_1M if ctx == "1m" else _BOUNDS)
 

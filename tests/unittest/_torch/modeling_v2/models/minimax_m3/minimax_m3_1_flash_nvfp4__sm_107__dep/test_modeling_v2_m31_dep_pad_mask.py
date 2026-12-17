@@ -18,6 +18,9 @@ try:
     )
 except NoTarget as exc:
     pytest.skip(str(exc), allow_module_level=True)
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.moe.megamoe_local.local_impl import (
+    TrtllmCutedslMegaMoeLocalNvfp4Impl,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -25,8 +28,11 @@ ROWS = 8
 DUMMY = 9
 
 
-class _Backend:
+class _Backend(TrtllmCutedslMegaMoeLocalNvfp4Impl):
+    """The MegaMoE local backend's pad-mask interface, recording the masks it is handed."""
+
     def __init__(self, decline=None):
+        torch.nn.Module.__init__(self)
         self.masks = []
         self._decline = decline
 

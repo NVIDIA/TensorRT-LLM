@@ -48,6 +48,7 @@ from .result import GenerationResult, IterationResult
 if TYPE_CHECKING:
     from ..._torch.disaggregation.kv_cache_transceiver import KvCacheTransceiver
     from ...executor.worker import GenerationExecutorWorker
+    from .grpc_proxy import GenerationExecutorGrpcProxy
     from .proxy import GenerationExecutorProxy
 
 __all__ = [
@@ -77,6 +78,7 @@ class CppExecutorError(RuntimeError):
 
 
 class GenerationExecutor(ABC):
+    is_external_grpc_engine: bool = False
 
     def __init__(self,
                  num_postprocess_workers: int = 0,
@@ -395,7 +397,12 @@ class GenerationExecutor(ABC):
                       output_dir: Optional[str] = None,
                       num_steps: Optional[int] = None,
                       start_step: int = 0,
-                      activities: Optional[List[str]] = None) -> None:
+                      activities: Optional[List[str]] = None,
+                      *,
+                      with_stack: bool = False,
+                      record_shapes: bool = True,
+                      profile_memory: bool = False,
+                      profile_prefix: Optional[str] = None) -> None:
         """Start runtime profiling in the backend engine.
 
         Default implementation logs a warning. Subclasses that back a
@@ -590,18 +597,8 @@ class GenerationExecutor(ABC):
         tokenizer: Optional[TokenizerBase] = None,
         llm_args: Optional[BaseLlmArgs] = None,
         **args,
-    ) -> Union["GenerationExecutorProxy", "GenerationExecutorWorker"]:
-        if world_size == 0:
-            world_size = mpi_world_size()
-
-        if world_size > 1 and world_size < model_world_size:
-            raise ConfigInputError(
-                "Cannot instantiate an executor requiring "
-                f"{model_world_size} ranks, while currently running "
-                f"on {world_size} ranks. Launch tensor_parallel_size x "
-                "pipeline_parallel_size x context_parallel_size MPI ranks "
-                "(srun -n / mpirun -np), or lower the parallel sizes.")
-
+    ) -> Union["GenerationExecutorProxy", "GenerationExecutorWorker",
+               "GenerationExecutorGrpcProxy"]:
         postproc_worker_config = postproc_worker_config or PostprocWorkerConfig(
         )
 
@@ -610,10 +607,15 @@ class GenerationExecutor(ABC):
                 f"Using {postproc_worker_config.num_postprocess_workers} postprocess parallel processes.\n",
                 "green")
 
-        # Multi-frontend serving: attach to an already-running executor
-        # instead of launching one (set by trtllm-serve for attached
-        # frontend processes).
+        # Multi-frontend serving and external gRPC engine frontends connect to
+        # an already-running engine, so dispatch them before checking local MPI
+        # world_size against model_world_size.
         attach_env = os.getenv("TLLM_EXECUTOR_ATTACH_INFO")
+        engine_endpoint = os.getenv("TLLM_ENGINE_ENDPOINT")
+        if attach_env and engine_endpoint is not None:
+            raise ValueError(
+                "TLLM_EXECUTOR_ATTACH_INFO and TLLM_ENGINE_ENDPOINT cannot be "
+                "set at the same time.")
         if attach_env:
             attach_info = json.loads(attach_env)
             # Consumed: it carries the HMAC keys and must not leak into
@@ -638,6 +640,83 @@ class GenerationExecutor(ABC):
                 frontend_id=frontend_id,
                 postproc_worker_config=postproc_worker_config,
                 is_llm_executor=is_llm_executor)
+
+        if engine_endpoint is not None:
+            if postproc_worker_config.enabled:
+                raise ValueError(
+                    "TLLM_ENGINE_ENDPOINT runs inline detokenization and does "
+                    "not support num_postprocess_workers > 0")
+            from .grpc_proxy import (GenerationExecutorGrpcProxy,
+                                     validate_engine_endpoint)
+
+            # Reject a malformed endpoint before any tokenizer download.
+            engine_endpoint = validate_engine_endpoint(engine_endpoint)
+            from ..llm_utils import (resolve_remote_tokenizer_dir,
+                                     tokenizer_source)
+
+            # Reuse a failed lookup too. The tokenizer object can name a different source.
+            unresolved = args.get("unresolved_tokenizer")
+            source = tokenizer_source(unresolved or args.get("tokenizer_dir"))
+            if source is None:
+                source = tokenizer_source(getattr(llm_args, "tokenizer", None))
+            if source is None and tokenizer is not None:
+                hf_tok = getattr(tokenizer, "tokenizer", None) or tokenizer
+                source = tokenizer_source(getattr(hf_tok, "name_or_path", None))
+            model = getattr(llm_args, "model", None)
+            model_dir = tokenizer_source(hf_model_dir)
+            resolved_tok_dir: Path | None = None
+            verify_tokenizer_files = True
+            if isinstance(source, Path):
+                resolved_tok_dir = source
+            elif source is None or source in (model_dir,
+                                              tokenizer_source(model)):
+                if isinstance(model_dir, Path):
+                    resolved_tok_dir = model_dir
+            else:
+                if unresolved is None:
+                    resolved_tok_dir = resolve_remote_tokenizer_dir(
+                        source,
+                        model_spec=model,
+                        revision=getattr(llm_args, "revision", None),
+                        tokenizer_revision=getattr(llm_args,
+                                                   "tokenizer_revision", None),
+                        trust_remote_code=getattr(llm_args, "trust_remote_code",
+                                                  False),
+                        strict_revision=False)
+                # Never hash model files for an unresolved, distinct tokenizer.
+                verify_tokenizer_files = resolved_tok_dir is not None
+                if not verify_tokenizer_files:
+                    logger.warning(
+                        f"Tokenizer source {source!r} could not be resolved to local files. "
+                        "The fingerprint check compares vocab size and special token ids only."
+                    )
+            logger.info(
+                f"Connecting to external trtllm.engine.v1 server at {engine_endpoint!r}"
+            )
+            return GenerationExecutorGrpcProxy(
+                engine_endpoint,
+                tokenizer=tokenizer,
+                llm_args=llm_args,
+                hf_model_dir=hf_model_dir,
+                tokenizer_dir=resolved_tok_dir,
+                verify_tokenizer_files=verify_tokenizer_files,
+                generation_eos_token_ids=args.get("generation_eos_token_ids",
+                                                  ()),
+                want_iteration_stats=bool(
+                    getattr(llm_args, "enable_iter_perf_stats", False)),
+                postproc_worker_config=postproc_worker_config,
+                is_llm_executor=is_llm_executor)
+
+        if world_size == 0:
+            world_size = mpi_world_size()
+
+        if world_size > 1 and world_size < model_world_size:
+            raise ConfigInputError(
+                "Cannot instantiate an executor requiring "
+                f"{model_world_size} ranks, while currently running "
+                f"on {world_size} ranks. Launch tensor_parallel_size x "
+                "pipeline_parallel_size x context_parallel_size MPI ranks "
+                "(srun -n / mpirun -np), or lower the parallel sizes.")
 
         worker_kwargs = {
             "hf_model_dir": hf_model_dir,
@@ -756,8 +835,8 @@ class GenerationExecutor(ABC):
 
         # clear already-finished requests
         for f in futures:
-            if f._done:
-                wait_set.pop(f)
+            if f._done and f in wait_set:
+                wait_set.remove(f)
                 yield f
 
         # wait remaining active requests

@@ -86,6 +86,7 @@ def _request(
     return SimpleNamespace(
         py_request_id=401,
         prompt_len=16,
+        py_prompt_embeds=None,
         py_disaggregated_params=DisaggregatedParams(
             disagg_request_id=401, schedule_style=style, ctx_info_endpoint="ctx-info"
         ),

@@ -36,7 +36,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components imp
     attention as attention_module,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
-    linear,
+    linear_strategies,
     projection_weights,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
@@ -53,6 +53,9 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.att
     H3DeCoAttention,
     H3PaddingDelivery,
     H3PrimsRoutedAttention,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.ulysses_attention import (
+    H3UlyssesAttention,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops import (
     ffn_swiglu as ffn_swiglu_module,
@@ -433,6 +436,52 @@ def test_deferred_mlp_preserves_shards_for_excluded_projections(
     weight = torch.arange(128 * 192, dtype=torch.bfloat16).reshape(128, 192)
     assert down.load_checkpoint(name, {f"{name}.weight": weight}, config) == []
     torch.testing.assert_close(down.weight, weight[:, 96:], rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and get_sm_version() in (100, 103)),
+    reason="FP8 block-scale packed SM100 FFN path requires SM100 or SM103",
+)
+def test_fp8_block_scales_forward_with_excluded_ff_down_proj() -> None:
+    torch.manual_seed(0)
+    config = _make_model_config(
+        quant_config=QuantConfig(
+            quant_algo=QuantAlgo.FP8_BLOCK_SCALES,
+            exclude_modules=["*ff.down_proj"],
+        ),
+        dynamic_weight_quant=True,
+        num_layers=1,
+        num_refiner_layers=0,
+        hidden_size=128,
+        ffn_dim=256,
+        text_dim=128,
+        time_embed_dim=128,
+        num_attention_heads=1,
+        attention_head_dim=128,
+    )
+    model = h3.MiniMaxH3Transformer3DModel(config).to("cuda").eval()
+    block_ff = model.transformer_blocks[0].ff
+    assert block_ff.gate_up_proj.has_fp8_block_scales
+    assert not block_ff.down_proj.has_fp8_block_scales
+    assert block_ff.gate_up_proj.packed_sm100
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if name.endswith("weight_scale") or ("norm" in name and name.endswith("weight")):
+                param.fill_(1.0)
+            elif param.dtype == torch.float8_e4m3fn:
+                param.fill_(0.0625)
+            else:
+                param.fill_(0.01)
+    model.post_load_weights()
+    inputs = _model_inputs("cuda") | {
+        "encoder_hidden_states": torch.randn(1, 1, 128, device="cuda"),
+    }
+    with torch.inference_mode():
+        out = model(**inputs)
+    assert out.sample.shape == (1, 2, 2)
+    assert out.audio_sample.shape == (1, 1, 3)
+    assert torch.isfinite(out.sample).all()
+    assert torch.isfinite(out.audio_sample).all()
 
 
 def test_post_load_quantizes_nvfp4_projections_like_fp8() -> None:
@@ -1571,25 +1620,23 @@ def test_ref2va_norm_initialization_supports_deferred_weight_loading() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="uses the CUDA op")
-def test_provider_failure_preserves_unfused_result(monkeypatch):
-    calls = []
+def test_provider_failure_propagates_without_permanent_latch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[int] = []
 
-    def fail(*args, **kwargs):
+    def fail(*args: object, **kwargs: object) -> torch.Tensor:
         calls.append(1)
         raise RuntimeError("test JIT failure")
 
     monkeypatch.setattr(ffn_swiglu_module, "quack_gate_up_swiglu", fail)
-    monkeypatch.setattr(ffn_swiglu_module, "_quack_failed", False)
     gen = torch.Generator(device="cuda").manual_seed(7)
     x = torch.randn((3, 32), dtype=torch.bfloat16, device="cuda", generator=gen)
     weight = torch.randn((32, 32), dtype=torch.bfloat16, device="cuda", generator=gen)
-    gate, up = torch.nn.functional.linear(x, weight).chunk(2, dim=-1)
-    expected = torch.nn.functional.silu(gate) * up
     for _ in range(2):
-        torch.testing.assert_close(
-            ffn_swiglu_module.gate_up_swiglu_quack_bf16(x, weight), expected, atol=0, rtol=0
-        )
-    assert len(calls) == 1
+        with pytest.raises(RuntimeError, match="test JIT failure"):
+            ffn_swiglu_module.h3_gate_up_swiglu(x, weight)
+    assert len(calls) == 2
 
 
 def _ff_modules(model: h3.MiniMaxH3Transformer3DModel) -> list[nn.Module]:
@@ -1622,7 +1669,6 @@ def test_bf16_configuration_opts_into_the_fused_swiglu_epilogue(
 )
 def test_bf16_blocks_run_the_fused_swiglu_epilogue(monkeypatch: pytest.MonkeyPatch) -> None:
     """With eligible shapes every refiner and transformer block's FFN takes the fused op once."""
-    monkeypatch.setattr(ffn_swiglu_module, "_quack_failed", False)
     assert ffn_swiglu_module.gate_up_swiglu_quack_available(), "QuACK gemm_act is required"
     model = h3.MiniMaxH3Transformer3DModel(
         _make_model_config(num_layers=2, num_refiner_layers=1, **_NVFP4_SHAPES)
@@ -1736,6 +1782,11 @@ def test_ulysses_forward_aligns_metadata_and_unpads_outputs(
     )
     expected = model(**inputs)
     handle.remove()
+    # A sharded rank projects its normed rows with both output heads; the ranks gather that.
+    baseline_projected = torch.cat(
+        [head(baseline_packed[0].float()) for head in (model.proj_out, model.audio_proj_out)],
+        dim=-1,
+    )
     padded_length = ((sequence_length + world_size - 1) // world_size) * world_size
     pad = padded_length - sequence_length
     full_indices = F.pad(
@@ -1766,11 +1817,11 @@ def test_ulysses_forward_aligns_metadata_and_unpads_outputs(
                 valid = max(0, min(tensor.shape[1], sequence_length - offset))
                 torch.testing.assert_close(
                     tensor[:, :valid],
-                    baseline_packed[0][:, offset : offset + valid],
+                    baseline_projected[:, offset : offset + valid],
                     rtol=2e-2,
                     atol=2e-3,
                 )
-                return baseline_packed[0]
+                return baseline_projected
 
         class CaptureBlock(nn.Module):
             def forward(
@@ -1806,13 +1857,27 @@ def test_ulysses_forward_aligns_metadata_and_unpads_outputs(
             H3PaddingDelivery.HOST_PREFIX if backend == "TRTLLM" else H3PaddingDelivery.MASK
         )
         model.sharder = RankSharder()
+        model.sharder.rank = rank
         model.transformer_blocks = nn.ModuleList([CaptureBlock()])
         handle = model.norm_out.register_forward_pre_hook(check_norm_indices)
         with torch.inference_mode(inference_mode):
             actual = model(**inputs)
         handle.remove()
-        torch.testing.assert_close(actual.sample, expected.sample, rtol=0, atol=0)
-        torch.testing.assert_close(actual.audio_sample, expected.audio_sample, rtol=0, atol=0)
+        # After the gather the outputs are copies of the gathered rows, so un-padding, the
+        # channel split and the row selection stay pinned exactly.
+        channels = expected.sample.shape[-1]
+        assert torch.equal(
+            actual.sample,
+            baseline_projected[..., :channels].index_select(1, inputs["video_indices"]),
+        )
+        assert torch.equal(
+            actual.audio_sample,
+            baseline_projected[..., channels:].index_select(1, inputs["audio_indices"]),
+        )
+        # The heads project all rows here and the video or audio rows alone on one rank, and a
+        # GEMM may round a row differently when its call holds other rows.
+        torch.testing.assert_close(actual.sample, expected.sample, rtol=0, atol=5e-4)
+        torch.testing.assert_close(actual.audio_sample, expected.audio_sample, rtol=0, atol=5e-4)
 
 
 def test_refiner_rejects_padding_without_mask_support() -> None:
@@ -1845,7 +1910,7 @@ def test_prefix_backend_rejects_interior_padding(backend: str, require_deco_kern
         model(**inputs)
 
 
-class _RecordingAsyncUlysses:
+class _RecordingAsyncUlysses(H3UlyssesAttention):
     """Stands in for an async UlyssesAttention: runs the three closures and returns Q."""
 
     heads_first = False
@@ -1863,6 +1928,32 @@ def _make_ulysses_config(async_ulysses: bool) -> DiffusionModelConfig:
     config.visual_gen_mapping = SimpleNamespace(ulysses_size=2, cp_size=1, ring_size=1, cfg_size=1)
     config.parallel = ParallelConfig(ulysses_size=2, async_ulysses=async_ulysses)
     return config
+
+
+@pytest.mark.parametrize("peer_write", [True, False, None])
+def test_attention_passes_ulysses_peer_write_to_the_wrapper(
+    monkeypatch: pytest.MonkeyPatch, peer_write: bool | None
+) -> None:
+    """pipeline_config["ulysses_peer_write"] reaches the Ulysses wrapper; unset means True."""
+    seen: list[bool] = []
+    monkeypatch.setattr(
+        attention_module,
+        "wrap_parallel_attention",
+        lambda attn, **kwargs: seen.append(kwargs["peer_write"]) or attn,
+    )
+    config = _make_ulysses_config(async_ulysses=False)
+    if peer_write is not None:
+        config.extra_attrs["ulysses_peer_write"] = peer_write
+    h3.MiniMaxH3Attention(
+        hidden_size=12,
+        num_attention_heads=2,
+        attention_head_dim=8,
+        qk_norm_eps=1e-5,
+        model_config=config,
+        layer_idx=0,
+        module_name="test.attn",
+    )
+    assert seen == [peer_write is not False]
 
 
 def test_attention_keeps_fused_qkv_without_async_ulysses() -> None:
@@ -2066,8 +2157,8 @@ def test_static_nvfp4_forward_passes_the_checkpoint_activation_scale(
         calls["alpha"] = torch.as_tensor(alpha).float().reshape(())
         return torch.zeros(q.shape[0], 32, dtype=dtype)
 
-    monkeypatch.setattr(linear, "tunable_fp4_quantize", quantize)
-    monkeypatch.setattr(linear, "nvfp4_gemm", gemm)
+    monkeypatch.setattr(linear_strategies, "tunable_fp4_quantize", quantize)
+    monkeypatch.setattr(linear_strategies, "nvfp4_gemm", gemm)
     config = _make_static_model_config()
     name = "proj"
     weights = {

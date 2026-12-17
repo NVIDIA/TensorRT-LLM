@@ -50,6 +50,7 @@ def create_mock_request(
     request.is_context_finished = is_context_finished
     request.is_finished_due_to_length = False
     request.is_finished_due_to_cancellation = False
+    request.py_nonfinite_logits = False
     return request
 
 

@@ -139,7 +139,7 @@ def create_dataset_from_stream(
     all_turns = []
     all_categories = []
     all_question_ids = []
-    while (line := stream.readline()) and len(task_ids) < max_requests:
+    while len(task_ids) < max_requests and (line := stream.readline()):
         # We support two JSONL formats:
         #
         # 1. Standard single-turn format:

@@ -16,6 +16,7 @@ from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm.visual_gen.args import AttentionConfig
 
 from .....catalog.attention import KeyPadding
+from .runtime import H3AttentionRuntime
 
 _BROADCAST_INPUTS = frozenset({"timestep", "discard_padded_queries"})
 
@@ -33,7 +34,6 @@ class H3AttentionAdapter(Protocol):
 
     heads_first: bool
     accepted_inputs: frozenset[str]
-    needs_metadata_state: bool
     padded_config_description: str | None
 
     @staticmethod
@@ -57,6 +57,7 @@ class H3AttentionAdapter(Protocol):
         head_dim: int,
         layer_idx: int,
         module_name: str,
+        runtime: H3AttentionRuntime | None = None,
     ) -> H3AttentionAdapter: ...
 
     def support_fused_qkv(self) -> bool: ...
@@ -70,7 +71,6 @@ class H3AdapterBase:
 
     heads_first: ClassVar[bool] = False
     accepted_inputs: ClassVar[frozenset[str]] = frozenset()
-    needs_metadata_state: ClassVar[bool] = False
     padded_config_description: ClassVar[str | None] = None
 
     @staticmethod

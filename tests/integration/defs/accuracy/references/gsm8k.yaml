@@ -154,6 +154,14 @@ deepseek-ai/DeepSeek-V4.1-Flash:
     accuracy: 93.3283
     threshold: 91.0
     num_samples: 1319
+  # The same native checkpoint without speculative decoding, served by the modeling_v2 deepseek_v41 sm_120 target
+  # (TP4, MoE tp2 x ep2 on 4x RTX PRO 6000), full 5-shot split, flexible-extract: measured 92.72 +/- 0.72 (SE). The
+  # floor is that anchor minus 2 SE.
+  - quant_algo: FP8_BLOCK_SCALES
+    kv_cache_quant_algo: FP8
+    accuracy: 92.72
+    threshold: 91.29
+    num_samples: 1319
   # DeepSeek-V4.1-Flash-1017-NVFP4: NVFP4 routed experts and MXFP4 Engram tables, same floor.
   - quant_algo: MIXED_PRECISION
     kv_cache_quant_algo: FP8
@@ -475,6 +483,11 @@ nvidia/Kimi-K3.1-Pro-NVFP4:
     kv_cache_quant_algo: FP8
     spec_dec_algo: DFlash
     accuracy: 97.57
+  # GB300 SM 10.3 DEP16/TEP8 standalone GQA DSpark w5 (lossless block rejection sampling).
+  - quant_algo: MIXED_PRECISION
+    kv_cache_quant_algo: FP8
+    spec_dec_algo: DSpark
+    accuracy: 97.57
 # TestMuseSparkOpen on the documented serving recipe (TP4/EP4, TRTLLM attention, FP8 KV cache),
 # all 1,319 samples on 4x GB300: 94.84 in each of three runs.
 meta-models/Muse-Spark-Open-816B-A42B-NVFP4:
@@ -486,6 +499,23 @@ meta-models/Muse-Spark-Open-816B-A42B-NVFP4:
     kv_cache_quant_algo: FP8
     spec_dec_algo: SA
     accuracy: 94.81
+# Nemotron Shortcut, four GB300 GPUs, dense TP4 and MoE TP2 x EP2.
+# References average both exact-match filters on all 1319 questions
+# with raw five-shot prompts and greedy decoding.
+nemotron_shortcut/bf16:
+  - accuracy: 93.44
+nemotron_shortcut/nvfp4:
+  - quant_algo: MIXED_PRECISION
+    kv_cache_quant_algo: NVFP4
+    # Use the full GB300 qualification at e84e1f0a as the reference.
+    accuracy: 91.17
+  - quant_algo: MIXED_PRECISION
+    kv_cache_quant_algo: NVFP4
+    spec_dec_algo: MTP
+    accuracy: 91.17
+nemotron_shortcut/mxfp8:
+  - quant_algo: MXFP8
+    accuracy: 93.33
 google/gemma-4-26B-A4B-it:
   - accuracy: 90.83
 google/gemma-3n-E2B-it:
@@ -724,7 +754,30 @@ mistralai/Mistral-Large-4-1T-A52B-gsm8k-24shot:
     kv_cache_quant_algo: FP8
     accuracy: 91.96
 Qwen/Qwen4-35B-A3B:
-  # Shared FP8/MTP reference for the release checkpoint.
+  # Release checkpoints, measured on the built-in implementation (modeling_v2 off): TP1 on GB300,
+  # trtllm-eval's default few-shot protocol, 1319 questions. BF16 as stored:
+  - accuracy: 85.63
+  # One-model MTP at draft depth 3.
+  - spec_dec_algo: MTP
+    accuracy: 86.88
+  # The FP8 checkpoint: block-wise FP8 routed experts and PLE table, the rest BF16.
   - quant_algo: FP8_BLOCK_SCALES
+    accuracy: 86.43
+  # The FP8 checkpoint with one-model MTP at draft depth 3, measured on the Modeling V2 ModelCore
+  # qwen4_35b_a3b_fp8__sm_103__default at TP1 on GB300 (the general curated config),
+  # trtllm-eval's default few-shot protocol.
+  - quant_algo: FP8_BLOCK_SCALES
+    spec_dec_algo: MTP
+    accuracy: 85.82
+  # The FP8 checkpoint over an NVFP4 KV cache with MTP at draft depth 3, measured on the same
+  # ModelCore at TP1 on GB300 (the high-throughput curated config), the same protocol.
+  - quant_algo: FP8_BLOCK_SCALES
+    kv_cache_quant_algo: NVFP4
+    spec_dec_algo: MTP
+    accuracy: 84.38
+  # BF16 as stored over an FP8 KV cache with MTP at draft depth 3, measured on the Modeling V2
+  # ModelCore qwen4_35b_a3b_bf16__sm_103__default at TP1 on GB300 (fp32 recurrent state), the
+  # same protocol.
+  - kv_cache_quant_algo: FP8
     spec_dec_algo: MTP
     accuracy: 85.82

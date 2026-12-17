@@ -260,6 +260,7 @@ def _run_generation(
         publish_step = pipeline._publish_denoise_step
         observed = pipeline._transformer_quant_dispatchers
         observed = observed["transformer"] if "transformer" in observed else pipeline.transformer
+        graph_counts: list[int] = []
         with observe_quantization_paths(observed, device_only=compiled) as trace:
             if compiled:
                 started = time.perf_counter()

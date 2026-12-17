@@ -325,16 +325,32 @@ __device__ __forceinline__ uint2 quantize32Blk4Lane(float const v[8], uint32_t& 
     return out;
 }
 
-template <bool kStoreNorm>
+// Keep the same reduction tree for the 16-byte fallback and the 32-byte context loads.
+template <bool kWide>
+__device__ __forceinline__ void loadBf16x16(uint4 const* ptr, uint4& lo, uint4& hi)
+{
+    if constexpr (kWide)
+    {
+        auto const v = ldgV8(ptr);
+        lo = make_uint4(v.w[0], v.w[1], v.w[2], v.w[3]);
+        hi = make_uint4(v.w[4], v.w[5], v.w[6], v.w[7]);
+    }
+    else
+    {
+        lo = __ldg(ptr);
+        hi = __ldg(ptr + 1);
+    }
+}
+
+template <bool kStoreNorm, bool kWide = false>
 __device__ __forceinline__ void doQNormMxfp81280(__nv_bfloat16 const* rowPtr, __nv_bfloat16 const* __restrict__ w,
     __nv_bfloat16* __restrict__ yBase, uint8_t* __restrict__ qBase, uint32_t* __restrict__ s32, float eps, int lane)
 {
     uint4 const* xRow = reinterpret_cast<uint4 const*>(rowPtr);
     uint4 const* wVec = reinterpret_cast<uint4 const*>(w);
-    uint4 const r0 = xRow[lane * 2];
-    uint4 const r1 = xRow[lane * 2 + 1];
-    uint4 const r2 = xRow[64 + lane * 2];
-    uint4 const r3 = xRow[64 + lane * 2 + 1];
+    uint4 r0, r1, r2, r3;
+    loadBf16x16<kWide>(xRow + lane * 2, r0, r1);
+    loadBf16x16<kWide>(xRow + 64 + lane * 2, r2, r3);
     uint4 const r4 = xRow[128 + lane];
 
     float const w0Sum = warpSumTriton(sumsqTree16(r0, r1));
@@ -359,8 +375,10 @@ __device__ __forceinline__ void doQNormMxfp81280(__nv_bfloat16 const* rowPtr, __
         float wv[16];
         unpackBf16x8(u0, &x[0]);
         unpackBf16x8(u1, &x[8]);
-        unpackBf16x8(__ldg(&wVec[wOff + lane * 2]), &wv[0]);
-        unpackBf16x8(__ldg(&wVec[wOff + lane * 2 + 1]), &wv[8]);
+        uint4 w0, w1;
+        loadBf16x16<kWide>(wVec + wOff + lane * 2, w0, w1);
+        unpackBf16x8(w0, &wv[0]);
+        unpackBf16x8(w1, &wv[8]);
         uint32_t yw[8];
 #pragma unroll
         for (int i = 0; i < 16; ++i)
@@ -382,9 +400,17 @@ __device__ __forceinline__ void doQNormMxfp81280(__nv_bfloat16 const* rowPtr, __
         }
         if constexpr (kStoreNorm)
         {
-            uint4* yPtr = reinterpret_cast<uint4*>(yBase + elemOff);
-            yPtr[lane * 2] = make_uint4(yw[0], yw[1], yw[2], yw[3]);
-            yPtr[lane * 2 + 1] = make_uint4(yw[4], yw[5], yw[6], yw[7]);
+            auto* dst = yBase + elemOff + lane * 16;
+            if constexpr (kWide)
+            {
+                stgV8(dst, U32x8{{yw[0], yw[1], yw[2], yw[3], yw[4], yw[5], yw[6], yw[7]}});
+            }
+            else
+            {
+                auto* y = reinterpret_cast<uint4*>(dst);
+                y[0] = make_uint4(yw[0], yw[1], yw[2], yw[3]);
+                y[1] = make_uint4(yw[4], yw[5], yw[6], yw[7]);
+            }
         }
         uint32_t expU8 = 0u;
         reinterpret_cast<uint4*>(qBase + elemOff)[lane] = quantize32Blk2Lane(x, expU8);
@@ -550,7 +576,7 @@ __device__ __forceinline__ void doSwaScatter512(__nv_bfloat16 const* swaRowPtr,
     }
 }
 
-template <int kWarpsPerCta, bool kUsePdl, bool kStoreNorm>
+template <int kWarpsPerCta, bool kUsePdl, bool kStoreNorm, bool kWide>
 __global__ void rmsNormMxfp81280Kernel(__nv_bfloat16 const* x, __nv_bfloat16 const* __restrict__ w,
     __nv_bfloat16* __restrict__ y, uint8_t* __restrict__ q, uint8_t* __restrict__ s, int32_t M, int64_t xStride,
     float eps)
@@ -588,7 +614,7 @@ __global__ void rmsNormMxfp81280Kernel(__nv_bfloat16 const* x, __nv_bfloat16 con
     }
     else
     {
-        doQNormMxfp81280<kStoreNorm>(x + static_cast<int64_t>(row) * xStride, w,
+        doQNormMxfp81280<kStoreNorm, kWide>(x + static_cast<int64_t>(row) * xStride, w,
             kStoreNorm ? (y + static_cast<int64_t>(row) * kN) : nullptr, q + static_cast<int64_t>(row) * kN, s32, eps,
             lane);
     }
@@ -811,34 +837,24 @@ void launchRmsNormMxfp81280Sm103(__nv_bfloat16 const* x, __nv_bfloat16 const* we
     dim3 const block(static_cast<unsigned>(wpc * 32), 1, 1);
     bool const storeNorm = (normOut != nullptr);
 
-    auto go = [&](auto wpcTag, auto snTag)
+    bool const wide = wpc == 2 && xStride % 16 == 0 && reinterpret_cast<uintptr_t>(x) % 32 == 0
+        && reinterpret_cast<uintptr_t>(weight) % 32 == 0 && reinterpret_cast<uintptr_t>(normOut) % 32 == 0;
+    auto go = [&](auto snTag, auto pdlTag)
     {
-        if (usePdl)
-        {
-            launchSimplePdl(rmsNormMxfp81280Kernel<decltype(wpcTag)::value, true, decltype(snTag)::value>, grid, block,
-                stream, true, x, weight, normOut, quantOut, scaleOut, M, xStride, eps);
-        }
-        else
-        {
-            launchSimplePdl(rmsNormMxfp81280Kernel<decltype(wpcTag)::value, false, decltype(snTag)::value>, grid, block,
-                stream, false, x, weight, normOut, quantOut, scaleOut, M, xStride, eps);
-        }
+        constexpr bool kStore = decltype(snTag)::value;
+        constexpr bool kPdl = decltype(pdlTag)::value;
+        auto const kernel = wide ? rmsNormMxfp81280Kernel<2, kPdl, kStore, true>
+            : wpc == 2           ? rmsNormMxfp81280Kernel<2, kPdl, kStore, false>
+                                 : rmsNormMxfp81280Kernel<4, kPdl, kStore, false>;
+        launchSimplePdl(kernel, grid, block, stream, kPdl, x, weight, normOut, quantOut, scaleOut, M, xStride, eps);
     };
-    if (wpc == 2 && storeNorm)
+    if (storeNorm)
     {
-        go(std::integral_constant<int, 2>{}, std::true_type{});
-    }
-    else if (wpc == 2)
-    {
-        go(std::integral_constant<int, 2>{}, std::false_type{});
-    }
-    else if (storeNorm)
-    {
-        go(std::integral_constant<int, 4>{}, std::true_type{});
+        usePdl ? go(std::true_type{}, std::true_type{}) : go(std::true_type{}, std::false_type{});
     }
     else
     {
-        go(std::integral_constant<int, 4>{}, std::false_type{});
+        usePdl ? go(std::false_type{}, std::true_type{}) : go(std::false_type{}, std::false_type{});
     }
 #endif
 }

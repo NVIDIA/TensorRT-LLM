@@ -29,7 +29,17 @@ class _Layer:
         self.idx, self.log = idx, log
 
     def __call__(
-        self, x, pre_mix, ctx, attn_metadata, engram_ids, counts, enc_counts, pending, defer=True
+        self,
+        x,
+        pre_mix,
+        ctx,
+        attn_metadata,
+        engram_ids,
+        counts,
+        enc_counts,
+        pending,
+        defer=True,
+        image=None,
     ):
         self.log.append(("run", self.idx, x.shape[0]))
         return x + 1, pre_mix, None

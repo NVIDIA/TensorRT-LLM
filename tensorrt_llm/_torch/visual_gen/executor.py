@@ -13,7 +13,7 @@ import weakref
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 import torch
 import torch.distributed as dist
@@ -566,20 +566,21 @@ class DiffusionExecutor:
             if self.rank == 0:
                 logger.info(f"Worker {self.device_id}: Sending READY")
                 self.response_queue.put(
-                    DiffusionResponse(
-                        request_id=-1,
-                        output={
-                            "status": "READY",
-                            "default_generation_params": self.pipeline.default_generation_params,
-                            "extra_param_specs": self.pipeline.extra_param_specs,
-                            "supports_image_edit": self.pipeline.supports_image_edit,
-                            "ref_slot_specs": self.pipeline.ref_slot_specs,
-                        },
-                    )
+                    DiffusionResponse(request_id=-1, output=self._ready_payload())
                 )
         except BaseException:
             self.memory_monitor.release()
             raise
+
+    def _ready_payload(self) -> Dict[str, Any]:
+        """What the READY signal tells the client about the loaded pipeline."""
+        return {
+            "status": "READY",
+            "default_generation_params": self.pipeline.default_generation_params,
+            "extra_param_specs": self.pipeline.extra_param_specs,
+            "supports_image_edit": self.pipeline.supports_image_edit,
+            "ref_slot_specs": self.pipeline.ref_slot_specs,
+        }
 
     def _broadcast_request(self, req: Optional[DiffusionRequest]) -> Optional[DiffusionRequest]:
         """Send one request from rank0 to every rank.
@@ -839,6 +840,7 @@ def run_diffusion_worker(
     use_client_store: bool = False,
     report_addr: Optional[str] = None,
     report_hmac_key: Optional[bytes] = None,
+    executor_factory: Optional[Callable[..., DiffusionExecutor]] = None,
 ):
     """Entry point for worker process.
 
@@ -853,6 +855,9 @@ def run_diffusion_worker(
     32-byte HMAC key for on-demand GPU memory reports. Rank 0 receives them from
     ``DiffusionRemoteClient`` and broadcasts them to non-zero ranks when
     ``world_size > 1``.
+
+    ``executor_factory``: Builds the executor this worker runs; called with
+    ``DiffusionExecutor``'s arguments. ``None`` builds a ``DiffusionExecutor``.
     """
     # This native watchdog starts before CUDA, distributed, or model
     # initialization and does not depend on the Python GIL. It follows the
@@ -916,7 +921,9 @@ def run_diffusion_worker(
             device_id=torch.device(f"cuda:{device_id}") if torch.cuda.is_available() else None,
         )
 
-        executor = DiffusionExecutor(
+        if executor_factory is None:
+            executor_factory = DiffusionExecutor
+        executor = executor_factory(
             request_queue_addr=request_queue_addr,
             response_queue_addr=response_queue_addr,
             device_id=device_id,
@@ -1028,7 +1035,7 @@ class DiffusionRemoteClient:
 
             else:
                 # rank == 0 guaranteed — ranks 1..N-1 exited in VisualGen.__init__
-                rank, local_rank, world_size, master_addr, master_port = ext
+                _, _, _, master_addr, master_port = ext
                 req_port = find_free_port()
                 resp_port = find_free_port()
                 self.master_addr = master_addr
@@ -1121,6 +1128,7 @@ class DiffusionRemoteClient:
                             "local_rank": rank,
                             "parent_pid": parent_pid,
                             "use_client_store": True,
+                            "executor_factory": self._executor_factory(),
                         },
                     )
                     self.worker_processes.append(p)
@@ -1138,6 +1146,7 @@ class DiffusionRemoteClient:
                 # External launch: rank 0 runs its own worker in a background thread.
                 # Other nodes' workers are already running (they were launched by the
                 # external launcher and will connect to our ZMQ server once it binds).
+                rank, local_rank, _, master_addr, master_port = ext
                 self._ext_worker_thread = _Thread(
                     target=run_diffusion_worker,
                     kwargs={
@@ -1155,9 +1164,14 @@ class DiffusionRemoteClient:
                         "log_level": logger.level,
                         "local_rank": local_rank,
                         "in_client_process": True,
+                        "executor_factory": self._executor_factory(),
                     },
                     daemon=True,
                 )
+                # The in-process worker and an MP4 encode share this process's GPU work: select
+                # the serial feed unless the operator exported a value (see
+                # tensorrt_llm/media/encoding.py).
+                os.environ.setdefault("TRTLLM_VIDEO_ENCODING_PIPE", "serial")
                 self._ext_worker_thread.start()
                 self._monitor_worker_liveness = True
 
@@ -1165,6 +1179,14 @@ class DiffusionRemoteClient:
         except BaseException:
             self.shutdown()
             raise
+
+    # The executor a worker of this client runs.
+    executor_class = DiffusionExecutor
+
+    def _executor_factory(self) -> Callable[..., DiffusionExecutor]:
+        """What a worker calls, with ``DiffusionExecutor``'s arguments, to build
+        its executor. Picklable: it crosses to a spawned worker process."""
+        return self.executor_class
 
     @staticmethod
     def _atexit_shutdown(
