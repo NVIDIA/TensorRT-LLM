@@ -620,6 +620,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             (capacity, self.num_sparse_topk), -1, dtype=torch.int32, device=device
         )
         self.prepared_lens = torch.empty(capacity, dtype=torch.int32, device=device)
+        # Bank staging clears this counter before each dynamic gen_fmha launch, including graph replay.
         self.prepared_counter = torch.zeros(1, dtype=torch.uint32, device=device)
         self.prepared_cu_q = torch.arange(capacity + 1, dtype=torch.int32, device=device) * heads
         self.prepared_cu_kv = (

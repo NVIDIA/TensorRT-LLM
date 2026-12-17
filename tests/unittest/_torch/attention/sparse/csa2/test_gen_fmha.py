@@ -69,7 +69,10 @@ def test_invalid_decode_inputs(monkeypatch, argument, shape, stride, dtype, devi
 def test_mxfp8_decode_replay(monkeypatch: pytest.MonkeyPatch) -> None:
     """Check dispatch, all output bytes, scale padding and counter reuse across graph replays."""
     from tensorrt_llm._torch.attention.kernels.blackwell.sparse_mla import kernel_gb300 as kernels
+    from tensorrt_llm._torch.kernels.blackwell.utils import TRTLLM_ENABLE_PDL
 
+    # Exercise CuTe even on builds that include the native exact-softmax kernel.
+    monkeypatch.setattr(gen_fmha, "_gen_fmha_sm103_op_supported", lambda _device: False)
     # Record each dispatch, including cache hits shared by different query counts.
     choices = []
 
@@ -82,8 +85,8 @@ def test_mxfp8_decode_replay(monkeypatch: pytest.MonkeyPatch) -> None:
     fp8 = torch.float8_e4m3fn
     generator = torch.Generator(device="cuda").manual_seed(103)
 
-    def randn(*shape: int) -> torch.Tensor:
-        return torch.randn(shape, device="cuda", generator=generator, dtype=torch.float32)
+    def randn(*dims: int) -> torch.Tensor:
+        return torch.randn(dims, device="cuda", generator=generator, dtype=torch.float32)
 
     # A mistaken load from row -1 reads a nonzero guard row instead of unowned memory.
     backing = torch.ones((4097, 512), device="cuda").to(fp8)
@@ -94,19 +97,27 @@ def test_mxfp8_decode_replay(monkeypatch: pytest.MonkeyPatch) -> None:
     table = torch.stack((angles.cos(), angles.sin()), dim=1)
     score_scale = 0.25
     counter = torch.empty(1, device="cuda", dtype=torch.uint32)
+    sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    # At least one CTA must claim more than two full rings of tokens.
+    ring_tokens = 32 * sms + 1
     # A 2048-entry physical stride must not change the logical SWA boundary.
     for tokens, width, expected, dynamic in (
-        (257, 128, kernels.SparseMlaSwa128SM103, False),
+        (2 * sms + 1, 128, kernels.SparseMlaSwa128SM103, False),
         (511, 129, kernels.SparseMlaGlobalSM103, False),
         (512, 512, kernels.SparseMlaGlobalSM103, True),
+        (ring_tokens, 640, kernels.SparseMlaGlobalSM103, True),
         (513, 640, kernels.SparseMlaGlobalSM103, True),
     ):
-        q = randn(tokens, 64, 512).to(fp8)
+        if tokens == ring_tokens:
+            # Keep each token short and reuse a query to bound the memory cost.
+            q = randn(1, 64, 512).to(fp8).expand(tokens, -1, -1).contiguous()
+        else:
+            q = randn(tokens, 64, 512).to(fp8)
         indices = torch.randint(
             len(bank), (tokens, 2048), device="cuda", generator=generator, dtype=torch.int32
         )[:, :width]
         rows = torch.arange(tokens, device="cuda", dtype=torch.int32)
-        lengths = rows % (width + 1)
+        lengths = rows % (65 if tokens == ring_tokens else width + 1)
         positions = rows % len(table)
         metadata = SimpleNamespace(
             gen_fmha_bank=(bank, 0),
@@ -137,24 +148,22 @@ def test_mxfp8_decode_replay(monkeypatch: pytest.MonkeyPatch) -> None:
             expected_bf16 = torch.empty_like(bf16)
             gen_fmha.gen_sparse_attention(q, metadata, sinks, expected_bf16)
             metadata.prepared_indices = candidate_indices
-            gen_fmha.gen_sparse_attention(q, metadata, sinks, bf16)
+            with patch.object(torch.nn.functional, "pad", wraps=torch.nn.functional.pad) as pad:
+                gen_fmha.gen_sparse_attention(q, metadata, sinks, bf16)
+                pad.assert_called_once()
+                assert pad.call_args.args[1] == (0, 63)
             assert torch.equal(bf16, expected_bf16)
 
-        def run(data: torch.Tensor, sf: torch.Tensor, *, staged: bool = False) -> None:
+        def run(data: torch.Tensor, sf: torch.Tensor) -> None:
             metadata.prepared_indices = indices if data is ref else candidate_indices
-            gen_fmha.gen_sparse_attention(
-                q,
-                metadata,
-                sinks,
-                None,
-                (data, sf, positions, table),
-                counter_reset_by_staging=staged,
-            )
+            gen_fmha.gen_sparse_attention(q, metadata, sinks, None, (data, sf, positions, table))
 
         choices.clear()
         counter.fill_(37)
         run(ref, ref_scales)
         assert counter.item() == 37
+        if dynamic:
+            counter.zero_()
         run(out, scales)
         assert choices == [(kernels.SparseMlaAttentionGB300, False), (expected, dynamic)]
         assert torch.equal(out.view(torch.uint8), ref.view(torch.uint8)), (tokens, width)
@@ -169,16 +178,39 @@ def test_mxfp8_decode_replay(monkeypatch: pytest.MonkeyPatch) -> None:
             assert torch.equal(scales, ref_scales)
             metadata.prepared_counter = counter
 
+        if tokens == ring_tokens:
+            assert counter.item() == 0
+            continue
+
         graph = torch.cuda.CUDAGraph()
-        staged = width == 640
         with patch.object(counter, "zero_", wraps=counter.zero_) as reset:
             with torch.cuda.graph(graph):
-                if staged:
-                    # Model the write in bank staging. No second fill should
-                    # separate staging from the attention dependency wait.
-                    counter.fill_(0)
-                run(out, scales, staged=staged)
-            assert reset.call_count == int(dynamic and not staged)
+                if tokens == 512:
+                    # Standalone launches must capture their own counter reset.
+                    launch_gb300.sparse_mla_attention_gb300(
+                        q,
+                        bank.data_ptr(),
+                        indices,
+                        lengths,
+                        sinks,
+                        metadata.mla_bmm1_scale[1:],
+                        metadata.mla_bmm2_scale,
+                        None,
+                        epi="rope_mxfp8",
+                        positions=positions,
+                        rope_table=table,
+                        out_fp8=out,
+                        out_scale=scales,
+                        pdl=TRTLLM_ENABLE_PDL,
+                        work_counter=counter,
+                    )
+                else:
+                    if dynamic:
+                        # Bank staging writes zero on every replay.
+                        counter.fill_(0)
+                    run(out, scales)
+            assert choices[-1] == (expected, dynamic)
+            assert reset.call_count == int(tokens == 512)
         for step in range(3 if width == 640 else 2):
             lengths.fill_(width)
             lengths[:5] = rows[:5] * 32

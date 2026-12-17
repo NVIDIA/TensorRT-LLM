@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Sparse MLA attention for 64 query heads on sm_103 (its row maxima use ``tcgen05.ld.red``), CuTe DSL.
 
-Each persistent CTA starts with its own query row (64 heads). It advances by the grid size or claims
-the next row from a shared counter. A token's
+Each persistent CTA starts with its own token (64 heads). It advances by the grid size or claims
+the next token from a shared counter. A token's
 selected bank rows (``indices[t, :lengths[t]]``) are visited in tiles of 64 keys; every 512-byte E4M3 row is
 gathered once into a ``[128-byte column chunk][key][128 bytes]`` stage with the 128-byte swizzle, which is the
 K-major layout of K (keys x 512) and the MN-major layout of V^T (512 x keys) over the same bytes.
@@ -488,7 +488,151 @@ def ld_shared_v2_f32x2(addr, *, loc=None, ip=None) -> Int64:
     )
 
 
-class SparseMlaAttentionGB300:
+class _SparseMlaCommon:
+    """Operations shared by the TMA and direct schedules, independent of their barrier layouts."""
+
+    def __init__(self, arch: str, pdl: bool) -> None:
+        """Check TMEM capacity for ``arch``. Enable programmatic dependent launch with ``pdl``."""
+        self.arch = arch
+        self.pdl = bool(pdl)
+        if cute.arch.get_max_tmem_alloc_cols(arch) < 512:
+            raise ValueError("needs 512 TMEM columns")
+
+    @cute.jit
+    def num_tiles(self, n):
+        """64-key tiles of a token with ``n`` keys; a token without keys still runs one fully masked tile (its
+        output is zero), so every role sees at least one tile per token."""
+        nt = (n + KEYS - 1) // KEYS
+        if nt < 1:
+            nt = Int32(1)
+        return nt
+
+    @cute.jit
+    def tile_of(self, j, ntiles):
+        """List tile visited at position ``j`` of a token with ``ntiles`` tiles: 1, 2, 0, 3, 4, ... (two tiles: 1, 0).
+        The list is the 128-row window (oldest first) then the selected rows by bank row, so tiles 1 (the newest
+        window rows) and 2 (the first selected rows) hold a token's maximum for most heads."""
+        jj = j
+        if ntiles >= 3:
+            if j < 3:
+                jj = (j + 1) % 3
+        if ntiles == 2:
+            jj = 1 - j
+        return jj
+
+    @cute.jit
+    def wait(self, bar, phase):
+        """Wait for parity ``phase`` of the mbarrier ``bar``."""
+        mbar_wait(bar.toint(), phase)
+
+    @cute.jit
+    def warp_arrive(self, bar):
+        """One arrival per warp (lane 0, after a warp barrier that orders the warp's earlier writes)."""
+        cute.arch.sync_warp()
+        if cute.arch.lane_idx() == 0:
+            cute.arch.mbarrier_arrive(bar)
+
+    @cute.jit
+    def qk(self, qk_mma, tCrQ, tCrK, tS, qb, s):
+        qk_mma.set(tcgen05.Field.ACCUMULATE, False)
+        for kb in cutlass.range_constexpr(DIM // 32):
+            cute.gemm(qk_mma, tS, tCrQ[None, None, kb, qb], tCrK[None, None, kb, s], tS)
+            qk_mma.set(tcgen05.Field.ACCUMULATE, True)
+        return qk_mma
+
+    @cute.jit
+    def _quantize_block(
+        self, blk, ecs, eb, c: cutlass.Constexpr, h, half, direct: cutlass.Constexpr
+    ):
+        """Apply inverse RoPE and quantize two groups of 32 values from one head."""
+        hr = h % 8
+        rowb = blk + half * (OBUF_BYTES // 2) + (h // 8) * 1024 + hr * 128
+        hs = hr ^ (half * 4)
+        x = []
+        for k in cutlass.range_constexpr(8):
+            x += ld_shared_bf16x8(rowb + ((hs ^ k) * 16))
+        if cutlass.const_expr(c == 3):
+            cs = cute.make_tensor(ecs, cute.make_layout(2 * 64))
+            for i in cutlass.range_constexpr(32):
+                r0, r1 = rope_inv_pair(
+                    x[2 * i], x[2 * i + 1], cs[eb * 64 + i], cs[eb * 64 + 32 + i]
+                )
+                x[2 * i] = select_f32(half, bf16_round(r0), x[2 * i])
+                x[2 * i + 1] = select_f32(half, bf16_round(r1), x[2 * i + 1])
+        exponents = []
+        words = []
+        for b in cutlass.range_constexpr(2):
+            values = x[32 * b : 32 * b + 32]
+            if cutlass.const_expr(direct):
+                amax = _absmax_tree3(values)
+            else:
+                amax = absmax_tree(values)
+            e = mx_exponent(amax)
+            inv = mx_reciprocal(e, amax)
+            exponents.append(e)
+            if cutlass.const_expr(direct):
+                words += [
+                    _mul_f32x2_to_e4m3x4(
+                        x[32 * b + 4 * i],
+                        x[32 * b + 4 * i + 1],
+                        x[32 * b + 4 * i + 2],
+                        x[32 * b + 4 * i + 3],
+                        inv,
+                    )
+                    for i in range(8)
+                ]
+            else:
+                words += [
+                    pack_e4m3x4(
+                        f32_op("mul.rn.f32 $0, $1, $2;", x[32 * b + 4 * i], inv),
+                        f32_op("mul.rn.f32 $0, $1, $2;", x[32 * b + 4 * i + 1], inv),
+                        f32_op("mul.rn.f32 $0, $1, $2;", x[32 * b + 4 * i + 2], inv),
+                        f32_op("mul.rn.f32 $0, $1, $2;", x[32 * b + 4 * i + 3], inv),
+                    )
+                    for i in range(8)
+                ]
+        return words, exponents
+
+    @cute.jit
+    def _store_offsets(self, lane, q, bx, sw1: cutlass.Constexpr):
+        st_r = lane % 8
+        st_m = lane // 8
+        # rope_mxfp8: box 1 rows use the 128-byte swizzle with row ^ 4, so that the two threads of a head (one per
+        # box, adjacent lanes) read different banks in ``rope_mxfp8_block``.
+        return [
+            bx * (OBUF_BYTES // 2)
+            + (2 * kp + st_m // 2) * 1024
+            + st_r * 128
+            + ((((q % 2) * 4 + 2 * u + st_m % 2) ^ st_r ^ (bx * sw1)) * 16)
+            for u in range(2)
+            for kp in range(4)
+        ]
+
+    @cute.jit
+    def _zero_padding(self, fsc_ptr, scale_m, tokens, tid, bid, nblk, direct: cutlass.Constexpr):
+        # The GEMM reads the padded UE8M0 scales. Map each warp to consecutive words in the last block.
+        row = scale_m - 128 + (tid % 4) * 32 + tid // 4
+        if row >= tokens:
+            for chunk in cutlass.range(bid, 256, nblk, unroll=1):
+                addr = fsc_ptr.toint() + mx_scale_offset(
+                    chunk // 32, row, (chunk % 32) * 4, scale_m
+                )
+                if cutlass.const_expr(direct):
+                    _st_global_noalloc_b32(addr, Int32(0))
+                else:
+                    st_global_b32(addr, Int32(0))
+
+    @cute.jit
+    def _normalize(self, es, eb, tid, sinks, vscale):
+        m_ref = es[eb * 2 * HEADS + tid]
+        l_sum = es[eb * 2 * HEADS + HEADS + tid]
+        m_use = m_ref - P_OFFSET_LOG2
+        if m_ref == Float32(-math.inf):
+            m_use = Float32(0.0)
+        return vscale / (l_sum + cute.arch.exp2(sinks[tid] * LOG2E - m_use))
+
+
+class SparseMlaAttentionGB300(_SparseMlaCommon):
     """``out[t, h] = softmax_sink(Q[t, h] K_t^T * scale) V_t`` over each token's selected bank rows (K = V).
 
     Inputs: Q ``[T, 64, 512]`` E4M3, the bank ``[R, 512]`` E4M3, ``indices`` ``[T, width]`` int32 (bank rows,
@@ -502,11 +646,8 @@ class SparseMlaAttentionGB300:
         # stmatrix); "stm" stores them with TMA, "rope_mxfp8" quantizes them as ``inverse_rope_mxfp8`` does.
         if epi not in ("stm", "rope_mxfp8"):
             raise ValueError("epi must be 'stm' or 'rope_mxfp8'")
-        self.arch = arch
+        super().__init__(arch, pdl)
         self.rope = epi == "rope_mxfp8"
-        self.pdl = bool(pdl)
-        if cute.arch.get_max_tmem_alloc_cols(arch) < 512:
-            raise ValueError("needs 512 TMEM columns")
 
     @cute.jit
     def __call__(
@@ -736,40 +877,6 @@ class SparseMlaAttentionGB300:
             # Every store of this CTA was issued before the barrier above.
             griddep_launch_dependents()
 
-    @cute.jit
-    def num_tiles(self, n):
-        """64-key tiles of a token with ``n`` keys; a token without keys still runs one fully masked tile (its
-        output is zero), so every role sees at least one tile per token."""
-        nt = (n + KEYS - 1) // KEYS
-        if nt < 1:
-            nt = Int32(1)
-        return nt
-
-    @cute.jit
-    def tile_of(self, j, ntiles):
-        """List tile visited at position ``j`` of a token with ``ntiles`` tiles: 1, 2, 0, 3, 4, ... (two tiles: 1, 0).
-        The list is the 128-row window (oldest first) then the selected rows by bank row, so tiles 1 (the newest
-        window rows) and 2 (the first selected rows) hold a token's maximum for most heads."""
-        jj = j
-        if ntiles >= 3:
-            if j < 3:
-                jj = (j + 1) % 3
-        if ntiles == 2:
-            jj = 1 - j
-        return jj
-
-    @cute.jit
-    def wait(self, bar, phase):
-        """Wait for parity ``phase`` of the mbarrier ``bar``."""
-        mbar_wait(bar.toint(), phase)
-
-    @cute.jit
-    def warp_arrive(self, bar):
-        """One arrival per warp (lane 0, after a warp barrier that orders the warp's earlier writes)."""
-        cute.arch.sync_warp()
-        if cute.arch.lane_idx() == 0:
-            cute.arch.mbarrier_arrive(bar)
-
     # ------------------------------------------------------------------------------------------------------
     # Producers: index lists + Q (warp 6), KV rows (warps 0-3)
     # ------------------------------------------------------------------------------------------------------
@@ -885,14 +992,6 @@ class SparseMlaAttentionGB300:
                         tcgen05.commit(bars + Q_EMPTY + qb)
                 g = g + 1
             it = it + 1
-
-    @cute.jit
-    def qk(self, qk_mma, tCrQ, tCrK, tS, qb, s):
-        qk_mma.set(tcgen05.Field.ACCUMULATE, False)
-        for kb in cutlass.range_constexpr(DIM // 32):
-            cute.gemm(qk_mma, tS, tCrQ[None, None, kb, qb], tCrK[None, None, kb, s], tS)
-            qk_mma.set(tcgen05.Field.ACCUMULATE, True)
-        return qk_mma
 
     @cute.jit
     def mma_pv(self, pv_mma, tCrVt, tCrPt, tmem_ptr, tO_layout, cflag, bars, lens, tokens):
@@ -1108,7 +1207,6 @@ class SparseMlaAttentionGB300:
         lane = cute.arch.lane_idx()
         bid, _, _ = cute.arch.block_idx()
         nblk, _, _ = cute.arch.grid_dim()
-        neg_inf = Float32(-math.inf)
         q = warp - CO_WARP0
         tid = q * 32 + lane
         fac = cute.make_tensor(cfac, cute.make_layout(STAT_SLOTS * HEADS))
@@ -1127,36 +1225,14 @@ class SparseMlaAttentionGB300:
         # This thread addresses row r = lane % 8 of matrix mi = lane / 8 of every stmatrix.x4: for lane half u
         # (dims 16 u .. of the warp's 32) and head-group pair kp, matrix mi is heads 8 (2 kp + mi / 2) + r, dims
         # 8 (mi % 2) .. +8 of the half -- the 16-byte unit (q % 2) 4 + 2 u + mi % 2 of the 128-byte head row.
-        st_r = lane % 8
-        st_m = lane // 8
-        # rope_mxfp8: box 1 rows use the 128-byte swizzle with row ^ 4, so that the two threads of a head (one per
-        # box, adjacent lanes) read different banks in ``rope_mxfp8_block``.
-        sw1 = 4 if self.rope else 0
-        st_off = [
-            bx * (OBUF_BYTES // 2)
-            + (2 * kp + st_m // 2) * 1024
-            + st_r * 128
-            + ((((q % 2) * 4 + 2 * u + st_m % 2) ^ st_r ^ (bx * sw1)) * 16)
-            for u in range(2)
-            for kp in range(4)
-        ]
+        st_off = self._store_offsets(lane, q, bx, 4 if self.rope else 0)
         rope = self.rope
         if (q == 0) & (lane == 0):
             cpasync.prefetch_descriptor(o_atom)
             if cutlass.const_expr(rope):
                 cpasync.prefetch_descriptor(f8_atom)
         if cutlass.const_expr(rope):
-            # The UE8M0 scales of the padding rows [tokens, scale_m) are zero (the GEMM reads them). They lie in the
-            # last 128-row block, whose 512-byte chunks (8 groups x 32 four-scale columns) the CTAs share: thread tid
-            # zeroes word tid, i.e. row 32 (tid % 4) + tid / 4 of the block, so a warp's stores are contiguous.
-            row = scale_m - 128 + (tid % 4) * 32 + tid // 4
-            if row >= tokens:
-                for chunk in cutlass.range(bid, 256, nblk, unroll=1):
-                    st_global_b32(
-                        fsc_ptr.toint()
-                        + mx_scale_offset(chunk // 32, row, (chunk % 32) * 4, scale_m),
-                        Int32(0),
-                    )
+            self._zero_padding(fsc_ptr, scale_m, tokens, tid, bid, nblk, False)
         g = Int32(0)
         it = Int32(0)
         nf = Int32(0)
@@ -1214,14 +1290,7 @@ class SparseMlaAttentionGB300:
             eb = it % 2
             self.wait(bars + EPI_FULL + eb, (it // 2) & 1)
             if tid < HEADS:
-                m_ref = es[eb * 2 * HEADS + tid]
-                l_sum = es[eb * 2 * HEADS + HEADS + tid]
-                m_use = m_ref - P_OFFSET_LOG2
-                if m_ref == neg_inf:
-                    m_use = Float32(0.0)
-                inv_t[eb * HEADS + tid] = vscale / (
-                    l_sum + cute.arch.exp2(sinks[tid] * LOG2E - m_use)
-                )
+                inv_t[eb * HEADS + tid] = self._normalize(es, eb, tid, sinks, vscale)
                 if cutlass.const_expr(rope):
                     cs_t = cute.make_tensor(ecs, cute.make_layout(2 * 64))
                     pos = posv[t]
@@ -1299,35 +1368,7 @@ class SparseMlaAttentionGB300:
         h = tid // 2
         half = tid % 2
         hr = h % 8
-        rowb = blk + half * (OBUF_BYTES // 2) + (h // 8) * 1024 + hr * 128
-        hs = hr ^ (half * 4)
-        x = []
-        for k in cutlass.range_constexpr(8):
-            x += ld_shared_bf16x8(rowb + ((hs ^ k) * 16))
-        if cutlass.const_expr(c == 3):
-            cs = cute.make_tensor(ecs, cute.make_layout(2 * 64))
-            for i in cutlass.range_constexpr(32):
-                r0, r1 = rope_inv_pair(
-                    x[2 * i], x[2 * i + 1], cs[eb * 64 + i], cs[eb * 64 + 32 + i]
-                )
-                x[2 * i] = select_f32(half, bf16_round(r0), x[2 * i])
-                x[2 * i + 1] = select_f32(half, bf16_round(r1), x[2 * i + 1])
-        exponents = []
-        words = []
-        for b in cutlass.range_constexpr(2):
-            amax = absmax_tree(x[32 * b : 32 * b + 32])
-            e = mx_exponent(amax)
-            inv = mx_reciprocal(e, amax)
-            exponents.append(e)
-            words += [
-                pack_e4m3x4(
-                    f32_op("mul.rn.f32 $0, $1, $2;", x[32 * b + 4 * i], inv),
-                    f32_op("mul.rn.f32 $0, $1, $2;", x[32 * b + 4 * i + 1], inv),
-                    f32_op("mul.rn.f32 $0, $1, $2;", x[32 * b + 4 * i + 2], inv),
-                    f32_op("mul.rn.f32 $0, $1, $2;", x[32 * b + 4 * i + 3], inv),
-                )
-                for i in range(8)
-            ]
+        words, exponents = self._quantize_block(blk, ecs, eb, c, h, half, False)
         row8 = blk + (h // 8) * 1024 + hr * 128
         for u in cutlass.range_constexpr(4):
             if cutlass.const_expr(u == 0):
@@ -1354,10 +1395,11 @@ SparseMlaAttentionGB300.kernel.set_name_prefix(
 
 # The list and Q barriers limit how far the producer can advance beyond the consumers.
 _TOKEN_RING = 16
+_EVICT_FIRST = 0x12F0000000000000
 
 
 @dsl_user_op
-def _cp_async_16_l2(dst, src, *, loc=None, ip=None):
+def _cp_async_16_l2(dst, src, *, loc=None, ip=None) -> None:
     """16-byte cp.async (L2 only) from a global byte address to a shared byte address."""
     _asm(
         [Int32(dst).ir_value(loc=loc, ip=ip), Int64(src).ir_value(loc=loc, ip=ip)],
@@ -1369,7 +1411,7 @@ def _cp_async_16_l2(dst, src, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def fmax3(a, b, c, *, loc=None, ip=None) -> Float32:
+def _fmax3(a, b, c, *, loc=None, ip=None) -> Float32:
     return Float32(
         _asm(
             [Float32(x).ir_value(loc=loc, ip=ip) for x in (a, b, c)],
@@ -1383,13 +1425,13 @@ def fmax3(a, b, c, *, loc=None, ip=None) -> Float32:
     )
 
 
-def absmax_tree3(vals):
+def _absmax_tree3(vals: list[Float32]) -> Float32:
     parts = [f32_op("abs.f32 $0, $1;", v) for v in vals]
     while len(parts) > 2:
         nxt = []
         i = 0
         while i + 2 < len(parts):
-            nxt.append(fmax3(parts[i], parts[i + 1], parts[i + 2]))
+            nxt.append(_fmax3(parts[i], parts[i + 1], parts[i + 2]))
             i += 3
         while i < len(parts):
             nxt.append(parts[i])
@@ -1401,7 +1443,7 @@ def absmax_tree3(vals):
 
 
 @dsl_user_op
-def mul_f32x2_to_e4m3x4(a0, a1, a2, a3, inv, *, loc=None, ip=None) -> Int32:
+def _mul_f32x2_to_e4m3x4(a0, a1, a2, a3, inv, *, loc=None, ip=None) -> Int32:
     return Int32(
         _asm(
             [Float32(v).ir_value(loc=loc, ip=ip) for v in (a0, a1, a2, a3, inv)],
@@ -1423,7 +1465,7 @@ def mul_f32x2_to_e4m3x4(a0, a1, a2, a3, inv, *, loc=None, ip=None) -> Int32:
 
 
 @dsl_user_op
-def st_global_noalloc_b32(addr, w, *, loc=None, ip=None):
+def _st_global_noalloc_b32(addr, w, *, loc=None, ip=None) -> None:
     _asm(
         [Int64(addr).ir_value(loc=loc, ip=ip), Int32(w).ir_value(loc=loc, ip=ip)],
         "st.global.L1::no_allocate.b32 [$0], $1;",
@@ -1434,7 +1476,7 @@ def st_global_noalloc_b32(addr, w, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def ld_global_nc_f32(addr, *, loc=None, ip=None) -> Float32:
+def _ld_global_nc_f32(addr, *, loc=None, ip=None) -> Float32:
     return Float32(
         _asm(
             [Int64(addr).ir_value(loc=loc, ip=ip)],
@@ -1448,7 +1490,7 @@ def ld_global_nc_f32(addr, *, loc=None, ip=None) -> Float32:
 
 
 @dsl_user_op
-def st_global_noalloc_v8_b32(addr, w0, w1, w2, w3, w4, w5, w6, w7, *, loc=None, ip=None):
+def _st_global_noalloc_v8_b32(addr, w0, w1, w2, w3, w4, w5, w6, w7, *, loc=None, ip=None) -> None:
     _asm(
         [Int64(addr).ir_value(loc=loc, ip=ip)]
         + [Int32(w).ir_value(loc=loc, ip=ip) for w in (w0, w1, w2, w3, w4, w5, w6, w7)],
@@ -1460,7 +1502,7 @@ def st_global_noalloc_v8_b32(addr, w0, w1, w2, w3, w4, w5, w6, w7, *, loc=None, 
 
 
 @dsl_user_op
-def e4m3_sum16_fused(w0, w1, w2, w3, *, loc=None, ip=None) -> Float32:
+def _e4m3_sum16_fused(w0, w1, w2, w3, *, loc=None, ip=None) -> Float32:
     return Float32(
         _asm(
             [Int32(w).ir_value(loc=loc, ip=ip) for w in (w0, w1, w2, w3)],
@@ -1487,7 +1529,7 @@ def e4m3_sum16_fused(w0, w1, w2, w3, *, loc=None, ip=None) -> Float32:
 
 
 @dsl_user_op
-def tma_load_tile_evict_first(atom, dst, mbar, col, row, *, loc=None, ip=None):
+def _tma_load_tile_evict_first(atom, dst, mbar, col, row, *, loc=None, ip=None) -> None:
     _asm(
         [
             Int32(dst).ir_value(loc=loc, ip=ip),
@@ -1495,7 +1537,7 @@ def tma_load_tile_evict_first(atom, dst, mbar, col, row, *, loc=None, ip=None):
             Int32(mbar).ir_value(loc=loc, ip=ip),
             Int32(col).ir_value(loc=loc, ip=ip),
             Int32(row).ir_value(loc=loc, ip=ip),
-            Int64(0x12F0000000000000).ir_value(loc=loc, ip=ip),
+            Int64(_EVICT_FIRST).ir_value(loc=loc, ip=ip),
         ],
         "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint "
         "[$0], [$1, {$3, $4}], [$2], $5;",
@@ -1520,7 +1562,7 @@ def _claim_token(addr, limit, *, loc=None, ip=None) -> Int32:
 
 
 @dsl_user_op
-def tmem_st_32x32b_x8_x4_scaled(a0, a1, a2, a3, vals, fs, *, loc=None, ip=None):
+def _tmem_st_32x32b_x8_x4_scaled(a0, a1, a2, a3, vals, fs, *, loc=None, ip=None) -> None:
     """Packed mul.rn.f32x2 (16 insns vs 32 scalar muls) + 4x tcgen05.st.32x32b.x8 to TMEM."""
     lines = ["{"]
     lines.append(".reg .b64 f01, f23, f45, f67, p, r;")
@@ -1557,7 +1599,7 @@ def tmem_st_32x32b_x8_x4_scaled(a0, a1, a2, a3, vals, fs, *, loc=None, ip=None):
     )
 
 
-class SparseMlaGlobalSM103(SparseMlaAttentionGB300):
+class SparseMlaGlobalSM103(_SparseMlaCommon):
     """Compute staged generation attention and store grouped MXFP8 output directly.
 
     The first two score tiles share a maximum. Keep the second tile in registers
@@ -1565,18 +1607,27 @@ class SparseMlaGlobalSM103(SparseMlaAttentionGB300):
     can require a rescale of the partial output.
     """
 
-    swa = False
+    list_cols = LIST_COLS
+    kv_stages = 5
+    q_bufs = 1
+    producer_regs = 24
+    static_regs = (224, 224)
+    release_before_dealloc = True
+    # Use static scheduling for small batches to avoid atomic claims.
+    min_dynamic_tokens = 512
 
     def __init__(self, arch: str = "sm_103", pdl: bool = False, dyn_steal: bool = False) -> None:
-        super().__init__(arch, epi="rope_mxfp8", pdl=pdl)
+        """Target ``arch`` with optional programmatic dependent launch (``pdl``).
+
+        Set ``dyn_steal`` to claim tokens through a private, initially zero counter.
+        """
+        super().__init__(arch, pdl)
         self.dyn_steal = dyn_steal
-        self.list_cols = 128 if self.swa else LIST_COLS
-        self.kv_stages = 3 if self.swa else 5
-        self.q_bufs = 2 if self.swa else 1
-        # Give the correction warps more registers when they also consume the token queue.
-        self.producer_regs = 40 if self.swa else 24
-        self.softmax_regs = 208 if self.swa else (216 if dyn_steal else 224)
-        self.correction_regs = 208 if self.swa else (240 if dyn_steal else 224)
+        self.swa = self.list_cols <= 2 * KEYS
+        if dyn_steal:
+            # Two lists, the KV stages and one in-flight claim bound the producer lead.
+            assert _TOKEN_RING > 2 + self.kv_stages + 1
+        self.softmax_regs, self.correction_regs = (216, 240) if dyn_steal else self.static_regs
 
         self.B_Q_FULL = 0
         self.B_Q_EMPTY = self.B_Q_FULL + self.q_bufs
@@ -1854,11 +1905,11 @@ class SparseMlaGlobalSM103(SparseMlaAttentionGB300):
 
         # Wait for all output warps before the global kernel signals dependent work.
         cute.arch.sync_threads()
-        if cutlass.const_expr(self.pdl and not self.swa):
+        if cutlass.const_expr(self.pdl and self.release_before_dealloc):
             griddep_launch_dependents()
         if warp == QK_WARP:
             cute.arch.dealloc_tmem(tmem_ptr, 512, arch=self.arch)
-        if cutlass.const_expr(self.pdl and self.swa):
+        if cutlass.const_expr(self.pdl and not self.release_before_dealloc):
             griddep_launch_dependents()
 
     @cute.jit
@@ -1888,7 +1939,7 @@ class SparseMlaGlobalSM103(SparseMlaAttentionGB300):
                     self.wait(bars + self.B_Q_EMPTY + qb, ((it - self.q_bufs) // self.q_bufs) & 1)
                 cute.arch.mbarrier_arrive_and_expect_tx(bars + self.B_Q_FULL + qb, Q_BYTES)
                 for c in cutlass.range_constexpr(DIM // 128):
-                    tma_load_tile_evict_first(
+                    _tma_load_tile_evict_first(
                         q_atom,
                         q_base + qb * Q_BYTES + c * (HEADS * 128),
                         (bars + self.B_Q_FULL + qb).toint(),
@@ -2152,6 +2203,7 @@ class SparseMlaGlobalSM103(SparseMlaAttentionGB300):
                 self.warp_arrive(bars + self.B_S_EMPTY + b)
                 kbase = self.tile_of(j, ntiles) * KEYS + kh * 32
                 if kbase + 32 > n:
+                    # Keep the mask in a branch so full tiles skip all 32 comparisons.
                     keep_branch()
                     for k in cutlass.range_constexpr(32):
                         v = rS[k]
@@ -2217,13 +2269,13 @@ class SparseMlaGlobalSM103(SparseMlaAttentionGB300):
             hp1 = [
                 exp2_f16x2_fma2(rS[16 + 2 * i], rS[16 + 2 * i + 1], scale2, neg2) for i in range(8)
             ]
-            s0 = e4m3_sum16_fused(w0[0], w0[1], w0[2], w0[3])
+            s0 = _e4m3_sum16_fused(w0[0], w0[1], w0[2], w0[3])
             w1 = [pack_e4m3x4_f16x2(hp1[2 * i], hp1[2 * i + 1]) for i in range(4)]
             st_shared_v4(p_row + pb * P_BYTES + (HEADS * 16), w1[0], w1[1], w1[2], w1[3])
             cute.arch.fence_view_async_shared()
             tcgen05_before_thread_sync()
             self.warp_arrive(bars + self.B_P_FULL + pb)
-            s1 = e4m3_sum16_fused(w1[0], w1[1], w1[2], w1[3])
+            s1 = _e4m3_sum16_fused(w1[0], w1[1], w1[2], w1[3])
             # Match the single rounding of the TMA kernel even across the tile-one branch.
             l_sum = f32_op("fma.rn.f32 $0, $1, $2, $3;", l_sum, factor, s0 + s1)
             g = g + 1
@@ -2275,23 +2327,8 @@ class SparseMlaGlobalSM103(SparseMlaAttentionGB300):
         bx = q // 2
         inv_base = einv.toint()
         o_base = sO.toint()
-        st_r = lane % 8
-        st_m = lane // 8
-        st_off = [
-            bx * (OBUF_BYTES // 2)
-            + (2 * kp + st_m // 2) * 1024
-            + st_r * 128
-            + ((((q % 2) * 4 + 2 * u + st_m % 2) ^ st_r ^ (bx * 4)) * 16)
-            for u in range(2)
-            for kp in range(4)
-        ]
-        row = scale_m - 128 + (tid % 4) * 32 + tid // 4
-        if row >= tokens:
-            for chunk in cutlass.range(bid, 256, nblk, unroll=1):
-                _paddr = fsc_ptr.toint() + mx_scale_offset(
-                    chunk // 32, row, (chunk % 32) * 4, scale_m
-                )
-                st_global_noalloc_b32(_paddr, Int32(0))
+        st_off = self._store_offsets(lane, q, bx, 4)
+        self._zero_padding(fsc_ptr, scale_m, tokens, tid, bid, nblk, True)
         nr = Int32(0)
         it = Int32(0)
         nf = Int32(0)
@@ -2359,7 +2396,6 @@ class SparseMlaGlobalSM103(SparseMlaAttentionGB300):
         st_off,
         tokens,
     ):
-        neg_inf = Float32(-math.inf)
         if cutlass.const_expr(not self.swa):
             n = lens[t]
             ntiles = self.num_tiles(n)
@@ -2391,7 +2427,7 @@ class SparseMlaGlobalSM103(SparseMlaAttentionGB300):
                             v = tmem_ld_32x32b_x8_x4(
                                 cb[0] + ch * 8, cb[1] + ch * 8, cb[2] + ch * 8, cb[3] + ch * 8
                             )
-                            tmem_st_32x32b_x8_x4_scaled(
+                            _tmem_st_32x32b_x8_x4_scaled(
                                 cb[0] + ch * 8, cb[1] + ch * 8, cb[2] + ch * 8, cb[3] + ch * 8, v, f
                             )
                     tmem_wait_st()
@@ -2405,12 +2441,7 @@ class SparseMlaGlobalSM103(SparseMlaAttentionGB300):
         eb = it % 2
         self.wait(bars + self.B_EPI_FULL + eb, (it // 2) & 1)
         if tid < HEADS:
-            m_ref = es[eb * 2 * HEADS + tid]
-            l_sum = es[eb * 2 * HEADS + HEADS + tid]
-            m_use = m_ref - P_OFFSET_LOG2
-            if m_ref == neg_inf:
-                m_use = Float32(0.0)
-            inv_t[eb * HEADS + tid] = vscale / (l_sum + cute.arch.exp2(sinks[tid] * LOG2E - m_use))
+            inv_t[eb * HEADS + tid] = self._normalize(es, eb, tid, sinks, vscale)
         cute.arch.barrier(barrier_id=CO_BAR, number_of_threads=128)
         inv2 = [
             ld_shared_v2_f32x2(inv_base + (eb * HEADS + 8 * k + 2 * (lane % 4)) * 4)
@@ -2438,7 +2469,7 @@ class SparseMlaGlobalSM103(SparseMlaAttentionGB300):
                 if tid < HEADS:
                     cs_t = cute.make_tensor(ecs, cute.make_layout(2 * 64))
                     pos = posv[t]
-                    cs_t[eb * 64 + tid] = ld_global_nc_f32(
+                    cs_t[eb * 64 + tid] = _ld_global_nc_f32(
                         rtab_ptr.toint() + (Int64(pos) * 64 + tid) * 4
                     )
             if cutlass.const_expr(c > 0):
@@ -2464,37 +2495,7 @@ class SparseMlaGlobalSM103(SparseMlaAttentionGB300):
     ):
         h = tid // 2
         half = tid % 2
-        hr = h % 8
-        rowb = blk + half * (OBUF_BYTES // 2) + (h // 8) * 1024 + hr * 128
-        hs = hr ^ (half * 4)
-        x = []
-        for k in cutlass.range_constexpr(8):
-            x += ld_shared_bf16x8(rowb + ((hs ^ k) * 16))
-        if cutlass.const_expr(c == 3):
-            cs = cute.make_tensor(ecs, cute.make_layout(2 * 64))
-            for i in cutlass.range_constexpr(32):
-                r0, r1 = rope_inv_pair(
-                    x[2 * i], x[2 * i + 1], cs[eb * 64 + i], cs[eb * 64 + 32 + i]
-                )
-                x[2 * i] = select_f32(half, bf16_round(r0), x[2 * i])
-                x[2 * i + 1] = select_f32(half, bf16_round(r1), x[2 * i + 1])
-        exponents = []
-        words = []
-        for b in cutlass.range_constexpr(2):
-            amax = absmax_tree3(x[32 * b : 32 * b + 32])
-            e = mx_exponent(amax)
-            inv = mx_reciprocal(e, amax)
-            exponents.append(e)
-            words += [
-                mul_f32x2_to_e4m3x4(
-                    x[32 * b + 4 * i],
-                    x[32 * b + 4 * i + 1],
-                    x[32 * b + 4 * i + 2],
-                    x[32 * b + 4 * i + 3],
-                    inv,
-                )
-                for i in range(8)
-            ]
+        words, exponents = self._quantize_block(blk, ecs, eb, c, h, half, True)
         g_idx = h // 8
         hg = h % 8
         dst_addr = (
@@ -2502,10 +2503,10 @@ class SparseMlaGlobalSM103(SparseMlaAttentionGB300):
             + (Int64(g_idx) * Int64(tokens) + Int64(t)) * 4096
             + Int64(hg * 512 + c * 128 + half * 64)
         )
-        st_global_noalloc_v8_b32(
+        _st_global_noalloc_v8_b32(
             dst_addr, words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]
         )
-        st_global_noalloc_v8_b32(
+        _st_global_noalloc_v8_b32(
             dst_addr + 32,
             words[8],
             words[9],
@@ -2521,7 +2522,7 @@ class SparseMlaGlobalSM103(SparseMlaAttentionGB300):
         e_hi = cute.arch.shuffle_sync_bfly(e_pair, offset=1)
         if half == 0:
             _saddr = fsc_ptr.toint() + mx_scale_offset(h // 8, t, (h % 8) * 16 + c * 4, scale_m)
-            st_global_noalloc_b32(_saddr, e_pair | (e_hi << 16))
+            _st_global_noalloc_b32(_saddr, e_pair | (e_hi << 16))
 
 
 SparseMlaGlobalSM103.kernel.set_name_prefix(
@@ -2535,11 +2536,18 @@ class SparseMlaSwa128SM103(SparseMlaGlobalSM103):
     Both tiles use the same maximum. The PV and correction warps need no rescale barriers.
     """
 
-    swa = True
+    list_cols = 2 * KEYS
+    kv_stages = 3
+    q_bufs = 2
+    producer_regs = 40
+    static_regs = (208, 208)
+    release_before_dealloc = False
 
     def __init__(self, arch: str = "sm_103", pdl: bool = False) -> None:
+        """Target ``arch`` and use ``pdl`` to enable programmatic dependent launch."""
         super().__init__(arch, pdl)
 
+    # A distinct entry point gives this schedule its own profiler prefix.
     @cute.kernel
     def kernel(
         self,
