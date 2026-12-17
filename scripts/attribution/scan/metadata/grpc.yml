@@ -4,8 +4,9 @@ dependencies:
 - name: grpc
   description: gRPC C++ RPC framework (insecure transport build) and core libraries
   source: fetched
+  # Prevent ext/ vendor-marker inference on gRPC's own extension directories.
+  # _deps/grpc-src itself is registered automatically from 3rdparty/fetch_content.json.
   directory_matches:
-  - _deps/grpc-src
   - _deps/grpc-src/src/core/ext
   - _deps/grpc-src/src/cpp/ext
 - name: address-sorting
@@ -24,6 +25,7 @@ dependencies:
   directory_matches:
   - _deps/grpc-src/third_party/utf8_range
   - _deps/protobuf-src/third_party/utf8_range
+  - _deps/protobuf-build/third_party/utf8_range
 - name: xxhash
   description: xxHash fast non-cryptographic hash algorithm bundled with gRPC
   source: fetched

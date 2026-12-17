@@ -1,7 +1,0 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
-name: cares
-description: c-ares asynchronous DNS resolver library bundled with gRPC
-source: fetched
-directory_matches:
-- _deps/grpc-src/third_party/cares/cares

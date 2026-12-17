@@ -109,6 +109,12 @@ foreach(DEP_IDX RANGE ${DEP_COUNT_MINUS_ONE})
 
   if(DEP_NAME STREQUAL "cutlass")
     set(TRTLLM_CUTLASS_TAG "${DEP_GIT_TAG}")
+  elseif(DEP_NAME STREQUAL "abseil-cpp")
+    set(TRTLLM_ABSEIL_TAG "${DEP_GIT_TAG}")
+  elseif(DEP_NAME STREQUAL "protobuf")
+    set(TRTLLM_PROTOBUF_TAG "${DEP_GIT_TAG}")
+  elseif(DEP_NAME STREQUAL "grpc")
+    set(TRTLLM_GRPC_TAG "${DEP_GIT_TAG}")
   elseif(DEP_NAME STREQUAL "msa")
     # MSA JIT-compiles against the CUTLASS headers staged by TRT-LLM. Force
     # revalidation when TRT-LLM changes its CUTLASS pin.
@@ -223,3 +229,21 @@ foreach(DEP_IDX RANGE ${DEP_COUNT_MINUS_ONE})
     set_property(GLOBAL PROPERTY DEEP_EP_COMMIT "${DEP_GIT_TAG}")
   endif()
 endforeach()
+
+# gRPC links TRT-LLM's abseil-cpp and protobuf targets instead of its
+# submodules. Force revalidation when any of these pinned tags changes.
+set(GRPC_VALIDATED_TAG "v1.80.0")
+set(GRPC_VALIDATED_ABSEIL_TAG "20250512.1")
+set(GRPC_VALIDATED_PROTOBUF_TAG "v33.6")
+if(NOT TRTLLM_GRPC_TAG STREQUAL GRPC_VALIDATED_TAG
+   OR NOT TRTLLM_ABSEIL_TAG STREQUAL GRPC_VALIDATED_ABSEIL_TAG
+   OR NOT TRTLLM_PROTOBUF_TAG STREQUAL GRPC_VALIDATED_PROTOBUF_TAG)
+  message(
+    FATAL_ERROR
+      "gRPC ${GRPC_VALIDATED_TAG} was validated with abseil-cpp "
+      "${GRPC_VALIDATED_ABSEIL_TAG} and protobuf ${GRPC_VALIDATED_PROTOBUF_TAG}, "
+      "but fetch_content.json selects grpc=${TRTLLM_GRPC_TAG}, "
+      "abseil-cpp=${TRTLLM_ABSEIL_TAG}, protobuf=${TRTLLM_PROTOBUF_TAG}. "
+      "Revalidate gRPC compatibility and update GRPC_VALIDATED_*_TAG in "
+      "3rdparty/CMakeLists.txt.")
+endif()
