@@ -73,7 +73,33 @@ def resolve_sparse_attn_kv_cache_manager(
     hybrid_manager_cls: Optional[type] = None,
     model_declares_manager: bool = False,
 ) -> type:
-    """Resolve the sparse KV cache manager for non-hybrid and hybrid models."""
+    """Resolve the sparse KV cache manager for non-hybrid and hybrid models.
+
+    Args:
+        sparse_attention_config: Sparse attention configuration selecting the
+            algorithm and whether it keeps the dense KV cache layout.
+        use_kv_cache_manager_v2: Whether KV cache manager V2 is active.
+        hybrid_manager_cls: Model-declared V2 recurrent KV cache manager class
+            for a hybrid model, or ``None`` for non-hybrid models.
+        model_declares_manager: Whether the model provides its own
+            ``RuntimeHooks.kv_cache_manager_cls`` subclass for algorithms that
+            accept one on hybrid models (such as DSA).
+
+    Returns:
+        The KV cache manager class to instantiate for the model.
+
+    Raises:
+        ValueError: If the algorithm is unknown, if a recurrent-only sparse
+            algorithm is requested on a non-hybrid model, if an unsupported
+            sparse algorithm is combined with a hybrid model, or if a hybrid
+            sparse route requires ``use_kv_cache_manager_v2=True``.
+    """
+    if (
+        getattr(sparse_attention_config, "uses_dense_kv_cache", False)
+        and hybrid_manager_cls is not None
+    ):
+        return hybrid_manager_cls
+
     algorithm = sparse_attention_config.algorithm
     v2_manager_cls = get_sparse_attn_kv_cache_manager(
         sparse_attention_config, use_kv_cache_manager_v2=True

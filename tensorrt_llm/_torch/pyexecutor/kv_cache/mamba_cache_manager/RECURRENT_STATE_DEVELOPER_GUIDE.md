@@ -46,7 +46,7 @@ it for these questions:
 | Legacy cache parameters (V1 managers, compatibility) | `extract_mamba_kv_cache_params` (`pyexecutor/config_utils.py`), which reuses `ModelConfig.get_recurrent_state_spec()` when given a `ModelConfig`; see "Single-rank geometry and cache parameters of a declaration" below |
 | Number of attention layers and of recurrent layers | `ModelConfig.get_num_attention_layers` and `ModelConfig.get_num_mamba_layers` |
 | Whether the model is a recurrent architecture | `ModelConfig.declares_recurrent_state` and `declares_recurrent_state` (`models/modeling_utils.py`), called in `pyexecutor/_util.py`, `model_loader.py`, `model_engine.py`, `py_executor_creator.py` and `tools/layer_wise_benchmarks/runner.py` |
-| Which V2 manager class holds the state | `get_kv_cache_manager_cls`, which asks the model class (`resolve_recurrent_kv_cache_manager_cls`) |
+| Which V2 manager class holds the state | `get_kv_cache_manager_cls`, which asks `resolve_recurrent_kv_cache_manager_cls` (preferring `modeling_v2_target.get_recurrent_kv_cache_manager_cls`, then the registered model class, then `@recurrent_kv_cache_managers`) |
 | How a recurrent manager is constructed | `_create_kv_cache_manager`; see "Construction" below |
 
 The per-family predicates remain elsewhere in shared code, for example where the arguments of a

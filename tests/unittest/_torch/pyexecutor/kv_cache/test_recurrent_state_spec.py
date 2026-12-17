@@ -176,6 +176,7 @@ _WRAPPERS = {
         "qwen4_exp",
     ),
     "KimiK3ForConditionalGeneration": ("kimi", "KimiLinearForCausalLM", "text_config", "kimi_k3"),
+    "KimiK31ForConditionalGeneration": ("kimi", "KimiLinearForCausalLM", "text_config", "kimi_k31"),
     "Glm5NextForConditionalGeneration": (
         "glm",
         "Glm5NextForCausalLM",
@@ -606,6 +607,7 @@ def test_wrapper_declares_the_state_of_its_language_model(monkeypatch, architect
         "Qwen3_5MoeForConditionalGeneration",
         "Qwen3_5ForConditionalGeneration",
         "MiniCPMV4_6ForConditionalGeneration",
+        "KimiK31ForConditionalGeneration",
     ],
 )
 def test_snapshot_config_validation_covers_vlm_composite_configs(architecture):
@@ -741,8 +743,35 @@ def test_kv_cache_manager_selection_treats_undeclared_config_as_non_hybrid(archi
     )
 
 
+class _TargetWithSpecAndManager(_SpecOnlyModel, _ManagerOnlyModel):
+    """A modeling_v2 target declaring both recurrent state and its V2 cache manager."""
+
+
+def test_modeling_v2_target_recurrent_manager_declaration(monkeypatch):
+    """A modeling_v2_target's manager declaration wins over the registered architecture."""
+    monkeypatch.delenv("TRTLLM_USE_PY_MAMBA", raising=False)
+    monkeypatch.delenv("TLLM_MAMBA_MANAGER_PREFERENCE", raising=False)
+    llama_config = SimpleNamespace(architectures=["LlamaForCausalLM"], model_type="llama")
+    model_config = SimpleNamespace(
+        pretrained_config=llama_config,
+        modeling_v2_target=_TargetWithSpecAndManager,
+        sparse_attention_config=None,
+        mapping=None,
+        spec_config=None,
+        get_num_mamba_layers=lambda: 1,
+    )
+
+    assert resolve_recurrent_kv_cache_manager_cls(model_config) is NemotronHybridCacheManager
+    assert (
+        get_kv_cache_manager_cls(model_config, KvCacheConfig(use_kv_cache_manager_v2=True))
+        is NemotronHybridCacheManager
+    )
+
+
 def test_kv_cache_manager_selection_rejects_half_declared_recurrent_models(monkeypatch):
     """Declaring only a recurrent manager or only a recurrent state spec fails at selection."""
+    from tensorrt_llm._torch.modeling_v2 import _router_index
+
     monkeypatch.setitem(MODEL_CLASS_MAPPING, "ManagerOnlyForCausalLM", _ManagerOnlyModel)
     monkeypatch.setitem(MODEL_CLASS_MAPPING, "SpecOnlyForCausalLM", _SpecOnlyModel)
 
@@ -776,16 +805,40 @@ def test_kv_cache_manager_selection_rejects_half_declared_recurrent_models(monke
             KvCacheConfig(),
         )
 
-    target_spec_only_config = _text_config("nemotron")
-    target_spec_only_config.architectures = ["UnregisteredTargetSpecOnlyForCausalLM"]
+    # A modeling_v2_target declaring only recurrent state is blamed directly, even when the
+    # underlying architecture resolves to a registered non-recurrent class.
+    for arch in ("LlamaForCausalLM", "UnregisteredTargetSpecOnlyForCausalLM"):
+        target_spec_only_config = _text_config("nemotron")
+        target_spec_only_config.architectures = [arch]
+        with pytest.raises(
+            ValueError,
+            match="_SpecOnlyModel declares recurrent state .* declares no recurrent cache manager",
+        ):
+            get_kv_cache_manager_cls(
+                SimpleNamespace(
+                    pretrained_config=target_spec_only_config,
+                    sparse_attention_config=None,
+                    modeling_v2_target=_SpecOnlyModel,
+                    get_num_mamba_layers=lambda: 1,
+                ),
+                KvCacheConfig(),
+            )
+
+    monkeypatch.setitem(
+        _router_index._RECURRENT_STATE_SPECS,
+        "RoutedSpecOnlyForCausalLM",
+        _SpecOnlyModel.get_recurrent_state_spec,
+    )
+    routed_spec_only_config = _text_config("nemotron")
+    routed_spec_only_config.architectures = ["RoutedSpecOnlyForCausalLM"]
     with pytest.raises(
-        ValueError, match="Recurrent state is declared .* no recurrent cache manager is declared"
+        ValueError,
+        match="Recurrent state is declared .* @recurrent_kv_cache_managers beside @recurrent_state_specs",
     ):
         get_kv_cache_manager_cls(
             SimpleNamespace(
-                pretrained_config=target_spec_only_config,
+                pretrained_config=routed_spec_only_config,
                 sparse_attention_config=None,
-                modeling_v2_target=_SpecOnlyModel,
                 get_num_mamba_layers=lambda: 1,
             ),
             KvCacheConfig(),

@@ -358,7 +358,7 @@ def get_kv_cache_manager_cls(
       * ``TLLM_MAMBA_MANAGER_PREFERENCE`` — explicit manager preference.
     """
     config = model_config.pretrained_config
-    family_cls = resolve_recurrent_kv_cache_manager_cls(config)
+    family_cls = resolve_recurrent_kv_cache_manager_cls(model_config)
     if family_cls is not None:
         # A missing declaration counts no recurrent layer, which the routes
         # below take for a model without recurrent layers.
@@ -372,17 +372,27 @@ def get_kv_cache_manager_cls(
                 "class declares it with get_recurrent_state_spec.")
     elif declares_recurrent_state(model_config):
         architectures = getattr(config, 'architectures', None)
-        model_cls = resolve_model_class(config)
-        if model_cls is None:
+        target = getattr(model_config, 'modeling_v2_target', None)
+        declaring_cls = None
+        if isinstance(target, type):
+            target_get_spec = getattr(target, 'get_recurrent_state_spec', None)
+            if (target_get_spec is not None and target_get_spec(
+                    config,
+                    quant_config=getattr(model_config, 'quant_config', None))
+                    is not None):
+                declaring_cls = target
+        if declaring_cls is None:
+            declaring_cls = resolve_model_class(config)
+        if declaring_cls is None:
             raise ValueError(
                 "Recurrent state is declared for this config "
                 f"(architectures={architectures!r}), but no recurrent cache "
                 "manager is declared. Declare it with "
                 "@recurrent_kv_cache_managers beside @recurrent_state_specs.")
         raise ValueError(
-            f"{model_cls.__name__} declares recurrent state for this config "
-            f"(architectures={architectures!r}), but declares no recurrent "
-            "cache manager. A model class declares it with "
+            f"{declaring_cls.__name__} declares recurrent state for this "
+            f"config (architectures={architectures!r}), but declares no "
+            "recurrent cache manager. A model class declares it with "
             "get_recurrent_kv_cache_manager_cls, beside "
             "get_recurrent_state_spec.")
     sparse_attn_config = model_config.sparse_attention_config
@@ -716,7 +726,7 @@ class CacheCost:
         return self.slope * tokens + self.intercept
 
 
-def _resolve_attention_backend(model_config) -> type:
+def _resolve_attention_backend(model_config: ModelConfig) -> type:
     """Resolve the attention backend class for whole-model workspace queries."""
     from ..attention.backends.utils import get_attention_backend
 

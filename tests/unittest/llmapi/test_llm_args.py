@@ -7104,10 +7104,29 @@ class TestMambaSnapshotConfigResolution:
             (staticmethod(lambda config: _NoModelDefaults)),
         )
         fake_loader = MagicMock()
-        fake_config = MagicMock()
-        fake_config.pretrained_config.architectures = [architecture]
-        fake_config.pretrained_config.hybrid_override_pattern = None
-        fake_loader.load_config.return_value = fake_config
+        if architecture == "Qwen3NextForCausalLM":
+            pretrained_config = SimpleNamespace(
+                architectures=[architecture],
+                model_type="qwen3_next",
+                hybrid_override_pattern=None,
+                num_hidden_layers=2,
+                layer_types=["linear_attention", "full_attention"],
+                linear_key_head_dim=8,
+                linear_conv_kernel_dim=4,
+                linear_num_value_heads=4,
+                linear_num_key_heads=1,
+                linear_value_head_dim=8,
+                torch_dtype=torch.bfloat16,
+            )
+        else:
+            pretrained_config = SimpleNamespace(
+                architectures=[architecture],
+                hybrid_override_pattern=None,
+            )
+        fake_loader.load_config.return_value = SimpleNamespace(
+            pretrained_config=pretrained_config,
+            quant_config=QuantConfig(),
+        )
         return model_loader_mod.ModelLoader.load_config_and_apply_defaults(
             "/tmp/dummy_model", args, (fake_loader))
 
@@ -7178,11 +7197,17 @@ class TestMambaSnapshotConfigResolution:
             assert "no Mamba state snapshot policy" in warnings[0]
 
     def test_hybrid_fixed_snapshot_rejects_auto_resolved_v1(self, monkeypatch):
+        from tensorrt_llm._torch.models.modeling_qwen3_next import \
+            Qwen3NextForCausalLM
         from tensorrt_llm._torch.models.modeling_utils import \
             MODEL_CLASS_MAPPING
 
+        class _RecurrentNoV2Preference(_NoModelDefaults):
+            get_recurrent_state_spec = staticmethod(
+                Qwen3NextForCausalLM.get_recurrent_state_spec)
+
         monkeypatch.setitem(MODEL_CLASS_MAPPING, "Qwen3NextForCausalLM",
-                            _NoModelDefaults)
+                            _RecurrentNoV2Preference)
         args = TorchLlmArgs(
             model="/tmp/dummy_model",
             kv_cache_config=KvCacheConfig(

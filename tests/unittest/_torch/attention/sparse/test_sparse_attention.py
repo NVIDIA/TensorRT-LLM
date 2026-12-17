@@ -508,9 +508,11 @@ def test_resolve_sparse_attn_kv_cache_manager_hybrid_and_non_hybrid() -> None:
     from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KimiK3HybridCacheManager
     from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import Qwen4ExpHybridCacheManager
     from tensorrt_llm._torch.pyexecutor._util import get_kv_cache_manager_cls
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
     from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
         MambaHybridCacheManagerV2,
     )
+    from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
     from tensorrt_llm.llmapi.llm_args import (
         CSA2SparseAttentionConfig,
         DeepSeekSparseAttentionConfig,
@@ -519,10 +521,31 @@ def test_resolve_sparse_attn_kv_cache_manager_hybrid_and_non_hybrid() -> None:
         MiniMaxM3SparseAttentionConfig,
         QSASparseAttentionConfig,
         RocketSparseAttentionConfig,
+        SkipSoftmaxAttentionConfig,
     )
 
     qsa = QSASparseAttentionConfig()
     dsa = DeepSeekSparseAttentionConfig()
+    skip_softmax = SkipSoftmaxAttentionConfig()
+
+    # Algorithms keeping the dense KV cache preserve the dense or hybrid manager on V1 and V2.
+    assert (
+        resolve_sparse_attn_kv_cache_manager(skip_softmax, use_kv_cache_manager_v2=True)
+        is KVCacheManagerV2
+    )
+    assert (
+        resolve_sparse_attn_kv_cache_manager(skip_softmax, use_kv_cache_manager_v2=False)
+        is KVCacheManager
+    )
+    for use_v2 in (True, False):
+        assert (
+            resolve_sparse_attn_kv_cache_manager(
+                skip_softmax,
+                use_kv_cache_manager_v2=use_v2,
+                hybrid_manager_cls=KimiK3HybridCacheManager,
+            )
+            is KimiK3HybridCacheManager
+        )
 
     # QSA manager keeps recurrent state: hybrid V2 returns it; V1 and non-hybrid are rejected.
     assert (

@@ -73,12 +73,19 @@ from __future__ import annotations
 import copy
 import json
 import os
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Optional, Tuple
 
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-from ..._router_index import NoTarget, engine_kv_cache_quant_algo, input_processor_for, routes
+from ..._router_index import (
+    NoTarget,
+    engine_kv_cache_quant_algo,
+    input_processor_for,
+    recurrent_kv_cache_managers,
+    recurrent_state_specs,
+    routes,
+)
 from .ops.spec.dspark_config import (
     dspark_backbone_config,
     dspark_checkpoint_config,
@@ -1749,3 +1756,20 @@ def input_processor_class(config) -> type:
     )
     K31InputProcessor._registered_model_type = "kimi_k31"
     return K31InputProcessor
+
+
+@recurrent_state_specs("KimiK31ForConditionalGeneration")
+def recurrent_state_spec(config: Any, *, quant_config: Any = None) -> Any:
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import get_kimi_cache_params
+    from tensorrt_llm._torch.recurrent_state_spec import recurrent_state_spec_from_mamba_params
+
+    text_config = getattr(config, "text_config", None) or config
+    params = get_kimi_cache_params(text_config, quant_config=quant_config)
+    return recurrent_state_spec_from_mamba_params(params, conv_sections="q_k_v")
+
+
+@recurrent_kv_cache_managers("KimiK31ForConditionalGeneration")
+def recurrent_kv_cache_manager(config: Any) -> type:
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KimiK3HybridCacheManager
+
+    return KimiK3HybridCacheManager
