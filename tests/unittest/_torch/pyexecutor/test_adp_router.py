@@ -830,7 +830,7 @@ class TestDefaultADPRouter:
                 has_seq_slot_headroom=has_seq_slot_headroom,
                 kv_cache_manager=mgr,
                 attention_dp_config=attention_dp_config,
-                kv_connector_manager=Mock(capacity_only=False),
+                kv_connector_manager=Mock(capacity_only=False, shares_prefixes_across_ranks=True),
             )
             built.add(type(router).__name__)
             assert router.exclude_retiring_requests is has_seq_slot_headroom
@@ -2463,14 +2463,29 @@ class TestWorkAwareADPRouter:
     def test_interface_compliance(self):
         assert isinstance(WorkAwareADPRouter(_mock_dist(tp_size=2)), ADPRouter)
 
+    @staticmethod
+    def _sharing_connector():
+        return Mock(capacity_only=False, shares_prefixes_across_ranks=True)
+
     def test_factory_selects_work_aware_router_from_config(self):
-        router = self._create(self._enabled_config(), Mock(capacity_only=False))
+        router = self._create(self._enabled_config(), self._sharing_connector())
         assert type(router) is WorkAwareADPRouter
         assert router.exclude_retiring_requests is True
 
-    @pytest.mark.parametrize("capacity_only", [None, True], ids=["no_connector", "capacity_only"])
-    def test_factory_falls_back_without_a_kv_moving_connector(self, capacity_only):
-        kv_connector_manager = None if capacity_only is None else Mock(capacity_only=True)
+    @pytest.mark.parametrize(
+        "kv_connector_manager",
+        [
+            None,
+            Mock(capacity_only=True, shares_prefixes_across_ranks=False),
+            # Moves KV, but its ranks cannot restore each other's prefixes: a
+            # producer role, or mooncake-store's host-tier chain.
+            Mock(capacity_only=False, shares_prefixes_across_ranks=False),
+            # Only an explicit True counts.
+            Mock(capacity_only=False),
+        ],
+        ids=["no_connector", "capacity_only", "not_shared", "unset"],
+    )
+    def test_factory_falls_back_without_a_prefix_sharing_connector(self, kv_connector_manager):
         with patch.object(adp_router_module.logger, "warning") as warning:
             router = self._create(self._enabled_config(), kv_connector_manager)
         assert type(router) is DefaultADPRouter
@@ -2478,7 +2493,7 @@ class TestWorkAwareADPRouter:
         assert "enable_work_aware_routing" in warning.call_args.args[0]
 
     def test_factory_default_when_work_aware_routing_is_off(self):
-        router = self._create(AttentionDpConfig(), Mock(capacity_only=False))
+        router = self._create(AttentionDpConfig(), self._sharing_connector())
         assert type(router) is DefaultADPRouter
 
     def test_estimation_executor_falls_back_silently(self):
@@ -2507,6 +2522,34 @@ class TestWorkAwareADPRouter:
             self._route(router, [item])
             assert item.request.py_uncached_prefill_tokens == expected_work, req_id
             assert router._estimated_work[req_id] == expected_work, req_id
+
+    def test_a_side_request_keeps_its_conversations_history(self):
+        """Requests that share a conversation id but not a prefix (an agent's side
+        calls under one session id) do not erase the main thread's history."""
+        router = WorkAwareADPRouter(_mock_dist(tp_size=2))
+        for req_id, prompt_len, expected_work in [
+            (1, 120_000, 120_000),
+            (2, 6_000, 6_000),
+            (3, 123_000, 3_000),
+        ]:
+            self._route(router, [self._item(req_id, prompt_len, "session")])
+            assert router._estimated_work[req_id] == expected_work, req_id
+
+    def test_requests_of_one_pass_use_the_history_from_before_it(self):
+        """A sibling routed in the same pass has not computed its prompt yet."""
+        router = WorkAwareADPRouter(_mock_dist(tp_size=2))
+        self._route(router, [self._item(1, 10_000, "c")])
+        self._route(router, [self._item(2, 12_000, "c"), self._item(3, 15_000, "c")])
+        assert router._estimated_work[2] == 2_000
+        assert router._estimated_work[3] == 5_000
+        assert router._conv_prompt_lens["c"] == (10_000, 12_000, 15_000)
+
+    def test_conversation_history_is_bounded(self):
+        router = WorkAwareADPRouter(_mock_dist(tp_size=2))
+        bound = WorkAwareADPRouter.CONVERSATION_HISTORY
+        for i in range(bound + 3):
+            self._route(router, [self._item(i, 1_000 * (i + 1), "c")])
+        assert router._conv_prompt_lens["c"] == tuple(1_000 * (i + 1) for i in range(3, bound + 3))
 
     def test_large_prefill_and_small_requests_land_on_different_ranks(self):
         router = WorkAwareADPRouter(_mock_dist(tp_size=2))
@@ -2563,18 +2606,69 @@ class TestWorkAwareADPRouter:
         self._route(router, [self._item(40, 9_000, "x"), self._item(41, 5_000)])
         table_before = list(router._estimated_work.items())
         prefilling = SimpleNamespace(
-            py_request_id=40, is_context_init_state=True, py_orig_prompt_len=9_000
+            py_request_id=40,
+            is_context_init_state=True,
+            py_orig_prompt_len=9_000,
+            context_current_position=0,
         )
+        # Prefilled, now handing its KV to a generation server.
         transferring = SimpleNamespace(
-            py_request_id=41, is_context_init_state=False, py_orig_prompt_len=5_000
+            py_request_id=41,
+            is_context_init_state=False,
+            state=LlmRequestState.DISAGG_CONTEXT_TRANS_IN_PROGRESS,
+            is_generation_only_request=False,
+            py_orig_prompt_len=5_000,
         )
         unknown = SimpleNamespace(
-            py_request_id=99, is_context_init_state=True, py_orig_prompt_len=700
+            py_request_id=99,
+            is_context_init_state=True,
+            py_orig_prompt_len=700,
+            context_current_position=0,
         )
         state = router.create_rank_state([prefilling, transferring, unknown], [])
         assert (state.rank, state.num_active_requests, state.num_active_tokens) == (1, 3, 3_700)
         # Read-only: no insertion and no LRU touch.
         assert list(router._estimated_work.items()) == table_before
+
+    def test_rank_state_counts_a_started_prefill_by_its_remaining_context(self):
+        """Once a request starts, its remaining context replaces the estimate."""
+        router = WorkAwareADPRouter(_mock_dist(tp_size=2))
+        self._route(router, [self._item(1, 100_000, "x")])
+        assert router._estimated_work[1] == 100_000
+        started = SimpleNamespace(
+            py_request_id=1,
+            is_context_init_state=True,
+            py_orig_prompt_len=100_000,
+            context_current_position=90_000,
+            context_remaining_length=10_000,
+        )
+        state = router.create_rank_state([started], [])
+        assert state.num_active_tokens == 10_000
+
+    def test_rank_state_counts_a_request_parked_for_a_connector_load(self):
+        """It prefills the rest of its prompt once the load lands."""
+        router = WorkAwareADPRouter(_mock_dist(tp_size=2))
+        self._route(router, [self._item(1, 6_000, "x")])
+        self._route(router, [self._item(2, 9_000, "x")])
+        assert router._estimated_work[2] == 3_000
+        parked = SimpleNamespace(
+            py_request_id=2,
+            is_context_init_state=False,
+            state=LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS,
+            is_generation_only_request=False,
+            py_orig_prompt_len=9_000,
+            context_current_position=0,
+        )
+        # A generation-only request in the same state receives its KV instead.
+        receiving = SimpleNamespace(
+            py_request_id=3,
+            is_context_init_state=False,
+            state=LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS,
+            is_generation_only_request=True,
+            py_orig_prompt_len=4_000,
+        )
+        state = router.create_rank_state([parked, receiving], [])
+        assert state.num_active_tokens == 3_000
 
     def test_gather_all_rank_states_keeps_connector_fields(self):
         dist = _mock_dist(tp_rank=0, tp_size=1)
@@ -2586,7 +2680,10 @@ class TestWorkAwareADPRouter:
         states = router.gather_all_rank_states(
             [
                 SimpleNamespace(
-                    py_request_id=40, is_context_init_state=True, py_orig_prompt_len=9_000
+                    py_request_id=40,
+                    is_context_init_state=True,
+                    py_orig_prompt_len=9_000,
+                    context_current_position=0,
                 )
             ],
             num_connector_transfers=2,
@@ -2617,6 +2714,58 @@ class TestWorkAwareADPRouter:
         assert router._estimated_work[7] == 300
         assert router._estimated_work[501] == 300
         assert router._estimated_work[502] == 300
+
+    def test_an_n_greater_than_one_request_needs_a_slot_per_sequence(self):
+        """An n=3 request becomes three active requests, so it goes where all three fit."""
+        router = WorkAwareADPRouter(_mock_dist(tp_size=2))
+        item = self._item(7, 1_000, child_req_ids=[71, 72])
+        assigned, expected = self._route(
+            router, [item], states=self._states((3, 0), (1, 5_000)), max_num_active_requests=4
+        )
+        # Rank 0 is idle but has one slot left; rank 1 fits all three sequences.
+        assert self._ranks(assigned) == {7: 1}
+        assert expected == 4
+
+    def test_a_request_no_rank_fits_goes_where_room_is_left(self):
+        """Admission checks only the total, so no rank may fit every sequence;
+        a rank with some room still beats a full one with less load."""
+        router = WorkAwareADPRouter(_mock_dist(tp_size=3))
+        item = self._item(7, 1_000, child_req_ids=[71, 72])
+        assigned, _ = self._route(
+            router,
+            [item],
+            states=self._states((4, 0), (2, 50_000), (2, 40_000)),
+            max_num_active_requests=4,
+        )
+        assert self._ranks(assigned) == {7: 2}
+
+    def test_an_n_greater_than_one_request_adds_the_estimate_per_sequence(self):
+        """Each sequence counts its estimate at the next gather, so routing charges it now."""
+        router = WorkAwareADPRouter(_mock_dist(tp_size=2))
+        parent = self._item(1, 1_000, child_req_ids=[11, 12])
+        single = self._item(2, 500)
+        assigned, expected = self._route(
+            router, [parent, single], states=self._states((0, 0), (0, 1_500))
+        )
+        # Three sequences of 1_000 make rank 0 the busier one.
+        assert self._ranks(assigned) == {1: 0, 2: 1}
+        assert expected == 3
+
+    def test_explicit_rank_children_take_slots_too(self):
+        router = WorkAwareADPRouter(_mock_dist(tp_size=2))
+        strict = self._item(
+            1, 1_000, target_dp_rank=0, attention_dp_relax=False, child_req_ids=[11, 12]
+        )
+        relaxed = self._item(2, 100)
+        assigned, expected = self._route(
+            router,
+            [relaxed, strict],
+            states=self._states((0, 0), (0, 2_500)),
+            max_num_active_requests=3,
+        )
+        # The strict request's three sequences fill rank 0 and load it with 3_000.
+        assert self._ranks(assigned) == {1: 0, 2: 1}
+        assert expected == 3
 
     def test_estimate_published_only_when_enabled(self):
         router = WorkAwareADPRouter(_mock_dist(tp_size=2))
@@ -2682,7 +2831,7 @@ class TestWorkAwareADPRouter:
         r0, results0 = run(0)
         r1, results1 = run(1)
         assert results0 == results1
-        assert list(r0._conv_prompt_len.items()) == list(r1._conv_prompt_len.items())
+        assert list(r0._conv_prompt_lens.items()) == list(r1._conv_prompt_lens.items())
         assert list(r0._estimated_work.items()) == list(r1._estimated_work.items())
 
     def test_routing_matches_when_prompts_go_only_to_owners(self):
@@ -2711,7 +2860,7 @@ class TestWorkAwareADPRouter:
         r1, ranks1, expected1 = run(1, without_prompts=True)
         assert (ranks1, expected1) == (ranks0, expected0)
         assert ranks0 == {1: 1, 2: 0, 3: 1, 4: 1}
-        assert list(r1._conv_prompt_len.items()) == list(r0._conv_prompt_len.items())
+        assert list(r1._conv_prompt_lens.items()) == list(r0._conv_prompt_lens.items())
         assert list(r1._estimated_work.items()) == list(r0._estimated_work.items())
         assert r1._estimated_work[2] == 8_000
 
@@ -2719,7 +2868,7 @@ class TestWorkAwareADPRouter:
         router = WorkAwareADPRouter(_mock_dist(tp_size=2), max_entries=2)
         for i in range(5):
             self._route(router, [self._item(i, 1_000 + i, f"c{i}")])
-        assert list(router._conv_prompt_len) == ["c3", "c4"]
+        assert list(router._conv_prompt_lens) == ["c3", "c4"]
         assert list(router._estimated_work) == [3, 4]
 
     @pytest.mark.parametrize(

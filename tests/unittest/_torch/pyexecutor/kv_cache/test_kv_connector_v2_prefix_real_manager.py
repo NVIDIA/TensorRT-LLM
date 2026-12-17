@@ -438,6 +438,20 @@ def test_freeing_the_allocation_makes_the_request_askable_again(manager, connect
     assert len(connector.queries) == 2
 
 
+def test_a_replay_drops_the_preemption_marker(manager, connector):
+    """The marker is for the admission that keeps pages another request gave up;
+    a recompute-paused requester replays from scratch and holds none of them."""
+    request = make_request()
+    assert schedule(manager, request)
+    run(manager, request)
+    request.py_preempted_for_pages = True
+    manager.free_resources(request)
+
+    request.reset_for_recompute(PROMPT_LEN)
+
+    assert request.py_preempted_for_pages is False
+
+
 def test_a_dropped_context_allocation_commits_nothing_and_is_asked_again(
     manager: KVCacheManagerV2, connector: FakeConnectorManager
 ) -> None:

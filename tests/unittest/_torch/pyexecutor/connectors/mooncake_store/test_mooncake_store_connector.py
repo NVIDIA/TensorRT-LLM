@@ -35,6 +35,7 @@ from collections.abc import Iterator
 from enum import Enum
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -88,7 +89,13 @@ from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.validation import 
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.worker import (
     MooncakeStoreConnectorWorker,
 )
+from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import (
+    ADPRouter,
+    DefaultADPRouter,
+    WorkAwareADPRouter,
+)
 from tensorrt_llm.llmapi.llm_args import (
+    AttentionDpConfig,
     AutoDecodingConfig,
     Eagle3DecodingConfig,
     MTPDecodingConfig,
@@ -2164,6 +2171,61 @@ def test_worker_accepts_shared_one_model_draft_and_capacity_role(
     with make_worker(fake_store, speculative_config=make_spec_config()) as worker:
         assert worker.capacity_only is (role == "capacity")
     assert len(fake_store.workers) == 1
+
+
+@pytest.mark.parametrize(
+    "role, host_tier_chain, shares",
+    [
+        ("both", False, True),
+        ("consumer", False, True),
+        # Never loads, so another rank's prefix is recomputed here.
+        ("producer", False, False),
+        ("capacity", False, False),
+        # Pages reach the pool only when the host tier drops them.
+        ("both", True, False),
+        # The chain runs only for a role that saves.
+        ("consumer", True, True),
+    ],
+)
+def test_worker_reports_whether_ranks_share_prefixes(
+    store_config, fake_store, role, host_tier_chain, shares
+):
+    """Work-aware attention-DP routing assumes a saved prefix is restorable on every rank."""
+    set_pool_setting(store_config, role=role)
+    with make_worker(fake_store) as worker:
+        # Read from mooncake_store.host_tier_chain at construction.
+        worker._host_tier_chain = host_tier_chain
+        assert worker.shares_prefixes_across_ranks is shares
+
+
+@pytest.mark.parametrize(
+    "role, host_tier_chain, router",
+    [
+        ("consumer", False, WorkAwareADPRouter),
+        ("both", False, WorkAwareADPRouter),
+        ("producer", False, DefaultADPRouter),
+        ("capacity", False, DefaultADPRouter),
+        ("both", True, DefaultADPRouter),
+    ],
+)
+def test_work_aware_routing_follows_the_worker_through_the_manager(
+    store_config, fake_store, monkeypatch, role, host_tier_chain, router
+):
+    """The worker's answer reaches ADPRouter.create through the connector manager."""
+    set_pool_setting(store_config, role=role)
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector.mpi_rank", lambda: 0
+    )
+    with make_worker(fake_store) as worker:
+        worker._host_tier_chain = host_tier_chain
+        manager = KvCacheConnectorManager(worker, MagicMock())
+        built = ADPRouter.create(
+            dist=MagicMock(),
+            has_seq_slot_headroom=False,
+            attention_dp_config=AttentionDpConfig(enable_work_aware_routing=True),
+            kv_connector_manager=manager,
+        )
+    assert type(built) is router
 
 
 # ---- host staging ----

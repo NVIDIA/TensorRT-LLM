@@ -1000,6 +1000,22 @@ def test_admission_query_resolves_the_v2_scheduler_through_a_wrapper() -> None:
     assert executor._resolve_admission_query_scheduler() is None
 
 
+@pytest.mark.parametrize("chunking", [False, True])
+def test_admission_query_is_logged_only_when_the_scheduler_asks(monkeypatch, chunking) -> None:
+    """Without context chunking the scheduler warns and never asks, so nothing claims it is on."""
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+
+    inner = object.__new__(KVCacheV2Scheduler)
+    inner.chunking_enabled = chunking
+    executor = _admission_executor(inner)
+    info = Mock()
+    monkeypatch.setattr("tensorrt_llm._torch.pyexecutor.py_executor.logger.info", info)
+    assert executor._resolve_admission_query_scheduler() is inner
+    assert info.called is chunking
+    if chunking:
+        assert "admission_query is on" in info.call_args.args[0]
+
+
 @pytest.mark.parametrize("problem", ["no_v2_scheduler", "overlap_scheduler"])
 def test_admission_query_is_refused_where_unchecked(problem) -> None:
     from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler

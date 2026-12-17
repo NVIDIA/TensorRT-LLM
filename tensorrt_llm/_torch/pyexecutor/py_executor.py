@@ -7996,6 +7996,14 @@ class PyExecutor:
                 "kv_connector_config.admission_query requires KVCacheManagerV2 "
                 "and its KVCacheV2Scheduler, got "
                 f"{type(getattr(self, 'scheduler', None)).__name__}")
+        # Without context chunking the scheduler warns and never asks.
+        if getattr(scheduler, "chunking_enabled", False) is True:
+            logger.info(
+                "kv_connector_config.admission_query is on: the connector is "
+                "asked while a first context chunk is admitted, with up to "
+                f"{config.max_uncharged_parks} uncharged parks per iteration and "
+                f"up to {config.max_offer_deferrals} deferrals for offer pages "
+                "per request.")
         return scheduler
 
     def _find_kv_cache_v2_scheduler(self) -> Optional[KVCacheV2Scheduler]:

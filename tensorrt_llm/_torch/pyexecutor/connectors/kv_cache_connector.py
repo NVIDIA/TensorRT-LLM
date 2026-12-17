@@ -310,6 +310,20 @@ class KvCacheConnectorWorker(ABC):
         `accepts_cache_tiers_below_gpu`."""
 
     @property
+    def shares_prefixes_across_ranks(self) -> bool:
+        """Whether every attention-DP rank restores prefixes from storage they share.
+
+        True promises that this worker loads prefixes from that storage, that a
+        prefix stays there after one rank loads it, and that a prefix this
+        worker saves goes there once it is computed, not later (for example
+        when a cache tier below GPU drops it). `WorkAwareADPRouter` relies on
+        it: it charges a request only its prompt growth over an earlier
+        request of the same conversation, wherever that request ran. Must
+        answer the same on every rank.
+        """
+        return False
+
+    @property
     def pinned_host_bytes(self) -> int:
         """Host memory this worker pins per rank once the KV cache manager is built.
 
@@ -1006,6 +1020,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
     requires_block_aligned_reuse: bool = False
     drops_reuse_match_backoff: bool = False
     requires_completion_reservation: bool = False
+    shares_prefixes_across_ranks: bool = False
 
     def __init__(
         self,
@@ -1075,6 +1090,12 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         #: See `KvCacheConnectorWorker.accepts_cache_tiers_below_gpu`.
         self.accepts_cache_tiers_below_gpu = (
             worker.accepts_cache_tiers_below_gpu is True and not self.capacity_only
+        )
+        #: See `KvCacheConnectorWorker.shares_prefixes_across_ranks`; gates
+        #: `WorkAwareADPRouter` in `ADPRouter.create`.
+        self.shares_prefixes_across_ranks = (
+            getattr(worker, "shares_prefixes_across_ranks", False) is True
+            and not self.capacity_only
         )
         #: See `KvCacheConnectorWorker.pinned_host_bytes`.
         pinned = getattr(worker, "pinned_host_bytes", 0)

@@ -205,6 +205,22 @@ def test_admission_query_capability_under_tp() -> None:
     assert default.admission_query_capable is False
 
 
+@pytest.mark.parametrize(
+    "shares, capacity_only, expected",
+    [(True, False, True), (False, False, False), (True, True, False), (None, False, False)],
+    ids=["shared", "not_shared", "capacity_only", "unset"],
+)
+def test_prefix_sharing_is_read_from_the_worker(shares, capacity_only, expected) -> None:
+    """Gates the work-aware attention-DP router; only an explicit True counts."""
+    worker = ADPAdapterMock()
+    worker.capacity_only = capacity_only
+    if shares is not None:
+        worker.shares_prefixes_across_ranks = shares
+    with patch(f"{CONNECTOR_MODULE}.mpi_rank", return_value=0):
+        manager = KvCacheConnectorManager(worker, ADPAdapterMock())
+    assert manager.shares_prefixes_across_ranks is expected
+
+
 @pytest.mark.parametrize("request_counts", [(2, 2), (3, 0), (0, 4)])
 def test_disjoint_owner_callbacks_and_metadata(
     forbid_connector_collectives: None, request_counts: tuple[int, int]
