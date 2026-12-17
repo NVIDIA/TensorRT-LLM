@@ -1024,8 +1024,26 @@ class Tile:
 _PREFIX = "Tile.launch.set_name_prefix(Tile.__name__, remove_cutlass_symbol=True, keep_mangled_name=False)\n"
 
 
+def test_launcher_chain_keeps_registered_scripts_and_stops_at_cycles(tmp_path: Path) -> None:
+    from cbts.coverage.selection.pytest_change_analysis import PytestImpactIndex
+
+    root = tmp_path / "tests/unittest"
+    root.mkdir(parents=True)
+    (root / "_test_worker.py").write_text("script = 'test_outer.py'\n")
+    (root / "test_inner.py").write_text("script = 'jobs/_test_worker.py'\n")
+    (root / "test_outer.py").write_text("script = 'test_inner.py'\n")
+    (root / "test_other.py").write_text("# test_inner.py\nscript = 'other_test_inner.py'\n")
+    index = PytestImpactIndex(tmp_path)
+    assert index.test_consumers({"tests/unittest/_test_worker.py"}, require_tests=True) == {
+        "tests/unittest/_test_worker.py",
+        "tests/unittest/test_inner.py",
+        "tests/unittest/test_outer.py",
+    }
+
+
+@pytest.mark.parametrize("rank_script", ["_rank.py", "_test_rank.py", "test_rank.py"])
 def test_expanded_import_preserves_file_importer_and_test_hits(
-    setup_case: Case, tmp_path: Path
+    setup_case: Case, tmp_path: Path, rank_script: str
 ) -> None:
     path, source, index, stages = setup_case
     after = _KERNEL.replace("return 1", "return 2") + _PREFIX
@@ -1035,12 +1053,14 @@ def test_expanded_import_preserves_file_importer_and_test_hits(
     test_dir.mkdir(parents=True)
     (test_dir / "test_direct.py").write_text("import tensorrt_llm.helper\n")
     (test_dir / "test_indirect.py").write_text("from tensorrt_llm.runner import run\n")
-    (test_dir / "_rank.py").write_text("from tensorrt_llm.runner import run\n")
-    (test_dir / "test_multi.py").write_text("launcher = path.with_name('_rank.py')\n")
+    (test_dir / rank_script).write_text("from tensorrt_llm.runner import run\n")
+    (test_dir / "test_multi.py").write_text(f"launcher = path.with_name({rank_script!r})\n")
     entries = {
         f"test_{name}.py::test_run"
         for name in ("local", "runner", "direct", "indirect", "multi", "other")
     }
+    if rank_script == "test_rank.py":
+        entries.add("test_rank.py::test_run")
     index.blocks[1].tests = sorted(entries)
 
     class FileDB(_DB):

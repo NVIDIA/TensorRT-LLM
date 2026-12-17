@@ -255,7 +255,13 @@ class PytestImpactIndex:
         helpers: dict[str, set[str]] = {}
         visited: set[str] = set()
         tests: set[str] = set()
-        while pending:
+        scripts: set[str] = set()
+        while pending or scripts:
+            if not pending:
+                # A test can also be a script. Find its launchers in one pass per level.
+                pending.extend(self.references.test_launchers(scripts) - visited)
+                scripts.clear()
+                continue
             consumer = pending.pop()
             if not consumer.startswith("tests/") or consumer in visited:
                 continue
@@ -265,6 +271,8 @@ class PytestImpactIndex:
                 consumer
             ).name.startswith(("test_", "_test_")):
                 tests.add(consumer)
+                if require_tests:
+                    scripts.add(consumer)
                 continue
             parents = {
                 path

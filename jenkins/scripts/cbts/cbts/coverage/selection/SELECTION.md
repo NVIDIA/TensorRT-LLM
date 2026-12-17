@@ -130,6 +130,7 @@ For mixed runtime and definition changes, Tier 2 can also verify these changes a
 The selector records these files and their reasons in `expanded_import_files`.
 It keeps whole-file hits for each source and its direct production importers.
 It keeps tests that import those modules and follows helper imports and literal script names to their tests.
+A script named `test_*.py` or `_test_*.py` can also have a launcher. The selector keeps both when registered.
 It also keeps all CPU tests and package sanity.
 Each source needs coverage from the file or a direct importer. A new module can use its original forwarding module.
 Unknown import effects, global pytest hooks, and test helpers without a selectable test path still require a full run.
