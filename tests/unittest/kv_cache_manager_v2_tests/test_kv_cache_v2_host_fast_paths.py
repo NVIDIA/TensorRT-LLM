@@ -144,9 +144,12 @@ def _make_stub_manager(
         _generation_kv_capacity_headroom=1,
         _disagg_completion_pool_counts={},
         _disagg_completion_limits={},
+        _completion_dummy_limits={},
+        _completion_waiter=None,
         max_seq_len=max_seq_len,
         _lazy_max_cap=max_seq_len,
         max_draft_len=max_draft_len,
+        max_total_draft_tokens=max_draft_len,
         max_attention_window_vec=windows,
         _layer_group_life_cycles=life_cycles,
         max_beam_width=1,
@@ -183,7 +186,9 @@ def _make_req(
         py_beam_width=1,
         py_rewind_len=max(0, draft_len - accepted),
         state=state,
+        is_dummy=False,
         is_dummy_request=False,
+        is_generation_only_request=True,
         is_first_context_chunk=True,
         is_disagg_generation_transmission_complete=False,
         py_ctx_pre_resize_cap=None,
@@ -398,6 +403,11 @@ def test_disagg_prealloc_credit_consumption_revert_fallback_and_exclusions(
     for attr, val, expected_reason in (
         ("enable_block_reuse", True, "enable_block_reuse=True"),
         ("is_draft", True, "is_draft=True"),
+        (
+            "mapping",
+            Mapping(world_size=2, rank=0, tp_size=1, pp_size=2),
+            "pipeline parallelism enabled (pp_size=2)",
+        ),
         ("_has_cp_helix", True, "helix context parallelism enabled"),
         ("_sparse_kv_offload", types.SimpleNamespace(), "sparse KV offload enabled"),
         ("kv_compression_manages_history", True, "kv_compression_manages_history=True"),
@@ -523,21 +533,25 @@ def test_disagg_prealloc_respects_max_new_tokens_and_completion_reservation(
         torch.cuda, "Event", lambda: types.SimpleNamespace(record=lambda _stream=None: None)
     )
 
-    # Without completion reservation, preallocation must still stop at base_target + max_new_tokens.
+    # Without completion reservation, preallocation stops at base_target + max(0, max_new_tokens - 1)
+    # because prefill already produced the first output token and the final token does not enter decode.
     mgr_short = _make_stub_manager(tpb=32, max_seq_len=2048, disagg_gen_prealloc_tokens=96)
     mgr_short.prepare_context_cache = lambda req: 0
     kv_short = _FakeKvCache(capacity=0, history_length=0, tokens_per_block=32)
     mgr_short.kv_cache_map[30] = kv_short
     assert mgr_short._prepare_disagg_gen_init_cache(_make_req(30, 1000, 1000, max_new_tokens=8))
-    assert kv_short.capacity == 1008 and mgr_short._disagg_prealloc_credit[30] == 8
+    assert kv_short.capacity == 1007 and mgr_short._disagg_prealloc_credit[30] == 7
 
-    kv_zero = _FakeKvCache(capacity=0, history_length=0, tokens_per_block=32)
-    mgr_short.kv_cache_map[31] = kv_zero
-    assert mgr_short._prepare_disagg_gen_init_cache(_make_req(31, 1000, 1000, max_new_tokens=0))
-    assert kv_zero.capacity == 1000 and 31 not in mgr_short._disagg_prealloc_credit
+    for req_id, max_new in ((31, 0), (32, 1)):
+        kv_none = _FakeKvCache(capacity=0, history_length=0, tokens_per_block=32)
+        mgr_short.kv_cache_map[req_id] = kv_none
+        assert mgr_short._prepare_disagg_gen_init_cache(
+            _make_req(req_id, 1000, 1000, max_new_tokens=max_new)
+        )
+        assert kv_none.capacity == 1000 and req_id not in mgr_short._disagg_prealloc_credit
 
     # With completion reservation on a shared 11-slot pool (tpb=32, prealloc=96):
-    # Request A (limit=9) holds 4 blocks and needs 5 more; Request B (max_new_tokens=1, limit=2)
+    # Request A (limit=9) holds 4 blocks and needs 5 more; Request B (max_new_tokens=2, limit=2)
     # fits because 2 + 5 == 7 <= 7 free slots. Preallocation must stay within B's 2-block bound
     # so A can still grow through all 5 of its reserved blocks.
     total_slots = 11
@@ -559,6 +573,7 @@ def test_disagg_prealloc_respects_max_new_tokens_and_completion_reservation(
             return ok
 
     mgr = _make_stub_manager(tpb=32, max_seq_len=512, disagg_gen_prealloc_tokens=96)
+    mgr._reserves_disagg_completion = True
     mgr._disagg_completion_pool_counts = {0: 1}
     mgr._get_storage_statistics = lambda _lvl: {
         0: types.SimpleNamespace(available=total_slots - pool["used"])
@@ -577,7 +592,7 @@ def test_disagg_prealloc_respects_max_new_tokens_and_completion_reservation(
         return 0
 
     mgr.prepare_context_cache = _prepare_ctx
-    req_b = _make_req(2, 32, 32, max_new_tokens=1)
+    req_b = _make_req(2, 32, 32, max_new_tokens=2)
     assert mgr._disagg_generation_limit(req_b, 32) == 2
     assert mgr._prepare_disagg_gen_init_cache(req_b)
     assert kv_b.capacity == 33 and kv_b.num_blocks == 2
@@ -591,7 +606,7 @@ def test_disagg_prealloc_respects_max_new_tokens_and_completion_reservation(
         assert mgr.try_allocate_generation(req_a)
     assert kv_a.num_blocks == 9 and pool["used"] == total_slots
 
-    # Even when base_target includes draft tokens that would push base_target + max_new_tokens
+    # Even when base_target includes draft tokens that would push base_target + (max_new_tokens - 1)
     # past limit * _ledger_tokens_per_block, preallocation is capped at the completion bound.
     pool["used"] = 0
     mgr._disagg_completion_limits.clear()
@@ -601,13 +616,302 @@ def test_disagg_prealloc_respects_max_new_tokens_and_completion_reservation(
         mgr.kv_cache_map.__setitem__(req.py_request_id, kv_c),
         0,
     )[1]
-    req_c = _make_req(3, 32, 32, draft_len=3, max_new_tokens=30)
+    req_c = _make_req(3, 32, 32, draft_len=3, max_new_tokens=31)
     assert (
         mgr._disagg_generation_limit(req_c, 32) == 2
-    )  # ceil((32 + 30 + 1) / 32) == 2 -> 64 tokens
+    )  # ceil((32 + 31 + 1) / 32) == 2 -> 64 tokens
     assert mgr._prepare_disagg_gen_init_cache(req_c)
     assert kv_c.capacity == 64 and kv_c.num_blocks == 2
     assert mgr._disagg_prealloc_credit[3] == 29
+
+
+@pytest.mark.cpu_only
+def test_disagg_prealloc_gated_off_for_pp_keeps_stages_aligned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under PP=2 with heterogeneous stages, gating preallocation off keeps admission aligned."""
+    monkeypatch.setattr(
+        torch.cuda, "Event", lambda: types.SimpleNamespace(record=lambda _stream=None: None)
+    )
+
+    def _make_stage(
+        pp_rank: int,
+        pp_size: int,
+        *,
+        window: Optional[int],
+        total_pages: int,
+    ) -> tuple[KVCacheManagerV2, dict[str, int]]:
+        pool = {"used": 0}
+        tpb = 32
+
+        class _StageCache(_FakeKvCache):
+            def _pages_for(self, cap: int, hist: int) -> int:
+                if cap <= 0:
+                    return 0
+                if window is None:
+                    return (cap + tpb - 1) // tpb
+                # Match AttnLifeCycle SWA residency: blocks intersecting [hist - window, cap).
+                first_live = max(0, hist - window) // tpb
+                last_live = (cap - 1) // tpb
+                return max(0, last_live - first_live + 1)
+
+            def resize(
+                self, capacity: Optional[int] = None, history_length: Optional[int] = None
+            ) -> bool:
+                new_cap = self.capacity if capacity is None else capacity
+                new_hist = self.history_length if history_length is None else history_length
+                old_pages = self._pages_for(self.capacity, self.history_length)
+                new_pages = self._pages_for(new_cap, new_hist)
+                if pool["used"] + (new_pages - old_pages) > total_pages:
+                    return False
+                ok = super().resize(capacity, history_length)
+                if ok:
+                    pool["used"] += new_pages - old_pages
+                return ok
+
+        mgr = _make_stub_manager(
+            tpb=tpb,
+            max_seq_len=2048,
+            windows=[window],
+            disagg_gen_prealloc_tokens=64,
+        )
+        mgr.mapping = Mapping(world_size=pp_size, rank=pp_rank, tp_size=1, pp_size=pp_size)
+
+        def _prepare(req: types.SimpleNamespace) -> int:
+            if req.py_request_id not in mgr.kv_cache_map:
+                mgr.kv_cache_map[req.py_request_id] = _StageCache(
+                    capacity=0, history_length=0, tokens_per_block=tpb
+                )
+            return 0
+
+        mgr.prepare_context_cache = _prepare
+        return mgr, pool
+
+    # Stage 0 uses SWA 128 and Stage 1 uses full attention with 32 available pages.
+    # Admitting A (928, 64) then B (62, 2) in one pass: with PP=2 preallocation is gated off,
+    # so A takes 4 and 29 pages respectively and B (2 pages) is prepared on both stages.
+    stage0, pool0 = _make_stage(0, 2, window=128, total_pages=32)
+    stage1, pool1 = _make_stage(1, 2, window=None, total_pages=32)
+    req_a = _make_req(1, prompt_len=928, num_tokens=928, max_new_tokens=64)
+    req_b = _make_req(2, prompt_len=62, num_tokens=62, max_new_tokens=2)
+
+    admitted_s0 = [r.py_request_id for r in (req_a, req_b) if stage0.prepare_disagg_gen_init(r)]
+    admitted_s1 = [r.py_request_id for r in (req_a, req_b) if stage1.prepare_disagg_gen_init(r)]
+    assert admitted_s0 == admitted_s1 == [1, 2]
+    assert pool0["used"] == 6 and pool1["used"] == 31
+    assert not stage0._disagg_prealloc_credit and not stage1._disagg_prealloc_credit
+    assert stage0.kv_cache_map[2].history_length == 62
+    assert stage1.kv_cache_map[2].history_length == 62
+
+    # Sanity check: with PP=1 on the same 32-page full-attention pool, preallocation=64 takes
+    # 31 pages for A (928 + 63 = 991) and leaves only 1 page, confirming why PP must gate it off.
+    single_stage, single_pool = _make_stage(0, 1, window=None, total_pages=32)
+    assert single_stage.prepare_disagg_gen_init(req_a)
+    assert single_pool["used"] == 31 and single_stage._disagg_prealloc_credit[1] == 63
+    assert not single_stage.prepare_disagg_gen_init(req_b)
+
+
+@pytest.mark.cpu_only
+def test_disagg_prealloc_preserves_k31_decode_headroom_across_passes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Kimi K3.1's custom prepare_disagg_gen_init headroom gate must opt out of preallocation."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_cache_manager import (
+        K31GenInitDecodeHeadroom,
+        K31HybridCacheManager,
+    )
+    from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv2_mod
+
+    monkeypatch.setattr(
+        torch.cuda, "Event", lambda: types.SimpleNamespace(record=lambda _stream=None: None)
+    )
+    warnings: list[str] = []
+    monkeypatch.setattr(kv2_mod.logger, "warning", lambda msg, *a, **kw: warnings.append(str(msg)))
+
+    def _make_k31_req(
+        req_id: int,
+        state: LlmRequestState,
+        prompt_len: int,
+        *,
+        num_tokens: Optional[int] = None,
+        max_new_tokens: int,
+    ) -> types.SimpleNamespace:
+        cur = prompt_len if num_tokens is None else num_tokens
+        req = _make_req(
+            req_id,
+            prompt_len=prompt_len,
+            num_tokens=cur,
+            state=state,
+            max_new_tokens=max_new_tokens,
+        )
+        req.state_value = state.value
+        req.py_max_new_tokens = max_new_tokens
+        req.get_num_tokens = lambda _beam: cur
+        return req
+
+    def _make_k31_manager(
+        total_slots: int, *, prealloc_tokens: int
+    ) -> tuple[K31HybridCacheManager, dict[str, int]]:
+        tpb = 64
+        slots_per_block = 2
+        pool = {"used_slots": 0}
+
+        class _K31PoolCache(_FakeKvCache):
+            def resize(
+                self, capacity: Optional[int] = None, history_length: Optional[int] = None
+            ) -> bool:
+                new_cap = self.capacity if capacity is None else capacity
+                old_slots = self.num_blocks * slots_per_block
+                new_blocks = (new_cap + tpb - 1) // tpb
+                new_slots = new_blocks * slots_per_block
+                if pool["used_slots"] + (new_slots - old_slots) > total_slots:
+                    return False
+                ok = super().resize(capacity, history_length)
+                if ok:
+                    pool["used_slots"] += new_slots - old_slots
+                return ok
+
+        stub = _make_stub_manager(
+            tpb=tpb,
+            max_seq_len=16384,
+            disagg_gen_prealloc_tokens=prealloc_tokens,
+        )
+        mgr = object.__new__(K31HybridCacheManager)
+        mgr.__dict__.update(stub.__dict__)
+        mgr._gates_gen_init_admission = True
+        mgr._gen_init_pass = None
+        mgr.gen_init_admission = K31GenInitDecodeHeadroom(1024)
+        mgr.token_growth_slots_per_block = lambda: {0: slots_per_block}
+        mgr.get_available_primary_slots = lambda: [total_slots - pool["used_slots"]]
+        mgr.is_request_active = lambda rid: (
+            rid in mgr.kv_cache_map and mgr.kv_cache_map[rid].is_active
+        )
+
+        def _prepare_ctx(req: types.SimpleNamespace) -> int:
+            if req.py_request_id not in mgr.kv_cache_map:
+                mgr.kv_cache_map[req.py_request_id] = _K31PoolCache(
+                    capacity=0, history_length=0, tokens_per_block=tpb
+                )
+            return 0
+
+        mgr.prepare_context_cache = _prepare_ctx
+        return mgr, pool
+
+    # Case 1: 264 available slots, resident holding 10 blocks (outside available) + arriving
+    # 6400/2048 with prealloc=2048. Headroom must remain free (64 slots) so resident can cross
+    # its next block boundary while the receive is in flight.
+    mgr1, pool1 = _make_k31_manager(total_slots=264, prealloc_tokens=2048)
+    # Resident holds 10 blocks (capacity=640) on top of the 264 free slots.
+    res_cache = _FakeKvCache(capacity=640, history_length=640, tokens_per_block=64)
+    # Track resident growth against the same free slot pool.
+    orig_res_resize = res_cache.resize
+
+    def _res_resize(capacity: Optional[int] = None, history_length: Optional[int] = None) -> bool:
+        new_cap = res_cache.capacity if capacity is None else capacity
+        old_blocks = res_cache.num_blocks
+        new_blocks = (new_cap + 63) // 64
+        delta_slots = (new_blocks - old_blocks) * 2
+        if pool1["used_slots"] + delta_slots > 264:
+            return False
+        ok = orig_res_resize(capacity, history_length)
+        if ok:
+            pool1["used_slots"] += delta_slots
+        return ok
+
+    res_cache.resize = _res_resize
+    mgr1.kv_cache_map[0] = res_cache
+    resident = _make_k31_req(
+        0, LlmRequestState.GENERATION_IN_PROGRESS, 600, num_tokens=640, max_new_tokens=2048
+    )
+    arriving = _make_k31_req(1, LlmRequestState.DISAGG_GENERATION_INIT, 6400, max_new_tokens=2048)
+
+    mgr1._gen_init_pass = mgr1.gen_init_admission.begin_pass(mgr1, [resident, arriving])
+    assert mgr1.prepare_disagg_gen_init(arriving)
+    assert mgr1.kv_cache_map[1].capacity == 6400 and 1 not in mgr1._disagg_prealloc_credit
+    assert 264 - pool1["used_slots"] == 64
+    assert (
+        len(warnings) == 1
+        and "K31HybridCacheManager overrides prepare_disagg_gen_init" in warnings[0]
+    )
+    # Resident crosses its next block boundary (640 -> 641) while the receive is in flight.
+    assert mgr1.try_allocate_generation(resident)
+    assert res_cache.capacity == 641 and 264 - pool1["used_slots"] == 62
+
+    # Case 2: 232 blocks (464 slots) and two 6400/1024 requests arriving in successive passes.
+    # Admission decisions across passes must match prealloc=0 and prealloc=1024.
+    decisions: dict[int, tuple[bool, bool]] = {}
+    for prealloc in (0, 1024):
+        mgr2, pool2 = _make_k31_manager(total_slots=464, prealloc_tokens=prealloc)
+        req_a = _make_k31_req(10, LlmRequestState.DISAGG_GENERATION_INIT, 6400, max_new_tokens=1024)
+        mgr2._gen_init_pass = mgr2.gen_init_admission.begin_pass(mgr2, [req_a])
+        admitted_a = mgr2.prepare_disagg_gen_init(req_a)
+        req_a.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+        req_a.state_value = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS.value
+
+        req_b = _make_k31_req(11, LlmRequestState.DISAGG_GENERATION_INIT, 6400, max_new_tokens=1024)
+        mgr2._gen_init_pass = mgr2.gen_init_admission.begin_pass(mgr2, [req_a, req_b])
+        admitted_b = mgr2.prepare_disagg_gen_init(req_b)
+        decisions[prealloc] = (admitted_a, admitted_b)
+        assert pool2["used_slots"] == 400 and not mgr2._disagg_prealloc_credit
+    assert decisions[0] == decisions[1024] == (True, True)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("prealloc_tokens", [0, 32, 64])
+def test_disagg_prealloc_bounds_credit_by_remaining_gen_writes_for_tight_fill(
+    monkeypatch: pytest.MonkeyPatch,
+    prealloc_tokens: int,
+) -> None:
+    """Bounding preallocation by max_new_tokens - 1 avoids spilling an unused page on tight fills."""
+    monkeypatch.setattr(
+        torch.cuda, "Event", lambda: types.SimpleNamespace(record=lambda _stream=None: None)
+    )
+    tpb = 32
+    total_pages = 11
+    pool = {"used": 0}
+
+    class _TightPoolCache(_FakeKvCache):
+        def resize(
+            self, capacity: Optional[int] = None, history_length: Optional[int] = None
+        ) -> bool:
+            new_cap = self.capacity if capacity is None else capacity
+            old_blocks = self.num_blocks
+            new_blocks = (new_cap + tpb - 1) // tpb
+            if pool["used"] + (new_blocks - old_blocks) > total_pages:
+                return False
+            ok = super().resize(capacity, history_length)
+            if ok:
+                pool["used"] += new_blocks - old_blocks
+            return ok
+
+    mgr = _make_stub_manager(tpb=tpb, max_seq_len=512, disagg_gen_prealloc_tokens=prealloc_tokens)
+
+    def _prepare(req: types.SimpleNamespace) -> int:
+        if req.py_request_id not in mgr.kv_cache_map:
+            mgr.kv_cache_map[req.py_request_id] = _TightPoolCache(
+                capacity=0, history_length=0, tokens_per_block=tpb
+            )
+        return 0
+
+    mgr.prepare_context_cache = _prepare
+    # A (128 prompt, 33 max new) writes at most 32 GEN positions (160 total = 5 pages);
+    # B (177 prompt, 4 max new) writes at most 3 GEN positions (180 total = 6 pages).
+    req_a = _make_req(1, prompt_len=128, num_tokens=128, max_new_tokens=33)
+    req_b = _make_req(2, prompt_len=177, num_tokens=177, max_new_tokens=4)
+    assert mgr.prepare_disagg_gen_init(req_a)
+    assert mgr.prepare_disagg_gen_init(req_b)
+    assert mgr.kv_cache_map[1].num_blocks == (4 if prealloc_tokens == 0 else 5)
+    assert mgr.kv_cache_map[2].num_blocks == 6
+    assert pool["used"] == (10 if prealloc_tokens == 0 else 11)
+
+    # Complete all remaining non-overlap GEN decode steps without needing a 12th page.
+    for _ in range(32):
+        assert mgr.try_allocate_generation(req_a)
+    for _ in range(3):
+        assert mgr.try_allocate_generation(req_b)
+    assert mgr.kv_cache_map[1].capacity == 160 and mgr.kv_cache_map[1].num_blocks == 5
+    assert mgr.kv_cache_map[2].capacity == 180 and mgr.kv_cache_map[2].num_blocks == 6
+    assert pool["used"] == 11
 
 
 @pytest.mark.cpu_only
