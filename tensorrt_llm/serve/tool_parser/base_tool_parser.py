@@ -399,12 +399,9 @@ class BaseToolParser(ABC):
                     argument_diff = None
 
                     # If the current tool's JSON is complete, send all remaining arguments
+                    tool_index_to_use = self.current_tool_id
                     if is_current_complete:
                         argument_diff = cur_args_json[sent:]
-                        completing_tool_id = (
-                            self.current_tool_id
-                        )  # Save the ID of the tool that's completing
-
                         # Only remove the processed portion, keep unprocessed content
                         self._buffer = current_text[start_idx + end_idx:]
 
@@ -425,10 +422,6 @@ class BaseToolParser(ABC):
 
                     # Send the argument diff if there's something new
                     if argument_diff is not None:
-                        # Use the correct tool_index: completing_tool_id for completed tools, current_tool_id for ongoing
-                        tool_index_to_use = (completing_tool_id
-                                             if is_current_complete else
-                                             self.current_tool_id)
                         res = StreamingParseResult(calls=[
                             ToolCallItem(
                                 tool_index=tool_index_to_use,

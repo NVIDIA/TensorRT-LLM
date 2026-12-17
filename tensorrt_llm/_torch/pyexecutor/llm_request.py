@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Python extensions for executor requests."""
 
+import itertools
 import operator
 from copy import copy, deepcopy
 from dataclasses import dataclass, field
@@ -908,6 +909,8 @@ class LlmResult:
         # Whether the request asked for perf metrics.
         self.return_perf_metrics = False
         self.cached_tokens = 0
+        # The generation limit the request runs with, after admission.
+        self.admitted_max_tokens: Optional[int] = None
         # Cumulative (accepted, drafted) speculative-decoding draft-token
         # totals from the PyTorch executor; used to backfill
         # RequestPerfMetrics.speculative_decoding on the client side
@@ -995,6 +998,10 @@ class LlmResponse:
             py_result = self.result._py_result
             if hasattr(py_result, '_context_logits'):
                 py_result._context_logits = None
+
+
+# Creation order of requests, which is the order they arrive in.
+_ARRIVAL_SEQ = itertools.count()
 
 
 class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
@@ -1130,6 +1137,7 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.reset_teardown_state(clear_terminal_intent=True)
         self.py_client_id = client_id
         self.py_request_id = self.request_id
+        self.py_arrival_seq = next(_ARRIVAL_SEQ)
         self.py_llm_request_type = self.llm_request_type
         self.py_min_length = self.sampling_config.min_tokens
         # Whether the sampler's in-graph fast tier can sample this request;
@@ -1441,6 +1449,15 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
                                          clear_draft_tokens=True)
         # The replay prefills against the prefix cache as it is now.
         self.py_uncached_prefill_probed = False
+
+    @property
+    def py_admitted_max_tokens(self) -> int:
+        """The generation limit the request runs with, counted from its original prompt.
+
+        A replay (``reset_for_recompute``) moves the generated tokens into the
+        prompt and leaves the rest of the budget in ``py_max_new_tokens``.
+        """
+        return self.py_max_new_tokens + self.py_orig_prompt_len - self.orig_prompt_len
 
     @property
     def is_generation_only_request(self):

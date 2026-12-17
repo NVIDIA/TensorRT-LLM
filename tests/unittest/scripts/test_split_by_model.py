@@ -393,6 +393,7 @@ def test_real_pytest_collect_only_splits_by_model_and_emits_header(tmp_path: Pat
             capture_output=True,
             text=True,
             check=True,
+            timeout=60,
         )
         assert f"(group {group}/2," in proc.stdout
         in_shard = False

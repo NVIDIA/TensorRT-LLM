@@ -1285,6 +1285,14 @@ def test_l0_takes_checkpoints_from_a_watcher_beside_the_tests() -> None:
         assert f'"{name}=${{WORKSPACE}}/${{stageName}}/results.xml",' in batch
 
 
+def test_l0_require_final_slurm_results_accepts_empty_cbts_xml() -> None:
+    """Empty CBTS Slurm shards emit results-cbts-empty.xml instead of results.xml."""
+    body = _groovy_function_body(_l0_test_code_lines(), "requireFinalSlurmResults")
+    assert "!fileExists(finalXmlMarker)" in body
+    assert 'fileExists("${stageName}/results.xml")' in body
+    assert 'fileExists("${stageName}/results-cbts-empty.xml")' in body
+
+
 def test_l0_checkpoint_watcher_gets_its_target_only_with_its_netrc() -> None:
     """A netrc that cannot be written leaves the watcher without a target, and the stage goes on."""
     prepare = _groovy_function_body(_l0_test_code_lines(), "prepareCheckpointWatcher")

@@ -39,7 +39,7 @@ from . import bindings as pb
 
 _MsgT = TypeVar("_MsgT", bound=ProtoMessage)
 
-_SHM_SAFE_BASENAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SHM_SAFE_BASENAME_RE = re.compile(r"[A-Za-z0-9._-]+")
 _SHM_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 _SHM_DEFAULT_PREFIX = "trtllm_se_"
 _SHM_OUTPUT_PREFIX = "trtllm_se_out_"
@@ -1001,7 +1001,7 @@ def _shm_path_for_name(name: str, *, required_prefix: str = _SHM_DEFAULT_PREFIX)
     clean = name[1:] if name.startswith("/") else name
     if not clean or clean in (".", "..") or "/" in clean or "\\" in clean:
         raise ValueError("invalid shared memory segment name")
-    if not _SHM_SAFE_BASENAME_RE.match(clean):
+    if not _SHM_SAFE_BASENAME_RE.fullmatch(clean):
         raise ValueError("invalid shared memory segment name")
     if required_prefix and not clean.startswith(required_prefix):
         raise ValueError("invalid shared memory segment name")
@@ -1825,7 +1825,7 @@ def open_cuda_ipc_ref(
             f"CUDA IPC size {eff_len} != expected {expected_bytes} for shape={dims} "
             f"dtype={torch_name}"
         )
-    if max_bytes is not None and max_bytes > 0 and eff_len > max_bytes:
+    if max_bytes is not None and eff_len > max_bytes:
         raise ValueError(f"CUDA IPC size {eff_len} exceeds max_bytes={max_bytes}")
 
     tdtype = getattr(torch, torch_name, None)

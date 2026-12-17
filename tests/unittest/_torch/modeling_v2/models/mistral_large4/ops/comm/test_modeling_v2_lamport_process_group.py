@@ -14,10 +14,13 @@ from unittest.mock import MagicMock, Mock
 import pytest
 import torch
 import torch.distributed as dist
+from torch.distributed.constants import default_pg_timeout
 
 __extra_import_path__ = ["~/tests/integration"]
 
+import tensorrt_llm._utils as utils
 from tensorrt_llm._torch.disaggregation.native import utils as native_utils
+from tensorrt_llm._torch.distributed import peer_buffers
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels import (
     _lamport,
     _lamport_topology,
@@ -37,44 +40,59 @@ def process_group(monkeypatch):
     return initialize
 
 
-def _mpi_comm(monkeypatch, rank, address=None):
+def _mpi_comm(monkeypatch, rank, address=None, size=8):
     comm = Mock()
-    comm.Get_size.return_value = 8
+    comm.Get_size.return_value = size
     comm.Get_rank.return_value = rank
     comm.bcast.side_effect = lambda value, root: value if rank == root else address
-    monkeypatch.setitem(
-        sys.modules, "mpi4py", SimpleNamespace(MPI=SimpleNamespace(COMM_WORLD=comm))
+    monkeypatch.delenv("TLLM_DISABLE_MPI", raising=False)
+    monkeypatch.setattr(utils, "ENABLE_MULTI_DEVICE", True)
+    monkeypatch.setattr(
+        utils,
+        "MPI",
+        SimpleNamespace(Is_initialized=lambda: True, Is_finalized=lambda: False),
     )
+    monkeypatch.setattr(utils, "mpi_comm", lambda: comm)
     return comm
 
 
-def test_mpi_root_broadcasts_routable_address_for_loopback_hostname(monkeypatch, process_group):
+@pytest.mark.parametrize("dns_addr", ["127.0.1.1", "172.17.0.2"])
+def test_mpi_root_broadcasts_routable_address_via_get_local_ip(
+    monkeypatch, process_group, dns_addr
+):
     comm = _mpi_comm(monkeypatch, rank=0)
     monkeypatch.setattr(socket, "gethostname", lambda: "rank-zero")
-    monkeypatch.setattr(socket, "gethostbyname", lambda name: "127.0.1.1")
-    listener = MagicMock()
-    listener.__enter__.return_value = listener
-    listener.getsockname.return_value = ("0.0.0.0", 23456)
+    monkeypatch.setattr(socket, "gethostbyname", lambda name: dns_addr)
     route = MagicMock()
     route.__enter__.return_value = route
     route.getsockname.return_value = ("10.20.30.40", 54321)
-    monkeypatch.setattr(
-        socket,
-        "socket",
-        lambda family=socket.AF_INET, kind=socket.SOCK_STREAM: (
-            route if kind == socket.SOCK_DGRAM else listener
-        ),
-    )
+
+    def _udp_socket(family=socket.AF_INET, kind=socket.SOCK_STREAM):
+        assert (family, kind) == (socket.AF_INET, socket.SOCK_DGRAM)
+        return route
+
+    monkeypatch.setattr(socket, "socket", _udp_socket)
+    fake_store = Mock(port=23456)
+    tcp_store = Mock(return_value=fake_store)
+    monkeypatch.setattr(dist, "TCPStore", tcp_store)
 
     _lamport.ensure_process_group(rank=0, world=8)
 
-    listener.bind.assert_called_once_with(("", 0))
     route.connect.assert_called_once_with(("10.255.255.255", 1))
-    comm.bcast.assert_called_once_with(("10.20.30.40", 23456), root=0)
-    assert os.environ["MASTER_ADDR"] == "10.20.30.40"
-    assert os.environ["MASTER_PORT"] == "23456"
+    tcp_store.assert_called_once()
+    assert tcp_store.call_args.args == ("10.20.30.40", 0, 8)
+    assert tcp_store.call_args.kwargs["is_master"] is True
+    assert tcp_store.call_args.kwargs["timeout"] == default_pg_timeout
+    assert tcp_store.call_args.kwargs["wait_for_workers"] is False
+    comm.bcast.assert_called_once_with(("10.20.30.40", 23456, False, None, None), root=0)
+    assert os.environ["MASTER_ADDR"] == ""
+    assert os.environ["MASTER_PORT"] == ""
     process_group.assert_called_once_with(
-        backend="nccl", rank=0, world_size=8, device_id=torch.device("cuda", 2)
+        backend="nccl",
+        rank=0,
+        world_size=8,
+        device_id=torch.device("cuda", 2),
+        store=fake_store,
     )
 
 
@@ -86,13 +104,15 @@ def test_explicit_rendezvous_environment_skips_discovery(monkeypatch, process_gr
         "WORLD_SIZE": "8",
     }.items():
         monkeypatch.setenv(name, value)
-    monkeypatch.setitem(sys.modules, "mpi4py", None)
+    single_comm = _mpi_comm(monkeypatch, rank=0, size=1)
     discover = Mock(side_effect=AssertionError("Explicit rendezvous must not discover an address"))
     monkeypatch.setattr(native_utils, "get_local_ip", discover)
 
     _lamport.ensure_process_group(rank=3, world=8)
 
     discover.assert_not_called()
+    single_comm.Get_size.assert_called_once()
+    single_comm.bcast.assert_not_called()
     assert os.environ["MASTER_ADDR"] == "explicit-master.example"
     assert os.environ["MASTER_PORT"] == "34567"
     process_group.assert_called_once_with(
@@ -101,21 +121,32 @@ def test_explicit_rendezvous_environment_skips_discovery(monkeypatch, process_gr
 
 
 def test_mpi_nonroot_uses_broadcast_address(monkeypatch, process_group):
-    comm = _mpi_comm(monkeypatch, rank=5, address=("10.20.30.40", 23456))
+    comm = _mpi_comm(monkeypatch, rank=5, address=("10.20.30.40", 23456, False, None, None))
     discover = Mock(side_effect=AssertionError("Only rank zero chooses the rendezvous address"))
     monkeypatch.setattr(native_utils, "get_local_ip", discover)
     open_socket = Mock(side_effect=AssertionError("Only rank zero chooses the rendezvous port"))
     monkeypatch.setattr(socket, "socket", open_socket)
+    fake_store = Mock()
+    tcp_store = Mock(return_value=fake_store)
+    monkeypatch.setattr(dist, "TCPStore", tcp_store)
 
     _lamport.ensure_process_group(rank=5, world=8)
 
     discover.assert_not_called()
     open_socket.assert_not_called()
     comm.bcast.assert_called_once_with(None, root=0)
-    assert os.environ["MASTER_ADDR"] == "10.20.30.40"
-    assert os.environ["MASTER_PORT"] == "23456"
+    tcp_store.assert_called_once()
+    assert tcp_store.call_args.args == ("10.20.30.40", 23456, 8)
+    assert tcp_store.call_args.kwargs["is_master"] is False
+    assert tcp_store.call_args.kwargs["timeout"] == default_pg_timeout
+    assert os.environ["MASTER_ADDR"] == ""
+    assert os.environ["MASTER_PORT"] == ""
     process_group.assert_called_once_with(
-        backend="nccl", rank=5, world_size=8, device_id=torch.device("cuda", 2)
+        backend="nccl",
+        rank=5,
+        world_size=8,
+        device_id=torch.device("cuda", 2),
+        store=fake_store,
     )
 
 
@@ -294,7 +325,8 @@ def test_cross_host_lamport_requires_shared_fabric(
     expected,
 ):
     topology = _lamport_topology
-    monkeypatch.setattr(socket, "gethostname", lambda: "tray-a")
+    monkeypatch.setattr(peer_buffers, "peer_host_info", lambda: ("tray-a", "host-a"))
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
     monkeypatch.setattr(topology.symm_mem, "get_backend", lambda device: "CUDA")
     monkeypatch.setattr(topology, "_fabric_domain", lambda device: (b"rack-a", 0))
     ok = topology.cuda.CUresult.CUDA_SUCCESS
@@ -315,8 +347,8 @@ def test_cross_host_lamport_requires_shared_fabric(
     monkeypatch.setattr(topology.cuda, "cuMemRelease", released)
 
     def all_gather(peers, local):
-        if local == "tray-a":
-            peers[:] = ["tray-a"] * 4 + ["tray-b"] * 4
+        if local == ("tray-a", "host-a"):
+            peers[:] = [local] * 4 + [("tray-b", "host-b")] * 4
         elif isinstance(local, tuple):
             peers[:] = [local] * 4 + [(remote_domain, "CUDA", b"remote", remote_error)] * 4
         else:
@@ -378,30 +410,69 @@ def test_fabric_domain_uses_bound_gpu_and_requires_completed_registration(
     lookup.assert_called_once_with("GPU-remapped")
 
 
-def test_probe_worker_lamport_placement_uses_installed_module_and_rank_ordinal(monkeypatch):
-    topology = _lamport_topology
-    probe = topology.probe_worker_lamport_placement
+def test_lamport_recognizes_one_host_across_containers(monkeypatch):
+    def gather(peers, local):
+        peers[:] = [(f"container-{rank}", "same-boot") for rank in range(len(peers))]
+
+    monkeypatch.setattr(dist, "all_gather_object", gather)
+    monkeypatch.setattr(_lamport_topology, "_fabric_domain", Mock(side_effect=AssertionError))
+    _lamport_topology.check_lamport_topology(torch.empty(1), 8)
+    _lamport_topology._fabric_domain.assert_not_called()
+
+
+def test_peer_host_ids_use_hostnames_if_one_worker_cannot_read_boot_id(monkeypatch):
+    monkeypatch.setattr(socket, "gethostname", lambda: "tray-a")
+    monkeypatch.setattr(peer_buffers.Path, "read_text", Mock(side_effect=PermissionError))
+    here = peer_buffers.peer_host_info()
+    assert peer_buffers.peer_host_ids([here, ("tray-a", "boot-a"), ("tray-b", "boot-b")]) == [
+        "tray-a",
+        "tray-a",
+        "tray-b",
+    ]
+
+
+def test_probe_worker_placement_uses_installed_module_and_rank_ordinal(monkeypatch):
+    from cuda.bindings import driver as cuda
+
+    probe = peer_buffers.probe_worker_placement
     assert probe.__module__.startswith("tensorrt_llm.")
 
     payload = pickle.dumps(probe)
     unpickled = pickle.loads(payload)
     assert unpickled is probe
 
-    _mpi_comm(monkeypatch, rank=5)
+    world_comm = Mock()
+    world_comm.Get_rank.return_value = 5
+    monkeypatch.setitem(
+        sys.modules, "mpi4py", SimpleNamespace(MPI=SimpleNamespace(COMM_WORLD=world_comm))
+    )
     monkeypatch.setattr(socket, "gethostname", lambda: "hgx-b300-02")
+    monkeypatch.setattr(peer_buffers.Path, "read_text", lambda path: "boot-id\n")
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 8)
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda ordinal: f"NVIDIA B300 #{ordinal}")
-    ok = topology.cuda.CUresult.CUDA_SUCCESS
+    ok = cuda.CUresult.CUDA_SUCCESS
+    init = Mock(return_value=(ok,))
+    monkeypatch.setattr(cuda, "cuInit", init)
     get_device = Mock(return_value=(ok, 50))
     get_attr = Mock(return_value=(ok, 0))
-    monkeypatch.setattr(topology.cuda, "cuDeviceGet", get_device)
-    monkeypatch.setattr(topology.cuda, "cuDeviceGetAttribute", get_attr)
+    monkeypatch.setattr(cuda, "cuDeviceGet", get_device)
+    monkeypatch.setattr(cuda, "cuDeviceGetAttribute", get_attr)
 
-    assert unpickled() == ("hgx-b300-02", "NVIDIA B300 #5", False)
+    assert unpickled() == (("hgx-b300-02", "boot-id"), "NVIDIA B300 #5", False)
+    init.assert_called_once_with(0)
     get_device.assert_called_once_with(5)
     get_attr.assert_called_once_with(
-        topology.cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, 50
+        cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, 50
     )
+
+    # A driver failure must not be reported as a device without fabric support.
+    get_attr.return_value = (cuda.CUresult.CUDA_ERROR_INVALID_VALUE, 0)
+    with pytest.raises(RuntimeError, match="CUDA Driver API error.*CUDA_ERROR_INVALID_VALUE"):
+        unpickled()
+
+    init.return_value = (cuda.CUresult.CUDA_ERROR_NOT_INITIALIZED,)
+    with pytest.raises(RuntimeError, match="CUDA_ERROR_NOT_INITIALIZED"):
+        peer_buffers.device_supports_fabric(5)
 
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
     with pytest.raises(RuntimeError, match="no CUDA devices visible"):
@@ -462,6 +533,15 @@ def test_probe_worker_lamport_placement_uses_installed_module_and_rank_ordinal(m
             + [("hgx-b", "NVIDIA B300 SXM6 AC", True)] * 4,
             "run",
         ),
+        (
+            "_TepTarget",
+            "tep8",
+            True,
+            8,
+            [("hgx-a", "NVIDIA B300", False)] * 4 + [("tray-b", "NVIDIA GB300", False)] * 4,
+            "run",
+        ),
+        ("_TepTarget", "tep8", True, 8, [("hgx-a", "NVIDIA B300", False)] * 7, "incomplete"),
         ("_TpTarget", "tp4", True, 8, None, "bypass"),
         ("_DepTarget", "dep8", True, 8, None, "bypass"),
         ("_TepTarget", "tep8", False, 8, None, "bypass"),
@@ -477,8 +557,9 @@ def test_probe_worker_lamport_placement_uses_installed_module_and_rank_ordinal(m
     ],
 )
 def test_mistral_large4_accuracy_placement_skip_policy(
-    monkeypatch, target_name, deployment, spawn_proxy, world_size, placement, outcome
+    monkeypatch, tmp_path, target_name, deployment, spawn_proxy, world_size, placement, outcome
 ):
+    monkeypatch.setenv("LLM_MODELS_ROOT", str(tmp_path))
     from defs.accuracy.modeling_v2.mistral_large4 import _common as ml4_common
 
     from tensorrt_llm.executor import mpi_session, utils
@@ -491,7 +572,9 @@ def test_mistral_large4_accuracy_placement_skip_policy(
             unpickled = pickle.loads(pickle.dumps(fn))
             assert unpickled.__module__.startswith("tensorrt_llm.")
             submitted.append(unpickled)
-            return placement
+            if isinstance(placement, BaseException):
+                return placement
+            return [((host, host), gpu, fabric) for host, gpu, fabric in placement]
 
     create_session = Mock(return_value=_FakeSession())
     monkeypatch.setattr(utils, "get_spawn_proxy_process_env", lambda: spawn_proxy)
@@ -501,6 +584,9 @@ def test_mistral_large4_accuracy_placement_skip_policy(
     target = getattr(ml4_common, target_name)
     if outcome == "skip":
         with pytest.raises(pytest.skip.Exception, match="Cross-host HGX B300"):
+            target.serving(deployment)
+    elif outcome == "incomplete":
+        with pytest.raises(RuntimeError, match="Expected 8 worker placements, got 7"):
             target.serving(deployment)
     elif outcome == "error":
         with pytest.raises(RuntimeError, match="worker CUDA query failed"):
@@ -515,4 +601,4 @@ def test_mistral_large4_accuracy_placement_skip_policy(
         assert submitted == []
     else:
         create_session.assert_called_once_with(8)
-        assert submitted == [_lamport_topology.probe_worker_lamport_placement]
+        assert submitted == [peer_buffers.probe_worker_placement]
