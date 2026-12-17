@@ -208,6 +208,7 @@ NB_MODULE(TRTLLM_NB_MODULE, m)
 
     auto buildInfo = m.def_submodule("BuildInfo");
     buildInfo.attr("ENABLE_MULTI_DEVICE") = nb::int_(ENABLE_MULTI_DEVICE);
+    buildInfo.attr("ENABLE_TORCH_DIST_NVLS") = nb::bool_(ENABLE_MULTI_DEVICE && !ENABLE_NVSHMEM);
     buildInfo.attr("ENABLE_NCCL_PROFILING") = nb::bool_(TRTLLM_ENABLE_NCCL_PROFILING);
     buildInfo.attr("ENABLE_NANOBIND_PROFILING") = nb::bool_(TRTLLM_ENABLE_NANOBIND_PROFILING != 0);
 
