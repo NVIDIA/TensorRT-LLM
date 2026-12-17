@@ -4647,40 +4647,41 @@ def test_conversation_router_rejects_invalid_active_kv_params(bad_value):
                            active_kv_inflight_weight=bad_value)
 
 
-def test_create_router_unpacks_nested_args():
-    router = create_router(
-        RouterConfig(
-            type="conversation",
-            args={
-                "args": {
-                    "active_kv_ttl_s": 45.0,
-                    "active_kv_inflight_weight": 0.25,
-                }
-            },
-        ),
-        ["s1", "s2"],
-    )
-    assert isinstance(router, ConversationRouter)
+def test_create_router_flat_options():
+    from tensorrt_llm.llmapi.disagg_utils import extract_router_config
+    config = extract_router_config({
+        "router": {
+            "type": "conversation",
+            "tokens_per_block": 32,
+            "active_kv_ttl_s": 45.0,
+            "active_kv_inflight_weight": 0.25
+        },
+        "kv_cache_config": {
+            "tokens_per_block": 16
+        },
+    })
+    router = create_router(config, ["s1", "s2"])
+    assert router._tokens_per_block == 32
     assert router._active_kv_ttl_s == 45.0
     assert router._active_kv_inflight_weight == 0.25
 
-    # Top-level keys take precedence over nested args.
-    override = create_router(
-        RouterConfig(
-            type="conversation",
-            args={
-                "active_kv_ttl_s": 90.0,
-                "args": {
-                    "active_kv_ttl_s": 45.0,
-                    "active_kv_inflight_weight": 0.25,
-                },
-            },
-        ),
-        ["s1", "s2"],
-    )
-    assert isinstance(override, ConversationRouter)
-    assert override._active_kv_ttl_s == 90.0
-    assert override._active_kv_inflight_weight == 0.25
+
+@pytest.mark.parametrize("options", [
+    {
+        "args": {
+            "tokens_per_block": 32
+        }
+    },
+    {
+        "args": {
+            "max_requests_per_server": 1
+        },
+        "max_queue_wait_s": 1
+    },
+])
+def test_create_router_rejects_nested_args(options):
+    with pytest.raises(ValueError, match="nested args"):
+        create_router(RouterConfig(type="load_balancing", args=options), ["s1"])
 
 
 @pytest.mark.asyncio
@@ -4838,3 +4839,186 @@ async def test_conversation_router_active_kv_undo_on_failure(monkeypatch):
     assert router._server_active_kv[srv_base] == 500
     assert router._server_inflight_reqs[srv_base] == 0
     assert router._active_kv_convs["conv-chain"][1] == 500
+
+
+def _active_router(**kwargs):
+    return ConversationRouter(server_role=None,
+                              servers=["s1", "s2"],
+                              new_conversation_min_match_blocks=0,
+                              active_kv_ttl_s=10,
+                              **kwargs)
+
+
+async def _place_kv(router, rid, pin, tokens, *, owner=None, exclude=None):
+    server, _, _ = await router.get_next_server_by_key(
+        {
+            "conversation_id": pin,
+            "active_kv_id": owner or pin,
+            "active_kv_tokens": tokens
+        },
+        req_id=rid,
+        exclude_server=exclude)
+    return server
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", [(2, 3), (3, 2)])
+async def test_active_kv_failed_peak(order):
+    router = _active_router()
+    await _place_kv(router, 1, "a", 10)
+    await router.finish_request_by_id(1)
+    await _place_kv(router, 2, "a", 2000)
+    await _place_kv(router, 3, "a", 20)
+    for rid in order:
+        await router.finish_request_by_id(rid, success=rid == 3)
+    assert router._server_active_kv["s1"] == 20
+    assert not router._active_kv_undo
+    assert len(router._kv_turns["a"]) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("slots", [0, 1])
+async def test_active_kv_evicted_pending(slots):
+    router = _active_router(max_sessions=slots)
+    await _place_kv(router, 1, "a", 10)
+    await router.finish_request_by_id(1)
+    server = await _place_kv(router, 2, "a", 2000)
+    await _place_kv(router, 3, "b", 20)
+    assert "a" not in router._kv_turns
+    assert router._server_inflight_reqs[server] == 1
+    await router.finish_request_by_id(2, success=False)
+    assert router._server_inflight_reqs[server] == 0
+    assert "a" not in router._active_kv_convs
+    assert sum(router._server_active_kv.values()) == 20 * slots
+
+
+@pytest.mark.asyncio
+async def test_active_kv_evicted_saved_parent():
+    router = _active_router(max_sessions=2)
+    await _place_kv(router, 1, "parent", 2000, owner="child")
+    await router.finish_request_by_id(1)
+    await _place_kv(router, 2, "child", 20)
+    await _place_kv(router, 3, "third", 5)
+    await router.finish_request_by_id(2, success=False)
+    assert "child" not in router._active_kv_convs
+    assert sum(router._server_active_kv.values()) == 5
+
+
+@pytest.mark.asyncio
+async def test_active_kv_rollback_expiry_and_sticky_gap(monkeypatch):
+    from tensorrt_llm.serve import router as router_mod
+    now = 0
+    monkeypatch.setattr(router_mod, "time",
+                        SimpleNamespace(monotonic=lambda: now))
+    router = _active_router()
+    await _place_kv(router, 1, "a", 2000)
+    await router.finish_request_by_id(1)
+    now = 8
+    await _place_kv(router, 2, "b", 500)
+    await router.finish_request_by_id(2)
+    now = 9
+    await _place_kv(router, 3, "a", 4000)
+    await router.finish_request_by_id(3, success=False)
+    router._expire_active_kv(11)
+    assert sum(router._server_active_kv.values()) == 500
+    now = 19
+    await _place_kv(router, 4, "b", 5)
+    assert sum(router._server_active_kv.values()) == 5
+
+
+def _replace_worker(router, addr):
+    servers = router._servers
+    remaining = [s for s in servers if s != addr]
+    router._on_servers_updated(servers, remaining)
+    router._on_servers_updated(remaining, servers)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("removed", ["s1", "s2"])
+async def test_active_kv_rollback_worker_rejoin(removed):
+    router = _active_router()
+    await _place_kv(router, 1, "a", 2000)
+    await router.finish_request_by_id(1)
+    await _place_kv(router, 2, "a", 5, exclude="s1")
+    _replace_worker(router, removed)
+    await router.finish_request_by_id(2, success=False)
+    assert router._server_active_kv == {
+        "s1": 2000 if removed == "s2" else 0,
+        "s2": 0
+    }
+
+
+@pytest.mark.asyncio
+async def test_active_kv_parent_pin_surviving_residency():
+    router = _active_router()
+    await _place_kv(router, 1, "child", 10)
+    await router.finish_request_by_id(1)
+    await _place_kv(router, 2, "parent", 20000, owner="child", exclude="s1")
+    await router.finish_request_by_id(2)
+    _replace_worker(router, "s1")
+    assert router._active_kv_convs["child"][:2] == ("s2", 20000)
+    router._expire_active_kv(float("inf"))
+    assert sum(router._server_active_kv.values()) == 0
+
+
+@pytest.mark.asyncio
+async def test_active_kv_late_finish_after_rejoin():
+    router = _active_router()
+    await _place_kv(router, 1, "a", 100)
+    _replace_worker(router, "s1")
+    await _place_kv(router, 2, "b", 20, exclude="s2")
+    await router.finish_request_by_id(1)
+    await router.finish_request_by_id(1)
+    assert router._server_inflight_reqs["s1"] == 1
+    assert router._server_content_load["s1"] == 1
+    await router.finish_request_by_id(2)
+    assert router._server_inflight_reqs["s1"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("follow", ["specific", "always"])
+@pytest.mark.parametrize("source", ["tools", "b64", "usage", "tokenize"])
+async def test_active_kv_independent_of_backlog(follow, source, monkeypatch):
+    router = ConversationRouter(server_role=None,
+                                servers=["s1"],
+                                new_conversation_follow=follow,
+                                active_kv_ttl_s=60)
+    req = ChatCompletionRequest(
+        model="m",
+        messages=[{
+            "role": "user",
+            "content": "ok"
+        }],
+        conversation_params=ConversationParams(conversation_id="c"),
+        tools=[{
+            "type": "function",
+            "function": {
+                "name": "fn",
+                "description": "x" * 500
+            }
+        }],
+    )
+    expected = 502 // router.CHAR_PER_TOKEN
+    if source != "tools":
+        req.disaggregated_params = DisaggregatedParams(
+            request_type="generation_only", ctx_usage={"prompt_tokens": 80})
+        expected = 80
+    if source == "b64":
+        req.prompt_token_ids_b64 = base64.b64encode(bytes(20000 * 4)).decode()
+        expected = 20000
+    assert router.routing_key_is_cpu_bound
+    assert router.routing_key(req)["active_kv_tokens"] == expected
+    if source in ("tokenize", "b64"):
+
+        def render(request):
+            request.prompt_token_ids = [1] * 130
+            return []
+
+        monkeypatch.setattr(router, "_conversation_content_hashes", render)
+        if source == "tokenize":
+            expected = 130
+    assert router.content_routing_key(req)["active_kv_tokens"] == expected
+    req.prompt_token_ids = None
+    await router.get_next_server(req)
+    assert router._server_active_kv["s1"] == expected
+    await router.finish_request(req)

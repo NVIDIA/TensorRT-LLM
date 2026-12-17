@@ -386,7 +386,7 @@ def test_row_diff_copy_grows_staging_buffer_past_512(monkeypatch):
     md._steady_block_table_keys = (old_key, None)
     md._qsa_prev_req_ids = [tuple(md.request_ids), None]
     seen = []
-    monkeypatch.setenv("TRTLLM_QWEN4_EXP_QSA_COPY_INCR", "1")
+    monkeypatch.setattr(qsa_metadata, "_QSA_COPY_INCR", True)
     monkeypatch.setattr(qsa_metadata, "_plain_block_offsets_copy", lambda *a: True)
     monkeypatch.setattr(
         qsa_metadata,
@@ -529,6 +529,33 @@ def test_precomputed_steady_keys_handoff_through_parent(monkeypatch):
     assert taken == (False, False)
     assert md._precomputed_steady_block_table_keys == (b"old0", None)
     assert queries == ["target", "draft"]
+
+    copies = []
+    for manager, tag in ((md.kv_cache_manager, "target"), (md.draft_kv_cache_manager, "draft")):
+        manager.max_seq_len = 128
+        manager.copy_batch_block_offsets = lambda *a, name=tag, **kw: copies.append(name)
+    md.kv_cache_params = SimpleNamespace(num_extra_kv_tokens=0)
+    for name in (
+        "kv_lens",
+        "kv_lens_cuda",
+        "prompt_lens_cpu",
+        "prompt_lens_cuda",
+        "host_request_types",
+        "host_total_kv_lens",
+    ):
+        setattr(md, name, torch.zeros(2, dtype=torch.int32))
+    monkeypatch.setattr(md, "_invalidate_mla_scheduler_buffers", lambda: None)
+    monkeypatch.setattr(md, "_prepare_mamba_metadata", lambda: None)
+    monkeypatch.setattr(md, "_bind_runtime_views", lambda **kwargs: None)
+    monkeypatch.setattr(trtllm, "get_model_extra_attrs", lambda: object())
+    TrtllmAttentionMetadata.prepare_steady_decode_step(md, [8])
+    assert queries == ["target", "draft", "draft"]
+    assert copies == ["draft"]
+    md.kv_cache_manager.batch_block_table_key = lambda ids: queries.append("target") or b"new"
+    TrtllmAttentionMetadata.prepare_steady_decode_step(md, [9])
+    assert queries[-2:] == ["target", "draft"]
+    assert copies == ["draft", "target", "draft"]
+    assert md._steady_block_table_keys == (b"new", None)
 
 
 @pytest.mark.cpu_only

@@ -560,8 +560,10 @@ class OpenAIDisaggregatedService(OpenAIService):
                 # Relay the base64 token-id string verbatim (no int-list
                 # materialization on the orchestrator loop), else the int array.
                 if ctx_response.prompt_token_ids_b64 is not None:
+                    request.prompt_token_ids = None
                     request.prompt_token_ids_b64 = ctx_response.prompt_token_ids_b64
                 else:
+                    request.prompt_token_ids_b64 = None
                     request.prompt_token_ids = ctx_response.prompt_token_ids
                 # Opt-in: drop conversation history so the gen worker doesn't
                 # re-parse the full conversation JSON (dominates its GIL at high
@@ -732,17 +734,31 @@ class OpenAIDisaggregatedService(OpenAIService):
             # arrival->here = pre-ctx wait in the orchestrator/fleet.
             if hooks:
                 hooks.on_ctx_dispatch(request)
-            ctx_server, ctx_server_info = await self._ctx_router.get_next_server(
-                request, req_id=disagg_request_id
-            )
             ctx_req = self._get_ctx_request(request, disagg_request_id)
-        gen_req = self._get_gen_request(
-            request,
-            ctx_response=None,
-            disagg_request_id=disagg_request_id,
-            ctx_server_info=ctx_server_info,
-        )
-        self._strip_gen_subagent_affinity(gen_req)
+            ctx_server, ctx_server_info = await self._ctx_router.get_next_server(
+                ctx_req, req_id=disagg_request_id
+            )
+        try:
+            # Routing can tokenize the prompt. Forward only the prompt fields,
+            # keeping GEN streaming, affinity and disaggregation settings separate.
+            if isinstance(ctx_req, CompletionRequest):
+                request.prompt = ctx_req.prompt
+            elif ctx_req is not None:
+                request.prompt_token_ids = ctx_req.prompt_token_ids
+                request.prompt_token_ids_b64 = ctx_req.prompt_token_ids_b64
+            gen_req = self._get_gen_request(
+                request,
+                ctx_response=None,
+                disagg_request_id=disagg_request_id,
+                ctx_server_info=ctx_server_info,
+            )
+            self._strip_gen_subagent_affinity(gen_req)
+        except (Exception, asyncio.CancelledError):
+            if ctx_req is not None:
+                await self._ctx_router.finish_request(
+                    ctx_req, success=False, req_id=disagg_request_id
+                )
+            raise
         # No orig_elapsed_s before the context phase: GEN admission keeps it FCFS.
 
         if not need_ctx:
@@ -768,7 +784,7 @@ class OpenAIDisaggregatedService(OpenAIService):
                 # No context task owns the context reservation yet (e.g. a pooled
                 # generation router found no seat): release it here.
                 await self._ctx_router.finish_request(
-                    request, success=False, req_id=disagg_request_id
+                    ctx_req, success=False, req_id=disagg_request_id
                 )
                 raise
 

@@ -185,6 +185,7 @@ def _engine(
     tile_k=256,
     release_after_wait=False,
     spare_sms=0,
+    fc2_chunk=1,
 ):
     from tensorrt_llm._torch.kernels.blackwell.moe_nvfp4_engine import moe_nvfp4_engine
 
@@ -217,6 +218,7 @@ def _engine(
         tile_k=tile_k,
         release_after_wait=release_after_wait,
         spare_sms=spare_sms,
+        fc2_chunk=fc2_chunk,
     )
     torch.cuda.synchronize()
     return out, h, hsf, e2p
@@ -277,6 +279,18 @@ def test_engine_hook_tiles_bit_for_bit(m, release_after_wait, state):
         release_after_wait=release_after_wait,
     )
     assert torch.equal(out[e2p[valid].long()].view(torch.int16), ref.view(torch.int16))
+
+
+def test_fc2_chunk_crosses_segment_boundary(state):
+    """Ticket 32 in chunk [30, 31, 32] needs a different FC1 completion counter."""
+    ex = _experts()
+    xq, xsf, ids, _ = _inputs(64, ex, seed=31)
+    args = (ex, xq, xsf, ids, 8, 16, state)
+    ref, _, _, e2p = _engine(*args)
+    valid = e2p[e2p >= 0].long()
+    assert valid.numel() > 8
+    actual, _, _, _ = _engine(*args, fc2_chunk=3)
+    assert torch.equal(actual[valid].view(torch.int16), ref[valid].view(torch.int16))
 
 
 @pytest.mark.parametrize("m", [448, 896])

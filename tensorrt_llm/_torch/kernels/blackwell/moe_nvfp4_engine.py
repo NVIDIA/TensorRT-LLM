@@ -1493,10 +1493,14 @@ class MoeNvfp4Engine(PersistentMoeEngine):
                         if cutlass.const_expr(release_bar is not None):
                             cute.arch.mbarrier_wait(release_bar, 0)
                         cute.arch.griddepcontrol_launch_dependents()
-                if cutlass.const_expr(self.fc2_wait_in_scheduler):
-                    self.wait_fc1_done(cnt_base, t // self.m2_tiles)
                 for c in cutlass.range_constexpr(C):
                     if t + c < u2:
+                        # A chunk can cross an FC1 segment boundary.
+                        if cutlass.const_expr(self.fc2_wait_in_scheduler):
+                            if cutlass.const_expr(c == 0):
+                                self.wait_fc1_done(cnt_base, t // self.m2_tiles)
+                            elif (t + c) % self.m2_tiles == 0:
+                                self.wait_fc1_done(cnt_base, (t + c) // self.m2_tiles)
                         self._push(s_q, q_full, k, u1 + t + c)
                         k = k + 1
                 t = tn

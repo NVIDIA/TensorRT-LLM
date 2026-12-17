@@ -3707,6 +3707,8 @@ def test_qwen4_inforward_snapshot_tail_is_capped_at_the_model_split(
     split runs (`inforward_snapshot_max_tail`). A longer tail keeps the two-iteration path: the
     scheduler ends the chunk at P (`_inforward_snapshot_point`), so the binding never sees a
     tail it cannot serve."""
+    monkeypatch.setenv("TRTLLM_INFORWARD_SNAPSHOT_MAX_ROWS", "4")
+    monkeypatch.setenv("TRTLLM_INFORWARD_SNAPSHOT_STAGING_MIB", "1")
     manager = object.__new__(Qwen4ExpHybridCacheManager)
     manager._inforward_snapshots = InforwardSnapshots()
     manager._supports_inforward_snapshot = True
