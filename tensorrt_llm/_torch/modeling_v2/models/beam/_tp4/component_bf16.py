@@ -71,6 +71,7 @@ from tensorrt_llm.mapping import Mapping as ParallelMapping
 from .. import _attention, dispatch_combine
 from .._constants import ROUTER_EPS
 from .._constants import SM as _SM
+from .._kv_cache_scales import fp8_kv_scale_pairs
 from .._load import load_failure_details
 from .._tp4.layout_bf16 import (
     EMBED,
@@ -221,7 +222,7 @@ class BeamCheckpointLayoutBf16Sm103Tp4(nn.Module):
         s``, with ``kv_scale_orig_quant = [1/s]`` and ``kv_scale_quant_orig = [s]``. The cache
         must then be an FP8 ``KVCacheManagerV2``. Fixed for the component's lifetime: a later
         call must repeat the scales exactly (a pool's codes are only valid under them). The
-        FP32 pair the op uses must be finite and normal (``_attention.fp8_kv_scale_pairs``).
+        FP32 pair the op uses must be finite and normal (``fp8_kv_scale_pairs``).
         """
         values = tuple(float(s) for s in scales)
         num_layers = self.schedule.num_layers
@@ -230,7 +231,7 @@ class BeamCheckpointLayoutBf16Sm103Tp4(nn.Module):
                 f"an FP8 KV cache needs {num_layers} finite positive per-layer scales, got "
                 f"{list(values)}"
             )
-        quant_orig, orig_quant = _attention.fp8_kv_scale_pairs(
+        quant_orig, orig_quant = fp8_kv_scale_pairs(
             values, "target KV-cache scales", device=self.device
         )
         if self.kv_cache_scales is not None:

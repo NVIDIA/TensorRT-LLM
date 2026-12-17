@@ -113,39 +113,7 @@ def engine_refusal(llm_args: Optional[Any], spec_config: Optional[Any] = None) -
     return "; ".join(reasons) or None
 
 
-def _fp8_drafter_refusal(drafter: dict, scales: dict) -> Optional[str]:
-    """Check Beam's DFlash2 checkpoint before allocating the target or drafter."""
-    from types import SimpleNamespace
-
-    from tensorrt_llm._torch.pyexecutor.config_utils import (
-        dflash_attention_mask_args,
-        dflash_fp8_window_refusal,
-        dflash_swa_windows,
-    )
-    from tensorrt_llm.llmapi.llm_args import is_lilicorr_checkpoint
-
-    from .full_model_nvfp4__sm_103__tp4.weights import validate_scale_count
-
-    count = drafter.get("num_hidden_layers")
-    if type(count) is not int or count < 1:
-        return "FP8 draft KV needs a positive num_hidden_layers"
-    validate_scale_count(scales, "draft", count)
-    config = SimpleNamespace(**drafter)
-    arches = drafter.get("architectures") or []
-    lilicorr = is_lilicorr_checkpoint(arches, config.dflash_config)
-    laguna = any("Laguna" in arch for arch in arches)
-    windows = []
-    for i, swa in enumerate(dflash_swa_windows(config, config.dflash_config)):
-        causal, window = dflash_attention_mask_args(
-            config, i, is_dflash2=True, uses_lilicorr=lilicorr, sliding_layers_causal=laguna
-        )
-        windows.append((causal, window if swa == (-1, -1) else swa))
-    return dflash_fp8_window_refusal(windows)
-
-
-def checkpoint_refusal(
-    pretrained_config: Any, spec_config: Optional[Any], *, scales: dict | None
-) -> Optional[str]:
+def checkpoint_refusal(pretrained_config: Any, spec_config: Optional[Any]) -> Optional[str]:
     """Why the target's construction would refuse this checkpoint or its drafter, or None.
 
     Runs the target's own validators on the files its construction reads: the checkpoint's
@@ -165,8 +133,6 @@ def checkpoint_refusal(
             if layers is None:
                 layers = (drafter.get("dflash_config") or {}).get("target_layer_ids")
             layout.check_drafter_config(drafter, config, layers)
-            if scales is not None:
-                return _fp8_drafter_refusal(drafter, scales)
     except (ValueError, NotImplementedError) as exc:
         return str(exc)
     return None
@@ -182,8 +148,8 @@ def route(
     TP4, MoE TP4/EP1, PP1, a BF16 or FP8 KV cache, no attention data parallelism, without
     speculative decoding or with the DFlash drafter ``speculation_refusal`` admits.
     ``kv_cache_quant_algo`` is the effective engine setting, including runtime overrides; an
-    FP8 cache holds the target's and the drafter's K/V with per-layer scales from the
-    calibration file. No other engine choice in ``model_config`` or ``llm_args`` selects a
+    FP8 cache holds the target's K/V with per-layer scales from the calibration file.
+    DFlash stores its own K/V in BF16. No other engine choice in ``model_config`` or ``llm_args`` selects a
     different target.
     """
     from tensorrt_llm.quantization.mode import QuantAlgo
@@ -240,10 +206,10 @@ def route(
         fp8 = kv_cache_quant_algo == QuantAlgo.FP8
         try:
             table = resolve_kv_cache_scales(getattr(llm_args, "beam_kv_cache_scale_file", None))
-            validate_scale_selection(table, fp8=fp8, has_drafter=spec_config is not None)
+            validate_scale_selection(table, fp8=fp8)
         except ValueError as exc:
             raise NoTarget(str(exc)) from exc
-        refusal = checkpoint_refusal(pretrained_config, spec_config, scales=table)
+        refusal = checkpoint_refusal(pretrained_config, spec_config)
         if refusal is None:
             from .full_model_nvfp4__sm_103__tp4.modeling import ModelingV2BeamFullModelNvfp4Sm103Tp4
 

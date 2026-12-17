@@ -19,7 +19,7 @@ implementation.
 | Parallel layout | Attention TP4, MoE TP4/EP1, PP1; attention DP disabled |
 | Parameters and arithmetic | Packed NVFP4 experts with native W4A4 GEMMs; BF16 excluded modules/activations; FP32 routing |
 | Attention | TRTLLM backend; 512-token sliding attention and full attention according to the checkpoint's layer schedule |
-| KV cache | BF16 by default; opt-in FP8 E4M3 for target and drafter with explicit per-layer scales; native `KVCacheManagerV2`, full-block prefix reuse |
+| KV cache | BF16 by default; opt-in FP8 E4M3 for the target with explicit scales, BF16 for the drafter; native `KVCacheManagerV2`, full-block prefix reuse |
 | Generation | Native `TorchSampler` for ordinary decoding; native DFlash worker and speculative sampler for optional DFlash2 greedy decoding |
 | Execution | Eager or decode CUDA graphs with overlap. Chunked prefill is enabled. |
 | Serving | One aggregated `trtllm-serve` server with streaming and non-streaming text |
@@ -35,8 +35,8 @@ matching native libraries and access to the four GPUs of a node. Download the ta
 Keep the target’s original configuration, tokenizer, chat template and indexed safetensors weights together.
 
 The curated recipe under `examples/configs/curated/` holds the qualified
-configuration of the NVFP4 target with the DFlash2 drafter and FP8 target/draft KV
-caches (`beam-nvfp4-dflash2-fp8kv-aggregated.yaml`). The
+configuration of the NVFP4 target with the DFlash2 drafter and FP8 target KV
+and BF16 draft KV (`beam-nvfp4-dflash2-fp8kv-aggregated.yaml`). The
 [deployment guide](../../../../../docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md)
 gives the inputs, limits, launch, request, verification and shutdown steps, and
 the equivalent `LLM()` example. Aggregated, after replacing `<DRAFTER_CHECKPOINT>`
@@ -55,7 +55,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"beam-nvfp4","messages":[{"role":"user","content":"What is 12 plus 7?"}],"temperature":0,"max_tokens":4096,"stream":false,"chat_template_kwargs":{"reasoning_effort":128}}'
 ```
 
-The DFlash2 recipes set `kv_cache_config.max_tokens: 4456448` for the shared FP8 cache.
+The DFlash2 recipes set `kv_cache_config.max_tokens: 4456448` for the shared cache.
 Aggregated serving can use the default startup estimator. The deployment guide reports
 the observed pool sizes and the settings used for serving and GSM8K. Baseline
 BF16 KV startup and DFlash2/FP8 KV startup are distinct qualification cases.
@@ -109,8 +109,7 @@ KV-cache capacity holds both models' context. Seven proposals per step (eight
 target verification rows) is the only draft length the target serves; selection
 refuses other draft lengths, schedules and rejection sampling.
 
-FP8 draft attention reads scaled KV from the shared manager's pages using
-the TRTLLM backend. Target verification also uses TRTLLM attention. Accepted proposals must match the target's greedy choice
+Draft attention reads BF16 KV from the shared manager using the TRTLLM backend. Target verification also uses TRTLLM attention. Accepted proposals must match the target's greedy choice
 on the verification logits; independent ordinary and speculative runs can still
 diverge at near ties when GEMM/collective shapes change.
 
@@ -118,30 +117,30 @@ The `beam-nvfp4-dflash2-fp8kv-aggregated-go.yaml` recipe enables decode CUDA gra
 overlap. Capture uses batch sizes 1, 2, 4, 8, 16, 32 and 64. Context batches run eagerly. The bounded eager
 timing measurements are not a production throughput claim.
 
-## Optional FP8 KV cache
+## Optional FP8 target KV cache
 
-`kv_cache_config.dtype: fp8` stores both target and drafter KV caches in FP8 E4M3;
-ordinary decoding also supports it. The per-layer scales come from the JSON table
+`kv_cache_config.dtype: fp8` stores target KV in FP8 E4M3 for ordinary and speculative
+decoding. The drafter always stores BF16 KV. The target scales come from the JSON table
 named by `beam_kv_cache_scale_file` relative to the serving YAML. The optional
 `TRTLLM_MODELING_V2_KV_CACHE_SCALES` environment variable overrides that file.
 BF16 remains the default. Cache precision does not
 change the NVFP4 expert weights.
 
-The scale file requires a `target` object. For DFlash2, include a `draft` object.
-Each object specifies `layers`. The bundled target uses `{"layers": 52, "scale": 1.0}`.
+The scale file requires a `target` object with a layer count. The bundled target uses
+`{"layers": 52, "scale": 1.0}`.
 For per-layer values, replace `scale` with a `scales` map keyed by each logical layer
-index as a string. The drafter always requires this map.
+index as a string. Legacy `draft` entries are ignored.
 
 K and V share each positive scale `s`. The cache stores the quantized value of
 `x / s` and reads `code * s`. Use KV-cache scales for the selected checkpoint
 and workload. NVFP4 weight scales serve a different purpose.
-The Beam 1.0 recipe includes the calibrated target and DFlash2 scales in
+The Beam 1.0 recipe includes the target scales in
 `examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json`. Supply the checkpoints
 separately. Missing scales, a table given with a BF16 cache, unsupported cache formats,
 ranks holding different tables, and scales or reciprocals that are not finite
 normal FP32 values are rejected.
 
-KV storage halves at equal token capacity without a persistent BF16 shadow cache.
+FP8 halves target KV storage at equal token capacity. Draft KV storage is unchanged.
 Generated-input tests exercise scaled writes/reads, window boundaries, rollback,
 isolation, and bad scale detection. This does not establish a throughput
 improvement.

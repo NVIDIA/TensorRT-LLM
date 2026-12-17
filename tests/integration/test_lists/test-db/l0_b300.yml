@@ -27,7 +27,6 @@ l0_b300:
   - unittest/_torch/speculative/test_dflash2.py TIMEOUT (30)
   - unittest/_torch/speculative/test_dflash_attention.py TIMEOUT (30)
   - unittest/_torch/speculative/test_dflash_draft_pool_provisioning.py TIMEOUT (30)
-  - unittest/_torch/speculative/test_dflash_fp8_kv.py TIMEOUT (30)
   # SM103 kernels of the DS-V4.1 replay, DSpark draft and DS-V4 MoE routing paths.
   - unittest/_torch/modeling/test_deepseek_v41_ced.py
   - unittest/_torch/modeling/test_deepseek_v41_encoder_replay.py
