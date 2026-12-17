@@ -537,3 +537,27 @@ def test_shared_prefix_precision_convergence_active_reuse_first_and_strict():
         prefill(b, req_c)
         assert block_levels(manager, 3)[:5] == [0, 0, 1, 0, 0]
         finish(b, req_c)
+
+    # 4. T5 + T7: Suspended strict sharer B still protects its hi blocks (3, 4) while suspended, and once B
+    #    is forgotten/freed, A's retry backoff wakes up immediately on the very next step and demotes 3, 4!
+    with built("dsa", _mixed("dsa", mixed_precision_reuse="strict")) as b:
+        manager = b.manager
+        req_b = request(1, shared_prefix)
+        prefill(b, req_b)
+        req_a = request(2, prompt_a)
+        prefill(b, req_a)
+        # Suspend B; under strict mode A must STILL not demote blocks 3, 4.
+        manager.kv_cache_map[1].suspend()
+        runtime = manager._cache_levels_runtime
+        # Advance several steps to verify B stays protected even during backoff, then resume B.
+        for _ in range(4):
+            runtime.after_step([req_a])
+        assert block_levels(manager, 1)[:5] == [0, 0, 1, 0, 0]
+        assert block_levels(manager, 2)[:10] == [0, 0, 1, 0, 0, 1, 1, 1, 0, 0]
+        assert manager.kv_cache_map[1].resume(manager._cache_stream(1))
+        assert block_levels(manager, 1)[:5] == [0, 0, 1, 0, 0]
+        # Free B -> A's retry deadline is immediately woken to current window_steps and demotes 3, 4 on next step!
+        finish(b, req_b)
+        runtime.after_step([req_a])
+        assert block_levels(manager, 2)[:10] == [0, 0, 1, 1, 1, 1, 1, 1, 0, 0]
+        finish(b, req_a)

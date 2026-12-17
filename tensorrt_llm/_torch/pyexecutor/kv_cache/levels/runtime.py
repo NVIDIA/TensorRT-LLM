@@ -23,12 +23,26 @@ if TYPE_CHECKING:
 
 def chunked_window_rule(manager: "KVCacheManagerV2") -> bool:
     """Whether only a request's window and current chunk need to fit level 0."""
-    choice, level1 = manager._cache_levels_choice, manager._encoded_gpu_level
-    if choice.feature != MIXED_DTYPE or not choice.chunked_prefill or level1 is None:
+    choice = getattr(manager, "_cache_levels_choice", None)
+    level1 = getattr(manager, "_encoded_gpu_level", None)
+    if (
+        choice is None
+        or choice.feature != MIXED_DTYPE
+        or not choice.chunked_prefill
+        or level1 is None
+    ):
         return False
     kv_cfg = getattr(manager, "_cache_levels_kv_cache_config", None)
-    if kv_cfg is not None and getattr(kv_cfg, "enable_block_reuse", True) is False:
-        return False
+    if kv_cfg is not None:
+        if getattr(kv_cfg, "enable_block_reuse", True) is False:
+            return False
+        policy = getattr(getattr(kv_cfg, "block_reuse_config", None), "policy", None)
+        if (
+            policy is not None
+            and str(policy).lower() != "all_reusable"
+            and not str(policy).lower().endswith(".all_reusable")
+        ):
+            return False
     from tensorrt_llm.runtime.kv_cache_manager_v2 import plan_layer_groups
 
     native = manager.impl
@@ -102,6 +116,11 @@ class CacheLevelsRuntime:
             name: (idx, CacheLevel(idx)) for idx, name in enumerate(self.level_names)
         }
         self.window = self.choice.window if self.choice.feature == MIXED_DTYPE else None
+        kv_cfg = getattr(manager, "_cache_levels_kv_cache_config", None)
+        self._strict_reuse = self.window is not None and (
+            getattr(kv_cfg, "mixed_precision_reuse", "default") == "strict"
+            or int(self.window[0]) == 0
+        )
         if self.window is not None:
             self.first_block = -(-self.window[0] // self.tokens_per_block)
             self.keep_last = max(1, self.window[1] + self.rewind_tail_tokens)
@@ -129,10 +148,20 @@ class CacheLevelsRuntime:
             return [], False
         manager = self.manager
         kv_cache = manager.kv_cache_map[request_id]
-        group = self.reader_layer_groups[0] if self.reader_layer_groups else 0
+        groups = self.reader_layer_groups or (0,)
+        group = groups[0]
         info = owner_info if owner_info is not None else kv_cache.get_page_info(group)
         num_lockers = info["num_lockers"]
-        shared = [b for b in blocks if int(num_lockers[b]) > 1]
+        shared_set = {b for b in blocks if int(num_lockers[b]) > 1}
+        for extra_group in groups[1:]:
+            extra_lockers = kv_cache.get_page_info(extra_group)["num_lockers"]
+            shared_set.update(b for b in blocks if int(extra_lockers[b]) > 1)
+        check_suspended_strict = self._strict_reuse and level == GPU_LO
+        if check_suspended_strict and any(
+            oid != request_id and not o.is_active for oid, o in manager.kv_cache_map.items()
+        ):
+            shared_set.update(blocks)
+        shared = sorted(shared_set)
         dst_idx, dst_level = self._level_by_name[level]
 
         def _update_peer_cache(rid: int, moved_blocks: Sequence[int]) -> None:
@@ -160,7 +189,10 @@ class CacheLevelsRuntime:
         others: Dict[int, List[int]] = {}
         held = manager._cache_levels_handover or set()
         for other_id, other in manager.kv_cache_map.items():
-            if other_id == request_id or not other.is_active:
+            if other_id == request_id:
+                continue
+            other_active = bool(other.is_active)
+            if not other_active and not check_suspended_strict:
                 continue
             cached = peer_cache.get(other_id) if peer_cache is not None else None
             if cached is None:
@@ -191,9 +223,9 @@ class CacheLevelsRuntime:
                     if other_protected.any():
                         busy.update(matched[other_protected].tolist())
                     other_movable = matched[~other_protected]
-                    if other_movable.size:
+                    if other_active and other_movable.size:
                         others[int(other_id)] = other_movable.tolist()
-                else:
+                elif other_active:
                     others[int(other_id)] = matched.tolist()
         movable_blocks = [b for b in blocks if b not in busy]
         if not movable_blocks:
@@ -283,6 +315,9 @@ class CacheLevelsRuntime:
         req_id = int(request_id)
         self._covered_end.pop(req_id, None)
         self._retry.pop(req_id, None)
+        # Wake waiting owners immediately once a peer releases shared locks or gpu.lo slots.
+        if self._retry:
+            self._retry = {rid: (self.window_steps, 2) for rid in self._retry}
         if self.method is not None and hasattr(self.method, "forget_request"):
             self.method.forget_request(req_id)
 

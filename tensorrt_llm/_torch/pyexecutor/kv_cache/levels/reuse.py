@@ -92,11 +92,18 @@ def reuse_fit_cut(
         incoming = [0] * blocks
         for g in groups:
             info = kv_cache.get_page_info(g)
-            for block_idx, (level, restore_level) in enumerate(
-                zip(info["level"][:blocks].tolist(), info["restore_level"][:blocks].tolist())
+            queued = info.get("queued")
+            queued_list = queued[:blocks].tolist() if queued is not None else [False] * blocks
+            for block_idx, (level, restore_level, is_queued) in enumerate(
+                zip(
+                    info["level"][:blocks].tolist(),
+                    info["restore_level"][:blocks].tolist(),
+                    queued_list,
+                )
             ):
                 if level == enc_level:
-                    in_level1 += 1
+                    if is_queued:
+                        in_level1 += 1
                 elif level > 0 and restore_level == enc_level:
                     incoming[block_idx] += 1
         cut_block = (
@@ -110,11 +117,20 @@ def reuse_fit_cut(
     for g in all_groups:
         p0 = int(pools0[g])
         groups_by_pool0[p0] = groups_by_pool0.get(p0, 0) + 1
+    recompute_blocks = prompt_blocks - best_cut_block
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.runtime import chunked_window_rule
+
+    if chunked_window_rule(manager):
+        choice = manager._cache_levels_choice
+        rewind = int(manager.max_draft_len or 0) + int(manager.num_extra_kv_tokens or 0)
+        chunk_blocks = -(-int(manager.max_num_tokens) // per_block)
+        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import window_blocks
+
+        recompute_blocks = min(
+            recompute_blocks, window_blocks(choice.window, per_block, rewind) + chunk_blocks
+        )
     for p0, g_count in groups_by_pool0.items():
-        if (
-            int(stats0[p0].free) + int(stats0[p0].evictable)
-            < ((prompt_blocks - best_cut_block) + 1) * g_count
-        ):
+        if int(stats0[p0].free) + int(stats0[p0].evictable) < (recompute_blocks + 1) * g_count:
             return None
     return best_cut_block * per_block
 
@@ -126,14 +142,16 @@ def _strict_window_cut(
     per_block: int,
     prompt_tokens: Optional[int],
 ) -> Optional[int]:
-    """Under ``mixed_precision_reuse='strict'``, truncate before any matched ``hi``-window block in an encoded level."""
+    """Under strict reuse (or ``first_n == 0``), cut before any matched ``hi``-window block in an encoded level."""
     choice = getattr(manager, "_cache_levels_choice", None)
     kv_cfg = getattr(manager, "_cache_levels_kv_cache_config", None)
-    if (
-        choice is None
-        or getattr(choice, "window", None) is None
-        or getattr(kv_cfg, "mixed_precision_reuse", "default") != "strict"
-    ):
+    if choice is None or getattr(choice, "window", None) is None:
+        return None
+    strict = (
+        getattr(kv_cfg, "mixed_precision_reuse", "default") == "strict"
+        or int(choice.window[0]) == 0
+    )
+    if not strict:
         return None
     native = manager.impl
     cfg_levels = native_levels(native)

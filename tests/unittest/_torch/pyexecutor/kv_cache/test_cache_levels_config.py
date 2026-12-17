@@ -309,6 +309,7 @@ def _fake_reuse_manager(stats, page_levels, pools_fn=lambda _level: [0]):
         get_page_info=lambda _g: {
             "level": np.array(page_levels, dtype=np.int8),
             "restore_level": np.array(restore, dtype=np.int8),
+            "queued": np.array([lv == 1 for lv in page_levels], dtype=bool),
         },
     )
     return SimpleNamespace(impl=native, tokens_per_block=32, _encoded_gpu_level=1), kv_cache
@@ -406,3 +407,162 @@ def test_build_cache_tiers_rejects_unreachable_native_disk_and_zero_native_gpu()
     mgr2 = SimpleNamespace(_cache_levels_kv_cache_config=kv_zero_gpu, tokens_per_block=64)
     with pytest.raises(ValueError, match="native GPU quota rounds to 0"):
         plan.build_cache_tiers(mgr2, choice, [GpuCacheTierConfig(quota=10)])
+
+
+def test_strict_window_cut_first_n_zero_non_aligned_and_speculative(monkeypatch):
+    """T6: strict reuse arithmetic across first_n=0, last_n=0, non-aligned windows, and draft rewind."""
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels import plan, reuse
+
+    monkeypatch.setattr(reuse, "read_in_place_layer_groups", lambda _native: [0])
+    monkeypatch.setattr(
+        reuse,
+        "native_levels",
+        lambda _native: [SimpleNamespace(codec_index=None), SimpleNamespace(codec_index=0)],
+    )
+    kv_cache = SimpleNamespace(
+        get_page_info=lambda _g: {"level": np.array([0, 0, 1, 1, 1], dtype=np.int32)}
+    )
+    cases = [
+        # (first_n, last_n, reuse_mode, prompt_tokens, max_draft, expected_cut)
+        (64, 64, "strict", 161, 0, 96),
+        (64, 64, "strict", 161, 4, 64),
+        (64, 0, "strict", 161, 0, None),
+        (0, 64, "default", 161, 0, 96),  # first_n=0 forces strict even under default!
+        (96, 96, "strict", 161, 0, 64),
+        (64, 64, "strict", 257, 0, None),
+    ]
+    for first_n, last_n, mode, prompt_tokens, draft, expected in cases:
+        mgr = SimpleNamespace(
+            impl=SimpleNamespace(),
+            _cache_levels_choice=plan.LevelChoice(
+                plan.MIXED_DTYPE, True, "fp8rope", "mixed_nvfp4_fp8", window=(first_n, last_n)
+            ),
+            _cache_levels_kv_cache_config=SimpleNamespace(mixed_precision_reuse=mode),
+            max_draft_len=draft,
+            num_extra_kv_tokens=0,
+        )
+        assert reuse._strict_window_cut(mgr, kv_cache, 160, 32, prompt_tokens) == expected
+
+
+def test_chunked_window_rule_rejects_delayed_commit_policies(monkeypatch):
+    """T8: per_request / per_conversation cannot commit between chunks and must not advertise combined length."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels import plan, runtime
+
+    monkeypatch.setattr(runtime, "read_in_place_layer_groups", lambda _native: [0])
+    import tensorrt_llm.runtime.kv_cache_manager_v2 as kvcm2_rt
+
+    monkeypatch.setattr(
+        kvcm2_rt, "plan_layer_groups", lambda _cfg: [SimpleNamespace(full_history=True)]
+    )
+    for policy, expected in [
+        (None, True),
+        ("all_reusable", True),
+        ("per_request", False),
+        ("per_conversation", False),
+    ]:
+        mgr = SimpleNamespace(
+            _cache_levels_choice=plan.LevelChoice(
+                plan.MIXED_DTYPE,
+                True,
+                "fp8rope",
+                "mixed_nvfp4_fp8",
+                window=(64, 64),
+                chunked_prefill=True,
+            ),
+            _encoded_gpu_level=1,
+            _cache_levels_kv_cache_config=SimpleNamespace(
+                enable_block_reuse=True,
+                block_reuse_config=None if policy is None else SimpleNamespace(policy=policy),
+            ),
+            impl=SimpleNamespace(
+                init_config=SimpleNamespace(),
+                clamp_max_seq_len_for_mem=lambda _b, n: n,
+            ),
+            max_draft_len=0,
+            num_extra_kv_tokens=0,
+            tokens_per_block=32,
+            max_num_tokens=64,
+            _kv_alloc_extra_tokens=0,
+        )
+        assert runtime.chunked_window_rule(mgr) is expected
+
+
+def test_reuse_fit_cut_does_not_double_count_locked_resident_low_pages(monkeypatch):
+    """T11: resident non-evictable (queued=False) gpu.lo pages must not be subtracted from free+evictable."""
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels import reuse
+
+    monkeypatch.setattr(reuse, "has_explicit_levels", lambda _native: True)
+    monkeypatch.setattr(reuse, "read_in_place_layer_groups", lambda _native: [0])
+    # free=3, evictable=0, 2 locked resident gpu.lo pages (queued=False), 2 incoming host.lo pages -> fits cleanly!
+    stats = {
+        0: [SimpleNamespace(total=20, free=20, evictable=0)],
+        1: [SimpleNamespace(total=10, free=3, evictable=0)],
+    }
+    native = SimpleNamespace(
+        get_storage_statistics=lambda lv: stats[int(lv)],
+        get_life_cycle_pool_group_indices=lambda _lv: [0],
+    )
+    kv_cache = SimpleNamespace(
+        num_committed_tokens=128,
+        get_page_info=lambda _g: {
+            "level": np.array([1, 1, 2, 2], dtype=np.int32),
+            "restore_level": np.array([1, 1, 1, 1], dtype=np.int32),
+            "queued": np.array([False, False, False, False], dtype=bool),
+        },
+    )
+    mgr = SimpleNamespace(impl=native, _encoded_gpu_level=1, tokens_per_block=32)
+    assert reuse.reuse_fit_cut(mgr, kv_cache, prompt_tokens=160) is None
+
+
+def test_self_suspend_of_already_suspended_gen_request_does_not_count_as_eviction_progress():
+    """T9: resuming and immediately self-suspending an already-suspended gen request must not mask deadlock."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+
+    sched = object.__new__(KVCacheV2Scheduler)
+    active_state = {"active": False}
+
+    def _try_alloc(_req):
+        # Resumes request (now active) then fails resize.
+        active_state["active"] = True
+        return False
+
+    def _suspend(_req):
+        active_state["active"] = False
+
+    sched._cache_levels_request_limit = None
+    sched._single_beam = True
+    sched.has_cp_helix = False
+    sched.enable_recompute_pause = False
+    sched._lost_kv_error = None
+    sched.kv_cache_manager = SimpleNamespace(
+        is_request_active=lambda _rid: active_state["active"],
+        flush_deferred_closes=lambda: False,
+        has_cache_tier_below_gpu=False,
+    )
+    sched._try_allocate_generation = _try_alloc
+    sched._try_evict_for_gen = lambda _r, _l, _i, end, _e, _inf: (end, False)
+    sched._try_recompute_pause_for_gen = lambda _r, _l, _i, end, *_a: (end, False)
+    sched._has_pending_connector_load = lambda _r: False
+    sched._suspend_request = _suspend
+    req = SimpleNamespace(
+        py_request_id=7,
+        py_draft_tokens=None,
+        state=SimpleNamespace(name="GENERATION_IN_PROGRESS"),
+    )
+    budget = SimpleNamespace(can_fit_tokens=lambda _n: True)
+    evicted = []
+    sched._try_schedule_generation(req, budget, [req], 0, 1, None, evicted, [], set(), 0)
+    assert evicted == []
+    assert not active_state["active"]

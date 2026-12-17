@@ -3251,6 +3251,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             return ScheduleAction.SKIP, 0, scheduled_beam_width, req_it_end
 
         self._lost_kv_error = None
+        was_active_before = self.kv_cache_manager.is_request_active(req.py_request_id)
         success = self._try_allocate_generation(req)
         if self._lost_kv_error is not None:
             lost = self._on_lost_kv_cache(req, inflight_request_ids, recompute_paused)
@@ -3332,7 +3333,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                 f"(state={req.state.name}) to free GPU pages"
             )
             self._suspend_request(req)
-            evicted.append(req)
+            if was_active_before:
+                evicted.append(req)
 
         return ScheduleAction.STOP, 0, scheduled_beam_width, req_it_end
 
