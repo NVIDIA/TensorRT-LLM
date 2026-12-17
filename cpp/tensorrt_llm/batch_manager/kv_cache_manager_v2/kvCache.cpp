@@ -3095,7 +3095,7 @@ void KvCache::_commitBlock(int ord, bool isLast, bool commitSsm, bool moveSsm, b
                         // Kept until ours took over its retention, as reusing it would have kept it.
                         SharedPtr<Page> const supersededPage
                             = superseded != nullptr ? superseded->sharedFromThis() : SharedPtr<Page>{};
-                        if (superseded != nullptr && superseded->scheduledForEviction())
+                        if (superseded != nullptr && superseded->scheduledForEviction() && !superseded->holder.lock())
                         {
                             superseded->manager->excludeFromEviction(*superseded);
                         }

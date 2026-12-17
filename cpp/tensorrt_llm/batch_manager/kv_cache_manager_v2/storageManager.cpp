@@ -241,16 +241,17 @@ void sortFallenPagesByPriority(
     }
 }
 
-//! Whether a page's bytes can no longer change, so a disk copy of it stays valid. A committed page is final only
-//! once its block is full: a request that commits a partial tail keeps decoding into the same slot.
-bool hasFinalContent(Page const& page) noexcept
+//! Whether a page's bytes can no longer change, so a disk copy or read-in-place lock stays valid even if the page
+//! was unlinked from the radix tree by a higher-precision replacement. A committed page is final once its block is
+//! full: a request that commits a partial tail keeps decoding into the same slot.
+bool hasFinalContent(Page const& page, int tokensPerBlock) noexcept
 {
     if (!page.isCommitted())
     {
         return false;
     }
     auto const& committed = static_cast<CommittedPage const&>(page);
-    return committed.block != nullptr && committed.numTokensInBlock >= committed.block->tokensPerBlock();
+    return committed.numTokensInBlock >= tokensPerBlock;
 }
 
 } // namespace
@@ -3272,7 +3273,7 @@ void StorageManager::writeThroughToDisk(CacheLevel hostLevel, std::vector<Shared
     std::map<LayerGroupId, std::vector<SharedPtr<Page>>> batches;
     for (auto const& page : pages)
     {
-        if (page->cacheLevel == hostLevel && hasFinalContent(*page)
+        if (page->cacheLevel == hostLevel && hasFinalContent(*page, mTokensPerBlock)
             && mRetainedByPage.find(page.get()) == mRetainedByPage.end())
         {
             batches[getMigrationBatchingLayerGroupId(diskLevel, hostLevel, page->lifeCycle)].push_back(page);
@@ -3421,8 +3422,8 @@ bool StorageManager::isEvictable(Page const& page, std::optional<CacheLevel> lev
 
 bool StorageManager::canRestoreFrom(Page const& page, CacheLevel level) const
 {
-    bool const readOnly
-        = hasFinalContent(page) || (!page.isCommitted() && static_cast<UncommittedPage const&>(page).incoming);
+    bool const readOnly = hasFinalContent(page, mTokensPerBlock)
+        || (!page.isCommitted() && static_cast<UncommittedPage const&>(page).incoming);
     CacheLevel const lock = readOnly ? restoreLevel(level, page.lifeCycle) : kHotLevel;
     return lock == level || mTransitions.at(level, lock).allowRestore;
 }
@@ -3458,8 +3459,8 @@ CacheLevel StorageManager::_inPlaceLockLevel(Page const& page) const
 {
     // Only full committed pages and incoming disaggregated pages can be locked at a read-in-place GPU level;
     // partial committed pages and ordinary uncommitted pages always lock at level 0.
-    bool const canReadInPlace
-        = hasFinalContent(page) || (!page.isCommitted() && static_cast<UncommittedPage const&>(page).incoming);
+    bool const canReadInPlace = hasFinalContent(page, mTokensPerBlock)
+        || (!page.isCommitted() && static_cast<UncommittedPage const&>(page).incoming);
     if (page.cacheLevel == kHotLevel || !canReadInPlace)
     {
         return kHotLevel;
@@ -3477,7 +3478,7 @@ std::optional<CacheLevel> StorageManager::effectiveEvictionTarget(Page const& pa
     // Partial committed pages need a restore path back to level 0 so later turns can copy and append tokens.
     // Automatically reroute them to the first recoverable alternate eviction target (e.g. host.hi) if the default
     // target cannot restore to level 0.
-    if (level == kHotLevel && page.isCommitted() && !hasFinalContent(page) && dst.has_value()
+    if (level == kHotLevel && page.isCommitted() && !hasFinalContent(page, mTokensPerBlock) && dst.has_value()
         && !canRestoreFrom(page, *dst))
     {
         for (CacheLevel const alt : mTransitions.evictionTargets(level))
@@ -3568,8 +3569,8 @@ PageInfo StorageManager::pageInfo(Page const* page, bool lockedByCaller) const
     }
     else
     {
-        bool const readOnly
-            = hasFinalContent(*page) || (!page->isCommitted() && static_cast<UncommittedPage const*>(page)->incoming);
+        bool const readOnly = hasFinalContent(*page, mTokensPerBlock)
+            || (!page->isCommitted() && static_cast<UncommittedPage const*>(page)->incoming);
         CacheLevel const dest = readOnly ? restoreLevel(page->cacheLevel, page->lifeCycle) : kHotLevel;
         bool const legal = dest == page->cacheLevel || mTransitions.at(page->cacheLevel, dest).allowRestore;
         info.restoreLevel = legal ? static_cast<int8_t>(dest.value()) : int8_t{-1};
@@ -4752,7 +4753,7 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
                 {
                     srcSlot.readyEvent = std::move(*srcSlotReady);
                 }
-                if (retainSrcCopy && hasFinalContent(*srcPages.at(i)))
+                if (retainSrcCopy && hasFinalContent(*srcPages.at(i), mTokensPerBlock))
                 {
                     // The page's bytes are final, so the disk data stays valid while the page lives above.
                     addRetainedCopy(*srcPages.at(i), srcLevel, srcPgIdx, std::move(srcSlot));
