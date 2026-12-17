@@ -48,8 +48,8 @@ from .ops.spec_decode.dspark_ctx_store import (
 )
 from .ops.spec_decode.dspark_qk_norm_rope import qk_norm_rope, qk_norm_rope_append
 
-# The engine DSpark worker's optional drafter hooks that prebuild arms; without any of them prebuild arms nothing and the
-# in-tree DSpark paths run.
+# The engine DSpark worker's optional drafter hooks that prebuild arms; without any of them prebuild arms nothing
+# and the in-tree DSpark paths run.
 _WORKER_HOOKS = (
     "enable_lean_glue",
     "enable_fused_ctx_store",
