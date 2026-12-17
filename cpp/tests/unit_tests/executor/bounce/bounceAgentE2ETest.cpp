@@ -24,7 +24,7 @@
 // a SUCCESS here proves the bounce fast path was taken. dst is registered with the receiver
 // (registerDst) because a bounce scatter writes only VRAM registered there.
 
-#include "../directPeerCopy/posixFdPool.h"
+#include "../directPeerCopy/vmmPool.h"
 #include "bounceTestNixlNode.h"
 
 #include "tensorrt_llm/executor/cache_transmission/nixl_utils/transferAgent.h"
@@ -48,7 +48,7 @@ using bounce_test::makeXferBufs;
 using bounce_test::registerDst;
 using bounce_test::verifyXferBufs;
 using bounce_test::XferBufs;
-using tensorrt_llm::executor::kv_cache::direct::test::PosixFdPool;
+using tensorrt_llm::executor::kv_cache::direct::test::VmmPool;
 
 namespace
 {
@@ -515,7 +515,7 @@ TEST(BounceAgentE2E, DirectPeerCopyGoesFirstAndBounceServesTheOtherPeers)
     }
 
     // The exporter receives into a VMM pool like a KV pool. makeXferBufs gives cudaMalloc memory, which no peer maps.
-    PosixFdPool pool(1);
+    VmmPool pool(1);
     auto toExporter = makeXferBufs(/*nDescs=*/24, /*descBytes=*/600, /*seed=*/11);
     ASSERT_LE(toExporter.total, pool.bytes());
     ASSERT_EQ(cudaFree(toExporter.dst), cudaSuccess);

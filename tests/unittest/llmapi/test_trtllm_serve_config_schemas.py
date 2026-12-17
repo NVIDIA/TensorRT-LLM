@@ -76,8 +76,8 @@ _COLD_PAGE_FORMAT_CASES = [
 ]
 
 
-# (direct_peer_copy, valid) pairs that DirectPeerCopyConfig accepts or rejects: byte strings and
-# the options that the selected copy method does not use.
+# (direct_peer_copy, valid) pairs that DirectPeerCopyConfig accepts or rejects. A copy method
+# ignores the options that it does not use.
 _DIRECT_PEER_COPY_CASES = [
     ({}, True),
     ({"enable": True, "copy_engine_min_bytes": "64KiB"}, True),
@@ -86,11 +86,8 @@ _DIRECT_PEER_COPY_CASES = [
     ({"copy_engine_min_bytes": "64K"}, False),
     ({"copy_engine_min_bytes": "1.5MiB"}, False),
     ({"copy_engine_min_bytes": -1}, False),
-    ({"copy_method": "sm_kernel", "sm_kernel_max_ctas": 4}, True),
-    ({"copy_method": "sm_kernel", "copy_engine_min_bytes": 131072}, False),
-    ({"copy_method": "copy_engine", "copy_engine_min_bytes": "128KiB"}, False),
-    ({"copy_method": "copy_engine"}, True),
-    ({"copy_method": "copy_engine", "sm_kernel_max_ctas": 8}, False),
+    ({"copy_method": "sm_kernel", "copy_engine_min_bytes": 131072}, True),
+    ({"copy_method": "copy_engine", "sm_kernel_max_ctas": 8}, True),
     ({"sm_kernel_max_ctas": 0}, False),
     ({"idle_unmap_timeout_s": 0}, True),
     ({"idle_unmap_timeout_s": -1}, False),

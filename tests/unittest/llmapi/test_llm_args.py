@@ -5910,7 +5910,7 @@ class TestStrictBaseModelArbitraryArgs:
         assert warnings_seen == []
 
     def test_cache_transceiver_config_direct_peer_copy(self):
-        """direct_peer_copy defaults, byte strings and the copy-method rules."""
+        """direct_peer_copy defaults and value checks."""
         assert CacheTransceiverConfig().direct_peer_copy is None
         config = CacheTransceiverConfig(direct_peer_copy={}).direct_peer_copy
         assert isinstance(config, DirectPeerCopyConfig)
@@ -5947,25 +5947,6 @@ class TestStrictBaseModelArbitraryArgs:
             DirectPeerCopyConfig(copy_method="nvlink")
         with pytest.raises(ValidationError, match="unexpected_field"):
             DirectPeerCopyConfig(unexpected_field=1)
-
-        # An option that the selected copy method does not use is an error, not ignored.
-        for method in ("copy_engine", "sm_kernel"):
-            with pytest.raises(ValidationError,
-                               match="applies only to copy_method 'auto'"):
-                DirectPeerCopyConfig(copy_method=method,
-                                     copy_engine_min_bytes="128KiB")
-        with pytest.raises(ValidationError, match="sm_kernel_max_ctas"):
-            DirectPeerCopyConfig(copy_method="copy_engine",
-                                 sm_kernel_max_ctas=8)
-        assert DirectPeerCopyConfig(
-            copy_method="sm_kernel",
-            sm_kernel_max_ctas=8).sm_kernel_max_ctas == 8
-        assert DirectPeerCopyConfig(
-            copy_method="copy_engine").sm_kernel_max_ctas == 8
-        # A copy keeps which fields the user set, so validation gives the same result.
-        forced = DirectPeerCopyConfig(copy_method="copy_engine")
-        assert DirectPeerCopyConfig(**forced.model_dump(
-            exclude_unset=True)).copy_method == "copy_engine"
 
         # The C++ transceiver config carries no direct peer copy field.
         pybind_config = CacheTransceiverConfig(backend="NIXL",

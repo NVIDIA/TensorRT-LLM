@@ -8388,7 +8388,7 @@ class DirectPeerCopyConfig(StrictBaseModel):
         "With copy_method 'auto', the smallest average descriptor size, after "
         "merge, that uses the copy engine. An integer byte count or a string "
         "with a binary unit, such as '64KiB' or '1MiB' (KB and KiB both mean "
-        "1024 bytes). Set it only with copy_method 'auto'.")
+        "1024 bytes). The other copy methods ignore it.")
 
     sm_kernel_max_ctas: PositiveInt = Field(
         default=8,
@@ -8398,8 +8398,7 @@ class DirectPeerCopyConfig(StrictBaseModel):
         "Each CTA usually occupies one SM. On GB200/GB300, 8 CTAs write about "
         "400 GB/s and slow a concurrent GEMM by about 3%. More CTAs give more "
         "bandwidth (about 700 GB/s with 32 CTAs) and slow the GEMM more (up "
-        "to about 14% with 32 CTAs). Do not set it with copy_method "
-        "'copy_engine'.")
+        "to about 14% with 32 CTAs). copy_method 'copy_engine' ignores it.")
 
     idle_unmap_timeout_s: NonNegativeFloat = Field(
         default=300.0,
@@ -8415,22 +8414,6 @@ class DirectPeerCopyConfig(StrictBaseModel):
     @classmethod
     def parse_copy_engine_min_bytes(cls, value):
         return _parse_binary_byte_string(value)
-
-    @model_validator(mode='after')
-    def validate_copy_method_options(self) -> 'DirectPeerCopyConfig':
-        if (self.copy_method != "auto"
-                and "copy_engine_min_bytes" in self.model_fields_set):
-            raise ValueError(
-                "direct_peer_copy.copy_engine_min_bytes applies only to "
-                f"copy_method 'auto'; remove it or set copy_method 'auto' "
-                f"(got copy_method {self.copy_method!r}).")
-        if (self.copy_method == "copy_engine"
-                and "sm_kernel_max_ctas" in self.model_fields_set):
-            raise ValueError(
-                "direct_peer_copy.sm_kernel_max_ctas does not apply to "
-                "copy_method 'copy_engine'; remove it or select another "
-                "copy_method.")
-        return self
 
 
 @PybindMirror.mirror_pybind_fields(_CacheTransceiverConfig)
