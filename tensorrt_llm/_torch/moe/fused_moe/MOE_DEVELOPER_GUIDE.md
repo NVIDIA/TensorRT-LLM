@@ -61,8 +61,8 @@ and [MiniMax M3.1 DEP](../../modeling_v2/models/minimax_m3/minimax_m3_1_flash_nv
 schedule their own calls and use the [workspace helpers](../core/mega_moe/workspace.py)
 to select the same launch capacity across ranks. Each layer owns its bucket
 views, but layers in the same EP group share symmetric storage. Closing one
-workspace drops only its views. Worker teardown retires the providers after
-the ranks have stopped using the captured graphs.
+workspace drops only its views. The CuTe DSL providers remain cached in the
+worker process.
 
 The two DeepGEMM cores currently have V1 callers. The
 [FP8 block-scale core](../core/deepgemm_fp8_block_scales.py) computes experts
@@ -366,8 +366,8 @@ Decoder warmup releases the scratch before it captures inference graphs.
 `run_moe_reuses_buffers` limits how long the output is valid. Serializing
 calls does not prevent the next call from overwriting the previous result.
 The external scheduler copies non-final chunk outputs for a backend that
-declares reuse. For multiple chunks, the fused scheduler copies each result
-into its final slice before the next launch. It returns a single chunk directly.
+declares reuse. The fused scheduler retains outputs until `torch.cat` and
+rejects that declaration.
 
 The V1 fused scheduler strips attention-DP padding before splitting. The
 maximum real token count across EP ranks determines the number of chunks, so

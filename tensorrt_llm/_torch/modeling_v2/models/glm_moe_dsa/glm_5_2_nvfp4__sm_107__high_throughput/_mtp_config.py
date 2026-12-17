@@ -130,10 +130,12 @@ def resolve_experts_quant_config(model_config: ModelConfig, layer_idx: int) -> Q
         QuantAlgo.NVFP4_ARC,
     ):
         width = getattr(config, "moe_intermediate_size", None)
-        if not isinstance(width, int) or width <= 0 or width % NVFP4_SF_VEC_SIZE:
+        # The kernel groups four scale vectors across the combined gate and up projections.
+        gate_up_alignment = 4 * NVFP4_SF_VEC_SIZE
+        if not isinstance(width, int) or width <= 0 or (2 * width) % gate_up_alignment:
             raise NoTarget(
-                "GLM high-throughput NVFP4 experts need moe_intermediate_size to be "
-                f"a positive multiple of {NVFP4_SF_VEC_SIZE}, got {width}"
+                "GLM high-throughput NVFP4 experts need a positive moe_intermediate_size "
+                f"with 2 * moe_intermediate_size divisible by {gate_up_alignment}, got {width}"
             )
         return quant
     raise NoTarget(

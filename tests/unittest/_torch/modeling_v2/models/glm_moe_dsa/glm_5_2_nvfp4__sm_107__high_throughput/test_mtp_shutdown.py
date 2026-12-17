@@ -33,7 +33,10 @@ from tensorrt_llm._torch.models import modeling_utils
 from tensorrt_llm._torch.moe.fused_moe import nccl_ep_utils as ep
 from tensorrt_llm._torch.moe.fused_moe.communication import AllGatherReduceScatter, NcclEP
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+from tensorrt_llm._torch.pyexecutor.runtime_hooks import runtime_hooks_of
+from tensorrt_llm.executor import rpc_worker
 from tensorrt_llm.executor import worker as ipc_worker
+from tensorrt_llm.executor.base_worker import BaseWorker
 from tensorrt_llm.mapping import Mapping
 
 pytestmark = pytest.mark.cpu_only
@@ -129,7 +132,6 @@ def _worker(
 @pytest.fixture
 def teardown(monkeypatch: pytest.MonkeyPatch) -> Mock:
     """Record worker-owned cleanup outside the model and executor."""
-    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
     from tensorrt_llm._torch.moe.fused_moe.mega_moe import mega_moe_deepgemm as dg
 
     calls = Mock()
@@ -142,8 +144,7 @@ def teardown(monkeypatch: pytest.MonkeyPatch) -> Mock:
     monkeypatch.setattr(ipc_worker, "capture_worker_process_identity", Mock())
     monkeypatch.setattr(ipc_worker, "get_zmq_wire_mode", lambda: "off")
     monkeypatch.setattr(ipc_worker, "_failed_model_shutdowns", [])
-    monkeypatch.setattr(op, "release_megamoe_symm_providers", calls.providers, raising=False)
-    monkeypatch.setattr(dg, "release_symm_buffer_cache", Mock())
+    monkeypatch.setattr(dg, "release_symm_buffer_cache", calls.release_deepgemm)
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
     monkeypatch.setattr(dist, "destroy_process_group", calls.destroy_pg)
     monkeypatch.setattr(torch.cuda, "empty_cache", calls.empty_cache)
@@ -334,7 +335,7 @@ def test_unsafe_shutdown_retains_the_model(glm: ModuleType, teardown: Mock, fail
         NcclEP(experts.mapping, 8, 512, max_num_tokens=2, top_k=2)
 
 
-@pytest.mark.parametrize("failure", [None, "missing", "provider"])
+@pytest.mark.parametrize("failure", [None, "missing"])
 def test_worker_task_retains_failed_owners_until_exit(
     glm: ModuleType, teardown: Mock, failure: str | None
 ) -> None:
@@ -345,31 +346,20 @@ def test_worker_task_retains_failed_owners_until_exit(
     ctx.destroy.return_value = True
     worker = _subordinate(executor, teardown)
 
-    def release_providers() -> None:
-        ctx.destroy.assert_called_once()
-        if failure == "provider":
-            raise RuntimeError("provider release failed")
-
-    teardown.providers.side_effect = release_providers
     if failure == "missing":
         dist.all_gather.side_effect = None
         dist.all_gather.return_value.wait.return_value = False
         with pytest.raises(TimeoutError, match="transport release timed out"):
             _run_worker(worker)
         assert teardown.mock_calls == []
-    elif failure == "provider":
-        with pytest.raises(RuntimeError, match="provider release failed"):
-            _run_worker(worker)
-        with pytest.raises(RuntimeError, match="Restart the worker"):
-            worker.shutdown()
-        assert teardown.mock_calls == [call.loader.cleanup(), call.providers()]
     else:
         _run_worker(worker)
         worker.shutdown()
+        ctx.destroy.assert_called_once()
         assert experts.comm is None
         assert teardown.mock_calls == [
             call.loader.cleanup(),
-            call.providers(),
+            call.release_deepgemm(),
             call.destroy_pg(),
             call.empty_cache(),
         ]
@@ -398,8 +388,82 @@ def test_worker_exit_preserves_the_original_error(glm: ModuleType, teardown: Moc
 def test_gather_only_draft_needs_no_worker_rendezvous(glm) -> None:
     executor, experts, _ = _worker(glm, 2)
     experts.comm = experts._gather
+    assert runtime_hooks_of(executor.model_engine.model).release_model_resources is None
     executor.shutdown()
     executor.local_cleanup()
     dist.all_gather.assert_not_called()
     experts.destroy()
     assert experts.comm is None
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("failure", [False, True])
+def test_rpc_model_cleanup_on_each_rank(
+    glm: ModuleType, teardown: Mock, monkeypatch: pytest.MonkeyPatch, rank: int, failure: bool
+) -> None:
+    executor, experts, primary = _worker(glm, 2, rank=rank)
+    owner = executor.model_engine
+    # A deferred load does not have a transport until it binds the weights.
+    experts.comm = None
+    assert runtime_hooks_of(owner.model).release_model_resources is None
+    experts.comm = primary
+    executor.requires_model_cleanup = (
+        runtime_hooks_of(owner.model).release_model_resources is not None
+    )
+    ctx = primary._get_context()
+    ctx.destroy.return_value = True
+    executor.worker_started = False
+    executor.shutdown_event = Event()
+    executor.shutdown_event.set()
+    if failure:
+        owner.release_executor_resources.side_effect = TimeoutError("graph release timed out")
+    monkeypatch.setattr(rpc_worker, "mpi_rank", lambda: rank)
+    monkeypatch.setattr(rpc_worker, "mpi_comm", lambda: Mock(Get_size=lambda: 4))
+    monkeypatch.setattr(
+        BaseWorker, "setup_engine", lambda worker: setattr(worker, "engine", executor)
+    )
+
+    def run() -> None:
+        if rank:
+            rpc_worker.RpcWorker.main_task(rpc_addr="unused")
+            return
+        leader = rpc_worker.RpcWorker()
+        assert leader.setup_engine()
+        try:
+            assert leader.drain_requests()
+        finally:
+            assert not leader.shutdown_event.is_set()
+            leader.shutdown()
+            assert leader.shutdown_event.is_set()
+
+    if failure:
+        with pytest.raises(TimeoutError, match="graph release timed out"):
+            run()
+        assert ipc_worker._failed_model_shutdowns == [(executor, owner)]
+        ctx.destroy.assert_not_called()
+        dist.all_gather.assert_not_called()
+    else:
+        run()
+        assert experts.comm is None
+        ctx.destroy.assert_called_once()
+        assert dist.all_gather.call_count == 2
+
+
+def test_rpc_leader_retains_model_if_drain_is_interrupted(
+    glm: ModuleType, teardown: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executor, _, primary = _worker(glm, 2)
+    ctx = primary._get_context()
+    monkeypatch.setattr(rpc_worker, "mpi_rank", lambda: 0)
+
+    def server(leader: rpc_worker.RpcWorker, **kwargs) -> Mock:
+        leader.engine = executor
+        leader._requires_model_cleanup = True
+        return Mock(start=Mock(side_effect=leader.shutdown))
+
+    monkeypatch.setattr(rpc_worker, "RPCServer", server)
+    with pytest.raises(RuntimeError, match="before worker shutdown"):
+        rpc_worker.RpcWorker.main_task(rpc_addr="unused", hmac_key=b"test-key")
+    assert ipc_worker._failed_model_shutdowns == [(executor, executor.model_engine)]
+    dist.all_gather.assert_not_called()
+    ctx.destroy.assert_not_called()

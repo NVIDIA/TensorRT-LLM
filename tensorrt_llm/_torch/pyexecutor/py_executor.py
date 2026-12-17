@@ -1114,7 +1114,8 @@ class PyExecutor:
     shutdown_all_ranks = True
     # Defaults for executors built without __init__ (test stubs); __init__ sets
     # the real values.
-    _received_shutdown_request = False
+    requires_model_cleanup = False
+    _draining_for_model_cleanup = False
     _packed_sync_enabled = False
     _stage_timing = False
     # Set on a rank that reports completions while requests its first-token
@@ -1273,6 +1274,7 @@ class PyExecutor:
             self._num_embeddings = None
 
         hooks = runtime_hooks_of(model_engine.model)
+        self.requires_model_cleanup = hooks.release_model_resources is not None
         self._execution_stream_loop_armed = hooks.loop_on_execution_stream
         self._executor_events = hooks.executor_events
         self._enable_adp_dummy_fixes = enable_adp_dummy_fixes
@@ -1934,7 +1936,7 @@ class PyExecutor:
 
         self.is_shutdown = False
         self._shutdown_requested = False
-        self._received_shutdown_request = False
+        self._draining_for_model_cleanup = False
         # Set at the executor loops' normal-exit `break` sites, and ONLY
         # there. It answers exactly one question for _event_loop_wrapper:
         # "did event_loop() reach its own termination?" -- which decides
@@ -4691,12 +4693,9 @@ class PyExecutor:
             not self._has_pending_context_retirement()
 
     def _should_stop_scheduling(self) -> bool:
-        """Keep idle attention DP ranks participating until the last batch drains."""
+        """Do not start collective model cleanup while a peer still needs a forward."""
         ready = self.should_stop_processing
-        # Only the broadcast sentinel guarantees all peers reach this vote.
-        # A local error can also set is_shutdown.
-        if not (self._received_shutdown_request and self.enable_attention_dp
-                and self.dist.pp_size == 1 and self.dist.world_size > 1):
+        if not (self._draining_for_model_cleanup and self.enable_attention_dp):
             return ready
         # Overlap scheduling still owes the previous batch a sampler update.
         ready = ready and self.previous_batch is None
@@ -12468,7 +12467,8 @@ class PyExecutor:
                 finished_prefix_load_ids.extend(
                     req_item.finished_prefix_load_ids)
             elif req_item.is_shutdown_request:
-                self._received_shutdown_request = True
+                # Only the common sentinel, not a rank-local error, permits a vote.
+                self._draining_for_model_cleanup = self.requires_model_cleanup
                 # Response waiters wait for a response or for shutdown, and an
                 # empty response batch does not wake them, so wake them here.
                 mark_shutdown(self, getattr(self, "_response_channel", None))

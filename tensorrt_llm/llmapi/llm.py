@@ -2399,8 +2399,8 @@ class BaseLLM:
             try:
                 self._executor.shutdown()
             except BaseException:
-                # A failed RPC worker or buffer release invalidates the
-                # pool. A retryable collective failure keeps it live.
+                # A failed model teardown invalidates the pool. A retryable
+                # load-balancer cleanup keeps it live.
                 session = getattr(self, "mpi_session", None)
                 if (getattr(self, "_owns_mpi_session", True)
                         and getattr(session, "_pool_dead", False) is True):

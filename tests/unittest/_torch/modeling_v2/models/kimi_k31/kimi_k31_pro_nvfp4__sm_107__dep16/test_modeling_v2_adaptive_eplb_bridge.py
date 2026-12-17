@@ -867,7 +867,6 @@ def test_rubin_megamoe_prime_warms_both_variants_and_precompiles_routing(monkeyp
         "Sequence": typing.Sequence,
         "time": __import__("time"),
         "torch": torch,
-        "weakref": weakref,
         "logger": _Logger(),
         "TOPK_DTYPE": torch.int32,
         "_launch": lambda ws, b, act, sf, ids, w, ex, n, ak=None: launches.append(
@@ -962,13 +961,6 @@ def test_rubin_megamoe_prime_warms_both_variants_and_precompiles_routing(monkeyp
         for cap, _, _, ak in launches
     ]
     assert got == [(128, None), (128, (0, False)), (512, None), (512, (0, False))]
-
-    # All three variant sets belong to one live storage, not its reusable address.
-    assert len(ns["_PRIMED"]) == 1
-    del ws, buckets, cuda_buckets
-    shared = None
-    gc.collect()
-    assert not ns["_PRIMED"]
 
 
 # ---- the target reaches the balancer and its own kernels, not the engine's MoE backends -----------------------------

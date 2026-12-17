@@ -173,7 +173,10 @@ def _run_rank(world):
     layer, weights = _layer(rank, world)
     graph = prefill_graph = None
     try:
-        layer.bind(weights)
+        # A pooled worker may already own providers for a different process group.
+        # Keep only this layer's references once the workspace has been bound.
+        with patch.object(megamoe_op, "_MEGAMOE_SYMM_PROVIDER_CACHE", {}):
+            layer.bind(weights)
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         with (
@@ -261,7 +264,6 @@ def _run_rank(world):
             layer.workspace.close()
             layer.workspace = None
         if owns_group and torch.distributed.is_initialized():
-            megamoe_op.release_megamoe_symm_providers()
             torch.distributed.destroy_process_group()
 
     # Wait until every collective has finished before checking any rank.

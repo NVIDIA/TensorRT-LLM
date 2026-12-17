@@ -41,7 +41,6 @@ def test_proxy_registers_result_before_immediate_response(send_fails: bool) -> N
         send_fails: Whether the RPC send fails instead of returning an error reply.
     """
     proxy = object.__new__(GenerationExecutorRpcProxy)
-    proxy.doing_shutdown = False
     proxy._results = {}
     proxy.rpc_client = MagicMock()
     proxy._get_next_client_id = MagicMock(return_value=17)

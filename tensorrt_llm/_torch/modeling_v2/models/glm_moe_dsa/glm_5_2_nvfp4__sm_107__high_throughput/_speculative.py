@@ -10,6 +10,7 @@ from tensorrt_llm._torch.attention.backends import AttentionMetadata
 from tensorrt_llm._torch.model_config import ModelConfig, TConfig
 from tensorrt_llm._torch.models.checkpoints.base_weight_mapper import BaseWeightMapper
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM, TModel
+from tensorrt_llm._torch.moe.fused_moe.communication import NcclEP
 from tensorrt_llm._torch.pyexecutor.guided_decoder import CapturableGuidedDecoder
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.speculative import SpecMetadata, should_use_separate_draft_kv_cache
@@ -36,7 +37,20 @@ class Glm52SpecDecOneEngineForCausalLM(
     """Run the high-throughput target and its checkpoint MTP layer in one engine."""
 
     spec_decode_fast_paths = False
-    runtime_hooks: RuntimeHooks | None = None
+
+    @property
+    def runtime_hooks(self) -> RuntimeHooks | None:
+        # Deferred weight creation selects the transport after construction.
+        if self.draft_model is None:
+            return None
+        mlp = self.draft_model.mtp_layers[0].mlp
+        if (
+            isinstance(mlp, Glm52MoE)
+            and isinstance(mlp.experts, Glm52CutlassBf16Experts)
+            and isinstance(mlp.experts.comm, NcclEP)
+        ):
+            return RuntimeHooks(release_model_resources=mlp.experts.shutdown)
+        return None
 
     @classmethod
     def supports_spec_decode_fast_paths(cls, model_config: ModelConfig) -> bool:
@@ -65,9 +79,6 @@ class Glm52SpecDecOneEngineForCausalLM(
                 )
             self.use_separate_draft_kv_cache = should_use_separate_draft_kv_cache(self.spec_config)
             self.draft_model = Glm52MTPForCausalLM(model_config, self.lm_head, self.model)
-            mlp = self.draft_model.mtp_layers[0].mlp
-            if isinstance(mlp, Glm52MoE) and isinstance(mlp.experts, Glm52CutlassBf16Experts):
-                self.runtime_hooks = RuntimeHooks(release_model_resources=mlp.experts.shutdown)
             self.epilogue.append(self.draft_model)
             self.spec_worker = RubinMTPEagleWorker(
                 self.spec_config,

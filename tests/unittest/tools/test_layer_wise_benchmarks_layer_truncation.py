@@ -60,26 +60,35 @@ def test_cuts_per_layer_lists_inside_dicts_and_restores():
     assert cfg.sparse_attention_config["sparse_attention_freq"] == [1, 0, 1, 0]
 
 
-def test_renumber_layer_patterns():
+def test_renumber_layer_patterns() -> None:
     patterns = [
         "lm_head",
         "model.layers.78*",
         "model.layers.2.mlp.gate",
         "*layers.79.eh_proj",
-        "model.layers.4.mlp.experts",
-        r"re:model\.layers\.78\.mlp\.experts",
         "mtp.layers.0.mlp.experts",
-        "vision_tower.encoder.layers.4.mlp",
+        r"re:vision_tower\.encoder\.layers\.78\.mlp",
     ]
     assert lt.renumber_layer_patterns(patterns, 4, 78) == [
         "lm_head",
         "model.layers.4*",
         "model.layers.2.mlp.gate",
         "*layers.5.eh_proj",
-        r"re:model\.layers\.4\.mlp\.experts",
         "mtp.layers.0.mlp.experts",
-        "vision_tower.encoder.layers.4.mlp",
+        r"re:vision_tower\.encoder\.layers\.78\.mlp",
     ]
+
+
+def test_mtp_does_not_inherit_decoder_exclusions() -> None:
+    patterns = [
+        "model.layers.4.mlp.experts",
+        "model.layers.4*",
+        r"re:^model\.layers\.4\.mlp\.gate$",
+        r"re:model\.layers\.78\.mlp\.experts",
+    ]
+    assert lt.renumber_layer_patterns(patterns, 4, 78) == [r"re:model\.layers\.4\.mlp\.experts"]
+    # The same glob matches layer 7 and the original MTP layer 78.
+    assert lt.renumber_layer_patterns(["model.layers.7*"], 7, 78) == ["model.layers.7*"]
 
 
 def test_smaller_model_untouched():

@@ -2442,12 +2442,18 @@ def _m31_route(monkeypatch):
     import types
 
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import routing
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
 
     for directory, name in _M31_TARGETS.values():
         stub = types.ModuleType(f"{_M3_TARGETS}.{directory}.modeling")
         setattr(stub, name, type(name, (), {"__module__": stub.__name__}))
         monkeypatch.setitem(sys.modules, stub.__name__, stub)
     monkeypatch.setattr(routing, "_quant_algo", lambda _config: QuantAlgo.MXFP8)
+    monkeypatch.setattr(op, "IS_MEGAMOE_OP_AVAILABLE", True)
+    monkeypatch.delenv("ENABLE_PERFECT_ROUTER", raising=False)
+    monkeypatch.delenv("MEGAMOE_COMBINE_FORMAT", raising=False)
+    monkeypatch.delenv("MEGAMOE_TACTIC_AUTOTUNE", raising=False)
+    monkeypatch.delenv("MEGAMOE_UGPU_LAYOUT", raising=False)
     monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
     monkeypatch.delenv("TRTLLM_M3_KV_POOL_ZERO_INIT", raising=False)
     return routing
@@ -2464,8 +2470,9 @@ def _m31_model_config(topology="tp2", spec_config=None, layout=None, kv_checkpoi
             for idx in range(text_config["num_hidden_layers"])
         }
 
-    return SimpleNamespace(
-        pretrained_config=SimpleNamespace(
+    return ModelConfig(
+        pretrained_config=PretrainedConfig(
+            architectures=["MiniMaxM3SparseForConditionalGeneration"],
             text_config=text_config,
             quantization_config=_M31_QUANTIZATION,
         ),
@@ -2493,6 +2500,46 @@ def test_minimax_m3_1_dep_rejects_unsupported_launches(
     monkeypatch.setenv(name, value)
     with pytest.raises(NoTarget, match=reason):
         _m31_route.route(_m31_model_config("dep"), _m3_llm_args("auto", "nvfp4"), (10, 7))
+
+
+@pytest.mark.parametrize("combine", ["bf16", "32e4m3xe8m0", "16e2m1xbf16"])
+def test_minimax_m3_1_dep_accepts_megamoe_combine_formats(
+    _m31_route: ModuleType, monkeypatch: pytest.MonkeyPatch, combine: str
+) -> None:
+    monkeypatch.setenv("MEGAMOE_COMBINE_FORMAT", combine)
+    target = _m31_route.route(_m31_model_config("dep"), _m3_llm_args("auto", "nvfp4"), (10, 7))
+    assert target.__name__ == _M31_TARGETS["dep"][1]
+
+
+@pytest.mark.usefixtures("_on_sm107")
+@pytest.mark.parametrize(
+    "available, combine, reason",
+    [
+        (False, "bf16", "MegaMoE CuTe DSL is unavailable: missing dependency"),
+        (True, "32e5m2xe8m0", "Unsupported MEGAMOE_COMBINE_FORMAT='32e5m2xe8m0'"),
+    ],
+)
+def test_minimax_m3_1_dep_declines_unusable_megamoe_before_loading(
+    _m31_route: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    available: bool,
+    combine: str,
+    reason: str,
+) -> None:
+    from tensorrt_llm._torch.models.modeling_minimaxm3 import MiniMaxM3VLForConditionalGeneration
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    if not available:
+        monkeypatch.setattr(op, "IS_MEGAMOE_OP_AVAILABLE", False)
+        monkeypatch.setattr(op, "MEGAMOE_OP_UNAVAILABLE_REASON", "missing dependency")
+    monkeypatch.setenv("MEGAMOE_COMBINE_FORMAT", combine)
+    config = _m31_model_config("dep")
+    assert modeling_v2_resolve(config, _m3_llm_args("auto", "nvfp4")) is None
+    assert AutoModelForCausalLM._resolve_class(config) is MiniMaxM3VLForConditionalGeneration
+    with pytest.raises(ValueError, match=reason):
+        modeling_v2_resolve(config, _m3_llm_args("require", "nvfp4"))
+    other = _m31_route.route(_m31_model_config("dep2ctx"), _m3_llm_args("auto", "nvfp4"), (10, 7))
+    assert other.__name__ == _M31_TARGETS["dep2ctx"][1]
 
 
 @pytest.mark.parametrize(

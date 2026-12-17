@@ -786,7 +786,7 @@ class GenerationExecutorProxy(GenerationExecutor):
     def _set_fatal_error(self,
                          error: BaseException,
                          *,
-                         retire_session: bool = True) -> None:
+                         workers_returned: bool = False) -> None:
         """Record the fatal error, then unblock every pending request.
 
         Extends the base behavior so that the instant a worker death is
@@ -795,12 +795,12 @@ class GenerationExecutorProxy(GenerationExecutor):
         blocking forever on a response queue whose producer is gone.
         """
         super()._set_fatal_error(error)
-        self._mark_engine_dead(error, retire_session=retire_session)
+        self._mark_engine_dead(error, workers_returned=workers_returned)
 
     def _mark_engine_dead(self,
                           error: Optional[BaseException] = None,
                           *,
-                          retire_session: bool = True) -> None:
+                          workers_returned: bool = False) -> None:
         """Set the sticky flag and push EngineDeadError onto pending results."""
         with self._get_admission_lock():
             if self._engine_dead:
@@ -824,14 +824,15 @@ class GenerationExecutorProxy(GenerationExecutor):
         # Release the session's exit joins here, not at teardown: interpreter
         # exit joins non-daemon threads before any teardown code runs, so a
         # wedged pool manager thread must be deregistered while user code is
-        # still alive. Only a failed worker world precludes a new engine.
+        # still alive. A reported startup rejection with every worker back
+        # leaves the borrowed pool and its owner's blocking join intact.
         session = getattr(self, "mpi_session", None)
-        release = getattr(session, "release_exit_joins", None)
-        if retire_session:
-            release = getattr(session, "retire", release)
-        if release is not None:
+        if not workers_returned and session is not None:
             try:
-                release()
+                if getattr(self, "_requires_model_cleanup", False):
+                    session.retire()
+                else:
+                    session.release_exit_joins()
             except Exception as e:  # noqa: BLE001 - best-effort cleanup
                 logger.debug(
                     f"MPI session exit-join release failed (ignored): {e!r}")
@@ -1671,7 +1672,7 @@ class GenerationExecutorProxy(GenerationExecutor):
         finally:
             returned = (reported and not self._owns_mpi_session
                         and self._startup_workers_returned())
-            self._set_fatal_error(root_cause, retire_session=not returned)
+            self._set_fatal_error(root_cause, workers_returned=returned)
             if not self.doing_shutdown:
                 self.pre_shutdown()
         raise error from cause
@@ -1789,6 +1790,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                                           reported=True)
             if len(status) >= 4 and isinstance(status[3], str) and status[3]:
                 self._worker_response_shm_token = status[3]
+            self._requires_model_cleanup = len(
+                status) >= 5 and status[4] is True
 
         # Register the fast-death callback only after the world reported
         # ready: on an already-completed future, add_done_callback() runs the
@@ -2132,7 +2135,8 @@ class GenerationExecutorProxy(GenerationExecutor):
             except BaseException as error:
                 # wait() can return before the done callback runs. A failed
                 # cleanup must retire a shared pool before its owner resumes.
-                if not self._engine_dead:
+                if getattr(self, "_requires_model_cleanup",
+                           False) and not self._engine_dead:
                     worker_error = error
                     self._set_fatal_error(error)
 

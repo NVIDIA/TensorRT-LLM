@@ -386,7 +386,7 @@ def test_glm52_high_throughput_mixed_precision_bf16_mtp(_high_throughput_target)
 
 @pytest.mark.parametrize(
     "layers, draft",
-    [(3, None), (3, "bf16"), (3, "nvfp4"), (4, None), (4, "bf16"), (78, "bf16")],
+    [(3, None), (3, "bf16"), (3, "nvfp4"), (4, None), (4, "bf16"), (4, "nvfp4"), (78, "bf16")],
 )
 def test_glm52_high_throughput_benchmark_prefix(
     _high_throughput_target: None,
@@ -411,6 +411,9 @@ def test_glm52_high_throughput_benchmark_prefix(
         monkeypatch.setenv("MEGAMOE_COMBINE_FORMAT", "16e2m1xbf16")
         if draft is None:
             pretrained.moe_intermediate_size = 2049
+        elif draft == "bf16":
+            # Only CUTLASS runs experts here. It does not need NVFP4 gate/up alignment.
+            pretrained.moe_intermediate_size = 2064
     pretrained.index_head_dim = 128
     pretrained.index_topk = 2048
     monkeypatch.setattr(model_config_module, "load_pretrained_config", lambda *a, **kw: pretrained)
@@ -426,7 +429,8 @@ def test_glm52_high_throughput_benchmark_prefix(
             "quant_algo": "MIXED_PRECISION",
             "exclude_modules": [f"model.layers.{layers}.mlp.experts"],
             "quantized_layers": {
-                "model.layers.78.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16},
+                f"model.layers.{i}.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16}
+                for i in (*range(3, layers), 78)
             },
         }
     else:
@@ -450,7 +454,7 @@ def test_glm52_high_throughput_benchmark_prefix(
             moe_backend="MEGAMOE_CUTEDSL",
             spec_config=spec,
         )
-        if draft == "nvfp4":
+        if layers == 3 and draft == "nvfp4":
             # Only the draft builds a MegaMoE workspace.
             with pytest.raises(ValueError, match="MEGAMOE_COMBINE_FORMAT=bf16"):
                 modeling_v2_resolve(config, args)
@@ -497,7 +501,7 @@ def test_glm52_high_throughput_declines_unsupported_experts(
         modeling_v2_resolve(config, _llm_args("require", **kwargs))
 
 
-@pytest.mark.parametrize("width", [0, 2049])
+@pytest.mark.parametrize("width", [0, 2049, 2064])
 def test_glm52_high_throughput_declines_invalid_nvfp4_width(
     _high_throughput_target: None, width: int
 ) -> None:
@@ -505,8 +509,18 @@ def test_glm52_high_throughput_declines_invalid_nvfp4_width(
     config.pretrained_config.moe_intermediate_size = width
     kwargs = dict(kv_cache_config=KvCacheConfig(dtype="nvfp4"))
     assert modeling_v2_resolve(config, _llm_args("auto", **kwargs)) is None
-    with pytest.raises(ValueError, match=rf"moe_intermediate_size .*multiple of 16, got {width}"):
+    with pytest.raises(
+        ValueError, match=rf"2 \* moe_intermediate_size divisible by 64, got {width}"
+    ):
         modeling_v2_resolve(config, _llm_args("require", **kwargs))
+
+
+def test_glm52_high_throughput_accepts_aligned_gate_up(_high_throughput_target: None) -> None:
+    config = _high_throughput_config(world_size=4)
+    # Only the combined gate and up width must be divisible by 64.
+    config.pretrained_config.moe_intermediate_size = 2080
+    args = _llm_args("require", kv_cache_config=KvCacheConfig(dtype="nvfp4"))
+    assert _qualified(modeling_v2_resolve(config, args)) == _GLM52_HIGH_THROUGHPUT_TARGET
 
 
 def test_glm52_high_throughput_declines_routed_lora(_high_throughput_target):

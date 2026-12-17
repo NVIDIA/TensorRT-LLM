@@ -51,6 +51,8 @@ from tensorrt_llm.quantization import QuantMode
 
 from .base import Communication
 
+_NCCL_RUNTIME_ERRORS = (RuntimeError, OSError)
+
 
 class _ReleaseState(NamedTuple):
     has_handle: bool
@@ -558,23 +560,23 @@ class NcclEP(Communication):
         strategies with the same EP membership and CUDA device. Return False
         if a native release failed.
         """
-        complete = True
-        if self._handle is not None:
-            try:
-                self._handle.destroy()
-            except Exception as e:
-                # Keep entering the group's native collectives if the local handle fails.
-                complete = False
-                logger.warning(f"Handle.destroy error during destroy: {e}")
-            self._handle = None
-
         from tensorrt_llm._torch.moe.fused_moe.nccl_ep_utils import (
             release_nccl_ep_context,
             release_pending_nccl_ep_comm,
         )
 
-        context_released = release_nccl_ep_context(self._ctx)
-        self._ctx = None
-        pending_released = release_pending_nccl_ep_comm(self._comm_key)
-        self._dispatch_state = {}
+        complete = True
+        try:
+            if self._handle is not None:
+                self._handle.destroy()
+        except _NCCL_RUNTIME_ERRORS as e:
+            complete = False
+            logger.warning(f"Handle.destroy error during destroy: {e}")
+        finally:
+            # Peers still enter the native collectives if a local handle fails.
+            self._handle = None
+            context_released = release_nccl_ep_context(self._ctx)
+            self._ctx = None
+            pending_released = release_pending_nccl_ep_comm(self._comm_key)
+            self._dispatch_state = {}
         return complete and context_released and pending_released

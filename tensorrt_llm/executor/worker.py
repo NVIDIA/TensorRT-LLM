@@ -66,17 +66,19 @@ __all__ = [
 # touches the PyTorch model zoo should not pay for it.
 _MODELING_UTILS_MODULE = "tensorrt_llm._torch.models.modeling_utils"
 
+# Probed (not imported) in shutdown() so a non-MegaMoE run does not pull in
+# the MoE stack just to release an empty cache. Must stay in sync with the
+# real module path -- a mismatch silently degrades the release to a no-op.
+_MEGA_MOE_DEEPGEMM_MODULE = (
+    "tensorrt_llm._torch.moe.fused_moe.mega_moe.mega_moe_deepgemm")
+_MEGA_MOE_CUTEDSL_MODULE = (
+    "tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op")
+_PY_EXECUTOR_MODULE = "tensorrt_llm._torch.pyexecutor.py_executor"
+
 # Serializes the lazy check-then-start of ManagedThread in start_thread().
 # Kept module-level because unit tests bind start_thread() onto lightweight
 # worker stubs without running GenerationExecutorWorker.__init__.
 _START_THREAD_LOCK = threading.Lock()
-
-_MEGAMOE_SYMM_BUFFERS = (
-    ("tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op",
-     "_MEGAMOE_SYMM_PROVIDER_CACHE", "release_megamoe_symm_providers"),
-    ("tensorrt_llm._torch.moe.fused_moe.mega_moe.mega_moe_deepgemm",
-     "_MEGA_MOE_SYMM_BUFFER_CACHE", "release_symm_buffer_cache"),
-)
 
 # A failed MPI task drops its worker. Keep the model and executor alive until
 # process exit because a missing peer can still access their shared storage.
@@ -105,9 +107,8 @@ def _guard_model_shutdown(
     yield None
 
 
-def _shutdown_megamoe_engine(
-        engine: "PyExecutor",
-        release_model: Callable[[bool], None] | None) -> None:
+def _shutdown_model_engine(engine: "PyExecutor",
+                           release_model: Callable[[bool], None]) -> None:
     """Only a clean loop exit and graph release allow model teardown."""
     try:
         engine.shutdown()
@@ -115,32 +116,16 @@ def _shutdown_megamoe_engine(
         if error is not None:
             raise error
         if not engine._closed or not engine._event_loop_completed:
-            raise RuntimeError("MegaMoE engine did not quiesce")
+            raise RuntimeError("Model engine did not quiesce")
     except BaseException:
-        if release_model is not None:
-            # Reject transport reuse without entering a collective or masking
-            # the original failure.
-            try:
-                release_model(False)
-            except Exception as failure:
-                logger.error(f"Unsafe model shutdown: {failure}")
+        # Reject transport reuse without entering a collective or masking
+        # the original failure.
+        try:
+            release_model(False)
+        except Exception as failure:
+            logger.error(f"Unsafe model shutdown: {failure}")
         raise
     engine.local_cleanup()
-
-
-def _has_megamoe_symm_buffers() -> bool:
-    """Probe without importing optional backends into an unrelated worker."""
-    return any(
-        getattr(sys.modules.get(module_name), cache, None)
-        for module_name, cache, _ in _MEGAMOE_SYMM_BUFFERS)
-
-
-def _release_megamoe_symm_buffers() -> None:
-    """Release symmetric buffers once every worker has stopped using them."""
-    for module_name, _, hook_name in _MEGAMOE_SYMM_BUFFERS:
-        release = getattr(sys.modules.get(module_name), hook_name, None)
-        if release is not None:
-            release()
 
 
 class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
@@ -321,11 +306,24 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
             # MegaMoE's NVLink symmetric-memory activation workspaces are
             # rendezvoused over the EP group, so they must go before the
             # destroy_process_group() below.
+            mega_moe = sys.modules.get(_MEGA_MOE_DEEPGEMM_MODULE)
             symm_release_error = None
-            try:
-                _release_megamoe_symm_buffers()
-            except BaseException as error:
-                symm_release_error = error
+            if mega_moe is not None:
+                try:
+                    mega_moe.release_symm_buffer_cache()
+                except BaseException as error:
+                    symm_release_error = error
+            cutedsl_megamoe = sys.modules.get(_MEGA_MOE_CUTEDSL_MODULE)
+            if (cutedsl_megamoe is not None
+                    and cutedsl_megamoe.IS_MEGAMOE_OP_AVAILABLE):
+                try:
+                    py_executor_mod = sys.modules.get(_PY_EXECUTOR_MODULE)
+                    if not (py_executor_mod is not None
+                            and py_executor_mod.has_live_py_executors()):
+                        cutedsl_megamoe.release_megamoe_caches()
+                except BaseException as error:
+                    if symm_release_error is None:
+                        symm_release_error = error
             # No rank may destroy its process group while a peer still needs that
             # group to retry symmetric-buffer destruction.
             symm_release_failures = mpi_comm().allgather(
@@ -404,7 +402,7 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
                 thread.join()
 
             if release_model is not None:
-                _shutdown_megamoe_engine(self.engine, release_model)
+                _shutdown_model_engine(self.engine, release_model)
             else:
                 self.engine.shutdown()
                 if getattr(self.engine, "local_cleanup", None) is not None:
@@ -416,16 +414,6 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
                     and self.checkpoint_loader is not None):
                 self.checkpoint_loader.cleanup()
                 self.checkpoint_loader = None
-
-        # A model that coordinates transport release also needs its provider
-        # release to succeed. Other models retain best-effort teardown.
-        try:
-            _release_megamoe_symm_buffers()
-        except Exception as e:
-            if release_model is not None:
-                raise
-            logger.error(
-                f"Failed to release MegaMoE symm buffers on shutdown: {e}")
 
     def _shutdown_rank_local(self) -> None:
         """Stop the worker without a collective load balancer."""
@@ -443,6 +431,32 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
         # Drop all local owners before collecting engine cycles below.
         del release_model
         self.engine = None
+
+        # MegaMoE's NVLink symmetric-memory activation workspaces are
+        # rendezvoused over the EP group, so they must go before the
+        # destroy_process_group() below. Never let a failure here escape:
+        # doing_shutdown is already set, so a retry would no-op, and skipping
+        # the teardown below would leave NCCL communicators alive -- turning a
+        # MegaMoE-only failure into a worker teardown hang.
+        mega_moe = sys.modules.get(_MEGA_MOE_DEEPGEMM_MODULE)
+        if mega_moe is not None:
+            try:
+                mega_moe.release_symm_buffer_cache()
+            except Exception as e:
+                logger.error(
+                    f"Failed to release MegaMoE symm buffers on shutdown: {e}")
+        cutedsl_megamoe = sys.modules.get(_MEGA_MOE_CUTEDSL_MODULE)
+        if (cutedsl_megamoe is not None
+                and cutedsl_megamoe.IS_MEGAMOE_OP_AVAILABLE):
+            try:
+                py_executor_mod = sys.modules.get(_PY_EXECUTOR_MODULE)
+                if not (py_executor_mod is not None
+                        and py_executor_mod.has_live_py_executors()):
+                    cutedsl_megamoe.release_megamoe_caches()
+            except Exception as e:
+                logger.error(
+                    f"Failed to release CuteDSL MegaMoE caches on shutdown: {e}"
+                )
 
         # Destroy torch distributed process groups so that NCCL communicators
         # are torn down cleanly before MPI session shutdown and process exit.
@@ -962,23 +976,16 @@ def worker_main(
         # Classify here: the cause chain and traceback are lost once the
         # exception is pickled to the proxy.
         info = _classify_and_log_startup_error(e)
-        if is_leader:
-            error_msg = (e, traceback.format_exc(), info)
-            if not worker_init_status_queue.notify_with_retry(error_msg):
-                logger.error("Failed to deliver error message to proxy")
-        # A constructor can fail after symmetric allocation but before it
-        # returns a worker that can quiesce the group. Report the original
-        # error above, but do not signal ordinary task completion in that case.
-        if _has_megamoe_symm_buffers():
-            raise RuntimeError(
-                f"Unreleased MegaMoE buffers after rank {mpi_rank()} "
-                f"startup failure: {info.summary}") from e
         if not is_leader:
             # Only the leader has a status queue. The proxy sees a non-leader's
             # failure through the rank's MPI future, or through the launcher,
             # which forwards only the type and message of a raised exception.
             raise wrap_worker_startup_error("Executor worker returned error",
                                             info) from None
+        # Send error message with confirmation
+        error_msg = (e, traceback.format_exc(), info)
+        if not worker_init_status_queue.notify_with_retry(error_msg):
+            logger.error("Failed to deliver error message to proxy")
         return
 
     # The leader sends responses straight to the proxy unless it post-processes
@@ -1040,7 +1047,12 @@ def worker_main(
                         control_server.start()
 
                     # Send ready signal with confirmation
-                    if response_shm_token is not None:
+                    if getattr(worker.engine, "requires_model_cleanup",
+                               False) is True:
+                        ready_msg = (ready_signal, None,
+                                     worker_process_identities,
+                                     response_shm_token, True)
+                    elif response_shm_token is not None:
                         ready_msg = (ready_signal, None,
                                      worker_process_identities,
                                      response_shm_token)

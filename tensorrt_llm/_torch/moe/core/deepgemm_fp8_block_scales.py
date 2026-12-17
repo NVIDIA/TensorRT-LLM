@@ -330,7 +330,6 @@ def triton_fused_gather_finalize(
     experts_per_token: int,
     num_experts_per_node: int,
     ep_rank: int,
-    output_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """Fused gather + finalize: reads h3 directly, applies routing weights,
     and accumulates to output, eliminating the intermediate permuted_data buffer.
@@ -348,7 +347,6 @@ def triton_fused_gather_finalize(
         experts_per_token: Top-K value
         num_experts_per_node: Number of experts on this EP rank
         ep_rank: Expert parallelism rank
-        output_dtype: Result dtype. Defaults to the dtype of the expert outputs.
 
     Returns:
         output: [num_rows, unpadded_hidden_size]
@@ -359,7 +357,7 @@ def triton_fused_gather_finalize(
 
     output = torch.empty(
         (num_rows, unpadded_hidden_size),
-        dtype=output_dtype or h3.dtype,
+        dtype=h3.dtype,
         device=h3.device,
     )
 
@@ -524,18 +522,14 @@ def run_deepgemm_fp8_block_scales_moe(
     cluster_rank: int,
     unpadded_hidden_size: int,
     swiglu_limit: float | None = None,
-    output_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """Permute [T,H] activations, execute both expert GEMMs, then weight and reduce.
 
     The int32 global slot IDs and FP32 combine weights both have shape [T,top_k].
     The GEMMs share the caller's scratch and use the per-expert row counts from
-    this permutation. The resulting [T,unpadded_hidden_size] tensor owns its storage
-    and uses output_dtype, defaulting to x.dtype independently of the BF16 scratch.
+    this permutation. The gather returns a BF16 tensor of shape [T,unpadded_hidden_size].
+    An empty permutation returns zeros with the shape and dtype of x.
     """
-    output_dtype = output_dtype or x.dtype
-    if x.shape[0] == 0:
-        return x.new_empty((0, unpadded_hidden_size), dtype=output_dtype)
     local_num_experts, hidden_size, intermediate_size = weights.fc2_weight.shape
 
     # Compute row maps only. The fused expand/quant kernel reads the original x.
@@ -568,14 +562,14 @@ def run_deepgemm_fp8_block_scales_moe(
 
     num_permuted_tokens = permuted_row_to_unpermuted_row_tensor.shape[0]
     if num_permuted_tokens == 0:
-        return x.new_zeros((x.shape[0], unpadded_hidden_size), dtype=output_dtype)
+        return torch.zeros_like(x)
 
     # Preprocess after permute
     masked_m, token_to_expert_map = preprocess_after_permute(
         expert_first_token_offset_tensor, num_permuted_tokens
     )
 
-    expected_m = fp8_utils.ceil_div(num_permuted_tokens, local_num_experts)
+    expected_m = fp8_utils.ceil_div(topk_slot_ids.numel(), local_num_experts)
 
     # Padding and quantization
     m_max = fp8_utils.align(x.shape[0], 128)
@@ -661,5 +655,4 @@ def run_deepgemm_fp8_block_scales_moe(
         experts_per_token=topk_slot_ids.shape[-1],
         num_experts_per_node=local_num_experts,
         ep_rank=ep_rank,
-        output_dtype=output_dtype,
     )

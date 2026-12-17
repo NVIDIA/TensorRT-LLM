@@ -64,6 +64,7 @@ from ..ops.moe.megamoe_local.route_quant import (
     _flashinfer_nvfp4_quantizer,
     route_quant,
 )
+from ..routing import m31_dep_combine_format
 from . import se_side
 from .weights import ExpertWeights
 
@@ -154,7 +155,7 @@ class DepMoE(SharedExpertPlanMixin, nn.Module):
             gate_up_clamp=float(getattr(cfg, "swiglu_limit", 7.0)),
             swiglu_alpha=float(getattr(cfg, "swiglu_alpha", 1.702)),
             swiglu_beta=1.0,
-            combine_format=os.environ.get("MEGAMOE_COMBINE_FORMAT", "bf16"),
+            combine_format=m31_dep_combine_format(),
         )
         self.factor = float(getattr(cfg, "routed_scaling_factor", 1.0))
         self.moe_max_num_tokens = min(model_config.max_num_tokens, model_config.moe_max_num_tokens)

@@ -265,10 +265,21 @@ def check_m31_dep_deployment(mapping: Mapping, moe_backend: str) -> None:
         raise NoTarget("MiniMax DEP requires " + "; ".join(missing))
 
 
+def m31_dep_combine_format() -> str:
+    """Use the same MegaMoE wire format for routing and workspace construction."""
+    from tensorrt_llm._torch.moe.core.mega_moe.workspace import SUPPORTED_COMBINE_FORMATS
+
+    combine = os.environ.get("MEGAMOE_COMBINE_FORMAT", "bf16")
+    if combine not in SUPPORTED_COMBINE_FORMATS:
+        raise NoTarget(f"Unsupported MEGAMOE_COMBINE_FORMAT={combine!r}")
+    return combine
+
+
 def _check_m31_dep(model_config: ModelConfig, text_config: Any, llm_args: TorchLlmArgs) -> None:
     """Only select the fixed DEP kernels when every routed layer has the supported recipe."""
     from tensorrt_llm._torch.models.modeling_utils import moe_experts_quant_config
     from tensorrt_llm._torch.moe.core.mega_moe.workspace import SymmWorkspace
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
     from tensorrt_llm._torch.peft.lora.validation import has_moe_lora_targets
 
     check_m31_dep_deployment(model_config.mapping, model_config.moe_backend)
@@ -287,6 +298,10 @@ def _check_m31_dep(model_config: ModelConfig, text_config: Any, llm_args: TorchL
         raise NoTarget("MiniMax DEP requires fixed MegaMoE tactics")
     if os.environ.get("MEGAMOE_UGPU_LAYOUT", "none") != "none":
         raise NoTarget("MiniMax DEP requires MEGAMOE_UGPU_LAYOUT=none")
+    m31_dep_combine_format()
+    if not op.IS_MEGAMOE_OP_AVAILABLE:
+        reason = op.MEGAMOE_OP_UNAVAILABLE_REASON
+        raise NoTarget("MegaMoE CuTe DSL is unavailable" + (f": {reason}" if reason else ""))
     if has_moe_lora_targets(model_config.lora_config):
         raise NoTarget("MiniMax DEP does not support LoRA on routed experts")
     frequency = _field(text_config, "moe_layer_freq")

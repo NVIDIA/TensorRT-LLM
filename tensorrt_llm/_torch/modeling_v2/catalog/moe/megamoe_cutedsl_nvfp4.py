@@ -32,7 +32,7 @@ class MegaMoECuteDslNvfp4Op(OpWrapper):
     Consume it before another launch reuses the symmetric workspace.
     """
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_107})
     CELLS = (
         Cell(why="a partial bucket with an idle EP rank", spec=dict(counts=(37, 0, 9, 25))),
         Cell(why="the full generic bucket", spec=dict(counts=(256, 256, 256, 256))),

@@ -583,80 +583,20 @@ def test_only_retirement_blocks_other_comm_sessions(
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("outcome",
-                         ["ok", "death", "timeout", "sync-error", "other"])
-def test_remote_cleanup_requires_ordered_confirmation(
-        monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
-    from tensorrt_llm.executor.mpi_session import RemoteWorkerDeath
-    from tensorrt_llm.executor.worker import _release_megamoe_symm_buffers
+def test_remote_retirement_blocks_reuse_without_another_task(
+        monkeypatch: pytest.MonkeyPatch) -> None:
 
     def peer(server: ZeroMqQueue, release: threading.Event) -> None:
-        # Establish the PAIR connection before cleanup, like a running worker.
         assert server.get(timeout=10).task is abs
         server.put([1, 1])
-        if outcome == "ok":
-            earlier = server.get(timeout=10)
-            assert earlier.sync and earlier.args == (-5, )
-        cleanup = server.get(timeout=10)
-        assert cleanup.task is _release_megamoe_symm_buffers
-        assert not cleanup.sync
-        ack = server.get(timeout=10)
-        assert ack.sync
-        if outcome == "ok":
-            # Both replies arrive before the earlier caller resumes polling.
-            server.put([5, 5])
-            server.put([ack.task(*ack.args)] * 2)
-            assert server.get(timeout=10).task is dict
-            server.put([{}, {}])
-        elif outcome == "death":
-            server.put(RemoteWorkerDeath("RuntimeError", "release failed"))
-        elif outcome == "sync-error":
-            server.put(RuntimeError("ack failed"))
-        elif outcome == "other":
-            server.put([41, 42])
         assert release.wait(10)
         assert not server.poll(0.05)
 
     with _remote_mpi_pair_session(monkeypatch, peer) as (client, _):
         _bound_client_poll(monkeypatch, client)
         assert client.submit_sync(abs, -1) == [1, 1]
-        if outcome == "ok":
-            client.submit(abs, -5, sync=True)
-        receive = client._receive_locked
-
-        def receive_during_cleanup() -> None:
-            assert client._io_lock.locked()
-            assert client.check_worker_error() is None
-            with pytest.raises(RuntimeError, match="cleanup is pending"):
-                client._check_submission_locked()
-            receive()
-
-        monkeypatch.setattr(client, "_receive_locked", receive_during_cleanup)
-        if outcome == "ok":
-            client.submit_cleanup(_release_megamoe_symm_buffers,
-                                  n_workers=2,
-                                  timeout=3)
-            monkeypatch.setattr(client, "_receive_locked", receive)
-            assert client.poll() == [5, 5]
-            assert client.submit_sync(dict) == [{}, {}]
-            return
-        expected = {
-            "death": "release failed",
-            "timeout": "Timed out",
-            "sync-error": "ack failed",
-            "other": "Invalid remote MPI cleanup acknowledgment"
-        }[outcome]
-        error = TimeoutError if outcome == "timeout" else RuntimeError
-        with pytest.raises(error, match=expected):
-            client.submit_cleanup(_release_megamoe_symm_buffers,
-                                  n_workers=2,
-                                  timeout=0.1 if outcome == "timeout" else 3)
-        if outcome == "death":
-            assert "release failed" in str(client.check_worker_error())
-            assert client.check_worker_error() is None
-        elif outcome == "other":
-            assert client.poll() == [41, 42]
-        with pytest.raises(RuntimeError, match="release failed|cleanup"):
+        client.retire()
+        with pytest.raises(RuntimeError, match="failed MPI pool"):
             client.submit(dict)
 
 

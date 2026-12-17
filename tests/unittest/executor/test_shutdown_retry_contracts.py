@@ -9,7 +9,7 @@ import threading
 import types
 import weakref
 from collections.abc import Callable, Iterator
-from concurrent.futures import Future
+from concurrent.futures import Future, wait
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -349,43 +349,55 @@ def _rpc_proxy(per_layer_dynamic=True):
     cls = _extract_class(
         _ROOT / "tensorrt_llm/llmapi/engine_client/rpc_proxy.py",
         "GenerationExecutorRpcProxy",
-        {"_uses_collective_shutdown", "_drain_requests", "shutdown_remote", "shutdown"},
+        {
+            "_uses_collective_shutdown",
+            "_drain_requests",
+            "_shutdown_model_workers",
+            "shutdown_remote",
+            "shutdown",
+            "_shutdown_rank_local",
+        },
         {
             "uses_collective_shutdown": _uses_collective_shutdown,
             "logger_debug": lambda *args, **kwargs: None,
             "logger": SimpleNamespace(warning=lambda *args, **kwargs: None),
             "threading": threading,
+            "wait": wait,
+            "MpiPoolSession": type("MpiPoolSession", (), {}),
+            "MpiCommSession": type("MpiCommSession", (), {}),
         },
     )
     cls._COLLECTIVE_SHUTDOWN_TIMEOUT_S = 300.0
     proxy = cls()
     proxy.doing_shutdown = False
-    proxy._has_megamoe_buffers = False
+    proxy._requires_model_cleanup = False
     proxy.worker_kwargs = {"llm_args": _llm_args(per_layer_dynamic)}
     return proxy
 
 
-@pytest.mark.parametrize("failure", [None, "worker", "remote", "lost-rpc", "loop"])
-def test_megamoe_rpc_cleanup_clock_starts_after_execution(failure):
+@pytest.mark.parametrize("failure", [None, "worker", "remote", "lost-rpc", "release", "timeout"])
+def test_model_rpc_cleanup_clock_starts_after_execution(failure: str | None) -> None:
     ticks = []
     calls = []
     proxy = _rpc_proxy(per_layer_dynamic=False)
-    proxy._has_megamoe_buffers = True
+    proxy._requires_model_cleanup = True
     proxy._shutdown_event = threading.Event()
-    proxy._results = {}
+    # Only the engine can report when execution stops, even with a pending client result.
+    proxy._results = {7: object()}
     proxy.main_loop = proxy.main_loop_thread = None
     proxy._owns_mpi_session = False
     proxy.rpc_client = _RpcClient(calls)
     proxy.mpi_session = SimpleNamespace(retire=lambda: calls.append("retire"))
     task = Future()
-    proxy.worker_futures = [task] if failure == "worker" else []
+    proxy.worker_futures = [task] if failure in ("worker", "timeout") else []
+    proxy.model_world_size = 1
     if not proxy.worker_futures:
         proxy.mpi_session.check_worker_error = lambda: (
             RuntimeError("remote failed") if ticks and failure == "remote" else None
         )
 
-    def poll(timeout):
-        assert proxy.doing_shutdown and not proxy._shutdown_event.is_set()
+    def poll(timeout: float) -> bool:
+        assert proxy.doing_shutdown and proxy._shutdown_event.is_set()
         ticks.append(timeout)
         if failure == "worker":
             task.set_exception(RuntimeError("worker failed"))
@@ -405,30 +417,39 @@ def test_megamoe_rpc_cleanup_clock_starts_after_execution(failure):
     engine.shutdown_event = SimpleNamespace(wait=poll)
     engine.execution_error = None
     engine.hang_detector = SimpleNamespace(detected=lambda: False)
-    engine._event_loop_completed = failure != "loop"
     worker_cls = _extract_class(
         _ROOT / "tensorrt_llm/executor/rpc_worker.py", "RpcWorker", {"drain_requests"}, {}
     )
     worker = worker_cls()
-    worker._has_megamoe_buffers = True
-    worker._rpc_collective_shutdown = False
+    worker._requires_model_cleanup = True
     worker.engine = engine
 
-    def drain(*, timeout):
+    def finish() -> None:
+        calls.append(("release", sum(ticks)))
+        if failure == "release":
+            raise RuntimeError("model cleanup failed")
+        if failure == "timeout":
+            proxy._COLLECTIVE_SHUTDOWN_TIMEOUT_S = 0
+
+    worker._finish_model_shutdown = finish
+
+    def drain(*, timeout: float) -> bool:
         assert timeout == 300
         if failure == "lost-rpc":
             raise TimeoutError("drain not acknowledged")
         return worker.drain_requests()
 
     proxy.rpc_client.drain_requests = lambda: SimpleNamespace(remote=drain)
-    proxy._join_workers = lambda: calls.append(("join", sum(ticks)))
     if failure is None:
         proxy.shutdown()
-        assert calls == ["sentinel", ("cleanup", False, None), ("join", 310), ("close", True, None)]
+        assert calls == [
+            "sentinel",
+            ("release", 310),
+            ("cleanup", False, None),
+            ("close", True, None),
+        ]
     else:
-        with pytest.raises(
-            (RuntimeError, TimeoutError), match="failed|not acknowledged|abnormally"
-        ):
+        with pytest.raises((RuntimeError, TimeoutError), match="failed|not acknowledged|Timed out"):
             proxy.shutdown()
         assert calls[-3:] == [("cleanup", False, None), "retire", ("close", True, None)]
     assert proxy._shutdown_event.is_set()
@@ -574,7 +595,9 @@ def test_mpi_worker_retries_symm_release_before_destroying_process_group():
                 "mpi_rank": lambda: 0,
                 "mpi_comm": lambda: SimpleNamespace(allgather=lambda value: [value]),
                 "sys": sys,
-                "_release_megamoe_symm_buffers": release_symm_buffer_cache,
+                "_MEGA_MOE_DEEPGEMM_MODULE": module_name,
+                "_MEGA_MOE_CUTEDSL_MODULE": "missing_symm_retry_cutedsl",
+                "_PY_EXECUTOR_MODULE": "missing_symm_retry_py_exec",
                 "gc": SimpleNamespace(collect=lambda: events.append("gc")),
             },
         )
@@ -656,7 +679,9 @@ def test_mpi_worker_peer_cleanup_failure_blocks_later_collectives():
                 "mpi_rank": lambda: 0,
                 "mpi_comm": lambda: Comm(),
                 "sys": sys,
-                "_release_megamoe_symm_buffers": lambda: None,
+                "_MEGA_MOE_DEEPGEMM_MODULE": "missing_peer_failure_megamoe",
+                "_MEGA_MOE_CUTEDSL_MODULE": "missing_peer_failure_cutedsl",
+                "_PY_EXECUTOR_MODULE": "missing_peer_failure_py_exec",
                 "gc": SimpleNamespace(collect=lambda: events.append("gc")),
             },
         )
@@ -726,7 +751,9 @@ def test_mpi_worker_background_error_keeps_shutdown_committed(monkeypatch):
             "mpi_rank": lambda: 0,
             "mpi_comm": lambda: SimpleNamespace(allgather=lambda value: [value]),
             "sys": sys,
-            "_release_megamoe_symm_buffers": lambda: None,
+            "_MEGA_MOE_DEEPGEMM_MODULE": "missing_background_error_megamoe",
+            "_MEGA_MOE_CUTEDSL_MODULE": "missing_background_error_cutedsl",
+            "_PY_EXECUTOR_MODULE": "missing_background_error_py_exec",
             "gc": SimpleNamespace(collect=lambda: None),
         },
     )
@@ -797,7 +824,9 @@ def test_rank_local_worker_without_model_hook(
             "mpi_rank": lambda: 0,
             "mpi_comm": no_collectives,
             "sys": sys,
-            "_release_megamoe_symm_buffers": release_symm_buffer_cache,
+            "_MEGA_MOE_DEEPGEMM_MODULE": module_name,
+            "_MEGA_MOE_CUTEDSL_MODULE": "missing_best_effort_cutedsl",
+            "_PY_EXECUTOR_MODULE": "missing_best_effort_py_exec",
             "gc": SimpleNamespace(collect=lambda: events.append("gc")),
         },
     )
@@ -901,7 +930,9 @@ def test_mpi_worker_teardown_frees_engine_before_empty_cache(
             "mpi_rank": lambda: 0,
             "mpi_comm": lambda: SimpleNamespace(allgather=lambda value: [value]),
             "sys": sys,
-            "_release_megamoe_symm_buffers": lambda: None,
+            "_MEGA_MOE_DEEPGEMM_MODULE": "missing_teardown_gc_megamoe",
+            "_MEGA_MOE_CUTEDSL_MODULE": "missing_teardown_gc_cutedsl",
+            "_PY_EXECUTOR_MODULE": "missing_teardown_gc_py_exec",
             "gc": gc,
         },
     )

@@ -14,16 +14,20 @@
 # limitations under the License.
 """Exercise the DEP decoder and step lifetime without building attention or a CUDA communicator."""
 
+import importlib.util
+import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from types import SimpleNamespace
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+from tensorrt_llm._torch.modeling_v2 import _features, _router_index
 from tensorrt_llm._torch.modeling_v2.catalog.moe import megamoe_cutedsl_nvfp4 as catalog
+from tensorrt_llm._torch.modeling_v2.models import minimax_m3
 from tensorrt_llm._torch.models import modeling_minimaxm3 as m3
 from tensorrt_llm._torch.modules.multi_stream_utils import with_multi_stream
 from tensorrt_llm._torch.moe.core.mega_moe.cutedsl import (
@@ -39,34 +43,63 @@ from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
 __extra_import_path__ = ["~/tests/unittest/_torch/modeling_v2"]
 from _validating import validating  # noqa: E402
 
-try:
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__dep import (
-        modeling,
-        moe,
-        pad_mask,
-        se_side,
-        weights,
-    )
-except NoTarget as exc:
-    pytest.skip(str(exc), allow_module_level=True)
-
 pytestmark = pytest.mark.cpu_only
-TARGET = modeling.ModelingV2MiniMaxM31FlashNvfp4Sm107Dep
 HIDDEN = 128
 CAP = 32
 
 
+@pytest.fixture(scope="module")
+def dep() -> Iterator[ModuleType]:
+    """Import the real DEP model even when the wheel lacks the SM107 target."""
+    target = Path(__file__).parent.name
+    name = f"{minimax_m3.__name__}.{target}"
+    try:
+        package = importlib.import_module(name)
+    except _router_index.NoTarget:
+        # Only the package initializer requires the native target. Keep its Python modules.
+        spec = importlib.util.find_spec(name)
+        assert spec is not None
+        package = importlib.util.module_from_spec(spec)
+        package.native_ops = SimpleNamespace()
+    else:
+        importlib.import_module(f"{name}.modeling")
+        yield package
+        return
+
+    with pytest.MonkeyPatch.context() as modules:
+        modules.setitem(sys.modules, name, package)
+        modules.setattr(minimax_m3, target, package, raising=False)
+        before = set(sys.modules)
+        try:
+            with pytest.MonkeyPatch.context() as loading:
+                # Skip the native step hooks and keep this target out of the V2 registries.
+                loading.setenv("TRTLLM_M31_DISABLE_DEP_HOOKS", "1")
+                loading.setattr(_router_index, "_V2_DISABLED_BY_DEFAULT", set())
+                loading.setattr(_features, "_DECORATED_TARGETS", set())
+                loading.setattr(_features.PrefillCudaGraph, "_declared", {})
+                importlib.import_module(f"{name}.modeling")
+            yield package
+        finally:
+            for module in sys.modules.keys() - before:
+                if module.startswith(f"{name}."):
+                    sys.modules.pop(module)
+
+
 def _decoder(
-    monkeypatch: pytest.MonkeyPatch, *, ep_size: int = 4, cap: int = CAP
+    dep: ModuleType, monkeypatch: pytest.MonkeyPatch, *, ep_size: int = 4, cap: int = CAP
 ) -> m3.MiniMaxM3DecoderLayer:
     def reject(*args, **kwargs):
         pytest.fail("DEP must not instantiate a V1 MoE or its scheduler")
 
+    moe = dep.moe
+    monkeypatch.delenv("MEGAMOE_COMBINE_FORMAT", raising=False)
+    monkeypatch.delenv("TRTLLM_ENABLE_DUMMY_ALLREDUCE", raising=False)
+    monkeypatch.delenv("TRTLLM_M31_DISABLE_MEGAMOE_LOCAL", raising=False)
+    monkeypatch.delenv("TRTLLM_M31_DISABLE_MEGAMOE_LOCAL_ROUTEQ", raising=False)
     monkeypatch.setattr(m3, "create_moe", reject)
     monkeypatch.setattr(m3, "MiniMaxM3MoE", reject)
     monkeypatch.setattr(m3, "MiniMaxM3Attention", lambda **kwargs: torch.nn.Identity())
     monkeypatch.setattr(m3.MiniMaxM3Gate, "forward", lambda self, x: torch.zeros(len(x), 8))
-    monkeypatch.setattr(torch.cuda, "Event", lambda: None)
     monkeypatch.setattr(moe, "get_env_enable_pdl", lambda: False)
     monkeypatch.setattr(
         moe, "AutoTuner", SimpleNamespace(get=lambda: SimpleNamespace(is_tuning_mode=False))
@@ -90,12 +123,14 @@ def _decoder(
             torch_dtype=torch.bfloat16,
         ),
     )
-    return m3.MiniMaxM3DecoderLayer(
-        cfg,
-        1,
-        {m3.AuxStreamType.Attention: None, m3.AuxStreamType.MoeShared: None},
-        moe_factory=TARGET._moe_factory,
-    )
+    with monkeypatch.context() as construction:
+        construction.setattr(torch.cuda, "Event", lambda: None)
+        return m3.MiniMaxM3DecoderLayer(
+            cfg,
+            1,
+            {m3.AuxStreamType.Attention: None, m3.AuxStreamType.MoeShared: None},
+            moe_factory=dep.modeling.ModelingV2MiniMaxM31FlashNvfp4Sm107Dep._moe_factory,
+        )
 
 
 def _bucket(
@@ -116,8 +151,11 @@ def _bucket(
     return MegaMoeLaunchBucket(kernel, buffers, {}, None)
 
 
-def test_ep8_shared_expert_placement_in_forward(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ep8_shared_expert_placement_in_forward(
+    dep: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # Run the actual fork, stage and join with CPU callbacks in place of CUDA work.
+    moe, se_side, weights = dep.moe, dep.se_side, dep.weights
     stream = "main"
     calls: list[str] = []
     recorded: list[str] = []
@@ -174,7 +212,7 @@ def test_ep8_shared_expert_placement_in_forward(monkeypatch: pytest.MonkeyPatch)
         calls.append(f"launch-{kernel.capacity}")
         inputs.combine_output[:rows].copy_(inputs.activation[:rows, None, :1]).add_(1)
 
-    layer = _decoder(monkeypatch, ep_size=8, cap=256).block_sparse_moe
+    layer = _decoder(dep, monkeypatch, ep_size=8, cap=256).block_sparse_moe
     assert isinstance(layer, moe.DepMoE)
     monkeypatch.setattr(torch.cuda, "stream", use_stream)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
@@ -226,7 +264,10 @@ def test_ep8_shared_expert_placement_in_forward(monkeypatch: pytest.MonkeyPatch)
 
 
 @pytest.mark.parametrize("compiled", [False, True])
-def test_decoder_binds_only_resident_weights_and_consumes_each_chunk(monkeypatch, compiled):
+def test_decoder_binds_only_resident_weights_and_consumes_each_chunk(
+    dep: ModuleType, monkeypatch: pytest.MonkeyPatch, compiled: bool
+) -> None:
+    moe, weights = dep.moe, dep.weights
     pending = []
 
     def run_core(**kwargs) -> torch.Tensor:
@@ -279,9 +320,10 @@ def test_decoder_binds_only_resident_weights_and_consumes_each_chunk(monkeypatch
     monkeypatch.setattr(catalog, "run_cutedsl_megamoe_nvfp4", run_core)
     monkeypatch.setattr(moe, "SymmWorkspace", Workspace)
     monkeypatch.setattr(moe, "route_quant", stage)
-    decoder = _decoder(monkeypatch)
+    decoder = _decoder(dep, monkeypatch)
     layer = decoder.block_sparse_moe
     assert isinstance(layer, moe.DepMoE)
+    assert layer.problem.combine_format == "bf16"
     assert not any("experts." in key for key in decoder.state_dict())
     bank = weights.ExpertWeights(weights.MoEWeightsSpec(HIDDEN, 128, 2), 0, 4, (0, 1))
     x = torch.arange(1, 66, dtype=torch.bfloat16)[:, None].expand(-1, HIDDEN).contiguous()
@@ -298,7 +340,7 @@ def test_decoder_binds_only_resident_weights_and_consumes_each_chunk(monkeypatch
     run = torch.compile(layer, fullgraph=True, backend="aot_eager") if compiled else layer
     with validating(moe.megamoe_cutedsl_nvfp4):
         assert torch.equal(run(x, metadata), expected)
-        state = layer.padding = pad_mask.PadMask()
+        state = layer.padding = dep.pad_mask.PadMask()
         state.mask = torch.tensor([1, 0], dtype=torch.uint8)
         metadata.all_rank_num_tokens = [2, 0, 0, 1]
         masked = torch.stack([torch.zeros_like(x[0]), expected[1]])
@@ -312,11 +354,14 @@ def test_decoder_binds_only_resident_weights_and_consumes_each_chunk(monkeypatch
             assert run(x[:0], metadata).shape == (0, HIDDEN)
 
 
-def test_forward_discards_mask_when_routing_fails(monkeypatch):
-    model = TARGET.__new__(TARGET)
+def test_forward_discards_mask_when_routing_fails(
+    dep: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = dep.modeling.ModelingV2MiniMaxM31FlashNvfp4Sm107Dep
+    model = target.__new__(target)
     torch.nn.Module.__init__(model)
     model._pad_layers = 1
-    model._pad_mask = pad_mask.PadMask()
+    model._pad_mask = dep.pad_mask.PadMask()
 
     def fail(self, *args, **kwargs):
         assert self._pad_mask.mask.tolist() == [1, 0]

@@ -20,7 +20,7 @@ from utils.kv_connector import ConnectorAdapterMock as ADPAdapterMock
 from utils.kv_connector import connector_mpi
 from utils.kv_connector import connector_request as _request
 
-from tensorrt_llm._torch.distributed.communicator import Distributed, ReduceOp
+from tensorrt_llm._torch.distributed.communicator import Distributed
 from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
     AsyncRequests,
     KvCacheConnectorManager,
@@ -498,10 +498,6 @@ class _OwnerCollective:
     def gather_int64(self, rank: int, values: list[int]) -> np.ndarray:
         return np.array(self.gather(rank, tuple(values)), dtype=np.int64)
 
-    def reduce_min(self, rank: int, value: int, op: ReduceOp) -> int:
-        assert op == ReduceOp.MIN
-        return int(self.gather_int64(rank, [value]).min())
-
 
 @pytest.mark.parametrize("batch_sizes", [(1, 1), (1, 0), (0, 1), (0, 0)])
 def test_batch_start_combines_readiness_with_status(batch_sizes: tuple[int, int]) -> None:
@@ -717,9 +713,8 @@ def test_shutdown_drains_save_before_loop_exit(
     for rank in range(2):
         executor = object.__new__(PyExecutor)
         _configure_recovery_controls(executor)
-        executor.dist.tp_size = executor.dist.world_size = 2
+        executor.dist.tp_size = 2
         executor.dist.pp_size = 1
-        executor.dist.allreduce.side_effect = partial(collective.reduce_min, rank)
         executor.dist.tp_allgather.side_effect = partial(collective.gather, rank)
         executor.dist.tp_allgather_int64.side_effect = partial(collective.gather_int64, rank)
         executor.kv_connector_manager = _manager(rank)

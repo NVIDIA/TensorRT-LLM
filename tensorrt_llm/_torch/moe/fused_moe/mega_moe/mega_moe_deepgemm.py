@@ -186,9 +186,8 @@ def release_symm_buffer_cache() -> None:
     reclaims it, and a reused worker process would otherwise carry a full
     activation workspace into the next LLM's memory budget.
 
-    MPI workers retire their buffers before group teardown. RPC workers
-    on a shared MPI session retire theirs after all engine tasks finish.
-    A dedicated worker process can instead rely on process exit.
+    ``GenerationExecutorWorker.shutdown`` calls this before process-group
+    teardown. The separate Ray and RPC worker paths do not call it.
     """
     if not _MEGA_MOE_SYMM_BUFFER_CACHE:
         return

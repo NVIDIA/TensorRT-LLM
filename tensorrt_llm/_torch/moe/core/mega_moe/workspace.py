@@ -134,8 +134,8 @@ class SymmWorkspace:
     """Layer-local views of the process group's shared providers, one per bucket.
 
     Resolve each kernel before rendezvous. Its descriptor sizes the allocation
-    and is also used by warmup and forward. Only worker teardown retires the
-    providers themselves: other layers may still use them after ``close``.
+    and is also used by warmup and forward. The process caches the providers.
+    ``close`` drops only this layer's references, so other layers can still use them.
     """
 
     CHECKPOINT_BLOCKED_REASON = (
