@@ -1479,6 +1479,65 @@ class NVFP4GemmUnifiedRunner(TunableRunner):
         """Check if this is the only backend in allowed_backends (explicitly forced)."""
         return self.allowed_backends == [backend_name]
 
+    @staticmethod
+    def _cuda_core_supports(m: int) -> Tuple[bool, Optional[int]]:
+        """Return whether the CUDA Core kernel can run M rows here, and the SM."""
+        if not torch.cuda.is_available():
+            return False, None
+        capability = torch.cuda.get_device_capability(torch.device('cuda:0'))
+        sm_version = capability[0] * 10 + capability[1]
+        return (sm_version >= CudaCoreNVFP4Runner.MIN_SM_VERSION
+                and m <= CudaCoreNVFP4Runner.MAX_M_DIMENSION), sm_version
+
+    @staticmethod
+    def _cuda_core_unsupported_msg(m: int, sm_version: Optional[int]) -> str:
+        min_sm = CudaCoreNVFP4Runner.MIN_SM_VERSION
+        max_m = CudaCoreNVFP4Runner.MAX_M_DIMENSION
+        return (
+            f"CUDA Core backend requires SM >= {min_sm} and M <= {max_m}. "
+            f"Current: SM={sm_version if sm_version else 'N/A'}, M={m}. "
+            "Please add other backends to allowed_backends.")
+
+    def _fallback_backend(self, inputs: List[torch.Tensor]) -> str:
+        """Pick the backend used when the AutoTuner has no cached tactic.
+
+        Prefer Marlin on Ada/Hopper when allowed, then CUTLASS, then the first
+        allowed backend that can actually run these inputs. Without that check
+        a forced ``cuda_core`` with M > MAX_M_DIMENSION, or ``cutedsl`` on an
+        unsupported SM, reached the kernel and failed there with an opaque
+        dispatch error instead of the ValueError the tuning path raises.
+        """
+        assert len(self.allowed_backends) > 0, "No allowed backends available"
+        if ("marlin" in self.allowed_backends
+                and is_nvfp4_marlin_supported_sm()):
+            return "marlin"
+        if "cutlass" in self.allowed_backends:
+            return "cutlass"
+        m = inputs[0].shape[0]
+        for backend in self.allowed_backends:
+            if backend == "cuda_core":
+                if self._cuda_core_supports(m)[0]:
+                    return backend
+                if self._is_only_backend("cuda_core"):
+                    raise ValueError(
+                        self._cuda_core_unsupported_msg(
+                            m, self._cuda_core_supports(m)[1]))
+            elif backend == "cutedsl":
+                # Raises a descriptive error when cutedsl is the only backend.
+                if self._get_cutedsl_runner() is not None:
+                    return backend
+            elif backend == "cublaslt":
+                if IS_CUBLASLT_AVAILABLE:
+                    return backend
+            elif backend == "marlin":
+                continue  # unsupported SM, checked above
+            else:
+                return backend
+        raise ValueError(
+            f"None of allowed_backends={self.allowed_backends} supports "
+            f"M={m} on SM {get_sm_version()}. Please add 'cutlass' to "
+            "allowed_backends.")
+
     def _get_cutedsl_runner(self,
                             *,
                             required: bool = False) -> Optional[TunableRunner]:
@@ -1540,18 +1599,8 @@ class NVFP4GemmUnifiedRunner(TunableRunner):
 
         # Add CUDA Core tactics if available
         if self._is_backend_allowed("cuda_core"):
-            is_cuda_core_supported = False
             m = act_fp4.shape[0]
-            sm_version = None
-
-            if torch.cuda.is_available():
-                capability = torch.cuda.get_device_capability(
-                    torch.device('cuda:0'))
-                sm_version = capability[0] * 10 + capability[1]
-                # Check both SM version and M dimension constraints
-                is_cuda_core_supported = (
-                    sm_version >= CudaCoreNVFP4Runner.MIN_SM_VERSION
-                    and m <= CudaCoreNVFP4Runner.MAX_M_DIMENSION)
+            is_cuda_core_supported, sm_version = self._cuda_core_supports(m)
 
             if is_cuda_core_supported:
                 cuda_core_runner = CudaCoreNVFP4Runner(self.output_buffer_kind,
@@ -1563,10 +1612,7 @@ class NVFP4GemmUnifiedRunner(TunableRunner):
                                 for tactic in cuda_core_tactics])
             elif self._is_only_backend("cuda_core"):
                 # Explicitly forced but conditions not met - raise error
-                error_msg = f"CUDA Core backend requires SM >= {CudaCoreNVFP4Runner.MIN_SM_VERSION} and M <= {CudaCoreNVFP4Runner.MAX_M_DIMENSION}. "
-                error_msg += f"Current: SM={sm_version if sm_version else 'N/A'}, M={m}. "
-                error_msg += "Please add other backends to allowed_backends."
-                raise ValueError(error_msg)
+                raise ValueError(self._cuda_core_unsupported_msg(m, sm_version))
 
         # Add CUTLASS tactics if available
         if self._is_backend_allowed("cutlass"):
@@ -1629,17 +1675,7 @@ class NVFP4GemmUnifiedRunner(TunableRunner):
     ) -> torch.Tensor:
         # Handle fallback tactic on cache miss
         if tactic == -1:
-            # Prefer marlin on Ada/Hopper (SM89-99) when explicitly allowed, cutlass
-            # otherwise, falling back to whatever backend is available.
-            assert len(
-                self.allowed_backends) > 0, "No allowed backends available"
-            if ("marlin" in self.allowed_backends
-                    and is_nvfp4_marlin_supported_sm()):
-                tactic = ("marlin", -1)
-            elif "cutlass" in self.allowed_backends:
-                tactic = ("cutlass", -1)
-            else:
-                tactic = (self.allowed_backends[0], -1)
+            tactic = (self._fallback_backend(inputs), -1)
 
         backend, sub_tactic = tactic
         if backend == "cuda_core":
