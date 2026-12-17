@@ -679,6 +679,14 @@ class DecoderModelForCausalLM(nn.Module,
     # The model-specific TorchLlmArgs fields this model implements; the loader
     # rejects a set one that is not listed.
     model_specific_llm_args: ClassVar[frozenset[str]] = frozenset()
+    # Set this flag when the model splits the sequence across Ulysses CP ranks.
+    # Ulysses does not prescribe the persistent KV cache layout. The default
+    # MHA/GQA cache manager assumes each rank stores the full sequence for
+    # its share of KV heads across TP x CP. For other layouts, a model can
+    # supply a compatible manager through ``RuntimeHooks.kv_cache_manager_cls``.
+    # Verify that KV estimation, allocation, and attention writes use the
+    # same layout on each rank.
+    supports_cp_ulysses: ClassVar[bool] = False
     # Opt in once ``forward`` computes the same output from ``inputs_embeds`` as
     # from ids and every layer that reads ids after the input embedding treats an
     # embedding row like an image row (``prompt_embeds_model_inputs``).

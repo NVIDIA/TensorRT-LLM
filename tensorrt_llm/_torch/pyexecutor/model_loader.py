@@ -123,14 +123,35 @@ def _validate_multimodal_encoder_parallelism(config: ModelConfig) -> None:
         )
 
 
-def _validate_and_adjust_mamba_snapshot_config(config: ModelConfig,
-                                               llm_args: TorchLlmArgs) -> None:
+def _validate_and_adjust_mamba_snapshot_config(
+        config: ModelConfig,
+        llm_args: TorchLlmArgs,
+        model_cls: Optional[type] = None) -> None:
     """Validate snapshot reuse after the model and V2 setting are resolved."""
     if not is_hybrid_linear(config.pretrained_config):
         return
 
     kv_cache_config = llm_args.kv_cache_config
     state_config = kv_cache_config.mamba_state_config
+    target = (model_cls if model_cls is not None else getattr(
+        config, "modeling_v2_target", None))
+    # Models that opt into `supports_periodic_conversation_snapshots = True` can
+    # capture interior periodic checkpoints in-forward without forcing extra
+    # chunk boundaries; all other models keep explicit stable-boundary-only
+    # conversation reuse.
+    if (kv_cache_config.block_reuse_config.policy == "per_conversation"
+            and state_config.periodic_snapshot_interval != 0
+            and getattr(target, "supports_periodic_conversation_snapshots",
+                        False) is not True):
+        interval = state_config.periodic_snapshot_interval
+        logger.warning(
+            f"'kv_cache_config.mamba_state_config.periodic_snapshot_interval={interval}' "
+            "is ignored because "
+            "'kv_cache_config.block_reuse_config.policy=per_conversation' disables "
+            "periodic Mamba snapshots; setting it to 0.")
+        state_config = state_config.model_copy(
+            update={"periodic_snapshot_interval": 0})
+        kv_cache_config.mamba_state_config = state_config
     has_additional_snapshots = bool(
         state_config.additional_snapshot_offsets_from_start
         or state_config.additional_snapshot_offsets_from_end)
@@ -873,6 +894,38 @@ def _reject_dense_dwdp_update(model: torch.nn.Module, action: str) -> None:
             "dwdp_config.enable_dense to update weights.")
 
 
+def _reject_megamoe_deepgemm_update(model: torch.nn.Module,
+                                    action: str) -> None:
+    """Refuse in-place refit on W4A8MXFP4MXFP8MegaMoEDeepGemmMethod experts."""
+    from ..moe.fused_moe.quantization import W4A8MXFP4MXFP8MegaMoEDeepGemmMethod
+
+    for module in model.modules():
+        quant_method = getattr(module, "quant_method", None)
+        if isinstance(quant_method, W4A8MXFP4MXFP8MegaMoEDeepGemmMethod):
+            raise RuntimeError(
+                f"Cannot {action}: W4A8MXFP4MXFP8MegaMoEDeepGemmMethod rebuilds "
+                "expert storage on reload and does not support in-place weight "
+                "updates under captured CUDA graphs.")
+
+
+def _reject_node_shared_engram_update(model: torch.nn.Module,
+                                      action: str) -> None:
+    """Refuse in-place refit on node-shared host-NUMA Engram tables."""
+    from ..modules.engram.engram import ShardedFp8MultiHeadEmbedding
+
+    for name, module in model.named_modules():
+        if (isinstance(module, ShardedFp8MultiHeadEmbedding)
+                and getattr(module, "_share_name", None) is not None):
+            raise RuntimeError(
+                f"Cannot {action}: node-shared Engram table {name!r} cannot be "
+                "refit in place because importers map the host-NUMA table "
+                "read-only and every process on the node shares it (reloading "
+                "would remap its UVA pointer under captured CUDA graphs). "
+                "Launch with TRTLLM_ENGRAM_DISABLE_NODE_SHARE=1 to allocate "
+                "private refittable tables (adds one pinned host copy per "
+                "process, ~98 GB per FP8 table).")
+
+
 _CheckpointStartupMetadata = dict[str,
                                   str | dict[str, str | bool | None] | None]
 
@@ -1457,7 +1510,8 @@ class ModelLoader:
                     llm_args.kv_cache_config.use_kv_cache_manager_v2 = True
         _resolve_kv_cache_manager_v2_auto(llm_args, preference_cls,
                                           config.pretrained_config)
-        _validate_and_adjust_mamba_snapshot_config(config, llm_args)
+        _validate_and_adjust_mamba_snapshot_config(config, llm_args,
+                                                   preference_cls)
         if original_kv_cache_manager_setting == "auto":
             logger.info(
                 "Resolved use_kv_cache_manager_v2='auto' to %s for %s",
@@ -1841,6 +1895,9 @@ class ModelLoader:
                 weight mapper was not initialized.
         """
         _reject_dense_dwdp_update(model, "reload weights")
+        _reject_node_shared_engram_update(model, "reload weights")
+        if allow_partial_loading:
+            _reject_megamoe_deepgemm_update(model, "reload weights")
         if self.weight_mapper is None:
             raise RuntimeError(
                 "Cannot reload weights: weight_mapper was not initialized. "
@@ -1869,6 +1926,10 @@ class ModelLoader:
             raise RuntimeError(
                 "Cannot update weights: weight_mapper was not initialized")
         _reject_dense_dwdp_update(self.weight_mapper.model, "update weights")
+        _reject_node_shared_engram_update(self.weight_mapper.model,
+                                          "update weights")
+        _reject_megamoe_deepgemm_update(self.weight_mapper.model,
+                                        "update weights")
         self.weight_mapper.begin_update_weights()
 
     def finalize_update_weights(self) -> None:
@@ -1879,9 +1940,14 @@ class ModelLoader:
         self.weight_mapper.finalize_update_weights()
 
     def abort_update_weights(self) -> None:
-        """Discard persistent mapper state after a failed update session."""
+        """Discard persistent mapper and model staging state after a failed update session."""
         if self.weight_mapper is not None:
             self.weight_mapper.abort_update_weights()
+            model = getattr(self.weight_mapper, "model", None)
+            if model is not None:
+                for module in model.modules():
+                    if hasattr(module, "abort_update_weights"):
+                        module.abort_update_weights()
 
     def cleanup(self) -> None:
         """Release backend resources acquired during :meth:`load`.
@@ -2026,6 +2092,11 @@ class ModelLoader:
             'nvfp4_gemm_allowed_backends'] = config.nvfp4_gemm_allowed_backends
         config.extra_attrs[
             'kv_cache_dtype'] = self.llm_args.kv_cache_config.dtype
+        config.extra_attrs["trust_remote_code"] = bool(
+            self.llm_args.trust_remote_code)
+        if self.spec_config is not None:
+            object.__setattr__(self.spec_config, "_k31_trust_remote_code",
+                               bool(self.llm_args.trust_remote_code))
         config.extra_attrs["bounded_replay_on_generation"] = (
             self.llm_args.bounded_replay_on_generation)
         config.extra_attrs["breakable_prefill_cuda_graph"] = (

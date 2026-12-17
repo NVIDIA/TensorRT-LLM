@@ -21,6 +21,7 @@ from tensorrt_llm.logger import logger
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
+    from tensorrt_llm.mapping import Mapping
     from tensorrt_llm.models.modeling_utils import QuantConfig
 
 
@@ -562,7 +563,48 @@ def get_qwen3_hybrid_layer_masks(config):
     return layer_mask, mamba_layer_mask
 
 
-def mamba_effective_tp_size(mapping) -> int:
+def kv_cache_tp_size(mapping: "Mapping") -> int:
+    """Return the number of ranks across which the mapping splits KV heads."""
+    if mapping.enable_attention_dp:
+        return 1
+    if mapping.has_cp_ulysses():
+        return mapping.attn_tp_size
+    return mapping.tp_size
+
+
+def kv_cache_head_widths(mapping: "Mapping",
+                         head_dim: int,
+                         num_kv_heads: int | Sequence[int],
+                         local_layer_ids: Sequence[int],
+                         *,
+                         round_up: bool = False) -> list[int]:
+    """Return the key or value width for each layer on this pipeline stage.
+
+    Args:
+        mapping: Parallel layout of the cache.
+        head_dim: Number of elements per head.
+        num_kv_heads: Global head count or one count per layer.
+        local_layer_ids: Global indices of the layers on this stage.
+        round_up: Round up scalar head counts for separate draft pools.
+            Otherwise, ordinary TP uses the average width divided by TP.
+    """
+    tp = kv_cache_tp_size(mapping)
+    if isinstance(num_kv_heads, int):
+        if round_up or mapping.has_cp_ulysses():
+            width = head_dim * ((num_kv_heads + tp - 1) // tp)
+        else:
+            width = head_dim * num_kv_heads // tp
+    elif mapping.has_cp_ulysses():
+        return [
+            head_dim * ((num_kv_heads[i] + tp - 1) // tp)
+            for i in local_layer_ids
+        ]
+    else:
+        width = int(head_dim * (sum(num_kv_heads) / len(num_kv_heads)) // tp)
+    return [width] * len(local_layer_ids)
+
+
+def mamba_effective_tp_size(mapping: "Mapping") -> int:
     """TP degree for sizing per-rank mamba/KDA state (budgeting AND allocation).
 
     Attention-DP replicates the state; helix repurposes CP ranks as plain TP
@@ -572,13 +614,19 @@ def mamba_effective_tp_size(mapping) -> int:
     (mamba_cache_manager) or the budget split withholds unsharded-state bytes
     the allocator never uses (observed: 27.2 GiB/rank mis-withheld on a
     helix16 gen worker whose real pool is 1/16-sharded).
+    With helix + attention-DP, group-local TP also shards the state across
+    the CP group when tp_size > 1. Ulysses CP shards it over its TP x CP ranks.
     """
     if mapping.has_cp_helix():
         if mapping.enable_attention_dp:
-            return mapping.cp_size if mapping.tp_size == 1 else 1
+            if mapping.tp_size == 1 or mapping.helix_adp_local_tp:
+                return mapping.cp_size
+            return 1
         return mapping.tp_size * mapping.cp_size
     if mapping.enable_attention_dp:
         return 1
+    if mapping.has_cp_ulysses():
+        return mapping.attn_tp_size
     return mapping.tp_size
 
 

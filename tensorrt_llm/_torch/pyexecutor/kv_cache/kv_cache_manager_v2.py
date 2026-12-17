@@ -47,6 +47,7 @@ from strenum import StrEnum
 from tensorrt_llm._torch.disaggregation.resource.page import MapperKind, RoleLayout
 from tensorrt_llm._torch.distributed.communicator import Distributed, ReduceOp
 from tensorrt_llm._torch.locality_domain_utils import is_locality_domain_enabled
+from tensorrt_llm._torch.model_config import ModelConfig as ModelConfigPython
 from tensorrt_llm._torch.model_config import _get_kv_cache_layer_specs
 from tensorrt_llm._torch.utils import helix_local_len, maybe_compile
 from tensorrt_llm._torch.virtual_memory import MemoryReleaseAbortedError, RestoreMode
@@ -137,7 +138,12 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheManager as KVCacheMa
 from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheManagerConfig as KVCacheManagerConfigPy
 from tensorrt_llm.sampling_params import SamplingParams
 
-from ..config_utils import get_layer_attention_window, uses_vswa_kv_cache_layout
+from ..config_utils import (
+    get_layer_attention_window,
+    kv_cache_head_widths,
+    kv_cache_tp_size,
+    uses_vswa_kv_cache_layout,
+)
 from ..connectors.kv_cache_connector import KvCacheConnectorManager
 from ..conversation_activity import request_conversation_key
 from ..disagg_gen_prefetch import disagg_gen_prefetch_leases
@@ -161,10 +167,10 @@ from ..resource_manager import (
     CacheTypeCpp,
     DataType,
     ModelConfigCpp,
-    ModelConfigPython,
     _clamp_max_attention_window_vec,
     _populate_dummy_mrope_config,
     _project_max_attention_window_vec,
+    get_cache_layer_ids,
     get_pp_layers,
     request_context,
     scan_kv_buffer_for_invalid_values,
@@ -872,8 +878,8 @@ def _compute_auto_host_tier_quota(
         shares_device_memory: Whether host and device memory are one physical
             pool (integrated GPU). Charges ``quota`` against ``mem_available``
             and allows a zero result.
-        pins_offloaded_history: Whether sparse KV cache offload pins host
-            memory beside the tier. ``mem_available`` and ``memlock_limit``
+        pins_offloaded_history: Whether sparse KV cache offload or a KV
+            connector pins host memory beside the tier. ``mem_available`` and ``memlock_limit``
             already exclude it, so falling back to the device quota could pin
             past them; allows a zero result instead.
 
@@ -1404,45 +1410,32 @@ def _get_static_cache_size_layer_components(
 ) -> tuple[List[int], List[Optional[int]]]:
     config = model_config.pretrained_config
     layer_specs = _get_kv_cache_layer_specs(model_config)
+    local_layer_ids = get_cache_layer_ids(model_config, mapping, num_layers)
 
     mla = hasattr(config, "kv_lora_rank") and config.kv_lora_rank is not None
     if mla:
         cache_sizes_per_token = [config.kv_lora_rank + config.qk_rope_head_dim]
-        layer_indices = None
     elif layer_specs:
-        if num_layers is None:
-            layer_indices = mapping.pp_layers(model_config.get_num_attention_layers())
-        else:
-            layer_indices = list(range(max(num_layers, 1)))
-        if not layer_indices:
-            layer_indices = [0]
-
-        tp_size = 1 if mapping.enable_attention_dp else mapping.tp_size
+        tp_size = kv_cache_tp_size(mapping)
         cache_sizes_per_token = []
-        for layer_idx in layer_indices:
+        for layer_idx in local_layer_ids:
             layer_spec = layer_specs[layer_idx % len(layer_specs)]
             num_kv_heads = layer_spec.num_kv_heads
             num_kv_heads = (num_kv_heads + tp_size - 1) // tp_size
             cache_sizes_per_token.append(2 * layer_spec.head_dim * num_kv_heads)
     else:
         num_key_value_heads = getattr(config, "num_key_value_heads", config.num_attention_heads)
-        if isinstance(num_key_value_heads, Iterable):
-            num_key_value_heads = sum(num_key_value_heads) / len(num_key_value_heads)
-        tp_size = 1 if mapping.enable_attention_dp else mapping.tp_size
         head_dim = getattr(config, "head_dim", None)
         if not isinstance(head_dim, int):
             head_dim = config.hidden_size // config.num_attention_heads
-        if is_external_draft and isinstance(num_key_value_heads, int) and draft_pool_fixes:
-            # A standalone drafter's pool is allocated with ceil(heads / tp) heads per rank (__init__'s
-            # num_kv_heads_per_layer): with fewer KV heads than ranks every rank keeps one whole head. Its
-            # windowed pool is funded in tokens and converted to bytes with this cost, so costing heads / tp
-            # under-funds it ("Draft KV cache context resize failed"). Per-layer head lists (averaged above)
-            # keep the floor formula below; no standalone drafter uses them.
-            head_dim = head_dim * ((num_key_value_heads + tp_size - 1) // tp_size)
-        else:
-            head_dim = head_dim * num_key_value_heads // tp_size
-        cache_sizes_per_token = [2 * head_dim]
-        layer_indices = None
+        widths = kv_cache_head_widths(
+            mapping,
+            head_dim,
+            num_key_value_heads,
+            local_layer_ids,
+            round_up=is_external_draft and draft_pool_fixes,
+        )
+        cache_sizes_per_token = [2 * width for width in widths]
 
     quant_config = model_config.quant_config
 
@@ -1456,11 +1449,6 @@ def _get_static_cache_size_layer_components(
         )
         return cache_size_per_token * 2
 
-    if num_layers is None:
-        total_attention_layers = model_config.get_num_attention_layers()
-        local_layer_ids, _ = get_pp_layers(total_attention_layers, mapping)
-    else:
-        local_layer_ids = list(range(max(num_layers, 1)))
     num_attention_layers = len(local_layer_ids)
     if len(cache_sizes_per_token) == 1:
         layer_sizes = [get_layer_size(cache_sizes_per_token[0])] * num_attention_layers
@@ -3022,9 +3010,7 @@ class KVCacheManagerV2(BaseResourceManager):
         )
         assert self.max_copy_beam_width >= self.max_beam_width
 
-        tp_size = mapping.tp_size
-        if mapping.enable_attention_dp:
-            tp_size = 1
+        tp_size = kv_cache_tp_size(mapping)
 
         self.num_kv_heads = num_kv_heads
         self.head_dim = head_dim
@@ -3254,6 +3240,8 @@ class KVCacheManagerV2(BaseResourceManager):
                 # Ranks bind by global rank; only those sharing a host can collide.
                 ranks_per_host=min(mapping.dp_size, mapping.gpus_per_node),
                 data_parallel_size=mapping.dp_size,
+                has_cp_ulysses=mapping.has_cp_ulysses(),
+                enable_attention_dp=mapping.enable_attention_dp,
             )
             if self.event_buffer_max_size > 0:
                 logger.warning(
@@ -3508,10 +3496,13 @@ class KVCacheManagerV2(BaseResourceManager):
         # A remote-tier failure on one rank, raised once every rank has agreed on the init status.
         remote_init_error: Optional[Exception] = None
         # A capacity-only connector registers nothing for migration to
-        # invalidate, so it keeps the tier the scheduler spills to. The
-        # rejection of non-GPU tiers in `PyExecutor` exempts it to match.
+        # invalidate, and one that accepts tiers below GPU transfers only pages
+        # migration never moves, so both keep the tier the scheduler spills to.
+        # The rejection of non-GPU tiers in `PyExecutor` exempts them to match.
         connector_registers_pages = (
-            kv_connector_manager is not None and not kv_connector_manager.capacity_only
+            kv_connector_manager is not None
+            and not kv_connector_manager.capacity_only
+            and getattr(kv_connector_manager, "accepts_cache_tiers_below_gpu", False) is not True
         )
         if connector_registers_pages and kv_cache_config.host_cache_size is None:
             # A connector holds device addresses for its pages, and evicting a
@@ -3550,11 +3541,20 @@ class KVCacheManagerV2(BaseResourceManager):
                 # The co-located ranks started their donations as early as this one: measure with them resident.
                 remote_donor.wait_started()
             local_ranks, mem_available, memlock_limit = get_host_memory_limits(mapping)
-            # Every rank on the node also pins its host-backed sparse pools and
-            # its sparse Batch's staging copy.
+            # Every rank on the node also pins its host-backed sparse pools, its
+            # sparse Batch's staging copy, and what its KV connector pins once
+            # this manager is built.
             offload_pinned_bytes = self._host_history_budget + self._sparse_batch_staging_bytes
-            mem_available = max(0.0, mem_available - local_ranks * offload_pinned_bytes)
-            memlock_limit = max(0.0, memlock_limit - offload_pinned_bytes)
+            connector_pinned_bytes = (
+                getattr(kv_connector_manager, "pinned_host_bytes", 0)
+                if kv_connector_manager is not None
+                else 0
+            )
+            if not isinstance(connector_pinned_bytes, int):
+                connector_pinned_bytes = 0
+            pinned_bytes = offload_pinned_bytes + connector_pinned_bytes
+            mem_available = max(0.0, mem_available - local_ranks * pinned_bytes)
+            memlock_limit = max(0.0, memlock_limit - pinned_bytes)
             if (
                 remote_config is not None
                 and remote_config.donor is not None
@@ -3577,7 +3577,9 @@ class KVCacheManagerV2(BaseResourceManager):
                 mem_available,
                 memlock_limit,
                 shares_device_memory=is_device_integrated(),
-                pins_offloaded_history=self._sparse_kv_offload is not None,
+                pins_offloaded_history=(
+                    self._sparse_kv_offload is not None or connector_pinned_bytes > 0
+                ),
             )
             history_sized_automatically = (
                 self._sparse_kv_offload is not None
@@ -11076,6 +11078,8 @@ class KVCacheManagerV2(BaseResourceManager):
         reserve without changing the ``max_num_draft_tokens`` proposal length.
         ``materialize_history=True`` also backs the declared generation history
         with blocks instead of using the committed-history capacity hint.
+        Under Helix, these lengths and capacities are global; generation requests
+        expose rank-local prompt histories and a shared global token position.
 
         Returns:
             Requests in ``request_ids`` order, or ``None`` when cache creation,
@@ -11136,8 +11140,7 @@ class KVCacheManagerV2(BaseResourceManager):
             # during warmup.
             token_num = token_nums[i] if token_nums is not None else 1 + max_num_draft_tokens
             if self._has_cp_helix and is_gen:
-                # Keep the frozen dummy fields self-consistent (the active
-                # rank's past_seen = seqlen - 1 must stay >= 1).
+                # Keep one global history token before the generation input.
                 token_num = max(token_num, 2)
             # token_num - 1 is the past history length in generation.
             history_hint = max(0, token_num - 1) if is_gen and not materialize_history else None
@@ -11145,8 +11148,13 @@ class KVCacheManagerV2(BaseResourceManager):
             encoder_input_tokens = (
                 [1] * encoder_output_len if encoder_output_len is not None else None
             )
-            # Using 1 instead of 0 prevents NaN during warmup in e.g. Deepseek
-            input_tokens = [1 for _ in range(token_num)]
+            request_token_num = token_num
+            if is_gen and self._has_cp_helix:
+                # The ledger reserves global tokens; the decoder's token list
+                # contains this rank's prompt history plus the generation input.
+                request_token_num = self._helix_local_len(token_num - 1) + 1
+            # Token 1 prevents NaN values during warmup in models such as DeepSeek.
+            input_tokens = [1] * request_token_num
             request_locality_domain_id = None
             if locality_domain_ids is not None:
                 request_locality_domain_id = locality_domain_ids[i]
@@ -11235,18 +11243,14 @@ class KVCacheManagerV2(BaseResourceManager):
                 req.py_prompt_len = req.prompt_len
                 req.py_draft_tokens = [1] * max_num_draft_tokens
                 if self._has_cp_helix:
-                    # Frozen fields (V1 parity): dummies never pass the
-                    # per-step derivation — last CP rank active, shared
-                    # synthetic global length.
-                    if self._helix_cp_rank == self._helix_cp_size - 1:
-                        req.py_helix_is_inactive_rank = False
-                        req.prompt_len = token_num - 1
-                    else:
-                        req.py_helix_is_inactive_rank = True
-                        req.prompt_len = token_num
+                    # Match real Helix requests: every rank carries one
+                    # generation input, but only its owner appends that input
+                    # to the rank-local cache. Speculative packing derives the
+                    # shared global position from these prompt/token counts.
+                    req.total_input_len_cp = token_num - 1
+                    req.prompt_len = request_token_num - 1
                     req.py_prompt_len = req.prompt_len
-                    req.seqlen_this_rank_cp = req.prompt_len
-                    req.total_input_len_cp = token_num * self._helix_cp_size - 1
+                    self._set_helix_rank_fields(req)
                     req.py_decoding_iter = 1
                 if not self._ensure_generation_beam_width(req, kv_cache):
                     release_resources(req, free_draft_resources=draft_kv_cache is not None)

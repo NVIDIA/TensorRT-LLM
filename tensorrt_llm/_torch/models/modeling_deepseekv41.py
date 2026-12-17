@@ -46,6 +46,7 @@ from ..attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
 from ..attention.backends.sparse.csa2.module import DeepseekV41Attention as CSA2Attention
 from ..attention.backends.sparse.csa2.module import MhcPrefillInput
 from ..attention.backends.sparse.csa2.params import CSA2Mode
+from ..autotuner import AutoTuner
 from ..configs.deepseek_v41 import (
     DeepseekV41QuantLayout,
     assert_weight_layout,
@@ -101,6 +102,7 @@ from .modeling_deepseekv4 import (
     DeepseekV4WeightLoader,
     _deepseek_v4_layer_compress_ratio,
     _deepseek_v4_pos_embd_params,
+    _has_raw_deepseek_v4_keys,
     _remap_deepseek_v4_checkpoint_keys,
     weight_dequant,
 )
@@ -303,11 +305,10 @@ class DeepseekV41Attention(CSA2Attention):
         eager_on_graph(forward_live_rows)(hidden_states, positions, output)
         return output
 
-    def load_weights(self, weights):
-        """Load one complete attention subtree with exact key coverage."""
-        if len(weights) != 1:
-            raise ValueError("CSA2 attention expects one checkpoint weight dictionary")
-        renamed = {}
+    def _rename_and_validate_weights(
+        self, raw: Dict[str, Any]
+    ) -> tuple[dict[str, torch.Tensor], set[str], set[str]]:
+        renamed: dict[str, torch.Tensor] = {}
         stems = {
             "q_a_proj": "wq_a",
             "q_b_proj": "wq_b",
@@ -316,7 +317,7 @@ class DeepseekV41Attention(CSA2Attention):
             "kv_a_layernorm": "kv_norm",
             "o_b_proj": "wo_b",
         }
-        for key, value in weights[0].items():
+        for key, value in raw.items():
             if key == "o_a_proj":
                 key = "wo_a.weight"
             elif key.startswith("o_a_proj."):
@@ -338,16 +339,41 @@ class DeepseekV41Attention(CSA2Attention):
             for name, _ in self.named_parameters()
             if not name.endswith("weight_scale")
         }
+        native = getattr(self, "projection_quantization", "bf16") == "mxfp8"
+        native_scale_weights = {
+            "wq_a.weight",
+            "wq_b.weight",
+            "wkv.weight",
+            "indexer.wq_b.weight",
+            "wo_b.weight",
+            "wo_a.weight",
+        }
         scales = {
             key.removesuffix("weight") + "weight_scale_inv"
             for key in expected
             if key.endswith("weight")
-            and key in renamed
-            and renamed[key].dtype == torch.float8_e4m3fn
+            and (
+                (native and key in native_scale_weights)
+                or (key in renamed and renamed[key].dtype == torch.float8_e4m3fn)
+            )
         }
+        return renamed, expected, scales
+
+    def missing_checkpoint_keys(self, raw: Dict[str, Any]) -> list[str]:
+        renamed, expected, scales = self._rename_and_validate_weights(raw)
+        return sorted((expected | scales) - set(renamed))
+
+    def load_weights(self, weights):
+        """Load one complete attention subtree with exact key coverage."""
+        if len(weights) != 1:
+            raise ValueError("CSA2 attention expects one checkpoint weight dictionary")
+        renamed, expected, scales = self._rename_and_validate_weights(weights[0])
         extras = set(renamed) - expected - scales
         if extras:
             raise ValueError(f"CSA2 attention weights have no consumer: {sorted(extras)}")
+        missing = sorted((expected | scales) - set(renamed))
+        if missing:
+            raise ValueError(f"CSA2 attention weights are missing required keys: {missing}")
         self.load_hf_weights(renamed)
         self._checkpoint_loaded_keys = frozenset(weights[0])
 
@@ -682,9 +708,19 @@ class DeepseekV41Engram(Engram):
 
     @torch.no_grad()
     def cache_derived_state(self) -> None:
-        self._gate_norm_product = (
-            self.query_norm_weight.float() * self.key_norm_weight.float()
-        ).contiguous()
+        if self.query_norm_weight.is_meta or self.key_norm_weight.is_meta:
+            return
+        product = self.query_norm_weight.float() * self.key_norm_weight.float()
+        existing = self._gate_norm_product
+        if (
+            existing is not None
+            and existing.shape == product.shape
+            and existing.dtype == product.dtype
+            and existing.device == product.device
+        ):
+            existing.copy_(product)
+        else:
+            self._gate_norm_product = product.contiguous()
 
     def post_load_weights(self) -> None:
         self.cache_derived_state()
@@ -1673,6 +1709,7 @@ class DeepseekV41Model(DeepseekV4Model):
     decoder_layer_cls = DeepseekV41DecoderLayer
     uses_hc_head = False
     splits_mhc_boundaries = True
+    _mhc_graph_rows = 0
     # Whether this forward may / did close the stream with the fused boundary.
     _final_close_allowed = False
     _final_close_fused = False
@@ -1725,6 +1762,10 @@ class DeepseekV41Model(DeepseekV4Model):
         # The router logits come as K-chunk partials from 12 rows per rank (SM100/SM103).
         model_config.extra_attrs["moe_router_partials_small_m"] = True
         super().__init__(model_config, *args, **kwargs)
+        if model_config.use_cuda_graph:
+            spec = model_config.spec_config
+            tokens = spec.tokens_per_gen_step if spec is not None else 1
+            self._mhc_graph_rows = max(model_config.cuda_graph_batch_sizes, default=0) * tokens
         self._decoder_replay_observed = False
         self._decoder_replay_reuse_warning_emitted = False
         self.ced_kv_precompute = False
@@ -1967,6 +2008,22 @@ class DeepseekV41Model(DeepseekV4Model):
 
     def forward(self, attn_metadata, *args, **kwargs):
         from ..pyexecutor.ced_replay import uses_private_decoder_cache
+
+        # The native tuning pass runs without multi-stream, so it never takes _mhc_split.
+        # One local FFN boundary covers the coefficient shapes shared by all decoder layers.
+        if (
+            self._mhc_graph_rows
+            and not do_multi_stream()
+            and AutoTuner.get().is_tuning_mode
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            for layer in self.layers:
+                if (
+                    isinstance(layer, DeepseekV41DecoderLayer)
+                    and layer._mhc_coeff_stream is not None
+                ):
+                    layer.hc_ffn.tune_split_coefficients(self._mhc_graph_rows)
+                    break
 
         self._prologue_start = self._prologue_event if self._prologue_pending else None
         self._prologue_pending = False
@@ -3234,6 +3291,16 @@ class _V41ForwardedWeights(dict):
         return set(self.forwarded_keys) | self.synthesized_keys
 
 
+def _v41_split_compressor_target(structural: str, targets: set) -> str:
+    """A lone wkv/wgate half of a pooling compressor feeds its fused wkv_gate."""
+    for half in (".wkv.weight", ".wgate.weight"):
+        if structural.endswith(".compressor" + half):
+            fused = structural[: -len(half)] + ".wkv_gate.weight"
+            if fused in targets:
+                return fused
+    return structural
+
+
 def _v41_load_coverage(
     model: nn.Module, keys, *, skip_modules: Sequence[str] = ()
 ) -> Tuple[List[str], List[str]]:
@@ -3273,16 +3340,18 @@ def _v41_load_coverage(
 
     unexpected: List[str] = []
     fed: set = set()
+    structural_keys: set = set()
     for key in keys:
         missing_target = False
         for structural in _v41_structural_targets(key):
+            structural = _v41_split_compressor_target(structural, targets)
+            structural_keys.add(structural)
             owners = enclosing(structural)
             fed.update(owners)
             missing_target |= structural not in targets and not owners
         if missing_target:
             unexpected.append(key)
 
-    structural_keys = {target for key in keys for target in _v41_structural_targets(key)}
     unfed = [
         name
         for name in parameters
@@ -3301,6 +3370,7 @@ def _remap_deepseek_v41_checkpoint_keys(
     quantization_config: Optional[Dict[str, Any]] = None,
     context_only_split: int | None = None,
     context_only_precompute: bool = False,
+    routed_moe_scale_names: Optional[Dict[int, str]] = None,
 ) -> _V41ForwardedWeights:
     """V4.1 checkpoint keys -> model parameter keys, with a census of both.
 
@@ -3445,7 +3515,10 @@ def _remap_deepseek_v41_checkpoint_keys(
 
     return _V41ForwardedWeights(
         _remap_deepseek_v4_checkpoint_keys(
-            pre, num_hidden_layers=num_hidden_layers, kv_lora_rank=kv_lora_rank
+            pre,
+            num_hidden_layers=num_hidden_layers,
+            kv_lora_rank=kv_lora_rank,
+            routed_moe_scale_names=routed_moe_scale_names,
         ),
         census=census,
     )
@@ -3579,7 +3652,12 @@ class DeepseekV41WeightLoader(DeepseekV4WeightLoader):
         self._forwarded: Optional[_V41ForwardedWeights] = None
 
     def remap_checkpoint_keys(
-        self, weights: Dict, *, num_hidden_layers: int, kv_lora_rank: int = 448
+        self,
+        weights: Dict,
+        *,
+        num_hidden_layers: int,
+        kv_lora_rank: int = 448,
+        routed_moe_scale_names: Optional[Dict[int, str]] = None,
     ) -> _V41ForwardedWeights:
         """Remap checkpoint keys before the V4.1 attention-subtree load.
 
@@ -3592,6 +3670,8 @@ class DeepseekV41WeightLoader(DeepseekV4WeightLoader):
         # What the *model* built, not what the checkpoint ships: V4's remap only
         # routes `mtp.0.`, so one is the ceiling even if more were constructed.
         built = len(getattr(getattr(self.model, "model", None), "layers", ()))
+        if routed_moe_scale_names is None:
+            routed_moe_scale_names = self._build_routed_moe_scale_names()
         forwarded = _remap_deepseek_v41_checkpoint_keys(
             weights,
             num_hidden_layers=num_hidden_layers,
@@ -3605,16 +3685,80 @@ class DeepseekV41WeightLoader(DeepseekV4WeightLoader):
                 else None
             ),
             context_only_precompute=getattr(self.model.model, "ced_kv_precompute", False),
+            routed_moe_scale_names=routed_moe_scale_names,
         )
         self.census = forwarded.census
         self._forwarded = forwarded
         return forwarded
 
-    def _load_weights_impl(self, weights: Dict, skip_modules: Sequence[str] = ()) -> None:
+    def _stage_partial_raw_pairs(self, weights: Dict) -> Dict:
+        """Stage lone halves of V4.1 requant / Engram stems across partial buckets."""
+        pretrained = self.model_config.pretrained_config
+        text = getattr(pretrained, "text_config", pretrained)
+        built = len(getattr(getattr(self.model, "model", None), "layers", ()))
+        keep_mtp_layers = min(1, max(0, built - int(self.config.num_hidden_layers)))
+        load_vision_bias = bool(getattr(text, "use_vision_bias", False))
+        context_only_split = (
+            self.model.model.decoder_replay_split
+            if getattr(getattr(self.model, "model", None), "disagg_context_only", False)
+            else None
+        )
+        context_only_precompute = getattr(
+            getattr(self.model, "model", None), "ced_kv_precompute", False
+        )
+        staged = self.model.__dict__.setdefault("_v41_partial_raw_staging", {})
+        paired_tails = (*_V41_REQUANT_STEM_TAILS, ".engram.wkv", ".engram.embed")
+        merged: Dict[str, Any] = {}
+        for key, value in weights.items():
+            if (
+                _v41_ignore_reason(
+                    key,
+                    keep_mtp_layers=keep_mtp_layers,
+                    load_vision_bias=load_vision_bias,
+                    context_only_split=context_only_split,
+                    context_only_precompute=context_only_precompute,
+                )
+                is not None
+            ):
+                merged[key] = value
+                continue
+            suffix = (
+                ".weight"
+                if key.endswith(".weight")
+                else (".scale" if key.endswith(".scale") else None)
+            )
+            if suffix is None:
+                merged[key] = value
+                continue
+            stem = key[: -len(suffix)]
+            if not stem.endswith(paired_tails):
+                merged[key] = value
+                continue
+            partner_key = f"{stem}{'.scale' if suffix == '.weight' else '.weight'}"
+            if partner_key in weights:
+                merged[key] = value
+                staged.pop(key, None)
+            elif partner_key in staged:
+                merged[key] = value
+                merged[partner_key] = staged.pop(partner_key)
+            else:
+                tensor = value if isinstance(value, torch.Tensor) else value[:]
+                staged[key] = tensor.detach().to(device="cpu", copy=True)
+        return merged
+
+    def _load_weights_impl(
+        self,
+        weights: Dict,
+        skip_modules: Sequence[str] = (),
+        allow_partial_loading: bool = False,
+    ) -> None:
         """Load CSA2 subtrees locally, then reuse V4's walk for other modules."""
-        if any(key == "embed.weight" or key.startswith("layers.") for key in weights):
+        if _has_raw_deepseek_v4_keys(weights):
+            raw_input = self._stage_partial_raw_pairs(weights) if allow_partial_loading else weights
+            if allow_partial_loading and not raw_input:
+                return
             remapped = self.remap_checkpoint_keys(
-                weights,
+                raw_input,
                 num_hidden_layers=self.config.num_hidden_layers,
                 kv_lora_rank=self.config.kv_lora_rank,
             )
@@ -3641,6 +3785,11 @@ class DeepseekV41WeightLoader(DeepseekV4WeightLoader):
             self._forwarded = _V41ForwardedWeights(retained, census)
             weights = ConsumableWeightsDict.take_ownership(weights, self._forwarded)
         attention_subtrees = []
+        attn_staging = (
+            self.model.__dict__.setdefault("_v41_partial_attn_staging", {})
+            if allow_partial_loading
+            else None
+        )
         for name, module in self.model.named_modules():
             if name.startswith("draft_model") or any(skip in name for skip in skip_modules):
                 continue
@@ -3652,35 +3801,91 @@ class DeepseekV41WeightLoader(DeepseekV4WeightLoader):
                 for key, value in weights.items()
                 if key.startswith(prefix)
             }
+            if allow_partial_loading:
+                attention_subtrees.append(name)
+                if not selected:
+                    continue
+                bucket = attn_staging.setdefault(name, {})
+                for sub_key, val in selected.items():
+                    t = val if isinstance(val, torch.Tensor) else val[:]
+                    bucket[sub_key] = t.detach().to(device="cpu", copy=True)
+                # If a pooling compressor's wkv/wgate halves arrived in separate raw buckets,
+                # fuse them into wkv_gate.weight once both halves are present in staging.
+                for comp_prefix in ("compressor", "indexer.compressor"):
+                    wkv_k, wgate_k = f"{comp_prefix}.wkv.weight", f"{comp_prefix}.wgate.weight"
+                    if wkv_k in bucket and wgate_k in bucket:
+                        bucket[f"{comp_prefix}.wkv_gate.weight"] = torch.cat(
+                            [bucket.pop(wkv_k), bucket.pop(wgate_k)], dim=0
+                        )
+                if isinstance(weights, ConsumableWeightsDict):
+                    weights.mark_consumed(name)
+                if not module.missing_checkpoint_keys(bucket):
+                    ready = attn_staging.pop(name)
+                    module.load_weights([ready])
+                    del ready
+                continue
             module.load_weights([selected])
             del selected
             if isinstance(weights, ConsumableWeightsDict):
                 weights.mark_consumed(name)
             attention_subtrees.append(name)
+        if allow_partial_loading:
+            return super()._load_weights_impl(
+                weights,
+                skip_modules=[*skip_modules, *attention_subtrees],
+                allow_partial_loading=True,
+            )
         return super()._load_weights_impl(
             weights, skip_modules=[*skip_modules, *attention_subtrees]
         )
 
-    def load_weights(self, weights: Dict, skip_modules: List[str] = []):
-        for module in self.model.modules():
-            if isinstance(module, DeepseekV41Engram):
-                module._gate_norm_product = None
-        result = super().load_weights(weights, skip_modules=skip_modules)
-        self.assert_load_complete()
+    def load_weights(
+        self,
+        weights: Dict,
+        skip_modules: List[str] = [],
+        allow_partial_loading: bool = False,
+    ) -> None:
+        """Load DeepSeek-V4.1 weights and verify checkpoint key coverage.
+
+        Args:
+            weights: Mapping of raw or HF-style checkpoint keys to tensors or slices.
+            skip_modules: Substring patterns for module paths to skip.
+            allow_partial_loading: Allow incremental refit buckets; split requant pairs
+                and split CSA2 attention subtrees are staged across buckets until complete.
+        """
+        if not allow_partial_loading:
+            for module in self.model.modules():
+                if isinstance(module, DeepseekV41Engram):
+                    module._gate_norm_product = None
+        result = super().load_weights(
+            weights, skip_modules=skip_modules, allow_partial_loading=allow_partial_loading
+        )
+        self.assert_load_complete(allow_partial_loading=allow_partial_loading)
         return result
 
-    def assert_load_complete(self) -> None:
+    def assert_load_complete(self, allow_partial_loading: bool = False) -> None:
         """Raise unless every forwarded key had a consumer and every parameter a source.
 
         Full-model HF-style loads skip the remap and have no census to audit.
         Context-only HF-style loads audit their filtered parameter ownership.
+        Under ``allow_partial_loading=True``, untouched parameters (``unfed``) are
+        permitted while unexpected keys still raise.
         """
         if self._forwarded is None:
             return
         unexpected, unfed = _v41_load_coverage(
             self.model, self._forwarded.all_keys, skip_modules=("draft_model",)
         )
+        if allow_partial_loading:
+            unfed = []
         if not unexpected and not unfed:
+            if allow_partial_loading:
+                logger.debug(
+                    "DeepSeek-V4.1 partial bucket: %d keys consumed; "
+                    "parameter coverage not checked.",
+                    len(self._forwarded.forwarded_keys),
+                )
+                return
             logger.info(
                 "DeepSeek-V4.1 load coverage: "
                 f"{len(self._forwarded.forwarded_keys)} forwarded + "
@@ -3923,7 +4128,30 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
         )
         return self.model.layers[:end]
 
+    def _clear_partial_staging(self) -> None:
+        super()._clear_partial_staging()
+        for attr in ("_v41_partial_raw_staging", "_v41_partial_attn_staging"):
+            staged = self.__dict__.get(attr)
+            if staged:
+                staged.clear()
+
     def post_load_weights(self):
+        raw_staged = self.__dict__.get("_v41_partial_raw_staging")
+        attn_staged = self.__dict__.get("_v41_partial_attn_staging")
+        moe_staged = self.__dict__.get("_v4_partial_moe_staging")
+        leftover: list[str] = []
+        if raw_staged:
+            leftover.extend(f"raw:{k}" for k in sorted(raw_staged))
+        if attn_staged:
+            leftover.extend(f"attn:{k}" for k in sorted(attn_staged))
+        if moe_staged:
+            leftover.extend(f"moe:{k}" for k in sorted(moe_staged))
+        if leftover:
+            self._clear_partial_staging()
+            raise ValueError(
+                "DeepSeek-V4.1 partial weight update finished with incomplete staged "
+                f"weights: {leftover[:8]}"
+            )
         super().post_load_weights()
         # Cross-layer deferral of hc_ffn.post_mapping into the next layer's fused lagged
         # entry (mHC.fused_hc_lagged): one fewer kernel per layer at decode. An engram entry and

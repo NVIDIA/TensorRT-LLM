@@ -44,6 +44,10 @@ _DEP2_TARGET = (
     "models.deepseek_v41.flash_nvfp4__sm_103__dep2.modeling."
     "ModelingV2DeepseekV41FlashNvfp4Sm103Dep2"
 )
+_CEP2_TARGET = (
+    "models.deepseek_v41.flash_nvfp4__sm_103__cep2.modeling."
+    "ModelingV2DeepseekV41FlashNvfp4Sm103Cep2"
+)
 _DEP2_IMAGES = _DEP2_TARGET + "Images"
 _TEP8_TARGET = (
     "models.deepseek_v41.flash_nvfp4__sm_103__tep8_moe_tp4_ep2.modeling."
@@ -70,6 +74,11 @@ _LAYOUTS = {
         dict(world_size=2, tp_size=2, enable_attention_dp=True, moe_ep_size=2, moe_tp_size=1),
         None,
         _DEP2_TARGET,
+    ),
+    "cep2": (
+        dict(world_size=2, tp_size=2, enable_attention_dp=False, moe_ep_size=2, moe_tp_size=1),
+        None,
+        _CEP2_TARGET,
     ),
     "tep8": (dict(world_size=8, tp_size=8, moe_ep_size=2, moe_tp_size=4), _DSPARK, _TEP8_TARGET),
     "dep8": (
@@ -224,6 +233,7 @@ _GEN_B_BALANCER = {
 CASES = [
     # ---- the deployments each target serves --------------------------------------------------------------------
     _case("dep2", "dep2", modes=("unset", "auto", "require")),
+    _case("cep2", "cep2"),
     _case("tep8-dspark", "tep8", modes=("unset", "auto", "require")),
     _case("tep8", "tep8", spec=None),
     _case("dep8-dspark", "dep8", modes=("unset", "auto", "require")),
@@ -240,6 +250,16 @@ CASES = [
     _case("auto-kv-dtype-fp8-checkpoint", "dep2",
           args=dict(kv_cache_config=KvCacheConfig(dtype="auto", tokens_per_block=128))),
     _case("dep2-cutedsl-backend", "dep2", args=dict(moe_config={"backend": "CUTEDSL"})),
+    _case("cep2-cutedsl-backend", "cep2", args=dict(moe_config={"backend": "CUTEDSL"})),
+    _case("cep2-sliding-window-128", "cep2", pretrained=lambda: _config(dict(sliding_window=128))),
+    _case("cep2-beam-width-1", "cep2", args=dict(max_beam_width=1)),
+    _case("cep2-no-block-reuse-without-encoder-replay", "cep2",
+          args=dict(kv_cache_config=KvCacheConfig(dtype="fp8_ds_mla", tokens_per_block=128, enable_block_reuse=False)),
+          env={"TRTLLM_V41_ENCODER_REPLAY": "0"}),
+    _case("cep2-bounded-replay-window-below-budget", "cep2",
+          args=dict(max_batch_size=16, max_num_tokens=513,
+                    kv_cache_config=KvCacheConfig(dtype="fp8_ds_mla", tokens_per_block=128, enable_block_reuse=True)),
+          env={"TRTLLM_V41_BOUNDED_REPLAY_TOKENS": "512"}),
     _case("tep8-trtllm-backend", "tep8", args=dict(moe_config={"backend": "TRTLLM"})),
     _case("dep8-megamoe", "dep8", mapping=dict(enable_lm_head_tp_in_adp=True), args=_megamoe(max_num_tokens=1280)),
     _case("dep8-megamoe-fused-shared-expert", "dep8", args=_megamoe(megamoe_fuse_shared_expert=True),
@@ -266,7 +286,7 @@ CASES = [
     # ---- layouts and shapes no target was written for ----------------------------------------------------------
     _case("other-width", "tep8", r"shape \(40, 7168, 384, 1280\)", spec=None,
           pretrained=lambda: _config(dict(hidden_size=7168))),
-    _case("dep2-without-adp", "dep2", "attention_dp=False", mapping=dict(enable_attention_dp=False)),
+    _case("dep2-without-adp", "dep2", target=_CEP2_TARGET, mapping=dict(enable_attention_dp=False)),
     _case("tep8-with-adp", "tep8", "attention_dp=True", spec=None, mapping=dict(enable_attention_dp=True)),
     _case("dep8-moe-tp2-ep4", "dep8", "moe_ep=4", spec=None, mapping=dict(moe_ep_size=4, moe_tp_size=2)),
     # default target layouts (admitted instead of refused)
@@ -281,6 +301,29 @@ CASES = [
     _case("unmeasured-dep12", "dep8", "not been measured", spec=None,
           mapping=dict(world_size=12, tp_size=12, moe_ep_size=12, moe_tp_size=1)),
     _case("ctx-with-dspark", "dep2", "DSPARK.*context role", spec=_DSPARK),
+    _case("cep2-with-dspark", "cep2", "DSPARK.*context role", spec=_DSPARK),
+    _case("cep2-trtllm-backend", "cep2", "moe_config.backend TRTLLM", args=dict(moe_config={"backend": "TRTLLM"})),
+    _case("cep2-breakable-prefill-graph", "cep2", "prefill_cuda_graph_backend='breakable'",
+          args=dict(prefill_cuda_graph_backend="breakable")),
+    _case("cep2-without-mnnvl", "cep2", "a platform without MNNVL", mnnvl=False),
+    _case("cep2-32-heads", "cep2", "num_attention_heads 32", pretrained=lambda: _config(dict(num_attention_heads=32))),
+    _case("cep2-sliding-window-64", "cep2", "sliding_window 64", pretrained=lambda: _config(dict(sliding_window=64))),
+    _case("cep2-return-routed-experts", "cep2", "enable_return_routed_experts",
+          args=dict(enable_return_routed_experts=True)),
+    _case("cep2-beam-width-2", "cep2", "max_beam_width 2", args=dict(max_beam_width=2)),
+    _case("cep2-max-batch-size-4097", "cep2", "max_batch_size 4097", args=dict(max_batch_size=4097)),
+    _case("cep2-load-balancer", "cep2", "moe_config.load_balancer",
+          args=dict(moe_config={"backend": "CUTEDSL", "load_balancer": {"num_slots": 384}})),
+    _case("cep2-block-reuse-without-encoder-replay", "cep2", "without Encoder replay",
+          args=dict(kv_cache_config=KvCacheConfig(dtype="fp8_ds_mla", tokens_per_block=128, enable_block_reuse=True)),
+          env={"TRTLLM_V41_ENCODER_REPLAY": "0"}),
+    _case("cep2-bounded-replay-window-at-budget", "cep2", "without Encoder replay",
+          args=dict(max_batch_size=16, max_num_tokens=512,
+                    kv_cache_config=KvCacheConfig(dtype="fp8_ds_mla", tokens_per_block=128, enable_block_reuse=True)),
+          env={"TRTLLM_V41_BOUNDED_REPLAY_TOKENS": "512"}),
+    _case("cep2-bounded-replay-on-generation", "cep2", "bounded_replay_on_generation",
+          args=dict(bounded_replay_on_generation=True)),
+    _case("cep2-vision-with-encoder", "cep2", "no image class", pretrained=lambda: _vision_config(True)),
     _case("mtp", "tep8", "MTP.*DSpark", spec=MTPDecodingConfig(max_draft_len=3)),
     _case("14-drafts-overrun-the-engram-ring", "tep8", "14 draft tokens per step",
           spec=DSparkDecodingConfig(max_draft_len=14)),
@@ -450,6 +493,19 @@ def test_routing(case, monkeypatch):
             assert got is None
         else:
             assert got is not None and _qualified(got) == want, mode
+
+
+def test_cep2_is_opt_in(monkeypatch):
+    """A deployment that leaves ``modeling_v2`` at its default keeps the built-in model at the cep2 layout."""
+    case = _case("cep2-unset", "cep2").values[0]
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: case["sm"])
+    from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+
+    monkeypatch.setattr(MnnvlMemory, "supports_mnnvl", staticmethod(lambda: case["mnnvl"]))
+    config = _model_config(case)
+    assert modeling_v2_resolve(config, _llm_args("unset", case)) is None
+    assert _qualified(modeling_v2_resolve(config, _llm_args("auto", case))) == _CEP2_TARGET
 
 
 def test_direct_constructor_limits_fallbacks(monkeypatch):

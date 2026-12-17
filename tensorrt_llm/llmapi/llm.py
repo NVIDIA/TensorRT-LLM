@@ -38,7 +38,7 @@ from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
 from tensorrt_llm.inputs.registry import (BaseMultimodalInputProcessor,
-                                          InputProcessor)
+                                          InputProcessor, _mm_data_to_counts)
 from tensorrt_llm.kv_hints import KvHintsInput
 from tensorrt_llm.llmapi import tracing
 from tensorrt_llm.metrics.enums import MetricNames
@@ -69,6 +69,7 @@ from ..inputs.prompt_embeds import (PrebuiltPromptEmbeds, PromptEmbeds,
                                     build_prompt_embeds, multimodal_item_spans,
                                     multimodal_run_spans, remap_prompt_embeds)
 from ..logger import logger
+from ..mapping import CpType
 from ..sampling_params import LogitsProcessor, SamplingParams
 from ..scheduling_params import SchedulingParams
 from .engine_client.postprocessor_hook import (PostProcessorHook,
@@ -1522,6 +1523,15 @@ class BaseLLM:
                                     (("multi_modal_data" in inputs
                                       or "multi_modal_embeddings" in inputs))):
             if 'multi_modal_data' in inputs:
+                # Before the input processor: some (VILA) encode media themselves.
+                if self.args.disable_mm_encoder and not is_gen_only:
+                    counts = _mm_data_to_counts(inputs['multi_modal_data']
+                                                or {})
+                    if any(counts.get(key) for key in MEDIA_MODALITIES):
+                        raise ValueError(
+                            "This worker runs no multimodal encoder "
+                            "(disable_mm_encoder=True). Send raw media to a "
+                            "worker that encodes it.")
                 # TODO: The current design uses a wrapper for existing input processor (input_processor_with_hash)
                 # to handle/add multimodal hashes, positions, and lengths. Now we only support image modality.
                 # In the future, we should refactor this to:
@@ -2121,9 +2131,14 @@ class BaseLLM:
         # Skip check for gen-only requests.
         if not self.args.enable_chunked_prefill and not is_gen_only:
             max_num_tokens = self.args.max_num_tokens
-            if max_num_tokens and prompt_len / self.args.parallel_config.cp_size > max_num_tokens:
+            parallel = self.args.parallel_config
+            cp_size = parallel.cp_size
+            if (cp_size > 1 and parallel.cp_config is not None
+                    and parallel.cp_config.cp_type == CpType.ULYSSES):
+                cp_size = 1
+            if max_num_tokens and prompt_len > max_num_tokens * cp_size:
                 raise RequestError(
-                    f"The prompt length ({prompt_len/self.args.parallel_config.cp_size}) should not exceed "
+                    f"The prompt length ({prompt_len / cp_size}) should not exceed "
                     f"max_num_tokens ({max_num_tokens})")
         self._check_one_model_speculative_sampling(sampling_params)
 
