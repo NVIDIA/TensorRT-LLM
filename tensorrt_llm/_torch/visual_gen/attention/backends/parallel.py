@@ -26,22 +26,23 @@ from weakref import WeakValueDictionary
 
 import torch
 import torch.distributed as dist
+import torch.distributed._functional_collectives as funcol
 import torch.nn.functional as F
 
 if TYPE_CHECKING:
     from ...mapping import VisualGenMapping
 
+from tensorrt_llm._torch.cute_dsl_utils import install_cutlass_dsl_compatibility
 from tensorrt_llm._torch.distributed import all_to_all_4d, all_to_all_5d
 
 from ....attention.backends.interface import PredefinedAttentionMask
-from .flash_attn4 import _install_cutlass_dsl_compatibility
 from .interface import AttentionBackend, AttentionTensorLayout
 
 _flash_attn_combine_import_error = None
 try:
-    _install_cutlass_dsl_compatibility()
+    install_cutlass_dsl_compatibility()
     from flash_attn.cute.interface import flash_attn_combine as _flash_attn_combine
-except (ImportError, OSError) as e:
+except (AttributeError, ImportError, OSError) as e:
     _flash_attn_combine = None
     _flash_attn_combine_import_error = e
 
@@ -340,6 +341,29 @@ def _ulysses_post_unscatter(q_5d, k_5d, v_5d, *, is_hnd):
     return torch.ops.trtllm.ulysses_post_unscatter_qkv(q_5d, k_5d, v_5d, layout)
 
 
+def _all_to_all_5d_raw(
+    input: torch.Tensor,
+    process_group: Optional[torch.distributed.ProcessGroup] = None,
+) -> torch.Tensor:
+    """Packed QKV A2A without the final Python unscatter.
+
+    Input is [B, S/P, 3, H, D]. Output is the raw receive buffer
+    [P, B, S/P, 3, H/P, D], ready for the native packed post-unscatter op.
+    """
+    world_size = torch.distributed.get_world_size(group=process_group)
+    if world_size == 1:
+        return input.unsqueeze(0)
+
+    batch, seq, qkv_count, heads, head_dim = input.shape
+    sharded_heads = heads // world_size
+    inp = input.reshape(batch, seq, qkv_count, world_size, sharded_heads, head_dim)
+    inp = inp.permute(3, 0, 1, 2, 4, 5).contiguous()
+
+    out_flat = torch.empty_like(inp.flatten())
+    torch.distributed.all_to_all_single(out_flat, inp.flatten(), group=process_group)
+    return out_flat.view_as(inp)
+
+
 class UlyssesAttention(AttentionBackend):
     """
     Ulysses Sequence Parallelism wrapper.
@@ -348,7 +372,9 @@ class UlyssesAttention(AttentionBackend):
     Not a standalone backend -- compose around a real backend (VANILLA/TRTLLM).
     Backend-specific kwargs are forwarded to the inner backend. Sequence
     lengths are updated after all-to-all, and VSA gates are redistributed with
-    the same sequence/head mapping as Q before they are forwarded.
+    the same sequence/head mapping as Q before they are forwarded. A ``kv`` plan
+    (a forward over a K/V cache) is passed through untouched: its token count is
+    the real tokens of all ranks, and rows past it after the exchange are padding.
 
     Architecture:
         Input:  [B, S/P, H, D] (sequence sharded across P processes)
@@ -357,10 +383,16 @@ class UlyssesAttention(AttentionBackend):
         Step 3: All-to-All → [B, S/P, H, D] (restore sequence sharding)
         Output: [B, S/P, H, D] (sequence sharded)
 
-    Two modes (auto-selected via ``inner_backend.support_fused_qkv()``):
-    - Unfused: 3 separate all-to-all for Q/K/V + 1 for output (4 collectives)
-    - Fused: stacks Q/K/V into [B, S/P, 3, H, D], 1 fused 5D all-to-all
-      + 1 for output (2 collectives total)
+    Three modes:
+    - Unfused: 3 separate all-to-all for Q/K/V + 1 for output (4 collectives).
+    - Inner-backend fused QKV: selected via ``inner_backend.support_fused_qkv()``.
+      Stacks Q/K/V into [B, S/P, 3, H, D], uses 1 fused 5D all-to-all, then
+      calls the inner backend with packed QKV.
+    - Packed self-attention: selected after fused QKV is unavailable when Q/K/V
+      have the same BF16 CUDA shape and the post-unscatter kernel constraints
+      are satisfied. It uses 1 fused 5D all-to-all, then a native post-unscatter
+      layout conversion before calling the inner backend with separate Q/K/V.
+    Grouped-query attention and the K/V cache path always use the unfused mode.
     """
 
     # One side stream shared across all UlyssesAttention instances on the
@@ -411,6 +443,14 @@ class UlyssesAttention(AttentionBackend):
             if process_group is not None:
                 self._pg_boxed = process_group.boxed()
 
+    @property
+    def local_kv_heads(self) -> slice:
+        """The K/V heads this rank holds after the all-to-all, as a slice of the heads
+        before it. K/V that every rank computes whole (a prompt's, read from a cache or
+        passed replicated) are cut to this slice."""
+        start = self._ulysses_rank * self.sharded_num_kv_heads
+        return slice(start, start + self.sharded_num_kv_heads)
+
     def forward(
         self,
         q: torch.Tensor,
@@ -437,9 +477,56 @@ class UlyssesAttention(AttentionBackend):
                 f"by world_size ({self.world_size})."
             )
 
-        if self.inner_backend.support_fused_qkv():
-            return self._forward_fused(q, k, v, **kwargs)
-        return self._forward_unfused(q, k, v, **kwargs)
+        if kwargs.get("kv") is not None:
+            # The plan counts the real tokens of the whole sequence and rows past it are
+            # padding. Only the upper bound can be checked here: a heavily padded short
+            # chunk is indistinguishable from a shard length.
+            rows = q.shape[1] * self.world_size
+            num_tokens = kwargs["kv"].num_tokens
+            if not 0 < num_tokens <= rows:
+                raise ValueError(
+                    f"the plan's {num_tokens} tokens must count the real tokens of the whole "
+                    f"sequence: at least 1, at most the {rows} rows after the exchange"
+                )
+        # The fused modes stack q/k/v on one axis, which needs equal head counts;
+        # grouped-query models take the per-tensor path, and so does the K/V cache
+        # path, whose backends take q, k, v separately.
+        kv = kwargs.get("kv")
+        if self.inner_backend.support_fused_qkv() and q.shape[2] == k.shape[2] and kv is None:
+            out = self._forward_fused(q, k, v, **kwargs)
+        elif kv is None and self._supports_packed_self_attention(q, k, v, kwargs):
+            out = self._forward_packed_self_attention(q, k, v, **kwargs)
+        else:
+            out = self._forward_unfused(q, k, v, **kwargs)
+        return out
+
+    def _supports_packed_self_attention(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        kwargs: Dict,
+    ) -> bool:
+        # self.world_size is the Ulysses process-group size here, not the
+        # global distributed world size.
+        if self.world_size <= 1:
+            return False
+        if self.inner_backend.preferred_layout not in (
+            AttentionTensorLayout.HND,
+            AttentionTensorLayout.NHD,
+        ):
+            return False
+        if q.shape != k.shape or q.shape != v.shape:
+            return False
+        if not q.is_cuda or q.dtype != torch.bfloat16 or q.shape[-1] % 8 != 0:
+            return False
+        if q.shape[2] % self.world_size != 0:
+            return False
+        # ulysses_packed_qkv_post_unscatter launches one block of
+        # H_local * (D / 8) threads.
+        if (q.shape[2] // self.world_size) * (q.shape[-1] // 8) > 1024:
+            return False
+        return kwargs.get("gate_compress") is None and kwargs.get("gate_fine") is None
 
     def _forward_fused(
         self,
@@ -482,6 +569,28 @@ class UlyssesAttention(AttentionBackend):
 
         return self._output_a2a(output, batch_size, seq_len)
 
+    def _forward_packed_self_attention(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        **kwargs,
+    ) -> torch.Tensor:
+        batch_size = q.shape[0]
+        qkv = torch.stack([q, k, v], dim=2)
+        qkv_5d = _all_to_all_5d_raw(qkv, self.process_group)
+        is_hnd = self.inner_backend.preferred_layout == AttentionTensorLayout.HND
+        q, k, v = torch.ops.trtllm.ulysses_packed_qkv_post_unscatter(qkv_5d, 0 if is_hnd else 1)
+
+        seq_len = q.shape[2] if is_hnd else q.shape[1]
+        kwargs["batch_size"] = batch_size
+        kwargs["seq_len"] = seq_len
+        kwargs["seq_len_kv"] = seq_len
+
+        output = self.inner_backend.forward(q=q, k=k, v=v, **kwargs)
+
+        return self._output_a2a(output, batch_size, seq_len)
+
     def _forward_unfused(
         self,
         q: torch.Tensor,
@@ -514,15 +623,14 @@ class UlyssesAttention(AttentionBackend):
         kv_seq_len_full = k.shape[1]
 
         if replicated_k is not None:
-            head_start = self._ulysses_rank * self.sharded_num_kv_heads
-            head_end = head_start + self.sharded_num_kv_heads
+            heads = self.local_kv_heads
             if replicated_k.shape[2] != self.num_kv_heads:
                 raise ValueError(
                     "Replicated K/V head count must match the pre-Ulysses head count, got "
                     f"{replicated_k.shape[2]} and {self.num_kv_heads}."
                 )
-            replicated_k = replicated_k[:, :, head_start:head_end]
-            replicated_v = replicated_v[:, :, head_start:head_end]
+            replicated_k = replicated_k[:, :, heads]
+            replicated_v = replicated_v[:, :, heads]
 
             if isinstance(self.inner_backend, Attention2DAttention):
                 kwargs.update(
@@ -689,6 +797,8 @@ class UlyssesAttention(AttentionBackend):
         makes default wait on the last push.
         Post-attention permute / SDPA / reverse A2A run in the caller's outer
         compile region for additional inductor fusion."""
+        if attn_kwargs.get("kv") is not None:
+            raise NotImplementedError("The async Ulysses path does not support a K/V cache.")
         P = self.world_size
 
         # Issue the closures in issue_order. Order is correctness-neutral (_join_async
@@ -723,7 +833,7 @@ class UlyssesAttention(AttentionBackend):
         # only instantiated for __nv_bfloat16.
         _, B_q, Sp_q, HpP_q, D_q = q_5d.shape
         is_hnd = self.inner_backend.preferred_layout == AttentionTensorLayout.HND
-        use_fused_post_unscatter = q_5d.dtype == torch.bfloat16
+        use_fused_post_unscatter = self.world_size > 1 and q_5d.dtype == torch.bfloat16
         if use_fused_post_unscatter:
             q_out, k_out, v_out = _ulysses_post_unscatter(q_5d, k_5d, v_5d, is_hnd=is_hnd)
             B = B_q
@@ -789,6 +899,57 @@ class UlyssesAttention(AttentionBackend):
     @classmethod
     def support_fused_qkv(cls) -> bool:
         return True
+
+    def support_kv_cache(self) -> bool:
+        return self.inner_backend.support_kv_cache()
+
+    def support_kv_cache_page_size(
+        self, tokens_per_page: int, dtype: Optional[torch.dtype] = None
+    ) -> bool:
+        return self.inner_backend.support_kv_cache_page_size(tokens_per_page, dtype)
+
+    def accepts_fp8_qkv(self, fp8_output: bool = False) -> bool:
+        """FP8 Q/K/V pass through when the inner backend takes them and no side stream is used."""
+        return self._async_side_stream is None and self.inner_backend.accepts_fp8_qkv(fp8_output)
+
+    def fp8_v_amax(self, qkv: torch.Tensor, num_heads: int, head_dim: int) -> torch.Tensor:
+        """|V| maximum over the Ulysses group, so every rank quantizes V with one scale."""
+        local_amax = torch.ops.trtllm.dit_v_amax(qkv, num_heads, head_dim)
+        return funcol.all_reduce(local_amax, "max", self.process_group)
+
+    def _fp8_all_to_all(self, t: torch.Tensor, scatter_dim: int, gather_dim: int) -> torch.Tensor:
+        # FP8 payloads move as int64 words (or bytes when the head dim is not a multiple of 8).
+        """All-to-all of an e4m3 tensor across the Ulysses group."""
+        word = torch.int64 if t.shape[-1] % 8 == 0 else torch.uint8
+        out = all_to_all_4d(
+            t.contiguous().view(word),
+            scatter_dim=scatter_dim,
+            gather_dim=gather_dim,
+            process_group=self.process_group,
+        )
+        return out.view(t.dtype)
+
+    def forward_fp8(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        v_descale: torch.Tensor,
+        batch_size: int,
+        seq_len: int,
+        out_scale: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """[B, S/P, H, D] e4m3 Q/K/V to [B, S/P, H, D]; scales are equal on every rank."""
+        q, k, v = (self._fp8_all_to_all(t, scatter_dim=2, gather_dim=1) for t in (q, k, v))
+        seq_len_full = q.shape[1]
+        out = self.inner_backend.forward_fp8(
+            q, k, v, v_descale, batch_size, seq_len_full, out_scale=out_scale
+        )
+        if out.dtype == torch.float8_e4m3fn:
+            return self._fp8_all_to_all(out, scatter_dim=1, gather_dim=2)
+        return all_to_all_4d(
+            out.contiguous(), scatter_dim=1, gather_dim=2, process_group=self.process_group
+        )
 
 
 class Attention2DAttention(AttentionBackend):
@@ -1096,6 +1257,10 @@ class Attention2DAttention(AttentionBackend):
             # o_recv: [N, B, shard_seq, H, D] — already stacked by source rank
 
             # lse: [B, H, seq_row] → [N, B, H, shard_seq] (grouped by dest rank)
+            assert lse.shape == (B, H, seq_row), (
+                f"forward_with_lse must return LSE as [B, H, S] = {(B, H, seq_row)}, "
+                f"got {tuple(lse.shape)}"
+            )
             lse_send = lse.view(B, H, N, shard_seq).permute(2, 0, 1, 3).contiguous()
             lse_recv = torch.empty_like(lse_send)
             torch.distributed.all_to_all_single(lse_recv, lse_send, group=self.row_process_group)
@@ -1269,6 +1434,7 @@ class RingAttention(AttentionBackend):
 
         kv_bufs[0, 0].copy_(k)
         kv_bufs[0, 1].copy_(v)
+        output_dtype = q.dtype
         for step in range(self.world_size):
             cur, nxt = step % 2, 1 - step % 2
             if step < self.world_size - 1:
@@ -1280,7 +1446,13 @@ class RingAttention(AttentionBackend):
                 attention_mask=PredefinedAttentionMask.FULL,
                 **inner_kw,
             )
+            output_dtype = block_out.dtype
             # Inner backend returns LSE as [B, H, S]; merge uses [B, S, H] with out [B, S, H, D].
+            expected = (block_out.shape[0], block_out.shape[2], block_out.shape[1])
+            assert block_lse_bh.shape == expected, (
+                f"forward_with_lse must return LSE as [B, H, S] = {expected}, "
+                f"got {tuple(block_lse_bh.shape)}"
+            )
             block_lse = block_lse_bh.transpose(1, 2).contiguous()
             if step == 0:
                 out.copy_(block_out)
@@ -1289,8 +1461,8 @@ class RingAttention(AttentionBackend):
                 self._update_out_and_lse(out, lse, block_out, block_lse)
             if step < self.world_size - 1:
                 self._ring_wait()
-        if out.dtype != q.dtype:
-            return out.to(dtype=q.dtype)
+        if out.dtype != output_dtype:
+            return out.to(dtype=output_dtype)
         return out
 
     @property

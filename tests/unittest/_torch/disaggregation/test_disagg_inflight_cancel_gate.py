@@ -29,6 +29,7 @@ from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import (
 from tensorrt_llm._torch.disaggregation.orchestration import coordinator as coordinator_module
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
 from tensorrt_llm._torch.disaggregation.orchestration.interfaces import ExecutorEffects
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
     CppMambaHybridCacheManager,
     MambaHybridCacheManagerV2,
@@ -36,6 +37,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
+from tensorrt_llm.mapping import Mapping
 
 
 @pytest.fixture(autouse=True)
@@ -53,9 +55,14 @@ def _reset_inflight_cancel_env_cache(monkeypatch):
     monkeypatch.setattr(transceiver_module, "_disagg_inflight_cancel_enabled_cache", None)
 
 
-def _make_timeout_request(request_id=7, in_progress=False):
+def _make_timeout_request(
+    request_id: int = 7, in_progress: bool = False, *, context: bool = False
+) -> SimpleNamespace:
+    """Model the request role independently of its transfer progress."""
     return SimpleNamespace(
         is_attention_dp_dummy=False,
+        is_generation_only_request=not context,
+        is_context_only_request=context,
         py_kv_transfer_timed_out=True,
         py_request_id=request_id,
         is_disagg_generation_transmission_in_progress=in_progress,
@@ -63,11 +70,14 @@ def _make_timeout_request(request_id=7, in_progress=False):
     )
 
 
-def _make_response_handler_stub(active_requests, tp_allgather_result):
+def _make_response_handler_stub(
+    active_requests: list[SimpleNamespace], tp_allgather_result: list[bool]
+) -> tuple[PyExecutor, Mock]:
     """Executor with a real coordinator and real adapter wiring; only the
     transceiver, dist and the executor's own error/response primitives are
     mocked."""
     executor = object.__new__(PyExecutor)
+    executor.kv_connector_manager = None
     executor.active_requests = list(active_requests)
     executor.canceled_req_ids = []
     executor.perf_manager = Mock()
@@ -85,10 +95,10 @@ def _make_response_handler_stub(active_requests, tp_allgather_result):
     executor._enqueue_responses = Mock()
     executor._terminate_request = Mock()
     executor._handle_errors = Mock()
-    executor._timeout_cleanup_order = Mock()
-    executor._timeout_cleanup_order.attach_mock(executor.dist.tp_allgather_int64, "vote")
-    executor._timeout_cleanup_order.attach_mock(executor._handle_errors, "handle")
-    return executor
+    cleanup_order = Mock()
+    cleanup_order.attach_mock(executor.dist.tp_allgather_int64, "vote")
+    cleanup_order.attach_mock(executor._handle_errors, "handle")
+    return executor, cleanup_order
 
 
 def _registry_over(active: list, canceled=()) -> SimpleNamespace:
@@ -120,7 +130,6 @@ def _make_reap_coordinator(*, requests_in_transfer, inflight_cancel_supported=Tr
         effects=effects,
         registry=_registry_over([]),
         enable_attention_dp=False,
-        force_terminate_ctx_for_partial_reuse=False,
     )
     return coordinator, transceiver, effects
 
@@ -149,7 +158,7 @@ def test_unsupported_transceiver_warns_once(monkeypatch):
 
 def test_flag_unset_generation_timeout_uses_rank_uniform_cleanup():
     request = _make_timeout_request()
-    executor = _make_response_handler_stub([request], [True, False])
+    executor, cleanup_order = _make_response_handler_stub([request], [True, False])
 
     PyExecutor._handle_responses(executor)
     executor.disagg.handle_timeouts_synced()
@@ -162,7 +171,7 @@ def test_flag_unset_generation_timeout_uses_rank_uniform_cleanup():
         requests=[request],
         charge_budget=False,
     )
-    assert executor._timeout_cleanup_order.mock_calls == [
+    assert cleanup_order.mock_calls == [
         call.vote([True]),
         call.handle(
             error_msg="Request timed out (KV transfer)",
@@ -173,7 +182,7 @@ def test_flag_unset_generation_timeout_uses_rank_uniform_cleanup():
 
 
 def test_flag_unset_generation_timeout_peer_enters_cleanup():
-    executor = _make_response_handler_stub([], [False, True])
+    executor, cleanup_order = _make_response_handler_stub([], [False, True])
 
     PyExecutor._handle_responses(executor)
     executor.disagg.handle_timeouts_synced()
@@ -185,7 +194,7 @@ def test_flag_unset_generation_timeout_peer_enters_cleanup():
         requests=[],
         charge_budget=False,
     )
-    assert executor._timeout_cleanup_order.mock_calls == [
+    assert cleanup_order.mock_calls == [
         call.vote([False]),
         call.handle(
             error_msg="Request timed out (KV transfer)",
@@ -197,7 +206,7 @@ def test_flag_unset_generation_timeout_peer_enters_cleanup():
 
 def test_flag_unset_generation_timeout_keeps_uncancellable_request_active():
     request = _make_timeout_request(in_progress=True)
-    executor = _make_response_handler_stub([request], [False, False])
+    executor, _ = _make_response_handler_stub([request], [False, False])
     executor.kv_cache_transceiver.cancel_request.return_value = False
 
     PyExecutor._handle_responses(executor)
@@ -212,7 +221,7 @@ def test_flag_unset_generation_timeout_keeps_uncancellable_request_active():
 def test_enabled_generation_timeout_waits_for_inflight_terminal_state(monkeypatch):
     request = _make_timeout_request(in_progress=True)
     request.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
-    executor = _make_response_handler_stub([request], [False, False])
+    executor, _ = _make_response_handler_stub([request], [False, False])
     monkeypatch.setattr(coordinator_module, "is_disagg_inflight_cancel_enabled", lambda: True)
 
     PyExecutor._handle_responses(executor)
@@ -226,7 +235,7 @@ def test_enabled_generation_timeout_waits_for_inflight_terminal_state(monkeypatc
 def test_enabled_generation_timeout_fails_transfer_that_completed_late(monkeypatch):
     request = _make_timeout_request(in_progress=False)
     request.state = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
-    executor = _make_response_handler_stub([request], [True, False])
+    executor, _ = _make_response_handler_stub([request], [True, False])
     monkeypatch.setattr(coordinator_module, "is_disagg_inflight_cancel_enabled", lambda: True)
 
     PyExecutor._handle_responses(executor)
@@ -242,7 +251,7 @@ def test_enabled_generation_timeout_fails_transfer_that_completed_late(monkeypat
 
 
 def test_flag_unset_context_timeout_preserves_legacy_cleanup():
-    request = _make_timeout_request()
+    request = _make_timeout_request(context=True)
     request.py_kv_transfer_start_time = 1.0
     request.state = LlmRequestState.DISAGG_CONTEXT_TRANS_IN_PROGRESS
     coordinator, transceiver, effects = _make_reap_coordinator(
@@ -261,7 +270,7 @@ def test_flag_unset_context_timeout_preserves_legacy_cleanup():
 
 
 def test_enabled_context_timeout_defers_cleanup_until_cpp_terminal_state(monkeypatch):
-    request = _make_timeout_request()
+    request = _make_timeout_request(context=True)
     request.py_kv_transfer_start_time = 1.0
     request.state = LlmRequestState.DISAGG_CONTEXT_TRANS_IN_PROGRESS
     coordinator, transceiver, effects = _make_reap_coordinator(
@@ -297,17 +306,20 @@ def test_context_transfer_error_keeps_request_active_until_all_owners_release():
     effects.terminate_request.assert_not_called()
 
 
-def test_user_cancel_waits_for_context_transfer_owners(monkeypatch):
+def test_user_cancel_waits_for_context_transfer_owners(monkeypatch: pytest.MonkeyPatch) -> None:
     request = SimpleNamespace(
         state=LlmRequestState.DISAGG_TRANS_ERROR,
         py_request_id=7,
         is_child=False,
         is_context_only_request=True,
+        is_generation_only_request=False,
         py_kv_transfer_timed_out=True,
         py_decoding_iter=3,
         finish_by_reason=Mock(),
     )
     executor = object.__new__(PyExecutor)
+    executor.kv_connector_manager = None
+    executor.enable_attention_dp = False
     executor.active_requests = [request]
     executor.canceled_req_ids = [request.py_request_id]
     executor.waiting_queue = Mock()
@@ -349,8 +361,9 @@ def test_flag_unset_generation_driver_skips_cancel_pipeline():
     effects.fail_requests.assert_not_called()
 
 
-def test_preclassified_fatal_error_keeps_adp_response_collectives_aligned():
+def test_preclassified_fatal_error_keeps_adp_response_collectives_aligned() -> None:
     executor = object.__new__(PyExecutor)
+    executor.kv_connector_manager = None
     executor._fatal_error = RuntimeError("already fatal")
     executor._error_budget = Mock()
     executor.is_shutdown = False
@@ -382,6 +395,10 @@ def test_preclassified_fatal_error_keeps_adp_response_collectives_aligned():
     executor.executor_request_queue.enqueue_shutdown_request.assert_called_once_with()
 
 
+def _create_transceiver(config: CacheTransceiverConfig):
+    return transceiver_module.create_kv_cache_transceiver(Mapping(), Mock(), Mock(), Mock(), config)
+
+
 @pytest.mark.parametrize(
     "backend,runtime,nixl_backend",
     [
@@ -398,7 +415,7 @@ def test_feature_opt_in_rejects_unqualified_config(monkeypatch, backend, runtime
     config = CacheTransceiverConfig(backend=backend, transceiver_runtime=runtime)
 
     with pytest.raises(ValueError, match="currently supported only"):
-        transceiver_module.create_kv_cache_transceiver(Mock(), Mock(), Mock(), Mock(), config)
+        _create_transceiver(config)
 
 
 @pytest.mark.parametrize("nixl_backend", [None, "UCX"])
@@ -411,7 +428,7 @@ def test_feature_opt_in_accepts_cpp_nixl_ucx(monkeypatch, nixl_backend):
     constructor = Mock(return_value=expected)
     monkeypatch.setattr(transceiver_module, "BindKvCacheTransceiver", constructor)
 
-    result = transceiver_module.create_kv_cache_transceiver(Mock(), Mock(), Mock(), Mock(), config)
+    result = _create_transceiver(config)
 
     assert result is expected
     assert config.backend == "NIXL"
@@ -432,7 +449,7 @@ def test_feature_opt_in_rejects_unsupported_transfer_mode(monkeypatch, unsupport
     config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime="CPP")
 
     with pytest.raises(ValueError, match="currently supported only"):
-        transceiver_module.create_kv_cache_transceiver(Mock(), Mock(), Mock(), Mock(), config)
+        _create_transceiver(config)
 
 
 def test_feature_opt_in_requires_finite_transfer_timeout(monkeypatch):
@@ -442,7 +459,7 @@ def test_feature_opt_in_requires_finite_transfer_timeout(monkeypatch):
     )
 
     with pytest.raises(ValueError, match="finite kv_transfer_timeout_ms"):
-        transceiver_module.create_kv_cache_transceiver(Mock(), Mock(), Mock(), Mock(), config)
+        _create_transceiver(config)
 
 
 def test_feature_opt_in_rejects_default_backend(monkeypatch):
@@ -451,7 +468,7 @@ def test_feature_opt_in_rejects_default_backend(monkeypatch):
     config = CacheTransceiverConfig(backend="DEFAULT")
 
     with pytest.raises(ValueError, match="backend='DEFAULT'"):
-        transceiver_module.create_kv_cache_transceiver(Mock(), Mock(), Mock(), Mock(), config)
+        _create_transceiver(config)
 
 
 def test_feature_opt_in_rejects_ambiguous_legacy_backend_env(monkeypatch):
@@ -461,7 +478,7 @@ def test_feature_opt_in_rejects_ambiguous_legacy_backend_env(monkeypatch):
     config = CacheTransceiverConfig(backend="DEFAULT")
 
     with pytest.raises(ValueError, match="multiple legacy backend selectors"):
-        transceiver_module.create_kv_cache_transceiver(Mock(), Mock(), Mock(), Mock(), config)
+        _create_transceiver(config)
 
 
 def test_feature_opt_in_explicit_backend_ignores_legacy_selectors(monkeypatch):
@@ -473,7 +490,7 @@ def test_feature_opt_in_explicit_backend_ignores_legacy_selectors(monkeypatch):
     constructor = Mock(return_value=expected)
     monkeypatch.setattr(transceiver_module, "BindKvCacheTransceiver", constructor)
 
-    result = transceiver_module.create_kv_cache_transceiver(Mock(), Mock(), Mock(), Mock(), config)
+    result = _create_transceiver(config)
 
     assert result is expected
     constructor.assert_called_once()
@@ -493,7 +510,7 @@ def test_flag_unset_preserves_existing_backend_selection(monkeypatch):
     constructor = Mock(return_value=expected)
     monkeypatch.setattr(transceiver_module, "BindKvCacheTransceiver", constructor)
 
-    result = transceiver_module.create_kv_cache_transceiver(Mock(), Mock(), Mock(), Mock(), config)
+    result = _create_transceiver(config)
 
     assert result is expected
     assert config.backend == "UCX"
@@ -507,7 +524,9 @@ def test_flag_unset_preserves_python_transceiver(monkeypatch):
     fake_module = SimpleNamespace(KvCacheTransceiverV2=constructor)
     monkeypatch.setitem(sys.modules, "tensorrt_llm._torch.disaggregation.transceiver", fake_module)
 
-    result = transceiver_module.create_kv_cache_transceiver(Mock(), Mock(), Mock(), Mock(), config)
+    result = transceiver_module.create_kv_cache_transceiver(
+        Mapping(), Mock(), Mock(spec=KVCacheManagerV2), Mock(), config
+    )
 
     assert result is expected
     constructor.assert_called_once()
@@ -522,7 +541,7 @@ def test_python_nixl_transceiver_accepts_v2_mamba_manager(monkeypatch):
     manager = object.__new__(MambaHybridCacheManagerV2)
 
     result = transceiver_module.create_kv_cache_transceiver(
-        Mock(), Mock(), manager, Mock(), config, manager
+        Mapping(), Mock(), manager, Mock(), config, manager
     )
 
     assert result is expected
@@ -536,7 +555,7 @@ def test_cpp_runtime_rejects_v2_mamba_manager(runtime):
 
     with pytest.raises(ValueError, match="requires transceiver_runtime='PYTHON'"):
         transceiver_module.create_kv_cache_transceiver(
-            Mock(), Mock(), manager, Mock(), config, manager
+            Mapping(), Mock(), manager, Mock(), config, manager
         )
 
 
@@ -546,7 +565,7 @@ def test_python_runtime_rejects_cpp_mamba_manager():
 
     with pytest.raises(ValueError, match="cannot drive CppMambaHybridCacheManager"):
         transceiver_module.create_kv_cache_transceiver(
-            Mock(), Mock(), manager, Mock(), config, manager
+            Mapping(), Mock(), manager, Mock(), config, manager
         )
 
 
@@ -559,7 +578,7 @@ def test_cpp_runtime_keeps_cpp_mamba_manager(monkeypatch, runtime):
     monkeypatch.setattr(transceiver_module, "BindKvCacheTransceiver", constructor)
 
     result = transceiver_module.create_kv_cache_transceiver(
-        Mock(), Mock(), manager, Mock(), config, manager
+        Mapping(), Mock(), manager, Mock(), config, manager
     )
 
     assert result is expected
@@ -573,7 +592,7 @@ def test_flag_unset_preserves_libfabric_selection(monkeypatch):
     constructor = Mock(return_value=expected)
     monkeypatch.setattr(transceiver_module, "BindKvCacheTransceiver", constructor)
 
-    result = transceiver_module.create_kv_cache_transceiver(Mock(), Mock(), Mock(), Mock(), config)
+    result = _create_transceiver(config)
 
     assert result is expected
     constructor.assert_called_once()
@@ -594,7 +613,7 @@ def test_flag_unset_preserves_legacy_backend_env(monkeypatch, selector, expected
     constructor = Mock(return_value=object())
     monkeypatch.setattr(transceiver_module, "BindKvCacheTransceiver", constructor)
 
-    transceiver_module.create_kv_cache_transceiver(Mock(), Mock(), Mock(), Mock(), config)
+    _create_transceiver(config)
 
     assert config.backend == expected_backend
     constructor.assert_called_once()
@@ -611,7 +630,7 @@ def test_flag_unset_preserves_legacy_backend_env_precedence(monkeypatch):
     config = CacheTransceiverConfig(backend="DEFAULT", transceiver_runtime="CPP")
     monkeypatch.setattr(transceiver_module, "BindKvCacheTransceiver", Mock())
 
-    transceiver_module.create_kv_cache_transceiver(Mock(), Mock(), Mock(), Mock(), config)
+    _create_transceiver(config)
 
     assert config.backend == "NIXL"
 

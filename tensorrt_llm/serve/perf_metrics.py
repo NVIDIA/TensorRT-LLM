@@ -47,20 +47,21 @@ Streaming responses carry the same fields in a named SSE event after ``[DONE]``:
     }
 """
 
-import asyncio
 import json
 import math
-import os
-import socket
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
 
 from tensorrt_llm._utils import AdjustedSteadyClock
 from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.logger import logger
+from tensorrt_llm.metrics.perf_utils import _input_processing_observer
+from tensorrt_llm.serve._base.jsonl_writer import JsonlRecordWriter
 from tensorrt_llm.serve._perf_metrics_schema import (
+    SERVER_TIMING_HEADER,
     DisaggPerfMetricsRecord,
     PerfMetrics,
     PerfMetricsRecord,
@@ -194,7 +195,6 @@ class DisaggPerfMetricsCollector:
         return self._metrics[key]
 
 
-SERVER_TIMING_HEADER = "Server-Timing"
 START_END_TIME_HEADER = "X-TRTLLM-Start-End-Time"
 STEP_METRICS_HEADER = "X-TRTLLM-Step-Metrics"
 CTX_CHUNK_METRICS_HEADER = "X-TRTLLM-Ctx-Chunk-Metrics"
@@ -277,6 +277,10 @@ def build_request_metrics_record(
         "timing_metrics": timing_metrics,
         "kv_cache_metrics": {name: getattr(metrics.kv_cache_metrics, name) for name in _KV_FIELDS},
     }
+    if raw_request is not None:
+        input_metrics = getattr(raw_request.state, "input_processing_metrics", None)
+        if input_metrics:
+            phase_record["input_processing_metrics"] = dict(input_metrics)
     speculative = metrics.speculative_decoding
     if speculative.total_draft_tokens > 0:
         phase_record["speculative_decoding"] = {
@@ -357,6 +361,11 @@ def build_metrics_headers(records: List[Dict[str, Any]]) -> Dict[str, str]:
                 duration = _elapsed_ms(timing, start, end)
                 if duration is not None:
                     values[SERVER_TIMING_HEADER].append(f"{phase}_{name};dur={duration:.6f}")
+
+            for name, seconds in phase_record.get("input_processing_metrics", {}).items():
+                values[SERVER_TIMING_HEADER].append(
+                    f"{phase}_input_{name};dur={seconds * 1000:.6f}"
+                )
 
             breakdown = phase_record.get("time_breakdown_metrics") or {}
             for header, key, label in (
@@ -444,6 +453,13 @@ def build_metrics_record_from_headers(
                 timing_metrics.setdefault(field, arrival_time + durations[name])
 
     phase_record = {"metrics_headers": metrics_headers}
+    input_metrics = {
+        name[len("input_") :]: seconds
+        for name, seconds in durations.items()
+        if name.startswith("input_")
+    }
+    if input_metrics:
+        phase_record["input_processing_metrics"] = input_metrics
     if timing_metrics:
         phase_record["timing_metrics"] = timing_metrics
     return {
@@ -560,6 +576,8 @@ def _jsonl_perf_metrics(phase_record: Dict[str, Any]) -> PerfMetrics:
         perf_metrics["kv_cache_metrics"] = phase_record["kv_cache_metrics"]
     if "speculative_decoding" in phase_record:
         perf_metrics["speculative_decoding"] = phase_record["speculative_decoding"]
+    if "input_processing_metrics" in phase_record:
+        perf_metrics["input_processing_metrics"] = phase_record["input_processing_metrics"]
 
     timing_metrics = dict(perf_metrics.get("timing_metrics", {}))
     if not timing_metrics.get("kv_cache_size"):
@@ -647,105 +665,28 @@ def _jsonl_record(record: Dict[str, Any]) -> PerfMetricsRecord:
     return disagg_record
 
 
-class PerfMetricsJsonlWriter:
-    """Best-effort bounded JSONL writer shared by both serving apps."""
+class PerfMetricsJsonlWriter(JsonlRecordWriter):
+    """Best-effort bounded JSONL writer shared by both serving apps.
+
+    One ``perf_metrics-<server_kind>-<hostname>-<pid>-<timestamp>.jsonl`` file per server
+    process, each completed request record written in the :mod:`_perf_metrics_schema` shape.
+    """
+
+    # ``_jsonl_record`` raises KeyError for a record without the phases the schema needs.
+    malformed_record_errors = (KeyError, *JsonlRecordWriter.malformed_record_errors)
 
     def __init__(self, output_dir: Optional[str], server_kind: str):
-        self._output_dir = Path(output_dir) if output_dir else None
-        self._server_kind = server_kind
-        self._queue: asyncio.Queue = asyncio.Queue(maxsize=_WRITER_QUEUE_SIZE)
-        self._task: Optional[asyncio.Task] = None
-        self._path: Optional[Path] = None
-        self.dropped_records = 0
-        self._write_error_count = 0
+        super().__init__(
+            output_dir,
+            file_prefix=f"perf_metrics-{server_kind}",
+            subject="performance metrics",
+            queue_size=_WRITER_QUEUE_SIZE,
+            batch_size=_WRITER_BATCH_SIZE,
+            shutdown_timeout=_WRITER_SHUTDOWN_TIMEOUT_SECONDS,
+        )
 
-    async def start(self) -> None:
-        if self._output_dir is None or self._task is not None:
-            return
-        try:
-            self._output_dir.mkdir(parents=True, exist_ok=True)
-            timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            filename = (
-                f"perf_metrics-{self._server_kind}-{socket.gethostname()}-"
-                f"{os.getpid()}-{timestamp}.jsonl"
-            )
-            self._path = self._output_dir / filename
-            self._task = asyncio.create_task(self._run())
-        except OSError as error:
-            logger.error("Disabling performance metrics JSONL output: %s", error)
-            self._output_dir = None
-
-    def submit(self, record: Dict[str, Any]) -> None:
-        if self._task is None:
-            return
-        try:
-            self._queue.put_nowait(record)
-        except asyncio.QueueFull:
-            self.dropped_records += 1
-            if self.dropped_records == 1 or self.dropped_records % 1000 == 0:
-                logger.warning("Dropped %d performance metrics records", self.dropped_records)
-
-    async def close(self) -> None:
-        if self._task is None:
-            return
-        task = self._task
-        try:
-            await asyncio.wait_for(
-                self._queue.put(None),
-                timeout=_WRITER_SHUTDOWN_TIMEOUT_SECONDS,
-            )
-            await asyncio.wait_for(task, timeout=_WRITER_SHUTDOWN_TIMEOUT_SECONDS)
-        except asyncio.TimeoutError:
-            logger.warning(
-                "Timed out flushing performance metrics JSONL; dropping remaining records"
-            )
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-        finally:
-            self._task = None
-
-    async def _run(self) -> None:
-        stop = False
-        while not stop:
-            item = await self._queue.get()
-            if item is None:
-                return
-            records = [item]
-            while len(records) < _WRITER_BATCH_SIZE:
-                try:
-                    item = self._queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
-                if item is None:
-                    stop = True
-                    break
-                records.append(item)
-            serialized = []
-            for record in records:
-                try:
-                    item = _jsonl_record(record)
-                    serialized.append(
-                        json.dumps(item, separators=(",", ":"), allow_nan=False) + "\n"
-                    )
-                except (KeyError, TypeError, ValueError) as error:
-                    self.dropped_records += 1
-                    if self.dropped_records == 1 or self.dropped_records % 1000 == 0:
-                        logger.warning("Dropped malformed performance metrics record: %s", error)
-            if not serialized:
-                continue
-            try:
-                data = "".join(serialized)
-                await asyncio.to_thread(self._write, data)
-            except OSError as error:
-                self.dropped_records += len(serialized)
-                self._write_error_count += 1
-                if self._write_error_count == 1:
-                    logger.warning("Failed to write performance metrics JSONL: %s", error)
-
-    def _write(self, data: str) -> None:
-        if self._path is not None:
-            with self._path.open("a", encoding="utf-8") as output:
-                output.write(data)
+    def _serialize(self, record: Dict[str, Any]) -> str:
+        return super()._serialize(_jsonl_record(record))
 
 
 def build_metrics_sse_event(headers: Dict[str, str]) -> bytes:
@@ -756,73 +697,26 @@ def build_metrics_sse_event(headers: Dict[str, str]) -> bytes:
     return (f"event: {SSE_METRICS_EVENT}\ndata: {payload}\n\n").encode()
 
 
-class PerfMetricsMiddleware:
-    """Expose request metrics and optionally persist completed records."""
+@contextmanager
+def _input_processing_context(
+    state: dict[str, Any],
+    observer: Callable[[str, float, str | None], None] | None = None,
+) -> Iterator[None]:
+    """Keep input timings local to one HTTP request or background batch item."""
+    input_metrics: dict[str, float] = {}
+    state["input_processing_metrics"] = input_metrics
+    input_lock = threading.Lock()
 
-    def __init__(
-        self,
-        app: Any,
-        expose_headers: bool,
-        writer: Optional[PerfMetricsJsonlWriter] = None,
-        adjusted_clock: Optional[AdjustedSteadyClock] = None,
-    ):
-        self._app = app
-        self._expose_headers = expose_headers
-        self._writer = writer
-        self._adjusted_clock = adjusted_clock
+    def observe_input(stage: str, seconds: float, modality: str | None) -> None:
+        name = f"media_{stage}_{modality}" if modality is not None else stage
+        # Concurrent media decode workers share this bounded request record.
+        with input_lock:
+            input_metrics[name] = input_metrics.get(name, 0.0) + seconds
+        if observer is not None:
+            observer(stage, seconds, modality)
 
-    async def __call__(self, scope: Dict[str, Any], receive: Any, send: Any) -> None:
-        if scope["type"] != "http":
-            await self._app(scope, receive, send)
-            return
-        is_stream = False
-        metrics_headers = None
-        records = scope.setdefault("state", {}).setdefault("perf_metrics_records", [])
-        return_metrics = self._expose_headers and any(
-            name.lower() == _RETURN_METRICS_HEADER_BYTES and value.strip() == b"1"
-            for name, value in scope.get("headers", [])
-        )
-
-        async def send_metrics(message: Dict[str, Any]) -> None:
-            nonlocal is_stream, metrics_headers
-            if message["type"] == "http.response.start":
-                headers = list(message.get("headers", []))
-                is_stream = any(
-                    key.lower() == b"content-type" and b"text/event-stream" in value.lower()
-                    for key, value in headers
-                )
-                if records and return_metrics and not is_stream:
-                    metrics_headers = build_metrics_headers(records)
-                    public_headers = _limit_metrics_headers(metrics_headers)
-                    headers.extend(
-                        (name.encode(), value.encode()) for name, value in public_headers.items()
-                    )
-                if return_metrics and self._adjusted_clock is not None:
-                    receive_time = scope.get("state", {}).get("server_arrival_time")
-                    if receive_time is not None:
-                        clock_sync = build_clock_sync_header(
-                            receive_time,
-                            self._adjusted_clock.now(),
-                        )
-                        headers.append((_CLOCK_SYNC_HEADER_BYTES, clock_sync.encode()))
-                message["headers"] = headers
-
-            elif message["type"] == "http.response.body" and not message.get("more_body", False):
-                if records:
-                    if metrics_headers is None:
-                        metrics_headers = build_metrics_headers(records)
-                    if self._writer is not None:
-                        for record in records:
-                            self._writer.submit(record)
-                    if return_metrics and is_stream:
-                        message["body"] = message.get("body", b"") + build_metrics_sse_event(
-                            metrics_headers
-                        )
-                        try:
-                            await send(message)
-                        except OSError:
-                            pass
-                        return
-            await send(message)
-
-        await self._app(scope, receive, send_metrics)
+    token = _input_processing_observer.set(observe_input)
+    try:
+        yield
+    finally:
+        _input_processing_observer.reset(token)

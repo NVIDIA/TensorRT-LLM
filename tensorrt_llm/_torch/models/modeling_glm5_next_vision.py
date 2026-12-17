@@ -26,7 +26,20 @@ version is documented in the deployment guide.
 
 import copy
 import re
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from bisect import bisect_left
+from dataclasses import replace
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Protocol,
+    Sequence,
+    Tuple,
+    cast,
+)
 
 import numpy as np
 import torch
@@ -34,7 +47,6 @@ import torch.nn as nn
 from PIL import Image
 from transformers import AutoProcessor, AutoTokenizer, PretrainedConfig, PreTrainedModel
 
-from tensorrt_llm._torch.models.modeling_multimodal_utils import _is_mm_disagg
 from tensorrt_llm._utils import prefer_pinned
 
 from ...inputs import (
@@ -44,8 +56,13 @@ from ...inputs import (
     TextPrompt,
     register_input_processor,
 )
-from ...inputs.multimodal import MultimodalParams
+from ...inputs.multimodal import (
+    MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+    MultimodalItemMetadata,
+    MultimodalParams,
+)
 from ...inputs.registry import BaseMultimodalDummyInputsBuilder, BaseMultimodalInputProcessor
+from ...inputs.video import VideoFrameSampler, VideoSamplingSpec, VideoSource, prepare_video_inputs
 from ...logger import logger
 from ...sampling_params import SamplingParams
 from ..attention.attention import Attention
@@ -68,13 +85,12 @@ else:  # pragma: no cover - CPU / no-flashinfer environments
     flashinfer_apply_rope_with_cos_sin_cache_inplace = None
 from .modeling_auto import AutoModelForCausalLM
 from .modeling_glm5_next import Glm5NextForCausalLM, glm5_next_attention_mapping
-from .modeling_multimodal_encoder import MultimodalEncoderMixin
+from .modeling_multimodal_encoder import MultimodalEncoderMixin, prepare_encoder_attn_metadata
 from .modeling_multimodal_mixin import (
     EncoderGroup,
     MultimodalModelMixin,
     encode_multimodal_by_groups,
 )
-from .modeling_qwen2vl import _prepare_qwen_vl_vision_attn_metadata
 from .modeling_utils import (
     ModelConfig,
     QuantConfig,
@@ -91,24 +107,12 @@ from .multimodal_encoder_graph import (
 )
 
 if TYPE_CHECKING:
+    from transformers.video_processing_utils import BaseVideoProcessor
+
     from ...llmapi.llm_args import MultimodalEncoderCudaGraphConfig
+    from ..recurrent_state_spec import RecurrentStateSpec
 
 _VISION_WEIGHT_PREFIX = "model.visual"
-
-
-def _image_encoder_cuda_graph_config(
-    model_config: ModelConfig[PretrainedConfig],
-) -> Optional["MultimodalEncoderCudaGraphConfig"]:
-    mm_config = model_config.multimodal_config
-    if mm_config is None or mm_config.encoder_cuda_graph is None:
-        return None
-    unknown = set(mm_config.encoder_cuda_graph) - {"image"}
-    if unknown:
-        raise ValueError(
-            "glm5_next: unsupported multimodal encoder CUDA graph modalities "
-            f"{sorted(unknown)}; only 'image' is supported"
-        )
-    return mm_config.encoder_cuda_graph.get("image")
 
 
 def _text_dtype(model_config: ModelConfig[PretrainedConfig]) -> torch.dtype:
@@ -175,6 +179,10 @@ class Glm5NextVisionAttention(Attention):
                 not model_config.mapping.enable_attention_dp and model_config.mapping.tp_size > 1
             ),
             head_dim=config.hidden_size // config.num_heads,
+            # Vision attention runs from the outer VL wrapper, outside the
+            # compiled LM region. Unregistered, compiled LM attention lookups
+            # never resolve a vision layer (same as Qwen2_5_VLVisionAttention).
+            register_to_config=False,
         )
         # Backend resolution can substitute an implementation; require plain
         # TRTLLM metadata and full-attention semantics after construction too.
@@ -187,13 +195,6 @@ class Glm5NextVisionAttention(Attention):
         # Per-head Q/K RMSNorm over head_dim, weights replicated across TP.
         self.q_norm = RMSNorm(hidden_size=self.head_dim, eps=config.rms_norm_eps, dtype=dtype)
         self.k_norm = RMSNorm(hidden_size=self.head_dim, eps=config.rms_norm_eps, dtype=dtype)
-        # Vision attention runs from the outer VL wrapper, outside the
-        # compiled LM region. Unregister from the shared attn-layer metadata
-        # map so compiled LM attention lookups never resolve a vision layer
-        # (same contract as Qwen2_5_VLVisionAttention).
-        if self.register_to_config:
-            model_config.extra_attrs.get("attn_layers", {}).pop(self.layer_idx_str, None)
-            self.register_to_config = False
 
     def forward(
         self,
@@ -358,6 +359,7 @@ class Glm5NextVisionPatchMerger(nn.Module):
             allreduce_strategy=model_config.allreduce_strategy,
         )
         # One fused gate|up GEMM + the clamped-swiglu kernel, as in the blocks.
+        local_context_dim = context_dim // mapping.tp_size
         self.gate_up_proj = Linear(
             dim,
             context_dim * 2,
@@ -366,6 +368,10 @@ class Glm5NextVisionPatchMerger(nn.Module):
             weights_loading_config=WeightsLoadingConfig(
                 weight_mode=WeightMode.FUSED_GATE_UP_LINEAR
             ),
+            fused_weight_shard_indices_mapping={
+                "gate": (0, local_context_dim),
+                "up": (local_context_dim, local_context_dim),
+            },
             **common,
         )
         self.down_proj = Linear(
@@ -382,6 +388,8 @@ class Glm5NextVisionPatchMerger(nn.Module):
 class Glm5NextVisionModel(nn.Module, MultimodalEncoderMixin):
     """The GLM vision tower: patch embed → 24 blocks → post-norm →
     downsample → projector. Context-only, ``kv_cache_manager=None``."""
+
+    encoder_cuda_graph_modality = "image"
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig]) -> None:
         super().__init__()
@@ -443,7 +451,7 @@ class Glm5NextVisionModel(nn.Module, MultimodalEncoderMixin):
         # Optional CUDA-graph replay of the block stack (see
         # `enable_blocks_cuda_graph`); opted in through
         # `multimodal_config.encoder_cuda_graph["image"]`.
-        self._encoder_cuda_graph_config = _image_encoder_cuda_graph_config(model_config)
+        self.configure_encoder_cuda_graph(model_config.multimodal_config)
         self._blocks_graph_runner: Optional[MultimodalEncoderGraphRunner] = None
 
     @property
@@ -451,24 +459,11 @@ class Glm5NextVisionModel(nn.Module, MultimodalEncoderMixin):
         return self.patch_embed.proj.weight.device
 
     # -- block-stack CUDA graphs ---------------------------------------------
-    def enable_blocks_cuda_graph(
-        self,
-        config: Optional["MultimodalEncoderCudaGraphConfig"] = None,
-        *,
-        device: Optional[torch.device] = None,
-    ) -> None:
-        """Capture the 24-block loop for every configured bucket.
-
-        Weights must already live on the CUDA device. The eager prelude
-        (patch embed, rotary tables) and tail (post norm, downsample, merger)
-        stay outside the graph; a request whose (num_images, total_patches)
-        matches no bucket falls back to the eager block loop.
-        """
-        config = config if config is not None else self._encoder_cuda_graph_config
-        if config is None or self._blocks_graph_runner is not None:
-            return
+    def _build_blocks_graph_runner(
+        self, config: "MultimodalEncoderCudaGraphConfig"
+    ) -> MultimodalEncoderGraphRunner:
         dtype = self.patch_embed.proj.weight.dtype
-        runner = MultimodalEncoderGraphRunner(
+        return MultimodalEncoderGraphRunner(
             encoder_fn=self._encoder_graph_fn,
             metadata_provider=_Glm5NextVisionGraphMetadataProvider(self),
             input_specs={
@@ -479,8 +474,6 @@ class Glm5NextVisionModel(nn.Module, MultimodalEncoderMixin):
             output_specs={"x": 0},
             config=config,
         )
-        runner.capture_all(device if device is not None else self.device)
-        self._blocks_graph_runner = runner
 
     def _encoder_graph_fn(
         self, inputs: Mapping[str, torch.Tensor], attn_metadata: AttentionMetadata
@@ -519,7 +512,7 @@ class Glm5NextVisionModel(nn.Module, MultimodalEncoderMixin):
                 )
                 if out is not None:
                     return out["x"]
-            self.attn_metadata = _prepare_qwen_vl_vision_attn_metadata(
+            self.attn_metadata = prepare_encoder_attn_metadata(
                 seq_lens, self.attn_metadata, max_seq_len=self._fixed_max_seq_len
             )
             return self._run_blocks_eager(hidden_states, position_embeddings, self.attn_metadata)
@@ -615,21 +608,49 @@ class Glm5NextVisionModel(nn.Module, MultimodalEncoderMixin):
         cached = self._downsample_gemm_weight
         if cached is None or cached.device != weight.device or weight.is_meta:
             # [out, C, kh, kw] -> [out, kh, kw, C] to match the tile row order.
-            cached = weight.permute(0, 2, 3, 1).reshape(weight.shape[0], -1).contiguous()
+            # Exit inference_mode when materializing the cached buffer so a later
+            # in-place refit refresh under no_grad() can copy into it.
+            with torch.inference_mode(False):
+                w = weight.detach().clone() if weight.is_inference() else weight.detach()
+                cached = w.permute(0, 2, 3, 1).reshape(w.shape[0], -1).contiguous()
             if not weight.is_meta:
                 self._downsample_gemm_weight = cached
         hidden_states = nn.functional.linear(rows, cached, self.downsample.bias)
         return self.merger(hidden_states)
 
+    @torch.no_grad()
+    def _refresh_downsample_weight(self) -> None:
+        cached = self._downsample_gemm_weight
+        if cached is None:
+            return
+        weight = self.downsample.weight
+        if weight.is_meta:
+            self._downsample_gemm_weight = None
+            return
+        updated = weight.permute(0, 2, 3, 1).reshape(weight.shape[0], -1)
+        if (
+            not cached.is_inference()
+            and cached.shape == updated.shape
+            and cached.device == updated.device
+            and cached.dtype == updated.dtype
+        ):
+            cached.copy_(updated)
+        else:
+            with torch.inference_mode(False):
+                self._downsample_gemm_weight = updated.detach().contiguous().clone()
 
-class _Glm5NextVisionGraphMetadataProvider(EncoderMetadataProvider):
+    def post_load_weights(self) -> None:
+        self._refresh_downsample_weight()
+
+
+class _Glm5NextVisionGraphMetadataProvider(EncoderMetadataProvider[AttentionMetadata]):
     """Graph-owned TRTLLM metadata for the block-stack runner.
 
     Per bucket one metadata instance with ``is_cuda_graph=True`` so the
     ``seq_lens`` setter copies into the captured ``_seq_lens_cuda`` buffer
     instead of reallocating; the packed cumulative lengths the FMHA reads
-    live in a fixed ``cu_q_seqlens`` buffer refreshed in place. Host-side
-    views are rebound per refresh — the C++ op reads them only at capture.
+    live in a fixed ``cu_q_seqlens`` buffer refreshed in place. Host lengths
+    and runtime views are bound once per bucket and updated before replay.
     """
 
     graph_critical_attrs: Sequence[str] = ("_seq_lens_cuda", "cu_q_seqlens")
@@ -649,22 +670,18 @@ class _Glm5NextVisionGraphMetadataProvider(EncoderMetadataProvider):
             key.num_contexts + 1, dtype=torch.int32, device=vit.device
         )
         metadata.cu_kv_seqlens = metadata.cu_q_seqlens
+        metadata.seq_lens = torch.zeros(
+            key.num_contexts, dtype=torch.int32, pin_memory=prefer_pinned()
+        )
+        metadata.bind_encoder_cuda_graph_seq_lens(metadata.seq_lens, key.num_contexts)
         return metadata
 
     def refresh_in_place(
         self, metadata: AttentionMetadata, padded_seq_lengths: Sequence[int]
     ) -> None:
-        n = len(padded_seq_lengths)
-        seq_lens = torch.tensor(padded_seq_lengths, dtype=torch.int32, pin_memory=prefer_pinned())
-        metadata.num_contexts = n
-        metadata.request_ids = list(range(1, n + 1))
-        metadata.seq_lens = seq_lens
-        metadata.bind_encoder_cuda_graph_seq_lens(metadata.seq_lens, n)
-        cu_seqlens = torch.zeros(n + 1, dtype=torch.int32, pin_memory=prefer_pinned())
-        torch.cumsum(seq_lens, dim=0, out=cu_seqlens[1:])
-        metadata.cu_q_seqlens.copy_(cu_seqlens, non_blocking=True)
-        metadata.max_seq_len = self._vit._fixed_max_seq_len
-        metadata.prepare_encoder_only()
+        prepare_encoder_attn_metadata(
+            list(padded_seq_lengths), metadata, max_seq_len=self._vit._fixed_max_seq_len
+        )
 
 
 class Glm5NextVisionModelBase(nn.Module):
@@ -676,6 +693,7 @@ class Glm5NextVisionModelBase(nn.Module):
         vlm_base_model: Optional[type[nn.Module]] = None,
     ) -> None:
         super().__init__()
+        model_config = model_config.with_encoder_attention_backend("vision")
         self.model_config = model_config
         self.model_dtype = _text_dtype(model_config)
         # The tower is excluded from checkpoint quantization (BF16 in
@@ -727,6 +745,8 @@ class Glm5NextVisionModelBase(nn.Module):
             params_map={r"(.*?)attn\.proj\.(.*)": r"\1attn.o_proj.\2"},
             allow_partial_loading=allow_partial_loading,
         )
+        if "downsample.weight" in converted:
+            self.visual._refresh_downsample_weight()
 
     def enable_blocks_cuda_graph(self, *, device: Optional[torch.device] = None) -> None:
         """Capture the configured encoder CUDA graphs (no-op when not configured)."""
@@ -752,7 +772,7 @@ class Glm5NextVisionModelBase(nn.Module):
         )
 
     def forward(self, multimodal_params: List[MultimodalParams]) -> List[torch.Tensor]:
-        return [encode_multimodal_by_groups(self.mm_encoder_groups, multimodal_params)]
+        return [encode_multimodal_by_groups(self.mm_encoder_groups, multimodal_params, self)]
 
 
 def _flatten_video_grid_thw(video_grid_thw: torch.Tensor) -> torch.Tensor:
@@ -784,11 +804,73 @@ def _glm5_next_build_batched_input(multimodal_params: List[MultimodalParams]) ->
     }
 
 
+class _Glm5NextProcessorWithVideo(Protocol):
+    # Transformers attaches the video processor dynamically in ProcessorMixin.
+    video_processor: "BaseVideoProcessor"
+
+
+class Glm5NextFrameSampler(VideoFrameSampler):
+    """GLM5-Next's HF frame rule, at a cost that scales with the selected frames.
+
+    The HF rule makes a timestamp for every source frame. This port finds the same frames
+    with a bisect over the source clock, as the container header sets the source count.
+    The rule samples by rate: a ``num_frames`` target turns sampling on, and the rate still
+    places the frames.
+    """
+
+    def select(
+        self, video_processor: Any, spec: VideoSamplingSpec, source: VideoSource, cap: int
+    ) -> list[int]:
+        total_num_frames, source_fps = source.total_num_frames, source.fps
+        if source_fps is None:
+            if source.available is not None:
+                # A rate needs the source clock. A clip without one keeps its frames.
+                return list(source.available)
+            raise ValueError("GLM video sampling requires source fps or duration in video_metadata")
+        duration = source.duration or round((total_num_frames - 1) / source_fps) + 1
+        target_fps = spec.fps or video_processor.fps
+        max_duration = video_processor.max_duration
+        sample_duration = min(duration, max_duration) if max_duration > 0 else duration
+        max_frames = spec.max_frames or video_processor.max_frames
+        count = int(min(cap, max_frames, sample_duration * target_fps))
+        if count < 1:
+            return [0]
+        # HF spreads a target above the source frame count over the whole clip.
+        whole_clip = total_num_frames < int(min(sample_duration * target_fps, max_frames))
+
+        # Find the first source frame at each target time. HF stops at the last whole
+        # second, then redistributes excess candidates uniformly across the source.
+        source_frames = range(total_num_frames)
+        frame_period = 1 / source_fps
+        sample_period = 1 / target_fps
+        end_second = int(duration)
+        target_time = 0.0
+        index = 0
+        indices = []
+        while index < total_num_frames:
+            indices.append(index)
+            target_time += sample_period
+            if len(indices) > count or target_time >= end_second:
+                break
+            index = bisect_left(
+                source_frames, target_time, lo=index + 1, key=lambda i: i * frame_period
+            )
+        if whole_clip or len(indices) != count:
+            end = total_num_frames - 1 if whole_clip or len(indices) > count else indices[-1]
+            indices = list(dict.fromkeys(np.linspace(0, end, count, dtype=int).tolist()))
+        if len(indices) % 2 and len(indices) < cap:
+            indices.append(indices[-1])
+        return indices
+
+
 class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInputsBuilder):
     """Adapt HF image/video preprocessing and placeholder expansion to engine inputs.
 
     Requires the Transformers version specified in the deployment guide.
     """
+
+    supports_tokenization_cache = True
+    video_frame_sampler = Glm5NextFrameSampler()
 
     def __init__(
         self,
@@ -796,6 +878,7 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         config: PretrainedConfig,
         tokenizer: Optional[AutoTokenizer] = None,
         trust_remote_code: bool = True,
+        enable_tokenization_cache: bool = False,
         **kwargs,
     ):
         super().__init__(
@@ -811,6 +894,16 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         self._tokenizer = (
             tokenizer if tokenizer is not None else AutoTokenizer.from_pretrained(model_path)
         )
+        # Text-only prompts are tokenized with add_special_tokens=True and the cache with False,
+        # so their ids match only if the tokenizer adds no special tokens (the GLM-5 tokenizer adds
+        # none: the chat template writes [gMASK]<sop>).
+        if enable_tokenization_cache and self._tokenizer.num_special_tokens_to_add() != 0:
+            logger.warning(
+                "enable_tokenization_cache is ignored: the tokenizer adds special tokens, so "
+                "cached ids would differ from the full tokenization's."
+            )
+            enable_tokenization_cache = False
+        self._init_tokenization_cache(enable_tokenization_cache, self._tokenizer)
         self._processor = None
         vision = config.vision_config
         self._merge_size = int(vision.spatial_merge_size)
@@ -850,11 +943,6 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
     def get_vocab_size(self) -> int:
         return int(unwrap_glm5_next_text_config(self._config).vocab_size)
 
-    def get_preferred_media_io_kwargs(self) -> Dict[str, Dict[str, Any]]:
-        # PIL is the HF processor's native input; the server's default float
-        # CHW tensor would be decoded, hashed and converted back for nothing.
-        return {"image": {"format": "pil"}}
-
     def get_mm_token_ids(self) -> torch.Tensor:
         """In-vocab ``<|image|>`` / ``<|video|>`` ids: the frontend's
         out-of-vocabulary fallback (``ids >= vocab_size``) would find no
@@ -893,12 +981,32 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         """
         if video_grid_thw is None:
             meta = dict(video_metadata or {})
-            meta["total_num_frames"] = len(video)
+            meta.setdefault("total_num_frames", len(video))
             video_grid_thw = self.processor.video_processor(
                 videos=[video], video_metadata=[meta], do_sample_frames=False, return_tensors="pt"
             )["video_grid_thw"]
         grid = torch.as_tensor(video_grid_thw)
         return int(grid.prod(dim=-1).sum().item()) // self.spatial_merge_unit
+
+    def get_mm_item_metadata(
+        self,
+        prompt_token_ids: List[int],
+        multimodal_data: Dict[str, Any],
+        mm_item_order: Optional[List[Dict[str, Any]]] = None,
+    ) -> Optional[MultimodalItemMetadata]:
+        metadata = super().get_mm_item_metadata(prompt_token_ids, multimodal_data, mm_item_order)
+        if metadata is None or not metadata.item_refs:
+            return metadata
+        costs = {}
+        for modality in ("image", "video"):
+            bucket = multimodal_data.get(modality)
+            if bucket and (grid := bucket.get(f"{modality}_grid_thw")) is not None:
+                costs[modality] = grid.prod(dim=-1).tolist()
+        if all(0 <= i < len(costs.get(m, ())) for m, i in metadata.item_refs):
+            return replace(
+                metadata, encoder_token_lengths=[costs[m][i] for m, i in metadata.item_refs]
+            )
+        return metadata
 
     # -- profiling dummies ----------------------------------------------------
     def _max_grid_side(self, max_patches: int) -> int:
@@ -937,11 +1045,20 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         pixels_side = side * self._patch_size
         image = Image.new("RGB", (pixels_side, pixels_side), (127, 127, 127))
         out = self.processor.image_processor(images=[image] * num_images, return_tensors="pt")
+        encoder_token_lengths = out["image_grid_thw"].prod(dim=-1).tolist()
+        metadata = MultimodalItemMetadata(
+            item_refs=[("image", i) for i in range(num_images)],
+            encoder_token_lengths=encoder_token_lengths,
+            output_embedding_lengths=[
+                length // self.spatial_merge_unit for length in encoder_token_lengths
+            ],
+        )
         return {
             "image": {
                 "pixel_values": out["pixel_values"].to(dtype or self._dtype),
                 "image_grid_thw": out["image_grid_thw"],
-            }
+            },
+            MULTIMODAL_ENCODER_ITEM_METADATA_KEY: metadata,
         }
 
     # -- request processing ----------------------------------------------------
@@ -955,36 +1072,35 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         video_datas = mm_data.get("video") or None
         if not images and not video_datas:
             # Text-only fast path: identical to the tokenizer and no
-            # multimodal payload, so the tower is never touched.
-            input_ids = self._tokenizer(text_prompt, return_tensors="pt").input_ids
-            return input_ids[0].to(torch.int32).tolist(), None
+            # multimodal payload, so the tower is never touched. A prompt that
+            # extends a recent one tokenizes only its tail when the prefix
+            # tokenization cache is on (enable_tokenization_cache).
+            ids = self._encode_with_tokenization_cache(text_prompt or "", sampling_params)
+            if ids is not None:
+                return ids, None
+            # A Python list straight from the tokenizer: a tensor round trip costs
+            # milliseconds on long prompts.
+            return self._tokenizer(text_prompt).input_ids, None
 
-        # Media loaders may deliver pre-rescaled float tensors (the server
-        # default) instead of PIL / uint8; tell the HF processor not to
-        # rescale those a second time (Qwen2-VL precedent).
         images_kwargs = dict(mm_processor_kwargs.get("images_kwargs") or {})
         videos_kwargs = dict(mm_processor_kwargs.get("videos_kwargs") or {})
+        # Caller-supplied float tensors are already scaled to [0, 1].
         if images and "do_rescale" not in mm_processor_kwargs:
             images_kwargs.setdefault("do_rescale", not isinstance(images[0], torch.Tensor))
         videos = None
-        video_metadata = None
-        if video_datas:
-            videos = [video_data.frames for video_data in video_datas]
-            if "do_rescale" not in mm_processor_kwargs:
-                videos_kwargs.setdefault("do_rescale", not isinstance(videos[0][0], torch.Tensor))
-            # Frames are already sampled by the media loader; the processor
-            # only needs fps / frame indices to lay out the per-frame
-            # timestamps (``VideoMetadata.timestamps``).
-            video_metadata = []
-            for video_data in video_datas:
-                meta = dict(video_data.metadata or {})
-                meta["total_num_frames"] = len(video_data.frames)
-                video_metadata.append(meta)
-            if "do_sample_frames" not in mm_processor_kwargs:
-                videos_kwargs.setdefault("do_sample_frames", False)
-
         mm_processor_kwargs["images_kwargs"] = images_kwargs
         mm_processor_kwargs["videos_kwargs"] = videos_kwargs
+        if video_datas:
+            videos, mm_processor_kwargs = prepare_video_inputs(
+                video_datas,
+                mm_processor_kwargs,
+                cast(_Glm5NextProcessorWithVideo, self.processor).video_processor,
+                self.video_frame_sampler,
+            )
+            if "do_rescale" not in mm_processor_kwargs:
+                mm_processor_kwargs["videos_kwargs"].setdefault(
+                    "do_rescale", not isinstance(videos[0][0], torch.Tensor)
+                )
 
         # Fail closed before any pixel work: a placeholder / item count
         # mismatch must surface as a ValueError (an HTTP error at the serving
@@ -1005,7 +1121,6 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
             text=[text_prompt],
             images=images,
             videos=videos,
-            video_metadata=video_metadata,
             return_tensors="pt",
             **mm_processor_kwargs,
         )
@@ -1047,6 +1162,8 @@ class Glm5NextVLM(MultimodalModelMixin, PreTrainedModel):
     requests bypass the vision tower, which runs full attention without KV cache.
     """
 
+    supported_encoder_attention_backends = {"vision": frozenset({"TRTLLM"})}
+
     _supports_flash_attn = True
     _supports_sdpa = True
 
@@ -1062,15 +1179,12 @@ class Glm5NextVLM(MultimodalModelMixin, PreTrainedModel):
         super().__init__(config)
         self.model_config = model_config
 
-        llm_model_config = copy.deepcopy(model_config)
-        # Share the live extra_attrs dict: the LM attention layers register
-        # their per-layer metadata there and model_engine reads the same dict.
-        llm_model_config.extra_attrs = model_config.extra_attrs
+        llm_model_config = model_config.deepcopy_with_shared_extra_attrs()
         llm_model_config.pretrained_config.architectures = ["Glm5NextForCausalLM"]
         self.llm = AutoModelForCausalLM.from_config(llm_model_config)
 
         self.mm_encoder = None
-        if not (_is_mm_disagg() or model_config.disable_mm_encoder):
+        if not model_config.disable_mm_encoder:
             self.mm_encoder = Glm5NextVisionModelBase(copy.deepcopy(model_config)).eval()
             self.mm_encoder_groups = self.mm_encoder.mm_encoder_groups
         else:
@@ -1097,6 +1211,28 @@ class Glm5NextVLM(MultimodalModelMixin, PreTrainedModel):
     def get_preferred_transceiver_runtime(cls, pretrained_config=None) -> str:
         return Glm5NextForCausalLM.get_preferred_transceiver_runtime(pretrained_config)
 
+    get_recurrent_state_dtype = staticmethod(Glm5NextForCausalLM.get_recurrent_state_dtype)
+
+    @staticmethod
+    def get_recurrent_state_spec(
+        pretrained_config: Any,
+        *,
+        quant_config: Optional[QuantConfig] = None,
+    ) -> "RecurrentStateSpec":
+        """Return the text decoder's declaration; it is built from the composite config too."""
+        return Glm5NextForCausalLM.get_recurrent_state_spec(
+            pretrained_config, quant_config=quant_config
+        )
+
+    @staticmethod
+    def get_recurrent_kv_cache_manager_cls(pretrained_config: Any) -> type:
+        """Return the text decoder's cache manager class."""
+        return Glm5NextForCausalLM.get_recurrent_kv_cache_manager_cls(pretrained_config)
+
+    @staticmethod
+    def requires_kv_cache_manager_v2(pretrained_config: Any = None) -> bool:
+        return Glm5NextForCausalLM.requires_kv_cache_manager_v2(pretrained_config)
+
     @property
     def mamba_metadata_cls(self):
         # The engine resolves the Mamba metadata class from the top-level model.
@@ -1109,10 +1245,6 @@ class Glm5NextVLM(MultimodalModelMixin, PreTrainedModel):
     @property
     def multimodal_data_device_paths(self) -> List[str]:
         return ["image.pixel_values", "video.pixel_values_videos", "multimodal_embedding"]
-
-    @property
-    def language_model(self) -> torch.nn.Module:
-        return self.llm
 
     # Speculative decoding lives on the inner decoder (``SpecDecOneEngineForCausalLM``
     # via the deep-copied model_config), but ``ModelLoader.load`` reads the draft
@@ -1154,10 +1286,6 @@ class Glm5NextVLM(MultimodalModelMixin, PreTrainedModel):
         }
 
     @property
-    def text_embedding_layer(self):
-        return self.llm.model.embed_tokens
-
-    @property
     def embedding_dim(self) -> int:
         return self.text_embedding_layer.embedding_dim
 
@@ -1182,7 +1310,12 @@ class Glm5NextVLM(MultimodalModelMixin, PreTrainedModel):
             )
         return mm_embeds[0]
 
-    def load_weights(self, weights: Dict[str, torch.Tensor], **_ignored: Any) -> None:
+    def load_weights(
+        self,
+        weights: Dict[str, torch.Tensor],
+        allow_partial_loading: bool = False,
+        **_ignored: Any,
+    ) -> None:
         """Route ``model.visual.*`` to the tower, everything else to the
         audited text loader (which itself allowlists the visual namespace).
 
@@ -1197,14 +1330,13 @@ class Glm5NextVLM(MultimodalModelMixin, PreTrainedModel):
             )
         if self.mm_encoder is not None:
             visual_keys = any(key.startswith(_VISION_WEIGHT_PREFIX) for key in weights)
-            if not visual_keys:
+            if visual_keys:
+                self.mm_encoder.load_weights(weights, allow_partial_loading=allow_partial_loading)
+            elif not allow_partial_loading:
                 raise ValueError(
                     "glm5_next multimodal load: the checkpoint holds no "
                     f"'{_VISION_WEIGHT_PREFIX}.*' weights but the vision "
                     "encoder is enabled; refusing to leave an uninitialized "
                     "tower (serve text-only with disable_mm_encoder instead)"
                 )
-            self.mm_encoder.load_weights(weights)
-            # Weights are on device now; capture the (opt-in) encoder graphs.
-            self.mm_encoder.enable_blocks_cuda_graph()
-        self.llm.load_weights(weights)
+        self.llm.load_weights(weights, allow_partial_loading=allow_partial_loading)

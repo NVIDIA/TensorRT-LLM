@@ -14,31 +14,16 @@
 # limitations under the License.
 
 import os
-import platform
 import signal
 import subprocess
 import time
+import traceback
 
 import requests
-from defs.conftest import get_sm_version, llm_models_root
+from defs.common import single_host_ucx_env
+from defs.conftest import llm_models_root
 
 from tensorrt_llm.logger import logger
-
-
-def get_ucx_tls() -> str:
-    """Get UCX_TLS value based on GPU architecture.
-
-    Pre-Hopper GPUs need cuda_ipc excluded from UCX transports.
-    On some gb300 cluster, we need to set `cuda_copy,cuda_ipc,sm,self,tcp`
-    for UCX_TLS.
-    """
-    sm = get_sm_version()
-    if sm == 103 and "aarch" in platform.machine().lower():
-        return "cuda_copy,cuda_ipc,sm,self,tcp"
-    if sm < 90:
-        return "^cuda_ipc,ib,gdr_copy"
-    return "^ib,gdr_copy"
-
 
 # Configuration file paths
 EXAMPLES_DIR = "examples/disaggregated"
@@ -87,8 +72,7 @@ def start_context_server(config,
 
     server_env = env.copy() if env else os.environ.copy()
     server_env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
-    server_env["TRTLLM_USE_NIXL_KVCACHE"] = "1"
-    server_env["UCX_TLS"] = get_ucx_tls()
+    server_env.update(single_host_ucx_env())
 
     logger.info(f"Starting CONTEXT server on GPU {gpu_id} (port {port})...")
     process = subprocess.Popen(cmd,
@@ -114,8 +98,7 @@ def start_generation_server(config,
 
     server_env = env.copy() if env else os.environ.copy()
     server_env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
-    server_env["TRTLLM_USE_NIXL_KVCACHE"] = "1"
-    server_env["UCX_TLS"] = get_ucx_tls()
+    server_env.update(single_host_ucx_env())
 
     logger.info(f"Starting GENERATION server on GPU {gpu_id} (port {port})...")
     process = subprocess.Popen(cmd,
@@ -270,16 +253,14 @@ def create_config_files(config):
     context_config_content = """pytorch_backend_config:
   disable_overlap_scheduler: True
 cache_transceiver_config:
-  backend: "DEFAULT"
-  max_tokens_in_buffer: 2048"""
+  backend: DEFAULT"""
 
     with open(CONTEXT_CONFIG_FILE, 'w') as file:
         file.write(context_config_content)
 
     # Create generation config file
     generation_config_content = """cache_transceiver_config:
-  backend: "DEFAULT"
-  max_tokens_in_buffer: 2048"""
+  backend: DEFAULT"""
 
     with open(GENERATION_CONFIG_FILE, 'w') as file:
         file.write(generation_config_content)
@@ -425,8 +406,8 @@ def run_automated_disaggregated_test(example_dir, env=None, cwd=None):
         logger.info("✅ All automated disaggregated tests passed successfully!")
         return True
 
-    except Exception as e:
-        logger.exception(f"Error during automated test: {e}")
+    except Exception:
+        logger.error("Error during automated test:\n%s", traceback.format_exc())
         return False
     finally:
         cleanup_processes(processes)

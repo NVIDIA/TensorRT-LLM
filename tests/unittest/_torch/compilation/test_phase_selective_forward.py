@@ -13,9 +13,15 @@ from utils.util import skip_pre_hopper
 from tensorrt_llm import LLM, SamplingParams
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import DecoderRunner
+from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs import DecoderCudaGraphs
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import PrefillCompiledModel
-from tensorrt_llm._torch.pyexecutor.model_engine import PyTorchModelEngine
+from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.warmup import (
+    AutotunerWarmupMode,
+    DecoderWarmup,
+)
+from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
 from tensorrt_llm.llmapi import CudaGraphConfig, PrefillCudaGraphBackend, TorchCompileConfig
+from tensorrt_llm.mapping import Mapping
 
 
 def _create_prefill_compiled_model() -> tuple[PrefillCompiledModel, Mock, Mock]:
@@ -33,7 +39,7 @@ def _create_compile_restricted_runner(
 ) -> DecoderRunner:
     runner = object.__new__(DecoderRunner)
     runner._config = SimpleNamespace(compile_only_piecewise_graphs=enabled)
-    runner.model = SimpleNamespace(model=model)
+    runner._model = SimpleNamespace(model=model)
     return runner
 
 
@@ -41,13 +47,12 @@ def _create_compile_restricted_runner(
 @pytest.mark.parametrize("enabled", [False, True])
 def test_engine_passes_compile_policy_to_decoder_runner(enabled: bool) -> None:
     engine = Mock()
-    engine._compile_only_piecewise_graphs = enabled
-    config = PyTorchModelEngine._decoder_runner_config(engine)
+    engine.model.runtime_hooks = None
+    engine.llm_args.torch_compile_config = SimpleNamespace(compile_only_piecewise_graphs=enabled)
+    config = ModelEngine._decoder_runner_config(engine)
     runner_type = Mock()
 
-    result = PyTorchModelEngine._initialize_decoder_runner(
-        engine, runner_type, runner_config=config
-    )
+    result = ModelEngine._initialize_decoder_runner(engine, runner_type, runner_config=config)
 
     assert config.compile_only_piecewise_graphs is enabled
     assert result is runner_type.return_value
@@ -153,7 +158,7 @@ def test_decoder_runner_bypass_requires_compile_only_option() -> None:
 def test_decoder_runner_without_compile_restriction() -> None:
     runner = object.__new__(DecoderRunner)
     runner._config = SimpleNamespace(compile_only_piecewise_graphs=False)
-    runner.model = torch.nn.Identity()
+    runner._model = torch.nn.Identity()
     with runner._maybe_bypass_torch_compile(bypass=True):
         pass
 
@@ -166,15 +171,22 @@ def test_decoder_runner_validates_compiled_body_at_initialization(
 ) -> None:
     model = object.__new__(DecoderModelForCausalLM)
     torch.nn.Module.__init__(model)
+    model.extra_attrs = {}
     wrapper, _, _ = _create_prefill_compiled_model()
     model.model = wrapper if has_wrapper else torch.nn.Identity()
-    config = SimpleNamespace(compile_only_piecewise_graphs=enabled)
+    config = SimpleNamespace(
+        compile_only_piecewise_graphs=enabled, max_beam_width=1, is_spec_decode=False
+    )
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import runner as runner_module
+
+    for component in ("DecoderInputBuffers", "DecoderMetadata", "DecoderWarmup"):
+        monkeypatch.setattr(runner_module, component, Mock())
     for method in (
-        "_allocate_decoder_buffers",
+        "_make_dummy_requests",
         "_init_decoder_state",
+        "_make_input_preparer",
+        "_make_cuda_graphs",
         "_initialize_moe_workspace_reclaimer",
-        "_initialize_cuda_graph_runner",
-        "_initialize_breakable_cuda_graph_runner",
     ):
         monkeypatch.setattr(DecoderRunner, method, Mock())
     expected_error = (
@@ -186,20 +198,18 @@ def test_decoder_runner_validates_compiled_body_at_initialization(
         runner = DecoderRunner(
             model,
             config,
-            input_processor=Mock(),
             model_caller=Mock(),
             mapping=Mock(),
             dist=None,
             moe_load_balancer=None,
             sparse_attention_config=None,
-            torch_compile_backend=None,
+            attention_runtime_features=Mock(),
             get_runtime_tokens_per_gen_step=Mock(),
             warmup_timer=Mock(),
             iter_states={},
             metrics={},
-            kv_cache_manager_key=Mock(),
         )
-        assert runner.model.model is model.model
+        assert runner._model.model is model.model
 
 
 def test_decoder_runner_nested_bypass_restores_after_exception() -> None:
@@ -214,31 +224,60 @@ def test_decoder_runner_nested_bypass_restores_after_exception() -> None:
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("enabled", [False, True])
-def test_decoder_runner_warmup_bypasses_only_auxiliary_phases(monkeypatch, enabled: bool) -> None:
+@pytest.mark.parametrize(
+    "enabled,cp_type", [(False, None), (True, None), (True, "ULYSSES"), (True, "RING")]
+)
+def test_decoder_runner_warmup_bypasses_only_auxiliary_phases(
+    monkeypatch, enabled: bool, cp_type: str | None
+) -> None:
     """Exercise the relocated warmup orchestration with eager/compiled routing."""
-    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import runner as runner_module
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import graphs as graphs_module
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import warmup as warmup_module
     from tensorrt_llm._torch.pyexecutor.warmup_timer import _WarmupTimer
 
     model, _, _ = _create_prefill_compiled_model()
     runner = _create_compile_restricted_runner(model, enabled=enabled)
-    runner.model.config = SimpleNamespace(vocab_size=128)
-    runner.mapping = SimpleNamespace(cp_size=1, has_cp_helix=lambda: False)
-    runner.guided_decoder = None
-    runner._metrics = {}
-    runner._warmup_timer = _WarmupTimer(rank=0)
-    runner.cuda_graph_runner = SimpleNamespace(
-        allow_capture=contextlib.nullcontext, preallocate_padding_dummies=Mock()
+    graphs = object.__new__(DecoderCudaGraphs)
+    graphs.cuda_graph_runner = SimpleNamespace(
+        allow_capture=contextlib.nullcontext,
+        enabled=False,
+        is_warmup_only=False,
+        padding_dummy_requests={},
+        reset_padding_dummies=Mock(),
     )
-    runner._agree_warmup_flag = lambda value: value
-    runner._agree_warmup_shapes = lambda shapes: shapes
-    runner._get_full_general_warmup_requests = Mock(return_value=[(4, 0)])
-    runner._get_max_shape_warmup_requests = Mock(return_value=[(8, 0)])
-    runner.no_cuda_graph = contextlib.nullcontext
+    graphs.preallocate_padding_dummies = Mock()
+    graphs._config = SimpleNamespace(enable_autotuner=False)
+    graphs._lora = SimpleNamespace(cuda_graph_manager=None)
+    graphs._agreement = SimpleNamespace(is_distributed_forward=lambda: False)
+    warmup = object.__new__(DecoderWarmup)
+    warmup.model = model
+    warmup.mapping = (
+        Mapping(world_size=2, cp_size=2, cp_config={"cp_type": cp_type}) if cp_type else Mapping()
+    )
+    warmup.sparse_attention_config = None
+    warmup._inputs = SimpleNamespace(guided_decoder=None)
+    warmup._metrics = {}
+    warmup._config = SimpleNamespace(
+        max_beam_width=1, max_batch_size=8, max_num_tokens=64, max_seq_len=128
+    )
+    warmup._warmup_timer = _WarmupTimer(rank=0)
+    warmup._agreement = SimpleNamespace(agree_flag=lambda value: value, agree_shapes=lambda s: s)
+    warmup._graphs = graphs
+    warmup._metadata = SimpleNamespace(
+        attn_metadata=object(), _warmup_dspark_ragged_compressor_metadata=Mock()
+    )
+    warmup._prims_ts_dense_mla_warmup = SimpleNamespace(run=Mock())
+    warmup._context_warmups_supported = True
+    warmup._context_logits_heads = ()
+    warmup._torch_compile_bypass = runner._bypass_torch_compile
+    warmup._get_full_general_warmup_requests = Mock(return_value=[(4, 0)])
+    warmup._get_max_shape_warmup_requests = Mock(return_value=[(8, 0)])
     observed = []
 
     def observe(phase):
-        def forward(*args):
+        def forward(*args, **kwargs):
+            if phase == "_run_autotuner_warmup":
+                assert kwargs == {"mode": AutotunerWarmupMode.CONTEXT_AND_SINGLE_GENERATION}
             observed.append((phase, model.use_compiled_forward()))
 
         return forward
@@ -246,27 +285,41 @@ def test_decoder_runner_warmup_bypasses_only_auxiliary_phases(monkeypatch, enabl
     for method in (
         "_prewarm_engram_kernels",
         "_prewarm_csa2_sparse_indexer",
+        "_prewarm_minimax_m3_msa_indexer",
         "_prewarm_cute_dsl_indexer_q",
+        "_prewarm_model_decode_kernels",
+        "_prewarm_fp8_low_m_gemms",
         "_ensure_dsa_attn_metadata_for_warmup",
         "_warmup_dg_paged_mqa_logits_metadata",
         "_warmup_cute_dsl_radix_topk",
         "_freeze_eager_workspace_floor",
     ):
-        monkeypatch.setattr(runner, method, Mock())
+        monkeypatch.setattr(warmup, method, Mock())
+    monkeypatch.setattr(
+        warmup, "_prewarm_prims_ts_sparse_mla", lambda *args: observed.append(("prims_ts", None))
+    )
+    monkeypatch.setattr(
+        warmup,
+        "_prewarm_fmha_libraries",
+        lambda _: observed.append(("_prewarm_fmha_libraries", None)),
+    )
     for method in (
         "_run_attention_warmup",
         "_run_autotuner_warmup",
         "_run_mamba_hybrid_warmup",
+        "_prewarm_lowm_mma_row_buckets",
         "_general_warmup",
-        "_run_cuda_graph_warmup",
     ):
-        monkeypatch.setattr(runner, method, observe(method))
-    monkeypatch.setattr(runner_module, "warmup_sampling_module", Mock())
-    monkeypatch.setattr(runner_module, "log_mem_snapshot", Mock())
-    monkeypatch.setattr(runner_module.AutoTuner, "get", Mock())
-    monkeypatch.setattr(runner_module, "moe_comm_serving_timeouts", contextlib.nullcontext)
+        monkeypatch.setattr(warmup, method, observe(method))
+    monkeypatch.setattr(graphs, "run_cuda_graph_warmup", observe("_run_cuda_graph_warmup"))
+    monkeypatch.setattr(graphs, "_warm_inforward_split", Mock())
+    warmup._prims_ts_dense_mla_warmup.run.side_effect = observe("_prims_ts_dense_mla_warmup")
+    monkeypatch.setattr(warmup_module, "warmup_sampling_module", Mock())
+    monkeypatch.setattr(warmup_module, "log_mem_snapshot", Mock())
+    monkeypatch.setattr(warmup_module.AutoTuner, "get", Mock())
+    monkeypatch.setattr(graphs_module, "moe_comm_serving_timeouts", contextlib.nullcontext)
     monkeypatch.setattr(torch.cuda, "empty_cache", Mock())
-    monkeypatch.setattr(runner_module, "gc", SimpleNamespace(collect=Mock()))
+    monkeypatch.setattr(warmup_module, "gc", SimpleNamespace(collect=Mock()))
     with (
         patch("tensorrt_llm._torch.bolt_profiling.maybe_bolt_clear_counters", Mock()),
         patch(
@@ -277,18 +330,34 @@ def test_decoder_runner_warmup_bypasses_only_auxiliary_phases(monkeypatch, enabl
             return_value=True,
         ),
     ):
-        runner._warmup_scheduled(Mock(), SimpleNamespace(context_swa_layer_limit=None))
+        warmup._warmup_scheduled(
+            Mock(), SimpleNamespace(context_swa_layer_limit=None, keeps_recurrent_state=False)
+        )
 
+    if cp_type == "RING":
+        assert observed == []
+        return
     assert observed == [
+        ("_prewarm_fmha_libraries", None),
+        ("prims_ts", None),
         ("_run_attention_warmup", not enabled),
         ("_general_warmup", True),
         ("_run_autotuner_warmup", not enabled),
         ("_run_mamba_hybrid_warmup", not enabled),
+        ("_prewarm_lowm_mma_row_buckets", True),
         ("_run_cuda_graph_warmup", True),
         ("_run_cuda_graph_warmup", True),
+        ("_prims_ts_dense_mla_warmup", True),
         ("_general_warmup", not enabled),
     ]
     assert not model._bypass_active
+    warmup._prims_ts_dense_mla_warmup.run.assert_called_once_with(
+        model,
+        warmup._metadata.attn_metadata,
+        max_batch_size=8,
+        max_num_tokens=64,
+        max_seq_len=128,
+    )
 
 
 @skip_pre_hopper

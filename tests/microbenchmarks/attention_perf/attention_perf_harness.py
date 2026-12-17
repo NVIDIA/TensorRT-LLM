@@ -638,6 +638,7 @@ def _build_dsa_mla_module(case: AttnCase, model_config, device: torch.device):
     Random-normal weights (std 0.02) are fine: the microbench measures kernel
     structure/time, not numerical correctness.
     """
+    from tensorrt_llm._torch.attention.backends.sparse.dsa.backend import DSATrtllmAttention
     from tensorrt_llm._torch.attention.mla import MLA
 
     pos_embd_params, _ = _mla_pos_embd_and_scaling(case)
@@ -667,6 +668,7 @@ def _build_dsa_mla_module(case: AttnCase, model_config, device: torch.device):
         )
         mla.v_b_proj.data = kv_b[:, case.qk_nope_head_dim :, :].contiguous()
         mla.k_b_proj_trans.data = kv_b[:, : case.qk_nope_head_dim, :].transpose(1, 2).contiguous()
+        assert isinstance(mla.mqa, DSATrtllmAttention)
         mla.mqa.indexer.wq_b.weight.normal_(mean=0.0, std=std)
         mla.mqa.indexer.wk.weight.normal_(mean=0.0, std=std)
         mla.mqa.indexer.weights_proj.weight.normal_(mean=0.0, std=std)
@@ -718,7 +720,6 @@ def _build_dsa_ctx(case: AttnCase, device: torch.device):
         request_ids=request_ids,
         token_nums=[case.seq_len] * case.batch_size,
         is_gen=False,
-        prepare_resource=True,
     )
     assert requests is not None
 
@@ -833,6 +834,7 @@ def _collect_signals_inproc(
     device = torch.device("cuda")
     sig = Signals(case_id=case.case_id, arch=sm_arch(), phase=case.phase, shape=case.shape_tag())
 
+    metadata = None
     if case.is_dsa:
         mla, metadata, fwd, kv_mgr = _build_dsa_ctx(case, device)
     else:

@@ -25,7 +25,6 @@ from diffusers.models.embeddings import TimestepEmbedding, Timesteps
 from tqdm import tqdm
 
 from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
-from tensorrt_llm._torch.modules.layer_norm import LayerNorm
 from tensorrt_llm._torch.modules.linear import Linear
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.models.flux.attention import (
@@ -39,6 +38,7 @@ from tensorrt_llm._torch.visual_gen.models.flux.joint_proj import (
 from tensorrt_llm._torch.visual_gen.models.flux.pos_embed_flux import FluxPosEmbed
 from tensorrt_llm._torch.visual_gen.models.flux.transformer_flux import (
     AdaLayerNormContinuous,
+    _FluxLayerNorm,
     _remap_checkpoint_keys,
 )
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
@@ -265,8 +265,10 @@ class Flux2TransformerBlock(nn.Module):
         tp_size = config.mapping.tp_size if config and config.mapping else 1
 
         # Layer norms (TRT-LLM - without elementwise affine, modulation provides scale/shift)
-        self.norm1 = LayerNorm(hidden_size=dim, eps=eps, has_weights=False, has_bias=False)
-        self.norm1_context = LayerNorm(hidden_size=dim, eps=eps, has_weights=False, has_bias=False)
+        self.norm1 = _FluxLayerNorm(hidden_size=dim, eps=eps, has_weights=False, has_bias=False)
+        self.norm1_context = _FluxLayerNorm(
+            hidden_size=dim, eps=eps, has_weights=False, has_bias=False
+        )
 
         # Joint attention
         self.attn = FluxJointAttention(
@@ -279,6 +281,7 @@ class Flux2TransformerBlock(nn.Module):
             config=config,
             layer_idx=layer_idx,
             module_name=f"transformer_blocks.{layer_idx}.attn",
+            supports_static_e4m3_attention=False,
         )
 
         # FFN for image stream (shared GatedMLP from _torch/modules)
@@ -405,6 +408,7 @@ class Flux2SingleTransformerBlock(nn.Module):
         force_dynamic_quant: bool = False,
         config: Optional[DiffusionModelConfig] = None,
         layer_idx: int = 0,
+        module_name: Optional[str] = None,
     ):
         super().__init__()
         self.config = config
@@ -412,7 +416,7 @@ class Flux2SingleTransformerBlock(nn.Module):
         self.dim = dim
 
         # Layer norm (TRT-LLM - without elementwise affine)
-        self.norm = LayerNorm(hidden_size=dim, eps=eps, has_weights=False, has_bias=False)
+        self.norm = _FluxLayerNorm(hidden_size=dim, eps=eps, has_weights=False, has_bias=False)
 
         # Parallel attention with fused QKV+MLP
         self.attn = Flux2ParallelSelfAttention(
@@ -424,7 +428,7 @@ class Flux2SingleTransformerBlock(nn.Module):
             eps=eps,
             config=config,
             layer_idx=layer_idx,
-            module_name=f"single_transformer_blocks.{layer_idx}.attn",
+            module_name=module_name or f"single_transformer_blocks.{layer_idx}.attn",
         )
 
     def forward(
@@ -667,6 +671,7 @@ class Flux2Transformer2DModel(BaseDiffusionModel):
                     force_dynamic_quant=force_dynamic_quant,
                     config=model_config,
                     layer_idx=num_layers + i,  # Continue numbering from dual-stream blocks
+                    module_name=f"single_transformer_blocks.{i}.attn",
                 )
                 for i in range(num_single_layers)
             ]
@@ -749,6 +754,10 @@ class Flux2Transformer2DModel(BaseDiffusionModel):
         hidden_states = self.x_embedder(hidden_states.contiguous())
         encoder_hidden_states = self.context_embedder(encoder_hidden_states)
 
+        # The blocks hand the timestep only to attention, which compares it with normalized
+        # sparse-attention cutoffs, so they get it unscaled.
+        attention_timestep = timestep
+
         # Scale timestep and guidance (FLUX convention)
         timestep = timestep.to(hidden_states.dtype) * 1000
         if guidance is not None:
@@ -788,7 +797,7 @@ class Flux2Transformer2DModel(BaseDiffusionModel):
                 image_rotary_emb=image_rotary_emb,
                 img_mod=img_mod,
                 txt_mod=txt_mod,
-                timestep=timestep,
+                timestep=attention_timestep,
             )
 
         # Concatenate for single-stream blocks
@@ -800,7 +809,7 @@ class Flux2Transformer2DModel(BaseDiffusionModel):
                 hidden_states=hidden_states,
                 image_rotary_emb=image_rotary_emb,
                 mod=single_mod[0],  # Single tuple of (shift, scale, gate)
-                timestep=timestep,
+                timestep=attention_timestep,
             )
 
         # Extract image features (discard text)

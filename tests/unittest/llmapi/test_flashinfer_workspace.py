@@ -23,7 +23,7 @@ from types import SimpleNamespace
 import pytest
 
 from tensorrt_llm.bindings.BuildInfo import ENABLE_MULTI_DEVICE
-from tensorrt_llm.llmapi import mpi_session
+from tensorrt_llm.executor import mpi_session
 
 _FLASHINFER_WORKSPACE_ENV = "FLASHINFER_WORKSPACE_BASE"
 _FLASHINFER_CUBIN_ENV = "FLASHINFER_CUBIN_DIR"
@@ -39,13 +39,13 @@ def _isolate_flashinfer_environment(monkeypatch: pytest.MonkeyPatch) -> None:
         _FLASHINFER_CUBIN_ENV,
         _FLASHINFER_ISOLATION_ENV,
         _FLASHINFER_MANAGED_ENV,
+        "TRTLLM_CACHE_DIR",
     ):
         monkeypatch.delenv(name, raising=False)
 
 
 def _worker_flashinfer_env() -> tuple[str | None, str | None]:
-    mpi_session.mpi4py.MPI.COMM_WORLD.barrier()
-    return (os.environ.get(_FLASHINFER_WORKSPACE_ENV), os.environ.get(_FLASHINFER_CUBIN_ENV))
+    return os.environ.get(_FLASHINFER_WORKSPACE_ENV), os.environ.get(_FLASHINFER_CUBIN_ENV)
 
 
 def _run_worker_bootstrap(monkeypatch: pytest.MonkeyPatch, workspace_root: Path) -> None:
@@ -212,8 +212,8 @@ _ISOLATED_WORKER_ARGS = [
 @pytest.mark.parametrize(
     "n_workers, env_overrides, expected",
     [
-        (1, {}, _PLAIN_WORKER_ARGS),
-        (1, {_FLASHINFER_ISOLATION_ENV: "1"}, _PLAIN_WORKER_ARGS),
+        (1, {}, _ISOLATED_WORKER_ARGS),
+        (1, {_FLASHINFER_ISOLATION_ENV: "0"}, _PLAIN_WORKER_ARGS),
         (4, {}, _ISOLATED_WORKER_ARGS),
         (4, {_FLASHINFER_ISOLATION_ENV: "0"}, _PLAIN_WORKER_ARGS),
         (
@@ -248,6 +248,7 @@ def test_mpi_pool_configures_worker_bootstrap(
     session = SimpleNamespace(
         n_workers=n_workers,
         _env_overrides=env_overrides,
+        _mpi_info=None,
         mpi_pool=None,
     )
 
@@ -288,6 +289,7 @@ def test_mpi_pool_distinguishes_managed_and_explicit_workspaces(
     session = SimpleNamespace(
         n_workers=n_workers,
         _env_overrides=env_overrides,
+        _mpi_info=None,
         mpi_pool=None,
     )
 

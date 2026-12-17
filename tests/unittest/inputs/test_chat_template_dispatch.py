@@ -365,11 +365,41 @@ class TestAsyncApplyChatTemplate:
 
 
 class TestPythonChatTemplate:
+    @pytest.mark.parametrize("model_type", ["kimi_k25", "kimi_linear"])
+    @pytest.mark.parametrize("template_source", ["tokenizer", "request"])
+    def test_jinja_override_preserves_tool_preprocessing(
+        self, template_source: str, model_type: str
+    ) -> None:
+        class ToolPreprocessingTokenizer(PreTrainedTokenizerBase):
+            def apply_chat_template(self, conversation, tools=None, **kwargs):
+                # Kimi-K2.5/K2.6 preprocess tools before delegating to the Jinja renderer.
+                kwargs["tools_ts_str"] = f"declare function {tools[0]['function']['name']}();"
+                return super().apply_chat_template(conversation, tools=tools, **kwargs)
+
+        template = "SELECTED:{{ tools_ts_str }}|{{ messages[0].content }}"
+        tokenizer = ToolPreprocessingTokenizer(
+            chat_template=template if template_source == "tokenizer" else "DEFAULT"
+        )
+        result = apply_chat_template(
+            model_type=model_type,
+            tokenizer=TransformersTokenizer(tokenizer),
+            processor=None,
+            conversation=[ConversationMessage(role="user", content="hello", media=[])],
+            add_generation_prompt=True,
+            mm_placeholder_counts=[{}],
+            tools=[{"type": "function", "function": {"name": "echo"}}],
+            chat_template=template if template_source == "request" else None,
+        )
+
+        assert result == "SELECTED:declare function echo();|hello"
+
     @pytest.mark.parametrize(
         ("enable_tokenize", "expected"),
         [(False, "native-rendered"), (True, [1, 2, 3])],
     )
     def test_uses_native_renderer_without_jinja_template(self, enable_tokenize, expected):
+        import copy
+
         class NativeTokenizer:
             chat_template = None
 
@@ -380,13 +410,15 @@ class TestPythonChatTemplate:
                 raise AssertionError("Jinja resolution should be bypassed")
 
             def apply_chat_template(self, conversation, **kwargs):
-                self.captured = (conversation, kwargs)
+                self.captured = (copy.deepcopy(conversation), kwargs)
                 return [1, 2, 3] if kwargs["tokenize"] else "native-rendered"
 
         class Processor:
             chat_template = None
 
-        conversation = [ConversationMessage(role="user", content="hello", media=[])]
+        conversation = [
+            ConversationMessage(role="user", content="hello", media=[], content_parts=["hello"])
+        ]
         tools = [{"type": "function", "function": {"name": "echo"}}]
         inner_tokenizer = NativeTokenizer()
 
@@ -404,13 +436,186 @@ class TestPythonChatTemplate:
 
         assert result == expected
         captured_conversation, captured_kwargs = inner_tokenizer.captured
-        assert captured_conversation == conversation
+        assert captured_conversation == [{"role": "user", "content": "hello"}]
         assert captured_kwargs == {
             "tools": tools,
             "tokenize": enable_tokenize,
             "add_generation_prompt": True,
             "thinking_effort": "high",
         }
+
+    def test_native_renderer_preserves_structured_content_and_image_pad_count(self):
+        vision_start, image_pad, vision_end = 248053, 248056, 248054
+
+        class Qwen4Tokenizer:
+            chat_template = None
+
+            def __init__(self):
+                self.captured = None
+
+            def apply_chat_template(
+                self,
+                conversation,
+                tools=None,
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=None,
+                reasoning_effort=None,
+                preserve_thinking=True,
+            ):
+                self.captured = conversation
+                assert tokenize is True
+                token_ids = []
+                for msg in conversation:
+                    for part in msg["content"]:
+                        if part["type"] == "text":
+                            token_ids.extend(ord(ch) for ch in part["text"])
+                        elif part["type"] == "image":
+                            token_ids.extend([vision_start, image_pad, vision_end])
+                return token_ids
+
+        # Registered as STRING (matching qwen4_exp / qwen4_moe) so explicit STRING Jinja
+        # templates keep their contract while Qwen4Tokenizer still gets structured OpenAI parts.
+        model_type = "test_native_qwen4_mm"
+        ph = "<|vision_start|><|image_pad|><|vision_end|>"
+        MULTIMODAL_PLACEHOLDER_REGISTRY.set_placeholder_metadata(
+            model_type,
+            MultimodalPlaceholderMetadata(
+                placeholder_map={"image": ph},
+                placeholder_placement=MultimodalPlaceholderPlacement.BEFORE_TEXT,
+                placeholders_separator="",
+                content_format=ContentFormat.STRING,
+            ),
+        )
+        try:
+            before, after = "Before <|image_pad|> ", " after"
+            conversation = [
+                ConversationMessage(
+                    role="user",
+                    content=before + after,
+                    media=[{"modality": "image", "data": object(), "is_embedding": False}],
+                    content_parts=[before, {"type": "image", "media_index": 0}, after],
+                )
+            ]
+            tok = Qwen4Tokenizer()
+            token_ids = apply_chat_template(
+                model_type=model_type,
+                tokenizer=TransformersTokenizer(tok),
+                processor=type("P", (), {"chat_template": None})(),
+                conversation=conversation,
+                add_generation_prompt=True,
+                mm_placeholder_counts=[{ph: 1}],
+                enable_tokenize=True,
+            )
+            assert tok.captured == [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": before},
+                        {"type": "image"},
+                        {"type": "text", "text": after},
+                    ],
+                }
+            ]
+            assert token_ids.count(image_pad) == 1
+            assert token_ids == [
+                *(ord(ch) for ch in before),
+                vision_start,
+                image_pad,
+                vision_end,
+                *(ord(ch) for ch in after),
+            ]
+
+            # Without content_parts (e.g. default_multimodal_input_loader), a placeholder
+            # already in content is replaced in place rather than appending a second image.
+            loader_conv = [
+                ConversationMessage(
+                    role="user",
+                    content=f"Before {ph} after",
+                    media=[{"modality": "image", "data": object(), "is_embedding": False}],
+                )
+            ]
+            apply_chat_template(
+                model_type=model_type,
+                tokenizer=TransformersTokenizer(tok),
+                processor=type("P", (), {"chat_template": None})(),
+                conversation=loader_conv,
+                add_generation_prompt=True,
+                mm_placeholder_counts=[{ph: 1}],
+                enable_tokenize=True,
+            )
+            assert tok.captured == [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Before "},
+                        {"type": "image"},
+                        {"type": "text", "text": " after"},
+                    ],
+                }
+            ]
+
+            # Explicit STRING Jinja template still receives string content; OPENAI Jinja
+            # template renders on shallow copies so caller conversation stays a string.
+            jinja_seen = []
+
+            class _JinjaTokenizer:
+                chat_template = "{{ messages }}"
+
+                def apply_chat_template(self, conversation, **kwargs):
+                    jinja_seen.append(conversation)
+                    return "rendered"
+
+            jinja_conv = [
+                ConversationMessage(
+                    role="user",
+                    content="describe",
+                    media=[{"modality": "image", "data": object(), "is_embedding": False}],
+                )
+            ]
+            apply_chat_template(
+                model_type=model_type,
+                tokenizer=TransformersTokenizer(_JinjaTokenizer()),
+                processor=type("P", (), {"chat_template": None})(),
+                conversation=jinja_conv,
+                add_generation_prompt=False,
+                mm_placeholder_counts=[{ph: 1}],
+                chat_template="{{ messages }}",
+                enable_tokenize=False,
+            )
+            assert jinja_conv[0]["content"] == "describe"
+            assert jinja_seen[-1][0]["content"] == "describe"
+
+            openai_model = "test_jinja_openai_copy"
+            MULTIMODAL_PLACEHOLDER_REGISTRY.set_placeholder_metadata(
+                openai_model,
+                MultimodalPlaceholderMetadata(
+                    placeholder_map={"image": ph},
+                    placeholder_placement=MultimodalPlaceholderPlacement.BEFORE_TEXT,
+                    placeholders_separator="",
+                    content_format=ContentFormat.OPENAI,
+                ),
+            )
+            try:
+                apply_chat_template(
+                    model_type=openai_model,
+                    tokenizer=TransformersTokenizer(_JinjaTokenizer()),
+                    processor=type("P", (), {"chat_template": None})(),
+                    conversation=jinja_conv,
+                    add_generation_prompt=False,
+                    mm_placeholder_counts=[{ph: 1}],
+                    chat_template="{{ messages }}",
+                    enable_tokenize=False,
+                )
+                assert jinja_conv[0]["content"] == "describe"
+                assert jinja_seen[-1][0]["content"] == [
+                    {"type": "text", "text": "describe"},
+                    {"type": "image"},
+                ]
+            finally:
+                MULTIMODAL_PLACEHOLDER_REGISTRY.remove_placeholder_metadata(openai_model)
+        finally:
+            MULTIMODAL_PLACEHOLDER_REGISTRY.remove_placeholder_metadata(model_type)
 
     def test_explicit_jinja_template_takes_precedence(self):
         class NativeTokenizer:
@@ -441,6 +646,44 @@ class TestPythonChatTemplate:
         _, captured_kwargs = inner_tokenizer.captured
         assert captured_kwargs["chat_template"] == template
 
+    def test_the_native_renderer_is_used_only_without_any_jinja_template(self):
+        from tensorrt_llm.inputs.utils import uses_tokenizer_native_renderer
+
+        class NativeTokenizer:
+            chat_template = None
+
+            def apply_chat_template(self, conversation, **kwargs):
+                return "native-rendered"
+
+        class OverrideWithJinjaTokenizer(NativeTokenizer):
+            # A Python override next to a Jinja template renders the Jinja template.
+            chat_template = "{{ messages }}"
+
+        class DefaultTokenizer:
+            chat_template = None
+            apply_chat_template = PreTrainedTokenizerBase.apply_chat_template
+
+        class JinjaTokenizer(DefaultTokenizer):
+            chat_template = "{{ messages }}"
+
+        class Processor:
+            chat_template = None
+
+        class JinjaProcessor:
+            chat_template = "{{ messages }}"
+
+        native = NativeTokenizer()
+        assert uses_tokenizer_native_renderer(native, None, None)
+        assert uses_tokenizer_native_renderer(TransformersTokenizer(native), Processor(), None)
+        assert not uses_tokenizer_native_renderer(native, None, "{{ messages }}")
+        assert not uses_tokenizer_native_renderer(native, JinjaProcessor(), None)
+        assert not uses_tokenizer_native_renderer(OverrideWithJinjaTokenizer(), None, None)
+        assert not uses_tokenizer_native_renderer(DefaultTokenizer(), None, None)
+        # The wrapper's own apply_chat_template only forwards to the tokenizer it wraps.
+        assert not uses_tokenizer_native_renderer(
+            TransformersTokenizer(JinjaTokenizer()), None, None
+        )
+
     def test_missing_template_still_errors_without_native_override(self):
         class DefaultTokenizer:
             chat_template = None
@@ -460,6 +703,49 @@ class TestPythonChatTemplate:
             )
 
 
+class TestProcessorWithoutChatTemplate:
+    """A processor that has no chat template must not hide the tokenizer's."""
+
+    @staticmethod
+    def _tokenizer(template):
+        class JinjaTokenizer:
+            chat_template = template
+
+            def get_chat_template(self, chat_template=None, tools=None):
+                return self.chat_template
+
+            def apply_chat_template(self, **kwargs):
+                # Return the template it was asked to render, so the result names the winner.
+                return kwargs["chat_template"]
+
+        return JinjaTokenizer()
+
+    @staticmethod
+    def _render(tokenizer, processor):
+        return apply_chat_template(
+            model_type="test_string_model",
+            tokenizer=tokenizer,
+            processor=processor,
+            conversation=[ConversationMessage(role="user", content="hello", media=[])],
+            add_generation_prompt=True,
+            mm_placeholder_counts=[{}],
+        )
+
+    def test_falls_back_to_tokenizer_template(self):
+        class Processor:
+            chat_template = None
+
+        tokenizer = self._tokenizer("{{ 'tokenizer template' }}")
+        assert self._render(tokenizer, Processor()) == "{{ 'tokenizer template' }}"
+
+    def test_processor_template_is_still_preferred(self):
+        class Processor:
+            chat_template = "{{ 'processor template' }}"
+
+        tokenizer = self._tokenizer("{{ 'tokenizer template' }}")
+        assert self._render(tokenizer, Processor()) == "{{ 'processor template' }}"
+
+
 class TestServingChatTemplateGather:
     """Cover the asyncio.gather integration in the serving chat-template paths."""
 
@@ -469,10 +755,9 @@ class TestServingChatTemplateGather:
 
         import tensorrt_llm.serve.resource_governor as rg
 
-        governor = object.__new__(rg.ResourceGovernor)
-        governor.model_config = Mock()
-        governor.tokenizer = Mock()
-        governor.processor = None
+        governor = rg.ResourceGovernor(
+            resource_governor_queue=None, tokenizer=Mock(), model_config=Mock()
+        )
 
         async def fake_mm_coroutine():
             # parse_chat_messages_coroutines' coroutine yields
@@ -482,7 +767,12 @@ class TestServingChatTemplateGather:
         monkeypatch.setattr(
             rg,
             "parse_chat_messages_coroutines",
-            lambda messages, model_config, _: ([], fake_mm_coroutine(), [{}], None),
+            lambda messages, model_config, multimodal_server_config, *, processor: (
+                [],
+                fake_mm_coroutine(),
+                [{}],
+                None,
+            ),
         )
         # Must resolve the top-level model type, matching the serving call
         # sites (not the raw model_config.model_type).
@@ -494,7 +784,9 @@ class TestServingChatTemplateGather:
             captured.update(kwargs)
             return [1, 2, 3]
 
-        monkeypatch.setattr(rg, "async_apply_chat_template", fake_async_apply)
+        from tensorrt_llm.serve.render import chat as render_chat_module
+
+        monkeypatch.setattr(render_chat_module, "async_apply_chat_template", fake_async_apply)
 
         token_ids = await governor._convert_messages(
             messages=[{"role": "user", "content": "hi"}],
@@ -511,48 +803,241 @@ class TestServingChatTemplateGather:
         assert captured["model_type"] == "resolved-model-type"
         assert captured["mm_placeholder_counts"] == [{}]
 
-    @pytest.mark.asyncio
-    async def test_responses_create_input_tokens_unpacks_mm_tuple(self, monkeypatch):
-        """_create_input_tokens must return mm_data, not the whole gather tuple."""
-        from unittest.mock import Mock
-
+    @staticmethod
+    def _stub_responses_rendering(monkeypatch, conversation, mm_result, item_order=None):
+        """Stub what _create_input_tokens calls; capture the render kwargs."""
         import tensorrt_llm.serve.responses_utils as ru
 
         async def fake_create_input_messages(request, prev_msgs):
             return [{"role": "user", "content": "hi"}]
 
         async def fake_mm_coroutine():
-            return ({"image": ["data"]}, {"image": ["embed"]})
+            # Yields (mm_data, mm_embeddings), as the real coroutine does.
+            return mm_result
 
         monkeypatch.setattr(ru, "_create_input_messages", fake_create_input_messages)
         monkeypatch.setattr(
             ru,
             "parse_chat_messages_coroutines",
-            lambda messages, model_config: ([], fake_mm_coroutine(), [{}], None),
+            lambda messages, model_config, multimodal_server_config=None, *, processor: (
+                conversation,
+                fake_mm_coroutine(),
+                [{}],
+                item_order,
+            ),
         )
         monkeypatch.setattr(ru, "resolve_top_level_model_type", lambda cfg: "resolved-model-type")
         monkeypatch.setattr(ru, "_get_chat_completion_function_tools", lambda tools: [])
 
-        async def fake_async_apply(**kwargs):
-            return [1, 2, 3]
+        captured = {}
 
-        monkeypatch.setattr(ru, "async_apply_chat_template", fake_async_apply)
+        async def fake_async_apply(**kwargs):
+            captured.update(kwargs)
+            return [1, 2, 3] if kwargs["enable_tokenize"] else "rendered prompt"
+
+        from tensorrt_llm.serve.render import chat as render_chat_module
+
+        monkeypatch.setattr(render_chat_module, "async_apply_chat_template", fake_async_apply)
+        return ru, captured
+
+    @staticmethod
+    async def _create_responses_input(
+        ru, *, tokenizer=None, input_processor=None, disaggregated_params=None
+    ):
+        from unittest.mock import Mock
 
         request = Mock()
         request.tools = None
         request.store = False
-
-        token_ids, mm_data = await ru._create_input_tokens(
+        request.disaggregated_params = disaggregated_params
+        if tokenizer is None:
+            tokenizer = Mock()
+            tokenizer.encode.return_value = [1, 2, 3]
+        return await ru._create_input_tokens(
             request=request,
             prev_response=None,
             prev_msgs=None,
             conversation_store=None,
             enable_store=False,
-            tokenizer=Mock(),
+            tokenizer=tokenizer,
             model_config=Mock(),
             processor=None,
+            input_processor=input_processor,
         )
 
-        assert token_ids == [1, 2, 3]
-        # mm_data is the data dict, not the (mm_data, mm_embeddings) tuple.
-        assert mm_data == {"image": ["data"]}
+    @pytest.mark.asyncio
+    async def test_responses_create_input_tokens_text_only(self, monkeypatch):
+        """Text-only input is rendered to text and tokenized to ids, no media attached."""
+        ru, captured = self._stub_responses_rendering(
+            monkeypatch,
+            conversation=[{"role": "user", "content": "hi", "media": []}],
+            mm_result=(None, None),
+        )
+
+        assert await self._create_responses_input(ru) == [1, 2, 3]
+        # The shared renderer produces the text and tokenizes it itself; only a template
+        # that tokenizes natively hands back ids.
+        assert captured["enable_tokenize"] is False
+
+    @pytest.mark.asyncio
+    async def test_responses_create_input_tokens_attaches_mm_data(self, monkeypatch):
+        """Media is submitted as a text prompt that carries its multimodal data.
+
+        The data dict is attached, not the (mm_data, mm_embeddings) gather
+        tuple, and the prompt is left untokenized so that the model's input
+        processor can expand each media placeholder.
+        """
+        item_order = [{"modality": "image", "index": 0, "placeholder": "<image>"}]
+        ru, captured = self._stub_responses_rendering(
+            monkeypatch,
+            conversation=[{"role": "user", "content": "<image>hi", "media": ["image"]}],
+            mm_result=({"image": ["data"]}, None),
+            item_order=item_order,
+        )
+
+        inputs = await self._create_responses_input(ru)
+
+        assert captured["enable_tokenize"] is False
+        assert inputs == {
+            "prompt": "rendered prompt",
+            "multi_modal_data": {"image": ["data"]},
+            "mm_item_order": item_order,
+        }
+
+    @pytest.mark.asyncio
+    async def test_responses_create_input_tokens_uses_native_ids_for_mm_expansion(
+        self, monkeypatch
+    ):
+        """Raw-media Responses requests use native IDs only when prefers_native_mm_token_ids."""
+        from types import SimpleNamespace
+
+        from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+
+        class _NativeTokenizer:
+            chat_template = None
+
+            def apply_chat_template(self, conversation, **kwargs):
+                return [1, 2, 3]
+
+            def decode(self, ids, skip_special_tokens=False):
+                assert skip_special_tokens is False
+                return "<|im_start|>assistant\n<think></think>"
+
+        ru, captured = self._stub_responses_rendering(
+            monkeypatch,
+            conversation=[{"role": "user", "content": "hi", "media": ["image"]}],
+            mm_result=({"image": ["data"]}, None),
+        )
+        supported = SimpleNamespace(prefers_native_mm_token_ids=True)
+        tok = _NativeTokenizer()
+        req = SimpleNamespace(
+            tools=None,
+            store=False,
+            disaggregated_params=None,
+            reasoning=None,
+            request_id="r1",
+            chat_template_kwargs=None,
+        )
+        inputs, template_text = await ru._render_input_tokens(
+            request=req,
+            prev_response=None,
+            prev_msgs=None,
+            conversation_store=None,
+            enable_store=False,
+            tokenizer=tok,
+            model_config=SimpleNamespace(model_type="qwen4_exp"),
+            processor=None,
+            input_processor=supported,
+        )
+        assert captured["enable_tokenize"] is True
+        assert inputs == {"prompt_token_ids": [1, 2, 3], "multi_modal_data": {"image": ["data"]}}
+        assert template_text == "<|im_start|>assistant\n<think></think>"
+        assert ReasoningParserFactory.resolve_prefilled_thinking("qwen4", template_text) is False
+
+        # Kimi-style processor (supports_token_id_mm_expansion=True, prefers_native_mm_token_ids=False)
+        # and layoutless disaggregated handles both stay on text rendering.
+        for ip, disagg in (
+            (
+                SimpleNamespace(
+                    supports_token_id_mm_expansion=True, prefers_native_mm_token_ids=False
+                ),
+                None,
+            ),
+            (
+                supported,
+                SimpleNamespace(
+                    multimodal_embedding_handles=[{"tensor_size": [4, 8]}],
+                    multimodal_input_layout=None,
+                ),
+            ),
+        ):
+            ru, captured = self._stub_responses_rendering(
+                monkeypatch,
+                conversation=[{"role": "user", "content": "hi", "media": ["image"]}],
+                mm_result=({"image": ["data"]}, None),
+            )
+            text_inputs = await self._create_responses_input(
+                ru, tokenizer=tok, input_processor=ip, disaggregated_params=disagg
+            )
+            assert captured["enable_tokenize"] is False
+            assert text_inputs == {
+                "prompt": "rendered prompt",
+                "multi_modal_data": {"image": ["data"]},
+            }
+
+        # Precomputed embeddings stay on text rendering even when the processor opts in.
+        ru, captured = self._stub_responses_rendering(
+            monkeypatch,
+            conversation=[
+                {
+                    "role": "user",
+                    "content": "hi",
+                    "media": [{"modality": "image", "is_embedding": True}],
+                }
+            ],
+            mm_result=(None, {"image": ["emb"]}),
+        )
+        emb_inputs = await self._create_responses_input(
+            ru, tokenizer=tok, input_processor=supported
+        )
+        assert captured["enable_tokenize"] is False
+        assert emb_inputs == {
+            "prompt": "rendered prompt",
+            "multi_modal_embeddings": {"image": ["emb"]},
+        }
+
+    def test_prefer_native_ids_for_chat_excludes_embeddings_and_layoutless_handles(self):
+        from types import SimpleNamespace
+
+        from tensorrt_llm.serve.render import prefer_native_ids_for_chat
+
+        supported = SimpleNamespace(prefers_native_mm_token_ids=True)
+        kimi_like = SimpleNamespace(
+            supports_token_id_mm_expansion=True, prefers_native_mm_token_ids=False
+        )
+        text_conv = [{"role": "user", "content": "hi", "media": []}]
+        raw_conv = [{"role": "user", "content": "hi", "media": [{"is_embedding": False}]}]
+        emb_conv = [{"role": "user", "content": "hi", "media": [{"is_embedding": True}]}]
+        layoutless = SimpleNamespace(
+            multimodal_embedding_handles=[{"tensor_size": [4, 8]}],
+            multimodal_input_layout=None,
+        )
+        with_layout = SimpleNamespace(
+            multimodal_embedding_handles=[{"tensor_size": [4, 8]}],
+            multimodal_input_layout=object(),
+        )
+        assert prefer_native_ids_for_chat(raw_conv, supported) is True
+        assert prefer_native_ids_for_chat(raw_conv, kimi_like) is False
+        assert prefer_native_ids_for_chat(emb_conv, supported) is False
+        assert (
+            prefer_native_ids_for_chat(raw_conv, supported, disaggregated_params=layoutless)
+            is False
+        )
+        assert (
+            prefer_native_ids_for_chat(text_conv, supported, disaggregated_params=layoutless)
+            is False
+        )
+        assert (
+            prefer_native_ids_for_chat(raw_conv, supported, disaggregated_params=with_layout)
+            is True
+        )

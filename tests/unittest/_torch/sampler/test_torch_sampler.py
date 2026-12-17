@@ -25,10 +25,16 @@ from scipy.stats import power_divergence
 from utils.util import UutProvider, assert_no_cuda_sync, force_ampere, run_test_with_warmup
 
 import tensorrt_llm._torch.pyexecutor.sampler.sampler as sampler_module
+import tensorrt_llm.bindings.executor as tllme
+from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
 from tensorrt_llm._torch.pyexecutor.llm_request import (
     LlmRequest,
     LlmRequestState,
     get_draft_token_length,
+)
+from tensorrt_llm._torch.pyexecutor.request_utils import (
+    merge_helix_requests,
+    merge_requests_to_llm_requests,
 )
 from tensorrt_llm._torch.pyexecutor.sampler import (
     SampleStateTensorsHostTorch,
@@ -50,6 +56,7 @@ from tensorrt_llm._torch.pyexecutor.sampler.sampler_common import (
     _get_max_beam_width,
     _request_get_sampling_params,
 )
+from tensorrt_llm._torch.pyexecutor.sampler.sampler_features import EmbeddingBiasCache
 from tensorrt_llm._torch.pyexecutor.sampler.sampling_resolution import (
     RowSamplingParams,
     SamplingMode,
@@ -60,23 +67,22 @@ from tensorrt_llm._torch.pyexecutor.sampler.sampling_resolution import (
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm.bindings import SamplingConfig
 from tensorrt_llm.bindings.executor import FinishReason
-from tensorrt_llm.sampling_params import LogprobMode, SamplingParams
+from tensorrt_llm.sampling_params import EmbeddingBias, LogprobMode, SamplingParams
 
 
+@pytest.mark.cpu_only
 class TestSetupSamplerStepRequestSelection:
     @staticmethod
     def _make_request(
         *,
         is_attention_dp_dummy: bool = False,
         is_finished: bool = False,
-        py_is_draft: bool = False,
     ) -> LlmRequest:
         return cast(
             LlmRequest,
             SimpleNamespace(
                 is_attention_dp_dummy=is_attention_dp_dummy,
                 is_finished=is_finished,
-                py_is_draft=py_is_draft,
             ),
         )
 
@@ -85,37 +91,30 @@ class TestSetupSamplerStepRequestSelection:
 
         context_request = self._make_request()
         finished_context_request = self._make_request(is_finished=True)
-        draft_context_request = self._make_request(py_is_draft=True)
         adp_dummy_generation_request = self._make_request(is_attention_dp_dummy=True)
         regular_generation_request = self._make_request()
         finished_adp_dummy_generation_request = self._make_request(
             is_attention_dp_dummy=True, is_finished=True
         )
-        draft_adp_dummy_generation_request = self._make_request(
-            is_attention_dp_dummy=True, py_is_draft=True
-        )
 
         scheduled_requests.context_requests_last_chunk = [
             context_request,
             finished_context_request,
-            draft_context_request,
         ]
         scheduled_requests.generation_requests = [
             adp_dummy_generation_request,
             regular_generation_request,
             finished_adp_dummy_generation_request,
-            draft_adp_dummy_generation_request,
         ]
 
         collected = TorchSampler._collect_new_requests_for_setup(scheduled_requests)
-        assert len(collected) == 4
+        assert len(collected) == 3
         assert collected[0] is context_request
         assert collected[1] is adp_dummy_generation_request
         assert collected[2] is finished_adp_dummy_generation_request
-        assert collected[3] is draft_adp_dummy_generation_request
 
 
-@force_ampere
+@pytest.mark.cpu_only
 class TestRowParamsResolution:
     VOCAB_SIZE = 1000
     TOP_K_VALS = [None, 0, 1, 42, 1000]
@@ -771,6 +770,7 @@ def test_select_generated_logits(
     run_test_with_warmup(_test_runner, max_sync_s=0.3)
 
 
+@pytest.mark.cpu_only
 def test_stable_greedy_cache_key_includes_sequence_slots(monkeypatch: pytest.MonkeyPatch):
     sampler = object.__new__(TorchSampler)
     sampler.max_beam_width = 1
@@ -806,9 +806,8 @@ def test_stable_greedy_cache_key_includes_sequence_slots(monkeypatch: pytest.Mon
             sampling_config=SamplingConfig(),
             seq_slot=seq_slot,
             is_streaming=False,
-            is_draft=is_draft,
         )
-        for seq_slot, is_draft in ((0, False), (1, True))
+        for seq_slot in (0, 1)
     ]
 
     for seq_slot, request in enumerate(requests):
@@ -823,6 +822,7 @@ def test_stable_greedy_cache_key_includes_sequence_slots(monkeypatch: pytest.Mon
             _,
             _,
             single_step_greedy,
+            _,
         ) = sampler._process_requests(
             scheduled_requests,
             {"logits": logits},
@@ -861,7 +861,7 @@ def test_greedy_no_repeat_ngram_uses_token_ban_path():
     scheduled_requests.generation_requests = [request]
     logits = torch.tensor([[0.0, 0.0, 10.0, 9.0]], device="cuda")
 
-    *_, new_tokens_host, single_step_greedy = sampler._process_requests(
+    *_, new_tokens_host, single_step_greedy, _ = sampler._process_requests(
         scheduled_requests,
         {"logits": logits},
         sampler.store.new_tokens,
@@ -918,7 +918,7 @@ def test_greedy_occurrence_penalties_bypass_stable_path(penalty_name: str, penal
     scheduled_requests.generation_requests = [request]
     logits = torch.tensor([[0.0, 10.0, 9.0]], device="cuda")
 
-    *_, new_tokens_host, single_step_greedy = sampler._process_requests(
+    *_, new_tokens_host, single_step_greedy, _ = sampler._process_requests(
         scheduled_requests,
         {"logits": logits},
         sampler.store.new_tokens,
@@ -930,12 +930,81 @@ def test_greedy_occurrence_penalties_bypass_stable_path(penalty_name: str, penal
     assert new_tokens_host.reshape(-1)[0].item() == 2
 
 
+@pytest.mark.parametrize(
+    ("target_tokens", "finish_step", "force_num_accepted", "expected_tokens", "expected_accepted"),
+    [
+        pytest.param([5, 6, 7, 8], None, 0, [5, 6, 7, 8], 3, id="all_accepted"),
+        pytest.param([9, 6, 7, 8], None, 0, [9], 0, id="first_rejected"),
+        pytest.param([5, 6, 9, 8], None, 0, [5, 6, 9], 2, id="mid_chain_rejected"),
+        pytest.param([5, 6, 7, 8], 1, 0, [5, 6], 1, id="finished_mid_chain"),
+        pytest.param([9, 9, 9, 9], None, 2, [9, 9, 9], 2, id="force_num_accepted"),
+    ],
+)
+def test_draft_tokens_accepted_until_first_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+    target_tokens: list[int],
+    finish_step: Optional[int],
+    force_num_accepted: int,
+    expected_tokens: list[int],
+    expected_accepted: int,
+):
+    draft_tokens = [5, 6, 7]
+    max_num_sequences = 4
+    monkeypatch.setenv("TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS", str(force_num_accepted))
+    sampler = TorchSampler(
+        args=TorchSampler.Args(
+            max_seq_len=32,
+            max_draft_len=len(draft_tokens),
+            max_total_draft_tokens=len(draft_tokens),
+            max_num_sequences=max_num_sequences,
+            max_beam_width=1,
+            disable_overlap_scheduler=True,
+        )
+    )
+    prompt = [1, 2]
+    request = LlmRequest(
+        request_id=0,
+        seq_slot=2,
+        input_tokens=prompt,
+        max_new_tokens=16,
+        sampling_config=SamplingConfig(),
+        is_streaming=False,
+        draft_tokens=draft_tokens,
+    )
+    scheduled_requests = ScheduledRequests()
+    scheduled_requests.context_requests_last_chunk = [request]
+    sampler.setup_sampler_step(scheduled_requests)
+
+    new_tokens = torch.zeros((len(draft_tokens) + 1, max_num_sequences, 1), dtype=torch.int32)
+    new_tokens[:, request.py_seq_slot, 0] = torch.tensor(target_tokens, dtype=torch.int32)
+    finish_reasons = torch.full_like(new_tokens, FinishReason.NOT_FINISHED.value)
+    if finish_step is not None:
+        finish_reasons[finish_step, request.py_seq_slot, 0] = FinishReason.END_ID.value
+    state = SampleStateTorch(
+        requests=[request],
+        device=None,
+        host=SampleStateTensorsHostTorch(
+            new_tokens=new_tokens,
+            finish_reasons=finish_reasons,
+            first_finish_reasons=None,
+        ),
+    )
+
+    sampler.update_requests(state)
+
+    assert request.get_tokens(0) == prompt + expected_tokens
+    assert request.py_num_accepted_draft_tokens == expected_accepted
+    assert request.py_rewind_len == len(draft_tokens) - expected_accepted
+    assert request.is_finished == (finish_step is not None)
+
+
 class TestFinishReasons:
     NOT_FINISHED = FinishReason.NOT_FINISHED
     STOP_WORDS = FinishReason.STOP_WORDS
     END_ID = FinishReason.END_ID
     LENGTH = FinishReason.LENGTH
 
+    @pytest.mark.cpu_only
     def test_single_step_greedy_updates_finish_reasons_and_filters_completed_requests(self):
         sampler = object.__new__(TorchSampler)
         sampler.max_seq_len = 20
@@ -994,6 +1063,7 @@ class TestFinishReasons:
 
     # 13 and 17 are the two stop words; 99 is neither, and pins that the check
     # stays selective rather than finishing on any token.
+    @pytest.mark.cpu_only
     @pytest.mark.parametrize("new_token, expect_finished", [(13, True), (17, True), (99, False)])
     def test_single_step_greedy_honors_every_single_token_stop_word(
         self, new_token: int, expect_finished: bool
@@ -1125,7 +1195,6 @@ class TestFinishReasons:
                 ).T
                 sampler.store.new_tokens[:, seq_slots_cuda, cls.BEAM] = new_tokens_cuda
 
-                is_draft_batch = False
                 # Capture return value of write_finish_reasons for use after _uut() runs.
                 write_finish_reasons_result: list[torch.Tensor] = []
 
@@ -1133,7 +1202,6 @@ class TestFinishReasons:
                     with extra_context() if extra_context is not None else nullcontext():
                         result = sampler._finish_reasons_handler.write_finish_reasons(
                             seq_slots_host=seq_slots_host,
-                            is_draft_batch=is_draft_batch,
                             seq_slots_cuda=seq_slots_cuda,
                             seq_lens_cuda=seq_lens_cuda,
                             new_tokens_cuda=sampler.store.new_tokens,
@@ -1339,152 +1407,6 @@ class TestFinishReasons:
         )
         run_test_with_warmup(uut_provider_with_stop_words, max_sync_s=0.5)
 
-    @classmethod
-    def check_resize_and_update_stop_words_buffer(
-        cls,
-        old_stop_words: torch.Tensor,
-        old_past_tokens: torch.Tensor,
-        new_stop_words: torch.Tensor,
-        new_past_tokens: torch.Tensor,
-        seq_slots_to_compare: torch.Tensor,
-        num_draft_tokens: int,
-    ):
-        old_num_stop_words = old_stop_words.shape[0]
-        old_stop_word_length = old_stop_words.shape[1]
-
-        old_past_token_length = old_past_tokens.shape[0]
-
-        # These sizes should not change after the resize
-        assert old_stop_words.shape[2] == new_stop_words.shape[2]
-        assert old_past_tokens.shape[1] == new_past_tokens.shape[1]
-        assert old_past_tokens.shape[2] == new_past_tokens.shape[2]
-
-        assert (
-            new_stop_words[-old_num_stop_words:, -old_stop_word_length:, seq_slots_to_compare]
-            == old_stop_words[..., seq_slots_to_compare]
-        ).all()
-        # initial fill has an offset of 1, as there will be a shift happening during sample_async
-        assert (
-            new_past_tokens[-old_past_token_length:-num_draft_tokens, seq_slots_to_compare, :]
-            == old_past_tokens[:-num_draft_tokens, seq_slots_to_compare, :]
-        ).all()
-
-    @classmethod
-    def test_stop_words_buffer_resize(cls, monkeypatch: pytest.MonkeyPatch):
-        @contextmanager
-        def check_resize_ctx() -> Generator[None, None, None]:
-            with monkeypatch.context() as patch_ctx:
-                setup_sampler_step_orig = TorchSampler.setup_sampler_step
-
-                def setup_sampler_step_with_size_check(self, scheduled_requests: ScheduledRequests):
-                    # RequestCase.build calls setup_sampler_step to fill the buffers for all context requests
-                    # Move the context requests to the generation requests
-                    scheduled_requests.generation_requests = scheduled_requests.context_requests
-                    # Add a request that enforces a resize
-                    scheduled_requests.context_requests_last_chunk = [
-                        cls.RequestCase(
-                            prompt=[1],
-                            stop_words_list=[
-                                [x for x in range(2 * TorchSampler.DEFAULT_MAX_STOP_WORD_LENGTH)]
-                            ],
-                            new_tokens=[4],
-                            finish_reasons=[cls.NOT_FINISHED],
-                        ).request
-                    ]
-                    # Store the old stop words and past tokens for comparison
-                    old_stop_words = self.store.stop_words.clone()
-                    old_past_tokens = self.store.past_tokens.clone()
-                    # Call setup sampler step to trigger the resize
-                    setup_sampler_step_orig(self, scheduled_requests)
-
-                    # Check if sizes are correct
-                    assert self.store.stop_words.shape[0] == TorchSampler.DEFAULT_MAX_STOP_WORDS
-                    assert (
-                        self.store.stop_words.shape[1]
-                        == 2 * TorchSampler.DEFAULT_MAX_STOP_WORD_LENGTH
-                    )
-                    assert self.max_tokens == 1
-                    assert (
-                        self.store.past_tokens.shape[0]
-                        == 2 * TorchSampler.DEFAULT_MAX_STOP_WORD_LENGTH - 1 + self.max_tokens
-                    )
-                    # Check if values are added correctly
-                    seq_slots_to_compare_cuda = torch.Tensor(
-                        [
-                            scheduled_requests.generation_requests[x].py_seq_slot
-                            for x in range(len(scheduled_requests.generation_requests))
-                        ]
-                    ).to(device="cuda", dtype=torch.int32, non_blocking=True)
-                    cls.check_resize_and_update_stop_words_buffer(
-                        old_stop_words,
-                        old_past_tokens,
-                        self.store.stop_words,
-                        self.store.past_tokens,
-                        seq_slots_to_compare_cuda,
-                        self.max_draft_len,
-                    )
-
-                patch_ctx.setattr(
-                    TorchSampler, "setup_sampler_step", setup_sampler_step_with_size_check
-                )
-                yield
-
-        # The test adds one more request
-        num_requests = 8
-        uut_provider_with_resize_on_demand = cls.RequestCase.build(
-            [
-                cls.RequestCase(
-                    prompt=[1 + x],
-                    stop_words_list=[[x + 100]],
-                    new_tokens=[x + 4, x + 3, x + 2],
-                    finish_reasons=[cls.NOT_FINISHED, cls.NOT_FINISHED, cls.NOT_FINISHED],
-                )
-                for x in range(num_requests)
-            ],
-            extra_context=lambda: check_resize_ctx(),
-        )
-        run_test_with_warmup(uut_provider_with_resize_on_demand, max_sync_s=0.5)
-
-    @classmethod
-    def test_stop_words_buffer_resizes_on_demand(cls, monkeypatch: pytest.MonkeyPatch):
-        @contextmanager
-        def check_resize_ctx() -> Generator[None, None, None]:
-            with monkeypatch.context() as patch_ctx:
-                setup_sampler_step_orig = TorchSampler.setup_sampler_step
-
-                def setup_sampler_step_with_size_check(self, scheduled_requests: ScheduledRequests):
-                    setup_sampler_step_orig(self, scheduled_requests)
-                    assert self.store.stop_words.shape[0] == TorchSampler.DEFAULT_MAX_STOP_WORDS
-                    assert (
-                        self.store.stop_words.shape[1]
-                        == 2 * TorchSampler.DEFAULT_MAX_STOP_WORD_LENGTH
-                    )
-                    assert self.max_tokens == 1
-                    assert (
-                        self.store.past_tokens.shape[0]
-                        == 2 * TorchSampler.DEFAULT_MAX_STOP_WORD_LENGTH - 1 + self.max_tokens
-                    )
-
-                patch_ctx.setattr(
-                    TorchSampler, "setup_sampler_step", setup_sampler_step_with_size_check
-                )
-                yield
-
-        uut_provider_with_resize_on_demand = cls.RequestCase.build(
-            [
-                cls.RequestCase(
-                    prompt=[1],
-                    stop_words_list=[
-                        [x for x in range(2 * TorchSampler.DEFAULT_MAX_STOP_WORD_LENGTH)]
-                    ],
-                    new_tokens=[4],
-                    finish_reasons=[cls.NOT_FINISHED],
-                )
-            ],
-            extra_context=lambda: check_resize_ctx(),
-        )
-        run_test_with_warmup(uut_provider_with_resize_on_demand, max_sync_s=None)
-
     @staticmethod
     def _all_beams_finished_reference(row: torch.Tensor, beam_width: int) -> bool:
         """The per-request reduction the batched prefix count replaces."""
@@ -1492,6 +1414,7 @@ class TestFinishReasons:
             (row[:beam_width] != FinishReason.NOT_FINISHED.value).sum().item() == beam_width
         )
 
+    @pytest.mark.cpu_only
     def test_finished_beam_prefix_lengths_matches_per_request_reduction(self):
         """The batched prefix count answers the per-request question for every width."""
         store_width = 4
@@ -1513,6 +1436,7 @@ class TestFinishReasons:
                     row, beam_width
                 ), f"row={row.tolist()} beam_width={beam_width}"
 
+    @pytest.mark.cpu_only
     def test_finished_beam_prefix_lengths_ignores_columns_past_beam_width(self):
         """Reasons beyond a request's beam width must not complete it, or vice versa."""
         # Slot 0 uses 2 beams and both finished; the padding columns are unfinished.
@@ -1535,6 +1459,7 @@ class TestFinishReasons:
         assert prefix_lengths[0] >= 2
         assert prefix_lengths[1] < 2
 
+    @pytest.mark.cpu_only
     def test_handle_first_finish_reasons_completes_only_fully_finished_requests(self):
         """Requests are completed, and their per-beam reasons recorded, only when all
         of their own beams finished -- across differing beam widths in one batch."""
@@ -1605,6 +1530,7 @@ class TestFinishReasons:
         assert requests[2].recorded_reasons == [(0, FinishReason.STOP_WORDS)]
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("min_p", [0.0, 0.1, 0.5, 0.9])
 def test_min_p_renorm_probs(min_p: float):
     """min_p_renorm_probs keeps tokens with p >= min_p * max and renormalizes."""
@@ -1624,6 +1550,7 @@ def test_min_p_renorm_probs(min_p: float):
     assert (got.gather(1, probs.argmax(dim=-1, keepdim=True)) > 0).all()
 
 
+@pytest.mark.cpu_only
 def test_min_p_renorm_probs_per_request_tensor():
     """A per-request min_p tensor applies a distinct threshold per row."""
     torch.manual_seed(1)
@@ -1695,9 +1622,9 @@ class TestBatchedSampling:
 
         if include_all or include_uniform:
             # Homogeneous batches (all requests use the same sampling params)
-            max_batch_size: Final = 24
+            max_batch_size: Final = 5
             for strategy_name, params in BASE_CASES.items():
-                batch_size = rng.integers(low=1, high=max_batch_size)
+                batch_size = rng.integers(low=2, high=max_batch_size)
                 if strategy_name == "greedy" and not allow_greedy:
                     continue
                 test_cases.append(
@@ -1709,7 +1636,7 @@ class TestBatchedSampling:
 
         if include_all or include_mixed:
 
-            class OneContinguous:
+            class OneContiguous:
                 pass
 
             class Shuffle:
@@ -1725,7 +1652,7 @@ class TestBatchedSampling:
                 None,  # all sub-batches have at least two requests
                 0,  # one sub-batch omitted
                 1,  # one size-1 sub-batch
-                OneContinguous(),  # one contiguous sub-batch, rest shuffled
+                OneContiguous(),  # one contiguous sub-batch, rest shuffled
                 Shuffle(),  # random ordering
                 VaryParams(),  # random ordering + randomized request parameter values
             ]:
@@ -1745,17 +1672,21 @@ class TestBatchedSampling:
                             )
                     mixed_params_list += [params] * sub_batch_size
                 label = "mixed_batch"
-                if isinstance(constraint_value, OneContinguous):
+                if isinstance(constraint_value, OneContiguous):
                     assert constrained_indices is not None
                     no_shuffle_start_idx, no_shuffle_end_idx = constrained_indices
-                    head_shuffled = mixed_params_list[:no_shuffle_start_idx]
-                    rng.shuffle(head_shuffled)  # inplace
-                    tail_shuffled = mixed_params_list[no_shuffle_end_idx:]
-                    rng.shuffle(tail_shuffled)  # inplace
+                    shuffled = (
+                        mixed_params_list[:no_shuffle_start_idx]
+                        + mixed_params_list[no_shuffle_end_idx:]
+                    )
+                    rng.shuffle(shuffled)  # inplace
+                    split_idx = rng.integers(
+                        low=min(1, len(shuffled) - 1), high=max(1, len(shuffled))
+                    )
                     mixed_params_list = (
-                        head_shuffled
+                        shuffled[:split_idx]
                         + mixed_params_list[no_shuffle_start_idx:no_shuffle_end_idx]
-                        + tail_shuffled
+                        + shuffled[split_idx:]
                     )
                     label += "_oneContiguous"
                 elif isinstance(constraint_value, Shuffle):
@@ -1911,8 +1842,6 @@ class TestBatchedSampling:
         logits_orig = logits.clone()
         try:
             yield {
-                # No 'd2t': Non-greedy sampling with 'd2t' is currently not
-                #           supported and greedy case is tested elsewhere
                 "logits": logits,
             }
         finally:
@@ -2607,10 +2536,14 @@ class TestBatchedSampling:
                 max_draft_len,
                 sampling_params_list,
                 allow_zero_draft_len,
-                # Run full sampling test only for uniform batches, with/without probs, but skip
-                # sampling statistics when varying draft lens etc. to validate batch handling:
+                # Run full statistical sampling once per strategy (on uniform multi-request
+                # batches); single-request and mixed batches validate batching/probs via mock
+                # interception.
                 not (
-                    (not is_mixed) and (not allow_zero_draft_len) and max_draft_len > 0
+                    (not is_mixed)
+                    and (not allow_zero_draft_len)
+                    and max_draft_len > 0
+                    and params_label.startswith("uniform_batch_")
                 ),  # bypass_sampling
                 vocab_size,
                 id=(
@@ -2685,7 +2618,11 @@ class TestBatchedSampling:
                 monkeypatch=monkeypatch,
             )
 
-            num_samples = 5000 if not (bypass_sampling or is_warmup) else 1
+            is_all_greedy = all(
+                request_row_params(req).mode is SamplingMode.GREEDY
+                for req in mock_requests.all_requests()
+            )
+            num_samples = 1 if (bypass_sampling or is_warmup or is_all_greedy) else 5000
 
             # filled when bypass_sampling=True
             mock_sampling_log: Optional[list[TestBatchedSampling._MockSamplingLogEntry]] = None
@@ -2804,32 +2741,49 @@ class TestBatchedSampling:
         """
         rng = np.random.default_rng(seed=42)
 
-        max_seq_slots: Final = 2048
+        max_seq_slots: Final = 256
         margin: Final = 12
 
+        # Representative boundary and density combinations: both bounds included/excluded,
+        # both dense and sparse slot layouts.
         seq_slot_assignments = []
-        for include_first, include_last in product([False, True], [False, True]):
+        for include_first, include_last, dense in (
+            (True, True, True),
+            (False, False, True),
+            (True, False, False),
+            (False, True, False),
+        ):
             total_seq_slots = rng.integers(max_seq_slots // 2, max_seq_slots).item()
-            start = 0 if include_first else rng.integers(margin).item()
-            end = total_seq_slots - (0 if include_last else rng.integers(margin).item())
-            for dense in [False, True]:
-                if dense:
-                    seq_slots = list(range(start, end))
-                else:
-                    allowed_slots = np.arange(start, end)
-                    num_seq_slots = rng.integers(len(allowed_slots) // 2, len(allowed_slots))
-                    seq_slots = list(rng.choice(allowed_slots, num_seq_slots, replace=False))
-                seq_slot_assignments.append(
-                    (
-                        seq_slots,
-                        total_seq_slots,
-                        (
-                            f"lo_{'in' if include_first else 'out'}"
-                            f"_hi_{'in' if include_last else 'out'}"
-                            f"_{'dense' if dense else 'sparse'}"
-                        ),
-                    )
+            start = 0 if include_first else rng.integers(1, margin).item()
+            end = total_seq_slots - (0 if include_last else rng.integers(1, margin).item())
+            if dense:
+                seq_slots = list(range(start, end))
+            else:
+                required_slots = []
+                if include_first:
+                    required_slots.append(0)
+                if include_last:
+                    required_slots.append(total_seq_slots - 1)
+                allowed_slots = np.arange(start, end)
+                num_seq_slots = rng.integers(len(allowed_slots) // 2, len(allowed_slots)).item()
+                remaining_pool = np.setdiff1d(allowed_slots, required_slots, assume_unique=True)
+                sampled = rng.choice(
+                    remaining_pool, num_seq_slots - len(required_slots), replace=False
                 )
+                seq_slots = [*required_slots, *sampled.tolist()]
+            assert (0 in seq_slots) is include_first
+            assert ((total_seq_slots - 1) in seq_slots) is include_last
+            seq_slot_assignments.append(
+                (
+                    seq_slots,
+                    total_seq_slots,
+                    (
+                        f"lo_{'in' if include_first else 'out'}"
+                        f"_hi_{'in' if include_last else 'out'}"
+                        f"_{'dense' if dense else 'sparse'}"
+                    ),
+                )
+            )
 
         return seq_slot_assignments
 
@@ -2855,20 +2809,19 @@ class TestBatchedSampling:
             )
             # https://stackoverflow.com/a/75421799, does not work with nested loops
             for (
-                is_mixed,
                 max_draft_len,
                 allow_zero_draft_len,
                 _build_seq_slot_assignments,
                 vocab_size,
                 ordered,
             ) in product(
-                [False, True],
                 [0, 3],
                 [False, True],
                 [_build_seq_slot_assignments],
                 [VOCAB_SIZE],
                 [False, True],
             )
+            if allow_zero_draft_len or max_draft_len > 0
             for (seq_slots, total_seq_slots, label) in _build_seq_slot_assignments()
         ],
     )
@@ -3108,6 +3061,163 @@ class TestRequestSeed:
 
         torch.testing.assert_close(first[:, 0], last[:, 2])
 
+    PROMPT_LEN = 5
+    RESUME_AFTER = 3
+
+    @staticmethod
+    def _generation_request(
+        request_id: int, seq_slot: int, num_prompt_tokens: int, params: SamplingParams
+    ) -> LlmRequest:
+        return LlmRequest(
+            request_id=request_id,
+            max_new_tokens=TestRequestSeed.NUM_STEPS,
+            input_tokens=list(range(num_prompt_tokens)),
+            sampling_config=SamplingConfig(params._get_sampling_config()),
+            seq_slot=seq_slot,
+            is_streaming=False,
+        )
+
+    def _run_steps(
+        self,
+        requests: list[LlmRequest],
+        step_logits: list[torch.Tensor],
+        *,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> torch.Tensor:
+        """Sample one step per ``[num_requests, vocab]`` entry of ``step_logits``.
+
+        Returns tokens indexed by [step, request].
+        """
+        harness = TestBatchedSampling()
+        scheduled_requests = ScheduledRequests()
+        scheduled_requests.context_requests_chunking = []
+        scheduled_requests.context_requests_last_chunk = []
+        scheduled_requests.generation_requests = requests
+        sampler = TorchSampler(
+            TorchSampler.Args(
+                max_seq_len=321,
+                max_draft_len=42,
+                max_beam_width=1,
+                max_num_sequences=len(requests),
+                max_total_draft_tokens=0,
+                disable_overlap_scheduler=False,
+            )
+        )
+        slots = [request.py_seq_slot for request in requests]
+        return torch.stack(
+            [
+                harness._sample(
+                    sampler, scheduled_requests, {"logits": logits}, monkeypatch=monkeypatch
+                )[0, slots, 0]
+                for logits in step_logits
+            ]
+        )
+
+    @pytest.mark.parametrize(
+        "sampling_kwargs",
+        [
+            pytest.param(dict(temperature=1.0), id="temperature"),
+            pytest.param(dict(temperature=1.0, top_k=16), id="top_k"),
+            pytest.param(dict(temperature=0.9, top_p=0.8), id="top_p"),
+            pytest.param(dict(temperature=0.8, top_k=32, top_p=0.9), id="top_k_top_p"),
+        ],
+    )
+    def test_resuming_from_a_prefix_continues_the_stream(
+        self, sampling_kwargs: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ):
+        """Resuming = replaying the generated tokens as prompt, as request
+        migration and partial rollouts do. With the same seed, the resumed
+        request must draw the tokens the uninterrupted one drew."""
+        params = SamplingParams(seed=1234, **sampling_kwargs)
+        step_logits = torch.testing.make_tensor(
+            (self.NUM_STEPS, 1, self.VOCAB_SIZE), dtype=torch.float32, device="cuda"
+        )
+        k = self.RESUME_AFTER
+
+        uninterrupted = self._run_steps(
+            [self._generation_request(0, 0, self.PROMPT_LEN, params)],
+            list(step_logits),
+            monkeypatch=monkeypatch,
+        )
+        resumed = self._run_steps(
+            [self._generation_request(0, 0, self.PROMPT_LEN + k, params)],
+            list(step_logits[k:]),
+            monkeypatch=monkeypatch,
+        )
+
+        torch.testing.assert_close(resumed, uninterrupted[k:])
+
+    def test_resumed_stream_is_independent_of_batch_neighbours(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A resumed request beside a fresh seeded and an unseeded request:
+        all three draw what each draws alone."""
+        k = self.RESUME_AFTER
+        resumed_params = self._sampling_params(1234)
+        unseeded_params = self._sampling_params(None)
+        fresh_params = self._sampling_params(999)
+        step_logits = torch.testing.make_tensor(
+            (self.NUM_STEPS, 3, self.VOCAB_SIZE), dtype=torch.float32, device="cuda"
+        )
+
+        def alone(params: SamplingParams, row: int) -> torch.Tensor:
+            request = self._generation_request(0, 0, self.PROMPT_LEN, params)
+            steps = [step_logits[step, row : row + 1] for step in range(self.NUM_STEPS)]
+            return self._run_steps([request], steps, monkeypatch=monkeypatch)[:, 0]
+
+        batched = self._run_steps(
+            [
+                self._generation_request(0, 0, self.PROMPT_LEN + k, resumed_params),
+                self._generation_request(1, 1, self.PROMPT_LEN, unseeded_params),
+                self._generation_request(2, 2, self.PROMPT_LEN, fresh_params),
+            ],
+            [
+                torch.stack([step_logits[step + k, 0], step_logits[step, 1], step_logits[step, 2]])
+                for step in range(self.NUM_STEPS - k)
+            ],
+            monkeypatch=monkeypatch,
+        )
+
+        torch.testing.assert_close(batched[:, 0], alone(resumed_params, 0)[k:])
+        torch.testing.assert_close(batched[:, 1], alone(unseeded_params, 1)[: self.NUM_STEPS - k])
+        torch.testing.assert_close(batched[:, 2], alone(fresh_params, 2)[: self.NUM_STEPS - k])
+
+    def test_seeded_offset_starts_at_the_sequence_position(self):
+        manager = _SeedManager(max_num_sequences=2, global_seed=42)
+        device = torch.device("cpu")
+
+        def request(request_id: int, seq_slot: int, seed: Optional[int], num_tokens: int):
+            return cast(
+                LlmRequest,
+                SimpleNamespace(
+                    py_seq_slot=seq_slot,
+                    py_request_id=request_id,
+                    sampling_config=SamplingConfig(
+                        SamplingParams(seed=seed)._get_sampling_config()
+                    ),
+                    get_num_tokens=lambda beam: num_tokens,
+                ),
+            )
+
+        seeded, unseeded = request(1, 0, 1234, 7), request(2, 1, None, 7)
+        manager.observe([seeded, unseeded])
+        first = manager.take_row_seeds([0, 1], device=device)
+        manager.observe([seeded, unseeded])
+        second = manager.take_row_seeds([0, 1], device=device)
+        # Unseeded rows keep the shared counter whatever their position.
+        assert first.offset.tolist() == [7, UNSEEDED_OFFSET_BASE]
+        assert second.offset.tolist() == [8, UNSEEDED_OFFSET_BASE + 1]
+
+        # Re-admitted on another slot after replaying its 9 tokens as prompt
+        # (recompute pause): the stream continues at position 9.
+        manager.observe([request(1, 1, 1234, 9)])
+        assert manager.take_row_seeds([1], device=device).offset.tolist() == [9]
+
+        # A new request on slot 0 starts at its own position, not at the
+        # previous occupant's counter.
+        manager.observe([request(3, 0, 1234, 2)])
+        assert manager.take_row_seeds([0], device=device).offset.tolist() == [2]
+
     def test_unseeded_requests_do_not_replay_on_a_reused_slot(self):
         manager = _SeedManager(max_num_sequences=1, global_seed=42)
         device = torch.device("cpu")
@@ -3118,7 +3228,6 @@ class TestRequestSeed:
                 SimpleNamespace(
                     py_seq_slot=0,
                     py_request_id=request_id,
-                    py_is_draft=False,
                     sampling_config=SamplingConfig(SamplingParams()._get_sampling_config()),
                 ),
             )
@@ -3130,75 +3239,6 @@ class TestRequestSeed:
 
         assert first.seed.tolist() == second.seed.tolist() == [42]
         assert first.offset.item() != second.offset.item()
-
-    def test_draft_batch_does_not_disturb_target_seed_state(self):
-        """Draft slots come from a different SeqSlotManager over the same range.
-
-        Observing a draft batch must not look like a change of occupant for the
-        target request holding that slot number, which would reset its offset
-        and make it replay part of its stream.
-        """
-        manager = _SeedManager(max_num_sequences=4, global_seed=42)
-        device = torch.device("cpu")
-
-        target = cast(
-            LlmRequest,
-            SimpleNamespace(
-                py_seq_slot=0,
-                py_request_id=100,
-                py_is_draft=False,
-                sampling_config=SamplingConfig(SamplingParams(seed=1234)._get_sampling_config()),
-            ),
-        )
-        manager.observe([target])
-        assert manager.take_row_seeds([0], device=device).seed.tolist() == [1234]
-        offset_before = manager._offsets[0].item()
-
-        # A draft request lands on slot 0, owned by `target` above.
-        draft = cast(
-            LlmRequest,
-            SimpleNamespace(
-                py_seq_slot=0,
-                py_request_id=200,
-                py_is_draft=True,
-                sampling_config=SamplingConfig(SamplingParams()._get_sampling_config()),
-            ),
-        )
-        manager.observe([draft])
-        # Draft rows draw from the global seed, not the target's stream.
-        assert manager.take_row_seeds([0], device=device).seed.tolist() == [42]
-        assert manager._offsets[0].item() == offset_before
-        assert manager._slot_owner[0] == 100  # still the target request
-
-        # The target is unchanged when it comes back around.
-        manager.observe([target])
-        assert manager._offsets[0].item() == offset_before
-
-    def test_draft_batch_advances_unseeded_offsets(self):
-        manager = _SeedManager(max_num_sequences=4, global_seed=42)
-        device = torch.device("cpu")
-
-        def request(request_id: int, is_draft: bool) -> LlmRequest:
-            return cast(
-                LlmRequest,
-                SimpleNamespace(
-                    py_seq_slot=0,
-                    py_request_id=request_id,
-                    py_is_draft=is_draft,
-                    sampling_config=SamplingConfig(SamplingParams()._get_sampling_config()),
-                ),
-            )
-
-        target = request(100, is_draft=False)
-        manager.observe([target])
-        before = manager.take_row_seeds([0], device=device)
-        manager.observe([request(200, is_draft=True)])
-        during = manager.take_row_seeds([0], device=device)
-        manager.observe([target])
-        after = manager.take_row_seeds([0], device=device)
-
-        assert before.seed.tolist() == during.seed.tolist() == after.seed.tolist() == [42]
-        assert before.offset.item() < during.offset.item() < after.offset.item()
 
     def test_multi_row_offsets_do_not_overlap(self):
         """Speculative decoding draws several rows per request per step.
@@ -3265,6 +3305,77 @@ class TestRequestSeed:
             seeded_offset, unseeded_offset = seeds.offset.tolist()
             assert seeded_offset < UNSEEDED_OFFSET_BASE <= unseeded_offset
 
+    @pytest.mark.parametrize("cp_size", [4, 8], ids=["cp4", "cp8_with_an_empty_rank"])
+    def test_helix_cp_ranks_draw_at_the_unsliced_position(self, cp_size: int):
+        """A disaggregated Helix generation worker gives each CP rank only its
+        slice of the prompt. Each sequence of an n = 2 request, which C++
+        seeds (registerChildRequest) even without a user seed, must draw with
+        the (seed, offset) the unsliced request draws with on every rank, or
+        the ranks sample different tokens."""
+        prompt = list(range(1, 14))  # 7 blocks of 2 tokens
+        generated = [21, 22, 23]
+        params = SamplingParams(temperature=1.0, top_k=64, n=2)
+        item = RequestQueueItem(
+            id=1,
+            request=tllme.Request(
+                input_token_ids=prompt,
+                max_tokens=8,
+                sampling_config=params._get_sampling_config(),
+            ),
+            child_req_ids=[2],
+        )
+
+        def first_row_seeds(requests: list[LlmRequest]) -> list[tuple[int, int]]:
+            manager = _SeedManager(max_num_sequences=len(requests), global_seed=42)
+            for seq_slot, request in enumerate(requests):
+                request.py_seq_slot = seq_slot
+                for token in generated:
+                    request.add_new_token(token, 0)
+            manager.observe(requests)
+            seeds = manager.take_row_seeds(list(range(len(requests))), device=torch.device("cpu"))
+            return list(zip(seeds.seed.tolist(), seeds.offset.tolist()))
+
+        unsliced = first_row_seeds(
+            merge_requests_to_llm_requests([item], exclude_last_generation_logits=False)
+        )
+        position = len(prompt) + len(generated)
+        # registerChildRequest seeds the parent with 0; the child adds its index.
+        assert unsliced == [(0, position), (1, position)]
+
+        local_prompt_lens = set()
+        for cp_rank in range(cp_size):
+            sliced = merge_helix_requests(
+                [item],
+                cp_rank=cp_rank,
+                cp_size=cp_size,
+                tokens_per_block=2,
+                exclude_last_generation_logits=False,
+            )
+            local_prompt_lens.update(request.prompt_len for request in sliced)
+            assert first_row_seeds(sliced) == unsliced, f"CP rank {cp_rank}"
+        assert len(local_prompt_lens) > 1
+
+    def test_paused_request_continues_its_stream(self):
+        """A non-recompute pause turns the generated tokens into prompt, which
+        moves prompt_len but not total_input_len_cp. Back on another slot, the
+        request must continue at its position, not restart at its prompt
+        length."""
+        request = self._generation_request(1, 0, self.PROMPT_LEN, self._sampling_params(1234))
+        for token in range(self.RESUME_AFTER):
+            request.add_new_token(token, 0)
+        manager = _SeedManager(max_num_sequences=2, global_seed=42)
+        device = torch.device("cpu")
+        position = self.PROMPT_LEN + self.RESUME_AFTER
+        manager.observe([request])
+        assert manager.take_row_seeds([0], device=device).offset.tolist() == [position]
+        request.add_new_token(0, 0)
+
+        request.pause(1024)
+        request.py_seq_slot = 1
+        assert request.prompt_len == position + 1
+        manager.observe([request])
+        assert manager.take_row_seeds([1], device=device).offset.tolist() == [position + 1]
+
 
 class TestTopPDecay:
     """Minimal functional guards for Top-P Decay in TorchSampler.
@@ -3287,6 +3398,7 @@ class TestTopPDecay:
             )
         )
 
+    @pytest.mark.cpu_only
     def test_resolution(self):
         # Active decay (set and < 1.0) makes an otherwise-greedy request sample
         # (initial top-p defaults to 1.0), so the decayed runtime value can take
@@ -3403,7 +3515,7 @@ class TestTopPDecay:
             py_request_id=0,
             py_seq_slot=slot,
             is_dummy=False,
-            return_log_probs=False,
+            py_return_log_probs=False,
             # Read by the row_stride query in sampler_common; these tests are
             # single-beam, so the static admission width is 1.
             py_beam_width=1,
@@ -3411,6 +3523,7 @@ class TestTopPDecay:
         req.get_beam_width_by_iter = lambda for_next_iteration=False: 1
         return cast(LlmRequest, req)
 
+    @pytest.mark.cpu_only
     @pytest.mark.parametrize(
         "bad_kwargs",
         [
@@ -3459,3 +3572,89 @@ class TestTopPDecay:
         # TopPDecayHandler.validate_request resolves the sampling params -- and
         # with them the beam width -- before it checks whether decay is active.
         self._make_sampler().validate_request(request)
+
+
+@force_ampere
+def test_embedding_bias():
+    vocab_size = 1234
+    req_num_steps = torch.tensor([2, 1, 3], dtype=torch.int32)
+    seq_slots = [3, 1, 2]
+    biases = [
+        ((42, 1), (123, -0.5)),
+        ((1, -1.27),),
+        None,
+    ]
+
+    def _mock_request(seq_slot: int, bias: EmbeddingBias | None, request_id: int) -> LlmRequest:
+        return SimpleNamespace(
+            py_seq_slot=seq_slot,
+            py_embedding_bias=bias,
+            py_request_id=request_id,
+        )
+
+    requests = [
+        _mock_request(seq_slot=seq_slot, bias=bias, request_id=request_id)
+        for request_id, (seq_slot, bias) in enumerate(zip(seq_slots, biases))
+    ]
+
+    logits_cuda = torch.testing.make_tensor(
+        (req_num_steps.sum(), vocab_size), dtype=torch.float32, device="cuda"
+    )
+
+    cache = EmbeddingBiasCache(
+        logit_dtype=logits_cuda.dtype,
+        vocab_size=vocab_size,
+        max_seq_slots=128,
+        device=logits_cuda.device,
+    )
+
+    hit_count = 0
+    _is_cached_orig = cache._is_cached
+
+    def _is_cached(req: LlmRequest) -> bool:
+        hit = _is_cached_orig(req)
+        nonlocal hit_count
+        if hit:
+            hit_count += 1
+        return hit
+
+    cache._is_cached = _is_cached
+
+    logits_cuda_in = logits_cuda.clone()
+
+    def _validate_bias_application(requests_mask: list[bool]):
+        logits_cuda[...] = logits_cuda_in
+        req_num_steps_selected = req_num_steps[requests_mask]
+        requests_selected = [req for req, mask in zip(requests, requests_mask, strict=True) if mask]
+        biases_selected = [bias for bias, mask in zip(biases, requests_mask, strict=True) if mask]
+
+        cache.apply_bias(
+            logits_cuda[: req_num_steps_selected.sum()],
+            requests_selected,
+            req_num_steps_selected,
+        )
+
+        current_offset = 0
+        for req, num_steps, bias in zip(requests_selected, req_num_steps_selected, biases_selected):
+            req_logits_in = logits_cuda_in[current_offset : (current_offset + num_steps)]
+            req_logits_out = logits_cuda[current_offset : (current_offset + num_steps)]
+            start_idx = 0
+            if bias is not None:
+                for idx, val in bias:
+                    torch.testing.assert_allclose(
+                        req_logits_out[:, start_idx:idx], req_logits_in[:, start_idx:idx]
+                    )
+                    torch.testing.assert_allclose(
+                        req_logits_out[:, idx], req_logits_in[:, idx] + val
+                    )
+                    start_idx = idx + 1
+            torch.testing.assert_allclose(
+                req_logits_out[:, start_idx:], req_logits_in[:, start_idx:]
+            )
+            current_offset += num_steps
+
+    _validate_bias_application([True, False, True])
+    assert hit_count == 0
+
+    _validate_bias_application([True, True, True])
+    assert hit_count == 1

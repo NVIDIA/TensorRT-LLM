@@ -227,6 +227,10 @@ __global__ void updateLoadFactorKernel(MoeLoadBalanceMetaInfo metaInfo, MoeLoadB
     cudaGridDependencySynchronize();
     cudaTriggerProgrammaticLaunchCompletion();
 #endif
+    if (expertIdx >= metaInfo.expertCount)
+    {
+        return;
+    }
     int expertTokenCount = expertTokenCountPtr[expertIdx];
     float* loadFactor = statisticInfo.expertLoadFactor;
     loadFactor[expertIdx] = loadFactor[expertIdx] * statisticInfo.decayFactor + expertTokenCount;
@@ -252,7 +256,8 @@ void moeStatisticDevice(MoeLoadBalanceMetaInfo metaInfo, MoeLoadBalanceStatistic
             threadCount /= 2;
             kernelFunc = shiftWindowKernel<int2>;
         }
-        dim3 gridDim(statisticInfo.rawDataWindowSize + 1);
+        // Block 0 zeroes window 0 and block b > 0 moves window b - 1 into window b.
+        dim3 gridDim(statisticInfo.rawDataWindowSize);
         dim3 blockDim(threadCount);
         int* expertTokenCount = statisticInfo.expertTokenCount;
         void* args[]
@@ -263,6 +268,8 @@ void moeStatisticDevice(MoeLoadBalanceMetaInfo metaInfo, MoeLoadBalanceStatistic
         TLLM_CUDA_CHECK(cudaLaunchCooperativeKernel(kernelFunc, gridDim, blockDim, &args[0], 0, stream));
     }
 
+    // An empty batch adds no counts, and a zero-block launch is invalid.
+    if (numTotalTokens > 0)
     {
         // do the statistic into expertTokenCount and maybe also expertLoadFactor;
         int threadCount = 1024;
@@ -316,6 +323,8 @@ void moeHierarchicalStatisticLocalDevice(MoeLoadBalanceMetaInfo metaInfo, int nu
             "zeroExpertTokenCount", kernelFunc, gridDim, blockDim, 0, stream, metaInfo, enabled, localExpertTokenCount);
     }
 
+    // An empty batch adds no counts, and a zero-block launch is invalid.
+    if (numTotalTokens > 0)
     {
         // do the statistic into expertTokenCount and maybe also expertLoadFactor;
         int threadCount = 1024;
@@ -625,6 +634,11 @@ void moeComputeRouteDevice(MoeLoadBalanceMetaInfo metaInfo, MoePlacementInfo pla
     constexpr int kThreadCount = 256;
     constexpr int kEltPerThread = 4;
     int blockCount = (tokenCount * metaInfo.topK + kThreadCount * kEltPerThread - 1) / (kThreadCount * kEltPerThread);
+    if (blockCount == 0)
+    {
+        // An empty batch has nothing to route, and a zero-block launch is invalid.
+        return;
+    }
     int dynamicShmSize = sizeof(int16_t) * metaInfo.epSize * metaInfo.slotCountPerRank;
     if (metaInfo.expertCount == metaInfo.epSize * metaInfo.slotCountPerRank)
     {

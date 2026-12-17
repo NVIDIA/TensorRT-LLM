@@ -2,17 +2,43 @@
 name: trtllm-model-onboard-multimodal
 description: >
   Onboard a HuggingFace multimodal model (vision/audio/video + text) to the
-  TensorRT-LLM PyTorch backend. Use when writing a new
-  `tensorrt_llm/_torch/models/modeling_{vlm}.py` plus its input processor and
-  weight mapper, or extending an existing VLM.
+  TensorRT-LLM PyTorch backend. Use for Modeling V2 multimodal targets,
+  Modeling V1 wrappers, their input processors and weight loading.
 license: Apache-2.0
 metadata:
   author: NVIDIA Corporation
 ---
 
+<!--
+SPDX-License-Identifier: Apache-2.0
+Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+-->
+
 # TensorRT-LLM Multimodal Model Onboarding (PyTorch backend)
 
 > **Scope.** PyTorch backend only (`tensorrt_llm/_torch/`) — the default for `LLM(..., backend="pytorch")`, `trtllm-serve`, and `trtllm-bench`.
+
+Read the [multimodal developer guide](../../../docs/source/developer-guide/multimodal.md)
+for request ownership and process boundaries. Its
+[model onboarding section](../../../docs/source/developer-guide/multimodal.md#onboarding-a-model)
+defines minimum metadata, scheduling requirements, unusual payload selection,
+coupled media items, and model-specific extensions. Use that contract alongside
+the implementation steps below.
+
+## Modeling V2 targets
+
+Route the target to a `MultimodalModelForCausalLM` subclass. Declare its V2
+decoder in `llm_class` and its towers in `mm_encoder_specs`. Use the shared
+`encode_multimodal_inputs`, `prepare_multimodal_inputs` and `forward` unless the
+target has a clear reason to override one. Every V2 multimodal target must
+pass the CPU conformance test. Follow the P0 and P1 feature table for the
+specific tower and processor methods, cache requirements and performance impact.
+See the [V2 multimodal target contract](../../../tensorrt_llm/_torch/modeling_v2/README.md#multimodal-targets)
+and the [Qwen examples](../../../tensorrt_llm/_torch/modeling_v2/models/qwen4_exp).
+
+## Modeling V1 wrappers
+
+Use the following wrapper phases and decorators for Modeling V1.
 
 **Output:**
 - `tensorrt_llm/_torch/models/modeling_{name}.py` — wrapper class (multimodal encoder + LLM) decorated with `@register_auto_model`, `@register_vision_encoder`, `@register_input_processor` (and `@support_multimodal_disaggregated` if EPD is supported), plus a `BaseMultimodalInputProcessor` (+ `BaseMultimodalDummyInputsBuilder`) subclass.
@@ -40,7 +66,9 @@ metadata:
        (mRoPE) mrope_position_ids + deltas computed on CPU
        _postprocess: HF mm token ids → tllm_multimodal_token_id (OOV sentinel)
     The framework wrapper around your processor computes blake3 content hashes
-    for KV-cache reuse.
+    for KV-cache reuse and merges get_mm_item_metadata into one
+    MultimodalItemMetadata record inside multimodal_data. The frontend's
+    mm_item_order is consumed here; execution reads item_metadata.item_refs.
     MultimodalParams.to_handle("multimodal_data") at the end → each tensor in
     multimodal_data is replaced by a small dict pointing at its CUDA-IPC / shm
     handle, so the broadcast in [3] carries pointers, not megabytes of pixels.
@@ -48,34 +76,35 @@ metadata:
 [3] Worker fan-out  (TP / PP / CP)
     Each worker rebuilds local tensor views via to_tensor("multimodal_data").
     multimodal_input (hashes / positions / lengths) is forwarded to the C++
-    executor to drive KV-cache hash matching.
+    executor to drive KV-cache hash matching, then cleared from the request's
+    Params. Persistent encoder caching reconstructs it lazily when needed.
+    Live encoder_state cache references and CUDA events stay in the executor.
 
 [4] Per-iteration staging  (model engine)
     Context:    build MultimodalRuntimeData (positions / lengths / chunk bounds).
                 For item-scheduled models, reserve space in the model's one
                 TensorLRUCache. Reuse ready outputs and encode each missing item only
                 once, within the encoder item / token / output-byte limits. Then
-                join the request's cached item outputs in prompt order, keeping only
-                the current chunk's rows, into a multimodal_embedding flagged
-                multimodal_embedding_is_chunk.
-                Legacy models stage the request payload here as before. H2D obeys
+                assemble the current chunk's embeddings in a forward Params view with
+                multimodal_embedding_is_chunk. The request keeps cache references,
+                not a combined embedding buffer.
+                Full-request models stage the request payload here. H2D obeys
                 multimodal_data_device_paths and uses pinned, non-blocking copies.
     Generation (mRoPE only): strip everything except mrope_position_deltas.
     Post-prefill / termination: release request-held cache references, then strip
                 raw MM fields so they don't ride along in decode.
 
 [5] Model.forward(attn_metadata, input_ids, position_ids, multimodal_params=…)
-    MultimodalModelMixin.prepare_multimodal_inputs: the legacy path looks up
+    MultimodalModelMixin.prepare_multimodal_inputs: full-request encoding looks up
        the persistent cache and encodes partial-hit misses;
        get_multimodal_embeddings then encodes the remaining full misses and
-       joins every request's rows into one batch tensor. If any request is
-       chunk-local, full-request peers are cut to their current-chunk rows
-       before that join.
-    find_input_mm_embeds: returns chunk-local rows unchanged; slices
-       full-request rows down to the active chunk.
+       assembles one batch tensor. If any request is chunk-local, select the
+       active embeddings of its full-request peers before combining them.
+    find_input_mm_embeds: reuses chunk-local embeddings and slices full-request
+       embeddings to the active chunk.
     prepare_mrope_config (mRoPE models): one-shot mrope_rotary_cos_sin per
        request from the staged mrope_position_ids buffer.
-    fuse_input_embeds: merges text and MM rows through the existing precomputed
+    fuse_input_embeds: merges text and multimodal embeddings through the existing precomputed
        index path (optional extra_embeds remain available for multi-feature encoders).
     self.llm.forward(inputs_embeds=..., mrope_config=...) → logits.
 ```
@@ -99,17 +128,20 @@ metadata:
 When `@support_multimodal_disaggregated` is set and the deployment uses `TLLM_MULTIMODAL_DISAGGREGATED=1`:
 
 - **Encoder worker:** runs as a standalone `MultimodalEncoder` (`mm_encoder_only=True`). It executes only the multimodal encoder and ships `mm_embeddings` (+ mRoPE position ids/deltas) to prefill+decode workers as shared-tensor handles.
-- **Prefill+decode worker:** the model's `__init__` skips constructing `self.mm_encoder` when `_is_mm_disagg()` is true; the input processor's `attach_multimodal_embeddings()` override binds the encoder handles into the request. For context-only requests, the engine re-clones mrope tensors so IPC handles outlive the encoder worker's freed memory — replicate that pattern for any new GPU-resident mm tensors.
+- **Prefill+decode worker:** the model's `__init__` skips constructing `self.mm_encoder` when `_is_mm_disagg()` is true. For supplied embeddings, override `_attach_multimodal_embeddings_impl`, not the `attach_multimodal_embeddings` wrapper. Handle-based E/P input uses `build_disagg_prefill_multimodal_inputs(inputs, mm_handles, *, mm_hashes=None)` and returns `(prompt_token_ids, MultimodalParams)`; build the Params with `MultimodalParams.from_embeddings`. `DisaggregatedParams` remains the transport envelope, separate from this local return value. For context-only requests, the engine re-clones mrope tensors so IPC handles outlive the encoder worker's freed memory — replicate that pattern for any new GPU-resident mm tensors.
 
 This item-scheduled cache path currently applies only when the encoder and LLM
 run in the same process. `mm_encoder_only` / EPD keeps its existing
 shared-handle transfer path. Item scheduling also rejects side-stream encoder
-prefetch today, and LLM prefill waits until every item in a request is ready.
+prefetch today. In the co-located item-scheduled path with KV cache manager V2
+and chunked prefill, LLM prefill waits only for the items its current context
+chunk uses, and an item's output is released once prefill moves past it.
+KV cache manager V1 keeps whole-request encoder scheduling.
 Item scheduling does not support pipeline parallelism yet: with
 `pipeline_parallel_size > 1`, `encoder_scheduling_policy=DEFAULT` (also the
 value when unset) logs a warning and falls back to the inline encoder path,
 `EAGER` raises `ValueError`, and `DISABLED` keeps the inline path.
-Side-stream support and item/LLM prefill overlap are separate follow-ups.
+Side-stream support is a separate follow-up.
 
 ### Templates to study
 
@@ -215,7 +247,7 @@ A 1024×1024 fp32 patch tensor is ~12 MB; a video clip can be hundreds of MB. Na
 ### Contract 4 — Batch the multimodal encoder across requests
 
 Implement `MultimodalModelMixin.encode_multimodal_inputs` as one batched forward over its
-`MultimodalParams` list. The legacy path batches uncached requests through
+`MultimodalParams` list. Full-request encoding batches uncached requests through
 `get_multimodal_embeddings`. The item-scheduled path instead passes sliced inputs for selected
 producer items and calls the same hook once per compatible modality run. For example,
 `image -> video -> image` can require three calls, even if the model supports both modalities
@@ -226,10 +258,14 @@ boundaries, and run the encoder blocks once. Never loop over requests and call t
 per request.
 
 **Pattern (Qwen3-VL).** `encode_multimodal_by_groups` concatenates items for compatible
-modalities, runs one encoder call, and restores request/prompt order from `mm_item_order`.
+modalities, runs one encoder call, and restores request/prompt order from
+`param.item_metadata.item_refs` and `output_embedding_lengths`.
 `forward_multimodal_encoder_items` then splits the result into one tensor per atomic item using
-the processor-declared output lengths. Override `build_multimodal_encoder_input` only when the
-default packed-grid, stacked-image, or stacked-audio slicers cannot represent the model's input.
+the processor-declared output lengths. Declare `item_metadata.input_partitions`
+with `MultimodalItemPartition` for batched, packed, or shared fields. Override
+`build_multimodal_encoder_input(param, local_item_indices, modality)` when those
+partitions cannot express the payload. The mixin separately selects metadata
+using prompt-global indices. New models should not rely on legacy layout inference.
 
 **Audit.** Under load, compatible requests should share one wide encoder block per hook call,
 not one block per request. Item scheduling may produce multiple blocks per iteration when
@@ -251,7 +287,7 @@ Confirm `preprocessor_config.json` and `chat_template.json` are pulled. Verify `
 
 Read `config.json`'s `architectures` and `model_type`. If a `_torch/models/modeling_*.py` already claims that architecture via `@register_auto_model`, extend rather than create new. Identify the closest existing multimodal model and note which TRT-LLM modules it reuses.
 
-### Phase 2 — Model wrapper
+### Phase 2 — Modeling V1 wrapper
 
 Create `tensorrt_llm/_torch/models/modeling_{name}.py`. The default pattern below mirrors `modeling_llava_next.py` and `modeling_gemma3vl.py` — a single wrapper class that composes a multimodal encoder + an LLM resolved through `AutoModelForCausalLM.from_config(text_config)`. The `*ModelBase + *Model` Base/non-Base split in `modeling_qwen2vl.py` and `modeling_qwen3vl.py` is an implementation detail for sharing one wrapper between two variants of the same family (Qwen2-VL ↔ Qwen2.5-VL; Qwen3-VL ↔ Qwen3-VL-MoE) — keep the wrapper a single class unless you have the same multi-variant need.
 
@@ -268,8 +304,8 @@ class {Name}VisionModel(nn.Module):
 class {Name}Model(MultimodalModelMixin, PreTrainedModel):
     config_class = {Name}Config
     supports_encoder_cache = True
-    # Enable only after implementing the Phase 3 atomic-item contracts.
-    supports_mm_encoder_item_scheduling = True
+    # Enable after implementing and validating the Phase 3 atomic-item contracts.
+    supports_mm_encoder_item_scheduling = False
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig], *args, **kwargs):
         config = model_config.pretrained_config
@@ -313,8 +349,8 @@ class {Name}Model(MultimodalModelMixin, PreTrainedModel):
 
     @property
     def embedding_dim(self) -> int:
-        # Width of one cached encoder-output row. Override when the encoder
-        # folds extra features into each row (Qwen3-VL deepstack).
+        # Width of a cached encoder embedding. Include any extra features
+        # stored in each embedding (Qwen3-VL deepstack).
         return self.text_embedding_layer.embedding_dim
 
     @property
@@ -326,7 +362,7 @@ class {Name}Model(MultimodalModelMixin, PreTrainedModel):
         return ["image.pixel_values", "image.image_grid_thw", "multimodal_embedding"]
 ```
 
-**Required (every multimodal model):**
+**Required for Modeling V1 wrappers:**
 
 - Inherit `MultimodalModelMixin` and use its `forward` unless the family needs explicit
   language-model delegation. If overriding, call `prepare_multimodal_inputs`; never add
@@ -334,9 +370,9 @@ class {Name}Model(MultimodalModelMixin, PreTrainedModel):
 - Implement `encode_multimodal_inputs`, `language_model`, `text_embedding_layer`,
   `embedding_dim`, and `embedding_dtype`. The encoder must return one tensor whose first
   dimension equals the processor-declared aggregate output length. The item path validates and
-  splits it per item; the legacy path retains its existing full-request behavior.
-  `embedding_dim` and `embedding_dtype` describe one cached encoder-output row, not the text
-  embedding: include any extra features folded into each row (Qwen3-VL deepstack returns
+  splits it per item; full-request encoding uses the same common metadata record.
+  `embedding_dim` and `embedding_dtype` describe each cached encoder embedding,
+  including any extra features it contains (Qwen3-VL deepstack returns
   `hidden * (deepstack_num_level + 1)`). Item scheduling sizes cache entries from them and
   rejects item outputs with any other width or dtype.
 - Set `supports_mm_encoder_item_scheduling=True` only when the input processor emits valid atomic
@@ -349,7 +385,7 @@ class {Name}Model(MultimodalModelMixin, PreTrainedModel):
 - **mRoPE (Qwen-VL family):** add `init_mrope_embedding(model_config)` in `__init__`, then
   build and forward the mRoPE config from `get_language_model_extra_forward_kwargs`. Reference:
   `Qwen3VLModelBase.prepare_mrope_config`.
-- **Deepstack features (Qwen3-VL):** keep each item's primary and deepstack rows in the same cache
+- **Deepstack features (Qwen3-VL):** keep each item's primary and deepstack embeddings in the same cache
   entry, then use the existing `after_active_multimodal_embeddings` and
   `_fuse_multimodal_embeddings` hooks after the prompt-order tensor is assembled.
 - **HF wrapper without a clean `text_config`:** Qwen2-VL's `Qwen2VLModelBase` rewrites `architectures` to surface the inner LLM. Fall back to that pattern only when the multimodal HF config does not expose a `text_config` sub-config.
@@ -365,18 +401,31 @@ Subclass **both** `BaseMultimodalInputProcessor` (drives every real request) and
 - `get_mm_max_tokens_per_item(max_num_encoder_tokens=None) -> {modality: tokens}` — report bounded startup maxima when the argument is `None`, or the largest legal item per modality under a concrete runtime token budget.
 - `get_dummy_mm_data(*, max_num_encoder_tokens, mm_counts, dtype) -> multimodal_data` — build the profiler-selected per-modality item counts **directly** as processed encoder tensors (no PIL image + HF-processor round-trip).
 
-Following vLLM's separation of common budgeting from model processing geometry, the profiler selects the largest legal runtime workload and computes its repetition count under `encoder_max_num_tokens` and `encoder_max_batch_size`. It passes the resulting plan (for example, `{"image": 8}`) to the concrete processor's `get_dummy_mm_data`; the processor owns only geometry and tensor layout. Qwen builds `pixel_values`/`*_grid_thw`; Mistral builds `pixel_values`/`image_sizes` and uses its private `_vit_tokens` helper so the LLM-side Pixtral hashing count is unchanged. A model without the contract falls back to a text-only dummy (encoder memory unaccounted). Don't hardcode the encoder attention workspace (`max_num_*=8192`): inherit `MultimodalEncoderMixin` and let the engine size it via `setup_attn_metadata` at load.
+For grouped encoders, include `MultimodalItemMetadata` with item references and
+exact output embedding lengths in the returned dummy data. Profiling bypasses the normal
+processor wrapper, so it does not call `get_mm_item_metadata` for you.
+
+The profiler selects the largest legal runtime workload and computes its repetition count under `encoder_max_num_tokens` and `encoder_max_batch_size`. It passes the resulting plan (for example, `{"image": 8}`) to the concrete processor's `get_dummy_mm_data`; the processor owns only geometry and tensor layout. Qwen builds `pixel_values`/`*_grid_thw`; Mistral builds `pixel_values`/`image_sizes` and uses its private `_vit_tokens` helper so the LLM-side Pixtral hashing count is unchanged. A model without the contract falls back to a text-only dummy (encoder memory unaccounted). Don't hardcode the encoder attention workspace (`max_num_*=8192`): inherit `MultimodalEncoderMixin` and let the engine size it via `setup_attn_metadata` at load.
 
 The workspace dimension comes from `encoder_max_num_tokens`, falling back to the LLM-side `max_num_tokens` when unset. `encoder_max_batch_size` independently bounds the number of atomic items in a multimodal encoder iteration and falls back to `max_batch_size`. The profiler resolves both limits into `mm_counts` before calling `get_dummy_mm_data`. Model-internal attention sequence counts are not the item batch size; they are derived separately from the token budget and model geometry.
 
 > Mixed image+video+audio models profile the supported modality with the largest legal per-item workload under the configured limits. Runtime mixed-modality requests still share the same aggregate token limit.
 
-**Atomic-item scheduling.** Override `get_mm_encoder_item_metadata` to return
-prompt-ordered `item_refs`, the encoder-token cost of each item, and each
-item's output length. Also implement `get_max_mm_encoder_output_embeddings` so
-the engine can size the cache for one legal encoder iteration. The declared
-output lengths must match both the MM placeholder spans and the tensor splits
-from `forward_multimodal_encoder_items`.
+**Common item metadata.** Implement
+`get_mm_item_metadata(prompt_token_ids, multimodal_data, mm_item_order=None)`
+and return `MultimodalItemMetadata`. The framework supplies prompt order and
+known output embedding lengths. The processor adds encoder costs and input partitions.
+Full-request models can leave unknown costs as `None`; grouped assembly still
+requires exact output embedding lengths. Do not implement the removed
+`get_mm_encoder_item_metadata` hook: the registry rejects it at wrapper creation.
+
+**Atomic-item scheduling (optional).** Enable
+`supports_mm_encoder_item_scheduling` only when items can be encoded independently.
+Supply exact positive `encoder_token_lengths`, `output_embedding_lengths`, and
+item selection, and implement `get_max_mm_encoder_output_embeddings` to size
+the cache for one legal iteration. Missing scheduling metadata fails admission;
+it does not trigger a per-request fallback. Keep lengths and partitions on the
+host: `.cpu().tolist()` can synchronize and does not belong in a forward path.
 
 Implement `call_with_text_prompt(inputs, sampling_params)` — the per-model text-prompt path. **Don't override `__call__`**: the base class's concrete `__call__` dispatches here for text prompts, and also detokenizes `prompt_token_ids → prompt` and falls through to here for non-fast-path VLMs. `call_with_text_prompt` does:
 
@@ -389,7 +438,7 @@ Implement `call_with_text_prompt(inputs, sampling_params)` — the per-model tex
 
 **Optional tokenized+MM fast path (skip unless needed):** set `supports_token_id_mm_expansion = True` (`ClassVar`) and implement `get_text_with_mm_placeholders(mm_counts)` + `expand_prompt_token_ids_for_mm(prompt_token_ids, num_mm_tokens, ...)`. The base-class `call_with_token_ids` then builds dummy placeholder text, runs `call_with_text_prompt` on it, expands the real token IDs, and merges any returned `mm_data_updates` (e.g. video `evs_ids`) into `multimodal_data`. Leave the flag `False` and the base class just detokenizes token-ID inputs and re-runs `call_with_text_prompt`. Only LlavaNext + Nemotron H multimodal opt in today.
 
-**EPD override (if `@support_multimodal_disaggregated`):** override `_attach_multimodal_embeddings_impl(inputs, multimodal_embedding, sampling_params)` — **not** the `attach_multimodal_embeddings` wrapper — to consume encoder outputs in the prefill+decode worker. The base wrapper detokenizes tokenized inputs for non-fast-path VLMs before delegating to your impl.
+**EPD overrides (if `@support_multimodal_disaggregated`):** override `_attach_multimodal_embeddings_impl(inputs, multimodal_embedding, sampling_params)` — **not** the `attach_multimodal_embeddings` wrapper — for supplied embeddings. The base wrapper detokenizes tokenized inputs for non-fast-path VLMs before delegating to your impl. If the model supports handle-based E/P handoff, implement `build_disagg_prefill_multimodal_inputs(inputs, mm_handles, *, mm_hashes=None) -> tuple[list[int], MultimodalParams]`; preserve prompt order, hashes, output embeddings, and model-specific auxiliary data in the returned Params. See Qwen3-VL's implementation and the developer guide's [handoff contract](../../../docs/source/developer-guide/multimodal.md#encoderprefill-handoff).
 
 **Decorator stack** — bottom-up application; `register_vision_encoder` requires `register_auto_model` to have run first:
 
@@ -430,7 +479,7 @@ Inherit from a related mapper for prefix surgery — don't write a one-off trans
 
 ### Phase 5 — Tests
 
-**Per-model unit test (the main one)** at `tests/unittest/_torch/modeling/test_modeling_<name>.py`. Subclass `TestModelingMultimodal` from `tests/unittest/_torch/modeling/test_modeling_multimodal.py` (an abstract `unittest.TestCase`) and implement six abstract methods: `get_model_config`, `get_trtllm_model_class`, `get_hf_model_class`, `get_weight_mapper_class`, `get_model_type`, `get_model_config_class`. The base class drives a `MultimodalScenario`-parameterized run (modality ∈ `image` / `multiple_image` / `video` / `text` / `mixture_text_image` / `audio`, with optional `use_cuda_graph` / `chunked_prefill` / `kv_cache_reuse`) — comparing TRT-LLM logits to HF reference, exercising the KV cache manager, attn metadata, mrope, fusion path, and CUDA graph capture in one harness. Override `get_scenarios` to declare which combinations apply to your model. Reference: `test_modeling_qwen3vl.py`, `test_modeling_qwen2_5vl.py`, `test_modeling_nemotron_h_multimodal.py`. Test data lives under `${LLM_MODELS_ROOT}/multimodals/test_data/`.
+**Per-model unit test (the main one)** at `tests/unittest/_torch/modeling/test_modeling_<name>.py`. Subclass `TestModelingMultimodal` from `tests/unittest/_torch/modeling/test_modeling_multimodal.py` (an abstract `unittest.TestCase`) and implement six abstract methods: `get_model_config`, `get_trtllm_model_class`, `get_hf_model_class`, `get_weight_mapper_class`, `get_model_type`, `get_model_config_class`. The base class drives a `MultimodalScenario`-parameterized run (modality ∈ `image` / `multiple_image` / `video` / `text` / `mixture_text_image` / `audio`, with optional `use_cuda_graph` / `chunked_prefill` / `kv_cache_reuse`) — comparing TRT-LLM logits to HF reference, exercising the KV cache manager, attn metadata, mrope, fusion path, and CUDA graph capture in one harness. Override `get_scenarios` to declare which combinations apply to your model. See `test_modeling_qwen3vl.py` and `test_modeling_exaone4_5.py`. Test data lives under `${LLM_MODELS_ROOT}/multimodals/test_data/`.
 
 **Hybrid linear-attention models.** Override `_dummy_request_kwargs` to return `{"use_mrope": True}` if the model uses mRoPE (allocates the 3-D position-id buffer at dummy-request time). The base class's `init_kv_cache_manager` already dispatches on `is_qwen3_hybrid` / `is_nemotron_hybrid` to build `CppMambaHybridCacheManager` — don't override unless you need a different concrete manager. Use `PyKvCacheConfig` from `llmapi.llm_args` (Pydantic), not the C++ bindings `KvCacheConfig` — `CppMambaHybridCacheManager.__init__` reads `mamba_state_cache_interval` which only exists on the Pydantic side. **CUDA-graph capture in the harness doesn't currently address the Mamba SSM state buffer** — keep `use_cuda_graph=False` in `get_scenarios` for hybrid models until that's wired through; production CUDA-graph support is independent and unaffected.
 
@@ -505,10 +554,12 @@ Follow `CONTRIBUTING.md`. Title `[JIRA/NVBUG/None][type] description`, `git comm
 
 **Input processor**
 - [ ] Subclasses both `BaseMultimodalInputProcessor` and `BaseMultimodalDummyInputsBuilder`.
-- [ ] Encoder profiling implements `get_mm_max_tokens_per_item` + `get_dummy_mm_data`; item scheduling additionally implements `get_mm_encoder_item_metadata` + `get_max_mm_encoder_output_embeddings`. The model exposes batched `encode_multimodal_inputs`; encoder metadata capacity comes from `setup_attn_metadata`, not hardcoded `max_num_*` values.
+- [ ] Encoder profiling implements `get_mm_max_tokens_per_item` + `get_dummy_mm_data`. The processor returns `MultimodalItemMetadata` from `get_mm_item_metadata`; item scheduling additionally supplies exact input costs and output lengths, item selection, and `get_max_mm_encoder_output_embeddings`. The model exposes batched `encode_multimodal_inputs`; encoder metadata capacity comes from `setup_attn_metadata`, not hardcoded `max_num_*` values.
+- [ ] Batched/packed/shared fields have explicit `input_partitions`, or the model overrides selection for its layout. Payload indices are modality-local; metadata indices are prompt-global. Execution reads `item_metadata.item_refs`, not frontend `mm_item_order`.
 - [ ] `call_with_text_prompt` (not `__call__` — that's the base-class dispatcher) runs HF AutoProcessor + tokenizer, builds `multimodal_data` by modality, computes `mrope_config` on CPU, `_postprocess`-rewrites mm token ids to the OOV sentinel.
 - [ ] `mm_processor_kwargs` flow-through preserved. (Tokenized fast path is optional: set `supports_token_id_mm_expansion = True` + implement `get_text_with_mm_placeholders` / `expand_prompt_token_ids_for_mm`; otherwise the base class detokenizes token-ID inputs automatically.)
 - [ ] `_attach_multimodal_embeddings_impl` implemented (not the `attach_multimodal_embeddings` wrapper) if `@support_multimodal_disaggregated`.
+- [ ] Handle-based E/P hooks accept keyword-only `mm_hashes` and return `(prompt_token_ids, MultimodalParams)`. Cache references stay on request Params; execution views do not own them.
 
 **Performance contracts**
 - [ ] Grep clean for Contract 1 bans (`.item()` / `.cpu()` / `.tolist()` / `torch.nonzero` / single-arg `torch.where` / value-dependent `if`, etc.) in modeling `forward` paths — elementwise `torch.where(cond, x, y)` with GPU-only `cond` is fine.
@@ -516,7 +567,7 @@ Follow `CONTRIBUTING.md`. Title `[JIRA/NVBUG/None][type] description`, `git comm
 - [ ] Async loaders used for URL/bytes inputs.
 - [ ] Broadcast payload < 1 MB per rank per request (NVTX `broadcast_requests` / `tp_broadcast_requests`); media crosses ranks only via `to_handle` / `to_tensor`.
 - [ ] Post-prefill/termination cleanup drains item-cache refs exactly once and leaves only fields retained by `strip_mm_data_for_generation`.
-- [ ] Encoder output is one tensor whose first dim equals the processor-declared MM output rows; cache item splits preserve prompt order and are reassembled into the existing single-tensor fusion contract.
+- [ ] Encoder output is one tensor whose first dim equals the total output embedding length declared by the processor; cache item splits preserve prompt order and are reassembled into the existing single-tensor fusion contract.
 - [ ] Encoder is batched across compatible requests within each hook call; separate item-scheduled modality runs may produce separate blocks (Contract 4).
 
 **Tests & docs**
@@ -526,7 +577,7 @@ Follow `CONTRIBUTING.md`. Title `[JIRA/NVBUG/None][type] description`, `git comm
 - [ ] Accuracy test under `test_llm_api_pytorch_multimodal.py`; entry in `test-db/l0_<gpu>.yml`.
 - [ ] Reference accuracy captured via `TRTLLM_ACCURACY_NO_REFERENCE=1` and entered in `references/mmmu.yaml`; threshold derived value sanity-checked.
 - [ ] Prequantized assertions use the correct `QuantAlgo` variant for the checkpoint (flat FP8 vs `FP8_BLOCK_SCALES`; FP4 vs `NVFP4`).
-- [ ] Rows added to **Supported Models** + **Multimodal Feature Support Matrix**.
+- [ ] Model listed in **Supported Models** and **Multimodal Feature Support Matrix**.
 - [ ] `examples/llm-api/quickstart_multimodal.py` round-trip passes for every modality the model supports (`--modality image|video|audio|...`); then `trtllm-serve` round-trip verified with a real image prompt; EPD round-trip verified if applicable.
 - [ ] Chunked-prefill verification: ran `trtllm-serve` with low `--max_num_tokens` and confirmed the log contains neither `Multimodal hashing failed:` nor `Multimodal runtime data missing or incomplete, will not cache embeddings.`
 - [ ] `/bot run` triggered and multimodal stages pass.

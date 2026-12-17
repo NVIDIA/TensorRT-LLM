@@ -11,9 +11,9 @@ from tensorrt_llm.inputs import create_input_processor, prompt_inputs
 from tensorrt_llm.inputs.data import PromptInputs
 from tensorrt_llm.sampling_params import SamplingParams
 
+from ..executor.mpi_session import external_mpi_comm_available
 from .llm import BaseLLM, RequestOutput, _TorchLLM
 from .llm_args import TorchLlmArgs
-from .mpi_session import external_mpi_comm_available
 
 
 class MultimodalEncoder(_TorchLLM):
@@ -32,6 +32,9 @@ class MultimodalEncoder(_TorchLLM):
         # TODO: Make this adaptive based on model-specific max_mm_token_length (see _test_llm_multimodal_general)
         if 'max_num_tokens' not in kwargs or kwargs['max_num_tokens'] is None:
             kwargs['max_num_tokens'] = 16384
+        # Set before argument validation, which maps TLLM_MULTIMODAL_DISAGGREGATED
+        # onto disable_mm_encoder for every other worker.
+        kwargs['mm_encoder_only'] = True
 
         super().__init__(model,
                          trust_remote_code=trust_remote_code,
@@ -40,6 +43,9 @@ class MultimodalEncoder(_TorchLLM):
                          **kwargs)
 
     def _build_model(self):
+        if self._is_remote_engine_frontend:
+            raise ValueError(
+                "MultimodalEncoder is not supported with TLLM_ENGINE_ENDPOINT.")
         BaseLLM._build_model(self)
         # Tokenizer loading should be after calling model_loader(), since model_loader() may download the model from HF hub.
         # It should also be before bindings ExecutorConfig, which may depend on tokenizer info.
@@ -54,6 +60,8 @@ class MultimodalEncoder(_TorchLLM):
         video_pruning_rate = self.args.multimodal_config.video_pruning_rate
         if video_pruning_rate is not None:
             input_processor_kwargs["video_pruning_rate"] = video_pruning_rate
+        if self.args.multimodal_config.vision_gpu_normalize:
+            input_processor_kwargs["vision_gpu_normalize"] = True
         self.input_processor = create_input_processor(
             self._hf_model_dir,
             self.tokenizer,
@@ -66,12 +74,11 @@ class MultimodalEncoder(_TorchLLM):
         self.args.mm_encoder_only = True
 
         self._executor = self._executor_cls.create(
-            None,
             model_world_size=self.args.parallel_config.world_size,
             mpi_session=self.mpi_session,
             reuse_mpi_comm=external_mpi_comm_available(
                 self.args.parallel_config.world_size),
-            is_llm_executor=True,  # TODO: check if this is correct or needed
+            is_llm_executor=True,
             hf_model_dir=self._hf_model_dir,
             tokenizer=self.tokenizer,
             llm_args=self.args)

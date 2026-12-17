@@ -34,8 +34,8 @@ keeps it uncollectable however pytest is pointed at this tree.
 The collected entry point is
 `tests/unittest/_torch/modeling_v2/comm/test_modeling_v2_reducescatter_op_matrix.py`:
 it starts this job and turns its exit code into an assertion. Both halves are
-started by file path: the launcher must not import `tensorrt_llm` (that calls
-CUDA nor torch.distributed state of its own), and the
+started by file path: the launcher must not import `tensorrt_llm` (it carries
+no CUDA context or process group of its own), and the
 ranks reach the catalog by absolute import, so neither needs a package.
 """
 
@@ -43,15 +43,17 @@ import functools
 import os
 import random
 import signal
-import socket
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.distributed as dist
+
+if TYPE_CHECKING:
+    from _validating import validating
 
 assert torch.cuda.is_available(), "reducescatter requires CUDA devices"
 
@@ -1335,19 +1337,25 @@ CHECKS = (
 )
 
 
-def _run_one_rank() -> int:
+def _run_one_rank(device: Optional[int] = None) -> int:
     """Body of one spawned rank: run every test; a failing rank exits nonzero
     and the launcher kills its siblings."""
     global RANK, WORLD, GROUP, PG_BOXED, SUBGROUPS, reducescatter, validating, entry
     os.environ.setdefault("TLLM_DISABLE_MPI", "1")
     rank = int(os.environ["RANK"])
     world = int(os.environ["WORLD_SIZE"])
-    torch.cuda.set_device(rank)
+    # Spawned on one node, the rank owns device `rank`. Across nodes (--srun)
+    # the caller passes the node-local index. Never read LOCAL_RANK here: a
+    # spawned rank inherits the launching shell's value, the same on every
+    # rank, and NCCL then refuses the group with "invalid usage".
+    if device is None:
+        device = rank
+    torch.cuda.set_device(device)
     # device_id keeps NCCL communicator teardown off the implicit-device path
     # that measurably wedges a watchdog at exit.
-    dist.init_process_group("nccl", init_method="env://", device_id=torch.device("cuda", rank))
+    dist.init_process_group("nccl", init_method="env://", device_id=torch.device("cuda", device))
 
-    from tensorrt_llm._torch._experimental.modeling_v2.catalog.comm import reducescatter as entry
+    from tensorrt_llm._torch.modeling_v2.catalog.comm import reducescatter as entry
 
     PG_BOXED = dist.distributed_c10d._get_default_group().boxed()
     # One partial instead of a per-call argument: every check's call site keeps
@@ -1401,19 +1409,18 @@ def _run_one_rank() -> int:
 
 
 def _spawn_children(
-    world_size: int, flag: str, extra_env: Optional[Dict[str, str]] = None
+    world_size: int, flag: str, port: int, extra_env: Optional[Dict[str, str]] = None
 ) -> List[Any]:
-    """Start one worker per rank, each in its own session, rendezvousing over a
-    fresh port -- so a wedged job's sessions can all be killed."""
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    """Start one worker per rank, each in its own session, rendezvousing on the
+    store the caller hosts on `port` -- so a wedged job's sessions can all be
+    killed."""
     env = dict(
         os.environ,
         MASTER_ADDR="127.0.0.1",
         MASTER_PORT=str(port),
         WORLD_SIZE=str(world_size),
         TLLM_DISABLE_MPI="1",
+        TORCHELASTIC_USE_AGENT_STORE="True",
         **(extra_env or {}),
     )
 
@@ -1456,7 +1463,11 @@ def _spawn_ranks() -> None:
     assert world_size >= 2, (
         f"CUDA_VISIBLE_DEVICES names {world_size} device(s); a collective test needs at least 2"
     )
-    children = _spawn_children(world_size, _WORKER_FLAG)
+    # The launcher hosts the rendezvous store, so the port stays bound until
+    # the ranks are reaped. TORCHELASTIC_USE_AGENT_STORE makes every rank,
+    # rank 0 included, join it as a client (the switch torchrun sets).
+    store = dist.TCPStore("127.0.0.1", 0, is_master=True, wait_for_workers=False)
+    children = _spawn_children(world_size, _WORKER_FLAG, store.port)
     deadline = time.monotonic() + DEADLINE_S
     live = set(range(world_size))
     failure = None
@@ -1481,5 +1492,9 @@ def _spawn_ranks() -> None:
 if __name__ == "__main__":
     if _WORKER_FLAG in sys.argv:
         sys.exit(_run_one_rank())
+    if "--srun" in sys.argv:
+        import _rank_job
+
+        sys.exit(_run_one_rank(device=_rank_job.adopt_srun_env()))
     _spawn_ranks()
     print("OK")

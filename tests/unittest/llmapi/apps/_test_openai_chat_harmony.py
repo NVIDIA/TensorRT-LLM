@@ -5,7 +5,7 @@ import openai
 import pytest
 from utils.llm_data import llm_datasets_root
 
-from ..test_llm import get_model_path
+from ..model_paths import get_model_path
 from .openai_server import RemoteOpenAIServer
 
 pytestmark = pytest.mark.threadleak(enabled=False)
@@ -49,7 +49,7 @@ async def test_reasoning(client: openai.AsyncOpenAI, model: str):
             "content": "Which one is larger as numeric, 9.9 or 9.11?"
         }])
     assert response.choices[0].message.content
-    assert response.choices[0].message.reasoning
+    assert response.choices[0].message.model_dump()["reasoning"]
 
 
 @pytest.mark.asyncio(loop_scope="module")
@@ -83,7 +83,7 @@ async def test_chat(client: openai.AsyncOpenAI, model: str):
             "content": "Tell me a joke."
         }])
     assert response.choices[0].message.content
-    assert response.choices[0].message.reasoning
+    assert response.choices[0].message.model_dump()["reasoning"]
 
 
 def get_current_weather(location: str, format: str = "celsius") -> dict:
@@ -231,7 +231,7 @@ async def test_streaming_tool_call(client: openai.AsyncOpenAI, model: str):
         stream=True,
         extra_body={"top_k": 1},
     )
-    tool_name: str
+    tool_name: str | None = None
     reasoning_chunks: list[str] = []
     tool_arg_chunks: list[str] = []
     async for chunk in response:

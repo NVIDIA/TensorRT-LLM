@@ -19,21 +19,32 @@ import pickle
 import sys
 import threading
 import time
+import uuid
 from importlib.util import find_spec
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
+from unittest.mock import Mock
 
 import msgspec
 import pytest
+import zmq
 
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+    _augment_tokens_with_prompt_embeds,
+)
 from tensorrt_llm._torch.pyexecutor.kv_cache_events import (
+    BlockStored,
     KVEventBatch,
     StreamingKVCacheEventManager,
+    ZmqEventPublisher,
 )
 from tensorrt_llm._utils import KVCacheEventSerializer
+from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
 from tensorrt_llm.llmapi.llm_args import KVEventsConfig
 from tensorrt_llm.runtime.kv_cache_hash import (
     KV_CACHE_HASH_ALGO_V1,
     KV_CACHE_HASH_ALGO_V2_SHA256_64,
+    hash_v1_block_key,
     truncate_sha256_hash_to_int64,
 )
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
@@ -47,12 +58,14 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     KVCacheUpdatedData,
     UniqueToken,
 )
+from tensorrt_llm.serve.router_utils import BlockHashMixin
 
 if not TYPE_CHECKING and find_spec("kv_cache_manager_v2") is not None:
     from kv_cache_manager_v2 import (
         CacheLevel,
         CudaStream,
         KVCacheManager,
+        MmItemContext,
         ReuseScope,
         TokenId,
         _introspection,
@@ -63,6 +76,7 @@ else:
         CacheLevel,
         CudaStream,
         KVCacheManager,
+        MmItemContext,
         ReuseScope,
         TokenId,
         _introspection,
@@ -311,6 +325,7 @@ def test_native_streaming_sink_to_python_wire_structs(real_block_factory, lora_i
         assert stored[0].lora_id == lora_id
         assert stored[0].lora_name is None
         wire_batch = msgspec.msgpack.decode(msgspec.msgpack.encode(published[0]), type=KVEventBatch)
+        assert isinstance(wire_batch.events[0], BlockStored)
         assert wire_batch.events[0].lora_id == lora_id
 
         # Descendants retain the scope after their parent's event has been drained.
@@ -344,6 +359,441 @@ def test_native_streaming_sink_to_python_wire_structs(real_block_factory, lora_i
         manager.shutdown()
 
 
+@pytest.mark.parametrize(
+    "failure_stage", [None, "native_clear", "conversation_clear", "sharing_reset"]
+)
+def test_buffered_cache_reset_does_not_start_event_gather(failure_stage):
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+    gather = Mock(return_value=[[], []])
+    wrapper = KVCacheManagerV2.__new__(KVCacheManagerV2)
+    wrapper.event_manager = KVCacheEventManager(
+        max_kv_event_entries=128,
+        window_size=128,
+        attention_dp_rank=1,
+        attention_dp_gather=gather,
+    )
+    wrapper.impl = SimpleNamespace(clear_reusable_blocks=Mock())
+    wrapper.conversation_manager = SimpleNamespace(clear=Mock())
+    wrapper._sharing = SimpleNamespace(_on_reset=Mock())
+    stages = {
+        "native_clear": wrapper.impl.clear_reusable_blocks,
+        "conversation_clear": wrapper.conversation_manager.clear,
+        "sharing_reset": wrapper._sharing._on_reset,
+    }
+    error = RuntimeError("reset failed on this rank")
+    if failure_stage is not None:
+        stages[failure_stage].side_effect = error
+        with pytest.raises(RuntimeError) as exc_info:
+            wrapper.reset_reuse_state()
+        assert exc_info.value is error
+    else:
+        wrapper.reset_reuse_state()
+
+    # Buffered ADP publication must not introduce a reset-time collective.
+    gather.assert_not_called()
+    assert wrapper.event_manager.get_latest_events(0) == []
+    wrapper.flush_iteration_events()
+    gather.assert_called_once()
+
+
+@pytest.mark.skipif(torch is None or not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("failure_stage", ["native_clear", "conversation_clear"])
+def test_reset_route_state_follows_native_cache_clear(failure_stage):
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm._torch.route_capture import RouteCapture
+
+    init_cuda_once()
+    native = _create_test_manager(None)
+    stream_holder = CachedCudaStream()
+    tokens = _token_ids(1, 9)
+    _commit_and_close(native, cast(CudaStream, stream_holder.handle), tokens)
+    assert native.probe_reuse(input_tokens=tokens) == len(tokens)
+    held = native.create_kv_cache() if failure_stage == "native_clear" else None
+    wrapper = KVCacheManagerV2.__new__(KVCacheManagerV2)
+    wrapper.impl = native
+    wrapper.event_manager = None
+    wrapper.conversation_manager = Mock()
+    wrapper._sharing = None
+    if failure_stage == "conversation_clear":
+        wrapper.conversation_manager.clear.side_effect = RuntimeError("conversation clear failed")
+    route_capture = RouteCapture(rank=0)
+    route_capture._shared[1] = torch.ones((1, 1), dtype=torch.int16)
+    executor = object.__new__(PyExecutor)
+    executor.kv_cache_manager = wrapper
+    executor.enable_joint_kv_cache_reuse = False
+    executor.model_engine = SimpleNamespace(route_capture=route_capture)
+
+    try:
+        expected_error = (
+            r"KV cache\(s\) still open"
+            if failure_stage == "native_clear"
+            else "conversation clear failed"
+        )
+        with pytest.raises(RuntimeError, match=expected_error):
+            PyExecutor.reset_prefix_cache(executor)
+        if failure_stage == "native_clear":
+            assert native.probe_reuse(input_tokens=tokens) == len(tokens)
+            assert 1 in route_capture._shared
+        else:
+            assert native.probe_reuse(input_tokens=tokens) == 0
+            assert not route_capture._shared
+    finally:
+        if held is not None:
+            held.close()
+        native.shutdown()
+
+
+@pytest.mark.skipif(torch is None or not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("failure_stage", ["native_clear", "conversation_clear"])
+def test_streaming_reset_failure_flushes_pending_events(failure_stage):
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+    init_cuda_once()
+    events = StreamingKVCacheEventManager(
+        KVEventsConfig(enable_kv_cache_events=True, publisher="null"),
+        data_parallel_rank=0,
+        block_size=4,
+        max_window_size=128,
+    )
+    events.set_layer_group_window_sizes({0: 128})
+    published = []
+    events._publisher.publish = lambda batch: published.append(batch) or True
+    native = _create_test_manager(events.event_sink)
+    wrapper = KVCacheManagerV2.__new__(KVCacheManagerV2)
+    wrapper.impl = native
+    wrapper.event_manager = events
+    wrapper.conversation_manager = Mock()
+    wrapper._sharing = None
+    stream_holder = CachedCudaStream()
+    _commit_and_close(native, cast(CudaStream, stream_holder.handle), _token_ids(1, 5))
+    held = native.create_kv_cache() if failure_stage == "native_clear" else None
+    if failure_stage == "conversation_clear":
+        wrapper.conversation_manager.clear.side_effect = RuntimeError("conversation clear failed")
+    try:
+        with pytest.raises(RuntimeError):
+            wrapper.reset_reuse_state()
+        assert len(published) == 1
+        wire_events = msgspec.msgpack.decode(msgspec.msgpack.encode(published[0]))[1]
+        assert wire_events[0]["type"] == "BlockStored"
+        assert (wire_events[-1]["type"] == "AllBlocksCleared") == (
+            failure_stage == "conversation_clear"
+        )
+    finally:
+        if held is not None:
+            held.close()
+        native.shutdown()
+        events.shutdown()
+
+
+@pytest.mark.skipif(torch is None or not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("populated", [False, True])
+@pytest.mark.parametrize("operation", ["reset", "release"])
+def test_streaming_cache_clear_is_published_while_idle_and_replayed(populated, operation):
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm._torch.virtual_memory import RestoreMode
+
+    init_cuda_once()
+    endpoint = f"inproc://kv-reset-{uuid.uuid4().hex}"
+    events = StreamingKVCacheEventManager(
+        KVEventsConfig(
+            enable_kv_cache_events=True,
+            publisher="zmq",
+            endpoint=endpoint,
+            replay_endpoint=f"{endpoint}-replay",
+        ),
+        data_parallel_rank=0,
+        block_size=4,
+        max_window_size=128,
+        max_entries=1,
+    )
+    events.set_layer_group_window_sizes({0: 128})
+    manager = _create_test_manager(events.event_sink)
+    wrapper = KVCacheManagerV2.__new__(KVCacheManagerV2)
+    wrapper.impl = manager
+    wrapper.event_manager = events
+    wrapper.conversation_manager = None
+    wrapper._sharing = None
+    if operation == "release":
+        wrapper = _make_sleep_event_wrapper(manager, events)
+    stream_holder = CachedCudaStream()
+    stream = cast(CudaStream, stream_holder.handle)
+    replay = zmq.Context.instance().socket(zmq.DEALER)
+    replay.setsockopt(zmq.RCVTIMEO, 5000)
+    replay.setsockopt(zmq.SNDTIMEO, 5000)
+    subscriber = zmq.Context.instance().socket(zmq.SUB)
+    subscriber.setsockopt(zmq.SUBSCRIBE, b"")
+    subscriber.setsockopt(zmq.RCVTIMEO, 5000)
+    events.start()
+    replay.connect(f"{endpoint}-replay")
+    subscriber.connect(endpoint)
+
+    def replay_through(expected_batches, start_seq):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            replay.send_multipart((b"", start_seq.to_bytes(8, "big")))
+            batches = []
+            while True:
+                _, _, seq, payload = replay.recv_multipart()
+                if seq == ZmqEventPublisher.END_SEQ:
+                    break
+                batches.append((int.from_bytes(seq, "big"), msgspec.msgpack.decode(payload)))
+            if len(batches) >= expected_batches:
+                return batches
+        pytest.fail("Cache clear was not published without another inference iteration")
+
+    def clear_cache():
+        if operation == "reset":
+            wrapper.reset_reuse_state()
+        else:
+            wrapper.release_memory(RestoreMode.NONE)
+            enqueued = events.enqueued_batches
+            wrapper.release_memory(RestoreMode.NONE)
+            assert events.enqueued_batches == enqueued
+            wrapper.materialize_memory()
+
+    try:
+        # Establish the SUB subscription using real clears, without relying on a
+        # sleep or on future inference traffic to make the connection usable.
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            clear_cache()
+            if subscriber.poll(100):
+                _, seq, payload = subscriber.recv_multipart()
+                # A subscription may become ready after an earlier reset was
+                # queued. Consume through this attempt before fixing the cursor.
+                while int.from_bytes(seq, "big") < events.enqueued_batches - 1:
+                    _, seq, payload = subscriber.recv_multipart()
+                assert msgspec.msgpack.decode(payload)[1][-1] == {"type": "AllBlocksCleared"}
+                start_seq = int.from_bytes(seq, "big") + 1
+                break
+        else:
+            pytest.fail("Idle cache clear did not reach the live subscriber")
+
+        if populated:
+            _commit_and_close(manager, stream, _token_ids(1, 5))
+        # Flush pending cache changes and the clear without an executor iteration
+        # or explicit flush between the operation and replay.
+        clear_cache()
+        _, seq, payload = subscriber.recv_multipart()
+        assert int.from_bytes(seq, "big") == start_seq
+        assert msgspec.msgpack.decode(payload)[1][-1] == {"type": "AllBlocksCleared"}
+        batches = replay_through(1, start_seq)
+        first_events = batches[0][1][1]
+        assert first_events[-1] == {"type": "AllBlocksCleared"}
+        if populated:
+            assert first_events[0]["type"] == "BlockStored"
+            assert first_events[0]["token_ids"] == [1, 2, 3, 4]
+
+        # Reusing the same tokens after reset must emit fresh stored data.
+        _commit_and_close(manager, stream, _token_ids(1, 5))
+        events.flush_iteration_events()
+        clear_cache()
+        batches = replay_through(3, start_seq)
+        assert [seq for seq, _ in batches] == list(range(start_seq, start_seq + 3))
+        assert batches[1][1][1][0]["type"] == "BlockStored"
+        assert batches[1][1][1][0]["token_ids"] == [1, 2, 3, 4]
+        assert batches[2][1][1][-1] == {"type": "AllBlocksCleared"}
+        assert events.dropped_events == 0
+    finally:
+        replay.close(linger=0)
+        subscriber.close(linger=0)
+        manager.shutdown()
+        events.shutdown()
+
+
+def _make_sleep_event_wrapper(native, events):
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+    wrapper = KVCacheManagerV2.__new__(KVCacheManagerV2)
+    wrapper.impl = native
+    wrapper.event_manager = events
+    wrapper._sleep_restore_mode = None
+    wrapper.kv_cache_map = {}
+    wrapper._fresh_pages_filled = {}
+    wrapper.conversation_manager = None
+    wrapper._sharing = None
+    wrapper.validate_sleep_config = Mock()
+    wrapper._restore_memory_bindings = Mock()
+    return wrapper
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("outcome", ["released", "recovered", "failed"])
+def test_buffered_sleep_does_not_start_event_gather(outcome):
+    from tensorrt_llm._torch.virtual_memory import MemoryReleaseAbortedError, RestoreMode
+
+    gather = Mock(return_value=[[], []])
+    events = KVCacheEventManager(
+        max_kv_event_entries=128,
+        window_size=128,
+        attention_dp_rank=1,
+        attention_dp_gather=gather,
+    )
+    native = Mock()
+    native.is_memory_ready.return_value = outcome == "recovered"
+    wrapper = _make_sleep_event_wrapper(native, events)
+    if outcome == "released":
+        wrapper.release_memory(RestoreMode.CPU)
+    else:
+        native.release_gpu_memory.side_effect = MemoryError("release failed")
+        error = MemoryReleaseAbortedError if outcome == "recovered" else MemoryError
+        with pytest.raises(error):
+            wrapper.release_memory(RestoreMode.CPU)
+    gather.assert_not_called()
+    wrapper.flush_iteration_events()
+    gather.assert_called_once()
+
+
+@pytest.mark.skipif(torch is None or not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("mode_name", ["NONE", "MEMSET", "CPU", "PINNED"])
+@pytest.mark.parametrize("outcome", ["released", "recovered", "failed", "bindings", "cleanup"])
+def test_streaming_sleep_flushes_events_after_native_release(mode_name, outcome):
+    from tensorrt_llm._torch.virtual_memory import MemoryReleaseAbortedError, RestoreMode
+
+    init_cuda_once()
+    events = StreamingKVCacheEventManager(
+        KVEventsConfig(enable_kv_cache_events=True, publisher="null"),
+        data_parallel_rank=0,
+        block_size=4,
+        max_window_size=128,
+    )
+    events.set_layer_group_window_sizes({0: 128})
+    published = []
+    events._publisher.publish = lambda batch: published.append(batch) or True
+    native = _create_test_manager(events.event_sink, host_quota=16 << 20)
+    wrapper = _make_sleep_event_wrapper(native, events)
+    stream_holder = CachedCudaStream()
+    _commit_and_close(native, cast(CudaStream, stream_holder.handle), _token_ids(1, 5))
+    mode = getattr(RestoreMode, mode_name)
+    discard = mode_name in ("NONE", "MEMSET")
+    error = MemoryError("release failed after native cache changes")
+
+    def fail_release(*, discard):
+        native.release_gpu_memory(discard=discard)
+        if outcome != "failed":
+            native.materialize_gpu_memory()
+        raise error
+
+    if outcome in ("recovered", "failed", "bindings"):
+        # Inject the failure boundary around real native state changes and events.
+        wrapper.impl = SimpleNamespace(
+            release_gpu_memory=fail_release,
+            is_memory_ready=native.is_memory_ready,
+            get_reuse_state_version=native.get_reuse_state_version,
+        )
+    if outcome == "bindings":
+        wrapper._restore_memory_bindings.side_effect = RuntimeError("binding restore failed")
+    if outcome == "cleanup":
+        wrapper.conversation_manager = Mock()
+        wrapper.conversation_manager.clear.side_effect = RuntimeError("conversation clear failed")
+    try:
+        if outcome == "released" or (outcome == "cleanup" and not discard):
+            wrapper.release_memory(mode)
+            assert wrapper._sleep_restore_mode == mode
+        else:
+            expected_error = {
+                "recovered": MemoryReleaseAbortedError,
+                "failed": MemoryError,
+                "bindings": RuntimeError,
+                "cleanup": RuntimeError,
+            }[outcome]
+            with pytest.raises(expected_error) as caught:
+                wrapper.release_memory(mode)
+            assert isinstance(caught.value, MemoryReleaseAbortedError) == (outcome == "recovered")
+            assert wrapper._sleep_restore_mode == (mode if outcome == "cleanup" else None)
+        assert len(published) == 1
+        wire_events = msgspec.msgpack.decode(msgspec.msgpack.encode(published[0]))[1]
+        assert wire_events[0]["type"] == "BlockStored"
+        assert (wire_events[-1]["type"] == "AllBlocksCleared") == discard
+        events.flush_iteration_events()
+        assert len(published) == 1
+    finally:
+        native.materialize_gpu_memory()
+        native.shutdown()
+        events.shutdown()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("outcome", ["released", "recovered", "failed"])
+@pytest.mark.parametrize("publish_failure", ["reject", "raise"])
+def test_sleep_event_enqueue_failure_preserves_release_outcome(outcome, publish_failure):
+    from tensorrt_llm._torch.pyexecutor.kv_cache_events import AllBlocksCleared
+    from tensorrt_llm._torch.virtual_memory import MemoryReleaseAbortedError, RestoreMode
+
+    events = StreamingKVCacheEventManager(
+        KVEventsConfig(enable_kv_cache_events=True, publisher="null"),
+        data_parallel_rank=0,
+        block_size=4,
+        max_window_size=128,
+    )
+    events._event_source = Mock()
+    events._event_source.drain_events.side_effect = [[AllBlocksCleared()], []]
+    events._publisher.publish = Mock(return_value=False)
+    if publish_failure == "raise":
+        events._publisher.publish.side_effect = RuntimeError("publisher failed")
+    native = Mock()
+    native.is_memory_ready.return_value = outcome == "recovered"
+    if outcome != "released":
+        native.release_gpu_memory.side_effect = MemoryError("release failed")
+    wrapper = _make_sleep_event_wrapper(native, events)
+    try:
+        if outcome == "released":
+            wrapper.release_memory(RestoreMode.NONE)
+        else:
+            error = MemoryReleaseAbortedError if outcome == "recovered" else MemoryError
+            with pytest.raises(error):
+                wrapper.release_memory(RestoreMode.NONE)
+        assert wrapper._sleep_restore_mode == (RestoreMode.NONE if outcome == "released" else None)
+        assert events.dropped_batches == 1
+        assert events.enqueued_batches == 0
+    finally:
+        events.shutdown()
+
+
+@pytest.mark.cpu_only
+def test_dropped_sleep_events_do_not_skip_other_manager_rollback(monkeypatch):
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm._torch.pyexecutor.kv_cache_events import AllBlocksCleared
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm._torch.virtual_memory import MemoryReleaseAbortedError
+    from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType, SleepConfig
+
+    monkeypatch.setattr("torch.cuda.synchronize", lambda: None)
+    events = StreamingKVCacheEventManager(
+        KVEventsConfig(enable_kv_cache_events=True, publisher="null"),
+        data_parallel_rank=0,
+        block_size=4,
+        max_window_size=128,
+    )
+    events._event_source = Mock()
+    events._event_source.drain_events.side_effect = [[AllBlocksCleared()], []]
+    events._publisher.publish = Mock(return_value=False)
+    native = Mock()
+    native.is_memory_ready.return_value = True
+    native.release_gpu_memory.side_effect = MemoryError("release failed")
+    wrapper = _make_sleep_event_wrapper(native, events)
+    earlier = Mock(spec=KVCacheManagerV2)
+    executor = object.__new__(PyExecutor)
+    executor._is_kv_manager_v2 = True
+    executor._sleeping_memory_tags = {ExecutorMemoryType.MODEL_ENGINE_MAIN}
+    executor.llm_args = SimpleNamespace(sleep_config=SleepConfig())
+    executor.resource_manager = SimpleNamespace(
+        resource_managers={"main": earlier, "draft": wrapper}
+    )
+    try:
+        with pytest.raises(MemoryReleaseAbortedError):
+            executor.release_memory((ExecutorMemoryType.KV_CACHE,))
+        earlier.materialize_memory.assert_called_once_with()
+        wrapper._restore_memory_bindings.assert_called_once_with()
+        assert wrapper._sleep_restore_mode is None
+        assert executor._sleeping_memory_tags == {ExecutorMemoryType.MODEL_ENGINE_MAIN}
+        assert events.dropped_batches == 1
+    finally:
+        events.shutdown()
+
+
 def test_native_streaming_sink_separates_lora_scopes(real_block_factory):
     manager = StreamingKVCacheEventManager(
         KVEventsConfig(enable_kv_cache_events=True, publisher="null"),
@@ -372,7 +822,10 @@ def test_native_streaming_sink_separates_lora_scopes(real_block_factory):
         manager.shutdown()
 
 
-def test_native_streaming_sink_preserves_multimodal_event_data(real_block_factory):
+@pytest.mark.parametrize(
+    "uuid_a,uuid_b", [(None, None), ("frontend-a", "frontend-b"), ("", None), ("image-图片", None)]
+)
+def test_native_streaming_sink_preserves_multimodal_event_data(real_block_factory, uuid_a, uuid_b):
     manager = StreamingKVCacheEventManager(
         KVEventsConfig(enable_kv_cache_events=True, publisher="null"),
         data_parallel_rank=0,
@@ -390,10 +843,10 @@ def test_native_streaming_sink_preserves_multimodal_event_data(real_block_factor
         make_block = real_block_factory(event_sink, tokens_per_block=4)
         digest_a = bytes(range(32))
         digest_b = bytes(reversed(range(32)))
-        first = make_block([1, digest_a, 1001, 1002], [4])
+        first = make_block([1, MmItemContext(digest_a, uuid_a), 1001, 1002], [4])
         gap = make_block([2, 3, 4, 5], [4], parent=first)
         continued = make_block([1003, 7, 1004, 1005], [4], parent=gap)
-        last = make_block([1006, digest_b, 1001, 9], [4], parent=continued)
+        last = make_block([1006, MmItemContext(digest_b, uuid_b), 1001, 9], [4], parent=continued)
 
         for block in (first, gap, continued, last):
             _add_streaming_stored_block(event_sink, block)
@@ -421,14 +874,117 @@ def test_native_streaming_sink_preserves_multimodal_event_data(real_block_factor
             9,
         ]
         assert [
-            [(key.hash, key.start_offset) for key in block_keys] for block_keys in stored.mm_keys
+            [(key.hash, key.start_offset, key.uuid) for key in block_keys]
+            for block_keys in stored.mm_keys
         ] == [
-            [(digest_a.hex(), 0)],
+            [(digest_a.hex(), 0, uuid_a)],
             [],
-            [(digest_a.hex(), 3), (digest_a.hex(), 4)],
-            [(digest_a.hex(), 6), (digest_b.hex(), 0)],
+            [(digest_a.hex(), 3, uuid_a), (digest_a.hex(), 4, uuid_a)],
+            [(digest_a.hex(), 6, uuid_a), (digest_b.hex(), 0, uuid_b)],
         ]
+        # UUIDs are event metadata, not an additional input to the block-key hash.
+        digest_only_tokens = [
+            bytes.fromhex(token) if isinstance(token, str) else token for token in stored.token_ids
+        ]
+        assert stored.block_hashes == [
+            int.from_bytes(key[:8], byteorder="big", signed=True)
+            for key in _blockchain_keys(4, digest_only_tokens)
+        ]
+        payload = msgspec.msgpack.encode(published[0])
+        assert msgspec.msgpack.decode(payload, type=KVEventBatch) == published[0]
+        wire_keys = msgspec.msgpack.decode(payload)[1][0]["mm_keys"]
+        for actual_keys, expected_keys in zip(wire_keys, stored.mm_keys, strict=True):
+            assert actual_keys == [
+                {
+                    "type": "mm_key",
+                    "hash": key.hash,
+                    "start_offset": key.start_offset,
+                    **({"uuid": key.uuid} if key.uuid is not None else {}),
+                }
+                for key in expected_keys
+            ]
         assert manager.stored_blocks == 4
+        assert stored.trtllm_image_routing.version == 1
+        assert stored.trtllm_image_routing.token_id_offset == 1000
+        assert [[key.uuid for key in keys] for keys in stored.mm_keys] == [
+            [uuid_a],
+            [],
+            [uuid_a] * 2,
+            [uuid_a, uuid_b],
+        ]
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.parametrize("vlm", [False, True], ids=["text", "vlm"])
+def test_native_streaming_sink_reports_prompt_embeds_rows_as_text(
+    real_block_factory, vlm: bool
+) -> None:
+    """Prompt-embedding row keys hash like digests but are text in KV cache events."""
+    manager = StreamingKVCacheEventManager(
+        KVEventsConfig(enable_kv_cache_events=True, publisher="null"),
+        data_parallel_rank=0,
+        block_size=4,
+        max_window_size=128,
+        max_entries=8,
+        mm_token_id_offset=1000,
+    )
+    event_sink = manager.event_sink
+    manager.start()
+    try:
+        manager.set_layer_group_window_sizes({0: 128})
+        published = []
+        manager._publisher.publish = lambda batch: published.append(batch) or True
+        make_block = real_block_factory(event_sink, tokens_per_block=4)
+        video = bytes(range(32))
+        # vlm: a video item whose frame runs (ids above 1000) are split by rows on timestamp text.
+        ids = [1, 50, 1001, 60, 1002, 1003, 61, 1004] if vlm else [1, 60, 2, 3, 4, 61, 5, 6]
+        mask = [token in (60, 61) for token in ids]
+        _, prompt_embeds = build_prompt_embeds(ids, torch.rand(sum(mask), 8), mask)
+        tokens = list(ids)
+        if vlm:
+            tokens[1] = MmItemContext(video)
+        tokens = _augment_tokens_with_prompt_embeds(
+            tokens, prompt_embeds, 0, prompt_embeds.chunk_rows(0, len(ids))
+        )
+        rows = [tokens[3], tokens[6]] if vlm else [tokens[1], tokens[5]]
+        assert all(
+            isinstance(row, MmItemContext) and row.prompt_embed and row.uuid is None for row in rows
+        )
+        assert pickle.loads(pickle.dumps(rows[0])).prompt_embed
+
+        first = make_block(tokens[:4], [4])
+        second = make_block(tokens[4:], [4], parent=first)
+        for block in (first, second):
+            _add_streaming_stored_block(event_sink, block)
+        manager.flush_iteration_events()
+
+        stored = published[0].events[0]
+        assert stored.token_ids == [
+            token.digest.hex() if isinstance(token, MmItemContext) else token for token in tokens
+        ]
+        # The flag does not reach the block key: hashing the bare digests gives the same chain.
+        raw_tokens = [
+            token.digest if isinstance(token, MmItemContext) else token for token in tokens
+        ]
+        assert stored.block_hashes == [
+            int.from_bytes(key[:8], byteorder="big", signed=True)
+            for key in _blockchain_keys(4, raw_tokens)
+        ]
+        # Token lists handed back to Python keep the flag.
+        returned = [block for block, _ in sequence_to_blockchain_keys(4, ReuseScope(), tokens)]
+        assert [t for block in returned for t in block if getattr(t, "prompt_embed", False)] == rows
+        mm_keys = [[(key.hash, key.start_offset) for key in keys] for keys in stored.mm_keys]
+        if vlm:
+            # Each frame run after a row still belongs to the video, across the block boundary too.
+            assert mm_keys == [
+                [(video.hex(), 0)],
+                [(video.hex(), 2), (video.hex(), 4)],
+            ]
+            assert stored.trtllm_image_routing.token_id_offset == 1000
+        else:
+            assert mm_keys == [[], []]
+            assert stored.trtllm_image_routing is None
     finally:
         manager.shutdown()
 
@@ -554,7 +1110,11 @@ def test_event_data_pickle_round_trip_preserves_value_semantics():
         [token],
         cache_level=1,
         priority=35,
-        mm_keys=[(b"short-mm-key", 3), (b"another-key", 5, "uuid")],
+        mm_keys=[
+            (b"short-mm-key", 3),
+            (b"another-key", 5, "uuid"),
+            (b"digest-key", 7, "routing-identity", True),
+        ],
         cache_salt="salt",
     )
     diff = KVCacheEventDiff(0, 1)
@@ -638,6 +1198,7 @@ def test_event_manager_disabled_queue_and_blocking_read():
 
 def test_updated_data_requires_a_cache_level_diff():
     with pytest.raises(TypeError):
+        # pyrefly: ignore [missing-argument]
         KVCacheUpdatedData("block")
 
 
@@ -702,6 +1263,7 @@ def test_v2_kv_cache_event_manager_default_get_latest_events_waits():
 
     assert not thread.is_alive()
     assert len(events) == 1
+    assert isinstance(events[0].data, KVCacheCreatedData)
     assert events[0].data.num_blocks_per_cache_level == [1]
 
 
@@ -873,10 +1435,10 @@ def test_v2_root_key_distinguishes_lora_from_cache_salt_id():
         return next(iter(sequence_to_blockchain_keys(1, scope, [])))[1]
 
     assert root_key(ReuseScope()) != root_key(ReuseScope(lora_id=123))
-    assert root_key(ReuseScope()) != root_key(ReuseScope(salt=123))
-    assert root_key(ReuseScope(lora_id=123)) != root_key(ReuseScope(salt=123))
-    assert root_key(ReuseScope(lora_id=123, salt=456)) != root_key(
-        ReuseScope(lora_id=456, salt=123)
+    assert root_key(ReuseScope()) != root_key(ReuseScope(salt="123"))
+    assert root_key(ReuseScope(lora_id=123)) != root_key(ReuseScope(salt="123"))
+    assert root_key(ReuseScope(lora_id=123, salt="456")) != root_key(
+        ReuseScope(lora_id=456, salt="123")
     )
 
 
@@ -887,7 +1449,7 @@ def test_v2_kv_cache_event_manager_v1_hash_algo_mixes_cache_salt_id(real_block_f
         hash_algo=KV_CACHE_HASH_ALGO_V1,
     )
     make_block = real_block_factory(event_manager)
-    block0 = make_block([1, 2, 3, 4], [4], reuse_scope=ReuseScope(salt=123))
+    block0 = make_block([1, 2, 3, 4], [4], reuse_scope=ReuseScope(salt="123"))
     block1 = make_block([5, 6], [2], parent=block0)
 
     _add_stored_block(event_manager, block0)
@@ -895,9 +1457,11 @@ def test_v2_kv_cache_event_manager_v1_hash_algo_mixes_cache_salt_id(real_block_f
     events = _flush_serialized_events(event_manager)
 
     assert events[0]["hash_algo"] == KV_CACHE_HASH_ALGO_V1
+    salt_id = KVCacheEventManager._hash_cache_salt("123")
+    first_hash = hash_v1_block_key([1, 2, 3, 4], cache_salt_id=salt_id)
     assert [block["block_hash"] for block in events[0]["data"]["blocks"]] == [
-        6280297290684427985,
-        18177682803760873588,
+        first_hash,
+        hash_v1_block_key([5, 6], parent_hash=first_hash, cache_salt_id=salt_id),
     ]
 
 
@@ -915,8 +1479,8 @@ def test_v2_kv_cache_event_manager_v1_hash_reads_root_reuse_scope(real_block_fac
         _add_stored_block(event_manager, block1)
         return _stored_block_hashes(_flush_serialized_events(event_manager))
 
-    scope_hashes = hashes_for(ReuseScope(lora_id=11, salt=22))
-    assert scope_hashes != hashes_for(ReuseScope(lora_id=99, salt=22))
+    scope_hashes = hashes_for(ReuseScope(lora_id=11, salt="22"))
+    assert scope_hashes != hashes_for(ReuseScope(lora_id=99, salt="22"))
     assert scope_hashes != hashes_for(ReuseScope())
 
 
@@ -1235,7 +1799,8 @@ def test_v2_kv_cache_event_manager_derives_mm_keys_across_blocks(
     make_block = real_block_factory(event_manager)
     digest_a = bytes(range(32))
     digest_b = bytes(reversed(range(32)))
-    first = make_block([1, digest_a, 1001, 1002], [ancestor_coverage])
+    uuid_a = "frontend-h-a"
+    first = make_block([1, MmItemContext(digest_a, uuid_a), 1001, 1002], [ancestor_coverage])
     gap = make_block([2, 3, 4, 5], [ancestor_coverage], parent=first)
     continued = make_block([1003, 7, 1004, 1005], [4], parent=gap)
     last = make_block([1006, digest_b, 1001, 9], [4], parent=continued)
@@ -1252,17 +1817,37 @@ def test_v2_kv_cache_event_manager_derives_mm_keys_across_blocks(
     }
     expected = {
         _block_key(continued).hex(): [
-            {"type": "mm_key", "hash": digest_a.hex(), "start_offset": 3},
-            {"type": "mm_key", "hash": digest_a.hex(), "start_offset": 4},
+            {
+                "type": "mm_key",
+                "hash": digest_a.hex(),
+                "uuid": uuid_a,
+                "start_offset": 3,
+            },
+            {
+                "type": "mm_key",
+                "hash": digest_a.hex(),
+                "uuid": uuid_a,
+                "start_offset": 4,
+            },
         ],
         _block_key(last).hex(): [
-            {"type": "mm_key", "hash": digest_a.hex(), "start_offset": 6},
+            {
+                "type": "mm_key",
+                "hash": digest_a.hex(),
+                "uuid": uuid_a,
+                "start_offset": 6,
+            },
             {"type": "mm_key", "hash": digest_b.hex(), "start_offset": 0},
         ],
     }
     if ancestor_coverage == 4:
         expected[_block_key(first).hex()] = [
-            {"type": "mm_key", "hash": digest_a.hex(), "start_offset": 0}
+            {
+                "type": "mm_key",
+                "hash": digest_a.hex(),
+                "uuid": uuid_a,
+                "start_offset": 0,
+            }
         ]
         expected[_block_key(gap).hex()] = []
     assert mm_keys_by_hash == expected
@@ -1274,7 +1859,9 @@ def test_v2_kv_cache_event_manager_preserves_mm_keys_after_life_cycle_removal(re
     )
     make_block = real_block_factory(event_manager, num_life_cycles=2)
     mm_hash = bytes(range(32))
-    block = make_block([mm_hash, 1001], [2, 2])
+    uuid = "frontend-routing-identity-" + "x" * 1024
+    assert uuid != mm_hash.hex()[:16]
+    block = make_block([MmItemContext(mm_hash, uuid), 1001], [2, 2])
     block_key = _block_key(block)
 
     _add_stored_block(event_manager, block)
@@ -1284,6 +1871,7 @@ def test_v2_kv_cache_event_manager_preserves_mm_keys_after_life_cycle_removal(re
         {
             "type": "mm_key",
             "hash": mm_hash.hex(),
+            "uuid": uuid,
             "start_offset": 0,
         }
     ]
@@ -1542,6 +2130,161 @@ def test_v2_stored_events_match_block_hash_chain():
 
 
 @pytest.mark.skipif(torch is None or not torch.cuda.is_available(), reason="requires CUDA")
+def test_v2_duck_typed_reuse_scope_preserves_string_salt() -> None:
+    init_cuda_once()
+    event_manager = KVCacheEventManager(max_kv_event_entries=16, window_size=128)
+    manager = _create_test_manager(event_manager)
+    try:
+        scopes = [
+            SimpleNamespace(lora_id=None, salt=None),
+            SimpleNamespace(lora_id=None, salt="tenant-中文"),
+        ]
+        for scope in scopes:
+            cache = manager.create_kv_cache(scope)
+            try:
+                assert cache.reuse_scope.salt == scope.salt
+            finally:
+                cache.close()
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.skipif(torch is None or not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("hash_algo", ["v1_block_key", "v2_sha256", "v2_sha256_64"])
+@pytest.mark.parametrize("deduplicate", [False, True])
+def test_event_salt_after_root_destruction_and_reattachment(hash_algo, deduplicate):
+    init_cuda_once()
+    events = KVCacheEventManager(max_kv_event_entries=64, hash_algo=hash_algo)
+    manager = _create_test_manager(events)
+    scope = ReuseScope(salt="tenant-中文\x00scope")
+    blocks = []
+
+    def make(tokens, *, parent=None, reuse_scope=scope):
+        block = _introspection.make_test_block(manager, tokens, [len(tokens)], parent, reuse_scope)
+        blocks.append(block)
+        return block
+
+    try:
+        first = make(_token_ids(1, 5))
+        child = make(_token_ids(5, 9), parent=first)
+        _add_stored_block(events, first)
+        _add_stored_block(events, child)
+
+        manager.clear_reusable_blocks()
+        # Queued payloads own their salt even after the originating root is gone.
+        stored = [
+            event["data"]
+            for event in _flush_serialized_events(events)
+            if event["data"]["type"] == "stored"
+        ]
+        assert [block["cache_salt"] for data in stored for block in data["blocks"]] == [
+            scope.salt
+        ] * 2
+        for block in (first, child):
+            with pytest.raises(RuntimeError, match="orphan"):
+                _add_stored_block(events, block)
+
+        # Occupy another root before recreating the original scope.
+        make(_token_ids(1, 5), reuse_scope=ReuseScope(salt="other-tenant"))
+        if deduplicate:
+            make(_token_ids(1, 5))
+        _introspection.reattach_test_block(manager, first, reuse_scope=scope)
+        _introspection.reattach_test_block(manager, child, parent=first)
+        _flush_serialized_events(events)
+        _add_stored_block(events, first)
+        _add_stored_block(events, child)
+        stored = [
+            event["data"]
+            for event in _flush_serialized_events(events)
+            if event["data"]["type"] == "stored"
+        ]
+        assert [block["cache_salt"] for data in stored for block in data["blocks"]] == [
+            scope.salt
+        ] * 2
+        assert manager.probe_reuse(scope, _token_ids(1, 9)) == 8
+    finally:
+        for block in reversed(blocks):
+            _introspection.close_test_block(block)
+        manager.shutdown()
+
+
+@pytest.mark.parametrize("cache_salt", [None, "", "tenant-A", "tenant-中文", "a\x00b"])
+def test_v2_reuse_matches_string_salt(cache_salt: str | None) -> None:
+    init_cuda_once()
+    event_manager = KVCacheEventManager(max_kv_event_entries=16, window_size=128)
+    manager = _create_test_manager(event_manager)
+    try:
+        stream_holder = CachedCudaStream()
+        stream = cast(CudaStream, stream_holder.handle)
+        prefix = _token_ids(1, 9)
+        _commit_and_close(
+            manager,
+            stream,
+            prefix,
+            reuse_scope=ReuseScope(salt=cache_salt),
+        )
+        for other_salt in (None, "", "tenant-A", "tenant-中文", "a\x00b", "a"):
+            assert manager.probe_reuse(ReuseScope(salt=other_salt), prefix) == (
+                len(prefix) if other_salt == cache_salt else 0
+            )
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.skipif(torch is None or not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    "hash_algo", [KV_CACHE_HASH_ALGO_V1, "v2_sha256", KV_CACHE_HASH_ALGO_V2_SHA256_64]
+)
+@pytest.mark.parametrize("cache_salt", [None, "", "tenant-A", "tenant-中文", "a\x00b"])
+def test_v2_stored_events_preserve_original_salt_after_request_close(
+    hash_algo: str, cache_salt: str | None
+) -> None:
+    init_cuda_once()
+    event_manager = KVCacheEventManager(
+        max_kv_event_entries=16, window_size=128, hash_algo=hash_algo
+    )
+    manager = _create_test_manager(event_manager)
+    try:
+        stream_holder = CachedCudaStream()
+        stream = cast(CudaStream, stream_holder.handle)
+        scope = ReuseScope(salt=cache_salt)
+        prefix = _token_ids(1, 9)
+        _commit_and_close(manager, stream, prefix, reuse_scope=scope)
+        del scope
+        initial = _flush_serialized_events(event_manager)
+        assert len(_stored_block_hashes(initial)) == 2
+
+        # The cached prefix and salt must survive the first request; only the new tail is stored.
+        _commit_and_close(
+            manager,
+            stream,
+            _token_ids(9, 11),
+            input_tokens=prefix,
+            reuse_scope=ReuseScope(salt=cache_salt),
+        )
+        extension = _flush_serialized_events(event_manager)
+        assert len(_stored_block_hashes(extension)) == 1
+        assert set(_stored_block_hashes(initial)).isdisjoint(_stored_block_hashes(extension))
+        blocks = [
+            block
+            for event in _stored_events(initial + extension)
+            for block in event["data"]["blocks"]
+        ]
+        assert [block["cache_salt"] for block in blocks] == [cache_salt] * 3
+        assert [token["token_id"] for token in blocks[-1]["tokens"]] == [9, 10]
+        router = BlockHashMixin()
+        router._init_block_hashing(tokens_per_block=4)
+        expected_hashes = router._compute_block_hashes(
+            [list(range(1, 12))], hash_algo=hash_algo, cache_salt=cache_salt
+        )[0]
+        assert [block["block_hash"] for block in blocks] == expected_hashes
+
+        assert manager.probe_reuse(ReuseScope(salt=cache_salt), prefix) == len(prefix)
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.skipif(torch is None or not torch.cuda.is_available(), reason="requires CUDA")
 def test_v2_v1_hash_events_include_cache_salt_from_kv_cache():
     init_cuda_once()
     gc.collect()
@@ -1563,13 +2306,15 @@ def test_v2_v1_hash_events_include_cache_salt_from_kv_cache():
             manager,
             stream,
             _token_ids(1, 7),
-            reuse_scope=ReuseScope(salt=123),
+            reuse_scope=ReuseScope(salt="123"),
         )
         events = _flush_serialized_events(event_manager)
 
+        salt_id = KVCacheEventManager._hash_cache_salt("123")
+        first_hash = hash_v1_block_key([1, 2, 3, 4], cache_salt_id=salt_id)
         assert _stored_block_hashes(events) == [
-            6280297290684427985,
-            18177682803760873588,
+            first_hash,
+            hash_v1_block_key([5, 6], parent_hash=first_hash, cache_salt_id=salt_id),
         ]
     finally:
         gc.enable()

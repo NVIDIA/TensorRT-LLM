@@ -3,21 +3,32 @@
 
 """Unit tests for the OpenEngine Control service."""
 
+from collections.abc import Awaitable, Callable
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 grpc = pytest.importorskip(  # noqa: E402
-    "grpc", reason='gRPC runtime not installed (pip install "grpcio>=1.67.1,<2")'
+    "grpc", reason='gRPC runtime not installed (pip install "grpcio>=1.73.1,<2")'
 )
-from conftest import AbortError, FakeServicerContext  # noqa: E402
+pytest.importorskip("grpc_health", reason="gRPC health runtime not installed")
+from servicer_context import AbortError, FakeServicerContext  # noqa: E402
 
 from tensorrt_llm.grpc.openengine.bindings import (  # noqa: E402
+    generation_pb2,
     kv_pb2,
     lifecycle_pb2,
     lora_pb2,
     model_pb2,
     server_pb2,
+)
+from tensorrt_llm.grpc.openengine.capabilities import (  # noqa: E402
+    MediaCapabilities,
+    openengine_guides,
+    remote_engine_capabilities,
+    resolve_engine_facts,
+    supports_image_routing,
 )
 from tensorrt_llm.grpc.openengine.control import OpenEngineControlServicer  # noqa: E402
 from tensorrt_llm.grpc.openengine.servicer import OpenEngineInferenceServicer  # noqa: E402
@@ -29,7 +40,43 @@ pytestmark = pytest.mark.cpu_only
 MODEL = "test-model"
 
 
+@pytest.mark.parametrize("model_type", ["qwen3_vl", "qwen2_vl", "text"])
+@pytest.mark.parametrize("enabled", [False, True, "auto"])
+@pytest.mark.parametrize(
+    "block_reuse,events_enabled,publisher",
+    [(True, True, "zmq"), (False, True, "zmq"), (True, False, "zmq"), (True, True, "null")],
+)
+def test_image_routing_capability_requires_streaming_v2_and_validated_model(
+    model_type, enabled, block_reuse, events_enabled, publisher
+):
+    llm = SimpleNamespace(
+        input_processor=SimpleNamespace(config=SimpleNamespace(model_type=model_type)),
+        args=SimpleNamespace(
+            kv_cache_config=SimpleNamespace(
+                use_kv_cache_manager_v2=enabled,
+                enable_block_reuse=block_reuse,
+                kv_events_config=SimpleNamespace(
+                    enable_kv_cache_events=events_enabled, publisher=publisher
+                ),
+            )
+        ),
+    )
+    expected = (
+        enabled is True
+        and model_type == "qwen3_vl"
+        and block_reuse
+        and events_enabled
+        and publisher == "zmq"
+    )
+    assert supports_image_routing(llm, {"image"}) is expected
+    assert not supports_image_routing(llm, set())
+    llm.args.cache_transceiver_config = object()
+    assert not supports_image_routing(llm, {"image"})
+
+
 class _FakeHandle:
+    aresult: Callable[[], Awaitable[None]]
+
     def __init__(self, fail: bool = False) -> None:
         self.aborted = False
         self._fail = fail
@@ -85,6 +132,9 @@ def _llm(**overrides):
         args=args,
         llm_id="instance-1",
         tokenizer=overrides.get("_tokenizer", object()),
+        input_processor=SimpleNamespace(
+            supports_token_ids_input=overrides.get("_supports_token_ids_input", True)
+        ),
         _executor=executor,
         _check_health=lambda: executor.check_health(),
     )
@@ -166,6 +216,53 @@ async def test_model_info_reports_the_context_window_and_capabilities():
     assert model_pb2.GUIDED_DECODING_MODE_JSON_SCHEMA in info.generation.guided_decoding.modes
     assert info.generation.output_logprobs.supported is True
     assert info.supports_token_ids_input is True
+    assert info.supports_multimodal is False
+    assert list(info.extra["trtllm_supported_modalities"]) == []
+
+
+@pytest.mark.asyncio
+async def test_model_info_advertises_loaded_image_support(monkeypatch):
+    inference = _inference()
+    monkeypatch.setattr(
+        inference,
+        "_media_capabilities",
+        MediaCapabilities({"image": "<image_{}>"}),
+    )
+
+    info = await _servicer(inference=inference).GetModelInfo(
+        model_pb2.GetModelInfoRequest(model=MODEL), FakeServicerContext()
+    )
+
+    assert info.supports_multimodal is True
+    assert list(info.extra["trtllm_supported_modalities"]) == ["image"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("events_enabled", [False, True])
+async def test_model_info_advertises_image_routing_only_with_events(monkeypatch, events_enabled):
+    llm = _llm(
+        kv_cache_config=SimpleNamespace(
+            use_kv_cache_manager_v2=True,
+            enable_block_reuse=True,
+            tokens_per_block=32,
+            kv_events_config=SimpleNamespace(
+                enable_kv_cache_events=events_enabled, publisher="zmq"
+            ),
+        )
+    )
+    llm.input_processor = SimpleNamespace(config=SimpleNamespace(model_type="qwen3_vl"))
+    inference = OpenEngineInferenceServicer(llm, MODEL)
+    monkeypatch.setattr(
+        inference, "_media_capabilities", MediaCapabilities({"image": "<image_{}>"})
+    )
+    info = await OpenEngineControlServicer(llm, MODEL, inference).GetModelInfo(
+        model_pb2.GetModelInfoRequest(model=MODEL), FakeServicerContext()
+    )
+    assert info.supports_multimodal
+    if events_enabled:
+        assert info.extra["trtllm_image_routing_version"] == 1
+    else:
+        assert "trtllm_image_routing_version" not in info.extra
 
 
 @pytest.mark.asyncio
@@ -350,6 +447,198 @@ async def test_model_info_capabilities_match_the_generate_path():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("supported", "live_block_size"),
+    [(True, 64), (False, None), (None, 64)],
+    ids=["enabled", "disabled-with-static-capacity", "omitted"],
+)
+async def test_remote_engine_capabilities_forwarded_to_openengine_info(
+    supported: bool | None, live_block_size: int | None
+) -> None:
+    from tensorrt_llm.contracts.engine.v1 import bindings as engine_pb
+    from tensorrt_llm.grpc.openengine.server import _kv_transfer_backend
+    from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
+
+    caps_proto = engine_pb.capabilities_pb2.Capabilities(
+        parallel=engine_pb.capabilities_pb2.ParallelCapabilities(
+            tp=4, pp=2, cp=1, attention_dp_enabled=True, attention_dp_size=4
+        ),
+        model=engine_pb.capabilities_pb2.ModelCapabilities(
+            max_seq_len=2048, max_batch_size=6, max_num_tokens=4096
+        ),
+        disagg=engine_pb.capabilities_pb2.DisaggCapabilities(transfer_backend="nvlink_fabric"),
+    )
+    if supported is not None:
+        caps_proto.sched.dp_targeting = supported
+        caps_proto.kv.cache_salt = supported
+        caps_proto.kv.tokens_per_block = 128
+    llm = _llm(
+        cache_transceiver_config=SimpleNamespace(backend="NIXL"),
+        _kv_capacity={"maxNumBlocks": 100, "tokensPerBlock": live_block_size}
+        if live_block_size is not None
+        else {},
+    )
+    llm._executor.is_external_grpc_engine = True
+    llm._executor.capabilities = CapabilityCache(caps_proto)
+    servicer = OpenEngineControlServicer(
+        llm, MODEL, _inference(), kv_transfer_backend=_kv_transfer_backend(llm)
+    )
+
+    server_info = await servicer.GetServerInfo(
+        server_pb2.GetServerInfoRequest(), FakeServicerContext()
+    )
+    model_info = await servicer.GetModelInfo(model_pb2.GetModelInfoRequest(), FakeServicerContext())
+    health = await servicer.Health(lifecycle_pb2.HealthRequest(), FakeServicerContext())
+    assert server_info.extra["trtllm_supports_dp_rank_targeting"] is (supported is True)
+    assert server_info.parallelism.tensor_parallel_size == 4
+    assert server_info.parallelism.pipeline_parallel_size == 2
+    assert server_info.parallelism.data_parallel_size == (4 if supported is True else 1)
+    assert server_info.capacity.max_running_requests == 6
+    assert server_info.capacity.max_batched_tokens == 4096
+    assert server_info.capacity.kv_block_size == (live_block_size or 128)
+    assert not server_info.capacity.HasField("total_kv_blocks")
+    assert model_info.max_context_length == 2048
+    assert model_info.generation.supports_cache_salt is (supported is True)
+    assert not server_info.HasField("kv_connector")
+    assert all(check.name != "kv_connector" for check in health.checks)
+
+
+def test_local_executor_with_capabilities_stays_local() -> None:
+    from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
+
+    llm = _llm()
+    llm._executor.capabilities = CapabilityCache()
+    assert remote_engine_capabilities(llm) is None
+    assert "regex" in openengine_guides(llm)
+
+
+def test_remote_engine_facts_pin_one_capability_snapshot() -> None:
+    from tensorrt_llm.contracts.engine.v1.bindings import capabilities_pb2 as pb
+    from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
+
+    class RefreshingCache(CapabilityCache):
+        @property
+        def capabilities(self) -> pb.Capabilities:
+            # Replace the live snapshot between reading the protobuf and deriving the facts.
+            current = super().capabilities
+            self.update(pb.Capabilities())
+            return current
+
+    caps = pb.Capabilities()
+    caps.guided.kinds.append(pb.GUIDED_DECODING_KIND_REGEX)
+    caps.sched.conversation_id = True
+    caps.kv.cache_salt = True
+    llm = _llm()
+    llm._executor.is_external_grpc_engine = True
+    llm._executor.capabilities = RefreshingCache(caps)
+    facts = resolve_engine_facts(llm)
+    assert facts.guided_modes == {"regex"}
+    assert facts.supports_cache_salt
+    assert facts.remote is not None and facts.remote.supports_conversation_id
+    assert not resolve_engine_facts(llm).guided_modes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shutdown", [True, False])
+async def test_remote_discovery_requires_capabilities(shutdown: bool) -> None:
+    llm = _llm()
+    control = OpenEngineControlServicer(llm, MODEL, _inference())
+    if shutdown:
+        llm._is_remote_engine_frontend = True
+        llm._executor = None
+    else:
+        llm._executor.is_external_grpc_engine = True
+        llm._executor.capabilities = None
+    with pytest.raises(AbortError, match="capabilities are unavailable") as error:
+        await control.GetModelInfo(model_pb2.GetModelInfoRequest(), FakeServicerContext())
+    assert error.value.code == grpc.StatusCode.UNAVAILABLE
+
+
+@pytest.mark.asyncio
+async def test_remote_generation_capabilities_match_request_mapper() -> None:
+    from tensorrt_llm.contracts.engine.v1 import bindings as engine_pb
+    from tensorrt_llm.grpc.openengine.request_mapping import sampling_params_from_request
+    from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
+    from tensorrt_llm.llmapi.engine_client.grpc.request_mapper import RequestMapper
+
+    pb = engine_pb.capabilities_pb2
+    cache = CapabilityCache(
+        pb.Capabilities(
+            logprobs=pb.LogprobsCapabilities(
+                max_top_k=5, prompt=pb.PromptLogprobsCapability(supported=True, max_top_k=2)
+            ),
+            guided=pb.GuidedDecodingCapabilities(
+                kinds=[
+                    pb.GUIDED_DECODING_KIND_REGEX,
+                    pb.GUIDED_DECODING_KIND_STRUCTURAL_TAG,
+                    pb.GUIDED_DECODING_KIND_CHOICE,
+                ]
+            ),
+        )
+    )
+    llm = _llm(guided_decoding_backend="llguidance")
+    llm._executor.is_external_grpc_engine = True
+    llm._executor.capabilities = cache
+    assert openengine_guides(llm) == {"regex", "structural_tag"}
+    assert resolve_engine_facts(llm).guided_modes == openengine_guides(llm)
+    control = OpenEngineControlServicer(llm, MODEL, _inference())
+    model_request = model_pb2.GetModelInfoRequest()
+    context = FakeServicerContext()
+    generation = (await control.GetModelInfo(model_request, context)).generation
+    assert generation.output_logprobs.supported and generation.output_logprobs.max_top_n == 5
+    assert generation.prompt_logprobs.supported and generation.prompt_logprobs.max_top_n == 2
+    assert generation.guided_decoding.supported
+    assert set(generation.guided_decoding.modes) == {
+        model_pb2.GUIDED_DECODING_MODE_REGEX,
+        model_pb2.GUIDED_DECODING_MODE_STRUCTURAL_TAG,
+    }
+
+    request = generation_pb2.GenerateRequest()
+    request.stopping.max_tokens = 4
+    request.response.return_output_logprobs = True
+    request.response.return_prompt_logprobs = True
+    request.response.output_candidates.top_n = generation.output_logprobs.max_top_n
+    request.response.prompt_candidates.top_n = generation.prompt_logprobs.max_top_n
+    request.guided.regex = "[ab]+"
+    mapper = RequestMapper(cache, default_end_id=2)
+
+    def map_request() -> engine_pb.request_pb2.Request:
+        return mapper.prepare_request(
+            handle=1,
+            prompt_token_ids=[1, 2, 3],
+            sampling_params=sampling_params_from_request(
+                request, allowed_guides=openengine_guides(llm)
+            ),
+        ).request
+
+    mapped = map_request()
+    assert (mapped.output.logprobs, mapped.output.prompt_logprobs) == (5, 2)
+    assert mapped.guided.regex == "[ab]+"
+    request.response.output_candidates.top_n += 1
+    with pytest.raises(ValueError, match="output.logprobs=6 exceeds engine max_top_k=5"):
+        map_request()
+    request.response.output_candidates.top_n -= 1
+    request.response.prompt_candidates.top_n += 1
+    with pytest.raises(ValueError, match="output.prompt_logprobs=3 exceeds engine max_top_k=2"):
+        map_request()
+    request.response.prompt_candidates.top_n -= 1
+    request.guided.json_schema = "{}"
+    with pytest.raises(ValueError, match="json_schema.*remote engine"):
+        map_request()
+    request.guided.choice.choices.extend(["a", "b"])
+    with pytest.raises(ValueError, match="choice.*OpenEngine adapter"):
+        map_request()
+
+    cache.update(pb.Capabilities(logprobs=pb.LogprobsCapabilities(max_top_k=0)))
+    generation = (await control.GetModelInfo(model_request, context)).generation
+    assert generation.output_logprobs.supported
+    assert generation.output_logprobs.HasField("max_top_n")
+    assert generation.output_logprobs.max_top_n == 0
+    assert not generation.prompt_logprobs.supported
+    assert not generation.guided_decoding.supported
+
+
+@pytest.mark.asyncio
 async def test_abort_leaves_cleanup_to_the_generate_stream():
     """The id must stay in the table until Generate's finally removes it.
 
@@ -401,6 +690,25 @@ async def test_abort_all_fails_the_rpc_when_any_abort_is_refused():
     assert good.aborted is True
     assert context.abort_code == grpc.StatusCode.INTERNAL
     assert "still running" in context.abort_details
+
+
+@pytest.mark.asyncio
+async def test_health_probe_is_not_applicable_to_text_only_input_models():
+    llm = _llm(_supports_token_ids_input=False)
+
+    def unexpected_generate(*args, **kwargs):
+        pytest.fail("a token-only probe must not reach a prompt-only model")
+
+    llm.generate_async = unexpected_generate
+    servicer = OpenEngineControlServicer(llm, MODEL, _inference(), kv_transfer_backend="")
+    response = await servicer.Health(
+        lifecycle_pb2.HealthRequest(include_inference_probe=True), FakeServicerContext()
+    )
+    probe = next(check for check in response.checks if check.name == "inference_probe")
+    assert probe.state == lifecycle_pb2.HEALTH_STATE_READY
+    assert "not applicable" in probe.message
+    assert "inference liveness was not tested" in probe.message
+    assert response.state == lifecycle_pb2.HEALTH_STATE_READY
 
 
 @pytest.mark.asyncio
@@ -498,10 +806,11 @@ async def test_health_reports_not_ready_for_a_crashed_engine_that_is_not_shut_do
 
 
 @pytest.mark.asyncio
-async def test_health_survives_a_raising_health_check():
+@pytest.mark.parametrize("error_type", [RuntimeError, TypeError, AttributeError])
+async def test_health_survives_a_raising_health_check(error_type):
     """A probe reports state; it must not turn an engine fault into an RPC error."""
     llm = _llm()
-    llm._check_health = lambda: (_ for _ in ()).throw(RuntimeError("engine gone"))
+    llm._check_health = lambda: (_ for _ in ()).throw(error_type("engine gone"))
     servicer = OpenEngineControlServicer(llm, MODEL, _inference(), kv_transfer_backend="")
 
     response = await servicer.Health(lifecycle_pb2.HealthRequest(), FakeServicerContext())
@@ -525,6 +834,15 @@ async def test_text_input_is_not_advertised_without_a_tokenizer():
 async def test_text_input_is_advertised_when_a_tokenizer_exists():
     info = await _servicer().GetModelInfo(model_pb2.GetModelInfoRequest(), FakeServicerContext())
     assert info.supports_text_input is True
+
+
+@pytest.mark.asyncio
+async def test_token_ids_are_not_advertised_when_the_processor_ignores_them():
+    info = await _servicer(_supports_token_ids_input=False).GetModelInfo(
+        model_pb2.GetModelInfoRequest(), FakeServicerContext()
+    )
+    assert info.supports_text_input is True
+    assert info.supports_token_ids_input is False
 
 
 @pytest.mark.asyncio
@@ -822,3 +1140,116 @@ async def test_subscribe_kv_events_is_unimplemented(enabled):
             kv_pb2.SubscribeKvEventsRequest(), context
         )
     assert context.abort_code == grpc.StatusCode.UNIMPLEMENTED
+
+
+@pytest.mark.threadleak(enabled=False)  # grpc.aio owns a process-wide polling thread.
+def test_openengine_discovery_and_generation_via_grpc_proxy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Exercise both OpenEngine servicers through a real remote LLM and one wire request."""
+    import asyncio
+    from collections.abc import Iterator
+    from concurrent.futures import ThreadPoolExecutor
+
+    from test_common.serve.fakes import make_fake_tokenizer
+    from transformers import LlamaConfig
+
+    from tensorrt_llm.contracts.engine.v1 import bindings as pb
+    from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec
+    from tensorrt_llm.llmapi import LLM
+    from tensorrt_llm.llmapi.engine_client.grpc_proxy import GenerationExecutorGrpcProxy
+
+    tokenizer = make_fake_tokenizer()
+    LlamaConfig(
+        architectures=["LlamaForCausalLM"],
+        vocab_size=len(tokenizer.tokenizer),
+        eos_token_id=tokenizer.eos_token_id,
+    ).save_pretrained(tmp_path)
+    caps = pb.capabilities_pb2.Capabilities()
+    caps.parallel.tp = 2
+    caps.model.max_seq_len = 127
+    caps.model.max_batch_size = 3
+    caps.sched.conversation_id = False
+    caps.guided.kinds.append(pb.capabilities_pb2.GUIDED_DECODING_KIND_REGEX)
+    submitted: list[pb.request_pb2.Request] = []
+
+    class MockEngine(grpc_stubs.ControlServiceServicer, grpc_stubs.SessionServiceServicer):
+        def Health(self, request: object, context: object) -> pb.control_pb2.HealthResponse:
+            return pb.control_pb2.HealthResponse(state=pb.control_pb2.HEALTH_STATE_SERVING)
+
+        def GetInfo(self, request: object, context: object) -> pb.control_pb2.GetInfoResponse:
+            return pb.control_pb2.GetInfoResponse(capabilities=caps)
+
+        def GetKvCapacity(
+            self, request: object, context: object
+        ) -> pb.control_pb2.KvCapacityResponse:
+            return pb.control_pb2.KvCapacityResponse(max_blocks=10, tokens_per_block=32)
+
+        def Stream(
+            self, request_iterator: Iterator[pb.session_pb2.ClientMessage], context: object
+        ) -> Iterator[pb.session_pb2.ServerMessage]:
+            session = pb.session_pb2.SessionAccepted(
+                version=next(request_iterator).open.version, session_id=1, capabilities=caps
+            )
+            yield pb.session_pb2.ServerMessage(accepted=session)
+            for message in request_iterator:
+                if not message.HasField("submit_batch"):
+                    continue
+                (request,) = message.submit_batch.requests
+                submitted.append(request)
+                row = wire_codec.FrameRow(
+                    handle=request.handle,
+                    tokens=tokenizer.encode("ok", add_special_tokens=False),
+                    finish=pb.common_pb2.FINISH_REASON_LENGTH,
+                    row_flags=(
+                        wire_codec.ROW_FLAG_FIRST_ROW
+                        | wire_codec.ROW_FLAG_SEQ_FINAL
+                        | wire_codec.ROW_FLAG_REQUEST_DONE
+                    ),
+                )
+                ack = pb.common_pb2.SubmitAck(batch_seq=1)
+                frame = wire_codec.encode_frame([row], frame_seq=1, acks=[ack])
+                yield pb.session_pb2.ServerMessage(frame=frame)
+
+    async def exercise(llm: LLM) -> None:
+        assert isinstance(llm._executor, GenerationExecutorGrpcProxy)
+        inference = OpenEngineInferenceServicer(llm, MODEL)
+        control = OpenEngineControlServicer(llm, MODEL, inference)
+        server_info = await control.GetServerInfo(
+            server_pb2.GetServerInfoRequest(), FakeServicerContext()
+        )
+        model_info = await control.GetModelInfo(
+            model_pb2.GetModelInfoRequest(model=MODEL), FakeServicerContext()
+        )
+        assert server_info.parallelism.tensor_parallel_size == caps.parallel.tp
+        assert server_info.capacity.max_running_requests == caps.model.max_batch_size
+        assert server_info.capacity.kv_block_size == 32
+        assert model_info.max_context_length == caps.model.max_seq_len
+        assert model_info.generation.guided_decoding.modes == [model_pb2.GUIDED_DECODING_MODE_REGEX]
+
+        request = generation_pb2.GenerateRequest(request_id="remote", model=MODEL, prompt="hi")
+        request.stopping.max_tokens = 1
+        request.guided.regex = "ok"
+        request.extra.update({"conversation_id": "chat"})
+        responses = [r async for r in inference.Generate(request, FakeServicerContext())]
+        assert [r.WhichOneof("event") for r in responses] == ["token", "finished"]
+        assert responses[0].token.text == "ok"
+        (wire_request,) = submitted
+        assert wire_request.guided.regex == request.guided.regex
+        assert not wire_request.sched.HasField("conversation_id")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        server = grpc.server(pool)
+        engine = MockEngine()
+        grpc_stubs.add_ControlServiceServicer_to_server(engine, server)
+        grpc_stubs.add_SessionServiceServicer_to_server(engine, server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", f"127.0.0.1:{port}")
+        monkeypatch.setenv("TLLM_ENGINE_READY_TIMEOUT", "5")
+        monkeypatch.setenv("TLLM_ENGINE_CONTROL_TIMEOUT", "5")
+        server.start()
+        try:
+            with LLM(model=str(tmp_path), tokenizer=tokenizer, guided_decoding_backend=None) as llm:
+                asyncio.run(asyncio.wait_for(exercise(llm), timeout=10))
+        finally:
+            server.stop(None).wait(timeout=5)

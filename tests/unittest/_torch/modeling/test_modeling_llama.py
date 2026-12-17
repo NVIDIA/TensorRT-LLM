@@ -6,6 +6,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
+import pytest
 import torch
 from _torch.helpers import create_mock_cuda_graph_runner
 from parameterized import parameterized
@@ -19,6 +20,7 @@ from tensorrt_llm._torch.attention.backends.utils import get_attention_backend
 from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.modeling_llama import LlamaForCausalLM
+from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheManagerV2, _update_kv_cache_draft_token_location)
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
@@ -30,6 +32,19 @@ from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
+
+
+@pytest.mark.cpu_only
+def test_llama4_accepts_attached_embeddings_without_encoder() -> None:
+    from _torch.pyexecutor.multimodal_utils import (bare_mm_model,
+                                                    validate_mm_request)
+
+    from tensorrt_llm._torch.models.modeling_llama import \
+        Llama4ForConditionalGeneration
+
+    model = bare_mm_model(Llama4ForConditionalGeneration)
+    validate_mm_request(model, {"multimodal_embedding": torch.ones(1, 2)})
+
 
 LLAMA_3_1_8B_CONFIG = {
     "architectures": ["LlamaForCausalLM"],
@@ -352,7 +367,7 @@ class TestLlama(unittest.TestCase):
                     "position_ids": position_ids,
                     "attn_metadata": attn_metadata,
                 }
-                key = (1, 0)
+                key = KeyType(batch_size=1, draft_len=0)
                 graph_runner.capture(key,
                                      lambda inputs: llama.forward(**inputs),
                                      inputs)
@@ -475,7 +490,7 @@ class TestLlama(unittest.TestCase):
             kv_cache_manager=kv_cache_manager,
             request_ids=request_ids,
             prompt_lens=prompt_lens,
-            num_heads_per_kv=num_heads_per_kv,
+            max_num_heads_per_kv=num_heads_per_kv,
         )
 
         position_ids = [torch.arange(0, input_ids.size(-1))]
@@ -549,7 +564,7 @@ class TestLlama(unittest.TestCase):
             use_spec_decoding=use_spec_decoding,
             is_spec_dec_tree=is_spec_dec_tree,
             is_spec_dec_dynamic_tree=is_spec_dec_dynamic_tree,
-            num_heads_per_kv=num_heads_per_kv,
+            max_num_heads_per_kv=num_heads_per_kv,
         )
         cache = kv_cache_manager.kv_cache_map[request.py_request_id]
         assert cache.resize(input_ids.size(-1) + gen_input_ids_0.size(-1))
@@ -675,7 +690,7 @@ class TestLlama(unittest.TestCase):
             use_spec_decoding=use_spec_decoding,
             is_spec_dec_tree=is_spec_dec_tree,
             is_spec_dec_dynamic_tree=False,
-            num_heads_per_kv=num_heads_per_kv,
+            max_num_heads_per_kv=num_heads_per_kv,
         )
 
         attn_metadata_ref.spec_decoding_position_offsets = None
