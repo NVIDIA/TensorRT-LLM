@@ -450,8 +450,8 @@ class DepMegaMoe(TrtllmCutedslMegaMoeNvfp4Impl):
         return True
 
     def m31_clear_deferred_topk_reduce(self) -> None:
-        """Drop the request and whatever the launch recorded for it, without reducing; for a forward that failed
-        before taking the plane."""
+        """Drop the request and whatever the launch recorded for it, without reducing; for a forward that failed under
+        stream capture, whose launch never ran."""
         self._pending_unreduced_slot = None
         self._dep_defer_rows = None
         self._dep_last_launch = None

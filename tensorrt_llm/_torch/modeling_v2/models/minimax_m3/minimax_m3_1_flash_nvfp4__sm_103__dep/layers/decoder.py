@@ -134,6 +134,21 @@ def _capture_rows_destination(
     return buf[:rows, i * hidden_size : (i + 1) * hidden_size], i
 
 
+def _drain_deferred_topk_reduce(backend) -> None:
+    """For a MoE forward that raised after `backend` agreed to defer its top-k reduce. When the routed launch already
+    left its plane, its reduce runs into a scratch output: that reduce waits for every peer's epoch arrival, which this
+    rank must see before it writes its next launch's inputs. The request is dropped either way. Under stream capture the
+    launch never ran, so the request is only dropped."""
+    if torch.cuda.is_current_stream_capturing():
+        backend.m31_clear_deferred_topk_reduce()
+        return
+    deferred = backend.m31_take_deferred_topk_reduce()
+    if deferred is not None:
+        rows, hidden = deferred.shape
+        scratch = torch.zeros((rows, hidden), dtype=torch.bfloat16, device=deferred.plane.device)
+        deferred.add_into(scratch, ENABLE_PDL)
+
+
 class DepGate(MiniMaxM3Gate):
     """`MiniMaxM3Gate` that takes its replicated BF16 operand from the pre-MoE norm when that norm wrote it for this
     input. The GEMM and its operand bytes are the same, so are the logits."""
@@ -193,9 +208,8 @@ class DepMoE(MiniMaxM3MoE):
                 disable_on_compile=True,
             )
         except BaseException:
-            # A failed forward leaves no deferred request behind for a later launch to find.
             if defer_backend is not None:
-                defer_backend.m31_clear_deferred_topk_reduce()
+                _drain_deferred_topk_reduce(defer_backend)
             raise
         deferred = (
             defer_backend.m31_take_deferred_topk_reduce() if defer_backend is not None else None

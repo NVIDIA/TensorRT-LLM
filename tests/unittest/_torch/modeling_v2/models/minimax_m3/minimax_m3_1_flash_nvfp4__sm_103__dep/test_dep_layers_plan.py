@@ -4,7 +4,8 @@
 tactic a decode-graph MXFP8 GEMM takes at each row count, where its producer releases it early, the shared expert's
 CTA cap beside MegaMoE and the SwiGLU epilogue's tile.
 Also the host-side dispatch the decode step takes per call: which MXFP8 hand-off offers a projection takes, where the
-pinned GEMMs give way to the stock dispatch, and when the staged router chain gives the step back to the stock gate."""
+pinned GEMMs give way to the stock dispatch, when the staged router chain gives the step back to the stock gate, and
+how a MoE forward that failed after deferring its top-k reduce leaves the MegaMoE backend."""
 
 from types import SimpleNamespace
 
@@ -18,6 +19,7 @@ try:
         handoff,
     )
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_103__dep.layers import (  # noqa: E501
+        decoder,
         plan,
         router_stage,
     )
@@ -253,3 +255,49 @@ def test_router_chain_gives_ineligible_steps_to_the_stock_gate(monkeypatch):
     assert _router_call([120, 160], max_num_tokens=128) == (None, [])
     monkeypatch.setattr(router_stage, "get_active_route_capture", lambda: object())
     assert _router_call([120, 100]) == (None, [])
+
+
+class _DeferredPlane:
+    shape = torch.Size((3, 16))
+    plane = torch.zeros(3, 8, 16, dtype=torch.bfloat16)
+
+    def __init__(self):
+        self.reduced_into = None
+
+    def add_into(self, shared, enable_pdl):
+        self.reduced_into = shared
+        return shared
+
+
+class _DeferringBackend:
+    def __init__(self, deferred):
+        self.deferred = deferred
+        self.calls = []
+
+    def m31_take_deferred_topk_reduce(self):
+        self.calls.append("take")
+        return self.deferred
+
+    def m31_clear_deferred_topk_reduce(self):
+        self.calls.append("clear")
+
+
+@pytest.mark.parametrize("launched", [True, False], ids=["plane-left", "no-plane"])
+def test_a_failed_moe_forward_runs_the_reduce_it_deferred(monkeypatch, launched):
+    # The reduce waits for every peer's epoch arrival, which the next launch's inputs must follow.
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    deferred = _DeferredPlane() if launched else None
+    backend = _DeferringBackend(deferred)
+    decoder._drain_deferred_topk_reduce(backend)
+    assert backend.calls == ["take"]
+    if launched:
+        scratch = deferred.reduced_into
+        assert tuple(scratch.shape) == (3, 16) and scratch.dtype == torch.bfloat16
+
+
+def test_a_failed_moe_forward_under_capture_only_drops_the_request(monkeypatch):
+    # A captured launch never ran, so there is no plane to reduce.
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    backend = _DeferringBackend(_DeferredPlane())
+    decoder._drain_deferred_topk_reduce(backend)
+    assert backend.calls == ["clear"]
