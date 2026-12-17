@@ -497,7 +497,7 @@ def _dynamic_shards(tmp_path: Path,
                     name: str,
                     entries: list,
                     durations: dict,
-                    gpu_count=None,
+                    max_splits=None,
                     stage_durations=None) -> list:
     """Shard names StageQuery sizes for one single-family stage."""
     (tmp_path / 'jenkins' / 'scripts').mkdir(parents=True)
@@ -512,8 +512,8 @@ def _dynamic_shards(tmp_path: Path,
                 'testDB': 'l0_sizing',
                 'splits': 1,  # hardcoded fallback; overridden by sizing
                 **({
-                    'gpuCount': gpu_count
-                } if gpu_count else {})
+                    'maxSplits': max_splits
+                } if max_splits else {})
             }]
         }))
     db_dir = tmp_path / 'tests' / 'integration' / 'test_lists' / 'test-db'
@@ -703,26 +703,34 @@ def test_dynamic_split_sizing_matches_blocks_on_cpu_arch(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "gpu_count,expected_shards",
+    "max_splits,expected_shards",
     [
-        (None, 10),  # no gpuCount (CPU / pod stage): only the global cap
-        (1, 10),  # 10 GPUs, within the 16-GPU ceiling
-        (4, 4),  # 16 GPUs
-        (8, 2),  # 16 GPUs
-        (16, 1),  # one shard already uses the whole ceiling
-        (32, 1),  # over the ceiling per shard: still one shard
+        (None, 10),  # no maxSplits: only the global fallback cap (16)
+        (16, 10),  # a 1-GPU family: within its cap
+        (4, 4),  # a 4-GPU family
+        (2, 2),  # an 8-GPU family
+        (1, 1),  # a family of 16 or more GPUs per shard
     ])
-def test_dynamic_split_sizing_caps_family_gpus(tmp_path, gpu_count,
-                                               expected_shards):
-    """A family's shards * gpuCount stays within 16 GPUs (min one shard)."""
+def test_dynamic_split_sizing_caps_family_shards(tmp_path, max_splits,
+                                                 expected_shards):
+    """A family never gets more shards than its own `maxSplits`."""
     # Ten 3600s tests would otherwise be ceil(36000 / 3600) = 10 shards.
     shards = _dynamic_shards(
         tmp_path,
         'Capped-PyTorch', ['unittest/test_big.py'],
         {f'unittest/test_big.py::test_{i}': 3600.0
          for i in range(10)},
-        gpu_count=gpu_count)
+        max_splits=max_splits)
     assert len(shards) == expected_shards
+
+
+def test_stage_configs_declare_max_splits():
+    """Every family declares a positive integer `maxSplits` of its own."""
+    with open(STAGE_CONFIG_JSON) as f:
+        configs = json.load(f)['configs']
+    for spec in configs:
+        max_splits = spec.get('maxSplits')
+        assert isinstance(max_splits, int) and max_splits >= 1, spec['name']
 
 
 @pytest.mark.parametrize("direction",
