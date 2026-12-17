@@ -16870,15 +16870,15 @@ class PyExecutor:
         # reset the request for a re-prefill. Terminating instead would pop
         # the request's response routing (its Ray result wait queue) and release
         # its multimodal inputs, neither of which a continuing request can lose.
-        for request in requests_to_recompute:
-            self._free_request_resources(request)
-            self._pause_recompute_request(request)
-
-        # free_resources() may register old-weight blocks for reuse. Clear the
-        # reuse tree after the recomputed requests have released their caches.
-        # Requests left untouched (disaggregated ctx-only / gen-only) may still
-        # register blocks when they finish later, see _is_disagg_transfer_bound.
-        self.reset_prefix_cache()
+        try:
+            for request in requests_to_recompute:
+                self._free_request_resources(request)
+                self._pause_recompute_request(request)
+        finally:
+            # Earlier releases can register old-weight blocks for reuse even
+            # if a later connector reset fails. Invalidate those blocks before
+            # the control action lets the scheduler resume.
+            self.reset_prefix_cache()
 
     def _handle_guided_decoder_errors(
             self, scheduled_batch: ScheduledRequests,
