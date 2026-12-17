@@ -2177,10 +2177,12 @@ class GenerationExecutorProxy(GenerationExecutor):
         False if it is still alive so the caller skips closing the ZMQ socket
         from another thread.
         """
-        thread = getattr(self, "dispatch_result_thread", None)
+        thread: Optional[ManagedThread] = getattr(self,
+                                                  "dispatch_result_thread",
+                                                  None)
         if thread is None or not thread.is_alive():
             return True
-        if thread is threading.current_thread():
+        if threading.current_thread() is thread:
             thread.stop()
             logger.warning(
                 "Result dispatcher cannot join itself during shutdown")
