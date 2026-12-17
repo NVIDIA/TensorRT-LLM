@@ -17,7 +17,7 @@
 import queue
 import threading
 from types import SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import Mock
 
 import msgpack
 import numpy as np
@@ -755,7 +755,7 @@ def test_receiver_sends_prompt_embeds_digest_only_for_generation_first(
         (None, None, True, None),
     ],
 )
-def test_sender_refuses_mismatched_prompt_embeds_before_writing(
+def test_sender_refuses_mismatched_publication_before_writing(
     bounce: bool,
     ownership: bool,
     request_data_first: bool,
@@ -769,22 +769,8 @@ def test_sender_refuses_mismatched_prompt_embeds_before_writing(
     sender = _sender(ownership=ownership)
     dealer = Mock()
     sender._dealers = {"tcp://gen:1234": dealer}
+    sender._build_kv_write_meta = Mock(return_value="write")
     sender._enqueue = Mock()
-    accepted_context_first = sender_style != DisaggScheduleStyle.GENERATION_FIRST and context_first
-    duplicates = []
-
-    def publish_duplicate() -> None:
-        # A conflicting duplicate of an accepted context_first publication,
-        # arriving before that publication's write is admitted or built.
-        if accepted_context_first and not duplicates:
-            duplicates.append(1)
-            sender._respond_with_kv(
-                b"gen", _digest_request_data(gen_digest, bounce=bounce, context_first=False)
-            )
-
-    admit = sender._begin_task_operation
-    sender._begin_task_operation = lambda task, rank: publish_duplicate() or admit(task, rank)
-    sender._build_kv_write_meta = Mock(side_effect=lambda *_: publish_duplicate() or "write")
     if request_data_first:
         sender._respond_with_kv(
             b"gen", _digest_request_data(gen_digest, bounce=bounce, context_first=context_first)
@@ -797,7 +783,9 @@ def test_sender_refuses_mismatched_prompt_embeds_before_writing(
             sender._respond_with_kv(
                 b"gen", _digest_request_data(gen_digest, bounce=bounce, context_first=context_first)
             )
-        sent = [message for _endpoint, message in _drain(sender._send_task_queues[0])]
+        queued = _drain(sender._send_task_queues[0])
+        assert all(endpoint == "tcp://gen:1234" for endpoint, _message in queued)
+        sent = [message for _endpoint, message in queued]
         # dispatch_task runs on the executor thread, so reports go through the
         # worker queue and never touch the listener's dealers.
         dealer.send.assert_not_called()
@@ -808,50 +796,18 @@ def test_sender_refuses_mismatched_prompt_embeds_before_writing(
             sender_style == DisaggScheduleStyle.GENERATION_FIRST and ctx_digest != gen_digest
         )
         if not schedule_mismatch and not digest_mismatch:
-            # The duplicate takes the existing duplicate handling: no refusal
-            # and no second result; without ownership it is written again.
-            assert duplicates == ([1] if accepted_context_first else [])
-            writes = 2 if accepted_context_first and not ownership else 1
-            assert sender._enqueue.call_args_list == [call("write")] * writes
+            sender._enqueue.assert_called_once_with("write")
             assert not sent
             assert not session.has_failed()
-            if accepted_context_first:
-                # Another rank's mismatched publication is still refused, with
-                # results its receive accepts.
-                other = transfer_mod.RecvReqInfo.from_bytes(
-                    _digest_request_data(gen_digest, bounce=bounce, context_first=False)[1]
+            if sender_style != DisaggScheduleStyle.GENERATION_FIRST:
+                # A matching context_first pair returns before taking any lock.
+                locks = sender._sessions_lock, session.lock
+                sender._sessions_lock = session.lock = object()
+                matching = transfer_mod.RecvReqInfo.from_bytes(
+                    _digest_request_data(gen_digest, bounce=bounce, context_first=True)[1]
                 )
-                other.instance_rank = 1
-                sender._respond_with_kv(
-                    b"gen",
-                    [
-                        transfer_mod.MessageType.REQUEST_DATA,
-                        other.to_bytes(),
-                        _KV_RESULT_REPORT_TOKEN,
-                    ],
-                )
-                refused = [message for _endpoint, message in _drain(sender._send_task_queues[0])]
-                assert refused == [
-                    transfer_mod._make_kv_result_msg(
-                        7,
-                        401,
-                        0,
-                        True,
-                        transfer_mod.AgentResult.NOT_SUBMITTED
-                        if bounce
-                        else transfer_mod.AgentResult.FAILED,
-                        kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
-                    ),
-                    transfer_mod._make_aux_result_msg(
-                        7,
-                        401,
-                        transfer_mod.AgentResult.FAILED,
-                        kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
-                    ),
-                ]
-                dealer.send.assert_not_called()
-                assert sender._enqueue.call_count == writes
-                assert session.has_failed()
+                assert not sender._refuse_mismatched_publication(session.kv_tasks[0], matching)
+                sender._sessions_lock, session.lock = locks
             return
         sender._enqueue.assert_not_called()
         assert sent == [
@@ -913,23 +869,39 @@ def test_sender_refuses_mismatched_prompt_embeds_before_writing(
             _digest_request_data(gen_digest, bounce=bounce, context_first=context_first)[1]
         )
         late.instance_rank = 1
+        late_token = b"report-token-456"
+        late_dealer = Mock()
+        sender._dealers["tcp://gen:1235"] = late_dealer
+        sender._registrar.get_peer_rank_info.side_effect = lambda name, rank: SimpleNamespace(
+            instance_name=name,
+            instance_rank=rank,
+            dp_rank=0,
+            self_endpoint=f"tcp://gen:{1234 + rank}",
+        )
 
         def publish_late() -> list[list[bytes]]:
-            calls = dealer.send.call_count
+            calls = late_dealer.send.call_count
             sender._respond_with_kv(
-                b"gen",
-                [transfer_mod.MessageType.REQUEST_DATA, late.to_bytes(), _KV_RESULT_REPORT_TOKEN],
+                b"gen", [transfer_mod.MessageType.REQUEST_DATA, late.to_bytes(), late_token]
             )
-            late_sent = [call.args[0] for call in dealer.send.call_args_list[calls:]]
-            # With ownership, listener reports share the worker's queue.
-            return late_sent + [
-                message for _endpoint, message in _drain(sender._send_task_queues[0])
-            ]
+            late_sent = [call.args[0] for call in late_dealer.send.call_args_list[calls:]]
+            queued = _drain(sender._send_task_queues[0])
+            assert all(endpoint == "tcp://gen:1235" for endpoint, _message in queued)
+            # With ownership, listener reports share the worker's queue; without
+            # it, they go straight to the receiver.
+            assert not (late_sent if ownership else queued)
+            return [message for _endpoint, message in queued] if ownership else late_sent
 
         # Another receiver rank publishing after the refusal gets the same
-        # terminal results, and its auxiliary failure only once.
-        assert publish_late() == sent
-        assert publish_late() == sent[:1]
+        # terminal results under its own token and endpoint, and its auxiliary
+        # failure only once.
+        late_results = [
+            [late_token if frame == _KV_RESULT_REPORT_TOKEN else frame for frame in message]
+            for message in sent
+        ]
+        assert publish_late() == late_results
+        assert publish_late() == late_results[:1]
+        assert dealer.send.call_count == reports
     finally:
         session._closed = True
         sender._sessions.clear()

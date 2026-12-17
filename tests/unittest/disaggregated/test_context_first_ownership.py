@@ -483,7 +483,8 @@ def test_context_first_rejection_cache_does_not_block_legacy_requests(
         assert rx.close()
 
 
-def test_context_first_inactive_peer_never_submits_source() -> None:
+@pytest.mark.parametrize("peer_context_first", [False, True])
+def test_context_first_inactive_peer_never_submits_source(peer_context_first: bool) -> None:
     """Peer scheduling metadata cannot bypass the local protected task's admission check."""
     worker = _worker()
     sender = worker._sender
@@ -505,12 +506,20 @@ def test_context_first_inactive_peer_never_submits_source() -> None:
         block_ids_per_layer_groups=[],
         unique_rid=401,
         slice_id=0,
-        context_first=True,
+        context_first=peer_context_first,
     )
 
-    with pytest.raises(ValueError, match="ownership-enabled peers"):
+    if peer_context_first:
+        with pytest.raises(ValueError, match="ownership-enabled peers"):
+            sender._dispatch_task_to_peer(task, info)
+    else:
+        # The schedule-style refusal comes before admission.
         sender._dispatch_task_to_peer(task, info)
-
+        assert tx.has_failed()
+        _, kv_message = sender._send_task_queues[0].get_nowait()
+        _, aux_message = sender._send_task_queues[0].get_nowait()
+        assert kv_message[0] == transfer_mod.MessageType.KV_AGENT_RESULT
+        assert aux_message[0] == transfer_mod.MessageType.AUX_AGENT_RESULT
     sender._build_kv_write_meta.assert_not_called()
     sender._enqueue.assert_not_called()
     assert task.resources_drained

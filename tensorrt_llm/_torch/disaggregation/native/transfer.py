@@ -3177,7 +3177,7 @@ class Sender(SenderBase):
         """Refuse a publication whose schedule style or prompt_embeds differ from the sender's.
 
         A context_first sender never writes the auxiliary first token a
-        generation_first receiver waits for, so that pairing is refused. A
+        generation_first receiver waits for, so the sender refuses that pairing. A
         generation_first sender refuses a peer whose prompt_embeds differ.
         Absent prompt_embeds on one side only is a mismatch. So a context_first
         publication, which carries no digest, cannot take KV derived from
@@ -3188,23 +3188,18 @@ class Sender(SenderBase):
             Whether ``info`` was refused, in which case nothing may be written to it.
         """
         sender_context_first = task._params.schedule_style != DisaggScheduleStyle.GENERATION_FIRST
-        schedule_mismatch = sender_context_first and not info.context_first
+        if sender_context_first and info.context_first:
+            # A matching context_first pair has no digests to compare.
+            return False
+        schedule_mismatch = sender_context_first
         with self._sessions_lock:
             session = self._get_session(task._unique_rid)
         if not isinstance(session, TxSession):
-            return False
-        if sender_context_first and not schedule_mismatch:
-            with session.lock:
-                session._accepted_peer_ranks.add(info.instance_rank)
             return False
         if not schedule_mismatch and info.prompt_embeds_digest == session._prompt_embeds_digest:
             return False
         include_aux: Optional[bool] = None
         with session.lock:
-            if schedule_mismatch and info.instance_rank in session._accepted_peer_ranks:
-                # A conflicting duplicate of an accepted publication is not this
-                # check's to refuse: it takes the existing duplicate handling.
-                return False
             first = info.instance_rank not in session._refused_peer_ranks
             if first:
                 session._refused_peer_ranks.add(info.instance_rank)
@@ -4034,8 +4029,6 @@ class TxSession(TxSessionBase):
         # serves each peer in order, so a peer outside this set has no write in
         # flight and every earlier write already reported its outcome.
         self._kv_writing_peer_ranks: set[int] = set()
-        # Peers whose publication passed the schedule check; their writes report for them.
-        self._accepted_peer_ranks: set[int] = set()
         # Bounce peers whose destination already has its terminal KV result from
         # this session. Admission refuses any later KV write to them.
         self._kv_settled_peer_ranks: set[int] = set()
@@ -4297,7 +4290,7 @@ class TxSession(TxSessionBase):
 
         A context_first sender writes no auxiliary result, so its claims never
         include one. The caller holds ``lock`` and passes the claim it made for
-        ``info``; None, an in-flight write reporting instead, is kept.
+        ``info``. The function keeps None, which means an in-flight write reports instead.
 
         Returns:
             Whether the failure report must carry an auxiliary failure.
