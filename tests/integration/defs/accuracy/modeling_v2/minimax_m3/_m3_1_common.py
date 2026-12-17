@@ -51,7 +51,6 @@ from tensorrt_llm.quantization import QuantAlgo
 from ....conftest import llm_models_root
 from ...accuracy_core import GSM8KInferenceX, LlmapiAccuracyTestHarness
 from .._env import scoped_env_overrides
-from .._hardware import require_multicast
 from ._common import check_chat_gsm8k_acceptance
 
 # The targets assert their own SM at construction: certification is per GPU architecture.
@@ -72,7 +71,6 @@ class _MiniMaxM31Target(LlmapiAccuracyTestHarness):
     DSPARK_PATH = f"{MODEL_PATH}/dspark"
     # The parallel layout the target routes on (and any backend it requires), as LLM arguments.
     DEPLOYMENT: Dict[str, Any] = dict(tensor_parallel_size=2, moe_expert_parallel_size=1)
-    REQUIRES_MULTICAST = False
     # Requests per rank; with DSpark each one is 1 + max_draft_len query rows in a decode step.
     MAX_BATCH_SIZE = 64
     # DSpark chat-GSM8K acceptance floors (rate = accepted / drafted, length = 1 + accepted per
@@ -83,8 +81,6 @@ class _MiniMaxM31Target(LlmapiAccuracyTestHarness):
 
     @contextmanager
     def _llm(self, dspark: bool) -> Iterator[LLM]:
-        if self.REQUIRES_MULTICAST:
-            require_multicast(self.DEPLOYMENT["tensor_parallel_size"])
         spec = (
             DSparkDecodingConfig(max_draft_len=7, speculative_model=self.DSPARK_PATH)
             if dspark

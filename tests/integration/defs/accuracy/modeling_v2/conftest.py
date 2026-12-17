@@ -4,37 +4,37 @@
 
 import pytest
 
-from tensorrt_llm._utils import CUASSERT, cudart, mpi_comm, mpi_disabled, mpi_world_size
 
+@pytest.fixture
+def require_multicast(request):
+    """Check the GPUs used by this test before starting model workers."""
+    from tensorrt_llm._utils import CUASSERT, cudart, mpi_comm, mpi_disabled, mpi_world_size
 
-def require_multicast(num_gpus: int) -> None:
-    """Check local devices before model startup. MPI ranks agree on failures and skips."""
+    # The parent conftest already checks device and world size. Limit the probe
+    # to the requested GPUs, which may span several nodes under MPI.
+    size = request.node.get_closest_marker("skip_less_device") or request.node.get_closest_marker(
+        "skip_less_mpi_world_size"
+    )
     comm = mpi_comm() if not mpi_disabled() and mpi_world_size() > 1 else None
     reason = None
     error = None
     try:
         (device_count,) = CUASSERT(cudart.cudaGetDeviceCount())
-        available = comm.Get_size() if comm is not None else device_count
-        if available < num_gpus:
-            resource = "MPI ranks" if comm is not None else "CUDA GPUs"
-            reason = f"Requires {num_gpus} {resource}; only {available} are visible"
-        elif device_count == 0:
+        num_gpus = min(size.args[0], device_count) if size else device_count
+        if not device_count:
             reason = "Requires a local CUDA GPU for NVLink multicast"
-        else:
-            # MPI tests can span nodes. Each rank checks the visible devices on its node.
-            for device in range(min(num_gpus, device_count)):
-                (supported,) = CUASSERT(
-                    cudart.cudaDeviceGetAttribute(
-                        cudart.cudaDeviceAttr.cudaDevAttrMulticastSupported, device
-                    )
+        for device in range(num_gpus):
+            (supported,) = CUASSERT(
+                cudart.cudaDeviceGetAttribute(
+                    cudart.cudaDeviceAttr.cudaDevAttrMulticastSupported, device
                 )
-                if not supported:
-                    reason = (
-                        "Requires NVLink multicast for the modeling_v2 communication kernels; "
-                        f"CUDA device {device} reports multicast support = 0. "
-                        "Switchless NVL4 systems do not support this capability; use an NVSwitch system."
-                    )
-                    break
+            )
+            if not supported:
+                reason = (
+                    f"CUDA device {device} does not support NVLink multicast. "
+                    "These kernels require an NVSwitch system and cannot run on switchless NVL4."
+                )
+                break
     except RuntimeError as exc:
         error = exc
 
