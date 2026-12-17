@@ -27,14 +27,20 @@ shared storage at the same offset once, at the largest of their sizes, and
 `assert_transfer_within_manifests` rejects a receiver rank whose RDMA record
 moves more than its manifest holds.
 
-Probe arguments: the remaining tests check how a row's probe becomes
+Probe arguments: the probe tests check how a row's probe becomes
 `mx_e2e_worker.py` arguments, including missing probe images, and that the
 worker rejects inconsistent probe arguments and sizes every role of an
 image-probe row alike.
+
+Donor snapshot: a row that loads only the first decoder layers of a sharded
+checkpoint links only the shards those layers need, and its snapshot is named
+by the identity of exactly the linked files. A checkpoint with a numbered layer
+stack outside `model.layers.` is rejected instead of losing that stack's shards.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 
@@ -43,6 +49,7 @@ import torch
 from torch import nn
 
 from tensorrt_llm._torch.weight_sharing import (
+    ArtifactIdentity,
     build_weight_manifest,
     manifest_file_name,
     write_weight_manifest,
@@ -54,14 +61,17 @@ from defs.model_express.mx_harness import (  # noqa: E402
     IMAGE_PROBE_FILES,
     MX_ROLES,
     ROLES,
+    SAFETENSORS_INDEX,
     MxE2ECase,
     MxRunLayout,
     archive_run_artifacts,
     assert_transfer_within_manifests,
     assert_weight_manifests,
+    build_canonical_snapshot,
     collect_available_manifests,
     collect_available_payloads,
     collect_weight_manifests,
+    first_layers_checkpoint_files,
     mx_transfer_upper_bound,
     probe_worker_args,
     report_timings,
@@ -171,6 +181,26 @@ def test_timing_report_and_archive_survive_a_failed_run(
     assert (destination / "receiver-transfer-logs" / "rank0.log").is_file()
 
 
+def test_archive_keeps_earlier_attempts_of_the_same_case(tmp_path: Path) -> None:
+    layout = _failed_run(tmp_path / "run")
+    root = tmp_path / "output" / "model_express"
+
+    first = archive_run_artifacts(tmp_path / "output", "llama-bf16-tp1", layout)
+    layout.log("receiver").write_text("second attempt\n", encoding="utf-8")
+    second = archive_run_artifacts(tmp_path / "output", "llama-bf16-tp1", layout)
+    third = archive_run_artifacts(tmp_path / "output", "llama-bf16-tp1", layout)
+
+    assert (first, second, third) == (
+        root / "llama-bf16-tp1",
+        root / "llama-bf16-tp1.attempt-2",
+        root / "llama-bf16-tp1.attempt-3",
+    )
+    assert (first / "receiver.log").read_text(encoding="utf-8") == (
+        "MX E2E worker exited with status 1\n"
+    )
+    assert (second / "receiver.log").read_text(encoding="utf-8") == "second attempt\n"
+
+
 def test_archive_is_skipped_without_an_output_dir(tmp_path: Path) -> None:
     layout = _failed_run(tmp_path / "run")
 
@@ -229,6 +259,155 @@ def test_mx_role_manifests_still_reject_a_preloaded_donor(tmp_path: Path) -> Non
 
     with pytest.raises(AssertionError, match="donor must load from disk"):
         assert_weight_manifests(_case(), manifests, roles=MX_ROLES)
+
+
+class _ExtraBufferModule(_TwoTensorModule):
+    """`_TwoTensorModule` with one more buffer."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer("extra", torch.ones(2))
+
+
+def _changed(name: str, delta: float = 1.0) -> nn.Module:
+    """A `_TwoTensorModule` whose first element of `name` is raised by `delta`."""
+    module = _TwoTensorModule()
+    with torch.no_grad():
+        getattr(module, name).view(-1)[0] += delta
+    return module
+
+
+def _write_role_manifests(manifest_dir: Path, final_modules: dict[str, nn.Module]) -> None:
+    """Write a TP=1 run whose roles' final manifests come from `final_modules`.
+
+    Roles not in `final_modules` use `_TwoTensorModule`, and both transfer
+    manifests do, so the transfer tier passes and the final tier decides.
+    """
+    _write_mx_manifests(manifest_dir)
+    contexts = {
+        "baseline": {"checkpoint_format": "HF", "weights_preloaded": False},
+        "donor": {"checkpoint_format": "MX", "weights_preloaded": False},
+        "receiver": {"checkpoint_format": "MX", "weights_preloaded": True},
+    }
+    for role, extra in contexts.items():
+        path = manifest_dir / manifest_file_name("final", role, 0)
+        path.unlink(missing_ok=True)
+        context = {"family": "final", "role": role, "rank": 0, "world_size": 1, **extra}
+        write_weight_manifest(
+            build_weight_manifest(final_modules.get(role, _TwoTensorModule()), context=context),
+            path,
+        )
+
+
+_PARAM_CAVEAT = (
+    " (receiver parameters are the donor's transferred bytes, so a bad donor load reads the same)"
+)
+
+
+@pytest.mark.parametrize(
+    ("final_modules", "expected_note"),
+    [
+        (
+            {"baseline": _changed("weight")},
+            "  weight: baseline differs from donor and receiver" + _PARAM_CAVEAT,
+        ),
+        ({"baseline": _changed("scale")}, "  scale: baseline differs from donor and receiver"),
+        ({"donor": _changed("scale")}, "  scale: donor differs from baseline and receiver"),
+        ({"receiver": _changed("scale")}, "  scale: receiver differs from baseline and donor"),
+        (
+            {"baseline": _changed("weight", 1.0), "donor": _changed("weight", 2.0)},
+            "  weight: no two roles agree",
+        ),
+        (
+            {"baseline": _ExtraBufferModule()},
+            "  extra: baseline differs from donor and receiver",
+        ),
+    ],
+    ids=[
+        "baseline-param",
+        "baseline-buffer",
+        "donor",
+        "receiver",
+        "no-two-agree",
+        "missing-tensor",
+    ],
+)
+def test_final_tier_failure_names_the_role_that_disagrees(
+    tmp_path: Path, final_modules: dict[str, nn.Module], expected_note: str
+) -> None:
+    _write_role_manifests(tmp_path, final_modules)
+    manifests = collect_weight_manifests(tmp_path, _case())
+
+    with pytest.raises(pytest.fail.Exception) as failure:
+        assert_weight_manifests(_case(), manifests)
+
+    message = str(failure.value)
+    reports, note = message.split("\n roles that disagree with the others on rank 0:\n")
+    assert note == expected_note
+    # Every differing pair is reported, not only the first one.
+    differing_pairs = {
+        line.split(": ", 1)[1]
+        for line in reports.splitlines()
+        if line.startswith("Weight manifests differ: ")
+    }
+    assert len(differing_pairs) == (3 if "no two roles agree" in expected_note else 2)
+
+
+def test_final_tier_failure_locates_a_changed_parameter_byte(tmp_path: Path) -> None:
+    baseline = _TwoTensorModule()
+    with torch.no_grad():
+        # Element 6 is 7.0 (0x40E00000) in the baseline and 6.0 (0x40C00000) elsewhere:
+        # its byte 2, byte 26 of the tensor, reads 0xE0 against 0xC0.
+        baseline.weight[1, 2] = 7.0
+    _write_role_manifests(tmp_path, {"baseline": baseline})
+    manifests = collect_weight_manifests(tmp_path, _case())
+
+    with pytest.raises(pytest.fail.Exception) as failure:
+        assert_weight_manifests(_case(), manifests)
+
+    assert (
+        "1 of 1 1 MiB chunks differ (bytes 0-32); consistent with a single change of -32 at byte 26"
+    ) in str(failure.value)
+
+
+class _ScalarBuffersModule(nn.Module):
+    """`count` one-element buffers, `b00`, `b01`, ..., that all hold `value`."""
+
+    def __init__(self, count: int, value: float) -> None:
+        super().__init__()
+        for index in range(count):
+            self.register_buffer(f"b{index:02d}", torch.full((1,), value))
+
+
+def test_final_tier_note_lists_at_most_twenty_tensors(tmp_path: Path) -> None:
+    _write_role_manifests(
+        tmp_path,
+        {
+            "baseline": _ScalarBuffersModule(22, 1.0),
+            "donor": _ScalarBuffersModule(22, 0.0),
+            "receiver": _ScalarBuffersModule(22, 0.0),
+        },
+    )
+    manifests = collect_weight_manifests(tmp_path, _case())
+
+    with pytest.raises(pytest.fail.Exception) as failure:
+        assert_weight_manifests(_case(), manifests)
+
+    note = str(failure.value).split("\n roles that disagree with the others on rank 0:\n")[1]
+    assert note.splitlines() == [
+        *(f"  b{index:02d}: baseline differs from donor and receiver" for index in range(20)),
+        "  ... and 2 more",
+    ]
+
+
+def test_exempt_tensors_neither_fail_the_final_tier_nor_appear_in_the_note(
+    tmp_path: Path,
+) -> None:
+    _write_role_manifests(tmp_path, {"baseline": _changed("weight")})
+    manifests = collect_weight_manifests(tmp_path, _case())
+    case = dataclasses.replace(_case(), final_manifest_exempt_patterns=("weight",))
+
+    assert_weight_manifests(case, manifests)
 
 
 def test_manifest_roles_must_include_both_mx_roles(tmp_path: Path) -> None:
@@ -416,3 +595,142 @@ def test_worker_image_probe_sizes_every_role_alike() -> None:
         assert role_kwargs["max_batch_size"] == 2 * len(mx_e2e_worker._IMAGE_PROBE_QUESTIONS)
         for key in ("max_batch_size", "max_num_tokens", "max_seq_len"):
             assert role_kwargs[key] == kwargs["baseline"][key]
+
+
+# A three-layer checkpoint in four shards: layer 0 shares a shard with the
+# embedding, layer 1 has its own shard, layer 2 shares one with the final norm
+# and LM head, and the MTP layer 3 has its own.
+_SHARDED_WEIGHT_MAP = {
+    "model.embed_tokens.weight": "model-00001-of-00004.safetensors",
+    "model.layers.0.self_attn.o_proj.weight": "model-00001-of-00004.safetensors",
+    "model.layers.1.self_attn.o_proj.weight": "model-00002-of-00004.safetensors",
+    "model.layers.1.mlp.gate.weight": "model-00002-of-00004.safetensors",
+    "model.layers.2.self_attn.o_proj.weight": "model-00003-of-00004.safetensors",
+    "model.norm.weight": "model-00003-of-00004.safetensors",
+    "lm_head.weight": "model-00003-of-00004.safetensors",
+    "model.layers.3.eh_proj.weight": "model-00004-of-00004.safetensors",
+}
+
+
+def _sharded_checkpoint(root: Path) -> Path:
+    root.mkdir()
+    (root / "config.json").write_text(json.dumps({"num_hidden_layers": 3}), encoding="utf-8")
+    (root / SAFETENSORS_INDEX).write_text(
+        json.dumps({"metadata": {"total_size": 8}, "weight_map": _SHARDED_WEIGHT_MAP}),
+        encoding="utf-8",
+    )
+    for shard in sorted(set(_SHARDED_WEIGHT_MAP.values())):
+        (root / shard).write_bytes(shard.encode())
+    return root
+
+
+def _snapshot_files(snapshot: Path) -> set[str]:
+    return {path.relative_to(snapshot).as_posix() for path in snapshot.rglob("*")}
+
+
+def test_first_layers_keep_only_the_shards_those_layers_need(tmp_path: Path) -> None:
+    model_path = _sharded_checkpoint(tmp_path / "model")
+    files = tuple(sorted(model_path.iterdir()))
+
+    kept_files, index = first_layers_checkpoint_files(model_path, files, num_hidden_layers=1)
+
+    # Layer 0 and the embedding share shard 1; shard 3 holds the norm and LM
+    # head beside layer 2, which the load ignores.
+    assert {path.name for path in kept_files} == {
+        "config.json",
+        "model-00001-of-00004.safetensors",
+        "model-00003-of-00004.safetensors",
+    }
+    restricted = json.loads(index)
+    assert restricted["metadata"] == {"total_size": 8}
+    assert restricted["weight_map"] == {
+        name: shard
+        for name, shard in _SHARDED_WEIGHT_MAP.items()
+        if shard in ("model-00001-of-00004.safetensors", "model-00003-of-00004.safetensors")
+    }
+
+
+def test_first_layers_reject_a_layer_stack_outside_the_decoder(tmp_path: Path) -> None:
+    model_path = _sharded_checkpoint(tmp_path / "model")
+    index_path = model_path / SAFETENSORS_INDEX
+    index = json.loads(index_path.read_text(encoding="utf-8"))
+    # A vision encoder layer that the load needs, in shard 2 beside decoder
+    # layer 1; a one-layer selection by layer number would leave shard 2 out.
+    index["weight_map"]["vision_tower.encoder.layers.20.mlp.fc1.weight"] = (
+        "model-00002-of-00004.safetensors"
+    )
+    index_path.write_text(json.dumps(index), encoding="utf-8")
+
+    with pytest.raises(ValueError, match=r"'vision_tower\.encoder\.layers\.20\.mlp\.fc1\.weight'"):
+        first_layers_checkpoint_files(
+            model_path, tuple(sorted(model_path.iterdir())), num_hidden_layers=1
+        )
+
+
+def test_snapshot_of_the_first_layers_holds_and_hashes_only_their_shards(tmp_path: Path) -> None:
+    model_path = _sharded_checkpoint(tmp_path / "model")
+    case = MxE2ECase(
+        model_env="TRTLLM_MX_UNIT_MODEL",
+        default_model_subdir="tiny",
+        repository_cache_prefix="models--trtllm-mx-unit--first-layers-tp1",
+        tp_size=1,
+        model_kwargs={"num_hidden_layers": 2},
+    )
+
+    snapshot = build_canonical_snapshot(case, model_path, tmp_path / "run")
+
+    assert _snapshot_files(snapshot) == {
+        "config.json",
+        SAFETENSORS_INDEX,
+        "model-00001-of-00004.safetensors",
+        "model-00002-of-00004.safetensors",
+        "model-00003-of-00004.safetensors",
+    }
+    assert set(json.loads((snapshot / SAFETENSORS_INDEX).read_text())["weight_map"]) == {
+        name for name in _SHARDED_WEIGHT_MAP if not name.startswith("model.layers.3.")
+    }
+    # The snapshot is named by the identity of exactly its files.
+    expected_identity = ArtifactIdentity.from_checkpoint(_copy_of(snapshot, tmp_path / "copy"))
+    assert snapshot.name == expected_identity.digest
+    assert not list((tmp_path / "run" / "donor-hf-cache").glob("staging-*"))
+
+
+def test_snapshot_of_a_full_row_links_every_checkpoint_file(tmp_path: Path) -> None:
+    model_path = _sharded_checkpoint(tmp_path / "model")
+
+    snapshot = build_canonical_snapshot(_case(), model_path, tmp_path / "run")
+
+    assert _snapshot_files(snapshot) == {path.name for path in model_path.iterdir()}
+    assert all((snapshot / path.name).is_symlink() for path in model_path.iterdir())
+    assert snapshot.name == ArtifactIdentity.from_checkpoint(model_path).digest
+
+
+def test_snapshot_of_a_full_row_keeps_a_hub_revision_identity(tmp_path: Path) -> None:
+    revision = "0123456789abcdef0123456789abcdef01234567"
+    snapshots = tmp_path / "models--org--tiny" / "snapshots"
+    snapshots.mkdir(parents=True)
+    model_path = _sharded_checkpoint(snapshots / revision)
+
+    snapshot = build_canonical_snapshot(_case(), model_path, tmp_path / "run")
+
+    # The hub snapshot's revision names it, not a hash of its linked files.
+    assert snapshot.name == ArtifactIdentity.from_checkpoint(model_path).digest
+
+
+def test_snapshot_of_a_full_row_rejects_a_nested_symlinked_directory(tmp_path: Path) -> None:
+    model_path = _sharded_checkpoint(tmp_path / "model")
+    tokenizer = tmp_path / "tokenizer"
+    tokenizer.mkdir()
+    (tokenizer / "tokenizer.json").write_text("{}", encoding="utf-8")
+    (model_path / "tokenizer").symlink_to(tokenizer, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="nested symlinked directories"):
+        build_canonical_snapshot(_case(), model_path, tmp_path / "run")
+
+
+def _copy_of(snapshot: Path, destination: Path) -> Path:
+    """Copy a snapshot's files, following its symlinks, into a plain directory."""
+    destination.mkdir()
+    for path in snapshot.iterdir():
+        (destination / path.name).write_bytes(path.read_bytes())
+    return destination

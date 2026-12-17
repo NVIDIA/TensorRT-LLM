@@ -349,8 +349,13 @@ class WeightBuffer:
 
             return buffer
 
-        except Exception:
-            buffer.release()
+        except BaseException:
+            try:
+                buffer.release()
+            except BaseException as release_error:  # noqa: BLE001 - cleanup must never mask the original
+                logger.warning(
+                    f"[WeightBuffer] Failed to release resources during rollback: {release_error}"
+                )
             raise
 
     @staticmethod
@@ -443,6 +448,9 @@ class WeightBuffer:
             mappings=[],
             va_regions=[],
         )
+        # Register before mapping any weight so release() tears down earlier
+        # weights in this layer if a later weight fails.
+        self._layer_states[layer_idx] = layer_state
 
         # Track page pool offsets within the slot — each weight name allocates
         # its own pages sequentially within the slot.
@@ -514,7 +522,7 @@ class WeightBuffer:
                     device_id=self._device_id,
                 )
 
-            except Exception:
+            except BaseException:
                 # Best-effort cleanup on error
                 for va, size in all_mappings:
                     try:
@@ -537,8 +545,6 @@ class WeightBuffer:
             layer_state.tensors[name] = full_tensor
             remote_slices = self._compute_remote_slices(full_tensor, layout, spec.num_experts)
             layer_state.remote_slices[name] = remote_slices
-
-        self._layer_states[layer_idx] = layer_state
 
     def _create_tensor_view(
         self,
@@ -714,6 +720,11 @@ class WeightBuffer:
     def num_slots(self) -> int:
         """Number of remote prefetch slots."""
         return self._num_slots
+
+    @property
+    def page_pool(self) -> Optional[PagePool]:
+        """The prefetch page pool; None before it is created and after :meth:`release`."""
+        return self._page_pool
 
     def buffer_index_for_layer(self, layer_idx: int) -> int:
         """Prefetch slot of a MoE layer: its MoE order modulo ``num_slots``.

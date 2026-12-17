@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import dataclasses
+import errno
 import json
 import os
 import signal
@@ -19,12 +20,7 @@ import pytest
 import yaml
 
 from agent_flow.workflows.trtllm_modeling_v2.infra.compute import executor as priority
-from agent_flow.workflows.trtllm_modeling_v2.infra.compute import (
-    placement,
-    rebuild,
-    sessions,
-    spoolctl,
-)
+from agent_flow.workflows.trtllm_modeling_v2.infra.compute import placement, sessions, spoolctl
 from agent_flow.workflows.trtllm_modeling_v2.infra.compute import (
     scheduler as _spool_scheduler_scheduler,
 )
@@ -482,6 +478,42 @@ def test_an_ending_session_is_handed_over_to_the_next_session_on_its_spool(tmp_p
     )
 
 
+def test_a_successor_that_stops_heart_beating_is_dropped_and_jobs_start_again(
+    _spool_scheduler_spool, _spool_scheduler_clock, monkeypatch
+):
+    """The successor's allocation was cancelled a minute after its watcher started."""
+    spool, clock = _spool_scheduler_spool, _spool_scheduler_clock
+    old = _spool_scheduler_make(
+        spool,
+        clock,
+        watcher_id="old",
+        devices=("0",),
+        ends_at=clock.now + 6 * _spool_sessions_HOUR,
+        handover_lead_s=_spool_sessions_HOUR,
+    )
+    old.device_memory_mib = lambda: {"0": 0}
+    _spool_scheduler_make(
+        spool, clock, watcher_id="new", ends_at=clock.now + 20 * _spool_sessions_HOUR
+    ).heartbeat()
+    _spool_scheduler_submit(spool, "next", header="gpus=1 wall=30m")
+    old.tick()
+    assert old.pending_reasons["next"] == "this session is handing over to new"
+
+    clock.advance(_spool_scheduler_scheduler.WATCHER_STALE_S + 1)
+
+    def full(line: str) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    # Even when the status line cannot be written, the gone successor is forgotten.
+    monkeypatch.setattr(old, "_append_status", full)
+    with pytest.raises(OSError):
+        old.tick()
+    monkeypatch.undo()
+    assert old.handover == {}, "a successor that is gone is no reason to exit"
+    _spool_scheduler_pump(old, lambda: _spool_scheduler_rc(spool, "next") is not None)
+    assert _spool_scheduler_rc(spool, "next") == 0
+
+
 def test_monitor_cli_tells_a_busy_orchestrator_from_one_that_has_exited(
     tmp_path, monkeypatch, capsys
 ):
@@ -937,29 +969,6 @@ def test_gate_jobs_reach_any_sessions_but_not_work_ones():
     assert executor.pool == [Path("/s/main"), Path("/s/shared"), Path("/s/gates")]
 
 
-def test_a_fresh_inode_leaves_a_mapped_library_untouched(tmp_path):
-    lib = tmp_path / "libs" / "libth_common.so"
-    lib.parent.mkdir()
-    lib.write_bytes(b"old-library-bytes")
-    os.chmod(lib, 0o755)
-    held = lib.open("rb")  # a running process's mapping
-    before = os.stat(lib).st_ino
-    try:
-        refreshed = rebuild.refresh_inodes(tmp_path)
-        assert refreshed == [lib]
-        assert os.stat(lib).st_ino != before
-        assert lib.read_bytes() == b"old-library-bytes"
-        assert os.stat(lib).st_mode & 0o777 == 0o755
-        # The build then rewrites the file in place -- the new inode, not the held one.
-        with lib.open("r+b") as handle:
-            handle.write(b"NEW")
-        held.seek(0)
-        assert held.read() == b"old-library-bytes"
-    finally:
-        held.close()
-    assert not list(lib.parent.glob(".*.tmp"))
-
-
 class _Stage(CheckRunner):
     def __init__(self):
         self.task_data = {"features": ["mtp"], "parallel": "tp1"}
@@ -973,10 +982,10 @@ class _Stage(CheckRunner):
 def test_the_first_units_inner_checks_go_ahead_of_every_other():
     stage = _Stage()
     for check in (
-        c.Check("core", "boot", "tp1", c.TIER_INNER),
-        c.Check("core", "serve", "tp1", c.TIER_DELIVERY),
-        c.Check("mtp", "boot", "tp1", c.TIER_INNER),
-        c.Check("mtp", "acceptance", "tp1", c.TIER_PROOF),
+        c.Check("core", "boot", "tp1", c.STAGE_LANDING),
+        c.Check("core", "serve", "tp1", c.STAGE_DELIVERY),
+        c.Check("mtp", "boot", "tp1", c.STAGE_LANDING),
+        c.Check("mtp", "acceptance", "tp1", c.STAGE_LANDING),
     ):
         stage._prioritized_check(check, None)
     assert stage.seen == [

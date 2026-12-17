@@ -47,13 +47,15 @@ from tensorrt_llm._torch.models.checkpoints.base_weight_loader import \
 from tensorrt_llm._utils import get_sm_version, is_sm_100f, is_sm_120f
 from tensorrt_llm.bindings.internal.thop import BufferKind
 from tensorrt_llm.functional import PositionEmbeddingType
+from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
-from tensorrt_llm.quantization.mode import QuantAlgo
+from tensorrt_llm.quantization.mode import QuantAlgo, QuantMode
 
 from ..attention.attention import (maybe_allgather_for_helix_cp,
                                    maybe_slice_for_helix_cp)
 from ..attention.backends import AttentionMetadata
+from ..attention.backends.fmha.registry import FmhaCls
 from ..attention.backends.interface import PositionalEmbeddingParams, RopeParams
 from ..attention.mla import MLA
 from ..distributed import (AllReduce, AllReduceFusionOp, AllReduceParams,
@@ -160,6 +162,72 @@ def _static_nvfp4_input_scale(linear):
     if is_static_nvfp4_input_eligible(linear):
         return linear.input_scale
     return None
+
+
+_MLA_LATENT_SCALE_ENV = "TRTLLM_MLA_LATENT_SCALE"
+_MLA_LATENT_SCALE_DEFAULT = "auto"
+
+
+def _mla_latent_scales(weights, quant_mode: QuantMode, uses_dsa: bool,
+                       dequantizes_kv_b_proj: bool) -> Dict[str, float]:
+    """Per attention module, a power of two for its NoPE latent.
+
+    ``kv_a_layernorm.weight`` sets the magnitude of the latent that the KV
+    cache stores. Checkpoints may train it far below one in some layers, where
+    an E4M3 value or NVFP4 block scale has no precision left. Multiplying that
+    weight by a power of two and ``kv_b_proj`` by its inverse leaves the model
+    output unchanged and moves the latent into the range a quantized KV cache
+    resolves.
+
+    DeepSeek sparse attention (DSA) hands the cached NVFP4 latent to its
+    attention kernels as E4M3 values, which is where a small latent loses
+    precision. Dense MLA multiplies the NVFP4 latent as block-scaled operands,
+    which a power-of-two scale leaves unchanged.
+
+    ``TRTLLM_MLA_LATENT_SCALE`` selects which KV caches are scaled and to
+    which RMS: ``auto`` (default) brings the latent of an NVFP4 KV cache of a
+    DSA model to 1.0, a number brings the latent of any quantized KV cache to
+    that RMS, and ``off`` scales nothing.
+
+    Only a floating-point ``kv_b_proj`` absorbs the inverse factor exactly.
+    A module is scaled when its checkpoint projection is floating point or
+    when the loader dequantizes it (``dequantizes_kv_b_proj``); a projection
+    that stays quantized in the model leaves its module alone.
+    """
+    mode = os.environ.get(_MLA_LATENT_SCALE_ENV, _MLA_LATENT_SCALE_DEFAULT)
+    if mode == "off":
+        return {}
+    if mode == "auto":
+        target = 1.0
+        scaled = uses_dsa and quant_mode.has_fp4_kv_cache()
+    else:
+        try:
+            target = float(mode)
+        except ValueError:
+            target = math.nan
+        if not (target > 0 and math.isfinite(target)):
+            raise ValueError(
+                f"{_MLA_LATENT_SCALE_ENV} must be 'auto', 'off' or a positive "
+                f"number, got {mode!r}")
+        scaled = quant_mode.has_kv_cache_quant()
+    if not scaled:
+        return {}
+    suffix = ".kv_a_layernorm.weight"
+    float_dtypes = (torch.bfloat16, torch.float16, torch.float32)
+    scales = {}
+    for key in list(weights.keys()):
+        if not key.endswith(suffix):
+            continue
+        module_name = key[:-len(suffix)]
+        projection = weights.get(f"{module_name}.kv_b_proj.weight")
+        if projection is None:
+            continue
+        if projection.dtype not in float_dtypes and not dequantizes_kv_b_proj:
+            continue
+        rms = weights[key][:].float().pow(2).mean().sqrt().item()
+        if rms > 0:
+            scales[module_name] = 2.0**round(math.log2(target / rms))
+    return scales
 
 
 class DeepseekV3WeightLoader:
@@ -371,6 +439,18 @@ class DeepseekV3WeightLoader:
             return model_nextn > (ckpt_num_nextn_predict_layers or 0) > 0
 
         has_shared_mtp_weights = detect_shared_mtp_weights()
+        sparse_attention_config = self.model_config.sparse_attention_config
+        latent_scales = _mla_latent_scales(
+            weights,
+            self.model_config.quant_config.layer_quant_mode,
+            uses_dsa=getattr(sparse_attention_config, "algorithm",
+                             None) == "dsa",
+            dequantizes_kv_b_proj=self.model_config.quant_config.
+            is_module_excluded_from_quantization("kv_b_proj"))
+        if any(scale != 1.0 for scale in latent_scales.values()):
+            logger.info("MLA latent scales: " + ", ".join(
+                f"{name}:{scale:g}"
+                for name, scale in latent_scales.items() if scale != 1.0))
 
         for name, module in tqdm(all_named_modules.items(),
                                  desc="Loading weights"):
@@ -402,6 +482,10 @@ class DeepseekV3WeightLoader:
                     else:
                         kv_b_proj, k_b_proj_trans = load_kv_b_proj_and_k_b_proj_trans(
                             name, is_scale=False)
+                    latent_scale = latent_scales.get('.'.join(names[:-1]), 1.0)
+                    if latent_scale != 1.0:
+                        kv_b_proj = kv_b_proj / latent_scale
+                        k_b_proj_trans = k_b_proj_trans / latent_scale
                     module.weight.data.copy_(
                         kv_b_proj.reshape(module.weight.shape))
 
@@ -462,6 +546,7 @@ class DeepseekV3WeightLoader:
                     if not is_lite and nvfp4_fused_a:
                         nvfp4_fused_a = weights[
                             f"{'.'.join(names[:-1])}.q_a_proj.weight"].dtype == fp4_utils.float4_e2m1x2
+                    q_a_proj = q_a_proj_scale = q_a_proj_scale_2 = None
                     if nvfp4_fused_a:
                         ########### input_scale
                         kv_a_proj_with_mqa_input_scale = weights[
@@ -628,6 +713,12 @@ class DeepseekV3WeightLoader:
                     continue
                 else:
                     module_weights = filter_weights(name, weights)
+                    if names[-1] == "kv_a_layernorm":
+                        latent_scale = latent_scales.get(
+                            '.'.join(names[:-1]), 1.0)
+                        if latent_scale != 1.0:
+                            module_weights["weight"] = module_weights[
+                                "weight"][:] * latent_scale
                     if hasattr(module, 'load_weights'):
                         module.load_weights(weights=[module_weights])
                     else:
@@ -639,6 +730,11 @@ class DeepseekV3WeightLoader:
 
 
 class DeepseekV3MTPHead(nn.Module):
+    # forward(x, lm_head, attn_metadata, True) is just this rank's vocab shard
+    # of lm_head(x) outside attention DP, so a fused LM-head kernel may take x
+    # instead (bf16_draft_head.is_plain_mtp_shared_head). A subclass whose
+    # forward normalizes or transforms x sets it to False.
+    plain_lm_head_projection = True
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig]):
         super().__init__()
@@ -821,6 +917,7 @@ class DeepseekV32Attention(MLA):
                                        torch.cuda.Stream]] = None,
         mapping_with_cp: Optional[Mapping] = None,
         reduce_output: bool = True,
+        fmha_libs: list[str | FmhaCls] | None = None,
     ):
         config = model_config.pretrained_config
         predicted_tokens_per_seq = model_config.spec_config.tokens_per_gen_step if model_config.spec_config is not None else 1
@@ -847,7 +944,8 @@ class DeepseekV32Attention(MLA):
                          aux_stream_dict=aux_stream_dict,
                          mapping_with_cp=mapping_with_cp,
                          reduce_output=reduce_output,
-                         enable_locality_domain_bf16_linear=True)
+                         enable_locality_domain_bf16_linear=True,
+                         fmha_libs=fmha_libs)
 
         self.kv_a_proj_with_mqa = DeepseekV3Linear(
             config.hidden_size,
@@ -1979,6 +2077,8 @@ class DeepseekV3Model(DecoderModel):
 @register_auto_model("DeepseekV3ForCausalLM")
 class DeepseekV3ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV3Model,
                                                         PretrainedConfig]):
+
+    supports_prompt_embeds = True
 
     @classmethod
     def get_preferred_kv_cache_manager_version(cls,

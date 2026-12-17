@@ -22,6 +22,7 @@ from transformers import (
     Phi3Config,
     PretrainedConfig,
     Qwen2Config,
+    Qwen3_5MoeTextConfig,
     Qwen3Config,
     Qwen3MoeConfig,
 )
@@ -62,6 +63,9 @@ from tensorrt_llm._torch.modules import linear as linear_mod
 from tensorrt_llm._torch.modules.linear import Linear, WeightMode
 from tensorrt_llm._torch.moe.fused_moe.configurable_moe import ConfigurableMoE
 from tensorrt_llm._torch.moe.fused_moe.cutlass import TrtllmCutlassUnquantizedImpl
+from tensorrt_llm._torch.moe.fused_moe.cutlass.fp8_block_scales_hopper import (
+    DeepgemmCudaHopperFp8BlockScalesImpl,
+)
 from tensorrt_llm._torch.moe.fused_moe.impl_contract import MoEEnvironment
 from tensorrt_llm._torch.moe.fused_moe.impl_environment import MoEDep, override_moe_environment
 from tensorrt_llm._torch.moe.fused_moe.interface import MoEWeightLoadingMode
@@ -757,12 +761,50 @@ def _qwen3_30b_a3b_expert_config() -> Qwen3MoeConfig:
     )
 
 
+_QWEN3_5_MOE_PROFILE_ID = "qwen3_5-moe-for-conditional-generation-bf16-cutlass-complete-v1"
+
+
+def _qwen3_5_35b_a3b_expert_config() -> PretrainedConfig:
+    # The Qwen3.5-35B-A3B language-model expert shapes: 256 experts, top-8,
+    # MoE and shared-expert intermediate size 512.
+    return Qwen3_5MoeTextConfig(
+        hidden_size=2048,
+        moe_intermediate_size=512,
+        shared_expert_intermediate_size=512,
+        num_experts=256,
+        num_experts_per_tok=8,
+        torch_dtype=torch.bfloat16,
+    )
+
+
+_GLM5_PROFILE_ID = "glm-moe-dsa-for-causal-lm-fp8-block-sm90-cutlass-target-v1"
+
+
+def _glm5_fp8_expert_config() -> PretrainedConfig:
+    # The GLM-5-FP8 expert shapes: 256 routed experts, top-8, MoE intermediate size 2048.
+    return PretrainedConfig(
+        architectures=["GlmMoeDsaForCausalLM"],
+        model_type="glm_moe_dsa",
+        hidden_size=6144,
+        intermediate_size=12288,
+        moe_intermediate_size=2048,
+        n_routed_experts=256,
+        n_shared_experts=1,
+        num_experts_per_tok=8,
+        num_hidden_layers=78,
+        first_k_dense_replace=3,
+        torch_dtype=torch.bfloat16,
+    )
+
+
 # The language-model config, at its canary's expert shapes, that each qualified
 # MoE profile resolves its pinned MoE backend literal with. Every MoE profile
 # needs an entry.
 _MOE_PROFILE_CANARY_CONFIGS: dict[str, Callable[[], PretrainedConfig]] = {
     _QWEN3_MOE_PROFILE_ID: _qwen3_30b_a3b_expert_config,
     _DEEPSEEK_V3_PROFILE_ID: _deepseek_v3_lite_expert_config,
+    _QWEN3_5_MOE_PROFILE_ID: _qwen3_5_35b_a3b_expert_config,
+    _GLM5_PROFILE_ID: _glm5_fp8_expert_config,
 }
 
 
@@ -1252,11 +1294,23 @@ _DOCUMENTED_SLIDING_WINDOWS = {
 _DOCUMENTED_MOE_LAYER_LAYOUTS = {
     (None, None): "",
     (frozenset({1}), frozenset({1})): "a dense first layer and MoE in every later layer, ",
+    (frozenset({3}), frozenset({1})): "dense first three layers and MoE in every later layer, ",
+}
+# Keyed by the profile's (`sparse_attention_enabled`, `dsa_indexer_sharing`,
+# `dsa_indexer_projection_dtypes`) constraints: the attention description that
+# follows the attention backend, and whether sparse attention is excluded.
+_DOCUMENTED_SPARSE_ATTENTION = {
+    (frozenset({False}), None, None): (" attention", True),
+    (frozenset({True}), frozenset({False}), frozenset({"float32"})): (
+        " DSA sparse attention with an indexer in every layer and fp32 indexer `wk` and"
+        " `weights_proj` projections",
+        False,
+    ),
 }
 # Documented weight-quantization envelopes, keyed by the quant_algorithms,
-# sm_versions, and weight_block_sizes constraints of a dense row. A row with any
+# sm_versions, and weight_block_sizes constraints of a row. A row with any
 # other combination needs its own description here and in the support table.
-_DOCUMENTED_DENSE_QUANTIZATION = {
+_DOCUMENTED_QUANTIZATION = {
     (frozenset({"none"}), None, None): "unquantized weights and KV cache",
     (
         frozenset({QuantAlgo.FP8_BLOCK_SCALES.value}),
@@ -1271,17 +1325,24 @@ def _documented_constraints(profile: PostTransformProfile) -> str:
 
     A MoE profile also names its pinned MoE backend, MoE layer layout, and
     admitted routed-expert partitions, and adds the MoE load balancer and DWDP
-    to the exclusions.
+    to the exclusions. A profile that admits DSA sparse attention names its
+    indexer layout instead of excluding sparse attention.
     """
     constraints = profile.runtime_constraints
-    quantization = _DOCUMENTED_DENSE_QUANTIZATION[
+    quantization = _DOCUMENTED_QUANTIZATION[
         (constraints.quant_algorithms, constraints.sm_versions, constraints.weight_block_sizes)
+    ]
+    attention_description, sparse_attention_excluded = _DOCUMENTED_SPARSE_ATTENTION[
+        (
+            constraints.sparse_attention_enabled,
+            constraints.dsa_indexer_sharing,
+            constraints.dsa_indexer_projection_dtypes,
+        )
     ]
     assert constraints.kv_cache_quant_algorithms == frozenset({"none"})
     assert constraints.layerwise_quantization == frozenset({False})
     assert constraints.force_dynamic_quantization == frozenset({False})
     assert constraints.lora_enabled == frozenset({False})
-    assert constraints.sparse_attention_enabled == frozenset({False})
     assert constraints.attention_dp == frozenset({False})
     assert constraints.multi_node == frozenset({False})
     # Each profile pins one embedding layout. A family that also qualifies tied
@@ -1339,13 +1400,14 @@ def _documented_constraints(profile: PostTransformProfile) -> str:
         constraints.tied_word_embeddings,
         labels={False: "untied", True: "tied"},
     )
+    sparse_attention_exclusion = "sparse attention, " if sparse_attention_excluded else ""
     return (
         f"Single-node {model_description}, {quantization}, "
-        f"{attention_backends} attention, {moe_backend_description}"
+        f"{attention_backends}{attention_description}, {moe_backend_description}"
         f"{moe_layer_layout_description}{rope_description}"
         f"{sliding_window_description}, {embeddings} embeddings, {partition_description}, "
-        f"PP/CP={pp_cp_sizes}, no LoRA, sparse attention, attention DP, {moe_exclusions}"
-        "speculative mode, or separately loaded draft model"
+        f"PP/CP={pp_cp_sizes}, no LoRA, {sparse_attention_exclusion}attention DP, "
+        f"{moe_exclusions}speculative mode, or separately loaded draft model"
     )
 
 
@@ -1396,8 +1458,11 @@ def _mx_e2e_cases() -> dict[str, dict[str, object]]:
         and [ast.unparse(target) for target in statement.targets] == ["_MX_CASES"]
     )
     rows: dict[str, dict[str, object]] = {}
+    assert isinstance(cases, ast.Tuple)
     for param in cases.elts:
+        assert isinstance(param, ast.Call)
         (case,) = param.args
+        assert isinstance(case, ast.Call)
         options = {keyword.arg: keyword.value for keyword in param.keywords}
         row = {keyword.arg: ast.literal_eval(keyword.value) for keyword in case.keywords}
         marks = options["marks"]
@@ -1423,25 +1488,42 @@ def _mx_e2e_cases() -> dict[str, dict[str, object]]:
     return rows
 
 
-def _l0_model_express_case_ids() -> dict[int, list[str]]:
-    """Map each `l0_model_express.yml` GPU count to its donor/receiver case IDs.
-
-    Blocks that share a GPU count, such as the pre-merge canary and the
-    post-merge TP=1 rows, are combined.
-    """
+def _l0_model_express_blocks() -> list[tuple[tuple[str, ...], int, list[str]]]:
+    """Return the GPU wildcards, GPU count and donor/receiver case IDs of each `l0_model_express.yml` block."""
     test_db = yaml.safe_load(
         _repository_text("tests/integration/test_lists/test-db/l0_model_express.yml")
     )
     prefix = "model_express/test_model_express.py::test_mx_donor_receiver["
-    case_ids: dict[int, list[str]] = {}
+    blocks = []
     for block in test_db["l0_model_express"]:
         gpu_count = block["condition"]["ranges"]["system_gpu_count"]
         assert gpu_count["gte"] == gpu_count["lte"]
-        case_ids.setdefault(gpu_count["gte"], []).extend(
-            test.removeprefix(prefix).removesuffix("]")
-            for test in block["tests"]
-            if test.startswith(prefix)
+        blocks.append(
+            (
+                tuple(block["condition"]["wildcards"]["gpu"]),
+                gpu_count["gte"],
+                [
+                    test.removeprefix(prefix).removesuffix("]")
+                    for test in block["tests"]
+                    if test.startswith(prefix)
+                ],
+            )
         )
+    return blocks
+
+
+def _l0_model_express_case_ids() -> dict[int, list[str]]:
+    """Map each `l0_model_express.yml` H100 GPU count to its donor/receiver case IDs.
+
+    Blocks that share a GPU count, such as the pre-merge canary and the
+    post-merge TP=1 rows, are combined. Only the H100 blocks count: every other
+    block repeats rows that an H100 block lists, which
+    `test_mx_e2e_rows_outside_h100_repeat_h100_rows` checks.
+    """
+    case_ids: dict[int, list[str]] = {}
+    for gpus, gpu_count, block_case_ids in _l0_model_express_blocks():
+        if gpus == ("*h100*",):
+            case_ids.setdefault(gpu_count, []).extend(block_case_ids)
     return case_ids
 
 
@@ -1474,6 +1556,8 @@ def _documented_names(text: str, start: str, end: str, known_names: set[str]) ->
 _MX_FAMILY_DISPLAY_NAMES = {
     "Qwen3MoeForCausalLM": "Qwen3 MoE",
     "DeepseekV3ForCausalLM": "DeepSeek-V3",
+    "Qwen3_5MoeForConditionalGeneration": "Qwen3.5 MoE",
+    "GlmMoeDsaForCausalLM": "GLM-5",
 }
 
 
@@ -1529,6 +1613,16 @@ _MX_E2E_ROWS = {
         "deepseek-v3",
         "TRTLLM_MX_DEEPSEEK_V3_MODEL",
     ),
+    "qwen3_5-moe-for-conditional-generation-bf16-cutlass-complete-v1": (
+        "qwen3_5-moe-bf16",
+        "qwen3_5-moe",
+        "TRTLLM_MX_QWEN3_5_MOE_MODEL",
+    ),
+    "glm-moe-dsa-for-causal-lm-fp8-block-sm90-cutlass-target-v1": (
+        "glm5-fp8-block",
+        "glm5-fp8-block",
+        "TRTLLM_MX_GLM5_MODEL",
+    ),
     "qwen3-for-causal-lm-fp8-block-sm90-target-v1": (
         "qwen3-fp8-block",
         "qwen3-fp8-block",
@@ -1542,6 +1636,44 @@ _MX_E2E_ROWS = {
 }
 
 
+# The SM version of the GPU of each `l0_model_express.yml` block other than the H100 blocks.
+_L0_MODEL_EXPRESS_BLOCK_SM_VERSIONS = {("*b200*",): 100}
+
+
+@pytest.mark.cpu_only
+def test_mx_e2e_rows_outside_h100_repeat_h100_rows() -> None:
+    """A row of a non-H100 block repeats an H100 row on GPUs that it fits and its profile admits.
+
+    Each such row must be a known donor/receiver case in a block with the GPU
+    count of its two TP groups, appear in an H100 block with that count, and
+    belong to a profile that admits the block's SM version, so that it runs on
+    that stage instead of skipping.
+    """
+    cases = _mx_e2e_cases()
+    h100_case_ids = _l0_model_express_case_ids()
+    sm_versions_by_stem = {
+        _MX_E2E_ROWS[profile.profile_id][0]: profile.runtime_constraints.sm_versions
+        for profile in mx_loading_mod.MX_POST_TRANSFORM_PROFILE_REGISTRY.profiles
+    }
+    for gpus, gpu_count, case_ids in _l0_model_express_blocks():
+        if gpus == ("*h100*",):
+            continue
+        assert gpus in _L0_MODEL_EXPRESS_BLOCK_SM_VERSIONS, f"No SM version for the {gpus} block"
+        sm_version = _L0_MODEL_EXPRESS_BLOCK_SM_VERSIONS[gpus]
+        for case_id in case_ids:
+            assert case_id in cases, f"The {gpus} block lists an unknown case {case_id}"
+            assert cases[case_id]["min_devices"] == gpu_count, (
+                f"{case_id} needs {cases[case_id]['min_devices']} GPUs, not {gpu_count}"
+            )
+            assert case_id in h100_case_ids.get(gpu_count, []), (
+                f"{case_id} of the {gpus} block is not in an H100 block with {gpu_count} GPUs"
+            )
+            sm_versions = sm_versions_by_stem[case_id.split("-tp", 1)[0]]
+            assert sm_versions is None or sm_version in sm_versions, (
+                f"{case_id} would skip on the {gpus} block: its profile admits SMs {sm_versions}"
+            )
+
+
 @pytest.mark.cpu_only
 def test_mx_e2e_rows_and_ci_list_match_qualified_profile_registry() -> None:
     """Every qualified profile has TP1 and TP2 donor/receiver rows that CI schedules.
@@ -1549,7 +1681,8 @@ def test_mx_e2e_rows_and_ci_list_match_qualified_profile_registry() -> None:
     `_MX_E2E_ROWS` names the rows of each profile and needs one entry per
     qualified profile. The `_MX_CASES` rows must follow the shared naming
     scheme, and `l0_model_express.yml` must list each row exactly once, in a
-    block whose GPU count matches the row's two TP groups.
+    block whose GPU count matches the row's two TP groups. All rows of a
+    profile load the same checkpoint with the same `model_kwargs`, if any.
     """
     profiles = mx_loading_mod.MX_POST_TRANSFORM_PROFILE_REGISTRY.profiles
     assert set(_MX_E2E_ROWS) == {profile.profile_id for profile in profiles}, (
@@ -1582,6 +1715,8 @@ def test_mx_e2e_rows_and_ci_list_match_qualified_profile_registry() -> None:
                 # MoE rows disable the CUTLASS FC2+finalize fusion, which is not
                 # deterministic for top-k greater than 2.
                 expected_row["moe_disable_finalize_fusion"] = True
+            if "model_kwargs" in cases[f"{case_stem}-tp1"]:
+                expected_row["model_kwargs"] = cases[f"{case_stem}-tp1"]["model_kwargs"]
             assert cases[case_id] == expected_row
             assert case_id in ci_case_ids[2 * tp_size]
         # A MoE profile has one more row for each admitted MoE EP size above 1. It
@@ -1669,6 +1804,7 @@ def test_mx_success_initializes_mapper_skips_weight_mapping_and_reload_works(
     )
     checkpoint_loader = _mock_mx_checkpoint_loader()
     checkpoint_loader.is_weights_preloaded.return_value = True
+    checkpoint_loader.is_post_transform_weights_preloaded.return_value = False
     checkpoint_loader.load_weights.return_value = {}
 
     model, _ = loader.load("/ckpt", checkpoint_loader)
@@ -1692,11 +1828,8 @@ def test_mx_success_initializes_mapper_skips_weight_mapping_and_reload_works(
     checkpoint_loader.get_initialized_weight_mapper.assert_called_once()
     assert loader.weight_mapper is checkpoint_loader.get_initialized_weight_mapper.return_value
     # The publish carries the same identity that the read got.
-    checkpoint_loader.post_load_publish.assert_called_once_with(
-        model,
-        checkpoint_dir="/ckpt",
-        weights_preloaded=True,
-        source_identity=source_identity,
+    checkpoint_loader.publish_as_source.assert_called_once_with(
+        model, source_identity=source_identity
     )
 
     # reload() uses self.weight_mapper unconditionally; MX success must
@@ -1827,6 +1960,7 @@ def test_mx_partial_fallback_merges_returned_weights(
     )
     checkpoint_loader = _mock_mx_checkpoint_loader()
     checkpoint_loader.is_weights_preloaded.return_value = True
+    checkpoint_loader.is_post_transform_weights_preloaded.return_value = False
     fallback_weights = {"mismatched.weight": MagicMock()}
     checkpoint_loader.load_weights.return_value = fallback_weights
 
@@ -1837,15 +1971,19 @@ def test_mx_partial_fallback_merges_returned_weights(
     assert load_fn == model.load_weights
     assert weights is fallback_weights
     assert mapper is loader.weight_mapper
-    checkpoint_loader.post_load_publish.assert_called_once_with(
+    checkpoint_loader.publish_as_source.assert_called_once_with(
         model,
-        checkpoint_dir="/ckpt",
-        weights_preloaded=True,
         source_identity=checkpoint_loader.load_weights.call_args.kwargs["source_identity"],
     )
 
 
 class _PostTransformMxLoader(MXCheckpointLoader):
+    """MX loader whose P2P read delivers post-transform weights.
+
+    When the load is not allowed to take post-transform weights, the read
+    falls back to disk weights instead.
+    """
+
     def __init__(self, *, post_transform: bool) -> None:
         super().__init__()
         self._post_transform = post_transform
@@ -1854,8 +1992,7 @@ class _PostTransformMxLoader(MXCheckpointLoader):
         self.load_weights = MagicMock(side_effect=self._load_weights)
         self.is_weights_preloaded = MagicMock(side_effect=lambda: self._weights_preloaded)
         self.get_initialized_weight_mapper = MagicMock(return_value=MagicMock())
-        self.post_load_apply = MagicMock()
-        self.post_load_publish = MagicMock()
+        self.publish_as_source = MagicMock()
 
     def _load_weights(self, *_args: object, **kwargs: object) -> dict[str, object]:
         if self._post_transform and kwargs.get("allow_post_transform_weights") is False:
@@ -1907,11 +2044,8 @@ def test_mx_post_transform_receiver_uses_staged_path_when_qualified(
     assert (
         kwargs["prepare_post_transform_receiver"] is model_hooks_mod.prepare_post_transform_receiver
     )
-    checkpoint_loader.post_load_publish.assert_called_once_with(
-        model,
-        checkpoint_dir="/ckpt",
-        weights_preloaded=True,
-        source_identity=kwargs["source_identity"],
+    checkpoint_loader.publish_as_source.assert_called_once_with(
+        model, source_identity=kwargs["source_identity"]
     )
     # Post-transform receivers skip transform_weights(), but the accepted
     # tensors are already in final layout. Keep the transform guard in sync so
@@ -1945,9 +2079,11 @@ class _TinyMultimodalModel(MultimodalModelMixin, _TinyModel):
 
 
 class _UnknownLanguageModelMultimodalModel(_TinyMultimodalModel):
-    """Registered multimodal root that keeps the mixin's raising `language_model`."""
+    """Registered multimodal root whose `language_model` raises, as the mixin's does without `llm`."""
 
-    language_model = MultimodalModelMixin.language_model
+    @property
+    def language_model(self) -> nn.Module:
+        raise NotImplementedError
 
 
 class _UnregisteredMultimodalModel(_TinyMultimodalModel):
@@ -2055,16 +2191,13 @@ def test_mx_load_offers_post_transform_weights_only_for_the_registered_scope(
     if with_encoder:
         assert source_identity.transform_abi_id == LLAMA_POST_TRANSFORM_LAYOUT_ABI_V1
         model_hooks_mod.call_load_weights.assert_not_called()
-        checkpoint_loader.post_load_publish.assert_called_once_with(
-            model,
-            checkpoint_dir="/ckpt",
-            weights_preloaded=True,
-            source_identity=source_identity,
+        checkpoint_loader.publish_as_source.assert_called_once_with(
+            model, source_identity=source_identity
         )
     else:
         assert source_identity.transform_abi_id is None
         assert model_hooks_mod.call_load_weights.call_count == 1
-        checkpoint_loader.post_load_publish.assert_not_called()
+        checkpoint_loader.publish_as_source.assert_not_called()
 
 
 @pytest.mark.cpu_only
@@ -3365,6 +3498,21 @@ def test_qwen3_moe_auto_backend_resolves_to_qualified_cutlass(
     assert _qwen3_moe_profile().runtime_constraints.moe_backends == frozenset({resolved})
 
 
+# The routed-expert implementation that a MoE profile's pinned quantization
+# realizes under its pinned `CUTLASS` literal on the SMs the profile admits.
+_PINNED_MOE_IMPLEMENTATIONS = {
+    "none": TrtllmCutlassUnquantizedImpl.__name__,
+    QuantAlgo.FP8_BLOCK_SCALES.value: DeepgemmCudaHopperFp8BlockScalesImpl.__name__,
+}
+
+
+def _moe_profile_quant_config(quant_algorithm: str) -> QuantConfig:
+    """The model quantization of a MoE profile's pinned quantization algorithm."""
+    if quant_algorithm == "none":
+        return QuantConfig()
+    return QuantConfig(quant_algo=QuantAlgo(quant_algorithm), group_size=_FP8_BLOCK_SIZE)
+
+
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("sm", [80, 89, 90, 100, 103, 107, 120, 121])
 @pytest.mark.parametrize(
@@ -3382,11 +3530,12 @@ def test_moe_profile_backend_literals_realize_one_implementation(
 
     MoE profiles pin the configured literal and the model quantization, not the
     realized implementation. That is exact only while one implementation can
-    serve the pinned format under the literal, on every SM and admitted
-    partition, so neither a degraded resolution nor a newer architecture
-    realizes a different expert layout. A family that gains a second
-    implementation for that format needs a realized-implementation dimension
-    first.
+    serve the pinned format under the literal, on every SM the profile admits
+    and every admitted partition, so neither a degraded resolution nor a newer
+    architecture realizes a different expert layout. A family that gains a
+    second implementation for that format needs a realized-implementation
+    dimension first. A profile that pins its SM versions is checked on those
+    SMs only.
     """
     moe_profiles = [
         profile
@@ -3402,7 +3551,10 @@ def test_moe_profile_backend_literals_realize_one_implementation(
     environment = MoEEnvironment(sm=sm, available_deps=tuple(dep.value for dep in MoEDep))
     for profile in moe_profiles:
         constraints = profile.runtime_constraints
-        assert constraints.quant_algorithms == frozenset({"none"})
+        if constraints.sm_versions is not None and sm not in constraints.sm_versions:
+            continue
+        (quant_algorithm,) = constraints.quant_algorithms
+        expected_implementation = _PINNED_MOE_IMPLEMENTATIONS[quant_algorithm]
         # Each MoE profile must admit every partition parametrized here, or it goes unchecked.
         assert mapping.tp_size in constraints.tp_sizes, (
             f"{profile.profile_id} does not admit TP={mapping.tp_size}; "
@@ -3411,14 +3563,15 @@ def test_moe_profile_backend_literals_realize_one_implementation(
         for moe_backend in constraints.moe_backends:
             model_config = ModelConfig(
                 pretrained_config=_MOE_PROFILE_CANARY_CONFIGS[profile.profile_id](),
+                quant_config=_moe_profile_quant_config(quant_algorithm),
                 mapping=mapping,
                 moe_backend=moe_backend,
             )
             with override_moe_environment(environment):
                 report = resolve_moe_impl(model_config)
 
-            assert report.eligible == (TrtllmCutlassUnquantizedImpl.__name__,), profile.profile_id
-            assert report.winner == TrtllmCutlassUnquantizedImpl.__name__
+            assert report.eligible == (expected_implementation,), profile.profile_id
+            assert report.winner == expected_implementation
             assert not report.degraded
 
 
@@ -4587,7 +4740,7 @@ def test_mx_donor_publishes_only_on_a_qualified_sm_version(
 
     _args, kwargs = checkpoint_loader.load_weights.call_args
     assert kwargs["allow_post_transform_weights"] is publishes
-    assert checkpoint_loader.post_load_publish.called is publishes
+    assert checkpoint_loader.publish_as_source.called is publishes
 
 
 def test_staged_llama_finalization_preserves_mx_tensor_catalog(
@@ -4736,12 +4889,11 @@ def test_skipped_mx_publish_logs_only_reported_details(
     """
     messages: list[str] = []
     monkeypatch.setattr(mx_loading_mod.logger, "info", messages.append)
-    checkpoint_loader = SimpleNamespace(checkpoint_format="MX", post_load_publish=MagicMock())
+    checkpoint_loader = _mock_mx_checkpoint_loader()
 
-    mx_loading_mod.post_load_publish(
+    mx_loading_mod.publish_mx_weights(
         checkpoint_loader,
         _TinyModel([]),
-        checkpoint_dir="/checkpoint",
         weights_preloaded=False,
         qualification=decision,
         source_identity=None,
@@ -4751,7 +4903,7 @@ def test_skipped_mx_publish_logs_only_reported_details(
         "Skipping MX post-transform publish for _TinyModel: qualification "
         f"reason={decision.reason.value}{expected_details}."
     ]
-    checkpoint_loader.post_load_publish.assert_not_called()
+    checkpoint_loader.publish_as_source.assert_not_called()
 
 
 @pytest.mark.cpu_only
@@ -4880,7 +5032,7 @@ def test_mx_post_transform_receiver_falls_back_for_unqualified_model(
     assert mapper is loader.weight_mapper
     assert kwargs["source_identity"].transform_abi_id is None
     assert events == ["load_weights", "post_load_weights"]
-    checkpoint_loader.post_load_publish.assert_not_called()
+    checkpoint_loader.publish_as_source.assert_not_called()
 
 
 def test_load_qualifies_with_preconstruction_identity_after_model_normalization(
@@ -4929,7 +5081,7 @@ def test_mx_rejects_post_transform_preload_after_failed_qualification(
 
     _args, kwargs = checkpoint_loader.load_weights.call_args
     assert kwargs["allow_post_transform_weights"] is False
-    checkpoint_loader.post_load_publish.assert_not_called()
+    checkpoint_loader.publish_as_source.assert_not_called()
 
 
 @pytest.mark.cpu_only
@@ -4953,10 +5105,8 @@ def test_mx_fallback_runs_standard_weight_mapping(
     assert model_hooks_mod.call_load_weights.call_count == 1
     assert events[0] == "load_weights"
     assert "post_load_weights" in events
-    checkpoint_loader.post_load_publish.assert_called_once_with(
+    checkpoint_loader.publish_as_source.assert_called_once_with(
         model,
-        checkpoint_dir="/ckpt",
-        weights_preloaded=False,
         source_identity=checkpoint_loader.load_weights.call_args.kwargs["source_identity"],
     )
 
@@ -4998,12 +5148,7 @@ def test_mx_artifact_identity_failure_falls_back_to_disk(monkeypatch):
     assert "falling back to regular checkpoint loading" in warning.call_args.args[0]
     _args, kwargs = checkpoint_loader.load_weights.call_args
     assert kwargs["source_identity"] is None
-    checkpoint_loader.post_load_publish.assert_called_once_with(
-        model,
-        checkpoint_dir="/ckpt",
-        weights_preloaded=False,
-        source_identity=None,
-    )
+    checkpoint_loader.publish_as_source.assert_called_once_with(model, source_identity=None)
 
 
 class _HookRecorder(nn.Module):
@@ -5228,7 +5373,6 @@ def _make_manifest_loader(
 def _hf_checkpoint_loader() -> MagicMock:
     checkpoint_loader = MagicMock(name="checkpoint_loader")
     checkpoint_loader.checkpoint_format = "HF"
-    checkpoint_loader.is_weights_preloaded.return_value = False
     checkpoint_loader.load_weights.return_value = {"weight": MagicMock()}
     return checkpoint_loader
 

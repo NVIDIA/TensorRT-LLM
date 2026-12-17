@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GLM-5.3-Flash block-FP8 on sm_100, tp4: model construction and forward.
+"""GLM-5.3-Flash block-FP8 on sm_100 / sm_103, tp4: model construction and forward.
 
 The checkpoint is the composite ``Glm5NextForConditionalGeneration`` release, served text
 only (``disable_mm_encoder``). The engine builds ``ModelingV2Glm53FlashFp8Sm10xTp4``, a
@@ -52,6 +52,7 @@ from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModel
 from tensorrt_llm._torch.speculative import get_spec_worker, should_use_separate_draft_kv_cache
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
+from tensorrt_llm.inputs.multimodal_data import has_multimodal_input
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping as ParallelMapping
 
@@ -73,7 +74,6 @@ from .schedule import DENSE_MLP, LINEAR_ATTENTION, StepSchedule
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.guided_decoder import CapturableGuidedDecoder
-    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
     from tensorrt_llm._torch.speculative.interface import SpecMetadata
 
 #: The TP all-reduce of more rows than this runs on NCCL; fewer on the one-shot kernel,
@@ -683,7 +683,7 @@ def _normalize_top_config(config: PretrainedConfig, text: PretrainedConfig) -> N
 class ModelingV2Glm53FlashFp8Sm10xTp4(
     DecoderModelForCausalLM[Glm53FlashFp8Sm10xTp4Core, PretrainedConfig]
 ):
-    """GLM-5.3-Flash block-FP8, sm_100, tp4, text only."""
+    """GLM-5.3-Flash block-FP8, sm_100 / sm_103, tp4, text only."""
 
     #: The KDA layers reset a fresh request's recurrent state and conv window in their prefill
     #: only, so the engine must not run a one-token prompt as a decode row.
@@ -691,7 +691,9 @@ class ModelingV2Glm53FlashFp8Sm10xTp4(
 
     def __init__(self, model_config: ModelConfig, *args: Any, **kwargs: Any) -> None:
         # ``route`` declines the same facts; this covers a direct construction.
-        refused = fp8_model_refused(model_config, torch.cuda.get_device_capability())
+        refused = fp8_model_refused(
+            model_config, torch.cuda.get_device_capability(), pin_num_layers=False
+        )
         if not model_config.disable_mm_encoder:
             refused.append("the vision encoder (only disable_mm_encoder)")
         if refused:
@@ -746,17 +748,6 @@ class ModelingV2Glm53FlashFp8Sm10xTp4(
         """The text config's context limit; the model has no RoPE (NoPE MLA, KDA)."""
         return int(self.text_config.max_position_embeddings)
 
-    def validate_request(self, request: LlmRequest) -> None:
-        """Reject media on admission, as that request's own error: the vision tower is not built,
-        and the forward would assert on the whole step."""
-        data = request.py_multimodal_data or {}
-        media = [kind for kind in ("image", "video") if data.get(kind)]
-        if media:
-            raise ValueError(
-                f"this GLM-5.3-Flash deployment serves text only (disable_mm_encoder); the "
-                f"request carries {' and '.join(media)} input"
-            )
-
     def set_guided_decoder(self, guided_decoder: CapturableGuidedDecoder) -> bool:
         if self.spec_worker is not None:
             return self.spec_worker.set_guided_decoder(guided_decoder)
@@ -796,8 +787,10 @@ class ModelingV2Glm53FlashFp8Sm10xTp4(
         neither of which this deployment runs) is cut back to its ``num_tokens`` rows before
         the decoder, as the built-in model cuts its output. Context logits go through the
         shell's ``LMHead``, whose bounded context-logits plan the logits processor applies."""
-        multimodal = kwargs.get("multimodal_params")
-        assert not multimodal, "this target serves text only"
+        multimodal = kwargs.get("multimodal_params") or []
+        assert not any(
+            p is not None and has_multimodal_input(p.multimodal_data) for p in multimodal
+        ), "this target serves text only"
         if attn_metadata.padded_num_tokens is not None:
             num_tokens = attn_metadata.num_tokens
             input_ids = input_ids[:num_tokens]

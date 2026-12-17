@@ -125,7 +125,7 @@ class Fp8BlockScaleMoeRunner(OpWrapper):
     (the result is then in `output`).
     """
 
-    ARCHS = frozenset({Arch.SM_100})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
 
     #: GLM-5.3-Flash's routed experts at TP4: hidden 4096, moe_intermediate_size 2048 split
     #: four ways (512), all 288 experts local, ungrouped DeepSeek-V3 top-8 routing scaled by
@@ -164,7 +164,7 @@ class Fp8BlockScaleMoeRunner(OpWrapper):
     runs a deterministic fallback tactic keyed by the row count; a warm, tuned tactic is not
     certified here.
 
-    The op is a Python `torch.library.custom_op` (`trtllm::fp8_block_scale_moe_runner` in
+    The op is a Python `fast_custom_op` (`trtllm::fp8_block_scale_moe_runner` in
     `_torch/custom_ops/trtllm_gen_custom_ops.py`) over the compiled-in C++ class
     `torch.classes.trtllm.FP8BlockScaleMoERunner` (thop/moe/trtllmGen/fp8BlockScaleMoe.cpp),
     which launches the routing kernels, trtllm-gen's precompiled batched-GEMM cubins, a
@@ -208,7 +208,7 @@ class Fp8BlockScaleMoeRunner(OpWrapper):
     Not certified: the pre-routed path (`topk_ids` given), grouped routing (`n_group > 1`),
     other routing methods, bf16 logits or bias, `num_fused_shared_experts > 0`,
     expert-parallel windows, `output=`, a warm autotuner cache, CUDA-graph capture, other
-    geometries, sm_103.
+    geometries.
     """
 
     def __call__(

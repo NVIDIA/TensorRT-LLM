@@ -29,34 +29,34 @@ from typing import Any, Callable, Mapping, Sequence
 import yaml
 
 from ...checks import accuracy as accuracy_checks
-from ...checks import boot as boot_checks
-from ...checks import check_config, check_runtime
+from ...checks import check_config
 from ...checks import disagg as disagg_checks
+from ...checks import e2e as e2e_checks
 from ...checks.check_config import resolve_llm_api_options, speculation_flags
-from ...checks.runtime_evidence import reports_unsupported_architecture
 from ...infra.compute import environment as environment_mod
 from ...infra.compute.commands import CommandResult, CommandSpec, LocalCommandExecutor
 from ...infra.compute.environment import RunEnvironment, resolve_environment, scheduler_owns_devices
 from ...infra.compute.sessions import GATE_ROLES, sessions_from_task
 from ...infra.git import git_output
 from ...operators.coverage import MODELING_V2_PACKAGE
+from ...spec import variants as variants_mod
+from ...spec import verification as verification_mod
 from ...spec.derive import hybrid_marker
 from ...spec.task_schema import (
-    PARALLEL_FIELD,
-    PARALLEL_UNIFIED,
     assembly_units,
     derive_checkpoint_segment,
     derive_family,
     derive_slug,
     features_through,
+    gpus_per_node,
     members_for,
     parse_parallel_segment,
-    resolve_per_unit,
     widest_world_size,
 )
-from ...spec.variants import ANCHOR_RELATIVE, anchor_state, base_unit, variant_gates
+from ...spec.variants import base_unit
 from ...spec.variants import variants as variants_of
 from ..validation import contract as contract_mod
+from ..validation.completion import ci_waiver
 
 # A device is claimable when it is this close to empty. Not 100%: a healthy
 # idle card still shows a little in use (ECC tables, the driver's own context).
@@ -277,17 +277,14 @@ def claim_devices(
 
 
 def check_checkpoint(checkpoint_path: str | Path) -> dict[str, Any]:
-    """Assert the checkpoint parses, and return its ``config.json``."""
-    config_path = Path(checkpoint_path) / "config.json"
-    if not config_path.is_file():
-        raise PreflightError(f"{config_path} does not exist; this is not a HF checkpoint dir.")
+    """Read the same checkpoint metadata as intake."""
+    from ...spec.derive import DeriveError, load_checkpoint_config
+
     try:
-        data = json.loads(config_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise PreflightError(f"{config_path} is not valid JSON: {exc}") from exc
-    if not isinstance(data, dict):
-        raise PreflightError(f"{config_path} must hold a JSON object, got {type(data).__name__}")
-    return data
+        _, config = load_checkpoint_config(checkpoint_path)
+    except DeriveError as exc:
+        raise PreflightError(str(exc)) from exc
+    return config
 
 
 def check_checkpoint_fit(task_data: Mapping[str, Any], world_size: int) -> None:
@@ -380,45 +377,50 @@ PLACEHOLDER_ANCHOR_MAX = 1.0
 def check_accuracy_anchors(
     task_data: Mapping[str, Any],
     units: Sequence[str] | None = None,
+    *,
+    world_size: int = 1,
 ) -> list[str]:
-    """Assert every unit's anchor ROW resolves, before any unit is built.
+    """Check each benchmark row used by the flow, under its effective feature spec.
 
-    The lookup is :func:`~.accuracy.resolve_reference`, the accuracy gate's own,
-    so this check fails exactly when the gate would. Skipped rather than
-    failed: a run with no ``accuracy`` block, a unit whose block names no
-    reference file, and a reference file that is not in this checkout (a
-    note records the weaker claim). Returns notes: every resolved anchor with
-    the number it found.
+    A missing table for a base unit's primary e2e benchmark is reported as unchecked
+    until gate time. Relative benchmarks use base scores. Generate-only tests need no row.
     """
-    accuracy = dict(task_data.get("accuracy") or {})
-    if not accuracy:
-        return []
-
     notes: list[str] = []
-    for unit in units if units is not None else assembly_units(task_data):
-        declared = str(resolve_per_unit(accuracy, "reference_yaml", unit) or "").strip()
-        if not declared:
-            notes.append(
-                f"accuracy anchor [{unit}]: no reference_yaml for this unit, so there "
-                f"is no row to check"
-            )
+    for test, spec, benchmark in contract_mod.benchmark_rows(task_data, world_size):
+        unit = test.feature
+        if units is not None and unit not in units:
             continue
-        benchmark = str(resolve_per_unit(accuracy, "benchmark", unit) or "").strip()
-        model_key = accuracy_checks.resolve_model_key(task_data, unit)
+        declared = str(accuracy_checks.reference_path(spec, unit, benchmark))
+        model_key = accuracy_checks.resolve_model_key(spec, unit)
         # Resolved once and passed in, so the message and the lookup cannot
-        # disagree about which row was searched for.
-        wanted = accuracy_checks.resolve_discriminators(accuracy, unit)
+        # disagree about which row was searched for. A speculator's row is the one
+        # accuracy_core matches its engine's spec_dec_algo to.
         try:
-            score = accuracy_checks.resolve_reference(
-                task_data, model_key=model_key, discriminators=wanted, unit=unit
+            wanted = accuracy_checks.reference_discriminators(
+                spec, unit, deployment=test.deployment
             )
+        except ValueError as exc:
+            raise PreflightError(f"accuracy anchor for unit `{unit}`: {exc}") from exc
+        try:
+            row = accuracy_checks.lookup_reference_row(
+                spec, unit, benchmark, model_key=model_key, discriminators=wanted or {}
+            )
+            score = row.score
         except FileNotFoundError as exc:
+            if (
+                test.name != verification_mod.E2E
+                or benchmark != test.benchmarks[0]
+                or variants_mod.is_variant(task_data, unit)
+            ):
+                raise SpecInconsistencyError(
+                    f"{unit}.{test.name}: {benchmark} has no references row ({exc})"
+                ) from exc
             notes.append(
                 f"accuracy anchor [{unit}]: {exc}; the row is unchecked here, and if "
                 f"it is still absent at gate time the unit dies there"
             )
             continue
-        except (KeyError, TypeError, ValueError) as exc:
+        except (KeyError, TypeError, ValueError, yaml.YAMLError) as exc:
             # `KeyError.__str__` is `repr` of its argument, which folds the
             # multi-clause message into one escaped line: surface it as written.
             detail = str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc)
@@ -435,18 +437,26 @@ def check_accuracy_anchors(
                 f"to the reference file, citing the written source the number came from "
                 f"(an anchor is never invented), or fix `accuracy.model_key` / "
                 f"`accuracy.discriminators` for this unit. Left alone, this unit would "
-                f"assemble, boot on every member and die at its accuracy gate hours "
+                f"assemble, boot on every member and die at its benchmark hours "
                 f"from now, on this."
+                + (
+                    f"\n\nThe row needs spec_dec_algo: {wanted['spec_dec_algo']}: accuracy_core "
+                    "matches the engine's speculative decoding too. A drafter whose tokens the "
+                    "target verifies greedily does not change its answers, so its row may "
+                    "repeat the row without it, as the DFlash rows of references/gsm8k.yaml do."
+                    if wanted and wanted.get("spec_dec_algo")
+                    else ""
+                )
             ) from exc
         if score <= PLACEHOLDER_ANCHOR_MAX:
             raise PreflightError(
-                f"accuracy anchor for unit `{unit}` is {score:g} ({declared}: {model_key}). "
+                f"accuracy anchor for unit `{unit}` is {score:g} ({row.path}: {model_key}). "
                 f"Anchors are recorded in percent, so this reads as a fraction. Record the "
                 f"score in percent from a written source, or a low placeholder in percent "
                 f"(e.g. 10 for GSM8K: it catches an engine that answers nothing) until a "
                 f"measured one replaces it."
             )
-        uncommitted = _uncommitted(task_data, declared)
+        uncommitted = _uncommitted(spec, str(row.path))
         if uncommitted:
             raise PreflightError(
                 f"accuracy anchor for unit `{unit}`: the checkout holds {uncommitted} "
@@ -456,7 +466,7 @@ def check_accuracy_anchors(
             )
         notes.append(
             f"accuracy anchor [{unit}]: {benchmark or 'eval'} {model_key} "
-            f"{dict(wanted) if wanted else '{}'} = {score:g} ({declared})"
+            f"{dict(wanted) if wanted else '{}'} = {score:g} ({row.path})"
         )
     return notes
 
@@ -474,47 +484,238 @@ def _uncommitted(task_data: Mapping[str, Any], declared: str) -> str:
 
 
 def check_variant_anchors(task_data: Mapping[str, Any], world_size: int) -> list[str]:
-    """Every configuration variant with an accuracy gate has an anchor its gate can read.
-
-    A variant that names a row of its own looks it up under the variant's name,
-    with its own ``accuracy`` overlay (``checks/check_config.variant_spec``). A
-    relative one (``spec.variants.anchor_state``) is judged against its unit's
-    benchmark at the same member, which the contract must owe.
-    """
+    """Check that each relative benchmark has a base measurement on the same member."""
     notes: list[str] = []
-    contract = None
-    for name in variants_of(task_data):
-        if "accuracy" not in variant_gates(task_data, name):
-            continue
-        if anchor_state(task_data, name) == ANCHOR_RELATIVE:
-            contract = contract or contract_mod.compile_contract(task_data, world_size)
-            own = [c for c in contract.checks if c.unit == name and c.gate.startswith("accuracy[")]
-            alone = [c.member for c in own if not c.after]
-            if alone:
-                raise PreflightError(
-                    f"configuration variant `{name}` is judged against its unit's own score "
-                    f"(its anchor is relative), but the contract measures "
-                    f"`{base_unit(task_data, name)}`'s benchmark at none of {', '.join(alone)}: "
-                    f"run the variant's benchmark where its unit's runs (its `members`), or give "
-                    f"it a reference row of its own (`accuracy: {{anchor: recorded, "
-                    f"discriminators: ...}}`)."
-                )
-            notes.append(
-                f"accuracy anchor [{name}]: relative, {base_unit(task_data, name)}'s own score "
-                f"at {', '.join(c.member for c in own) or 'its member'}"
+    tests = contract_mod.run_tests(task_data, world_size)
+    relative = {
+        (t.feature, t.name) for t in tests if contract_mod.relative_benchmark(task_data, t, tests)
+    }
+    if not relative:
+        return notes
+    checks = contract_mod.compile_contract(task_data, world_size).checks
+    for name in dict.fromkeys(t.feature for t in tests if (t.feature, t.name) in relative):
+        own = [c for c in checks if c.unit == name and (name, c.gate) in relative]
+        alone = [c.member for c in own if not c.after]
+        if alone:
+            raise PreflightError(
+                f"configuration variant `{name}` is judged against its unit's own score "
+                f"(its anchor is relative), but the contract measures "
+                f"`{base_unit(task_data, name)}`'s benchmark at none of {', '.join(alone)}: "
+                "align their members or give the variant a recorded reference row."
             )
-            continue
-        spec = check_config.variant_spec(task_data, name, world_size=world_size)
-        notes.extend(check_accuracy_anchors(spec, [name]))
+        notes.append(
+            f"accuracy anchor [{name}]: relative, {base_unit(task_data, name)}'s own score "
+            f"at {', '.join(c.member for c in own)}"
+        )
     return notes
 
 
-def check_disagg_placement(task_data: Mapping[str, Any]) -> list[str]:
-    """The native test's per-node device request fits the allocation geometry."""
-    spec = disagg_checks.DisaggSpec.from_task(task_data)
-    if spec is None:
+def check_tests(
+    task_data: Mapping[str, Any], world_size: int, *, family: str = "", target_rel: str = ""
+) -> list[str]:
+    """Every test of the run can run on the tree before the run starts.
+
+    A pytest test is defined in the tree's sources (``spec.verification.defined``):
+    its file, class and function; nothing is imported, collected or run, a
+    parametrization is not looked at, and a node that selects nothing fails when it
+    runs. So is an extra check, ``f(result)`` in the target's own ``extra_checks.py``
+    or the shared ``_extra_checks.py`` and not both (``checks/e2e.resolve_extra_checks``),
+    once family and target_rel identify the target. Dataset tests require the in-tree runner.
+    """
+    notes: list[str] = []
+    repo = str(task_data.get("trtllm_repo_path") or "")
+    missing: list[str] = []
+    tests = contract_mod.run_tests(task_data, world_size)
+    if (
+        any(t.runner == verification_mod.RUN_DATASETS for t in tests)
+        and not (Path(repo) / e2e_checks.RUNNER_MODULE).is_file()
+    ):
+        raise PreflightError(
+            f"{repo} holds no {e2e_checks.RUNNER_MODULE}, the runner of the e2e test every "
+            "test of datasets runs through: this tree predates it. Rebase the run's branch on "
+            "a main that has it."
+        )
+    for test in tests:
+        where = f"`{test.feature}.{test.name}`"
+        if test.whole_model and test.config and "checkpoint_format" in test.config:
+            try:
+                check_config.checkpoint_options(task_data, dict(test.config))
+            except ValueError as exc:
+                missing.append(f"{where}: {exc}")
+        nodes = dict.fromkeys(
+            node
+            for member in contract_mod.test_members(task_data, test, world_size)
+            for node in test.node_ids(member)
+        )
+        for node in nodes:
+            there, said = verification_mod.defined(repo, node)
+            if there is False:
+                missing.append(f"{where}: {said}")
+            elif there is None:
+                notes.append(f"test {where} ({test.stage}): unchecked, {said}")
+            else:
+                notes.append(f"test {where} ({test.stage}): {said}")
+        if test.extra_checks and family:
+            found, problems = e2e_checks.resolve_extra_checks(
+                repo, family, target_rel, test.extra_checks
+            )
+            missing += [f"{where}: extra check {said}" for said in problems]
+            notes += [f"test {where}: extra check {node}" for node in found.values()]
+            if "sparse_topk_exceeded" in test.extra_checks and "sparse_topk_exceeded" in found:
+                problem = _check_sparse_topk_precondition(task_data, test)
+                if problem:
+                    missing.append(f"{where}: extra check 'sparse_topk_exceeded': {problem}")
+    if missing:
+        raise SpecInconsistencyError(
+            "tests the run declares cannot run on the tree: "
+            + "; ".join(missing)
+            + ". A test of the spec's own is in the tree, and a benchmark's references row "
+            "is committed, before the run starts."
+        )
+    return notes
+
+
+def check_ci_test(task_data: Mapping[str, Any], world_size: int) -> list[str]:
+    """The run delivers a CI test for its target, unless its profile owes none (``completion.ci_waiver``).
+
+    The run writes the target's e2e test when it owes a test of datasets
+    (``run/startup/e2e_tests.py``). One that owes none delivers each feature's ``e2e``
+    test instead, as the pytest test the spec gives it, and one with neither could
+    never pass delivery's ``tests:accuracy-file``.
+    """
+    if ci_waiver(task_data):
         return []
-    if spec.nodes > 1:
+    if contract_mod.generates_e2e(contract_mod.compile_contract(task_data, world_size)):
+        return []
+    nodes = contract_mod.e2e_pytest_nodes(task_data, world_size)
+    if not nodes:
+        raise PreflightError(
+            "the run owes no test of datasets, so it writes no e2e test, and no feature's "
+            "`e2e` runs a pytest test instead: its target would have no CI test, and delivery "
+            "could never pass `tests:accuracy-file`. Keep `verification.core.e2e`, give it "
+            "`pytest:` nodes of the tree, or run the smoke or bringup profile, which owes no CI test."
+        )
+    return [
+        f"CI test: no test of datasets is owed, so no e2e test is written; delivery registers "
+        f"`{feature}.e2e` ({', '.join(ids)}) instead"
+        for feature, ids in nodes.items()
+    ]
+
+
+def _check_sparse_topk_precondition(
+    task_data: Mapping[str, Any], test: verification_mod.Test
+) -> str:
+    """Static check that ``sparse_topk_exceeded`` can read an ``index_topk`` budget; ``""`` if OK.
+
+    Mirrors ``_extra_checks._sparse_topk``: checks ``test.config``, merged unit + variant
+    ``llm_api_options``, and the checkpoint's ``config.json`` (only when ``config.json`` exists).
+    """
+
+    def _read_topk(options: Any) -> tuple[bool, str]:
+        if not isinstance(options, Mapping):
+            return False, ""
+        sparse = options.get("sparse_attention_config")
+        if not isinstance(sparse, Mapping) or sparse.get("index_topk") is None:
+            return False, ""
+        raw = sparse["index_topk"]
+        if isinstance(raw, bool):
+            return True, f"sparse_attention_config.index_topk must be an integer, got {raw!r}"
+        try:
+            int(raw)
+        except (TypeError, ValueError):
+            return True, f"sparse_attention_config.index_topk must be an integer, got {raw!r}"
+        return True, ""
+
+    accuracy = task_data.get("accuracy") or {}
+    unit = (
+        variants_mod.base_unit(task_data, test.feature)
+        if variants_mod.is_variant(task_data, test.feature)
+        else test.feature
+    )
+    llm_opts_path = resolve_llm_api_options(accuracy, unit)
+    merged: dict[str, Any] = {}
+    if llm_opts_path:
+        try:
+            merged = check_config.load_llm_api_options(llm_opts_path)
+        except (OSError, ValueError, yaml.YAMLError):
+            merged = {}
+    if variants_mod.is_variant(task_data, test.feature):
+        variant_entry = variants_mod.variants(task_data).get(test.feature) or {}
+        if isinstance(variant_entry.get("llm_api_options"), Mapping):
+            merged = check_config.merge_options(merged, variant_entry["llm_api_options"])
+    found, err = _read_topk(check_config.merge_options(merged, test.config or {}))
+    if found:
+        return err
+    ckpt = task_data.get("checkpoint_path")
+    if not ckpt:
+        return ""
+    config_file = Path(str(ckpt)) / "config.json"
+    if not config_file.is_file():
+        return ""
+    try:
+        config = json.loads(config_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(config, Mapping):
+        return ""
+    for block in (config, config.get("text_config") or {}):
+        if isinstance(block, Mapping) and block.get("index_topk") is not None:
+            raw = block["index_topk"]
+            if isinstance(raw, bool):
+                return f"index_topk in {config_file} must be an integer, got {raw!r}"
+            try:
+                int(raw)
+            except (TypeError, ValueError):
+                return f"index_topk in {config_file} must be an integer, got {raw!r}"
+            return ""
+    return (
+        "no TopK budget found before launch (no sparse_attention_config.index_topk in test/llm "
+        f"options and no index_topk in {config_file})"
+    )
+
+
+def check_disagg_placement(task_data: Mapping[str, Any], world_size: int = 0) -> list[str]:
+    """The nodes a gate's job spans (a wide member, a deployment, a test) are one gates session's."""
+    members = {m for u in assembly_units(task_data) for m in members_for(task_data, u, world_size)}
+    members |= {str(m) for v in variants_of(task_data).values() for m in v.get("members") or ()}
+    per_node = gpus_per_node(task_data)
+    world = world_size or 1
+    needed: list[int] = [1]
+    notes: list[str] = []
+    for test in contract_mod.run_tests(task_data, world):
+        if test.runner == verification_mod.RUN_DISAGG:
+            spec = disagg_checks.DisaggSpec.from_test(test, task_data)
+            if spec is not None:
+                try:
+                    needed.append(spec.job_nodes())
+                except ValueError as exc:
+                    raise PreflightError(str(exc)) from exc
+        elif test.whole_model:
+            members |= set(contract_mod.test_members(task_data, test, world))
+        else:
+            if per_node and test.devices > per_node:
+                raise PreflightError(
+                    f"verification.{test.feature}.{test.name}.devices is {test.devices}, more than "
+                    f"the {per_node} devices one node holds: a pytest test runs on at most "
+                    f"{per_node} devices per node"
+                )
+            if test.gang_nodes > 1:
+                needed.append(test.gang_nodes)
+                notes.append(
+                    f"{test.feature}.{test.name}: runs on {test.devices or 'all'} device(s) per "
+                    f"node across {test.gang_nodes} node(s)"
+                )
+    try:  # a member is one world, laid out as a deployment's server is
+        nodes = max(
+            *needed,
+            *(
+                disagg_checks.plan_layout([(m, parse_parallel_segment(m)[1])], per_node)[0]
+                for m in members
+            ),
+        )
+    except ValueError as exc:
+        raise PreflightError(str(exc)) from exc
+    if nodes > 1:
         environment = task_data.get("environment") or {}
         sessions = environment.get("sessions") or ()
         available = max(
@@ -525,23 +726,12 @@ def check_disagg_placement(task_data: Mapping[str, Any]) -> list[str]:
             ]
             or [1]
         )
-        if environment.get("kind") != "session_spool" or available < spec.nodes:
+        if environment.get("kind") != "session_spool" or available < nodes:
             raise PreflightError(
-                f"disagg needs {spec.nodes} nodes in one session_spool allocation; "
-                f"the declared gate sessions provide {available}"
+                f"a gate's job (a member wider than one node, or disagg) needs {nodes} nodes in "
+                f"one session_spool allocation; the declared gate sessions provide {available}"
             )
-    if not spec.devices or not spec.node_gpus:
-        return []
-    if spec.devices > spec.node_gpus:
-        raise PreflightError(
-            f"accuracy.disagg.devices is {spec.devices}, more than the {spec.node_gpus} devices "
-            f"one node holds: the tree's disaggregated launcher starts every worker on one "
-            f"host, so the test runs on one node. Write it for {spec.node_gpus} devices or fewer "
-            f"(its context and generation workers between them) and set `devices` to match."
-        )
-    return [
-        f"disagg: the test {spec.test} runs on {spec.devices} devices per node across {spec.nodes} node(s)"
-    ]
+    return notes
 
 
 def check_gate_budgets(task_data: Mapping[str, Any]) -> list[str]:
@@ -549,31 +739,24 @@ def check_gate_budgets(task_data: Mapping[str, Any]) -> list[str]:
 
     The spool admits a job only where it can finish before its allocation ends, so a
     gate whose limit is longer than a whole allocation is never admitted: it would wait
-    for ever. The benchmark's limit is ``accuracy.timeout`` (default four hours), the
-    disaggregated test's ``accuracy.disagg.timeout``, and a boot's or an acceptance leg's
-    the longest ``timeout`` ``accuracy.boot`` or ``accuracy.acceptance`` declares.
+    for ever.
     """
     sessions = [s for s in sessions_from_task(task_data) if s.role in GATE_ROLES and s.time_limit_s]
     if not sessions:
         return []
     budget = int(max(s.time_limit_s for s in sessions))
-    accuracy = task_data.get("accuracy") or {}
-    limits = {
-        "accuracy.timeout": int(accuracy.get("timeout") or accuracy_checks.ACCURACY_TIMEOUT_S)
-    }
-    disagg = disagg_checks.DisaggSpec.from_task(task_data)
-    if disagg is not None:
-        limits["accuracy.disagg.timeout"] = int(disagg.timeout)
-    for block in ("boot", "acceptance"):
-        level = accuracy.get(block)
-        levels = [level, *level.values()] if isinstance(level, Mapping) else []
-        declared = [
-            int(entry["timeout"])
-            for entry in levels
-            if isinstance(entry, Mapping) and entry.get("timeout") is not None
-        ]
-        if declared:
-            limits[f"accuracy.{block}.timeout"] = max(declared)
+    limits: dict[str, int] = {}
+    try:
+        tests = contract_mod.run_tests(task_data, 1)
+    except Exception:
+        tests = []
+    for test in tests:
+        limits[f"verification.{test.feature}.{test.name}.timeout"] = int(test.timeout)
+    for (feature, name), entry in verification_mod.entries(task_data).items():
+        if entry.get("timeout") is not None:
+            limits[f"verification.{feature}.{name}.timeout"] = int(entry["timeout"])
+    if not limits:
+        limits["e2e.timeout"] = contract_mod.E2E_TIMEOUT_S
     over = {key: limit for key, limit in limits.items() if limit > budget}
     if over:
         raise PreflightError(
@@ -662,7 +845,7 @@ def check_speculation_support(task_data: Mapping[str, Any]) -> list[str]:
     return [f"speculation: {', '.join(sorted(asked))} supported by public LLM configuration"]
 
 
-_LLM_API_GATE = "accuracy (trtllm-eval)"
+_LLM_API_GATE = "the e2e test"
 
 
 def check_capture_lists(task_data: Mapping[str, Any]) -> list[str]:
@@ -809,7 +992,7 @@ def check_multirank_substrate(
     environment: RunEnvironment,
     runner: CommandRunner = _default_runner,
 ) -> None:
-    """Exercise an NCCL collective and an MPI dynamic spawn under a deadline: both hang rather than raise."""
+    """Exercise one NCCL collective across the ranks, under a deadline: it hangs rather than raises."""
     if world_size <= 1:
         return
     script = (
@@ -849,187 +1032,6 @@ def check_multirank_substrate(
         )
 
 
-#: How long the substrate gate may take; it loads real weights.
-SUBSTRATE_TIMEOUT_S = 1800
-
-
-def _reports_unsupported_architecture(result: Any) -> bool:
-    """Whether this failure is *"the stock path does not know this model"*.
-
-    Narrow on purpose: a fallback keyed on any failure would answer a real
-    kvCache sizing fault by silently measuring a different model. Every other
-    failure the boot gate can produce is still a hard stop.
-    """
-    return reports_unsupported_architecture(result.detail, result.stdout_tail)
-
-
-def _substrate_members(
-    task_data: Mapping[str, Any], environment: RunEnvironment
-) -> list[str | None]:
-    """The parallel layouts the substrate gate may boot, in the order it tries them.
-
-    A concrete segment is booted as itself (``None``). A ``unified`` target
-    has no single layout: the stock path need not serve every member (a pure
-    TP split can break a stock kernel's alignment that the expert-parallel
-    members keep), so each default member is a candidate and the first that
-    generates proves the host.
-    """
-    if str(task_data.get(PARALLEL_FIELD) or "") != PARALLEL_UNIFIED:
-        return [None]
-    return list(members_for(task_data, None, environment.world_size))
-
-
-def _substrate_boot(
-    task_data: Mapping[str, Any],
-    environment: RunEnvironment,
-    shell_runner: Any,
-    workdir: str | Path,
-):
-    """One substrate boot, under the stock path and no features.
-
-    Returns ``(result, failures)``: the first member's result that passed, or
-    else the first member's failure, and ``(member, result)`` for every
-    member that failed before it.
-    """
-    members = _substrate_members(task_data, environment)
-    failures: list[tuple[str, Any]] = []
-    for member in members:
-        result = boot_checks.run_boot_gate(
-            environment,
-            task_data=task_data,
-            spec=boot_checks.BootSpec(prompts=("The capital of France is",), max_tokens=4),
-            runner=shell_runner,
-            timeout=SUBSTRATE_TIMEOUT_S,
-            mode=check_runtime.MODE_OFF,
-            features=[],
-            workdir=workdir,
-            member=member,
-        )
-        # An architecture the stock path does not know is unknown at every member.
-        if result.passed or member is None or _reports_unsupported_architecture(result):
-            return result, failures
-        failures.append((member, result))
-    return failures[0][1], failures
-
-
-def substrate_gate(
-    task_data: Mapping[str, Any],
-    environment: RunEnvironment,
-    *,
-    shell_runner: Any,
-    workdir: str | Path,
-    notes: list[str] | None = None,
-) -> None:
-    """Prove this host can *generate a token* under the run's exact config.
-
-    It catches failures that otherwise look like model defects
-    (``MPI_ERR_SPAWN``, a kvCache that cannot fit ``max_seq_len``, NVRTC's
-    missing ``cuda.h``, which appears only on the first generated token). It
-    runs the real checkpoint under the real ``runtime`` block. When the stock
-    path answers "I do not know this architecture" (and *only* then, see
-    :func:`_reports_unsupported_architecture`), the gate re-runs itself
-    against ``environment.substrate_checkpoint``, a proxy the stock path does
-    support; the kvCache fault is then unproven, and the note says so.
-
-    A ``unified`` target is proven by any one of its members
-    (:func:`_substrate_members`); the members the stock path failed at are
-    named in the note, since they are layouts the target must serve without
-    a stock reference to boot beside.
-
-    ``workdir`` is where the boot's driver spec is written. The proxy attempt
-    writes under ``workdir/proxy``.
-    """
-    result, failures = _substrate_boot(task_data, environment, shell_runner, workdir)
-    if not result.passed and not _reports_unsupported_architecture(result):
-        raise PreflightError(
-            "substrate gate failed: this host cannot generate a token under the "
-            "run's own environment and runtime block, using the STOCK modeling "
-            "path. Nothing here is about the target — no target exists yet — so "
-            "fix the host or the spec before dispatching an agent.\n\n"
-            f"{_failure_lines(result, failures)}\n\n"
-            f"command:\n  {result.command}\n\n"
-            f"last lines:\n{result.stdout_tail}"
-        )
-
-    if not result.passed:
-        proxy = str((task_data.get("environment") or {}).get("substrate_checkpoint") or "").strip()
-        if not proxy:
-            # Deliberately NOT the raw architecture error, which reads as a
-            # target defect when there is no target yet.
-            raise PreflightError(
-                "substrate gate: the stock modeling path does not know this "
-                "checkpoint's architecture, which is the normal state of affairs "
-                "for a model this workflow is onboarding — it is not a fault in "
-                "the checkpoint or the host. But it means the substrate cannot be "
-                "proven on this checkpoint at all.\n\n"
-                "Declare `environment.substrate_checkpoint`: a checkpoint the stock "
-                "path DOES support, which the gate will run under this same "
-                "environment and runtime block instead. Do not reach for "
-                "`--skip-substrate-gate` — that also gives up the MPI spawn and "
-                "NVRTC checks, which do not depend on the checkpoint at all.\n\n"
-                f"  {result.detail}\n\n"
-                f"last lines:\n{result.stdout_tail}"
-            )
-        proxy_result, proxy_failures = _substrate_boot(
-            {**dict(task_data), "checkpoint_path": proxy},
-            environment,
-            shell_runner,
-            Path(workdir) / "proxy",
-        )
-        if not proxy_result.passed:
-            raise PreflightError(
-                "substrate gate failed on the declared proxy checkpoint "
-                f"{proxy}: this host cannot generate a token under the run's own "
-                "environment and runtime block, using the STOCK modeling path and a "
-                "checkpoint that path supports. Nothing here is about the target — "
-                "no target exists yet — so fix the host or the spec before "
-                "dispatching an agent.\n\n"
-                f"{_failure_lines(proxy_result, proxy_failures)}\n\n"
-                f"command:\n  {proxy_result.command}\n\n"
-                f"last lines:\n{proxy_result.stdout_tail}"
-            )
-        if notes is not None:
-            # The weaker claim, stated in full.
-            notes.append(
-                f"substrate proven on `{proxy}`{_at_member(proxy_result)}; this "
-                f"checkpoint's own geometry is unverified, so a kvCache sizing fault "
-                f"will surface at the first boot gate rather than here."
-            )
-        return
-
-    if notes is not None:
-        notes.append(
-            f"substrate gate: stock path generated under the resolved environment"
-            f"{_at_member(result)} in {result.duration_s:.0f}s"
-        )
-        if failures:
-            notes.append(
-                "substrate gate: the stock path could not serve "
-                + "; ".join(
-                    f"`{member}` ({_first_line(failed.detail)})" for member, failed in failures
-                )
-                + ". The target must serve these members without a stock run to compare against."
-            )
-
-
-def _at_member(result: Any) -> str:
-    """`` at `<member>` `` for a result booted at a member, else empty."""
-    return f" at `{result.member}`" if getattr(result, "member", None) else ""
-
-
-def _first_line(text: str) -> str:
-    return (text or "").strip().splitlines()[0] if (text or "").strip() else "no detail"
-
-
-def _failure_lines(result: Any, failures: Sequence[tuple[str, Any]]) -> str:
-    """The failure detail: one line per member tried, or the lone result's own."""
-    if len(failures) <= 1:
-        return f"  {result.detail}"
-    return "every member failed:\n" + "\n".join(
-        f"  {member}: {failed.detail}" for member, failed in failures
-    )
-
-
 def run_preflight(
     task_data: Mapping[str, Any],
     *,
@@ -1055,12 +1057,14 @@ def run_preflight(
         )
 
     # The checks that only read files run before anything that touches the host.
-    units = assembly_units(task_data)
     check_checkpoint_fit(task_data, world_size)
-    notes.extend(check_accuracy_anchors(task_data, units))
+    notes.extend(check_accuracy_anchors(task_data, world_size=world_size))
     notes.extend(check_variant_anchors(task_data, world_size))
     notes.extend(check_launch_settings(task_data))
-    notes.extend(check_disagg_placement(task_data))
+    notes.extend(check_disagg_placement(task_data, world_size))
+    family, target_rel = resolve_target_identity(task_data, checkpoint_config)
+    notes.extend(check_tests(task_data, world_size, family=family, target_rel=target_rel))
+    notes.extend(check_ci_test(task_data, world_size))
     notes.extend(check_gate_budgets(task_data))
     notes.extend(check_speculation_support(task_data))
     notes.extend(check_capture_lists(task_data))
@@ -1093,7 +1097,6 @@ def run_preflight(
         check_multirank_substrate(world_size, environment, runner)
 
     slug = derive_slug(task_data)
-    family, target_rel = resolve_target_identity(task_data, checkpoint_config)
     return PreflightResult(
         slug=slug,
         branch=f"trtllm-modeling-v2/{slug}",
@@ -1114,26 +1117,48 @@ def resolve_target_identity(
     """Return ``(family, target_rel)`` for this run.
 
     The family and the checkpoint segment are derived and overridable through
-    ``task.yaml``'s ``target`` block. The family comes from the checkpoint's
-    own ``architectures[0]``, which is the same string routing keys on.
+    ``task.yaml``'s ``target`` block, as are the architecture and parallel segments of the
+    directory name (``arch_segment``, ``parallel_segment``; default ``arch`` and ``parallel``):
+    ``sm_10x`` and ``default`` name one ModelCore over several architectures and every layout
+    routing sends it, while ``arch`` stays the one the receipts are keyed by. The family comes
+    from the checkpoint's own ``architectures[0]``, which is the same string routing keys on: the
+    family whose ``routing.py`` registers it with ``@routes``, else a new
+    family named after it.
     """
     override = dict(task_data.get("target") or {})
 
     architectures = checkpoint_config.get("architectures") or []
     if not architectures and not override.get("family"):
         raise PreflightError(
-            "the checkpoint's config.json declares no `architectures`, so the "
+            "the checkpoint metadata declares no `architectures`, so the "
             "modeling_v2 family cannot be derived. Set `target.family` in task.yaml."
         )
-    family = override.get("family") or derive_family(str(architectures[0]))
+    family = override.get("family")
+    if not family:
+        architecture = str(architectures[0])
+        models = (
+            Path(str(task_data.get("trtllm_repo_path") or ".")) / MODELING_V2_PACKAGE / "models"
+        )
+        routed = re.compile(rf"^\s*@routes\([^)]*[\"']{re.escape(architecture)}[\"']", re.M)
+        family = next(
+            (
+                routing.parent.name
+                for routing in sorted(models.glob("*/routing.py"))
+                if routed.search(routing.read_text(encoding="utf-8"))
+            ),
+            derive_family(architecture),
+        )
     segment = override.get("checkpoint_segment") or derive_checkpoint_segment(
         task_data["checkpoint_path"]
     )
 
-    target_rel = (
-        f"{MODELING_V2_PACKAGE}/models/{family}/"
-        f"{segment}__{task_data['arch']}__{task_data['parallel']}"
-    )
+    arch = override.get("arch_segment") or task_data["arch"]
+    if not re.fullmatch(re.escape(arch).replace("x", "[0-9]"), task_data["arch"]):
+        raise PreflightError(
+            f"`target.arch_segment: {arch}` does not include the run's `arch: {task_data['arch']}`"
+        )
+    parallel = override.get("parallel_segment") or task_data["parallel"]
+    target_rel = f"{MODELING_V2_PACKAGE}/models/{family}/{segment}__{arch}__{parallel}"
     return family, target_rel
 
 
@@ -1169,6 +1194,8 @@ __all__ = [
     "check_capture_lists",
     "check_disagg_placement",
     "check_gate_budgets",
+    "check_ci_test",
+    "check_tests",
     "check_variant_anchors",
     "check_kv_cache_configs",
     "check_speculation_support",

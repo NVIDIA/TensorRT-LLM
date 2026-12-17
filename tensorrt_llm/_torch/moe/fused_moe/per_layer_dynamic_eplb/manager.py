@@ -8,6 +8,9 @@ from typing import Any, Optional
 
 import torch
 
+from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm.llmapi.llm_args import _PER_LAYER_DYNAMIC_EPLB_PREFILL_CAPTURE_TOKENS
+
 from ..moe_load_balancer import BaseMoeLoadBalancer
 from .layer import PerLayerDynamicMoeLayerLoadBalancer, _append_note
 
@@ -43,11 +46,23 @@ class PerLayerDynamicMoeLoadBalancer(BaseMoeLoadBalancer):
         self.auxiliary_sms = int(getattr(config, "auxiliary_sms", 4))
         if self.auxiliary_sms <= 0:
             raise ValueError("auxiliary_sms must be positive")
-        helper_slot_mode = getattr(config, "helper_slot_mode", "per_layer_resident")
+        helper_slot_mode = getattr(config, "helper_slot_mode", "shared_banks")
         if helper_slot_mode not in ("per_layer_resident", "shared_banks"):
             raise ValueError(f"unknown helper_slot_mode {helper_slot_mode!r}")
         # Resident helper experts need helper rows that only their layer writes.
         self.helper_residency = helper_slot_mode == "per_layer_resident"
+        from .registry import PER_LAYER_DYNAMIC_PLANNERS
+
+        self.planner = str(getattr(config, "planner", "halo_q"))
+        if self.planner not in PER_LAYER_DYNAMIC_PLANNERS:
+            raise ValueError(f"unknown per-layer dynamic EPLB planner {self.planner!r}")
+        # The planner's scheduler group builder and capabilities.
+        self.planner_spec = PER_LAYER_DYNAMIC_PLANNERS[self.planner]
+        if not self.planner_spec.uses_parent_moe_graph:
+            # The decoder runner joins the parent MoE graph only for a load balancer that has
+            # this check; without it, a breakable prefill runner captures the layer calls in its
+            # own segments, on a capture stream of its own.
+            self.validate_breakable_prefill_graph = None
 
         # State read by the shared lifecycle and by the engine.
         self._previous_balancer = None
@@ -77,7 +92,7 @@ class PerLayerDynamicMoeLoadBalancer(BaseMoeLoadBalancer):
         return (
             f"PerLayerDynamicMoeLoadBalancer(ep_rank={self.ep_rank}, "
             f"ep_size={self.ep_size}, num_slots={self.num_slots}, "
-            f"auxiliary_sms={self.auxiliary_sms})"
+            f"auxiliary_sms={self.auxiliary_sms}, planner={self.planner})"
         )
 
     def is_static_routing(self) -> bool:
@@ -116,6 +131,47 @@ class PerLayerDynamicMoeLoadBalancer(BaseMoeLoadBalancer):
         self.single_layer_load_balancers.append(layer)
         return layer
 
+    def validate_breakable_prefill_graph(
+        self, decoder_model: torch.nn.Module, captured_num_tokens: list[int]
+    ) -> None:
+        """Reject a breakable prefill CUDA graph that the load-balanced layers cannot join.
+
+        A layer joins the parent MoE graph in its ``load_balancer_overlap`` scope, which only the
+        DeepSeek-V4 MoE block opens, and only around a shared expert that it runs outside the MoE
+        kernel. A parent-graph route carries the whole capture bucket, so the engine must neither
+        drop nor clamp the bucket and the MoE must not split it into chunks.
+        """
+        moe_blocks = [
+            module
+            for module in decoder_model.model.modules()
+            if getattr(module, "_per_layer_dynamic_eplb_enabled", False)
+        ]
+        if not moe_blocks or get_sm_version() not in (100, 103):
+            raise ValueError(
+                "Breakable prefill CUDA graph with per-layer dynamic EPLB "
+                "requires a DeepSeek-V4 decoder on SM100 or SM103"
+            )
+        if any(block.shared_experts is None for block in moe_blocks):
+            raise ValueError(
+                "Breakable prefill CUDA graph with per-layer dynamic EPLB does not support "
+                "a shared expert fused into the MoE kernel; set "
+                "moe_config.megamoe_fuse_shared_expert=False"
+            )
+        bucket = _PER_LAYER_DYNAMIC_EPLB_PREFILL_CAPTURE_TOKENS
+        if captured_num_tokens != [bucket]:
+            raise ValueError(
+                "Breakable prefill CUDA graph with per-layer dynamic EPLB requires the "
+                f"{bucket}-token bucket, but the engine captures num_tokens={captured_num_tokens}; "
+                f"max_num_tokens and max_batch_size * (max_seq_len - 1) must reach {bucket}"
+            )
+        moe_chunk_tokens = decoder_model.model_config.moe_max_num_tokens
+        if moe_chunk_tokens < bucket:
+            raise ValueError(
+                "Breakable prefill CUDA graph with per-layer dynamic EPLB requires the "
+                f"{bucket}-token bucket in one MoE chunk, but moe_config.max_num_tokens "
+                f"splits it at {moe_chunk_tokens} tokens"
+            )
+
     def get_copy_stream(self, device: int) -> torch.cuda.Stream:
         """Return this model's single highest-priority auxiliary stream."""
         device = int(device)
@@ -145,7 +201,7 @@ class PerLayerDynamicMoeLoadBalancer(BaseMoeLoadBalancer):
         return self._ep_comm
 
     def get_scheduler_spin_bound(self) -> Any:
-        """Return the HALO-Q spin bound shared by this model's layers.
+        """Return the spin bound of this model's planner, shared by its layers.
 
         It is registered with the MoE communication timeout guard, which
         lengthens it while the engine warms up.
@@ -161,6 +217,7 @@ class PerLayerDynamicMoeLoadBalancer(BaseMoeLoadBalancer):
             spin_bound = SchedulerSpinBound(
                 warmup_seconds=get_moe_comm_timeout_budgets().warmup_seconds,
                 is_tuning=lambda: AutoTuner.get().is_tuning_mode,
+                planner_name=self.planner.upper().replace("_", "-"),
             )
             register_moe_comm_timeout_proxy(spin_bound)
             self._scheduler_spin_bound = spin_bound
@@ -170,7 +227,13 @@ class PerLayerDynamicMoeLoadBalancer(BaseMoeLoadBalancer):
         """Create a per-layer provider scoped to this model manager."""
         from .arena import SharedSlotArenaProvider
 
-        provider = SharedSlotArenaProvider(self, per_layer_helper_sets=self.helper_residency)
+        # Only a copy that stores through multicast (HALO-Q's) needs its
+        # helper sets bound to multicast objects; HALO-R's relay is unicast.
+        provider = SharedSlotArenaProvider(
+            self,
+            per_layer_helper_sets=self.helper_residency,
+            helper_multicast=self.planner_spec.needs_helper_multicast,
+        )
         self._arena_providers.append(provider)
         return provider
 

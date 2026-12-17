@@ -12,7 +12,6 @@ from typing import Any, Callable, Mapping, Sequence
 
 from ..infra.compute.commands import CommandResult
 from ..infra.git import git_output
-from .runtime_evidence import describe_engine
 
 #: What a gate records when it could not ask git anything — no repository, no
 #: ``git`` on the host, no commits yet. Never an exception: a gate adjudicates
@@ -55,7 +54,6 @@ class GateResult:
     command: str = ""
     measured: float | None = None
     reference: float | None = None
-    tolerance: float | None = None
     duration_s: float = 0.0
     stdout_tail: str = ""
     #: The repository state this verdict was measured on —
@@ -80,12 +78,12 @@ class GateResult:
     reads: tuple[str, ...] = ()
     #: The per-prompt numbers behind ``measured``, where a gate has them.
     breakdown: str = ""
-    #: The accuracy floor the measurement was held to, and the binomial
-    #: standard error and sample count it was derived from.
+    #: The threshold a benchmark's score was held to, and the rule that set it; a
+    #: statistical floor's binomial standard error and the sample count behind it
+    #: (``checks/eval_score.py``).
     floor: float | None = None
     se: float | None = None
     samples: int | None = None
-    #: How ``floor`` was derived, verbatim (see :meth:`.accuracy_policy.Floor.describe`).
     floor_rule: str = ""
     #: Things the verdict wants a reader to see that do not change it -- a
     #: floor not backed by a measurement, a comparison that had no baseline.
@@ -98,11 +96,9 @@ class GateResult:
     #: verdict about the target: the workflow re-runs the gate once a session
     #: is back instead of recording it or handing it to the assembler.
     infrastructure: str = ""
-    #: One record per engine the gate built (:meth:`EngineAttestation.record`):
-    #: the configuration it ran against the declared one, the pools it sized
-    #: and the device memory it left free. Empty for a gate that built none.
-    #: Not hashed: the records are mappings.
-    engine: tuple[Mapping[str, Any], ...] = field(default=(), hash=False)
+    #: Commit requested by the caller, including when no snapshot could be measured.
+    requested_commit: str = ""
+    benchmark_scores: dict[str, float] = field(default_factory=dict)
 
     def summary(self) -> str:
         """One line for the journal, carrying the numbers verbatim."""
@@ -110,7 +106,6 @@ class GateResult:
         label = f"{self.name}@{self.member}" if self.member else self.name
         tree = f" [tree {self.tree_state}]"
         breakdown = f" [{self.breakdown}]" if self.breakdown else ""
-        breakdown += describe_engine(self.engine)
         if self.warnings:
             breakdown += "".join(f" [WARNING: {w}]" for w in self.warnings)
         why = f" -- {self.detail}" if self.detail and (self.explained or not self.passed) else ""
@@ -122,11 +117,9 @@ class GateResult:
                 f"{self.duration_s:.0f}s{tree}"
             )
         if self.measured is not None and self.reference is not None:
-            margin = self.measured - (self.reference - (self.tolerance or 0.0))
             return (
-                f"[{verdict}] {label}: measured {self.measured:.4f} vs "
-                f"reference {self.reference:.4f} - tol {self.tolerance or 0.0:.2f} "
-                f"(margin {margin:+.4f}){why}{breakdown} in {self.duration_s:.0f}s{tree}"
+                f"[{verdict}] {label}: measured {self.measured:.4f} vs reference "
+                f"{self.reference:.4f}{why}{breakdown} in {self.duration_s:.0f}s{tree}"
             )
         return f"[{verdict}] {label}: {self.detail}{breakdown} ({self.duration_s:.0f}s){tree}"
 
@@ -149,6 +142,7 @@ def measured_on(
     result: GateResult,
     *,
     tree_state: str,
+    requested_commit: str = "",
     marker: str = "",
     imported: Sequence[str] = (),
     void: str = "",
@@ -162,6 +156,7 @@ def measured_on(
     """
     fields: dict[str, Any] = {
         "tree_state": tree_state,
+        "requested_commit": requested_commit,
         "marker": marker,
         "imported": tuple(imported),
         "warnings": (*result.warnings, *warnings),

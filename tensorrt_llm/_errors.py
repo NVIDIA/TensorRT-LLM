@@ -30,7 +30,7 @@ The reason is a key of ``ERROR_HINTS`` naming the specific cause, e.g.
 standard hint by passing its reason.
 """
 
-from typing import ClassVar, Literal, get_args
+from typing import Callable, ClassVar, Literal, cast, get_args
 
 # Usage telemetry reports the category of a startup failure as the exit report's
 # ``errorCategory`` (see tensorrt_llm/usage/schemas/README.md). The names are a
@@ -62,6 +62,11 @@ ERROR_HINTS = {
         "the /dev/shm size (--shm-size) and `ulimit -n`."
     ),
     "disk": "The disk is full. Free space in the Hugging Face cache (HF_HOME) or move it.",
+    "kv_cache_disk": (
+        "The KV cache disk tier could not be created or grown: the filesystem at "
+        "kv_cache_config.disk_cache_path is full or not writable. Free space there, point "
+        "disk_cache_path at another filesystem, or lower kv_cache_config.disk_cache_size."
+    ),
     "port": "The listen address is not available. Use another --port or stop the process using it.",
     "no_gpu": (
         "No GPU is usable. Check that the container has GPUs (docker --gpus, or nvidia.com/gpu "
@@ -131,7 +136,8 @@ class _CategorizedError:
     category: ClassVar[ErrorCategory]
 
     def __init__(self, message: str = "", *, reason: str = "", hint: str = ""):
-        super().__init__(message)
+        # Each concrete class places its builtin exception after this mixin in the MRO.
+        cast(Callable[[str], None], super().__init__)(message)
         self.reason = reason or DEFAULT_REASONS[self.category]
         self.hint = hint or ERROR_HINTS.get(self.reason, "")
 

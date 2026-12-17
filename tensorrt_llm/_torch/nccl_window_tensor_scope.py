@@ -26,7 +26,9 @@ import torch
 from .utils import Fp4QuantizedTensor, MxFp8QuantizedTensor
 
 _SCOPED_MODULE_MARKER = "_trtllm_nccl_window_tensor_scoped"
+_TENSOR_CONTAINER_MARKER = "_trtllm_nccl_window_tensor_container"
 _ModuleType = TypeVar("_ModuleType", bound=type[torch.nn.Module])
+_TensorContainerType = TypeVar("_TensorContainerType", bound=type)
 
 
 def nccl_window_tensor_scoped_module(module_type: _ModuleType) -> _ModuleType:
@@ -41,6 +43,23 @@ def nccl_window_tensor_scoped_module(module_type: _ModuleType) -> _ModuleType:
 
 def is_nccl_window_tensor_scoped_module(module_type: type[torch.nn.Module]) -> bool:
     return getattr(module_type, _SCOPED_MODULE_MARKER, False)
+
+
+def nccl_window_tensor_container(container_type: _TensorContainerType) -> _TensorContainerType:
+    """Mark a dataclass type whose CUDA tensors are activation inputs.
+
+    Besides explicitly supported quantized tensor wrappers, eager input
+    collection treats unmarked dataclasses as shared per-forward metadata,
+    even inside marked containers. Each nested activation dataclass must opt
+    in independently to expose its tensors to the consuming scope.
+    """
+    setattr(container_type, _TENSOR_CONTAINER_MARKER, True)
+    return container_type
+
+
+def is_nccl_window_tensor_container(container_type: type) -> bool:
+    """Return whether a type opts into eager activation-input collection."""
+    return getattr(container_type, _TENSOR_CONTAINER_MARKER, False)
 
 
 # Exact built-in scalar types cannot contain tensors. Subclasses still take the
@@ -81,7 +100,7 @@ def _cuda_tensors(
         _cuda_tensors(value.fp8_tensor, tensors, visited, include_dataclasses)
         _cuda_tensors(value.scaling_factor, tensors, visited, include_dataclasses)
     elif is_dataclass(value) and not isinstance(value, type):
-        if not include_dataclasses:
+        if not include_dataclasses and not is_nccl_window_tensor_container(type(value)):
             return
         value_type = type(value)
         for name in _dataclass_field_names(value_type):
@@ -104,9 +123,11 @@ def _module_call_cuda_tensors(args: tuple, kwargs: dict[str, Any]) -> list[torch
     """Collect a module call's CUDA tensor inputs, excluding shared metadata.
 
     Equivalent to ``_cuda_tensors((args, kwargs), tensors, include_dataclasses=False)``
-    with direct tensor arguments handled without recursion. Shared per-forward
-    metadata belongs to the enclosing scope, including when nested inside
-    activation containers.
+    with direct tensor arguments handled without recursion. Dataclasses marked
+    by :func:`nccl_window_tensor_container` expose their activation tensors,
+    alongside explicitly supported quantized tensor wrappers. Other dataclasses
+    are shared per-forward metadata belonging to the enclosing scope, even when
+    nested inside marked activation containers.
     """
     tensors: list[torch.Tensor] = []
     visited: set[int] | None = None
@@ -271,28 +292,71 @@ class _ForwardScopeHandle:
             module.forward = self._previous
 
 
-def _install_forward_scope(module: torch.nn.Module) -> _ForwardScopeHandle:
-    # A per-instance forward keeps nn.Module calls on their hook-free fast path; eager
-    # decoder layers run once per layer per iteration.
-    previous = module.__dict__.get("forward")
-    forward = module.forward
+def _release_first_request_leases(args: tuple, kwargs: dict[str, Any], output: Any) -> None:
+    """Release what an unscoped call that made the first window request leased, but its outputs.
 
-    @wraps(forward)
-    def forward_in_scope(*args: Any, **kwargs: Any) -> Any:
-        scope = _NCCLWindowTensorScope._for_module_call(args, kwargs)
-        with scope:
-            return scope.escape(forward(*args, **kwargs))
-
-    module.forward = forward_in_scope
-    return _ForwardScopeHandle(module, previous, forward_in_scope)
+    No tensor holds a window lease before the process's first request, so every lease of the
+    innermost scope comes from that call. Releasing them is what a scope around the call would
+    have done at its exit.
+    """
+    inputs = _module_call_cuda_tensors(args, kwargs)
+    if not inputs:
+        # A call without CUDA inputs would not have entered a scope either.
+        return
+    outputs: list[torch.Tensor] = []
+    _output_cuda_tensors(output, outputs)
+    torch.ops.trtllm.release_nccl_window_tensor_scope_leases(inputs, outputs)
 
 
 def install_eager_nccl_window_tensor_scopes(
     model: torch.nn.Module,
 ) -> list[_ForwardScopeHandle]:
-    """Install eager model scopes without exposing Python hooks to Dynamo."""
+    """Install eager model scopes without exposing Python hooks to Dynamo.
+
+    Run the model inside ``nccl_window_tensor_scope``, as ``ModelCaller`` does. Layer calls run
+    unscoped until the process's first window request, and the call that makes it releases its
+    window temporaries from that enclosing scope. All installed layers share the request cache.
+    """
+    window_buffers_requested = False
+
+    def install_forward_scope(module: torch.nn.Module) -> _ForwardScopeHandle:
+        # A per-instance forward keeps nn.Module calls on their hook-free fast path; eager
+        # decoder layers run once per layer per iteration.
+        previous = module.__dict__.get("forward")
+        forward = module.forward
+
+        @wraps(forward)
+        def forward_in_scope(*args: Any, **kwargs: Any) -> Any:
+            nonlocal window_buffers_requested
+            # Before the process requests an NCCL window buffer, no input carries a window lease
+            # and a layer scope has nothing to adopt or release. Every rank makes these requests
+            # from the same operations, so all ranks start scoping at the same call and scope
+            # every call after it.
+            if not window_buffers_requested:
+                if torch.ops.trtllm.has_requested_nccl_window_buffers():
+                    window_buffers_requested = True
+                if not window_buffers_requested:
+                    output = forward(*args, **kwargs)
+                    if (
+                        not window_buffers_requested
+                        and torch.ops.trtllm.has_requested_nccl_window_buffers()
+                    ):
+                        window_buffers_requested = True
+                    if window_buffers_requested:
+                        # This call made the first request. Its window temporaries are released
+                        # now, as its layer scope would have released them, so the next layers
+                        # reuse their buffers.
+                        _release_first_request_leases(args, kwargs, output)
+                    return output
+            scope = _NCCLWindowTensorScope._for_module_call(args, kwargs)
+            with scope:
+                return scope.escape(forward(*args, **kwargs))
+
+        module.forward = forward_in_scope
+        return _ForwardScopeHandle(module, previous, forward_in_scope)
+
     return [
-        _install_forward_scope(module)
+        install_forward_scope(module)
         for module in model.modules()
         if is_nccl_window_tensor_scoped_module(type(module))
     ]

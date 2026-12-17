@@ -169,11 +169,10 @@ class RocketTrtllmAttentionMetadata(TrtllmAttentionMetadata):
         )
 
     def prepare(self):
+        num_contexts = self.num_contexts
+        num_generations = self.num_generations
+        num_requests = num_contexts + num_generations
         if self.kv_cache_manager is not None:
-            num_contexts = self.num_contexts
-            num_generations = self.num_generations
-            num_requests = num_contexts + num_generations
-
             for i in range(num_requests):
                 if i < num_contexts:
                     self.kv_cache_params.num_cached_tokens_per_seq[i] = 0

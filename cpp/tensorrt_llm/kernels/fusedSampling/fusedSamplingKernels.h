@@ -50,9 +50,14 @@ struct FusedSamplingParams
 {
     //! Input [numRows, vocabSize] of type T. Not modified.
     void const* logits{nullptr};
-    //! Input [numRows]. Per-row temperature. The greedy sentinel (a very small value)
-    //! makes the softmax one-hot, which is how a greedy row returns its argmax natively.
+    //! Input [numRows]. Per-row temperature; rows at or below greedyTemperatureThreshold are greedy.
     float const* temperatures{nullptr};
+    //! A row whose temperature is at or below this is greedy: its token is the argmax, the
+    //! lowest index among equal maxima (torch.argmax's rule), and its distribution is the
+    //! one-hot of that token, whatever the row's other parameters say. Exact ties therefore
+    //! cannot be drawn from, which a small temperature alone would do. 0 (the default) makes
+    //! only a non-positive temperature greedy.
+    float greedyTemperatureThreshold{0.0f};
     //! Input [numRows], optional. Per-row k. Any value >= vocabSize (including the
     //! INT32_MAX disable sentinel) or <= 0 disables top-k for that row.
     int32_t const* topKs{nullptr};

@@ -28,6 +28,50 @@ pytestmark = pytest.mark.cpu_only
 _KV_RESULT_REPORT_TOKEN = b"report-token-123"
 
 
+@pytest.mark.parametrize("preexisting", [False, True], ids=["handoff-first", "deadline-first"])
+@pytest.mark.parametrize("callback_raises", [False, True])
+def test_ownership_handoff_failure_preserves_first_fatal_once(
+    preexisting: bool, callback_raises: bool
+) -> None:
+    """Immediate containment uses the same sticky outcome and once-only callback."""
+    clock = Mock(return_value=0.0)
+    callback = Mock(side_effect=RuntimeError("containment returned") if callback_raises else None)
+    watchdog = RetirementWatchdog(callback, clock=clock)
+
+    def clean_up_test_thread() -> None:
+        """Release only the controlled test's intentionally parked fatal thread."""
+        watchdog._stopped.set()
+        watchdog.wake.set()
+        if watchdog._thread is not None:
+            watchdog._thread.join(timeout=1)
+            assert not watchdog._thread.is_alive()
+
+    try:
+        if preexisting:
+            owner = watchdog.create_owner(4, "receive", 1.0)
+            owner.retain_unproven(object(), "original cancellation")
+            clock.return_value = 1.0
+            watchdog.progress()
+        previous = watchdog.fatal
+        watchdog.fail_closed(7, "receive", "unpublished CUDA ownership handoff refused")
+        first = watchdog.fatal
+        assert first is not None
+        if previous is not None:
+            assert first is previous
+            assert first.failure_kind == "deadline"
+        else:
+            assert first.failure_kind == "ownership_handoff"
+        clock.return_value = 100.0
+        watchdog.fail_closed(8, "send", "duplicate failure")
+        watchdog.progress()
+        assert watchdog.fatal is first
+        callback.assert_called_once_with(first)
+        with pytest.raises(RuntimeError, match="admission is closed"):
+            watchdog.create_owner(9, "receive", 1.0)
+    finally:
+        clean_up_test_thread()
+
+
 def _publish_report_tokens(session, ranks=range(16)):
     """Publish the per-writer report tokens that Receiver.dispatch_task mints."""
     for task in getattr(session, "_kv_tasks", []):
@@ -620,6 +664,7 @@ def _rx_session(receiver: transfer_mod.Receiver) -> transfer_mod.RxSession:
         receiver=receiver,
         timeout_s=5.0,
         retirement_watchdog=receiver._retirement_watchdog,
+        prompt_embeds_digest=None,
     )
 
 
@@ -652,7 +697,12 @@ def _tx_session(watchdog: RetirementWatchdog, *, need_aux: bool = True) -> trans
     if need_aux:
         params.schedule_style = DisaggScheduleStyle.GENERATION_FIRST
     return transfer_mod.TxSession(
-        4, params, sender, overall_timeout_s=5.0, retirement_watchdog=watchdog
+        4,
+        params,
+        sender,
+        overall_timeout_s=5.0,
+        retirement_watchdog=watchdog,
+        prompt_embeds_digest=None,
     )
 
 
@@ -814,7 +864,9 @@ def test_timeout_progress_keeps_legacy_resource_evidence_unavailable(side: str) 
         _enforce_physical_ownership=False, setup_session=Mock(), clear_session=Mock()
     )
     session_type = transfer_mod.TxSession if side == "tx" else transfer_mod.RxSession
-    session = session_type(4, DisaggregatedParams(disagg_request_id=4), peer)
+    session = session_type(
+        4, DisaggregatedParams(disagg_request_id=4), peer, prompt_embeds_digest=None
+    )
     description = session._timeout_progress_description()
     assert "unavailable(ownership_disabled)" in description
     assert "pre_submission=" not in description
@@ -978,6 +1030,7 @@ def test_final_completion_precedes_delayed_perf_logging(final_piece: str, monkey
 
     def delayed_diagnostic(*args):
         if final_piece.startswith("send"):
+            assert isinstance(session, transfer_mod.TxSession)
             session._sender._get_result_dealer.return_value.send.assert_called_once()
         clock.return_value = 100.0
         watchdog.progress()
@@ -1047,6 +1100,7 @@ def test_finished_nonfinal_piece_does_not_complete_session(direction: str, block
             receiver,
             timeout_s=5.0,
             retirement_watchdog=watchdog,
+            prompt_embeds_digest=None,
         )
         task = session.prepare_receive(chunk)
         task.expected_transfers = 1
@@ -1126,7 +1180,7 @@ def test_expired_second_receive_preserves_existing_claims(need_aux: bool) -> Non
     if need_aux:
         params.schedule_style = DisaggScheduleStyle.GENERATION_FIRST
     session = transfer_mod.RxSession(
-        4, params, receiver, timeout_s=5.0, retirement_watchdog=watchdog
+        4, params, receiver, timeout_s=5.0, retirement_watchdog=watchdog, prompt_embeds_digest=None
     )
     task = session.prepare_receive(Chunk([], [], TokenRange(0, 16), False))
     task.expected_transfers = 1
@@ -1175,6 +1229,7 @@ def _settled_rx_session(
         aux_buffer=aux,
         timeout_s=5.0,
         retirement_watchdog=watchdog,
+        prompt_embeds_digest=None,
     )
     task = session.prepare_receive(Chunk([], [], TokenRange(0, 16), True))
     assert task is not None
@@ -1433,6 +1488,7 @@ def test_shutdown_retires_unpublished_generation_first_session(
         aux_buffer=aux,
         timeout_s=5.0,
         retirement_watchdog=watchdog,
+        prompt_embeds_digest=None,
     )
     task = session.prepare_receive(Chunk([], [], TokenRange(0, 16), True)) if prepared else None
     if already_failed:
@@ -1583,6 +1639,7 @@ def test_unpublished_constructor_failure_removes_watchdog_owner(
             aux_buffer=aux,
             overall_timeout_s=5.0,
             retirement_watchdog=watchdog,
+            prompt_embeds_digest=None,
         )
     else:
         owner = _receiver(watchdog)
@@ -1596,6 +1653,7 @@ def test_unpublished_constructor_failure_removes_watchdog_owner(
             aux_buffer=aux,
             timeout_s=5.0,
             retirement_watchdog=watchdog,
+            prompt_embeds_digest=None,
         )
     with pytest.raises(RuntimeError):
         construct()
@@ -1620,6 +1678,7 @@ def test_receiver_timeout_during_blocking_wait_cannot_report_delivery() -> None:
         receiver,
         timeout_s=5.0,
         retirement_watchdog=watchdog,
+        prompt_embeds_digest=None,
     )
     task = session.prepare_receive(Chunk([], [], TokenRange(0, 16), True))
     assert task is not None

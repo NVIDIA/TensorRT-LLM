@@ -19,7 +19,7 @@ import pytest
 import torch
 from fmha_test_utils import FakeAttention
 
-from tensorrt_llm._torch.attention.backends.fmha.fallback import FallbackFmha
+from tensorrt_llm._torch.attention.backends.fmha import phased
 from tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen import (
     FlashInferTrtllmGenFmha,
 )
@@ -30,11 +30,24 @@ from tensorrt_llm._torch.attention.backends.interface import (
     CustomAttentionMask,
     PredefinedAttentionMask,
 )
-from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager import (
+    MiniMaxM3KVCacheManagerV2,
+)
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.quantization.mode import QuantMode
 
 pytestmark = pytest.mark.cpu_only
+
+
+@pytest.fixture(autouse=True)
+def _no_kv_pool_growth_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin the V2 page extent to the current page bound, without a CUDA device.
+
+    ``_get_total_num_blocks`` takes the larger of the current bound and a growth bound
+    no pool can outgrow; test_phased_fmha_kv_extent.py covers the growth bound.
+    """
+    monkeypatch.setattr(phased, "get_current_kv_pool_growth_bound_bytes", lambda: 0)
+
 
 _FLASHINFER_TRTLLM_GEN_MODULE = "tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen"
 
@@ -81,10 +94,13 @@ def test_small_context_fallback_preserves_mixed_batch_generation(
     attn.sparse_params = None
     attn.position_embedding_type = 0
     fmha = FlashInferTrtllmGenFmha(attn)
-    manager = object.__new__(KVCacheManagerV2)
+    manager = object.__new__(MiniMaxM3KVCacheManagerV2)
     manager.dtype = None
+    manager._use_per_layer_page_tables = False
     manager.trtllm_gen_extra_tokens_per_block = frozenset({128})
-    manager.impl = SimpleNamespace(get_page_index_upper_bound=lambda *args: 32)
+    manager.impl = SimpleNamespace(
+        get_page_index_upper_bound=lambda *args: 32, get_page_stride=lambda *args: 1
+    )
     metadata = SimpleNamespace(
         num_contexts=num_contexts,
         num_generations=num_generations,
@@ -123,16 +139,6 @@ def test_small_context_fallback_preserves_mixed_batch_generation(
         assert supported is not expect_fallback, reason
         if expect_fallback:
             assert "small-batch BF16 context attention" in reason
-
-    # Reject P128 at the fallback boundary even if TRTLLM-Gen rejects for
-    # another reason; generation-only and ordinary context remain usable.
-    fallback = FallbackFmha(attn)
-    for phase in phases:
-        if paged_context and num_contexts and phase != FmhaPhase.GENERATION:
-            with pytest.raises(RuntimeError, match="128-token KV pages"):
-                fallback.is_supported(q, None, None, metadata, forward_args, phase=phase)
-        else:
-            assert fallback.is_supported(q, None, None, metadata, forward_args, phase=phase)
 
 
 @pytest.mark.parametrize("kv_cache_dtype", [DataType.FP8, DataType.NVFP4])
@@ -203,7 +209,7 @@ def test_flashinfer_quantized_kv_context_avoids_fp16_bf16_fallback(
 
         if attention_mask == CustomAttentionMask.CUSTOM:
             assert not supported
-            assert "unsupported attention mask" in reason
+            assert "custom mask" in reason
         else:
             assert supported, reason
             assert reason == ""

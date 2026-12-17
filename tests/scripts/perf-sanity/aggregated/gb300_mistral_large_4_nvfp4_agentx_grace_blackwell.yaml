@@ -1,0 +1,65 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Mistral Large 4 NVFP4 (MistralLarge4ForCausalLM) on GB300, AgentX agentic
+# trace-replay benchmark — low-concurrency Pareto frontier point (`c_agg_tp8_c1`
+# from final_bd54aa6bb3_x90, highest interactivity layout supported on main):
+#   - TP8 (8 GPUs across 2 GB300 nodes), concurrency 1, max_seq_len 1,048,576,
+#     DSpark K=3 with forced acceptance 1.772 (total acceptance length 2.772),
+#     stream_interval 1, per-conversation block reuse with 160 GiB/rank host tier.
+metadata:
+  model_name: mistral_large_4_nvfp4
+  precision: fp4
+  model_dir_name: Mistral-Large-4-1T-A52B-NVFP4
+  supported_gpus:
+  - GB300
+  benchmark_type: agentx
+hardware:
+  gpus_per_node: 4
+server_configs:
+- name: mistral_large_4_nvfp4_tp8_dspark3_con1_agentx
+  model_name: mistral_large_4_nvfp4
+  gpus: 8
+  server_env_var: TLLM_LOG_LEVEL=INFO TRTLLM_SERVER_DISABLE_GC=1 TRTLLM_WORKER_DISABLE_GC=1
+    NCCL_GRAPH_MIXING_SUPPORT=0 MIMALLOC_ARENA_RESERVE=0 OMP_NUM_THREADS=1
+    PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+    TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1.772
+  checkpoint_format: mistral
+  modeling_v2: require
+  tensor_parallel_size: 8
+  moe_tensor_parallel_size: 8
+  moe_expert_parallel_size: 1
+  pipeline_parallel_size: 1
+  enable_attention_dp: false
+  max_batch_size: 8
+  max_num_tokens: 16384
+  max_seq_len: 1048576
+  enable_chunked_prefill: true
+  print_iter_log: true
+  stream_interval: 1
+  num_postprocess_workers: 4
+  cuda_graph_config:
+    enable_padding: true
+    batch_sizes: [1, 2, 4, 8]
+  kv_cache_config:
+    use_kv_cache_manager_v2: true
+    dtype: fp8_ds_mla
+    enable_block_reuse: true
+    block_reuse_config:
+      policy: per_conversation
+      max_num_turns: 5
+    free_gpu_memory_fraction: 0.85
+    host_cache_size: 171798691840
+  speculative_config:
+    decoding_type: DSpark
+    max_draft_len: 3
+    speculative_model: Mistral-Large-4-1T-A52B-NVFP4
+  client_configs:
+  - name: con1_agentx
+    concurrency: 1
+    iterations: 1
+    backend: openai
+    streaming: true
+    benchmark_client: agentx
+    dataset_file: semianalysis_cc_traces_weka_062126
+    client_env_var: AGENTX_MAX_CTX=1048576 AGENTX_DURATION=3600 AGENTX_WARMUP_PER_LANE=3 AGENTX_TIMEOUT_GRACE=5400

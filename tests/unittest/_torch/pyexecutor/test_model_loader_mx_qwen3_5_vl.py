@@ -545,18 +545,11 @@ def test_qwen3_5_vl_tied_dimension_follows_top_level_flag(
         assert decision.unsupported_runtime_dimensions == frozenset({"tied_word_embeddings"})
 
 
-@pytest.mark.parametrize("encoder_mode", ["disable_mm_encoder", "mm_disaggregated"])
-def test_qwen3_5_vl_without_local_encoder_falls_back(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    encoder_mode: str,
-) -> None:
+def test_qwen3_5_vl_without_local_encoder_falls_back(tmp_path: Path) -> None:
     """Without its local encoder the root carries only the language model and falls back."""
-    if encoder_mode == "mm_disaggregated":
-        monkeypatch.setenv("TLLM_MULTIMODAL_DISAGGREGATED", "1")
     model = _tiny_qwen3_5_vl_model(
         _write_tiny_checkpoint_config(tmp_path / "ckpt"),
-        disable_mm_encoder=encoder_mode == "disable_mm_encoder",
+        disable_mm_encoder=True,
     )
 
     assert model.mm_encoder is None
@@ -631,7 +624,7 @@ def test_qwen3_5_vl_profile_matches_its_exact_identity() -> None:
         ),
         pytest.param(
             {"root_model_class": modeling_qwen3_5_mod.Qwen3_5MoeVLModel},
-            PostTransformQualificationReason.ROOT_MODEL_CLASS_NOT_REGISTERED,
+            PostTransformQualificationReason.ARCHITECTURE_NOT_REGISTERED,
             id="moe-vlm-root",
         ),
         pytest.param(

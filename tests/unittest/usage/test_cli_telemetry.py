@@ -153,6 +153,11 @@ def terminal_mocks():
         patch.object(_telemetry.usage, "record_observed_signal") as record_signal,
         patch.object(_telemetry.usage, "report_exit") as report_exit,
     ):
+
+        def record_observed_signal(signal_number):
+            observed_signal.return_value = signal_number
+
+        record_signal.side_effect = record_observed_signal
         yield SimpleNamespace(
             apply_config=apply_config,
             set_phase=set_phase,
@@ -384,15 +389,25 @@ class TestTelemetryGroup:
         config = terminal_mocks.apply_config.call_args.args[0]
         assert config.disabled is True
 
-    def test_keyboard_interrupt_reports_signal(self, terminal_mocks):
+    @pytest.mark.parametrize("during_parsing", [False, True])
+    def test_keyboard_interrupt_reports_signal(self, terminal_mocks, during_parsing):
         """Click's wrapped KeyboardInterrupt retains a SIGINT classification."""
 
         def interrupt():
             raise KeyboardInterrupt
 
         cli = _make_cli(interrupt)
+        args = ["run"]
+        if during_parsing:
+
+            def interrupt_option(ctx, param, value):
+                if value:
+                    interrupt()
+
+            cli = click.option("--interrupt", is_flag=True, callback=interrupt_option)(cli)
+            args.insert(0, "--interrupt")
         with pytest.raises(SystemExit):
-            cli.main(args=["run"], prog_name="test-cli")
+            cli.main(args=args, prog_name="test-cli")
 
         outcome = terminal_mocks.report_exit.call_args.args[0]
         assert outcome.signal_number == 2
@@ -498,6 +513,61 @@ class TestSerializedTerminationKinds:
             params = _captured_terminal_parameters(captured_exit_payloads)
             assert params["terminationKind"] == "exception"
             assert params["exitCode"] == 2
+        else:
+            assert captured_exit_payloads == []
+
+    @pytest.mark.parametrize(
+        ("yaml_disabled", "cli_flags", "expect_report"),
+        [
+            (True, [], False),
+            (True, ["--telemetry"], True),
+            (False, ["--no-telemetry"], False),
+            (False, [], True),
+        ],
+    )
+    @pytest.mark.parametrize("config_position", ["root", "subcommand"])
+    def test_video_eval_yaml_opt_out_before_missing_video(
+        self,
+        tmp_path,
+        captured_exit_payloads,
+        yaml_disabled,
+        cli_flags,
+        expect_report,
+        config_position,
+    ):
+        from tensorrt_llm.commands.eval import main as eval_main
+
+        config = tmp_path / "generator.yaml"
+        config.write_text(f"telemetry_config:\n  disabled: {str(yaml_disabled).lower()}\n")
+        prompts = tmp_path / "prompts.jsonl"
+        prompts.write_text('{"id": 0, "prompt": "A fox"}\n')
+        (tmp_path / "generated").mkdir()
+        options = tmp_path / "evaluator.yaml"
+        options.write_text("generated_dir: generated\nreference_dir: references\n")
+        with pytest.raises(SystemExit) as raised:
+            eval_main(
+                args=[
+                    "--model",
+                    "unused",
+                    *(["--config", str(config)] if config_position == "root" else []),
+                    *cli_flags,
+                    "video_generation_eval",
+                    *(["--config", str(config)] if config_position == "subcommand" else []),
+                    "--prompts",
+                    str(prompts),
+                    "--evaluator-options",
+                    str(options),
+                    "--output-dir",
+                    str(tmp_path / "out"),
+                ],
+                prog_name="trtllm-eval",
+            )
+        assert raised.value.code == 2
+        if expect_report:
+            params = _captured_terminal_parameters(captured_exit_payloads)
+            assert params["exitCode"] == 2
+            assert params["errorCategory"] == ""
+            assert (params["priorStartupFailures"], params["startupStateStatus"]) == (0, "")
         else:
             assert captured_exit_payloads == []
 

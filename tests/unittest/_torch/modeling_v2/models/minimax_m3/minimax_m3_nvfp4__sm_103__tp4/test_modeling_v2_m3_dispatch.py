@@ -8,6 +8,7 @@ CPU only: nothing here launches a kernel.
 """
 
 import ast
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -791,9 +792,17 @@ def test_no_early_fork_past_its_rows_or_off_the_fused_verify(monkeypatch, nreq, 
 # ------------------------------------------------------------------ the NVFP4 producer's coverage
 
 
+@dataclass
+class _ProducerCore:
+    main_kv_is_nvfp4: bool
+    heads: int
+    kv_heads: int = 1
+    index_heads: int = 1
+
+
 def _producer_core(nvfp4: bool = True, heads: int = 16):
     """What the producer dispatch reads off the core before its first precondition."""
-    return SimpleNamespace(main_kv_is_nvfp4=nvfp4, heads=heads, kv_heads=1, index_heads=1)
+    return _ProducerCore(main_kv_is_nvfp4=nvfp4, heads=heads)
 
 
 def test_the_producer_covers_the_tp4_nvfp4_layers_only() -> None:

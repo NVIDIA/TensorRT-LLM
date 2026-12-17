@@ -319,6 +319,12 @@ def _cell_id(cell):
 
 # ── the certified cells ───────────────────────────────────────────────────
 
+_MAJOR, _MINOR = torch.cuda.get_device_capability()
+pytestmark = pytest.mark.skipif(
+    f"sm_{_MAJOR}{_MINOR}" not in op.ARCHS,
+    reason="the CuTe DSL FC1 op is certified only on SM103",
+)
+
 
 @pytest.mark.parametrize("cell", op.CELLS, ids=[_cell_id(c) for c in op.CELLS])
 def test_certified_cells(cell, certifying):  # noqa: F811 — pytest resolves the fixture by this name

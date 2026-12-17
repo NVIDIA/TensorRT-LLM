@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """The benchmark datasets, staged in the background from preflight on, never a blocker.
 
-Every accuracy gate runs offline (``HF_DATASETS_OFFLINE=1``), so the dataset must be on
-disk where the evaluator looks, before the first benchmark: ``trtllm-eval`` takes it as
-``--dataset_path``, and the tree's own accuracy tests (the disaggregated-serving one among
-them) read it under ``$LLM_MODELS_ROOT/datasets/...`` (``accuracy_core.py``). A run that
+Every benchmark runs offline (``HF_DATASETS_OFFLINE=1``), so the dataset must be on
+disk where the evaluator looks, before the first benchmark: the tree's own accuracy tests
+(the target's e2e test and the disaggregated-serving one) read it under
+``$LLM_MODELS_ROOT/datasets/...`` (``accuracy_core.py``). A run that
 found it missing there lost its benchmarks to it.
 
 :func:`start` runs beside the run's first turns: per benchmark, the spec's
@@ -19,6 +19,7 @@ holds it beside the models (:func:`models_root`) is what the tree's own tests re
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -29,6 +30,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from ...infra.files import write_text_atomic
+from ...spec.verification import DATASET_ACCEPTANCE, DEFAULT_BENCHMARK
 
 DIRNAME = "datasets"
 STATUS_FILENAME = "status.json"
@@ -74,10 +76,28 @@ def _holds_files(path: Path) -> bool:
 
 
 def benchmarks(task_data: Mapping[str, Any]) -> list[str]:
-    """The known benchmarks the run's units score."""
-    value = (task_data.get("accuracy") or {}).get("benchmark") or "gsm8k"
-    names = value.values() if isinstance(value, Mapping) else [value]
-    return sorted({str(n).lower() for n in names if str(n).lower() in KNOWN})
+    """The known benchmarks the run's tests read.
+
+    Those they score, and the default benchmark an acceptance workload draws
+    from when its test scores none.
+    """
+    from ..validation import contract as contract_mod
+
+    try:
+        tests = contract_mod.run_tests(task_data, 1)
+    except Exception:
+        return [DEFAULT_BENCHMARK]
+    found = {
+        str(name).lower()
+        for test in tests
+        for name in test.benchmarks
+        if str(name).lower() in KNOWN
+    }
+    if DEFAULT_BENCHMARK in KNOWN and any(
+        DATASET_ACCEPTANCE in test.datasets and not test.benchmarks for test in tests
+    ):
+        found.add(DEFAULT_BENCHMARK)
+    return sorted(found)
 
 
 def stage(
@@ -178,10 +198,12 @@ def models_root(workspace: Path, root: str, benchmark: str, path: str) -> str:
     repo = KNOWN[benchmark]
     if not root or not path or _holds_files(Path(root) / DIRNAME / repo):
         return root
-    overlay = Path(workspace) / DIRNAME / "models_root"
+    source = Path(root).resolve()
+    root_id = hashlib.sha256(os.fsencode(source)).hexdigest()[:16]
+    overlay = Path(workspace) / DIRNAME / "models_root" / root_id
     try:
         overlay.mkdir(parents=True, exist_ok=True)
-        for entry in Path(root).iterdir():
+        for entry in source.iterdir():
             link = overlay / entry.name
             if entry.name != DIRNAME and not link.exists():
                 link.symlink_to(entry)

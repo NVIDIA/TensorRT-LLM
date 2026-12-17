@@ -13,7 +13,7 @@ import weakref
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 import torch
 import torch.distributed as dist
@@ -23,6 +23,12 @@ from torch.distributed.constants import default_pg_timeout
 
 from tensorrt_llm._torch.distributed.initialization import init_torch_distributed
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+from tensorrt_llm._torch.visual_gen.batching import (
+    BatchInfo,
+    DynamicBatchScheduler,
+    split_batch_output,
+)
+from tensorrt_llm._torch.visual_gen.memory_monitor import MemoryReportGatherer, WorkerMemoryMonitor
 from tensorrt_llm._torch.visual_gen.output import PipelineOutput
 from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineLoader
 from tensorrt_llm.bindings.BuildInfo import check_cuda_architecture_supported
@@ -374,6 +380,7 @@ class DiffusionRequest:
     # Set only while the request is in flight on the rank0 -> N-rank hop; see
     # ``DiffusionExecutor._broadcast_request``.
     ref_sizes: Optional[List[int]] = field(default=None, repr=False)
+    batch_info: Optional[BatchInfo] = None
 
     def refs_to_shm(self) -> None:
         """Move reference payloads into shared memory, in place (producer side).
@@ -463,6 +470,8 @@ class DiffusionExecutor:
         req_hmac_key: Optional[bytes] = None,
         resp_hmac_key: Optional[bytes] = None,
         in_client_process: bool = False,
+        report_addr: Optional[str] = None,
+        report_hmac_key: Optional[bytes] = None,
     ):
         self.request_queue_addr = request_queue_addr
         self.response_queue_addr = response_queue_addr
@@ -477,6 +486,17 @@ class DiffusionExecutor:
         self.world_size = dist.get_world_size()
         self.response_queue = queue.Queue()
         self.sender_thread = None
+        if self.world_size > 1:
+            report_info = [(report_addr, report_hmac_key) if self.rank == 0 else (None, None)]
+            dist.broadcast_object_list(report_info, src=0)
+            report_addr, report_hmac_key = report_info[0]
+        self.memory_monitor = WorkerMemoryMonitor(
+            device_id,
+            self.rank,
+            self.world_size,
+            report_addr=report_addr,
+            report_hmac_key=report_hmac_key,
+        )
 
         # Only rank 0 handles IPC
         if self.rank == 0:
@@ -523,36 +543,44 @@ class DiffusionExecutor:
         logger.info(f"Worker {self.device_id}: Loading pipeline")
 
         try:
-            args = self.visual_gen_args
-            loader = PipelineLoader(args, device=f"cuda:{self.device_id}")
-            self.pipeline = loader.load(
-                skip_warmup=args.compilation_config.skip_warmup,
-            )
+            with self.memory_monitor.startup():
+                args = self.visual_gen_args
+                loader = PipelineLoader(args, device=f"cuda:{self.device_id}")
+                self.pipeline = loader.load(
+                    skip_warmup=args.compilation_config.skip_warmup,
+                )
+                self.memory_monitor.claim_weights(self.pipeline)
 
         except Exception as e:
             logger.error(f"Worker {self.device_id}: Failed to load pipeline: {e}")
             raise
 
-        logger.info(f"Worker {self.device_id}: Pipeline ready")
+        try:
+            self.memory_monitor.arm()
+            logger.info(f"Worker {self.device_id}: Pipeline ready")
 
-        # Sync all workers
-        dist.barrier()
+            # Sync all workers
+            dist.barrier()
 
-        # Send READY signal with pipeline metadata for the client.
-        if self.rank == 0:
-            logger.info(f"Worker {self.device_id}: Sending READY")
-            self.response_queue.put(
-                DiffusionResponse(
-                    request_id=-1,
-                    output={
-                        "status": "READY",
-                        "default_generation_params": self.pipeline.default_generation_params,
-                        "extra_param_specs": self.pipeline.extra_param_specs,
-                        "supports_image_edit": self.pipeline.supports_image_edit,
-                        "ref_slot_specs": self.pipeline.ref_slot_specs,
-                    },
+            # Send READY signal with pipeline metadata for the client.
+            if self.rank == 0:
+                logger.info(f"Worker {self.device_id}: Sending READY")
+                self.response_queue.put(
+                    DiffusionResponse(request_id=-1, output=self._ready_payload())
                 )
-            )
+        except BaseException:
+            self.memory_monitor.release()
+            raise
+
+    def _ready_payload(self) -> Dict[str, Any]:
+        """What the READY signal tells the client about the loaded pipeline."""
+        return {
+            "status": "READY",
+            "default_generation_params": self.pipeline.default_generation_params,
+            "extra_param_specs": self.pipeline.extra_param_specs,
+            "supports_image_edit": self.pipeline.supports_image_edit,
+            "ref_slot_specs": self.pipeline.ref_slot_specs,
+        }
 
     def _broadcast_request(self, req: Optional[DiffusionRequest]) -> Optional[DiffusionRequest]:
         """Send one request from rank0 to every rank.
@@ -604,10 +632,27 @@ class DiffusionExecutor:
 
     def serve_forever(self):
         """Main execution loop."""
+        config = self.visual_gen_args.batching_config
+        scheduler = DynamicBatchScheduler(
+            max_batch_size=config.max_batch_size,
+            max_queue_delay_ms=config.max_queue_delay_ms,
+        )
+        batching_enabled = (
+            self.pipeline.supports_dynamic_batching and self.visual_gen_args.cache_config is None
+        )
+        if config.max_batch_size > 1 and not batching_enabled:
+            logger.warning(
+                "Dynamic batching is inactive: the pipeline must support request batching "
+                "and cache_config must be unset. Requests will run independently."
+            )
         while True:
             req = None
             if self.rank == 0:
-                req = self.requests_ipc.get()
+                req = scheduler.next_request(
+                    self.requests_ipc.get,
+                    self.requests_ipc.poll,
+                    enabled=batching_enabled,
+                )
                 if req is not None:
                     req.refs_from_shm()
                 logger.info(f"Worker {self.device_id}: Request available")
@@ -625,6 +670,11 @@ class DiffusionExecutor:
                 break
 
             logger.info(f"Worker {self.device_id}: Processing request {req.request_id}")
+            if req.batch_info is not None:
+                logger.info(
+                    f"Dynamic batch: requests={req.batch_info.request_ids}, "
+                    f"images={sum(req.batch_info.sample_counts)}"
+                )
             self.process_request(req)
 
     def _merge_defaults(self, req: DiffusionRequest):
@@ -663,7 +713,9 @@ class DiffusionExecutor:
                     params.extra_params[key] = spec.default
 
     def process_request(self, req: DiffusionRequest):
-        """Process a single request."""
+        """Run one pipeline call and respond to every original request."""
+        request_ids = req.batch_info.request_ids if req.batch_info else (req.request_id,)
+        pending_request_ids = deque(request_ids)
         log_cuda_memory = _cuda_memory_logging_enabled()
         if log_cuda_memory:
             self._reset_cuda_peak_memory_stats()
@@ -681,10 +733,19 @@ class DiffusionExecutor:
                 and self.pipeline._warmed_up_shapes
                 and cache_key not in self.pipeline._warmed_up_shapes
             ):
+                if self.pipeline._uses_blockwise_cuda_graphs():
+                    # Block graphs are captured only during warmup.
+                    slower = (
+                        "It runs without CUDA graphs, and its first request is also slower "
+                        "due to torch.compile recompilation."
+                    )
+                else:
+                    slower = (
+                        "First request with this shape will be slower due to "
+                        "torch.compile recompilation or CUDA graph capture."
+                    )
                 logger.warning(
-                    f"Requested shape {cache_key} was not warmed up. "
-                    f"First request with this shape will be slower due to "
-                    f"torch.compile recompilation or CUDA graph capture. "
+                    f"Requested shape {cache_key} was not warmed up. {slower} "
                     f"Warmed-up shapes: {self.pipeline._warmed_up_shapes}"
                 )
             output = self.pipeline.run_inference(req)
@@ -693,29 +754,43 @@ class DiffusionExecutor:
             generation = time.perf_counter() - generation_start  # seconds
 
             if self.rank == 0:
+                outputs = split_batch_output(output, req.batch_info) if req.batch_info else [output]
                 # CUDA IPC handles are invalid within the producing process, so
                 # a same-process client takes the media via in-process handoff.
-                output.to_handle(local=self.in_client_process)
-                self.response_queue.put(
-                    DiffusionResponse(
-                        request_id=req.request_id,
-                        output=output,
-                        generation=generation,
-                    )
-                )
+                for request_id, request_output in zip(request_ids, outputs, strict=True):
+                    try:
+                        request_output.to_handle(local=self.in_client_process)
+                    except Exception as e:
+                        logger.error(f"Worker {self.device_id}: Output handoff failed: {e}")
+                        response = DiffusionResponse(
+                            request_id=request_id,
+                            error_msg=str(e),
+                            error_type=self.pipeline.classify_request_failure(e),
+                        )
+                    else:
+                        response = DiffusionResponse(
+                            request_id=request_id,
+                            output=request_output,
+                            generation=generation,
+                        )
+                    self.response_queue.put(response)
+                    pending_request_ids.popleft()
         except Exception as e:
             if log_cuda_memory:
                 self._log_cuda_peak_memory(req.request_id)
             logger.error(f"Worker {self.device_id}: Error: {e}")
             logger.error(traceback.format_exc())
             if self.rank == 0:
-                self.response_queue.put(
-                    DiffusionResponse(
-                        request_id=req.request_id,
-                        error_msg=str(e),
-                        error_type=self.pipeline.classify_request_failure(e),
+                for request_id in pending_request_ids:
+                    self.response_queue.put(
+                        DiffusionResponse(
+                            request_id=request_id,
+                            error_msg=str(e),
+                            error_type=self.pipeline.classify_request_failure(e),
+                        )
                     )
-                )
+            # After the error response is queued: the report takes a while.
+            self.memory_monitor.report_error(e)
 
     def _reset_cuda_peak_memory_stats(self) -> None:
         """Reset CUDA peak memory stats for this worker if CUDA is available."""
@@ -763,6 +838,9 @@ def run_diffusion_worker(
     in_client_process: bool = False,
     parent_pid: Optional[int] = None,
     use_client_store: bool = False,
+    report_addr: Optional[str] = None,
+    report_hmac_key: Optional[bytes] = None,
+    executor_factory: Optional[Callable[..., DiffusionExecutor]] = None,
 ):
     """Entry point for worker process.
 
@@ -772,6 +850,14 @@ def run_diffusion_worker(
 
     ``use_client_store``: Connect to a coordinator-owned TCPStore at
     ``master_addr:master_port`` that stays alive until this worker exits.
+
+    ``report_addr`` / ``report_hmac_key``: Coordinator ZMQ ROUTER endpoint and
+    32-byte HMAC key for on-demand GPU memory reports. Rank 0 receives them from
+    ``DiffusionRemoteClient`` and broadcasts them to non-zero ranks when
+    ``world_size > 1``.
+
+    ``executor_factory``: Builds the executor this worker runs; called with
+    ``DiffusionExecutor``'s arguments. ``None`` builds a ``DiffusionExecutor``.
     """
     # This native watchdog starts before CUDA, distributed, or model
     # initialization and does not depend on the Python GIL. It follows the
@@ -835,7 +921,9 @@ def run_diffusion_worker(
             device_id=torch.device(f"cuda:{device_id}") if torch.cuda.is_available() else None,
         )
 
-        executor = DiffusionExecutor(
+        if executor_factory is None:
+            executor_factory = DiffusionExecutor
+        executor = executor_factory(
             request_queue_addr=request_queue_addr,
             response_queue_addr=response_queue_addr,
             device_id=device_id,
@@ -843,8 +931,13 @@ def run_diffusion_worker(
             req_hmac_key=req_hmac_key,
             resp_hmac_key=resp_hmac_key,
             in_client_process=in_client_process,
+            report_addr=report_addr,
+            report_hmac_key=report_hmac_key,
         )
-        executor.serve_forever()
+        try:
+            executor.serve_forever()
+        finally:
+            executor.memory_monitor.release()
         if executor.pipeline is not None:
             executor.pipeline.cleanup()
         dist.destroy_process_group()
@@ -904,6 +997,19 @@ class DiffusionRemoteClient:
         ext = _detect_external_launch()
 
         try:
+            # Generate shared HMAC keys for IPC authentication and bind the
+            # on-demand report gatherer before drawing inference ports so
+            # find_free_port() cannot return the gatherer's bound port.
+            # Single-node workers all live on loopback; multi-node external
+            # launchers connect from sibling nodes over the cluster network.
+            self.req_hmac_key = os.urandom(32)
+            self.resp_hmac_key = os.urandom(32)
+            self.report_hmac_key = os.urandom(32)
+            report_bind = "tcp://127.0.0.1:*" if ext is None else "tcp://0.0.0.0:*"
+            self._memory_report_gatherer: Optional[MemoryReportGatherer] = MemoryReportGatherer(
+                report_bind, self.report_hmac_key, self.n_workers
+            )
+
             if ext is None:
                 # Single-node: coordinator spawns all workers locally
                 # Setup distributed env
@@ -929,7 +1035,7 @@ class DiffusionRemoteClient:
 
             else:
                 # rank == 0 guaranteed — ranks 1..N-1 exited in VisualGen.__init__
-                rank, local_rank, world_size, master_addr, master_port = ext
+                _, _, _, master_addr, master_port = ext
                 req_port = find_free_port()
                 resp_port = find_free_port()
                 self.master_addr = master_addr
@@ -939,9 +1045,8 @@ class DiffusionRemoteClient:
                 self.req_addr_connect = f"tcp://{master_addr}:{req_port}"
                 self.resp_addr_connect = f"tcp://{master_addr}:{resp_port}"
 
-            # Generate shared HMAC keys for IPC authentication
-            self.req_hmac_key = os.urandom(32)
-            self.resp_hmac_key = os.urandom(32)
+            report_host = "127.0.0.1" if ext is None else self.master_addr
+            self.report_addr_connect = f"tcp://{report_host}:{self._memory_report_gatherer.port}"
 
             # IPC setup
             self.requests_ipc = None
@@ -992,6 +1097,7 @@ class DiffusionRemoteClient:
             # and before startup can block or fail.
             _register_atexit(DiffusionRemoteClient._atexit_shutdown, weakref.ref(self))
         except BaseException:
+            self._close_memory_report_gatherer()
             self._rendezvous_store = None
             raise
 
@@ -1016,10 +1122,13 @@ class DiffusionRemoteClient:
                             "visual_gen_args": self.args,
                             "req_hmac_key": self.req_hmac_key,
                             "resp_hmac_key": self.resp_hmac_key,
+                            "report_addr": self.report_addr_connect,
+                            "report_hmac_key": self.report_hmac_key,
                             "log_level": logger.level,
                             "local_rank": rank,
                             "parent_pid": parent_pid,
                             "use_client_store": True,
+                            "executor_factory": self._executor_factory(),
                         },
                     )
                     self.worker_processes.append(p)
@@ -1037,6 +1146,7 @@ class DiffusionRemoteClient:
                 # External launch: rank 0 runs its own worker in a background thread.
                 # Other nodes' workers are already running (they were launched by the
                 # external launcher and will connect to our ZMQ server once it binds).
+                rank, local_rank, _, master_addr, master_port = ext
                 self._ext_worker_thread = _Thread(
                     target=run_diffusion_worker,
                     kwargs={
@@ -1049,12 +1159,19 @@ class DiffusionRemoteClient:
                         "visual_gen_args": self.args,
                         "req_hmac_key": self.req_hmac_key,
                         "resp_hmac_key": self.resp_hmac_key,
+                        "report_addr": self.report_addr_connect,
+                        "report_hmac_key": self.report_hmac_key,
                         "log_level": logger.level,
                         "local_rank": local_rank,
                         "in_client_process": True,
+                        "executor_factory": self._executor_factory(),
                     },
                     daemon=True,
                 )
+                # The in-process worker and an MP4 encode share this process's GPU work: select
+                # the serial feed unless the operator exported a value (see
+                # tensorrt_llm/media/encoding.py).
+                os.environ.setdefault("TRTLLM_VIDEO_ENCODING_PIPE", "serial")
                 self._ext_worker_thread.start()
                 self._monitor_worker_liveness = True
 
@@ -1062,6 +1179,14 @@ class DiffusionRemoteClient:
         except BaseException:
             self.shutdown()
             raise
+
+    # The executor a worker of this client runs.
+    executor_class = DiffusionExecutor
+
+    def _executor_factory(self) -> Callable[..., DiffusionExecutor]:
+        """What a worker calls, with ``DiffusionExecutor``'s arguments, to build
+        its executor. Picklable: it crosses to a spawned worker process."""
+        return self.executor_class
 
     @staticmethod
     def _atexit_shutdown(
@@ -1218,27 +1343,29 @@ class DiffusionRemoteClient:
         except RuntimeError as e:
             logger.warning(f"DiffusionClient: Failed to release request {request.request_id}: {e}")
 
-    def _process_requests(self):
-        """Process pending requests."""
+    def _process_requests(self, max_requests: int = 1):
+        """Send a bounded burst before polling responses so queued peers can batch."""
         req = None
         try:
-            if self._request_to_send is None:
-                req = self.pending_requests.get(timeout=POLL_TIMEOUT)
-                if req is None:
-                    try:
-                        self._send_shutdown()
-                    finally:
-                        self.shutdown_event.set()
-                    return
-                self._request_to_send = req
+            for index in range(max_requests):
+                if self._request_to_send is None:
+                    req = self.pending_requests.get(timeout=POLL_TIMEOUT if index == 0 else 0)
+                    if req is None:
+                        try:
+                            self._send_shutdown()
+                        finally:
+                            self.shutdown_event.set()
+                        return
+                    self._request_to_send = req
 
-            req = self._request_to_send
-            logger.info(f"DiffusionClient: Sending request {req.request_id}")
-            self.requests_ipc.put_nowait(req)
-            self._request_to_send = None
-            # Once the request has been handed to the workers it becomes the
-            # in-flight ("active") request from the client's perspective.
-            self._iter_stats.record_request_started(req.request_id, self.pending_requests.qsize())
+                req = self._request_to_send
+                logger.info(f"DiffusionClient: Sending request {req.request_id}")
+                self.requests_ipc.put_nowait(req)
+                self._request_to_send = None
+                # The client tracks requests handed to workers as in flight.
+                self._iter_stats.record_request_started(
+                    req.request_id, self.pending_requests.qsize()
+                )
         except queue.Empty:
             pass
         except zmq.Again:
@@ -1253,10 +1380,12 @@ class DiffusionRemoteClient:
             logger.error(f"DiffusionClient: Error sending request: {e}")
             logger.error(traceback.format_exc())
 
-    def _process_responses(self):
-        """Poll and process responses."""
+    def _process_responses(self, max_responses: int = 1):
+        """Poll once, then drain a bounded burst of already-ready responses."""
         try:
-            if self.responses_ipc.poll(timeout=POLL_TIMEOUT):
+            for index in range(max_responses):
+                if not self.responses_ipc.poll(timeout=POLL_TIMEOUT if index == 0 else 0):
+                    break
                 response = self.responses_ipc.get()
                 if isinstance(response, DiffusionResponse):
                     if response.request_id == -1:
@@ -1315,6 +1444,31 @@ class DiffusionRemoteClient:
         """Return a single snapshot of the current state (no buffering)."""
         return self._iter_stats.current_snapshot(self.pending_requests.qsize())
 
+    def _close_memory_report_gatherer(
+        self, reason: str = MemoryReportGatherer.SHUTTING_DOWN
+    ) -> None:
+        gatherer = getattr(self, "_memory_report_gatherer", None)
+        if gatherer is not None:
+            self._memory_report_gatherer = None
+            gatherer.close(reason=reason)
+
+    def get_memory_report(self, timeout: float = 30.0) -> list[dict]:
+        """Gather one structured GPU memory report per worker rank, rank 0 first."""
+        from tensorrt_llm._torch.memory.monitor.triggers import unavailable_report
+
+        timeout = MemoryReportGatherer.validate_timeout(timeout)
+        if self._worker_failure is not None:
+            return [
+                unavailable_report(rank, self._worker_failure) for rank in range(self.n_workers)
+            ]
+        gatherer = getattr(self, "_memory_report_gatherer", None)
+        if gatherer is None:
+            return [
+                unavailable_report(rank, MemoryReportGatherer.SHUTTING_DOWN)
+                for rank in range(self.n_workers)
+            ]
+        return gatherer.gather(timeout=timeout)
+
     async def abandon_request_id(self, request_id: int):
         """Mark a request id as abandoned and drop any cached response.
 
@@ -1369,8 +1523,8 @@ class DiffusionRemoteClient:
             if worker_failure is not None:
                 self._abort_worker_group(worker_failure)
             if self._worker_failure is None:
-                self._process_requests()
-                self._process_responses()
+                self._process_requests(max_requests=self.args.batching_config.max_batch_size)
+                self._process_responses(max_responses=self.args.batching_config.max_batch_size)
             await asyncio.sleep(0.001)  # Yield control to allow other coroutines to run
 
         self._cleanup_ipc()
@@ -1420,6 +1574,7 @@ class DiffusionRemoteClient:
         logger.error(self._worker_failure)
         self.shutdown_event.set()
         self.response_event.set()
+        self._close_memory_report_gatherer(reason=worker_failure)
 
         try:
             # A surviving rank may be blocked in a collective that can never
@@ -1487,6 +1642,7 @@ class DiffusionRemoteClient:
         shutdown_error = None
         try:
             logger.info("DiffusionClient: Shutting down")
+            self._close_memory_report_gatherer()
 
             worker_spawner = getattr(self, "_worker_spawner", None)
             if worker_spawner is not None:
@@ -1544,6 +1700,7 @@ class DiffusionRemoteClient:
                 shutdown_error = e
             logger.error(f"DiffusionClient: Error stopping workers: {e}")
         finally:
+            self._close_memory_report_gatherer()
             self._rendezvous_store = None
             self._shutdown_error = shutdown_error
             self._shutdown_complete.set()
