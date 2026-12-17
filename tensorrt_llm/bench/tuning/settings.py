@@ -87,7 +87,8 @@ def resolve_benchmark_kv_cache_quant(
             llm_options = update_llm_args_with_extra_dict(
                 llm_options, extra_options, explicit_cli_keys=explicit_cli_keys
             )
-        if llm_options.get("modeling_v2") != "off":
+        checkpoint_dir = str(model)
+        with _routing_environment(llm_options.get("env_overrides")):
             # Model defaults mutate nested configs; keep the caller's options intact.
             llm_args = TorchLlmArgs(
                 **{
@@ -103,32 +104,36 @@ def resolve_benchmark_kv_cache_quant(
                 load_format=llm_args.load_format,
                 partial_model_loading=llm_args.is_partial_model_loading,
             )
-            checkpoint_dir = str(model)
             try:
                 llm_args = ModelLoader.load_config_and_apply_defaults(
                     checkpoint_dir, llm_args, checkpoint_loader
                 )
-                routing_config = checkpoint_loader.load_config(
-                    checkpoint_dir,
+                load_config_kwargs = dict(
                     trust_remote_code=llm_args.trust_remote_code,
                     mapping=llm_args.parallel_config.to_mapping(),
                     spec_config=llm_args.speculative_config,
                     mm_encoder_only=llm_args.mm_encoder_only,
+                    disable_mm_encoder=llm_args.disable_mm_encoder,
                     attn_backend=llm_args.attn_backend,
                     sparse_attention_config=llm_args.sparse_attention_config,
                     moe_backend=llm_args.moe_config.backend,
                     moe_tactic=llm_args.moe_config.tactic,
                     moe_load_balancer=llm_args.moe_config.load_balancer,
-                    model_kwargs=llm_args.model_kwargs,
+                    lora_config=llm_args.lora_config,
+                )
+                if llm_args.model_kwargs is not None:
+                    load_config_kwargs["model_kwargs"] = llm_args.model_kwargs
+                routing_config = checkpoint_loader.load_config(checkpoint_dir, **load_config_kwargs)
+                # Bench runs on the driver; the engine checks agreement across workers.
+                target = (
+                    None
+                    if llm_args.modeling_v2 == "off"
+                    else modeling_v2_resolve(routing_config, llm_args)
                 )
             finally:
                 checkpoint_loader.cleanup()
-            # Bench runs on the driver; the engine checks agreement across workers.
-            with _routing_environment(llm_args.env_overrides):
-                target = modeling_v2_resolve(routing_config, llm_args)
-            if target is not None:
-                config = replace(routing_config, modeling_v2_target=target)
-                kv_cache_dtype = llm_args.kv_cache_config.dtype
+        config = replace(routing_config, modeling_v2_target=target)
+        kv_cache_dtype = llm_args.kv_cache_config.dtype
 
     validate_and_set_kv_cache_quant(config, kv_cache_dtype)
     return config
