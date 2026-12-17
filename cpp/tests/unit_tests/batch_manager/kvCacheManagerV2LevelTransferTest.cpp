@@ -739,6 +739,33 @@ TEST(KvCacheManagerV2LevelTableTest, UpgradeEvictionQueuedEncodedPageSurvivesHos
         auto const st = manager->getStorageStatistics(CacheLevel{lvl});
         EXPECT_EQ(st[PoolGroupIndex{0}].free + st[PoolGroupIndex{0}].evictable, st[PoolGroupIndex{0}].total);
     }
+
+    // H4: Close a suspended request directly while its upgraded gpu.lo page is detached and queued for eviction ->
+    // its old gpu.lo slot must return to `free` (not stay stranded in `evictable`), while B stays reusable at gpu.hi.
+    auto const tokens2 = makeTokenVec(2400, 4);
+    auto cacheA2 = manager->createKvCache({}, {}, RequestIdType{5});
+    auto cacheB2 = manager->createKvCache({}, {}, RequestIdType{6});
+    ASSERT_TRUE(cacheA2->resume(reinterpret_cast<CUstream>(stream)));
+    ASSERT_TRUE(cacheB2->resume(reinterpret_cast<CUstream>(stream)));
+    ASSERT_TRUE(cacheA2->resize(4, 4));
+    ASSERT_TRUE(cacheB2->resize(4, 4));
+    cacheA2->commit(toSpan(tokens2));
+    ASSERT_EQ(KvCache::transferBlocks({cacheA2.get()}, {{BlockOrdinal{0}}}, CacheLevel{1})[0].moved.size(), 1U);
+    cacheA2->suspend();
+    ASSERT_TRUE(cacheA2->pageInfo(LayerGroupId{0})[0].queued);
+    auto const loBeforeUpgrade = manager->getStorageStatistics(CacheLevel{1})[PoolGroupIndex{0}];
+    cacheB2->commit(toSpan(tokens2));
+    // Close A2 immediately without resuming it -> detached queued gpu.lo page must be excluded and freed!
+    cacheA2->close();
+    auto const loAfterClose = manager->getStorageStatistics(CacheLevel{1})[PoolGroupIndex{0}];
+    EXPECT_EQ(loAfterClose.free, loBeforeUpgrade.free + 1);
+    EXPECT_EQ(loAfterClose.evictable, loBeforeUpgrade.evictable - 1);
+    auto cacheC2 = manager->createKvCache({}, toSpan(tokens2), RequestIdType{7});
+    ASSERT_TRUE(cacheC2->resume(reinterpret_cast<CUstream>(stream)));
+    EXPECT_EQ(cacheC2->pageInfo(LayerGroupId{0})[0].level, 0);
+    cacheC2->close();
+    cacheB2->close();
+
     manager->shutdown();
     cudaStreamDestroy(stream);
 }
