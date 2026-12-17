@@ -2267,72 +2267,54 @@ DEEPSEEKV4_PRO_4GPU_MIN_MEMORY_MIB = 280000
 @pytest.mark.skip_device_not_contain(["GB300"])
 @pytest.mark.timeout(GSM8K_TEST_TIMEOUT)
 class TestDeepSeekV41(LlmapiAccuracyTestHarness):
-    MODEL_PATH = f"{llm_models_root()}/DeepSeek-V4.1-Flash"
+    MODEL_PATH = f"{llm_models_root()}/DeepSeek-V4.1-Flash-1017-NVFP4"
+    MXFP4_MODEL_PATH = f"{llm_models_root()}/DeepSeek-V4.1-Flash"
 
-    # Checkpoint suffix: DeepSeek's MXFP4 experts, NVFP4 experts, and NVFP4 experts with MXFP4 Engram tables.
-    # A case that loads a suffixed checkpoint names it with prefetch_model_dir. Page-cache warming
-    # and the CI shard split read that marker before MODEL_PATH.
-    # nvfp4-dp8 is the GB200 two-node gate: its GB200/GB300 mark overrides the class-level
-    # GB300-only mark because the closest marker wins.
-    @pytest.mark.parametrize("tp_size,attention_dp,checkpoint", [
+    # The native MXFP4 case overrides the NVFP4 path for page-cache warming and CI sharding.
+    # The DP8 device marker also enables the two-node GB200 test.
+    @pytest.mark.parametrize("tp_size,attention_dp,model_path", [
         pytest.param(4,
                      False,
-                     "",
+                     MXFP4_MODEL_PATH,
                      id="mxfp4-tp4",
+                     marks=[
+                         pytest.mark.skip_less_mpi_world_size(4),
+                         pytest.mark.prefetch_model_dir(MXFP4_MODEL_PATH),
+                     ]),
+        pytest.param(4,
+                     False,
+                     MODEL_PATH,
+                     id="nvfp4-1017-tp4",
                      marks=pytest.mark.skip_less_mpi_world_size(4)),
         pytest.param(4,
-                     False,
-                     "-NVFP4",
-                     id="nvfp4-tp4",
-                     marks=[
-                         pytest.mark.skip_less_mpi_world_size(4),
-                         pytest.mark.prefetch_model_dir(MODEL_PATH + "-NVFP4"),
-                     ]),
-        pytest.param(4,
                      True,
-                     "-NVFP4",
-                     id="nvfp4-dp4",
-                     marks=[
-                         pytest.mark.skip_less_mpi_world_size(4),
-                         pytest.mark.prefetch_model_dir(MODEL_PATH + "-NVFP4"),
-                     ]),
+                     MODEL_PATH,
+                     id="nvfp4-1017-dp4",
+                     marks=pytest.mark.skip_less_mpi_world_size(4)),
         pytest.param(8,
                      False,
-                     "-NVFP4",
-                     id="nvfp4-tp8",
-                     marks=[
-                         pytest.mark.skip_less_mpi_world_size(8),
-                         pytest.mark.prefetch_model_dir(MODEL_PATH + "-NVFP4"),
-                     ]),
+                     MODEL_PATH,
+                     id="nvfp4-1017-tp8",
+                     marks=pytest.mark.skip_less_mpi_world_size(8)),
         pytest.param(8,
                      True,
-                     "-NVFP4",
-                     id="nvfp4-dp8",
+                     MODEL_PATH,
+                     id="nvfp4-1017-dp8",
                      marks=[
                          pytest.mark.skip_less_mpi_world_size(8),
                          pytest.mark.skip_device_not_contain(["GB200", "GB300"
                                                               ]),
-                         pytest.mark.prefetch_model_dir(MODEL_PATH + "-NVFP4"),
                      ]),
-        pytest.param(
-            4,
-            True,
-            "-1017-NVFP4",
-            id="nvfp4-1017-dp4",
-            marks=[
-                pytest.mark.skip_less_mpi_world_size(4),
-                pytest.mark.prefetch_model_dir(MODEL_PATH + "-1017-NVFP4"),
-            ]),
     ])
     def test_gsm8k_dspark(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
                           tp_size: int, attention_dp: bool,
-                          checkpoint: str) -> None:
+                          model_path: str) -> None:
         for name in tuple(os.environ):
             if name.startswith("TRTLLM_V41_"):
                 monkeypatch.delenv(name)
 
         with LLM(
-                self.MODEL_PATH + checkpoint,
+                model_path,
                 tensor_parallel_size=tp_size,
                 moe_expert_parallel_size=tp_size,
                 gpus_per_node=4,
@@ -2369,14 +2351,13 @@ class TestDeepSeekV41(LlmapiAccuracyTestHarness):
                 output.avg_decoded_tokens_per_iter * output.decoding_iter
                 for output in request_outputs) / sum(
                     output.decoding_iter for output in request_outputs)
-            print(f"[AL] DS-V4.1{checkpoint} tp={tp_size} "
+            print(f"[AL] {Path(model_path).name} tp={tp_size} "
                   f"attention_dp={attention_dp}: {acceptance_length:.3f}")
             assert acceptance_length >= 3.0, (
                 f"DSpark acceptance length {acceptance_length:.3f} < 3.0")
 
     @pytest.mark.skip_less_device(4)
     @pytest.mark.threadleak(enabled=False)
-    @pytest.mark.prefetch_model_dir(MODEL_PATH + "-NVFP4")
     def test_breakable_prefill_cuda_graph(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Breakable prefill graphs give eager prefill's greedy tokens on DEP4.
@@ -2401,7 +2382,7 @@ class TestDeepSeekV41(LlmapiAccuracyTestHarness):
 
         def run(backend):
             with LLM(
-                    self.MODEL_PATH + "-NVFP4",
+                    self.MODEL_PATH,
                     tensor_parallel_size=4,
                     moe_expert_parallel_size=4,
                     gpus_per_node=4,

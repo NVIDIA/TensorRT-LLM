@@ -160,8 +160,8 @@ l0_gb300:
   # DSpark Markov chain and forked draft prep over IPC and MNNVL.
   - unittest/_torch/speculative/test_dspark_markov_chain.py
   - unittest/_torch/multi_gpu/test_dspark_draft_prep.py
-  # NVFP4 DSpark accuracy and acceptance gate on attention-DP4: the 1017 export with MXFP4 Engram
-  # tables (its FP8-table variant runs post-merge).
+  # Both DSpark gates use the 1017 NVFP4 checkpoint with MXFP4 Engram tables.
+  - accuracy/test_llm_api_pytorch.py::TestDeepSeekV41::test_gsm8k_dspark[nvfp4-1017-tp4] TIMEOUT (120)
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV41::test_gsm8k_dspark[nvfp4-1017-dp4] TIMEOUT (120)
   - accuracy/test_glm53_flash.py::TestGLM53FlashFP8::test_mtp[tp_size=4-ep_size=4] TIMEOUT (60)
   # GLM-5.3-Flash 1P1D on one tray: TEP2 context and DEP2 generation workers, MTP3, NIXL.
