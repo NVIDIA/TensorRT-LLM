@@ -321,10 +321,22 @@ def test_ffmpeg_encoder_passes_the_saves_preset_and_crf(tmp_path):
     assert cmd[cmd.index("-crf") + 1] == "18"
 
 
-def test_the_preset_variable_is_not_read(tmp_path, monkeypatch):
-    monkeypatch.setenv("TRTLLM_VIDEO_ENCODING_X264_PRESET", "ultrafast")
-    cmd = _encoded_command(tmp_path)
-    assert cmd[cmd.index("-preset") + 1] == "medium"
+@pytest.mark.parametrize("value", ["ultrafast", "", None], ids=["set", "empty", "unset"])
+def test_the_removed_preset_variable_is_named_once_and_not_used(tmp_path, monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv(encoding._REMOVED_PRESET_ENV, raising=False)
+    else:
+        monkeypatch.setenv(encoding._REMOVED_PRESET_ENV, value)
+    monkeypatch.setattr(encoding.logger, "_appeared_keys", set())
+    with mock.patch.object(encoding.logger, "log") as log:
+        commands = [_encoded_command(tmp_path) for _ in range(2)]
+    messages = [" ".join(map(str, call.args[1:])) for call in log.call_args_list]
+    named = [m for m in messages if encoding._REMOVED_PRESET_ENV in m]
+    assert len(named) == (1 if value else 0)
+    # The warning names the setting to use and never echoes the value.
+    assert all("video_encoding_config.x264_preset" in m and "ultrafast" not in m for m in named)
+    for cmd in commands:
+        assert cmd[cmd.index("-preset") + 1] == "medium"
 
 
 # ---------------------------------------------------------------------------

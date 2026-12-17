@@ -81,6 +81,18 @@ class X264Settings(NamedTuple):
 # libx264 settings of the current save; VisualGenOutput.save sets them from VideoEncodingConfig.
 _x264_settings: ContextVar[X264Settings] = ContextVar("x264_settings", default=X264Settings())
 
+# Removed in favour of VideoEncodingConfig; a deployment that still sets it is told once.
+_REMOVED_PRESET_ENV = "TRTLLM_VIDEO_ENCODING_X264_PRESET"
+
+
+def _warn_if_removed_preset_env_set() -> None:
+    if os.environ.get(_REMOVED_PRESET_ENV):
+        logger.warning_once(
+            f"{_REMOVED_PRESET_ENV} is ignored. Set video_encoding_config.x264_preset in the "
+            "VisualGen configuration instead.",
+            key=_REMOVED_PRESET_ENV,
+        )
+
 
 _PIPE_MODE_ENV = "TRTLLM_VIDEO_ENCODING_PIPE"
 _PIPE_MODES = ("serial", "chunked")
@@ -408,6 +420,7 @@ class _FfmpegCliEncoder(_VideoEncoder):
                 audio_output_args = ["-c:a", "aac", "-shortest"]
 
             ffmpeg_path = _get_ffmpeg_path()
+            _warn_if_removed_preset_env_set()
             # VideoEncodingConfig is for MP4 output; other containers keep the defaults.
             x264 = _x264_settings.get() if output_path.lower().endswith(".mp4") else X264Settings()
             cmd = [
@@ -864,16 +877,33 @@ def save_video(
     if output_dir:
         os.makedirs(output_dir, exist_ok=True)
 
+    format, written_path = _video_container(output_path, format)
+    if format not in _VIDEO_CONTAINERS:
+        logger.warning(f"Unsupported video format: {format}, defaulting to mp4")
+    return _save_encoded_video(video, audio, written_path, frame_rate, audio_sample_rate)
+
+
+_VIDEO_CONTAINERS = ("mp4", "avi")
+
+
+def _video_container(output_path: str, format: Optional[str]) -> Tuple[str, str]:
+    """Return the format and path that ``save_video`` writes.
+
+    ``format`` of ``None`` comes from the path's extension; an unsupported format is written
+    as ``.mp4``.
+    """
     if format is None:
         ext = os.path.splitext(output_path)[1].lower()
         format = ext[1:] if ext else "mp4"
     format = format.lower()
+    if format in _VIDEO_CONTAINERS:
+        return format, output_path
+    return format, output_path.rsplit(".", 1)[0] + ".mp4"
 
-    if format in ("mp4", "avi"):
-        return _save_encoded_video(video, audio, output_path, frame_rate, audio_sample_rate)
-    logger.warning(f"Unsupported video format: {format}, defaulting to mp4")
-    output_path = output_path.rsplit(".", 1)[0] + ".mp4"
-    return _save_encoded_video(video, audio, output_path, frame_rate, audio_sample_rate)
+
+def _writes_mp4(output_paths: List[str], format: Optional[str]) -> bool:
+    """Whether ``save_video`` writes an MP4 file for any of ``output_paths``."""
+    return any(_video_container(p, format)[1].lower().endswith(".mp4") for p in output_paths)
 
 
 def video_to_bytes(

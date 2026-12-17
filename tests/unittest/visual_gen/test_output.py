@@ -1084,6 +1084,55 @@ def test_save_keywords_override_the_mp4_settings_of_that_save(tmp_path, save_kwa
     assert encoding._x264_settings.get() == encoding.X264Settings()
 
 
+def test_an_upstream_error_comes_before_the_mp4_settings(tmp_path):
+    output = VisualGenOutput(
+        video=torch.zeros(1, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24, error="boom"
+    )
+    with pytest.raises(RuntimeError, match="boom"):
+        output.save(tmp_path / "out.mp4", x264_crf=99)
+
+
+@pytest.mark.parametrize("name", ["out.png", "out.pt"], ids=["image", "tensor"])
+def test_saves_that_write_no_mp4_ignore_the_mp4_settings(tmp_path, name):
+    if name.endswith(".png"):
+        output = VisualGenOutput(image=torch.zeros(1, 8, 8, 3, dtype=torch.uint8))
+    else:
+        output = VisualGenOutput(video=torch.zeros(1, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24)
+    saved = output.save(tmp_path / name, x264_preset="turbo", x264_crf=99)
+    assert Path(saved).exists()
+
+
+def test_an_avi_save_ignores_the_mp4_settings(tmp_path):
+    output = VisualGenOutput(video=torch.zeros(1, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24)
+    assert _saved_x264_per_file(output, tmp_path / "out.avi", x264_crf=99) == [("medium", "23")]
+
+
+@pytest.mark.parametrize(
+    "names",
+    [["a.avi", "b.mp4"], ["a.avi", "b"], "out.webm"],
+    ids=["mixed_batch", "batch_path_without_suffix", "unsupported_suffix_saved_as_mp4"],
+)
+def test_bad_mp4_settings_are_refused_before_any_file_is_written(tmp_path, names):
+    batch = len(names) if isinstance(names, list) else 1
+    output = VisualGenOutput(video=torch.zeros(batch, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24)
+    path = [tmp_path / n for n in names] if isinstance(names, list) else tmp_path / names
+    with (
+        patch.object(encoding, "_get_video_encoder") as get_encoder,
+        pytest.raises(ValueError, match="x264_crf=99"),
+    ):
+        output.save(path, x264_crf=99)
+    get_encoder.assert_not_called()
+
+
+def test_bad_mp4_settings_are_refused_on_a_host_without_ffmpeg(tmp_path):
+    output = VisualGenOutput(video=torch.zeros(1, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24)
+    with (
+        patch.object(encoding, "_get_video_encoder", return_value=encoding._PurePythonEncoder()),
+        pytest.raises(ValueError, match="x264_preset='turbo'"),
+    ):
+        output.save(tmp_path / "out.mp4", x264_preset="turbo")
+
+
 @pytest.mark.parametrize(
     "save_kwargs",
     [

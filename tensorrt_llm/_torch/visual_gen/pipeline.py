@@ -361,7 +361,7 @@ class BasePipeline(nn.Module):
     supports_blockwise_cuda_graphs: bool = False
     # [completed, total] steps of each denoise loop of the current request; the executor sets
     # a fresh list per request and logs it. None (warmup and direct calls): not recorded.
-    denoise_progress: Optional[List[List[int]]] = None
+    denoise_progress: Optional[List[List[Optional[int]]]] = None
 
     @classmethod
     def resolve_variant(cls, config: "DiffusionPipelineConfig") -> Type["BasePipeline"]:
@@ -478,10 +478,7 @@ class BasePipeline(nn.Module):
         """
         try:
             num_steps = len(timesteps) if hasattr(timesteps, "__len__") else None
-            if num_steps is None and (
-                getattr(self, "_transformer_quant_schedules", {})
-                or self.denoise_progress is not None
-            ):
+            if num_steps is None and getattr(self, "_transformer_quant_schedules", {}):
                 timesteps = tuple(timesteps)
                 num_steps = len(timesteps)
             if not self._is_warmup and num_steps is not None:
@@ -500,8 +497,11 @@ class BasePipeline(nn.Module):
 
         When ``denoise_progress`` is a list, the loop adds one ``[completed, num_steps]``
         entry. A step counts as completed when the loop asks for the next step or ends
-        normally, so a step that raises does not count. A loop that does not use
-        ``_profile_denoise_steps`` wraps its ``enumerate()`` in this method.
+        normally, so a step that raises does not count. Recording never consumes ``steps``
+        ahead of the loop: a ``num_steps`` of ``None`` (an iterable without a length) becomes
+        the completed count when the loop runs out, and stays ``None`` if it stops early.
+        A loop that does not use ``_profile_denoise_steps`` wraps its ``enumerate()`` in
+        this method.
         """
         if self.denoise_progress is None:
             yield from steps
@@ -511,6 +511,8 @@ class BasePipeline(nn.Module):
         for i, t in steps:
             yield i, t
             progress[0] = i + 1
+        if progress[1] is None:
+            progress[1] = progress[0]
 
     def _validate_quant_ignore_steps(self, num_steps: int) -> None:
         """Validate exclusions against the active stage's local step range."""

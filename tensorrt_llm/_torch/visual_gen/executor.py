@@ -887,7 +887,8 @@ class DiffusionExecutor:
         steps = {
             "num_inference_steps": params.num_inference_steps,
             "completed": sum(completed for completed, _ in loops),
-            "total": sum(total for _, total in loops),
+            # Unknown (null) when a loop over steps without a length stopped early.
+            "total": None if any(t is None for _, t in loops) else sum(t for _, t in loops),
             "loops": len(loops),
         }
         output_media = self._output_media or {}

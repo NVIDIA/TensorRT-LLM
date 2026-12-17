@@ -16,7 +16,21 @@ from typing import ClassVar, List, Optional, Union, get_args
 import torch
 
 from tensorrt_llm.llmapi.utils import set_api_status
-from tensorrt_llm.media.encoding import X264Preset, X264Settings, _x264_settings
+from tensorrt_llm.media.encoding import (
+    X264Preset,
+    X264Settings,
+    _resolve_batch_paths,
+    _writes_mp4,
+    _x264_settings,
+)
+
+
+def _check_x264(x264: X264Settings) -> None:
+    """Refuse libx264 settings that ffmpeg would reject."""
+    if x264.preset not in get_args(X264Preset):
+        raise ValueError(f"x264_preset={x264.preset!r} is not a libx264 preset")
+    if isinstance(x264.crf, bool) or not isinstance(x264.crf, int) or not 0 <= x264.crf <= 51:
+        raise ValueError(f"x264_crf={x264.crf!r} is not an integer from 0 to 51")
 
 
 def _infer_format_from_path(
@@ -146,19 +160,12 @@ class VisualGenOutput:
         Raises:
             RuntimeError: When the output carries an upstream error.
             ValueError: When video output lacks a frame rate, when the
-                output carries no media tensor at all, or when the list
-                length does not match the batch size.
+                output carries no media tensor at all, when the list
+                length does not match the batch size, or when the call
+                writes an MP4 with an invalid ``x264_preset`` or ``x264_crf``.
             NotImplementedError: When the output is audio-only or contains
                 action data and a non-tensor format is requested.
         """
-        x264 = X264Settings(
-            preset=self._x264.preset if x264_preset is None else x264_preset,
-            crf=self._x264.crf if x264_crf is None else x264_crf,
-        )
-        if x264.preset not in get_args(X264Preset):
-            raise ValueError(f"x264_preset={x264.preset!r} is not a libx264 preset")
-        if isinstance(x264.crf, bool) or not isinstance(x264.crf, int) or not 0 <= x264.crf <= 51:
-            raise ValueError(f"x264_crf={x264.crf!r} is not an integer from 0 to 51")
         from tensorrt_llm.media.encoding import save_image, save_images, save_video, save_videos
         from tensorrt_llm.media.tensor_payload import is_tensor_format
 
@@ -209,6 +216,17 @@ class VisualGenOutput:
                 )
             asr = audio_sample_rate if audio_sample_rate is not None else self.audio_sample_rate
             asr_value = asr if asr is not None else 24000
+            x264 = X264Settings(
+                preset=self._x264.preset if x264_preset is None else x264_preset,
+                crf=self._x264.crf if x264_crf is None else x264_crf,
+            )
+            # The settings are checked only when this call writes an MP4, before any file.
+            paths = [str(p) for p in path] if is_batch else [str(path)]
+            if is_batch:
+                batch_size = self.video.shape[0] if self.video.dim() == 5 else 1
+                paths = _resolve_batch_paths(paths, batch_size, f".{format}" if format else ".mp4")
+            if _writes_mp4(paths, format):
+                _check_x264(x264)
             token = _x264_settings.set(x264)
             try:
                 if is_batch:

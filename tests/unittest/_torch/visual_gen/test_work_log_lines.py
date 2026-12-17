@@ -116,8 +116,14 @@ def test_engine_line_shows_a_cast_checkpoint():
 
 @pytest.mark.parametrize(
     ("loops", "completed", "total"),
-    [([[49, 49]], 49, 49), ([[20, 49]], 20, 49), ([], 0, 0), ([[3, 3], [5, 5]], 8, 8)],
-    ids=["complete", "stopped", "never_started", "two_loops"],
+    [
+        ([[49, 49]], 49, 49),
+        ([[20, 49]], 20, 49),
+        ([], 0, 0),
+        ([[3, 3], [5, 5]], 8, 8),
+        ([[3, 3], [1, None]], 4, None),
+    ],
+    ids=["complete", "stopped", "never_started", "two_loops", "unsized_loop_stopped"],
 )
 def test_denoise_line_names_the_request_its_parameters_and_steps(loops, completed, total):
     params = VisualGenParams(
@@ -432,6 +438,44 @@ def test_own_denoise_loops_record_their_steps_once_each():
         pass
     _denoise(pipeline)
     assert pipeline.denoise_progress == [[3, 3], [4, 4], [3, 3]]
+
+
+def _steps_taken(pipeline, timesteps, stop_after=None):
+    """Run ``_profile_denoise_steps`` over a generator; return what each step consumed and
+    published, as (items the generator had yielded, published denoise step)."""
+    taken = []
+    published = []
+    pipeline._publish_denoise_step = published.append
+
+    def generator():
+        for t in timesteps:
+            taken.append(t)
+            yield t
+
+    trace = []
+    for i, _ in pipeline._profile_denoise_steps(generator()):
+        trace.append((len(taken), published[-1]))
+        if i == stop_after:
+            break
+    return trace
+
+
+@pytest.mark.parametrize("stop_after", [None, 1], ids=["runs_out", "stops_early"])
+def test_recording_progress_does_not_change_how_a_loop_runs(stop_after):
+    """A loop over steps without a length runs the same with and without the work log:
+    one step taken at a time, and no step count published. Its total is known once it runs
+    out; a loop that stops early keeps it unknown."""
+    logged = _step_pipeline()
+    unlogged = _step_pipeline()
+    unlogged.denoise_progress = None
+    timesteps = (1000, 757, 522)
+    trace = _steps_taken(logged, timesteps, stop_after)
+    assert trace == _steps_taken(unlogged, timesteps, stop_after)
+    assert trace[0] == (1, None)
+    if stop_after is None:
+        assert logged.denoise_progress == [[3, 3]]
+    else:
+        assert logged.denoise_progress == [[1, None]]
 
 
 def test_denoise_outside_a_request_records_nothing():
