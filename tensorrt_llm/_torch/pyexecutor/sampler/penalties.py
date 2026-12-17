@@ -317,10 +317,11 @@ class PenaltyHandler:
         presence = sampling_config.presence_penalty
         frequency = sampling_config.frequency_penalty
         prompt_ignore_length = sampling_config.prompt_ignore_length
-        # min(prompt_ignore_length, inputLen), matching the C++ kernel.
+        # min(prompt_ignore_length, inputLen), matching the C++ kernel. The prompt as
+        # submitted: a recompute grows py_orig_prompt_len over generated tokens.
         prompt_ignore_length = min(
             prompt_ignore_length if prompt_ignore_length is not None else 0,
-            request.py_orig_prompt_len,
+            request.orig_prompt_len,
         )
         if prompt_ignore_length > 0:
             self._needs_prefix = True
@@ -397,7 +398,12 @@ class PenaltyHandler:
         state: "PenaltyHandler._SlotState",
         vocab_size: int,
     ) -> None:
-        """Initialize one regular slot from its prompt exactly once."""
+        """Initialize one regular slot exactly once, from the tokens its request holds.
+
+        That is the prompt, plus any token the request generated before this sampler
+        first sees it. Such tokens come from a disaggregated context server, or from
+        before a pause the request replays. The sampler counts only the tokens it samples.
+        """
         if state.initialized:
             return
 
@@ -406,14 +412,46 @@ class PenaltyHandler:
         counts_cuda = self.store.counts_cuda
         assert counts_cuda is not None
 
-        prompt = request.get_tokens(0)[: request.py_orig_prompt_len]
+        prompt_len = request.py_orig_prompt_len
+        held = request.get_tokens(0)
         state.initialized = True
-        if not prompt:
+        base_row = slot * self._max_beam_width
+        if prompt_len:
+            self._seed_prompt(held[:prompt_len], slot, state, vocab_size)
+
+        # The generated tokens go to the row of the beam that holds them.
+        if len(held) <= prompt_len:
             return
+        num_beams = _get_max_beam_width(request) if state.uses_beam_search else 1
+        rows: list[int] = []
+        generated: list[int] = []
+        for beam in range(num_beams):
+            for token in request.get_tokens(beam)[prompt_len:]:
+                if 0 <= token < vocab_size:
+                    rows.append(base_row + beam)
+                    generated.append(token)
+        if generated:
+            Fusions.update_occurrence_workspace(
+                counts_cuda,
+                self.store.presence_prefix_cuda,
+                self._to_device(rows, torch.int64),
+                self._to_device(generated, torch.int64),
+            )
+
+    def _seed_prompt(
+        self,
+        prompt: list[int],
+        slot: int,
+        state: "PenaltyHandler._SlotState",
+        vocab_size: int,
+    ) -> None:
+        """Count the prompt on every beam row of ``slot``, past its ignored prefix."""
+        counts_cuda = self.store.counts_cuda
+        assert counts_cuda is not None
+        base_row = slot * self._max_beam_width
 
         # One conversion for the whole prompt; the split point is just
         # prompt_ignore_length, so the two groups are plain slices.
-        base_row = slot * self._max_beam_width
         tokens = self._to_device(prompt, torch.int64)
         prefix_tokens = tokens[: state.prompt_ignore_length]
         counted_tokens = tokens[state.prompt_ignore_length :]

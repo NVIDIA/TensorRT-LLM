@@ -345,6 +345,7 @@ def _make_handler_request(
             beam_width=beam_width,
             beam_width_array=None,
         ),
+        orig_prompt_len=len(tokens),
         py_orig_prompt_len=len(tokens),
         py_seq_slot=slot,
         py_return_log_probs=False,
@@ -492,6 +493,105 @@ def test_regular_handler_slot_reuse_does_not_leak_penalties() -> None:
         torch.ones(1, 1, device="cuda"),
     )
     torch.testing.assert_close(logits, expected, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize(
+    "beam_tokens, prompt_len, stored_prompt_len, prompt_ignore_length",
+    [
+        # Disaggregated generation: the first token came from the context server.
+        ([[3, 3, 4, 0]], 3, 3, 1),
+        # The whole prompt is ignored; the received token is still counted.
+        ([[3, 4, 15]], 2, 2, 2),
+        # A Helix rank may hold none of the prompt.
+        ([[5]], 0, 0, 0),
+        # Paused and replayed: the stored prompt length stays the submitted one, and a
+        # token generated twice counts twice.
+        ([[3, 4, 5, 5]], 2, 2, 0),
+        # Held ids outside the vocabulary (beam padding included) are not counted.
+        ([[3, 4, -1, 16, 5]], 2, 2, 0),
+        ([[3, 4, -1, 16]], 2, 2, 0),
+        # Recomputed: the stored prompt length grows over the generated tokens, but the
+        # ignored prefix stays within the prompt as submitted.
+        ([[3, 4, 5, 6]], 2, 4, 3),
+        # Disaggregated beam search: each beam received its own first token.
+        ([[3, 4, 15], [3, 4, 0]], 2, 2, 0),
+    ],
+    ids=[
+        "disagg-first-token",
+        "whole-prompt-ignored",
+        "empty-prompt-slice",
+        "paused",
+        "out-of-vocab",
+        "all-out-of-vocab",
+        "recomputed",
+        "disagg-beams",
+    ],
+)
+def test_regular_handler_seeds_tokens_held_before_its_first_step(
+    beam_tokens: list[list[int]],
+    prompt_len: int,
+    stored_prompt_len: int,
+    prompt_ignore_length: int,
+) -> None:
+    """A request that reaches its slot already holding generated tokens counts them.
+
+    The sampler counts only the tokens it samples. So the tokens received from a context
+    server or generated before a pause are seeded with the prompt, per beam.
+    """
+    vocab, slot, num_beams = 16, 1, len(beam_tokens)
+    handler = PenaltyHandler(max_num_sequences=2, max_beam_width=num_beams, device="cuda")
+    request = _make_handler_request(
+        slot=slot,
+        tokens=beam_tokens[0],
+        prompt_ignore_length=prompt_ignore_length,
+        beam_width=num_beams,
+    )
+    request.get_tokens = lambda beam: beam_tokens[beam]
+    request.orig_prompt_len = prompt_len
+    request.py_orig_prompt_len = stored_prompt_len
+    _admit(handler, request, slot)
+
+    beam_kwargs = {}
+    if num_beams > 1:
+        # Every beam continues itself.
+        predecessors = torch.arange(num_beams, dtype=torch.int32, device="cuda")
+        beam_kwargs = dict(
+            request_num_beams=torch.tensor([num_beams], dtype=torch.int32),
+            predecessor_beams=predecessors.expand(2, num_beams).contiguous(),
+        )
+    new_tokens = torch.zeros(1, 2, num_beams, dtype=torch.int32, device="cuda")
+
+    def step() -> None:
+        handler.apply(
+            torch.zeros(num_beams, vocab, device="cuda"),
+            [request],
+            new_tokens=new_tokens,
+            seq_slots=torch.tensor([slot], dtype=torch.int64, device="cuda"),
+            request_offsets=torch.zeros(1, dtype=torch.int32),
+            request_num_steps=torch.tensor([1], dtype=torch.int32),
+            **beam_kwargs,
+        )
+
+    step()
+    ignored = min(prompt_ignore_length, prompt_len)
+    expected_counts = torch.zeros(num_beams, vocab, dtype=torch.int32)
+    for beam, tokens in enumerate(beam_tokens):
+        for token in tokens[ignored:]:
+            if 0 <= token < vocab:
+                expected_counts[beam, token] += 1
+    counts = handler.store.counts_cuda[slot * num_beams : (slot + 1) * num_beams]
+    torch.testing.assert_close(counts.cpu(), expected_counts, rtol=0, atol=0)
+
+    # The next step counts the token sampled in this one, without seeding again.
+    new_tokens[0, slot] = 7
+    step()
+    expected_counts[:, 7] += 1
+    torch.testing.assert_close(counts.cpu(), expected_counts, rtol=0, atol=0)
+    if ignored:
+        expected_prefix = torch.zeros(vocab, dtype=torch.bool)
+        expected_prefix[beam_tokens[0][:ignored]] = True
+        prefix = handler.store.presence_prefix_cuda[slot].cpu()
+        torch.testing.assert_close(prefix, expected_prefix, rtol=0, atol=0)
 
 
 BEAM_PAD = -1
