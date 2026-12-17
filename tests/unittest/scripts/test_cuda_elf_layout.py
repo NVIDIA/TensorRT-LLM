@@ -89,7 +89,7 @@ def test_cuda_layout_final_kinds_and_relink(tmp_path: Path, linker: str) -> None
     }
     if linker in ("lld_global", "lld_target"):
         version = subprocess.run(
-            ["cmake", "--version"], capture_output=True, text=True, check=True
+            ["cmake", "--version"], capture_output=True, text=True, check=True, timeout=30
         ).stdout.split()[2]
         if tuple(int(part) for part in version.split(".")[:2]) < (3, 29):
             pytest.skip("CMake 3.29 is required for LINKER_TYPE")
@@ -125,7 +125,11 @@ endforeach()
     )
     for name in ("libshared.so", "libmodule.so", "program"):
         result = subprocess.run(
-            ["readelf", "-SW", str(build / name)], capture_output=True, text=True, check=True
+            ["readelf", "-SW", str(build / name)],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
         )
         sections = {
             match[1]: (int(match[2], 16), int(match[3], 16))

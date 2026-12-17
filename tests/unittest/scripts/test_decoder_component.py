@@ -127,6 +127,7 @@ else()
     message(FATAL_ERROR "Linux facade must not whole-archive shard implementations")
   endif()
   foreach(shard decoder_attention_0 decoder_attention_1)
+    set_target_properties(${{shard}} PROPERTIES OUTPUT_NAME "test_${{shard}}")
     get_target_property(layout ${{shard}} TLLM_CUDA_ELF_LAYOUT)
     if(NOT layout)
       message(FATAL_ERROR "Decoder shard lacks the CUDA ELF layout policy")
@@ -180,13 +181,17 @@ tllm_check_kernel_source_ownership(TARGETS tllm_kernel_mmha {ownership_options})
         return
     libraries = [Path(line) for line in manifest.read_text().splitlines()]
     assert [path.name for path in libraries] == [
-        "libdecoder_attention_0.so",
-        "libdecoder_attention_1.so",
+        "libtest_decoder_attention_0.so",
+        "libtest_decoder_attention_1.so",
     ]
     symbols = []
     for path in libraries:
         result = subprocess.run(
-            ["nm", "-D", "--defined-only", str(path)], capture_output=True, text=True, check=True
+            ["nm", "-D", "--defined-only", str(path)],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
         )
         symbols.append({line.split()[-1] for line in result.stdout.splitlines()})
     assert "cascade_workspace" in symbols[0]
