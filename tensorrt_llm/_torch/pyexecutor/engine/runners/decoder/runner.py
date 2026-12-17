@@ -549,6 +549,10 @@ class DecoderRunner(ScheduledModelRunner):
             except BaseException:
                 # A failed step issues none of its packed copies, so forget the shadows recorded for them too.
                 step_inputs.discard()
+                # Likewise the slot ids such a pack staged (spec_slot_ids_changed_only).
+                spec_metadata = getattr(getattr(self, "_metadata", None), "spec_metadata", None)
+                if isinstance(spec_metadata, SpecMetadata):
+                    spec_metadata.forget_batch_slot_ids_upload()
                 if self._h2d_cache is not None:
                     self._h2d_cache.clear()
                 # The copy plan's pack likewise: discarding it runs the staged copies' on_drop callbacks, so the
