@@ -139,7 +139,7 @@ class HostMailbox:
         self.slot_stride = max_tokens * hidden_size // 2 * 8
         self.rank_stride = 3 * self.slot_stride
         total = self.rank_stride * self.world
-        path = f"/dev/shm/trtllm_v2_hostmail_ar_{key}"
+        path = f"/dev/shm/trtllm_v2_hostmail_ar_{key}"  # nosec B108 - rank 0 creates it with O_EXCL and mode 0600
         # Startup is agreed by the group: rank 0 reports whether the file exists at its size (the broadcast is
         # also the barrier that orders the opens after the creation), and every rank reports whether it mapped
         # and registered it. A rank that fails makes every rank raise: no rank keeps a mailbox its peers lack.
