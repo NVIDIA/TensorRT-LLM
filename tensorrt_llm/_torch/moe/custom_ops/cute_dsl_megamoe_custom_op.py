@@ -2942,8 +2942,8 @@ if IS_MEGAMOE_OP_AVAILABLE:
             return nbytes
 
     def _evict_stale_symm_provider(
-        cache: dict[Tuple, MegaMoeSymmMemProvider],
-        cache_key: Tuple,
+        cache: dict[tuple, MegaMoeSymmMemProvider],
+        cache_key: tuple,
         cached: MegaMoeSymmMemProvider,
     ) -> None:
         """Drop and release a cached provider bound to a dead EP process group."""
@@ -3231,8 +3231,10 @@ if IS_MEGAMOE_OP_AVAILABLE:
         # Prune fence keys pairing with the dying scratch shared buffers: a
         # future allocation on the recycled VA must re-fence (ABA).
         _dead_shared = {
-            int(_p.get_regions().shared_workspace.data_ptr())
+            int(regions.shared_workspace.data_ptr())
             for _p in _MEGAMOE_PROFILING_SCRATCH_CACHE.values()
+            for regions in _p._regions.values()
+            if isinstance(regions.shared_workspace, torch.Tensor)
         }
         if _dead_shared:
             _megamoe_prune_fenced_keys({k for k in _MEGAMOE_FENCED_KEYS if k[1] in _dead_shared})

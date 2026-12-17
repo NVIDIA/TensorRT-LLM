@@ -448,9 +448,6 @@ def _fill_stall_timeout_sec() -> float:
     return value
 
 
-# Environment variable to control which ranks print step logging.
-# Format: comma-separated rank IDs, e.g. "0,1,3", or "all" for all ranks.
-# Default: "0" (only rank 0 prints, matching existing behavior).
 # Track open PyExecutor instances so process-wide caches (e.g. MegaMoE) are
 # cleared on teardown only when no other open executor in the process remains.
 _LIVE_EXECUTORS: "weakref.WeakSet[PyExecutor]" = weakref.WeakSet()
@@ -461,6 +458,9 @@ def has_live_py_executors() -> bool:
     return bool(_LIVE_EXECUTORS)
 
 
+# Environment variable to control which ranks print step logging.
+# Format: comma-separated rank IDs, e.g. "0,1,3", or "all" for all ranks.
+# Default: "0" (only rank 0 prints, matching existing behavior).
 PROFILE_LOG_RANKS_ENV_VAR_NAME = "TLLM_PROFILE_LOG_RANKS"
 
 # C++ LlmRequest.pause() requires a prompt-length cap. Recompute pause should
@@ -1282,22 +1282,26 @@ class PyExecutor:
         self._closed = False
         _LIVE_EXECUTORS.add(self)
         self._gen_preemption_settings = gen_preemption
-        self._initialize_execution(
-            PyExecutorResources(
-                resource_manager=resource_manager,
-                scheduler=scheduler,
-                kv_cache_transceiver=kv_cache_transceiver,
-                peft_cache_config=peft_cache_config,
-                virtual_memory_pools=virtual_memory_pools,
-                kv_connector_manager=kv_connector_manager,
-                dwdp_manager=dwdp_manager,
-                dense_dwdp_manager=dense_dwdp_manager,
-                max_seq_len=max_seq_len,
-                max_num_sequences=max_num_sequences,
-                waiting_queue_policy=waiting_queue_policy,
-            ))
-        if start_worker:
-            self.start_worker()
+        try:
+            self._initialize_execution(
+                PyExecutorResources(
+                    resource_manager=resource_manager,
+                    scheduler=scheduler,
+                    kv_cache_transceiver=kv_cache_transceiver,
+                    peft_cache_config=peft_cache_config,
+                    virtual_memory_pools=virtual_memory_pools,
+                    kv_connector_manager=kv_connector_manager,
+                    dwdp_manager=dwdp_manager,
+                    dense_dwdp_manager=dense_dwdp_manager,
+                    max_seq_len=max_seq_len,
+                    max_num_sequences=max_num_sequences,
+                    waiting_queue_policy=waiting_queue_policy,
+                ))
+            if start_worker:
+                self.start_worker()
+        except BaseException:
+            _LIVE_EXECUTORS.discard(self)
+            raise
 
     def _initialize_execution(self, resources: PyExecutorResources) -> None:
         """Initialize a stopped execution phase and warm its bound resources."""
