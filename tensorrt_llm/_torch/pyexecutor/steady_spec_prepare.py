@@ -741,6 +741,8 @@ class SteadyMtpRecord:
     seq_lens_kv_array: np.ndarray | None = None
     # The preparer's _SteadyStepInputs of the recorded batch.
     step_inputs: "_SteadyStepInputs | None" = None
+    # The first verification can use placeholders before the worker produces device drafts.
+    has_placeholder_drafts: bool = False
     # The Engram refresh its steady steps do in the staging launch (None: unknown yet, False: none).
     glue_plan: "DecodeRefreshPlan | bool | None" = None
 
@@ -974,6 +976,7 @@ class SteadyMtpPrepare:
         static_tensors: dict[str, torch.Tensor] | None,
         num_padding: int = 0,
         step_inputs: "_SteadyStepInputs | None" = None,
+        has_placeholder_drafts: bool = False,
     ) -> None:
         """Record a full pass that prepared ``requests``, all verifying their previous device drafts
         (or all without a previous step on the device) but the last ``num_padding`` padding rows.
@@ -1044,6 +1047,7 @@ class SteadyMtpPrepare:
             slots_array=np.asarray(slots, dtype=np.int32),
             seq_lens_kv_array=seq_lens_kv[:num_real],
             step_inputs=step_inputs,
+            has_placeholder_drafts=has_placeholder_drafts,
         )
 
     def matches(

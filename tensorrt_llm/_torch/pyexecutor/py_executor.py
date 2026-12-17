@@ -110,6 +110,7 @@ from ..moe.fused_moe.moe_warmup_placement import \
     on_executor_step as moe_warmup_placement_step
 from ..speculative import spec_host
 from ..speculative.drafter import Drafter
+from ..speculative.interface import get_force_num_accepted_tokens_float
 from ..speculative.spec_sampler_base import SpecSampler
 from ..speculative.speculation_gate import SpeculationGate
 from ..speculative.utils import (get_num_extra_kv_tokens, get_static_draft_len,
@@ -5530,16 +5531,35 @@ class PyExecutor:
         new_tokens_lens = getattr(sample_state.host, 'new_tokens_lens', None)
         if new_tokens_lens is None:
             return False, None
-        new_tokens_lens_list = (new_tokens_lens.tolist() if hasattr(
-            new_tokens_lens, 'tolist') else list(new_tokens_lens))
         total_draft_tokens = 0
         total_accepted_tokens = 0
-        for request in scheduled_batch.generation_requests:
-            draft_len = request.num_draft_tokens
-            if draft_len <= 0 or request.is_dummy:
+        windows = None
+        gate_widths = scheduled_batch.gate_draft_lens
+        if gate_widths is None:
+            requests = scheduled_batch.generation_requests
+        else:
+            # The sampler saves the executed windows in request order. Statistics
+            # have already consumed the per-request verification counters.
+            requests = sample_state.requests
+            verify_lens = getattr(sample_state.host, "verify_lens", None)
+            windows = verify_lens.tolist() if verify_lens is not None else None
+        for idx, request in enumerate(requests):
+            if request.is_dummy:
+                continue
+            if gate_widths is None:
+                draft_len = request.num_draft_tokens
+            else:
+                verified = (windows[idx] - 1 if windows is not None else
+                            scheduled_batch.gate_verify_draft_len)
+                draft_len = min(gate_widths.get(request.py_request_id, 0),
+                                verified)
+                if self.max_draft_len > 0:
+                    draft_len = min(draft_len, self.max_draft_len)
+            if draft_len <= 0:
                 continue
             total_draft_tokens += draft_len
-            total_accepted_tokens += request.py_num_accepted_draft_tokens
+            total_accepted_tokens += min(request.py_num_accepted_draft_tokens,
+                                         draft_len)
 
         if total_draft_tokens <= 0:
             return False, None
@@ -14714,7 +14734,12 @@ class PyExecutor:
             req.py_decoding_iter = 1
             first_gen_tokens = req.context_phase_params.first_gen_tokens
             ctx_draft_tokens = req.context_phase_params.draft_tokens
+            # The sender can use a different drafter. Its IDs carry no validity
+            # flag or probabilities. Verify them naturally on the first step.
             if self.enable_spec_decode:
+                req.py_real_draft_len = 0
+                req.py_received_draft_len = len(
+                    ctx_draft_tokens) if ctx_draft_tokens else 0
                 spec_cfg = getattr(getattr(self, "model_engine", None),
                                    "spec_config", None)
                 rejection_on = (spec_cfg is not None
@@ -15096,6 +15121,22 @@ class PyExecutor:
             *,
             microbatch_id: int | None = None) -> Optional[dict[str, object]]:
         """Run a model batch with routing capture and stream ordering."""
+        track_gate_widths = (
+            getattr(self, "speculation_gate", None) is not None
+            and self.enable_spec_decode
+            and not self.speculation_permanently_disabled
+            and self.model_engine.spec_config.spec_dec_mode.use_one_engine()
+            and get_force_num_accepted_tokens_float() != 0.0)
+        if track_gate_widths:
+            # Overlap can prepare another step before this batch updates the gate.
+            # Count received IDs only up to the width before local padding.
+            scheduled_requests.gate_draft_lens = {
+                req.py_request_id:
+                (req.py_received_draft_len if req.py_received_draft_len
+                 is not None else req.py_real_draft_len)
+                for req in scheduled_requests.generation_requests
+                if not req.is_dummy
+            }
         self._maybe_record_hang_diagnostic_phase(
             "forward_call",
             scheduled_requests,
@@ -15197,6 +15238,9 @@ class PyExecutor:
                 if isinstance(outputs, dict):
                     self.runtime_draft_len = outputs.pop(
                         "runtime_draft_len", self.runtime_draft_len)
+                if track_gate_widths:
+                    # DSpark can produce a wider block than this forward verified.
+                    scheduled_requests.gate_verify_draft_len = self.runtime_draft_len
                 self._maybe_record_hang_diagnostic_phase(
                     "forward_returned",
                     scheduled_requests,
