@@ -158,6 +158,7 @@ def _rendezvous_worker(**worker_kwargs) -> None:
         default_generation_params={},
         extra_param_specs={},
         supports_image_edit=False,
+        supports_dynamic_batching=False,
         ref_slot_specs={},
         cleanup=MagicMock(),
     )
@@ -1146,6 +1147,7 @@ def test_cleanup_is_registered_before_waiting_for_ready() -> None:
     spawner = MagicMock()
     args = MagicMock()
     args.parallel_config.n_workers = 1
+    args.parallel_config.ulysses_head_plan = None
 
     with (
         patch.object(executor_module, "_detect_external_launch", return_value=None),

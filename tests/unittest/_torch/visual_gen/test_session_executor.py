@@ -1564,6 +1564,7 @@ def test_ready_signal_tells_the_client_whether_the_pipeline_has_sessions(monkeyp
         default_generation_params={},
         extra_param_specs={},
         supports_image_edit=False,
+        supports_dynamic_batching=False,
         ref_slot_specs={},
         supports_sessions=supported,
     )
@@ -1581,7 +1582,10 @@ def test_ready_signal_tells_the_client_whether_the_pipeline_has_sessions(monkeyp
     ex.rank = 0
     ex.device_id = 0
     ex.memory_monitor = SimpleNamespace(
-        startup=contextlib.nullcontext, claim_weights=lambda pipeline: None, arm=lambda: None
+        startup=contextlib.nullcontext,
+        claim_weights=lambda pipeline: None,
+        arm=lambda: None,
+        release=lambda: None,
     )
     ex.visual_gen_args = SimpleNamespace(compilation_config=SimpleNamespace(skip_warmup=True))
     ex.response_queue = queue.Queue()
