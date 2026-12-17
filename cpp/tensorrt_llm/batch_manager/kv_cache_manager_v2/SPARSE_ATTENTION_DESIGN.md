@@ -8,19 +8,18 @@ SPDX-License-Identifier: Apache-2.0
 Target: the **decode instance of a disaggregated deployment**.
 
 **Implemented**: the resolve, copy, index and flush-list kernels; `Batch`; the per-request
-reservation and device state; the batch-wide write-back as `Batch::flushSparseUnits()`,
-which `resize()` checks has run rather than performing itself; `fetch_sparse_pages` and
+reservation and device state; batch-wide write-back through `Batch::flushSparseUnits()`
+or `Batch::advanceSparseHistory()`; `fetch_sparse_pages` and
 `prepare_sparse_write_indices`; sparse buffers across more than one pool; sparsity as a pool
 attribute, so one layer may hold both sparse and dense buffers.
 
-**Pending**: nothing. Compression is a separate feature, configured through
+Compression is a separate feature, configured through
 `KvCacheCompressionConfig` rather than through anything here, and needs nothing
 sparse-specific -- see *Compression*.
 
-Out of scope, by decision rather than by omission: prefill, which a separate instance serves,
-and speculative decoding — see *Supported scope*; and a resident set per KV head. A model
-whose heads select independently is served through the union of its heads' selections — see
-*Device-side cache*. Kernel fusion
+A separate instance serves prefill. The GPU cache holds one resident set per
+`(request, layer)`, not one per KV head; a model whose heads select independently is served
+through the union of its heads' selections. See *Device-side cache*. Kernel fusion
 remains future work; so do multi-beam requests. `ISparseUnitGather` is retired — see
 *Extraction interface*.
 
@@ -54,9 +53,9 @@ Two existing properties make this cheap:
 | page | the KVCM2 allocation, locking and migration unit: `tokens_per_block` tokens |
 | buffer | one layer's slice of a page; several coalesce into one page |
 | selection unit | what the backend selects; a factor of `tokens_per_block`, never larger |
-| in-flight | blocks above the watermark: written but not yet flushed |
+| in-flight | units in the published span from device history (inclusive) to capacity (exclusive), both rounded down to units |
 | units per page | selection units a page holds, `tokens_per_block / sparse_selection_unit_tokens` |
-| pure history | a block whose ordinal is below the history watermark set by `resize()` |
+| pure history | a unit whose ordinal is below the row's device history length divided by `unit_tokens` (rounded down) |
 
 ## Scope
 
@@ -95,11 +94,9 @@ entry and the selection unit is already a page.
    storage tier. A sparse buffer has no separately managed GPU pages: both the block being
    written and the history a step selects occupy cache cells, drawn from the same lease and
    replaced by the same eviction.
-5. **The host page is authoritative once the watermark passes the block.** A block reaches
-   its host page through `Batch::flushSparseUnits()`, which the caller runs before the
-   `resize()` that raises `history_length` past it; `resize()` checks that flush has
-   happened rather than performing it. After it the cache entry is evictable. Before it the
-   entry holds the only copy and is pinned.
+5. **A completed unit can be fetched from its host page.** The batch queues write-back
+   of units crossed by a history advance before the next fetch. Until device history
+   passes a unit, its GPU cell holds the request's live KV and stays pinned.
 6. **Extraction is pluggable**, because KVCM2 buffers are opaque bytes and a sub-page unit
    cannot be located without layout knowledge.
 
@@ -119,44 +116,25 @@ for a dense buffer. Nothing resolves against the cache arena, and no caller has 
 which rule applies to which ordinal.
 
 A block's data reaches its host page by a **flush**: a copy on the Batch's stream that does
-**not** evict the GPU entry, which stays cached and merely stops being pinned.
-
-The governing rule is that **a block must be flushed before it can be selected**. Selectable
-means below the watermark, so the watermark move is the deadline: everything it passes must
-already be in its host page.
+**not** evict the GPU entry, which stays cached and becomes evictable once device history passes its unit.
 
 ### Who flushes
 
-`Batch::flushSparseUnits(newHistoryLengths)`, given the per-row history the caller is about
-to set. The Batch records it; `resize()` then *checks* against that record rather than
-flushing anything itself.
+The batch orders write-back of newly completed units before the next fetch on its CUDA
+stream. Both paths use the page indices from the last `publish()`.
 
-The flush is a call of its own rather than a step inside `resize()`, for two reasons.
+- **Host-managed history.** The caller passes the new per-row lengths to
+  `Batch::flushSparseUnits(newHistoryLengths)` before `resize()`. When a seated row's history
+  crosses a unit boundary, `resize()` checks that the recorded flush covers the requested
+  history (`newHistory <= recorded`). Several resizes can use the same flush, including
+  a retry that advances history by fewer tokens.
+- **Device-managed history.** `Batch::advanceSparseHistory()` takes the kept-token counts
+  from the GPU, advances each row's device watermark, then queues write-back of the units
+  it crossed. `publish()` preserves that watermark. Once the host reads the count,
+  `resize()` records the accepted history in the member's `KvCache` without a second flush.
 
-It carries an ordering requirement that only a caller can satisfy: the write-back reads
-converted page indices, and only a publish produces those. A flush reached through
-`resize()` would depend on when the last publish happened without saying so; a named call
-makes it a stated precondition.
+**Related page operations**
 
-It is also what lets the write-back be **batch-wide**. Per request it would be one scan and
-one copy launch per pool *per row*, plus two synchronous host-to-device copies to tell the
-kernel which units moved. Driven from the Batch it is one scan over `(layers, rows)` and one
-copy launch per pool for the whole step, with a single small upload of per-row ranges.
-
-The check `resize()` performs is `newHistory <= recorded`, not equality: a step may resize a
-row more than once, and a row whose growth failed rolls back to a history below the one that
-was flushed for it. Flushing early is always safe — a flush is a copy, and a block flushed
-before a failed resize stays correctly flushed. Only flushing late is not.
-
-`history_length` therefore keeps two jobs: it defines selection eligibility, and it is the
-flush deadline.
-
-**The neighbouring hooks are not flush sites, and each would be wrong as one.**
-
-- `resize()` is where the watermark moves, and it is the only such place: `setHistoryLength`
-  is `resize(nullopt, hist)` and `setCapacity()` is `resize(cap, nullopt)`, and one call may
-  move capacity and history together. A check placed anywhere else would see only half the
-  moves.
 - `_unlockStaleBlocks` exists for SWA blocks outside the window, whose content is *dead*;
   sparse history is live and will be read again. The trigger and the range arithmetic match,
   the disposition does not — routing sparse layers through it would drop the data rather
@@ -166,34 +144,22 @@ flush deadline.
   full-attention layer `windowSize.has_value()` is false, so nothing is ever reported as
   moved: it assigns `mHistoryLength`, returns true, and `resize()` returns before reaching
   its body. Work placed in that body does not run for a sparse layer.
-- `commit()` needs no flush site: the manager maintains
-  `num_committed_tokens <= history_length <= capacity`, so a committed block is already at or
-  below the watermark and was flushed by the `resize()` that passed it. Where `commit()`
-  advances the watermark it does so by calling `resize()`.
+- `commit()` can share a completed page because `num_committed_tokens <= history_length`.
+  When it raises the member's host history length, it does so through `resize()`.
 
 ### How much a step may cross
 
-The write-back's work list is sized by `maxTotalInputTokens`, the tokens one step may ingest
-across every row, which the runtime already bounds for its own batching. A row advancing `t`
-tokens crosses at most `t / unitTokens + 1` units -- the `+1` for the partial unit its
-watermark starts inside -- so one layer's list needs
+Each row supplies a range of completed units. Each layer has one compact write-back list
+shared by all batch rows. A row advancing `t` tokens can cross at most
+`floor(t / unitTokens) + 1` unit boundaries, including a unit partly filled in the
+previous step. With a batch token budget, the list capacity is therefore
+`floor(maxTotalInputTokens / unitTokens) + maxBatchSize`. Without that budget the batch
+reserves `maxBatchSize * maxInFlightUnits` entries per layer.
 
-```
-maxTotalInputTokens / unitTokens + maxBatchSize
-```
-
-entries, and `flushSparseUnits` rejects a move whose units exceed that, summed over rows.
-
-The bound is an **aggregate** one, and it is usable only because the list is compacted. Were
-it indexed by row, each row's slice would have to allow for that row consuming the entire
-token budget, and the product over rows would be hundreds of times larger. The same property
-is what makes the guard right for in-flight batching: one prefilling row may cross the whole
-step's worth of units while every other row crosses none, which a per-row limit would refuse
-no matter how idle the rest of the batch was.
-
-Left unset, the bound falls back to `maxBatchSize * maxInFlightUnits`. That is today's decode
-behaviour -- a step advances capacity one token per row, so a row crosses at most one unit
-boundary -- and it is what the sparse path currently supports; see "Supported scope".
+`flushSparseUnits()` checks the total units crossed across all rows against the list
+capacity. For a device-managed row, the advance kernel checks
+`0 <= advance <= published_capacity - device_history` and computes the row's range on
+the GPU. Both paths use the same write-back list.
 
 ### Ordering
 
@@ -227,41 +193,79 @@ The write-back reads the index table as of the **last publish**. That is current
 because the move is clamped to the capacity the step started from, so the blocks it touches
 were allocated by an earlier resize and published then.
 
+### Advancing sparse KV history on the GPU between MTP steps
+
+The native `Batch` can advance a request's history from MTP verification results on the
+GPU. With overlap scheduling, the next forward can be enqueued before the host reads
+those results. For example, if a member starts with 100 tokens of history and verification
+accepts two drafts, the current input token and those two drafts extend its history to
+103. The next forward starts writing at position 103. The Python sparse-offload managers
+take one-model MTP-Eagle drafting a linear chain, whose step writes its tokens at
+consecutive positions and keeps a prefix of them, and reject other speculative decoding
+at construction.
+
+`Batch::advanceSparseHistory()` takes the number of input tokens each row kept, including
+the current token and the accepted drafts (three tokens in this example). On the batch's
+CUDA stream, a kernel adds that count to the row's device watermark. The batch then
+queues write-back of each newly completed sparse unit to its host page.
+
+`publish()` preserves the updated watermark for the next forward, so the executor can
+enqueue that forward without waiting for the host to read the count and send back a new
+watermark. The host updates the member's `KvCache` history length when it processes the
+sampling results.
+
+The advance kernel checks that each advance is nonnegative and fits within the row's
+published capacity. The batch queues the write-back scans and copies on every step because
+only the GPU knows which rows completed a sparse unit. The scan skips rows with an empty range.
+
+**Joining the batch.** A sparse member's host pages hold its completed KV units.
+When it joins, the batch assigns it GPU cache cells. Call `publish()` before its first
+decode step so the GPU has the lease, page table, and starting history length.
+After the first call to `advanceSparseHistory()`, `publish()` uses `kKeepSparseHistory`
+to preserve the row's device watermark. `move()` rejects such a row because it would
+initialize the destination from the host's potentially stale history length.
+
+**Recording an accepted step.** In the example above, the GPU uses position 103 for the
+next write even while the host still records 100. When the host reads the same step's
+sampling results, it calls `resize()` to record 103 in the member's `KvCache`.
+`advanceSparseHistory()` has already queued copies of any newly completed units to their
+host pages. If the batch calls `flushSparseUnits()` for other rows, it must pass this
+member's current host history length so the call skips write-back for this row.
+
+**Leaving and rejoining.** `removeKvCache()` releases the member's GPU cells after the
+queued write-back on the same CUDA stream. The member can leave while the host still
+records 100. Before it rejoins, the host must apply all outstanding acceptance results.
+Publishing 100 again would put the next write at position 100 and could cause a sparse
+fetch to treat a completed unit in host memory as an in-flight unit in an empty GPU cell.
+
+**GPU cache capacity.** The host reserves space for every position MTP may write, including
+drafts that verification may reject. With overlap, it can reserve the next step's positions
+before it knows how many drafts the previous step kept. `sparseMaxInFlightTokens` bounds
+the difference between reserved capacity and the history length the host currently records.
+The minimum cache holds one query's selection plus the maximum number of in-flight
+units. See [Sizing](#sizing) for requests with several queries.
+
 ### Unflushed entries carry no state
 
-An entry holds either a fetched copy of a history page or the live, still-growing block.
-The first is read-only by construction — fetch only ever targets ordinals below the
-watermark — and the second is written by definition. With `include_partial_units`, the
-growing block also receives its host prefix once, when it is reserved, before the model
-appends to it — see *Writing the in-flight unit*. So the two populations are distinguished by the
-ordinal alone:
+The resolve kernel derives pinning from a resident entry's ordinal and the row's
+device history. With `include_partial_units`, the growing block also receives its host
+prefix once, when it is reserved, before the model appends to it -- see *Writing in-flight
+units*.
 
 ```
-unflushed  <=>  entry_ordinal >= history_length / unit_tokens
+pinned  <=>  entry_ordinal >= floor(device_history / unit_tokens)
 ```
 
-Nothing records this. History is monotonic (`resize()` rejects a decrease), so an ordinal
-that was history stays history and a resident ordinal at or above the watermark cannot be a
-stale fetched copy. The flush recorded for a `resize()` covers exactly
-`[old_history, new_history)`, so
-the flushed prefix always equals the watermark and there is no second high-water mark to
-keep. A per-entry dirty bitmap would be derived state that can only ever disagree with the
-ordinal it was derived from.
+A pinned cell holds this request's KV until device history passes the unit. A history
+advance queues write-back for each newly completed unit, so a subsequent fetch can evict
+its cell and later refill it from the host page. Only finalized pages enter the radix tree,
+so the request owns its unflushed units exclusively.
 
-Prefill and decode share one manager under in-flight batching, so the unflushed set is not
-one entry: it is every in-flight block, which during prefill is the whole chunk. Two facts
-keep this from being a general write-back cache:
-
-- **Unflushed entries are private.** Only finalized pages enter the radix tree, so an
-  unflushed block has exactly one owner: no aliasing, no cross-request coherence, no
-  concurrent writers.
-- **The unflushed set is at most one unit**, bounded by `max_input_length` below rather
-  than observed at runtime. Reservation covers it, so a fetch never meets a cache with
-  nothing to evict.
-
-Eviction eligibility is therefore one comparison against the watermark. There is no
-evict-an-unflushed-entry path to implement: such an entry is simply not a candidate, and
-the reservation guarantees enough candidates remain.
+If verification accepts only a prefix, capacity can shrink below a unit the model already
+wrote. Its cell stays pinned even while the write-index output omits it. When capacity
+covers that ordinal again, the model overwrites the same cell. These cells count toward
+the in-flight bound. Each was allocated within `max_input_length` tokens of history, and
+history only advances.
 
 ## Per-request reservation
 
@@ -279,36 +283,22 @@ cells = max_cached_units                          one buffer's cells
 lease = num_buffers * divUp(cells, expansion)     contiguous cells a request takes
 ```
 
-The two populations are disjoint — the selection is below the watermark, everything in
-flight is above it — so the cache must hold a full selection *plus* every in-flight unit at
-once. That is the only constraint, and it is what makes the second population derivable
-rather than declared.
-
-An in-flight unit's data lives only in its cache cell until the watermark passes it, so the
-cache must hold every unit above the watermark. Within the supported scope that is **at most
-one**: a step advances capacity one token past history, and one token straddles at most one
-unit boundary.
-
-*Sizing*: two to four times the selection width is the usual starting point. A cache only as
-wide as the selection retains nothing between steps, so what it holds above the selection is
-what survives to be hit next step — it is all reuse, not headroom.
+Each selected history unit and each pinned write occupy a cell. The minimum reservation
+covers one query's selection and all pinned writes. See [Sizing](#sizing) for the
+multi-query bound.
 
 ### `max_input_length`
 
-A bound on `capacity - history_length`, i.e. on how far capacity may outrun the watermark.
-**One token**, and read-only.
+`KVCacheManagerConfig.sparse_max_in_flight_tokens` sets a sparse request's read-only
+`max_input_length`. `resize()` checks `capacity - history_length` using the **host**
+history length. With overlap, this gap includes capacity reserved for the next step
+before the host processes the previous step's accepted count.
 
-It is a property of the supported shape rather than of how wide a cache is. A sparse request
-contributes exactly one query token per step, because the fetch resolves one selection per
-request while an attention kernel indexes its selection per query token; the two agree only
-at one token each. This is the guard that keeps prefill and speculative decoding out — see
-*Supported scope* below.
+Fetch and write-index preparation use the **device** history watermark. It can already
+include the accepted tokens while the host still counts their positions in the
+reservation.
 
-It is one token rather than anything derived from the reservation's width. What the cache
-*could* pin says nothing about what a step produces: the fetch cannot serve a multi-token
-step at any width.
-
-The lease therefore depends on configuration alone. It is taken when the cache is seated in
+The lease size depends on configuration alone. It is taken when the cache is seated in
 a `Batch` and returned when it leaves, so a request holds cells exactly while it is being
 stepped: one still receiving its disaggregated history, or sitting a step out, holds none.
 Seating cannot fail for want of a cell, because the arena is sized from the same
@@ -317,13 +307,8 @@ the fetch path never has to handle exhaustion. Because every request of a life c
 exactly the same number of cells, the arena is a fixed-size-block free list rather than a
 general allocator.
 
-Leaving returns the lease with every entry free, so it discards whatever the GPU cache held.
-`flushSparseUnits()` is what preserves anything worth keeping, and a Batch that churns its
-membership every step cold-starts every request's cache.
-
-`resize()` still checks the gap against this bound. It is the host-side counterpart of the
-resolve kernel's in-flight overflow report: one catches a request outgrowing its cache
-before the step, the other if it somehow reaches the device.
+Leaving returns the lease with every entry free. Write-back preserves completed units in
+their host pages, so a request that rejoins starts with an empty GPU cache.
 
 ### Why the cache is a flat array of cells
 
@@ -454,6 +439,17 @@ across ranks, so a rank with an unsupported layer stops its peers before serving
 Multiplicative hashing rather than identity, because ordinals are small and dense, and dense
 runs make an unsuccessful probe walk the whole run.
 
+**A miss is recorded by its position in the row alone.** The miss list keeps one 16-bit
+position of the virtual list per miss and reads the rest back when it assigns the victim:
+the ordinal from the selection, the chunks from the mask, and where the ordinal sits in the
+table from a second probe. A resident unit lacking chunks the selection reads is listed the
+same way, from the back of the same array; a position is one or the other, so the two runs
+never meet. The shared-memory check bounds the table at 65,536 positions, a row of at most
+32,768 required units, which keeps every position within 16 bits. At GLM-5.2 MTP3 (a row of
+`4 * 2048` units beside 10 in flight, a cache of 16,256 entries) the CTA takes about 224 KiB:
+the 128 KiB table, 64 KiB of entry words, 16 KiB of flags and 16 KiB of listed positions.
+Per-chunk residency adds nothing to it; see "Per-chunk residency".
+
 The table stays at `next_pow2(2 * required)` rather than being right-sized to a load factor
 of one half. Right-sizing measured *slower*: the publish pass is dominated by *unsuccessful*
 probes, whose expected cost is `0.5 * (1 + 1/(1-a)^2)` and so rises much faster in the load
@@ -492,10 +488,10 @@ What keying by the selection costs, and what it buys:
 On DSA at the geometry above, the resolve kernel takes 0.833 ms per decode step summed
 across 21 sparse layers, against 1.468 ms for the resident-keyed form.
 
-A reservation-only call -- `prepare_sparse_write_indices`, which has no selection -- skips
-the table entirely and runs a separate kernel that scans the entry words for its single
-in-flight ordinal, reusing it where a previous step already pinned it and taking the stalest
-candidate otherwise. See "Writing the in-flight unit".
+When the configured in-flight span is one unit, `prepare_sparse_write_indices` scans the
+entries for that ordinal and reuses its cell or takes the stalest eligible entry. For a
+wider span it runs the resolve with an empty selection. See
+[Writing in-flight units](#writing-in-flight-units).
 
 ## Extraction interface
 
@@ -718,21 +714,22 @@ first, then the selection. A missing in-flight unit only reserves a cell. With
 reservation, which only write preparation makes: a selection resolve leaves that unit to it
 (see *Writing the in-flight unit*).
 
-### Writing the in-flight unit
+### Writing in-flight units
 
-The unit between the two watermarks is the one the model is about to produce. `fetch_sparse_pages`
-makes it resident and pins it, but never reported *where*, so nothing could write it.
-`prepare_sparse_write_indices` closes that: it runs the resolve with no selection and converts
-the in-flight slot into the same index space the fetch produces.
+`prepare_sparse_write_indices` gives the model a destination for each in-flight unit.
+It can run before the indexer produces its selections because it needs only the row's
+published capacity and device history. A later fetch reuses these cells. Only misses
+below the device watermark read from host pages.
 
-It is a separate call because the orders differ. A fetch needs the selection, which the
-indexer computes from the previous layer's output; a write needs only the watermarks, so it
-can run first — which is the order the model requires. Idempotent while the watermarks hold:
-the resolve probes residency before taking a victim, so the fetch's own resolve finds the
-entry and reuses it.
+The output shape is `[batch, buffers, max_in_flight_units]`. Set
+`history_units = floor(device_history / unit_tokens)` and
+`capacity_units = floor(published_capacity / unit_tokens)`. For each request and buffer,
+slot `i` holds the arena index for unit `history_units + i` if that ordinal is below
+`capacity_units`. All remaining slots hold `BAD_PAGE_INDEX`. With four-token units and
+a one-token step, a new unit becomes writable once every four steps.
 
 With `include_partial_units=False`, the default for the other sparse models, nothing is
-fetched for it. An in-flight unit's host page is not written until the watermark passes
+fetched for an in-flight unit. Its host page is not written until the watermark passes
 it, so the resolve excludes in-flight ordinals from the copy list
 (`ordinal < historyUnits`). This serves compressed units produced only when all their
 input tokens are available.
@@ -747,56 +744,28 @@ its fetch list holds complete history only: even a resolve that runs before writ
 preparation queues no copy that could land on a token the model writes before the fetch. Write
 preparation has a separate fixed list with one entry per row, overwritten on each call;
 empty entries use `kNoSparseSlot`. It needs no counter or per-call memset and cannot
-clobber a pending selection's fetch list. Each advancing row flushes through
-`ceil(new_history / unit_tokens)` before resizing. This also keeps host pages current for
-`commit_min_snapshot` and `stopCommitting()`, which can publish partial prefixes while a
-request is still seated. Flushing only on removal would leave those reusable prefixes stale.
-Layers using partial units must have independent selections (`selection_id=None`).
+clobber a pending selection's fetch list, which is why partial units allow a single
+in-flight unit. Each advancing row flushes through `ceil(new_history / unit_tokens)` before
+resizing, by the token: the host's `flushSparseUnits()` stages the token bounds, and the
+device-side history advance, which ends a flush at the last whole unit, refuses a life
+cycle with partial units. This also keeps host pages current for `commit_min_snapshot` and
+`stopCommitting()`, which can publish partial prefixes while a request is still seated.
+Flushing only on removal would leave those reusable prefixes stale. Layers using partial
+units must have independent selections (`selection_id=None`).
 
-`out` is `[batch][buffers]`, one entry per request: `resize` bounds `capacity - history_length`
-to a token, so at most one unit is in flight. `BAD_PAGE_INDEX` is an ordinary outcome rather
-than an error — with 4-token units a unit completes one step in four, which is also the only
-step on which a ratio-4 compressor has produced anything to write.
+### One fetch row per request, one selection per query
 
-### Supported scope: one query token per request
+Each decode query selects up to `num_selected_blocks` history units. `fetch_sparse_pages`
+takes one row per request. Lay out the queries' selections in query order and pad unused
+positions with `-1`. The row width is `sparse_queries_per_request * num_selected_blocks`.
 
-The fetch is a decode-phase call. It resolves **one selection per request**, while a sparse
-attention kernel indexes its selection **per query token** — trtllm-gen's
-`ptrSparseMlaTopKLens` is `[numTokensQ]`, "where each tokenQ has a corresponding topK
-length". The two agree only when a request contributes one query token per step, so that is
-the supported shape, enforced by `max_input_length` and by `fetch_sparse_pages` requiring one
-selection row per batch row.
+The manager resolves the whole row together so every index stays valid while attention
+reads it. If two queries select `[3, 7]` and `[7, 9]`, pass `[3, 7, 7, 9]`.
+The four output positions reference three cells per buffer. Both occurrences of unit 7
+return the same index, and a miss for that unit requires one copy per buffer.
 
-Excluded, deliberately:
-
-- **Prefill.** Served by a separate prefill instance under disaggregated serving, which needs
-  no sparsity here: it computes the prompt and hands over the KV cache.
-- **Speculative decoding and MTP.** Generation, but several query tokens per request per
-  step.
-
-Both are excluded for the same reason, and it is not the row count. The resolve makes units
-*resident* in a request's cache, which holds `max_cached_units`; residency is a property of
-the request, not of a query token. N query tokens each choosing their own units have a union
-of up to N times the selection width, so the reservation could no longer cover a call, and a
-unit evicted to make room for a later query token would invalidate an index already returned
-for an earlier one. Taking one row per token would make that reachable, not fix it.
-
-**What else is sized by this, and would need revisiting.** The restriction reaches further
-than the fetch. `maxInputLength()` returns one token, which makes
-`_sparseCacheMaxInFlightUnits` one, which in turn sizes the write-back's per-row flush list
-and bounds how far one watermark move may travel. Those adapt on their own if the constant
-rises -- `flushSparseUnits()` refuses a span wider than the headroom, and the scan asserts
-the list cannot overrun. What does *not* adapt is throughput: the write-back is tuned on the
-assumption that a row has at most one unit to move, so it is given a single warp per
-request. Correct for any count, but once a flush list is long that warp is the long pole and
-wants the same treatment as the fetch.
-
-This is a difference in kind from the sparse implementations in this repository, not a gap in
-degree. Their sparse prefill is real — the context path reuses the generation kernel with
-per-token indices — but their indices point straight at a GPU-resident KV pool, and the
-in-chunk tokens are reached by writing K/V to the cache before attention and forcing a local
-window in as ordinary indices. There is nothing to stage, so no per-request cache is needed.
-Here history is on host, which is exactly what makes prefill hard.
+The native fetch serves the decode instance in a disaggregated deployment. The prefill
+instance computes the prompt and hands over its KV cache.
 
 ### Arriving with a history: the bulk watermark jump
 
@@ -824,21 +793,25 @@ there is nothing to write back and no converted table is needed yet.
 
 ### Capacity and eviction
 
-Capacity is guaranteed by reservation, not back-pressure: a fetch can always satisfy its
-own layer, because the reservation covers a full selection width. Within a step a fetch may
-evict entries of layers already processed but never one a later kernel still needs, which
-the step clock delivers — layer N's entries are at age zero when layer N+1 fetches.
-
-An entry is evictable only when its unit ordinal is **below the watermark**. That is what
-protects the block being written, and it is a correctness predicate rather than a policy
-hint — but it is derived, not stored: see *Unflushed entries carry no state*.
+A row fits when its distinct misses fit in the free or evictable cells. A selected unit
+already resident needs no additional cell. The resolve protects every cell the row names
+and every cell pinned by device history. It uses free cells and evicts the stalest
+eligible entries to satisfy misses. If too few cells are available, the kernel traps
+and the process cannot continue. See [Sizing](#sizing) for the guaranteed capacity.
 
 ### Preconditions the caller owns
 
 Selections must name only pure-history units; `num_blocks` carries each request's eligible
 count.
 
-A step's order is the caller's too, and it is now explicit rather than implied:
+Keep the host-managed path for single-token decode. It already knows what the step kept
+and skips the write-back scan entirely when no row crosses a unit boundary. Device-managed
+history is needed when only the verifier knows the accepted count. At the start of a full
+verification, a live row's device watermark equals `kv_len - seq_len`; later draft passes
+may write further ahead. DSA checks these positions and their reserved rows with
+`TLLM_SPARSE_OFFLOAD_DEBUG_ASSERT=1`.
+
+**Host-managed row**
 
 1. `flushSparseUnits(newHistory)` — writes back what the watermark is about to pass. It
    reads the index table as of the last publish, which covers the blocks in range.
@@ -847,10 +820,15 @@ A step's order is the caller's too, and it is now explicit rather than implied:
 3. `publish()` — converts this step's indices for the fetch to read.
 4. the fetch, inside the captured graph.
 
-Steps 1 and 3 both read or write Batch-owned device state, so neither may be skipped on a
-step whose watermark moves. A history advance with no flush before it is refused; a flush
-with no publish behind it would write through indices for blocks that did not exist yet,
-which is why a history past the row's capacity is refused at step 1.
+**Device-managed row**
+
+1. After verification, `advanceSparseHistory(advances)` moves each row's device watermark
+   and queues write-back of the newly completed units.
+2. `publish()` — for the next step. Leaves the advanced rows' histories alone.
+3. the fetch, inside the captured graph.
+4. `resize(...)` per row, once the host has read the count — records that step's accepted
+   tokens in the member's host history and returns its unused capacity. The next step may
+   already be in flight.
 
 `publish()` uploads the staged rows asynchronously, so anything that writes what it staged
 has to be separated from it by `waitPublished()` — a direct `resize()` on a member, a
@@ -894,9 +872,18 @@ per entry, keeps the list as short as the selection, and lets the copy resolve t
 and the lease once per unit. An entry per chunk would multiply the list by the head count, and the
 copy would repeat the address arithmetic for each.
 
-The resolve reads every entry's validity into shared memory before it writes any, so all of a row's
-selections are decided against the state the launch began with. New validity is visible to the
-launches after it, which on one stream are after the copy that fills it.
+The resolve reads a resident entry's validity before it writes any, so all of a row's selections
+are decided against the state the launch began with. It reads the byte from the lease where a probe
+hits rather than staging every entry's byte in shared memory, which the probe table and the entry
+words already nearly fill at MTP widths. New validity is visible to the launches after it, which on
+one stream are after the copy that fills it.
+
+A row carrying masks names each unit once. A unit that is not resident gets one entry and one copy
+however many positions name it (see "A miss is recorded by its position in the row alone"), through
+the chunks of the position that took its miss on, so a second position could read chunks the cell
+never receives. The resolve stops the device instead. MiniMax-M3 merges its heads' selections into
+one row with a mask per unit and does not offload under speculative decoding, so it never repeats a
+unit.
 
 **What the copy does.** A chunk is one contiguous run per buffer (`chunkStride` apart), so a
 per-head copy is the same loop over `numChunks` with the chunks outside the mask skipped: no extra
@@ -921,7 +908,8 @@ chunks finishes sooner, so a step moves fewer bytes over the same number of laun
 - CUDA graphs: the masks live in a fixed buffer beside the selection, the validity bytes in the
   lease, and the resolve and the copy keep their static shapes.
 - Layouts with one chunk per unit (DSA, DeepSeek-V4) pass no masks; the mask is the single chunk
-  and every cell is complete when it is admitted, so their behaviour is unchanged.
+  and every cell is complete when it is admitted, so their behaviour is unchanged and the resolve
+  does not read their validity.
 
 **Trade-off.** A head that picks a unit later, which today would hit the cell another head filled,
 now takes a one-chunk copy before attention. The bytes it moves are bytes the earlier fill would
@@ -948,14 +936,16 @@ already classifies them. The miss half counts selected-history misses; partial-p
 write preparation and are never counted. The two are produced together and agree by construction on
 what they count; hits are their difference and are never stored.
 
+Both count entries, not units. The query tokens of one request lay their selections back to
+back and often name the same unit; such a unit is copied once but is a hit or a miss for every
+entry naming it. Counting the copy instead would turn every entry after the first that names a
+cold unit into a hit.
+
 **Each row adds its own contribution, rather than anything reading a total afterwards.**
-This is the part that is easy to get wrong. The step's counters — `work.total` and anything
-beside it — are cleared once per `publish()`, not once per fetch, which is what lets one
-clear cover every layer without a non-kernel node between each resolve and the work before
-it. A consumer downstream that read those counters and folded them into a cumulative pair
-would therefore be correct only if every layer were fetched exactly once per publish. That
-is what a step does, but the interface permits more, and a second fetch of a layer would
-silently re-add the first one's totals. Accumulating per CTA from the values the row holds
+The per-selection work-list counter, `work.total`, starts at zero for every resolve.
+A cumulative hit/miss count belongs to the kernel that classifies the entries. An MTP
+draft layer is fetched once per draft token, and a second fetch of a layer would silently
+re-add the first one's totals. Accumulating per CTA from the values the row holds
 in registers has no such precondition, costs two atomics per row, and needs no ordering
 against anything.
 
@@ -980,6 +970,18 @@ a caller wanting the two to agree exactly synchronises the device first. Because
 races a running fetch and the counters are separate atomics, a copy can land between them —
 the result is clamped rather than checked, since a diagnostic must not be able to fail the
 cache. Per-row detail is already available separately in `missCount`.
+
+### Measuring how full the cache gets
+
+`peek_sparse_cache_peak_use(layer_id)` returns the peak number of cells required by one
+fetch row in the layer's life cycle and the number of cells available per row. The peak
+covers fetches since batch construction or the last `reset_sparse_cache_peak_use()`.
+
+The resolve kernel computes `entries - evictable + distinct_misses` for each row and
+updates the peak with an atomic maximum. The first term (`entries - evictable`) counts
+cells already occupied by selected or pinned units. Each distinct miss requires one
+additional cell. Compare the observed peak with capacity when sizing for workloads
+whose queries select overlapping history.
 
 ## One arena, one index space
 
@@ -1036,7 +1038,8 @@ It also owns three things the sparse path depends on:
   records its events on the stream the flush is launched on.
 - **the converted index tables** (`INDEX_CONVERSION_DESIGN.md`), which both the fetch and
   the write-back read.
-- **the write-back**, as `flushSparseUnits()` — see "Locking and flush".
+- **the write-back** through `flushSparseUnits()` or `advanceSparseHistory()`. See
+  [Who flushes](#who-flushes).
 
 **The upload is whole-table by decision.** `publish()` stages every row and sends the table
 in one `cuMemcpyHtoDAsync` on the upload stream, which overlaps compute. Sending only the
@@ -1080,25 +1083,30 @@ never run.
 
 ## Sizing
 
-Per sparse cache (`SparseCacheConfig`): **`num_selected_blocks`** (the selection width
-`k`) and **N**, `max_cached_units` (the reservation upper bound, in the same units).
+`N = max_cached_units` is the per-request cache capacity for a sparse selection. Let `k` be
+`num_selected_blocks` per query, `S` be `sparse_queries_per_request`, and
+`H = ceil(sparse_max_in_flight_tokens / unit_tokens)` be the maximum pinned units.
+Both manager settings, `sparse_queries_per_request` and `sparse_max_in_flight_tokens`,
+default to one.
 
-N should be `2k`–`4k`, not `k`. `k` is the correctness floor — it guarantees a fetch can
-satisfy its layer — but it leaves no room for retention, and retention across steps is
-where the hit rate comes from. That range is the one HiSparse measures as useful.
+- **Configuration minimum** — `k + H` cells guarantee room for one full query and every
+  pinned write.
+- **Worst-case multi-query row** — `S * k + H` cells guarantee room even when all `S`
+  queries select disjoint history. A smaller cache can serve a row when its distinct
+  misses fit the free or evictable cells.
+- **Retention** — extra cells can retain history for later steps. For single-query decode,
+  `2k`–`4k` is the starting range reported by HiSparse, subject to the configuration minimum.
 
-There is no separate budget for in-flight blocks. The sparse pool's GPU tier holds nothing
-but cache cells, and an in-flight block occupies one of the same cells the selection draws
-on, so `max_cached_units` covers both:
+The Python managers size `N` from `SparseKvCacheOffloadConfig.gpu_cache_factor`, in
+selections per query token. Single-query decode defaults to two selections. Multi-query decode
+defaults to one selection per query, which reserves the worst-case row. An explicit factor
+applies to every query. The device caps retention at the entries the probe can name and
+hold in shared memory. At startup, the serving managers require the page-rounded cache to hold
+`S * k + H` units after applying the device limit. This also applies to fractional
+MTP factors, so every admitted configuration can serve disjoint query selections.
 
-```
-cache reservation = max_batch_size * N             (N in [2k, 4k])
-in-flight headroom = 1 unit                        one query token per step
-```
-
-with `max_batch_size` from `constraints`. The surplus above `k` is retention, not headroom,
-so `N` is sized by one demand rather than two: retention wants
-`2k`–`4k`, and a prefill chunk wants enough cells to pin the whole chunk at once.
+The batch reserves `max_batch_size` leases of `N` units per buffer. For measured demand,
+see [Measuring how full the cache gets](#measuring-how-full-the-cache-gets).
 
 ## Python surface
 
@@ -1109,12 +1117,19 @@ Declared in `tensorrt_llm/runtime/kv_cache_manager_v2/__init__.pyi`:
 - `AttentionLayerConfig.sparse_cache: SparseCacheConfig | None` — the layer's fetch path:
   `num_selected_blocks` (the selection width `k`), `max_cached_units` (the reservation
   bound), `unit_tokens` and `selection_id`; construction-time, per layer.
+- `KVCacheManagerConfig.sparse_max_in_flight_tokens: int` — maximum gap in tokens between
+  reserved capacity and the request's host history length.
+- `KVCacheManagerConfig.sparse_queries_per_request: int` — query tokens a request may feed
+  one step; a fetch's row is that many selections wide.
 - `KVCacheManager.is_sparse(layer_id, data_role) -> bool`.
 - `Batch` — membership, row order, device arrays, `resize()` and `publish()`, which
   transfers the whole table; dirty-row tracking is planned, not declared.
 - `Batch.fetch_sparse_pages(buffers, selected, out, stream)`.
 - `Batch.sparse_out_slots(buffers) -> list[int]` — the slice of `out` each buffer's
   indices land in, for both the fetch and the write.
+- `Batch.flush_sparse_units(new_history_lengths)` and
+  `Batch.advance_sparse_history(advances)` — the write-back, with the history given by the
+  host or advanced on the device; `Batch.history_on_device(row)` tells which a row uses.
 
 Publishing the page table is `Batch`'s job. It must not reuse the dense path's block
 offsets: those are scaled and fold `BAD_PAGE_INDEX` to slot zero, whereas a sparse table
@@ -1297,19 +1312,17 @@ buffer and its work list from descriptors and block coordinates; the flush-list 
 addresses its row from the staged view. Each then waits for the one thing that is genuinely
 produced upstream.
 
-**The work-list counters are cleared once a step, in `publish()`**, not once per producer.
-That is not a micro-optimisation: a clear is a memset, and a memset is not a kernel, so one
-standing between every resolve and whatever ran before it would sever the launch dependency
-at each of a model's layers -- for DeepSeek-V4, sixty-one times a step.
-
-What makes one clear enough is that the counters are per layer and per direction, so no two
-producers in a step share one. The fetch keeps a *single* list, reused from layer to layer,
+**The first eager resolve of a selection uses the counter cleared by `publish()`.**
+Counters are per layer and per direction, so independent eager producers can start
+without a memset between the kernels. The fetch keeps a *single* list, reused from layer to layer,
 because a layer's copy has consumed it before the next layer's resolve overwrites it; only
 the counter has to read zero when a resolve starts. Per-layer lists would have cost the
 layer count times the list, which is megabytes, against a counter's four bytes.
 
-A step that somehow skipped `publish()` would have its second resolve add on top of the
-first's count, and the claim's bound check would fail rather than quietly overrun the list.
+An eager layer that resolves its selection repeatedly in one step clears its counter
+before each repeated resolve. Captured resolves record the clear in the graph. The first
+replay can immediately follow eager warmup and a later replay can reuse the same counter.
+Each resolve must start its list at zero so misses cannot exceed the list's capacity.
 
 Global **writes** stay below the wait in all three, even where the datum looks private. A
 block that has not yet waited may still be running beside a grid that could read what it
@@ -1531,14 +1544,10 @@ span, which is the span a selection would otherwise have to discover.
 
 Properties the rest of the design is entitled to assume.
 
-- **Decode only.** One manager cannot serve prefill and decode together: a sparse kernel
-  indexes its selection per query token, and a multi-token step's selections cannot all be
-  resident in one per-request cache at once. The decode instance of a disaggregated
-  deployment is the supported target — see *Supported scope*.
-- **History never moves backwards.** `resize()` rejects any decrease outright
-  (`kvCache.cpp`: "History length cannot be decreased"), and the only other assignment
-  initialises a fresh request from a prefix match. A flushed block therefore cannot be
-  rewound into, and no further rule is needed to guarantee it.
+- **Decode only.** A separate prefill instance computes and transfers the prompt KV.
+- **History is monotonic for a request.** `resize()` rejects a decrease in host history.
+  `advanceSparseHistory()` accepts only nonnegative advances within published capacity,
+  and `publish()` preserves device-managed rows' watermarks.
 - **A selection unit never exceeds `tokens_per_block`.** Sub-page units are supported
   through `expansion`; a unit spanning several pages is rejected, which is what keeps slot
   contiguity and k-at-a-time eviction out of the design.
@@ -1548,9 +1557,10 @@ Properties the rest of the design is entitled to assume.
   would produce a host value the kernel cannot use, costing an H2D per layer.
 - **Eviction never copies.** An entry is evictable only once flushed, so evicting is a
   free-list push. Flushes are triggered by the watermark alone, never by eviction pressure.
-- **Pinning covers the in-flight unit only.** That unit is private because unflushed blocks
-  are not in the radix tree, and bounded to one by `max_input_length`. Ordering among the
-  rest comes from staleness alone.
+- **Pinning covers unflushed units only.** They are private because unflushed blocks are
+  not in the radix tree, and bounded by `max_input_length`. A unit stays pinned until
+  device history passes it, including while capacity does not cover it. Staleness orders
+  the eligible entries.
 - **No stale-key invalidation.** Per-request cache scope makes it impossible.
 - **`tokens_per_block_override` is not the sparse granularity lever**, and is rejected on a
   sparse buffer. `sparse_selection_unit_tokens` is — see *Extraction interface*.

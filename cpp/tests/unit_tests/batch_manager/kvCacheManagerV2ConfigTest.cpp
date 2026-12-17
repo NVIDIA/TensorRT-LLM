@@ -39,6 +39,9 @@ using tensorrt_llm::batch_manager::kv_cache_manager_v2::test::makeConfig;
 using tensorrt_llm::batch_manager::kv_cache_manager_v2::test::makeReplayRegionConfig;
 using tensorrt_llm::batch_manager::kv_cache_manager_v2::test::makeTieredConfig;
 
+//! The in-flight bound of a step that writes one token per request and keeps it.
+constexpr int kMaxInFlightTokens = 1;
+
 AttentionLayerConfig makeAttentionLayer(LayerId layerId, bool isSparse, size_t bufferSize = 4096)
 {
     AttentionLayerConfig layer{
@@ -74,10 +77,71 @@ TEST(KvCacheManagerV2ConfigTest, SparseCacheCapacityRespectsProbeLimitAfterPageR
         SCOPED_TRACE(boundary.unitTokens);
         SparseCacheConfig cache{
             .numSelectedBlocks = 2, .maxCachedUnits = boundary.maxCachedUnits, .unitTokens = boundary.unitTokens};
-        EXPECT_NO_THROW(cache.validate(kTokensPerBlock));
+        EXPECT_NO_THROW(cache.validate(kTokensPerBlock, kMaxInFlightTokens));
         ++cache.maxCachedUnits;
-        EXPECT_THROW(cache.validate(kTokensPerBlock), std::runtime_error);
+        EXPECT_THROW(cache.validate(kTokensPerBlock, kMaxInFlightTokens), std::runtime_error);
     }
+}
+
+TEST(KvCacheManagerV2ConfigTest, SparseCacheHoldsASelectionBesideTheInFlightUnits)
+{
+    constexpr int kTokensPerBlock = 128;
+    constexpr int kSelected = 2;
+
+    struct Bound
+    {
+        int unitTokens;
+        int maxInFlightTokens;
+        int inFlightUnits;
+    };
+
+    // Both watermarks round down to units, so a gap of t tokens spans ceil(t / unitTokens).
+    constexpr Bound kBounds[] = {{1, 1, 1}, {1, 6, 6}, {4, 1, 1}, {4, 4, 1}, {4, 5, 2}, {4, 10, 3}, {128, 10, 1}};
+    for (auto const& bound : kBounds)
+    {
+        SCOPED_TRACE(bound.unitTokens);
+        SCOPED_TRACE(bound.maxInFlightTokens);
+        SparseCacheConfig cache{.numSelectedBlocks = kSelected,
+            .maxCachedUnits = kSelected + bound.inFlightUnits,
+            .unitTokens = bound.unitTokens};
+        EXPECT_EQ(SparseCacheConfig::maxInFlightUnits(bound.maxInFlightTokens, cache.unitTokens), bound.inFlightUnits);
+        EXPECT_NO_THROW(cache.validate(kTokensPerBlock, bound.maxInFlightTokens));
+        --cache.maxCachedUnits;
+        EXPECT_THROW(cache.validate(kTokensPerBlock, bound.maxInFlightTokens), std::runtime_error);
+    }
+
+    auto config = makeConfig();
+    config.sparseMaxInFlightTokens = 0;
+    EXPECT_THROW(config.validate(), AssertionError);
+}
+
+TEST(KvCacheManagerV2ConfigTest, SparseCacheFloorIsOneQuerysSelectionHoweverWideTheRow)
+{
+    auto config = makeConfig();
+    config.tokensPerBlock = 128;
+    auto layer = makeAttentionLayer(0, true);
+    layer.buffers.push_back(BufferConfig{.role = "index", .size = 256});
+    // Two selected units beside the one unit a token in flight spans: the floor for one query.
+    layer.sparseCache = SparseCacheConfig{.numSelectedBlocks = 2, .maxCachedUnits = 3, .unitTokens = 128};
+    config.layers = {layer};
+    for (int const queries : {1, 2, 8})
+    {
+        SCOPED_TRACE(queries);
+        config.sparseQueriesPerRequest = queries;
+        EXPECT_NO_THROW(config.validate());
+    }
+
+    // A request feeds a step at least one query token.
+    config.sparseQueriesPerRequest = 0;
+    EXPECT_THROW(config.validate(), AssertionError);
+
+    // One in-flight unit also occupies a position in the resolve row.
+    config.sparseQueriesPerRequest = (SparseCacheConfig::kMaxResolveRow - 1) / 2;
+    EXPECT_NO_THROW(config.validate());
+    ++config.sparseQueriesPerRequest;
+    EXPECT_THROW(config.validate(), std::runtime_error);
+    config.sparseQueriesPerRequest = std::numeric_limits<int>::max();
+    EXPECT_THROW(config.validate(), std::runtime_error);
 }
 
 TEST(KvCacheManagerV2ConfigTest, OversizedSparseCacheFailsManagerConfigValidation)
@@ -106,16 +170,25 @@ TEST(KvCacheManagerV2ConfigTest, OversizedSparseCacheFailsManagerConfigValidatio
 TEST(KvCacheManagerV2ConfigTest, SparseCacheCapacityValidationHandlesLargeInputs)
 {
     constexpr int kTokensPerBlock = 128;
-    SparseCacheConfig const cache{
-        .numSelectedBlocks = 2, .maxCachedUnits = std::numeric_limits<int>::max(), .unitTokens = 1};
-    EXPECT_THROW(cache.validate(kTokensPerBlock), std::runtime_error);
+    constexpr int kIntMax = std::numeric_limits<int>::max();
+    SparseCacheConfig const wide{.numSelectedBlocks = 2, .maxCachedUnits = kIntMax, .unitTokens = 1};
+    EXPECT_THROW(wide.validate(kTokensPerBlock, kMaxInFlightTokens), std::runtime_error);
+    // Two selected units beside the one a token in flight spans: an exact fit.
+    SparseCacheConfig cache{.numSelectedBlocks = 2, .maxCachedUnits = 3, .unitTokens = 4};
+    EXPECT_NO_THROW(cache.validate(kTokensPerBlock, kMaxInFlightTokens));
+    // A bound near INT_MAX spans more units than any cache holds, without overflowing.
+    EXPECT_EQ(SparseCacheConfig::maxInFlightUnits(kIntMax, cache.unitTokens), kIntMax / 4 + 1);
+    EXPECT_THROW(cache.validate(kTokensPerBlock, kIntMax), std::runtime_error);
+    // As does a selection of INT_MAX units beside the one in flight.
+    cache.numSelectedBlocks = kIntMax;
+    EXPECT_THROW(cache.validate(kTokensPerBlock, kMaxInFlightTokens), std::runtime_error);
 }
 
 TEST(KvCacheManagerV2ConfigTest, SparseCacheCapacityValidationRejectsNonPositivePageSize)
 {
     SparseCacheConfig const cache{.numSelectedBlocks = 2, .maxCachedUnits = 4, .unitTokens = 1};
-    EXPECT_THROW(cache.validate(0), std::runtime_error);
-    EXPECT_THROW(cache.validate(-1), std::runtime_error);
+    EXPECT_THROW(cache.validate(0, kMaxInFlightTokens), std::runtime_error);
+    EXPECT_THROW(cache.validate(-1, kMaxInFlightTokens), std::runtime_error);
 }
 
 TEST(KvCacheManagerV2ConfigTest, PartialSparseUnitsRequireIndependentSelections)
@@ -123,11 +196,25 @@ TEST(KvCacheManagerV2ConfigTest, PartialSparseUnitsRequireIndependentSelections)
     SparseCacheConfig cache{.numSelectedBlocks = 16, .maxCachedUnits = 17, .unitTokens = 128};
     EXPECT_FALSE(cache.includePartialUnits);
     cache.includePartialUnits = true;
-    EXPECT_NO_THROW(cache.validate(128));
+    EXPECT_NO_THROW(cache.validate(128, kMaxInFlightTokens));
     cache.selectionId = 1;
-    EXPECT_THROW(cache.validate(128), std::runtime_error);
+    EXPECT_THROW(cache.validate(128, kMaxInFlightTokens), std::runtime_error);
     cache.includePartialUnits = false;
-    EXPECT_NO_THROW(cache.validate(128));
+    EXPECT_NO_THROW(cache.validate(128, kMaxInFlightTokens));
+}
+
+TEST(KvCacheManagerV2ConfigTest, PartialSparseUnitsHoldOneTokenInFlight)
+{
+    // A growing unit is in flight from its first token: at four tokens a unit, history 3
+    // and capacity 5 span units 0 and 1, one more than a two-token bound counts.
+    SparseCacheConfig cache{.numSelectedBlocks = 2, .maxCachedUnits = 4, .unitTokens = 4};
+    cache.includePartialUnits = true;
+    EXPECT_EQ(SparseCacheConfig::maxInFlightUnits(2, cache.unitTokens), 1);
+    EXPECT_NO_THROW(cache.validate(128, 1));
+    EXPECT_THROW(cache.validate(128, 2), std::runtime_error);
+    // Whole units round both watermarks down, so the same span holds one unit.
+    cache.includePartialUnits = false;
+    EXPECT_NO_THROW(cache.validate(128, 2));
 }
 
 TEST(KvCacheManagerV2ConfigTest, ReuseMatchAlignmentMustDivideTokensPerBlock)

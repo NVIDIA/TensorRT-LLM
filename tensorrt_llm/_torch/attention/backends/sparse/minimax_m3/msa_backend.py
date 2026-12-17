@@ -48,8 +48,8 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
 from ..offload import (
+    SparseOffloadCacheMixin,
     SparseOffloadState,
-    allocate_sparse_offload_state,
     get_sparse_offload_metadata_layers,
     validate_sparse_offload_batch,
 )
@@ -298,6 +298,7 @@ class MiniMaxM3MsaSparseAttentionMetadata(TrtllmAttentionMetadata):
         self.sparse_offload_state = None
         if not getattr(manager, "_enable_kv_cache_offload", False):
             return
+        assert isinstance(manager, SparseOffloadCacheMixin)
         if self._msa_params is None:
             raise ValueError("MiniMax-M3 offload requires sparse metadata geometry")
         _, local_kv_heads = self._msa_params.sharded_head_counts(self.mapping)
@@ -314,12 +315,10 @@ class MiniMaxM3MsaSparseAttentionMetadata(TrtllmAttentionMetadata):
                 capture_graph=self.is_cuda_graph,
             )
 
-        self.sparse_offload_state = allocate_sparse_offload_state(
+        self.sparse_offload_state = manager.allocate_sparse_offload_state(
             allocate,
             layers,
-            max_batch_size=batch,
-            topk=width,
-            unit_masks=True,
+            width,
         )
         self.msa_sparse_write_slots = allocate("write_slots", (batch,), torch.int32)
         self.msa_sparse_selected = allocate("selected", (batch, width), torch.int32)

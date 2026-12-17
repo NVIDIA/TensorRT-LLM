@@ -104,6 +104,18 @@ def test_concurrency_gate_rejects_insufficient_overlap(counts: list[int]) -> Non
         assert_concurrent_decode(stats, min_batched_steps=128)
 
 
+def test_concurrency_gate_reports_the_tokens_it_counted() -> None:
+    # 85 batched steps of two requests sharing one accepted draft: 1.5 tokens a request.
+    stats = [
+        {
+            "inflightBatchingStats": {"numGenRequests": 2},
+            "specDecodingStats": {"numAcceptedTokens": 1},
+        }
+    ] * 85
+    with pytest.raises(AssertionError, match=r"Only 127\.5 tokens.*need 128"):
+        assert_concurrent_decode(stats, min_batched_steps=1, min_batched_tokens=128)
+
+
 def test_concurrency_gate_requires_retirement_after_overlap() -> None:
     stats = [{"inflightBatchingStats": {"numGenRequests": count}} for count in [1] * 10 + [2] * 128]
     assert_concurrent_decode(stats, min_batched_steps=128)

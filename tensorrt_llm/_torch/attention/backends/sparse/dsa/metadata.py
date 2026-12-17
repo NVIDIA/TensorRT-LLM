@@ -23,12 +23,11 @@ from tensorrt_llm.logger import logger
 
 from ..offload import (
     SparseOffloadState,
-    allocate_sparse_offload_state,
     get_sparse_offload_metadata_layers,
     validate_sparse_offload_batch,
 )
 from ..params import use_self_sampling_gvr
-from .cache_manager import is_dsa_cache_manager
+from .cache_manager import DSACacheManagerV2, is_dsa_cache_manager
 from .indexer import (
     _DG_SCHEDULE_BLOCK_KV,
     Indexer,
@@ -338,7 +337,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         """Validate the fixed offload configuration and allocate its persistent state.
 
         Besides the shared offload state, the MLA latent writer gets a one-token
-        page table [1, B, 2, 1] and per-token write slots [B]: the writer stores
+        page table [1, B, 2, Q] and per-token write slots [B * Q]: the writer stores
         each request's new latent row at its arena write row through them. An
         NVFP4 latent is dequantized for attention into the state's FP8 scratch.
         """
@@ -352,11 +351,18 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self.sparse_offload_next_shared_layer: dict[int, int] = {}
         if not self._offloads_dsa_latent():
             return
+        if self.enable_ragged_verification:
+            raise NotImplementedError(
+                "DSA KV cache offload does not support ragged speculative verification"
+            )
         self.sparse_offload_stream = torch.cuda.Stream()
         self.sparse_offload_start_event = torch.cuda.Event()
         self.sparse_offload_write_event = torch.cuda.Event()
         self.sparse_offload_fetch_event = torch.cuda.Event()
         manager = self.kv_cache_manager
+        assert isinstance(manager, DSACacheManagerV2)
+        # The DSA writer and merge address every query token of a request, so
+        # one-model MTP can verify and draft over offloaded history.
         layers = get_sparse_offload_metadata_layers(self)
         local_layers = manager.pp_layers
         indexer_mask = manager.indexer_k_cache_local_layer_mask
@@ -368,6 +374,9 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             if not has_indexer and previous in layers and following in layers
         }
         batch = manager.max_batch_size
+        init_config = manager.impl.init_config
+        # Query tokens a request feeds one forward: the sampled token and its drafts.
+        queries = init_config.sparse_queries_per_request
 
         def allocate(name: str, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
             return self.get_empty(
@@ -380,30 +389,41 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
 
         # Native fetch always processes every Batch row, including for smaller
         # graph profiles. Its selection width is fixed by the layer's sparse_cache.
-        self.sparse_offload_state = allocate_sparse_offload_state(
+        self.sparse_offload_state = manager.allocate_sparse_offload_state(
             allocate,
             layers,
-            max_batch_size=batch,
-            topk=self.sparse_mla_topk,
-            nvfp4_head_dim=manager._sparse_offload_nvfp4_head_dim(),
+            self.sparse_mla_topk,
         )
+        # The latent writer addresses each request through one-token pages, one per
+        # query token, each holding the arena row of the unit that token completes.
         self.sparse_latent_block_offsets = allocate(
-            "latent_block_offsets", (1, batch, 2, 1), torch.int32
+            "latent_block_offsets", (1, batch, 2, queries), torch.int32
         )
         self.sparse_latent_block_offsets.fill_(-1)
-        self.sparse_latent_write_slots = allocate("latent_write_slots", (batch,), torch.int32)
+        self.sparse_latent_write_slots = allocate(
+            "latent_write_slots", (batch * queries,), torch.int32
+        )
         self.sparse_latent_write_slots.fill_(-1)
         self.sparse_offload_attn_indices = allocate(
-            "attn_indices", (batch, self.sparse_mla_topk), torch.int32
+            "attn_indices", (batch * queries, self.sparse_mla_topk), torch.int32
         )
 
     def _validate_dsa_sparse_offload_batch(self) -> None:
         """Reject batches offload cannot run, on the host before any model writes.
 
-        An offloading worker only decodes, one query token per request.
+        An offloading worker only decodes. A request feeds a forward one query
+        token, or with speculative decoding its sampled token and drafts, at most
+        ``state.queries_per_request`` of them.
         """
-        self.sparse_offload_state.prepared = False
-        validate_sparse_offload_batch(self.num_contexts, self.seq_lens, self.seq_lens_kv)
+        state = self.sparse_offload_state
+        assert state is not None
+        state.prepared = False
+        validate_sparse_offload_batch(
+            self.num_contexts,
+            self.seq_lens,
+            self.seq_lens_kv,
+            queries_per_request=state.queries_per_request,
+        )
 
     def _has_mixed_precision_staging(self) -> bool:
         # No staging: attention reads the gather's FP8 scratch.

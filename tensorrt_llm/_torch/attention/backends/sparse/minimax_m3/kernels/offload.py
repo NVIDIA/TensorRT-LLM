@@ -23,6 +23,7 @@ def _write_slots_kernel(
     writes,
     out,
     WRITE_STRIDE: tl.constexpr,
+    WRITE_SLOT_STRIDE: tl.constexpr,
     SLOT: tl.constexpr,
     PAGE: tl.constexpr,
     SIZE: tl.constexpr,
@@ -32,7 +33,8 @@ def _write_slots_kernel(
     row = tl.load(rows + query, query < SIZE, other=-1)
     live = (query < tl.load(active)) & (row >= 0) & (query < SIZE)
     length = tl.load(history + row, live, other=0)
-    page = tl.load(writes + row * WRITE_STRIDE + SLOT, live, other=-1)
+    # The growing unit sits at the history watermark: the first in-flight entry.
+    page = tl.load(writes + row * WRITE_STRIDE + SLOT * WRITE_SLOT_STRIDE, live, other=-1)
     tl.store(
         out + query, tl.where(live & (page >= 0), page * PAGE + length % PAGE, -1), query < SIZE
     )
@@ -43,7 +45,8 @@ def prepare_write_slots(state: SparseOffloadState, layer_idx: int, out: torch.Te
 
     ``out`` is CUDA int32 [N], one entry per input position: the arena cell of the
     request's in-flight unit times ``unit_tokens`` plus the token's offset in it,
-    from the layer's int32 [B, buffers] write indices, or -1 for a padding position.
+    from the layer's int32 [B, buffers, in-flight units] write indices, or -1 for a
+    padding position.
     Slots are int32; the cache manager rejects an arena whose cells times
     ``unit_tokens`` would overflow them.
     """
@@ -56,6 +59,7 @@ def prepare_write_slots(state: SparseOffloadState, layer_idx: int, out: torch.Te
         writes,
         out,
         writes.stride(0),
+        writes.stride(1),
         state.out_slots[layer_idx][descriptor.data_buffer_index],
         descriptor.unit_tokens,
         out.numel(),

@@ -368,6 +368,8 @@ class MiniMaxM3SparseOffloadMixin(SparseOffloadCacheMixin):
         config = super()._build_cache_config(config)
         if not self._enable_kv_cache_offload:
             return config
+        offload = self._sparse_kv_offload
+        assert offload is not None
         if self.tokens_per_block != 128:
             raise ValueError("MiniMax-M3 KV cache offload requires 128-token pages")
         if self.dtype not in (DataType.FP8, DataType.NVFP4, DataType.BF16, DataType.HALF):
@@ -404,7 +406,8 @@ class MiniMaxM3SparseOffloadMixin(SparseOffloadCacheMixin):
                 num_selected_units=self._sparse_offload_topk,
                 unit_tokens=self.tokens_per_block,
                 tokens_per_block=self.tokens_per_block,
-                gpu_cache_factor=self._sparse_kv_offload.gpu_cache_factor,
+                gpu_cache_factor=offload.gpu_cache_factor,
+                max_in_flight_tokens=config.sparse_max_in_flight_tokens,
                 include_partial_units=True,
             )
             layers.append(sparse_layer)

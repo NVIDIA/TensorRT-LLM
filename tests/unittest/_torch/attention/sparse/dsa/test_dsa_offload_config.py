@@ -6,6 +6,7 @@ import pytest
 from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.pyexecutor.kv_cache.sparse_offload_memory import sparse_cache_config
 from tensorrt_llm.llmapi.llm_args import (
     DeepSeekSparseAttentionConfig,
     DeepSeekV4SparseAttentionConfig,
@@ -58,6 +59,60 @@ def test_deepseek_v4_offload_keeps_its_ratio_check():
         DeepSeekV4SparseAttentionConfig(compress_ratios=[1, 128], enable_kv_cache_offload=True)
     with pytest.raises(ValueError, match="requires enable_kv_cache_offload"):
         DeepSeekV4SparseAttentionConfig(kv_cache_offload_config=_OFFLOAD)
+
+
+def _deepseek_v4_config() -> PretrainedConfig:
+    return PretrainedConfig(
+        architectures=["DeepseekV4ForCausalLM"],
+        num_hidden_layers=4,
+        compress_ratios=[1, 4, 128, 4],
+        sliding_window=128,
+        index_n_heads=64,
+        index_head_dim=128,
+        index_topk=512,
+    )
+
+
+@pytest.mark.parametrize(
+    "sizing, single_query_units, mtp_units",
+    [
+        ({}, 4224, 8320),
+        ({"gpu_cache_factor": None}, 4224, 8320),
+        ({"host_history_size": 1 << 30}, 4224, 8320),
+        ({"gpu_cache_factor": 2.0}, 4224, 16256),
+        ({"gpu_cache_factor": 1.0}, 2176, 8320),
+    ],
+)
+def test_deepseek_v4_cache_sizing_survives_config_round_trip(
+    tmp_path, monkeypatch, sizing, single_query_units, mtp_units
+):
+    """Serialization preserves automatic sizing and explicit per-query retention."""
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.model_config.load_pretrained_config",
+        lambda *args, **kwargs: _deepseek_v4_config(),
+    )
+    sparse_config = DeepSeekV4SparseAttentionConfig(
+        enable_kv_cache_offload=True, kv_cache_offload_config=sizing
+    )
+
+    resolved = ModelConfig.from_pretrained(
+        str(tmp_path),
+        sparse_attention_config=sparse_config,
+        attn_backend="TRTLLM",
+        moe_backend="TRTLLM",
+    ).sparse_attention_config
+
+    offload = resolved.kv_cache_offload_config
+    for queries, expected in [(1, single_query_units), (4, mtp_units)]:
+        cache = sparse_cache_config(
+            gpu_cache_factor=offload.gpu_cache_factor,
+            num_selected_units=2048,
+            unit_tokens=1,
+            tokens_per_block=128,
+            max_in_flight_tokens=10,
+            queries_per_request=queries,
+        )
+        assert cache.max_cached_units == expected
 
 
 @pytest.mark.parametrize("enabled", [False, True])
