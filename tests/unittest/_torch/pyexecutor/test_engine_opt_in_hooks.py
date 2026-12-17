@@ -240,6 +240,37 @@ def test_the_block_verify_override_gets_the_gathered_rows_or_declines(monkeypatc
     assert SpecWorkerBase._block_verify(worker, *args) is stock
 
 
+class _HookHost(torch.nn.Module):
+    """A module with the worker's class defaults for the hooks, so a registered submodule would be shadowed."""
+
+    _spec_tail = None
+    _force_accept_override = None
+    _block_verify_override = None
+
+
+class _ModuleHook(torch.nn.Module):
+    def forward(self, *args):
+        return None
+
+
+@pytest.mark.parametrize(
+    "install, name",
+    [
+        (SpecWorkerBase.enable_spec_tail, "_spec_tail"),
+        (SpecWorkerBase.enable_force_accept_override, "_force_accept_override"),
+        (SpecWorkerBase.enable_block_verify_override, "_block_verify_override"),
+    ],
+)
+def test_module_and_plain_hooks_are_installed_and_cleared_without_registration(install, name):
+    host = _HookHost()
+    for hook in (_ModuleHook(), lambda *args: None):
+        assert install(host, hook) is True
+        assert getattr(host, name) is hook
+        assert list(host.children()) == []
+        assert install(host, None) is False
+        assert getattr(host, name) is None
+
+
 # ---- allreduce_size_heuristic --------------------------------------------------------------------
 
 

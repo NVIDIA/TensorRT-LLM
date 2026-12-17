@@ -3327,7 +3327,8 @@ class SpecWorkerBase(nn.Module, ABC):
         the natural counts back on the other rows of the returned counts; the
         RNG counter and the draws do not depend on the mask.
         """
-        self._force_accept_override = override
+        # Not registered as a submodule (see enable_spec_tail).
+        object.__setattr__(self, "_force_accept_override", override)
         return override is not None
 
     def _apply_force_accept_override(
@@ -4649,7 +4650,8 @@ class SpecWorkerBase(nn.Module, ABC):
         decision must depend on shapes, dtypes and layouts only, so a graph
         capture and its replays take the same branch.
         """
-        self._block_verify_override = verify
+        # Not registered as a submodule (see enable_spec_tail).
+        object.__setattr__(self, "_block_verify_override", verify)
         return verify is not None
 
     def _block_verify_emitted_sampler(
@@ -5223,7 +5225,9 @@ class SpecWorkerBase(nn.Module, ABC):
         """Install a model's step tail (None, the default, keeps the stock
         sample_and_accept_draft_tokens, _apply_kv_rewind_after_draft and
         _prepare_next_new_tokens); see `SpecTail`."""
-        self._spec_tail = tail
+        # Kept out of the submodules even when it is an nn.Module: the model
+        # owns it, and a registered one would be shadowed by the class default.
+        object.__setattr__(self, "_spec_tail", tail)
         return tail is not None
 
     def _prepare_next_new_tokens(self, accepted_tokens, next_draft_tokens,
