@@ -29,7 +29,7 @@ from tensorrt_llm.llmapi import (
 )
 from tensorrt_llm.quantization import QuantAlgo
 
-from ..conftest import llm_models_root, parametrize_with_ids, skip_pre_blackwell
+from ..conftest import get_sm_version, llm_models_root, parametrize_with_ids, skip_pre_blackwell
 from .accuracy_core import (
     GSM8K,
     MMMU,
@@ -37,6 +37,11 @@ from .accuracy_core import (
     LlmapiAccuracyTestHarness,
     assert_acceptance_length_for_llm,
 )
+
+
+def _sm107_timeout(seconds: int) -> list[pytest.MarkDecorator]:
+    """Scope longer cold-start deadlines to SM107."""
+    return [pytest.mark.timeout(seconds)] if get_sm_version() == 107 else []
 
 
 class TestGLM53FlashFP8(LlmapiAccuracyTestHarness):
@@ -105,7 +110,10 @@ class TestGLM53FlashFP8(LlmapiAccuracyTestHarness):
 
     @skip_pre_blackwell
     @pytest.mark.skip_less_mpi_world_size(4)
-    @parametrize_with_ids("tp_size,ep_size", [(4, 4)])
+    @parametrize_with_ids(
+        "tp_size,ep_size",
+        [pytest.param(4, 4, marks=_sm107_timeout(10800))],
+    )
     def test_block_reuse(self, tp_size, ep_size):
         """KV block reuse with periodic Mamba state snapshots.
 
@@ -186,6 +194,7 @@ class TestGLM53FlashFP8(LlmapiAccuracyTestHarness):
     def test_video_url(self, tmp_path):
         """Exercise GLM video ingestion through the OpenAI serving endpoint."""
         import json
+        import os
         import sys
         from pathlib import Path
 
@@ -241,7 +250,9 @@ class TestGLM53FlashFP8(LlmapiAccuracyTestHarness):
             "--media_io_kwargs",
             json.dumps({"video": {"num_frames": 4, "fps": 2}}),
         ]
-        with popen(command) as process:
+        # The request sends the video as a local path.
+        env = dict(os.environ, TRTLLM_MEDIA_ALLOWED_INPUT_DIR=str(video.parent))
+        with popen(command, env=env) as process:
             _wait_for_server_ready(process, http_port=port, timeout=1200)
             with OpenAI(base_url=f"http://127.0.0.1:{port}/v1", api_key="tensorrt_llm") as client:
                 response = client.chat.completions.create(
@@ -270,7 +281,10 @@ class TestGLM53FlashFP8(LlmapiAccuracyTestHarness):
 
     @skip_pre_blackwell
     @pytest.mark.skip_less_mpi_world_size(4)
-    @parametrize_with_ids("tp_size,ep_size", [(4, 4)])
+    @parametrize_with_ids(
+        "tp_size,ep_size",
+        [pytest.param(4, 4, marks=_sm107_timeout(10800))],
+    )
     def test_mtp(self, tp_size, ep_size):
         # The checkpoint's single MTP layer is chained for three drafts per
         # step; KDA verification runs on the fused replay kernel.
@@ -292,7 +306,17 @@ class TestGLM53FlashFP8(LlmapiAccuracyTestHarness):
     @pytest.mark.skip_less_mpi_world_size(4)
     @pytest.mark.parametrize(
         "attention_dp,draft_len,cache_dtype",
-        [(True, 3, "auto"), (False, 0, "fp8"), (True, 3, "fp8")],
+        [
+            (True, 3, "auto"),
+            (False, 0, "fp8"),
+            pytest.param(
+                True,
+                3,
+                "fp8",
+                # SM107 cold runs of this combined ADP/MTP/FP8-KV case can exceed one hour.
+                marks=_sm107_timeout(7200),
+            ),
+        ],
         ids=["adp-mtp3", "tp-fp8-kv", "adp-mtp3-fp8-kv"],
     )
     def test_attention_dp_mtp_and_fp8_kv(self, attention_dp, draft_len, cache_dtype):
@@ -464,3 +488,20 @@ class TestGLM53FlashFP8(LlmapiAccuracyTestHarness):
         second = llm.generate([prompt], sampling_params=sampling_params, use_tqdm=False)[0]
         assert len(first.outputs[0].token_ids) == output_length
         assert second.outputs[0].token_ids == first.outputs[0].token_ids
+
+
+class TestGLM53FlashNVFP4(LlmapiAccuracyTestHarness):
+    """GLM-5.3-Flash NVFP4 (FP8 KV cache) accuracy on Blackwell, including SM120."""
+
+    MODEL_NAME = "zai-org/GLM-5.3-Flash"
+    MODEL_PATH = f"{llm_models_root()}/GLM-5.3-Flash-NVFP4"
+
+    @skip_pre_blackwell
+    @pytest.mark.skip_less_mpi_world_size(4)
+    @parametrize_with_ids("tp_size,ep_size", [(4, 4)])
+    def test_tep(self, tp_size, ep_size):
+        with LLM(self.MODEL_PATH, **TestGLM53FlashFP8._llm_kwargs(tp_size, ep_size)) as llm:
+            assert llm.args.quant_config.quant_algo == QuantAlgo.NVFP4
+            assert llm.args.quant_config.kv_cache_quant_algo == QuantAlgo.FP8
+            task = GSM8K(self.MODEL_NAME)
+            task.evaluate(llm)

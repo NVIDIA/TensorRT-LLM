@@ -34,7 +34,7 @@ except ImportError:
 from torch.utils._python_dispatch import _disable_current_modes
 
 from tensorrt_llm._dlpack_utils import pack_strided_memory
-from tensorrt_llm._utils import get_sm_version, mpi_comm, mpi_disabled
+from tensorrt_llm._utils import is_sm_120f, mpi_comm, mpi_disabled
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
@@ -244,6 +244,11 @@ class _MnnvlAllocationState(Enum):
     BROKEN = "broken"
 
 
+#: The states an allocation in ``MnnvlMemory.allocated_map`` can be in, for
+#: readers outside this module such as the memory monitor.
+MnnvlAllocationState = _MnnvlAllocationState
+
+
 @dataclass
 class _MnnvlAllocationRecord:
     comm: Any
@@ -270,7 +275,6 @@ class MnnvlMemory:
     initialized: bool = False
     fabric_page_size: int = 1 << 29  # 512 MB.
     dev_id: int = None
-    force_fabric_handle: bool = False
 
     # Per-class state attributes. These will be auto-initialized for each subclass
     # to avoid polluting the parent class's state. Use callable (e.g., dict) for mutable defaults.
@@ -479,7 +483,7 @@ class MnnvlMemory:
         # May need to find a better way to handle this.
         arch = platform.machine().lower()
         is_on_aarch64 = "aarch64" in arch
-        if cls.force_fabric_handle or is_on_aarch64:
+        if is_on_aarch64:
             allocation_prop.requestedHandleTypes = (
                 cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
             )
@@ -557,6 +561,7 @@ class MnnvlMemory:
         try:
             local_error = None
             local_handle_data = None
+            allocation_prop = None
             local_pid = None
             try:
                 dev_id = int(_check_cu_result(cuda.cuCtxGetDevice()))
@@ -660,6 +665,7 @@ class MnnvlMemory:
                     )
                 all_handles_data = remote_fds
 
+            assert allocation_prop is not None
             access_desc = cuda.CUmemAccessDesc()
             access_desc.location = allocation_prop.location
             access_desc.flags = cuda.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
@@ -1005,11 +1011,17 @@ class MnnvlMemory:
             record.pending_comm = None
 
     @staticmethod
+    def _nvml_device_handle(dev_id: int):
+        from tensorrt_llm._torch.utils import get_device_uuid
+
+        return pynvml.nvmlDeviceGetHandleByUUID(get_device_uuid(dev_id))
+
+    @staticmethod
     @functools.cache
     def support_nvlink(dev_id: int, need_all_up: bool = True):
         # Do not rely on other modules having initialized NVML as an import side effect.
         MnnvlMemory._ensure_nvml_initialized()
-        handle = pynvml.nvmlDeviceGetHandleByIndex(dev_id)
+        handle = MnnvlMemory._nvml_device_handle(dev_id)
         link_count = pynvml.NVML_NVLINK_MAX_LINKS
         active_links = 0
         available_links = 0
@@ -1062,9 +1074,10 @@ class MnnvlMemory:
 
         try:
             MnnvlMemory._ensure_nvml_initialized()
-            self_handle = pynvml.nvmlDeviceGetHandleByIndex(dev_id)
+            self_handle = MnnvlMemory._nvml_device_handle(dev_id)
+            self_index = pynvml.nvmlDeviceGetIndex(self_handle)
             for peer_id in range(pynvml.nvmlDeviceGetCount()):
-                if peer_id == dev_id:
+                if peer_id == self_index:
                     continue
                 peer_handle = pynvml.nvmlDeviceGetHandleByIndex(peer_id)
                 if (
@@ -1095,19 +1108,13 @@ class MnnvlMemory:
         # SM120/121 (RTX PRO 6000 Blackwell) lack NVSwitch fabric; MNNVL-class
         # all-to-all kernels deadlock there even when local NVLink bridges
         # report up.
-        if get_sm_version() in (120, 121):
+        if is_sm_120f():
             return False
         dev_id = torch.cuda.current_device()
         if MnnvlMemory._is_pcie_nvl_sku(dev_id):
             return False
         support_nvlink_and_all_up = MnnvlMemory.support_nvlink(dev_id, True)
         return support_nvlink_and_all_up
-
-
-class CftMnnvlMemory(MnnvlMemory):
-    """MNNVL memory with FABRIC handles so CFT logical endpoints can bind it."""
-
-    force_fabric_handle: bool = True
 
 
 class HelixCpMnnvlMemory(MnnvlMemory):
@@ -1130,6 +1137,45 @@ class HelixCpMnnvlMemory(MnnvlMemory):
             mapping.pp_rank * mapping.tp_size + mapping.tp_rank,
             mapping.cp_rank,
         )
+
+
+class TpMnnvlMemory(MnnvlMemory):
+    """MNNVL memory shared by the ranks of a tensor-parallel group (ordered by TP rank).
+
+    Per-class state is separate from MnnvlMemory's, as for HelixCpMnnvlMemory.
+    """
+
+    @classmethod
+    def comm_process_group(cls, mapping: Mapping) -> Optional[Any]:
+        """ProcessGroup equivalent of comm_split_color_key for the non-MPI path."""
+        return mapping.tp_group_pg
+
+    @classmethod
+    def comm_split_color_key(cls, mapping: Mapping) -> tuple[int, int]:
+        """Group ranks by PP+CP, ordering each group by TP rank."""
+        return (
+            mapping.pp_rank * mapping.cp_size + mapping.cp_rank,
+            mapping.tp_rank,
+        )
+
+
+class EpMnnvlMemory(MnnvlMemory):
+    """MNNVL memory shared by the ranks of a MoE expert-parallel group, ordered by EP rank.
+
+    Per-class state is separate from MnnvlMemory's, as for HelixCpMnnvlMemory.
+    """
+
+    @classmethod
+    def comm_process_group(cls, mapping: Mapping) -> Optional[Any]:
+        """ProcessGroup equivalent of comm_split_color_key for the non-MPI path."""
+        return mapping.moe_ep_group_pg
+
+    @classmethod
+    def comm_split_color_key(cls, mapping: Mapping) -> tuple[int, int]:
+        """Group ranks by PP, CP, MoE TP and MoE cluster, ordering each group by EP rank."""
+        color = (mapping.pp_rank * mapping.cp_size + mapping.cp_rank) * mapping.moe_tp_size
+        color = (color + mapping.moe_tp_rank) * mapping.moe_cluster_size + mapping.moe_cluster_rank
+        return color, mapping.moe_ep_rank
 
 
 def init_helix_cp_comm(mapping: Mapping) -> None:

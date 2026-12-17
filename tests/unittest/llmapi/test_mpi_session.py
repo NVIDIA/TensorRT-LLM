@@ -1,40 +1,116 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
+import ctypes
+import importlib.util
 import json
 import os
 import shlex
 import subprocess  # nosec B404
 import sys
+import tempfile
 import threading
 import time
+import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import wait as futures_wait
 from pathlib import Path
 from subprocess import PIPE, Popen
+from types import ModuleType
 from typing import Literal
+from unittest.mock import Mock
 
 import pytest
 import zmq
+from integration.defs.trt_test_alternative import check_output
 
 from tensorrt_llm.bindings.BuildInfo import ENABLE_MULTI_DEVICE
 from tensorrt_llm.executor.ipc import ZeroMqQueue
-from tensorrt_llm.llmapi.mpi_session import (_DEFAULT_IDENTITY_TIMEOUT,
-                                             MPINodeState, MpiPoolSession,
-                                             RemoteMpiCommSessionClient,
-                                             RemoteMpiCommSessionServer,
-                                             _identity_barrier_timeout,
-                                             split_mpi_env)
+from tensorrt_llm.executor.mpi_session import (_DEFAULT_IDENTITY_TIMEOUT,
+                                               MPINodeState, MpiPoolSession,
+                                               RemoteMpiCommSessionClient,
+                                               RemoteMpiCommSessionServer,
+                                               _identity_barrier_timeout,
+                                               split_mpi_env)
+
+_STOP_HELPER = (Path(__file__).parents[3] / "tensorrt_llm" / "llmapi" /
+                "_llmapi_mpi_stop.py")
+_STOP_HELPER_RUNNER = """
+import importlib.util
+import sys
+
+forbidden = {"tensorrt_llm", "torch", "mpi4py"}
+assert not forbidden.intersection(sys.modules)
+
+def forbid_heavy_imports(event: str, args: tuple[object, ...]) -> None:
+    if event == "import" and str(args[0]).split(".")[0] in forbidden:
+        raise AssertionError(f"stop helper imported {args[0]}")
+
+sys.addaudithook(forbid_heavy_imports)
+spec = importlib.util.spec_from_file_location("stop_helper", sys.argv[1])
+helper = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(helper)
+sys.exit(helper.main(ack_timeout=float(sys.argv[2]),
+                     max_attempts=int(sys.argv[3])))
+"""
+
+
+def _stop_helper_command(ack_timeout: float, max_attempts: int) -> list[str]:
+    """Return a helper subprocess command with import guards and bounded retries."""
+    return [
+        sys.executable, "-c", _STOP_HELPER_RUNNER,
+        str(_STOP_HELPER),
+        str(ack_timeout),
+        str(max_attempts)
+    ]
+
+
+def _stop_helper_environment(address: str, hmac_key: bytes) -> dict[str, str]:
+    """Return the inherited runtime environment with this server's credentials."""
+    env = os.environ.copy()
+    env["TLLM_SPAWN_PROXY_PROCESS_IPC_ADDR"] = address
+    env["TLLM_SPAWN_PROXY_PROCESS_IPC_HMAC_KEY"] = hmac_key.hex()
+    return env
+
+
+def _request_stop(stop_client: Literal["module", "standalone"], address: str,
+                  hmac_key: bytes, ack_timeout: float,
+                  max_attempts: int) -> bool:
+    """Run either stop client and return whether the server acknowledged it."""
+    if stop_client == "module":
+        from tensorrt_llm.llmapi.mgmn_leader_node import stop_server_main
+        return stop_server_main(ack_timeout=ack_timeout,
+                                max_attempts=max_attempts)
+    result = subprocess.run(
+        _stop_helper_command(ack_timeout, max_attempts),
+        env=_stop_helper_environment(address, hmac_key),
+        capture_output=True,
+        text=True,
+        timeout=ack_timeout * max_attempts + 10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    return True
 
 
 def task0() -> int:
-    from mpi4py import MPI
-
-    # Keep each worker occupied until every worker has received its task.
-    MPI.COMM_WORLD.barrier()
     if MPINodeState.state is None:
         MPINodeState.state = 0
     MPINodeState.state += 1
     return MPINodeState.state
+
+
+def worker_rank():
+    from mpi4py import MPI
+
+    return MPI.COMM_WORLD.Get_rank()
+
+
+def occupy_worker(seconds):
+    import time
+
+    time.sleep(seconds)
 
 
 @pytest.fixture(autouse=True)
@@ -42,27 +118,114 @@ def _enable_mpi(monkeypatch):
     monkeypatch.delenv("TLLM_DISABLE_MPI", raising=False)
 
 
+# Bounds every wait on pool workers. A fresh pool's first task also covers
+# worker spawn and import, so reuse the library's bootstrap deadline.
+_POOL_TIMEOUT = _identity_barrier_timeout()
+
+
+@contextlib.contextmanager
+def _pool_session(*args, **kwargs):
+    """``MpiPoolSession`` that is abandoned instead of joined on failure.
+
+    A failed test may leave workers stuck in a task, and joining them would
+    hang the teardown and the interpreter exit.
+    """
+    session = MpiPoolSession(*args, **kwargs)
+    try:
+        yield session
+    except BaseException:
+        session.abandon()
+        raise
+    session.shutdown()
+
+
+def _submit_sync(session, task, *args, **kwargs):
+    """``session.submit_sync`` with a deadline."""
+    futures = session.submit(task, *args, **kwargs)
+    _, not_done = futures_wait(futures, timeout=_POOL_TIMEOUT)
+    if not_done:
+        raise TimeoutError(f"{len(not_done)}/{len(futures)} copies of {task} "
+                           f"did not finish within {_POOL_TIMEOUT}s")
+    return [future.result() for future in futures]
+
+
 @pytest.mark.cpu_only
 @pytest.mark.skipif(not ENABLE_MULTI_DEVICE, reason="multi-device required")
 def test_mpi_session_basic() -> None:
-    from tensorrt_llm.llmapi.mpi_session import MpiPoolSession
-
-    n_workers = 4
-    executor = MpiPoolSession(n_workers, wait_shutdown=True)
-    try:
-        results = executor.submit_sync(task0)
+    with _pool_session(4, wait_shutdown=True) as executor:
+        results = _submit_sync(executor, task0)
         assert results == [1, 1, 1, 1], results
 
-        results = executor.submit_sync(task0)
+        results = _submit_sync(executor, task0)
         assert results == [2, 2, 2, 2], results
-    finally:
-        executor.shutdown()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.skipif(not ENABLE_MULTI_DEVICE, reason="multi-device required")
+def test_mpi_pool_session_submit_runs_once_per_worker():
+    n_workers = 4
+    with _pool_session(n_workers) as executor:
+        # Warm the pool so every worker is up before one gets occupied.
+        assert sorted(_submit_sync(executor,
+                                   worker_rank)) == list(range(n_workers))
+
+        # With one worker busy, the idle workers must not drain its copy.
+        busy = executor.mpi_pool.submit(occupy_worker, 3)
+        results = _submit_sync(executor, worker_rank)
+        busy.result(timeout=_POOL_TIMEOUT)
+        assert sorted(results) == list(range(n_workers)), results
+
+
+@pytest.mark.cpu_only
+@pytest.mark.skipif(not ENABLE_MULTI_DEVICE, reason="multi-device required")
+def test_mpi_comm_session_submit_runs_once_per_rank():
+    cur_dir = os.path.dirname(os.path.abspath(__file__))
+    command = [
+        "mpirun", "-n", "4", "--allow-run-as-root", "--oversubscribe",
+        sys.executable, "_run_mpi_comm_session_pinning.py"
+    ]
+    stdout = check_output(command, timeout=300, cwd=cur_dir)
+    assert "MpiCommSession pinning checks passed" in stdout
+
+
+@pytest.mark.cpu_only
+def test_mpi_pool_session_concurrent_submits_keep_copies_contiguous():
+    """Each submission's copies must sit together in the pool's queue.
+
+    The pinning barrier does not tell submissions apart, so interleaved
+    copies would let workers of different submissions pass it together.
+    """
+    import time
+    import types
+
+    queue = []
+
+    def fake_submit(fn, task, *args, **kwargs):
+        queue.append(task)
+        time.sleep(0.001)  # yield so concurrent submits would interleave
+
+    n_workers = 4
+    session = types.SimpleNamespace(
+        n_workers=n_workers,
+        mpi_pool=types.SimpleNamespace(submit=fake_submit),
+        _submit_lock=threading.Lock(),
+    )
+    tasks = [f"task{i}" for i in range(8)]
+    threads = [
+        threading.Thread(target=MpiPoolSession.submit, args=(session, task))
+        for task in tasks
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    runs = [queue[i:i + n_workers] for i in range(0, len(queue), n_workers)]
+    assert all(len(set(run)) == 1 for run in runs), queue
+    assert sorted(run[0] for run in runs) == tasks
 
 
 def rendezvous_environment_probe():
-    from mpi4py import MPI
-
-    MPI.COMM_WORLD.barrier()
     return os.environ.get("MASTER_ADDR"), os.environ.get("MASTER_PORT")
 
 
@@ -73,73 +236,86 @@ def test_mpi_pool_session_forwards_current_rendezvous(monkeypatch):
     for address, port in [("127.0.0.1", "33271"), ("localhost", "51003")]:
         monkeypatch.setenv("MASTER_ADDR", address)
         monkeypatch.setenv("MASTER_PORT", port)
-        session = MpiPoolSession(n_workers=2, wait_shutdown=True)
-        try:
-            assert session.submit_sync(rendezvous_environment_probe) == [
+        with _pool_session(n_workers=2, wait_shutdown=True) as session:
+            assert _submit_sync(session, rendezvous_environment_probe) == [
                 (address, port), (address, port)
             ]
-        finally:
-            session.shutdown()
 
 
 _STALE_SPAWN_ENV = "TLLM_TEST_STALE_SPAWN_ENV"
-_STALE_SPAWN_SCRIPT = f"""
+_STALE_SPAWN_SCRIPT = """
 import json
 import os
 import sys
 from pathlib import Path
 
-from tensorrt_llm.llmapi.mpi_session import MpiPoolSession
+from tensorrt_llm.executor.mpi_session import MpiPoolSession
+
+env_name = sys.argv[2]
+first_value = sys.argv[3]
+second_value = sys.argv[4]
 
 
 def spawn_and_read():
     session = MpiPoolSession(n_workers=1)
     try:
-        return session.submit_sync(os.getenv, {_STALE_SPAWN_ENV!r})[0]
+        return session.submit_sync(os.getenv, env_name)[0]
     finally:
         session.shutdown()
 
 
-os.environ[{_STALE_SPAWN_ENV!r}] = "1"
+os.environ[env_name] = first_value
 while_set = spawn_and_read()
-del os.environ[{_STALE_SPAWN_ENV!r}]
-Path(sys.argv[1]).write_text(json.dumps([while_set, spawn_and_read()]))
+del os.environ[env_name]
+after_unset = spawn_and_read()
+os.environ[env_name] = second_value
+after_reset = spawn_and_read()
+Path(sys.argv[1]).write_text(json.dumps([while_set, after_unset, after_reset]))
 """
 
 
 @pytest.mark.cpu_only
 @pytest.mark.skipif(not ENABLE_MULTI_DEVICE, reason="multi-device required")
+@pytest.mark.parametrize(
+    "env_name, first_value, second_value",
+    [
+        (_STALE_SPAWN_ENV, "1", "2"),
+        ("OVERRIDE_QUANT_ALGO", "NVFP4_PLUS", "W4A8_MXFP4_MXFP8"),
+    ],
+)
 def test_mpi_pool_session_does_not_resurrect_unset_forwarded_env(
-        tmp_path: Path) -> None:
+        tmp_path: Path, env_name: str, first_value: str,
+        second_value: str) -> None:
     # A singleton's MPI runtime is forked at the process's first spawn and
     # launches every later worker with that environment, so a fresh process
     # is needed to make the first spawn happen while the variable is set.
     env, _ = split_mpi_env()
-    env.pop(_STALE_SPAWN_ENV, None)
+    env.pop(env_name, None)
     # Keep PMIX_HOSTNAME, which split_mpi_env() drops with the other PMIX_*
     # variables: it only overrides the hostname PMIx uses, and CI sets it on
     # pods whose names are too long for a singleton's MPI_Comm_spawn.
     if "PMIX_HOSTNAME" in os.environ:
         env["PMIX_HOSTNAME"] = os.environ["PMIX_HOSTNAME"]
     worker_env = tmp_path / "worker_env.json"
-    result = subprocess.run(  # nosec B603
-        [sys.executable, "-c", _STALE_SPAWN_SCRIPT,
-         str(worker_env)],
-        capture_output=True,
-        env=env,
-        text=True,
+    check_output(
+        [
+            sys.executable,
+            "-c",
+            _STALE_SPAWN_SCRIPT,
+            str(worker_env),
+            env_name,
+            first_value,
+            second_value,
+        ],
         timeout=300,
+        env=env,
     )
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert json.loads(worker_env.read_text()) == ["1", None]
+    assert json.loads(
+        worker_env.read_text()) == [first_value, None, second_value]
 
 
 def flashinfer_environment_probe():
     """Return this worker's FlashInfer isolation paths."""
-    # Keep importing this from initializing MPI in the submitting process.
-    from mpi4py import MPI
-
-    MPI.COMM_WORLD.barrier()
     return (
         os.environ.get("FLASHINFER_WORKSPACE_BASE"),
         os.environ.get("FLASHINFER_CUBIN_DIR"),
@@ -148,7 +324,9 @@ def flashinfer_environment_probe():
 
 @pytest.mark.cpu_only
 @pytest.mark.skipif(not ENABLE_MULTI_DEVICE, reason="multi-device required")
-def test_mpi_pool_session_flashinfer_workspace_isolation(monkeypatch):
+@pytest.mark.parametrize("pool_sizes", [(2, ), (1, 1)])
+def test_mpi_pool_session_flashinfer_workspace_isolation(
+        monkeypatch: pytest.MonkeyPatch, pool_sizes: tuple[int, ...]) -> None:
     # A singleton spawn reuses OpenMPI's already-running DVM once one exists in
     # this process, so a spawned worker's HOME can't be relied on to follow a
     # monkeypatched HOME set here; compare against the real home directory
@@ -156,12 +334,20 @@ def test_mpi_pool_session_flashinfer_workspace_isolation(monkeypatch):
     monkeypatch.delenv("FLASHINFER_WORKSPACE_BASE", raising=False)
     monkeypatch.delenv("FLASHINFER_CUBIN_DIR", raising=False)
     monkeypatch.delenv("TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS", raising=False)
+    monkeypatch.delenv("TRTLLM_FLASHINFER_WORKSPACE_MANAGED", raising=False)
+    monkeypatch.delenv("TRTLLM_CACHE_DIR", raising=False)
 
-    session = MpiPoolSession(n_workers=2, wait_shutdown=True)
-    try:
-        worker_envs = session.submit_sync(flashinfer_environment_probe)
-    finally:
-        session.shutdown()
+    # Pools are held open together, so their workers claim slots concurrently.
+    with contextlib.ExitStack() as stack:
+        sessions = [
+            stack.enter_context(
+                _pool_session(n_workers=pool_size, wait_shutdown=True))
+            for pool_size in pool_sizes
+        ]
+        worker_envs = [
+            worker_env for session in sessions for worker_env in _submit_sync(
+                session, flashinfer_environment_probe)
+        ]
 
     workspaces = {workspace for workspace, _ in worker_envs}
     cubin_dirs = {cubin_dir for _, cubin_dir in worker_envs}
@@ -173,6 +359,41 @@ def test_mpi_pool_session_flashinfer_workspace_isolation(monkeypatch):
     # Unset means FlashInfer derives the artifact cache from each worker's
     # isolated workspace, keeping downloaded compiler inputs per-rank.
     assert cubin_dirs == {None}
+
+
+@pytest.mark.cpu_only
+@pytest.mark.skipif(not ENABLE_MULTI_DEVICE, reason="multi-device required")
+@pytest.mark.parametrize("session_kwargs, expected_mpi_info", [
+    pytest.param({}, None, id="default"),
+    pytest.param({"mpi_info": {
+        "oversubscribe": "true"
+    }}, {"oversubscribe": "true"},
+                 id="caller-info"),
+])
+def test_mpi_pool_session_spawns_with_caller_mpi_info(
+        monkeypatch: pytest.MonkeyPatch, session_kwargs: dict,
+        expected_mpi_info: dict[str, str] | None) -> None:
+    from tensorrt_llm.executor import mpi_session
+
+    spawns: list[dict[str, object]] = []
+
+    class RecordingPoolExecutor:
+        """Records the spawn options of the pool instead of spawning workers."""
+
+        def __init__(self, **kwargs: object) -> None:
+            spawns.append(kwargs)
+
+        def shutdown(self, wait: bool = True) -> None:
+            pass
+
+    monkeypatch.setattr(mpi_session, "MPIPoolExecutor", RecordingPoolExecutor)
+
+    session = MpiPoolSession(n_workers=2, **session_kwargs)
+    session.shutdown()
+
+    (spawn, ) = spawns
+    # None leaves mpi4py's default spawn info in place.
+    assert spawn.get("mpi_info") == expected_mpi_info
 
 
 def simple_task(x):
@@ -266,15 +487,639 @@ def test_remote_mpi_submit_sync_response_after_empty_poll(
         assert actual == response
 
 
+@contextlib.contextmanager
+def _remote_mpi_pair_session(monkeypatch: pytest.MonkeyPatch, peer_fn):
+    """Run a bounded ZeroMQ PAIR server peer alongside a fresh client."""
+    release_server = threading.Event()
+    address: Future[tuple[str, bytes]] = Future()
+    monkeypatch.setattr(RemoteMpiCommSessionClient, "_global_instance", None)
+
+    def run_peer() -> None:
+        server = ZeroMqQueue(is_server=True)
+        server.socket.setsockopt(zmq.SNDTIMEO, 2000)
+        server.socket.setsockopt(zmq.LINGER, 0)
+        try:
+            address.set_result(server.address)
+            peer_fn(server, release_server)
+        finally:
+            server.close()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        peer = executor.submit(run_peer)
+        client = None
+        try:
+            endpoint, key = address.result(timeout=10)
+            client = RemoteMpiCommSessionClient(endpoint, hmac_key=key)
+            client.queue.socket.setsockopt(zmq.SNDTIMEO, 2000)
+            client.queue.socket.setsockopt(zmq.RCVTIMEO, 2000)
+            client.queue.socket.setsockopt(zmq.LINGER, 0)
+            yield client, executor
+        finally:
+            release_server.set()
+            if client is not None:
+                client.queue.close()
+            peer.result(timeout=10)
+
+
+def _bound_client_poll(monkeypatch: pytest.MonkeyPatch,
+                       client: RemoteMpiCommSessionClient,
+                       seconds: float = 3.0) -> None:
+    original_poll = client.poll
+    deadline = time.monotonic() + seconds
+
+    def bounded_poll() -> object:
+        if time.monotonic() > deadline:
+            raise TimeoutError("submit_sync blocked after worker death")
+        return original_poll()
+
+    monkeypatch.setattr(client, "poll", bounded_poll)
+
+
+def _forbid_client_sends(monkeypatch: pytest.MonkeyPatch,
+                         client: RemoteMpiCommSessionClient) -> None:
+    fail_send = Mock(
+        side_effect=AssertionError("unexpected send after worker death"))
+    monkeypatch.setattr(client.queue, "put", fail_send)
+    monkeypatch.setattr(client.queue, "send_raw", fail_send)
+
+
+@pytest.mark.cpu_only
+def test_remote_mpi_submit_sync_raises_on_worker_death(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """submit_sync must raise RemoteWorkerDeath, preserve monitor delivery, and fail fast."""
+    from tensorrt_llm.executor.mpi_session import RemoteWorkerDeath
+
+    received_requests: list[object] = []
+
+    def peer(server: ZeroMqQueue, release: threading.Event) -> None:
+        received_requests.append(server.get(timeout=10))
+        server.put(
+            RemoteWorkerDeath.from_exception(
+                RuntimeError("rank 0 startup failed")))
+        assert release.wait(10)
+        assert not server.poll(0.05)
+
+    with _remote_mpi_pair_session(monkeypatch, peer) as (client, _):
+        _bound_client_poll(monkeypatch, client)
+        expected = "Remote MPI worker died: RuntimeError: rank 0 startup failed"
+        with pytest.raises(RuntimeError, match=expected):
+            client.submit_sync(abs, -1)
+        monitor_error = client.check_worker_error()
+        assert isinstance(monitor_error, RuntimeError)
+        assert "rank 0 startup failed" in str(monitor_error)
+        assert client.check_worker_error() is None
+        _forbid_client_sends(monkeypatch, client)
+        with pytest.raises(RuntimeError, match=expected):
+            client.submit_sync(abs, -1)
+        with pytest.raises(RuntimeError, match=expected):
+            client.submit(abs, -1)
+
+    assert len(received_requests) == 1
+
+
+@pytest.mark.cpu_only
+def test_remote_mpi_poll_preserves_order_and_nonblocking_monitor(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Deliver earlier replies before later death/decode errors and keep monitor nonblocking."""
+    from tensorrt_llm.executor.mpi_session import RemoteWorkerDeath
+
+    # 1. Buffered valid reply is returned before raising a later worker death.
+    first_empty_poll = threading.Event()
+    messages_sent = threading.Event()
+
+    def reply_then_death(server: ZeroMqQueue, release: threading.Event) -> None:
+        request = server.get(timeout=10)
+        assert request.sync
+        assert first_empty_poll.wait(10)
+        server.put([1, 2])
+        server.put(
+            RemoteWorkerDeath.from_exception(RuntimeError("rank 3 died later")))
+        messages_sent.set()
+        assert release.wait(10)
+        assert not server.poll(0.05)
+
+    with _remote_mpi_pair_session(monkeypatch, reply_then_death) as (client, _):
+        original_poll = client.poll
+        consumed = False
+        initial_deadline = time.monotonic() + 10
+        completion_deadline: float | None = None
+
+        def observe_poll() -> object:
+            nonlocal consumed, completion_deadline
+            if completion_deadline is not None:
+                if time.monotonic() > completion_deadline:
+                    raise TimeoutError(
+                        "submit_sync blocked waiting for buffered reply")
+            elif time.monotonic() > initial_deadline:
+                raise TimeoutError("submit_sync blocked before initial poll")
+            result = original_poll()
+            if not result and not consumed:
+                first_empty_poll.set()
+                assert messages_sent.wait(10)
+                wait_until = time.monotonic() + 5
+                monitor_error = None
+                while monitor_error is None and time.monotonic() < wait_until:
+                    monitor_error = client.check_worker_error()
+                    if monitor_error is None:
+                        time.sleep(0.01)
+                assert isinstance(monitor_error, RuntimeError)
+                assert "rank 3 died later" in str(monitor_error)
+                consumed = True
+                completion_deadline = time.monotonic() + 5
+            return result
+
+        monkeypatch.setattr(client, "poll", observe_poll)
+        assert client.submit_sync(abs, -1) == [1, 2]
+        _forbid_client_sends(monkeypatch, client)
+        with pytest.raises(
+                RuntimeError,
+                match="Remote MPI worker died: RuntimeError: rank 3 died later"
+        ):
+            client.poll()
+        with pytest.raises(
+                RuntimeError,
+                match="Remote MPI worker died: RuntimeError: rank 3 died later"
+        ):
+            client.submit(abs, -1)
+
+    # 2. Ordinary poll() decodes only one frame so a later decode error does not
+    #    overtake an earlier valid reply.
+    two_sent = threading.Event()
+
+    def two_frames(server: ZeroMqQueue, release: threading.Event) -> None:
+        assert server.get(timeout=10).sync
+        server.put([1, 2])
+        server.put(["second-frame"])
+        two_sent.set()
+        assert release.wait(10)
+
+    with _remote_mpi_pair_session(monkeypatch, two_frames) as (client, _):
+        client.submit(abs, -1, sync=True)
+        assert two_sent.wait(10)
+        original_get = client.queue.get
+        get_calls = 0
+
+        def fail_on_second_frame() -> object:
+            nonlocal get_calls
+            get_calls += 1
+            if get_calls == 2:
+                raise ModuleNotFoundError("unavailable_remote_type")
+            return original_get()
+
+        monkeypatch.setattr(client.queue, "get", fail_on_second_frame)
+        assert client.poll() == [1, 2]
+        assert get_calls == 1
+        with pytest.raises(ModuleNotFoundError,
+                           match="unavailable_remote_type"):
+            client.poll()
+
+    # 3. check_worker_error() stays nonblocking while submit() is paused in send_raw(),
+    #    and serialization runs outside _io_lock (allowing reentrant submit and death observation).
+    death_sent = threading.Event()
+    received_during_send: list[object] = []
+
+    def send_death_before_paused_send(server: ZeroMqQueue,
+                                      release: threading.Event) -> None:
+        received_during_send.append(server.get(timeout=10))
+        server.put(RemoteWorkerDeath.from_exception(
+            RuntimeError("rank 6 died")))
+        death_sent.set()
+        received_during_send.append(server.get(timeout=10))
+        assert release.wait(10)
+        assert not server.poll(0.05)
+
+    with _remote_mpi_pair_session(monkeypatch,
+                                  send_death_before_paused_send) as (client,
+                                                                     executor):
+        client.submit(abs, -1, sync=True)
+        assert death_sent.wait(10)
+        wait_until = time.monotonic() + 5
+        while not client.queue.poll(0.05):
+            assert time.monotonic() < wait_until
+        original_send_raw = client.queue.send_raw
+        monitor_busy_result: list[object] = []
+
+        def paused_send_raw(data: bytes) -> None:
+            monitor_future = executor.submit(client.check_worker_error)
+            monitor_busy_result.append(monitor_future.result(timeout=5))
+            original_send_raw(data)
+
+        monkeypatch.setattr(client.queue, "send_raw", paused_send_raw)
+
+        class _ReentrantArg:
+
+            def __reduce__(self):
+                # Serialization must run outside _io_lock so reentrant submit does not
+                # self-deadlock and check_worker_error() can observe a queued death.
+                assert not client._io_lock.locked()
+                client.submit(abs, -2)
+                observed = client.check_worker_error()
+                assert isinstance(observed, RuntimeError)
+                assert "rank 6 died" in str(observed)
+                return (int, (0, ))
+
+        with pytest.raises(
+                RuntimeError,
+                match="Remote MPI worker died: RuntimeError: rank 6 died"):
+            client.submit(abs, _ReentrantArg())
+        assert monitor_busy_result == [None]
+        assert client.check_worker_error() is None
+    assert len(received_during_send) == 2
+
+
+@pytest.mark.cpu_only
+def test_remote_mpi_poll_and_check_worker_error_serialize_single_death(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Direct poll() and concurrent check_worker_error() must serialize on one death frame."""
+    from tensorrt_llm.executor.mpi_session import RemoteWorkerDeath
+
+    death_sent = threading.Event()
+    received_requests: list[object] = []
+
+    def send_single_death(server: ZeroMqQueue,
+                          release: threading.Event) -> None:
+        received_requests.append(server.get(timeout=10))
+        server.put(RemoteWorkerDeath.from_exception(
+            RuntimeError("rank 5 died")))
+        death_sent.set()
+        assert release.wait(10)
+        assert not server.poll(0.05)
+
+    with _remote_mpi_pair_session(monkeypatch,
+                                  send_single_death) as (client, executor):
+        client.submit(abs, -1, sync=True)
+        assert death_sent.wait(10)
+        wait_until = time.monotonic() + 5
+        while not client.queue.poll(0.05):
+            assert time.monotonic() < wait_until
+
+        original_queue_poll = client.queue.poll
+        monitor_started = threading.Event()
+        monitor_done = threading.Event()
+        monitor_first_result: list[object] = []
+        interleaved = False
+
+        def run_monitor() -> None:
+            monitor_started.set()
+            try:
+                monitor_first_result.append(client.check_worker_error())
+            finally:
+                monitor_done.set()
+
+        def racing_queue_poll(timeout: float) -> bool:
+            nonlocal interleaved
+            ready = original_queue_poll(timeout)
+            if ready and not interleaved:
+                interleaved = True
+                # Force the monitor call to execute while poll() is between
+                # queue.poll() and queue.get(); without mutual exclusion the
+                # monitor steals the sole frame and poll()'s get() blocks.
+                executor.submit(run_monitor)
+                assert monitor_started.wait(5)
+                assert monitor_done.wait(5)
+            return ready
+
+        monkeypatch.setattr(client.queue, "poll", racing_queue_poll)
+        expected = "Remote MPI worker died: RuntimeError: rank 5 died"
+        with pytest.raises(RuntimeError, match=expected):
+            client.poll()
+        assert monitor_first_result == [None]
+        monitor_error = client.check_worker_error()
+        assert isinstance(monitor_error, RuntimeError)
+        assert "rank 5 died" in str(monitor_error)
+        assert client.check_worker_error() is None
+        _forbid_client_sends(monkeypatch, client)
+        with pytest.raises(RuntimeError, match=expected):
+            client.submit(abs, -1)
+
+    assert len(received_requests) == 1
+
+
+@pytest.mark.cpu_only
+def test_remote_mpi_submit_after_check_worker_error_raises(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Once check_worker_error consumes RemoteWorkerDeath, later submits must fail fast."""
+    from tensorrt_llm.executor.mpi_session import RemoteWorkerDeath
+
+    death_reported = threading.Event()
+    trailing_sent = threading.Event()
+
+    def send_death(server: ZeroMqQueue, release: threading.Event) -> None:
+        server.put(
+            RemoteWorkerDeath.from_exception(RuntimeError("rank 1 crashed")))
+        assert death_reported.wait(10)
+        server.put("SHUTDOWN_ACK")
+        trailing_sent.set()
+        assert release.wait(10)
+        assert not server.poll(0.05)
+
+    with _remote_mpi_pair_session(monkeypatch, send_death) as (client, _):
+        deadline = time.monotonic() + 10
+        error = None
+        while error is None and time.monotonic() < deadline:
+            error = client.check_worker_error()
+            if error is None:
+                time.sleep(0.01)
+        assert isinstance(error, RuntimeError)
+        assert "rank 1 crashed" in str(error)
+        death_reported.set()
+        assert trailing_sent.wait(10)
+        wait_until = time.monotonic() + 5
+        while not client.queue.poll(0.05):
+            assert time.monotonic() < wait_until
+        assert client.check_worker_error() is None
+        expected = "Remote MPI worker died: RuntimeError: rank 1 crashed"
+        with pytest.raises(RuntimeError, match=expected):
+            client.poll()
+        _forbid_client_sends(monkeypatch, client)
+        _bound_client_poll(monkeypatch, client)
+        with pytest.raises(RuntimeError, match=expected):
+            client.submit_sync(abs, -1)
+        with pytest.raises(RuntimeError, match=expected):
+            client.submit(abs, -1)
+
+
+@pytest.mark.cpu_only
+def test_remote_mpi_singleton_init_serializes_first_construction(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Concurrent first construction must serialize on _global_instance_lock and init once."""
+    from tensorrt_llm.executor.mpi_session import RemoteWorkerDeath
+
+    second_progressed = threading.Event()
+    contended = threading.Event()
+    second_done = threading.Event()
+    init_entered = threading.Event()
+    release_init = threading.Event()
+    init_calls = 0
+    original_zmq_init = ZeroMqQueue.__init__
+
+    class _ObservingLock:
+
+        def __init__(self) -> None:
+            self._lock = threading.Lock()
+
+        def __enter__(self) -> None:
+            if not self._lock.acquire(blocking=False):
+                contended.set()
+                second_progressed.set()
+                self._lock.acquire()
+
+        def __exit__(self, *exc: object) -> None:
+            self._lock.release()
+
+    def paused_first_queue_init(self, *args, **kwargs):
+        nonlocal init_calls
+        init_calls += 1
+        if init_calls == 1:
+            init_entered.set()
+            assert release_init.wait(5)
+        return original_zmq_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(RemoteMpiCommSessionClient, "_global_instance", None)
+    monkeypatch.setattr(RemoteMpiCommSessionClient, "_global_instance_lock",
+                        _ObservingLock())
+    monkeypatch.setattr(ZeroMqQueue, "__init__", paused_first_queue_init)
+    endpoint, key = "tcp://127.0.0.1:1", b"k" * 32
+
+    def construct_second() -> RemoteMpiCommSessionClient:
+        client = RemoteMpiCommSessionClient(endpoint, key)
+        second_done.set()
+        second_progressed.set()
+        return client
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first_client = None
+        try:
+            first_fut = pool.submit(RemoteMpiCommSessionClient, endpoint, key)
+            assert init_entered.wait(5)
+            second_fut = pool.submit(construct_second)
+            assert second_progressed.wait(5)
+            assert contended.is_set()
+            assert not second_done.is_set()
+            release_init.set()
+            first_client = first_fut.result(timeout=5)
+            second_client = second_fut.result(timeout=5)
+            assert first_client is second_client
+            assert init_calls == 1
+
+            # A subsequent construction must keep the recorded death and I/O lock.
+            recorded = RemoteWorkerDeath.from_exception(
+                RuntimeError("rank 4 crashed"))
+            original_lock = first_client._io_lock
+            first_client._record_worker_death_locked(recorded)
+            reused = RemoteMpiCommSessionClient(endpoint, key)
+            assert reused is first_client
+            assert reused._io_lock is original_lock
+            assert reused._worker_death is recorded
+        finally:
+            release_init.set()
+            if first_client is not None:
+                first_client.queue.close()
+
+
+@pytest.mark.cpu_only
+def test_remote_mpi_submit_sync_unblocks_after_check_worker_error(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """An in-flight submit_sync must abort if check_worker_error consumes RemoteWorkerDeath."""
+    from tensorrt_llm.executor.mpi_session import RemoteWorkerDeath
+
+    first_empty_poll = threading.Event()
+    death_sent = threading.Event()
+
+    def send_death(server: ZeroMqQueue, release: threading.Event) -> None:
+        assert server.get(timeout=10).sync
+        assert first_empty_poll.wait(10)
+        server.put(
+            RemoteWorkerDeath.from_exception(RuntimeError("rank 2 crashed")))
+        death_sent.set()
+        assert release.wait(10)
+
+    with _remote_mpi_pair_session(monkeypatch, send_death) as (client, _):
+        original_poll = client.poll
+        consumed = False
+        initial_deadline = time.monotonic() + 10
+        completion_deadline: float | None = None
+
+        def observe_poll() -> object:
+            nonlocal consumed, completion_deadline
+            if completion_deadline is not None:
+                if time.monotonic() > completion_deadline:
+                    raise TimeoutError("submit_sync blocked after worker death")
+            elif time.monotonic() > initial_deadline:
+                raise TimeoutError("submit_sync blocked before initial poll")
+            result = original_poll()
+            if not result and not consumed:
+                first_empty_poll.set()
+                assert death_sent.wait(10)
+                wait_until = time.monotonic() + 10
+                error = None
+                while error is None and time.monotonic() < wait_until:
+                    error = client.check_worker_error()
+                    if error is None:
+                        time.sleep(0.01)
+                assert isinstance(error, RuntimeError)
+                consumed = True
+                completion_deadline = time.monotonic() + 5
+            return result
+
+        monkeypatch.setattr(client, "poll", observe_poll)
+        with pytest.raises(
+                RuntimeError,
+                match="Remote MPI worker died: RuntimeError: rank 2 crashed"):
+            client.submit_sync(abs, -1)
+
+
+@pytest.mark.cpu_only
+def test_lightweight_stop_helper_queue_compatibility() -> None:
+    """The standalone sender must receive an ACK through the production queue."""
+    server = ZeroMqQueue(is_server=True, socket_type=zmq.PAIR)
+    server.socket.setsockopt(zmq.LINGER, 0)
+    server.socket.setsockopt(zmq.SNDTIMEO, 5000)
+    try:
+        endpoint, key = server.address
+        with subprocess.Popen(
+                _stop_helper_command(5.0, 1),
+                env=_stop_helper_environment(endpoint, key),
+                stdout=PIPE,
+                stderr=PIPE,
+                text=True,
+        ) as process:
+            try:
+                assert server.poll(5), "The helper did not send a stop request"
+                assert server.get(timeout=5) is None
+                server.put(RemoteMpiCommSessionServer.SHUTDOWN_ACK)
+                stdout, stderr = process.communicate(timeout=10)
+                assert process.returncode == 0, stdout + stderr
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.communicate(timeout=5)
+    finally:
+        server.close()
+
+
+@pytest.fixture
+def _stop_credential_module(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    """Load the standalone helper with isolated canonical key and cache state."""
+    from tensorrt_llm.executor import utils as executor_utils
+
+    monkeypatch.setattr(executor_utils, "_SPAWN_PROXY_PROCESS_IPC_HMAC_KEY",
+                        None)
+    monkeypatch.delenv(executor_utils.LlmLauncherEnvs.
+                       TLLM_SPAWN_PROXY_PROCESS_IPC_HMAC_KEY.value,
+                       raising=False)
+    spec = importlib.util.spec_from_file_location("stop_credential_test",
+                                                  _STOP_HELPER)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(("key", "expected"), [
+    pytest.param("ab" * 32, b"\xab" * 32, id="lowercase"),
+    pytest.param("AB" * 32, b"\xab" * 32, id="uppercase"),
+    pytest.param("", None, id="empty"),
+    pytest.param("ab" * 31, None, id="short"),
+    pytest.param("ab" * 33, None, id="long"),
+    pytest.param("ab" * 31 + " \t", None, id="whitespace"),
+    pytest.param("ab" * 32 + "\n", None, id="newline"),
+    pytest.param("gg" * 32, None, id="nonhex"),
+])
+def test_lightweight_stop_key_matches_canonical_validation(
+        _stop_credential_module: ModuleType, monkeypatch: pytest.MonkeyPatch,
+        key: str, expected: bytes | None) -> None:
+    """Match real key validation and consume the canonical enum's environment."""
+    from tensorrt_llm.executor import utils as executor_utils
+
+    env_name = executor_utils.LlmLauncherEnvs.TLLM_SPAWN_PROXY_PROCESS_IPC_HMAC_KEY.value
+    if expected is None:
+        with pytest.raises(ValueError):
+            executor_utils._normalize_spawn_proxy_process_ipc_hmac_key(key)
+    else:
+        assert executor_utils._normalize_spawn_proxy_process_ipc_hmac_key(
+            key) == expected
+    for consume in (executor_utils.get_spawn_proxy_process_ipc_hmac_key_env,
+                    _stop_credential_module._consume_hmac_key):
+        monkeypatch.setenv(env_name, key)
+        if expected is None:
+            with pytest.raises(ValueError):
+                consume()
+        else:
+            assert consume() == expected
+        assert env_name not in os.environ
+    assert executor_utils._SPAWN_PROXY_PROCESS_IPC_HMAC_KEY == expected
+
+
+@pytest.mark.cpu_only
+def test_lightweight_stop_key_is_one_shot_unlike_canonical_cache(
+        _stop_credential_module: ModuleType,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the helper's one-shot key and missing-key exception intentional."""
+    from tensorrt_llm.executor import utils as executor_utils
+
+    env_name = executor_utils.LlmLauncherEnvs.TLLM_SPAWN_PROXY_PROCESS_IPC_HMAC_KEY.value
+    with pytest.raises(RuntimeError, match="HMAC encryption is required"):
+        executor_utils.get_spawn_proxy_process_ipc_hmac_key_env()
+    with pytest.raises(KeyError):
+        _stop_credential_module._consume_hmac_key()
+    monkeypatch.setenv(env_name, "ab" * 32)
+    assert executor_utils.get_spawn_proxy_process_ipc_hmac_key_env(
+    ) == b"\xab" * 32
+    assert env_name not in os.environ
+    assert executor_utils.get_spawn_proxy_process_ipc_hmac_key_env(
+    ) == b"\xab" * 32
+    monkeypatch.setenv(env_name, "ab" * 32)
+    assert _stop_credential_module._consume_hmac_key() == b"\xab" * 32
+    assert env_name not in os.environ
+    with pytest.raises(KeyError):
+        _stop_credential_module._consume_hmac_key()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.skipif(sys.platform != "linux",
+                    reason="requires Linux libc getenv")
+@pytest.mark.parametrize("key", ["ab" * 32, "bad-\u00e9-value"],
+                         ids=["valid", "invalid-nonascii"])
+def test_lightweight_stop_key_matches_canonical_libc_scrub(
+        _stop_credential_module: ModuleType, monkeypatch: pytest.MonkeyPatch,
+        key: str) -> None:
+    """Both consumers erase real libc bytes, including rejected multibyte keys."""
+    from tensorrt_llm.executor import utils as executor_utils
+
+    env_name = executor_utils.LlmLauncherEnvs.TLLM_SPAWN_PROXY_PROCESS_IPC_HMAC_KEY.value
+    key_bytes = os.fsencode(key)
+    libc = ctypes.CDLL(None)
+    libc.getenv.argtypes = [ctypes.c_char_p]
+    libc.getenv.restype = ctypes.c_void_p
+    for consume in (executor_utils.get_spawn_proxy_process_ipc_hmac_key_env,
+                    _stop_credential_module._consume_hmac_key):
+        monkeypatch.setenv(env_name, key)
+        value_ptr = libc.getenv(os.fsencode(env_name))
+        assert value_ptr
+        assert ctypes.string_at(value_ptr, len(key_bytes)) == key_bytes
+        if key == "ab" * 32:
+            assert consume() == b"\xab" * 32
+        else:
+            with pytest.raises(ValueError):
+                consume()
+        assert env_name not in os.environ
+        assert ctypes.string_at(value_ptr,
+                                len(key_bytes)) == b"\0" * len(key_bytes)
+
+
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("task_type", [
     "submit", "submit_sync", "flashinfer_workspace",
-    "flashinfer_temporary_cleanup", "task_kwargs", "client_sys_path"
+    "flashinfer_temporary_cleanup", "task_kwargs", "client_sys_path",
+    "client_relative_sys_path", "client_empty_sys_path"
 ])
 def test_remote_mpi_session(
     task_type: Literal["submit", "submit_sync", "flashinfer_workspace",
                        "flashinfer_temporary_cleanup", "task_kwargs",
-                       "client_sys_path"],
+                       "client_sys_path", "client_relative_sys_path",
+                       "client_empty_sys_path"],
     tmp_path: Path,
 ) -> None:
     """Test RemoteMpiPoolSessionClient and RemoteMpiPoolSessionServer interaction"""
@@ -284,7 +1129,8 @@ def test_remote_mpi_session(
     command = ["bash", test_file, task_type]
     print(' '.join(command))
     env = os.environ.copy()
-    if task_type == "client_sys_path":
+    if task_type in ("client_sys_path", "client_relative_sys_path",
+                     "client_empty_sys_path"):
         env.pop("PYTHONPATH", None)
     if task_type == "flashinfer_workspace":
         env["HOME"] = str(tmp_path)
@@ -296,55 +1142,48 @@ def test_remote_mpi_session(
         invalid_home.touch()
         env["HOME"] = str(invalid_home)
         env["TMPDIR"] = str(tmp_path)
+        # trtllm-llmapi-launch otherwise puts its IPC socket under TMPDIR, and
+        # tmp_path can exceed the 107-byte limit on a Unix socket path.
+        env["TLLM_SPAWN_PROXY_PROCESS_IPC_ADDR"] = (
+            f"ipc://{tempfile.gettempdir()}/rpc_test_{uuid.uuid4()}")
 
-    with Popen(command,
-               env=env,
-               stdout=PIPE,
-               stderr=PIPE,
-               bufsize=1,
-               start_new_session=True,
-               universal_newlines=True,
-               cwd=os.path.dirname(os.path.abspath(__file__))) as process:
-
-        # Function to read from a stream and write to output
-        def read_stream(stream, output_stream):
-            for line in stream:
-                output_stream.write(line)
-                output_stream.flush()
-
-        # Create threads to read stdout and stderr concurrently
-        stdout_thread = threading.Thread(target=read_stream,
-                                         args=(process.stdout, sys.stdout))
-        stderr_thread = threading.Thread(target=read_stream,
-                                         args=(process.stderr, sys.stderr))
-
-        # Start both threads
-        stdout_thread.start()
-        stderr_thread.start()
-
-        # Wait for the process to complete
-        return_code = process.wait()
-
-        # Wait for both threads to finish reading
-        stdout_thread.join()
-        stderr_thread.join()
-
-        if return_code != 0:
-            raise subprocess.CalledProcessError(return_code, command)
+    print(check_output(command, timeout=120, stderr=PIPE, env=env, cwd=cur_dir))
 
     if task_type == "flashinfer_temporary_cleanup":
         assert not list(tmp_path.glob("trtllm-flashinfer-rank-*"))
 
 
 @pytest.mark.cpu_only
+def test_remote_mpi_submit_resolves_client_sys_path(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    absolute = str(tmp_path / "existing" / ".." / "absolute")
+    paths = [absolute, "plugins", "", "./plugins"]
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "path", paths.copy())
+    client = object.__new__(RemoteMpiCommSessionClient)
+    client._is_shutdown = False
+    client.addr = "unused"
+    client._io_lock = threading.Lock()
+    client.queue = Mock()
+    client.queue._prepare_data.return_value = b"prepared-frame"
+
+    client.submit(dict)
+
+    request = client.queue._prepare_data.call_args.args[0]
+    client.queue.send_raw.assert_called_once_with(b"prepared-frame")
+    assert request.sys_path == (absolute, str(tmp_path / "plugins"),
+                                str(tmp_path), str(tmp_path / "plugins"))
+    assert sys.path == paths
+
+
+@pytest.mark.cpu_only
 def test_remote_task_wrapper_preserves_paths_and_kwargs(
         monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    from tensorrt_llm.llmapi import mpi_session
+    from tensorrt_llm.executor import mpi_session
 
     existing = str(tmp_path / "existing")
     additional = str(tmp_path / "additional")
     monkeypatch.setattr(sys, "path", [existing])
-    monkeypatch.setattr(mpi_session, "mpi_barrier", lambda: None)
     monkeypatch.setattr(mpi_session, "mpi_rank", lambda: 0)
     monkeypatch.setattr(mpi_session, "mpi_world_size", lambda: 1)
 
@@ -369,8 +1208,8 @@ def task1():
 
 @pytest.mark.cpu_only
 def test_split_mpi_env():
-    session = MpiPoolSession(n_workers=4)
-    session.submit_sync(task1)
+    with _pool_session(n_workers=4) as session:
+        _submit_sync(session, task1)
 
 
 @pytest.mark.cpu_only
@@ -389,39 +1228,7 @@ def test_llmapi_launch_multiple_tasks(task_script: str):
     ]
     print(' '.join(command))
 
-    with Popen(command,
-               env=os.environ,
-               stdout=PIPE,
-               stderr=PIPE,
-               bufsize=1,
-               start_new_session=True,
-               universal_newlines=True,
-               cwd=os.path.dirname(os.path.abspath(__file__))) as process:
-        # Function to read from a stream and write to output
-        def read_stream(stream, output_stream):
-            for line in stream:
-                output_stream.write(line)
-                output_stream.flush()
-
-        # Create threads to read stdout and stderr concurrently
-        stdout_thread = threading.Thread(target=read_stream,
-                                         args=(process.stdout, sys.stdout))
-        stderr_thread = threading.Thread(target=read_stream,
-                                         args=(process.stderr, sys.stderr))
-
-        # Start both threads
-        stdout_thread.start()
-        stderr_thread.start()
-
-        # Wait for the process to complete
-        return_code = process.wait()
-
-        # Wait for both threads to finish reading
-        stdout_thread.join()
-        stderr_thread.join()
-
-        if return_code != 0:
-            raise subprocess.CalledProcessError(return_code, command)
+    print(check_output(command, timeout=300, stderr=PIPE, cwd=cur_dir))
 
 
 _LAUNCHER = (Path(__file__).parents[3] / "tensorrt_llm" / "llmapi" /
@@ -440,6 +1247,7 @@ _LAUNCHER_ENV_SCRUB = (
     "FLASHINFER_CUBIN_DIR",
     "TRTLLM_FLASHINFER_WORKSPACE_MANAGED",
     "TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS",
+    "TRTLLM_CACHE_DIR",
 )
 
 
@@ -462,6 +1270,8 @@ def _launcher_env(tmp_path: Path, home: str) -> dict:
         f"    exec {shlex.quote(sys.executable)} \"$@\"\n"
         "elif [ \"$1\" = \"-c\" ]; then\n"
         "    echo ipc:///tmp/trtllm-pmi-workspace-test\n"
+        "elif [ \"${1##*/}\" = \"_llmapi_mpi_stop.py\" ]; then\n"
+        "    echo stop > \"$LAUNCHER_TEST_STOP_FIFO\"\n"
         "elif [ \"$1\" = \"-m\" ]; then\n"
         "    if [ \"$4\" = \"stop\" ]; then\n"
         "        echo stop > \"$LAUNCHER_TEST_STOP_FIFO\"\n"
@@ -496,10 +1306,14 @@ def _run_launcher_env(env: dict) -> subprocess.CompletedProcess:
 
 
 @pytest.mark.cpu_only
-def test_llmapi_launch_isolates_pmi_rank_without_size(tmp_path: Path) -> None:
+@pytest.mark.parametrize("with_pmi_rank", [True, False])
+def test_llmapi_launch_isolates_single_rank(tmp_path: Path,
+                                            with_pmi_rank: bool) -> None:
     home = tmp_path / "home"
     home.mkdir()
     env = _launcher_env(tmp_path, str(home))
+    if not with_pmi_rank:
+        env.pop("PMI_RANK")
 
     result = _run_launcher_env(env)
 
@@ -509,6 +1323,34 @@ def test_llmapi_launch_isolates_pmi_rank_without_size(tmp_path: Path) -> None:
     # The artifact cache must follow the per-rank workspace, so the launcher
     # must not pin FLASHINFER_CUBIN_DIR to a shared directory.
     assert "FLASHINFER_CUBIN_DIR=" not in result.stdout
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("unified_cache", [False, True])
+def test_llmapi_launch_single_rank_opt_out(tmp_path: Path,
+                                           unified_cache: bool) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    env = _launcher_env(tmp_path, str(home))
+    env.pop("PMI_RANK")
+    env["TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS"] = "0"
+    expected_workspaces = []
+    if unified_cache:
+        env["TRTLLM_CACHE_DIR"] = "~/unified"
+        expected_workspaces = [
+            f"FLASHINFER_WORKSPACE_BASE={home / 'unified' / 'flashinfer'}"
+        ]
+
+    result = _run_launcher_env(env)
+
+    stdout_lines = result.stdout.splitlines()
+    assert [
+        line for line in stdout_lines
+        if line.startswith("FLASHINFER_WORKSPACE_BASE=")
+    ] == expected_workspaces
+    assert not any(
+        line.startswith("TRTLLM_FLASHINFER_WORKSPACE_MANAGED=")
+        for line in stdout_lines)
 
 
 @pytest.mark.cpu_only
@@ -628,7 +1470,7 @@ def _wait_workers_exit(identities, timeout: float) -> None:
 
 
 def test_process_start_time_live_and_gone():
-    from tensorrt_llm.llmapi.mpi_session import _process_start_time
+    from tensorrt_llm.executor.mpi_session import _process_start_time
 
     assert _process_start_time(os.getpid()) is not None
     child = Popen(["true"])  # nosec B603, B607
@@ -637,7 +1479,7 @@ def test_process_start_time_live_and_gone():
 
 
 def test_wait_workers_exit_returns_once_workers_are_gone():
-    from tensorrt_llm.llmapi.mpi_session import _process_start_time
+    from tensorrt_llm.executor.mpi_session import _process_start_time
 
     child = Popen(["true"])  # nosec B603, B607
     identity = (child.pid, _process_start_time(child.pid))
@@ -650,7 +1492,7 @@ def test_wait_workers_exit_returns_once_workers_are_gone():
 def test_wait_workers_exit_bounded_by_timeout_on_live_worker():
     import time as _time
 
-    from tensorrt_llm.llmapi.mpi_session import _process_start_time
+    from tensorrt_llm.executor.mpi_session import _process_start_time
 
     me = (os.getpid(), _process_start_time(os.getpid()))
     t0 = _time.monotonic()
@@ -675,7 +1517,7 @@ def _collect_identities(monkeypatch,
         futs.append(f)
     never = [Future() for _ in range(pending)]  # never resolve
 
-    from tensorrt_llm.llmapi import mpi_session as m
+    from tensorrt_llm.executor import mpi_session as m
 
     def _fake_wait(fs, timeout):
         if observed_timeouts is not None:
@@ -688,8 +1530,10 @@ def _collect_identities(monkeypatch,
     it = iter(futs + never)
     stand_in = types.SimpleNamespace(
         n_workers=n_workers,
-        mpi_pool=types.SimpleNamespace(submit=lambda fn: next(it),
+        mpi_pool=types.SimpleNamespace(submit=lambda *args, **kwargs: next(it),
                                        shutdown=lambda wait=True: None),
+        submit=lambda task: MpiPoolSession.submit(stand_in, task),
+        _submit_lock=threading.Lock(),
         _teardown_unidentified_pool=lambda ids: MpiPoolSession.
         _teardown_unidentified_pool(stand_in, ids),
     )
@@ -698,7 +1542,7 @@ def _collect_identities(monkeypatch,
 
 
 def test_identity_collection_complete_returns_identities(monkeypatch):
-    from tensorrt_llm.llmapi.mpi_session import _process_start_time
+    from tensorrt_llm.executor.mpi_session import _process_start_time
 
     me = (os.getpid(), _process_start_time(os.getpid()))
     other = (1, b"1")  # pid 1: exists but start_time won't match -> unique pid
@@ -712,7 +1556,7 @@ def test_identity_collection_fails_closed_on_timeout(monkeypatch):
     # contract silently downgraded (review requirement).
     import pytest as _pytest
 
-    from tensorrt_llm.llmapi.mpi_session import _process_start_time
+    from tensorrt_llm.executor.mpi_session import _process_start_time
 
     me = (os.getpid(), _process_start_time(os.getpid()))
     with _pytest.raises(RuntimeError, match="incomplete"):
@@ -722,7 +1566,7 @@ def test_identity_collection_fails_closed_on_timeout(monkeypatch):
 def test_identity_collection_fails_closed_on_duplicate_pids(monkeypatch):
     import pytest as _pytest
 
-    from tensorrt_llm.llmapi.mpi_session import _process_start_time
+    from tensorrt_llm.executor.mpi_session import _process_start_time
 
     me = (os.getpid(), _process_start_time(os.getpid()))
     with _pytest.raises(RuntimeError, match="incomplete"):
@@ -730,7 +1574,7 @@ def test_identity_collection_fails_closed_on_duplicate_pids(monkeypatch):
 
 
 def test_identity_collection_uses_configured_timeout(monkeypatch):
-    from tensorrt_llm.llmapi.mpi_session import _process_start_time
+    from tensorrt_llm.executor.mpi_session import _process_start_time
 
     monkeypatch.setenv("TRTLLM_MPI_IDENTITY_TIMEOUT", "123.5")
     observed_timeouts = []
@@ -805,9 +1649,11 @@ def _wait_closer_thread_gone(timeout: float = 5.0) -> None:
 @pytest.fixture
 def _global_executor_state():
     """Snapshot/restore the module-global executor slots around a test."""
-    saved = (MPINodeState._global_comm_executor, MPINodeState._global_mpi_pool)
+    saved = (MPINodeState._global_comm_executor, MPINodeState._global_mpi_pool,
+             MPINodeState._global_rank0_dispatcher)
     yield
-    (MPINodeState._global_comm_executor, MPINodeState._global_mpi_pool) = saved
+    (MPINodeState._global_comm_executor, MPINodeState._global_mpi_pool,
+     MPINodeState._global_rank0_dispatcher) = saved
 
 
 @pytest.mark.cpu_only
@@ -819,7 +1665,7 @@ def test_server_close_releases_the_global_comm_executor(_global_executor_state):
     ranks stay blocked in the executor's task loop after the client is gone
     -- the teardown hang behind a serve that could only die by hard kill.
     """
-    from tensorrt_llm.llmapi.mpi_session import RemoteMpiCommSessionServer
+    from tensorrt_llm.executor.mpi_session import RemoteMpiCommSessionServer
 
     fake = _FakeCommExecutor()
     MPINodeState._global_comm_executor = fake
@@ -840,7 +1686,7 @@ def test_server_close_releases_the_global_comm_executor(_global_executor_state):
 def test_server_close_escalates_to_abort_when_the_join_wedges(
         _global_executor_state):
     """A worker stranded in a collective must not block teardown forever."""
-    from tensorrt_llm.llmapi.mpi_session import RemoteMpiCommSessionServer
+    from tensorrt_llm.executor.mpi_session import RemoteMpiCommSessionServer
 
     fake = _FakeCommExecutor(block=True)
     MPINodeState._global_comm_executor = fake
@@ -866,7 +1712,7 @@ def test_server_close_escalates_to_abort_when_exit_raises(
     can stay blocked; the global refs are already cleared, so nothing else will
     close them -- escalate the same way a timeout does.
     """
-    from tensorrt_llm.llmapi.mpi_session import RemoteMpiCommSessionServer
+    from tensorrt_llm.executor.mpi_session import RemoteMpiCommSessionServer
 
     fake = _FakeCommExecutor(fail=True)
     MPINodeState._global_comm_executor = fake
@@ -884,7 +1730,7 @@ def test_server_close_escalates_to_abort_when_exit_raises(
 @pytest.mark.cpu_only
 def test_server_close_is_a_noop_without_a_global_executor(
         _global_executor_state):
-    from tensorrt_llm.llmapi.mpi_session import RemoteMpiCommSessionServer
+    from tensorrt_llm.executor.mpi_session import RemoteMpiCommSessionServer
 
     MPINodeState._global_comm_executor = None
     # Must not touch MPI at all (no abort callable is even constructed).
@@ -924,8 +1770,10 @@ def _spawn_proxy_ipc(monkeypatch, tmp_path: Path):
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("stop_client", ["module", "standalone"])
 def test_stop_request_reaches_server_still_waiting_for_workers(
-        _spawn_proxy_ipc, monkeypatch) -> None:
+        _spawn_proxy_ipc, monkeypatch,
+        stop_client: Literal["module", "standalone"]) -> None:
     """The stop client must stop a server whose workers are still running.
 
     This is ``trtllm-llmapi-launch``'s teardown: the engine (the PAIR client
@@ -940,9 +1788,8 @@ def test_stop_request_reaches_server_still_waiting_for_workers(
     """
     from concurrent.futures import Future
 
-    from tensorrt_llm.llmapi import mpi_session
-    from tensorrt_llm.llmapi.mgmn_leader_node import stop_server_main
-    from tensorrt_llm.llmapi.mpi_session import RemoteTask
+    from tensorrt_llm.executor import mpi_session
+    from tensorrt_llm.executor.mpi_session import RemoteTask
 
     addr, hmac_key = _spawn_proxy_ipc
     server = _bare_server_on(addr, hmac_key)
@@ -974,7 +1821,11 @@ def test_stop_request_reaches_server_still_waiting_for_workers(
         engine.put(RemoteTask(print, (), {}))
         engine.close()
         # The worker keeps running until the stop client has its answer.
-        assert stop_server_main(ack_timeout=0.5, max_attempts=20)
+        assert _request_stop(stop_client,
+                             addr,
+                             hmac_key,
+                             ack_timeout=0.5,
+                             max_attempts=20)
         assert not stopped.is_set()
         worker_future.set_result(None)
         assert stopped.wait(10)
@@ -988,11 +1839,11 @@ def test_stop_request_reaches_server_still_waiting_for_workers(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("stop_client", ["module", "standalone"])
 def test_stop_request_reads_past_other_messages_to_the_ack(
-        _spawn_proxy_ipc) -> None:
+        _spawn_proxy_ipc, stop_client: Literal["module", "standalone"]) -> None:
     """A worker message sent to the stop client must not hide the ack."""
-    from tensorrt_llm.llmapi.mgmn_leader_node import stop_server_main
-    from tensorrt_llm.llmapi.mpi_session import RemoteWorkerDeath
+    from tensorrt_llm.executor.mpi_session import RemoteWorkerDeath
 
     addr, hmac_key = _spawn_proxy_ipc
     server = _bare_server_on(addr, hmac_key)
@@ -1012,7 +1863,11 @@ def test_stop_request_reads_past_other_messages_to_the_ack(
     try:
         # One attempt only: a client that read just the first message would
         # miss the ack and give up.
-        assert stop_server_main(ack_timeout=5.0, max_attempts=1)
+        assert _request_stop(stop_client,
+                             addr,
+                             hmac_key,
+                             ack_timeout=5.0,
+                             max_attempts=1)
         assert stopped.wait(10)
     finally:
         server_thread.join(15)

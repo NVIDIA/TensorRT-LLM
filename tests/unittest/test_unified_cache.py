@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from tensorrt_llm import _bootstrap
-from tensorrt_llm.llmapi import mpi_session
+from tensorrt_llm.executor import mpi_session
 
 pytestmark = pytest.mark.cpu_only
 
@@ -31,7 +31,7 @@ def test_unified_cache_is_disabled_without_root() -> None:
     assert _bootstrap._TRTLLM_DG_DUMP_CUBIN_ENV not in os.environ
 
 
-def test_unified_cache_enables_trtllm_deep_gemm_cubin_dump(
+def test_unified_cache_configures_trtllm_kernel_caches(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     cache_root = tmp_path / "unified"
@@ -41,6 +41,7 @@ def test_unified_cache_enables_trtllm_deep_gemm_cubin_dump(
 
     assert os.environ[_bootstrap._TRTLLM_DG_CACHE_ENV] == str(cache_root / "trtllm_deep_gemm")
     assert os.environ[_bootstrap._TRTLLM_DG_DUMP_CUBIN_ENV] == "1"
+    assert os.environ["TRTLLM_GEN_JIT_CACHE_DIR"] == str(cache_root / "trtllm_gen")
 
 
 def test_explicit_trtllm_deep_gemm_cache_enables_cubin_dump(
@@ -129,6 +130,33 @@ def test_prepare_environment_configures_cache_first(monkeypatch: pytest.MonkeyPa
     assert calls == ["cache", "dll", "python", "triton"]
 
 
+def test_prepare_environment_keeps_inductor_compile_pool_alive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(_bootstrap._INDUCTOR_QUIESCE_POOL_ENV, raising=False)
+    for name in (
+        "_setup_unified_cache",
+        "_add_trt_llm_dll_directory",
+        "_preload_python_lib",
+        "_setup_vendored_triton_kernels",
+    ):
+        monkeypatch.setattr(_bootstrap, name, lambda: None)
+
+    _bootstrap._prepare_environment()
+
+    assert os.environ[_bootstrap._INDUCTOR_QUIESCE_POOL_ENV] == "0"
+
+
+def test_explicit_inductor_compile_pool_quiesce_setting_takes_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(_bootstrap._INDUCTOR_QUIESCE_POOL_ENV, "1")
+
+    _bootstrap._keep_inductor_compile_pool_alive()
+
+    assert os.environ[_bootstrap._INDUCTOR_QUIESCE_POOL_ENV] == "1"
+
+
 def test_mpi_pool_environment_forwards_unified_cache_variables(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -144,7 +172,7 @@ def test_mpi_pool_environment_forwards_unified_cache_variables(
     monkeypatch.setenv(_bootstrap._TRTLLM_DG_DUMP_CUBIN_ENV, "1")
     monkeypatch.setenv("UNRELATED_CACHE_DIR", "/not-forwarded")
     monkeypatch.setattr(mpi_session, "MPIPoolExecutor", FakeMpiPoolExecutor, raising=False)
-    session = SimpleNamespace(mpi_pool=None, n_workers=1, _env_overrides={})
+    session = SimpleNamespace(mpi_pool=None, n_workers=1, _env_overrides={}, _mpi_info=None)
 
     mpi_session.MpiPoolSession._start_mpi_pool(session)
 
@@ -187,7 +215,7 @@ def test_mpi_pool_flashinfer_isolation_respects_unified_cache_configuration(
         monkeypatch.setenv("FLASHINFER_WORKSPACE_BASE", str(tmp_path / "explicit-flashinfer"))
     monkeypatch.setattr(mpi_session, "MPIPoolExecutor", FakeMpiPoolExecutor, raising=False)
     _bootstrap._setup_unified_cache()
-    session = SimpleNamespace(mpi_pool=None, n_workers=2, _env_overrides={})
+    session = SimpleNamespace(mpi_pool=None, n_workers=2, _env_overrides={}, _mpi_info=None)
 
     mpi_session.MpiPoolSession._start_mpi_pool(session)
 

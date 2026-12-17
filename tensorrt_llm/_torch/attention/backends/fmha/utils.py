@@ -122,9 +122,97 @@ def get_trtllm_gen_context_workspace_size(
     return int(layout["total_size"])
 
 
+# The trtllm-gen kernels index the counters in groups of eight.
+_MULTI_CTAS_KV_COUNTER_ALIGNMENT = 8
+
+
+def get_multi_ctas_kv_counter_size(
+    num_heads: int,
+    max_num_sequences: int,
+    multi_processor_count: int,
+) -> int:
+    """Bytes the trtllm-gen multi-CTA KV counter needs.
+
+    One counter per head per decoder sequence, floored at the SM count for the kernels
+    that split a single head across blocks, then rounded up to the group size.
+    """
+    num_counters = max(num_heads * max_num_sequences, multi_processor_count)
+    aligned_num_counters = (
+        (num_counters + _MULTI_CTAS_KV_COUNTER_ALIGNMENT - 1)
+        // _MULTI_CTAS_KV_COUNTER_ALIGNMENT
+        * _MULTI_CTAS_KV_COUNTER_ALIGNMENT
+    )
+    return aligned_num_counters * torch.int32.itemsize
+
+
+def get_multi_ctas_kv_counter(
+    counter: Optional[torch.Tensor],
+    device: torch.device,
+    num_heads: int,
+    max_num_sequences: int,
+) -> torch.Tensor:
+    """Initialize a counter buffer once and reuse it when it already fits.
+
+    The buffer is per FMHA library, not shared: two libraries running different phases
+    of one batch each need their own, and the kernels reset it at the end of a launch.
+    Generation consumers dereference it without a null check, so a library dispatching a
+    generation phase must supply one.
+    """
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    device = torch.device("cuda", index)
+    size = get_multi_ctas_kv_counter_size(
+        num_heads, max_num_sequences, get_multi_processor_count_for_device(index)
+    )
+    if (
+        counter is None
+        or counter.device != device
+        or counter.dtype != torch.uint8
+        or not counter.is_contiguous()
+        or counter.numel() < size
+    ):
+        with torch.cuda.device(device):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "The multi-CTA KV counter must be allocated before CUDA graph capture."
+                )
+            counter = torch.zeros(size, dtype=torch.uint8, device=device)
+    return counter
+
+
 @lru_cache(maxsize=None)
 def get_multi_processor_count_for_device(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+# Page and row indices into KV pools are int32 in the attention kernels.
+MAX_KV_POOL_INDEX = (1 << 31) - 1
+
+
+@lru_cache(maxsize=None)
+def get_kv_pool_growth_bound_bytes(device_index: int) -> int:
+    """Bytes no KV pool on this device can outgrow: device memory plus 1 GiB of slack.
+
+    KV pool rebalancing grows pools in place, after attention has taken their
+    extent (into a cached pool view or a captured decode CUDA graph). An extent
+    derived from the current pool size then cuts off the pages a later grow
+    adds, so an extent that outlives the step must be sized to this bound.
+    """
+    return torch.cuda.get_device_properties(device_index).total_memory + (1 << 30)
+
+
+def get_current_kv_pool_growth_bound_bytes() -> int:
+    """``get_kv_pool_growth_bound_bytes`` for the current CUDA device."""
+    return get_kv_pool_growth_bound_bytes(torch.cuda.current_device())
+
+
+def kv_pool_rebalance_enabled(kv_cache_manager: object) -> bool:
+    """Whether KV pool rebalancing may grow this manager's pools after startup.
+
+    Only then must an extent that outlives the step be sized to the growth bound;
+    otherwise the pools keep their startup size and the current extent is exact.
+    Anything but a real ``True`` (a manager without the flag, a mock) counts as off.
+    """
+    return getattr(kv_cache_manager, "enable_kv_pool_rebalance", False) is True
 
 
 def get_bmm1_scale(attn: "TrtllmAttention") -> float:

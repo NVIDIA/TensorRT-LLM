@@ -8,7 +8,7 @@ from unittest.mock import Mock, create_autospec, patch
 
 import pytest
 import torch
-from transformers import AutoConfig, PretrainedConfig
+from transformers import AutoConfig, BatchEncoding, PretrainedConfig
 
 from tensorrt_llm._torch.attention.backends.sparse.glm_kpool import Glm5NextMamba2Metadata
 from tensorrt_llm._torch.distributed import AllReduce, AllReduceStrategy
@@ -22,6 +22,7 @@ from tensorrt_llm._torch.models.modeling_glm5_next import (
     Glm5NextDecoderLayer,
     Glm5NextForCausalLM,
     Glm5NextLinearAttention,
+    Glm5NextMoE,
     Glm5NextMTP,
     Glm5NextRuntimeContext,
     Glm5NextSparseAttention,
@@ -36,6 +37,144 @@ from tensorrt_llm._torch.pyexecutor.config_utils import get_glm5_next_layer_mask
 from tensorrt_llm._torch.pyexecutor.engine.multimodal import setup_mm_encoder_cuda_graphs
 from tensorrt_llm.llmapi.llm_args import MultimodalConfig, MultimodalEncoderCudaGraphConfig
 from tensorrt_llm.mapping import Mapping
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability(0)[0] != 10,
+    reason="requires Blackwell sparse MLA",
+)
+@torch.no_grad()
+def test_registered_vlm_text_forward():
+    from tensorrt_llm._torch.configs.glm5_next import Glm5NextConfig, Glm5NextTextConfig
+    from tensorrt_llm._torch.models.modeling_utils import get_registered_model_class
+
+    text_fields = _config().text_config.to_dict()
+    text_fields.update(
+        vocab_size=32,
+        pad_token_id=None,
+        bos_token_id=None,
+        eos_token_id=None,
+        tie_word_embeddings=False,
+        num_hidden_layers=1,
+        layer_types=["deepseek_sparse_attention"],
+        mlp_layer_types=["dense"],
+        first_k_dense_replace=1,
+        intermediate_size=512,
+        max_position_embeddings=32,
+    )
+    config = Glm5NextConfig(
+        text_config=Glm5NextTextConfig(**text_fields),
+        vision_config=_config().vision_config,
+        architectures=["Glm5NextForConditionalGeneration"],
+        image_token_id=26,
+        video_token_id=27,
+        image_start_token_id=28,
+        image_end_token_id=29,
+        video_start_token_id=30,
+        video_end_token_id=31,
+        pad_token_id=None,
+        bos_token_id=None,
+        eos_token_id=None,
+    )
+    Glm5NextForConditionalGeneration = get_registered_model_class(
+        "Glm5NextForConditionalGeneration"
+    )
+    assert Glm5NextForConditionalGeneration is Glm5NextVLM
+    with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+        torch.manual_seed(17)
+        model = Glm5NextForConditionalGeneration(
+            ModelConfig(
+                pretrained_config=config,
+                attn_backend="TRTLLM",
+                max_num_tokens=13,
+                disable_mm_encoder=True,
+            )
+        )
+        model.cuda().eval()
+        for parameter in model.parameters():
+            if parameter.ndim == 1:
+                parameter.fill_(1)
+            else:
+                parameter.normal_(0, 0.05)
+
+    assert isinstance(model.llm, Glm5NextForCausalLM)
+    assert len(model.llm.model.layers) == 1
+    layer = model.llm.model.layers[0].self_attn
+    assert isinstance(layer, Glm5NextSparseAttention)
+    input_ids = torch.arange(1, 14, device="cuda", dtype=torch.long)
+    position_ids = torch.arange(13, device="cuda", dtype=torch.long)
+    embeddings = model.text_embedding_layer(input_ids)
+
+    def make_metadata():
+        # Supply storage only; the real sparse backend populates both pools.
+        latent = torch.zeros(4, 8, 1, layer.kv_lora_rank, device="cuda", dtype=torch.bfloat16)
+        index = torch.zeros(
+            4, 8, 1, layer.indexer.cache_state_dim, device="cuda", dtype=torch.bfloat16
+        )
+
+        def get_latent_state_buffer(layer_idx):
+            assert layer_idx == 0
+            return latent
+
+        def get_index_state_buffer(layer_idx):
+            assert layer_idx == 0
+            return index
+
+        tables = torch.zeros(1, 256, device="cuda", dtype=torch.long)
+        tables[0, :2] = torch.tensor([2, 0], device="cuda")
+        prepared = object.__new__(Glm5NextMamba2Metadata)
+        prepared.glm_block_tables = tables
+        prepared.glm_ctx_cu_seqlens = [0, 13]
+        prepared.glm_cached_lens_host = [0]
+        return SimpleNamespace(
+            kv_cache_manager=SimpleNamespace(
+                tokens_per_block=8,
+                get_latent_state_buffer=get_latent_state_buffer,
+                get_index_state_buffer=get_index_state_buffer,
+            ),
+            seq_lens=torch.tensor([13], dtype=torch.int32),
+            seq_lens_cuda=torch.tensor([13], device="cuda", dtype=torch.int32),
+            num_contexts=1,
+            num_ctx_tokens=13,
+            num_generations=0,
+            num_tokens=13,
+            padded_num_tokens=None,
+            all_rank_num_tokens=None,
+            kv_lens_cuda=torch.tensor([13], device="cuda", dtype=torch.int32),
+            mamba_metadata=prepared,
+        )
+
+    logits = model(
+        attn_metadata=make_metadata(),
+        input_ids=input_ids,
+        position_ids=position_ids,
+        return_context_logits=True,
+    )
+    embedded_logits = model(
+        attn_metadata=make_metadata(),
+        input_ids=input_ids + 13,
+        position_ids=position_ids,
+        inputs_embeds=embeddings,
+        return_context_logits=True,
+    )
+    changed_ids = input_ids.clone()
+    changed_ids[:-1] += 13
+    changed_logits = model(
+        attn_metadata=make_metadata(),
+        input_ids=changed_ids,
+        position_ids=position_ids,
+        return_context_logits=True,
+    )
+
+    for output in (logits, embedded_logits, changed_logits):
+        assert output.shape == (13, 32)
+        assert output.dtype == torch.float32
+        assert torch.isfinite(output).all()
+    torch.testing.assert_close(embedded_logits, logits, rtol=0.02, atol=1e-3)
+    assert not torch.allclose(changed_logits[-1], logits[-1], rtol=0.02, atol=1e-3)
+
+    bypass_logits = model.llm.lm_head(model.llm.model.norm(embeddings)).float()
+    assert not torch.allclose(logits, bypass_logits, rtol=0.02, atol=1e-3)
 
 
 @pytest.mark.cpu_only
@@ -113,7 +252,8 @@ def test_text_processing_without_native_processor(monkeypatch):
     from tensorrt_llm.llmapi import SamplingParams
 
     monkeypatch.delitem(PROCESSOR_MAPPING_NAMES, "glm5_next", raising=False)
-    tokenizer = Mock(return_value=SimpleNamespace(input_ids=torch.tensor([[1, 2, 3]])))
+    # A tokenizer called on one string without return_tensors returns a flat list.
+    tokenizer = Mock(return_value=SimpleNamespace(input_ids=[1, 2, 3]))
     with patch(
         "tensorrt_llm._torch.models.modeling_glm5_next_vision.AutoProcessor.from_pretrained"
     ) as load_processor:
@@ -121,17 +261,72 @@ def test_text_processing_without_native_processor(monkeypatch):
         tokens, extra = processor.call_with_text_prompt({"prompt": "hello"}, SamplingParams())
         assert tokens == [1, 2, 3]
         assert extra is None
+        assert "return_tensors" not in tokenizer.call_args.kwargs
         load_processor.assert_not_called()
         with pytest.raises(RuntimeError, match="transformers==5.17.0"):
             processor.get_mm_max_tokens_per_item()
 
 
+class _MergeTokenizer:
+    """A fast tokenizer stand-in: characters with two-character merges, so a prompt's tail
+    tokenizes differently from the same characters inside the whole prompt, as with BPE."""
+
+    is_fast = True
+    MERGES = frozenset({"ab", "cd", "th", "he", "in", "er"})
+
+    def __init__(self, special_tokens: int = 0):
+        self.special_tokens = special_tokens
+
+    def num_special_tokens_to_add(self) -> int:
+        return self.special_tokens
+
+    def __call__(self, text, **kwargs):
+        ids, offsets, i = [], [], 0
+        while i < len(text):
+            width = 2 if text[i : i + 2] in self.MERGES else 1
+            ids.append(sum(ord(c) << (8 * k) for k, c in enumerate(text[i : i + width])))
+            offsets.append((i, i + width))
+            i += width
+        return BatchEncoding({"input_ids": ids, "offset_mapping": offsets})
+
+
+@pytest.mark.cpu_only
+def test_text_processing_prefix_token_cache():
+    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
+    from tensorrt_llm.llmapi import SamplingParams
+
+    tokenizer = _MergeTokenizer()
+    cached = Glm5NextInputProcessor(
+        "unused", _config(), tokenizer=tokenizer, enable_tokenization_cache=True
+    )
+    plain = Glm5NextInputProcessor("unused", _config(), tokenizer=tokenizer)
+    chat = SamplingParams(add_special_tokens=False)  # the chat endpoint's default
+    prompt = "the cache in their header " * 400
+    for turn in range(4):
+        prompt += f"turn {turn}: abcd other " * 50
+        assert cached.call_with_text_prompt({"prompt": prompt}, chat) == (
+            plain.call_with_text_prompt({"prompt": prompt}, chat)
+        )
+    cache = cached._prefix_token_cache
+    assert (cache.hits, cache.misses) == (3, 1)
+    # special tokens requested (the completions endpoint's default): the whole prompt is tokenized
+    cached.call_with_text_prompt({"prompt": prompt + "abcd"}, SamplingParams())
+    assert (cache.hits, cache.misses) == (3, 1)
+    # a tokenizer that adds special tokens would give the cache other ids than the full tokenization
+    adds_bos = Glm5NextInputProcessor(
+        "unused", _config(), tokenizer=_MergeTokenizer(1), enable_tokenization_cache=True
+    )
+    assert adds_bos._prefix_token_cache is None
+
+
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "overrides,image_rescale,video_rescale,sample_frames",
+    "overrides,image_rescale,video_rescale",
     [
-        ({}, True, False, False),
-        ({"do_rescale": True, "do_sample_frames": True}, True, True, True),
+        ({}, True, False),
+        ({"videos_kwargs": None}, True, False),
+        ({"temporal_patch_size": 1}, True, False),
+        ({"do_rescale": True, "do_sample_frames": True}, True, True),
         (
             {
                 "images_kwargs": {"do_rescale": False},
@@ -139,12 +334,11 @@ def test_text_processing_without_native_processor(monkeypatch):
             },
             False,
             True,
-            True,
         ),
     ],
-    ids=["defaults", "flat-overrides", "modality-overrides"],
+    ids=["defaults", "null-video-options", "patch-size", "flat-overrides", "modality-overrides"],
 )
-def test_mixed_processor_kwargs(overrides, image_rescale, video_rescale, sample_frames):
+def test_mixed_processor_kwargs(overrides: dict, image_rescale: bool, video_rescale: bool) -> None:
     from PIL import Image
 
     from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
@@ -158,12 +352,13 @@ def test_mixed_processor_kwargs(overrides, image_rescale, video_rescale, sample_
         return_value={"input_ids": torch.tensor([[1, 2]])},
     )
     original = deepcopy(overrides)
+    source = {"total_num_frames": 120, "fps": 30.0, "frames_indices": [0, 90]}
     processor.call_with_text_prompt(
         {
             "prompt": "<|image|><|video|>",
             "multi_modal_data": {
                 "image": [Image.new("RGB", (28, 28))],
-                "video": [VideoData(frames=[torch.zeros(3, 28, 28)] * 2, metadata={})],
+                "video": [VideoData(frames=[torch.zeros(3, 28, 28)] * 2, metadata=source)],
             },
             "mm_processor_kwargs": overrides,
         },
@@ -172,27 +367,168 @@ def test_mixed_processor_kwargs(overrides, image_rescale, video_rescale, sample_
     kwargs = processor._processor.call_args.kwargs
     assert kwargs["images_kwargs"].get("do_rescale", kwargs.get("do_rescale")) == image_rescale
     assert kwargs["videos_kwargs"].get("do_rescale", kwargs.get("do_rescale")) == video_rescale
-    assert (
-        kwargs["videos_kwargs"].get("do_sample_frames", kwargs.get("do_sample_frames"))
-        == sample_frames
-    )
+    assert kwargs["videos_kwargs"]["do_sample_frames"] is False
+    metadata = kwargs["videos_kwargs"]["video_metadata"][0]
+    assert all(metadata[key] == value for key, value in source.items())
+    # An option that is not a sampling option reaches the HF processor as given.
+    assert kwargs.get("temporal_patch_size") == overrides.get("temporal_patch_size")
     assert overrides == original
     assert kwargs["images_kwargs"] is not overrides.get("images_kwargs")
     assert kwargs["videos_kwargs"] is not overrides.get("videos_kwargs")
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("tensor_images", [False, True], ids=["pil-image", "tensor-image"])
-def test_mixed_processor_matches_separate_inputs(tensor_images):
-    native = pytest.importorskip("transformers.models.glm5_next.processing_glm5_next")
-    from PIL import Image
-    from tokenizers import Tokenizer
-    from tokenizers.models import WordLevel
-    from transformers import Glm5NextImageProcessor, Glm5NextVideoProcessor, PreTrainedTokenizerFast
+def test_chat_video_url_binds_selector_with_null_video_options() -> None:
+    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
+    from tensorrt_llm.inputs.utils import MultimodalDataTracker
+    from tensorrt_llm.serve.chat_utils import parse_chat_message_content_part
 
+    processor = Glm5NextInputProcessor("unused", _config(), tokenizer=Mock())
+    processor._processor = Mock(
+        video_processor=SimpleNamespace(
+            do_sample_frames=True, fps=2.0, max_duration=0, max_frames=2048
+        )
+    )
+    tracker = MultimodalDataTracker(
+        "glm5_next", processor=processor, mm_processor_kwargs={"videos_kwargs": None}
+    )
+    part = {"type": "video_url", "video_url": {"url": "https://example.com/clip.mp4"}}
+    parse_chat_message_content_part(part, tracker)["data"].close()
+    selector = tracker.video_media_io_kwargs()["video"]["select_video_frames"]
+    assert selector(20, 10.0, 10) == [0, 5, 10, 15]
+
+
+@pytest.mark.cpu_only
+def test_encoded_and_complete_clips_select_with_the_request_source_clock(monkeypatch) -> None:
+    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+    from tensorrt_llm.inputs.utils import MultimodalDataTracker
+    from tensorrt_llm.inputs.video import prepare_video_inputs
+    from tensorrt_llm.serve import chat_utils
+
+    processor = Glm5NextInputProcessor("unused", _config(), tokenizer=Mock())
+    component = SimpleNamespace(do_sample_frames=True, fps=2.0, max_duration=0, max_frames=2048)
+    processor._processor = Mock(video_processor=component)
+    # Five 44-frame files report 22 FPS. The request corrects the clock of two clips to
+    # 11 FPS. A record that only repeats the frame count keeps the file's clock.
+    count_only = {"total_num_frames": 44}
+    records = [{"fps": 11.0}, {**count_only, "duration": 4.0}, *[count_only] * 3]
+    options = {"fps": 2, "video_metadata": records}
+    tracker = MultimodalDataTracker("glm5_next", processor=processor, mm_processor_kwargs=options)
+    make_media_io = Mock(wraps=chat_utils._make_media_io)
+    monkeypatch.setattr(chat_utils, "_make_media_io", make_media_io)
+    part = {"type": "video_url", "video_url": {"url": "https://example.com/clip.mp4"}}
+    pixels = torch.arange(44, dtype=torch.uint8).reshape(44, 1, 1, 1)
+    header = {"total_num_frames": 44, "fps": 22.0, "duration": 2.0}
+    encoded = []
+    for _ in records:
+        chat_utils.parse_chat_message_content_part(part, tracker)["data"].close()
+        # The loader plans the part within its budget of 10 frames and records the frames.
+        select = make_media_io.call_args.args[2]["video"]["select_video_frames"]
+        indices = select(44, 22.0, 10)
+        encoded.append(VideoData(pixels[indices], {**header, "frames_indices": indices}))
+    every_frame = {"frames_indices": [*range(44)]}
+    complete = [VideoData(pixels, {**header, **every_frame})] * 3
+    # A complete clip that carries its clock alone, or with its source indices, holds
+    # every source frame as well.
+    complete += [VideoData(pixels, {"fps": 22.0}), VideoData(pixels, {"fps": 22.0, **every_frame})]
+
+    def timelines(clips):
+        frames, prepared = prepare_video_inputs(
+            clips, options, component, processor.video_frame_sampler
+        )
+        result = []
+        for clip, record in zip(frames, prepared["video_metadata"]):
+            indices = record["frames_indices"]
+            # Each pixel holds its source index.
+            assert clip.flatten().tolist() == indices
+            result.append((indices, record["fps"] and [i / record["fps"] for i in indices]))
+        return result
+
+    corrected, native = [0, 6, 11, 17, 22, 28, 33, 39], [0, 11, 22, 33]
+    expected = [(corrected, [i / 11 for i in corrected])] * 2
+    expected += [(native, [i / 22 for i in native])] * 3
+    assert timelines(encoded) == timelines(complete) == expected
+
+
+@pytest.mark.cpu_only
+def test_selector_follows_checkpoint_disabled_sampling() -> None:
+    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
+    from tensorrt_llm.inputs.media_io import _select_video_frame_indices
+    from tensorrt_llm.inputs.registry import INPUT_PROCESSOR_REGISTRY
+
+    processor = Glm5NextInputProcessor("unused", _config(), tokenizer=Mock())
+    processor._processor = Mock(
+        video_processor=SimpleNamespace(
+            do_sample_frames=False, fps=2.0, max_duration=0, max_frames=2048
+        )
+    )
+
+    def loaded_indices(mm_processor_kwargs: dict | None) -> list[int]:
+        selector = INPUT_PROCESSOR_REGISTRY.video_frame_selector(processor, mm_processor_kwargs)
+        # A 20-frame source at 10 FPS, loaded with an I/O cap of 10 frames.
+        return _select_video_frame_indices(20, 10.0, 10, 0, selector)
+
+    # Without a request override, the checkpoint's disabled sampling keeps the loader schedule.
+    assert loaded_indices(None) == loaded_indices({"do_sample_frames": False})
+    # An explicit FPS target still samples.
+    assert loaded_indices({"fps": 2}) == [0, 5, 10, 15]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "options,expected_indices",
+    [
+        # The checkpoint samples at 1 FPS, as it does for an encoded file.
+        ({}, [0, 10]),
+        ({"fps": 2}, [0, 5, 10, 15]),
+        # A count target turns sampling on, and the checkpoint rate places the frames.
+        ({"num_frames": 4}, [0, 10]),
+        ({"fps": 2, "do_sample_frames": False}, list(range(20))),
+        ({"fps": 2, "do_sample_frames": None}, list(range(20))),
+    ],
+    ids=["checkpoint-rule", "fps-target", "count-target", "explicit-false", "explicit-null"],
+)
+def test_full_predecoded_video_sampling(options: dict, expected_indices: list[int]) -> None:
     from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
     from tensorrt_llm.inputs.multimodal_data import VideoData
     from tensorrt_llm.llmapi import SamplingParams
+
+    processor = Glm5NextInputProcessor("unused", _config(), tokenizer=Mock())
+    processor._processor = Mock(
+        image_token="<|image|>",
+        video_token="<|video|>",
+        video_processor=SimpleNamespace(
+            do_sample_frames=True, fps=1.0, max_duration=0, max_frames=2048
+        ),
+        return_value={"input_ids": torch.tensor([[1, 2]])},
+    )
+    frames = [torch.full((3, 1, 1), i, dtype=torch.uint8) for i in range(20)]
+    clip = VideoData(frames, {"fps": 10.0, "duration": 2.0})
+    processor.call_with_text_prompt(
+        {
+            "prompt": "<|video|>",
+            "multi_modal_data": {"video": [clip]},
+            "mm_processor_kwargs": {"videos_kwargs": options},
+        },
+        SamplingParams(),
+    )
+    kwargs = processor._processor.call_args.kwargs
+    assert kwargs["videos_kwargs"]["do_sample_frames"] is False
+    assert kwargs["videos_kwargs"]["video_metadata"][0]["frames_indices"] == expected_indices
+    assert [frame[0, 0, 0].item() for frame in kwargs["videos"][0]] == expected_indices
+
+
+@pytest.fixture
+def glm_processor():
+    native = pytest.importorskip("transformers.models.glm5_next.processing_glm5_next")
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+
+    # pyrefly: ignore [missing-module-attribute]
+    from transformers import Glm5NextImageProcessor, Glm5NextVideoProcessor, PreTrainedTokenizerFast
+
+    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
 
     special_tokens = ["[UNK]", "<|image|>", "<|video|>", "<|begin_of_video|>", "<|end_of_video|>"]
     tokenizer = PreTrainedTokenizerFast(
@@ -202,12 +538,72 @@ def test_mixed_processor_matches_separate_inputs(tensor_images):
         unk_token="[UNK]",
         additional_special_tokens=special_tokens[1:],
     )
-    processor = Glm5NextInputProcessor("unused", _config(), tokenizer=tokenizer)
+    config = _config()
+    config.image_token_id = tokenizer.convert_tokens_to_ids("<|image|>")
+    config.text_config.vocab_size = len(tokenizer)
+    processor = Glm5NextInputProcessor("unused", config, tokenizer=tokenizer)
     processor._processor = native.Glm5NextProcessor(
         image_processor=Glm5NextImageProcessor(do_resize=False),
         video_processor=Glm5NextVideoProcessor(do_resize=False),
         tokenizer=tokenizer,
     )
+    return processor
+
+
+@pytest.mark.cpu_only
+def test_video_selection_uses_source_clock() -> None:
+    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
+    from tensorrt_llm.inputs.video import VideoSamplingSpec, VideoSource
+
+    sampler = Glm5NextInputProcessor.video_frame_sampler
+
+    def select(component, options: dict, total: int, fps: float, cap: int) -> list[int]:
+        # An encoded file's duration is its frame count over its FPS.
+        source = VideoSource(total, fps, total / fps)
+        return sampler.select(component, VideoSamplingSpec.from_kwargs(options), source, cap)
+
+    # HF samples at 2 FPS and repeats the final source frame to complete an odd pair.
+    component = SimpleNamespace(do_sample_frames=True, fps=2.0, max_duration=0, max_frames=2048)
+    assert select(component, {}, 45, 10.0, 10) == [
+        0,
+        4,
+        8,
+        13,
+        17,
+        21,
+        26,
+        30,
+        35,
+        35,
+    ]
+    # The declared source count may far exceed the decode budget.
+    assert select(component, {}, 3_000_000_001, 30.0, 4) == [
+        0,
+        1_000_000_000,
+        2_000_000_000,
+        3_000_000_000,
+    ]
+    # GLM samples by rate within the cap. A num_frames target only turns sampling on.
+    assert select(component, {"num_frames": 2}, 120, 10.0, 2) == [0, 119]
+    # A target above the source frame rate keeps the whole clip, as the native sampler does.
+    assert select(component, {"fps": 6}, 14, 5.0, 14) == list(range(14))
+    # max_frames caps the target before that comparison.
+    assert select(component, {"fps": 40, "max_frames": 48}, 57, 30.0, 57) == list(range(40))
+    # Without a duration, HF infers a whole-second span from the last timestamp. A complete
+    # clip has one, its frame count over its FPS, as an encoded file does.
+    no_duration = VideoSource(44, 10.0)
+    indices = sampler.select(component, VideoSamplingSpec(), no_duration, 44)
+    assert indices == [0, 4, 8, 13, 17, 22, 26, 31, 35, 40]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("tensor_images", [False, True], ids=["pil-image", "tensor-image"])
+def test_mixed_processor_matches_separate_inputs(glm_processor, tensor_images):
+    from PIL import Image
+
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+    from tensorrt_llm.llmapi import SamplingParams
+
     pil_image = Image.new("RGB", (28, 28), (64, 128, 192))
     tensor_image = (
         torch.tensor([64, 128, 192], dtype=torch.float32)[:, None, None].expand(3, 28, 28) / 255
@@ -221,11 +617,11 @@ def test_mixed_processor_matches_separate_inputs(tensor_images):
             )
         ],
     }
-    _, mixed = processor.call_with_text_prompt(
+    _, mixed = glm_processor.call_with_text_prompt(
         {"prompt": "<|image|><|video|>", "multi_modal_data": media}, SamplingParams()
     )
     for modality in ("image", "video"):
-        _, separate = processor.call_with_text_prompt(
+        _, separate = glm_processor.call_with_text_prompt(
             {"prompt": f"<|{modality}|>", "multi_modal_data": {modality: media[modality]}},
             SamplingParams(),
         )
@@ -233,6 +629,36 @@ def test_mixed_processor_matches_separate_inputs(tensor_images):
             torch.testing.assert_close(
                 mixed["multimodal_data"][modality][key], expected, rtol=0, atol=0
             )
+
+
+@pytest.mark.cpu_only
+def test_processed_images_share_one_vision_call(glm_processor):
+    from PIL import Image
+
+    from tensorrt_llm.inputs.multimodal import MultimodalParams
+    from tensorrt_llm.inputs.registry import create_input_processor_with_hash
+    from tensorrt_llm.llmapi import SamplingParams
+
+    process = create_input_processor_with_hash(glm_processor)
+    params = []
+    for width, color in ((112, "red"), (140, "blue")):
+        image = Image.new("RGB", (width, 112), color)
+        _, extra = process(
+            {"prompt": "<|image|>", "multi_modal_data": {"image": [image]}}, SamplingParams()
+        )
+        assert extra is not None
+        params.append(MultimodalParams(multimodal_data=extra["multimodal_data"]))
+
+    assert [p.item_metadata.encoder_token_lengths for p in params] == [(64,), (80,)]
+    model = Glm5NextVisionModelBase.__new__(Glm5NextVisionModelBase)
+    torch.nn.Module.__init__(model)
+    model.model_config = SimpleNamespace(extra_attrs={"encoder_max_num_tokens": 144})
+    model.encode_batched = Mock(side_effect=lambda pixel_values, grid_thw: pixel_values[::4])
+    expected = torch.cat([model([item])[0] for item in params])
+    model.encode_batched.reset_mock()
+    (actual,) = model(params)
+    model.encode_batched.assert_called_once()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @pytest.mark.cpu_only
@@ -270,7 +696,9 @@ def test_profiling_dummy_has_encoder_item_metadata(num_images: int) -> None:
         encoder_batch_size=num_images,
     )
 
-    params = profiler._create_dummy_encoder_inputs()
+    profile = profiler._create_dummy_encoder_inputs()
+    assert profile is not None
+    params, _, _ = profile
 
     def encode(pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
         assert grid_thw.shape == (num_images, 3)
@@ -289,6 +717,91 @@ def test_profiling_dummy_has_encoder_item_metadata(num_images: int) -> None:
     assert metadata.output_embedding_lengths == (4,) * num_images
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "requests,max_patches,expected_calls",
+    [
+        ([("video",), ("image",), ("image",)], 64, 2),
+        ([("video",), ("video",)], 96, 1),
+        ([("video", "image"), ("image",)], 80, 1),
+    ],
+    ids=["split-at-budget", "two-videos", "video-first-mixed"],
+)
+def test_mixed_vision_batch_matches_single_items(requests, max_patches, expected_calls):
+    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
+    from tensorrt_llm.inputs.multimodal import (
+        MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+        MultimodalItemMetadata,
+        MultimodalParams,
+    )
+
+    processor = Glm5NextInputProcessor("unused", _config(), tokenizer=Mock())
+
+    def encode_patches(pixel_values, grid_thw):
+        assert len(pixel_values) <= max_patches
+        widths = grid_thw[:, 2].repeat_interleave(grid_thw.prod(1) // 4)
+        return pixel_values[::4] + widths[:, None]
+
+    model = Glm5NextVisionModelBase.__new__(Glm5NextVisionModelBase)
+    torch.nn.Module.__init__(model)
+    model.model_config = SimpleNamespace(extra_attrs={"encoder_max_num_tokens": max_patches})
+    model.encode_batched = Mock(side_effect=encode_patches)
+    params = []
+    expected = []
+    for request_idx, modalities in enumerate(requests):
+        data = {}
+        costs = []
+        for modality in modalities:
+            grid, key, patches = (
+                ([2, 4, 6], "pixel_values_videos", 48)
+                if modality == "video"
+                else ([1, 4, 4], "pixel_values", 16)
+            )
+            pixels = torch.arange(patches).reshape(-1, 1) + request_idx * 100
+            data[modality] = {key: pixels, f"{modality}_grid_thw": torch.tensor([grid])}
+            costs.append(patches)
+            expected.append(pixels[::4] + grid[-1])
+        data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
+            [(m, 0) for m in modalities], output_embedding_lengths=[n // 4 for n in costs]
+        )
+        metadata = processor.get_mm_item_metadata([], data)
+        assert metadata is not None
+        metadata.validate()
+        assert metadata.encoder_token_lengths == tuple(costs)
+        data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = metadata
+        params.append(MultimodalParams(multimodal_data=data))
+
+    singletons = torch.cat([model([item])[0] for item in params])
+    model.encode_batched.reset_mock()
+    (actual,) = model(params)
+    assert model.encode_batched.call_count == expected_calls
+    torch.testing.assert_close(actual, singletons, rtol=0, atol=0)
+    torch.testing.assert_close(actual, torch.cat(expected), rtol=0, atol=0)
+
+
+@pytest.mark.cpu_only
+def test_vision_item_costs_follow_local_indices() -> None:
+    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
+    from tensorrt_llm.inputs.multimodal import (
+        MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+        MultimodalItemMetadata,
+    )
+
+    processor = Glm5NextInputProcessor("unused", _config(), tokenizer=Mock())
+    record = MultimodalItemMetadata([("video", 0), ("image", 1), ("image", 0)])
+    data = {
+        "image": {"image_grid_thw": torch.tensor([[1, 4, 4], [1, 2, 4]])},
+        "video": {"video_grid_thw": torch.tensor([[3, 2, 2]])},
+        MULTIMODAL_ENCODER_ITEM_METADATA_KEY: record,
+    }
+    metadata = processor.get_mm_item_metadata([], data)
+    assert metadata is not None
+    assert metadata.encoder_token_lengths == (12, 8, 16)
+
+    data["video"] = {}
+    assert processor.get_mm_item_metadata([], data) == record
+
+
 def _materialize_meta(module: torch.nn.Module) -> None:
     """Allocate meta tensors on CUDA as ModelLoader does after MetaInitMode construction."""
     module._apply(lambda t: torch.empty_like(t, device="cuda") if t.is_meta else t)
@@ -296,8 +809,10 @@ def _materialize_meta(module: torch.nn.Module) -> None:
 
 def _config():
     config = PretrainedConfig(
+        architectures=["Glm5NextForConditionalGeneration"],
         model_type="glm5_next",
         text_config=PretrainedConfig(
+            architectures=["Glm5NextForCausalLM"],
             model_type="glm5_next_text",
             dtype="bfloat16",
             rms_norm_eps=1e-05,
@@ -373,6 +888,24 @@ def test_allreduce_defaults_honor_user_strategy(override):
         assert create.call_args_list[1].kwargs["strategy"] == AllReduceStrategy.NCCL
         reduction.small.assert_called_once()
         reduction.large.assert_called_once()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "architecture", ["Glm5NextForCausalLM", "Glm5NextForConditionalGeneration"]
+)
+@pytest.mark.parametrize("sm_100f, expected", [(True, "TRTLLM"), (False, "CUTLASS")])
+def test_moe_auto_backend_prefers_trtllm_gen_on_blackwell(
+    monkeypatch, architecture, sm_100f, expected
+):
+    from tensorrt_llm.models.modeling_utils import QuantConfig
+    from tensorrt_llm.quantization.mode import QuantAlgo
+
+    monkeypatch.setattr("tensorrt_llm._torch.model_config.is_sm_100f", lambda: sm_100f)
+    nvfp4 = QuantConfig(quant_algo=QuantAlgo.NVFP4, group_size=16)
+    assert ModelConfig.resolve_moe_backend("AUTO", architecture) == expected
+    assert ModelConfig.resolve_moe_backend("AUTO", architecture, quant_config=nvfp4) == expected
+    assert ModelConfig.resolve_moe_backend("CUTLASS", architecture, quant_config=nvfp4) == "CUTLASS"
 
 
 @pytest.mark.cpu_only
@@ -824,8 +1357,22 @@ def test_cache_manager_routing_guards(route, monkeypatch):
         assert get_kv_cache_manager_cls(config, kv) is Glm5NextCacheManager
         assert get_kv_cache_manager_cls(config, kv, True, transceiver) is Glm5NextCacheManager
     else:
-        with pytest.raises(ValueError, match="glm5_next"):
+        with pytest.raises(ValueError, match="Glm5NextVLM .* KV cache manager V2"):
             get_kv_cache_manager_cls(config, kv, True, transceiver)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("model_cls", [Glm5NextForCausalLM, Glm5NextVLM])
+def test_explicit_kv_cache_manager_v1_is_rejected_at_load(model_cls):
+    from tensorrt_llm.llmapi import KvCacheConfig
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+    from tensorrt_llm.llmapi.llm_utils import _resolve_kv_cache_manager_v2_auto
+
+    args = TorchLlmArgs(
+        model="/tmp/dummy_model", kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=False)
+    )
+    with pytest.raises(ValueError, match=f"{model_cls.__name__} requires KV cache manager v2"):
+        _resolve_kv_cache_manager_v2_auto(args, model_cls, _config())
 
 
 @pytest.mark.cpu_only
@@ -835,7 +1382,12 @@ def test_cache_manager_routing_guards(route, monkeypatch):
 )
 def test_kv_cache_dtype_reaches_manager_construction(fp8_kv_cache, verify_kernel):
     from tensorrt_llm._torch.attention.backends.sparse.glm_kpool import Glm5NextCacheManager
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAReplayState
     from tensorrt_llm._torch.pyexecutor._util import _create_kv_cache_manager
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
+        MambaHybridCacheManagerV2,
+    )
+    from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp
     from tensorrt_llm.bindings import DataType
     from tensorrt_llm.llmapi import KvCacheConfig, MTPDecodingConfig
     from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -851,48 +1403,43 @@ def test_kv_cache_dtype_reaches_manager_construction(fp8_kv_cache, verify_kernel
         ),
     )
 
-    class AllocationReached(Exception):
-        pass
+    allocate = Mock(return_value=None)
 
-    allocate = Mock(side_effect=AllocationReached)
-
-    class RecordingManager(Glm5NextCacheManager):
-        def __init__(self, *args, **kwargs):
-            allocate(*args, **kwargs)
-
-    with patch(
-        "tensorrt_llm._torch.modules.kimi_kda._kda_kernels.is_kda_mtp_verify_available",
-        return_value=verify_kernel is True,
+    with (
+        patch.object(MambaHybridCacheManagerV2, "__init__", allocate),
+        patch(
+            "tensorrt_llm._torch.modules.kimi_kda._kda_kernels.is_kda_mtp_verify_available",
+            return_value=verify_kernel is True,
+        ),
     ):
-        with pytest.raises(AllocationReached):
-            _create_kv_cache_manager(
-                model_engine=None,
-                kv_cache_manager_cls=RecordingManager,
-                model_config=config,
-                mapping=Mapping(),
-                kv_cache_config=KvCacheConfig(
-                    use_kv_cache_manager_v2=True, enable_block_reuse=False
-                ),
-                tokens_per_block=32,
-                max_seq_len=128,
-                max_batch_size=1,
-                spec_config=spec_config,
-                sparse_attention_config=None,
-                max_num_tokens=64,
-                max_beam_width=1,
-                kv_connector_manager=None,
-                dtype=torch.bfloat16,
-                is_draft=False,
-            )
+        manager = _create_kv_cache_manager(
+            model_engine=None,
+            kv_cache_manager_cls=Glm5NextCacheManager,
+            model_config=config,
+            mapping=Mapping(),
+            kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=True, enable_block_reuse=False),
+            tokens_per_block=32,
+            max_seq_len=128,
+            max_batch_size=1,
+            spec_config=spec_config,
+            sparse_attention_config=None,
+            max_num_tokens=64,
+            max_beam_width=1,
+            kv_connector_manager=None,
+            dtype=torch.bfloat16,
+            is_draft=False,
+        )
     allocate.assert_called_once()
     assert allocate.call_args.kwargs["dtype"] == (DataType.FP8 if fp8_kv_cache else DataType.BF16)
     assert allocate.call_args.kwargs["conv_state_layout"] == "q_k_v"
-    assert "kda_replay_num_spec" not in allocate.call_args.kwargs
-    manager = object.__new__(Glm5NextCacheManager)
-    manager._requested_num_spec = None
-    manager._requested_draft_records = False
-    manager._kda_replay = None
-    manager._mamba_ssm_stochastic_rounding = False
+    # The sparse MLA layers keep one key-only head of the latent width (kv_lora_rank 512, no
+    # RoPE part); an indexer row holds three fields of index_head_dim 128.
+    assert allocate.call_args.kwargs["kv_cache_type"] == CacheTypeCpp.SELFKONLY
+    assert allocate.call_args.kwargs["num_kv_heads"] == 1
+    assert allocate.call_args.kwargs["head_dim"] == 512
+    assert isinstance(manager, Glm5NextCacheManager)
+    assert manager.index_state_dim == 384
+    assert manager._requested_num_spec is None
     manager.spec_config = spec_config
     manager._state_layout = SimpleNamespace(
         spec_config=spec_config,
@@ -907,6 +1454,7 @@ def test_kv_cache_dtype_reaches_manager_construction(fp8_kv_cache, verify_kernel
         state = manager._initialize_spec_state()
     assert manager.use_kda_replay_update is (verify_kernel is True)
     if verify_kernel is True:
+        assert isinstance(state, KDAReplayState)
         assert state.num_speculative_tokens == 3
 
 
@@ -929,6 +1477,8 @@ def test_encoder_only_factory_materializes_attention_weights(deferred):
         for projection in (block.attn.qkv_proj, block.attn.o_proj, block.mlp.down_proj):
             assert projection._weights_created
             assert projection.weight is not None
+        # Vision attention stays out of the registry the decoder's custom op reads.
+        assert not block.attn.register_to_config
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -1189,6 +1739,7 @@ def test_mixed_batches_keep_one_full_batch_moe_call(
                 create_autospec(implementation, side_effect=attend),
             )
         attention.forward = MethodType(Glm5NextSparseAttention.forward, attention)
+        attention._forward_phases = MethodType(Glm5NextSparseAttention._forward_phases, attention)
         connection = SimpleNamespace(
             pre_mapping=lambda streams: (None, None, streams.mean(dim=1)),
             post_mapping=lambda output, residual, post, comb: residual + output.unsqueeze(1),
@@ -1277,6 +1828,7 @@ def test_packed_attention_splits_phases_and_reduces_once(generation_phase, reduc
         forward_verify=Mock(return_value=gen),
         tp_all_reduce=reduction,
     )
+    attention._forward_phases = MethodType(Glm5NextSparseAttention._forward_phases, attention)
     metadata = SimpleNamespace()
     context = Glm5NextRuntimeContext(
         num_contexts=1,
@@ -1323,3 +1875,637 @@ def test_indexer_topk_without_cute_dsl(monkeypatch: pytest.MonkeyPatch) -> None:
         expected = torch.arange(max(0, count - indexer.select_k), count, dtype=torch.int32)
         assert torch.equal(valid, expected)
         assert int((selected[row] == -1).sum()) == indexer.select_k - min(count, indexer.select_k)
+
+
+@pytest.mark.cpu_only
+def test_breakable_graph_registry_keys_are_unique():
+    from tensorrt_llm._torch.models import modeling_glm5_next as glm
+
+    model_config = SimpleNamespace(extra_attrs={})
+    first, second = torch.nn.Linear(1, 1), torch.nn.Linear(1, 1)
+    keys = [
+        glm._register_graph_layer(model_config, "glm5_sparse_layers", 3, module)
+        for module in (first, second)
+    ]
+    layers = model_config.extra_attrs["glm5_sparse_layers"]
+    assert keys == ["3", "3_0"]
+    assert layers["3"]() is first and layers["3_0"]() is second
+
+
+@pytest.mark.cpu_only
+def test_sparse_attention_graph_op_fills_live_rows_and_zeros_padding(monkeypatch):
+    from tensorrt_llm._torch.models import modeling_glm5_next as glm
+    from tensorrt_llm._torch.utils import model_extra_attrs
+
+    class _Layer:
+        def _forward_phases(self, hidden_states, ctx):
+            assert ctx == "ctx" and hidden_states.shape[0] == 3
+            return hidden_states * 2
+
+    layer = _Layer()
+    metadata = SimpleNamespace(num_tokens=3)
+    monkeypatch.setattr(glm, "build_glm5_next_runtime_context", lambda m: "ctx")
+    hidden = torch.arange(20, dtype=torch.float32).view(5, 4)
+    output = torch.full((5, 4), float("nan"))
+    attrs = {
+        "attention_metadata": lambda: metadata,
+        "glm5_sparse_layers": {"7": lambda: layer},
+    }
+    with model_extra_attrs(attrs):
+        glm.glm5_sparse_attention_inplace(hidden, "7", output)
+    torch.testing.assert_close(output[:3], hidden[:3] * 2)
+    assert torch.equal(output[3:], torch.zeros(2, 4))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("attention_dp", [True, False], ids=["attention-dp", "tp"])
+@pytest.mark.parametrize("live_rows", [3, 0, 16], ids=["trimmed", "no-live-rows", "untrimmed"])
+def test_moe_dispatches_the_row_count_announced_to_attention_dp_peers(attention_dp, live_rows):
+    # An eager pass over a prefill-graph-padded batch runs only its live rows,
+    # while every attention-DP peer sizes the MoE dispatch from the padded
+    # count in all_rank_num_tokens. Rank 1 announced 16 rows.
+    all_rank_num_tokens = [32, 16, 32, 32]
+    hidden = torch.randn(live_rows, 8)
+    experts = Mock(side_effect=lambda flat, logits, all_rank_num_tokens: 2 * flat)
+    moe = SimpleNamespace(
+        hidden_size=8,
+        use_dp=attention_dp,
+        mapping=Mapping(world_size=4, tp_size=4, rank=1, enable_attention_dp=attention_dp),
+        gate=lambda flat: flat,
+        experts=experts,
+        shared_experts=lambda flat: flat,
+        shared_expert_start=None,
+        shared_expert_done=None,
+        shared_expert_stream=None,
+        moe_all_reduce=None,
+    )
+    out = Glm5NextMoE.forward(moe, hidden, all_rank_num_tokens)
+    dispatched = experts.call_args.args[0]
+    if attention_dp:
+        assert dispatched.shape == (16, 8)
+        assert experts.call_args.kwargs["all_rank_num_tokens"] is all_rank_num_tokens
+        assert not dispatched[live_rows:].any()
+    else:
+        assert dispatched.shape == (live_rows, 8)
+        assert experts.call_args.kwargs["all_rank_num_tokens"] is None
+    torch.testing.assert_close(dispatched[:live_rows], hidden)
+    torch.testing.assert_close(out, 3 * hidden)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_kda_layers_resolve_through_the_shared_breakable_graph_registry(monkeypatch):
+    """GLM KDA layers register with the shared mixer's ``kda_layers`` registry,
+    and inside a breakable graph the mixer's eager core op finds them there."""
+    from tensorrt_llm._torch.attention.backends import AttentionMetadata
+    from tensorrt_llm._torch.modules.kimi_kda import kimi_kda_mixer
+    from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import enable_breakable_cuda_graph
+    from tensorrt_llm._torch.utils import model_extra_attrs
+
+    config = _config().text_config
+    model_config = SimpleNamespace(extra_attrs={})
+    with patch("tensorrt_llm._torch.modules.kimi_kda.kimi_kda_mixer.AllReduce"):
+        # The second layer 0 stands for a draft layer reusing a target index.
+        layers = [
+            Glm5NextLinearAttention(config, idx, model_config=model_config) for idx in (0, 0, 1)
+        ]
+        unregistered = Glm5NextLinearAttention(config, 0)
+    registry = model_config.extra_attrs["kda_layers"]
+    assert [layer.layer_idx_str for layer in layers] == ["0", "0_0", "1"]
+    assert all(layer.register_to_config for layer in layers)
+    assert not unregistered.register_to_config
+    assert {key: ref() for key, ref in registry.items()} == {
+        layer.layer_idx_str: layer for layer in layers
+    }
+
+    num_tokens = 3
+    metadata = Mock(spec=AttentionMetadata, num_tokens=num_tokens)
+    calls = []
+
+    def forward_impl(layer):
+        def run(hidden_states, attn_metadata, output=None, prequantized_input=None):
+            calls.append((layer, attn_metadata, output))
+            output.fill_(1)
+            return output
+
+        return run
+
+    for layer in layers:
+        monkeypatch.setattr(layer, "_forward_impl", forward_impl(layer))
+        monkeypatch.setattr(layer, "_project_output", lambda core: core)
+    hidden = torch.zeros(num_tokens + 1, config.hidden_size, dtype=torch.bfloat16, device="cuda")
+    attrs = {"attention_metadata": lambda: metadata, "kda_layers": registry}
+    with model_extra_attrs(attrs), enable_breakable_cuda_graph():
+        for layer in layers:
+            assert kimi_kda_mixer._extract_kda_extra_attrs(layer.layer_idx_str) == (
+                metadata,
+                layer,
+            )
+            # The forward's metadata argument is unused: the op reads the live one.
+            core = layer(hidden, None)
+            assert core.shape == (num_tokens + 1, layer.num_heads, layer.head_dim)
+            assert torch.equal(core[:num_tokens], torch.ones_like(core[:num_tokens]))
+            assert not core[num_tokens:].any()
+    assert [(layer, meta) for layer, meta, _ in calls] == [(layer, metadata) for layer in layers]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_sparse_attention_breakable_graph_replays_live_rows_of_padded_batches(monkeypatch):
+    """Capture the sparse-attention break in a padded bucket, then replay it for
+    other live row counts: the layer sees only the live rows of the current
+    metadata, its result reaches the next graph segment, and padding is zero."""
+    from tensorrt_llm._torch.models import modeling_glm5_next as glm
+    from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (
+        BreakableCUDAGraph,
+        BreakableCUDAGraphCapture,
+        enable_breakable_cuda_graph,
+    )
+    from tensorrt_llm._torch.utils import model_extra_attrs
+
+    bucket, hidden_size = 16, 32
+    torch.manual_seed(0)
+    weight = torch.randn(hidden_size, hidden_size, device="cuda")
+
+    class _SparseLayer(torch.nn.Module):
+        """Glm5NextSparseAttention.forward over a stand-in for the phase split."""
+
+        forward = Glm5NextSparseAttention.forward
+
+        def __init__(self):
+            super().__init__()
+            self.hidden_size = hidden_size
+            self.tp_all_reduce = None
+            self.rows_seen = []
+
+        def _forward_phases(self, hidden_states, ctx):
+            assert hidden_states.shape[0] == ctx.num_tokens
+            self.rows_seen.append(hidden_states.clone())
+            # A metadata-dependent term: replays must read the current metadata.
+            return hidden_states @ weight + ctx.offset
+
+    model_config = SimpleNamespace(extra_attrs={})
+    layer = _SparseLayer()
+    layer._graph_key = glm._register_graph_layer(model_config, "glm5_sparse_layers", 5, layer)
+    monkeypatch.setattr(glm, "build_glm5_next_runtime_context", lambda metadata: metadata)
+    current = {}
+    attrs = {
+        "attention_metadata": lambda: current["metadata"],
+        "glm5_sparse_layers": model_config.extra_attrs["glm5_sparse_layers"],
+    }
+    graph_input = torch.zeros(bucket, hidden_size, device="cuda")
+    graph_output = torch.zeros(bucket, hidden_size, device="cuda")
+
+    def body():
+        # Graph segment, eager break (the layer), graph segment.
+        attention_input = graph_input * 2
+        graph_output.copy_(layer(attention_input, None) + 1)
+
+    def set_batch(num_tokens, seed):
+        gen = torch.Generator(device="cuda").manual_seed(seed)
+        graph_input.copy_(torch.randn(graph_input.shape, generator=gen, device="cuda"))
+        graph_input[num_tokens:] = float("nan")  # padding rows hold garbage
+        current["metadata"] = SimpleNamespace(num_tokens=num_tokens, offset=float(seed))
+
+    graph = BreakableCUDAGraph()
+    stream = torch.cuda.Stream()
+    with model_extra_attrs(attrs):
+        set_batch(10, seed=1)
+        stream.wait_stream(torch.cuda.current_stream())
+        with enable_breakable_cuda_graph(), BreakableCUDAGraphCapture(graph, stream=stream):
+            body()
+        torch.cuda.synchronize()
+        assert graph.num_breaks == 1
+
+        for num_tokens, seed in ((7, 2), (13, 3), (bucket, 4)):
+            set_batch(num_tokens, seed)
+            live = graph_input[:num_tokens] * 2
+            expected = live @ weight + float(seed) + 1
+            graph_output.fill_(float("nan"))
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream), enable_breakable_cuda_graph():
+                graph.replay()
+            torch.cuda.current_stream().wait_stream(stream)
+            torch.cuda.synchronize()
+            assert torch.equal(layer.rows_seen[-1], live)
+            torch.testing.assert_close(graph_output[:num_tokens], expected)
+            # Zeroed attention output plus the next segment's + 1.
+            assert torch.equal(
+                graph_output[num_tokens:], torch.ones_like(graph_output[num_tokens:])
+            )
+    assert [rows.shape[0] for rows in layer.rows_seen] == [10, 7, 13, bucket]
+
+
+@pytest.mark.cpu_only
+def test_glm5_next_bf16_and_partial_loading(monkeypatch) -> None:
+    """Unquantized BF16 strict/partial load_weights, split fusions, and in-place post-load caches."""
+    from tensorrt_llm._torch.models.checkpoints import model_hooks
+    from tensorrt_llm._torch.models.checkpoints.hf.glm5_next_weight_mapper import (
+        Glm5NextHfWeightMapper,
+    )
+    from tensorrt_llm._torch.models.modeling_glm5_next import (
+        Glm5NextLinearAttention,
+        Glm5NextSparseAttention,
+    )
+    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextVisionModel
+    from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
+    from tensorrt_llm._torch.modules.linear import Linear, WeightMode, WeightsLoadingConfig
+
+    class _FakeKDA(Glm5NextLinearAttention):
+        def __init__(self) -> None:
+            torch.nn.Module.__init__(self)
+            self.finalized = 0
+            self.q_proj = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+            self.q_conv1d = torch.nn.Conv1d(4, 4, 2, groups=4, bias=False, dtype=torch.bfloat16)
+            self.k_conv1d = torch.nn.Conv1d(4, 4, 2, groups=4, bias=False, dtype=torch.bfloat16)
+            self.v_conv1d = torch.nn.Conv1d(4, 4, 2, groups=4, bias=False, dtype=torch.bfloat16)
+            self.A_log = torch.nn.Parameter(torch.ones(2, dtype=torch.float32))
+            self.dt_bias = torch.nn.Parameter(torch.zeros(4, dtype=torch.float32))
+            self.o_norm = SimpleNamespace(
+                weight=torch.nn.Parameter(torch.ones(4, dtype=torch.bfloat16))
+            )
+            self._qkvg_proj_weight = torch.zeros(12, 4, dtype=torch.bfloat16)
+            self._w_q_t = torch.zeros(2, 4, dtype=torch.bfloat16)
+            self._w_k_t = torch.zeros(2, 4, dtype=torch.bfloat16)
+            self._w_v_t = torch.zeros(2, 4, dtype=torch.bfloat16)
+            self._A_log_f32 = torch.zeros(2, dtype=torch.float32)
+            self._dt_bias_f32 = torch.zeros(4, dtype=torch.float32)
+            self._onorm_w_f32 = torch.zeros(4, dtype=torch.float32)
+            self._packed_conv_weight = torch.zeros(12, 2, dtype=torch.bfloat16)
+            self._mtp_conv_weights = tuple(torch.zeros(4, 2, dtype=torch.float32) for _ in range(3))
+
+        def shard_checkpoint_tensor(self, name: str, tensor: torch.Tensor) -> torch.Tensor:
+            return tensor
+
+        def finalize_weights(self) -> None:
+            self.finalized += 1
+
+    class _CpuLinear(Linear):
+        def __init__(
+            self,
+            out_features: int,
+            in_features: int,
+            weight_mode: WeightMode = WeightMode.VANILLA,
+        ) -> None:
+            torch.nn.Module.__init__(self)
+            self.quant_config = None
+            self.weights_loading_config = WeightsLoadingConfig(weight_mode=weight_mode)
+            self.weight = torch.nn.Parameter(
+                torch.zeros(out_features, in_features, dtype=torch.bfloat16)
+            )
+            self.calls: list[tuple[list[dict[str, torch.Tensor]], bool]] = []
+
+        def load_weights(
+            self,
+            weights: list[dict[str, torch.Tensor]],
+            allow_partial_loading: bool = False,
+        ) -> None:
+            self.calls.append((weights, allow_partial_loading))
+            if self.weights_loading_config.weight_mode == WeightMode.FUSED_GATE_UP_LINEAR:
+                half = self.weight.shape[0] // 2
+                for idx, part in enumerate(weights):
+                    if "weight" in part:
+                        self.weight.data[idx * half : (idx + 1) * half].copy_(part["weight"])
+            elif weights and "weight" in weights[0]:
+                self.weight.data.copy_(weights[0]["weight"])
+
+    class _FakeFusedHolder(torch.nn.Module):
+        FUSED_LINEARS = (("fused_ab", ("a_proj", "b_proj")),)
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.fused_ab = _CpuLinear(4, 4)
+
+    class _FakeLayer(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.norm = torch.nn.Parameter(torch.zeros(4, dtype=torch.bfloat16))
+            self.untouched = torch.nn.Parameter(torch.ones(4, dtype=torch.bfloat16))
+            self.self_attn = _FakeKDA()
+            self.fused = _FakeFusedHolder()
+            self.dense_mlp = GatedMLP.__new__(GatedMLP)
+            torch.nn.Module.__init__(self.dense_mlp)
+            self.dense_mlp.gate_up_proj = _CpuLinear(4, 4, WeightMode.FUSED_GATE_UP_LINEAR)
+            self.mlp = SimpleNamespace(
+                experts=SimpleNamespace(
+                    initial_local_expert_ids=[0, 1],
+                    num_experts=2,
+                    quant_config=None,
+                    load_weights=Mock(),
+                    post_load_weights=Mock(),
+                )
+            )
+
+    layer0, layer1 = _FakeLayer(), _FakeLayer()
+    model = Glm5NextForCausalLM.__new__(Glm5NextForCausalLM)
+    torch.nn.Module.__init__(model)
+    model.quantized = False
+    model.draft_model = None
+    model.spec_worker = None
+    model.spec_config = None
+    model.schedule = SimpleNamespace(num_layers=2)
+    model.mtp_layers = []
+    model.model = SimpleNamespace(
+        layers=[layer0, layer1],
+        embed_tokens=torch.nn.Module(),
+        norm=torch.nn.Module(),
+    )
+    model.lm_head = torch.nn.Module()
+    monkeypatch.setattr(model, "_load_device", lambda: torch.device("cpu"))
+
+    mapper = Glm5NextHfWeightMapper()
+
+    def _reload(
+        dest_to_key: dict[str, str],
+        weights: dict[str, torch.Tensor],
+        *,
+        partial: bool = True,
+    ) -> None:
+        monkeypatch.setattr(
+            mapper,
+            "audit",
+            lambda keys: SimpleNamespace(destinations=dest_to_key, unresolved=set()),
+        )
+        model_hooks.call_load_weights(
+            model.load_weights, weights, mapper, allow_partial_loading=partial
+        )
+
+    # 1. Strict unquantized BF16 load (allow_partial_loading=False) runs completeness checks.
+    strict_model = Glm5NextForCausalLM.__new__(Glm5NextForCausalLM)
+    torch.nn.Module.__init__(strict_model)
+    strict_model.quantized = False
+    strict_model.schedule = SimpleNamespace(num_layers=1)
+    strict_model.mtp_layers = []
+    strict_layer = torch.nn.Module()
+    strict_layer.norm = torch.nn.Parameter(torch.zeros(4, dtype=torch.bfloat16))
+    strict_model.model = SimpleNamespace(
+        layers=[strict_layer],
+        embed_tokens=torch.nn.Module(),
+        norm=torch.nn.Module(),
+    )
+    strict_model.lm_head = torch.nn.Module()
+    monkeypatch.setattr(strict_model, "_load_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(
+        mapper,
+        "audit",
+        lambda keys: SimpleNamespace(
+            destinations={"model.layers.0.norm": "model.language_model.layers.0.norm"},
+            unresolved=set(),
+        ),
+    )
+    strict_model.load_weights(
+        {"model.language_model.layers.0.norm": torch.full((4,), 7.0, dtype=torch.bfloat16)},
+        weight_mapper=mapper,
+    )
+    assert torch.equal(strict_layer.norm.data, torch.full((4,), 7.0, dtype=torch.bfloat16))
+    monkeypatch.setattr(
+        mapper, "audit", lambda keys: SimpleNamespace(destinations={}, unresolved=set())
+    )
+    with pytest.raises(ValueError, match="no checkpoint tensor reached"):
+        strict_model.load_weights({}, weight_mapper=mapper)
+
+    # 2. Partial norm + expert reload skips absent owners and defers post-load hooks.
+    _reload(
+        {"model.layers.0.norm": "model.language_model.layers.0.norm"},
+        {"model.language_model.layers.0.norm": torch.full((4,), 3.0, dtype=torch.bfloat16)},
+    )
+    assert torch.equal(layer0.norm.data, torch.full((4,), 3.0, dtype=torch.bfloat16))
+    assert torch.equal(layer0.untouched.data, torch.ones(4, dtype=torch.bfloat16))
+    assert torch.equal(layer1.norm.data, torch.zeros(4, dtype=torch.bfloat16))
+    layer0.mlp.experts.load_weights.assert_not_called()
+
+    expert_tensor = torch.ones((2, 2), dtype=torch.bfloat16)
+    _reload(
+        {
+            "model.layers.0.mlp.experts.0.gate_proj.weight": (
+                "model.language_model.layers.0.mlp.experts.0.gate_proj.weight"
+            )
+        },
+        {"model.language_model.layers.0.mlp.experts.0.gate_proj.weight": expert_tensor},
+    )
+    layer0.mlp.experts.load_weights.assert_called_once_with(
+        [{"0.w1.weight": expert_tensor}], allow_partial_loading=True
+    )
+    layer0.mlp.experts.post_load_weights.assert_not_called()
+
+    # 3. KDA post_load_weights refreshes derived constants in place (preserving data_ptr for CUDA graphs).
+    kda = layer0.self_attn
+    ptrs_before = (
+        kda._qkvg_proj_weight.data_ptr(),
+        kda._w_q_t.data_ptr(),
+        kda._dt_bias_f32.data_ptr(),
+        kda._packed_conv_weight.data_ptr(),
+        kda._mtp_conv_weights[0].data_ptr(),
+    )
+    q_conv_new = torch.arange(1, 9, dtype=torch.bfloat16).reshape(4, 1, 2)
+    _reload(
+        {
+            "model.layers.0.self_attn.dt_bias": "model.language_model.layers.0.self_attn.dt_bias",
+            "model.layers.0.self_attn.q_conv1d.weight": (
+                "model.language_model.layers.0.self_attn.q_conv1d.weight"
+            ),
+        },
+        {
+            "model.language_model.layers.0.self_attn.dt_bias": torch.full((4,), 2.5),
+            "model.language_model.layers.0.self_attn.q_conv1d.weight": q_conv_new,
+        },
+    )
+    assert kda.finalized == 0
+    kda.post_load_weights()
+    assert (
+        kda._qkvg_proj_weight.data_ptr(),
+        kda._w_q_t.data_ptr(),
+        kda._dt_bias_f32.data_ptr(),
+        kda._packed_conv_weight.data_ptr(),
+        kda._mtp_conv_weights[0].data_ptr(),
+    ) == ptrs_before
+    assert torch.equal(kda._dt_bias_f32, torch.full((4,), 2.5))
+    assert torch.equal(kda._w_q_t, q_conv_new.squeeze(1).transpose(0, 1))
+    assert torch.equal(kda._packed_conv_weight[:4], q_conv_new.squeeze(1))
+    assert torch.equal(kda._mtp_conv_weights[0], q_conv_new.squeeze(1).float())
+
+    # 4. Sparse attention post_load_weights refreshes absorbed_kv_b in place after .data.copy_,
+    #    including when absorbed_kv_b() was first materialized under torch.inference_mode().
+    sparse = Glm5NextSparseAttention.__new__(Glm5NextSparseAttention)
+    torch.nn.Module.__init__(sparse)
+    sparse.num_heads, sparse.qk_nope_head_dim, sparse.v_head_dim, sparse.kv_lora_rank = 2, 2, 2, 4
+    sparse.kv_b_proj = SimpleNamespace(
+        weight=torch.nn.Parameter(torch.ones(8, 4, dtype=torch.bfloat16))
+    )
+    with torch.inference_mode():
+        w_k0, w_v_t0 = sparse.absorbed_kv_b()
+    assert not w_k0.is_inference() and not w_v_t0.is_inference()
+    wk_ptr, wv_ptr = w_k0.data_ptr(), w_v_t0.data_ptr()
+    sparse.kv_b_proj.weight.data.copy_(torch.full((8, 4), 4.0, dtype=torch.bfloat16))
+    sparse.post_load_weights()
+    w_k1, w_v_t1 = sparse.absorbed_kv_b()
+    assert (w_k1.data_ptr(), w_v_t1.data_ptr()) == (wk_ptr, wv_ptr)
+    assert torch.equal(w_k1, torch.full((2, 2, 4), 4.0, dtype=torch.bfloat16))
+    assert torch.equal(w_v_t1, torch.full((2, 4, 2), 4.0, dtype=torch.bfloat16))
+    # Fallback rebuilds if a pre-existing cached tensor is an inference tensor.
+    with torch.inference_mode():
+        sparse._absorbed_kv_b_cache = (
+            (sparse.kv_b_proj.weight.data_ptr(), sparse.kv_b_proj.weight._version),
+            w_k1.clone(),
+            w_v_t1.clone(),
+        )
+    sparse.post_load_weights()
+    w_k2, w_v_t2 = sparse.absorbed_kv_b()
+    assert not w_k2.is_inference() and not w_v_t2.is_inference()
+
+    # 5. Split fused projections: gate_up_proj loads per-shard; replicated fusions stage across buckets.
+    gate_w = torch.full((2, 4), 5.0, dtype=torch.bfloat16)
+    up_w = torch.full((2, 4), 6.0, dtype=torch.bfloat16)
+    _reload(
+        {"model.layers.0.dense_mlp.gate_proj.weight": "k_gate"},
+        {"k_gate": gate_w},
+    )
+    _reload(
+        {"model.layers.0.dense_mlp.up_proj.weight": "k_up"},
+        {"k_up": up_w},
+    )
+    assert torch.equal(layer0.dense_mlp.gate_up_proj.weight.data, torch.cat([gate_w, up_w], dim=0))
+
+    # NVFP4 gate_up_proj stages coupled (weight, weight_scale) across halves without requiring
+    # input_scale (omitted input_scale keeps static input_scale/alpha unless
+    # force_dynamic_quantization=True, which post_load_weights() rejects for static NVFP4), then
+    # allows a later scalar-only weight_scale_2 bucket.
+    from tensorrt_llm._torch.modules.linear import NVFP4LinearMethod
+    from tensorrt_llm.models.modeling_utils import QuantConfig
+    from tensorrt_llm.quantization.mode import QuantAlgo
+
+    nvfp4_proj = layer0.dense_mlp.gate_up_proj
+    nvfp4_proj.quant_config = QuantConfig(quant_algo=QuantAlgo.NVFP4)
+    nvfp4_proj.calls.clear()
+    model.pre_reload_weights()
+    _reload(
+        {
+            "model.layers.0.dense_mlp.gate_proj.weight": "ngw",
+            "model.layers.0.dense_mlp.gate_proj.weight_scale": "ngs",
+        },
+        {"ngw": gate_w, "ngs": torch.ones((2, 1), dtype=torch.uint8)},
+    )
+    assert len(nvfp4_proj.calls) == 0
+    _reload(
+        {
+            "model.layers.0.dense_mlp.up_proj.weight": "nuw",
+            "model.layers.0.dense_mlp.up_proj.weight_scale": "nus",
+        },
+        {"nuw": up_w, "nus": torch.ones((2, 1), dtype=torch.uint8)},
+    )
+    assert len(nvfp4_proj.calls) == 1
+    _reload(
+        {
+            "model.layers.0.dense_mlp.gate_proj.weight_scale_2": "ngs2",
+            "model.layers.0.dense_mlp.up_proj.weight_scale_2": "nus2",
+        },
+        {"ngs2": torch.tensor(1.0), "nus2": torch.tensor(2.0)},
+    )
+    assert len(nvfp4_proj.calls) == 2
+    assert nvfp4_proj.calls[1][1] is True
+    assert torch.equal(nvfp4_proj.calls[1][0][0]["weight_scale_2"], torch.tensor(1.0))
+    assert torch.equal(nvfp4_proj.calls[1][0][1]["weight_scale_2"], torch.tensor(2.0))
+    model.post_load_weights()
+    nvfp4_proj.quant_config = None
+
+    # Static NVFP4 projection with weight_scale_2 and no input_scale fails post_load_weights();
+    # pre_reload_weights() clears stale NVFP4 temporary scale lists after a failed update.
+    nvfp4_static = torch.nn.Module()
+    nvfp4_static.quant_method = NVFP4LinearMethod()
+    nvfp4_static.input_scale = torch.nn.Parameter(torch.ones(1), requires_grad=False)
+    nvfp4_static.force_dynamic_quantization = False
+    nvfp4_static.tmp_nvfp4_weight_scales = {"gate": torch.ones(1)}
+    nvfp4_static.tmp_nvfp4_weight_scale_2_list = [torch.tensor(1.0)]
+    model.nvfp4_static = nvfp4_static
+    with pytest.raises(ValueError, match="without input_scale"):
+        model.post_load_weights()
+    nvfp4_static.tmp_nvfp4_input_scales_list = [torch.tensor(1.0)]
+    model.post_load_weights()
+    del nvfp4_static.tmp_nvfp4_input_scales_list
+    nvfp4_static.force_dynamic_quantization = True
+    model.post_load_weights()
+    # Reverse mismatch: input_scale without weight_scale_2 fails even when dynamic quant is on.
+    del nvfp4_static.tmp_nvfp4_weight_scale_2_list
+    nvfp4_static.tmp_nvfp4_input_scales_list = [torch.tensor(1.0)]
+    with pytest.raises(ValueError, match="without weight_scale_2"):
+        model.post_load_weights()
+    model.pre_reload_weights()
+    assert not hasattr(nvfp4_static, "tmp_nvfp4_weight_scales")
+    assert not hasattr(nvfp4_static, "tmp_nvfp4_input_scales_list")
+    assert not hasattr(nvfp4_static, "tmp_nvfp4_weight_scale_2_list")
+    delattr(model, "nvfp4_static")
+
+    model.pre_reload_weights()
+    part_a = torch.full((2, 4), 8.0, dtype=torch.bfloat16)
+    part_b = torch.full((2, 4), 9.0, dtype=torch.bfloat16)
+    _reload({"model.layers.0.fused.a_proj.weight": "k_a"}, {"k_a": part_a})
+    _reload({"model.layers.0.fused.b_proj.weight": "k_b"}, {"k_b": part_b})
+    assert torch.equal(layer0.fused.fused_ab.weight.data, torch.cat([part_a, part_b], dim=0))
+    # Two-bucket FP8 weight_scale_inv staging concatenates scales in source order.
+    scale_a = torch.full((1, 1), 1.25, dtype=torch.float32)
+    scale_b = torch.full((1, 1), 2.5, dtype=torch.float32)
+    layer0.fused.fused_ab.calls.clear()
+    _reload({"model.layers.0.fused.a_proj.weight_scale_inv": "ks_a"}, {"ks_a": scale_a})
+    assert layer0.fused.fused_ab.calls == []
+    _reload({"model.layers.0.fused.b_proj.weight_scale_inv": "ks_b"}, {"ks_b": scale_b})
+    assert len(layer0.fused.fused_ab.calls) == 1
+    assert torch.equal(
+        layer0.fused.fused_ab.calls[0][0][0]["weight_scale_inv"],
+        torch.cat([scale_a, scale_b], dim=0),
+    )
+    model.post_load_weights()
+    # Incomplete staged group raises at post_load_weights() and stays pending until pre_reload_weights().
+    _reload({"model.layers.0.fused.a_proj.weight": "k_a"}, {"k_a": part_a})
+    with pytest.raises(ValueError, match="incomplete fused projections"):
+        model.post_load_weights()
+    with pytest.raises(ValueError, match="incomplete fused projections"):
+        model.post_load_weights()
+    model.pre_reload_weights()
+    model.post_load_weights()
+
+    # 6. Glm5NextVLM forwarding + vision downsample GEMM cache refreshes in place.
+    vlm = Glm5NextVLM.__new__(Glm5NextVLM)
+    torch.nn.Module.__init__(vlm)
+    vlm.mm_encoder = SimpleNamespace(load_weights=Mock())
+    vlm.llm = SimpleNamespace(load_weights=Mock())
+
+    text_weights = {"model.language_model.layers.0.norm": torch.zeros(4)}
+    model_hooks.call_load_weights(vlm.load_weights, text_weights, None, allow_partial_loading=True)
+    vlm.mm_encoder.load_weights.assert_not_called()
+    vlm.llm.load_weights.assert_called_once_with(text_weights, allow_partial_loading=True)
+
+    vlm.llm.load_weights.reset_mock()
+    visual_weights = {"model.visual.blocks.0.norm1.weight": torch.zeros(4)}
+    model_hooks.call_load_weights(
+        vlm.load_weights, visual_weights, None, allow_partial_loading=True
+    )
+    vlm.mm_encoder.load_weights.assert_called_once_with(visual_weights, allow_partial_loading=True)
+    vlm.llm.load_weights.assert_called_once_with(visual_weights, allow_partial_loading=True)
+
+    vit = Glm5NextVisionModel.__new__(Glm5NextVisionModel)
+    torch.nn.Module.__init__(vit)
+    vit.spatial_merge_size = 2
+    vit.post_layernorm = torch.nn.Identity()
+    vit.merger = torch.nn.Identity()
+    vit._downsample_gemm_weight = None
+    vit.downsample = torch.nn.Conv2d(2, 4, kernel_size=2, stride=2, dtype=torch.bfloat16)
+    vit.downsample.weight.data.fill_(1.0)
+    vit.downsample.bias.data.zero_()
+    # Materializing _downsample_gemm_weight via project_merged() under inference_mode() yields a
+    # non-inference buffer that post_load_weights() refreshes in place.
+    with torch.inference_mode():
+        vit.project_merged(torch.ones(4, 2, dtype=torch.bfloat16))
+    assert vit._downsample_gemm_weight is not None
+    assert not vit._downsample_gemm_weight.is_inference()
+    ds_ptr = vit._downsample_gemm_weight.data_ptr()
+    vit.downsample.weight.data.fill_(3.0)
+    vit.post_load_weights()
+    assert vit._downsample_gemm_weight.data_ptr() == ds_ptr
+    assert torch.equal(vit._downsample_gemm_weight, torch.full((4, 8), 3.0, dtype=torch.bfloat16))
+    # Fallback also recovers if an inference tensor was somehow cached directly.
+    with torch.inference_mode():
+        vit._downsample_gemm_weight = (
+            vit.downsample.weight.permute(0, 2, 3, 1).reshape(4, -1).contiguous()
+        )
+    vit.downsample.weight.data.fill_(2.0)
+    vit.post_load_weights()
+    assert not vit._downsample_gemm_weight.is_inference()
+    assert torch.equal(vit._downsample_gemm_weight, torch.full((4, 8), 2.0, dtype=torch.bfloat16))

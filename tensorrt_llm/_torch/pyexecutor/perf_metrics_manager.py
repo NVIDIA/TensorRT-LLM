@@ -8,16 +8,161 @@ and per-request metric bookkeeping.  Extracted from PyExecutor to improve
 readability and separation of concerns.
 """
 
+import threading
+import weakref
+from collections.abc import Iterator
 from contextlib import contextmanager
 from types import SimpleNamespace
-from typing import Optional
+from typing import Optional, Union
 
 import torch
 
-from tensorrt_llm._utils import get_steady_clock_now_in_seconds
+from tensorrt_llm._utils import (
+    CUASSERT,
+    cudart,
+    env_switch,
+    get_steady_clock_now_in_seconds,
+    prefer_pinned,
+)
 from tensorrt_llm.logger import logger
 
 from .llm_request import PerfTimingInfo
+
+# GPU timestamps for the executor's timing events (the per-request perf metrics, the iteration log's device step):
+# a model opt-in (RuntimeHooks.gpu_timestamps) armed process-wide by that model's executor (arm_gpu_timestamps).
+# Kill switch TRTLLM_DISABLE_GPU_TIMESTAMPS=1. Needs the native stamp op (trtllm::globaltimer_stamp).
+_GPU_TIMESTAMPS = False
+_STAMP_OP = None
+
+
+def _native_stamp_op():
+    try:
+        return torch.ops.trtllm.globaltimer_stamp
+    except (AttributeError, RuntimeError):
+        return None
+
+
+def arm_gpu_timestamps() -> bool:
+    """Time the executor with GpuTimestamp in this process, unless killed or the native stamp op is missing."""
+    global _GPU_TIMESTAMPS, _STAMP_OP
+    if env_switch("TRTLLM_DISABLE_GPU_TIMESTAMPS") is True:
+        _GPU_TIMESTAMPS = False
+    else:
+        _STAMP_OP = _native_stamp_op()
+        # The stamp lands in pinned host memory with a non-blocking copy; without pinned memory (Confidential
+        # Compute) that copy would block the host, so keep timed events there.
+        _GPU_TIMESTAMPS = _STAMP_OP is not None and prefer_pinned()
+    logger.info(f"Executor timing: {'GPU timestamps' if _GPU_TIMESTAMPS else 'timed CUDA events'}")
+    return _GPU_TIMESTAMPS
+
+
+# Follower streams of GpuTimestamps that were collected, per device: a new GpuTimestamp takes one
+# instead of creating a stream, so the stream count stays at the high-water mark of live stamps.
+_FOLLOWER_POOL: dict = {}
+_FOLLOWER_POOL_LOCK = threading.Lock()
+
+
+def _return_follower(index: int, handle: int) -> None:
+    """Give a collected GpuTimestamp's follower stream back to the pool (no CUDA call)."""
+    with _FOLLOWER_POOL_LOCK:
+        _FOLLOWER_POOL.setdefault(index, []).append(handle)
+
+
+def timing_event() -> Union[torch.cuda.Event, "GpuTimestamp"]:
+    """A GPU timing event for the executor: a GpuTimestamp when armed, else a timed CUDA event."""
+    return timing_events(1)[0]
+
+
+def timing_events(count: int) -> tuple:
+    """``count`` GPU timing events of one kind, from a single read of the armed flag, so the endpoints of a pair
+    or triple never mix GpuTimestamp with timed CUDA events when another executor arms or disarms meanwhile."""
+    if _GPU_TIMESTAMPS:
+        return tuple(GpuTimestamp() for _ in range(count))
+    return tuple(torch.cuda.Event(enable_timing=True) for _ in range(count))
+
+
+class GpuTimestamp:
+    """The torch.cuda.Event surface the executor's timing uses (record, query, synchronize, elapsed_time), measured
+    with %globaltimer.
+
+    A timed event record waits for its stream to drain before it takes its timestamp, and while one is in flight the
+    next decode graph's launch waits behind it (a few microseconds per record at every step boundary).
+    record() instead makes this timestamp's own non-blocking follower stream wait for the recording stream (through a
+    reused fork event), then stores %globaltimer there into a device word, copies it to pinned host memory and records
+    an untimed event, all on the follower. The stamp is taken when its one-thread kernel gets an SM, right after the
+    follower passes the recording stream's position; the follower runs at the device's greatest priority to keep it
+    at that position, though it can still lag behind persistent kernels that already hold every SM. Each timestamp
+    has its own follower (taken from a per-device pool and returned when the timestamp is collected), so stamps
+    recorded at one position do not queue behind each other. Under stream capture record() records nothing and
+    leaves the timestamp unrecorded.
+    """
+
+    def __init__(self) -> None:
+        self._follower: Optional[torch.cuda.Stream] = None
+        self._stamp: Optional[torch.Tensor] = None
+        self._host: Optional[torch.Tensor] = None
+        self._done: Optional[torch.cuda.Event] = None
+        self._fork: Optional[torch.cuda.Event] = None
+        self._recorded = False
+
+    @staticmethod
+    def _new_stream(device: torch.device) -> tuple:
+        """``(stream, device index, raw handle)``: a non-blocking stream at the greatest priority (not one of
+        PyTorch's pooled streams, which can alias the timed one), from the per-device pool when one is free."""
+        index = device.index if device.index is not None else torch.cuda.current_device()
+        with _FOLLOWER_POOL_LOCK:
+            free = _FOLLOWER_POOL.get(index)
+            handle = free.pop() if free else None
+        if handle is None:
+            with torch.cuda.device(index):
+                _, greatest = CUASSERT(cudart.cudaDeviceGetStreamPriorityRange())
+                (raw,) = CUASSERT(
+                    cudart.cudaStreamCreateWithPriority(cudart.cudaStreamNonBlocking, greatest)
+                )
+                handle = int(raw)
+        stream = torch.cuda.ExternalStream(handle, device=torch.device("cuda", index))
+        return stream, index, handle
+
+    def record(self, stream: Optional[torch.cuda.Stream] = None) -> None:
+        if stream is None:
+            stream = torch.cuda.current_stream()
+        if torch.cuda.is_current_stream_capturing():
+            # A stale earlier stamp must not pair in elapsed_time.
+            self._recorded = False
+            return
+        if self._follower is None:
+            self._follower, index, handle = self._new_stream(stream.device)
+            weakref.finalize(self, _return_follower, index, handle)
+            self._fork = torch.cuda.Event()
+        follower = self._follower
+        # cudaStreamWaitEvent takes the event's state at the call, so re-recording it at the next stamp leaves the
+        # waits already queued unchanged.
+        self._fork.record(stream)
+        follower.wait_event(self._fork)
+        with torch.cuda.stream(follower):
+            if self._stamp is None:
+                self._stamp = torch.empty(1, dtype=torch.int64, device=stream.device)
+                self._host = torch.empty(1, dtype=torch.int64, pin_memory=prefer_pinned())
+                self._done = torch.cuda.Event()
+            _STAMP_OP(self._stamp)
+            self._host.copy_(self._stamp, non_blocking=True)
+            self._done.record(follower)
+        self._recorded = True
+
+    def query(self) -> bool:
+        return not self._recorded or self._done.query()
+
+    def synchronize(self) -> None:
+        if self._recorded:
+            self._done.synchronize()
+
+    def elapsed_time(self, end_event: "GpuTimestamp") -> float:
+        """Milliseconds from this stamp to ``end_event``'s, once both landed."""
+        if not (self._recorded and end_event._recorded):
+            raise RuntimeError("GpuTimestamp.elapsed_time: a timestamp was not recorded")
+        self.synchronize()
+        end_event.synchronize()
+        return (int(end_event._host[0]) - int(self._host[0])) / 1e6
 
 
 class PerfMetricsManager:
@@ -26,13 +171,24 @@ class PerfMetricsManager:
     Args:
         enabled: Whether performance metrics collection is turned on
             (mirrors ``LlmArgs.return_perf_metrics``).
+        timing_side_stream: Record the timing events on a side stream that waits
+            for the current stream (``RuntimeHooks.perf_metrics_timing_side_stream``).
     """
 
-    def __init__(self, enabled: bool):
+    _timing_stream: Optional[torch.cuda.Stream] = None
+    # Marks the current stream's position for the side stream to wait on; reused every record.
+    _fork_event: Optional[torch.cuda.Event] = None
+
+    def __init__(self, enabled: bool, timing_side_stream: bool = False):
         self.enabled = enabled
+        if enabled and timing_side_stream:
+            self._timing_stream = torch.cuda.Stream()
+            self._fork_event = torch.cuda.Event()
         self._perf_events = None
         self._perf_event_idx = 0
         self._forward_event_pool = []
+        self._encoder_events: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
+        self._encoder_gpu_times_ms: list[float] = []
 
     # ------------------------------------------------------------------
     # GPU event helpers
@@ -56,8 +212,8 @@ class PerfMetricsManager:
             return None, None, None
         if self._perf_events is None:
             self._perf_events = [
-                tuple(torch.cuda.Event(enable_timing=True) for _ in range(3)),
-                tuple(torch.cuda.Event(enable_timing=True) for _ in range(3)),
+                timing_events(3),
+                timing_events(3),
             ]
             self._perf_event_idx = 0
         events = self._perf_events[self._perf_event_idx % 2]
@@ -68,11 +224,49 @@ class PerfMetricsManager:
         """Borrow a forward-only pair when the ping-pong perf events are unavailable."""
         if self._forward_event_pool:
             return self._forward_event_pool.pop()
-        return (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
+        return timing_events(2)
 
     def release_forward_timing_events(self, start_event, end_event) -> None:
         if start_event is not None and end_event is not None:
             self._forward_event_pool.append((start_event, end_event))
+
+    @contextmanager
+    def record_encoder_forward(self) -> Iterator[None]:
+        """Time one encoder call on the current stream, including graph replay."""
+        self._collect_encoder_gpu_times()
+        start_event, end_event = self.borrow_forward_timing_events()
+        start_event.record()
+        try:
+            yield
+        finally:
+            end_event.record()
+            self._encoder_events.append((start_event, end_event))
+
+    def take_encoder_gpu_times_ms(self) -> list[float]:
+        """Drain completed encoder calls without waiting for a side stream.
+
+        Pending events stay owned here until they complete; they must not be
+        reused by a later encoder or LLM forward before their timing is read.
+        """
+        self._collect_encoder_gpu_times()
+        completed, self._encoder_gpu_times_ms = self._encoder_gpu_times_ms, []
+        return completed
+
+    def _collect_encoder_gpu_times(self) -> None:
+        # Reclaim completed events even when iteration stats are downsampled.
+        pending = []
+        for start_event, end_event in self._encoder_events:
+            try:
+                if not end_event.query():
+                    pending.append((start_event, end_event))
+                    continue
+                elapsed_ms = start_event.elapsed_time(end_event)
+            except RuntimeError as error:
+                logger.warning("Failed to compute encoder GPU elapsed time: %s", error)
+            else:
+                self._encoder_gpu_times_ms.append(float(elapsed_ms))
+                self.release_forward_timing_events(start_event, end_event)
+        self._encoder_events = pending
 
     @contextmanager
     def record_perf_events(
@@ -99,7 +293,7 @@ class PerfMetricsManager:
 
         # --- Pre-execution: record start ---
         if start_event is not None:
-            start_event.record()
+            self._record(start_event)
         if self.enabled:
             timing.start_time = get_steady_clock_now_in_seconds()
 
@@ -107,9 +301,18 @@ class PerfMetricsManager:
 
         # --- Post-execution: record end ---
         if end_event is not None:
-            end_event.record()
+            self._record(end_event)
         if self.enabled:
             timing.end_time = get_steady_clock_now_in_seconds()
+
+    def _record(self, event: torch.cuda.Event) -> None:
+        """Record ``event`` after the current stream's work, on the side stream when there is one."""
+        if self._timing_stream is None or torch.cuda.is_current_stream_capturing():
+            event.record()
+            return
+        self._fork_event.record()
+        self._timing_stream.wait_event(self._fork_event)
+        event.record(self._timing_stream)
 
     # ------------------------------------------------------------------
     # Saving / computing timing data
@@ -119,16 +322,22 @@ class PerfMetricsManager:
         """Return a CPU timestamp if metrics are enabled, else ``None``."""
         return get_steady_clock_now_in_seconds() if self.enabled else None
 
-    @staticmethod
     def try_compute_gpu_elapsed_time_ms(
+        self,
         start_event: Optional[torch.cuda.Event],
         end_event: Optional[torch.cuda.Event],
     ) -> Optional[float]:
-        """Return CUDA-event elapsed time if ready, without synchronizing."""
+        """Return CUDA-event elapsed time if ready.
+
+        Events on the current stream are not waited for. An event on the timing side stream is
+        ordered after nothing the caller synchronized with, so it is waited for.
+        """
         if start_event is None or end_event is None:
             return None
         try:
-            if not end_event.query():
+            if self._timing_stream is not None:
+                end_event.synchronize()
+            elif not end_event.query():
                 return None
             return float(start_event.elapsed_time(end_event))
         except RuntimeError as e:

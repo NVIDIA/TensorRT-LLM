@@ -31,10 +31,12 @@ NHD buffers are described to the graph as ``[B, H, S, D]`` with BSHD strides and
 never transposed into a real HND copy.
 """
 
+import contextlib
 import math
+import os
 import threading
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Dict, Optional, Tuple
+from typing import Any, ClassVar, Dict, Iterator, Optional, Tuple
 
 import cudnn
 import torch
@@ -44,7 +46,39 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.visual_gen.args import QuantAttentionConfig
 
 from ....attention.backends.interface import PredefinedAttentionMask
-from .interface import AttentionBackend, AttentionTensorLayout
+from ...cache import ForwardPlan, PagedKVTables
+from .interface import AttentionBackend, AttentionTensorLayout, as_fused_qkv, is_fused_qkv
+from .paged_rollout import forward_over_paged_rollout, validate_paged_query
+
+# cuDNN Frontend offers its opt-in FROST engines only when this variable is truthy
+# (``cudnn/engines/manifest.py: opt_in_engines_enabled``). The SM120 FP8 SDPA engine is one.
+_FROST_ENV = "CUDNN_FRONTEND_ENABLE_FROST_ENGINES"
+_FROST_TRUTHY = ("1", "true", "yes", "on")
+
+
+def _uses_frost_fp8(quant_dtype: str | None) -> bool:
+    """True for the SM120 per-tensor FP8 path, which runs on the FROST FP8 SDPA engine."""
+    return quant_dtype == "fp8" and get_sm_version() == 120
+
+
+@contextlib.contextmanager
+def _frost_engines_offered() -> Iterator[None]:
+    """Offer cuDNN Frontend's opt-in FROST engines to the graph planned inside.
+
+    The variable is read live when Frontend ranks engines, and with it set FROST engines
+    are ranked ahead of cuDNN's own for every SDPA graph, so it is scoped to the FP8 graph
+    build instead of being left set for the whole process. Frontend plans and compiles
+    inside ``graph.build()`` and keeps the result on the graph, so ``execute()`` does not
+    read it again. A value the user already set is left alone.
+    """
+    if _FROST_ENV in os.environ:
+        yield
+        return
+    os.environ[_FROST_ENV] = "1"
+    try:
+        yield
+    finally:
+        os.environ.pop(_FROST_ENV, None)
 
 
 def _ceil_div(a: int, b: int) -> int:
@@ -183,11 +217,20 @@ class _CuDNNGraphBundle:
 
 @dataclass(frozen=True)
 class _CuDNNProblemShape:
-    """Problem geometry shared by all three quantization modes.
+    """Problem geometry of one cuDNN SDPA graph, dense or paged.
 
     Every tensor's strides are part of the geometry, and of the graph cache key:
     the FP8 and unquantized modes hand cuDNN BSHD-strided views of NHD buffers,
     and the MXFP8 mode passes Q/K as views into sequence-padded buffers.
+
+    A paged K/V cache forward (``num_pages > 0``) reads K/V through a page table. Its
+    new tokens are cut into ``b`` consecutive causal blocks of ``s_q`` tokens; each
+    causal block is one cuDNN sequence with its own K/V length, which is how "full
+    within a causal block, causal across causal blocks" is expressed. ``page_strides``
+    is the stride of one K (or V) page inside the pool, so the pool's own layout, K and
+    V pages interleaved, is described to cuDNN without a copy. A paged forward has no
+    dense K/V: ``s_kv`` is 0 and ``k_strides``/``v_strides`` are empty. A dense forward
+    leaves the paged fields at their defaults.
     """
 
     b: int
@@ -201,6 +244,10 @@ class _CuDNNProblemShape:
     k_strides: Tuple[int, ...]
     v_strides: Tuple[int, ...]
     o_strides: Tuple[int, ...]
+    num_pages: int = 0  # pages in the pool view (K/V container length)
+    table_len: int = 0  # page-list length per sequence (cuDNN's per-sequence page table)
+    tokens_per_page: int = 0
+    page_strides: Tuple[int, ...] = ()
 
 
 # ============================================================================
@@ -300,8 +347,27 @@ class CuDNNAttention(AttentionBackend):
     def check_hardware_compatibility(
         cls, device: torch.device, quant_dtype: str | None = None
     ) -> None:
-        if get_sm_version() not in (100, 103) and quant_dtype is not None:
-            raise RuntimeError("cuDNN quantized attention requires NVIDIA Blackwell-class GPU.")
+        if quant_dtype is None:
+            return
+        sm = get_sm_version()
+        if sm == 120:
+            # Only per-tensor FP8 is supported on SM120, through the FROST FP8 SDPA engine.
+            # MXFP8 is not validated there.
+            if quant_dtype != "fp8":
+                raise RuntimeError(
+                    f"cuDNN quantized attention on SM120 only supports fp8, got {quant_dtype}."
+                )
+            value = os.environ.get(_FROST_ENV)
+            if value is not None and value.strip().lower() not in _FROST_TRUTHY:
+                raise RuntimeError(
+                    f"{_FROST_ENV}={value!r} disables cuDNN Frontend's FROST engines, the only "
+                    "SM120 FP8 SDPA engine. Unset it or set it to 1."
+                )
+        elif sm not in (100, 103, 107):
+            raise RuntimeError(
+                f"cuDNN quantized attention ({quant_dtype}) runs on SM100, SM103 and SM107 "
+                f"(fp8, mxfp8) and on SM120 (fp8); this GPU is SM{sm}."
+            )
 
     @classmethod
     def check_library_feature(cls, quant_dtype: str | None = None) -> None:
@@ -317,6 +383,61 @@ class CuDNNAttention(AttentionBackend):
         with cls._cache_lock:
             cls._graph_cache.clear()
             cls._scales_cache.clear()
+
+    @classmethod
+    @torch.compiler.disable
+    def _get_or_build_graph(
+        cls,
+        quant_dtype: str | None,
+        shape: _CuDNNProblemShape,
+        is_causal: bool,
+        sm_scale: float,
+        out_dtype: torch.dtype,
+        with_lse: bool,
+        device: torch.device,
+    ) -> _CuDNNGraphBundle:
+        device_index = device.index if device.index is not None else torch.cuda.current_device()
+        key = (device_index, quant_dtype, shape, is_causal, sm_scale, out_dtype, with_lse)
+        with cls._cache_lock:
+            bundle = cls._graph_cache.get(key)
+            if bundle is None:
+                cls.check_hardware_compatibility(device, quant_dtype)
+                logger.debug(
+                    f"[CuDNNAttention] building graph on cuda:{device_index}: "
+                    f"quant_dtype={quant_dtype or ''} {shape} causal={is_causal}"
+                )
+                frost = (
+                    _frost_engines_offered()
+                    if _uses_frost_fp8(quant_dtype)
+                    else contextlib.nullcontext()
+                )
+                with torch.cuda.device(device_index), frost:
+                    if shape.num_pages > 0:
+                        bundle = cls._build_paged_graph(shape, sm_scale, out_dtype)
+                    else:
+                        bundle = cls._build_graph(
+                            quant_dtype, shape, is_causal, sm_scale, out_dtype, with_lse
+                        )
+                cls._graph_cache[key] = bundle
+            return bundle
+
+    @classmethod
+    @torch.compiler.disable
+    def _execute_graph(
+        cls,
+        bundle: _CuDNNGraphBundle,
+        tensor_map: Dict[Any, torch.Tensor],
+        device: torch.device,
+    ) -> None:
+        with torch.cuda.device(device):
+            handle = cls._get_handle(device)
+            cudnn.set_stream(handle=handle, stream=torch.cuda.current_stream(device).cuda_stream)
+            workspace = torch.empty(bundle.workspace_size, dtype=torch.uint8, device=device)
+            bundle.graph.execute(tensor_map, workspace, handle=handle)
+
+    # ------------------------------------------------------------------
+    # Full attention (regular diffusion transformer)
+    # ------------------------------------------------------------------
 
     @staticmethod
     def _build_graph(
@@ -443,8 +564,12 @@ class CuDNNAttention(AttentionBackend):
             ).set_data_type(f32)
             outputs["stats"] = stats_t
         # The quantized nodes emit amax(S) / amax(O) for calibration; inference binds
-        # scratch buffers for them.
+        # scratch buffers for them. The SM120 FROST FP8 engine does not produce
+        # amax(S) and the frontend rejects graphs that request it, so leave it
+        # undeclared there.
         for name, tensor in (("amax_s", amax_s_t), ("amax_o", amax_o_t)):
+            if name == "amax_s" and _uses_frost_fp8(quant_dtype):
+                continue
             if tensor is not None:
                 tensor.set_output(True).set_dim([1, 1, 1, 1]).set_stride(
                     [1, 1, 1, 1]
@@ -456,48 +581,140 @@ class CuDNNAttention(AttentionBackend):
             graph=graph, workspace_size=graph.get_workspace_size(), inputs=inputs, outputs=outputs
         )
 
-    @classmethod
-    @torch.compiler.disable
-    def _get_or_build_graph(
-        cls,
-        quant_dtype: str | None,
-        shape: _CuDNNProblemShape,
-        is_causal: bool,
-        sm_scale: float,
-        out_dtype: torch.dtype,
-        with_lse: bool,
-        device: torch.device,
-    ) -> _CuDNNGraphBundle:
-        device_index = device.index if device.index is not None else torch.cuda.current_device()
-        key = (device_index, quant_dtype, shape, is_causal, sm_scale, out_dtype, with_lse)
-        with cls._cache_lock:
-            bundle = cls._graph_cache.get(key)
-            if bundle is None:
-                cls.check_hardware_compatibility(device, quant_dtype)
-                logger.debug(
-                    f"[CuDNNAttention] building graph on cuda:{device_index}: "
-                    f"quant_dtype={quant_dtype or ''} {shape} causal={is_causal}"
-                )
-                with torch.cuda.device(device_index):
-                    bundle = cls._build_graph(
-                        quant_dtype, shape, is_causal, sm_scale, out_dtype, with_lse
-                    )
-                cls._graph_cache[key] = bundle
-            return bundle
+    # ------------------------------------------------------------------
+    # Paged K/V cache (causal video rollout)
+    # ------------------------------------------------------------------
 
-    @classmethod
-    @torch.compiler.disable
-    def _execute_graph(
-        cls,
-        bundle: _CuDNNGraphBundle,
-        tensor_map: Dict[Any, torch.Tensor],
-        device: torch.device,
-    ) -> None:
-        with torch.cuda.device(device):
-            handle = cls._get_handle(device)
-            cudnn.set_stream(handle=handle, stream=torch.cuda.current_stream(device).cuda_stream)
-            workspace = torch.empty(bundle.workspace_size, dtype=torch.uint8, device=device)
-            bundle.graph.execute(tensor_map, workspace, handle=handle)
+    @staticmethod
+    def _build_paged_graph(
+        shape: _CuDNNProblemShape, sm_scale: float, io_dtype: torch.dtype
+    ) -> _CuDNNGraphBundle:
+        s = shape
+        io_dtype = _torch_to_cudnn_dtype(io_dtype)
+        f32, i32 = cudnn.data_type.FLOAT, cudnn.data_type.INT32
+        graph = cudnn.pygraph(
+            io_data_type=io_dtype,
+            intermediate_data_type=f32,
+            compute_data_type=f32,
+            name="visual_gen_sdpa_paged",
+        )
+        # cuDNN graph tensors are [batch, heads, seq, dim]; the batch axis here is the
+        # causal block axis, one cuDNN sequence per block.
+        q_dims = [s.b, s.h_q, s.s_q, s.d_qk]
+        kv_container_dims = [s.num_pages, s.h_kv, s.tokens_per_page, s.d_qk]
+        # One K/V length per sequence: no axis on input tensors' head, seq, or dim modes.
+        length_dims = [s.b, 1, 1, 1]
+        # One page id per (sequence, page): the same table for every K/V head.
+        table_dims = [s.b, 1, s.table_len, 1]
+
+        q_t = graph.tensor(name="q", dim=q_dims, stride=list(s.q_strides), data_type=io_dtype)
+        k_t = graph.tensor(
+            name="k", dim=kv_container_dims, stride=list(s.page_strides), data_type=io_dtype
+        )
+        v_t = graph.tensor(
+            name="v", dim=kv_container_dims, stride=list(s.page_strides), data_type=io_dtype
+        )
+        page_table_t = graph.tensor(
+            name="page_table",
+            dim=table_dims,
+            stride=_row_major_stride(*table_dims),
+            data_type=i32,
+        )
+        length_q_t = graph.tensor(
+            name="seq_len_q", dim=length_dims, stride=_row_major_stride(*length_dims), data_type=i32
+        )
+        length_kv_t = graph.tensor(
+            name="seq_len_kv",
+            dim=length_dims,
+            stride=_row_major_stride(*length_dims),
+            data_type=i32,
+        )
+        # cuDNN accepts a page table only together with the padding mask and
+        # explicit lengths; the K/V length is what bounds the read of the table.
+        o_t, _ = graph.sdpa(
+            q=q_t,
+            k=k_t,
+            v=v_t,
+            is_inference=True,
+            attn_scale=sm_scale,
+            use_padding_mask=True,
+            seq_len_q=length_q_t,
+            seq_len_kv=length_kv_t,
+            paged_attention_k_table=page_table_t,
+            paged_attention_v_table=page_table_t,
+            paged_attention_max_seq_len_kv=s.table_len * s.tokens_per_page,
+        )
+        o_t.set_output(True).set_dim(q_dims).set_stride(list(s.o_strides)).set_data_type(io_dtype)
+        graph.build([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+        inputs = {
+            "q": q_t,
+            "k": k_t,
+            "v": v_t,
+            "page_table": page_table_t,
+            "seq_len_q": length_q_t,
+            "seq_len_kv": length_kv_t,
+        }
+        return _CuDNNGraphBundle(
+            graph=graph,
+            workspace_size=graph.get_workspace_size(),
+            inputs=inputs,
+            outputs={"o": o_t},
+        )
+
+    def forward_paged_kv(
+        self, q: torch.Tensor, kv_pool: torch.Tensor, tables: PagedKVTables
+    ) -> torch.Tensor:
+        """Each of the ``B`` query sequences is one cuDNN sequence with its own K/V length
+        and page list. See ``AttentionBackend.forward_paged_kv``."""
+        if self.quant_dtype is not None:
+            raise NotImplementedError("cuDNN paged K/V attention runs unquantized only.")
+        validate_paged_query(self, q, kv_pool)
+        if q.stride(3) != 1:
+            raise ValueError("q must be contiguous along head_dim.")
+        if q.dtype != kv_pool.dtype:
+            raise TypeError(f"q is {q.dtype} but the K/V pool holds {kv_pool.dtype}")
+        num_seqs, seq_len, num_heads, head_dim = q.shape
+        num_pages, _, h_kv, tokens_per_page, _ = kv_pool.shape
+        page_table = tables.page_table
+        shape = _CuDNNProblemShape(
+            b=num_seqs,
+            h_q=num_heads,
+            h_kv=h_kv,
+            s_q=seq_len,
+            s_kv=0,
+            d_qk=head_dim,
+            d_v=head_dim,
+            q_strides=(q.stride(0), q.stride(2), q.stride(1), q.stride(3)),
+            k_strides=(),
+            v_strides=(),
+            # The output is a contiguous [B, S, H, D] buffer, described as [B, H, S, D].
+            o_strides=(seq_len * num_heads * head_dim, head_dim, num_heads * head_dim, 1),
+            num_pages=num_pages,
+            table_len=page_table.shape[1],
+            tokens_per_page=tokens_per_page,
+            page_strides=tuple(kv_pool[:, 0].stride()),
+        )
+        bundle = self._get_or_build_graph(
+            None,
+            shape,
+            is_causal=False,
+            sm_scale=self.scale,
+            out_dtype=kv_pool.dtype,
+            with_lse=False,
+            device=q.device,
+        )
+        out = torch.empty(num_seqs, seq_len, num_heads, head_dim, dtype=q.dtype, device=q.device)
+        tensor_map = {
+            bundle.inputs["q"]: q,
+            bundle.inputs["k"]: kv_pool[:, 0],
+            bundle.inputs["v"]: kv_pool[:, 1],
+            bundle.inputs["page_table"]: page_table,
+            bundle.inputs["seq_len_q"]: tables.seq_lens_q,
+            bundle.inputs["seq_len_kv"]: tables.seq_lens_kv,
+            bundle.outputs["o"]: out,
+        }
+        self._execute_graph(bundle, tensor_map, q.device)
+        return out
 
     # ------------------------------------------------------------------
     # Forward
@@ -527,45 +744,6 @@ class CuDNNAttention(AttentionBackend):
                     # Unquantized and MXFP8 attention don't need device-side constants.
                     pass
             return scales
-
-    @staticmethod
-    @torch.compiler.disable
-    def _is_fused_qkv(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> bool:
-        """Whether Q, K, and V are gap-free slices from one fused-QKV buffer.
-
-        At TRTLLM/VisualGen, Attention.get_qkv() at QKVMode.FUSE_QKV produces this type of buffer,
-        where one qkv_proj output is split along the last dim.
-        """
-        if q.dim() != 4 or k.shape != v.shape or q.shape[3] != k.shape[3]:
-            return False
-        if q.dtype != k.dtype or q.dtype != v.dtype:
-            return False
-        storage_ptr = q.untyped_storage().data_ptr()
-        if any(x.untyped_storage().data_ptr() != storage_ptr for x in (k, v)):
-            return False
-
-        b, s, h_q, d = q.shape
-        h_kv = k.shape[2]
-        q_dim, kv_dim = h_q * d, h_kv * d
-        total = q_dim + 2 * kv_dim
-
-        # Heads packed within each slice, and one shared row pitch across all three.
-        for x, h in ((q, h_q), (k, h_kv), (v, h_kv)):
-            if x.shape[:3] != (b, s, h):
-                return False
-            if x.stride() != (s * total, total, d, 1):
-                return False
-
-        base = q.storage_offset()
-        return k.storage_offset() == base + q_dim and v.storage_offset() == base + q_dim + kv_dim
-
-    @staticmethod
-    @torch.compiler.disable
-    def _as_fused_qkv(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-        """Zero-copy [B, S, q_dim + 2 * kv_dim] view of the parent QKV buffer."""
-        b, s, h_q, d = q.shape
-        total = (h_q + 2 * k.shape[2]) * d
-        return torch.as_strided(q, (b, s, total), (s * total, total, 1), q.storage_offset())
 
     def _validate_inputs(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> None:
         for name, tensor in (("q", q), ("k", k), ("v", v)):
@@ -630,10 +808,10 @@ class CuDNNAttention(AttentionBackend):
                 v=v.contiguous().transpose(1, 2),
             )
         elif self.quant_dtype == "fp8":
-            if d_qk == d_v and self._is_fused_qkv(q, k, v):
+            if d_qk == d_v and is_fused_qkv(q, k, v):
                 # One amax+cast over the packed buffer for fused-QKV, mirroring TransformerEngine's
                 # handling of same-layout buffers.
-                qkv_q, descale = _quantize_fp8(self._as_fused_qkv(q, k, v))
+                qkv_q, descale = _quantize_fp8(as_fused_qkv(q, k, v))
                 q_q, k_q, v_q = (
                     t.unflatten(-1, (h, d_qk))
                     for t, h in zip(
@@ -708,8 +886,9 @@ class CuDNNAttention(AttentionBackend):
 
         self._execute_graph(bundle, tensor_map, device)
 
-        # Stats is packed [B, H, S, 1]; other backends expose LSE as [B, S, H].
-        lse = None if stats is None else stats.squeeze(-1).transpose(1, 2).contiguous()
+        # Stats is packed [B, H, S, 1]; LSE is [B, H, S] like the other backends, which is the
+        # layout Attention2D and Ring merge.
+        lse = None if stats is None else stats.squeeze(-1)
         return output, lse
 
     def forward(
@@ -720,6 +899,7 @@ class CuDNNAttention(AttentionBackend):
         *,
         attention_mask: PredefinedAttentionMask = PredefinedAttentionMask.FULL,
         key_padding_mask: Optional[torch.Tensor] = None,
+        kv: Optional[ForwardPlan] = None,
         **kwargs,
     ) -> torch.Tensor:
         """Run attention.
@@ -730,10 +910,21 @@ class CuDNNAttention(AttentionBackend):
             v: Value tensor ``[B, S_kv, H_kv, D_v]``.
             attention_mask: ``CAUSAL`` or ``FULL``.
             key_padding_mask: Not supported by this backend.
+            kv: A ``ForwardPlan`` from a ``PagedRolloutKVCache``. When given,
+                ``k``/``v`` are the new tokens only: they are written at
+                ``staging_offset`` and attention runs over everything cached before them
+                plus themselves, full within a causal block and causal across causal
+                blocks. The first ``kv.num_tokens`` rows are real; rows past them are
+                padding added so the sequence splits evenly across ranks, neither written
+                to the cache nor attended, and their output rows are zero.
 
         Returns:
             Output tensor ``[B, S_q, H, D_v]``.
         """
+        if kv is not None:
+            if key_padding_mask is not None:
+                raise NotImplementedError("K/V cache attention is full attention over the cache.")
+            return forward_over_paged_rollout(self, self.layer_idx, q, k, v, kv, attention_mask)
         output, _ = self._run(
             q, k, v, is_causal=self._resolve_mask(attention_mask, key_padding_mask), with_lse=False
         )
@@ -752,8 +943,10 @@ class CuDNNAttention(AttentionBackend):
 
         Returns:
             output: ``[B, S_q, H, D_v]``
-            lse: ``[B, S_q, H]`` float32
+            lse: ``[B, H, S_q]`` float32
         """
+        if kwargs.get("kv") is not None:
+            raise NotImplementedError("forward_with_lse does not support a K/V cache.")
         output, lse = self._run(
             q, k, v, is_causal=self._resolve_mask(attention_mask, key_padding_mask), with_lse=True
         )
@@ -777,6 +970,9 @@ class CuDNNAttention(AttentionBackend):
     @classmethod
     def support_fused_qkv(cls) -> bool:
         return False
+
+    def support_kv_cache(self) -> bool:
+        return self.quant_dtype is None
 
     @property
     def preferred_layout(self) -> AttentionTensorLayout:

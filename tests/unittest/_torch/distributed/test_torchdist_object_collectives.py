@@ -21,16 +21,16 @@ round, ``tp_gather`` unpickles only on the destination rank, and the size /
 CPU-tensor staging uses persistent pinned buffers guarded by one lock.  These
 tests pin the contract: results identical to a plain pickle round trip, the
 NCCL call sequence identical for non-empty payloads on every rank, the staging
-touched only under the lock.
+touched only under the lock, and ``allgather_ints`` riding exactly the
+CPU-tensor transport.
 
 Multi-process, no Ray: run inside a container with >= 2 GPUs as
 
     TLLM_DISABLE_MPI=1 torchrun --nproc_per_node=2 -m pytest \\
         tests/unittest/_torch/distributed/test_torchdist_object_collectives.py -q
 
-The tests skip when not launched that way. No CI list launches this module under ``torchrun``
-(the ``unittest/_torch/distributed`` entry only runs it in the CPU stage, where it skips), so
-it is a local and QA test until a multi-GPU stage launches it.
+The subgroup-root regression spawns its own four ranks under plain pytest in
+the four-GPU H100 pre-merge stage. The other tests require the torchrun launch above.
 """
 
 import datetime
@@ -42,6 +42,7 @@ from unittest import mock
 import pytest
 import torch
 import torch.distributed as dist
+import torch.multiprocessing as mp
 
 WORLD_SIZE = int(os.environ.get("WORLD_SIZE", "1"))
 _LAUNCHED = (
@@ -50,14 +51,11 @@ _LAUNCHED = (
     and torch.cuda.device_count() >= WORLD_SIZE
 )
 
-pytestmark = pytest.mark.skipif(
-    not _LAUNCHED,
-    reason="needs TLLM_DISABLE_MPI=1 torchrun --nproc_per_node>=2 on a multi-GPU node",
-)
-
 
 @pytest.fixture(scope="module")
 def world():
+    if not _LAUNCHED:
+        pytest.skip("needs TLLM_DISABLE_MPI=1 torchrun --nproc_per_node>=2 on a multi-GPU node")
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     torch.cuda.set_device(local_rank)
     dist.init_process_group("nccl", timeout=datetime.timedelta(seconds=180))
@@ -66,8 +64,8 @@ def world():
     dist.destroy_process_group()
 
 
-def _build_torchdist(world):
-    """Construct a real TorchDist under torchrun (no Ray).
+def _build_torchdist(world, pp_size=1):
+    """Construct a real TorchDist from the default process group (no Ray).
 
     Only the Ray-specific node discovery and the C++ process-group registration
     are stubbed; ``_init_cuda_object_groups`` (group creation, WORLD consensus,
@@ -77,7 +75,9 @@ def _build_torchdist(world):
     from tensorrt_llm.mapping import Mapping
 
     rank, world_size, _ = world
-    mapping = Mapping(world_size=world_size, tp_size=world_size, rank=rank)
+    mapping = Mapping(
+        world_size=world_size, tp_size=world_size // pp_size, pp_size=pp_size, rank=rank
+    )
 
     def fake_setup_local_comm(self):
         self.local_comm = dist.group.WORLD
@@ -92,6 +92,46 @@ def _build_torchdist(world):
 @pytest.fixture(scope="module")
 def td(world):
     return _build_torchdist(world)
+
+
+def _check_nccl_subgroup_roots(rank, rendezvous):
+    torch.cuda.set_device(rank)
+    dist.init_process_group(
+        "nccl",
+        rank=rank,
+        world_size=4,
+        init_method=rendezvous,
+        timeout=datetime.timedelta(seconds=180),
+    )
+    try:
+        comm = _build_torchdist((rank, 4, rank), pp_size=2)
+        # TP rows are [0, 1], [2, 3]; PP columns are [0, 2], [1, 3].
+        # In both dimensions the second subgroup excludes global rank zero.
+        tp_ranks = ((0, 1), (2, 3))[rank // 2]
+        pp_ranks = ((0, 2), (1, 3))[rank % 2]
+        for dim, members, broadcast, gather in (
+            ("tp", tp_ranks, comm.tp_broadcast, comm.tp_gather),
+            ("pp", pp_ranks, comm.pp_broadcast, comm.pp_gather),
+        ):
+            pg = comm._cuda_obj_pg(dim)
+            assert pg is not None and dist.get_backend(pg) == "nccl"
+            payload = {"rank": rank}
+            received = broadcast(payload, root=1)
+            gathered = gather(payload, dst=1)
+            assert received == {"rank": members[1]}
+            assert gathered == ([{"rank": r} for r in members] if rank == members[1] else None)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.gpu4
+@pytest.mark.skipif(
+    WORLD_SIZE > 1 or torch.cuda.device_count() < 4, reason="needs plain pytest on four GPUs"
+)
+def test_nccl_subgroup_broadcast_and_gather_use_local_roots(tmp_path, monkeypatch):
+    monkeypatch.setenv("TLLM_DISABLE_MPI", "1")
+    monkeypatch.setenv("TLLM_CUDA_OBJECT_COLLECTIVES", "1")
+    mp.spawn(_check_nccl_subgroup_roots, args=((tmp_path / "nccl").as_uri(),), nprocs=4)
 
 
 def _pinning_expected():
@@ -180,6 +220,27 @@ def test_tp_gather_only_destination_unpickles(td, world):
     else:
         assert out is None
         assert loads.call_count == 0
+
+
+def test_allgather_ints_matches_object_reference(td, world):
+    rank, world_size, _ = world
+
+    def vector(r):
+        # RankState-shaped: 13 ints incl. zero, negative and > 2**32 values.
+        return [r, 5 + r, 0, -3 * r, 2**40 + r] + [r * 10 + i for i in range(8)]
+
+    out = td.allgather_ints(vector(rank))
+    assert out == td.tp_allgather(vector(rank))  # object path reference
+    assert out == [vector(r) for r in range(world_size)]
+    assert all(type(x) is int for row in out for x in row)
+    assert all(type(row) is list for row in out)
+
+
+def test_allgather_ints_rides_one_int64_tensor_allgather(td, world):
+    rank, world_size, _ = world
+    values = [rank + i for i in range(13)]
+    _, seq_ints = _record_nccl(lambda: td.allgather_ints(values))
+    assert seq_ints == [("all_gather_into_tensor", (world_size, 13), torch.int64)]
 
 
 # The lock is asserted structurally: a spy on the staging accessor records
@@ -274,6 +335,31 @@ def test_broadcast_or_none_is_one_round_for_nothing_two_for_payload(td, world):
         # Without the flag None is an ordinary object (pickle never yields 0 bytes).
         assert td.broadcast(None, root=0) is None
         assert len(shapes) == 2, shapes
+
+
+def test_broadcast_or_none_with_header_rides_in_the_size_word(td, world):
+    """The header (rank 0's clock in the request fetch) costs no extra round: one collective for nothing, two for a
+    payload, as without it; the single-word size exchange is left as it was."""
+    rank, _, _ = world
+    shapes = []
+    orig_bc = dist.broadcast
+
+    def rec_bc(tensor, *args, **kwargs):
+        shapes.append(tuple(tensor.shape))
+        return orig_bc(tensor, *args, **kwargs)
+
+    header = [123_456_789, -1] if rank == 0 else [0, -1]
+    with mock.patch.object(dist, "broadcast", rec_bc):
+        assert td.broadcast_or_none_with_header(None, header, root=0) == ([123_456_789, -1], None)
+        assert shapes == [(3,)], shapes
+        shapes.clear()
+        obj = {"payload": list(range(50))}
+        got = td.broadcast_or_none_with_header(obj if rank == 0 else None, header, root=0)
+        assert got == ([123_456_789, -1], obj)
+        assert len(shapes) == 2 and shapes[0] == (3,), shapes
+        shapes.clear()
+        assert td.broadcast_or_none(None, root=0) is None
+        assert shapes == [(1,)], shapes
 
 
 def test_broadcast_root_stages_asynchronously_through_fenced_pinned_buffers(td, world):
