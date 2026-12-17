@@ -308,6 +308,21 @@ _NO_EXTRA_INPUTS = ExtraInputsCollector()
 
 
 @dataclass(frozen=True, slots=True)
+class DraftChunkRows:
+    """The step-0 draft input's prompt-embedding rows in one context chunk.
+
+    The draft row at position p reads the prompt token at p + 1.
+    """
+
+    # Draft input rows the target also reads, and their indices into the
+    # target's uploaded rows.
+    shared: tuple[torch.Tensor, torch.Tensor] | None
+    # The chunk's tail position, which the target does not read: its draft
+    # input row, and the snapshot with the row it reads.
+    tail: tuple[int, tuple[PromptEmbeds, int]] | None
+
+
+@dataclass(frozen=True, slots=True)
 class HostLists:
     """Per-sequence and per-request lists of one full prepare pass.
 
@@ -335,15 +350,8 @@ class HostLists:
     # snapshot with its [lo, hi) row range.
     prompt_embeds_dst_rows: list[torch.Tensor] = field(default_factory=list)
     prompt_embeds_src_rows: list[tuple[PromptEmbeds, int, int]] = field(default_factory=list)
-    # The step-0 draft input's rows; its row at position p reads the prompt
-    # token at p + 1. Rows the target also reads: draft input rows, and their
-    # indices into the uploaded rows.
-    prompt_embeds_draft_shared_dst_rows: list[torch.Tensor] = field(default_factory=list)
-    prompt_embeds_draft_shared_src_indices: list[torch.Tensor] = field(default_factory=list)
-    # Rows the target does not read (each chunk's tail position): draft input
-    # rows, and the snapshot rows.
-    prompt_embeds_draft_tail_dst_rows: list[int] = field(default_factory=list)
-    prompt_embeds_draft_tail_src_rows: list[tuple[PromptEmbeds, int]] = field(default_factory=list)
+    # Per context chunk with step-0 draft rows.
+    prompt_embeds_draft_chunks: list[DraftChunkRows] = field(default_factory=list)
     # (start_idx, end_idx, (3,1,L) mrope_pos_ids) per multimodal request
     mrope_position_ids: list[tuple[int, int, torch.Tensor]] = field(default_factory=list)
     mrope_delta_write_seq_slots: list[int] = field(default_factory=list)
@@ -368,7 +376,10 @@ class HostLists:
 
     def has_prompt_embeds_rows(self) -> bool:
         """Whether this pass overlays prompt-embedding rows on the target or draft input."""
-        return bool(self.prompt_embeds_src_rows or self.prompt_embeds_draft_tail_src_rows)
+        # A chunk's shared draft rows are target rows, so only a tail row adds one.
+        return bool(self.prompt_embeds_src_rows) or any(
+            chunk.tail is not None for chunk in self.prompt_embeds_draft_chunks
+        )
 
 
 @dataclass(slots=True)
@@ -1869,16 +1880,26 @@ class DecoderInputPreparer:
         # The draft rows are this chunk's rows without the one at ``begin``,
         # plus the tail row: [draft_lo, hi) is shipped for the target already.
         draft_lo, draft_hi = prompt_embeds.chunk_rows(begin + 1, begin + num_tokens + 1)
-        if hi > draft_lo:
-            lists.prompt_embeds_draft_shared_dst_rows.append(
-                prompt_embeds.positions[draft_lo:hi] + (offset - 1)
+        shared = hi > draft_lo
+        tail = draft_hi > hi
+        if shared or tail:
+            lists.prompt_embeds_draft_chunks.append(
+                DraftChunkRows(
+                    shared=(
+                        (
+                            prompt_embeds.positions[draft_lo:hi] + (offset - 1),
+                            torch.arange(
+                                first_target_row + draft_lo - lo, first_target_row + hi - lo
+                            ),
+                        )
+                        if shared
+                        else None
+                    ),
+                    tail=(context_start_idx + num_tokens - 1, (prompt_embeds, hi))
+                    if tail
+                    else None,
+                )
             )
-            lists.prompt_embeds_draft_shared_src_indices.append(
-                torch.arange(first_target_row + draft_lo - lo, first_target_row + hi - lo)
-            )
-        if draft_hi > hi:
-            lists.prompt_embeds_draft_tail_dst_rows.append(context_start_idx + num_tokens - 1)
-            lists.prompt_embeds_draft_tail_src_rows.append((prompt_embeds, hi))
 
     def _pack_context_multimodal(
         self,
@@ -3651,29 +3672,35 @@ class DecoderInputPreparer:
         """
         lists = host.lists
         src_rows = lists.prompt_embeds_src_rows
-        tail_rows = lists.prompt_embeds_draft_tail_src_rows
         num_target = host.prompt_embeds_num_rows
+        # Draft input rows the target also reads, then every chunk's tail row;
+        # tail rows are uploaded after the target's rows, in chunk order.
+        draft_dst: list[torch.Tensor] = []
+        draft_src: list[torch.Tensor] = []
+        tail_dst: list[int] = []
+        tail_rows: list[tuple[PromptEmbeds, int]] = []
+        for chunk in lists.prompt_embeds_draft_chunks:
+            if chunk.shared is not None:
+                draft_dst.append(chunk.shared[0])
+                draft_src.append(chunk.shared[1])
+            if chunk.tail is not None:
+                tail_dst.append(chunk.tail[0])
+                tail_rows.append(chunk.tail[1])
         num_rows = num_target + len(tail_rows)
+        draft_dst.append(torch.tensor(tail_dst, dtype=torch.long))
+        draft_src.append(torch.arange(num_target, num_rows))
         hidden_size = (src_rows[0][0] if src_rows else tail_rows[0][0]).hidden_size
         # ModelConfig.torch_dtype's fallback when the checkpoint names no dtype.
         dtype = self._config.dtype or torch.bfloat16
         pin = prefer_pinned()
         # One upload of every index: target input rows, draft input rows, then
         # the shipped rows each draft input row reads.
-        index_parts = [
-            *lists.prompt_embeds_dst_rows,
-            *lists.prompt_embeds_draft_shared_dst_rows,
-            torch.tensor(lists.prompt_embeds_draft_tail_dst_rows, dtype=torch.long),
-            *lists.prompt_embeds_draft_shared_src_indices,
-            torch.arange(num_target, num_rows),
-        ]
-        num_draft = (num_rows - num_target) + sum(
-            len(rows) for rows in lists.prompt_embeds_draft_shared_src_indices
-        )
+        index_parts = [*lists.prompt_embeds_dst_rows, *draft_dst, *draft_src]
+        num_draft = sum(len(rows) for rows in draft_src)
         index_host = torch.empty((num_target + 2 * num_draft,), dtype=torch.long, pin_memory=pin)
         torch.cat(index_parts, out=index_host)
         index_cuda = torch.empty_like(index_host, device="cuda")
-        device_copy.copy(CopySite.PROMPT_EMBEDS_DST_ROWS, index_cuda, index_host)
+        device_copy.copy(CopySite.PROMPT_EMBEDS_INDICES, index_cuda, index_host)
         tp_size, tp_rank = self.mapping.tp_size, self.mapping.tp_rank
         if tp_rank == 0:
             rows_host = torch.empty((num_rows, hidden_size), dtype=dtype, pin_memory=pin)
@@ -3695,8 +3722,8 @@ class DecoderInputPreparer:
         overlay = (index_cuda[:num_target], rows_cuda[:num_target]) if num_target else None
         if not num_draft:
             return overlay, None
-        draft_dst, draft_src = index_cuda[num_target:].split(num_draft)
-        return overlay, (draft_dst, rows_cuda.index_select(0, draft_src))
+        draft_dst_cuda, draft_src_cuda = index_cuda[num_target:].split(num_draft)
+        return overlay, (draft_dst_cuda, rows_cuda.index_select(0, draft_src_cuda))
 
     def _record_iter_states(self, host: HostInputs, scheduled_requests: ScheduledRequests) -> None:
         num_generation_tokens = (

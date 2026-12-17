@@ -1310,6 +1310,31 @@ def test_generation_first_rejects_generation_logits(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("logprobs", [None, 0, 1])
+@pytest.mark.parametrize("one_engine", [True, False])
+def test_generation_first_logprobs_refused_with_one_model_drafting(
+        logprobs: int | None, one_engine: bool) -> None:
+    # A generation_first request never receives the first token's score, so
+    # with one-model drafting asking for logprobs (0 included) is refused.
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    mode = SimpleNamespace(use_one_engine=lambda: one_engine)
+    worker = SimpleNamespace(llm_args=SimpleNamespace(
+        speculative_config=SimpleNamespace(spec_dec_mode=mode)))
+    request = GenerationRequest(
+        [1, 2, 3],
+        SamplingParams(max_tokens=2, logprobs=logprobs),
+        disaggregated_params=DisaggregatedParams(
+            request_type="generation_only",
+            schedule_style=base_worker.DisaggScheduleStyle.GENERATION_FIRST))
+    if logprobs is not None and one_engine:
+        with pytest.raises(RequestError, match="generation_first"):
+            BaseWorker._check_generation_first_logprobs(worker, request)
+    else:
+        BaseWorker._check_generation_first_logprobs(worker, request)
+
+
+@pytest.mark.cpu_only
 def test_generation_only_request_keeps_only_prompt_embeds_identity() -> None:
     # A generation_first generation-only request carries the rows; the worker
     # enqueues only their identity.

@@ -117,7 +117,7 @@ class CopySite(CopySiteEnum):
     INPUT_POSITION_IDS = ("inputs.position_ids", Direction.H2D)
     # Decoder inputs: a context pass's prompt-embedding rows, and in one upload the target and
     # step-0 draft input rows they overwrite and the uploaded rows each draft input row reads.
-    PROMPT_EMBEDS_DST_ROWS = ("inputs.prompt_embeds_dst_rows", Direction.H2D)
+    PROMPT_EMBEDS_INDICES = ("inputs.prompt_embeds_indices", Direction.H2D)
     PROMPT_EMBEDS_ROWS = ("inputs.prompt_embeds_rows", Direction.H2D)
     # TrtllmAttentionMetadata.
     ATTN_KV_LENS = ("attn.kv_lens", Direction.H2D)

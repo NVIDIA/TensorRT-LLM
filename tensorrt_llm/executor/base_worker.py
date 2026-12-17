@@ -70,6 +70,7 @@ from .utils import (ErrorResponse, PackedResponses, PostprocWorkerConfig,
 if TYPE_CHECKING:
     from .._torch.disaggregation.kv_cache_transceiver import KvCacheTransceiver
     from .._torch.pyexecutor.checkpoint import NativeCheckpoint
+    from .._torch.pyexecutor.py_executor import PyExecutor
     from ..disaggregated_params import DisaggregatedParams
 
 __all__ = [
@@ -100,8 +101,8 @@ def _init_hf_modules():
 _init_hf_modules()
 
 
-def _speculative_prompt_embeds_unsupported_reason(llm_args: BaseLlmArgs,
-                                                  engine: Any) -> Optional[str]:
+def _speculative_prompt_embeds_unsupported_reason(
+        llm_args: BaseLlmArgs, engine: "PyExecutor") -> Optional[str]:
     """Why this engine's speculative decoding cannot take prompt_embeds, or None.
 
     Only one-model MTP-Eagle whose MTP layer declares ``takes_prompt_embeds_rows``

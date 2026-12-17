@@ -41,6 +41,7 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import (
     _NO_EXTRA_INPUTS,
     DecoderInputBuffers,
     DecoderInputPreparer,
+    DraftChunkRows,
     HostInputs,
     HostLists,
     _get_context_prompt_lookahead_token,
@@ -399,7 +400,9 @@ def test_breakable_prefill_replays_multimodal_or_mrope_delta_batches_only_with_s
         lists=HostLists(
             multimodal_params_list=multimodal_params,
             mrope_delta_read_seq_slots=delta_read_slots,
-            prompt_embeds_draft_tail_src_rows=[(object(), 0)] if draft_rows else [],
+            prompt_embeds_draft_chunks=(
+                [DraftChunkRows(None, (0, (object(), 0)))] if draft_rows else []
+            ),
         ),
     )
     attn_metadata = SimpleNamespace(padded_num_tokens=None)

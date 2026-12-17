@@ -343,6 +343,8 @@ def test_mtp_drafter_reads_prompt_embeds(monkeypatch: pytest.MonkeyPatch) -> Non
     # The worker runs in this process, so the capture below sees its forwards.
     monkeypatch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
     captured: List[torch.Tensor] = []
+    # Context requests in each captured pass.
+    num_contexts: List[int] = []
     forward = Qwen3NextMTP.forward
 
     def capture_step0_fc_input(self, *args, **kwargs) -> torch.Tensor:
@@ -350,6 +352,7 @@ def test_mtp_drafter_reads_prompt_embeds(monkeypatch: pytest.MonkeyPatch) -> Non
         if attn_metadata.num_contexts == 0:
             return forward(self, *args, **kwargs)
         num_ctx_tokens = attn_metadata.num_ctx_tokens
+        num_contexts.append(attn_metadata.num_contexts)
         handle = self.fc.register_forward_pre_hook(
             lambda _, fc_args: captured.append(fc_args[0][:num_ctx_tokens].float().cpu())
         )
@@ -390,6 +393,7 @@ def test_mtp_drafter_reads_prompt_embeds(monkeypatch: pytest.MonkeyPatch) -> Non
 
         def step0_fc_inputs(requests: list, salt: str) -> tuple[torch.Tensor, list[int], list]:
             captured.clear()
+            num_contexts.clear()
             outputs = llm.generate(requests, params, cache_salt=salt)
             cached = [output.cached_tokens for output in outputs]
             # Every context token not served from the cache reaches step 0.
@@ -401,6 +405,10 @@ def test_mtp_drafter_reads_prompt_embeds(monkeypatch: pytest.MonkeyPatch) -> Non
             # starts past the cached prefix.
             expected, expected_cached, want = step0_fc_inputs(ids, "ids")
             actual, cached, got = step0_fc_inputs(embeds, "embeds")
+            if run == 0:
+                # One pass holds both requests' context tokens. After the
+                # prefix hit their short remainders may run apart.
+                assert 2 in num_contexts, num_contexts
             assert cached == expected_cached, run
             assert (cached[0] > 0) == (run == 1), cached
             torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
@@ -467,6 +475,43 @@ def test_multi_gpu(model_dir: str, table: torch.Tensor, tp_size: int, pp_size: i
             _placeholder_request(ids[3], [(p // 7) % 2 == 1 for p in range(len(ids[3]))], table),
         ]
         assert _run(parallel, requests) == expected
+
+
+@pytest.mark.gpu2
+@pytest.mark.post_merge
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs 2 GPUs")
+def test_mtp_tp2() -> None:
+    # TP rank 1 receives the rows from rank 0 for the target and the drafter:
+    # rows at a chunk's start and at the lookahead position, batched with a
+    # plain request, leave tokens and accepted drafts on the token-id run's.
+    model = get_model_path(QWEN3_5)
+    if not os.path.isdir(model):
+        pytest.skip(f"{model} not found")
+    table = _embedding_table(model, "model.language_model.embed_tokens.weight")
+    with LLM(
+        model=model,
+        speculative_config=MTPDecodingConfig(max_draft_len=3),
+        kv_cache_config=KvCacheConfig(free_gpu_memory_fraction=0.3, enable_block_reuse=False),
+        tensor_parallel_size=2,
+        enable_chunked_prefill=True,
+        max_num_tokens=64,
+        max_batch_size=2,
+    ) as llm:
+        ids = _token_ids(llm, [LONG_PROMPT, PROMPTS[0]])
+        mask = [(p // 7) % 2 == 1 for p in range(len(ids[0]))]
+        assert len(ids[0]) > 2 * 64 and mask[63] and mask[64]
+        params = SamplingParams(max_tokens=24, temperature=0.0, return_perf_metrics=True)
+        want, got = (
+            [o.outputs[0] for o in llm.generate(requests, params, cache_salt=uuid.uuid4().hex)]
+            for requests in (ids, [_placeholder_request(ids[0], mask, table), ids[1]])
+        )
+        for w, g in zip(want, got, strict=True):
+            accepted = [
+                o.request_perf_metrics.speculative_decoding.total_accepted_draft_tokens
+                for o in (w, g)
+            ]
+            assert len(w.token_ids) > 0 and list(g.token_ids) == list(w.token_ids)
+            assert accepted[0] > 0 and accepted[1] == accepted[0], accepted
 
 
 @pytest.mark.parametrize("host_cache_size", [None, 0], ids=["host_tier", "recompute"])
@@ -720,6 +765,74 @@ def test_generation_first_first_token_logprobs(
             ).result(timeout=HANDOFF_TIMEOUT)
 
 
+# Two MTP engines take most of a pre-merge stage's per-test budget; post-merge only.
+@pytest.mark.post_merge
+def test_mtp_disaggregated_handoff() -> None:
+    # One-model MTP-Eagle on both legs of a context_first and a generation_first
+    # handoff, with the non-overlap scheduler disaggregation requires: rows
+    # equal to the embeddings of the true ids leave the greedy tokens and the
+    # accepted draft count on the token-id handoff's. The engines live inside
+    # the test so their threads start and stop within it.
+    model = get_model_path(QWEN3_5)
+    if not os.path.isdir(model):
+        pytest.skip(f"{model} not found")
+    table = _embedding_table(model, "model.language_model.embed_tokens.weight")
+
+    def engine() -> LLM:
+        return LLM(
+            model=model,
+            speculative_config=MTPDecodingConfig(max_draft_len=3),
+            kv_cache_config=KvCacheConfig(
+                max_tokens=4096, enable_block_reuse=False, use_kv_cache_manager_v2=True
+            ),
+            cache_transceiver_config=CacheTransceiverConfig(
+                backend="NIXL", transceiver_runtime="PYTHON"
+            ),
+            disable_overlap_scheduler=True,
+            max_batch_size=4,
+        )
+
+    params = SamplingParams(max_tokens=24, temperature=0.0, return_perf_metrics=True)
+
+    def context_first(ctx: LLM, gen: LLM, request: dict) -> llm_module.RequestOutput:
+        first = ctx.generate_async(
+            request,
+            sampling_params=SamplingParams(max_tokens=1, temperature=0.0),
+            disaggregated_params=DisaggregatedParams(request_type="context_only"),
+        ).result(timeout=HANDOFF_TIMEOUT)
+        disagg = first.disaggregated_params
+        disagg.request_type = "generation_only"
+        return gen.generate_async(
+            {"prompt_token_ids": request["prompt_token_ids"]},
+            sampling_params=params,
+            disaggregated_params=disagg,
+        ).result(timeout=HANDOFF_TIMEOUT)
+
+    def generation_first(ctx: LLM, gen: LLM, request: dict) -> llm_module.RequestOutput:
+        context, generation = _generation_first(
+            ctx, gen, request, request, params, uuid.uuid4().hex
+        )
+        context.result(timeout=HANDOFF_TIMEOUT)
+        return generation.result(timeout=HANDOFF_TIMEOUT)
+
+    with engine() as ctx, engine() as gen:
+        ids = _token_ids(ctx, [LONG_PROMPT])[0]
+        mask = [(p // 7) % 2 == 1 for p in range(len(ids))]
+        request = _placeholder_request(ids, mask, table)
+        for handoff in (context_first, generation_first):
+            want = handoff(ctx, gen, {"prompt_token_ids": ids})
+            got = handoff(ctx, gen, request)
+            accepted = [
+                o.outputs[0].request_perf_metrics.speculative_decoding.total_accepted_draft_tokens
+                for o in (want, got)
+            ]
+            assert len(want.outputs[0].token_ids) > 0, handoff.__name__
+            assert list(got.outputs[0].token_ids) == list(want.outputs[0].token_ids), (
+                handoff.__name__
+            )
+            assert accepted[0] > 0 and accepted[1] == accepted[0], (handoff.__name__, accepted)
+
+
 @pytest.mark.parametrize("model_dtype", [torch.float16, torch.bfloat16, None])
 def test_rows_staged_in_model_dtype(model_dtype: Optional[torch.dtype]) -> None:
     # Rows of every caller dtype upload in the model dtype, so a mixed batch is
@@ -873,3 +986,78 @@ def test_prefill_cuda_graph(
     assert any(has_rows for has_rows, _ in mixed)
     assert all(count == 0 for has_rows, count in mixed if has_rows)
     assert any(count for _, count in plain_after)
+
+
+@pytest.mark.post_merge
+def test_mtp_lookahead_row_chunk_replays_prefill_graph(monkeypatch: pytest.MonkeyPatch) -> None:
+    # With MTP-Eagle and breakable prefill graphs, a chunk whose only embedding
+    # row is the drafter's lookahead row (the next chunk's first position)
+    # still replays its graph, and the drafter's step-0 fc input for that
+    # chunk equals the token-id run's. Both runs replay that chunk, so the
+    # comparison does not mix graph and eager numerics.
+    from tensorrt_llm._torch.models.modeling_qwen3_next import Qwen3NextMTP
+
+    model = get_model_path(QWEN3_5)
+    if not os.path.isdir(model):
+        pytest.skip(f"{model} not found")
+    table = _embedding_table(model, "model.language_model.embed_tokens.weight")
+    monkeypatch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
+    captured: List[torch.Tensor] = []
+    replays: List[int] = []
+    # Replays before each chunk's drafter forward, which follows its target forward.
+    replays_at_draft: List[int] = []
+    forward = Qwen3NextMTP.forward
+    replay = BreakableCUDAGraphRunner.replay
+
+    def capture_step0_fc_input(self, *args, **kwargs) -> torch.Tensor:
+        attn_metadata = kwargs["attn_metadata"]
+        if attn_metadata.num_contexts == 0:
+            return forward(self, *args, **kwargs)
+        num_ctx_tokens = attn_metadata.num_ctx_tokens
+        replays_at_draft.append(len(replays))
+        handle = self.fc.register_forward_pre_hook(
+            lambda _, fc_args: captured.append(fc_args[0][:num_ctx_tokens].float().cpu())
+        )
+        try:
+            return forward(self, *args, **kwargs)
+        finally:
+            handle.remove()
+
+    def count_replay(self, num_tokens: int) -> object:
+        replays.append(num_tokens)
+        return replay(self, num_tokens)
+
+    monkeypatch.setattr(Qwen3NextMTP, "forward", capture_step0_fc_input)
+    monkeypatch.setattr(BreakableCUDAGraphRunner, "replay", count_replay)
+    with LLM(
+        model=model,
+        speculative_config=MTPDecodingConfig(max_draft_len=3),
+        kv_cache_config=KvCacheConfig(free_gpu_memory_fraction=0.3, enable_block_reuse=False),
+        enable_chunked_prefill=True,
+        max_num_tokens=64,
+        max_batch_size=1,
+        prefill_cuda_graph_backend="breakable",
+        prefill_capture_num_tokens=[64],
+    ) as llm:
+        (ids,) = _token_ids(llm, [LONG_PROMPT])
+        num_chunks = (len(ids) + 63) // 64
+        assert num_chunks > 2
+        # Chunk 0 carries only the lookahead row (64); chunk 1 carries target rows.
+        request = _placeholder_request(ids, [64 <= p < 71 for p in range(len(ids))], table)
+
+        def run(prompt: object) -> tuple[torch.Tensor, List[bool]]:
+            captured.clear()
+            replays.clear()
+            replays_at_draft.clear()
+            llm.generate([prompt], SamplingParams(max_tokens=4, temperature=0.0))
+            assert len(captured) == num_chunks
+            counts = [b - a for a, b in zip([0] + replays_at_draft, replays_at_draft)]
+            assert all(count in (0, 1) for count in counts), counts
+            return captured[0], [count == 1 for count in counts]
+
+        want, want_replayed = run(ids)
+        got, got_replayed = run(request)
+        # Every token-id chunk replays; with rows only chunk 1 runs eager.
+        assert all(want_replayed), want_replayed
+        assert got_replayed == [i != 1 for i in range(num_chunks)], got_replayed
+        torch.testing.assert_close(got, want, atol=2e-2, rtol=2e-2)
