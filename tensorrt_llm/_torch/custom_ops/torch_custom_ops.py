@@ -2683,10 +2683,14 @@ def small_m_applies_on_tuning_group(
 def router_gemm_autotuned(input: torch.Tensor,
                           weight: torch.Tensor) -> torch.Tensor:
     """FP32 ``input @ weight.T`` for an MoE router on this bucket's faster kernel."""
+    if is_torch_compiling():
+        return torch.ops.trtllm.dsv3_router_gemm_op(input,
+                                                    weight.t(),
+                                                    bias=None,
+                                                    out_dtype=torch.float32)
     tuner = AutoTuner.get()
-    if (is_torch_compiling()
-            or (not tuner.is_tuning_mode
-                and not (0 < input.shape[0] <= LOWM_FP8_MMA_MAX_M))):
+    if not tuner.is_tuning_mode and not (0 < input.shape[0] <=
+                                         LOWM_FP8_MMA_MAX_M):
         return torch.ops.trtllm.dsv3_router_gemm_op(input,
                                                     weight.t(),
                                                     bias=None,

@@ -162,3 +162,29 @@ def test_router_gemm_small_m_matches_reference(m, num_experts, hidden_size):
     served = router_gemm_autotuned(x, weight)
     torch.testing.assert_close(served, tuned, rtol=0, atol=0)
     torch.testing.assert_close(served, reference, rtol=1e-3, atol=1e-2)
+
+
+def test_router_gemm_autotuned_fullgraph_compile_skips_autotuner(monkeypatch):
+    from tensorrt_llm._torch.autotuner import AutoTuner
+    from tensorrt_llm._torch.custom_ops.torch_custom_ops import \
+        router_gemm_autotuned
+    from tensorrt_llm._torch.utils import torch_compiling
+
+    torch.manual_seed(0)
+    hidden = torch.randn((4, 4096), dtype=torch.bfloat16, device="cuda")
+    weight = torch.randn((256, 4096), dtype=torch.bfloat16, device="cuda")
+    expected = torch.ops.trtllm.dsv3_router_gemm_op(hidden,
+                                                    weight.t(),
+                                                    bias=None,
+                                                    out_dtype=torch.float32)
+
+    monkeypatch.setattr(AutoTuner, "_instance", None)
+    torch._dynamo.reset()
+    compiled = torch.compile(router_gemm_autotuned,
+                             backend="eager",
+                             fullgraph=True)
+    with torch_compiling(True):
+        actual = compiled(hidden, weight)
+
+    assert AutoTuner._instance is None
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
