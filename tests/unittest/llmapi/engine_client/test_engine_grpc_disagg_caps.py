@@ -691,8 +691,8 @@ def test_frame_decoder_preserves_signed_handoff_bytes_and_mac() -> None:
         _dec(17, pb.output_pb2.RowExtra(handoff=pb.disagg_pb2.SignedHandoff()), 7, fl, row_seq=1)
 
 
-def test_gen_first_routing_k1_role_k2_prompt_tail_and_subagent_affinity() -> None:
-    # K1: GENERATION_FIRST unsigned KvHandoff routing fields must match rendezvous_ticket & engine.
+def test_gen_first_routing_role_prompt_tail_and_subagent_affinity() -> None:
+    # GENERATION_FIRST unsigned KvHandoff routing fields must match rendezvous_ticket & engine.
     dc_gf = cap_m.CapabilityCache(_caps((_GEN,), styles=(_CF, _GF)))
     base_gf = _ho(mac=False, style=_GF)
     dc_gf.validate_request(_req(_GEN, _DP(request_id=101, schedule_style=_GF, handoff=base_gf)))
@@ -741,7 +741,7 @@ def test_gen_first_routing_k1_role_k2_prompt_tail_and_subagent_affinity() -> Non
         )
     )
 
-    # K2: validate_server_role rejects empty/blank instance_id or empty schedule_styles.
+    # validate_server_role rejects empty/blank instance_id or empty schedule_styles.
     for role_name, phase_val in (("context", _CTX), ("generation", _GEN)):
         c_no_inst = _caps((phase_val,))
         c_no_inst.disagg.instance_id = "   "
