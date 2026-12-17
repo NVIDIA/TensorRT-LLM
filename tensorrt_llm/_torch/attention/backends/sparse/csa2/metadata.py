@@ -127,28 +127,35 @@ _FORWARD_SERIALS = itertools.count(1)
 _BANK_WRITER = "prepare_serial"
 # Bank entry: live-column bounds of page tables owned by the shared buffer bank.
 _BANK_TABLE_LIVE = "table_live"
+# Limit both optimizations to the validated decode and verification token budget.
+_MAX_SHARED_TOKENS = 4096
 _GRAPH_TILE_ARENA = "graph_tiles"
 _GRAPH_STAGE_ARENA = "graph_staging"
 _GRAPH_BUF_ARENA = "graph_buffers"
-_GRAPH_PAGE_TABLES = ("global_pages/", "kv_state_pages/", "score_state_pages/")
-_GRAPH_TOKEN_BUFFERS = (
-    "writes/",
-    "compressed_positions/",
-    "source_ends/",
-    "source_starts/",
-    "compressed_cu/",
+# Only exact names and integer owner IDs qualify. Plans, descriptors and
+# request history keep their own allocations.
+_GRAPH_PAGE_TABLES = ("global_pages", "kv_state_pages", "score_state_pages")
+_GRAPH_OWNER_VECTORS = (
+    "writes",
+    "compressed_positions",
+    "source_ends",
+    "source_starts",
+    "compressed_cu",
 )
-_GRAPH_VECTORS = frozenset(
-    {
-        "positions",
-        "token_requests",
-        "source_base",
-        "source_lengths",
-        "source_cu",
-        "query_base",
-        "replay_starts",
-    }
+_GRAPH_VECTORS = (
+    "positions",
+    "token_requests",
+    "source_base",
+    "source_lengths",
+    "source_cu",
+    "query_base",
+    "replay_starts",
 )
+
+
+def decode_capacity(requests: int, width: int, max_tokens: int) -> int:
+    """Bound requests with verification width (including the root) by max_tokens."""
+    return min(max_tokens, requests * width)
 
 
 def _arena_view(
@@ -200,10 +207,13 @@ def selection_forward_key(source) -> tuple:
     )
 
 
+def _tma_min_elements(dtype: torch.dtype) -> int:
+    return -(-_TMA_MIN_BACKING_BYTES // dtype.itemsize)
+
+
 def _tma_backed_empty(shape, dtype, device):
     numel = math.prod(shape)
-    element_size = torch.empty((), dtype=dtype).element_size()
-    backing_numel = max(numel, (_TMA_MIN_BACKING_BYTES + element_size - 1) // element_size)
+    backing_numel = max(numel, _tma_min_elements(dtype))
     # Blackwell's 128 KiB TMA OOB mode requires at least 128 KiB of
     # mapped backing from the descriptor base, even for smaller tensors.
     return torch.empty(backing_numel, dtype=dtype, device=device)[:numel].view(shape)
@@ -349,9 +359,6 @@ class _CoalescedUploads:
         if slab is None or slab.device != device or slab.numel() < self._bytes:
             # Only the scatter below reads the slab, so graphs never see it.
             size = max(self._bytes, 2 * slab.numel() if slab is not None else 0)
-            if metadata._csa2_share_graph:
-                # A later full prepare can add aligned int32 row bounds after another bucket writes.
-                size += self._ALIGN + metadata.max_num_requests * torch.int32.itemsize
             slab = metadata._csa2_upload_slab = torch.empty(size, dtype=torch.uint8, device=device)
         metadata._copy_host("coalesced_upload", slab[: self._bytes], torch.from_numpy(packed))
         groups = {}
@@ -379,6 +386,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
     """
 
     _native_host_lengths: ClassVar[bool] = True
+    graph_temporary_attrs: ClassVar[frozenset[str]] = frozenset({"_csa2_upload_slab"})
     indexer_max_chunk_size: int = 32768
     indexer_q_split_threshold: int = 8192
     # Compute-tile metadata only: the shared converted-KV plan of an eager
@@ -517,36 +525,40 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         if not hasattr(self, "_csa2_prims_ts_arenas"):
             self._csa2_prims_ts_arenas = {}
 
-    _csa2_share_graph: bool = False
-
-    def _shared_block_offsets(self) -> torch.Tensor | None:
-        from .cache_manager import CSA2CacheManager
-
         manager = self.kv_cache_manager
-        if not (
-            isinstance(manager, CSA2CacheManager)
-            and not manager.enable_block_reuse
-            and self.max_num_tokens <= 4096
-        ):
-            return None
+        self._csa2_alias = self.kv_cache_block_offsets is not None and (
+            self.kv_cache_block_offsets is getattr(manager, "_shared_kv_block_offsets", None)
+        )
+        if not self._csa2_alias:
+            return
         # Create the bank before the first shallow clone, even if eager has never
         # prepared. Each captured binding needs a unique immutable descriptor.
         if not hasattr(self, "_csa2_graph_bank"):
             # Tuple keys hold tensors. String keys hold bounds, descriptors and shared arenas.
-            self._csa2_graph_bank: dict = {_BANK_TABLE_LIVE: PageTableBounds(track_overlaps=True)}
+            self._csa2_graph_bank: dict = {_BANK_TABLE_LIVE: PageTableBounds(shared_prefixes=True)}
         if self.is_cuda_graph:
             self._csa2_share_graph = True
             self._csa2_upload_slab = None
             self._csa2_buffers = self._csa2_graph_bank
             names, filled = self._csa2_buffers.setdefault("descriptor_index", ({}, {}))
             self._csa2_swa_table_cache = (self._csa2_buffers, names, filled)
+
+    _csa2_alias: bool = False
+    _csa2_share_graph: bool = False
+
+    def _shared_block_offsets(self) -> torch.Tensor | None:
+        from .cache_manager import CSA2CacheManager
+
+        manager = self.kv_cache_manager
+        if not isinstance(manager, CSA2CacheManager) or self.max_num_tokens > _MAX_SHARED_TOKENS:
+            return None
         assert self.max_num_sequences is not None
         return manager._csa2_block_offsets_view(self.max_num_sequences)
 
     def _decode_capacity(self) -> int:
         manager = getattr(self, "kv_cache_manager", None)
         width = 1 + (getattr(manager, "max_total_draft_tokens", 0) or 0)
-        return min(self.max_num_tokens, self.max_num_requests * width)
+        return decode_capacity(self.max_num_requests, width, self.max_num_tokens)
 
     def _graph_arena(self, name: str) -> dict | None:
         if self._csa2_share_graph and not self.num_contexts:
@@ -624,9 +636,8 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             shape = (capacity, width, _HEAD_DIM)
             if arena is None:
                 return _tma_backed_empty(shape, staging_dtype, device)
-            minimum = _TMA_MIN_BACKING_BYTES // staging_dtype.itemsize
-            size = max(max_rows * width * _HEAD_DIM, minimum)
-            return _arena_view(arena, (name, width), shape, size, staging_dtype, device)
+            elements = max(max_rows * width * _HEAD_DIM, _tma_min_elements(staging_dtype))
+            return _arena_view(arena, (name, width), shape, elements, staging_dtype, device)
 
         if staging_dtype == torch.float8_e4m3fn:
             self.mla_bmm1_scale = torch.empty(2, dtype=torch.float32, device=device)
@@ -654,8 +665,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             # the TMA backing ``_tma_backed_empty`` guarantees from its base.
             primary = capacity * _SWA_TILE * _HEAD_DIM
             extra = capacity * max(extra_capacity, 1) * _HEAD_DIM
-            element_size = torch.empty((), dtype=staging_dtype).element_size()
-            minimum = (_TMA_MIN_BACKING_BYTES + element_size - 1) // element_size
+            minimum = _tma_min_elements(staging_dtype)
             size = primary + max(extra, minimum)
             if arena is None:
                 backing = torch.empty(size, dtype=staging_dtype, device=device)
@@ -1299,9 +1309,9 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
 
         Layers sharing a KV owner and an index source select the same rows,
         so the first layer of the group in a forward compacts and the others
-        only decode. The scratch and the epoch live on the ``source`` request
-        metadata (query tiles are separate objects); ``None`` groups always
-        compact. A capture records its own compaction so replays follow the
+        only decode. The source tracks the epoch. Complete decode tiles
+        can share scratch across serial graph replays. Groups without a
+        key always compact. A capture records its own compaction so replays follow the
         live selections. ``field`` names the per-forward record checked and
         updated: ``"serial"`` for the compaction, ``"scale_serial"`` for the
         group's recorded main-row scale bits (``main_bits``).
@@ -2002,13 +2012,12 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         arena = self._graph_arena(_GRAPH_BUF_ARENA)
         if arena is None:
             return None
-        # Only share values refreshed by prepare or by the captured forward.
-        # Descriptors, plans and request history retain their own allocations.
-        if key.startswith(_GRAPH_PAGE_TABLES):
+        name, _, owner = key.partition("/")
+        if name in _GRAPH_PAGE_TABLES and owner.isdecimal():
             capacity = self.max_num_requests * shape[1]
         elif key in ("swa_reads", "swa_writes", "visible"):
             capacity = shape[0] * self._decode_capacity() * math.prod(shape[2:])
-        elif key in _GRAPH_VECTORS or key.startswith(_GRAPH_TOKEN_BUFFERS):
+        elif key in _GRAPH_VECTORS or (name in _GRAPH_OWNER_VECTORS and owner.isdecimal()):
             capacity = self._decode_capacity() + 1
         else:
             return None
@@ -2323,14 +2332,12 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     row_indices=indices,
                 )
         except Exception:
-            tracked.invalidate_overlaps(tuple(targets))
             for target in targets:
                 tracked.forget(target)
             self._csa2_buffers.pop(_BANK_WRITER, None)
             self._csa2_steady_refresh = None
             raise
         tracked.prune()
-        tracked.invalidate_overlaps(tuple(targets))
         for target, live in zip(targets, lives):
             tracked.record(target, live, writes)
 
@@ -2669,9 +2676,10 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             swa_publication, self.kv_cache_block_offsets, request_ids, self.num_contexts, page_count
         )
         # A narrow or redirected publication cannot restore all the SWA rows a graph reads.
-        shared = manager._shared_kv_block_offsets
-        swa_current = shared is None or (
-            published_swa is not None and self.kv_cache_block_offsets is shared
+        # Other metadata on this manager can still own independent offsets.
+        swa_current = not self._csa2_alias or (
+            published_swa is not None
+            and self.kv_cache_block_offsets is manager._shared_kv_block_offsets
         )
         if replay is None and not external_source and swa_current:
             rows = self._steady_generation_step(snapshot)
@@ -2871,7 +2879,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         # replay, source-override and decoder-boundary geometry must be rebuilt.
         steady_seed = (
             not self.num_contexts
-            and (shared is None or (swa_current and not swa_copies))
+            and (not self._csa2_alias or (swa_current and not swa_copies))
             and replay is None
             and not external_source
             and not self.csa2_query_layer_start
@@ -3750,8 +3758,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         pages_per_source_page = manager.index_pages_per_global_page(owner)
         table = self.csa2_global_page_tables[owner][context_requests:]
         device = table.device
-        draft_width = 1 + getattr(manager, "max_total_draft_tokens", 0)
-        query_capacity = self.max_num_requests * draft_width if self.is_cuda_graph else count
+        query_capacity = self._decode_capacity() if self.is_cuda_graph else count
         if self.is_cuda_graph and count > query_capacity:
             raise ValueError("CSA2 graph query count exceeds configured batch and draft width")
         key = (

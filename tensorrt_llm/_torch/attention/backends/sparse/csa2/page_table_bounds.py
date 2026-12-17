@@ -25,11 +25,23 @@ class PageTableBounds:
     buckets can share storage. Each write must invalidate the overlapping views.
     """
 
-    def __init__(self, *, track_overlaps: bool = False, allow_same_view: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        track_overlaps: bool = False,
+        allow_same_view: bool = False,
+        shared_prefixes: bool = False,
+    ) -> None:
         """Track writes to overlapping views if track_overlaps is set.
 
         Set allow_same_view to reuse bounds across identical views of the same storage.
         """
+        # Graph tables for one owner are fixed views starting at the same address.
+        # Keep only the last writer per prefix. Identity checks below reject other
+        # shapes, and forgetting a failed write also drops the previous view.
+        if shared_prefixes and track_overlaps:
+            raise ValueError("Prefix tracking requires fixed, unshifted views")
+        self._key = torch.Tensor.data_ptr if shared_prefixes else id
         if allow_same_view and not track_overlaps:
             raise ValueError("Same-view reuse requires overlap tracking")
         self._track_overlaps = track_overlaps
@@ -50,7 +62,7 @@ class PageTableBounds:
     def _get(
         self, target: torch.Tensor, address_range: tuple[int, int] | None
     ) -> np.ndarray | None:
-        entry = self._entries.get(id(target))
+        entry = self._entries.get(self._key(target))
         if entry is not None and entry.target() is target and entry.extent == address_range:
             return entry.live
         return None
@@ -77,7 +89,7 @@ class PageTableBounds:
 
     def invalidate_overlaps(self, targets: tuple[torch.Tensor, ...]) -> bool:
         """Forget tracked views that another writer may overwrite."""
-        if not self._track_overlaps or not self._entries:
+        if not self._entries:
             return False
         return self._invalidate_ranges(tuple(self._address_range(target) for target in targets))
 
@@ -105,7 +117,7 @@ class PageTableBounds:
             return None
         writes = None
         for target in targets:
-            entry = self._entries.get(id(target))
+            entry = self._entries.get(self._key(target))
             if entry is None or entry.target() is not target or entry.serials is None:
                 return None
             if entry.extent is not None and entry.extent != self._address_range(target):
@@ -128,12 +140,12 @@ class PageTableBounds:
             self.forget(target)
             return
         extent = self._address_range(target) if self._track_overlaps else None
-        self._entries[id(target)] = _Entry(
+        self._entries[self._key(target)] = _Entry(
             ref(target), extent, np.array(live, dtype=np.int64), writes
         )
 
     def forget(self, target: torch.Tensor) -> None:
-        self._entries.pop(id(target), None)
+        self._entries.pop(self._key(target), None)
 
     def prune(self) -> None:
         for key in [key for key, entry in self._entries.items() if entry.target() is None]:
