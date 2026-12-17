@@ -3696,6 +3696,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
             assert c.dtype == self.output_dtype
             assert c.dim() == 2
+            if not c.is_contiguous():
+                raise ValueError(
+                    "CuTeDSL grouped GEMM finalize output must be contiguous")
             num_tokens = c.size(0)
             assert c.size(1) == n
             expert_capacity = 0
@@ -3930,6 +3933,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
             if output.size(0) != num_local_experts * expert_capacity:
                 raise ValueError("Expert-major output rows must equal "
                                  "num_local_experts * expert_capacity")
+        if not output.is_contiguous():
+            raise ValueError(
+                "CuTeDSL grouped GEMM finalize output must be contiguous")
 
         runner = Sm100BlockScaledContiguousGroupedGemmFinalizeFusionRunner(
             num_experts,
@@ -3996,6 +4002,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
             raise ValueError(
                 "CuTeDSL grouped GEMM finalize output dtype must match "
                 f"output_dtype={output_dtype}, got {output.dtype}")
+        if not output.is_contiguous():
+            raise ValueError(
+                "CuTeDSL grouped GEMM finalize output must be contiguous")
         if expert_counts is None and expert_capacity != 0:
             raise ValueError(
                 "expert_capacity must be zero when expert_counts is absent")

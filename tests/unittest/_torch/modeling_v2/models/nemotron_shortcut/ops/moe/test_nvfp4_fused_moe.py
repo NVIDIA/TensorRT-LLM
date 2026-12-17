@@ -29,6 +29,7 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__def
     fused_nvfp4_experts,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.moe.nvfp4_fused_moe import (
+    _ONES_CACHE,
     _ones_scales,
     nvfp4_fused_moe,
 )
@@ -62,7 +63,12 @@ def _case(
         .contiguous()
     )
     id_cycle = max(topk, min(num_slots, 3))
-    ids = torch.stack([(token + slot) % id_cycle for slot in range(topk)], dim=1)
+    if tokens > 128 and id_cycle > 1:
+        slots = [torch.zeros_like(token)]
+        slots.extend(1 + (token + slot - 1) % (id_cycle - 1) for slot in range(1, topk))
+        ids = torch.stack(slots, dim=1)
+    else:
+        ids = torch.stack([(token + slot) % id_cycle for slot in range(topk)], dim=1)
     if ep_rank:
         ids[:, 0] += ep_rank * local_experts
     ids = ids.to(torch.int32).contiguous()
@@ -359,8 +365,8 @@ def test_finalize_tactics_reject_partial_clusters(monkeypatch):
     with pytest.raises(ValueError, match="requires output_dtype=torch.float32"):
         runner_class(4, 2, 4, 0, 128, torch.bfloat16, round_to_bf16_before_reduce=True)
 
-    def inputs(n):
-        m, k, experts, tokens = 128, 256, 4, 1
+    def inputs(n, tokens=1):
+        m, k, experts = 128, 256, 4
         meta = {"device": "meta"}
         return [
             torch.empty((m, k // 2), dtype=torch.float4_e2m1fn_x2, **meta),
@@ -409,11 +415,31 @@ def test_finalize_tactics_reject_partial_clusters(monkeypatch):
     with pytest.raises(ValueError, match="Unsupported finalize tactic.*N=384"):
         runner.forward(inputs(384), None, launch=False)
 
+    transposed = inputs(256, tokens=2)
+    transposed[5] = torch.empty((256, 2), dtype=torch.float32, device="meta").t()
+    assert transposed[5].shape == (2, 256)
+    assert not transposed[5].is_contiguous()
+    with pytest.raises(ValueError, match="contiguous"):
+        runner.forward(transposed, None, launch=False)
+    with pytest.raises(ValueError, match="contiguous"):
+        torch.ops.trtllm.cute_dsl_nvfp4_grouped_gemm_finalize_inplace_blackwell(
+            *transposed,
+            num_experts=4,
+            top_k=2,
+            num_local_experts=4,
+            local_expert_offset=0,
+            tile_size=128,
+            output_dtype=torch.float32,
+        )
+
 
 @blackwell
 @pytest.mark.parametrize("cell", nvfp4_fused_moe.CELLS, ids=lambda cell: cell.why)
 def test_certified_cells(cell, certifying):  # noqa: F811
     args = _case(**cell.spec)
+    if cell.spec["tokens"] > 128:
+        assert int((args[1] == 0).sum()) > 128
+        assert int((args[1] == cell.spec["local_experts"] - 1).sum()) == 0
     certifying(nvfp4_fused_moe)
     with true_fp32_matmul():
         actual = nvfp4_fused_moe(*args)
@@ -526,6 +552,69 @@ def test_unclamped_relu2_row_scales_keep_fp32_intermediates():
     ref_packed, ref_sf = fp4_quantize.reference(ref_input, args[9], 16)
     expected = nvfp4_gemm._dequantize(ref_packed, ref_sf)[0]
     assert torch.equal(expected, torch.full_like(expected, 6.75))
+    assert torch.equal(actual, expected)
+
+
+@blackwell
+def test_fc1_epilogue_reciprocal_order_matches_fp4_quantize():
+    # MV2-EXCEPTION(unit-test): regression test; this epilogue computed wrong in #23857.
+    args = _unit_case(tokens=1, topk=1)
+    args[1].zero_()
+    args[9].fill_(3.5)
+    args[3].zero_()
+    for row in range(256):
+        code = 6 if row % 16 == 15 else 5
+        args[3][0, row, row // 2] = code << (4 * (row % 2))
+    packed, x_sf = fp4_quantize(args[0], args[5], 16, False, False)
+    groups, limits, expanded, permuted, _, tiles = torch.ops.trtllm.moe_sort(
+        token_selected_experts=args[1],
+        token_final_scales=args[2],
+        num_experts=4,
+        top_k=1,
+        local_expert_offset=0,
+        local_num_experts=4,
+        tile_tokens_dim=128,
+    )
+    output, output_sf = torch.ops.trtllm.cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell(
+        input=packed.view(torch.float4_e2m1fn_x2),
+        weight=args[3].view(torch.float4_e2m1fn_x2),
+        input_scale=x_sf.view(1, -1),
+        weight_scale=args[4].view(4, 256, -1),
+        alpha=args[6],
+        tile_idx_to_group_idx=groups,
+        tile_idx_to_mn_limit=limits,
+        permuted_idx_to_expanded_idx=permuted,
+        num_non_exiting_tiles=tiles,
+        global_sf=args[9],
+        num_experts=4,
+        top_k=1,
+        num_local_experts=4,
+        local_expert_offset=0,
+        tile_size=128,
+        activation_type=int(ActivationType.Relu2),
+        relu2_clamp=None,
+        token_final_scales=args[2],
+    )
+    row = int(expanded[0, 0])
+    ref_input = torch.full((1, 256), 9.0, dtype=torch.bfloat16, device="cuda")
+    ref_input[:, 15::16] = 16.0
+    ref_packed, ref_sf = fp4_quantize(ref_input, args[9], 16, False, True)
+    assert torch.equal(output.view(torch.uint8)[row], ref_packed[0])
+
+    def unswizzle(sf):
+        k_blocks = 256 // 16
+        rows = sf.numel() // k_blocks
+        return (
+            sf.reshape(rows // 128, k_blocks // 4, 32, 4, 4)
+            .permute(0, 3, 2, 1, 4)
+            .reshape(rows, k_blocks)
+        )
+
+    actual_sf_row = unswizzle(output_sf)[row]
+    ref_sf_row = unswizzle(ref_sf)[0]
+    assert torch.equal(actual_sf_row, ref_sf_row)
+    actual = nvfp4_gemm._dequantize(output.view(torch.uint8), output_sf)[row]
+    expected = nvfp4_gemm._dequantize(ref_packed, ref_sf)[0]
     assert torch.equal(actual, expected)
 
 
@@ -709,6 +798,46 @@ def test_prequantized_x_fp4_and_persistent_ones_buffer():
         inside = _ones_scales(args[2])
     assert inside.data_ptr() == first.data_ptr()
     graph.replay()
+
+    moe_graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(moe_graph):
+        replayed = nvfp4_fused_moe(*args)
+    old_buf = _ONES_CACHE[args[2].device][-1]
+    assert old_buf.data_ptr() == first.data_ptr()
+    _ones_scales(torch.empty(old_buf.numel() + 1, dtype=torch.float32, device="cuda"))
+    assert any(buf.data_ptr() == old_buf.data_ptr() for buf in _ONES_CACHE[args[2].device])
+    stress = torch.empty(old_buf.numel(), dtype=torch.float32, device="cuda")
+    stress.zero_()
+    moe_graph.replay()
+    torch.testing.assert_close(replayed, expected, rtol=0.04, atol=0.04)
+    assert torch.equal(old_buf, torch.ones_like(old_buf))
+
+
+@blackwell
+def test_finalize_rejects_noncontiguous_output():
+    output = torch.empty((256, 2), dtype=torch.float32, device="cuda").t()
+    assert output.shape == (2, 256)
+    assert not output.is_contiguous()
+    with pytest.raises(ValueError, match="contiguous"):
+        torch.ops.trtllm.cute_dsl_nvfp4_grouped_gemm_finalize_inplace_blackwell(
+            torch.empty((128, 128), dtype=torch.float4_e2m1fn_x2, device="cuda"),
+            torch.empty((4, 256, 128), dtype=torch.float4_e2m1fn_x2, device="cuda"),
+            torch.empty(128 * 16, dtype=torch.uint8, device="cuda"),
+            torch.empty((4, 256, 16), dtype=torch.uint8, device="cuda"),
+            torch.empty(4, dtype=torch.float32, device="cuda"),
+            output,
+            torch.empty(1, dtype=torch.int32, device="cuda"),
+            torch.empty(1, dtype=torch.int32, device="cuda"),
+            torch.empty(128, dtype=torch.int32, device="cuda"),
+            torch.empty(1, dtype=torch.int32, device="cuda"),
+            torch.empty((2, 1), dtype=torch.float32, device="cuda"),
+            num_experts=4,
+            top_k=1,
+            num_local_experts=4,
+            local_expert_offset=0,
+            tile_size=128,
+            output_dtype=torch.float32,
+        )
 
 
 @blackwell

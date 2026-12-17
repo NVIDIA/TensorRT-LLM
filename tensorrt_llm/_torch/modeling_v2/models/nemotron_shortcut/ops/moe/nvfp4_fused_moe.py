@@ -19,19 +19,25 @@ _F32_MAX_RECIP_NORMAL = float.fromhex("0x1p126")
 #: e2m1 code -> magnitude. code = (exponent << 1) | mantissa, bit 3 is the sign.
 _E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
-_ONES_CACHE: dict[torch.device, torch.Tensor] = {}
+_ONES_CACHE: dict[torch.device, list[torch.Tensor]] = {}
 
 
 def _ones_scales(scores: torch.Tensor) -> torch.Tensor:
-    """All-ones float32 tensor in the shape of `scores`, backed by a cache."""
+    """Return a cached all-ones float32 tensor with the shape of ``scores``."""
     need = scores.numel()
     dev = scores.device
-    buf = _ONES_CACHE.get(dev)
+    buffers = _ONES_CACHE.get(dev)
+    buf = buffers[-1] if buffers else None
     if buf is None or buf.numel() < need:
         if dev.type == "cuda" and torch.cuda.is_current_stream_capturing():
             return torch.ones_like(scores)
-        buf = torch.ones(max(need, 65536), dtype=torch.float32, device=dev)
-        _ONES_CACHE[dev] = buf
+        size = max(need, buf.numel() * 2 if buf is not None else 65536)
+        buf = torch.ones(size, dtype=torch.float32, device=dev)
+        if dev.type == "cuda":
+            ready = torch.cuda.Event()
+            ready.record(torch.cuda.current_stream(dev))
+            ready.synchronize()
+        _ONES_CACHE.setdefault(dev, []).append(buf)
     return buf[:need].view_as(scores)
 
 
@@ -127,6 +133,12 @@ class Nvfp4FusedMoe(OpWrapper):
         batch_invariant: bool = False,
         x_fp4: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
+        """Run fused NVFP4 routed experts and return FP32 token outputs.
+
+        When ``x_fp4`` is provided, pass ``(packed, x_sf)`` with linear
+        row-major E4M3 scales (``is_sf_swizzled_layout=False``), not swizzled
+        scales.
+        """
         ntokens, topk = expert_ids.shape
         if ntokens == 0:
             return scores.new_empty((0, out_features), dtype=torch.float32)
