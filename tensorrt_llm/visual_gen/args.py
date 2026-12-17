@@ -51,6 +51,17 @@ CacheBackendName = Literal["teacache", "cache_dit", "seacache"]
 DenoiseStep = Annotated[int, Field(ge=0, strict=True)]
 
 
+def _reject_activation_4over6(value: Any) -> Any:
+    """Reject Four Over Six activation quantization, which VisualGen does not support."""
+    if isinstance(value, dict):
+        enabled = value.get("activation_4over6") is not None
+    else:
+        enabled = getattr(value, "activation_4over6", None) is not None
+    if enabled:
+        raise ValueError("VisualGen does not support activation_4over6")
+    return value
+
+
 class LinearQuantConfig(QuantConfig):
     """Linear quantization configuration with per-step quantization exclusions."""
 
@@ -726,6 +737,11 @@ class VAEConfig(StrictBaseModel):
         ),
     )
 
+    @field_validator("quant_conv_config", mode="before")
+    @classmethod
+    def _validate_quant_conv_config(cls, value: Any) -> Any:
+        return _reject_activation_4over6(value)
+
 
 class ParallelConfig(StrictBaseModel):
     """Configuration for distributed parallelism across DiT-shaped models.
@@ -1371,6 +1387,7 @@ class VisualGenArgs(StrictBaseModel):
     @field_validator("quant_config", mode="before")
     @classmethod
     def _validate_quant_ignore_steps(cls, value: Any) -> Any:
+        _reject_activation_4over6(value)
         if isinstance(value, dict) and "ignore_steps" in value:
             LinearQuantConfig(
                 quant_algo=value.get("quant_algo"), ignore_steps=value["ignore_steps"]
