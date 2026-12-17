@@ -198,7 +198,7 @@ def weight_first_gemm(
 ) -> torch.Tensor:
     """out = act @ weight^T on the weight-first kernel at a split_k-1 CuTe DSL tactic.
 
-    Mirrors the non-split-K branch of FlashInfer 0.6.18's CuteDSLMxfp8GemmRunner.forward (operand swap, scale-factor
+    Mirrors the non-split-K branch of FlashInfer's CuteDSLMxfp8GemmRunner.forward (operand swap, scale-factor
     sizes, compile helper and launch), with its own compiled-kernel cache. `max_ctas` > 0 caps the persistent grid at
     that many CTAs (whole clusters, at least one).
     """

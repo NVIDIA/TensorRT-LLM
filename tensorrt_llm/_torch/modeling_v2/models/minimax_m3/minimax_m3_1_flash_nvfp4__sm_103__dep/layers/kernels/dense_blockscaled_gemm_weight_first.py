@@ -30,7 +30,7 @@
 # with modifications for FlashInfer integration.
 # Original: https://github.com/NVIDIA/TensorRT-LLM
 #
-# Weight-first variant: a copy of FlashInfer 0.6.18's flashinfer/gemm/kernels/dense_blockscaled_gemm_sm100.py
+# Weight-first variant: a copy of FlashInfer's flashinfer/gemm/kernels/dense_blockscaled_gemm_sm100.py
 # (Sm100BlockScaledPersistentDenseGemmKernel, renamed) with these changes for decode GEMMs whose weight is a model
 # parameter:
 #   - weight_prefetch_k_blocks != 0: before the grid-dependency wait, the TMA warp L2-prefetches the weight operand and

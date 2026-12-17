@@ -366,7 +366,7 @@ def mxfp8_quantize_early_launch(input: torch.Tensor) -> Optional[Tuple[torch.Ten
     """`flashinfer.mxfp8_quantize(input, True, 32, None, backend="cute-dsl")` with this kernel, or None when that call
     would not launch it (PDL unsupported, no rows, K not a multiple of 32, not 2-D bf16/fp16) or the contiguous input
     does not start on the 16-byte boundary the kernel's vector loads assume: the same outputs, shapes and dtypes as
-    FlashInfer 0.6.18's mxfp8_quantize_cute_dsl swizzled 128x4 branch."""
+    FlashInfer's mxfp8_quantize_cute_dsl swizzled 128x4 branch."""
     from flashinfer.utils import device_support_pdl
 
     if (
