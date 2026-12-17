@@ -1241,6 +1241,9 @@ class MultimodalParams:
                         SharedTensorContainer
                     handle_dict = SharedTensorContainer.from_tensor(
                         input_data).dump_to_dict()
+                    created_handles = kwargs.get("created_handles")
+                    if created_handles is not None:
+                        created_handles.append(handle_dict)
                     if self._require_verified_handles:
                         from tensorrt_llm.executor.zmq_wire.tensor_handles import \
                             VerifiedTensorHandle
@@ -1308,7 +1311,21 @@ class MultimodalParams:
         if data is None:
             return  # Nothing to convert
 
-        transformed_data = self._apply_tensor_operation(data, "to_handle")
+        created_handles: list[dict[str, Any]] = []
+        try:
+            transformed_data = self._apply_tensor_operation(
+                data, "to_handle", created_handles=created_handles)
+        except BaseException:
+            if created_handles:
+                from tensorrt_llm._torch.shared_tensor import \
+                    SharedTensorContainer
+                for handle in created_handles:
+                    try:
+                        SharedTensorContainer.release_dict(handle)
+                    except Exception as error:
+                        logger.error(
+                            f"Failed to release multimodal handle: {error}")
+            raise
         setattr(self, element, transformed_data)
 
     def to_tensor(self, element: str) -> None:

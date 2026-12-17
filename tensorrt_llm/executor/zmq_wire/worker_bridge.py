@@ -1473,6 +1473,19 @@ def worker_decode_raw_frame(
     return []
 
 
+def _cleanup_failed_request_resources(req_proto: pb.request_pb2.Request) -> None:
+    """Clean up SHM segments and external tensor handles for a failed request decode."""
+    unlink_untracked_shm(shm_locations_in(req_proto))
+    released_exports: set[int] = set()
+    for tensor_handle in external_tensor_handles_in(req_proto.mm):
+        if tensor_handle.HasField("request_export_index"):
+            index = tensor_handle.request_export_index
+            if index in released_exports:
+                continue
+            released_exports.add(index)
+        release_external_tensor_handle(tensor_handle)
+
+
 def _decode_and_reconstruct_or_error(
     req_proto: pb.request_pb2.Request,
     worker: object,
@@ -1539,21 +1552,13 @@ def _decode_and_reconstruct_or_error(
     ) as exc:
         # Clean up any SHM segments referenced by this request that were not yet unlinked before
         # decode failed (already-unlinked segments raise FileNotFoundError and are ignored).
-        unlink_untracked_shm(shm_locations_in(req_proto))
-        released_exports: set[int] = set()
-        for tensor_handle in external_tensor_handles_in(req_proto.mm):
-            if tensor_handle.HasField("request_export_index"):
-                index = tensor_handle.request_export_index
-                if index in released_exports:
-                    continue
-                released_exports.add(index)
-            release_external_tensor_handle(tensor_handle)
+        _cleanup_failed_request_resources(req_proto)
         logger.error("Failed to decode/rebuild serve_engine.v1 request %s: %s", handle, exc)
         if isinstance(exc, OSError):
             return ErrorResponse(handle, "Invalid request: shared memory or I/O error", handle)
         return ErrorResponse(handle, f"Invalid request: {exc}", handle)
     except BaseException:
-        unlink_untracked_shm(shm_locations_in(req_proto))
+        _cleanup_failed_request_resources(req_proto)
         raise
 
 

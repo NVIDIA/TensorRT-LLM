@@ -3008,3 +3008,62 @@ def test_two_hop_torch_shm_preserves_inferred_host_across_distinct_hosts(
     rebuilt.multimodal_params.to_tensor("multimodal_data")
     (restored,) = rebuilt.multimodal_params.embeddings
     torch.testing.assert_close(restored, tensor)
+
+
+def test_to_handle_rolls_back_created_handles_on_partial_export_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    released = _record_releases(monkeypatch)
+    created: list[dict[str, object]] = []
+    real_from_tensor = SharedTensorContainer.from_tensor
+
+    def _fail_second_export(tensor: torch.Tensor) -> SharedTensorContainer:
+        if created:
+            raise RuntimeError("second export failed")
+        container = real_from_tensor(tensor)
+
+        class _RecordingContainer:
+            def dump_to_dict(self) -> dict[str, object]:
+                handle = container.dump_to_dict()
+                created.append(handle)
+                return handle
+
+        return _RecordingContainer()  # type: ignore[return-value]
+
+    monkeypatch.setattr(SharedTensorContainer, "from_tensor", staticmethod(_fail_second_export))
+    first, second = torch.ones(2), torch.zeros(2)
+    params = MultimodalParams(multimodal_data={"video": (first, second)})
+    with pytest.raises(RuntimeError, match="second export failed"):
+        params.to_handle("multimodal_data")
+    assert len(created) == 1
+    assert released == created
+    assert params.multimodal_data == {"video": (first, second)}
+
+
+def test_worker_decode_base_exception_releases_external_tensor_handles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tensorrt_llm.executor.zmq_wire.worker_bridge as worker_bridge
+
+    released = _record_releases(monkeypatch)
+    handle = SharedTensorContainer.from_tensor(torch.ones(2)).dump_to_dict()
+    req = _request(
+        MultimodalParams(multimodal_data={"multimodal_embedding": [handle]}),
+        dp=DisaggregatedParams(
+            request_type="context_only",
+            multimodal_embedding_handles=[handle],
+            multimodal_hashes=[[1] * 8],
+        ),
+        request_id=605,
+    )
+    queue = _Queue()
+    proxy_send_request(queue, req, mode="strict")
+    (raw,) = queue.sent
+
+    def _boom(*_args: object, **_kwargs: object) -> object:
+        raise KeyError("unexpected decode bug")
+
+    monkeypatch.setattr(worker_bridge, "_reconstruct_generation_request", _boom)
+    with pytest.raises(KeyError, match="unexpected decode bug"):
+        worker_decode_raw_frame(raw, queue.hmac_key, strict=True)
+    assert released == [_with_host(handle)]
