@@ -898,6 +898,123 @@ def test_external_caller_cannot_hide_a_test_reference(tmp_path: Path) -> None:
     assert "unbounded test reference" in result.reason
 
 
+_CACHED = """import functools
+@functools.cache
+def lookup(key):
+    return key
+"""
+_FORWARDED = '''import functools
+@functools.cache
+def lookup_cached(device, key):
+    return key
+
+def lookup(key):
+    """Look up the current device."""
+    return lookup_cached(current_device(), key)
+
+lookup.cache_clear = lookup_cached.cache_clear
+'''
+
+
+@pytest.mark.parametrize(
+    ("imports", "decorator", "method"),
+    [
+        ("import functools", "functools.cache", "cache_clear"),
+        ("import functools as ft", "ft.lru_cache(maxsize=None)", "cache_info"),
+        ("from functools import lru_cache as memo", "memo", "cache_parameters"),
+    ],
+)
+def test_cache_forwarding_verifies_stdlib_decorator(
+    imports: str, decorator: str, method: str
+) -> None:
+    before, after = [
+        source.replace("import functools", imports)
+        .replace("functools.cache", decorator)
+        .replace("cache_clear", method)
+        for source in (_CACHED, _FORWARDED)
+    ]
+    phases = analyze_execution_phases(after, before)
+    assert phases.forwards_cache_methods
+    assert not phases.changed_import_effects
+    assert phases.runtime_qualnames == {"lookup", "lookup_cached"}
+
+
+@pytest.mark.parametrize(
+    "after",
+    [
+        _FORWARDED.replace("import functools", "import custom as functools"),
+        _FORWARDED.replace("import functools", "import functools\nfunctools = proxy"),
+        _FORWARDED.replace("import functools", "import functools\nfunctools.cache = register"),
+        _FORWARDED.replace("@functools.cache", "@functools.lru_cache(maxsize=compute())"),
+        _FORWARDED.replace("return lookup_cached(", "return other("),
+        _FORWARDED.replace("device, key):", "device, key=register()):"),
+        _FORWARDED.replace("device, key):", "device: register(), key):"),
+        _FORWARDED.replace("def lookup(key):", "def lookup(key) -> register():"),
+        _FORWARDED.replace("lookup_cached.cache_clear", "lookup_cached.cache_info"),
+        _FORWARDED.replace("cache_clear", "callback"),
+        _FORWARDED.replace("lookup.cache_clear =", "other.cache_clear ="),
+        _FORWARDED.replace("def lookup(key)", "@decorator\ndef lookup(key)"),
+        _FORWARDED + "register(lookup)\n",
+        _FORWARDED + "lookup_cached = proxy\n",
+        _FORWARDED + "lookup.cache_clear = proxy\n",
+    ],
+)
+def test_unverified_cache_forwarding_requires_full_run(
+    setup_case: Case, tmp_path: Path, after: str
+) -> None:
+    path, source, _, _ = setup_case
+    source.write_text(after)
+    result = CoverageSelector(_DB(), tmp_path, allow_import_sanity=True).decide(
+        [path], {path: _diff(_CACHED, after)}
+    )
+    assert not result.ok
+    assert "import-executed change" in result.reason
+
+
+def test_cache_forwarding_preserves_file_importer_and_control_tests(
+    setup_case: Case, tmp_path: Path
+) -> None:
+    path, source, _, _ = setup_case
+    source.write_text(_FORWARDED)
+    (source.parent / "consumer.py").write_text("from .helper import lookup\n")
+    test_dir = tmp_path / "tests/integration/defs"
+    test_dir.mkdir(parents=True)
+    (test_dir / "test_clear.py").write_text(
+        "from tensorrt_llm.helper import lookup\nlookup.cache_clear()\n"
+    )
+    (test_dir / "test_consumer.py").write_text("import tensorrt_llm.consumer\n")
+
+    class CacheDB(_DB):
+        def known_by_family(self) -> dict[str, set[str]]:
+            return {
+                "A10-PyTorch": {
+                    f"test_{key}.py::test_run"
+                    for key in ("local", "caller", "clear", "consumer", "other")
+                }
+            }
+
+        def tests_touching_file(self, file: str) -> set[str]:
+            name = {path: "local", "tensorrt_llm/consumer.py": "caller"}[file]
+            return {f"A10-PyTorch-1/test_{name}.py::test_run"}
+
+    diffs = {path: _diff(_CACHED, _FORWARDED)}
+    db = CacheDB()
+    result = CoverageSelector(
+        db, tmp_path, allow_import_sanity=True, no_data_policy="ignore"
+    ).decide([path], diffs)
+    assert result.ok, result.reason
+    assert result.expanded_import_files == {path: "cache method forwarding"}
+    assert result.import_sanity_files == {path}
+    assert result.impacted["A10-PyTorch"] == db.known_by_family()["A10-PyTorch"] - {
+        "test_other.py::test_run"
+    }
+    assert not CoverageSelector(db, tmp_path).decide([path], diffs).ok
+    (test_dir / "conftest.py").write_text("from tensorrt_llm.helper import lookup\n")
+    result = CoverageSelector(db, tmp_path, allow_import_sanity=True).decide([path], diffs)
+    assert not result.ok
+    assert "unbounded test reference" in result.reason
+
+
 _KERNEL = """import cutlass.cute as dsl
 class Tile:
     @dsl.kernel
