@@ -34,6 +34,23 @@ from tensorrt_llm.llmapi.llm_args import CheckpointIOPolicy
 pytestmark = pytest.mark.cpu_only
 
 
+def test_guided_decoder_installation() -> None:
+    from tensorrt_llm._torch.pyexecutor.guided_decoder import CapturableGuidedDecoder
+    from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+
+    decoder = Mock(spec=CapturableGuidedDecoder)
+    target = Target.__new__(Target)
+    torch.nn.Module.__init__(target)
+    target.spec_worker = None
+    assert target.set_guided_decoder(decoder) is False
+
+    worker = DFlashWorker.__new__(DFlashWorker)
+    torch.nn.Module.__init__(worker)
+    target.spec_worker = worker
+    assert target.set_guided_decoder(decoder) is True
+    assert worker.guided_decoder is decoder
+
+
 def test_draft_position_capacity():
     from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.modeling import (
         _draft_position_capacity,
