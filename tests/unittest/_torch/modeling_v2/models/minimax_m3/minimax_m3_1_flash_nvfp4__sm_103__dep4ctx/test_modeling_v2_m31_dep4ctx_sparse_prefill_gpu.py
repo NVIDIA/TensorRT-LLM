@@ -104,7 +104,8 @@ def _scale(value):
 def test_sparse_prefill_matches_the_packaged_entry_point():
     gen = torch.Generator(device="cuda").manual_seed(0)
     q, k, v, scales, table, selection = _step(gen)
-    k_global, v_global = _scale(1.0), _scale(0.75)
+    # Non-unit global scales, so a launcher that drops either one fails the comparison.
+    k_global, v_global = _scale(0.625), _scale(0.75)
     cu_q = torch.tensor([0, QO_LENS[0], sum(QO_LENS)], dtype=torch.int32, device="cuda")
     cu_kv = torch.tensor([0, KV_LENS[0], sum(KV_LENS)], dtype=torch.int32, device="cuda")
     seq_lens = torch.tensor(KV_LENS, dtype=torch.int32, device="cuda")

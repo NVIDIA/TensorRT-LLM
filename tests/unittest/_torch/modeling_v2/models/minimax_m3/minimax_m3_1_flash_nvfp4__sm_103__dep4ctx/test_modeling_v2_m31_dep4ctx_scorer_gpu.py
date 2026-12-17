@@ -7,7 +7,7 @@ For random E4M3 index-Q and index-K over single- and multi-request prefill steps
 * the Q8KV8 page maxima equal an FP32 PyTorch reference on every cell the select reads;
 * the top-k table equals the select contract on those maxima bit for bit, for every chunk count the plan can pick;
 * the step's plan takes the top-k path exactly on the tile-select shapes;
-* a layer with BF16 index-Q gets None from the hooked select, so the family path runs.
+* a layer with BF16 index-Q gets None from the hooked select before any scorer plan is built.
 """
 
 import importlib.util
@@ -156,7 +156,7 @@ def test_scorer_selects_the_reference_blocks(qo_lens, kv_lens):
         assert torch.equal(scorer._topk(step, q, k, n_valid), reference)
 
 
-def test_a_bf16_index_q_layer_is_declined():
+def test_a_bf16_index_q_layer_gets_no_scorer_plan():
     qo_lens, kv_lens = (300,), (40_000,)
     q, k, n_valid = _step(qo_lens, kv_lens, seed=7)
     config = SimpleNamespace(
@@ -167,7 +167,9 @@ def test_a_bf16_index_q_layer_is_declined():
     kv_cpu = torch.tensor(kv_lens, dtype=torch.int32)
     offset_cpu = kv_cpu - qo_cpu
     kv_indices = torch.arange(int(k.shape[0]), dtype=torch.int32, device="cuda")
+    scorer._STEP.update(key=None, plan=None)
     table = indexer.select_prefill_hooked(
         q.to(torch.bfloat16), k, qo_cpu, kv_cpu, offset_cpu, kv_indices, n_valid
     )
     assert table is None
+    assert scorer._STEP == {"key": None, "plan": None}

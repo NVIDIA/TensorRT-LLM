@@ -52,6 +52,7 @@ def _device_tables(monkeypatch, cls, h2d_active: bool) -> bool:
     "cls, h2d_active, expected",
     [
         (Meta, False, True),
+        (Meta, True, False),
         (_NoTables, False, False),
     ],
 )
