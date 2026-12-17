@@ -1022,3 +1022,123 @@ def test_verify_qa_and_waives_reject_direct_unittest_wrapper(mod, tmp_path, monk
     )
     with pytest.raises(ValueError, match="waive unit tests via 'unittest/\\.\\.\\.' entries"):
         mod.verify_waive_list(str(tmp_path), mod.argparse.Namespace(l0=False, qa=False))
+
+
+# --------------------------------------------------------------------------
+# agg_unit_mem_df.csv rows
+# --------------------------------------------------------------------------
+
+_WORKER_FILE_HEADER = "unittest_case_name,gpu,parallel_factor,comment\n"
+
+
+def _worker_layout(tmp_path, rows: list[str], b200_entries: list[str], cpu_entries=()):
+    """Create test-db files for B200 and CPU and a worker file; return (lists_dir, base)."""
+    test_db = tmp_path / "lists" / "test-db"
+    test_db.mkdir(parents=True)
+    for name, entries in (("l0_b200.yml", b200_entries), ("l0_cpu.yml", cpu_entries)):
+        (test_db / name).write_text(
+            "version: 0.0.1\n"
+            f"{name[:-4]}:\n"
+            "- condition: {}\n"
+            "  tests:\n" + "".join(f"  - {entry}\n" for entry in entries),
+            encoding="utf-8",
+        )
+    base = tmp_path / "defs"
+    base.mkdir()
+    (base / "agg_unit_mem_df.csv").write_text(
+        _WORKER_FILE_HEADER + "".join(f"{row}\n" for row in rows), encoding="utf-8"
+    )
+    return str(test_db.parent), str(base)
+
+
+def test_worker_rows_that_apply_to_entries_pass(mod, tmp_path):
+    lists_dir, base = _worker_layout(
+        tmp_path,
+        [
+            "unittest/a,NVIDIA B200,4,",
+            '"unittest/b.py -k ""x or y""",NVIDIA B200,2,',
+            "unittest/c/**,NVIDIA B200,8,",
+            "unittest/d/**,CPU,8,",
+        ],
+        [
+            "unittest/a --ignore=unittest/a/test_x.py TIMEOUT (30)",
+            'unittest/b.py -k "x or y" ISOLATION',
+            "unittest/c/sub/test_e.py::test_f # a comment",
+        ],
+        ["unittest/d"],
+    )
+
+    assert mod._validate_unittest_worker_rows(lists_dir, base) == []
+
+
+@pytest.mark.parametrize(
+    ("row", "error"),
+    [
+        ("unittest/gone,NVIDIA B200,4,", "UNUSED UNITTEST WORKER ROW"),
+        ("unittest/a -k x,NVIDIA B200,4,", "UNUSED UNITTEST WORKER ROW"),
+        ("unittest/empty/**,NVIDIA B200,4,", "UNUSED UNITTEST WORKER ROW"),
+        ("unittest/a,NVIDIA H100,4,", "UNKNOWN UNITTEST WORKER GPU"),
+        ("unittest/a,NVIDIA B200,0,", "INVALID UNITTEST WORKER ROW"),
+        ("unittest/a,NVIDIA B200,four,", "INVALID UNITTEST WORKER FILE"),
+    ],
+)
+def test_worker_row_errors(mod, tmp_path, row, error):
+    lists_dir, base = _worker_layout(tmp_path, [row], ["unittest/a"])
+
+    errors = mod._validate_unittest_worker_rows(lists_dir, base)
+
+    assert len(errors) == 1
+    assert errors[0].startswith(error)
+
+
+def test_duplicate_and_ambiguous_worker_rows(mod, tmp_path):
+    lists_dir, base = _worker_layout(
+        tmp_path,
+        [
+            "unittest/a,NVIDIA B200,4,",
+            "unittest/a --ignore=unittest/a/test_x.py,NVIDIA B200,8,",
+            "unittest/a/**,NVIDIA B200,8,",
+        ],
+        ["unittest/a", "unittest/a/test_b.py"],
+    )
+
+    errors = mod._validate_unittest_worker_rows(lists_dir, base)
+
+    assert [error.split(":")[0] for error in errors] == [
+        "DUPLICATE UNITTEST WORKER ROW",
+        "AMBIGUOUS UNITTEST WORKER ROWS",
+    ]
+
+
+def test_validate_test_lists_reports_unused_worker_rows(mod, tmp_path):
+    lists_dir, base = _worker_layout(tmp_path, ["unittest/gone,NVIDIA B200,4,"], ["unittest/a"])
+
+    errors, _, _, _ = mod.validate_test_lists(lists_dir, base)
+
+    assert [error.split(":")[0] for error in errors] == ["UNUSED UNITTEST WORKER ROW"]
+
+
+def test_validate_without_worker_file_skips_the_worker_check(mod, tmp_path):
+    lists_dir, base = _worker_layout(tmp_path, [], ["unittest/a"])
+    (Path(base) / "agg_unit_mem_df.csv").unlink()
+
+    assert mod._validate_unittest_worker_rows(lists_dir, base) == []
+
+
+def test_test_db_unittest_entries_read_lines_like_yaml(mod):
+    """The line reader must see the same unittest/ entries as a YAML parser."""
+    yaml = pytest.importorskip("yaml")
+    test_db = REPO_ROOT / "tests" / "integration" / "test_lists" / "test-db"
+
+    from_lines = mod._test_db_unittest_entries(str(test_db))
+
+    for path in sorted(test_db.glob("*.yml")):
+        from_yaml = []
+        for key, blocks in yaml.safe_load(path.read_text(encoding="utf-8")).items():
+            if key == "version" or not isinstance(blocks, list):
+                continue
+            for block in blocks:
+                for test in block.get("tests") or []:
+                    if isinstance(test, str) and test.startswith("unittest/"):
+                        from_yaml.append(mod._TEST_DB_DIRECTIVES.sub("", test).strip())
+        assert from_lines[path.name] == from_yaml, path.name
