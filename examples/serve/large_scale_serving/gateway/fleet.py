@@ -19,13 +19,133 @@ import asyncio
 import collections
 import fcntl
 import glob
+import ipaddress
 import json
 import os
 import re
+import threading
 import time
 
 from .protocol import DEFAULT_POOL, LAST_RESORT_MIN_REMAINING, LOG, finite_float, fmt_time
 from .router import DEFAULT_KEY_SOURCES, PolicyDir, Router, known_policies
+
+
+class _SnapshotRecords(list):
+    """Registration list stamped with the Fleet sequence when the disk read started."""
+
+    def __init__(self, items=(), seq=None):
+        super().__init__(items)
+        self.seq = seq
+
+
+def _parse_url(raw_url):
+    """Normalise and validate `http://host:port` with a valid host/IP and TCP port (1..65535)."""
+    if not isinstance(raw_url, str) or any(ch.isspace() for ch in raw_url):
+        raise ValueError("unusable url %r" % (raw_url,))
+    url = raw_url.rstrip("/")
+    if not url.startswith("http://"):
+        raise ValueError("unusable url %r" % url)
+    authority = url[len("http://") :]
+    if not authority or any(ch in authority for ch in "/?#@\\"):
+        raise ValueError("unusable url %r" % url)
+    if authority.startswith("["):
+        end = authority.find("]")
+        if end < 0 or end + 2 > len(authority) or authority[end + 1] != ":":
+            raise ValueError("unusable url %r" % url)
+        host = authority[1:end]
+        port_str = authority[end + 2 :]
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError as exc:
+            raise ValueError("unusable host %r in url %r" % (host, url)) from exc
+    else:
+        if ":" not in authority:
+            raise ValueError("unusable url %r" % url)
+        host, port_str = authority.rsplit(":", 1)
+        if not host or ":" in host or len(host) > 253:
+            raise ValueError("unusable url %r" % url)
+        labels = host.split(".")
+        if not all(
+            1 <= len(label) <= 63
+            and re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?", label)
+            for label in labels
+        ):
+            raise ValueError("unusable host %r in url %r" % (host, url))
+    if not port_str.isdigit():
+        raise ValueError("unusable port %r in url %r" % (port_str, url))
+    port = int(port_str)
+    if port < 1 or port > 65535:
+        raise ValueError("unusable port %d in url %r" % (port, url))
+    return url, host, port
+
+
+def _safe_end_time(raw_end):
+    """Best-effort finite float parse for pre-validation identity checks."""
+    if raw_end is None:
+        return 0.0
+    try:
+        val = float(raw_end)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return val if val == val and abs(val) != float("inf") else 0.0
+
+
+def _matches_retired_identity(
+    retired_identities,
+    run_dir,
+    end_time,
+    run_id,
+    current_run_dir,
+    current_run_id,
+    current_end_time=0.0,
+):
+    """Return True when an incoming record matches an already-retired predecessor run."""
+    if (
+        run_dir == current_run_dir
+        and run_id == current_run_id
+        and (
+            (current_run_id and run_id == current_run_id)
+            or end_time == current_end_time
+            or (current_end_time > 0 and end_time <= 0)
+        )
+    ):
+        return False
+    for r_dir, r_end, r_id in retired_identities:
+        if r_id:
+            if run_id == r_id:
+                return True
+        elif not run_id:
+            if r_dir and run_dir == r_dir:
+                if r_dir != current_run_dir:
+                    return True
+                if r_end > 0 and (
+                    (current_run_id and end_time <= r_end)
+                    or (not current_run_id and end_time == r_end)
+                ):
+                    return True
+                if r_end <= 0 and current_run_id and end_time <= 0:
+                    return True
+            elif (
+                not r_dir
+                and current_run_id
+                and ((r_end > 0 and end_time <= r_end) or (r_end <= 0 and end_time <= 0))
+            ):
+                return True
+    return False
+
+
+def _matches_expected_identity(expected, run_dir, end_time, run_id):
+    """Return True when an incoming record matches the replacement identity observed by supervisor."""
+    exp_dir, exp_end, exp_id = unpack_quitting_meta(expected)
+    if exp_id or run_id:
+        if exp_id != run_id:
+            return False
+        if exp_dir and run_dir and run_dir != exp_dir:
+            return False
+        return True
+    if exp_dir and run_dir and run_dir != exp_dir:
+        return False
+    return end_time == exp_end
 
 
 class Backend:
@@ -38,7 +158,7 @@ class Backend:
         # says about itself: a record that could name its own pool could hand
         # its lifecycle to another fleet's supervisor. Routing never reads it.
         self.pool = pool
-        self.url = record["url"].rstrip("/")
+        self.url, self.host, self.port = _parse_url(record["url"])
         self.run_dir = record.get("run_dir", "")
         raw_run_id = record.get("run_id")
         self.run_id = raw_run_id.strip() if isinstance(raw_run_id, str) else ""
@@ -57,14 +177,56 @@ class Backend:
         # about seven samples, and every one of those 192 was a 502 somebody
         # had to retry.
         self.refusals = []
-        # Probing resolves the URL once; every request reuses host/port.
-        match = re.match(r"^http://([^:/]+):(\d+)$", self.url)
-        if not match:
-            raise ValueError("unusable url %r" % self.url)
-        self.host = match.group(1)
-        self.port = int(match.group(2))
+        # Incremented whenever health is invalidated so an in-flight probe from
+        # an earlier run or address cannot mark the replacement healthy.
+        self.health_epoch = 0
+        # Set when a replacement run is observed before discovery has refreshed
+        # this Backend's cached identity/address; blocks probing the old address
+        # and prevents a stale discovery snapshot of `stale_identity` from
+        # re-enabling probes.
+        self.awaiting_rediscovery = False
+        self.stale_identity = None
+        self.expected_identity = None
+        self.min_rediscovery_seq = None
+        self.retired_identities = collections.deque(maxlen=16)
+        self.from_disk = False
 
-    def refresh(self, record):
+    def reset_health(
+        self,
+        *,
+        awaiting_rediscovery=None,
+        stale_identity=None,
+        expected_identity=None,
+        min_rediscovery_seq=None,
+    ):
+        """Require a fresh health probe before routing traffic to this backend."""
+        self.healthy = False
+        self.timeouts = 0
+        self.healthy_since = 0.0
+        self.refusals = []
+        self.health_epoch += 1
+        if awaiting_rediscovery is True:
+            self.awaiting_rediscovery = True
+            self.stale_identity = (
+                (self.run_dir or "", float(self.end_time or 0.0), self.run_id or "")
+                if stale_identity is None
+                else stale_identity
+            )
+            if expected_identity is not None:
+                self.expected_identity = expected_identity
+            if min_rediscovery_seq is not None:
+                self.min_rediscovery_seq = (
+                    min_rediscovery_seq
+                    if self.min_rediscovery_seq is None
+                    else max(self.min_rediscovery_seq, min_rediscovery_seq)
+                )
+        elif awaiting_rediscovery is False:
+            self.awaiting_rediscovery = False
+            self.stale_identity = None
+            self.expected_identity = None
+            self.min_rediscovery_seq = None
+
+    def refresh(self, record, snapshot_seq=None):
         """Take every mutable field, not just state and heartbeat.
 
         A registration file is rewritten as the job learns about itself. Two
@@ -77,35 +239,120 @@ class Backend:
         gateway proxying a dead address while a fresh heartbeat keeps the entry
         from ever being retired.
         """
-        self.state = record.get("state", self.state)
-        self.heartbeat = finite_float(record.get("heartbeat"), "heartbeat")
         raw_run_id = record.get("run_id")
         new_run_id = raw_run_id.strip() if isinstance(raw_run_id, str) else ""
         new_run_dir = record.get("run_dir", self.run_dir)
+        raw_end = record.get("end_time")
+        safe_end = _safe_end_time(raw_end)
+        new_manual = bool(record.get("manual"))
+        # A stamped snapshot taken after supervisor observed a replacement
+        # (`snapshot_seq >= min_rediscovery_seq`) is strictly newer than the
+        # invalidated run and always supersedes it (even for legacy runs with
+        # an earlier `end_time`), with zero synchronous disk I/O.
+        post_barrier = bool(
+            self.awaiting_rediscovery
+            and snapshot_seq is not None
+            and self.min_rediscovery_seq is not None
+            and snapshot_seq >= self.min_rediscovery_seq
+        )
         run_replaced = bool(
             new_run_id != self.run_id
             or (self.run_dir and new_run_dir and new_run_dir != self.run_dir)
+            or (self.manual and not new_manual)
+            or (not (self.run_id and new_run_id) and self.end_time > 0 and safe_end > self.end_time)
         )
-        raw_end = record.get("end_time")
+        if (
+            post_barrier
+            and not run_replaced
+            and (
+                new_run_dir != self.run_dir
+                or safe_end != self.end_time
+                or new_run_id != self.run_id
+            )
+        ):
+            run_replaced = True
+        if self.awaiting_rediscovery:
+            if (
+                snapshot_seq is not None
+                and self.min_rediscovery_seq is not None
+                and snapshot_seq < self.min_rediscovery_seq
+            ):
+                # Snapshot read before supervisor observed the replacement.
+                return
+            if not post_barrier:
+                if not run_replaced and (
+                    self.stale_identity is None
+                    or is_same_live_run(
+                        self.stale_identity,
+                        run_dir=new_run_dir,
+                        end_time=safe_end,
+                        run_id=new_run_id,
+                    )
+                ):
+                    return
+                if self.expected_identity is not None and not _matches_expected_identity(
+                    self.expected_identity, new_run_dir, safe_end, new_run_id
+                ):
+                    return
+        elif snapshot_seq is None and _matches_retired_identity(
+            self.retired_identities,
+            new_run_dir,
+            safe_end,
+            new_run_id,
+            self.run_dir,
+            self.run_id,
+            self.end_time,
+        ):
+            return
+        try:
+            new_heartbeat = finite_float(record.get("heartbeat"), "heartbeat")
+            if run_replaced or post_barrier:
+                new_end_time = finite_float(raw_end, "end_time")
+            else:
+                new_end_time = finite_float(raw_end or self.end_time, "end_time")
+            # Normalised the same way as in __init__, so a rewrite that differs
+            # only by a trailing slash does not read as a move. An explicit null
+            # or empty `"url"` fails validation atomically without mutating fields.
+            has_url = "url" in record
+            raw_url = record.get("url")
+            parsed_url = None
+            url_changed = False
+            if run_replaced or post_barrier or has_url:
+                parsed_url = _parse_url(raw_url)
+                url_changed = parsed_url[0] != self.url
+        except (ValueError, TypeError, AttributeError, OverflowError):
+            if run_replaced or post_barrier:
+                # An explicit replacement with broken fields must not keep
+                # routing traffic via the previous run's healthy state; advance
+                # the sequence barrier so a valid subsequent snapshot can recover.
+                next_seq = snapshot_seq + 1 if snapshot_seq is not None else None
+                self.reset_health(awaiting_rediscovery=True, min_rediscovery_seq=next_seq)
+            raise
         if run_replaced:
-            self.end_time = finite_float(raw_end, "end_time")
+            self.retired_identities.append(
+                (self.run_dir or "", float(self.end_time or 0.0), self.run_id or "")
+            )
+            if self.expected_identity is not None and not _matches_expected_identity(
+                self.expected_identity, new_run_dir, new_end_time, new_run_id
+            ):
+                self.retired_identities.append(self.expected_identity)
+        if run_replaced:
+            self.state = record.get("state") or ""
         else:
-            self.end_time = finite_float(raw_end or self.end_time, "end_time")
+            self.state = record.get("state", self.state)
+        self.heartbeat = new_heartbeat
+        self.end_time = new_end_time
         self.run_dir = new_run_dir
         self.run_id = new_run_id
-        self.manual = bool(record.get("manual"))
-        # Normalised the same way as in __init__, so a rewrite that differs
-        # only by a trailing slash does not read as a move.
-        url = (record.get("url") or "").rstrip("/")
-        if url and url != self.url:
-            match = re.match(r"^http://([^:/]+):(\d+)$", url)
-            if not match:
-                LOG.warning("ignoring unusable url %r for %s", url, self.job_id)
-            else:
-                LOG.info("%s moved from %s to %s", self.job_id, self.url, url)
-                self.url = url
-                self.host = match.group(1)
-                self.port = int(match.group(2))
+        self.manual = new_manual
+        if url_changed and parsed_url is not None:
+            new_url, new_host, new_port = parsed_url
+            LOG.info("%s moved from %s to %s", self.job_id, self.url, new_url)
+            self.url = new_url
+            self.host = new_host
+            self.port = new_port
+        if run_replaced or url_changed or self.awaiting_rediscovery:
+            self.reset_health(awaiting_rediscovery=False)
 
 
 # ---------------------------------------------------------------------------
@@ -294,7 +541,12 @@ def is_same_quitting_run(meta, backend=None, *, run_dir=None, end_time=None, run
 
 
 def is_same_live_run(prev_meta, backend=None, *, run_dir=None, end_time=None, run_id=None):
-    """Return False when a live backend's identity changed (including legacy <-> run_id transitions)."""
+    """Return False when a live backend's identity changed (including legacy <-> run_id transitions).
+
+    For legacy (no `run_id`) backends, moving `end_time` forward indicates a same-dir
+    requeue replacement, whereas shortening `end_time` (preemption grace notice)
+    preserves the same live run.
+    """
     if not prev_meta:
         return True
     if run_dir is None and backend is not None:
@@ -309,9 +561,50 @@ def is_same_live_run(prev_meta, backend=None, *, run_dir=None, end_time=None, ru
         return False
     if saved_run_dir and run_dir and run_dir != saved_run_dir:
         return False
-    if saved_end_time > 0 and end_time is not None and end_time > saved_end_time:
+    if (
+        not (saved_run_id and run_id)
+        and saved_end_time > 0
+        and end_time is not None
+        and end_time > saved_end_time
+    ):
         return False
     return True
+
+
+def reset_backend_health(
+    backend, *, awaiting_rediscovery=None, expected_identity=None, min_rediscovery_seq=None
+):
+    """Invalidate health on a Backend (or duck-typed stub) so a fresh probe is required."""
+    if backend is None:
+        return
+    reset = getattr(backend, "reset_health", None)
+    if callable(reset):
+        try:
+            reset(
+                awaiting_rediscovery=awaiting_rediscovery,
+                expected_identity=expected_identity,
+                min_rediscovery_seq=min_rediscovery_seq,
+            )
+        except TypeError:
+            reset()
+            if awaiting_rediscovery is not None:
+                backend.awaiting_rediscovery = bool(awaiting_rediscovery)
+            if expected_identity is not None:
+                backend.expected_identity = expected_identity
+            if min_rediscovery_seq is not None:
+                backend.min_rediscovery_seq = min_rediscovery_seq
+        return
+    backend.healthy = False
+    backend.timeouts = 0
+    backend.healthy_since = 0.0
+    backend.refusals = []
+    backend.health_epoch = getattr(backend, "health_epoch", 0) + 1
+    if awaiting_rediscovery is not None:
+        backend.awaiting_rediscovery = bool(awaiting_rediscovery)
+    if expected_identity is not None:
+        backend.expected_identity = expected_identity
+    if min_rediscovery_seq is not None:
+        backend.min_rediscovery_seq = min_rediscovery_seq
 
 
 def clear_quitting_state(state, job_id, *, clear_draining=True):
@@ -373,6 +666,7 @@ class Fleet:
         # rather than the Backend so a job that re-registers cannot reset its
         # own budget by being rediscovered.
         self.revived = {}
+        self.revived_meta = {}
         # job_id -> (run_dir, retired_at) for backends that left the table.
         # revive_dead_backends cannot see these: a preempted deployment takes
         # its controller with it, and the controller is what deletes the
@@ -397,6 +691,9 @@ class Fleet:
         # (job id, pool) pairs already reported as registered in two pools, so
         # a stray copy of a registration says so once rather than every sweep.
         self._collisions = set()
+        self._snapshot_seq = 0
+        self._snapshot_seq_lock = threading.Lock()
+        self._last_discover_seq = 0
         # Lifecycle authority, which is not routing authority: during a handover
         # two gateways both route, and only the one holding this may act on the
         # fleet. It lives here rather than in main_async because "everything the
@@ -498,6 +795,12 @@ class Fleet:
         self.users = names
 
     # -- discovery --------------------------------------------------------
+    def next_snapshot_seq(self):
+        """Return a strictly increasing sequence number for snapshot ordering."""
+        with self._snapshot_seq_lock:
+            self._snapshot_seq += 1
+            return self._snapshot_seq
+
     def read_registrations(self):
         """Read the registration directory. Blocking, and nothing else.
 
@@ -511,6 +814,7 @@ class Fleet:
 
         Every pool's directory, the default first: (path, record, pool).
         """
+        seq = self.next_snapshot_seq()
         records = []
         for pool, fleet_dir in self.pool_dirs():
             for path in glob.glob(os.path.join(fleet_dir, "*.json")):
@@ -523,7 +827,7 @@ class Fleet:
                     # quiet: this is expected and would otherwise log on
                     # every sweep.
                     continue
-        return records
+        return _SnapshotRecords(records, seq=seq)
 
     # -- pools ------------------------------------------------------------
     def pool_names(self):
@@ -634,6 +938,13 @@ class Fleet:
         seen = set()
         if records is None:
             records = self.read_registrations()
+        seq = getattr(records, "seq", None)
+        if seq is not None:
+            if seq < self._last_discover_seq:
+                # Out-of-order sweep from an earlier read_registrations() call:
+                # drop in O(1) without touching backends or disk.
+                return
+            self._last_discover_seq = seq
         for item in records:
             path, record = item[0], item[1]
             pool = item[2] if len(item) > 2 else DEFAULT_POOL
@@ -646,15 +957,58 @@ class Fleet:
                 continue
             try:
                 job_id = str(record.get("job_id", ""))
-                heartbeat = finite_float(record.get("heartbeat"), "heartbeat")
             except (ValueError, TypeError) as exc:
-                # One unusable field must not cost every other backend its
-                # sweep, so the failure stays local to this file.
                 LOG.warning("ignoring %s: %s", path, exc)
                 continue
             if not job_id:
                 continue
             known = self.backends.get(job_id)
+            if known is not None and known.pool == pool:
+                if (
+                    known.awaiting_rediscovery
+                    and seq is not None
+                    and known.min_rediscovery_seq is not None
+                    and seq < known.min_rediscovery_seq
+                ):
+                    # Snapshot read before supervisor observed the replacement
+                    # (even with a bad heartbeat): preserve awaiting_rediscovery.
+                    seen.add(job_id)
+                    continue
+                if seq is None:
+                    raw_id = record.get("run_id")
+                    rec_run_id = raw_id.strip() if isinstance(raw_id, str) else ""
+                    rec_run_dir = record.get("run_dir", known.run_dir)
+                    rec_end = _safe_end_time(record.get("end_time"))
+                    stale_retired = _matches_retired_identity(
+                        known.retired_identities,
+                        rec_run_dir,
+                        rec_end,
+                        rec_run_id,
+                        known.run_dir,
+                        known.run_id,
+                    )
+                    stale_awaiting = known.awaiting_rediscovery and (
+                        known.stale_identity is None
+                        or is_same_live_run(
+                            known.stale_identity,
+                            run_dir=rec_run_dir,
+                            end_time=rec_end,
+                            run_id=rec_run_id,
+                        )
+                    )
+                    if stale_retired or stale_awaiting:
+                        seen.add(job_id)
+                        continue
+            try:
+                heartbeat = finite_float(record.get("heartbeat"), "heartbeat")
+            except (ValueError, TypeError) as exc:
+                # One unusable field must not cost every other backend its
+                # sweep, so the failure stays local to this file. Keep an
+                # awaiting_rediscovery entry pinned so isolation is not lost.
+                LOG.warning("ignoring %s: %s", path, exc)
+                if known is not None and known.awaiting_rediscovery:
+                    seen.add(job_id)
+                continue
             if known is not None and known.pool != pool:
                 # Job ids are unique per scheduler, so this is a registration
                 # copied or misdirected into a second pool's directory. The
@@ -692,6 +1046,8 @@ class Fleet:
                 # gone entirely never reaches this branch.
                 existing = self.backends.get(job_id)
                 if existing is None or not existing.healthy:
+                    if existing is not None and existing.awaiting_rediscovery:
+                        seen.add(job_id)
                     continue
                 LOG.debug(
                     "%s heartbeat is %ds stale but it is still passing probes; keeping",
@@ -700,24 +1056,34 @@ class Fleet:
                 )
             seen.add(job_id)
             prev_identity = None
+            prev_epoch = None
             if job_id in self.backends:
                 prev_backend = self.backends[job_id]
+                prev_backend.from_disk = True
                 prev_identity = (prev_backend.run_dir, prev_backend.end_time, prev_backend.run_id)
+                prev_epoch = prev_backend.health_epoch
                 try:
-                    prev_backend.refresh(record)
-                except (ValueError, TypeError, AttributeError) as exc:
+                    prev_backend.refresh(record, snapshot_seq=seq)
+                except (ValueError, TypeError, AttributeError, OverflowError) as exc:
                     # Same exposure as construction: keep a bad rewrite local to
                     # its own file and hold the last good view of the backend.
                     LOG.warning("ignoring refresh from %s: %s", path, exc)
             else:
                 try:
                     self.backends[job_id] = Backend(record, pool)
+                    self.backends[job_id].from_disk = True
                 # AttributeError covers a non-string url, which reaches
                 # .rstrip() in __init__. One unusable record must cost only
                 # itself, never the rest of the sweep.
-                except (KeyError, ValueError, TypeError, AttributeError) as exc:
+                except (KeyError, ValueError, TypeError, AttributeError, OverflowError) as exc:
                     LOG.warning("ignoring %s: %s", path, exc)
                     continue
+                saved_revive_meta = self.revived_meta.get(job_id)
+                if saved_revive_meta is not None and not is_same_live_run(
+                    saved_revive_meta, self.backends[job_id]
+                ):
+                    self.revived.pop(job_id, None)
+                    self.revived_meta.pop(job_id, None)
                 self.inflight.setdefault(job_id, 0)
                 # It came back on its own -- SLURM requeued it, or an operator
                 # brought it up. Either way nothing needs recovering.
@@ -732,6 +1098,15 @@ class Fleet:
             state = self.state_for(pool)
             cur_backend = self.backends[job_id]
             if prev_identity is not None and not is_same_live_run(prev_identity, cur_backend):
+                if (
+                    cur_backend.healthy
+                    or cur_backend.healthy_since
+                    or cur_backend.timeouts
+                    or cur_backend.refusals
+                ):
+                    cur_backend.reset_health()
+                self.revived.pop(job_id, None)
+                self.revived_meta.pop(job_id, None)
                 state.superseded.discard(job_id)
                 if (
                     job_id in state.draining
@@ -739,10 +1114,23 @@ class Fleet:
                     or job_id in state.reclaim_retry
                 ):
                     clear_quitting_state(state, job_id)
+                if state.active == job_id:
+                    state.active = None
+            elif prev_identity is not None and (
+                getattr(cur_backend, "awaiting_rediscovery", False)
+                or (prev_epoch is not None and cur_backend.health_epoch != prev_epoch)
+            ):
+                if state.active == job_id:
+                    state.active = None
             elif job_id in state.quitting and not is_same_quitting_run(
                 state.quitting_meta.get(job_id), cur_backend
             ):
+                cur_backend.reset_health()
+                self.revived.pop(job_id, None)
+                self.revived_meta.pop(job_id, None)
                 clear_quitting_state(state, job_id)
+                if state.active == job_id:
+                    state.active = None
 
         for job_id in [j for j in self.backends if j not in seen]:
             backend = self.backends[job_id]
@@ -761,6 +1149,12 @@ class Fleet:
             # goes stale -- so this is the single place that sees all three,
             # and the only place still holding the run_dir.
             state.lost.setdefault(job_id, (backend.run_dir, now))
+            if job_id in self.revived:
+                self.revived_meta[job_id] = (
+                    backend.run_dir or "",
+                    float(backend.end_time or 0.0),
+                    getattr(backend, "run_id", "") or "",
+                )
             self.backends.pop(job_id, None)
             if job_id not in state.quitting:
                 state.draining.pop(job_id, None)
@@ -1014,7 +1408,10 @@ class Fleet:
                     winner,
                     previous,
                 )
-            elif self.backends[winner].end_time > self.backends[previous].end_time:
+            elif (
+                self.backends[previous].end_time > 0
+                and self.backends[winner].end_time > self.backends[previous].end_time
+            ):
                 self.superseded.add(previous)
                 LOG.info("%ssuperseded %s; reclaim held until %s is stable", tag, previous, winner)
             else:
@@ -1096,8 +1493,15 @@ class PoolView:
         return self.fleet.revived
 
     @property
+    def revived_meta(self):
+        return self.fleet.revived_meta
+
+    @property
     def supervisor_lock(self):
         return self.fleet.supervisor_lock
+
+    def next_snapshot_seq(self):
+        return self.fleet.next_snapshot_seq()
 
     def __getattr__(self, attr):
         if attr in PoolView.STATE:

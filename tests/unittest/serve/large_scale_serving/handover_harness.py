@@ -568,6 +568,7 @@ class Backend:
         self.access_log = os.path.join(root, "%s.access" % job_id)
         self.log_path = os.path.join(root, "%s.log" % job_id)
         self.state = state
+        self.end_time = time.time() + 86400
         self.registered = True
         self.proc = None
         os.makedirs(self.run_dir, exist_ok=True)
@@ -600,7 +601,7 @@ class Backend:
             "url": self.url,
             "run_dir": self.run_dir,
             "state": self.state,
-            "end_time": now + 86400,
+            "end_time": self.end_time,
             "heartbeat": now,
         }
 

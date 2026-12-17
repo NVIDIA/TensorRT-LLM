@@ -18,7 +18,7 @@ import asyncio
 import errno
 import time
 
-from .protocol import DEFAULT_POOL, LOG, close, in_thread
+from .protocol import DEFAULT_POOL, LOG, close, format_host_header, in_thread
 
 # ---------------------------------------------------------------------------
 # Background loops
@@ -70,7 +70,7 @@ async def probe_addr(host, port, timeout):
         reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout)
         writer.write(
             b"GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n"
-            % (PROBE_PATH.encode("latin-1"), host.encode("latin-1"))
+            % (PROBE_PATH.encode("latin-1"), format_host_header(host, port).encode("latin-1"))
         )
         await writer.drain()
         line = await asyncio.wait_for(reader.readline(), timeout)
@@ -270,13 +270,22 @@ async def router_state_loop(fleet):
 async def health_loop(fleet):
     while True:
         try:
-            backends = list(fleet.backends.values())
+            backends = [
+                b for b in fleet.backends.values() if not getattr(b, "awaiting_rediscovery", False)
+            ]
             if backends:
+                probed = [(b, getattr(b, "health_epoch", 0)) for b in backends]
                 results = await asyncio.gather(
-                    *[probe(b, fleet.args.probe_timeout) for b in backends],
+                    *[probe(b, fleet.args.probe_timeout) for b, _ in probed],
                     return_exceptions=True,
                 )
-                for backend, result in zip(backends, results):
+                for (backend, epoch), result in zip(probed, results):
+                    if (
+                        fleet.backends.get(backend.job_id) is not backend
+                        or getattr(backend, "awaiting_rediscovery", False)
+                        or getattr(backend, "health_epoch", 0) != epoch
+                    ):
+                        continue
                     if not isinstance(result, str):
                         result = "timeout"
                     apply_probe(backend, result, fleet.args.unhealthy_after)
@@ -351,14 +360,16 @@ async def initial_health_pass(fleet):
     probe_timeouts and they all run concurrently -- so it costs nothing on the
     path where the probes answer.
     """
-    backends = list(fleet.backends.values())
+    backends = [b for b in fleet.backends.values() if not getattr(b, "awaiting_rediscovery", False)]
     if not backends:
+        fleet.elect()
         return
+    probed = [(b, getattr(b, "health_epoch", 0)) for b in backends]
     deadline = 2 * fleet.args.probe_timeout + 1.0
     try:
         results = await asyncio.wait_for(
             asyncio.gather(
-                *[probe(b, fleet.args.probe_timeout) for b in backends],
+                *[probe(b, fleet.args.probe_timeout) for b, _ in probed],
                 return_exceptions=True,
             ),
             deadline,
@@ -366,7 +377,13 @@ async def initial_health_pass(fleet):
     except asyncio.TimeoutError:
         LOG.warning("initial health pass unfinished after %.1fs; listening anyway", deadline)
         return
-    for backend, result in zip(backends, results):
+    for (backend, epoch), result in zip(probed, results):
+        if (
+            fleet.backends.get(backend.job_id) is not backend
+            or getattr(backend, "awaiting_rediscovery", False)
+            or getattr(backend, "health_epoch", 0) != epoch
+        ):
+            continue
         if not isinstance(result, str):
             result = "timeout"
         apply_probe(backend, result, fleet.args.unhealthy_after)

@@ -47,6 +47,7 @@ from .protocol import (
     error_side,
     extract_key,
     fmt_time,
+    format_host_header,
     header_value,
     hold_answer,
     in_thread,
@@ -363,6 +364,7 @@ class Gateway:
                 if answers_retryable and len(tried) < self.fleet.args.retry_upstream:
                     retry_by = time.time() + window
                 self.fleet.inflight[here] += 1
+                attempt_epoch = getattr(here_backend, "health_epoch", 0)
                 try:
                     status = await self.proxy(
                         here_backend,
@@ -474,7 +476,12 @@ class Gateway:
                         exc,
                         trace.detail(),
                     )
-                    if side == "upstream" and is_refusal(exc):
+                    if (
+                        side == "upstream"
+                        and is_refusal(exc)
+                        and self.fleet.backends.get(here) is here_backend
+                        and getattr(here_backend, "health_epoch", 0) == attempt_epoch
+                    ):
                         note_refusal(
                             here_backend,
                             time.time(),
@@ -1578,6 +1585,7 @@ class Gateway:
         # with_backend_conversation), so its turns stay on one context rank.
         headers = with_backend_conversation(headers, getattr(trace, "conversation", None))
         timeout = self.fleet.args.upstream_connect_timeout
+        expected_epoch = getattr(backend, "health_epoch", 0)
         try:
             up_reader, up_writer = await asyncio.wait_for(
                 asyncio.open_connection(backend.host, backend.port), timeout
@@ -1589,6 +1597,15 @@ class Gateway:
             # backend would only reach a client that had already left. As a
             # ConnectionError it takes the same retry path as a refusal.
             raise ConnectionError(f"upstream connect timed out after {timeout:g}s") from exc
+        if (
+            self.fleet.backends.get(backend.job_id) is not backend
+            or getattr(backend, "health_epoch", 0) != expected_epoch
+            or not getattr(backend, "healthy", True)
+        ):
+            up_writer.close()
+            raise ConnectionError(
+                f"backend {backend.job_id} was replaced or became unhealthy during connect"
+            )
         try:
             up_writer.write(self.upstream_head(backend, method, path, headers, user, trace))
             pump = None
@@ -1688,7 +1705,7 @@ class Gateway:
         # claims for itself are under /_gateway/.
         lines = [
             "%s %s HTTP/1.1" % (method, path),
-            "Host: %s:%d" % (backend.host, backend.port),
+            "Host: %s" % format_host_header(backend.host, backend.port),
             # Close framing gives non-SSE responses an unambiguous EOF.
             # SSE responses are decoded and reframed below.
             "Connection: close",

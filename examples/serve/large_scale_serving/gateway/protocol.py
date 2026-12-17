@@ -388,6 +388,12 @@ class RequestTrace:
 # ---------------------------------------------------------------------------
 # Fleet state
 # ---------------------------------------------------------------------------
+def format_host_header(host, port=None):
+    """Format an HTTP Host header value, bracketing IPv6 literals per RFC 9110."""
+    bracketed = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    return bracketed if port is None else f"{bracketed}:{port}"
+
+
 def finite_float(value, field, source=""):
     """Coerce to float, rejecting NaN and infinity.
 
@@ -397,7 +403,10 @@ def finite_float(value, field, source=""):
     a NaN end_time makes the max() in the election return an arbitrary winner.
     Both fail silently, which is why they are rejected at the boundary.
     """
-    number = float(value or 0)
+    try:
+        number = float(value or 0)
+    except OverflowError as exc:
+        raise ValueError("%s is not finite (%r)%s" % (field, value, source)) from exc
     if not math.isfinite(number):
         raise ValueError("%s is not finite (%r)%s" % (field, value, source))
     return number
