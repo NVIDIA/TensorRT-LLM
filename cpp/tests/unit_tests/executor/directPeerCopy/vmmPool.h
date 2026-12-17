@@ -27,13 +27,15 @@
 namespace tensorrt_llm::executor::kv_cache::direct::test
 {
 
-//! A VMM allocation on device 0 of `chunks` chunks of the minimum granularity, which can export POSIX file
-//! descriptors: a small KV pool for the agent tests. Like the KV pools, it asks for GPUDirect RDMA where the device
-//! supports it. NIXL registers the pool with UCX, and the gdr_copy transport of UCX cannot pin VMM memory without it.
-class PosixFdPool
+//! A VMM allocation on device 0 of `chunks` chunks of the minimum granularity, which can export handles of
+//! `handleType`: a small KV pool for the tests. Like the KV pools, it asks for GPUDirect RDMA where the device supports
+//! it. NIXL registers the pool with UCX, and the gdr_copy transport of UCX cannot pin VMM memory without it. The
+//! constructor throws when an allocation step fails.
+class VmmPool
 {
 public:
-    explicit PosixFdPool(std::size_t chunks)
+    explicit VmmPool(
+        std::size_t chunks, CUmemAllocationHandleType handleType = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR)
     {
         CUdevice device = 0;
         TLLM_CHECK(cuDeviceGet(&device, 0) == CUDA_SUCCESS);
@@ -43,7 +45,7 @@ public:
         prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
         prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
         prop.location.id = 0;
-        prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+        prop.requestedHandleTypes = handleType;
         prop.allocFlags.gpuDirectRDMACapable = rdma != 0 ? 1 : 0;
         std::size_t chunk = 0;
         TLLM_CHECK(cuMemGetAllocationGranularity(&chunk, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) == CUDA_SUCCESS);
@@ -62,7 +64,7 @@ public:
         TLLM_CHECK(cuMemSetAccess(mBase, mBytes, &access, 1) == CUDA_SUCCESS);
     }
 
-    ~PosixFdPool()
+    ~VmmPool()
     {
         (void) cuMemUnmap(mBase, mBytes);
         for (auto handle : mHandles)
@@ -72,8 +74,8 @@ public:
         (void) cuMemAddressFree(mBase, mBytes);
     }
 
-    PosixFdPool(PosixFdPool const&) = delete;
-    PosixFdPool& operator=(PosixFdPool const&) = delete;
+    VmmPool(VmmPool const&) = delete;
+    VmmPool& operator=(VmmPool const&) = delete;
 
     [[nodiscard]] char* data() const noexcept
     {

@@ -238,15 +238,15 @@ cache_transceiver_config:
   direct_peer_copy:
     enable: true                   # unset: the model default
     copy_method: auto              # auto | copy_engine | sm_kernel
-    copy_engine_min_bytes: 128KiB  # copy_method auto only; an integer byte count is also accepted
-    sm_kernel_max_ctas: 8          # copy_method auto or sm_kernel only
+    copy_engine_min_bytes: 128KiB  # used by auto only; an integer byte count is also accepted
+    sm_kernel_max_ctas: 8          # used by auto and sm_kernel
     idle_unmap_timeout_s: 300      # 0: keep each mapping until the peer leaves
 ```
 
 - `enable` (default `null`): `true` turns on direct peer copy, `false` turns it off, and `null` uses the default of the model (`RuntimeHooks.kv_direct_peer_copy`). Most models leave it off. Set it on both the context and the generation servers. Each side exports its KV pool, and the writing side maps the pools of its peers.
 - `copy_method` (default `auto`): `auto` selects the copy method for each request. A request whose average descriptor size, after adjacent descriptors are merged, is at least `copy_engine_min_bytes` uses the copy engine. A smaller request uses the SM kernel. `copy_engine` and `sm_kernel` use only that method.
-- `copy_engine_min_bytes` (default `128KiB`): the copy-method threshold of `auto`. It accepts an integer or a string with a binary unit, such as `64KiB` or `1MiB`. `KB` and `KiB` both mean 1024 bytes. Set it only with `copy_method: auto`.
-- `sm_kernel_max_ctas` (default `8`): the maximum number of CTAs that the SM kernel of a transfer agent uses at a time. Each rank has one transfer agent. Each CTA usually occupies one SM. On GB200/GB300, 8 CTAs write about 400 GB/s and slow a concurrent GEMM by about 3%. Set a larger value for more bandwidth at a larger cost to compute. Do not set it with `copy_method: copy_engine`.
+- `copy_engine_min_bytes` (default `128KiB`): the copy-method threshold of `auto`. It accepts an integer or a string with a binary unit, such as `64KiB` or `1MiB`. `KB` and `KiB` both mean 1024 bytes. The other copy methods ignore it.
+- `sm_kernel_max_ctas` (default `8`): the maximum number of CTAs that the SM kernel of a transfer agent uses at a time. Each rank has one transfer agent. Each CTA usually occupies one SM. On GB200/GB300, 8 CTAs write about 400 GB/s and slow a concurrent GEMM by about 3%. Set a larger value for more bandwidth at a larger cost to compute. `copy_method: copy_engine` ignores it.
 - `idle_unmap_timeout_s` (default `300`, at most one year): the writing side unmaps a peer's KV pool when no copy used it for this many seconds. This releases the GPU memory of a peer that stopped without notice. The next copy to that peer maps it again.
 
 Direct peer copy requires the Python transceiver with the C++ NIXL agent. The C++ transceiver ignores it. The pure-Python NIXL agent ignores it with a warning. When a generation rank shuts down, the context ranks release their mappings of its KV pool after their last write to it (see above).

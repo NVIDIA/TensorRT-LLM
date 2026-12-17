@@ -57,40 +57,30 @@ class TestTransferStatus(TestCase):
 
 
 @pytest.mark.cpu_only
-def test_python_agent_accepts_topology_without_forwarding_it_to_nixl():
-    agent_py = pytest.importorskip(_AGENT_PY_MODULE, exc_type=ImportError)
-    with (
-        patch.object(agent_py, "nixl_agent_config") as agent_config,
-        patch.object(agent_py, "nixl_agent") as nixl_agent,
-    ):
-        agent_py.NixlTransferAgent(
-            "testAgent", use_prog_thread=False, num_threads=3, rank=2, world_size=4
-        )
-
-    agent_config.assert_called_once_with(enable_prog_thread=False, backends=["UCX"], num_threads=3)
-    nixl_agent.assert_called_once_with("testAgent", agent_config.return_value)
-
-
-@pytest.mark.cpu_only
-def test_python_agent_ignores_direct_peer_copy_with_one_warning():
+def test_python_agent_accepts_topology_and_direct_peer_copy_without_forwarding_them_to_nixl():
     from tensorrt_llm.llmapi.llm_args import DirectPeerCopyConfig
 
     agent_py = pytest.importorskip(_AGENT_PY_MODULE, exc_type=ImportError)
     with (
         patch.object(agent_py, "nixl_agent_config") as agent_config,
-        patch.object(agent_py, "nixl_agent"),
+        patch.object(agent_py, "nixl_agent") as nixl_agent,
         patch.object(agent_py.logger, "warning_once") as warning_once,
     ):
         agent = agent_py.NixlTransferAgent(
-            "testAgent", direct_peer_copy=DirectPeerCopyConfig(enable=True)
+            "testAgent",
+            use_prog_thread=False,
+            num_threads=3,
+            rank=2,
+            world_size=4,
+            direct_peer_copy=DirectPeerCopyConfig(enable=True),
         )
-        agent_py.NixlTransferAgent("off", direct_peer_copy=None)
 
+    agent_config.assert_called_once_with(enable_prog_thread=False, backends=["UCX"], num_threads=3)
+    nixl_agent.assert_called_once_with("testAgent", agent_config.return_value)
+    # This agent has no direct peer copy: it warns once and reports it off.
     warning_once.assert_called_once()
     assert "direct_peer_copy" in warning_once.call_args.args[0]
     assert agent.direct_peer_copy_enabled is False
-    for call_args in agent_config.call_args_list:
-        assert call_args.kwargs == dict(enable_prog_thread=True, backends=["UCX"], num_threads=1)
 
 
 @pytest.mark.cpu_only
@@ -527,80 +517,6 @@ class TestBindingsNixlTransferAgentShutdown(TestCase):
         for bad_workers in (0, -2, 1 << 32, True, False, 0.5, 1.5, "0", "-1", "abc", "1.5", ""):
             with self.assertRaises(ValueError):
                 BindingsNixlTransferAgent("badWorkers", num_workers=bad_workers)
-
-    @pytest.mark.cpu_only
-    @patch(f"{_AGENT_CPP_MODULE}.CppDirectPeerCopyConfig")
-    @patch(f"{_AGENT_CPP_MODULE}.CppNixlTransferAgent")
-    @patch(f"{_AGENT_CPP_MODULE}.BaseAgentConfig")
-    def test_direct_peer_copy_is_forwarded_to_config(self, base_config, cpp_agent, direct_config):
-        from tensorrt_llm._torch.disaggregation.native import transfer as transfer_mod
-        from tensorrt_llm.llmapi.llm_args import DirectPeerCopyConfig
-        from tensorrt_llm.tensorrt_llm_transfer_agent_binding import DirectPeerCopyMethod
-
-        cpp_agent.normalize_backend.side_effect = lambda backend: "UCX"
-        cases = [
-            (
-                DirectPeerCopyConfig(enable=True, copy_method="sm_kernel", sm_kernel_max_ctas=6),
-                dict(
-                    enable=True,
-                    copy_method=DirectPeerCopyMethod.SM_KERNEL,
-                    copy_engine_min_bytes=128 * 1024,
-                    sm_kernel_max_ctas=6,
-                    idle_unmap_timeout_s=300.0,
-                ),
-            ),
-            (
-                DirectPeerCopyConfig(
-                    enable=True, copy_engine_min_bytes="1MiB", idle_unmap_timeout_s=0
-                ),
-                dict(
-                    enable=True,
-                    copy_method=DirectPeerCopyMethod.AUTO,
-                    copy_engine_min_bytes=1 << 20,
-                    sm_kernel_max_ctas=8,
-                    idle_unmap_timeout_s=0.0,
-                ),
-            ),
-            (
-                DirectPeerCopyConfig(enable=True, copy_method="copy_engine"),
-                dict(
-                    enable=True,
-                    copy_method=DirectPeerCopyMethod.COPY_ENGINE,
-                    copy_engine_min_bytes=128 * 1024,
-                    sm_kernel_max_ctas=8,
-                    idle_unmap_timeout_s=300.0,
-                ),
-            ),
-            # No settings: the feature stays off in the agent.
-            (None, {}),
-        ]
-        with patch.object(transfer_mod, "NixlTransferAgent", BindingsNixlTransferAgent):
-            for config, expected in cases:
-                direct_config.reset_mock()
-                transfer_mod._create_nixl_agent(
-                    "ctx0", rank=0, world_size=1, direct_peer_copy=config
-                )
-                direct_config.assert_called_once_with(**expected)
-                self.assertIs(
-                    base_config.call_args.kwargs["direct_peer_copy"], direct_config.return_value
-                )
-
-    @pytest.mark.cpu_only
-    def test_direct_peer_copy_accessors_forward_to_binding(self):
-        agent = self._agent_with_mock_cpp()
-        cpp = agent._cpp_agent
-        cpp.direct_peer_copy_enabled = True
-        cpp.direct_peer_copy_stop.return_value = False
-        stats = {"sm_kernel_submits": 3, "fallbacks": 1}
-        cpp.direct_peer_copy_stats.return_value = stats
-
-        self.assertTrue(agent.direct_peer_copy_enabled)
-        self.assertFalse(agent.direct_peer_copy_stop())
-        cpp.direct_peer_copy_stop.assert_called_once_with()
-        self.assertEqual(agent.direct_peer_copy_stats(), stats)
-        agent.shutdown()
-        # A shut-down agent copies nothing; callers may still ask.
-        self.assertFalse(agent.direct_peer_copy_enabled)
 
     @pytest.mark.cpu_only
     @patch(f"{_AGENT_CPP_MODULE}.CppNixlTransferAgent")

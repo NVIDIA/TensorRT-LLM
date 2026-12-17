@@ -23,6 +23,7 @@
 
 #include "tensorrt_llm/executor/cache_transmission/nixl_utils/direct/directPeerCopy.h"
 #include "tensorrt_llm/executor/cache_transmission/nixl_utils/direct/exportBlob.h"
+#include "vmmPool.h"
 
 #include <cuda.h>
 #include <cuda_runtime_api.h>
@@ -36,7 +37,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -46,6 +49,7 @@ extern char** environ;
 using namespace std::chrono_literals;
 using namespace tensorrt_llm::executor::kv_cache;
 using namespace tensorrt_llm::executor::kv_cache::direct;
+using tensorrt_llm::executor::kv_cache::direct::test::VmmPool;
 
 namespace
 {
@@ -139,31 +143,23 @@ int runReceiver(char const* spec)
     {
         return reportExport() ? 3 : 4;
     }
-    CUmemAllocationProp prop{};
-    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    prop.location.id = 0;
-    prop.requestedHandleTypes = fabric ? CU_MEM_HANDLE_TYPE_FABRIC : CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
-    std::size_t chunk = 0;
-    CUdeviceptr pool = 0;
-    std::vector<CUmemGenericAllocationHandle> handles(kPoolChunks);
-    bool ok = cuMemGetAllocationGranularity(&chunk, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) == CUDA_SUCCESS
-        && cuMemAddressReserve(&pool, kPoolChunks * chunk, chunk, 0, 0) == CUDA_SUCCESS;
-    for (std::size_t i = 0; ok && i < kPoolChunks; ++i)
+    std::optional<VmmPool> pool;
+    try
     {
-        ok = cuMemCreate(&handles[i], chunk, &prop, 0) == CUDA_SUCCESS
-            && cuMemMap(pool + i * chunk, chunk, 0, handles[i], 0) == CUDA_SUCCESS;
+        pool.emplace(kPoolChunks, fabric ? CU_MEM_HANDLE_TYPE_FABRIC : CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR);
     }
-    CUmemAccessDesc access{};
-    access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    access.location.id = 0;
-    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    std::size_t const poolBytes = kPoolChunks * chunk;
-    ok = ok && cuMemSetAccess(pool, poolBytes, &access, 1) == CUDA_SUCCESS;
+    catch (std::exception const&)
+    {
+        // A FABRIC pool also needs an IMEX channel. As for each failure below, report no export.
+        (void) reportExport();
+        return 5;
+    }
+    void* const base = pool->data();
+    std::size_t const poolBytes = pool->bytes();
     DirectPeerCopyConfig config;
     config.enable = true;
-    auto gen = ok ? DirectPeerCopy::create(config, "gpu-test-gen", 0) : nullptr;
-    RegisterDescs const descs(MemoryType::kVRAM, {MemoryDesc(pool, poolBytes, 0)});
+    auto gen = DirectPeerCopy::create(config, "gpu-test-gen", 0);
+    RegisterDescs const descs(MemoryType::kVRAM, {MemoryDesc(base, poolBytes, 0)});
     if (gen)
     {
         gen->onRegisterMemory(descs);
@@ -174,7 +170,6 @@ int runReceiver(char const* spec)
         return 5;
     }
     std::vector<std::uint8_t> host(poolBytes);
-    bool poolFreed = false;
     while (true)
     {
         char command = 0;
@@ -184,8 +179,8 @@ int runReceiver(char const* spec)
         }
         if (command == kZero)
         {
-            std::uint8_t const done = cudaMemset(reinterpret_cast<void*>(pool), 0, poolBytes) == cudaSuccess
-                && cudaDeviceSynchronize() == cudaSuccess;
+            std::uint8_t const done
+                = cudaMemset(base, 0, poolBytes) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess;
             writeValue(out, done);
         }
         else if (command == kCheck)
@@ -205,8 +200,7 @@ int runReceiver(char const* spec)
                 }
             }
             std::uint64_t mismatches = poolBytes;
-            if (cudaMemcpy(host.data(), reinterpret_cast<void*>(pool), poolBytes, cudaMemcpyDeviceToHost)
-                == cudaSuccess)
+            if (cudaMemcpy(host.data(), base, poolBytes, cudaMemcpyDeviceToHost) == cudaSuccess)
             {
                 mismatches = 0;
                 for (std::size_t i = 0; i < poolBytes; ++i)
@@ -218,16 +212,10 @@ int runReceiver(char const* spec)
         }
         else if (command == kFree || command == kFreeBytes)
         {
-            if (command == kFree && !poolFreed)
+            if (command == kFree && pool)
             {
                 gen->onDeregisterMemory(descs);
-                (void) cuMemUnmap(pool, poolBytes);
-                for (auto handle : handles)
-                {
-                    (void) cuMemRelease(handle);
-                }
-                (void) cuMemAddressFree(pool, poolBytes);
-                poolFreed = true;
+                pool.reset();
             }
             std::size_t freeBytes = 0;
             std::size_t totalBytes = 0;

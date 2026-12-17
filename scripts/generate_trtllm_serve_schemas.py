@@ -410,26 +410,11 @@ def _byte_size_schema(minimum: int) -> dict:
 
 
 def _direct_peer_copy_schema(direct_peer_copy: dict) -> None:
-    """Mirror the validators of DirectPeerCopyConfig in its schema definition, in place.
-
-    ``parse_copy_engine_min_bytes()`` also reads byte strings, and
-    ``validate_copy_method_options()`` rejects the options that the selected copy method
-    does not use.
-    """
+    """Accept the byte strings of ``parse_copy_engine_min_bytes()`` in the schema, in place."""
     min_bytes = direct_peer_copy["properties"]["copy_engine_min_bytes"]
     minimum = min_bytes.pop("minimum")
     min_bytes.pop("type")
     min_bytes.update(_byte_size_schema(minimum))
-    direct_peer_copy["allOf"] = [
-        {
-            "if": _is_set_to("copy_method", {"enum": ["copy_engine", "sm_kernel"]}),
-            "then": {"not": {"required": ["copy_engine_min_bytes"]}},
-        },
-        {
-            "if": _is_set_to("copy_method", {"const": "copy_engine"}),
-            "then": {"not": {"required": ["sm_kernel_max_ctas"]}},
-        },
-    ]
 
 
 def _moe_tactic_schema() -> dict:

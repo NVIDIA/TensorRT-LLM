@@ -2326,49 +2326,6 @@
     },
     "DirectPeerCopyConfig": {
       "additionalProperties": false,
-      "allOf": [
-        {
-          "if": {
-            "properties": {
-              "copy_method": {
-                "enum": [
-                  "copy_engine",
-                  "sm_kernel"
-                ]
-              }
-            },
-            "required": [
-              "copy_method"
-            ]
-          },
-          "then": {
-            "not": {
-              "required": [
-                "copy_engine_min_bytes"
-              ]
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "copy_method": {
-                "const": "copy_engine"
-              }
-            },
-            "required": [
-              "copy_method"
-            ]
-          },
-          "then": {
-            "not": {
-              "required": [
-                "sm_kernel_max_ctas"
-              ]
-            }
-          }
-        }
-      ],
       "description": "Direct peer copy of KV cache in the C++ NIXL transfer agent.\n\nThe writing rank maps the KV pool that a peer exports into its own address\nspace. It then writes each request with an SM kernel or the copy engine,\ninstead of one NIXL operation for each KV fragment. Peers that it cannot\nmap, and requests that do not qualify, use the transfer-agent bounce buffer\nor standard NIXL.",
       "properties": {
         "copy_engine_min_bytes": {
@@ -2383,7 +2340,7 @@
             }
           ],
           "default": 131072,
-          "description": "With copy_method 'auto', the smallest average descriptor size, after merge, that uses the copy engine. An integer byte count or a string with a binary unit, such as '64KiB' or '1MiB' (KB and KiB both mean 1024 bytes). Set it only with copy_method 'auto'.",
+          "description": "With copy_method 'auto', the smallest average descriptor size, after merge, that uses the copy engine. An integer byte count or a string with a binary unit, such as '64KiB' or '1MiB' (KB and KiB both mean 1024 bytes). The other copy methods ignore it.",
           "title": "Copy Engine Min Bytes"
         },
         "copy_method": {
@@ -2420,7 +2377,7 @@
         },
         "sm_kernel_max_ctas": {
           "default": 8,
-          "description": "The maximum number of CTAs that the SM kernel of a transfer agent uses at a time. Each rank has one transfer agent. Each CTA usually occupies one SM. On GB200/GB300, 8 CTAs write about 400 GB/s and slow a concurrent GEMM by about 3%. More CTAs give more bandwidth (about 700 GB/s with 32 CTAs) and slow the GEMM more (up to about 14% with 32 CTAs). Do not set it with copy_method 'copy_engine'.",
+          "description": "The maximum number of CTAs that the SM kernel of a transfer agent uses at a time. Each rank has one transfer agent. Each CTA usually occupies one SM. On GB200/GB300, 8 CTAs write about 400 GB/s and slow a concurrent GEMM by about 3%. More CTAs give more bandwidth (about 700 GB/s with 32 CTAs) and slow the GEMM more (up to about 14% with 32 CTAs). copy_method 'copy_engine' ignores it.",
           "exclusiveMinimum": 0,
           "title": "Sm Kernel Max Ctas",
           "type": "integer"

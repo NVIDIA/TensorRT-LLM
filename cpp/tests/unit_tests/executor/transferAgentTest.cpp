@@ -22,7 +22,7 @@
 #include <gtest/gtest.h>
 
 #ifdef TEST_NIXL_BACKEND
-#include "directPeerCopy/posixFdPool.h"
+#include "directPeerCopy/vmmPool.h"
 #include "tensorrt_llm/executor/cache_transmission/nixl_utils/transferAgent.h"
 #include <cuda.h>
 #endif
@@ -576,7 +576,7 @@ INSTANTIATE_TEST_SUITE_P(AvailableBackends, TransferAgentTest, ::testing::Values
 
 #ifdef TEST_NIXL_BACKEND
 
-using tensorrt_llm::executor::kv_cache::direct::test::PosixFdPool;
+using tensorrt_llm::executor::kv_cache::direct::test::VmmPool;
 
 namespace
 {
@@ -599,7 +599,7 @@ TEST(NixlDirectPeerCopyTest, IsOffByDefault)
     TLLM_CUDA_CHECK(cudaSetDevice(0));
     auto agent = std::make_unique<NixlTransferAgent>(BaseAgentConfig{"dpc-default", true});
     EXPECT_FALSE(agent->isDirectPeerCopyEnabled());
-    PosixFdPool pool(1);
+    VmmPool pool(1);
     MemoryDescs const poolDescs{MemoryType::kVRAM, {MemoryDesc{pool.data(), pool.bytes(), 0}}};
     agent->registerMemory(poolDescs);
     EXPECT_TRUE(agent->getLocalAgentDesc().getDirectPeerCopyExport().empty());
@@ -688,7 +688,7 @@ TEST(NixlDirectPeerCopyTest, WritesGoDirectOnceThePeerIsMapped)
     }
 
     std::size_t const bytes = 1 << 20;
-    PosixFdPool pool(1);
+    VmmPool pool(1);
     char* source = nullptr;
     TLLM_CUDA_CHECK(cudaMalloc(&source, bytes));
     std::vector<char> expected(bytes);
