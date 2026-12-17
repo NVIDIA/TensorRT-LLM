@@ -177,10 +177,13 @@ later methods. A required field typed as `str | None` still needs a value.
 An instance can use a class default unless the initializer always writes the field.
 A bare annotation in the test (`client.endpoint: str`) does not initialize the field.
 
-If the initializer writes through a property setter, the checker cannot infer
-where the setter stores the value. For example, a setter for `rank` can store
-the value in `_rank`. Setting only `_rank` on a bypassed instance leaves
-`rank` with an `unverified-initialization` diagnostic.
+The checker recognizes a setter only through the `@<name>.setter` decorator.
+It cannot infer where the setter stores the value. For example, if
+`@rank.setter` writes to `_rank`, setting only `_rank` on a bypassed instance
+gives `unverified-initialization` for `rank`.
+For `rank = property(fget, fset)` or another descriptor, the checker can
+report `missing-initialization` even when the backing field exists.
+Assign `rank` through the descriptor during setup if the initializer does so.
 A `SimpleNamespace` has no such setter and must supply `rank` directly.
 
 The checker follows direct assignments, simple aliases, literal `setattr`, field
@@ -227,8 +230,22 @@ when bypassing `__init__`. The checker tracks direct field assignments in the
 `__post_init__` hook that the generated constructor calls.
 If the hook writes a field with a class default, relying on that default
 gives an `unverified` result. Set the field explicitly in the fixture.
-Delegation, deletions, explicit returns, indirect access to the receiver,
-and detected hook replacements make the hook's effects unverified.
+The checker marks the hook's effects as unverified for delegation, deletions,
+explicit returns, or indirect access to the receiver. The same applies if the
+hook accesses a name that starts with `__`, such as `self.__class__` or
+`self.__secret`.
+
+The checker also marks initialization as unverified when it detects a replacement
+of `__post_init__`. It tracks direct assignments and literal `setattr` calls in
+the test module or the same test function before the checkpoint. This includes
+`monkeypatch.setattr(Batch, "__post_init__", replacement)`.
+It also checks module-level assignments and literal `setattr` calls in the
+defining module.
+
+The checker can miss replacements through `@patch.object`, `patch.object(...).start()`,
+`mocker.patch.object`, autouse fixtures, or re-exported classes.
+In these cases, the checker can still require fields from the original hook.
+
 A namespace must supply all fields itself. Reports label this scope
 `direct-members`. The default scope also checks callable signatures.
 

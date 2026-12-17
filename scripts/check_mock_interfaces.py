@@ -1066,7 +1066,7 @@ def _post_init_writes(hook: ast.FunctionDef, receiver: str, shape: Shape) -> set
             and node.value.id == receiver
         ):
             member = shape.members.get(node.attr)
-            if node.attr == "__dict__" or (member and member.kind in {"property", "callable"}):
+            if node.attr.startswith("__") or (member and member.kind in {"property", "callable"}):
                 return None
             accesses.add(node.value)
             if isinstance(node.ctx, ast.Store):
@@ -1471,9 +1471,17 @@ def _extend_class_shape(
                             and isinstance(target.value, ast.Name)
                             and target.value.id == receiver
                         ):
-                            previous = fields.get(target.attr)
-                            if previous is None:
-                                fields[target.attr] = Member(
+                            name = target.attr
+                            if (
+                                item.name == "__post_init__"
+                                and name.startswith("__")
+                                and not name.endswith("__")
+                                and (owner := node.name.lstrip("_"))
+                            ):
+                                # Python mangles private fields using the class that defines the hook.
+                                name = f"_{owner}{name}"
+                            if name not in fields:
+                                fields[name] = Member(
                                     "attribute", conditional=True, line=assignment.lineno
                                 )
                 if (
