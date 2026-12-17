@@ -58,7 +58,8 @@ def _inputs(mods, m: int, seed: int):
     inv = 1.0 / (1e6 ** (torch.arange(0, 64, 2, device=dev).float() / 64))
     ang = torch.arange(4096, device=dev).float()[:, None] * inv[None]
     cos_sin = torch.cat([ang.cos(), ang.sin()], 1).contiguous()
-    start = 1000
+    # The rows straddle a page boundary (32-token pages), so the append writes two physical pages.
+    start = 1021
     pos = torch.arange(start, start + m, device=dev, dtype=torch.int32)
     cache = torch.randn(PAGES, 2, KV_HEADS, PAGE, HD, device=dev, generator=g).to(torch.bfloat16)
     pages = torch.randperm(PAGES, device=dev, generator=g)[:48].to(torch.int32)
@@ -109,16 +110,25 @@ def test_epilogue_gemv_equals_the_stock_lines(mods, cell):
     assert _same(got_cache, ref_cache if spec["append"] else t.cache)
 
 
-def test_epilogue_gemv_matches_its_reference(mods):
-    t = _inputs(mods, 7, seed=5)
+@pytest.mark.parametrize("cell", range(2))
+def test_epilogue_gemv_matches_its_reference(mods, cell):
+    spec = mods.op.M31MxGemvQkNormRope.CELLS[cell].spec
+    t = _inputs(mods, spec["m"], seed=5)
     got_cache, ref_cache = t.cache.clone(), t.cache.clone()
     args = (t.x, t.weight, t.sf, t.qs, t.kvs, EPS, t.qw, t.kw, t.pos, t.cos_sin)
     op = mods.op.m31_mx_gemv_qk_norm_rope
-    got = op(*args, (got_cache, t.bidx, t.apos, t.kv_indices, t.kv_indptr))
-    ref = op.reference(*args, (ref_cache, t.bidx, t.apos, t.kv_indices, t.kv_indptr))
+
+    def append(cache):
+        return (cache, t.bidx, t.apos, t.kv_indices, t.kv_indptr) if spec["append"] else None
+
+    got = op(*args, append(got_cache))
+    ref = op.reference(*args, append(ref_cache))
     for a, b in zip(got, ref):
         torch.testing.assert_close(a.float(), b.float(), atol=0.06, rtol=0.02)
-    torch.testing.assert_close(got_cache.float(), ref_cache.float(), atol=0.06, rtol=0.02)
+    if spec["append"]:
+        torch.testing.assert_close(got_cache.float(), ref_cache.float(), atol=0.06, rtol=0.02)
+    else:
+        assert _same(got_cache, t.cache) and _same(ref_cache, t.cache)
 
 
 def test_tp8_drafter_hook_equals_the_stock_lines(mods):
@@ -152,3 +162,13 @@ def test_tp8_drafter_hook_equals_the_stock_lines(mods):
     for a, b in zip(got, _stock(mods, t, ref_cache)):
         assert _same(a, b)
     assert _same(got_cache, ref_cache)
+    # Unequal q / k epsilons: the hook declines and writes nothing.
+    k_norm = norm(t.kw)
+    k_norm.variance_epsilon = 2 * EPS
+    cache = t.cache.clone()
+    declined = mods.epi.qkv_norm_rope_append(
+        qkv_proj, t.x, t.qs, t.kvs, HD, norm(t.qw), k_norm, t.pos, t.cos_sin, True, cache, t.bidx, t.apos,
+        t.kv_indices, t.kv_indptr,
+    )  # fmt: skip
+    assert declined is None
+    assert _same(cache, t.cache)
