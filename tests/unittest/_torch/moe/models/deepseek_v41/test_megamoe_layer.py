@@ -113,9 +113,9 @@ def _summed(partials: RouterLogitPartials) -> torch.Tensor:
     return total
 
 
-def _biases(world_size: int) -> dict:
-    base = torch.randn(_NUM_EXPERTS, dtype=torch.float32) * 0.05
-    per_rank = _NUM_EXPERTS // world_size
+def _biases(world_size: int, num_experts: int) -> dict:
+    base = torch.randn(num_experts, dtype=torch.float32) * 0.05
+    per_rank = num_experts // world_size
     hot, no_rank2, trailing = base.clone(), base.clone(), base.clone()
     hot[[0, per_rank + 1]] += 10.0
     no_rank2[2 * per_rank : 3 * per_rank] = -1e4
@@ -308,7 +308,14 @@ def _check_draft_bank(mapping: Mapping, rank: int, world_size: int) -> None:
         _assert_on_all_ranks(None if torch.equal(slot, eager) else "draft graph differs")
 
 
-def _run(one_round: bool) -> list:
+def _run_prefix(one_round: bool) -> list:
+    # Fused route+quant requires a multiple of 32 experts. Test the warp limit on EP4.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(op, "_sm103_flash", lambda key: not one_round)
+        return _run(one_round, 128)
+
+
+def _run(one_round: bool, num_experts: int = _NUM_EXPERTS) -> list:
     """This rank's checks; returns the default path's mid outputs on the CPU for the one-round comparison."""
     from tensorrt_llm._torch.moe.kernels.blackwell.dsv4_route_quant import dsv4_route_nvfp4_quant
     from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.kernel_src.blackwell.inference.mega import (  # noqa: E501
@@ -337,7 +344,7 @@ def _run(one_round: bool) -> list:
         architectures=["DeepseekV41ForCausalLM"],
         hidden_size=_HIDDEN_SIZE,
         intermediate_size=_INTERMEDIATE_SIZE,
-        num_experts=_NUM_EXPERTS,
+        num_experts=num_experts,
         n_group=1,
         topk_group=1,
         routed_scaling_factor=_SCALING,
@@ -364,7 +371,7 @@ def _run(one_round: bool) -> list:
     with torch.device("cuda", rank), torch.inference_mode():
         torch.manual_seed(1701)
         quantizer = NVFP4QuantizeUtil(
-            num_experts=_NUM_EXPERTS,
+            num_experts=num_experts,
             dtype=torch.bfloat16,
             intermediate_size=_INTERMEDIATE_SIZE,
             hidden_size=_HIDDEN_SIZE,
@@ -378,12 +385,12 @@ def _run(one_round: bool) -> list:
             hidden_size=_HIDDEN_SIZE,
             quant_config=shared_quant_config,
         ).create_weights(use_e8m0_scale=True)
-        gate_weight = torch.randn(_NUM_EXPERTS, _HIDDEN_SIZE) / _HIDDEN_SIZE**0.5
-        biases = _biases(world_size)
+        gate_weight = torch.randn(num_experts, _HIDDEN_SIZE) / _HIDDEN_SIZE**0.5
+        biases = _biases(world_size, num_experts)
 
         def build(layer_idx: int, fuse: bool) -> DeepseekV4MoE:
             moe = DeepseekV4MoE(
-                num_experts=_NUM_EXPERTS,
+                num_experts=num_experts,
                 top_k=_TOP_K,
                 hidden_size=_HIDDEN_SIZE,
                 intermediate_size=_INTERMEDIATE_SIZE,
@@ -425,13 +432,14 @@ def _run(one_round: bool) -> list:
         layers = [build(i, True) for i in range(2)]
 
         torch.manual_seed(1702 + rank)
+        mid_only = one_round or num_experts != _NUM_EXPERTS
         calls = []
         for shape, patterns in _SHAPES.items():
             for pattern, counts in enumerate(patterns):
                 for variant in _VARIANTS if pattern == 0 else ("base",):
                     # Both passes draw every input, so the one-round pass gets the same mid inputs.
                     x = torch.randn((counts[rank], _HIDDEN_SIZE), dtype=torch.bfloat16)
-                    if one_round and shape != "mid":
+                    if mid_only and shape != "mid":
                         continue
                     label = f"{shape} {counts} {variant}"
                     calls.append((label, layers[len(calls) % 2], biases[variant], x, counts))
@@ -451,15 +459,22 @@ def _run(one_round: bool) -> list:
             if 96 <= self.max_tokens_per_rank <= 256 and (one_round or get_sm_version() == 103):
                 ok = k.one_round_dispatch and k.one_round_pull != one_round
                 if not one_round:
-                    ok = ok and k.token_comm._router.mid_packed_sort
+                    router = k.token_comm._router
+                    ok = (
+                        ok
+                        and router.mid_packed_sort
+                        and router.mid_fast_prefix == (num_experts // world_size <= 32)
+                    )
                 _assert_on_all_ranks(None if ok else f"wrong router for push={one_round}")
             kernels.append(k)
             return resolved
 
-        if one_round:
+        if mid_only:
             with pytest.MonkeyPatch.context() as patch:
                 patch.setattr(runner, "_resolve_kernel_descriptor", recording)
-                return [run(call).cpu() for call in calls]
+                results = [run(call).cpu() for call in calls]
+                _assert_on_all_ranks(None if kernels else "no router launches")
+                return results
 
         separate = build(2, False)
         routing = layers[0].experts.routing_method
@@ -497,11 +512,14 @@ def _run(one_round: bool) -> list:
                 with pytest.MonkeyPatch.context() as patch:
                     patch.setattr(mega_moe_cute_dsl, "_MEGAMOE_PRIME_LADDER", False)
 
-                    def check(rows=counts):
+                    def routed_bits(rows):
                         result = separate.compute_routed_output(
                             x[: rows[rank]], None, None, rows, True
                         )
-                        same = torch.equal(result.view(torch.int16), bits[: rows[rank]])
+                        return result.view(torch.int16)
+
+                    def check(rows=counts, expected=bits):
+                        same = torch.equal(routed_bits(rows), expected[: rows[rank]])
                         _assert_on_all_ranks(None if same else "tuned return differs")
 
                     failures = []
@@ -534,8 +552,18 @@ def _run(one_round: bool) -> list:
 
                     with pytest.MonkeyPatch.context() as fault, autotune():
                         fault.setattr(op, "_get_or_alloc_local_workspace", fail_dedup)
-                        check()
+                        fault.setattr(tuner, "warmup", 0)
+                        # A cold plain winner must survive a different bucket's allocation.
+                        cold = [512] * world_size
+                        other = [96] * world_size
+                        plain = routed_bits(cold).clone()
+                        mid = routed_bits(other).clone()
+                        check(cold, plain)
                     assert sum(mpi_allgather(bool(failures))) == 1 and not winner()[11]
+                    # Compare with untuned launches at the same router GEMM shape.
+                    tuner.clear_cache()
+                    check(cold, plain)
+                    check(other, mid)
 
                     def fail_plain(self, tactic, **kwargs):
                         nonlocal captures
@@ -889,7 +917,10 @@ def _run(one_round: bool) -> list:
     reason=f"Requires {_WORLD_SIZE} GPUs",
 )
 @pytest.mark.skipif(get_sm_version() not in (100, 103), reason="MegaMoE CuteDSL on SM100/SM103")
-def test_megamoe_e2e() -> None:
+@pytest.mark.parametrize("worker", [_run, _run_prefix])
+def test_megamoe_e2e(worker) -> None:
+    if worker is _run_prefix and get_sm_version() != 103:
+        pytest.skip("SM103 warp prefix")
     if mpi_world_size() > 1:
         pytest.skip("Spawns its own worker processes")
     outputs = {}
@@ -897,7 +928,7 @@ def test_megamoe_e2e() -> None:
         with MPIPoolExecutor(
             max_workers=_WORLD_SIZE, initializer=_init_worker, initargs=(sys.path,)
         ) as executor:
-            futures = [executor.submit(_run, one_round) for _ in range(_WORLD_SIZE)]
+            futures = [executor.submit(worker, one_round) for _ in range(_WORLD_SIZE)]
             outputs[one_round] = [future.result() for future in futures]
     for rank, (pushed, one_round) in enumerate(zip(outputs[False], outputs[True])):
         assert len(pushed) == len(one_round) > 0

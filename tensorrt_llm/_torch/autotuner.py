@@ -60,7 +60,19 @@ PP_COMM_TAG_AUTOTUNING = 30000
 
 
 class _CollectiveReplayError(RuntimeError):
-    """A peer may have submitted a collective graph. Do not synchronize or retry."""
+    """A peer may have submitted a collective. Do not synchronize or retry."""
+
+    @classmethod
+    def check(cls,
+              gather: Callable[[int], List[int]],
+              submitted: bool,
+              stage: int = 1) -> None:
+        try:
+            votes = gather(stage if submitted else 0)
+        except Exception as exc:
+            raise cls("Collective submission vote failed") from exc
+        if not submitted or any(v != stage for v in votes):
+            raise cls("Collective submission failed")
 
 
 class DistributedTuningStrategy(enum.Enum):
@@ -2740,8 +2752,8 @@ class AutoTuner:
 
                 return elapsed_time() / repeat
 
-        # warm up, no timing
-        for _ in range(self.warmup):
+        # Collective graphs need an eager launch to fence the workspace before capture.
+        for _ in range(max(self.warmup, int(tuning_config.collective_graph))):
             self._run_profile_runner(runner, input_tensor_batches[-1], tactic,
                                      **kwargs)
 
@@ -3265,13 +3277,14 @@ class AutoTuner:
 
             def checkpoint(stage: int, ok: bool = True) -> None:
                 pending.pop_all()
-                votes = gather(stage if ok else 0)
-                if not ok or any(v != stage for v in votes):
-                    if stage == 2:
-                        raise _CollectiveReplayError(
-                            "Collective graph submission failed")
-                    raise RuntimeError(
-                        f"Collective graph profiling failed at stage {stage}")
+                if stage == 2:
+                    _CollectiveReplayError.check(gather, ok, stage)
+                else:
+                    votes = gather(stage if ok else 0)
+                    if not ok or any(v != stage for v in votes):
+                        raise RuntimeError(
+                            f"Collective graph profiling failed at stage {stage}"
+                        )
                 if stage < 3:
                     pending.callback(checkpoint, stage + 1, False)
 

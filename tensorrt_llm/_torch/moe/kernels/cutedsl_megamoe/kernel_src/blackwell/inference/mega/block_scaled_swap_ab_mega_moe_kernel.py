@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fused pull-dispatch MegaMoE kernel composition for Blackwell."""
 
-import dataclasses
 import hashlib
 import os
 
@@ -415,13 +414,6 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         )
         self.one_round_dispatch = self.one_round_dispatch or self.one_round_pull
         high = sm103 and 512 <= self.max_tokens_per_rank <= 1536
-        self.hot_first_order = (
-            high
-            and isinstance(self.local_expert_count, int) and self.local_expert_count <= 256
-            and self.schedule_mode in ("grouped", "phase_interleave")
-            and self.token_back_mode == "epi_warps"  # nosec B105
-            and not self.combine_dedup
-        )
         spin = 8 if self.mid_megamoe_opt else 128 if high else None
         self.spin_ns_override = spin or 150
         self.sched_stages = 4 if high else 2
@@ -541,7 +533,6 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 "one_round_dispatch": self.one_round_dispatch,
                 "one_round_pull": self.one_round_pull,
                 "sm103_mid_router": self.mid_megamoe_opt,
-                "hot_first_order": self.hot_first_order,
                 "tight_spin": self.mid_megamoe_opt,
                 "one_round_cta_count": self.one_round_cta_count,
                 # Blackwell lacks fma.f32x2.bf16x2. SM103 bypasses the rank subtotal entirely.
@@ -1319,7 +1310,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             + (f"_gss{self.grid_sync_spin_ns}" if self.grid_sync_spin_ns > 0 or self.nvlink_barrier_mode != "standard" else "")
             + (
                 f"_sm103_sst{self.sched_stages}_spin{self.spin_ns_override}_u96{int(self.ultra96)}"
-                f"_hot{int(self.hot_first_order)}_pull{int(self.one_round_pull)}_mid{int(self.mid_megamoe_opt)}"
+                f"_pull{int(self.one_round_pull)}_mid{int(self.mid_megamoe_opt)}"
                 if self.sm_arch == "sm_103" else ""
             )
             + ("_fc2wr" if getattr(self.epilogue, "fc2_wait_read", False) else "")
@@ -2285,11 +2276,8 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         tmem_allocator = self._mainloop.create_tmem_allocator(
             self._smem_workspace, smem_base, allocator_warp_id=self.epilogue_warp_ids[0]
         )
-        schedule_sizes = expert_token_sizes
-        if cutlass.const_expr(self.hot_first_order):
-            schedule_sizes = self._smem_workspace.tensor(self.token_comm.expert_sizes_smem_region, smem_base)
         self.scheduler.assign_device_members(
-            expert_token_sizes=schedule_sizes,
+            expert_token_sizes=expert_token_sizes,
             expert_token_prefix_sum=None,
             actual_expert_shape=actual_expert_shape,
             block_idx=block_idx,
@@ -2377,10 +2365,6 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                     )
             iket.range_push("scheduler.wait_sizes_ready")
             self.token_comm.wait_for_sizes_ready(self._device_workspace)
-            if cutlass.const_expr(self.hot_first_order):
-                order, bases = self.token_comm.publish_hot_order(
-                    self._smem_workspace, smem_base, expert_token_sizes, schedule_sizes
-                )
             iket.range_pop()
             if cutlass.const_expr(self.fuse_shared and self.shared_fc2_claims):
                 scheduler.set_shared_fc2_tokens(shared["num_tokens"])
@@ -2391,15 +2375,6 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             metadata_ready = Boolean(False)
             while work_tile.is_valid_tile:
                 iket.range_push("scheduler.publish_work")
-                # SF rows and ready counters follow the schedule. Data and metadata retain their
-                # physical pool offsets, and shared tiles have their own unpermuted operands.
-                if cutlass.const_expr(self.hot_first_order):
-                    if work_tile.phase == Int32(BlockPhase.Linear1) or work_tile.phase == Int32(BlockPhase.Linear2):
-                        work_tile = dataclasses.replace(
-                            work_tile,
-                            expert_idx=order[work_tile.expert_idx],
-                            cumulative_data_physical_row=bases[work_tile.expert_idx],
-                        )
                 if cutlass.const_expr(self.mid_drain_opt):
                     # Early FC2 address generation reads metadata before its accumulator wait.
                     if not metadata_ready and work_tile.phase == Int32(BlockPhase.Linear2):

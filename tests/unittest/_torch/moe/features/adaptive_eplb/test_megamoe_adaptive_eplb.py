@@ -45,6 +45,44 @@ def test_megamoe_collective_profile(fail: int, expected: list[int]) -> None:
     assert votes == expected
 
 
+@pytest.mark.parametrize("graph", [False, True])
+def test_megamoe_submission_timeout_stops_profiling(monkeypatch, graph):
+    from tensorrt_llm._torch.autotuner import AutoTuner, TuningConfig, _CollectiveReplayError
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    if not graph and not op.IS_MEGAMOE_OP_AVAILABLE:
+        pytest.skip(str(op.MEGAMOE_OP_UNAVAILABLE_REASON))
+    tuner = AutoTuner.get()
+    attempts = []
+
+    def gather(code):
+        if code == (2 if graph else 1):
+            raise TimeoutError("injected submission timeout")
+        return [code]
+
+    def forward(inputs, profile_vote):
+        profile_vote("enqueue")
+
+    runner = SimpleNamespace(forward=forward, get_valid_tactics=lambda *_: [1, 2])
+
+    def profile(tactic, **kwargs):
+        attempts.append(tactic)
+        if graph:
+            with tuner._collective_profile(gather) as checkpoint:
+                checkpoint(1)
+                checkpoint(2)
+        else:
+            op.Sm100MegaMoENvfp4Runner.__call__(runner, [], coordinate=True)
+
+    monkeypatch.setattr(tuner, "_profile_single_kernel", profile)
+    monkeypatch.setattr(tuner, "profile_votes", gather)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: pytest.fail("unsafe wait"))
+    with pytest.raises(_CollectiveReplayError) as exc:
+        tuner._profile_runners_impl("test", [runner], [], None, TuningConfig(), deal=False)
+    assert isinstance(exc.value.__cause__, TimeoutError) and attempts == [1]
+
+
 @pytest.mark.parametrize("world", [8, 16])
 def test_megamoe_reserves_both_helper_layouts(monkeypatch: pytest.MonkeyPatch, world: int) -> None:
     from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op

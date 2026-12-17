@@ -2735,6 +2735,9 @@ if IS_MEGAMOE_OP_AVAILABLE:
                         "its layout."
                     )
                 cached._megamoe_layout_kernels = (*(checked or ()), kernel)
+            # A real launch can reuse the last candidate and capture its address.
+            if not latch_in_tuning_mode:
+                _MEGAMOE_TUNING_WORKSPACE_KEYS.discard(cache_key)
             return cached
         # Cache MISS = new (tactic, shape): release any workspace latched for
         # a previously-profiled candidate (never relaunched; profiling is
@@ -4139,8 +4142,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 submitted = True
             finally:
                 if pending == "submit":
-                    if not all(AutoTuner.get().profile_votes(int(submitted))):
-                        raise _CollectiveReplayError("MegaMoE eager submission failed")
+                    _CollectiveReplayError.check(AutoTuner.get().profile_votes, submitted)
                 elif pending:
                     _agree_return_profile("failed")
 

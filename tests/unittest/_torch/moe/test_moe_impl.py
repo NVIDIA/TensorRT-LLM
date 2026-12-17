@@ -6440,7 +6440,13 @@ def test_megamoe_cached_local_workspace_is_taken_with_its_tmp_buffer(
     )
     cached = torch.empty(1280 + 4096, dtype=torch.uint8)  # the local bytes padded to 128, then tmp
     megamoe_op._MEGAMOE_LOCAL_WORKSPACE_CACHE["key"] = cached
-    assert megamoe_op._get_or_alloc_local_workspace(kernel, "key", torch.device("cpu")) is cached
+    monkeypatch.setattr(megamoe_op, "_MEGAMOE_TUNING_WORKSPACE_KEYS", {"key"})
+    get = megamoe_op._get_or_alloc_local_workspace
+    assert get(kernel, "key", torch.device("cpu")) is cached
+    assert megamoe_op._MEGAMOE_TUNING_WORKSPACE_KEYS == {"key"}
+    assert get(kernel, "key", torch.device("cpu"), latch_in_tuning_mode=False) is cached
+    megamoe_op._evict_latched_tuning_workspaces()
+    assert megamoe_op._MEGAMOE_LOCAL_WORKSPACE_CACHE["key"] is cached
     # The tmp buffer behind the unpadded local bytes: only the 128-byte padding is missing.
     megamoe_op._MEGAMOE_LOCAL_WORKSPACE_CACHE["key"] = torch.empty(1216 + 4096, dtype=torch.uint8)
     with pytest.raises(RuntimeError, match="share its layout"):
@@ -11075,7 +11081,6 @@ def test_megamoe_kernel_barrier_mode_resolution_and_pdl_env_guard(monkeypatch):
     for combine, quantized in (("bf16", False), ("32e4m3xe8m0", True)):
         high = flash(tokens=768, token_back_mode="epi_warps", combine=combine)
         assert high.token_comm.token_back_enabled is quantized
-        assert high.hot_first_order is not quantized
         assert high.scheduler.num_scheduler_stages == (2 if quantized else 4)
     assert _build(sm_arch="sm_103", world_size=2).grid_sync_spin_ns == 64
 

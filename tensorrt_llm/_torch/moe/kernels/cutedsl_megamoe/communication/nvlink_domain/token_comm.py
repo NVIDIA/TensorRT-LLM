@@ -35,8 +35,7 @@ from ...helpers.ptx_helpers import (
     tma_load_1d,
 )
 from ...helpers.smem_workspace import SmemWorkspace
-from ...helpers.utils import ceil_div, round_up, worst_case_padded_rows, padded_expert_rows
-from ...kernel_src.schedulers.fc12_mapping import _warp_inclusive_sum
+from ...helpers.utils import ceil_div, round_up, worst_case_padded_rows
 from ...quant_def import CombineFormat, QuantKind
 from ..token_protocol import TokenSrcMetadata
 from .adaptive_route import AdaptiveRouteMixin
@@ -1414,8 +1413,6 @@ class TokenCommNonDeterministic(KernelComponent):
 
     token_in_mbarrier_region = "nvlink.token_comm.main_smem.token_in_mbarriers"  # nosec B105
     token_back_mbarrier_region = "nvlink.token_comm.main_smem.token_back_mbarriers"  # nosec B105
-    hot_order_region = "nvlink.token_comm.main_smem.hot_order"
-    hot_base_region = "nvlink.token_comm.main_smem.hot_base"
     expert_sizes_smem_region = "nvlink.token_comm.main_smem.expert_sizes"
     token_in_activation_smem_region = "nvlink.token_comm.main_smem.token_in_activation"  # nosec B105
     token_in_sf_smem_region = "nvlink.token_comm.main_smem.token_in_sf"  # nosec B105
@@ -1542,8 +1539,6 @@ class TokenCommNonDeterministic(KernelComponent):
         self._token_in_stage_chunk_count = 2 if self.token_in_stage_split else 1
         # One-round pull uses the peer addresses of the metadata path. Only push allocates a local payload plane.
         self.one_round_pull = bool(impl_desc.get("one_round_pull", False))
-        self.hot_first_order = bool(impl_desc.get("hot_first_order", False))
-        self.hot_capacity = max(32, 1 << (self.experts_per_rank - 1).bit_length()) if self.hot_first_order else 0
         self.one_round_dispatch = bool(impl_desc.get("one_round_dispatch", False))
         # Tail parity (the kernel enables it on its workspace): the shared tail-reset counters are kept twice and
         # selected by a per-rank call epoch. Call n zeroes the copy call n + 1 uses right after its pulls, so the
@@ -2307,12 +2302,9 @@ class TokenCommNonDeterministic(KernelComponent):
         workspace.register_tensor(
             self.expert_sizes_smem_region,
             cutlass.Int32,
-            (self.hot_capacity or self.experts_per_rank,),
+            (self.experts_per_rank,),
             byte_alignment=16,
         )
-        if self.hot_first_order:
-            for region in (self.hot_order_region, self.hot_base_region):
-                workspace.register_tensor(region, cutlass.Int32, (self.hot_capacity,), byte_alignment=16)
         transfer_overlay = workspace.create_overlay("nvlink.token_comm.main_smem.transfer")
         self._register_token_in_staging(transfer_overlay.add_lifetime("token_in"))
         if not self.token_back_enabled:
@@ -2844,81 +2836,22 @@ class TokenCommNonDeterministic(KernelComponent):
         return retired_count >= Int32(self.ring_retire_threshold)
 
     @cute.jit
-    def publish_hot_order(
-        self, workspace: SmemWorkspace, smem_base: cute.Pointer, source_sizes: cute.Tensor, sorted_sizes_smem: cute.Tensor
-    ) -> tuple:
-        """The scheduler warp builds one stable descending permutation for itself and token_in.
+    def token_in(self, smem_workspace: SmemWorkspace, smem_base: cute.Pointer) -> None:
+        """Wait for pushed metadata, then pull activation payloads into local pools."""
+        transfer_warp_idx = self._dispatch_warp_idx
+        dispatch_worker_idx = self._dispatch_worker_idx
+        lane_idx = self._lane_idx
+        global_warp_idx = dispatch_worker_idx
+        global_warp_count = Int32(self.dispatch_cta_count * self.dispatch_warp_count)
 
-        The low eight key bits break ties by physical expert. Save the original padded
-        bases before sorting, since the router scatters metadata in physical order.
-        """
-        order_smem = workspace.tensor(self.hot_order_region, smem_base)
-        sorted_base_smem = workspace.tensor(self.hot_base_region, smem_base)
-        experts_per_rank = self.experts_per_rank
-        token_padding_block = self.token_padding_block
-        n_pow2 = self.hot_capacity
-        lane = Int32(cute.arch.lane_idx())
-        carry = Int32(0)
-        chunks = n_pow2 // 32
-        for c in cutlass.range_constexpr(chunks):
-            e = Int32(c * 32) + lane
-            sz = Int32(0)
-            if e < Int32(experts_per_rank):
-                sz = source_sizes[e]
-            padded = padded_expert_rows(sz, token_padding_block)
-            incl = _warp_inclusive_sum(padded, lane)
-            order_smem[e] = carry + incl - padded
-            key = Int32(-1)
-            if e < Int32(experts_per_rank):
-                key = (sz << Int32(8)) | (Int32(255) - e)
-            sorted_sizes_smem[e] = key
-            carry = carry + Int32(cute.arch.shuffle_sync(incl, Int32(31)))
-        cute.arch.sync_warp()
+        pool_expert_bases = self.pool_expert_base_tensor(self._device_workspace)
+        token_metadata_pointer = self.token_src_metadata_pointer(self._device_workspace)
 
-        log_n = cutlass.const_expr(self.hot_capacity.bit_length() - 1)
-        pair_chunks = (n_pow2 // 2 + 31) // 32
-        for stage in cutlass.range_constexpr(log_n):
-            k_mask = 1 << (stage + 1)
-            for sub in cutlass.range_constexpr(stage + 1):
-                shift = stage - sub
-                j = 1 << shift
-                low_mask = j - 1
-                for p in cutlass.range_constexpr(pair_chunks):
-                    pair = Int32(p * 32) + lane
-                    if pair < Int32(n_pow2 // 2):
-                        idx0 = ((pair >> Int32(shift)) << Int32(shift + 1)) | (pair & Int32(low_mask))
-                        idx1 = idx0 | Int32(j)
-                        a = sorted_sizes_smem[idx0]
-                        b = sorted_sizes_smem[idx1]
-                        want_asc = (idx0 & Int32(k_mask)) != Int32(0)
-                        swap = Int32(0) - Int32((a < b) ^ want_asc)
-                        delta = (a ^ b) & swap
-                        sorted_sizes_smem[idx0] = a ^ delta
-                        sorted_sizes_smem[idx1] = b ^ delta
-                cute.arch.sync_warp()
-
-        # Read all physical bases before the warp reuses order_smem for the permutation.
-        for c in cutlass.range_constexpr(chunks):
-            slot = Int32(c * 32) + lane
-            if slot < Int32(experts_per_rank):
-                key = sorted_sizes_smem[slot]
-                sorted_base_smem[slot] = order_smem[Int32(255) - (key & Int32(255))]
-        cute.arch.sync_warp()
-        for c in cutlass.range_constexpr(chunks):
-            slot = Int32(c * 32) + lane
-            if slot < Int32(experts_per_rank):
-                key = sorted_sizes_smem[slot]
-                order_smem[slot] = Int32(255) - (key & Int32(255))
-                sorted_sizes_smem[slot] = key >> Int32(8)
-        cute.arch.sync_warp()
-        pipeline.NamedBarrier(
-            barrier_id=self.token_in_size_barrier_id, num_threads=(self.dispatch_warp_count + 1) * 32
-        ).arrive()
-        return order_smem, sorted_base_smem
-
-    @cute.jit
-    def _stage_sizes(self, owned_sizes: cute.Tensor, transfer_warp_idx: Int32, lane_idx: Int32) -> None:
-        dispatch_thread_count = self.dispatch_warp_count * 32
+        iket.range_push("token_in.wait_sizes_ready")
+        self.wait_for_sizes_ready(self._device_workspace)
+        iket.range_pop()
+        iket.range_push("token_in.stage_sizes")
+        owned_sizes = smem_workspace.tensor(self.expert_sizes_smem_region, smem_base)
         source_sizes = self.local_expert_sizes(self._device_workspace, self._local_rank)
         copy_elements = 4 if self.experts_per_rank % 4 == 0 else 1
         source_size_vectors = cute.zipped_divide(
@@ -2930,6 +2863,7 @@ class TokenCommNonDeterministic(KernelComponent):
         size_copy_atom = _copy_atom(cutlass.Int32, copy_elements * 32)
         # Stride by the role's own thread count, not the class constant: with a split dispatch owns
         # twelve warps rather than the fused world's four, and the barrier below counts the same set.
+        dispatch_thread_count = self.dispatch_warp_count * 32
         size_copy_rounds = ceil_div(size_vector_count, dispatch_thread_count)
         size_copy_registers = cute.make_rmem_tensor((copy_elements, size_copy_rounds), cutlass.Int32)
         transfer_thread_idx = transfer_warp_idx * Int32(32) + lane_idx
@@ -2958,36 +2892,10 @@ class TokenCommNonDeterministic(KernelComponent):
                     size_copy_registers[None, size_copy_round],
                     destination_size_vectors[None, vector_idx],
                 )
-
-    @cute.jit
-    def token_in(self, smem_workspace: SmemWorkspace, smem_base: cute.Pointer) -> None:
-        """Wait for pushed metadata, then pull activation payloads into local pools."""
-        transfer_warp_idx = self._dispatch_warp_idx
-        dispatch_worker_idx = self._dispatch_worker_idx
-        lane_idx = self._lane_idx
-        global_warp_idx = dispatch_worker_idx
-        global_warp_count = Int32(self.dispatch_cta_count * self.dispatch_warp_count)
-
-        pool_expert_bases = self.pool_expert_base_tensor(self._device_workspace)
-        token_metadata_pointer = self.token_src_metadata_pointer(self._device_workspace)
-
-        iket.range_push("token_in.wait_sizes_ready")
-        self.wait_for_sizes_ready(self._device_workspace)
-        iket.range_pop()
-        iket.range_push("token_in.stage_sizes")
-        owned_sizes = smem_workspace.tensor(self.expert_sizes_smem_region, smem_base)
-        dispatch_thread_count = self.dispatch_warp_count * 32
-        if cutlass.const_expr(self.hot_first_order):
-            pool_expert_bases = smem_workspace.tensor(self.hot_base_region, smem_base)
-            iket.range_pop()
-            self._router.wait_for_metadata_ready(self._device_workspace)
-            cute.arch.fence_proxy("async.global")
-        else:
-            self._stage_sizes(owned_sizes, transfer_warp_idx, lane_idx)
         iket.range_push("token_in.size_barrier")
         token_in_size_barrier = pipeline.NamedBarrier(
             barrier_id=self.token_in_size_barrier_id,
-            num_threads=dispatch_thread_count + (32 if self.hot_first_order else 0),
+            num_threads=dispatch_thread_count,
         )
         token_in_size_barrier.arrive_and_wait()
         iket.range_pop()
