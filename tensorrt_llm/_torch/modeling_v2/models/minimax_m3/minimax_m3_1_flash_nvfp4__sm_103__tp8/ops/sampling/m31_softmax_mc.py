@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The spec sampler's softmax with its write pass on many CTAs per row (`minimax_m31_softmax_mc`,
 kernels/minimaxM31/softmaxMcSm103.cu): FlashInfer's Path A softmax algorithm. It is not bit for bit
-`flashinfer.sampling.softmax(logits, temperature)`: against FlashInfer 0.7.3 on a B300 most elements differ, by at
+`flashinfer.sampling.softmax(logits, temperature)`: against FlashInfer's kernel on a B300 most elements differ, by at
 most about 5.4e-6 relative (72 ulp) at 1..8 rows of vocab 25008 and 200064, temperatures 1 and 0.7.
 
 The target installs `softmax_mc` as the sampler's softmax override (`sampler/ops/flashinfer.set_softmax_override`);
@@ -104,7 +104,7 @@ class M31SoftmaxMc(OpWrapper):
     The Map kernel follows FlashInfer's, every write CTA reduces the same partials with the same cub
     BlockReduce<float2, 1024> and Float2SoftmaxReduceOp as FlashInfer's single Reduce CTA, and the per-element write
     keeps FlashInfer's source form; built with --use_fast_math. Its output is the same bits at any ``write_ctas``, but
-    not FlashInfer 0.7.3's: it differs by at most about 5.4e-6 relative (measured on a B300).
+    not FlashInfer's: it differs by at most about 5.4e-6 relative (measured on a B300).
     """
 
     def __call__(
