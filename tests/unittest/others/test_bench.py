@@ -25,6 +25,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from tensorrt_llm._torch.pyexecutor.config_utils import load_pretrained_config
 from tensorrt_llm.bench.benchmark import get_general_cli_options
 from tensorrt_llm.bench.benchmark.utils.general import get_settings
 from tensorrt_llm.bench.dataclasses.configuration import RuntimeConfig
@@ -1034,14 +1035,10 @@ def test_model_kwargs_leave_avg_seq_len_unset(tmp_path: Path) -> None:
     assert "avg_seq_len" not in kv_cache_config
 
 
-@pytest.mark.parametrize(
-    "yaml_text,expected_revision",
-    [(None, None), ("revision: abc123\n", "abc123"), ("hf_revision: abc123\n", "abc123")],
-    ids=["unpinned", "revision", "hf_revision"],
-)
-def test_avg_seq_len_reads_the_config_at_the_llm_revision(
-    tmp_path: Path, yaml_text: str | None, expected_revision: str | None
-) -> None:
+def _settings_reading_config(
+    tmp_path: Path, yaml_text: str | None, load_config: mock.Mock
+) -> dict:
+    """Run get_settings with load_config as the model config reader."""
     params = {"tp": 1, "pp": 1, "ep": 1, "max_batch_size": 8, "max_num_tokens": 2048}
     params["modality"] = None
     if yaml_text is not None:
@@ -1052,12 +1049,58 @@ def test_avg_seq_len_reads_the_config_at_the_llm_revision(
         max_isl=300, avg_isl=256, avg_osl=200, avg_sequence_length=456, max_sequence_length=600
     )
     with mock.patch(
-        "tensorrt_llm.bench.benchmark.utils.general.load_pretrained_config",
-        return_value=_QWEN3_5_CONFIG,
-    ) as load_config:
-        get_settings(params, metadata, "org/model", None)
+        "tensorrt_llm.bench.benchmark.utils.general.load_pretrained_config", load_config
+    ):
+        settings = get_settings(params, metadata, "org/model", None)
+    return settings["performance_options"]["pytorch_config"]["kv_cache_config"]
+
+
+@pytest.mark.parametrize(
+    "yaml_text,expected_revision,expected_trust",
+    [
+        (None, None, True),
+        ("revision: abc123\n", "abc123", True),
+        ("hf_revision: abc123\n", "abc123", True),
+        ("trust_remote_code: false\n", None, False),
+    ],
+    ids=["default", "revision", "hf_revision", "untrusted"],
+)
+def test_avg_seq_len_reads_the_config_as_the_llm_loads_it(
+    tmp_path: Path,
+    yaml_text: str | None,
+    expected_revision: str | None,
+    expected_trust: bool,
+) -> None:
+    load_config = mock.Mock(return_value=_QWEN3_5_CONFIG)
+    _settings_reading_config(tmp_path, yaml_text, load_config)
     load_config.assert_called_once_with(
-        "org/model", trust_remote_code=True, revision=expected_revision
+        "org/model", trust_remote_code=expected_trust, revision=expected_revision
+    )
+
+
+def test_untrusted_remote_code_config_leaves_avg_seq_len_unset(tmp_path: Path) -> None:
+    load_config = mock.Mock(side_effect=ValueError("requires trust_remote_code=True"))
+    kv_cache_config = _settings_reading_config(
+        tmp_path, "trust_remote_code: false\n", load_config
+    )
+    assert "avg_seq_len" not in kv_cache_config
+
+
+def test_trusted_config_read_failure_propagates(tmp_path: Path) -> None:
+    load_config = mock.Mock(side_effect=ValueError("malformed config"))
+    with pytest.raises(ValueError, match="malformed config"):
+        _settings_reading_config(tmp_path, None, load_config)
+
+
+def test_auto_config_fallback_reads_the_pinned_revision(tmp_path: Path) -> None:
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "llama"}))
+    with mock.patch(
+        "transformers.AutoConfig.from_pretrained",
+        return_value=SimpleNamespace(model_type="llama"),
+    ) as from_pretrained:
+        load_pretrained_config(str(tmp_path), trust_remote_code=False, revision="abc123")
+    from_pretrained.assert_called_once_with(
+        str(tmp_path), trust_remote_code=False, revision="abc123"
     )
 
 

@@ -125,13 +125,14 @@ def _default_avg_seq_len(
     pools from ``kv_cache_config.avg_seq_len``. The value is the dataset's
     average sequence length, the ISL plus every turn's OSL, and it is taken
     only when the user configures neither ``avg_seq_len`` nor
-    ``pool_ratio``. The model config is read at the revision the YAML pins,
-    as the LLM loads it. The value is capped at the ``max_seq_len`` the
-    runtime will use, since KV cache manager v2 rejects a larger value.
-    Mistral-native checkpoints hold no hybrid model, and multimodal datasets
-    have no known input lengths, so neither gets a default. Nor does a YAML
-    that sets ``model_kwargs``, which can change the model's context length
-    after the checkpoint config read here.
+    ``pool_ratio``. The model config is read at the revision and with the
+    ``trust_remote_code`` setting the LLM uses; a config that needs remote
+    code the LLM may not run gets no default. The value is capped at the
+    ``max_seq_len`` the runtime will use, since KV cache manager v2 rejects a
+    larger value. Mistral-native checkpoints hold no hybrid model, and
+    multimodal datasets have no known input lengths, so neither gets a
+    default. Nor does a YAML that sets ``model_kwargs``, which can change the
+    model's context length after the checkpoint config read here.
 
     Returns:
         The default ``avg_seq_len``, or None when no default applies.
@@ -145,11 +146,22 @@ def _default_avg_seq_len(
     avg_seq_len = dataset_metadata.avg_sequence_length
     if avg_seq_len < 1:
         return None
-    # The LLM loads the revision the YAML pins; hf_revision is its alias.
+    # Read the config as the LLM loads it: at the revision the YAML pins
+    # (hf_revision is its alias), and running checkpoint code only when the
+    # LLM's trust_remote_code, which the bench sets unless the YAML does,
+    # allows it.
     revision = llm_args_dict.get("revision", llm_args_dict.get("hf_revision"))
-    pretrained_config = load_pretrained_config(checkpoint,
-                                               trust_remote_code=True,
-                                               revision=revision)
+    trust_remote_code = llm_args_dict.get("trust_remote_code", True)
+    try:
+        pretrained_config = load_pretrained_config(
+            checkpoint, trust_remote_code=trust_remote_code, revision=revision)
+    except ValueError as e:
+        if trust_remote_code:
+            raise
+        logger.info(
+            "Leaving kv_cache_config.avg_seq_len to the runtime: the model "
+            f"config cannot be read without trust_remote_code ({e}).")
+        return None
     if not _is_hybrid_recurrent_model(pretrained_config):
         return None
     if params.get("modality") is not None:

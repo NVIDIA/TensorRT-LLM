@@ -1439,7 +1439,9 @@ def load_pretrained_config(model_name_or_path: str,
     else:
         try:
             model_config = transformers.AutoConfig.from_pretrained(
-                model_name_or_path, trust_remote_code=trust_remote_code)
+                model_name_or_path,
+                trust_remote_code=trust_remote_code,
+                revision=kwargs.get("revision"))
         except Exception as exc:
             # Retried only on failure, so a transformers that parses the
             # checkpoint itself never reaches this. Broad by necessity: the
