@@ -38,17 +38,14 @@ from ..prep.basis import (
     bf16_f32,
     group16,
     key_count,
-    kv_rows,
-    row_addr,
     scan_max,
     scan_max_word,
     store_slot,
-    tok_addr,
-    v_partition,
     v_rows,
     vpass_tiles,
     vscan_tiles,
 )
+from ..prep.kv import kv_rows, row_addr, tok_addr, v_partition, v_scan_coords, v_scan_partition
 from ..ptx.fp8pv import st_global_cs_b32_pred, st_global_cs_b32_v2_pred
 from ..ptx.shared import ld_global_nc_b32_hint_pred
 from ..valid_len import valid_len
@@ -96,10 +93,10 @@ def _tile_fold(sums, vmx, vmn, cnt, mx):
     return mx
 
 
-def _scan_item(it, H, TK):
+def _scan_item(it, H, TK, group=None):
     """Return (batch, tile, head, 8-channel chunk, 16-key group) of item it of the V scan."""
-    bt = (it >> 7) // H
-    return bt // TK, bt % TK, (it >> 7) % H, (it >> 3) & 15, it & 7
+    bb, hh, tt = v_scan_coords(it >> 7, TK, H, group)
+    return bb, tt, hh, (it >> 3) & 15, it & 7
 
 
 @cute.jit
@@ -126,27 +123,11 @@ def _vscan_gs(
     # the scan counts its key tiles itself
     vr = vr._replace(TK=TK)
     slot = cta
-    if cutlass.const_expr(grouped):
-        ncta = ncta // (B * H)
-        bh = cta // ncta
-        cta = cta % ncta
-        nitems = TK * 128
-    else:
-        nitems = B * TK * H * 128
+    cta, ncta, tiles, group = v_scan_partition(cta, ncta, B, H, TK, grouped)
+    nitems = tiles * 128
     mx = Float32(0.0)
     for it in cutlass.range(cta * EIG_THREADS + tid, nitems, ncta * EIG_THREADS, unroll=1):
-        grp = it & 7
-        cc = (it >> 3) & 15
-        rest = it >> 7
-        if cutlass.const_expr(grouped):
-            hh = bh % H
-            bb = bh // H
-            tt = rest
-        else:
-            hh = rest % H
-            rest = rest // H
-            tt = rest % TK
-            bb = rest // TK
+        bb, tt, hh, cc, grp = _scan_item(it, H, TK, group)
         k0 = tt * 128 + 16 * grp
         nk = valid_len(lens_p, bb, SK)
         cnt = key_count(k0, nk)

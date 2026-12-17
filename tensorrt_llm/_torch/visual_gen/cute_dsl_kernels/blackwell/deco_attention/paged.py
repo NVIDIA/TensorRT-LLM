@@ -19,13 +19,16 @@ axis so the native batch/head grid owns one basis and one packed K/V per KV head
 Only prepare follows the page table. Attention consumes the usual packed tiles.
 """
 
+from types import ModuleType
+from typing import NamedTuple
+
 import torch
 import triton
 import triton.language as tl
 
-from .api import TENSOR_ALIGNMENT, Operands, _check, _family, _read_in_place, _terms
+from .api import TENSOR_ALIGNMENT, Operands, _check, _family, _grouped_view, _read_in_place, _terms
 from .constants import HEAD_DIM, PAGE_SIZES, Lens
-from .inputs import Compensation, sample_rows
+from .inputs import Compensation, capture_graph, sample_rows
 from .runtime import Layout, carve, workspace_bytes
 
 
@@ -92,34 +95,60 @@ def _statistics(q, k, table, lengths, scratch, seq_len, group, rank, qk, q_rate,
     capacity = table.shape[1] * k.shape[2]
     tile = 32
     grid = (b * h, (d // tile) ** 2)
-    grams = scratch["grams"]
-    for index, (x, size, rate, ratio) in enumerate(
-        ((q, seq_len, q_rate, group), (k, capacity, k_rate, 1))
-    ):
+
+    def launch(x, size, rate, gram, *, ratio=1, page_size=0, mean=None):
         rows = sample_rows(size, q.device, rank, rate=rate, min_rows=min_rows, qk=qk)
         _sample_gram[grid](
             x,
             table,
             lengths,
             rows,
-            grams[index],
-            scratch.get("k_mean") if index else None,
+            gram,
+            mean,
             rows.numel() * ratio,
             size,
             k.shape[0],
             x.stride(0),
-            x.stride(2 if index else 1),
-            x.stride(1 if index else 2),
+            x.stride(1),
+            x.stride(2),
             h,
             ratio,
-            k.shape[2] if index else 0,
+            page_size,
             d,
             tile,
             32,
         )
 
+    # Use [batch or page, token, head, D] strides for both operands without moving K.
+    q_gram, k_gram = scratch["grams"].unbind()
+    launch(q, seq_len, q_rate, q_gram, ratio=group)
+    launch(
+        k.transpose(1, 2),
+        capacity,
+        k_rate,
+        k_gram,
+        page_size=k.shape[2],
+        mean=scratch.get("k_mean"),
+    )
 
-def _layout(batch, seq_len, heads, num_kv_heads, max_pages, page_size, minimum, rank, smoothing):
+
+class _Plan(NamedTuple):
+    family: ModuleType
+    pv: str
+    qk: str
+    sk: int
+    layout: Layout
+    comp: Compensation
+
+
+def _plan(
+    shape, num_kv_heads, max_pages, page_size, device, pv, rank, bases, qk, smoothing
+) -> _Plan:
+    """Lay out temporary views followed by the family's aligned workspace."""
+    family, pv, qk = _family(pv, qk)
+    rank, bases, weight = _terms(rank, bases, qk)
+    batch, seq_len, heads = shape
+    minimum = family.min_seq_len(pv)
     if min(batch, seq_len, heads, num_kv_heads, max_pages) <= 0 or heads % num_kv_heads:
         raise ValueError("Expected positive dimensions and query heads divisible by KV heads")
     if batch * num_kv_heads > 65535:
@@ -142,7 +171,21 @@ def _layout(batch, seq_len, heads, num_kv_heads, max_pages, page_size, minimum, 
         layout["grams"] = torch.float32, (2, batch, num_kv_heads, HEAD_DIM, HEAD_DIM)
     if smoothing:
         layout["k_mean"] = torch.float32, (batch, num_kv_heads, HEAD_DIM)
-    return sq, sk, layout
+    size = family.workspace_size(
+        batch, sq, sk, num_kv_heads, device, pv, rank, bases, qk, smoothing, grouped=True
+    )
+    layout["packed"] = torch.uint8, (size,)
+    comp = Compensation(
+        rank,
+        bases,
+        weight,
+        rows_q=None,
+        rows_k=None,
+        map_rows=False,
+        basis=None,
+        qk_smoothing=smoothing,
+    )
+    return _Plan(family, pv, qk, sk, layout, comp)
 
 
 def paged_workspace_size(
@@ -161,50 +204,16 @@ def paged_workspace_size(
     qk_smoothing: bool = False,
 ) -> int:
     """Bytes of workspace for prepare_paged. max_pages is the width of the logical page table."""
-    family, pv, qk = _family(pv, qk)
-    rank, bases, _ = _terms(rank, bases, qk)
-    sq, sk, layout = _layout(
-        batch,
-        seq_len,
-        heads,
-        num_kv_heads,
-        max_pages,
-        page_size,
-        family.min_seq_len(pv),
-        rank,
-        qk_smoothing,
+    shape = batch, seq_len, heads
+    plan = _plan(
+        shape, num_kv_heads, max_pages, page_size, device, pv, rank, bases, qk, qk_smoothing
     )
-    return workspace_bytes(layout) + family.workspace_size(
-        batch, sq, sk, num_kv_heads, device, pv, rank, bases, qk, qk_smoothing, grouped=True
-    )
+    return workspace_bytes(plan.layout)
 
 
-def prepare_paged(
-    q: torch.Tensor,
-    kv_pool: torch.Tensor,
-    page_table: torch.Tensor,
-    seq_lens_kv: torch.Tensor,
-    workspace: torch.Tensor,
-    pv: str | None = None,
-    rank: int | tuple[int, int] | None = None,
-    *,
-    bases: str = "shared",
-    qk: str | None = None,
-    qk_smoothing: bool = False,
-    q_rate: float | None = None,
-    k_rate: float | None = None,
-    min_rows: int | None = None,
-) -> Operands:
-    """Prepare BF16 q [B, SQ, Hq, 128] and a read-only combined HND pool [pages, 2, Hkv, P, 128].
-
-    page_table is contiguous int32 [B, max_pages]. seq_lens_kv is int32 [B] and counts visible
-    tokens including the current block. Only live pages need valid physical IDs. The whole query
-    block can see this prefix. Put blocks with different prefixes in separate rows of the same call.
-    """
-    family, pv, qk = _family(pv, qk)
-    rank, bases, weight = _terms(rank, bases, qk)
+def _check_inputs(q, kv_pool, page_table, seq_lens_kv):
     shape, device = _check(None, None, token_views=True, q=q)
-    batch, seq_len, heads, dim = shape
+    batch, _, _, dim = shape
     if not q.is_cuda or not (
         _read_in_place(kv_pool, torch.bfloat16, device)
         and kv_pool.ndim == 5
@@ -224,27 +233,52 @@ def prepare_paged(
         raise ValueError("page_table must be contiguous int32 [B, max_pages] on the device of q")
     if not (_read_in_place(seq_lens_kv, torch.int32, device) and seq_lens_kv.shape == (batch,)):
         raise ValueError("seq_lens_kv must be contiguous int32 [B] on the device of q")
-    if not (_read_in_place(workspace, torch.uint8, device) and workspace.ndim == 1):
-        raise ValueError("workspace must be contiguous uint8 [bytes] on the device of q")
+    return shape[:3], device
+
+
+def prepare_paged(
+    q: torch.Tensor,
+    kv_pool: torch.Tensor,
+    page_table: torch.Tensor,
+    seq_lens_kv: torch.Tensor,
+    workspace: torch.Tensor | None = None,
+    pv: str | None = None,
+    rank: int | tuple[int, int] | None = None,
+    *,
+    bases: str = "shared",
+    qk: str | None = None,
+    qk_smoothing: bool = False,
+    q_rate: float | None = None,
+    k_rate: float | None = None,
+    min_rows: int | None = None,
+) -> Operands:
+    """Prepare BF16 q [B, SQ, Hq, 128] and a read-only combined HND pool [pages, 2, Hkv, P, 128].
+
+    page_table is contiguous int32 [B, max_pages]. seq_lens_kv is int32 [B] and counts visible
+    tokens including the current block. Only live pages need valid physical IDs. The whole query
+    block can see this prefix. Put blocks with different prefixes in separate rows of the same call.
+
+    Omit workspace to allocate it from the table capacity, or supply a reusable uint8 buffer of
+    paged_workspace_size bytes. Its views must remain valid until attention completes.
+    """
+    shape, device = _check_inputs(q, kv_pool, page_table, seq_lens_kv)
+    _, seq_len, heads = shape
     _, _, h, page_size, _ = kv_pool.shape
-    _, sk, layout = _layout(
-        batch,
-        seq_len,
-        heads,
-        h,
-        page_table.shape[1],
-        page_size,
-        family.min_seq_len(pv),
-        rank,
-        qk_smoothing,
+    plan = _plan(
+        shape, h, page_table.shape[1], page_size, device, pv, rank, bases, qk, qk_smoothing
     )
-    scratch = carve(workspace, layout)
+    comp = plan.comp
+    if workspace is None:
+        capture_graph(device)
+        workspace = torch.empty(workspace_bytes(plan.layout), dtype=torch.uint8, device=device)
+    elif not (_read_in_place(workspace, torch.uint8, device) and workspace.ndim == 1):
+        raise ValueError("workspace must be contiguous uint8 [bytes] on the device of q")
+    scratch = carve(workspace, plan.layout)
     group = heads // h
     folded = scratch.get("folded", q)
     if "folded" in scratch:
-        folded[:, : seq_len * group].view(batch, seq_len, group, h, dim).copy_(
-            q.view(batch, seq_len, h, group, dim).transpose(2, 3)
-        )
+        rows = _grouped_view(folded, shape)
+        rows.copy_(q.view_as(rows))
     if "q_lens" in scratch:
         folded[:, seq_len * group :].zero_()
         scratch["q_lens"].fill_(seq_len * group)
@@ -259,8 +293,8 @@ def prepare_paged(
                 scratch,
                 seq_len,
                 group,
-                rank,
-                qk,
+                comp.rank,
+                plan.qk,
                 q_rate,
                 k_rate,
                 min_rows,
@@ -271,34 +305,23 @@ def prepare_paged(
         torch.clamp(seq_lens_kv, 0, page_table.shape[1] * page_size, out=scratch["kv_lens"])
         page_table, seq_lens_kv = scratch["table"], scratch["kv_lens"]
     lens = Lens(kv=seq_lens_kv, q=scratch.get("q_lens"))
-    comp = Compensation(
-        rank,
-        bases,
-        weight,
-        None,
-        None,
-        False,
-        None,
-        scratch.get("grams"),
-        qk_smoothing,
-        scratch.get("k_mean"),
-    )
-    buffers = family.prepare(
+    comp = comp._replace(grams=scratch.get("grams"), k_mean=scratch.get("k_mean"))
+    buffers = plan.family.prepare(
         folded,
         k,
         v,
-        workspace[workspace_bytes(layout) :],
-        pv,
+        scratch["packed"],
+        plan.pv,
         lens,
         comp,
-        qk,
+        plan.qk,
         grouped=True,
         page_table=page_table,
     )
     if "folded" in scratch:
         # The packed Q has consumed these rows. Attention can reuse the storage for its output.
         buffers["folded_out"] = folded
-    basis = family.basis(buffers, pv, bases) if any(rank) else None
+    basis = plan.family.basis(buffers, plan.pv, comp.bases) if any(comp.rank) else None
     if basis is not None and len(basis) == 1:
         basis = basis[0]
-    return Operands(pv, rank, shape[:3], sk, buffers, lens, basis, qk)
+    return Operands(plan.pv, comp.rank, shape, plan.sk, buffers, lens, basis, plan.qk)

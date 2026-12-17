@@ -669,7 +669,11 @@ def test_deco_temporary_inputs_require_pytorch_graph(require_deco_kernels) -> No
             x, x, labels, None, q_rows=8, k_rows=8, visual_weight=0.7
         )
 
+    pool = q.new_ones((1, 2, 1, 32, HEAD_DIM))
+    table = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    lengths = torch.full((1,), 32, dtype=torch.int32, device=device)
     calls = (
+        lambda: deco_attention.prepare_paged(q, pool, table, lengths, rank=0),
         lambda: deco_attention.sample_rows(seq_len, device, tokens=mask),
         lambda: deco_attention.sample_rows(0, device),
         lambda: grams(q, tags),

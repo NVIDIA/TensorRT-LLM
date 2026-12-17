@@ -491,6 +491,15 @@ def prepare(
     return Operands(pv, rank, shape[:3], kv_shape[1], buffers, lens, basis, qk)
 
 
+def _grouped_view(folded: torch.Tensor, shape: tuple[int, int, int]) -> torch.Tensor:
+    """View folded (token, group) rows in the original [B, S, Hkv, G, D] order, excluding padding."""
+    batch, seq_len, heads = shape
+    kv_heads = folded.shape[2]
+    group = heads // kv_heads
+    rows = folded[:, : seq_len * group]
+    return rows.view(batch, seq_len, group, kv_heads, HEAD_DIM).transpose(2, 3)
+
+
 def attention(
     operands: Operands, out: torch.Tensor, *, rescale_threshold: float | None = None
 ) -> torch.Tensor:
@@ -521,10 +530,6 @@ def attention(
         operands.qk,
     )
     if dest is not out:
-        b, s, h = operands.shape
-        kv_heads = dest.shape[2]
-        group = h // kv_heads
-        out.view(b, s, kv_heads, group, HEAD_DIM).copy_(
-            dest[:, : s * group].view(b, s, group, kv_heads, HEAD_DIM).transpose(2, 3)
-        )
+        rows = _grouped_view(dest, operands.shape)
+        out.view_as(rows).copy_(rows)
     return out
