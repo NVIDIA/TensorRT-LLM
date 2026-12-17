@@ -858,9 +858,8 @@ def test_the_overlap_loop_calls_the_events_optional_per_iteration_call(
 class _RecordingPack:
     """An open step-input pack without device buffers that records what it is asked to stage."""
 
-    def __init__(self, issue_after_prepare: bool) -> None:
+    def __init__(self) -> None:
         self.open = True
-        self.issue_after_prepare = issue_after_prepare
         self.staged_copies = []
 
     def stage(self, dst: torch.Tensor, src: torch.Tensor) -> bool:
@@ -874,25 +873,22 @@ def not_capturing(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize(
-    ("issue_after_prepare", "allow_pack"),
-    [(None, True), (False, True), (True, True), (True, False)],
-    ids=["no_pack", "replay_pack", "early_pack", "packing_disabled_for_copy"],
+    ("has_pack", "allow_pack"),
+    [(False, True), (True, True), (True, False)],
+    ids=["no_pack", "replay_pack", "packing_disabled_for_copy"],
 )
 def test_pool_shared_copy_without_skip_cache(
-    issue_after_prepare: bool | None, allow_pack: bool, not_capturing: None
+    has_pack: bool, allow_pack: bool, not_capturing: None
 ) -> None:
     from tensorrt_llm._torch.pyexecutor import h2d_cache, step_inputs
 
     dst, src = torch.zeros(3, dtype=torch.int32), torch.arange(1, 4, dtype=torch.int32)
-    pack = None if issue_after_prepare is None else _RecordingPack(issue_after_prepare)
+    pack = _RecordingPack() if has_pack else None
     with h2d_cache.active(None), step_inputs.active(pack):
         assert h2d_cache.copy_h2d_pool_shared(dst, src, pack=allow_pack)
-    should_stage = bool(issue_after_prepare and allow_pack)
     if pack is not None:
-        assert len(pack.staged_copies) == int(should_stage)
-        if should_stage:
-            assert pack.staged_copies[0][0] is dst
-    assert torch.equal(dst, torch.zeros_like(src) if should_stage else src)
+        assert pack.staged_copies == []
+    assert torch.equal(dst, src)
 
 
 class _M3PlainModel(torch.nn.Module):
