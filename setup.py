@@ -342,6 +342,13 @@ class BuildPy(build_py):
     def run(self):
         super().run()
         if not self.dry_run and not self.editable_mode:
+            # Incremental builds keep build_lib output of MSA packages an earlier build staged; drop the ones
+            # this source tree no longer provides, so the wheel does not carry them.
+            import shutil
+            for msa_package in MSA_PACKAGES:
+                if not Path("3rdparty", msa_package).is_dir():
+                    shutil.rmtree(Path(self.build_lib) / msa_package,
+                                  ignore_errors=True)
             # Incremental setuptools builds retain package data from earlier native configurations.
             source = Path(self.get_package_dir("tensorrt_llm")) / "libs"
             stage_visual_gen_native_libs(
