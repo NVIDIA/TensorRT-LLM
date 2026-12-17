@@ -19,6 +19,8 @@ architecture, so `auto` would resolve to the same target, but `require` states t
 target under test.
 """
 
+from typing import Any
+
 import pytest
 
 from tensorrt_llm import LLM
@@ -49,6 +51,15 @@ class TestModelingV2Inkling2SmallNvfp4Sm103Tep4(LlmapiAccuracyTestHarness):
     @skip_not_sm103
     @pytest.mark.skip_less_device(4)
     def test_gsm8k(self) -> None:
+        self._gsm8k(max_num_tokens=16384, enable_chunked_prefill=False)
+
+    @skip_not_sm103
+    @pytest.mark.skip_less_device(4)
+    def test_gsm8k_chunked_prefill(self) -> None:
+        """Chunked prefill with a 512-token step budget, which splits prompts across steps."""
+        self._gsm8k(max_num_tokens=512, enable_chunked_prefill=True)
+
+    def _gsm8k(self, **deployment: Any) -> None:
         # Every Modeling V2 accuracy engine is built in an environment scope
         # (test_modeling_v2_env_scope.py); this one overrides nothing.
         with (
@@ -60,14 +71,13 @@ class TestModelingV2Inkling2SmallNvfp4Sm103Tep4(LlmapiAccuracyTestHarness):
                 modeling_v2="require",
                 max_seq_len=32768,
                 max_batch_size=64,
-                max_num_tokens=16384,
                 kv_cache_config=KvCacheConfig(
                     enable_block_reuse=False, free_gpu_memory_fraction=0.6
                 ),
                 cuda_graph_config=None,
                 disable_overlap_scheduler=True,
-                enable_chunked_prefill=False,
                 env_overrides=rank_env,
+                **deployment,
             ) as llm,
         ):
             task = GSM8KInferenceX(self.MODEL_NAME)
