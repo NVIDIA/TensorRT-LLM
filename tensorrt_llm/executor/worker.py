@@ -141,18 +141,16 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
         if not (self.engine.can_enqueue_requests()
                 or self._is_checkpoint_leader()):
             return
+        err = getattr(self.engine, "_event_loop_error", None)
+        if err is not None:
+            raise RequestError(str(err)) from err
         if thread.is_alive():
             return
         with _START_THREAD_LOCK:
-            if thread.is_alive():
-                return
-            if thread.ident is not None:
-                # Already exited: either stop() at shutdown (nothing to surface) or
-                # an engine event-loop crash, where restarting masks it into a peer
-                # MPI-collective hang. Wrap, since start() runs on every submit().
-                err = getattr(self.engine, "_event_loop_error", None)
-                if err is not None:
-                    raise RequestError(str(err)) from err
+            err = getattr(self.engine, "_event_loop_error", None)
+            if err is not None:
+                raise RequestError(str(err)) from err
+            if thread.is_alive() or thread.ident is not None:
                 return
             thread.start()
 

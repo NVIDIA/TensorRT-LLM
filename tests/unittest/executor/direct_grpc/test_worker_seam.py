@@ -135,10 +135,14 @@ class _FakeWorker(BaseWorker):
         )
         setattr(self, "engine", eng)
         self._await_response_helper = AwaitResponseHelper(self)
+        self._fake_thread = cast(
+            ManagedThread, SimpleNamespace(is_alive=lambda: False, ident=None, start=lambda: None)
+        )
 
     def submit(self, request: GenerationRequest) -> GenerationResult:
-        if (err := getattr(self.engine, "_event_loop_error", None)) is not None:
-            raise RequestError(str(err)) from err
+        worker_mod.GenerationExecutorWorker.start_thread(
+            cast(worker_mod.GenerationExecutorWorker, self), self._fake_thread
+        )
         assert request.id is not None
         res = GenerationResult(
             request, background_error_handler=self._handle_background_error, executor=self
@@ -555,3 +559,153 @@ def test_direct_worker_main_lifecycle_and_validation(monkeypatch: pytest.MonkeyP
     )
     worker_mod.worker_main(addrs, "error", worker_cls=_mk_w)
     assert built[-1].engine.peer_response_packer is not None
+
+
+def test_start_thread_surfaces_event_loop_error_before_and_while_alive() -> None:
+    stub = _FakeWorker()
+    stop_ev, err_q = threading.Event(), queue.Queue[Exception]()
+    unstarted = ManagedThread(
+        lambda: not stop_ev.wait(0.05), error_queue=err_q, name="cold_start", stop_event=stop_ev
+    )
+    setattr(stub.engine, "_event_loop_error", RuntimeError("kv oom"))
+    with pytest.raises(RequestError, match="kv oom"):
+        worker_mod.GenerationExecutorWorker.start_thread(
+            cast(worker_mod.GenerationExecutorWorker, stub), unstarted
+        )
+    assert unstarted.ident is None and not unstarted.is_alive()
+
+    setattr(stub.engine, "_event_loop_error", None)
+    alive = ManagedThread(
+        lambda: not stop_ev.wait(0.05), error_queue=err_q, name="alive_crash", stop_event=stop_ev
+    )
+    worker_mod.GenerationExecutorWorker.start_thread(
+        cast(worker_mod.GenerationExecutorWorker, stub), alive
+    )
+    try:
+        assert alive.is_alive()
+        setattr(stub.engine, "_event_loop_error", RuntimeError("mid-flight crash"))
+        with pytest.raises(RequestError, match="mid-flight crash"):
+            worker_mod.GenerationExecutorWorker.start_thread(
+                cast(worker_mod.GenerationExecutorWorker, stub), alive
+            )
+    finally:
+        alive.stop()
+        alive.join(timeout=2.0)
+
+
+def test_step_batch_suppresses_post_final_and_aborts_non_final_decode_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sink = _Sink()
+    monkeypatch.setattr(
+        tllm, "deserialize_result", MagicMock(side_effect=RuntimeError("corrupt frame"))
+    )
+    with _open({"s": sink}) as (w, a):
+        c1, c2 = a.submit_request("s", 0, _req()), a.submit_request("s", 1, _req())
+        extra_final, files1 = _exporting_rsp(c1, [2], final=True)
+        bad_non_final, files2 = _exporting_rsp(c2, final=False, corrupt_bytes=True)
+        extra_after_err, files3 = _exporting_rsp(c2, [3], final=True)
+        assert all(p.exists() for p in files1 | files2 | files3)
+        w.deliver([_rsp(c1, [1], final=True), extra_final, bad_non_final, extra_after_err])
+        del extra_final, bad_non_final, extra_after_err
+        gc.collect()
+        assert not any(p.exists() for p in files1 | files2 | files3)
+        assert [i.handle for i in sink.items] == [0, 1]
+        assert sink.items[0].token_ids == ((1,),) and sink.items[0].is_final
+        assert sink.items[1].is_error and "corrupt frame" in (sink.items[1].error_message or "")
+        assert c2 in w.aborted and c1 not in w.aborted
+
+
+def test_unsubmitted_request_multimodal_handles_released() -> None:
+    def _mm_req() -> tuple[GenerationRequest, MagicMock]:
+        req, rel = _req(), MagicMock()
+        setattr(req, "multimodal_params", SimpleNamespace(release_handles=rel))
+        return req, rel
+
+    def _fail_submit(req: GenerationRequest, _w: _FakeWorker) -> None:
+        if req.id == 1:
+            raise RequestError("bad request")
+        raise RuntimeError("unexpected submit error")
+
+    with _open({"s": _Sink()}, _fail_submit) as (_w, a):
+        r_req_err, rel_req_err = _mm_req()
+        a.submit_request("s", 0, r_req_err)
+        assert rel_req_err.call_count == 1
+        r_exc, rel_exc = _mm_req()
+        with pytest.raises(RuntimeError, match="unexpected submit error"):
+            a.submit_request("s", 1, r_exc)
+        assert rel_exc.call_count == 1
+
+    with _open({"s": _Sink(), "u": _Sink()}) as (w, a):
+        r_cancel, rel_cancel = _mm_req()
+        r_unreg, rel_unreg = _mm_req()
+        r_crash, rel_crash = _mm_req()
+        a.submit_request("s", 0, r_cancel, queued=True)
+        assert a.cancel("s", 0) is CO.CANCELLED_QUEUED and rel_cancel.call_count == 1
+        a.submit_request("u", 0, r_unreg, queued=True)
+        a.unregister_stream("u")
+        assert rel_unreg.call_count == 1
+        a.submit_request("s", 1, r_crash, queued=True)
+        a.submit_request("s", 2, _req())
+        setattr(w.engine, "_event_loop_error", RuntimeError("crash"))
+        assert w._await_response_helper(timeout=0.01) is False
+        assert rel_crash.call_count == 1
+
+    with _open({"s": _Sink()}) as (_w, a):
+        r_close, rel_close = _mm_req()
+        a.submit_request("s", 0, r_close, queued=True)
+        a.close()
+        assert rel_close.call_count == 1
+
+
+def test_retiring_blocks_handle_reuse_and_avoids_close_duplicate() -> None:
+    in_push, allow_ret = threading.Event(), threading.Event()
+    pushed: list[dg.DirectResponseItem] = []
+
+    class _BlockingSink:
+        def try_push_batch(self, items: Sequence[dg.DirectResponseItem]) -> bool:
+            if any(i.handle == 0 and not i.is_error for i in items):
+                in_push.set()
+                allow_ret.wait(2.0)
+            pushed.extend(items)
+            return True
+
+        def on_backpressure_disconnect(self, _reason: str) -> None:
+            pass
+
+    w = _FakeWorker()
+    a = dg.DirectWorkerAdapter(w)
+    a.register_stream("s", _BlockingSink())
+    c0, c1 = a.submit_request("s", 0, _req()), a.submit_request("s", 1, _req())
+    t = threading.Thread(target=lambda: w.deliver([_rsp(c0, [7], final=True)]))
+    t.start()
+    assert in_push.wait(2.0)
+    assert a.resolve_client_id("s", 0) is None and a.cancel("s", 0) is CO.NOT_FOUND
+    with pytest.raises(ValueError, match="Duplicate handle"):
+        a.submit_request("s", 0, _req())
+    a.close()
+    allow_ret.set()
+    t.join(2.0)
+    assert not t.is_alive() and c1 in w.aborted and c0 not in w.aborted
+    by_h0 = [i for i in pushed if i.handle == 0]
+    by_h1 = [i for i in pushed if i.handle == 1]
+    assert len(by_h0) == 1 and by_h0[0].token_ids == ((7,),) and not by_h0[0].is_error
+    assert len(by_h1) == 1 and by_h1[0].error_message == "adapter closed"
+
+
+def test_release_failure_does_not_abort_healthy_stream_delivery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm.executor.grpc import direct_adapter as da_mod
+
+    monkeypatch.setattr(
+        da_mod,
+        "release_undelivered_response",
+        MagicMock(side_effect=RuntimeError("corrupt shm handle")),
+    )
+    healthy = _Sink()
+    with _open({"a": _Sink(), "b": healthy}) as (w, a):
+        ca, cb = a.submit_request("a", 0, _req()), a.submit_request("b", 0, _req())
+        a.unregister_stream("a")
+        w.deliver([_rsp(ca, [1], final=True), _rsp(cb, [42], final=True)])
+        assert [i.token_ids for i in healthy.items] == [((42,),)] and healthy.items[0].is_final
