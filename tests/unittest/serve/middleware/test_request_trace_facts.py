@@ -825,7 +825,10 @@ async def test_trace_start_cancellation_closes_writer(serve_env, monkeypatch):
 @pytest.mark.asyncio
 async def test_openai_http_client_send_request_stamps_internal_disagg_hop_header():
     from tensorrt_llm.serve.openai_client import ServerRole
-    from tensorrt_llm.serve.openai_protocol.chat import ChatCompletionRequest
+    from tensorrt_llm.serve.openai_protocol.chat import (
+        ChatCompletionRequest,
+        ChatCompletionResponse,
+    )
 
     seen_headers = {}
     finished = []
@@ -884,6 +887,7 @@ async def test_openai_http_client_send_request_stamps_internal_disagg_hop_header
         disaggregated_params=None,
     )
     resp = await client.send_request(req)
+    assert isinstance(resp, ChatCompletionResponse)
     assert resp.id == "chatcmpl-1"
     assert seen_headers.get(INTERNAL_DISAGG_HOP_HEADER) == "1"
     assert len(finished) == 1 and finished[0][1] is True

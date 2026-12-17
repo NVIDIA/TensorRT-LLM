@@ -1194,10 +1194,12 @@ def test_hour_bucket_and_uncreatable_directory(tmp_path, monkeypatch):
     assert os.environ.get(REQUEST_TRACE_DIR_ENV) is None
 
     # Uncreatable directory disables trace without affecting the reply or writing elsewhere
+    monkeypatch.setattr(trace_module, "_utc_now", lambda: "2026-11-10T14:00:00+00:00")
     before_jsonl = set(tmp_path.rglob("*.jsonl"))
     blocker = tmp_path / "blocker"
     blocker.write_text("")
-    app_bad = traced_app(RequestTrace(RequestTraceWriter(str(blocker / "trace"))))
+    trace_bad = RequestTrace(RequestTraceWriter(str(blocker / "trace")))
+    app_bad = traced_app(trace_bad)
 
     @app_bad.post(CHAT)
     async def chat_bad(request: Request):
@@ -1205,6 +1207,8 @@ def test_hour_bucket_and_uncreatable_directory(tmp_path, monkeypatch):
 
     with TestClient(app_bad) as client:
         assert client.post(CHAT, json={}).json() == {"ok": True}
+    assert trace_bad.writer._output_dir is None
+    assert trace_bad.writer.submitted == 0
     assert set(tmp_path.rglob("*.jsonl")) == before_jsonl
 
 
