@@ -3,7 +3,6 @@
 """CPU tests for Beam checkpoint routing, configuration loading and sampler row selection."""
 
 import json
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -13,10 +12,7 @@ import torch
 from tensorrt_llm._torch.modeling_v2 import _router_index
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 from tensorrt_llm._torch.modeling_v2.models.beam import routing
-from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4 import (
-    layout,
-    weights,
-)
+from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4 import weights
 from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.layout import (
     check_drafter_config,
 )
@@ -184,7 +180,8 @@ def _mapping(**overrides):
 def test_supported_routes(tmp_path, monkeypatch, fp8, dflash, tokens):
     if fp8:
         monkeypatch.setenv(
-            "TRTLLM_MODELING_V2_KV_CACHE_SCALES", _scale_table(tmp_path / "scales.json")
+            "TRTLLM_MODELING_V2_KV_CACHE_SCALES",
+            _scale_table(tmp_path / "scales.json"),
         )
     config, spec = _beam_config(), _dflash() if dflash else None
     check = Mock(wraps=routing.checkpoint_refusal)
@@ -194,8 +191,7 @@ def test_supported_routes(tmp_path, monkeypatch, fp8, dflash, tokens):
         config, _mapping(), (10, 3), spec, QuantAlgo.FP8 if fp8 else None, llm_args=args
     )
     assert target.__name__ == "ModelingV2BeamFullModelNvfp4Sm103Tp4"
-    expected = read_kv_cache_scales(str(tmp_path / "scales.json")) if fp8 else None
-    check.assert_called_once_with(config, spec, scales=expected)
+    check.assert_called_once_with(config, spec)
 
 
 def test_unsupported_deployments():
@@ -279,7 +275,7 @@ def test_engine_resolver_honors_effective_kv_format(
     "fp8,has_draft,table,reason",
     [
         (True, False, None, "needs the FP8"),
-        (True, True, {"target": (1.0,) * 52}, "no 'draft' section"),
+        (True, True, {"draft": (1.0,) * 5}, "no 'target' section"),
         (False, False, {"target": (1.0,) * 52}, "KV cache is BF16"),
     ],
 )
@@ -300,27 +296,12 @@ def test_route_rejects_scale_selection_before_checkpoint_reads(
         )
 
 
-@pytest.mark.parametrize(("section", "count", "expected"), [("target", 51, 52), ("draft", 4, 5)])
-def test_route_checks_scale_counts_against_checkpoint(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, section: str, count: int, expected: int
-) -> None:
-    # Read both configs without enumerating the target's expert tensors.
-    monkeypatch.setattr(layout, "check_checkpoint", layout.read_config)
-    section_map = {"layers": count, "scales": {str(i): 1.0 for i in range(count)}}
-    path = _scale_table(tmp_path / "scales.json", **{section: section_map})
+def test_route_checks_target_scale_count(tmp_path):
+    target = {"layers": 51, "scales": {str(i): 1.0 for i in range(51)}}
+    path = _scale_table(tmp_path / "scales.json", target=target)
     args = SimpleNamespace(beam_kv_cache_scale_file=path)
-    with pytest.raises(NoTarget, match=rf"{section}.*{expected}.*got {count}"):
+    with pytest.raises(NoTarget, match="target.*52.*got 51"):
         _route(_beam_config(), _mapping(), (10, 3), _dflash(), QuantAlgo.FP8, llm_args=args)
-
-
-def test_fp8_drafter_window_is_refused_during_routing(tmp_path):
-    config = drafter_config()
-    config["is_causal"] = True
-    (tmp_path / "config.json").write_text(json.dumps(config))
-    spec = _dflash(speculative_model=str(tmp_path))
-    args = SimpleNamespace(beam_kv_cache_scale_file=_scale_table(tmp_path / "scales.json"))
-    with pytest.raises(NoTarget, match="draft layer 0 is not a non-causal windowed layer"):
-        _route(_beam_config(), _mapping(), (10, 3), spec, QuantAlgo.FP8, llm_args=args)
 
 
 @pytest.mark.parametrize("max_num_tokens", [0, -1, 8193])
@@ -543,77 +524,50 @@ def test_target_reads_the_supported_checkpoint_config():
     assert directory == _FILES["target"] and config == checkpoint_config()
 
 
-def _scale_table(path, target=None, draft=None, **extra):
+def _scale_table(path, target=None, **extra):
     table = {
         "target": {"layers": 52, "scales": {str(i): 1.0 for i in range(52)}}
         if target is None
         else target,
-        **({} if draft is False else {"draft": draft or _DRAFT_SECTION}),
         **extra,
     }
     path.write_text(json.dumps(table))
     return str(path)
 
 
-_DRAFT_SECTION = {"layers": 5, "scales": {"0": 2.0, "1": 2.0, "2": 2.0, "3": 8.0, "4": 4.0}}
-
-
 def test_read_kv_cache_scales_returns_validated_per_layer_scales(tmp_path):
     import hashlib
 
-    path = _scale_table(tmp_path / "scales.json", format="note")
+    path = _scale_table(tmp_path / "scales.json", draft={"layers": 5})
     table = read_kv_cache_scales(path)
     assert table["target"] == (1.0,) * 52
     uniform = _scale_table(tmp_path / "uniform.json", target={"layers": 52, "scale": 0.5})
     assert read_kv_cache_scales(uniform)["target"] == (0.5,) * 52
-    assert table["draft"] == (2.0, 2.0, 2.0, 8.0, 4.0)
+    assert "draft" not in table  # Ignore legacy draft scales in staged tables.
     assert table["sha256"] == hashlib.sha256((tmp_path / "scales.json").read_bytes()).hexdigest()
-    assert read_kv_cache_scales(_scale_table(tmp_path / "t.json", draft=False))["draft"] is None
 
 
 @pytest.mark.parametrize(
-    "target,draft,reason",
+    "target,reason",
     [
-        ({"layers": 52, "scales": {str(i): 1.0 for i in range(51)}}, None, "0..51"),
-        ({"layers": 52, "scales": {str(i): 1.0 for i in range(1, 53)}}, None, "0..51"),
-        (None, {"layers": 5, "scales": {"0": 2.0, "1": 2.0, "2": 0.0, "3": 8.0, "4": 4.0}}, "> 0"),
-        (None, {"layers": 5, "scales": {"0": 2, "1": -2, "2": 2, "3": 8, "4": 4}}, "> 0"),
-        (None, {"layers": 5, "scales": {"0": True, "1": 2, "2": 2, "3": 8, "4": 4}}, "> 0"),
-        (None, {"layers": 5, "scales": {"0": "2", "1": 2, "2": 2, "3": 8, "4": 4}}, "> 0"),
-        (None, {"scales": {"0": 2.0}}, "'layers'"),
-        ({}, None, "no 'target'"),
-        ({"layers": 52, "scale": 1.0, "scales": {}}, None, "cannot specify both"),
-        ({"layers": 51, "scale": 1.0}, None, "52 layers"),
-        ({"layers": 52, "scale": 1e-40}, None, "unusable in FP32"),
-        (None, {"layers": 5, "scale": 1.0}, "only 'target'"),
-    ],
-    ids=[
-        "missing",
-        "shifted",
-        "zero",
-        "negative",
-        "bool",
-        "string",
-        "no-layers",
-        "no-target",
-        "ambiguous",
-        "wrong-count",
-        "uniform-underflow",
-        "uniform-draft",
+        ({"layers": 52, "scales": {str(i): 1.0 for i in range(51)}}, "0..51"),
+        ({"layers": 52, "scales": {str(i): 1.0 for i in range(1, 53)}}, "0..51"),
+        ({"scales": {"0": 2.0}}, "'layers'"),
+        (None, "no 'target'"),
+        ({"layers": 52, "scale": 1.0, "scales": {}}, "cannot specify both"),
+        ({"layers": 51, "scale": 1.0}, "52 layers"),
+        ({"layers": 52, "scale": 1e-40}, "unusable in FP32"),
     ],
 )
-def test_read_kv_cache_scales_refuses_unusable_tables(tmp_path, target, draft, reason):
+def test_read_kv_cache_scales_refuses_unusable_tables(tmp_path, target, reason):
     path = tmp_path / "scales.json"
-    if target == {}:
-        path.write_text(json.dumps({"draft": _DRAFT_SECTION}))
-    else:
-        _scale_table(path, target=target, draft=draft)
+    path.write_text(json.dumps({} if target is None else {"target": target}))
     with pytest.raises(ValueError, match=reason):
         read_kv_cache_scales(str(path))
 
 
-@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
-def test_read_nonfinite_scale(tmp_path, bad):
+@pytest.mark.parametrize("bad", [0.0, -2, True, "2", float("nan"), float("inf")])
+def test_read_invalid_scale(tmp_path, bad):
     path = _scale_table(tmp_path / "scales.json", target={"layers": 1, "scales": {"0": bad}})
     with pytest.raises(ValueError, match="> 0"):
         read_kv_cache_scales(path)
@@ -625,20 +579,18 @@ _UNUSABLE_FP32_SCALES = [1e-300, 1e300, 1e-40]
 
 
 @pytest.mark.parametrize("bad", _UNUSABLE_FP32_SCALES)
-@pytest.mark.parametrize("section", ["target", "draft"])
-def test_read_kv_cache_scales_refuses_scales_unusable_in_fp32(tmp_path, section, bad):
+def test_read_kv_cache_scales_refuses_scales_unusable_in_fp32(tmp_path, bad):
     target = {"layers": 52, "scales": {str(i): 1.0 for i in range(52)}}
-    draft = json.loads(json.dumps(_DRAFT_SECTION))
-    (target if section == "target" else draft)["scales"]["3"] = bad
-    path = _scale_table(tmp_path / "scales.json", target=target, draft=draft)
-    with pytest.raises(ValueError, match=f"{section}: layer 3 scale .* unusable in FP32"):
+    target["scales"]["3"] = bad
+    path = _scale_table(tmp_path / "scales.json", target=target)
+    with pytest.raises(ValueError, match="target: layer 3 scale .* unusable in FP32"):
         read_kv_cache_scales(path)
 
 
 def test_fp8_kv_scale_pairs_are_the_ops_fp32_factors():
     import torch
 
-    from tensorrt_llm._torch.modeling_v2.models.beam._attention import fp8_kv_scale_pairs
+    from tensorrt_llm._torch.modeling_v2.models.beam._kv_cache_scales import fp8_kv_scale_pairs
 
     approved = [1.0, 2.0, 2.0, 2.0, 8.0, 4.0, 0.5, 1.5]
     s, inv = fp8_kv_scale_pairs(approved, "scales")

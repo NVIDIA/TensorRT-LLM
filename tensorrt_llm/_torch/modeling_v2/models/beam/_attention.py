@@ -67,7 +67,6 @@ import torch
 
 from tensorrt_llm._torch.attention.backends.fmha.phased import get_spec_decoding_position_offsets
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
-from tensorrt_llm._torch.kv_cache_scales import fp8_kv_scale_pairs as fp8_kv_scale_pairs
 from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import (
     STANDARD,
     thop_attention,

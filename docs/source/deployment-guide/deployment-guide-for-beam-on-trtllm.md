@@ -11,8 +11,8 @@ configuration is available to the Python `LLM` API.
 
 One node with four GB300 GPUs serves prefill and decode.
 
-The recipe adds the DFlash2 drafter for speculative decoding and stores the target's and the
-drafter's KV caches as FP8 with an explicit per-layer scale table. The server provides streaming and
+The recipe uses DFlash2 speculative decoding. It stores the target's KV in FP8 with
+explicit scales and the drafter's KV in BF16. The server provides streaming and
 non-streaming text chat completions through the native OpenAI-compatible server.
 
 Execution is eager. The host dispatches tokens to the selected experts.
@@ -36,7 +36,7 @@ or pass an empty list for text-only requests.
   |---|---|
   | `<TARGET_CHECKPOINT>` | [reflection/Beam-1.0-501B-A23B-NVFP4](https://huggingface.co/reflection/Beam-1.0-501B-A23B-NVFP4/tree/80a30d8345244752aef49aa9ad66c9f6df1e2dea). Download the full snapshot, including all indexed weight shards, quantization metadata, tokenizer and chat template. |
   | `<DRAFTER_CHECKPOINT>` | [reflection/Beam-1.0-501B-A23B-DFlash2](https://huggingface.co/reflection/Beam-1.0-501B-A23B-DFlash2/tree/163b276be744c8ce2b8385ea85de54edb3088211). Download its `config.json` and `model.safetensors`. |
-  | `<KV_SCALES>` | Save the [calibrated FP8 KV scales](../../../examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json) beside the DFlash2 YAML file. |
+  | `<KV_SCALES>` | Save the [FP8 target KV scales](../../../examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json) beside the DFlash2 YAML file. |
 
   Point the recipe at the local directories for these revisions. The server reads the weights directly.
 
@@ -50,8 +50,7 @@ or pass an empty list for text-only requests.
   `trtllm-serve <TARGET_CHECKPOINT> --config examples/configs/curated/beam-nvfp4-bf16kv-baseline.yaml`
   from the repository root. The recipe sets `max_batch_size: 1` and leaves `kv_cache_config.max_tokens` unset.
 
-The bundled table uses `"scale": 1.0` for all 52 target layers. The drafter uses a
-`scales` map with a separate entry for each of its five layers. The target also accepts
+The bundled table uses `"scale": 1.0` for all 52 target layers. The target also accepts
 a per-layer `scales` map in place of `scale`. Each layer shares its scale between keys and
 values. Use a separately calibrated table when serving a different checkpoint.
 Run the following commands from the repository root on each worker.
@@ -64,7 +63,7 @@ Run the following commands from the repository root on each worker.
 | Parallelism | Attention TP4, MoE TP4/EP1, PP1 per worker; attention data parallelism disabled |
 | Precision | Packed NVFP4 experts with native W4A4 GEMMs; BF16 excluded modules and activations; FP32 router |
 | Speculative decoding | DFlash2 drafter (`decoding_type: DFlash`), seven proposals per step (eight verification rows), TRTLLM draft attention, strict greedy verification |
-| KV cache | One `KVCacheManagerV2` holding the target's 52 and the drafter's 5 KV layers, FP8 E4M3 with the explicit scale table; full-block prefix reuse enabled, partial-block reuse disabled |
+| KV cache | One `KVCacheManagerV2` holds 52 FP8 E4M3 target layers and five BF16 draft layers. Only full blocks can be reused. |
 | Attention backend | TRTLLM |
 | Execution | Eager with chunked prefill. CUDA graphs and overlap scheduling are disabled. |
 | Server | Native OpenAI-compatible server, one frontend, text-only |
@@ -98,7 +97,7 @@ configuration. An explicit command-line flag still overrides the same recipe val
 add flags such as `--enable_chunked_prefill` or `--max_batch_size` unless you intend to leave the
 qualified configuration.
 
-The FP8 KV cache is an explicit opt-in. Without `kv_cache_config.dtype: fp8` the target keeps its
+FP8 is opt-in for the target. The drafter always uses BF16 KV. Without `kv_cache_config.dtype: fp8` the target keeps its
 default BF16 KV cache, which takes no scale table. Each FP8 recipe sets
 `beam_kv_cache_scale_file` to the bundled JSON beside the YAML. When copying a recipe,
 copy the JSON beside it or set the field to an absolute path readable by the workers.
@@ -126,26 +125,16 @@ The aggregated recipe uses the following limits.
 | KV-cache sizing limit (`kv_cache_config.max_tokens`) | 4,456,448 | The worker uses this limit to size the shared KV cache. Full-length concurrency depends on the capacity of each attention pool. |
 
 - `kv_cache_config.max_tokens` caps the shared cache across requests. Setting it leaves the
-  startup profiling pass enabled unless the skip flag is set. To reproduce the original GSM8K qualification, use
-  `TRTLLM_SKIP_KV_CACHE_ESTIMATION=1`.
+  startup profiling pass enabled unless the skip flag is set.
 - `max_seq_len` bounds the prompt plus all generated tokens, including reasoning tokens. A
   configured capacity is not a claim of evaluated accuracy at that length.
 - Chunked prefill processes long prompts in steps of at most 8,192 tokens.
-- In two earlier launches with a shorter sequence limit on four GB300s, the server reached readiness in
-  178 s with profiling enabled and 166 s with profiling skipped. Both launches allocated
-  the same three pools on each rank, totaling 23,420,387,328 bytes per rank at 32 tokens
-  per block.
-
-  | Attention pool | Layers | Blocks per rank | Token positions |
-  |---|---:|---:|---:|
-  | Target, full attention | 9 | 53,020 | 1,696,640 |
-  | Target, 512-token sliding window | 43 | 11,049 | 353,568 |
-  | Drafter, 4,096-token sliding window | 5 | 95,436 | 3,053,952 |
-
-  At 32 tokens per block, a full-length request needs 32,768 full-attention blocks
-  before scheduler reserves. The pool above could hold only one such request.
-  Check the pool sizes in your startup log before choosing concurrency. The
-  64-request measurement used shorter GSM8K requests.
+- On four GB300s, the manager set a device quota of 22.48 GiB per rank for the
+  52 FP8 target layers and five BF16 draft layers. The target uses nine full-attention
+  layers and 43 layers with a 512-token window. The drafter uses a 4,096-token window.
+  At 32 tokens per block, one full-length request needs 32,768 full-attention blocks
+  before scheduler reserves. Check the pool sizes in the startup log before choosing
+  concurrency. The 64-request measurement used shorter GSM8K prompts.
 - The drafter is trained with a larger block than the eight verification rows of this recipe, so
   the server logs a warning recommending a larger `max_draft_len`. Seven proposals is the
   qualified setting; the target accepts no other draft length.
@@ -276,7 +265,8 @@ With `TLLM_LOG_LEVEL=info`, each rank of a worker logs the facts that identify t
 configuration:
 
 - `[modeling_v2] ModelingV2BeamFullModelNvfp4Sm103Tp4: 52 layers, rank <r> of 4, ... speculative decoding DFlash, KV cache FP8`
-- `[modeling_v2] FP8 KV cache: {...}` with the scale table's digest and the per-layer target and draft scales
+- `[modeling_v2] FP8 KV cache: {...}` with the scale table's digest and the per-layer target scales
+- `DFlash: binding the drafter ctx cache` with five layers and `torch.bfloat16`
 - `DFlash: target and draft KV layers share one KV cache manager (57 layers, disagg=False)`
 
 Check that every rank reports the same scale-table digest.
@@ -285,7 +275,7 @@ Check that every rank reports the same scale-table digest.
 
 The full 1,319-question GSM8K evaluation used BF16 KV without speculative decoding.
 That run set `max_batch_size: 128` and `kv_cache_config.max_tokens: 1048576`.
-The [first-100 regression](#first-100-gsm8k-regression) evaluates DFlash2 with FP8 KV
+The [first-100 regression](#first-100-gsm8k-regression) evaluates DFlash2 with FP8 target KV and BF16 draft KV
 on a smaller set of questions.
 
 - FP8 KV-cache quantization changes attention numerics relative to the BF16 KV cache.
@@ -354,9 +344,9 @@ The manual commands above report accuracy. Only the QA test checks both threshol
 The eager run used the Beam Python sources with the TensorRT LLM
 `1.4.0rc8` native wheel on four GB300 GPUs.
 
-| DFlash2 recipe with FP8 KV | Correct answers | Mean acceptance length |
+| DFlash2 recipe with FP8 target KV and BF16 draft KV | Correct answers | Mean acceptance length |
 |---|---:|---:|
-| Eager | 98/100 | 4.936 |
+| Eager | 98/100 | 5.082 |
 
 The first-100 test runs outside L0. Full GSM8K evaluation is manual only.
 

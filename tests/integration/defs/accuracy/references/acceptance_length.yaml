@@ -480,7 +480,8 @@ ModelingV2Qwen3527BFp8Sm120Tp4::dflash7:
   ref_al: 5.408
   min_al: 5.1376
 
-# Beam NVFP4 TP4, DFlash2 and FP8 KV on four GB300s at reasoning_effort=128.
+# Beam NVFP4 TP4, DFlash2 on four GB300s at reasoning_effort=128.
+# Keep the original all-FP8 KV baseline for the FP8 target and BF16 draft recipe.
 # The pinned GSM8K first 100 scored 98/100. Across those 100 completed requests,
 # 21,896 accepted draft tokens / 5,474 verification steps + 1 target token = 5.0.
 # The minimum is 95% of that measured reference.

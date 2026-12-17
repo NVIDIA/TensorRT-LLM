@@ -9,23 +9,20 @@ import os
 from collections.abc import Mapping
 from typing import Any, Optional
 
-from tensorrt_llm._torch.kv_cache_scales import fp8_kv_scale_pairs
-
 from .._constants import SUPPORTED_CONFIG
+from .._kv_cache_scales import fp8_kv_scale_pairs
 
 
-def scale_section(table: Mapping[str, Any], section: str, path: str) -> tuple[float, ...] | None:
-    entry = table.get(section)
+def _target_scales(table: Mapping[str, Any], path: str) -> tuple[float, ...]:
+    entry = table.get("target")
     if entry is None:
-        return None
+        raise ValueError(f"{path}: the KV-cache scale table has no 'target' section")
     if not isinstance(entry, dict):
-        raise ValueError(f"{path}: {section!r} must be an object")
+        raise ValueError(f"{path}: 'target' must be an object")
     layers = entry.get("layers")
     if type(layers) is not int or layers < 1:
-        raise ValueError(f"{path}: {section!r} needs a positive integer 'layers' count")
+        raise ValueError(f"{path}: 'target' needs a positive integer 'layers' count")
     if "scale" in entry:
-        if section != "target":
-            raise ValueError(f"{path}: only 'target' accepts a uniform 'scale'")
         if "scales" in entry:
             raise ValueError(f"{path}: 'target' cannot specify both 'scale' and 'scales'")
         expected = SUPPORTED_CONFIG["num_hidden_layers"]
@@ -35,10 +32,10 @@ def scale_section(table: Mapping[str, Any], section: str, path: str) -> tuple[fl
     else:
         scales = entry.get("scales")
         if not isinstance(scales, dict):
-            raise ValueError(f"{path}: {section!r} needs a 'scales' map")
+            raise ValueError(f"{path}: 'target' needs a 'scales' map")
         if len(scales) != layers or any(str(i) not in scales for i in range(layers)):
             raise ValueError(
-                f"{path}: {section!r} scales must name logical layers 0..{layers - 1}, got "
+                f"{path}: 'target' scales must name logical layers 0..{layers - 1}, got "
                 f"{sorted(scales)}"
             )
         raw = [scales[str(i)] for i in range(layers)]
@@ -50,9 +47,9 @@ def scale_section(table: Mapping[str, Any], section: str, path: str) -> tuple[fl
             or not math.isfinite(value)
             or value <= 0
         ):
-            raise ValueError(f"{path}: {section} layer {i} scale {value!r} is not finite and > 0")
+            raise ValueError(f"{path}: target layer {i} scale {value!r} is not finite and > 0")
         values.append(float(value))
-    fp8_kv_scale_pairs(values, f"{path}: {section}", device="cpu")
+    fp8_kv_scale_pairs(values, f"{path}: target", device="cpu")
     return tuple(values)
 
 
@@ -62,8 +59,8 @@ KV_CACHE_SCALES_ENV = "TRTLLM_MODELING_V2_KV_CACHE_SCALES"
 def read_kv_cache_scales(path: str) -> dict:
     """The FP8 KV-cache scale table in the JSON file `path`, validated.
 
-    Each section gives a layer count and a `scales` map indexed by logical layer.
-    The target can instead specify one `scale` for all layers.
+    The target gives a layer count and either one uniform `scale` or a `scales` map
+    indexed by logical layer. Legacy draft entries are ignored because draft KV is BF16.
     Each layer uses the same positive scale for K and V. Both the scale and its
     reciprocal must be finite and normal in FP32. The cache stores `e4m3(x / s)`
     and reads `code * s`. The result includes the expanded scales, path and file digest.
@@ -73,12 +70,8 @@ def read_kv_cache_scales(path: str) -> dict:
     table = json.loads(data)
     if not isinstance(table, dict):
         raise ValueError(f"{path}: a KV-cache scale table is a JSON object")
-    target = scale_section(table, "target", path)
-    if target is None:
-        raise ValueError(f"{path}: the KV-cache scale table has no 'target' section")
     return {
-        "target": target,
-        "draft": scale_section(table, "draft", path),
+        "target": _target_scales(table, path),
         "source": os.path.abspath(path),
         "sha256": hashlib.sha256(data).hexdigest(),
     }
@@ -97,21 +90,14 @@ def resolve_kv_cache_scales(configured_path: Optional[str]) -> Optional[dict]:
         raise ValueError(f"{setting}={path!r}: {e}") from e
 
 
-def validate_scale_count(table: dict, section: str, expected: int) -> None:
-    """Check the scale count against the model, independent of the JSON layer count."""
-    actual = len(table[section])
-    if actual != expected:
-        raise ValueError(f"FP8 {section} KV cache needs {expected} per-layer scales, got {actual}")
-
-
-def validate_scale_selection(table: Optional[dict], *, fp8: bool, has_drafter: bool) -> None:
+def validate_scale_selection(table: Optional[dict], *, fp8: bool) -> None:
     """Validate deployment inputs before allocation and again after all ranks agree."""
     if table is None:
         if not fp8:
             return
         raise ValueError(
             "kv_cache_config.dtype 'fp8' needs the FP8 KV-cache scale table of the target "
-            "and the drafter (the checkpoint holds none). Configure beam_kv_cache_scale_file "
+            "(the checkpoint holds none). Configure beam_kv_cache_scale_file "
             f"or set {KV_CACHE_SCALES_ENV}=<scale table JSON>"
         )
     if not fp8:
@@ -122,20 +108,13 @@ def validate_scale_selection(table: Optional[dict], *, fp8: bool, has_drafter: b
         )
     if not table.get("target"):
         raise ValueError("the FP8 KV-cache scale table has no 'target' section")
-    validate_scale_count(table, "target", SUPPORTED_CONFIG["num_hidden_layers"])
-    if has_drafter and not table.get("draft"):
-        raise ValueError(
-            f"{table.get('source')}: the KV-cache scale table has no 'draft' section for the "
-            "DFlash drafter's FP8 KV cache"
-        )
+    expected = SUPPORTED_CONFIG["num_hidden_layers"]
+    actual = len(table["target"])
+    if actual != expected:
+        raise ValueError(f"FP8 target KV cache needs {expected} per-layer scales, got {actual}")
 
 
 def table_identity(table: Optional[dict]) -> Optional[tuple]:
     if table is None:
         return None
-    draft = table.get("draft")
-    return (
-        table.get("sha256"),
-        tuple(table.get("target") or ()),
-        None if draft is None else tuple(draft),
-    )
+    return table.get("sha256"), tuple(table.get("target") or ())

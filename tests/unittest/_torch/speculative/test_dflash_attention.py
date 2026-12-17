@@ -44,16 +44,15 @@ def _buffers(device):
     )
 
 
-def read_window(q, pool, tables, num_ctx, kv_scale=None):
+def read_window(q, pool, tables, num_ctx):
     """Read the prefilled pool, providing just the current block for the merge."""
     if torch.cuda.get_device_capability(q.device) not in ((10, 0), (10, 3)):
         pytest.skip("TRTLLM-Gen requires SM100 or SM103")
     pos = num_ctx.long()[:, None] + torch.arange(BLOCK, device=q.device)
     pages = tables.gather(1, pos // PAGE).long()
     slots = pos % PAGE
-    raw = pool.view(torch.uint8) if pool.dtype == torch.float8_e4m3fn else pool
-    k = raw[pages, 0, :, slots].view(pool.dtype)
-    v = raw[pages, 1, :, slots].view(pool.dtype)
+    k = pool[pages, 0, :, slots]
+    v = pool[pages, 1, :, slots]
     out = torch.empty_like(q)
     dflash_trtllm_windowed_block_attention(
         get_dflash_trtllm_gen_ops(),
@@ -68,7 +67,6 @@ def read_window(q, pool, tables, num_ctx, kv_scale=None):
         (WINDOW - 1, WINDOW - 1),
         *_buffers(q.device),
         out.view(-1, HQ, D),
-        kv_scale=kv_scale,
     )
     return out
 

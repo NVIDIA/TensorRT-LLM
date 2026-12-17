@@ -104,11 +104,6 @@ def dflash_context_dtype(draft_model: nn.Module) -> torch.dtype:
     return getattr(projection, "dtype", projection.weight.dtype)
 
 
-def dflash_kv_cache_scales(draft_model: nn.Module) -> Optional[tuple]:
-    """The drafter's per-layer FP8 KV-cache scales, or None when it stores the activation dtype."""
-    return getattr(draft_model, "kv_cache_scales", None)
-
-
 def last_accepted_hidden(projected_rows: torch.Tensor, num_accepted: torch.Tensor) -> torch.Tensor:
     """Select the target row that predicted each newly committed anchor.
 
@@ -1181,10 +1176,6 @@ class DFlashWorker(SpecWorkerBase):
         self._ctx_block_divisor = 1  # encoded offset -> raw pool block index
         self._ctx_kv_indptr = None
         self._ctx_kv_last_page_len = None
-        # Per-layer scales of an FP8 context cache (the drafter's), or None, and the
-        # activation dtype its K/V are computed in.
-        self._ctx_kv_scales = None
-        self._ctx_compute_dtype = None
         self._ctx_page_size = 32
         self._ctx_pages_per_slot = 0
         self._ctx_paged_append = None
@@ -1794,7 +1785,6 @@ class DFlashWorker(SpecWorkerBase):
         self._ctx_block_tables = None
         self._ctx_block_tables_read = None
         self._ctx_block_counts = None
-        self._ctx_kv_scales = None
         self._paged_latent_prepare = False
         self._ctx_reuse_addressable = False
 
@@ -1835,16 +1825,6 @@ class DFlashWorker(SpecWorkerBase):
             )
 
         dtype = dflash_context_dtype(draft_model)
-        # An FP8 context cache keeps its codes in the draft KV cache manager's pool, written
-        # and read with the drafter's per-layer scales; it never falls back to an arena.
-        kv_scales = dflash_kv_cache_scales(draft_model)
-        storage_dtype = dtype if kv_scales is None else torch.float8_e4m3fn
-        if kv_scales is not None:
-            reason = draft_model.fp8_kv_cache_unsupported_reason()
-            if reason is None and self._dflash_attention_backend != "TRTLLM":
-                reason = f"the worker's attention backend is {self._dflash_attention_backend}"
-            if reason is not None:
-                raise ValueError(f"DFlash: the FP8 draft KV cache is not supported: {reason}")
 
         # Real requests draw slots 0..num_req_slots-1; the next slot is a
         # scratch slot for padding/unknown dummies, so dummy writes can't
@@ -1913,20 +1893,8 @@ class DFlashWorker(SpecWorkerBase):
             pool = (
                 None
                 if self._dflash_attention_backend == "FA4"
-                else self._managed_ctx_pool(
-                    draft_kv_cache_manager,
-                    L,
-                    nkv,
-                    hd,
-                    storage_dtype,
-                    kv_factor,
-                )
+                else self._managed_ctx_pool(draft_kv_cache_manager, L, nkv, hd, dtype, kv_factor)
             )
-            if pool is None and kv_scales is not None:
-                raise RuntimeError(
-                    "DFlash: calibrated FP8 draft KV requires a compatible draft KV cache "
-                    "manager pool. The private context arena cannot store scaled FP8 KV."
-                )
             # The manager's page size wins when bound to it: its pool is already
             # carved, so the drafter adopts the geometry rather than imposing one.
             page_size = self._ctx_page_size if pool is None else pool[0].size(-2)
@@ -1957,11 +1925,6 @@ class DFlashWorker(SpecWorkerBase):
             if pool is not None and not self._init_ctx_block_tables(
                 draft_kv_cache_manager, pool, num_slots, L, nkv, hd, page_size
             ):
-                if kv_scales is not None:
-                    raise RuntimeError(
-                        "DFlash: the FP8 draft context cache needs the draft KV cache "
-                        "manager's block tables, which this pool cannot provide"
-                    )
                 pool = None
             if pool is None:
                 if self._ctx_unified_cache:
@@ -2042,8 +2005,6 @@ class DFlashWorker(SpecWorkerBase):
             self._ctx_kv_last_page_len = torch.full(
                 (num_slots,), page_size, dtype=torch.int32, device="cuda"
             )
-            self._ctx_kv_scales = kv_scales
-            self._ctx_compute_dtype = dtype
         else:  # dense private arena (VANILLA, unpaged)
             self._check_ctx_arena_fits(capacity, num_slots, L, nkv, hd, dtype, kv_factor)
             kv_shape = (num_slots, L, capacity, nkv, hd)
@@ -2062,8 +2023,7 @@ class DFlashWorker(SpecWorkerBase):
 
         logger.info(
             f"DFlash: allocated ctx buffers: request_slots={num_req_slots}, "
-            f"max_ctx={self._max_ctx}, dtype={dtype}, storage_dtype={storage_dtype}, "
-            f"kv_scales={None if kv_scales is None else list(kv_scales)}, "
+            f"max_ctx={self._max_ctx}, dtype={dtype}, "
             f"dflash_attention_backend={self._dflash_attention_backend}, "
             f"reuse_addressable={self._ctx_reuse_addressable}"
         )
@@ -2313,16 +2273,6 @@ class DFlashWorker(SpecWorkerBase):
             self._req_to_slot[req_id] = slot
             clear(slot)
         return self._req_to_slot[req_id]
-
-    def _ctx_activation_dtype(self) -> torch.dtype:
-        """Dtype the drafter computes context K/V in before they are stored.
-
-        The cache's own dtype, except over an FP8 cache, whose codes are written from the
-        activation-dtype K/V by ``_store_context_kv_paged``.
-        """
-        if self._ctx_kv_scales is not None:
-            return self._ctx_compute_dtype
-        return self._ctx_kv_buf[0].dtype if self._ctx_paged else self._ctx_k_buf.dtype
 
     # MV2-EXCEPTION(op): DFlashWorker.enable_* (window-capped decode, fused AR + norm, fc split, lean glue, fused
     # context store / prefill store / context advance, int32 accept counts, forward indices, QK norm + RoPE (+ append),
@@ -2574,7 +2524,6 @@ class DFlashWorker(SpecWorkerBase):
             for layer_idx in range(k.size(1)):
                 self._ctx_kv_buf[layer_idx][pages, 0, 0, offsets] = k[:, layer_idx, 0]
             return
-
         append_paged_kv_cache = self._get_ctx_paged_append()
 
         # Convert at most once and reuse for every layer. Calling ``.to()`` in
@@ -2583,19 +2532,12 @@ class DFlashWorker(SpecWorkerBase):
         rows_i32 = rows.to(torch.int32)
         positions_i32 = positions.to(torch.int32)
         kv_indices, kv_indptr = self._ctx_paged_index_args()
-        layers = zip(k.unbind(1), v.unbind(1), strict=True)
-        for layer_idx, (key, value) in enumerate(layers):
-            if self._ctx_kv_scales is not None:
-                from ..models.modeling_dflash import dflash_quantize_kv
-
-                # The paged append copies the codes directly into the FP8 pool.
-                scale = self._ctx_kv_scales[layer_idx]
-                key, value = dflash_quantize_kv(key, scale), dflash_quantize_kv(value, scale)
-            elif not self._lean_glue:
-                key, value = key.contiguous(), value.contiguous()
+        for layer_idx in range(k.size(1)):
+            # Lean glue: flashinfer's append is stride-aware (last dim contiguous), so the per-layer slices go
+            # in as views; the values written are bitwise the same.
             append_paged_kv_cache(
-                append_key=key,
-                append_value=value,
+                append_key=k[:, layer_idx] if self._lean_glue else k[:, layer_idx].contiguous(),
+                append_value=v[:, layer_idx] if self._lean_glue else v[:, layer_idx].contiguous(),
                 batch_indices=rows_i32,
                 positions=positions_i32,
                 paged_kv_cache=self._ctx_kv_buf[layer_idx],
@@ -2933,10 +2875,13 @@ class DFlashWorker(SpecWorkerBase):
             # continuation.
             self._req_ctx_pos[req_id] = first_pos + slen
             if actual > 0:
+                cache_dtype = (
+                    self._ctx_kv_buf[0].dtype if self._ctx_paged else self._ctx_k_buf.dtype
+                )
                 start = cur
                 if self._ctx_paged and retention is not None:
                     start = max(cur, end - retention)
-                kept_proj = chunk_proj[start - cur : actual].to(self._ctx_activation_dtype())
+                kept_proj = chunk_proj[start - cur : actual].to(cache_dtype)
                 ctx_len_updates[slot] = end
                 # Manager block tables are keyed by batch position, the
                 # private arena's by slot. See _ctx_paged_index_args.
@@ -3849,7 +3794,9 @@ class DFlashWorker(SpecWorkerBase):
 
                     # Fast path: store the pre-projected/pre-RoPE'd K/V.
                     # dflash_forward reads these directly via cache_batch_idx.
-                    cache_dtype = self._ctx_activation_dtype()
+                    cache_dtype = (
+                        self._ctx_kv_buf[0].dtype if self._ctx_paged else self._ctx_k_buf.dtype
+                    )
                     # The fused store with the stock columns: the K / V epilogue,
                     # the accept mask and the paged write in one launch.
                     fused_stored = (

@@ -157,7 +157,7 @@ invalidate resume. Environment values are not compared: if a change affects mode
 use a fresh output directory. Older managed-run manifests that stored `server_env` values
 also require a fresh directory; existing artifacts are not automatically redacted.
 
-For managed Beam runs, the evaluator also hashes the contents of the effective FP8 scale file.
+For managed Beam runs, the evaluator also hashes the contents of the effective FP8 target scale file.
 `TRTLLM_MODELING_V2_KV_CACHE_SCALES` takes precedence over the recipe-relative
 `beam_kv_cache_scale_file`. Use a fresh output directory if the file contents change or the
 previous run did not record the digest.
@@ -217,13 +217,13 @@ weights or a server installation replaced in place.
 ## Optimized aggregated recipe test
 
 The `tests/integration/defs/accuracy/modeling_v2/beam/full_model_nvfp4__sm_103__tp4/test_nvfp4_serving_gsm8k.py` test uses
-`examples/configs/curated/beam-nvfp4-dflash2-fp8kv-aggregated.yaml` with DFlash2 and FP8 KV cache
+`examples/configs/curated/beam-nvfp4-dflash2-fp8kv-aggregated.yaml` with DFlash2, FP8 target KV and BF16 draft KV
 on four GB300 GPUs. QA selects it in
 `tests/integration/test_lists/qa/functional/llm_function_core.txt`.
 
 For nightly evaluation, stage the [target and matching drafter](../../../docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md#prerequisites) in
 `LLM_MODELS_ROOT/beam/nvfp4-dflash2-fp8kv/{target,drafter}/`. The test uses the Beam recipe’s
-bundled FP8 scales by default. A staged `kv_cache_scales.json` beside those directories takes precedence.
+bundled FP8 target scales by default. A staged `kv_cache_scales.json` beside those directories takes precedence.
 The public dataset belongs at `datasets/openai/gsm8k`. QA can override the three
 asset paths with `TRTLLM_TEST_TARGET_RELATIVE_PATH`, `TRTLLM_TEST_DRAFTER_RELATIVE_PATH`
 and `TRTLLM_TEST_KV_SCALES_RELATIVE_PATH`. Relative paths are resolved below the models root.

@@ -30,7 +30,6 @@ _RECIPES = {
     for mode in ("aggregated",)
 }
 _TARGET_SCALES = {"layers": 52, "scales": {str(i): 1.0 for i in range(52)}}
-_DRAFT_SCALES = {"layers": 5, "scales": {"0": 2.0, "1": 2.0, "2": 2.0, "3": 8.0, "4": 4.0}}
 
 
 @pytest.fixture(autouse=True)
@@ -38,10 +37,8 @@ def _no_inherited_scale_table(monkeypatch):
     monkeypatch.delenv(_ENV, raising=False)
 
 
-def _scale_file(path: Path, **sections) -> str:
-    table = {"target": _TARGET_SCALES, "draft": _DRAFT_SCALES}
-    table.update(sections)
-    path.write_text(json.dumps({k: v for k, v in table.items() if v is not None}))
+def _scale_file(path: Path) -> str:
+    path.write_text(json.dumps({"target": _TARGET_SCALES}))
     return str(path)
 
 
@@ -117,9 +114,9 @@ assert "tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp
         (None, "No such file"),
         ("{not json", "Expecting"),
         ("[1, 2]", "JSON object"),
-        (json.dumps({"target": _TARGET_SCALES, "draft": {"layers": 5}}), "'scales' map"),
+        (json.dumps({"target": {"layers": 52}}), "'scales' map"),
     ],
-    ids=["missing", "malformed", "not-object", "bad-draft"],
+    ids=["missing", "malformed", "not-object", "bad-target"],
 )
 def test_unusable_environment_table_fails_scale_resolution(tmp_path, monkeypatch, contents, reason):
     path = tmp_path / "scales.json"
@@ -160,14 +157,14 @@ def gather(monkeypatch: pytest.MonkeyPatch) -> mock.Mock:
 
 def test_target_load_carries_the_agreed_table(tmp_path, gather):
     table = weights.read_kv_cache_scales(_scale_file(tmp_path / "scales.json"))
-    draft = mock.Mock(kv_cache_scales=table["draft"], config=SimpleNamespace(num_hidden_layers=5))
+    draft = mock.Mock()
     model = _target(QuantAlgo.FP8, drafter=draft)
     model.model_config.extra_attrs["beam_kv_cache_scales"] = table
     model.load_checkpoint("/target")
     model.model.load.assert_called_once_with("/target", record_digests=False)
     model.model.set_kv_cache_fp8.assert_called_once_with(table["target"])
-    draft.set_kv_cache_scales.assert_called_once_with(table["draft"])
-    gather.assert_called_once_with((table["sha256"], table["target"], table["draft"]))
+    draft.set_kv_cache_scales.assert_not_called()
+    gather.assert_called_once_with((table["sha256"], table["target"]))
     bf16 = _target(None)
     bf16.load_checkpoint("/target")
     bf16.model.set_kv_cache_fp8.assert_not_called()
@@ -179,9 +176,8 @@ def test_target_load_carries_the_agreed_table(tmp_path, gather):
     [
         ("FP8", None, True, f"set {weights.KV_CACHE_SCALES_ENV}"),
         (None, "full", False, "the KV cache is BF16"),
-        ("FP8", "target-only", True, "no 'draft' section"),
     ],
-    ids=["fp8-without-table", "bf16-with-table", "drafter-without-draft-scales"],
+    ids=["fp8-without-table", "bf16-with-table"],
 )
 def test_target_load_refuses_a_table_that_does_not_match_the_kv_cache(
     tmp_path, gather, algo, table, drafter, reason
@@ -189,9 +185,6 @@ def test_target_load_refuses_a_table_that_does_not_match_the_kv_cache(
     tables = {
         None: None,
         "full": weights.read_kv_cache_scales(_scale_file(tmp_path / "full.json")),
-        "target-only": weights.read_kv_cache_scales(
-            _scale_file(tmp_path / "target.json", draft=None)
-        ),
     }
     model = _target(QuantAlgo.FP8 if algo else None, drafter=object() if drafter else None)
     model.model_config.extra_attrs["beam_kv_cache_scales"] = tables[table]
@@ -201,17 +194,14 @@ def test_target_load_refuses_a_table_that_does_not_match_the_kv_cache(
     gather.assert_called_once()
 
 
-@pytest.mark.parametrize("section", ["target", "draft"])
-def test_scale_count_mismatch_stops_before_weight_load(
-    tmp_path: Path, gather: mock.Mock, section: str
-) -> None:
+def test_scale_count_mismatch_stops_before_weight_load(tmp_path, gather):
     table = weights.read_kv_cache_scales(_scale_file(tmp_path / "scales.json"))
-    table[section] = table[section][:-1]
+    table["target"] = table["target"][:-1]
     drafter = mock.Mock(config=SimpleNamespace(num_hidden_layers=5))
     model = _target(QuantAlgo.FP8, drafter=drafter)
     model.model.load.side_effect = AssertionError("invalid scales reached the weight loader")
     model.model_config.extra_attrs["beam_kv_cache_scales"] = table
-    with pytest.raises(ValueError, match=rf"{section}.*got {len(table[section])}"):
+    with pytest.raises(ValueError, match="target.*got 51"):
         model.load_checkpoint("/target")
     gather.assert_called_once()
     model.model.load.assert_not_called()
@@ -348,20 +338,17 @@ def test_recipe_scale_validation_and_override(tmp_path, cuda_shape, monkeypatch)
 
     def resolve():
         table = weights.resolve_kv_cache_scales(args.beam_kv_cache_scale_file)
-        weights.validate_scale_selection(table, fp8=True, has_drafter=True)
+        weights.validate_scale_selection(table, fp8=True)
         return table
 
     bundled = resolve()
     assert bundled["target"] == (1.0,) * 52
-    assert bundled["draft"] == (2.0, 2.0, 2.0, 8.0, 4.0)
+    assert "draft" not in bundled
     scale_file.unlink()
     with pytest.raises(ValueError, match="beam_kv_cache_scale_file"):
         resolve()
     scale_file.write_text("{}")
     with pytest.raises(ValueError, match="no 'target'"):
-        resolve()
-    _scale_file(scale_file, draft=None)
-    with pytest.raises(ValueError, match="no 'draft'"):
         resolve()
     override = _scale_file(tmp_path / "override.json")
     monkeypatch.setenv(_ENV, override)

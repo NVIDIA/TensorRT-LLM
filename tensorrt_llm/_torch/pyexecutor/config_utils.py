@@ -164,62 +164,6 @@ def get_layer_attention_window(
     return sliding_window
 
 
-def dflash_attention_mask_args(
-        config, layer_idx: int, *, is_dflash2: bool, uses_lilicorr: bool,
-        sliding_layers_causal: bool) -> tuple[bool, tuple[int, int]]:
-    """Resolve the configured draft block mask without constructing a model."""
-    sliding_window = get_layer_attention_window(config, layer_idx)
-    # LiLiCorr uses non-causal block attention with symmetric sliding windows.
-    # DFlash 2 honors explicit is_causal metadata when present; otherwise,
-    # causality follows the layer-type default.
-    explicit_causal = getattr(config, "is_causal", None) if is_dflash2 else None
-    if uses_lilicorr:
-        causal = False
-    elif explicit_causal is not None:
-        causal = bool(explicit_causal)
-    else:
-        # Laguna can mark a layer causal by type even without a finite window.
-        types = getattr(config, "layer_types", None)
-        causal = sliding_window is not None or (
-            sliding_layers_causal and bool(types)
-            and _is_sliding_attention_layer(types[layer_idx % len(types)]))
-
-    if sliding_window is None:
-        # Legacy drafters without an explicit window preserve their prior
-        # non-windowed behavior.
-        return causal, (-1, -1)
-    # FlashAttention's bounds are inclusive: W tokens are current + W-1 left.
-    # A non-causal sliding layer windows both sides, matching the HF flash
-    # path these drafters are trained under (see dspark_layer_window_size).
-    bound = sliding_window - 1
-    return causal, (bound, 0 if causal else bound)
-
-
-def dflash_fp8_window_refusal(layers) -> Optional[str]:
-    """The FP8 read kernel supports symmetric, non-causal, finite windows only."""
-    for layer_idx, (causal, (window_left, window_right)) in enumerate(layers):
-        if causal or window_left < 0 or window_left != window_right:
-            return (
-                f"draft layer {layer_idx} is not a non-causal windowed layer (causal={causal}, "
-                f"window={window_left},{window_right})")
-    return None
-
-
-def dflash_swa_windows(config: object, options: dict) -> list[tuple[int, int]]:
-    """Resolve the optional symmetric window overlay once per draft layer."""
-    use_swa = bool(options.get("use_swa", False))
-    size = int(options.get("swa_window_size") or 0)
-    if use_swa and size < 1:
-        raise ValueError(
-            f"DFlash drafter sets use_swa but swa_window_size={size} is invalid."
-        )
-    return [
-        dspark_layer_window_size(use_swa, size,
-                                 getattr(config, "layer_types", None), i)
-        for i in range(getattr(config, "num_hidden_layers", 0))
-    ]
-
-
 def dspark_layer_window_size(use_swa: bool, swa_window: int,
                              layer_types: Optional[Sequence[_LayerType]],
                              layer_idx: int) -> tuple[int, int]:

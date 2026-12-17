@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Beam NVFP4 target with the DFlash2 drafter and explicitly scaled FP8 target/draft KV caches,
+# Beam NVFP4 target with the DFlash2 drafter and FP8 target KV and BF16 draft KV,
 # aggregated serving on one node of four GB300 GPUs. Steps, inputs, limits and requests:
 # docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md
 #
