@@ -4072,6 +4072,19 @@
             }
           ],
           "properties": {
+            "active_kv_inflight_weight": {
+              "default": 0.5,
+              "description": "Weight of normalized in-flight requests in the active KV score.",
+              "minimum": 0,
+              "type": "number"
+            },
+            "active_kv_ttl_s": {
+              "default": 0,
+              "description": "Conversation KV residency lifetime in seconds. Zero disables tracking.",
+              "minimum": 0,
+              "type": "number"
+            },
+            "args": false,
             "max_queue_wait_s": {
               "description": "Pooled generation dispatch: seconds after which a waiting request goes first (needs max_requests_per_server).",
               "exclusiveMinimum": 0,

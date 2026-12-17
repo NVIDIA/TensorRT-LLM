@@ -1548,8 +1548,8 @@ class CUDAGraphRunner:
         else:
             step_inputs.copy_(dst, src)
 
-    def invalidate_mrope_dummy_rows(self) -> None:
-        """Forget cached dummy MRoPE fills (e.g. after virtual memory sleep/wakeup)."""
+    def on_engine_memory_change(self) -> None:
+        """Forget cached buffer contents when the backing memory can change at the same address."""
         self._mrope_dummy_rows = None
 
     def _fill_mrope_dummy_slots(self, buf: torch.Tensor, num_slots: int,

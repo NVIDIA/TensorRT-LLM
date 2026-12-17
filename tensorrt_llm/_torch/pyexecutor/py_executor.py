@@ -4280,7 +4280,7 @@ class PyExecutor:
         new_tags = set(ExecutorMemoryType(tag)
                        for tag in tags) - self._sleeping_memory_tags
         self._sleeping_memory_tags.update(new_tags)
-        self._invalidate_mrope_dummy_rows_for_tags(new_tags)
+        self._notify_graph_runners_of_memory_change(new_tags)
         if ExecutorMemoryType.KV_CACHE in new_tags and self._kv_memory_resources(
         ):
             self._release_sleep_internal_caches()
@@ -4308,7 +4308,7 @@ class PyExecutor:
                 raise
         self._pp_rebalance_drain_iters = None
 
-    def _invalidate_mrope_dummy_rows_for_tags(
+    def _notify_graph_runners_of_memory_change(
             self, tags: set[ExecutorMemoryType] | tuple[str, ...]) -> None:
         tag_set = {ExecutorMemoryType(t) for t in tags}
         engines = []
@@ -4318,8 +4318,8 @@ class PyExecutor:
             engines.append(getattr(self, "draft_model_engine", None))
         for engine in engines:
             cgr = getattr(engine, "cuda_graph_runner", None)
-            if cgr is not None and hasattr(cgr, "invalidate_mrope_dummy_rows"):
-                cgr.invalidate_mrope_dummy_rows()
+            if cgr is not None and hasattr(cgr, "on_engine_memory_change"):
+                cgr.on_engine_memory_change()
 
     def materialize_memory(self, tags: tuple[str, ...]) -> None:
         """Restore native KV pools after tagged auxiliary buffers are available.
@@ -4333,7 +4333,7 @@ class PyExecutor:
         Raises:
             Exception: Backing or binding restoration failed. Keep admission closed.
         """
-        self._invalidate_mrope_dummy_rows_for_tags(tags)
+        self._notify_graph_runners_of_memory_change(tags)
         if (ExecutorMemoryType.KV_CACHE in tags
                 and ExecutorMemoryType.KV_CACHE in self._sleeping_memory_tags
                 and self._kv_memory_resources()):

@@ -49,12 +49,12 @@ from ..distributed.peer_buffers import PeerBuffers, PeerTransport
 from ..pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
 from .sharded_sampling import prefer_argmax
 
-#: On by default (opt-out with =0): use 1-CTA-per-row slice stats kernel for >= 512 total rows.
-_GSS_1CTA = os.environ.get("TRTLLM_QWEN4_EXP_GSS_1CTA", "1").strip().lower() not in (
-    "0",
-    "false",
-    "no",
-    "off",
+# Keep the established multi-CTA path unless the deployment opts in.
+_GSS_1CTA = os.environ.get("TRTLLM_QWEN4_EXP_GSS_1CTA", "0").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
 )
 
 
@@ -378,14 +378,7 @@ def _slice_stats_1cta_kernel(
             first = tl.min(key, 0)
             c_best = tl.where(first < _FIRST_MAX, float("nan"), top)
             c_idx = (first % _FIRST_MAX) + vocab_offset
-            # prefer_argmax order: NaN beats finite; else larger value; else smaller index!
-            c_nan = c_best != c_best
-            b_nan = best != best
-            take = (c_nan & (~b_nan)) | (
-                (~b_nan) & ((c_best > best) | ((c_best == best) & (c_idx < idx)))
-            )
-            best = tl.where(take, c_best, best)
-            idx = tl.where(take, c_idx, idx)
+            best, idx = prefer_argmax(best, idx, c_best, c_idx)
         word0 = best.to(tl.int32, bitcast=True)
         word1 = idx
     tag = (tl.load(calls_ptr) & 0x7FFFFFFF) << 32
@@ -638,14 +631,8 @@ class GroupShardedVerify:
         from tensorrt_llm._utils import mpi_disabled
 
         spans_nodes = group_size > mapping.gpus_per_node
-        _allowed_gs = (
-            (2, 4, 8, 16)
-            if os.environ.get("TRTLLM_QWEN4_EXP_DP_HEAD_SHARD_16", "0").strip().lower()
-            in ("1", "true", "yes", "on")
-            else (2, 4, 8)
-        )
         if (
-            group_size not in _allowed_gs
+            group_size not in (2, 4, 8, 16)
             or (mpi_disabled() and group_size != mapping.tp_size)
             or mapping.tp_size % group_size
             or (

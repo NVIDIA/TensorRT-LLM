@@ -3742,6 +3742,13 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         )
 
 
+BlockScaledContiguousGatherGroupedGemmKernel.kernel.set_name_prefix(
+    BlockScaledContiguousGatherGroupedGemmKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 @cute.jit
 def cvt_sf_MKL_to_M32x4xrm_K4xrk_L(
     sf_ref_tensor: cute.Tensor,

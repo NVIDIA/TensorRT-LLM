@@ -4661,6 +4661,7 @@ def test_create_router_flat_options():
         },
     })
     router = create_router(config, ["s1", "s2"])
+    assert isinstance(router, ConversationRouter)
     assert router._tokens_per_block == 32
     assert router._active_kv_ttl_s == 45.0
     assert router._active_kv_inflight_weight == 0.25
@@ -5007,6 +5008,8 @@ async def test_active_kv_independent_of_backlog(follow, source, monkeypatch):
         req.prompt_token_ids_b64 = base64.b64encode(bytes(20000 * 4)).decode()
         expected = 20000
     assert router.routing_key_is_cpu_bound
+    assert router.routing_key_needs_thread(req) == (source == "tools"
+                                                    or follow == "always")
     assert router.routing_key(req)["active_kv_tokens"] == expected
     if source in ("tokenize", "b64"):
 

@@ -2075,6 +2075,11 @@ class MoeNvfp4Engine(PersistentMoeEngine):
 
 
 # ----------------------------------------------------------------------------------------------------------------
+MoeNvfp4Engine.kernel.set_name_prefix(
+    MoeNvfp4Engine.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 def _validate_ownk_args(
     ownk_lg: torch.Tensor,
     ownk_e2p: Optional[torch.Tensor],
@@ -2083,6 +2088,12 @@ def _validate_ownk_args(
     e: int,
     n_max: int,
     candidates: Optional[torch.Tensor],
+    ownk_top_k: Optional[int],
+    h: torch.Tensor,
+    hsf: torch.Tensor,
+    out: torch.Tensor,
+    hidden: int,
+    inter: int,
 ) -> tuple[int, int, int]:
     """Validate host layout, device, dtype, and capacity assumptions for owned-expert routing."""
     if candidates is not None:
@@ -2120,12 +2131,15 @@ def _validate_ownk_args(
     if ownk_wts.dim() not in (1, 2):
         raise ValueError(f"ownk_wts must be 1D or 2D, got dim={ownk_wts.dim()}")
 
-    if ownk_e2p.dim() == 2:
-        ownk_top_k = int(ownk_e2p.shape[1])
-    elif ownk_wts.dim() == 2:
-        ownk_top_k = int(ownk_wts.shape[1])
-    else:
-        ownk_top_k = 10
+    if ownk_top_k is None:
+        if ownk_e2p.dim() == 2:
+            ownk_top_k = int(ownk_e2p.shape[1])
+        elif ownk_wts.dim() == 2:
+            ownk_top_k = int(ownk_wts.shape[1])
+        else:
+            raise ValueError("Flat ownk_e2p and ownk_wts require an explicit ownk_top_k")
+    if type(ownk_top_k) is not int:
+        raise ValueError("ownk_top_k must be an integer")
 
     if not (1 <= ownk_top_k and 2 * ownk_top_k <= ownk_lg.shape[1]):
         raise ValueError(
@@ -2135,6 +2149,8 @@ def _validate_ownk_args(
 
     ownk_picks = ownk_rows * ownk_top_k
     if ownk_e2p.dim() == 2:
+        if ownk_e2p.shape[1] != ownk_top_k:
+            raise ValueError("ownk_e2p width must match ownk_top_k")
         if ownk_e2p.shape[0] < ownk_rows:
             raise ValueError(f"ownk_e2p has {ownk_e2p.shape[0]} rows, need at least {ownk_rows}")
         if not ownk_e2p.is_contiguous() or ownk_e2p.stride() != (ownk_top_k, 1):
@@ -2181,6 +2197,24 @@ def _validate_ownk_args(
             f"ownk batch ({ownk_rows} rows x top_k={ownk_top_k}, e={e}, n_max={n_max}) "
             f"can require up to {ownk_max_segs} segments > SEG_CAP={SEG_CAP}"
         )
+    # Packed experts start at segment * n_max even when the host routing
+    # table uses a smaller tile. Validate before passing raw addresses.
+    padded_rows = ownk_max_segs * n_max
+    for name, tensor, dtype, width in (
+        ("h", h, torch.uint8, inter // 2),
+        ("hsf", hsf, torch.uint8, inter // SF_VEC),
+        ("out", out, torch.bfloat16, hidden),
+    ):
+        if (
+            tensor.device != xq.device
+            or tensor.dtype != dtype
+            or not tensor.is_contiguous()
+            or tensor.numel() < padded_rows * width
+        ):
+            raise ValueError(
+                f"Packed routing requires contiguous {name} on {xq.device} "
+                f"with at least {padded_rows * width} {dtype} elements ({padded_rows} padded rows)"
+            )
     return ownk_rows, ownk_top_k, ownk_max_exp
 
 
@@ -2222,6 +2256,7 @@ def moe_nvfp4_engine(
     pf_units: int = 1,
     ownk_lg: Optional[torch.Tensor] = None,
     ownk_local_start: int = 0,
+    ownk_top_k: Optional[int] = None,
     ownk_e2p: Optional[torch.Tensor] = None,
     ownk_wts: Optional[torch.Tensor] = None,
     candidates: Optional[torch.Tensor] = None,
@@ -2236,7 +2271,9 @@ def moe_nvfp4_engine(
     ``scale_c`` / ``alpha1`` / ``alpha2`` [E] fp32 (output1_scale_scalar, output1_scale_gate_scalar,
     output2_scale_scalar), ``h`` [rows, I/2] u8 and ``hsf`` [rows * I/16] u8 (scratch), ``out`` [rows, H] bf16,
     ``state`` from :func:`new_state`. Rows above n_max per expert split into segments. One CTA per SM but
-    ``spare_sms``.
+    ``spare_sms`` by default. Packed ``ownk_lg`` stores K IDs followed by K weights per row.
+    Supply ``ownk_top_k`` when both outputs are flat. Scratch and FC2 outputs must cover
+    the worst-case segment count times ``n_max`` rows.
 
     ``candidates`` [m, lists, top_k] int32 (m <= ROUTE_MAX_ROWS, ``moe_router_gemm``'s ``route_top_k`` epilogue over
     lists x 128 experts): the engine routes the call for the local experts from ``local_start`` and writes
@@ -2246,8 +2283,31 @@ def moe_nvfp4_engine(
     hidden, inter = 2 * half_h, two_i // 2
     assert e <= MAX_LOCAL_EXPERTS, "per-expert scalars are staged for <= 128 local experts"
     assert ctas_per_sm >= 1, f"ctas_per_sm must be >= 1, got {ctas_per_sm}"
+    if n_max == 24 and ownk_lg is None:
+        # Direct tables may be overallocated. Bound segments by their host-visible
+        # capacity without synchronizing on the device's num_ctas during capture.
+        if tile <= 0:
+            raise ValueError("tile must be positive")
+        rows = cta_batch.numel() * tile
+        active = min(e, cta_batch.numel())
+        if active + (rows - active) // n_max > SEG_CAP:
+            raise ValueError("N=24 routing table can exceed SEG_CAP")
     ownk_rows, ownk_top_k, ownk_max_exp = (
-        _validate_ownk_args(ownk_lg, ownk_e2p, ownk_wts, xq, e, n_max, candidates)
+        _validate_ownk_args(
+            ownk_lg,
+            ownk_e2p,
+            ownk_wts,
+            xq,
+            e,
+            n_max,
+            candidates,
+            ownk_top_k,
+            h,
+            hsf,
+            out,
+            hidden,
+            inter,
+        )
         if ownk_lg is not None
         else (0, 10, 64)
     )
@@ -2355,35 +2415,13 @@ def moe_nvfp4_engine(
         ownk_top_k,
         ownk_max_exp,
     )
-    if ctas_per_sm == 1:
-        launch(
-            lambda: MoeNvfp4Engine(*config),
-            (MoeNvfp4Engine, e, *config),
-            args,
-            xq.device,
-            spare_sms,
-            tail_args=route_args,
-        )
-    else:
-        from ...cute_dsl_utils import sm_reserve
-        from ...flashinfer_utils import get_env_enable_pdl
-        from . import moe_persistent_engine as _pe
-
-        use_pdl = get_env_enable_pdl()
-        key = (MoeNvfp4Engine, e, *config, use_pdl)
-        grid_ctas = Int32(
-            (
-                torch.cuda.get_device_properties(xq.device).multi_processor_count
-                - spare_sms
-                - sm_reserve()
-            )
-            * ctas_per_sm
-        )
-        stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-        fn = _pe._COMPILED.get(key)
-        if fn is None:
-            engine = MoeNvfp4Engine(*config)
-            engine.use_pdl = use_pdl
-            fn = _pe._COMPILED[key] = cute.compile(engine, *args, grid_ctas, stream, *route_args)
-        fn(*args, grid_ctas, stream, *route_args)
+    launch(
+        lambda: MoeNvfp4Engine(*config),
+        (MoeNvfp4Engine, e, *config),
+        args,
+        xq.device,
+        spare_sms,
+        tail_args=route_args,
+        ctas_per_sm=ctas_per_sm,
+    )
     return out

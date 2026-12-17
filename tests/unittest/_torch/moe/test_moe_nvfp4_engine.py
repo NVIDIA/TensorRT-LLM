@@ -281,6 +281,20 @@ def test_engine_hook_tiles_bit_for_bit(m, release_after_wait, state):
     assert torch.equal(out[e2p[valid].long()].view(torch.int16), ref.view(torch.int16))
 
 
+def test_stock_decode_segment_widths():
+    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.decode_moe import n_max_for
+
+    assert [n_max_for(m) for m in (16, 17, 224, 225)] == [16, 32, 32, 64]
+
+
+def test_persistent_launch_rejects_cold_capture(monkeypatch):
+    from tensorrt_llm._torch.kernels.blackwell import moe_persistent_engine as pe
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    with pytest.raises(RuntimeError, match="before CUDA graph capture"):
+        pe.launch(lambda: None, (type(None),), (), torch.device("cuda"), ctas_per_sm=2)
+
+
 def test_fc2_chunk_crosses_segment_boundary(state):
     """Ticket 32 in chunk [30, 31, 32] needs a different FC1 completion counter."""
     ex = _experts()
@@ -1263,7 +1277,7 @@ def test_ring_budget_keeps_the_tuned_stage_counts():
 
 @pytest.mark.parametrize(
     "m,top_k,n_max,flat_outputs",
-    [(16, 10, 16, False), (16, 10, 16, True), (42, 8, 32, False)],
+    [(16, 10, 16, False), (16, 10, 16, True), (42, 8, 32, False), (42, 8, 32, True)],
 )
 def test_ownk_routing_matches_host_tables(m, top_k, n_max, flat_outputs, state):
     """Owned-expert packed routing (``ownk_lg``) writes the exact BF16 weights, int32 segment
@@ -1332,6 +1346,7 @@ def test_ownk_routing_matches_host_tables(m, top_k, n_max, flat_outputs, state):
         n_max=n_max,
         tile_k=512,
         ownk_lg=ownk_lg,
+        ownk_top_k=top_k if flat_outputs else None,
         ownk_local_start=0,
         ownk_e2p=ownk_e2p,
         ownk_wts=ownk_wts,
@@ -1368,12 +1383,23 @@ def test_ownk_routing_validates_layout_and_output_contracts():
     valid_e2p = torch.empty((m, top_k), dtype=torch.int32, device=dev)
     valid_wts = torch.empty((m, top_k), dtype=torch.bfloat16, device=dev)
 
-    def _call(ownk_lg=valid_lg, ownk_e2p=valid_e2p, ownk_wts=valid_wts, xq_in=xq, **extra):
+    def _call(
+        ownk_lg=valid_lg,
+        ownk_e2p=valid_e2p,
+        ownk_wts=valid_wts,
+        xq_in=xq,
+        scratch=h,
+        scales=hsf,
+        result=out,
+        n_max=16,
+        table=dummy,
+        **extra,
+    ):
         moe_nvfp4_engine(
             xq_in,
             xsf,
             dummy,
-            dummy,
+            table,
             dummy,
             dummy,
             w31,
@@ -1383,12 +1409,12 @@ def test_ownk_routing_validates_layout_and_output_contracts():
             sc,
             sc,
             sc,
-            h,
-            hsf,
-            out,
+            scratch,
+            scales,
+            result,
             state,
             tile=16,
-            n_max=16,
+            n_max=n_max,
             tile_k=256,
             ownk_lg=ownk_lg,
             ownk_local_start=0,
@@ -1396,6 +1422,26 @@ def test_ownk_routing_validates_layout_and_output_contracts():
             ownk_wts=ownk_wts,
             **extra,
         )
+
+    # An output's spare capacity cannot tell us where packed weights start.
+    with pytest.raises(ValueError, match="explicit ownk_top_k"):
+        _call(ownk_e2p=valid_e2p.flatten(), ownk_wts=valid_wts.flatten())
+    with pytest.raises(ValueError, match="width"):
+        _call(ownk_top_k=8)
+    with pytest.raises(ValueError, match="SEG_CAP"):
+        _call(ownk_lg=None, n_max=24, table=dummy.expand(1024))
+
+    # Five padded segments of 16 rows for 20 picks over four experts.
+    slots = 5 * 16
+    full_h = h.new_empty((slots, inter // 2))
+    full_sf = hsf.new_empty(slots * inter // 16)
+    full_out = out.new_empty((slots, h_dim))
+    with pytest.raises(ValueError, match="contiguous h "):
+        _call(scratch=full_h[:-1], scales=full_sf, result=full_out)
+    with pytest.raises(ValueError, match="contiguous hsf "):
+        _call(scratch=full_h, scales=full_sf[:-1], result=full_out)
+    with pytest.raises(ValueError, match="contiguous out "):
+        _call(scratch=full_h, scales=full_sf, result=full_out[:-1])
 
     # Padded two-row view [2, 24] with row stride 32 (and single-row padded view [1, 24])
     padded_lg = torch.zeros((m, 32), dtype=torch.int16, device=dev)[:, :24]
@@ -1410,6 +1456,7 @@ def test_ownk_routing_validates_layout_and_output_contracts():
         _call(ownk_e2p=torch.empty((m - 1, top_k), dtype=torch.int32, device=dev))
     with pytest.raises(ValueError, match="ownk_e2p"):
         _call(
+            ownk_top_k=top_k,
             ownk_e2p=torch.empty((m * top_k - 1,), dtype=torch.int32, device=dev),
             ownk_wts=torch.empty((m * top_k,), dtype=torch.bfloat16, device=dev),
         )
@@ -1419,6 +1466,7 @@ def test_ownk_routing_validates_layout_and_output_contracts():
         _call(ownk_wts=torch.empty((m, top_k - 2), dtype=torch.bfloat16, device=dev))
     with pytest.raises(ValueError, match="ownk_wts"):
         _call(
+            ownk_top_k=top_k,
             ownk_e2p=torch.empty((m * top_k,), dtype=torch.int32, device=dev),
             ownk_wts=torch.empty((m * top_k - 1,), dtype=torch.bfloat16, device=dev),
         )
@@ -1432,6 +1480,7 @@ def test_ownk_routing_validates_layout_and_output_contracts():
         _call(ownk_wts=padded_wts)
     with pytest.raises(ValueError, match="stride"):
         _call(
+            ownk_top_k=top_k,
             ownk_e2p=torch.empty((m * top_k * 2,), dtype=torch.int32, device=dev)[::2],
             ownk_wts=torch.empty((m * top_k,), dtype=torch.bfloat16, device=dev),
         )

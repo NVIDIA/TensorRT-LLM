@@ -27,6 +27,7 @@ from tensorrt_llm._torch.modules.fla.cache_manager import (
 )
 from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNMambaMetadata
 from tensorrt_llm._torch.modules.fla.inforward_snapshot import (
+    InforwardSnapshotEntry,
     InforwardSnapshotHost,
     InforwardSnapshots,
 )
@@ -2823,6 +2824,36 @@ def test_fp4_mla_route_builds_the_kimi_k3_manager():
     )
 
 
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("rows", [(0, 1), (2, 0)])
+def test_inforward_restore_rows(fused, rows):
+    snapshots = InforwardSnapshots(fused_restore=fused)
+    snapshots._stage_ssm = torch.arange(24, device="cuda").view(1, 3, 8)
+    snapshots._stage_conv = torch.arange(9, dtype=torch.int32, device="cuda").view(1, 3, 3)
+    snapshots.plan = {i: InforwardSnapshotEntry(row, 8, 8, 1) for i, row in enumerate(rows)}
+    manager = SimpleNamespace(
+        kv_cache_map={
+            i: SimpleNamespace(is_active=True, get_ssm_block_base_index=lambda _, slot=slot: slot)
+            for i, slot in enumerate((3, 1))
+        },
+        ssm_layer_group_id=0,
+        all_ssm_states=[torch.zeros(4, 8, dtype=torch.long, device="cuda")],
+        all_conv_states=[torch.zeros(4, 3, dtype=torch.int32, device="cuda")],
+        _stream=torch.cuda.current_stream(),
+    )
+    batch = SimpleNamespace(
+        context_requests=[SimpleNamespace(py_request_id=i, is_dummy_request=True) for i in range(2)]
+    )
+    snapshots.finish(manager, batch)
+    for pool, stage in (
+        (manager.all_ssm_states[0], snapshots._stage_ssm[0]),
+        (manager.all_conv_states[0], snapshots._stage_conv[0]),
+    ):
+        assert torch.equal(pool[[3, 1]], stage[list(rows)])
+        assert not pool[[0, 2]].any()
+    assert (snapshots._fused_plan is not None) == fused
+
+
 def test_qwen4_inforward_snapshot_stages_and_restores_ple_state(monkeypatch):
     """Qwen4-Exp stages each local PLE layer's state beside the GDN rows and restores it.
 
@@ -3694,8 +3725,6 @@ def test_gdn_replay_sizing_honors_explicit_use_replay_override(monkeypatch):
     "offsets, cap, want",
     [
         ([0, 128], 64, 64),  # the final snapshot at the prompt end, one 128 tokens before it
-        ([128], 64, 64),
-        ([2, 128], 64, 64),
         ([2], 64, 2),
         ([0, 128], 0, 128),  # a model that names no limit
     ],

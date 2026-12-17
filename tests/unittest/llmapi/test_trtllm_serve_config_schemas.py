@@ -3010,12 +3010,21 @@ _LB = "load_balancing"
         ("context_servers", {"type": _LB, "max_requests_per_server": None}, True),
         ("context_servers", {"type": _LB, "max_requests_per_server": 64}, False),
         ("context_servers", {"type": _LB, "max_queue_wait_s": 30}, False),
+        (
+            "context_servers",
+            {"type": "conversation", "active_kv_ttl_s": 30.5, "active_kv_inflight_weight": 0},
+            True,
+        ),
+        ("generation_servers", {"type": "conversation", "active_kv_ttl_s": -1}, False),
+        ("context_servers", {"type": "conversation", "active_kv_ttl_s": True}, False),
+        ("generation_servers", {"type": "conversation", "active_kv_inflight_weight": -1}, False),
+        ("context_servers", {"type": "conversation", "args": {"active_kv_ttl_s": 60}}, False),
     ],
 )
 def test_pooled_router_keys_match_runtime(
     schemas: dict[str, dict], section: str, router: dict, valid: bool
 ) -> None:
-    """The disagg schema accepts the pooled generation dispatch keys exactly when startup does."""
+    """The disaggregated schema and router startup accept the same router options."""
     from tensorrt_llm.llmapi.disagg_utils import extract_disagg_cfg
     from tensorrt_llm.serve.router import create_router
 

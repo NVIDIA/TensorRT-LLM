@@ -13214,6 +13214,34 @@ class KVCacheManagerV2(BaseResourceManager):
             self._kept_growth_slack[request_id] = new_capacity - (capacity - rewind)
         return new_capacity
 
+    def can_fuse_block_offsets_copy(self, dst_tensor: Optional[torch.Tensor]) -> bool:
+        """Allow a beam-one decode writer to replace a plain copy on the current stream.
+
+        Keep writes that track destination contents in the manager. Recheck the
+        layout and stream on each call because either can change between steps.
+        """
+        if (
+            type(self).copy_batch_block_offsets is not KVCacheManagerV2.copy_batch_block_offsets
+            or self.skip_unchanged_draft_block_offsets
+            or self._use_per_layer_page_tables
+            or self._page_table_materializer.uses_device_expansion
+            or self.kv_cache_type == CacheTypeCpp.CROSS
+        ):
+            return False
+        host = self.host_kv_cache_block_offsets
+        return (
+            dst_tensor is not None
+            and dst_tensor.dtype == host.dtype == torch.int32
+            and dst_tensor.dim() == host.dim() == 4
+            and dst_tensor.is_contiguous()
+            and host.is_contiguous()
+            and dst_tensor.shape[0] == host.shape[0]
+            and dst_tensor.shape[2] == host.shape[2] == 2
+            and dst_tensor.shape[3] == host.shape[3]
+            and host.shape[3] % 4 == 0
+            and self._stream.cuda_stream == torch.cuda.current_stream().cuda_stream
+        )
+
     def copy_batch_block_offsets(
         self,
         dst_tensor: torch.Tensor,

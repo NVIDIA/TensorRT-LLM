@@ -1322,3 +1322,8 @@ class MoeRouteFrontKernel:
                             _bit(tl % Int32(32)),
                         )
                     _st_shared(spick + (tl * top_k + lane) * 4, pick)
+
+
+MoeRouteFrontKernel.kernel.set_name_prefix(
+    MoeRouteFrontKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)

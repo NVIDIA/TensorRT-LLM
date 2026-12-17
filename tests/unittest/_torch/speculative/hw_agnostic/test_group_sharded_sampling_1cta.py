@@ -60,6 +60,7 @@ def test_slice_stats_1cta_matches_slice_stats_with_masked_chunks():
     logits[400:432, :] = 1.5  # exact tie across all chunks
     logits[432:464, :] = float("-inf")
     logits[464:480, _BLOCK + 13] = float("nan")
+    logits[464:480, 2 * _BLOCK + 1] = float("nan")  # the first NaN wins across chunks
     logits[480:496, 2 * _BLOCK + 5] = float("nan")
     logits[480:496, :_BLOCK] = float("-inf")
 

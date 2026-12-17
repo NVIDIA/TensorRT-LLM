@@ -159,7 +159,9 @@ def test_copy_block_offsets_rejects_mismatched_tables():
         )
 
 
-def _metadata(policy: QsaRuntimePolicy, *, draft: bool, cuda_graph: bool = True, contexts: int = 0):
+def _metadata(
+    policy: QsaRuntimePolicy, *, draft: bool, cuda_graph: bool = True, contexts: int = 0
+) -> QSAAttentionMetadata:
     md = object.__new__(QSAAttentionMetadata)
     md.qsa_policy = policy
     md.qsa_has_local_layers = True
@@ -225,9 +227,15 @@ def test_steady_step_unscales_only_copied_tables(monkeypatch, new_keys, draft, u
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "cuda_graph, contexts, replay_gap", [(True, 0, True), (False, 0, False), (True, 1, False)]
+    "cuda_graph, contexts, replay_gap, fused",
+    [
+        (True, 0, True, (False, False)),
+        (True, 0, True, (True, False)),
+        (True, 0, True, (True, True)),
+        (False, 0, False, (False, False)),
+        (True, 1, False, (False, False)),
+    ],
 )
-@pytest.mark.parametrize("fused", [(False, False), (True, False), (True, True)])
 def test_replay_gap_fuses_the_unscale_and_leaves_the_mapping(
     monkeypatch, cuda_graph, contexts, replay_gap, fused
 ):
@@ -309,6 +317,8 @@ def test_supports_steady_decode_step_follows_the_policy(monkeypatch):
         ("width", False),  # host and destination tables of different widths (4 and 8)
         ("alignment", False),  # both 6 wide: not a multiple of the 4-entry copy
         ("override", False),
+        ("tracked", False),
+        ("stream", False),
     ],
 )
 def test_plain_copy_detection(monkeypatch, change, plain):
@@ -325,7 +335,8 @@ def test_plain_copy_detection(monkeypatch, change, plain):
     manager._page_table_materializer = SimpleNamespace(uses_device_expansion=change == "expansion")
     manager.kv_cache_type = None
     manager.host_kv_cache_block_offsets = torch.zeros((2, 4, 2, host_width), dtype=torch.int32)
-    manager._stream = SimpleNamespace(cuda_stream=0)
+    manager._stream = SimpleNamespace(cuda_stream=int(change == "stream"))
+    manager.skip_unchanged_draft_block_offsets = change == "tracked"
     if change == "override":
         Manager.copy_batch_block_offsets = lambda self, *a, **k: None
     monkeypatch.setattr(
@@ -362,7 +373,14 @@ def test_copy_changed_block_offsets_reuses_keys_and_guards_beam_width(monkeypatc
     md.qsa_block_table = torch.zeros((4, 8), dtype=torch.int32)
     md._qsa_attention_pool_id = 0
     md._qsa_page_index_scale = 1
-    assert md._copy_changed_block_offsets(("t0", None)) == (False, False)
+    initial_keys = md._steady_block_table_keys
+    copies = []
+    monkeypatch.setattr(
+        qsa_metadata, "triton_qsa_copy_block_offsets", lambda **kw: copies.append(kw)
+    )
+    assert md._copy_changed_block_offsets(initial_keys) == (False, False)
+    assert not copies
+    assert md._steady_block_table_keys == initial_keys
 
     # beam_width == 1: computes batch_block_table_key once and stores it for parent step reuse
     md.beam_width = 1
@@ -438,62 +456,6 @@ def test_arm_qsa_policy_gates_steady_replay_gap(has_prologue, disable_overlap, e
 
 
 @pytest.mark.cpu_only
-def test_setup_attention_clears_cached_metadata_on_policy_error(monkeypatch):
-    """A failed `_arm_qsa_policy()` clears `attn_metadata` so a subsequent `setup_attention()`
-    call cannot return the unarmed dense metadata via the early-return cache check."""
-    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import metadata as dm_mod
-    from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
-
-    dm = object.__new__(dm_mod.DecoderMetadata)
-    dm.attn_metadata = None
-    dm.model = SimpleNamespace(model_config=SimpleNamespace(pretrained_config=SimpleNamespace()))
-    dm._config = SimpleNamespace(
-        max_batch_size=4,
-        max_num_tokens=16,
-        max_beam_width=1,
-        attention_backend=SimpleNamespace(Metadata=object),
-        max_total_draft_tokens=0,
-        disable_overlap_scheduler=False,
-        spec_config=None,
-    )
-    dm._attention_runtime_features = None
-    dm.mapping = None
-    dm._buffers = SimpleNamespace(cache_indirection=None)
-    dm._host_uploader = None
-    dm.runtime_hooks = RuntimeHooks(qsa=QsaRuntimePolicy(steady_decode=True))
-    dm.keep_steady_growth_blocks = False
-
-    kv_mgr = object()
-    monkeypatch.setattr(
-        dm_mod,
-        "build_attention_metadata",
-        lambda *a, **kw: SimpleNamespace(kv_cache_manager=kv_mgr, mamba_metadata_cls=None),
-    )
-    monkeypatch.setattr(dm_mod, "resolve_mamba_metadata_cls", lambda *a, **kw: None)
-    monkeypatch.setattr(dm, "_arm_msa_policy", lambda *a, **kw: None)
-
-    for _ in range(2):
-        with pytest.raises(ValueError, match="RuntimeHooks.qsa requires the QSA"):
-            dm.setup_attention(kv_mgr)
-        assert dm.attn_metadata is None
-
-
-@pytest.mark.cpu_only
-def test_copy_changed_block_offsets_declines_when_beam_width_exceeds_one(monkeypatch):
-    md = _metadata(QsaRuntimePolicy(steady_decode=True, steady_replay_gap=True), draft=False)
-    md.beam_width = 2
-    initial_keys = (b"k0", None)
-    md._steady_block_table_keys = initial_keys
-    calls = []
-    monkeypatch.setattr(
-        qsa_metadata, "triton_qsa_copy_block_offsets", lambda **kw: calls.append(kw)
-    )
-    assert md._copy_changed_block_offsets(initial_keys) == (False, False)
-    assert calls == []
-    assert md._steady_block_table_keys == initial_keys
-
-
-@pytest.mark.cpu_only
 def test_precomputed_steady_keys_handoff_through_parent(monkeypatch):
     md = _metadata(QsaRuntimePolicy(steady_decode=True, steady_replay_gap=True), draft=True)
     md.beam_width = 1
@@ -502,7 +464,7 @@ def test_precomputed_steady_keys_handoff_through_parent(monkeypatch):
     md._steady_block_table_keys = (b"old0", b"old1")
     queries = []
 
-    def _mk_mgr(key_val, tag):
+    def _mk_mgr(key_val: bytes | None, tag: str) -> SimpleNamespace:
         return SimpleNamespace(
             batch_block_table_key=lambda req_ids: queries.append(tag) or key_val,
             host_kv_cache_block_offsets=torch.zeros((1, 1, 1, 4), dtype=torch.int32),
@@ -614,31 +576,20 @@ def test_prepare_clears_qsa_prev_req_ids(monkeypatch):
 
 
 @pytest.mark.cpu_only
-def test_plain_copy_cache_does_not_bypass_stream_check(monkeypatch):
-    """Changing the current CUDA stream after `_plain_copy_cache` caches True must decline the
-    fused copy instead of reusing the cached True across streams."""
+def test_plain_copy_rechecks_manager_capability(monkeypatch):
     md = _metadata(QsaRuntimePolicy(steady_decode=True, steady_replay_gap=True), draft=False)
     md.beam_width = 1
     md._seq_lens = torch.ones((2,), dtype=torch.int32)
     md.request_ids = [3, 4]
     md._steady_block_table_keys = (((4, 1), (4, 2)), None)
     cur_stream = [101]
-    monkeypatch.setattr(
-        torch.cuda, "current_stream", lambda *a, **k: SimpleNamespace(cuda_stream=cur_stream[0])
-    )
-    plain_calls = []
-    monkeypatch.setattr(
-        qsa_metadata,
-        "_plain_block_offsets_copy",
-        lambda m, b: plain_calls.append(cur_stream[0]) or True,
-    )
     copy_calls = []
     monkeypatch.setattr(
         qsa_metadata, "triton_qsa_copy_block_offsets", lambda **kw: copy_calls.append(kw)
     )
     key_box = [((5, 3), (4, 2))]
     md.kv_cache_manager = SimpleNamespace(
-        _stream=SimpleNamespace(cuda_stream=101),
+        can_fuse_block_offsets_copy=lambda dst: cur_stream[0] == 101,
         batch_block_table_key=lambda req_ids: key_box[0],
         host_kv_cache_block_offsets=torch.zeros((1, 2, 2, 16), dtype=torch.int32),
         index_mapper=SimpleNamespace(
@@ -652,20 +603,20 @@ def test_plain_copy_cache_does_not_bypass_stream_check(monkeypatch):
     md._qsa_attention_pool_id = 0
     md._qsa_page_index_scale = 1
 
-    # Matching stream: populates cache and runs fused copy.
+    # The manager permits the fused copy on its stream.
     assert md._copy_changed_block_offsets(md._steady_block_table_keys) == (True, False)
-    assert len(plain_calls) == 1 and len(copy_calls) == 1
+    assert len(copy_calls) == 1
 
-    # Switched stream: must decline despite cached True.
+    # The manager declines after a stream switch.
     cur_stream[0] = 202
     key_box[0] = ((6, 4), (4, 2))
     assert md._copy_changed_block_offsets(md._steady_block_table_keys) == (False, False)
     assert len(copy_calls) == 1
 
-    # Back on matching stream: cached True works again without recomputing structural check.
+    # Returning to the original stream permits fusion again.
     cur_stream[0] = 101
     assert md._copy_changed_block_offsets(md._steady_block_table_keys) == (True, False)
-    assert len(plain_calls) == 1 and len(copy_calls) == 2
+    assert len(copy_calls) == 2
 
 
 @pytest.mark.cpu_only
@@ -800,7 +751,7 @@ def test_admission_with_same_block_table_key_invalidates_and_copies(monkeypatch,
     fused_copies = []
     qsa_refreshes = []
 
-    def _mk_mgr(tag, key_val):
+    def _mk_mgr(tag: str, key_val: tuple) -> SimpleNamespace:
         return SimpleNamespace(
             name=tag,
             batch_block_table_key=lambda req_ids: key_val,

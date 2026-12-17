@@ -625,6 +625,10 @@ class Router(ABC):
         """Whether ``routing_key()`` does CPU-bound work and should run in a thread."""
         return True
 
+    def routing_key_needs_thread(self, request: OpenAIRequest) -> bool:
+        """Allow a router to recognize requests with a cheap routing key."""
+        return self.routing_key_is_cpu_bound
+
     @property
     def session(self) -> aiohttp.ClientSession:
         if not self._session:
@@ -1947,9 +1951,13 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         if new_conversation_follow not in ("specific", "always"):
             raise ValueError("new_conversation_follow must be 'specific' or "
                              f"'always', got {new_conversation_follow!r}")
-        if not math.isfinite(active_kv_ttl_s) or active_kv_ttl_s < 0:
+        if (isinstance(active_kv_ttl_s, bool)
+                or not isinstance(active_kv_ttl_s, (int, float))
+                or not math.isfinite(active_kv_ttl_s) or active_kv_ttl_s < 0):
             raise ValueError("active_kv_ttl_s must be a finite number >= 0")
-        if (not math.isfinite(active_kv_inflight_weight)
+        if (isinstance(active_kv_inflight_weight, bool)
+                or not isinstance(active_kv_inflight_weight, (int, float))
+                or not math.isfinite(active_kv_inflight_weight)
                 or active_kv_inflight_weight < 0):
             raise ValueError(
                 "active_kv_inflight_weight must be a finite number >= 0")
@@ -2747,12 +2755,8 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
 
         conv_id = self._get_conversation_id(request)
 
-        # Explicit conversation_id: a pinned session is routed by the session
-        # table alone and never touches request content, because the GIL-bound
-        # _request_to_block_hashes would serialize the single orchestrator
-        # event loop and cap dispatch throughput. Only the request of a
-        # conversation_id without a routable server is hashed, to place it,
-        # in a thread so that the event loop keeps dispatching meanwhile.
+        # Only new or displaced sessions need prefix hashes. Prepare hashes
+        # and expensive text estimates before acquiring the placement lock.
         if conv_id:
             needs_content = self._needs_content(conv_id, exclude_server)
 
@@ -2770,7 +2774,9 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                     kv_tokens = self._estimate_prompt_tokens_fast(request)
                 return num_tokens, block_tokens, weight, hashes, kv_tokens
 
-            if needs_content or self._active_kv_ttl_s > 0:
+            if needs_content or (self._active_kv_ttl_s > 0 and
+                                 (not self._follow_every_match
+                                  or self.routing_key_needs_thread(request))):
                 prepared = await asyncio.to_thread(prepare)
             else:
                 prepared = prepare()
@@ -2851,9 +2857,10 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         async with self._lock:
             server = await self._unregister_request(request)
             self._remove_content_load(server, request)
-            self._dec_inflight_req(id(request))
             self._finish_conversation_tokens(id(request), success)
-            self._finish_active_kv(id(request), success)
+            if self._active_kv_ttl_s > 0:
+                self._dec_inflight_req(id(request))
+                self._finish_active_kv(id(request), success)
             loads = {s: self._get_content_load(s) for s in self._servers}
             logger.debug(f"ConversationRouter: FINISH server={server}, "
                          f"content_loads={loads}")
@@ -2869,6 +2876,23 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
     @property
     def routing_key_is_cpu_bound(self) -> bool:
         return self._follow_every_match or self._active_kv_ttl_s > 0
+
+    def routing_key_needs_thread(self, request: OpenAIRequest) -> bool:
+        if not self.routing_key_is_cpu_bound:
+            return False
+        if isinstance(request, ChatCompletionRequest):
+            if request.prompt_token_ids is not None:
+                return False
+            if not self._follow_every_match:
+                if self._relayed_token_count(request) is not None:
+                    return False
+                params = request.disaggregated_params
+                if (params is not None
+                        and params.request_type == "generation_only"
+                        and params.ctx_usage is not None
+                        and params.ctx_usage.prompt_tokens > 0):
+                    return False
+        return True
 
     def routing_key(self, request: OpenAIRequest):
         """The conversation_id (or None); no tokenization on the worker.
@@ -2983,8 +3007,9 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         async with self._lock:
             req_handle = ("req_id", req_id)
             self._finish_conversation_tokens(req_handle, success)
-            self._finish_active_kv(req_handle, success)
-            self._dec_inflight_req(req_handle)
+            if self._active_kv_ttl_s > 0:
+                self._finish_active_kv(req_handle, success)
+                self._dec_inflight_req(req_handle)
             pending = self._coord_pending.pop(req_id, None)
             if pending is None:
                 return
@@ -3174,7 +3199,7 @@ class CoordinatorDelegatingRouter(Router):
                               req_id: Optional[int] = None) -> tuple[str, dict]:
         # Offload routing_key() to a worker thread only for routers that perform
         # CPU-bound work (such as tokenization or block hashing).
-        if self._local.routing_key_is_cpu_bound:
+        if self._local.routing_key_needs_thread(request):
             key = await asyncio.to_thread(self._local.routing_key, request)
         else:
             key = self._local.routing_key(request)

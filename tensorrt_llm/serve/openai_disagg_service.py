@@ -742,8 +742,10 @@ class OpenAIDisaggregatedService(OpenAIService):
             # Routing can tokenize the prompt. Forward only the prompt fields,
             # keeping GEN streaming, affinity and disaggregation settings separate.
             if isinstance(ctx_req, CompletionRequest):
+                assert isinstance(request, CompletionRequest)
                 request.prompt = ctx_req.prompt
             elif ctx_req is not None:
+                assert isinstance(request, (ChatCompletionRequest, ResponsesRequest))
                 request.prompt_token_ids = ctx_req.prompt_token_ids
                 request.prompt_token_ids_b64 = ctx_req.prompt_token_ids_b64
             gen_req = self._get_gen_request(

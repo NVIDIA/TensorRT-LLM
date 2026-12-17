@@ -748,6 +748,19 @@ def _router_schema(router_type: dict) -> dict:
         "type": "object",
         "properties": {
             "type": router_type,
+            "args": False,
+            "active_kv_ttl_s": {
+                "type": "number",
+                "minimum": 0,
+                "default": 0,
+                "description": "Conversation KV residency lifetime in seconds. Zero disables tracking.",
+            },
+            "active_kv_inflight_weight": {
+                "type": "number",
+                "minimum": 0,
+                "default": 0.5,
+                "description": "Weight of normalized in-flight requests in the active KV score.",
+            },
             "max_requests_per_server": {
                 "type": ["integer", "null"],
                 "minimum": 1,

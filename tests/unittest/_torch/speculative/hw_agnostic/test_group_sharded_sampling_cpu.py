@@ -72,6 +72,8 @@ def test_group_sharded_verify_declines_subgroup_when_mpi_disabled(
         (16, 4, 8, "IPC", False),
         (16, 4, 8, None, False),
         (16, 4, 8, "MNNVL", False),
+        (16, 4, 16, "MNNVL", True),
+        (16, 4, 16, "IPC", False),
     ],
 )
 def test_group_sharded_verify_node_spanning_gating(

@@ -24,8 +24,10 @@ from typing import TYPE_CHECKING, Any, Callable, List, Optional, Protocol, Seque
 if TYPE_CHECKING:
     import torch
 
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
     from tensorrt_llm.mapping import Mapping
 
+    from .resource_manager import KVCacheCompressionManager
     from .step_inputs import StepInputPack
 
 
@@ -453,7 +455,7 @@ class RuntimeHooks:
     # called once, with the KV cache config, before the KV cache manager is built; returns a
     # KVCacheCompressionManager that provides a cold-page codec (`provides_cold_page_codec`), or
     # None. None keeps the default (no codec: pages leave the GPU as they are).
-    cold_page_codec: Optional[Callable[[object], Optional[object]]] = None
+    cold_page_codec: Optional[Callable[[KvCacheConfig], Optional[KVCacheCompressionManager]]] = None
     # The model's own sparse attention warmup steps (None: the engine's).
     # MV2-EXCEPTION(modelcore): engine executor warmup - sparse_attention (warmup_scope, indexer_prewarm): the model's
     # MSA indexer prewarm and phase scope run inside DecoderRunner.warmup, which the engine owns; the backend / KV-

@@ -432,7 +432,9 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
             and self._steady_decode_config_supported()
         )
 
-    def prepare_steady_decode_step(self, kv_lens, prompt_lens=None) -> None:
+    def prepare_steady_decode_step(
+        self, kv_lens: list[int], prompt_lens: Optional[list[int]] = None
+    ) -> None:
         """``prepare()`` of a steady decode step (requires ``supports_steady_decode_step``): the parent's
         steady step (KV lengths from the staging kernel, a manager's block offsets copied only when its
         ``batch_block_table_key`` changed; ``prompt_lens`` as the parent takes them), then QSA's device
@@ -487,7 +489,9 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
         if not replay_gap:
             self._refresh_qsa_token_mapping()
 
-    def _copy_changed_block_offsets(self, last: tuple, kv_lens=None) -> tuple[bool, bool]:
+    def _copy_changed_block_offsets(
+        self, last: tuple, kv_lens: Optional[list[int]] = None
+    ) -> tuple[bool, bool]:
         """Before the parent's steady step: for each manager whose ``batch_block_table_key`` changed (and is
         not None), its block-offset copy and QSA unscale in one launch (``triton_qsa_copy_block_offsets``),
         where its copy is ``KVCacheManagerV2``'s plain one. The key is then recorded, so the parent skips its
@@ -513,27 +517,10 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
         taken = [False, False]
         precomputed: list = [None, None]
         has_pre = False
-        plain_cache = getattr(self, "_plain_copy_cache", None)
-        if plain_cache is None:
-            plain_cache = {}
-            self._plain_copy_cache = plain_cache
         for i, (manager, block_offsets, table) in enumerate(zip(managers, offsets, tables)):
             if manager is None or table is None:
                 continue
-            # Check the active CUDA stream outside the cache on every step so a
-            # stream switch cannot bypass stream equality via a cached True.
-            mgr_stream = getattr(getattr(manager, "_stream", None), "cuda_stream", None)
-            if mgr_stream is not None and mgr_stream != torch.cuda.current_stream().cuda_stream:
-                continue
-            cache_k = (
-                id(manager),
-                tuple(block_offsets.shape) if block_offsets is not None else None,
-            )
-            is_plain = plain_cache.get(cache_k)
-            if is_plain is None:
-                is_plain = _plain_block_offsets_copy(manager, block_offsets)
-                plain_cache[cache_k] = is_plain
-            if not is_plain:
+            if not _plain_block_offsets_copy(manager, block_offsets):
                 continue
             key = manager.batch_block_table_key(self.request_ids)
             precomputed[i] = key
@@ -683,43 +670,10 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
         self.on_update_kv_lens()
 
 
-def _plain_block_offsets_copy(manager, block_offsets: Optional[torch.Tensor]) -> bool:
-    """Whether ``manager.copy_batch_block_offsets`` of a beam-1 generation batch into ``block_offsets`` is
-    ``KVCacheManagerV2``'s plain host-table copy (``copy_batch_block_offsets_to_device`` on the current
-    stream), which ``triton_qsa_copy_block_offsets`` reproduces: not overridden, no per-layer page tables,
-    no device expansion, not cross KV, contiguous int32 tables of one width, a width whole native 4-entry
-    packs cover (the native copy's last partial pack is not a plain copy)."""
-    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
-        CacheTypeCpp,
-        KVCacheManagerV2,
-    )
-
-    if type(manager).copy_batch_block_offsets is not KVCacheManagerV2.copy_batch_block_offsets:
-        return False
-    materializer = getattr(manager, "_page_table_materializer", None)
-    if (
-        getattr(manager, "_use_per_layer_page_tables", True)
-        or materializer is None
-        or materializer.uses_device_expansion
-        or manager.kv_cache_type == CacheTypeCpp.CROSS
-    ):
-        return False
-    host = manager.host_kv_cache_block_offsets
-    return (
-        block_offsets is not None
-        and block_offsets.dtype == torch.int32
-        and host.dtype == torch.int32
-        and block_offsets.dim() == 4
-        and host.dim() == 4
-        and block_offsets.is_contiguous()
-        and host.is_contiguous()
-        and block_offsets.shape[0] == host.shape[0]
-        and block_offsets.shape[2] == 2
-        and host.shape[2] == 2
-        and block_offsets.shape[3] == host.shape[3]
-        and host.shape[3] % 4 == 0
-        and manager._stream.cuda_stream == torch.cuda.current_stream().cuda_stream
-    )
+def _plain_block_offsets_copy(manager: object, block_offsets: Optional[torch.Tensor]) -> bool:
+    """Require an explicit capability from the manager that owns the destination."""
+    can_fuse = getattr(manager, "can_fuse_block_offsets_copy", None)
+    return can_fuse is not None and can_fuse(block_offsets)
 
 
 __all__ = ["QSAAttentionMetadata"]
