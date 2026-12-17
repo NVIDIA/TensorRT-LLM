@@ -28,7 +28,8 @@ from .mega_moe import MegaMoECuteDsl, MegaMoEDeepGemm
 from .moe_load_balancer import get_moe_load_balancer
 from .moe_resolution import (WIDEEP_DEPRECATION_MESSAGE, MoEImplClass,
                              derive_moe_layer_shapes, impl_class_for,
-                             infer_swiglu_gptoss_style, resolve_moe_cls,
+                             infer_swiglu_gptoss_style,
+                             moe_reduction_group_error, resolve_moe_cls,
                              resolve_moe_impl)
 from .routing import BaseMoeRoutingMethod
 
@@ -115,9 +116,13 @@ def create_moe_backend(
         "intermediate_size must be provided or model_config.pretrained_config "
         "must expose moe_intermediate_size / intermediate_size")
 
-    # Backstop for the direct-``moe_cls`` callers that bypass resolution: a
-    # backend that cannot run under a load balancer already declines in
-    # ``can_implement``.
+    # Direct callers can specify a backend without running the resolver.
+    mapping = model_config.mapping
+    group_error = moe_reduction_group_error(mapping.moe_tp_cluster_ep_size,
+                                            mapping.tp_size)
+    if group_error is not None:
+        raise ValueError(group_error)
+
     eplb_enabled = get_moe_load_balancer() is not None
     load_balancer_config = getattr(model_config, "moe_load_balancer", None)
     eplb_mode = (getattr(load_balancer_config, "mode", "standard")

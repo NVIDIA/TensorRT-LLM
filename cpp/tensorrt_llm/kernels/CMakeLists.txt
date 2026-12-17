@@ -38,6 +38,7 @@ add_subdirectory(csa2SparseContext)
 add_subdirectory(csa2SparseDecode)
 add_subdirectory(csa2Indexer)
 add_subdirectory(csa2Sm103Kernels)
+add_subdirectory(engramKernels)
 add_subdirectory(fusedSampling)
 
 add_library(tllm_kernel_kv_cache_copy STATIC kvCachePartialCopy.cu)

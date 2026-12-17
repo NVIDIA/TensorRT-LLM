@@ -1657,3 +1657,31 @@ def test_attention_dp_encoder_pass_graph(
     executor, world_size = parallel_moe_executor
     results = [executor.submit(_run_encoder_pass_graph) for _ in range(world_size)]
     assert all(result.result() is None for result in results)
+
+
+def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
+    import importlib
+
+    worker_mod = importlib.import_module("_torch.multi_gpu._ep2_engram_p2p_worker")
+    with torch.inference_mode():
+        return worker_mod.run_ep2_p2p_and_adp_v256_rank(_worker)
+
+
+@skip_pre_blackwell
+def test_ep2_engram_p2p_and_adp_v256() -> None:
+    """Verify EP=2 NVLink-5 P2P bitwise exactness vs NCCL, M476 deadlock freedom,
+    startup cross-rank consistency, NCCL fallback, and SM103 256-bit ADP exchange at cap=2048."""
+    external_world = tensorrt_llm.mpi_world_size()
+    if external_world > 1:
+        if external_world != 2:
+            pytest.skip(f"MPI launch has {external_world} ranks, test requires 2")
+        skip_reason = _run_ep2_p2p_and_adp_v256_rank()
+        if skip_reason is not None:
+            pytest.skip(skip_reason)
+        return
+    if torch.cuda.device_count() < 2:
+        pytest.skip("need 2 local GPUs or an external 2-rank MPI launch")
+    with MPIPoolExecutor(max_workers=2) as executor:
+        skip_reasons = [r for r in executor.map(_run_ep2_p2p_and_adp_v256_rank, range(2)) if r]
+        if skip_reasons:
+            pytest.skip(skip_reasons[0])
