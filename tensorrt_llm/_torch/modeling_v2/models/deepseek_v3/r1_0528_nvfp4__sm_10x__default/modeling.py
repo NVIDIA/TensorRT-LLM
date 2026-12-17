@@ -289,14 +289,13 @@ def _moe_alltoall(mapping: Mapping) -> bool:
         and mapping.moe_ep_size == mapping.world_size >= ALLTOALL_MIN_EP
     ):
         return False
-    if os.environ.get("TRTLLM_FORCE_COMM_METHOD", "").upper() == "ALLGATHER":
-        return False
-    local = _multi_node_nvlink()
+    forced_allgather = os.environ.get("TRTLLM_FORCE_COMM_METHOD", "").upper() == "ALLGATHER"
+    local = not forced_allgather and _multi_node_nvlink()
     every = _every_rank(mapping, local)
     if local and not every:
         logger.warning(
-            "modeling_v2: some ranks lack multi-node NVLink, so every rank gathers the routed "
-            "experts' tokens instead of exchanging them with an alltoall"
+            "modeling_v2: some ranks lack multi-node NVLink or forced ALLGATHER, so every rank "
+            "gathers the routed experts' tokens instead of exchanging them with an alltoall"
         )
     return every
 

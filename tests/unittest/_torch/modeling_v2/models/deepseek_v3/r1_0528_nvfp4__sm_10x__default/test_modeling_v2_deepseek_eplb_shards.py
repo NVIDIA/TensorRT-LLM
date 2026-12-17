@@ -725,13 +725,23 @@ def test_the_ranks_agree_on_the_alltoall(ep, mine, others, want, monkeypatch):
 
 
 def test_a_forced_allgather_gathers_on_every_rank(monkeypatch):
-    """TRTLLM_FORCE_COMM_METHOD=ALLGATHER gathers at dep16 on every rank, without probing."""
+    """TRTLLM_FORCE_COMM_METHOD=ALLGATHER votes False in the collective without probing
+    NVLink, so peers that did not set the variable still agree to gather instead of hanging."""
+    gathered: list = []
+
+    def allgather(ok):
+        gathered.append(ok)
+        return [ok, *([True] * 15)]
+
     monkeypatch.setenv("TRTLLM_FORCE_COMM_METHOD", "allgather")
-    monkeypatch.setattr(M, "_multi_node_nvlink", lambda: True)
+    monkeypatch.setattr(M, "_multi_node_nvlink", lambda: pytest.fail("should not probe NVLink"))
     monkeypatch.setattr(
-        communicator.Distributed, "get", staticmethod(lambda m: pytest.fail("no agreement needed"))
+        communicator.Distributed,
+        "get",
+        staticmethod(lambda m: SimpleNamespace(allgather=allgather)),
     )
     mapping = SimpleNamespace(
         enable_attention_dp=True, moe_tp_size=1, moe_ep_size=16, world_size=16
     )
     assert M._moe_alltoall(mapping) is False
+    assert gathered == [False]

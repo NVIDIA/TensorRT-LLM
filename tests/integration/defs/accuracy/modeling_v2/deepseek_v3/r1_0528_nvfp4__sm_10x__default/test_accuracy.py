@@ -26,6 +26,7 @@ than only on the one running the test body. The switch is an LLM API argument,
 so it reaches the ranks the way the rest of the arguments do.
 """
 
+import platform
 import random
 
 import pytest
@@ -77,6 +78,14 @@ def _layout(layout_id, world_size, moe_tp_size, moe_ep_size, attention_dp):
         if world_size <= 4
         else pytest.mark.skip_less_mpi_world_size(world_size)
     )
+    marks = [need]
+    if world_size >= 16:
+        marks.append(
+            pytest.mark.skipif(
+                platform.machine() == "x86_64",
+                reason="wide-EP layouts require multi-node NVLink (aarch64 GB200/GB300 trays)",
+            )
+        )
     return pytest.param(
         dict(
             tensor_parallel_size=world_size,
@@ -85,7 +94,7 @@ def _layout(layout_id, world_size, moe_tp_size, moe_ep_size, attention_dp):
             enable_attention_dp=attention_dp,
         ),
         id=layout_id,
-        marks=need,
+        marks=marks,
     )
 
 
