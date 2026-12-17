@@ -33,7 +33,7 @@ from tensorrt_llm._torch.modules.dwdp.setup import (
     fixup_moe_backends,
 )
 from tensorrt_llm._torch.modules.dwdp.specs import ExpertPartition
-from tensorrt_llm._torch.moe.fused_moe.cutedsl import TrtllmCutedslFusedFc12Nvfp4Impl
+from tensorrt_llm._torch.moe.fused_moe.cutedsl.kernel_inputs import build_local_nvfp4_weight_view
 from tensorrt_llm._torch.moe.fused_moe.quantization import NVFP4CuteDslFusedMoEMethod
 
 pytestmark = pytest.mark.cpu_only
@@ -487,42 +487,28 @@ class TestFixupConfigurableMoE(unittest.TestCase):
             block = torch.zeros(end - start, 1)
             params = dict(fc31_alpha=alpha, fc2_alpha=alpha + 0.5, w3_w1_weight_scale=block)
             params.update(w2_weight_scale=block.clone(), fc31_input_scale=torch.tensor(1.0))
-            params.update(fc2_input_scale=torch.tensor(1.0))
-            # Bypass the GPU constructor to run this leaf's ordinary binding on CPU weights.
-            backend = TrtllmCutedslFusedFc12Nvfp4Impl.__new__(TrtllmCutedslFusedFc12Nvfp4Impl)
-            nn.Module.__init__(backend)
-            backend.num_experts = partition.num_experts
-            backend.slot_start = start
-            backend.expert_size_per_partition = end - start
-            params.update(w3_w1_weight=block.clone(), w2_weight=block.clone())
-            for name, tensor in params.items():
-                backend.register_parameter(name, nn.Parameter(tensor, requires_grad=False))
+            params.update(fc2_input_scale=torch.tensor(1.0), w2_weight=block.clone())
+            backend = _Experts(partition.num_experts, end - start, params)
             NVFP4CuteDslFusedMoEMethod().setup_quant_scales(backend)
             models.append(_make_model(_ConfigurableMoE(backend), bias.clone()))
 
-        local_view = models[1].layers[LAYER].mlp.experts.backend._build_local_weight_view()
-        self.assertEqual((local_view.slot_start, local_view.expert_size_per_partition), (4, 3))
+        local_scales = models[1].layers[LAYER].mlp.experts.backend.quant_scales
         _, model = _exchange_and_fixup(models, 1, partition)
 
         wrapper = model.layers[LAYER].mlp.experts
         self.assertEqual(wrapper.expert_size_per_partition, 7)
-        self.assertEqual(wrapper.backend.expert_size_per_partition, 7)
-        # wait_and_bind replaces the underlying storage of the four transported Parameters.
-        transported = {
-            "w3_w1_weight": "w3_w1_weight",
-            "fc1_weight_scale": "w3_w1_weight_scale",
-            "w2_weight": "w2_weight",
-            "fc2_weight_scale": "w2_weight_scale",
-        }
-        full_weights = {name: torch.zeros(7, 1) for name in transported.values()}
-        for name, full in full_weights.items():
-            getattr(wrapper.backend, name).data = full
-        view = wrapper.backend._build_local_weight_view()
-        for field, name in transported.items():
-            self.assertEqual(getattr(view, field).data_ptr(), full_weights[name].data_ptr())
+        # wait_and_bind swaps storage without replacing the transported Parameters.
+        for name in ("w3_w1_weight", "w3_w1_weight_scale", "w2_weight", "w2_weight_scale"):
+            parameter = getattr(wrapper.backend, name)
+            parameter.data = parameter.new_empty((7, *parameter.shape[1:]))
+        view = build_local_nvfp4_weight_view(wrapper.backend)
         self.assertEqual((view.slot_start, view.expert_size_per_partition), (0, 7))
-        self.assertIsNot(view.fc1_global_scale, local_view.fc1_global_scale)
-        self.assertIsNot(view.fc2_global_scale, local_view.fc2_global_scale)
+        self.assertIs(view.w3_w1_weight, wrapper.backend.w3_w1_weight)
+        self.assertIs(view.fc1_weight_scale, wrapper.backend.w3_w1_weight_scale)
+        self.assertIs(view.w2_weight, wrapper.backend.w2_weight)
+        self.assertIs(view.fc2_weight_scale, wrapper.backend.w2_weight_scale)
+        self.assertIsNot(view.fc1_global_scale, local_scales.fc1_global)
+        self.assertIsNot(view.fc2_global_scale, local_scales.fc2_global)
         self.assertIs(view.fc1_global_scale, wrapper.backend.fc31_alpha)
         self.assertIs(view.fc2_global_scale, wrapper.backend.fc2_alpha)
         torch.testing.assert_close(view.fc1_global_scale, torch.arange(7.0))

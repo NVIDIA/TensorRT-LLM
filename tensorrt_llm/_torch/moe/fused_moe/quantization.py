@@ -494,6 +494,8 @@ class FusedMoEMethodBase(ABC):
                     f"Partial loading is not supported for {type(self).__name__}"
                 )
         self._check_checkpoint_weights(module, weights, allow_partial_loading)
+        if allow_partial_loading:
+            self._prepare_partial_load(module)
 
         additional_kargs = {}
         if "allow_partial_loading" in inspect.getfullargspec(
@@ -579,6 +581,9 @@ class FusedMoEMethodBase(ABC):
             # Partial-loading callers (e.g. RLHF reload) instead rely on
             # ``transform_weights`` to finalize once the loading sequence ends.
             self._finalize_shared_weights(module)
+
+    def _prepare_partial_load(self, module: torch.nn.Module) -> None:
+        """Restore the writable layout after validation and before a bucket writes any slots."""
 
     def _prepare_shared_weights_for_finalization(self, module: torch.nn.Module):
         """Hook for subclasses to transform shared weight tensors before
@@ -800,26 +805,34 @@ class BF16CuteDslFusedMoEMethod(UnquantizedFusedMoEMethod):
     def load_expert_w3_w1_weight(
         self,
         module: torch.nn.Module,
-        w1_weight: torch.Tensor,
-        w3_weight: torch.Tensor,
+        w1_weight: Optional[torch.Tensor],
+        w3_weight: Optional[torch.Tensor],
         dst_w3_w1_weight: torch.Tensor,
         allow_partial_loading: bool = False,
     ) -> None:
-        super().load_expert_w3_w1_weight(
-            module,
-            w1_weight,
-            w3_weight,
-            dst_w3_w1_weight,
-            allow_partial_loading,
-        )
-        # Interleave gate/up weights for GEMM + SwiGLU fusion.
-        # Per-expert weight layout after super(): [w3(up), w1(gate)] along dim=0.
-        # interleave produces [up_0:32, gate_0:32, up_32:64, gate_32:64, ...].
-        w3_w1 = dst_w3_w1_weight.cuda()
-        w3_w1_interleaved = interleave_linear_and_gate(w3_w1,
-                                                       group_size=32,
-                                                       dim=0)
-        dst_w3_w1_weight.copy_(w3_w1_interleaved)
+        if not allow_partial_loading:
+            assert w1_weight is not None and w3_weight is not None
+        if w1_weight is None and w3_weight is None:
+            return
+        # Each group stores 32 up rows followed by 32 gate rows. A refit
+        # can supply either projection without the other.
+        groups = dst_w3_w1_weight.unflatten(0, (-1, 2, 32))
+        for half, weight in enumerate((w3_weight, w1_weight)):
+            if weight is None:
+                continue
+            shard = load_weight_shard(weight,
+                                      module.tp_size,
+                                      module.tp_rank,
+                                      TensorParallelMode.COLUMN,
+                                      device=dst_w3_w1_weight.device)
+            shard = shard.contiguous().view(dst_w3_w1_weight.dtype)
+            if shard.shape != (dst_w3_w1_weight.shape[0] // 2,
+                               *dst_w3_w1_weight.shape[1:]):
+                raise ValueError(
+                    f"Invalid FC1 shard {tuple(shard.shape)} for interleaved "
+                    f"slot {tuple(dst_w3_w1_weight.shape)}")
+            groups[:, half].copy_(shard.unflatten(0, (-1, 32)),
+                                  non_blocking=True)
 
 
 class BF16TRTLLMGenFusedMoEMethod(UnquantizedFusedMoEMethod):
@@ -3552,12 +3565,12 @@ class NVFP4CutlassFusedMoEMethod(NVFP4FusedMoEMethod):
     NVFP4_COL_ALIGNMENT = 4
 
     def prepare_streaming_expert_load(self, module: torch.nn.Module) -> None:
-        # This backend defers the cat + pad + interleave of w3_w1 to
-        # process_weights_after_loading, so it stages both halves per expert in
-        # two more dicts that a streaming loader writes from several threads.
+        # Streaming workers stage FC1 halves and record the FC2 scale
+        # destinations that need interleaving.
         super().prepare_streaming_expert_load(module)
         module.tmp_cutlass_w3_w1_weights = {}
         module.tmp_cutlass_w3_w1_weight_scales = {}
+        module.tmp_cutlass_w2_weight_scales = {}
 
     def get_weights_shapes(self, module: torch.nn.Module, weight_vec_size: int,
                            block_scales_vec_size: int):
@@ -3694,8 +3707,13 @@ class NVFP4CutlassFusedMoEMethod(NVFP4FusedMoEMethod):
         cast_w2_weight_scale = w2_weight_scale.view(dst_w2_weight_scale.dtype)
         cast_w2_weight_scale = self._maybe_padding_shape(
             cast_w2_weight_scale, dst_w2_weight_scale)
-        # Keep weights in device buffer. Interleave done in process_weights_after_loading().
         dst_w2_weight_scale.copy_(cast_w2_weight_scale)
+        # Only these slots contain linear scales. Keep host mirrors and
+        # resident slots distinct, even when they have the same expert ID.
+        if not hasattr(module, 'tmp_cutlass_w2_weight_scales'):
+            module.tmp_cutlass_w2_weight_scales = {}
+        module.tmp_cutlass_w2_weight_scales[
+            dst_w2_weight_scale.data_ptr()] = dst_w2_weight_scale
 
     def _interleave_w2_weight_scale(self, dst_w2_weight_scale: torch.Tensor):
         """Apply block_scale_interleave to w2 weight scale buffer."""
@@ -3703,7 +3721,8 @@ class NVFP4CutlassFusedMoEMethod(NVFP4FusedMoEMethod):
         dst_w2_weight_scale_interleaved = torch.ops.trtllm.block_scale_interleave(
             dst_w2_weight_scale.view(float4_sf_dtype)).view(
                 self.block_scales_dtype).reshape(orig_shape)
-        torch.cuda.synchronize()
+        if dst_w2_weight_scale.is_cuda:
+            torch.cuda.synchronize()
         dst_w2_weight_scale.copy_(dst_w2_weight_scale_interleaved)
 
     def load_expert_w3_w1_weight(self,
@@ -3853,18 +3872,10 @@ class NVFP4CutlassFusedMoEMethod(NVFP4FusedMoEMethod):
                 self._resolve_staged_w3_w1_weight_scale(entry)
             delattr(module, 'tmp_cutlass_w3_w1_weight_scales')
 
-        # Finalize w2 weight scales: interleave (regular experts)
-        num_experts = module.w2_weight_scale.data.shape[0]
-        for expert_idx in range(num_experts):
-            self._interleave_w2_weight_scale(
-                module.w2_weight_scale.data[expert_idx])
-
-        # Finalize w2 weight scales: interleave (shared experts for online EPLB)
-        if hasattr(module, 'local_shared_w2_scale_tensors'):
-            num_shared = module.local_shared_w2_scale_tensors.shape[0]
-            for expert_idx in range(num_shared):
-                self._interleave_w2_weight_scale(
-                    module.local_shared_w2_scale_tensors[expert_idx])
+        if hasattr(module, 'tmp_cutlass_w2_weight_scales'):
+            for dst in module.tmp_cutlass_w2_weight_scales.values():
+                self._interleave_w2_weight_scale(dst)
+            delattr(module, 'tmp_cutlass_w2_weight_scales')
 
         super().process_weights_after_loading(module)
 
@@ -4063,24 +4074,50 @@ class W4A16NVFP4CutlassFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
 
 class NVFP4CuteDslFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
 
-    def load_expert_w3_w1_weight(self,
-                                 module: torch.nn.Module,
-                                 w1_weight: torch.Tensor,
-                                 w3_weight: torch.Tensor,
-                                 dst_w3_w1_weight: torch.Tensor,
-                                 allow_partial_loading: bool = False,
-                                 expert_idx: int = -1):
-        if not allow_partial_loading:
-            assert w1_weight is not None and w3_weight is not None
-        if w1_weight is None and w3_weight is None:
-            return
-        super().load_expert_w3_w1_weight(module,
-                                         w1_weight,
-                                         w3_weight,
-                                         dst_w3_w1_weight,
-                                         allow_partial_loading,
-                                         expert_idx=expert_idx)
-        # CuteDsl interleave deferred to process_weights_after_loading().
+    def _prepare_partial_load(self, module: torch.nn.Module) -> None:
+        if self.checkpoint_has_global_scales:
+            module.tmp_refit_scales = getattr(module, '_cutedsl_refit_scales',
+                                              None)
+
+    @staticmethod
+    def _merge_refit_scales(
+        module: torch.nn.Module,
+    ) -> Dict[Tuple[str, str], Tuple[Tuple[int, ...], torch.Tensor]]:
+        """Keep the inputs to the layer max and gate/up reconciliation.
+
+        Input scales use global expert IDs, weight scales use local slots.
+        Stack each column into owned storage so a refit cannot keep a
+        checkpoint shard or an IPC allocation alive.
+        """
+        previous = getattr(module, 'tmp_refit_scales', None)
+        inputs = module.tmp_raw_input_scales
+        weights = module.tmp_weight_scale_2
+        if previous and not weights and not any(inputs.values()):
+            return previous
+
+        merged = {}
+        for kind, staged in (('input', inputs), ('weight', weights)):
+            # Gate and up must be on the same device even if a GPU refit
+            # replaces only one half of a CPU checkpoint.
+            device = next((s.device for entry in staged.values()
+                           for s in entry.values()), None)
+            for proj in ('w1', 'w3', 'w2'):
+                key = (kind, proj)
+                current = {
+                    idx: entry[proj].detach().reshape([])
+                    for idx, entry in staged.items() if proj in entry
+                }
+                if previous and key in previous:
+                    ids, values = previous[key]
+                    if not all(idx in current for idx in ids):
+                        for idx, value in zip(ids, values.to(device).unbind()):
+                            if idx not in current:
+                                staged.setdefault(idx, {})[proj] = value
+                                current[idx] = value
+                if current:
+                    merged[key] = (tuple(current),
+                                   torch.stack(tuple(current.values())))
+        return merged
 
     @staticmethod
     def _interleave_fc1_rows(x: torch.Tensor) -> torch.Tensor:
@@ -4102,25 +4139,36 @@ class NVFP4CuteDslFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
         dst_w3_w1_weight.copy_(
             w3_w1_weight_interleaved.view(dst_w3_w1_weight.dtype))
 
-    def load_expert_w3_w1_weight_scale_nvfp4(
-            self,
-            module: torch.nn.Module,
-            w1_weight_scale: torch.Tensor,
-            w3_weight_scale: torch.Tensor,
-            dst_w3_w1_weight_scale: torch.Tensor,
-            expert_idx: int = -1):
-        super().load_expert_w3_w1_weight_scale_nvfp4(module,
-                                                     w1_weight_scale,
-                                                     w3_weight_scale,
-                                                     dst_w3_w1_weight_scale,
-                                                     expert_idx=expert_idx)
-        from ...locality_domain_utils import get_current_locality_domain
-        is_locality_domain_weights = get_current_locality_domain() is not None
-        locality_domain_factor = 2 if is_locality_domain_weights else 1
-        # Interleave FC1 scales for GEMM1 + SwiGLU fusion.
-        module.intermediate_size_per_partition * 2 // locality_domain_factor
+    def _pack_staged_fc1(
+        self,
+        module: torch.nn.Module,
+        entry: Dict[str, torch.Tensor],
+        *,
+        scale: bool,
+    ) -> None:
+        """Pack one resident slot. Only a one-projection refit reads old rows."""
+        dst = entry['dst']
+        rows = dst.size(0)
+        if 'w1' not in entry or 'w3' not in entry:
+            missing = 'w1' if 'w1' not in entry else 'w3'
+            old = dst
+            if scale:
+                old = unswizzle_sf(dst.view(torch.uint8), rows,
+                                   module.hidden_size,
+                                   module.scaling_vector_size).view(dst.dtype)
+            incoming = 'w3' if missing == 'w1' else 'w1'
+            entry[incoming] = entry[incoming].to(dst.device)
+            entry[missing] = cutedsl_weights.nvfp4_fc1_projection(
+                old, sm=get_sm_version(), gate=missing == 'w1')
 
-        # CuteDsl interleave deferred to process_weights_after_loading().
+        raw = self._maybe_padding_shape(torch.cat((entry['w3'], entry['w1'])),
+                                        dst)
+        packed = self._interleave_fc1_rows(raw)
+        if scale:
+            packed = swizzle_sf(
+                packed.view(torch.uint8), rows, module.hidden_size,
+                module.scaling_vector_size).view(dst.dtype).view_as(dst)
+        dst.copy_(packed, non_blocking=True)
 
     def _interleave_w3_w1_weight_scale_cute_dsl(
             self, module: torch.nn.Module,
@@ -4144,10 +4192,7 @@ class NVFP4CuteDslFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
     def _prepare_shared_weights_for_finalization(
             self, module: torch.nn.Module) -> None:
         # The base hook registers the shared (host) w3_w1 weights with the load
-        # balancer for online EPLB migration. Apply the same gate/up interleave
-        # that process_weights_after_loading() applies to the on-device weights,
-        # so experts migrated into a slot land in the layout the fused CuteDsl
-        # kernel expects (otherwise migrated slots are silently corrupted).
+        # balancer for online EPLB migration. Match the resident FC1 layout.
         super()._prepare_shared_weights_for_finalization(module)
         if not module.is_gated_activation:
             return
@@ -4171,23 +4216,33 @@ class NVFP4CuteDslFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
             self._interleave_w3_w1_weight_scale_cute_dsl(
                 module, shared[expert_idx])
 
-    def process_weights_after_loading(self, module: torch.nn.Module):
-        # First let Cutlass parent do cat + pad + block_scale_interleave
-        super().process_weights_after_loading(module)
-
-        # Only interleave for gated activations (SwiGLU) where the fused
-        # gather+GEMM+SwiGLU kernel expects interleaved gate/up weights.
-        # For non-gated, the parent's block_scale_interleave format is already
-        # the swizzled layout expected by the CuTe DSL grouped GEMM kernels.
+    def finalize_streamed_expert(self, module: torch.nn.Module,
+                                 local_slot_id: int) -> None:
         if not module.is_gated_activation:
-            return
+            return super().finalize_streamed_expert(module, local_slot_id)
+        self._finalize_staged_w3_w1_expert(
+            module, local_slot_id,
+            lambda entry: self._pack_staged_fc1(module, entry, scale=False),
+            lambda entry: self._pack_staged_fc1(module, entry, scale=True))
 
-        # Then apply CuteDsl-specific interleave_linear_and_gate on the finalized buffers
-        num_experts = module.w3_w1_weight.data.shape[0]
-        for expert_idx in range(num_experts):
-            self._interleave_w3_w1_weight(module.w3_w1_weight.data[expert_idx])
-            self._interleave_w3_w1_weight_scale_cute_dsl(
-                module, module.w3_w1_weight_scale.data[expert_idx])
+    def process_weights_after_loading(self, module: torch.nn.Module):
+        scales = None
+        if (self.checkpoint_has_global_scales
+                and hasattr(module, 'tmp_raw_input_scales')
+                and not self.need_load_shared_weights(module)):
+            scales = self._merge_refit_scales(module)
+        # Drain only resident entries. The parent handles non-gated experts
+        # and host mirrors, which have separate EPLB finalization hooks.
+        if module.is_gated_activation and (
+                getattr(module, 'tmp_cutlass_w3_w1_weights', None)
+                or getattr(module, 'tmp_cutlass_w3_w1_weight_scales', None)):
+            for slot in range(module.expert_size_per_partition):
+                self.finalize_streamed_expert(module, slot)
+        super().process_weights_after_loading(module)
+        if scales is not None:
+            module._cutedsl_refit_scales = scales
+        if hasattr(module, 'tmp_refit_scales'):
+            delattr(module, 'tmp_refit_scales')
 
 
 class NVFP4PlusCuteDslFusedMoEMethod(NVFP4CuteDslFusedMoEMethod):

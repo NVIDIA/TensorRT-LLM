@@ -86,6 +86,16 @@ def pack_dense_gemm_fc2_weight(weight: torch.Tensor) -> torch.Tensor:
     return weight.transpose(0, 1).contiguous().reshape_as(weight)
 
 
+def unpack_dense_gemm_fc2_(weight: torch.Tensor, scales: torch.Tensor) -> None:
+    """Restore expert-major rows and swizzled scale tiles before a sparse refit."""
+    experts, hidden, _ = weight.shape
+    # Each expert spans whole 4-column scale tiles. Within a 128-row tile,
+    # all its swizzled bytes stay together when the experts concatenate on K.
+    for tensor, rows in ((weight, hidden), (scales, hidden // 128)):
+        expert_major = tensor.view(rows, experts, -1).transpose(0, 1)
+        tensor.copy_(expert_major.contiguous().view_as(tensor))
+
+
 def pack_dense_gemm_fc2_scales(
     weight_scale: torch.Tensor,
     num_experts: int,

@@ -514,6 +514,30 @@ def require_layer_quant_format(impl: "MoEImplBase", expected: str) -> None:
         )
 
 
+def check_intermediate_shard_alignment(
+    cls: type, p: MoEProblem, d: MoEDeployment, *, weight_alignment: int
+) -> MoEEligibility | None:
+    """Check the width each MoE TP rank receives. Unknown widths defer the check."""
+    if p.intermediate_size is None:
+        return None
+    tp_size = max(d.tp_size, 1)
+    shard, remainder = divmod(p.intermediate_size, tp_size)
+    if remainder:
+        return MoEEligibility.no(
+            MoERejectReason.SHAPE_UNALIGNED,
+            f"{cls.__name__} requires intermediate_size ({p.intermediate_size}) "
+            f"divisible by moe_tp_size ({tp_size})",
+        )
+    if shard <= 0 or shard % weight_alignment:
+        return MoEEligibility.no(
+            MoERejectReason.SHAPE_UNALIGNED,
+            f"{cls.__name__} requires intermediate_size_per_partition ({shard}) "
+            f"to be a positive multiple of {weight_alignment} "
+            f"(intermediate_size={p.intermediate_size}, moe_tp_size={tp_size})",
+        )
+    return None
+
+
 def nvfp4_fc1_row_alignment_rejection(
     p: "MoEProblem", d: "MoEDeployment"
 ) -> Optional[MoEEligibility]:
@@ -540,9 +564,13 @@ def nvfp4_fc1_row_alignment_rejection(
     if not is_gated_activation(p.activation_type):
         return None
     tp_size = max(d.tp_size, 1)
-    if p.intermediate_size % tp_size != 0:
-        # Uneven shards are a different concern; do not answer for them.
-        return None
+    # The loader slices each half with ceil division but sizes every slot with floor division.
+    if p.intermediate_size <= 0 or p.intermediate_size % tp_size:
+        return MoEEligibility.no(
+            MoERejectReason.SHAPE_UNALIGNED,
+            f"{p.quant} gated FC1 requires a positive intermediate_size "
+            f"({p.intermediate_size}) divisible by moe_tp_size ({tp_size})",
+        )
     row_alignment = 256 if p.identity_quant == "nvfp4_plus" else 128
     fc1_rows_full = p.intermediate_size * 2
     fc1_rows = fc1_rows_full // tp_size

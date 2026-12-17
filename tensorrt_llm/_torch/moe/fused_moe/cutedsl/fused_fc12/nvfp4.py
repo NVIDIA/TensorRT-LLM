@@ -54,6 +54,7 @@ from ...impl_contract import (
     MoERunContext,
     MoESortTables,
     MoEStaticCapability,
+    check_intermediate_shard_alignment,
     require_comm_plan,
 )
 from ...impl_environment import MoEDep
@@ -74,6 +75,7 @@ from ..kernel_inputs import (
 # split); the model's per-forward ``reserve_sms_for_concurrent_kernels``
 # request, bounded by this ceiling, is applied at every launch.
 _SM_RESERVE_CEILING = 16
+_MMA_TILE_K = 256
 
 
 @register_moe_impl
@@ -170,7 +172,15 @@ class TrtllmCutedslFusedFc12Nvfp4Impl(MoEImplBase):
                 "CuteDslFc12FusedMoE (SM107 NVFP4) requires CuTe DSL Rubin support",
             )
 
-        return MoEEligibility.ok()
+        # Both GEMMs need whole K tiles. The V1 loader cannot pad each gate/up half separately.
+        if p.hidden_size is not None and (p.hidden_size <= 0 or p.hidden_size % _MMA_TILE_K):
+            return _reject(
+                MoERejectReason.SHAPE_UNALIGNED,
+                f"CuteDslFc12FusedMoE requires hidden_size ({p.hidden_size}) "
+                f"to be a positive multiple of {_MMA_TILE_K}",
+            )
+        rejection = check_intermediate_shard_alignment(cls, p, d, weight_alignment=_MMA_TILE_K)
+        return rejection if rejection is not None else MoEEligibility.ok()
 
     # ------------------------------------------------------------------
     # Construction and weights.

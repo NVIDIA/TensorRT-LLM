@@ -1,9 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import inspect
-import os
-
 import torch
 
 from tensorrt_llm.models.modeling_utils import QuantAlgo
@@ -15,19 +12,24 @@ from ...core.cutedsl.experts.dense_gemm.nvfp4 import (
     dense_gemm_nvfp4_experts,
     pack_dense_gemm_fc2_scales,
     pack_dense_gemm_fc2_weight,
+    unpack_dense_gemm_fc2_,
 )
 from ..activation import DEFAULT_MOE_ACTIVATION, MoEActivation, MoEActivationSupport
 from ..impl_base import MoEImplBase, apply_moe_impl_construction_state
 from ..impl_contract import (
     MoEDeployment,
     MoEEligibility,
+    MoEEnvironment,
     MoEInputRequirement,
     MoEProblem,
     MoERejectReason,
     MoERunContext,
     MoEStaticCapability,
+    check_intermediate_shard_alignment,
+    nvfp4_fc1_row_alignment_rejection,
     require_comm_plan,
 )
+from ..impl_environment import MoEEnvFlag, collect_moe_environment
 from ..impl_identity import MoEImplDescriptor, MoEImplId, register_moe_impl
 from ..interface import MoESchedulerKind, MoEWeightLoadingMode, _reject
 from ..quantization import NVFP4CuteDslFusedMoEMethod
@@ -38,6 +40,35 @@ from .kernel_inputs import quantize_input_nvfp4
 # MMA tile size the FC2 DenseGEMM kernel tiles the K dimension with. Module
 # level so that the selection gate and its rejection message read one number.
 _FC2_MMA_TILE_K = 256
+
+
+def _use_fused_fc2_alpha(env: MoEEnvironment) -> bool:
+    return env.env_flag(MoEEnvFlag.FUSED_FC2_ALPHA) == "1"
+
+
+class _DenseGemmNvfp4Method(NVFP4CuteDslFusedMoEMethod):
+    """Dense FC2 spans all experts, but the checkpoint loader writes individual slots."""
+
+    def _prepare_partial_load(self, module: torch.nn.Module) -> None:
+        super()._prepare_partial_load(module)
+        # NVFP4 keeps the staged input scales from the first bucket until finalize.
+        if not hasattr(module, "tmp_raw_input_scales"):
+            unpack_dense_gemm_fc2_(module.w2_weight, module.w2_weight_scale)
+
+    def process_weights_after_loading(self, module: torch.nn.Module) -> None:
+        if not hasattr(module, "tmp_raw_input_scales"):
+            return
+        super().process_weights_after_loading(module)
+        module.w2_weight.copy_(pack_dense_gemm_fc2_weight(module.w2_weight), non_blocking=True)
+        packed = pack_dense_gemm_fc2_scales(
+            module.w2_weight_scale,
+            module.expert_size_per_partition,
+            module.hidden_size,
+            module.intermediate_size_per_partition,
+            module.scaling_vector_size,
+        )
+        module.w2_weight_scale.copy_(packed, non_blocking=True)
+        module.fc2_alpha_max.copy_(module.fc2_alpha.max().reshape(1), non_blocking=True)
 
 
 @register_moe_impl
@@ -131,17 +162,22 @@ class TrtllmCutedslDenseGemmNvfp4Impl(MoEImplBase):
                 f"ep_size={d.ep_size})",
             )
 
-        # The FC2 kernel tiles K by an MMA tile of 256 and splits alpha_scale
-        # at expert boundaries, so a weight_per_expert that is not tile-aligned
-        # silently applies the wrong scale rather than failing.
-        if p.intermediate_size is not None and p.intermediate_size % _FC2_MMA_TILE_K != 0:
-            return _reject(
-                MoERejectReason.SHAPE_UNALIGNED,
-                f"DenseGEMMFusedMoE requires intermediate_size divisible by "
-                f"{_FC2_MMA_TILE_K} (FC2 MMA tile-K); got {p.intermediate_size}",
+        if _use_fused_fc2_alpha(d.env):
+            # Scalar-alpha FC2 spans all experts. Keep its full-width restriction,
+            # but only the gated FC1 layout constrains each rank's expert width.
+            if p.intermediate_size is not None and p.intermediate_size % _FC2_MMA_TILE_K:
+                return _reject(
+                    MoERejectReason.SHAPE_UNALIGNED,
+                    f"DenseGEMMFusedMoE requires intermediate_size divisible by "
+                    f"{_FC2_MMA_TILE_K}; got {p.intermediate_size}",
+                )
+            rejection = nvfp4_fc1_row_alignment_rejection(p, d)
+        else:
+            # FC2 changes alpha at each expert boundary in the local K dimension.
+            rejection = check_intermediate_shard_alignment(
+                cls, p, d, weight_alignment=_FC2_MMA_TILE_K
             )
-
-        return MoEEligibility.ok()
+        return rejection if rejection is not None else MoEEligibility.ok()
 
     def __init__(
         self,
@@ -192,12 +228,8 @@ class TrtllmCutedslDenseGemmNvfp4Impl(MoEImplBase):
             init_load_balancer=init_load_balancer,
         )
 
-        # Environment variable to control fc2_alpha fusion into FC1's alpha_post.
-        # Default: disabled (0). Set to "1" to enable fusion (known accuracy issue under TP).
-        self.use_fused_fc2_alpha = os.environ.get("TRTLLM_MOE_FUSED_FC2_ALPHA", "0") == "1"
+        self.use_fused_fc2_alpha = _use_fused_fc2_alpha(collect_moe_environment())
 
-        # Pre-register fc2_alpha_max buffer for fused fc2_alpha optimization.
-        # Populated in load_weights() with max(fc2_alpha).
         self.register_buffer("fc2_alpha_max", torch.zeros(1, dtype=torch.float32))
 
         # Initialize auxiliary stream and events for gen_fc2_alpha_fused overlap with fc1
@@ -223,7 +255,7 @@ class TrtllmCutedslDenseGemmNvfp4Impl(MoEImplBase):
             exclude_kv_cache=True
         ):
             if self.quant_config.layer_quant_mode.has_nvfp4():
-                return NVFP4CuteDslFusedMoEMethod()
+                return _DenseGemmNvfp4Method()
             raise ValueError(
                 f"{self.__class__.__name__} only supports NVFP4 quantization, "
                 f"got {self.quant_config.quant_mode}."
@@ -232,44 +264,6 @@ class TrtllmCutedslDenseGemmNvfp4Impl(MoEImplBase):
             f"{self.__class__.__name__} requires quantization (NVFP4), "
             f"but no quantization config was provided."
         )
-
-    def load_weights(self, weights: list[dict], allow_partial_loading: bool = False) -> None:
-        assert self._weights_created
-        assert len(weights) == 1
-        weights = weights[0]
-
-        kargs = {}
-        if "allow_partial_loading" in inspect.getfullargspec(self.quant_method.load_weights).args:
-            kargs["allow_partial_loading"] = allow_partial_loading
-        self.quant_method.load_weights(self, weights, self.weight_loading_mode, **kargs)
-
-        # Transpose w2_weight layout: (E, H, ...) -> (H, E, ...) for dense GEMM.
-        # NOTE: .contiguous() on the transposed view allocates a full-size temporary,
-        # temporarily doubling peak memory.  An in-place multi-dim transpose is not
-        # feasible without complex cycle-following, and this runs only once during
-        # weight loading, so the trade-off is acceptable.
-        self.w2_weight.copy_(pack_dense_gemm_fc2_weight(self.w2_weight), non_blocking=True)
-        if self.has_any_quant:
-            if self.has_nvfp4:
-                self._transform_w2_weight_scale_for_min_latency()
-                # Compute fc2_alpha_max for fused fc2_alpha optimization
-                self.fc2_alpha_max.copy_(torch.max(self.fc2_alpha).reshape(1), non_blocking=True)
-            else:
-                raise ValueError(
-                    f"{self.__class__.__name__} only supports nvfp4 quantization, "
-                    f"got {self.quant_config.quant_mode}."
-                )
-
-    def _transform_w2_weight_scale_for_min_latency(self) -> None:
-        """Transform w2_weight_scale for minimum latency path optimization."""
-        packed = pack_dense_gemm_fc2_scales(
-            self.w2_weight_scale,
-            self.expert_size_per_partition,
-            self.hidden_size,
-            self.intermediate_size_per_partition,
-            self.scaling_vector_size,
-        )
-        self.w2_weight_scale.copy_(packed, non_blocking=True)
 
     quantize_input = quantize_input_nvfp4
 

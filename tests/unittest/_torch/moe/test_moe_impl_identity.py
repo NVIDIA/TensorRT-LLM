@@ -3425,6 +3425,78 @@ def test_densegemm_literal_selects_the_nvfp4_leaf_on_blackwell() -> None:
     assert not report.degraded
 
 
+@pytest.mark.parametrize(
+    "backend,sm,leaf,tp_size",
+    [
+        ("DENSEGEMM", 103, TrtllmCutedslDenseGemmNvfp4Impl, 2),
+        ("CUTEDSL_FC12", 107, TrtllmCutedslFusedFc12Nvfp4Impl, 4),
+    ],
+)
+def test_nvfp4_fc2_requires_whole_k_tiles_per_rank(
+    backend: str, sm: int, leaf: type[MoEImplBase], tp_size: int
+) -> None:
+    # 768 fits the kernel on one rank. The 384- and 192-wide shards fit
+    # CUTLASS's gated FC1 layout but not the requested kernel's FC2 K tile.
+    config = ModelConfig(moe_backend=backend)
+    problem = dataclasses.replace(_fc12_problem(), hidden_size=2048, intermediate_size=768)
+    single = _single_rank_deployment(_cutedsl_environment(sm))
+    sharded = dataclasses.replace(single, tp_size=tp_size, parallel_size=tp_size)
+    report = resolve_moe_impl(config, problem=problem, deployment=sharded)
+    assert report.degraded
+    assert impl_class_for(report) is TrtllmCutlassNvfp4Impl
+
+    config.moe_tactic = leaf.descriptor.impl_id
+    pinned = resolve_moe_impl(config, problem=problem, deployment=sharded)
+    assert pinned.winner is None
+    assert [r.reason for r in pinned.rejected] == [MoERejectReason.SHAPE_UNALIGNED]
+    with pytest.raises(ValueError, match="intermediate_size_per_partition"):
+        impl_class_for(pinned)
+    assert impl_class_for(resolve_moe_impl(config, problem=problem, deployment=single)) is leaf
+    aligned = dataclasses.replace(problem, intermediate_size=1024)
+    assert impl_class_for(resolve_moe_impl(config, problem=aligned, deployment=sharded)) is leaf
+
+
+@pytest.mark.parametrize("width,tp_size", [(768, 8), (513, 2)])
+def test_fc12_does_not_fall_back_to_an_invalid_nvfp4_shard(width: int, tp_size: int) -> None:
+    # TP8 gives only 192 gated FC1 rows. For 513/TP2, rounding down would
+    # appear to give a valid 256-wide shard, but the loader slices 257 rows.
+    report = resolve_moe_impl(
+        ModelConfig(moe_backend="CUTEDSL_FC12"),
+        problem=dataclasses.replace(_fc12_problem(), hidden_size=2048, intermediate_size=width),
+        deployment=dataclasses.replace(_fc12_deployment(), tp_size=tp_size, parallel_size=tp_size),
+    )
+    assert report.winner is None
+    for leaf in (TrtllmCutedslFusedFc12Nvfp4Impl, TrtllmCutlassNvfp4Impl):
+        assert _rejection_of(report, leaf).reason is MoERejectReason.SHAPE_UNALIGNED
+
+
+@pytest.mark.parametrize(
+    "hidden,intermediate,accepted",
+    [(None, None, True), (2176, None, False), (0, None, False), (None, 0, False)],
+)
+def test_fc12_checks_each_known_k_dimension(
+    hidden: int | None, intermediate: int | None, accepted: bool
+) -> None:
+    problem = dataclasses.replace(
+        _fc12_problem(), hidden_size=hidden, intermediate_size=intermediate
+    )
+    verdict = TrtllmCutedslFusedFc12Nvfp4Impl.can_implement(problem, _fc12_deployment())
+    assert verdict.eligible is accepted
+    if not accepted:
+        assert verdict.reject_reason is MoERejectReason.SHAPE_UNALIGNED
+
+
+def test_densegemm_scalar_alpha_does_not_split_fc2_at_expert_boundaries() -> None:
+    problem = dataclasses.replace(_fc12_problem(), hidden_size=2048, intermediate_size=768)
+    env = MoEEnvironment(sm=103, env_flags=((MoEEnvFlag.FUSED_FC2_ALPHA.value, "1"),))
+    deployment = dataclasses.replace(_single_rank_deployment(env), tp_size=2, parallel_size=2)
+    leaf = TrtllmCutedslDenseGemmNvfp4Impl
+    assert leaf.can_implement(problem, deployment).eligible
+    # The scalar-alpha path still uses the same gated FC1 loader.
+    tp8 = dataclasses.replace(deployment, tp_size=8, parallel_size=8)
+    assert leaf.can_implement(problem, tp8).reject_reason is MoERejectReason.SHAPE_UNALIGNED
+
+
 # The legacy alias, the class that carries the identity, the id it publishes,
 # and the scheduler kind that class declares.
 _SINGLE_FORMAT_IMPLS = (
