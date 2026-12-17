@@ -10,6 +10,7 @@ import threading
 import time
 from collections.abc import Sequence
 from types import ModuleType
+from typing import overload
 
 import numpy as np
 import pytest
@@ -457,7 +458,13 @@ def test_push_step_rows_retains_python_references(ring_mod: ModuleType) -> None:
         def __len__(self) -> int:
             return self._count
 
-        def __getitem__(self, idx: int | slice) -> object:
+        @overload
+        def __getitem__(self, idx: int) -> object: ...
+
+        @overload
+        def __getitem__(self, idx: slice) -> Sequence[object]: ...
+
+        def __getitem__(self, idx: int | slice) -> object | Sequence[object]:
             if isinstance(idx, slice):
                 return [self[i] for i in range(*idx.indices(self._count))]
             if idx < 0:
