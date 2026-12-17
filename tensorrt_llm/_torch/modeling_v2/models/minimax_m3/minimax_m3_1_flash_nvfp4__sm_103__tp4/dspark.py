@@ -95,8 +95,8 @@ from .ops.gemm.m31_fc_shard import FcShard
 # capacity: fixed: allgather_cast.MAX_ROWS, the verify rows of 8 requests at draft length 7.
 A1_MAX_ROWS = 64
 
-# The engine DSpark worker's optional drafter hooks that prebuild arms; without any of them prebuild arms nothing and the
-# engine's DSpark paths run.
+# The engine DSpark worker's optional drafter hooks that prebuild arms; without any of them prebuild arms nothing
+# and the engine's DSpark paths run.
 _WORKER_HOOKS = (
     "enable_lean_glue",
     "enable_fused_drafter_inputs",
