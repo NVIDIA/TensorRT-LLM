@@ -1594,6 +1594,52 @@ def test_nonfinite_logits_fail_only_the_flagged_request() -> None:
     executor._error_budget.consume.assert_not_called()
 
 
+@pytest.mark.parametrize("failed_step", [0, 4])
+def test_multistep_nonfinite_logits_fail_before_response(failed_step):
+    request = _sequence(4)
+    executor, responses = _nonfinite_logits_executor([request])
+    executor.sampler = Mock()
+    executor._accumulate_spec_dec_stats = Mock()
+    executor.kv_cache_manager = Mock()
+    states = [
+        SampleState(
+            requests=[request],
+            host=Mock(new_tokens_lens=[1]),
+            runtime_draft_len=5,
+        )
+        for _ in range(8)
+    ]
+
+    def report_failure(state, resource_manager):
+        if state is states[failed_step]:
+            state.nonfinite_requests.append(request)
+
+    executor.sampler.update_requests.side_effect = report_failure
+    batch = Mock(multistep_prefix=states[:-1], sample_state=states[-1])
+    executor.previous_batch = batch
+    executor.model_engine = Mock()
+    executor.enable_iter_perf_stats = False
+    executor.enable_early_first_token_response = False
+    executor._take_capturable_guided_failures = Mock(return_value=None)
+    batch.scheduled_requests.all_requests.return_value = [request]
+
+    def build_responses(**kwargs):
+        assert request not in executor.active_requests
+        return []
+
+    executor._handle_responses = Mock(side_effect=build_responses)
+    executor._commit_overlap_samples(batch)
+    executor._process_previous_batch()
+    executor._handle_responses.assert_called_once()
+
+    assert [(rid, response.error_msg) for rid, response in responses] == [
+        (4, NONFINITE_LOGITS_ERROR)
+    ]
+    assert executor.active_requests == []
+    executor._terminate_request.assert_called_once_with(request)
+    executor._error_budget.consume.assert_not_called()
+
+
 def test_nonfinite_logits_fail_the_sequence_group_sampled_with_it() -> None:
     parent, other = _sequence(0), _sequence(2)
     child = _sequence(1, parent_request_id=0)
@@ -7207,6 +7253,7 @@ def test_v2_generation_update_runs_before_cancel_and_responses(loop):
                     gpu_forward_events_from_perf_pool=False,
                     guided_batch_id=None,
                     guided_failures=None,
+                    multistep_prefix=(),
                     microbatch_id=-1,
                     guided_decoder_failures=[],
                 ),

@@ -56,6 +56,8 @@ constexpr TorchRegistration kRegistrations[]
         {"trtllm::csa2_sparse_decode_workspace_size", c10::DispatchKey::CompositeImplicitAutograd, true},
         {"trtllm::csa2_sparse_gen_fmha", c10::DispatchKey::CUDA, true},
         {"trtllm::csa2_sparse_gen_fmha_supported", c10::DispatchKey::CompositeImplicitAutograd, true},
+        {"trtllm::dspark_stage0_sm103_supported", c10::DispatchKey::CompositeImplicitAutograd, true},
+        {"trtllm::dspark_stage0_sm103", c10::DispatchKey::CUDA, true},
 #if defined(TLLM_TEST_HAS_DSPARK_ATTENTION_H8)
         {"trtllm::try_dspark_attention_h8_sm103", c10::DispatchKey::CUDA, true},
 #endif

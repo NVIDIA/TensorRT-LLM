@@ -95,6 +95,14 @@ set_property(TARGET minimax_m3_attn_src PROPERTY POSITION_INDEPENDENT_CODE ON)
 set_property(TARGET minimax_m3_attn_src PROPERTY CUDA_RESOLVE_DEVICE_SYMBOLS ON)
 set_cuda_architectures(minimax_m3_attn_src 100 103)
 
+add_library(dspark_stage0_src OBJECT dsparkStage0/dsparkStage0.cu)
+set_property(TARGET dspark_stage0_src PROPERTY POSITION_INDEPENDENT_CODE ON)
+set_cuda_architectures(dspark_stage0_src 103)
+# Preserve subnormal FP32 RoPE operands in the validated table gather.
+if(FAST_MATH)
+  target_compile_definitions(dspark_stage0_src PRIVATE PLACEHOLDER_KERNELS)
+endif()
+
 # MiniMax-M3 sm_107 decode kernels (minimaxM3Sm107Tp{2,4,8}/): written for
 # sm_107 only (PDL griddepcontrol, sm_10x-only PTX), so they are compiled for
 # the sm_10x entries of this build's architectures only, including the sm_100f
@@ -157,6 +165,7 @@ add_library(
   kernels_src STATIC
   $<TARGET_OBJECTS:minimax_m3_attn_src>
   $<TARGET_OBJECTS:minimax_m3_sm107_src>
+  $<TARGET_OBJECTS:dspark_stage0_src>
   $<TARGET_OBJECTS:moe_dynamic_eplb_src>
   $<TARGET_OBJECTS:moe_sm103_lowm_src>
   $<TARGET_OBJECTS:marlin_src>

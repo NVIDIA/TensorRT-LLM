@@ -5,9 +5,12 @@ import functools
 from collections import defaultdict
 from collections.abc import Callable, Hashable, Iterator
 from contextlib import contextmanager, nullcontext
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.pyexecutor.multistep_decode_graph import MultistepDecodeGraph
 
 from tensorrt_llm._startup import _StartupTimer
 from tensorrt_llm._torch.peft.lora.config import LoraConfig
@@ -698,6 +701,14 @@ class ModelEngine:
     def replays_final_windows_only(self) -> bool:
         """See ``DecoderRunner.replays_final_windows_only``."""
         return isinstance(self._runner, DecoderRunner) and self._runner.replays_final_windows_only()
+
+    def prepare_multistep_decode(
+        self, request: LlmRequest, outputs: dict[str, Any], followups: int
+    ) -> "MultistepDecodeGraph | None":
+        """Ask the decoder to bind the current replay to the follow-up graph."""
+        if isinstance(self._runner, DecoderRunner):
+            return self._runner.prepare_multistep_decode(request, outputs, followups)
+        return None
 
     @property
     def cuda_graph_runner(self) -> CUDAGraphRunner | None:

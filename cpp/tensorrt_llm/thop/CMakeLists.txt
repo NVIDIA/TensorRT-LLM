@@ -73,6 +73,7 @@ add_th_common_family(
   SOURCES
   mlaPreprocessOp.cpp
   attentionOp.cpp
+  dsparkStage0Op.cpp
   phasedFmha.cpp
   fmhaPackMaskOp.cpp
   deepseekV4BlockTableOp.cpp
@@ -123,6 +124,7 @@ add_th_common_family(
   csa2_sparse_context_src
   csa2_sparse_decode_src
   csa2_indexer_sm103_src
+  dspark_stage0_src
   csa2_sm103_kernels_src)
 add_library(tllm::torch_attention ALIAS th_common_attention)
 if(TARGET dspark_attention_h8_src)
