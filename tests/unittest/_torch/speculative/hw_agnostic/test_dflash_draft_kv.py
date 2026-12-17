@@ -631,3 +631,33 @@ def test_dflash_kv_for_an_fp8_pool_saturates_instead_of_overflowing() -> None:
 
     widened = dflash_kv_for_pool(x, torch.float32)
     assert widened.dtype == torch.float32 and torch.equal(widened, x.float())
+
+
+def test_dflash_failed_forward_rolls_the_context_back_when_the_model_rewind_raises() -> None:
+    """A model's kv_lens rewind (SpecTail) that raises during a failed forward's cleanup still lets the worker roll
+    its context lengths back to the pre-forward snapshot."""
+    import torch
+
+    from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+
+    def rewind(worker, attn_metadata, spec_metadata):
+        raise RuntimeError("rewind failed")
+
+    worker = object.__new__(DFlashWorker)
+    worker._spec_tail = SimpleNamespace(apply_kv_rewind_after_draft=rewind)
+    worker._kv_rewind_pending = True
+    worker._ctx_len_restore_pending = True
+    worker._ctx_len = torch.tensor([5, 6])
+    worker._saved_ctx_len = torch.tensor([1, 2])
+    worker._saved_ctx_base = None
+    worker._ctx_len_host = [5, 6]
+    worker._saved_ctx_len_host = [1, 2]
+    worker._saved_ctx_base_host = None
+    worker._saved_req_ctx_pos = None
+    attn_metadata = SimpleNamespace(has_spec_dec_saved_state=False)
+
+    with pytest.raises(RuntimeError, match="rewind failed"):
+        worker._ensure_spec_dec_state_restored(attn_metadata, SimpleNamespace())
+
+    assert worker._ctx_len.tolist() == [1, 2] and worker._ctx_len_host == [1, 2]
+    assert worker._ctx_len_restore_pending is False

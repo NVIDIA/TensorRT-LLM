@@ -3134,22 +3134,25 @@ class DFlashWorker(SpecWorkerBase):
         # wholesale), then apply any pending rewind for the other modes so a
         # failed draft forward does not leave kv_lens_cuda incremented.
         super()._ensure_spec_dec_state_restored(attn_metadata, spec_metadata)
-        if (
-            getattr(self, "_kv_rewind_pending", False)
-            and attn_metadata is not None
-            and spec_metadata is not None
-        ):
-            self._apply_kv_rewind_after_draft(attn_metadata, spec_metadata)
-        if (
-            getattr(self, "_ctx_len_restore_pending", False)
-            and self._ctx_len is not None
-            and self._saved_ctx_len is not None
-        ):
-            # A failed forward must not keep this iteration's in-place
-            # _ctx_len updates: roll back to the pre-forward snapshot.
-            self._restore_ctx_len_device()
-            self._restore_ctx_len_host()
-            self._ctx_len_restore_pending = False
+        try:
+            if (
+                getattr(self, "_kv_rewind_pending", False)
+                and attn_metadata is not None
+                and spec_metadata is not None
+            ):
+                self._apply_kv_rewind_after_draft(attn_metadata, spec_metadata)
+        finally:
+            # Also when a model's rewind (SpecTail) raises.
+            if (
+                getattr(self, "_ctx_len_restore_pending", False)
+                and self._ctx_len is not None
+                and self._saved_ctx_len is not None
+            ):
+                # A failed forward must not keep this iteration's in-place
+                # _ctx_len updates: roll back to the pre-forward snapshot.
+                self._restore_ctx_len_device()
+                self._restore_ctx_len_host()
+                self._ctx_len_restore_pending = False
 
     def _forward_impl(
         self,
