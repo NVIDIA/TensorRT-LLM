@@ -33,6 +33,7 @@ import torch
 from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl.fmha import (
     _check_cute_runtime_available,
     _cute_dsl_import_error,
+    _get_gpu_arch,
 )
 from tensorrt_llm.logger import logger
 
@@ -127,6 +128,8 @@ def _run(kernel: "_Kernel", q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, o
     main = torch.cuda.current_stream(device)
     side = _SIDE_STREAMS.get(device)
     if side is None:
+        # The first launch on this device: raises for a GPU the kernels do not run on.
+        _get_gpu_arch(device)
         side = torch.cuda.Stream(device)
         _SIDE_STREAMS[device] = side
     main_stream = CUstream(main.cuda_stream)

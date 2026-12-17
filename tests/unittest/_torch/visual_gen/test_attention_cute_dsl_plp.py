@@ -12,8 +12,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""PLP attention on NVFP4 queries and keys: the CuTe DSL kernels on operands from the GPU
-preparation and from its Torch reference."""
+"""PLP attention on NVFP4 queries and keys: the CuTe DSL kernels against FP32 attention on the
+same BF16 operands, and on operands from the GPU preparation and from its Torch reference."""
+
+import math
 
 import pytest
 import torch
@@ -21,6 +23,7 @@ import torch
 from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plp.nvfp4 import (
     TILE,
     cute_dsl_fmha_plp_fwd,
+    cute_dsl_fmha_plp_nvfp4_fwd,
     plp_prepare,
     plp_produce,
     plp_repack,
@@ -87,6 +90,55 @@ KINDS = ["gaussian", "peaked", "outliers", "dynamic_range", "zero_rows", "offset
 # sharing K/V tiles between the two CTAs of a cluster; (1, 1100, 200, 63, 21) gives several
 # work tiles per CTA that way.
 KERNEL_SHAPES = SHAPES + [(1, 1100, 200, 64, 8), (1, 1100, 200, 63, 21), (2, 600, 300, 9, 3)]
+
+
+def _error(kind: str, shape: tuple[int, int, int, int, int], seed: int = 5) -> float:
+    """Relative L2 error of the BF16 output of the kernel against FP32 attention on the same
+    BF16 operands; infinite when an output value is not finite."""
+    torch.backends.cuda.matmul.allow_tf32 = False
+    q, k, v = _inputs(kind, *shape, seed=seed)
+    out = torch.empty_like(q)
+    cute_dsl_fmha_plp_nvfp4_fwd(q, k, v, out)
+    torch.cuda.synchronize()
+    group = q.shape[2] // k.shape[2]
+    keys = k.float().transpose(1, 2).repeat_interleave(group, 1)
+    values = v.float().transpose(1, 2).repeat_interleave(group, 1)
+    scores = q.float().transpose(1, 2) @ keys.transpose(-1, -2) / math.sqrt(q.shape[-1])
+    want = (scores.softmax(-1) @ values).transpose(1, 2)
+    got = out.float()
+    if not torch.isfinite(got).all():
+        return math.inf
+    return ((got - want).norm() / want.norm().clamp_min(1e-20)).item()
+
+
+# Largest relative L2 error of the whole output against FP32 attention.
+ERROR_BOUNDS = {
+    "gaussian": 0.07,
+    "peaked": 0.1,
+    "outliers": 0.16,
+    "dynamic_range": 0.33,
+    "zero_rows": 0.065,
+    "offset": 0.08,
+}
+
+
+# The GPU preparation takes the second and later batch entries only when queries x query heads
+# is a multiple of four: (3, 257, 129, 6, 2) runs here as one batch entry.
+ACCURACY_SHAPES = [
+    (1, *shape[1:]) if shape == (3, 257, 129, 6, 2) else shape for shape in KERNEL_SHAPES
+]
+
+
+@pytest.mark.parametrize("shape", ACCURACY_SHAPES, ids=lambda s: "x".join(map(str, s)))
+def test_kernel_matches_fp32_shapes(shape) -> None:
+    _require_blackwell()
+    assert _error("gaussian", shape) <= ERROR_BOUNDS["gaussian"]
+
+
+@pytest.mark.parametrize("kind", KINDS[1:])
+def test_kernel_matches_fp32_inputs(kind) -> None:
+    _require_blackwell()
+    assert _error(kind, (2, 300, 520, 4, 2)) <= ERROR_BOUNDS[kind]
 
 
 def _launch_twice(kind, shape, seed):

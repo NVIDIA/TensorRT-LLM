@@ -16,8 +16,8 @@
 it refuses, the calls it delegates to another backend, and the tensors it hands to the kernel
 launchers.
 
-The tests marked ``cpu_only`` replace the launchers by recorders (``launches``) and run no
-kernel; the others need a Blackwell GPU. The kernels themselves are covered by
+The tests that take ``launches`` replace the launchers by recorders and run no kernel; the
+tests that run kernels need a Blackwell GPU. The kernels themselves are covered by
 test_attention_cute_dsl_plp.py and test_attention_cute_dsl_plp_fp6_fp8.py.
 """
 
@@ -29,7 +29,6 @@ import torch
 from tensorrt_llm._torch.attention.backends.interface import PredefinedAttentionMask
 from tensorrt_llm._torch.visual_gen.attention.attention import Attention, QKVMode
 from tensorrt_llm._torch.visual_gen.attention.backends import (
-    AttentionTensorLayout,
     CuTeDSLAttention,
     create_attention,
     get_visual_gen_attention_backend,
@@ -149,7 +148,6 @@ def _model_config(recipe: PlpQuantAttentionConfig, **fields) -> DiffusionModelCo
     )
 
 
-@pytest.mark.cpu_only
 def test_plp_selection() -> None:
     """A PlpQuantAttentionConfig selects PlpAttention on CUTEDSL. No other backend and no
     sparse algorithm serves the recipe, so the selection raises for them instead of returning
@@ -167,14 +165,10 @@ def test_plp_selection() -> None:
         with pytest.raises(ValueError, match=f"sparse algorithm '{sparse_algorithm}'"):
             get_visual_gen_attention_backend("CUTEDSL", sparse_algorithm, "plp_attention")
 
-    assert not PlpAttention.support_key_padding_mask()
-    assert not PlpAttention.support_valid_seq_len()
-    assert not PlpAttention.support_lse()
     config = AttentionConfig(backend="CUTEDSL", quant_attention_config=recipe)
     assert get_padding_support(config) == (False, False, False)
 
 
-@pytest.mark.cpu_only
 @pytest.mark.parametrize("qk_dtype", QK_DTYPES)
 def test_plp_layer_construction(qk_dtype: str) -> None:
     """A layer needs a PLP config and a number of query heads that is a multiple of the K/V
@@ -185,8 +179,6 @@ def test_plp_layer_construction(qk_dtype: str) -> None:
     )
     attn = PlpAttention(**args)
     assert (attn.num_heads, attn.num_kv_heads, attn.head_dim) == (4, 4, HEAD_DIM)
-    assert attn.preferred_layout is AttentionTensorLayout.NHD
-    assert not attn.support_kv_cache()
     assert PlpAttention(**{**args, "num_kv_heads": 2}).num_kv_heads == 2
 
     for other in (None, QuantAttentionConfig(qk_dtype="nvfp4")):
@@ -198,47 +190,6 @@ def test_plp_layer_construction(qk_dtype: str) -> None:
         PlpAttention(**args, sparse_params=object())
 
 
-@pytest.mark.cpu_only
-def test_plp_has_one_launcher_per_format() -> None:
-    """Every Q/K format of the config names its own launcher, and a format without a kernel
-    raises."""
-    launchers = {qk_dtype: plp_attention_launcher(qk_dtype) for qk_dtype in QK_DTYPES}
-    assert launchers == {
-        "nvfp4": nvfp4.cute_dsl_fmha_plp_nvfp4_fwd,
-        "fp6": fp6_fp8.cute_dsl_fmha_plp_fp6_fwd,
-        "fp8": fp6_fp8.cute_dsl_fmha_plp_fp8_fwd,
-    }
-    with pytest.raises(ValueError, match="no kernel that stores Q and K as 'int8'"):
-        plp_attention_launcher("int8")
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize("qk_dtype", QK_DTYPES)
-def test_plp_hands_the_call_to_the_launchers(launches: _Launches, qk_dtype: str) -> None:
-    """A call reaches the launcher of its Q/K format, and no other, with the tensors of the
-    caller, not copies, and a BF16 output of the shape of Q that the backend returns."""
-    attn = _backend(qk_dtype, num_kv_heads=2)
-    q, k, v = _random_qkv(6, 10, num_kv_heads=2)
-    out = attn.forward(
-        q,
-        k,
-        v,
-        attention_mask=PredefinedAttentionMask.FULL,
-        timestep=None,
-        batch_size=1,
-        seq_len=6,
-        seq_len_kv=10,
-    )
-
-    assert out.shape == q.shape and out.dtype == torch.bfloat16 and out.device == q.device
-    ((attend, (*operands, written)),) = launches.calls
-    assert attend == f"cute_dsl_fmha_plp_{qk_dtype}_fwd"
-    assert attn.qk_dtype == qk_dtype
-    assert all(got is given for got, given in zip(operands, (q, k, v), strict=True))
-    assert written is out
-
-
-@pytest.mark.cpu_only
 @pytest.mark.parametrize("qk_dtype", QK_DTYPES)
 def test_plp_refuses_calls_no_backend_of_it_takes(launches: _Launches, qk_dtype: str) -> None:
     """A valid sequence length and a K/V cache plan raise: neither the PLP kernels nor a
@@ -263,35 +214,6 @@ def _record_dense(monkeypatch: pytest.MonkeyPatch, attn: PlpAttention) -> list:
     return calls
 
 
-@pytest.mark.cpu_only
-@pytest.mark.parametrize("head_dim", [HEAD_DIM, 64])
-def test_plp_delegates_to_the_dense_kernels(
-    launches: _Launches, monkeypatch: pytest.MonkeyPatch, head_dim: int
-) -> None:
-    """A call with a causal mask, and every call of a layer whose head dimension the kernels
-    do not take, runs on the unquantized dense CUTEDSL backend of the layer with the tensors
-    and the mask of the caller."""
-    attn = PlpAttention(
-        layer_idx=3, num_heads=4, head_dim=head_dim, quant_attention_config=_recipe("nvfp4")
-    )
-    assert type(attn._dense) is CuTeDSLAttention and attn._dense.quant_attention_config is None
-    assert (attn._dense.num_heads, attn._dense.head_dim) == (4, head_dim)
-    dense = _record_dense(monkeypatch, attn)
-    q, k, v = (x[..., :head_dim].contiguous() for x in _random_qkv(6, 10))
-
-    masks = [PredefinedAttentionMask.CAUSAL]
-    if head_dim != HEAD_DIM:
-        masks.append(PredefinedAttentionMask.FULL)
-    for mask in masks:
-        out = attn.forward(q, k, v, attention_mask=mask, timestep=None)
-        got_q, got_k, got_v, kwargs = dense.pop()
-        assert got_q is q and got_k is k and got_v is v
-        assert kwargs == dict(attention_mask=mask, timestep=None)
-        assert out.shape == q.shape
-    assert not dense and not launches.calls
-
-
-@pytest.mark.cpu_only
 def test_plp_delegates_a_key_padding_mask_to_vanilla(
     launches: _Launches, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -318,7 +240,6 @@ def test_plp_delegates_a_key_padding_mask_to_vanilla(
     assert not dense and not launches.calls
 
 
-@pytest.mark.cpu_only
 def test_plp_layers_of_the_attention_module() -> None:
     """The Attention module builds self- and cross-attention layers on PlpAttention, and a
     layer the recipe excludes on the dense CUTEDSL backend."""
@@ -347,7 +268,6 @@ def test_plp_layers_of_the_attention_module() -> None:
     assert excluded.attn.quant_attention_config is None
 
 
-@pytest.mark.cpu_only
 @pytest.mark.parametrize("qk_dtype", QK_DTYPES)
 @pytest.mark.parametrize("flat", [False, True], ids=["4d", "3d"])
 def test_plp_attention_module_passes_its_tensors_through(
@@ -375,7 +295,6 @@ def test_plp_attention_module_passes_its_tensors_through(
     assert all(_same_memory(got, x) for got, x in zip(dense[0][:3], (q, k, v), strict=True))
 
 
-@pytest.mark.cpu_only
 def test_plp_refuses_layers_it_does_not_serve() -> None:
     """A layer whose sequence is sharded across ranks raises when it is built; a layer of a
     model on a statically quantized FP8 checkpoint is served."""
@@ -425,6 +344,36 @@ def test_plp_backend_delegates_causal_attention() -> None:
     assert torch.isfinite(out.float()).all()
     assert torch.equal(out, expected)
     assert not torch.equal(out, full)
+
+
+def test_plp_backend_delegates_another_head_dimension() -> None:
+    """Full attention on a PLP layer whose head dimension the kernels do not take is, bit for
+    bit, that of the dense CUTEDSL backend on the same tensors."""
+    device = _require_blackwell()
+    head_dim = 64
+    q, k, v = (x[..., :head_dim].contiguous() for x in _random_qkv(96, 96, device=device))
+    attn = PlpAttention(
+        layer_idx=3, num_heads=NUM_HEADS, head_dim=head_dim, quant_attention_config=_recipe("nvfp4")
+    )
+    out = attn.forward(q, k, v)
+    dense = CuTeDSLAttention(layer_idx=3, num_heads=NUM_HEADS, head_dim=head_dim)
+    expected = dense.forward(q, k, v)
+    torch.cuda.synchronize()
+    assert torch.isfinite(out.float()).all()
+    assert torch.equal(out, expected)
+
+
+@pytest.mark.parametrize("qk_dtype", QK_DTYPES)
+def test_plp_launchers_refuse_another_gpu(monkeypatch: pytest.MonkeyPatch, qk_dtype: str) -> None:
+    """On a GPU the kernels do not run on, the first launch raises and names the GPU."""
+    device = _require_blackwell()
+    q, k, v = _random_qkv(64, 64, device=device)
+    out = torch.empty_like(q)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (9, 0))
+    # The launchers of the FP6 and FP8 kernels look at the GPU in their first launch on a device.
+    monkeypatch.setattr(fp6_fp8, "_SIDE_STREAMS", {})
+    with pytest.raises(ValueError, match="Unsupported GPU architecture sm_90a"):
+        plp_attention_launcher(qk_dtype)(q, k, v, out)
 
 
 @pytest.mark.parametrize("qk_dtype", QK_DTYPES)

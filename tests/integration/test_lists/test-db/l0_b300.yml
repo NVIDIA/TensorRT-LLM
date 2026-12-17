@@ -60,6 +60,9 @@ l0_b300:
   - unittest/_torch/modeling/test_kimi_k3_mla.py -k "nvfp4 or layerwise"
   - unittest/_torch/moe/kernels/parallel
   - unittest/_torch/visual_gen/test_attention_deco.py
+  - unittest/_torch/visual_gen/test_attention_plp.py
+  - unittest/_torch/visual_gen/test_attention_cute_dsl_plp.py
+  - unittest/_torch/visual_gen/test_attention_cute_dsl_plp_fp6_fp8.py
   # ------------- Visual Gen sparse attention (sm103) ---------------
   - unittest/_torch/visual_gen/sparse_attention/sol/test_sol_attention.py
   # ------------- Visual Gen FA4: the last head attended apart keeps the bits (sm103) ---------------
