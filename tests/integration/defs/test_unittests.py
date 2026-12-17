@@ -22,7 +22,8 @@ from subprocess import CalledProcessError
 from typing import NoReturn, Optional
 
 from defs.conftest import tests_path
-from defs.unittest_workers import CSV_FILE_NAME, config_key, find_row, read_rows
+from defs.unittest_workers import (CSV_FILE_NAME, config_key, find_row,
+                                   is_single_gpu_stage, read_rows)
 
 _MAX_CULPRITS = 20
 
@@ -307,7 +308,8 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
     print(f'Matched parallel config rows for GPU {gpu_name!r}: '
           f'{sum(row.gpu == gpu_name for row in worker_rows)}')
     print(f'Parallel config lookup key: {(gpu_name, config_key(case))!r}')
-    worker_row = find_row(worker_rows, gpu_name, case, my_test_prefix)
+    worker_row = find_row(worker_rows, gpu_name, case,
+                          is_single_gpu_stage(my_test_prefix))
     if worker_row is not None:
         print(f'Parallel config row {CSV_FILE_NAME}:{worker_row.line}: '
               f'{worker_row.case!r}, {worker_row.workers} workers')

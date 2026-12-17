@@ -1031,11 +1031,20 @@ def test_verify_qa_and_waives_reject_direct_unittest_wrapper(mod, tmp_path, monk
 _WORKER_FILE_HEADER = "unittest_case_name,gpu,parallel_factor,comment\n"
 
 
-def _worker_layout(tmp_path, rows: list[str], b200_entries: list[str], cpu_entries=()):
-    """Create test-db files for B200 and CPU and a worker file; return (lists_dir, base)."""
+def _worker_layout(
+    tmp_path, rows: list[str], b200_entries: list[str], cpu_entries=(), b200_4gpu_entries=()
+):
+    """Create test-db files for B200, 4-GPU B200 and CPU, and a worker file.
+
+    Return (lists_dir, base).
+    """
     test_db = tmp_path / "lists" / "test-db"
     test_db.mkdir(parents=True)
-    for name, entries in (("l0_b200.yml", b200_entries), ("l0_cpu.yml", cpu_entries)):
+    for name, entries in (
+        ("l0_b200.yml", b200_entries),
+        ("l0_dgx_b200.yml", b200_4gpu_entries),
+        ("l0_cpu.yml", cpu_entries),
+    ):
         (test_db / name).write_text(
             "version: 0.0.1\n"
             f"{name[:-4]}:\n"
@@ -1108,6 +1117,86 @@ def test_duplicate_and_ambiguous_worker_rows(mod, tmp_path):
         "DUPLICATE UNITTEST WORKER ROW",
         "AMBIGUOUS UNITTEST WORKER ROWS",
     ]
+
+
+def test_subtree_row_that_no_entry_selects_is_unused(mod, tmp_path):
+    lists_dir, base = _worker_layout(
+        tmp_path,
+        [
+            # Every entry below unittest/a has a row of its own.
+            "unittest/a/test_x.py,NVIDIA B200,1,",
+            "unittest/a/**,NVIDIA B200,8,",
+            # The entries below unittest/m run only on 4-GPU stages, which do not inherit.
+            "unittest/m/**,NVIDIA B200,8,",
+            # The entry for the directory itself uses the row on 4-GPU stages too.
+            "unittest/r/**,NVIDIA B200,8,",
+        ],
+        ["unittest/a/test_x.py"],
+        b200_4gpu_entries=["unittest/m/test_y.py", "unittest/r --ignore=unittest/r/test_z.py"],
+    )
+
+    errors = mod._validate_unittest_worker_rows(lists_dir, base)
+
+    assert [error.splitlines()[0].split(": ", 2)[-1] for error in errors] == [
+        "'unittest/a/**' on 'NVIDIA B200'",
+        "'unittest/m/**' on 'NVIDIA B200'",
+    ]
+    assert all(error.startswith("UNUSED UNITTEST WORKER ROW") for error in errors)
+
+
+_QUOTED_TEST_DB_ITEMS = r"""
+  - unittest/a.py -k "x" TIMEOUT (30) # comment
+  - 'unittest/b.py -k ''y #1'''
+  - "unittest/c.py -k \"z #2\" ISOLATION"  # comment
+  - case: unittest/d.py
+  - accuracy/test_e.py::test_f
+"""
+
+
+def test_test_db_unittest_entries_read_quoted_items(mod, tmp_path):
+    test_db = tmp_path / "test-db"
+    test_db.mkdir()
+    path = test_db / "l0_quoted.yml"
+    path.write_text(
+        "version: 0.0.1\nl0_quoted:\n- condition: {}\n  tests:" + _QUOTED_TEST_DB_ITEMS,
+        encoding="utf-8",
+    )
+
+    entries = mod._test_db_unittest_entries(str(test_db))["l0_quoted.yml"]
+
+    assert entries == [
+        'unittest/a.py -k "x"',
+        "unittest/b.py -k 'y #1'",
+        'unittest/c.py -k "z #2"',
+    ]
+    yaml = pytest.importorskip("yaml")
+    tests = yaml.safe_load(path.read_text(encoding="utf-8"))["l0_quoted"][0]["tests"]
+    assert entries == [
+        mod._TEST_DB_DIRECTIVES.sub("", test).strip()
+        for test in tests
+        if isinstance(test, str) and test.startswith("unittest/")
+    ]
+
+
+def test_unittest_test_db_files_list_the_kinds_of_their_stages(mod):
+    """Each mapped test-db file lists exactly the stage kinds of its unittest/ blocks."""
+    yaml = pytest.importorskip("yaml")
+    test_db = REPO_ROOT / "tests" / "integration" / "test_lists" / "test-db"
+    for name, (_, stage_kinds) in mod._UNITTEST_TEST_DB_FILES.items():
+        kinds = set()
+        for key, blocks in yaml.safe_load((test_db / name).read_text(encoding="utf-8")).items():
+            if key == "version":
+                continue
+            for block in blocks:
+                tests = block.get("tests") or []
+                if not any(isinstance(t, str) and t.startswith("unittest/") for t in tests):
+                    continue
+                gpus = block["condition"]["ranges"]["system_gpu_count"]
+                if gpus["gte"] <= 1:
+                    kinds.add(True)
+                if gpus["lte"] >= 2:
+                    kinds.add(False)
+        assert kinds == set(stage_kinds), name
 
 
 def test_validate_test_lists_reports_unused_worker_rows(mod, tmp_path):

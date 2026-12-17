@@ -22,14 +22,14 @@ name, as NVML reports it ("CPU" on stages without a GPU):
   text, because they only remove tests from an entry. All other arguments, such
   as quoted ``-k`` expressions, are part of it.
 * A subtree row names a directory followed by ``/**``. It applies to the entry
-  for that directory on all stages. On single-GPU stages, it also applies to the
-  entries below that directory that have no entry row. The deepest subtree row
-  that covers an entry applies.
+  for that directory on all stages. On single-GPU CI stages, it also applies to
+  the entries below that directory that have no entry row. The deepest subtree
+  row that covers an entry applies.
 
 An entry without a row runs without workers. Give an entry below a subtree row
 an entry row with 1 worker to keep it serial, or mark the tests that need the
 GPU to themselves ``no_xdist``. ``scripts/check_test_list.py`` rejects rows that
-apply to no test-list entry.
+no test-list entry selects.
 
 This module uses only the standard library: the pre-commit hook that runs
 ``scripts/check_test_list.py`` uses the system Python.
@@ -96,9 +96,13 @@ def covers(directory: str, paths: Sequence[str]) -> bool:
     )
 
 
-def is_multi_gpu_stage(stage_name: Optional[str]) -> bool:
-    """Whether a CI stage name is the name of a multi-GPU or multi-node stage."""
-    return bool(stage_name) and _MULTI_GPU_STAGE.search(stage_name) is not None
+def is_single_gpu_stage(stage_name: Optional[str]) -> bool:
+    """Whether a CI stage name is the name of a single-GPU or CPU stage.
+
+    A run without a stage name, for example a local pytest run, can see several
+    GPUs, so it is not a single-GPU stage.
+    """
+    return bool(stage_name) and _MULTI_GPU_STAGE.search(stage_name) is None
 
 
 def read_rows(path: str) -> list[WorkerRow]:
@@ -128,7 +132,7 @@ def read_rows(path: str) -> list[WorkerRow]:
 
 
 def find_row(
-    rows: Sequence[WorkerRow], gpu_name: str, case: str, stage_name: Optional[str]
+    rows: Sequence[WorkerRow], gpu_name: str, case: str, single_gpu_stage: bool
 ) -> Optional[WorkerRow]:
     """The row that gives the workers of an entry on a stage, or None.
 
@@ -142,13 +146,12 @@ def find_row(
             return row
 
     paths = entry_paths(case)
-    multi_gpu_stage = is_multi_gpu_stage(stage_name)
     best, best_depth = None, -1
     for row in rows:
         directory = row.subtree
         if row.gpu != gpu_name or directory is None or not covers(directory, paths):
             continue
-        if multi_gpu_stage and key.rstrip("/") != directory:
+        if not single_gpu_stage and key.rstrip("/") != directory:
             continue
         if len(directory) > best_depth:
             best, best_depth = row, len(directory)

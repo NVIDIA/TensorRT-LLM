@@ -39,8 +39,9 @@ def _load_unittest_workers():
 uw = _load_unittest_workers()
 
 _GPU = "NVIDIA B200"
-_SINGLE_GPU_STAGE = "DGX_B200-PyTorch-1"
-_MULTI_GPU_STAGE = "DGX_B200-4_GPUs-PyTorch-1"
+# Values of the single_gpu_stage argument of find_row.
+_SINGLE_GPU = True
+_MULTI_GPU = False
 
 
 def _rows(*specs):
@@ -77,9 +78,9 @@ def test_entry_row_matches_the_entry_without_ignore_arguments() -> None:
     rows = _rows(("unittest/_torch/attention", _GPU, 4))
     case = "unittest/_torch/attention --ignore=unittest/_torch/attention/sparse"
 
-    assert uw.find_row(rows, _GPU, case, _MULTI_GPU_STAGE) is rows[0]
-    assert uw.find_row(rows, _GPU, "unittest/_torch/attention/test_a.py", None) is None
-    assert uw.find_row(rows, "NVIDIA GB300", case, _SINGLE_GPU_STAGE) is None
+    assert uw.find_row(rows, _GPU, case, _MULTI_GPU) is rows[0]
+    assert uw.find_row(rows, _GPU, "unittest/_torch/attention/test_a.py", _SINGLE_GPU) is None
+    assert uw.find_row(rows, "NVIDIA GB300", case, _SINGLE_GPU) is None
 
 
 @pytest.mark.parametrize(
@@ -92,11 +93,11 @@ def test_entry_row_matches_the_entry_without_ignore_arguments() -> None:
         "unittest/_torch/kernels/parallel/test_a.py unittest/_torch/kernels/parallel/test_b.py",
     ],
 )
-def test_subtree_row_covers_entries_below_its_directory(case: str) -> None:
+def test_subtree_row_covers_entries_below_its_directory_on_single_gpu_stages(case: str) -> None:
     rows = _rows(("unittest/_torch/kernels/parallel/**", _GPU, 16))
 
-    assert uw.find_row(rows, _GPU, case, _SINGLE_GPU_STAGE) is rows[0]
-    assert uw.find_row(rows, _GPU, case, None) is rows[0]
+    assert uw.find_row(rows, _GPU, case, _SINGLE_GPU) is rows[0]
+    assert uw.find_row(rows, _GPU, case, _MULTI_GPU) is None
 
 
 @pytest.mark.parametrize(
@@ -110,7 +111,7 @@ def test_subtree_row_covers_entries_below_its_directory(case: str) -> None:
 def test_subtree_row_skips_entries_outside_its_directory(case: str) -> None:
     rows = _rows(("unittest/_torch/kernels/parallel/**", _GPU, 16))
 
-    assert uw.find_row(rows, _GPU, case, _SINGLE_GPU_STAGE) is None
+    assert uw.find_row(rows, _GPU, case, _SINGLE_GPU) is None
 
 
 @pytest.mark.parametrize(
@@ -121,18 +122,13 @@ def test_subtree_row_skips_entries_outside_its_directory(case: str) -> None:
         "unittest/_torch/visual_gen --ignore=unittest/_torch/visual_gen/test_a.py",
     ],
 )
-@pytest.mark.parametrize("stage", [_SINGLE_GPU_STAGE, _MULTI_GPU_STAGE, None])
-def test_subtree_row_covers_the_entry_of_its_directory_on_all_stages(case: str, stage: str) -> None:
+@pytest.mark.parametrize("single_gpu_stage", [_SINGLE_GPU, _MULTI_GPU])
+def test_subtree_row_covers_the_entry_of_its_directory_on_all_stages(
+    case: str, single_gpu_stage: bool
+) -> None:
     rows = _rows(("unittest/_torch/visual_gen/**", _GPU, 8))
 
-    assert uw.find_row(rows, _GPU, case, stage) is rows[0]
-
-
-@pytest.mark.parametrize("stage", [_MULTI_GPU_STAGE, "GB200-8_GPUs-2_Nodes-PyTorch-Post-Merge-1"])
-def test_subtree_row_skips_entries_below_it_on_multi_gpu_stages(stage: str) -> None:
-    rows = _rows(("unittest/_torch/kernels/parallel/**", _GPU, 16))
-
-    assert uw.find_row(rows, _GPU, "unittest/_torch/kernels/parallel/test_a.py", stage) is None
+    assert uw.find_row(rows, _GPU, case, single_gpu_stage) is rows[0]
 
 
 def test_entry_row_overrides_a_subtree_row() -> None:
@@ -141,14 +137,11 @@ def test_entry_row_overrides_a_subtree_row() -> None:
         ("unittest/_torch/kernels/parallel/test_slow.py", _GPU, 1),
     )
 
-    assert (
-        uw.find_row(rows, _GPU, "unittest/_torch/kernels/parallel/test_slow.py", _SINGLE_GPU_STAGE)
-        is rows[1]
-    )
-    assert (
-        uw.find_row(rows, _GPU, "unittest/_torch/kernels/parallel/test_fast.py", _SINGLE_GPU_STAGE)
-        is rows[0]
-    )
+    def find(case):
+        return uw.find_row(rows, _GPU, case, _SINGLE_GPU)
+
+    assert find("unittest/_torch/kernels/parallel/test_slow.py") is rows[1]
+    assert find("unittest/_torch/kernels/parallel/test_fast.py") is rows[0]
 
 
 def test_deepest_subtree_row_applies() -> None:
@@ -159,7 +152,7 @@ def test_deepest_subtree_row_applies() -> None:
     )
 
     def find(case):
-        return uw.find_row(rows, _GPU, case, _SINGLE_GPU_STAGE)
+        return uw.find_row(rows, _GPU, case, _SINGLE_GPU)
 
     assert find("unittest/_torch/kernels/parallel/test_a.py") is rows[1]
     assert find("unittest/_torch/kernels/serial/test_a.py") is rows[2]
@@ -179,15 +172,16 @@ def test_only_a_path_without_arguments_is_a_subtree_row() -> None:
 @pytest.mark.parametrize(
     ("stage", "expected"),
     [
-        ("DGX_H100-4_GPUs-PyTorch-Others-1", True),
-        ("GB200-8_GPUs-2_Nodes-PyTorch-1", True),
-        ("DGX_B300-PyTorch-2", False),
-        ("CPU-Generic-x86-1", False),
+        ("DGX_B300-PyTorch-2", True),
+        ("CPU-Generic-x86-1", True),
+        ("DGX_H100-4_GPUs-PyTorch-Others-1", False),
+        ("GB200-8_GPUs-2_Nodes-PyTorch-1", False),
+        ("", False),
         (None, False),
     ],
 )
-def test_is_multi_gpu_stage(stage, expected: bool) -> None:
-    assert uw.is_multi_gpu_stage(stage) is expected
+def test_is_single_gpu_stage(stage, expected: bool) -> None:
+    assert uw.is_single_gpu_stage(stage) is expected
 
 
 def test_read_rows_reads_quoted_cases_and_line_numbers(tmp_path: Path) -> None:
