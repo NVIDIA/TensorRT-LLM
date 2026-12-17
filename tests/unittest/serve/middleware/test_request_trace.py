@@ -1723,3 +1723,39 @@ def test_deeply_nested_decodable_json_and_msgpack_bodies_do_not_drop_lines(tmp_p
     assert reqs[1]["body_parse_error"].startswith("RecursionError:")
     assert resps[2]["response"]["kind"] == "text"
     assert trace.writer.dropped["unserializable"] == 0
+
+
+def test_depth_and_serializability_checks_use_bounded_memory_on_wide_arrays():
+    import tracemalloc
+
+    wide_scalars = list(range(100_000))
+    wide_containers = [[] for _ in range(100_000)]
+
+    tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        assert trace_module._is_json_serializable(wide_scalars) is True
+        _, peak_scalars = tracemalloc.get_traced_memory()
+
+        tracemalloc.reset_peak()
+        assert trace_module._is_json_serializable(wide_containers) is True
+        _, peak_containers_ser = tracemalloc.get_traced_memory()
+
+        tracemalloc.reset_peak()
+        assert trace_module._exceeds_json_depth(wide_containers) is False
+        _, peak_containers_depth = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak_scalars < 64 * 1024
+    assert peak_containers_ser < 64 * 1024
+    assert peak_containers_depth < 64 * 1024
+
+    # Exact depth boundary: max_depth=256 is accepted, 257 is rejected.
+    at_limit = 1
+    for _ in range(trace_module._MAX_JSON_DEPTH):
+        at_limit = [at_limit]
+    assert trace_module._exceeds_json_depth(at_limit) is False
+    assert trace_module._is_json_serializable(at_limit) is True
+    assert trace_module._exceeds_json_depth([at_limit]) is True
+    assert trace_module._is_json_serializable([at_limit]) is False

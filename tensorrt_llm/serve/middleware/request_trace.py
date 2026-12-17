@@ -50,7 +50,7 @@ import re
 import sys
 import uuid
 from collections import deque
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Optional, cast
@@ -431,19 +431,19 @@ _MAX_JSON_DEPTH = 256
 
 
 def _exceeds_json_depth(value: Any, max_depth: int = _MAX_JSON_DEPTH) -> bool:
-    """Iterative check that container nesting does not exceed ``max_depth``."""
+    """Iterative ``O(depth)``-space check that container nesting stays within ``max_depth``."""
     if not isinstance(value, (list, dict)):
         return False
-    stack: list[tuple[Any, int]] = [(value, 1)]
+    stack: list[Iterator[Any]] = [iter(value.values() if isinstance(value, dict) else value)]
     while stack:
-        current, depth = stack.pop()
-        if depth > max_depth:
-            return True
-        values = current.values() if isinstance(current, dict) else current
-        next_depth = depth + 1
-        for item in values:
+        for item in stack[-1]:
             if isinstance(item, (list, dict)):
-                stack.append((item, next_depth))
+                if len(stack) >= max_depth:
+                    return True
+                stack.append(iter(item.values() if isinstance(item, dict) else item))
+                break
+        else:
+            stack.pop()
     return False
 
 
@@ -459,31 +459,45 @@ def _parse_json_strict(raw: bytes | str) -> Any:
 
 
 def _is_json_serializable(value: Any, *, max_depth: int = _MAX_JSON_DEPTH) -> bool:
-    """Iterative check that a decoded msgpack value fits strict JSON within ``max_depth``."""
-    stack: list[tuple[Any, int]] = [(value, 0)]
+    """Iterative ``O(depth)``-space check that a msgpack value fits strict JSON."""
+    if value is None or isinstance(value, (bool, int, str)):
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, list):
+        stack: list[tuple[bool, Iterator[Any]]] = [(False, iter(value))]
+    elif isinstance(value, dict):
+        stack = [(True, iter(value.items()))]
+    else:
+        return False
     while stack:
-        current, depth = stack.pop()
-        if current is None or isinstance(current, (bool, int, str)):
-            continue
-        if isinstance(current, float):
-            if not math.isfinite(current):
-                return False
-        elif isinstance(current, list):
-            if depth >= max_depth:
-                return False
-            next_depth = depth + 1
-            for item in current:
-                stack.append((item, next_depth))
-        elif isinstance(current, dict):
-            if depth >= max_depth:
-                return False
-            next_depth = depth + 1
-            for key, item in current.items():
+        is_dict, iterator = stack[-1]
+        for entry in iterator:
+            if is_dict:
+                key, item = entry
                 if not isinstance(key, str):
                     return False
-                stack.append((item, next_depth))
+            else:
+                item = entry
+            if item is None or isinstance(item, (bool, int, str)):
+                continue
+            if isinstance(item, float):
+                if not math.isfinite(item):
+                    return False
+            elif isinstance(item, list):
+                if len(stack) >= max_depth:
+                    return False
+                stack.append((False, iter(item)))
+                break
+            elif isinstance(item, dict):
+                if len(stack) >= max_depth:
+                    return False
+                stack.append((True, iter(item.items())))
+                break
+            else:
+                return False
         else:
-            return False
+            stack.pop()
     return True
 
 
