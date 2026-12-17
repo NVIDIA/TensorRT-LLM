@@ -3582,7 +3582,8 @@ def test_v2_nemotron_layerwise_kv_reuses_attention_and_recurrent_prefix(
             n * mgr.tokens_per_block for n in (32, 256, 512)
         ]
         _run_v2_hybrid_context(mgr, request, state_value=7)
-        for index, page in enumerate(attention_pages(request), 1):
+        original_pages = list(attention_pages(request))
+        for index, page in enumerate(original_pages, 1):
             page.fill_(index)
         torch.cuda.synchronize()
         mgr.free_resources(request)
@@ -3602,6 +3603,10 @@ def test_v2_nemotron_layerwise_kv_reuses_attention_and_recurrent_prefix(
                 stats = mgr.impl.get_and_reset_iteration_stats()
                 assert stats[attention_group].iter_offload_blocks == 2
                 assert stats[state_group].iter_offload_blocks > 0
+                # Clear the evicted data so a reused GPU slot cannot mask a missing copy.
+                for buffer in (*original_pages, *mgr.all_ssm_states, *mgr.all_conv_states):
+                    buffer.zero_()
+                torch.cuda.synchronize()
 
         mgr.prepare_expect_snapshot_points([probe])
         assert mgr.prepare_context(probe)
