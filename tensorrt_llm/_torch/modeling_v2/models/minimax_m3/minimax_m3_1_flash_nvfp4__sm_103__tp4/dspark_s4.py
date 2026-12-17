@@ -273,12 +273,32 @@ class S4WorkerMixin:
             return
         super()._apply_kv_rewind_after_draft(attn_metadata, spec_metadata)
 
-    def sample_draft_tokens(self, logits, spec_metadata, batch_size, **kwargs):
+    def sample_draft_tokens(
+        self,
+        logits,
+        spec_metadata,
+        batch_size,
+        *,
+        num_contexts=0,
+        draft_step=None,
+        mapping_lm_head_tp=None,
+        out=None,
+        vocab_sharded=None,
+    ):
         tokens = self._s4_tokens
         if tokens is not None and logits.dim() == 3 and tokens.shape == logits.shape[:2]:
             self._s4_tokens = None
             return tokens if tokens.dtype == torch.int32 else tokens.to(torch.int32)
-        return super().sample_draft_tokens(logits, spec_metadata, batch_size, **kwargs)
+        return super().sample_draft_tokens(
+            logits,
+            spec_metadata,
+            batch_size,
+            num_contexts=num_contexts,
+            draft_step=draft_step,
+            mapping_lm_head_tp=mapping_lm_head_tp,
+            out=out,
+            vocab_sharded=vocab_sharded,
+        )
 
 
 __all__ = ["MAX_FAST_BATCH", "S4WorkerMixin"]
